@@ -153,8 +153,9 @@ struct TransferAnalysis {
         return TraceOrigins(child(), comp, nullptr);
       case HighOp::kMap:
       case HighOp::kReduce: {
-        const auto& cols =
-            node.op == HighOp::kReduce ? node.groups : node.columns;
+        const auto& cols = node.op == HighOp::kReduce
+                               ? node.ReduceSpec()->groups
+                               : node.columns;
         if (cols.empty()) return boundary();
         const auto& input = code[child()].schema;
         // Only group keys are traced through a reduction. The filter

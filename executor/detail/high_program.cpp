@@ -175,12 +175,12 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
       const auto r = Reduction();
       // A key predicate removes every member or none. Even a discarded
       // group can fail during an update or finalization (e.g. SUM overflow).
-      if (!r || groups.empty() || predicate || !r->finalizers.empty() ||
-          r->final_filter) {
+      if (!r || !r->spec || r->spec->groups.empty() || r->spec->having ||
+          !r->finalizers.empty() || r->final_filter) {
         result.unknown = true;
         break;
       }
-      for (const auto& key : groups) include(key.expression);
+      for (const auto& key : r->spec->groups) include(key.expression);
       for (const auto& t : r->transitions) {
         if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp) {
           result.unknown = true;
@@ -291,8 +291,12 @@ bool LambOp::ContainsParameterSlots() const {
         std::ranges::any_of(r->finalizers, has_slot))
       return true;
   }
-  for (const auto* list : {&columns, &groups})
-    if (std::ranges::any_of(*list, has_slot)) return true;
+  if (auto spec = ReduceSpec();
+      spec && (ContainsParameterSlot(spec->having) ||
+               std::ranges::any_of(spec->outputs, has_slot) ||
+               std::ranges::any_of(spec->groups, has_slot)))
+    return true;
+  if (std::ranges::any_of(columns, has_slot)) return true;
   if (std::ranges::any_of(OrderKeys(), has_slot) ||
       std::ranges::any_of(SuffixKeys(), has_slot))
     return true;
@@ -335,11 +339,9 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(edge.last_use.capacity());
     }
     add(n.label.capacity());
-    add(n.explain.capacity());
     add(n.live.capacity());
     add(n.projection.capacity(), sizeof(size_t));
-    add(n.columns.capacity() + n.groups.capacity(),
-        sizeof(NamedExpression) + 96);
+    add(n.columns.capacity(), sizeof(NamedExpression) + 96);
     add(n.readers.capacity() + size_t(bool(n.predicate)),
         sizeof(Expression) + 96);
     if (const auto* order = n.Ordering())
@@ -360,6 +362,17 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     add(n.provided_order.capacity(), sizeof(LambOrderKey));
     if (auto r = n.Reduction()) {
       add(1, sizeof(LambReduction));
+      if (r->spec) {
+        add(1, sizeof(LambReduceSpec));
+        add(r->spec->explain.capacity());
+        add(r->spec->groups.capacity() + r->spec->outputs.capacity(),
+            sizeof(NamedExpression) + 96);
+        add(size_t(bool(r->spec->having)), sizeof(Expression) + 96);
+      }
+      if (r->topk_hint) {
+        add(1, sizeof(HighTopKHint));
+        add(r->topk_hint->keys.capacity(), sizeof(HighTopKHint::Key));
+      }
       add(r->transitions.capacity(), sizeof(LambReduction::Transition));
       add(r->finalizers.capacity(), sizeof(NamedExpression) + 96);
       if (r->bindings) {
@@ -482,13 +495,16 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       return SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
     }
     case HighOp::kReduce: {
-      const bool retain = std::ranges::any_of(n.columns, [](const auto& col) {
-        if (!col.expression || col.expression->Type() != TypeTag::kAggregateExp)
-          return false;
-        const auto& agg = col.expression->AsAggregateExpression();
-        return agg.Distinct() || agg.NeedsGroupContext();
-      });
-      if (n.groups.empty() && !retain) return 0;
+      const auto& spec = *n.ReduceSpec();
+      const bool retain =
+          std::ranges::any_of(spec.outputs, [](const auto& col) {
+            if (!col.expression ||
+                col.expression->Type() != TypeTag::kAggregateExp)
+              return false;
+            const auto& agg = col.expression->AsAggregateExpression();
+            return agg.Distinct() || agg.NeedsGroupContext();
+          });
+      if (spec.groups.empty() && !retain) return 0;
       const size_t width = n.schema.ColumnCount();
       const size_t access = in.access_rows.value_or(0);
       // group_domain can be an allocation hint based on unfiltered keys.
@@ -505,12 +521,12 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
         est = std::max(est, SaturatingMul(bytes(src, 128), 4));
         est = std::max(est, SaturatingMul(std::max(rows, access / 2),
                                           SaturatingMul(cols, 128)));
-      } else if (n.predicate && rows) {
+      } else if (spec.having && rows) {
         // HAVING filters after construction of the group table.
         est = std::max(est, EstimateRowSetMemoryBytes(
                                 std::max<size_t>(1, rows / 4), width, 64));
       }
-      for (size_t k = 0; k < std::min(n.groups.size(), width); ++k) {
+      for (size_t k = 0; k < std::min(spec.groups.size(), width); ++k) {
         if (n.schema.GetColumn(k).Type() != ValueType::kVarChar) continue;
         size_t row_bytes = std::max<size_t>(128, SaturatingMul(cols, 48));
         est = std::max(est, SaturatingMul(access, row_bytes));
@@ -736,7 +752,7 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kWindow:
       return arity == 1 && n.Window() && n.Window()->spec;
     case HighOp::kReduce:
-      return arity == 1 && (plain || n.Reduction());
+      return arity == 1 && n.ReduceSpec();
     case HighOp::kFilter:
       return arity == 1 && (plain || n.FilterStage());
     case HighOp::kMap:
@@ -810,7 +826,7 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
 
 void BindGroupKeys(StateBindings& bindings, const LambOp& op,
                    const Schema& input) {
-  for (const auto& group : op.groups) {
+  for (const auto& group : op.ReduceSpec()->groups) {
     if (!high_detail::ResolveColumnExprOffset(input, group.expression))
       bindings.use = HighMultiplicity::Use::kEvaluatedRuns;
   }
@@ -974,11 +990,11 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
           !CoversPartition(n, code[n.inputs.front().producer]))
         return invalid("unproven window partition order");
     }
-    if (n.topk_hint) {
-      if (n.op != HighOp::kReduce || n.groups.empty() ||
-          n.topk_hint->keys.empty())
+    if (auto r = n.Reduction(); r && r->topk_hint) {
+      if (n.op != HighOp::kReduce || r->spec->groups.empty() ||
+          r->topk_hint->keys.empty())
         return invalid("invalid aggregate top-k hint");
-      for (const auto& key : n.topk_hint->keys)
+      for (const auto& key : r->topk_hint->keys)
         if (key.agg_output_slot >= n.schema.ColumnCount())
           return invalid("top-k key outside aggregate");
     }
@@ -1169,7 +1185,12 @@ Status LambEditor::ReplaceOperand(Use use, size_t producer) {
     if (!changed[i]) continue;
     auto& n = nodes_[i];
     filter_inputs_.erase(i);
-    n.planned_rows = n.access_rows = n.input_rows = n.group_domain = 0;
+    n.planned_rows = n.access_rows = 0;
+    if (auto spec = n.ReduceSpec(); spec && spec->group_domain) {
+      auto local = std::make_shared<LambReduceSpec>(*spec);
+      local->group_domain = 0;
+      n.attrs = std::move(local);
+    }
     for (auto next_use : Users(i)) changed[next_use.user] = true;
   }
   Changed();
@@ -1258,18 +1279,21 @@ void HighProgram::BindInstructions() {
       fail(st.GetMessage());
       return;
     }
-    if (n.Stage()) n.attrs = std::monostate{};
+    if (n.Stage() && n.op != HighOp::kReduce) n.attrs = std::monostate{};
     if (n.op == HighOp::kReduce) {
       const auto& rows = cardinality_[n.inputs.front().producer];
-      n.input_rows = rows.rows.value_or(0);
       auto bindings = std::make_shared<StateBindings>();
       const auto& input = nodes_[n.inputs.front().producer].schema;
       BindGroupKeys(*bindings, n, input);
       auto reduce = std::make_shared<LambReduction>();
-      const bool compound = std::ranges::any_of(n.columns, [](const auto& col) {
-        return !col.expression ||
-               col.expression->Type() != TypeTag::kAggregateExp;
-      });
+      reduce->spec = n.ReduceSpec();
+      reduce->input_rows = rows.rows.value_or(0);
+      const auto& spec = *reduce->spec;
+      const bool compound =
+          std::ranges::any_of(spec.outputs, [](const auto& col) {
+            return !col.expression ||
+                   col.expression->Type() != TypeTag::kAggregateExp;
+          });
       // Bind each aggregate occurrence once, before lowering. The final
       // expression reads its own result even when the transition is shared.
       auto bind = [&](auto&& self, const Expression& e) -> Expression {
@@ -1289,7 +1313,7 @@ void HighProgram::BindInstructions() {
         for (auto& child : kids) child = self(self, child);
         return WithExpressionChildren(e, std::move(kids));
       };
-      for (const auto& col : n.columns) {
+      for (const auto& col : spec.outputs) {
         if (!col.expression) {
           fail("missing aggregate expression");
           return;
@@ -1298,7 +1322,7 @@ void HighProgram::BindInstructions() {
         if (compound)
           reduce->finalizers.emplace_back(col.name, std::move(result));
       }
-      if (compound) reduce->final_filter = bind(bind, n.predicate);
+      if (compound) reduce->final_filter = bind(bind, spec.having);
       bindings->Seal();
       reduce->bindings = std::move(bindings);
       n.attrs = LambStage{n.inputs.front().Rows(), std::move(reduce)};
@@ -1629,9 +1653,9 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
           }
           break;
         case HighOp::kReduce:
-          if (n.groups.empty()) {
+          if (n.ReduceSpec()->groups.empty()) {
             out.upper_bound = 1;
-            if (!n.predicate) exact(1);
+            if (!n.ReduceSpec()->having) exact(1);
           } else
             out.upper_bound = in.upper_bound;
           break;
@@ -1772,7 +1796,6 @@ void HighProgram::DiscardStatementHints() {
 void HighProgram::PlanConsumerHints(const LambEditor& edit) {
   using namespace high_detail;
   DiscardStatementHints();
-  for (auto& n : nodes_) n.topk_hint.reset();
   for (const auto& n : nodes_) {
     if (n.op != HighOp::kFilter && n.op != HighOp::kTopN) continue;
     if (n.op == HighOp::kFilter && (!n.predicate || n.predicate_enforced ||
@@ -1803,11 +1826,11 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     };
 
     if (n.op == HighOp::kTopN) {
-      if (target.op != HighOp::kReduce || n.with_ties ||
-          n.OrderKeys().empty() || target.ordered || target.predicate ||
-          target.has_limit || target.groups.empty() ||
-          !target.Reduction()->finalizers.empty() ||
-          target.groups.size() + target.columns.size() !=
+      const auto reduce = target.Reduction();
+      if (!reduce || n.with_ties || n.OrderKeys().empty() ||
+          reduce->spec->ordered || reduce->spec->having || target.has_limit ||
+          reduce->spec->groups.empty() || !reduce->finalizers.empty() ||
+          reduce->spec->groups.size() + reduce->spec->outputs.size() !=
               target.schema.ColumnCount())
         continue;
       auto hint = std::make_shared<HighTopKHint>();
@@ -1819,8 +1842,11 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
                               key.nulls_first.value_or(key.ascending),
                               key.collation});
       }
-      if (hint->keys.size() == n.OrderKeys().size())
-        target.topk_hint = std::move(hint);
+      if (hint->keys.size() == n.OrderKeys().size()) {
+        auto local = std::make_shared<LambReduction>(*reduce);
+        local->topk_hint = std::move(hint);
+        target.Stage()->attrs = std::move(local);
+      }
       continue;
     }
     if (target.op == HighOp::kWindow) {
@@ -1981,9 +2007,10 @@ void HighProgram::Propagate(LambOp& node) {
       return;
     }
     case HighOp::kReduce: {
-      read_all(node.groups);
-      read_all(node.columns);
-      if (node.predicate) {
+      const auto& spec = *node.ReduceSpec();
+      read_all(spec.groups);
+      read_all(spec.outputs);
+      if (spec.having) {
         All(in);
       } else if (!in.empty() &&
                  std::ranges::none_of(in, [](uint8_t v) { return v; })) {
@@ -2204,7 +2231,8 @@ std::string HighProgram::Explain() const {
     if (auto* window = n.Window(); window && window->ranking_limit)
       out << " ranking_limit(slot=" << window->ranking_limit->slot
           << ",limit=" << window->ranking_limit->limit << ")";
-    if (n.topk_hint) out << " topk_keep=" << n.topk_hint->keep_count;
+    if (auto r = n.Reduction(); r && r->topk_hint)
+      out << " topk_keep=" << r->topk_hint->keep_count;
     if (n.vector_range)
       out << " vector_range_slot=" << n.vector_range->schema_col;
     if (n.working_set_bytes)

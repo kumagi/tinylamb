@@ -680,15 +680,16 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
                                         vector<Expression> agg_owners,
                                         const Schema& agg_schema,
                                         bool compound = false) {
-  const auto bindings = agg.Reduction()->bindings;
+  const auto reduce = agg.Reduction();
+  const auto bindings = reduce->bindings;
   return BuildState(
       graph,
-      [input_schema, agg_schema, label = agg.label, domain = agg.group_domain,
-       rows = agg.input_rows, explain = agg.explain,
-       row_map = agg.inputs.front().Rows(),
+      [input_schema, agg_schema, label = agg.label,
+       domain = reduce->spec->group_domain, rows = reduce->input_rows,
+       explain = reduce->spec->explain, row_map = agg.inputs.front().Rows(),
        weight = agg.inputs.front().Multiplicity(bindings->use), bindings,
-       hint = agg.topk_hint](vector<Expression> groups,
-                             vector<Expression> owners, Expression having) {
+       hint = reduce->topk_hint](vector<Expression> groups,
+                                 vector<Expression> owners, Expression having) {
         auto sink =
             make_shared<OocGroupAggSink>(input_schema, std::move(groups),
                                          std::move(owners), agg_schema, label);
@@ -700,18 +701,18 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
         return sink;
       },
       std::move(group_key_exprs), std::move(agg_owners),
-      compound ? Expression{} : agg.predicate);
+      compound ? Expression{} : reduce->spec->having);
 }
 
 Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
                                   const LambOp& agg, const Schema& agg_schema) {
-  if (agg.groups.empty() || !agg.ordered) {
+  if (agg.ReduceSpec()->groups.empty() || !agg.ReduceSpec()->ordered) {
     return Status::kSuccess;
   }
   // SortAggregate/StreamAggregate promise ascending NULLS FIRST by group keys.
   vector<KeySpec> order_keys;
-  order_keys.reserve(agg.groups.size());
-  for (size_t i = 0; i < agg.groups.size(); ++i) {
+  order_keys.reserve(agg.ReduceSpec()->groups.size());
+  for (size_t i = 0; i < agg.ReduceSpec()->groups.size(); ++i) {
     order_keys.push_back(KeySpec{
         .expression = ColumnValueExp(agg_schema.GetColumn(i).Name()),
         .ascending = true,
@@ -738,7 +739,7 @@ optional<uint64_t> InputRowBound(const HighProgram& high, size_t id,
     if (op.inputs.size() != 1) return nullopt;
     switch (op.op) {
       case HighOp::kReduce:
-        if (op.groups.empty()) return 1;
+        if (op.ReduceSpec()->groups.empty()) return 1;
         break;
       case HighOp::kMap:
       case HighOp::kAlias:
@@ -759,7 +760,7 @@ optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
     const Schema& child_schema,
     const optional<LoweredStream::ScanOrigin>& child_origin) {
   if (group_key_exprs.empty() || !child_origin.has_value() ||
-      agg.inputs.empty() || agg.case_insensitive)
+      agg.inputs.empty() || agg.ReduceSpec()->case_insensitive)
     return nullopt;
   const auto effects = agg.Evaluation(child_schema);
   optional<uint64_t> upper;
@@ -1186,8 +1187,12 @@ class DeltaSource final : public PipelineSource {
 template <class F>
 void VisitOperands(LambOp& n, F visit) {
   visit(n.predicate);
-  for (auto* list : {&n.columns, &n.groups})
-    for (auto& column : *list) visit(column.expression);
+  for (auto& column : n.columns) visit(column.expression);
+  if (auto spec = n.ReduceSpec()) {
+    visit(spec->having);
+    for (const auto* list : {&spec->outputs, &spec->groups})
+      for (const auto& column : *list) visit(column.expression);
+  }
   if (auto* order = n.Ordering())
     for (auto* list : {&order->keys, &order->suffix})
       for (auto& key : *list) visit(key.expression);
@@ -1952,6 +1957,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     if (!reduce || !reduce->bindings ||
         reduce->bindings->states.size() != reduce->transitions.size())
       return Err(SC::kInvalidArgument, "unbound reduction");
+    const auto& spec = *reduce->spec;
     vector<Expression> agg_owners;
     agg_owners.reserve(reduce->transitions.size());
     for (const auto& transition : reduce->transitions) {
@@ -1962,11 +1968,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     if (!reduce->finalizers.empty()) {
       vector<NamedExpression> post_proj;
-      const size_t gk_count = ins.groups.size();
+      const size_t gk_count = spec.groups.size();
       const Schema& final_schema = ins.schema;
       vector<Column> raw_cols;
-      raw_cols.reserve(gk_count + ins.columns.size());
-      post_proj.reserve(gk_count + ins.columns.size());
+      raw_cols.reserve(gk_count + spec.outputs.size());
+      post_proj.reserve(gk_count + spec.outputs.size());
       for (size_t i = 0; i < gk_count && i < final_schema.ColumnCount(); ++i) {
         const Column& col = final_schema.GetColumn(i);
         raw_cols.push_back(col);
@@ -1991,7 +1997,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             std::static_pointer_cast<ParallelTableScanSource>(out->source),
             [](auto& scan) { scan.SetCapturePositions(false); });
       }
-      auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
+      auto group_key_exprs = ExtractGroupKeyExprs(spec.groups);
       auto group_key_origin =
           ProjectGroupKeyScanOrigin(lower, ins, group_key_exprs, final_schema,
                                     out->schema, out->scan_origin);
@@ -2021,13 +2027,13 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           std::static_pointer_cast<ParallelTableScanSource>(out->source),
           [](auto& scan) { scan.SetCapturePositions(false); });
     }
-    auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
+    auto group_key_exprs = ExtractGroupKeyExprs(spec.groups);
     const Schema& agg_schema = ins.schema;
     auto group_key_origin = ProjectGroupKeyScanOrigin(
         lower, ins, group_key_exprs, agg_schema, out->schema, out->scan_origin);
-    if (ins.groups.empty() && ins.columns.size() == 1 &&
+    if (spec.groups.empty() && spec.outputs.size() == 1 &&
         out->schema.ColumnCount() == 1 && out->operators.empty()) {
-      const auto& ae = ins.columns[0].expression->AsAggregateExpression();
+      const auto& ae = spec.outputs[0].expression->AsAggregateExpression();
       if (ae.GetType() == AT::kCount && ae.Distinct() &&
           ResolveColumnExprOffset(out->schema, ae.Child()) == 0) {
         if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
@@ -2038,14 +2044,14 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         }
       }
     }
-    if (ins.stream_aggregate && !group_key_exprs.empty() &&
+    if (spec.stream_aggregate && !group_key_exprs.empty() &&
         CanStreamCombineAggregates(agg_owners, out->schema)) {
       RETURN_IF_FAIL(ReturnSource(
           out,
           MakeState<OocStreamGroupAggSource>(
               graph, std::move(out->source), std::move(out->operators),
               out->schema, std::move(group_key_exprs), std::move(agg_owners),
-              ins.predicate, agg_schema, ins.label, ins.explain,
+              spec.having, agg_schema, ins.label, spec.explain,
               /*require_ordered_input=*/true),
           agg_schema));
       out->scan_origin = std::move(group_key_origin);
@@ -3049,7 +3055,6 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
   node.predicate = bind(node.predicate);
 
   bind_list(node.columns);
-  bind_list(node.groups);
 
   if (auto* window = node.Window()) {
     auto local = make_shared<LambWindow::Spec>(*window->spec);
@@ -3063,6 +3068,13 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
   for (auto& reader : node.readers) reader = bind(reader);
   if (auto prior = node.Reduction()) {
     auto local = make_shared<LambReduction>(*prior);
+    if (prior->spec) {
+      auto spec = make_shared<LambReduceSpec>(*prior->spec);
+      spec->having = bind(spec->having);
+      bind_list(spec->outputs);
+      bind_list(spec->groups);
+      local->spec = std::move(spec);
+    }
     local->final_filter = bind(local->final_filter);
     bind_list(local->finalizers);
     for (auto& t : local->transitions) t.aggregate = bind(t.aggregate);

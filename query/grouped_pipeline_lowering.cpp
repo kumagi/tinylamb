@@ -1316,14 +1316,15 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
   auto reduce = [&](const Schema& schema, const vector<Expr>& keys,
                     const vector<Expr>& aggs, const char* label) {
     auto& n = append(HighOp::kReduce, schema);
-    n.stream_aggregate = prep->use_stream_agg;
-    n.ordered = prep->use_stream_agg;
+    auto spec = std::make_shared<LambReduceSpec>();
+    spec->stream_aggregate = prep->use_stream_agg;
+    spec->ordered = prep->use_stream_agg;
     n.label = label;
-    n.input_rows = core_plan->EmitRowCount();
-    n.group_domain = keys.empty() ? 1 : std::max<size_t>(1, n.input_rows / 4);
+    const auto input_rows = core_plan->EmitRowCount();
+    spec->group_domain = keys.empty() ? 1 : std::max<size_t>(1, input_rows / 4);
     // Only the first reduction sees the core schema. A second reduction
     // after DISTINCT consumes a new distribution and new slot ordinals.
-    if (!keys.empty() && tail.size() == 1 && n.input_rows) {
+    if (!keys.empty() && tail.size() == 1 && input_rows) {
       const auto& stats = core_plan->GetStats();
       vector<size_t> slots;
       for (const auto& key : keys) {
@@ -1334,18 +1335,19 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
         if (stats.Column(index).Unmeasured()) break;
         slots.push_back(index);
       }
-      if (slots.size() == keys.size() && stats.Rows() == n.input_rows) {
+      if (slots.size() == keys.size() && stats.Rows() == input_rows) {
         const double groups = std::ceil(stats.EstimateDistinctRows(slots));
         if (std::isfinite(groups) && groups > 0) {
-          n.planned_rows = groups >= static_cast<double>(n.input_rows)
-                               ? n.input_rows
+          n.planned_rows = groups >= static_cast<double>(input_rows)
+                               ? input_rows
                                : static_cast<size_t>(groups);
-          n.group_domain = n.planned_rows;
+          spec->group_domain = n.planned_rows;
         }
       }
     }
-    for (const auto& key : keys) n.groups.emplace_back("", key);
-    for (const auto& agg : aggs) n.columns.emplace_back("", agg);
+    for (const auto& key : keys) spec->groups.emplace_back("", key);
+    for (const auto& agg : aggs) spec->outputs.emplace_back("", agg);
+    n.attrs = std::move(spec);
   };
   if (!prep->use_stream_agg) {
     // 2-phase distinct aggregation lowering: when every aggregate is a plain

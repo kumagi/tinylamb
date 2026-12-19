@@ -125,10 +125,13 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
       domains = std::move(next);
     };
     if (op.op == HighOp::kReduce) {
-      const auto& groups = op.groups;
+      auto spec = op.ReduceSpec();
+      if (!spec) break;  // VerifyInput rejects the malformed instruction.
+      const auto& groups = spec->groups;
       const auto estimated =
-          groups.empty() ? 1
-                         : (op.group_domain ? op.group_domain : stats.Rows());
+          groups.empty()
+              ? 1
+              : (spec->group_domain ? spec->group_domain : stats.Rows());
       stats = plan_detail::GroupedStats(stats, *source, groups, op.schema,
                                         estimated);
       grouped = true;
@@ -208,10 +211,13 @@ const Index* ZigZagIndexOf(const Plan& plan) {
 void BindHighProperties(const PlanBase& plan, LambOp& ins) {
   if (ins.op == HighOp::kReduce) {
     const auto& agg = static_cast<const AggregationPlan&>(plan);
+    auto spec = std::make_shared<LambReduceSpec>();
+    spec->groups = agg.GroupKeys();
+    spec->outputs = agg.Aggregates();
+    spec->having = agg.Having();
     ins.label = agg.StrategyName();
     if (agg.Child() && !agg.GroupKeys().empty()) {
-      ins.input_rows = agg.Child()->EmitRowCount();
-      ins.group_domain = agg.EmitRowCount();
+      spec->group_domain = agg.EmitRowCount();
       // A filter on an unrelated column can retain the entire key domain.
       // Selections preserve slot identity. Stop at a change of schema.
       const PlanBase* source = agg.Child().get();
@@ -225,24 +231,26 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
           if (!slot || *slot >= stats.Columns()) continue;
           const auto& c = stats.Column(*slot);
           if (!c.Unmeasured())
-            ins.group_domain =
-                std::max(ins.group_domain,
+            spec->group_domain =
+                std::max(spec->group_domain,
                          SaturatingAdd(c.Distinct(), c.NullCount() != 0));
         }
       }
     }
-    ins.explain = agg.ToString();
-    ins.ordered = agg.Strategy() != AggregationStrategy::kHash;
-    ins.case_insensitive = agg.OrderCollation() == Collation::kCaseInsensitive;
+    spec->explain = agg.ToString();
+    spec->ordered = agg.Strategy() != AggregationStrategy::kHash;
+    spec->case_insensitive =
+        agg.OrderCollation() == Collation::kCaseInsensitive;
     if (agg.Strategy() == AggregationStrategy::kStream && agg.Child() &&
-        !ins.groups.empty()) {
-      auto keys = ExtractGroupKeyExprs(ins.groups);
-      ins.stream_aggregate =
-          ins.case_insensitive ==
+        !spec->groups.empty()) {
+      auto keys = ExtractGroupKeyExprs(spec->groups);
+      spec->stream_aggregate =
+          spec->case_insensitive ==
               (agg.Child()->OrderCollation() == Collation::kCaseInsensitive) &&
           agg.Child()->IsOrderedBy(keys, vector<bool>(keys.size(), true),
                                    vector<optional<bool>>(keys.size(), true));
     }
+    ins.attrs = std::move(spec);
   }
 }
 
@@ -769,9 +777,6 @@ size_t Importer::Add(const Plan& binding) {
       break;
     case Kind::kAggregation: {
       const auto& ins = *static_cast<const AggregationPlan*>(p);
-      node.columns = ins.Aggregates();
-      node.groups = ins.GroupKeys();
-      node.predicate = ins.Having();
       input(ins.Child());
       break;
     }

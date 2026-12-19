@@ -178,7 +178,20 @@ struct LambProjectionStage {
 };
 
 struct StateBindings;
+struct HighTopKHint;
+// Import retains the original operands. Rebinding a stage after an edit
+// must regenerate transitions and finalizers from these expressions.
+struct LambReduceSpec {
+  std::vector<NamedExpression> groups, outputs;
+  Expression having;
+  std::string explain;
+  size_t group_domain{};  // A sizing hint before selective filters.
+  bool ordered{}, stream_aggregate{}, case_insensitive{};
+};
 struct LambReduction {
+  std::shared_ptr<const LambReduceSpec> spec;
+  size_t input_rows{};
+  std::shared_ptr<const HighTopKHint> topk_hint;
   // State definitions in expression order. Finalizers reference their
   // transition by typed ID, including multiple reads of one transition.
   struct Transition {
@@ -307,7 +320,8 @@ using LambAttrs = std::variant<
     std::monostate, HighCommand, std::shared_ptr<const HighScan>,
     std::shared_ptr<const HighJoin>, std::shared_ptr<const HighSource>,
     std::shared_ptr<const OocSharedCteState>,
-    std::shared_ptr<const std::vector<Row>>, LambStage,
+    std::shared_ptr<const std::vector<Row>>,
+    std::shared_ptr<const LambReduceSpec>, LambStage,
     std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
@@ -334,20 +348,16 @@ struct LambOp {
   LambAttrs attrs;
   Schema schema;
   uint64_t resource_id{}, shared_cte{};
-  bool case_insensitive{};
-  // Group domain before selective filters and rows entering the reduction.
-  // Used only for sizing, never to exclude keys or rows.
-  size_t group_domain{}, input_rows{};
+  // Exact row count at publication, not an estimate.
+  size_t input_rows{};
   // Zero in these legacy planner counters means unknown. Only the
   // cardinality analysis may turn it into a proof of emptiness.
   size_t planned_rows{}, access_rows{};
   LambOrigin origin{};
   bool reduced_filter{};
-  std::shared_ptr<const HighTopKHint> topk_hint;
   std::shared_ptr<const CosineRangeFilter> vector_range;
   size_t working_set_bytes{};
-  std::string explain;
-  std::vector<NamedExpression> columns, groups;
+  std::vector<NamedExpression> columns;
   std::vector<LambOrderKey> provided_order;
   bool derived_unique{};
   Expression predicate;
@@ -355,7 +365,7 @@ struct LambOp {
   JoinKind join_kind{JoinKind::kInner};
   std::vector<slot_t> key_slots;
   size_t limit{}, offset{};
-  bool has_limit{}, ordered{}, stream_aggregate{};
+  bool has_limit{}, ordered{};
   bool with_ties{}, predicate_enforced{};
   SetOperationKind set_operation{SetOperationKind::kUnionAll};
   std::string label;
@@ -408,6 +418,10 @@ struct LambOp {
         return *attr;
     }
     return {};
+  }
+  [[nodiscard]] std::shared_ptr<const LambReduceSpec> ReduceSpec() const {
+    if (auto r = Reduction()) return r->spec;
+    return Get<LambReduceSpec>();
   }
   [[nodiscard]] bool ContainsParameterSlots() const;
   // A sealed relation is distinct from a mutable hash or aggregate state.

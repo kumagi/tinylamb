@@ -122,6 +122,9 @@ TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
   node.attrs = std::monostate{};
   node.op = HighOp::kReduce;
   auto reduction = std::make_shared<LambReduction>();
+  auto spec = std::make_shared<LambReduceSpec>();
+  spec->having = slot;
+  reduction->spec = spec;
   reduction->final_filter = slot;
   node.attrs = LambStage{HighRows{0}, reduction};
   bound = frame.Instantiate(node);
@@ -129,6 +132,10 @@ TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
   EXPECT_EQ(bound->Reduction()->final_filter->AsConstantValue().GetValue(),
             Value(7));
   EXPECT_EQ(node.Reduction()->final_filter, slot);
+  EXPECT_EQ(node.ReduceSpec()->having, slot);
+  EXPECT_EQ(bound->ReduceSpec()->having->AsConstantValue().GetValue(),
+            Value(7));
+  EXPECT_FALSE(bound->ContainsParameterSlots());
 }
 
 TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
@@ -936,8 +943,8 @@ TEST(HighProgramTest, ReduceOwnsGroupDomainAndInputCardinality) {
   const auto* reduce = FindInstruction(high, root.get());
 
   ASSERT_NE(reduce, nullptr);
-  EXPECT_EQ(reduce->input_rows, 3U);
-  EXPECT_EQ(reduce->group_domain, 2U);
+  EXPECT_EQ(reduce->Reduction()->input_rows, 3U);
+  EXPECT_EQ(reduce->ReduceSpec()->group_domain, 2U);
   // A measured small group count still needs local buffers and merge space.
   EXPECT_GE(reduce->working_set_bytes, size_t{4} << 20);
 }
@@ -1588,8 +1595,10 @@ TEST(HighProgramTest, BoundInstructionsParticipateInBackwardDataFlow) {
   group.op = HighOp::kReduce;
   group.schema = Schema("g", {Column("k", ValueType::kInt64),
                               Column("total", ValueType::kInt64)});
-  group.groups.emplace_back("k", ColumnValueExp("t.k"));
-  group.columns.emplace_back(
+  auto spec = std::make_shared<LambReduceSpec>();
+  group.attrs = spec;
+  spec->groups.emplace_back("k", ColumnValueExp("t.k"));
+  spec->outputs.emplace_back(
       "total",
       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.x")));
   tail[1].op = HighOp::kOrder;
@@ -1612,6 +1621,16 @@ TEST(HighProgramTest, BoundInstructionsParticipateInBackwardDataFlow) {
   EXPECT_EQ(code[0].live, HighProgram::Mask({1, 0, 1}));
   EXPECT_EQ(code[1].live, HighProgram::Mask({1, 1}));
   EXPECT_EQ(code[2].live, HighProgram::Mask({1, 0}));
+}
+
+TEST(HighProgramTest, DerivedInputRejectsMissingReductionSpec) {
+  LambOp group;
+  group.op = HighOp::kReduce;
+  auto derived = BindHighInput(Input("t"), {group});
+
+  auto high = ImportHigh(derived);
+
+  EXPECT_FALSE(high.GetStatus().ok());
 }
 
 TEST(HighProgramTest, DerivedInputReleasesPlanAndRebasesNestedOperands) {
@@ -2211,7 +2230,10 @@ TEST(HighProgramTest, CardinalityInvalidatesAfterEditAndRebindsAggregate) {
   nodes[2].inputs = {{0, {}, {}}};
   nodes[3].op = HighOp::kReduce;
   nodes[3].schema = Schema("", {Column("total", ValueType::kInt64)});
-  nodes[3].columns.emplace_back(
+  auto spec = std::make_shared<LambReduceSpec>();
+  spec->group_domain = 10;
+  nodes[3].attrs = spec;
+  spec->outputs.emplace_back(
       "total",
       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.x")));
   nodes[3].inputs = {{2, {}, {}}};
@@ -2230,7 +2252,9 @@ TEST(HighProgramTest, CardinalityInvalidatesAfterEditAndRebindsAggregate) {
   EXPECT_EQ(high.Cardinality(2).access_rows, 0U);
   EXPECT_EQ(high.Cardinality(3).basis, LambCardinality::Basis::kExact);
   EXPECT_EQ(high.Cardinality(3).rows, 1U);
-  EXPECT_EQ(high.Instructions()[3].input_rows, 0U);
+  EXPECT_EQ(high.Instructions()[3].Reduction()->input_rows, 0U);
+  EXPECT_EQ(high.Instructions()[3].ReduceSpec()->group_domain, 0U);
+  EXPECT_EQ(spec->group_domain, 10U);
 }
 
 TEST(HighProgramTest, DuplicateFiltersPreserveEstimateButKeepResidual) {
@@ -2258,8 +2282,9 @@ TEST(HighProgramTest, DuplicateFiltersPreserveEstimateButKeepResidual) {
     nodes[3].op = HighOp::kReduce;
     nodes[3].inputs = {{2, {}, {}}};
     nodes[3].schema = Schema("", {Column("k", ValueType::kInt64)});
-    nodes[3].groups.emplace_back("k", ColumnValueExp("t.k"));
-    nodes[3].input_rows = 35;
+    auto spec = std::make_shared<LambReduceSpec>();
+    spec->groups.emplace_back("k", ColumnValueExp("t.k"));
+    nodes[3].attrs = std::move(spec);
     LambEditor edit(std::move(nodes));
     EXPECT_EQ(edit.Cardinalities()[2].rows, 35U);
     return std::move(edit).Finish();
@@ -2271,14 +2296,14 @@ TEST(HighProgramTest, DuplicateFiltersPreserveEstimateButKeepResidual) {
   ASSERT_SUCCESS(repeated.GetStatus());
   EXPECT_EQ(repeated.Cardinality(2).rows, 6000U);
   EXPECT_EQ(repeated.Cardinality(2).access_rows, 10000U);
-  EXPECT_EQ(repeated.Instructions()[3].input_rows, 6000U);
+  EXPECT_EQ(repeated.Instructions()[3].Reduction()->input_rows, 6000U);
   EXPECT_EQ(repeated.Cardinality(2).basis, LambCardinality::Basis::kDerived);
   EXPECT_FALSE(repeated.Cardinality(2).upper_bound.has_value());
   ASSERT_SUCCESS(partial.GetStatus());
   EXPECT_TRUE(partial.Instructions()[2].predicate);
   EXPECT_FALSE(partial.Cardinality(2).rows.has_value());
   EXPECT_FALSE(partial.Cardinality(2).KnownEmpty());
-  EXPECT_EQ(partial.Instructions()[3].input_rows, 0U);
+  EXPECT_EQ(partial.Instructions()[3].Reduction()->input_rows, 0U);
 }
 
 TEST(HighProgramTest, ResidualUsesOnlyIndependentSelectivity) {
@@ -3489,7 +3514,7 @@ TEST(HighProgramTest, TopKUsesAggregateSlotsAndKeepsTheOuterLimit) {
   auto shared = ImportHigh(both);
 
   ASSERT_SUCCESS(high.GetStatus());
-  const auto& hint = high.Instructions()[1].topk_hint;
+  const auto& hint = high.Instructions()[1].Reduction()->topk_hint;
   ASSERT_TRUE(hint);
   EXPECT_EQ(hint->keep_count, 3U);
   ASSERT_EQ(hint->keys.size(), 2U);
@@ -3501,8 +3526,8 @@ TEST(HighProgramTest, TopKUsesAggregateSlotsAndKeepsTheOuterLimit) {
   EXPECT_EQ(high.Instructions().back().offset, 1U);
   ASSERT_SUCCESS(ties.GetStatus());
   ASSERT_SUCCESS(shared.GetStatus());
-  EXPECT_FALSE(ties.Instructions()[1].topk_hint);
-  EXPECT_FALSE(shared.Instructions()[1].topk_hint);
+  EXPECT_FALSE(ties.Instructions()[1].Reduction()->topk_hint);
+  EXPECT_FALSE(shared.Instructions()[1].Reduction()->topk_hint);
 }
 
 TEST(HighProgramTest, VectorRangeStaysOnAPrivateProjectedScan) {
