@@ -6,6 +6,32 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Retiring the unused stage compiler
+
+Revision f7c956c9. Native TPC-H SF1 on CPUs 0–7 against DuckDB 1.5.5,
+two warmups and seven measured executions. All 22 queries matched at each
+thread count. Sum of per-query medians, subtracting preparation per sample
+for pure execution. Native ratios and wins include warm preparation.
+
+| Threads | Pure exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2459.92 | 2467.67 | 2187.66 | 1.842 | 2.226 | 2.991 | 3 | 2.052 |
+| 8 | 533.86 | 540.96 | 478.21 | 1.361 | 1.531 | 2.473 | 5 | 1.473 |
+
+Separate warm execution A/B against e1b3c606 passed the gate with zero
+row-count differences and zero spill. Concurrent background fuzzing on
+other cores shared the machine, so cross-run comparisons are noisy.
+There is no measured speedup from deleting the unused compiler.
+
+| Threads | Before → after ms | Geo | Median | p90 | Wins | Drop best | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2565.06 → 2647.15 | 1.025 | 1.027 | 1.061 | 6 | 1.028 | 1448884 → 1449436 |
+| 8 | 470.62 → 473.62 | 1.006 | 1.004 | 1.071 | 10 | 1.013 | 1450204 → 1448764 |
+
+The e1b3c606 EXPLAIN pass observed JIT probe batches in 18 queries at
+1T and 19 at 8T, and JIT grouped aggregates in 15 at both settings.
+The f7c956c9 native runs recorded no checked projection or fused batches.
+
 ## 2026-12-20 — Direct LLVM probe and aggregate generation
 
 Revision e8e8cd5e. Native TPC-H SF1, CPUs 0–7, DuckDB 1.5.5, two warmups
