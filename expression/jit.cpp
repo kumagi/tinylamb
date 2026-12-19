@@ -449,6 +449,7 @@ struct JitInt64Kernels::Impl {
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   FilterFn filter{nullptr};
+  SelectFn select{}, select_nullable{};
   ProjectionFn projection{nullptr};
   ProjectionCheckedFn projection_checked{nullptr};
   double compile_ms{0};
@@ -585,10 +586,55 @@ bool JitInt64Kernels::Available() noexcept {
 #endif
 }
 #ifndef TINYLAMB_HAS_LLVM
+OptK JitInt64Kernels::CompileSelection(BO, bool) { return std::nullopt; }
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
 #else
+namespace {
+// Emits into the current LLVM module. No independent instruction stream or
+// interpreter is created between the stage declaration and llvm::IRBuilder.
+class CodegenBuilder {
+ public:
+  explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
+  void EmitSelection(llvm::CmpInst::Predicate pred, bool nullable) {
+    auto* fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64},
+                          "tinylamb_select", LFn::ExternalLinkage, {2}, {0, 1});
+    u.Entry(fn);
+    auto body = [&](Val* i, const auto& cursor) -> vector<Val*> {
+      Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
+                                 fn->getArg(4));
+      if (nullable) {
+        auto* word =
+            u.LoadAt(u.i64, fn->getArg(1), u.b.CreateLShr(i, u.I64(6)));
+        auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(i, u.I64(63)));
+        keep = u.b.CreateAnd(keep, u.b.CreateNot(u.b.CreateTrunc(bit, u.i1)));
+      }
+      // cursor <= i < capacity, including a rejected final lane. Only the
+      // prefix returned by this function is visible to the downstream op.
+      u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
+      return {u.Add(cursor[0], u.b.CreateZExt(keep, u.i64))};
+    };
+    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
+                         nullptr, "select", body);
+    u.b.CreateRet(end[0]);
+  }
+
+ private:
+  IrUnit& u;
+};
+}  // namespace
+
+OptK JitInt64Kernels::CompileSelection(BO op, bool nullable) {
+  const auto pred = CmpPred(op);
+  if (!pred) return std::nullopt;
+  return CompileInt64Kernel(
+      KKey(7, static_cast<uint8_t>(op), nullable), "tinylamb_select",
+      nullable ? &Impl::select_nullable : &Impl::select, [&](IrUnit& unit) {
+        CodegenBuilder(unit).EmitSelection(*pred, nullable);
+      });
+}
+
 OptK JitInt64Kernels::CompileFilter(BO op) {
   const auto pred = CmpPred(op);
   if (!pred) {
@@ -620,6 +666,19 @@ OptK JitInt64Kernels::CompileProjectionChecked() {
 }
 
 #endif  // TINYLAMB_HAS_LLVM
+TINYLAMB_JIT_CALL_BOUNDARY
+optional<size_t> JitInt64Kernels::Select(std::span<const int64_t> input,
+                                         std::span<const uint64_t> nulls,
+                                         int64_t literal,
+                                         std::span<uint32_t> indices) const {
+  if (!impl_ || input.size() > UINT32_MAX || indices.size() < input.size() ||
+      (!nulls.empty() && nulls.size() < (input.size() + 63) / 64))
+    return std::nullopt;
+  auto fn = nulls.empty() ? impl_->select : impl_->select_nullable;
+  if (!fn) return std::nullopt;
+  return fn(input.data(), nulls.data(), indices.data(), input.size(), literal);
+}
+
 TINYLAMB_JIT_CALL_BOUNDARY
 void JitInt64Kernels::Filter(const int64_t* input, uint8_t* output,
                              size_t count, int64_t constant) const {

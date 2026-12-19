@@ -32,6 +32,7 @@
 #include "common/regex_guard.hpp"
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/control_ir.hpp"
 #include "expression/exact_sum.hpp"
@@ -40,6 +41,45 @@
 #include "gtest/gtest.h"
 
 namespace tinylamb {
+
+TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {
+  using Op = BinaryOperation;
+  std::vector<int64_t> input(131);
+  std::iota(input.begin(), input.end(), -65);
+  std::vector<uint32_t> indices(input.size() + 1, UINT32_MAX);
+  const std::vector<uint64_t> bitmap{1ULL << 63, 1, 2};
+
+  for (Op op : {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+                Op::kGreaterThan, Op::kGreaterThanEquals}) {
+    for (bool nullable : {false, true}) {
+      auto kernel = JitInt64Kernels::CompileSelection(op, nullable);
+      ASSERT_EQ(bool(kernel), JitInt64Kernels::Available());
+      if (!kernel) continue;
+      const auto mask = nullable ? std::span<const uint64_t>(bitmap)
+                                 : std::span<const uint64_t>();
+      for (int64_t literal : {-2, 0, 1, 17}) {
+        std::vector<uint32_t> expected;
+        for (uint32_t i = 0; i < input.size(); ++i) {
+          if (nullable && ((bitmap[i / 64] >> (i % 64)) & 1)) continue;
+          auto result = TryEvaluateBinary(op, Value(input[i]), Value(literal));
+          ASSERT_TRUE(result.HasValue());
+          if (result.Value().Truthy()) expected.push_back(i);
+        }
+        auto count = kernel->Select(input, mask, literal, indices);
+        ASSERT_EQ(count, expected.size());
+        EXPECT_TRUE(
+            std::equal(expected.begin(), expected.end(), indices.begin()));
+        EXPECT_EQ(indices.back(), UINT32_MAX);
+      }
+      EXPECT_FALSE(
+          kernel->Select(input, mask, 0, std::span(indices).first(130)));
+      if (nullable)
+        EXPECT_FALSE(kernel->Select(input, mask.first(2), 0, indices));
+      EXPECT_EQ(kernel->Select({}, mask, 0, {}), 0U);
+    }
+  }
+  EXPECT_FALSE(JitInt64Kernels::CompileSelection(Op::kAdd, false));
+}
 
 TEST(JitTest, ControlProgramBranchesAndRebindsFrames) {
   struct Frame {

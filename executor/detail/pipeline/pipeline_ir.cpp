@@ -294,6 +294,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.native_stages = native_stages;
   m.interpreted_stages = interpreted_stages;
+  m.lamb_select_jit_batches =
+      lamb_select_jit_batches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   m.permitted_dop = permitted_dop;
   m.subquery_cache_hits = subquery_cache_hits.load(std::memory_order_relaxed);
@@ -2030,6 +2032,7 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << "B op_budget=" << m.operator_budget_bytes
       << "B grant_wait_ms=" << m.grant_wait_ms
       << " llvm_stages=" << m.native_stages
+      << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(oss, m.ooc);
@@ -2118,6 +2121,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << "B spill_bytes=" << m.ooc.spill_bytes
          << "B grant_wait_ms=" << m.grant_wait_ms
          << " llvm_stages=" << m.native_stages
+         << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(output, m.ooc);

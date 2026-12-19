@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/runtime_filter.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -455,7 +456,9 @@ class SpillableStoreSource final : public PipelineSource {
 // a pull-pushed per-chunk adapter without buffering across chunks.
 class FilterOp final : public PipelineOperator {
  public:
-  FilterOp(Expression predicate, Schema input_schema);
+  FilterOp(Expression predicate, Schema input_schema,
+           std::optional<LambFilterStage> stage = std::nullopt);
+  [[nodiscard]] size_t DirectJitBatches() const { return direct_batches_; }
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
@@ -496,6 +499,8 @@ class FilterOp final : public PipelineOperator {
 
  private:
   struct SharedCompiledFilter {
+    std::optional<LambFilterStage> stage;
+    int64_t literal{};
     bool always_true{false};
     bool always_false{false};
     bool has_query{false};
@@ -509,8 +514,16 @@ class FilterOp final : public PipelineOperator {
            std::shared_ptr<const SharedCompiledFilter> compiled);
   Selection* EnsureSelection();
   QuickEval ClassifyBatch(size_t n, size_t col_count);
-  bool EvalBytecodeUnselected(const DataChunk& input, bool* empty,
-                              bool* all_pass);
+  bool TryDirectSelection(const DataChunk& input);
+  size_t promotion_rows_{JitDefaultThresholdRows()};
+  size_t direct_batches_{};
+  struct Kernel {
+    bool attempted{};
+    std::optional<JitInt64Kernels> code;
+  };
+  Kernel dense_, nullable_;
+  bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
+                      bool* all_pass);
   bool BuildSelectedColumnViews(const DataChunk& chunk,
                                 std::span<const uint32_t> sel);
   void CollectSinkSelection(const BytecodeColumnSink& sink,

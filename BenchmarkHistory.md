@@ -35,6 +35,31 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — First direct LambIR integer selection, TPC-H SF1
+
+The native Release runner compared the pre-frame binary at `7b36a99f`
+with the first build containing direct integer selection, based on
+`9dbd5c5e`. The latter also includes per-execution parameter binding,
+typed results and borrowed right-hand chunks. These numbers cover all of
+those changes. Both processes used CPUs 0–7. Background OOC fuzzing
+continued and host load was 8.05 → 7.84. Each thread count ran two
+oppositely ordered pairs, one warmup and three repeats of Q1–Q22 per
+process. Totals sum per-query medians of six warm execution samples.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Drop best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2118.56 | 2118.55 | 1.005 | 1.004 | 1.039 | 10/22 | 1.006 | 1456428 / 1450864 |
+| 8 | 360.28 | 353.44 | 0.982 | 0.985 | 1.018 | 12/22 | 0.985 | 1431924 / 1430968 |
+
+All 352 pairs matched including warmups with floating tolerance 1e-8.
+There were no spills and all four gate metrics passed. Scaling was
+5.88× → 5.99×. Initial rounds including preparation averaged
+2973.84 → 3026.19 ms at 1T and 1138.80 → 1120.63 ms at 8T.
+The new `lamb_select_jit_batches` metric counted 9 completed calls on each
+of eight 1T Q21 executions (54 warm, 18 warmup). No other query or 8T
+execution invoked the kernel. The 8T change therefore cannot be credited
+to the generated filter. The older `llvm_stages` counts control flow.
+
 ## 2026-12-20 — Replay SELECT from LambIR, TPC-H SF1
 
 Compared `d53765d8` with `475178bf` using the native LLVM Release runner.

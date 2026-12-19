@@ -3668,7 +3668,8 @@ bool ExprContainsQuery(const Expression& expr) {  // NOLINT(misc-no-recursion)
   return std::ranges::any_of(ExpressionChildren(expr), ExprContainsQuery);
 }
 
-FilterOp::FilterOp(Expression predicate, Schema input_schema)
+FilterOp::FilterOp(Expression predicate, Schema input_schema,
+                   std::optional<LambFilterStage> stage)
     : predicate_(std::move(predicate)), input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledFilter>();
   compiled->has_query = ExprContainsQuery(predicate_);
@@ -3680,6 +3681,17 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema)
       compiled->always_false = true;
     }
   } else if (predicate_ && BytecodeEnabled()) {
+    // Projection pruning can change slot ordinals. Require an exact match
+    // against the actual physical input before attaching generated code.
+    if (stage && JitInt64Kernels::Available() &&
+        LambFilterStage::Match(predicate_, input_schema_) == stage) {
+      compiled->stage = stage;
+      compiled->literal = predicate_->AsBinaryExpression()
+                              .Right()
+                              ->AsConstantValue()
+                              .GetValue()
+                              .value.int_value;
+    }
     compiled->bytecode = BytecodeCompiler::Compile(
         predicate_, input_schema_, BytecodeCompiler::Context::kFilter);
     if (compiled->bytecode.has_value()) {
@@ -3717,18 +3729,47 @@ Selection* FilterOp::EnsureSelection() {
   return selection_.get();
 }
 
-bool FilterOp::EvalBytecodeUnselected(const DataChunk& input, bool* empty,
-                                      bool* all_pass) {
-  const std::optional<BytecodeProgram>& bytecode = compiled_->bytecode;
-  if (!bytecode.has_value()) {
+bool FilterOp::TryDirectSelection(const DataChunk& input) {
+  if (!compiled_->stage || input.HasSelection() || input.Size() > UINT32_MAX)
+    return false;
+  promotion_rows_ -= std::min(promotion_rows_, input.Size());
+  if (promotion_rows_ || !input.HasNamedLayout(input_schema_)) return false;
+  const auto& stage = *compiled_->stage;
+  const auto& col = input.ColumnAt(stage.column);
+  if (col.Type() != ValueType::kInt64 || col.IsConstant() || col.IsUnsigned() ||
+      col.IsHeterogeneous() || col.IntegerData().size() != input.Size())
+    return false;
+  const auto& nulls = col.NullBitmap();
+  auto& kernel = nulls.empty() ? dense_ : nullable_;
+  if (!kernel.attempted) {
+    kernel.attempted = true;
+    kernel.code =
+        JitInt64Kernels::CompileSelection(stage.comparison, !nulls.empty());
+  }
+  if (!kernel.code) return false;
+  selection_vector_.resize(input.Size());
+  auto count = kernel.code->Select(col.IntegerData(), nulls, compiled_->literal,
+                                   selection_vector_);
+  if (!count) {
+    selection_vector_.clear();
     return false;
   }
-  StatusOr<ColumnVector> batch = bytecode->TryEvaluateBatch(input);
-  if (!batch.HasValue()) {
-    return false;
-  }
+  selection_vector_.resize(*count);
+  ++direct_batches_;
+  return true;
+}
+
+bool FilterOp::EvalUnselected(PipelineContext* ctx, const DataChunk& input,
+                              bool* empty, bool* all_pass) {
   const size_t n = input.Size();
-  AppendTruthyIndices(batch.Value(), n, &selection_vector_);
+  if (!TryDirectSelection(input)) {
+    if (!compiled_->bytecode) return false;
+    auto batch = compiled_->bytecode->TryEvaluateBatch(input);
+    if (!batch.HasValue()) return false;
+    AppendTruthyIndices(batch.Value(), n, &selection_vector_);
+  } else if (ctx) {
+    ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  }
   if (selection_ != nullptr) {
     selection_->RecordEvaluated(n, selection_vector_.size());
   }
@@ -3898,9 +3939,8 @@ void FilterOp::CollectSinkSelection(const BytecodeColumnSink& sink,
   }
 }
 
-Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
-                                         DataChunk* chunk, bool* /*exhausted*/,
-                                         bool* handled) {
+Status FilterOp::ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
+                                         bool* /*exhausted*/, bool* handled) {
   *handled = false;
   if (chunk->Empty()) {
     *handled = true;
@@ -3923,7 +3963,7 @@ Status FilterOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
   if (!chunk->HasSelection()) {
     bool empty = false;
     bool all_pass = false;
-    if (!EvalBytecodeUnselected(*chunk, &empty, &all_pass)) {
+    if (!EvalUnselected(ctx, *chunk, &empty, &all_pass)) {
       return Status::kSuccess;
     }
     *handled = true;
@@ -3981,7 +4021,7 @@ Status FilterOp::Process(PipelineContext* ctx, const DataChunk& input,
   return Status::kSuccess;
 }
 
-Status FilterOp::ProcessPassThrough(PipelineContext* /*ctx*/,
+Status FilterOp::ProcessPassThrough(PipelineContext* ctx,
                                     const DataChunk& input, DataChunk* output,
                                     bool* /*exhausted*/, bool* passed_through) {
   *passed_through = false;
@@ -4001,7 +4041,7 @@ Status FilterOp::ProcessPassThrough(PipelineContext* /*ctx*/,
   if (mode == QuickEval::kBytecode) {
     bool empty = false;
     bool all_pass = false;
-    if (EvalBytecodeUnselected(input, &empty, &all_pass)) {
+    if (EvalUnselected(ctx, input, &empty, &all_pass)) {
       if (empty) {
         return Status::kSuccess;
       }
@@ -4043,6 +4083,9 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << Describe() << "\n";
   }
+  if (direct_batches_)
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "  lamb_select_jit_batches=" << direct_batches_ << "\n";
 }
 
 ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,

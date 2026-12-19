@@ -25,6 +25,26 @@
 #include "expression/statement.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
+std::optional<LambFilterStage> LambFilterStage::Match(
+    const Expression& predicate, const Schema& input) {
+  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) return {};
+  const auto& b = predicate->AsBinaryExpression();
+  if (!IsComparison(b.Op()) || !b.Left() || !b.Right() ||
+      b.Left()->Type() != TypeTag::kColumnValue ||
+      b.Right()->Type() != TypeTag::kConstantValue)
+    return {};
+  const auto& literal = b.Right()->AsConstantValue().GetValue();
+  if (literal.type != ValueType::kInt64 || literal.IsUnsigned() ||
+      literal.IsInterval() || literal.IsNull())
+    return {};
+  auto slot = high_detail::ResolveColumnExprOffset(input, b.Left());
+  if (!slot || *slot >= input.ColumnCount()) return {};
+  const auto& col = input.GetColumn(*slot);
+  if (col.Type() != ValueType::kInt64 || col.IsUnsigned() || col.IsInterval())
+    return {};
+  return LambFilterStage{*slot, b.Op()};
+}
+
 bool HighQuery::CanRetain() const {
   // Published data and recursive feedback belong to a particular activation.
   // A region may carry a plan proven against the current snapshot.
@@ -538,6 +558,13 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
       return invalid("invalid bound operands");
     if (i > output.producer && !owner[i]) return invalid("unowned region");
     const auto* scope = owner.empty() ? nullptr : owner[i];
+    if (n.filter_stage &&
+        (n.op != HighOp::kFilter || n.inputs.size() != 1 ||
+         n.inputs.front().producer >= i ||
+         n.filter_stage !=
+             LambFilterStage::Match(n.predicate,
+                                    code[n.inputs.front().producer].schema)))
+      return invalid("filter stage does not match input");
     if (n.live.size() != n.schema.ColumnCount())
       return invalid("invalid live columns");
     for (const auto& edge : n.inputs) {
@@ -782,6 +809,14 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
   AnalyzeLiveness();
   AnalyzeOrder();
   PlanConsumerHints(edit);
+  for (auto& node : nodes_) {
+    node.filter_stage.reset();
+    if (node.op == HighOp::kFilter && !node.predicate_enforced &&
+        node.inputs.size() == 1) {
+      node.filter_stage = LambFilterStage::Match(
+          node.predicate, nodes_[node.inputs.front().producer].schema);
+    }
+  }
   for (size_t i = 0; i < nodes_.size(); ++i)
     nodes_[i].working_set_bytes = WorkingSet(*this, i);
   status_ = VerifyLamb(nodes_, output_);
@@ -1667,6 +1702,8 @@ std::string HighProgram::Explain() const {
       for (const auto& t : n.transitions)
         out << " state=%" << t.state.producer << "." << t.state.result;
     }
+    if (n.filter_stage)
+      out << " select_i64=%" << i << ".1 column=" << n.filter_stage->column;
     if (n.command) {
       out << " " << StatementTypeName(n.command->opcode);
       if (n.command->mode == HighCommand::Mode::kReplay) out << " replay";

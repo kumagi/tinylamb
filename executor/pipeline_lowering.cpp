@@ -1791,8 +1791,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
     }
     if (!enforced) {
-      out->operators.push_back(
-          MakeState<FilterOp>(graph, ins.predicate, out->schema));
+      out->operators.push_back(MakeState<FilterOp>(
+          graph, ins.predicate, out->schema, ins.filter_stage));
     }
     return Status::kSuccess;
   }

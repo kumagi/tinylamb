@@ -113,7 +113,17 @@ struct HighRepeat {
 // A producer defines one ordered result space. A relation is result zero,
 // followed by one state definition per distinct aggregate update. Multiple
 // finalizers can consume the same definition without sharing runtime state.
-enum class LambType : uint8_t { kRelation, kState };
+enum class LambType : uint8_t { kRelation, kState, kSel };
+// One input block, one ordered selection in that block's row domain.
+// This stage has no observable effects until its entire batch is committed.
+struct LambFilterStage {
+  size_t column;
+  BinaryOperation comparison;
+  bool operator==(const LambFilterStage&) const = default;
+  [[nodiscard]] static std::optional<LambFilterStage> Match(
+      const Expression& predicate, const Schema& input);
+};
+
 struct LambValue {
   size_t producer, result;
   bool operator==(const LambValue&) const = default;
@@ -244,6 +254,7 @@ class HighProgram {
     size_t planned_rows{}, access_rows{};
     LambOrigin origin{};
     bool reduced_filter{};
+    std::optional<LambFilterStage> filter_stage;
     std::optional<HighRankingLimit> ranking_limit;
     std::shared_ptr<const HighTopKHint> topk_hint;
     std::shared_ptr<const CosineRangeFilter> vector_range;
@@ -282,6 +293,8 @@ class HighProgram {
 
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
+      if (index == 1 && op == HighOp::kFilter && filter_stage)
+        return LambType::kSel;
       if (op == HighOp::kReduce && bindings &&
           index <= bindings->updates.size())
         return LambType::kState;

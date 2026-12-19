@@ -61,6 +61,61 @@ const HighProgram::Node* FindInstruction(const HighProgram& high,
   return nullptr;
 }
 
+TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("direct_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  constexpr int n = 70003;
+  std::vector<Row> rows;
+  rows.reserve(n);
+  for (int i = 0; i < n; ++i)
+    rows.emplace_back(Row({i % 11 ? Value(i) : Value()}));
+  auto input = std::make_shared<ValuesPlan>(schema, std::move(rows));
+  Plan plan = std::make_shared<SelectionPlan>(
+      input,
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(7))),
+      input->GetStats());
+  std::optional<HighQuery> retained;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx, {}, &retained));
+  ASSERT_TRUE(retained);
+  const auto view = retained->program.Instructions();
+  ASSERT_EQ(view.back().ResultType(1), LambType::kSel);
+  HighProgram::Tail broken(view.begin(), view.end());
+  broken.back().filter_stage->column = 1;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  ASSERT_FALSE(graph.stages.empty());
+  ASSERT_FALSE(graph.stages.back().operators.empty());
+  auto filter = std::dynamic_pointer_cast<FilterOp>(
+      graph.stages.back().operators.front());
+  ASSERT_TRUE(filter);
+  plan.reset();
+  input.reset();
+  retained.reset();
+
+  PipelineExecutor exec(&tx, std::move(graph));
+  DataChunk batch;
+  int expected = 8;
+  while (exec.NextBatch(&batch)) {
+    for (size_t j = 0; j < batch.Size(); ++j) {
+      if (expected % 11 == 0) ++expected;
+      ASSERT_EQ(batch.RowAt(j)[0], Value(expected++));
+    }
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+  EXPECT_EQ(expected, n);
+  EXPECT_EQ(exec.Metrics().lamb_select_jit_batches, filter->DirectJitBatches());
+  if (JitInt64Kernels::Available() && BytecodeEnabled() &&
+      JitDefaultThresholdRows() <= n)
+    EXPECT_GT(filter->DirectJitBatches(), 0U);
+  else
+    EXPECT_EQ(filter->DirectJitBatches(), 0U);
+  ASSERT_SUCCESS(tx.PreCommit());
+}
+
 TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("published_" + RandomString()));
