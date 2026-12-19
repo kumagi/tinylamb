@@ -806,7 +806,8 @@ class PipelineExecutor final : public ExecutorBase {
  private:
   friend class DeferredPipelineSource;
   [[nodiscard]] Status Initialize();
-  [[nodiscard]] Status ExecuteBlockingStage(PipelineStageState* stage);
+  [[nodiscard]] Status ExecuteBlockingStages(
+      std::span<PipelineStageState> group);
   std::optional<JitBatchKernel> local_root_code_;
   const JitBatchKernel* root_code_{};
   friend struct PipelineContext::SubqueryExecuteFn;

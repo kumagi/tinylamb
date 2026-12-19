@@ -99,7 +99,8 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
       state->publication = OocHashJoinContext::Publication{build, i};
       writers.push_back(state);
       auto& stage = graph.stages.emplace_back();
-      stage.id = i;
+      // The serial case deliberately leaves diagnostic IDs unassigned.
+      if (dop != 1) stage.id = i;
       stage.source = readers.emplace_back(std::make_shared<Reader>());
       stage.sink = std::make_shared<OocHashBuildSink>(state);
       stage.ready_after = 0;
@@ -160,6 +161,164 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
       if (grouped) EXPECT_EQ(readers[4]->share, budget / 5);
     }
     EXPECT_EQ(readers[5]->opened, !fail);
+  }
+}
+
+TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
+  enum class Fault { kNone, kPull, kConsume, kCombine, kFinalize, kCancel };
+  struct Recorder final : PipelineSource, PipelineSink {
+    struct Slot {
+      std::atomic<size_t> pulls{}, consumed{};
+    };
+    std::array<Slot, 3> slots;
+    std::atomic<size_t> opens{}, inits{}, combines{}, finalizes{};
+    std::vector<std::shared_ptr<Recorder>> predecessors;
+    Fault fault{};
+    std::atomic<bool> cancel{};
+    std::atomic<size_t> eof{};
+    size_t stage{};
+
+    // Distinct retirement points force all slots across a 32-batch yield
+    // and the last slot across two. No ordering between slots is assumed.
+    static size_t Batches(size_t id) { return 34 + 17 * id; }
+    int64_t Token(size_t id, size_t batch) const {
+      return static_cast<int64_t>((stage * slots.size() + id) * 100 + batch);
+    }
+    bool SupportsParallelPull() const noexcept override { return true; }
+    bool SupportsParallelConsume() const noexcept override { return true; }
+    std::string Describe() const override { return "Recorder"; }
+    Status Init(PipelineContext*, size_t workers) override {
+      if (++inits != 1 || workers != slots.size())
+        return Status::kInvalidArgument;
+      return Status::kSuccess;
+    }
+    Status OpenParallel(PipelineContext*, size_t workers) override {
+      if (++opens != 1 || workers != slots.size())
+        return Status::kInvalidArgument;
+      for (const auto& prior : predecessors)
+        if (prior->finalizes != 1) return Status::kInvalidArgument;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+      return Status::kInvalidArgument;
+    }
+    StatusOr<bool> NextBatchParallel(PipelineContext*, size_t id,
+                                     DataChunk* out, size_t) override {
+      if (id >= slots.size()) return Status::kInvalidArgument;
+      const auto batch = slots[id].pulls++;
+      if (batch >= Batches(id)) {
+        if (++eof == slots.size() && fault == Fault::kCancel)
+          cancel.store(true);
+        return false;
+      }
+      if (fault == Fault::kPull && id == 1 && batch == 33)
+        return Status::kIOError;
+      out->Append(Row({Value(Token(id, batch))}));
+      return true;
+    }
+    Status Consume(PipelineContext*, size_t id,
+                   const DataChunk& input) override {
+      if (id >= slots.size() || input.Size() != 1)
+        return Status::kInvalidArgument;
+      const auto batch = slots[id].consumed++;
+      if (input.RowAt(0)[0] != Value(Token(id, batch)))
+        return Status::kInvalidArgument;
+      if (fault == Fault::kConsume && id == 1 && batch == 33)
+        return Status::kNoSpace;
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override {
+      if (++combines != 1) return Status::kInvalidArgument;
+      for (size_t id = 0; id < slots.size(); ++id)
+        if (slots[id].pulls != Batches(id) + 1 ||
+            slots[id].consumed != Batches(id))
+          return Status::kInvalidArgument;
+      return fault == Fault::kCombine ? Status::kTooBigData : Status::kSuccess;
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      if (combines != 1 || ++finalizes != 1) return Status::kInvalidArgument;
+      if (fault == Fault::kFinalize) return Status::kCorrupt;
+      return std::shared_ptr<PipelineSource>(std::make_shared<RowVectorSource>(
+          std::vector<Row>{Row({Value(static_cast<int64_t>(stage))})}));
+    }
+  };
+
+  for (const auto fault : {Fault::kNone, Fault::kPull, Fault::kConsume,
+                           Fault::kCombine, Fault::kFinalize, Fault::kCancel}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    PipelineGraph graph;
+    graph.requested_dop = 3;
+    graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
+    std::array<std::shared_ptr<Recorder>, 3> stages;
+    for (size_t i = 0; i < stages.size(); ++i) {
+      auto& recorder = stages[i];
+      recorder = std::make_shared<Recorder>();
+      recorder->stage = i;
+      auto& stage = graph.stages.emplace_back();
+      stage.id = i;
+      stage.source = recorder;
+      stage.sink = recorder;
+      stage.ready_after = i == 2 ? 2 : 0;
+    }
+    stages[2]->predecessors = {stages[0], stages[1]};
+    const bool early = fault == Fault::kPull || fault == Fault::kConsume;
+    auto& writer = *stages[early ? 0 : 2];
+    writer.fault = fault;
+    Transaction::ScopedThreadStatementDeadline deadline(0, &writer.cancel);
+    auto binding = std::make_shared<DeferredPipelineSource>();
+    binding->SetUpstreamStageId(2);
+    auto& output = graph.stages[2];
+    output.completion = LambValue{2, 1};
+    binding->RequireReady(LambValue::ReadyAfter(output.completion));
+    output.output_binding = binding;
+    auto& root = graph.stages.emplace_back();
+    root.id = 3;
+    root.source = binding;
+    ASSERT_EQ(graph.WaveEnd(0), 2U);
+    ASSERT_SUCCESS(graph.Verify());
+
+    PipelineExecutor exec(nullptr, std::move(graph));
+    const auto rows = DrainExecutor(&exec);
+
+    if (fault == Fault::kNone) {
+      ASSERT_SUCCESS(exec.GetStatus());
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(rows.front()[0], Value(2));
+      ASSERT_TRUE(binding->Bound());
+      for (const auto& stage : stages) {
+        EXPECT_EQ(stage->opens.load(), 1U);
+        EXPECT_EQ(stage->inits.load(), 1U);
+        EXPECT_EQ(stage->combines.load(), 1U);
+        EXPECT_EQ(stage->finalizes.load(), 1U);
+      }
+      continue;
+    }
+    EXPECT_TRUE(rows.empty());
+    if (fault == Fault::kCancel) {
+      EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+      EXPECT_EQ(writer.combines.load(), 0U);
+      EXPECT_EQ(writer.finalizes.load(), 0U);
+      EXPECT_FALSE(binding->Bound());
+      continue;
+    }
+    const auto status = fault == Fault::kPull      ? Status::kIOError
+                        : fault == Fault::kConsume ? Status::kNoSpace
+                        : fault == Fault::kCombine ? Status::kTooBigData
+                                                   : Status::kCorrupt;
+    EXPECT_EQ(exec.GetStatus(), status);
+    EXPECT_TRUE(DrainExecutor(&exec).empty());
+    EXPECT_EQ(exec.GetStatus(), status);
+    EXPECT_FALSE(binding->Bound());
+    EXPECT_EQ(stages[2]->opens.load(), early ? 0U : 1U);
+    EXPECT_EQ(writer.inits.load(), 1U);
+    EXPECT_EQ(writer.combines.load(), early ? 0U : 1U);
+    EXPECT_EQ(writer.finalizes.load(), fault == Fault::kFinalize ? 1U : 0U);
+    if (early) {
+      EXPECT_EQ(writer.slots[1].pulls.load(), 34U);
+      EXPECT_EQ(writer.slots[1].consumed.load(),
+                fault == Fault::kPull ? 33U : 34U);
+    }
   }
 }
 
