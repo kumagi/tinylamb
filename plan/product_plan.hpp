@@ -136,6 +136,8 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] std::string ToString() const override;
 
  private:
+  [[nodiscard]] size_t UnmeasuredRows() const;
+  static size_t BuildRows(const Plan& side);
   void DeriveLookupSeek();
   [[nodiscard]] std::string LookupProbeText() const;
 
@@ -157,6 +159,7 @@ class ProductPlan final : public PlanBase {
   std::optional<LookupSeek> lookup_seek_;
   Schema output_schema_;
   TableStatistics stats_;
+  size_t unmeasured_rows_{UnmeasuredRows()};
 };
 
 [[nodiscard]] size_t EstimatedJoinRowCount(

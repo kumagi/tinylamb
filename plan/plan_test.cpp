@@ -429,6 +429,63 @@ TEST_F(PlanTest, SelectionPlan) {
   // Assert -- implicit; no crash, no explicit assertions; gtest green on pass
 }
 
+TEST_F(PlanTest, HashBuildCostIgnoresLayoutGenerationSeed) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right, ctx.GetTable("Sc2"));
+  Plan a =
+      std::make_shared<FullScanPlan>(*left, TableStatistics(left->GetSchema()));
+  Plan b = std::make_shared<FullScanPlan>(
+      *right, TableStatistics(right->GetSchema()).ScaleToRows(5000));
+
+  ProductPlan join(a, {ColumnName("Sc1.c1")}, b, {ColumnName("Sc2.d1")});
+
+  EXPECT_TRUE(join.BuildLeft());
+  EXPECT_EQ(a->EmitRowCount(), 0U);
+  EXPECT_EQ(b->EmitRowCount(), 5000U);
+}
+
+TEST_F(PlanTest, UnknownJoinRowsDoNotMakeTheWiderBuildFree) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right, ctx.GetTable("Sc2"));
+  Plan a =
+      std::make_shared<FullScanPlan>(*left, TableStatistics(left->GetSchema()));
+  Plan b = std::make_shared<FullScanPlan>(*right,
+                                          TableStatistics(right->GetSchema()));
+  const std::vector<ColumnName> ak{ColumnName("Sc1.c1")};
+  const std::vector<ColumnName> bk{ColumnName("Sc2.d1")};
+  Plan joined = std::make_shared<ProductPlan>(a, ak, b, bk);
+
+  ProductPlan narrow_left(a, ak, joined, bk);
+  ProductPlan narrow_right(joined, bk, a, ak);
+
+  EXPECT_EQ(joined->EmitRowCount(), 0U);
+  EXPECT_TRUE(narrow_left.BuildLeft());
+  EXPECT_FALSE(narrow_right.BuildLeft());
+  narrow_left.PreferDynamicFilter(false);
+  EXPECT_FALSE(narrow_left.BuildLeft());
+}
+
+TEST_F(PlanTest, ZeroMatchEstimateKeepsItsBuildWeight) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right, ctx.GetTable("Sc2"));
+  Plan a = std::make_shared<FullScanPlan>(
+      *left, TableStatistics(left->GetSchema()).ScaleToRows(100));
+  Plan b = std::make_shared<FullScanPlan>(
+      *right, TableStatistics(right->GetSchema()).ScaleToRows(100));
+  const std::vector<ColumnName> ak{ColumnName("Sc1.c1")};
+  const std::vector<ColumnName> bk{ColumnName("Sc2.d1")};
+  Plan empty = std::make_shared<ProductPlan>(
+      a, ak, b, bk, HashJoinMode::kInMemory, size_t{0});
+
+  ProductPlan join(a, ak, empty, bk);
+
+  ASSERT_EQ(empty->EmitRowCount(), 0U);
+  EXPECT_FALSE(join.BuildLeft());
+}
+
 TEST_F(PlanTest, HashJoinPlanConstructionSmokeTest) {
   // Arrange -- begin context, get Sc1 and Sc2 tables, empty statistics
   TableStatistics ts((Schema()));

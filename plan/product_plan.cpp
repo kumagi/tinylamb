@@ -50,30 +50,6 @@ bool StatsUnmeasured(const TableStatistics& st) {
   return true;
 }
 
-size_t BuildWeight(const Plan& side) {
-  if (!side) {
-    return 0;
-  }
-  size_t rows = side->EmitRowCount();
-  if (rows == 0) {
-    const Table* tbl = side->ScanSource();
-    if (tbl == nullptr || !StatsUnmeasured(side->GetStats())) {
-      return 0;
-    }
-    if (const uint64_t cr = tbl->BackingColumnarRowCount(); cr > 0) {
-      rows = static_cast<size_t>(cr);
-    } else if (const auto dir = tbl->GetCleanPageDirectory();
-               dir != nullptr && !dir->page_ids.empty()) {
-      rows = dir->page_ids.size() * 64;
-    } else if (const uint64_t g = tbl->LayoutGeneration(); g > 0) {
-      rows = static_cast<size_t>(std::max<uint64_t>(1, g / 2));
-    } else {
-      rows = tbl->FirstPageId() != tbl->LastPageId() ? 128 : 1;
-    }
-  }
-  return SatMul(rows, std::max<size_t>(1, side->GetSchema().ColumnCount()));
-}
-
 TableStatistics CrossStats(const TableStatistics& l, const TableStatistics& r) {
   TableStatistics ans(l * r.Rows());
   ans.Concat(r * l.Rows());
@@ -480,10 +456,63 @@ bool ProductPlan::HasExplicitBuildSide() const noexcept {
          dynamic_filter_;
 }
 
+// Keep this cost hint separate from cardinality. A parent must not price a
+// join of unmeasured inputs as a free, empty build. Compute it bottom-up so
+// comparing orientations never walks the candidate subtree again.
+size_t ProductPlan::UnmeasuredRows() const {
+  if (!right_src_ || !StatsUnmeasured(stats_) ||
+      (left_src_->EmitRowCount() && right_src_->EmitRowCount()))
+    return 0;
+  const size_t left = BuildRows(left_src_);
+  if (IsSemiOrAnti(kind_)) return left;
+  const size_t right = BuildRows(right_src_);
+  if (!left || !right) return 0;
+  return left_cols_.empty() ? SatMul(left, right) : std::max(left, right);
+}
+
+size_t ProductPlan::BuildRows(const Plan& side) {
+  if (!side) {
+    return 0;
+  }
+  size_t rows = side->EmitRowCount();
+  if (rows == 0) {
+    if (side->NodeKind() == PlanKind::kProduct)
+      return static_cast<const ProductPlan&>(*side).unmeasured_rows_;
+    const Table* tbl = side->ScanSource();
+    if (tbl == nullptr || !StatsUnmeasured(side->GetStats())) {
+      return 0;
+    }
+    if (const uint64_t cr = tbl->BackingColumnarRowCount(); cr > 0) {
+      rows = static_cast<size_t>(cr);
+    } else if (const auto dir = tbl->GetCleanPageDirectory();
+               dir != nullptr && !dir->page_ids.empty()) {
+      rows = SatMul(dir->page_ids.size(), size_t{64});
+    } else {
+      // LayoutGeneration includes a per-incarnation seed, not a row count.
+      rows = tbl->FirstPageId() != tbl->LastPageId() ? 128 : 1;
+    }
+  }
+  return rows;
+}
+
 bool ProductPlan::BuildLeft() const noexcept {
-  return !ForcesRightBuild(kind_, right_tbl_, left_cols_.empty()) &&
-         (dynamic_filter_ ? dynamic_filter_build_left_
-                          : BuildWeight(left_src_) < BuildWeight(right_src_));
+  if (ForcesRightBuild(kind_, right_tbl_, left_cols_.empty())) return false;
+  if (dynamic_filter_) return dynamic_filter_build_left_;
+  auto weight = [](const Plan& side) {
+    return SatMul(BuildRows(side),
+                  std::max<size_t>(1, side->GetSchema().ColumnCount()));
+  };
+  const auto left = weight(left_src_);
+  const auto right = weight(right_src_);
+  if (left != right) return left < right;
+  // With equal projected footprints and no statistics, prefer the cheaper
+  // source scan before the probe can start. Keep the usual right tie-break
+  // for measured inputs and for equal source widths.
+  const auto* l = left_src_->ScanSource();
+  const auto* r = right_src_->ScanSource();
+  return l && r && StatsUnmeasured(left_src_->GetStats()) &&
+         StatsUnmeasured(right_src_->GetStats()) &&
+         l->GetSchema().ColumnCount() < r->GetSchema().ColumnCount();
 }
 
 bool ProductPlan::IsOrderedBy(const Exprs& /*expressions*/,

@@ -132,6 +132,15 @@ non-null/NULL 件数、NDV、typed histogram の範囲を読んで結合行数�
 非 NULL の一致は 0。NULL-safe equality の場合だけ NULL 件数の積を加えます。
 複数キーの補正は `EstimateEquijoinSelectivity` の指数バックオフを使います。
 
+`ProductPlan::BuildLeft` は構築側が固定されていない場合に行数と列数で両辺を比較します。
+統計が未収集の走査には列ストアの行数、ページ一覧、単一ページかどうかの順で
+概算を求めます。`LayoutGeneration` は表ごとの初期値を含むため行数には使いません。
+未収集の入力を持つ等結合には両辺の概算の大きい方を引き継ぎます。この値は親の
+構築側選択にだけ使い、LambIR の推定行数や空集合の根拠には使いません。
+両辺の行数が正で一致件数が 0 と推定された場合、その 0 を維持します。
+未収集の走査同士で射影後の推定サイズが等しければ、構築を先に終えられるよう
+元の表の列が少ない側を優先し、元の列数も同じなら右を使います。
+
 `TableStatistics::EstimateDistinctRows` は GROUP BY / DISTINCT / incremental sort の
 共通推定です。NULL を一つの distinct 値として数え、重複キーを除き、NDV の降順に
 指数 1, 1/2, 1/4, … で合成して入力行数で上限を設定します。
