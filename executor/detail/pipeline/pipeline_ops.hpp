@@ -416,8 +416,7 @@ class ParallelTableScanSource final : public PipelineSource {
   size_t effective_morsel_pages_{8};
   std::vector<LSTableSlice> lstable_slices_;
   mutable std::atomic<size_t> next_lstable_block_{0};
-  uint64_t lstable_fast_generation_{0};
-  page_id_t lstable_fast_first_pid_{0};
+  relational_detail::ColumnarSnapshotGuard lstable_snapshot_{};
   std::optional<SearchHint> search_hint_;
   bool used_search_index_{false};
   std::vector<Row> search_rows_;

@@ -1977,6 +1977,16 @@ TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 
   TransactionContext ro2 = db->BeginReadOnlyContext();
+  const relational_detail::ColumnarSnapshotGuard snapshot{
+      tbl.LayoutGeneration(), tbl.FirstPageId()};
+  ASSERT_TRUE(snapshot.AllVisible(tbl, ro2.txn_));
+  auto stale = snapshot;
+  ++stale.generation;
+  EXPECT_FALSE(stale.AllVisible(tbl, ro2.txn_));
+  stale = snapshot;
+  ++stale.first_pid;
+  EXPECT_FALSE(stale.AllVisible(tbl, ro2.txn_));
+
   ParallelTableScanSource direct_src(&tbl, schema);
   PipelineContext pctx2(&ro2, QueryMemoryGrant(), 1);
   ASSERT_EQ(direct_src.OpenParallel(&pctx2, 1), Status::kSuccess);
@@ -1998,7 +2008,9 @@ TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
                             Value(1.5), Value("updated")}))
                 .GetStatus(),
             Status::kSuccess);
+  EXPECT_FALSE(snapshot.AllVisible(tbl, mut_ctx.txn_));
   ASSERT_EQ(mut_ctx.PreCommit(), Status::kSuccess);
+  EXPECT_FALSE(snapshot.AllVisible(tbl, ro2.txn_));
 
   while (true) {
     ASSIGN_OR_ASSERT_FAIL(

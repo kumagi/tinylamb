@@ -31,6 +31,16 @@ struct SelectSource;
 
 namespace tinylamb::relational_detail {
 
+struct ColumnarSnapshotGuard {
+  uint64_t generation;
+  page_id_t first_pid;
+  [[nodiscard]] static bool Clean(const Transaction& txn) noexcept;
+  [[nodiscard]] bool MatchesLayout(const Table& table) const noexcept;
+  [[nodiscard]] bool AllVisible(const Table& table,
+                                const Transaction& txn) const noexcept;
+  bool operator==(const ColumnarSnapshotGuard&) const = default;
+};
+
 // Execution-local proof for a complete, unchanged columnar snapshot.
 // A missing proof never means that the relation is empty.
 [[nodiscard]] std::optional<uint64_t> SnapshotRowCount(const Table& table,

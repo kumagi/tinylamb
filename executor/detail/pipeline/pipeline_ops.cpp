@@ -143,9 +143,11 @@ struct ScanBatchedRejectCounts {
   }
 };
 
-bool IsCleanReadOnlySnapshot(const Transaction& txn) noexcept {
-  return (txn.IsReadOnly() || txn.WriteSetEmpty()) &&
-         !txn.HasAnyPageVersionChains();
+using relational_detail::ColumnarSnapshotGuard;
+
+ColumnarSnapshotGuard SnapshotOf(const LSTableStore& store) noexcept {
+  return {store.layout_generation.load(std::memory_order_acquire),
+          store.first_pid};
 }
 
 bool HasAnyNullWord(std::span<const uint64_t> words) noexcept {
@@ -1789,8 +1791,8 @@ std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
 bool ParallelTableScanSource::RejectedByIntegerMembership(
     const Transaction& txn) const noexcept {
   return lstable_store_ != nullptr && !lstable_store_->is_block_lazy &&
-         !txn.HasAnyPageVersionChains() &&
-         lstable_store_->layout_generation == table_->LayoutGeneration() &&
+         lstable_store_->uncommitted_owner_txn == 0 &&
+         SnapshotOf(*lstable_store_).AllVisible(*table_, txn) &&
          std::ranges::any_of(peek_compares_, [&](const auto& compare) {
            return compare.op == BinaryOperation::kEquals &&
                   !lstable_store_->MayContainInteger(compare.column,
@@ -1838,12 +1840,11 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   std::shared_ptr<const LSTableStore> scheduling_store = lstable_store_;
-  if (!scheduling_store && IsCleanReadOnlySnapshot(txn)) {
+  if (!scheduling_store && ColumnarSnapshotGuard::Clean(txn)) {
     scheduling_store = table_->GetProjectedLSTableStore();
     if (scheduling_store != nullptr &&
         (scheduling_store->uncommitted_owner_txn != 0 ||
-         scheduling_store->layout_generation != table_->LayoutGeneration() ||
-         scheduling_store->first_pid != table_->FirstPageId())) {
+         !SnapshotOf(*scheduling_store).MatchesLayout(*table_))) {
       scheduling_store.reset();
     }
   }
@@ -1900,9 +1901,9 @@ std::optional<size_t> ParallelTableScanSource::MaxParallelWorkers(
   // Small TLCS tables with runtime filters run best single-threaded via
   // BeginFullScan, preserving late materialization without warming LSTable.
   if (table_ != nullptr && row_filter_ == nullptr && HasRuntimeFilters()) {
-    if (const auto tlcs = table_->GetBackingTlcsStore();
-        tlcs != nullptr && tlcs->TotalRows() < 65536 &&
-        IsCleanReadOnlySnapshot(ctx->txn->txn_)) {
+    if (auto rows =
+            relational_detail::SnapshotRowCount(*table_, ctx->txn->txn_);
+        rows && *rows < 65536) {
       return size_t{1};
     }
   }
@@ -1920,7 +1921,7 @@ Status ParallelTableScanSource::Open(PipelineContext* ctx) {
 void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
   lstable_store_.reset();
   rejected_by_membership_ = false;
-  if (table_ == nullptr || !IsCleanReadOnlySnapshot(txn)) {
+  if (table_ == nullptr || !ColumnarSnapshotGuard::Clean(txn)) {
     return;
   }
   std::vector<slot_t> needed;
@@ -1949,10 +1950,10 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
       (row_filter_ && !HasOnlySimplePredicates(*row_filter_));
   lstable_store_ = GetOrBuildLSTableStore(
       txn, *table_, true, projection_ ? &needed : nullptr, allow_block_lazy);
-  if (lstable_store_ != nullptr &&
-      (lstable_store_->uncommitted_owner_txn != 0 ||
-       lstable_store_->layout_generation != table_->LayoutGeneration() ||
-       lstable_store_->first_pid != table_->FirstPageId())) {
+  if (!lstable_store_) return;
+  lstable_snapshot_ = SnapshotOf(*lstable_store_);
+  if (lstable_store_->uncommitted_owner_txn != 0 ||
+      !lstable_snapshot_.MatchesLayout(*table_)) {
     lstable_store_.reset();
   }
   rejected_by_membership_ = RejectedByIntegerMembership(txn);
@@ -1964,10 +1965,9 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
       lstable_store_->is_block_lazy || lstable_store_->blocks.empty() ||
       lstable_store_->has_unsigned_column ||
       !composite_runtime_filters_.empty() || !typed_decode_ok_ ||
-      !IsCleanReadOnlySnapshot(txn) || table_->RowsRewrittenInPlace() ||
       lstable_store_->uncommitted_owner_txn != 0 ||
-      lstable_store_->layout_generation != table_->LayoutGeneration() ||
-      lstable_store_->first_pid != table_->FirstPageId()) {
+      !lstable_snapshot_.AllVisible(*table_, txn) ||
+      SnapshotOf(*lstable_store_) != lstable_snapshot_) {
     return false;
   }
   const size_t col_count = output_schema_.ColumnCount();
@@ -2081,6 +2081,9 @@ void ParallelTableScanSource::AttachFiltersToIterator(Iterator* iter) const {
 
 Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
                                              size_t worker_count) {
+  // A scheduling probe may have omitted all morsels on a negative lookup.
+  // Rebuild if Open no longer has that visibility proof.
+  if (rejected_by_membership_) morsels_built_ = false;
   lstable_store_.reset();
   rejected_by_membership_ = false;
   use_full_scan_tlcs_ = false;
@@ -2090,8 +2093,7 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   search_positions_.clear();
   search_cursor_ = 0;
   next_lstable_block_.store(0, std::memory_order_relaxed);
-  lstable_fast_generation_ = 0;
-  lstable_fast_first_pid_ = 0;
+  lstable_snapshot_ = {};
   if (search_hint_.has_value() && table_ != nullptr && ctx != nullptr &&
       ctx->txn != nullptr &&
       search_hint_->index_pos < table_->SearchIndexCount() &&
@@ -2179,9 +2181,6 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   }
   if (!rejected_by_membership_ && CanUseLSTableFastPath(ctx->txn->txn_)) {
     lstable_fast_path_ = true;
-    lstable_fast_generation_ =
-        lstable_store_->layout_generation.load(std::memory_order_acquire);
-    lstable_fast_first_pid_ = lstable_store_->first_pid;
   }
   opened_ = true;
   return Status::kSuccess;
@@ -2199,8 +2198,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
   next_lstable_block_.store(0, std::memory_order_relaxed);
-  lstable_fast_generation_ = 0;
-  lstable_fast_first_pid_ = 0;
+  lstable_snapshot_ = {};
   morsel_status_ = Status::kSuccess;
   opened_ = false;
   active_workers_ = 1;
@@ -3202,11 +3200,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
   const size_t chunk_cap = std::min(max_rows, kDefaultVectorSize);
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    if (!IsCleanReadOnlySnapshot(txn) || table_->RowsRewrittenInPlace() ||
-        lstable_store_->layout_generation.load(std::memory_order_acquire) !=
-            lstable_fast_generation_ ||
-        table_->LayoutGeneration() != lstable_fast_generation_ ||
-        table_->FirstPageId() != lstable_fast_first_pid_) {
+    if (!lstable_snapshot_.AllVisible(*table_, txn) ||
+        SnapshotOf(*lstable_store_) != lstable_snapshot_) {
       if (active_workers_ == 1 && !w.lstable_started && !w.has_lstable_block &&
           out->Empty()) {
         Status ms = Status::kSuccess;

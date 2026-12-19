@@ -60,14 +60,27 @@
 #include "type/value.hpp"
 
 namespace tinylamb::relational_detail {
+bool ColumnarSnapshotGuard::Clean(const Transaction& txn) noexcept {
+  return !txn.IsFailed() && (txn.IsReadOnly() || txn.WriteSetEmpty()) &&
+         !txn.HasAnyPageVersionChains();
+}
+
+bool ColumnarSnapshotGuard::MatchesLayout(const Table& table) const noexcept {
+  return generation == table.LayoutGeneration() &&
+         first_pid == table.FirstPageId();
+}
+
+bool ColumnarSnapshotGuard::AllVisible(const Table& table,
+                                       const Transaction& txn) const noexcept {
+  return Clean(txn) && !table.RowsRewrittenInPlace() && MatchesLayout(table);
+}
+
 std::optional<uint64_t> SnapshotRowCount(const Table& table,
                                          const Transaction& txn) {
-  if (txn.IsFailed() || !(txn.IsReadOnly() || txn.WriteSetEmpty()) ||
-      txn.HasAnyPageVersionChains() || table.RowsRewrittenInPlace())
-    return std::nullopt;
   const auto store = table.GetBackingTlcsStore();
-  if (!store || store->LayoutGeneration() != table.LayoutGeneration() ||
-      store->FirstPageId() != table.FirstPageId())
+  if (!store ||
+      !ColumnarSnapshotGuard{store->LayoutGeneration(), store->FirstPageId()}
+           .AllVisible(table, txn))
     return std::nullopt;
   return store->TotalRows();
 }
