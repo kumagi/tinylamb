@@ -1454,36 +1454,6 @@ bool TableHasIndex(const Table& tbl, SV lowered) {
          any(tbl.VectorIndexCount(),
              [&](size_t i) { return tbl.GetVectorIndex(i).sc.name_; });
 }
-StatusOr<Schema> MaterializeQueryRows(
-    Txn& ctx, const SelectStatement& query,
-    const PipelineContext::SubqueryExecuteFn& subq_exec, vector<Row>* rows,
-    Str* err) {
-  auto res = subq_exec(ctx, query, nullptr);
-  if (!res) {
-    return MaterializeFailure(res.GetStatus(), err);
-  }
-  auto rel = res.MoveValue();
-  RETURN_IF_FAIL(
-      rel.ForEachRow([rows](Row r) { rows->push_back(std::move(r)); }));
-  return std::move(rel.schema);
-}
-Status InsertCoercedRows(Table& table, Transaction& txn, vector<Row>* rows,
-                         bool skip_null, Str* err) {
-  const Schema& sc = table.GetSchema();
-  for (Row& row : *rows) {
-    for (size_t i = 0; i < row.Count() && i < sc.ColumnCount(); ++i) {
-      const Column& col = sc.GetColumn(i);
-      if (skip_null && (row[i].IsNull() || col.Type() == VT::kNull)) {
-        continue;
-      }
-      if (Status st = col.ValidateAndCoerceValue(&row[i]); st != kOk) {
-        return err != nullptr ? PropagateErr(err, st) : st;
-      }
-    }
-    RETURN_IF_FAIL(table.Insert(txn, row).GetStatus());
-  }
-  return kOk;
-}
 // Gives the STRUCT parts of `part` the field names `v` spells (engine type
 // names upper-case them or leave them out).
 void NameFieldsLike(Column* part, const Value& v) {
@@ -1510,44 +1480,94 @@ void NameFieldsLike(Column* part, const Value& v) {
   (void)part->SetNestedColumns(std::move(kids));  // same shape: cannot fail
 }
 
-// The recorded ARRAY type of derived column `col` from the element type
-// names of its values: non-empty arrays must agree (an empty literal names
-// INT64), and the type must be one a column can record. nullopt otherwise.
-std::optional<Column> ArrayTypeOfValues(const vector<Row>& rows, size_t col) {
-  std::optional<Str> filled, empty;
-  const Value* named = nullptr;
-  for (const Row& row : rows) {
-    if (col >= row.Count() || !row[col].IsArray()) {
-      continue;
+// O(columns) facts for CTAS and materialized views. Keep field names from
+// the first populated array, never the array's elements or a sample row.
+struct DerivedColumnFacts {
+  VT first_nn{VT::kNull};
+  bool saw_num{}, saw_dbl{}, any_iv{}, any_u{};
+  bool populated{}, incompatible{};
+  optional<Str> element;
+  optional<Column> array_type;
+
+  void Observe(const Value& v) {
+    any_iv |= v.IsInterval();
+    any_u |= v.IsUnsigned();
+    if (v.IsNull()) return;
+    if (first_nn == VT::kNull) first_nn = v.type;
+    saw_num |= v.type == VT::kNumeric;
+    saw_dbl |= v.type == VT::kDouble;
+    if (!v.IsArray() || incompatible) return;
+    // Empty literals can advertise a default type. Prefer the first
+    // non-empty array and require all later non-empty arrays to agree.
+    const bool filled = !v.ArrayElements().empty();
+    if (!filled && element) return;
+    if (populated) {
+      incompatible = *element != v.ArrayElementSqlType();
+      if (incompatible) array_type.reset();
+      return;
     }
-    const Value& v = row[col];
-    std::optional<Str>& seen = v.ArrayElements().empty() ? empty : filled;
-    if (seen.has_value() && *seen != v.ArrayElementSqlType()) {
-      if (&seen == &filled) {
-        return std::nullopt;
+    populated = filled;
+    element = v.ArrayElementSqlType();
+    array_type = Column::OfRuntimeSqlTypeName("ARRAY<" + *element + ">");
+    if (filled && array_type) NameFieldsLike(&*array_type, v);
+  }
+};
+
+struct DerivedTableInput {
+  Schema schema;
+  vector<DerivedColumnFacts> facts;
+  Executor source;
+  int64_t rows{};
+
+  Status Stage(Txn& ctx, const SelectStatement& query,
+               const PipelineContext::SubqueryExecuteFn& inputs, bool infer,
+               Str* err) {
+    auto staged = inputs.StageInput(
+        ctx, query,
+        [&](DataChunk& batch) -> Status {
+          if (!infer) return kOk;
+          if (facts.empty()) facts.resize(schema.ColumnCount());
+          for (size_t c = 0; c < std::min(facts.size(), batch.ColumnCount());
+               ++c) {
+            const auto& col = batch.ColumnAt(c);
+            for (size_t r = 0; r < batch.Size(); ++r)
+              facts[c].Observe(col.ValueAt(batch.MapRowIndex(r)));
+          }
+          return kOk;
+        },
+        &schema);
+    if (!staged) return MaterializeFailure(staged.GetStatus(), err);
+    source = staged.MoveValue();
+    if (infer && facts.empty()) facts.resize(schema.ColumnCount());
+    return kOk;
+  }
+
+  Status InsertInto(Table& table, Transaction& txn, bool skip_null, Str* err) {
+    const Schema& sc = table.GetSchema();
+    DataChunk batch;
+    while (source->NextBatch(&batch)) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        if ((r & 255U) == 0) RETURN_IF_FAIL(txn.CheckStatementTimeout());
+        Row row = batch.RowAt(r);
+        for (size_t i = 0; i < row.Count() && i < sc.ColumnCount(); ++i) {
+          const Column& col = sc.GetColumn(i);
+          if (skip_null && (row[i].IsNull() || col.Type() == VT::kNull))
+            continue;
+          if (Status st = col.ValidateAndCoerceValue(&row[i]); st != kOk)
+            return err != nullptr ? PropagateErr(err, st) : st;
+        }
+        RETURN_IF_FAIL(table.Insert(txn, row).GetStatus());
+        ++rows;
       }
-      continue;
     }
-    seen = v.ArrayElementSqlType();
-    if (named == nullptr && !v.ArrayElements().empty()) {
-      named = &v;
-    }
+    return source->GetStatus();
   }
-  const std::optional<Str>& element = filled.has_value() ? filled : empty;
-  if (!element.has_value()) {
-    return std::nullopt;
-  }
-  std::optional<Column> c =
-      Column::OfRuntimeSqlTypeName("ARRAY<" + *element + ">");
-  if (c.has_value() && named != nullptr) {
-    NameFieldsLike(&*c, *named);
-  }
-  return c;
-}
+};
 
 StatusOr<vector<Column>> InferDerivedColumns(
-    const Schema& src_schema, const vector<Row>& rows, bool first_col_pk,
-    Str* err, const SelectStatement* query = nullptr) {
+    const DerivedTableInput& input, bool first_col_pk, Str* err,
+    const SelectStatement* query = nullptr) {
+  const auto& src_schema = input.schema;
   vector<Column> cols;
   cols.reserve(src_schema.ColumnCount());
   std::unordered_set<Str> seen;
@@ -1560,28 +1580,12 @@ StatusOr<vector<Column>> InferDerivedColumns(
     if (!seen.insert(Low(name)).second) {
       return FailInv(err, "duplicate column name: " + name);
     }
-    bool saw_num = false, saw_dbl = false, any_iv = false, any_u = false;
-    VT first_nn = VT::kNull;
-    for (const Row& row : rows) {
-      if (i >= row.Count()) {
-        continue;
-      }
-      const Value& v = row[i];
-      any_iv |= v.IsInterval();
-      any_u |= v.IsUnsigned();
-      if (v.IsNull()) {
-        continue;
-      }
-      if (first_nn == VT::kNull) {
-        first_nn = v.type;
-      }
-      saw_num |= v.type == VT::kNumeric;
-      saw_dbl |= v.type == VT::kDouble;
-    }
+    const auto& fact = input.facts[i];
+    const VT first_nn = fact.first_nn;
     VT vt = src.Type();
     if (vt == VT::kNull) {
       vt = first_nn == VT::kNull ? VT::kVarChar : first_nn;
-    } else if (vt == VT::kDouble && saw_num && !saw_dbl) {
+    } else if (vt == VT::kDouble && fact.saw_num && !fact.saw_dbl) {
       vt = VT::kNumeric;
     }
     if (vt == VT::kVarChar) {
@@ -1605,7 +1609,7 @@ StatusOr<vector<Column>> InferDerivedColumns(
         Constraint(first_col_pk && i == 0 ? Constraint::kPrimaryKey
                                           : Constraint::kNothing));
     dst.SetIntegerBits(src.IntegerBits());
-    dst.SetUnsigned(src.IsUnsigned() || any_u);
+    dst.SetUnsigned(src.IsUnsigned() || fact.any_u);
     dst.SetDeclaredNumericKind(src.GetDeclaredNumericKind());
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
     dst.SetTextDomain(src.GetTextDomain());
@@ -1616,11 +1620,11 @@ StatusOr<vector<Column>> InferDerivedColumns(
     if (src.IsVector()) {
       dst.SetVectorDimension(src.VectorDimension());
     }
-    dst.SetInterval(src.IsInterval() || any_iv);
+    dst.SetInterval(src.IsInterval() || fact.any_iv);
     if (src.HasNestedType() && vt == src.Type()) {
       RETURN_IF_FAIL(dst.SetNestedColumns(src.NestedColumns()));
     } else if (vt == VT::kArray) {
-      if (const std::optional<Column> typed = ArrayTypeOfValues(rows, i)) {
+      if (const auto& typed = fact.array_type) {
         RETURN_IF_FAIL(dst.SetNestedColumns(typed->NestedColumns()));
       }
     }
@@ -2838,13 +2842,13 @@ ExecOr SqlEngine::ExecuteCreateTable(
   if (replace && !drop_existing) {
     RETURN_IF_FAIL(drop_target(false));
   }
-  vector<Row> rows;
+  DerivedTableInput input;
   vector<Column> columns =
       create.IsAsSelect() ? vector<Column>{} : create.Columns();
   if (create.IsAsSelect()) {
-    ASSIGN_OR_RETURN(Schema, mat_schema,
-                     MaterializeQueryRows(ctx, *create.AsQuery(), inputs, &rows,
-                                          &last_error_));
+    RETURN_IF_FAIL(input.Stage(ctx, *create.AsQuery(), inputs,
+                               create.Columns().empty(), &last_error_));
+    const auto& mat_schema = input.schema;
     if (!create.Columns().empty()) {
       if (mat_schema.ColumnCount() != create.Columns().size()) {
         return FailInvCode(&last_error_,
@@ -2862,8 +2866,8 @@ ExecOr SqlEngine::ExecuteCreateTable(
     } else {
       ASSIGN_OR_RETURN(
           vector<Column>, inferred,
-          InferDerivedColumns(mat_schema, rows, CompliancePrimaryKeyMode(),
-                              &last_error_, create.AsQuery().get()));
+          InferDerivedColumns(input, CompliancePrimaryKeyMode(), &last_error_,
+                              create.AsQuery().get()));
       columns = std::move(inferred);
     }
   }
@@ -2911,12 +2915,11 @@ ExecOr SqlEngine::ExecuteCreateTable(
                     IndexMode::kUnique)));
   }
   if (create.IsAsSelect()) {
-    RETURN_IF_FAIL(
-        InsertCoercedRows(table, ctx.txn_, &rows, true, &last_error_));
-    if (!rows.empty()) {
+    RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, true, &last_error_));
+    if (input.rows != 0) {
       table.RebuildLSTableStore(ctx.txn_);
       if (!is_temp) {
-        table.AddPendingColumnarRows(static_cast<uint64_t>(rows.size()));
+        table.AddPendingColumnarRows(static_cast<uint64_t>(input.rows));
         ctx.NoteBulkInsertTable(target);
       }
     }
@@ -2934,7 +2937,7 @@ ExecOr SqlEngine::ExecuteCreateTable(
     ctx.EraseCachedRelation(name);
     ctx.EraseCachedRelation(target);
   }
-  return TagResult("CREATE TABLE", static_cast<int64_t>(rows.size()));
+  return TagResult("CREATE TABLE", input.rows);
 }
 
 ExecOr SqlEngine::ExecuteInsert(
@@ -3020,8 +3023,7 @@ ExecOr SqlEngine::ExecuteInsert(
     }
     clear_plan_cache_candidate();
     auto staged = inputs.StageInput(
-        ctx, *insert.Query(),
-        [&](const DataChunk& batch, DataChunk* out) -> Status {
+        ctx, *insert.Query(), [&](DataChunk& batch) -> Status {
           vector<ColumnVector> columns;
           columns.reserve(width);
           for (size_t c = 0; c < width; ++c)
@@ -3037,7 +3039,7 @@ ExecOr SqlEngine::ExecuteInsert(
                          ? StatusError(st.GetCode(), last_error_)
                          : st;
           }
-          out->AdoptColumns(std::move(columns), batch.Size());
+          batch.AdoptColumns(std::move(columns), batch.Size());
           return kOk;
         });
     if (!staged) return MaterializeFailure(staged.GetStatus(), &last_error_);
@@ -3526,21 +3528,18 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
       return v.GetStatus();
     }
   }
-  vector<Row> rows;
+  DerivedTableInput input;
+  RETURN_IF_FAIL(input.Stage(ctx, *create.Query(), inputs, true, &last_error_));
   ASSIGN_OR_RETURN(
-      Schema, mat_schema,
-      MaterializeQueryRows(ctx, *create.Query(), inputs, &rows, &last_error_));
-  ASSIGN_OR_RETURN(vector<Column>, cols,
-                   InferDerivedColumns(mat_schema, rows, false, &last_error_,
-                                       create.Query().get()));
+      vector<Column>, cols,
+      InferDerivedColumns(input, false, &last_error_, create.Query().get()));
   ASSIGN_OR_RETURN(Table, table,
                    database_->CreateTable(ctx, Schema(name, std::move(cols))));
-  RETURN_IF_FAIL(InsertCoercedRows(table, ctx.txn_, &rows, false, nullptr));
+  RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, false, nullptr));
   // Persist defining text last so a failed CREATE leaves the name free.
   RETURN_IF_FAIL(
       database_->PutMaterializedViewDefinition(ctx, name, create.QueryText()));
-  return TagResult("CREATE MATERIALIZED VIEW",
-                   static_cast<int64_t>(rows.size()));
+  return TagResult("CREATE MATERIALIZED VIEW", input.rows);
 }
 
 ExecOr SqlEngine::ExecuteDropMaterializedView(

@@ -2873,6 +2873,81 @@ TEST_F(SqlEngineExtraTest, MultiplePrimaryKeysAndBodylessTvfRejected) {
   EXPECT_FALSE(bodyless_tvf.HasValue());
 }
 
+TEST_F(SqlEngineExtraTest, CtasAndMatViewShareSpilledBatchesAndTypeFacts) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] { budget.SetTestAlwaysSpill(forced); });
+  const auto before = budget.TempBytesUsed();
+  budget.SetTestAlwaysSpill(true);
+
+  ExpectQuery(
+      "CREATE TABLE data AS SELECT n, IF(n=1025, ['last'], []) AS a "
+      "FROM UNNEST(GENERATE_ARRAY(1, 1025)) AS n",
+      {Row({Value("CREATE TABLE"), Value(1025)})});
+  ExpectQuery(
+      "CREATE MATERIALIZED VIEW saved AS SELECT n, a FROM data WHERE n=1025",
+      {Row({Value("CREATE MATERIALIZED VIEW"), Value(1)})});
+  ExpectQuery("CREATE TABLE no_data AS SELECT n FROM data WHERE FALSE",
+              {Row({Value("CREATE TABLE"), Value(0)})});
+
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+  ExpectQuery("SELECT n, a[OFFSET(0)] FROM saved",
+              {Row({Value(1025), Value("last")})});
+  ExpectScalar("SELECT COUNT(*) FROM no_data", Value(0));
+  ExpectError("INSERT INTO data VALUES (1026, [1])");
+}
+
+TEST_F(SqlEngineExtraTest, FailedCtasStageKeepsReplacementTarget) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto limit = budget.TempLimitBytes();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] {
+    budget.SetTestTempLimitBytes(limit);
+    budget.SetTestAlwaysSpill(forced);
+  });
+  const auto before = budget.TempBytesUsed();
+  budget.SetTestAlwaysSpill(true);
+  budget.SetTestTempLimitBytes(1);
+
+  auto full = engine_->Prepare(
+      *context_,
+      "CREATE OR REPLACE TABLE t AS SELECT n, n AS b, n AS c, n AS d "
+      "FROM UNNEST(GENERATE_ARRAY(1, 16384)) AS n");
+
+  ASSERT_FALSE(full.HasValue());
+  EXPECT_EQ(full.GetStatus().GetCode(), StatusCode::kNoSpace);
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+  budget.SetTestTempLimitBytes(limit);
+  ExpectScalar("SELECT SUM(k) FROM t", Value(6));
+}
+
+TEST_F(SqlEngineExtraTest, AbortRestoresTargetAfterCtasWriteFailure) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto limit = budget.TempLimitBytes();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] {
+    budget.SetTestTempLimitBytes(limit);
+    budget.SetTestAlwaysSpill(forced);
+  });
+  const auto before = budget.TempBytesUsed();
+  budget.SetTestAlwaysSpill(true);
+  budget.SetTestTempLimitBytes(1);
+
+  auto full = engine_->Prepare(*context_,
+                               "CREATE OR REPLACE TABLE t AS SELECT n "
+                               "FROM UNNEST(GENERATE_ARRAY(1, 16384)) AS n");
+
+  ASSERT_FALSE(full.HasValue());
+  EXPECT_EQ(full.GetStatus().GetCode(), StatusCode::kNoSpace);
+  ASSERT_SUCCESS(context_->Abort());
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+  budget.SetTestTempLimitBytes(limit);
+  ExpectScalar("SELECT SUM(k) FROM t", Value(6));
+}
+
 TEST_F(SqlEngineExtraTest, CtasAndMatViewRejectDuplicateColumnNames) {
   auto ctas = engine_->Prepare(*context_,
                                "CREATE TABLE t_39500 AS SELECT 1 AS a, 2 AS a");

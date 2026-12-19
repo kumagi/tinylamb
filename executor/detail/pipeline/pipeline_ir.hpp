@@ -109,10 +109,12 @@ class PipelineContext {
     std::function<StatusOr<std::shared_ptr<const SelectStatement>>(
         TransactionContext&, const SelectStatement&, const Schema&)>
         resolve;
-    using BatchMap = std::function<Status(const DataChunk&, DataChunk*)>;
-    [[nodiscard]] StatusOr<Executor> StageInput(TransactionContext&,
-                                                const SelectStatement&,
-                                                const BatchMap&) const;
+    // Called once per logical batch, before ownership moves to the store.
+    // A consumer can inspect the input or replace it in place.
+    using BatchMap = std::function<Status(DataChunk&)>;
+    [[nodiscard]] StatusOr<Executor> StageInput(
+        TransactionContext&, const SelectStatement&, const BatchMap&,
+        Schema* input_schema = nullptr) const;
     std::shared_ptr<const PipelineCalls> calls;
     std::shared_ptr<const PipelineFrame> frame;
     const PipelineCall* Lookup(const SelectStatement&) const;

@@ -226,8 +226,8 @@ static StatusOr<std::shared_ptr<PipelineFrame>> BindActivation(
 }
 
 StatusOr<Executor> PipelineContext::SubqueryExecuteFn::StageInput(
-    TransactionContext& ctx, const SelectStatement& stmt,
-    const BatchMap& map) const {
+    TransactionContext& ctx, const SelectStatement& stmt, const BatchMap& map,
+    Schema* input_schema) const {
   if (!resolve || !calls || !map) return Status::kInvalidArgument;
   ASSIGN_OR_RETURN(std::shared_ptr<const SelectStatement>, site,
                    resolve(ctx, stmt, {}));
@@ -237,6 +237,7 @@ StatusOr<Executor> PipelineContext::SubqueryExecuteFn::StageInput(
                    BindActivation(*entry, frame, nullptr, {}));
   auto exec = std::make_shared<PipelineExecutor>(&ctx, entry->target,
                                                  std::move(activation));
+  if (input_schema) *input_schema = exec->OutputSchema();
   RETURN_IF_FAIL(exec->StageBatches(map));
   return Executor(std::move(exec));
 }
@@ -2068,8 +2069,7 @@ Status PipelineExecutor::StageBatches(
           RETURN_IF_FAIL(ctx_->CheckCancelled());
           // As with materialized inputs, SELECT errors precede coercion errors.
           if (!conversion.ok()) continue;
-          DataChunk mapped;
-          conversion = map(batch, &mapped);
+          conversion = map(batch);
           if (!conversion.ok()) {
             ready.reset();
             continue;
@@ -2079,7 +2079,8 @@ Status PipelineExecutor::StageBatches(
                 .spill_store = &ctx_->spill_store,
                 .memory_budget_bytes = ctx_->OperatorBudgetBytes(),
                 .grant = &ctx_->grant});
-          RETURN_IF_FAIL(ready->AppendChunk(std::move(mapped)));
+          RETURN_IF_FAIL(ready->AppendChunk(std::move(batch)));
+          batch = DataChunk{};
         }
         RETURN_IF_FAIL(GetStatus());
         RETURN_IF_FAIL(conversion);
