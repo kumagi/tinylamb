@@ -9305,6 +9305,7 @@ TEST(PipelineP3bTest, VectorizedInt64HashProbeInnerSemiAndBuildLeftParity) {
     EXPECT_EQ(build_sink->Consume(&pctx, 0, bchunk), Status::kSuccess);
     EXPECT_TRUE(build_sink->Finalize(&pctx).HasValue());
     EXPECT_TRUE(join_ctx->build_chunk.has_value());
+    const bool native = static_cast<bool>(join_ctx->hash_index.Probe());
 
     auto probe_src = std::make_shared<ChunkVectorSource>(probe_chunks);
     OocAdaptiveHashProbeSource join_src(join_ctx, std::move(probe_src), {},
@@ -9340,14 +9341,23 @@ TEST(PipelineP3bTest, VectorizedInt64HashProbeInnerSemiAndBuildLeftParity) {
         }
       }
     }
-    if (kind == JoinKind::kInner) {
+    if (kind == JoinKind::kInner && max_rows != 1) {
       std::ostringstream first, second;
       join_src.DumpExplain(first, 0);
       join_src.DumpExplain(second, 0);
       EXPECT_EQ(first.str(), second.str());
+      EXPECT_EQ(first.str().find("jit_probe_batches=") != std::string::npos,
+                native);
       EXPECT_NE(first.str().find("actual_probe_rows=9 join_matches=17"),
                 std::string::npos)
           << first.str();
+    } else if (native && max_rows == 1) {
+      // One matched row, then three pulls only draining its duplicate
+      // chain, then a NULL-only chunk. No other window needs a lookup.
+      std::ostringstream dump;
+      join_src.DumpExplain(dump, 0);
+      EXPECT_NE(dump.str().find("jit_probe_batches=1\n"), std::string::npos)
+          << dump.str();
     }
     return out;
   };
@@ -9378,6 +9388,11 @@ TEST(PipelineP3bTest, VectorizedInt64HashProbeInnerSemiAndBuildLeftParity) {
   auto semi_par = run_join(JoinKind::kSemi, false, true, 2);
   sort_rows(semi_par);
   ASSERT_EQ(semi_par.size(), 5U);
+
+  probe_chunks.clear();
+  probe_chunks.emplace_back(probe_schema).Append(Row({Value(10), Value(1)}));
+  probe_chunks.emplace_back(probe_schema).Append(Row({Value(), Value(2)}));
+  EXPECT_EQ(run_join(JoinKind::kInner, false, false, 1).size(), 4U);
 }
 
 TEST(PipelineP3bTest, CompactMultiKeyGroupAggBytecodeChildAndSpillParity) {

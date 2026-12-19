@@ -1160,6 +1160,8 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       native = index.Probe().FindBatch(
           slots.heads, slots.mask, slots.keys, keys.ints, keys.rows.indices,
           keys.rows.base, begin, end - begin, matches.data());
+      // Count actual native calls, not rows scanned or duplicate-chain resumes.
+      if (native) ++stats.jit_probe_batches;
     }
     if (native) return matches[r - begin];
     const auto k = keys.IntAt(r);
@@ -2559,6 +2561,8 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
   if (!is_dump) {
     return;
   }
+  if (stats.jit_probe_batches)
+    out << cpad << "jit_probe_batches=" << stats.jit_probe_batches << "\n";
   if (full_details && jc.semi_reduction_active) {
     const size_t pruned = jc.semi_build_rows >= jc.semi_build_rows_kept
                               ? (jc.semi_build_rows - jc.semi_build_rows_kept)
@@ -6431,6 +6435,7 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
   auto stats = join_ctx_->probe_stats;
   for (const auto& worker : parallel_workers_) {
     stats.actual_probe_rows += worker->stats.actual_probe_rows;
+    stats.jit_probe_batches += worker->stats.jit_probe_batches;
     stats.join_matches += worker->stats.join_matches;
     stats.dynamic_filter_probe_rows += worker->stats.dynamic_filter_probe_rows;
     stats.dynamic_filter_rejected += worker->stats.dynamic_filter_rejected;

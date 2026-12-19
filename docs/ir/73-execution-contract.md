@@ -284,6 +284,7 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 | `lamb_select_jit_batches` | 単独の整数比較カーネルの完了回数 |
 | `lamb_project_jit_batches` | 単独の整数射影カーネルの列ごとの呼び出し回数。桁あふれで破棄した分も含む |
 | `lamb_fused_jit_batches` | 融合結果を採用したバッチ数。全行を除外した場合も含む。個別の 2 カウンタには重複計上しない |
+| `jit_probe_batches` | 整数キーのハッシュ結合で `JitProbe::FindBatch` が実行した探索窓の数。1 回の上限は 64 行。重複チェーンの続きを返すだけの呼び出しや個別のバケット探索は含めない |
 
 [LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) は、探索に使うキーの配置と ABI、集約スロットごとの演算と入力の扱いを指定する。[CodegenBuilder](../../expression/jit.cpp) はこれらの指定から LLVM IR を直接生成する。配列やアリーナの所有、表の拡張、退避は呼び出し側が担う。
 

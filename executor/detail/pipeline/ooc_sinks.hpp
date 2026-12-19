@@ -753,6 +753,7 @@ struct OocBuildSpillBucket {
 };
 
 struct OocHashProbeStats {
+  size_t jit_probe_batches{0};
   size_t actual_probe_rows{0};
   size_t join_matches{0};
   size_t dynamic_filter_probe_rows{0};
