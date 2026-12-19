@@ -329,8 +329,10 @@ class BytecodeProgram {
 
   enum class FastEval { kDone, kUnsupported, kError };
   // Boxing-free row interpreter; kUnsupported falls back to canonical VM.
+  // An optional second row extends the slot space without copying either row.
   [[nodiscard]] FastEval TryEvaluateRowFast(const Row& row, Value* out,
-                                            Status* error) const;
+                                            Status* error,
+                                            const Row* tail = nullptr) const;
   // Vectorized SoA columnar evaluation; restores sink sizes on non-kDone.
   [[nodiscard]] FastEval TryEvaluateColumnarBatch(
       std::span<const BytecodeColumnView> cols, const uint32_t* sel,

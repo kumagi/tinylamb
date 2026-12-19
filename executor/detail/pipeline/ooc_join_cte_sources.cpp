@@ -1877,6 +1877,23 @@ void OocBandJoinSource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 3. OocCrossJoinBuildSink & OocCrossJoinProbeSource ---
 
+StatusOr<bool> OocCrossJoinContext::PairPasses(const Row& left,
+                                               const Row& right) const {
+  if (pair_predicate && left.Count() == left_width &&
+      right.Count() == right_width) {
+    Value result;
+    Status error;
+    if (pair_predicate->TryEvaluateRowFast(left, &result, &error, &right) ==
+        BytecodeProgram::FastEval::kDone) {
+      return !result.IsNull() && result.Truthy();
+    }
+    // Re-evaluate unsupported values and errors against the AST to keep
+    // the original diagnostics and join-specific suppression rules.
+  }
+  return EvalJoinPair(kind, residual, residual_conjuncts, combined_schema, left,
+                      right);
+}
+
 void OocCrossJoinContext::SetRightExplain(
     const std::shared_ptr<const PipelineSource>& source, const OpVec& ops) {
   right_source_explain_ref.source = source;
@@ -2313,9 +2330,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
 
 StatusOr<bool> OocCrossJoinProbeSource::PairPasses(const Row& left_row,
                                                    const Row& right_row) const {
-  return EvalJoinPair(cross_ctx_->kind, cross_ctx_->residual,
-                      cross_ctx_->residual_conjuncts,
-                      cross_ctx_->combined_schema, left_row, right_row);
+  return cross_ctx_->PairPasses(left_row, right_row);
 }
 
 Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
@@ -2851,9 +2866,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
 
 StatusOr<bool> OocLazyCrossJoinSource::PairPasses(const Row& left_row,
                                                   const Row& right_row) const {
-  return EvalJoinPair(cross_ctx_->kind, cross_ctx_->residual,
-                      cross_ctx_->residual_conjuncts,
-                      cross_ctx_->combined_schema, left_row, right_row);
+  return cross_ctx_->PairPasses(left_row, right_row);
 }
 
 Status OocLazyCrossJoinSource::EnsureRightOpened(PipelineContext* ctx) {

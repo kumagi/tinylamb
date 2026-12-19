@@ -5264,7 +5264,7 @@ bool TryEval3InsnRowArith(const std::vector<BytecodeInstruction>& insns,
 }  // namespace
 
 FE BytecodeProgram::TryEvaluateRowFast(const Row& row, Value* out,
-                                       Status* error) const {
+                                       Status* error, const Row* tail) const {
   if (!fast_interpretable_) {
     return FE::kUnsupported;
   }
@@ -5289,17 +5289,21 @@ FE BytecodeProgram::TryEvaluateRowFast(const Row& row, Value* out,
     }
   }
   FE fast_3_ev = FE::kUnsupported;
-  if (TryEval3InsnRowArith(instructions_, constants_, row, out, error,
-                           &fast_3_ev)) {
+  if (!tail && TryEval3InsnRowArith(instructions_, constants_, row, out, error,
+                                    &fast_3_ev)) {
     return fast_3_ev;
   }
   FastSlot slot{};
   const auto load_col = [&](uint16_t operand, FastSlot* dst) {
-    if (operand >= row.Count()) {
-      return false;
+    const Row* source = &row;
+    size_t slot_index = operand;
+    if (slot_index >= row.Count()) {
+      slot_index -= row.Count();
+      if (!tail || slot_index >= tail->Count()) return false;
+      source = tail;
     }
     bool unsupported = false;
-    *dst = FastSlotFromValue(row[operand], &unsupported);
+    *dst = FastSlotFromValue((*source)[slot_index], &unsupported);
     return !unsupported;
   };
   const FE status = ExecuteFastProgram(*this, load_col, &slot, error);

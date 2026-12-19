@@ -779,6 +779,14 @@ shared_ptr<OocCrossJoinContext> MakeCrossJoinContext(
     ctx->output_schema = output_schema;
     ctx->residual = std::move(residual);
     ctx->residual_conjuncts = SplitConjuncts(ctx->residual);
+    // A conjunction may suppress an earlier error on a later false term.
+    // Leave that contract with EvaluateConjunctsTolerant.
+    if (ctx->residual && ctx->residual_conjuncts.size() == 1 &&
+        BytecodeEnabled() && !ContainsQuery(ctx->residual)) {
+      ctx->pair_predicate =
+          BytecodeCompiler::Compile(ctx->residual, ctx->combined_schema,
+                                    BytecodeCompiler::Context::kFilter);
+    }
     ctx->prefer_bnl = prefer_bnl;
     ctx->SetRightExplain(right_src, right_ops);
     return ctx;

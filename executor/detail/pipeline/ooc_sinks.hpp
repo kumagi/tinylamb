@@ -1864,6 +1864,9 @@ struct OocCrossJoinContext {
   Schema output_schema;
   Expression residual;
   std::vector<Expression> residual_conjuncts;
+  std::optional<BytecodeProgram> pair_predicate;
+  [[nodiscard]] StatusOr<bool> PairPasses(const Row& left,
+                                          const Row& right) const;
   bool prefer_bnl{false};
   size_t budget_bytes{0};
   size_t block_size_hint{1024};

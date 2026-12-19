@@ -32,6 +32,32 @@
 
 namespace tinylamb {
 
+TEST(BytecodeTest, JoinedSlotsUseSeparateRowsAndRejectMissingValues) {
+  const Schema schema(
+      "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kEquals,
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(7))));
+  const auto program = BytecodeCompiler::Compile(expr, schema);
+  ASSERT_TRUE(program);
+  const Row left({Value(9)});
+  using Result = BytecodeProgram::FastEval;
+  Value result;
+  Status error;
+
+  for (const Value& v : {Value(2), Value(3), Value()}) {
+    const Row right({v});
+    ASSERT_EQ(program->TryEvaluateRowFast(left, &result, &error, &right),
+              Result::kDone);
+    EXPECT_EQ(result, expr->Evaluate(left + right, schema));
+  }
+  for (const Row& right : {Row(), Row({Value(-1).WithUnsigned()})}) {
+    EXPECT_EQ(program->TryEvaluateRowFast(left, &result, &error, &right),
+              Result::kUnsupported);
+  }
+}
+
 TEST(BytecodeTest, LogicalSelectionMatchesAstForConstantAndRowFallback) {
   const Schema schema(
       "t", {Column("v", ValueType::kDouble), Column("c", ValueType::kDouble),

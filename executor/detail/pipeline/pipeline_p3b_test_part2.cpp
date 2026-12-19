@@ -379,6 +379,41 @@ TEST(PipelineP3bTest, OocMergeBandCrossJoinHandleOverflowRunsAndOuterModes) {
   }
 }
 
+TEST(PipelineP3bTest, JoinPairMatchesAstOnNullAndArithmeticErrors) {
+  OocCrossJoinContext ctx;
+  ctx.left_width = ctx.right_width = 1;
+  ctx.combined_schema = Schema(
+      "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  ctx.residual = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kEquals,
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(1))));
+  ctx.residual_conjuncts = {ctx.residual};
+  const auto program = BytecodeCompiler::Compile(
+      ctx.residual, ctx.combined_schema, BytecodeCompiler::Context::kFilter);
+  ASSERT_TRUE(program);
+  const Row left({Value(4)});
+
+  for (auto kind : {JoinKind::kInner, JoinKind::kLeftOuter}) {
+    ctx.kind = kind;
+    for (const auto& v : {Value(), Value(3), Value(4),
+                          Value(std::numeric_limits<int64_t>::max())}) {
+      const Row right({v});
+      ctx.pair_predicate.reset();
+      const auto expected = ctx.PairPasses(left, right);
+      ctx.pair_predicate = program;
+      const auto actual = ctx.PairPasses(left, right);
+
+      ASSERT_EQ(actual.HasValue(), expected.HasValue());
+      if (expected.HasValue()) {
+        EXPECT_EQ(actual.Value(), expected.Value());
+      } else {
+        EXPECT_EQ(actual.GetStatus(), expected.GetStatus());
+      }
+    }
+  }
+}
+
 TEST(PipelineP3bTest, OocCrossJoinProbeEmitsLeftMajorOrder) {
   TestKnobsGuard guard(64ULL << 10, /*always_spill=*/true);
   const Schema ls("l", {Column("id", ValueType::kInt64)});
