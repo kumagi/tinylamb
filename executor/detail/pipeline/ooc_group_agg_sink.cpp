@@ -3515,19 +3515,194 @@ struct OocGroupAggSink::CompactState {
     return Status::kSuccess;
   }
 
-  Status FinishToChunks(PipelineContext* ctx,
-                        const std::vector<const AggregateExpression*>& aggs,
-                        const Schema& output_schema,
-                        std::optional<size_t> output_limit,
-                        std::vector<DataChunk>* out_chunks,
-                        size_t* out_group_count,
-                        const BytecodeProgram* having_bc = nullptr) const {
+  struct DirectHavingFilter {
+    size_t agg_idx{0};
+    BinaryOperation op{BinaryOperation::kGreaterThan};
+    double rhs_f64{0.0};
+    int64_t rhs_i64{0};
+    bool rhs_is_int64{false};
+
+    static std::optional<DirectHavingFilter> TryCompile(
+        const Expression& pred, const Schema& output_schema, size_t ng_in,
+        const std::vector<const AggregateExpression*>& aggs) {
+      if (!pred || pred->Type() != TypeTag::kBinaryExp) {
+        return std::nullopt;
+      }
+      const auto& bin = pred->AsBinaryExpression();
+      BinaryOperation op = bin.Op();
+      auto flip_op = [](BinaryOperation o) -> BinaryOperation {
+        switch (o) {
+          case BinaryOperation::kLessThan:
+            return BinaryOperation::kGreaterThan;
+          case BinaryOperation::kLessThanEquals:
+            return BinaryOperation::kGreaterThanEquals;
+          case BinaryOperation::kGreaterThan:
+            return BinaryOperation::kLessThan;
+          case BinaryOperation::kGreaterThanEquals:
+            return BinaryOperation::kLessThanEquals;
+          default:
+            return o;
+        }
+      };
+      switch (op) {
+        case BinaryOperation::kEquals:
+        case BinaryOperation::kNotEquals:
+        case BinaryOperation::kLessThan:
+        case BinaryOperation::kLessThanEquals:
+        case BinaryOperation::kGreaterThan:
+        case BinaryOperation::kGreaterThanEquals:
+          break;
+        default:
+          return std::nullopt;
+      }
+      Expression lhs = bin.Left();
+      Expression rhs = bin.Right();
+      if (lhs && lhs->Type() == TypeTag::kConstantValue && rhs &&
+          rhs->Type() == TypeTag::kColumnValue) {
+        std::swap(lhs, rhs);
+        op = flip_op(op);
+      }
+      if (!lhs || lhs->Type() != TypeTag::kColumnValue || !rhs ||
+          rhs->Type() != TypeTag::kConstantValue) {
+        return std::nullopt;
+      }
+      const Value& cv = rhs->AsConstantValue().GetValue();
+      if (cv.IsNull() || cv.IsUnsigned()) {
+        return std::nullopt;
+      }
+      double rhs_d = 0.0;
+      int64_t rhs_i = 0;
+      bool is_i64 = false;
+      if (cv.type == VT::kInt64) {
+        rhs_i = cv.value.int_value;
+        rhs_d = static_cast<double>(rhs_i);
+        is_i64 = true;
+      } else if (cv.type == VT::kDouble) {
+        rhs_d = cv.value.double_value;
+        if (std::isnan(rhs_d)) {
+          return std::nullopt;
+        }
+      } else {
+        return std::nullopt;
+      }
+      const int off =
+          output_schema.Offset(lhs->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) < ng_in) {
+        return std::nullopt;
+      }
+      const size_t a = static_cast<size_t>(off) - ng_in;
+      if (a >= aggs.size() || aggs[a] == nullptr) {
+        return std::nullopt;
+      }
+      const AT t = aggs[a]->GetType();
+      if (t != AT::kCount && t != AT::kSum && t != AT::kAvg && t != AT::kMin &&
+          t != AT::kMax) {
+        return std::nullopt;
+      }
+      return DirectHavingFilter{a, op, rhs_d, rhs_i, is_i64};
+    }
+
+    template <typename T>
+    [[nodiscard]] bool Compare(T lhs, T rhs) const noexcept {
+      switch (op) {
+        case BinaryOperation::kEquals:
+          return lhs == rhs;
+        case BinaryOperation::kNotEquals:
+          return lhs != rhs;
+        case BinaryOperation::kLessThan:
+          return lhs < rhs;
+        case BinaryOperation::kLessThanEquals:
+          return lhs <= rhs;
+        case BinaryOperation::kGreaterThan:
+          return lhs > rhs;
+        case BinaryOperation::kGreaterThanEquals:
+          return lhs >= rhs;
+        default:
+          return false;
+      }
+    }
+  };
+
+  Status FilterGidsDirectHaving(
+      PipelineContext* ctx, std::optional<std::span<const uint32_t>> gids_opt,
+      size_t total, const std::vector<const AggregateExpression*>& aggs,
+      const DirectHavingFilter& hf, std::vector<uint32_t>* matched) const {
+    const size_t a = hf.agg_idx;
+    const AT agg_type = aggs[a]->GetType();
+    const size_t stride = layout.updates.size();
+    const size_t state_off = layout.states[a];
+    const CompactAggSlot* sptr = slots.data();
+    const uint8_t* mptr = slot_meta.data();
+    for (size_t i = 0; i < total; ++i) {
+      if ((i & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+      }
+      const uint32_t g =
+          gids_opt.has_value() ? (*gids_opt)[i] : static_cast<uint32_t>(i);
+      const size_t idx = static_cast<size_t>(g) * stride + state_off;
+      const CompactAggSlot& s = sptr[idx];
+      const uint8_t kind = mptr[idx] & kKindMask;
+      bool keep = false;
+      if (agg_type == AT::kCount) {
+        keep = hf.rhs_is_int64
+                   ? hf.Compare(s.count, hf.rhs_i64)
+                   : hf.Compare(static_cast<double>(s.count), hf.rhs_f64);
+      } else if (agg_type == AT::kAvg) {
+        if (s.count == 0) {
+          continue;
+        }
+        const double v = SlotAsDouble(s, kind) / static_cast<double>(s.count);
+        keep = hf.Compare(v, hf.rhs_f64);
+      } else {
+        const bool is_sum = (agg_type == AT::kSum);
+        if (!is_sum && kind == kKindNan) {
+          keep =
+              hf.Compare(std::numeric_limits<double>::quiet_NaN(), hf.rhs_f64);
+        } else if (s.count == 0 || kind == kKindEmpty) {
+          continue;
+        } else if (kind == kKindInt64) {
+          keep = hf.rhs_is_int64
+                     ? hf.Compare(s.i64, hf.rhs_i64)
+                     : hf.Compare(static_cast<double>(s.i64), hf.rhs_f64);
+        } else if (kind == kKindDouble) {
+          keep = hf.Compare(s.f64, hf.rhs_f64);
+        } else if (kind == kKindExact) {
+          const double v = s.exact->Round();
+          if (is_sum && !s.exact->InfiniteInput() && std::isinf(v)) {
+            return StatusError(SC::kIsInfinity,
+                               "SUM overflow: result is infinite");
+          }
+          keep = hf.Compare(v, hf.rhs_f64);
+        } else {
+          continue;
+        }
+      }
+      if (keep) {
+        matched->push_back(g);
+      }
+    }
+    return Status::kSuccess;
+  }
+
+  Status FinishToChunks(
+      PipelineContext* ctx, const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema, std::optional<size_t> output_limit,
+      std::vector<DataChunk>* out_chunks, size_t* out_group_count,
+      const BytecodeProgram* having_bc = nullptr,
+      const DirectHavingFilter* direct_having = nullptr) const {
     const size_t total = output_limit.has_value()
                              ? std::min(num_groups, *output_limit)
                              : num_groups;
     *out_group_count = 0;
     if (total == 0) {
       return Status::kSuccess;
+    }
+    if (direct_having != nullptr) {
+      std::vector<uint32_t> matched;
+      RETURN_IF_FAIL(FilterGidsDirectHaving(ctx, std::nullopt, total, aggs,
+                                            *direct_having, &matched));
+      return FinishGidsToChunks(ctx, matched, aggs, output_schema, out_chunks,
+                                out_group_count, nullptr, nullptr);
     }
     if (having_bc == nullptr) {
       *out_group_count = total;
@@ -3566,17 +3741,23 @@ struct OocGroupAggSink::CompactState {
     return Status::kSuccess;
   }
 
-  Status FinishGidsToChunks(PipelineContext* ctx,
-                            std::span<const uint32_t> gids,
-                            const std::vector<const AggregateExpression*>& aggs,
-                            const Schema& output_schema,
-                            std::vector<DataChunk>* out_chunks,
-                            size_t* out_group_count,
-                            const BytecodeProgram* having_bc = nullptr) const {
+  Status FinishGidsToChunks(
+      PipelineContext* ctx, std::span<const uint32_t> gids,
+      const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema, std::vector<DataChunk>* out_chunks,
+      size_t* out_group_count, const BytecodeProgram* having_bc = nullptr,
+      const DirectHavingFilter* direct_having = nullptr) const {
     *out_group_count = 0;
     const size_t total = gids.size();
     if (total == 0) {
       return Status::kSuccess;
+    }
+    if (direct_having != nullptr) {
+      std::vector<uint32_t> matched;
+      RETURN_IF_FAIL(FilterGidsDirectHaving(ctx, gids, total, aggs,
+                                            *direct_having, &matched));
+      return FinishGidsToChunks(ctx, matched, aggs, output_schema, out_chunks,
+                                out_group_count, nullptr, nullptr);
     }
     if (having_bc == nullptr) {
       *out_group_count = total;
@@ -6447,13 +6628,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   output_schema_.ColumnCount();
 
           std::optional<BytecodeProgram> having_bc;
-          if (having_predicate_ && BytecodeEnabled() &&
+          std::optional<CompactState::DirectHavingFilter> direct_having;
+          if (having_predicate_ &&
               !relational_detail::ContainsQuery(having_predicate_)) {
-            having_bc =
-                BytecodeCompiler::Compile(having_predicate_, output_schema_);
+            direct_having = CompactState::DirectHavingFilter::TryCompile(
+                having_predicate_, output_schema_, group_keys_.size(),
+                aggregates_);
+            if (!direct_having.has_value() && BytecodeEnabled()) {
+              having_bc =
+                  BytecodeCompiler::Compile(having_predicate_, output_schema_);
+            }
           }
           const bool emit_compact_chunks =
-              (!having_predicate_ || having_bc.has_value()) &&
+              (!having_predicate_ || direct_having.has_value() ||
+               having_bc.has_value()) &&
               !output_limit_.has_value() &&
               group_keys_.size() + aggregates_.size() ==
                   output_schema_.ColumnCount();
@@ -6588,6 +6776,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 disjoint_group_counts.assign(num_active, 0);
                 const BytecodeProgram* having_bc_ptr =
                     having_bc.has_value() ? &(*having_bc) : nullptr;
+                const CompactState::DirectHavingFilter* direct_having_ptr =
+                    direct_having.has_value() ? &(*direct_having) : nullptr;
                 RETURN_IF_FAIL(RunParallelScoped(
                     ctx, num_active, [&](size_t ai) -> Status {
                       const CompactState& wc =
@@ -6608,7 +6798,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         return wc.FinishToChunks(
                             ctx, aggregates_, output_schema_, std::nullopt,
                             &disjoint_out_chunks[ai],
-                            &disjoint_group_counts[ai], having_bc_ptr);
+                            &disjoint_group_counts[ai], having_bc_ptr,
+                            direct_having_ptr);
                       }
                       std::vector<uint32_t> unique_gids;
                       unique_gids.reserve(ng);
@@ -6642,7 +6833,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         RETURN_IF_FAIL(wc.FinishGidsToChunks(
                             ctx, unique_gids, aggregates_, output_schema_,
                             &disjoint_out_chunks[ai],
-                            &disjoint_group_counts[ai], having_bc_ptr));
+                            &disjoint_group_counts[ai], having_bc_ptr,
+                            direct_having_ptr));
                       }
                       return Status::kSuccess;
                     }));
@@ -6740,6 +6932,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             std::vector<size_t> part_group_counts(num_parts, 0);
             const BytecodeProgram* having_bc_ptr =
                 having_bc.has_value() ? &(*having_bc) : nullptr;
+            const CompactState::DirectHavingFilter* direct_having_ptr =
+                direct_having.has_value() ? &(*direct_having) : nullptr;
             RETURN_IF_FAIL(run_compact_merge(
                 [&](size_t p, const CompactState& lc) -> Status {
                   if (use_topk_hint) {
@@ -6749,8 +6943,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   }
                   return lc.FinishToChunks(ctx, aggregates_, output_schema_,
                                            std::nullopt, &part_out_chunks[p],
-                                           &part_group_counts[p],
-                                           having_bc_ptr);
+                                           &part_group_counts[p], having_bc_ptr,
+                                           direct_having_ptr);
                 }));
             size_t total_out_groups = 0;
             size_t total_out_chunks = 0;
