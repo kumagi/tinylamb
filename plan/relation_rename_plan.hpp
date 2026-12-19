@@ -66,6 +66,10 @@ class RelationRenamePlan final : public PlanBase {
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (src_ != nullptr && src_->DependsOnClusteredOrder());
+  }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
   [[nodiscard]] const std::string& RelationName() const noexcept {

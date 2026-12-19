@@ -45,6 +45,13 @@ class MergeJoinPlan final : public PlanBase {
                ? Collation::kNone
                : left_->OrderCollation();
   }
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (left_ != nullptr &&
+            (left_->OrderIsMeasured() || left_->DependsOnClusteredOrder())) ||
+           (right_ != nullptr &&
+            (right_->OrderIsMeasured() || right_->DependsOnClusteredOrder()));
+  }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

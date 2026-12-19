@@ -49,6 +49,17 @@ class SetOperationPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    if (DependsOnSnapshotProof()) {
+      return true;
+    }
+    for (const Plan& c : children_) {
+      if (c != nullptr && c->DependsOnClusteredOrder()) {
+        return true;
+      }
+    }
+    return false;
+  }
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
   [[nodiscard]] const std::vector<Plan>& Children() const { return children_; }

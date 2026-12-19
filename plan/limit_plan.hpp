@@ -58,6 +58,11 @@ class LimitPlan final : public PlanBase {
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (src_ != nullptr &&
+            (src_->OrderIsMeasured() || src_->DependsOnClusteredOrder()));
+  }
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }

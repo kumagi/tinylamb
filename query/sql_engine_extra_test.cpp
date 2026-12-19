@@ -3998,4 +3998,76 @@ TEST_F(SqlEngineExtraTest, GroupedCorePlanCacheHitsAndInvalidatesOnDdl) {
   EXPECT_DOUBLE_EQ(r3[1][1].value.double_value, 10.0);
 }
 
+TEST_F(SqlEngineExtraTest,
+       GroupedAndMultiRelationPlanCacheReplaysExactLiteralsAndInvalidates) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE pc_a (k INT64 PRIMARY KEY, g INT64, v DOUBLE)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE pc_b (g INT64 PRIMARY KEY, tag STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO pc_a VALUES (1, 10, 5.0), (2, 10, 7.0), (3, 20, 9.0)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO pc_b VALUES (10, 'alpha'), (20, 'beta')");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  {
+    auto analyze_ctx = database_->BeginContext();
+    RunSql(engine_.get(), &analyze_ctx, "ANALYZE");
+    ASSERT_EQ(analyze_ctx.PreCommit(), Status::kSuccess);
+  }
+
+  PreparedPlanCache::Instance().Clear();
+  thread_compiled_plans.clear();
+  const std::string grouped_q =
+      "SELECT b.tag, SUM(a.v) AS s FROM pc_a a, pc_b b "
+      "WHERE a.g = b.g AND a.v >= 5.0 GROUP BY b.tag ORDER BY b.tag";
+  const std::string grouped_diff_lit =
+      "SELECT b.tag, SUM(a.v) AS s FROM pc_a a, pc_b b "
+      "WHERE a.g = b.g AND a.v >= 8.0 GROUP BY b.tag ORDER BY b.tag";
+  const std::string join_q =
+      "SELECT a.k, b.tag FROM pc_a a, pc_b b "
+      "WHERE a.g = b.g AND b.tag = 'alpha' ORDER BY a.k LIMIT 10";
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto g1 = RunSql(engine_.get(), &ctx1, grouped_q);
+  const auto j1 = RunSql(engine_.get(), &ctx1, join_q);
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  auto ctx2 = database_->BeginReadOnlyContext();
+  const auto g2 = RunSql(engine_.get(), &ctx2, grouped_q);
+  const auto j2 = RunSql(engine_.get(), &ctx2, join_q);
+  ASSERT_EQ(ctx2.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(g1, g2);
+  EXPECT_EQ(j1, j2);
+  EXPECT_GE(PlanCacheStats().replays.load(), replays_before + 2U);
+
+  auto ctx_lit = database_->BeginReadOnlyContext();
+  const auto g_diff = RunSql(engine_.get(), &ctx_lit, grouped_diff_lit);
+  ASSERT_EQ(ctx_lit.PreCommit(), Status::kSuccess);
+  ASSERT_EQ(g_diff.size(), 1U);
+  EXPECT_EQ(g_diff[0][0].AsStringView(), "beta");
+  EXPECT_DOUBLE_EQ(g_diff[0][1].value.double_value, 9.0);
+
+  auto ctx_dml = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_dml, "INSERT INTO pc_a VALUES (4, 10, 8.0)");
+  ASSERT_EQ(ctx_dml.PreCommit(), Status::kSuccess);
+
+  auto ctx3 = database_->BeginReadOnlyContext();
+  const auto g3 = RunSql(engine_.get(), &ctx3, grouped_q);
+  ASSERT_EQ(ctx3.PreCommit(), Status::kSuccess);
+  ASSERT_EQ(g3.size(), 2U);
+  EXPECT_DOUBLE_EQ(g3[0][1].value.double_value, 20.0);
+
+  auto ctx_ddl = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_ddl, "CREATE INDEX pc_a_g_idx ON pc_a(g)");
+  ASSERT_EQ(ctx_ddl.PreCommit(), Status::kSuccess);
+
+  const uint64_t replays_after_ddl = PlanCacheStats().replays.load();
+  auto ctx4 = database_->BeginReadOnlyContext();
+  const auto g4 = RunSql(engine_.get(), &ctx4, grouped_q);
+  ASSERT_EQ(ctx4.PreCommit(), Status::kSuccess);
+  EXPECT_EQ(g4, g3);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_after_ddl);
+}
+
 }  // namespace tinylamb

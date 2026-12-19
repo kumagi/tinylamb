@@ -3407,6 +3407,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   const bool catalog_clean = IsCatalogClean(ctx, *database_);
   const bool has_session_local_defs = HasSessionLocalDefinitions();
   const bool use_compiled_cache = !force_cascades_grouped_route_ &&
+                                  allow_snapshot_proof_scans_ &&
                                   catalog_clean && !has_session_local_defs;
   if (!explain && use_compiled_cache &&
       (templated.templatable || templated.parameters.empty())) {
@@ -4789,7 +4790,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       rg::any_of(select.SelectList(), [](const NamedExpr& i) {
         return i.expression && rd::ContainsQuery(i.expression);
       })) {
-    clear_plan_cache_candidate();
+    plan_cache_exact_only_ = true;
   }
   if (Status group_check =
           ValidateGroupedSelectColumns(select, ctx, lifted, derived_plans);
@@ -5036,7 +5037,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   const bool can_thread_cache_core =
       !shared_core && !core_fingerprint.empty() && database_ != nullptr &&
       !rd::ContainsQuery(core.where_) && !HasSessionLocalDefinitions() &&
-      IsCatalogClean(ctx, *database_) && !AnyResolvedTableHasClusteredOrder(ctx);
+      IsCatalogClean(ctx, *database_) &&
+      !AnyResolvedTableHasClusteredOrder(ctx);
   string core_cache_key;
   if (can_thread_cache_core) {
     std::ostringstream ks;
@@ -5252,6 +5254,44 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           Executor, grouped_exec,
           try_build_grouped_pipeline(statement, pipe_core.Value(), Plan{}));
       if (grouped_exec) {
+        const auto has_post_core_subquery = [&](const SelStmt& s) {
+          return rg::any_of(s.SelectList(),
+                            [](const NamedExpr& item) {
+                              return ContainsQueryExpression(item.expression);
+                            }) ||
+                 ContainsQueryExpression(s.Having()) ||
+                 ContainsQueryExpression(s.Qualify()) ||
+                 rg::any_of(s.OrderBy(), [](const SelStmt::OrderByTerm& term) {
+                   return ContainsQueryExpression(term.expression);
+                 });
+        };
+        if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
+            allow_snapshot_proof_scans_ && database_ != nullptr &&
+            IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
+            inherited_shared_ctes_.empty() && core.lifted_ctes_.cells.empty() &&
+            core.lifted_ctes_.recursive.empty() && !select.ForUpdate() &&
+            (select.WithQueries().empty() || !has_post_core_subquery(select)) &&
+            pipe_core.Value() != nullptr &&
+            !pipe_core.Value()->OrderIsMeasured() &&
+            !pipe_core.Value()->DependsOnClusteredOrder() &&
+            !pipe_core.Value()->ContainsParameterSlots()) {
+          auto shape = make_shared<CompiledPlan::GroupedShape>();
+          shape->statement = statement;
+          shape->column_names = result_column_names_;
+          shape->column_types = result_column_types_;
+          shape->columns = result_columns_;
+          auto compiled = make_shared<CompiledPlan>();
+          compiled->kind = CompiledPlan::Kind::kGroupedSelect;
+          compiled->database = database_;
+          compiled->epoch = database_->SchemaEpoch();
+          compiled->opt_bits = CurrentPlanOptToggleBits();
+          compiled->parameters = plan_cache_parameters_;
+          compiled->plan = pipe_core.Value();
+          compiled->retained_tables = CollectMapValues(ctx.tables_);
+          compiled->retained_stats = CollectMapValues(ctx.stats_);
+          compiled->grouped_shape = std::move(shape);
+          StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
+        }
         return grouped_exec;
       }
     }
@@ -6370,9 +6410,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     if (vol) {
       dml_fold_applied_ = true;
-    }
-    if (vol || structural) {
       clear_plan_cache_candidate();
+    } else if (structural) {
+      plan_cache_exact_only_ = true;
     }
   }
   uint32_t features = ComputeStatementFeatures(sel);
@@ -6434,8 +6474,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       post_vol |= SynthesizeTransitiveEquijoins(&sel, ctx);
     }
     if (post_vol) {
-      dml_fold_applied_ = true;
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
   }
   const auto matches_source = [&](string_view qualifier) {
@@ -7356,7 +7395,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
             (void)DecorrelateGroupedSubqueries(&sel, ctx);
           }
-          clear_plan_cache_candidate();
+          plan_cache_exact_only_ = true;
         }
       }
     }
@@ -7510,7 +7549,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         new_sources.push_back(std::move(ds));
       }
       sel.SetSources(std::move(new_sources));
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
   }
   // Split SELECT <agg + window-over-agg> FROM ... GROUP BY ... into an outer
@@ -7937,7 +7976,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         combined = BinaryExpressionExp(std::move(combined), BO::kAnd, conjs[i]);
       }
       sel.SetWhereClause(std::move(combined));
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
   }
   // General Yan-Larson count-scaled eager aggregation pushdown:
@@ -8681,7 +8720,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           sel.SetSources(std::move(updated_sources));
           sel.ClearWithQueries();
           (void)SynthesizeTransitiveEquijoins(&sel, ctx);
-          clear_plan_cache_candidate();
+          plan_cache_exact_only_ = true;
         }
       }
     }
@@ -8800,7 +8839,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       sel.SetSources(std::move(updated_sources));
       sel.ClearWithQueries();
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
   }
   if (sel.WithQueries().empty() && !HasSetOps(sel) && !for_update &&
@@ -8893,7 +8932,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
     if (!derived_plans.empty()) {
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
   }
   if (rg::any_of(sel.Sources(),
@@ -9123,7 +9162,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   if (TryEliminatePrimaryKeyGroupBy(&sel, ctx)) {
-    clear_plan_cache_candidate();
+    plan_cache_exact_only_ = true;
   }
   const auto touches_query_expr = [](const Expr& e) {
     return e && rd::ContainsQuery(e);
@@ -9133,7 +9172,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       [](const NamedExpr& i) { return i.star_modifiers != nullptr; });
   const bool where_has_query = touches_query_expr(sel.WhereClause());
   if (where_has_query) {
-    clear_plan_cache_candidate();
+    plan_cache_exact_only_ = true;
   }
   const bool has_windows = rd::HasWindowFunctions(sel);
   const bool select_has_agg = HasAnySelectAggregate(sel);
@@ -9413,7 +9452,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         return touches_query_expr(i.expression);
       });
   if (touches_query) {
-    clear_plan_cache_candidate();
+    plan_cache_exact_only_ = true;
   }
   const bool has_plain_cte = rg::any_of(sel.WithQueries(), [&](const auto& kv) {
     return !sel.IsRecursiveWith(kv.first);
@@ -9444,9 +9483,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   // Stamp literals in SQL-text order before conjunct reordering.
   SqlLiteralSlots literal_slots;
-  if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
-      !plan_cache_parameters_.empty() && sel.WithQueries().empty() &&
-      !sel.HasDistinctOn() && !HasSetOps(sel)) {
+  if (!plan_cache_fingerprint_.empty() && !plan_cache_exact_only_ &&
+      !dml_fold_applied_ && !plan_cache_parameters_.empty() &&
+      sel.WithQueries().empty() && !sel.HasDistinctOn() && !HasSetOps(sel) &&
+      sel.Sources().size() <= 1 && derived_plans.empty()) {
     literal_slots.parameters = &plan_cache_parameters_;
   }
   vector<Expr> slotted_select;
@@ -9996,9 +10036,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   query.limit_count_ = hide_limit ? 0 : sel.Limit();
   query.limit_offset_ = hide_limit ? 0 : sel.Offset();
   RETURN_IF_FAIL(RewriteQueryData(&query, ctx, &last_error_));
-  // Clustered order is a revocable proof; never cache plans that may rely on
-  // it.
-  const bool clustered_order_before = AnyResolvedTableHasClusteredOrder(ctx);
+  // Clustered order is a revocable proof; never cache plans that rely on it.
   OptimizerOptions opt_options = OptimizerOptions::Default();
   opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx, opt_options);
@@ -10097,12 +10135,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   if (derived_plan_out) return Executor{};
-  if (!plan_cache_fingerprint_.empty() && !multi_relation &&
-      query.derived_plans_.empty() && !clustered_order_before &&
-      !AnyResolvedTableHasClusteredOrder(ctx)) {
+  const bool exact_only_select_cache =
+      plan_cache_exact_only_ || multi_relation || !query.derived_plans_.empty();
+  const bool plan_uses_clustered_order =
+      plan->OrderIsMeasured() || plan->DependsOnClusteredOrder();
+  const bool can_cache_select_plan =
+      !plan_cache_fingerprint_.empty() && !plan_uses_clustered_order &&
+      inherited_shared_ctes_.empty() && query.lifted_ctes_.cells.empty() &&
+      query.lifted_ctes_.recursive.empty() &&
+      (!exact_only_select_cache ||
+       (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
+        distinct_on_exprs.empty() && !wrap_as_struct && exec_plan == plan &&
+        !plan->ContainsParameterSlots() && !sel.ForUpdate()));
+  if (can_cache_select_plan) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
     shape->column_names = result_column_names_;
-    if (slotted_select.size() == sel.SelectList().size()) {
+    if (!exact_only_select_cache &&
+        slotted_select.size() == sel.SelectList().size()) {
       vector<Expr> name_exprs(result_column_names_.size());
       bool any_parametric = false;
       for (size_t i = 0; i < result_column_select_index.size() &&
@@ -10173,7 +10222,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     compiled->opt_bits = CurrentPlanOptToggleBits();
     compiled->parameters = plan_cache_parameters_;
-    if (!dml_fold_applied_) {
+    if (!dml_fold_applied_ && !exact_only_select_cache) {
       compiled->parameter_slots =
           InstallPlanSlots(plan, plan_cache_parameters_);
       if (!compiled->parameter_slots.empty() &&
@@ -10381,6 +10430,40 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           }
           return finish_replay(make_shared<TimedSelectReuse>(
               std::move(*served), fingerprint, compiled));
+        });
+      case CompiledPlan::Kind::kGroupedSelect:
+        return replay(ST::kSelect, [&]() -> optional<Executor> {
+          if (!compiled->grouped_shape || !compiled->grouped_shape->statement ||
+              !compiled->plan) {
+            return nullopt;
+          }
+          const SelStmt& stmt = *compiled->grouped_shape->statement;
+          const auto substitute_aliases = [&](const Expr& expr) {
+            return MapExpression(
+                expr, [](const Expr&) { return true; },
+                [&](const Expr& n) -> Expr {
+                  if (!IsBareCol(n)) {
+                    return n;
+                  }
+                  Expr alias =
+                      FindSelectAlias(stmt.SelectList(), AsCol(n).name);
+                  return alias ? alias : n;
+                });
+          };
+          auto grouped_graph = TryLowerGroupedStatementToPipeline(
+              stmt, compiled->plan, ctx, {}, substitute_aliases,
+              capture_pipeline_explain_, MakeSubqueryExecutor());
+          if (!grouped_graph.HasValue() || !grouped_graph.Value().has_value()) {
+            return nullopt;
+          }
+          last_statement_type_ = ST::kSelect;
+          result_column_names_ = compiled->grouped_shape->column_names;
+          result_column_types_ = compiled->grouped_shape->column_types;
+          result_columns_ = compiled->grouped_shape->columns;
+          auto exec = make_shared<PipelineExecutor>(
+              &ctx, std::move(*grouped_graph.Value()));
+          return finish_replay(make_shared<TimedSelectReuse>(
+              std::move(exec), fingerprint, compiled));
         });
       case CompiledPlan::Kind::kInsert:
         return replay(ST::kInsert, [&]() -> optional<Executor> {

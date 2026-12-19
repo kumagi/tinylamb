@@ -65,6 +65,10 @@ class TopNPlan final : public PlanBase {
     return (!with_ties_ && limit_ <= 1) || child_->EnforcesDistinct();
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (child_ != nullptr && child_->DependsOnClusteredOrder());
+  }
   [[nodiscard]] Collation OrderCollation() const override;
   [[nodiscard]] const std::vector<TopNKey>& Keys() const { return keys_; }
   [[nodiscard]] size_t Limit() const { return limit_; }

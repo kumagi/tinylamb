@@ -179,6 +179,21 @@ class BoundFragment final : public PlanBase {
   std::string ToString() const override {
     return code.back().label.empty() ? "High IR" : code.back().label;
   }
+  bool DependsOnClusteredOrder() const override {
+    if (DependsOnSnapshotProof()) return true;
+    if (!child) return false;
+    if (child->DependsOnClusteredOrder()) return true;
+    if (child->OrderIsMeasured()) {
+      for (const auto& op : code) {
+        if (op.op == HighOp::kSlice || op.op == HighOp::kDistinct ||
+            op.op == HighOp::kWindow || op.op == HighOp::kOrder ||
+            op.op == HighOp::kIncrementalSort) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   bool HasGroupedAggregation() const noexcept override {
     if (!child) return false;
     bool saw_reduce = false;

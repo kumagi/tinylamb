@@ -52,6 +52,11 @@ class IncrementalSortPlan final : public PlanBase {
   [[nodiscard]] bool EnforcesDistinct() const override {
     return child_->EnforcesDistinct();
   }
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (child_ != nullptr &&
+            (child_->OrderIsMeasured() || child_->DependsOnClusteredOrder()));
+  }
   [[nodiscard]] Collation OrderCollation() const override;
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const std::vector<SortKey>& PrefixKeys() const {

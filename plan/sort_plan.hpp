@@ -111,6 +111,10 @@ class SortPlan : public PlanBase {
   [[nodiscard]] const SortMemoryPolicy& Memory() const { return memory_; }
   [[nodiscard]] size_t RowCapacity() const { return SortRowCapacity(memory_); }
 
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (child_ != nullptr && child_->DependsOnClusteredOrder());
+  }
   [[nodiscard]] Collation OrderCollation() const override;
   [[nodiscard]] const std::vector<SortKey>& Keys() const { return keys_; }
   [[nodiscard]] const Plan& Child() const { return child_; }

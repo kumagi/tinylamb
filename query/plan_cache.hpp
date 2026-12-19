@@ -359,7 +359,13 @@ struct PlanMemorySettings {
 };
 
 struct CompiledPlan {
-  enum class Kind : uint8_t { kSelect, kInsert, kUpdate, kDelete };
+  enum class Kind : uint8_t {
+    kSelect,
+    kGroupedSelect,
+    kInsert,
+    kUpdate,
+    kDelete
+  };
 
   Kind kind{Kind::kSelect};
   const Database* database{nullptr};
@@ -399,6 +405,14 @@ struct CompiledPlan {
   };
   std::shared_ptr<const SelectShape> select_shape;
 
+  struct GroupedShape {
+    std::shared_ptr<const SelectStatement> statement;
+    std::vector<std::string> column_names;
+    std::vector<ValueType> column_types;
+    std::vector<Column> columns;
+  };
+  std::shared_ptr<const GroupedShape> grouped_shape;
+
   struct InsertShape {
     std::shared_ptr<Table> table;
     Schema schema;
@@ -437,6 +451,15 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
              (s.order_nulls_first.size() * sizeof(std::optional<bool>)) +
              (s.sort_keys.size() * (sizeof(std::pair<Expression, bool>) + 64U));
     for (const std::string& name : s.column_names) {
+      bytes += sizeof(std::string) + name.size();
+    }
+  }
+  if (plan.grouped_shape != nullptr) {
+    const auto& g = *plan.grouped_shape;
+    bytes += sizeof(CompiledPlan::GroupedShape) + 512U +
+             (g.column_types.size() * sizeof(ValueType)) +
+             (g.columns.size() * sizeof(Column));
+    for (const std::string& name : g.column_names) {
       bytes += sizeof(std::string) + name.size();
     }
   }

@@ -246,10 +246,12 @@ class SqlEngine {
   void set_plan_cache_candidate(std::string fp, std::vector<Value> params) {
     plan_cache_fingerprint_ = std::move(fp);
     plan_cache_parameters_ = std::move(params);
+    plan_cache_exact_only_ = false;
   }
   void clear_plan_cache_candidate() {
     plan_cache_fingerprint_.clear();
     plan_cache_parameters_.clear();
+    plan_cache_exact_only_ = false;
   }
   class PlanCacheCandidateGuard {
    public:
@@ -287,6 +289,7 @@ class SqlEngine {
   std::vector<ValueType> result_column_types_;
   std::vector<Column> result_columns_;
   std::string plan_cache_fingerprint_;
+  bool plan_cache_exact_only_{false};
   size_t fused_sibling_aggregates_{0};
   size_t cte_restriction_pushdowns_{0};
   size_t inner_prefix_pullups_{0};

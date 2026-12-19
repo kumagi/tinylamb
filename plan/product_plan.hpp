@@ -82,6 +82,11 @@ class ProductPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (left_src_ != nullptr && left_src_->DependsOnClusteredOrder()) ||
+           (right_src_ != nullptr && right_src_->DependsOnClusteredOrder());
+  }
   [[nodiscard]] HashJoinMode GetHashJoinMode() const { return hash_mode_; }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
   [[nodiscard]] const Plan& Left() const { return left_src_; }

@@ -77,6 +77,11 @@ class FullScanPlan : public PlanBase {
   [[nodiscard]] bool OrderIsMeasured() const override {
     return ReportsClusteredOrder();
   }
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return DependsOnSnapshotProof() ||
+           (ReportsClusteredOrder() &&
+            max_rows_ < std::numeric_limits<size_t>::max());
+  }
   [[nodiscard]] slot_t ClusteredColumn() const;
   [[nodiscard]] bool EmitsChainOrderedScan() const { return !lock_rows_; }
   [[nodiscard]] bool LockRows() const { return lock_rows_; }

@@ -159,6 +159,12 @@ class PlanBase {
   // True when ordering was measured from stored layout (clustered full scan),
   // so costing does not treat it as a free early stop.
   [[nodiscard]] virtual bool OrderIsMeasured() const { return false; }
+  // True when this plan or a descendant relied on a revocable measured
+  // clustered-order claim (folded LIMIT, order-consuming op on a clustered
+  // scan) or a snapshot-level data proof.
+  [[nodiscard]] virtual bool DependsOnClusteredOrder() const {
+    return OrderIsMeasured() || DependsOnSnapshotProof();
+  }
   // True when output is already capped to `limit_count` after `limit_offset`.
   [[nodiscard]] virtual bool EnforcesLimit(size_t /*limit_count*/,
                                            size_t /*limit_offset*/) const {
