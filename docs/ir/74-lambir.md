@@ -674,6 +674,8 @@ StatusOr<KernelResult> RunKernel(TaskContext&, Continuation);
 
 現行の PAX（[`pax_chunk.hpp`](../../table/pax_chunk/pax_chunk.hpp) の 11 方式 `0..10`）と TLCS（[`tlcs_file.hpp`](../../table/tlcs_file.hpp) の 14 タグ）は高々 2 段の閉じた合成であるため、領域ごとにヒープ確保を伴う汎用ポインタ木 `Node<L>`（[40](40-high-spec-v0.1.md) の旧案）は作らない。圧縮方式・ビット幅・基準値・辞書参照・`visibility`（`AllVisible | Bitmask`）を収めた**固定サイズの値型ディスクリプタ**を `Representation` に直結させる（6.6）。
 
+選択・射影・両者の融合で直接生成する符号付き整数カーネルには、入力の型・符号・物理形式を `LambInputGuard` として記録する。現行の対応範囲は `guard=flat_i64`。選択ベクトルと NULL ビットはバッチごとに借用し、定数列を展開する前に形式を照合する。不一致なら当該バッチは通常評価に戻す。
+
 P3b から `RepresentationPlanning` はこのディスクリプタ上で `Flat`、`Const`、等差列（`Sequence`）、`DictCodes`、`Rle`、`ForBitPack`、`Alp`、`Delta`、`FsstOrFront`、`Opaque`、および選択・間接参照・反復・遅延取得用の行 ID を区別する。命令が受け取れる入力と生成可能な出力を列ごとに列挙し、論理型と `DomainId` は 4.1 に従う。`decode`、`flatten`、`compact`、`gather`、`materialize`、`translate_dictionary`、`expand_runs` を明示し、順序、重複、NULL、`visibility`、物理行位置への影響を検証する。P6 で圧縮演算を導入するまで、扱えない表現には既存の変換を明示する。
 
 例えば辞書を述語と集約の両方が読めれば、コードを絞って集約し、最後に結果だけを復号する。共有する利用者が全員 Flat を要求する場合は、一度だけ復号して共有する案とも比較する。変換の回数だけでなく、借用で解放できなくなる元ブロックの大きさ、再利用回数、同時に生きる変換結果を費用に入れる。利用者が異なる表現を要求する場合は辺ごとに選び、不要な列を共有のために復元しない。

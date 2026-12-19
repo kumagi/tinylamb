@@ -634,8 +634,8 @@ class ProjectOp final : public PipelineOperator {
     bool all_bytecode_direct{false};
     std::vector<std::optional<JitBranchlessProgram>> kernels;
     struct ProjectionKernel {
-      size_t output, input;
-      int64_t factor, offset;
+      LambProjectionStage::Item stage;
+      LambProjectionStage::Coefficients bound;
     };
     std::optional<LambOrigin> filter_origin;
     std::vector<ProjectionKernel> projections;

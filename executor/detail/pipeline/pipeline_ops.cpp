@@ -3723,12 +3723,21 @@ Selection* FilterOp::EnsureSelection() {
   return selection_.get();
 }
 
-static bool IsJitInt64Input(const ColumnVector& col, size_t rows) {
-  return col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
-         !col.IsConstant() && !col.IsHeterogeneous() &&
-         col.IntegerData().size() == rows &&
-         (col.NullBitmap().empty() ||
-          col.NullBitmap().size() >= (rows + 63) / 64);
+// Bound only for this call. A selection change can invalidate rows.indices
+// even when the column's generation did not change. Check the format before
+// IntegerData(), which would expand a constant and hide a guard failure.
+static std::optional<UnifiedVectorFormat> BindInt64Input(const DataChunk& input,
+                                                         size_t slot,
+                                                         LambInputGuard guard) {
+  const auto& col = input.ColumnAt(slot);
+  const size_t rows = input.PhysicalSize();
+  const auto view = col.ToUnifiedFormat(&input);
+  if (view.format != guard.format || view.type != guard.type ||
+      view.is_unsigned != guard.is_unsigned || col.IsHeterogeneous() ||
+      col.Size() != rows || col.IntegerData().size() != rows ||
+      (view.null_bitmap && view.null_words < (rows + 63) / 64))
+    return std::nullopt;
+  return view;
 }
 
 bool FilterOp::CanFuse(const ProjectOp& project) const {
@@ -3767,11 +3776,9 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
   const auto& item = project.compiled_->projections.front();
-  const auto& predicate = input.ColumnAt(stage.column);
-  const auto& values = input.ColumnAt(item.input);
-  if (!IsJitInt64Input(predicate, input.PhysicalSize()) ||
-      !IsJitInt64Input(values, input.PhysicalSize()))
-    return false;
+  const auto predicate = BindInt64Input(input, stage.column, stage.guard);
+  const auto values = BindInt64Input(input, item.stage.input, item.stage.guard);
+  if (!predicate || !values) return false;
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
       std::ranges::any_of(input.Selection(), [&](uint32_t i) {
@@ -3785,17 +3792,13 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
     RETURN_IF_FAIL(check());
   }
   if (!fused_.code) return false;
-  auto bitmap = [](const ColumnVector& col) {
-    return col.NullBitmap().empty() ? nullptr : col.NullBitmap().data();
-  };
   std::array<int64_t, kDefaultVectorSize> result;
   std::array<uint8_t, kDefaultVectorSize> nulls;
   std::array<uint32_t, kDefaultVectorSize> logical;
   const auto count = fused_.code->SelectProjectChecked(
-      predicate.IntegerData().data(), bitmap(predicate),
-      values.IntegerData().data(), bitmap(values),
-      input.HasSelection() ? input.Selection().data() : nullptr, n,
-      compiled_->literal, item.factor, item.offset, result.data(), nulls.data(),
+      predicate->ints, predicate->null_bitmap, values->ints,
+      values->null_bitmap, predicate->rows.indices, n, compiled_->literal,
+      item.bound.factor, item.bound.offset, result.data(), nulls.data(),
       logical.data());
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
@@ -3829,8 +3832,8 @@ bool FilterOp::TryDirectSelection(const DataChunk& input) {
   if (!compiled_->stage || input.Size() > UINT32_MAX) return false;
   if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
-  const auto& col = input.ColumnAt(stage.column);
-  if (!IsJitInt64Input(col, input.PhysicalSize())) return false;
+  const auto col = BindInt64Input(input, stage.column, stage.guard);
+  if (!col) return false;
   if (!promoted_) {
     const auto threshold = compiled_->threshold;
     const auto before = compiled_->eligible_rows.fetch_add(
@@ -3838,7 +3841,7 @@ bool FilterOp::TryDirectSelection(const DataChunk& input) {
     if (before < threshold && input.Size() < threshold - before) return false;
     promoted_ = true;
   }
-  const auto& nulls = col.NullBitmap();
+  const std::span nulls(col->null_bitmap, col->null_words);
   auto& kernel = nulls.empty() ? dense_ : nullable_;
   if (!kernel.attempted) {
     kernel.attempted = true;
@@ -3848,7 +3851,8 @@ bool FilterOp::TryDirectSelection(const DataChunk& input) {
   if (!kernel.code) return false;
   selection_vector_.resize(input.Size());
   auto count = kernel.code->Select(
-      col.IntegerData(), nulls, compiled_->literal, selection_vector_,
+      {col->ints, input.PhysicalSize()}, nulls, compiled_->literal,
+      selection_vector_,
       input.HasSelection() ? std::optional(input.Selection()) : std::nullopt);
   if (!count) {
     selection_vector_.clear();
@@ -4322,14 +4326,13 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
               if (LambProjectionStage::Match(item.output, expr, input_schema_,
                                              &bound) != item)
                 continue;
-              compiled->projections.push_back(
-                  {item.output, item.input, bound.factor, bound.offset});
+              compiled->projections.push_back({item, bound});
             }
           }
         }
         auto next = compiled->projections.begin();
         for (size_t i = 0; i < compiled->bytecodes.size(); ++i) {
-          if (next != compiled->projections.end() && next->output == i) {
+          if (next != compiled->projections.end() && next->stage.output == i) {
             ++next;
             continue;
           }
@@ -4450,21 +4453,16 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                          "missing bytecode program in projection");
     }
     if (can_project && direct != compiled_->projections.end() &&
-        direct->output == i) {
-      const auto& item = *direct++;
-      const auto& col = input.ColumnAt(item.input);
-      if (IsJitInt64Input(col, input.PhysicalSize())) {
+        direct->stage.output == i) {
+      const auto& [item, bound] = *direct++;
+      if (auto col = BindInt64Input(input, item.input, item.guard)) {
         std::array<int64_t, kDefaultVectorSize> scratch;
         std::array<uint8_t, kDefaultVectorSize> nulls;
-        const auto* bitmap =
-            col.NullBitmap().empty() ? nullptr : col.NullBitmap().data();
-        auto* missing = bitmap ? nulls.data() : nullptr;
+        auto* missing = col->null_bitmap ? nulls.data() : nullptr;
         bool mul = false, add = false;
         compiled_->checked->ProjectChecked(
-            col.IntegerData().data(), scratch.data(), input.Size(), item.factor,
-            item.offset, &mul, &add,
-            input.HasSelection() ? input.Selection().data() : nullptr, bitmap,
-            missing);
+            col->ints, scratch.data(), input.Size(), bound.factor, bound.offset,
+            &mul, &add, col->rows.indices, col->null_bitmap, missing);
         if (ctx)
           ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
         // No output or last-use move is visible on overflow. The ordinary

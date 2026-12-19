@@ -462,6 +462,51 @@ TEST(HighProgramTest, FilterObservationRequiresActualEofAfterWorkersFinish) {
   }
 }
 
+TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("t.k"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  auto stage = std::make_shared<LambProjectionStage>();
+  auto item = LambProjectionStage::Match(0, expr, schema);
+  ASSERT_TRUE(item);
+  stage->items.push_back(*item);
+  ProjectOp op({{"n", expr}}, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk in(schema), out;
+  bool exhausted = false;
+  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
+  in.Append(Row({Value(4)}));
+  in.Append(Row({Value(9)}));
+  in.SetSelection(std::array<uint32_t, 3>{1, 0, 1});
+
+  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(10));
+  EXPECT_EQ(out.RowAt(1)[0], Value(5));
+  EXPECT_EQ(out.RowAt(2)[0], Value(10));
+
+  in.SetSelection(std::array<uint32_t, 1>{0});
+  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(5));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
+
+  in.ColumnAt(0).SetConstant(Value(21), 2);
+  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(22));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
+
+  in = DataChunk(schema);
+  in.Append(Row({Value()}));
+  in.Append(Row({Value(-7)}));
+  ASSERT_SUCCESS(op.Process(&ctx, in, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 2U);
+  EXPECT_TRUE(out.RowAt(0)[0].IsNull());
+  EXPECT_EQ(out.RowAt(1)[0], Value(-6));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
+}
+
 TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("project_" + RandomString()));
@@ -498,6 +543,12 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   auto invalid = std::make_shared<LambProjectionStage>(*stage);
+  EXPECT_NE(retained->program.Explain().find("guard=flat_i64"),
+            std::string::npos);
+  invalid->items.back().guard.format = VectorFormat::kConstant;
+  broken.back().Stage()->attrs = invalid;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  invalid->items.back().guard = {};
   invalid->items.back().output = 0;
   ASSERT_TRUE(broken.back().Stage());
   broken.back().Stage()->attrs = LambStage::Project{};
@@ -654,7 +705,11 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
-  std::get<LambFilterStage>(broken.back().Stage()->attrs).column = 1;
+  auto& filter_stage = std::get<LambFilterStage>(broken.back().Stage()->attrs);
+  filter_stage.guard.is_unsigned = true;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  filter_stage.guard = {};
+  filter_stage.column = 1;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   ASSERT_FALSE(graph.stages.empty());
   ASSERT_FALSE(graph.stages.back().operators.empty());

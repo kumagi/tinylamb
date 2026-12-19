@@ -19,6 +19,7 @@
 #include "common/set_operation.hpp"
 #include "executor/detail/lamb_value.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/named_expression.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
@@ -116,11 +117,21 @@ struct HighRepeat {
 // followed by one state definition per distinct aggregate update. Multiple
 // finalizers can consume the same definition without sharing runtime state.
 enum class LambType : uint8_t { kRelation, kState, kSel, kVec, kDone, kReady };
+// Physical requirements of a direct kernel. Selection and NULL bits are
+// independent runtime inputs. No pointer to the current batch lives in IR.
+struct LambInputGuard {
+  ValueType type{ValueType::kInt64};
+  VectorFormat format{VectorFormat::kFlat};
+  bool is_unsigned{};
+  bool operator==(const LambInputGuard&) const = default;
+};
+
 // One input block, one ordered selection in that block's row domain.
 // This stage has no observable effects until its entire batch is committed.
 struct LambFilterStage {
   size_t column;
   BinaryOperation comparison;
+  LambInputGuard guard{};
   bool operator==(const LambFilterStage&) const = default;
   [[nodiscard]] static std::optional<LambFilterStage> Match(
       const Expression& predicate, const Schema& input);
@@ -142,6 +153,7 @@ struct LambProjectionStage {
   struct Item {
     size_t output, input;
     Form form;
+    LambInputGuard guard{};
     bool operator==(const Item&) const = default;
   };
   std::vector<Item> items;

@@ -41,7 +41,9 @@ static std::optional<size_t> SignedColumn(const Expression& expr,
   auto slot = high_detail::ResolveColumnExprOffset(input, expr);
   if (!slot || *slot >= input.ColumnCount()) return {};
   const auto& col = input.GetColumn(*slot);
-  if (col.Type() != ValueType::kInt64 || col.IsUnsigned() || col.IsInterval())
+  constexpr LambInputGuard guard;
+  if (col.Type() != guard.type || col.IsUnsigned() != guard.is_unsigned ||
+      col.IsInterval())
     return {};
   return slot;
 }
@@ -2091,6 +2093,7 @@ std::string HighProgram::Explain() const {
     if (auto filter = n.FilterStage())
       out << " select_i64=%" << i << ".1 column=" << filter->column;
     if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;
+    if (n.FilterStage() || n.ProjectionStage()) out << " guard=flat_i64";
     if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
     if (n.Command()) {
       out << " " << StatementTypeName(n.Command()->opcode);
