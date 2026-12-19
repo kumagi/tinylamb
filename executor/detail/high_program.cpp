@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 #include "common/join_kind.hpp"
@@ -10,6 +11,7 @@
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/column_value.hpp"
+#include "expression/expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 namespace tinylamb {
@@ -246,7 +248,203 @@ HighProgram::HighProgram(std::vector<Node> instructions)
     ++index;
   }
   output_.producer = nodes_.size() - 1;
+  EliminateRedundantFilters();
   AnalyzeLiveness();
+}
+
+namespace {
+
+Expression CanonicalizeSlotExpr(  // NOLINT(misc-no-recursion)
+    const Expression& expr, const Schema& schema) {
+  if (!expr) {
+    return nullptr;
+  }
+  switch (expr->Type()) {
+    case TypeTag::kQueryExp:
+    case TypeTag::kAggregateExp:
+    case TypeTag::kWindowFunctionExp:
+      return nullptr;
+    case TypeTag::kColumnValue: {
+      if (expr->AsColumnValue().GetColumnName().schema == "__tinylamb_param") {
+        return nullptr;
+      }
+      const auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
+      if (!slot || *slot >= schema.ColumnCount()) {
+        return nullptr;
+      }
+      return ColumnValueExp(ColumnName("", "#" + std::to_string(*slot)));
+    }
+    default:
+      break;
+  }
+  auto kids = ExpressionChildren(expr);
+  if (kids.empty()) {
+    return expr;
+  }
+  for (Expression& kid : kids) {
+    kid = CanonicalizeSlotExpr(kid, schema);
+    if (!kid) {
+      return nullptr;
+    }
+  }
+  return WithExpressionChildren(expr, std::move(kids));
+}
+
+Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
+    const Expression& expr, size_t offset) {
+  if (!expr || offset == 0) {
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kColumnValue) {
+    const auto& col = expr->AsColumnValue().GetColumnName();
+    if (!col.name.empty() && col.name[0] == '#') {
+      const size_t slot = std::stoull(col.name.substr(1));
+      return ColumnValueExp(
+          ColumnName("", "#" + std::to_string(slot + offset)));
+    }
+    return expr;
+  }
+  auto kids = ExpressionChildren(expr);
+  if (kids.empty()) {
+    return expr;
+  }
+  for (Expression& kid : kids) {
+    kid = ShiftSlotExpr(kid, offset);
+  }
+  return WithExpressionChildren(expr, std::move(kids));
+}
+
+}  // namespace
+
+void HighProgram::EliminateRedundantFilters() {
+  using PredMap = std::unordered_map<std::string, Expression>;
+  std::vector<PredMap> guaranteed(nodes_.size());
+
+  auto add_pred = [](PredMap& dst, const Expression& slot_expr) {
+    if (!slot_expr) {
+      return;
+    }
+    dst.emplace(slot_expr->ToString(), slot_expr);
+  };
+
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    Node& n = nodes_[i];
+    PredMap& cur = guaranteed[i];
+    switch (n.op) {
+      case HighOp::kFilter: {
+        if (n.inputs.empty()) {
+          break;
+        }
+        const size_t src = n.inputs[0].producer;
+        if (nodes_[src].schema.ColumnCount() != n.schema.ColumnCount()) {
+          break;
+        }
+        cur = guaranteed[src];
+        if (!n.predicate) {
+          break;
+        }
+        std::vector<Expression> conjuncts = SplitConjuncts(n.predicate);
+        std::vector<Expression> kept;
+        kept.reserve(conjuncts.size());
+        bool dropped_any = false;
+        for (const Expression& c : conjuncts) {
+          if (!c) {
+            continue;
+          }
+          Expression canon = nullptr;
+          if (!ContainsVolatileCall(c)) {
+            canon = CanonicalizeSlotExpr(c, n.schema);
+          }
+          if (canon) {
+            const std::string key = canon->ToString();
+            if (!n.predicate_enforced && cur.contains(key)) {
+              dropped_any = true;
+              continue;
+            }
+            cur.emplace(key, canon);
+          }
+          kept.push_back(c);
+        }
+        if (dropped_any && !n.predicate_enforced) {
+          if (kept.empty()) {
+            n.predicate = nullptr;
+            n.predicate_enforced = true;
+          } else {
+            n.predicate = CombineConjuncts(std::move(kept));
+          }
+        }
+        break;
+      }
+      case HighOp::kJoin:
+      case HighOp::kMergeJoin:
+      case HighOp::kBandJoin:
+      case HighOp::kZigZagJoin:
+      case HighOp::kLateMaterializationJoin: {
+        if (n.inputs.size() != 2) {
+          break;
+        }
+        const size_t lsrc = n.inputs[0].producer;
+        const size_t rsrc = n.inputs[1].producer;
+        const size_t lwidth = nodes_[lsrc].schema.ColumnCount();
+        const size_t rwidth = nodes_[rsrc].schema.ColumnCount();
+        const bool is_semi_or_anti =
+            (n.join_kind == JoinKind::kSemi || n.join_kind == JoinKind::kAnti ||
+             n.join_kind == JoinKind::kNullAwareAnti);
+        if (is_semi_or_anti) {
+          if (n.schema.ColumnCount() == lwidth) {
+            cur = guaranteed[lsrc];
+          }
+          break;
+        }
+        if (n.join_kind == JoinKind::kMark) {
+          if (n.schema.ColumnCount() == lwidth + 1) {
+            cur = guaranteed[lsrc];
+          }
+          break;
+        }
+        if (n.schema.ColumnCount() != lwidth + rwidth) {
+          break;
+        }
+        if (n.join_kind == JoinKind::kInner ||
+            n.join_kind == JoinKind::kLeftOuter ||
+            n.join_kind == JoinKind::kSingle) {
+          for (const auto& [k, e] : guaranteed[lsrc]) {
+            cur.emplace(k, e);
+          }
+        }
+        if (n.join_kind == JoinKind::kInner ||
+            n.join_kind == JoinKind::kRightOuter) {
+          for (const auto& [k, e] : guaranteed[rsrc]) {
+            add_pred(cur, ShiftSlotExpr(e, lwidth));
+          }
+        }
+        if (n.predicate && n.join_kind == JoinKind::kInner) {
+          for (const Expression& c : SplitConjuncts(n.predicate)) {
+            if (c && !ContainsVolatileCall(c)) {
+              add_pred(cur, CanonicalizeSlotExpr(c, n.schema));
+            }
+          }
+        }
+        break;
+      }
+      case HighOp::kAlias:
+      case HighOp::kSlice:
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort:
+      case HighOp::kTopN:
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent: {
+        if (!n.inputs.empty() &&
+            nodes_[n.inputs[0].producer].schema.ColumnCount() ==
+                n.schema.ColumnCount()) {
+          cur = guaranteed[n.inputs[0].producer];
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
 }
 
 void HighProgram::AnalyzeLiveness() {

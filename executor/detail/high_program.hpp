@@ -174,6 +174,7 @@ class HighProgram {
                                     HighProgram body);
   [[nodiscard]] Status BuildRegions(TransactionContext&, const RegionBinder&,
                                     const Schema*, size_t);
+  void EliminateRedundantFilters();
   void AnalyzeLiveness();
   void Propagate(Node& node);
   Status BindOperands(Node& node);
