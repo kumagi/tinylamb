@@ -17,6 +17,8 @@
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "table/table.hpp"
+#include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -159,6 +161,41 @@ TEST_F(NestedColumnTypeTest, CreateTableAsCopiesTheTypesOfSelectedColumns) {
   EXPECT_FALSE(Fails(Sql("INSERT INTO c (id, p) VALUES (2, (1, 'q'))")));
   EXPECT_EQ(Sql("SELECT p FROM c WHERE id = 2"),
             std::vector<std::string>{"{\"x\":1,\"y\":\"q\"}"});
+}
+
+TEST_F(NestedColumnTypeTest, CivilCastsSurviveAliasesAndReopen) {
+  ASSERT_FALSE(Fails(Sql("CREATE TABLE raw_civil (d STRING, t STRING)")));
+  ASSERT_FALSE(
+      Fails(Sql("INSERT INTO raw_civil VALUES "
+                "('2025-04-03 12:34:56', 'invalid')")));
+  ASSERT_FALSE(
+      Fails(Sql("CREATE TABLE civil AS SELECT CAST(d AS DATETIME) AS dt, "
+                "SAFE_CAST(t AS TIME) AS tm, d AS txt FROM raw_civil")));
+  ASSERT_FALSE(
+      Fails(Sql("CREATE TABLE empty_civil AS SELECT dt AS x, tm AS y, txt AS z "
+                "FROM civil WHERE FALSE")));
+  ASSERT_FALSE(
+      Fails(Sql("CREATE TABLE constants AS SELECT CAST('2025-04-03 12:34:56' "
+                "AS DATETIME) AS dt, "
+                "SAFE_CAST('invalid' AS TIME) AS tm, 'plain' AS txt")));
+
+  Reopen();
+
+  for (const auto* name : {"civil", "empty_civil", "constants"}) {
+    SCOPED_TRACE(name);
+    auto table = context_->GetTable(name);
+    ASSERT_TRUE(table.HasValue());
+    const auto& schema = table.Value()->GetSchema();
+    ASSERT_EQ(schema.ColumnCount(), 3U);
+    EXPECT_EQ(schema.GetColumn(0).RuntimeSqlTypeName(), "DATETIME");
+    EXPECT_EQ(schema.GetColumn(1).RuntimeSqlTypeName(), "TIME");
+    EXPECT_EQ(schema.GetColumn(2).RuntimeSqlTypeName(), "STRING");
+    EXPECT_EQ(schema.GetColumn(0).CastTargetTypeName(), "DATETIME");
+    EXPECT_EQ(schema.GetColumn(1).CastTargetTypeName(), "TIME");
+  }
+  EXPECT_EQ(Sql("SELECT dt, tm FROM civil"),
+            std::vector<std::string>{R"("2025-04-03 12:34:56" | NULL)"});
+  EXPECT_TRUE(Sql("SELECT x, y FROM empty_civil").empty());
 }
 
 TEST_F(NestedColumnTypeTest, EmptyAliasesKeepNestedFieldsAfterReopen) {

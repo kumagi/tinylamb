@@ -2275,6 +2275,10 @@ void EnrichColumnFromExpr(const Expr& expr, const Table* single_tbl,
     } else if (target == "BOOL" || target == "BOOLEAN") {
       col->SetType(VT::kInt64);
       col->SetBool(true);
+    } else if (const auto civil = CivilKindForSqlType(target);
+               civil != CivilKind::kNone) {
+      col->SetType(VT::kVarChar);
+      col->SetCivilKind(civil);
     } else if (target == "INTERVAL") {
       col->SetType(VT::kVarChar);
       col->SetInterval(true);

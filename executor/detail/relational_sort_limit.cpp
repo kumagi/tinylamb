@@ -328,6 +328,7 @@ Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,
     }
     const bool is_str = b == "string" || b == "varchar" || b == "char";
     r.SetInterval(b == "interval");
+    r.SetCivilKind(CivilKindForSqlType(b));
     r.SetUnsigned(b.starts_with("uint"));
     if (b == "timestamp" || is_str) {
       r.SetTextDomain(b == "timestamp" ? TextDomain::kTimestamp

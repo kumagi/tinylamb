@@ -127,6 +127,8 @@ Schema ProjectionPlan::CalcSchema() const {
           out.SetTextDomain(TextDomain::kString);
         } else if (target == "TIMESTAMP") {
           out.SetTextDomain(TextDomain::kTimestamp);
+        } else {
+          out.SetCivilKind(CivilKindForSqlType(target));
         }
       }
     }

@@ -32,6 +32,8 @@ enum class TextDomain : uint8_t { kUnspecified, kString, kTimestamp };
 // text. Keep the declaration available when binding nested fields.
 enum class CivilKind : uint8_t { kNone, kDatetime, kTime };
 
+[[nodiscard]] CivilKind CivilKindForSqlType(std::string_view name);
+
 enum class DeclaredNumericKind : uint8_t {
   kNone = 0,
   kFloat32 = 1,

@@ -47,6 +47,12 @@ Status OutOfRange(const std::string& type_name, const std::string& col,
 
 }  // namespace
 
+CivilKind CivilKindForSqlType(std::string_view name) {
+  if (IdentifierEquals(name, "DATETIME")) return CivilKind::kDatetime;
+  if (IdentifierEquals(name, "TIME")) return CivilKind::kTime;
+  return CivilKind::kNone;
+}
+
 Column::Column(ColumnName name, ValueType type, Constraint cst, uint8_t scale)
     : col_name_(std::move(name)),
       type_(type),
@@ -292,9 +298,7 @@ class RuntimeTypeReader {
       c.SetTextDomain(w == "TIMESTAMP" ? TextDomain::kTimestamp
                       : w == "STRING"  ? TextDomain::kString
                                        : TextDomain::kUnspecified);
-      c.SetCivilKind(w == "DATETIME" ? CivilKind::kDatetime
-                     : w == "TIME"   ? CivilKind::kTime
-                                     : CivilKind::kNone);
+      c.SetCivilKind(CivilKindForSqlType(w));
     } else if (w == "BYTES") {
       c.SetType(VT::kBytes);
     } else if (w == "DATE") {
@@ -336,10 +340,10 @@ std::string Column::CastTargetTypeName() const {
              std::to_string(numeric_scale_) + ")";
     }
     case VT::kVarChar:
-      return interval_ ? "INTERVAL"
-             : text_domain_ == TextDomain::kTimestamp
-                 ? "TIMESTAMP"
-                 : FormatSizedType("STRING", max_length_);
+      if (interval_ || text_domain_ == TextDomain::kTimestamp ||
+          civil_kind_ != CivilKind::kNone)
+        return RuntimeSqlTypeName();
+      return FormatSizedType("STRING", max_length_);
     case VT::kBytes:
       return FormatSizedType(IsVector() ? "VECTOR" : "BYTES", max_length_);
     case VT::kDate:

@@ -653,9 +653,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
             .is_interval = (it->flags & 4) != 0,
             .text_domain = it->td,
             .numeric_kind = it->nk};
-    if (t == "datetime" || t == "time")
-      info.civil_kind =
-          t == "datetime" ? CivilKind::kDatetime : CivilKind::kTime;
+    info.civil_kind = CivilKindForSqlType(t);
   } else if (t == "array" || t.starts_with("array<")) {
     info.type = VT::kArray;
   } else {
