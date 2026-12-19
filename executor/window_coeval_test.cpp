@@ -42,6 +42,7 @@
 #include "expression/expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "type/column.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -90,6 +91,33 @@ class WindowCoEvalTest : public ::testing::Test {
   std::unique_ptr<Database> database_;
   std::unique_ptr<TransactionContext> context_;
 };
+
+TEST_F(WindowCoEvalTest, RangeOffsetExpressionUsesSessionTimeZone) {
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64)});
+  auto window = MakeWindow("COUNT", "", true, true);
+  window->frame_unit = WindowFrameUnit::kRange;
+  window->frame_start.type = WindowFrameBoundType::kOffsetPreceding;
+  window->frame_start.offset = FunctionCallExp(
+      "unix_date",
+      {CastExpressionExp(ConstantValueExp(Value("1970-01-01 23:45:00 UTC")),
+                         "DATE")});
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 16384; ++i)
+    rows.emplace_back(Row({Value(1), Value(i)}));
+  std::vector<Value> actual;
+
+  const auto saved = GetDefaultTimeZone();
+  SetDefaultTimeZone("+09:00");
+  const auto status = relational_detail::ComputeOneWindow(
+      *context_, *window, rows, schema, nullptr, {}, &actual);
+  SetDefaultTimeZone(saved);
+
+  ASSERT_SUCCESS(status);
+  ASSERT_EQ(actual.size(), rows.size());
+  EXPECT_EQ(actual.front(), Value(1));
+  EXPECT_EQ(std::count(actual.begin(), actual.end(), Value(2)), 16383);
+}
 
 TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
   const Schema schema(

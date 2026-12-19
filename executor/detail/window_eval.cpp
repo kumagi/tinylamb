@@ -2984,7 +2984,16 @@ StatusOr<bool> TryComputeSlidingFrame(
   auto* grant = scope ? scope->Grant() : nullptr;
   QueryMemoryGrant::LocalBatchCache charge(grant, 0);
   vector<Summary> tree;
-  const size_t workers = RowWorkers(m);
+  // ResolveFrame may evaluate ASTs with session-local state (e.g. time
+  // zone). Keep those evaluations on the caller, in logical row order.
+  auto literal_offset = [](const Expression& offset) {
+    return !offset || offset->Type() == TypeTag::kConstantValue ||
+           offset->Type() == TypeTag::kIntervalExp;
+  };
+  const size_t workers = literal_offset(window.frame_start.offset) &&
+                                 literal_offset(window.frame_end.offset)
+                             ? RowWorkers(m)
+                             : 1;
   if (!is_cnt_star && m >= 4096 && (is_ext || workers > 1) && grant &&
       !grant->SpillRequested() &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
