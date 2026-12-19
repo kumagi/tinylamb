@@ -16,6 +16,7 @@ Read before designing, cite when changing behavior. Most binding first:
 - `adr/` — accepted ADRs (`0001` WAL, `0003`–`0012` Out-of-Core) and experimental
   proposals (`0002`).
 - `executor/` — physical execution engine manual (`00-index.md`..`90-data-modification.md`).
+- `ir/` — LambIR unified execution IR, normative execution contract (`73-execution-contract.md`), active design/roadmaps (`74-lambir.md`, `75-distributed.md`), and index (`00-index.md`; legacy 68-scheme / `RelProgram` / `Low IR` survey files `20`–`72`, `80` are historical records slated for pruning once P5–P6 complete).
 - `opt/` — Cascades optimizer guide (`00-index.md` + `part1-foundations/` + `part2-rules/`).
 - `jit_profile.md` — JIT measurements. `distributed*.md` (+
   `distributed.md` at root) — unimplemented distributed Raft/membership/migration design archive (`review/` holds its reviews).

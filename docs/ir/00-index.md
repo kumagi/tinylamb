@@ -4,6 +4,8 @@
 
 現行の実装範囲と設計案との差分は [実行時の契約](73-execution-contract.md) に記載する。
 
+> **現行仕様の参照先と旧記述の整理方針（2026-12-20）**: 現行の規範・設計は **[73](73-execution-contract.md)（実行契約）・[74](74-lambir.md)（LambIR）・[75](75-distributed.md)（分散実行）** に集約している。下表の 2026-12-06〜12-18 の記録にある「旧 68 方式（`67-scheme`）」「`SUM(DOUBLE)` の非正確案」「`SUM(INT64)` の途中溢れ案」「`RelProgram`・汎用 `Low IR`」は調査・試作時点の履歴であり、現行方針は **11 方式 PAX（`kPaxSchemeCount == 11`）・`ExactF64Sum`・`SUM(INT64)` の `Int128` 累積＋最終 `INT64` 範囲検査・`CodegenBuilder` による直接 LLVM IR 生成** に統一されている。過去に 68/67 方式があったことの名残（テスト名などのコード中の痕跡を含む）はコードから一掃し、P5〜P6 の移行完了に合わせて旧調査文書（[20](20-codec-primitives.md)〜[40](40-high-spec-v0.1.md)、[70](70-pipeline-ir-v0.1.md)、[80](80-low-spec-v0.1.md) 等）の旧記述もドキュメントから削除・整理する。
+
 ## 目的
 
 圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現を置く。上位の IR は **LambIR の 1 層**にまとめ、物理プラン選択後の最適化は LambIR のパスに集める（[74](74-lambir.md)）。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
