@@ -286,6 +286,13 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   EXPECT_EQ(view.back().ResultType(2), LambType::kVec);
   EXPECT_FALSE(view.back().ResultType(3));
   HighProgram::Tail broken(view.begin(), view.end());
+  // A self-consistent set of masks can still drop a kernel operand.
+  auto& edge = broken.back().inputs.front();
+  ASSERT_EQ(edge.required[0], 1U);
+  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 0;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
+  ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   auto invalid = std::make_shared<LambProjectionStage>(*stage);
   invalid->items.back().output = 0;
   ASSERT_TRUE(broken.back().stage);
@@ -378,6 +385,13 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   const auto estimate = retained->program.Cardinality(view.size() - 1).rows;
   ASSERT_EQ(view.back().ResultType(1), LambType::kSel);
   HighProgram::Tail broken(view.begin(), view.end());
+  // A self-consistent set of masks can still drop a kernel operand.
+  auto& edge = broken.back().inputs.front();
+  ASSERT_EQ(edge.required[0], 1U);
+  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 0;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
+  ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   std::get<LambFilterStage>(broken.back().stage->attrs).column = 1;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   ASSERT_FALSE(graph.stages.empty());

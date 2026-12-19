@@ -615,8 +615,13 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
           n.stage->domain != n.inputs.front().Rows())
         return invalid("stage row domain does not match input");
       const auto& input = code[n.stage->domain.producer].schema;
+      const auto& required = n.inputs.front().required;
+      auto reads = [&](size_t column) {
+        return column < required.size() && required[column] == 1;
+      };
       if (auto filter = n.FilterStage()) {
         if (n.op != HighOp::kFilter || n.predicate_enforced ||
+            !reads(filter->column) ||
             filter != LambFilterStage::Match(n.predicate, input))
           return invalid("filter stage does not match input");
       } else {
@@ -626,7 +631,8 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
           return invalid("invalid projection stage");
         size_t next = 0;
         for (const auto& item : map->items) {
-          if (item.output < next || item.output >= n.columns.size() ||
+          if (!reads(item.input) || item.output < next ||
+              item.output >= n.columns.size() ||
               LambProjectionStage::Match(item.output,
                                          n.columns[item.output].expression,
                                          input) != item)
