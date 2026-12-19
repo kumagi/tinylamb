@@ -127,14 +127,20 @@ struct LambFilterStage {
 };
 
 struct LambProjectionStage {
+  // Parameter values belong to the execution frame, never the shared stage.
+  struct Coefficients {
+    int64_t factor, offset;
+  };
+  enum class Form : uint8_t { kAdd, kMultiply, kMultiplyAdd };
   struct Item {
     size_t output, input;
-    BinaryOperation operation;
+    Form form;
     bool operator==(const Item&) const = default;
   };
   std::vector<Item> items;
   static std::optional<Item> Match(size_t output, const Expression& expression,
-                                   const Schema& schema);
+                                   const Schema& schema,
+                                   Coefficients* bound = nullptr);
 };
 
 // Unary stages consume exactly one ordered row domain. Equal schemas and

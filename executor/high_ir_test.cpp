@@ -359,6 +359,64 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 9U : 0U);
 }
 
+TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  auto with_literal = [](Expression input, BinaryOperation op, int64_t n) {
+    return BinaryExpressionExp(std::move(input), op,
+                               ConstantValueExp(Value(n)));
+  };
+  auto formula = [&](int64_t factor, int64_t offset) {
+    return with_literal(
+        with_literal(ColumnValueExp("t.k"), BinaryOperation::kMultiply, factor),
+        BinaryOperation::kAdd, offset);
+  };
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{Row({Value(3)})}),
+      std::vector<NamedExpression>{{"v", formula(-7, 9)}}));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  EXPECT_EQ(stage->items.front().form, LambProjectionStage::Form::kMultiplyAdd);
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0,
+      with_literal(
+          with_literal(ColumnValueExp("t.k"), BinaryOperation::kAdd, 3),
+          BinaryOperation::kMultiply, 2),
+      schema));
+
+  // Reuse only the verified shape. Both literal slots change at binding.
+  const std::vector<NamedExpression> columns{{"v", formula(2, 3)}};
+  ProjectOp op(columns, schema, {}, stage);
+  ProjectOp reference(columns, schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  bool exhausted = false;
+  DataChunk input(schema), out;
+  input.Append(Row({Value(INT64_MAX)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(-4)}));
+  input.SetSelection(std::array<uint32_t, 3>{2, 1, 2});
+
+  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(-5));
+  EXPECT_TRUE(out.RowAt(1)[0].IsNull());
+  EXPECT_EQ(out.RowAt(2)[0], Value(-5));
+  for (int64_t n : {INT64_MIN / 2 - 1, INT64_MAX / 2}) {
+    DataChunk failing(schema), ordinary;
+    failing.Append(Row({Value(2)}));
+    failing.Append(Row({Value(n)}));
+    const auto expected =
+        reference.Process(&ctx, failing, &ordinary, &exhausted);
+    ASSERT_FALSE(expected.ok());
+    const auto actual = op.Process(&ctx, failing, &out, &exhausted);
+    EXPECT_EQ(actual.GetCode(), expected.GetCode());
+    EXPECT_TRUE(out.Empty());
+  }
+  const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
+}
+
 TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("direct_" + RandomString()));

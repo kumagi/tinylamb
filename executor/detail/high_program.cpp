@@ -26,18 +26,19 @@
 #include "expression/statement.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
-static std::optional<size_t> SignedColumnLiteral(const Expression& predicate,
-                                                 const Schema& input) {
-  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) return {};
-  const auto& b = predicate->AsBinaryExpression();
-  if (!b.Left() || !b.Right() || b.Left()->Type() != TypeTag::kColumnValue ||
-      b.Right()->Type() != TypeTag::kConstantValue)
-    return {};
-  const auto& literal = b.Right()->AsConstantValue().GetValue();
+static std::optional<int64_t> SignedLiteral(const Expression& expr) {
+  if (!expr || expr->Type() != TypeTag::kConstantValue) return {};
+  const auto& literal = expr->AsConstantValue().GetValue();
   if (literal.type != ValueType::kInt64 || literal.IsUnsigned() ||
       literal.IsInterval() || literal.IsNull())
     return {};
-  auto slot = high_detail::ResolveColumnExprOffset(input, b.Left());
+  return literal.value.int_value;
+}
+
+static std::optional<size_t> SignedColumn(const Expression& expr,
+                                          const Schema& input) {
+  if (!expr || expr->Type() != TypeTag::kColumnValue) return {};
+  auto slot = high_detail::ResolveColumnExprOffset(input, expr);
   if (!slot || *slot >= input.ColumnCount()) return {};
   const auto& col = input.GetColumn(*slot);
   if (col.Type() != ValueType::kInt64 || col.IsUnsigned() || col.IsInterval())
@@ -47,19 +48,37 @@ static std::optional<size_t> SignedColumnLiteral(const Expression& predicate,
 
 std::optional<LambFilterStage> LambFilterStage::Match(
     const Expression& predicate, const Schema& input) {
-  const auto slot = SignedColumnLiteral(predicate, input);
-  if (!slot || !IsComparison(predicate->AsBinaryExpression().Op())) return {};
-  return LambFilterStage{*slot, predicate->AsBinaryExpression().Op()};
+  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) return {};
+  const auto& b = predicate->AsBinaryExpression();
+  if (!IsComparison(b.Op()) || !SignedLiteral(b.Right())) return {};
+  auto slot = SignedColumn(b.Left(), input);
+  if (!slot) return {};
+  return LambFilterStage{*slot, b.Op()};
 }
 
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
-    size_t output, const Expression& expression, const Schema& schema) {
-  const auto slot = SignedColumnLiteral(expression, schema);
-  if (!slot) return {};
-  const auto op = expression->AsBinaryExpression().Op();
-  if (op != BinaryOperation::kAdd && op != BinaryOperation::kMultiply)
-    return {};
-  return Item{output, *slot, op};
+    size_t output, const Expression& expression, const Schema& schema,
+    Coefficients* bound) {
+  if (!expression || expression->Type() != TypeTag::kBinaryExp) return {};
+  const auto& b = expression->AsBinaryExpression();
+  const bool add = b.Op() == BinaryOperation::kAdd;
+  if (!add && b.Op() != BinaryOperation::kMultiply) return {};
+  const auto literal = SignedLiteral(b.Right());
+  if (!literal || !b.Left()) return {};
+  if (auto slot = SignedColumn(b.Left(), schema)) {
+    if (bound) *bound = {add ? 1 : *literal, add ? *literal : 0};
+    return Item{output, *slot, add ? Form::kAdd : Form::kMultiply};
+  }
+  // Preserve both checked operations in SQL order. Reassociating
+  // (x + c) * m would change the first observable overflow.
+  if (!add || b.Left()->Type() != TypeTag::kBinaryExp) return {};
+  const auto& product = b.Left()->AsBinaryExpression();
+  if (product.Op() != BinaryOperation::kMultiply) return {};
+  auto slot = SignedColumn(product.Left(), schema);
+  auto factor = SignedLiteral(product.Right());
+  if (!slot || !factor) return {};
+  if (bound) *bound = {*factor, *literal};
+  return Item{output, *slot, Form::kMultiplyAdd};
 }
 
 bool HighProgram::Node::HasReadyInput() const {

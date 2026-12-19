@@ -4208,19 +4208,12 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             for (const auto& item : stage->items) {
               if (item.output >= expressions_.size()) continue;
               const auto& expr = expressions_[item.output].expression;
-              if (LambProjectionStage::Match(item.output, expr,
-                                             input_schema_) != item)
+              LambProjectionStage::Coefficients bound;
+              if (LambProjectionStage::Match(item.output, expr, input_schema_,
+                                             &bound) != item)
                 continue;
-              const auto& v = expr->AsBinaryExpression()
-                                  .Right()
-                                  ->AsConstantValue()
-                                  .GetValue();
-              const auto literal = v.value.int_value;
-              const bool multiply =
-                  item.operation == BinaryOperation::kMultiply;
-              compiled->projections.push_back({item.output, item.input,
-                                               multiply ? literal : 1,
-                                               multiply ? 0 : literal});
+              compiled->projections.push_back(
+                  {item.output, item.input, bound.factor, bound.offset});
             }
           }
         }
