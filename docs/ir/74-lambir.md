@@ -49,7 +49,7 @@ Statement IR ─→ Cascades（memo、コストで候補を探す）
 | Plan が取り込みの後も残る | RPT、順序の伝播、並列度の初期値は命令から求める。EXPLAIN は説明用の値を保存する。通常・集約 SELECT の再実行は HighQuery を使う。集約入力の Plan は同じ文の計画中に限って共用する | 必要な情報を取り込み時に写し、SELECT の再実行は最適化済み Program から始める（4.8、4.9） |
 | 上位 IR が 2 つある | master の `HighProgram`（関係の命令。PipelineGraph へ下ろす）と、ブランチの `RelProgram`（`ir/rel_program.hpp`。ステージの命令。インタプリタ・JIT で動かす） | `HighProgram` を LambIR の土台にする。`RelProgram` の命令はステージの命令の種類として LambIR に移す（6 章） |
 | High と Low、圧縮列の層とパイプラインの層を別の IR として設計している | [00](00-index.md)、[40](40-high-spec-v0.1.md)、[50](50-pipeline-layer.md)、[70](70-pipeline-ir-v0.1.md) | 圧縮列とパイプラインは LambIR の命令の種類にする。汎用 Low IR の構築と解釈は移植せず、LLVM IR を直接生成する |
-| 式の中間表現が 3 重にある | `AST`（意味の基準）の下に、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp)、分岐なし式 JIT の `LowProgram`（[`JitBranchlessProgram`](../../expression/jit.hpp)）、LambIR のステージ命令が並立している | `AST`（意味の基準・定数畳み込み・差分試験オラクル）から LambIR のステージ SSA 命令へ一本化し、未対応式をなくす。全式対応と短命クエリの通常実行速度を確認した後に `LowProgram` → `BytecodeProgram` の順で廃止する（6.5） |
+| 式の実行表現が二つ残る | `AST`（意味の基準）の下に、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) と LambIR のステージ命令が並立している | `AST`（意味の基準・定数畳み込み・差分試験オラクル）から LambIR のステージ SSA 命令へ一本化し、未対応式をなくす。全式対応と短命クエリの通常実行速度を確認した後に `BytecodeProgram` を廃止する（6.5） |
 
 master は [73](73-execution-contract.md) で「別ブランチの SQL ビルダー、インタプリタ、JIT への切り替えは設けない」と決めている。AGENTS.md の「一つの正規経路」もある。ブランチの実行経路を master に並べて置くことはしない。
 
@@ -941,7 +941,7 @@ builder.BranchIfAny(failed, checked_exit, commit);
 | `LowControl` | 廃止済み。ステージ内のバッチ制御は演算子の入力条件から `CodegenBuilder::EmitBatch` が直接生成する。各演算子の処理はまだ関数表経由で呼び出す。初期化・配布・確定・公開は Executor の `StageFrame::Run`、文の効果は `ExecuteCommand` が担当する |
 | `JitStageProgram` | P5c で廃止。削除時点で本番の利用者はなかった。P5a は符号付き INT64 の比較と単一出力の射影を融合し、P5b は独立したコンパクト集約の更新を生成する |
 | [LowProbe と JitGroupAggSpec](../../expression/state_ir.hpp) | `EmitProbe` は探索の形と ABI、`EmitGroupAgg` はスロットごとの集約仕様を受け取る。入力と状態のアドレスは実行時に渡す。ステージに展開する際も、確保・再配置・退避は所有者が行う |
-| 式の `LowProgram` / `BytecodeProgram` | `AST` を意味の基準として維持しつつ、スカラー式をステージの SSA 命令に一本化する（6.5）。全式の対応と短命クエリでの通常実行速度を確認した段階で、`LowProgram` → `BytecodeProgram` の順に吸収して削除する |
+| 式の `BytecodeProgram` | `AST` を意味の基準として維持しつつ、スカラー式をステージの SSA 命令に一本化する（6.5）。全式の対応と短命クエリでの通常実行速度を確認した段階で、`BytecodeProgram` を吸収して削除する |
 
 **融合の残作業。** 複数出力の射影やフィルタからスカラー集約までの一括生成は未対応である。対象を広げる際は、P5d で通過行だけの式評価とエラー順序を保証し、集約の確定済み区間を二重に更新せず再開できることを検証する。圧縮列を復号してから渡す場合との比較は P6 で行う。旧 API の削除だけでは、P5c のコード再利用・回収と生成費の検証は完了しない。
 
@@ -974,8 +974,10 @@ LLVM は命令の並べ方、レジスタ割り当て、命令選択、定数の
 
 **LambIR のステージと JIT から「未対応のスカラー式」をなくし、式の中間表現をステージの SSA 命令に一本化する。** 1 列でも非対応の式があるためにステージ全体の JIT 融合を諦めたり、別評価器へフォールバックしたりする経路を残さない。
 
-1. **ステージ SSA への一本化（`BytecodeProgram`・`LowProgram` の段階的廃止）。**
-   意味の基準、定数畳み込み、差分試験のオラクルは `AST`（`Expression::Evaluate`）に残す。実行用の式表現は `AST` から直接下ろす LambIR のステージ SSA 命令に統一する。JIT しない短命ステージはステージ命令のベクタ単位の通常実行で処理し、JIT 対象ステージは同じ命令列から `CodegenBuilder` で LLVM IR を生成する。全式のカバーと短命クエリの起動・実行速度を確認した段階で、まず分岐なし式 JIT の `LowProgram`（[`JitBranchlessProgram`](../../expression/jit.hpp)）を統合して消し、続けてスタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) を廃止する。
+1. **ステージ SSA への一本化（`BytecodeProgram` の段階的廃止）。**
+   意味の基準、定数畳み込み、差分試験のオラクルは `AST`（`Expression::Evaluate`）に残す。実行用の式表現は `AST` から直接下ろす LambIR のステージ SSA 命令に統一する。JIT しない短命ステージはステージ命令のベクタ単位の通常実行で処理し、JIT 対象ステージは同じ命令列から `CodegenBuilder` で LLVM IR を生成する。全式のカバーと短命クエリの起動・実行速度を確認した段階で、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) を廃止する。
+
+   現在は [`JitBranchlessProgram`](../../expression/jit.hpp) 内の `LowProgram` を撤去済み。コードキャッシュのミス時に `CodegenBuilder::EmitScalar` が検証済みバイトコードから直接 LLVM IR を生成する。前方分岐の合流では LLVM 値と NULL フラグを辺の有効条件で選択し、使用されない結果を捨てても有効行のエラーを保持する。バイトコードの検証、列と定数の束縛、通常評価は引き続き必要になる。
 2. **組込み関数の 2 層構成（Tier 1 直接生成と Tier 2 `call_builtin`）。**
    [`function_registry.hpp`](../../expression/function_registry.hpp) の全組込みスカラー関数（`ScalarFunctionId`）を次の 2 層で覆う。
    - **Tier 1（直接 LLVM IR 生成）**: 算術（検査付き・マスク付き）、比較、3 値論理、ビット演算、`CASE`、`COALESCE`、`IN`、基本型の `CAST` / `SAFE_CAST`、`ABS` / `GREATEST` / `LEAST`、日付・時刻の基本演算（`EXTRACT` など）、文字列の長さ・等値・前方一致など、SIMD マスク化・レジスタ保持・ループ融合の効果が大きい演算はすべて `CodegenBuilder` で直接 LLVM IR を発行する。
@@ -1131,7 +1133,7 @@ P4a の相関呼び出しは、単一出力の `AND` / `OR` で右辺が束縛�
 | P4e | 公開済みの先頭部分を固定して L1a を実装する | wave 完了後に未着手の後続だけを安全に交換できる |
 | P5b〜P5c | 直接生成をハッシュ探索・集約更新・正規化ソートキーパック・`StringSlice` 先頭 8B `i64` 比較＋salt タグ・ゼロコピー文字列ピン留めに広げ、コード再利用と既存 JIT の統合を完了する（6.7、10.4） | 通常実行と結果・エラー・再開位置・退避時の文字列実体化が一致する。汎用 Low IR と別のスケジューラを移植せず `ir/relprogram-core` の実行経路を閉じる |
 | P5d | Tier 1 全演算（`Decimal64` / `Decimal128` と定数パターン `LIKE` / `CONTAINS_SUBSTR` の AVX2/NEON SIMD 走査を含む）の直接 JIT 生成、Tier 2 全組込み関数用の `call_builtin` C ABI 関数群、データフローによるエラー伝播、可変長アリーナ課金 ABI を実装する（6.5、6.7） | 全 SQL スカラー式がステージ内（通常実行・JIT の双方）で完結し、未対応式によるフォールバックが 0 件になる。`IFERROR`、寛容 `WHERE`、厳密 `ON`、短絡副問い合わせ、照合順序、grant 枯渇を差分試験とオラクルファザーで照合する |
-| P5e | スカラー式をステージ SSA に一本化し、`LowProgram` → `BytecodeProgram` の順に廃止する（6.5） | `AST` オラクルとの全差分試験および短命クエリの通常実行速度の非退行を確認し、重複する式評価・JIT 経路を削除する |
+| P5e | スカラー式をステージ SSA に一本化し、`BytecodeProgram` を廃止する（6.5） | `AST` オラクルとの全差分試験および短命クエリの通常実行速度の非退行を確認し、重複する式評価・JIT 経路を削除する |
 | P6 | Data Blocks 型 2 段境界による圧縮列評価（1 列 × SubRegion の圧縮述語・集約と、`DictCodes` / `ForBitPack` 等を受ける後段融合ステージ）を導入する（6.6） | 11 方式 PAX・14 タグ TLCS・SubRegion ごとの方式変化・MVCC `visibility`・辞書の違い・NULL・照合順序を含め、カーネル爆発なしにデコード後の演算と一致する |
 
 P0a〜P2b の初期実装では旧 `Node` を使った。新命令の検証はその命令を導入する変更に含める。P3a の前後で命令数、Program の保持量、取り込み・検証時間を比較し、可変長属性の格納方法を決める。
@@ -1206,7 +1208,7 @@ P5 は次の順で移行する。各段階で通常実行を参照にし、[旧 
 | P5b | 直接生成したハッシュ探索と集約更新をステージに組み込み、並行する Probe の先読み、明示的な SIMD、ガード、出力、中断を生成する | 8 章の差分検査を通す。累積器の数、展開の数、ループの印、別名の属性を 6.4 に従って出し、端数と非整列の入力を含めて照合する。利用者を移した重複コードは同じ変更で削除する |
 | P5c | 同期生成とコード再利用・回収の費用を測り、6.3 の既存 JIT の移行を完了する | LLVM 有効・無効で検証し、既存の制御 JIT と新カーネルの呼出数を区別する。不要な JIT 間呼び出しと重複生成を削除する。追い出し、世代交代、生成費、保持量を記録する。最適化の段数ごとの生成時間と実行時間を比べ、6.4 の段数の選び方を校正する |
 | P5d | Tier 1 全スカラー演算の直接生成と Tier 2 `call_builtin` C ABI ランタイム関数群、データフローエラーマスク、ステージ局所の可変長アリーナ課金 ABI を入れる | 全 `ScalarFunctionId`、`IFERROR` / `SAFE_CAST`、寛容 `WHERE` と厳密 `ON`、短絡内の `active_mask` 領域呼び出しが JIT ステージ内で完結し、未対応式による退避がなくなる |
-| P5e | `LowProgram`（`JitBranchlessProgram`）と `BytecodeProgram` をステージ SSA に吸収して削除する | `AST` との差分試験・オラクルファザー・短命クエリの非 JIT 実行時間を満たしたうえで旧経路を撤去する |
+| P5e | `LowProgram` 撤去済み。残る `BytecodeProgram` をステージ SSA に吸収して削除する | `AST` との差分試験・オラクルファザー・短命クエリの非 JIT 実行時間を満たしたうえで旧経路を撤去する |
 | P6 | 1 列 × SubRegion の圧縮評価と、正規化表現（`Flat` / `DictCodes` / `ForBitPack` / `Rle`）を受ける融合ステージ生成を接続する（6.6） | 辞書、NULL、MVCC `visibility`、端数、SubRegion ごとの圧縮方式混在を通常実行と照合し、`11^列数` の生成爆発が起きないことを確認する |
 
 ## 11. 決定事項と今後の評価
@@ -1221,7 +1223,7 @@ P5 は次の順で移行する。各段階で通常実行を参照にし、[旧 
 | P5a〜P5c | コンパイル方式 | 同期生成とコード再利用を実装・計測する。非同期化の採否は P5c の測定後に判断する |
 | P3c | 時刻・期間型の分離 | `TIMESTAMP`、`DATETIME`、`TIME`、`INTERVAL` に独立した型を持たせ、`VARCHAR` への相乗りと実行時のタイムスタンプ構文判定を廃止する（4.1、6.5） |
 | P4a〜P5d | スカラー式の完全対応 | Tier 1 演算は `CodegenBuilder` で直接生成し、Tier 2 組込み関数は C ABI ランタイム関数群を `call_builtin` で呼ぶ。エラーはデータフローで運び、短絡内の相関副問い合わせは `active_mask` 付きの領域呼び出しに分解し、可変長生成はステージ局所アリーナで `QueryMemoryGrant` に課金する（4.1、6.5） |
-| P5e | 式中間表現の一本化 | `AST` を意味の基準として残し、実行用の式表現は LambIR のステージ SSA 命令に一本化する。全式対応と短命クエリの通常実行速度を確認した後に `LowProgram` → `BytecodeProgram` の順で廃止する（1.2、6.3、6.5） |
+| P5e | 式中間表現の一本化 | `AST` を意味の基準として残し、実行用の式表現は LambIR のステージ SSA 命令に一本化する。全式対応と短命クエリの通常実行速度を確認した後に `BytecodeProgram` を廃止する（1.2、6.3、6.5） |
 | P3b・P6 | 圧縮列の表現・2 段境界・MVCC 可視性 | 圧縮列は動的ポインタ木を作らず固定サイズの値型ディスクリプタで `Representation` に直結させる。1 列 × SubRegion の圧縮述語・単一列集約と、少数の正規表現（`Flat` / `DictCodes` / `ForBitPack` / `Rle` / 行 ID）を読む後段の融合 JIT ステージを 2 段に分ける。スキャン入口で `visibility: AllVisible | Bitmask` を第一級に扱い、閉じた集約は `AllVisible` 範囲に限定する（4.1、4.14、6.6） |
 | P4a〜P5 | 中断・再開の粒度と SWC 事前排出 | 1 対 1・N 対 1 演算はタイル境界（予約先払い・水位ロールバック）または確定済み論理行接頭辞でのみ停止し、命令途中状態を保持しない。行内の途中カーソルを持つのは 1 対多の `join.probe` と `unnest` に限る。SWC と先読み未完了分は戻る前に必ず排出する（4.1、4.13、4.20） |
 | P4e | 実行中の再最適化の範囲 | ステージ途中は L0 で対処し、L1 は wave 完了のブロッキング境界での下流再設定（L1a）に限定する。L1b と L2 は凍結する（4.12、10.1） |

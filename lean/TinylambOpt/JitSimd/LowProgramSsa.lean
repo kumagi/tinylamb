@@ -1,8 +1,11 @@
 import TinylambOpt.JitSimd.BranchlessJitCodegen
 
 /-!
-LowerToLowProgram sends forward edges to pending stacks and emits Select and
-Union nodes. Reuse the cut-edge semantics of the existing predication proof.
+The cut-edge model describes the forward jumps accepted by ValidateBytecode.
+CodegenBuilder.EmitScalar merges pending LLVM stacks with per-slot selects
+and combines the activation masks with OR. The historical module name refers
+to the former instruction list. The model assumes valid depths and disjoint
+active incoming edges and does not verify LLVM optimization.
 -/
 
 namespace TinylambOpt.JitSimd.LowProgramSsa

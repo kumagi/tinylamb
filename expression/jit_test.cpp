@@ -1973,7 +1973,7 @@ TEST(JitTest, GroupSumRejectsIntermediateOverflowAcrossBatches) {
   }
 }
 
-TEST(JitTest, LowProgramMergesNullabilityAndMasksInactiveOverflow) {
+TEST(JitTest, ScalarMergesNullabilityAndMasksInactiveOverflow) {
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
   BytecodeProgram program;
@@ -2008,6 +2008,53 @@ TEST(JitTest, LowProgramMergesNullabilityAndMasksInactiveOverflow) {
   EXPECT_EQ(nulls, (std::array<uint8_t, 3>{0, 0, 1}));
   xn[0] = 1;
   EXPECT_FALSE(jit->Evaluate(cols, 3, values.data(), nulls.data(), &any));
+}
+
+TEST(JitTest, ScalarThreeWayMergeKeepsOnlyActivePoppedErrors) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("z", ValueType::kInt64)});
+  BytecodeProgram program;
+  program.SetResultType(ValueType::kInt64);
+  using enum BytecodeOp;
+  // COALESCE(x, y, z), checking ABS(z) only on the last arm.
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 0});
+  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 9});
+  program.AddInstruction({.opcode = kPop});
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
+  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 6});
+  program.AddInstruction({.opcode = kPop});
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 2});
+  program.AddInstruction({.opcode = kDup});
+  program.AddInstruction({.opcode = kAbs});
+  program.AddInstruction({.opcode = kPop});
+  auto jit = JitBranchlessProgram::Compile(program, schema);
+  ASSERT_TRUE(jit);
+  constexpr auto min = std::numeric_limits<int64_t>::min();
+  const std::array<int64_t, 4> x{5, 0, 0, 0}, y{7, 0, 0, 0}, z{min, min, -4, 0};
+  const std::array<uint8_t, 4> xn{0, 1, 1, 1}, zn{0, 0, 0, 1};
+  std::array<uint8_t, 4> yn{0, 0, 1, 1};
+  const std::array<JitColumnInput, 3> cols{
+      {{.values = x.data(), .nulls = xn.data(), .has_nulls = true},
+       {.values = y.data(), .nulls = yn.data(), .has_nulls = true},
+       {.values = z.data(), .nulls = zn.data(), .has_nulls = true}}};
+  std::array<int64_t, 4> values{};
+  std::array<uint8_t, 4> nulls{}, keep{};
+  bool any = false;
+
+  ASSERT_TRUE(jit->Evaluate(cols, 4, values.data(), nulls.data(), &any));
+  ASSERT_TRUE(jit->Filter(cols, 4, keep.data()));
+
+  EXPECT_TRUE(any);
+  EXPECT_EQ(values[0], 5);
+  EXPECT_EQ(values[1], 0);
+  EXPECT_EQ(values[2], -4);
+  EXPECT_EQ(nulls, (std::array<uint8_t, 4>{0, 0, 0, 1}));
+  EXPECT_EQ(keep, (std::array<uint8_t, 4>{1, 0, 1, 0}));
+  yn[1] = 1;
+  EXPECT_FALSE(jit->Evaluate(cols, 4, values.data(), nulls.data(), &any));
+  EXPECT_FALSE(jit->Filter(cols, 4, keep.data()));
 }
 
 TEST(JitTest, CacheKeyDistinguishesJumpStrictBoolOperand) {

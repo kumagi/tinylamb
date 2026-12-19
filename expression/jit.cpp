@@ -541,6 +541,14 @@ OptK CompileInt64Kernel(uint32_t key, const char* sym,
         return p->jit ? p->jit->ChargedBytes() : 0;
       }));
 }
+struct ValidatedProgram;
+struct SsaLane {
+  Val *bits{nullptr}, *is_null{nullptr};  // i64, i1
+  bool is_double{false};
+  SsaLane() = default;
+  SsaLane(Val* b, Val* n, bool dbl = false) noexcept
+      : bits(b), is_null(n), is_double(dbl) {}
+};
 // Emits into the current LLVM module. No independent instruction stream or
 // interpreter is created between the stage declaration and llvm::IRBuilder.
 class CodegenBuilder {
@@ -548,6 +556,9 @@ class CodegenBuilder {
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
   bool EmitGroupAgg(span<const JitGroupAggSpec> specs, string_view fn_name);
   void EmitProbe(LowProbe probe);
+  optional<pair<SsaLane, Val*>> EmitScalar(const ValidatedProgram& spec,
+                                           span<const SsaLane> cols,
+                                           bool checked, span<Val* const> pool);
   void EmitBatch(std::span<const JitBatchKernel::Input> inputs, bool pull,
                  bool dense) {
     using K = JitBatchKernel;
@@ -939,23 +950,7 @@ struct DictVarcharPred {
   BO op{BO::kEquals};
   string pattern;
 };
-// Values and activation masks share a topologically ordered ID space. An
-// instruction refers back to its validated opcode for types and literal slots,
-// never to a bound value (compiled programs may be rebound).
-struct LowProgram {
-  using Id = uint32_t;
-  enum class Kind : uint8_t { Entry, Eval, Taken, Fall, Union, Select, Truth };
-  struct Inst {
-    Kind kind;
-    Id pc, mask, lhs, rhs;
-    bool live;
-  };
-  vector<Inst> code;
-  Id result{};
-};
-
 struct ValidatedProgram {
-  LowProgram low;
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
   vector<BytecodeInstruction> instructions;
   vector<Value> constants;
@@ -1497,88 +1492,6 @@ void ApplyStackMove(Op op, uint32_t operand, vector<T>& stk) {
     stk.push_back(stk[stk.size() - 1 - operand]);
   }
 }
-#ifdef TINYLAMB_HAS_LLVM
-// Translate the VM stack to SSA once for all LLVM kernel variants. Only
-// branches copy a stack. A merge selects whole nullable values under a mask.
-LowProgram LowerToLowProgram(const ValidatedProgram& spec) {
-  using enum Op;
-  using Id = LowProgram::Id;
-  using K = LowProgram::Kind;
-  struct State {
-    Id mask;
-    vector<Id> stack;
-  };
-  LowProgram out;
-  const size_t n = spec.instructions.size();
-  out.code.reserve(n + 1);
-  vector<optional<State>> pending(n + 1);
-  for (size_t pc = 0; pc <= n; ++pc) {
-    auto emit = [&](K kind, Id mask = 0, Id lhs = 0, Id rhs = 0,
-                    bool effect = false) {
-      const auto id = static_cast<Id>(out.code.size());
-      out.code.push_back({kind, static_cast<Id>(pc), mask, lhs, rhs, effect});
-      return id;
-    };
-    if (pc == 0) pending[0] = State{emit(K::Entry), {}};
-    if (!pending[pc]) continue;
-    auto [mask, stack] = std::move(*pending[pc]);
-    if (pc == n) {
-      out.result = stack.back();
-      break;
-    }
-    auto send = [&](size_t target, Id guard, vector<Id> values) {
-      auto& dst = pending[target];
-      if (!dst) {
-        dst = State{guard, std::move(values)};
-        return;
-      }
-      for (size_t i = 0; i < values.size(); ++i) {
-        auto& prev = dst->stack[i];
-        if (values[i] != prev) prev = emit(K::Select, guard, values[i], prev);
-      }
-      dst->mask = emit(K::Union, 0, guard, dst->mask);
-    };
-    const auto& in = spec.instructions[pc];
-    const Op op = in.opcode;
-    if (op == kJump) {
-      send(pc + in.jump_target, mask, std::move(stack));
-      continue;
-    }
-    if (op == kJumpIfFalse || op == kJumpIfTrue || op == kJumpIfNotNull) {
-      auto taken = stack;
-      const Id cond = emit(K::Taken, mask, stack.back(), 0,
-                           op != kJumpIfNotNull && in.operand != 0);
-      if (op != kJumpIfNotNull) taken.back() = emit(K::Truth);
-      send(pc + in.jump_target, cond, std::move(taken));
-      mask = emit(K::Fall, mask, cond);
-    } else if (op == kPop || op == kDup) {
-      ApplyStackMove(op, in.operand, stack);
-    } else if (op == kLoadColumn || op == kLoadConstant) {
-      stack.push_back(emit(K::Eval));
-    } else {
-      Id rhs = 0;
-      if (op == kBinaryVarchar || op == kBinaryInt64 || op == kBinaryDouble ||
-          op == kBinaryDate) {
-        rhs = stack.back();
-        stack.pop_back();
-      }
-      // Retain computations even when popped if they could raise SQL errors.
-      stack.back() = emit(K::Eval, mask, stack.back(), rhs, true);
-    }
-    send(pc + 1, mask, std::move(stack));
-  }
-  // A many-way merge can emit more IDs than there are bytecodes. Reject
-  // unrepresentable graphs before the first use of an ID as an index.
-  if (out.code.size() > std::numeric_limits<Id>::max()) return {};
-  out.code[out.result].live = true;
-  for (auto it = out.code.rbegin(); it != out.code.rend(); ++it) {
-    if (!it->live) continue;
-    for (auto id : {it->mask, it->lhs, it->rhs}) out.code[id].live = true;
-  }
-  return out;
-}
-
-#endif
 pair<int64_t, uint64_t> ResolveInRangeSpec(const ValidatedProgram& spec,
                                            size_t pc,
                                            span<const int64_t> bound) {
@@ -1813,13 +1726,6 @@ BranchlessCache& BranchlessProgramCache() {
       256, size_t{16} << 20, JitBranchlessProgram::Impl::kMetadataBytes);
   return *cache;
 }
-struct SsaLane {
-  Val *bits{nullptr}, *is_null{nullptr};  // i64, i1
-  bool is_double{false};
-  SsaLane() = default;
-  SsaLane(Val* b, Val* n, bool dbl = false) noexcept
-      : bits(b), is_null(n), is_double(dbl) {}
-};
 struct StageInputArgs {
   array<vector<Val*>, 4> slots;  // 0:data, 1:null, 2:dict, 3:scalar
   vector<Val*> total_bytes, last_valid_byte;
@@ -2227,36 +2133,35 @@ SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
   }
   return {res, c.is_null, false};
 }
-// Emit a flat predicated program. Activation masks are i1, payload lanes
-// retain their exact i64 bit patterns and a separate validity bit.
-optional<pair<SsaLane, Val*>> EmitLowProgram(IrUnit& u,
-                                             const ValidatedProgram& spec,
-                                             span<const SsaLane> cols,
-                                             bool checked,
-                                             span<Val* const> pool = {}) {
+// Validation proves all edges point forward and merged stacks agree in depth.
+// Only pending branches retain LLVM values. A popped result may be discarded
+// by LLVM, but any error it produced is still rooted in the row error mask.
+optional<pair<SsaLane, Val*>> CodegenBuilder::EmitScalar(
+    const ValidatedProgram& spec, span<const SsaLane> cols, bool checked,
+    span<Val* const> pool) {
   using enum Op;
-  using K = LowProgram::Kind;
   const span<Val* const> bp = spec.use_const_pool ? pool : span<Val* const>{};
   Val *row_err = BFalse(u), *z = u.I64(0);
   const SsaLane kNull{z, BTrue(u)};
-  vector<SsaLane> lanes(spec.low.code.size(), kNull);
-  for (size_t i = 0; i < spec.low.code.size(); ++i) {
-    const auto& node = spec.low.code[i];
-    if (!node.live) continue;
-    auto& dst = lanes[i];
-    const auto& a = lanes[node.lhs];
-    const auto& b = lanes[node.rhs];
-    Val* act = lanes[node.mask].bits;
-    if (node.kind == K::Entry) {
-      dst.bits = BTrue(u);
-      continue;
+  struct State {
+    Val* active;
+    vector<SsaLane> stack;
+  };
+  const size_t n = spec.instructions.size();
+  vector<optional<State>> pending(n + 1);
+  pending[0] = State{BTrue(u), {}};
+  auto send = [&](size_t target, Val* guard, vector<SsaLane> values) {
+    auto& dst = pending[target];
+    if (!dst) {
+      dst = State{guard, std::move(values)};
+      return;
     }
-    if (node.kind == K::Union || node.kind == K::Fall) {
-      dst.bits = node.kind == K::Union ? u.Or(a.bits, b.bits)
-                                       : u.And(act, u.Not(a.bits));
-      continue;
-    }
-    if (node.kind == K::Select) {
+    for (size_t i = 0; i < values.size(); ++i) {
+      auto& prev = dst->stack[i];
+      const SsaLane a = values[i], b = prev;
+      if (a.bits == b.bits && a.is_null == b.is_null &&
+          a.is_double == b.is_double)
+        continue;
       const bool dbl = a.is_double || b.is_double;
       auto bits = [&](const SsaLane& v) {
         return dbl && !v.is_double && v.is_null != BTrue(u)
@@ -2264,25 +2169,53 @@ optional<pair<SsaLane, Val*>> EmitLowProgram(IrUnit& u,
                          u.b.CreateSIToFP(v.bits, u.b.getDoubleTy()), u.i64)
                    : v.bits;
       };
-      dst = {u.Sel(act, bits(a), bits(b)), u.Sel(act, a.is_null, b.is_null),
-             dbl};
-      continue;
+      prev = {u.Sel(guard, bits(a), bits(b)),
+              u.Sel(guard, a.is_null, b.is_null), dbl};
     }
-    const size_t pc = node.pc;
+    dst->active = u.Or(guard, dst->active);
+  };
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (!pending[pc]) continue;
+    auto [act, stack] = std::move(*pending[pc]);
     const auto& in = spec.instructions[pc];
     const auto op = in.opcode;
-    Val* err = BFalse(u);
-    if (node.kind == K::Taken) {
+    if (op == kJump) {
+      send(pc + in.jump_target, act, std::move(stack));
+      continue;
+    }
+    if (op == kJumpIfTrue || op == kJumpIfFalse || op == kJumpIfNotNull) {
+      auto taken = stack;
+      const SsaLane a = stack.back();
       Val* take = u.Not(a.is_null);
       if (op != kJumpIfNotNull) {
-        if (in.operand != 0) err = EmitNonBool(u, a);
+        if (in.operand != 0)
+          row_err = u.Or(row_err, u.And(act, EmitNonBool(u, a)));
         take =
             u.And(take, op == kJumpIfTrue ? u.Ne(a.bits, z) : u.Eq(a.bits, z));
+        taken.back() = {u.I64(op == kJumpIfTrue ? 1 : 0), BFalse(u)};
       }
-      dst.bits = u.And(act, take);
-    } else if (node.kind == K::Truth) {
-      dst = {u.I64(op == kJumpIfTrue ? 1 : 0), BFalse(u)};
-    } else if (op == kBinaryVarchar) {
+      Val* guard = u.And(act, take);
+      send(pc + in.jump_target, guard, std::move(taken));
+      send(pc + 1, u.And(act, u.Not(guard)), std::move(stack));
+      continue;
+    }
+    if (op == kPop || op == kDup) {
+      ApplyStackMove(op, in.operand, stack);
+      send(pc + 1, act, std::move(stack));
+      continue;
+    }
+    SsaLane b = kNull;
+    if (op == kBinaryInt64 || op == kBinaryDouble || op == kBinaryDate ||
+        op == kBinaryVarchar) {
+      b = stack.back();
+      stack.pop_back();
+    } else if (op == kLoadColumn || op == kLoadConstant) {
+      stack.push_back(kNull);
+    }
+    const SsaLane a = stack.back();
+    auto& dst = stack.back();
+    Val* err = BFalse(u);
+    if (op == kBinaryVarchar) {
       // The lookup column carries the source bitmap. A Select on either
       // operand can choose SQL NULL (LowProgramSsa.dictionaryValidity).
       dst = cols[spec.inst_dense_col[pc]];
@@ -2332,8 +2265,9 @@ optional<pair<SsaLane, Val*>> EmitLowProgram(IrUnit& u,
       return std::nullopt;
     }
     if (err != BFalse(u)) row_err = u.Or(row_err, u.And(act, err));
+    send(pc + 1, act, std::move(stack));
   }
-  return pair<SsaLane, Val*>{lanes[spec.low.result], row_err};
+  return pair<SsaLane, Val*>{pending[n]->stack.back(), row_err};
 }
 // Emits an `internal noinline` inner loop with direct `NoAlias` output pointers
 // plus an external wrapper accepting a `CompiledColDesc` array.
@@ -2378,7 +2312,7 @@ bool EmitBranchlessKernelPair(IrUnit& u, const ValidatedProgram& spec,
                                          c, idx, &row_err);
       cols[c].is_double = (spec.col_is_double[c] != 0);
     }
-    auto er = EmitLowProgram(u, spec, cols, checked, pre);
+    auto er = CodegenBuilder(u).EmitScalar(spec, cols, checked, pre);
     if (!er) {
       ok = false;
       return vector<Val*>(inits.size(), BFalse(u));
@@ -2533,8 +2467,6 @@ OptB JitBranchlessProgram::Impl::Bind(optional<ValidatedProgram> validated) {
   auto impl = BranchlessProgramCache().GetOrCompile(
       key,
       [&]() -> BranchlessImplPtr {
-        validated->low = LowerToLowProgram(*validated);
-        if (validated->low.code.empty()) return nullptr;
         auto p = std::make_shared<Impl>();
         p->spec = std::move(*validated);
         return p;

@@ -101,17 +101,17 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 ### [LowProgramSsa](../../lean/TinylambOpt/JitSimd/LowProgramSsa.lean)
 
-[ValidateForBranchlessJit と LowerToLowProgram](../../expression/jit.cpp) では、Lean のスタック単位の合流を各スロットの選択として実装する。
+モジュール名には旧実装の名前が残る。本番の [ValidateBytecode と CodegenBuilder::EmitScalar](../../expression/jit.cpp) でも、Lean のスタック単位の合流を各スロットの選択として実装する。以下は抽象モデルと C++ 側の前提の対応であり、LLVM の最適化や将来のステージ SSA 全体を証明するものではない。
 
 - `MergeGoal` は各合流先でスタック深度の一致を検査する。分岐元のマスクを taken と fallthrough に分割するため、行ごとに有効な到着辺は高々 1 本になる。
-- `DominanceGoal` は空スタックから前方にだけ進み、既に生成した値を参照する。定数スロット数と生成した ID の表現範囲を検査する。エントリの ID 0 は依存のない命令のダミー引数にも使う。
+- `DominanceGoal` は空スタックから前方にだけ進み、既に生成した値を参照する。モデルの命令番号に対応する本番の参照は LLVM の値である。定数スロットの添字には引き続き 32 ビットの上限がある。
 - `LoweringGoal` はオペランド、分岐先、スタック操作を検査し、活性マスクの下でエラーを観測する。出口は値 1 個だけとし、NULL 以外は宣言した結果型と一致させる。
-- `MixedSelectGoal` は整数と DOUBLE の合流で整数を変換し、選んだ辺の NULL フラグを保持する。回帰は `LowProgramMergesNullabilityAndMasksInactiveOverflow`、`RejectsMismatchedResultLaneAfterMerge`。
+- `MixedSelectGoal` は整数と DOUBLE の合流で整数を変換し、選んだ辺の NULL フラグを保持する。回帰は `ScalarMergesNullabilityAndMasksInactiveOverflow`、`RejectsMismatchedResultLaneAfterMerge`。
 
 ### [EffectAwareDce](../../lean/TinylambOpt/JitSimd/EffectAwareDce.lean)
 
-- `ClosureGoal` は [LowerToLowProgram](../../expression/jit.cpp) の生成順を利用し、結果と副作用のある命令から mask、lhs、rhs を逆順にたどる。
-- `PreservationGoal` は失敗し得る演算と厳密な真偽判定を残す。値を pop した後も有効行のエラーは残り、無効行では発生しない。回帰は `PoppedOverflowRemainsLive`。
+- `ClosureGoal` は旧 `LowProgram` の逆向き依存解析を対象とする。命令番号を維持したまま結果と副作用から依存をたどるモデルの証明として保存する。現行の本番経路にはこの解析はない。
+- `PreservationGoal` は失敗し得る演算と厳密な真偽判定を残す。値を pop した後も有効行のエラーは残り、無効行では発生しない。本番の `EmitScalar` は演算ごとに有効なエラーを行のエラー出力に接続する。回帰は `PoppedOverflowRemainsLive`、`ScalarThreeWayMergeKeepsOnlyActivePoppedErrors`。
 
 ### [ZoneMapOverflow](../../lean/TinylambOpt/JitSimd/ZoneMapOverflow.lean)
 

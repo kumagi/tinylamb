@@ -1,8 +1,11 @@
 import Std
 
 /-!
-LowProgram marks the result and fallible instructions as roots. Dependencies
-include activation masks. A dead pure node can be skipped without renumbering IDs.
+This model describes the former LowProgram reverse marking pass. Its roots
+include the result and fallible instructions, with activation masks among
+their dependencies. It justifies skipping dead pure nodes with stable IDs.
+Production EmitScalar now keeps masked errors live through the LLVM row
+error output. These theorems do not establish correctness of LLVM DCE.
 -/
 
 namespace TinylambOpt.JitSimd.EffectAwareDce

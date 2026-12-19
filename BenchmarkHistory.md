@@ -6,6 +6,19 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Scalar LLVM emission without LowProgram
+
+Interleaved TPC-H SF1 warm execution against 8bbca80f on CPUs 0–7.
+The gate passed with zero row-count differences and zero spill. The
+thread counts moved in opposite directions during concurrent background
+builds and fuzzing. This run establishes no consistent speedup. First
+compilation latency is outside the warm execution metric.
+
+| Threads | Before → after ms | Geo | Median | p90 | Wins | Drop best | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2509.23 → 2550.03 | 1.012 | 1.014 | 1.039 | 3 | 1.017 | 1449068 → 1449084 |
+| 8 | 494.81 → 488.19 | 0.987 | 0.989 | 1.088 | 15 | 0.994 | 1444188 → 1443076 |
+
 ## 2026-12-20 — Retiring the unused stage compiler
 
 Revision f7c956c9. Native TPC-H SF1 on CPUs 0–7 against DuckDB 1.5.5,

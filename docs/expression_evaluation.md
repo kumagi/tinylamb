@@ -66,7 +66,7 @@ never evaluate `rhs`, so a division-by-zero or other error in `rhs` is
 suppressed on exactly the rows the AST suppresses it on. The VM runs under a
 program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter`, `CompileProjection` and `CompileProjectionChecked`) do not
 compile AND/OR (they are comparison/projection only); `JitBranchlessProgram`
-(table below) gates compilation via `ValidateForBranchlessJit`, which accepts
+(table below) gates compilation via `ValidateBytecode`, which accepts
 AND/OR subtrees including fallible integer operations (`has_fallible_ops`) by
 emitting checked kernels that report guarded runtime errors and fall back to
 Bytecode/AST when triggered (`executor/selection.cpp`); checked variants flag integer wraps via output
@@ -191,7 +191,7 @@ Both paths preserve the same NULL, evaluation order and error rules.
 | LambIR selection and projection | signed INT64 comparison with a literal, followed by one affine output | `JitInt64Kernels::CompileSelectionProjection` checks multiplication and addition separately on passing, non-NULL values. On overflow the caller discards temporary output and resumes at the filter. |
 | Aggregation | group keys and aggregate arguments | `OocGroupAggSink` compiles eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
 
-[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The scalar LowProgram compiler verifies the SQL type domain before emitting numeric instructions. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
+[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The production scalar JIT validates the SQL type domain before emitting numeric instructions. On first use of each kernel variant, `CodegenBuilder::EmitScalar` converts validated bytecode directly to LLVM values. The former `LowProgram` instruction list is gone. The proposed stage-wide SSA representation is still under development. The bytecode VM and the AST fallback remain available. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
 
 Dictionary comparisons use a lookup table for the comparison result. Its source
 bitmap records NULL strings in the column. The generated comparison also checks
