@@ -3669,7 +3669,8 @@ bool ExprContainsQuery(const Expression& expr) {  // NOLINT(misc-no-recursion)
 }
 
 FilterOp::FilterOp(Expression predicate, Schema input_schema,
-                   std::optional<LambFilterStage> stage)
+                   std::optional<LambFilterStage> stage,
+                   std::optional<Estimate> estimate)
     : predicate_(std::move(predicate)), input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledFilter>();
   compiled->has_query = ExprContainsQuery(predicate_);
@@ -3707,6 +3708,8 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
       }
     }
   }
+  // Pass-through operators may carry compressed multiplicities.
+  if (!compiled->always_true) compiled->estimate = estimate;
   compiled_ = std::move(compiled);
   selection_ = std::make_unique<Selection>(predicate_, input_schema_, nullptr);
 }
@@ -3946,8 +3949,31 @@ void FilterOp::CollectSinkSelection(const BytecodeColumnSink& sink,
   }
 }
 
+void FilterOp::RecordBatch(size_t input, size_t output) const {
+  if (!compiled_->estimate || !input) return;
+  compiled_->input_rows.fetch_add(input, std::memory_order_relaxed);
+  compiled_->output_rows.fetch_add(output, std::memory_order_relaxed);
+}
+
+// Read after workers join. A missing filter or unvisited input is not zero.
+std::optional<FilterOp::Observation> FilterOp::ObservedRows() const {
+  if (!compiled_->estimate) return {};
+  const auto input = compiled_->input_rows.load(std::memory_order_relaxed);
+  if (!input) return {};
+  return Observation{*compiled_->estimate, input,
+                     compiled_->output_rows.load(std::memory_order_relaxed)};
+}
+
 Status FilterOp::ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
                                          bool* /*exhausted*/, bool* handled) {
+  const auto input = chunk->Size();
+  RETURN_IF_FAIL(TrySelect(ctx, chunk, handled));
+  if (*handled) RecordBatch(input, chunk->Size());
+  return Status::kSuccess;
+}
+
+Status FilterOp::TrySelect(PipelineContext* ctx, DataChunk* chunk,
+                           bool* handled) {
   *handled = false;
   if (chunk->Empty()) {
     *handled = true;
@@ -4031,6 +4057,13 @@ Status FilterOp::Process(PipelineContext* ctx, const DataChunk& input,
 Status FilterOp::ProcessPassThrough(PipelineContext* ctx,
                                     const DataChunk& input, DataChunk* output,
                                     bool* /*exhausted*/, bool* passed_through) {
+  RETURN_IF_FAIL(FilterBatch(ctx, input, output, passed_through));
+  RecordBatch(input.Size(), *passed_through ? input.Size() : output->Size());
+  return Status::kSuccess;
+}
+
+Status FilterOp::FilterBatch(PipelineContext* ctx, const DataChunk& input,
+                             DataChunk* output, bool* passed_through) {
   *passed_through = false;
   output->Reset();
   if (input.Empty()) {
@@ -4089,6 +4122,16 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
   } else {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << Describe() << "\n";
+  }
+  if (auto facts = ObservedRows()) {
+    const auto& e = facts->estimate;
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "  lamb_filter=" << e.origin.region << "." << e.origin.operation
+        << " observation=partial input_rows=" << facts->input
+        << " output_rows=" << facts->output;
+    if (e.input) out << " estimated_input_rows=" << *e.input;
+    if (e.output) out << " estimated_output_rows=" << *e.output;
+    out << "\n";
   }
   if (direct_batches_)
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')

@@ -35,6 +35,21 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Partial filter observations, TPC-H SF1
+
+Against `9438b25d`, using the alternating protocol below. All 352 result
+pairs matched, zero spill, aggregate gate passed. A separate EXPLAIN
+ANALYZE of Q21 showed the same counts at 1T and 8T. Filter origin
+`0.30` observed 4,227 rows in and out against estimates of 130,236 for
+both. Origin `0.8` saw 25 in and 1 out, matching both estimates. These
+are partial observations. Repeated appearances in the rendered execution
+tree describe the same operator and must not be summed.
+
+| Threads | Warm sum ms | Geo / median / p90 ratios | Wins | Drop best | First incl. prepare ms | Peak RSS KiB |
+|---|---|---|---|---|---|---|
+| 1 | 2146.57 → 2126.83 | 0.992 / 0.991 / 1.010 | 15/22 | 0.993 | 3190.41 → 3067.63 | 1450072 → 1450024 |
+| 8 | 387.69 → 398.26 | 1.017 / 1.007 / 1.130 | 11/22 | 1.023 | 1205.55 → 1206.17 | 1432916 → 1431132 |
+
 ## 2026-12-20 — Checked LambIR integer projection, TPC-H SF1
 
 Same alternating protocol as the integer selection runs below against

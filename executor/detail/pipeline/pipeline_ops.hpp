@@ -456,8 +456,20 @@ class SpillableStoreSource final : public PipelineSource {
 // a pull-pushed per-chunk adapter without buffering across chunks.
 class FilterOp final : public PipelineOperator {
  public:
+  struct Estimate {
+    LambOrigin origin;
+    std::optional<size_t> input, output;
+  };
+  // Only committed logical rows. Early exits, LIMIT and cancellation mean
+  // even a finished operator may have seen just a prefix of its input.
+  struct Observation {
+    Estimate estimate;
+    uint64_t input, output;
+  };
+  [[nodiscard]] std::optional<Observation> ObservedRows() const;
   FilterOp(Expression predicate, Schema input_schema,
-           std::optional<LambFilterStage> stage = std::nullopt);
+           std::optional<LambFilterStage> stage = std::nullopt,
+           std::optional<Estimate> estimate = std::nullopt);
   [[nodiscard]] size_t DirectJitBatches() const { return direct_batches_; }
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
@@ -502,6 +514,8 @@ class FilterOp final : public PipelineOperator {
     std::optional<LambFilterStage> stage;
     // The prototype and all its workers belong to one graph activation.
     mutable std::atomic<size_t> eligible_rows{};
+    std::optional<Estimate> estimate;
+    mutable std::atomic<uint64_t> input_rows{}, output_rows{};
     size_t threshold{};
     int64_t literal{};
     bool always_true{false};
@@ -515,6 +529,10 @@ class FilterOp final : public PipelineOperator {
 
   FilterOp(Expression predicate, Schema input_schema,
            std::shared_ptr<const SharedCompiledFilter> compiled);
+  void RecordBatch(size_t input, size_t output) const;
+  Status TrySelect(PipelineContext* ctx, DataChunk* chunk, bool* handled);
+  Status FilterBatch(PipelineContext* ctx, const DataChunk& input,
+                     DataChunk* output, bool* passed_through);
   Selection* EnsureSelection();
   QuickEval ClassifyBatch(size_t n, size_t col_count);
   bool TryDirectSelection(const DataChunk& input);

@@ -68,10 +68,12 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
                           ConstantValueExp(Value(42)));
   const auto stage = LambFilterStage::Match(predicate, schema);
   ASSERT_TRUE(stage);
-  FilterOp root(predicate, schema, stage);
+  const FilterOp::Estimate estimate{{2, 7}, 100, 0};
+  FilterOp root(predicate, schema, stage, estimate);
+  EXPECT_FALSE(root.ObservedRows());
   auto a = root.CloneForWorker();
   auto b = root.CloneForWorker();
-  FilterOp next(predicate, schema, stage);
+  FilterOp next(predicate, schema, stage, estimate);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   const size_t threshold = JitDefaultThresholdRows();
   if (threshold < 2 || threshold > 1000000)
@@ -88,8 +90,13 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
         op.ProcessInPlaceSelection(&ctx, &copy, &exhausted, &handled));
     if (BytecodeEnabled()) {
       ASSERT_TRUE(handled);
-      EXPECT_EQ(copy.Size(), std::min(count, size_t{42}));
     }
+    if (!handled) {
+      DataChunk output;
+      ASSERT_SUCCESS(op.Process(&ctx, copy, &output, &exhausted));
+      copy = std::move(output);
+    }
+    EXPECT_EQ(copy.Size(), std::min(count, size_t{42}));
   };
   run(*a);
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U);
@@ -97,8 +104,42 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   const auto calls =
       JitInt64Kernels::Available() && BytecodeEnabled() ? 1U : 0U;
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
+  EXPECT_FALSE(next.ObservedRows());
+  const auto observed = root.ObservedRows();
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(observed->estimate.origin, estimate.origin);
+  EXPECT_EQ(observed->estimate.output, 0U);
+  EXPECT_EQ(observed->input, count * 2);
+  EXPECT_EQ(observed->output, std::min(count, size_t{42}) * 2);
   run(next);
+  ASSERT_TRUE(next.ObservedRows());
+  EXPECT_EQ(next.ObservedRows()->input, count);
+  EXPECT_EQ(root.ObservedRows()->input, count * 2);
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
+}
+
+TEST(HighProgramTest, FilterObservationDistinguishesZeroOutputFromMissingData) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  FilterOp op(ConstantValueExp(Value(false)), schema, std::nullopt,
+              FilterOp::Estimate{{1, 3}, std::nullopt, 0});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), output;
+  bool exhausted = false;
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  EXPECT_FALSE(op.ObservedRows());
+
+  input.Append(Row({Value(42)}));
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_TRUE(output.Empty());
+  const auto facts = op.ObservedRows();
+  ASSERT_TRUE(facts);
+  EXPECT_EQ(facts->input, 1U);
+  EXPECT_EQ(facts->output, 0U);
+  EXPECT_FALSE(facts->estimate.input);
+  std::ostringstream dump;
+  op.DumpExplain(dump, 0);
+  EXPECT_EQ(dump.str().find("estimated_input_rows="), std::string::npos);
+  EXPECT_NE(dump.str().find("estimated_output_rows=0"), std::string::npos);
 }
 
 TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
@@ -199,6 +240,8 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
                         PipelineLowering::Lower(plan, tx, {}, &retained));
   ASSERT_TRUE(retained);
   const auto view = retained->program.Instructions();
+  const auto origin = view.back().origin;
+  const auto estimate = retained->program.Cardinality(view.size() - 1).rows;
   ASSERT_EQ(view.back().ResultType(1), LambType::kSel);
   HighProgram::Tail broken(view.begin(), view.end());
   broken.back().filter_stage->column = 1;
@@ -222,6 +265,16 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
     }
   }
   ASSERT_SUCCESS(exec.GetStatus());
+  const auto facts = filter->ObservedRows();
+  ASSERT_TRUE(facts);
+  EXPECT_EQ(facts->estimate.origin, origin);
+  EXPECT_EQ(facts->estimate.output, estimate);
+  EXPECT_EQ(facts->input, n);
+  EXPECT_EQ(facts->output, n - 8 - (n - 1) / 11);
+  std::ostringstream dump;
+  filter->DumpExplain(dump, 0);
+  EXPECT_NE(dump.str().find("observation=partial input_rows=70003"),
+            std::string::npos);
   EXPECT_EQ(expected, n);
   EXPECT_EQ(exec.Metrics().lamb_select_jit_batches, filter->DirectJitBatches());
   if (JitInt64Kernels::Available() && BytecodeEnabled() &&

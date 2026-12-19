@@ -1792,7 +1792,10 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     if (!enforced) {
       out->operators.push_back(MakeState<FilterOp>(
-          graph, ins.predicate, out->schema, ins.filter_stage));
+          graph, ins.predicate, out->schema, ins.filter_stage,
+          FilterOp::Estimate{ins.origin,
+                             high.Cardinality(ins.inputs.front().producer).rows,
+                             high.Cardinality(id).rows}));
     }
     return Status::kSuccess;
   }
