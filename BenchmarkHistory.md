@@ -6,6 +6,25 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR blocking publication and join attributes
+
+Revision 1e327589. Native TPC-H SF1, CPUs 0–7, DuckDB 1.5.5, two
+warmups and seven timed executions. All 22 results matched at both
+thread counts. Times sum per-query medians. The pure execution column
+subtracts preparation per sample. Ratios and wins compare native times,
+including warm preparation. No spill was recorded.
+
+| Threads | Pure exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2160.07 | 2166.00 | 1612.01 | 1.840 | 2.217 | 2.677 | 3/22 | 2.016 |
+| 8 | 353.50 | 358.56 | 370.48 | 1.202 | 1.344 | 2.104 | 6/22 | 1.301 |
+
+The lower 8T total coexists with slower execution on most queries.
+The filter kernel ran on 81 batches at 1T and 72 at 8T across all
+iterations. Neither run used the projection kernel. Moving join keys
+into the join payload reduced the x86-64 LambOp object from 792 to
+744 bytes. The join payload and key allocations are accounted separately.
+
 ## 2026-12-20 — Group filter safety
 
 Blocking all COUNT and AVG transfers failed the SF1 gate against 7810f79b.
