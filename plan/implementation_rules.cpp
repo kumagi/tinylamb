@@ -46,6 +46,7 @@
 #include "merge_join_plan.hpp"
 #include "minmax_index_plan.hpp"
 #include "multi_index_covering_scan_plan.hpp"
+#include "plan/derived_input_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
@@ -1550,9 +1551,12 @@ FilterProbe FilterProbeKind(const Plan& p) {
                    ? FilterProbe::kUnionAll
                    : FilterProbe::kOther;
       }
-      case PlanKind::kOther:
-        return cur->HasGroupedAggregation() ? FilterProbe::kGrouped
-                                            : FilterProbe::kOther;
+      case PlanKind::kDerivedInput:
+        return static_cast<const DerivedInputPlan*>(cur)
+                       ->GroupDomains()
+                       .has_value()
+                   ? FilterProbe::kGrouped
+                   : FilterProbe::kOther;
       default:
         return FilterProbe::kOther;
     }
@@ -1608,37 +1612,20 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
         }
       } else if (cur_plan->NodeKind() == PlanKind::kSelection) {
         cur_plan = static_cast<const SelectionPlan*>(cur_plan.get())->Src();
-      } else if (cur_plan->NodeKind() == PlanKind::kOther) {
-        std::vector<size_t> slot_map;
-        Plan child = cur_plan->FilterTransparentChild(&slot_map);
-        if (!child) {
-          cur_plan = nullptr;
-          break;
-        }
+      } else if (cur_plan->NodeKind() == PlanKind::kDerivedInput) {
+        const auto& domains =
+            static_cast<const DerivedInputPlan*>(cur_plan.get())
+                ->GroupDomains();
         const int off = cur_plan->GetSchema().Offset(*traced_col);
-        if (off >= 0 && static_cast<size_t>(off) < slot_map.size() &&
-            slot_map[static_cast<size_t>(off)] <
-                child->GetSchema().ColumnCount()) {
-          traced_col = child->GetSchema()
-                           .GetColumn(slot_map[static_cast<size_t>(off)])
-                           .Name();
-        } else {
-          traced_col.reset();
-        }
-        cur_plan = std::move(child);
-        if (!cur_plan->HasGroupedAggregation()) {
-          if (traced_col.has_value()) {
-            const double child_dom =
-                JoinKeyDomainEstimate(cur_plan, {*traced_col});
+        if (domains && off >= 0 && static_cast<size_t>(off) < domains->size()) {
+          const double child_dom = (*domains)[off];
+          if (child_dom >= 1.0) {
             const double bd = JoinKeyDomainEstimate(build, bcols);
             const double eb = bd >= 1.0 ? std::min(bd, brows) : brows;
-            if (child_dom >= 1.0) {
-              surv = std::clamp(eb / child_dom, 0.0, 1.0);
-            }
+            surv = std::clamp(eb / child_dom, 0.0, 1.0);
           }
-          cur_plan = nullptr;
-          break;
         }
+        cur_plan = nullptr;
       } else {
         cur_plan = nullptr;
       }

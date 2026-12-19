@@ -820,7 +820,7 @@ TEST(HighProgramTest, PublishedCteRechecksOnlyAutomaticDop) {
   EXPECT_FALSE(reader.EstimatedRowCount());
   state->published.store(true, std::memory_order_release);
   ASSIGN_OR_ASSERT_FAIL(LambOp, leaf, MakePublishedInput("cte", state));
-  auto plan = BindHighLeaf(std::move(leaf));
+  auto plan = BindHighInput({}, {std::move(leaf)});
   LambCardinality actual;
   actual.rows = rows;
 
@@ -870,7 +870,7 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   leaf.schema = state->schema;
   leaf.attrs = state;
   leaf.input_rows = state->total_rows;
-  auto invalid = BindHighLeaf(std::move(leaf));
+  auto invalid = BindHighInput({}, {std::move(leaf)});
 
   EXPECT_FALSE(MakePublishedInput("cte", nullptr).HasValue());
   EXPECT_FALSE(MakePublishedInput("cte", state).HasValue());
@@ -880,7 +880,7 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   ASSIGN_OR_ASSERT_FAIL(LambOp, ready, MakePublishedInput("cte", state));
   EXPECT_EQ(ready.label, "cte");
   EXPECT_EQ(ready.Published(), state);
-  auto plan = BindHighLeaf(std::move(ready));
+  auto plan = BindHighInput({}, {std::move(ready)});
   const auto program = ImportHigh(plan);
   ASSERT_SUCCESS(program.GetStatus());
   const auto code = program.Instructions();
@@ -903,7 +903,7 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   auto empty = std::make_shared<OocSharedCteState>(state->schema);
   empty->published.store(true, std::memory_order_release);
   ASSIGN_OR_ASSERT_FAIL(LambOp, zero, MakePublishedInput("empty", empty));
-  const auto known_empty = ImportHigh(BindHighLeaf(std::move(zero)));
+  const auto known_empty = ImportHigh(BindHighInput({}, {std::move(zero)}));
   ASSERT_SUCCESS(known_empty.GetStatus());
   EXPECT_TRUE(known_empty.Cardinality(0).KnownEmpty());
 
@@ -1614,6 +1614,49 @@ TEST(HighProgramTest, BoundInstructionsParticipateInBackwardDataFlow) {
   EXPECT_EQ(code[2].live, HighProgram::Mask({1, 0}));
 }
 
+TEST(HighProgramTest, DerivedInputReleasesPlanAndRebasesNestedOperands) {
+  Plan producer = Input("t");
+  std::weak_ptr<PlanBase> prior = producer;
+  LambOp project;
+  project.op = HighOp::kMap;
+  project.columns.emplace_back("v", ColumnValueExp("t.x"));
+  project.schema = Schema("", {Column("v", ValueType::kInt64)});
+  LambOp take;
+  take.op = HighOp::kSlice;
+  take.has_limit = true;
+  take.limit = 1;
+  take.schema = project.schema;
+  auto input = BindHighInput(producer, {project, take});
+  const auto shared_id = input->ResourceId();
+  producer.reset();
+  ASSERT_TRUE(prior.expired());
+  EXPECT_EQ(input->AccessRowCount(), 3U);
+  EXPECT_EQ(input->EmitRowCount(), 1U);
+  LambOp alias;
+  alias.op = HighOp::kAlias;
+  alias.attrs = std::make_shared<HighSource>();
+  alias.schema = project.schema;
+  auto left = BindHighInput(input, {alias});
+  auto right = BindHighInput(input, {alias});
+  prior = input;
+  input.reset();
+  ASSERT_TRUE(prior.expired());
+
+  const auto program = ImportHigh(std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{left, right}, SetOperationKind::kUnionAll));
+
+  ASSERT_SUCCESS(program.GetStatus());
+  const auto code = program.Instructions();
+  ASSERT_EQ(code.size(), 6U);
+  EXPECT_EQ(code[0].op, HighOp::kValues);
+  EXPECT_EQ(code[1].op, HighOp::kMap);
+  EXPECT_EQ(code[2].op, HighOp::kSlice);
+  EXPECT_EQ(code[2].resource_id, shared_id);
+  EXPECT_EQ(code[3].inputs.at(0).producer, 2U);
+  EXPECT_EQ(code[4].inputs.at(0).producer, 2U);
+  EXPECT_EQ(code[5].op, HighOp::kSet);
+}
+
 TEST(HighProgramTest, SetInputsShareOneNumberingAndColumnLifetime) {
   const auto high = [] {
     auto input = Input("t");
@@ -1622,7 +1665,7 @@ TEST(HighProgramTest, SetInputsShareOneNumberingAndColumnLifetime) {
       project.op = HighOp::kMap;
       project.columns.emplace_back("v", ColumnValueExp(column));
       project.schema = Schema("", {Column("v", ValueType::kInt64)});
-      return BindHighTail(input, {std::move(project)});
+      return BindHighInput(input, {std::move(project)});
     };
     return ImportHigh(std::make_shared<SetOperationPlan>(
         std::vector<Plan>{branch("t.k"), branch("t.x")},

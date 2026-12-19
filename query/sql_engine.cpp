@@ -1098,7 +1098,8 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
       delta.op = HighOp::kDelta;
       delta.label = work_name;
       delta.schema = work_schema;
-      binder.inherited_shared_ctes_[work_name] = BindHighLeaf(std::move(delta));
+      binder.inherited_shared_ctes_[work_name] =
+          BindHighInput({}, {std::move(delta)});
     }
     auto body = make_unique<SelStmt>(stmt);
     if (region.outer.ColumnCount())
@@ -2478,9 +2479,10 @@ StatusOr<Executor> LowerSelectPlanExecutor(
       auto columns = std::move(tail.back().columns);
       tail.pop_back();
       *output = make_shared<ProjectionPlan>(
-          BindHighTail(effective, std::move(tail)), std::move(columns));
+          BindHighInput(effective, std::move(tail), MakeGroupedBinder()),
+          std::move(columns));
     } else
-      *output = BindHighTail(effective, std::move(tail));
+      *output = BindHighInput(effective, std::move(tail), MakeGroupedBinder());
     return Executor{};
   }
   return PipelineLowering::LowerToExecutor(effective, ctx, opts, prepared);
@@ -3991,7 +3993,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     alias.op = HighOp::kAlias;
     alias.attrs = make_shared<HighSource>();
     alias.schema = Schema("", std::move(cols));
-    bp = BindHighTail(std::move(bp), {std::move(alias)});
+    bp = BindHighInput(bp, {std::move(alias)}, MakeGroupedBinder());
     if (i < branch_alignments.size() && !branch_alignments[i].empty()) {
       const auto& align = branch_alignments[i];
       bool identity = align.size() == bp->GetSchema().ColumnCount();
@@ -4169,7 +4171,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   if (output) {
     inherited_shared_ctes_ = std::move(preplanned_ctes);
     *output =
-        BindHighTail(root_plan, PipelineLowering::BindOutput(root_plan, opts));
+        BindHighInput(root_plan, PipelineLowering::BindOutput(root_plan, opts),
+                      MakeGroupedBinder());
     return Executor{};
   }
   return PipelineLowering::LowerToExecutor(root_plan, ctx, opts);
@@ -5210,7 +5213,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     alias.schema = Schema("", result_columns_);
     result_column_types_ = SchemaColumnTypes(alias.schema);
     group->push_back(std::move(alias));
-    *derived_plan_out = BindHighTail(core_plan, std::move(*group));
+    *derived_plan_out =
+        BindHighInput(core_plan, std::move(*group), MakeGroupedBinder());
     return Executor{};
   }
   bool tried_grouped_pipeline = false;
@@ -6004,7 +6008,8 @@ Status SqlEngine::RegisterPrebuiltCte(
   ASSIGN_OR_RETURN(
       LambOp, leaf,
       MakePublishedInput("PublishedInput(" + name + ")", std::move(state)));
-  inherited_shared_ctes_[std::move(name)] = BindHighLeaf(std::move(leaf));
+  inherited_shared_ctes_[std::move(name)] =
+      BindHighInput({}, {std::move(leaf)});
   return Status::kSuccess;
 }
 
@@ -6212,7 +6217,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                  ", index=" + index_name + ", column=" + spec.column +
                  ", top_k=" + to_string(top_k) +
                  ", ef_search=" + to_string(ef_search) + ", approx=true)";
-    Plan root = BindHighLeaf(std::move(leaf));
+    Plan root = BindHighInput({}, {std::move(leaf)});
     if (post_where)
       root = make_shared<SelectionPlan>(root, post_where, root->GetStats());
     const auto is_star_item = [&](const NamedExpr& item) {

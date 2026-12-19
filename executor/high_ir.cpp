@@ -20,6 +20,7 @@
 #include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
+#include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
@@ -63,167 +64,96 @@ const T* As(const PlanBase* b) noexcept {
   return static_cast<const T*>(b);
 }
 bool EnvOff(const char* name) { return platform::EnvTruthy(name); }
-class BoundFragment final : public PlanBase {
- public:
-  BoundFragment(Plan input, HighProgram::Tail instructions)
-      : child(std::move(input)),
-        code(std::move(instructions)),
-        stats_(OutputStats()) {}
-  const Table* ScanSource() const override { return nullptr; }
-  const TableStatistics& GetStats() const override { return stats_; }
-  const Schema& GetSchema() const override { return code.back().schema; }
-  size_t AccessRowCount() const override {
-    return child ? child->AccessRowCount() : EmitRowCount();
+// Derive the parent memo's statistics without retaining the producer plan.
+// Domain estimates follow direct column references through transparent maps.
+DerivedInputPlan::Properties InputProperties(const Plan& child,
+                                             const HighProgram::Tail& code) {
+  const auto& last = code.back();
+  const auto& schema = last.schema;
+  const auto* scan = last.Scan().get();
+  const auto rows = last.op == HighOp::kPublishedInput ? last.input_rows
+                    : scan && scan->vector_search ? scan->vector_search->top_k
+                                                  : 1;
+  DerivedInputPlan::Properties out{
+      .schema = schema,
+      .stats = child ? child->GetStats()
+                     : plan_detail::MakeSchemaStats(schema, rows),
+      .access_rows = child ? child->AccessRowCount() : rows,
+      .parameters = (child && child->ContainsParameterSlots()) ||
+                    rg::any_of(code, &LambOp::ContainsParameterSlots),
+      .snapshot = child && child->DependsOnClusteredOrder(),
+      .group_domains = std::nullopt,
+      .label = last.label.empty() ? "High IR" : last.label,
+      .explanation = {}};
+  if (!child) return out;
+  std::ostringstream text;
+  child->Dump(text, 0);
+  out.explanation = std::move(text).str();
+  const auto& source_schema = child->GetSchema();
+  const auto* source = &source_schema;
+  auto& stats = out.stats;
+  bool grouped = false, transparent = true;
+  vector<double> domains;
+  if (child->NodeKind() == PK::kDerivedInput) {
+    const auto& prior = As<DerivedInputPlan>(child.get())->GroupDomains();
+    if (prior) {
+      grouped = true;
+      domains = *prior;
+    }
   }
-  size_t EmitRowCount() const override { return stats_.Rows(); }
-  bool ContainsParameterSlots() const override {
-    return (child && child->ContainsParameterSlots()) ||
-           rg::any_of(code, &LambOp::ContainsParameterSlots);
+  if (!grouped) {
+    domains.reserve(source_schema.ColumnCount());
+    for (size_t c = 0; c < source_schema.ColumnCount(); ++c)
+      domains.push_back(
+          JoinKeyDomainEstimate(child, source_schema.GetColumn(c).Name()));
   }
-  void Dump(std::ostream& o, int indent) const override {
-    o << Indent(indent) << ToString() << '\n';
-    if (child) child->Dump(o, indent + 2);
-  }
-  std::string ToString() const override {
-    return code.back().label.empty() ? "High IR" : code.back().label;
-  }
-  bool DependsOnClusteredOrder() const override {
-    if (DependsOnSnapshotProof()) return true;
-    if (!child) return false;
-    if (child->DependsOnClusteredOrder()) return true;
-    if (child->OrderIsMeasured()) {
-      for (const auto& op : code) {
-        if (op.op == HighOp::kSlice || op.op == HighOp::kDistinct ||
-            op.op == HighOp::kWindow || op.op == HighOp::kOrder ||
-            op.op == HighOp::kIncrementalSort) {
-          return true;
-        }
+  for (const auto& op : code) {
+    if (child->OrderIsMeasured() &&
+        (op.op == HighOp::kSlice || op.op == HighOp::kDistinct ||
+         op.op == HighOp::kWindow || op.op == HighOp::kOrder ||
+         op.op == HighOp::kIncrementalSort))
+      out.snapshot = true;
+    auto project = [&](const auto& columns) {
+      vector<double> next(op.schema.ColumnCount());
+      for (size_t i = 0; i < columns.size() && i < next.size(); ++i) {
+        const auto& expr = columns[i].expression;
+        if (!expr || expr->NodeKind() != TypeTag::kColumnValue) continue;
+        const int slot = source->Offset(expr->AsColumnValue().GetColumnName());
+        if (slot >= 0 && static_cast<size_t>(slot) < domains.size())
+          next[i] = domains[slot];
       }
-    }
-    return false;
-  }
-  bool HasGroupedAggregation() const noexcept override {
-    if (!child) return false;
-    bool saw_reduce = false;
-    for (const auto& op : code) {
-      switch (op.op) {
-        case HighOp::kFilter:
-        case HighOp::kAlias:
-        case HighOp::kMap:
-          break;
-        case HighOp::kReduce:
-          if (op.groups.empty()) return false;
-          saw_reduce = true;
-          break;
-        case HighOp::kDistinct:
-          if (!op.columns.empty()) return false;
-          break;
-        default:
-          return false;
-      }
-    }
-    return saw_reduce || child->HasGroupedAggregation();
-  }
-  Plan FilterTransparentChild(
-      std::vector<size_t>* out_to_child_slot) const override {
-    if (!child) return nullptr;
-    constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
-    const Schema* cur_schema = &child->GetSchema();
-    std::vector<size_t> cur_map(cur_schema->ColumnCount());
-    for (size_t i = 0; i < cur_map.size(); ++i) cur_map[i] = i;
-    for (const auto& op : code) {
-      switch (op.op) {
-        case HighOp::kFilter:
-        case HighOp::kAlias:
-          cur_schema = &op.schema;
-          break;
-        case HighOp::kDistinct:
-          if (!op.columns.empty()) return nullptr;
-          cur_schema = &op.schema;
-          break;
-        case HighOp::kMap: {
-          std::vector<size_t> next_map(op.schema.ColumnCount(), kNoSlot);
-          for (size_t i = 0; i < op.columns.size() && i < next_map.size();
-               ++i) {
-            const Expression& e = op.columns[i].expression;
-            if (e && e->NodeKind() == TypeTag::kColumnValue) {
-              const int off =
-                  cur_schema->Offset(e->AsColumnValue().GetColumnName());
-              if (off >= 0 && static_cast<size_t>(off) < cur_map.size()) {
-                next_map[i] = cur_map[static_cast<size_t>(off)];
-              }
-            }
-          }
-          cur_map = std::move(next_map);
-          cur_schema = &op.schema;
-          break;
-        }
-        case HighOp::kReduce: {
-          if (op.groups.empty()) return nullptr;
-          std::vector<size_t> next_map(op.schema.ColumnCount(), kNoSlot);
-          for (size_t i = 0; i < op.groups.size() && i < next_map.size(); ++i) {
-            const Expression& e = op.groups[i].expression;
-            if (e && e->NodeKind() == TypeTag::kColumnValue) {
-              const int off =
-                  cur_schema->Offset(e->AsColumnValue().GetColumnName());
-              if (off >= 0 && static_cast<size_t>(off) < cur_map.size()) {
-                next_map[i] = cur_map[static_cast<size_t>(off)];
-              }
-            }
-          }
-          cur_map = std::move(next_map);
-          cur_schema = &op.schema;
-          break;
-        }
-        default:
-          return nullptr;
-      }
-    }
-    if (out_to_child_slot != nullptr) {
-      *out_to_child_slot = std::move(cur_map);
-    }
-    return child;
-  }
-  const Plan child;
-  const HighProgram::Tail code;
-
- private:
-  TableStatistics OutputStats() const {
-    if (!child) {
-      if (code.front().op == HighOp::kPublishedInput)
-        return plan_detail::MakeSchemaStats(GetSchema(),
-                                            code.front().input_rows);
-      const auto& scan = code.front().Scan();
-      return plan_detail::MakeSchemaStats(
-          GetSchema(),
-          scan && scan->vector_search ? scan->vector_search->top_k : 1);
-    }
-    auto stats = child->GetStats();
-    const Schema* source = &child->GetSchema();
-    for (const auto& op : code) {
-      if (op.op == HighOp::kReduce) {
-        const size_t rows =
-            op.groups.empty()
-                ? 1
-                : (op.group_domain ? op.group_domain : stats.Rows());
-        stats = plan_detail::GroupedStats(stats, *source, op.groups, op.schema,
-                                          rows);
-      } else if (op.op == HighOp::kMap) {
-        stats =
-            plan_detail::ProjectedStats(stats, *source, op.columns, op.schema);
-      } else if (op.op == HighOp::kSlice || op.op == HighOp::kTopN) {
-        size_t rows = stats.Rows() - std::min(stats.Rows(), op.offset);
-        if (op.has_limit && !op.with_ties) rows = std::min(rows, op.limit);
-        stats = stats.ScaleCardinality(rows);
-      } else if (op.schema.ColumnCount() != stats.Columns()) {
+      domains = std::move(next);
+    };
+    if (op.op == HighOp::kReduce) {
+      const auto& groups = op.groups;
+      const auto estimated =
+          groups.empty() ? 1
+                         : (op.group_domain ? op.group_domain : stats.Rows());
+      stats = plan_detail::GroupedStats(stats, *source, groups, op.schema,
+                                        estimated);
+      grouped = true;
+      transparent &= !groups.empty();
+      project(groups);
+    } else if (op.op == HighOp::kMap) {
+      stats =
+          plan_detail::ProjectedStats(stats, *source, op.columns, op.schema);
+      project(op.columns);
+    } else if (op.op == HighOp::kSlice || op.op == HighOp::kTopN) {
+      transparent = false;
+      size_t emitted = stats.Rows() - std::min(stats.Rows(), op.offset);
+      if (op.has_limit && !op.with_ties) emitted = std::min(emitted, op.limit);
+      stats = stats.ScaleCardinality(emitted);
+    } else {
+      transparent &= op.op == HighOp::kAlias || op.op == HighOp::kFilter ||
+                     (op.op == HighOp::kDistinct && op.columns.empty());
+      if (op.schema.ColumnCount() != stats.Columns())
         stats = plan_detail::MakeSchemaStats(op.schema, stats.Rows());
-      }
-      source = &op.schema;
     }
-    return stats;
+    source = &op.schema;
   }
-  TableStatistics stats_;
-};
+  if (grouped && transparent) out.group_domains = std::move(domains);
+  return out;
+}
 // Ask opaque physical producers for a prefix once. Relational operations
 // above them derive their own order from LambIR slot mappings.
 std::vector<LambOrderKey> ImportOrder(const PlanBase& source) {
@@ -458,20 +388,18 @@ StatusOr<Executor> PipelineLowering::LowerToExecutor(
   return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
 }
 
-Plan BindHighTail(Plan input, HighProgram::Tail tail) {
-  if (tail.empty()) return input;
-  return std::make_shared<BoundFragment>(std::move(input), std::move(tail));
-}
-Plan BindHighLeaf(LambOp leaf) {
-  HighProgram::Tail code;
-  code.push_back(std::move(leaf));
-  return BindHighTail({}, std::move(code));
-}
+// Pending SSA import, before liveness, operand binding or optimization.
+// The graph owns neither a Plan nor callbacks into the producer's optimizer.
+struct ImportedRelation {
+  HighProgram::Tail nodes;
+  LambEditor::FilterInputs filters;
+};
 
 namespace {
 using Kind = PlanKind;
 HighOp ImportOp(PlanKind kind) {
   switch (kind) {
+    case Kind::kDerivedInput:
     case Kind::kOther:
       return HighOp::kInvalid;
     case Kind::kFullScan:
@@ -619,7 +547,8 @@ HighScan ImportScan(const PlanBase& p) {
 namespace {
 struct Importer {
   std::vector<LambOp> nodes_;
-  std::unordered_map<const PlanBase*, size_t> ids_;
+  std::unordered_map<uint64_t, size_t> ids_;
+  vector<std::pair<const PlanBase*, size_t>> scan_sources_;
   LambEditor::FilterInputs filters_;
   const HighBinder& binder;
   explicit Importer(const HighBinder& bind) : binder(bind) {}
@@ -632,23 +561,64 @@ struct Importer {
     return *input;
   }
   size_t Add(const Plan& binding);
+  // Rebase operands in producer order. Separately imported inputs can share
+  // scans or CTEs. Stop at the existing definition, including its entire tail.
+  size_t Connect(const ImportedRelation& input, size_t index) {
+    const auto& source = input.nodes[index];
+    if (source.resource_id) {
+      auto found = ids_.find(source.resource_id);
+      if (found != ids_.end()) return found->second;
+    }
+    auto node = source;
+    for (auto& edge : node.inputs) {
+      if (edge.producer >= index) {
+        node.op = HighOp::kInvalid;
+        break;
+      }
+      edge.producer = Connect(input, edge.producer);
+    }
+    const auto id = nodes_.size();
+    if (auto it = input.filters.find(index); it != input.filters.end())
+      filters_.emplace(id, it->second);
+    if (node.resource_id) ids_.emplace(node.resource_id, id);
+    nodes_.push_back(std::move(node));
+    return id;
+  }
+  void CaptureOrder() {
+    for (const auto& [source, id] : scan_sources_)
+      nodes_[id].provided_order = ImportOrder(*source);
+  }
   HighProgram Build(const Plan& root, HighProgram::Tail tail,
                     LambBinding binding) {
     if (root) Append(Add(root), std::move(tail));
     if (rg::any_of(nodes_, [](const LambOp& n) {
           return n.op == HighOp::kDistinct || n.op == HighOp::kWindow;
         })) {
-      for (const auto& [source, id] : ids_) {
-        auto& n = nodes_[id];
-        if (n.inputs.empty() && n.Scan() &&
-            (n.Scan()->reports_order || n.Scan()->index))
-          n.provided_order = ImportOrder(*source);
-      }
+      CaptureOrder();
     }
     return LambEditor(std::move(nodes_), std::move(filters_), binding).Finish();
   }
 };
 }  // namespace
+
+Plan BindHighInput(const Plan& producer, HighProgram::Tail tail,
+                   const HighBinder& binder) {
+  if (tail.empty()) return producer;
+  auto facts = InputProperties(producer, tail);
+  Importer import(binder);
+  std::optional<size_t> child;
+  if (producer) child = import.Add(producer);
+  const size_t output = import.Append(child, std::move(tail));
+  import.CaptureOrder();
+  auto relation = make_shared<ImportedRelation>(std::move(import.nodes_),
+                                                std::move(import.filters_));
+  auto input = make_shared<DerivedInputPlan>(relation, std::move(facts));
+  auto& result = relation->nodes[output];
+  result.resource_id = input->ResourceId();
+  result.planned_rows = input->EmitRowCount();
+  result.access_rows = input->AccessRowCount();
+  return input;
+}
 
 HighProgram ImportHigh(const Plan& plan, HighProgram::Tail tail,
                        const HighBinder& binder, LambBinding binding) {
@@ -657,7 +627,12 @@ HighProgram ImportHigh(const Plan& plan, HighProgram::Tail tail,
 
 size_t Importer::Add(const Plan& binding) {
   const auto* p = binding.get();
-  if (const auto it = ids_.find(p); it != ids_.end()) return it->second;
+  if (const auto it = ids_.find(p->ResourceId()); it != ids_.end())
+    return it->second;
+  if (p->NodeKind() == Kind::kDerivedInput) {
+    const auto& relation = As<DerivedInputPlan>(p)->Source();
+    return Connect(relation, relation.nodes.size() - 1);
+  }
   auto append = [&](const Plan& child, HighProgram::Tail tail) {
     std::optional<size_t> producer;
     if (child) producer = Add(child);
@@ -665,13 +640,9 @@ size_t Importer::Add(const Plan& binding) {
     nodes_[id].resource_id = p->ResourceId();
     nodes_[id].planned_rows = p->EmitRowCount();
     nodes_[id].access_rows = p->AccessRowCount();
-    ids_.emplace(p, id);
+    ids_.emplace(p->ResourceId(), id);
     return id;
   };
-  if (p->NodeKind() == Kind::kOther) {
-    if (const auto* part = dynamic_cast<const BoundFragment*>(p))
-      return append(part->child, part->code);
-  }
   if (binder) {
     auto expansion = binder(binding);
     if (!expansion.empty()) {
@@ -707,6 +678,7 @@ size_t Importer::Add(const Plan& binding) {
       // Only the SQL binder knows how to expand an unbound grouped statement.
       // Leave it without operands so verification rejects it before execution.
       break;
+    case Kind::kDerivedInput:  // Already imported at the input boundary.
     case Kind::kOther:
       break;  // Unknown nodes have no executable representation.
     case Kind::kFullScan:
@@ -936,7 +908,11 @@ size_t Importer::Add(const Plan& binding) {
   const size_t id = nodes_.size();
   nodes_.push_back(std::move(node));
 
-  ids_.emplace(p, id);
+  ids_.emplace(p->ResourceId(), id);
+  const auto& n = nodes_[id];
+  if (n.inputs.empty() && n.Scan() &&
+      (n.Scan()->reports_order || n.Scan()->index))
+    scan_sources_.emplace_back(p, id);
   return id;
 }
 
