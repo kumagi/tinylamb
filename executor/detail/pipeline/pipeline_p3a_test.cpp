@@ -670,6 +670,51 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsCombinableDistinctAndHandlesSkew) {
   }
 }
 
+TEST(PipelineP3aTest, JoinIndexBudgetCoversFixedStorageAfterResize) {
+  using Index = PipelineJoinHashIndex;
+  Index index;
+
+  for (auto mode : {Index::KeyMode::kInt64, Index::KeyMode::kBytes}) {
+    for (size_t rows : {100000U, 12U, 11U, 0U}) {
+      index.Init(mode, rows);
+
+      EXPECT_EQ(index.AllocatedBytes(), Index::EstimateFixedBytes(rows, mode));
+      EXPECT_LE(index.AllocatedBytes(), Index::EstimateFixedBytes(rows));
+    }
+  }
+  EXPECT_EQ(Index::EstimateFixedBytes(UINT64_MAX), SIZE_MAX);
+
+  index.Init(Index::KeyMode::kInt64, 0);
+  for (int64_t key = 0; key < 64; ++key)
+    index.Insert(Index::HashInt64(key), key, {}, static_cast<size_t>(key));
+
+  EXPECT_EQ(index.ViewInt64Slots().mask, 127U);
+  for (int64_t key = 0; key < 64; ++key) {
+    const auto e = index.Find(Index::HashInt64(key), key, {});
+    ASSERT_NE(e, Index::kNil);
+    EXPECT_EQ(index.RowIndex(e), static_cast<size_t>(key));
+  }
+}
+
+TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
+  OocHashJoinContext join(OocHashJoinSpec{});
+  join.build_tuples.emplace();
+  join.build_tuple_ptrs.push_back(nullptr);
+  join.tuple_ht_heads.push_back(0);
+  join.tuple_ht_next.push_back(UINT32_MAX);
+  join.tuple_ht_salt.push_back(0);
+  join.tuple_index_ready = true;
+
+  join.ReleaseResidentMemory();
+
+  EXPECT_FALSE(join.tuple_index_ready);
+  EXPECT_FALSE(join.build_tuples);
+  EXPECT_EQ(join.build_tuple_ptrs.capacity(), 0U);
+  EXPECT_EQ(join.tuple_ht_heads.capacity(), 0U);
+  EXPECT_EQ(join.tuple_ht_next.capacity(), 0U);
+  EXPECT_EQ(join.tuple_ht_salt.capacity(), 0U);
+}
+
 TEST(PipelineP3aTest, ParallelIndexLinksLogicalRowsAcrossPartitionOverflow) {
   using Index = PipelineJoinHashIndex;
   const Schema schema("t", {Column("key", ValueType::kInt64)});

@@ -685,6 +685,10 @@ class PipelineJoinHashIndex {
   const JitProbe& Probe() const { return probe_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   void PrefetchInt64(uint64_t hash) const;
+  // Until the input has been inspected, keys may require the wider slice
+  // layout. Variable key bytes in the arena are additional.
+  [[nodiscard]] static size_t EstimateFixedBytes(
+      uint64_t rows, KeyMode mode = KeyMode::kBytes) noexcept;
   [[nodiscard]] size_t AllocatedBytes() const;
   [[nodiscard]] static uint64_t HashInt64(int64_t key);
   [[nodiscard]] static uint64_t HashBytes(std::string_view key);
