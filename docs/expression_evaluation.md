@@ -64,9 +64,11 @@ value. NULL never jumps (three-valued logic evaluates the right operand
 through `EvaluateBinary`). Consequently `FALSE AND rhs` and `TRUE OR rhs`
 never evaluate `rhs`, so a division-by-zero or other error in `rhs` is
 suppressed on exactly the rows the AST suppresses it on. The VM runs under a
-program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter` and `CompileStage`) do not
-compile AND/OR (they are comparison/projection only); `JitBranchlessProgram`
-(table below) gates compilation via `ValidateBytecode`, which accepts
+program counter to support these jumps. LambIR numeric stages encode
+short-circuit edges in postorder. Their ordinary interpreter skips inactive
+subtrees. LLVM masks errors in inactive arms and replays the batch in order
+if a live operation fails. For remaining bytecode, `JitBranchlessProgram`
+gates compilation via `ValidateBytecode`, which accepts
 AND/OR subtrees including fallible integer operations (`has_fallible_ops`) by
 emitting checked kernels that report guarded runtime errors and fall back to
 Bytecode/AST when triggered (`executor/selection.cpp`); checked variants flag integer wraps via output
@@ -185,10 +187,10 @@ Both paths preserve the same NULL, evaluation order and error rules.
 
 | Kernel | Input | Notes |
 | --- | --- | --- |
-| INT64 filter (narrow) | `LoadColumn`, `LoadConstant`, `BinaryInt64` compare | `JitInt64Kernels::CompileFilter`; Selection derives `column`, `constant`, and `op` from bytecode (`selection.cpp`). Used only when the batch has **no NULLs** in that column (see `docs/jit_profile.md`). |
+| Numeric predicate | LambIR scalar SSA with nullable inputs | `Selection` evaluates the same predicate with the interpreter or `CompileStage` and consumes a dense boolean column. A failed batch replays with tolerant conjunct evaluation. |
 | Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `XOR`, `CASE`, `COALESCE`, `IN (...)`, `IS [NOT] NULL/TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `ABS`, unary `-`/`~`/`NOT`, `+`/`-`/`*`/`%`, range/constant div-mod, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Used by `Selection` (filtering) and `Projection` (INT64 result expressions). |
 | LambIR numeric projection | signed INT64 and DOUBLE columns, literals and ordered add/subtract/multiply/divide instructions. Division always produces DOUBLE, even for two integers. Either signed zero as a non-NULL divisor triggers ordered replay for a non-NULL dividend | `Projection` and `ProjectOp` evaluate the same LambIR SSA. CSE builds a dense input in logical selection order before binding the rewritten expression. |
-| LambIR selection and projection | INT64 and DOUBLE comparison of arithmetic expressions, optionally followed by one scalar output | `CompileSelection` and `CompileStage` check each live operation separately on passing rows, including child operations whose parent returns NULL. On overflow the caller discards temporary output and resumes at the filter. |
+| LambIR selection and projection | INT64 and DOUBLE comparison of arithmetic expressions, optionally followed by multiple scalar outputs | `CompileSelection` and `CompileStage` check each live operation separately on passing rows, including child operations whose parent returns NULL. On overflow the caller discards temporary output and resumes at the filter. |
 | Aggregation | group keys and aggregate arguments | `OocGroupAggSink` binds matching LambReduction argument stages to the pruned input schema, compiles remaining eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
 
 [Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The production scalar JIT validates the SQL type domain before emitting numeric instructions. On first use of each kernel variant, `CodegenBuilder::EmitScalar` converts validated bytecode directly to LLVM values. The former `LowProgram` instruction list is gone. The proposed stage-wide SSA representation is still under development. The bytecode VM and the AST fallback remain available. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.

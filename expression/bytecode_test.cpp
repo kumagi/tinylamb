@@ -772,44 +772,32 @@ TEST(BytecodeTest,
     ASSERT_EQ(op_program.Instructions().size(), 3U);
     const ColumnVector bytecode_out = op_program.EvaluateBatch(chunk);
 
-    auto jit = JitInt64Kernels::CompileFilter(op);
-    if (!jit.has_value()) {
-      if (!JitInt64Kernels::Available()) {
-        for (size_t row = 0; row < chunk.Size(); ++row) {
-          const Value ast = expression->Evaluate(chunk.RowAt(row), schema);
-          const Value bytecode = bytecode_out.ValueAt(row);
-          EXPECT_EQ(ast, bytecode) << row << ' ' << static_cast<int>(op);
-        }
-        continue;
-      }
-      GTEST_FAIL() << "jit compile failed: " << static_cast<int>(op);
-      return;
+    using enum LambScalar::Kind;
+    const LambScalar stage{{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+    auto jit = JitInt64Kernels::CompileStage(stage);
+    ASSERT_EQ(jit.has_value(), JitInt64Kernels::Available());
+    std::vector<int64_t> values(chunk.Size());
+    std::vector<uint8_t> nulls(chunk.Size());
+    if (jit) {
+      const auto& col = chunk.ColumnAt(0);
+      const LambScalar::Input input{col.IntegerData().data(),
+                                    col.NullBitmap().data()};
+      ASSERT_EQ(jit->RunStage(&input, &kConstant, nullptr, chunk.Size(),
+                              values.data(), nulls.data()),
+                chunk.Size());
     }
-    std::vector<int64_t> column_values;
-    column_values.reserve(chunk.Size());
+
     for (size_t row = 0; row < chunk.Size(); ++row) {
       const Value ast = expression->Evaluate(chunk.RowAt(row), schema);
       const Value bytecode = bytecode_out.ValueAt(row);
       EXPECT_EQ(ast, bytecode) << row << ' ' << static_cast<int>(op);
-      if (!ast.IsNull()) {
-        column_values.push_back(chunk.RowAt(row)[0].value.int_value);
-      }
-    }
-
-    if (!column_values.empty()) {
-      std::vector<uint8_t> jit_out(column_values.size());
-      jit->Filter(column_values.data(), jit_out.data(), jit_out.size(),
-                  kConstant);
-      size_t jit_row = 0;
-      for (size_t row = 0; row < chunk.Size(); ++row) {
-        const Value bytecode = bytecode_out.ValueAt(row);
-        if (bytecode.IsNull()) {
-          continue;
+      if (jit) {
+        EXPECT_EQ(nulls[row], ast.IsNull()) << row;
+        if (!ast.IsNull()) {
+          EXPECT_EQ(values[row], ast.value.int_value)
+              << row << ' ' << static_cast<int>(op);
         }
-        EXPECT_EQ(bytecode, Value(jit_out[jit_row++] != 0))
-            << row << ' ' << static_cast<int>(op);
       }
-      EXPECT_EQ(jit_row, column_values.size());
     }
   }
 }

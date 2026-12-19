@@ -10,6 +10,7 @@
 #include <ostream>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -99,65 +100,6 @@ bool BatchMayMatch(  // NOLINT(misc-no-recursion)
   return chunk.ZoneMapAt(slot).MayMatch(operation, bound);
 }
 
-bool ColumnHasNoNulls(const DataChunk& chunk, size_t col_idx) {
-  const ZoneMap& zone = chunk.ZoneMapAt(col_idx);
-  if (zone.Initialized()) {
-    return zone.NullCount() == 0;
-  }
-  const ColumnVector& col = chunk.ColumnAt(col_idx);
-  const auto& bitmap = col.NullBitmap();
-  const size_t full = std::min(col.Size() / 64, bitmap.size());
-  for (size_t w = 0; w < full; ++w) {
-    if (bitmap[w] != 0) {
-      return false;
-    }
-  }
-  const size_t rem = col.Size() % 64;
-  return rem == 0 || full >= bitmap.size() ||
-         (bitmap[full] & ((uint64_t{1} << rem) - 1)) == 0;
-}
-
-bool TryPackBranchlessJitInputs(const DataChunk& input,
-                                std::span<const uint16_t> ref_cols,
-                                std::vector<std::vector<uint8_t>>& null_scratch,
-                                std::vector<JitColumnInput>& col_inputs) {
-  for (uint16_t col_idx : ref_cols) {
-    const ColumnVector& col = input.ColumnAt(col_idx);
-    if (col.Type() != ValueType::kInt64 || col.IsUnsigned() ||
-        col.IsHeterogeneous()) {
-      return false;
-    }
-  }
-  const size_t n_rows = input.Size();
-  col_inputs.resize(ref_cols.size());
-  for (size_t u = 0; u < ref_cols.size(); ++u) {
-    const uint16_t col_idx = ref_cols[u];
-    const ColumnVector& col = input.ColumnAt(col_idx);
-    const ZoneMap& zone = input.ZoneMapAt(col_idx);
-    const bool has_nulls = !zone.Initialized() || zone.NullCount() > 0;
-    const uint8_t* null_ptr = nullptr;
-    if (has_nulls) {
-      null_scratch[u].resize(n_rows);
-      UnpackNullBitmapToBytes(col.NullBitmap(), n_rows, null_scratch[u].data());
-      null_ptr = null_scratch[u].data();
-    }
-    const auto& zmin = zone.Minimum();
-    const auto& zmax = zone.Maximum();
-    const bool has_bounds = zone.Initialized() && zone.ValueCount() > 0 &&
-                            zmin.has_value() && zmax.has_value() &&
-                            zmin->type == ValueType::kInt64 &&
-                            zmax->type == ValueType::kInt64 &&
-                            !zmin->IsUnsigned() && !zmax->IsUnsigned();
-    col_inputs[u] = {.values = col.IntegerData().data(),
-                     .nulls = null_ptr,
-                     .has_nulls = has_nulls,
-                     .has_bounds = has_bounds,
-                     .min_value = has_bounds ? zmin->value.int_value : 0,
-                     .max_value = has_bounds ? zmax->value.int_value : 0};
-  }
-  return true;
-}
-
 }  // namespace
 
 Selection::Selection(Expression exp, Schema schema, Executor src,
@@ -232,17 +174,23 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       }
     }
   }
-  // The JIT kernel below is derived from the compiled program, so disabling
-  // bytecode also disables the filter JIT (differential-testing hook).
-  bytecode_ = BytecodeEnabled()
-                  ? BytecodeCompiler::Compile(
-                        exp_, schema_, BytecodeCompiler::Context::kFilter)
-                  : std::nullopt;
+  if (!BytecodeEnabled()) return;
+  std::vector<int64_t> literals;
+  if (auto stage = LambFilterStage::Match(exp_, schema_, &literals)) {
+    program_.emplace<LambProjectionStage::Bound>(
+        *stage->predicate, std::move(literals), std::nullopt);
+    return;
+  }
+  if (auto bytecode = BytecodeCompiler::Compile(
+          exp_, schema_, BytecodeCompiler::Context::kFilter)) {
+    program_.emplace<BytecodeProgram>(std::move(*bytecode));
+    return;
+  }
   // When the whole predicate cannot compile (a single IS NOT NULL / IN over
   // a function / LIKE conjunct is enough), compile the conjuncts that CAN be
   // lowered so NextBatch evaluates them batch-wise and pays the per-row AST
   // walk only for the conjuncts that need it and the rows that survive.
-  if (BytecodeEnabled() && conjuncts_.size() >= 2 && !bytecode_) {
+  if (conjuncts_.size() >= 2) {
     conjunct_plans_.reserve(conjuncts_.size());
     bool any_compiled = false;
     for (const Expression& conjunct : conjuncts_) {
@@ -343,7 +291,7 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
   }
   std::optional<ColumnVector> predicates;
   rows_seen_ += input.Size();
-  if (simd_filter_.kind != SimdFilterKind::kNone &&
+  if (!input.HasSelection() && simd_filter_.kind != SimdFilterKind::kNone &&
       input.HasNamedLayout(schema_)) {
     const auto clear_nulls = [](ValidityBitmap* mask, const ColumnVector& col) {
       const auto& null_words = col.NullBitmap();
@@ -470,81 +418,43 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
       return;
     }
   }
-  if (bytecode_ && !jit_attempted_ &&
+  auto* stage = std::get_if<LambProjectionStage::Bound>(&program_);
+  auto* bytecode = std::get_if<BytecodeProgram>(&program_);
+  if ((stage || bytecode) && !jit_attempted_ &&
       (rows_seen_ >= jit_threshold_rows_ ||
        (rows_seen_ >= jit_early_promotion_rows_ &&
         input.Size() >= kDefaultVectorSize))) {
     jit_attempted_ = true;
-    const auto& insns = bytecode_->Instructions();
-    const bool col_first = insns.size() == 3 &&
-                           insns[0].opcode == BytecodeOp::kLoadColumn &&
-                           insns[1].opcode == BytecodeOp::kLoadConstant;
-    const bool const_first = insns.size() == 3 &&
-                             insns[0].opcode == BytecodeOp::kLoadConstant &&
-                             insns[1].opcode == BytecodeOp::kLoadColumn;
-    const size_t col_i = col_first ? 0 : 1, const_i = col_first ? 1 : 0;
-    if ((col_first || const_first) &&
-        insns[2].opcode == BytecodeOp::kBinaryInt64 &&
-        insns[const_i].operand < bytecode_->Constants().size()) {
-      const Value& cv = bytecode_->Constants()[insns[const_i].operand];
-      if (cv.type == ValueType::kInt64 && !cv.IsUnsigned() &&
-          insns[col_i].operand < schema_.ColumnCount() &&
-          !schema_.GetColumn(insns[col_i].operand).IsUnsigned()) {
-        jit_column_ = insns[col_i].operand;
-        jit_constant_ = cv.value.int_value;
-        jit_operation_ = const_first ? Flip(insns[2].binary) : insns[2].binary;
-        jit_filter_ = JitInt64Kernels::CompileFilter(jit_operation_);
-      }
-    }
-    jit_branchless_ = JitBranchlessProgram::Compile(*bytecode_, schema_);
-    if (jit_branchless_) {
-      jit_null_scratch_.resize(jit_branchless_->ReferencedColumns().size());
+    if (stage) {
+      // Bound::Evaluate requires one nullable boolean per logical input row.
+      stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
+    } else if (bytecode->ResultType() == ValueType::kInt64) {
+      jit_branchless_ =
+          JitBranchlessProgram::CompileForChunk(*bytecode, schema_);
     }
   }
-  auto emit_keep_bytes = [&](size_t n_rows) {
-    selection_vector_.clear();
-    for (size_t i = 0; i < n_rows; ++i) {
-      if (jit_keep_bytes_[i] != 0) {
-        selection_vector_.push_back(static_cast<uint32_t>(i));
-      }
-    }
-    ++jit_batches_;
-    if (!selection_vector_.empty()) {
-      gather_matching(selection_vector_.data(), selection_vector_.size());
-    }
-  };
-  if (jit_filter_ && input.HasNamedLayout(schema_) &&
-      input.ColumnAt(jit_column_).Type() == ValueType::kInt64 &&
-      !input.ColumnAt(jit_column_).IsUnsigned() &&
-      !input.ColumnAt(jit_column_).IsHeterogeneous() &&
-      ColumnHasNoNulls(input, jit_column_)) {
-    jit_keep_bytes_.resize(input.Size());
-    jit_filter_->Filter(input.ColumnAt(jit_column_).IntegerData().data(),
-                        jit_keep_bytes_.data(), jit_keep_bytes_.size(),
-                        jit_constant_);
-    emit_keep_bytes(jit_keep_bytes_.size());
-    return;
-  }
-  const auto try_fused_bytecode = [&]() {
-    if (!bytecode_) {
+  if (stage) {
+    bool attempted = false;
+    auto batch = stage->Evaluate(input, schema_, &attempted);
+    if (batch.HasValue()) {
+      predicates.emplace(batch.MoveValue());
+      if (attempted) ++jit_batches_;
+    } else if (batch.GetStatus() == Status::kQueryCanceled) {
+      FailWith(batch.GetStatus());
       return;
     }
-    if (StatusOr<ColumnVector> batch = bytecode_->TryEvaluateBatch(input);
-        batch.HasValue()) {
+    // A later false conjunct can suppress an earlier arithmetic error.
+    // Replay failed batches with the same tolerant row evaluator as bytecode.
+  } else if (bytecode) {
+    ColumnVector output;
+    if (jit_branchless_ && input.HasNamedLayout(schema_) &&
+        TryEvaluateChunkWithJit(*jit_branchless_, input, &output)) {
+      predicates.emplace(std::move(output));
+      ++jit_batches_;
+    } else if (auto batch = bytecode->TryEvaluateBatch(input);
+               batch.HasValue()) {
       predicates.emplace(batch.MoveValue());
     }
-  };
-  if (jit_branchless_ && input.HasNamedLayout(schema_) &&
-      TryPackBranchlessJitInputs(input, jit_branchless_->ReferencedColumns(),
-                                 jit_null_scratch_, jit_col_inputs_)) {
-    jit_keep_bytes_.resize(input.Size());
-    if (jit_branchless_->Filter(jit_col_inputs_, input.Size(),
-                                jit_keep_bytes_.data())) {
-      emit_keep_bytes(input.Size());
-      return;
-    }
-  } else {
-    try_fused_bytecode();
   }
   auto eval_per_row = [&](const std::vector<Expression>& exprs,
                           bool filter_existing) {

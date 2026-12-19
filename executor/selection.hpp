@@ -9,8 +9,10 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
+#include "executor/detail/high_program.hpp"
 #include "executor_base.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -70,16 +72,10 @@ class Selection : public ExecutorBase {
   Executor src_;
   DataChunk input_batch_;
   size_t skipped_batches_{0};
-  std::optional<BytecodeProgram> bytecode_;
-  std::optional<JitInt64Kernels> jit_filter_;
+  std::variant<std::monostate, LambProjectionStage::Bound, BytecodeProgram>
+      program_;
   std::optional<JitBranchlessProgram> jit_branchless_;
   bool jit_attempted_{false};
-  uint16_t jit_column_{0};
-  int64_t jit_constant_{0};
-  BinaryOperation jit_operation_{BinaryOperation::kEquals};
-  std::vector<uint8_t> jit_keep_bytes_;
-  std::vector<std::vector<uint8_t>> jit_null_scratch_;
-  std::vector<JitColumnInput> jit_col_inputs_;
   enum class SimdFilterKind : uint8_t {
     kNone = 0,
     kInt64Const,

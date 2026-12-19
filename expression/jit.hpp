@@ -78,12 +78,12 @@ class JitBranchlessProgram;
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
 
+// The handle pins the ORC module across cache eviction.
 class JitInt64Kernels {
  public:
   JitInt64Kernels(const JitInt64Kernels&) = delete;
   JitInt64Kernels& operator=(const JitInt64Kernels&) = delete;
   struct Impl;
-  using FilterFn = void (*)(const int64_t*, uint8_t*, uint64_t, int64_t);
   [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter);
@@ -114,15 +114,11 @@ class JitInt64Kernels {
       uint64_t count, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
       uint32_t* logical_rows = nullptr) const noexcept;
-  static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
   ~JitInt64Kernels();
 
-  // The handle pins the ORC module across cache eviction.
-  void Filter(const int64_t* input, uint8_t* output, size_t count,
-              int64_t constant) const;
   [[nodiscard]] double CompileMilliseconds() const;
 
  private:

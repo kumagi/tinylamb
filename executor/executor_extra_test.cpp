@@ -161,6 +161,74 @@ TEST(SelectionExecutorTest, RuntimeColumnTypesControlPruning) {
   EXPECT_EQ(output.RowAt(1)[0], Value(200.0));
 }
 
+TEST(SelectionExecutorTest, NumericStagePromotesAcrossSelectedBatches) {
+  const Schema schema("s", {Column("v", ValueType::kInt64),
+                            Column("limit", ValueType::kDouble)});
+  const auto predicate = BinaryExpressionExp(
+      ColumnValueExp("limit"), BinaryOperation::kLessThan,
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(1))));
+  DataChunk input(schema);
+  input.Append(Row({Value(INT64_MAX), Value(0.0)}), RowPosition(7, 0));
+  input.Append(Row({Value(4), Value(4.5)}), RowPosition(7, 1));
+  input.Append(Row({Value(), Value(0.0)}), RowPosition(7, 2));
+  input.Append(Row({Value(2), Value(3.0)}), RowPosition(7, 3));
+  input.Append(Row({Value(-1), Value(-0.5)}), RowPosition(7, 4));
+  const uint32_t selected[] = {4, 3, 1, 2, 4};
+  input.SetSelection(selected);
+  Selection selection(predicate, schema, nullptr, 2 * input.Size());
+
+  for (size_t batch = 0; batch < 2; ++batch) {
+    DataChunk output(schema);
+    selection.AppendSelected(input, &output);
+
+    ASSERT_EQ(selection.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(selection.JitBatches(),
+              BytecodeEnabled() && JitInt64Kernels::Available() ? batch : 0U);
+    size_t kept = 0;
+    for (size_t i = 0; i < input.Size(); ++i) {
+      const auto result = predicate->Evaluate(input.RowAt(i), schema);
+      if (result.IsNull() || !result.Truthy()) continue;
+      ASSERT_LT(kept, output.Size());
+      EXPECT_EQ(output.PositionAt(kept), input.PositionAt(i));
+      EXPECT_EQ(output.RowAt(kept++), input.RowAt(i));
+    }
+    EXPECT_EQ(output.Size(), kept);
+  }
+
+  const uint32_t overflow[] = {1, 0};
+  input.SetSelection(overflow);
+  DataChunk output(schema);
+  selection.AppendSelected(input, &output);
+
+  EXPECT_EQ(selection.GetStatus(),
+            predicate->TryEvaluate(input.RowAt(1), schema).GetStatus());
+  EXPECT_TRUE(output.Empty());
+}
+
+TEST(SelectionExecutorTest, NumericStageReplaysTolerantConjuncts) {
+  const Schema schema("s", {Column("v", ValueType::kInt64)});
+  const auto predicate = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
+                              ConstantValueExp(Value(1))),
+          BinaryOperation::kGreaterThan, ConstantValueExp(Value(0))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(INT64_MAX))));
+  for (size_t threshold : {1U, 100U}) {
+    Selection selection(predicate, schema, nullptr, threshold);
+    DataChunk input(schema);
+    input.Append(Row({Value(INT64_MAX)}));
+    input.Append(Row({Value(2)}));
+
+    ASSERT_SUCCESS(selection.SelectInPlace(&input));
+
+    ASSERT_EQ(input.Size(), 1U);
+    EXPECT_EQ(input.RowAt(0)[0], Value(2));
+  }
+}
+
 TEST(ScanFilterExecutorTest,
      CompileTimeResolvesDeterministicConstantConjuncts) {
   // Constant-residual boundary: a deterministic conjunct with a compile-time

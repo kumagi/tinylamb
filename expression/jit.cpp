@@ -442,7 +442,6 @@ struct JitInt64Kernels::Impl {
 #ifdef TINYLAMB_HAS_LLVM
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
-  FilterFn filter{nullptr};
   using StageFn = uint64_t (*)(const LambScalar::Output*, const uint32_t*,
                                uint64_t, const LambScalar::Input*,
                                const int64_t*, uint32_t*);
@@ -497,9 +496,6 @@ Int64KernelCache& Int64KernelsCache() {
   static auto* const cache = new Int64KernelCache(64, size_t{4} << 20);
   return *cache;
 }
-string KKey(uint8_t k, uint8_t op = 0, uint8_t f = 0) {
-  return {static_cast<char>(k), static_cast<char>(op), static_cast<char>(f)};
-}
 void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
 optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
   using P = llvm::CmpInst;
@@ -513,34 +509,6 @@ optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
 pair<Val*, Val*> EmitOvf(IrUnit& u, Intr::ID id, Val* a, Val* b) {
   auto* p = u.b.CreateCall(u.Intrinsic(id, {u.i64}), {a, b});
   return {u.b.CreateExtractValue(p, 0), u.b.CreateExtractValue(p, 1)};
-}
-template <typename FnPtr, typename BuildFn>
-OptK CompileInt64Kernel(const string& key, const char* sym,
-                        FnPtr JitInt64Kernels::Impl::* slot, BuildFn&& build_fn,
-                        size_t output_count = 0, bool filtered = false) {
-  return JitInt64Kernels::Impl::Wrap(Int64KernelsCache().GetOrCompile(
-      key,
-      [&]() -> KernelImplPtr {
-        InitializeLlvm();
-        const auto t0 = Clock::now();
-        IrUnit u(sym);
-        build_fn(u);
-        auto jit = u.Compile(sym);
-        auto fn = jit ? jit->Lookup<FnPtr>(sym) : nullptr;
-        if (fn == nullptr) {
-          return nullptr;
-        }
-        auto impl = std::make_shared<JitInt64Kernels::Impl>();
-        impl->jit = std::move(jit);
-        impl.get()->*slot = fn;
-        impl->output_count = output_count;
-        impl->filtered = filtered;
-        impl->compile_ms = ElapsedMs(t0);
-        return impl;
-      },
-      [](const KernelImplPtr& p) {
-        return p->jit ? p->jit->ChargedBytes() : 0;
-      }));
 }
 struct ValidatedProgram;
 struct SsaLane {
@@ -695,14 +663,13 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const>,
                                    const LambScalar*) {
   return std::nullopt;
 }
-OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 #else
 OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    const LambScalar* filter) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->Valid() || !filter->IsPredicate())))
     return std::nullopt;
-  auto key = KKey(8);
+  string key;
   // Length-prefix the optional filter and each projection in order.
   // The full key determines the output count but excludes all bindings.
   auto append = [&](const LambScalar* program) {
@@ -722,32 +689,26 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
     if (!program || !program->Valid()) return std::nullopt;
     append(program);
   }
-  return CompileInt64Kernel(
-      key, "tinylamb_scalar_stage", &Impl::stage,
-      [&](IrUnit& unit) { CodegenBuilder(unit).EmitStage(programs, filter); },
-      programs.size(), filter != nullptr);
-}
-OptK JitInt64Kernels::CompileFilter(BO op) {
-  const auto pred = CmpPred(op);
-  if (!pred) {
-    return std::nullopt;
-  }
-  return CompileInt64Kernel(
-      KKey(0, static_cast<uint8_t>(op)), "tinylamb_filter", &Impl::filter,
-      [pr = *pred](IrUnit& u) {
-        auto* fn = u.CreateFn(u.void_ty, {u.ptr, u.ptr, u.i64, u.i64},
-                              "tinylamb_filter", LFn::ExternalLinkage, {0, 1});
-        u.Entry(fn);
-        auto body = [&](Val* i, const auto&) -> vector<Val*> {
-          Val* b = u.b.CreateICmp(pr, u.LoadAt(u.i64, fn->getArg(0), i),
-                                  fn->getArg(3));
-          u.StoreAt(u.i8, u.Z8(b), fn->getArg(1), i);
-          return {};
-        };
-        (void)u.ForLoop(fn, u.I64(0), fn->getArg(2), u.I64(1), {}, nullptr, "f",
-                        body);
-        RetV(u);
-      });
+  return Impl::Wrap(Int64KernelsCache().GetOrCompile(
+      key,
+      [&]() -> KernelImplPtr {
+        InitializeLlvm();
+        const auto t0 = Clock::now();
+        constexpr auto sym = "tinylamb_scalar_stage";
+        IrUnit unit(sym);
+        CodegenBuilder(unit).EmitStage(programs, filter);
+        auto jit = unit.Compile(sym);
+        auto fn = jit ? jit->Lookup<Impl::StageFn>(sym) : nullptr;
+        if (!fn) return nullptr;
+        auto impl = std::make_shared<Impl>();
+        impl->jit = std::move(jit);
+        impl->stage = fn;
+        impl->output_count = programs.size();
+        impl->filtered = filter != nullptr;
+        impl->compile_ms = ElapsedMs(t0);
+        return impl;
+      },
+      [](const KernelImplPtr& p) { return p->jit->ChargedBytes(); }));
 }
 #endif  // TINYLAMB_HAS_LLVM
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
@@ -788,12 +749,6 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                       filter_literals, logical_rows);
 }
 
-TINYLAMB_JIT_CALL_BOUNDARY
-void JitInt64Kernels::Filter(const int64_t* input, uint8_t* output,
-                             size_t count, int64_t constant) const {
-  CHECK_MSG(impl_ && impl_->filter, "not a filter kernel");
-  impl_->filter(input, output, U64(count), constant);
-}
 double JitInt64Kernels::CompileMilliseconds() const {
   return impl_ ? impl_->compile_ms : 0.0;
 }

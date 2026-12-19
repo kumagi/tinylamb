@@ -5,8 +5,7 @@
 // must agree per docs/expression_evaluation.md:
 //   (a) AST      : Expression::Evaluate(Row, Schema)
 //   (b) Bytecode : BytecodeCompiler::Compile + EvaluateBatch
-//   (c) JIT      : JitInt64Kernels filter/projection kernels (narrow shapes,
-//                  non-NULL INT64 inputs only; otherwise skipped)
+//   (c) JIT      : LambScalar selection and projection stages with NULLs
 // relational_detail::Evaluate (scan-filter fallback) is additionally observed
 // where it is expected to agree.  Its former divergences (three-valued logic,
 // numeric edge cases) were resolved by forwarding its Binary/Unary dispatch to
@@ -1018,7 +1017,7 @@ TEST(DifferentialTest, Evaluate_DateFunctions_MatchesAcrossPaths) {
 }
 
 TEST(DifferentialTest,
-     CompileFilter_SupportedOperations_MatchesAstAndBytecode) {
+     CompileSelection_SupportedOperations_MatchesAstAndBytecode) {
   const std::vector<std::pair<std::string, BinaryOperation>> operations{
       {"eq", BinaryOperation::kEquals},
       {"ne", BinaryOperation::kNotEquals},
@@ -1032,13 +1031,10 @@ TEST(DifferentialTest,
       -2048, -17, 0, 17, 18, 1024, std::nullopt};
   const Schema filter_schema("filter", {Column("i", ValueType::kInt64)});
   for (const auto& [op_name, op] : operations) {
-    const auto jit = JitInt64Kernels::CompileFilter(op);
-    if (!jit.has_value()) {
-      std::cout << "[differential][skip] jit-filter/" << op_name
-                << ": kernel unavailable (LLVM disabled or op unsupported)"
-                << '\n';
-      continue;
-    }
+    using enum LambScalar::Kind;
+    const LambScalar stage{{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+    const auto jit = JitInt64Kernels::CompileSelection(stage);
+    ASSERT_EQ(jit.has_value(), JitInt64Kernels::Available());
     const Expression expr = BinaryExpressionExp(
         ColumnValueExp("i"), op, ConstantValueExp(Value(kConstant)));
     auto program = BytecodeCompiler::Compile(expr, filter_schema);
@@ -1047,22 +1043,25 @@ TEST(DifferentialTest,
       return;
     }
     for (const std::optional<int64_t>& sample : samples) {
-      if (!sample.has_value()) {
-        std::cout << "[differential][skip] jit-filter/" << op_name
-                  << ": NULL input excluded by the JIT no-NULL contract"
-                  << '\n';
-        continue;
-      }
-      const Row row({Value(*sample)});
+      const Row row({sample ? Value(*sample) : Value()});
       const Value ast = expr->Evaluate(row, filter_schema);
       const Value bytecode =
           program->EvaluateBatch(MakeSingleRowChunk(filter_schema, row))
               .ValueAt(0);
-      uint8_t jit_out = 0;
-      jit->Filter(&*sample, &jit_out, 1, kConstant);
-      EXPECT_EQ(ast, bytecode) << "jit-filter/" << op_name << " i=" << *sample;
-      EXPECT_EQ(ast, Value(jit_out != 0))
-          << "jit-filter/" << op_name << " i=" << *sample;
+      EXPECT_EQ(ast, bytecode) << op_name;
+      if (!jit) continue;
+      const int64_t value = sample.value_or(kConstant);
+      const uint64_t missing = !sample.has_value();
+      const LambScalar::Input input{&value, &missing};
+      uint32_t logical = UINT32_MAX;
+
+      const auto count =
+          jit->RunSelection(&input, &kConstant, nullptr, 1, &logical);
+
+      EXPECT_EQ(count, !ast.IsNull() && ast.Truthy()) << op_name;
+      if (count == 1) {
+        EXPECT_EQ(logical, 0U);
+      }
     }
   }
 }

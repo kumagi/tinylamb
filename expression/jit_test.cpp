@@ -1335,31 +1335,38 @@ TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
   std::vector<int64_t> input(4096);
   std::iota(input.begin(), input.end(), int64_t{-2048});
   // JIT is optional; skip the kernel tests when LLVM is unavailable.
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals).has_value()) {
+  if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "JIT disabled";
   }
 
-  auto filter =
-      JitInt64Kernels::CompileFilter(BinaryOperation::kGreaterThanEquals);
+  auto filter = JitInt64Kernels::CompileSelection(
+      PredicateStage(BinaryOperation::kGreaterThanEquals));
   auto projection = JitInt64Kernels::CompileStage(AffineStage());
-  if (!filter.has_value() || !projection.has_value()) {
-    GTEST_FAIL() << "failed";
-    return;
-  }
-  std::vector<uint8_t> selected(input.size());
-  filter->Filter(input.data(), selected.data(), input.size(), 17);
-  std::vector<int64_t> projected(input.size());
+  ASSERT_TRUE(filter && projection);
   const LambScalar::Input column{input.data(), nullptr};
+  const int64_t threshold = 17;
+  std::vector<uint32_t> selected(input.size());
+  std::vector<int64_t> projected(input.size());
   const int64_t literals[] = {3, 7};
   std::vector<uint8_t> missing(input.size());
+
+  const auto count = filter->RunSelection(&column, &threshold, nullptr,
+                                          input.size(), selected.data());
+  ASSERT_LE(count, input.size());
   ASSERT_EQ(projection->RunStage(&column, literals, nullptr, input.size(),
                                  projected.data(), missing.data()),
             input.size());
 
+  size_t seen = 0;
   for (size_t index = 0; index < input.size(); ++index) {
-    EXPECT_EQ(selected[index], input[index] >= 17);
+    if (input[index] >= threshold) {
+      ASSERT_LT(seen, count);
+      EXPECT_EQ(selected[seen++], index);
+    }
+    EXPECT_FALSE(missing[index]);
     EXPECT_EQ(projected[index], (input[index] * 3) + 7);
   }
+  EXPECT_EQ(seen, count);
   EXPECT_GT(filter->CompileMilliseconds(), 0.0);
 }
 
@@ -1367,7 +1374,8 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
-  auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kGreaterThan);
+  auto filter = JitInt64Kernels::CompileStage(
+      PredicateStage(BinaryOperation::kGreaterThan));
   auto projection = JitInt64Kernels::CompileStage(AffineStage());
   if (!(filter.has_value())) {
     FAIL() << "Expected a value for filter";
@@ -1378,16 +1386,22 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
 
   for (size_t count : {0U, 1U, 7U, 8U, 15U, 16U, 31U, 32U, 63U, 65U, 1023U}) {
     std::vector<int64_t> input(count + 2, 0), output(count + 2, 12345);
-    std::vector<uint8_t> selected(count + 2, 123);
+    std::vector<int64_t> selected(count + 2, 123);
+    std::vector<uint8_t> filter_nulls(count + 2, 123);
     for (int64_t generation : {0, 7}) {
       for (size_t i = 1; i <= count; ++i) {
         input[i] = static_cast<int64_t>(i) - 500 + generation;
       }
 
-      filter->Filter(input.data() + 1, selected.data() + 1, count, generation);
       const LambScalar::Input column{input.data() + 1, nullptr};
       const int64_t literals[] = {-3, 5};
       std::vector<uint8_t> missing(count + 2, 123);
+
+      ASSERT_EQ(filter->RunStage(&column, &generation, nullptr, count,
+                                 selected.data() + 1, filter_nulls.data() + 1),
+                count);
+      EXPECT_EQ(filter_nulls.front(), 123);
+      EXPECT_EQ(filter_nulls.back(), 123);
       ASSERT_EQ(projection->RunStage(&column, literals, nullptr, count,
                                      output.data() + 1, missing.data() + 1),
                 count);
@@ -1395,6 +1409,8 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
       EXPECT_EQ(missing.back(), 123);
 
       for (size_t i = 1; i <= count; ++i) {
+        EXPECT_FALSE(filter_nulls[i]);
+        EXPECT_FALSE(missing[i]);
         EXPECT_EQ(selected[i], input[i] > generation);
         EXPECT_EQ(output[i], (input[i] * -3) + 5);
       }
@@ -1439,11 +1455,11 @@ TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
   }
 }
 
-TEST(JitTest, CompileFilter_ForEveryComparisonOperator_MatchesScalarReference) {
+TEST(JitTest, CompileStage_ForEveryComparisonOperator_MatchesScalarReference) {
   std::vector<int64_t> input(1024);
   std::iota(input.begin(), input.end(), int64_t{-512});
   // JIT is optional; skip the kernel tests when LLVM is unavailable.
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals).has_value()) {
+  if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "JIT disabled";
   }
   const int64_t constant = 17;
@@ -1474,99 +1490,89 @@ TEST(JitTest, CompileFilter_ForEveryComparisonOperator_MatchesScalarReference) {
   };
 
   for (const BinaryOperation op : operations) {
-    auto kernel = JitInt64Kernels::CompileFilter(op);
-    if (!kernel.has_value()) {
-      GTEST_FAIL() << "kernel compilation failed";
-      return;
-    }
-    std::vector<uint8_t> selected(input.size());
-    kernel->Filter(input.data(), selected.data(), input.size(), constant);
+    auto kernel = JitInt64Kernels::CompileStage(PredicateStage(op));
+    ASSERT_TRUE(kernel);
+    std::vector<int64_t> selected(input.size());
+    std::vector<uint8_t> nulls(input.size());
+    const LambScalar::Input column{input.data(), nullptr};
+
+    ASSERT_EQ(kernel->RunStage(&column, &constant, nullptr, input.size(),
+                               selected.data(), nulls.data()),
+              input.size());
+
     for (size_t index = 0; index < input.size(); ++index) {
+      EXPECT_FALSE(nulls[index]);
       EXPECT_EQ(selected[index], scalar_match(op, input[index])) << index;
     }
   }
 }
 
 TEST(JitTest, JitKernel_MoveAssignment_TransfersKernel) {
-  auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kEquals);
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto filter = JitInt64Kernels::CompileSelection(
+      PredicateStage(BinaryOperation::kEquals));
   auto projection = JitInt64Kernels::CompileStage(AffineStage());
-  if (!filter.has_value() || !projection.has_value()) {
-    // JIT is optional; skip when LLVM is unavailable (no filter kernel).
-    // Reaching here with a filter but no projection is a real failure.
-    if (!filter.has_value()) {
-      GTEST_SKIP() << "JIT disabled";
-    }
-    GTEST_FAIL() << "projection kernel compilation failed";
-    return;
-  }
-  std::vector<int64_t> input{1, 2, 3};
-  std::vector<int64_t> output(input.size());
+  ASSERT_TRUE(filter && projection);
+  const int64_t input[] = {1, 2, 3};
+  const LambScalar::Input column{input, nullptr};
+  const int64_t constant = 2;
+  uint32_t selected[3]{};
 
-  projection = std::move(filter);
+  *projection = std::move(*filter);
 
-  // The no-exception contract turns kernel-kind misuse into a CHECK abort.
-  const LambScalar::Input column{input.data(), nullptr};
-  const int64_t literals[] = {2, 1};
-  std::vector<uint8_t> missing(input.size());
-  EXPECT_DEATH(static_cast<void>(projection->RunStage(
-                   &column, literals, nullptr, input.size(), output.data(),
-                   missing.data())),
-               "not a scalar stage kernel");
+  ASSERT_EQ(projection->RunSelection(&column, &constant, nullptr, 3, selected),
+            1U);
+  EXPECT_EQ(selected[0], 1U);
+  EXPECT_DEATH(static_cast<void>(filter->RunSelection(&column, &constant,
+                                                      nullptr, 3, selected)),
+               "not a selection kernel");
 }
 
 TEST(JitTest,
-     CompileFilter_WhenCalledRepeatedly_ReusesCompiledKernelsProcessWide) {
-  // JIT is optional; skip the kernel tests when LLVM is unavailable.
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals).has_value()) {
-    GTEST_SKIP() << "JIT disabled";
-  }
-  auto first = JitInt64Kernels::CompileFilter(BinaryOperation::kEquals);
-  if (!first.has_value()) {
-    GTEST_FAIL() << "failed";
-    return;
-  }
+     CompileSelection_WhenCalledRepeatedly_ReusesCompiledKernelsProcessWide) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const auto stage = PredicateStage(BinaryOperation::kEquals);
+  auto first = JitInt64Kernels::CompileSelection(stage);
+  ASSERT_TRUE(first);
   const double first_ms = first->CompileMilliseconds();
 
-  auto second = JitInt64Kernels::CompileFilter(BinaryOperation::kEquals);
-  if (!second.has_value()) {
-    GTEST_FAIL() << "failed";
-    return;
-  }
+  auto second = JitInt64Kernels::CompileSelection(stage);
 
+  ASSERT_TRUE(second);
   EXPECT_DOUBLE_EQ(second->CompileMilliseconds(), first_ms);
   EXPECT_GT(first_ms, 0.0);
 }
 
-TEST(JitTest, CompileFilter_WithNonComparisonOperator_ReturnsNullopt) {
-  EXPECT_FALSE(JitInt64Kernels::CompileFilter(BinaryOperation::kAdd));
-  EXPECT_FALSE(JitInt64Kernels::CompileFilter(BinaryOperation::kAnd));
+TEST(JitTest, CompileSelection_RejectsNonPredicateAndInvalidLogicalOperands) {
+  const auto arithmetic = PredicateStage(BinaryOperation::kAdd);
+  const auto invalid = PredicateStage(BinaryOperation::kAnd);
+
+  EXPECT_TRUE(arithmetic.Valid());
+  EXPECT_FALSE(arithmetic.IsPredicate());
+  EXPECT_FALSE(invalid.Valid());
+  EXPECT_FALSE(JitInt64Kernels::CompileSelection(arithmetic));
+  EXPECT_FALSE(JitInt64Kernels::CompileSelection(invalid));
 }
 
-TEST(JitTest, JitKernel_WhenInvokingWrongAccessor_ThrowsLogicError) {
-  // JIT is optional; skip the kernel tests when LLVM is unavailable.
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals).has_value()) {
-    GTEST_SKIP() << "JIT disabled";
-  }
-  auto filter = JitInt64Kernels::CompileFilter(BinaryOperation::kLessThan);
+TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto filter = JitInt64Kernels::CompileSelection(
+      PredicateStage(BinaryOperation::kLessThan));
   auto projection = JitInt64Kernels::CompileStage(AffineStage());
-  if (!filter.has_value() || !projection.has_value()) {
-    GTEST_FAIL() << "failed";
-    return;
-  }
-  std::vector<int64_t> input{1, 2, 3};
-  std::vector<uint8_t> selected(input.size());
-  std::vector<int64_t> output(input.size());
-
-  EXPECT_DEATH(
-      projection->Filter(input.data(), selected.data(), input.size(), 0),
-      "not a filter kernel");
-  const LambScalar::Input column{input.data(), nullptr};
+  ASSERT_TRUE(filter && projection);
+  const int64_t input[] = {1, 2, 3};
+  const LambScalar::Input column{input, nullptr};
   const int64_t literals[] = {1, 1};
-  std::vector<uint8_t> missing(input.size());
-  EXPECT_DEATH(static_cast<void>(filter->RunStage(&column, literals, nullptr,
-                                                  input.size(), output.data(),
-                                                  missing.data())),
-               "not a scalar stage kernel");
+  uint32_t selected[3]{};
+  int64_t output[3]{};
+  uint8_t missing[3]{};
+
+  EXPECT_DEATH(static_cast<void>(projection->RunSelection(
+                   &column, literals, nullptr, 3, selected)),
+               "not a selection kernel");
+  EXPECT_EQ(filter->RunStage(&column, literals, nullptr, 3, output, missing,
+                             &column, literals, selected),
+            UINT64_MAX);
 }
 
 //   lean/TinylambOpt/ResearchProofs/JitFrontiers/VectorMemory/
@@ -2706,7 +2712,7 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
 }
 
 TEST(JitTest, FilterUsesTypedTruthAndCachePreservesOutputType) {
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals)) {
+  if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
   for (const auto type :
@@ -2852,7 +2858,7 @@ TEST(JitTest, ScalarMergesNullabilityAndMasksInactiveOverflow) {
   program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
   program.AddInstruction({.opcode = kAbs});
   auto jit = JitBranchlessProgram::Compile(program, schema);
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals)) {
+  if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
   ASSERT_TRUE(jit);
@@ -3472,9 +3478,12 @@ TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
   const ScopedEnvVar fc_zero("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
   EXPECT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
   const ScopedEnvVar opt_zero("TINYLAMB_JIT_DISABLE_OPT", "0");
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals).has_value()) {
+  if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
+
+  ASSERT_TRUE(JitInt64Kernels::CompileSelection(
+      PredicateStage(BinaryOperation::kEquals)));
 
   const ScopedEnvVar fc_one("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
   EXPECT_FALSE(JitBranchlessProgram::IsFastComposeEnabled());
