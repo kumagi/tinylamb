@@ -324,9 +324,18 @@ class HighProgram {
     }
 
     // One completion covers all updates, including a key-only reduction.
+    [[nodiscard]] std::optional<size_t> CompletionIndex() const {
+      if (op == HighOp::kReduce && bindings)
+        return bindings->updates.size() + 1;
+      if (op == HighOp::kOrder || op == HighOp::kTopN ||
+          op == HighOp::kDistinct || op == HighOp::kWindow)
+        return 1;
+      return {};
+    }
+
     [[nodiscard]] std::optional<LambValue> Completion(size_t producer) const {
-      if (op != HighOp::kReduce || !bindings) return {};
-      return LambValue{producer, bindings->updates.size() + 1};
+      if (auto index = CompletionIndex()) return LambValue{producer, *index};
+      return {};
     }
 
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
@@ -341,9 +350,9 @@ class HighProgram {
       }
       if (index == 1 && op == HighOp::kFilter && FilterStage())
         return LambType::kSel;
-      if (op == HighOp::kReduce && bindings) {
-        if (index <= bindings->updates.size()) return LambType::kState;
-        if (index == bindings->updates.size() + 1) return LambType::kDone;
+      if (auto done = CompletionIndex()) {
+        if (index == *done) return LambType::kDone;
+        if (index < *done) return LambType::kState;
       }
       return std::nullopt;
     }

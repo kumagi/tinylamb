@@ -3,6 +3,7 @@
 #define TINYLAMB_EXECUTOR_HIGH_LOWERING_HPP
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -35,7 +36,8 @@ class HighLowering {
                               std::shared_ptr<PipelineSink> sink,
                               const std::string& stage_name,
                               const Schema& out_schema,
-                              bool preserve_scan_origin = false);
+                              bool preserve_scan_origin = false,
+                              std::optional<LambValue> completion = {});
 
   static void SetSemiReductionMaxDomainKeysForTest(size_t keys);
   [[nodiscard]] static size_t SemiReductionMaxDomainKeysForTest();

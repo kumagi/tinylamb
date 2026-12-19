@@ -1596,6 +1596,52 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   EXPECT_FALSE(HighProgram(std::move(code)).Valid());
 }
 
+TEST(HighProgramTest, BlockingStagesRejectAnotherWritersCompletion) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_writers_" + RandomString()));
+  auto tx = db->BeginReadOnlyContext();
+  Plan distinct = std::make_shared<DistinctPlan>(Input("t"));
+  Plan plan = std::make_shared<TopNPlan>(
+      distinct,
+      std::vector<TopNKey>{{.expression = ColumnValueExp("t.x"),
+                            .ascending = false,
+                            .nulls_first = false}},
+      2, 0);
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  for (const auto& n : high.Instructions()) {
+    if (n.op != HighOp::kDistinct && n.op != HighOp::kTopN) continue;
+    EXPECT_EQ(n.ResultType(1), LambType::kDone);
+    EXPECT_FALSE(n.ResultType(2));
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx, {}));
+  ASSERT_SUCCESS(graph.Verify());
+  ASSERT_GE(graph.stages.size(), 3U);
+  auto& first = graph.stages[0];
+  auto& second = graph.stages[1];
+  ASSERT_TRUE(first.completion);
+  ASSERT_TRUE(second.completion);
+  ASSERT_NE(first.completion, second.completion);
+  ASSERT_TRUE(second.output_binding);
+  std::swap(first.completion, second.completion);
+  EXPECT_FALSE(graph.Verify().ok());
+  EXPECT_FALSE(
+      second.output_binding->Bind(second.source, second.completion).ok());
+  EXPECT_FALSE(second.output_binding->Bound());
+  std::swap(first.completion, second.completion);
+
+  PipelineExecutor exec(&tx, std::move(graph));
+  DataChunk batch;
+  ASSERT_TRUE(exec.NextBatch(&batch));
+  ASSERT_EQ(batch.Size(), 2U);
+  EXPECT_EQ(batch.RowAt(0)[2], Value(9));
+  EXPECT_EQ(batch.RowAt(1)[2], Value(7));
+  EXPECT_FALSE(exec.NextBatch(&batch));
+  ASSERT_SUCCESS(exec.GetStatus());
+}
+
 TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("high_done_" + RandomString()));

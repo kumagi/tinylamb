@@ -1074,7 +1074,8 @@ Status LowerCtx::BindInputColumns(const HighInput& input, LoweredStream& stream,
 Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
                                    SinkPtr sink, const string& stage_name,
                                    const Schema& out_schema,
-                                   bool preserve_scan_origin) {
+                                   bool preserve_scan_origin,
+                                   std::optional<LambValue> completion) {
   auto binding =
       MakeState<DeferredPipelineSource>(graph, stage_name + "Output");
   if (graph->state_plan)
@@ -1086,8 +1087,11 @@ Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
       if (binding->OnDemand()) local->DeferUntilOpen();
     });
   binding->SetUpstreamStageId(graph->stages.size());
-  PushStage(graph, stage_name, std::move(stream->source),
-            std::move(stream->operators), std::move(sink), binding);
+  binding->RequireCompletion(completion);
+  const auto writer =
+      PushStage(graph, stage_name, std::move(stream->source),
+                std::move(stream->operators), std::move(sink), binding);
+  graph->stages[writer].completion = completion;
   stream->source = std::move(binding);
   stream->operators.clear();
   stream->schema = out_schema;
@@ -1900,7 +1904,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     auto sink = MakeState<OocSortSink>(graph, std::move(keys), out->schema,
                                        nullopt, ins.offset, ins.label);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), ins.label,
-                                       out->schema);
+                                       out->schema, false, ins.Completion(id));
   }
   if (kind == HighOp::kTopN) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
@@ -1911,7 +1915,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         MakeState<OocSortSink>(graph, std::move(keys), out->schema, ins.limit,
                                ins.offset, label, ins.with_ties);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
-                                       out->schema);
+                                       out->schema, false, ins.Completion(id));
   }
   if (kind == HighOp::kDistinct) {
     RETURN_IF_FAIL(lower.Input(out));
@@ -1919,16 +1923,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     auto sink = MakeState<OocDistinctSink>(graph, out->schema, ins.key_slots,
                                            label, ins.readers, ins.ordered);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
-                                       ins.schema);
+                                       ins.schema, false, ins.Completion(id));
   }
   if (kind == HighOp::kReduce) {
     if (!ins.bindings || ins.bindings->states.size() != ins.transitions.size())
       return Err(SC::kInvalidArgument, "unbound reduction");
-    auto bind_completion = [&] {
-      auto& stage = graph->stages.back();
-      stage.completion = ins.Completion(id);
-      stage.output_binding->RequireCompletion(stage.completion);
-    };
     vector<Expression> agg_owners;
     agg_owners.reserve(ins.transitions.size());
     for (const auto& transition : ins.transitions) {
@@ -1975,8 +1974,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
                       std::move(agg_owners), raw_schema, true);
       RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
-                                                 ins.label, raw_schema));
-      bind_completion();
+                                                 ins.label, raw_schema, false,
+                                                 ins.Completion(id)));
       RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       if (rewritten_having) {
         out->operators.push_back(MakeState<FilterOp>(
@@ -2031,8 +2030,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                             std::move(agg_owners), agg_schema);
     const auto label = sink->Describe();
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
-                                               label, agg_schema));
-    bind_completion();
+                                               label, agg_schema, false,
+                                               ins.Completion(id)));
     RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
     out->schema = agg_schema;
     out->scan_origin = std::move(group_key_origin);
@@ -2397,7 +2396,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                      });
     }
     return HighLowering::BreakWithSink(graph, out, std::move(sink), "Window",
-                                       window_schema);
+                                       window_schema, false,
+                                       ins.Completion(id));
   }
   if (kind == HighOp::kIncrementalSort) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
