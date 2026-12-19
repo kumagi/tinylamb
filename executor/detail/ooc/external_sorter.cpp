@@ -711,7 +711,8 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
               const std::string_view s = rows[i][col].value.varchar_value;
               const size_t cn = std::min(s.size(), kStrPrefix);
               if (asc) {
-                std::memcpy(dst, s.data(), cn);
+                // A copied empty VARCHAR can have a null data pointer.
+                if (cn != 0) std::memcpy(dst, s.data(), cn);
               } else {
                 for (size_t b = 0; b < cn; ++b) {
                   dst[b] = static_cast<uint8_t>(~static_cast<uint8_t>(s[b]));

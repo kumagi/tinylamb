@@ -847,6 +847,38 @@ TEST(OocPrimitivesSorterTest, FinishRetriesAfterAnIntermediateGroupWasMerged) {
   EXPECT_TRUE(retried_partial_pass);
 }
 
+TEST(OocPrimitivesSorterTest, RadixPrefixAcceptsCopiedEmptyStrings) {
+  TempDirGuard dir("ooc_empty_prefix");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  const Value empty("");
+  for (bool ascending : {true, false}) {
+    ExternalSorter sorter(ExternalSorter::Options{
+        .spill_store = &store,
+        .memory_budget_bytes = 1U << 20,
+        .keys = {OocSortKey{
+            .column_index = 0, .ascending = ascending, .nulls_first = false}},
+        .limit = std::nullopt});
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(sorter.AddRow(Row({Value("abc")})));
+      ASSERT_SUCCESS(sorter.AddRow(Row({empty})));
+      ASSERT_SUCCESS(sorter.AddRow(Row({Value()})));
+    }
+
+    ASSERT_SUCCESS(sorter.Finish());
+
+    Row row;
+    for (int i = 0; i < 300; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, sorter.NextRow(&row));
+      ASSERT_TRUE(more);
+      EXPECT_EQ(row[0], i >= 200
+                            ? Value()
+                            : ((i < 100) == ascending ? empty : Value("abc")));
+    }
+    ASSIGN_OR_ASSERT_FAIL(bool, extra, sorter.NextRow(&row));
+    EXPECT_FALSE(extra);
+  }
+}
+
 TEST(OocPrimitivesSorterTest, WideRowsRoundTripUnderSmallBudget) {
   TempDirGuard dir("ooc_sorter_wide");
   SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
