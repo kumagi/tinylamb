@@ -1249,8 +1249,11 @@ struct OocAppendableChunkStore {
 
   [[nodiscard]] StatusOr<bool> NextChunk(
       DataChunk* out, uint64_t* start_out = nullptr,
-      std::optional<BandFilter> filter = std::nullopt,
-      bool* stopped = nullptr) {
+      std::optional<BandFilter> filter = std::nullopt, bool* stopped = nullptr,
+      const DataChunk** view = nullptr) {
+    // A resident view lives only until the next store mutation. Disk reads
+    // always target the caller's owned chunk.
+    if (view) *view = out;
     return RunAllocSafe(
         [&]() -> StatusOr<bool> {
           if (stopped != nullptr) {
@@ -1323,11 +1326,15 @@ struct OocAppendableChunkStore {
               ++read_mem_idx_;
               continue;
             }
-            *out = mem_chunks_[read_mem_idx_++];
+            const auto& chunk = mem_chunks_[read_mem_idx_++];
+            if (view)
+              *view = &chunk;
+            else
+              *out = chunk;
             if (start_out != nullptr) {
               *start_out = m.start_row;
             }
-            read_gidx_ = m.start_row + out->Size();
+            read_gidx_ = m.start_row + chunk.Size();
             return true;
           }
           out->Reset();
@@ -1443,13 +1450,13 @@ StatusOr<CacheStep> RefillCacheChunk(
     OocAppendableChunkStore& cache, bool out_nonempty, DataChunk* chunk,
     size_t* idx, uint64_t* start_out, bool* needs_reseek,
     std::optional<OocAppendableChunkStore::BandFilter> filter = std::nullopt,
-    bool* stopped = nullptr) {
+    bool* stopped = nullptr, const DataChunk** view = nullptr) {
   if (out_nonempty && cache.Spilled()) {
     return CacheStep::kYield;
   }
   chunk->Reset();
   *idx = 0;
-  StatusOr<bool> got = cache.NextChunk(chunk, start_out, filter, stopped);
+  StatusOr<bool> got = cache.NextChunk(chunk, start_out, filter, stopped, view);
   if (!got.HasValue()) {
     *needs_reseek = true;
     return got.GetStatus();
@@ -2968,15 +2975,17 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       }
       bool sc = false;
       bool exhausted = false;
+      const DataChunk* view = &cur_right_chunk_;
       size_t evals = 1;
       while (out->Size() < max_rows) {
         RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
-        if (cur_right_idx_ >= cur_right_chunk_.Size()) {
+        if (cur_right_idx_ >= view->Size()) {
           ASSIGN_OR_RETURN(
               CacheStep, cs,
               RefillCacheChunk(*right_cache_, !out->Empty(), &cur_right_chunk_,
                                &cur_right_idx_, nullptr,
-                               &right_cursor_needs_reseek_));
+                               &right_cursor_needs_reseek_, std::nullopt,
+                               nullptr, &view));
           if (cs == CacheStep::kYield) {
             return true;
           }
@@ -2986,13 +2995,18 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
           }
         }
         ++cur_right_gidx_;
-        ASSIGN_OR_RETURN(
-            bool, hit_sc,
-            eval_and_emit(cur_right_chunk_.RowAt(cur_right_idx_++)));
+        ASSIGN_OR_RETURN(bool, hit_sc,
+                         eval_and_emit(view->RowAt(cur_right_idx_++)));
         if (hit_sc) {
           sc = true;
           break;
         }
+      }
+      // Only a cursor crosses a yield. A partial resident batch is sought
+      // by logical row on resume, even if the store has spilled meanwhile.
+      if (!sc && !exhausted && view != &cur_right_chunk_) {
+        right_cursor_needs_reseek_ = cur_right_idx_ < view->Size();
+        cur_right_idx_ = 0;
       }
       if (sc || (exhausted && right_stream_eof_)) {
         finish_left(!sc);

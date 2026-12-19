@@ -7012,6 +7012,39 @@ TEST(PipelineP3bTest,
   for (const bool always_spill : {false, true}) {
     const TestKnobsGuard knobs(32ULL << 10, always_spill);
 
+    // Cross a resident chunk boundary with a partially filled output, then
+    // resume in the middle of that chunk on the next request.
+    {
+      const std::vector<Row> left{Row({Value(1)}), Row({Value(2)}),
+                                  Row({Value(3)})};
+      auto right = std::make_shared<CountingRowSource>(right_rows, 11);
+      OocLazyCrossJoinSource join(
+          make_ctx(JoinKind::kInner),
+          {.source = std::make_shared<RowVectorSource>(left),
+           .operators = {},
+           .schema = side},
+          {.source = right, .operators = {}, .schema = side});
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      ASSERT_SUCCESS(join.Open(&pctx));
+      size_t ordinal = 0;
+      DataChunk batch;
+      while (true) {
+        auto got = join.NextBatch(&pctx, &batch, 7);
+        ASSERT_TRUE(got.HasValue());
+        if (!got.Value()) break;
+        ASSERT_FALSE(batch.Empty());
+        ASSERT_LE(batch.Size(), 7U);
+        for (size_t i = 0; i < batch.Size(); ++i, ++ordinal) {
+          ASSERT_LT(ordinal, left.size() * right_rows.size());
+          EXPECT_EQ(batch.RowAt(i),
+                    left[ordinal / right_rows.size()] +
+                        right_rows[ordinal % right_rows.size()]);
+        }
+      }
+      EXPECT_EQ(ordinal, left.size() * right_rows.size());
+      EXPECT_EQ(right->PulledRows(), right_rows.size());
+    }
+
     // 1. Empty left pulls 0 right rows.
     {
       auto counting_right = std::make_shared<CountingRowSource>(right_rows, 2);
