@@ -5105,6 +5105,139 @@ TEST(TlcsFileTest, StructColumnTableCompactionReturnsNotImplemented) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, LazyMapPinsGenerationAfterAtomicReplacement) {
+  const std::string prefix = "tlcs_replace_" + RandomString();
+  auto db = Database::Create(prefix).MoveValue();
+  const Schema schema("events", {Column("id", ValueType::kInt64)});
+  auto setup = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(setup, schema));
+  ASSERT_SUCCESS(setup.PreCommit());
+  const std::string path = prefix + ".snapshot";
+  ScopeExit cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
+  auto publish = [&](int64_t value) {
+    auto ctx = db->BeginContext();
+    size_t i = 0;
+    auto next = [&](Row& row) -> StatusOr<bool> {
+      if (i == 64) return false;
+      row = Row({Value(i == 17 ? value : static_cast<int64_t>(i))});
+      ++i;
+      return true;
+    };
+    ASSIGN_OR_ASSERT_FAIL(
+        PendingTlcsCommit, pending,
+        WriteTlcsTempFile(ctx.txn_, table, nullptr, path + ".tmp", next));
+    ASSERT_EQ(pending.block_count, 1U);
+    ASSERT_SUCCESS(
+        FinalizeTlcsFile(pending, {table.FirstPageId()}, value, path));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  };
+  ASSERT_NO_FATAL_FAILURE(publish(12));
+  ScopedEnvVar cap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, old,
+                        TlcsFile::Open(path, schema));
+  ASSERT_FALSE(old->HasResidentMmapForTest());
+
+  ASSERT_NO_FATAL_FAILURE(publish(21));
+  cap.Set("1048576");
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, current,
+                        TlcsFile::Open(path, schema));
+  std::ignore =
+      old->BuildLazyColumnCacheEntries(schema, old->LayoutGeneration(), {0});
+
+  ASSERT_TRUE(old->HasResidentMmapForTest());
+  ASSERT_TRUE(current->HasResidentMmapForTest());
+  Row before, after;
+  ASSERT_SUCCESS(old->ReadRowByBlockIndex(0, 17, schema, &before));
+  ASSERT_SUCCESS(current->ReadRowByBlockIndex(0, 17, schema, &after));
+  EXPECT_EQ(before, Row({Value(12)}));
+  EXPECT_EQ(after, Row({Value(21)}));
+  db->DeleteAll();
+}
+
+TEST(TlcsFileTest, FileLocalMappingAndUnrelatedUpdatePreserveCleanScan) {
+  ScopedEnvVar cap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  auto db = Database::Create("tlcs_unrelated_" + RandomString()).MoveValue();
+  const Schema events("events", {Column("id", ValueType::kInt64)});
+  const Schema flags("flags", {Column("id", ValueType::kInt64)});
+  {
+    auto setup = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, big, db->CreateTable(setup, events));
+    ASSIGN_OR_ASSERT_FAIL(Table, small, db->CreateTable(setup, flags));
+    for (int64_t i = 0; i < 1024; ++i) {
+      ASSERT_SUCCESS(big.Insert(setup.txn_, Row({Value(i ^ 37)})).GetStatus());
+    }
+    ASSERT_SUCCESS(small.Insert(setup.txn_, Row({Value(7)})).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  for (const char* name : {"events", "flags"}) {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, name));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, big, db->GetTable(reader, "events"));
+  ASSIGN_OR_ASSERT_FAIL(Table, small, db->GetTable(reader, "flags"));
+  const auto paged = big.GetBackingTlcsStore();
+  const auto mapped = small.GetBackingTlcsStore();
+  ASSERT_TRUE(paged);
+  ASSERT_TRUE(mapped);
+  ASSERT_LT(mapped->FileSize(), paged->FileSize());
+  ASSERT_FALSE(mapped->HasResidentMmapForTest());
+  ASSERT_FALSE(paged->HasResidentMmapForTest());
+
+  cap.Set(std::to_string(mapped->FileSize()).c_str());
+  std::ignore =
+      mapped->BuildLazyColumnCacheEntries(flags, small.LayoutGeneration(), {0});
+  std::ignore =
+      paged->BuildLazyColumnCacheEntries(events, big.LayoutGeneration(), {0});
+
+  EXPECT_TRUE(mapped->HasResidentMmapForTest());
+  EXPECT_FALSE(paged->HasResidentMmapForTest());
+  const auto original = ScanAllRows(reader.txn_, big);
+  ASSERT_EQ(original.size(), 1024U);
+  const auto morsels = big.BuildScanMorsels(reader.txn_, 1);
+  ASSERT_FALSE(morsels.empty());
+  const RowPosition pos(small.FirstPageId(), 0);
+  auto writer = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, target, db->GetTable(writer, "flags"));
+
+  ASSERT_SUCCESS(target.Update(writer.txn_, pos, Row({Value(8)})).GetStatus());
+
+  ASSERT_TRUE(reader.txn_.HasAnyPageVersionChains());
+  ASSERT_TRUE(reader.txn_.HasPageVersionChains(pos.page_id));
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        PageRef, page,
+        reader.txn_.GetPageManager()->GetPage(pos.page_id, true));
+    EXPECT_FALSE(page->body.row_page.IsColumnarStub());
+  }
+  EXPECT_EQ(big.BuildScanMorsels(reader.txn_, 1), morsels);
+  EXPECT_EQ(ScanAllRows(reader.txn_, big), original);
+  for (const auto& pages : morsels) {
+    ASSERT_EQ(pages.size(), 1U);
+    EXPECT_FALSE(reader.txn_.HasPageVersionChains(pages.front()));
+    ASSIGN_OR_ASSERT_FAIL(
+        PageRef, page,
+        reader.txn_.GetPageManager()->GetPage(pages.front(), true));
+    EXPECT_TRUE(page->body.row_page.IsColumnarStub());
+  }
+  EXPECT_EQ(ScanAllRows(reader.txn_, small), std::vector<Row>{Row({Value(7)})});
+  EXPECT_EQ(ScanAllRows(writer.txn_, target),
+            std::vector<Row>{Row({Value(8)})});
+
+  ASSERT_SUCCESS(writer.PreCommit());
+  auto fresh = db->BeginReadOnlyContext();
+  EXPECT_EQ(ScanAllRows(reader.txn_, small), std::vector<Row>{Row({Value(7)})});
+  EXPECT_EQ(ScanAllRows(fresh.txn_, small), std::vector<Row>{Row({Value(8)})});
+  EXPECT_EQ(ScanAllRows(fresh.txn_, big), original);
+  ASSERT_SUCCESS(fresh.PreCommit());
+  ASSERT_SUCCESS(reader.PreCommit());
+  db->DeleteAll();
+}
+
 TEST(TlcsFileTest, MapOnlyCapAllowsTier2MmapAbove64MiB) {
   constexpr uint64_t kGiB = uint64_t{1} << 30;
   const uint64_t cap_default =

@@ -137,6 +137,12 @@ rejects older versions, including v2, per ADR 0011:
   (`version >= 3`), but `Open` currently accepts only v3, so every readable
   file carries it.
 
+A TLCS reader pins one file generation when it opens the file. Metadata
+reads, positional reads, and both initial and lazy memory mappings use the
+same open file descriptor. After an atomic replacement at the same path,
+only a new reader can see the new file. Eviction and remapping preserve
+the original reader's generation.
+
 During a pipeline scan, a lazily decoded block retained in the shared cache
 is charged to the columnar pool. A transient block uses the scan's limited
 query grant when available. If the grant cannot cover it or there is no

@@ -601,6 +601,11 @@ int MemoryMap::Open(const std::filesystem::path& path) {
     (void)CloseFile(fd);
     errno = saved;
   });
+  return OpenFd(fd);
+}
+
+int MemoryMap::OpenFd(int fd) {
+  Close();
   int64_t file_size = 0;
   if (FileSize(fd, &file_size) != 0) {
     errno = errno == 0 ? EIO : errno;

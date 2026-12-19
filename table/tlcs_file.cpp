@@ -2428,7 +2428,7 @@ struct TlcsFile::Helper {
       return nullptr;
     }
     auto mp = std::make_shared<platform::MemoryMap>();
-    if (mp->Open(f->path_) != 0 || !mp->IsValid()) {
+    if (mp->OpenFd(f->fd_) != 0 || !mp->IsValid()) {
       return nullptr;
     }
     AdviseHugePages(const_cast<uint8_t*>(mp->Data()), mp->Size());
@@ -2651,7 +2651,6 @@ struct TlcsFile::Helper {
   }
 
   static void InitReclaimAndMmap(const std::shared_ptr<TlcsFile>& f,
-                                 const std::string& path,
                                  const Schema* expected_schema) {
     const size_t meta_est = sizeof(TlcsFile) +
                             (f->dir_groups_.size() * sizeof(DirGroupMeta)) +
@@ -2694,7 +2693,7 @@ struct TlcsFile::Helper {
     if (expected_schema != nullptr && !always_spill && mmap_cap > 0 &&
         f->file_size_ > 0 && f->file_size_ <= map_cap) {
       auto mp = std::make_shared<platform::MemoryMap>();
-      if (mp->Open(path) == 0 && mp->IsValid()) {
+      if (mp->OpenFd(f->fd_) == 0 && mp->IsValid()) {
         AdviseHugePages(const_cast<uint8_t*>(mp->Data()), mp->Size());
         std::shared_ptr<LSTableStore> res_store;
         if (f->file_size_ <= res_cap) {
@@ -5170,7 +5169,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
   RETURN_IF_FAIL(Require(pos == dir.size(), "tlcs directory trailing bytes"));
   RETURN_IF_FAIL(
       Helper::InitEagerDir(f.get(), Budget::Global().AlwaysSpillEnabled()));
-  Helper::InitReclaimAndMmap(f, path, expected_schema);
+  Helper::InitReclaimAndMmap(f, expected_schema);
   return f;
 }
 

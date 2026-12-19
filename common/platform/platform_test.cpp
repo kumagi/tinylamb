@@ -458,9 +458,14 @@ TEST(PlatformFileIoTest, DataSyncAndPreallocate) {
   const int readonly_fd = OpenFile(path, {});
   cleanup.fds[1] = readonly_fd;
   ASSERT_GE(readonly_fd, 0);
+  MemoryMap borrowed;
+  ASSERT_EQ(borrowed.OpenFd(readonly_fd), 0);
   EXPECT_EQ(DataSync(readonly_fd), 0);
   EXPECT_EQ(CloseFile(readonly_fd), 0);
   cleanup.fds[1] = -1;
+  ASSERT_GE(borrowed.Size(), 3U);
+  EXPECT_EQ(borrowed.Data()[2], 'c');
+  borrowed.Close();
   // -1 is never a valid descriptor; reusing the just-closed integer would
   // make this check depend on fd allocation and flake if it got reopened.
   EXPECT_EQ(DataSync(-1), -1);  // invalid descriptor reports failure

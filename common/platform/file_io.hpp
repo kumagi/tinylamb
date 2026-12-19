@@ -78,6 +78,9 @@ class MemoryMap {
   ~MemoryMap();
 
   int Open(const std::filesystem::path& path);
+  // Map the open file even after its path was replaced. The caller owns fd
+  // and may close it after this call.
+  int OpenFd(int fd);
   void Close() noexcept;
 
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
