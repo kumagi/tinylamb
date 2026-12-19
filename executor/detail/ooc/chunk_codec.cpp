@@ -14,6 +14,7 @@
 #include "common/platform/process.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
@@ -732,7 +733,8 @@ Status DecodeForBitPackedInts(std::string_view* src, uint32_t row_count,
   return Status::kSuccess;
 }
 
-Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
+Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
+                                  const ChunkDecodeOptions& options) {
   uint32_t row_count = 0;
   uint32_t col_count = 0;
   uint8_t has_positions = 0;
@@ -749,6 +751,29 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
   }
   if (has_positions > 1) {
     return Corrupt("invalid RowPositions flag in DataChunk frame");
+  }
+
+  // Compressed sizes do not bound the number of materialized cells. Use
+  // division before multiplication so malformed dimensions cannot wrap.
+  const bool bounded = options.max_decoded_bytes || options.charge;
+  size_t remaining = options.max_decoded_bytes
+                         ? options.max_decoded_bytes
+                         : std::numeric_limits<size_t>::max();
+  auto consume = [&](size_t n) {
+    if (n > remaining || (options.charge && !options.charge->TryAdd(n)))
+      return false;
+    remaining -= n;
+    return true;
+  };
+  if (bounded) {
+    const size_t positions_bytes = row_count * sizeof(RowPosition);
+    const size_t column_bytes =
+        sizeof(ColumnVector) + sizeof(ZoneMap) + row_count * sizeof(Value);
+    if (positions_bytes > remaining ||
+        col_count > (remaining - positions_bytes) / column_bytes)
+      return Status::kMemoryLimitExceeded;
+    if (!consume(positions_bytes + col_count * column_bytes))
+      return Status::kMemoryLimitExceeded;
   }
 
   std::vector<RowPosition> positions;
@@ -798,7 +823,8 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
     }
 
     ColumnVector& col = chunk_out->ColumnAt(c);
-    ZoneMap* zm = chunk_out->MutableZoneMapAt(c);
+    ZoneMap* zm =
+        options.populate_zone_maps ? chunk_out->MutableZoneMapAt(c) : nullptr;
     const auto collation =
         static_cast<Collation>((flags >> kCollationShift) & kCollationMask);
     if (collation > Collation::kCaseInsensitive) {
@@ -818,14 +844,22 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
         return Corrupt("truncated fallback values in DataChunk frame");
       }
       for (uint32_t r = 0; r < row_count; ++r) {
-        ASSIGN_OR_RETURN(Value, v, DecodeSpillValue(src));
+        ASSIGN_OR_RETURN(
+            Value, v,
+            DecodeSpillValue(
+                src, Value::kMaxArrayNestingDepth,
+                {.max_memory_bytes = bounded ? remaining + sizeof(Value) : 0}));
+        if (bounded) {
+          const auto extra = EstimateValueMemoryBytes(v) - sizeof(Value);
+          if (!consume(extra)) return Status::kMemoryLimitExceeded;
+        }
         if (!is_hetero && !v.IsNull() &&
             (v.type != vt ||
              (vt == ValueType::kInt64 && v.IsUnsigned() != is_unsigned))) {
           return Corrupt("fallback value type mismatch in DataChunk frame");
         }
         col.Append(v);
-        zm->Add(v);
+        if (zm) zm->Add(v);
       }
       continue;
     }
@@ -959,13 +993,22 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
             RETURN_IF_FAIL(ReadLengthPrefixedSv(src, &sv_scratch[r]));
           }
         }
+        if (bounded) {
+          size_t expanded = 0;
+          for (const auto sv : sv_scratch) {
+            if (sv.size() > remaining - expanded)
+              return Status::kMemoryLimitExceeded;
+            expanded += sv.size();
+          }
+          if (!consume(expanded)) return Status::kMemoryLimitExceeded;
+        }
         if (vt == ValueType::kBytes) {
           for (uint32_t r = 0; r < row_count; ++r) {
             const Value v = (nulls_ptr != nullptr && nulls_ptr[r] != 0)
                                 ? Value()
                                 : Value::Bytes(sv_scratch[r]);
             col.Append(v);
-            zm->Add(v);
+            if (zm) zm->Add(v);
           }
         } else {
           col.AppendStringViewBatch(sv_scratch.data(), nulls_ptr, row_count,
@@ -1185,16 +1228,22 @@ Status EncodeDataChunk(const DataChunk& chunk, std::string* dst) {
   return encoded;
 }
 
-Status DecodeDataChunk(std::string_view* src, DataChunk* chunk_out) {
+Status DecodeDataChunk(std::string_view* src, DataChunk* chunk_out,
+                       ChunkDecodeOptions options) {
   if (src == nullptr || chunk_out == nullptr) {
     return InvalidArg("null argument in DecodeDataChunk");
   }
+  const auto initial = options.charge ? options.charge->Bytes() : 0;
   std::string_view remaining = *src;
   Status decoded = RunAllocSafe(
-      [&]() { return DecodeDataChunkPayloadImpl(&remaining, chunk_out); },
+      [&]() {
+        return DecodeDataChunkPayloadImpl(&remaining, chunk_out, options);
+      },
       "DecodeDataChunk out of memory", StatusCode::kTooBigData);
   if (!decoded.ok()) {
     *chunk_out = DataChunk{};
+    if (options.charge)
+      options.charge->Release(options.charge->Bytes() - initial);
     return decoded;
   }
   *src = remaining;

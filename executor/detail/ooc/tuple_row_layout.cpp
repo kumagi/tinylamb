@@ -29,7 +29,9 @@ inline uint64_t CanonicalDoubleBits(double d) noexcept {
 }
 
 inline uint64_t DoubleToSortableU64(double d) noexcept {
-  uint64_t bits = CanonicalDoubleBits(d);
+  // SQL ranks all NaNs together before -infinity in ascending order.
+  if (std::isnan(d)) return 0;
+  const uint64_t bits = CanonicalDoubleBits(d);
   // IEEE-754 order-preserving transform:
   // negative (sign bit 1) -> flip all bits; positive (sign bit 0) -> flip sign.
   const uint64_t mask =
@@ -502,6 +504,33 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
         break;
     }
   }
+}
+
+bool TupleRowLayout::IdenticalKeys(
+    const uint8_t* a, const uint8_t* b,
+    std::span<const size_t> columns) const noexcept {
+  for (auto col : columns) {
+    if (IsNullBit(a, col) || IsNullBit(b, col)) return false;
+    const auto off = OffsetAt(col);
+    switch (TypeAt(col)) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kDouble:
+        if (std::memcmp(a + off, b + off, sizeof(uint64_t))) return false;
+        break;
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
+        StringSlice lhs, rhs;
+        std::memcpy(&lhs, a + off, sizeof(lhs));
+        std::memcpy(&rhs, b + off, sizeof(rhs));
+        if (!lhs.Equals(rhs)) return false;
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
 }
 
 bool TupleRowKeysEqual(const TupleRowLayout& build_layout,

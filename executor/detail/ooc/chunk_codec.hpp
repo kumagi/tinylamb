@@ -21,11 +21,23 @@ namespace tinylamb {
 // and column data. Fallback values also carry their individual tags.
 [[nodiscard]] Status EncodeDataChunk(const DataChunk& chunk, std::string* dst);
 
+class QueryMemoryCharge;
+struct ChunkDecodeOptions {
+  size_t max_decoded_bytes{0};
+  // Callers that materialize rows immediately need no pruning statistics.
+  bool populate_zone_maps{true};
+  // Optional reservation retained by the caller for the chunk's lifetime.
+  QueryMemoryCharge* charge{nullptr};
+};
+
 // Decodes one DataChunk emitted by `EncodeDataChunk` from `src`. On success,
 // replaces `chunk_out` and advances `src`. A malformed payload leaves `src`
-// at the original position and clears `chunk_out`.
+// at the original position and clears `chunk_out`. A nonzero limit bounds
+// the estimated expanded payload, including compressed strings and nested
+// values, before materializing data from an untrusted frame.
 [[nodiscard]] Status DecodeDataChunk(std::string_view* src,
-                                     DataChunk* chunk_out);
+                                     DataChunk* chunk_out,
+                                     ChunkDecodeOptions options = {});
 
 // Writes one or more framed DataChunks into `SpillSegmentWriter`:
 //   [uint32_t frame_bytes][chunk_payload]

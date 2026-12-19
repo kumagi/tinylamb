@@ -1023,6 +1023,21 @@ TEST(DataChunkTest, CommitBatchAppendClampsToColumnStorage) {
 // reversed envelope (mn > mx) as-is, and MayMatch then pruned every
 // constant -- silently dropping live rows.  A reversed interval must fall
 // back to the unbounded (never-prune) envelope, like AddDoubleRange did.
+TEST(ZoneMapTest, StructValuesNeedNoCommonFieldOrdering) {
+  ZoneMap map;
+  const auto numeric = Value::Struct({{"field", Value(7)}});
+  const auto text = Value::Struct({{"field", Value("abc")}});
+
+  map.Add(numeric);
+  map.Add(text);
+
+  EXPECT_EQ(map.ValueCount(), 2U);
+  EXPECT_FALSE(map.Minimum());
+  EXPECT_FALSE(map.Maximum());
+  EXPECT_TRUE(map.MayMatch(BinaryOperation::kEquals, numeric));
+  EXPECT_TRUE(map.MayMatch(BinaryOperation::kEquals, text));
+}
+
 TEST(ZoneMapTest, ReversedRangesNeverPrune) {
   ZoneMap ints;
   ints.AddIntRange(/*mn=*/100, /*mx=*/5, /*count=*/8);

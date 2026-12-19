@@ -59,6 +59,11 @@ class TupleRowLayout {
   }
   [[nodiscard]] bool HasVarLen() const noexcept { return has_varlen_; }
 
+  // Sufficient proof that every probe compares identically to both keys.
+  // Distinct encodings of equal values may conservatively return false.
+  [[nodiscard]] bool IdenticalKeys(
+      const uint8_t* a, const uint8_t* b,
+      std::span<const size_t> columns) const noexcept;
   static bool IsNullBit(const uint8_t* row, size_t col) noexcept {
     return (row[col / 8] & (uint8_t{1} << (col % 8))) != 0;
   }

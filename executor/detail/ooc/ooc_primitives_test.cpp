@@ -25,6 +25,7 @@
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
 #include "transaction/transaction.hpp"
 
@@ -345,6 +346,38 @@ TEST(ChunkCodecTest, NullOnlySliceRetainsColumnCollation) {
   EXPECT_EQ(decoded.ColumnAt(0).Type(), ValueType::kVarChar);
   EXPECT_TRUE(decoded.ColumnAt(0).IsNull(0));
   EXPECT_EQ(decoded.ColumnAt(0).ColumnCollation(), Collation::kCaseInsensitive);
+}
+
+TEST(ChunkCodecTest, DecodeLimitIncludesExpandedDictionaryAndNestedValues) {
+  for (const auto& value :
+       {Value(std::string(4096, 's')),
+        Value::Array({Value(std::string(4096, 'n'))}, "STRING")}) {
+    DataChunk chunk;
+    for (int i = 0; i < 64; ++i) chunk.Append(Row({value}));
+    std::string encoded;
+    ASSERT_EQ(EncodeDataChunk(chunk, &encoded), Status::kSuccess);
+    std::string_view payload(encoded);
+    DataChunk output;
+
+    QueryMemoryCharge charge;
+    ASSERT_TRUE(charge.TryAdd(128));
+
+    EXPECT_EQ(DecodeDataChunk(&payload, &output,
+                              {.max_decoded_bytes = 32768, .charge = &charge}),
+              StatusCode::kMemoryLimitExceeded);
+
+    EXPECT_EQ(payload, std::string_view(encoded));
+    EXPECT_EQ(output.ColumnCount(), 0U);
+    EXPECT_EQ(charge.Bytes(), 128U);
+    ASSERT_EQ(DecodeDataChunk(&payload, &output,
+                              {.max_decoded_bytes = 1U << 20,
+                               .populate_zone_maps = false,
+                               .charge = &charge}),
+              Status::kSuccess);
+    EXPECT_GE(charge.Bytes(), 64U * 4096U);
+    EXPECT_EQ(output.Size(), 64U);
+    EXPECT_EQ(output.RowAt(63)[0], value);
+  }
 }
 
 TEST(ChunkCodecTest, DecodeFailureClearsPartialColumnsAndPreservesInput) {
@@ -2756,6 +2789,35 @@ TEST(SpillableStoreTest, NextChunkViewManagesGrantCharge) {
   verify_mode(/*force_spill=*/true);
 }
 
+TEST(TupleRowLayoutTest, FloatingRadixKeysKeepNullNanAndZeroPeers) {
+  Schema schema("t", {Column("d", ValueType::kDouble)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+  ooc::TupleDataCollection tuples(layout);
+  DataChunk input(schema);
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  const auto inf = std::numeric_limits<double>::infinity();
+  for (double x : {inf, nan, -0.0, -inf, -nan, 0.0})
+    input.Append(Row({Value(x)}));
+  input.Append(Row({Value()}));
+  ASSERT_TRUE(tuples.AppendChunk(input));
+  std::vector<const uint8_t*> ptrs;
+  tuples.BuildRowIndex(&ptrs);
+
+  for (bool asc : {false, true}) {
+    std::array<ooc::RadixSortKeySpec, 1> keys = {ooc::RadixSortKeySpec{
+        .col_idx = 0, .ascending = asc, .nulls_first = false}};
+    const size_t width = ooc::ComputeNormalizedKeyWidth(layout, keys);
+    std::vector<uint8_t> bytes(width * ptrs.size());
+    ooc::EncodeNormalizedSortKeys(layout, ptrs, keys, width, bytes.data());
+    std::vector<uint32_t> order;
+    ooc::RadixSortRowIndices(bytes.data(), ptrs.size(), width, &order);
+
+    EXPECT_EQ(order, asc ? (std::vector<uint32_t>{1, 4, 3, 2, 5, 0, 6})
+                         : (std::vector<uint32_t>{0, 2, 5, 3, 1, 4, 6}));
+  }
+}
+
 TEST(TupleRowLayoutTest, AppendAdoptGatherHashEqualAndRadixSort) {
   Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble),
@@ -2784,6 +2846,11 @@ TEST(TupleRowLayoutTest, AppendAdoptGatherHashEqualAndRadixSort) {
   const std::array<size_t, 2> kcols = {0, 2};
   std::vector<uint64_t> hashes(c1.Size());
   ooc::HashTupleKeys(c1, kcols, hashes.data());
+  EXPECT_TRUE(layout.IdenticalKeys(ptrs[1], ptrs[1], kcols));
+  EXPECT_FALSE(layout.IdenticalKeys(ptrs[1], ptrs[3], kcols));
+  EXPECT_FALSE(layout.IdenticalKeys(ptrs[0], ptrs[3], kcols));
+  EXPECT_TRUE(layout.IdenticalKeys(ptrs[0], ptrs[3], std::span(kcols).last(1)));
+  EXPECT_FALSE(layout.IdenticalKeys(ptrs[2], ptrs[2], kcols));
   EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, ptrs[0], c1, 0, kcols, kcols));
   EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, ptrs[1], c1, 1, kcols, kcols));
   EXPECT_FALSE(ooc::TupleRowKeysEqual(layout, ptrs[0], c1, 1, kcols, kcols));
