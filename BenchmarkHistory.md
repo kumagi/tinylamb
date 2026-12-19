@@ -35,6 +35,25 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Native TPC-H SF1 after aggregate completion checks
+
+Tested the binary from `6ca3b87f` at docs revision `d541b023` against
+DuckDB 1.5.5. Both native clients used CPUs 0–7, two warmups and seven
+measured runs with profiling. All 22 queries matched at both thread
+counts. The execution column sums the per-query medians of elapsed time
+minus preparation for each paired sample. The remaining comparisons use
+warm elapsed times including preparation.
+
+| Threads | tinylamb exec ms | tinylamb ms | DuckDB ms | Geo | Median | p90 | Wins | Drop-best geo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2083.71 | 2089.34 | 1631.71 | 1.704 | 2.177 | 2.478 | 3 | 1.861 |
+| 8 | 369.12 | 374.71 | 412.26 | 1.097 | 1.201 | 2.102 | 7 | 1.181 |
+
+At 8T Q21 alone took 32.58 vs 138.55 ms. The remaining queries summed
+to 342.12 vs 273.71 ms, with the largest deficit on Q18 (48.5 vs 27.5 ms).
+The tinylamb profiles reported zero spill, 81 and 72 direct selection
+JIT batches respectively, and no direct projection JIT batches.
+
 ## 2026-12-20 — Completion values for blocking reductions, TPC-H SF1
 
 Compared `f28598f5` with `6ca3b87f` using the same paired protocol as
