@@ -20,6 +20,7 @@
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
+#include "plan/distribution.hpp"
 #include "plan/plan.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -557,6 +558,7 @@ struct RuleContext {
       scan_projections;
   const ImplementationRuleSet* implementation_rules{nullptr};
   size_t operator_memory_budget_bytes{0};
+  const DistributedStage* distribution{nullptr};
 
   static const RuleContext& Empty();
 };
@@ -573,10 +575,18 @@ struct PhysicalProperties {
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};
   bool distinct{false};
+  Distribution distribution{Distribution::kAny};
+  size_t distribution_key{};
+  TransferMode transfer{TransferMode::kOff};
+  BagForm bag{BagForm::kRows};
 
   [[nodiscard]] std::string Key() const;
   bool operator==(const PhysicalProperties&) const = default;
 };
+
+[[nodiscard]] std::vector<std::vector<PhysicalProperties>>
+DistributedJoinRequirements(const Memo&, const LogicalExpression&,
+                            const PhysicalProperties&, const DistributedStage&);
 
 [[nodiscard]] bool SatisfiesOrderingCollation(
     const Plan& plan, const PhysicalProperties& required);

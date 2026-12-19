@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "cloud/flock/catalog_worker.hpp"
 #include "cloud/flock/flock_grpc_includes.hpp"
 #include "cloud/flock/flock_tls.hpp"
 #include "common/constants.hpp"
@@ -143,22 +144,13 @@ inline Status RunAllRanksParallel(uint32_t n, Fn&& fn) {
   return Status::kSuccess;
 }
 
-template <typename Result>
-inline auto MakeRowProducer(Result& res) {
-  return [&](Row& row) -> StatusOr<bool> {
-    if (res.Next(&row)) {
-      return true;
-    }
-    RETURN_IF_FAIL(res.GetStatus());
-    return false;
-  };
-}
-
 inline Status ValueToProto(const Value& c, proto::Value* out) {
   if (c.IsNull()) {
     out->set_is_null(true);
   } else if (c.type == ValueType::kInt64) {
     out->set_int_value(c.AsInt64());
+  } else if (c.type == ValueType::kDate) {
+    out->set_date_days(c.DateDays());
   } else if (c.type == ValueType::kDouble) {
     if (!std::isfinite(c.AsDouble())) {
       return Inv("nonfinite");
@@ -175,6 +167,7 @@ inline Status ValueToProto(const Value& c, proto::Value* out) {
 inline Value ProtoToValue(const proto::Value& c) {
   using V = proto::Value;
   const auto k = c.kind_case();
+  if (k == V::kDateDays) return Value::DateFromDays(c.date_days());
   return k == V::kIntValue      ? Value(c.int_value())
          : k == V::kDoubleValue ? Value(c.double_value())
          : k == V::kStringValue ? Value(std::string(c.string_value()))
@@ -295,10 +288,11 @@ class FlockDomainFilter {
 };
 
 inline StatusOr<std::vector<proto::TableMeta>> InspectDatabaseMeta(
-    Database& db) {
+    Database& db, const proto::LoadDatabaseRequest* load = nullptr) {
   std::vector<proto::TableMeta> out;
   auto ctx = db.BeginReadOnlyContext();
   ASSIGN_OR_RETURN(std::vector<std::string>, names, db.TryListTables(ctx));
+  const std::unordered_set<std::string> available(names.begin(), names.end());
   for (const auto& name : names) {
     if (name.starts_with("tlflock_")) {
       continue;
@@ -307,21 +301,58 @@ inline StatusOr<std::vector<proto::TableMeta>> InspectDatabaseMeta(
     auto stats = db.GetStatistics(ctx, name);
     proto::TableMeta meta;
     meta.set_name(name);
+    if (!stats.HasValue() &&
+        stats.GetStatus().GetCode() != StatusCode::kNotExists)
+      return stats.GetStatus();
     meta.set_rows(stats.HasValue() ? stats.Value().Rows() : 0);
+    // Attached databases have no proof of the hash fanout or rank order.
+    // Only use key placement constructed by this LoadDatabase request.
+    const bool created = load && !load->source_db_prefix().empty();
+    const bool identity = created && load->world_size() == 1;
+    if (!identity && available.contains(ShardName(name)) &&
+        (!created || std::ranges::find(load->shard_tables(), name) !=
+                         load->shard_tables().end())) {
+      ASSIGN_OR_RETURN(Table, shard, db.GetTable(ctx, ShardName(name)));
+      meta.set_sharded(true);
+      meta.set_shard_rows(shard.BackingColumnarRowCount());
+    }
+    meta.set_full_snapshot(created);
+    if (created) {
+      for (const auto& key : load->key_shards()) {
+        if (identity || key.table() != name ||
+            !available.contains(ShardName(name, key.key_column())))
+          continue;
+        meta.add_hash_keys(key.key_column());
+        if (!meta.sharded() && meta.hash_keys_size() == 1) {
+          ASSIGN_OR_RETURN(Table, shard,
+                           db.GetTable(ctx, ShardName(name, key.key_column())));
+          meta.set_shard_rows(shard.BackingColumnarRowCount());
+        }
+      }
+      meta.set_replicated(!meta.sharded() && meta.hash_keys().empty());
+    }
     const auto& sc = table.GetSchema();
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
       const auto& col = sc.GetColumn(i);
       const std::string& cn = col.Name().name;
       meta.add_columns(cn);
+      (*meta.mutable_value_types())[cn] = static_cast<uint32_t>(col.Type());
+      if (stats.HasValue() && stats.Value().Columns() > i) {
+        const auto& stat = stats.Value().Column(i);
+        if (stat.Distinct() > 0)
+          (*meta.mutable_distinct_counts())[cn] =
+              stat.Distinct() + (stat.NullCount() > 0);
+      }
       const char* tc = col.Type() == ValueType::kInt64    ? "I"
                        : col.Type() == ValueType::kDouble ? "D"
                                                           : "S";
       (*meta.mutable_column_types())[cn] = tc;
-      if (*tc == 'I') {
+      if (*tc == 'I' && !col.IsUnsigned()) {
         meta.add_integer_columns(cn);
       }
-      if (*tc == 'I' ||
-          (*tc == 'S' && col.GetCollation() == 0 && !col.IsInterval())) {
+      if ((*tc == 'I' && !col.IsUnsigned()) ||
+          (col.Type() == ValueType::kVarChar && col.GetCollation() == 0 &&
+           !col.IsInterval())) {
         meta.add_shuffle_key_columns(cn);
       }
     }
@@ -329,38 +360,6 @@ inline StatusOr<std::vector<proto::TableMeta>> InspectDatabaseMeta(
   }
   RETURN_IF_FAIL(ctx.PreCommit());
   return out;
-}
-
-inline StatusOr<Schema> BuildExchangeSchema(
-    Database& db,
-    const google::protobuf::RepeatedPtrField<proto::FieldSpec>& fields) {
-  auto ctx = db.BeginReadOnlyContext();
-  std::vector<Column> cols;
-  cols.reserve(static_cast<size_t>(fields.size()));
-  for (const auto& f : fields) {
-    Column c(f.label(),
-             f.table() == "-" && f.column() == "double"   ? ValueType::kDouble
-             : f.table() == "-" && f.column() == "string" ? ValueType::kVarChar
-                                                          : ValueType::kInt64);
-    if (f.table() != "-") {
-      ASSIGN_OR_RETURN(Table, src, db.GetTable(ctx, f.table()));
-      bool found = false;
-      for (size_t i = 0; i < src.GetSchema().ColumnCount(); ++i) {
-        if (src.GetSchema().GetColumn(i).Name().name == f.column()) {
-          c = src.GetSchema().GetColumn(i).WithConstraint({});
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        return Inv("bad col: " + f.column());
-      }
-    }
-    c.Name() = ColumnName("tlflock_exchange", f.label());
-    cols.push_back(std::move(c));
-  }
-  RETURN_IF_FAIL(ctx.PreCommit());
-  return Schema("tlflock_exchange", std::move(cols));
 }
 
 }  // namespace tinylamb::flock

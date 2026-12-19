@@ -19,7 +19,7 @@ namespace tinylamb::flock {
 struct PlannerOptions {
   bool group_shuffle{false}, count_threshold{false};
   uint32_t world_size{2};
-  std::string transfer_mode{"both"};
+  std::string transfer_mode{"auto"};
   uint64_t broadcast_budget_bytes{64ULL << 20};
 };
 
@@ -39,7 +39,7 @@ class FlockPlanner {
   static StatusOr<proto::QueryPlan> CompileTransferPlan(
       const std::string& sql, const TableMap& tables,
       const PlannerOptions& options = {});
-  static Status BuildShardedDatabase(
+  static StatusOr<std::unique_ptr<Database>> BuildShardedDatabase(
       const std::filesystem::path& source_prefix,
       const std::filesystem::path& target_prefix, uint32_t rank,
       uint32_t world_size, const std::vector<std::string>& shard_tables,

@@ -23,6 +23,7 @@ struct QueryResult {
   std::vector<Row> rows;
   uint64_t wall_us{0};
   std::vector<proto::ExecutionStats> worker_stats;
+  std::vector<proto::ExchangePlan> exchanges;
 };
 
 class FlockCoordinator {
@@ -59,7 +60,7 @@ class FlockCoordinator {
       const std::string&, const FlockPlanner::TableMap&, const PlannerOptions&);
   StatusOr<QueryResult> CompileAndExecute(const std::string& sql,
                                           const PlannerOptions& opt,
-                                          CompileFn fn, bool pass_mode = false);
+                                          CompileFn fn);
 
   std::vector<std::string> endpoints_;
   FlockTlsOptions tls_options_;

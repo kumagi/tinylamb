@@ -1,6 +1,7 @@
 // Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,9 +16,35 @@
 #include "cloud/flock/flock_tls.hpp"
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb::flock {
+
+// Amortize reservations across rows without exceeding the process budget.
+class ExchangeBufferCharge {
+ public:
+  bool TryAdd(size_t bytes) {
+    const auto spare = charge_.Bytes() - used_;
+    if (bytes > spare) {
+      const auto need = bytes - spare;
+      if (!charge_.TryAdd(std::max<size_t>(need, 16U << 10)) &&
+          !charge_.TryAdd(need))
+        return false;
+    }
+    used_ += bytes;
+    return true;
+  }
+  void ReleaseAll() {
+    used_ = 0;
+    charge_.ReleaseAll();
+  }
+  size_t Bytes() const { return used_; }
+
+ private:
+  QueryMemoryCharge charge_;
+  size_t used_{};
+};
 
 struct ExchangeCounters {
   uint64_t mapped_rows{0}, cross_rows{0}, local_rows{0}, received_rows{0};
@@ -36,8 +63,9 @@ struct ExchangeCounters {
 // ChannelKey{attempt, channel}.
 class FlockExchange {
  public:
-  using RowProducer = std::function<StatusOr<bool>(Row&)>;
   using RowConsumer = std::function<Status(Row&&)>;
+
+  using Pump = std::function<Status(const RowConsumer&)>;
 
   FlockExchange(uint32_t rank, uint32_t world_size,
                 FlockTlsOptions tls_options = {});
@@ -56,20 +84,20 @@ class FlockExchange {
                const std::string& error);
   Status OnIncomingPacket(proto::ExchangePacket packet);
 
-  StatusOr<ExchangeCounters> ExchangeBlocks(uint64_t attempt,
-                                            const std::string& channel,
-                                            bool gather_to_0,
-                                            std::optional<size_t> key_col,
-                                            const RowProducer& produce_row,
-                                            const RowConsumer& on_row);
+  StatusOr<ExchangeCounters> ExchangeBlocks(
+      uint64_t attempt, const std::string& channel, bool gather_to_0,
+      std::optional<size_t> key_col, const Pump& pump,
+      const RowConsumer& on_row, grpc::ServerContext* rpc);
   StatusOr<std::vector<Row>> ExchangeRows(uint64_t attempt,
                                           const std::string& channel,
                                           bool gather_to_0,
                                           const std::vector<Row>& local_rows,
-                                          ExchangeCounters* counters);
+                                          ExchangeCounters* counters,
+                                          grpc::ServerContext* rpc);
   StatusOr<FlockDomainFilter> BroadcastDomainFilter(
       uint64_t attempt, const std::string& channel,
-      const FlockDomainFilter& local_filter, ExchangeCounters* counters);
+      const FlockDomainFilter& local_filter, ExchangeCounters* counters,
+      grpc::ServerContext* rpc);
 
   struct ChannelBox;
 
@@ -92,12 +120,13 @@ class FlockExchange {
   void EraseBox(uint64_t attempt, const std::string& channel);
   Status RunWithReceiver(uint64_t attempt, const std::string& channel,
                          uint32_t expected_peers, const PacketFn& on_packet,
-                         const std::function<Status()>& send_fn);
+                         const std::function<Status()>& send_fn,
+                         grpc::ServerContext* rpc);
   Status RunControlExchange(
       uint64_t attempt, const std::string& channel, bool gather_to_0,
       uint64_t local_count, const PacketFn& on_packet,
       const std::function<Status(proto::ExchangePacket&, uint64_t*)>& make_pkt,
-      ExchangeCounters* counters);
+      ExchangeCounters* counters, grpc::ServerContext* rpc);
 
   uint32_t rank_, world_size_;
   FlockTlsOptions tls_options_;

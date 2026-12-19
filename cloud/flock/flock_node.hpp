@@ -33,9 +33,9 @@ class FlockNodeService final : public proto::FlockNode::Service {
   grpc::Status SetTopology(grpc::ServerContext* context,
                            const proto::SetTopologyRequest* request,
                            proto::SetTopologyResponse* response) override;
-  grpc::Status ExecuteQuery(grpc::ServerContext* context,
-                            const proto::ExecuteQueryRequest* request,
-                            proto::ExecuteQueryResponse* response) override;
+  grpc::Status ExecuteQueryStream(
+      grpc::ServerContext* context, const proto::ExecuteQueryRequest* request,
+      grpc::ServerWriter<proto::ExecuteQueryResponse>* writer) override;
   grpc::Status ExchangeStream(grpc::ServerContext* context,
                               grpc::ServerReader<proto::ExchangePacket>* reader,
                               proto::ExchangeAck* response) override;
@@ -43,10 +43,12 @@ class FlockNodeService final : public proto::FlockNode::Service {
                         const proto::ShutdownRequest* request,
                         proto::ShutdownResponse* response) override;
 
+  struct Session;
   struct NodeState {
     uint32_t rank{0}, world_size{1};
     std::shared_ptr<Database> db;
     std::shared_ptr<FlockExchange> exchange;
+    std::shared_ptr<Session> session;
   };
 
  private:
@@ -57,6 +59,7 @@ class FlockNodeService final : public proto::FlockNode::Service {
   FlockTlsOptions tls_options_;
   std::shared_ptr<Database> db_;
   std::shared_ptr<FlockExchange> exchange_;
+  std::shared_ptr<Session> session_;
   std::function<void()> shutdown_cb_;
 };
 

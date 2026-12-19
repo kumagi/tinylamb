@@ -696,6 +696,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/cascades_predicate_rules.cpp
         plan/cascades_aggregate_rules.cpp
         plan/cascades_search.cpp
+        plan/distribution.cpp
         executor/detail/rpt_transfer_graph.cpp
         plan/rpt_transfer_pass.cpp
         plan/limit_plan.cpp
@@ -1674,6 +1675,9 @@ add_fuzzer_test(executor/ooc_codec_runtime_filter_fuzzer.cpp)
 add_fuzzer_test(executor/ooc_pipeline_sinks_fuzzer.cpp)
 add_fuzzer_test(executor/window_eval_fuzzer.cpp)
 add_fuzzer_test(query/googlesql_ast_fuzzer.cpp tinylamb::sql)
+if(TARGET tinylamb::flock)
+    add_fuzzer_test(cloud/flock/flock_oracle_fuzzer_libfuzzer.cpp tinylamb::flock)
+endif()
 add_fuzzer_test(query/sql_oracle_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
 add_fuzzer_test(query/sql_join_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)
 add_fuzzer_test(query/sql_aggregate_fuzzer_libfuzzer.cpp tinylamb::fuzz_lib)

@@ -29,6 +29,13 @@ inline StatusOr<size_t> GroupOwner(const Value& key, size_t partitions) {
   return StatusError(StatusCode::kInvalidArgument, "unsupported shuffle key");
 }
 
+inline std::string ShardName(const std::string& name,
+                             const std::string& key = {}) {
+  return key.empty() ? "tlflock_shard_" + name
+                     : "tlflock_owned_" + std::to_string(name.size()) + "_" +
+                           name + "_" + key;
+}
+
 inline Status AddShard(Database& db, Database& source, const std::string& name,
                        size_t rank, size_t peers, const std::string& key = {}) {
   if (peers == 0 || rank >= peers) {
@@ -52,10 +59,9 @@ inline Status AddShard(Database& db, Database& source, const std::string& name,
     return StatusError(StatusCode::kInvalidArgument,
                        "expected signed INT64 key");
   }
-  const std::string target = key.empty() ? "tlflock_shard_" + name
-                                         : "tlflock_owned_" +
-                                               std::to_string(name.size()) +
-                                               "_" + name + "_" + key;
+  // With a single owner the copied base table is already the partition.
+  if (peers == 1) return read.PreCommit();
+  const std::string target = ShardName(name, key);
   auto ctx = db.BeginContext();
   RETURN_IF_FAIL(
       db.CreateTable(ctx, Schema(name, std::move(cols)).WithName(target))

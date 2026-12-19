@@ -14,6 +14,7 @@ message Value {
     string string_value = 4;
     bytes bytes_value = 5;
     bool bool_value = 6;
+    int64 date_days = 7;
   }
 }
 
@@ -54,6 +55,13 @@ message TableMeta {
   map<string, string> column_types = 4;
   repeated string integer_columns = 5;
   repeated string shuffle_key_columns = 6;
+  bool sharded = 7;
+  repeated string hash_keys = 8;
+  uint64 shard_rows = 9;
+  bool replicated = 10;
+  map<string, uint32> value_types = 11;
+  map<string, uint64> distinct_counts = 12;
+  bool full_snapshot = 13; // Verified unsharded base alongside shard(s).
 }
 
 message KeyShardSpec {
@@ -61,15 +69,51 @@ message KeyShardSpec {
   string key_column = 2;
 }
 
+enum Motion {
+  UNSPECIFIED = 0;
+  LOCAL = 1;
+  GATHER = 2;
+  SHUFFLE = 3;
+  BROADCAST = 4;
+}
+
+enum Reduction {
+  NO_REDUCTION = 0;
+  FINAL_AGGREGATE = 1;
+  PARTIAL_AGGREGATE = 2;
+  LOCAL_TOP_K = 3;
+  COUNT_THRESHOLD = 4;
+}
+
+message PartialGroup {
+  repeated string keys = 1;
+  repeated string minima = 2;
+  repeated string maxima = 3;
+}
+
+message ExchangePlan {
+  Motion probe = 1;
+  Motion build = 2;
+  double network_bytes = 3;
+  double cost = 4;
+  string strategy = 5;
+  bool single_rank = 6;
+  Reduction reduction = 7;
+  // Qualified live columns for local GROUP BY before either input moves.
+  PartialGroup probe_group = 8;
+  PartialGroup build_group = 9;
+}
+
 message JoinEdge {
   string parent_alias = 1;
   string parent_col = 2;
   string child_alias = 3;
   string child_col = 4;
+  ExchangePlan exchange = 5;
 }
 
 message TransferAgg {
-  string kind = 1;    // "count" or "sum"
+  string kind = 1;    // count, sum, min or max
   string alias = 2;
   string column = 3;  // empty for COUNT(*)
 }
@@ -81,6 +125,8 @@ message TransferPlanSpec {
   map<string, StringList> columns = 4;
   repeated JoinEdge edges = 5;
   repeated TransferAgg aggregates = 6;
+  // Postorder indices into edges. Domain propagation uses the logical tree.
+  repeated uint32 join_order = 7;
 }
 
 message JoinPlanSpec {
@@ -88,14 +134,13 @@ message JoinPlanSpec {
   string probe_table = 2;
   string build_sql = 3;
   string probe_sql = 4;
-  string build_types = 5;   // e.g. "II", "IS"
-  string probe_types = 6;
-  string strategy = 7;      // "shuffle" or "broadcast"
+  reserved 5, 6, 7;
   bool count_only = 8;
   repeated uint32 projection = 9;
   uint64 estimated_build_bytes = 10;
   uint64 build_rows = 11;
   uint64 probe_rows = 12;
+  ExchangePlan exchange = 13;
 }
 
 message QueryPlan {
@@ -107,14 +152,16 @@ message QueryPlan {
   string reduce_sql = 6;
   repeated FieldSpec fields = 7;
   string nonempty_column = 8;
-  uint32 group_shuffle_limit = 9;
+  reserved 9, 11;
   uint32 count_threshold_limit = 10;
-  bool count_prefix = 11;
+  string local_reduce_sql = 19; // Groups per rank before the global Top-K.
   string owner_key = 12;
   repeated string branch_maps = 13;
   TransferPlanSpec transfer_plan = 14;
   JoinPlanSpec join_plan = 15;
   Value leading_constant = 16;
+  ExchangePlan group_exchange = 17;
+  uint32 group_key_slot = 18;
 }
 
 message LoadDatabaseRequest {
@@ -147,6 +194,7 @@ message ExecuteQueryRequest {
   uint64 attempt = 1;
   QueryPlan plan = 2;
   string transfer_mode_override = 3;
+  reserved 4;
 }
 
 message ExecutionStats {
@@ -169,7 +217,11 @@ message ExecuteQueryResponse {
   bool ok = 1;
   string error = 2;
   uint64 attempt = 3;
-  repeated Row rows = 4;
+  reserved 4;
+  reserved 6;
+  // Whole EncodeDataChunk payloads in rank order. Only the final success
+  // frame carries stats. An error invalidates every preceding frame.
+  optional bytes result_chunks = 7;
   ExecutionStats stats = 5;
 }
 
@@ -201,7 +253,7 @@ message ShutdownResponse {
 service FlockNode {
   rpc LoadDatabase(LoadDatabaseRequest) returns (LoadDatabaseResponse);
   rpc SetTopology(SetTopologyRequest) returns (SetTopologyResponse);
-  rpc ExecuteQuery(ExecuteQueryRequest) returns (ExecuteQueryResponse);
+  rpc ExecuteQueryStream(ExecuteQueryRequest) returns (stream ExecuteQueryResponse);
   rpc ExchangeStream(stream ExchangePacket) returns (ExchangeAck);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }

@@ -689,25 +689,87 @@ SELECT snapshot_id, query_digest, target_id, accepted_count
 
 | ファイル | 役割 |
 |---|---|
-| `proto/flock.proto` | `FlockNode` gRPC サービス（`LoadDatabase` / `SetTopology` / `ExecuteQuery` / `ExchangeStream` / `Shutdown`）および交換フレーム定義 |
-| `flock_node.{hpp,cpp}`, `flock_node_main.cpp` | 常駐 gRPC ワーカー `tinylamb_flock_node`。読み取り専用トランザクションと Tinylamb の `SqlEngine` / `OocHashBuildSink` / `OocAdaptiveHashProbeSource` をインプロセスで実行する |
+| `proto/flock.proto` | `FlockNode` gRPC サービス（`LoadDatabase` / `SetTopology` / `ExecuteQueryStream` / `ExchangeStream` / `Shutdown`）および交換フレーム定義 |
+| `flock_node.{hpp,cpp}`, `flock_node_main.cpp` | 常駐 gRPC ワーカー `tinylamb_flock_node`。読み取り専用トランザクションと Tinylamb の `SqlEngine` をインプロセスで実行する |
 | `flock_coordinator.{hpp,cpp}`, `flock_coord_main.cpp` | C++ コーディネータ `tinylamb_flock_coord`。全 rank への DB ロード・トポロジ接続・プラン配布・並行実行・シャッフル件数整合性の検証を行う |
 | `flock_planner.{hpp,cpp}` | Tinylamb 本体の `GoogleSqlFrontend` と `SelectStatement` AST を使う分散プランナ。`CompileCatalogPlan` / `CompileJoinPlan` / `CompileTransferPlan` とインプロセスのシャード DB 構築を提供 |
 | `flock_exchange.{hpp,cpp}`, `flock_proto_util.hpp`, `catalog_worker.hpp` | 常駐 gRPC チャネル上のピア間交換層。ネイティブのバイナリ `RowBlockFrame`、型付き `RowBatch`、`DomainFilter` を `ExchangeStream` で直接ストリーミングする |
 | `flock_cpp_test.cpp` | 2 ノード実 gRPC 結合テストおよび `FlockDomainFilter` 単体テスト（`flock_cpp_test`） |
 
+### Exchange と PipelineGraph
+
+各 rank は読み取り専用トランザクション内で SQL を実行する。[ExchangeSink](../../cloud/flock/flock_node.cpp) は PipelineGraph から DataChunk を受け取り、[FlockExchange](../../cloud/flock/flock_exchange.cpp) が Gather、Shuffle、Broadcast の宛先ごとに RowBlock を送る。入力が空の rank も交換に参加する。ローカル配送とリモート受信は同じ受信処理を使う。
+
+受信側では `OocSharedCteSink` が grant を使い、予算を超えた分を SpillStore に退避する。全送信元の終了と Combine・Finalize の成功を待って入力を公開する。後続の SQL は [High IR の published_input](../ir/73-execution-contract.md) を通して `OocSharedCteSource` からバッチで読む。最後の読み手が解放されるまで、公開したデータと grant、退避先を保持する。Exchange ごとに公開を待つため、受信途中に下流の JOIN を開始する構成ではない。
+
+各 rank の `ExecutionStats.spill_bytes` は SQL と交換処理の退避量を含む。`map_us` は元表側の SQL の準備とバッチ取得、`exchange_us` は送受信を開始してから終了するまでの時間で、送信中の入力取得と重複する。
+
+### 最終結果の転送
+
+`ExecuteQueryStream` はサーバーストリーミング RPC で、各 rank の最終結果を [本体の列指向コーデック](../../executor/detail/ooc/chunk_codec.hpp) で符号化する。選択ベクトルがある場合は、選択された行だけを論理順に詰める。`ExecuteQueryResponse.result_chunks` は完全な DataChunk を順に格納し、64 KiB を目安に送信する。チャンクの途中では分割しない。同期書き込みで受信側の処理速度に合わせる。ワーカーの `total_us` は途中の書き込み待ちを含む。最後のフレームは残りの結果と `ExecutionStats` をまとめて返す。空の結果でもこのフレームを送る。
+
+コーディネータは各 rank の応答を非同期に読み、チャンクを受け取るごとに復元する。符号化した結果の合計は rank ごとに 64 MiB まで、展開後の推定サイズはチャンクごとに 64 MiB までとし、復元用のメモリと結果行をクエリ予算に計上する。呼び出し元には全 rank の終端と RPC の正常終了を確認してから、rank 順に行を返す。試行 ID が一致しない場合、終端の欠落・重複、復元失敗、実行エラーがあった場合は途中の結果を破棄する。公開 API は全結果を行として保持する。
+
+旧版の単一応答 RPC とは互換性がない。同じチャンク形式・バイト順のコーディネータとワーカーを一緒に更新する。peer 間の `ExchangeStream` の形式は変わらない。
+
+### 1 ワーカーの実行
+
+`PrepareCluster` は元 DB の作業用コピーを開き、分割対象表とキーを検証する。所有者が一つなら元表がそのまま担当データになるため、別の分割表は作らない。`AttachDatabases` でワーカー専用の復元済み DB を渡すとコピーも不要になる。既存の巡回分割がある DB を接続した場合には、引き続きその分割を使う。
+
+元表が全データを持つ 1 ワーカー構成では catalog・JOIN・Transfer の各入口が `snapshot-local` を選ぶ。ワーカーは読み取り専用トランザクションを使い、すべての SQL に `SqlEngine::RestrictToSelect()` を適用する。本体の準備処理が文の種類を検査し、ANALYZE、EXPLAIN、DDL、DML を実行前に拒否する。コンパイル済みプランは SELECT とグループ集約 SELECT だけを再利用できる。ワーカー側の事前パースは不要で、GoogleSQL のパースキャッシュが解放された後でもプランの再利用が可能になる。ワーカーのプランキャッシュは DB をロードするたびに作り直し、gRPC の担当スレッドが替わっても再利用する。同時実行時は使用中の可変プランを共有せず、本体のスレッド別キャッシュを使う。
+
+### Cascades によるデータ配置と交換の選択
+
+コーディネータは各 rank の列・型・分割方法を照合し、シャードの行数を合算する。`--source-db` から作る場合、`--shards` は巡回分割、`--key-shards orders.cust_id,customer.c_id` は指定した符号付き INT64 列によるハッシュ分割を作る。両方を指定した表では結合キーに合う分割を優先する。分割を指定しなかった表は全 rank にある複製として扱う。`--attach-dbs` ではファイル名だけからハッシュ関数や rank 順序を証明できないため、既存の巡回分割を使い、キーによる転送省略は行わない。
+
+既定の catalog モードでも、列射影または COUNT(*) の2表内部等値 JOIN、Transfer に対応する集約付き JOIN、単一表の分解可能な集約、列射影の Top-Kは [Cascades の分散物理探索](../cascades_optimizer.md#distributed-exchange-selection) を使う。SQL の束縛と worker 用の SQL・protobuf への変換は Flock が担当する。Transfer では結合木全体を同じ Memo に入れ、結合順、読み込むキー分割、各入力の交換方式をまとめて比較する。探索範囲は Cascades の列挙・探索上限に従う。
+
+例えば A と B、C と D がそれぞれの結合キーで分割済みなら、両組を先にローカルで結合し、最後に B と C の別のキーで中間結果を再分割できる。等値条件で同じ値になるキーは同じ分割として追跡する。worker は述語転送には元の親子関係を使い、結合には `join_order` に記録した子から親への実行順を使う。交換の見積もりも実行順に返す。
+
+| 選択 | 実行 |
+|---|---|
+| Gather | rank 0 に入力を集め、そこで結合または最終集約を実行する。 |
+| Shuffle | 同じキーを同じ rank に送る。適合する分割済み入力はそのまま読む。 |
+| Broadcast | 一方の表を全 rank に配り、もう一方は各 rank の担当分だけを読む。 |
+| Colocated | 両側のハッシュ分割が合う場合や片側が複製済みの場合、JOIN 入力の転送を省略する。集約もキー分割が一致すれば各 rank で完了する。 |
+
+CLI は選択した各交換の probe・build の動作、集約位置（`reduction`）、推定転送バイト数、推定コストを表示する。C++ では `QueryResult::exchanges` が同じ値を返す。JOIN の最終段には述語転送と集約結果の交換費用も含める。クライアントへの結果送信と RPC のヘッダーは除外する。実測値は `worker_stats` の `peer_bytes_sent` と `peer_bytes_received` で確認する。コーディネータと worker は同じ版を使用する。
+
+### 複数表と相関サブクエリの分割
+
+`PrepareCluster` で同一 DB から全 rank を構築した場合、各 rank に分割表と元表が共存する。カタログはこの事実を `full_snapshot` で明示し、任意の DB を `AttachDatabases` で接続しただけでは仮定しない。結果の DATE は gRPC の `date_days` で型を保存する。全 rank とコーディネータを同時に更新する。
+
+分散 JOIN 木の規則で完結しない複数 JOIN、式集約、相関を含むブロックでは、Cascades が次の候補を比較する。
+
+* `snapshot-local` は rank 0 の完全コピーで元の SQL を一度だけ実行する。
+* `partitioned-aggregate` は外側の一つの入力を分割し、他の表とサブクエリには完全コピーを使う。各 rank の JOIN と絞り込みの後で GROUP BY し、集約状態を送って rank 0 で統合する。COUNT、MIN、MAX、DOUBLE の SUM と AVG に対応し、AVG は SUM と非 NULL 件数に分解する。SELECT にないグループキーも統合まで保持する。
+* `partitioned-project` は同じ分割で、必要な列を送ってから最終処理する。列射影に加えて、上位の式が非修飾の入力列だけを使う場合は DISTINCT 集約や整数式の SUM などを最終段に残せる。
+
+内側の問い合わせは外側の分割キーで制限しない。相関解除、JOIN 順序、式評価は各フラグメントの本体オプティマイザと PipelineGraph が担当する。外部結合、複雑な派生表、揮発性の関数など分割の安全性を証明できない場合は完全コピーで評価する。これはクエリ単位の配置選択であり、S3 の直接分割読取や任意の相関の分散 decorrelation は含まない。
+
+### JOIN 途中の部分集約
+
+Transfer の探索では、各交換の両入力について、通常の行、ここで部分集約する行、下位で求めた件数を運ぶ行を比較する。CLI の `probe_group_by` と `build_group_by` に集約位置とキーが出る。`QueryResult::exchanges` の `probe_group` と `build_group` はキーと MIN・MAX の対象列も返す。プロトコルが変わるため全 rank とコーディネータを同時に更新する。
+
+対象は符号付き INT64 列の内部等値 JOIN と分解可能なスカラー集約。後続の結合キーと、集約に必要な値を残し、同じ組に属する行の件数を本体の GROUP BY で求める。MIN または MAX だけが必要とする列は、結合キーとしての用途がなくなった時点で最小値または最大値に置き換えられる。複数の用途がある列は元の値を保持する。空入力と NULL を含む COUNT はそれぞれの SQL の規則に従う。
+
+途中で一致しなくなる行のオーバーフローを避けるため、SUM の引数は早期に加算しない。SUM がある場合は最後の JOIN まで一致した行だけを件数に従ってバッチ単位で復元し、本体の集約器で評価する。交換量を減らせる一方、復元後の行数に応じた処理と spill が発生しうる。DISTINCT、集約内のフィルタ、外部結合はこの書き換えの対象外。
+
 ### 対応する実行経路
 
 1. **汎用カタログ実行（`--mode catalog`、既定）**
-   - **Partial Aggregate / Gather**: 単純なグループキーとマージ可能な集約を各 rank で部分実行し、ネイティブの `RowBlockFrame` を rank 0 に Gather して最終 SQL を評価する。
-   - **Local Top-K / Hash Shuffle Top-K（`--group-shuffle`）**: グループキーのハッシュで `ScatterBlocksByKey` により担当 rank へ直接配送し、各 rank で最終集約＋ローカル上位 K 件を絞ってから rank 0 で最終 Top-K を確定する。
-   - **Count Threshold Top-K（`--count-threshold`）**: 全体の出現回数しきい値や `HAVING` を伴う上位 K 件を分散集計する。
+   - 単純な列射影の Top-K では全行の Gather と各 rank での上位行の選別を比較する。ウィンドウ関数を含む場合は Gather 後に元の SQL でウィンドウと LIMIT を評価する。
+   - **Partial Aggregate / Gather**: 元の行を交換してからの集約と、各 rank で部分集約してからの交換を比較する。単一キーで整列不要なら Shuffle 後の最終集約、キー分割済みなら転送なしの集約も選べる。
+   - **Local Top-K / Hash Shuffle Top-K** では各グループの集約が完了した rank で上位 `LIMIT + OFFSET` 件を選ぶ。順位は複数列で指定できる。最後に rank 0 で全体を並べ、OFFSET を一度だけ適用する。既定は自動選択で、適用可能な場合は `--group-shuffle` で Shuffle、キーと COUNT(*) の件数降順では `--count-threshold` で閾値方式を指定できる。
+   - **Count Threshold Top-K（`--count-threshold`）**: 各 rank の K 番目（K は LIMIT + OFFSET）の件数から候補の下限を決める。候補キーの交換行数が 2,048 を超えた場合は全グループの部分集約を Gather する。それ以外は候補を DISTINCT し、NULL 同士も一致する結合で各 rank の寄与を集める。
 2. **シャード表の 2 表等値 JOIN（`--mode join`）**
-   - `CompileJoinPlan` が推定 build サイズと `--broadcast-budget BYTES`（既定 64 MiB）を比較し、`broadcast`（`BroadcastBlocks`）と両側 `shuffle`（`ScatterBlocksByKey`）を自動選択する。
-   - 各 rank は受信した `RowBlockFrame` をネイティブの `OocHashBuildSink` / `OocAdaptiveHashProbeSource` へ直接流し、メモリ予算超過時は Grace 分割で spill する。
+   - `--broadcast-budget BYTES`（既定 64 MiB）は新たに複製する入力の推定サイズの上限。0 にすると Broadcast を候補から外す。Gather と Shuffle は引き続き比較する。
+   - 交換後の両入力を本体の SQL エンジンに渡し、結合と集約を本体の物理演算子で処理する。分散して数えた `COUNT(*)` は rank 0 に Gather して SUM する。列の NULL 除外や DISTINCT が必要な集約はカタログ経路で評価する。
 3. **JOIN 前の述語転送（`--mode transfer`）**
-   - 符号付き INT64 単一キーで結ぶ木状の内部等値 JOIN と `COUNT(*)` / `SUM` 集約に対し、`--transfer-mode off|forward|both`（既定 `both`）を切り替えて実行できる。
-   - 各 rank の `FlockDomainFilter` はローカル 2,048 キーまで正確集合（`EXACT`）を保持し、超過すると共通の 64 KiB・5 プローブの Bloom filter（`BLOOM`）へ自動昇格する。`BroadcastDomainFilter` が gRPC 経由で全 rank 分を集合和またはビット OR で統合し、各辺のシャッフル前に probe / build 候補を絞り込む。
+   - 符号付き INT64 単一キーで結ぶ木状の内部等値 JOIN と `COUNT(*)` / `COUNT(列)` / `SUM` / `MIN` / `MAX` 集約に対し、`--transfer-mode auto|off|forward|both`（既定 `auto`）を指定できる。自動選択では、転送なし・子から親への転送・双方向の転送を結合順と合わせて比較する。結合後は生の結合行を Gather する費用と部分集約結果を Gather する費用も比較する。
+   - 各 rank の `FlockDomainFilter` はローカル 2,048 キーまで正確集合（`EXACT`）を保持し、超過すると共通の 64 KiB・5 プローブの Bloom filter（`BLOOM`）へ自動昇格する。`BroadcastDomainFilter` が gRPC 経由で全 rank 分を集合和またはビット OR で統合し、各辺のシャッフル前に probe / build 候補を絞り込む。途中の JOIN 結果は次の交換に備えて公開する。最後の JOIN の後も部分集約を選べる。rank 0 は件数と合計を SUM し、最小値と最大値はそれぞれ MIN と MAX で統合する。
+
+JOIN と Transfer の専用経路は、内部結合の WHERE を表ごとに分け、参照列のない条件も probe 側または根の表に適用する。交換後の評価が必要な複数表にまたがる条件やサブクエリを専用経路で処理できない場合はエラーを返す。Transfer では空のキー集合もフィルタ1件として送受信する。
 
 ### ビルドとテスト
 
@@ -717,7 +779,23 @@ cmake --build build --target tinylamb_flock_node tinylamb_flock_coord flock_cpp_
 ./build/flock_cpp_test
 ```
 
-`ctest --test-dir build -R FlockCppTest` でも同じ 4 件のテスト（`DomainFilterExactAndBloom`、`EndToEndCatalogQueriesTwoNodes`、`EndToEndShardsJoinShuffleAndBroadcast`、`EndToEndShardedTransferModes`）を実行できる。
+通常の回帰テストと固定入力の単機比較は `ctest --test-dir build -j -R Flock --output-on-failure` で実行する。
+
+### 単機との比較ファザー
+
+Clang と gRPC の開発環境で次を実行する。各入力から NULL、重複、空表を含み得る INT64 の2表を作り、同じチェックポイントで単機とローカル1〜3ノードを比較する。1入力につき catalog、join、transfer 合計12文を検証する。2表を別名で再利用する4表結合も含む。ORDER BY は id または集約値とグループキーによる順序を比較し、順序指定がない結果は重複数を含めて比較する。生成する SQL は成功を期待するため、どちらかの実行エラーも失敗として記録する。
+
+```sh
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DTINYLAMB_ENABLE_FUZZ=ON
+cmake --build build-fuzz -j --target flock_oracle_fuzzer_libfuzzer
+bin="$PWD/build-fuzz/flock_oracle_fuzzer_libfuzzer"
+work=$(mktemp -d)
+cd "$work" && mkdir corpus
+"$bin" -max_len=72 -len_control=0 -max_total_time=600 corpus
+```
+
+先頭6バイトでノード数、データ配置（巡回、片側・両側キー分割、複製）、実行設定と述語、各表の行数、LIMIT、OFFSET を選び、残りは行ごとの結合キーと値に使う。失敗時は SQL・設定・両結果を標準エラーに出し、libFuzzer が保存した入力を `"$bin" ./crash-<hash>` で再実行できる。
+
 
 ### 2 台クラスタの起動と実行手順
 

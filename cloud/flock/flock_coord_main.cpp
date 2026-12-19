@@ -29,6 +29,7 @@ int main(int argc, char** argv) {
     using tinylamb::flock::FlockCoordinator;
     tinylamb::SetDefaultTimeZone("UTC");
     std::vector<std::string> endpoints, attach_dbs, shard_tables, sqls;
+    std::vector<std::pair<std::string, std::string>> key_shards;
     std::string source_db, work_dir = "/tmp/tinylamb_flock_work",
                            mode = "catalog";
     tinylamb::flock::PlannerOptions options;
@@ -51,9 +52,10 @@ int main(int argc, char** argv) {
         return die(0,
                    "usage: tinylamb_flock_coord --endpoints H:P,... "
                    "(--source-db P --shards t,... | --attach-dbs P,...) "
-                   "[--work-dir DIR] [--mode catalog|join|transfer] "
+                   "[--key-shards table.column,...] [--work-dir DIR] [--mode "
+                   "catalog|join|transfer] "
                    "[--group-shuffle|--count-threshold] "
-                   "[--transfer-mode off|forward|both] "
+                   "[--transfer-mode auto|off|forward|both] "
                    "[--broadcast-budget BYTES] [TLS flags] --sql SQL");
       }
       if (i + 1 >= argc) {
@@ -66,6 +68,13 @@ int main(int argc, char** argv) {
         attach_dbs = SplitComma(std::string(val));
       } else if (arg == "--shards") {
         shard_tables = SplitComma(std::string(val));
+      } else if (arg == "--key-shards") {
+        for (const auto& spec : SplitComma(std::string(val))) {
+          auto pos = spec.find('.');
+          if (pos == std::string::npos || !pos || pos + 1 == spec.size())
+            return die(2, "expected table.column");
+          key_shards.emplace_back(spec.substr(0, pos), spec.substr(pos + 1));
+        }
       } else if (arg == "--source-db") {
         source_db = val;
       } else if (arg == "--work-dir") {
@@ -79,7 +88,8 @@ int main(int argc, char** argv) {
         sqls.emplace_back(std::istreambuf_iterator<char>(f),
                           std::istreambuf_iterator<char>());
       } else if (arg == "--transfer" || arg == "--transfer-mode") {
-        if (val != "off" && val != "forward" && val != "both") {
+        if (val != "auto" && val != "off" && val != "forward" &&
+            val != "both") {
           return die(2, "invalid --transfer-mode: " + std::string(val));
         }
         options.transfer_mode = val;
@@ -99,9 +109,12 @@ int main(int argc, char** argv) {
         sqls.empty()) {
       return die(2, "missing required arguments");
     }
+    if (!attach_dbs.empty() && !key_shards.empty())
+      return die(2, "--key-shards requires --source-db");
     FlockCoordinator coord(endpoints, std::move(tls));
     if (auto st = attach_dbs.empty()
-                      ? coord.PrepareCluster(source_db, work_dir, shard_tables)
+                      ? coord.PrepareCluster(source_db, work_dir, shard_tables,
+                                             key_shards)
                       : coord.AttachDatabases(attach_dbs);
         !st.ok()) {
       return die(1, "error: " + tinylamb::ToString(st));
@@ -118,6 +131,21 @@ int main(int argc, char** argv) {
       std::cout << "strategy=" << res.strategy << " rows=" << res.rows.size()
                 << " wall_ms=" << (static_cast<double>(res.wall_us) / 1000.0)
                 << "\n";
+      for (const auto& ex : res.exchanges) {
+        std::cout << "exchange=" << ex.strategy() << " probe="
+                  << tinylamb::flock::proto::Motion_Name(ex.probe())
+                  << " build="
+                  << tinylamb::flock::proto::Motion_Name(ex.build())
+                  << " reduction="
+                  << tinylamb::flock::proto::Reduction_Name(ex.reduction())
+                  << " estimated_network_bytes=" << ex.network_bytes()
+                  << " estimated_cost=" << ex.cost();
+        for (const auto& key : ex.probe_group().keys())
+          std::cout << " probe_group_by=" << key;
+        for (const auto& key : ex.build_group().keys())
+          std::cout << " build_group_by=" << key;
+        std::cout << "\n";
+      }
       for (const auto& r : res.rows) {
         for (size_t c = 0; c < r.Count(); ++c) {
           std::cout << (c > 0 ? "|" : "")

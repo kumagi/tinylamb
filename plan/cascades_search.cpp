@@ -265,7 +265,15 @@ Collation MemoColsCollation(const Memo& m, GroupId cg,
   return hit ? Collation::kCaseInsensitive : Collation::kNone;
 }
 std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
-                                                 std::vector<PP> base) {
+                                                 std::vector<PP> base,
+                                                 const RuleContext& ctx,
+                                                 const PP& props) {
+  if (ctx.distribution && OneOf(e.operation, LO::kAggregation, LO::kTopN) &&
+      base.size() == 1)
+    return {{PP{}}};
+  if (ctx.distribution && e.operation == LO::kJoin && base.size() == 2) {
+    return DistributedJoinRequirements(m, e, props, *ctx.distribution);
+  }
   const bool is_topn1 = e.operation == LO::kTopN && base.size() == 1;
   const bool explicit_coll = is_topn1 && !base[0].collation.empty();
   const auto fill_coll = [&](PP& p) {
@@ -866,6 +874,20 @@ std::string PhysicalProperties::Key() const {
   k += "|am:";
   AppendInteger(k, static_cast<int>(access_method));
   k += distinct ? "|distinct:1" : "|distinct:0";
+  if (bag != BagForm::kRows) {
+    k += "|bag:";
+    AppendInteger(k, static_cast<int>(bag));
+  }
+  if (transfer != TransferMode::kOff) {
+    k += "|transfer:";
+    AppendInteger(k, static_cast<int>(transfer));
+  }
+  if (distribution != Distribution::kAny) {
+    k += "|distribution:";
+    AppendInteger(k, static_cast<int>(distribution));
+    k += "/";
+    AppendInteger(k, distribution_key);
+  }
   return k;
 }
 
@@ -1446,7 +1468,8 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
     const bool is_empty = e.operation == LO::kEmpty;
     const bool is_join = OneOf(e.operation, LO::kJoin, LO::kOuterJoin,
                                LO::kSemiJoin, LO::kAntiJoin);
-    for (const auto& cp : CandidateChildProps(memo_, e, std::move(base))) {
+    for (const auto& cp :
+         CandidateChildProps(memo_, e, std::move(base), ctx, props)) {
       std::vector<BestPlan> kids;
       kids.reserve(e.children.size());
       double ccost = 0;

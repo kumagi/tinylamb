@@ -5,6 +5,317 @@
 
 namespace tinylamb::cascades {
 
+TEST(CascadesTest, DistributedFragmentCostsAllOuterOwnersAndNestedWork) {
+  DistributedInput in{"x", "k", Distribution::kPartitioned, 10000, 32, 128};
+  ReductionSpec spec{.groups = 10, .state_bytes = 16};
+  auto& block = spec.fragment.emplace();
+  block.partial = true;
+  block.input_rows = 11000;
+  block.owners = {{0, 1000}, {1, 10000}};
+
+  auto large =
+      OptimizeDistributedReduction(in, 2, spec, {NamedExpression("k")});
+  std::swap(block.owners[0].rows, block.owners[1].rows);
+  auto other =
+      OptimizeDistributedReduction(in, 2, spec, {NamedExpression("k")});
+  block.nested_rows = 20000;
+  auto nested =
+      OptimizeDistributedReduction(in, 2, spec, {NamedExpression("k")});
+  block.nested_rows = 0;
+  spec.groups = 9000;
+  auto many = OptimizeDistributedReduction(in, 2, spec, {NamedExpression("k")});
+
+  block.projected_rows = 100;
+  block.projected_bytes = 8;
+  auto late = OptimizeDistributedReduction(in, 2, spec, {NamedExpression("k")});
+
+  ASSERT_TRUE(late.HasValue());
+  EXPECT_EQ(late.Value().rule, "partitioned-project");
+  EXPECT_EQ(late.Value().reduction, Reduction::kFinal);
+  ASSERT_TRUE(large.HasValue());
+  ASSERT_TRUE(other.HasValue());
+  ASSERT_TRUE(nested.HasValue());
+  ASSERT_TRUE(many.HasValue());
+  EXPECT_EQ(large.Value().owner, 1U);
+  EXPECT_EQ(other.Value().owner, 0U);
+  EXPECT_EQ(large.Value().network_bytes, 160);
+  EXPECT_EQ(nested.Value().rule, "snapshot-local");
+  EXPECT_EQ(many.Value().rule, "snapshot-local");
+}
+
+TEST(CascadesTest, DistributedGroupsAtLiveJoinBoundary) {
+  DistributedStage job;
+  job.ranks = 4;
+  job.aggregates = 1;
+  job.aggregate_operands.emplace();
+  job.inputs = {{"a", "id", Distribution::kHash, 100000, 8, 136},
+                {"b", "id", Distribution::kHash, 100000, 16, 144},
+                {"c", "k", Distribution::kHash, 100000, 8, 136}};
+  job.edges = {{0, 1, "id", "id", 100000, 100000}, {1, 2, "k", "k", 4, 100000}};
+  PhysicalProperties raw, grouped, carried;
+  grouped.bag = BagForm::kGrouped;
+  carried.bag = BagForm::kCarried;
+
+  auto early = OptimizeDistributedTree(job);
+  job.aggregate_operands.reset();
+  auto plain = OptimizeDistributedTree(job);
+  job.aggregate_operands.emplace();
+  job.aggregate_operands->push_back({ColumnName("a", "id"), 100000});
+  auto retained = OptimizeDistributedTree(job);
+
+  EXPECT_NE(raw.Key(), grouped.Key());
+  EXPECT_NE(carried.Key(), grouped.Key());
+  ASSERT_TRUE(early.HasValue());
+  ASSERT_TRUE(plain.HasValue());
+  ASSERT_TRUE(retained.HasValue());
+  const auto& steps = early.Value().steps;
+  ASSERT_EQ(steps.size(), 2U);
+  EXPECT_EQ(steps.front().edge, 0U);
+  EXPECT_EQ(steps.back().exchange.group_by[0],
+            std::vector<ColumnName>({ColumnName("b", "k")}));
+  EXPECT_LT(early.Value().cost, plain.Value().cost);
+  for (const auto& step : retained.Value().steps)
+    for (const auto& keys : step.exchange.group_by) EXPECT_TRUE(keys.empty());
+}
+
+TEST(CascadesTest, DistributedBothSidesCanCarryMultiplicities) {
+  DistributedStage job;
+  job.ranks = 3;
+  job.aggregates = 1;
+  job.aggregate_operands.emplace();
+  job.inputs = {{"a", "k", Distribution::kPartitioned, 100000, 8, 136},
+                {"b", "k", Distribution::kPartitioned, 100000, 8, 136}};
+  job.edges = {{0, 1, "k", "k", 10, 10}};
+
+  auto result = OptimizeDistributedTree(job);
+
+  ASSERT_TRUE(result.HasValue());
+  const auto& keys = result.Value().steps.front().exchange.group_by;
+  EXPECT_EQ(keys[0], std::vector<ColumnName>({ColumnName("a", "k")}));
+  EXPECT_EQ(keys[1], std::vector<ColumnName>({ColumnName("b", "k")}));
+}
+
+TEST(CascadesTest, DistributedAggregatePositionChangesWithJoinCardinality) {
+  DistributedStage stage;
+  stage.inputs = {{"a", "k", Distribution::kHash, 1, 8, 136},
+                  {"b", "k", Distribution::kHash, 1, 8, 136}};
+  stage.ranks = 4;
+  stage.aggregates = 2;
+
+  auto tiny = OptimizeDistributedJoin(stage);
+  for (auto& input : stage.inputs) input.rows = 10000;
+  auto large = OptimizeDistributedJoin(stage);
+
+  ASSERT_TRUE(tiny.HasValue());
+  ASSERT_TRUE(large.HasValue());
+  EXPECT_EQ(tiny.Value().rule, "colocated");
+  EXPECT_EQ(tiny.Value().reduction, Reduction::kFinal);
+  EXPECT_EQ(large.Value().reduction, Reduction::kPartial);
+}
+
+TEST(CascadesTest, DistributedTransferIsCostedAcrossTheTree) {
+  DistributedStage stage;
+  stage.ranks = 4;
+  stage.transfer = TransferMode::kAuto;
+  stage.aggregates = 1;
+  stage.broadcast_budget = 4096;
+  stage.inputs = {{"a", "k", Distribution::kPartitioned, 1000000, 16, 144},
+                  {"b", "k", Distribution::kPartitioned, 100, 8, 136}};
+  stage.edges = {{0, 1, "k", "k", 1000000, 100}};
+
+  auto forward = OptimizeDistributedTree(stage);
+  stage.transfer = TransferMode::kOff;
+  auto off = OptimizeDistributedTree(stage);
+  stage.transfer = TransferMode::kAuto;
+  std::swap(stage.inputs[0], stage.inputs[1]);
+  stage.edges[0].left_ndv = 100;
+  stage.edges[0].right_ndv = 1000000;
+  auto both = OptimizeDistributedTree(stage);
+  stage.edges[0].right_ndv = 100;
+  auto redundant = OptimizeDistributedTree(stage);
+
+  ASSERT_TRUE(forward.HasValue());
+  ASSERT_TRUE(off.HasValue());
+  ASSERT_TRUE(both.HasValue());
+  ASSERT_TRUE(redundant.HasValue());
+  EXPECT_EQ(forward.Value().steps.back().exchange.transfer,
+            TransferMode::kForward);
+  EXPECT_LT(forward.Value().cost, off.Value().cost);
+  EXPECT_EQ(both.Value().steps.back().exchange.transfer, TransferMode::kBoth);
+  EXPECT_EQ(redundant.Value().steps.back().exchange.transfer,
+            TransferMode::kOff);
+}
+
+TEST(CascadesTest, DistributedReductionComparesStateAndWinnerTraffic) {
+  DistributedInput input{"t", "k", Distribution::kPartitioned, 1000000, 8, 136};
+  ReductionSpec spec{.groups = 10000, .state_bytes = 16, .partitionable = true};
+  const std::vector<NamedExpression> targets{NamedExpression("k")};
+  auto choose = [&]() {
+    return OptimizeDistributedReduction(input, 4, spec, targets);
+  };
+
+  auto early = choose();
+  spec.groups = input.rows;
+  auto late = choose();
+  spec.groups = 10000;
+  spec.prefix = 1;
+  spec.threshold = true;
+  auto threshold = choose();
+  input.placement = Distribution::kHash;
+  auto colocated = choose();
+  spec = {.ascending = {true},
+          .groups = input.rows,
+          .state_bytes = 8,
+          .prefix = 5,
+          .rows_only = true};
+  auto local = choose();
+  spec.prefix = 500000;
+  auto global = choose();
+
+  ASSERT_TRUE(early.HasValue());
+  ASSERT_TRUE(late.HasValue());
+  ASSERT_TRUE(threshold.HasValue());
+  ASSERT_TRUE(colocated.HasValue());
+  ASSERT_TRUE(local.HasValue());
+  ASSERT_TRUE(global.HasValue());
+  EXPECT_EQ(early.Value().reduction, Reduction::kPartial);
+  EXPECT_EQ(late.Value().reduction, Reduction::kFinal);
+  EXPECT_EQ(late.Value().motion.front(), Motion::kShuffle);
+  EXPECT_EQ(threshold.Value().reduction, Reduction::kThreshold);
+  EXPECT_EQ(colocated.Value().motion.front(), Motion::kLocal);
+  EXPECT_EQ(local.Value().reduction, Reduction::kLocalTopK);
+  EXPECT_EQ(global.Value().reduction, Reduction::kNone);
+}
+
+TEST(CascadesTest, DistributedSearchRetainsBothColocatedSubtrees) {
+  DistributedStage job;
+  job.inputs = {{"a", "k", Distribution::kHash, 10000, 8, 136},
+                {"b", "k", Distribution::kHash, 10000, 16, 144},
+                {"c", "k", Distribution::kHash, 10000, 16, 144},
+                {"d", "k", Distribution::kHash, 10000, 8, 136}};
+  job.edges = {{0, 1, "k", "k"}, {1, 2, "other", "other"}, {2, 3, "k", "k"}};
+  job.ranks = 4;
+
+  auto result = OptimizeDistributedTree(job);
+
+  ASSERT_TRUE(result.HasValue());
+  const auto& steps = result.Value().steps;
+  ASSERT_EQ(steps.size(), 3U);
+  EXPECT_EQ(steps[0].exchange.rule, "colocated");
+  EXPECT_EQ(steps[1].exchange.rule, "colocated");
+  EXPECT_EQ(steps[2].edge, 1U);
+  EXPECT_EQ(steps[2].exchange.rule, "shuffle");
+  EXPECT_DOUBLE_EQ(steps[2].exchange.network_bytes, 360000);
+  EXPECT_DOUBLE_EQ(
+      result.Value().cost,
+      steps[0].exchange.cost + steps[1].exchange.cost + steps[2].exchange.cost);
+}
+
+TEST(CascadesTest, DistributedScanChoosesLayoutForLaterEquality) {
+  DistributedStage job;
+  job.inputs = {{"a", "k", Distribution::kReplicated, 50, 8, 136},
+                {"b", "x", Distribution::kHash, 10000, 16, 144},
+                {"c", "k", Distribution::kHash, 10000, 8, 136}};
+  job.inputs[1].hash_keys = {"x", "y"};
+  job.edges = {{0, 1, "k", "x"}, {1, 2, "y", "k"}};
+  job.ranks = 3;
+
+  auto result = OptimizeDistributedTree(job);
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_EQ(result.Value().scan_keys[1], "y");
+  for (const auto& step : result.Value().steps)
+    EXPECT_DOUBLE_EQ(step.exchange.network_bytes, 0);
+}
+
+TEST(CascadesTest, DistributedSearchCostsFutureRepartition) {
+  DistributedStage job;
+  job.inputs = {{"a", "k", Distribution::kPartitioned, 10000, 8, 136},
+                {"b", "k", Distribution::kPartitioned, 1000, 8, 136}};
+  job.ranks = 4;
+  job.broadcast_budget = 8000;
+  auto isolated = OptimizeDistributedJoin(job);
+  job.inputs.push_back({"c", "k", Distribution::kPartitioned, 10000, 8, 136});
+  job.edges = {{0, 1, "k", "k"}, {1, 2, "k", "k"}};
+
+  auto result = OptimizeDistributedTree(job);
+
+  ASSERT_TRUE(isolated.HasValue());
+  EXPECT_EQ(isolated.Value().rule, "broadcast");
+  ASSERT_TRUE(result.HasValue());
+  const auto& steps = result.Value().steps;
+  ASSERT_EQ(steps.size(), 2U);
+  EXPECT_EQ(steps.front().exchange.rule, "shuffle");
+  EXPECT_DOUBLE_EQ(steps.back().exchange.network_bytes, 60000);
+  job.edges[1].left = 2;
+  EXPECT_FALSE(OptimizeDistributedTree(job).HasValue());
+}
+
+TEST(CascadesTest, DistributedCostsCompareTrafficFanoutAndPlacement) {
+  DistributedStage job;
+  job.inputs.resize(2);
+  job.inputs[0] = {"orders", "cust_id", Distribution::kPartitioned,
+                   10000,    24,        152};
+  job.inputs[1] = {"customer", "id", Distribution::kPartitioned, 100, 16, 144};
+  job.ranks = 4;
+  job.broadcast_budget = 1600;
+
+  auto broadcast = OptimizeDistributedJoin(job);
+  job.broadcast_budget = 1599;
+  auto shuffle = OptimizeDistributedJoin(job);
+  job.inputs[0].placement = Distribution::kHash;
+  auto one_side = OptimizeDistributedJoin(job);
+  job.inputs[1].placement = Distribution::kHash;
+  auto colocated = OptimizeDistributedJoin(job);
+
+  ASSERT_TRUE(broadcast.HasValue());
+  EXPECT_EQ(broadcast.Value().build, 1U);
+  EXPECT_EQ(broadcast.Value().motion[1], Motion::kBroadcast);
+  EXPECT_DOUBLE_EQ(broadcast.Value().network_bytes, 4800);
+  ASSERT_TRUE(shuffle.HasValue());
+  EXPECT_EQ(shuffle.Value().rule, "shuffle");
+  EXPECT_DOUBLE_EQ(shuffle.Value().network_bytes, 181200);
+  ASSERT_TRUE(one_side.HasValue());
+  EXPECT_EQ(one_side.Value().motion[0], Motion::kLocal);
+  EXPECT_EQ(one_side.Value().motion[1], Motion::kShuffle);
+  EXPECT_DOUBLE_EQ(one_side.Value().network_bytes, 1200);
+  ASSERT_TRUE(colocated.HasValue());
+  EXPECT_EQ(colocated.Value().rule, "colocated");
+  EXPECT_DOUBLE_EQ(colocated.Value().network_bytes, 0);
+  EXPECT_LT(colocated.Value().cost, one_side.Value().cost);
+}
+
+TEST(CascadesTest, DistributedGatherAndReplicationAreDistinctMemoRequirements) {
+  DistributedStage job;
+  job.inputs.resize(2);
+  job.inputs[0] = {"a", "k", Distribution::kPartitioned, 1000, 8, 136};
+  job.inputs[1] = {"b", "k", Distribution::kPartitioned, 1000, 8, 136};
+  job.ranks = 3;
+  job.broadcast_budget = 1U << 20;
+  PhysicalProperties hash, single;
+  hash.distribution = Distribution::kHash;
+  single.distribution = Distribution::kSingle;
+
+  auto balanced = OptimizeDistributedJoin(job);
+  job.stream_cost = 100000;
+  auto gather = OptimizeDistributedJoin(job);
+  job.inputs[0].placement = Distribution::kReplicated;
+  auto local = OptimizeDistributedJoin(job);
+  job.ranks = 0;
+
+  EXPECT_NE(hash.Key(), single.Key());
+  ASSERT_TRUE(balanced.HasValue());
+  EXPECT_EQ(balanced.Value().rule, "shuffle");
+  ASSERT_TRUE(gather.HasValue());
+  EXPECT_EQ(gather.Value().rule, "gather");
+  EXPECT_EQ(gather.Value().motion[0], Motion::kGather);
+  EXPECT_EQ(gather.Value().motion[1], Motion::kGather);
+  ASSERT_TRUE(local.HasValue());
+  EXPECT_EQ(local.Value().rule, "colocated");
+  EXPECT_EQ(local.Value().build, 0U);
+  EXPECT_FALSE(OptimizeDistributedJoin(job).HasValue());
+}
+
 TEST(CascadesTest, ReconsidersParentAfterChildAlternativeAppears) {
   Memo memo;
   const auto leaf = memo.Build({"t"});

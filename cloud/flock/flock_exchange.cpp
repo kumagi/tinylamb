@@ -12,7 +12,9 @@
 #include "cloud/flock/flock_grpc_includes.hpp"
 #include "common/container_util.hpp"
 #include "common/exception_status.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/unwind_guard.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb::flock {
@@ -21,7 +23,7 @@ struct FlockExchange::ChannelBox {
   std::mutex mu;
   std::condition_variable cv, space_cv;
   std::deque<proto::ExchangePacket> queue;
-  size_t queued_bytes{0};
+  QueryMemoryCharge queued;
   uint32_t ended_peers{0};
   bool failed{false};
   std::string error;
@@ -64,8 +66,18 @@ void FailChannelBox(const std::shared_ptr<FlockExchange::ChannelBox>& box,
 template <class Pred>
 Status WaitBox(FlockExchange::ChannelBox* box, std::unique_lock<std::mutex>& lk,
                std::condition_variable& wait_cv,
-               std::condition_variable& other_cv, Pred pred, const char* msg) {
-  if (!wait_cv.wait_for(lk, kFlockRpcTimeout, pred)) {
+               std::condition_variable& other_cv, Pred pred, const char* msg,
+               grpc::ServerContext* rpc = nullptr) {
+  // A peer can fail its SQL stage before opening this channel. The coordinator
+  // cancels the outstanding RPCs, so do not wait for an End that cannot arrive.
+  const auto until = std::chrono::steady_clock::now() + kFlockRpcTimeout;
+  while (!pred()) {
+    if (rpc && rpc->IsCancelled()) return Status::kQueryCanceled;
+    auto wake = rpc ? std::min(until, std::chrono::steady_clock::now() +
+                                          std::chrono::milliseconds(100))
+                    : until;
+    if (wait_cv.wait_until(lk, wake, pred)) break;
+    if (wake < until) continue;
     box->failed = true;
     box->error = msg;
     other_cv.notify_all();
@@ -80,7 +92,8 @@ Status WaitBox(FlockExchange::ChannelBox* box, std::unique_lock<std::mutex>& lk,
 }
 
 Status PopBoxPacket(FlockExchange::ChannelBox* box, uint32_t expected_peers,
-                    proto::ExchangePacket* out, bool* done) {
+                    proto::ExchangePacket* out, bool* done,
+                    grpc::ServerContext* rpc) {
   *done = false;
   std::unique_lock<std::mutex> lk(box->mu);
   for (;;) {
@@ -90,12 +103,11 @@ Status PopBoxPacket(FlockExchange::ChannelBox* box, uint32_t expected_peers,
           return !box->queue.empty() || box->ended_peers >= expected_peers ||
                  box->failed;
         },
-        "exchange wait timeout"));
+        "exchange wait timeout", rpc));
     if (!box->queue.empty()) {
       *out = std::move(box->queue.front());
       box->queue.pop_front();
-      box->queued_bytes -=
-          std::min(box->queued_bytes, std::max<size_t>(1, PacketBytes(*out)));
+      box->queued.Release(std::max<size_t>(1, PacketBytes(*out)));
       box->space_cv.notify_one();
       return Status::kSuccess;
     }
@@ -137,7 +149,12 @@ class PeerSender {
     writer_->WritesDone();
     grpc::Status st = writer_->Finish();
     if (!st.ok() || !ack_.ok()) {
-      return IoErr("finish: " + st.error_message() + " " + ack_.error());
+      // Preserve a peer's execution error even when this stream finishes
+      // before its ExecuteQuery RPC reaches the coordinator.
+      return StatusError(st.ok() ? InferStatusCodeFromMessage(
+                                       ack_.error(), StatusCode::kIOError)
+                                 : MapGrpcErrorCode(st, StatusCode::kIOError),
+                         "finish: " + st.error_message() + " " + ack_.error());
     }
     return bytes_sent_;
   }
@@ -223,13 +240,13 @@ Status FlockExchange::OnIncomingPacket(proto::ExchangePacket packet) {
         box.get(), lk, box->space_cv, box->cv,
         [&]() {
           return packet.is_end() || box->failed ||
-                 box->queued_bytes < kMaxBoxQueuedBytes;
+                 box->queued.Bytes() < kMaxBoxQueuedBytes;
         },
         "exchange backpressure timeout"));
     if (packet.is_end()) {
       box->ended_peers++;
     } else {
-      box->queued_bytes += pkt_bytes;
+      if (!box->queued.TryAdd(pkt_bytes)) return Status::kMemoryLimitExceeded;
       box->queue.push_back(std::move(packet));
     }
   }
@@ -241,18 +258,24 @@ Status FlockExchange::RunWithReceiver(uint64_t attempt,
                                       const std::string& channel,
                                       uint32_t expected_peers,
                                       const PacketFn& on_packet,
-                                      const std::function<Status()>& send_fn) {
+                                      const std::function<Status()>& send_fn,
+                                      grpc::ServerContext* rpc) {
   if (expected_peers == 0) {
     UnwindGuard cleanup([&]() { EraseBox(attempt, channel); });
     return send_fn();
   }
   auto box = GetOrCreateBox(attempt, channel);
   Status recv_status = Status::kSuccess;
+  auto* parent = OocQueryScope::CurrentScope();
+  const auto deadline = ThreadStatementDeadlineNs();
+  const auto* cancel = ThreadStatementCancelFlag();
   std::thread receiver([&]() {
+    ScopedStatementDeadline guard(deadline, cancel);
+    InheritedOocQueryScope inherited(parent);
     try {
       for (proto::ExchangePacket pkt;;) {
         bool done = false;
-        Status st = PopBoxPacket(box.get(), expected_peers, &pkt, &done);
+        Status st = PopBoxPacket(box.get(), expected_peers, &pkt, &done, rpc);
         if (st.ok() && !done) {
           st = on_packet(std::move(pkt));
         }
@@ -265,7 +288,7 @@ Status FlockExchange::RunWithReceiver(uint64_t attempt,
       recv_status = StatusFromCurrentException("exchange receiver failed");
     }
     if (!recv_status.ok()) {
-      FailBox(attempt, channel, recv_status.GetMessage());
+      FailBox(attempt, channel, ToString(recv_status));
     }
   });
   UnwindGuard cleanup([&]() {
@@ -274,9 +297,14 @@ Status FlockExchange::RunWithReceiver(uint64_t attempt,
     }
     EraseBox(attempt, channel);
   });
-  Status send_status = send_fn();
+  Status send_status;
+  try {
+    send_status = send_fn();
+  } catch (...) {
+    send_status = StatusFromCurrentException("exchange sender failed");
+  }
   if (!send_status.ok()) {
-    FailBox(attempt, channel, send_status.GetMessage());
+    FailBox(attempt, channel, ToString(send_status));
   }
   receiver.join();
   EraseBox(attempt, channel);
@@ -287,8 +315,8 @@ Status FlockExchange::RunWithReceiver(uint64_t attempt,
 
 StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
     uint64_t attempt, const std::string& channel, bool gather_to_0,
-    std::optional<size_t> key_col, const RowProducer& produce_row,
-    const RowConsumer& on_row) {
+    std::optional<size_t> key_col, const Pump& pump, const RowConsumer& on_row,
+    grpc::ServerContext* rpc) {
   ExchangeCounters counters;
   std::mutex sink_mu;
   auto emit_local = [&](Row&& r) -> Status {
@@ -300,8 +328,6 @@ StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
   };
 
   uint64_t remote_rows = 0, remote_bytes = 0;
-  std::vector<Row> decoded;
-  decoded.reserve(kMaxBlockRows);
   auto on_packet = [&](proto::ExchangePacket&& pkt) -> Status {
     if (!pkt.has_block_frame()) {
       return Status::kSuccess;
@@ -309,32 +335,25 @@ StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
     const auto& frame = pkt.block_frame();
     remote_rows += frame.row_count();
     remote_bytes += frame.row_block().size();
-    decoded.clear();
+    uint32_t decoded = 0;
     RowBlockCursor cursor;
     RETURN_IF_FAIL(cursor.Open(frame.row_block()));
+    std::scoped_lock lk(sink_mu);
     for (Row r;;) {
       ASSIGN_OR_RETURN(bool, has, cursor.Next(r));
       if (!has) {
         break;
       }
-      decoded.push_back(std::move(r));
+      ++decoded;
+      RETURN_IF_FAIL(on_row(std::move(r)));
     }
-    std::scoped_lock lk(sink_mu);
-    for (auto& dr : decoded) {
-      RETURN_IF_FAIL(on_row(std::move(dr)));
-    }
-    return Status::kSuccess;
+    return Require(decoded == frame.row_count(),
+                   "exchange frame row count mismatch");
   };
 
   auto send_fn = [&]() -> Status {
     if (world_size_ == 1 || (gather_to_0 && rank_ == 0)) {
-      for (Row row;;) {
-        ASSIGN_OR_RETURN(bool, has, produce_row(row));
-        if (!has) {
-          return Status::kSuccess;
-        }
-        RETURN_IF_FAIL(emit_local(std::move(row)));
-      }
+      return pump(emit_local);
     }
     std::vector<std::unique_ptr<PeerSender>> senders(world_size_);
     for (uint32_t d = 0; d < world_size_; ++d) {
@@ -352,7 +371,7 @@ StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
     });
     struct Buf {
       std::vector<Row> rows;
-      size_t bytes{0};
+      ExchangeBufferCharge charge;
       uint64_t sent{0};
     };
     std::vector<Buf> bufs(key_col ? world_size_ : 1);
@@ -393,35 +412,31 @@ StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
         }
       }
       b.rows.clear();
-      b.bytes = 0;
+      b.charge.ReleaseAll();
       return Status::kSuccess;
     };
 
-    for (Row row;;) {
-      ASSIGN_OR_RETURN(bool, has, produce_row(row));
-      if (!has) {
-        break;
-      }
+    RETURN_IF_FAIL(pump([&](Row&& row) -> Status {
       size_t target = 0;
       if (key_col) {
         RETURN_IF_FAIL(Require(*key_col < row.Count(), "scatter key range"));
         RETURN_IF_FAIL(
             TakeInto(GroupOwner(row[*key_col], world_size_), target));
         if (target == rank_) {
-          RETURN_IF_FAIL(emit_local(std::move(row)));
-          continue;
+          return emit_local(std::move(row));
         }
       }
       auto& b = bufs[target];
-      if (b.rows.capacity() == 0) {
-        b.rows.reserve(kMaxBlockRows);
-      }
-      b.bytes += EstimateRowMemoryBytes(row);
-      b.rows.push_back(std::move(row));
-      if (b.bytes >= kMaxBlockBytes || b.rows.size() >= kMaxBlockRows) {
+      const size_t bytes = EstimateRowBytesFast(row);
+      if (!b.charge.TryAdd(bytes)) {
         RETURN_IF_FAIL(flush_idx(target));
+        if (!b.charge.TryAdd(bytes)) return Status::kMemoryLimitExceeded;
       }
-    }
+      b.rows.push_back(std::move(row));
+      if (b.charge.Bytes() >= kMaxBlockBytes || b.rows.size() >= kMaxBlockRows)
+        return flush_idx(target);
+      return Status::kSuccess;
+    }));
     for (size_t i = 0; i < bufs.size(); ++i) {
       RETURN_IF_FAIL(flush_idx(i));
     }
@@ -439,7 +454,7 @@ StatusOr<ExchangeCounters> FlockExchange::ExchangeBlocks(
 
   RETURN_IF_FAIL(RunWithReceiver(
       attempt, channel, (gather_to_0 && rank_ != 0) ? 0 : (world_size_ - 1),
-      on_packet, send_fn));
+      on_packet, send_fn, rpc));
   counters.received_rows += remote_rows;
   counters.peer_bytes_received += remote_bytes;
   return counters;
@@ -449,7 +464,7 @@ Status FlockExchange::RunControlExchange(
     uint64_t attempt, const std::string& channel, bool gather_to_0,
     uint64_t local_count, const PacketFn& on_packet,
     const std::function<Status(proto::ExchangePacket&, uint64_t*)>& make_pkt,
-    ExchangeCounters* counters) {
+    ExchangeCounters* counters, grpc::ServerContext* rpc) {
   const bool recv = !gather_to_0 || rank_ == 0;
   const bool sends = !gather_to_0 || rank_ != 0;
   if (counters != nullptr) {
@@ -476,7 +491,8 @@ Status FlockExchange::RunControlExchange(
     for (uint32_t d = 0; d < world_size_; ++d) {
       if (d != rank_ && (!gather_to_0 || d == 0)) {
         PeerSender sender(stubs_[d].get(), attempt, channel, rank_);
-        if (bytes > 0) {
+        // An empty exact domain is a real filter with a zero-byte proto.
+        if (local_count > 0) {
           proto::ExchangePacket copy = pkt;
           RETURN_IF_FAIL(sender.WritePkt(copy, bytes, "control write failed"));
         }
@@ -487,7 +503,7 @@ Status FlockExchange::RunControlExchange(
     return Status::kSuccess;
   };
   RETURN_IF_FAIL(RunWithReceiver(attempt, channel, recv ? world_size_ - 1 : 0,
-                                 on_packet, send_fn));
+                                 on_packet, send_fn, rpc));
   if (counters != nullptr) {
     counters->peer_bytes_sent += sent_bytes;
   }
@@ -496,7 +512,8 @@ Status FlockExchange::RunControlExchange(
 
 StatusOr<std::vector<Row>> FlockExchange::ExchangeRows(
     uint64_t attempt, const std::string& channel, bool gather_to_0,
-    const std::vector<Row>& local_rows, ExchangeCounters* counters) {
+    const std::vector<Row>& local_rows, ExchangeCounters* counters,
+    grpc::ServerContext* rpc) {
   std::vector<Row> all;
   if (!gather_to_0 || rank_ == 0) {
     all = local_rows;
@@ -529,7 +546,7 @@ StatusOr<std::vector<Row>> FlockExchange::ExchangeRows(
   };
   RETURN_IF_FAIL(RunControlExchange(attempt, channel, gather_to_0,
                                     local_rows.size(), on_pkt, make_pkt,
-                                    counters));
+                                    counters, rpc));
   if (counters != nullptr) {
     if (!gather_to_0 || rank_ == 0) {
       counters->received_rows += all.size() - local_rows.size();
@@ -541,7 +558,8 @@ StatusOr<std::vector<Row>> FlockExchange::ExchangeRows(
 
 StatusOr<FlockDomainFilter> FlockExchange::BroadcastDomainFilter(
     uint64_t attempt, const std::string& channel,
-    const FlockDomainFilter& local_filter, ExchangeCounters* counters) {
+    const FlockDomainFilter& local_filter, ExchangeCounters* counters,
+    grpc::ServerContext* rpc) {
   FlockDomainFilter combined = local_filter;
   uint64_t remote_bytes = 0, received = 0;
   auto on_pkt = [&](proto::ExchangePacket&& pkt) -> Status {
@@ -558,7 +576,7 @@ StatusOr<FlockDomainFilter> FlockExchange::BroadcastDomainFilter(
     return Status::kSuccess;
   };
   RETURN_IF_FAIL(RunControlExchange(attempt, channel, false, 1, on_pkt,
-                                    make_pkt, counters));
+                                    make_pkt, counters, rpc));
   if (counters != nullptr) {
     counters->received_rows += received;
     counters->peer_bytes_received += remote_bytes;

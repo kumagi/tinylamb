@@ -239,12 +239,16 @@ class ScopedDb {
     return true;
   }
 
+  // Release the file lock while another reader prepares a snapshot. The
+  // scope retains cleanup ownership even if reopening fails.
+  void Close() { db_.reset(); }
+
   // Clean shutdown + reopen: the Database destructor runs its normal
   // shutdown path (final checkpoint / compacted block file / WAL close), and
   // the reopen must see exactly the committed state.  Callers must have
   // ended every transaction first.
   bool CloseAndReopen() {
-    db_.reset();
+    Close();
     StatusOr<std::unique_ptr<Database>> reopened = Database::Create(name_);
     last_reopen_status_ = reopened.GetStatus();
     if (!reopened.HasValue()) {

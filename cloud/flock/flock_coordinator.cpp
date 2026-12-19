@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <filesystem>
 
+#include "cloud/flock/flock_exchange.hpp"
 #include "cloud/flock/flock_grpc_includes.hpp"
 #include "cloud/flock/flock_proto_util.hpp"
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 
 namespace tinylamb::flock {
 
@@ -77,7 +80,8 @@ Status FlockCoordinator::LoadClusterRanks(
     const std::function<void(uint32_t, proto::LoadDatabaseRequest*)>& fill) {
   RETURN_IF_FAIL(ValidateCluster());
   const uint32_t n = WorldSize();
-  std::vector<proto::TableMeta> rank0_metas;
+  tables_.clear();
+  std::vector<FlockPlanner::TableMap> catalogs(n);
   auto load_one = [&](uint32_t r) -> Status {
     proto::LoadDatabaseRequest req;
     req.set_rank(r);
@@ -86,9 +90,9 @@ Status FlockCoordinator::LoadClusterRanks(
     proto::LoadDatabaseResponse resp;
     RETURN_IF_FAIL(CallRankRpc(stubs_[r].get(), op, r, req, &resp,
                                &proto::FlockNode::Stub::LoadDatabase));
-    if (r == 0) {
-      rank0_metas.assign(resp.tables().begin(), resp.tables().end());
-    }
+    if (resp.rank() != r) return Inv("unexpected catalog rank");
+    catalogs[r] = FlockPlanner::BuildTableMap(
+        {resp.tables().begin(), resp.tables().end()});
     return Status::kSuccess;
   };
   if (seq) {
@@ -99,8 +103,35 @@ Status FlockCoordinator::LoadClusterRanks(
   } else {
     RETURN_IF_FAIL(RunAllRanksParallel(n, load_one));
   }
-  tables_ = FlockPlanner::BuildTableMap(rank0_metas);
-  return ConnectTopology();
+  for (auto& [name, meta] : catalogs.front()) {
+    uint64_t rows = 0;
+    for (const auto& catalog : catalogs) {
+      const auto it = catalog.find(name);
+      if (it == catalog.end()) return Inv("missing table on rank: " + name);
+      const auto& peer = it->second;
+      if (peer.full_snapshot() != meta.full_snapshot() ||
+          peer.sharded() != meta.sharded() ||
+          peer.replicated() != meta.replicated() ||
+          !std::ranges::equal(peer.hash_keys(), meta.hash_keys()) ||
+          !std::ranges::equal(peer.columns(), meta.columns()) ||
+          !std::ranges::equal(peer.shuffle_key_columns(),
+                              meta.shuffle_key_columns()))
+        return Inv("inconsistent rank placement or columns: " + name);
+      for (const auto& col : meta.columns())
+        if (!peer.value_types().contains(col) ||
+            !meta.value_types().contains(col) ||
+            peer.value_types().at(col) != meta.value_types().at(col) ||
+            !peer.column_types().contains(col) ||
+            peer.column_types().at(col) != meta.column_types().at(col))
+          return Inv("inconsistent rank types: " + name);
+      if (__builtin_add_overflow(rows, peer.shard_rows(), &rows))
+        return Inv("shard row count overflow");
+    }
+    if (rows) meta.set_rows(rows);
+  }
+  RETURN_IF_FAIL(ConnectTopology());
+  tables_ = std::move(catalogs.front());
+  return Status::kSuccess;
 }
 
 Status FlockCoordinator::PrepareCluster(
@@ -145,13 +176,59 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
   const uint32_t n = WorldSize();
 
   struct PendingRpc {
-    using Reader = grpc::ClientAsyncResponseReader<proto::ExecuteQueryResponse>;
+    using Reader = grpc::ClientAsyncReader<proto::ExecuteQueryResponse>;
     grpc::ClientContext ctx;
     proto::ExecuteQueryRequest req;
     proto::ExecuteQueryResponse resp;
     grpc::Status grpc_st;
     std::unique_ptr<Reader> rdr;
-    bool done{false};
+    enum class Phase { Start, Read, Finish, Done } phase{Phase::Start};
+    std::vector<Row> rows;
+    proto::ExecutionStats stats;
+    bool terminal{false};
+    size_t received_bytes{0};
+    ExchangeBufferCharge charge;
+
+    Status Consume(uint32_t rank, uint64_t attempt) {
+      if (resp.attempt() != attempt || terminal)
+        return StatusError(StatusCode::kCorrupt, "unexpected result frame");
+      if (!resp.ok())
+        return MakeFlockRpcError("ExecuteQuery", rank, grpc_st, resp.error(),
+                                 StatusCode::kRuntimeError);
+      if (!resp.has_result_chunks() ||
+          (!resp.has_stats() && resp.result_chunks().empty()))
+        return StatusError(StatusCode::kCorrupt, "invalid result stream");
+      std::string_view bytes = resp.result_chunks();
+      // Keep the previous per-rank result limit across all frames.
+      if (bytes.size() > kMaxGrpcMessageBytes - received_bytes)
+        return Status::kMemoryLimitExceeded;
+      received_bytes += bytes.size();
+      while (!bytes.empty()) {
+        QueryMemoryCharge scratch;
+        DataChunk chunk;
+        RETURN_IF_FAIL(
+            DecodeDataChunk(&bytes, &chunk,
+                            {.max_decoded_bytes = kMaxGrpcMessageBytes,
+                             .populate_zone_maps = false,
+                             .charge = &scratch}));
+        if (!chunk.Size())
+          return StatusError(StatusCode::kCorrupt, "empty result chunk");
+        for (size_t i = 0; i < chunk.Size(); i++) {
+          Row row = chunk.RowAt(i);
+          if (req.plan().has_leading_constant())
+            row.values_.insert(row.values_.begin(),
+                               ProtoToValue(req.plan().leading_constant()));
+          if (!charge.TryAdd(EstimateRowBytesFast(row)))
+            return Status::kMemoryLimitExceeded;
+          rows.push_back(std::move(row));
+        }
+      }
+      if (resp.has_stats()) {
+        terminal = true;
+        stats.Swap(resp.mutable_stats());
+      }
+      return Status::kSuccess;
+    }
   };
   grpc::CompletionQueue cq;
   std::vector<PendingRpc> rpcs(n);
@@ -162,31 +239,42 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
     if (!transfer_mode_override.empty()) {
       rpcs[r].req.set_transfer_mode_override(transfer_mode_override);
     }
-    rpcs[r].rdr =
-        stubs_[r]->PrepareAsyncExecuteQuery(&rpcs[r].ctx, rpcs[r].req, &cq);
-    rpcs[r].rdr->StartCall();
-    rpcs[r].rdr->Finish(&rpcs[r].resp, &rpcs[r].grpc_st, &rpcs[r]);
+    rpcs[r].rdr = stubs_[r]->PrepareAsyncExecuteQueryStream(&rpcs[r].ctx,
+                                                            rpcs[r].req, &cq);
+    rpcs[r].rdr->StartCall(&rpcs[r]);
   }
 
+  // One outstanding operation per rank. Drain every Finish, including
+  // cancelled peers, before destroying contexts or publishing any rows.
+  using Phase = PendingRpc::Phase;
   Status first_err = Status::kSuccess;
   void* tag = nullptr;
   bool cq_ok = false;
-  for (uint32_t done = 0; done < n && cq.Next(&tag, &cq_ok); ++done) {
-    const auto* rpc = static_cast<const PendingRpc*>(tag);
-    if (rpc < rpcs.data() || rpc >= rpcs.data() + n) {
-      continue;
+  for (uint32_t done = 0; done < n && cq.Next(&tag, &cq_ok);) {
+    auto& rpc = *static_cast<PendingRpc*>(tag);
+    const auto idx = static_cast<uint32_t>(&rpc - rpcs.data());
+    Status status = Status::kSuccess;
+    if (rpc.phase == Phase::Finish) {
+      rpc.phase = Phase::Done;
+      ++done;
+      if (!cq_ok || !rpc.grpc_st.ok())
+        status = MakeFlockRpcError("ExecuteQuery", idx, rpc.grpc_st, {},
+                                   StatusCode::kRuntimeError);
+      else if (!rpc.terminal)
+        status = StatusError(StatusCode::kCorrupt, "missing result trailer");
+    } else if (!cq_ok) {
+      rpc.phase = Phase::Finish;
+      rpc.rdr->Finish(&rpc.grpc_st, tag);
+    } else {
+      if (rpc.phase == Phase::Read && first_err.ok())
+        status = RunExceptionSafe([&] { return rpc.Consume(idx, attempt); });
+      rpc.phase = Phase::Read;
+      rpc.rdr->Read(&rpc.resp, tag);
     }
-    const auto idx = static_cast<uint32_t>(rpc - rpcs.data());
-    rpcs[idx].done = true;
-    if (first_err.ok() && (!rpcs[idx].grpc_st.ok() || !rpcs[idx].resp.ok())) {
-      first_err =
-          MakeFlockRpcError("ExecuteQuery", idx, rpcs[idx].grpc_st,
-                            rpcs[idx].resp.error(), StatusCode::kRuntimeError);
-      for (uint32_t o = 0; o < n; ++o) {
-        if (o != idx && !rpcs[o].done) {
-          rpcs[o].ctx.TryCancel();
-        }
-      }
+    if (first_err.ok() && !status.ok()) {
+      first_err = std::move(status);
+      for (auto& peer : rpcs)
+        if (peer.phase != Phase::Done) peer.ctx.TryCancel();
     }
   }
   cq.Shutdown();
@@ -195,13 +283,15 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
   RETURN_IF_FAIL(first_err);
 
   QueryResult out;
-  int64_t mapped = 0, received = 0, sent_b = 0, recv_b = 0, count_sum = 0;
-  const bool join_cnt =
-      plan.strategy() == "shards-join" && plan.join_plan().count_only();
+  if (plan.has_group_exchange()) out.exchanges.push_back(plan.group_exchange());
+  if (plan.has_join_plan())
+    out.exchanges.push_back(plan.join_plan().exchange());
+  for (auto index : plan.transfer_plan().join_order())
+    out.exchanges.push_back(plan.transfer_plan().edges(index).exchange());
+  int64_t mapped = 0, received = 0, sent_b = 0, recv_b = 0;
   out.worker_stats.reserve(n);
   for (uint32_t r = 0; r < n; ++r) {
-    const auto& resp = rpcs[r].resp;
-    const auto& st = resp.stats();
+    const auto& st = rpcs[r].stats;
     if (st.mapped_rows() != st.cross_rows() + st.local_rows()) {
       return StatusError(StatusCode::kCorrupt, "bad shuffle counters");
     }
@@ -213,36 +303,40 @@ StatusOr<QueryResult> FlockCoordinator::ExecutePlan(
       out.strategy = st.effective_strategy().empty() ? plan.strategy()
                                                      : st.effective_strategy();
     }
-    out.worker_stats.push_back(st);
-    if (join_cnt) {
-      if (resp.rows_size() != 1 || resp.rows(0).values_size() != 1) {
-        return StatusError(StatusCode::kCorrupt, "missing JOIN count");
-      }
-      count_sum += resp.rows(0).values(0).int_value();
-    } else {
-      for (const auto& pr : resp.rows()) {
-        out.rows.push_back(ProtoToRow(pr));
-      }
+    const size_t start = out.rows.size();
+    auto& rows = rpcs[r].rows;
+    if (out.rows.empty()) {
+      out.rows = std::move(rows);
+    } else if (!rows.empty()) {
+      RETURN_IF_FAIL(RunAllocSafe([&] {
+        out.rows.insert(out.rows.end(), std::make_move_iterator(rows.begin()),
+                        std::make_move_iterator(rows.end()));
+      }));
     }
+    // Only rank zero may return the reduced count.
+    if (plan.strategy() == "shards-join" && plan.join_plan().count_only()) {
+      const size_t slot = plan.has_leading_constant() ? 1 : 0;
+      if (out.rows.size() - start != (r == 0 ? 1U : 0U) ||
+          (r == 0 && (out.rows[start].Count() != slot + 1 ||
+                      out.rows[start][slot].type != ValueType::kInt64)))
+        return StatusError(StatusCode::kCorrupt, "invalid reduced JOIN count");
+    }
+    out.worker_stats.push_back(st);
   }
   if (mapped != received || sent_b != recv_b) {
     return StatusError(StatusCode::kCorrupt, "shuffle conservation mismatch");
-  }
-  if (join_cnt) {
-    out.rows.push_back(Row({Value(count_sum)}));
   }
   out.wall_us = ElapsedUs(t0);
   return out;
 }
 
 StatusOr<QueryResult> FlockCoordinator::CompileAndExecute(
-    const std::string& sql, const PlannerOptions& opt, CompileFn fn,
-    bool pass_mode) {
+    const std::string& sql, const PlannerOptions& opt, CompileFn fn) {
   RETURN_IF_FAIL(ValidateCluster());
   PlannerOptions o = opt;
   o.world_size = WorldSize();
   ASSIGN_OR_RETURN(proto::QueryPlan, plan, fn(sql, tables_, o));
-  return ExecutePlan(plan, pass_mode ? o.transfer_mode : "");
+  return ExecutePlan(plan);
 }
 
 StatusOr<QueryResult> FlockCoordinator::ExecuteSql(const std::string& sql,
@@ -255,7 +349,7 @@ StatusOr<QueryResult> FlockCoordinator::ExecuteJoinSql(
 }
 StatusOr<QueryResult> FlockCoordinator::ExecuteTransferSql(
     const std::string& sql, const PlannerOptions& opt) {
-  return CompileAndExecute(sql, opt, FlockPlanner::CompileTransferPlan, true);
+  return CompileAndExecute(sql, opt, FlockPlanner::CompileTransferPlan);
 }
 
 void FlockCoordinator::ShutdownAll() {
