@@ -148,7 +148,9 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
       stats = stats.ScaleCardinality(emitted);
     } else {
       transparent &= op.op == HighOp::kAlias || op.op == HighOp::kFilter ||
-                     (op.op == HighOp::kDistinct && op.columns.empty());
+                     (op.op == HighOp::kDistinct && op.Distinct() &&
+                      op.Distinct()->KeySlots().empty() &&
+                      op.Distinct()->Readers().empty());
       if (op.schema.ColumnCount() != stats.Columns())
         stats = plan_detail::MakeSchemaStats(op.schema, stats.Rows());
     }
@@ -332,7 +334,7 @@ HighProgram::Tail PipelineLowering::BindOutput(
   };
   if (options.apply_post_distinct && (!plan || !plan->EnforcesDistinct())) {
     auto& n = append(HighOp::kDistinct);
-    n.key_slots = options.post_distinct_key_cols;
+    n.attrs.emplace<LambDistinct>().keys = options.post_distinct_key_cols;
   }
   if (!options.post_sort_keys.empty() || options.post_limit ||
       options.post_offset) {
@@ -769,10 +771,12 @@ size_t Importer::Add(const Plan& binding) {
       break;
     }
     case Kind::kDistinct:
-      node.readers = static_cast<const DistinctPlan*>(p)->DistinctOn();
+      node.attrs.emplace<LambDistinct>().keys =
+          static_cast<const DistinctPlan*>(p)->DistinctOn();
       input(static_cast<const DistinctPlan*>(p)->Child());
       break;
     case Kind::kSortDistinct:
+      node.attrs.emplace<LambDistinct>();
       input(static_cast<const SortDistinctPlan*>(p)->Child());
       break;
     case Kind::kAggregation: {

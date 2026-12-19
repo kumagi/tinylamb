@@ -1310,6 +1310,7 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
   auto append = [&](HighOp op, const Schema& schema) -> auto& {
     auto& n = tail.emplace_back();
     n.op = op;
+    if (op == HighOp::kDistinct) n.attrs.emplace<LambDistinct>();
     n.schema = schema;
     return n;
   };
@@ -1472,7 +1473,7 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
                             k.collation, k.column_slot});
   }
   if (on)
-    append(HighOp::kDistinct, projected).key_slots =
+    append(HighOp::kDistinct, projected).Distinct()->keys =
         std::move(prep->distinct_on_slots);
   if (sort || on)
     append(HighOp::kMap, prep->final_schema).columns =

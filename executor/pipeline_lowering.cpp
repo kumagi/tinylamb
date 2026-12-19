@@ -1198,7 +1198,8 @@ void VisitOperands(LambOp& n, F visit) {
       for (auto& key : *list) visit(key.expression);
   if (const auto* window = n.Window())
     for (const auto& output : window->spec->outputs) visit(output.expression);
-  for (auto& expr : n.readers) visit(expr);
+  if (const auto* distinct = n.Distinct())
+    for (const auto& expr : distinct->Readers()) visit(expr);
   if (n.Scan() && (n.Scan()->where || !n.Scan()->select.empty())) {
     auto scan = make_shared<HighScan>(*n.Scan());
     visit(scan->where);
@@ -1946,9 +1947,12 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kDistinct) {
     RETURN_IF_FAIL(lower.Input(out));
-    const string label = ins.key_slots.empty() ? "Distinct" : "DistinctOn";
-    auto sink = MakeState<OocDistinctSink>(graph, out->schema, ins.key_slots,
-                                           label, ins.readers, ins.ordered);
+    const auto& distinct = *ins.Distinct();
+    const string label =
+        distinct.KeySlots().empty() ? "Distinct" : "DistinctOn";
+    auto sink =
+        MakeState<OocDistinctSink>(graph, out->schema, distinct.KeySlots(),
+                                   label, distinct.Readers(), distinct.ordered);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
                                        ins.schema, false, ins.Completion(id));
   }
@@ -3065,7 +3069,9 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
     bind_list(order->keys);
     bind_list(order->suffix);
   }
-  for (auto& reader : node.readers) reader = bind(reader);
+  if (auto* distinct = node.Distinct())
+    if (auto* list = std::get_if<LambDistinct::Expressions>(&distinct->keys))
+      for (auto& reader : *list) reader = bind(reader);
   if (auto prior = node.Reduction()) {
     auto local = make_shared<LambReduction>(*prior);
     if (prior->spec) {

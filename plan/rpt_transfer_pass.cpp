@@ -149,7 +149,9 @@ struct TransferAnalysis {
       }
       case HighOp::kDistinct:
       case HighOp::kUniqueAdjacent:
-        if (!node.readers.empty() || !node.key_slots.empty()) return boundary();
+        if (!node.Distinct()->Readers().empty() ||
+            !node.Distinct()->KeySlots().empty())
+          return boundary();
         return TraceOrigins(child(), comp, nullptr);
       case HighOp::kMap:
       case HighOp::kReduce: {

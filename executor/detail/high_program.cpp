@@ -279,7 +279,8 @@ bool LambOp::ContainsParameterSlots() const {
     return ContainsParameterSlot(item.expression);
   };
   if (ContainsParameterSlot(predicate) ||
-      std::ranges::any_of(readers, ContainsParameterSlot))
+      (Distinct() &&
+       std::ranges::any_of(Distinct()->Readers(), ContainsParameterSlot)))
     return true;
   if (auto* w = Window();
       w && w->spec && std::ranges::any_of(w->spec->outputs, has_slot))
@@ -342,8 +343,11 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     add(n.live.capacity());
     add(n.projection.capacity(), sizeof(size_t));
     add(n.columns.capacity(), sizeof(NamedExpression) + 96);
-    add(n.readers.capacity() + size_t(bool(n.predicate)),
-        sizeof(Expression) + 96);
+    if (const auto* distinct = n.Distinct()) {
+      add(distinct->KeySlots().capacity(), sizeof(slot_t));
+      add(distinct->Readers().capacity(), sizeof(Expression) + 96);
+    }
+    add(size_t(bool(n.predicate)), sizeof(Expression) + 96);
     if (const auto* order = n.Ordering())
       add(order->keys.capacity() + order->suffix.capacity(),
           sizeof(HighOrderKey) + 96);
@@ -749,6 +753,11 @@ bool ValidOperands(const LambOp& n) {
       return (n.op == HighOp::kSet || arity == 1) &&
              (plain || (n.Ordering() && (n.op == HighOp::kIncrementalSort ||
                                          n.SuffixKeys().empty())));
+    case HighOp::kDistinct:
+      return arity == 1 && n.Distinct() && !n.Distinct()->derived_unique;
+    case HighOp::kUniqueAdjacent:
+      return arity == 1 && n.Distinct() && n.Distinct()->KeySlots().empty() &&
+             n.Distinct()->Readers().empty();
     case HighOp::kWindow:
       return arity == 1 && n.Window() && n.Window()->spec;
     case HighOp::kReduce:
@@ -797,9 +806,13 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
         return invalid("missing order operand");
     }
   }
-  for (auto slot : n.key_slots)
-    if (slot >= input.ColumnCount())
-      return invalid("distinct slot outside input");
+  if (const auto* distinct = n.Distinct()) {
+    for (auto slot : distinct->KeySlots())
+      if (slot >= input.ColumnCount())
+        return invalid("distinct slot outside input");
+    for (const auto& e : distinct->Readers())
+      if (!e) return invalid("missing distinct expression");
+  }
   if (HasJoinKeys(n)) {
     if (n.Join()->left_keys.size() != n.Join()->right_keys.size())
       return invalid("different join key counts");
@@ -1150,9 +1163,10 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
   users_.resize(nodes_.size());
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].origin = {0, i};
-    if (nodes_[i].derived_unique) {
+    if (auto* distinct = nodes_[i].Distinct();
+        distinct && distinct->derived_unique) {
       nodes_[i].op = HighOp::kDistinct;
-      nodes_[i].derived_unique = false;
+      distinct->derived_unique = false;
     }
     const auto& inputs = nodes_[i].inputs;
     for (size_t j = 0; j < inputs.size(); ++j)
@@ -1764,15 +1778,17 @@ void HighProgram::AnalyzeOrder() {
           order.push_back(key);
         }
         break;
-      case HighOp::kDistinct:
-        n.ordered = !keys.empty();
-        if (n.key_slots.empty() && n.readers.empty() &&
+      case HighOp::kDistinct: {
+        auto& distinct = *n.Distinct();
+        distinct.ordered = !keys.empty();
+        if (distinct.KeySlots().empty() && distinct.Readers().empty() &&
             CoversDistinct(n.schema, keys)) {
           n.op = HighOp::kUniqueAdjacent;
-          n.derived_unique = true;
+          distinct.derived_unique = true;
           order = keys;
         }
         break;
+      }
       case HighOp::kWindow:
         n.Window()->ordered = !n.Window()->spec->spill_capable && !keys.empty();
         n.Window()->partition_ordered = CoversPartition(n, input);

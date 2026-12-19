@@ -310,19 +310,41 @@ struct LambCardinality {
 // Region bodies and standalone imports may be replayed with different slots.
 enum class LambBinding { kReusable, kStatement };
 class LambEditor;
+struct LambDistinct {
+  using Slots = std::vector<slot_t>;
+  using Expressions = std::vector<Expression>;
+  // DISTINCT ON is either a list of physical operands or expressions in
+  // the declared input. An empty list means full-row DISTINCT.
+  std::variant<Slots, Expressions> keys;
+  bool ordered{}, derived_unique{};
+
+  [[nodiscard]] const Slots& KeySlots() const {
+    static const Slots empty;
+    if (const auto* p = std::get_if<Slots>(&keys)) return *p;
+    return empty;
+  }
+  [[nodiscard]] const Expressions& Readers() const {
+    static const Expressions empty;
+    if (const auto* p = std::get_if<Expressions>(&keys)) return *p;
+    return empty;
+  }
+};
+
 struct LambOrdering {
   std::vector<HighOrderKey> keys, suffix;
 };
 
 // Exactly one operation payload. A scan, a command and a bound stage
 // cannot coexist on an instruction, including in a copied execution frame.
-using LambAttrs = std::variant<
-    std::monostate, HighCommand, std::shared_ptr<const HighScan>,
-    std::shared_ptr<const HighJoin>, std::shared_ptr<const HighSource>,
-    std::shared_ptr<const OocSharedCteState>,
-    std::shared_ptr<const std::vector<Row>>,
-    std::shared_ptr<const LambReduceSpec>, LambStage,
-    std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow>;
+using LambAttrs =
+    std::variant<std::monostate, HighCommand, std::shared_ptr<const HighScan>,
+                 std::shared_ptr<const HighJoin>,
+                 std::shared_ptr<const HighSource>,
+                 std::shared_ptr<const OocSharedCteState>,
+                 std::shared_ptr<const std::vector<Row>>,
+                 std::shared_ptr<const LambReduceSpec>, LambStage,
+                 std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering,
+                 LambWindow, LambDistinct>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -359,13 +381,10 @@ struct LambOp {
   size_t working_set_bytes{};
   std::vector<NamedExpression> columns;
   std::vector<LambOrderKey> provided_order;
-  bool derived_unique{};
   Expression predicate;
-  std::vector<Expression> readers;
   JoinKind join_kind{JoinKind::kInner};
-  std::vector<slot_t> key_slots;
   size_t limit{}, offset{};
-  bool has_limit{}, ordered{};
+  bool has_limit{};
   bool with_ties{}, predicate_enforced{};
   SetOperationKind set_operation{SetOperationKind::kUnionAll};
   std::string label;
@@ -374,6 +393,12 @@ struct LambOp {
   // Total ordinal mapping when the node only renames/reorders input values.
   std::vector<size_t> projection;
 
+  [[nodiscard]] const LambDistinct* Distinct() const {
+    return std::get_if<LambDistinct>(&attrs);
+  }
+  [[nodiscard]] LambDistinct* Distinct() {
+    return std::get_if<LambDistinct>(&attrs);
+  }
   [[nodiscard]] const LambWindow* Window() const {
     return std::get_if<LambWindow>(&attrs);
   }

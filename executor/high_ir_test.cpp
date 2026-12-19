@@ -3379,6 +3379,28 @@ TEST(HighProgramTest, InvalidAccessOrderIsRejectedBeforePropagation) {
   EXPECT_FALSE(invalid.Valid());
 }
 
+TEST(HighProgramTest, DistinctOperandsAreExclusiveAndCheckedInTheirInput) {
+  auto source = Input("t");
+  LambOp op;
+  op.op = HighOp::kDistinct;
+  op.schema = source->GetSchema();
+  auto& distinct = op.attrs.emplace<LambDistinct>();
+
+  distinct.keys =
+      LambDistinct::Slots{static_cast<slot_t>(op.schema.ColumnCount())};
+  EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+  distinct.keys = LambDistinct::Expressions{nullptr};
+  EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+  distinct.keys = LambDistinct::Expressions{ColumnValueExp("t.k")};
+  auto result = ImportHigh(source, {op});
+
+  ASSERT_SUCCESS(result.GetStatus());
+  const auto* bound = result.Instructions().back().Distinct();
+  ASSERT_NE(bound, nullptr);
+  EXPECT_TRUE(bound->KeySlots().empty());
+  EXPECT_EQ(bound->Readers().size(), 1U);
+}
+
 TEST(HighProgramTest, RebindingInvalidatesAdjacentDistinctProof) {
   auto source = Input("t");
   LambOp order;
@@ -3389,6 +3411,7 @@ TEST(HighProgramTest, RebindingInvalidatesAdjacentDistinctProof) {
     keys.push_back({{}, true, false, Collation::kBinary, i});
   LambOp distinct;
   distinct.op = HighOp::kDistinct;
+  distinct.attrs.emplace<LambDistinct>();
   distinct.schema = order.schema;
   auto ordered = ImportHigh(source, {order, distinct});
   ASSERT_SUCCESS(ordered.GetStatus());
