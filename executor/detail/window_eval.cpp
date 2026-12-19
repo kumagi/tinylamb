@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -1164,16 +1165,59 @@ optional<size_t> ResolveGroupsFrameBound(const WindowFrameBound& bound,
   return std::nullopt;
 }
 
+// Verify the order in the same comparison domain as the boundary search.
+// ORDER BY may use a different representation for mixed numeric cells.
+// A failed proof keeps the original first/last matching row semantics.
+StatusOr<bool> RangeOrderMonotone(const WExpr& window,
+                                  const WindowOrderValues& ov) {
+  auto offset = [](const WindowFrameBound& bound) {
+    return bound.type == WFBT::kOffsetPreceding ||
+           bound.type == WFBT::kOffsetFollowing;
+  };
+  if (!window.has_frame || window.frame_unit != WFU::kRange ||
+      window.order_by.size() != 1 || ov.width != 1 ||
+      (!offset(window.frame_start) && !offset(window.frame_end)))
+    return false;
+  const bool asc = window.order_by.front().ascending;
+  const bool nf = window.order_by.front().nulls_first.value_or(asc);
+  const Value* previous = nullptr;
+  int last_rank = -2;
+  for (size_t i = 0; i < ov.row_count; ++i) {
+    if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckTimeout());
+    const auto& key = ov[i][0];
+    // NULL is outermost. NaN precedes all numbers in ascending order.
+    const bool nan =
+        key.type == VT::kDouble && std::isnan(key.value.double_value);
+    const int rank = key.IsNull() ? (nf ? -2 : 2) : nan ? (asc ? -1 : 1) : 0;
+    if (rank < last_rank) return false;
+    const bool compare = last_rank == 0 && rank == 0;
+    last_rank = rank;
+    if (key.IsNull()) continue;
+    const bool date = key.type == VT::kDate;
+    if (!date && key.type != VT::kInt64 && key.type != VT::kDouble)
+      return false;
+    if (previous && date != (previous->type == VT::kDate)) return false;
+    if (compare) {
+      const auto& a = asc ? *previous : key;
+      const auto& b = asc ? key : *previous;
+      if (date ? a.value.int_value > b.value.int_value
+               : ExtFloatOf(a) > ExtFloatOf(b))
+        return false;
+    }
+    previous = &key;
+  }
+  return true;
+}
+
 optional<size_t> ResolveRangeFrameBound(
     const WindowFunctionCallExpression& window, const WindowFrameBound& bound,
     const WindowOrderValues& order_values, const vector<size_t>& peer_end,
-    size_t pos, size_t m, bool is_start, Status* err) {
+    size_t pos, size_t m, bool is_start, bool monotone, Status* err) {
   auto first_peer = [&](size_t idx) {
-    size_t j = idx;
-    while (j > 0 && OrderRowEqual(order_values[j - 1], order_values[idx])) {
-      --j;
-    }
-    return j;
+    if (idx == 0 || peer_end[idx - 1] < idx) return idx;
+    // Inclusive group ends are nondecreasing, even for NULL/NaN groups.
+    return static_cast<size_t>(R::lower_bound(peer_end, idx) -
+                               peer_end.begin());
   };
   if (bound.type == WFBT::kUnboundedPreceding) {
     return size_t{0};
@@ -1197,7 +1241,17 @@ optional<size_t> ResolveRangeFrameBound(
   const bool nf = window.order_by[0].nulls_first.value_or(asc);
   const bool is_prec = bound.type == WFBT::kOffsetPreceding;
   const int sign = (is_prec == asc) ? -1 : 1;
-  auto scan_match = [&](auto&& pred) -> optional<size_t> {
+  auto find_bound = [&](auto&& pred) -> optional<size_t> {
+    if (monotone) {
+      // Starts skip a false prefix. Ends include the last true prefix row.
+      const auto rows = std::views::iota(size_t{0}, m);
+      const auto cut = R::partition_point(
+          rows, [&](size_t j) { return pred(order_values[j][0]) != is_start; });
+      if (is_start)
+        return cut == rows.end() ? std::nullopt : optional<size_t>{*cut};
+      if (cut == rows.begin()) return std::nullopt;
+      return *(cut - 1);
+    }
     optional<size_t> reached;
     for (size_t j = 0; j < m; ++j) {
       if (pred(order_values[j][0])) {
@@ -1218,7 +1272,7 @@ optional<size_t> ResolveRangeFrameBound(
         spec->interval.days == 0 && spec->interval.nanos == 0) {
       return peer_end[pos];
     }
-    return scan_match([&](const Value& c) {
+    return find_bound([&](const Value& c) {
       return c.IsNull() ? (is_start ? !nf : nf)
                         : ((is_start == asc) ? (c.value.int_value >= *bdays)
                                              : (c.value.int_value <= *bdays));
@@ -1237,7 +1291,7 @@ optional<size_t> ResolveRangeFrameBound(
     *err = InvalidArg("RANGE offset arithmetic resulted in NaN");
     return std::nullopt;
   }
-  return scan_match([&](const Value& c) {
+  return find_bound([&](const Value& c) {
     if (c.IsNull()) {
       return is_start ? !nf : nf;
     }
@@ -1256,7 +1310,7 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
     const WindowFunctionCallExpression& window, const vector<Row>& /*rows*/,
     span<const size_t> ordered, const WindowOrderValues& order_values,
     size_t position, const vector<size_t>& peer_end,
-    const vector<size_t>& group_ends) {
+    const vector<size_t>& group_ends, bool range_monotone) {
   const size_t m = ordered.size();
   if (!window.has_frame) {
     return std::pair<size_t, size_t>{
@@ -1295,9 +1349,11 @@ StatusOr<std::pair<size_t, size_t>> WindowRuntime::ResolveFrame(
                                  &err);
   } else {
     lo = ResolveRangeFrameBound(window, window.frame_start, order_values,
-                                peer_end, position, m, true, &err);
-    hi = ResolveRangeFrameBound(window, window.frame_end, order_values,
-                                peer_end, position, m, false, &err);
+                                peer_end, position, m, true, range_monotone,
+                                &err);
+    hi =
+        ResolveRangeFrameBound(window, window.frame_end, order_values, peer_end,
+                               position, m, false, range_monotone, &err);
   }
   RETURN_IF_FAIL(err);
   return (!lo || !hi || *lo > *hi) ? std::pair<size_t, size_t>{1, 0}
@@ -2776,22 +2832,24 @@ StatusOr<bool> TryComputeColumnPrefix(
       [out](size_t r, Value&& val) { (*out)[r] = std::move(val); });
 }
 
-StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
-                                                const vector<Row>& rows,
-                                                span<const size_t> ordered,
-                                                const WindowRuntime& runtime,
-                                                vector<Value>* out) {
+StatusOr<bool> TryComputeSlidingFrame(
+    const WExpr& window, const vector<Row>& rows, span<const size_t> ordered,
+    const WindowRuntime& runtime, const WindowOrderValues& order_values,
+    const vector<size_t>& peer_end, const vector<size_t>& group_ends,
+    bool range_monotone, vector<Value>* out) {
   if (!IsPlainPrefixOp(window.function) || !IsPlainWindowMeta(window) ||
-      !window.has_frame || window.frame_unit != WFU::kRows) {
+      !window.has_frame)
     return false;
-  }
+  const bool physical = window.frame_unit == WFU::kRows;
   const PrefixOp op = ClassifyPrefixOp(window.function);
   const bool is_cnt = op == PrefixOp::kCount, is_sum = op == PrefixOp::kSum,
              is_avg = op == PrefixOp::kAvg,
              is_ext = op == PrefixOp::kMin || op == PrefixOp::kMax;
   const bool is_cnt_star = IsCountStarWindow(window);
   int64_t soff = 0, eoff = 0;
-  if (!ParseSlidingRowsBounds(window, &soff, &eoff)) return false;
+  // Non-physical AVG retains AggregateOverFrame's floating conversion.
+  if (!physical && is_avg) return false;
+  if (physical && !ParseSlidingRowsBounds(window, &soff, &eoff)) return false;
   const size_t m = ordered.size();
   if (!m) return true;
   if (m > INT64_MAX) return Status::kTooBigData;
@@ -2904,7 +2962,18 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
   // Each worker owns disjoint output rows in the partition permutation.
   // Frame endpoints for ROWS are monotone. Empty frames break the run.
   const size_t tasks = tree.empty() && !is_cnt_star ? 1 : workers;
-  std::atomic<bool> overflow{false};
+  // Only errors synchronize. Different ranges can fail for different
+  // reasons, so preserve the first error in logical output order.
+  std::mutex error_mutex;
+  size_t failed_at = m;
+  Status error = Status::kSuccess;
+  auto record_error = [&](size_t k, const Status& status) {
+    std::lock_guard lock(error_mutex);
+    if (k < failed_at) {
+      failed_at = k;
+      error = status;
+    }
+  };
   RETURN_IF_FAIL(
       ForEachPartitionParallel(tasks, tasks, [&](size_t, size_t part) {
         auto boundary = [&](size_t i) {
@@ -2915,8 +2984,22 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
         size_t left = 0, right = 0;
         for (size_t k = boundary(part); k < end; ++k) {
           if ((k & 1023U) == 0 && TimedOut()) return false;
-          const auto [lo, hi] = ComputePhysicalRowsBounds(
-              k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
+          FrameBounds bounds;
+          if (physical) {
+            bounds =
+                ComputePhysicalRowsBounds(k, m, window.frame_start.type, soff,
+                                          window.frame_end.type, eoff);
+          } else {
+            auto frame = WindowRuntime::ResolveFrame(
+                window, rows, ordered, order_values, k, peer_end, group_ends,
+                range_monotone);
+            if (!frame.HasValue()) {
+              record_error(k, frame.GetStatus());
+              break;
+            }
+            bounds = frame.Value();
+          }
+          const auto [lo, hi] = bounds;
           auto& result = (*out)[ordered[k]];
           if (is_cnt_star) {
             result =
@@ -2927,7 +3010,8 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
             acc = {};
             left = right = 0;
           } else {
-            bool restart = right <= lo;
+            // RANGE offset arithmetic need not preserve monotonicity.
+            bool restart = right <= lo || lo < left || hi + 1 < right;
             while (!restart && left < lo) {
               if ((left & 1023U) == 0 && TimedOut()) return false;
               const auto old = one(left++);
@@ -2952,7 +3036,7 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
           else if (is_sum) {
             auto checked = FinalizeInt64Sum(acc.value);
             if (!checked.HasValue()) {
-              overflow.store(true, kRelaxed);
+              record_error(k, checked.GetStatus());
               break;
             }
             result = checked.MoveValue();
@@ -2966,8 +3050,7 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
         }
         return true;
       }));
-  if (overflow.load(kRelaxed))
-    return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
+  RETURN_IF_FAIL(error);
   return true;
 }
 
@@ -3353,6 +3436,7 @@ Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
       RETURN_IF_FAIL(EvalLagLeadPartition(window, rows, ordered, runtime, out));
       continue;
     }
+    ASSIGN_OR_RETURN(bool, range_monotone, RangeOrderMonotone(window, ov));
     const bool is_nav =
         fn == "FIRST_VALUE" || fn == "LAST_VALUE" || fn == "NTH_VALUE";
     if (is_nav) {
@@ -3367,9 +3451,10 @@ Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
       if (prefix_done) {
         continue;
       }
-      ASSIGN_OR_RETURN(bool, sliding_done,
-                       TryComputeSlidingRetractableRows(window, rows, ordered,
-                                                        runtime, out));
+      ASSIGN_OR_RETURN(
+          bool, sliding_done,
+          TryComputeSlidingFrame(window, rows, ordered, runtime, ov, peer_end,
+                                 group_ends, range_monotone, out));
       if (sliding_done) {
         continue;
       }
@@ -3389,9 +3474,10 @@ Status ComputeOneWindowImpl(TransactionContext& context, const WExpr& window,
       }
       FrameBounds fb{0, m - 1};
       if (is_nav || !frame_ignoring) {
-        ASSIGN_OR_RETURN(FrameBounds, rfb,
-                         WindowRuntime::ResolveFrame(window, rows, ordered, ov,
-                                                     k, peer_end, group_ends));
+        ASSIGN_OR_RETURN(
+            FrameBounds, rfb,
+            WindowRuntime::ResolveFrame(window, rows, ordered, ov, k, peer_end,
+                                        group_ends, range_monotone));
         fb = rfb;
       }
       ASSIGN_OR_RETURN(

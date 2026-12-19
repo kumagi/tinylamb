@@ -232,6 +232,97 @@ TEST_F(WindowCoEvalTest, SlidingExtremaRespectFramesAndGrant) {
   }
 }
 
+TEST_F(WindowCoEvalTest, OrderedPeerFramesRespectKeyDistanceAndGrant) {
+  constexpr size_t n = 4127;
+  constexpr int64_t groups = 129;
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  // Peer 0 has a NULL key. The other keys are unevenly spaced and cross zero.
+  auto peer = [](size_t r) { return static_cast<int64_t>(r * 37 % groups); };
+  auto key = [](int64_t g) { return 5 * g + g % 3 - 307; };
+  std::vector<Row> rows;
+  rows.reserve(n);
+  for (size_t r = 0; r < n; ++r) {
+    const auto g = peer(r);
+    const bool missing = (g >= 30 && g <= 40) || r % 11 == 0;
+    const auto v = g * 100 + static_cast<int64_t>(r % 89) - 6500;
+    rows.emplace_back(Row(
+        {Value(1), g ? Value(key(g)) : Value(), missing ? Value() : Value(v)}));
+  }
+  QueryMemoryCoordinator coordinator(nullptr);
+  for (bool range : {false, true}) {
+    const int64_t preceding = range ? 11 : 3;
+    const int64_t following = range ? 6 : 1;
+    for (bool ascending : {false, true}) {
+      // Ascending NULLS LAST and descending NULLS FIRST are reverse orders.
+      // Compare each input against each peer once, independently of sorting.
+      std::array<std::array<Value, 4>, groups> expected;
+      auto rank = [](int64_t g) { return g ? g : groups; };
+      for (int64_t g = 0; g < groups; ++g) {
+        int64_t sum = 0, count = 0, lo = INT64_MAX, hi = INT64_MIN;
+        for (size_t r = 0; r < n; ++r) {
+          const auto other = peer(r);
+          if (range && (!g || !other) && g != other) continue;
+          auto distance = range ? key(other) - key(g) : rank(other) - rank(g);
+          if (!ascending) distance = -distance;
+          if (distance < -preceding || distance > following ||
+              rows[r][2].IsNull())
+            continue;
+          const auto v = rows[r][2].value.int_value;
+          sum += v;
+          ++count;
+          lo = std::min(lo, v);
+          hi = std::max(hi, v);
+        }
+        expected[g] = {count ? Value(sum) : Value(), Value(count),
+                       count ? Value(lo) : Value(),
+                       count ? Value(hi) : Value()};
+      }
+      std::vector<std::shared_ptr<WindowFunctionCallExpression>> calls;
+      std::vector<const WindowFunctionCallExpression*> windows;
+      for (auto name : {"SUM", "COUNT", "MIN", "MAX"}) {
+        auto w = MakeWindow(name, "v", true, true);
+        w->frame_unit =
+            range ? WindowFrameUnit::kRange : WindowFrameUnit::kGroups;
+        w->order_by.front().ascending = ascending;
+        w->order_by.front().nulls_first = !ascending;
+        w->frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                          ConstantValueExp(Value(preceding))};
+        w->frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                        ConstantValueExp(Value(following))};
+        windows.push_back(w.get());
+        calls.push_back(std::move(w));
+      }
+
+      for (size_t bytes : {size_t{2} << 20, size_t{1}}) {
+        ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                              coordinator.AcquireGrant(bytes));
+        OocQueryMetrics metrics;
+        OocQueryScope scope(&metrics, &grant);
+        std::vector<std::vector<Value>> out;
+
+        ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+            *context_, windows, rows, schema, nullptr, {}, &out, false));
+
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+        if (bytes == 1)
+          EXPECT_EQ(metrics.op_peak_bytes.load(), 0U);
+        else
+          EXPECT_GT(metrics.op_peak_bytes.load(), 0U);
+        ASSERT_EQ(out.size(), windows.size());
+        for (size_t i = 0; i < windows.size(); ++i) {
+          ASSERT_EQ(out[i].size(), n);
+          for (size_t r = 0; r < n; ++r)
+            ASSERT_EQ(out[i][r], expected[peer(r)][i])
+                << windows[i]->function << " range=" << range
+                << " asc=" << ascending << " peer=" << peer(r);
+        }
+      }
+    }
+  }
+}
+
 TEST_F(WindowCoEvalTest, Int64SumChecksEachVisibleFrame) {
   const Schema schema(
       "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),

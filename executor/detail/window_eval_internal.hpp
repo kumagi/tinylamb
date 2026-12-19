@@ -176,7 +176,7 @@ struct WindowRuntime {
       const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
       std::span<const size_t> ordered, const WindowOrderValues& order_values,
       size_t position, const std::vector<size_t>& peer_end,
-      const std::vector<size_t>& group_ends);
+      const std::vector<size_t>& group_ends, bool range_monotone = false);
 
   [[nodiscard]] StatusOr<std::vector<size_t>> FrameSurvivors(
       const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
