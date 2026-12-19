@@ -598,7 +598,6 @@ class LegacySource final : public PipelineSource {
 // end at every spill/reset boundary. No per-query storage or hash table.
 struct PipelineStateBatch {
   static constexpr size_t kCapacity = 256;
-  RowMapping rows;
   const uint32_t* groups;
   size_t begin, end;
   uint32_t weights[kCapacity];
@@ -608,9 +607,7 @@ struct PipelineStateBatch {
     size_t saved = 0;
     for (size_t i = begin; i < end;) {
       size_t next = i + 1;
-      while (next < end && groups[next] == groups[i] &&
-             (rows[next] == rows[i] || equal(rows[i], rows[next])))
-        ++next;
+      while (next < end && groups[next] == groups[i] && equal(i, next)) ++next;
       weights[i - begin] = static_cast<uint32_t>(next - i);
       saved += next - i - 1;
       i = next;

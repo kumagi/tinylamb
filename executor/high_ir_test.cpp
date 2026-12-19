@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
@@ -925,6 +926,77 @@ TEST(HighProgramTest, WeightedGuardsRespectFirstRowAndSlotOrder) {
   EXPECT_EQ(same_row.Finish().GetMessage(), "aggregate count overflow");
   EXPECT_EQ(earlier_slot.Finish().GetMessage(), "integer overflow in SUM");
   ASSERT_SUCCESS(fits.Finish());
+}
+
+TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  const Schema output(
+      "o", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+            Column("v", ValueType::kInt64), Column("n", ValueType::kInt64)});
+  const auto computed = BinaryExpressionExp(
+      ColumnValueExp("t.x"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const std::vector<Expression> keys{ColumnValueExp("t.k")};
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, computed),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.v")),
+      AggregateExpressionExp(AggregationType::kCount, computed)};
+  DataChunk input(schema);
+  input.Append(Row({Value(9), Value(INT64_MAX), Value(99)}));
+  input.Append(Row({Value(9), Value(3), Value()}));
+  input.Append(Row({Value(9), Value(5), Value(2)}));
+  input.Append(Row({Value(9), Value(), Value(3)}));
+  input.Append(Row({Value(9), Value(7), Value(2)}));
+  // The first window folds into one run. Later logical positions have no
+  // corresponding physical index. Row zero would overflow if evaluated.
+  std::vector<uint32_t> selected(256, 2);
+  selected.insert(selected.end(), {4, 1, 3, 2});
+  input.SetSelection(selected);
+
+  for (bool spill : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(schema, keys, aggs, output);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    if (spill) {
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          source->NextBatch(&ctx, &result, kDefaultVectorSize));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(result.Size(), 1U);
+    EXPECT_EQ(result.RowAt(0),
+              Row({Value(9), Value(1554), Value(519), Value(259)}));
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      EXPECT_NE(explain.str().find("jit_group_agg="), std::string::npos);
+    }
+  }
+
+  // A later child-expression overflow cannot mask the earlier SUM error.
+  DataChunk failing(schema);
+  failing.Append(Row({Value(9), Value(INT64_MAX), Value(1)}));
+  failing.Append(Row({Value(9), Value(1), Value(INT64_MAX)}));
+  failing.Append(Row({Value(9), Value(2), Value(1)}));
+  failing.SetSelection(std::array<uint32_t, 3>{1, 2, 0});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  OocGroupAggSink sink(schema, keys, aggs, output);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  const auto status = sink.Consume(&ctx, 0, failing);
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(status.GetMessage(), "integer overflow in SUM");
 }
 
 TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {

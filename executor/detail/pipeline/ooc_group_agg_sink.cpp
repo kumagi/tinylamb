@@ -4109,6 +4109,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     all_aggregates_direct_ = false;
     if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
         agg->Child() != nullptr && BytecodeEnabled()) {
+      agg_direct_slots_[ai].volatile_child = ContainsVolatileCall(agg->Child());
       agg_child_bytecode_[ai] = BytecodeCompiler::Compile(
           agg->Child(), input_schema_, BytecodeCompiler::Context::kValue);
       if (!agg_child_bytecode_[ai].has_value()) {
@@ -4568,12 +4569,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     RETURN_IF_FAIL(DemoteCompactToAggTable());
     return Status::kSuccess;
   };
-  // Expression programs expect dense inputs. Preserve SQL evaluation on
-  // selected rows through the same row accumulator used for unsupported types.
+  // Bytecode sees the chunk selection, but not the sink's extra filter.
+  // Only repeatable expressions can be retried in row order on failure.
   if (use_selection || input.HasSelection()) {
     for (size_t a = 0; a < na; ++a) {
-      if (aggregates_[a] != nullptr && !agg_direct_slots_[a].is_count_star &&
-          !agg_direct_slots_[a].child_slot.has_value()) {
+      const auto& slot = agg_direct_slots_[a];
+      if (aggregates_[a] && !slot.is_count_star && !slot.child_slot &&
+          (use_selection || slot.volatile_child || !multiplicities.empty())) {
         return demote();
       }
     }
@@ -4715,9 +4717,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       ColumnVector eval_col;
       if (a >= agg_child_jit_.size() || !agg_child_jit_[a].has_value() ||
           !TryEvaluateChunkWithJit(*agg_child_jit_[a], input, &eval_col)) {
-        ASSIGN_OR_RETURN(ColumnVector, bc_col,
-                         agg_child_bytecode_[a]->TryEvaluateBatch(input));
-        eval_col = std::move(bc_col);
+        auto result = agg_child_bytecode_[a]->TryEvaluateBatch(input);
+        if (!result.HasValue()) {
+          // A later expression error may hide an earlier accumulator error.
+          // No row in this batch has touched the table yet.
+          const auto code = result.GetStatus().GetCode();
+          if (input_has_sel &&
+              (code == SC::kIsInfinity || code == SC::kInvalidArgument ||
+               code == SC::kRuntimeError))
+            return demote();
+          return result.GetStatus();
+        }
+        eval_col = result.MoveValue();
       }
       compact_eval_cols_[a] = std::move(eval_col);
       col = &compact_eval_cols_[a];
@@ -4869,9 +4880,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     CompactState::CompactAggSlot* slots = compact_->slots.data();
     uint8_t* metas = compact_->slot_meta.data();
     auto apply_scalar_one_row = [&](size_t idx, uint32_t weight) -> Status {
-      const size_t r = rows[idx];
       const size_t base = static_cast<size_t>(gids[idx]) * width;
-      auto active = [&](size_t a, const CompactAggInputView& av) {
+      auto active = [&](size_t a, const CompactAggInputView& av, size_t r) {
         return aggregates_[updates[a]] && !av.all_null &&
                !(av.has_nulls && av.col->IsNull(r));
       };
@@ -4879,7 +4889,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       AggregateRunGuard guard(weight);
       for (size_t a = 0; a < width; ++a) {
         const auto& av = compact_agg_views_[updates[a]];
-        if (!active(a, av)) continue;
+        const size_t r = av.RowAt(rows, idx);
+        if (!active(a, av, r)) continue;
         const auto& slot = slots[base + a];
         guard.Count(slot.count);
         if (av.agg_type == AT::kSum && av.i64)
@@ -4888,7 +4899,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       RETURN_IF_FAIL(guard.Finish());
       for (size_t a = 0; a < width; ++a) {
         const auto& av = compact_agg_views_[updates[a]];
-        if (!active(a, av)) continue;
+        const size_t r = av.RowAt(rows, idx);
+        if (!active(a, av, r)) continue;
         const size_t off = base + a;
         CompactState::CompactAggSlot& slot = slots[off];
         uint8_t& meta = metas[off];
@@ -4986,7 +4998,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
         if (av.has_nulls) {
           const auto& bits = av.col->NullBitmap();
-          if (bits.size() < (phys_n + 63) / 64) {
+          if (bits.size() < (av.col->Size() + 63) / 64) {
             can_jit = false;
             break;
           }
@@ -5055,6 +5067,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           can_jit = false;
           break;
         }
+        specs[a].logical = !av.is_physical_col;
       }
       if (can_jit) {
         const auto shape =
@@ -5077,10 +5090,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           const auto& v = compact_agg_views_[a];
           return v.agg_type == AT::kAvg || (v.agg_type == AT::kSum && v.f64);
         });
-    auto equivalent = [&](size_t l, size_t r) {
+    auto equivalent = [&](size_t left, size_t right) {
+      if (rows[left] == rows[right]) return true;
       for (const size_t a : updates) {
         const auto& v = compact_agg_views_[a];
         if (v.is_count_star || v.all_null) continue;
+        const size_t l = v.RowAt(rows, left);
+        const size_t r = v.RowAt(rows, right);
         if (v.has_nulls) {
           if (v.col->IsNull(l) != v.col->IsNull(r)) return false;
           if (v.col->IsNull(l)) continue;
@@ -5097,7 +5113,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                   sizeof(JitGroupAggSlot));
     while (range_begin < range_end) {
       PipelineStateBatch batch;
-      batch.rows = rows;
       batch.groups = gids;
       batch.begin = range_begin;
       batch.end = repeatable

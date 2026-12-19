@@ -392,9 +392,13 @@ class OocGroupAggSink final : public PipelineSink {
  private:
   struct DirectAggSlot {
     bool is_count_star{false};
+    bool volatile_child{false};
     std::optional<slot_t> child_slot;
   };
   struct CompactAggInputView {
+    size_t RowAt(RowMapping rows, size_t logical) const noexcept {
+      return is_physical_col ? rows[logical] : logical;
+    }
     AggregationType agg_type{AggregationType::kCount};
     bool is_count_star{false};
     bool is_physical_col{true};
