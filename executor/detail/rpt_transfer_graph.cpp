@@ -127,10 +127,17 @@ RptGraphSolveResult SolveRptTransferGraph(
     const bool smaller =
         src_node.est_rows > 0 &&
         src_node.est_rows * options.min_reduction_ratio <= dst_node.est_rows;
-    // An unfiltered table with no incoming pruning filter has 100% key domain
-    // coverage against a foreign-key fact table; never spawn a standalone
-    // RptTransferBuild scan for it.
-    if (!subtree_pruned[u] && (!can_piggyback || !smaller)) {
+    // A large unfiltered table with no incoming pruning filter has full key
+    // domain coverage against a foreign-key fact table; never spawn a
+    // standalone RptTransferBuild scan for it (tiny unfiltered tables <= 4096
+    // rows still allow standalone pre-scans when strictly smaller).
+    const bool allow_unfiltered_standalone =
+        smaller && src_node.est_rows <= 4096;
+    if (!subtree_pruned[u] && !can_piggyback && !allow_unfiltered_standalone) {
+      ++out.edges_pruned_unselective;
+      continue;
+    }
+    if (!subtree_pruned[u] && !smaller) {
       ++out.edges_pruned_unselective;
       continue;
     }
@@ -189,9 +196,17 @@ RptGraphSolveResult SolveRptTransferGraph(
           continue;
         }
         const size_t ge_idx = parent_edge[u];
+        const bool bwd_u_is_src = !parent_edge_u_is_child[u];
+        const RptGraphEdge& bwd_ge = edges[ge_idx];
+        const bool bwd_covered_by_df =
+            bwd_u_is_src ? bwd_ge.covered_by_existing_df_u_to_v
+                         : bwd_ge.covered_by_existing_df_v_to_u;
+        if (bwd_covered_by_df) {
+          continue;
+        }
         bwd_edges.push_back(MakeSolvedEdge(
-            p, u, ge_idx, !parent_edge_u_is_child[u], edges[ge_idx],
-            src_node.est_rows, dst_node.est_rows, bwd_depth[p] + 1,
+            p, u, ge_idx, bwd_u_is_src, bwd_ge, src_node.est_rows,
+            dst_node.est_rows, bwd_depth[p] + 1,
             RptTransferDirection::kBackward, false));
         ++emitted_in_comp;
         bwd_pruned[u] = true;

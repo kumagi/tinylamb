@@ -367,7 +367,11 @@ std::vector<ColumnOrigin> CollectComponent(
         break;
       }
       std::optional<size_t> leaf;
+      const size_t before_nodes = comp->nodes.size();
       const auto co = CollectComponent(child, comp, nested, &leaf);
+      for (size_t ni = before_nodes; ni < comp->nodes.size(); ++ni) {
+        comp->nodes[ni].eligible_src = false;
+      }
       for (size_t i = 0; i < slot_map.size() && i < origins.size(); ++i) {
         if (slot_map[i] < co.size()) {
           origins[i] = co[slot_map[i]];
