@@ -33,8 +33,8 @@ values identical to AST values — it is not a divergence from the reference.
   (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
 - `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), strictly scoped to
   **expression-tree & stage fusion** (`JitInt64Kernels`, `JitBranchlessProgram`
-  predicated straight-line DAG lowering, `JitStageProgram` filter-project /
-  filter-aggregate fusion, and `JitGroupAggKernel` inner-loop fusion); runs
+  predicated straight-line DAG lowering, fused INT64 selection and projection,
+  `JitProbe`, and `JitGroupAggKernel` inner-loop fusion). It runs the
   target-aware LLVM O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1` disables,
   `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files) under `JitCacheRegistry`
   budgeted singleflight caches. **Do not add new operator-specific or

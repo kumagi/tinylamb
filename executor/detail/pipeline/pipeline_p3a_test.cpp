@@ -209,10 +209,6 @@ TEST(PipelineP3aTest, ResumePreservesPendingInputAndCommittedPrefix) {
 TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
   const Schema schema(
       "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
-  const std::array<JitStageAggSpec, 1> probe_specs{
-      {{.kind = JitStageAggKind::kCountStar, .expr = nullptr}}};
-  const auto kernel =
-      JitStageProgram::CompileFilterAggregate(nullptr, probe_specs, schema);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("fused_sum_" + RandomString()));
   auto ctx = db->BeginReadOnlyContext();
@@ -247,12 +243,17 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
   ASSERT_TRUE(fused->GetStatus().ok()) << fused->GetStatus();
   ASSERT_EQ(result.size(), 1U);
   EXPECT_EQ(result[0][0].AsInt64(), 65536 * 6);
-  if (kernel) {
-    std::ostringstream explain;
-    fused->Dump(explain, 0);
-    EXPECT_NE(explain.str().find("llvm_stages="), std::string::npos)
-        << explain.str();
+  std::ostringstream explain;
+  fused->Dump(explain, 0);
+  EXPECT_NE(explain.str().find("llvm_stages="), std::string::npos)
+      << explain.str();
+  if (JitInt64Kernels::Available()) {
     EXPECT_NE(explain.str().find("interpreted_stages=0"), std::string::npos)
+        << explain.str();
+    EXPECT_EQ(explain.str().find("llvm_stages=0"), std::string::npos)
+        << explain.str();
+  } else {
+    EXPECT_NE(explain.str().find("llvm_stages=0"), std::string::npos)
         << explain.str();
   }
 

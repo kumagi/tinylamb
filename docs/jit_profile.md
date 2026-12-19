@@ -1,5 +1,17 @@
 # LLVM JIT target profile
 
+## 現行の実行範囲
+
+旧 `JitStageProgram` は削除時点で本番の呼び出し元がなかった。以下の日付付き測定は各時点の実装に対する記録である。現在の [LLVM 生成器](../expression/jit.cpp) は次の単位で動作する。
+
+- `EmitBatch` が生成するのはバッチ制御である。`llvm_stages` だけでは SQL 演算の JIT 実行を判定できない。
+- `EmitSelectionProjection` は符号付き INT64 の比較と単一出力の検査付き射影を融合する。`lamb_fused_jit_batches` は一時出力を採用した回数で、後続の SUM は含まない。
+- `EmitGroupAgg` はグループ ID と入力列を受け取り、コンパクト集約の状態を更新する。`jit_group_agg` は更新カーネルの呼び出しを数える。フィルタ、引数式の評価、集約の確定は別に行う。
+
+各カウンタの単位と再開条件は[実行契約](ir/73-execution-contract.md#バッチ制御と式のコード生成)、適用範囲の拡張は[LambIR 設計](ir/74-lambir.md)を参照。
+
+## 2026-08-19 の INT64 フィルタ測定
+
 2026-08-19に`tinylamb_expression_jit_benchmark`を実行した。対象はbytecode化後も反復回数の多いINT64比較filterで、LLVM ORC compileは約2.36msだった。
 
 | 評価回数 | scalar | JIT kernel |
@@ -8,16 +20,13 @@
 | 5,242,880 | 2.76ms | 1.07ms |
 | 20,971,520 | 11.09ms | 4.32ms |
 
-コンパイル費込みの損益分岐は約2,097万評価だった。このため通常の短時間クエリはbytecodeのまま実行し、Selectionは累積2,000万行からJITへ昇格する。JIT対象はINT64 filter、線形projection、SUM aggregate kernelに限定し、複雑式・NULLを含むbatchはbytecodeへフォールバックする。
-
-方針の詳細は [`expression_evaluation.md`](expression_evaluation.md) を参照（AST が意味論の正本、bytecode は batch 実行用 IR、JIT はその compiler）。
+コンパイル費込みの損益分岐は約2,097万評価だった。当時の Selection は累積 2,000 万行で JIT に昇格した。現在の式評価は [式評価契約](expression_evaluation.md) を参照。
 
 ## 実装上の注意(2026-08-24 レビュー反映)
 
 - 本稿は測定記録。昇格判定は静的ヒューリスティクス(プロファイラによる動的判定は未実装)。
-- 適用対象と閾値: Selection/Projection/Aggregation 各エグゼキュータ単位。現行の既定昇格閾値は `JitDefaultThresholdRows()` = 65,536 行（`TINYLAMB_JIT_THRESHOLD_ROWS`）、および満幅（1,024 行）バッチ時の早期昇格 `JitEarlyPromotionRows()` = 16,384 行（`TINYLAMB_JIT_EARLY_PROMOTION_ROWS`）（旧既定の 2,000 万行 / 512K 行から引き下げ済み）。
+- 式 JIT の昇格条件は呼び出し元によって異なる。現行の既定昇格閾値は `JitDefaultThresholdRows()` = 65,536 行（`TINYLAMB_JIT_THRESHOLD_ROWS`）、および満幅（1,024 行）バッチ時の早期昇格 `JitEarlyPromotionRows()` = 16,384 行（`TINYLAMB_JIT_EARLY_PROMOTION_ROWS`）（旧既定の 2,000 万行 / 512K 行から引き下げ済み）。
 - filter JIT の形状: 狭い `JitInt64Kernels::CompileFilter` カーネルは単一列 vs INT64 定数の二項比較（bytecode 3 命令）のみだが、`Selection` は加えて `JitBranchlessProgram::Compile` でプログラム全体を branchless コンパイルし、列対列比較や複合 `AND`/`OR`/`CASE`/`IN`/`IS [NOT] DISTINCT FROM` 等もフィルタ JIT で実行する。
-- SUM kernel は非並列 `AggregationExecutor` 専用。推定 32,768 行以上（`kParallelAggregationMinRows`）で `ParallelAggregationExecutor` へ迂回する条件は `!integer_columns` 等を含むため、scan 直上の単純な符号付き `INT64` 単一列 `SUM` は意図的に直列 `AggregationExecutor`（JIT SUM 適格）に留まる。
 - フォールバック階層: JIT → bytecode → 式ツリー評価。JIT/bytecode以前にゾーンマップ pruning(BatchMayMatch, NULL count==0 判定)が効く。
 - break_even 約2097万は測定グリッド最大点(LLVM ORC compile 約2.36ms、測定環境依存)。
 
@@ -146,8 +155,9 @@ SQL runner are in `build/benchmarks/filtered-hash-probe-20261120/`.
 
 ## 2026-11-20 — LLVM Filter → Project → SUM fusion
 
-The chunk pipeline can lower an INT64 comparison against a literal and a
-signed affine expression into a single LLVM ORC SUM kernel. The kernel
+The historical chunk pipeline lowered an INT64 comparison against a literal and a
+signed affine expression into a single LLVM ORC SUM kernel. The following
+measurements predate the current selection and projection kernel. The kernel
 reads the input columns directly, with no selection or projected-value
 array. It returns the updated sum and the number of matching rows, which
 preserves SQL's NULL result when no rows contribute. Zone maps bound the
@@ -320,19 +330,6 @@ split JIT path. Materializing the mask and projected column was consequently a
 major design issue. Separate ORC functions cannot be fused by running O3
 independently on each function.
 
-`JitStageProgram` (`expression/jit.{hpp,cpp}`) now provides stage-wide
-single-module ORC fusion for signed INT64 `Filter + Multi-Expression Project`
-(`FusedFilterProjectOp`) and `Filter + [Project] + Scalar Aggregate`
-(`COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `MIN(expr)`, `MAX(expr)` via
-`OocFusedFilterAggSink`) inside the pipeline execution engine, emitting
-predicate evaluation, late column loading (including compressed
-`kFlat`/`kConstant`/`kForBitPack`/`kDictInt64` inputs), expression evaluation,
-and scalar reduction inside one fused LLVM IR loop optimized by a single O3
-pass while preserving NULL handling, selected-row error semantics, checked
-intermediate/SUM overflow, and exact fallback. Grouped hash-exchange
-boundaries, non-INT64 types, and the historical microbenchmark table above
-(which predates `JitStageProgram`) remain outside that scope.
-
 ClickBench Q29 currently runs through native dictionary aggregation, not these
 integer JIT kernels. Its owner partitions and borrowed regex capture views
 remove serial merging and string allocations, but must not be described as a
@@ -364,8 +361,8 @@ tracked in git; a fresh checkout does not include them.
 
 - Target-aware LLVM O3 generates vectorized standalone INT64 kernels. Dumped
   IR and machine code show AVX-512 filter comparisons and no per-element calls.
-  Compiled code is cached for the process lifetime and embeds no snapshot data
-  pointers; changing input buffers does not require recompilation.
+  The process cache reuses code across input buffers. Active executions retain
+  their module handles when the cache evicts an entry.
 - Dictionary transformation, hashing and recent-key partial aggregation share
   a worker loop. Borrowed regex captures avoid copies. Owner partitions remove
   the serial second hash build and finish local TopN before global materialization.
@@ -398,11 +395,8 @@ LIMIT/OFFSET, checked overflow and memory-budget fallback.
 The standalone `JitInt64Kernels` above remain separate functions (and the
 historical 10M-element diagnostic above had no fused JIT column, taking
 6.790 ms through split JIT/native kernels vs 0.763 ms through a fused **AOT**
-reference). For pipeline execution, `JitStageProgram` now fuses signed INT64
-`Filter + Multi-Expression Project` and `Filter + [Project] + Scalar Aggregate`
-(`COUNT`/`SUM`/`MIN`/`MAX`) into a single ORC module and single loop with one
-O3 pass, preserving NULL handling, selected-row evaluation, checked
-intermediate/SUM overflow, and exact fallback.
+reference). The [current execution contract](ir/73-execution-contract.md)
+describes which operations share a loop and where results are materialized.
 
 See `build/benchmarks/clickbench-jit-20261113/report/jit-fusion.png`.
 
@@ -432,8 +426,7 @@ Clang's function-type sanitizer probes eight bytes before an indirect call
 target for its type header. LLVM ORC functions do not carry that header and may
 start at the beginning of an executable mapping. Disable only the `function`
 sanitizer on the JIT invocation wrappers (`TINYLAMB_JIT_CALL_BOUNDARY` in
-`expression/jit.cpp`, originally five wrappers and currently 25 ORC call
-boundaries); other ASan/UBSan checks and
+`expression/jit.cpp`). Other ASan/UBSan checks and
 checked arithmetic remain enabled. The former invalid header probe is absent
 in the saved disassembly; all eight JIT and 233 executor tests pass under
 ASan/UBSan. `final-validation.json` records the complete final validation.

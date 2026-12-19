@@ -177,17 +177,18 @@ Regression pins: `query/query_test_part3.cpp` `WhereConjunctReorderSuppressesSib
 (sibling FALSE suppresses div-by-zero across both textual orders) and the
 division-by-zero propagation case (no rejecting sibling → error).
 
-## JIT as a bytecode compiler
+## Native expression and pipeline kernels
 
-LLVM kernels (`JitInt64Kernels` and the general `JitBranchlessProgram`) are
-**not a third semantic definition**. They are optional native code for
-bytecode programs:
+The AST defines scalar semantics. The expression JIT compiles verified bytecode.
+The pipeline also binds typed LambIR operations to specialized LLVM kernels.
+Both paths preserve the same NULL, evaluation order and error rules.
 
-| Kernel | Bytecode shape | Notes |
+| Kernel | Input | Notes |
 | --- | --- | --- |
 | INT64 filter (narrow) | `LoadColumn`, `LoadConstant`, `BinaryInt64` compare | `JitInt64Kernels::CompileFilter`; Selection derives `column`, `constant`, and `op` from bytecode (`selection.cpp`). Used only when the batch has **no NULLs** in that column (see `docs/jit_profile.md`). |
 | Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `XOR`, `CASE`, `COALESCE`, `IN (...)`, `IS [NOT] NULL/TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `ABS`, unary `-`/`~`/`NOT`, `+`/`-`/`*`/`%`, range/constant div-mod, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Used by `Selection` (filtering) and `Projection` (INT64 result expressions). |
 | INT64 projection | linear `LoadColumn` + `BinaryInt64` multiply/add | Projection fast path |
+| LambIR selection and projection | signed INT64 comparison with a literal, followed by one affine output | `JitInt64Kernels::CompileSelectionProjection` checks multiplication and addition separately on passing, non-NULL values. On overflow the caller discards temporary output and resumes at the filter. |
 | Aggregation | group keys and aggregate arguments | `OocGroupAggSink` compiles eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
 
 [Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The scalar LowProgram compiler verifies the SQL type domain before emitting numeric instructions. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
@@ -219,7 +220,7 @@ existing bytecode program**, not against ad-hoc AST rewrites.
 | --- | --- |
 | AST `Evaluate` | General scalar evaluation; relational executor, joins, uncached plans |
 | Bytecode interpreter | Default batch path; defines JIT-eligible shapes |
-| LLVM JIT | Native implementation of selected bytecode programs |
+| LLVM JIT | Native execution of selected bytecode programs and verified pipeline operations |
 
 **Do not add a fourth interpretation.** When extending comparisons, dates, or
 NULL rules, update `EvaluateBinary` first, then bytecode opcodes, then JIT only
