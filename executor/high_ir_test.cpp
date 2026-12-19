@@ -1233,6 +1233,63 @@ TEST(HighProgramTest, WeightedGuardsRespectFirstRowAndSlotOrder) {
   ASSERT_SUCCESS(fits.Finish());
 }
 
+TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("reduce_ssa_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const auto input = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("v", ValueType::kDouble),
+                   Column("x", ValueType::kDouble)}),
+      std::vector<Row>{Row({Value(4.0), Value(0.25)}),
+                       Row({Value(2.0), Value(0.5)}),
+                       Row({Value(), Value(0.25)})});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("t.v"), BinaryOperation::kMultiply,
+      BinaryExpressionExp(ConstantValueExp(Value(1.0)),
+                          BinaryOperation::kSubtract, ColumnValueExp("t.x")));
+  const auto plan = std::make_shared<HashAggregatePlan>(
+      input, AggregatePayload{
+                 .aggregates = {
+                     NamedExpression(
+                         "n", AggregateExpressionExp(AggregationType::kCount,
+                                                     ColumnValueExp("*"))),
+                     NamedExpression("s", AggregateExpressionExp(
+                                              AggregationType::kSum, expr))}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto code = high.Instructions();
+  auto reduce = code.back().Reduction();
+  ASSERT_TRUE(reduce);
+  ASSERT_EQ(reduce->child_stages.size(), 1U);
+  const auto& child = reduce->child_stages.front();
+  EXPECT_EQ(child.output, 1U);
+  EXPECT_EQ(child.inputs, (std::vector<size_t>{0, 1}));
+  ASSERT_EQ(child.program.code.size(), 5U);
+  EXPECT_EQ(child.program.code.back().type, ValueType::kDouble);
+  HighProgram::Tail broken(code.begin(), code.end());
+  auto changed = std::make_shared<LambReduction>(*reduce);
+  changed->child_stages.front().output = 0;
+  broken.back().Stage()->attrs = changed;
+  EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
+
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  opts.requested_dop = 1;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx, opts));
+  DataChunk out;
+  ASSERT_EQ(exec->NextBatch(&out), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(3), Value(4.0)}));
+  EXPECT_EQ(exec->NextBatch(&out), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream dump;
+  exec->Dump(dump, 0);
+  if (BytecodeEnabled())
+    EXPECT_NE(dump.str().find("lamb_agg_batches=1 "), std::string::npos)
+        << dump.str();
+}
+
 TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64),
@@ -1259,49 +1316,72 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
   selected.insert(selected.end(), {4, 1, 3, 2});
   input.SetSelection(selected);
 
-  for (bool spill : {false, true}) {
+  const auto plan = std::make_shared<HashAggregatePlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{}),
+      AggregatePayload{.group_keys = {NamedExpression("k", keys[0])},
+                       .aggregates = {NamedExpression("s", aggs[0]),
+                                      NamedExpression("v", aggs[1]),
+                                      NamedExpression("n", aggs[2])}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& op = high.Instructions().back();
+  auto reduce = op.Reduction();
+  ASSERT_TRUE(reduce);
+  ASSERT_EQ(reduce->child_stages.size(), 2U);
+  auto bind = [&](OocGroupAggSink& sink) {
+    const auto& edge = op.inputs.front();
+    sink.BindReduction(edge.Rows(), edge.Multiplicity(reduce->bindings->use),
+                       reduce->bindings, reduce->child_stages);
+  };
+  for (bool stage : {false, true}) {
+    for (bool spill : {false, true}) {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      OocGroupAggSink sink(schema, keys, aggs, output);
+      if (stage) bind(sink);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+      ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+      if (spill) {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(source->Open(&ctx));
+      DataChunk result;
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, got, source->NextBatch(&ctx, &result, kDefaultVectorSize));
+
+      ASSERT_TRUE(got);
+      ASSERT_EQ(result.Size(), 1U);
+      EXPECT_EQ(result.RowAt(0),
+                Row({Value(9), Value(1554), Value(519), Value(259)}));
+      std::ostringstream explain;
+      sink.DumpExplain(explain, 0);
+      EXPECT_EQ(explain.str().find("lamb_agg_batches=") != std::string::npos,
+                stage && BytecodeEnabled());
+      if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+          !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+        EXPECT_NE(explain.str().find("jit_group_agg="), std::string::npos);
+      }
+    }
+
+    // A later child-expression overflow cannot mask the earlier SUM error.
+    DataChunk failing(schema);
+    failing.Append(Row({Value(9), Value(INT64_MAX), Value(1)}));
+    failing.Append(Row({Value(9), Value(1), Value(INT64_MAX)}));
+    failing.Append(Row({Value(9), Value(2), Value(1)}));
+    failing.SetSelection(std::array<uint32_t, 3>{1, 2, 0});
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
     OocGroupAggSink sink(schema, keys, aggs, output);
+    if (stage) bind(sink);
     ASSERT_SUCCESS(sink.Init(&ctx, 1));
 
-    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
-    if (spill) {
-      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
-    }
-    ASSERT_SUCCESS(sink.Combine(&ctx));
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
-                          sink.Finalize(&ctx));
-    ASSERT_SUCCESS(source->Open(&ctx));
-    DataChunk result;
-    ASSIGN_OR_ASSERT_FAIL(bool, got,
-                          source->NextBatch(&ctx, &result, kDefaultVectorSize));
+    const auto status = sink.Consume(&ctx, 0, failing);
 
-    ASSERT_TRUE(got);
-    ASSERT_EQ(result.Size(), 1U);
-    EXPECT_EQ(result.RowAt(0),
-              Row({Value(9), Value(1554), Value(519), Value(259)}));
-    std::ostringstream explain;
-    sink.DumpExplain(explain, 0);
-    if (BytecodeEnabled() && JitInt64Kernels::Available() &&
-        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-      EXPECT_NE(explain.str().find("jit_group_agg="), std::string::npos);
-    }
+    EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
+    EXPECT_EQ(status.GetMessage(), "integer overflow in SUM");
   }
-
-  // A later child-expression overflow cannot mask the earlier SUM error.
-  DataChunk failing(schema);
-  failing.Append(Row({Value(9), Value(INT64_MAX), Value(1)}));
-  failing.Append(Row({Value(9), Value(1), Value(INT64_MAX)}));
-  failing.Append(Row({Value(9), Value(2), Value(1)}));
-  failing.SetSelection(std::array<uint32_t, 3>{1, 2, 0});
-  PipelineContext ctx(nullptr, QueryMemoryGrant{});
-  OocGroupAggSink sink(schema, keys, aggs, output);
-  ASSERT_SUCCESS(sink.Init(&ctx, 1));
-
-  const auto status = sink.Consume(&ctx, 0, failing);
-
-  EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
-  EXPECT_EQ(status.GetMessage(), "integer overflow in SUM");
 }
 
 TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {

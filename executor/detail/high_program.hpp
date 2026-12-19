@@ -200,6 +200,8 @@ struct LambReduction {
     Expression aggregate;
   };
   std::vector<Transition> transitions{};
+  // Sparse by transition ordinal, independent of shared accumulator IDs.
+  std::vector<LambProjectionStage::Item> child_stages{};
   std::shared_ptr<const StateBindings> bindings{};
   std::vector<NamedExpression> finalizers{};
   Expression final_filter{};

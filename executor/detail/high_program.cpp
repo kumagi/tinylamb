@@ -105,6 +105,12 @@ bool SimpleAggregate(const AggregateExpression& agg) {
   return !agg.Distinct() && !agg.HasWhereFilter() && !agg.NeedsGroupContext() &&
          !agg.HasInnerGroupBy() && agg.InnerOrderBy().empty();
 }
+
+std::optional<LambProjectionStage::Item> MatchAggregateChild(
+    size_t ordinal, const AggregateExpression& agg, const Schema& input) {
+  if (!SimpleAggregate(agg)) return {};
+  return LambProjectionStage::Match(ordinal, agg.Child(), input);
+}
 }  // namespace
 
 LambEvaluation LambEvaluation::Scalar(const Expression& expr,
@@ -389,6 +395,8 @@ size_t HighQuery::EstimatedBytes() const noexcept {
         add(r->topk_hint->keys.capacity(), sizeof(HighTopKHint::Key));
       }
       add(r->transitions.capacity(), sizeof(LambReduction::Transition));
+      add(r->child_stages.capacity(), sizeof(LambProjectionStage::Item));
+      for (const auto& item : r->child_stages) account_scalar(item);
       add(r->finalizers.capacity(), sizeof(NamedExpression) + 96);
       if (r->bindings) {
         const auto& b = *r->bindings;
@@ -1056,13 +1064,23 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       const auto& input = code[n.inputs.front().producer].schema;
       StateBindings expected;
       BindGroupKeys(expected, n, input);
+      size_t child = 0;
       for (const auto& t : reduce->transitions) {
         if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp)
           return invalid("invalid transition");
-        BindAggregate(expected, t.aggregate->AsAggregateExpression(), input);
+        const auto& agg = t.aggregate->AsAggregateExpression();
+        if (auto item =
+                MatchAggregateChild(expected.states.size(), agg, input)) {
+          if (child >= reduce->child_stages.size() ||
+              reduce->child_stages[child++] != *item)
+            return invalid("invalid transition operand");
+        }
+        BindAggregate(expected, agg, input);
         if (t.state != LambValue::State(i, expected.states.back()))
           return invalid("invalid transition");
       }
+      if (child != reduce->child_stages.size())
+        return invalid("extraneous transition operand");
       if (b.states != expected.states || b.updates != expected.updates ||
           b.exact_input != expected.exact_input || b.use != expected.use)
         return invalid("incompatible aggregate state bindings");
@@ -1344,6 +1362,8 @@ void HighProgram::BindInstructions() {
           const auto& agg = e->AsAggregateExpression();
           BindAggregate(*bindings, agg, input);
           const auto result = reduce->transitions.size();
+          if (auto item = MatchAggregateChild(result, agg, input))
+            reduce->child_stages.push_back(std::move(*item));
           reduce->transitions.push_back(
               {LambValue::State(index, bindings->states.back()), e});
           if (!compound) return e;
@@ -2199,6 +2219,8 @@ std::string HighProgram::Explain() const {
           out << " accepts=ordered";
           break;
       }
+      if (!reduce->child_stages.empty())
+        out << " lamb_agg_exprs=" << reduce->child_stages.size();
       for (const auto& t : reduce->transitions)
         out << " state=%" << t.state.producer << "." << t.state.result;
     }

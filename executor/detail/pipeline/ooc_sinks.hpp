@@ -311,7 +311,9 @@ class OocGroupAggSink final : public PipelineSink {
                                     const DataChunk& input,
                                     std::span<const uint32_t> weights) override;
   void BindReduction(HighRows rows, HighMultiplicity multiplicity,
-                     std::shared_ptr<const StateBindings> bindings);
+                     std::shared_ptr<const StateBindings> bindings,
+                     std::span<const LambProjectionStage::Item> children = {},
+                     std::span<const size_t> input_slots = {});
   void SetGroupEstimate(size_t domain, size_t rows);
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
@@ -549,6 +551,13 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::optional<BytecodeProgram>> group_key_bytecode_;
   std::vector<std::optional<JitBranchlessProgram>> group_key_jit_;
   void BindAggregateInputs();
+  using Child = LambProjectionStage::Bound;
+  std::vector<std::shared_ptr<const Child>> child_stages_;
+  const Child* ChildStage(size_t i) const {
+    return child_stages_.empty() ? nullptr : child_stages_[i].get();
+  }
+  StatusOr<ColumnVector> EvaluateChild(size_t i, const DataChunk& input);
+  uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{};
   size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;

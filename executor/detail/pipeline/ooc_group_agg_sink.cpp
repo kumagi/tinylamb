@@ -2405,10 +2405,56 @@ void PipelineGroupTable::Clear() {
 
 void OocGroupAggSink::BindReduction(
     HighRows rows, HighMultiplicity multiplicity,
-    std::shared_ptr<const StateBindings> bindings) {
+    std::shared_ptr<const StateBindings> bindings,
+    std::span<const LambProjectionStage::Item> children,
+    std::span<const size_t> input_slots) {
   row_operand_ = rows;
   weight_operand_ = multiplicity;
   compact_layout_ = std::move(bindings);
+  child_stages_.clear();
+  if (children.empty() || !BytecodeEnabled()) return;
+  child_stages_.resize(aggregates_.size());
+  for (const auto& item : children) {
+    const size_t i = item.output;
+    if (i >= aggregates_.size() || !aggregates_[i] ||
+        !IsSimpleAggExpr(aggregates_[i]))
+      continue;
+    // Rebind literals per execution. Physical slot numbers may differ after
+    // pruning, so compare programs in the retained logical input domain.
+    std::vector<int64_t> literals;
+    auto bound = LambProjectionStage::Match(i, aggregates_[i]->Child(),
+                                            input_schema_, &literals);
+    if (!bound || bound->program != item.program ||
+        bound->guard != item.guard ||
+        !std::ranges::equal(
+            bound->inputs, item.inputs, [&](size_t slot, size_t logical) {
+              return input_slots.empty() ? slot == logical
+                                         : slot < input_slots.size() &&
+                                               input_slots[slot] == logical;
+            }))
+      continue;
+    auto kernel = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
+                      ? std::nullopt
+                      : JitInt64Kernels::CompileStage(item.program);
+    child_stages_[i] = std::make_shared<const Child>(
+        Child{std::move(*bound), std::move(literals), std::move(kernel)});
+  }
+}
+
+StatusOr<ColumnVector> OocGroupAggSink::EvaluateChild(size_t i,
+                                                      const DataChunk& input) {
+  if (const auto* stage = ChildStage(i)) {
+    bool attempted = false;
+    auto result = stage->Evaluate(input, input_schema_, &attempted, false);
+    ++lamb_agg_batches_;
+    lamb_agg_jit_attempts_ += attempted;
+    return result;
+  }
+  ColumnVector out;
+  if (agg_child_jit_[i] &&
+      TryEvaluateChunkWithJit(*agg_child_jit_[i], input, &out))
+    return out;
+  return agg_child_bytecode_[i]->TryEvaluateBatch(input);
 }
 
 // Direct Pipeline IR clients have no HighProgram. Bind their physical
@@ -4107,6 +4153,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg_direct_slots_[ai].is_count_star || agg_direct_slots_[ai].child_slot)
       continue;
     all_aggregates_direct_ = false;
+    if (ChildStage(ai)) continue;
     if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
         agg->Child() != nullptr && BytecodeEnabled()) {
       agg_direct_slots_[ai].volatile_child = ContainsVolatileCall(agg->Child());
@@ -4141,6 +4188,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   ResetAllMemBytes();
   last_reported_peak_bytes_ = 0;
   total_input_rows_ = 0;
+  lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   filtered_input_rows_ = 0;
   input_filter_selected_.clear();
@@ -4193,6 +4241,7 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
     child->SetInputFilter(input_filter_);
   }
   child->compact_layout_ = compact_layout_;
+  child->child_stages_ = child_stages_;
   child->row_operand_ = row_operand_;
   child->weight_operand_ = weight_operand_;
   child->partition_.Attach(partition_budget_);
@@ -4569,7 +4618,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     RETURN_IF_FAIL(DemoteCompactToAggTable());
     return Status::kSuccess;
   };
-  // Bytecode sees the chunk selection, but not the sink's extra filter.
+  // Child expressions see the chunk selection, but not the sink's extra filter.
   // Only repeatable expressions can be retried in row order on failure.
   if (use_selection || input.HasSelection()) {
     for (size_t a = 0; a < na; ++a) {
@@ -4714,23 +4763,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       col = &input.ColumnAt(cslot);
       v.is_physical_col = true;
     } else {
-      ColumnVector eval_col;
-      if (a >= agg_child_jit_.size() || !agg_child_jit_[a].has_value() ||
-          !TryEvaluateChunkWithJit(*agg_child_jit_[a], input, &eval_col)) {
-        auto result = agg_child_bytecode_[a]->TryEvaluateBatch(input);
-        if (!result.HasValue()) {
-          // A later expression error may hide an earlier accumulator error.
-          // No row in this batch has touched the table yet.
-          const auto code = result.GetStatus().GetCode();
-          if (input_has_sel &&
-              (code == SC::kIsInfinity || code == SC::kInvalidArgument ||
-               code == SC::kRuntimeError))
-            return demote();
-          return result.GetStatus();
-        }
-        eval_col = result.MoveValue();
+      auto result = EvaluateChild(a, input);
+      if (!result.HasValue()) {
+        // A later expression error may hide an earlier accumulator error.
+        // No row in this batch has touched the table yet.
+        const auto code = result.GetStatus().GetCode();
+        if ((input_has_sel || ChildStage(a)) &&
+            (code == SC::kIsInfinity || code == SC::kInvalidArgument ||
+             code == SC::kRuntimeError))
+          return demote();
+        return result.GetStatus();
       }
-      compact_eval_cols_[a] = std::move(eval_col);
+      compact_eval_cols_[a] = result.MoveValue();
       col = &compact_eval_cols_[a];
       v.is_physical_col = false;
       expected_col_size = n;
@@ -5598,17 +5642,19 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
         ASSIGN_OR_RETURN(bool, handled,
                          TryBulkAccumulateUngroupedColumn(
                              aggregates_[a], state, input, input_schema_));
-        if (!handled && !input.HasSelection() &&
-            a < agg_child_bytecode_.size() &&
-            agg_child_bytecode_[a].has_value() &&
+        if (!handled &&
+            (ChildStage(a) ||
+             (!input.HasSelection() && agg_child_bytecode_[a])) &&
             IsSimpleAggExpr(aggregates_[a])) {
-          ColumnVector jit_col;
-          const bool jit_ok =
-              a < agg_child_jit_.size() && agg_child_jit_[a].has_value() &&
-              TryEvaluateChunkWithJit(*agg_child_jit_[a], input, &jit_col);
-          StatusOr<ColumnVector> eval_or =
-              jit_ok ? StatusOr<ColumnVector>(std::move(jit_col))
-                     : agg_child_bytecode_[a]->TryEvaluateBatch(input);
+          auto eval_or = EvaluateChild(a, input);
+          if (!eval_or.HasValue() && ChildStage(a)) {
+            const auto code = eval_or.GetStatus().GetCode();
+            if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
+                code != SC::kRuntimeError)
+              return eval_or.GetStatus();
+            // Evaluate this and the remaining transitions in row order.
+            break;
+          }
           if (eval_or.HasValue() && eval_or.Value().Size() == input.Size() &&
               !eval_or.Value().IsHeterogeneous()) {
             ASSIGN_OR_RETURN(
@@ -6143,6 +6189,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       FlushOocPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
       total_input_rows_ += w->total_input_rows_;
       group_agg_jit_batches_ += w->group_agg_jit_batches_;
+      lamb_agg_batches_ += w->lamb_agg_batches_;
+      lamb_agg_jit_attempts_ += w->lamb_agg_jit_attempts_;
       folded_rows_ += w->folded_rows_;
       represented_rows_ += w->represented_rows_;
       representative_rows_ += w->representative_rows_;
@@ -7374,6 +7422,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (representative_rows_)
       out << " [representatives=" << representative_rows_
           << " represented_rows=" << represented_rows_ << "]";
+    if (lamb_agg_batches_)
+      out << " [lamb_agg_batches=" << lamb_agg_batches_
+          << " lamb_agg_jit_attempts=" << lamb_agg_jit_attempts_ << "]";
     size_t jit_agg_cnt = 0;
     for (const auto& j : agg_child_jit_) {
       if (j.has_value()) {

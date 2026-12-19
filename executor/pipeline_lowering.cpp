@@ -679,6 +679,7 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
                                         vector<Expression> group_key_exprs,
                                         vector<Expression> agg_owners,
                                         const Schema& agg_schema,
+                                        vector<size_t> input_slots,
                                         bool compound = false) {
   const auto reduce = agg.Reduction();
   const auto bindings = reduce->bindings;
@@ -688,12 +689,13 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
        domain = reduce->spec->group_domain, rows = reduce->input_rows,
        explain = reduce->spec->explain, row_map = agg.inputs.front().Rows(),
        weight = agg.inputs.front().Multiplicity(bindings->use), bindings,
+       children = reduce->child_stages, input_slots = std::move(input_slots),
        hint = reduce->topk_hint](vector<Expression> groups,
                                  vector<Expression> owners, Expression having) {
         auto sink =
             make_shared<OocGroupAggSink>(input_schema, std::move(groups),
                                          std::move(owners), agg_schema, label);
-        sink->BindReduction(row_map, weight, bindings);
+        sink->BindReduction(row_map, weight, bindings, children, input_slots);
         sink->SetGroupEstimate(domain, rows);
         if (hint) sink->SetTopKHint(*hint);
         sink->SetExplainHeader(explain);
@@ -2003,9 +2005,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       auto group_key_origin =
           ProjectGroupKeyScanOrigin(lower, ins, group_key_exprs, final_schema,
                                     out->schema, out->scan_origin);
-      auto sink =
-          MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
-                      std::move(agg_owners), raw_schema, true);
+      auto sink = MakeAggSink(graph, ins, out->schema,
+                              std::move(group_key_exprs), std::move(agg_owners),
+                              raw_schema, std::move(input_slots), true);
       RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                  ins.label, raw_schema, false,
                                                  ins.Completion(id)));
@@ -2059,8 +2061,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       out->scan_origin = std::move(group_key_origin);
       return Status::kSuccess;
     }
-    auto sink = MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
-                            std::move(agg_owners), agg_schema);
+    auto sink =
+        MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
+                    std::move(agg_owners), agg_schema, std::move(input_slots));
     const auto label = sink->Describe();
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, agg_schema, false,
