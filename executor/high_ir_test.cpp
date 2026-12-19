@@ -910,7 +910,14 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   auto empty = std::make_shared<OocSharedCteState>(state->schema);
   empty->published.store(true, std::memory_order_release);
   ASSIGN_OR_ASSERT_FAIL(LambOp, zero, MakePublishedInput("empty", empty));
-  const auto known_empty = ImportHigh(BindHighInput({}, {std::move(zero)}));
+  LambOp alias;
+  alias.op = HighOp::kAlias;
+  alias.attrs = std::make_shared<HighSource>();
+  alias.schema = state->schema;
+  auto aliased = BindHighInput({}, {std::move(zero), std::move(alias)});
+  EXPECT_EQ(aliased->EmitRowCount(), 0U);
+  EXPECT_EQ(aliased->AccessRowCount(), 0U);
+  const auto known_empty = ImportHigh(aliased);
   ASSERT_SUCCESS(known_empty.GetStatus());
   EXPECT_TRUE(known_empty.Cardinality(0).KnownEmpty());
 

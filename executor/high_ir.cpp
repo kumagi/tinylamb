@@ -70,8 +70,9 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
                                              const HighProgram::Tail& code) {
   const auto& last = code.back();
   const auto& schema = last.schema;
-  const auto* scan = last.Scan().get();
-  const auto rows = last.op == HighOp::kPublishedInput ? last.input_rows
+  const auto& first = code.front();
+  const auto* scan = first.Scan().get();
+  const auto rows = first.op == HighOp::kPublishedInput ? first.input_rows
                     : scan && scan->vector_search ? scan->vector_search->top_k
                                                   : 1;
   DerivedInputPlan::Properties out{
@@ -635,8 +636,13 @@ size_t Importer::Add(const Plan& binding) {
   if (const auto it = ids_.find(p->ResourceId()); it != ids_.end())
     return it->second;
   if (p->NodeKind() == Kind::kDerivedInput) {
-    const auto& relation = As<DerivedInputPlan>(p)->Source();
-    return Connect(relation, relation.nodes.size() - 1);
+    const auto* relation = As<DerivedInputPlan>(p)->Source();
+    if (!relation || relation->nodes.empty()) {
+      auto& invalid = nodes_.emplace_back();
+      invalid.op = HighOp::kInvalid;
+      return nodes_.size() - 1;
+    }
+    return Connect(*relation, relation->nodes.size() - 1);
   }
   auto append = [&](const Plan& child, HighProgram::Tail tail) {
     std::optional<size_t> producer;

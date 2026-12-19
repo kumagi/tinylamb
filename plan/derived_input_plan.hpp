@@ -37,7 +37,7 @@ class DerivedInputPlan final : public PlanBase {
   PlanKind NodeKind() const noexcept override {
     return PlanKind::kDerivedInput;
   }
-  const ImportedRelation& Source() const { return *source_; }
+  const ImportedRelation* Source() const { return source_.get(); }
   const auto& GroupDomains() const { return facts_.group_domains; }
   const Table* ScanSource() const override { return nullptr; }
   const Schema& GetSchema() const override { return facts_.schema; }
