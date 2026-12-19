@@ -6,6 +6,24 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Shared scalar SSA for selection and projection
+
+Native TPC-H SF1 on caac585c, CPUs 0–7, two warmups and seven measured
+executions. All 22 results matched DuckDB 1.5.5 at each thread count.
+Pure execution subtracts preparation per sample. Totals sum query medians.
+Ratios compare native times including prepare. No spill. OOC fuzzing
+was active on other cores.
+
+| Threads | Pure exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2130.91 | 2135.97 | 1585.72 | 1.829 | 2.245 | 2.694 | 3 | 2.002 |
+| 8 | 352.42 | 357.39 | 370.50 | 1.188 | 1.323 | 2.032 | 6 | 1.284 |
+
+The 8-thread total was lower for tinylamb while DuckDB won 16 queries.
+The selection counter recorded 81 and 72 JIT batches respectively. Both
+projection and fused stage counters were zero. This workload therefore
+provides no performance evidence for the new projection or fusion code.
+
 ## 2026-12-20 — Scalar LLVM emission without LowProgram
 
 Native TPC-H SF1 on 1bcbbea9, CPUs 0–7, two warmups and seven measured
