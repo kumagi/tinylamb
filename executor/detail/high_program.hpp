@@ -110,9 +110,16 @@ struct HighRepeat {
   HighMultiplicity matches;
   size_t axis;
 };
-struct HighState {
-  size_t producer, slot;
-  bool operator==(const HighState&) const = default;
+// A producer defines one ordered result space. A relation is result zero,
+// followed by one state definition per distinct aggregate update. Multiple
+// finalizers can consume the same definition without sharing runtime state.
+enum class LambType : uint8_t { kRelation, kState };
+struct LambValue {
+  size_t producer, result;
+  bool operator==(const LambValue&) const = default;
+  static LambValue State(size_t producer, size_t slot) {
+    return {producer, slot + 1};
+  }
 };
 
 // Transition identity is independent of finalization (e.g. SUM and AVG
@@ -145,6 +152,8 @@ struct HighInput {
   std::vector<uint8_t> last_use;
   // Ordered key operands in the producer's logical schema, including repeats.
   std::vector<slot_t> keys{};
+  size_t result{};
+  [[nodiscard]] LambValue ValueRef() const { return {producer, result}; }
 };
 
 struct OocSharedCteState;
@@ -262,7 +271,7 @@ class HighProgram {
     // State definitions in expression order. Finalizers reference their
     // transition by typed ID, including multiple reads of one transition.
     struct Transition {
-      HighState state;
+      LambValue state;
       Expression aggregate;
     };
     std::optional<HighRepeat> repeat{};
@@ -270,6 +279,14 @@ class HighProgram {
     std::shared_ptr<const StateBindings> bindings{};
     std::vector<NamedExpression> finalizers{};
     Expression final_filter{};
+
+    [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
+      if (index == 0) return LambType::kRelation;
+      if (op == HighOp::kReduce && bindings &&
+          index <= bindings->updates.size())
+        return LambType::kState;
+      return std::nullopt;
+    }
   };
 
   // Append bound unary instructions before running backward data flow.

@@ -1135,6 +1135,39 @@ TEST(HighProgramTest, EditorTracksEachUseAndRejectsCyclesAtomically) {
   EXPECT_EQ(original.Instructions()[1].live, HighProgram::Mask({0, 0, 0}));
 }
 
+TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
+  const auto plan = std::make_shared<HashAggregatePlan>(
+      Input("t"),
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("t.k"))},
+          .aggregates = {NamedExpression(
+              "total", AggregateExpressionExp(AggregationType::kSum,
+                                              ColumnValueExp("t.x")))}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto view = high.Instructions();
+  HighProgram::Tail code(view.begin(), view.end());
+  auto output = high.Output();
+  auto& reduce = code.back();
+  ASSERT_EQ(reduce.transitions.size(), 1U);
+
+  EXPECT_EQ(reduce.ResultType(0), LambType::kRelation);
+  EXPECT_EQ(reduce.ResultType(1), LambType::kState);
+  EXPECT_FALSE(reduce.ResultType(2));
+  EXPECT_EQ(reduce.transitions.front().state,
+            LambValue::State(output.producer, 0));
+  output.result = 1;
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
+  output.result = 0;
+  reduce.transitions.front().state.result = 0;
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
+  reduce.transitions.front().state.result = 1;
+  ASSERT_FALSE(reduce.inputs.empty());
+  reduce.inputs.front().result = 1;
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
+  EXPECT_FALSE(HighProgram(std::move(code)).Valid());
+}
+
 TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
   Plan plan = std::make_shared<HashAggregatePlan>(
       Input("t"),

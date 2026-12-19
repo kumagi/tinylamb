@@ -486,9 +486,12 @@ Status VerifyInput(std::span<const HighProgram::Node> code) {
     if (!ValidOperands(n))
       return InvalidInstruction(i, n.op,
                                 "invalid input count or missing binding");
-    for (const auto& edge : n.inputs)
+    for (const auto& edge : n.inputs) {
       if (edge.producer >= i)
         return InvalidInstruction(i, n.op, "input does not precede its use");
+      if (edge.result != 0)
+        return InvalidInstruction(i, n.op, "expected relation input");
+    }
     RETURN_IF_FAIL(VerifyShape(code, i));
   }
   return Status::kSuccess;
@@ -517,6 +520,7 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
                   const HighInput& output) {
   if (code.empty()) return Status::kSuccess;
   if (output.producer >= code.size() ||
+      code[output.producer].ResultType(output.result) != LambType::kRelation ||
       output.required.size() != code[output.producer].schema.ColumnCount() ||
       output.last_use.size() != output.required.size())
     return StatusError(StatusCode::kInvalidArgument, "invalid HighIR output");
@@ -540,7 +544,10 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
       if (edge.producer >= i ||
           (!owner.empty() && owner[edge.producer] != scope))
         return invalid("invalid producer scope");
-      const auto width = code[edge.producer].schema.ColumnCount();
+      const auto value = edge.ValueRef();
+      if (code[value.producer].ResultType(value.result) != LambType::kRelation)
+        return invalid("expected relation input");
+      const auto width = code[value.producer].schema.ColumnCount();
       if (edge.required.size() != width || edge.last_use.size() != width)
         return invalid("invalid input mask width");
       for (auto key : edge.keys)
@@ -607,8 +614,9 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
       const auto& t = n.transitions[j];
       const auto& b = *n.bindings;
       if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp ||
-          t.state != HighState{i, b.states[j]} ||
-          t.state.slot >= b.updates.size() || b.updates[t.state.slot] > j)
+          n.ResultType(t.state.result) != LambType::kState ||
+          t.state != LambValue::State(i, b.states[j]) ||
+          b.updates[t.state.result - 1] > j)
         return invalid("invalid transition");
     }
     for (const auto& r : n.regions) {
@@ -823,7 +831,8 @@ void HighProgram::BindInstructions() {
               &agg, input,
               high_detail::ResolveColumnExprOffset(input, agg.Child()));
           const auto result = n.transitions.size();
-          n.transitions.push_back({{index, bindings->states.back()}, e});
+          n.transitions.push_back(
+              {LambValue::State(index, bindings->states.back()), e});
           if (!compound) return e;
           return ColumnValueExp(
               ColumnName("", "__agg_" + std::to_string(result)));
@@ -1656,7 +1665,7 @@ std::string HighProgram::Explain() const {
           break;
       }
       for (const auto& t : n.transitions)
-        out << " state=%" << t.state.producer << "." << t.state.slot;
+        out << " state=%" << t.state.producer << "." << t.state.result;
     }
     if (n.command) {
       out << " " << StatementTypeName(n.command->opcode);

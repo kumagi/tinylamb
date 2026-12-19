@@ -1927,7 +1927,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     agg_owners.reserve(ins.transitions.size());
     for (const auto& transition : ins.transitions) {
       if (transition.state !=
-          HighState{id, ins.bindings->states[agg_owners.size()]})
+          LambValue::State(id, ins.bindings->states[agg_owners.size()]))
         return Err(SC::kInvalidArgument, "invalid transition operand");
       agg_owners.push_back(transition.aggregate);
     }
