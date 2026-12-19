@@ -2,6 +2,7 @@
 #include "executor/detail/high_program.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -27,26 +28,8 @@
 #include "expression/statement.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
-static std::optional<int64_t> SignedLiteral(const Expression& expr) {
-  if (!expr || expr->Type() != TypeTag::kConstantValue) return {};
-  const auto& literal = expr->AsConstantValue().GetValue();
-  if (literal.type != ValueType::kInt64 || literal.IsUnsigned() ||
-      literal.IsInterval() || literal.IsNull())
-    return {};
-  return literal.value.int_value;
-}
-
-static std::optional<size_t> SignedColumn(const Expression& expr,
-                                          const Schema& input) {
-  if (!expr || expr->Type() != TypeTag::kColumnValue) return {};
-  auto slot = high_detail::ResolveColumnExprOffset(input, expr);
-  if (!slot || *slot >= input.ColumnCount()) return {};
-  const auto& col = input.GetColumn(*slot);
-  constexpr LambInputGuard guard;
-  if (col.Type() != guard.type || col.IsUnsigned() != guard.is_unsigned ||
-      col.IsInterval())
-    return {};
-  return slot;
+static bool StageNumber(ValueType type) {
+  return type == ValueType::kInt64 || type == ValueType::kDouble;
 }
 
 std::optional<LambFilterStage> LambFilterStage::Match(
@@ -72,22 +55,43 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   // suppress an earlier overflowing intermediate.
   auto emit = [&](auto&& self, const Expression& expr) -> bool {
     if (!expr || code.size() >= UINT32_MAX) return false;
-    if (auto slot = SignedColumn(expr, schema)) {
+    if (expr->Type() == TypeTag::kColumnValue) {
+      auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
+      if (!slot || *slot >= schema.ColumnCount()) return false;
+      const auto& col = schema.GetColumn(*slot);
+      if (!StageNumber(col.Type()) || col.IsUnsigned() || col.IsInterval())
+        return false;
       code.push_back({LambScalar::Kind::kInput,
-                      static_cast<uint32_t>(item.inputs.size())});
+                      static_cast<uint32_t>(item.inputs.size()),
+                      0,
+                      {},
+                      col.Type()});
       item.inputs.push_back(*slot);
-    } else if (auto literal = SignedLiteral(expr)) {
-      code.push_back(
-          {LambScalar::Kind::kLiteral, static_cast<uint32_t>(literals.size())});
-      literals.push_back(*literal);
+    } else if (expr->Type() == TypeTag::kConstantValue) {
+      const auto& literal = expr->AsConstantValue().GetValue();
+      if (!StageNumber(literal.type) || literal.IsUnsigned() ||
+          literal.IsInterval() || literal.IsNull())
+        return false;
+      code.push_back({LambScalar::Kind::kLiteral,
+                      static_cast<uint32_t>(literals.size()),
+                      0,
+                      {},
+                      literal.type});
+      literals.push_back(
+          literal.type == ValueType::kDouble
+              ? std::bit_cast<int64_t>(literal.value.double_value)
+              : literal.value.int_value);
     } else {
       if (expr->Type() != TypeTag::kBinaryExp) return false;
       const auto& b = expr->AsBinaryExpression();
       if (!self(self, b.Left())) return false;
       const auto lhs = static_cast<uint32_t>(code.size() - 1);
       if (!self(self, b.Right())) return false;
+      const auto type =
+          LambScalar::BinaryResult(b.Op(), code[lhs].type, code.back().type);
+      if (!type) return false;
       code.push_back({LambScalar::Kind::kBinary, lhs,
-                      static_cast<uint32_t>(code.size() - 1), b.Op()});
+                      static_cast<uint32_t>(code.size() - 1), b.Op(), *type});
     }
     return true;
   };
@@ -2211,19 +2215,25 @@ std::string HighProgram::Explain() const {
       out << " masked_call=%" << i << ".1";
     if (auto map = n.ProjectionStage(); map && map->filter_origin)
       out << " select_project=%" << n.inputs.front().producer << ".1";
+    bool floating = false;
+    auto scalar = [&](const auto& item, bool predicate) {
+      floating |= std::ranges::any_of(item.program.code, [](const auto& inst) {
+        return inst.type == ValueType::kDouble;
+      });
+      out << (predicate ? " select_" : " project_")
+          << (item.program.code.back().type == ValueType::kDouble ? "f64"
+                                                                  : "i64")
+          << "=%" << i << "." << item.output + 1
+          << " column=" << item.inputs.front()
+          << " instructions=" << item.program.code.size();
+    };
     if (auto map = n.ProjectionStage())
-      for (const auto& item : map->items)
-        out << " project_i64=%" << i << "." << item.output + 1
-            << " column=" << item.inputs.front()
-            << " instructions=" << item.program.code.size();
-    if (auto filter = n.FilterStage())
-      out << " select_i64=%" << i
-          << ".1 column=" << filter->predicate->inputs.front()
-          << " instructions=" << filter->predicate->program.code.size();
+      for (const auto& item : map->items) scalar(item, false);
+    if (auto filter = n.FilterStage()) scalar(*filter->predicate, true);
     if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;
     if (n.FilterStage() ||
         (n.ProjectionStage() && !n.ProjectionStage()->items.empty()))
-      out << " guard=flat_i64";
+      out << (floating ? " guard=flat_numeric" : " guard=flat_i64");
     if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
     if (n.Command()) {
       out << " " << StatementTypeName(n.Command()->opcode);

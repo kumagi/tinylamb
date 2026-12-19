@@ -3723,30 +3723,44 @@ Selection* FilterOp::EnsureSelection() {
 // Bound only for this call. A selection change can invalidate rows.indices
 // even when the column's generation did not change. Check the format before
 // IntegerData(), which would expand a constant and hide a guard failure.
-static std::optional<UnifiedVectorFormat> BindInt64Input(const DataChunk& input,
-                                                         size_t slot,
-                                                         LambInputGuard guard) {
-  const auto& col = input.ColumnAt(slot);
-  const size_t rows = input.PhysicalSize();
-  const auto view = col.ToUnifiedFormat(&input);
-  if (view.format != guard.format || view.type != guard.type ||
-      view.is_unsigned != guard.is_unsigned || col.IsHeterogeneous() ||
-      col.Size() != rows || col.IntegerData().size() != rows ||
-      (view.null_bitmap && view.null_words < (rows + 63) / 64))
-    return std::nullopt;
-  return view;
-}
-
 static bool BindStageInputs(const DataChunk& input,
                             const LambProjectionStage::Item& stage,
                             std::vector<LambScalar::Input>& views) {
   views.reserve(stage.inputs.size());
-  for (auto slot : stage.inputs) {
-    auto col = BindInt64Input(input, slot, stage.guard);
-    if (!col) return false;
-    views.push_back({col->ints, col->null_bitmap});
+  const size_t rows = input.PhysicalSize();
+  for (const auto& inst : stage.program.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    const auto& col = input.ColumnAt(stage.inputs[inst.lhs]);
+    const auto view = col.ToUnifiedFormat(&input);
+    if (view.format != stage.guard.format || view.type != inst.type ||
+        view.is_unsigned != stage.guard.is_unsigned || col.IsHeterogeneous() ||
+        col.Size() != rows ||
+        (view.null_bitmap && view.null_words < (rows + 63) / 64))
+      return false;
+    if (inst.type == ValueType::kDouble) {
+      if (col.DoubleData().size() != rows) return false;
+      views.push_back({view.doubles, view.null_bitmap});
+    } else {
+      if (col.IntegerData().size() != rows) return false;
+      views.push_back({view.ints, view.null_bitmap});
+    }
   }
   return true;
+}
+
+// The ABI stores one word per lane. Convert the live prefix without
+// aliasing floating storage through an integer pointer.
+static ColumnVector StageResult(ValueType type, const int64_t* bits,
+                                const uint8_t* nulls, size_t count) {
+  ColumnVector result(type, count);
+  if (type == ValueType::kDouble) {
+    std::array<double, kDefaultVectorSize> values;
+    for (size_t i = 0; i < count; ++i)
+      values[i] = std::bit_cast<double>(bits[i]);
+    result.AppendDoubleBatch(values.data(), nulls, count);
+  } else
+    result.AppendIntBatch(type, false, bits, nulls, count);
+  return result;
 }
 
 StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
@@ -3772,16 +3786,14 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                                   input.Size(), scratch.data(), nulls.data());
     *attempted = true;
     if (count == input.Size()) {
-      ColumnVector result(ValueType::kInt64, count);
-      result.AppendIntBatch(ValueType::kInt64, false, scratch.data(),
-                            nulls.data(), count);
-      return result;
+      return StageResult(stage.program.code.back().type, scratch.data(),
+                         nulls.data(), count);
     }
   }
   // Ordinary execution and overflow replay use the same ordered SSA.
   // Values are private to one lane. No last-use move has occurred.
-  ColumnVector col(ValueType::kInt64, input.Size());
   const auto& code = stage.program.code;
+  ColumnVector col(code.back().type, input.Size());
   std::vector<Value> values(code.size());
   for (size_t lane = 0; lane < input.Size(); ++lane) {
     if (lane % kDefaultVectorSize == 0)
@@ -3795,7 +3807,9 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                            .ValueAt(rows ? rows[lane] : lane);
           break;
         case kLiteral:
-          values[id] = Value(literals[inst.lhs]);
+          values[id] = inst.type == ValueType::kDouble
+                           ? Value(std::bit_cast<double>(literals[inst.lhs]))
+                           : Value(literals[inst.lhs]);
           break;
         case kBinary: {
           ASSIGN_OR_RETURN(
@@ -3882,9 +3896,8 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   if (count > n) return false;  // Includes the checked overflow sentinel.
 
   std::vector<ColumnVector> cols;
-  cols.emplace_back(ValueType::kInt64, count)
-      .AppendIntBatch(ValueType::kInt64, false, result.data(), nulls.data(),
-                      count);
+  cols.push_back(StageResult(item.stage.program.code.back().type, result.data(),
+                             nulls.data(), count));
   DataChunk batch;
   batch.AdoptColumns(std::move(cols), count, nullptr, false);
   for (size_t i = 0; i < count; ++i) {

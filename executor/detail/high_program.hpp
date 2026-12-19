@@ -122,7 +122,6 @@ enum class LambType : uint8_t { kRelation, kState, kSel, kVec, kDone, kReady };
 // Physical requirements of a direct kernel. Selection and NULL bits are
 // independent runtime inputs. No pointer to the current batch lives in IR.
 struct LambInputGuard {
-  ValueType type{ValueType::kInt64};
   VectorFormat format{VectorFormat::kFlat};
   bool is_unsigned{};
   bool operator==(const LambInputGuard&) const = default;

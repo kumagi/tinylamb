@@ -305,7 +305,10 @@ Projection::Projection(std::vector<NamedExpression> expressions,
     const auto* bytecode = std::get_if<BytecodeProgram>(&program.code);
     augmented_columns.emplace_back(
         ColumnName("", slot),
-        bytecode ? bytecode->ResultType() : ValueType::kInt64);
+        bytecode ? bytecode->ResultType()
+                 : std::get<LambProjectionStage::Bound>(program.code)
+                       .stage.program.code.back()
+                       .type);
     cse_programs_.push_back(std::move(program));
   }
   augmented_schema_ =

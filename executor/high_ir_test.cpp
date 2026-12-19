@@ -356,6 +356,71 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
   }
 }
 
+TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
+  if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("n", ValueType::kInt64), Column("x", ValueType::kDouble)});
+  auto expr = [](double c) {
+    return BinaryExpressionExp(
+        ColumnValueExp("t.x"), BinaryOperation::kMultiply,
+        BinaryExpressionExp(ConstantValueExp(Value(c)),
+                            BinaryOperation::kSubtract, ColumnValueExp("t.n")));
+  };
+  auto predicate =
+      BinaryExpressionExp(ColumnValueExp("t.n"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(1.5)));
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(1), Value(1.0)})});
+  Plan filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      filter, std::vector<NamedExpression>{{"v", expr(-1.)}}));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto view = high.Instructions();
+  auto stage = view.back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 1U);
+  EXPECT_EQ(stage->items[0].program.code.back().type, ValueType::kDouble);
+  EXPECT_NE(high.Explain().find("project_f64="), std::string::npos);
+  FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
+                  FilterOp::Estimate{*stage->filter_origin, 4, 2});
+  ProjectOp project({{"v", expr(3.5)}}, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), out;
+  input.Append(Row({Value(9), Value(std::numeric_limits<double>::max())}));
+  input.Append(Row({Value(1), Value(0.5)}));
+  input.Append(Row({Value(0), Value()}));
+  input.SetSelection(std::array<uint32_t, 3>{1, 2, 1});
+  bool exhausted = false;
+
+  ASSERT_SUCCESS(project.Process(&ctx, input, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.ColumnAt(0).Type(), ValueType::kDouble);
+  EXPECT_EQ(out.RowAt(0)[0], Value(1.25));
+  EXPECT_TRUE(out.RowAt(1)[0].IsNull());
+  EXPECT_EQ(out.RowAt(2)[0], Value(1.25));
+
+  if (BytecodeEnabled() && JitInt64Kernels::Available()) {
+    DataChunk warm(schema);
+    for (size_t i = 0; i < kDefaultVectorSize; ++i)
+      warm.Append(Row({Value(1), Value(2.0)}));
+    for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+      ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+    input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
+    ASSIGN_OR_ASSERT_FAIL(bool, fused,
+                          select.TrySelectProject(&ctx, input, project, &out));
+    ASSERT_TRUE(fused);
+    ASSERT_EQ(out.Size(), 3U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(1.25));
+    EXPECT_TRUE(out.RowAt(1)[0].IsNull());
+    EXPECT_EQ(out.RowAt(2)[0], Value(1.25));
+  }
+  input.SetSelection(std::array<uint32_t, 2>{1, 0});
+  EXPECT_EQ(project.Process(&ctx, input, &out, &exhausted).GetCode(),
+            StatusCode::kIsInfinity);
+  EXPECT_TRUE(out.Empty());
+}
+
 TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
   if (!BytecodeEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
   const Schema schema(

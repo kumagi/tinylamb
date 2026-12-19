@@ -56,6 +56,132 @@ static LambScalar PredicateStage(BinaryOperation op) {
   return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
 }
 
+TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
+  using enum LambScalar::Kind;
+  using enum ValueType;
+  using Op = BinaryOperation;
+  EXPECT_FALSE(LambScalar::BinaryResult(Op::kDivide, kDouble, kInt64));
+  EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, kDouble));
+  auto invalid = PredicateStage(Op::kEquals);
+  invalid.code[0].type = kDate;
+  EXPECT_FALSE(invalid.Valid());
+  invalid.code[0].type = kDouble;
+  invalid.code[2].type = kDouble;
+  EXPECT_FALSE(invalid.Valid());
+  invalid.code[2].type = kInt64;
+  invalid.code[2].op = Op::kAdd;
+  EXPECT_FALSE(invalid.Valid());
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(invalid));
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+  const double doubles[] = {-0., 0x1p53, nan, inf, -inf, 1.25, -3.};
+  const int64_t integers[] = {0, (int64_t{1} << 53) + 1, 2, 7, INT64_MIN, -3,
+                              0};
+  const uint64_t nulls = 1ULL << 6;
+  const uint32_t selection[] = {1, 6, 2, 3, 4, 0, 5, 1};
+  constexpr auto count = std::size(selection);
+  int64_t output[count]{};
+  uint8_t missing[count]{};
+  uint32_t rows[count]{};
+  auto input = [&](ValueType type) -> LambScalar::Input {
+    if (type == kDouble) return {doubles, &nulls};
+    return {integers, &nulls};
+  };
+  for (const auto& [lhs, rhs] :
+       {std::pair{kDouble, kInt64}, std::pair{kInt64, kDouble},
+        std::pair{kDouble, kDouble}}) {
+    const LambScalar::Input inputs[] = {input(lhs), input(rhs)};
+    for (auto op : {Op::kAdd, Op::kSubtract, Op::kMultiply, Op::kEquals,
+                    Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+                    Op::kGreaterThan, Op::kGreaterThanEquals}) {
+      SCOPED_TRACE(static_cast<int>(op));
+      const auto type = IsComparison(op) ? kInt64 : kDouble;
+      LambScalar program{{{kInput, 0, 0, {}, lhs},
+                          {kInput, 1, 0, {}, rhs},
+                          {kBinary, 0, 1, op, type}}};
+      auto kernel = JitInt64Kernels::CompileStage(program);
+      ASSERT_TRUE(kernel);
+
+      ASSERT_EQ(
+          kernel->RunStage(inputs, nullptr, selection, count, output, missing),
+          count);
+      std::vector<uint32_t> expected;
+      for (uint32_t lane = 0; lane < count; ++lane) {
+        auto i = selection[lane];
+        ASSERT_EQ(missing[lane], i == 6);
+        if (missing[lane]) continue;
+        auto cell = [&](ValueType t) {
+          return t == kDouble ? Value(doubles[i]) : Value(integers[i]);
+        };
+        auto result = TryEvaluateBinary(op, cell(lhs), cell(rhs));
+        ASSERT_TRUE(result.HasValue());
+        ASSERT_EQ(result.Value().type, type);
+        if (type == kDouble) {
+          const auto d = result.Value().value.double_value;
+          if (std::isnan(d)) {
+            EXPECT_TRUE(std::isnan(std::bit_cast<double>(output[lane])));
+          } else {
+            EXPECT_EQ(output[lane], std::bit_cast<int64_t>(d));
+          }
+        } else {
+          EXPECT_EQ(output[lane], result.Value().Truthy());
+          if (result.Value().Truthy()) expected.push_back(lane);
+        }
+      }
+      if (IsComparison(op)) {
+        auto filter = JitInt64Kernels::CompileSelection(program);
+        ASSERT_TRUE(filter);
+        ASSERT_EQ(filter->RunSelection(inputs, nullptr, selection, count, rows),
+                  expected.size());
+        EXPECT_TRUE(std::equal(expected.begin(), expected.end(), rows));
+      }
+    }
+  }
+}
+
+TEST(JitTest, NumericStagePreservesRoundingAndMaskedOverflow) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum ValueType;
+  using Op = BinaryOperation;
+  auto program = AffineStage();
+  for (auto& inst : program.code) inst.type = kDouble;
+  auto condition = PredicateStage(Op::kLessThan);
+  condition.code[0].type = kDouble;
+  const int64_t threshold = 2;
+  auto fused = JitInt64Kernels::CompileStage(program, &condition);
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(fused);
+  ASSERT_TRUE(kernel);
+  const double values[] = {1. + 0x1p-27, std::numeric_limits<double>::max(),
+                           std::numeric_limits<double>::infinity()};
+  LambScalar::Input input{values, nullptr};
+  int64_t literals[] = {std::bit_cast<int64_t>(1. - 0x1p-27),
+                        std::bit_cast<int64_t>(-1.)};
+  int64_t out[3]{};
+  uint8_t missing[3]{};
+  uint32_t rows[3]{};
+
+  // Fusing the multiply and add would produce -2^-54 instead of +0.
+  ASSERT_EQ(kernel->RunStage(&input, literals, nullptr, 1, out, missing), 1U);
+  EXPECT_EQ(out[0], std::bit_cast<int64_t>(0.));
+  literals[0] = std::bit_cast<int64_t>(2.);
+  EXPECT_EQ(kernel->RunStage(&input, literals, nullptr, 3, out, missing),
+            UINT64_MAX);
+  ASSERT_EQ(fused->RunStage(&input, literals, nullptr, 3, out, missing, &input,
+                            &threshold, rows),
+            1U);
+  EXPECT_EQ(rows[0], 0U);
+  EXPECT_EQ(out[0], std::bit_cast<int64_t>(1. + 0x1p-26));
+  const uint64_t nulls = 2;
+  input.nulls = &nulls;
+  ASSERT_EQ(kernel->RunStage(&input, literals, nullptr, 3, out, missing), 3U);
+  EXPECT_EQ(missing[1], 1);
+  EXPECT_EQ(std::bit_cast<double>(out[2]),
+            std::numeric_limits<double>::infinity());
+}
+
 TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;

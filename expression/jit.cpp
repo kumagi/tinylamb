@@ -703,6 +703,7 @@ OptK CompileScalarKernel(const LambScalar* projection,
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
       key.push_back(static_cast<char>(inst.op));
+      key.push_back(static_cast<char>(inst.type));
       key.append(reinterpret_cast<const char*>(&inst.lhs), sizeof(inst.lhs));
       key.append(reinterpret_cast<const char*>(&inst.rhs), sizeof(inst.rhs));
     }
@@ -1855,6 +1856,8 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
   *err = BTrue(u);
   return {z, BTrue(u)};
 }
+SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
+                            const SsaLane& r, Val** err);
 void CodegenBuilder::EmitStage(const LambScalar* projection,
                                const LambScalar* filter) {
   auto* fn = u.CreateFn(
@@ -1882,17 +1885,22 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
               auto* missing = u.IfElse(
                   u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
                   [&] { return IsNull(bitmap, physical); });
-              values.emplace_back(u.LoadAt(u.i64, data, physical), missing);
+              values.emplace_back(u.LoadAt(u.i64, data, physical), missing,
+                                  inst.type == ValueType::kDouble);
               break;
             }
             case kLiteral:
               values.emplace_back(u.LoadAt(u.i64, literals, u.I64(inst.lhs)),
-                                  BFalse(u));
+                                  BFalse(u), inst.type == ValueType::kDouble);
               break;
             case kBinary: {
               Val* failed = BFalse(u);
-              values.push_back(EmitBinarySsa(u, inst.op, values[inst.lhs],
-                                             values[inst.rhs], true, &failed));
+              const auto& lhs = values[inst.lhs];
+              const auto& rhs = values[inst.rhs];
+              values.push_back(
+                  lhs.is_double || rhs.is_double
+                      ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
+                      : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed));
               // A NULL parent must not erase an overflow in a live child.
               error = u.Or(error, failed);
               break;

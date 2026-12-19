@@ -88,7 +88,8 @@ class JitInt64Kernels {
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr);
   // Both entry points require valid input/literal bindings and selection
-  // indices. Inputs may alias. Output buffers are disjoint and hold count
+  // indices. DOUBLE literals and outputs use bit_cast<int64_t> storage.
+  // Inputs may alias. Output buffers are disjoint and hold count
   // elements. A filter writes the input logical ordinals of true lanes
   // (count <= UINT32_MAX), preserving order and multiplicity. Return the
   // output count or UINT64_MAX on error, discarding all output for replay.

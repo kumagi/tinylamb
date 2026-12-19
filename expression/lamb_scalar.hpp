@@ -3,17 +3,19 @@
 #define TINYLAMB_EXPRESSION_LAMB_SCALAR_HPP
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 
 namespace tinylamb {
 
-// One pure, ordered INT64 expression in a LambIR stage. Instruction i
+// One pure, ordered numeric expression in a LambIR stage. Instruction i
 // defines value i. Only input and literal ordinals cross the kernel ABI.
 struct LambScalar {
   struct Input {
-    const int64_t* values;
+    const void* values;  // int64_t[] or double[] according to the input type.
     const uint64_t* nulls;
   };
   enum class Kind : uint8_t { kInput, kLiteral, kBinary };
@@ -22,10 +24,22 @@ struct LambScalar {
     uint32_t lhs;
     uint32_t rhs{};
     BinaryOperation op{};
+    ValueType type{ValueType::kInt64};
     bool operator==(const Inst&) const = default;
   };
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  [[nodiscard]] static std::optional<ValueType> BinaryResult(
+      BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
+    using enum ValueType;
+    if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
+      return {};
+    if (IsComparison(op)) return kInt64;
+    if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
+        op != BinaryOperation::kMultiply)
+      return {};
+    return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
+  }
   [[nodiscard]] bool IsPredicate() const noexcept {
     return !code.empty() && code.back().kind == Kind::kBinary &&
            IsComparison(code.back().op);
@@ -37,16 +51,17 @@ struct LambScalar {
       switch (inst.kind) {
         case Kind::kInput:
         case Kind::kLiteral:
-          if (inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
+          if ((inst.type != ValueType::kInt64 &&
+               inst.type != ValueType::kDouble) ||
+              inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
           break;
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
-              (inst.op != BinaryOperation::kAdd &&
-               inst.op != BinaryOperation::kMultiply &&
-               inst.op != BinaryOperation::kSubtract &&
-               !(id + 1 == code.size() && IsComparison(inst.op))))
+              (id + 1 != code.size() && IsComparison(inst.op)) ||
+              BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=
+                  inst.type)
             return false;
           break;
         default:
