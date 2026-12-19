@@ -1068,12 +1068,16 @@ TEST(DifferentialTest,
 }
 
 TEST(DifferentialTest,
-     CompileProjection_LinearTransformation_MatchesAstAndBytecode) {
-  const auto jit = JitInt64Kernels::CompileProjection();
-  if (!jit.has_value()) {
-    GTEST_SKIP() << "JIT CompileProjection() unavailable; AST/bytecode/JIT "
-                    "projection differential not verified";
-  }
+     CompileStage_LinearTransformation_MatchesAstAndBytecode) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
+  using enum LambScalar::Kind;
+  const LambScalar stage{{{kInput, 0},
+                          {kLiteral, 0},
+                          {kBinary, 0, 1, BinaryOperation::kMultiply},
+                          {kLiteral, 1},
+                          {kBinary, 2, 3, BinaryOperation::kAdd}}};
+  const auto jit = JitInt64Kernels::CompileStage(stage);
+  ASSERT_TRUE(jit);
   constexpr int64_t kMultiplier = 3;
   constexpr int64_t kAddend = 2;
   const Schema projection_schema("projection",
@@ -1096,7 +1100,12 @@ TEST(DifferentialTest,
             .ValueAt(0);
     EXPECT_EQ(ast, bytecode) << "jit-projection i=" << sample;
     int64_t jit_out = 0;
-    jit->Project(&sample, &jit_out, 1, kMultiplier, kAddend);
+    const LambScalar::Input column{&sample, nullptr};
+    const int64_t literals[] = {kMultiplier, kAddend};
+    uint8_t missing = 1;
+    ASSERT_EQ(jit->RunStage(&column, literals, nullptr, 1, &jit_out, &missing),
+              1);
+    EXPECT_EQ(missing, 0);
     EXPECT_EQ(bytecode, Value(jit_out)) << "jit-projection i=" << sample;
   }
 }
@@ -1278,22 +1287,26 @@ TEST(DifferentialTest, EvaluateDetailPath_NumericEdgeCases_MatchesCanonical) {
 }
 
 TEST(DifferentialTest, CheckedJitKernels_OverflowMatchesAstThrow) {
-  // Fixed: the wrapping JIT kernels returned wrapped values where the AST
-  // throws. The checked kernels must report overflow on the same inputs.
-  const auto proj = JitInt64Kernels::CompileProjectionChecked();
-  if (!proj.has_value()) {
-    GTEST_SKIP() << "JIT CompileProjectionChecked() unavailable; checked "
-                    "projection overflow differential not verified";
-  }
-  {
-    const int64_t input = std::numeric_limits<int64_t>::max();
-    int64_t output = 0;
-    bool mul_of = false;
-    bool add_of = false;
-    proj->ProjectChecked(&input, &output, 1, int64_t{2}, int64_t{0}, &mul_of,
-                         &add_of);
-    EXPECT_TRUE(mul_of);
-  }
+  if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
+  using enum LambScalar::Kind;
+  const LambScalar stage{{{kInput, 0},
+                          {kLiteral, 0},
+                          {kBinary, 0, 1, BinaryOperation::kMultiply}}};
+  const auto proj = JitInt64Kernels::CompileStage(stage);
+  ASSERT_TRUE(proj);
+  const int64_t input = std::numeric_limits<int64_t>::max();
+  const int64_t factor = 2;
+  const auto expr =
+      BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(factor)));
+  const Schema schema("projection", {Column("i", ValueType::kInt64)});
+  const LambScalar::Input column{&input, nullptr};
+  int64_t output = 0;
+  uint8_t missing = 0;
+
+  EXPECT_FALSE(expr->TryEvaluate(Row({Value(input)}), schema).HasValue());
+  EXPECT_EQ(proj->RunStage(&column, &factor, nullptr, 1, &output, &missing),
+            UINT64_MAX);
 }
 
 TEST(DifferentialTest, EvaluateDetailPath_ConcatNull_MatchesCanonical) {

@@ -41,61 +41,6 @@
 namespace tinylamb {
 namespace {
 
-bool IntConstant(const Expression& expression, int64_t* value) {
-  if (!expression || expression->Type() != TypeTag::kConstantValue) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  if (constant.type != ValueType::kInt64 || constant.IsUnsigned()) {
-    return false;
-  }
-  *value = constant.value.int_value;
-  return true;
-}
-
-bool Affine(  // NOLINT(misc-no-recursion)
-    const Expression& expression, const Schema& schema, uint16_t* column,
-    int64_t* multiplier, int64_t* addend) {
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const int offset =
-        schema.Offset(expression->AsColumnValue().GetColumnName());
-    if (offset < 0 ||
-        schema.GetColumn(static_cast<size_t>(offset)).Type() !=
-            ValueType::kInt64 ||
-        schema.GetColumn(static_cast<size_t>(offset)).IsUnsigned()) {
-      return false;
-    }
-    *column = static_cast<uint16_t>(offset);
-    return true;
-  }
-  if (expression->Type() != TypeTag::kBinaryExp) {
-    return false;
-  }
-  const auto& binary = expression->AsBinaryExpression();
-  int64_t constant = 0;
-  if (!IntConstant(binary.Right(), &constant)) {
-    return false;
-  }
-  const bool bare_left = binary.Left()->Type() == TypeTag::kColumnValue;
-  if (binary.Op() == BinaryOperation::kMultiply && bare_left &&
-      Affine(binary.Left(), schema, column, multiplier, addend)) {
-    *multiplier = constant;
-    return true;
-  }
-  const bool mul_left =
-      binary.Left()->Type() == TypeTag::kBinaryExp &&
-      binary.Left()->AsBinaryExpression().Op() == BinaryOperation::kMultiply;
-  if (binary.Op() == BinaryOperation::kAdd && (bare_left || mul_left) &&
-      Affine(binary.Left(), schema, column, multiplier, addend)) {
-    *addend = constant;
-    return true;
-  }
-  return false;
-}
-
 bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
     const Expression& expression, const Schema& schema, Encoder* encoder) {
   if (!expression) {
@@ -252,63 +197,57 @@ Expression RewriteCse(  // NOLINT(misc-no-recursion)
                  : expression;
 }
 
-bool TryPackBranchlessInputs(const DataChunk& chunk,
-                             std::span<const uint16_t> ref_cols,
-                             std::vector<std::vector<uint8_t>>& null_scratch,
-                             std::vector<JitColumnInput>& col_inputs,
-                             bool* any_nulls) {
-  for (uint16_t col_idx : ref_cols) {
-    const ColumnVector& col = chunk.ColumnAt(col_idx);
-    if (col.Type() != ValueType::kInt64 || col.IsUnsigned() ||
-        col.IsHeterogeneous()) {
-      return false;
-    }
-  }
-  const size_t n_rows = chunk.Size();
-  if (null_scratch.size() < ref_cols.size()) {
-    null_scratch.resize(ref_cols.size());
-  }
-  col_inputs.resize(ref_cols.size());
-  *any_nulls = false;
-  for (size_t u = 0; u < ref_cols.size(); ++u) {
-    const uint16_t col_idx = ref_cols[u];
-    const ColumnVector& col = chunk.ColumnAt(col_idx);
-    const ZoneMap& zone = chunk.ZoneMapAt(col_idx);
-    const bool has_nulls = !zone.Initialized() || zone.NullCount() > 0;
-    *any_nulls = *any_nulls || has_nulls;
-    const uint8_t* null_ptr = nullptr;
-    if (has_nulls) {
-      null_scratch[u].resize(n_rows);
-      UnpackNullBitmapToBytes(col.NullBitmap(), n_rows, null_scratch[u].data());
-      null_ptr = null_scratch[u].data();
-    }
-    const auto& zmin = zone.Minimum();
-    const auto& zmax = zone.Maximum();
-    const bool has_bounds = zone.Initialized() && zone.ValueCount() > 0 &&
-                            zmin.has_value() && zmax.has_value() &&
-                            zmin->type == ValueType::kInt64 &&
-                            zmax->type == ValueType::kInt64 &&
-                            !zmin->IsUnsigned() && !zmax->IsUnsigned();
-    col_inputs[u] = {.values = col.IntegerData().data(),
-                     .nulls = null_ptr,
-                     .has_nulls = has_nulls,
-                     .has_bounds = has_bounds,
-                     .min_value = has_bounds ? zmin->value.int_value : 0,
-                     .max_value = has_bounds ? zmax->value.int_value : 0};
-  }
-  return true;
-}
-
 }  // namespace
 
-std::optional<Projection::Int64Affine> Projection::ResolveInt64Affine(
-    const Expression& expression, const Schema& input_schema) {
-  Int64Affine result;
-  if (!expression || !Affine(expression, input_schema, &result.column,
-                             &result.multiplier, &result.addend)) {
-    return std::nullopt;
+Projection::Program Projection::Compile(const Expression& expression,
+                                        const Schema& schema, size_t output) {
+  Program program;
+  if (!BytecodeEnabled()) return program;
+  std::vector<int64_t> literals;
+  if (auto stage =
+          LambProjectionStage::Match(output, expression, schema, &literals)) {
+    program.code.emplace<LambProjectionStage::Bound>(LambProjectionStage::Bound{
+        std::move(*stage), std::move(literals), std::nullopt});
+  } else if (auto bytecode = BytecodeCompiler::Compile(expression, schema)) {
+    program.code.emplace<BytecodeProgram>(std::move(*bytecode));
   }
-  return result;
+  return program;
+}
+
+StatusOr<ColumnVector> Projection::Evaluate(Program& program,
+                                            const DataChunk& input,
+                                            const Schema& schema) {
+  auto* stage = std::get_if<LambProjectionStage::Bound>(&program.code);
+  auto* bytecode = std::get_if<BytecodeProgram>(&program.code);
+  program.rows_seen += input.Size();
+  if (!program.attempted && (program.rows_seen >= jit_threshold_rows_ ||
+                             (program.rows_seen >= jit_early_promotion_rows_ &&
+                              input.Size() >= kDefaultVectorSize))) {
+    program.attempted = true;
+    if (stage) {
+      stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
+    } else if (bytecode->ResultType() == ValueType::kInt64) {
+      program.branchless =
+          JitBranchlessProgram::CompileForChunk(*bytecode, schema);
+    }
+  }
+  if (stage) {
+    bool attempted = false;
+    // Like bytecode, Projection binds by ordinal. AdoptColumns drops names
+    // when constructing the augmented CSE layout.
+    auto result =
+        stage->Evaluate(input, schema, &attempted, /*require_names=*/false);
+    if (attempted) ++jit_batches_;
+    return result;
+  }
+  if (program.branchless && input.HasLayout(schema)) {
+    ColumnVector output;
+    if (TryEvaluateChunkWithJit(*program.branchless, input, &output)) {
+      ++jit_batches_;
+      return output;
+    }
+  }
+  return bytecode->TryEvaluateBatch(input);
 }
 
 Projection::Projection(std::vector<NamedExpression> expressions,
@@ -358,46 +297,26 @@ Projection::Projection(std::vector<NamedExpression> expressions,
     do {
       slot = "$cse" + std::to_string(next_slot_id++);
     } while (input_schema_.Offset(ColumnName("", slot)) >= 0);
+    auto program =
+        Compile(samples.at(key), input_schema_, augmented_columns.size());
+    if (program.Empty()) continue;
     slots.emplace(key, slot);
-    cse_names_.push_back(slot);
     cse_use_counts_.push_back(counts.at(key));
-    cse_expressions_.push_back(samples.at(key));
-    std::optional<BytecodeProgram> program =
-        BytecodeEnabled()
-            ? BytecodeCompiler::Compile(cse_expressions_.back(), input_schema_)
-            : std::nullopt;
-    if (!program) {
-      cse_names_.pop_back();
-      cse_use_counts_.pop_back();
-      cse_expressions_.pop_back();
-      slots.erase(key);
-      continue;
-    }
-    augmented_columns.emplace_back(ColumnName("", slot), program->ResultType());
-    cse_bytecodes_.push_back(std::move(program));
+    const auto* bytecode = std::get_if<BytecodeProgram>(&program.code);
+    augmented_columns.emplace_back(
+        ColumnName("", slot),
+        bytecode ? bytecode->ResultType() : ValueType::kInt64);
+    cse_programs_.push_back(std::move(program));
   }
   augmented_schema_ =
       Schema(input_schema_.Name(), std::move(augmented_columns));
   cse_input_batch_.Initialize(augmented_schema_);
-  bytecodes_.reserve(expressions_.size());
+  programs_.reserve(expressions_.size());
   for (const NamedExpression& expression : expressions_) {
     const Expression rewritten =
         RewriteCse(expression.expression, input_schema_, slots);
-    bytecodes_.push_back(BytecodeEnabled() ? BytecodeCompiler::Compile(
-                                                 rewritten, augmented_schema_)
-                                           : std::nullopt);
-  }
-  jit_states_.resize(expressions_.size());
-  for (size_t index = 0; index < expressions_.size(); ++index) {
-    JitProjectionState& state = jit_states_[index];
-    state.eligible = BytecodeEnabled() &&
-                     Affine(expressions_[index].expression, input_schema_,
-                            &state.column, &state.multiplier, &state.addend);
-    state.branchless_eligible =
-        BytecodeEnabled() && bytecodes_[index].has_value() &&
-        // Harness assumes success.
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        bytecodes_[index]->ResultType() == ValueType::kInt64;
+    programs_.push_back(
+        Compile(rewritten, augmented_schema_, programs_.size()));
   }
 }
 
@@ -436,14 +355,11 @@ size_t Projection::ProjectChunk(const DataChunk& input,
     return destination->Size();
   }
   const DataChunk* expression_input = &input;
-  if (!cse_bytecodes_.empty()) {
+  if (!cse_programs_.empty()) {
     std::vector<ColumnVector> cse_values;
-    cse_values.reserve(cse_bytecodes_.size());
-    for (const std::optional<BytecodeProgram>& program : cse_bytecodes_) {
-      if (!program) {
-        continue;
-      }
-      StatusOr<ColumnVector> batch = program->TryEvaluateBatch(input);
+    cse_values.reserve(cse_programs_.size());
+    for (auto& program : cse_programs_) {
+      auto batch = Evaluate(program, input, input_schema_);
       if (!batch.HasValue()) {
         FailWith(batch.GetStatus());
         return 0;
@@ -456,6 +372,8 @@ size_t Projection::ProjectChunk(const DataChunk& input,
     for (size_t i = 0; i < input.ColumnCount(); ++i) {
       if (input.HasSelection()) {
         ColumnVector col(input.ColumnAt(i).Type(), input.Size());
+        col.SetAllowHeterogeneous(input.ColumnAt(i).AllowHeterogeneous() ||
+                                  input.ColumnAt(i).IsHeterogeneous());
         col.AppendGatherFrom(input.ColumnAt(i), input.Selection().data(),
                              input.Size());
         combined.push_back(std::move(col));
@@ -471,86 +389,17 @@ size_t Projection::ProjectChunk(const DataChunk& input,
     expression_input = &cse_input_batch_;
   }
   const Schema& active_schema =
-      cse_bytecodes_.empty() ? input_schema_ : augmented_schema_;
+      cse_programs_.empty() ? input_schema_ : augmented_schema_;
   std::vector<std::optional<ColumnVector>> evaluated(expressions_.size());
-  for (size_t index = 0; index < bytecodes_.size(); ++index) {
-    JitProjectionState& jit = jit_states_[index];
-    jit.rows_seen += expression_input->Size();
-    if ((jit.eligible || jit.branchless_eligible) && !jit.attempted &&
-        (jit.rows_seen >= jit_threshold_rows_ ||
-         (jit.rows_seen >= jit_early_promotion_rows_ &&
-          expression_input->Size() >= kDefaultVectorSize))) {
-      jit.attempted = true;
-      if (jit.eligible && cse_bytecodes_.empty()) {
-        jit.kernel = JitInt64Kernels::CompileProjectionChecked();
-      }
-      // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
-      //   (if_conversion_sound_and_complete,
-      //   zonemap_interval_mul_4corners_sound)
-      if (jit.branchless_eligible && bytecodes_[index].has_value()) {
-        jit.branchless =
-            JitBranchlessProgram::Compile(*bytecodes_[index], active_schema);
-      }
+  for (size_t index = 0; index < programs_.size(); ++index) {
+    auto& program = programs_[index];
+    if (program.Empty()) continue;
+    auto batch = Evaluate(program, *expression_input, active_schema);
+    if (!batch.HasValue()) {
+      FailWith(batch.GetStatus());
+      return 0;
     }
-    bool any_col_nulls = false;
-    if (jit.branchless && expression_input->HasLayout(active_schema) &&
-        TryPackBranchlessInputs(
-            *expression_input, jit.branchless->ReferencedColumns(),
-            jit_null_scratch_, jit_col_inputs_, &any_col_nulls) &&
-        (!jit.kernel.has_value() || any_col_nulls ||
-         jit.branchless->ProveOverflowFree(jit_col_inputs_))) {
-      const size_t n_rows = expression_input->Size();
-      jit_out_values_.resize(n_rows);
-      jit_out_nulls_.resize(n_rows);
-      bool has_any_null = false;
-      if (jit.branchless->Evaluate(jit_col_inputs_, n_rows,
-                                   jit_out_values_.data(),
-                                   jit_out_nulls_.data(), &has_any_null)) {
-        ColumnVector& col = evaluated[index].emplace(ValueType::kInt64, n_rows);
-        col.AppendIntBatch(ValueType::kInt64, false, jit_out_values_.data(),
-                           has_any_null ? jit_out_nulls_.data() : nullptr,
-                           n_rows);
-        ++jit_batches_;
-        continue;
-      }
-    }
-    // The JIT kernel reads raw signed-int64 storage.  Fire only when the
-    // runtime batch really has that layout (signed INT64, no NULLs);
-    // otherwise fall through to the bytecode/AST paths below.  This mirrors
-    // the aggregation SUM guard.  The kernel is only compiled when CSE is
-    // empty, so the batch layout here matches input_schema_ (not the
-    // CSE-augmented schema).
-    if (jit.kernel && expression_input->HasLayout(input_schema_) &&
-        expression_input->ColumnAt(jit.column).Type() == ValueType::kInt64 &&
-        !expression_input->ColumnAt(jit.column).IsUnsigned() &&
-        expression_input->ZoneMapAt(jit.column).Initialized() &&
-        expression_input->ZoneMapAt(jit.column).NullCount() == 0) {
-      jit_out_values_.resize(expression_input->Size());
-      bool mul_overflow = false, add_overflow = false;
-      jit.kernel->ProjectChecked(
-          expression_input->ColumnAt(jit.column).IntegerData().data(),
-          jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
-          jit.addend, &mul_overflow, &add_overflow);
-      if (mul_overflow || add_overflow) {
-        FailWith(StatusError(StatusCode::kInvalidArgument,
-                             mul_overflow ? "integer overflow on '*'"
-                                          : "integer overflow on '+'"));
-        return 0;
-      }
-      evaluated[index]
-          .emplace(ValueType::kInt64, jit_out_values_.size())
-          .AppendIntBatch(ValueType::kInt64, false, jit_out_values_.data(),
-                          nullptr, jit_out_values_.size());
-      ++jit_batches_;
-    } else if (const auto& program = bytecodes_[index]) {
-      StatusOr<ColumnVector> batch =
-          program->TryEvaluateBatch(*expression_input);
-      if (!batch.HasValue()) {
-        FailWith(batch.GetStatus());
-        return 0;
-      }
-      evaluated[index].emplace(batch.MoveValue());
-    }
+    evaluated[index].emplace(batch.MoveValue());
   }
   bool all_evaluated = true;
   for (const auto& col : evaluated) {
@@ -600,8 +449,8 @@ size_t Projection::ProjectChunk(const DataChunk& input,
         const int off =
             augmented_schema_.Offset(expr->AsColumnValue().GetColumnName());
         if (off >= 0) {
-          result.push_back(
-              expression_input->ColumnAt(static_cast<size_t>(off)).ValueAt(r));
+          result.push_back(expression_input->ColumnAt(static_cast<size_t>(off))
+                               .ValueAt(expression_input->MapRowIndex(r)));
           continue;
         }
       }

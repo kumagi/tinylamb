@@ -3750,7 +3750,8 @@ static bool BindStageInputs(const DataChunk& input,
 }
 
 StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
-    const DataChunk& input, const Schema& schema, bool* attempted) const {
+    const DataChunk& input, const Schema& schema, bool* attempted,
+    bool require_names) const {
   *attempted = false;
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (input.ColumnCount() != schema.ColumnCount() ||
@@ -3762,7 +3763,9 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
   std::vector<LambScalar::Input> views;
   if (kernel && input.Size() <= kDefaultVectorSize &&
-      input.HasNamedLayout(schema) && BindStageInputs(input, stage, views)) {
+      (require_names ? input.HasNamedLayout(schema)
+                     : input.HasLayout(schema)) &&
+      BindStageInputs(input, stage, views)) {
     std::array<int64_t, kDefaultVectorSize> scratch;
     std::array<uint8_t, kDefaultVectorSize> nulls;
     auto count = kernel->RunStage(views.data(), literals.data(), rows,

@@ -160,9 +160,9 @@ struct LambProjectionStage {
     Item stage;
     std::vector<int64_t> literals;
     std::optional<JitInt64Kernels> kernel;
-    [[nodiscard]] StatusOr<ColumnVector> Evaluate(const DataChunk& input,
-                                                  const Schema& schema,
-                                                  bool* attempted) const;
+    [[nodiscard]] StatusOr<ColumnVector> Evaluate(
+        const DataChunk& input, const Schema& schema, bool* attempted,
+        bool require_names = true) const;
   };
   std::vector<Item> items;
   // A fusion candidate, identified before lowering can absorb a predicate.

@@ -5,7 +5,7 @@
 旧 `JitStageProgram` は削除時点で本番の呼び出し元がなかった。以下の日付付き測定は各時点の実装に対する記録である。現在の [LLVM 生成器](../expression/jit.cpp) は次の単位で動作する。
 
 - `EmitBatch` が生成するのはバッチ制御である。`llvm_stages` だけでは SQL 演算の JIT 実行を判定できない。
-- `EmitSelectionProjection` は符号付き INT64 の比較と単一出力の検査付き射影を融合する。`lamb_fused_jit_batches` は一時出力を採用した回数で、後続の SUM は含まない。
+- `EmitStage` は符号付き INT64 の検査付き射影を生成し、必要に応じて直前の比較を融合する。`lamb_fused_jit_batches` は一時出力を採用した回数で、後続の SUM は含まない。
 - `EmitGroupAgg` はグループ ID と入力列を受け取り、コンパクト集約の状態を更新する。`jit_group_agg` は更新カーネルの呼び出しを数える。フィルタ、引数式の評価、集約の確定は別に行う。
 
 各カウンタの単位と再開条件は[実行契約](ir/73-execution-contract.md#バッチ制御と式のコード生成)、適用範囲の拡張は[LambIR 設計](ir/74-lambir.md)を参照。

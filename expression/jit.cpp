@@ -447,8 +447,6 @@ struct JitInt64Kernels::Impl {
   uint64_t (*stage)(const LambScalar::Input*, const int64_t*, const uint32_t*,
                     uint64_t, int64_t*, uint8_t*, const int64_t*,
                     const uint64_t*, int64_t, uint32_t*){};
-  ProjectionFn projection{nullptr};
-  ProjectionCheckedFn projection_checked{nullptr};
   double compile_ms{0};
 };
 namespace {
@@ -662,50 +660,6 @@ class CodegenBuilder {
   void EmitStage(const LambScalar& program,
                  optional<llvm::CmpInst::Predicate> pred);
 
-  void EmitProjection(const char* sym, bool checked) {
-    vector<Ty*> pt{u.ptr, u.ptr, u.i64, u.i64, u.i64};
-    vector<unsigned> na{0, 1};
-    if (checked) {
-      pt.insert(pt.end(), {u.ptr, u.ptr, u.ptr, u.ptr, u.ptr});
-      na = {0, 1, 5, 6, 7, 8, 9};
-    }
-    auto* fn = u.CreateFn(u.void_ty, pt, sym, LFn::ExternalLinkage, na);
-    u.Entry(fn);
-    Val *in = fn->getArg(0), *out = fn->getArg(1), *cnt = fn->getArg(2),
-        *mul = fn->getArg(3), *add = fn->getArg(4);
-    auto emit = [&](Val* rows, Val* bitmap) {
-      auto body = [&](Val* i, const auto& acc) -> vector<Val*> {
-        Val* physical = PhysicalRow(rows, i);
-        Val* v = u.LoadAt(u.i64, in, physical);
-        if (bitmap) {
-          Val* missing = IsNull(bitmap, physical);
-          u.StoreAt(u.i8, u.Z8(missing), fn->getArg(9), i);
-          // SQL NULL does not participate in either overflow reduction.
-          v = u.b.CreateSelect(missing, u.I64(0), v);
-        }
-        if (!checked) {
-          u.StoreAt(u.i64, u.Add(u.Mul(v, mul), add), out, i);
-          return {};
-        }
-        auto [av, mo, ao] = CheckedAffine(v, mul, add);
-        u.StoreAt(u.i64, av, out, i);
-        return {u.Or(acc[0], mo), u.Or(acc[1], ao)};
-      };
-      auto res = u.ForLoop(fn, u.I64(0), cnt, u.I64(1),
-                           vector<Val*>(checked ? 2 : 0, BFalse(u)), nullptr,
-                           "p", body);
-      if (checked) {
-        u.Store(u.Z8(res[0]), fn->getArg(5));
-        u.Store(u.Z8(res[1]), fn->getArg(6));
-      }
-      RetV(u);
-    };
-    if (!checked) return emit(nullptr, nullptr);
-    SplitPointer(fn, fn->getArg(7), [&](Val* rows) {
-      SplitPointer(fn, fn->getArg(8), [&](Val* bitmap) { emit(rows, bitmap); });
-    });
-  }
-
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
   template <typename Emit>
@@ -730,12 +684,6 @@ class CodegenBuilder {
                   : keep;
   }
 
-  array<Val*, 3> CheckedAffine(Val* v, Val* mul, Val* add) {
-    auto [mv, mo] = EmitOvf(u, Intr::smul_with_overflow, v, mul);
-    auto [av, ao] = EmitOvf(u, Intr::sadd_with_overflow, mv, add);
-    return {av, mo, ao};
-  }
-
   Val* IsNull(Val* bitmap, Val* physical) {
     auto* word = u.LoadAt(u.i64, bitmap, u.b.CreateLShr(physical, u.I64(6)));
     auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(physical, u.I64(63)));
@@ -744,12 +692,6 @@ class CodegenBuilder {
 
   IrUnit& u;
 };
-template <auto Slot>
-OptK CompileProjT(uint8_t kind, const char* sym, bool checked) {
-  return CompileInt64Kernel(KKey(kind), sym, Slot, [&](IrUnit& u) {
-    CodegenBuilder(u).EmitProjection(sym, checked);
-  });
-}
 }  // namespace
 #endif
 JitInt64Kernels::JitInt64Kernels(shared_ptr<Impl> impl)
@@ -771,8 +713,6 @@ OptK JitInt64Kernels::CompileStage(const LambScalar&, optional<BO>) {
   return std::nullopt;
 }
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
-OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
-OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
 #else
 OptK JitInt64Kernels::CompileSelection(BO op, bool nullable) {
   const auto pred = CmpPred(op);
@@ -824,14 +764,6 @@ OptK JitInt64Kernels::CompileFilter(BO op) {
         RetV(u);
       });
 }
-OptK JitInt64Kernels::CompileProjection() {
-  return CompileProjT<&Impl::projection>(1, "tinylamb_project", false);
-}
-OptK JitInt64Kernels::CompileProjectionChecked() {
-  return CompileProjT<&Impl::projection_checked>(6, "tinylamb_project_checked",
-                                                 true);
-}
-
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
 optional<size_t> JitInt64Kernels::Select(
@@ -878,32 +810,6 @@ void JitInt64Kernels::Filter(const int64_t* input, uint8_t* output,
                              size_t count, int64_t constant) const {
   CHECK_MSG(impl_ && impl_->filter, "not a filter kernel");
   impl_->filter(input, output, U64(count), constant);
-}
-TINYLAMB_JIT_CALL_BOUNDARY
-void JitInt64Kernels::Project(const int64_t* input, int64_t* output,
-                              size_t count, int64_t multiplier,
-                              int64_t addend) const {
-  CHECK_MSG(impl_ && impl_->projection, "not a projection kernel");
-  impl_->projection(input, output, U64(count), multiplier, addend);
-}
-TINYLAMB_JIT_CALL_BOUNDARY
-
-TINYLAMB_JIT_CALL_BOUNDARY
-void JitInt64Kernels::ProjectChecked(const int64_t* input, int64_t* output,
-                                     size_t count, int64_t multiplier,
-                                     int64_t addend, bool* multiply_overflowed,
-                                     bool* add_overflowed, const uint32_t* rows,
-                                     const uint64_t* input_nulls,
-                                     uint8_t* output_nulls) const {
-  CHECK_MSG((input_nulls == nullptr) == (output_nulls == nullptr),
-            "mismatched projection null buffers");
-  CHECK_MSG(impl_ && impl_->projection_checked,
-            "not a checked projection kernel");
-  uint8_t mo = 0, ao = 0;
-  impl_->projection_checked(input, output, U64(count), multiplier, addend, &mo,
-                            &ao, rows, input_nulls, output_nulls);
-  SetOpt(multiply_overflowed, mo != 0);
-  SetOpt(add_overflowed, ao != 0);
 }
 double JitInt64Kernels::CompileMilliseconds() const {
   return impl_ ? impl_->compile_ms : 0.0;

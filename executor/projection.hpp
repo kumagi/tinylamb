@@ -5,12 +5,11 @@
 
 #include <memory>
 #include <optional>
-#include <string>
-#include <unordered_map>
-#include <utility>
+#include <variant>
 #include <vector>
 
-#include "executor_base.hpp"
+#include "executor/detail/high_program.hpp"
+#include "executor/executor_base.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
@@ -39,45 +38,33 @@ class Projection : public ExecutorBase {
   [[nodiscard]] const std::vector<size_t>& CseUseCounts() const {
     return cse_use_counts_;
   }
-  struct Int64Affine {
-    uint16_t column{0};
-    int64_t multiplier{1};
-    int64_t addend{0};
-  };
-  [[nodiscard]] static std::optional<Int64Affine> ResolveInt64Affine(
-      const Expression& expression, const Schema& input_schema);
-
  private:
   std::vector<NamedExpression> expressions_;
   std::vector<size_t> direct_columns_;
   std::vector<uint32_t> direct_selection_;
   // Batch-local CSE slots evaluated into hidden columns.
-  std::vector<Expression> cse_expressions_;
-  std::vector<std::string> cse_names_;
   std::vector<size_t> cse_use_counts_;
   Schema augmented_schema_;
   Schema input_schema_;
   Executor src_;
   DataChunk input_batch_;
   DataChunk cse_input_batch_;
-  std::vector<std::optional<BytecodeProgram>> cse_bytecodes_;
-  std::vector<std::optional<BytecodeProgram>> bytecodes_;
-  struct JitProjectionState {
-    bool eligible{false};
-    bool branchless_eligible{false};
-    bool attempted{false};
-    uint16_t column{0};
-    int64_t multiplier{1};
-    int64_t addend{0};
-    size_t rows_seen{0};
-    std::optional<JitInt64Kernels> kernel;
+  struct Program {
+    std::variant<std::monostate, LambProjectionStage::Bound, BytecodeProgram>
+        code;
     std::optional<JitBranchlessProgram> branchless;
+    size_t rows_seen{0};
+    bool attempted{false};
+    [[nodiscard]] bool Empty() const {
+      return std::holds_alternative<std::monostate>(code);
+    }
   };
-  std::vector<JitProjectionState> jit_states_;
-  std::vector<int64_t> jit_out_values_;
-  std::vector<uint8_t> jit_out_nulls_;
-  std::vector<std::vector<uint8_t>> jit_null_scratch_;
-  std::vector<JitColumnInput> jit_col_inputs_;
+  static Program Compile(const Expression& expression, const Schema& schema,
+                         size_t output);
+  StatusOr<ColumnVector> Evaluate(Program& program, const DataChunk& input,
+                                  const Schema& schema);
+  std::vector<Program> cse_programs_;
+  std::vector<Program> programs_;
   size_t jit_threshold_rows_;
   size_t jit_early_promotion_rows_;
   size_t jit_batches_{0};

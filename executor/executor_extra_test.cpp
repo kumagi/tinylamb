@@ -745,6 +745,50 @@ TEST(AggregateAuditTest, ColumnSpellingDoesNotChangeSignedSumDomain) {
   }
 }
 
+TEST(ProjectionAuditTest, SharedStagesPreserveSelectedRowsAndErrors) {
+  const Schema schema("s", {Column("v", ValueType::kInt64)});
+  const auto product =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(3)));
+  const auto plus = BinaryExpressionExp(product, BinaryOperation::kAdd,
+                                        ConstantValueExp(Value(1)));
+  const auto minus = BinaryExpressionExp(product, BinaryOperation::kSubtract,
+                                         ColumnValueExp("v"));
+  DataChunk input(schema);
+  input.Append(Row({Value(INT64_MAX)}), RowPosition(4, 0));
+  input.Append(Row({Value(7)}), RowPosition(4, 1));
+  input.Append(Row({Value()}), RowPosition(4, 2));
+  input.Append(Row({Value(-2)}), RowPosition(4, 3));
+  const uint32_t selected[] = {3, 1, 2, 1};
+  for (const auto threshold : {size_t{1}, size_t{100}}) {
+    input.SetSelection(selected);
+    Projection projection(
+        {NamedExpression("a", plus), NamedExpression("b", minus)}, schema,
+        nullptr, threshold);
+    DataChunk output;
+
+    ASSERT_EQ(projection.ProjectChunk(input, &output), 4U);
+    ASSERT_EQ(projection.CseUseCounts(), std::vector<size_t>{2});
+    for (size_t i = 0; i < input.Size(); ++i) {
+      EXPECT_EQ(output.PositionAt(i), input.PositionAt(i));
+      EXPECT_EQ(output.ColumnAt(0).ValueAt(i),
+                plus->Evaluate(input.RowAt(i), schema));
+      EXPECT_EQ(output.ColumnAt(1).ValueAt(i),
+                minus->Evaluate(input.RowAt(i), schema));
+    }
+    EXPECT_EQ(projection.JitBatches(),
+              threshold == 1 && JitInt64Kernels::Available() ? 3U : 0U);
+
+    const uint32_t overflow[] = {1, 0};
+    input.SetSelection(overflow);
+    output.Reset();
+    EXPECT_EQ(projection.ProjectChunk(input, &output), 0U);
+    EXPECT_EQ(projection.GetStatus(),
+              product->TryEvaluate(input.RowAt(1), schema).GetStatus());
+    EXPECT_EQ(output.Size(), 0U);
+  }
+}
+
 TEST(ProjectionAuditTest, AffineFoldingPreservesIntermediateOverflow) {
   const Schema schema("s", {Column("v", ValueType::kInt64)});
   const int64_t max = std::numeric_limits<int64_t>::max();

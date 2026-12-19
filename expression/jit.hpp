@@ -84,16 +84,6 @@ class JitInt64Kernels {
   using SelectFn = uint64_t (*)(const int64_t*, const uint64_t*, uint32_t*,
                                 uint64_t, int64_t, const uint32_t*);
   using FilterFn = void (*)(const int64_t*, uint8_t*, uint64_t, int64_t);
-  using ProjectionFn = void (*)(const int64_t*, int64_t*, uint64_t, int64_t,
-                                int64_t);
-  // Overflow-checked variant: the trailing out-params report whether any
-  // lane wrapped, so callers can throw exactly like the AST evaluator
-  // instead of silently returning wrapped values.
-  using ProjectionCheckedFn = void (*)(const int64_t*, int64_t*, uint64_t,
-                                       int64_t, int64_t, uint8_t*, uint8_t*,
-                                       const uint32_t*, const uint64_t*,
-                                       uint8_t*);
-
   [[nodiscard]] static bool Available() noexcept;
   // Compact physical row IDs into a disjoint caller-owned buffer.
   // An optional incoming selection defines logical order and multiplicity. The
@@ -118,8 +108,6 @@ class JitInt64Kernels {
       int64_t literal, std::span<uint32_t> indices,
       std::optional<std::span<const uint32_t>> rows = std::nullopt) const;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
-  static std::optional<JitInt64Kernels> CompileProjection();
-  static std::optional<JitInt64Kernels> CompileProjectionChecked();
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
@@ -128,17 +116,6 @@ class JitInt64Kernels {
   // The handle pins the ORC module across cache eviction.
   void Filter(const int64_t* input, uint8_t* output, size_t count,
               int64_t constant) const;
-  void Project(const int64_t* input, int64_t* output, size_t count,
-               int64_t multiplier, int64_t addend) const;
-  // rows maps each of count logical lanes to a valid physical input row.
-  // When present, the physical input bitmap and logical output validity
-  // bytes must be supplied together. All output buffers are disjoint.
-  void ProjectChecked(const int64_t* input, int64_t* output, size_t count,
-                      int64_t multiplier, int64_t addend,
-                      bool* multiply_overflowed, bool* add_overflowed,
-                      const uint32_t* rows = nullptr,
-                      const uint64_t* input_nulls = nullptr,
-                      uint8_t* output_nulls = nullptr) const;
   [[nodiscard]] double CompileMilliseconds() const;
 
  private:
