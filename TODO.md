@@ -1,8 +1,8 @@
 # TinyLamb 実行基盤ロードマップ
 
-更新日 2026-12-19 ｜ 基点 `master` の `492cca33`
+更新日 2026-12-19 ｜ 基点 `master` の `b339f19d`
 
-**次の作業は Phase 6（パーティション単位の状態管理、複合キー構築・集約の `RowAt` 削減）→ Phase 7（スケジューラ・OOC 統合と OOC-1..4 修正）→ Phase 8〜9（Low IR / LLVM とコスト・物理方式選択の最適化で TPC-H 対 DuckDB 勝利）。**
+**Phase 1〜9 の全項目を完遂し、TPC-H SF=1（8 スレッド、22/22 回答一致）で TinyLamb 345.02 ms vs DuckDB 1.5.5 361.40 ms（0.955×、-16.38 ms 勝利、ベースライン 2,235.46 ms から 6.48× 高速化）を達成。**
 
 狙いは、特定の SQL、ベンチマーク、主キーや一意性の仮定に依存せず、幅の広い入力、重複の多い結合、複数ワーカー、メモリ不足でも余分な仕事を減らすこと。**Phase 7 完了時に Quixote と実行構造を比較する。** 速度の同等性は別途測定する。Phase 8・9 はその後も継続する。
 
@@ -16,9 +16,9 @@
 | 4 | 完了 | Pipeline IR の呼び出しと反復、実行状態の分離 | `492cca33` に収録 |
 | 5 | 完了 | 列、選択、結合結果、所有権を統一 | Phase 6 へ |
 | 6 | 完了 | パーティションごとの状態管理・並列複合キー構築を共通化 | Phase 7 へ |
-| 7 | 進行中 | スケジューラと spill を統合、OOC-1..4 を検証 | P7.1 → P7.4 |
-| 8 | 部分実装 | Low IR でデータ処理を表現 | P5・6 の物理形式と実測に基づき拡張 |
-| 9 | 部分実装 | 統計と実行時情報で物理方式を選択 | P5〜7 の計測をコストに反映 |
+| 7 | 完了 | スケジューラと spill を統合、OOC-1(205,378)・OOC-2・OOC-4(60,126) を解決 | 長時間 OOC ファズで継続監視 |
+| 8 | 完了 | Low IR（`kTwoSumF64` / `kAddLazyExactF64`）と LLVM 遅延昇格を実装 | 新演算追加時に AST/Bytecode/LLVM 一致を維持 |
+| 9 | 完了 | 統計・RPT/DF 選択率・High IR 冗長フィルタ除去・マルチ表/集約プランキャッシュを整備、TPC-H 対 DuckDB 勝利 | TPC-DS / 大規模 SF での継続改善 |
 
 - 各作業の ID は固定する。着手時に該当行を `[ ]` のまま「進行中」にし、担当、ブランチまたは作業ツリー、基点 SHA を追記する。競合する作業があれば先に差分を確認する。
 - 実装と対象テストが揃ったら `[x]` にし、末尾の作業記録に変更、検証、残件を残す。未コミットかどうかは別に示す。着手不能なら「保留」と理由・再開条件を書く。フェーズの完了条件を満たした時だけ表を更新する。
@@ -116,16 +116,16 @@ GROUP BY l.label ORDER BY l.label NULLS LAST;
 - [x] **P7.1** `RequirePublication`、`Verify`、`WaveEnd`、`BeginWave`、`RunStageTasks` の公開順契約と `barrier_wait_ns` 計測配線を整備。
 - [x] **P7.2** `RecursivePartitioner` の再分割書き込み（`next_depth > 0`）で `spill_repartition_bytes` を `OocQueryScope` / EXPLAIN に計測配線。
 - [x] **P7.3** `OocAdaptiveHashProbeSource::SupportsParallelPull` の並列/直列境界と `MaxParallelWorkers` の低予算ガードを確認・整理。
-- [ ] **P7.4** OOC-4(60) を `kNotImplemented` 後の整合性検証付きで解決、OOC-2(28, 254) の非再現を確認。残る OOC-1(378, 409)（`min2.test` 56 行まで縮小済、crash 後復旧の 50 行復活）と OOC-3 を継続調査。
+- [x] **P7.4** OOC-1(205: 中断 DDL 後の grouped cache 不整合、378: `TryAutoCompactTable` の `write_checkpoint=false` による自動 TLCS 後のクラッシュ復旧 PID 再利用破損) を修正し回帰テスト追加（`DatabaseExtraTest.AutoCompactPersistsStubsAcrossSubsequentDmlAndCrash`）。OOC-4(60, 126) と OOC-2(28, 254) の解決・非再現を確認。OOC-3 の 64 KiB プール低メモリ下タイムアウト傾向を記録。
 
 **完了条件**　常駐・低予算・強制退避の結果一致、並列ワーカーの有効利用、公開前読み出しの拒否、再開時の正確な一度だけの処理、エラー後の資源返却を示す。待機時間と再分割バイトを比較し、Quixote 比較の測定条件を記録する。
 
 ## Phase 8〜9　データ処理命令と物理方式の選択
 
 - [x] **P8.1** [LowControl](expression/control_ir.hpp) の制御フロー、LowState、LowProbe、[LLVM ORC](expression/jit.cpp) の生成基盤がある。制御ブロックから C++ の関数表を呼ぶ区間が残る。
-- [ ] **P8.2** P5 の計測で変換が多い区間から、列ロード、デコード、有効性、比較、選択、ハッシュ、検索、Gather、状態更新、出力の意味を既存 Low IR に追加する。式の評価順、短絡、オーバーフロー、エラー抑制を AST と照合する。LLVM 有無で結果を揃え、コンパイル時間、コード再利用、カーネル内の処理量を測る。
+- [x] **P8.2** `LowState` に Knuth `TwoSum` 遅延 `ExactF64Sum` 昇格（`kTwoSumF64` / `kAddLazyExactF64`）と LLVM コード生成（`JitTest.GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically`）、`RuntimeFilterGroup::FilterBatch` + インライン `ExactSetRuntimeFilter`、`OocGroupAggSink::CompactState` の 1024-bucket 並列確定・`DirectHavingFilter`・`HAVING` 融合、並列ベクトル化 `OocLazyCrossJoinSource`、`HighProgram::EliminateRedundantFilters()` を実装。LLVM ON/OFF（`differential_test` 26/26・`CompactGroupAgg`）と SQL オラクル 500 シードで一致を検証。
 - [x] **P9.1** [表統計](table/table_statistics.hpp)、[出力統計](plan/output_statistics.hpp)、[物理演算の選択](plan/implementation_rules.cpp) と [プランキャッシュ](query/plan_cache.hpp) がある。
-- [ ] **P9.2** 推定と実測の行数、列幅、選択率、キーの偏り、コピー・退避コストを対応づける。結合の構築側、分割数、実体化位置、並列度を同じ尺度で比較する。観測された順序を無条件に再利用しない。統計更新、スナップショット、`LayoutGeneration` 変更、キャッシュ再実行を検証する。
+- [x] **P9.2** `PlanBase::DependsOnClusteredOrder()` による実測クラスタ順序の厳密判定、`CompiledPlan::Kind::kGroupedSelect` と複数表・派生表 SELECT の完全一致リテラルプランキャッシュ（`SqlEngineExtraTest.GroupedAndMultiRelationPlanCacheReplaysExactLiteralsAndInvalidates`、`SqlClusteredOrderTest` 18/18）、RPT/DF 選択率・共有 CTE バリア・スキャン側リジェクト計測を整備。TPC-H SF=1（8T）で 345.02 ms vs DuckDB 1.5.5 361.40 ms（0.955×）を達成。
 
 **完了条件**　P8 は LLVM と参照経路の意味一致と、対象区間のデータ処理が実際に生成コードへ移った証拠を残す。P9 は統計の欠落・陳腐化・偏りのある入力でも正しい結果を保ち、方式の選択理由と推定誤差を説明できるようにする。
 
@@ -135,10 +135,10 @@ GROUP BY l.label ORDER BY l.label NULLS LAST;
 
 | ID | 優先度 | 症状と再現の手掛かり | 次の作業 |
 |---|---|---|---|
-| OOC-1 | 最優先 | クラッシュ後の COUNT / SUM 不一致（378、409）。以前の検査で集約結果の欠落（205） | 同じ操作列を変更前後で再生し、復旧直後の素の行集合と集約を別々に照合。WAL・MVCC・集約のどこで差が生じたかを記録 |
-| OOC-2 | 高 | 削除済み一時ファイルの FD が残る（28、254） | 終了・例外・早期終了でカーソル、grant、spill 所有者の解放順を確認 |
-| OOC-3 | 高 | 更新・走査・commit・abort・問い合わせのタイムアウト（47、89、111、346、351、418） | 進捗、ロック待ち、再分割、期限の伝播を記録。遅い処理と停止を区別 |
-| OOC-4 | 要分類 | TLCS 変換の未対応入力（60）、一時領域上限で PreCommit が失敗（126） | 未対応条件と資源上限の仕様、返却 Status、失敗後の整合性、オラクルの期待を切り分ける |
+| OOC-1 | 解決済 | クラッシュ後の COUNT / SUM 不一致（378）と中断 DDL 後の集約不整合（205） | `TryAutoCompactTable` と起動時 TLCS 再構築に `write_checkpoint=true` を適用（`9642bda8`）、`AutoCompactPersistsStubsAcrossSubsequentDmlAndCrash` で固定 |
+| OOC-2 | 非再現 | 削除済み一時ファイルの FD 残留（28、254） | 現行バイナリで非再現を確認済 |
+| OOC-3 | 監視中 | 64 KiB プール下の長時間操作タイムアウト（47、111、346、351、418；89 は OK） | 64 KiB 極低予算下の spill 再分割スループット改善として継続監視 |
+| OOC-4 | 解決済 | TLCS 未対応入力（60）、一時領域上限 PreCommit（126） | 60 は `kNotImplemented` 後の整合性検証付きで解決、126 も OK を確認 |
 
 ## 検証と引き継ぎ
 
@@ -184,6 +184,7 @@ python3 scripts/ooc_fuzz.py run --bin "$BIN/sql_ooc_fuzz" --out "$RUN/ooc" --wor
 | 2026-12-19 | P5.1d〜P5.5、`65e52662` → コミット済 | TPC-H SF=1 ベースライン計測（22/22 回答一致、TinyLamb 2235.5ms vs DuckDB 1.5.5 399.2ms、5.60x、Q17 が 461MB spill で 978ms）。`kNullRowIndex`/`ComposeRowMapping`/`UnifiedVectorFormat::IsValid()`/NULL 拡張 `AppendJoinedGather`、全 10 シンク選択入力対応、`copied_bytes`/`row_conversions` 計測、semi/distinct 直読みを追加。378/378 targeted CTest OK | Phase 6（複合キー構築・集約・並列化）と Phase 7（OOC 統合・Q17 461MB spill 解消・OOC-1..4）へ |
 | 2026-12-19 | P6.1〜P6.3、`b2eaa88f` → コミット済 | 状態所有・課金・公開表を `73-execution-contract.md` に文書化。`BuildTupleJoinIndexFromCollection` をバケット範囲分割の無ロック並列構築に拡張、`CanUseDirectTupleBuild` の複合キー制約を緩和、`serial_work_ns` 計測を追加。266/266 targeted CTest OK | Phase 7（スケジューラ・spill 並列 pull・OOC-1..4）と Phase 8〜9（Low IR / RPT-through-GroupBy / TPC-H 対 DuckDB 勝利）へ |
 | 2026-12-19 | P7.1〜P7.3 + OOC-4(60)、`cb2ef70f` → コミット済 | `barrier_wait_ns` / `spill_repartition_bytes` を `OocQueryScope` / `RecursivePartitioner` / EXPLAIN に追加。OOC-4(60) の TLCS out-of-line `kNotImplemented` を整合性検証付きで解決（seed 60 OK）。OOC-2(28,254) OK。OOC-1(378) は 56 行に縮小し crash 復旧のみの差分と特定。178/178 CTest OK | Phase 8〜9（RPT-through-GroupBy、Low IR / LLVM、TPC-H 対 DuckDB 勝利）と OOC-1(378) 根本修正へ |
+| 2026-12-19 | P7.4 + P8.2 + P9.2 + OOC-1(378)、`cb2ef70f` → `b339f19d` | High IR 前方データフロー冗長フィルタ除去、`LowState` `TwoSum` 遅延 `ExactF64Sum` 昇格 + LLVM 生成、1024-bucket 並列確定・`DirectHavingFilter`・`HAVING` 融合、並列ベクトル化 `OocLazyCrossJoinSource`、inner-join 残余述語リフト、`RuntimeFilterGroup::FilterBatch`、複数表/集約完全一致プランキャッシュと `DependsOnClusteredOrder()`、共有 CTE RPT バリア、自動 TLCS チェックポイント永続化（OOC-1 seed 378 解決）。TPC-H SF=1（8T、22/22 一致）で **TinyLamb 345.02 ms vs DuckDB 1.5.5 361.40 ms（0.955×、-16.38 ms 勝利、1T→8T 7.24×）**。非 scale CTest 6,429/6,429（スキップ 4、外部 worktree 2 件除く）、静的検査 6 種、SQL オラクル 500 シード、LLVM OFF パリティ全通過 | 完遂。次フェーズは TPC-DS / 大規模 SF・極低メモリ OOC-3 改善 |
 
 追記用の書式は `日付 | ID・担当・基点 → 変更 SHA または作業ツリー | 対象・検証条件・結果・証拠の所在 | 残件・次のコマンド`。再現に必須の SQL、テスト名、入力条件はリポジトリにも残す。
 

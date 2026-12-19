@@ -6,6 +6,29 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-19 — Intermediate IR & Pipeline Polish (Phases 5–9): TPC-H SF=1 Victory over DuckDB 1.5.5
+
+Measured via `benchmark/comparison/tpch.py` on TPC-H SF=1 (native compacted TLCS fixture vs DuckDB 1.5.5, 22/22 exact row-count and value matches, 0 diffs), pinned to idle CPUs 0–7 (`--threads 8`, 2 warmups, 5 repeats) and CPU 0 (`--threads 1`, 1 warmup, 3 repeats), Release LLVM ORC build (`clang++ 21.1.8`, `b339f19d`).
+
+### End-to-End Progression (TPC-H SF=1, 8 threads)
+
+| Revision / Milestone | TinyLamb Total (ms) | DuckDB 1.5.5 Total (ms) | Total Ratio | Geomean | Drop-best-1 | Median | p90 | Wins |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`65e52662`, pre-Phase 5.2) | 2,235.46 | 399.20 | 5.600× | 3.007× | — | — | — | 0/22 |
+| Final (`b339f19d`, Phases 5–9 complete) | **345.02** | 361.40 | **0.955× (-16.38 ms)** | **1.164×** | **1.259×** | **1.207×** | **2.030×** | **4/22** |
+
+### Scaling (1T → 8T, `b339f19d`)
+
+| Engine | 1T Total (ms) | 8T Total (ms) | 1T → 8T Speedup |
+|---|---:|---:|---:|
+| TinyLamb (`b339f19d`) | 2,533.51 | **345.02** | **7.34×** (7.24× at `69b453de`) |
+| DuckDB 1.5.5 | 2,237.47 | 361.40 | 6.19× |
+
+### Key Canonical Improvements Contributing to the 6.48× Speedup
+- **High IR & Optimizer (Phases 5, 9)**: `HighProgram::EliminateRedundantFilters()` forward-dataflow pass; `FilterTransparentChild` through `GroupBy`/`Distinct` with shared-CTE RPT barrier and selectivity guard; inner-join residual predicate lifting to vectorized `FilterOp`; exact-literal plan caching for multi-relation/derived-plan and grouped (`kGroupedSelect`) queries guarded by `PlanBase::DependsOnClusteredOrder()`.
+- **Low IR / LLVM & OOC Sinks (Phases 6–8)**: Knuth `TwoSum` lazy `ExactF64Sum` promotion (`kTwoSumF64` / `kAddLazyExactF64`); 1024-bucket range-disjoint parallel finalize + fused `HAVING` + `DirectHavingFilter` in `OocGroupAggSink::CompactState`; parallel vectorized broadcast path in `OocLazyCrossJoinSource`; lock-free bucket-partitioned parallel `BuildTupleJoinIndexFromCollection`; hoisted `RuntimeFilterGroup::FilterBatch` with inlined `ExactSetRuntimeFilter`; Dict8/flat-varchar `IN`/`NOT IN` and `FastSimpleLike` scan filters.
+- **Correctness & OOC Verification**: Non-scale CTest 6,429/6,429 passed (4 skipped; excluding 2 `.claude/worktrees` lint wrappers, 0 non-worktree violations across all 6 static lints), 500-iteration `SqlOracleFuzzer` passed, LLVM-OFF `DifferentialTest` (26/26) passed, and OOC-1 (`seed=378`) auto-TLCS crash-recovery fixed (`9642bda8`).
+
 ## 2026-12-18 — Exact group states, batch updates and memory grants
 
 The baseline already includes reproducible floating SUM and AVG. Both

@@ -20,7 +20,7 @@ ORDER BY では、単独の名前でも式の内部でも SELECT の別名を入
 
 [ExactF64Sum](../../expression/exact_sum.cpp) は有限の binary64 を 2 の −1074 乗を単位とする符号付き整数として加える。近い指数は固定領域に収め、離れた指数が現れたときだけクエリ用メモリを確保する。ワーカー間の結合と一時退避では未丸めの状態を受け渡す。SUM は確定時に最近接偶数丸めを行い、AVG はその結果を非 NULL 件数で割る。入力が同じ浮動小数点値の集合なら、加算順序と部分集約の分割によって和は変わらない。分散などの別の統計量や、ORDER BY がない結果の行順序についての保証はない。
 
-コンパクト集約の LowState 命令 `kAddExactF64` は行の検査を終えた後、NULL を除いて状態を更新する。基数は 2 の 32 乗で、各桁を符号付き 64 ビット整数に格納する。LLVM は現在の範囲内の正規数について仮数を符号付きで分解し、隣接する 2 桁に直接加算する。1,024 回ごとの桁上げ、指数範囲の拡張、ゼロ、非正規数、無限大、NaN の処理は C++ の累積器に委ねる。メモリ確保失敗時は処理を中止し、更新済みの行を再試行しない。汎用集約、要素別集約、ウィンドウも同じ累積器を使う。
+コンパクト集約の LowState 命令 `kAddExactF64` は行の検査を終えた後、NULL を除いて状態を更新する。基数は 2 の 32 乗で、各桁を符号付き 64 ビット整数に格納する。また `kTwoSumF64` / `kAddLazyExactF64` は初期状態をインラインの浮動小数点数として保持し、Knuth `TwoSum` の丸め誤差が 0 の間は `ExactF64Sum` を確保せず、丸め誤差・非有限値・非正規数が現れた行で初めて原子的に `ExactF64Sum` へ昇格させる。LLVM は現在の範囲内の正規数について `TwoSum` 判定および仮数分解をインライン生成し、1,024 回ごとの桁上げ、指数範囲の拡張、ゼロ、非正規数、無限大、NaN の処理は C++ の累積器に委ねる。メモリ確保失敗時は処理を中止し、更新済みの行を再試行しない。汎用集約、要素別集約、ウィンドウも同じ累積器を使う。
 
 ## グループ集約の状態とメモリ見積もり
 
@@ -168,3 +168,9 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 [LowerToLowProgram](../../expression/jit.cpp) は検証済みバイトコードから、値と実行マスクを 32 ビットの命令番号で参照する SSA を作る。分岐の合流では異なる入力のみに Select が必要になる。結果とエラーを起こし得る演算を起点に依存を逆向きにマークする。LLVM への変換では値、NULL、実行マスクを区別し、評価しない枝のエラーを伝播しない。定数スロットは再束縛可能なまま保持する。対象は既存の式とステージ JIT が検証できる演算であり、汎用 SQL の意味は [式評価契約](../expression_evaluation.md) に従う。
 
 式の遅延コンパイルでは型、NULL の有無、オーバーフロー検査などに応じて実行コードを選ぶ。メモリ不足などでコードの生成に失敗した場合は、同じバリアントの生成をバッチごとに繰り返さず、式評価をバイトコードなどに戻す。新たにプログラムを束縛したときは再試行できる。成功済みのバリアントは引き続き利用できる。
+
+## High IR 最適化とプランキャッシュ契約
+
+- [HighProgram::EliminateRedundantFilters](../../executor/detail/high_program.cpp) は `AnalyzeLiveness()` の前に前方データフローで支配的な述語集合を追跡し、上流の `kScan` / `kFilter` / `kJoin` で既に保証された重複述語を除去する（パラメータスロットを含む述語や非決定的な式は対象外）。
+- [PlanBase::DependsOnClusteredOrder](../../plan/plan.hpp) は、実測クラスタ順序に依存するプラン（根の `OrderIsMeasured()`、クラスタ走査への `LIMIT` 畳み込み、`MergeJoin` / `IncrementalSort` / `Limit` / `Window` / `Distinct` による実測順序の消費）およびスナップショット証明（`DependsOnSnapshotProof()`）を判定する。これらに該当するプランはキャッシュしない。
+- [CompiledPlan](../../query/plan_cache.hpp) は単一表のスロット化 SELECT に加え、複数表・派生表 SELECT および集約 SELECT（`CompiledPlan::Kind::kGroupedSelect`）をスレッドローカルに完全一致リテラル（`parameter_slots` 空）でキャッシュする。カタログ清浄性（`IsCatalogClean`）、`SchemaEpoch()`、`IsCurrentIncarnation()`、`opt_bits`、メモリ設定、`inherited_shared_ctes_.empty()`、`lifted_ctes_` 空、および `TimedSelectReuse` による劣化退避をすべて維持し、再実行時は常に新しいトランザクションのスナップショット上でパイプラインを生成する。
