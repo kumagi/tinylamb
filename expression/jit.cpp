@@ -536,9 +536,35 @@ OptK CompileInt64Kernel(uint32_t key, const char* sym,
         return p->jit ? p->jit->ChargedBytes() : 0;
       }));
 }
-template <auto Slot>
-OptK CompileProjT(uint8_t kind, const char* sym, bool checked) {
-  return CompileInt64Kernel(KKey(kind), sym, Slot, [&](IrUnit& u) {
+// Emits into the current LLVM module. No independent instruction stream or
+// interpreter is created between the stage declaration and llvm::IRBuilder.
+class CodegenBuilder {
+ public:
+  explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
+  void EmitSelection(llvm::CmpInst::Predicate pred, bool nullable) {
+    auto* fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64},
+                          "tinylamb_select", LFn::ExternalLinkage, {2}, {0, 1});
+    u.Entry(fn);
+    auto body = [&](Val* i, const auto& cursor) -> vector<Val*> {
+      Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
+                                 fn->getArg(4));
+      if (nullable) {
+        auto* word =
+            u.LoadAt(u.i64, fn->getArg(1), u.b.CreateLShr(i, u.I64(6)));
+        auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(i, u.I64(63)));
+        keep = u.b.CreateAnd(keep, u.b.CreateNot(u.b.CreateTrunc(bit, u.i1)));
+      }
+      // cursor <= i < capacity, including a rejected final lane. Only the
+      // prefix returned by this function is visible to the downstream op.
+      u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
+      return {u.Add(cursor[0], u.b.CreateZExt(keep, u.i64))};
+    };
+    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
+                         nullptr, "select", body);
+    u.b.CreateRet(end[0]);
+  }
+
+  void EmitProjection(const char* sym, bool checked) {
     vector<Ty*> pt{u.ptr, u.ptr, u.i64, u.i64, u.i64};
     vector<unsigned> na{0, 1};
     if (checked) {
@@ -568,6 +594,15 @@ OptK CompileProjT(uint8_t kind, const char* sym, bool checked) {
       u.Store(u.Z8(res[1]), fn->getArg(6));
     }
     RetV(u);
+  }
+
+ private:
+  IrUnit& u;
+};
+template <auto Slot>
+OptK CompileProjT(uint8_t kind, const char* sym, bool checked) {
+  return CompileInt64Kernel(KKey(kind), sym, Slot, [&](IrUnit& u) {
+    CodegenBuilder(u).EmitProjection(sym, checked);
   });
 }
 }  // namespace
@@ -591,40 +626,6 @@ OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
 #else
-namespace {
-// Emits into the current LLVM module. No independent instruction stream or
-// interpreter is created between the stage declaration and llvm::IRBuilder.
-class CodegenBuilder {
- public:
-  explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
-  void EmitSelection(llvm::CmpInst::Predicate pred, bool nullable) {
-    auto* fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64},
-                          "tinylamb_select", LFn::ExternalLinkage, {2}, {0, 1});
-    u.Entry(fn);
-    auto body = [&](Val* i, const auto& cursor) -> vector<Val*> {
-      Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
-                                 fn->getArg(4));
-      if (nullable) {
-        auto* word =
-            u.LoadAt(u.i64, fn->getArg(1), u.b.CreateLShr(i, u.I64(6)));
-        auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(i, u.I64(63)));
-        keep = u.b.CreateAnd(keep, u.b.CreateNot(u.b.CreateTrunc(bit, u.i1)));
-      }
-      // cursor <= i < capacity, including a rejected final lane. Only the
-      // prefix returned by this function is visible to the downstream op.
-      u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
-      return {u.Add(cursor[0], u.b.CreateZExt(keep, u.i64))};
-    };
-    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
-                         nullptr, "select", body);
-    u.b.CreateRet(end[0]);
-  }
-
- private:
-  IrUnit& u;
-};
-}  // namespace
-
 OptK JitInt64Kernels::CompileSelection(BO op, bool nullable) {
   const auto pred = CmpPred(op);
   if (!pred) return std::nullopt;

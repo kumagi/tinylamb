@@ -1871,8 +1871,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           for (size_t slot : input_slots)
             last_use.push_back(edge.last_use[slot]);
       }
-      out->operators.push_back(
-          MakeState<ProjectOp>(graph, columns, src_schema, last_use));
+      out->operators.push_back(MakeState<ProjectOp>(
+          graph, columns, src_schema, last_use, ins.projection_stage));
     }
     out->schema = schema;
     return Status::kSuccess;

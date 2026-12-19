@@ -113,7 +113,7 @@ struct HighRepeat {
 // A producer defines one ordered result space. A relation is result zero,
 // followed by one state definition per distinct aggregate update. Multiple
 // finalizers can consume the same definition without sharing runtime state.
-enum class LambType : uint8_t { kRelation, kState, kSel };
+enum class LambType : uint8_t { kRelation, kState, kSel, kVec };
 // One input block, one ordered selection in that block's row domain.
 // This stage has no observable effects until its entire batch is committed.
 struct LambFilterStage {
@@ -122,6 +122,17 @@ struct LambFilterStage {
   bool operator==(const LambFilterStage&) const = default;
   [[nodiscard]] static std::optional<LambFilterStage> Match(
       const Expression& predicate, const Schema& input);
+};
+
+struct LambProjectionStage {
+  struct Item {
+    size_t output, input;
+    BinaryOperation operation;
+    bool operator==(const Item&) const = default;
+  };
+  std::vector<Item> items;
+  static std::optional<Item> Match(size_t output, const Expression& expression,
+                                   const Schema& schema);
 };
 
 struct LambValue {
@@ -255,6 +266,7 @@ class HighProgram {
     LambOrigin origin{};
     bool reduced_filter{};
     std::optional<LambFilterStage> filter_stage;
+    std::shared_ptr<const LambProjectionStage> projection_stage;
     std::optional<HighRankingLimit> ranking_limit;
     std::shared_ptr<const HighTopKHint> topk_hint;
     std::shared_ptr<const CosineRangeFilter> vector_range;
@@ -293,6 +305,10 @@ class HighProgram {
 
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
+      if (op == HighOp::kMap && projection_stage && index <= columns.size()) {
+        for (const auto& item : projection_stage->items)
+          if (item.output == index - 1) return LambType::kVec;
+      }
       if (index == 1 && op == HighOp::kFilter && filter_stage)
         return LambType::kSel;
       if (op == HighOp::kReduce && bindings &&

@@ -555,7 +555,8 @@ class FilterOp final : public PipelineOperator {
 class ProjectOp final : public PipelineOperator {
  public:
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
-            std::span<const uint8_t> last_use = {});
+            std::span<const uint8_t> last_use = {},
+            std::shared_ptr<const LambProjectionStage> stage = {});
   bool PreservesMultiplicity() const noexcept override {
     return compiled_->is_direct;
   }
@@ -595,6 +596,12 @@ class ProjectOp final : public PipelineOperator {
     std::vector<std::optional<BytecodeProgram>> bytecodes;
     bool all_bytecode_direct{false};
     std::vector<std::optional<JitBranchlessProgram>> kernels;
+    struct ProjectionKernel {
+      size_t output, input;
+      int64_t factor, offset;
+    };
+    std::vector<ProjectionKernel> projections;
+    std::optional<JitInt64Kernels> checked;
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
   };
@@ -602,8 +609,8 @@ class ProjectOp final : public PipelineOperator {
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::shared_ptr<const SharedCompiledProject> compiled);
   Projection* EnsureProjection();
-  Status EvaluateColumns(const DataChunk& input, DataChunk* output,
-                         DataChunk* owned);
+  Status EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
+                         DataChunk* output, DataChunk* owned);
   Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,
                       bool* exhausted, bool* passed) override;
 

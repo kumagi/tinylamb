@@ -4096,7 +4096,8 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
 }
 
 ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
-                     Schema input_schema, std::span<const uint8_t> last_use)
+                     Schema input_schema, std::span<const uint8_t> last_use,
+                     std::shared_ptr<const LambProjectionStage> stage)
     : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledProject>();
@@ -4151,10 +4152,38 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
       compiled->all_bytecode_direct = all_ok;
       if (all_ok) {
         compiled->kernels.resize(compiled->bytecodes.size());
-        for (size_t i = 0; i < compiled->bytecodes.size(); ++i)
+        if (stage && JitInt64Kernels::Available()) {
+          compiled->checked = JitInt64Kernels::CompileProjectionChecked();
+          if (compiled->checked) {
+            for (const auto& item : stage->items) {
+              if (item.output >= expressions_.size()) continue;
+              const auto& expr = expressions_[item.output].expression;
+              if (LambProjectionStage::Match(item.output, expr,
+                                             input_schema_) != item)
+                continue;
+              const auto& v = expr->AsBinaryExpression()
+                                  .Right()
+                                  ->AsConstantValue()
+                                  .GetValue();
+              const auto literal = v.value.int_value;
+              const bool multiply =
+                  item.operation == BinaryOperation::kMultiply;
+              compiled->projections.push_back({item.output, item.input,
+                                               multiply ? literal : 1,
+                                               multiply ? 0 : literal});
+            }
+          }
+        }
+        auto next = compiled->projections.begin();
+        for (size_t i = 0; i < compiled->bytecodes.size(); ++i) {
+          if (next != compiled->projections.end() && next->output == i) {
+            ++next;
+            continue;
+          }
           if (const auto& bc = compiled->bytecodes[i])
             compiled->kernels[i] =
                 JitBranchlessProgram::CompileForChunk(*bc, input_schema_);
+        }
       }
       if (all_ok && last_use.size() == input_schema_.ColumnCount()) {
         // Repeated references copy all but the last output. No input moves
@@ -4195,7 +4224,7 @@ Projection* ProjectOp::EnsureProjection() {
   return projection_.get();
 }
 
-Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
+Status ProjectOp::Process(PipelineContext* ctx, const DataChunk& input,
                           DataChunk* output, bool* /*exhausted*/) {
   output->Reset();
   if (input.Empty()) {
@@ -4214,7 +4243,7 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
     return Status::kSuccess;
   }
   if (compiled_->all_bytecode_direct && input.HasLayout(input_schema_)) {
-    return EvaluateColumns(input, output, nullptr);
+    return EvaluateColumns(ctx, input, output, nullptr);
   }
   output->Reserve(input.Size());
   Projection* proj = EnsureProjection();
@@ -4228,15 +4257,19 @@ Status ProjectOp::ProcessOwned(PipelineContext* ctx, DataChunk* input,
   *passed = false;
   if (!compiled_->transfers.empty() && !input->HasSelection() &&
       input->HasLayout(input_schema_) && !input->Empty())
-    return EvaluateColumns(*input, output, input);
+    return EvaluateColumns(ctx, *input, output, input);
   return Process(ctx, *input, output, exhausted);
 }
 
-Status ProjectOp::EvaluateColumns(const DataChunk& input, DataChunk* output,
-                                  DataChunk* owned) {
+Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
+                                  DataChunk* output, DataChunk* owned) {
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   std::vector<ColumnVector> cols;
   cols.reserve(compiled_->bytecodes.size());
+  auto direct = compiled_->projections.begin();
+  const bool flat =
+      direct != compiled_->projections.end() && !input.HasSelection() &&
+      input.HasNamedLayout(input_schema_) && input.Size() <= kDefaultVectorSize;
   auto next = compiled_->transfers.begin();
   for (size_t i = 0; i < compiled_->bytecodes.size(); ++i) {
     if (owned && next != compiled_->transfers.end() && next->first == i) {
@@ -4263,6 +4296,31 @@ Status ProjectOp::EvaluateColumns(const DataChunk& input, DataChunk* output,
       return StatusError(StatusCode::kRuntimeError,
                          "missing bytecode program in projection");
     }
+    if (flat && direct != compiled_->projections.end() && direct->output == i) {
+      const auto& item = *direct++;
+      const auto& col = input.ColumnAt(item.input);
+      if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+          !col.IsHeterogeneous() && !col.IsConstant() &&
+          col.IntegerData().size() == input.Size() &&
+          std::ranges::all_of(col.NullBitmap(),
+                              [](uint64_t v) { return v == 0; })) {
+        std::array<int64_t, kDefaultVectorSize> scratch;
+        bool mul = false, add = false;
+        compiled_->checked->ProjectChecked(
+            col.IntegerData().data(), scratch.data(), input.Size(), item.factor,
+            item.offset, &mul, &add);
+        if (ctx)
+          ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        // No output or last-use move is visible on overflow. The ordinary
+        // evaluator supplies the original SQL error for this expression.
+        if (!mul && !add) {
+          cols.emplace_back(ValueType::kInt64, input.Size())
+              .AppendIntBatch(ValueType::kInt64, false, scratch.data(), nullptr,
+                              input.Size());
+          continue;
+        }
+      }
+    }
     if (const auto& kernel = compiled_->kernels[i]) {
       ColumnVector value;
       if (TryEvaluateChunkWithJit(*kernel, input, &value)) {
@@ -4282,13 +4340,13 @@ Status ProjectOp::EvaluateColumns(const DataChunk& input, DataChunk* output,
   return Status::kSuccess;
 }
 
-Status ProjectOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
+Status ProjectOp::ProcessInPlaceSelection(PipelineContext* ctx,
                                           DataChunk* chunk, bool* /*exhausted*/,
                                           bool* handled) {
   if (chunk && chunk->HasSelection() && compiled_->all_bytecode_direct &&
       chunk->HasLayout(input_schema_)) {
     DataChunk result;
-    RETURN_IF_FAIL(EvaluateColumns(*chunk, &result, nullptr));
+    RETURN_IF_FAIL(EvaluateColumns(ctx, *chunk, &result, nullptr));
     *chunk = std::move(result);
     *handled = true;
     return Status::kSuccess;

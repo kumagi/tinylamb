@@ -35,6 +35,19 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Checked LambIR integer projection, TPC-H SF1
+
+Same alternating protocol as the integer selection runs below against
+`9297420b`. All 352 result pairs matched, zero spill, aggregate gate passed.
+All 352 profiles of the new binary reported `lamb_project_jit_batches=0`.
+The integration test proves the kernel runs on eligible inputs. This
+workload measures overhead and variation during concurrent fuzzing only.
+
+| Threads | Warm sum ms | Geo / median / p90 ratios | Wins | Drop best | First incl. prepare ms | Peak RSS KiB |
+|---|---|---|---|---|---|---|
+| 1 | 2277.26 → 2319.26 | 1.021 / 1.015 / 1.074 | 6/22 | 1.025 | 3239.22 → 3240.32 | 1450564 → 1450204 |
+| 8 | 472.98 → 454.46 | 0.961 / 0.958 / 1.055 | 15/22 | 0.969 | 1322.53 → 1385.65 | 1436104 → 1434840 |
+
 ## 2026-12-20 — Share selection promotion across workers, TPC-H SF1
 
 Same alternating protocol as below against `88918543`. All 352 paired

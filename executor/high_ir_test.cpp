@@ -101,6 +101,82 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
 }
 
+TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("project_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const std::vector<NamedExpression> columns{
+      {"sum", BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(5)))},
+      {"product",
+       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kMultiply,
+                           ConstantValueExp(Value(-2)))}};
+  Plan plan = std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(
+          schema, std::vector<Row>{Row({Value(3)}), Row({Value(-1)})}),
+      columns);
+  std::optional<HighQuery> retained;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx, {}, &retained));
+  ASSERT_TRUE(retained);
+  const auto view = retained->program.Instructions();
+  const auto stage = view.back().projection_stage;
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 2U);
+  EXPECT_EQ(view.back().ResultType(1), LambType::kVec);
+  EXPECT_EQ(view.back().ResultType(2), LambType::kVec);
+  EXPECT_FALSE(view.back().ResultType(3));
+  HighProgram::Tail broken(view.begin(), view.end());
+  auto invalid = std::make_shared<LambProjectionStage>(*stage);
+  invalid->items.back().output = 0;
+  broken.back().projection_stage = invalid;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  plan.reset();
+  retained.reset();
+
+  PipelineExecutor exec(&tx, std::move(graph));
+  DataChunk batch;
+  ASSERT_TRUE(exec.NextBatch(&batch));
+  ASSERT_EQ(batch.Size(), 2U);
+  EXPECT_EQ(batch.RowAt(0)[0], Value(8));
+  EXPECT_EQ(batch.RowAt(0)[1], Value(-6));
+  EXPECT_EQ(batch.RowAt(1)[0], Value(4));
+  EXPECT_EQ(batch.RowAt(1)[1], Value(2));
+  EXPECT_FALSE(exec.NextBatch(&batch));
+  ASSERT_SUCCESS(exec.GetStatus());
+  const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
+  EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, jit ? 2U : 0U);
+
+  ProjectOp op(columns, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  bool exhausted = false;
+  DataChunk input(schema);
+  input.Append(Row({Value(1)}));
+  input.Append(Row({Value()}));
+  ASSERT_SUCCESS(op.Process(&ctx, input, &batch, &exhausted));
+  EXPECT_TRUE(batch.RowAt(1)[0].IsNull());
+  EXPECT_TRUE(batch.RowAt(1)[1].IsNull());
+  DataChunk selected(schema);
+  selected.Append(Row({Value(INT64_MAX)}));
+  selected.Append(Row({Value(7)}));
+  selected.SetSelection(std::array<uint32_t, 1>{1});
+  ASSERT_SUCCESS(op.Process(&ctx, selected, &batch, &exhausted));
+  ASSERT_EQ(batch.Size(), 1U);
+  EXPECT_EQ(batch.RowAt(0)[0], Value(12));
+  EXPECT_EQ(batch.RowAt(0)[1], Value(-14));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), 0U);
+  for (int64_t value : {INT64_MAX, INT64_MIN}) {
+    DataChunk overflow(schema);
+    overflow.Append(Row({Value(1)}));
+    overflow.Append(Row({Value(value)}));
+    EXPECT_NE(op.Process(&ctx, overflow, &batch, &exhausted), Status::kSuccess);
+    EXPECT_TRUE(batch.Empty());
+  }
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
+}
+
 TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("direct_" + RandomString()));
