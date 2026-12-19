@@ -2555,6 +2555,47 @@ TEST(JitTest, BranchlessLazyVariantUpdatesCacheRegistryBytes) {
             baseline);
 }
 
+TEST(JitTest, BranchlessChunkAndColumnBindingsShareOnlyMatchingCode) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar enable_fc("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  auto compile = [&](const char* name, BinaryOperation op, int64_t literal) {
+    return BytecodeCompiler::Compile(
+        BinaryExpressionExp(ColumnValueExp(name), op,
+                            ConstantValueExp(Value(literal))),
+        schema);
+  };
+  auto x = compile("x", BinaryOperation::kAdd, 3);
+  auto y = compile("y", BinaryOperation::kAdd, 7);
+  auto product = compile("y", BinaryOperation::kMultiply, 7);
+  ASSERT_TRUE(x && y && product);
+  DataChunk input(schema);
+  input.Append(Row({Value(4), Value(9)}));
+  input.Append(Row({Value(), Value(3)}));
+
+  auto first = JitBranchlessProgram::Compile(*x, schema);
+  ASSERT_TRUE(first);
+  const auto before = JitBranchlessProgram::GetFastComposeStats();
+  auto second = JitBranchlessProgram::CompileForChunk(*y, schema);
+  ASSERT_TRUE(second);
+  const auto after = JitBranchlessProgram::GetFastComposeStats();
+  auto different = JitBranchlessProgram::CompileForChunk(*product, schema);
+  ASSERT_TRUE(different);
+
+  EXPECT_EQ(after.stencil_hits, before.stencil_hits + 1);
+  EXPECT_EQ(after.stencil_misses, before.stencil_misses);
+  ColumnVector out;
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*second, input, &out));
+  EXPECT_EQ(out.ValueAt(0), Value(16));
+  EXPECT_EQ(out.ValueAt(1), Value(10));
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*different, input, &out));
+  EXPECT_EQ(out.ValueAt(0), Value(63));
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*first, input, &out));
+  EXPECT_EQ(out.ValueAt(0), Value(7));
+  EXPECT_TRUE(out.ValueAt(1).IsNull());
+}
+
 TEST(JitTest, BranchlessParameterizesInRangeDivAndModConstants) {
   const Schema schema("param_ops", {Column("x", ValueType::kInt64)});
   const ScopedEnvVar enable_fc("TINYLAMB_DISABLE_FAST_COMPOSE", "0");

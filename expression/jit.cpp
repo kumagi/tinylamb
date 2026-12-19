@@ -1120,10 +1120,10 @@ bool IsSupportedDictVarcharBinary(BO op) noexcept {
 }
 // Static Bytecode DAG & Stack-Depth Verifier (`ValidStackDepths`,
 // `stepInst_forward` in `lean/TinylambOpt/BranchlessJitCodegen.lean`).
-LowProgram LowerToLowProgram(const ValidatedProgram& spec);
-optional<ValidatedProgram> ValidateForBranchlessJit(
-    const BytecodeProgram& program, const Schema& schema,
-    span<const EncSpec> schema_encs, bool allow_dict_varchar = false) {
+optional<ValidatedProgram> ValidateBytecode(const BytecodeProgram& program,
+                                            const Schema& schema,
+                                            span<const EncSpec> schema_encs,
+                                            bool allow_dict_varchar) {
   using enum Op;
   const ValueType rt = program.ResultType();
   if ((rt != ValueType::kInt64 && rt != ValueType::kDate &&
@@ -1490,8 +1490,6 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   k.push_back(';');
   AppendProgramInstructionsKey(out, {}, out.use_const_pool ? &out : nullptr,
                                &k);
-  out.low = LowerToLowProgram(out);
-  if (out.low.code.empty()) return std::nullopt;
   return out;
 }
 #endif  // TINYLAMB_HAS_LLVM
@@ -1582,6 +1580,18 @@ LowProgram LowerToLowProgram(const ValidatedProgram& spec) {
     for (auto id : {it->mask, it->lhs, it->rhs}) out.code[id].live = true;
   }
   return out;
+}
+
+// Stage compilation consumes an eagerly lowered program. Standalone scalar
+// bindings defer this work until the singleflight cache chooses a compiler.
+optional<ValidatedProgram> ValidateForBranchlessJit(
+    const BytecodeProgram& program, const Schema& schema,
+    span<const EncSpec> schema_encs) {
+  auto spec = ValidateBytecode(program, schema, schema_encs, false);
+  if (!spec) return std::nullopt;
+  spec->low = LowerToLowProgram(*spec);
+  if (spec->low.code.empty()) return std::nullopt;
+  return spec;
 }
 #endif
 pair<int64_t, uint64_t> ResolveInRangeSpec(const ValidatedProgram& spec,
@@ -1789,6 +1799,7 @@ struct JitBranchlessProgram::Impl {
            ((!checked && fallible) ? 4U : 0U);
   }
 #ifdef TINYLAMB_HAS_LLVM
+  static OptB Bind(optional<ValidatedProgram> validated);
   alignas(64) array<std::mutex, 8> variant_mu_;
   // A new binding can retry after memory pressure has subsided. Batches of
   // an existing binding must not run the optimizer again after rejection.
@@ -2520,42 +2531,15 @@ OptB JitBranchlessProgram::CompileForChunk(const BytecodeProgram&,
 OptB JitBranchlessProgram::Compile(const BytecodeProgram& program,
                                    const Schema& schema,
                                    span<const EncSpec> column_encodings) {
-  auto validated = ValidateForBranchlessJit(program, schema, column_encodings);
-  if (!validated) {
-    return std::nullopt;
-  }
-  vector<uint16_t> refs = validated->referenced_columns;
-  vector<int64_t> bound_consts = validated->bound_consts;
-  const bool pooled = validated->use_const_pool;
-  const string key = validated->cache_key;
-  bool hit = false;
-  auto impl = BranchlessProgramCache().GetOrCompile(
-      key,
-      [&]() -> BranchlessImplPtr {
-        auto p = std::make_shared<Impl>();
-        p->spec = std::move(*validated);
-        return p;
-      },
-      [](const BranchlessImplPtr& p) {
-        return p ? p->charged_bytes_.load(kRelaxed) : 0;
-      },
-      &hit);
-  if (!impl) {
-    return std::nullopt;
-  }
-  if (pooled) {
-    (hit ? g_fast_compose_stencil_hits : g_fast_compose_stencil_misses)
-        .fetch_add(1, kRelaxed);
-  }
-  return JitBranchlessProgram(std::move(impl), std::move(refs),
-                              std::move(bound_consts));
+  return Impl::Bind(ValidateBytecode(program, schema, column_encodings, false));
 }
 OptB JitBranchlessProgram::CompileForChunk(const BytecodeProgram& program,
                                            const Schema& schema) {
-  auto validated = ValidateForBranchlessJit(program, schema, {}, true);
-  if (!validated) {
-    return std::nullopt;
-  }
+  return Impl::Bind(ValidateBytecode(program, schema, {}, true));
+}
+OptB JitBranchlessProgram::Impl::Bind(optional<ValidatedProgram> validated) {
+  if (!validated) return std::nullopt;
+  // Equivalent expressions share code, but not source slots or pool values.
   vector<uint16_t> refs = validated->referenced_columns;
   vector<int64_t> bound_consts = validated->bound_consts;
   const bool pooled = validated->use_const_pool;
@@ -2564,6 +2548,8 @@ OptB JitBranchlessProgram::CompileForChunk(const BytecodeProgram& program,
   auto impl = BranchlessProgramCache().GetOrCompile(
       key,
       [&]() -> BranchlessImplPtr {
+        validated->low = LowerToLowProgram(*validated);
+        if (validated->low.code.empty()) return nullptr;
         auto p = std::make_shared<Impl>();
         p->spec = std::move(*validated);
         return p;
