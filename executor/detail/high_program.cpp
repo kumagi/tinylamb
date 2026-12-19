@@ -1659,15 +1659,27 @@ void HighProgram::Propagate(Node& node) {
       return;
     }
     case HighOp::kJoin: {
-      if (node.inputs.size() != 2 ||
-          (node.join_kind != JoinKind::kInner &&
-           node.join_kind != JoinKind::kLeftOuter &&
-           node.join_kind != JoinKind::kRightOuter &&
-           node.join_kind != JoinKind::kFullOuter) ||
-          node.predicate)
+      if (node.inputs.size() != 2 || (node.join_kind != JoinKind::kInner &&
+                                      node.join_kind != JoinKind::kLeftOuter &&
+                                      node.join_kind != JoinKind::kRightOuter &&
+                                      node.join_kind != JoinKind::kFullOuter))
         break;
       auto& right = node.inputs[1].required;
       if (node.live.size() != in.size() + right.size()) break;
+      if (node.predicate) {
+        // Keyed joins may evaluate the residual on a separately bound
+        // schema. The nested loop binds its predicate on the two streams.
+        if (!node.join || node.join->lookup || !node.left_keys.empty() ||
+            !node.right_keys.empty() || !node.regions.empty())
+          break;
+        auto needed = node.live;
+        Read(needed, schema + nodes_[node.inputs[1].producer].schema,
+             node.predicate, node);
+        std::copy_n(needed.begin(), in.size(), in.begin());
+        std::copy_n(needed.begin() + static_cast<ptrdiff_t>(in.size()),
+                    right.size(), right.begin());
+        return;
+      }
       std::copy_n(node.live.begin(), in.size(), in.begin());
       std::copy_n(node.live.begin() + static_cast<ptrdiff_t>(in.size()),
                   right.size(), right.begin());

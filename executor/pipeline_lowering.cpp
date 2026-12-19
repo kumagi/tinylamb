@@ -2031,6 +2031,20 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     return Status::kSuccess;
   }
   if (kind == HighOp::kJoin) {
+    auto record_layout = [&](const vector<size_t>& left_layout,
+                             const vector<size_t>& right_layout,
+                             const Schema& left, const Schema& right) {
+      const size_t lw = left.ColumnCount();
+      if (!left_layout.empty() || !right_layout.empty()) {
+        const size_t rw = right.ColumnCount();
+        const size_t offset = input_schema().ColumnCount();
+        for (size_t i = 0; i < lw; ++i)
+          output_slots->push_back(left_layout.empty() ? i : left_layout[i]);
+        for (size_t i = 0; i < rw; ++i)
+          output_slots->push_back(offset +
+                                  (right_layout.empty() ? i : right_layout[i]));
+      }
+    };
     const auto& prod = ins.join;
     if (ins.inputs.size() == 2 && !prod->lookup.has_value() &&
         ins.join_kind != JK::kSingle && ins.join_kind != JK::kMark &&
@@ -2124,15 +2138,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             binding.probe_target = slots.Get(binding.probe_target);
         });
       const size_t lw = join_ctx->spec.left_schema.ColumnCount();
-      if (!left_layout.empty() || !right_layout.empty()) {
-        const size_t rw = join_ctx->spec.right_schema.ColumnCount();
-        const size_t offset = input_schema().ColumnCount();
-        for (size_t i = 0; i < lw; ++i)
-          output_slots->push_back(left_layout.empty() ? i : left_layout[i]);
-        for (size_t i = 0; i < rw; ++i)
-          output_slots->push_back(offset +
-                                  (right_layout.empty() ? i : right_layout[i]));
-      }
+      record_layout(left_layout, right_layout, join_ctx->spec.left_schema,
+                    join_ctx->spec.right_schema);
       const bool pass_probe = !use_semi || join_ctx->semi_probe_rescan;
       const bool lifted_inner_residual = ins.predicate &&
                                          ins.join_kind == JK::kInner &&
@@ -2187,10 +2194,21 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           ins.left_keys.size() != ins.right_keys.size()) {
         return Err(SC::kInvalidArgument, "Mismatched join join key count");
       }
+      vector<size_t> left_layout, right_layout;
+      const bool compact =
+          output_slots && empty_key_cross &&
+          (ins.join_kind == JK::kInner || ins.join_kind == JK::kLeftOuter ||
+           ins.join_kind == JK::kRightOuter || ins.join_kind == JK::kFullOuter);
       LoweredStream left_stream;
-      RETURN_IF_FAIL(lower.Input(&left_stream));
+      RETURN_IF_FAIL(
+          lower.Input(&left_stream, compact ? &left_layout : nullptr));
       LoweredStream right_stream;
-      RETURN_IF_FAIL(lower.Input(&right_stream, nullptr, 1));
+      RETURN_IF_FAIL(
+          lower.Input(&right_stream, compact ? &right_layout : nullptr, 1));
+      record_layout(left_layout, right_layout, left_stream.schema,
+                    right_stream.schema);
+      const auto output_schema =
+          compact ? SelectSchema(ins.schema, *output_slots) : ins.schema;
       Expression residual = ins.predicate;
       if (keyed_single_or_mark) {
         for (size_t i = 0; i < ins.left_keys.size(); ++i) {
@@ -2206,8 +2224,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       const bool prefer_bnl = prod->nested_loop || residual != nullptr ||
                               ins.join_kind != JK::kInner;
       auto cross_ctx = MakeCrossJoinContext(
-          graph, ins.join_kind, input_schema(), input_schema(1), ins.schema,
-          std::move(residual), prefer_bnl, right_stream.source,
+          graph, ins.join_kind, left_stream.schema, right_stream.schema,
+          output_schema, std::move(residual), prefer_bnl, right_stream.source,
           right_stream.operators);
       if (ins.join_kind == JK::kRightOuter || ins.join_kind == JK::kFullOuter) {
         auto build_sink = MakeState<OocCrossJoinBuildSink>(graph, cross_ctx);
@@ -2217,14 +2235,14 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                         MakeState<OocCrossJoinProbeSource>(
                             graph, std::move(cross_ctx),
                             ToInputStream(std::move(left_stream))),
-                        ins.schema);
+                        output_schema);
       } else {
         SetStreamSource(out,
                         MakeState<OocLazyCrossJoinSource>(
                             graph, std::move(cross_ctx),
                             ToInputStream(std::move(left_stream)),
                             ToInputStream(std::move(right_stream))),
-                        ins.schema);
+                        output_schema);
       }
       return Status::kSuccess;
     }

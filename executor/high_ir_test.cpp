@@ -2358,6 +2358,43 @@ TEST(HighProgramTest, SharedProducerUnionsDemandsWithoutWideningEitherEdge) {
             HighProgram::Mask({0, 0, 1}));
 }
 
+TEST(HighProgramTest, NestedLoopRetainsPredicateKeysAcrossNarrowedInputs) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_pairs_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  auto left = Input("a"), right = Input("b");
+  auto join = std::make_shared<ProductPlan>(left, right, JoinKind::kLeftOuter);
+  join->SetJoinNotes(
+      {}, BinaryExpressionExp(ColumnValueExp("a.x"), BinaryOperation::kLessThan,
+                              ColumnValueExp("b.x")));
+  auto root = std::make_shared<ProjectionPlan>(
+      join, std::vector<NamedExpression>{{"lv", ColumnName("a.k")},
+                                         {"rv", ColumnName("b.x")}});
+  auto high = ImportHigh(root);
+  auto* bound = FindInstruction(high, join.get());
+  ASSERT_NE(bound, nullptr);
+  ASSERT_TRUE(bound->predicate);
+  EXPECT_EQ(bound->inputs[0].required, HighProgram::Mask({1, 0, 1}));
+  EXPECT_EQ(bound->inputs[1].required, HighProgram::Mask({0, 0, 1}));
+  EXPECT_FALSE(bound->repeat);
+  PipelineLoweringOptions options;
+  options.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(root, ctx, options));
+  DataChunk batch;
+  std::vector<Row> result;
+  while (exec->NextBatch(&batch, 1)) result.push_back(batch.RowAt(0));
+
+  ASSERT_EQ(exec->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(result, (std::vector<Row>{
+                        Row({Value(1), Value(7)}), Row({Value(1), Value(9)}),
+                        Row({Value(1), Value(9)}), Row({Value(), Value()})}));
+  std::ostringstream dump;
+  exec->Dump(dump, 0);
+  EXPECT_NE(dump.str().find("width=1/3"), std::string::npos) << dump.str();
+}
+
 TEST(HighProgramTest,
      JoinKeysExpireAfterProbeAndRepeatedPayloadKeepsMultiplicity) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
