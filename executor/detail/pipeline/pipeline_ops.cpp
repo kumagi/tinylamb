@@ -1731,6 +1731,23 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   return true;
 }
 
+const LambProjectionStage::Bound&
+ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
+  if (!JitInt64Kernels::Available()) return cold;
+  if (eligible_rows.load(std::memory_order_relaxed) < threshold) {
+    const size_t before =
+        eligible_rows.fetch_add(rows, std::memory_order_relaxed);
+    if (before < threshold && rows < threshold - before) return cold;
+  }
+  // Concurrent workers may still be evaluating the cold binding. Publish
+  // a separate immutable binding once, including a failed compile attempt.
+  std::call_once(promote, [&] {
+    if (auto kernel = JitInt64Kernels::CompileStage(cold.stage.program))
+      hot.emplace(cold.stage, cold.literals, std::move(kernel));
+  });
+  return hot ? *hot : cold;
+}
+
 void ParallelTableScanSource::SetRowFilter(
     std::vector<Expression> conjuncts,
     relational_detail::CompiledScanFilter filter,
@@ -1738,11 +1755,11 @@ void ParallelTableScanSource::SetRowFilter(
   if (opened_ || table_ == nullptr) {
     return;
   }
+  ClearRowFilter();
   const auto peeks = relational_detail::BuildIntegerPeeks(
       filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
   peek_compares_.insert(peek_compares_.end(), peeks.begin(), peeks.end());
   row_filter_conjuncts_ = std::move(conjuncts);
-  row_filter_bytecode_.reset();
   if (!row_filter_conjuncts_.empty() && BytecodeEnabled()) {
     Expression combined = row_filter_conjuncts_[0];
     for (size_t i = 1; i < row_filter_conjuncts_.size(); ++i) {
@@ -1756,8 +1773,16 @@ void ParallelTableScanSource::SetRowFilter(
       }
     }
     if (combined) {
-      row_filter_bytecode_ = BytecodeCompiler::Compile(
-          combined, output_schema_, BytecodeCompiler::Context::kFilter);
+      std::vector<int64_t> literals;
+      if (auto stage =
+              LambFilterStage::Match(combined, output_schema_, &literals)) {
+        row_filter_batch_.emplace<ScanPredicate>(*stage->predicate,
+                                                 std::move(literals));
+      } else if (auto bytecode = BytecodeCompiler::Compile(
+                     combined, output_schema_,
+                     BytecodeCompiler::Context::kFilter)) {
+        row_filter_batch_.emplace<BytecodeProgram>(std::move(*bytecode));
+      }
     }
   }
   row_filter_ = std::make_unique<relational_detail::CompiledScanFilter>(
@@ -1775,7 +1800,7 @@ void ParallelTableScanSource::ClearRowFilter() noexcept {
     peek_compares_.resize(base_peek_compare_count_);
   }
   row_filter_conjuncts_.clear();
-  row_filter_bytecode_.reset();
+  row_filter_batch_.emplace<std::monostate>();
   row_filter_.reset();
   row_filter_programs_.reset();
 }
@@ -2324,7 +2349,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchParallel(PipelineContext* ctx,
   return NextBatchWorker(ctx, worker_id, out, max_rows);
 }
 
-Status ParallelTableScanSource::FilterChunkRows(const DataChunk& chunk,
+Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
+                                                const DataChunk& chunk,
                                                 WorkerState* w) const {
   const size_t n = chunk.Size();
   w->filter_sel.clear();
@@ -2426,16 +2452,32 @@ Status ParallelTableScanSource::FilterChunkRows(const DataChunk& chunk,
     apply_int_runtime_filters();
     return Status::kSuccess;
   }
-  if (row_filter_bytecode_.has_value() &&
-      chunk.ColumnCount() == output_schema_.ColumnCount()) {
-    StatusOr<ColumnVector> eval_or =
-        row_filter_bytecode_->TryEvaluateBatch(chunk);
-    if (eval_or.HasValue()) {
-      AppendTruthyIndices(eval_or.Value(), n, &w->filter_sel);
+  if (const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_)) {
+    if (chunk.HasNamedLayout(output_schema_)) {
+      bool attempted = false;
+      auto flags =
+          predicate->ForBatch(n).Evaluate(chunk, output_schema_, &attempted);
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (flags.HasValue()) {
+        if (attempted)
+          ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        AppendTruthyIndices(flags.Value(), n, &w->filter_sel);
+        apply_int_runtime_filters();
+        return Status::kSuccess;
+      }
+    }
+  } else if (const auto* bytecode =
+                 std::get_if<BytecodeProgram>(&row_filter_batch_);
+             bytecode && chunk.ColumnCount() == output_schema_.ColumnCount()) {
+    if (auto flags = bytecode->TryEvaluateBatch(chunk); flags.HasValue()) {
+      AppendTruthyIndices(flags.Value(), n, &w->filter_sel);
       apply_int_runtime_filters();
       return Status::kSuccess;
     }
   }
+  // Re-evaluate the original conjuncts in scan order. A false or NULL
+  // sibling can suppress an arithmetic error in a worker filter.
+  w->filter_sel.clear();
   w->filter_sel.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     const Row row = chunk.RowAt(i);
@@ -3170,12 +3212,13 @@ bool ParallelTableScanSource::AdvanceToNextLSTableBlock(
   }
 }
 
-Status ParallelTableScanSource::EmitFilteredTypedChunk(WorkerState* w,
+Status ParallelTableScanSource::EmitFilteredTypedChunk(PipelineContext* ctx,
+                                                       WorkerState* w,
                                                        DataChunk* out,
                                                        bool* full_swap) const {
   *full_swap = false;
   const size_t n = w->typed_chunk.Size();
-  RETURN_IF_FAIL(FilterChunkRows(w->typed_chunk, w));
+  RETURN_IF_FAIL(FilterChunkRows(ctx, w->typed_chunk, w));
   if (w->filter_sel.size() == n && out->Empty()) {
     std::swap(*out, w->typed_chunk);
     w->typed_chunk.Reset();
@@ -3328,7 +3371,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       return !out->Empty();
     }
     bool full_swap = false;
-    RETURN_IF_FAIL(EmitFilteredTypedChunk(&w, out, &full_swap));
+    RETURN_IF_FAIL(EmitFilteredTypedChunk(ctx, &w, out, &full_swap));
     if (full_swap || out->Size() >= max_rows || out->Size() >= 512) {
       return true;
     }
@@ -3494,7 +3537,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
                                     max_rows - out->Size()));
       if (!w.typed_chunk.Empty()) {
         bool full_swap = false;
-        RETURN_IF_FAIL(EmitFilteredTypedChunk(&w, out, &full_swap));
+        RETURN_IF_FAIL(EmitFilteredTypedChunk(ctx, &w, out, &full_swap));
         if (!w.iter->IsValid()) {
           RETURN_IF_FAIL(retire_invalid_iter());
         }

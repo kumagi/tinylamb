@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <variant>
@@ -339,7 +340,8 @@ class ParallelTableScanSource final : public PipelineSource {
   void PrepareLSTableStore(Transaction& txn);
   [[nodiscard]] bool CanUseLSTableFastPath(
       const Transaction& txn) const noexcept;
-  [[nodiscard]] Status FilterChunkRows(const DataChunk& chunk,
+  [[nodiscard]] Status FilterChunkRows(PipelineContext* ctx,
+                                       const DataChunk& chunk,
                                        WorkerState* w) const;
   [[nodiscard]] Status AppendLSTableBlockSlice(const LSTablePageBlock& block,
                                                uint32_t r0, size_t take,
@@ -362,7 +364,8 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool ResolveFilterSlot(slot_t out_col,
                                        slot_t* tcol) const noexcept;
   void AttachFiltersToIterator(Iterator* iter) const;
-  [[nodiscard]] Status EmitFilteredTypedChunk(WorkerState* w, DataChunk* out,
+  [[nodiscard]] Status EmitFilteredTypedChunk(PipelineContext* ctx,
+                                              WorkerState* w, DataChunk* out,
                                               bool* full_swap) const;
   [[nodiscard]] Status OpenNextMorselIter(Transaction& txn,
                                           QueryMemoryGrant* grant,
@@ -401,7 +404,19 @@ class ParallelTableScanSource final : public PipelineSource {
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
 
   std::vector<Expression> row_filter_conjuncts_;
-  std::optional<BytecodeProgram> row_filter_bytecode_;
+  struct ScanPredicate {
+    ScanPredicate(const LambProjectionStage::Item& item,
+                  std::vector<int64_t> literals)
+        : cold{item, std::move(literals), {}} {}
+    const LambProjectionStage::Bound& ForBatch(size_t rows) const;
+    LambProjectionStage::Bound cold;
+    size_t threshold{JitDefaultThresholdRows()};
+    mutable std::atomic<size_t> eligible_rows{};
+    mutable std::once_flag promote;
+    mutable std::optional<LambProjectionStage::Bound> hot;
+  };
+  std::variant<std::monostate, ScanPredicate, BytecodeProgram>
+      row_filter_batch_;
   std::unique_ptr<relational_detail::CompiledScanFilter> row_filter_;
   std::unique_ptr<relational_detail::WorkerScanFilterPrograms>
       row_filter_programs_;

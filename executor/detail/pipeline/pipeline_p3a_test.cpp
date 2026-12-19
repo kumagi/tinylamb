@@ -2272,6 +2272,96 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3aTest,
+     WorkerScanPromotesNumericFiltersAndReplaysConjunctErrors) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_filter_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  auto writer = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+  int64_t key = 0;
+  for (auto d : {Value(2), Value(0), Value(), Value(4), Value(-2), Value(1)}) {
+    ASSERT_EQ(table.Insert(writer.txn_, Row({Value(key++), d})).GetStatus(),
+              Status::kSuccess);
+  }
+  ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
+  auto reader = db->BeginReadOnlyContext();
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  auto install = [&](std::vector<Expression> clauses) {
+    ASSERT_EQ(scan.Reset(&ctx), Status::kSuccess);
+    auto filter = relational_detail::CompileScanFilter(clauses, schema);
+    auto programs = relational_detail::CompileWorkerFilter(filter, schema);
+    ASSERT_TRUE(programs.complete);
+    scan.SetRowFilter(std::move(clauses), std::move(filter),
+                      std::move(programs));
+    ASSERT_EQ(scan.Open(&ctx), Status::kSuccess);
+  };
+  using enum BinaryOperation;
+  auto number = [](int n) { return ConstantValueExp(Value(n)); };
+  const auto k = ColumnValueExp("k"), d = ColumnValueExp("d");
+  const auto positive = BinaryExpressionExp(
+      BinaryExpressionExp(number(8), kDivide, d), kGreaterThan, number(0));
+  const auto nonzero = BinaryExpressionExp(d, kNotEquals, number(0));
+  const auto jit = JitInt64Kernels::Available();
+  DataChunk batch;
+
+  install({BinaryExpressionExp(BinaryExpressionExp(k, kAdd, number(1)),
+                               kGreaterThan, number(0))});
+  for (size_t i = 0; i < 3; ++i) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, scan.NextBatch(&ctx, &batch, 2));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(batch.Size(), 2U);
+    EXPECT_EQ(ctx.lamb_select_jit_batches.load(), jit ? i : 0U);
+  }
+
+  // The scan contract rejects NULL and allows a false conjunct to
+  // suppress an earlier error. Only the first order can run without replay.
+  for (bool reverse : {false, true}) {
+    if (reverse)
+      install({positive, nonzero});
+    else
+      install({nonzero, positive});
+    const auto before = ctx.lamb_select_jit_batches.load();
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(batch.Size(), 3U);
+    EXPECT_EQ(batch.RowAt(0)[0], Value(0));
+    EXPECT_EQ(batch.RowAt(1)[0], Value(3));
+    EXPECT_EQ(batch.RowAt(2)[0], Value(5));
+    EXPECT_EQ(ctx.lamb_select_jit_batches.load(), before + (jit && !reverse));
+  }
+
+  install({positive});
+  const auto failure = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
+  EXPECT_EQ(failure.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_TRUE(batch.Empty());
+
+  // A replacement outside LambScalar must not reuse the promoted binding.
+  install({BinaryExpressionExp(BinaryExpressionExp(k, kModulo, number(2)),
+                               kEquals, number(0))});
+  const auto before = ctx.lamb_select_jit_batches.load();
+  ASSIGN_OR_ASSERT_FAIL(bool, got,
+                        scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+
+  ASSERT_TRUE(got);
+  ASSERT_EQ(batch.Size(), 3U);
+  for (size_t i = 0; i < batch.Size(); ++i)
+    EXPECT_EQ(batch.RowAt(i)[0], Value(static_cast<int64_t>(i * 2)));
+  EXPECT_EQ(ctx.lamb_select_jit_batches.load(), before);
+  ASSERT_EQ(scan.Reset(&ctx), Status::kSuccess);
+  scan.ClearRowFilter();
+  EXPECT_FALSE(scan.HasRowFilter());
+  EXPECT_EQ(reader.Abort(), Status::kSuccess);
+}
+
 TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_ptss_lstable_" + RandomString()));
