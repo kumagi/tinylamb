@@ -83,9 +83,7 @@ TEST_F(SqlWindowAggCoverageTest, Smoke) {
   EXPECT_EQ(rows[0][0], Value(int64_t{1}));
 }
 
-// The OOC invertible sliding SUM must remove the leaving row before adding
-// the entering one. Add-first briefly holds both rows and raises a spurious
-// INT64 overflow even though every real frame is in range.
+// Check the final frame after both removals and insertions.
 TEST_F(SqlWindowAggCoverageTest, SlidingSumIgnoresTransientFrameOverflow) {
   RunSql(engine_.get(), context_.get(),
          "CREATE TABLE win_ov (k INT64, v INT64);");
@@ -122,6 +120,27 @@ TEST_F(SqlWindowAggCoverageTest, SlidingSumIgnoresTransientFrameOverflow) {
   EXPECT_EQ(rows[0][0], Value(int64_t{9223372036854775807LL}));
   EXPECT_EQ(rows[1][0], Value(int64_t{9223372036854775806LL}));
   EXPECT_EQ(rows[2][0], Value(int64_t{9223372036854775806LL}));
+
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE frame_sum (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO frame_sum VALUES "
+         "(1, 9223372036854775807), (2, 1), (3, -1);");
+  const auto complete =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT SUM(v) OVER (), SUM(v) OVER (ORDER BY k ROWS BETWEEN "
+             "CURRENT ROW AND 2 FOLLOWING) FROM frame_sum ORDER BY k");
+  ASSERT_EQ(complete.size(), 3U);
+  EXPECT_EQ(complete[0], Row({Value(INT64_MAX), Value(INT64_MAX)}));
+  EXPECT_EQ(complete[1], Row({Value(INT64_MAX), Value(0)}));
+  EXPECT_EQ(complete[2], Row({Value(INT64_MAX), Value(-1)}));
+
+  const auto prefix = TryRunSql(
+      engine_.get(), context_.get(),
+      "SELECT SUM(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING "
+      "AND CURRENT ROW) FROM frame_sum");
+  ASSERT_FALSE(prefix.HasValue());
+  EXPECT_EQ(prefix.GetStatus().GetMessage(), "integer overflow in SUM");
 }
 
 TEST_F(SqlWindowAggCoverageTest, FactLeftJoinWeightedSumAndMembershipGuards) {

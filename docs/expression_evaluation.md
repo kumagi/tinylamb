@@ -245,6 +245,14 @@ new bytecode→JIT mappings are introduced.
 
 [CodegenBuilder](../expression/jit.cpp) emits LLVM IR directly for hash lookups and compact aggregate updates. Its inputs are the [probe layout and per-slot aggregate specifications](../expression/state_ir.hpp). Input addresses belong to the caller. Integer probe batches and group updates honor logical selection order, including repeated physical indices. The group kernel indexes group IDs and weights by batch position. It adds the input offset to index compacted expressions and applies the selection to index source columns. Each NULL bitmap uses the index of its column. The loop checks every slot before committing a run. Arithmetic failure returns the number of completed rows so the generic evaluator resumes at the first untouched row. See the [execution contract](ir/73-execution-contract.md) for supported layouts and limits.
 
+Signed `SUM(INT64)` in the reference evaluator, batch execution and LLVM
+accumulates in signed 128 bits. Each non-NULL input has magnitude at most
+2^63 and the checked count is at most 2^63 − 1. Partial merges, spill and
+weighted updates therefore preserve cancellation across the INT64 boundary.
+Only the final group or window frame must fit INT64, including groups pruned
+by Top-K. For instance, MAX_INT64, 1, −1 produce MAX_INT64 in any order.
+Scalar argument arithmetic, unsigned SUM and AVG retain their own rules.
+
 For floating SUM and AVG the generated loop checks all slots before updating the
 [ExactF64Sum](../expression/exact_sum.cpp) digits directly in LLVM. It uses
 integer arithmetic on the significand. The accumulator handles range changes,

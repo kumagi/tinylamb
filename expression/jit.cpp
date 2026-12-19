@@ -3274,7 +3274,7 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
 
 bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                                   string_view fn_name) {
-  auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
+  auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64, u.i64});
   auto* fn = u.CreateFn(
       u.i64,
       {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.i64},
@@ -3341,15 +3341,20 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     Val* candidate = nullptr;
     switch (spec.kind) {
       case Agg::kSumInt64: {
-        // The scaled term can overflow i64 even when the sum fits.
+        // The checked count bounds the magnitude by INT64_MAX * 2^63.
+        // Preserve both words across batches, including weighted updates.
         auto* wide = u.b.getInt128Ty();
+        auto* high = u.Load(u.i64, addr(2));
+        auto* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(high, wide), 64),
+                           u.b.CreateZExt(old, wide));
         auto* scaled = u.b.CreateMul(u.b.CreateSExt(raw, wide),
                                      u.b.CreateZExt(weight, wide));
         auto* total = u.b.CreateAdd(
-            u.b.CreateSExt(u.Sel(first, u.I64(0), old), wide), scaled);
-        auto* sum = u.b.CreateTrunc(total, u.i64);
-        reject(u.b.CreateICmpNE(total, u.b.CreateSExt(sum, wide)));
-        candidate = u.Sel(valid, sum, old);
+            u.Sel(first, llvm::ConstantInt::get(wide, 0), prior), scaled);
+        candidate = u.Sel(valid, u.b.CreateTrunc(total, u.i64), old);
+        auto* next_high = u.Sel(
+            valid, u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64), high);
+        commit([&] { u.Store(next_high, addr(2)); });
         break;
       }
       case Agg::kMinInt64:

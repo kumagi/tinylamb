@@ -43,6 +43,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/detail/window_eval_internal.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
@@ -1553,7 +1554,7 @@ class StreamingWindowAggState {
                        "Unsupported streaming window aggregate: " + fn_);
   }
 
-  [[nodiscard]] Value Result() const {
+  [[nodiscard]] StatusOr<Value> Result() const {
     if (fn_ == "COUNT") {
       return Value(count_star_ ? s_.surviving_rows : s_.non_null_count);
     }
@@ -1561,7 +1562,7 @@ class StreamingWindowAggState {
       return Value(s_.trues);
     }
     if (s_.surviving_rows == 0) {
-      return {};
+      return Value();
     }
     if (fn_ == "FIRST_VALUE" || fn_ == "ANY_VALUE") {
       return s_.has_first ? s_.first_val : Value();
@@ -1573,7 +1574,7 @@ class StreamingWindowAggState {
       return s_.has_nth ? s_.nth_val : Value();
     }
     if (s_.non_null_count == 0) {
-      return {};
+      return Value();
     }
     if (fn_ == "LOGICAL_AND") {
       return Value(static_cast<int64_t>(s_.logical_falses == 0 ? 1 : 0));
@@ -1592,7 +1593,7 @@ class StreamingWindowAggState {
         return Value(s_.double_sum.RoundWith(
             s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum) : 0.0));
       }
-      return Value(s_.int_sum);
+      return relational_detail::FinalizeInt64Sum(s_.int_sum);
     }
     if (fn_ == "AVG") {
       if (s_.any_numeric) {
@@ -1629,7 +1630,7 @@ class StreamingWindowAggState {
       const bool take_sqrt =
           (fn_ == "STDDEV_POP" || fn_ == "STDDEV_SAMP" || fn_ == "STDDEV");
       if (samp && s_.non_null_count < 2) {
-        return {};
+        return Value();
       }
       if (s_.welford_non_finite) {
         return Value(std::numeric_limits<double>::quiet_NaN());
@@ -1640,7 +1641,7 @@ class StreamingWindowAggState {
       return Value(
           static_cast<double>(take_sqrt ? platform::Sqrt(variance) : variance));
     }
-    return {};
+    return Value();
   }
 
   [[nodiscard]] bool SawDouble() const noexcept { return s_.any_double; }
@@ -1659,7 +1660,7 @@ class StreamingWindowAggState {
     int64_t surviving_rows{0};
     int64_t non_null_count{0};
     int64_t trues{0};
-    int64_t int_sum{0};
+    platform::Int128 int_sum{0};
     uint64_t uint_sum{0};
     bool sum_is_uint64{false};
     ExactF64Sum double_sum;
@@ -1782,9 +1783,12 @@ class StreamingWindowAggState {
           s_.numeric_sum = v.value.numeric_value;
           return Status::kSuccess;
         }
-        s_.numeric_sum = s_.sum_is_uint64
-                             ? Numeric128::FromUint64(s_.uint_sum, 0)
-                             : Numeric128::FromInt64(s_.int_sum, 0);
+        ASSIGN_OR_RETURN(
+            Numeric128, prior,
+            relational_detail::WindowInt128ToNumeric(
+                s_.sum_is_uint64 ? static_cast<platform::Int128>(s_.uint_sum)
+                                 : s_.int_sum));
+        s_.numeric_sum = prior;
         s_.int_sum = 0;
         s_.uint_sum = 0;
         s_.sum_is_uint64 = false;
@@ -1833,9 +1837,7 @@ class StreamingWindowAggState {
       s_.int_sum = 0;
       return Status::kSuccess;
     }
-    if (__builtin_add_overflow(s_.int_sum, v.value.int_value, &s_.int_sum)) {
-      return StatusError(SC::kIsInfinity, "integer overflow in " + fn_);
-    }
+    s_.int_sum += v.value.int_value;
     return Status::kSuccess;
   }
 
@@ -2639,7 +2641,8 @@ class SkewCallStream {
       StreamingWindowAggState agg(call_, input_schema_, txn_);
       RETURN_IF_FAIL(agg.InitNthConstant());
       RETURN_IF_FAIL(ScanAllRows([&](const Row& r) { return agg.AddRow(r); }));
-      return SetConstant(agg.Result());
+      ASSIGN_OR_RETURN(Value, result, agg.Result());
+      return SetConstant(std::move(result));
     }
     if (is_whole_partition && no_excl && IsCollectionWindowAgg(call_)) {
       ASSIGN_OR_RETURN(Value, res, EvalWholePartitionCollectionAgg());
@@ -2869,9 +2872,12 @@ class SkewCallStream {
           RETURN_IF_FAIL(prefix_agg_->RemoveRow(old_row));
           ++lo_pos_;
         }
-        *val_out = target_lo >= total_rows_
-                       ? EmptyWindowAggValue(call_.function)
-                       : prefix_agg_->Result();
+        if (target_lo >= total_rows_)
+          *val_out = EmptyWindowAggValue(call_.function);
+        else {
+          ASSIGN_OR_RETURN(Value, result, prefix_agg_->Result());
+          *val_out = std::move(result);
+        }
         break;
       }
       case Mode::kSlidingInvertibleRows:
@@ -3024,7 +3030,8 @@ class SkewCallStream {
         }
         RETURN_IF_FAIL(
             ScanAllRows([&](const Row& r) { return prefix_agg_->AddRow(r); }));
-        RETURN_IF_FAIL(SetConstant(prefix_agg_->Result()));
+        ASSIGN_OR_RETURN(Value, result, prefix_agg_->Result());
+        RETURN_IF_FAIL(SetConstant(std::move(result)));
         return true;
       }
       RETURN_IF_FAIL(OpenPeerGroupCursor());
@@ -3607,8 +3614,7 @@ class SkewCallStream {
   Status StepSlidingInvertible(uint64_t target_lo, uint64_t target_hi_excl,
                                Value* val_out) {
     RETURN_IF_FAIL(FastForwardSlidingInvertible(target_lo));
-    // Remove leaving rows before adding entering rows so every intermediate
-    // sum stays a subset of the next frame (avoids transient INT64 overflow).
+    // Evict leaving rows before adding the new frame's suffix.
     while (lo_pos_ < target_lo) {
       if ((lo_pos_ & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(nullptr));
@@ -3630,7 +3636,8 @@ class SkewCallStream {
       RETURN_IF_FAIL(prefix_agg_->AddRow(r));
       ++hi_pos_;
     }
-    *val_out = prefix_agg_->Result();
+    ASSIGN_OR_RETURN(Value, result, prefix_agg_->Result());
+    *val_out = std::move(result);
     return Status::kSuccess;
   }
 
@@ -3693,7 +3700,8 @@ class SkewCallStream {
         }
       }
     }
-    *val_out = st.Result();
+    ASSIGN_OR_RETURN(Value, result, st.Result());
+    *val_out = std::move(result);
     return Status::kSuccess;
   }
 
@@ -7516,7 +7524,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
       // Accumulator state for COUNT/SUM/AVG/MIN/MAX.
       int64_t cnt = 0;
-      __int128 sum_i = 0;
+      platform::Int128 sum_i = 0;
       ExactF64Sum sum_d;
       int64_t ext_i = 0;
       double ext_d = 0.0;

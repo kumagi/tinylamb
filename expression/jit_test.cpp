@@ -2098,7 +2098,7 @@ TEST(JitTest, StageFilterProjectCompressedEncodingsAndCacheIsolation) {
   EXPECT_FALSE(second->Evaluate(ab, 3, out.data(), nulls.data(), nullptr));
 }
 
-TEST(JitTest, SelectedGroupAggregatesAcrossChunksAndRejectsOverflow) {
+TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using Kind = JitStageAggKind;
   using Op = BinaryOperation;
@@ -2181,15 +2181,16 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksAndRejectsOverflow) {
 
   apply(first, 2, 2);
   apply(second, 2, 2);
-  apply(overflow, 1, 0);
+  apply(overflow, 1, 1);
 
-  EXPECT_EQ(slots[0].count, 4);
-  EXPECT_EQ(slots[1].count, 3);
-  EXPECT_EQ(slots[2].value, 34 + 55 + 24);
-  EXPECT_EQ(slots[3].value, 4);
-  EXPECT_EQ(slots[4].value, 15);
+  EXPECT_EQ(slots[0].count, 5);
+  EXPECT_EQ(slots[1].count, 4);
+  EXPECT_EQ(slots[2].IntTotal(),
+            platform::Int128{INT64_MAX} - 20 + 34 + 55 + 24);
+  EXPECT_EQ(slots[3].value, 60 - INT64_MAX);
+  EXPECT_EQ(slots[4].value, INT64_MAX - 40);
   for (size_t i = 2; i < 5; ++i) {
-    EXPECT_EQ(slots[i].count, 3);
+    EXPECT_EQ(slots[i].count, 4);
     EXPECT_EQ(tags[i], 1);
   }
 }
@@ -2245,7 +2246,7 @@ TEST(JitTest, CounterFailurePreservesTheCommittedPrefixAcrossSlots) {
   const int64_t* values[] = {nullptr, data, nullptr};
   const uint64_t missing = 1;
   const uint64_t* nulls[] = {nullptr, nullptr, &missing};
-  JitGroupAggSlot slots[] = {{}, {}, {.count = INT64_MAX}};
+  JitGroupAggSlot slots[] = {{}, {}, {.count = INT64_MAX, .value = 0}};
   uint8_t tags[3]{};
 
   const size_t done = kernel->Execute(groups, 2, values, nulls, slots, tags);
@@ -2258,7 +2259,7 @@ TEST(JitTest, CounterFailurePreservesTheCommittedPrefixAcrossSlots) {
   EXPECT_EQ(slots[2].count, INT64_MAX);
 }
 
-TEST(JitTest, GroupSumRejectsIntermediateOverflowAcrossBatches) {
+TEST(JitTest, GroupSumCancelsIntermediateOverflowAcrossBatches) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const JitGroupAggSpec specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
@@ -2275,13 +2276,58 @@ TEST(JitTest, GroupSumRejectsIntermediateOverflowAcrossBatches) {
     uint8_t tag{};
 
     ASSERT_EQ(kernel->Execute(groups, 1, first, nullptr, &slot, &tag), 1U);
-    const size_t done = kernel->Execute(groups, 2, next, nullptr, &slot, &tag);
+    ASSERT_EQ(kernel->Execute(groups, 1, next, nullptr, &slot, &tag), 1U);
+    EXPECT_EQ(slot.IntTotal(), platform::Int128{bound} + step);
+    ASSERT_EQ(
+        kernel->Execute(groups, 1, next, nullptr, &slot, &tag, nullptr, 1), 1U);
 
-    EXPECT_EQ(done, 0U);
-    EXPECT_EQ(slot.value, bound);
-    EXPECT_EQ(slot.count, 1);
+    EXPECT_EQ(slot.IntTotal(), bound);
+    EXPECT_EQ(slot.count, 3);
     EXPECT_EQ(tag, 1);
   }
+}
+
+TEST(JitTest, GroupSumPreservesHighWordsAndRollsBackRejectedRows) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {{.kind = JitStageAggKind::kSumInt64,
+                                    .meta_kind_byte = 1,
+                                    .nullable = true},
+                                   {.kind = JitStageAggKind::kCountStar}};
+  auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  const uint32_t group = 0;
+  const uint32_t weight = UINT32_MAX;
+  int64_t value = INT64_MAX;
+  const int64_t* values[] = {&value, nullptr};
+  uint64_t missing = 0;
+  const uint64_t* nulls[] = {&missing, nullptr};
+  JitGroupAggSlot slots[2]{};
+  uint8_t tags[2]{};
+  auto run = [&] {
+    return kernel->Execute(&group, 1, values, nulls, slots, tags, nullptr, 0,
+                           &weight,
+                           JitGroupAggKernel::Encoding::kRepresentatives);
+  };
+
+  ASSERT_EQ(run(), 1U);
+  const auto wide = platform::Int128{INT64_MAX} * weight;
+  EXPECT_EQ(slots[0].IntTotal(), wide);
+  missing = 1;
+  ASSERT_EQ(run(), 1U);
+  EXPECT_EQ(slots[0].IntTotal(), wide);
+  EXPECT_EQ(slots[0].count, weight);
+
+  missing = 0;
+  slots[1].count = INT64_MAX;
+  value = INT64_MIN;
+  EXPECT_EQ(run(), 0U);
+  EXPECT_EQ(slots[0].IntTotal(), wide);
+  EXPECT_EQ(slots[0].count, weight);
+  slots[1].count = 0;
+  ASSERT_EQ(run(), 1U);
+  EXPECT_EQ(slots[0].IntTotal(), -platform::Int128{weight});
+  ASSERT_EQ(run(), 1U);
+  EXPECT_EQ(slots[0].IntTotal(), (platform::Int128{INT64_MIN} - 1) * weight);
 }
 
 TEST(JitTest, ScalarMergesNullabilityAndMasksInactiveOverflow) {
@@ -3319,23 +3365,25 @@ TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
   const uint64_t nulls[] = {1};
   const int64_t* cols[] = {nullptr, data};
   const uint64_t* bits[] = {nullptr, nulls};
-  JitGroupAggSlot slots[4] = {{1, 0}, {1, -INT64_MAX}, {}, {}};
+  JitGroupAggSlot slots[4]{};
+  slots[0].count = slots[1].count = 1;
+  slots[1].SetIntTotal(-INT64_MAX);
   uint8_t tags[4] = {0, 1, 0, 0};
 
   const auto done =
       kernel->Execute(groups, 5, cols, bits, slots, tags, rows, 1, weights);
 
-  EXPECT_EQ(done, 4U);
-  EXPECT_EQ(slots[0].count, 3);
-  EXPECT_EQ(slots[1].count, 3);
-  EXPECT_EQ(slots[1].value, INT64_MAX);
+  EXPECT_EQ(done, 5U);
+  EXPECT_EQ(slots[0].count, 4);
+  EXPECT_EQ(slots[1].count, 4);
+  EXPECT_EQ(slots[1].IntTotal(), platform::Int128{INT64_MAX} + 1);
   EXPECT_EQ(slots[2].count, 2);
   EXPECT_EQ(slots[3].count, 0);
   EXPECT_EQ(tags[3], 0);
   EXPECT_EQ(
       kernel->Execute(groups, 1, cols, bits, slots, tags, rows, 1, weights),
       0U);
-  EXPECT_EQ(slots[0].count, 3);
+  EXPECT_EQ(slots[0].count, 4);
 }
 
 TEST(JitTest, RepresentativeRowsAdvanceOnePositionAndCommitAtomically) {
@@ -3356,10 +3404,11 @@ TEST(JitTest, RepresentativeRowsAdvanceOnePositionAndCommitAtomically) {
       kernel->Execute(groups, 3, cols, nullptr, slots, tags, mapping, 0,
                       weights, JitGroupAggKernel::Encoding::kRepresentatives);
 
-  EXPECT_EQ(done, 2U);
-  EXPECT_EQ(slots[0].count, 4100);
-  EXPECT_EQ(slots[1].count, 4100);
-  EXPECT_EQ(slots[1].value, 4097 * 5 - 3);
+  EXPECT_EQ(done, 3U);
+  EXPECT_EQ(slots[0].count, 4102);
+  EXPECT_EQ(slots[1].count, 4102);
+  EXPECT_EQ(slots[1].IntTotal(),
+            platform::Int128{INT64_MAX} * 2 + 4097 * 5 - 3);
 }
 
 TEST(JitTest, CounterOverflowLeavesAllStateUntouched) {
@@ -3369,7 +3418,8 @@ TEST(JitTest, CounterOverflowLeavesAllStateUntouched) {
   auto kernel = JitGroupAggKernel::Compile(specs);
   ASSERT_TRUE(kernel);
   const uint32_t group = 0;
-  JitGroupAggSlot slots[2] = {{.count = 15}, {.count = INT64_MAX}};
+  JitGroupAggSlot slots[2] = {{.count = 15, .value = 0},
+                              {.count = INT64_MAX, .value = 0}};
   uint8_t tags[2]{};
 
   auto done = kernel->Execute(&group, 1, nullptr, nullptr, slots, tags);
@@ -3399,10 +3449,10 @@ TEST(JitTest, GroupStateGathersWithOffsetAndCommitsOnlySuccessfulRows) {
 
   auto done = kernel->Execute(gids, 4, values, nulls, slots, tags, mapping, 1);
 
-  EXPECT_EQ(done, 3U);
-  EXPECT_EQ(slots[0].count, 3);
-  EXPECT_EQ(slots[1].count, 2);
-  EXPECT_EQ(slots[1].value, 14);
+  EXPECT_EQ(done, 4U);
+  EXPECT_EQ(slots[0].count, 4);
+  EXPECT_EQ(slots[1].count, 3);
+  EXPECT_EQ(slots[1].IntTotal(), platform::Int128{INT64_MAX} + 14);
 }
 
 TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
@@ -3423,8 +3473,11 @@ TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
   const uint64_t missing = 1U << 3;
   const uint64_t* nulls[] = {&missing, nullptr};
   ExactF64Sum exact;
-  JitGroupAggSlot slots[] = {{0, reinterpret_cast<intptr_t>(&exact)}, {}};
-  uint8_t tags[2]{};
+  JitGroupAggSlot slots[2]{};
+  slots[0].exact = &exact;
+  // The second row overflows the later slot's count, not its wide sum.
+  slots[1].count = INT64_MAX - 1;
+  uint8_t tags[2]{0, 1};
 
   const auto done =
       kernel->Execute(groups, 3, values, nulls, slots, tags, mapping, 1);
@@ -3436,14 +3489,14 @@ TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
   EXPECT_EQ(tags[0], 5);
   EXPECT_EQ(tags[1], 1);
 
-  physical[0] = 4;
+  slots[1].count = 1;
   ASSERT_EQ(kernel->Execute(groups + done, 3 - done, values, nulls, slots, tags,
                             mapping, 1 + done),
             2U);
   EXPECT_EQ(slots[0].count, 2);
   EXPECT_DOUBLE_EQ(exact.Round(), 12.0);
   EXPECT_EQ(slots[1].count, 3);
-  EXPECT_EQ(slots[1].value, 7);
+  EXPECT_EQ(slots[1].IntTotal(), platform::Int128{INT64_MAX} + 3);
 }
 
 TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
@@ -3472,8 +3525,7 @@ TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
   std::array<ExactF64Sum, 3> reference, actual;
   std::array<JitGroupAggSlot, 3> slots{};
   std::array<uint8_t, 3> tags{};
-  for (size_t i = 0; i < 3; ++i)
-    slots[i].value = reinterpret_cast<intptr_t>(&actual[i]);
+  for (size_t i = 0; i < 3; ++i) slots[i].exact = &actual[i];
   for (size_t i = 0; i < size; ++i) {
     const size_t r = mapping[i];
     if (!(nulls[r / 64] & (uint64_t{1} << (r % 64))))
@@ -3629,8 +3681,8 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
                                                     nullptr, nullptr, nullptr};
   std::array<JitGroupAggSlot, 10> slots{};
   ExactF64Sum sums[3];
-  slots[2].value = reinterpret_cast<intptr_t>(&sums[0]);
-  slots[7].value = reinterpret_cast<intptr_t>(&sums[1]);
+  slots[2].exact = &sums[0];
+  slots[7].exact = &sums[1];
   std::array<uint8_t, 10> metas{};
 
   const size_t done =
@@ -3654,7 +3706,7 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[8].value), 1.25);
   EXPECT_EQ(slots[9].value, 40);
 
-  // Verify int64 overflow stops BEFORE mutating failing row.
+  // An intermediate sum outside INT64 does not interrupt the other updates.
   const std::array<int64_t, 2> ovf_col = {std::numeric_limits<int64_t>::max(),
                                           1};
   const std::array<uint32_t, 2> ovf_gids = {0, 0};
@@ -3666,15 +3718,15 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   const std::array<const uint64_t*, 5> ovf_nulls = {nullptr, no_nulls.data(),
                                                     nullptr, nullptr, nullptr};
   std::array<JitGroupAggSlot, 5> ovf_slots{};
-  ovf_slots[2].value = reinterpret_cast<intptr_t>(&sums[2]);
+  ovf_slots[2].exact = &sums[2];
   std::array<uint8_t, 5> ovf_metas{};
   const size_t ovf_done =
       kernel->Execute(ovf_gids.data(), 2, ovf_vals.data(), ovf_nulls.data(),
                       ovf_slots.data(), ovf_metas.data());
-  EXPECT_EQ(ovf_done, 1U);
+  EXPECT_EQ(ovf_done, 2U);
   EXPECT_DOUBLE_EQ(sums[2].Round(), static_cast<double>(ovf_col[0]));
-  EXPECT_EQ(ovf_slots[0].count, 1);
-  EXPECT_EQ(ovf_slots[1].value, std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(ovf_slots[0].count, 2);
+  EXPECT_EQ(ovf_slots[1].IntTotal(), platform::Int128{INT64_MAX} + 1);
 }
 
 TEST(ExactF64SumTest,
@@ -3806,7 +3858,7 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   // Promote group 1 to ExactF64Sum (tag 5) and replay row 3 through the kernel.
   ExactF64Sum exact;
   exact.Add(std::bit_cast<double>(slots[3].value));
-  slots[3].value = reinterpret_cast<intptr_t>(&exact);
+  slots[3].exact = &exact;
   metas[3] = 5U;
   const size_t done2 =
       kernel->Execute(gids.data() + 3, 1, col_vals.data(), col_nulls.data(),

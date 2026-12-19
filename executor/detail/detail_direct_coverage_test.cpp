@@ -14,8 +14,10 @@
 #include <utility>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -543,7 +545,36 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
   }
 }
 
-TEST(DetailDirectCoverageTest, ParallelSumInt64OverflowFreeVsOrderSensitive) {
+TEST(DetailDirectCoverageTest,
+     SignedSumAndDistinctSurviveCancellationAndSpill) {
+  if (!GoogleSqlFrontend::Available())
+    GTEST_SKIP() << "execute_query binary unavailable";
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("signed_sum_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecOk(engine, ctx, "CREATE TABLE r(v INT64)");
+  ExecOk(engine, ctx,
+         "INSERT INTO r VALUES (9223372036854775807), (NULL), (1), (-1), (-1)");
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] { budget.SetTestAlwaysSpill(forced); });
+
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    budget.SetTestAlwaysSpill(spill);
+    const auto bulk = RunCollectRows(engine, ctx, "SELECT SUM(v) FROM r");
+    const auto distinct =
+        RunCollectRows(engine, ctx, "SELECT SUM(DISTINCT v), COUNT(v) FROM r");
+
+    EXPECT_EQ(bulk, std::vector<Row>{Row({Value(INT64_MAX - 1)})});
+    EXPECT_EQ(distinct, std::vector<Row>{Row({Value(INT64_MAX), Value(4)})});
+    ExecExpectError(engine, ctx, "SELECT SUM(v) FROM r WHERE v > 0");
+  }
+}
+
+TEST(DetailDirectCoverageTest, ParallelSumInt64FinalRangeIsOrderIndependent) {
   if (!GoogleSqlFrontend::Available()) {
     GTEST_SKIP() << "execute_query binary unavailable";
   }
@@ -641,14 +672,14 @@ TEST(DetailDirectCoverageTest, ParallelSumInt64OverflowFreeVsOrderSensitive) {
              "SELECT k, SUM(v) FROM t_same_sign_ov GROUP BY k ORDER BY k ASC",
              "SELECT k, SUM(v) FROM t_same_sign_ov GROUP BY k "
              "ORDER BY k ASC LIMIT 4",
-             "SELECT k, SUM(v) FROM t_ov_early GROUP BY k ORDER BY k ASC",
-             "SELECT k, SUM(v) FROM t_ov_early GROUP BY k "
-             "ORDER BY k ASC LIMIT 4",
          }) {
       ExecExpectError(engine, ro, err_sql);
     }
 
     for (std::string_view ok_sql : {
+             "SELECT k, SUM(v) FROM t_ov_early GROUP BY k ORDER BY k ASC",
+             "SELECT k, SUM(v) FROM t_ov_early GROUP BY k "
+             "ORDER BY k ASC LIMIT 4",
              "SELECT k, SUM(v) FROM t_ov_recover GROUP BY k ORDER BY k ASC",
              "SELECT k, SUM(v) FROM t_ov_recover GROUP BY k "
              "ORDER BY k ASC LIMIT 4",

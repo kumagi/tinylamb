@@ -13,6 +13,7 @@
 
 #include "common/constants.hpp"
 #include "common/hash.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "expression/expression.hpp"
 #include "expression/lamb_scalar.hpp"
 #include "expression/state_ir.hpp"
@@ -21,6 +22,7 @@ namespace tinylamb {
 
 class BytecodeProgram;
 class ColumnVector;
+class ExactF64Sum;
 class DataChunk;
 class Schema;
 
@@ -223,15 +225,30 @@ class JitBranchlessProgram {
   std::vector<int64_t> bound_consts_;
 };
 
-// 16-byte per-(group, agg) accumulator slot matching
-// `OocGroupAggSink::CompactState::CompactAggSlot`.
+// Shared compact slot. Explicit words keep 8-byte alignment even for a
+// signed Int128 SUM. The count determines whether the group is empty.
 struct JitGroupAggSlot {
   int64_t count{0};
-  // SUM(double) and AVG hold a borrowed ExactF64Sum pointer, initialized
-  // by the group owner. Other aggregates store their scalar bits here.
-  int64_t value{0};
+  union {
+    int64_t value{0};
+    double f64;
+    ExactF64Sum* exact;  // Borrowed from the group owner.
+  };
+  int64_t high{0};
+
+  [[nodiscard]] constexpr platform::Int128 IntTotal() const noexcept {
+    return static_cast<platform::Int128>(
+        (static_cast<platform::UInt128>(high) << 64) |
+        static_cast<uint64_t>(value));
+  }
+  constexpr void SetIntTotal(platform::Int128 total) noexcept {
+    value = static_cast<int64_t>(total);
+    high = static_cast<int64_t>(total >> 64);
+  }
 };
-static_assert(sizeof(JitGroupAggSlot) == 16);
+static_assert(sizeof(JitGroupAggSlot) == 24 &&
+              offsetof(JitGroupAggSlot, value) == 8 &&
+              offsetof(JitGroupAggSlot, high) == 16);
 
 class JitProbe {
  public:
@@ -303,8 +320,9 @@ class JitGroupAggKernel {
       std::span<const JitGroupAggSpec> specs);
 
   // Processes rows `[0, count)`. Returns the number of rows cleanly applied;
-  // `< count` means row `ret` encountered int64/double overflow or non-finite
-  // double and was NOT applied (caller resumes scalar fallback at `ret`).
+  // `< count` means row `ret` requires scalar fallback (e.g. count overflow
+  // or exact floating-point promotion) and was NOT applied. Integer SUM
+  // accumulates in Int128 and only checks the INT64 range at finalization.
   // SIZE_MAX indicates allocation failure during commit. Abort the query.
   // multiplicities gives a positive run length at each run head relative
   // to gids (null means all ones). No run may straddle count. A rejected

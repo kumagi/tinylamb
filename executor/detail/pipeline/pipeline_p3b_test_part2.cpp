@@ -5065,7 +5065,9 @@ TEST(PipelineP3bTest, OocGroupAggSinkUngroupedColumnarBulkPath) {
     ov_chunk.Append(Row({Value(std::numeric_limits<int64_t>::max())}),
                     RowPosition());
     ov_chunk.Append(Row({Value(int64_t{1})}), RowPosition());
-    EXPECT_EQ(ov_sink->Consume(&pctx, 0, ov_chunk).GetCode(),
+    ASSERT_SUCCESS(ov_sink->Consume(&pctx, 0, ov_chunk));
+    ASSERT_SUCCESS(ov_sink->Combine(&pctx));
+    EXPECT_EQ(ov_sink->Finalize(&pctx).GetStatus().GetCode(),
               StatusCode::kIsInfinity);
 
     EXPECT_EQ(txn.Abort(), Status::kSuccess);

@@ -1549,6 +1549,68 @@ TEST_F(RelationalFunctionSweepTest, ApproxQuantilesValidatesCounts) {
   EXPECT_TRUE(missing.Value().IsNull());
 }
 
+TEST_F(RelationalFunctionSweepTest, SignedSumNarrowsOnlyAfterPartialMerge) {
+  using relational_detail::AggregateAccumulator;
+  const auto expr = AggregateExpressionExp(AggregationType::kSum, nullptr);
+  const auto* sum = &expr->AsAggregateExpression();
+  for (int64_t edge : {INT64_MAX, INT64_MIN}) {
+    SCOPED_TRACE(edge);
+    const int64_t step = edge > 0 ? 1 : -1;
+    AggregateAccumulator partial(sum), peer(sum), merged(sum), restored(sum);
+    ASSERT_EQ(partial.Add(Value(edge)), Status::kSuccess);
+    ASSERT_EQ(partial.Add(Value(step)), Status::kSuccess);
+    ASSERT_EQ(partial.Add(Value()), Status::kSuccess);
+    ASSERT_EQ(peer.Add(Value(-step)), Status::kSuccess);
+    std::string bytes;
+    ASSERT_EQ(partial.SerializePartialState(&bytes), Status::kSuccess);
+    std::string_view spill(bytes);
+
+    ASSERT_EQ(merged.Merge(peer), Status::kSuccess);
+    ASSERT_EQ(merged.Merge(partial), Status::kSuccess);
+    ASSERT_EQ(restored.MergeSerializedPartialState(&spill), Status::kSuccess);
+    ASSERT_EQ(restored.Merge(peer), Status::kSuccess);
+
+    EXPECT_TRUE(spill.empty());
+    EXPECT_EQ(partial.TryFinish().GetStatus().GetCode(),
+              StatusCode::kIsInfinity);
+    ASSIGN_OR_ASSERT_FAIL(Value, lhs, merged.TryFinish());
+    ASSIGN_OR_ASSERT_FAIL(Value, rhs, restored.TryFinish());
+    EXPECT_EQ(lhs, Value(edge));
+    EXPECT_EQ(rhs, Value(edge));
+    EXPECT_EQ(restored.count, 3);
+  }
+}
+
+TEST_F(RelationalFunctionSweepTest,
+       WideSumPreservesUnsignedNumericAndDoubleDomains) {
+  using relational_detail::AggregateAccumulator;
+  const auto expr = AggregateExpressionExp(AggregationType::kSum, nullptr);
+  const auto* sum = &expr->AsAggregateExpression();
+  AggregateAccumulator u(sum), numeric(sum), fp(sum), restored(sum);
+  ASSERT_EQ(u.Add(Value(-1).WithUnsigned()), Status::kSuccess);
+  std::string bytes;
+  ASSERT_EQ(u.SerializePartialState(&bytes), Status::kSuccess);
+  std::string_view spill(bytes);
+  for (auto* acc : {&numeric, &fp}) {
+    ASSERT_EQ(acc->Add(Value(INT64_MAX)), Status::kSuccess);
+    ASSERT_EQ(acc->Add(Value(1)), Status::kSuccess);
+  }
+
+  ASSERT_EQ(restored.MergeSerializedPartialState(&spill), Status::kSuccess);
+  ASSERT_EQ(numeric.Add(Value::Numeric(Numeric128::FromInt64(-1, 0))),
+            Status::kSuccess);
+  ASSERT_EQ(fp.Add(Value(-0x1p63)), Status::kSuccess);
+
+  ASSIGN_OR_ASSERT_FAIL(Value, uns, restored.TryFinish());
+  EXPECT_TRUE(uns.IsUnsigned());
+  EXPECT_EQ(uns, Value(-1).WithUnsigned());
+  EXPECT_EQ(restored.Add(Value(1)).GetCode(), StatusCode::kIsInfinity);
+  ASSIGN_OR_ASSERT_FAIL(Value, exact, numeric.TryFinish());
+  EXPECT_EQ(exact, Value::Numeric(Numeric128::FromInt64(INT64_MAX, 0)));
+  ASSIGN_OR_ASSERT_FAIL(Value, zero, fp.TryFinish());
+  EXPECT_EQ(zero, Value(0.0));
+}
+
 TEST_F(RelationalFunctionSweepTest,
        PartialBitAndLogicalAggregatesRetainDomains) {
   using relational_detail::AggregateAccumulator;

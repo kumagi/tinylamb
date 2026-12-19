@@ -1216,21 +1216,39 @@ TEST(HighProgramTest,
   }
 }
 
-TEST(HighProgramTest, WeightedGuardsRespectFirstRowAndSlotOrder) {
-  AggregateRunGuard earlier_sum(2), same_row(2), earlier_slot(2), fits(2);
+TEST(HighProgramTest, WeightedCountChecksFullRunBeforeMutation) {
+  ASSERT_SUCCESS(CheckAggregateCount(INT64_MAX - UINT32_MAX, UINT32_MAX));
+  EXPECT_EQ(CheckAggregateCount(INT64_MAX - 1, 2).GetMessage(),
+            "aggregate count overflow");
+}
 
-  earlier_sum.Count(INT64_MAX - 1);
-  earlier_sum.Sum(INT64_MAX, 1);
-  same_row.Count(INT64_MAX - 1);
-  same_row.Sum(INT64_MIN + 1, -1);
-  earlier_slot.Sum(0, INT64_MIN);
-  earlier_slot.Count(INT64_MAX - 1);
-  fits.Sum(-INT64_MAX, INT64_MAX);
+TEST(HighProgramTest, TopKValidatesWideSumsBeforeDiscardingGroups) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const std::vector<Expression> keys{ColumnValueExp("t.k")};
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.x"))};
+  for (bool cancel : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(schema, keys, aggs, schema);
+    sink.SetTopKHint({.keys = {{.agg_output_slot = 0}}, .keep_count = 1});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk rows(schema);
+    rows.Append(Row({Value(1), Value(0)}));
+    rows.Append(Row({Value(2), Value(INT64_MAX)}));
+    rows.Append(Row({Value(2), Value(1)}));
+    if (cancel) rows.Append(Row({Value(2), Value(-1)}));
 
-  EXPECT_EQ(earlier_sum.Finish().GetMessage(), "integer overflow in SUM");
-  EXPECT_EQ(same_row.Finish().GetMessage(), "aggregate count overflow");
-  EXPECT_EQ(earlier_slot.Finish().GetMessage(), "integer overflow in SUM");
-  ASSERT_SUCCESS(fits.Finish());
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, rows));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    auto source = sink.Finalize(&ctx);
+
+    if (cancel) {
+      ASSERT_SUCCESS(source.GetStatus());
+    } else {
+      EXPECT_EQ(source.GetStatus().GetCode(), StatusCode::kIsInfinity);
+    }
+  }
 }
 
 TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
@@ -1366,7 +1384,7 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
       }
     }
 
-    // A later child-expression overflow cannot mask the earlier SUM error.
+    // SUM can still cancel. The scalar expression fails during consumption.
     DataChunk failing(schema);
     failing.Append(Row({Value(9), Value(INT64_MAX), Value(1)}));
     failing.Append(Row({Value(9), Value(1), Value(INT64_MAX)}));
@@ -1380,7 +1398,7 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
     const auto status = sink.Consume(&ctx, 0, failing);
 
     EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
-    EXPECT_EQ(status.GetMessage(), "integer overflow in SUM");
+    EXPECT_NE(status.GetMessage(), "integer overflow in SUM");
   }
 }
 

@@ -682,7 +682,7 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
   Numeric128 num = Numeric128::Zero(0);
   I128 i128 = 0;
   uint64_t u_tot = 0;
-  int64_t i_tot = 0;
+  I128 i_tot = 0;
   bool sum_u64 = false, is_dbl = false, is_num = false, all_int = true;
   size_t seen = 0;
   auto as_i128 = [](const Value& v) {
@@ -711,8 +711,10 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
             }
           } else {
             if (seen > 0) {
-              num = sum_u64 ? Numeric128::FromUint64(u_tot, 0)
-                            : Numeric128::FromInt64(i_tot, 0);
+              ASSIGN_OR_RETURN(Numeric128, prior,
+                               WindowInt128ToNumeric(
+                                   sum_u64 ? static_cast<I128>(u_tot) : i_tot));
+              num = prior;
               i_tot = 0;
               u_tot = 0;
               sum_u64 = false;
@@ -756,8 +758,8 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
       sum_u64 = true;
       u_tot = static_cast<uint64_t>(next);
       i_tot = 0;
-    } else if (__builtin_add_overflow(i_tot, v.value.int_value, &i_tot)) {
-      return InfError("integer overflow in SUM");
+    } else {
+      i_tot += v.value.int_value;
     }
     ++seen;
   }
@@ -775,8 +777,8 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
                    : Value(dacc.Round() / static_cast<double>(n));
   }
   if (!is_dbl) {
-    return sum_u64 ? Value(static_cast<int64_t>(u_tot)).WithUnsigned()
-                   : Value(i_tot);
+    if (sum_u64) return Value(static_cast<int64_t>(u_tot)).WithUnsigned();
+    return FinalizeInt64Sum(i_tot);
   }
   return Value(dacc.RoundWith(sum_u64 ? static_cast<double>(u_tot)
                                       : static_cast<double>(i_tot)));
@@ -2559,16 +2561,15 @@ StatusOr<bool> RunPrefixFrameLoop(span<const size_t> ordered,
                                   PrefixFrameMode mode, AdvanceFn&& advance,
                                   ResultFn&& result, EmitFn&& emit) {
   const size_t m = ordered.size();
-  Status error = Status::kSuccess;
   switch (mode) {
     case PrefixFrameMode::kWholePartition:
       for (size_t k = 0; k < m; ++k) {
-        if (!advance(ordered[k], k + 1, &error)) {
-          return !error.ok() ? StatusOr<bool>(error) : StatusOr<bool>(false);
+        if (!advance(ordered[k])) {
+          return false;
         }
       }
       {
-        const Value total = result();
+        ASSIGN_OR_RETURN(Value, total, result());
         for (size_t k = 0; k < m; ++k) {
           emit(ordered[k], Value(total));
         }
@@ -2576,10 +2577,11 @@ StatusOr<bool> RunPrefixFrameLoop(span<const size_t> ordered,
       return true;
     case PrefixFrameMode::kRows:
       for (size_t k = 0; k < m; ++k) {
-        if (!advance(ordered[k], k + 1, &error)) {
-          return !error.ok() ? StatusOr<bool>(error) : StatusOr<bool>(false);
+        if (!advance(ordered[k])) {
+          return false;
         }
-        emit(ordered[k], result());
+        ASSIGN_OR_RETURN(Value, value, result());
+        emit(ordered[k], std::move(value));
       }
       return true;
     case PrefixFrameMode::kPeer: {
@@ -2587,12 +2589,12 @@ StatusOr<bool> RunPrefixFrameLoop(span<const size_t> ordered,
       for (size_t k = 0; k < m;) {
         const size_t end = peer_end[k];
         while (consumed <= end) {
-          if (!advance(ordered[consumed], consumed + 1, &error)) {
-            return !error.ok() ? StatusOr<bool>(error) : StatusOr<bool>(false);
+          if (!advance(ordered[consumed])) {
+            return false;
           }
           ++consumed;
         }
-        const Value val = result();
+        ASSIGN_OR_RETURN(Value, val, result());
         for (; k <= end; ++k) {
           emit(ordered[k], Value(val));
         }
@@ -2654,8 +2656,7 @@ bool SlideFrameRange(size_t lo, size_t hi, bool& valid, size_t& sl_lo,
 }
 
 template <typename ValueT, PrefixOp kOp, bool kUniform, typename EmitFn>
-StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
-                                        const vector<Row>& rows, size_t slot,
+StatusOr<bool> ComputeTypedScalarPrefix(const vector<Row>& rows, size_t slot,
                                         span<const size_t> ordered,
                                         const vector<size_t>& peer_end,
                                         PrefixFrameMode mode, EmitFn&& emit) {
@@ -2663,12 +2664,11 @@ StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
   constexpr VT kExp = kIsDbl ? VT::kDouble : VT::kInt64;
   constexpr bool kSumAvg = kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg;
   ExactF64Sum dsum;
-  int64_t isum = 0, count = 0;
-  I128 avg_i128 = 0;
+  int64_t count = 0;
+  I128 isum = 0;
   ValueT best{};
   bool has_best = false, best_nan = false;
-  const size_t m = ordered.size();
-  auto adv = [&](size_t row_idx, size_t next_k, Status* err) {
+  auto adv = [&](size_t row_idx) {
     const Value& v = rows[row_idx][slot];
     if (v.IsNull()) {
       return true;
@@ -2681,19 +2681,8 @@ StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
     if constexpr (kSumAvg) {
       if constexpr (kIsDbl) {
         dsum.Add(v.value.double_value);
-      } else if constexpr (kOp == PrefixOp::kAvg) {
-        avg_i128 += static_cast<I128>(v.value.int_value);
-      } else if (__builtin_add_overflow(isum, v.value.int_value, &isum)) {
-        if constexpr (!kUniform) {
-          for (size_t rk = next_k; rk < m; ++rk) {
-            const Value& rem = rows[ordered[rk]][slot];
-            if (!rem.IsNull() && (rem.type != kExp || rem.IsUnsigned())) {
-              return false;
-            }
-          }
-        }
-        *err = InfError("integer overflow in " + fn);
-        return false;
+      } else {
+        isum += v.value.int_value;
       }
       ++count;
     } else if constexpr (kIsDbl) {
@@ -2707,19 +2696,19 @@ StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
     }
     return true;
   };
-  auto res = [&]() -> Value {
+  auto res = [&]() -> StatusOr<Value> {
     if constexpr (!kSumAvg) {
       return has_best ? Value(best) : Value();
     } else if (count == 0) {
-      return {};
+      return Value();
     } else if constexpr (kIsDbl) {
       return Value(kOp == PrefixOp::kAvg
                        ? dsum.Round() / static_cast<double>(count)
                        : dsum.Round());
     } else {
-      return kOp == PrefixOp::kAvg
-                 ? Value(FinalizeWindowInt128Avg(avg_i128, count))
-                 : Value(isum);
+      if constexpr (kOp == PrefixOp::kAvg)
+        return Value(FinalizeWindowInt128Avg(isum, count));
+      return FinalizeInt64Sum(isum);
     }
   };
   return RunPrefixFrameLoop(ordered, peer_end, mode, adv, res, emit);
@@ -2740,7 +2729,7 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
     int64_t count = 0;
     return RunPrefixFrameLoop(
         ordered, peer_end, mode,
-        [&](size_t r, size_t /*nk*/, Status* /*err*/) {
+        [&](size_t r) {
           count += !rows[r][slot].IsNull();
           return true;
         },
@@ -2769,11 +2758,9 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
   auto dispatch = [&]<typename ValueT>(bool uni) -> StatusOr<bool> {
     auto call = [&]<PrefixOp kOp>() {
       return uni ? ComputeTypedScalarPrefix<ValueT, kOp, true>(
-                       window.function, rows, slot, ordered, peer_end, mode,
-                       emit)
+                       rows, slot, ordered, peer_end, mode, emit)
                  : ComputeTypedScalarPrefix<ValueT, kOp, false>(
-                       window.function, rows, slot, ordered, peer_end, mode,
-                       emit);
+                       rows, slot, ordered, peer_end, mode, emit);
     };
     switch (op) {
       case PrefixOp::kSum:
@@ -2802,7 +2789,7 @@ StatusOr<bool> TryComputeColumnPrefixImpl(
   bool has_best_dbl = false, best_dbl_nan = false;
   double best_dbl = 0.0;
   Value best;
-  auto advance = [&](size_t r, size_t /*nk*/, Status* /*err*/) {
+  auto advance = [&](size_t r) {
     const Value& v = rows[r][slot];
     if (v.IsNull()) {
       return true;
@@ -2900,7 +2887,6 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
   }
   vector<Value> vals;
   VT etype = VT::kNull;
-  int64_t max_abs = 0;
   ASSIGN_OR_RETURN(
       bool, ok_vals,
       (EvalSingleWindowArg(
@@ -2910,10 +2896,9 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
             }
             if (is_sum || is_avg) {
               if (v.type != VT::kInt64 || v.IsUnsigned() ||
-                  v.value.int_value == std::numeric_limits<int64_t>::min()) {
+                  (is_avg &&
+                   v.value.int_value == std::numeric_limits<int64_t>::min()))
                 return false;
-              }
-              max_abs = std::max(max_abs, std::abs(v.value.int_value));
             } else if (is_ext && (v.IsUnsigned() || (v.type != VT::kInt64 &&
                                                      v.type != VT::kDate))) {
               return false;
@@ -2925,12 +2910,7 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
             }
             return true;
           })));
-  if (!ok_vals ||
-      (is_sum && etype == VT::kInt64 &&
-       static_cast<I128>(max_abs) * static_cast<I128>(m) >
-           static_cast<I128>(std::numeric_limits<int64_t>::max()))) {
-    return false;
-  }
+  if (!ok_vals) return false;
 
   bool cur_ok = false, ext_ok = false, need_rescan = false;
   size_t clo = 1, chi = 0;
@@ -2983,15 +2963,18 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
         }
       }
     }
-    (*out)[ordered[k]] =
-        is_cnt ? Value(nn)
-               : (nn == 0 ? Value()
-                          : (is_sum ? Value(static_cast<int64_t>(sum))
-                                    : (is_avg ? Value(static_cast<double>(sum) /
-                                                      static_cast<double>(nn))
-                                              : (etype == VT::kDate
-                                                     ? Value::DateFromDays(ext)
-                                                     : Value(ext)))));
+    auto& value = (*out)[ordered[k]];
+    if (is_cnt)
+      value = Value(nn);
+    else if (nn == 0)
+      value = Value();
+    else if (is_sum) {
+      ASSIGN_OR_RETURN(Value, result, FinalizeInt64Sum(sum));
+      value = std::move(result);
+    } else if (is_avg)
+      value = Value(static_cast<double>(sum) / static_cast<double>(nn));
+    else
+      value = etype == VT::kDate ? Value::DateFromDays(ext) : Value(ext);
   }
   return true;
 }
@@ -3708,12 +3691,7 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
       return false;
     }
     const int64_t iv = v.value.int_value;
-    if (task.op == CoEvalOp::kSum) {
-      if (__builtin_add_overflow(st.int_acc, iv, &st.int_acc)) {
-        return false;
-      }
-      ++st.count;
-    } else if (task.op == CoEvalOp::kAvg) {
+    if (task.op == CoEvalOp::kSum || task.op == CoEvalOp::kAvg) {
       st.int128_acc += static_cast<I128>(iv);
       ++st.count;
     } else if (!st.has_best || (task.op == CoEvalOp::kMin ? iv < st.int_acc
@@ -3739,7 +3717,8 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
   return true;
 }
 
-inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
+inline StatusOr<Value> FinalizeCoEvalAgg(const CoEvalTask& task,
+                                         const CoEvalState& st) {
   if (task.op == CoEvalOp::kCountStar || task.op == CoEvalOp::kCountCol) {
     return Value(st.count);
   }
@@ -3749,12 +3728,12 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
                : (task.is_double ? Value(st.extreme) : Value(st.int_acc));
   }
   if (st.count == 0) {
-    return {};
+    return Value();
   }
   if (!task.is_double) {
-    return task.op == CoEvalOp::kAvg
-               ? Value(FinalizeWindowInt128Avg(st.int128_acc, st.count))
-               : Value(st.int_acc);
+    if (task.op == CoEvalOp::kAvg)
+      return Value(FinalizeWindowInt128Avg(st.int128_acc, st.count));
+    return FinalizeInt64Sum(st.int128_acc);
   }
   return Value(task.op == CoEvalOp::kAvg
                    ? st.dbl_acc.Round() / static_cast<double>(st.count)
@@ -3851,15 +3830,21 @@ Status RunCoEvalGroupTasks(const WLayout& layout, span<const CoEvalTask> tasks,
                   task_failed[t].value.store(true, kRelaxed);
                   break;
                 }
-                if (task.mode == PrefixFrameMode::kRows) {
-                  (*outputs)[task.output_idx][row_idx] =
-                      FinalizeCoEvalAgg(task, states[t]);
-                } else if (task.mode == PrefixFrameMode::kPeer && at_peer_end) {
-                  const Value val = FinalizeCoEvalAgg(task, states[t]);
-                  auto& out_col = (*outputs)[task.output_idx];
-                  for (size_t q = peer_start; q <= cur_peer_end; ++q) {
-                    out_col[ordered[q]] = val;
+                if (task.mode == PrefixFrameMode::kRows ||
+                    (task.mode == PrefixFrameMode::kPeer && at_peer_end)) {
+                  auto val = FinalizeCoEvalAgg(task, states[t]);
+                  if (!val.HasValue()) {
+                    // Replay the failed task in normal window evaluation order.
+                    lfailed[t] = 1;
+                    task_failed[t].value.store(true, kRelaxed);
+                    break;
                   }
+                  auto& out_col = (*outputs)[task.output_idx];
+                  if (task.mode == PrefixFrameMode::kRows)
+                    out_col[row_idx] = val.MoveValue();
+                  else
+                    for (size_t q = peer_start; q <= cur_peer_end; ++q)
+                      out_col[ordered[q]] = val.Value();
                 }
                 break;
             }
@@ -3872,13 +3857,17 @@ Status RunCoEvalGroupTasks(const WLayout& layout, span<const CoEvalTask> tasks,
                 lfailed[t] != 0 || task_failed[t].value.load(kRelaxed)) {
               continue;
             }
-            const Value val = FinalizeCoEvalAgg(task, states[t]);
+            auto val = FinalizeCoEvalAgg(task, states[t]);
+            if (!val.HasValue()) {
+              task_failed[t].value.store(true, kRelaxed);
+              continue;
+            }
             auto& out_col = (*outputs)[task.output_idx];
             for (size_t k = 0; k < m; ++k) {
               if ((k & 4095U) == 0 && TimedOut()) {
                 return false;
               }
-              out_col[ordered[k]] = val;
+              out_col[ordered[k]] = val.Value();
             }
           }
         }

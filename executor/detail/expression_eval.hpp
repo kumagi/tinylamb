@@ -15,6 +15,7 @@
 #include "common/constants.hpp"
 #include "common/exc_shim.hpp"
 #include "common/platform/extended_float.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -90,6 +91,13 @@ struct GroupKeyTransparentEqual {
 
 using GroupKeyMap = std::unordered_map<Row, size_t, GroupKeyTransparentHash,
                                        GroupKeyTransparentEqual>;
+
+// Narrow only once a complete group or window frame is observable.
+[[nodiscard]] inline StatusOr<Value> FinalizeInt64Sum(platform::Int128 total) {
+  if (total < INT64_MIN || total > INT64_MAX)
+    return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
+  return Value(static_cast<int64_t>(total));
+}
 
 inline StatusOr<double> CheckedDoubleSumAdd(double lhs, double rhs) {
   const double result = lhs + rhs;
@@ -207,14 +215,22 @@ struct AggregateAccumulator {
 
  public:
   int64_t count = 0;
-  int64_t int_total = 0;
   std::unique_ptr<ExactF64Sum> total;
   ExactF64Sum& Floating() {
     if (!total) total = std::make_unique<ExactF64Sum>();
     return *total;
   }
   double Rounded() const { return total ? total->Round() : 0.0; }
-  uint64_t uint_total = 0;
+  // One signed 128-bit total also represents the checked UINT64 domain.
+  // At most INT64_MAX non-null INT64 terms fit without intermediate overflow.
+  platform::Int128 int_total = 0;
+  [[nodiscard]] Status AddSignedSum(platform::Int128 delta, int64_t n = 1) {
+    if (n < 0 || count > INT64_MAX - n)
+      return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
+    int_total += delta;
+    count += n;
+    return Status::kSuccess;
+  }
 
  private:
   struct DistinctValueState;

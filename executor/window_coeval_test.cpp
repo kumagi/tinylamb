@@ -152,6 +152,38 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
   }
 }
 
+TEST_F(WindowCoEvalTest, Int64SumChecksEachVisibleFrame) {
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  auto whole = MakeWindow("SUM", "v", false, false);
+  auto peers = MakeWindow("SUM", "v", true, false);
+  auto sliding = MakeWindow("SUM", "v", true, true);
+  sliding->frame_start.type = WindowFrameBoundType::kCurrentRow;
+  sliding->frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                        ConstantValueExp(Value(2))};
+  const std::vector<const WindowFunctionCallExpression*> windows{
+      whole.get(), peers.get(), sliding.get()};
+  for (int sign : {1, -1}) {
+    const Value limit(sign > 0 ? INT64_MAX : INT64_MIN);
+    // The first row is in its own peer group. The last two cancel each other.
+    std::vector<Row> rows{Row({Value(1), Value(1), limit}),
+                          Row({Value(1), Value(2), Value(sign)}),
+                          Row({Value(1), Value(2), Value(-sign)})};
+
+    for (bool coeval : {false, true}) {
+      std::vector<std::vector<Value>> out;
+      ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+          *context_, windows, rows, schema, nullptr, {}, &out, coeval));
+
+      ASSERT_EQ(out.size(), 3U);
+      EXPECT_EQ(out[0], std::vector<Value>(3, limit));
+      EXPECT_EQ(out[1], out[0]);
+      EXPECT_EQ(out[2], (std::vector<Value>{limit, Value(0), Value(-sign)}));
+    }
+  }
+}
+
 TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
   const Schema schema(
       "ov", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
@@ -172,7 +204,8 @@ TEST_F(WindowCoEvalTest, OverflowFallsBackCleanlyWithExactError) {
   const Status s_coeval = relational_detail::ComputeWindowColumns(
       *context_, ptrs, rows, schema, nullptr, {}, &coeval_out, true);
   EXPECT_EQ(s_coeval, s_legacy);
-  EXPECT_NE(s_coeval, Status::kSuccess);
+  EXPECT_EQ(s_coeval.GetCode(), StatusCode::kIsInfinity);
+  EXPECT_EQ(s_coeval.GetMessage(), "integer overflow in SUM");
 }
 
 TEST_F(WindowCoEvalTest,

@@ -191,13 +191,8 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
     if (agg_type == AT::kSum) {
       if (col.Type() == VT::kInt64 && !col.IsUnsigned() &&
           !state->sum_is_uint64 && !state->total_is_double &&
-          col.IntegerData().size() > r) {
-        if (__builtin_add_overflow(state->int_total, col.IntegerData()[r],
-                                   &state->int_total)) {
-          return StatusError(SC::kIsInfinity, "integer overflow in SUM");
-        }
-        state->count += 1;
-        return Status::kSuccess;
+          !state->total_is_numeric && col.IntegerData().size() > r) {
+        return state->AddSignedSum(col.IntegerData()[r]);
       }
       if (col.Type() == VT::kDouble && col.DoubleData().size() > r) {
         const double v = col.DoubleData()[r];
@@ -839,16 +834,16 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
   switch (agg_type) {
     case AT::kSum: {
       if (col.Type() == VT::kInt64 && !col.IsUnsigned() &&
-          !state->sum_is_uint64 && !state->total_is_double) {
+          !state->sum_is_uint64 && !state->total_is_double &&
+          !state->total_is_numeric) {
         if (col.IntegerData().size() < col_n) {
           return false;
         }
         const int64_t* data = col.IntegerData().data();
-        int64_t acc = state->int_total;
+        platform::Int128 subtotal = 0;
         int64_t valid = 0;
-        bool overflow = false;
         auto add_i64 = [&](size_t idx) {
-          overflow |= __builtin_add_overflow(acc, data[idx], &acc);
+          subtotal += data[idx];
           ++valid;
         };
         ForEachActiveCell(
@@ -859,11 +854,7 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
               }
             },
             add_i64);
-        if (overflow) {
-          return StatusError(SC::kIsInfinity, "integer overflow in SUM");
-        }
-        state->int_total = acc;
-        state->count += valid;
+        RETURN_IF_FAIL(state->AddSignedSum(subtotal, valid));
         return true;
       }
       if (col.Type() == VT::kDouble) {
@@ -2482,15 +2473,7 @@ struct OocGroupAggSink::CompactState {
   // Pointers in slots borrow stable addresses until the partition resets.
   std::deque<ExactF64Sum> sums;
 
-  struct CompactAggSlot {
-    int64_t count{0};
-    union {
-      int64_t i64{0};
-      double f64;
-      ExactF64Sum* exact;
-    };
-  };
-  static_assert(sizeof(CompactAggSlot) == 16);
+  using CompactAggSlot = JitGroupAggSlot;
 
   size_t Offset(size_t group, size_t output) const noexcept {
     return group * layout.updates.size() + layout.states[output];
@@ -2935,7 +2918,7 @@ struct OocGroupAggSink::CompactState {
           return Value();
         }
         if (kind == kKindInt64) {
-          return Value(slot.i64);
+          return relational_detail::FinalizeInt64Sum(slot.IntTotal());
         }
         if (kind == kKindDouble) {
           return Value(slot.f64);
@@ -2954,10 +2937,10 @@ struct OocGroupAggSink::CompactState {
           return Value();
         }
         if (kind == kKindDate) {
-          return Value::DateFromDays(slot.i64);
+          return Value::DateFromDays(slot.value);
         }
         if (kind == kKindInt64) {
-          return Value(slot.i64);
+          return Value(slot.value);
         }
         return Value(slot.f64);
       default:
@@ -3031,7 +3014,7 @@ struct OocGroupAggSink::CompactState {
       if (dk != kKindExact) {
         auto& sum = sums.emplace_back();
         if (dk == kKindInt64) {
-          sum.Add(static_cast<double>(dst->i64));
+          sum.Add(static_cast<double>(dst->IntTotal()));
         } else if (dk == kKindDouble) {
           sum.Add(dst->f64);
         }
@@ -3043,7 +3026,7 @@ struct OocGroupAggSink::CompactState {
       } else if (sk == kKindDouble) {
         dst->exact->Add(src.f64);
       } else {
-        dst->exact->Add(static_cast<double>(src.i64));
+        dst->exact->Add(static_cast<double>(src.IntTotal()));
       }
       dst->count += src.count;
       return Status::kSuccess;
@@ -3057,10 +3040,12 @@ struct OocGroupAggSink::CompactState {
       case AT::kSum:
       case AT::kAvg:
         if (dk == kKindDouble || sk == kKindDouble || t == AT::kAvg) {
-          const double dval =
-              (dk == kKindDouble) ? dst->f64 : static_cast<double>(dst->i64);
-          const double sval =
-              (sk == kKindDouble) ? src.f64 : static_cast<double>(src.i64);
+          const double dval = (dk == kKindDouble)
+                                  ? dst->f64
+                                  : static_cast<double>(dst->IntTotal());
+          const double sval = (sk == kKindDouble)
+                                  ? src.f64
+                                  : static_cast<double>(src.IntTotal());
           if (ExactF64Sum::TryInlineAdd(dval, sval, &dst->f64)) {
             *dst_meta = kKindDouble;
           } else {
@@ -3073,10 +3058,7 @@ struct OocGroupAggSink::CompactState {
           dst->count += src.count;
           return Status::kSuccess;
         }
-        int64_t merged;
-        if (__builtin_add_overflow(dst->i64, src.i64, &merged))
-          return StatusError(SC::kIsInfinity, "integer overflow in SUM");
-        dst->i64 = merged;
+        dst->SetIntTotal(dst->IntTotal() + src.IntTotal());
         dst->count += src.count;
         return Status::kSuccess;
       case AT::kMin:
@@ -3088,16 +3070,16 @@ struct OocGroupAggSink::CompactState {
           return Status::kSuccess;
         }
         if ((dk == kKindInt64 || dk == kKindDate) && dk == sk) {
-          if (is_min ? (src.i64 < dst->i64) : (src.i64 > dst->i64)) {
-            dst->i64 = src.i64;
+          if (is_min ? (src.value < dst->value) : (src.value > dst->value)) {
+            dst->value = src.value;
           }
           dst->count += src.count;
           return Status::kSuccess;
         }
         const double dval =
-            (dk == kKindDouble) ? dst->f64 : static_cast<double>(dst->i64);
+            (dk == kKindDouble) ? dst->f64 : static_cast<double>(dst->value);
         const double sval =
-            (sk == kKindDouble) ? src.f64 : static_cast<double>(src.i64);
+            (sk == kKindDouble) ? src.f64 : static_cast<double>(src.value);
         dst->f64 = is_min ? std::min(dval, sval) : std::max(dval, sval);
         dst->count += src.count;
         *dst_meta = kKindDouble;
@@ -3204,7 +3186,7 @@ struct OocGroupAggSink::CompactState {
       case AT::kAvg: {
         AggAcc acc(agg);
         acc.count = slot.count;
-        if (kind == kKindInt64) acc.int_total = slot.i64;
+        if (kind == kKindInt64) acc.int_total = slot.IntTotal();
         if (kind == kKindDouble) {
           acc.Floating().Add(slot.f64);
           acc.total_is_double = agg->GetType() == AT::kSum;
@@ -3332,7 +3314,7 @@ struct OocGroupAggSink::CompactState {
       return std::numeric_limits<double>::quiet_NaN();
     }
     if (kind == kKindExact) return s.exact->Round();
-    return (kind == kKindDouble) ? s.f64 : static_cast<double>(s.i64);
+    return (kind == kKindDouble) ? s.f64 : static_cast<double>(s.value);
   }
 
   Status EmitChunkForGids(PipelineContext* ctx,
@@ -3488,10 +3470,16 @@ struct OocGroupAggSink::CompactState {
               null_buf[i] = 0U;
               if (kind == kKindInt64) {
                 seen_int = true;
-                int_buf[i] = s.i64;
+                if (is_sum) {
+                  ASSIGN_OR_RETURN(
+                      Value, signed_sum,
+                      relational_detail::FinalizeInt64Sum(s.IntTotal()));
+                  int_buf[i] = signed_sum.value.int_value;
+                } else
+                  int_buf[i] = s.value;
               } else if (!is_sum && kind == kKindDate) {
                 seen_date = true;
-                int_buf[i] = s.i64;
+                int_buf[i] = s.value;
               } else {
                 const auto value = SlotAsDouble(s, kind);
                 if (is_sum && kind == kKindExact && !s.exact->InfiniteInput() &&
@@ -3704,7 +3692,8 @@ struct OocGroupAggSink::CompactState {
             break;
           }
           if ((ka == kKindInt64 || ka == kKindDate) && ka == kb) {
-            if (const int c = cmp_i64(sa.i64, sb.i64, tk.ascending); c != 0) {
+            if (const int c = cmp_i64(sa.value, sb.value, tk.ascending);
+                c != 0) {
               return c;
             }
             break;
@@ -3738,11 +3727,12 @@ struct OocGroupAggSink::CompactState {
                               out_chunks, out_group_count);
       }
     }
-    // Check SUM(DOUBLE) overflow across all groups BEFORE pruning any group so
+    // Check SUM overflow across all groups BEFORE pruning any group so
     // discarded groups never mask overflow errors.
     for (size_t a = 0; a < na; ++a) {
       if (aggs[a] != nullptr && aggs[a]->GetType() == AT::kSum &&
-          (agg_expected_types[a] == VT::kDouble ||
+          (agg_expected_types[a] == VT::kInt64 ||
+           agg_expected_types[a] == VT::kDouble ||
            agg_expected_types[a] == VT::kNull)) {
         for (size_t g = 0; g < num_groups; ++g) {
           if ((g & 4095U) == 0) {
@@ -3750,6 +3740,11 @@ struct OocGroupAggSink::CompactState {
           }
           const size_t idx = Offset(g, a);
           const uint8_t meta = slot_meta[idx];
+          if ((meta & kKindMask) == kKindInt64 && slots[idx].count > 0) {
+            auto total =
+                relational_detail::FinalizeInt64Sum(slots[idx].IntTotal());
+            if (!total.HasValue()) return total.GetStatus();
+          }
           if ((meta & kKindMask) == kKindExact && slots[idx].count > 0 &&
               !slots[idx].exact->InfiniteInput() &&
               std::isinf(slots[idx].exact->Round())) {
@@ -4434,7 +4429,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
           break;
         case AT::kSum:
           if (kind == CompactState::kKindInt64) {
-            dst->int_total = slot.i64;
+            dst->int_total = slot.IntTotal();
           } else if (kind == CompactState::kKindDouble) {
             dst->Floating().Add(slot.f64);
             dst->total_is_double = true;
@@ -4457,9 +4452,9 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
         case AT::kMax:
           dst->saw_nan_ = (kind == CompactState::kKindNan);
           if (kind == CompactState::kKindDate) {
-            dst->extreme = Value::DateFromDays(slot.i64);
+            dst->extreme = Value::DateFromDays(slot.value);
           } else if (kind == CompactState::kKindInt64) {
-            dst->extreme = Value(slot.i64);
+            dst->extreme = Value(slot.value);
           } else if (kind == CompactState::kKindDouble) {
             dst->extreme = Value(slot.f64);
           }
@@ -4930,17 +4925,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                !(av.has_nulls && av.col->IsNull(r));
       };
       // Preflight every fallible transition before touching any mutable slot.
-      AggregateRunGuard guard(weight);
       for (size_t a = 0; a < width; ++a) {
         const auto& av = compact_agg_views_[updates[a]];
         const size_t r = av.RowAt(rows, idx);
         if (!active(a, av, r)) continue;
         const auto& slot = slots[base + a];
-        guard.Count(slot.count);
-        if (av.agg_type == AT::kSum && av.i64)
-          guard.Sum(slot.count ? slot.i64 : 0, av.i64[r]);
+        RETURN_IF_FAIL(CheckAggregateCount(slot.count, weight));
       }
-      RETURN_IF_FAIL(guard.Finish());
       for (size_t a = 0; a < width; ++a) {
         const auto& av = compact_agg_views_[updates[a]];
         const size_t r = av.RowAt(rows, idx);
@@ -4954,11 +4945,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             break;
           case AT::kSum:
             if (av.i64 != nullptr) {
-              const __int128_t sum =
-                  static_cast<__int128_t>(av.i64[r]) * weight +
-                  (slot.count ? slot.i64 : 0);
+              slot.SetIntTotal(static_cast<platform::Int128>(av.i64[r]) *
+                                   weight +
+                               (slot.count ? slot.IntTotal() : 0));
               meta = CompactState::kKindInt64;
-              slot.i64 = static_cast<int64_t>(sum);
               slot.count += weight;
               break;
             }
@@ -4980,11 +4970,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               if ((meta & CompactState::kKindMask) ==
                   CompactState::kKindEmpty) {
                 meta = kind;
-                slot.i64 = val;
+                slot.value = val;
                 slot.count = weight;
               } else {
-                if (is_min ? (val < slot.i64) : (val > slot.i64)) {
-                  slot.i64 = val;
+                if (is_min ? (val < slot.value) : (val > slot.value)) {
+                  slot.value = val;
                 }
                 slot.count += weight;
               }
@@ -5153,8 +5143,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       return true;
     };
-    static_assert(sizeof(CompactState::CompactAggSlot) ==
-                  sizeof(JitGroupAggSlot));
     while (range_begin < range_end) {
       PipelineStateBatch batch;
       batch.groups = gids;
@@ -5172,8 +5160,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (kernel) {
           const size_t done = kernel->Execute(
               gids + range_begin, batch.end - range_begin, col_vals.data(),
-              col_nulls.data(), reinterpret_cast<JitGroupAggSlot*>(slots),
-              metas, rows.indices, range_begin, weights,
+              col_nulls.data(), slots, metas, rows.indices, range_begin,
+              weights,
               multiplicities.empty()
                   ? JitGroupAggKernel::Encoding::kExpanded
                   : JitGroupAggKernel::Encoding::kRepresentatives);
