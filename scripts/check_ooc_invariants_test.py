@@ -5,12 +5,33 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check_ooc_invariants  # noqa: E402
 
 
 class CheckOocInvariantsTest(unittest.TestCase):
+
+  def test_only_registered_nested_worktrees_are_separate_lint_roots(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      nested = root / ".local" / "other checkout"
+      nested.mkdir(parents=True)
+      (root / ".git").mkdir()
+      for directory in (root, nested, nested.parent):
+        (directory / "source.cpp").write_text("void f() {}", encoding="utf-8")
+      for directory in (nested, nested.parent):
+        (directory / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+      records = f"worktree {root}\0\0worktree {nested}\0\0".encode()
+
+      with mock.patch.object(check_ooc_invariants.subprocess, "check_output",
+                             return_value=records):
+        files = set(check_ooc_invariants.production_files(root))
+        own_files = list(check_ooc_invariants.production_files(nested))
+
+      self.assertEqual(files, {root / "source.cpp", nested.parent / "source.cpp"})
+      self.assertEqual(own_files, [nested / "source.cpp"])
 
   def test_repo_passes(self):
     errors = check_ooc_invariants.check_repo(

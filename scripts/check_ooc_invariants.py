@@ -41,6 +41,7 @@ DEFAULT_ALLOWLIST with exact per-file upper bounds and shrink over P1-P6.
 import argparse
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -207,9 +208,27 @@ def strip_comments_and_strings(text: str) -> str:
   return "".join(out)
 
 
+def _linked_worktrees(root: Path) -> set[Path]:
+  """Only Git-registered checkouts are separate lint roots."""
+  if not (root / ".git").exists():
+    return set()
+  try:
+    records = subprocess.check_output(
+        ["git", "worktree", "list", "--porcelain", "-z"], cwd=root,
+        stderr=subprocess.DEVNULL)
+  except (OSError, subprocess.CalledProcessError):
+    return set()  # Scan everything if the boundary cannot be verified.
+  return {Path(os.fsdecode(field.removeprefix(b"worktree "))).resolve()
+          for field in records.split(b"\0") if field.startswith(b"worktree ")}
+
+
 def production_files(root: Path):
+  worktrees = _linked_worktrees(root)
   for directory, dirs, files in os.walk(root):
     rel_dir = Path(directory).relative_to(root)
+    if rel_dir.parts and ".git" in files and Path(directory).resolve() in worktrees:
+      dirs.clear()
+      continue
     dirs[:] = [name for name in dirs if not BUILD_DIR_RE.match(name)
                and (rel_dir / name).as_posix() + "/" not in IGNORED_PREFIXES]
     for name in files:
