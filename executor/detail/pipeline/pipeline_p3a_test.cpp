@@ -45,6 +45,7 @@
 #include "plan/selection_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 
@@ -693,6 +694,64 @@ TEST(PipelineP3aTest, JoinIndexBudgetCoversFixedStorageAfterResize) {
     const auto e = index.Find(Index::HashInt64(key), key, {});
     ASSERT_NE(e, Index::kNil);
     EXPECT_EQ(index.RowIndex(e), static_cast<size_t>(key));
+  }
+}
+
+TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  DataChunk input(schema);
+  for (int64_t i = 0; i < 128; ++i) input.Append(Row({Value(i), Value(i + 1)}));
+
+  for (bool tuple : {false, true}) {
+    SCOPED_TRACE(tuple);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(192U << 10, 192U << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = schema;
+    spec.kind = JoinKind::kInner;
+    spec.left_cols = {0};
+    if (tuple) spec.left_cols.push_back(1);
+    spec.right_cols = spec.left_cols;
+    auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink sink(join);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSERT_EQ(join->build_tuples.has_value(), tuple);
+    ASSERT_EQ(join->build_chunk.has_value(), !tuple);
+    // Leave room for a spill batch but not for the fixed hash index.
+    join->resident_grant_cache->FlushUnusedCache();
+    const auto held = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() - 4096;
+    ASSERT_TRUE(ctx.grant.TryConsume(held));
+
+    {
+      Transaction::ScopedThreadStatementDeadline expired(1);
+      EXPECT_EQ(sink.Finalize(&ctx).GetStatus().GetCode(),
+                StatusCode::kQueryCanceled);
+    }
+
+    ASSERT_FALSE(join->finalized);
+    ASSERT_FALSE(join->spilled);
+    EXPECT_TRUE(join->build_rows.empty());
+    EXPECT_TRUE(join->build_positions.empty());
+    EXPECT_EQ(join->build_tuples.has_value(), tuple);
+    EXPECT_EQ(join->build_chunk.has_value(), !tuple);
+    EXPECT_EQ(join->BuildRowCount(), input.Size());
+
+    ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+
+    ASSERT_TRUE(join->spilled);
+    EXPECT_FALSE(join->build_chunk);
+    EXPECT_FALSE(join->build_tuples);
+    EXPECT_EQ(join->BuildRowCount(), 0U);
+    size_t spilled = 0;
+    for (const auto& bucket : join->build_buckets) spilled += bucket.row_count;
+    EXPECT_EQ(spilled, input.Size());
+    EXPECT_EQ(ctx.grant.UsedBytes(), held);
+    ctx.grant.ReleaseConsumed(held);
   }
 }
 

@@ -3346,6 +3346,42 @@ Status OocHashBuildSink::SpillHybridPartitionZero(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
+// Both worker spill and late grant denial stream the resident input into
+// temporary writers. The caller commits ownership only after every write.
+template <typename Build, typename Emit>
+static Status SpillBuildColumns(PipelineContext* ctx, const Build& build,
+                                size_t wbuf, Emit emit) {
+  if (build.build_chunk) {
+    const auto& chunk = *build.build_chunk;
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      RETURN_IF_FAIL(emit(chunk.RowAt(i), chunk.PositionAt(i)));
+    }
+  }
+  if (build.build_tuples) {
+    const auto& tuples = *build.build_tuples;
+    BatchCache decode(&ctx->grant, wbuf);
+    DataChunk batch;
+    for (size_t b = 0; b < tuples.BlockCount(); ++b) {
+      const size_t bytes = tuples.Layout().RowWidth() * tuples.RowsInBlock(b);
+      if (decode.Reserve(bytes)) {
+        tuples.ScatterBlockToChunk(b, &batch);
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          RETURN_IF_FAIL(emit(batch.RowAt(i), RowPosition()));
+        }
+        batch = DataChunk();
+        decode.Release(bytes);
+      } else {
+        for (size_t i = 0; i < tuples.RowsInBlock(b); ++i) {
+          const uint8_t* ptr = tuples.RowPtr(b, i);
+          tuples.GatherRowsToChunk({&ptr, 1}, &batch);
+          RETURN_IF_FAIL(emit(batch.RowAt(0), RowPosition()));
+        }
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
 Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
                                            bool allow_hybrid_p0) {
   auto& jc = *join_ctx_;
@@ -3361,10 +3397,13 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
   gb.Init(&ctx->spill_store, fanout, wbuf, budget);
   gb.scratch = std::move(codec_scratch_);
   auto staging = std::make_unique<BatchCache>(&ctx->grant, wbuf);
-  bool keep_p0 =
-      allow_hybrid_p0 && !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-      !jc.semi_intake_completed && jc.spec.kind != JoinKind::kNullAwareAnti &&
-      budget >= (size_t{256} << 10) && !ctx->grant.SpillRequested();
+  const bool columnar =
+      jc.build_rows.empty() && (jc.build_chunk || jc.build_tuples);
+  bool keep_p0 = !columnar && allow_hybrid_p0 &&
+                 !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+                 !jc.semi_intake_completed &&
+                 jc.spec.kind != JoinKind::kNullAwareAnti &&
+                 budget >= (size_t{256} << 10) && !ctx->grant.SpillRequested();
   const size_t p0_budget = keep_p0 ? (budget / 2) : 0;
   std::vector<size_t> p0_idx;
   size_t p0_mem = 0, spilled_bytes = 0;
@@ -3404,6 +3443,21 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
     RETURN_IF_FAIL(
         gb.Append(staging.get(), bucket, Row(row), jc.build_positions[i], rb));
     spilled_bytes += rb;
+  }
+  if (columnar) {
+    size_t seen = 0;
+    RETURN_IF_FAIL(SpillBuildColumns(
+        ctx, jc, wbuf, [&](Row row, RowPosition pos) -> Status {
+          RETURN_IF_FAIL(PollCancel(ctx, seen++));
+          const auto bucket = RootBucket(jc, row, false, &key_scratch_);
+          const size_t bytes = RowMemBytes(row);
+          RETURN_IF_FAIL(
+              gb.Append(staging.get(), bucket, std::move(row), pos, bytes));
+          spilled_bytes += bytes;
+          return Status::kSuccess;
+        }));
+    jc.build_chunk.reset();
+    jc.build_tuples.reset();
   }
   MoveBucketSetTo(gb, bucket_writers_, bucket_chunks_, bucket_batch_bytes_,
                   bucket_row_counts_, bucket_est_bytes_,
@@ -3465,34 +3519,7 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
   for (size_t i = 0; i < w->build_rows.size(); ++i) {
     RETURN_IF_FAIL(emit(w->build_rows[i], w->build_positions[i]));
   }
-  if (w->build_chunk) {
-    const auto& chunk = *w->build_chunk;
-    for (size_t i = 0; i < chunk.Size(); ++i) {
-      RETURN_IF_FAIL(emit(chunk.RowAt(i), chunk.PositionAt(i)));
-    }
-  }
-  if (w->build_tuples) {
-    const auto& tuples = *w->build_tuples;
-    BatchCache decode(&ctx->grant, wbuf);
-    DataChunk batch;
-    for (size_t b = 0; b < tuples.BlockCount(); ++b) {
-      const size_t bytes = tuples.Layout().RowWidth() * tuples.RowsInBlock(b);
-      if (decode.Reserve(bytes)) {
-        tuples.ScatterBlockToChunk(b, &batch);
-        for (size_t i = 0; i < batch.Size(); ++i) {
-          RETURN_IF_FAIL(emit(batch.RowAt(i), RowPosition()));
-        }
-        batch = DataChunk();
-        decode.Release(bytes);
-      } else {
-        for (size_t i = 0; i < tuples.RowsInBlock(b); ++i) {
-          const uint8_t* ptr = tuples.RowPtr(b, i);
-          tuples.GatherRowsToChunk({&ptr, 1}, &batch);
-          RETURN_IF_FAIL(emit(batch.RowAt(0), RowPosition()));
-        }
-      }
-    }
-  }
+  RETURN_IF_FAIL(SpillBuildColumns(ctx, *w, wbuf, emit));
   MoveBucketSetTo(gb, w->bucket_writers, w->bucket_chunks,
                   w->bucket_batch_bytes, w->bucket_row_counts,
                   w->bucket_est_bytes, w->bucket_total_batch_bytes);
@@ -4291,7 +4318,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                           !jc.build_chunk->Empty()
                                       ? KeyMode::kInt64
                                       : KeyMode::kBytes))) {
-    EnsureBuildRowsMaterialized(jc);
     RETURN_IF_FAIL(TransitionToSpill(ctx));
   }
   if (partition_.Partitioned()) {
