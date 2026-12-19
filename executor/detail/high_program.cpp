@@ -748,6 +748,39 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
     } else if (n.op == HighOp::kDelta && scope)
       return invalid("unbound feedback");
   }
+  // Reconstruct the union from consumers without mutating the program.
+  // A forged last use can move a column out from under another DAG edge.
+  // Validate indices and region ownership above before reading these masks.
+  std::vector<size_t> offsets(code.size() + 1);
+  for (size_t i = 0; i < code.size(); ++i)
+    offsets[i + 1] = offsets[i] + code[i].live.size();
+  Mask seen(offsets.back(), 0);
+  auto publish = [&](size_t producer) {
+    std::fill_n(seen.begin() + offsets[producer], code[producer].live.size(),
+                uint8_t{1});
+  };
+  publish(output.producer);
+  for (const auto& n : code)
+    for (const auto& region : n.regions)
+      if (region.error.ok()) publish(region.root);
+  for (size_t i = code.size(); i-- > 0;) {
+    const auto& n = code[i];
+    if (!std::equal(n.live.begin(), n.live.end(), seen.begin() + offsets[i]))
+      return InvalidInstruction(i, n.op,
+                                "live columns disagree with consumers");
+    if (i == output.producer &&
+        (output.required != n.live || output.last_use != n.live))
+      return InvalidInstruction(i, n.op, "invalid output column use");
+    for (const auto& edge : n.inputs) {
+      for (size_t col = 0; col < edge.required.size(); ++col) {
+        auto& used = seen[offsets[edge.producer] + col];
+        if (edge.required[col] > 1 ||
+            edge.last_use[col] != (edge.required[col] && !used))
+          return InvalidInstruction(i, n.op, "invalid last column use");
+        used |= edge.required[col];
+      }
+    }
+  }
   return Status::kSuccess;
 }
 

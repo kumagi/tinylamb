@@ -2371,6 +2371,31 @@ TEST(HighProgramTest, SharedProducerUnionsDemandsWithoutWideningEitherEdge) {
             HighProgram::Mask({0, 0, 1}));
 }
 
+TEST(HighProgramTest, RejectsPrematureTransferOnSharedInput) {
+  auto source = Input("a");
+  auto join = std::make_shared<ProductPlan>(source, source, JoinKind::kInner);
+  auto high = ImportHigh(join);
+  ASSERT_SUCCESS(high.GetStatus());
+  auto view = high.Instructions();
+  HighProgram::Tail code(view.begin(), view.end());
+  auto& edges = code.back().inputs;
+  ASSERT_EQ(edges.size(), 2U);
+  ASSERT_EQ(edges[0].producer, edges[1].producer);
+  ASSERT_SUCCESS(VerifyLamb(code, high.Output()));
+
+  edges[1].last_use[0] = 1;
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+  edges[1].last_use[0] = 0;
+  edges[0].last_use[0] = 0;
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+  edges[0].last_use[0] = 1;
+  auto out = high.Output();
+  out.required[0] = 0;
+  EXPECT_FALSE(VerifyLamb(code, out).ok());
+  code[edges[0].producer].live[0] = 0;
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+}
+
 TEST(HighProgramTest, NestedLoopRetainsPredicateKeysAcrossNarrowedInputs) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("high_pairs_" + RandomString()));
