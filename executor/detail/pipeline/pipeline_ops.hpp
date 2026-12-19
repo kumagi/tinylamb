@@ -625,6 +625,8 @@ class ProjectOp final : public PipelineOperator {
  private:
   friend class FilterOp;
   struct SharedCompiledProject {
+    std::unique_ptr<BytecodeProgram> call_guard;
+    mutable std::atomic<size_t> masked_batches{};
     bool is_direct{false};
     bool has_query{false};
     std::vector<size_t> direct_cols;

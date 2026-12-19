@@ -1406,6 +1406,17 @@ void HighProgram::BindRegions(TransactionContext& ctx,
                   rg::any_of(nodes_, [](const LambOp& n) {
                     return !n.regions.empty();
                   }))) {
+    // Form masked calls only after their capture sets are bound.
+    for (auto& node : nodes_) {
+      if (node.regions.empty() || node.inputs.size() != 1 || node.Stage())
+        continue;
+      const auto& edge = node.inputs.front();
+      if (auto op = node.MatchMaskedCall(nodes_[edge.producer].schema)) {
+        auto stage = std::make_shared<LambProjectionStage>();
+        stage->masked_call = op;
+        node.attrs = LambStage{edge.Rows(), std::move(stage)};
+      }
+    }
     AnalyzeLiveness();
     status_ = VerifyLamb(nodes_, output_);
   }

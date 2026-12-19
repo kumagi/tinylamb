@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -20,6 +21,7 @@
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/evaluation_context.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -4262,6 +4264,17 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
       std::ranges::any_of(expressions_, [](const NamedExpression& named) {
         return ExprContainsQuery(named.expression);
       });
+  if (stage && stage->masked_call && compiled->has_query &&
+      expressions_.size() == 1 && BytecodeEnabled()) {
+    const auto& expr = expressions_.front().expression;
+    if (LambProjectionStage::MatchCall(expr, input_schema_) ==
+        stage->masked_call) {
+      if (auto guard = BytecodeCompiler::Compile(
+              expr->AsBinaryExpression().Left(), input_schema_))
+        compiled->call_guard =
+            std::make_unique<BytecodeProgram>(std::move(*guard));
+    }
+  }
   bool direct_ok = !expressions_.empty();
   for (const NamedExpression& named : expressions_) {
     if (!named.expression ||
@@ -4396,6 +4409,44 @@ Status ProjectOp::Process(PipelineContext* ctx, const DataChunk& input,
   if (compiled_->all_bytecode_direct && input.HasLayout(input_schema_)) {
     return EvaluateColumns(ctx, input, output, nullptr);
   }
+  if (compiled_->call_guard && input.Size() <= kDefaultVectorSize &&
+      input.HasNamedLayout(input_schema_) && ActiveThreadEvaluationContext()) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const auto& binary = expressions_.front().expression->AsBinaryExpression();
+    auto left = compiled_->call_guard->TryEvaluateBatch(input);
+    // Guard failures must go through the original row order. No call has run
+    // yet.
+    std::bitset<kDefaultVectorSize> active_mask;
+    bool valid = left.HasValue() && left.Value().Size() == input.Size();
+    for (size_t i = 0; valid && i < input.Size(); ++i) {
+      auto active = NeedsBooleanRight(binary.Op(), left.Value().ValueAt(i));
+      valid = active.HasValue();
+      if (valid) active_mask.set(i, active.Value());
+    }
+    if (valid) {
+      // Logical lanes, including repeated physical rows. Complete each SQL
+      // operation before the next invocation so its error wins in row order.
+      std::vector<ColumnVector> cols;
+      auto& result = cols.emplace_back(ValueType::kInt64, input.Size());
+      for (size_t i = 0; i < input.Size(); ++i) {
+        if (!active_mask[i]) {
+          result.Append(Value(binary.Op() == BinaryOperation::kOr));
+          continue;
+        }
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        ASSIGN_OR_RETURN(
+            Value, right,
+            binary.Right()->TryEvaluate(input.RowAt(i), input_schema_));
+        ASSIGN_OR_RETURN(
+            Value, value,
+            TryEvaluateBinary(binary.Op(), left.Value().ValueAt(i), right));
+        result.Append(value);
+      }
+      output->AdoptColumns(std::move(cols), input.Size(), &input, true);
+      compiled_->masked_batches.fetch_add(1, std::memory_order_relaxed);
+      return Status::kSuccess;
+    }
+  }
   output->Reserve(input.Size());
   Projection* proj = EnsureProjection();
   proj->ProjectChunk(input, output);
@@ -4514,6 +4565,10 @@ Status ProjectOp::ProcessInPlaceSelection(PipelineContext* ctx,
 }
 
 void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
+  if (compiled_ && compiled_->call_guard)
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "lamb_masked_call_batches="
+        << compiled_->masked_batches.load(std::memory_order_relaxed) << "\n";
   if (compiled_ != nullptr && compiled_->explain_projection != nullptr) {
     compiled_->explain_projection->DumpHeader(out, indent,
                                               /*leading_indent=*/true);

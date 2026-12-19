@@ -22,6 +22,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "type/row_block_codec.hpp"
@@ -100,6 +101,37 @@ LambEvaluation LambEvaluation::Scalar(const Expression& expr,
   return {.may_raise = raises,
           .volatile_call = unstable,
           .unknown = !raises && !unstable};
+}
+
+std::optional<BinaryOperation> LambProjectionStage::MatchCall(
+    const Expression& expr, const Schema& input) {
+  if (!expr || expr->Type() != TypeTag::kBinaryExp) return {};
+  const auto& binary = expr->AsBinaryExpression();
+  if ((binary.Op() != BinaryOperation::kAnd &&
+       binary.Op() != BinaryOperation::kOr) ||
+      !binary.Right() || binary.Right()->Type() != TypeTag::kQueryExp ||
+      !LambEvaluation::Scalar(binary.Left(), input)
+           .CanDiscard(LambEvaluation::Scope::kRow))
+    return {};
+  return binary.Op();
+}
+
+std::optional<BinaryOperation> LambOp::MatchMaskedCall(
+    const Schema& input) const {
+  if (op != HighOp::kMap || !projection.empty() || columns.size() != 1 ||
+      regions.size() != 1)
+    return {};
+  const auto& region = regions.front();
+  const auto& expr = columns.front().expression;
+  if (region.kind != HighRegion::Kind::kSubquery || !region.error.ok() ||
+      region.captures.empty() || !region.statement)
+    return {};
+  auto matched = LambProjectionStage::MatchCall(expr, input);
+  if (!matched ||
+      expr->AsBinaryExpression().Right()->AsQueryExpression().Query() !=
+          region.statement)
+    return {};
+  return matched;
 }
 
 LambEvaluation LambOp::Evaluation(const Schema& input) const {
@@ -851,8 +883,11 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       } else {
         auto map = n.ProjectionStage();
         if (n.op != HighOp::kMap || !n.projection.empty() || !map ||
-            map->items.empty())
+            (map->items.empty() && !map->masked_call))
           return invalid("invalid projection stage");
+        if (map->masked_call && (!map->items.empty() || map->filter_origin ||
+                                 map->masked_call != n.MatchMaskedCall(input)))
+          return invalid("invalid masked call");
         if (map->filter_origin) {
           const auto& src = code[n.inputs.front().producer];
           if (!src.FilterStage() || src.origin != *map->filter_origin ||
@@ -2084,6 +2119,8 @@ std::string HighProgram::Explain() const {
       out << " ready=%" << ready->producer << "." << ready->result << " done=%"
           << done->producer << "." << done->result;
     }
+    if (auto map = n.ProjectionStage(); map && map->masked_call)
+      out << " masked_call=%" << i << ".1";
     if (auto map = n.ProjectionStage(); map && map->filter_origin)
       out << " select_project=%" << n.inputs.front().producer << ".1";
     if (auto map = n.ProjectionStage())
@@ -2093,7 +2130,9 @@ std::string HighProgram::Explain() const {
     if (auto filter = n.FilterStage())
       out << " select_i64=%" << i << ".1 column=" << filter->column;
     if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;
-    if (n.FilterStage() || n.ProjectionStage()) out << " guard=flat_i64";
+    if (n.FilterStage() ||
+        (n.ProjectionStage() && !n.ProjectionStage()->items.empty()))
+      out << " guard=flat_i64";
     if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
     if (n.Command()) {
       out << " " << StatementTypeName(n.Command()->opcode);

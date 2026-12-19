@@ -992,6 +992,15 @@ Value EvaluateBinary(BinaryOperation op, const Value& left,
   return ExcShimUnwrap(TryEvaluateBinary(op, left, right), "EvaluateBinary");
 }
 
+StatusOr<bool> NeedsBooleanRight(BinaryOperation op, const Value& left) {
+  if (!IsValidBoolOperand(left))
+    return StatusError(StatusCode::kInvalidArgument,
+                       op == BinaryOperation::kAnd
+                           ? "AND requires BOOL operands"
+                           : "OR requires BOOL operands");
+  return left.IsNull() || left.Truthy() == (op == BinaryOperation::kAnd);
+}
+
 namespace {
 
 template <typename... Args>
@@ -1001,16 +1010,8 @@ StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
                                             Args&&... args) {
   if (op == BinaryOperation::kAnd || op == BinaryOperation::kOr) {
     ASSIGN_OR_RETURN(Value, left_value, left.TryEvaluate(args...));
-    if (!IsValidBoolOperand(left_value)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         op == BinaryOperation::kAnd
-                             ? "AND requires BOOL operands"
-                             : "OR requires BOOL operands");
-    }
-    if (!left_value.IsNull() &&
-        left_value.Truthy() != (op == BinaryOperation::kAnd)) {
-      return Value(op == BinaryOperation::kOr);
-    }
+    ASSIGN_OR_RETURN(bool, active, NeedsBooleanRight(op, left_value));
+    if (!active) return Value(op == BinaryOperation::kOr);
     ASSIGN_OR_RETURN(Value, right_value, right.TryEvaluate(args...));
     return TryEvaluateBinary(op, left_value, right_value);
   }

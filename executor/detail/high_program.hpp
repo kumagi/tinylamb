@@ -159,6 +159,11 @@ struct LambProjectionStage {
   std::vector<Item> items;
   // A fusion candidate, identified before lowering can absorb a predicate.
   std::optional<LambOrigin> filter_origin{};
+  // The guard and the bound call are the two operands of output zero.
+  // The active mask belongs to the call site, never to the shared region.
+  std::optional<BinaryOperation> masked_call{};
+  static std::optional<BinaryOperation> MatchCall(const Expression& expression,
+                                                  const Schema& schema);
   static std::optional<Item> Match(size_t output, const Expression& expression,
                                    const Schema& schema,
                                    Coefficients* bound = nullptr);
@@ -399,6 +404,8 @@ struct LambOp {
   // Direct hash-build filter. RPT transfers and semi reduction are separate.
   [[nodiscard]] bool HasProbeFilter() const;
   [[nodiscard]] LambEvaluation Evaluation(const Schema& input) const;
+  [[nodiscard]] std::optional<BinaryOperation> MatchMaskedCall(
+      const Schema& input) const;
 
   [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
     if (auto* stage = Stage()) {
@@ -440,6 +447,7 @@ struct LambOp {
     if (op == HighOp::kMap && index <= columns.size()) {
       auto map = ProjectionStage();
       if (!map) return std::nullopt;
+      if (map->masked_call && index == 1) return LambType::kVec;
       for (const auto& item : map->items)
         if (item.output == index - 1) return LambType::kVec;
     }

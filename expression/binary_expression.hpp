@@ -32,6 +32,10 @@ class EvaluationContext;
   }
 }
 
+// Validate the left operand before evaluating the right side of AND / OR.
+[[nodiscard]] StatusOr<bool> NeedsBooleanRight(BinaryOperation op,
+                                               const Value& left);
+
 // Core binary semantics with StatusOr propagation. EvaluateBinary is the
 // throwing wrapper kept for planner/executor const-folding callers.
 [[nodiscard]] StatusOr<Value> TryEvaluateBinary(BinaryOperation operation,

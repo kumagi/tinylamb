@@ -26,6 +26,7 @@
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -1725,6 +1726,142 @@ TEST(HighProgramTest, IndependentRegionKeepsItsOwnWorkerRequest) {
   EXPECT_FALSE(exec.Next(&row, nullptr));
   ASSERT_SUCCESS(exec.GetStatus());
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, MaskedCallUsesBoundRegionOnlyForLiveRows) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("masked_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  using B = BinaryOperation;
+  for (const auto op : {B::kAnd, B::kOr}) {
+    LambOp caller;
+    caller.op = HighOp::kMap;
+    caller.schema = Schema("", {Column("v", ValueType::kInt64)});
+    const auto guard = BinaryExpressionExp(
+        ColumnValueExp("t.k"), op == B::kOr ? B::kEquals : B::kNotEquals,
+        ConstantValueExp(Value(1)));
+    caller.columns.emplace_back(
+        "v", BinaryExpressionExp(
+                 guard, op,
+                 QueryExpressionExp(std::make_shared<SelectStatement>())));
+    PipelineContext::SubqueryExecuteFn scope;
+    scope.bind =
+        [&](TransactionContext&, const SelectStatement&, HighRegion& region,
+            const Schema&,
+            HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+      region.captures.push_back(2);
+      HighProgram::Tail body(2);
+      body[0].op = HighOp::kDummyScan;
+      body[1].op = HighOp::kMap;
+      body[1].schema = caller.schema;
+      body[1].inputs = {{0, {}, {}}};
+      // Inactive rows would return -3 and -1, neither a legal BOOL.
+      body[1].columns.emplace_back(
+          "v", BinaryExpressionExp(
+                   std::make_shared<ParameterSlot>(region.capture_base,
+                                                   ValueType::kInt64, nullptr),
+                   B::kSubtract, ConstantValueExp(Value(8))));
+      return std::make_shared<HighProgram>(std::move(body));
+    };
+
+    auto query = PipelineLowering::Bind(Input("t"), ctx, {}, {caller}, scope);
+    ASSERT_SUCCESS(query.program.GetStatus());
+    auto code = query.program.Instructions();
+    ASSERT_TRUE(code[1].ProjectionStage());
+    EXPECT_EQ(code[1].ProjectionStage()->masked_call, op);
+    EXPECT_EQ(query.program.Explain().find("guard=flat_i64"),
+              std::string::npos);
+    EXPECT_EQ(code[1].ResultType(1), LambType::kVec);
+    HighProgram::Tail broken(code.begin(), code.end());
+    broken[1].regions.front().captures.clear();
+    EXPECT_FALSE(VerifyLamb(broken, query.program.Output()).ok());
+    PipelineGraph graph;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    Row row;
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(exec.Next(&row, nullptr));
+      if (i == 2 && op == B::kAnd)
+        EXPECT_TRUE(row[0].IsNull());
+      else
+        EXPECT_EQ(row[0], Value(op == B::kOr));
+    }
+    EXPECT_FALSE(exec.Next(&row, nullptr));
+    ASSERT_SUCCESS(exec.GetStatus());
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
+  struct Calls : EvaluationContext {
+    std::vector<int64_t> seen;
+    StatusOr<std::vector<Value>> RunSubquery(const SelectStatement&,
+                                             const Row* row) override {
+      auto key = (*row)[1].AsInt64();
+      seen.push_back(key);
+      if (key == 3) return std::vector<Value>{Value(0), Value(1)};
+      return std::vector<Value>{Value(key)};
+    }
+    const AggregateResultMap* CurrentAggregates() const override {
+      return nullptr;
+    }
+    Status GetOrAddFunction(std::string_view, int) override {
+      return Status::kSuccess;
+    }
+  } calls;
+  ScopedThreadEvaluationContext scoped(&calls);
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const auto guard =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  const auto expr = BinaryExpressionExp(
+      guard, BinaryOperation::kOr,
+      QueryExpressionExp(std::make_shared<SelectStatement>()));
+  auto stage = std::make_shared<LambProjectionStage>();
+  stage->masked_call = BinaryOperation::kOr;
+  ProjectOp op({{"x", expr}}, schema, {}, stage);
+  DataChunk input(schema), output;
+  input.Append(Row({Value(1), Value(3)}));
+  input.Append(Row({Value(), Value(0)}));
+  input.Append(Row({Value(0), Value(1)}));
+  input.Append(Row({Value(0), Value(2)}));
+  input.Append(Row({Value(0), Value(3)}));
+  input.SetPositionAt(1, RowPosition{4, 2});
+  input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
+  bool exhausted = false;
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+
+  EXPECT_EQ(calls.seen, (std::vector<int64_t>{0, 1, 0}));
+  ASSERT_EQ(output.Size(), 4U);
+  EXPECT_TRUE(output.RowAt(0)[0].IsNull());
+  EXPECT_EQ(output.RowAt(1)[0], Value(1));
+  EXPECT_EQ(output.RowAt(2)[0], Value(1));
+  EXPECT_TRUE(output.RowAt(3)[0].IsNull());
+  EXPECT_EQ(output.PositionAt(3), RowPosition(4, 2));
+  std::ostringstream explain;
+  op.DumpExplain(explain, 0);
+  if (BytecodeEnabled())
+    EXPECT_NE(explain.str().find("lamb_masked_call_batches=1"),
+              std::string::npos);
+  calls.seen.clear();
+  input.SetSelection(std::array<uint32_t, 2>{3, 4});
+  const auto error = op.Process(&ctx, input, &output, &exhausted);
+  EXPECT_EQ(error.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_TRUE(output.Empty());
+  EXPECT_EQ(calls.seen, (std::vector<int64_t>{2}));
+  calls.seen.clear();
+  input.SetSelection(std::array<uint32_t, 1>{4});
+  ProjectOp next({{"x", expr}}, schema, {}, stage);
+  const auto multiple = next.Process(&ctx, input, &output, &exhausted);
+  EXPECT_EQ(multiple.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(std::string(ToString(multiple)).find("more than one row"),
+            std::string::npos);
+  EXPECT_TRUE(output.Empty());
+  EXPECT_EQ(calls.seen, (std::vector<int64_t>{3}));
 }
 
 TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
