@@ -35,6 +35,72 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — LambIR and DuckDB, TPC-H SF1
+
+Native embedded comparison on CPUs 0–7, tinylamb engine `c19151f9`
+and reporting harness `89813af7`, DuckDB 1.5.5. Both engines used
+the same DBGEN data with binary64 numeric columns. Each query had
+two warmups followed by seven timed runs, alternating engine order by
+query. Totals sum the query medians. The first invocation of each
+query is reported separately. Comparison preserves duplicate counts,
+uses exact integer and NULL comparisons and floating tolerances of
+1e-9 relative and 1e-7 absolute. Output order is unchecked. Background
+OOC trace minimization continued. This is a diagnostic comparison.
+
+The primary tinylamb metric subtracts preparation per invocation before
+taking the median. It includes result collection. For wins and ratios
+both engines include preparation and collection. DuckDB does not report
+a separate preparation time in this harness.
+
+| Threads | Matched | Warm exec ms, tinylamb | Warm ms, tinylamb / DuckDB | First ms, tinylamb / DuckDB | Wins | Geo / median / p90 ratios | Drop best |
+|---|---|---|---|---|---|---|---|
+| 1 | 22/22 | 2027.34 | 2032.16 / 1568.74 | 2973.71 / 1733.85 | 3/22 | 1.708 / 2.141 / 2.473 | 1.864 |
+| 8 | 22/22 | 325.66 | 330.42 / 362.61 | 1127.52 / 410.36 | 7/22 | 1.101 / 1.121 / 2.065 | 1.185 |
+
+At 8T the elapsed sum was 8.9% lower for tinylamb. Q21 accounts for
+88.71 ms of savings against a net 32.19 ms advantage. Excluding Q21
+gives 302.91 ms versus 246.39 ms. The largest 8T losses were Q18,
+Q1 and Q16. At 1T, Q9, Q18 and Q10 had the largest absolute losses.
+Tinylamb warm execution scaled by 6.23× from 1T to 8T. The native
+profiles recorded zero spill. Across two warmups and seven repeats,
+Q21 used the direct selection kernel 81 times at 1T and 72 times at
+8T. No query invoked the checked integer projection kernel.
+
+<details>
+<summary>Warm medians per query in milliseconds</summary>
+
+| Query | 1T exec | 1T tinylamb | 1T DuckDB | 8T exec | 8T tinylamb | 8T DuckDB |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 185.90 | 186.01 | 122.97 | 25.83 | 25.91 | 18.25 |
+| Q2 | 5.94 | 6.14 | 7.43 | 2.19 | 2.38 | 4.53 |
+| Q3 | 69.30 | 69.44 | 35.65 | 9.85 | 9.96 | 9.19 |
+| Q4 | 66.17 | 66.28 | 30.79 | 14.76 | 14.87 | 8.20 |
+| Q5 | 90.30 | 90.53 | 38.54 | 13.64 | 13.85 | 8.80 |
+| Q6 | 62.16 | 62.25 | 25.63 | 8.55 | 8.63 | 4.16 |
+| Q7 | 94.14 | 94.43 | 41.15 | 10.74 | 11.00 | 10.47 |
+| Q8 | 71.17 | 71.40 | 33.50 | 13.28 | 13.53 | 9.01 |
+| Q9 | 266.76 | 267.01 | 112.57 | 32.88 | 33.09 | 30.46 |
+| Q10 | 141.67 | 141.90 | 57.38 | 20.51 | 20.70 | 17.92 |
+| Q11 | 5.65 | 5.78 | 4.40 | 1.59 | 1.75 | 2.09 |
+| Q12 | 84.06 | 84.23 | 32.61 | 12.70 | 12.86 | 6.22 |
+| Q13 | 125.58 | 125.72 | 93.51 | 24.70 | 24.82 | 26.49 |
+| Q14 | 59.78 | 59.89 | 24.91 | 10.69 | 10.80 | 7.23 |
+| Q15 | 36.85 | 37.87 | 20.60 | 8.88 | 9.92 | 4.58 |
+| Q16 | 47.59 | 47.77 | 19.43 | 19.45 | 19.69 | 12.20 |
+| Q17 | 43.30 | 43.41 | 28.99 | 6.29 | 6.41 | 6.04 |
+| Q18 | 248.33 | 248.51 | 115.55 | 38.27 | 38.44 | 24.71 |
+| Q19 | 60.88 | 61.25 | 59.46 | 8.87 | 9.24 | 16.20 |
+| Q20 | 23.06 | 23.23 | 30.84 | 3.83 | 3.99 | 8.42 |
+| Q21 | 167.92 | 168.18 | 617.04 | 27.24 | 27.51 | 116.22 |
+| Q22 | 70.85 | 70.95 | 15.78 | 10.93 | 11.06 | 11.21 |
+
+</details>
+
+Reproduce with [the comparison harness](benchmark/comparison/README-tpch.md),
+`--scale 1 --warmup 2 --repeats 7 --profile --cpus 0,1,2,3,4,5,6,7`,
+a matching native fixture and separate output directories for
+`--threads 1` and `--threads 8`.
+
 ## 2026-12-20 — SELECT slot binding and stage row domains, TPC-H SF1
 
 Two consecutive A/B runs using the alternating protocol below. Each
