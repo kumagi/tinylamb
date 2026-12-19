@@ -38,6 +38,18 @@ std::unordered_set<ColumnName> CaseExpression::TouchedColumns() const {
   return result;
 }
 
+Value PromoteBranchToDouble(Value value) {
+  if (value.IsNull()) return value;
+  if (value.type == ValueType::kInt64) {
+    return Value(
+        value.IsUnsigned()
+            ? static_cast<double>(static_cast<uint64_t>(value.value.int_value))
+            : static_cast<double>(value.value.int_value));
+  }
+  if (value.IsNumeric()) return Value(value.AsNumeric().ToDouble());
+  return value;
+}
+
 namespace {
 template <typename... Args>
 StatusOr<Value> TryPickBranch(
@@ -123,16 +135,7 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
     return value;
   }
   if (result_type.GetType() == TypeTag::kDouble) {
-    if (value.type == ValueType::kInt64) {
-      const double converted =
-          value.IsUnsigned() ? static_cast<double>(
-                                   static_cast<uint64_t>(value.value.int_value))
-                             : static_cast<double>(value.value.int_value);
-      return Value(converted);
-    }
-    if (value.type == ValueType::kNumeric) {
-      return Value(value.AsNumeric().ToDouble());
-    }
+    return PromoteBranchToDouble(std::move(value));
   } else if (result_type.GetType() == TypeTag::kNumeric &&
              value.type == ValueType::kInt64) {
     return Value::Numeric(

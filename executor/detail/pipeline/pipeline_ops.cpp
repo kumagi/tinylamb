@@ -20,6 +20,7 @@
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/unary_expression.hpp"
@@ -3855,6 +3856,11 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         control_parent[inst.rhs] = static_cast<uint32_t>(id);
     }
   }
+  auto finish_branch = [&](size_t parent, size_t child) {
+    values[parent] = code[parent].type == ValueType::kDouble
+                         ? PromoteBranchToDouble(values[child])
+                         : values[child];
+  };
   for (size_t lane = 0; lane < input.Size(); ++lane) {
     if (lane % kDefaultVectorSize == 0)
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
@@ -3867,7 +3873,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kSelect:
         case kCoalesce:
           // Only the final arm falls through to the parent instruction.
-          values[id] = values[id - 1];
+          finish_branch(id, id - 1);
           break;
         case kInput:
           values[id] = input.ColumnAt(stage.inputs[inst.lhs])
@@ -3908,7 +3914,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
           values[parent] = Value(branch.op == BinaryOperation::kOr);
         } else {
           if (branch.kind == kCoalesce && values[id].IsNull()) break;
-          values[parent] = values[id];
+          finish_branch(parent, id);
         }
         id = parent;
       }

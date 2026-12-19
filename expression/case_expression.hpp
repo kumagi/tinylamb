@@ -13,6 +13,10 @@ namespace tinylamb {
 
 class EvaluationContext;
 
+// Apply the common DOUBLE type to the selected branch before its parent
+// evaluates. The runtime value may differ from its declared column type.
+[[nodiscard]] Value PromoteBranchToDouble(Value value);
+
 class CaseExpression : public ExpressionBase {
  public:
   CaseExpression(std::vector<std::pair<Expression, Expression>> when_clauses,

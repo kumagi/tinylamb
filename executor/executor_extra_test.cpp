@@ -52,6 +52,7 @@
 #include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -186,6 +187,60 @@ TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
     EXPECT_EQ(values.ValueAt(2), Value(0));
   }
   EXPECT_EQ(compiled, JitInt64Kernels::Available() ? 1U : 0U);
+}
+
+TEST(BatchExpressionTest, CaseCoercesRuntimeIntegerBeforeArithmetic) {
+  const Schema declared("s", {Column("v", ValueType::kDouble)});
+  const Schema actual("s", {Column("v", ValueType::kInt64)});
+  const auto v = ColumnValueExp("v");
+  const auto positive = BinaryExpressionExp(v, BinaryOperation::kGreaterThan,
+                                            ConstantValueExp(Value(0)));
+  const auto zero = ConstantValueExp(Value(0.0));
+  for (const auto& branch : std::vector<Expression>{
+           CaseExpressionExp({{positive, v}}, zero),
+           CaseExpressionExp(
+               {{BinaryExpressionExp(v, BinaryOperation::kLessThan, zero),
+                 zero}},
+               v),
+           FunctionCallExp("IF", {positive, v, zero}),
+           FunctionCallExp("COALESCE", {v, zero}),
+           FunctionCallExp("IFNULL", {v, zero})}) {
+    SCOPED_TRACE(branch->ToString());
+    const auto increment = BinaryExpressionExp(branch, BinaryOperation::kAdd,
+                                               ConstantValueExp(Value(1)));
+    constexpr int64_t boundary = int64_t{1} << 53;
+    const auto condition =
+        BinaryExpressionExp(increment, BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(boundary)));
+
+    for (size_t threshold : {1U, 100U}) {
+      DataChunk input(actual);
+      input.Append(Row({Value(boundary)}));
+      const auto expected = increment->Evaluate(input.RowAt(0), declared);
+      ASSERT_EQ(expected.type, ValueType::kDouble);
+      ASSERT_FALSE(condition->Evaluate(input.RowAt(0), declared).Truthy());
+      Projection projection({NamedExpression("inc", increment)}, declared,
+                            nullptr, threshold);
+      Selection selection(condition, declared, nullptr, threshold);
+      DataChunk output;
+
+      ASSERT_EQ(projection.ProjectChunk(input, &output), 1U);
+      ASSERT_SUCCESS(selection.SelectInPlace(&input));
+
+      EXPECT_EQ(output.RowAt(0)[0].type, expected.type);
+      EXPECT_EQ(output.RowAt(0)[0], expected);
+      EXPECT_TRUE(input.Empty());
+
+      DataChunk large(actual);
+      large.Append(Row({Value(INT64_MAX)}));
+      output.Reset();
+
+      ASSERT_EQ(projection.ProjectChunk(large, &output), 1U);
+      EXPECT_EQ(output.RowAt(0)[0],
+                increment->Evaluate(large.RowAt(0), declared));
+      EXPECT_EQ(projection.GetStatus(), Status::kSuccess);
+    }
+  }
 }
 
 TEST(SelectionExecutorTest, NumericStagePromotesAcrossSelectedBatches) {

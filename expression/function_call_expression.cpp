@@ -57,6 +57,7 @@
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
@@ -1767,8 +1768,7 @@ N128 ToN128(const Value& v) {
 }
 Value NormalizeIfBranch(Value value, const TT target) {
   RET_IF(value.IsNull(), value);
-  RET_IF(target == TT::kDouble && (IsInt(value) || IsNum(value)),
-         Value(AsDbl(value)));
+  RET_IF(target == TT::kDouble, PromoteBranchToDouble(std::move(value)));
   RET_IF(target == TT::kNumeric && IsInt(value), Value::Numeric(ToN128(value)));
   return value;
 }

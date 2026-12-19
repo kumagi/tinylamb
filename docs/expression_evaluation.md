@@ -16,6 +16,12 @@ named-layout checks for JIT. Projection can bind by ordinal when the
 augmented layout has lost its column names. Selection replays failed
 batches against the original conjuncts to preserve error suppression.
 
+A CASE, IF, IFNULL or COALESCE with a DOUBLE result promotes the chosen
+integer or decimal value before any parent expression runs. This also
+applies when the physical input differs from its declared type and the
+stage runs in the interpreter. Rounding after the next operation could
+change comparisons or cause a spurious integer overflow.
+
 For remaining supported expressions the binding uses `BytecodeCompiler`.
 
 1. `ExpressionRewriter` constant-folds where possible. Boolean absorption,
