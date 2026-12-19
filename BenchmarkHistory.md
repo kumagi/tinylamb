@@ -35,6 +35,27 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — LambIR column lifetime verification, TPC-H SF1
+
+Same paired protocol as the nested-loop entry below. All three pairs
+passed the performance gate with zero result differences in 352 checks
+per pair and zero spill. Each row has its own baseline. Background tests
+on separate cores shared the host. Neither the initial 8T slowdown nor
+a speedup can be established from the combined measurement.
+
+| Revisions | Threads | Warm exec ms | Geo | Median | p90 | Wins | Drop-best geo | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ac7f8d8a → abb575fc | 1 | 2169.92 → 2127.00 | 0.984 | 0.989 | 1.010 | 14 | 0.986 | 1417.8 → 1417.7 |
+| ac7f8d8a → abb575fc | 8 | 387.44 → 397.87 | 1.026 | 1.033 | 1.091 | 7 | 1.030 | 1396.3 → 1389.2 |
+| abb575fc → f28598f5 | 1 | 2134.87 → 2179.30 | 1.019 | 1.021 | 1.039 | 4 | 1.020 | 1417.1 → 1416.6 |
+| abb575fc → f28598f5 | 8 | 394.77 → 415.26 | 1.063 | 1.066 | 1.107 | 3 | 1.070 | 1390.9 → 1396.3 |
+| ac7f8d8a → f28598f5 | 1 | 2345.20 → 2341.07 | 1.008 | 0.993 | 1.138 | 12 | 1.013 | 1416.4 → 1416.5 |
+| ac7f8d8a → f28598f5 | 8 | 391.67 → 383.47 | 0.980 | 0.972 | 1.044 | 15 | 0.984 | 1401.3 → 1397.4 |
+
+In a separate profiled Q18 replay under GDB, the second invocation
+reached VerifyLamb once through PrepareImpl, ServeFromPlanCache and
+PipelineGraph::ExecuteCommand. The timed A/B runs used no debugger.
+
 ## 2026-12-20 — Nested-loop column pruning and nullable LambIR stages
 
 TPC-H SF1, 22 queries, CPUs 0–7, the same binary64 data and embedded
