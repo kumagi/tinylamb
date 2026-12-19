@@ -21,6 +21,14 @@ must have matching dataset provenance; omit `--fixture` and use
   --warmup 1 --repeats 7 --max-ratio 2
 ```
 
+With `--profile` and at least one warmup, `summary.json` reports
+`tinylamb_warm_exec`. Each sample subtracts its own `prepare_ms` before
+taking the per-query median. The total sums these medians across matched
+queries. Missing or inconsistent samples make this field null. The
+cross-engine ratios and gate still use elapsed time through result
+collection. `sum_first_ms` records the first invocation of each matched
+query, including preparation, when warmups were recorded.
+
 The SF 1 comparison uses the existing DBGEN input (8,661,245 rows),
 binary64 numeric columns, DuckDB 2.0.0, and eight threads on CPUs 8–15.
 Each query has one warmup and seven measured executions. Timing includes

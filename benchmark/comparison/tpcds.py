@@ -410,6 +410,28 @@ def compare(a, b, *, ordered=False):
     return None
 
 
+def warm_execution_summary(good, args):
+    """Pair elapsed and prepare times within each measured invocation."""
+    if not good or not args.get('warmup') or not args.get('profile'):
+        return None
+    medians = {}
+    for record in good:
+        tiny = record['tinylamb']
+        elapsed = tiny['samples_ms']
+        prepare = tiny.get('prepare_ms')
+        key = str(record['query'])
+        if (not elapsed or not prepare or len(elapsed) != len(prepare) or
+                len(elapsed) != args.get('repeats', len(elapsed)) or key in medians):
+            return None
+        times = []
+        for total, planning in zip(elapsed, prepare):
+            if planning is None or not (0 <= planning <= total < math.inf):
+                return None
+            times.append(total - planning)
+        medians[key] = statistics.median(times)
+    return {'median_ms': medians, 'sum_median_ms': sum(medians.values())}
+
+
 def report(out):
     import matplotlib
     matplotlib.use('Agg')
@@ -473,6 +495,11 @@ def report(out):
                'failures': [{'query': r['query'], 'status': r['status'], 'detail': r.get('detail')} for r in records if r['status'] != 'ok']}
     summary['performance_failures'] = [r['query'] for r in records if not r.get('performance_pass', True)]
     summary['unattempted_queries'] = [q for q in meta['args']['queries'] if q not in {r['query'] for r in records}]
+    summary['tinylamb_warm_exec'] = warm_execution_summary(good, meta['args'])
+    if good and all(r[e].get('first_ms') is not None
+                    for r in good for e in ('tinylamb', 'duckdb')):
+        summary['sum_first_ms'] = {e: sum(r[e]['first_ms'] for r in good)
+                                   for e in ('tinylamb', 'duckdb')}
     dump(out / 'summary.json', summary)
     fig, ax = plt.subplots(figsize=(19, 5), constrained_layout=True)
     # Bars stay aligned with their query labels: only pairs with a defined
@@ -506,15 +533,19 @@ def query_records(workers, queries, warmup, repeats, max_ratio=None):
         record = {'query': q, 'status': 'ok', 'load_average_before': os.getloadavg()}
         for e in (('tinylamb', 'duckdb') if q % 2 else ('duckdb', 'tinylamb')):
             samples, answers, prepares = [], [], []
+            first_ms = None
             for i in range(warmup + repeats):
                 response = workers[e].query(f'q{q}.sql')
                 if 'error' in response:
                     record['status'] = 'error'; record['detail'] = e + ': ' + response['error']; break
                 answers.append(response['rows'])
+                if i == 0 and warmup:
+                    first_ms = response['ms']
                 if i >= warmup:
                     samples.append(response['ms'])
                     prepares.append(response.get('prepare_ms'))
-            record[e] = {'samples_ms': samples, 'prepare_ms': prepares, 'rows': answers[-1] if answers else None}
+            record[e] = {'samples_ms': samples, 'prepare_ms': prepares, 'first_ms': first_ms,
+                         'rows': answers[-1] if answers else None}
             if answers and any(compare(answers[0], rows) for rows in answers[1:]):
                 record['status'] = 'unstable'; record['detail'] = e + ': answers changed between runs'
                 record[e]['unstable_answers'] = answers

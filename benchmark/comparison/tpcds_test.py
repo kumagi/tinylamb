@@ -79,6 +79,27 @@ class SequentialGateTest(unittest.TestCase):
         records = list(tpcds.query_records(workers, [1, 2, 3], 1, 3, limit))
         return records, workers
 
+    def test_profile_pairs_prepare_before_taking_the_warm_median(self):
+        tiny = [{'ms': total, 'prepare_ms': prep, 'rows': [[1]]}
+                for total, prep in [(1000, 990), (10, 9), (12, 1), (20, 18)]]
+        workers = {'tinylamb': self.FakeWorker(tiny),
+                   'duckdb': self.FakeWorker([{'ms': 4, 'rows': [[1]]}] * 4)}
+
+        records = list(tpcds.query_records(workers, [1], 1, 3))
+        args = {'warmup': 1, 'profile': True}
+
+        self.assertEqual(records[0]['tinylamb']['first_ms'], 1000)
+        self.assertEqual(records[0]['tinylamb']['samples_ms'], [10, 12, 20])
+        self.assertEqual(tpcds.warm_execution_summary(records, args),
+                         {'median_ms': {'1': 2}, 'sum_median_ms': 2})
+        for flag in args:
+            self.assertIsNone(tpcds.warm_execution_summary(records, {**args, flag: 0}))
+        self.assertIsNone(tpcds.warm_execution_summary(records * 2, args))
+        self.assertIsNone(tpcds.warm_execution_summary(records, {**args, 'repeats': 4}))
+        for invalid in [None, [], [1], [1, None, 1], [1, 13, 1], [1, -1, 1]]:
+            records[0]['tinylamb']['prepare_ms'] = invalid
+            self.assertIsNone(tpcds.warm_execution_summary(records, args))
+
     def test_stops_before_next_query_after_slow_median(self):
         def samples(times):
             return [{'ms': ms, 'rows': [[1]]} for ms in times]
