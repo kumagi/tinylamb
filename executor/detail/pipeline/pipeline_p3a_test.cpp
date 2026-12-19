@@ -56,8 +56,10 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
   struct Reader final : PipelineSource {
     std::vector<std::shared_ptr<OocHashJoinContext>> writers;
     bool fail{}, opened{};
-    Status Open(PipelineContext*) override {
+    size_t share{};
+    Status Open(PipelineContext* ctx) override {
       opened = true;
+      share = ctx->OperatorBudgetBytes();
       if (fail) return Status::kNoSpace;
       for (const auto& writer : writers)
         if (writer->published_ready != writer->publication->build.Ready())
@@ -75,7 +77,7 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
     std::vector<std::shared_ptr<OocHashJoinContext>> writers;
     std::vector<std::shared_ptr<Reader>> readers;
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < 6; ++i) {
       OocHashJoinSpec spec;
       spec.left_schema = spec.right_schema = graph.output_schema;
       spec.left_cols = spec.right_cols = {0};
@@ -91,7 +93,10 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
       stage.completion = build.Done();
     }
     auto& root = graph.stages.emplace_back();
-    root.id = 4;
+    root.id = readers.size();
+    // The fifth build can run immediately. The sixth depends on an
+    // unnamed prefix, so its memory must stay outside this group.
+    graph.stages[5].ready_after = 3;
     root.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
     readers[0]->fail = fail;
 
@@ -118,6 +123,8 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     std::swap(publications[0].ready, publications[1].ready);
     EXPECT_FALSE(graph.Verify().ok());
     std::swap(publications[0].ready, publications[1].ready);
+    PipelineContext before(nullptr, QueryMemoryGrant(), 1);
+    const size_t budget = before.OperatorBudgetBytes();
     PipelineExecutor exec(nullptr, std::move(graph));
     EXPECT_TRUE(DrainExecutor(&exec).empty());
     EXPECT_EQ(exec.GetStatus().GetCode(),
@@ -125,6 +132,14 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     EXPECT_EQ(readers[2]->opened, !fail);
     EXPECT_EQ(readers[3]->opened, !fail);
     EXPECT_EQ(writers[3]->published_ready.has_value(), !fail);
+    if (!fail && budget / 5 >= (size_t{64} << 10) &&
+        !ProcessMemoryBudget::Global().OpMemoryOverrideBytes()) {
+      // BeginWave divides the budget before dispatch. This observes the
+      // admitted set even with one pool worker, without timing assumptions.
+      EXPECT_EQ(readers[0]->share, budget / 5);
+      EXPECT_EQ(readers[4]->share, budget / 5);
+    }
+    EXPECT_EQ(readers[5]->opened, !fail);
   }
 }
 

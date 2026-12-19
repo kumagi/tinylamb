@@ -1714,8 +1714,10 @@ size_t ExtendBuildGroup(std::span<const PipelineStageState> active,
     floor = std::max(floor, sink->MinWorkerBudgetBytes());
     if (available / (i + 1 - begin) < floor) break;
     if (i < end) continue;
-    // Do not cross a prefix-only dependency or a lazy/opaque boundary.
-    if (layout.publications.empty() || !HasExactPublications(layout)) break;
+    // A later independent build (explicit prefix zero) is ready even if
+    // its immediate predecessor is waiting for a publication. A nonzero
+    // prefix still needs the complete set of named writers.
+    if (!HasExactPublications(layout)) break;
     ++end;
   }
   return end;
