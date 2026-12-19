@@ -2366,7 +2366,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     size_t final_select_size, bool keep_plan_explain_text = false,
     bool capture_explain = false, SubqFn subquery_executor = {},
     const vector<Expr>& distinct_on = {}, bool wrap_as_struct = false,
-    const vector<string>& as_struct_names = {}, Plan* output = nullptr) {
+    const vector<string>& as_struct_names = {}, Plan* output = nullptr,
+    optional<HighQuery>* prepared = nullptr) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
       rg::any_of(sort_keys, [](const auto& key) { return !key.expression; })) {
     return StatusError(SC::kInvalidArgument,
@@ -2458,34 +2459,21 @@ StatusOr<Executor> LowerSelectPlanExecutor(
       *output = BindHighTail(effective, std::move(tail));
     return Executor{};
   }
-  return PipelineLowering::LowerToExecutor(effective, ctx, opts);
+  return PipelineLowering::LowerToExecutor(effective, ctx, opts, prepared);
 }
 
 optional<Executor> ServeCompiledSelect(TxnCtx& ctx,
                                        const CompiledPlan& compiled,
                                        bool capture_explain = false,
                                        SubqFn subquery_executor = {}) {
-  const CompiledPlan::SelectShape& shape = *compiled.select_shape;
-  vector<KeySpec> sort_keys;
-  sort_keys.reserve(shape.sort_keys.size());
-  for (size_t i = 0; i < shape.sort_keys.size(); ++i) {
-    const auto nf = i < shape.order_nulls_first.size()
-                        ? shape.order_nulls_first[i]
-                        : nullopt;
-    sort_keys.push_back(MakeSortKeySpec(shape.sort_keys[i].first,
-                                        shape.sort_keys[i].second, nf));
-  }
-  StatusOr<Executor> exec_or = LowerSelectPlanExecutor(
-      compiled.plan, ctx, shape.distinct, shape.order_expressions,
-      shape.order_ascending, shape.order_nulls_first, sort_keys,
-      shape.has_limit, shape.limit, shape.offset, shape.with_ties,
-      shape.visible_columns, shape.final_select_size,
-      /*keep_plan_explain_text=*/false, capture_explain,
-      std::move(subquery_executor));
-  if (!exec_or.HasValue()) {
-    return nullopt;
-  }
-  return exec_or.MoveValue();
+  if (!compiled.select_shape || !compiled.program) return nullopt;
+  const auto& query = *compiled.program;
+  PipelineGraph graph;
+  graph.capture_explain = capture_explain;
+  graph.subquery_executor = std::move(subquery_executor);
+  graph.requested_dop = query.memory.input.RequestedDop(query.memory.minimum);
+  if (!PipelineLowering::LowerHigh(query, ctx, &graph).ok()) return nullopt;
+  return make_shared<PipelineExecutor>(&ctx, std::move(graph));
 }
 
 }  // namespace
@@ -5164,6 +5152,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     }
     return cols;
   };
+  optional<HighQuery> prepared_group;
   auto try_build_grouped_pipeline =
       [&](const shared_ptr<const SelStmt>& stmt, const Plan& plan_core,
           const Plan& target_plan) -> StatusOr<Executor> {
@@ -5204,11 +5193,13 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         return oss.str();
       };
     }
-    ASSIGN_OR_RETURN(optional<PipelineGraph>, grouped_graph,
-                     TryLowerGroupedStatementToPipeline(
-                         *stmt, plan_core, ctx, std::move(explain_producer),
-                         substitute_aliases, capture_pipeline_explain_,
-                         MakeSubqueryExecutor()));
+    ASSIGN_OR_RETURN(
+        optional<PipelineGraph>, grouped_graph,
+        TryLowerGroupedStatementToPipeline(
+            *stmt, plan_core, ctx, std::move(explain_producer),
+            substitute_aliases, capture_pipeline_explain_,
+            MakeSubqueryExecutor(),
+            plan_cache_fingerprint_.empty() ? nullptr : &prepared_group));
     if (!grouped_graph.has_value()) {
       return Executor{};
     }
@@ -5272,9 +5263,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
             pipe_core.Value() != nullptr &&
             !pipe_core.Value()->OrderIsMeasured() &&
             !pipe_core.Value()->DependsOnClusteredOrder() &&
-            !pipe_core.Value()->ContainsParameterSlots()) {
-          auto shape = make_shared<CompiledPlan::GroupedShape>();
-          shape->statement = statement;
+            !pipe_core.Value()->ContainsParameterSlots() && prepared_group) {
+          auto shape = make_shared<CompiledPlan::SelectShape>();
           shape->column_names = result_column_names_;
           shape->column_types = result_column_types_;
           shape->columns = result_columns_;
@@ -5284,10 +5274,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           compiled->epoch = database_->SchemaEpoch();
           compiled->opt_bits = CurrentPlanOptToggleBits();
           compiled->parameters = plan_cache_parameters_;
-          compiled->plan = pipe_core.Value();
+          compiled->program =
+              make_shared<const HighQuery>(std::move(*prepared_group));
           compiled->retained_tables = CollectMapValues(ctx.tables_);
           compiled->retained_stats = CollectMapValues(ctx.stats_);
-          compiled->grouped_shape = std::move(shape);
+          compiled->select_shape = std::move(shape);
           StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
         }
         return grouped_exec;
@@ -9789,6 +9780,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         sort_expressions[i], static_cast<bool>(sort_ascending[i]),
         sel.OrderBy()[i].nulls_first));
   }
+  const bool exact_only_select_cache =
+      plan_cache_exact_only_ || multi_relation || !query.derived_plans_.empty();
+  const bool plan_uses_clustered_order =
+      plan->OrderIsMeasured() || plan->DependsOnClusteredOrder();
+  const bool can_cache_select_plan =
+      !derived_plan_out && !plan_cache_fingerprint_.empty() &&
+      !plan_uses_clustered_order && inherited_shared_ctes_.empty() &&
+      query.lifted_ctes_.cells.empty() &&
+      query.lifted_ctes_.recursive.empty() &&
+      (!exact_only_select_cache ||
+       (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
+        distinct_on_exprs.empty() && !wrap_as_struct && exec_plan == plan &&
+        !plan->ContainsParameterSlots() && !sel.ForUpdate()));
+  optional<HighQuery> prepared_select;
   ASSIGN_OR_RETURN(
       Executor, executor,
       LowerSelectPlanExecutor(
@@ -9798,7 +9803,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           visible_columns, query.select_.size(),
           /*keep_plan_explain_text=*/false, capture_pipeline_explain_,
           MakeSubqueryExecutor(), distinct_on_exprs, wrap_as_struct,
-          result_column_names_, derived_plan_out));
+          result_column_names_, derived_plan_out,
+          can_cache_select_plan ? &prepared_select : nullptr));
   if (wrap_as_struct) {
     result_column_names_ = {""};
     result_column_types_ = {VT::kStruct};
@@ -9827,19 +9833,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   if (derived_plan_out) return Executor{};
-  const bool exact_only_select_cache =
-      plan_cache_exact_only_ || multi_relation || !query.derived_plans_.empty();
-  const bool plan_uses_clustered_order =
-      plan->OrderIsMeasured() || plan->DependsOnClusteredOrder();
-  const bool can_cache_select_plan =
-      !plan_cache_fingerprint_.empty() && !plan_uses_clustered_order &&
-      inherited_shared_ctes_.empty() && query.lifted_ctes_.cells.empty() &&
-      query.lifted_ctes_.recursive.empty() &&
-      (!exact_only_select_cache ||
-       (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
-        distinct_on_exprs.empty() && !wrap_as_struct && exec_plan == plan &&
-        !plan->ContainsParameterSlots() && !sel.ForUpdate()));
-  if (can_cache_select_plan) {
+  if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
     shape->column_names = result_column_names_;
     if (!exact_only_select_cache &&
@@ -9880,31 +9874,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     shape->column_types = result_column_types_;
     shape->columns = result_columns_;
-    // Capture effective ordering_keys (not cleared logical keys) for replay.
-    shape->order_expressions = ordering_keys;
-    if (order_by_output_alias) {
-      shape->order_ascending = sort_ascending;
-      shape->order_nulls_first.clear();
-      shape->order_nulls_first.reserve(sel.OrderBy().size());
-      for (const SelStmt::OrderByTerm& term : sel.OrderBy()) {
-        shape->order_nulls_first.push_back(term.nulls_first);
-      }
-    } else {
-      shape->order_ascending = query.order_ascending_;
-      shape->order_nulls_first = query.order_nulls_first_;
-    }
-    shape->sort_keys.reserve(sort_expressions.size());
-    for (size_t i = 0; i < sort_expressions.size(); ++i) {
-      shape->sort_keys.emplace_back(sort_expressions[i],
-                                    static_cast<bool>(sort_ascending[i]));
-    }
-    shape->distinct = needs_distinct;
-    shape->has_limit = sel.HasLimit();
-    shape->with_ties = sel.WithTies();
-    shape->limit = sel.Limit();
-    shape->offset = sel.Offset();
-    shape->visible_columns = visible_columns;
-    shape->final_select_size = query.select_.size();
     auto compiled = make_shared<CompiledPlan>();
     compiled->kind = CompiledPlan::Kind::kSelect;
     compiled->database = database_;
@@ -9926,12 +9895,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
     }
-    compiled->plan = plan;
+    if (!compiled->parameter_slots.empty()) {
+      // These optional bounds may contain the fill execution's slot values.
+      prepared_select->program.DiscardStatementHints();
+    }
+    compiled->program =
+        make_shared<const HighQuery>(std::move(*prepared_select));
     compiled->retained_tables = CollectMapValues(ctx.tables_);
     compiled->retained_stats = CollectMapValues(ctx.stats_);
     compiled->select_shape = std::move(shape);
     // Share immutable bounded column reads and literal-free scalar aggregates
-    // across workers (only the plan is shared; replays read current snapshots).
+    // across workers. Each replay reads the current snapshot.
     const bool plain_single_table_read =
         !dml_fold_applied_ && !query.require_row_position_ &&
         compiled->parameter_slots.empty() && !plan->ContainsParameterSlots() &&
@@ -10052,7 +10026,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
   }
   if (compiled->kind != CompiledPlan::Kind::kInsert &&
       !compiled->parameter_slots.empty()) {
-    if (AreParameterSlotsImmutable(*compiled) &&
+    if (!compiled->program && AreParameterSlotsImmutable(*compiled) &&
         (compiled->plan == nullptr ||
          !compiled->plan->ContainsParameterSlots())) {
       // Clone immutable PreparedValues-backed slots instead of mutating.
@@ -10102,6 +10076,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
   };
   try {
     switch (compiled->kind) {
+      case CompiledPlan::Kind::kGroupedSelect:
       case CompiledPlan::Kind::kSelect:
         return replay(ST::kSelect, [&]() -> optional<Executor> {
           auto served =
@@ -10127,40 +10102,6 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           }
           return finish_replay(make_shared<TimedSelectReuse>(
               std::move(*served), fingerprint, compiled));
-        });
-      case CompiledPlan::Kind::kGroupedSelect:
-        return replay(ST::kSelect, [&]() -> optional<Executor> {
-          if (!compiled->grouped_shape || !compiled->grouped_shape->statement ||
-              !compiled->plan) {
-            return nullopt;
-          }
-          const SelStmt& stmt = *compiled->grouped_shape->statement;
-          const auto substitute_aliases = [&](const Expr& expr) {
-            return MapExpression(
-                expr, [](const Expr&) { return true; },
-                [&](const Expr& n) -> Expr {
-                  if (!IsBareCol(n)) {
-                    return n;
-                  }
-                  Expr alias =
-                      FindSelectAlias(stmt.SelectList(), AsCol(n).name);
-                  return alias ? alias : n;
-                });
-          };
-          auto grouped_graph = TryLowerGroupedStatementToPipeline(
-              stmt, compiled->plan, ctx, {}, substitute_aliases,
-              capture_pipeline_explain_, MakeSubqueryExecutor());
-          if (!grouped_graph.HasValue() || !grouped_graph.Value().has_value()) {
-            return nullopt;
-          }
-          last_statement_type_ = ST::kSelect;
-          result_column_names_ = compiled->grouped_shape->column_names;
-          result_column_types_ = compiled->grouped_shape->column_types;
-          result_columns_ = compiled->grouped_shape->columns;
-          auto exec = make_shared<PipelineExecutor>(
-              &ctx, std::move(*grouped_graph.Value()));
-          return finish_replay(make_shared<TimedSelectReuse>(
-              std::move(exec), fingerprint, compiled));
         });
       case CompiledPlan::Kind::kInsert:
         return replay(ST::kInsert, [&]() -> optional<Executor> {

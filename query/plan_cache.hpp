@@ -25,6 +25,7 @@
 
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "executor/detail/high_program.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -391,27 +392,12 @@ struct CompiledPlan {
     std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
     std::vector<Column> columns;
-    std::vector<Expression> order_expressions;
-    std::vector<bool> order_ascending;
-    std::vector<std::optional<bool>> order_nulls_first;
-    std::vector<std::pair<Expression, bool>> sort_keys;
-    bool distinct{false};
-    bool has_limit{false};
-    bool with_ties{false};
-    size_t limit{0};
-    size_t offset{0};
-    size_t visible_columns{0};
-    size_t final_select_size{0};
   };
   std::shared_ptr<const SelectShape> select_shape;
 
-  struct GroupedShape {
-    std::shared_ptr<const SelectStatement> statement;
-    std::vector<std::string> column_names;
-    std::vector<ValueType> column_types;
-    std::vector<Column> columns;
-  };
-  std::shared_ptr<const GroupedShape> grouped_shape;
+  // The plan cache owns immutable instructions. Each replay gets its own
+  // PipelineGraph with fresh operators, cursors, grants and counters.
+  std::shared_ptr<const HighQuery> program;
 
   struct InsertShape {
     std::shared_ptr<Table> table;
@@ -443,25 +429,18 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
   if (plan.select_shape != nullptr) {
     const auto& s = *plan.select_shape;
     bytes += sizeof(CompiledPlan::SelectShape) +
-             ((s.column_name_expressions.size() + s.order_expressions.size()) *
-              (sizeof(Expression) + 64U)) +
+             (s.column_name_expressions.size() * (sizeof(Expression) + 64U)) +
              (s.column_types.size() * sizeof(ValueType)) +
-             (s.columns.size() * sizeof(Column)) +
-             (s.order_ascending.size() / 8U) + 8U +
-             (s.order_nulls_first.size() * sizeof(std::optional<bool>)) +
-             (s.sort_keys.size() * (sizeof(std::pair<Expression, bool>) + 64U));
+             (s.columns.size() * sizeof(Column));
     for (const std::string& name : s.column_names) {
       bytes += sizeof(std::string) + name.size();
     }
   }
-  if (plan.grouped_shape != nullptr) {
-    const auto& g = *plan.grouped_shape;
-    bytes += sizeof(CompiledPlan::GroupedShape) + 512U +
-             (g.column_types.size() * sizeof(ValueType)) +
-             (g.columns.size() * sizeof(Column));
-    for (const std::string& name : g.column_names) {
-      bytes += sizeof(std::string) + name.size();
-    }
+  if (plan.program) {
+    const auto retained = plan.program->EstimatedBytes();
+    if (retained > std::numeric_limits<size_t>::max() - bytes)
+      return std::numeric_limits<size_t>::max();
+    bytes += retained;
   }
   if (plan.insert_shape != nullptr) {
     const auto& ins = *plan.insert_shape;
@@ -555,13 +534,6 @@ CloneSelectShapeForExecution(
   for (Expression& e : cloned->column_name_expressions) {
     e = CloneWithPreparedValues(e, values);
   }
-  for (Expression& e : cloned->order_expressions) {
-    e = CloneWithPreparedValues(e, values);
-  }
-  for (auto& [e, asc] : cloned->sort_keys) {
-    (void)asc;
-    e = CloneWithPreparedValues(e, values);
-  }
   return cloned;
 }
 
@@ -592,6 +564,7 @@ CloneSelectShapeForExecution(
   }
   copy->immutable_exact_read = plan.immutable_exact_read;
   copy->plan = plan.plan;
+  copy->program = plan.program;
   copy->table = plan.table;
   copy->retained_tables = plan.retained_tables;
   copy->retained_stats = plan.retained_stats;

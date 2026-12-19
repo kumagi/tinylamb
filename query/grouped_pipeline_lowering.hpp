@@ -25,7 +25,8 @@ TryLowerGroupedStatementToPipeline(
     std::function<std::string()> explain_text_producer = {},
     const std::function<Expression(const Expression&)>& resolve_alias = {},
     bool capture_explain = false,
-    PipelineContext::SubqueryExecuteFn subquery = {});
+    PipelineContext::SubqueryExecuteFn subquery = {},
+    std::optional<HighQuery>* prepared = nullptr);
 
 [[nodiscard]] Plan BindGroupedPlan(
     const SelectStatement& select, const Plan& core, TransactionContext& ctx,

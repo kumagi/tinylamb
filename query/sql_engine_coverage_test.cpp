@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -377,6 +378,33 @@ TEST_F(SqlEngineCoverageTest, ExplainRejectsNonSelectStatements) {
 }
 
 // ------------------------------------------------------------- plan cache ---
+
+TEST_F(SqlEngineCoverageTest, RetainedSelectRebindsSlotsAndSnapshot) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+
+  ASSERT_EQ(Rows("SELECT b FROM t WHERE a = 1").size(), 1U);
+  ASSERT_EQ(session.plans.size(), 1U);
+  const auto entry = session.plans.begin()->second;
+  ASSERT_TRUE(entry->program);
+  EXPECT_FALSE(entry->plan);
+  ASSERT_FALSE(entry->parameter_slots.empty());
+  const auto replays = PlanCacheStats().replays.load();
+
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO t (a, b, c) VALUES (4, 'w', 3)");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const auto rows = Rows("SELECT b FROM t WHERE a = 4");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front()[0], Value(std::string("w")));
+  EXPECT_GT(PlanCacheStats().replays.load(), replays);
+  EXPECT_TRUE(std::ranges::any_of(
+      session.plans, [&](const auto& item) { return item.second == entry; }));
+}
 
 TEST_F(SqlEngineCoverageTest, PlanCacheReusesTemplateAndStaysCorrect) {
   ASSERT_SUCCESS(context_->PreCommit());

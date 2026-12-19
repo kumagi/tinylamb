@@ -23,7 +23,75 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
+#include "type/row_block_codec.hpp"
 namespace tinylamb {
+bool HighQuery::CanRetain() const {
+  // Published data and recursive feedback belong to a particular activation.
+  // A region may carry a plan proven against the current snapshot.
+  return program.Valid() &&
+         std::ranges::none_of(program.Instructions(), [](const auto& n) {
+           return n.published || n.recursion || n.feedback ||
+                  !n.regions.empty();
+         });
+}
+
+size_t HighQuery::EstimatedBytes() const noexcept {
+  using namespace high_detail;
+  size_t total = sizeof(*this);
+  const auto add = [&](size_t count, size_t width = 1) {
+    total = SaturatingAdd(total, SaturatingMul(count, width));
+  };
+  add(program.Instructions().size(),
+      sizeof(HighProgram::Node) + sizeof(LambCardinality));
+  for (const auto& n : program.Instructions()) {
+    add(n.schema.ColumnCount(), sizeof(Column) + sizeof(size_t));
+    add(n.inputs.capacity(), sizeof(HighInput));
+    for (const auto& edge : n.inputs) {
+      add(edge.keys.capacity(), sizeof(slot_t));
+      add(edge.required.capacity());
+      add(edge.last_use.capacity());
+    }
+    add(n.label.capacity());
+    add(n.explain.capacity());
+    add(n.live.capacity());
+    add(n.projection.capacity(), sizeof(size_t));
+    add(n.columns.capacity() + n.groups.capacity() + n.finalizers.capacity(),
+        sizeof(NamedExpression) + 96);
+    add(n.readers.capacity() + size_t(bool(n.predicate)),
+        sizeof(Expression) + 96);
+    add(n.order.capacity() + n.suffix.capacity(), sizeof(HighOrderKey) + 96);
+    add(n.provided_order.capacity(), sizeof(LambOrderKey));
+    add(n.transitions.capacity(), sizeof(HighProgram::Node::Transition));
+    if (n.scan) {
+      add(1, sizeof(HighScan));
+      add(n.scan->schema.ColumnCount(), sizeof(Column));
+      if (n.scan->projection)
+        add(n.scan->projection->capacity(), sizeof(slot_t));
+      auto values = [&](const auto& keys) {
+        for (const auto& value : keys) add(EstimateValueMemoryBytes(value));
+      };
+      values(n.scan->begin);
+      values(n.scan->end);
+      for (const auto& pair : n.scan->points) {
+        values(pair.first);
+        values(pair.second);
+      }
+      for (const auto& range : n.scan->ranges) {
+        values(range.begin_key);
+        values(range.end_key);
+      }
+    }
+    if (n.join) add(1, sizeof(HighJoin));
+    if (n.source) add(1, sizeof(HighSource));
+    if (n.rows)
+      for (const auto& row : *n.rows) add(EstimateRowMemoryBytes(row));
+  }
+  add(transfers.capacity(), sizeof(HighTransfer));
+  for (const auto& t : transfers)
+    add(t.key_types.size(), sizeof(ValueType) + 2 * sizeof(slot_t));
+  return total;
+}
+
 namespace {
 using Mask = HighProgram::Mask;
 // Every producer owns its blocking state once. Per-input buffers (e.g.
@@ -1226,15 +1294,19 @@ void HighProgram::AnalyzeOrder() {
   }
 }
 
+void HighProgram::DiscardStatementHints() {
+  for (auto& node : nodes_) {
+    node.ranking_limit.reset();
+    node.vector_range.reset();
+  }
+}
+
 // A consumer may constrain only producers on a private chain. A shared CTE
 // can have readers in another lexical region even with one local use.
 void HighProgram::PlanConsumerHints(const LambEditor& edit) {
   using namespace high_detail;
-  for (auto& n : nodes_) {
-    n.ranking_limit.reset();
-    n.topk_hint.reset();
-    n.vector_range.reset();
-  }
+  DiscardStatementHints();
+  for (auto& n : nodes_) n.topk_hint.reset();
   for (const auto& n : nodes_) {
     if (n.op != HighOp::kFilter && n.op != HighOp::kTopN) continue;
     if (n.op == HighOp::kFilter && (!n.predicate || n.predicate_enforced ||

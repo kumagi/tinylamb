@@ -3097,6 +3097,14 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
             std::move(output.operators), nullptr);
   graph->output_schema = std::move(output.schema);
   FinalizeGraphPasses(query.memory, graph);
+  // Re-evaluate the scalar grant exception against each new activation.
+  if (query.memory.scalar_stream && graph->stages.size() == 2 &&
+      graph->stages[0].sink && !graph->stages[1].sink &&
+      (!graph->stages[1].source ||
+       !graph->stages[1].source->RequiresBufferMemoryGrant())) {
+    graph->estimated_grant_bytes = 0;
+    graph->min_grant_bytes = 0;
+  }
   return Status::kSuccess;
 }
 

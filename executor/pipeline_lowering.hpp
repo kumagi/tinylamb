@@ -52,11 +52,13 @@ class PipelineLowering : public HighLowering {
       const Plan& plan, const PipelineLoweringOptions& options);
   [[nodiscard]] static StatusOr<PipelineGraph> Lower(
       const Plan& plan, TransactionContext& ctx,
-      const PipelineLoweringOptions& options = {});
+      const PipelineLoweringOptions& options = {},
+      std::optional<HighQuery>* prepared = nullptr);
 
   [[nodiscard]] static StatusOr<Executor> LowerToExecutor(
       const Plan& plan, TransactionContext& ctx,
-      const PipelineLoweringOptions& options = {});
+      const PipelineLoweringOptions& options = {},
+      std::optional<HighQuery>* prepared = nullptr);
 
   [[nodiscard]] static Status LowerNode(const Plan& plan,
                                         TransactionContext& ctx,

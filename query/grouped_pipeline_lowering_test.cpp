@@ -212,6 +212,56 @@ TEST(GroupedPipelineLoweringTest,
   db->DeleteAll();
 }
 
+TEST(GroupedPipelineLoweringTest,
+     RetainedProgramRebuildsIndependentAggregateState) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("grouped_replay_" + RandomString()));
+  std::optional<HighQuery> query;
+  std::weak_ptr<PlanBase> lifetime;
+  {
+    auto ctx = db->BeginReadOnlyContext();
+    const Schema schema("v", {Column("k", ValueType::kInt64)});
+    Plan core = std::make_shared<ValuesPlan>(
+        schema,
+        std::vector<Row>{Row({Value(1)}), Row({Value(1)}), Row({Value(2)})});
+    lifetime = core;
+    SelectStatement select(
+        {NamedExpression("c", AggregateExpressionExp(AggregationType::kCount,
+                                                     ColumnValueExp("*")))},
+        {"v"}, Expression{});
+    auto initial = TryLowerGroupedStatementToPipeline(select, core, ctx, {}, {},
+                                                      false, {}, &query);
+    ASSERT_TRUE(initial.HasValue()) << initial.GetStatus();
+    ASSERT_TRUE(initial.Value());
+    ASSERT_TRUE(query);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+
+  ASSERT_TRUE(lifetime.expired());
+  EXPECT_GT(query->EstimatedBytes(), sizeof(HighQuery));
+  auto ctx = db->BeginReadOnlyContext();
+  PipelineGraph a, b;
+  ASSERT_EQ(PipelineLowering::LowerHigh(*query, ctx, &a), Status::kSuccess);
+  ASSERT_EQ(PipelineLowering::LowerHigh(*query, ctx, &b), Status::kSuccess);
+  ASSERT_EQ(a.stages.size(), 2U);
+  ASSERT_EQ(b.stages.size(), 2U);
+  EXPECT_NE(a.stages[0].sink, b.stages[0].sink);
+  EXPECT_EQ(a.estimated_grant_bytes, 0U);
+  EXPECT_EQ(b.min_grant_bytes, 0U);
+
+  for (auto* graph : {&a, &b}) {
+    PipelineExecutor exec(&ctx, std::move(*graph));
+    Row row;
+    ASSERT_TRUE(exec.Next(&row, nullptr));
+    ASSERT_EQ(row.Count(), 1U);
+    EXPECT_EQ(row[0], Value(3));
+    EXPECT_FALSE(exec.Next(&row, nullptr));
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
+
 TEST(GroupedPipelineLoweringTest, CaptureExplainFlagPropagatesToGraph) {
   const Schema schema("v", {Column("k", ValueType::kInt64)});
   ASSIGN_OR_ASSERT_FAIL(

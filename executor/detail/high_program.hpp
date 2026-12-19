@@ -284,6 +284,8 @@ class HighProgram {
   [[nodiscard]] const Status& GetStatus() const { return status_; }
   [[nodiscard]] const Input& Output() const { return output_; }
   [[nodiscard]] std::string Explain() const;
+  // Called only before publishing a program that can be rebound.
+  void DiscardStatementHints();
   [[nodiscard]] StatusOr<std::shared_ptr<const SelectStatement>>
   BindCommandInput(TransactionContext& ctx, const SelectStatement& stmt,
                    const Schema& outer, const RegionBinder& binder);
@@ -386,12 +388,14 @@ struct HighTransfer {
 struct HighMemory {
   LambCardinality input;
   size_t working_set{}, stream{}, minimum{size_t{64} << 10};
-  bool force_blocking{};
+  bool force_blocking{}, scalar_stream{};
 };
 struct HighQuery {
   HighProgram program;
   std::vector<HighTransfer> transfers;
   HighMemory memory;
+  [[nodiscard]] bool CanRetain() const;
+  [[nodiscard]] size_t EstimatedBytes() const noexcept;
 };
 
 }  // namespace tinylamb

@@ -439,7 +439,9 @@ HighProgram::Tail PipelineLowering::BindOutput(
 
 StatusOr<PipelineGraph> PipelineLowering::Lower(
     const Plan& plan, TransactionContext& ctx,
-    const PipelineLoweringOptions& options) {
+    const PipelineLoweringOptions& options,
+    std::optional<HighQuery>* prepared) {
+  if (prepared) prepared->reset();
   PipelineGraph graph;
   graph.capture_explain = options.capture_explain;
   graph.subquery_executor = options.subquery_executor;
@@ -456,13 +458,15 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
           ? query.memory.input.RequestedDop(query.memory.minimum)
           : options.requested_dop;
   RETURN_IF_FAIL(LowerHigh(query, ctx, &graph));
+  if (prepared && query.CanRetain()) prepared->emplace(std::move(query));
   return graph;
 }
 
 StatusOr<Executor> PipelineLowering::LowerToExecutor(
     const Plan& plan, TransactionContext& ctx,
-    const PipelineLoweringOptions& options) {
-  ASSIGN_OR_RETURN(PipelineGraph, graph, Lower(plan, ctx, options));
+    const PipelineLoweringOptions& options,
+    std::optional<HighQuery>* prepared) {
+  ASSIGN_OR_RETURN(PipelineGraph, graph, Lower(plan, ctx, options, prepared));
   return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
 }
 

@@ -1517,7 +1517,9 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     const SelStmt& select, const Plan& core_plan, TransactionContext& ctx,
     std::function<string()> explain_text_producer,
     const std::function<Expr(const Expr&)>& resolve_alias, bool capture_explain,
-    PipelineContext::SubqueryExecuteFn subquery) {
+    PipelineContext::SubqueryExecuteFn subquery,
+    std::optional<HighQuery>* prepared) {
+  if (prepared) prepared->reset();
   if (!core_plan) {
     return optional<PipelineGraph>(nullopt);
   }
@@ -1543,18 +1545,9 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   graph.requested_dop = query.memory.input.RequestedDop(min_grant);
   query.memory.minimum = min_grant;
   query.memory.force_blocking = true;
+  query.memory.scalar_stream = scalar && !has_distinct_or_collection;
   RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
-  const bool is_pure_scalar_agg =
-      scalar && !has_distinct_or_collection && graph.stages.size() == 2 &&
-      graph.stages[0].sink != nullptr && graph.stages[1].sink == nullptr &&
-      (graph.stages[1].source == nullptr ||
-       !graph.stages[1].source->RequiresBufferMemoryGrant());
-  if (is_pure_scalar_agg) {
-    // Pure scalar aggregates without DISTINCT/collection accumulators hold O(1)
-    // state per worker and do not need a multi-MiB pre-reserved query grant.
-    graph.estimated_grant_bytes = 0;
-    graph.min_grant_bytes = 0;
-  }
+  if (prepared && query.CanRetain()) prepared->emplace(std::move(query));
   return optional<PipelineGraph>(std::move(graph));
 }
 
