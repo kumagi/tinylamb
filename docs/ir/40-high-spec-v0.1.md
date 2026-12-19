@@ -1,6 +1,6 @@
 # 40. TinylambIR-High 仕様 v0.1: 圧縮列の層
 
-> **位置づけ（2026-12-19 改訂）**: 本書の「圧縮列の層」は独立した層ではなく、LambIR の圧縮列の命令の種類（値の型 `kEncCol`）である。5 章の書き換え規則は LambIR の局所的な書き換え規則（[74 §4.6](74-lambir.md)）として書く。本文の Low への引き渡しは旧案であり、JIT 対象は `CodegenBuilder` で直接 LLVM IR を生成する（[74 §6](74-lambir.md)）。
+> **位置づけ（2026-12-20 改訂）**: 本書は旧 68 方式時点の調査・設計記録であり、現行の圧縮列設計は [74 §4.14、6.6](74-lambir.md) に統合した。現行の PAX（[`pax_chunk.hpp`](../../table/pax_chunk/pax_chunk.hpp) の 11 方式 `0..10`）と TLCS（[`tlcs_file.hpp`](../../table/tlcs_file.hpp) の 14 タグ）は浅い合成に整理されたため、ヒープ確保を伴うポインタ木 `Node<L>` は組まず、固定サイズの値型ディスクリプタとして `Representation` に直結させる。1,024 行の SubRegion ごとの方式変化による複数列 JIT の組み合わせ爆発を避けるため、1 列 × SubRegion 単位の圧縮述語・単一列集約境界と、少数の正規表現（`Flat` / `DictCodes` / `ForBitPack` / `Rle` / 行 ID）を読む後段の融合 JIT ステージを分ける（Data Blocks 型 2 段境界）。また SQL の `NULL`（validity）とは別に、MVCC スナップショット可視性 `visibility: AllVisible | Bitmask` を第一級で扱う。過去 68/67 方式の名残はコード中から痕跡を除去し、P6 の完了後に本書の旧 68 方式の記述もドキュメントから削除・整理する。
 
 状態: **案（未実装）**。2026-12-06 版。決定事項は [00-index.md](00-index.md) の表と本書 9 章にまとめる。
 関連: [10-background-survey.md](10-background-survey.md)（層構成の根拠）、[20-codec-primitives.md](20-codec-primitives.md)（部品分解）、[30-scheme-census.md](30-scheme-census.md)（実データでの採用状況）。

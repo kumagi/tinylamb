@@ -5,7 +5,7 @@
 
 ## 0. 位置づけ
 
-> **2026-12-19 改訂**: 「パイプラインの層」は独立した層ではなく、LambIR のステージの命令の種類である（[74](74-lambir.md)）。ステージは、関係の命令を下ろすパス `StageFormation` が作る `stage` 命令の領域として表す。ステージ分けの規則は今の PipelineGraph と同じものを 1 か所で持つ。本書のコンパイルの範囲、状態の型、スピルと再開、コンパイルの判断の方針は、ステージの命令とコード生成の出口に引き継ぐ。本文の Low を経由する部分は旧案であり、`CodegenBuilder` から直接 LLVM IR を生成する（[74 §6](74-lambir.md)）。
+> **2026-12-20 改訂**: 「パイプラインの層」は独立した層ではなく、LambIR のステージの命令の種類である（[74](74-lambir.md)）。ステージは、関係の命令を下ろすパス `StageFormation` が作る `stage` 命令の領域として表す。ステージ分けの規則は今の PipelineGraph と同じものを 1 か所で持つ。本書のコンパイルの範囲、状態の型、スピルと再開、コンパイルの判断の方針は、ステージの命令とコード生成の出口に引き継ぐ。本文の Low を経由する部分は旧案であり、`CodegenBuilder` から直接 LLVM IR を生成する（[74 §6](74-lambir.md)）。また、§1 および §10 の「`Combine`・ソート・窓関数・高 NDV 集約の併合は Proxy のままでよい」という初期前提は、ウォーム実行での性能死角をなくす方針（2 段 Radix Partitioned GroupAgg、JIT パック正規化バイナリキーによる Radix Sort、Window Segment Tree と単一区画内並列。[74 §6.7](74-lambir.md)）により更新された。
 
 現行のパイプライン実行（`PipelineSource → PipelineOperator* → PipelineSink`、シンクは `Init → Consume* → Combine → Finalize`）を土台にし、**1 つの `PipelineStage` の「ソースのスキャン → 演算子 → シンクの Consume」を TinylambIR で 1 本の関数にコンパイルする**。
 
