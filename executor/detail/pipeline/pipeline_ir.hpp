@@ -42,6 +42,7 @@ class HighProgram;
 struct HighRegion;
 struct HighRegionScope;
 struct HighCommand;
+struct HighMemory;
 struct HighInput;
 enum class StatementType : uint8_t;
 struct OocSharedCteState;
@@ -167,9 +168,12 @@ class PipelineContext {
  private:
   size_t wave_share_{0};
   size_t wave_floor_{0};
+  const PipelineStageState* single_stage_{nullptr};
 
  public:
   SharedCteStates shared_cte_states;
+  std::optional<size_t> auto_dop_minimum{};
+  [[nodiscard]] size_t StageDopLimit(const PipelineStageState& stage) const;
 };
 
 // Optional physical encoding for one pull. The frame owns the storage
@@ -688,6 +692,9 @@ struct PipelineGraph {
   size_t estimated_grant_bytes{0};
   size_t min_grant_bytes{0};
   size_t requested_dop{1};
+  // Absent for explicit limits, including an explicit single worker.
+  std::optional<size_t> auto_dop_minimum{};
+  void SetAutoDop(const HighMemory& memory);
   bool capture_explain{true};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
   // Only repeatable bodies have a state plan. Their stages are immutable

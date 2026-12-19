@@ -2316,8 +2316,9 @@ class OocSharedCteSource final : public PipelineSource {
                                    DataChunk* out, size_t max_rows) override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
-    return state_ != nullptr ? std::optional<uint64_t>(state_->total_rows)
-                             : std::nullopt;
+    if (!state_ || !state_->published.load(std::memory_order_acquire))
+      return std::nullopt;
+    return state_->total_rows;
   }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;

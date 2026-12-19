@@ -441,10 +441,10 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   auto tail = BindOutput(plan, options);
   auto query = Bind(plan, ctx, options.bind_high, std::move(tail),
                     graph.subquery_executor);
-  graph.requested_dop =
-      options.requested_dop == PipelineLoweringOptions::kAutoDop
-          ? query.memory.input.RequestedDop(query.memory.minimum)
-          : options.requested_dop;
+  if (options.requested_dop == PipelineLoweringOptions::kAutoDop)
+    graph.SetAutoDop(query.memory);
+  else
+    graph.requested_dop = options.requested_dop;
   RETURN_IF_FAIL(LowerHigh(query, ctx, &graph));
   if (prepared && query.CanRetain()) prepared->emplace(std::move(query));
   return graph;

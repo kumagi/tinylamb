@@ -1543,8 +1543,8 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   auto query = PipelineLowering::Bind(
       core_plan, ctx, MakeGroupedBinder(),
       BindGroupedInstructions(&*prep, core_plan), graph.subquery_executor);
-  graph.requested_dop = query.memory.input.RequestedDop(min_grant);
   query.memory.minimum = min_grant;
+  graph.SetAutoDop(query.memory);
   query.memory.force_blocking = true;
   query.memory.scalar_stream = scalar && !has_distinct_or_collection;
   RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));

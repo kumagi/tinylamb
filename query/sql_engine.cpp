@@ -2492,7 +2492,7 @@ optional<Executor> ServeCompiledSelect(TxnCtx& ctx,
   PipelineGraph graph;
   graph.capture_explain = capture_explain;
   graph.subquery_executor = std::move(subquery_executor);
-  graph.requested_dop = query.memory.input.RequestedDop(query.memory.minimum);
+  graph.SetAutoDop(query.memory);
   if (!PipelineLowering::LowerHigh(query, ctx, &graph, frame).ok())
     return nullopt;
   return make_shared<PipelineExecutor>(&ctx, std::move(graph));

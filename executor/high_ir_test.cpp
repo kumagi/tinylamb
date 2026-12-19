@@ -696,6 +696,57 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   ASSERT_SUCCESS(tx.PreCommit());
 }
 
+TEST(HighProgramTest, PublishedCteRechecksOnlyAutomaticDop) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("cte_workers_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  auto state = std::make_shared<OocSharedCteState>(
+      Schema("t", {Column("k", ValueType::kInt64)}));
+  constexpr size_t rows = 8192;
+  for (size_t i = 0; i < rows; ++i) {
+    if (i % kDefaultVectorSize == 0) state->chunks.emplace_back();
+    state->chunks.back().Append(Row({Value(static_cast<int64_t>(i))}));
+  }
+  state->total_rows = rows;
+  OocSharedCteSource reader(state);
+  EXPECT_FALSE(reader.EstimatedRowCount());
+  state->published.store(true, std::memory_order_release);
+  ASSIGN_OR_ASSERT_FAIL(LambOp, leaf, MakePublishedInput("cte", state));
+  auto plan = BindHighLeaf(std::move(leaf));
+  LambCardinality actual;
+  actual.rows = rows;
+
+  enum class Mode { kPinned, kAuto, kLimit };
+  for (Mode mode : {Mode::kPinned, Mode::kAuto, Mode::kLimit}) {
+    const bool automatic = mode != Mode::kPinned;
+    PipelineLoweringOptions options;
+    if (mode == Mode::kLimit) options.post_limit = 1;
+    options.requested_dop = automatic ? PipelineLoweringOptions::kAutoDop : 1;
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, tx, options));
+    ASSERT_EQ(graph.auto_dop_minimum.has_value(), automatic);
+    // Model the ceiling chosen before a materializing sink sealed its output.
+    if (automatic) {
+      HighMemory before;
+      before.input.rows = 1;
+      graph.SetAutoDop(before);
+    }
+    ASSERT_EQ(graph.requested_dop, 1U);
+    PipelineExecutor exec(&tx, std::move(graph));
+    size_t count = 0;
+    DataChunk chunk;
+    while (auto n = exec.NextBatch(&chunk, kDefaultVectorSize)) count += n;
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(count, mode == Mode::kLimit ? 1U : rows);
+    EXPECT_EQ(exec.Metrics().effective_dop,
+              mode == Mode::kAuto ? actual.RequestedDop() : 1U);
+    EXPECT_LE(exec.Metrics().effective_dop, exec.Metrics().permitted_dop);
+  }
+  ASSERT_SUCCESS(tx.PreCommit());
+}
+
 TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("published_" + RandomString()));

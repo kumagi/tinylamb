@@ -303,7 +303,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.lamb_fused_jit_batches =
       lamb_fused_jit_batches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
-  m.permitted_dop = permitted_dop;
+  // A published input may have received a higher local admission.
+  m.permitted_dop = std::max(permitted_dop, effective_dop);
   m.subquery_cache_hits = subquery_cache_hits.load(std::memory_order_relaxed);
   m.ooc = ooc_metrics.Snapshot();
   return m;
@@ -733,8 +734,27 @@ StatusOr<Executor> PipelineGraph::ExecuteCommand(
   return Executor(std::make_shared<PipelineExecutor>(&ctx, std::move(graph)));
 }
 
+void PipelineGraph::SetAutoDop(const HighMemory& memory) {
+  auto_dop_minimum = memory.minimum;
+  requested_dop = memory.input.RequestedDop(memory.minimum);
+}
+
+size_t PipelineContext::StageDopLimit(const PipelineStageState& stage) const {
+  if (!auto_dop_minimum || single_stage_ != &stage) return permitted_dop;
+  const auto* cte = dynamic_cast<const OocSharedCteSource*>(stage.source.get());
+  if (!cte) return permitted_dop;
+  const auto rows = cte->EstimatedRowCount();
+  if (!rows || !std::in_range<size_t>(*rows)) return permitted_dop;
+  LambCardinality exact;
+  exact.rows = *rows;
+  // Raise only the estimate-derived ceiling. The stage still has to fit its
+  // current grant, physical partitions and the operators' parallel contracts.
+  return std::max(permitted_dop, exact.RequestedDop(*auto_dop_minimum));
+}
+
 void PipelineContext::BeginWave(
     std::span<const PipelineStageState> stages) noexcept {
+  single_stage_ = stages.size() == 1 ? &stages.front() : nullptr;
   wave_share_ = wave_floor_ = 0;
   if (stages.empty()) return;
   for (const auto& stage : stages) {
@@ -789,7 +809,8 @@ StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
 
 size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   const bool output = !stage.sink;
-  if (ctx->permitted_dop <= 1 || !stage.source ||
+  const auto limit = ctx->StageDopLimit(stage);
+  if (limit <= 1 || !stage.source ||
       (output ? !stage.source->SupportsParallelRoot() ||
                     !stage.source->SupportsParallelPull()
               : !stage.sink->SupportsParallelConsume()))
@@ -809,8 +830,8 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   }
   if (stage.source->RequiresBufferMemoryGrant()) budget /= 2;
   if (!budget && !ctx->grant.Unlimited()) return 1;
-  size_t dop = QueryMemoryGrant::ComputeEffectiveDop(ctx->permitted_dop, budget,
-                                                     min_dop_bytes);
+  size_t dop =
+      QueryMemoryGrant::ComputeEffectiveDop(limit, budget, min_dop_bytes);
   if (dop <= 1) {
     return dop;
   }
@@ -1837,6 +1858,8 @@ Status PipelineExecutor::Initialize() {
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
+  if (!frame_ && ctx_->permitted_dop == graph_.requested_dop)
+    ctx_->auto_dop_minimum = graph_.auto_dop_minimum;
   OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
 
   if (stages_.empty()) {
