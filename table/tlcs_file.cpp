@@ -3813,6 +3813,13 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         .sparse_applied = &sparse_applied,
     };
     RETURN_IF_FAIL(DecodeFullColumnCore(sr, fopt, &alt_n, &alt_a));
+    if (OocQueryScope::CurrentScope()) {
+      const auto& col = out->columns[idx];
+      OocQueryScope::RecordDecode(
+          col.nulls.size() + col.int_cells.size() * sizeof(int64_t) +
+          col.dict_codes.size() + col.varchar_bytes.size() +
+          col.varchar_ends.size() * sizeof(uint32_t));
+    }
     const bool is_bytes = IsByteStringType(m.type);
     const bool is_point =
         !varchar_rows.empty() && !len_only &&

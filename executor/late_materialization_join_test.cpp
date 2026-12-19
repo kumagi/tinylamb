@@ -407,7 +407,7 @@ TEST_F(LateMaterializationJoinTest, StaleIndexFallsBackToPredicateJoin) {
             nullptr);
   std::ostringstream dump;
   executor->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("NestedLoopJoin"), std::string::npos) << dump.str();
+  EXPECT_NE(dump.str().find("HashJoin"), std::string::npos) << dump.str();
   const std::vector<Row> rows = Drain(executor.get());
   ASSERT_EQ(rows.size(), 4U);
   EXPECT_EQ(rows.front(), (Row({Value(1), Value(10), Value(1), Value(100)})));

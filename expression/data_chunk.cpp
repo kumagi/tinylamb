@@ -258,21 +258,16 @@ void WithPhysicalSelection(const DataChunk& source, const uint32_t* selection,
     fn(selection);
     return;
   }
-  const auto src_sel = source.Selection();
+  const RowMapping inner{0, source.Selection().data()};
+  const std::span<const uint32_t> outer(selection, count);
   if (count <= kDefaultVectorSize) {
-    std::array<uint32_t, kDefaultVectorSize> phys{};
-    for (size_t i = 0; i < count; ++i) {
-      phys[i] =
-          selection[i] == kNullRowIndex ? kNullRowIndex : src_sel[selection[i]];
-    }
+    std::array<uint32_t, kDefaultVectorSize> phys;
+    ComposeRowMapping(inner, outer, std::span(phys).first(count));
     fn(phys.data());
     return;
   }
-  std::vector<uint32_t> phys(count);
-  for (size_t i = 0; i < count; ++i) {
-    phys[i] =
-        selection[i] == kNullRowIndex ? kNullRowIndex : src_sel[selection[i]];
-  }
+  std::vector<uint32_t> phys;
+  ComposeRowMapping(inner, outer, &phys);
   fn(phys.data());
 }
 
@@ -1781,9 +1776,12 @@ void DataChunk::MaterializeSelection(DataChunk* scratch) {
         remapped.push_back(PositionAtPhysical(idx));
       }
       positions_.swap(remapped);
-      if (sel_count)
+      if (sel_count) {
+        OocQueryScope::RecordCopy(positions_.size() * sizeof(RowPosition),
+                                  true);
         OocQueryScope::RecordCompaction(
             sel_count, positions_.size() * sizeof(RowPosition));
+      }
     }
     size_ = sel_count;
     clear_sel();
@@ -2041,6 +2039,18 @@ void DataChunk::AppendGather(const DataChunk& source, const uint32_t* selection,
   });
 }
 
+size_t DataChunk::PayloadBytes() const noexcept {
+  size_t bytes = positions_.size() * sizeof(RowPosition);
+  for (const auto& col : columns_) bytes += col.BufferBytes();
+  return bytes;
+}
+
+void DataChunk::RecordGrowth(size_t before, bool materialized) const noexcept {
+  if (!OocQueryScope::CurrentScope()) return;
+  const size_t after = PayloadBytes();
+  if (after > before) OocQueryScope::RecordCopy(after - before, materialized);
+}
+
 template <typename ColIdxFn>
 void DataChunk::AppendGatherColsPhysical(const DataChunk& source,
                                          const uint32_t* selection,
@@ -2049,6 +2059,7 @@ void DataChunk::AppendGatherColsPhysical(const DataChunk& source,
   if (count == 0) {
     return;
   }
+  const auto before = OocQueryScope::CurrentScope() ? PayloadBytes() : 0;
   bool single_contiguous =
       (selection[count - 1] >= selection[0]) &&
       (static_cast<size_t>(selection[count - 1] - selection[0]) == count - 1);
@@ -2069,6 +2080,7 @@ void DataChunk::AppendGatherColsPhysical(const DataChunk& source,
       }
     }
     AppendPositionsSlice(source, start, count);
+    RecordGrowth(before, true);
     size_ += count;
     return;
   }
@@ -2107,6 +2119,7 @@ void DataChunk::AppendGatherColsPhysical(const DataChunk& source,
     }
   }
   AppendPositionsGather(source, selection, count);
+  RecordGrowth(before, true);
   size_ += count;
 }
 
@@ -2166,12 +2179,7 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
     const ValueType t = col.Type();
     return t == ValueType::kInt64 || t == ValueType::kDate;
   };
-  const bool track_copy = OocQueryScope::CurrentScope() != nullptr;
-  size_t bytes_before = 0;
-  if (track_copy) {
-    bytes_before = positions_.size() * sizeof(RowPosition);
-    for (const auto& col : columns_) bytes_before += col.BufferBytes();
-  }
+  const auto before = OocQueryScope::CurrentScope() ? PayloadBytes() : 0;
   WithPhysicalSelection(
       left, matches.left.data(), count, [&](const uint32_t* left_sel) {
         WithPhysicalSelection(
@@ -2189,13 +2197,7 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
                                     count);
             });
       });
-  if (track_copy) {
-    size_t bytes_after = positions_.size() * sizeof(RowPosition);
-    for (const auto& col : columns_) bytes_after += col.BufferBytes();
-    if (bytes_after > bytes_before) {
-      OocQueryScope::RecordCopy(bytes_after - bytes_before);
-    }
-  }
+  RecordGrowth(before, true);
   size_ += count;
 }
 
@@ -2229,6 +2231,7 @@ void DataChunk::AppendSlice(const DataChunk& source, size_t offset,
   if (will_rebind && column_names_ != source.column_names_) {
     column_names_ = source.column_names_;
   }
+  const auto before = OocQueryScope::CurrentScope() ? PayloadBytes() : 0;
   for (size_t c = 0; c < columns_.size(); ++c) {
     const ColumnVector& column = source.ColumnAt(c);
     columns_[c].AppendSlice(column, offset, count);
@@ -2239,6 +2242,7 @@ void DataChunk::AppendSlice(const DataChunk& source, size_t offset,
     }
   }
   AppendPositionsSlice(source, offset, count);
+  RecordGrowth(before, false);
   size_ += count;
 }
 

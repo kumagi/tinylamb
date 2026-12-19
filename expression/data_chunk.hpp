@@ -630,6 +630,8 @@ class DataChunk {
   void EnsureColumnsLayout(size_t n, TypeFn&& type_at,
                            UnsignedFn&& is_unsigned_at,
                            const char* mismatch_msg);
+  [[nodiscard]] size_t PayloadBytes() const noexcept;
+  void RecordGrowth(size_t before, bool materialized) const noexcept;
   void AppendPositionsSlice(const DataChunk& source, size_t start,
                             size_t count);
   void AppendPositionsGather(const DataChunk& source, const uint32_t* selection,

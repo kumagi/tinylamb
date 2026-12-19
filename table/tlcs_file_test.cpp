@@ -5139,12 +5139,19 @@ TEST(TlcsFileTest, TelemetryDisabledSkipsCountersAndStreamCacheEvictsLru) {
   const std::array<slot_t, 1> col0 = {0};
   TlcsFile::DecodedBlock blk;
 
-  // Verify disabled telemetry does not record counts.
+  // Per-query bytes are independent of optional global access telemetry.
+  OocQueryMetrics query_metrics;
+  OocQueryScope scope(&query_metrics);
   TlcsFile::ResetColumnAccessTelemetry();
   TlcsFile::SetColumnAccessTelemetryEnabled(false);
   ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
       0, col0, sc, &blk, true, nullptr, {}, false, {}, true));
   EXPECT_EQ(TlcsFile::GetColumnAccessTelemetry().by_col[0].TotalAccesses(), 0U);
+
+  EXPECT_EQ(query_metrics.Snapshot().decoded_bytes,
+            blk.columns[0].int_cells.size() * sizeof(int64_t) +
+                blk.columns[0].nulls.size());
+  EXPECT_GT(query_metrics.Snapshot().decoded_bytes, 0U);
 
   // Re-enable telemetry and admit block 0 on its 2nd hit.
   TlcsFile::ResetColumnAccessTelemetry();

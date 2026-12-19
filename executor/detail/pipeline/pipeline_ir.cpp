@@ -169,10 +169,17 @@ PipelineContext::SubqueryExecuteFn::operator()(
   return entry->Invoke(ctx, frame, outer);
 }
 
-StatusOr<relational_detail::Relation> PipelineCalls::Entry::Invoke(
-    TransactionContext& ctx, const std::shared_ptr<const PipelineFrame>& frame,
+// The execution frame is shared by all consumers. Borrow each batch only
+// until consume returns. Relation owners decide when to spill retained rows.
+template <class Consumer>
+static Status VisitCallBatches(
+    const PipelineCalls::Entry& entry, TransactionContext& ctx,
+    const std::shared_ptr<const PipelineFrame>& frame,
     const relational_detail::Scope* outer,
-    std::shared_ptr<const relational_detail::Relation> delta) const {
+    std::shared_ptr<const relational_detail::Relation> delta,
+    Consumer&& consume) {
+  const auto& binding = entry.binding;
+  const auto& target = entry.target;
   if (!binding) return Status::kInvalidArgument;
   const auto& call = *binding;
   RETURN_IF_FAIL(call.error);
@@ -194,16 +201,28 @@ StatusOr<relational_detail::Relation> PipelineCalls::Entry::Invoke(
                          "recursive step requires a delta");
     activation->deltas[call.caller] = std::move(delta);
   }
-  relational_detail::Relation rel;
-  rel.schema = target->output_schema;
   PipelineExecutor exec(&ctx, target, std::move(activation));
   DataChunk batch;
   while (exec.NextBatch(&batch)) {
-    for (size_t i = 0; i < batch.Size(); ++i) rel.AddRow(batch.RowAt(i));
-    RETURN_IF_FAIL(rel.GetStatus());
+    RETURN_IF_FAIL(consume(std::as_const(batch)));
     batch.Reset();
   }
-  RETURN_IF_FAIL(exec.GetStatus());
+  return exec.GetStatus();
+}
+
+StatusOr<relational_detail::Relation> PipelineCalls::Entry::Invoke(
+    TransactionContext& ctx, const std::shared_ptr<const PipelineFrame>& frame,
+    const relational_detail::Scope* outer,
+    std::shared_ptr<const relational_detail::Relation> delta) const {
+  relational_detail::Relation rel;
+  if (target) rel.schema = target->output_schema;
+  RETURN_IF_FAIL(VisitCallBatches(*this, ctx, frame, outer, std::move(delta),
+                                  [&](const DataChunk& batch) {
+                                    for (size_t i = 0; i < batch.Size(); ++i) {
+                                      rel.AddRow(batch.RowAt(i));
+                                    }
+                                    return rel.GetStatus();
+                                  }));
   RETURN_IF_FAIL(rel.FinishSpill());
   return rel;
 }
@@ -1036,42 +1055,67 @@ class PipelineEvaluationContext final : public EvaluationContext {
         }
       }
     }
-    ASSIGN_OR_RETURN(relational_detail::Relation, rel,
-                     ctx_->subquery_executor(*ctx_->txn, statement, outer_ptr));
     SubqueryResult out;
-    out.column_count = rel.schema.ColumnCount();
     const bool as_struct = statement.AsStruct();
-    if (!as_struct && rel.schema.ColumnCount() == 1) {
-      const ValueType t = rel.schema.GetColumn(0).Type();
-      if (t == ValueType::kInt64) {
-        out.element_type_hint = "INT64";
-      } else if (t == ValueType::kDouble) {
-        out.element_type_hint = "FLOAT64";
-      } else if (t == ValueType::kVarChar) {
-        out.element_type_hint = "STRING";
-      } else if (t == ValueType::kDate) {
-        out.element_type_hint = "DATE";
-      }
-    }
-    RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
-      const bool already_packed_struct =
-          as_struct && r.Count() == 1 && r[0].IsStruct();
-      if (r.Count() > 1 || (as_struct && !already_packed_struct)) {
-        std::vector<std::pair<std::string, Value>> fields;
-        fields.reserve(r.Count());
-        for (size_t c = 0; c < r.Count(); ++c) {
-          std::string fname = c < rel.schema.ColumnCount()
-                                  ? rel.schema.GetColumn(c).Name().name
-                                  : "";
-          fields.emplace_back(std::move(fname), r[c]);
+    auto describe = [&](const Schema& schema) {
+      out.column_count = schema.ColumnCount();
+      if (!as_struct && schema.ColumnCount() == 1) {
+        const ValueType t = schema.GetColumn(0).Type();
+        if (t == ValueType::kInt64) {
+          out.element_type_hint = "INT64";
+        } else if (t == ValueType::kDouble) {
+          out.element_type_hint = "FLOAT64";
+        } else if (t == ValueType::kVarChar) {
+          out.element_type_hint = "STRING";
+        } else if (t == ValueType::kDate) {
+          out.element_type_hint = "DATE";
         }
-        out.values.push_back(Value::Struct(std::move(fields)));
-      } else if (r.Count() == 1) {
-        out.values.push_back(r[0]);
-      } else {
-        out.values.emplace_back();
       }
-    }));
+    };
+    auto append = [&](const Schema& schema, size_t width, auto cell) {
+      if (width == 0) {
+        out.values.emplace_back();
+        return;
+      }
+      Value first = cell(0);
+      if (width == 1 && (!as_struct || first.IsStruct())) {
+        out.values.push_back(std::move(first));
+        return;
+      }
+      std::vector<std::pair<std::string, Value>> fields;
+      fields.reserve(width);
+      for (size_t c = 0; c < width; ++c) {
+        fields.emplace_back(
+            c < schema.ColumnCount() ? schema.GetColumn(c).Name().name : "",
+            c == 0 ? std::move(first) : cell(c));
+      }
+      out.values.push_back(Value::Struct(std::move(fields)));
+    };
+    const auto& fn = ctx_->subquery_executor;
+    if (fn.execute) {
+      ASSIGN_OR_RETURN(relational_detail::Relation, rel,
+                       fn(*ctx_->txn, statement, outer_ptr));
+      describe(rel.schema);
+      RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
+        append(rel.schema, r.Count(), [&](size_t c) { return r[c]; });
+      }));
+    } else {
+      const auto* entry = fn.calls ? fn.calls->Find(statement) : nullptr;
+      if (!entry)
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unbound Pipeline IR call");
+      RETURN_IF_FAIL(VisitCallBatches(
+          *entry, *ctx_->txn, fn.frame, outer_ptr, {},
+          [&](const DataChunk& batch) {
+            for (size_t i = 0; i < batch.Size(); ++i) {
+              const size_t row = batch.MapRowIndex(i);
+              append(entry->target->output_schema, batch.ColumnCount(),
+                     [&](size_t c) { return batch.ColumnAt(c).ValueAt(row); });
+            }
+            return Status::kSuccess;
+          }));
+      describe(entry->target->output_schema);
+    }
     if (can_cache && subquery_cache_.size() < 4096 &&
         out.values.size() <= 16384) {
       subquery_cache_.emplace(std::move(cache_key), out);
@@ -1745,6 +1789,9 @@ static void ExplainCompaction(std::ostream& out,
   out << " selection_compactions=" << m.selection_compactions
       << " compacted_rows=" << m.compacted_rows
       << " compacted_bytes=" << m.compacted_bytes << "B";
+  if (m.materialized_bytes)
+    out << " materialized_bytes=" << m.materialized_bytes << "B";
+  if (m.decoded_bytes) out << " decoded_bytes=" << m.decoded_bytes << "B";
   if (m.copied_bytes > 0) {
     out << " copied_bytes=" << m.copied_bytes << "B";
   }

@@ -1240,11 +1240,9 @@ TEST_F(ExecutorTest, RelationalPartitionedAggregationSpillsUnderBudget) {
   EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
-TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
-  // HAVING transpose (aggregate <-> filter): within a grouping every row of a
-  // group carries the same key values, so a conjunct over only grouping-key
-  // columns is decided inside the scan filter; doomed groups never form and
-  // the aggregate-referencing remainder stays post-aggregate.
+TEST_F(ExecutorTest, RelationalHavingRetainsHighFilterAfterGrouping) {
+  // The filter consumes the published group rows through the normal selection
+  // instruction. Lowering must not silently transfer it to the aggregate sink.
   constexpr std::string_view kHavingTable = "HavingTranspose";
   {
     TransactionContext writer = rs_->BeginContext();
@@ -1291,7 +1289,6 @@ TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
     }
     return out.str();
   };
-  // Rows are identical with or without the transpose (semantics guard).
   const auto strictly = run_relational(
       "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1 ORDER "
       "BY k;");
@@ -1307,14 +1304,15 @@ TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
       "ORDER BY k;");
   ASSERT_EQ(null_group.size(), 1U);
   EXPECT_EQ(null_group[0][0], Value());
-  // The transpose is observable in the runtime counters: with the key-only
-  // conjuncts evaluated in the scan filter, the surviving group's rows are
-  // all that reach the aggregator.
   const std::string plan = explain_relational(
       "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1;");
-  EXPECT_NE(plan.find("having=(__tinylamb_grp_0 > 1)"), std::string::npos)
+  EXPECT_NE(plan.find("Selection: (__tinylamb_grp_0 > 1)"), std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("GroupAgg (groups=1, input_rows=4)"), std::string::npos)
+  EXPECT_EQ(plan.find("having="), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SelectionStats rows_evaluated=4 rows_selected=1"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("GroupAgg (groups=4, input_rows=4)"), std::string::npos)
       << plan;
   EXPECT_NE(plan.find("Actual Rows: 1"), std::string::npos) << plan;
 }

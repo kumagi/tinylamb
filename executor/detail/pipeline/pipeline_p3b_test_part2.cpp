@@ -18,6 +18,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -8323,6 +8324,73 @@ TEST(PipelineP3bTest, CooperativeOnSpillRequestedFlushesMajorSinksCleanly) {
   }
 
   EXPECT_EQ(agg_groups, 40U);
+}
+
+TEST(PipelineP3bTest, SealedGracePairsHaveIndependentResumableOwners) {
+  for (bool force : {true, false}) {
+    SCOPED_TRACE(force);
+    const TestKnobsGuard knobs(2ULL << 20, force);
+    const Schema s("t", {Column("k", ValueType::kInt64)});
+    OocHashJoinSpec spec;
+    spec.left_cols = spec.right_cols = {0};
+    spec.left_schema = Schema("b", {Column("k", ValueType::kInt64),
+                                    Column("pad", ValueType::kVarChar)});
+    spec.right_schema = s;
+    spec.kind = JoinKind::kFullOuter;
+    spec.build_left = true;
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    auto grant = QueryMemoryCoordinator::Global().AcquireGrant(8ULL << 20, 0);
+    ASSERT_TRUE(grant.HasValue());
+    PipelineContext ctx(nullptr, grant.MoveValue(), 2);
+    OocHashBuildSink build(jc);
+    ASSERT_TRUE(build.Init(&ctx, 1).ok());
+    DataChunk input(spec.left_schema, 1024);
+    const Value pad(std::string(force ? 4 : 3000, 'x'));
+    std::vector<Row> probe;
+    for (int64_t i = 0; i < 512; ++i) {
+      input.Append(Row({Value(i), pad}));
+      input.Append(Row({Value(i), pad}));
+      probe.emplace_back(Row({Value(i + 128)}));
+    }
+    ASSERT_TRUE(build.Consume(&ctx, 0, input).ok());
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+    ASSERT_TRUE(jc->spilled);
+    EXPECT_EQ(jc->hybrid_p0_resident, !force);
+    OocAdaptiveHashProbeSource source(
+        jc, std::make_shared<RowVectorSource>(std::move(probe)), {});
+    ASSERT_TRUE(source.SupportsParallelPull());
+    ASSERT_GE(source.MaxParallelWorkers(&ctx).value_or(0), 2U);
+
+    ASSERT_TRUE(source.OpenParallel(&ctx, 2).ok());
+    std::array<std::vector<Row>, 2> rows;
+    auto drain = [&](size_t id) {
+      DataChunk batch;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, has,
+                              source.NextBatchParallel(&ctx, id, &batch, 7));
+        if (!has) break;
+        for (size_t i = 0; i < batch.Size(); ++i)
+          rows[id].push_back(batch.RowAt(i));
+      }
+    };
+    ASSERT_TRUE(RunParallelTasks(2, drain).ok());
+
+    std::array<size_t, 640> counts{};
+    for (auto& shard : rows) {
+      ASSERT_FALSE(shard.empty());
+      for (const Row& row : shard) {
+        const auto key = (row[0].IsNull() ? row[2] : row[0]).value.int_value;
+        ASSERT_LT(static_cast<size_t>(key), counts.size());
+        EXPECT_EQ(row[0].IsNull(), key >= 512);
+        EXPECT_EQ(row[2].IsNull(), key < 128);
+        if (key >= 128 && key < 512) EXPECT_EQ(row[0], row[2]);
+        ++counts[key];
+      }
+    }
+    for (size_t k = 0; k < counts.size(); ++k)
+      EXPECT_EQ(counts[k], k < 512 ? 2U : 1U) << k;
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
 }
 
 TEST(PipelineP3bTest,

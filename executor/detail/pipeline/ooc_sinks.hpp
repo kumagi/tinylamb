@@ -1163,6 +1163,17 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
     uint32_t bit_offset{0};
   };
   struct GracePartitionCursor;
+  // A sealed pair and its recursive descendants have one logical owner.
+  // The cursor borrows the cache and must be destroyed first.
+  struct GraceWork {
+    std::optional<QueryMemoryGrant::LocalBatchCache> cache;
+    std::vector<PendingJoinPair> pending;
+    std::unique_ptr<GracePartitionCursor> cursor;
+    size_t shares{1};
+  };
+  StatusOr<bool> PullGrace(PipelineContext* ctx, GraceWork& work,
+                           DataChunk* out, size_t max_rows);
+
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
   [[nodiscard]] Status PullNextProbeChunk(PipelineContext* ctx, DataChunk* out);
@@ -1170,8 +1181,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   [[nodiscard]] Status FinishHybridGracePartitioning(PipelineContext* ctx);
   [[nodiscard]] Status PrepareGracePartitions(PipelineContext* ctx);
   [[nodiscard]] Status OpenNextPartitionPair(PipelineContext* ctx,
+                                             GraceWork& work,
                                              PendingJoinPair pair);
-  void CleanupGracePairs() noexcept;
+  void CleanupGracePairs(GraceWork& work) noexcept;
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::shared_ptr<PipelineSource> probe_source_;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
@@ -1190,12 +1202,14 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::vector<uint32_t> build_match_indices_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
-  std::vector<PendingJoinPair> pending_pairs_;
-  std::unique_ptr<GracePartitionCursor> active_pair_cursor_;
+  Status PublishGrace(PipelineContext* ctx);
+  std::mutex grace_producer_mu_;
+  std::atomic<bool> grace_published_{false};
+  Status grace_error_{Status::kSuccess};
+  GraceWork grace_;
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
 class OocWindowSink final : public PipelineSink {

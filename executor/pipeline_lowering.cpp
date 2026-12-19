@@ -951,6 +951,45 @@ shared_ptr<OocCrossJoinContext> MakeCrossJoinContext(
   return BuildState(graph, create, std::move(residual), right_src, right_ops);
 }
 
+struct LateMatRightProjection {
+  Schema right_out;
+  vector<NamedExpression> proj_items;
+  vector<slot_t> rkeys_in_out;
+  bool keys_mapped{false};
+};
+
+LateMatRightProjection BuildLateMatRightProjection(
+    const Table& rtbl, const vector<slot_t>& rproj, const Schema& left_schema,
+    const Schema& out_schema, const vector<slot_t>& rcols_phys) {
+  LateMatRightProjection res;
+  const Schema& right_phys = rtbl.GetSchema();
+  vector<Column> rcols_def;
+  rcols_def.reserve(out_schema.ColumnCount() - left_schema.ColumnCount());
+  for (size_t i = left_schema.ColumnCount(); i < out_schema.ColumnCount();
+       ++i) {
+    rcols_def.push_back(out_schema.GetColumn(i));
+  }
+  res.right_out = Schema("", std::move(rcols_def));
+  res.proj_items.reserve(res.right_out.ColumnCount());
+  for (size_t i = 0; i < res.right_out.ColumnCount(); ++i) {
+    res.proj_items.emplace_back(
+        res.right_out.GetColumn(i).Name().ToString(),
+        ColumnValueExp(right_phys.GetColumn(rproj[i]).Name()));
+  }
+  res.keys_mapped = !rcols_phys.empty();
+  res.rkeys_in_out.reserve(rcols_phys.size());
+  for (const slot_t phys_slot : rcols_phys) {
+    auto it = rg::find(rproj, phys_slot);
+    if (it == rproj.end()) {
+      res.keys_mapped = false;
+      res.rkeys_in_out.clear();
+      break;
+    }
+    res.rkeys_in_out.push_back(static_cast<slot_t>(it - rproj.begin()));
+  }
+  return res;
+}
+
 shared_ptr<OocLazyCrossJoinSource> BuildLateMatCrossFallback(
     Transaction* txn, const Table& rtbl, const vector<slot_t>& rproj,
     const Schema& left_schema, const Schema& out_schema, const Expression& pred,
@@ -1888,35 +1927,6 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     if (!enforced && ins.predicate && !late) {
       TryPushSelectionRowNumberLimit(ins, *graph, *out);
-      if (out->operators.empty() && !ContainsQuery(ins.predicate) &&
-          !ins.inputs.empty()) {
-        const size_t prod_id = ins.inputs[0].producer;
-        const auto& pred_ins = high.Instructions()[prod_id];
-        size_t consumers = 0;
-        for (const auto& other : high.Instructions()) {
-          for (const auto& inp : other.inputs) {
-            if (inp.producer == prod_id) ++consumers;
-          }
-        }
-        if (pred_ins.op == HighOp::kReduce && pred_ins.shared_cte == 0 &&
-            consumers == 1 && !pred_ins.ordered) {
-          auto agg_sink = FindUpstreamSink<OocGroupAggSink>(graph, *out);
-          if (agg_sink != nullptr && !agg_sink->OutputLimit().has_value() &&
-              agg_sink->OutputSchema().ColumnCount() ==
-                  out->schema.ColumnCount()) {
-            Expression merged =
-                agg_sink->HavingPredicate()
-                    ? BinaryExpressionExp(agg_sink->HavingPredicate(),
-                                          BinaryOperation::kAnd, ins.predicate)
-                    : ins.predicate;
-            ConfigureState(*graph, agg_sink,
-                           [h = std::move(merged)](OocGroupAggSink& s) {
-                             s.SetHavingPredicate(h);
-                           });
-            enforced = true;
-          }
-        }
-      }
     }
     if (!enforced) {
       out->operators.push_back(
@@ -2837,10 +2847,46 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     const Table* rtbl = ins.join->table;
     const Index* ridx = ins.join->index;
+    vector<slot_t> lcols;
+    vector<slot_t> rcols;
+    const bool has_equi_keys =
+        ins.join->identity != LateMaterializationIdentity::kRowId &&
+        ResolveKeyOffsets(input_schema(), ins.left_keys, &lcols) &&
+        ResolveKeyOffsets(rtbl->GetSchema(), ins.right_keys, &rcols) &&
+        !lcols.empty() && lcols.size() == rcols.size();
+    const LateMatRightProjection right_proj =
+        has_equi_keys
+            ? BuildLateMatRightProjection(*rtbl, ins.join->projection,
+                                          input_schema(), ins.schema, rcols)
+            : LateMatRightProjection{};
     const bool use_lookup =
         ins.join->identity == LateMaterializationIdentity::kRowId ||
         (ridx != nullptr && !ctx.txn_.IndexKeysMayBeStale(ridx->Root()));
     if (!use_lookup) {
+      if (has_equi_keys && right_proj.keys_mapped) {
+        OocHashJoinSpec spec = BuildRightTableHashSpec(
+            lcols, right_proj.rkeys_in_out, input_schema(),
+            right_proj.right_out, JK::kInner, {}, ins.predicate);
+        LoweredStream probe_stream;
+        RETURN_IF_FAIL(lower.Input(&probe_stream));
+        auto join_ctx = MakeHashState(graph, std::move(spec));
+        ScheduleHashBuild(
+            graph, ins, join_ctx,
+            ScanState(graph, ctx, "FullScan",
+                      [rtbl, proj_items = right_proj.proj_items](
+                          TransactionContext& tx) {
+                        return make_shared<Projection>(
+                            proj_items, rtbl->GetSchema(),
+                            make_shared<FullScan>(tx.txn_, *rtbl));
+                      }),
+            {}, /*record_rpt=*/false);
+        return ReturnSource(
+            out,
+            MakeState<OocAdaptiveHashProbeSource>(
+                graph, std::move(join_ctx), std::move(probe_stream.source),
+                std::move(probe_stream.operators), "HashJoin"),
+            ins.schema);
+      }
       LoweredStream left;
       RETURN_IF_FAIL(lower.Input(&left));
       auto make = [rtbl, proj = ins.join->projection, schema = input_schema(),
@@ -2862,12 +2908,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
           });
       return ReturnSource(out, std::move(source), ins.schema);
     }
-    vector<slot_t> lcols;
-    vector<slot_t> rcols;
     if (ins.join->identity != LateMaterializationIdentity::kRowId &&
-        (!ResolveKeyOffsets(input_schema(), ins.left_keys, &lcols) ||
-         !ResolveKeyOffsets(rtbl->GetSchema(), ins.right_keys, &rcols) ||
-         lcols.empty() || lcols.size() != rcols.size())) {
+        !has_equi_keys) {
       return Err(SC::kInvalidArgument,
                  "Unresolved late materialization join keys");
     }
@@ -2886,7 +2928,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
         BuildState(
             graph,
             [rtbl, ridx, lcols = std::move(lcols), rcols = std::move(rcols),
-             ident = ins.join->identity, rowid = ins.join->row_id,
+             right_proj, ident = ins.join->identity, rowid = ins.join->row_id,
              rproj = ins.join->projection, unique = ins.join->unique,
              left_schema = input_schema(), out_schema = ins.schema,
              explain = MakeWrappedExplain(
@@ -2905,6 +2947,32 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                     if (!guard.HoldsLock() ||
                         pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
                       guard = {};
+                      if (right_proj.keys_mapped) {
+                        auto join_ctx = make_shared<OocHashJoinContext>(
+                            BuildRightTableHashSpec(
+                                lcols, right_proj.rkeys_in_out, left_schema,
+                                right_proj.right_out, JK::kInner, {}, pred));
+                        auto build_sink = make_shared<OocHashBuildSink>(
+                            join_ctx, "HashBuild");
+                        RETURN_IF_FAIL(build_sink->Init(pctx, 1));
+                        Projection full_right(
+                            right_proj.proj_items, rtbl->GetSchema(),
+                            make_shared<FullScan>(pctx->txn->txn_, *rtbl));
+                        DataChunk chunk(right_proj.right_out,
+                                        kDefaultVectorSize);
+                        while (full_right.NextBatch(&chunk,
+                                                    kDefaultVectorSize) > 0) {
+                          RETURN_IF_FAIL(build_sink->Consume(pctx, 0, chunk));
+                          chunk.Reset();
+                        }
+                        RETURN_IF_FAIL(full_right.GetStatus());
+                        RETURN_IF_FAIL(build_sink->Finalize(pctx).GetStatus());
+                        return MakeStreamExec(
+                            pctx,
+                            make_shared<OocAdaptiveHashProbeSource>(
+                                std::move(join_ctx), lsrc, lops, "HashJoin"),
+                            OpVec{}, "LateMatHashFallback");
+                      }
                       return MakeStreamExec(
                           pctx,
                           BuildLateMatCrossFallback(

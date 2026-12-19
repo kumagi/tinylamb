@@ -620,7 +620,17 @@ Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
       if (reclaimed == 0 ||
           batch.pending_helpers.fetch_sub(reclaimed, kAcqRel) != reclaimed) {
         std::unique_lock lock(batch.mutex);
-        batch.done.wait(lock, [&] { return batch.completed; });
+        if (!batch.completed) {
+          // Helpers return to the pool immediately. Only the coordinator
+          // blocks at this barrier. Exclude dispatch, work and token reclaim.
+          const auto start = std::chrono::steady_clock::now();
+          batch.done.wait(lock, [&] { return batch.completed; });
+          lock.unlock();
+          const auto elapsed = std::chrono::steady_clock::now() - start;
+          OocQueryScope::RecordBarrierWaitNs(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
+                  .count());
+        }
       }
       return caller_error.ok() ? batch.error : caller_error;
     }

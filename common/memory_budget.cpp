@@ -86,6 +86,21 @@ void ForEachQuery(Fn&& fn) noexcept {
   }
 }
 
+// Scope nodes can be borrowed from the submitting thread. Keep pending
+// counters on the executing thread and publish before changing its scope.
+thread_local uint64_t pending_rows = 0;
+thread_local uint64_t pending_decode_bytes = 0;
+
+void FlushMovement() noexcept {
+  if (!pending_rows && !pending_decode_bytes) return;
+  ForEachQuery([](OocQueryMetrics& m) {
+    if (pending_rows) m.row_conversions.fetch_add(pending_rows, kRlx);
+    if (pending_decode_bytes)
+      m.decoded_bytes.fetch_add(pending_decode_bytes, kRlx);
+  });
+  pending_rows = pending_decode_bytes = 0;
+}
+
 template <typename Fn>
 void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
   fn(global);
@@ -196,10 +211,13 @@ void OocQueryMetrics::RecordReclaim(size_t bytes) noexcept {
 }
 
 OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
+  FlushMovement();
   return {.selection_compactions = selection_compactions.load(kAcq),
           .compacted_rows = compacted_rows.load(kAcq),
           .compacted_bytes = compacted_bytes.load(kAcq),
           .copied_bytes = copied_bytes.load(kAcq),
+          .materialized_bytes = materialized_bytes.load(kAcq),
+          .decoded_bytes = decoded_bytes.load(kAcq),
           .row_conversions = row_conversions.load(kAcq),
           .serial_work_ns = serial_work_ns.load(kAcq),
           .barrier_wait_ns = barrier_wait_ns.load(kAcq),
@@ -224,22 +242,22 @@ void OocQueryScope::RecordCompaction(size_t rows, size_t bytes) noexcept {
   });
 }
 
-void OocQueryScope::RecordCopy(size_t bytes) noexcept {
+void OocQueryScope::RecordDecode(size_t bytes) noexcept {
+  if (tl_ooc_query_scope) pending_decode_bytes += bytes;
+}
+
+void OocQueryScope::RecordCopy(size_t bytes, bool materialized) noexcept {
   if (bytes == 0 || tl_ooc_query_scope == nullptr) {
     return;
   }
   ForEachQuery([&](OocQueryMetrics& metrics) {
     metrics.copied_bytes.fetch_add(bytes, kRlx);
+    if (materialized) metrics.materialized_bytes.fetch_add(bytes, kRlx);
   });
 }
 
 void OocQueryScope::RecordRowConversion(size_t rows) noexcept {
-  if (rows == 0 || tl_ooc_query_scope == nullptr) {
-    return;
-  }
-  ForEachQuery([&](OocQueryMetrics& metrics) {
-    metrics.row_conversions.fetch_add(rows, kRlx);
-  });
+  if (tl_ooc_query_scope) pending_rows += rows;
 }
 
 void OocQueryScope::RecordSerialWorkNs(uint64_t ns) noexcept {
@@ -271,9 +289,13 @@ void OocQueryScope::RecordSpillRepartition(size_t bytes) noexcept {
 
 OocQueryScope::OocQueryScope(OocQueryMetrics* metrics) noexcept
     : metrics_(metrics), prev_scope_(tl_ooc_query_scope) {
+  FlushMovement();
   tl_ooc_query_scope = this;
 }
-OocQueryScope::~OocQueryScope() { tl_ooc_query_scope = prev_scope_; }
+OocQueryScope::~OocQueryScope() {
+  FlushMovement();
+  tl_ooc_query_scope = prev_scope_;
+}
 OocQueryMetrics* OocQueryScope::Current() noexcept {
   return tl_ooc_query_scope != nullptr ? tl_ooc_query_scope->Metrics()
                                        : nullptr;
@@ -285,9 +307,11 @@ OocQueryScope* OocQueryScope::CurrentScope() noexcept {
 InheritedOocQueryScope::InheritedOocQueryScope(
     OocQueryScope* parent_head) noexcept
     : prev_scope_(tl_ooc_query_scope) {
+  FlushMovement();
   tl_ooc_query_scope = parent_head;
 }
 InheritedOocQueryScope::~InheritedOocQueryScope() {
+  FlushMovement();
   tl_ooc_query_scope = prev_scope_;
 }
 

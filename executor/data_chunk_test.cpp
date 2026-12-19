@@ -71,6 +71,8 @@ TEST(DataChunkTest, CompactionCountsOnlyWrittenSelections) {
   auto m = metrics.Snapshot();
   EXPECT_EQ(m.selection_compactions, 2U);
   EXPECT_EQ(m.compacted_rows, 5U);
+  EXPECT_EQ(m.materialized_bytes, m.compacted_bytes);
+  EXPECT_EQ(m.copied_bytes, m.materialized_bytes);
   EXPECT_EQ(m.compacted_bytes,
             5 * (sizeof(int64_t) + sizeof(RowPosition)) + 2 * sizeof(uint64_t));
 }
@@ -85,6 +87,8 @@ TEST(DataChunkTest, WorkerCompactionsReachEachActiveScopeOnce) {
       chunk.Append(Row({Value(int64_t{1})}));
       chunk.SliceInPlace(1, 1);
       chunk.MaterializeSelection();
+      (void)chunk.RowAt(0);
+      OocQueryScope::RecordDecode(sizeof(int64_t));
     });
     ASSERT_EQ(status, Status::kSuccess);
   }
@@ -94,6 +98,12 @@ TEST(DataChunkTest, WorkerCompactionsReachEachActiveScopeOnce) {
   EXPECT_EQ(parent.Snapshot().selection_compactions, 12U);
   EXPECT_EQ(child.Snapshot().compacted_rows, 12U);
   EXPECT_EQ(next.Snapshot().compacted_bytes, 0U);
+  EXPECT_EQ(parent.Snapshot().row_conversions, 12U);
+  EXPECT_EQ(child.Snapshot().row_conversions, 12U);
+  EXPECT_EQ(parent.Snapshot().decoded_bytes, 12U * sizeof(int64_t));
+  EXPECT_EQ(child.Snapshot().decoded_bytes, 12U * sizeof(int64_t));
+  EXPECT_EQ(next.Snapshot().row_conversions, 0U);
+  EXPECT_EQ(next.Snapshot().decoded_bytes, 0U);
 }
 
 TEST(DataChunkTest, GatherKeepsDictionaryAcrossRunsAndReleasesDroppedSlots) {

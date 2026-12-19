@@ -35,9 +35,9 @@ struct RowMapping {
 // writing the resulting physical row indices into `*out`.
 inline void ComposeRowMapping(const RowMapping& inner,
                               std::span<const uint32_t> outer,
-                              std::vector<uint32_t>* out) {
-  out->resize(outer.size());
-  uint32_t* dst = out->data();
+                              std::span<uint32_t> out) {
+  assert(out.size() == outer.size());
+  uint32_t* dst = out.data();
   if (inner.indices == nullptr) {
     const uint32_t base = static_cast<uint32_t>(inner.base);
     for (size_t i = 0; i < outer.size(); ++i) {
@@ -56,6 +56,13 @@ inline void ComposeRowMapping(const RowMapping& inner,
       dst[i] = mapped == kNullRowIndex ? kNullRowIndex : base + mapped;
     }
   }
+}
+
+inline void ComposeRowMapping(const RowMapping& inner,
+                              std::span<const uint32_t> outer,
+                              std::vector<uint32_t>* out) {
+  out->resize(outer.size());
+  ComposeRowMapping(inner, outer, std::span(*out));
 }
 
 // The two ordinal spaces are independent, even for a self join.

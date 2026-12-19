@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/cpu_affinity.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
@@ -28,6 +29,30 @@ TEST(ParallelWorkTest, TeamSizeRespectsWorkAndConcurrentAdmission) {
   EXPECT_LE(ParallelWorkerCount(1000), 2U);
   active.store(8);
   EXPECT_EQ(ParallelWorkerCount(1000), 1U);
+}
+
+TEST(ParallelWorkTest, JoinWaitReachesEnclosingQueryOnce) {
+  if (ParallelWorkerCount(2) < 2) GTEST_SKIP();
+  OocQueryMetrics parent, child;
+  OocQueryScope outer(&parent);
+  const auto caller = std::this_thread::get_id();
+
+  ASSERT_TRUE(RunParallelTasks(1, [](size_t) {}).ok());
+  EXPECT_EQ(parent.Snapshot().barrier_wait_ns, 0U);
+  {
+    OocQueryScope inner(&child);
+    for (int attempt = 0; attempt < 8 && !child.Snapshot().barrier_wait_ns;
+         ++attempt) {
+      ASSERT_TRUE(RunParallelTasks(2, [&](size_t) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(
+                        std::this_thread::get_id() == caller ? 1 : 5));
+                  }).ok());
+    }
+  }
+
+  EXPECT_GT(child.Snapshot().barrier_wait_ns, 0U);
+  EXPECT_EQ(parent.Snapshot().barrier_wait_ns,
+            child.Snapshot().barrier_wait_ns);
 }
 
 TEST(ParallelWorkTest, ReusesHelpersAndExecutesEveryIndex) {

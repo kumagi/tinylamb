@@ -179,6 +179,21 @@ TEST_F(SqlEngineExtraTest,
               {Row({Value(1)}), Row({Value(2)})});
 }
 
+TEST_F(SqlEngineExtraTest, HavingKeepsItsPipelineSelection) {
+  engine_->SetCapturePipelineExplain(true);
+  const std::string sql = "SELECT s, SUM(k) FROM t GROUP BY s HAVING SUM(k)>2";
+
+  auto prepared = engine_->Prepare(*context_, sql);
+  ASSERT_TRUE(prepared.HasValue()) << engine_->LastError();
+  std::ostringstream out;
+  prepared.Value()->Dump(out, 0);
+
+  EXPECT_NE(out.str().find("op=filter"), std::string::npos) << out.str();
+  EXPECT_NE(out.str().find("Selection"), std::string::npos) << out.str();
+  EXPECT_EQ(out.str().find(" having="), std::string::npos) << out.str();
+  ExpectQuery(sql, {Row({Value("a"), Value(4)})});
+}
+
 TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
   engine_->SetCapturePipelineExplain(true);
   auto dump = [&](const std::string& sql) {

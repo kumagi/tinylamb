@@ -50,6 +50,8 @@ struct OocTelemetrySnapshot {
   uint64_t compacted_rows{0};
   uint64_t compacted_bytes{0};
   uint64_t copied_bytes{0};
+  uint64_t materialized_bytes{0};
+  uint64_t decoded_bytes{0};
   uint64_t row_conversions{0};
   uint64_t serial_work_ns{0};
   uint64_t barrier_wait_ns{0};
@@ -68,6 +70,8 @@ struct OocQueryMetrics {
   std::atomic<uint64_t> compacted_rows{0};
   std::atomic<uint64_t> compacted_bytes{0};
   std::atomic<uint64_t> copied_bytes{0};
+  std::atomic<uint64_t> materialized_bytes{0};
+  std::atomic<uint64_t> decoded_bytes{0};
   std::atomic<uint64_t> row_conversions{0};
   std::atomic<uint64_t> serial_work_ns{0};
   std::atomic<uint64_t> barrier_wait_ns{0};
@@ -99,9 +103,9 @@ class OocQueryScope {
 
   // One update per compacted batch, including enclosing query frames.
   static void RecordCompaction(size_t rows, size_t bytes) noexcept;
-  // Records logical payload bytes copied in gather/materialization paths
-  // outside MaterializeSelection (no double counting).
-  static void RecordCopy(size_t bytes) noexcept;
+  // Materialization is the subset of copies that resolves a row map.
+  static void RecordCopy(size_t bytes, bool materialized) noexcept;
+  static void RecordDecode(size_t bytes) noexcept;
   // Records columnar-to-Row conversions (e.g. DataChunk::RowAt).
   static void RecordRowConversion(size_t rows = 1) noexcept;
   // Records time spent in defined serial Combine/Finalize/index-build sections.

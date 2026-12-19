@@ -1288,7 +1288,8 @@ struct GraceBucketRef {
 
   Status FinishBuckets(const PipelineContext* ctx, BatchCache* cache,
                        std::vector<OocBuildSpillBucket>* out,
-                       bool check_cancel = false) const {
+                       bool check_cancel = false,
+                       bool repartition = false) const {
     const size_t fanout = writers->size();
     out->resize(fanout);
     for (size_t b = 0; b < fanout; ++b) {
@@ -1297,7 +1298,9 @@ struct GraceBucketRef {
       }
       RETURN_IF_FAIL(Flush(b, cache));
       if ((*row_counts)[b] > 0) {
+        const auto written = (*writers)[b]->BytesWritten();
         ASSIGN_OR_RETURN(SpillSegmentId, seg, (*writers)[b]->Finish(false));
+        if (repartition) OocQueryScope::RecordSpillRepartition(written);
         (*out)[b] = OocBuildSpillBucket{
             .segment_ids = {seg},
             .row_count = (*row_counts)[b],
@@ -5245,6 +5248,7 @@ struct OocAdaptiveHashProbeSource::HybridGraceProbeState {
 };
 
 struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
+  GraceWork grace;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
   DataChunk active_probe_chunk;
   DataChunk scratch_chunk;
@@ -5270,26 +5274,26 @@ OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
 
 OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
   hybrid_state_.reset();
-  parallel_workers_.clear();
-  active_pair_cursor_.reset();
-  CleanupGracePairs();
-  ReleaseCache(CachePtr(grant_cache_));
+  for (auto& worker : parallel_workers_) CleanupGracePairs(worker->grace);
+  CleanupGracePairs(grace_);
   consumer_guard_.reset();
   if (join_ctx_ != nullptr) {
     join_ctx_->ReleaseResidentMemory();
   }
 }
 
-void OocAdaptiveHashProbeSource::CleanupGracePairs() noexcept {
+void OocAdaptiveHashProbeSource::CleanupGracePairs(GraceWork& work) noexcept {
+  work.cursor.reset();
+  work.cache.reset();
   if (join_ctx_) {
-    for (const PendingJoinPair& p : pending_pairs_) {
+    for (const PendingJoinPair& p : work.pending) {
       DropSegmentsIfAlive(join_ctx_->spill_store, join_ctx_->spill_store_alive,
                           p.build_segs);
       SpillStore::DropSegmentIfAlive(join_ctx_->spill_store,
                                      join_ctx_->spill_store_alive, p.probe_seg);
     }
   }
-  pending_pairs_.clear();
+  work.pending.clear();
 }
 
 Status OocAdaptiveHashProbeSource::PullNextProbeChunk(PipelineContext* ctx,
@@ -5337,10 +5341,10 @@ Status OocAdaptiveHashProbeSource::FinishHybridGracePartitioning(
   if (hybrid_state_ == nullptr) {
     return Status::kSuccess;
   }
-  BatchCache* cache = CachePtr(grant_cache_);
+  BatchCache* cache = CachePtr(grace_.cache);
   RETURN_IF_FAIL(FinishProbeBuckets(ctx, *join_ctx_,
                                     hybrid_state_->buckets.Ref(), cache, 1,
-                                    /*keep_build_only=*/true, &pending_pairs_));
+                                    /*keep_build_only=*/true, &grace_.pending));
   hybrid_state_.reset();
   ReleaseCache(cache);
   // Free partition 0's resident memory BEFORE Grace partitions 1..F-1 load.
@@ -5361,7 +5365,7 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
   }
   const size_t fanout = jc.build_buckets.size();
   const size_t budget = ActiveBudget(jc, ctx);
-  BatchCache* cache = CachePtr(grant_cache_);
+  BatchCache* cache = CachePtr(grace_.cache);
   ScopeExit release_cache([&]() { ReleaseCache(cache); });
   GraceBucketSet gb;
   gb.Init(&ctx->spill_store, fanout, SerialWriterBuf(jc, budget, fanout),
@@ -5385,24 +5389,40 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
     }
   }
   return FinishProbeBuckets(ctx, jc, gb.Ref(), cache, 0,
-                            /*keep_build_only=*/true, &pending_pairs_);
+                            /*keep_build_only=*/true, &grace_.pending);
+}
+
+StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(PipelineContext* ctx,
+                                                     GraceWork& work,
+                                                     DataChunk* out,
+                                                     size_t max_rows) {
+  while (!work.pending.empty() || work.cursor) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (!work.cursor) {
+      RETURN_IF_FAIL(OpenNextPartitionPair(ctx, work, work.pending.back()));
+      continue;
+    }
+    RETURN_IF_FAIL(work.cursor->NextBatch(out, max_rows));
+    if (work.cursor->finished) work.cursor.reset();
+    if (!out->Empty()) return true;
+  }
+  work.cache.reset();
+  return false;
 }
 
 Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
+                                                         GraceWork& work,
                                                          PendingJoinPair pair) {
-  BatchCache* cache = CachePtr(grant_cache_);
+  BatchCache* cache = CachePtr(work.cache);
   ReleaseCache(cache);
-  const size_t op_budget = ActiveBudget(*join_ctx_, ctx);
+  const size_t op_budget =
+      ActiveBudget(*join_ctx_, ctx) / (work.shares > 1 ? 2 * work.shares : 1);
   size_t budget = op_budget;
-  const bool grant_limited = ctx->grant.GrantedBytes() > 0;
+  const size_t grant = ctx->grant.GrantedBytes();
+  const bool grant_limited = grant > 0;
   if (grant_limited) {
-    const size_t avail =
-        ctx->grant.GrantedBytes() > ctx->grant.UsedBytes()
-            ? (ctx->grant.GrantedBytes() - ctx->grant.UsedBytes())
-            : 0;
-    if (budget == 0 || avail < budget) {
-      budget = avail;
-    }
+    const size_t avail = grant - std::min(grant, ctx->grant.UsedBytes());
+    budget = budget == 0 ? avail : std::min(budget, avail);
   }
   const size_t reader_io =
       GraceSerialIoBufferBytesFor(op_budget, join_ctx_->serial_io_buf_bytes);
@@ -5433,8 +5453,8 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   auto commit = [&](std::unique_ptr<GracePartitionCursor> cur) {
     // Pending pair owns its segments until the cursor is ready.
     cur->spill_store_alive = ctx->spill_store.LifetimeToken();
-    pending_pairs_.pop_back();
-    active_pair_cursor_ = std::move(cur);
+    work.pending.pop_back();
+    work.cursor = std::move(cur);
     return Status::kSuccess;
   };
 
@@ -5510,6 +5530,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
           GraceBucketSet gb;
           gb.Init(&ctx->spill_store, fanout, wbuf, budget);
           const auto* ns = NullSafePtr(spec, join_ctx_->any_null_safe);
+          std::string key;
           DataChunk c;
           for (const SpillSegmentId src_seg : src_segs) {
             if (src_seg == kInvalidSeg) {
@@ -5529,7 +5550,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
                 }
                 Row row = c.RowAt(r);
                 const uint64_t h = PartitionHashForRow(
-                    row, cols, ns, join_ctx_->any_null_safe, &key_scratch_);
+                    row, cols, ns, join_ctx_->any_null_safe, &key);
                 const uint32_t bk = RecursivePartitioner::RadixBucketAtOffset(
                     h, pair.bit_offset, fbits);
                 const size_t rb = RowMemBytes(row);
@@ -5538,7 +5559,8 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
               }
             }
           }
-          RETURN_IF_FAIL(gb.Ref().FinishBuckets(ctx, cache, out));
+          RETURN_IF_FAIL(gb.Ref().FinishBuckets(
+              ctx, cache, out, /*check_cancel=*/true, /*repartition=*/true));
           ReleaseCache(cache);
           return Status::kSuccess;
         },
@@ -5548,7 +5570,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   };
 
   BucketVec b_out, p_out;
-  RETURN_IF_FAIL(ReservePairs(pending_pairs_, fanout));
+  RETURN_IF_FAIL(ReservePairs(work.pending, fanout));
   Status st = partition_side(pair.build_segs, BuildCols(spec), &b_out);
   if (st.ok()) {
     const std::array<SpillSegmentId, 1> probe_span{pair.probe_seg};
@@ -5560,7 +5582,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     ReleaseCache(cache);
     return st;
   }
-  pending_pairs_.pop_back();
+  work.pending.pop_back();
   DropSpillSegments(&ctx->spill_store, &pair.build_segs);
   ctx->spill_store.DropSegment(pair.probe_seg);
 
@@ -5578,7 +5600,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
       DropSpillSegments(&ctx->spill_store, &bb.segment_ids);
       continue;
     }
-    pending_pairs_.push_back(PendingJoinPair{
+    work.pending.push_back(PendingJoinPair{
         .build_segs = std::move(bb.segment_ids),
         .build_rows = bb.row_count,
         .build_bytes = bb.estimated_bytes,
@@ -5613,7 +5635,7 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
   }
   jc.probe_opened = true;
   if (jc.spilled) {
-    EnsureCache(ctx, grant_cache_);
+    EnsureCache(ctx, grace_.cache);
   }
   if (jc.semi_intake_completed && jc.reduced_probe_store != nullptr) {
     RETURN_IF_FAIL(jc.reduced_probe_store->ResetCursor());
@@ -5650,8 +5672,18 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
 }
 
 bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
-  if (join_ctx_ == nullptr || !join_ctx_->finalized || join_ctx_->spilled ||
-      (join_ctx_->semi_intake_completed &&
+  if (!join_ctx_ || !join_ctx_->finalized) return false;
+  if (join_ctx_->spilled) {
+    // Hybrid partition zero retains a single producer until probe EOF.
+    return join_ctx_->build_buckets.size() > 1 &&
+           std::ranges::all_of(
+               probe_ops_,
+               [](const auto& op) { return op && op->IsParallelSafe(); }) &&
+           (!join_ctx_->spec.residual_predicate ||
+            !relational_detail::ContainsQuery(
+                join_ctx_->spec.residual_predicate));
+  }
+  if ((join_ctx_->semi_intake_completed &&
        join_ctx_->reduced_probe_store != nullptr) ||
       probe_source_ == nullptr || !probe_source_->SupportsParallelPull()) {
     return false;
@@ -5672,20 +5704,48 @@ bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
 
 std::optional<size_t> OocAdaptiveHashProbeSource::MaxParallelWorkers(
     PipelineContext* ctx) {
-  if (!SupportsParallelPull()) {
-    // Spilled Grace/Hybrid probes are serial and dynamically reserve grant
-    // memory per partition slice; keep downstream blocking sinks serial when
-    // a bounded grant is active so sibling worker caches cannot starve slice
-    // allocation.
-    if (join_ctx_ != nullptr && join_ctx_->spilled && ctx != nullptr &&
-        ctx->grant.GrantedBytes() > 0 &&
-        ctx->grant.GrantedBytes() < (size_t{4} << 20)) {
-      return size_t{1};
+  if (join_ctx_ && join_ctx_->spilled) {
+    if (!SupportsParallelPull() || !ctx) return size_t{1};
+    size_t available = ActiveBudget(*join_ctx_, ctx);
+    if (const auto grant = ctx->grant.GrantedBytes()) {
+      // A downstream sink may need to spill before a second reload can
+      // acquire its first row and index. Keep the bounded-grant floor.
+      if (grant < (size_t{4} << 20)) return size_t{1};
+      available =
+          std::min(available, grant - std::min(grant, ctx->grant.UsedBytes()));
     }
-    return std::nullopt;
+    // Leave space for the consumer and cap independent reloads by the
+    // existing cache refill quantum and the number of sealed buckets.
+    const size_t slots = available / (2 * BatchCache::kDefaultRefillBytes);
+    return std::max<size_t>(1,
+                            std::min(slots, join_ctx_->build_buckets.size()));
   }
+  if (!SupportsParallelPull()) return std::nullopt;
   return probe_source_ != nullptr ? probe_source_->MaxParallelWorkers(ctx)
                                   : std::nullopt;
+}
+
+Status OocAdaptiveHashProbeSource::PublishGrace(PipelineContext* ctx) {
+  const size_t owners =
+      std::min(parallel_workers_.size(), grace_.pending.size());
+  for (size_t w = 0; w < owners; ++w) {
+    auto& work = parallel_workers_[w]->grace;
+    work.shares = owners;
+    EnsureCache(ctx, work.cache);
+    RETURN_IF_FAIL(ReservePairs(work.pending,
+                                (grace_.pending.size() + owners - 1) / owners));
+  }
+  // All allocations precede the ownership transfer. Pending pairs are
+  // unreachable by workers until the release store.
+  size_t slot = 0;
+  while (!grace_.pending.empty()) {
+    auto& work = parallel_workers_[slot++ % owners]->grace;
+    work.pending.push_back(std::move(grace_.pending.back()));
+    grace_.pending.pop_back();
+  }
+  grace_.cache.reset();
+  grace_published_.store(true, std::memory_order_release);
+  return Status::kSuccess;
 }
 
 Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
@@ -5694,12 +5754,19 @@ Status OocAdaptiveHashProbeSource::OpenParallel(PipelineContext* ctx,
     return Open(ctx);
   }
   auto& jc = *join_ctx_;
-  AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
+  if (jc.spilled) {
+    RETURN_IF_FAIL(Open(ctx));
+  } else {
+    AdoptConsumerGuard(ctx, jc.resident_guard, consumer_guard_);
+  }
   const size_t nworkers = std::max<size_t>(1, worker_count);
   parallel_workers_.clear();
   parallel_workers_.reserve(nworkers);
   for (size_t w = 0; w < nworkers; ++w) {
     parallel_workers_.push_back(std::make_unique<ParallelProbeWorkerState>());
+  }
+  if (jc.spilled) {
+    return hybrid_state_ ? Status::kSuccess : PublishGrace(ctx);
   }
   parallel_drain_unmatched_ =
       KeepBuildUnmatched(jc.spec) && jc.BuildRowCount() > 0;
@@ -5785,6 +5852,27 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
                        "hash probe worker_id out of range");
   }
   ParallelProbeWorkerState& pw = *parallel_workers_[worker_id];
+  if (join_ctx_->spilled) {
+    if (!grace_published_.load(std::memory_order_acquire)) {
+      std::unique_lock lock(grace_producer_mu_);
+      RETURN_IF_FAIL(grace_error_);
+      if (!grace_published_.load(std::memory_order_relaxed)) {
+        // Consume at most one output batch from resident partition zero.
+        // No reader may inspect the sibling writers before their Finish.
+        auto part = ReadBatch(ctx, out, max_rows);
+        if (!part.HasValue()) {
+          grace_error_ = part.GetStatus();
+          return grace_error_;
+        }
+        if (!hybrid_state_) {
+          grace_error_ = PublishGrace(ctx);
+          RETURN_IF_FAIL(grace_error_);
+        }
+        if (part.Value()) return true;
+      }
+    }
+    return PullGrace(ctx, pw.grace, out, max_rows);
+  }
   auto& jc = *join_ctx_;
   const Spec& spec = jc.spec;
   const auto& probe_cols = ProbeCols(spec);
@@ -5962,7 +6050,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
                 active_probe_chunk_.PositionAt(active_probe_row_++);
             bool went_p0 = false;
             RETURN_IF_FAIL(RouteHybridProbeRow(
-                ctx, jc, true, hybrid_state_->buckets, CachePtr(grant_cache_),
+                ctx, jc, true, hybrid_state_->buckets, CachePtr(grace_.cache),
                 std::move(prow), ppos, active_probe_state_, &key_scratch_,
                 &went_p0));
             if (went_p0) {
@@ -5986,24 +6074,14 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
         }
         continue;
       }
-      if (active_pair_cursor_ != nullptr) {
-        RETURN_IF_FAIL(active_pair_cursor_->NextBatch(out, max_rows));
-        if (active_pair_cursor_->finished) {
-          active_pair_cursor_.reset();
-        }
-        if (!out->Empty()) {
-          break;
-        }
-        continue;
-      }
-      if (pending_pairs_.empty()) {
-        break;
-      }
-      RETURN_IF_FAIL(OpenNextPartitionPair(ctx, pending_pairs_.back()));
+      if (!parallel_workers_.empty()) return false;
+      ASSIGN_OR_RETURN(bool, produced, PullGrace(ctx, grace_, out, max_rows));
+      if (produced) return true;
+      break;
     }
     if (out->Empty()) {
-      CleanupGracePairs();
-      grant_cache_.reset();
+      if (!parallel_workers_.empty()) return false;
+      CleanupGracePairs(grace_);
       consumer_guard_.reset();
       join_ctx_->ReleaseResidentMemory();
       return false;
