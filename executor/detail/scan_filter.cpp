@@ -53,12 +53,24 @@
 #include "index/index_scan_iterator.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/column_name.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb::relational_detail {
+std::optional<uint64_t> SnapshotRowCount(const Table& table,
+                                         const Transaction& txn) {
+  if (txn.IsFailed() || !(txn.IsReadOnly() || txn.WriteSetEmpty()) ||
+      txn.HasAnyPageVersionChains() || table.RowsRewrittenInPlace())
+    return std::nullopt;
+  const auto store = table.GetBackingTlcsStore();
+  if (!store || store->LayoutGeneration() != table.LayoutGeneration() ||
+      store->FirstPageId() != table.FirstPageId())
+    return std::nullopt;
+  return store->TotalRows();
+}
 
 namespace {
 

@@ -6,6 +6,24 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Group filter safety
+
+Blocking all COUNT and AVG transfers failed the SF1 gate against 7810f79b.
+Warm execution totals rose from 2289.62 to 3405.10 ms at 1T and from
+444.07 to 1035.34 ms at 8T. Bounding the count from proven cardinality
+or visible TLCS rows restored early filtering in Q17 and Q21. Q20 still
+pays for evaluating SUM where overflow cannot be excluded.
+
+SF1, 22 queries, reversed A/B order on the second round, one warmup
+and three measured executions per round. All 352 pairs matched with the
+same floating tolerance as below. No spill. Both totals and geometric
+means passed the 10% gate. This is a correctness change with a cost.
+
+| Threads | Warm exec ms before → after | Geo | Median | p90 | Wins | Drop best | Peak RSS KiB before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2202.66 → 2251.41 | 1.035 | 0.994 | 1.021 | 15/22 | 1.040 | 1450888 → 1450444 |
+| 8 | 351.00 → 369.89 | 1.064 | 1.003 | 1.029 | 9/22 | 1.069 | 1430972 → 1449108 |
+
 ## 2026-12-20 — LambOp attribute migration
 
 The x86-64 instruction object shrank from 872 bytes (46134aea) to 792

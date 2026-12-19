@@ -23,12 +23,18 @@
 #include "type/value.hpp"
 
 namespace tinylamb {
+class Transaction;
 class TransactionContext;
 class Table;
 struct SelectSource;
 }  // namespace tinylamb
 
 namespace tinylamb::relational_detail {
+
+// Execution-local proof for a complete, unchanged columnar snapshot.
+// A missing proof never means that the relation is empty.
+[[nodiscard]] std::optional<uint64_t> SnapshotRowCount(const Table& table,
+                                                       const Transaction& txn);
 
 struct SimpleComparePredicate {
   slot_t column{0};

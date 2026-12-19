@@ -740,14 +740,48 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
                                      "AggregateOrder", agg_schema);
 }
 
+// Consult the current snapshot only at activation. Never retain a storage
+// bound in an optimized program shared across transactions.
+optional<uint64_t> InputRowBound(const HighProgram& high, size_t id,
+                                 const Transaction& txn) {
+  for (;;) {
+    if (const auto limit = high.Cardinality(id).upper_bound) return *limit;
+    const auto& op = high.Instructions()[id];
+    if (op.op == HighOp::kScan && op.Scan() && op.Scan()->table)
+      return relational_detail::SnapshotRowCount(*op.Scan()->table, txn);
+    if (op.inputs.size() != 1) return nullopt;
+    switch (op.op) {
+      case HighOp::kReduce:
+        if (op.groups.empty()) return 1;
+        break;
+      case HighOp::kMap:
+      case HighOp::kAlias:
+      case HighOp::kFilter:
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent:
+        break;
+      default:
+        return nullopt;
+    }
+    id = op.inputs.front().producer;
+  }
+}
+
 optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
-    const LambOp& agg, const vector<Expression>& group_key_exprs,
-    const Schema& agg_schema, const Schema& child_schema,
+    const LowerCtx& lower, const LambOp& agg,
+    const vector<Expression>& group_key_exprs, const Schema& agg_schema,
+    const Schema& child_schema,
     const optional<LoweredStream::ScanOrigin>& child_origin) {
   if (group_key_exprs.empty() || !child_origin.has_value() ||
-      agg.inputs.empty() || agg.case_insensitive) {
+      agg.inputs.empty() || agg.case_insensitive)
     return nullopt;
-  }
+  const auto effects = agg.Evaluation(child_schema);
+  optional<uint64_t> upper;
+  if (effects.needs_count_bound)
+    upper =
+        InputRowBound(lower.high, agg.inputs.front().producer, lower.ctx.txn_);
+  if (!effects.CanDiscard(LambEvaluation::Scope::kWholeGroup, upper))
+    return nullopt;
   const size_t out_cols = agg_schema.ColumnCount();
   LoweredStream::ScanOrigin next_origin(out_cols);
   bool any_mapped = false;
@@ -1695,8 +1729,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kFilter) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
-    if (out->scan_origin && Dyn<const OocConcatSource>(out->source.get()) &&
-        !SafeToReduceEvaluationCountWithSchema(ins.predicate, out->schema))
+    if (out->scan_origin &&
+        !ins.Evaluation(out->schema).CanDiscard(LambEvaluation::Scope::kRow))
       out->scan_origin.reset();
     bool enforced = ins.predicate_enforced;
     // Optimizer parameter slots in a root are already bound. A repeatable
@@ -1831,11 +1865,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
     }
     const Schema& src_schema = out->schema;
-    if (out->scan_origin && Dyn<const OocConcatSource>(out->source.get()) &&
-        !rg::all_of(columns, [&](const auto& col) {
-          return SafeToReduceEvaluationCountWithSchema(col.expression,
-                                                       src_schema);
-        }))
+    if (out->scan_origin &&
+        !ins.Evaluation(src_schema).CanDiscard(LambEvaluation::Scope::kRow))
       out->scan_origin.reset();
     if (out->scan_origin.has_value()) {
       LoweredStream::ScanOrigin remapped(columns.size());
@@ -1962,8 +1993,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             [](auto& scan) { scan.SetCapturePositions(false); });
       }
       auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
-      auto group_key_origin = ProjectGroupKeyScanOrigin(
-          ins, group_key_exprs, final_schema, out->schema, out->scan_origin);
+      auto group_key_origin =
+          ProjectGroupKeyScanOrigin(lower, ins, group_key_exprs, final_schema,
+                                    out->schema, out->scan_origin);
       auto sink =
           MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
                       std::move(agg_owners), raw_schema, true);
@@ -1993,7 +2025,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
     const Schema& agg_schema = ins.schema;
     auto group_key_origin = ProjectGroupKeyScanOrigin(
-        ins, group_key_exprs, agg_schema, out->schema, out->scan_origin);
+        lower, ins, group_key_exprs, agg_schema, out->schema, out->scan_origin);
     if (ins.groups.empty() && ins.columns.size() == 1 &&
         out->schema.ColumnCount() == 1 && out->operators.empty()) {
       const auto& ae = ins.columns[0].expression->AsAggregateExpression();

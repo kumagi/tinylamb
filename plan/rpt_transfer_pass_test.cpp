@@ -28,10 +28,12 @@
 #include "executor/executor_base.hpp"
 #include "executor/high_ir.hpp"
 #include "executor/pipeline_lowering.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
@@ -197,6 +199,36 @@ class RptTransferPassTest : public ::testing::Test {
   std::unique_ptr<Table> d1_;
   std::unique_ptr<Table> d2_;
 };
+
+TEST_F(RptTransferPassTest, GroupKeyTransferCannotSuppressAggregateErrors) {
+  const auto fact = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  const auto dim =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 10));
+  const auto transfer = [&](AggregationType kind, Expression input) {
+    auto grouped = std::make_shared<HashAggregatePlan>(
+        fact,
+        AggregatePayload{
+            .group_keys = {{"key", ColumnValueExp("fact.d1_k")}},
+            .aggregates = {{"result", AggregateExpressionExp(kind, input)}},
+            .estimated_groups = 1000});
+    auto join = std::make_shared<ProductPlan>(
+        grouped,
+        std::vector<ColumnName>{grouped->GetSchema().GetColumn(0).Name()}, dim,
+        std::vector<ColumnName>{ColumnName("d1.k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    auto high = ImportHigh(join);
+    EXPECT_TRUE(high.Valid()) << high.GetStatus();
+    return ExtractRptForwardPlan(high).edges.size();
+  };
+  auto value = ColumnValueExp("fact.v");
+  auto quotient = BinaryExpressionExp(value, BinaryOperation::kDivide,
+                                      ColumnValueExp("fact.d2_k"));
+
+  EXPECT_EQ(transfer(AggregationType::kMin, value), 1U);
+  EXPECT_EQ(transfer(AggregationType::kMin, quotient), 0U);
+  EXPECT_EQ(transfer(AggregationType::kSum, value), 0U);
+}
 
 TEST_F(RptTransferPassTest, SnowflakeThreeTableForwardOrder) {
   Plan fact_scan = std::make_shared<FullScanPlan>(
@@ -849,6 +881,18 @@ TEST_F(RptEndToEndSqlTest, SelectiveBuildFiltersBothUnionAllInputs) {
   for (const auto& filter : filters) targets.insert(filter.table_name);
   EXPECT_TRUE(targets.contains("fact"));
   EXPECT_TRUE(targets.contains("d1"));
+}
+
+TEST_F(RptEndToEndSqlTest, GroupKeyFilterRetainsErrorsInUnmatchedGroups) {
+  const std::string sql =
+      "SELECT g.k, g.m FROM "
+      "(SELECT d1_id AS k, MIN(1.0 / (d1_id - 10)) AS m FROM fact "
+      "GROUP BY d1_id) AS g JOIN d2 ON g.k = d2.id WHERE d2.flag = 1";
+  std::vector<Row> rows;
+
+  const auto status = Run(sql, &rows);
+
+  EXPECT_EQ(status, Status::kIsInfinity);
 }
 
 TEST_F(RptEndToEndSqlTest, UnionFilterDoesNotHideRejectedRowErrors) {

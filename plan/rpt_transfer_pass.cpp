@@ -10,7 +10,6 @@
 #include "common/join_kind.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
-#include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "type/collation.hpp"
 
@@ -95,8 +94,7 @@ struct TransferAnalysis {
         if (!node.resource_id || references[node.resource_id] != 1 ||
             !node.Scan() || node.Scan()->lock_rows ||
             node.Scan()->max_rows != SIZE_MAX || node.Scan()->vector_search ||
-            (node.Scan()->where && !SafeToReduceEvaluationCountWithSchema(
-                                       node.Scan()->where, schema)))
+            !node.Evaluation(schema).CanDiscard(LambEvaluation::Scope::kRow))
           return origins;
         const bool filtered =
             node.op != HighOp::kScan ||
@@ -124,8 +122,8 @@ struct TransferAnalysis {
       case HighOp::kFilter:
       case HighOp::kAlias: {
         const auto& pred = node.predicate;
-        if (pred &&
-            !SafeToReduceEvaluationCountWithSchema(pred, code[child()].schema))
+        if (!node.Evaluation(code[child()].schema)
+                 .CanDiscard(LambEvaluation::Scope::kRow))
           return boundary();
         std::optional<size_t> leaf;
         origins = TraceOrigins(child(), comp, &leaf);
@@ -159,11 +157,13 @@ struct TransferAnalysis {
             node.op == HighOp::kReduce ? node.groups : node.columns;
         if (cols.empty()) return boundary();
         const auto& input = code[child()].schema;
-        // A pushed filter can suppress evaluation of a sibling projection.
-        if (std::ranges::any_of(cols, [&](const auto& col) {
-              return !SafeToReduceEvaluationCountWithSchema(col.expression,
-                                                            input);
-            }))
+        // Only group keys are traced through a reduction. The filter
+        // therefore drops complete groups, including their aggregate work.
+        const auto scope = node.op == HighOp::kReduce
+                               ? LambEvaluation::Scope::kWholeGroup
+                               : LambEvaluation::Scope::kRow;
+        if (!node.Evaluation(input).CanDiscard(
+                scope, high.Cardinality(child()).upper_bound))
           return boundary();
         const auto co = TraceOrigins(child(), comp, nullptr);
         for (size_t i = 0; i < cols.size() && i < origins.size(); ++i) {

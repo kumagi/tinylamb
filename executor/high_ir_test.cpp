@@ -1007,6 +1007,50 @@ TEST(HighProgramTest, FilterFactsRequireStableTypedIdentity) {
       redundant(ConstantValueExp(Value(5)), ConstantValueExp(Value(5))));
 }
 
+TEST(HighProgramTest,
+     EvaluationScopeSeparatesUnknownVolatileAndThrowingInputs) {
+  const auto source = Input("t");
+  const auto& schema = source->GetSchema();
+  const auto rand = FunctionCallExp("rand", {});
+  const auto checked = BinaryExpressionExp(
+      ColumnValueExp("t.x"), BinaryOperation::kDivide, ColumnValueExp("t.k"));
+  using Scope = LambEvaluation::Scope;
+  const auto unstable = LambEvaluation::Scalar(rand, schema);
+  const auto division = LambEvaluation::Scalar(checked, schema);
+  const auto unknown = LambOp{}.Evaluation(schema);
+
+  EXPECT_TRUE(unknown.unknown);
+  EXPECT_FALSE(unknown.CanDiscard(Scope::kWholeGroup));
+  EXPECT_TRUE(unstable.volatile_call);
+  EXPECT_FALSE(unstable.CanDiscard(Scope::kRow));
+  EXPECT_TRUE(division.may_raise);
+  EXPECT_FALSE(division.CanDiscard(Scope::kRow));
+}
+
+TEST(HighProgramTest, CountRequiresProvenBoundAndWholeGroupElimination) {
+  const auto source = Input("t");
+  auto agg = std::make_shared<HashAggregatePlan>(
+      source, AggregatePayload{
+                  .group_keys = {{"key", ColumnValueExp("t.k")}},
+                  .aggregates = {
+                      {"n", AggregateExpressionExp(AggregationType::kCount,
+                                                   ColumnValueExp("t.s"))}}});
+  const auto high = ImportHigh(agg);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& reduce = high.Instructions().back();
+  const auto& bound = high.Cardinality(reduce.inputs[0].producer).upper_bound;
+  using Scope = LambEvaluation::Scope;
+
+  const auto effects = reduce.Evaluation(source->GetSchema());
+
+  ASSERT_TRUE(effects.needs_count_bound);
+  EXPECT_TRUE(effects.CanDiscard(Scope::kWholeGroup, bound));
+  EXPECT_FALSE(effects.CanDiscard(Scope::kRow, bound));
+  EXPECT_FALSE(effects.CanDiscard(Scope::kWholeGroup));
+  EXPECT_TRUE(effects.CanDiscard(Scope::kWholeGroup, INT64_MAX));
+  EXPECT_FALSE(effects.CanDiscard(Scope::kWholeGroup, uint64_t{INT64_MAX} + 1));
+}
+
 TEST(HighProgramTest, FilterFactsRetainPotentiallyThrowingEvaluations) {
   const auto input = Input("t");
   const auto quotient = BinaryExpressionExp(

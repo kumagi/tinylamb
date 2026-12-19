@@ -264,6 +264,23 @@ using LambAttrs =
                  std::shared_ptr<const OocSharedCteState>,
                  std::shared_ptr<const std::vector<Row>>, LambStage>;
 
+// Scope of the proof that an upstream filter may suppress evaluation.
+// A group proof never permits dropping individual members of a retained group.
+struct LambEvaluation {
+  enum class Scope : uint8_t { kRow, kWholeGroup };
+  Scope scope{Scope::kRow};
+  bool may_raise{}, volatile_call{}, unknown{}, needs_count_bound{};
+
+  [[nodiscard]] bool CanDiscard(Scope unit,
+                                std::optional<uint64_t> upper = {}) const {
+    if (needs_count_bound && (!upper || *upper > INT64_MAX)) return false;
+    return !may_raise && !volatile_call && !unknown &&
+           (scope == Scope::kRow || unit == Scope::kWholeGroup);
+  }
+  [[nodiscard]] static LambEvaluation Scalar(const Expression& expr,
+                                             const Schema& input);
+};
+
 struct LambOp {
   std::vector<HighRegion> regions;
   std::shared_ptr<const RecursiveTerms> recursion;
@@ -335,6 +352,7 @@ struct LambOp {
   // A sealed relation is distinct from a mutable hash or aggregate state.
   [[nodiscard]] bool HasReadyInput() const;
   [[nodiscard]] bool HasHashBuild() const;
+  [[nodiscard]] LambEvaluation Evaluation(const Schema& input) const;
 
   [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
     if (auto* stage = Stage()) {

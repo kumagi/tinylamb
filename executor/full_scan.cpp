@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common/platform/process.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -618,18 +619,9 @@ std::optional<uint64_t> FullScan::TryExactUnfilteredRowCount() const {
       runtime_filter_ != nullptr || !extra_runtime_filters_.empty() ||
       !varchar_runtime_filters_.empty() ||
       !composite_runtime_filters_.empty() || txn_ == nullptr ||
-      table_ == nullptr || txn_->IsFailed() ||
-      !(txn_->IsReadOnly() || txn_->WriteSetEmpty()) ||
-      txn_->HasAnyPageVersionChains() || table_->RowsRewrittenInPlace()) {
+      table_ == nullptr)
     return std::nullopt;
-  }
-  if (const auto tlcs = table_->GetBackingTlcsStore();
-      tlcs != nullptr &&
-      tlcs->LayoutGeneration() == table_->LayoutGeneration() &&
-      tlcs->FirstPageId() == table_->FirstPageId()) {
-    return tlcs->TotalRows();
-  }
-  return std::nullopt;
+  return relational_detail::SnapshotRowCount(*table_, *txn_);
 }
 
 void FullScan::Dump(std::ostream& o, int /*indent*/) const {

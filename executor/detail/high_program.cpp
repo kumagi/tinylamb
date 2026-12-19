@@ -81,6 +81,98 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   return Item{output, *slot, Form::kMultiplyAdd};
 }
 
+namespace {
+bool SimpleAggregate(const AggregateExpression& agg) {
+  return !agg.Distinct() && !agg.HasWhereFilter() && !agg.NeedsGroupContext() &&
+         !agg.HasInnerGroupBy() && agg.InnerOrderBy().empty();
+}
+}  // namespace
+
+LambEvaluation LambEvaluation::Scalar(const Expression& expr,
+                                      const Schema& input) {
+  if (!expr) return {.unknown = true};
+  if (SafeToReduceEvaluationCountWithSchema(expr, input)) return {};
+  const ScopedActiveRewriteSchema scope(&input);
+  const bool raises = !ExpressionCannotThrowForPlanner(expr);
+  const bool unstable = ContainsVolatileCall(expr);
+  return {.may_raise = raises,
+          .volatile_call = unstable,
+          .unknown = !raises && !unstable};
+}
+
+LambEvaluation LambOp::Evaluation(const Schema& input) const {
+  LambEvaluation result;
+  if (shared_cte || !regions.empty()) return {.unknown = true};
+  auto include = [&](const Expression& expr) {
+    const auto e = LambEvaluation::Scalar(expr, input);
+    result.may_raise |= e.may_raise;
+    result.volatile_call |= e.volatile_call;
+    result.unknown |= e.unknown;
+  };
+  switch (op) {
+    case HighOp::kScan:
+    case HighOp::kIndexScan:
+    case HighOp::kIndexOnlyScan: {
+      const auto& scan = Scan();
+      if (!scan || scan->lock_rows) return {.unknown = true};
+      if (scan->where) include(scan->where);
+      for (const auto& col : scan->select) include(col.expression);
+      break;
+    }
+    case HighOp::kAlias:
+    case HighOp::kFilter:
+      if (predicate) include(predicate);
+      break;
+    case HighOp::kMap:
+      for (const auto& col : columns) include(col.expression);
+      break;
+    case HighOp::kReduce: {
+      result.scope = LambEvaluation::Scope::kWholeGroup;
+      const auto r = Reduction();
+      // A key predicate removes every member or none. Even a discarded
+      // group can fail during an update or finalization (e.g. SUM overflow).
+      if (!r || groups.empty() || predicate || !r->finalizers.empty() ||
+          r->final_filter) {
+        result.unknown = true;
+        break;
+      }
+      for (const auto& key : groups) include(key.expression);
+      for (const auto& t : r->transitions) {
+        if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp) {
+          result.unknown = true;
+          break;
+        }
+        const auto& agg = t.aggregate->AsAggregateExpression();
+        const auto kind = agg.GetType();
+        using A = AggregationType;
+        const auto column =
+            high_detail::ResolveColumnExprOffset(input, agg.Child());
+        const bool floating_avg =
+            kind == A::kAvg && column && *column < input.ColumnCount() &&
+            input.GetColumn(*column).Type() == ValueType::kDouble;
+        if (!SimpleAggregate(agg) || (kind != A::kMin && kind != A::kMax &&
+                                      kind != A::kCount && !floating_avg)) {
+          result.unknown = true;
+          result.may_raise = true;
+        }
+        // COUNT and floating AVG accumulate a signed count. A statistical
+        // row estimate is insufficient to exclude a merge overflow.
+        if (kind == A::kCount || floating_avg) result.needs_count_bound = true;
+        if (kind == A::kCount &&
+            (!agg.Child() ||
+             (agg.Child()->Type() == TypeTag::kColumnValue &&
+              agg.Child()->AsColumnValue().GetColumnName().name == "*")))
+          continue;
+        include(agg.Child());
+      }
+      break;
+    }
+    default:
+      result.unknown = true;
+  }
+  return result;
+}
+
 bool LambOp::HasHashBuild() const {
   const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
@@ -847,9 +939,7 @@ void StateBindings::Define(const AggregateExpression* agg, const Schema& schema,
   exact_input.push_back(false);
   using A = AggregationType;
   using Use = HighMultiplicity::Use;
-  const bool simple = agg && !agg->Distinct() && !agg->HasWhereFilter() &&
-                      !agg->NeedsGroupContext() && !agg->HasInnerGroupBy() &&
-                      agg->InnerOrderBy().empty();
+  const bool simple = agg && SimpleAggregate(*agg);
   const bool direct = column && *column < schema.ColumnCount();
   if (!simple || agg->GetType() == A::kAvg) {
     use = Use::kOrdered;
@@ -1143,7 +1233,8 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
   auto reusable = [](const Expression& expr,
                      const Schema& schema) -> Expression {
     if (!expr || ContainsParameterSlot(expr) ||
-        !SafeToReduceEvaluationCountWithSchema(expr, schema))
+        !LambEvaluation::Scalar(expr, schema)
+             .CanDiscard(LambEvaluation::Scope::kRow))
       return nullptr;
     return CanonicalizeSlotExpr(expr, schema);
   };

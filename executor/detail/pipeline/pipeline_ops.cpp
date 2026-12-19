@@ -1783,18 +1783,7 @@ std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
       ctx->txn == nullptr) {
     return std::nullopt;
   }
-  const Transaction& txn = ctx->txn->txn_;
-  if (txn.IsFailed() || !IsCleanReadOnlySnapshot(txn) ||
-      table_->RowsRewrittenInPlace()) {
-    return std::nullopt;
-  }
-  if (const auto tlcs = table_->GetBackingTlcsStore();
-      tlcs != nullptr &&
-      tlcs->LayoutGeneration() == table_->LayoutGeneration() &&
-      tlcs->FirstPageId() == table_->FirstPageId()) {
-    return tlcs->TotalRows();
-  }
-  return std::nullopt;
+  return relational_detail::SnapshotRowCount(*table_, ctx->txn->txn_);
 }
 
 bool ParallelTableScanSource::RejectedByIntegerMembership(
