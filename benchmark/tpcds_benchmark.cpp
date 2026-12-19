@@ -355,6 +355,8 @@ struct QueryProfile {
   double milliseconds{0};
   double plan_milliseconds{0};
   std::string plan;
+  std::string_view phase{"execute"};
+  tinylamb::StatusCode status{tinylamb::StatusCode::kUnknown};
   std::string error;
 };
 
@@ -397,54 +399,57 @@ QueryProfile RunQuery(tinylamb::Database& database, std::string_view name,
   tinylamb::SqlEngine engine(database);
   tinylamb::SqlEngine::SetThreadRuntimeProfiling(true);
   const Clock::time_point begin = Clock::now();
-  tinylamb::StatusOr<tinylamb::QueryResult> result =
-      engine.Execute(context, sql);
-  if (!result.HasValue()) {
-    profile.error = engine.LastError();
+  auto stop_timer = [&] {
+    profile.milliseconds =
+        std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    // Prepare may execute set-operation branches before the final drain.
+    profile.plan_milliseconds =
+        static_cast<double>(
+            tinylamb::SqlEngine::ThreadRuntimeStats().prepare_ns) /
+        1.0e6;
     tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-    static_cast<void>(
-        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
-                           // rollback preserves the primary error.
-    return profile;
-  }
+  };
+  auto fail = [&](const tinylamb::Status& status, std::string_view detail) {
+    profile.status = status.GetCode();
+    if (detail.empty()) detail = status.GetMessage();
+    profile.error =
+        detail.empty() ? tinylamb::ToString(profile.status) : detail;
+    for (auto& c : profile.error)
+      if (c == '\n' || c == '\r') c = ' ';
+  };
   try {
-    profile.rows = result.Value().Drain();
+    auto result = engine.Execute(context, sql);
+    if (!result.HasValue()) {
+      stop_timer();
+      fail(result.GetStatus(), engine.LastError());
+    } else {
+      profile.phase = "drain";
+      profile.rows = result.Value().Drain();
+      stop_timer();
+      const auto status = result.Value().GetStatus();
+      if (!status.ok()) fail(status, {});
+      if (dump_plan && status.ok()) {
+        profile.phase = "dump";
+        std::ostringstream plan;
+        result.Value().Dump(plan, 0);
+        profile.plan = plan.str();
+      }
+      if (status.ok()) {
+        profile.phase = "precommit";
+        const auto commit = context.PreCommit();
+        if (!commit.ok()) fail(commit, {});
+        return profile;
+      }
+    }
   } catch (const std::exception& exception) {
-    // Match the tpch/tpcc harnesses: an executor that throws must be
-    // recorded as a query error, not allowed to terminate the run.
-    profile.error = std::string(name) + ": " + exception.what();
-    tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-    static_cast<void>(
-        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
-                           // rollback preserves the primary error.
-    return profile;
+    if (profile.phase == "execute" || profile.phase == "drain") stop_timer();
+    fail(tinylamb::Status::kUnknown, exception.what());
+  } catch (...) {
+    if (profile.phase == "execute" || profile.phase == "drain") stop_timer();
+    fail(tinylamb::Status::kUnknown, "unknown exception");
   }
-  profile.milliseconds =
-      std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
-  if (result.Value().GetStatus() != tinylamb::Status::kSuccess) {
-    profile.error = result.Value().GetStatus().GetMessage();
-    tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-    static_cast<void>(
-        context.Abort());  // NOLINT(bugprone-unused-return-value): best-effort
-                           // rollback preserves the primary error.
-    return profile;
-  }
-  // prepare_ns covers SqlEngine::Prepare. Set operations execute every
-  // branch inside Prepare, so for ROLLUP this figure is planning plus
-  // operand execution; exec below is only the final drain.
-  profile.plan_milliseconds =
-      static_cast<double>(
-          tinylamb::SqlEngine::ThreadRuntimeStats().prepare_ns) /
-      1.0e6;
-  tinylamb::SqlEngine::SetThreadRuntimeProfiling(false);
-  if (dump_plan) {
-    std::ostringstream plan;
-    result.Value().Dump(plan, 0);
-    profile.plan = plan.str();
-  }
-  if (context.PreCommit() != tinylamb::Status::kSuccess) {
-    profile.error = "read transaction failed";
-  }
+  // Best-effort rollback preserves the primary query error.
+  static_cast<void>(context.Abort());  // NOLINT(bugprone-unused-return-value)
   return profile;
 }
 
@@ -520,14 +525,28 @@ int main(int argc, char** argv) {
       // Dump() runs after timing is stopped in RunQuery(), so capturing the
       // plan on every trial does not perturb timings and guarantees best.plan
       // matches the winning run.
+      const auto trial = "TPCDS_TRIAL " + std::string(query.name) +
+                         " run=" + std::to_string(run + 1);
+      std::cout << trial << " START\n" << std::flush;
       QueryProfile profile = RunQuery(*db, query.name, query.sql, capture_plan);
+      std::ostringstream timing;
+      timing << std::fixed << std::setprecision(6)
+             << " ms=" << profile.milliseconds
+             << " plan_ms=" << profile.plan_milliseconds;
       if (!profile.error.empty()) {
+        std::cout << trial << " ERROR phase=" << profile.phase << timing.str()
+                  << " status=" << tinylamb::ToString(profile.status)
+                  << " error=" << profile.error << '\n'
+                  << std::flush;
         any_failed = true;
         if (first_error.empty()) {
           first_error = profile.error;
         }
         continue;
       }
+      std::cout << trial << " OK" << timing.str() << " rows=" << profile.rows
+                << '\n'
+                << std::flush;
       any_ok = true;
       if (best.milliseconds < 0 || profile.milliseconds < best.milliseconds) {
         best = std::move(profile);
@@ -540,6 +559,7 @@ int main(int argc, char** argv) {
       continue;
     }
     if (any_failed) {
+      ++failed;
       std::cerr << "warning: " << query.name
                 << " had a failed trial; reporting the best successful run"
                 << " (" << first_error << ")\n";

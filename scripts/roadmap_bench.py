@@ -661,12 +661,18 @@ def parse_tpcds_output(stdout: str) -> dict[str, Any]:
     exec_ms: dict[str, float] = {}
     rows: dict[str, int] = {}
     errors: dict[str, str] = {}
-    reported_failed = 0
+    reported_failed = None
+    trials: dict[str, dict[str, str]] = {}
 
     for line in stdout.splitlines():
         line = line.strip()
         if line.startswith("load_seconds="):
             load_s = float(line.split("=", 1)[1])
+            continue
+        trial = re.fullmatch(r"TPCDS_TRIAL (\S+) run=(\d+) (START|OK|ERROR)(?: (.*))?", line)
+        if trial:
+            query, run, state, detail = trial.groups()
+            trials.setdefault(query, {})[run] = state + (" " + detail if detail else "")
             continue
         m_err = re.match(r"^TPCDS_PROFILE\s+(\S+)\s+ERROR\s+(.*)$", line)
         if m_err:
@@ -690,12 +696,18 @@ def parse_tpcds_output(stdout: str) -> dict[str, Any]:
             reported_failed = int(m_tot.group(2))
 
     valid = [v for v in per_q.values() if v is not None and v > 0]
-    failed = max(reported_failed, sum(1 for v in per_q.values() if v is None))
-    total_q = len(per_q)
-    complete = total_q > 0 and failed == 0
+    for query, attempts in trials.items():
+        for run, result in attempts.items():
+            if result == "START" or result.startswith("ERROR"):
+                errors.setdefault(query, f"run={run} {result}")
+    failed = max(reported_failed or 0, len(errors))
+    total_q = len(per_q.keys() | trials.keys())
+    complete = reported_failed == 0 and total_q > 0 and not failed and len(rows) == total_q
     partial_total_s = math.fsum(valid) / 1000.0 if valid else 0.0
     return {
         "load_seconds": load_s,
+        "trials": trials,
+        "has_summary": reported_failed is not None,
         "ok": len(valid),
         "failed": failed,
         "total_q": total_q,
@@ -1906,12 +1918,37 @@ def run_tpcds_lane(
         parsed["timed_out"] = r["timed_out"]
         parsed["wall_ms"] = r["wall_ms"]
         parsed["peak_rss_mib"] = r["peak_rss_mib"]
-        if ref_rows is None and parsed["rows"]:
-            ref_rows = parsed["rows"]
-        elif ref_rows is not None:
-            for q, rc in parsed["rows"].items():
-                if q in ref_rows and ref_rows[q] != rc:
-                    validation_errors.append(f"{q}@{t}T row count {rc} != {ref_rows[q]}")
+        issues = []
+        if r["timed_out"]:
+            issues.append(f"timeout after {timeout_s}s")
+        if r["returncode"]:
+            issues.append(f"exit code {r['returncode']}")
+        if not parsed["complete"]:
+            issues.append(f"incomplete output (failed={parsed['failed']}, summary={parsed['has_summary']})")
+        rows = parsed["rows"]
+        if parsed["trials"]:
+            expected_runs = {str(n + 1) for n in range(runs)}
+            for query, count in rows.items():
+                attempts = parsed["trials"].get(query, {})
+                if attempts.keys() != expected_runs:
+                    issues.append(f"{query} incomplete trial set")
+                for run, result in attempts.items():
+                    if result.startswith("OK") and result.split()[-1] != f"rows={count}":
+                        issues.append(f"{query} run={run} inconsistent row count")
+        expected = set(only_queries) or set(ref_rows if ref_rows is not None else rows)
+        if expected != rows.keys():
+            issues.append(f"missing={sorted(expected - rows.keys())} unexpected={sorted(rows.keys() - expected)}")
+        if ref_rows is not None:
+            for q in sorted(rows.keys() & ref_rows.keys()):
+                if ref_rows[q] != rows[q]:
+                    issues.append(f"{q} row count {rows[q]} != {ref_rows[q]}")
+        if issues:
+            parsed["complete"] = False
+            parsed["total_s"] = None
+            parsed["stderr_tail"] = r["stderr"][-4096:]
+            validation_errors.extend(f"{t}T {issue}" for issue in issues)
+        elif ref_rows is None:
+            ref_rows = rows
         by_threads[str(t)] = parsed
         # Clean up DB artifacts immediately between thread counts.
         for sidecar in work_dir.glob(f"tpcds_{t}t*"):
@@ -2357,13 +2394,17 @@ def compare_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -
             shared_t = sorted(
                 set(b_lane["by_threads"]) & set(c_lane["by_threads"]), key=int
             )
-            diff["lanes"]["tpcds"] = {
-                t: compare_timing_maps(
-                    b_lane["by_threads"][t]["per_q_ms"],
-                    c_lane["by_threads"][t]["per_q_ms"],
-                )
-                for t in shared_t
-            }
+            comparisons = {}
+            for t in shared_t:
+                base, cand = b_lane["by_threads"][t], c_lane["by_threads"][t]
+                if any(not run.get("complete") or run.get("timed_out") or run.get("returncode")
+                       for run in (base, cand)):
+                    comparisons[t] = {"error": "incomplete TPC-DS run"}
+                elif base.get("rows") != cand.get("rows") or b_lane.get("scale") != c_lane.get("scale"):
+                    comparisons[t] = {"error": "TPC-DS scale, queries or row counts differ"}
+                else:
+                    comparisons[t] = compare_timing_maps(base["per_q_ms"], cand["per_q_ms"])
+            diff["lanes"]["tpcds"] = comparisons
 
     # 4. tpcc: higher TPS is better -> ratio = candidate_tps / baseline_tps.
     if "tpcc" in base_lanes and "tpcc" in cand_lanes:
@@ -2437,6 +2478,9 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
         )
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |")
         for k, s in mapping.items():
+            if "error" in s:
+                lines.append(f"| {k} | {s['error']} |")
+                continue
             best = s.get("best_query")
             worst = s.get("worst_query")
             best_s = f"{best['query']} ({best['ratio']:.2f}x)" if best else "n/a"

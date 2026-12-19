@@ -108,6 +108,52 @@ class ByteSizeAndEnvTest(unittest.TestCase):
 
 
 class OutputParsersTest(unittest.TestCase):
+    def test_tpcds_rejects_interrupted_or_partial_runs_even_with_profile(self):
+        profile = "TPCDS_PROFILE q1 1.0 ms plan=0.2 exec=0.8 rows=12\n"
+        summary = "TPCDS_TOTAL 1.0 ms failed=0\n"
+        for prefix, suffix, timeout, code, queries in [
+            ("", summary, True, -9, ["q1"]),
+            ("", summary, False, 1, ["q1"]),
+            ("", "", False, 0, ["q1"]),
+            ("", summary, False, 0, ["q1", "q2"]),
+            ("TPCDS_TRIAL q1 run=1 OK rows=12\n", summary, False, 0, ["q1"]),
+            ("TPCDS_TRIAL q1 run=1 OK rows=11\nTPCDS_TRIAL q1 run=2 OK rows=12\n",
+             summary, False, 0, ["q1"]),
+            ("TPCDS_TRIAL q1 run=2 START\n", summary, False, 0, ["q1"]),
+            ("TPCDS_TRIAL q1 run=2 ERROR phase=drain\n", summary, False, 0, ["q1"]),
+        ]:
+            result = dict(stdout=prefix + profile + suffix, stderr="diagnostic",
+                          timed_out=timeout, returncode=code, wall_ms=3, peak_rss_mib=4)
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(rb, "run_process_measured", return_value=result):
+                lane = rb.run_tpcds_lane(Path("bench"), Path(tmp), scale=1, runs=2,
+                                         threads_list=[1], only_queries=queries, timeout_s=1)
+
+                self.assertEqual(lane["status"], "validation_error")
+                parsed = lane["by_threads"]["1"]
+                self.assertFalse(parsed["complete"])
+                self.assertIsNone(parsed["total_s"])
+                self.assertEqual(parsed["stderr_tail"], "diagnostic")
+                self.assertEqual(parsed["rows"], {"q1": 12})
+
+    def test_tpcds_compare_requires_equivalent_results(self):
+        def report(count):
+            parsed = rb.parse_tpcds_output(
+                "TPCDS_TRIAL q1 run=1 START\n"
+                f"TPCDS_TRIAL q1 run=1 OK rows={count}\n"
+                f"TPCDS_PROFILE q1 1.0 ms plan=0.2 exec=0.8 rows={count}\n"
+                "TPCDS_TOTAL 1.0 ms failed=0\n"
+            )
+            self.assertTrue(parsed["complete"])
+            return {"lanes": {"tpcds": {"by_threads": {"1": parsed}}}}
+
+        same = rb.compare_reports(report(5), report(5))
+        different = rb.compare_reports(report(5), report(6))
+
+        self.assertEqual(same["lanes"]["tpcds"]["1"]["sum_ratio"], 1)
+        self.assertNotIn("sum_ratio", different["lanes"]["tpcds"]["1"])
+        self.assertIn("row counts differ", rb.format_compare_markdown(different))
+
     def test_parse_tpcds_output_handles_success_and_error(self):
         sample = (
             "load_seconds=1.25\n"
