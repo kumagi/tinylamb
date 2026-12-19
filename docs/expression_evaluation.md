@@ -242,13 +242,13 @@ new bytecode→JIT mappings are introduced.
 
 ### Operator state
 
-[LowProbe and LowState](../expression/state_ir.cpp) lower hash lookups and compact aggregate updates into memory instructions. Input addresses belong to the caller. Integer probe batches and group updates honor logical selection order, including repeated physical indices. The group kernel reads the packed NULL bitmap using the physical index and indexes group IDs by logical input position. Its commit barrier protects all slots in a row. Arithmetic failure returns the number of completed rows so the generic evaluator resumes at the first untouched row. See the [execution contract](ir/73-execution-contract.md) for supported layouts and limits.
+[CodegenBuilder](../expression/jit.cpp) emits LLVM IR directly for hash lookups and compact aggregate updates. Its inputs are the [probe layout and per-slot aggregate specifications](../expression/state_ir.hpp). Input addresses belong to the caller. Integer probe batches and group updates honor logical selection order, including repeated physical indices. The group kernel indexes group IDs and weights by batch position. It adds the input offset to index compacted expressions and applies the selection to index source columns. Each NULL bitmap uses the index of its column. The loop checks every slot before committing a run. Arithmetic failure returns the number of completed rows so the generic evaluator resumes at the first untouched row. See the [execution contract](ir/73-execution-contract.md) for supported layouts and limits.
 
-For floating SUM and AVG the committed LowState instruction updates the
+For floating SUM and AVG the generated loop checks all slots before updating the
 [ExactF64Sum](../expression/exact_sum.cpp) digits directly in LLVM. It uses
 integer arithmetic on the significand. The accumulator handles range changes,
 special values, subnormals and periodic carries. Direct inputs with the same
-slot and update instruction share one state. Partial states merge before
+slot and update rule share one state. Partial states merge before
 rounding, including after spill. A failed allocation in the JIT callback
 returns SIZE_MAX and stops the query with a memory error. A pre-commit arithmetic
 failure permits resuming at the failed row. Lazy TwoSum also checks the

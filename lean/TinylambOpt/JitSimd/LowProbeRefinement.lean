@@ -1,7 +1,7 @@
 import Std
 
 /-!
-LowProbe specializes linear probing for words, group IDs, packed keys and
+CodegenBuilder::EmitProbe specializes linear probing for words, group IDs, packed keys and
 byte slices. Equality refers to canonicalized SQL keys under the bound collation.
 -/
 

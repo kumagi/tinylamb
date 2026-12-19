@@ -23,7 +23,7 @@
 | P7.3 | 検証済み（部分） | 既存並列試験は演算子予算 2 MiB、grant 8 MiB。grant 2 MiB での直列動作と、並列可能な条件での Grace・Hybrid の SQL 実績を分けて記録する |
 | P7.4 | 未完了 | OOC-6・7 は再生成功。OOC-5 の原因特定、OOC-2〜4 の保存操作列ごとの証跡、30 分以上のファズ全所見の照合が残る |
 | P7 比較 | 保留 | `tinylamb-wt-quixote` は TinyLamb 側のワークツリー。Quixote 本体を取得・ビルドして同条件比較を再開する |
-| P8.2 | 部分実装 | LowProbe・LowState の LLVM 生成を確認。デコード・Gather・出力を含む命令別の生成範囲を広げ、実 SQL の生成コードと実測を ON/OFF で照合する |
+| P8.2 | 部分実装 | ハッシュ探索・集約更新は LLVM IR を直接生成する。デコード・Gather・出力を含む命令別の生成範囲を広げ、実 SQL の生成コードと実測を ON/OFF で照合する |
 | P9.2 | 部分実装 | 常駐・Hybrid と spill 費用の比較あり。構築側・分割数・実体化位置・並列度を共通尺度で比較し、偏り・再分割を含む推定誤差と採否理由を記録する |
 | 統合検証 | 未完了 | 関連 CTest 203/204、静的検査 4/6。並列テストの再失敗と別ワークツリー走査を調査し、同一候補で全ゲートを再検証する |
 
@@ -51,7 +51,7 @@
 | P7.2・2026-12-19・Codex | 同上 | `ooc_hash_join_sink.cpp:5600–5614`、RecursivePartitioner、SpillableStore | `RecursivePartitionerFlushBucketFailureLatchesError`、`FinalizeCancelsOnExpiredThreadDeadline`、`SpillChunkIoFailureAbortsLatchesAndReleasesGrant` | 3 件合格。結合の再分割では両側の処理成功後に親を破棄。全境界の障害注入と書込量照合は未完 | `tests.log`・部分検証 |
 | P7.3・2026-12-19・Codex | 同上 | `ooc_hash_join_sink.cpp:5732`、`pipeline_p3b_test_part2.cpp:8329` | `SealedGracePairsHaveIndependentResumableOwners`、FULL OUTER、2 ワーカー、出力 7 行単位 | 合格。演算子予算 2 MiB、要求 grant 8 MiB。退避時に有限 grant が 4 MiB 未満なら MaxParallelWorkers は 1 を返す | `tests.log`・2 MiB grant の SQL 並列実績には含めない |
 | P7 比較・2026-12-19・Codex | 同上 | ローカル配置の再確認 | `ls -d ~/develop/*[Qq]uixote*` | TinyLamb 側のワークツリーのみ。比較未実施 | 本台帳・保留 |
-| P8.2・2026-12-19・Codex | 同上 | `expression/state_ir.hpp`、`jit.cpp:3565,3866` | LLVM ON の `DifferentialTest` 26/26 | 探索と集約更新の生成を確認。未コミット差分に kMultiplicity・kStateSlot・kScaleI64 等。命令別の実行量と今回の OFF 比較は未確認 | `tests.log`・部分実装 |
+| P8.2・2026-12-19・Codex | 同上 | `expression/state_ir.hpp`、`jit.cpp:3565,3866` | LLVM ON の `DifferentialTest` 26/26 | 直接生成への移行前に探索と集約更新の生成を確認。当時の未コミット差分には多重度・状態スロット・整数の重み付き積が含まれた。命令別の実行量と OFF 比較は未確認 | `tests.log`・部分実装 |
 | P9.2・2026-12-19・Codex | 同上 | `plan/implementation_rules.cpp:2047–2074` | `SqlClusteredOrderTest` 18/18、`LateMaterializationPlanTest` 5/5 | 常駐・Hybrid の費用に行数と spill を反映。分割数・並列度を含む候補全体の比較と実測誤差は未確認 | `tests.log`・部分実装 |
 | 統合検証・2026-12-19・Codex | 同上 | `common/parallel_work_test.cpp:77`、静的検査 6 種 | 関連 CTest 186/187 ＋ 17/17。失敗試験を単独で再試行 | `ParallelWorkTest.ReusesHelpersAndExecutesEveryIndex` は観測スレッド 1、期待 2 以上。単独でも 2 回合格後に 3 回目で再失敗。OOC・性能 lint は `.claude/worktrees/vigorous-ptolemy-8359c3` 配下で失敗、他 4 種合格 | `tests.log`、`additional.log`、`retry.log`、各 lint ログ・未完了 |
 
@@ -78,7 +78,7 @@ ctest --test-dir build-audit -j4 --output-on-failure -R '^ParallelWorkTest\.Reus
 - 条件・対象・閾値・比較対象・検証方法の変更には、旧条件、新条件、理由、失われる保証を示してユーザーの明示承認を得る。承認記録を残し、条件変更と完了判定を別の変更にする。未承認なら旧条件を維持する。
 - 各項目の「完了」と「検証」はすべて必須。実装だけなら「検証待ち」、入力や環境不足なら「保留」として不足物と再開方法を記す。非再現、試験未発見、未実行、スキップ、タイムアウト、失敗の除外は合格に数えない。既存実装で満たす場合も同じ証拠を残す。
 - 完了にする前に、証拠台帳の全欄を埋める。実装 SHA に加え、未コミット差分がある場合は検証対象の差分も保存する。再実行で不一致が出たら再オープンする。手元の古いバイナリや過去の速度比による代用は禁止。
-- [AGENTS.md](AGENTS.md) と [実行契約](docs/ir/73-execution-contract.md) に従う。High IR → Pipeline IR → Low IR の既存経路を使う。SQL 形状・ベンチマーク・主キー前提の特例、演算子の並びを if で認識する融合、別実行器、オラクルの緩和は禁止。浮動小数点集約の再現性を維持する。
+- [AGENTS.md](AGENTS.md) と [実行契約](docs/ir/73-execution-contract.md) に従う。[LambIR](docs/ir/74-lambir.md) から `CodegenBuilder` で LLVM IR を直接生成し、通常実行と共通の PipelineExecutor で呼び出す。SQL 形状・ベンチマーク・主キー前提の特例、演算子の並びを if で認識する融合、別実行器、オラクルの緩和は禁止。浮動小数点集約の再現性を維持する。
 - 通常更新では、以下の出力が空であることを確認する。初版のコミットがまだない場合は、最初にこの版を保存してから判定する。
 
 ```bash
@@ -204,10 +204,10 @@ test "$rc" -eq 0
 
 ### P8〜9　コンパイルと物理方式選択
 
-#### P8.2　Low IR のデータ処理命令
+#### P8.2　データ処理の LLVM IR 直接生成
 
-- **完了**　列ロード、デコード、有効性、比較、選択、ハッシュ、検索、Gather、状態更新、出力の各処理について、[Low IR](expression/state_ir.hpp) の命令、生成元、[LLVM 生成箇所](expression/jit.cpp)、実際の利用箇所を対応表にする。各処理のデータ操作が生成コードに現れ、制御だけを生成して C++ に丸ごと委譲する区間は未達として残す。
-- **検証**　P5 で変換量が多い実 SQL から各命令を通し、Low IR と生成 LLVM IR または逆アセンブル、実行件数、コンパイル時間、再利用回数、カーネル内処理量を残す。LLVM ON/OFF の別ビルドで AST・Bytecode と全結果、短絡、NULL、オーバーフロー、エラー抑制、浮動小数点集約を照合する。ステージ数や特定集約の成功だけでは閉じない。
+- **完了**　列ロード、デコード、有効性、比較、選択、ハッシュ、検索、Gather、状態更新、出力の各処理について、LambIR の演算や[カーネル仕様](expression/state_ir.hpp)、[LLVM 生成箇所](expression/jit.cpp)、実際の利用箇所を対応表にする。各処理のデータ操作が生成コードに現れ、制御だけを生成して C++ に丸ごと委譲する区間は未達として残す。
+- **検証**　P5 で変換量が多い実 SQL から各処理を通し、LambIR と生成 LLVM IR または逆アセンブル、実行件数、コンパイル時間、再利用回数、カーネル内処理量を残す。LLVM ON/OFF の別ビルドで AST・Bytecode と全結果、短絡、NULL、オーバーフロー、エラー抑制、浮動小数点集約を照合する。ステージ数や特定集約の成功だけでは閉じない。
 
 #### P9.2　物理コストモデル
 

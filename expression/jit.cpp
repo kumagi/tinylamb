@@ -550,6 +550,8 @@ OptK CompileInt64Kernel(uint32_t key, const char* sym,
 class CodegenBuilder {
  public:
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
+  bool EmitGroupAgg(span<const JitGroupAggSpec> specs, string_view fn_name);
+  void EmitProbe(LowProbe probe);
   void EmitBatch(std::span<const JitBatchKernel::Input> inputs, bool pull,
                  bool dense) {
     using K = JitBatchKernel;
@@ -3945,13 +3947,129 @@ void EmitProbeBatch(IrUnit& u, LFn* lookup) {
   SetIP(u, done);
   RetV(u);
 }
+
+void CodegenBuilder::EmitProbe(LowProbe probe) {
+  using Layout = LowProbe::Layout;
+  auto* fn = u.CreateFn(
+      u.i64, {u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.i64},
+      "tinylamb_probe");
+  auto* it = fn->arg_begin();
+  Val *heads = it++, *mask = it++, *hash = it++, *keys = it++, *needle = it++,
+      *hashes = it++, *nulls = it++, *nm = it++, *limit = it++;
+  auto* entry = u.Entry(fn);
+  auto* loop = u.BB(fn, "bucket");
+  auto* cmp = u.BB(fn, "equal");
+  auto* next = u.BB(fn, "collision");
+  auto* done = u.BB(fn, "found_or_empty");
+  // Both serialized join keys and compact group keys compare bytes
+  // in the generated loop. Do not read either pointer for length zero.
+  auto compare_bytes = [&](Val* storage, Val* off, Val* len, Val* data,
+                           Val* size, BB* match) {
+    auto* from = u.b.GetInsertBlock();
+    auto* test = u.BB(fn, "length");
+    auto* compare = u.BB(fn, "compare_byte");
+    CBr(u, u.Eq(len, size), test, next);
+    SetIP(u, test);
+    auto* j = u.b.CreatePHI(u.i64, 2);
+    j->addIncoming(u.I64(0), from);
+    CBr(u, u.Eq(j, len), match, compare);
+    SetIP(u, compare);
+    auto* same =
+        u.Eq(u.LoadAt(u.i8, storage, u.Add(off, j)), u.LoadAt(u.i8, data, j));
+    j->addIncoming(u.Add(j, u.I64(1)), compare);
+    CBr(u, same, test, next);
+  };
+
+  auto* start = u.And(hash, mask);
+  Br(u, loop);
+  SetIP(u, loop);
+  auto* pos = u.b.CreatePHI(u.i64, 2, "bucket_index");
+  pos->addIncoming(start, entry);
+  const bool indirect =
+      probe.layout == Layout::kGroupId || probe.layout == Layout::kPackedGroup;
+  auto* head = u.LoadAt(indirect ? u.i32 : u.i64, heads, pos);
+  CBr(u, u.Eq(head, indirect ? u.I32(UINT32_MAX) : u.I64(UINT64_MAX)), done,
+      cmp);
+  SetIP(u, cmp);
+  Val* row = indirect ? u.Z64(head) : pos;
+  if (indirect) {
+    auto* same_hash = u.Eq(u.LoadAt(u.i64, hashes, row), hash);
+    auto* same_nulls = u.Eq(u.Z64(u.LoadAt(u.i16, nulls, row)), nm);
+    auto* check = u.BB(fn, "key");
+    CBr(u, u.And(same_hash, same_nulls), check, next);
+    SetIP(u, check);
+  }
+  if (probe.layout == Layout::kBytes) {
+    // The hashes argument carries the arena for byte keys.
+    static_assert(sizeof(LowProbe::Slice) == 16);
+    auto* off = u.Mul(pos, u.I64(2));
+    auto* length = u.LoadAt(u.i64, keys, u.Add(off, u.I64(1)));
+    auto* offset = u.LoadAt(u.i64, keys, off);
+    compare_bytes(hashes, offset, length, needle, nm, done);
+
+  } else {
+    auto* base = u.Mul(row, u.I64(probe.width));
+    Val* equal = BTrue(u);
+    for (size_t i = 0; i < probe.width; ++i) {
+      if (probe.layout != Layout::kPackedGroup) {
+        auto* k = u.I64(i);
+        equal = u.And(equal, u.Eq(u.LoadAt(u.i64, keys, u.Add(base, k)),
+                                  u.LoadAt(u.i64, needle, k)));
+        continue;
+      }
+      using Key = LowProbe::PackedKey;
+      auto* pass = u.BB(fn, "next_key");
+      auto* read = u.BB(fn, "read_key");
+      auto* word = u.BB(fn, "inline_word");
+      auto* bytes = u.BB(fn, "arena_string");
+      auto* k = u.I64(i);
+      auto* bit = u.I64(uint64_t{1} << i);
+      CBr(u, u.Eq(u.And(nm, bit), u.I64(0)), read, pass);
+      SetIP(u, read);
+      auto field = [&](Ty* ty, size_t offset) {
+        return u.Load(ty, Gep(u, u.i8, needle, u.I64(offset)));
+      };
+      const auto part = offsetof(Key, parts) + sizeof(Key::Part) * i;
+      auto* size = field(u.i64, part + offsetof(Key::Part, length));
+      auto* stored = u.LoadAt(u.i64, keys, u.Add(base, k));
+      CBr(u, u.Eq(size, u.I64(0)), word, bytes);
+      SetIP(u, word);
+      auto* words = field(u.ptr, offsetof(Key, words));
+      CBr(u, u.Eq(stored, u.LoadAt(u.i64, words, k)), pass, next);
+      SetIP(u, bytes);
+      // An inline handle's sign bit makes this length larger
+      // than every legal arena string, so no arena access follows.
+      compare_bytes(field(u.ptr, offsetof(Key, arena)),
+                    u.And(stored, u.I64(LowProbe::kOffsetMask)),
+                    u.LShr(stored, u.I64(LowProbe::kOffsetBits)),
+                    field(u.ptr, part + offsetof(Key::Part, bytes)), size,
+                    pass);
+      SetIP(u, pass);
+    }
+    CBr(u, equal, done, next);
+  }
+  SetIP(u, next);
+  auto* past = u.Add(pos, u.I64(1));
+  auto* following = u.And(past, mask);
+  pos->addIncoming(following, next);
+  auto* overflow = u.BB(fn, "limit");
+  CBr(u, u.Or(u.Eq(past, limit), u.Eq(following, start)), overflow, loop);
+  SetIP(u, overflow);
+  Ret(u, u.I64(UINT64_MAX));
+
+  SetIP(u, done);
+  Ret(u, pos);
+  if (probe.SupportsBatch()) {
+    EmitLink(u, fn);
+    EmitProbeBatch(u, fn);
+  }
+}
 }  // namespace
 #endif
 
 JitProbe::JitProbe(LowProbe probe) {
 #ifdef TINYLAMB_HAS_LLVM
-  if (!probe.width || probe.width > LowProbe::kMaxKeys || sizeof(size_t) != 8)
-    return;
+  if (!probe.Valid() || sizeof(size_t) != 8) return;
   using Handle = shared_ptr<const Module>;
   static auto* const cache =
       new jit_detail::SingleflightJitCache<size_t, Handle>(32, 2U << 20);
@@ -3960,156 +4078,8 @@ JitProbe::JitProbe(LowProbe probe) {
       [&]() -> Handle {
         InitializeLlvm();
         IrUnit u("tinylamb_probe");
-        auto* fn = u.CreateFn(
-            u.i64,
-            {u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.i64},
-            "tinylamb_probe");
-        auto* it = fn->arg_begin();
-        Val *heads = it++, *mask = it++, *hash = it++, *keys = it++,
-            *needle = it++, *hashes = it++, *nulls = it++, *nm = it++,
-            *limit = it++;
-        const auto program = probe.Lower();
-        if (program.empty()) return nullptr;
-        using ProbeOp = LowProbe::Op;
-        auto* entry = u.Entry(fn);
-        auto* loop = u.BB(fn, "bucket");
-        auto* cmp = u.BB(fn, "equal");
-        auto* next = u.BB(fn, "collision");
-        auto* done = u.BB(fn, "found_or_empty");
-        llvm::PHINode* pos = nullptr;
-        Val* start = nullptr;
-        Val *row = nullptr, *base = nullptr, *equal = BTrue(u);
-        // Both serialized join keys and compact group keys compare bytes
-        // in the generated loop. Do not read either pointer for length zero.
-        auto compare_bytes = [&](Val* storage, Val* off, Val* len, Val* data,
-                                 Val* size, BB* match) {
-          auto* from = u.b.GetInsertBlock();
-          auto* test = u.BB(fn, "length");
-          auto* compare = u.BB(fn, "compare_byte");
-          CBr(u, u.Eq(len, size), test, next);
-          SetIP(u, test);
-          auto* j = u.b.CreatePHI(u.i64, 2);
-          j->addIncoming(u.I64(0), from);
-          CBr(u, u.Eq(j, len), match, compare);
-          SetIP(u, compare);
-          auto* same = u.Eq(u.LoadAt(u.i8, storage, u.Add(off, j)),
-                            u.LoadAt(u.i8, data, j));
-          j->addIncoming(u.Add(j, u.I64(1)), compare);
-          CBr(u, same, test, next);
-        };
-        bool batch = false;
-        for (auto ins : program) {
-          switch (ins.op) {
-            case ProbeOp::kStart: {
-              start = u.And(hash, mask);
-              Br(u, loop);
-              SetIP(u, loop);
-              pos = u.b.CreatePHI(u.i64, 2, "bucket_index");
-              pos->addIncoming(start, entry);
-              break;
-            }
-            case ProbeOp::kLoadHead:
-            case ProbeOp::kLoadGroup: {
-              const bool indirect = ins.op == ProbeOp::kLoadGroup;
-              auto* head = u.LoadAt(indirect ? u.i32 : u.i64, heads, pos);
-              CBr(u,
-                  u.Eq(head, indirect ? u.I32(UINT32_MAX) : u.I64(UINT64_MAX)),
-                  done, cmp);
-              SetIP(u, cmp);
-              row = indirect ? u.Z64(head) : pos;
-              break;
-            }
-            case ProbeOp::kCheckHash:
-              equal = u.And(equal, u.Eq(u.LoadAt(u.i64, hashes, row), hash));
-              break;
-            case ProbeOp::kCheckNulls: {
-              equal =
-                  u.And(equal, u.Eq(u.Z64(u.LoadAt(u.i16, nulls, row)), nm));
-              auto* check = u.BB(fn, "key");
-              CBr(u, equal, check, next);
-              SetIP(u, check);
-              equal = BTrue(u);
-              break;
-            }
-            case ProbeOp::kCompareBytes: {
-              // The arena base is passed in the hashes operand. Length is a
-              // full word and empty strings never dereference a data pointer.
-              static_assert(sizeof(LowProbe::Slice) == 16);
-              auto* off = u.Mul(pos, u.I64(2));
-              auto* length = u.LoadAt(u.i64, keys, u.Add(off, u.I64(1)));
-              auto* offset = u.LoadAt(u.i64, keys, off);
-              compare_bytes(hashes, offset, length, needle, nm, done);
-              break;
-            }
-            case ProbeOp::kComparePacked: {
-              using Key = LowProbe::PackedKey;
-              auto* pass = u.BB(fn, "next_key");
-              auto* read = u.BB(fn, "read_key");
-              auto* word = u.BB(fn, "inline_word");
-              auto* bytes = u.BB(fn, "arena_string");
-              auto* k = u.I64(ins.arg);
-              auto* bit = u.I64(uint64_t{1} << ins.arg);
-              CBr(u, u.Eq(u.And(nm, bit), u.I64(0)), read, pass);
-              SetIP(u, read);
-              auto field = [&](Ty* ty, size_t offset) {
-                return u.Load(ty, Gep(u, u.i8, needle, u.I64(offset)));
-              };
-              const auto part =
-                  offsetof(Key, parts) + sizeof(Key::Part) * ins.arg;
-              auto* size = field(u.i64, part + offsetof(Key::Part, length));
-              auto* stored = u.LoadAt(u.i64, keys, u.Add(base, k));
-              CBr(u, u.Eq(size, u.I64(0)), word, bytes);
-              SetIP(u, word);
-              auto* words = field(u.ptr, offsetof(Key, words));
-              CBr(u, u.Eq(stored, u.LoadAt(u.i64, words, k)), pass, next);
-              SetIP(u, bytes);
-              // An inline handle's sign bit makes this length larger
-              // than every legal arena string, so no arena access follows.
-              compare_bytes(field(u.ptr, offsetof(Key, arena)),
-                            u.And(stored, u.I64(LowProbe::kOffsetMask)),
-                            u.LShr(stored, u.I64(LowProbe::kOffsetBits)),
-                            field(u.ptr, part + offsetof(Key::Part, bytes)),
-                            size, pass);
-              SetIP(u, pass);
-              break;
-            }
-            case ProbeOp::kKeyOffset:
-              base = u.Mul(row, u.I64(ins.arg));
-              break;
-            case ProbeOp::kCompareWord: {
-              auto* k = u.I64(ins.arg);
-              equal = u.And(equal, u.Eq(u.LoadAt(u.i64, keys, u.Add(base, k)),
-                                        u.LoadAt(u.i64, needle, k)));
-              break;
-            }
-            case ProbeOp::kMatch:
-              CBr(u, equal, done, next);
-              break;
-            case ProbeOp::kAdvance: {
-              SetIP(u, next);
-              auto* past = u.Add(pos, u.I64(1));
-              auto* following = u.And(past, mask);
-              pos->addIncoming(following, next);
-              auto* overflow = u.BB(fn, "limit");
-              CBr(u, u.Or(u.Eq(past, limit), u.Eq(following, start)), overflow,
-                  loop);
-              SetIP(u, overflow);
-              Ret(u, u.I64(UINT64_MAX));
-              break;
-            }
-            case ProbeOp::kReturnBucket:
-              SetIP(u, done);
-              Ret(u, pos);
-              break;
-            case ProbeOp::kLinkEntry:
-              EmitLink(u, fn);
-              break;
-            case ProbeOp::kProbeColumn:
-              batch = true;
-              break;
-          }
-        }
-        if (batch) EmitProbeBatch(u, fn);
+        CodegenBuilder(u).EmitProbe(probe);
+        const bool batch = probe.SupportsBatch();
         auto code = u.Compile("tinylamb_probe");
         auto entry_fn = code ? code->Lookup<Fn>("tinylamb_probe") : nullptr;
         if (!entry_fn) return nullptr;
@@ -4200,10 +4170,10 @@ using GroupAggCache = jit_detail::SingleflightJitCache<string, GroupAggImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
 
-// Lower the mutable integer digits of kAddExactF64 after the commit
+// Update the mutable integer digits of an exact sum after the commit
 // barrier. Window changes, carries and exceptional inputs stay in the
 // accumulator runtime. No SQL operand or group cardinality is inspected.
-BB* EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
+void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   using L = ExactF64Sum::Layout;
   auto* start = u.BB(fn, "exact.valid");
   auto* update = u.BB(fn, "exact.add");
@@ -4252,12 +4222,10 @@ BB* EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   SetIP(u, fail);
   Ret(u, u.I64(UINT64_MAX));
   SetIP(u, next);
-  return next;
 }
 
-bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
-  if (!p.stride) return false;
-  using O = LowState::Op;
+bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
+                                  string_view fn_name) {
   auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
   auto* fn = u.CreateFn(
       u.i64,
@@ -4278,103 +4246,95 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
   i->addIncoming(u.I64(0), entry);
   CBr(u, u.Ult(i, count), body, done);
   SetIP(u, body);
-  vector<Val*> v;
-  Val* failed = BFalse(u);
-  Ty* f64 = u.b.getDoubleTy();
-  Val* step = nullptr;
-  for (const auto& ins : p.code) {
+  auto* logical = u.Add(i, offset);
+  auto* physical = u.IfElse(
+      dense, "row", [&] { return logical; },
+      [&] { return PhysicalRow(mapping, logical); });
+  auto* weight = u.IfElse(
+      u.b.CreateIsNull(weights), "weight", [&]() -> Val* { return u.I64(1); },
+      [&] { return u.Z64(u.LoadAt(u.i32, weights, i)); });
+  auto* step = u.Sel(u.Eq(packed, u.I64(0)), weight, u.I64(1));
+  auto* failed = u.Or(u.Eq(weight, u.I64(0)), u.Ult(u.Sub(count, i), step));
+  auto* base = u.Mul(u.Z64(u.LoadAt(u.i32, gids, i)), u.I64(specs.size()));
+  auto* f64 = u.b.getDoubleTy();
+
+  // Append stores to a separate block chain. Its only incoming edge is
+  // emitted after the last fallible transition has been checked.
+  BB* tail = store;
+  auto commit = [&](auto write) {
+    auto* check = u.b.GetInsertBlock();
+    SetIP(u, tail);
+    write();
+    tail = u.b.GetInsertBlock();
+    SetIP(u, check);
+  };
+  for (size_t a = 0; a < specs.size(); ++a) {
+    const auto& spec = specs[a];
+    auto* column = u.I64(a);
+    auto* slot = u.Add(base, column);
     auto addr = [&](unsigned field) {
-      return Gep(u, slot_ty, slots, {v[ins.x], u.I32(field)});
+      return Gep(u, slot_ty, slots, {slot, u.I32(field)});
     };
-    Val* res = nullptr;
-    switch (ins.op) {
-      case O::kRunHead:
-        res = i;
-        break;
-      case O::kLogicalRow:
-        res = u.Add(v[ins.x], offset);
-        break;
-      case O::kPhysicalRow: {
-        auto* logical = v[ins.x];
-        auto* indirect = u.BB(fn, "gather");
-        auto* merge = u.BB(fn, "physical");
-        CBr(u, dense, merge, indirect);
-        SetIP(u, indirect);
-        auto* phys = u.Z64(u.LoadAt(u.i32, mapping, logical));
-        Br(u, merge);
-        SetIP(u, merge);
-        auto* row = u.b.CreatePHI(u.i64, 2, "physical_row");
-        row->addIncoming(logical, body);
-        row->addIncoming(phys, indirect);
-        res = row;
-        break;
-      }
-      case O::kMultiplicity: {
-        auto* unit = u.b.GetInsertBlock();
-        auto* read = u.BB(fn, "read.weight");
-        auto* join = u.BB(fn, "weighted");
-        CBr(u, u.Eq(weights, llvm::ConstantPointerNull::get(u.b.getPtrTy())),
-            join, read);
-        SetIP(u, read);
-        auto* length = u.Z64(u.LoadAt(u.i32, weights, v[ins.x]));
-        Br(u, join);
-        SetIP(u, join);
-        auto* m = u.b.CreatePHI(u.i64, 2, "multiplicity");
-        m->addIncoming(u.I64(1), unit);
-        m->addIncoming(length, read);
-        res = m;
-        failed = u.Eq(m, u.I64(0));
-        break;
-      }
-      case O::kRunLength:
-        res = u.Sel(u.Eq(packed, u.I64(0)), v[ins.x], u.I64(1));
-        failed = u.Or(failed, u.Ult(u.b.CreateSub(count, i), res));
-        break;
-      case O::kGroupId:
-        res = u.Z64(u.LoadAt(u.i32, gids, v[ins.x]));
-        break;
-      case O::kStateSlot:
-        res = u.Add(u.Mul(v[ins.x], u.I64(p.stride)), u.I64(ins.slot));
-        break;
-      case O::kScaleI64: {
+    auto* row = spec.logical ? logical : physical;
+    Val* valid = BTrue(u);
+    if (spec.nullable && spec.kind != Agg::kCountStar)
+      valid = u.Not(IsNull(u.LoadAt(u.ptr, nulls, column), row));
+    auto* cnt = u.Load(u.i64, addr(0));
+    auto [updated, overflow] = EmitOvf(u, Intr::sadd_with_overflow, cnt,
+                                       u.Sel(valid, weight, u.I64(0)));
+    failed = u.Or(failed, overflow);
+    commit([&] { u.Store(updated, addr(0)); });
+    if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) continue;
+
+    auto* raw = u.LoadAt(u.i64, u.LoadAt(u.ptr, values, column), row);
+    auto* old = u.Load(u.i64, addr(1));
+    auto* first = u.Eq(cnt, u.I64(0));
+    auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(valid, bad)); };
+    Val* candidate = nullptr;
+    switch (spec.kind) {
+      case Agg::kSumInt64: {
+        // The scaled term can overflow i64 even when the sum fits.
         auto* wide = u.b.getInt128Ty();
-        res = u.b.CreateMul(u.b.CreateSExt(v[ins.x], wide),
-                            u.b.CreateZExt(v[ins.y], wide));
+        auto* scaled = u.b.CreateMul(u.b.CreateSExt(raw, wide),
+                                     u.b.CreateZExt(weight, wide));
+        auto* total = u.b.CreateAdd(
+            u.b.CreateSExt(u.Sel(first, u.I64(0), old), wide), scaled);
+        auto* sum = u.b.CreateTrunc(total, u.i64);
+        reject(u.b.CreateICmpNE(total, u.b.CreateSExt(sum, wide)));
+        candidate = u.Sel(valid, sum, old);
         break;
       }
-      case O::kLoadColumn:
-        res =
-            u.LoadAt(u.i64, u.LoadAt(u.ptr, values, u.I64(ins.slot)), v[ins.x]);
-        break;
-      case O::kValid: {
-        res = BTrue(u);
-        if (ins.immediate) {
-          auto* row = v[ins.x];
-          auto* bits = u.LoadAt(u.ptr, nulls, u.I64(ins.slot));
-          auto* word = u.LoadAt(u.i64, bits, u.LShr(row, u.I64(6)));
-          res = u.Eq(u.And(u.LShr(word, u.And(row, u.I64(63))), u.I64(1)),
-                     u.I64(0));
+      case Agg::kMinInt64:
+      case Agg::kMaxInt64:
+      case Agg::kMinDouble:
+      case Agg::kMaxDouble: {
+        Val* better;
+        if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
+          better =
+              spec.kind == Agg::kMinInt64 ? u.Slt(raw, old) : u.Sgt(raw, old);
+        } else {
+          auto* val = u.b.CreateBitCast(raw, f64);
+          auto* prev = u.b.CreateBitCast(old, f64);
+          reject(u.b.CreateFCmpUNO(val, val));
+          better = spec.kind == Agg::kMinDouble ? u.b.CreateFCmpOLT(val, prev)
+                                                : u.b.CreateFCmpOGT(val, prev);
         }
+        candidate = u.Sel(u.And(valid, u.Or(first, better)), raw, old);
         break;
       }
-      case O::kLoadCount:
-      case O::kLoadValue:
-        res = u.Load(u.i64, addr(ins.op == O::kLoadValue));
-        break;
-      case O::kIncrement: {
-        auto [updated, overflow] =
-            EmitOvf(u, Intr::sadd_with_overflow, v[ins.x],
-                    u.Sel(v[ins.y], v[ins.z], u.I64(0)));
-        failed = u.Or(failed, overflow);
-        res = updated;
-        break;
-      }
-      case O::kTwoSumF64: {
-        // Speculative Knuth TwoSum check BEFORE kCommit:
-        // tag == 5 (kKindExact): already promoted, skip TwoSum completely.
-        // tag == 0 (kKindEmpty): inline if x is finite.
-        // tag == 3 (kKindDouble): inline if sum is finite and TwoSum err == 0.
-        auto* tag = u.And(u.LoadAt(u.i8, tags, v[ins.x]), I8(u, 7));
+      case Agg::kSumDouble:
+      case Agg::kAvgDouble: {
+        // Never scale an exact sum or treat a promoted pointer as a double.
+        failed = u.Or(failed, u.Not(u.Eq(weight, u.I64(1))));
+        auto* bits = spec.input_is_int64
+                         ? u.b.CreateBitCast(u.b.CreateSIToFP(raw, f64), u.i64)
+                         : raw;
+        auto* state = u.b.CreateIntToPtr(old, u.ptr);
+        if (!spec.lazy_exact_f64) {
+          commit([&] { EmitExactAdd(u, fn, state, bits, valid); });
+          break;
+        }
+        auto* tag = u.And(u.LoadAt(u.i8, tags, slot), I8(u, 7));
         auto* is_exact = u.Eq(tag, I8(u, 5));
         auto* check_bb = u.BB(fn, "twosum.check");
         auto* merge_bb = u.BB(fn, "twosum.merge");
@@ -4382,123 +4342,64 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         CBr(u, is_exact, merge_bb, check_bb);
         SetIP(u, check_bb);
         auto* is_empty = u.Eq(tag, I8(u, 0));
-        auto* x_f = ins.immediate ? u.b.CreateSIToFP(v[ins.z], f64)
-                                  : u.b.CreateBitCast(v[ins.z], f64);
-        auto* x_bits = u.b.CreateBitCast(x_f, u.i64);
-        auto* cur_f = u.b.CreateBitCast(v[ins.y], f64);
+        auto* x_f = u.b.CreateBitCast(bits, f64);
+        auto* cur_f = u.b.CreateBitCast(old, f64);
         auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
         auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
         auto* err_f =
             u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
                            u.b.CreateFSub(x_f, bb_f));
         auto* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
-        auto* cand_bits = u.Sel(is_empty, x_bits, sum_bits);
+        auto* cand_bits = u.Sel(is_empty, bits, sum_bits);
         auto* cand_finite = EmitIsFiniteBits(u, cand_bits);
         auto* zero_err =
             u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0));
         auto* inline_ok = u.And(cand_finite, u.Or(is_empty, zero_err));
-        auto* need_promote = u.And(v[ins.w], u.Not(inline_ok));
+        auto* need_promote = u.And(valid, u.Not(inline_ok));
         auto* next_failed = u.Or(failed, need_promote);
         Br(u, merge_bb);
         SetIP(u, merge_bb);
         auto* phi_cand = u.b.CreatePHI(u.i64, 2, "twosum.cand");
-        phi_cand->addIncoming(v[ins.y], cur_bb);
+        phi_cand->addIncoming(old, cur_bb);
         phi_cand->addIncoming(cand_bits, check_bb);
         auto* phi_failed = u.b.CreatePHI(u.i1, 2, "twosum.fail");
         phi_failed->addIncoming(failed, cur_bb);
         phi_failed->addIncoming(next_failed, check_bb);
         failed = phi_failed;
-        res = phi_cand;
-        break;
+        commit([&] {
+          auto* valid_bb = u.BB(fn, "lazy.valid");
+          auto* inline_bb = u.BB(fn, "lazy.inline");
+          auto* exact_bb = u.BB(fn, "lazy.exact");
+          auto* done_bb = u.BB(fn, "lazy.done");
+          CBr(u, valid, valid_bb, done_bb);
+          SetIP(u, valid_bb);
+          CBr(u, is_exact, exact_bb, inline_bb);
+          SetIP(u, inline_bb);
+          u.Store(phi_cand, addr(1));
+          u.StoreAt(u.i8, I8(u, 3), tags, slot);
+          Br(u, done_bb);
+          SetIP(u, exact_bb);
+          EmitExactAdd(u, fn, state, bits, BTrue(u));
+          Br(u, done_bb);
+          SetIP(u, done_bb);
+        });
+        continue;
       }
-      case O::kCommit:
-        step = v[ins.y];
-        // Exact sums consume the original sequence, never a scaled double.
-        if (ins.immediate)
-          failed = u.Or(failed, u.Not(u.Eq(v[ins.x], u.I64(1))));
-        CBr(u, failed, error, store);
-        SetIP(u, store);
-        break;
-      case O::kAddExactF64: {
-        auto* bits = ins.immediate ? u.b.CreateBitCast(
-                                         u.b.CreateSIToFP(v[ins.y], f64), u.i64)
-                                   : v[ins.y];
-        store = EmitExactAdd(u, fn, u.b.CreateIntToPtr(v[ins.x], u.ptr), bits,
-                             v[ins.z]);
-        break;
-      }
-      case O::kAddLazyExactF64: {
-        auto* valid_bb = u.BB(fn, "lazy.valid");
-        auto* inline_bb = u.BB(fn, "lazy.inline");
-        auto* exact_bb = u.BB(fn, "lazy.exact");
-        auto* done_bb = u.BB(fn, "lazy.done");
-        CBr(u, v[ins.z], valid_bb, done_bb);
-        SetIP(u, valid_bb);
-        auto* slot_i = v[ins.x];
-        auto* tag = u.And(u.LoadAt(u.i8, tags, slot_i), I8(u, 7));
-        CBr(u, u.Eq(tag, I8(u, 5)), exact_bb, inline_bb);
-        SetIP(u, inline_bb);
-        u.Store(v[ins.w], addr(1));
-        u.StoreAt(u.i8, I8(u, 3), tags, slot_i);
-        Br(u, done_bb);
-        SetIP(u, exact_bb);
-        auto* bits = ins.immediate ? u.b.CreateBitCast(
-                                         u.b.CreateSIToFP(v[ins.y], f64), u.i64)
-                                   : v[ins.y];
-        auto* state_ptr = u.b.CreateIntToPtr(u.Load(u.i64, addr(1)), u.ptr);
-        auto* after_exact = EmitExactAdd(u, fn, state_ptr, bits, BTrue(u));
-        SetIP(u, after_exact);
-        Br(u, done_bb);
-        SetIP(u, done_bb);
-        store = done_bb;
-        break;
-      }
-      case O::kStoreCount:
-      case O::kStoreValue:
-        u.Store(v[ins.y], addr(ins.op == O::kStoreValue));
-        break;
-      case O::kStoreTag: {
-        auto* first = u.And(v[ins.z], u.Eq(v[ins.y], u.I64(0)));
-        u.StoreAt(
-            u.i8,
-            u.Sel(first, I8(u, ins.immediate), u.LoadAt(u.i8, tags, v[ins.x])),
-            tags, v[ins.x]);
-        break;
-      }
-      default: {
-        auto* old = v[ins.x];
-        auto* raw = v[ins.y];
-        auto* first = u.Eq(v[ins.z], u.I64(0));
-        auto* nn = v[ins.w];
-        auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(nn, bad)); };
-        if (ins.op == O::kSumI64) {
-          // A repeated add is monotone. Test the final value in wide
-          // arithmetic: the product alone can overflow while the sum fits.
-          auto* wide = u.b.getInt128Ty();
-          auto* total = u.b.CreateAdd(
-              u.b.CreateSExt(u.Sel(first, u.I64(0), old), wide), raw);
-          auto* sum = u.b.CreateTrunc(total, u.i64);
-          auto* ov = u.b.CreateICmpNE(total, u.b.CreateSExt(sum, wide));
-          reject(ov);
-          res = u.Sel(nn, sum, old);
-        } else {
-          Val* better = nullptr;
-          if (ins.op == O::kMinI64 || ins.op == O::kMaxI64)
-            better = ins.op == O::kMinI64 ? u.Slt(raw, old) : u.Sgt(raw, old);
-          else {
-            auto* val = u.b.CreateBitCast(raw, f64);
-            auto* prev = u.b.CreateBitCast(old, f64);
-            reject(u.b.CreateFCmpUNO(val, val));
-            better = ins.op == O::kMinF64 ? u.b.CreateFCmpOLT(val, prev)
-                                          : u.b.CreateFCmpOGT(val, prev);
-          }
-          res = u.Sel(u.And(nn, u.Or(first, better)), raw, old);
-        }
-      }
+      default:
+        return false;
     }
-    v.push_back(res);
+    commit([&] {
+      if (candidate) u.Store(candidate, addr(1));
+      if (spec.meta_kind_byte)
+        u.StoreAt(u.i8,
+                  u.Sel(u.And(valid, first), I8(u, spec.meta_kind_byte),
+                        u.LoadAt(u.i8, tags, slot)),
+                  tags, slot);
+    });
   }
-  i->addIncoming(u.Add(i, step), store);
+  CBr(u, failed, error, store);
+  SetIP(u, tail);
+  i->addIncoming(u.Add(i, step), tail);
   Br(u, loop);
   SetIP(u, error);
   Ret(u, i);
@@ -4541,8 +4442,7 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         InitializeLlvm();
         const auto t0 = Clock::now();
         IrUnit u("tinylamb_group_agg");
-        if (!EmitGroupAggKernel(u, LowState::Lower(specs),
-                                "tinylamb_group_agg_exec")) {
+        if (!CodegenBuilder(u).EmitGroupAgg(specs, "tinylamb_group_agg_exec")) {
           return nullptr;
         }
         auto jit = u.Compile("tinylamb_group_agg");

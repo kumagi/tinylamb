@@ -51,17 +51,17 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 ### [RepresentativeRows](../../lean/TinylambOpt/Execution/RepresentativeRows.lean)
 
-[PipelineStateBatch](../../executor/detail/pipeline/pipeline_ir.hpp)、[LowState](../../expression/state_ir.cpp) と [集約側](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) で位置の単位を合わせる。
+[PipelineStateBatch](../../executor/detail/pipeline/pipeline_ir.hpp)、[CodegenBuilder::EmitGroupAgg](../../expression/jit.cpp) と [集約側](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) で位置の単位を合わせる。
 
 - `AdvanceGoal` は正の重みを持つ代表行で 1、展開済みの入力で重み分だけ進む。展開済みの途中位置のゼロは新しい行の先頭にできない。
 - `SuffixGoal` は完了した連続区間の直後から再開する。失敗した区間はその先頭からスカラ処理に渡す。
-- `GatherGoal` は論理オフセットを適用してから選択ベクトルで物理行を取得する。値と NULL ビットは同じ物理行、グループ ID は論理行を使う。選択先の有効性はバッチの所有者が保証する。
+- `GatherGoal` は論理オフセットを適用してから選択ベクトルで物理行を取得する。値と NULL ビットには同じ添字を使う。元の列は物理行、計算済みの密な列は論理行、グループ ID と多重度はオフセット加算前のバッチ内位置で参照する。選択先の有効性はバッチの所有者が保証する。
 
 回帰は `GroupStateGathersWithOffsetAndCommitsOnlySuccessfulRows`、`RepresentativeRowsAdvanceOnePositionAndCommitAtomically`。
 
 ### [WeightedAggregateTransition](../../lean/TinylambOpt/Execution/WeightedAggregateTransition.lean)
 
-[集約の状態更新](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) と [LowState::Lower](../../expression/state_ir.cpp) が対象。
+[集約の状態更新](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) と [CodegenBuilder::EmitGroupAgg](../../expression/jit.cpp) が対象。
 
 - `CountGoal` では COUNT(*) は常に、COUNT(expr) は NULL 以外で重みを加える。加算前に上限を検査する。
 - `ExtremeGoal` は正の重みを要求する。MIN/MAX は厳密に改善した場合だけ変更し、同値の符号付きゼロは元を保つ。JIT で扱えない NaN はスカラ処理へ戻す。
@@ -71,7 +71,7 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 ### [LowStateWeightedArithmetic](../../lean/TinylambOpt/JitSimd/LowStateWeightedArithmetic.lean)
 
-[LowState](../../expression/state_ir.cpp) の各命令を [EmitGroupAggKernel](../../expression/jit.cpp) と [スカラ処理](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) で照合した。
+[CodegenBuilder::EmitGroupAgg](../../expression/jit.cpp) の生成コードと [スカラ処理](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) に同じ算術条件を課す。
 
 - `PrefixGoal` は加数が一定の区間に限る。符号が混在する別の入力をまたいで終点だけを検査しない。
 - `WidenGoal` は符号付き 64 ビットの和と入力を符号拡張し、32 ビットの重みをゼロ拡張して 128 ビットで積和を計算する。
@@ -80,7 +80,7 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 ### [LowStateCommit](../../lean/TinylambOpt/JitSimd/LowStateCommit.lean)
 
-[EmitGroupAggKernel](../../expression/jit.cpp) の `kCommit` と [AggregateRunGuard](../../executor/detail/pipeline/ooc_common.hpp) が境界になる。
+[CodegenBuilder::EmitGroupAgg](../../expression/jit.cpp) が全スロットの検査後に発行する書き込み と [AggregateRunGuard](../../executor/detail/pipeline/ooc_common.hpp) が境界になる。
 
 - `SuccessGoal` は全スロットの計算と検査に成功したら更新を反映する。
 - `FailureAtomicGoal` は再試行可能な失敗に適用する。全スロットの検査が終わるまでストアを発行しない。確定後のメモリ確保失敗は SIZE_MAX を返し、クエリを中止する。
@@ -128,7 +128,7 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 ### [LowProbeRefinement](../../lean/TinylambOpt/JitSimd/LowProbeRefinement.lean)
 
-[LowProbe::Lower](../../expression/state_ir.cpp) と [JitProbe](../../expression/jit.cpp) はレイアウトを固定し、呼び出しごとに有効な配列を所有者から受け取る。
+[CodegenBuilder::EmitProbe](../../expression/jit.cpp) は [LowProbe](../../expression/state_ir.hpp) で指定されたレイアウトに合わせて探索ループを生成する。`JitProbe` は呼び出しごとに有効な配列を所有者から受け取る。
 
 - `PackedGoal` は同じキー幅と NULL マスクを要求する。`kPackedGroup` は NULL のペイロードを比較しない。これは単独 API の検査であり、通常の集約で使う `kGroupId` は NULL のワードを 0 にそろえて比較する。
 - `BytesGoal` はアリーナの範囲内のスライスが条件。所有者がオフセットと長さを管理し、JIT は長さの一致後に全バイトを比較する。長さ 0 なら参照しない。

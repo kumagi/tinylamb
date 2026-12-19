@@ -3,8 +3,6 @@
 #define TINYLAMB_EXPRESSION_STATE_IR_HPP
 #include <cstddef>
 #include <cstdint>
-#include <span>
-#include <vector>
 
 namespace tinylamb {
 // Scalar aggregate operation lowered into a fused stage-wide ORC JIT loop.
@@ -39,52 +37,6 @@ struct JitGroupAggSpec {
   bool operator==(const JitGroupAggSpec&) const = default;
 };
 
-// Row-local registers are numbered by instruction. Loads and candidate values
-// precede a single commit barrier so a checked failure can replay the row.
-struct LowState {
-  enum class Op : uint8_t {
-    kRunHead,
-    kLogicalRow,
-    kPhysicalRow,
-    kMultiplicity,
-    kRunLength,
-    kGroupId,
-    kStateSlot,
-    kScaleI64,
-    kValid,
-    kLoadColumn,
-    kLoadCount,
-    kLoadValue,
-    kIncrement,
-    kSumI64,
-    kAddExactF64,
-    kTwoSumF64,
-    kAddLazyExactF64,
-    kMinI64,
-    kMaxI64,
-    kMinF64,
-    kMaxF64,
-    kCommit,
-    kStoreCount,
-    kStoreValue,
-    kStoreTag
-  };
-  static LowState Lower(std::span<const JitGroupAggSpec> specs);
-  using Id = size_t;
-  struct Instruction {
-    Op op;
-    size_t slot;
-    Id x{}, y{}, z{}, w{};
-    uint8_t immediate{};
-  };
-  std::vector<Instruction> code;
-  size_t stride{};
-  Id Emit(Instruction ins) {
-    code.push_back(ins);
-    return code.size() - 1;
-  }
-};
-
 // The result is a bucket, suitable for both lookup and insertion. Arena
 // allocation, resize and spill stay with the owner. Addresses are passed at
 // invocation so a rehash never invalidates compiled code.
@@ -111,29 +63,13 @@ struct LowProbe {
   struct Slice {
     uint64_t offset, length;
   };
-  // The lookup loop returns on an empty bucket or equal key. Failed
-  // checks jump to Advance. ProbeColumn maps lookup over the input view.
-  enum class Op : uint8_t {
-    kStart,
-    kLoadHead,
-    kLoadGroup,
-    kCheckHash,
-    kCheckNulls,
-    kKeyOffset,
-    kCompareWord,
-    kComparePacked,
-    kCompareBytes,
-    kMatch,
-    kAdvance,
-    kReturnBucket,
-    kLinkEntry,
-    kProbeColumn
-  };
-  struct Instruction {
-    Op op;
-    size_t arg{};
-  };
-  [[nodiscard]] std::vector<Instruction> Lower() const;
+  [[nodiscard]] constexpr bool Valid() const {
+    return width && width <= kMaxKeys && layout <= Layout::kPackedGroup &&
+           (layout != Layout::kBytes || width == 1);
+  }
+  [[nodiscard]] constexpr bool SupportsBatch() const {
+    return layout == Layout::kInline && width == 1;
+  }
   Layout layout;
   size_t width;
 };

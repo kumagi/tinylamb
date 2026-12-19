@@ -33,7 +33,7 @@ class ExactF64Sum {
                                          double* out) noexcept;
 
   struct Layout;
-  // LowState and the ordinary accumulators share one nonthrowing update.
+  // Generated code and ordinary accumulators share one nonthrowing update.
   // A masked lane need not have a destination. Zero reports allocation failure.
   static uint64_t TryAddBits(ExactF64Sum* dst, uint64_t bits,
                              uint64_t valid) noexcept;
@@ -96,7 +96,7 @@ class ExactF64Sum {
   uint8_t flags_{};
 };
 
-// Byte offsets for the LowState backend. Digit zero is the first field of
+// Byte offsets for the aggregate JIT. Digit zero is the first field of
 // both the inline and expanded representations.
 struct ExactF64Sum::Layout {
   static constexpr size_t digits = offsetof(ExactF64Sum, local_);

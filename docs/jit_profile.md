@@ -97,7 +97,7 @@ Q10 の交互測定は 337.2 ms から 201.7 ms。Q31 は同じバイナリで�
 
 ## Hash table operations
 
-[LowProbe](../expression/state_ir.hpp) represents a collision loop, key checks, bounded insertion and probing over a selected integer column. The selection and join keep separate logical positions. The join owns the duplicate chain cursor and resumes it after each output batch. The former direct filter and hash probe kernel has been removed. The timings below describe the earlier implementation.
+[CodegenBuilder::EmitProbe](../expression/jit.cpp) reads the [LowProbe layout](../expression/state_ir.hpp) and directly emits LLVM IR for the collision loop, key checks, bounded insertion and probing over a selected integer column. The selection and join keep separate logical positions. The join owns the duplicate chain cursor and resumes it after each output batch. The former direct filter and hash probe kernel has been removed. The timings below describe the earlier implementation.
 
 The historical `FilterHashProbe.lean` model (pruned during the `lean/`
 reorganization; superseded by the core vectorized filter/join proofs in

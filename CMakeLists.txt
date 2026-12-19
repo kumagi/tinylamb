@@ -607,7 +607,6 @@ tinylamb_add_layer(tinylamb_expression
         expression/zone_map.cpp
 
         expression/bytecode.cpp
-        expression/state_ir.cpp
         expression/exact_sum.cpp
         expression/jit.cpp
         expression/column_value.cpp

@@ -934,54 +934,38 @@ TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
   }
 }
 
-TEST(JitTest, LowMemoryProgramsExposeKeyReadsAndCommitBarrier) {
-  const JitGroupAggSpec specs[] = {
-      {.kind = JitStageAggKind::kSumInt64, .nullable = true},
-      {.kind = JitStageAggKind::kCountStar}};
-  using P = LowProbe::Op;
-  using S = LowState::Op;
-
-  const auto probe = LowProbe{LowProbe::Layout::kGroupId, 3}.Lower();
-  const auto state = LowState::Lower(specs);
-
-  ASSERT_FALSE(probe.empty());
-  EXPECT_EQ(probe.front().op, P::kStart);
-  EXPECT_EQ(probe.back().op, P::kReturnBucket);
-  EXPECT_EQ(
-      std::ranges::count(probe, P::kCompareWord, &LowProbe::Instruction::op),
-      3);
-  EXPECT_EQ(
-      std::ranges::count(probe, P::kCheckNulls, &LowProbe::Instruction::op), 1);
-  EXPECT_EQ(state.stride, 2U);
-  for (const auto& ins : state.code) {
-    if (ins.op == S::kScaleI64)
-      EXPECT_EQ(state.code.at(ins.y).op, S::kMultiplicity);
-    if (ins.op == S::kLoadCount || ins.op == S::kStoreCount ||
-        ins.op == S::kLoadValue || ins.op == S::kStoreValue)
-      EXPECT_EQ(state.code.at(ins.x).op, S::kStateSlot);
+TEST(JitTest, ProbeRejectsInvalidLayoutsBeforeCacheLookup) {
+  using Layout = LowProbe::Layout;
+  const JitProbe valid({Layout::kInline, 2});
+  EXPECT_EQ(bool(valid), JitInt64Kernels::Available());
+  for (LowProbe shape :
+       {LowProbe{Layout::kGroupId, 0}, LowProbe{Layout::kBytes, 2},
+        LowProbe{Layout::kPackedGroup, LowProbe::kMaxKeys + 1},
+        LowProbe{static_cast<Layout>(4), 1}}) {
+    EXPECT_FALSE(shape.Valid());
+    EXPECT_FALSE(JitProbe(shape));
   }
-  EXPECT_EQ(
-      std::ranges::count(state.code, S::kScaleI64, &LowState::Instruction::op),
-      1);
-  EXPECT_EQ(
-      std::ranges::count(state.code, S::kStateSlot, &LowState::Instruction::op),
-      2);
-  bool committed = false;
-  size_t writes = 0;
-  for (auto ins : state.code) {
-    if (ins.op == S::kCommit) {
-      EXPECT_FALSE(committed);
-      EXPECT_EQ(state.code.at(ins.y).op, S::kRunLength);
-      EXPECT_EQ(state.code.at(ins.y).x, ins.x);
-      committed = true;
-      continue;
-    }
-    bool write = ins.op == S::kStoreCount || ins.op == S::kStoreValue ||
-                 ins.op == S::kStoreTag;
-    EXPECT_EQ(write, committed);
-    writes += write;
+}
+
+TEST(JitTest, GroupProbeChecksHashNullsAndEveryKeyWord) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitProbe probe({LowProbe::Layout::kGroupId, 3});
+  ASSERT_TRUE(probe);
+  const uint32_t heads[] = {2, 1, 0, UINT32_MAX};
+  const uint64_t hashes[] = {4, 4, 8};
+  const uint16_t nulls[] = {0, 1, 0};
+  const int64_t keys[] = {7, 8, 9, 7, 8, 9, 7, 8, 9};
+  int64_t needle[] = {7, 8, 9};
+  auto find = [&] {
+    return probe.Bucket(heads, 3, 4, keys, needle, hashes, nulls, 0);
+  };
+
+  EXPECT_EQ(find(), 2U);
+  for (auto& part : needle) {
+    ++part;
+    EXPECT_EQ(find(), 3U);
+    --part;
   }
-  EXPECT_EQ(writes, 3U);
 }
 
 TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
@@ -3151,6 +3135,47 @@ TEST(JitTest, GroupStateGathersWithOffsetAndCommitsOnlySuccessfulRows) {
   EXPECT_EQ(slots[0].count, 3);
   EXPECT_EQ(slots[1].count, 2);
   EXPECT_EQ(slots[1].value, 14);
+}
+
+TEST(JitTest, GroupCommitChecksLaterSlotsBeforeUpdatingExactSum) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 5,
+       .input_is_int64 = true,
+       .nullable = true,
+       .logical = true},
+      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  const uint32_t groups[] = {0, 0, 0}, mapping[] = {0, 2, 0, 1};
+  const int64_t logical[] = {99, 5, 7, 11};
+  int64_t physical[] = {INT64_MAX, 2, 1};
+  const int64_t* values[] = {logical, physical};
+  const uint64_t missing = 1U << 3;
+  const uint64_t* nulls[] = {&missing, nullptr};
+  ExactF64Sum exact;
+  JitGroupAggSlot slots[] = {{0, reinterpret_cast<intptr_t>(&exact)}, {}};
+  uint8_t tags[2]{};
+
+  const auto done =
+      kernel->Execute(groups, 3, values, nulls, slots, tags, mapping, 1);
+
+  ASSERT_EQ(done, 1U);
+  EXPECT_EQ(slots[0].count, 1);
+  EXPECT_DOUBLE_EQ(exact.Round(), 5.0);
+  EXPECT_EQ(slots[1].value, 1);
+  EXPECT_EQ(tags[0], 5);
+  EXPECT_EQ(tags[1], 1);
+
+  physical[0] = 4;
+  ASSERT_EQ(kernel->Execute(groups + done, 3 - done, values, nulls, slots, tags,
+                            mapping, 1 + done),
+            2U);
+  EXPECT_EQ(slots[0].count, 2);
+  EXPECT_DOUBLE_EQ(exact.Round(), 12.0);
+  EXPECT_EQ(slots[1].count, 3);
+  EXPECT_EQ(slots[1].value, 7);
 }
 
 TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {

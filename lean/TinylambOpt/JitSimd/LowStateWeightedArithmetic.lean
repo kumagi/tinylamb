@@ -1,7 +1,7 @@
 import TinylambOpt.JitSimd.BranchlessJitCodegen
 
 /-!
-LowState kScaleI64 and kSumI64 widen before multiplying. Only the combined
+CodegenBuilder::EmitGroupAgg widens before multiplying. Only the combined
 total is narrowed, including when the product alone would overflow INT64.
 -/
 

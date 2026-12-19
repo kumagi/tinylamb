@@ -1,7 +1,7 @@
 import TinylambOpt.Execution.RepresentativeRows
 
 /-!
-LowState::Lower stages all fallible slot updates before kCommit. State includes
+CodegenBuilder::EmitGroupAgg checks all slots before committing a run. State includes
 counts, tags, values and the contents of mutable exact accumulators.
 -/
 
