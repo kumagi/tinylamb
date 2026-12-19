@@ -4510,8 +4510,10 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     compiled->is_direct = true;
   } else {
     compiled->direct_cols.clear();
-    // A complete LambIR map needs no Projection or VM compilation.
-    if (!stage || stage->items.size() != expressions_.size() - direct)
+    // Per-output programs cannot share a computed value across expressions.
+    // Keep Projection's hidden slots whenever a common expression can bind.
+    if (!stage || stage->items.size() != expressions_.size() - direct ||
+        Projection::HasCseCandidates(expressions_, input_schema_))
       compiled->explain_projection =
           std::make_shared<Projection>(expressions_, input_schema_, nullptr);
     if (BytecodeEnabled() &&

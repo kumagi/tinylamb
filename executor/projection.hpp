@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -35,9 +36,12 @@ class Projection : public ExecutorBase {
   void DumpHeader(std::ostream& o, int indent,
                   bool leading_indent = false) const;
   [[nodiscard]] size_t JitBatches() const { return jit_batches_; }
+  [[nodiscard]] static bool HasCseCandidates(
+      std::span<const NamedExpression> expressions, const Schema& schema);
   [[nodiscard]] const std::vector<size_t>& CseUseCounts() const {
     return cse_use_counts_;
   }
+
  private:
   std::vector<NamedExpression> expressions_;
   std::vector<size_t> direct_columns_;

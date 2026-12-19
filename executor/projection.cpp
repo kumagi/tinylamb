@@ -10,6 +10,7 @@
 #include <numeric>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -163,6 +164,16 @@ void CountCseCandidates(  // NOLINT(misc-no-recursion)
   }
 }
 
+struct CseCandidates {
+  CseCandidates(std::span<const NamedExpression> expressions,
+                const Schema& schema) {
+    for (const auto& named : expressions)
+      CountCseCandidates(named.expression, schema, &counts, &samples);
+  }
+  std::unordered_map<std::string, size_t> counts;
+  std::unordered_map<std::string, Expression> samples;
+};
+
 size_t CountCaseNodes(  // NOLINT(misc-no-recursion)
     const Expression& expression) {
   if (!expression) {
@@ -198,6 +209,13 @@ Expression RewriteCse(  // NOLINT(misc-no-recursion)
 }
 
 }  // namespace
+
+bool Projection::HasCseCandidates(std::span<const NamedExpression> expressions,
+                                  const Schema& schema) {
+  const CseCandidates candidates(expressions, schema);
+  return std::ranges::any_of(
+      candidates.counts, [](const auto& entry) { return entry.second >= 2; });
+}
 
 Projection::Program Projection::Compile(const Expression& expression,
                                         const Schema& schema, size_t output) {
@@ -272,11 +290,7 @@ Projection::Projection(std::vector<NamedExpression> expressions,
     }
     direct_columns_.push_back(static_cast<size_t>(slot));
   }
-  std::unordered_map<std::string, size_t> counts;
-  std::unordered_map<std::string, Expression> samples;
-  for (const NamedExpression& expression : expressions_) {
-    CountCseCandidates(expression.expression, input_schema_, &counts, &samples);
-  }
+  const auto [counts, samples] = CseCandidates(expressions_, input_schema_);
   std::vector<std::string> keys;
   keys.reserve(counts.size());
   for (const auto& [key, count] : counts) {
