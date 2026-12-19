@@ -1486,15 +1486,15 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
 
 }  // namespace
 
-Plan BindGroupedPlan(const SelectStatement& select, const Plan& core,
-                     TransactionContext& ctx,
-                     const PipelineContext::SubqueryExecuteFn& scope,
-                     const std::function<Expr(const Expr&)>& resolve_alias) {
+std::optional<HighProgram::Tail> BindGroupedTail(
+    const SelectStatement& select, const Plan& core, TransactionContext& ctx,
+    const PipelineContext::SubqueryExecuteFn& scope,
+    const std::function<Expr(const Expr&)>& resolve_alias) {
   const auto& schema = core->GetSchema();
   auto prep = TryPrepareGroupedPlan(select, schema, resolve_alias, nullptr,
                                     core, &ctx, &scope);
-  return prep ? BindHighTail(core, BindGroupedInstructions(&*prep, core))
-              : Plan{};
+  if (!prep) return std::nullopt;
+  return BindGroupedInstructions(&*prep, core);
 }
 
 HighBinder MakeGroupedBinder(HighBinder fallback) {

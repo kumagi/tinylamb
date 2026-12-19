@@ -379,6 +379,30 @@ TEST_F(SqlEngineCoverageTest, ExplainRejectsNonSelectStatements) {
 
 // ------------------------------------------------------------- plan cache ---
 
+TEST_F(SqlEngineCoverageTest, GroupedReplayRetainsNoPhysicalCore) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  const std::string sql = "SELECT b, SUM(a) FROM t GROUP BY b ORDER BY b";
+
+  const auto first = Rows(sql);
+  ASSERT_EQ(first.size(), 3U);
+  ASSERT_EQ(session.plans.size(), 1U);
+  const auto entry = session.plans.begin()->second;
+  EXPECT_EQ(entry->kind, CompiledPlan::Kind::kGroupedSelect);
+  EXPECT_FALSE(entry->plan);
+  ASSERT_TRUE(entry->program);
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const auto replays = PlanCacheStats().replays.load();
+
+  EXPECT_EQ(Rows(sql), first);
+  EXPECT_GT(PlanCacheStats().replays.load(), replays);
+  ASSERT_EQ(session.plans.size(), 1U);
+  EXPECT_EQ(session.plans.begin()->second, entry);
+}
+
 TEST_F(SqlEngineCoverageTest, RetainedSelectRebindsSlotsAndSnapshot) {
   ASSERT_SUCCESS(context_->PreCommit());
   *context_ = database_->BeginContext();

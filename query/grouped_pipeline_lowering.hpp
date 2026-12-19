@@ -28,7 +28,7 @@ TryLowerGroupedStatementToPipeline(
     PipelineContext::SubqueryExecuteFn subquery = {},
     std::optional<HighQuery>* prepared = nullptr);
 
-[[nodiscard]] Plan BindGroupedPlan(
+[[nodiscard]] std::optional<HighProgram::Tail> BindGroupedTail(
     const SelectStatement& select, const Plan& core, TransactionContext& ctx,
     const PipelineContext::SubqueryExecuteFn& scope,
     const std::function<Expression(const Expression&)>& resolve_alias);

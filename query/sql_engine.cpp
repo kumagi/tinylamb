@@ -33,6 +33,7 @@
 #include "common/platform/process.hpp"
 #include "common/platform/time_format.hpp"
 #include "common/set_operation.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
@@ -199,6 +200,25 @@ bool HasSetOps(const SelStmt& s) {
 bool HasOuterClauses(const SelStmt& s) {
   return s.Having() || s.Qualify() || s.HasDistinctOn() ||
          !s.WithQueries().empty() || HasSetOps(s);
+}
+bool IsImmutableReadExpr(const Expr& e) {
+  if (!e) {
+    return true;
+  }
+  const TypeTag t = e->Type();
+  if (t == TT::kAggregateExp) {
+    const auto& a = AsAgg(e);
+    const auto k = a.GetType();
+    if (a.HasWhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy() ||
+        (k != AT::kCount && k != AT::kSum && k != AT::kMin && k != AT::kMax &&
+         k != AT::kAvg)) {
+      return false;
+    }
+  } else if (t != TT::kColumnValue && t != TT::kConstantValue &&
+             t != TT::kBinaryExp && t != TT::kUnaryExp) {
+    return false;
+  }
+  return rg::all_of(ExpressionChildren(e), IsImmutableReadExpr);
 }
 bool IsStrictFlat(const SelStmt& s) {
   return !HasOuterClauses(s) && !s.AsStruct() && !s.WithTies() &&
@@ -3293,7 +3313,8 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
                    last_parse_failure_retryable_, last_statement_type_,
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
-  shared_grouping_cores_.clear();
+  // Sibling aggregates may share their physical input during planning only.
+  ScopeExit release_cores([this] { shared_grouping_cores_.clear(); });
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
   inner_prefix_pullups_ = 0;
@@ -5014,49 +5035,13 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
-  const bool can_thread_cache_core =
-      !shared_core && inherited_shared_ctes_.empty() &&
-      !core_fingerprint.empty() && database_ != nullptr &&
-      !rd::ContainsQuery(core.where_) && !HasSessionLocalDefinitions() &&
-      IsCatalogClean(ctx, *database_) &&
-      !AnyResolvedTableHasClusteredOrder(ctx);
-  string core_cache_key;
-  if (can_thread_cache_core) {
-    std::ostringstream ks;
-    ks << "grouped_core:" << (allow_snapshot_proof_scans_ ? '1' : '0') << '\n'
-       << core_fingerprint << "sel=";
-    for (const NamedExpr& item : core.select_) {
-      ks << item.name << ':'
-         << (item.expression ? item.expression->ToString() : "") << ';';
-    }
-    if (!core.order_expressions_.empty()) {
-      ks << "\nord=";
-      for (const Expr& oe : core.order_expressions_) {
-        ks << (oe ? oe->ToString() : "") << ';';
-      }
-    }
-    core_cache_key = ks.str();
-  }
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
-      Plan thread_cached_core;
-      if (can_thread_cache_core && !core_cache_key.empty()) {
-        if (CompiledPlanPtr hit = FindThreadCompiledPlan(
-                core_cache_key, database_, database_->SchemaEpoch());
-            hit != nullptr && hit->plan != nullptr &&
-            GroupingCoreCovers(hit->plan->GetSchema(), core.select_)) {
-          thread_cached_core = hit->plan;
-        }
-      }
       StatusOr<Plan> res =
-          shared_core
-              ? StatusOr<Plan>(shared_core)
-              : (thread_cached_core
-                     ? StatusOr<Plan>(thread_cached_core)
-                     : Optimizer::Optimize(core, ctx, core_opt_options));
-      if (!shared_core && !thread_cached_core &&
-          !core.order_expressions_.empty() &&
+          shared_core ? StatusOr<Plan>(shared_core)
+                      : Optimizer::Optimize(core, ctx, core_opt_options);
+      if (!shared_core && !core.order_expressions_.empty() &&
           (!res.HasValue() || PlanTreeHasSort(res.Value()))) {
         QueryData unordered_core = core;
         ClearOrder(unordered_core);
@@ -5072,19 +5057,6 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
             GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
           shared_grouping_cores_.push_back(SharedGroupingCore{
               .fingerprint = core_fingerprint, .plan = res.Value()});
-        }
-        if (can_thread_cache_core && !thread_cached_core &&
-            !core_cache_key.empty() && !res.Value()->ContainsParameterSlots() &&
-            !AnyResolvedTableHasClusteredOrder(ctx)) {
-          auto compiled = make_shared<CompiledPlan>();
-          compiled->kind = CompiledPlan::Kind::kSelect;
-          compiled->database = database_;
-          compiled->epoch = database_->SchemaEpoch();
-          compiled->opt_bits = CurrentPlanOptToggleBits();
-          compiled->plan = res.Value();
-          compiled->retained_tables = CollectMapValues(ctx.tables_);
-          compiled->retained_stats = CollectMapValues(ctx.stats_);
-          StoreThreadCompiledPlan(core_cache_key, std::move(compiled));
         }
       }
       cached_core_plan.emplace(std::move(res));
@@ -5222,7 +5194,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       return Status::kNotImplemented;
     }
     const Plan& core_plan = core_plan_or.Value();
-    auto group = BindGroupedPlan(select, core_plan, ctx, MakeSubqueryExecutor(),
+    auto group = BindGroupedTail(select, core_plan, ctx, MakeSubqueryExecutor(),
                                  substitute_aliases);
     if (!group) return Status::kNotImplemented;
     result_columns_ = infer_grouped_cols(core_plan->GetSchema());
@@ -5231,7 +5203,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     alias.source = make_shared<HighSource>();
     alias.schema = Schema("", result_columns_);
     result_column_types_ = SchemaColumnTypes(alias.schema);
-    *derived_plan_out = BindHighTail(std::move(group), {std::move(alias)});
+    group->push_back(std::move(alias));
+    *derived_plan_out = BindHighTail(core_plan, std::move(*group));
     return Executor{};
   }
   bool tried_grouped_pipeline = false;
@@ -5274,6 +5247,21 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           compiled->epoch = database_->SchemaEpoch();
           compiled->opt_bits = CurrentPlanOptToggleBits();
           compiled->parameters = plan_cache_parameters_;
+          // Literal-free statements do not necessarily have a SQL template.
+          // Audit every expression before allowing exact replay in this
+          // session.
+          const auto safe_item = [](const auto& item) {
+            return IsImmutableReadExpr(item.expression);
+          };
+          compiled->immutable_exact_read =
+              compiled->parameters.empty() && IsStrictFlat(select) &&
+              select.Sources().size() == 1 && !select.Sources()[0].query &&
+              !select.Sources()[0].sample && !select.Sources()[0].unnest &&
+              !select.Sources()[0].join_condition &&
+              IsImmutableReadExpr(select.WhereClause()) &&
+              rg::all_of(select.GroupBy(), IsImmutableReadExpr) &&
+              rg::all_of(select.SelectList(), safe_item) &&
+              rg::all_of(select.OrderBy(), safe_item);
           compiled->program =
               make_shared<const HighQuery>(std::move(*prepared_group));
           compiled->retained_tables = CollectMapValues(ctx.tables_);
@@ -9922,39 +9910,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     const auto bare_item = [&](const NamedExpr& i) {
       return bare_col(i.expression);
     };
-    const auto scalar_read_expr = [](auto&& self, const Expr& e) -> bool {
-      if (!e) {
-        return true;
-      }
-      const TypeTag t = e->Type();
-      if (t == TT::kAggregateExp) {
-        const auto& a = AsAgg(e);
-        const auto k = a.GetType();
-        if (a.HasWhereFilter() || a.NeedsGroupContext() ||
-            a.HasInnerGroupBy() ||
-            (k != AT::kCount && k != AT::kSum && k != AT::kMin &&
-             k != AT::kMax && k != AT::kAvg)) {
-          return false;
-        }
-      } else if (t != TT::kColumnValue && t != TT::kConstantValue &&
-                 t != TT::kBinaryExp && t != TT::kUnaryExp) {
-        return false;
-      }
-      return rg::all_of(ExpressionChildren(e),
-                        [&](const auto& c) { return self(self, c); });
-    };
     const bool is_bounded_read =
         sel.HasLimit() && !query.order_expressions_.empty() &&
         query.grouping_keys_.empty() &&
         rg::all_of(sel.SelectList(), bare_item) &&
         rg::all_of(query.order_expressions_, bare_col) &&
         rg::all_of(query.select_, bare_item);
-    const bool is_scalar_agg =
-        has_aggregate && compiled->parameters.empty() && !sel.HasLimit() &&
-        sel.Offset() == 0 && query.order_expressions_.empty() &&
-        rg::all_of(sel.SelectList(), [&](const auto& i) {
-          return scalar_read_expr(scalar_read_expr, i.expression);
-        });
+    const bool is_scalar_agg = has_aggregate && compiled->parameters.empty() &&
+                               !sel.HasLimit() && sel.Offset() == 0 &&
+                               query.order_expressions_.empty() &&
+                               rg::all_of(sel.SelectList(), [&](const auto& i) {
+                                 return IsImmutableReadExpr(i.expression);
+                               });
     if (plain_single_table_read && (is_bounded_read || is_scalar_agg)) {
       compiled->immutable_exact_read = true;
       StoreCompiledPlan(plan_cache_fingerprint_, compiled);
