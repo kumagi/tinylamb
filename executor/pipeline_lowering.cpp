@@ -1511,8 +1511,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     return code[ins.inputs[i].producer].schema;
   };
   if (kind == HighOp::kPublishedInput) {
-    if (!ins.published->published.load(std::memory_order_acquire))
-      return Err(SC::kInvalidArgument, "unpublished pipeline input");
+    if (ins.ResultType(1) != LambType::kReady)
+      return Err(SC::kInvalidArgument,
+                 "incompatible or unpublished pipeline input");
     return ReturnSource(out,
                         BuildState(graph,
                                    [state = ins.published, label = ins.label] {

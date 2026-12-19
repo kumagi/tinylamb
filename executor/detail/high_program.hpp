@@ -114,7 +114,7 @@ struct HighRepeat {
 // A producer defines one ordered result space. A relation is result zero,
 // followed by one state definition per distinct aggregate update. Multiple
 // finalizers can consume the same definition without sharing runtime state.
-enum class LambType : uint8_t { kRelation, kState, kSel, kVec };
+enum class LambType : uint8_t { kRelation, kState, kSel, kVec, kReady };
 // One input block, one ordered selection in that block's row domain.
 // This stage has no observable effects until its entire batch is committed.
 struct LambFilterStage {
@@ -312,6 +312,8 @@ class HighProgram {
     Expression final_filter{};
 
     [[nodiscard]] bool ContainsParameterSlots() const;
+    // A sealed relation is distinct from a mutable hash or aggregate state.
+    [[nodiscard]] bool HasReadyInput() const;
 
     [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
       if (stage) {
@@ -330,6 +332,8 @@ class HighProgram {
 
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
+      if (index == 1 && op == HighOp::kPublishedInput && HasReadyInput())
+        return LambType::kReady;
       if (op == HighOp::kMap && index <= columns.size()) {
         auto map = ProjectionStage();
         if (!map) return std::nullopt;

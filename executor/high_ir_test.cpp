@@ -391,6 +391,34 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
 
   EXPECT_FALSE(PipelineLowering::LowerToExecutor(plan, tx).HasValue());
   state->published.store(true);
+  const auto program = ImportHigh(plan);
+  ASSERT_SUCCESS(program.GetStatus());
+  const auto code = program.Instructions();
+  ASSERT_EQ(code.size(), 1U);
+  EXPECT_EQ(code[0].ResultType(1), LambType::kReady);
+  EXPECT_EQ(program.Cardinality(0).basis, LambCardinality::Basis::kExact);
+  EXPECT_EQ(program.Cardinality(0).rows, 1U);
+  HighProgram::Tail broken(code.begin(), code.end());
+  broken[0].input_rows = 0;
+  EXPECT_FALSE(VerifyLamb(broken, program.Output()).ok());
+  broken[0].input_rows = 1;
+  broken[0].schema = Schema("t", {Column("k", ValueType::kDouble)});
+  EXPECT_FALSE(VerifyLamb(broken, program.Output()).ok());
+
+  Column unsigned_key("k", ValueType::kInt64);
+  unsigned_key.SetUnsigned(true);
+  broken[0].schema = Schema("t", {unsigned_key});
+  EXPECT_FALSE(VerifyLamb(broken, program.Output()).ok());
+
+  auto empty = std::make_shared<OocSharedCteState>(state->schema);
+  empty->published.store(true, std::memory_order_release);
+  auto zero = code[0];
+  zero.published = empty;
+  zero.input_rows = 0;
+  const auto known_empty = ImportHigh(BindHighLeaf(std::move(zero)));
+  ASSERT_SUCCESS(known_empty.GetStatus());
+  EXPECT_TRUE(known_empty.Cardinality(0).KnownEmpty());
+
   ASSIGN_OR_ASSERT_FAIL(Executor, first,
                         PipelineLowering::LowerToExecutor(plan, tx));
   ASSIGN_OR_ASSERT_FAIL(Executor, second,

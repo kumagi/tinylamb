@@ -13,6 +13,7 @@
 #include "common/query_grant.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/binary_expression.hpp"
@@ -59,6 +60,12 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   if (op != BinaryOperation::kAdd && op != BinaryOperation::kMultiply)
     return {};
   return Item{output, *slot, op};
+}
+
+bool HighProgram::Node::HasReadyInput() const {
+  return op == HighOp::kPublishedInput && published &&
+         published->published.load(std::memory_order_acquire) &&
+         published->total_rows == input_rows && published->schema == schema;
 }
 
 bool HighProgram::Node::ContainsParameterSlots() const {
@@ -403,6 +410,7 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
 bool ValidOperands(const HighProgram::Node& n) {
   const auto arity = n.inputs.size();
   if (n.op != HighOp::kCommand && n.command) return false;
+  if (n.op != HighOp::kPublishedInput && n.published) return false;
   switch (n.op) {
     case HighOp::kCommand: {
       if (arity || !n.command || n.schema.ColumnCount()) return false;
@@ -440,7 +448,7 @@ bool ValidOperands(const HighProgram::Node& n) {
                return r.index != nullptr;
              });
     case HighOp::kPublishedInput:
-      return !arity && n.published;
+      return !arity && n.ResultType(1) == LambType::kReady;
     case HighOp::kValues:
       return !arity && n.rows;
     case HighOp::kInvalid:
@@ -1213,7 +1221,11 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       out.basis = Basis::kExact;
       out.rows = out.upper_bound = count;
     };
-    if (n.op == HighOp::kValues) {
+    if (n.op == HighOp::kPublishedInput) {
+      // The verifier has matched the immutable publication, including zero.
+      exact(n.input_rows);
+      out.access_rows = n.input_rows;
+    } else if (n.op == HighOp::kValues) {
       exact(n.rows->size());
       out.access_rows = n.rows->size();
     } else if (n.op == HighOp::kEmpty) {
@@ -1787,6 +1799,7 @@ std::string HighProgram::Explain() const {
     if (auto filter = n.FilterStage())
       out << " select_i64=%" << i << ".1 column=" << filter->column;
     if (n.stage) out << " domain=%" << n.stage->domain.producer;
+    if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
     if (n.command) {
       out << " " << StatementTypeName(n.command->opcode);
       if (n.command->mode == HighCommand::Mode::kReplay) out << " replay";
