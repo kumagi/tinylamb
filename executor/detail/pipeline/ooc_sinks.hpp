@@ -1974,8 +1974,12 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   OocLazyCrossJoinSource(OocLazyCrossJoinSource&&) = delete;
   OocLazyCrossJoinSource& operator=(OocLazyCrossJoinSource&&) = delete;
   Status Open(PipelineContext* ctx) override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override;
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override;
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return true;
   }
@@ -2009,6 +2013,21 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   bool right_opened_{false};
   bool right_stream_eof_{false};
   RightScanPhase right_phase_{RightScanPhase::kIdle};
+  struct ParallelRightWorker {
+    std::vector<std::shared_ptr<PipelineOperator>> ops;
+    DataChunk right_chunk;
+    DataChunk scratch;
+    std::vector<uint32_t> left_sel;
+    std::vector<uint32_t> right_sel;
+    bool eof{false};
+  };
+  bool parallel_serial_fallback_{false};
+  std::mutex parallel_fallback_mu_;
+  DataChunk parallel_left_chunk_;
+  std::optional<BytecodeProgram> parallel_residual_bc_;
+  std::vector<DataChunk> left_prefetch_;
+  size_t left_prefetch_idx_{0};
+  std::vector<std::unique_ptr<ParallelRightWorker>> parallel_workers_;
   DataChunk cur_right_chunk_;
   size_t cur_right_idx_{0};
   uint64_t cur_right_gidx_{0};

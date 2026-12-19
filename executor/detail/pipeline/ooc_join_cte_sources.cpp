@@ -2649,7 +2649,204 @@ Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
   cur_left_row_ = Row();
   cur_left_pos_ = RowPosition();
   right_phase_ = RightScanPhase::kIdle;
+  left_prefetch_.clear();
+  left_prefetch_idx_ = 0;
+  parallel_left_chunk_.Reset();
+  parallel_workers_.clear();
+  parallel_serial_fallback_ = false;
   return OpenStream(ctx, left_);
+}
+
+bool OocLazyCrossJoinSource::SupportsParallelPull() const noexcept {
+  if (cross_ctx_ == nullptr || cross_ctx_->kind != JoinKind::kInner ||
+      (cross_ctx_->residual != nullptr &&
+       (!BytecodeEnabled() ||
+        relational_detail::ContainsQuery(cross_ctx_->residual))) ||
+      AlwaysSpill() || left_.source == nullptr || right_.source == nullptr ||
+      !right_.source->SupportsParallelPull()) {
+    return false;
+  }
+  return std::ranges::all_of(right_.operators, [](const auto& op) {
+    return op != nullptr && op->IsParallelSafe();
+  });
+}
+
+Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
+                                            size_t worker_count) {
+  if (!SupportsParallelPull()) {
+    RETURN_IF_FAIL(Open(ctx));
+    parallel_serial_fallback_ = true;
+    return Status::kSuccess;
+  }
+  return RunExceptionSafe(
+      [&]() -> Status {
+        RETURN_IF_FAIL(Open(ctx));
+        constexpr size_t kMaxBroadcastLeftRows = 16;
+        size_t total_left_rows = 0;
+        bool left_done = false;
+        while (!left_done && total_left_rows <= kMaxBroadcastLeftRows) {
+          DataChunk chunk;
+          ASSIGN_OR_RETURN(
+              bool, got,
+              PullStreamChunk(ctx, left_.source.get(), left_.operators, &chunk,
+                              kDefaultVectorSize, &left_done));
+          if (!got || chunk.Empty()) {
+            break;
+          }
+          total_left_rows += chunk.Size();
+          left_prefetch_.push_back(std::move(chunk));
+        }
+        if (!left_done || total_left_rows > kMaxBroadcastLeftRows) {
+          // Left side is larger than broadcast threshold: fall back to serial
+          // lazy cross-join replaying the already-prefetched left chunks.
+          left_eof_ = left_done;
+          parallel_serial_fallback_ = true;
+          return Status::kSuccess;
+        }
+        parallel_left_chunk_.Reset();
+        parallel_residual_bc_.reset();
+        if (cross_ctx_->residual != nullptr) {
+          parallel_residual_bc_ = BytecodeCompiler::Compile(
+              cross_ctx_->residual, cross_ctx_->combined_schema);
+          if (!parallel_residual_bc_.has_value()) {
+            left_eof_ = left_done;
+            parallel_serial_fallback_ = true;
+            return Status::kSuccess;
+          }
+        }
+        if (total_left_rows > 0) {
+          DataChunk scratch;
+          for (DataChunk& dc : left_prefetch_) {
+            if (dc.HasSelection()) {
+              dc.MaterializeSelection(&scratch);
+            }
+            if (parallel_left_chunk_.Empty()) {
+              parallel_left_chunk_ = std::move(dc);
+            } else {
+              for (size_t r = 0; r < dc.Size(); ++r) {
+                parallel_left_chunk_.Append(dc.RowAt(r), dc.PositionAt(r));
+              }
+            }
+          }
+        }
+        left_prefetch_.clear();
+        left_prefetch_idx_ = 0;
+        if (parallel_left_chunk_.Empty()) {
+          return Status::kSuccess;
+        }
+        const size_t nworkers = std::max<size_t>(1, worker_count);
+        parallel_workers_.reserve(nworkers);
+        for (size_t w = 0; w < nworkers; ++w) {
+          parallel_workers_.push_back(std::make_unique<ParallelRightWorker>());
+        }
+        RETURN_IF_FAIL(right_.source->OpenParallel(ctx, nworkers));
+        for (const auto& op : right_.operators) {
+          bool opened_shared = false;
+          for (size_t w = 0; w < nworkers; ++w) {
+            if (auto cloned = op->CloneForWorker(); cloned != nullptr) {
+              std::shared_ptr<PipelineOperator> sc(std::move(cloned));
+              RETURN_IF_FAIL(sc->Open(ctx));
+              parallel_workers_[w]->ops.push_back(std::move(sc));
+            } else {
+              if (!opened_shared) {
+                RETURN_IF_FAIL(op->Open(ctx));
+                opened_shared = true;
+              }
+              parallel_workers_[w]->ops.push_back(op);
+            }
+          }
+        }
+        return Status::kSuccess;
+      },
+      "lazy cross join source open parallel failed unexpectedly");
+}
+
+StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
+                                                         size_t worker_id,
+                                                         DataChunk* out,
+                                                         size_t max_rows) {
+  if (parallel_serial_fallback_) {
+    std::scoped_lock lk(parallel_fallback_mu_);
+    return NextBatch(ctx, out, max_rows);
+  }
+  out->Reset(cross_ctx_->output_schema, max_rows);
+  if (max_rows == 0 || parallel_left_chunk_.Empty()) {
+    return false;
+  }
+  if (worker_id >= parallel_workers_.size()) {
+    return InvalidArg("lazy cross join worker_id out of range");
+  }
+  ParallelRightWorker& pw = *parallel_workers_[worker_id];
+  if (pw.eof) {
+    return false;
+  }
+  const size_t lcount = parallel_left_chunk_.Size();
+  const size_t right_cap = std::max<size_t>(
+      1, std::min<size_t>(kDefaultVectorSize, max_rows / lcount));
+  while (true) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    pw.right_chunk.Reset();
+    ASSIGN_OR_RETURN(
+        bool, got,
+        PullStreamChunk(ctx, right_.source.get(), pw.ops, &pw.right_chunk,
+                        right_cap, &pw.eof, worker_id));
+    if (!got || pw.right_chunk.Empty()) {
+      pw.eof = true;
+      return false;
+    }
+    if (pw.right_chunk.HasSelection()) {
+      pw.right_chunk.MaterializeSelection(&pw.scratch);
+    }
+    const size_t rcount = pw.right_chunk.Size();
+    const size_t total = lcount * rcount;
+    pw.left_sel.resize(total);
+    pw.right_sel.resize(total);
+    size_t pos = 0;
+    for (size_t li = 0; li < lcount; ++li) {
+      for (size_t ri = 0; ri < rcount; ++ri) {
+        pw.left_sel[pos] = static_cast<uint32_t>(li);
+        pw.right_sel[pos] = static_cast<uint32_t>(ri);
+        ++pos;
+      }
+    }
+    out->Reset(cross_ctx_->output_schema, total);
+    out->AppendJoinedGather(parallel_left_chunk_, pw.right_chunk,
+                            JoinMatches{pw.left_sel, pw.right_sel},
+                            /*position_from_left=*/true);
+    if (!parallel_residual_bc_.has_value()) {
+      return !out->Empty();
+    }
+    ASSIGN_OR_RETURN(ColumnVector, pred_col,
+                     parallel_residual_bc_->TryEvaluateBatch(*out));
+    const size_t n = out->Size();
+    pw.left_sel.clear();
+    if (pred_col.Type() == ValueType::kInt64 && !pred_col.IsHeterogeneous() &&
+        pred_col.IntegerData().size() == n) {
+      const int64_t* bits = pred_col.IntegerData().data();
+      const bool has_nulls = !pred_col.NullBitmap().empty();
+      for (size_t i = 0; i < n; ++i) {
+        if ((!has_nulls || !pred_col.IsNull(i)) && bits[i] != 0) {
+          pw.left_sel.push_back(static_cast<uint32_t>(i));
+        }
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        const Value v = pred_col.ValueAt(i);
+        if (!v.IsNull() && v.type == ValueType::kInt64 &&
+            v.value.int_value != 0) {
+          pw.left_sel.push_back(static_cast<uint32_t>(i));
+        }
+      }
+    }
+    if (pw.left_sel.empty()) {
+      out->Reset(cross_ctx_->output_schema, max_rows);
+      continue;
+    }
+    if (pw.left_sel.size() < n) {
+      out->SetSelection(pw.left_sel);
+    }
+    return true;
+  }
 }
 
 StatusOr<bool> OocLazyCrossJoinSource::PairPasses(const Row& left_row,
@@ -2664,12 +2861,24 @@ Status OocLazyCrossJoinSource::EnsureRightOpened(PipelineContext* ctx) {
 }
 
 Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
-  ASSIGN_OR_RETURN(bool, ok,
-                   EnsureChunkRow(ctx, left_.source.get(), left_.operators,
-                                  &in_left_chunk_, &in_left_idx_, &left_eof_));
-  if (!ok) {
-    has_cur_left_ = false;
-    return Status::kSuccess;
+  while (in_left_idx_ >= in_left_chunk_.Size() &&
+         left_prefetch_idx_ < left_prefetch_.size()) {
+    in_left_chunk_ = std::move(left_prefetch_[left_prefetch_idx_++]);
+    in_left_idx_ = 0;
+    if (left_prefetch_idx_ >= left_prefetch_.size()) {
+      left_prefetch_.clear();
+      left_prefetch_idx_ = 0;
+    }
+  }
+  if (in_left_idx_ >= in_left_chunk_.Size()) {
+    ASSIGN_OR_RETURN(
+        bool, ok,
+        EnsureChunkRow(ctx, left_.source.get(), left_.operators,
+                       &in_left_chunk_, &in_left_idx_, &left_eof_));
+    if (!ok) {
+      has_cur_left_ = false;
+      return Status::kSuccess;
+    }
   }
   cur_left_row_ = in_left_chunk_.RowAt(in_left_idx_);
   cur_left_pos_ = in_left_chunk_.PositionAt(in_left_idx_++);
