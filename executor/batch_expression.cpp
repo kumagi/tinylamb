@@ -1,0 +1,76 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "executor/batch_expression.hpp"
+
+namespace tinylamb {
+
+BatchExpression::BatchExpression(const Expression& expression,
+                                 const Schema& schema,
+                                 std::optional<size_t> output)
+    : predicate_(!output) {
+  if (!expression || !BytecodeEnabled()) return;
+  std::vector<int64_t> literals;
+  if (output) {
+    if (auto stage = LambProjectionStage::Match(*output, expression, schema,
+                                                &literals)) {
+      code_.emplace<LambProjectionStage::Bound>(
+          std::move(*stage), std::move(literals), std::nullopt);
+      return;
+    }
+  } else if (auto filter =
+                 LambFilterStage::Match(expression, schema, &literals)) {
+    code_.emplace<LambProjectionStage::Bound>(
+        *filter->predicate, std::move(literals), std::nullopt);
+    return;
+  }
+  using Context = BytecodeCompiler::Context;
+  if (auto bc = BytecodeCompiler::Compile(
+          expression, schema, predicate_ ? Context::kFilter : Context::kValue))
+    code_.emplace<BytecodeProgram>(std::move(*bc));
+}
+
+ValueType BatchExpression::ResultType() const {
+  if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
+    return stage->stage.program.code.back().type;
+  if (auto* bc = std::get_if<BytecodeProgram>(&code_)) return bc->ResultType();
+  return ValueType::kNull;
+}
+
+StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
+                                                 const Schema& schema,
+                                                 size_t threshold,
+                                                 size_t early_threshold,
+                                                 size_t& jit_batches) {
+  if (Empty()) return Status::kInvalidArgument;
+  auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
+  auto* bytecode = std::get_if<BytecodeProgram>(&code_);
+  rows_seen_ += input.Size();
+  if (!attempted_ &&
+      (rows_seen_ >= threshold ||
+       (rows_seen_ >= early_threshold && input.Size() >= kDefaultVectorSize))) {
+    attempted_ = true;
+    if (stage) {
+      stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
+    } else if (bytecode->ResultType() == ValueType::kInt64) {
+      branchless_ = JitBranchlessProgram::CompileForChunk(*bytecode, schema);
+    }
+  }
+  if (stage) {
+    bool attempted = false;
+    // Like bytecode, Projection binds by ordinal. AdoptColumns drops names
+    // when constructing the augmented CSE layout.
+    auto result = stage->Evaluate(input, schema, &attempted, predicate_);
+    if (attempted) ++jit_batches;
+    return result;
+  }
+  if (branchless_ &&
+      (predicate_ ? input.HasNamedLayout(schema) : input.HasLayout(schema))) {
+    ColumnVector output;
+    if (TryEvaluateChunkWithJit(*branchless_, input, &output)) {
+      ++jit_batches;
+      return output;
+    }
+  }
+  return bytecode->TryEvaluateBatch(input);
+}
+
+}  // namespace tinylamb

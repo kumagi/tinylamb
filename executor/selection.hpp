@@ -9,10 +9,9 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
-#include "executor/detail/high_program.hpp"
+#include "executor/batch_expression.hpp"
 #include "executor_base.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -72,10 +71,7 @@ class Selection : public ExecutorBase {
   Executor src_;
   DataChunk input_batch_;
   size_t skipped_batches_{0};
-  std::variant<std::monostate, LambProjectionStage::Bound, BytecodeProgram>
-      program_;
-  std::optional<JitBranchlessProgram> jit_branchless_;
-  bool jit_attempted_{false};
+  BatchExpression program_;
   enum class SimdFilterKind : uint8_t {
     kNone = 0,
     kInt64Const,
@@ -110,10 +106,7 @@ class Selection : public ExecutorBase {
   SelectionVector simd_selection_vector_;
   // Per-conjunct compiled programs used when the whole predicate fails to
   // compile, evaluating batch-wise before falling back to AST per row.
-  struct ConjunctPlan {
-    std::optional<BytecodeProgram> program;
-  };
-  std::vector<ConjunctPlan> conjunct_plans_;
+  std::vector<BatchExpression> conjunct_plans_;
   // Second scratch buffer for the tiered selection-vector filtering.
   std::vector<uint32_t> scratch_indices_;
 };

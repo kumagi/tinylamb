@@ -636,6 +636,7 @@ tinylamb_add_layer(tinylamb_executor
         ALIAS tinylamb::executor
         SOURCES
         executor/full_scan.cpp
+        executor/batch_expression.cpp
         executor/projection.cpp
         executor/detail/query_memory.cpp
         executor/detail/spill_file.cpp

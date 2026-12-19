@@ -108,6 +108,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       conjuncts_(SplitConjuncts(exp_)),
       schema_(std::move(schema)),
       src_(std::move(src)),
+      program_(exp_, schema_),
       jit_threshold_rows_(jit_threshold_rows),
       jit_early_promotion_rows_(JitEarlyPromotionRows()) {
   if (BytecodeEnabled() && jit_threshold_rows_ > 0 &&
@@ -174,18 +175,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       }
     }
   }
-  if (!BytecodeEnabled()) return;
-  std::vector<int64_t> literals;
-  if (auto stage = LambFilterStage::Match(exp_, schema_, &literals)) {
-    program_.emplace<LambProjectionStage::Bound>(
-        *stage->predicate, std::move(literals), std::nullopt);
-    return;
-  }
-  if (auto bytecode = BytecodeCompiler::Compile(
-          exp_, schema_, BytecodeCompiler::Context::kFilter)) {
-    program_.emplace<BytecodeProgram>(std::move(*bytecode));
-    return;
-  }
+  if (!BytecodeEnabled() || !program_.Empty()) return;
   // When the whole predicate cannot compile (a single IS NOT NULL / IN over
   // a function / LIKE conjunct is enough), compile the conjuncts that CAN be
   // lowered so NextBatch evaluates them batch-wise and pays the per-row AST
@@ -194,13 +184,8 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
     conjunct_plans_.reserve(conjuncts_.size());
     bool any_compiled = false;
     for (const Expression& conjunct : conjuncts_) {
-      ConjunctPlan plan;
-      if (conjunct) {
-        plan.program = BytecodeCompiler::Compile(
-            conjunct, schema_, BytecodeCompiler::Context::kFilter);
-        any_compiled |= plan.program.has_value();
-      }
-      conjunct_plans_.push_back(std::move(plan));
+      conjunct_plans_.emplace_back(conjunct, schema_);
+      any_compiled |= !conjunct_plans_.back().Empty();
     }
     if (!any_compiled) {
       conjunct_plans_.clear();
@@ -418,43 +403,20 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
       return;
     }
   }
-  auto* stage = std::get_if<LambProjectionStage::Bound>(&program_);
-  auto* bytecode = std::get_if<BytecodeProgram>(&program_);
-  if ((stage || bytecode) && !jit_attempted_ &&
-      (rows_seen_ >= jit_threshold_rows_ ||
-       (rows_seen_ >= jit_early_promotion_rows_ &&
-        input.Size() >= kDefaultVectorSize))) {
-    jit_attempted_ = true;
-    if (stage) {
-      // Bound::Evaluate requires one nullable boolean per logical input row.
-      stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
-    } else if (bytecode->ResultType() == ValueType::kInt64) {
-      jit_branchless_ =
-          JitBranchlessProgram::CompileForChunk(*bytecode, schema_);
-    }
-  }
-  if (stage) {
-    bool attempted = false;
-    auto batch = stage->Evaluate(input, schema_, &attempted);
+  auto evaluate = [&](BatchExpression& program) {
+    return program.Evaluate(input, schema_, jit_threshold_rows_,
+                            jit_early_promotion_rows_, jit_batches_);
+  };
+  if (!program_.Empty()) {
+    auto batch = evaluate(program_);
     if (batch.HasValue()) {
       predicates.emplace(batch.MoveValue());
-      if (attempted) ++jit_batches_;
     } else if (batch.GetStatus() == Status::kQueryCanceled) {
       FailWith(batch.GetStatus());
       return;
     }
-    // A later false conjunct can suppress an earlier arithmetic error.
-    // Replay failed batches with the same tolerant row evaluator as bytecode.
-  } else if (bytecode) {
-    ColumnVector output;
-    if (jit_branchless_ && input.HasNamedLayout(schema_) &&
-        TryEvaluateChunkWithJit(*jit_branchless_, input, &output)) {
-      predicates.emplace(std::move(output));
-      ++jit_batches_;
-    } else if (auto batch = bytecode->TryEvaluateBatch(input);
-               batch.HasValue()) {
-      predicates.emplace(batch.MoveValue());
-    }
+    // A false sibling can suppress an arithmetic error. Replay failed
+    // batches with the tolerant row evaluator.
   }
   auto eval_per_row = [&](const std::vector<Expression>& exprs,
                           bool filter_existing) {
@@ -513,14 +475,17 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
     per_row.reserve(conjunct_plans_.size());
     for (size_t c = 0; c < conjunct_plans_.size() && !selection_vector_.empty();
          ++c) {
-      const std::optional<BytecodeProgram>& program =
-          conjunct_plans_[c].program;
-      if (!program) {
+      auto& program = conjunct_plans_[c];
+      if (program.Empty()) {
         per_row.push_back(conjuncts_[c]);
         continue;
       }
-      StatusOr<ColumnVector> batch = program->TryEvaluateBatch(input);
+      auto batch = evaluate(program);
       if (!batch.HasValue()) {
+        if (batch.GetStatus() == Status::kQueryCanceled) {
+          FailWith(batch.GetStatus());
+          return;
+        }
         per_row.push_back(conjuncts_[c]);
         continue;
       }

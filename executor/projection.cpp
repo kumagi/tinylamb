@@ -217,57 +217,6 @@ bool Projection::HasCseCandidates(std::span<const NamedExpression> expressions,
       candidates.counts, [](const auto& entry) { return entry.second >= 2; });
 }
 
-Projection::Program Projection::Compile(const Expression& expression,
-                                        const Schema& schema, size_t output) {
-  Program program;
-  if (!BytecodeEnabled()) return program;
-  std::vector<int64_t> literals;
-  if (auto stage =
-          LambProjectionStage::Match(output, expression, schema, &literals)) {
-    program.code.emplace<LambProjectionStage::Bound>(LambProjectionStage::Bound{
-        std::move(*stage), std::move(literals), std::nullopt});
-  } else if (auto bytecode = BytecodeCompiler::Compile(expression, schema)) {
-    program.code.emplace<BytecodeProgram>(std::move(*bytecode));
-  }
-  return program;
-}
-
-StatusOr<ColumnVector> Projection::Evaluate(Program& program,
-                                            const DataChunk& input,
-                                            const Schema& schema) {
-  auto* stage = std::get_if<LambProjectionStage::Bound>(&program.code);
-  auto* bytecode = std::get_if<BytecodeProgram>(&program.code);
-  program.rows_seen += input.Size();
-  if (!program.attempted && (program.rows_seen >= jit_threshold_rows_ ||
-                             (program.rows_seen >= jit_early_promotion_rows_ &&
-                              input.Size() >= kDefaultVectorSize))) {
-    program.attempted = true;
-    if (stage) {
-      stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
-    } else if (bytecode->ResultType() == ValueType::kInt64) {
-      program.branchless =
-          JitBranchlessProgram::CompileForChunk(*bytecode, schema);
-    }
-  }
-  if (stage) {
-    bool attempted = false;
-    // Like bytecode, Projection binds by ordinal. AdoptColumns drops names
-    // when constructing the augmented CSE layout.
-    auto result =
-        stage->Evaluate(input, schema, &attempted, /*require_names=*/false);
-    if (attempted) ++jit_batches_;
-    return result;
-  }
-  if (program.branchless && input.HasLayout(schema)) {
-    ColumnVector output;
-    if (TryEvaluateChunkWithJit(*program.branchless, input, &output)) {
-      ++jit_batches_;
-      return output;
-    }
-  }
-  return bytecode->TryEvaluateBatch(input);
-}
-
 Projection::Projection(std::vector<NamedExpression> expressions,
                        Schema input_schema, Executor src,
                        size_t jit_threshold_rows)
@@ -311,18 +260,12 @@ Projection::Projection(std::vector<NamedExpression> expressions,
     do {
       slot = "$cse" + std::to_string(next_slot_id++);
     } while (input_schema_.Offset(ColumnName("", slot)) >= 0);
-    auto program =
-        Compile(samples.at(key), input_schema_, augmented_columns.size());
+    auto program = BatchExpression(samples.at(key), input_schema_,
+                                   augmented_columns.size());
     if (program.Empty()) continue;
     slots.emplace(key, slot);
     cse_use_counts_.push_back(counts.at(key));
-    const auto* bytecode = std::get_if<BytecodeProgram>(&program.code);
-    augmented_columns.emplace_back(
-        ColumnName("", slot),
-        bytecode ? bytecode->ResultType()
-                 : std::get<LambProjectionStage::Bound>(program.code)
-                       .stage.program.code.back()
-                       .type);
+    augmented_columns.emplace_back(ColumnName("", slot), program.ResultType());
     cse_programs_.push_back(std::move(program));
   }
   augmented_schema_ =
@@ -333,7 +276,7 @@ Projection::Projection(std::vector<NamedExpression> expressions,
     const Expression rewritten =
         RewriteCse(expression.expression, input_schema_, slots);
     programs_.push_back(
-        Compile(rewritten, augmented_schema_, programs_.size()));
+        BatchExpression(rewritten, augmented_schema_, programs_.size()));
   }
 }
 
@@ -376,7 +319,8 @@ size_t Projection::ProjectChunk(const DataChunk& input,
     std::vector<ColumnVector> cse_values;
     cse_values.reserve(cse_programs_.size());
     for (auto& program : cse_programs_) {
-      auto batch = Evaluate(program, input, input_schema_);
+      auto batch = program.Evaluate(input, input_schema_, jit_threshold_rows_,
+                                    jit_early_promotion_rows_, jit_batches_);
       if (!batch.HasValue()) {
         FailWith(batch.GetStatus());
         return 0;
@@ -411,7 +355,9 @@ size_t Projection::ProjectChunk(const DataChunk& input,
   for (size_t index = 0; index < programs_.size(); ++index) {
     auto& program = programs_[index];
     if (program.Empty()) continue;
-    auto batch = Evaluate(program, *expression_input, active_schema);
+    auto batch =
+        program.Evaluate(*expression_input, active_schema, jit_threshold_rows_,
+                         jit_early_promotion_rows_, jit_batches_);
     if (!batch.HasValue()) {
       FailWith(batch.GetStatus());
       return 0;

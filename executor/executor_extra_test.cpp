@@ -28,6 +28,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/batch_expression.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -159,6 +160,32 @@ TEST(SelectionExecutorTest, RuntimeColumnTypesControlPruning) {
   EXPECT_EQ(mixed.GetStatus(), Status::kSuccess);
   EXPECT_EQ(output.RowAt(0)[0], Value(100));
   EXPECT_EQ(output.RowAt(1)[0], Value(200.0));
+}
+
+TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  const auto expr =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0)));
+  DataChunk input(schema);
+  input.Append(Row({Value(1)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(-1)}));
+  BatchExpression filter(expr, schema), projection(expr, schema, 0);
+  size_t compiled = 0;
+
+  for (auto* binding : {&filter, &projection, &filter}) {
+    ASSERT_FALSE(binding->Empty());
+    EXPECT_EQ(binding->ResultType(), ValueType::kInt64);
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, values,
+                          binding->Evaluate(input, schema, 6, 6, compiled));
+
+    EXPECT_EQ(values.ValueAt(0), Value(1));
+    EXPECT_TRUE(values.IsNull(1));
+    EXPECT_EQ(values.ValueAt(2), Value(0));
+  }
+  EXPECT_EQ(compiled, JitInt64Kernels::Available() ? 1U : 0U);
 }
 
 TEST(SelectionExecutorTest, NumericStagePromotesAcrossSelectedBatches) {

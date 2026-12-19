@@ -6,10 +6,17 @@
 for scalar SQL expressions. Any fast path must produce the same `Value` results
 for the rows and types it claims to support.
 
-## Bytecode as the batch IR
+## Batch evaluation
 
-Vectorized executors (`Selection`, `Projection`) compile supported expression
-subtrees into a **`BytecodeProgram`** via `BytecodeCompiler`:
+`Selection` and `Projection` share [BatchExpression](../executor/batch_expression.hpp).
+Each output, hidden common expression and independently compiled conjunct
+owns one binding and counts rows offered to that binding for JIT promotion.
+Numeric expressions lower directly into LambIR SSA. Predicates retain
+named-layout checks for JIT. Projection can bind by ordinal when the
+augmented layout has lost its column names. Selection replays failed
+batches against the original conjuncts to preserve error suppression.
+
+For remaining supported expressions the binding uses `BytecodeCompiler`.
 
 1. `ExpressionRewriter` constant-folds where possible. Boolean absorption,
    factoring and distribution must preserve BOOL validation errors even

@@ -6,12 +6,10 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <variant>
 #include <vector>
 
-#include "executor/detail/high_program.hpp"
+#include "executor/batch_expression.hpp"
 #include "executor/executor_base.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
 #include "type/schema.hpp"
@@ -53,22 +51,8 @@ class Projection : public ExecutorBase {
   Executor src_;
   DataChunk input_batch_;
   DataChunk cse_input_batch_;
-  struct Program {
-    std::variant<std::monostate, LambProjectionStage::Bound, BytecodeProgram>
-        code;
-    std::optional<JitBranchlessProgram> branchless;
-    size_t rows_seen{0};
-    bool attempted{false};
-    [[nodiscard]] bool Empty() const {
-      return std::holds_alternative<std::monostate>(code);
-    }
-  };
-  static Program Compile(const Expression& expression, const Schema& schema,
-                         size_t output);
-  StatusOr<ColumnVector> Evaluate(Program& program, const DataChunk& input,
-                                  const Schema& schema);
-  std::vector<Program> cse_programs_;
-  std::vector<Program> programs_;
+  std::vector<BatchExpression> cse_programs_;
+  std::vector<BatchExpression> programs_;
   size_t jit_threshold_rows_;
   size_t jit_early_promotion_rows_;
   size_t jit_batches_{0};
