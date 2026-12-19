@@ -3946,7 +3946,7 @@ Status Database::ReconcileVersionMismatchedTlcsOnOpen() {
       }
       TransactionContext rebuild_ctx = BeginContext();
       Status rebuild_st =
-          CompactTableToTlcs(rebuild_ctx, cand.name, /*write_checkpoint=*/false,
+          CompactTableToTlcs(rebuild_ctx, cand.name, /*write_checkpoint=*/true,
                              /*refresh_statistics=*/false);
       if (rebuild_st == Status::kSuccess) {
         RETURN_IF_FAIL(rebuild_ctx.PreCommit());
@@ -4491,8 +4491,10 @@ bool Database::TryAutoCompactTable(TransactionContext& ctx,
       }
     }
   }
+  // Persist the newly installed columnar stubs and retired page IDs before
+  // any subsequent DML can reuse retired PIDs or log against stub layouts.
   const Status st = CompactTableToTlcs(
-      ctx, schema_name, /*write_checkpoint=*/false,
+      ctx, schema_name, /*write_checkpoint=*/true,
       /*refresh_statistics=*/false, /*non_blocking_quiescence=*/true);
   if (st == Status::kSuccess) {
     return true;

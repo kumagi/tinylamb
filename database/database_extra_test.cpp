@@ -3601,4 +3601,52 @@ TEST_F(DatabaseExtraTest, LpBoundNormsPersistAcrossCheckpointReopen) {
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
+TEST_F(DatabaseExtraTest, AutoCompactPersistsStubsAcrossSubsequentDmlAndCrash) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        db_->CreateTable(ctx, Schema("auto_tlcs_crash",
+                                     {Column("k", ValueType::kInt64),
+                                      Column("pad", ValueType::kVarChar)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "auto_tlcs_crash"));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(256, 'x'))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    EXPECT_TRUE(db_->AutoCompactTableForAnalyze(ro, "auto_tlcs_crash"));
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(w, "auto_tlcs_crash"));
+    for (int64_t i = 400; i < 405; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(std::string(256, 'y'))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  db_->EmulateCrash();
+  db_.reset();
+  db_ = Database::Create(prefix_).MoveValue();
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "auto_tlcs_crash"));
+  size_t count = 0;
+  for (Iterator it = tbl.BeginFullScan(ro.txn_); it.IsValid(); ++it) {
+    ++count;
+  }
+  EXPECT_EQ(count, 405U);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
 }  // namespace tinylamb
