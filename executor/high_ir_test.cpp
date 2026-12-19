@@ -1654,6 +1654,82 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   EXPECT_FALSE(HighProgram(std::move(code)).Valid());
 }
 
+TEST(HighProgramTest, HashProbeRequiresItsOwnPublishedBuild) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("hash_ready_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  Plan plan = std::make_shared<ProductPlan>(
+      Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
+      std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& join = high.Instructions().back();
+  const LambHashBuild binding{high.Output().producer};
+  EXPECT_EQ(join.ResultType(1), LambType::kState);
+  EXPECT_EQ(join.ResultType(2), LambType::kDone);
+  EXPECT_EQ(join.ResultType(3), LambType::kReady);
+  EXPECT_FALSE(join.ResultType(4));
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx, {}));
+  ASSERT_SUCCESS(graph.Verify());
+  ASSERT_EQ(graph.stages.size(), 2U);
+  auto& writer = graph.stages.front();
+  auto& reader = graph.stages.back();
+  auto sink = std::dynamic_pointer_cast<OocHashBuildSink>(writer.sink);
+  auto probe =
+      std::dynamic_pointer_cast<OocAdaptiveHashProbeSource>(reader.source);
+  ASSERT_TRUE(sink);
+  ASSERT_TRUE(probe);
+  ASSERT_EQ(sink->State(), probe->State());
+  ASSERT_EQ(writer.completion, binding.Done());
+  ASSERT_EQ(probe->RequiredReady(), binding.Ready());
+  PipelineContext ctx(&tx, QueryMemoryGrant{}, 1);
+  EXPECT_FALSE(sink->Publish(binding.Done()).ok());
+  EXPECT_FALSE(probe->Open(&ctx).ok());
+  EXPECT_FALSE(probe->OpenParallel(&ctx, 2).ok());
+  EXPECT_FALSE(probe->PrepareMultiplicity(&ctx).HasValue());
+  EXPECT_FALSE(sink->State()->published_ready);
+  writer.completion = binding.State();
+  EXPECT_FALSE(graph.Verify().ok());
+  writer.completion = binding.Done();
+  const auto dependency = reader.ready_after;
+  reader.ready_after = 0;
+  EXPECT_FALSE(graph.Verify().ok());
+  reader.ready_after = dependency;
+  ASSERT_SUCCESS(graph.Verify());
+
+  PipelineExecutor exec(&tx, std::move(graph));
+  DataChunk batch;
+  size_t rows = 0;
+  while (exec.NextBatch(&batch)) rows += batch.Size();
+  ASSERT_SUCCESS(exec.GetStatus());
+  EXPECT_EQ(rows, 4U);
+  EXPECT_EQ(sink->State()->published_ready, binding.Ready());
+  EXPECT_FALSE(sink->Publish(binding.Done()).ok());
+}
+
+TEST(HighProgramTest, HashFinalizationAloneCannotAuthorizeAProbe) {
+  const LambHashBuild a{3}, b{4};
+  auto state = std::make_shared<OocHashJoinContext>(OocHashJoinSpec{});
+  state->publication = OocHashJoinContext::Publication{a};
+  OocHashBuildSink writer(state);
+  OocAdaptiveHashProbeSource probe(state, nullptr, {}, "probe", b.Ready());
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+
+  state->finalized = true;
+  EXPECT_FALSE(writer.Publish(b.Done()).ok());
+  EXPECT_FALSE(state->published_ready);
+  ASSERT_SUCCESS(writer.Publish(a.Done()));
+  EXPECT_FALSE(probe.Open(&ctx).ok());
+  EXPECT_FALSE(probe.OpenParallel(&ctx, 2).ok());
+  DataChunk batch;
+  EXPECT_FALSE(probe.NextBatch(&ctx, &batch, 1).HasValue());
+  EXPECT_FALSE(probe.NextBatchParallel(&ctx, 0, &batch, 1).HasValue());
+  EXPECT_FALSE(state->probe_opened);
+}
+
 TEST(HighProgramTest, BlockingStagesRejectAnotherWritersCompletion) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("high_writers_" + RandomString()));

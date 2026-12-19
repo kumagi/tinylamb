@@ -13,5 +13,14 @@ struct LambValue {
   }
 };
 
+// Result zero is the relation produced by the probe. The three other
+// results refer to one build in the enclosing program, never a table address.
+struct LambHashBuild {
+  size_t producer;
+  [[nodiscard]] LambValue State() const { return {producer, 1}; }
+  [[nodiscard]] LambValue Done() const { return {producer, 2}; }
+  [[nodiscard]] LambValue Ready() const { return {producer, 3}; }
+};
+
 }  // namespace tinylamb
 #endif  // TINYLAMB_EXECUTOR_DETAIL_LAMB_VALUE_HPP

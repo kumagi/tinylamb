@@ -829,6 +829,15 @@ struct OocHashJoinContext {
   // displace the resident join itself.
   std::vector<uint32_t> match_counts;
   uint32_t root_fanout_bits{4};
+  // Immutable writer identity is copied into each new activation. The
+  // executor publishes the local table only after the worker barrier and
+  // successful Finalize. A later wave observes it through the scheduler join.
+  struct Publication {
+    LambHashBuild build;
+    size_t writer{};
+  };
+  std::optional<Publication> publication{};
+  std::optional<LambValue> published_ready{};
   bool finalized{false};
   bool spilled{false};
   bool hybrid_p0_resident{false};
@@ -919,6 +928,10 @@ class OocHashBuildSink final : public PipelineSink {
   OocHashBuildSink(OocHashBuildSink&&) = delete;
   OocHashBuildSink& operator=(OocHashBuildSink&&) = delete;
   ~OocHashBuildSink() override;
+  [[nodiscard]] const OocHashJoinContext* State() const {
+    return join_ctx_.get();
+  }
+  Status Publish(LambValue done);
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return join_ctx_ != nullptr && (!join_ctx_->semi_intake_completed ||
                                     join_ctx_->semi_probe_domain != nullptr);
@@ -1135,7 +1148,17 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<PipelineSource> probe_source,
       std::vector<std::shared_ptr<PipelineOperator>> probe_ops,
-      std::string label = "HashJoin");
+      std::string label = "HashJoin",
+      std::optional<LambValue> required_ready = {});
+  [[nodiscard]] const OocHashJoinContext* State() const {
+    return join_ctx_.get();
+  }
+  [[nodiscard]] std::optional<LambValue> RequiredReady() const {
+    return required_ready_;
+  }
+  [[nodiscard]] const PipelineSource* ProbeInput() const {
+    return probe_source_.get();
+  }
   OocAdaptiveHashProbeSource(const OocAdaptiveHashProbeSource&) = delete;
   OocAdaptiveHashProbeSource& operator=(const OocAdaptiveHashProbeSource&) =
       delete;
@@ -1205,7 +1228,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
                                              GraceWork& work,
                                              PendingJoinPair pair);
   void CleanupGracePairs(GraceWork& work) noexcept;
+  bool Published() const noexcept;
   std::shared_ptr<OocHashJoinContext> join_ctx_;
+  std::optional<LambValue> required_ready_;
   std::shared_ptr<PipelineSource> probe_source_;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
   std::string label_;

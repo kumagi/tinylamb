@@ -654,6 +654,7 @@ shared_ptr<OocHashJoinContext> MakeHashState(PipelineGraph* graph,
       state->TryBindTupleResidual(state->spec.residual_predicate,
                                   state->spec.residual_schema);
     }
+    state->publication = join->publication;
     state->semi_probe_rescan = join->semi_probe_rescan;
     return state;
   });
@@ -669,6 +670,10 @@ void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
   auto sink = MakeState<OocHashBuildSink>(graph, join_ctx, label);
   const size_t sid =
       PushStage(graph, "", std::move(src), std::move(ops), std::move(sink));
+  if (join_ctx->publication) {
+    join_ctx->publication->writer = sid;
+    graph->stages[sid].completion = join_ctx->publication->build.Done();
+  }
   if (is_leaf_scan && join_ctx->semi_probe_domain == nullptr) {
     graph->stages[sid].ready_after = 0;
   }
@@ -2053,9 +2058,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
     };
     const auto& prod = ins.join;
-    if (ins.inputs.size() == 2 && !prod->lookup.has_value() &&
-        ins.join_kind != JK::kSingle && ins.join_kind != JK::kMark &&
-        !ins.inputs[0].keys.empty()) {
+    if (ins.HasHashBuild()) {
       OocHashJoinSpec spec =
           BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
                                 ins.inputs[0].keys, ins.inputs[1].keys);
@@ -2081,6 +2084,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       LoweredStream build_stream;
       RETURN_IF_FAIL(lower_side(build_left, &build_stream, spec));
       auto join_ctx = MakeHashState(graph, std::move(spec));
+      const LambHashBuild build{id};
+      join_ctx->publication = OocHashJoinContext::Publication{build};
       join_ctx->build_source_weak = build_stream.source;
       join_ctx->SetBuildOpsExplain(build_stream.operators);
       const size_t build_stage = graph->stages.size();
@@ -2162,7 +2167,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
               graph, std::move(join_ctx),
               pass_probe ? std::move(probe_stream.source) : nullptr,
               pass_probe ? std::move(probe_stream.operators) : OpVec{},
-              "HashJoin"),
+              "HashJoin", build.Ready()),
           output_schema);
       if (filter_after_probe) {
         out->operators.push_back(

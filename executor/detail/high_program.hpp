@@ -313,6 +313,7 @@ class HighProgram {
     [[nodiscard]] bool ContainsParameterSlots() const;
     // A sealed relation is distinct from a mutable hash or aggregate state.
     [[nodiscard]] bool HasReadyInput() const;
+    [[nodiscard]] bool HasHashBuild() const;
 
     [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
       if (stage) {
@@ -331,6 +332,7 @@ class HighProgram {
 
     // One completion covers all updates, including a key-only reduction.
     [[nodiscard]] std::optional<size_t> CompletionIndex() const {
+      if (HasHashBuild()) return LambHashBuild{0}.Done().result;
       if (op == HighOp::kReduce && bindings)
         return bindings->updates.size() + 1;
       if (op == HighOp::kOrder || op == HighOp::kTopN ||
@@ -346,6 +348,8 @@ class HighProgram {
 
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
+      if (index == LambHashBuild{0}.Ready().result && HasHashBuild())
+        return LambType::kReady;
       if (index == 1 && op == HighOp::kPublishedInput && HasReadyInput())
         return LambType::kReady;
       if (op == HighOp::kMap && index <= columns.size()) {

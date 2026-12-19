@@ -3227,7 +3227,17 @@ OocHashBuildSink::~OocHashBuildSink() {
   consumer_guard_.reset();
 }
 
+Status OocHashBuildSink::Publish(LambValue done) {
+  if (!join_ctx_ || !join_ctx_->publication || !join_ctx_->finalized ||
+      join_ctx_->published_ready ||
+      join_ctx_->publication->build.Done() != done)
+    return Status::kInvalidArgument;
+  join_ctx_->published_ready = join_ctx_->publication->build.Ready();
+  return Status::kSuccess;
+}
+
 Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
+  if (join_ctx_ && join_ctx_->published_ready) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
   InitJoinStore(ctx, jc, consumer_guard_);
   partition_.PublishResident();
@@ -5404,8 +5414,10 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
 OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
     std::shared_ptr<OocHashJoinContext> join_ctx,
     std::shared_ptr<PipelineSource> probe_source,
-    std::vector<std::shared_ptr<PipelineOperator>> probe_ops, std::string label)
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops, std::string label,
+    std::optional<LambValue> required_ready)
     : join_ctx_(std::move(join_ctx)),
+      required_ready_(required_ready),
       probe_source_(std::move(probe_source)),
       probe_ops_(std::move(probe_ops)),
       label_(std::move(label)) {}
@@ -5753,7 +5765,16 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
+bool OocAdaptiveHashProbeSource::Published() const noexcept {
+  if (!join_ctx_) return false;
+  if (!join_ctx_->publication) return !required_ready_;
+  return required_ready_ && join_ctx_->finalized &&
+         *required_ready_ == join_ctx_->publication->build.Ready() &&
+         join_ctx_->published_ready == required_ready_;
+}
+
 Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
+  if (!Published()) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
   if (jc.spilled && ctx == nullptr) {
     return StatusError(Sc::kInvalidArgument, kErrNoCtx);
@@ -5810,7 +5831,7 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
 }
 
 bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
-  if (!join_ctx_ || !join_ctx_->finalized) return false;
+  if (!Published() || !join_ctx_->finalized) return false;
   if (join_ctx_->spilled) {
     // Hybrid partition zero retains a single producer until probe EOF.
     return join_ctx_->build_buckets.size() > 1 &&
@@ -5968,6 +5989,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::FinishOutput(StatusOr<bool> result,
 // Keep the links intact for ordered readers, residuals and spill fallback.
 StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
     PipelineContext* ctx) {
+  if (!Published()) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
   if (jc.spilled || !jc.BuildRowCount() ||
       (jc.key_mode != KeyMode::kInt64 && !jc.tuple_index_ready))
@@ -6026,6 +6048,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
 StatusOr<bool> OocAdaptiveHashProbeSource::PullBatch(
     PipelineContext* ctx, std::optional<size_t> worker, DataChunk* out,
     size_t limit, PipelineWeights* weights) {
+  if (!Published()) return Status::kInvalidArgument;
   auto result = worker ? ReadBatchParallel(ctx, *worker, out, limit, weights)
                        : ReadBatch(ctx, out, limit, weights);
   return FinishOutput(std::move(result), out);

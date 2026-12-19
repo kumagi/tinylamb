@@ -15,6 +15,7 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -1523,7 +1524,12 @@ struct StageFrame {
   StatusOr<bool> Publish() {
     if (phase != Phase::kFinalized) return Status::kInvalidArgument;
     if (stage->output_binding)
-      RETURN_IF_FAIL(stage->output_binding->Bind(std::move(output), done));
+      return stage->output_binding->Bind(std::move(output), done);
+    if (done) {
+      auto* build = dynamic_cast<OocHashBuildSink*>(stage->sink.get());
+      if (!build) return Status::kInvalidArgument;
+      return build->Publish(*done);
+    }
     return true;
   }
   template <auto Method>
@@ -1658,9 +1664,38 @@ Status PipelineGraph::Verify() const {
     };
     if (st.ready_after && *st.ready_after > i)
       return invalid("reader precedes publication");
-    if (st.completion &&
-        (!st.sink || !st.output_binding || !st.completion->result))
+    const auto* hash = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
+    if (hash && hash->State() && hash->State()->publication) {
+      const auto& publication = *hash->State()->publication;
+      if (st.output_binding || publication.writer != i ||
+          st.completion != publication.build.Done())
+        return invalid("hash completion belongs to a different writer");
+    } else if (st.completion &&
+               (!st.sink || !st.output_binding || !st.completion->result)) {
       return invalid("completion without a writer");
+    }
+    // A chain of probes can be embedded in a single consuming stage.
+    const PipelineSource* input = st.source.get();
+    while (auto* probe =
+               dynamic_cast<const OocAdaptiveHashProbeSource*>(input)) {
+      auto* state = probe->State();
+      if (!state) return invalid("missing hash state");
+      if (state->publication) {
+        const auto& pub = *state->publication;
+        if (pub.writer >= i ||
+            (st.ready_after && *st.ready_after <= pub.writer) ||
+            probe->RequiredReady() != pub.build.Ready())
+          return invalid(
+              "probe precedes hash publication or reads a different result");
+        auto* writer = dynamic_cast<const OocHashBuildSink*>(
+            stages[pub.writer].sink.get());
+        if (!writer || writer->State() != state)
+          return invalid("probe and writer do not share the same hash state");
+      } else if (probe->RequiredReady()) {
+        return invalid("missing hash publication");
+      }
+      input = probe->ProbeInput();
+    }
     if (st.output_binding) {
       if (st.output_binding->RequiredCompletion() != st.completion)
         return invalid("mismatched completion before publication");

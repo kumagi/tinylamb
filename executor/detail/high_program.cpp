@@ -81,6 +81,12 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   return Item{output, *slot, Form::kMultiplyAdd};
 }
 
+bool HighProgram::Node::HasHashBuild() const {
+  return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
+         join_kind != JoinKind::kSingle && join_kind != JoinKind::kMark &&
+         !inputs[0].keys.empty();
+}
+
 bool HighProgram::Node::HasReadyInput() const {
   return op == HighOp::kPublishedInput && published &&
          published->published.load(std::memory_order_acquire) &&
@@ -1861,6 +1867,11 @@ std::string HighProgram::Explain() const {
       }
       for (const auto& t : n.transitions)
         out << " state=%" << t.state.producer << "." << t.state.result;
+    }
+    if (n.HasHashBuild()) {
+      const LambHashBuild build{i};
+      out << " state=%" << i << "." << build.State().result << " ready=%" << i
+          << "." << build.Ready().result;
     }
     if (auto done = n.Completion(i))
       out << " done=%" << done->producer << "." << done->result;
