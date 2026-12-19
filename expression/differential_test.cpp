@@ -17,6 +17,7 @@
 // x {non-NULL, left NULL, right NULL, both NULL} plus exception cells
 // (division by zero, INT64_MIN/-1, int64 overflow, type mismatch).
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -1014,6 +1015,99 @@ TEST(DifferentialTest, Evaluate_DateFunctions_MatchesAcrossPaths) {
   EXPECT_EQ(thrown.kind, Attempt::Kind::kThrow);
   EXPECT_NE(thrown.note.find("EXTRACT"), std::string::npos);
   tally.Summarize("date-functions");
+}
+
+TEST(DifferentialTest, UnaryStagesMatchAstValuesNullsAndErrors) {
+  using enum LambScalar::Kind;
+  using U = UnaryOperation;
+  using ValueType::kInt64, ValueType::kDouble;
+  const std::vector<Value> integers{
+      Value(kInt64Min), Value(-1),        Value(0), Value(1),
+      Value(2),         Value(kInt64Max), Value()};
+  const std::vector<Value> doubles{
+      Value(-0.0),
+      Value(0.0),
+      Value(2.75),
+      Value(-std::numeric_limits<double>::infinity()),
+      Value(std::numeric_limits<double>::quiet_NaN()),
+      Value()};
+
+  for (const auto type : {kInt64, kDouble}) {
+    const Schema schema("t", {Column("x", type)});
+    for (const auto op :
+         {U::kMinus, U::kBitwiseNot, U::kIsNull, U::kIsNotNull, U::kNot,
+          U::kIsTrue, U::kIsNotTrue, U::kIsFalse, U::kIsNotFalse}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(static_cast<int>(op));
+      const auto result = op == U::kMinus ? type : kInt64;
+      const LambScalar stage{
+          {{kInput, 0, 0, {}, type}, {kUnary, 0, 0, {}, result, op}}};
+      if (type == kDouble && op != U::kMinus && op != U::kIsNull &&
+          op != U::kIsNotNull) {
+        EXPECT_FALSE(stage.Valid());
+        EXPECT_FALSE(JitInt64Kernels::CompileStage(stage));
+        continue;
+      }
+      ASSERT_TRUE(stage.Valid());
+      const bool predicate = op != U::kMinus && op != U::kBitwiseNot;
+      ASSERT_EQ(stage.IsPredicate(), predicate);
+      const auto expr = UnaryExpressionExp(ColumnValueExp("x"), op);
+      auto project = JitInt64Kernels::CompileStage(stage);
+      auto select = JitInt64Kernels::CompileSelection(stage);
+      ASSERT_EQ(project.has_value(), JitInt64Kernels::Available());
+      ASSERT_EQ(select.has_value(), predicate && JitInt64Kernels::Available());
+      if (!project) continue;
+      for (const Value& sample : type == kDouble ? doubles : integers) {
+        SCOPED_TRACE(DescribeValue(sample));
+        const auto ast = expr->TryEvaluate(Row({sample}), schema);
+        // NULL deliberately hides an invalid BOOL and an overflowing negation.
+        const uint64_t missing = sample.IsNull();
+        const int64_t integer =
+            !missing && type == kInt64 ? sample.value.int_value : kInt64Min;
+        const double real =
+            !missing && type == kDouble ? sample.value.double_value : 0.;
+        const LambScalar::Input input{
+            type == kInt64 ? static_cast<const void*>(&integer) : &real,
+            &missing};
+        int64_t bits = 0;
+        uint8_t null = 2;
+        uint32_t logical = UINT32_MAX;
+
+        const auto count =
+            project->RunStage(&input, nullptr, nullptr, 1, &bits, &null);
+
+        if (!ast.HasValue()) {
+          EXPECT_EQ(count, UINT64_MAX);
+          if (select) {
+            EXPECT_EQ(
+                select->RunSelection(&input, nullptr, nullptr, 1, &logical),
+                UINT64_MAX);
+          }
+          continue;
+        }
+        ASSERT_EQ(count, 1U);
+        const auto& expected = ast.Value();
+        EXPECT_EQ(null, expected.IsNull());
+        if (!expected.IsNull()) {
+          ASSERT_EQ(expected.type, result);
+          if (result == kDouble) {
+            EXPECT_EQ(bits,
+                      std::bit_cast<int64_t>(expected.value.double_value));
+          } else {
+            EXPECT_EQ(bits, expected.value.int_value);
+          }
+        }
+        if (select) {
+          const auto kept =
+              select->RunSelection(&input, nullptr, nullptr, 1, &logical);
+          EXPECT_EQ(kept, !expected.IsNull() && expected.Truthy());
+          if (kept == 1) {
+            EXPECT_EQ(logical, 0U);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(DifferentialTest,

@@ -28,6 +28,7 @@
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
+#include "expression/unary_expression.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
 static bool StageNumber(ValueType type) {
@@ -37,11 +38,10 @@ static bool StageNumber(ValueType type) {
 std::optional<LambFilterStage> LambFilterStage::Match(
     const Expression& predicate, const Schema& input,
     std::vector<int64_t>* literals) {
-  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) return {};
-  const auto op = predicate->AsBinaryExpression().Op();
-  if (!IsComparison(op) && !LambScalar::IsLogical(op)) return {};
-  auto item = LambProjectionStage::Match(0, predicate, input, literals);
-  if (!item) return {};
+  std::vector<int64_t> bound;
+  auto item = LambProjectionStage::Match(0, predicate, input, &bound);
+  if (!item || !item->program.IsPredicate()) return {};
+  if (literals) *literals = std::move(bound);
   return LambFilterStage{
       std::make_shared<const LambProjectionStage::Item>(std::move(*item))};
 }
@@ -49,7 +49,8 @@ std::optional<LambFilterStage> LambFilterStage::Match(
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     size_t output, const Expression& expression, const Schema& schema,
     std::vector<int64_t>* bound) {
-  if (!expression || (expression->Type() != TypeTag::kBinaryExp &&
+  if (!expression || (expression->Type() != TypeTag::kUnaryExp &&
+                      expression->Type() != TypeTag::kBinaryExp &&
                       expression->Type() != TypeTag::kCaseExp &&
                       expression->Type() != TypeTag::kFunctionCallExp))
     return {};
@@ -86,6 +87,17 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
+    } else if (expr->Type() == TypeTag::kUnaryExp) {
+      const auto& unary = expr->AsUnaryExpression();
+      if (!self(self, unary.Child())) return false;
+      const auto type = LambScalar::UnaryResult(unary.Op(), code.back().type);
+      if (!type) return false;
+      code.push_back({LambScalar::Kind::kUnary,
+                      static_cast<uint32_t>(code.size() - 1),
+                      0,
+                      {},
+                      *type,
+                      unary.Op()});
     } else if (expr->Type() == TypeTag::kCaseExp ||
                expr->Type() == TypeTag::kFunctionCallExp) {
       using enum LambScalar::Kind;

@@ -55,6 +55,94 @@ static LambScalar PredicateStage(BinaryOperation op) {
   using enum LambScalar::Kind;
   return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
 }
+
+TEST(JitTest, UnaryStageRejectsMalformedInstructions) {
+  using enum LambScalar::Kind;
+  using U = UnaryOperation;
+  using ValueType::kInt64;
+  const LambScalar stage{{{kInput, 0}, {kUnary, 0, 0, {}, kInt64, U::kMinus}}};
+  ASSERT_TRUE(stage.Valid());
+  for (const auto& inst : std::array<LambScalar::Inst, 5>{
+           {{kUnary, 1, 0, {}, kInt64, U::kMinus},
+            {kUnary, 0, 1, {}, kInt64, U::kMinus},
+            {kUnary, 0, 0, BinaryOperation::kMultiply, kInt64, U::kMinus},
+            {kUnary, 0, 0, {}, ValueType::kDouble, U::kMinus},
+            {kUnary, 0, 0, {}, kInt64, static_cast<U>(255)}}}) {
+    auto invalid = stage;
+    invalid.code.back() = inst;
+
+    EXPECT_FALSE(invalid.Valid());
+    EXPECT_FALSE(JitInt64Kernels::CompileStage(invalid));
+  }
+}
+
+TEST(JitTest, UnaryStageCacheDistinguishesOperationsWithSameShape) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using U = UnaryOperation;
+  using ValueType::kInt64;
+  LambScalar stage{{{kInput, 0}, {kUnary, 0, 0, {}, kInt64, U::kMinus}}};
+  auto minus = JitInt64Kernels::CompileStage(stage);
+  stage.code.back().unary = U::kBitwiseNot;
+  auto invert = JitInt64Kernels::CompileStage(stage);
+  ASSERT_TRUE(minus && invert);
+  const int64_t x = 7;
+  const LambScalar::Input column{&x, nullptr};
+  int64_t out{};
+  uint8_t missing{};
+
+  ASSERT_EQ(invert->RunStage(&column, nullptr, nullptr, 1, &out, &missing), 1U);
+  EXPECT_EQ(out, -8);
+  ASSERT_EQ(minus->RunStage(&column, nullptr, nullptr, 1, &out, &missing), 1U);
+  EXPECT_EQ(out, -7);
+}
+
+TEST(JitTest, UnaryStageMasksOnlySkippedCaseAndBooleanBranches) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using U = UnaryOperation;
+  using ValueType::kInt64;
+  const LambScalar branch{{{kInput, 0},
+                           {kUnary, 0, 0, {}, kInt64, U::kIsTrue},
+                           {kInput, 1},
+                           {kUnary, 2, 0, {}, kInt64, U::kMinus},
+                           {kLiteral, 0},
+                           {kSelect, 1, 3}}};
+  const LambScalar conjunction{{{kInput, 0},
+                                {kUnary, 0, 0, {}, kInt64, U::kNot},
+                                {kInput, 1},
+                                {kUnary, 2, 0, {}, kInt64, U::kNot},
+                                {kBinary, 1, 3, BinaryOperation::kAnd}}};
+  auto project = JitInt64Kernels::CompileStage(branch);
+  auto select = JitInt64Kernels::CompileSelection(conjunction);
+  ASSERT_TRUE(project && select);
+  const int64_t guard[] = {0, 1, 1, 0}, x[] = {INT64_MIN, 2, INT64_MIN, 0};
+  const int64_t fallback = 42;
+  uint64_t nulls = 0;
+  const LambScalar::Input inputs[] = {{guard, &nulls}, {x, nullptr}};
+  int64_t out[3]{};
+  uint8_t missing[3]{};
+  const uint32_t order[] = {1, 3, 0};
+  uint32_t logical[3]{};
+
+  ASSERT_EQ(project->RunStage(inputs, &fallback, nullptr, 2, out, missing), 2U);
+  EXPECT_EQ(out[0], 42);
+  EXPECT_EQ(out[1], -2);
+  EXPECT_EQ(project->RunStage(inputs, &fallback, nullptr, 3, out, missing),
+            UINT64_MAX);
+  ASSERT_EQ(select->RunSelection(inputs, nullptr, order, 2, logical), 1U);
+  EXPECT_EQ(logical[0], 1U);
+  EXPECT_EQ(select->RunSelection(inputs, nullptr, order, 3, logical),
+            UINT64_MAX);
+
+  // NULL takes ELSE but cannot skip the right operand of AND.
+  nulls = (1U << 1) | (1U << 2);
+  ASSERT_EQ(project->RunStage(inputs, &fallback, nullptr, 3, out, missing), 3U);
+  EXPECT_EQ(out[2], 42);
+  EXPECT_EQ(select->RunSelection(inputs, nullptr, order, 1, logical),
+            UINT64_MAX);
+}
+
 TEST(JitTest, MultiOutputStageCompactsMixedTypesAndRejectsPartialResults) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

@@ -8,6 +8,7 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
+#include "type/value.hpp"
 
 namespace tinylamb {
 
@@ -32,7 +33,8 @@ struct LambScalar {
     kBinary,
     kNull,
     kSelect,
-    kCoalesce
+    kCoalesce,
+    kUnary
   };
   struct Inst {
     Kind kind;
@@ -40,12 +42,16 @@ struct LambScalar {
     uint32_t rhs{};
     BinaryOperation op{};
     ValueType type{ValueType::kInt64};
+    UnaryOperation unary{};
     bool operator==(const Inst&) const = default;
   };
   [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
     return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
+    if (inst.kind == Kind::kUnary)
+      return inst.unary != UnaryOperation::kMinus &&
+             inst.unary != UnaryOperation::kBitwiseNot;
     return inst.kind == Kind::kBinary &&
            (IsComparison(inst.op) || IsLogical(inst.op));
   }
@@ -58,6 +64,27 @@ struct LambScalar {
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  [[nodiscard]] static std::optional<ValueType> UnaryResult(
+      UnaryOperation op, ValueType type) noexcept {
+    using enum UnaryOperation;
+    if (type != ValueType::kInt64 && type != ValueType::kDouble) return {};
+    switch (op) {
+      case kMinus:
+        return type;
+      case kIsNull:
+      case kIsNotNull:
+        return ValueType::kInt64;
+      case kIsTrue:
+      case kIsNotTrue:
+      case kIsFalse:
+      case kIsNotFalse:
+      case kNot:
+      case kBitwiseNot:
+        if (type == ValueType::kInt64) return type;
+        return {};
+    }
+    return {};
+  }
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
@@ -84,14 +111,29 @@ struct LambScalar {
     // postorder for these trees only. Numeric DAGs may still share operands.
     const bool tree = HasShortCircuit();
     auto first = [&](uint32_t node) {
-      while (code[node].kind == Kind::kBinary ||
+      while (code[node].kind == Kind::kUnary ||
+             code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
              code[node].kind == Kind::kCoalesce)
         node = code[node].lhs;
       return node;
     };
     for (const auto& inst : code) {
+      if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
+        return false;
+      // Outside a control-flow tree a boolean can only feed another
+      // boolean operation or a null test, never an arithmetic operand.
+      if (!tree && id + 1 != code.size() && Predicate(inst) &&
+          (code[id + 1].kind != Kind::kUnary || code[id + 1].lhs != id))
+        return false;
       switch (inst.kind) {
+        case Kind::kUnary:
+          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
+              (tree && inst.lhs != id - 1) ||
+              (Predicate(code[inst.lhs]) && !Predicate(inst)) ||
+              UnaryResult(inst.unary, code[inst.lhs].type) != inst.type)
+            return false;
+          break;
         case Kind::kInput:
         case Kind::kLiteral:
           if ((inst.type != ValueType::kInt64 &&
@@ -124,7 +166,6 @@ struct LambScalar {
         }
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
-              (!tree && id + 1 != code.size() && Predicate(inst)) ||
               Predicate(code[inst.lhs]) != IsLogical(inst.op) ||
               Predicate(code[inst.rhs]) != IsLogical(inst.op) ||
               (tree &&
@@ -139,7 +180,8 @@ struct LambScalar {
       ++id;
     }
     return inputs != 0 &&
-           (code.back().kind == Kind::kBinary ||
+           (code.back().kind == Kind::kUnary ||
+            code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||
             code.back().kind == Kind::kCoalesce) &&
            (!tree || first(id - 1) == 0);

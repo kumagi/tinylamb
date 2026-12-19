@@ -678,6 +678,7 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
     if (!program) return;
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
+      key.push_back(static_cast<char>(inst.unary));
       key.push_back(static_cast<char>(inst.op));
       key.push_back(static_cast<char>(inst.type));
       key.append(reinterpret_cast<const char*>(&inst.lhs), sizeof(inst.lhs));
@@ -1827,6 +1828,7 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
   *err = BTrue(u);
   return {z, BTrue(u)};
 }
+SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
@@ -1892,6 +1894,18 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             case kNull:
               value = {u.I64(0), BTrue(u), inst.type == ValueType::kDouble};
               break;
+            case kUnary: {
+              const auto& child = values[inst.lhs];
+              value =
+                  child.value.is_double
+                      ? EmitUnaryDoubleSsa(u, inst.unary, child.value)
+                      : EmitUnarySsa(u, inst.unary, child.value, true, &failed);
+              if (masked)
+                failed = u.Or(child.failed, failed);
+              else
+                eager_error = u.Or(eager_error, failed);
+              break;
+            }
             case kSelect:
             case kCoalesce: {
               const auto& lhs = values[inst.lhs];

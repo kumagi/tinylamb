@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -739,6 +740,149 @@ TEST(HighProgramTest, SkippedLogicalParentCanShortCircuitItsParent) {
     EXPECT_TRUE(flags.ValueAt(0).Truthy());
     EXPECT_EQ(flags.ValueAt(1), zero);
   }
+}
+
+TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
+  using enum UnaryOperation;
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  DataChunk rows(schema);
+  rows.Append(Row({Value(), Value()}));
+  rows.Append(Row({Value(0), Value(-0.0)}));
+  rows.Append(Row({Value(1), Value(0.0)}));
+  rows.Append(Row({Value(2), Value(-0.25)}));
+  rows.Append(Row({Value(-1), Value(std::numeric_limits<double>::infinity())}));
+  rows.Append(
+      Row({Value(INT64_MIN), Value(std::numeric_limits<double>::quiet_NaN())}));
+
+  for (auto op : {kMinus, kBitwiseNot, kIsNull, kIsNotNull, kNot, kIsTrue,
+                  kIsFalse, kIsNotTrue, kIsNotFalse}) {
+    for (bool fp : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(op));
+      SCOPED_TRACE(fp ? "DOUBLE" : "INT64");
+      const auto expr =
+          UnaryExpressionExp(ColumnValueExp(fp ? "t.d" : "t.i"), op);
+      auto item = LambProjectionStage::Match(0, expr, schema);
+      auto filter = LambFilterStage::Match(expr, schema);
+      if (fp && op != kMinus && op != kIsNull && op != kIsNotNull) {
+        EXPECT_FALSE(item);
+        EXPECT_FALSE(filter);
+        continue;
+      }
+      ASSERT_TRUE(item);
+      const auto type =
+          fp && op == kMinus ? ValueType::kDouble : ValueType::kInt64;
+      ASSERT_TRUE(item->program.Valid());
+      ASSERT_EQ(item->program.code.size(), 2U);
+      EXPECT_EQ(
+          item->program.code.back(),
+          (LambScalar::Inst{LambScalar::Kind::kUnary, 0, 0, {}, type, op}));
+      ASSERT_EQ(filter.has_value(), op != kMinus && op != kBitwiseNot);
+      if (filter) EXPECT_EQ(*filter->predicate, *item);
+
+      std::vector<uint32_t> safe, errors;
+      for (uint32_t i = 0; i < rows.Size(); ++i) {
+        const auto ast = expr->TryEvaluate(rows.RowAt(i), schema);
+        (ast.HasValue() ? safe : errors).push_back(i);
+      }
+      std::ranges::reverse(safe);
+      safe.push_back(1);
+      auto input = rows;
+      LambProjectionStage::Bound bound{*item, {}, {}};
+      for (bool jit : {false, true}) {
+        if (jit) {
+          if (!JitInt64Kernels::Available()) break;
+          bound.kernel = JitInt64Kernels::CompileStage(item->program);
+          ASSERT_TRUE(bound.kernel);
+        }
+        bool attempted = false;
+        input.SetSelection(safe);
+        ASSIGN_OR_ASSERT_FAIL(ColumnVector, values,
+                              bound.Evaluate(input, schema, &attempted));
+
+        EXPECT_EQ(attempted, jit);
+        ASSERT_EQ(values.Size(), safe.size());
+        for (size_t i = 0; i < safe.size(); ++i) {
+          ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                                expr->TryEvaluate(input.RowAt(i), schema));
+          const auto actual = values.ValueAt(i);
+          ASSERT_EQ(actual, expected) << i;
+          if (type == ValueType::kDouble && !expected.IsNull() &&
+              expected.AsDouble() == 0.0)
+            EXPECT_EQ(std::signbit(actual.AsDouble()),
+                      std::signbit(expected.AsDouble()));
+        }
+        for (auto bad : errors) {
+          input.SetSelection(std::array<uint32_t, 3>{1, bad, 0});
+          const auto ast = expr->TryEvaluate(rows.RowAt(bad), schema);
+          const auto result = bound.Evaluate(input, schema, &attempted);
+          EXPECT_EQ(result.GetStatus(), ast.GetStatus());
+          EXPECT_EQ(result.GetStatus().GetMessage(),
+                    ast.GetStatus().GetMessage());
+          EXPECT_EQ(attempted, jit);
+        }
+      }
+    }
+  }
+}
+
+TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {
+  if (!BytecodeEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const Schema schema("t", {Column("v", ValueType::kInt64)});
+  const auto v = ColumnValueExp("t.v");
+  const auto skip = BinaryExpressionExp(v, BinaryOperation::kEquals,
+                                        ConstantValueExp(Value(2)));
+  const auto predicate = UnaryExpressionExp(
+      BinaryExpressionExp(skip, BinaryOperation::kOr,
+                          UnaryExpressionExp(v, UnaryOperation::kNot)),
+      UnaryOperation::kNot);
+  LambProjectionStage::Bound bound{};
+  const auto filter =
+      LambFilterStage::Match(predicate, schema, &bound.literals);
+  ASSERT_TRUE(filter);
+  ASSERT_TRUE(filter->predicate->program.HasShortCircuit());
+  FilterOp op(predicate, schema, filter, FilterOp::Estimate{{2, 3}, 8, 1});
+  DataChunk input(schema);
+  for (const auto& value : {Value(), Value(0), Value(1), Value(2), Value(-1)})
+    input.Append(Row({value}));
+  bound.stage = *filter->predicate;
+  input.SetSelection(std::array<uint32_t, 5>{3, 2, 0, 1, 2});
+  bool attempted = false;
+
+  ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                        bound.Evaluate(input, schema, &attempted));
+
+  EXPECT_FALSE(attempted);
+  for (size_t i = 0; i < input.Size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                          predicate->TryEvaluate(input.RowAt(i), schema));
+    EXPECT_EQ(flags.ValueAt(i), expected);
+  }
+
+  std::vector<uint32_t> selected;
+  for (size_t i = 0; i <= JitDefaultThresholdRows() / 5; ++i)
+    selected.insert(selected.end(), {3, 2, 0, 1, 2});
+  input.SetSelection(selected);
+  bool exhausted = false, handled = false;
+
+  ASSERT_SUCCESS(
+      op.ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled));
+
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(input.Size(), selected.size() / 5 * 2);
+  for (size_t i = 0; i < input.Size(); ++i) EXPECT_EQ(input.MapRowIndex(i), 2U);
+  EXPECT_EQ(op.DirectJitBatches(), JitInt64Kernels::Available() ? 1U : 0U);
+
+  input.SetSelection(std::array<uint32_t, 3>{2, 4, 3});
+  const auto ast = predicate->TryEvaluate(input.RowAt(1), schema);
+  ASSERT_FALSE(ast.HasValue());
+  const auto status =
+      op.ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled);
+
+  EXPECT_EQ(status, ast.GetStatus());
+  EXPECT_FALSE(handled);
+  ASSERT_EQ(input.Size(), 3U);
+  EXPECT_EQ(input.MapRowIndex(1), 4U);
 }
 
 TEST(HighProgramTest, NumericBranchesEvaluateOnlySelectedArms) {

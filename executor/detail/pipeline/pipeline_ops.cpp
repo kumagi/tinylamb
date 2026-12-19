@@ -22,6 +22,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -3877,6 +3878,12 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                            ? Value(std::bit_cast<double>(literals[inst.lhs]))
                            : Value(literals[inst.lhs]);
           break;
+        case kUnary: {
+          ASSIGN_OR_RETURN(Value, result,
+                           TryEvaluateUnary(inst.unary, values[inst.lhs]));
+          values[id] = std::move(result);
+          break;
+        }
         case kBinary: {
           ASSIGN_OR_RETURN(
               Value, result,
