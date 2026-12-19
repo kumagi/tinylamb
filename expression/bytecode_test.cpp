@@ -58,6 +58,35 @@ TEST(BytecodeTest, JoinedSlotsUseSeparateRowsAndRejectMissingValues) {
   }
 }
 
+TEST(BytecodeTest, JoinedChunkPredicateFollowsSelectionsAndDefersOverflow) {
+  const Schema a("a", {Column("x", ValueType::kInt64)});
+  const Schema b("b", {Column("y", ValueType::kInt64),
+                       Column("payload", ValueType::kVarChar)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("a.x"), BinaryOperation::kEquals,
+      BinaryExpressionExp(ColumnValueExp("b.y"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(7))));
+  auto program = BytecodeCompiler::Compile(expr, a + b,
+                                           BytecodeCompiler::Context::kFilter);
+  ASSERT_TRUE(program);
+  DataChunk left(a), right(b);
+  left.Append(Row({Value(1)}));
+  left.Append(Row({Value(9)}));
+  left.SetSelection(std::array<uint32_t, 2>{1, 0});
+  for (const Value& v : {Value(2), Value(), Value(INT64_MAX)}) {
+    right.Append(Row({v, Value(std::string(500, 'x'))}));
+  }
+  right.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 0});
+
+  EXPECT_EQ(program->TryMatchPair(left, 0, right, 0), false);
+  EXPECT_EQ(program->TryMatchPair(left, 0, right, 1), true);
+  EXPECT_EQ(program->TryMatchPair(left, 1, right, 1), false);
+  EXPECT_FALSE(program->TryMatchPair(left, 0, right, 2).has_value());
+  EXPECT_EQ(program->TryMatchPair(left, 0, right, 3), true);
+  EXPECT_FALSE(program->TryMatchPair(left, 2, right, 0).has_value());
+  EXPECT_FALSE(program->TryMatchPair(left, 0, right, 4).has_value());
+}
+
 TEST(BytecodeTest, LogicalSelectionMatchesAstForConstantAndRowFallback) {
   const Schema schema(
       "t", {Column("v", ValueType::kDouble), Column("c", ValueType::kDouble),

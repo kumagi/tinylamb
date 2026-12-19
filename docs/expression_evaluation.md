@@ -31,6 +31,21 @@ with a numeric prefix and spaces remain byte-comparable.
 If bytecode compilation fails, the executor falls back to per-row
 `Expression::Evaluate`.
 
+### Predicates on joined chunks
+
+The lazy nested-loop join uses `BytecodeProgram::TryMatchPair` for a single
+compiled predicate. The VM loads referenced numeric columns at the two
+logical row positions, respecting both selection vectors. A false or NULL
+result rejects the pair before collecting the right payload. Inner and
+semi joins can defer collecting the left payload until the first match.
+Other joins retain the left row for unmatched output.
+
+An unsupported operand, type or evaluation error returns control to the
+row evaluator. This preserves error reporting, including overflow and the
+join's suppression rules. Conjunctions requiring tolerant evaluation stay
+with the ordinary evaluator. No column pointer is retained across a yield
+or a spill.
+
 ### Short-circuit AND/OR (D7, `docs/design.md`)
 
 `AND` and `OR` compile to control flow, not an eager binary op, so the VM

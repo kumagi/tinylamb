@@ -2900,7 +2900,12 @@ Status OocLazyCrossJoinSource::PullNextLeftRow(PipelineContext* ctx) {
       return Status::kSuccess;
     }
   }
-  cur_left_row_ = in_left_chunk_.RowAt(in_left_idx_);
+  // Inner and semi joins never emit an unmatched left row. Keep its
+  // cursor until the first match or the first row-evaluator fallback.
+  const bool defer =
+      cross_ctx_->pair_predicate && (cross_ctx_->kind == JoinKind::kInner ||
+                                     cross_ctx_->kind == JoinKind::kSemi);
+  cur_left_row_ = defer ? Row() : in_left_chunk_.RowAt(in_left_idx_);
   cur_left_pos_ = in_left_chunk_.PositionAt(in_left_idx_++);
   cur_left_matched_ = false;
   cur_left_matches_ = 0;
@@ -2925,10 +2930,22 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
     has_cur_left_ = false;
     right_phase_ = RightScanPhase::kIdle;
   };
-  auto eval_and_emit = [&](const Row& rr) -> StatusOr<bool> {
-    ASSIGN_OR_RETURN(bool, ok, PairPasses(cur_left_row_, rr));
-    if (!ok) {
-      return false;
+  auto eval_and_emit = [&](const DataChunk& right,
+                           size_t row) -> StatusOr<bool> {
+    std::optional<bool> match;
+    if (cross_ctx_->pair_predicate &&
+        in_left_chunk_.ColumnCount() == cross_ctx_->left_width &&
+        right.ColumnCount() == cross_ctx_->right_width) {
+      match = cross_ctx_->pair_predicate->TryMatchPair(
+          in_left_chunk_, in_left_idx_ - 1, right, row);
+      if (match && !*match) return false;
+    }
+    if (cur_left_row_.Count() != in_left_chunk_.ColumnCount())
+      cur_left_row_ = in_left_chunk_.RowAt(in_left_idx_ - 1);
+    const auto rr = right.RowAt(row);
+    if (!match) {
+      ASSIGN_OR_RETURN(bool, ok, PairPasses(cur_left_row_, rr));
+      if (!ok) return false;
     }
     return EmitMatchedPair(cross_ctx_->kind, out, cur_left_row_, cur_left_pos_,
                            rr, &cur_left_matched_, &cur_left_matches_,
@@ -2995,8 +3012,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
           }
         }
         ++cur_right_gidx_;
-        ASSIGN_OR_RETURN(bool, hit_sc,
-                         eval_and_emit(view->RowAt(cur_right_idx_++)));
+        ASSIGN_OR_RETURN(bool, hit_sc, eval_and_emit(*view, cur_right_idx_++));
         if (hit_sc) {
           sc = true;
           break;
@@ -3048,8 +3064,8 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
             RETURN_IF_FAIL(right_cache_->AppendChunk(cur_right_chunk_));
           }
         }
-        ASSIGN_OR_RETURN(
-            bool, sc, eval_and_emit(cur_right_chunk_.RowAt(cur_right_idx_++)));
+        ASSIGN_OR_RETURN(bool, sc,
+                         eval_and_emit(cur_right_chunk_, cur_right_idx_++));
         if (sc) {
           done = true;
           break;

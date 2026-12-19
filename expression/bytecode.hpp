@@ -333,6 +333,12 @@ class BytecodeProgram {
   [[nodiscard]] FastEval TryEvaluateRowFast(const Row& row, Value* out,
                                             Status* error,
                                             const Row* tail = nullptr) const;
+  // Probe two logical positions without collecting unreferenced columns.
+  // Absence requests the normal evaluator, including its error policy.
+  [[nodiscard]] std::optional<bool> TryMatchPair(const DataChunk& left,
+                                                 size_t left_row,
+                                                 const DataChunk& right,
+                                                 size_t right_row) const;
   // Vectorized SoA columnar evaluation; restores sink sizes on non-kDone.
   [[nodiscard]] FastEval TryEvaluateColumnarBatch(
       std::span<const BytecodeColumnView> cols, const uint32_t* sel,

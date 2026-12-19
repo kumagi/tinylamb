@@ -5678,6 +5678,41 @@ struct SinkSnapshot {
 
 }  // namespace
 
+std::optional<bool> BytecodeProgram::TryMatchPair(const DataChunk& left,
+                                                  size_t left_row,
+                                                  const DataChunk& right,
+                                                  size_t right_row) const {
+  if (!fast_interpretable_ || left_row >= left.Size() ||
+      right_row >= right.Size())
+    return {};
+  const size_t l = left.MapRowIndex(left_row), r = right.MapRowIndex(right_row);
+  auto load = [&](uint16_t operand, FastSlot* dst) {
+    const bool first = operand < left.ColumnCount();
+    const auto& chunk = first ? left : right;
+    const size_t index = first ? operand : operand - left.ColumnCount();
+    if (index >= chunk.ColumnCount()) return false;
+    const auto& col = chunk.ColumnAt(index);
+    const size_t row = first ? l : r;
+    if (row >= col.Size() || col.IsHeterogeneous() || col.IsConstant())
+      return false;
+    if (col.IsNull(row)) {
+      *dst = MakeFastNull();
+      return true;
+    }
+    // Use the same typed loads as columnar execution. A null string
+    // pointer defers string operations and their collation rules.
+    return SetTypedSlot(col.Type(), col.IsUnsigned(), false, row,
+                        col.IntegerData().data(), nullptr,
+                        col.DoubleData().data(), nullptr, dst);
+  };
+  FastSlot result{};
+  Status error;
+  if (ExecuteFastProgram(*this, load, &result, &error) != FE::kDone) return {};
+  if (result.is_null) return false;
+  if (result.type != VT::kInt64) return {};
+  return result.bits != 0;
+}
+
 FE BytecodeProgram::TryEvaluateColumnarBatch(
     std::span<const BytecodeColumnView> cols, const uint32_t* sel,
     size_t row_count, BytecodeColumnSink* sink, Status* error) const {

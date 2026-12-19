@@ -7012,6 +7012,46 @@ TEST(PipelineP3bTest,
   for (const bool always_spill : {false, true}) {
     const TestKnobsGuard knobs(32ULL << 10, always_spill);
 
+    for (JoinKind kind :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi}) {
+      const std::vector<Row> left{Row({Value(1)}), Row({Value(93)}),
+                                  Row({Value(0)})};
+      auto context = make_ctx(
+          kind,
+          BinaryExpressionExp(
+              ColumnValueExp("lk"), BinaryOperation::kEquals,
+              BinaryExpressionExp(ColumnValueExp("rk"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(1)))));
+      context->pair_predicate = BytecodeCompiler::Compile(
+          context->residual, out_schema, BytecodeCompiler::Context::kFilter);
+      ASSERT_TRUE(context->pair_predicate);
+      OocLazyCrossJoinSource join(
+          context,
+          {.source = std::make_shared<RowVectorSource>(left),
+           .operators = {},
+           .schema = side},
+          {.source = std::make_shared<CountingRowSource>(right_rows, 11),
+           .operators = {},
+           .schema = side});
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      ASSERT_SUCCESS(join.Open(&pctx));
+
+      DataChunk batch;
+      std::vector<Row> expected_rows{Row({Value(1), Value(0)}),
+                                     Row({Value(93), Value(92)})};
+      if (kind == JoinKind::kLeftOuter)
+        expected_rows.emplace_back(Row({Value(0), Value()}));
+      if (kind == JoinKind::kSemi) expected_rows = {left[0], left[1]};
+      for (const auto& expected : expected_rows) {
+        ASSIGN_OR_ASSERT_FAIL(bool, got, join.NextBatch(&pctx, &batch, 1));
+        ASSERT_TRUE(got);
+        ASSERT_EQ(batch.Size(), 1U);
+        EXPECT_EQ(batch.RowAt(0), expected);
+      }
+      ASSIGN_OR_ASSERT_FAIL(bool, more, join.NextBatch(&pctx, &batch, 1));
+      EXPECT_FALSE(more);
+    }
+
     // Cross a resident chunk boundary with a partially filled output, then
     // resume in the middle of that chunk on the next request.
     {
