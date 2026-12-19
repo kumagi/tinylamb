@@ -16,7 +16,6 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/join_kind.hpp"
 #include "common/set_operation.hpp"
 #include "executor/detail/lamb_value.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -278,6 +277,7 @@ struct HighTopKHint {
 };
 struct HighScan;
 struct HighJoin;
+struct LambApply;
 struct HighSource;
 struct RecursiveTerms;
 struct LambLoop;
@@ -364,16 +364,15 @@ struct LambMinMax {
 
 // Exactly one operation payload. A scan, a command and a bound stage
 // cannot coexist on an instruction, including in a copied execution frame.
-using LambAttrs =
-    std::variant<std::monostate, HighCommand, std::shared_ptr<const HighScan>,
-                 std::shared_ptr<const HighJoin>,
-                 std::shared_ptr<const HighSource>,
-                 std::shared_ptr<const OocSharedCteState>,
-                 std::shared_ptr<const std::vector<Row>>,
-                 std::shared_ptr<const LambReduceSpec>, LambStage,
-                 std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering,
-                 LambWindow, LambDistinct, LambSet, LambTopN,
-                 LambIncrementalSort, LambSlice, LambMinMax>;
+using LambAttrs = std::variant<
+    std::monostate, HighCommand, std::shared_ptr<const HighScan>,
+    std::shared_ptr<const HighJoin>, std::shared_ptr<const LambApply>,
+    std::shared_ptr<const HighSource>, std::shared_ptr<const OocSharedCteState>,
+    std::shared_ptr<const std::vector<Row>>,
+    std::shared_ptr<const LambReduceSpec>, LambStage,
+    std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow,
+    LambDistinct, LambSet, LambTopN, LambIncrementalSort, LambSlice,
+    LambMinMax>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -411,7 +410,6 @@ struct LambOp {
   std::vector<NamedExpression> columns;
   std::vector<LambOrderKey> provided_order;
   Expression predicate;
-  JoinKind join_kind{JoinKind::kInner};
   bool predicate_enforced{};
   std::string label;
   std::vector<HighInput> inputs;
@@ -493,6 +491,7 @@ struct LambOp {
   [[nodiscard]] LambStage* Stage() { return std::get_if<LambStage>(&attrs); }
   [[nodiscard]] const auto& Scan() const { return Get<HighScan>(); }
   [[nodiscard]] const auto& Join() const { return Get<HighJoin>(); }
+  [[nodiscard]] const auto& Apply() const { return Get<LambApply>(); }
   [[nodiscard]] const auto& Source() const { return Get<HighSource>(); }
   [[nodiscard]] const auto& Loop() const { return Get<LambLoop>(); }
   [[nodiscard]] const LambFeedback* Feedback() const {

@@ -677,8 +677,9 @@ size_t Importer::Add(const Plan& binding) {
   auto input = [&](const Plan& child) {
     if (child) node.inputs.push_back({Add(child), {}, {}});
   };
-  auto join_keys = [](const auto& plan) {
+  auto join_keys = [](const auto& plan, JoinKind kind = JoinKind::kInner) {
     auto join = make_shared<HighJoin>();
+    join->kind = kind;
     join->left_keys = plan.LeftKeys();
     join->right_keys = plan.RightKeys();
     return join;
@@ -817,9 +818,8 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kProduct: {
       const auto& ins = *static_cast<const ProductPlan*>(p);
-      node.join_kind = ins.Kind();
       node.predicate = ins.ResidualNote();
-      auto join = join_keys(ins);
+      auto join = join_keys(ins, ins.Kind());
       join->table = ins.RightTable();
       join->index = ins.RightIndex();
       join->lookup = ins.Lookup();
@@ -836,17 +836,15 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kMergeJoin: {
       const auto& ins = *static_cast<const MergeJoinPlan*>(p);
-      node.join_kind = ins.Kind();
-      node.attrs = join_keys(ins);
+      node.attrs = join_keys(ins, ins.Kind());
       node.predicate = ins.Residual();
       binary(ins);
       break;
     }
     case Kind::kBandJoin: {
       const auto& ins = *static_cast<const BandJoinPlan*>(p);
-      node.join_kind = ins.Kind();
       node.predicate = ins.Predicate();
-      auto join = join_keys(ins);
+      auto join = join_keys(ins, ins.Kind());
       join->comparison = ins.Comparison();
       node.attrs = std::move(join);
       binary(ins);
@@ -880,12 +878,12 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kApply: {
       const auto& apply = *static_cast<const ApplyPlan*>(p);
-      auto source = std::make_shared<HighSource>();
+      auto source = std::make_shared<LambApply>();
       source->query = apply.InnerQuery();
       source->alias = apply.Alias();
       source->has_outer = apply.Child() != nullptr;
       source->has_inner = apply.InnerChild() != nullptr;
-      node.join_kind = apply.Kind();
+      source->kind = apply.Kind();
       node.predicate = apply.Predicate();
       node.attrs = std::move(source);
       input(apply.Child());

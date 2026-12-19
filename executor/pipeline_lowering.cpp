@@ -601,7 +601,7 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
   const auto& prod = *ins.Join();
   spec.left_schema = left;
   spec.right_schema = right;
-  spec.kind = ins.join_kind;
+  spec.kind = prod.kind;
   spec.repeat = ins.Repeat();
   spec.key_null_safe = prod.null_safe;
   spec.semi_reduction = prod.semi_reduction;
@@ -1443,7 +1443,7 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
     if (scope.depth > 128)
       return Err(SC::kInvalidArgument, "subquery nesting limit");
     for (size_t i = scope.begin; i < scope.end; ++i) {
-      const auto source = nodes_[i].Source();
+      const auto apply = nodes_[i].Apply();
       const auto op = nodes_[i].op;
       if (op == HighOp::kDelta) {
         size_t owner = s;
@@ -1515,8 +1515,7 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
       };
       VisitOperands(nodes_[i],
                     [&](const Expression& e) { collect(collect, e); });
-      if (op == HighOp::kApply && source && source->query)
-        exprs.push_back(source->query);
+      if (apply && apply->query) exprs.push_back(apply->query);
       for (auto& stmt : exprs)
         RETURN_IF_FAIL(add(stmt, Region::Kind::kSubquery, outer, {}, {}));
       if (const auto& spec = nodes_[i].Loop(); spec && spec->query) {
@@ -2180,7 +2179,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                     join_ctx->spec.right_schema);
       const bool pass_probe = !use_semi || join_ctx->semi_probe_rescan;
       const bool lifted_inner_residual = ins.predicate &&
-                                         ins.join_kind == JK::kInner &&
+                                         ins.Join()->kind == JK::kInner &&
                                          !join_ctx->spec.residual_predicate;
       const Schema output_schema =
           output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
@@ -2199,8 +2198,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         out->operators.push_back(
             MakeState<FilterOp>(graph, ins.predicate, out->schema));
       }
-      if (!use_semi && (ins.join_kind == JK::kInner ||
-                        (ins.join_kind == JK::kSemi && !build_left))) {
+      if (!use_semi && (ins.Join()->kind == JK::kInner ||
+                        (ins.Join()->kind == JK::kSemi && !build_left))) {
         auto merge_side = [&](optional<LoweredStream::ScanOrigin>& side,
                               size_t offset) {
           if (!side) return;
@@ -2211,7 +2210,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             dest[offset + i] = std::move((*side)[i]);
         };
         merge_side(probe_stream.scan_origin, build_left ? lw : 0);
-        if (ins.join_kind == JK::kInner)
+        if (ins.Join()->kind == JK::kInner)
           merge_side(build_stream.scan_origin, build_left ? 0 : lw);
       }
       return Status::kSuccess;
@@ -2221,18 +2220,19 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         prod->left_keys.empty() && prod->right_keys.empty();
     const bool keyed_single_or_mark =
         ins.inputs.size() == 2 && !prod->lookup.has_value() &&
-        (ins.join_kind == JK::kSingle || ins.join_kind == JK::kMark) &&
+        (ins.Join()->kind == JK::kSingle || ins.Join()->kind == JK::kMark) &&
         !prod->left_keys.empty() && !prod->right_keys.empty();
     if (empty_key_cross || keyed_single_or_mark) {
-      if (ins.join_kind == JK::kNullAwareAnti && empty_key_cross) {
+      if (ins.Join()->kind == JK::kNullAwareAnti && empty_key_cross) {
         return Err(SC::kInvalidArgument,
                    "Cross/BNL join does not support NullAwareAnti");
       }
       vector<size_t> left_layout, right_layout;
-      const bool compact =
-          output_slots && empty_key_cross &&
-          (ins.join_kind == JK::kInner || ins.join_kind == JK::kLeftOuter ||
-           ins.join_kind == JK::kRightOuter || ins.join_kind == JK::kFullOuter);
+      const bool compact = output_slots && empty_key_cross &&
+                           (ins.Join()->kind == JK::kInner ||
+                            ins.Join()->kind == JK::kLeftOuter ||
+                            ins.Join()->kind == JK::kRightOuter ||
+                            ins.Join()->kind == JK::kFullOuter);
       LoweredStream left_stream;
       RETURN_IF_FAIL(
           lower.Input(&left_stream, compact ? &left_layout : nullptr));
@@ -2256,12 +2256,13 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         }
       }
       const bool prefer_bnl = prod->nested_loop || residual != nullptr ||
-                              ins.join_kind != JK::kInner;
+                              ins.Join()->kind != JK::kInner;
       auto cross_ctx = MakeCrossJoinContext(
-          graph, ins.join_kind, left_stream.schema, right_stream.schema,
+          graph, ins.Join()->kind, left_stream.schema, right_stream.schema,
           output_schema, std::move(residual), prefer_bnl, right_stream.source,
           right_stream.operators);
-      if (ins.join_kind == JK::kRightOuter || ins.join_kind == JK::kFullOuter) {
+      if (ins.Join()->kind == JK::kRightOuter ||
+          ins.Join()->kind == JK::kFullOuter) {
         auto build_sink = MakeState<OocCrossJoinBuildSink>(graph, cross_ctx);
         PushStage(graph, "", std::move(right_stream.source),
                   std::move(right_stream.operators), std::move(build_sink));
@@ -2322,7 +2323,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
               BuildState(
                   graph,
                   [lkeys = std::move(lkeys), rkeys = std::move(rkeys),
-                   kind = ins.join_kind, key_null_safe = prod->null_safe,
+                   kind = ins.Join()->kind, key_null_safe = prod->null_safe,
                    left_schema = input_schema(),
                    probe_left = std::move(probe_left), rtbl, ridx,
                    probe_right = std::move(probe_right), seek, second_range_col,
@@ -2382,7 +2383,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       if (ok_keys && !lkeys.empty()) {
         OocHashJoinSpec spec = BuildRightTableHashSpec(
             lkeys, rkeys, input_schema(), prod->table->GetSchema(),
-            ins.join_kind, prod->null_safe, ins.predicate);
+            ins.Join()->kind, prod->null_safe, ins.predicate);
         spec.estimated_probe_rows = std::max<size_t>(1, prod->left_rows);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));
@@ -2654,7 +2655,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         out,
         MakeState<OocMergeJoinSource>(
             graph, ToInputStream(std::move(lstream)),
-            ToInputStream(std::move(rstream)), lcols, rcols, ins.join_kind,
+            ToInputStream(std::move(rstream)), lcols, rcols, ins.Join()->kind,
             input_schema().ColumnCount(), input_schema(1).ColumnCount(),
             ins.predicate,
             ins.predicate ? input_schema() + input_schema(1) : Schema(),
@@ -2674,7 +2675,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                             ToInputStream(std::move(rstream)), lcols.front(),
                             rcols.front(), ins.Join()->comparison,
                             ins.predicate, input_schema() + input_schema(1),
-                            ins.join_kind, input_schema().ColumnCount(),
+                            ins.Join()->kind, input_schema().ColumnCount(),
                             input_schema(1).ColumnCount(), ins.schema),
                         ins.schema);
   }
@@ -2716,28 +2717,28 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         ins.schema);
   }
   if (kind == HighOp::kApply) {
-    const Schema outer_schema =
-        ins.Source()->has_outer ? input_schema() : Schema();
+    const auto& apply = *ins.Apply();
+    const Schema outer_schema = apply.has_outer ? input_schema() : Schema();
     LoweredStream outer_stream;
-    if (ins.Source()->has_outer) {
+    if (apply.has_outer) {
       RETURN_IF_FAIL(lower.Input(&outer_stream));
     } else {
       outer_stream.source = MakeSingleRowSource(graph);
     }
     optional<InStream> inner_in;
-    if (ins.Source()->has_inner && ins.Source()->query == nullptr) {
+    if (apply.has_inner && apply.query == nullptr) {
       LoweredStream inner_stream;
       RETURN_IF_FAIL(
-          lower.Input(&inner_stream, nullptr, ins.Source()->has_outer ? 1 : 0));
+          lower.Input(&inner_stream, nullptr, apply.has_outer ? 1 : 0));
       inner_in = ToInputStream(std::move(inner_stream),
-                               input_schema(ins.Source()->has_outer ? 1 : 0));
+                               input_schema(apply.has_outer ? 1 : 0));
     }
     return ReturnSource(
         out,
         MakeState<OocApplySource>(
             graph, ToInputStream(std::move(outer_stream), outer_schema),
-            std::move(inner_in), outer_schema, ins.Source()->query,
-            ins.Source()->alias, ins.predicate, ins.join_kind, ins.schema),
+            std::move(inner_in), outer_schema, apply.query, apply.alias,
+            ins.predicate, apply.kind, ins.schema),
         ins.schema);
   }
   if (kind == HighOp::kLateMaterializationJoin) {

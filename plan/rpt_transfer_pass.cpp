@@ -179,8 +179,8 @@ struct TransferAnalysis {
       case HighOp::kJoin: {
         if (!node.Join() || node.inputs.size() != 2 || !node.resource_id ||
             node.Join()->lookup || node.Join()->nested_loop ||
-            (node.join_kind != JoinKind::kInner &&
-             node.join_kind != JoinKind::kSemi))
+            (node.Join()->kind != JoinKind::kInner &&
+             node.Join()->kind != JoinKind::kSemi))
           return boundary();
         const auto& lk = node.inputs[0].keys;
         const auto& rk = node.inputs[1].keys;
@@ -224,7 +224,7 @@ struct TransferAnalysis {
         }
         const size_t ln = std::min(lo_vec.size(), origins.size());
         std::copy_n(lo_vec.begin(), ln, origins.begin());
-        if (node.join_kind == JoinKind::kInner && ln < origins.size()) {
+        if (node.Join()->kind == JoinKind::kInner && ln < origins.size()) {
           std::copy_n(ro_vec.begin(),
                       std::min(ro_vec.size(), origins.size() - ln),
                       origins.begin() + static_cast<ptrdiff_t>(ln));
@@ -247,7 +247,7 @@ void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
     const auto* join = comp.edge_joins.front();
     constexpr size_t kSmallJoinRows = 64;
     if (join->Join()->semi_reduction ||
-        (join->join_kind == JoinKind::kInner &&
+        (join->Join()->kind == JoinKind::kInner &&
          std::ranges::all_of(comp.nodes, [](const RptGraphNode& nd) {
            return nd.est_rows > 0 && nd.est_rows <= kSmallJoinRows;
          }))) {

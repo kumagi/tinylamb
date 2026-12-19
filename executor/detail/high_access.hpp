@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 
+#include "common/join_kind.hpp"
 #include "common/late_materialization.hpp"
 #include "executor/detail/high_program.hpp"
 #include "expression/lookup_seek.hpp"
@@ -65,6 +66,7 @@ struct HighJoin {
   bool build_left{}, dynamic_filter{}, semi_reduction{}, nested_loop{},
       unique{};
   size_t left_rows{}, right_rows{};
+  JoinKind kind{JoinKind::kInner};
   BinaryOperation comparison{};
   LateMaterializationIdentity identity{};
   LateMaterializationRowIdBinding row_id{};
@@ -77,12 +79,17 @@ struct LambLoop {
   std::shared_ptr<const RecursiveTerms> terms;
   Schema work;
 };
+struct LambApply {
+  std::string alias;
+  std::shared_ptr<const SelectStatement> query;
+  JoinKind kind{JoinKind::kInner};
+  bool has_outer{}, has_inner{};
+};
 struct HighSource {
   std::string name, alias;
-  std::shared_ptr<const SelectStatement> query;
   std::optional<TableSampleSpec> sample;
   Schema section;
-  bool has_outer{}, has_inner{}, left_outer{};
+  bool left_outer{};
 };
 }  // namespace tinylamb
 #endif

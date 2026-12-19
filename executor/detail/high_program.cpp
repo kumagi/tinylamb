@@ -222,9 +222,11 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
 // Only live output values make a payload observable. Required input columns
 // also include lookup keys, which by themselves do not need a payload.
 std::optional<HighRepeat> LambOp::Repeat() const {
-  if (op != HighOp::kJoin || inputs.size() != 2 || predicate ||
-      (join_kind != JoinKind::kInner && join_kind != JoinKind::kLeftOuter &&
-       join_kind != JoinKind::kRightOuter && join_kind != JoinKind::kFullOuter))
+  if (op != HighOp::kJoin || !Join() || inputs.size() != 2 || predicate ||
+      (Join()->kind != JoinKind::kInner &&
+       Join()->kind != JoinKind::kLeftOuter &&
+       Join()->kind != JoinKind::kRightOuter &&
+       Join()->kind != JoinKind::kFullOuter))
     return std::nullopt;
   const size_t split = inputs[0].required.size();
   if (split > live.size() || inputs[1].required.size() != live.size() - split)
@@ -243,13 +245,13 @@ std::optional<HighRepeat> LambOp::Repeat() const {
 bool LambOp::HasHashBuild() const {
   const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
-         join_kind != JoinKind::kSingle && join_kind != JoinKind::kMark &&
+         Join()->kind != JoinKind::kSingle && Join()->kind != JoinKind::kMark &&
          !inputs[0].keys.empty();
 }
 
 bool LambOp::HasProbeFilter() const {
   return HasHashBuild() && Join()->dynamic_filter &&
-         join_kind == JoinKind::kInner &&
+         Join()->kind == JoinKind::kInner &&
          inputs[0].keys.size() == inputs[1].keys.size() &&
          std::ranges::none_of(Join()->null_safe,
                               [](bool safe) { return safe; });
@@ -421,6 +423,10 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       }
     }
     if (n.Source()) add(1, sizeof(HighSource));
+    if (n.Apply()) {
+      add(1, sizeof(LambApply));
+      add(n.Apply()->alias.capacity());
+    }
     if (n.Loop()) {
       add(1, sizeof(LambLoop));
       add(n.Loop()->work.ColumnCount(), sizeof(Column));
@@ -686,6 +692,7 @@ bool CoversPartition(const LambOp& window, const LambOp& input);
 bool ValidOperands(const LambOp& n) {
   const auto arity = n.inputs.size();
   const bool plain = std::holds_alternative<std::monostate>(n.attrs);
+  if (n.Join() && n.Join()->kind > JoinKind::kSingle) return false;
   switch (n.op) {
     case HighOp::kCommand: {
       if (arity || !n.Command() || n.schema.ColumnCount()) return false;
@@ -737,10 +744,11 @@ bool ValidOperands(const LambOp& n) {
       return n.Join() && (arity == 2 || (arity == 1 && n.Join()->table));
     case HighOp::kMergeJoin:
     case HighOp::kBandJoin:
-    case HighOp::kZigZagJoin:
       return arity == 2 && n.Join();
+    case HighOp::kZigZagJoin:
+      return arity == 2 && n.Join() && n.Join()->kind == JoinKind::kInner;
     case HighOp::kLateMaterializationJoin:
-      return arity == 1 && n.Join();
+      return arity == 1 && n.Join() && n.Join()->kind == JoinKind::kInner;
     case HighOp::kAlias:
       return arity == 1 && n.Source();
     case HighOp::kSample:
@@ -748,8 +756,8 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kUnnest:
       return arity <= 1 && n.Source();
     case HighOp::kApply:
-      return n.Source() &&
-             arity == size_t(n.Source()->has_outer) + n.Source()->has_inner;
+      return n.Apply() && n.Apply()->kind <= JoinKind::kSingle &&
+             arity == size_t(n.Apply()->has_outer) + n.Apply()->has_inner;
     case HighOp::kRecursiveCte:
       return n.Loop() && arity <= 2;
     case HighOp::kSet:
@@ -1498,15 +1506,16 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
         const size_t lwidth = nodes_[lsrc].schema.ColumnCount();
         const size_t rwidth = nodes_[rsrc].schema.ColumnCount();
         const bool is_semi_or_anti =
-            (n.join_kind == JoinKind::kSemi || n.join_kind == JoinKind::kAnti ||
-             n.join_kind == JoinKind::kNullAwareAnti);
+            (n.Join()->kind == JoinKind::kSemi ||
+             n.Join()->kind == JoinKind::kAnti ||
+             n.Join()->kind == JoinKind::kNullAwareAnti);
         if (is_semi_or_anti) {
           if (n.schema.ColumnCount() == lwidth) {
             cur = guaranteed[lsrc];
           }
           break;
         }
-        if (n.join_kind == JoinKind::kMark) {
+        if (n.Join()->kind == JoinKind::kMark) {
           if (n.schema.ColumnCount() == lwidth + 1) {
             cur = guaranteed[lsrc];
           }
@@ -1515,20 +1524,20 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
         if (n.schema.ColumnCount() != lwidth + rwidth) {
           break;
         }
-        if (n.join_kind == JoinKind::kInner ||
-            n.join_kind == JoinKind::kLeftOuter ||
-            n.join_kind == JoinKind::kSingle) {
+        if (n.Join()->kind == JoinKind::kInner ||
+            n.Join()->kind == JoinKind::kLeftOuter ||
+            n.Join()->kind == JoinKind::kSingle) {
           for (const auto& [k, e] : guaranteed[lsrc]) {
             cur.emplace(k, e);
           }
         }
-        if (n.join_kind == JoinKind::kInner ||
-            n.join_kind == JoinKind::kRightOuter) {
+        if (n.Join()->kind == JoinKind::kInner ||
+            n.Join()->kind == JoinKind::kRightOuter) {
           for (const auto& [k, e] : guaranteed[rsrc]) {
             add_pred(cur, ShiftSlotExpr(e, lwidth));
           }
         }
-        if (n.predicate && n.join_kind == JoinKind::kInner) {
+        if (n.predicate && n.Join()->kind == JoinKind::kInner) {
           for (const Expression& c : SplitConjuncts(n.predicate)) {
             add_pred(cur, reusable(c, n.schema));
           }
@@ -2047,10 +2056,11 @@ void HighProgram::Propagate(LambOp& node) {
       return;
     }
     case HighOp::kJoin: {
-      if (node.inputs.size() != 2 || (node.join_kind != JoinKind::kInner &&
-                                      node.join_kind != JoinKind::kLeftOuter &&
-                                      node.join_kind != JoinKind::kRightOuter &&
-                                      node.join_kind != JoinKind::kFullOuter))
+      if (node.inputs.size() != 2 ||
+          (node.Join()->kind != JoinKind::kInner &&
+           node.Join()->kind != JoinKind::kLeftOuter &&
+           node.Join()->kind != JoinKind::kRightOuter &&
+           node.Join()->kind != JoinKind::kFullOuter))
         break;
       auto& right = node.inputs[1].required;
       if (node.live.size() != in.size() + right.size()) break;

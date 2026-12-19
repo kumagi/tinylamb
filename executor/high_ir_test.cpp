@@ -2564,6 +2564,31 @@ TEST(HighProgramTest, MergeJoinVerifiesBothKeysAgainstItsPayload) {
   EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
 }
 
+TEST(HighProgramTest, ApplyAndJoinRejectIncompatiblePayloads) {
+  const auto input = Input("t");
+  LambOp op;
+  op.op = HighOp::kApply;
+  op.schema = input->GetSchema();
+  auto apply = std::make_shared<LambApply>();
+  apply->has_outer = true;
+  apply->query = std::make_shared<SelectStatement>();
+  apply->kind = JoinKind::kLeftOuter;
+  op.attrs = apply;
+
+  const auto high = ImportHigh(input, {op});
+
+  ASSERT_SUCCESS(high.GetStatus());
+  ASSERT_TRUE(high.Instructions().back().Apply());
+  EXPECT_EQ(high.Instructions().back().Apply()->kind, JoinKind::kLeftOuter);
+  op.attrs = std::make_shared<HighSource>();
+  EXPECT_FALSE(ImportHigh(input, {op}).Valid());
+  op.attrs = std::make_shared<HighJoin>();
+  EXPECT_FALSE(ImportHigh(input, {op}).Valid());
+  op.op = HighOp::kJoin;
+  op.attrs = apply;
+  EXPECT_FALSE(ImportHigh(input, {op}).Valid());
+}
+
 TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
   auto plan = std::make_shared<ProductPlan>(
       Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
@@ -2580,9 +2605,12 @@ TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
 
     ASSERT_TRUE(join.HasProbeFilter());
     EXPECT_EQ(join.Join()->build_left, left);
-    join.join_kind = JoinKind::kLeftOuter;
+    auto changed = std::make_shared<HighJoin>(*join.Join());
+    changed->kind = JoinKind::kLeftOuter;
+    join.attrs = changed;
     EXPECT_FALSE(join.HasProbeFilter());
-    join.join_kind = JoinKind::kInner;
+    EXPECT_TRUE(high.Instructions().back().HasProbeFilter());
+    join.attrs = high.Instructions().back().attrs;
     join.inputs[1].keys.clear();
     EXPECT_FALSE(join.HasProbeFilter());
   }
