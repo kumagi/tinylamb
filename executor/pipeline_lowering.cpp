@@ -786,7 +786,9 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const HighProgram::Node& ins,
   spec.dynamic_filter = prod.dynamic_filter && spec.kind == JK::kInner &&
                         !any_null_safe && !spec.left_cols.empty() &&
                         spec.left_cols.size() == spec.right_cols.size();
-  if (ins.predicate &&
+  const bool lift_inner_residual =
+      ins.predicate && spec.kind == JK::kInner && !ContainsQuery(ins.predicate);
+  if (ins.predicate && !lift_inner_residual &&
       (spec.kind == JK::kLeftOuter || spec.kind == JK::kRightOuter ||
        spec.kind == JK::kFullOuter || spec.kind == JK::kInner ||
        spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
@@ -2313,6 +2315,9 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                                   (right_layout.empty() ? i : right_layout[i]));
       }
       const bool pass_probe = !use_semi || join_ctx->semi_probe_rescan;
+      const bool lifted_inner_residual = ins.predicate &&
+                                         ins.join_kind == JK::kInner &&
+                                         !join_ctx->spec.residual_predicate;
       SetStreamSource(
           out,
           MakeState<OocAdaptiveHashProbeSource>(
@@ -2321,6 +2326,10 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
               pass_probe ? std::move(probe_stream.operators) : OpVec{},
               "HashJoin"),
           output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema);
+      if (lifted_inner_residual) {
+        out->operators.push_back(
+            MakeState<FilterOp>(graph, ins.predicate, out->schema));
+      }
       if (!use_semi && (ins.join_kind == JK::kInner ||
                         (ins.join_kind == JK::kSemi && !build_left))) {
         LoweredStream::ScanOrigin next_origin;
