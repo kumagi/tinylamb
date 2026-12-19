@@ -35,6 +35,22 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Completion values for unary blocking stages, TPC-H SF1
+
+Compared the `6ca3b87f` executable with `94932d12` using the paired
+protocol below. All 352 result pairs matched, with zero spill. The
+benchmark gate passed. Total warm execution changed by −0.5% at 1T and
++0.2% at 8T. Individual 8T results varied more, with Q12 at 1.28×.
+
+| Threads | Warm exec ms | Geo | Median | p90 | Wins | Drop-best geo | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2150.36 → 2139.28 | 0.992 | 0.997 | 1.005 | 14 | 0.994 | 1416.3 → 1416.9 |
+| 8 | 372.84 → 373.65 | 1.001 | 0.987 | 1.085 | 13 | 1.005 | 1394.7 → 1393.8 |
+
+Warm preparation changed from 6.13 to 5.97 ms at 1T and from 5.99
+to 6.00 ms at 8T. First-call totals including preparation were
+3079.95 → 3075.36 ms and 1165.03 → 1149.43 ms respectively.
+
 ## 2026-12-20 — Native TPC-H SF1 after aggregate completion checks
 
 Tested the binary from `6ca3b87f` at docs revision `d541b023` against
