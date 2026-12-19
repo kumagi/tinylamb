@@ -6,6 +6,33 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR selection and checked projection fusion
+
+Revision 67d79d21. TPC-H SF1 on CPUs 0–7, native clients, DuckDB 1.5.5,
+two warmups and seven measured executions. All 22 results matched at
+both thread counts. Times sum per-query medians. Pure execution subtracts
+preparation from each sample. Ratios and wins include warm preparation.
+
+| Threads | Pure exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2116.18 | 2121.41 | 1582.24 | 1.817 | 2.204 | 2.737 | 3 | 1.989 |
+| 8 | 354.46 | 359.55 | 368.97 | 1.197 | 1.307 | 2.132 | 6 | 1.295 |
+
+The selection kernel ran 81 and 72 batches respectively across the nine
+passes. Both the standalone projection and the fused kernel recorded zero
+batches. This workload measures the cost of carrying fusion support.
+It provides no evidence of a speedup from executing the fused loop.
+
+The pre-fusion binary and 67d79d21 ran twice in alternating order, with
+one warmup and three measured passes per run. All 352 result pairs matched,
+neither binary spilled, and all four benchmark gates passed. Ratios below
+compare pure execution after the change to before it.
+
+| Threads | Before ms | After ms | Geo | Median | p90 | Wins | Drop best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2172.73 | 2164.30 | 1.000 | 1.004 | 1.023 | 8 | 1.002 | 1450644 / 1451004 |
+| 8 | 361.06 | 360.20 | 0.997 | 1.002 | 1.027 | 11 | 1.000 | 1446348 / 1448036 |
+
 ## 2026-12-20 — LambIR blocking publication and join attributes
 
 Revision 1e327589. Native TPC-H SF1, CPUs 0–7, DuckDB 1.5.5, two
