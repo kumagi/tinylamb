@@ -403,6 +403,45 @@ TEST_F(SqlEngineCoverageTest, GroupedReplayRetainsNoPhysicalCore) {
   EXPECT_EQ(session.plans.begin()->second, entry);
 }
 
+TEST_F(SqlEngineCoverageTest, SelectReplaysOwnSlotsAcrossEviction) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache session;
+  ScopedPreparedPlanSession scope(&session);
+  const auto prepare = [&](int key) {
+    return engine_->Execute(
+        *context_, "SELECT a + 10, b FROM t WHERE a = " + std::to_string(key));
+  };
+
+  auto first = prepare(1);
+  ASSERT_TRUE(first.HasValue());
+  ASSERT_EQ(session.plans.size(), 1U);
+  const auto entry = session.plans.begin()->second;
+  ASSERT_TRUE(entry->program);
+  ASSERT_FALSE(entry->parameter_slots.empty());
+  const auto replays = PlanCacheStats().replays.load();
+  auto second = prepare(2);
+  auto third = prepare(3);
+  ASSERT_TRUE(second.HasValue());
+  ASSERT_TRUE(third.HasValue());
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays + 2);
+  EXPECT_EQ(session.plans.begin()->second, entry);
+  ASSERT_TRUE(session.lru_state.EvictLruVictim(session.plans));
+  EXPECT_TRUE(session.plans.empty());
+
+  auto check = [](QueryResult& result, int key) {
+    Row row;
+    ASSERT_TRUE(result.Next(&row));
+    EXPECT_EQ(row[0], Value(key + 10));
+    EXPECT_EQ(row[1], Value(std::string(1, static_cast<char>('w' + key))));
+    EXPECT_FALSE(result.Next(&row));
+    EXPECT_EQ(result.GetStatus(), Status::kSuccess);
+  };
+  check(third.Value(), 3);
+  check(first.Value(), 1);
+  check(second.Value(), 2);
+}
+
 TEST_F(SqlEngineCoverageTest, RetainedSelectRebindsSlotsAndSnapshot) {
   ASSERT_SUCCESS(context_->PreCommit());
   *context_ = database_->BeginContext();

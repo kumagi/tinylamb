@@ -87,6 +87,7 @@ struct LowerCtx {
   const HighProgram& high;
   RptLoweringTracker* rpt{};
   const HighProgram::Node* consumer{};
+  const LambExecutionFrame* frame{};
   Status Output(LoweredStream* out) const;
   Status Emit(size_t id, LoweredStream* out,
               vector<size_t>* output_slots = nullptr) const;
@@ -1503,7 +1504,12 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   RETURN_IF_FAIL(high.GetStatus());
   if (id >= code.size())
     return Err(SC::kInvalidArgument, "invalid High IR instruction");
-  const auto& ins = code[id];
+  std::unique_ptr<HighProgram::Node> instance;
+  if (frame) {
+    instance =
+        std::make_unique<HighProgram::Node>(frame->Instantiate(code[id]));
+  }
+  const auto& ins = instance ? *instance : code[id];
   const HighOp kind = ins.op;
   auto input_schema = [&](size_t i = 0) -> const Schema& {
     return code[ins.inputs[i].producer].schema;
@@ -1633,8 +1639,12 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     RecordSingleLeafOrigin(ins, std::move(src), graph, out, rpt);
     return Status::kSuccess;
   }
-  const LowerCtx lower{
-      .ctx = ctx, .graph = graph, .high = high, .rpt = rpt, .consumer = &ins};
+  const LowerCtx lower{.ctx = ctx,
+                       .graph = graph,
+                       .high = high,
+                       .rpt = rpt,
+                       .consumer = &ins,
+                       .frame = frame};
 
   if (kind == HighOp::kAlias) {
     const auto& rename = ins.source;
@@ -2978,8 +2988,44 @@ Status LowerCtx::Output(LoweredStream* out) const {
   return BindInputColumns(input, *out, layout, false);
 }
 
+HighProgram::Node LambExecutionFrame::Instantiate(
+    const HighProgram::Node& source) const {
+  auto node = source;
+  auto bind_list = [&](auto& list) {
+    for (auto& item : list) item.expression = bind(item.expression);
+  };
+  node.predicate = bind(node.predicate);
+  node.final_filter = bind(node.final_filter);
+  bind_list(node.columns);
+  bind_list(node.groups);
+  bind_list(node.finalizers);
+  bind_list(node.order);
+  bind_list(node.suffix);
+  for (auto& reader : node.readers) reader = bind(reader);
+  for (auto& t : node.transitions) t.aggregate = bind(t.aggregate);
+  if (node.scan && (node.scan->where || !node.scan->select.empty())) {
+    auto scan = make_shared<HighScan>(*node.scan);
+    scan->where = bind(scan->where);
+    bind_list(scan->select);
+    node.scan = std::move(scan);
+  }
+  if (node.source && node.source->sample) {
+    auto src = make_shared<HighSource>(*node.source);
+    auto& sample = *src->sample;
+    sample.size = bind(sample.size);
+    if (sample.repeatable_seed)
+      *sample.repeatable_seed = bind(*sample.repeatable_seed);
+    for (auto& key : sample.partition_by) key = bind(key);
+    node.source = std::move(src);
+  }
+  return node;
+}
+
 Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
-                               PipelineGraph* graph) {
+                               PipelineGraph* graph,
+                               const LambExecutionFrame* frame) {
+  if (frame && (!frame->bind || !query.CanRetain()))
+    return Status::kInvalidArgument;
   if (!graph) return Status::kInvalidArgument;
   RETURN_IF_FAIL(query.program.GetStatus());
   const auto& high = query.program;
@@ -3018,7 +3064,7 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
     tracker.recording_transfer_scan = true;
     tracker.transfer_leaf_sources.clear();
     LoweredStream xfer;
-    const LowerCtx transfer{ctx, graph, high, &tracker};
+    const LowerCtx transfer{ctx, graph, high, &tracker, nullptr, frame};
     RETURN_IF_FAIL(transfer.Emit(*edge.input, &xfer));
     tracker.recording_transfer_scan = false;
     if (const auto it = tracker.transfer_leaf_sources.find(edge.source);
@@ -3038,8 +3084,9 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
               sink);
     standalone_sinks.emplace_back(std::move(sink), &edge);
   }
-  const LowerCtx main{ctx, graph, high,
-                      query.transfers.empty() ? nullptr : &tracker};
+  const LowerCtx main{ctx,     graph,
+                      high,    query.transfers.empty() ? nullptr : &tracker,
+                      nullptr, frame};
   RETURN_IF_FAIL(main.Output(&output));
   for (const auto& [sink, edge] : standalone_sinks) {
     if (const auto it = tracker.main_leaf_sources.find(edge->target);

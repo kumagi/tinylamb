@@ -2484,6 +2484,7 @@ StatusOr<Executor> LowerSelectPlanExecutor(
 
 optional<Executor> ServeCompiledSelect(TxnCtx& ctx,
                                        const CompiledPlan& compiled,
+                                       const LambExecutionFrame* frame,
                                        bool capture_explain = false,
                                        SubqFn subquery_executor = {}) {
   if (!compiled.select_shape || !compiled.program) return nullopt;
@@ -2492,7 +2493,8 @@ optional<Executor> ServeCompiledSelect(TxnCtx& ctx,
   graph.capture_explain = capture_explain;
   graph.subquery_executor = std::move(subquery_executor);
   graph.requested_dop = query.memory.input.RequestedDop(query.memory.minimum);
-  if (!PipelineLowering::LowerHigh(query, ctx, &graph).ok()) return nullopt;
+  if (!PipelineLowering::LowerHigh(query, ctx, &graph, frame).ok())
+    return nullopt;
   return make_shared<PipelineExecutor>(&ctx, std::move(graph));
 }
 
@@ -9991,11 +9993,24 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     evict();
     return nullopt;
   }
+  optional<LambExecutionFrame> frame;
   if (compiled->kind != CompiledPlan::Kind::kInsert &&
       !compiled->parameter_slots.empty()) {
-    if (!compiled->program && AreParameterSlotsImmutable(*compiled) &&
-        (compiled->plan == nullptr ||
-         !compiled->plan->ContainsParameterSlots())) {
+    if (compiled->program) {
+      if (parameters.size() != compiled->parameters.size()) return nullopt;
+      for (const auto& expr : compiled->parameter_slots) {
+        if (!plan_cache_detail::ValidateSlotBinding(
+                dynamic_cast<const ParameterSlot*>(expr.get()), *compiled,
+                parameters, false))
+          return nullopt;
+      }
+      frame.emplace().bind = [values = make_shared<const PreparedValues>(
+                                  parameters)](const Expr& expr) {
+        return CloneWithPreparedValues(expr, values, /*bind_literal=*/true);
+      };
+    } else if (AreParameterSlotsImmutable(*compiled) &&
+               (compiled->plan == nullptr ||
+                !compiled->plan->ContainsParameterSlots())) {
       // Clone immutable PreparedValues-backed slots instead of mutating.
       CompiledPlanPtr exec_compiled =
           CloneCompiledPlanForExecution(*compiled, parameters);
@@ -10046,9 +10061,9 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
       case CompiledPlan::Kind::kGroupedSelect:
       case CompiledPlan::Kind::kSelect:
         return replay(ST::kSelect, [&]() -> optional<Executor> {
-          auto served =
-              ServeCompiledSelect(ctx, *compiled, capture_pipeline_explain_,
-                                  MakeSubqueryExecutor());
+          auto served = ServeCompiledSelect(
+              ctx, *compiled, frame ? &*frame : nullptr,
+              capture_pipeline_explain_, MakeSubqueryExecutor());
           if (!served) {
             return nullopt;
           }
@@ -10061,7 +10076,9 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           for (size_t i = 0;
                i < name_exprs.size() && i < result_column_names_.size(); ++i) {
             if (name_exprs[i]) {
-              result_column_names_[i] = name_exprs[i]->ToString();
+              const auto name =
+                  frame ? frame->bind(name_exprs[i]) : name_exprs[i];
+              result_column_names_[i] = name->ToString();
               if (i < result_columns_.size()) {
                 result_columns_[i].Name().name = result_column_names_[i];
               }

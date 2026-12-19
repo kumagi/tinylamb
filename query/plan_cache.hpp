@@ -102,12 +102,13 @@ inline bool CowMap(const Vec& orig, Vec* out, MapFn&& map, DiffFn&& diff) {
 // slot-free subtrees are shared by pointer identity.
 inline Expression CloneWithPreparedValues(  // NOLINT(misc-no-recursion)
     const Expression& expression,
-    const std::shared_ptr<const PreparedValues>& values) {
+    const std::shared_ptr<const PreparedValues>& values,
+    bool bind_literal = false) {
   if (!expression) {
     return expression;
   }
   auto clone = [&](const Expression& e) {
-    return CloneWithPreparedValues(e, values);
+    return CloneWithPreparedValues(e, values, bind_literal);
   };
   auto expr_diff = [](const Expression& a, const Expression& b) {
     return a.get() != b.get();
@@ -115,7 +116,13 @@ inline Expression CloneWithPreparedValues(  // NOLINT(misc-no-recursion)
   switch (expression->Type()) {
     case TypeTag::kConstantValue: {
       const auto* slot = dynamic_cast<const ParameterSlot*>(expression.get());
-      return slot == nullptr ? expression : slot->Rebind(values);
+      if (!slot) return expression;
+      // SELECT lowering also reads ConstantValue::GetValue() when compiling
+      // operators. Bind a private literal while preserving the slot identity.
+      if (bind_literal)
+        return std::make_shared<ParameterSlot>(slot->Index(),
+                                               values->at(slot->Index()));
+      return slot->Rebind(values);
     }
     case TypeTag::kColumnValue:
     case TypeTag::kIntervalExp:

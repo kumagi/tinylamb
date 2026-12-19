@@ -1,15 +1,24 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_EXECUTOR_HIGH_LOWERING_HPP
 #define TINYLAMB_EXECUTOR_HIGH_LOWERING_HPP
+#include <functional>
+
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 namespace tinylamb {
+// Only the lifetime of LowerHigh. Operators retain bound expressions, never
+// the callback, and the shared program retains no activation state.
+struct LambExecutionFrame {
+  std::function<Expression(const Expression&)> bind;
+  [[nodiscard]] HighProgram::Node Instantiate(const HighProgram::Node&) const;
+};
+
 class HighLowering {
  public:
   [[nodiscard]] static Executor Failed(Status status);
-  [[nodiscard]] static Status LowerHigh(const HighQuery& query,
-                                        TransactionContext& ctx,
-                                        PipelineGraph* graph);
+  [[nodiscard]] static Status LowerHigh(
+      const HighQuery& query, TransactionContext& ctx, PipelineGraph* graph,
+      const LambExecutionFrame* frame = nullptr);
 
   [[nodiscard]] static Status LowerOutput(TransactionContext& ctx,
                                           PipelineGraph* graph,
