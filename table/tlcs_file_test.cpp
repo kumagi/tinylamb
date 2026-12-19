@@ -36,6 +36,7 @@
 #include "common/crc32c.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
@@ -2627,7 +2628,24 @@ TEST(TlcsFileTest,
     EXPECT_EQ(mat0->IntAt(0), 0);
     EXPECT_EQ(mat0->IntAt(12345), 12345);
     EXPECT_EQ(mat1->VarcharAt(12345), "row_12345");
+    const size_t bytes = transient.front()->charged_bytes;
     transient.clear();
+
+    QueryMemoryCoordinator coordinator(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(2U << 20));
+    const size_t before = budget.QueryUsed();
+
+    const auto* block = lazy_store->ResolveBlockColumn(0, 0, &transient,
+                                                       &memory_limited, &grant);
+
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(block->IntAt(12345), 12345);
+    EXPECT_EQ(grant.UsedBytes(), bytes);
+    EXPECT_EQ(budget.QueryUsed(), before);
+    EXPECT_EQ(lazy_store->column_owners[0]->LazyDecodedBlockCount(), 0U);
+    transient.clear();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
   }
   db->DeleteAll();
 }

@@ -23,6 +23,8 @@ struct TableScanOptions {
   bool lock_rows = false;
   bool wait_for_write_intent = true;
   bool typed_batches_only = false;
+  // The query grant must outlive the scan.
+  QueryMemoryGrant* grant = nullptr;
 };
 
 }  // namespace tinylamb

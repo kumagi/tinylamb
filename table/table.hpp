@@ -194,7 +194,8 @@ class Table {
       std::optional<slot_t> key_column = std::nullopt,
       const std::vector<IntegerPeekCompare>* peek_compares = nullptr,
       const RuntimeFilterGroup* runtime_filter = nullptr,
-      ValueType runtime_filter_type = ValueType::kNull) const;
+      ValueType runtime_filter_type = ValueType::kNull,
+      QueryMemoryGrant* grant = nullptr) const;
   // Empty + txn.MarkFailed() on failure when `status_out == nullptr`;
   // when `status_out != nullptr`, records the cause in `*status_out` without
   // poisoning a live transaction on a read-only scan failure.

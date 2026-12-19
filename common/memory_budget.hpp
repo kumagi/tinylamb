@@ -92,9 +92,14 @@ struct OocQueryMetrics {
   [[nodiscard]] OocTelemetrySnapshot Snapshot() const noexcept;
 };
 
+class QueryMemoryGrant;
+
 class OocQueryScope {
  public:
-  explicit OocQueryScope(OocQueryMetrics* metrics) noexcept;
+  explicit OocQueryScope(OocQueryMetrics* metrics,
+                         QueryMemoryGrant* grant = nullptr) noexcept;
+  // The granting execution context outlives this scope and its worker team.
+  [[nodiscard]] QueryMemoryGrant* Grant() const noexcept { return grant_; }
   OocQueryScope(const OocQueryScope&) = delete;
   OocQueryScope& operator=(const OocQueryScope&) = delete;
   OocQueryScope(OocQueryScope&&) = delete;
@@ -124,6 +129,7 @@ class OocQueryScope {
   }
 
  private:
+  QueryMemoryGrant* grant_;
   OocQueryMetrics* metrics_{nullptr};
   OocQueryScope* prev_scope_{nullptr};
 };

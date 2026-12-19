@@ -136,3 +136,9 @@ rejects older versions, including v2, per ADR 0011:
   (`int64_t` each). The reader gates this trailer on the header version
   (`version >= 3`), but `Open` currently accepts only v3, so every readable
   file carries it.
+
+During a pipeline scan, a lazily decoded block retained in the shared cache
+is charged to the columnar pool. A transient block uses the scan's limited
+query grant when available. If the grant cannot cover it or there is no
+limited grant, the scan requests space from the process query pool. The
+transient charge ends when the iterator releases the block.

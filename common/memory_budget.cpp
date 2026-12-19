@@ -287,8 +287,9 @@ void OocQueryScope::RecordSpillRepartition(size_t bytes) noexcept {
   });
 }
 
-OocQueryScope::OocQueryScope(OocQueryMetrics* metrics) noexcept
-    : metrics_(metrics), prev_scope_(tl_ooc_query_scope) {
+OocQueryScope::OocQueryScope(OocQueryMetrics* metrics,
+                             QueryMemoryGrant* grant) noexcept
+    : grant_(grant), metrics_(metrics), prev_scope_(tl_ooc_query_scope) {
   FlushMovement();
   tl_ooc_query_scope = this;
 }

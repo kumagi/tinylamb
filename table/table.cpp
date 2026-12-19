@@ -2574,7 +2574,7 @@ Iterator Table::BeginFullScan(Transaction& txn,
       this, &txn, options.projection, options.key_filter, options.key_column,
       options.peek_compares, options.lock_rows, options.wait_for_write_intent,
       options.runtime_filter, options.runtime_filter_type,
-      options.typed_batches_only));
+      options.typed_batches_only, options.grant));
   return Iterator(owned.release());
 }
 
@@ -2586,11 +2586,11 @@ Iterator Table::BeginMorselScan(
     const std::unordered_set<int64_t>* key_filter,
     std::optional<slot_t> key_column,
     const std::vector<IntegerPeekCompare>* peek_compares,
-    const RuntimeFilterGroup* runtime_filter,
-    ValueType runtime_filter_type) const {
+    const RuntimeFilterGroup* runtime_filter, ValueType runtime_filter_type,
+    QueryMemoryGrant* grant) const {
   auto owned = std::unique_ptr<FullScanIterator>(new FullScanIterator(
       this, &txn, pages, std::move(projection), key_filter, key_column,
-      peek_compares, runtime_filter, runtime_filter_type));
+      peek_compares, runtime_filter, runtime_filter_type, grant));
   return Iterator(owned.release());
 }
 

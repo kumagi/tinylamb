@@ -2353,7 +2353,7 @@ bool CollectMissingCachedColumns(const Table& table, uint64_t generation,
 const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
     size_t bi, slot_t col,
     std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out,
-    bool* memory_limited) const {
+    bool* memory_limited, QueryMemoryGrant* grant) const {
   if (memory_limited != nullptr) {
     *memory_limited = false;
   }
@@ -2420,6 +2420,17 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
   }
   if (transient_out == nullptr) {
     return nullptr;
+  }
+  // A limited grant already reserves query pool bytes. Charge short-lived
+  // decoded blocks against it before asking the process for more space.
+  if (grant && !grant->Unlimited()) {
+    auto reserved =
+        std::make_unique<QueryMemoryGrant::LocalBatchCache>(grant, 0);
+    if (reserved->Reserve(decoded->charged_bytes)) {
+      decoded->grant_charge = std::move(reserved);
+      transient_out->push_back(std::move(decoded));
+      return &transient_out->back()->block;
+    }
   }
   auto transient_charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kQuery);

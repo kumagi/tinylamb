@@ -24,6 +24,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/file_io.hpp"
+#include "common/query_grant.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/value_type.hpp"
 #include "page/row_position.hpp"
@@ -463,6 +464,7 @@ struct LSTableBlockLayout {
 };
 
 struct LSTableLazyDecodedBlock {
+  std::unique_ptr<QueryMemoryGrant::LocalBatchCache> grant_charge;
   LSTableColumnBlock block;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized cache payload.
   std::unique_ptr<int64_t[]> owned_ints;
@@ -624,7 +626,7 @@ struct LSTableStore {
   [[nodiscard]] const LSTableColumnBlock* ResolveBlockColumn(
       size_t bi, slot_t col,
       std::vector<std::unique_ptr<LSTableLazyDecodedBlock>>* transient_out,
-      bool* memory_limited = nullptr) const;
+      bool* memory_limited = nullptr, QueryMemoryGrant* grant = nullptr) const;
 
   [[nodiscard]] const LSTablePageBlock* FindBlock(
       page_id_t pid) const noexcept {

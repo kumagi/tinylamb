@@ -558,7 +558,8 @@ FullScanIterator::FullScanIterator(
     std::optional<slot_t> key_column,
     const std::vector<IntegerPeekCompare>* peek_compares, bool lock_rows,
     bool wait_for_write_intent, const RuntimeFilterGroup* runtime_filter,
-    ValueType runtime_filter_type, bool typed_batches_only)
+    ValueType runtime_filter_type, bool typed_batches_only,
+    QueryMemoryGrant* grant)
     : table_(table),
       txn_(txn),
       pos_(table_->first_pid_, 0),
@@ -573,6 +574,7 @@ FullScanIterator::FullScanIterator(
       runtime_filter_type_(runtime_filter_type),
       lock_rows_(lock_rows),
       wait_for_write_intent_(wait_for_write_intent) {
+  scan_grant_ = grant;
   FullScanInternal::InitScan(*this, typed_batches_only);
 }
 
@@ -582,7 +584,8 @@ FullScanIterator::FullScanIterator(
     const std::unordered_set<int64_t>* key_filter,
     std::optional<slot_t> key_column,
     const std::vector<IntegerPeekCompare>* peek_compares,
-    const RuntimeFilterGroup* runtime_filter, ValueType runtime_filter_type)
+    const RuntimeFilterGroup* runtime_filter, ValueType runtime_filter_type,
+    QueryMemoryGrant* grant)
     : table_(table),
       txn_(txn),
       pos_(pages.empty() ? ~0ULL : pages.front(), 0),
@@ -596,6 +599,7 @@ FullScanIterator::FullScanIterator(
       runtime_filter_column_(runtime_filter != nullptr ? key_column
                                                        : std::nullopt),
       runtime_filter_type_(runtime_filter_type) {
+  scan_grant_ = grant;
   FullScanInternal::InitScan(*this, /*typed_batches_only=*/false);
 }
 
@@ -2168,7 +2172,8 @@ const LSTableColumnBlock* FullScanIterator::ResolveLSTableColumn(
     }
     bool mem_limited = false;
     resolved = lstable_store_->ResolveBlockColumn(
-        bi, col, &lstable_lazy_transient_->transient, &mem_limited);
+        bi, col, &lstable_lazy_transient_->transient, &mem_limited,
+        scan_grant_);
     if (resolved == nullptr) {
       status_ =
           mem_limited

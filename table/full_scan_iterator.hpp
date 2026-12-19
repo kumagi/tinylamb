@@ -20,6 +20,7 @@
 #include "type/row.hpp"
 
 namespace tinylamb {
+class QueryMemoryGrant;
 class Table;
 class TlcsFile;
 class Transaction;
@@ -281,7 +282,7 @@ class FullScanIterator : public IteratorBase {
       bool lock_rows = false, bool wait_for_write_intent = true,
       const RuntimeFilterGroup* runtime_filter = nullptr,
       ValueType runtime_filter_type = ValueType::kNull,
-      bool typed_batches_only = false);
+      bool typed_batches_only = false, QueryMemoryGrant* grant = nullptr);
   FullScanIterator(
       const Table* table, Transaction* txn, std::vector<page_id_t> pages,
       std::optional<std::vector<slot_t>> projection,
@@ -289,7 +290,8 @@ class FullScanIterator : public IteratorBase {
       std::optional<slot_t> key_column = std::nullopt,
       const std::vector<IntegerPeekCompare>* peek_compares = nullptr,
       const RuntimeFilterGroup* runtime_filter = nullptr,
-      ValueType runtime_filter_type = ValueType::kNull);
+      ValueType runtime_filter_type = ValueType::kNull,
+      QueryMemoryGrant* grant = nullptr);
 
   [[nodiscard]] const RuntimeFilterGroup* AcceptsColumn(
       const RuntimeFilterGroup* group, std::optional<slot_t> column,
@@ -398,6 +400,7 @@ class FullScanIterator : public IteratorBase {
   mutable bool lstable_row_materialized_{true};
   mutable size_t lstable_lazy_block_idx_{SIZE_MAX};
   mutable std::vector<const LSTableColumnBlock*> lstable_lazy_cols_;
+  QueryMemoryGrant* scan_grant_{nullptr};
   mutable std::unique_ptr<LSTableLazyTransient> lstable_lazy_transient_;
   // Valid only while this shared page latch remains held.
   std::optional<bool> physical_read_eligible_;
