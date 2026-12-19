@@ -558,7 +558,9 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
   const auto& bcols = BuildCols(spec);
   const auto& pcols = ProbeCols(spec);
   const size_t bn = collection.RowCount();
-  if (bn == 0 || bn > std::numeric_limits<uint32_t>::max() - 1) {
+  if (bn == 0 || !JoinCtx::FitsTupleIndex(bn)) {
+    // Preserve the only copy for the row fallback if this was a direct build.
+    jc.build_tuples.emplace(std::move(collection));
     return;
   }
   const auto t_start = std::chrono::steady_clock::now();
@@ -707,7 +709,8 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
 
 void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
   const Spec& spec = jc.spec;
-  if (jc.build_chunk.has_value() || jc.build_rows.empty() || jc.any_null_safe ||
+  if (jc.build_chunk.has_value() || jc.build_rows.empty() ||
+      !JoinCtx::FitsTupleIndex(jc.build_rows.size()) || jc.any_null_safe ||
       (spec.residual_predicate && !jc.tuple_residual)) {
     return;
   }
@@ -889,6 +892,8 @@ Status ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
     return Status::kSuccess;
   }
   const size_t n = probe_chunk.Size();
+  if (!JoinCtx::FitsGather(n))
+    return StatusError(Sc::kTooBigData, "tuple probe exceeds gather row limit");
   const size_t cap = max_rows - out->Size();
   const bool encode = weights && layout && jc.key_mode != KeyMode::kInt64 &&
                       !jc.match_counts.empty() && cap <= weights->values.size();
@@ -1066,7 +1071,8 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
        (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
-  if (jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
+  if (!JoinCtx::FitsGather(probe_chunk.Size()) ||
+      jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
       jc.spec.residual_predicate != nullptr ||
       (!build_only_outer &&
        ((kind != JoinKind::kInner && kind != JoinKind::kSemi && !is_anti) ||
@@ -1084,6 +1090,7 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   }
   if (encode) return true;
   if (!jc.build_chunk || jc.build_chunk->Empty() ||
+      !JoinCtx::FitsGather(jc.build_chunk->Size()) ||
       jc.build_chunk->HasSelection())
     return false;
   if (out_chunk.ColumnCount() == 0 || out_chunk.RebindsOnFirstRow()) {
@@ -1898,6 +1905,9 @@ Status DrainUnmatchedBuildChunk(const PipelineContext* ctx,
   if (cap == 0 || *cursor >= n) {
     return Status::kSuccess;
   }
+  if (!JoinCtx::FitsGather(n))
+    return StatusError(Sc::kTooBigData,
+                       "unmatched build exceeds gather row limit");
   std::vector<uint32_t> unmatched_idx;
   unmatched_idx.reserve(std::min(cap, n - *cursor));
   size_t iter = 0;
@@ -3626,7 +3636,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       const bool fits_budget =
           effective_budget == 0 ||
           !WillAdd2Exceed(w->mem_bytes, est_bytes, idx_est, effective_budget);
-      if (CanAppendChunkColumnar(input, bschema, bcols[0]) && fits_budget &&
+      if (JoinCtx::FitsGather(next_rows) &&
+          CanAppendChunkColumnar(input, bschema, bcols[0]) && fits_budget &&
           (w->grant_cache == nullptr || w->grant_cache->Reserve(est_bytes))) {
         RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
         w->build_chunk->AppendChunk(input);
@@ -3658,6 +3669,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
           PipelineJoinHashIndex::EstimateFixedBytes(next_rows);
       RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
       const bool reserved =
+          JoinCtx::FitsTupleIndex(next_rows) &&
           !WillAdd2Exceed(w->mem_bytes, est_bytes, idx_est, effective_budget) &&
           (!w->grant_cache || w->grant_cache->Reserve(est_bytes));
       if (reserved && w->build_tuples->AppendChunk(input)) {
@@ -3907,7 +3919,8 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
   }
 
   const bool need_spill =
-      any_spilled ||
+      any_spilled || (all_columnar && !JoinCtx::FitsGather(total_rows)) ||
+      (all_tuple && !JoinCtx::FitsTupleIndex(total_rows)) ||
       WillAddExceed(
           total_bytes,
           PipelineJoinHashIndex::EstimateFixedBytes(

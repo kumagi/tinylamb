@@ -671,6 +671,53 @@ TEST(PipelineP3aTest, OocGroupAggSinkSpillsCombinableDistinctAndHandlesSkew) {
   }
 }
 
+TEST(PipelineP3aTest, HashJoinPreservesBuildRowAtNullGatherSentinel) {
+  using Index = PipelineJoinHashIndex;
+  const Schema schema("t", {Column("key", ValueType::kInt64)});
+  const auto row = static_cast<size_t>(UINT32_MAX);
+  OocHashJoinSpec spec;
+  spec.left_schema = spec.right_schema = schema;
+  spec.left_cols = spec.right_cols = {0};
+  auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+  // Model a single candidate at a high logical offset without materializing
+  // billions of preceding rows or their hash entries.
+  std::vector<ColumnVector> columns(1);
+  columns[0].SetConstant(Value(7), row + 1);
+  join->build_chunk.emplace();
+  join->build_chunk->AdoptColumns(std::move(columns), row + 1);
+  join->key_mode = Index::KeyMode::kInt64;
+  join->int_key_type = ValueType::kInt64;
+  join->hash_index.Init(join->key_mode, 1);
+  join->hash_index.Insert(Index::HashInt64(7), 7, {}, row);
+  join->build_total_rows = row + 1;
+  join->finalized = true;
+  std::vector<DataChunk> chunks(1);
+  chunks.front().Append(Row({Value(7)}));
+  OocAdaptiveHashProbeSource source(
+      join, std::make_shared<ChunkVectorSource>(std::move(chunks), "Probe"),
+      {});
+  PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+  DataChunk out;
+
+  ASSERT_SUCCESS(source.Open(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(bool, has, source.NextBatch(&ctx, &out, 1));
+
+  ASSERT_TRUE(has);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(7), Value(7)}));
+}
+
+TEST(PipelineP3aTest, JoinIndexLimitsIncludeBucketWidthAndGatherSentinel) {
+  constexpr uint64_t max_rows = UINT32_MAX;
+  constexpr uint64_t max_tuple_rows = (max_rows + 1) / 2;
+
+  EXPECT_TRUE(OocHashJoinContext::FitsTupleIndex(max_tuple_rows));
+  EXPECT_FALSE(OocHashJoinContext::FitsTupleIndex(max_tuple_rows + 1));
+  EXPECT_TRUE(OocHashJoinContext::FitsGather(max_rows));
+  EXPECT_FALSE(OocHashJoinContext::FitsGather(max_rows + 1));
+  EXPECT_FALSE(OocHashJoinContext::FitsTupleIndex(UINT64_MAX));
+}
+
 TEST(PipelineP3aTest, JoinIndexBudgetCoversFixedStorageAfterResize) {
   using Index = PipelineJoinHashIndex;
   Index index;

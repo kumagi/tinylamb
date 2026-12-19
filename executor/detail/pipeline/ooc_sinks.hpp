@@ -40,6 +40,7 @@
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/selection_vector.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
@@ -870,6 +871,14 @@ struct OocHashJoinContext {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> semi_domain_guard;
   std::optional<QueryMemoryGrant::LocalBatchCache> semi_domain_grant_cache;
   mutable std::mutex materialize_mu;
+  // A gather row must never alias the NULL extension marker. The tuple
+  // build also stages 32-bit bucket IDs for bit_ceil(2 * rows) buckets.
+  static constexpr bool FitsGather(uint64_t rows) noexcept {
+    return rows <= kNullRowIndex;
+  }
+  static constexpr bool FitsTupleIndex(uint64_t rows) noexcept {
+    return rows <= (uint64_t{1} << 31);
+  }
   [[nodiscard]] size_t BuildRowCount() const noexcept {
     if (!build_rows.empty()) {
       return build_rows.size();
