@@ -4101,9 +4101,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                            .ValueAt(rows ? rows[lane] : lane);
           break;
         case kLiteral:
-          values[id] = inst.type == ValueType::kDouble
-                           ? Value(std::bit_cast<double>(literals[inst.lhs]))
-                           : Value(literals[inst.lhs]);
+          values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
         case kUnary: {
           ASSIGN_OR_RETURN(Value, result,

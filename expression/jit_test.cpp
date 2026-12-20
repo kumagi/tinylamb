@@ -39,7 +39,9 @@
 #include "expression/expression.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
+#include "expression/unary_expression.hpp"
 #include "gtest/gtest.h"
+#include "type/date.hpp"
 
 namespace tinylamb {
 
@@ -538,6 +540,103 @@ TEST(JitTest, LogicalStageRequiresIndependentContiguousOperands) {
   program.code.back().rhs = 5;
   program.code[5].op = Op::kMultiply;
   EXPECT_FALSE(program.Valid());
+}
+
+TEST(JitTest, DateLeavesOnlyFeedComparisonsAndNullTests) {
+  using enum LambScalar::Kind;
+  using ValueType::kDate, ValueType::kDouble, ValueType::kInt64;
+  using Op = BinaryOperation;
+  using U = UnaryOperation;
+  const LambScalar::Inst date{kInput, 0, 0, {}, kDate};
+  const LambScalar::Inst literal{kLiteral, 0, 0, {}, kDate};
+  EXPECT_EQ(literal.LiteralValue(INT64_MIN).type, kDate);
+  EXPECT_EQ(literal.LiteralValue(INT64_MAX).DateDays(), kDateMaxDays);
+
+  for (auto other : {kDouble, kInt64}) {
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kLessThan, other, kDate));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, other));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, kDate, other));
+  }
+  for (auto op : {Op::kAdd, Op::kSubtract, Op::kMultiply, Op::kDivide, Op::kAnd,
+                  Op::kIsDistinctFrom})
+    EXPECT_FALSE(LambScalar::BinaryResult(op, kDate, kDate));
+  for (auto op : {U::kMinus, U::kBitwiseNot, U::kIsTrue, U::kNot})
+    EXPECT_FALSE(LambScalar::UnaryResult(op, kDate));
+  for (const auto& invalid :
+       {LambScalar{{date}},
+        LambScalar{{date, literal, {kBinary, 0, 1, Op::kEquals, kDate}}},
+        LambScalar{{date, literal, {kCoalesce, 0, 1, {}, kDate}}},
+        LambScalar{{date,
+                    {kUnary, 0, 0, {}, kInt64, U::kIsNull},
+                    {kInput, 1, 0, {}, kDate},
+                    literal,
+                    {kSelect, 1, 2, {}, kDate}}}}) {
+    EXPECT_FALSE(invalid.Valid());
+    EXPECT_FALSE(JitInt64Kernels::CompileStage(invalid));
+  }
+}
+
+TEST(JitTest, DateComparisonsAndNullTestsMatchAstOnSelectedRows) {
+  using enum LambScalar::Kind;
+  using ValueType::kDate, ValueType::kInt64;
+  using Op = BinaryOperation;
+  using U = UnaryOperation;
+  const int64_t days[] = {INT64_MIN, -1, 0, 1, INT64_MAX, 9};
+  const int64_t other[] = {kDateMinDays, 0, -1, 0, kDateMaxDays, 0};
+  const uint64_t nulls = 1ULL << 5, rhs_nulls = 1ULL << 3;
+  const LambScalar::Input inputs[] = {{days, &nulls}, {other, &rhs_nulls}};
+  const uint32_t order[] = {4, 0, 3, 1, 5, 2, 1};
+  constexpr auto n = std::size(order);
+  const LambScalar::Inst date{kInput, 0, 0, {}, kDate};
+  auto check = [&](const LambScalar& program, const int64_t* literal) {
+    ASSERT_TRUE(program.Valid());
+    ASSERT_TRUE(program.IsPredicate());
+    if (!JitInt64Kernels::Available()) return;
+    auto project = JitInt64Kernels::CompileStage(program);
+    auto select = JitInt64Kernels::CompileSelection(program);
+    ASSERT_TRUE(project && select);
+    int64_t out[n];
+    uint8_t missing[n];
+    uint32_t rows[n];
+
+    ASSERT_EQ(project->RunStage(inputs, literal, order, n, out, missing), n);
+    const auto selected = select->RunSelection(inputs, literal, order, n, rows);
+    ASSERT_LE(selected, n);
+
+    const auto& root = program.code.back();
+    size_t kept = 0;
+    for (uint32_t lane = 0; lane < n; ++lane) {
+      const auto i = order[lane];
+      const auto lhs =
+          (nulls >> i) & 1 ? Value() : Value::DateFromDays(days[i]);
+      const auto rhs = literal                ? Value::DateFromDays(*literal)
+                       : (rhs_nulls >> i) & 1 ? Value()
+                                              : Value::DateFromDays(other[i]);
+      auto result = root.kind == kUnary ? TryEvaluateUnary(root.unary, lhs)
+                                        : TryEvaluateBinary(root.op, lhs, rhs);
+      ASSERT_TRUE(result.HasValue());
+      EXPECT_EQ(missing[lane], result.Value().IsNull());
+      if (result.Value().IsNull()) continue;
+      EXPECT_EQ(out[lane], result.Value().Truthy());
+      if (result.Value().Truthy()) {
+        ASSERT_LT(kept, selected);
+        EXPECT_EQ(rows[kept++], lane);
+      }
+    }
+    EXPECT_EQ(selected, kept);
+  };
+
+  for (auto op :
+       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+        Op::kGreaterThan, Op::kGreaterThanEquals}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    const LambScalar::Inst compare{kBinary, 0, 1, op};
+    check({{date, {kInput, 1, 0, {}, kDate}, compare}}, nullptr);
+    for (const int64_t cutoff : {int64_t{-1}, int64_t{INT64_MAX}})
+      check({{date, {kLiteral, 0, 0, {}, kDate}, compare}}, &cutoff);
+  }
+  for (auto op : {U::kIsNull, U::kIsNotNull})
+    check({{date, {kUnary, 0, 0, {}, kInt64, op}}}, nullptr);
 }
 
 TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {

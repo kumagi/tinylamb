@@ -2039,6 +2039,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           break;
         }
       }
+      // DATE is a leaf only. Match Value::DateFromDays for both literal
+      // bindings and raw column words before comparing signed day counts.
+      if (inst.type == ValueType::kDate) {
+        auto* lo = u.I64(U64(kDateMinDays));
+        auto* hi = u.I64(U64(kDateMaxDays));
+        value.bits = u.Sel(u.Slt(value.bits, lo), lo,
+                           u.Sel(u.Sgt(value.bits, hi), hi, value.bits));
+      }
       values.push_back({value, failed});
     }
     auto* valid = u.BB(fn, "valid");

@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_LAMB_SCALAR_HPP
 #define TINYLAMB_EXPRESSION_LAMB_SCALAR_HPP
 
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -12,7 +13,7 @@
 
 namespace tinylamb {
 
-// One pure, ordered numeric expression in a LambIR stage. Instruction i
+// One pure, ordered scalar expression in a LambIR stage. Instruction i
 // defines value i. Only input and literal ordinals cross the kernel ABI.
 struct LambScalar {
   struct Input {
@@ -44,6 +45,11 @@ struct LambScalar {
     ValueType type{ValueType::kInt64};
     UnaryOperation unary{};
     bool operator==(const Inst&) const = default;
+    [[nodiscard]] Value LiteralValue(int64_t bits) const {
+      if (type == ValueType::kDate) return Value::DateFromDays(bits);
+      if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
+      return Value(bits);
+    }
   };
   [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
     return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
@@ -67,6 +73,8 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> UnaryResult(
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
+    if (type == ValueType::kDate && (op == kIsNull || op == kIsNotNull))
+      return ValueType::kInt64;
     if (type != ValueType::kInt64 && type != ValueType::kDouble) return {};
     switch (op) {
       case kMinus:
@@ -88,6 +96,7 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
+    if (lhs == kDate && rhs == kDate && IsComparison(op)) return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     if (IsLogical(op)) {
@@ -137,7 +146,8 @@ struct LambScalar {
         case Kind::kInput:
         case Kind::kLiteral:
           if ((inst.type != ValueType::kInt64 &&
-               inst.type != ValueType::kDouble) ||
+               inst.type != ValueType::kDouble &&
+               inst.type != ValueType::kDate) ||
               inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
@@ -159,8 +169,9 @@ struct LambScalar {
               (select ? first(id - 1) != inst.rhs + 1 : inst.rhs != id - 1))
             return false;
           const auto& arm = code[select ? inst.rhs : inst.lhs];
-          if (arm.type != inst.type || code[id - 1].type != inst.type ||
-              Predicate(arm) || Predicate(code[id - 1]))
+          if (inst.type == ValueType::kDate || arm.type != inst.type ||
+              code[id - 1].type != inst.type || Predicate(arm) ||
+              Predicate(code[id - 1]))
             return false;
           break;
         }

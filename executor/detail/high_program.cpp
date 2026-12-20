@@ -31,8 +31,9 @@
 #include "expression/unary_expression.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
-static bool StageNumber(ValueType type) {
-  return type == ValueType::kInt64 || type == ValueType::kDouble;
+static bool StageInputType(ValueType type) {
+  return type == ValueType::kInt64 || type == ValueType::kDouble ||
+         type == ValueType::kDate;
 }
 
 std::optional<LambFilterStage> LambFilterStage::Match(
@@ -65,7 +66,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
       if (!slot || *slot >= schema.ColumnCount()) return false;
       const auto& col = schema.GetColumn(*slot);
-      if (!StageNumber(col.Type()) || col.IsUnsigned() || col.IsInterval())
+      if (!StageInputType(col.Type()) || col.IsUnsigned() || col.IsInterval())
         return false;
       code.push_back({LambScalar::Kind::kInput,
                       static_cast<uint32_t>(item.inputs.size()),
@@ -75,7 +76,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
-      if (!StageNumber(literal.type) || literal.IsUnsigned() ||
+      if (!StageInputType(literal.type) || literal.IsUnsigned() ||
           literal.IsInterval() || literal.IsNull())
         return false;
       code.push_back({LambScalar::Kind::kLiteral,

@@ -742,6 +742,52 @@ TEST(HighProgramTest, SkippedLogicalParentCanShortCircuitItsParent) {
   }
 }
 
+TEST(HighProgramTest, DatePredicatesRebindDaysAndKeepSelectedNulls) {
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("day", ValueType::kDate)});
+  const auto day = ColumnValueExp("t.day");
+  const auto before = [&](int64_t limit) {
+    return BinaryExpressionExp(day, kLessThan,
+                               ConstantValueExp(Value::DateFromDays(limit)));
+  };
+  DataChunk input(schema);
+  for (auto value : {Value::DateFromDays(-1), Value(), Value::DateFromDays(0),
+                     Value::DateFromDays(30)})
+    input.Append(Row({value}));
+  input.SetSelection(std::array<uint32_t, 5>{2, 1, 0, 3, 0});
+  LambProjectionStage::Bound bound{};
+  const auto stage = LambFilterStage::Match(before(0), schema);
+  ASSERT_TRUE(stage);
+  bound.stage = *stage->predicate;
+
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    for (int64_t limit : {-1, 0, 1, 31}) {
+      const auto predicate = before(limit);
+      ASSERT_EQ(LambFilterStage::Match(predicate, schema, &bound.literals),
+                stage);
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                            bound.Evaluate(input, schema, &attempted));
+
+      EXPECT_EQ(attempted, native);
+      for (size_t i = 0; i < input.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              predicate->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(flags.ValueAt(i), expected);
+      }
+    }
+  }
+  EXPECT_FALSE(LambFilterStage::Match(
+      BinaryExpressionExp(day, kEquals, ConstantValueExp(Value(0))), schema));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, BinaryExpressionExp(day, kAdd, ConstantValueExp(Value(1))), schema));
+}
+
 TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
   using enum UnaryOperation;
   const Schema schema(
