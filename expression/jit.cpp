@@ -2033,6 +2033,35 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         case kNull:
           value = {u.I64(0), BTrue(u), inst.type == ValueType::kDouble};
           break;
+        case kCast:
+        case kSafeCast: {
+          const auto& child = values[inst.lhs];
+          const auto& arg = child.value;
+          failed = child.failed;
+          auto* number = EmitLaneToF64(u, arg);
+          if (inst.type == ValueType::kDouble) {
+            value = {u.b.CreateBitCast(number, u.i64), arg.is_null, true};
+          } else {
+            // CastToInteger rounds ties away from zero. Ordered comparisons
+            // also reject NaN. Keep poison out of FPToSI even in skipped arms.
+            auto* f64 = u.b.getDoubleTy();
+            auto* zero = llvm::ConstantFP::get(f64, 0.0);
+            auto* rounded =
+                u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::round, {f64}),
+                               {u.Sel(arg.is_null, zero, number)});
+            auto* valid = u.And(
+                u.b.CreateFCmpOGE(rounded, llvm::ConstantFP::get(f64, -0x1p63)),
+                u.b.CreateFCmpOLT(rounded, llvm::ConstantFP::get(f64, 0x1p63)));
+            value = {u.b.CreateFPToSI(u.Sel(valid, rounded, zero), u.i64),
+                     arg.is_null, false};
+            if (inst.kind == kSafeCast)
+              value.is_null = u.Or(arg.is_null, u.Not(valid));
+            else
+              failed = u.Or(failed, u.Not(valid));
+          }
+          if (!masked) eager_error = u.Or(eager_error, failed);
+          break;
+        }
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
           auto* active =

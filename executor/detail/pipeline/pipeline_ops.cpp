@@ -21,6 +21,7 @@
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
@@ -4111,16 +4112,22 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kLiteral:
           values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
+        case kCast:
+        case kSafeCast:
         case kCallBuiltin:
         case kUnary:
         case kBinary: {
-          auto result =
-              inst.kind == kCallBuiltin
-                  ? ExecuteUnaryMathBuiltin(inst.builtin, values[inst.lhs])
-              : inst.kind == kUnary
-                  ? TryEvaluateUnary(inst.unary, values[inst.lhs])
-                  : TryEvaluateBinary(inst.op, values[inst.lhs],
-                                      values[inst.rhs]);
+          auto result = [&]() -> StatusOr<Value> {
+            const auto& arg = values[inst.lhs];
+            if (inst.kind == kCast || inst.kind == kSafeCast)
+              return TryCastValue(
+                  arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
+                  inst.type, inst.kind == kSafeCast);
+            if (inst.kind == kCallBuiltin)
+              return ExecuteUnaryMathBuiltin(inst.builtin, arg);
+            if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
+            return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
+          }();
           if (result.HasValue()) {
             values[id] = result.MoveValue();
             break;

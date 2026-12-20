@@ -892,6 +892,8 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 ValueType::kDouble,
                                 {},
                                 direct}));
+  } else if (expr->Type() == TypeTag::kCastExp) {
+    ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
   } else {
     ASSERT_TRUE(item->program.HasShortCircuit());
   }
@@ -948,6 +950,72 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       EXPECT_EQ(result.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
     }
   }
+}
+
+TEST(HighProgramTest, NumericCastStageReplaysOnlyUncaughtConversionErrors) {
+  const Schema schema("t", {Column("d", ValueType::kDouble)});
+  const auto d = ColumnValueExp("t.d");
+  const auto strict = CastExpressionExp(d, "INT64");
+  const auto safe = CastExpressionExp(d, "int64", true);
+  const auto fallback = ConstantValueExp(Value(-3));
+  const double inf = std::numeric_limits<double>::infinity();
+  DataChunk input(schema);
+  input.Append(Row({Value()}));
+  for (double v :
+       {0.5, -0.5, std::nextafter(0.5, 0.0), -0.0, -0x1p63,
+        std::nextafter(0x1p63, 0.0), 0x1p63, std::nextafter(-0x1p63, -inf), inf,
+        -inf, std::numeric_limits<double>::quiet_NaN()})
+    input.Append(Row({Value(v)}));
+  const std::vector<uint32_t> all{11, 2, 4, 0, 8, 9, 1, 7, 3, 5, 10, 6, 7};
+
+  CheckBuiltinStage(schema, input, strict, {2, 0, 5, 6, 1, 3, 4, 2},
+                    {7, 8, 9, 10, 11});
+  CheckBuiltinStage(schema, input, safe, all, {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {strict, fallback}), all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {safe, fallback}),
+                    all, {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("coalesce", {safe, fallback}), all, {});
+  const auto valid = UnaryExpressionExp(safe, UnaryOperation::kIsNotNull);
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("if",
+                      {valid, strict,
+                       CastExpressionExp(ConstantValueExp(Value()), "INT64")}),
+      all, {});
+  for (const auto* target : {"UINT64", "INT32", "BOOL", "NUMERIC"})
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, CastExpressionExp(d, target), schema));
+}
+
+TEST(HighProgramTest, SafeCastPropagatesFailuresInItsChild) {
+  const Schema schema("t", {Column("i", ValueType::kInt64)});
+  const auto i = ColumnValueExp("t.i");
+  const auto one = ConstantValueExp(Value(1));
+  const auto sum = BinaryExpressionExp(i, BinaryOperation::kAdd, one);
+  const auto quotient = BinaryExpressionExp(one, BinaryOperation::kDivide, i);
+  DataChunk input(schema);
+  for (auto v : {Value(INT64_MAX), Value(INT64_MIN), Value(), Value(0),
+                 Value(-2), Value((int64_t{1} << 53) + 1)})
+    input.Append(Row({v}));
+  const std::vector<uint32_t> all{2, 0, 5, 1, 3, 4, 1};
+
+  CheckBuiltinStage(schema, input, CastExpressionExp(i, "DOUBLE"), all, {});
+  const auto cast_sum = CastExpressionExp(sum, "FLOAT64", true);
+  CheckBuiltinStage(schema, input, cast_sum, {2, 3, 1, 4, 5}, {0});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {cast_sum, one}),
+                    all, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(quotient, "INT64", true),
+                    {1, 4, 0, 2}, {3});
+  for (const auto* target : {"FLOAT", "FLOAT32", "REAL"})
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, CastExpressionExp(i, target), schema));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0,
+      CastExpressionExp(BinaryExpressionExp(i, BinaryOperation::kEquals, one),
+                        "DOUBLE"),
+      schema));
 }
 
 TEST(HighProgramTest, BuiltinStageSeparatesSameShapeNumericCalls) {

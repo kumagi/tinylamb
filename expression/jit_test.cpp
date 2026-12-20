@@ -332,6 +332,49 @@ TEST(JitTest, DoubleSelectMasksOnlyUnchosenErrorsAndPreservesBits) {
             UINT64_MAX);
 }
 
+TEST(JitTest, NumericCastChecksOperandTypeAndSeparatesSafeCacheEntries) {
+  using enum LambScalar::Kind;
+  using ValueType::kDouble;
+  const LambScalar strict{{{kInput, 0, 0, {}, kDouble}, {kCast, 0}}};
+  auto safe = strict;
+  safe.code.back().kind = kSafeCast;
+  ASSERT_TRUE(strict.Valid());
+  ASSERT_TRUE(safe.Valid());
+  for (auto inst :
+       {LambScalar::Inst{kCast, 1}, LambScalar::Inst{kSafeCast, 0, 1},
+        LambScalar::Inst{kCast, 0, 0, {}, kDouble},
+        LambScalar::Inst{kCast, 0, 0, {}, ValueType::kDate},
+        LambScalar::Inst{kSafeCast, 0, 0, BinaryOperation::kSubtract}}) {
+    auto invalid = strict;
+    invalid.code.back() = inst;
+    EXPECT_FALSE(invalid.Valid());
+  }
+  const LambScalar predicate{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kIsNull},
+       {kCast, 1, 0, {}, kDouble}}};
+  EXPECT_FALSE(predicate.Valid());
+  if (!JitInt64Kernels::Available()) return;
+  auto cast = JitInt64Kernels::CompileStage(strict);
+  auto try_cast = JitInt64Kernels::CompileStage(safe);
+  ASSERT_TRUE(cast && try_cast);
+  const double values[] = {1.5, -1.5, 0x1p63, -0x1p63, 0x1p63};
+  const uint64_t missing = 4;
+  const LambScalar::Input input{values, &missing};
+  const uint32_t order[] = {3, 2, 1, 0, 4};
+  int64_t out[5]{};
+  uint8_t nulls[5]{};
+
+  ASSERT_EQ(cast->RunStage(&input, nullptr, order, 4, out, nulls), 4U);
+  EXPECT_EQ(out[0], INT64_MIN);
+  EXPECT_EQ(nulls[1], 1U);
+  EXPECT_EQ(out[2], -2);
+  EXPECT_EQ(out[3], 2);
+  EXPECT_EQ(cast->RunStage(&input, nullptr, order, 5, out, nulls), UINT64_MAX);
+  ASSERT_EQ(try_cast->RunStage(&input, nullptr, order, 5, out, nulls), 5U);
+  EXPECT_EQ(nulls[4], 1U);
+}
+
 TEST(JitTest, MixedBranchPromotesCheckedIntegersOnlyAtTheJoin) {
   using enum LambScalar::Kind;
   using ValueType::kDouble;

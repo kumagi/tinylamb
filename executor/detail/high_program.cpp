@@ -13,6 +13,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
+#include "common/string_util.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -21,6 +22,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
@@ -53,12 +55,23 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     std::vector<int64_t>* bound) {
   if (!expression || (expression->Type() != TypeTag::kUnaryExp &&
                       expression->Type() != TypeTag::kBinaryExp &&
+                      expression->Type() != TypeTag::kCastExp &&
                       expression->Type() != TypeTag::kCaseExp &&
                       expression->Type() != TypeTag::kFunctionCallExp))
     return {};
   Item item{output};
   auto& code = item.program.code;
   std::vector<int64_t> literals;
+  auto boolean = [&](const LambScalar::Inst& value) {
+    return LambScalar::Predicate(value) ||
+           (value.kind == LambScalar::Kind::kInput &&
+            schema.GetColumn(item.inputs[value.lhs]).IsBool());
+  };
+  auto null_literal = [](const Expression& e) {
+    return e && e->Type() == TypeTag::kConstantValue &&
+           !dynamic_cast<const ParameterSlot*>(e.get()) &&
+           e->AsConstantValue().GetValue().IsNull();
+  };
   // Emit in SQL evaluation order. In particular, a NULL sibling cannot
   // suppress an earlier overflowing intermediate.
   auto emit = [&](auto&& self, const Expression& expr) -> bool {
@@ -89,6 +102,27 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
+    } else if (expr->Type() == TypeTag::kCastExp) {
+      using enum LambScalar::Kind;
+      const auto& cast = expr->AsCastExpression();
+      // TargetValueType alone also covers BOOL, narrow and unsigned
+      // integer widths, and casts that round through FLOAT32.
+      const auto target = AsciiToUpper(cast.TargetTypeName());
+      if (target != "INT64" && target != "DOUBLE" && target != "FLOAT64")
+        return false;
+      const auto type = cast.TargetValueType();
+      if (null_literal(cast.Child())) {
+        code.push_back({kNull, 0, 0, {}, type});
+        return true;
+      }
+      if (!self(self, cast.Child()) || code.size() >= UINT32_MAX ||
+          boolean(code.back()) || !LambScalar::CanCast(code.back().type, type))
+        return false;
+      code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,
+                      static_cast<uint32_t>(code.size() - 1),
+                      0,
+                      {},
+                      type});
     } else if (expr->Type() == TypeTag::kUnaryExp) {
       const auto& unary = expr->AsUnaryExpression();
       if (!self(self, unary.Child())) return false;
@@ -143,18 +177,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       bool mixed = false;
       auto arm = [&](const Expression& e) {
         if (code.size() >= UINT32_MAX) return false;
-        if (!e || (e->Type() == TypeTag::kConstantValue &&
-                   !dynamic_cast<const ParameterSlot*>(e.get()) &&
-                   e->AsConstantValue().GetValue().IsNull())) {
+        if (!e || null_literal(e)) {
           code.push_back({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
         if (!self(self, e)) return false;
         const auto& value = code.back();
-        if (LambScalar::Predicate(value) ||
-            (value.kind == kInput &&
-             schema.GetColumn(item.inputs[value.lhs]).IsBool()))
-          return false;
+        if (boolean(value)) return false;
         if (type == ValueType::kNull) type = value.type;
         mixed |= type != value.type;
         const auto common = LambScalar::BranchResult(type, value.type);

@@ -40,7 +40,9 @@ struct LambScalar {
     kCallBuiltin,
     kIfError,
     kIsError,
-    kNullIfError
+    kNullIfError,
+    kCast,
+    kSafeCast
   };
   struct Inst {
     // Keep the four byte-sized tags together so a full registry ID fits
@@ -92,6 +94,15 @@ struct LambScalar {
   [[nodiscard]] static bool HandlesError(Kind kind) noexcept {
     return kind == Kind::kIfError || kind == Kind::kIsError ||
            kind == Kind::kNullIfError;
+  }
+  // SAFE_CAST handles only a conversion failure, never a child error.
+  [[nodiscard]] static bool IsCast(Kind kind) noexcept {
+    return kind == Kind::kCast || kind == Kind::kSafeCast;
+  }
+  [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
+    using enum ValueType;
+    return (from == kInt64 && to == kDouble) ||
+           (from == kDouble && to == kInt64);
   }
   // A verified control-flow program is a postorder tree. Index zero
   // cannot be a parent. Numeric DAGs without control flow need no map.
@@ -210,7 +221,8 @@ struct LambScalar {
     // postorder for these trees only. Numeric DAGs may still share operands.
     const bool tree = HasShortCircuit();
     auto first = [&](uint32_t node) {
-      while (HandlesError(code[node].kind) || code[node].kind == Kind::kUnary ||
+      while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
+             code[node].kind == Kind::kUnary ||
              code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
@@ -237,6 +249,13 @@ struct LambScalar {
               code[inst.lhs].type == ValueType::kDate ||
               inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
                                                         : code[inst.lhs].type))
+            return false;
+          break;
+        case Kind::kCast:
+        case Kind::kSafeCast:
+          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
+              (tree && inst.lhs != id - 1) || Predicate(code[inst.lhs]) ||
+              !CanCast(code[inst.lhs].type, inst.type))
             return false;
           break;
         case Kind::kCallBuiltin:
@@ -300,7 +319,7 @@ struct LambScalar {
       ++id;
     }
     return inputs != 0 &&
-           (HandlesError(code.back().kind) ||
+           (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kBinary ||
