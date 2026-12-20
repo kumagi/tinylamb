@@ -1742,15 +1742,26 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
     : cold{item, std::move(literals), {}} {
   static_assert(kMaxPackedColumns <= TypedColumnSelection::kMaxColumns);
   if (!JitInt64Kernels::Available()) return;
+  // The planner can already have installed these same peeks. Require an
+  // exact match against those derived from the worker predicate, including
+  // physical slot, comparison and literal, before replacing any row checks.
+  const auto peeks = std::span(scan.peek_compares_);
+  const auto implied = peeks.subspan(scan.base_peek_compare_count_);
+  for (const auto& peek : peeks.first(scan.base_peek_compare_count_))
+    if (std::ranges::find(implied, peek) == implied.end()) return;
   input_columns.reserve(item.inputs.size());
   size_t count = 0;
   for (const auto& inst : item.program.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
-    if (inst.type != ValueType::kInt64) return;
+    if (!JitPackedLayout::Supports(inst.type)) return;
     const auto column = item.inputs[inst.lhs];
     if (column >= scan.OutputColumnCount()) return;
     const auto slot = scan.TableColumnSlot(column);
-    if (slot >= scan.table_->GetSchema().ColumnCount()) return;
+    const auto& schema = scan.table_->GetSchema();
+    if (slot >= schema.ColumnCount() ||
+        schema.GetColumn(slot).Type() != inst.type ||
+        schema.GetColumn(slot).IsUnsigned())
+      return;
     size_t index = 0;
     while (index < count && slots[index] != slot) ++index;
     if (index == count) {
@@ -2742,7 +2753,7 @@ std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
 namespace {
 std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
                                             uint32_t r0, size_t take) {
-  if (cb.type != ValueType::kInt64 || cb.is_unsigned ||
+  if (!JitPackedLayout::Supports(cb.type) || cb.is_unsigned ||
       (cb.has_null && cb.Nulls().size() < r0 + take))
     return std::nullopt;
   PaxPackedView view{};
@@ -2795,6 +2806,8 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   size_t n = take;
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& cb = *columns[i];
+    if (cb.type != table_->GetSchema().GetColumn(predicate->slots[i]).Type())
+      return false;
     auto sub = ScanPackedView(cb, r0, take);
     if (!sub) return false;
     auto& view = views[i];
@@ -3601,21 +3614,21 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     }
     const auto avail =
         static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
-    size_t direct_take = std::min(avail, chunk_cap);
-    bool direct = TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor,
-                                              direct_take, &w.filter_sel);
+    size_t direct_take = std::min({avail, remaining, chunk_cap});
+    bool direct = false;
+    if (const auto cols = CompressedFilterColumns(); !cols.empty()) {
+      std::array<const LSTableColumnBlock*, kMaxPackedColumns> keys{};
+      for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
+      ASSIGN_OR_RETURN(bool, compressed,
+                       TryFilterPackedColumns(
+                           ctx, std::span(keys).first(cols.size()),
+                           w.lstable_row_cursor, direct_take, &w.filter_sel));
+      direct = compressed;
+    }
     if (!direct) {
-      direct_take = std::min(direct_take, remaining);
-      if (const auto cols = CompressedFilterColumns(); !cols.empty()) {
-        std::array<const LSTableColumnBlock*, kMaxPackedColumns> keys{};
-        for (size_t i = 0; i < cols.size(); ++i)
-          keys[i] = &blk.columns[cols[i]];
-        ASSIGN_OR_RETURN(bool, compressed,
-                         TryFilterPackedColumns(
-                             ctx, std::span(keys).first(cols.size()),
-                             w.lstable_row_cursor, direct_take, &w.filter_sel));
-        direct = compressed;
-      }
+      direct_take = std::min(avail, chunk_cap);
+      direct = TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor,
+                                           direct_take, &w.filter_sel);
     }
     if (direct) {
       const size_t sel_n = w.filter_sel.size();
@@ -3837,6 +3850,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
       TypedColumnSelection selection;
       selection.columns = CompressedFilterColumns();
       if (!selection.columns.empty()) {
+        // A packed binding proves coverage of the complete peek list.
+        selection.covered_peeks = &peek_compares_;
         selection.rows = &w.filter_sel;
         selection.select =
             [this, ctx](std::span<const LSTableColumnBlock* const> keys,

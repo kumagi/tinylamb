@@ -687,19 +687,21 @@ OptK JitInt64Kernels::CompilePackedSelection(
     return std::nullopt;
   for (const auto& layout : layouts)
     if (layout.bits > 64) return std::nullopt;
-  array<bool, kMaxPackedColumns> used{};
+  array<ValueType, kMaxPackedColumns> used{};
   size_t inputs = 0;
   for (const auto& inst : predicate.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
-    if (inst.type != ValueType::kInt64 || inst.lhs != inputs ||
+    if (!JitPackedLayout::Supports(inst.type) || inst.lhs != inputs ||
         inputs >= input_columns.size() ||
         input_columns[inputs] >= layouts.size())
       return std::nullopt;
-    used[input_columns[inputs++]] = true;
+    auto& type = used[input_columns[inputs++]];
+    if (type != ValueType::kNull && type != inst.type) return std::nullopt;
+    type = inst.type;
   }
   if (inputs != input_columns.size() ||
-      std::count(used.begin(), used.end(), true) !=
-          static_cast<ptrdiff_t>(layouts.size()))
+      std::find(used.begin(), used.begin() + layouts.size(),
+                ValueType::kNull) != used.begin() + layouts.size())
     return std::nullopt;
   return Impl::Compile({}, &predicate, layouts, input_columns);
 }

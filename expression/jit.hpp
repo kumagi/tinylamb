@@ -81,6 +81,11 @@ class JitBranchlessProgram;
 // One unsigned FOR delta or dictionary index per row. Zero bits means
 // code zero for all rows and requires no packed data.
 struct JitPackedLayout {
+  // DATE shares the signed word representation. LambScalar keeps its
+  // distinct domain through decoding and comparison.
+  static constexpr bool Supports(ValueType type) noexcept {
+    return type == ValueType::kInt64 || type == ValueType::kDate;
+  }
   uint8_t bits{};
   bool msb_first{};
   bool dictionary{};
@@ -105,7 +110,7 @@ class JitInt64Kernels {
   [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter);
-  // Map each INT64 input occurrence to one physical column.
+  // Map each signed INT64 or DATE input occurrence to one physical column.
   static std::optional<JitInt64Kernels> CompilePackedSelection(
       const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
       std::span<const uint8_t> input_columns);

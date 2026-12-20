@@ -91,6 +91,9 @@ struct TypedColumnSelection {
                                uint32_t, size_t&, std::vector<uint32_t>*)>
       select;
   bool applied{};
+  // Non-null only when select implements every predicate in this exact
+  // list. The iterator still uses it for zone maps and on callback decline.
+  const std::vector<IntegerPeekCompare>* covered_peeks{};
 };
 
 // Schema-typed row batch decoded from page images (no trailing sentinel on

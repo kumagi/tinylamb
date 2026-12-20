@@ -2555,7 +2555,9 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
     std::array<const LSTableColumnBlock*, TypedColumnSelection::kMaxColumns>
         keys{};
     size_t resolved = 0;
-    if (selection && (count == 0 || selection->applied) && all &&
+    if (selection && (count == 0 || selection->applied) &&
+        (all || (peek_compares_ && selection->covered_peeks == peek_compares_ &&
+                 FullScanInternal::HasNoRowFilters(*this))) &&
         selection->rows && selection->select &&
         selection->columns.size() <= keys.size()) {
       for (auto slot : selection->columns) {

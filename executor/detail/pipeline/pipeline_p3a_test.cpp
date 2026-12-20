@@ -2607,7 +2607,8 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
 }
 
-void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
+void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
+                              bool dates = false) {
   SCOPED_TRACE(scheme);
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
   ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", scheme);
@@ -2615,10 +2616,10 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("scan_for_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
-  const Schema schema(
-      "t", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
-            Column("k2", ValueType::kInt64), Column("k4", ValueType::kInt64),
-            Column("id", ValueType::kInt64)});
+  const auto type = dates ? ValueType::kDate : ValueType::kInt64;
+  const Schema schema("t", {Column("k0", ValueType::kInt64), Column("k1", type),
+                            Column("k2", type), Column("k4", ValueType::kInt64),
+                            Column("id", ValueType::kInt64)});
   {
     auto writer = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
@@ -2629,8 +2630,14 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
       };
       // Exercise unsigned offsets above the sign bit of each packed width.
       // The two predicate columns have different NULL maps and run ends.
-      const Row row({key(6, 6), i % 11 ? Value(i % 3 ? 5 : 250) : Value(),
-                     key(-9000, 50000), key(-1000000000, 1800000000),
+      const auto typed = [dates](Value value) {
+        return dates && !value.IsNull()
+                   ? Value::DateFromDays(value.value.int_value)
+                   : value;
+      };
+      const Row row({key(6, 6),
+                     typed(i % 11 ? Value(i % 3 ? 5 : 250) : Value()),
+                     typed(key(-9000, 50000)), key(-1000000000, 1800000000),
                      i % 13 ? Value(i) : Value()});
       ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
     }
@@ -2661,7 +2668,8 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
   };
   for (const auto [col, keys] : {Case{0, 1}, Case{1, 1}, Case{2, 1}, Case{3, 1},
                                  Case{2, 2}, Case{2, 3}}) {
-    if ((lazy && col != 2) || (keys == 3 && std::string_view(scheme) != "for"))
+    if ((dates && (col != 2 || keys > 2)) || (lazy && col != 2) ||
+        (keys == 3 && std::string_view(scheme) != "for"))
       continue;
     SCOPED_TRACE(keys);
     SCOPED_TRACE(static_cast<int>(widths[col]));
@@ -2692,13 +2700,22 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
     if (keys >= 2) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k1"));
     if (keys == 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
     const auto predicate =
-        BinaryExpressionExp(BinaryExpressionExp(sum, kAdd, k), kGreaterThan,
-                            ConstantValueExp(Value(keys == 1 ? 10 : 100010)));
+        dates ? BinaryExpressionExp(
+                    k, kLessThan,
+                    keys == 1 ? ConstantValueExp(Value::DateFromDays(0))
+                              : ColumnValueExp("k1"))
+              : BinaryExpressionExp(
+                    BinaryExpressionExp(sum, kAdd, k), kGreaterThan,
+                    ConstantValueExp(Value(keys == 1 ? 10 : 100010)));
     std::vector<Expression> clauses{predicate};
     auto filter = relational_detail::CompileScanFilter(
         clauses, projected, nullptr, /*compile_residual=*/false);
     PipelineContext ctx(&reader, QueryMemoryGrant{});
-    ParallelTableScanSource scan(&table, projected, slots);
+    // Match a planner-installed date peek in addition to the worker's
+    // own copy. Mixed blocks cannot satisfy this by min/max alone.
+    std::vector<IntegerPeekCompare> peeks;
+    if (dates && keys == 1) peeks.push_back({col, kLessThan, 0});
+    ParallelTableScanSource scan(&table, projected, slots, std::move(peeks));
     scan.SetRowFilter(std::move(clauses), std::move(filter), {});
 
     std::vector<std::pair<RowPosition, Row>> expected, actual;
@@ -2737,6 +2754,11 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
     EXPECT_EQ(ctx.lamb_dict_jit_batches.load() > 0, use_jit && dictionary);
   }
   ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(PipelineP3aTest, DateSelectionMatchesAstAcrossPackedBlocks) {
+  CheckProjectedPackedScan("for", false, true);
+  CheckProjectedPackedScan("BITWEAVE", true, true);
 }
 
 TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {

@@ -1886,8 +1886,7 @@ constexpr bool kIsLittleEndian = (std::endian::native == std::endian::little);
 // Byte deltas borrow the pinned mapping. Width zero carries the value in
 // the directory and is independent of byte order.
 bool PreserveFor(const Meta& m, bool mapped) {
-  return m.type == ValueType::kInt64 && !m.is_unsigned &&
-         m.encoding == Enc::kFor &&
+  return IsIntLikeType(m.type) && !m.is_unsigned && m.encoding == Enc::kFor &&
          (m.for_width == 0 ||
           (mapped && kIsLittleEndian &&
            (m.for_width == 1 || m.for_width == 2 || m.for_width == 4)));

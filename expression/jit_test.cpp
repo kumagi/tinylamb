@@ -2351,6 +2351,88 @@ std::vector<uint8_t> PackUnsignedCodes(std::span<const uint64_t> codes,
 
 }  // namespace
 
+TEST(JitTest, PackedDateSelectionMatchesFlatAndClampsSignedDays) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using ValueType::kDate;
+  using Op = BinaryOperation;
+  const LambScalar predicate{{{kInput, 0, 0, {}, kDate},
+                              {kLiteral, 0, 0, {}, kDate},
+                              {kBinary, 0, 1, Op::kLessThan}}};
+  auto flat = JitInt64Kernels::CompileSelection(predicate);
+  auto packed = JitInt64Kernels::CompilePackedSelection(
+      predicate, std::array{JitPackedLayout{64, true}}, kSinglePackedColumn);
+  ASSERT_TRUE(flat && packed);
+  // A signed FOR base plus unsigned deltas can span the full word.
+  constexpr int64_t days[] = {INT64_MIN, kDateMinDays, -1,        0,
+                              1,         kDateMaxDays, INT64_MAX, -7};
+  constexpr size_t n = std::size(days);
+  constexpr uint64_t null_mask = 1ULL << (n - 1);
+  const LambScalar::Input inputs[] = {{days, &null_mask}};
+  std::array<uint64_t, n + 1> codes{};
+  std::array<uint8_t, n> nulls{};
+  for (size_t i = 0; i < n; ++i) {
+    codes[i + 1] =
+        static_cast<uint64_t>(days[i]) - static_cast<uint64_t>(INT64_MIN);
+    nulls[i] = (null_mask >> i) & 1;
+  }
+  const auto bytes = PackUnsignedCodes(codes, 64, true);
+  JitPackedInput columns[] = {{bytes, 1, nulls.data(), INT64_MIN}};
+  uint32_t rows[n], reference[n];
+
+  for (int64_t cutoff : days) {
+    const auto expected =
+        flat->RunSelection(inputs, &cutoff, nullptr, n, reference);
+    ASSERT_LE(expected, n);
+    ASSERT_EQ(packed->RunPackedSelection(columns, n, &cutoff, rows), expected);
+    size_t kept = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const auto result = TryEvaluateBinary(
+          Op::kLessThan, nulls[i] ? Value() : Value::DateFromDays(days[i]),
+          Value::DateFromDays(cutoff));
+      ASSERT_TRUE(result.HasValue());
+      if (result.Value().IsNull() || !result.Value().Truthy()) continue;
+      ASSERT_LT(kept, expected);
+      EXPECT_EQ(rows[kept], reference[kept]);
+      EXPECT_EQ(rows[kept++], i);
+    }
+    EXPECT_EQ(kept, expected);
+  }
+  columns[0].codes = std::span(bytes).first(bytes.size() - 1);
+  EXPECT_EQ(packed->RunPackedSelection(columns, n, days, rows), UINT64_MAX);
+}
+
+TEST(JitTest, PackedDateGuardMasksOnlySkippedArithmeticOverflow) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const LambScalar predicate{{{kInput, 0, 0, {}, ValueType::kDate},
+                              {kLiteral, 0, 0, {}, ValueType::kDate},
+                              {kBinary, 0, 1, Op::kLessThan},
+                              {kInput, 1},
+                              {kLiteral, 1},
+                              {kBinary, 3, 4, Op::kAdd},
+                              {kLiteral, 2},
+                              {kBinary, 5, 6, Op::kGreaterThan},
+                              {kBinary, 2, 7, Op::kAnd}}};
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
+      predicate, std::array{JitPackedLayout{0}}, std::array<uint8_t, 2>{0, 0}));
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto kernel = JitInt64Kernels::CompilePackedSelection(
+      predicate, std::array{JitPackedLayout{0}, JitPackedLayout{0}},
+      std::array<uint8_t, 2>{0, 1});
+  ASSERT_TRUE(kernel);
+  JitPackedInput columns[] = {{{}, 0, nullptr, 0}, {{}, 0, nullptr, INT64_MAX}};
+  const int64_t literals[] = {0, 1, 0};
+  uint32_t rows[1];
+
+  EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), 0U);
+  columns[0].base = -1;
+  EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), UINT64_MAX);
+  const uint8_t nulls[] = {1};
+  columns[0].nulls = nulls;
+  EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), UINT64_MAX);
+}
+
 TEST(JitTest, PackedSelectionChecksEveryLayoutAndInputIndex) {
   using enum LambScalar::Kind;
   const LambScalar predicate{{{kInput, 0},

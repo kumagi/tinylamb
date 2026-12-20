@@ -2362,14 +2362,16 @@ TEST(TlcsFileTest, SignedForCachesKeepMappedDeltasAndConstants) {
       {Column("constant", ValueType::kInt64),
        Column("small", ValueType::kInt64), Column("medium", ValueType::kInt64),
        Column("large", ValueType::kInt64), Column("wide", ValueType::kInt64),
-       Column("missing", ValueType::kInt64), u});
+       Column("missing", ValueType::kInt64), u,
+       Column("day", ValueType::kDate)});
   constexpr size_t kRows = 257;
   const auto expected = [](int64_t i) {
     return Row({i % 7 == 0 ? Value() : Value(int64_t{-42}),
                 Value(i % 256 - 200), Value(INT64_MIN + (i * 7 % 257) * 2),
                 i % 11 == 0 ? Value() : Value(INT64_MAX - (256 - i) * 65537),
                 Value(i == 0 ? INT64_MIN : INT64_MAX), Value(),
-                Value(i).WithUnsigned()});
+                Value(i).WithUnsigned(),
+                i % 11 ? Value::DateFromDays(i * 2 - 128) : Value()});
   };
   auto db = Database::Create(prefix).MoveValue();
   page_id_t pid = 0;
@@ -2391,8 +2393,8 @@ TEST(TlcsFileTest, SignedForCachesKeepMappedDeltasAndConstants) {
   db.reset();
 
   const std::string path = prefix + ".db.tlcs." + std::to_string(pid);
-  const std::vector<slot_t> cols{0, 1, 2, 3, 4, 5, 6};
-  constexpr std::array<uint8_t, 7> widths{0, 1, 2, 4, 8, 0, 2};
+  const std::vector<slot_t> cols{0, 1, 2, 3, 4, 5, 6, 7};
+  constexpr std::array<uint8_t, 8> widths{0, 1, 2, 4, 8, 0, 2, 2};
   for (const char* limit : {"67108864", "0"}) {
     SCOPED_TRACE(limit);
     ScopedEnvVar env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", limit);

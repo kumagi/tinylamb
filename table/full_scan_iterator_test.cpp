@@ -2104,6 +2104,45 @@ TEST(FullScanIteratorTypedBatchTest,
   db->DeleteAll();
 }
 
+TEST_F(FullScanIteratorTest, TypedSelectionKeepsIndependentPeeksOnDecline) {
+  ASSERT_NO_FATAL_FAILURE(InsertSelectionRows());
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "SampleTable"));
+  const auto store = BuildLSTableStore(reader.txn_, table);
+  ASSERT_NE(store, nullptr);
+  const std::vector<IntegerPeekCompare> peeks{
+      {0, BinaryOperation::kLessThan, 3}};
+  const auto other = peeks;
+  TableScanOptions opts;
+  opts.projection = std::vector<slot_t>{0};
+  opts.peek_compares = &peeks;
+  for (auto covered : {&other, &peeks}) {
+    auto scan = table.BeginFullScan(reader.txn_, opts);
+    std::vector<uint32_t> rows;
+    const slot_t columns[] = {0};
+    bool called = false;
+    TypedColumnSelection selection{
+        .columns = columns,
+        .rows = &rows,
+        .select = [&](std::span<const LSTableColumnBlock* const>, uint32_t,
+                      size_t&, std::vector<uint32_t>*) -> StatusOr<bool> {
+          called = true;
+          return false;
+        },
+        .covered_peeks = covered};
+    TypedCellBatch batch;
+    batch.selection = &selection;
+
+    ASSERT_EQ(scan.DecodeNextTypedBatch(&batch, 8), 3U);
+    EXPECT_EQ(called, covered == &peeks);
+    EXPECT_FALSE(selection.applied);
+    for (size_t i = 0; i < 3; ++i)
+      EXPECT_EQ(batch.cells[i * batch.stride], static_cast<int64_t>(i));
+    EXPECT_FALSE(scan.IsValid());
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+  }
+}
+
 TEST_F(FullScanIteratorTest, TypedSelectionStopsBeforeUnfilteredRows) {
   ASSERT_NO_FATAL_FAILURE(InsertSelectionRows());
   auto reader = db_->BeginReadOnlyContext();
