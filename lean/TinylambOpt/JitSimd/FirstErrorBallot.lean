@@ -365,13 +365,17 @@ theorem share_columns (err : Nat → Nat → Option E) (rows seen : List Nat)
       have next := (extend err rows seen defs ok).trans h
       simp [List.findSome?, step, h, ih _ next]
 
-theorem shared_replay (err : Nat → Nat → Option E) (rows : List Nat)
-    (groups : List (List Nat)) :
-    replay err rows [] (share [] groups) =
-      groups.findSome? (scan err rows) := by
-  have empty : scan err rows [] = none :=
+/-- InterpretStageRows observes success on the shared program before its
+first failing lane. The reference evaluates the original unshared columns
+from the first row. No success assumption about the reference is needed. -/
+theorem shared_replay (err : Nat → Nat → Option E) (passed remaining : List Nat)
+    (groups : List (List Nat))
+    (ok : ∀ defs ∈ share [] groups, scan err passed defs = none) :
+    replay err remaining [] (share [] groups) =
+      groups.findSome? (scan err (passed ++ remaining)) := by
+  have empty : scan err (passed ++ remaining) [] = none :=
     List.findSome?_eq_none_iff.mpr fun _ _ => rfl
-  exact (ordered _ _ _ _ empty).trans (share_columns _ _ _ _ empty)
+  exact (from_first_failure _ _ _ _ ok).trans (share_columns _ _ _ _ empty)
 
 end ProjectionReplay
 
