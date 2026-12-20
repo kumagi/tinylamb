@@ -85,7 +85,11 @@ TEST(PipelineP3aTest, FullOuterKeepsLeftPositionsThroughTupleSpill) {
         ASSERT_SUCCESS(build.Combine(&ctx));
         ASSERT_TRUE(build.Finalize(&ctx).HasValue());
         ASSERT_EQ(jc->spilled, spill);
-        if (!spill) ASSERT_TRUE(jc->tuple_index_ready);
+        if (!spill) {
+          ASSERT_TRUE(jc->tuple_index_ready);
+          ASSERT_SUCCESS(build.OnSpillRequested(&ctx));
+          ASSERT_EQ(jc->BuildRowCount(), batch.PhysicalSize());
+        }
         auto source = std::make_shared<ChunkVectorSource>(
             std::vector<DataChunk>{build_left ? right : left}, "Probe");
         OocAdaptiveHashProbeSource probe(jc, source, {});
@@ -206,6 +210,8 @@ TEST(PipelineP3aTest, FullOuterKeepsLeftPositionsWhenTupleWorkersDemote) {
   ASSERT_TRUE(build.Finalize(&ctx).HasValue());
   EXPECT_FALSE(jc->tuple_index_ready);
   EXPECT_FALSE(jc->spilled);
+  ASSERT_SUCCESS(build.OnSpillRequested(&ctx));
+  EXPECT_EQ(jc->BuildRowCount(), 4U);
   jc->ReleaseResidentMemory();
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }

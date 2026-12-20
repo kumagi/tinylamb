@@ -974,8 +974,10 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
   DataChunk input(schema);
   for (int64_t i = 0; i < 128; ++i) input.Append(Row({Value(i), Value(i + 1)}));
 
-  for (bool tuple : {false, true}) {
-    SCOPED_TRACE(tuple);
+  for (const auto& [tuple, reclaim] :
+       {std::pair{false, false}, std::pair{true, false}, std::pair{false, true},
+        std::pair{true, true}}) {
+    SCOPED_TRACE(testing::Message() << tuple << "/" << reclaim);
     ASSIGN_OR_ASSERT_FAIL(
         QueryMemoryGrant, grant,
         QueryMemoryCoordinator::Global().AcquireGrant(192U << 10, 192U << 10));
@@ -1000,7 +1002,8 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
 
     {
       Transaction::ScopedThreadStatementDeadline expired(1);
-      EXPECT_EQ(sink.Finalize(&ctx).GetStatus().GetCode(),
+      EXPECT_EQ(reclaim ? sink.OnSpillRequested(&ctx).GetCode()
+                        : sink.Finalize(&ctx).GetStatus().GetCode(),
                 StatusCode::kQueryCanceled);
     }
 
@@ -1012,6 +1015,11 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
     EXPECT_EQ(join->build_chunk.has_value(), !tuple);
     EXPECT_EQ(join->BuildRowCount(), input.Size());
 
+    if (reclaim) {
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+      EXPECT_EQ(join->BuildRowCount(), 0U);
+      EXPECT_FALSE(join->finalized);
+    }
     ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
 
     ASSERT_TRUE(join->spilled);

@@ -3828,6 +3828,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
 }
 
 Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx) {
+  // Finalize transfers ownership to the probe, including the hash index.
+  if (join_ctx_->finalized) return Status::kSuccess;
   if (!workers_.empty()) {
     for (size_t wi = 0; wi < workers_.size(); ++wi) {
       RETURN_IF_FAIL(OnSpillRequested(ctx, wi));
@@ -3836,7 +3838,7 @@ Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   if (!partition_.Partitioned()) {
-    if (!join_ctx_->build_rows.empty()) {
+    if (join_ctx_->BuildRowCount() != 0) {
       RETURN_IF_FAIL(TransitionToSpill(ctx, /*allow_hybrid_p0=*/false));
     }
   } else if (hybrid_p0_active_) {

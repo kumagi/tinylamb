@@ -241,6 +241,8 @@ RANGE・GROUPS の COUNT、符号付き整数 SUM、整数・日付の MIN・MAX
 
 [RowMapping](../../expression/selection_vector.hpp) は連続範囲とインデックス列を同じ方法で参照し、`kNullRowIndex` で外部結合の NULL 拡張スロットを表す。`ComposeRowMapping` は範囲・疎選択・重複・並べ替え・NULL 拡張を一度に合成する。JoinMatches の左右は入力ごとの論理行番号であり、入力選択との合成を一度だけ行う。辞書、定数、通常の列は UnifiedVectorFormat で参照でき、`ColumnVector::Generation()` と `UnifiedVectorFormat::IsValid()` により `Reset()` 後の借用参照を検出できる。圧縮ブロックの範囲を選ぶ際にも行の対応を使う。全コーデックの展開を省略できるわけではない。
 
+ハッシュ構築では Combine 後から Finalize まで、行・列・タプルのどの形式でも退避要求を受け付ける。Finalize 後は探索側が公開済みの表と索引を所有し、構築側への退避要求では書き換えない。
+
 FULL OUTER JOIN の `RowPosition` は左入力の位置を表す。右だけがある出力では無効位置を返す。左を構築する場合はタプルの末尾に位置を保持し、その領域を含む行幅で予算を計算する。ワーカーの統合、行形式への変換、退避と再分割でもキーと位置を同じ順で移す。右を構築する場合は左のプローブ入力から取得する。
 
 `OocQueryScope` は実体化とコピーの計測として `selection_compactions` / `compacted_rows` / `compacted_bytes`（`DataChunk::MaterializeSelection` の出力バッファの使用バイト数）、`copied_bytes`（バッチの Gather、結合 Gather、Slice で増えた出力バッファの使用バイト数）、`row_conversions`（`DataChunk::RowAt` の変換行数）を集計し、EXPLAIN ANALYZE と Dump では未計測の項目をゼロ表示しない。コピーのうち行対応を解決して書き込んだ分が `materialized_bytes`、そのうち選択を詰めた分が `compacted_bytes` で、これらの数値は加算しない。列の値・文字列スライス・辞書コード・NULL ビットマップと行位置が対象で、共用する辞書本体、文字列の参照先、未使用の予約容量は含めない。`decoded_bytes` は TLCS のブロック列のデコードで生成した数値、辞書コード、文字列本体、終端オフセット、NULL 配列の使用バイト数。選択行だけをデコードした場合も生成したバッファを数える。キャッシュヒット、圧縮入力の読み込み量、単一行取得の Value は含めない。各値は対象ステートメントとその子フレームで累積する。
