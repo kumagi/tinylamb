@@ -6,6 +6,59 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR text stages and Cascades merge, native TPC-H SF1
+
+Each step compares two binaries on CPUs 0–7 in ABBA order. Each pass runs
+all 22 queries once cold and three times warm. Times sum the per-query
+median of six warm samples (`ms - prepare_ms`, including collection).
+Ratios divide candidate time by baseline time. Drop-1 removes the largest
+speedup. The merge uses separate compact loads of identical data with
+TLSTATS v5 and v6. The direct comparison uses the same two loads.
+Adjacent expression pairs share the corresponding compact database.
+
+Successive revisions are `435861d5`, `11004f0b` (branches), `68e86403`
+(substring), `89d0ad08` (merge), and `108eb213` (IN plus cancellation
+and projected branch key fixes). Direct compares `68e86403` to `108eb213`.
+
+| Step | Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS MiB | Session geo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Branches | 1 | 3584.4 → 3602.3 | 1.009 | 1.007 | 1.032 | 7 | 1.020 | 1478.3 → 1478.3 | 0.96x |
+| Branches | 8 | 685.8 → 684.3 | 0.984 | 0.971 | 1.068 | 14 | 0.992 | 1443.9 → 1446.7 | 0.90x |
+| Substring | 1 | 3632.6 → 3622.5 | 0.987 | 0.997 | 1.028 | 12 | 0.997 | 1478.1 → 1477.8 | 0.98x |
+| Substring | 8 | 725.4 → 720.0 | 1.016 | 0.991 | 1.323 | 15 | 1.027 | 1444.8 → 1443.0 | 1.22x |
+| Merge | 1 | 3687.7 → 3520.1 | 0.976 | 0.997 | 1.016 | 13 | 0.992 | 1484.0 → 1480.5 | 1.01x |
+| Merge | 8 | 949.1 → 995.5 | 1.045 | 1.077 | 1.317 | 8 | 1.068 | 1444.3 → 1443.8 | 1.00x |
+| IN | 1 | 3740.4 → 3683.8 | 0.968 | 0.988 | 1.012 | 12 | 0.980 | 1479.4 → 1480.7 | 0.72x |
+| IN | 8 | 975.4 → 938.5 | 0.946 | 0.945 | 1.115 | 17 | 0.960 | 1446.3 → 1427.9 | 0.60x |
+| Direct | 1 | 4507.1 → 4215.5 | 0.951 | 0.990 | 1.028 | 16 | 0.963 | 1483.2 → 1479.1 | — |
+| Direct | 8 | 800.4 → 748.0 | 0.930 | 0.969 | 1.126 | 14 | 0.945 | 1439.4 → 1437.2 | — |
+
+All ordered results matched (float relative and absolute tolerance 1e-8)
+with zero reported spill bytes. Session geo uses the six 250k-row compact
+SQL session cases in `roadmap_bench.py` (2 warmups, 15 repeats).
+The 8T substring session scan/filter/aggregate case rose to 2.33x.
+The branch and substring gains below are specific to the expression probes.
+
+| 4T lineitem probe | Median ms (10 warm samples) | Output |
+|---|---:|---|
+| IF and COALESCE lengths | 817.74 → 122.82 | 86677179, 25717034 |
+| Two and three argument substring lengths | 576.73 → 167.83 | 47789293, 12002430 |
+| Substring and integer membership counts | 353.32 → 115.38 | 618963, 3429302 |
+
+Q22 in the IN comparison fell from 106.70 to 78.26 ms at 1T and 29.70
+to 24.75 ms at 8T. A separate 4T profile counted 220 native selection
+batches, up from zero. The direct 8T comparison still saw Q14 at 1.19x
+and Q5 at 1.14x. Background load varied materially. An earlier 1T run
+during concurrent builds and fuzzing exceeded the 10% gate (5024 → 5538 ms).
+The reported comparisons passed `bench_gate.py`. Compare within each pair.
+
+Non-scale CTest had 6,863 entries, three skips and one WAL eviction
+timeout that passed on retry. Six lints and five 300 s libFuzzer runs
+passed on the final code. The 30-minute OOC campaign (1,542 sessions)
+exposed the projected TopN error, now covered by seed 1109 reduced to
+a single table. Twelve watchdog cases completed with an extended
+per-operation deadline during individual replay.
+
 ## 2026-12-20 — Cascades production wiring (`LO::kApply`, `ordering_required`, DPhyp `ConflictRule`, calibrated heap-fetch cost, idle Auto-ANALYZE)
 
 Branch `opt/cascade-complete` completes production wiring for
