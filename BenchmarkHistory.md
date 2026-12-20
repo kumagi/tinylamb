@@ -6,6 +6,32 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Bounded packed loads in the LambIR LLVM decoder
+
+Compared `533b1ba1` with `1026232b` on CPUs 0–7, native TPC-H SF1. ABBA and BAAB
+each used one cold and three warm iterations per process. Totals sum
+22 per-query medians of 12 warm `ms - prepare_ms` samples including
+result collection. Ratios divide new time by old time. Drop-1 excludes
+the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3450.8 → 3422.8 | 0.992 | 0.986 | 1.014 | 17 | 0.994 | 1482752 → 1482296 |
+| 8 | 650.7 → 648.2 | 0.996 | 1.004 | 1.081 | 11 | 1.006 | 1440488 → 1448284 |
+
+Ordered results agreed across revisions (float tolerance 1e-8), with zero
+reported spill. Scaling was 5.30× → 5.28×. Q1, Q4, Q5, Q15 and Q20 used
+the packed FOR kernel. All five improved slightly at 1T. At 8T Q15 took
+14.86 → 15.86 ms and only Q1 and Q4 improved. Six compact 250k-row SQL
+session cases (two warmups, 15 repeats) gave geomean ratios of 0.96/1.02
+at 1T and 1.26/0.95 at 8T in opposite run orders. Concurrent host load
+and order sensitivity limit conclusions about general throughput.
+
+A separate SF1 lineitem scan summing l_linenumber and counting rows for
+1996–1997 ship dates returned (5476200, 1824882) throughout. Warm ABBA
+medians over 40 samples were 52.40 → 50.14 ms at 1T and 10.30 → 9.28 ms
+at 8T.
+
 ## 2026-12-20 — Short IN lists and text distinctness in LambIR
 
 Native TPC-H SF1 on CPUs 0–7. The first pair compares `e05db8e4` to
