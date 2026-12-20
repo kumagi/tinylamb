@@ -1195,6 +1195,7 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
   }
   const auto opp = [](const Expr& a, const Expr& b, UO o1, UO o2) {
     return ((IsUn(a, o1) && IsUn(b, o2)) || (IsUn(a, o2) && IsUn(b, o1))) &&
+           SafeNoThrow(UnOf(a).Child()) &&
            SamePrintedExpression(UnOf(a).Child(), UnOf(b).Child());
   };
   const auto in_subset = [&sc](const InExpression& sub_in,
@@ -1231,7 +1232,7 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
       const auto ri = li ? ExtractIn(conjs[j]) : nullopt;
       if (opp(conjs[i], conjs[j], UO::kIsTrue, UO::kIsFalse) ||
           opp(conjs[i], conjs[j], UO::kIsNull, UO::kIsNotNull) ||
-          (ri && li->second != ri->second &&
+          (ri && li->second != ri->second && SafeNoThrow(li->first->child_) &&
            SamePrintedExpression(li->first->child_, ri->first->child_) &&
            in_subset(li->second ? *ri->first : *li->first,
                      li->second ? *li->first : *ri->first))) {
@@ -2622,6 +2623,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   props.access_method = opts.access_method;
   if (decorrs.empty() && valid_ord) {
     Cols ordering;
+    std::vector<Str> sort_collations;
     for (const Expr& ord : q.order_expressions_) {
       const ExpressionBase* key = CollationOfExpression(ord) != Collation::kNone
                                       ? plan_detail::UnwrapCollateKey(ord)
@@ -2630,11 +2632,14 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         break;
       }
       ordering.push_back(key->AsColumnValue().GetColumnName());
+      sort_collations.emplace_back(
+          CollationName(CollationOfOrdering({ord}, in_sc)));
     }
     if (ordering.size() == q.order_expressions_.size()) {
       props.ordering = std::move(ordering);
       props.sort_ascending = q.order_ascending_;
       props.sort_nulls_first = q.order_nulls_first_;
+      props.sort_collations = std::move(sort_collations);
       props.collation =
           Str(CollationName(CollationOfOrdering(q.order_expressions_, in_sc)));
     }

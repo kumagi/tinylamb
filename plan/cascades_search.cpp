@@ -251,24 +251,34 @@ std::string PhysOpName(const Plan& plan) {
   const size_t e = t.find_first_of(": \t\r\n", b);
   return t.substr(b, e == std::string::npos ? e : e - b);
 }
-Collation MemoColsCollation(const Memo& m, GroupId cg,
-                            const std::vector<Col>& cols) {
+std::vector<std::string> MemoColsCollations(const Memo& m, GroupId cg,
+                                            const std::vector<Col>& cols) {
   const auto& schemas = m.GetTableSchemas();
   const auto is_ci = [&](const std::string& rel, const std::string& name) {
     const Column* c = FindCol(schemas, rel, name);
     return c && c->GetCollation() ==
                     static_cast<uint8_t>(Collation::kCaseInsensitive);
   };
-  const bool hit = rg::any_of(cols, [&](const Col& col) {
-    if (!col.schema.empty()) {
-      return is_ci(col.schema, col.name);
-    }
-    return cg < m.GroupCount() &&
-           rg::any_of(
-               m.Get(cg).relations,
-               [&](const std::string& r) { return is_ci(r, col.name); });
+  std::vector<std::string> out;
+  out.reserve(cols.size());
+  for (const Col& col : cols) {
+    const bool hit =
+        !col.schema.empty()
+            ? is_ci(col.schema, col.name)
+            : (cg < m.GroupCount() &&
+               rg::any_of(
+                   m.Get(cg).relations,
+                   [&](const std::string& r) { return is_ci(r, col.name); }));
+    out.emplace_back(hit ? CollationName(Collation::kCaseInsensitive) : "");
+  }
+  return out;
+}
+std::string SummaryCollation(const std::vector<std::string>& per_key) {
+  const bool any_ci = rg::any_of(per_key, [](const std::string& s) {
+    return CollationFromName(s) == Collation::kCaseInsensitive;
   });
-  return hit ? Collation::kCaseInsensitive : Collation::kNone;
+  return any_ci ? std::string(CollationName(Collation::kCaseInsensitive))
+                : std::string{};
 }
 std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
                                                  std::vector<PP> base,
@@ -281,12 +291,19 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
     return DistributedJoinRequirements(m, e, props, *ctx.distribution);
   }
   const bool is_topn1 = e.operation == LO::kTopN && base.size() == 1;
-  const bool explicit_coll = is_topn1 && !base[0].collation.empty();
   const auto fill_coll = [&](PP& p) {
-    p.collation = std::string(
-        CollationName(MemoColsCollation(m, e.children[0], p.ordering)));
+    auto inferred = MemoColsCollations(m, e.children[0], p.ordering);
+    if (p.sort_collations.size() < inferred.size()) {
+      p.sort_collations.resize(inferred.size());
+    }
+    for (size_t i = 0; i < inferred.size(); ++i) {
+      if (p.sort_collations[i].empty()) {
+        p.sort_collations[i] = std::move(inferred[i]);
+      }
+    }
+    p.collation = SummaryCollation(p.sort_collations);
   };
-  if (is_topn1 && !base[0].ordering.empty() && !explicit_coll) {
+  if (is_topn1 && !base[0].ordering.empty()) {
     fill_coll(base[0]);
   }
   std::vector<std::vector<PP>> sets{base};
@@ -300,9 +317,10 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
       if (!part[0].sort_nulls_first.empty()) {
         part[0].sort_nulls_first.resize(pfx);
       }
-      if (!explicit_coll) {
-        fill_coll(part[0]);
+      if (!part[0].sort_collations.empty()) {
+        part[0].sort_collations.resize(pfx);
       }
+      part[0].collation = SummaryCollation(part[0].sort_collations);
       sets.push_back(std::move(part));
     }
   }
@@ -310,16 +328,23 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
       OneOf(e.operation, LO::kAggregation, LO::kSort)) {
     auto ord = base;
     ord[0].ordering.clear();
+    ord[0].sort_collations.clear();
     const bool is_sort = e.operation == LO::kSort;
     const auto& ak = e.grouping_sets.empty() ? e.partition_by : e.grouping_sets;
     const size_t n = is_sort ? e.target_list.size() : ak.size();
     for (size_t k = 0; k < n; ++k) {
       const Expr& key = is_sort ? e.target_list[k].expression : ak[k];
-      if (!IsCol(key)) {
+      const Collation kc = CollationOfExpression(key);
+      const ExpressionBase* u = kc != Collation::kNone
+                                    ? plan_detail::UnwrapCollateKey(key)
+                                    : key.get();
+      if (!u || u->Type() != TT::kColumnValue) {
         ord[0].ordering.clear();
+        ord[0].sort_collations.clear();
         break;
       }
-      ord[0].ordering.push_back(ColOf(key));
+      ord[0].ordering.push_back(u->AsColumnValue().GetColumnName());
+      ord[0].sort_collations.emplace_back(CollationName(kc));
     }
     if (!ord[0].ordering.empty()) {
       ord[0].sort_ascending =
@@ -1518,6 +1543,7 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
           return false;
         }
         c.ordering.push_back(u->AsColumnValue().GetColumnName());
+        c.sort_collations.emplace_back(CollationName(kc));
         return true;
       });
       if (all_cols) {

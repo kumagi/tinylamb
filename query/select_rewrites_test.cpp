@@ -2759,6 +2759,145 @@ TEST_F(SelectRewritesTest, TableSamplePreservesGroupByAndHaving) {
   ASSERT_EQ(ties_rows.size(), 2U);
   EXPECT_EQ(ties_rows[0], Value(int64_t{1}));
   EXPECT_EQ(ties_rows[1], Value(int64_t{1}));
+
+  const auto distinct_on_rows = run_vals(
+      "SELECT DISTINCT ON (k) k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "ORDER BY k");
+  ASSERT_EQ(distinct_on_rows.size(), 2U);
+  EXPECT_EQ(distinct_on_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(distinct_on_rows[1], Value(int64_t{2}));
+}
+
+TEST_F(SelectRewritesTest, P0RemainingE2ERegressions) {
+  for (const char* sql : {
+           "CREATE TABLE r7e_dim (id INT64 PRIMARY KEY);",
+           "CREATE TABLE r7e_other (id INT64 PRIMARY KEY);",
+           "CREATE TABLE r7e_fact (id INT64 NOT NULL REFERENCES r7e_dim(id));",
+           "INSERT INTO r7e_dim VALUES (1);",
+           "INSERT INTO r7e_fact VALUES (1);",
+           "CREATE TABLE r7e_emp (id INT64 PRIMARY KEY, "
+           "mgr INT64 NOT NULL REFERENCES r7e_emp(id));",
+           "INSERT INTO r7e_emp VALUES (1, 1), (2, 1);",
+           "CREATE TABLE f2e_a (k INT64);",
+           "CREATE TABLE f2e_b (k INT64);",
+           "CREATE TABLE f2e_c (k INT64);",
+           "INSERT INTO f2e_a VALUES (1), (2);",
+           "INSERT INTO f2e_b VALUES (1), (3);",
+           "INSERT INTO f2e_c VALUES (2), (5);",
+           "CREATE TABLE u1_a (k INT64);",
+           "CREATE TABLE u1_b (k INT64);",
+           "CREATE TABLE u1_c (k INT64);",
+           "INSERT INTO u1_a VALUES (1), (2);",
+           "INSERT INTO u1_b VALUES (1);",
+           "INSERT INTO u1_c VALUES (1);",
+           "CREATE TABLE mc_t (ci STRING COLLATE 'und:ci', bin STRING);",
+           "CREATE INDEX idx_mc_t ON mc_t (ci, bin);",
+           "INSERT INTO mc_t VALUES ('a', 'B'), ('A', 'a'), ('b', 'A');",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  auto run_i64 = [&](const char* sql) {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto r = engine_->Execute(ro, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << ": " << engine_->LastError();
+    std::vector<int64_t> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(row[0].value.int_value);
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+
+  // R7 SQL E2E: aliased empty table must not be eliminated via FK to dim.
+  EXPECT_TRUE(run_i64("SELECT r7e_fact.id FROM r7e_fact "
+                      "JOIN r7e_other AS r7e_dim ON r7e_fact.id = r7e_dim.id")
+                  .empty());
+  EXPECT_EQ(run_i64("SELECT r7e_fact.id FROM r7e_fact "
+                    "JOIN r7e_dim AS d ON r7e_fact.id = d.id"),
+            (std::vector<int64_t>{1}));
+  // Self-join FK positive and negative (with extra predicate on parent).
+  EXPECT_EQ(run_i64("SELECT e.id FROM r7e_emp e "
+                    "JOIN r7e_emp m ON e.mgr = m.id ORDER BY e.id"),
+            (std::vector<int64_t>{1, 2}));
+  EXPECT_TRUE(run_i64("SELECT e.id FROM r7e_emp e "
+                      "JOIN r7e_emp m ON e.mgr = m.id WHERE m.id = 99")
+                  .empty());
+
+  // Pure 3-way ternary predicate graph (no binary edges).
+  EXPECT_EQ(run_i64("SELECT f2e_a.k FROM f2e_a, f2e_b, f2e_c "
+                    "WHERE f2e_a.k + f2e_b.k = f2e_c.k ORDER BY f2e_a.k"),
+            (std::vector<int64_t>{1, 2}));
+
+  // R1 with USING on parenthesized right-hand inner join.
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto r = engine_->Execute(
+        ro,
+        "SELECT u1_a.k, u1_b.k, u1_c.k "
+        "FROM u1_a LEFT JOIN (u1_b JOIN u1_c USING (k)) USING (k) "
+        "ORDER BY u1_a.k");
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<std::tuple<int64_t, bool, bool>> rows;
+    Row row;
+    while (r.Value().Next(&row)) {
+      rows.emplace_back(row[0].value.int_value, row[1].IsNull(),
+                        row[2].IsNull());
+      row = Row();
+    }
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0], std::make_tuple(1, false, false));
+    EXPECT_EQ(rows[1], std::make_tuple(2, true, true));
+  }
+
+  // R8 plan cache hit-kind verification: value-dependent UNION ALL must not
+  // replay a compiled plan across different literal values.
+  {
+    const auto q1 = run_i64(
+        "SELECT k FROM u1_a WHERE k = 1 UNION ALL SELECT k FROM u1_a WHERE k = "
+        "2");
+    const uint64_t replays_before =
+        PlanCacheStats().replays.load(std::memory_order_relaxed);
+    const auto q2 = run_i64(
+        "SELECT k FROM u1_a WHERE k = 1 UNION ALL SELECT k FROM u1_a WHERE k = "
+        "1");
+    const uint64_t replays_after =
+        PlanCacheStats().replays.load(std::memory_order_relaxed);
+    EXPECT_EQ(q1.size(), 2U);
+    EXPECT_EQ(q2, (std::vector<int64_t>{1, 1}));
+    EXPECT_EQ(replays_after, replays_before);
+  }
+
+  // Mixed collation per-key ordering (ci + binary).
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto r = engine_->Execute(
+        ro, "SELECT ci, bin FROM mc_t ORDER BY ci ASC, bin ASC");
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<std::pair<std::string, std::string>> got;
+    Row row;
+    while (r.Value().Next(&row)) {
+      got.emplace_back(row[0].value.varchar_value, row[1].value.varchar_value);
+      row = Row();
+    }
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(got.size(), 3U);
+    // 'a' and 'A' tie under und:ci; binary tie-breaker puts 'B' (0x42) before
+    // 'a' (0x61).
+    EXPECT_EQ(got[0], (std::pair<std::string, std::string>{"a", "B"}));
+    EXPECT_EQ(got[1], (std::pair<std::string, std::string>{"A", "a"}));
+    EXPECT_EQ(got[2], (std::pair<std::string, std::string>{"b", "A"}));
+  }
 }
 
 TEST_F(SelectRewritesTest, StaleIndexLookupRangeAndPostAnalyzeNanOrdering) {

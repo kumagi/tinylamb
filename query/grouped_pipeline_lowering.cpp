@@ -1198,11 +1198,16 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
         const auto off = static_cast<size_t>(ColOffset(gk, core_schema));
         canon.push_back(ColumnValueExp(core_schema.GetColumn(off).Name()));
       }
-      const Collation gc = CollationOfOrdering(canon, core_schema);
-      const Collation cc = core_plan->OrderCollation();
-      const bool coll_ok = (gc == Collation::kCaseInsensitive)
-                               ? (cc == Collation::kCaseInsensitive)
-                               : (cc != Collation::kCaseInsensitive);
+      bool coll_ok = true;
+      for (size_t i = 0; i < canon.size(); ++i) {
+        const Collation gc = CollationOfOrdering({canon[i]}, core_schema);
+        const Collation cc = core_plan->OrderCollationAt(i);
+        if ((gc == Collation::kCaseInsensitive) !=
+            (cc == Collation::kCaseInsensitive)) {
+          coll_ok = false;
+          break;
+        }
+      }
       if (coll_ok &&
           core_plan->IsOrderedBy(canon, vector<bool>(canon.size(), true),
                                  vector<optional<bool>>(canon.size(), true))) {

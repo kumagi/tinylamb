@@ -1813,11 +1813,36 @@ void EmitBipartition(Memo& m, GroupId g, const StrVec& rels, uint64_t mask) {
   m.AddExpression(g, m.NewJoin(rg_, lg));
 }
 
+bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
+  if (g >= m.GroupCount()) {
+    return false;
+  }
+  const Group& grp = m.Get(g);
+  if (!grp.tag.empty() || grp.branch_local || grp.expressions.empty()) {
+    return false;
+  }
+  bool has_base_op = false;
+  for (const LE& expr : grp.expressions) {
+    if (expr.operation == LO::kScan || expr.operation == LO::kJoin ||
+        expr.operation == LO::kCrossJoin) {
+      has_base_op = true;
+      continue;
+    }
+    if (expr.operation == LO::kSelection) {
+      continue;
+    }
+    return false;
+  }
+  return has_base_op;
+}
+
 void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   const StrVec rels = m.Get(g).relations;
   const size_t n = rels.size();
   if (n < 3 || n >= std::numeric_limits<uint64_t>::digits ||
-      !m.Get(g).tag.empty() ||
+      !m.Get(g).tag.empty() || m.Get(g).branch_local ||
+      e.children.size() != 2 || !IsBaseInnerJoinGroup(m, e.children[0]) ||
+      !IsBaseInnerJoinGroup(m, e.children[1]) ||
       !HasCanonicalStoredJoinPred(m, e.children[0], e.children[1], e) ||
       !m.ClaimJoinEnumeration(g)) {
     return;
