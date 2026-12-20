@@ -1463,6 +1463,78 @@ TEST(PipelineP3bTest, SpilledWindowAvgKeepsSignedNumeratorThroughCancellation) {
     EXPECT_EQ(actual[i][3], Value(0.5)) << i;
 }
 
+TEST(PipelineP3bTest, SlidingIntegerAvgAfterEvictionAndExclusion) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("avg_frame_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema input(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema output =
+      input + Schema("w", {Column("avg_v", ValueType::kDouble)});
+  constexpr int64_t large = int64_t{1} << 53;
+  std::vector<Row> rows;
+  const Value pad(std::string(384, 'w'));
+  for (int64_t k = 0; k < 384; ++k) {
+    Value v;
+    if (k % 6 == 0) v = Value(INT64_MAX);
+    if (k % 6 == 1) v = Value(large + 1);
+    if (k % 6 == 2) v = Value(-large);
+    if (k % 6 == 3) v = Value(7);
+    rows.emplace_back(Row({Value(k), v, pad}));
+  }
+  const TestKnobsGuard budget(32ULL << 10, true);
+  for (bool exclude : {false, true}) {
+    SCOPED_TRACE(exclude);
+    auto call = MakeWindowCall(
+        "AVG", {ColumnValueExp("v")},
+        {{.expression = ColumnValueExp("k"),
+          .ascending = true,
+          .nulls_first = std::nullopt}},
+        WindowFrameUnit::kRows,
+        {.type = WindowFrameBoundType::kOffsetPreceding,
+         .offset = ConstantValueExp(Value(exclude ? 2 : 1))},
+        {.type = WindowFrameBoundType::kCurrentRow, .offset = nullptr}, true);
+    if (exclude)
+      std::static_pointer_cast<WindowFunctionCallExpression>(call)->exclusion =
+          WindowFrameExclusion::kCurrentRow;
+    const std::vector<NamedExpression> outputs{{"avg_v", call}};
+    auto sink =
+        std::make_shared<OocWindowSink>(input, output, outputs, true, true);
+    Status status;
+
+    const auto actual =
+        ExecuteSink(output, rows, sink, &status, nullptr, &reader);
+
+    ASSERT_EQ(status, Status::kSuccess);
+    EXPECT_TRUE(sink->Spilled());
+    ASSERT_EQ(actual.size(), rows.size());
+    if (exclude) EXPECT_TRUE(actual.front()[3].IsNull());
+    for (size_t i = exclude; i < rows.size(); ++i) {
+      switch ((i - exclude) % 6) {
+        case 0:
+          EXPECT_EQ(actual[i][3], Value(0x1p63)) << i;
+          break;
+        case 1:
+          EXPECT_EQ(actual[i][3], Value(0x1.004p62)) << i;
+          break;
+        case 2:
+          EXPECT_EQ(actual[i][3], Value(0.5)) << i;
+          break;
+        case 3:
+          EXPECT_EQ(actual[i][3], Value((7 - large) / 2.0)) << i;
+          break;
+        case 4:
+          EXPECT_EQ(actual[i][3], Value(7.0)) << i;
+          break;
+        case 5:
+          EXPECT_TRUE(actual[i][3].IsNull()) << i;
+          break;
+      }
+    }
+  }
+}
+
 TEST(PipelineP3bTest, SpilledWindowKeepsEmptyAndClampedRowsFrames) {
   const std::string prefix = "p3b_window_rows_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
