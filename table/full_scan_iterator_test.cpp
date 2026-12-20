@@ -1049,6 +1049,41 @@ TEST_F(FullScanIteratorTest,
   ASSERT_SUCCESS(fresh.PreCommit());
 }
 
+TEST_F(FullScanIteratorTest, LSTablePreservesCivilDomainsOnNullColumns) {
+  Column dt("dt", ValueType::kVarChar), tm("tm", ValueType::kVarChar),
+      ts("ts", ValueType::kVarChar), txt("txt", ValueType::kVarChar);
+  dt.SetCivilKind(CivilKind::kDatetime);
+  tm.SetCivilKind(CivilKind::kTime);
+  ts.SetTextDomain(TextDomain::kTimestamp);
+  txt.SetTextDomain(TextDomain::kString);
+  const Schema schema("CivilCache", {dt, tm, ts, txt});
+  {
+    auto setup = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "CivilCache"));
+    ASSERT_SUCCESS(table
+                       .Insert(setup.txn_, Row({Value(), Value(), Value(),
+                                                Value("12:34:56")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "CivilCache"));
+
+  const auto store = BuildLSTableStore(reader.txn_, table);
+
+  ASSERT_NE(store, nullptr);
+  ASSERT_TRUE(store->lstable_schema);
+  const auto& cached = *store->lstable_schema;
+  ASSERT_EQ(cached.ColumnCount(), schema.ColumnCount() + 1);
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const auto& column = cached.GetColumn(i + 1);
+    EXPECT_EQ(column.RuntimeSqlTypeName(),
+              schema.GetColumn(i).RuntimeSqlTypeName());
+    EXPECT_EQ(column.GetTextDomain(), schema.GetColumn(i).GetTextDomain());
+  }
+}
+
 TEST_F(FullScanIteratorTest, StringDictionaryKeepsModestEstimatedSavings) {
   // Choose cardinality so encoded_bytes falls in (0.8 * source_bytes,
   // source_bytes) across STL string layouts (libc++ 24, libstdc++ 32, MSVC 48).

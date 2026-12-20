@@ -84,6 +84,8 @@ High IR は入力を代表行で受け取れる `kRuns`、全行の式評価後�
 
 ## 複合型と相関する配列
 
+集合演算の列では型なし NULL を除くすべての入力で一致する TIME・DATETIME の宣言を保持する。LSTable の文字列列への射影でも、全要素が NULL の場合を含めて元の列の日時区分を維持する。
+
 [Column](../../type/column.hpp) は ARRAY の要素と STRUCT のフィールドを子の列として保持する。スキャンや列の別名を含む射影ではスキーマにこの情報を引き継ぐ。永続化の形式と型を推論できない場合の扱いは [値の格納形式](../value_storage.md) を参照。型検査とカタログ更新は C++ の文実行処理で行う。
 
 [DecorrelateGroupedSubqueries](../../query/join_reduction.cpp) は SELECT または WHERE の式内にある ARRAY 副問い合わせについて、内側の表を等値相関キーでグループ化し、ARRAY_AGG の結果を外側の表へ左外部結合する。内側の WHERE 条件は集約前、要素の ORDER BY は集約内に置く。キーが NULL の行は一致せず、集約結果の欠落は要素型が同じ空配列で補う。外側の重複行と配列内の NULL 要素は残る。High IR には通常の filter、reduce、join、map として現れる。

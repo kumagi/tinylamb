@@ -132,14 +132,13 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
         !IsByteStringType(vt)) {
       return std::nullopt;
     }
-    Column col(ColumnName(std::string(c.Name().name)), vt);
-    col.SetInterval(c.IsInterval());
-    col.SetCollation(c.GetCollation());
-    col.SetTextDomain(c.GetTextDomain());
-    if (c.IsVector()) {
-      col.SetVectorDimension(c.VectorDimension());
-    }
-    cols.push_back(std::move(col));
+    ColumnName name(std::string(c.Name().name));
+    // The numeric lanes use the storage type. String lanes retain their
+    // declared domain even when the entire column is NULL.
+    if (IsByteStringType(vt))
+      cols.push_back(c.Projected(std::move(name)));
+    else
+      cols.emplace_back(std::move(name), vt);
   }
   return Schema(std::string(schema.Name()), std::move(cols));
 }
