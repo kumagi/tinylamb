@@ -4464,7 +4464,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               }
               const auto rhs = binary && !integer_arg ? view(right, inst.rhs)
                                                       : std::string_view{};
-              if (inst.builtin == ScalarFunctionId::kConcat || integer_arg) {
+              const bool trim = LambScalar::IsTrim(inst.builtin);
+              if (inst.builtin == ScalarFunctionId::kConcat || integer_arg ||
+                  trim) {
                 const StringSlice* slice;
                 if (repeat) {
                   ASSIGN_OR_RETURN(
@@ -4480,6 +4482,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                                  length->value.int_value)
                                            : std::nullopt));
                   slice = storage().Borrow(part);
+                } else if (trim) {
+                  slice = storage().BorrowResult(
+                      TrimView(lhs, source == ValueType::kBytes, inst.builtin,
+                               binary ? std::optional{rhs} : std::nullopt));
                 } else {
                   if (rhs.empty() && (left.column || left.value))
                     return left.Read();

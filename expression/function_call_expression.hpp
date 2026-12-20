@@ -44,6 +44,12 @@ class FunctionCallExpression;
                                                   std::string_view input,
                                                   std::string_view second = {});
 
+// The result borrows input. An omitted cutset selects whitespace, whereas
+// an explicitly empty cutset preserves the entire input.
+[[nodiscard]] StatusOr<std::string_view> TrimView(
+    std::string_view input, bool bytes, ScalarFunctionId id,
+    std::optional<std::string_view> cutset);
+
 // The view borrows text. BYTE_SUBSTR requires BYTES, while SUBSTR and
 // SUBSTRING choose byte or code point offsets from the input type.
 [[nodiscard]] StatusOr<std::string_view> SubstringView(

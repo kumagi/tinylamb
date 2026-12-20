@@ -192,6 +192,10 @@ struct LambScalar {
            id == ScalarFunctionId::kByteLength ||
            id == ScalarFunctionId::kOctetLength;
   }
+  [[nodiscard]] static bool IsTrim(ScalarFunctionId id) noexcept {
+    using enum ScalarFunctionId;
+    return id == kTrim || id == kLtrim || id == kRtrim;
+  }
   [[nodiscard]] static bool IsSubstring(ScalarFunctionId id) noexcept {
     using enum ScalarFunctionId;
     return id == kSubstr || id == kSubstring || id == kByteSubstr ||
@@ -221,6 +225,7 @@ struct LambScalar {
       return ValueType::kInt64;
     if (SliceInput(input)) {
       using enum ScalarFunctionId;
+      if (IsTrim(builtin) && (!second || *second == input)) return input;
       if (second) {
         if (builtin == kRepeat && *second == ValueType::kInt64) return input;
         if (!SliceInput(*second)) return {};

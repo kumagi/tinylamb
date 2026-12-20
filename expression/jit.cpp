@@ -2042,10 +2042,18 @@ extern "C" const StringSlice* TinylambLiteralSlice(LambStageArena* arena,
 }
 
 // The arena keeps the failure status and owns descriptors and payloads.
-extern "C" const StringSlice* TinylambConcat(LambStageArena* arena,
-                                             uint32_t flags, const void* lhs,
-                                             const void* rhs) noexcept {
+extern "C" const StringSlice* TinylambTextPair(LambStageArena* arena,
+                                               uint32_t operation,
+                                               uint32_t flags, const void* lhs,
+                                               const void* rhs) noexcept {
   const auto left = StageTextView(lhs, flags & 1);
+  const auto id = static_cast<ScalarFunctionId>(operation);
+  // A missing operand selects the default cutset. A supplied empty
+  // string has a descriptor and trims nothing.
+  if (LambScalar::IsTrim(id))
+    return arena->BorrowResult(TrimView(
+        left, flags & 4, id,
+        rhs ? std::optional{StageTextView(rhs, flags & 2)} : std::nullopt));
   const auto right = StageTextView(rhs, flags & 2);
   // A frame literal has no StringSlice descriptor to lend.
   if (right.empty() && !(flags & 1))
@@ -2754,19 +2762,23 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               value = {u.b.CreateIntToPtr(bits, u.ptr), absent};
               break;
             }
-            if (inst.builtin == ScalarFunctionId::kConcat) {
+            if (inst.builtin == ScalarFunctionId::kConcat ||
+                LambScalar::IsTrim(inst.builtin)) {
               auto* slice = u.IfElse(
-                  active, "concat",
+                  active, "text_pair",
                   [&]() -> Val* {
                     auto* sig = llvm::FunctionType::get(
-                        u.ptr, {u.ptr, u.i32, u.ptr, u.ptr}, false);
+                        u.ptr, {u.ptr, u.i32, u.i32, u.ptr, u.ptr}, false);
                     auto* callee = u.b.CreateIntToPtr(
-                        u.I64(reinterpret_cast<uintptr_t>(&TinylambConcat)),
+                        u.I64(reinterpret_cast<uintptr_t>(&TinylambTextPair)),
                         u.ptr);
                     return u.b.CreateCall(
                         sig, callee,
-                        {fn->getArg(6), u.I32(flags), arg.value.bits,
-                         values[inst.rhs].value.bits});
+                        {fn->getArg(6),
+                         u.I32(static_cast<uint32_t>(inst.builtin)),
+                         u.I32(flags), arg.value.bits,
+                         inst.rhs ? values[inst.rhs].value.bits
+                                  : llvm::Constant::getNullValue(u.ptr)});
                   },
                   [&] { return llvm::Constant::getNullValue(u.ptr); });
               // No payload exists on skipped lanes. A missing active result

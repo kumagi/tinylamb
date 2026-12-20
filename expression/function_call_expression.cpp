@@ -2,6 +2,7 @@
 
 #include "expression/function_call_expression.hpp"
 
+#include "common/exception_status.hpp"
 #include "common/platform/process.hpp"
 #include "expression/repeated_text.hpp"
 
@@ -3155,17 +3156,10 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     TRY(CheckRegexArgs(av, av.size(), lbl, false));
     FAIL_IF(av.size() == 2 && av[0].type != av[1].type,
             string(lbl) + " requires matching STRING or BYTES arguments");
-    const bool lead = id != SF::kRtrim, trail = id != SF::kLtrim;
-    const SV s = Sv(av[0]),
-             cut = av.size() == 2 ? Sv(av[1]) : kDefaultTrimCutset;
-    if (IsByt(av[0])) {
-      const size_t st = lead ? std::min(s.find_first_not_of(cut), s.size()) : 0,
-                   en = trail ? s.find_last_not_of(cut) : s.size() - 1;
-      return Value::Bytes((st >= s.size() || en == kNpos || en < st)
-                              ? SV{}
-                              : s.substr(st, en - st + 1));
-    }
-    return Value(string(TrimCodePoints(s, cut, lead, trail)));
+    const bool bytes = IsByt(av[0]);
+    const auto cutset = av.size() == 2 ? optional<SV>(Sv(av[1])) : std::nullopt;
+    LET(SV, part, TrimView(Sv(av[0]), bytes, id, cutset));
+    return bytes ? Value::Bytes(part) : Value(string(part));
   }
   if (id == SF::kReplace) {
     PREP(3, "REPLACE");
@@ -4969,6 +4963,23 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 
 }  // namespace
 
+StatusOr<SV> TrimView(SV input, bool bytes, SF id, optional<SV> cutset) {
+  const bool lead = id != SF::kRtrim, trail = id != SF::kLtrim;
+  const SV cut = cutset.value_or(kDefaultTrimCutset);
+  if (input.empty() || cut.empty()) return input;
+  if (!bytes) {
+    try {
+      return TrimCodePoints(input, cut, lead, trail);
+    } catch (...) {
+      return StatusFromCurrentException("TRIM cutset evaluation failed");
+    }
+  }
+  const size_t begin = lead ? input.find_first_not_of(cut) : 0;
+  const size_t end = trail ? input.find_last_not_of(cut) : input.size() - 1;
+  if (begin == kNpos || end == kNpos) return input.substr(0, 0);
+  return input.substr(begin, end - begin + 1);
+}
+
 StatusOr<SV> SubstringView(SV text, bool bytes, SF id, int64_t start,
                            optional<int64_t> length) {
   const bool byte_fn = id == SF::kByteSubstr;
@@ -5750,7 +5761,8 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
-  if (In(id, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight))
+  if (In(id, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight,
+         SF::kTrim, SF::kLtrim, SF::kRtrim))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

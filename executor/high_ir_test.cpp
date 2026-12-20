@@ -1670,6 +1670,104 @@ TEST(HighProgramTest, TernaryCallValidatesLastOperandAndKeysItsArity) {
   }
 }
 
+TEST(HighProgramTest, TrimStagesRespectUnitsCutsetsAndMaskedArguments) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("cs", ValueType::kVarChar),
+            Column("b", ValueType::kBytes), Column("cb", ValueType::kBytes),
+            Column("n", ValueType::kInt64)});
+  DataChunk input(schema);
+  auto append = [&](const std::string& text, const std::string& cut) {
+    input.Append(Row({Value(std::string(text)), Value(std::string(cut)),
+                      Value::Bytes(text), Value::Bytes(cut), Value(-1)}));
+  };
+  append("\t\u3000\u00a0word\u2003\n", "");
+  append("é🍎è🍎é", "🍎éé");
+  append(std::string("\0a\0b\0", 5), std::string("\0", 1));
+  append("\xff\x80x\x80\xff", "\x80\xff");
+  append("", "x");
+  append("xx", "xx");
+  append("αβ" + std::string(48, 'm') + "ζη", "αβγδεζηθικλμνξ");
+  input.Append(
+      Row({Value(), Value("x"), Value(), Value::Bytes("x"), Value(2)}));
+  input.Append(
+      Row({Value("x"), Value(), Value::Bytes("x"), Value(), Value(1)}));
+  const std::vector<uint32_t> order{6, 3, 0, 7, 1, 4, 8, 2, 5, 0, 6};
+  const auto n = ColumnValueExp("t.n");
+  const auto negative = BinaryExpressionExp(n, BinaryOperation::kLessThan,
+                                            ConstantValueExp(Value(0)));
+
+  for (const auto& [name, id] :
+       {std::pair{"trim", kTrim}, std::pair{"ltrim", kLtrim},
+        std::pair{"rtrim", kRtrim}}) {
+    SCOPED_TRACE(name);
+    for (bool bytes : {false, true}) {
+      SCOPED_TRACE(bytes);
+      const auto type = bytes ? ValueType::kBytes : ValueType::kVarChar;
+      const auto source = ColumnValueExp(bytes ? "t.b" : "t.s");
+      const auto cut = ColumnValueExp(bytes ? "t.cb" : "t.cs");
+      const auto unary = FunctionCallExp(name, {source});
+      const auto binary = FunctionCallExp(name, {source, cut});
+      if (id == kTrim) {
+        const auto row = input.RowAt(0);
+        ASSIGN_OR_ASSERT_FAIL(Value, trimmed, unary->TryEvaluate(row, schema));
+        ASSIGN_OR_ASSERT_FAIL(Value, unchanged,
+                              binary->TryEvaluate(row, schema));
+        EXPECT_EQ(trimmed, bytes ? Value::Bytes("word") : Value("word"));
+        EXPECT_EQ(unchanged, row[bytes ? 2 : 0]);
+      }
+      CheckBuiltinStage(schema, input, unary, order, {}, id, type);
+      CheckBuiltinStage(schema, input, binary, order, {}, id, type);
+      const auto strict =
+          FunctionCallExp(name, {source, FunctionCallExp("left", {cut, n})});
+      CheckBuiltinStage(schema, input,
+                        FunctionCallExp("if", {negative, binary, strict}),
+                        order, {});
+      EXPECT_FALSE(LambProjectionStage::Match(
+          0,
+          FunctionCallExp(name,
+                          {source, ColumnValueExp(bytes ? "t.cs" : "t.cb")}),
+          schema));
+      EXPECT_FALSE(LambProjectionStage::Match(
+          0, FunctionCallExp(name, {source, cut, n}), schema));
+    }
+  }
+}
+
+TEST(HighProgramTest, TrimmedViewsSurviveInputAndTemporaryArenaDestruction) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  const std::string body(96, 'z');
+  for (bool temporary : {false, true}) {
+    const auto arg = temporary ? FunctionCallExp("concat", {s, s}) : s;
+    LambProjectionStage::Bound bound{};
+    auto item = LambProjectionStage::Match(0, FunctionCallExp("trim", {arg}),
+                                           schema, &bound.literals);
+    ASSERT_TRUE(item);
+    bound.stage = *item;
+    for (bool native : {false, true}) {
+      if (native) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(item->program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      ColumnVector result(ValueType::kVarChar);
+      {
+        DataChunk input(schema);
+        input.Append(Row({Value("  " + body + "\t")}));
+        bool attempted = false;
+        ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                              bound.Evaluate(input, schema, &attempted));
+        EXPECT_EQ(attempted, native);
+        result = std::move(out);
+      }
+
+      EXPECT_EQ(result.ValueAt(0),
+                Value(temporary ? body + "\t  " + body : std::string(body)));
+    }
+  }
+}
+
 TEST(HighProgramTest, SubstringStagesRespectUnitsErrorsAndLazyArguments) {
   using Op = BinaryOperation;
   using enum ScalarFunctionId;

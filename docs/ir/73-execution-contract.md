@@ -402,6 +402,8 @@ STRING から INT64・FLOAT64 への変換では、列またはリテラルか�
 
 `LEFT` と `RIGHT` は STRING または BYTES の入力型を保つ。`UTF8_LEFT` と `UTF8_RIGHT` は STRING 専用、`BYTE_LEFT` と `BYTE_RIGHT` は BYTES 専用とする。長さが負なら SQL エラー、ゼロなら空、全長以上なら全体を返す。通常評価と生成コードは、符号を反転する前に長さを検査し、次の部分列と同じ借用範囲を使う。
 
+`TRIM`、`LTRIM`、`RTRIM` は同じ型の STRING または BYTES 引数を受け取り、型を維持する。切り取り集合を省略した場合は既定の空白集合を使い、空の集合を渡した場合は入力全体を返す。文字列はコードポイント単位、BYTES はバイト単位で照合する。通常評価と LLVM ステージの活性レーンは AST と共通の `TrimView` を呼ぶ。借用した部分列は入力または中間値を保持する間だけ有効で、公開時に出力列が所有する。
+
 `SUBSTR`、`SUBSTRING`、`BYTE_SUBSTR` は長さを省略できる。STRING は UTF-8 の文字、BYTES はバイトを単位とし、`BYTE_SUBSTR` は BYTES のみを受け取る。AST、通常評価、LLVM から呼ぶ関数で同じ `SubstringView` を使う。LLVM は元の列、実行時フレーム、アリーナのいずれかから部分列を借用し、記述子だけをアリーナに置く。
 
 2 引数の `CONCAT` は STRING 同士または BYTES 同士を連結する。片方が空で他方に既存のスライスがあるときは、呼び出し中だけそれを借用する。`REPEAT` は STRING または BYTES と INT64 の回数を受け取り、入力と同じ型で返す。AST とステージで [出力長の検査と書き込み](../../expression/repeated_text.hpp) を共有する。回数が負の場合と結果が 1,000,000 バイトを超える場合は、領域を確保する前に SQL エラーとする。`IFERROR` などの捕捉対象になる。

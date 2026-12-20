@@ -51,6 +51,14 @@ class LambStageArena {
     status_ = StatusCode::kSuccess;
   }
 
+  // Preserve allocation errors from functions that prepare a borrowed view.
+  [[nodiscard]] const StringSlice* BorrowResult(
+      const StatusOr<std::string_view>& text) noexcept {
+    if (text.HasValue()) return Borrow(text.Value());
+    if (status_ == StatusCode::kSuccess) status_ = text.GetStatus().GetCode();
+    return nullptr;
+  }
+
   // The caller keeps the backing frame, input column or temporary alive
   // through the last read. Only the descriptor needs new storage.
   [[nodiscard]] const StringSlice* Borrow(std::string_view text) noexcept {

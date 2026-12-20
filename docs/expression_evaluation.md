@@ -52,6 +52,11 @@ also preserve the input type, counting UTF-8 characters in STRING and
 bytes in BYTES. `BYTE_SUBSTR` requires BYTES. A negative length raises
 a SQL error even when the start is beyond the end of a non-NULL input.
 
+`TRIM`, `LTRIM` and `RTRIM` retain STRING or BYTES. The optional cutset
+must have the same type. Omission selects the default whitespace set and an
+empty cutset removes nothing. The AST and both stage evaluators share
+`TrimView`. Active LLVM lanes borrow a descriptor from the stage arena.
+
 A CASE, IF, IFNULL or COALESCE with a DOUBLE result promotes the chosen
 integer or decimal value before any parent expression runs. This also
 applies when the physical input differs from its declared type and the
