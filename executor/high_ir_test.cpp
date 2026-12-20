@@ -415,7 +415,9 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
       {"original", ColumnValueExp("t.n")},
       {"s2", ColumnValueExp("t.s")},
       {"inc", BinaryExpressionExp(ColumnValueExp("t.n"), BinaryOperation::kAdd,
-                                  ConstantValueExp(Value(1)))}};
+                                  ConstantValueExp(Value(1)))},
+      {"repeated", FunctionCallExp("repeat", {ColumnValueExp("t.s"),
+                                              ColumnValueExp("t.k")})}};
   auto source = std::make_shared<ValuesPlan>(
       schema,
       std::vector<Row>{Row({Value(1), Value(7), Value(2.5), Value("abc")})});
@@ -425,7 +427,7 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
   ASSERT_TRUE(stage && stage->filter_origin);
-  ASSERT_EQ(stage->items.size(), 2U);
+  ASSERT_EQ(stage->items.size(), 3U);
   EXPECT_EQ(stage->items[0].output, 1U);
   EXPECT_EQ(stage->items[1].output, 4U);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
@@ -469,15 +471,16 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   if (!jit) return;
   ASSERT_EQ(out.Size(), 4U);
   ASSERT_EQ(out.ColumnCount(), outputs.size());
-  EXPECT_EQ(out.RowAt(0),
-            Row({Value("xyz"), Value(), Value(4), Value("xyz"), Value(5)}));
+  EXPECT_EQ(out.RowAt(0), Row({Value("xyz"), Value(), Value(4), Value("xyz"),
+                               Value(5), Value("xyzxyzxyz")}));
   EXPECT_EQ(out.PositionAt(0), RowPosition(34, 9));
   EXPECT_EQ(out.RowAt(2),
-            Row({Value(), Value(4.0), Value(), Value(), Value()}));
+            Row({Value(), Value(4.0), Value(), Value(), Value(), Value()}));
   EXPECT_EQ(out.PositionAt(2), RowPosition(23, 8));
   const Value text("a long string beyond inline storage");
   for (size_t i : {1U, 3U}) {
-    EXPECT_EQ(out.RowAt(i), Row({text, Value(1.25), Value(7), text, Value(8)}));
+    EXPECT_EQ(out.RowAt(i),
+              Row({text, Value(1.25), Value(7), text, Value(8), text}));
     EXPECT_EQ(out.PositionAt(i), RowPosition(12, 7));
   }
   auto observed = select.ObservedRows();
@@ -924,10 +927,13 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       ASSERT_TRUE(BindStageInputs(input, *item, views));
       std::vector<int64_t> bits(input.Size());
       std::vector<uint8_t> nulls(input.Size());
+      LambStageArena arena;
       EXPECT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
                                        input.Selection().data(), input.Size(),
-                                       bits.data(), nulls.data()),
+                                       bits.data(), nulls.data(), nullptr,
+                                       nullptr, nullptr, &arena),
                 expected);
+      ASSERT_SUCCESS(arena.GetStatus());
     };
     input.SetSelection(safe);
     check_kernel(safe.size());
@@ -1229,6 +1235,48 @@ TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
   }
   EXPECT_FALSE(
       LambProjectionStage::Match(0, FunctionCallExp("concat", {s, b}), schema));
+}
+
+TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),
+            Column("n", ValueType::kInt64)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b"),
+             n = ColumnValueExp("t.n");
+  DataChunk input(schema);
+  for (auto count : {Value(), Value(-1), Value(0), Value(3), Value(500000),
+                     Value(500001), Value(INT64_MAX)})
+    input.Append(Row({Value("é"), Value::Bytes(std::string("a\0", 2)), count}));
+  input.Append(Row({Value(""), Value::Bytes(""), Value(INT64_MAX)}));
+  input.Append(Row({Value(), Value(), Value(-1)}));
+  const std::vector<uint32_t> safe{2, 0, 3, 4, 7, 8, 3}, bad{1, 5, 6};
+  const std::vector<uint32_t> all{6, 2, 1, 3, 5, 7, 8, 0, 4, 6};
+  const auto minus = ConstantValueExp(Value(-1));
+
+  for (const auto& [column, type] :
+       {std::pair{s, ValueType::kVarChar}, std::pair{b, ValueType::kBytes}}) {
+    const auto repeat = FunctionCallExp("repeat", {column, n});
+    CheckBuiltinStage(schema, input, repeat, safe, bad,
+                      ScalarFunctionId::kRepeat, type);
+    const auto combined = FunctionCallExp("concat", {repeat, column});
+    const auto length = FunctionCallExp("length", {combined});
+    CheckBuiltinStage(schema, input,
+                      FunctionCallExp("iferror", {length, minus}), all, {});
+    CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {length}), all,
+                      {});
+    CheckBuiltinStage(
+        schema, input,
+        FunctionCallExp("if", {BinaryExpressionExp(n, BinaryOperation::kEquals,
+                                                   ConstantValueExp(Value(3))),
+                               length, minus}),
+        all, {});
+  }
+  const auto literal =
+      FunctionCallExp("repeat", {ConstantValueExp(Value("xy")), n});
+  CheckBuiltinStage(schema, input, literal, {0, 2, 3}, bad,
+                    ScalarFunctionId::kRepeat, ValueType::kVarChar);
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("repeat", {s, s}), schema));
 }
 
 TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {

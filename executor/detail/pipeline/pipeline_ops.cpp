@@ -4321,7 +4321,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               return Value(left.Missing() ==
                            (inst.unary == UnaryOperation::kIsNull));
             const bool binary = inst.kind == kBinary || inst.rhs != 0;
-            const auto right = binary ? text_cell(inst.rhs) : ScalarCell{};
+            const bool repeat = inst.builtin == ScalarFunctionId::kRepeat;
+            const auto right = repeat   ? ScalarCell{.value = &values[inst.rhs]}
+                               : binary ? text_cell(inst.rhs)
+                                        : ScalarCell{};
             if (left.Missing() || right.Missing()) return Value();
             auto view = [&](const ScalarCell& cell, uint32_t i) {
               if (cell.value)
@@ -4331,7 +4334,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                              literals[code[i].lhs]);
             };
             if (left.PlainText(source) &&
-                (!binary || right.PlainText(code[inst.rhs].type))) {
+                (!binary || (repeat ? right.value->type == ValueType::kInt64 &&
+                                          !right.value->IsUnsigned() &&
+                                          !right.value->IsInterval()
+                                    : right.PlainText(code[inst.rhs].type)))) {
               const auto lhs = view(left, inst.lhs);
               if (LambScalar::IsCast(inst.kind)) {
                 auto parsed = TryCastNumericText(lhs, inst.type);
@@ -4339,14 +4345,22 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                   return Value();
                 return parsed;
               }
-              const auto rhs =
-                  binary ? view(right, inst.rhs) : std::string_view{};
-              if (inst.builtin == ScalarFunctionId::kConcat) {
+              const auto rhs = binary && !repeat ? view(right, inst.rhs)
+                                                 : std::string_view{};
+              if (inst.builtin == ScalarFunctionId::kConcat || repeat) {
                 // A pair evaluator has no batch arena. Its temporary is
                 // consumed before the next pair is evaluated.
                 std::optional<LambStageArena> local;
                 auto& storage = arena ? *arena : local.emplace();
-                auto* slice = storage.Concat(lhs, rhs);
+                const StringSlice* slice;
+                if (repeat) {
+                  ASSIGN_OR_RETURN(
+                      RepeatedText, text,
+                      RepeatedText::Prepare(lhs, right.value->value.int_value));
+                  slice = storage.Repeat(text);
+                } else {
+                  slice = storage.Concat(lhs, rhs);
+                }
                 if (!slice) return storage.GetStatus();
                 return source == ValueType::kBytes
                            ? Value::Bytes(slice->View())

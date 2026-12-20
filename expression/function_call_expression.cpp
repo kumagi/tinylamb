@@ -3,6 +3,7 @@
 #include "expression/function_call_expression.hpp"
 
 #include "common/platform/process.hpp"
+#include "expression/repeated_text.hpp"
 
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX gmtime_r/timegm
 #include <time.h>
@@ -3249,21 +3250,12 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   }
   if (id == SF::kRepeat) {
     PREP(2, "REPEAT");
-    const string s = Raw(av[0]);
-    const int64_t n = SatI64(av[1], 0);
-    FAIL_IF(n < 0,
-            "Second argument (repeat count) for REPEAT cannot be negative");
-    const bool is_b = IsByt(av[0]);
-    RET_IF(n == 0 || s.empty(), MakeTextVal({}, is_b));
-    uint64_t tb = 0;
-    FAIL_IF(__builtin_mul_overflow(s.size(), ToU64(n), &tb) || tb > 1000000,
-            "Output of REPEAT exceeds max allowed output size of 1MB");
-    string res;
-    res.reserve(ToSz(tb));
-    for (int64_t i = 0; i < n; ++i) {
-      res += s;
-    }
-    return MakeTextVal(std::move(res), is_b);
+    string sb;
+    LET(RepeatedText, text,
+        RepeatedText::Prepare(RawV(av[0], sb), SatI64(av[1], 0)));
+    string res(text.Size(), '\0');
+    text.WriteTo(res.data());
+    return MakeTextVal(std::move(res), IsByt(av[0]));
   }
   if (In(id, SF::kAscii, SF::kUnicode)) {
     const bool is_a = id == SF::kAscii;

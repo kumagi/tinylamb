@@ -13,6 +13,7 @@
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/repeated_text.hpp"
 
 namespace tinylamb {
 
@@ -42,13 +43,29 @@ class LambStageArena {
   [[nodiscard]] const StringSlice* Concat(std::string_view lhs,
                                           std::string_view rhs) noexcept {
     if (status_ != StatusCode::kSuccess) return nullptr;
-    constexpr size_t overhead = sizeof(StringSlice) + alignof(StringSlice) - 1;
-    constexpr size_t limit = std::min<size_t>(UINT32_MAX, SIZE_MAX - overhead);
-    if (lhs.size() > limit || rhs.size() > limit - lhs.size()) {
+    if (lhs.size() > UINT32_MAX || rhs.size() > UINT32_MAX - lhs.size()) {
       status_ = StatusCode::kTooBigData;
       return nullptr;
     }
-    const size_t length = lhs.size() + rhs.size();
+    return MakeSlice(lhs.size() + rhs.size(), [&](char* out) {
+      if (!lhs.empty()) std::memcpy(out, lhs.data(), lhs.size());
+      if (!rhs.empty()) std::memcpy(out + lhs.size(), rhs.data(), rhs.size());
+    });
+  }
+
+  [[nodiscard]] const StringSlice* Repeat(const RepeatedText& text) noexcept {
+    return MakeSlice(text.Size(), [&](char* out) { text.WriteTo(out); });
+  }
+
+ private:
+  template <typename Fill>
+  const StringSlice* MakeSlice(size_t length, Fill fill) noexcept {
+    if (status_ != StatusCode::kSuccess) return nullptr;
+    constexpr size_t overhead = sizeof(StringSlice) + alignof(StringSlice) - 1;
+    if (length > SIZE_MAX - overhead) {
+      status_ = StatusCode::kTooBigData;
+      return nullptr;
+    }
     const bool small = length <= StringSlice::kInlineLimit;
     const size_t bytes = overhead + (small ? 0 : length);
     auto* raw = Allocate(bytes);
@@ -59,15 +76,13 @@ class LambStageArena {
         std::align(alignof(StringSlice), sizeof(StringSlice), base, available));
     char local[StringSlice::kInlineLimit];
     char* out = small ? local : static_cast<char*>(base) + sizeof(StringSlice);
-    if (!lhs.empty()) std::memcpy(out, lhs.data(), lhs.size());
-    if (!rhs.empty()) std::memcpy(out + lhs.size(), rhs.data(), rhs.size());
+    fill(out);
     return std::construct_at(
         slice,
         small ? StringSlice::MakeInline({out, length})
               : StringSlice::MakePointer(out, static_cast<uint32_t>(length)));
   }
 
- private:
   static QueryMemoryGrant* CurrentGrant() noexcept {
     auto* scope = OocQueryScope::CurrentScope();
     return scope ? scope->Grant() : nullptr;

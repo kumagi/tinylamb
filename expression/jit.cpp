@@ -1994,6 +1994,22 @@ extern "C" const StringSlice* TinylambConcat(LambStageArena* arena,
                        StageTextView(rhs, flags & 2));
 }
 
+// A bad count is a SQL error. An arena failure must survive IFERROR.
+extern "C" uint64_t TinylambRepeat(LambStageArena* arena, uint32_t literal,
+                                   const void* data, int64_t count,
+                                   uint64_t* bits) noexcept {
+  try {
+    auto text = RepeatedText::Prepare(StageTextView(data, literal), count);
+    if (!text.HasValue()) return 1;
+    const auto* slice = arena->Repeat(text.Value());
+    if (!slice) return 2;
+    *bits = std::bit_cast<uint64_t>(slice);
+    return 0;
+  } catch (...) {
+    return 2;
+  }
+}
+
 // Bits 0 and 1 of literal_mask distinguish frame-relative text from
 // borrowed column slices. 0/1 are results, 2 requests ordered replay,
 // and 3 is a SQL error that the enclosing expression may handle.
@@ -2417,6 +2433,29 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
                 (inst.rhs && program.code[inst.rhs].kind == kLiteral ? 2 : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
+            if (inst.builtin == ScalarFunctionId::kRepeat) {
+              auto* code = u.IfElse(
+                  active, "repeat",
+                  [&]() -> Val* {
+                    auto* sig = llvm::FunctionType::get(
+                        u.i64, {u.ptr, u.i32, u.ptr, u.i64, u.ptr}, false);
+                    auto* callee = u.b.CreateIntToPtr(
+                        u.I64(reinterpret_cast<uintptr_t>(&TinylambRepeat)),
+                        u.ptr);
+                    return u.b.CreateCall(
+                        sig, callee,
+                        {fn->getArg(6), u.I32(flags & 1), arg.value.bits,
+                         values[inst.rhs].value.bits, call_result});
+                  },
+                  [&] { return u.I64(3); });
+              runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+              failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
+              if (!masked) eager_error = u.Or(eager_error, failed);
+              auto* absent = u.Ne(code, u.I64(0));
+              auto* bits = u.Sel(absent, u.I64(0), u.Load(u.i64, call_result));
+              value = {u.b.CreateIntToPtr(bits, u.ptr), absent};
+              break;
+            }
             if (inst.builtin == ScalarFunctionId::kConcat) {
               auto* slice = u.IfElse(
                   active, "concat",

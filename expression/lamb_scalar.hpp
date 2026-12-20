@@ -136,7 +136,7 @@ struct LambScalar {
   }
   [[nodiscard]] bool NeedsArena() const noexcept {
     for (const auto& inst : code)
-      if (inst.builtin == ScalarFunctionId::kConcat) return true;
+      if (inst.kind == Kind::kCallBuiltin && SliceInput(inst.type)) return true;
     return false;
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
@@ -185,6 +185,7 @@ struct LambScalar {
     if (SliceInput(input)) {
       using enum ScalarFunctionId;
       if (second) {
+        if (builtin == kRepeat && *second == ValueType::kInt64) return input;
         if (!SliceInput(*second)) return {};
         if (builtin == kStrpos ||
             (builtin == kByteStrpos && input == ValueType::kBytes))
