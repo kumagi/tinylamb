@@ -112,6 +112,8 @@
 
 [HighIrLiveness.mixedProjection](../../lean/TinylambOpt/Optimizer/HighIrLiveness.lean) は、純粋で必ず成功する式だけを省くときに要求列の値と最初のエラーが保存されることを示す。`demandOnlyChangesFirstError` は要求の有無だけで削除した場合の反例。C++ の純粋性判定と物理列の再束縛は証明の対象外であり、[HighProgramTest](../../executor/high_ir_test.cpp) で列の並べ替え、NULL 要求、未使用列のオーバーフローを検査する。
 
+[SharedNullIf.share](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は、同じ束縛・同じ行で決定的に評価する左右の式と型間の等価比較を仮定する。比較結果で NULL を選ぶ SSA と、間に失敗し得る処理を挟んで NULLIF を再評価する式の結果・エラーが一致する。左辺の元の値は後続からも参照できる。`missing_left_error` は NULL の左辺でも右辺の失敗を伝えることを示す。比較関数の実装、浮動小数点表現、LLVM への変換は証明の範囲外で、[HighProgramTest](../../executor/high_ir_test.cpp) で確認する。
+
 [PassingRows.Demand](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は真、偽、NULL、エラーを区別する。`and_pass` と `or_reject` は両辺に伝えられる真偽を、`not_demand` は反転を示す。`skipped_right` は真の OR が右辺の失敗を隠す反例である。[PassingRowsReuseOnlyDemandedShortCircuitOperands](../../executor/high_ir_test.cpp) は定義の対応、NULL、選択順、未評価の乗算と回復で飛ばされる入力を検査する。Lean の命題は個々の論理演算を対象とし、C++ のメタデータ生成全体の証明は含まない。
 
 [PassingRows.Batch](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `published` と `commit_or_replay` は、決定的な行単位の選択・射影を仮実行し、成功したバッチだけを公開して SQL エラー時に元の演算子順で再実行すると、先に全行を選択してから射影する評価と一致することを示す。射影を行内の単一関数として扱う。複数列の先頭エラーは ProjectionReplay の検証範囲で、資源不足・キャンセルはこのモデルから除く。`HighProgramTest.FilterProductFeedsSharedProjectionRootsOnPassingRows` は起動行数の前後、重複行、行位置、予約拒否、失敗時の出力・観測行数の保持を検査する。`PassingRowReplayReportsLaterFilterFailureFirst` は先頭行の射影のゼロ除算より後続行のフィルタの乗算オーバーフローを優先することをパイプラインで確認する。

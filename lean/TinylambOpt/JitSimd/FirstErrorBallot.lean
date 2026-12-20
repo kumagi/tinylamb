@@ -683,4 +683,51 @@ theorem folded_key_counterexample :
 
 end KeyOperand
 
+/-! ## Shared NULLIF operands in one active lane.
+
+The operand evaluations are deterministic for the current binding and lane.
+Equality can compare different types after conversion. The result retains
+the original left representation, including the sign bit of floating zero. -/
+namespace SharedNullIf
+
+variable {A B E C : Type}
+
+def strict (eq : A → B → Bool) (left : Except E (Option A))
+    (right : Except E (Option B)) : Except E (Option A) :=
+  left.bind fun a => right.bind fun b =>
+    .ok (match a, b with
+      | some x, some y => if eq x y then none else some x
+      | _, _ => a)
+
+/-- An SSA comparison controls only the NULL flag. A subsequent consumer
+can still use the left operand, and another occurrence can read the same
+result even if an intervening expression might fail. -/
+theorem share (eq : A → B → Bool) (left : Except E (Option A))
+    (right : Except E (Option B)) (next : Option A → Option A → Except E C) :
+    (strict eq left right).bind (fun first =>
+      left.bind fun a => (next first a).bind fun v =>
+        (strict eq left right).bind fun again => .ok (v, again)) =
+    left.bind (fun a => right.bind fun b =>
+      let hit := a.any fun x => b.any (eq x)
+      let result := if hit then none else a
+      (next result a).bind fun v => .ok (v, result)) := by
+  cases left with
+  | error => rfl
+  | ok a =>
+    cases right with
+    | error => rfl
+    | ok b =>
+      cases a with
+      | none => rfl
+      | some x =>
+        cases b with
+        | none => rfl
+        | some y => cases h : eq x y <;> simp [strict, Except.bind, h]
+
+/-- A missing left operand does not suppress a failing right operand. -/
+theorem missing_left_error (eq : A → B → Bool) (e : E) :
+    strict eq (.ok none) (.error e) = .error e := rfl
+
+end SharedNullIf
+
 end TinylambOpt.FirstErrorBallot

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -2242,6 +2243,116 @@ TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
       0, InExpressionExp(n, {one, one, one, n}), schema));
   EXPECT_FALSE(LambProjectionStage::Match(
       0, InExpressionExp(n, {day(1), day(2), day(3), day(4)}), schema));
+}
+
+TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kDouble), Column("n", ValueType::kInt64)});
+  auto x = ColumnValueExp("t.x"), n = ColumnValueExp("t.n");
+  auto missing = FunctionCallExp("nullif", {x, n});
+  auto test = UnaryExpressionExp(missing, UnaryOperation::kIsNull);
+  auto rhs = FunctionCallExp("nullif", {n, x});
+  std::vector<NamedExpression> outputs{
+      {"lhs", missing}, {"missing", test}, {"rhs", rhs}, {"dup", missing}};
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(
+          schema, std::vector<Row>{Row({Value(1.0), Value(1)})}),
+      outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  auto& graph = stage->items.front().program;
+  ASSERT_EQ(graph.outputs, (std::vector<uint32_t>{2, 3, 4, 2}));
+  EXPECT_EQ(graph.code[3].lhs, 2U);
+  EXPECT_EQ(graph.code[4].lhs, 1U);
+  EXPECT_EQ(graph.code[4].rhs, 0U);
+  auto filter = LambFilterStage::Match(test, schema);
+  ASSERT_TRUE(filter);
+  const LambScalar* programs[] = {&graph};
+  const std::span<const size_t> columns[] = {filter->predicate->inputs,
+                                             stage->items.front().inputs};
+  auto links = filter->predicate->program.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0][2], 3U);
+
+  DataChunk input(schema);
+  input.Append(Row({Value(-0.0), Value(1)}));
+  input.Append(Row({Value(2.0), Value(2)}));
+  input.Append(Row({Value(), Value(7)}));
+  input.Append(Row({Value(1.5), Value()}));
+  input.SetSelection(std::array<uint32_t, 5>{0, 1, 2, 3, 0});
+  LambProjectionStage::Bound dag{};
+  dag.stage = stage->items.front();
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
+  std::array<std::array<int64_t, 5>, 4> bits{};
+  std::array<std::array<uint8_t, 5>, 4> nulls{};
+  std::array<LambScalar::Output, 4> results{};
+  for (size_t i = 0; i < results.size(); ++i)
+    results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
+  auto check = [&] {
+    EXPECT_EQ(nulls[0], (std::array<uint8_t, 5>{0, 1, 1, 0, 0}));
+    EXPECT_EQ(nulls[2], (std::array<uint8_t, 5>{0, 1, 0, 1, 0}));
+    EXPECT_EQ(bits[1], (std::array<int64_t, 5>{0, 1, 1, 0, 0}));
+    EXPECT_EQ(bits[2][2], 7);
+    for (size_t root : {0U, 3U}) {
+      EXPECT_EQ(nulls[root], nulls[0]);
+      EXPECT_EQ(bits[root][0], std::bit_cast<int64_t>(-0.0));
+      EXPECT_EQ(bits[root][3], std::bit_cast<int64_t>(1.5));
+    }
+  };
+
+  ASSERT_SUCCESS(InterpretNumericRoots(input, dag, results));
+  check();
+  if (JitInt64Kernels::Available()) {
+    auto kernel = JitInt64Kernels::CompileStage(graph);
+    ASSERT_TRUE(kernel);
+    bits = {};
+    nulls = {};
+    ASSERT_EQ(kernel->RunStage(results, input.Selection().data(), 5), 5U);
+    check();
+  }
+}
+
+TEST(HighProgramTest, SharedNullIfEvaluatesCheckedRightForMissingLeft) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("n", ValueType::kInt64)});
+  auto x = ColumnValueExp("t.x"), n = ColumnValueExp("t.n");
+  auto checked = BinaryExpressionExp(n, BinaryOperation::kAdd, n);
+  auto result = FunctionCallExp("nullif", {x, checked});
+  std::vector<NamedExpression> outputs{
+      {"conditional", result}, {"sibling", FunctionCallExp("nullif", {x, n})}};
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(
+          schema, std::vector<Row>{Row({Value(), Value(INT64_MAX)})}),
+      outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  LambProjectionStage::Bound dag{};
+  dag.stage = stage->items.front();
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value(INT64_MAX)}));
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
+  int64_t bits[2]{};
+  uint8_t nulls[2]{};
+  const LambScalar::Output results[] = {
+      {views.data(), nullptr, bits, nulls},
+      {nullptr, nullptr, bits + 1, nulls + 1}};
+
+  auto expected = result->TryEvaluate(input.RowAt(0), schema);
+  ASSERT_FALSE(expected.HasValue());
+  auto status = InterpretNumericRoots(input, dag, results);
+
+  EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
+  if (JitInt64Kernels::Available()) {
+    auto kernel = JitInt64Kernels::CompileStage(dag.stage.program);
+    ASSERT_TRUE(kernel);
+    EXPECT_EQ(kernel->RunStage(results, nullptr, 1), UINT64_MAX);
+  }
 }
 
 TEST(HighProgramTest, NullIfChecksBothArgumentsAndReturnsTheOriginalLeftLane) {

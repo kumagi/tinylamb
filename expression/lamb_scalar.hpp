@@ -148,6 +148,9 @@ struct LambScalar {
   // In particular XOR is eager, whereas AND and OR guard the right operand.
   [[nodiscard]] static unsigned EagerArity(const Inst& inst) noexcept {
     if (IsCast(inst.kind) || inst.kind == Kind::kUnary) return 1;
+    // NULLIF evaluates both operands, including a checked RHS when the
+    // left is NULL. A fixed-width result copies the left without moving it.
+    if (inst.kind == Kind::kNullIf && FixedWidth(inst.type)) return 2;
     if (inst.kind == Kind::kBinary && !IsLogical(inst.op)) return 2;
     if (inst.kind == Kind::kCallBuiltin && inst.arity <= 2) return inst.arity;
     return 0;
@@ -321,7 +324,9 @@ struct LambScalar {
   }
   [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
     for (const auto& inst : code)
-      if (HandlesError(inst.kind) || inst.kind == Kind::kNullIf ||
+      if (HandlesError(inst.kind) ||
+          (inst.kind == Kind::kNullIf &&
+           (outputs.empty() || !FixedWidth(inst.type))) ||
           inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
           (inst.kind == Kind::kBinary &&
            (include_xor ? TakesPredicates(inst.op) : IsLogical(inst.op))))
