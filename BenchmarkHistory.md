@@ -6,6 +6,50 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Return idle grants before spilling parallel hash builds
+
+Revisions 29b9b5ed and e1312099. Warm execution subtracts preparation
+per sample before taking the median for each query. Ratios are after
+divided by before. All 22 results matched at each scale and thread count.
+
+| Scale | Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SF1 | 1 | 2294.38 | 2184.38 | 0.956 | 0.993 | 1.008 | 15/22 | 0.990 |
+| SF1 | 8 | 379.60 | 368.13 | 0.970 | 0.992 | 1.051 | 14/22 | 0.993 |
+| SF10 | 8 | 44609.88 | 21144.31 | 0.760 | 0.946 | 0.999 | 20/22 | 0.827 |
+
+SF1 used interleaved native processes on CPUs 0–7, alternating order
+across two pairs, one warmup and three repeats each. All four 10%
+bench_gate checks passed. Peak RSS in KiB went from 1481824 to 1481520
+at 1T and 1473664 to 1471728 at 8T. Neither spilled. On the six-query
+roadmap_bench SQL session lane with 250,000 rows, two warmups and 15
+repeats, the geometric means were 1.01 and 1.00 respectively.
+
+SF10 repeated the profiled 8T comparison below on the same fixture
+and CPUs with two warmups and seven repeats. The earlier run partially
+overlapped fuzzing, so small differences are inconclusive. Sum of
+median spill fell from 3421.81 to 1420.71 MiB and row conversions
+from 204,860,359 to 69,783,415. The first Q18 spill traced to a
+parallel hash build responding to a reclaim request with ample unused
+grant. Four consecutive isolated runs after the change returned 100 rows
+without spilling. A failed pull can still force eviction.
+
+| Query | Before ms | After ms | Spill MiB before → after | Row conversions before → after |
+|---|---:|---:|---:|---:|
+| Q8 | 1387.60 | 360.13 | 48.71 → 0 | 5,329,870 → 36 |
+| Q9 | 2999.13 | 2892.24 | 345.47 → 342.06 | 36,572,130 → 36,572,130 |
+| Q12 | 3449.80 | 3353.37 | 207.50 → 207.16 | 30,621,830 → 30,621,830 |
+| Q18 | 8506.40 | 1463.95 | 1141.18 → 0 | 119,973,452 → 100 |
+| Q20 | 5830.16 | 5788.08 | 678.70 → 644.60 | 58,636 → 58,593 |
+| Q21 | 16956.33 | 2174.37 | 860.13 → 105.66 | 9,773,835 → 801 |
+
+Including preparation, native TinyLamb took 21150.58 ms and DuckDB
+2.0.0 via ADBC took 2197.02 ms. TinyLamb won 0/22, with a geometric
+mean ratio of 6.607, median 6.000, p90 16.950 and 7.099 excluding the
+best ratio. Across all nine passes, the selection and projection JIT
+counters recorded 181,657 and 36 batches. The 1,903,051 aggregate JIT
+attempts include possible fallback. No fused JIT batches ran.
+
 ## 2026-12-20 — Shared predicate bindings and parallel merge reservations
 
 Measurement revision 29b9b5ed. All times are sums of query medians in
