@@ -6,6 +6,30 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Typed math, rounding and variadic numeric extrema
+
+Native TPC-H SF1, `503b6a3c` → `4c052863`, CPUs 0–7. ABBA and BAAB,
+one cold and three warm rounds per process. Totals sum 22 medians of 12
+warm `ms - prepare_ms` samples per query including collection. Ratios are
+candidate / baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2141.1 → 2128.3 | 0.997 | 0.998 | 1.007 | 14 | 0.997 | 1483484 → 1482612 |
+| 8 | 366.9 → 365.6 | 0.993 | 0.994 | 1.033 | 13 | 0.997 | 1445484 → 1436596 |
+
+Both aggregate gates passed. Ordered rows matched within 1e-8 for floating
+values, with zero spill. Scaling was 5.84× → 5.82×. Q12 at 8T took
+13.97 → 14.93 ms. The 1T geomean was 1.068 in ABBA and 0.988 in BAAB.
+Compact SQL session geomeans were 1.57 / 1.00 at 1T and 1.06 / 0.94
+at 8T. Given this variation, the small suite differences are inconclusive.
+
+Separately, SUM of ROUND(l_extendedprice, 0) and SUM of
+GREATEST(l_linenumber,2,3,4) over lineitem returned (229577404921, 26150150).
+ABBA with one cold and six warm calls per process yielded medians of
+922.37 → 132.48 ms at 1T and 154.14 → 21.80 ms at 8T. The 4T profile
+went from 6001215 row conversions to 5861 fused batches with no conversions.
+
 ## 2026-12-20 — Borrow numeric SSA results in aggregate transitions
 
 Native TPC-H SF1, `434b4340` → `1d424708`, CPUs 0–7. ABBA and BAAB,
