@@ -67,10 +67,9 @@ void PackTextLiterals(std::vector<int64_t>& literals, const TextSlots& text) {
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     std::optional<size_t> output, const Expression& expression,
     const Schema& schema, LambLiteralFrame* bound) {
-  // Only columns have a passthrough binding. Constants use the execution
-  // frame even when the projection has no input operands.
-  if (!expression || (output && expression->Type() == TypeTag::kColumnValue))
-    return {};
+  // Map and reduction consumers already bind passthrough columns. An
+  // independent scalar consumer may still request a single input root.
+  if (!expression) return {};
   Item item{output.value_or(0)};
   auto& code = item.program.code;
   LambLiteralFrame frame;
@@ -569,6 +568,9 @@ std::vector<LambProjectionStage::Item> MatchReductionKeys(
   if (reduce.child_stages.empty()) return keys;
   const auto& groups = reduce.spec->groups;
   for (size_t k = 0; k < groups.size(); ++k) {
+    if (groups[k].expression &&
+        groups[k].expression->Type() == TypeTag::kColumnValue)
+      continue;
     auto key = LambProjectionStage::Match(k, groups[k].expression, input);
     if (key && std::ranges::any_of(reduce.child_stages, [&](const auto& child) {
           return child.SameDefinition(*key);
@@ -580,7 +582,9 @@ std::vector<LambProjectionStage::Item> MatchReductionKeys(
 
 std::optional<LambProjectionStage::Item> MatchAggregateChild(
     size_t ordinal, const AggregateExpression& agg, const Schema& input) {
-  if (!LambAggregateTraits::Simple(agg)) return {};
+  if (!LambAggregateTraits::Simple(agg) ||
+      (agg.Child() && agg.Child()->Type() == TypeTag::kColumnValue))
+    return {};
   auto item = LambProjectionStage::Match(ordinal, agg.Child(), input);
   // The reduction input view currently accepts word-sized results only.
   if (item && item->program.code.back().type == ValueType::kNumeric) return {};

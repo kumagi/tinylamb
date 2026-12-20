@@ -4352,8 +4352,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         finish_branch(id, id - 1);
         break;
       case kInput:
-        // Slice consumers borrow directly, including during replay.
-        if (LambScalar::SliceInput(inst.type)) break;
+        // Slice consumers borrow directly. A standalone root must publish
+        // the selected value before the input batch is released.
+        if (LambScalar::SliceInput(inst.type) && id + 1 < code.size()) break;
         values[id] = reused ? *reused : load(stage.inputs[inst.lhs]).Read();
         break;
       case kLiteral: {

@@ -1840,6 +1840,9 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 static_cast<uint8_t>(arity)}));
   } else if (expr->Type() == TypeTag::kUnaryExp) {
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kUnary);
+  } else if (expr->Type() == TypeTag::kColumnValue) {
+    ASSERT_EQ(item->program.code.size(), 1U);
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kInput);
   } else if (expr->Type() == TypeTag::kConstantValue) {
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kLiteral);
   } else if (expr->Type() == TypeTag::kCastExp) {
@@ -10184,11 +10187,30 @@ TEST(HighProgramTest, AggregateUsesPayloadOrdinalAfterKeyExpires) {
   }
 }
 
-TEST(HighProgramTest, BytecodePromotionStaysLocalAndReplaysSelectedRows) {
+TEST(HighProgramTest, SingleInputRootsFollowTheSelectedRowDomain) {
+  using enum ValueType;
+  const Schema schema(
+      "t", {Column("i", kInt64), Column("d", kDouble), Column("day", kDate),
+            Column("s", kVarChar), Column("b", kBytes), Column("n", kNumeric)});
+  DataChunk input(schema);
+  input.Append(Row({Value(INT64_MIN), Value(-0.0), Value::DateFromDays(-5),
+                    Value(std::string("a\0b", 3)), Value::Bytes("abc"),
+                    Value::Numeric(Numeric128::FromInt64(123, 4))}));
+  input.Append(Row({Value(), Value(), Value(), Value(), Value(), Value()}));
+  input.Append(Row({Value(7), Value(1.5), Value::DateFromDays(3), Value(""),
+                    Value::Bytes(""), Value::Numeric(Numeric128::Zero(7))}));
+
+  for (auto name : {"t.i", "t.d", "t.day", "t.s", "t.b", "t.n"}) {
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(schema, input, ColumnValueExp(name), {2, 1, 0, 0}, {});
+  }
+}
+
+TEST(HighProgramTest, InputStagePromotionStaysLocalAndReadsSelectedRows) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto column = ColumnValueExp("t.k");
-  ASSERT_TRUE(std::holds_alternative<BatchExpression::Bytecode>(
+  ASSERT_TRUE(std::holds_alternative<LambProjectionStage::Bound>(
       BatchExpression::Bind(column, schema, 0)));
   BatchExpression binding(column, schema, 0);
   DataChunk input(schema);
@@ -10213,8 +10235,8 @@ TEST(HighProgramTest, BytecodePromotionStaysLocalAndReplaysSelectedRows) {
   check(worker, promoted);
   check(worker, 2 * promoted);
   input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
-  check(binding, 2 * promoted);
-  check(worker, 2 * promoted);
+  check(binding, 3 * promoted);
+  check(worker, 4 * promoted);
 }
 
 TEST(HighProgramTest, SnapshotSourceStopsAtOrderAndRebindsAfterEdit) {

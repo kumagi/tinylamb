@@ -910,7 +910,8 @@ struct LambScalar {
       }
       return true;
     }
-    if (ConstantLeaf(code.back())) return code.size() == 1;
+    if (code.back().kind == Kind::kInput || ConstantLeaf(code.back()))
+      return code.size() == 1;
     return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||

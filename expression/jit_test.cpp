@@ -1330,8 +1330,12 @@ TEST(JitTest, DateBranchesRequireMatchingTypes) {
     EXPECT_FALSE(LambScalar::BinaryResult(op, kDate, kDate));
   for (auto op : {U::kMinus, U::kBitwiseNot, U::kIsTrue, U::kNot})
     EXPECT_FALSE(LambScalar::UnaryResult(op, kDate));
+  const LambScalar identity{{date}};
+  EXPECT_TRUE(identity.Valid());
+  EXPECT_EQ(JitInt64Kernels::CompileStage(identity).has_value(),
+            JitInt64Kernels::Available());
   for (const auto& invalid :
-       {LambScalar{{date}},
+       {LambScalar{{literal, date}},
         LambScalar{{date, literal, {kBinary, 0, 1, Op::kEquals, kDate}}},
         LambScalar{
             {date, {kNull, 0, 0, {}, kInt64}, {kCoalesce, 0, 1, {}, kDate}}},

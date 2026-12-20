@@ -134,6 +134,8 @@
 
 残る W2.1 は共有 DAG 上の支配マスク、キーと状態更新をまたぐ部分式共有、INT64 以外への不変式移動の拡張。
 
+**W2.3 の単独列**。[単一の入力命令](../../expression/lamb_scalar.hpp) を独立したバッチ式の出力にできるようにした。[SingleInputRootsFollowTheSelectedRowDomain と InputStagePromotionStaysLocalAndReadsSelectedRows](../../executor/high_ir_test.cpp) で INT64・DOUBLE・DATE・STRING・BYTES・NUMERIC の選択順と、ワーカーごとの LLVM 昇格を検査する。
+
 **W2.3 の型付き NULL**。静的な NULL を単独の射影と固定幅の複数出力 DAG で受け付ける。[射影の試験](../../executor/high_ir_test.cpp) で入力選択・重複・型・パラメータを、[LLVM の試験](../../expression/jit_test.cpp) で先行する検査付き演算の到達性とエラーを確認する。型が確定していない NULL と、日時などの意味を持つ文字列は対象外。
 
 **W2.3 の移行状況**。HighProgram と BatchExpression のフィルタ束縛を [同じ判定](../../executor/detail/high_program.cpp) に統一した。符号付き整数の列・定数・計算結果を条件にする場合は、既存の比較命令で非零を判定する。[バッチ評価](../../executor/executor_extra_test.cpp) と [結合残余条件](../../executor/detail/pipeline/pipeline_p3b_test.cpp) で確認する。未対応の型・関数は引き続き VM または AST で評価する。W2.2 と撤去条件が揃うまで VM は残す。
