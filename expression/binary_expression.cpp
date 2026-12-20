@@ -472,6 +472,15 @@ bool PlainStringComparable(std::string_view s) {
   return true;
 }
 
+StatusOr<Value> CompareUncollatedText(BinaryOperation op, std::string_view left,
+                                      std::string_view right) {
+  if (PlainStringComparable(left) && PlainStringComparable(right))
+    return EvalOrdered(op, left, right);
+  // Keep the AST's timestamp and interval rules for ambiguous text.
+  return TryEvaluateBinary(op, Value(std::string(left)),
+                           Value(std::string(right)));
+}
+
 StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                                   const Value& right) {
   if (op == BinaryOperation::kIsDistinctFrom ||

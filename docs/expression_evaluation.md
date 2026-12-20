@@ -16,6 +16,15 @@ named-layout checks for JIT. Projection can bind by ordinal when the
 augmented layout has lost its column names. Selection replays failed
 batches against the original conjuncts to preserve error suppression.
 
+A stage can compare uncollated VARCHAR inputs and literals with the six
+ordered comparison operators. VARCHAR and BYTES also support NULL tests.
+A text literal slot stores a word offset to a byte length and payload
+in the same execution frame. Frame copies and changed literal lengths do
+not affect generated code. Borrowed column slices are read only on active,
+non-NULL lanes. Both evaluators use the AST comparison rules for ambiguous
+text such as timestamps. A mixed or collated physical column prevents
+the native call and preserves the original value metadata during replay.
+
 A CASE, IF, IFNULL or COALESCE with a DOUBLE result promotes the chosen
 integer or decimal value before any parent expression runs. This also
 applies when the physical input differs from its declared type and the

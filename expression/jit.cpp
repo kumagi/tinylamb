@@ -1966,6 +1966,27 @@ SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
 // A borrowed slice remains valid only for the current stage invocation.
+// Bits 0 and 1 of literal_mask distinguish frame-relative text from
+// borrowed column slices. 0/1 are results, 2 requests ordered replay.
+extern "C" uint64_t TinylambCompareText(uint32_t operation,
+                                        uint32_t literal_mask, const void* lhs,
+                                        const void* rhs) noexcept {
+  auto view = [&](const void* data, unsigned bit) {
+    return (literal_mask & bit)
+               ? LambScalar::LiteralText(static_cast<const int64_t*>(data))
+               : static_cast<const StringSlice*>(data)->View();
+  };
+  try {
+    auto result = CompareUncollatedText(static_cast<BO>(operation),
+                                        view(lhs, 1), view(rhs, 2));
+    if (result.HasValue() && !result.Value().IsNull())
+      return result.Value().Truthy();
+  } catch (...) {
+    // Exceptions cannot cross the JIT boundary.
+  }
+  return 2;
+}
+
 extern "C" int64_t TinylambCharacterLength(const StringSlice* slice) noexcept {
   return Utf8CodePointCountSwar(slice->View());
 }
@@ -2011,7 +2032,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     return program &&
            std::any_of(program->code.begin(), program->code.end(),
                        [](const auto& inst) {
-                         return inst.kind == LambScalar::Kind::kCallBuiltin;
+                         return inst.kind == LambScalar::Kind::kCallBuiltin ||
+                                LambScalar::SliceInput(inst.type);
                        });
   };
   // One slot per invocation, outside all lane loops.
@@ -2073,6 +2095,35 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     Val* runtime_failure = BFalse(u);
     vector<Checked> values;
     values.reserve(program.code.size());
+    auto call_active = [&](Val* missing_arg, Val* child_failed) {
+      using enum LambScalar::Kind;
+      auto* active =
+          u.Not(u.Or(missing_arg, masked ? child_failed : eager_error));
+      if (invalid_code) active = u.And(active, u.Not(invalid_code));
+      for (size_t i = values.size(); !parents.empty() && parents[i];
+           i = parents[i]) {
+        const auto& parent = program.code[parents[i]];
+        if (parent.lhs == i) continue;
+        const auto& left = values[parent.lhs];
+        if (parent.kind == kIfError) {
+          active = u.And(active, left.failed);
+          continue;
+        }
+        active = u.And(active, u.Not(left.failed));
+        auto* missing = left.value.is_null;
+        if (parent.kind == kCoalesce) {
+          active = u.And(active, missing);
+        } else if (parent.kind == kSelect) {
+          auto* take = u.And(u.Not(missing), u.Ne(left.value.bits, u.I64(0)));
+          active = u.And(active, parent.rhs == i ? take : u.Not(take));
+        } else if (LambScalar::IsLogical(parent.op)) {
+          auto* need = parent.op == BO::kAnd ? u.Ne(left.value.bits, u.I64(0))
+                                             : u.Eq(left.value.bits, u.I64(0));
+          active = u.And(active, u.Or(missing, need));
+        }
+      }
+      return active;
+    };
     for (const auto& inst : program.code) {
       using enum LambScalar::Kind;
       SsaLane value;
@@ -2093,7 +2144,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
               [&] { return IsNull(bitmap, physical); });
           if (LambScalar::SliceInput(inst.type)) {
-            // Only length calls can consume a slice. Never load its payload
+            // Never load a slice payload
             // before resolving the input NULL and control-flow masks.
             static_assert(sizeof(StringSlice) == 16 &&
                           offsetof(StringSlice, length) == 0);
@@ -2107,6 +2158,11 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           break;
         }
         case kLiteral:
+          if (inst.type == ValueType::kVarChar) {
+            auto* offset = u.LoadAt(u.i64, literals, u.I64(inst.lhs));
+            value = {Gep(u, u.i64, literals, offset), BFalse(u)};
+            break;
+          }
           value = {u.LoadAt(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
                    inst.type == ValueType::kDouble};
           break;
@@ -2161,33 +2217,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
           }
-          auto* active =
-              u.Not(u.Or(missing_arg, masked ? child_failed : eager_error));
-          if (invalid_code) active = u.And(active, u.Not(invalid_code));
-          for (size_t i = values.size(); !parents.empty() && parents[i];
-               i = parents[i]) {
-            const auto& parent = program.code[parents[i]];
-            if (parent.lhs == i) continue;
-            const auto& left = values[parent.lhs];
-            if (parent.kind == kIfError) {
-              active = u.And(active, left.failed);
-              continue;
-            }
-            active = u.And(active, u.Not(left.failed));
-            auto* missing = left.value.is_null;
-            if (parent.kind == kCoalesce) {
-              active = u.And(active, missing);
-            } else if (parent.kind == kSelect) {
-              auto* take =
-                  u.And(u.Not(missing), u.Ne(left.value.bits, u.I64(0)));
-              active = u.And(active, parent.rhs == i ? take : u.Not(take));
-            } else if (LambScalar::IsLogical(parent.op)) {
-              auto* need = parent.op == BO::kAnd
-                               ? u.Ne(left.value.bits, u.I64(0))
-                               : u.Eq(left.value.bits, u.I64(0));
-              active = u.And(active, u.Or(missing, need));
-            }
-          }
+          auto* active = call_active(missing_arg, child_failed);
           const auto source = program.code[inst.lhs].type;
           if (LambScalar::SliceInput(source)) {
             auto* length = u.IfElse(
@@ -2281,6 +2311,29 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         case kBinary: {
           const auto& lhs = values[inst.lhs].value;
           const auto& rhs = values[inst.rhs].value;
+          if (program.code[inst.lhs].type == ValueType::kVarChar) {
+            auto* missing = u.Or(lhs.is_null, rhs.is_null);
+            auto* active = call_active(missing, BFalse(u));
+            const unsigned mask =
+                (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
+                (program.code[inst.rhs].kind == kLiteral ? 2 : 0);
+            auto* result = u.IfElse(
+                active, "compare_text",
+                [&]() -> Val* {
+                  auto* sig = llvm::FunctionType::get(
+                      u.i64, {u.i32, u.i32, u.ptr, u.ptr}, false);
+                  auto* callee = u.b.CreateIntToPtr(
+                      u.I64(reinterpret_cast<uintptr_t>(&TinylambCompareText)),
+                      u.ptr);
+                  return u.b.CreateCall(sig, callee,
+                                        {u.I32(static_cast<uint32_t>(inst.op)),
+                                         u.I32(mask), lhs.bits, rhs.bits});
+                },
+                [&] { return u.I64(0); });
+            runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
+            value = {result, missing};
+            break;
+          }
           const bool floating =
               inst.type == ValueType::kDouble || lhs.is_double || rhs.is_double;
           value = floating ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)

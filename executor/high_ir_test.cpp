@@ -958,6 +958,82 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
 }
 
+TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
+  using Op = BinaryOperation;
+  const Schema schema("t", {Column("s", ValueType::kVarChar),
+                            Column("r", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s"), r = ColumnValueExp("t.r");
+  const auto long_text = std::string(87, 'a');
+  const auto nul = std::string("a\0z", 3);
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value("a")}));
+  input.Append(Row({Value(""), Value()}));
+  input.Append(
+      Row({Value(std::string(long_text)), Value(std::string(long_text))}));
+  input.Append(Row({Value(std::string(nul)), Value("a")}));
+  input.Append(
+      Row({Value("2024-01-01T00:00:00Z"), Value("2023-12-31T19:00:00-05:00")}));
+  input.Append(Row({Value("あ"), Value("い")}));
+  const std::vector<uint32_t> selected{3, 2, 4, 0, 5, 1, 2};
+  input.SetSelection(selected);
+  auto check = [&](const Expression& expr) {
+    LambProjectionStage::Bound source{};
+    auto stage = LambProjectionStage::Match(0, expr, schema, &source.literals);
+    ASSERT_TRUE(stage) << expr->ToString();
+    source.stage = *stage;
+    LambProjectionStage::Bound bound{source.stage, source.literals, {}};
+    std::vector<int64_t>().swap(source.literals);
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(stage->program);
+        ASSERT_TRUE(bound.kernel);
+        std::vector<LambScalar::Input> views;
+        ASSERT_TRUE(BindStageInputs(input, *stage, views));
+        std::vector<int64_t> bits(input.Size());
+        std::vector<uint8_t> nulls(input.Size());
+        ASSERT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
+                                         selected.data(), input.Size(),
+                                         bits.data(), nulls.data()),
+                  input.Size());
+      }
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                            bound.Evaluate(input, schema, &attempted));
+
+      EXPECT_EQ(attempted, jit);
+      for (size_t i = 0; i < input.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, ast,
+                              expr->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(out.ValueAt(i), ast) << expr->ToString() << " row " << i;
+      }
+    }
+  };
+  const auto a = ConstantValueExp(Value(std::string(nul)));
+  const auto b = ConstantValueExp(Value(std::string(long_text)));
+  for (auto op :
+       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+        Op::kGreaterThan, Op::kGreaterThanEquals}) {
+    check(BinaryExpressionExp(s, op, r));
+    check(BinaryExpressionExp(s, op, a));
+    check(BinaryExpressionExp(b, op, s));
+  }
+  check(BinaryExpressionExp(BinaryExpressionExp(s, Op::kEquals, b), Op::kOr,
+                            BinaryExpressionExp(s, Op::kEquals, a)));
+  check(UnaryExpressionExp(s, UnaryOperation::kIsNull));
+  check(UnaryExpressionExp(s, UnaryOperation::kIsNotNull));
+  check(BinaryExpressionExp(s, Op::kEquals, ConstantValueExp(Value(""))));
+  Column ci("s", ValueType::kVarChar);
+  ci.SetCollation(2);
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, BinaryExpressionExp(s, Op::kEquals, a), Schema("t", {ci})));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(s, Op::kEquals,
+                          ConstantValueExp(Value("a").WithCollation(2))),
+      schema));
+}
+
 TEST(HighProgramTest, LengthStageCountsSelectedUtf8AndRawBytesLikeAst) {
   using enum ScalarFunctionId;
   const Schema schema(
@@ -1501,56 +1577,61 @@ TEST(HighProgramTest,
       BinaryExpressionExp(BinaryExpressionExp(ConstantValueExp(Value(12)),
                                               kDivide, ColumnValueExp("t.x")),
                           kGreaterThan, ConstantValueExp(Value(0)));
-  const auto keep = BinaryExpressionExp(ColumnValueExp("t.s"), kEquals,
-                                        ConstantValueExp(Value("keep")));
-  const auto predicate = BinaryExpressionExp(positive, kAnd, keep);
-  ASSERT_FALSE(LambFilterStage::Match(predicate, schema));
-  FilterOp root(predicate, schema, {}, FilterOp::Estimate{{1, 7}, 100, 50});
-  auto worker = root.CloneForWorker();
-  DataChunk input(schema), output;
-  input.Append(Row({Value(0), Value("drop")}));
-  input.Append(Row({Value(-1), Value("keep")}));
-  input.Append(Row({Value(2), Value("keep")}), RowPosition(8, 2));
-  input.Append(Row({Value(0), Value()}));
-  input.Append(Row({Value(0), Value("keep")}));
-  input.Append(Row({Value(4), Value("keep")}), RowPosition(8, 5));
-  // A rejecting sibling suppresses division by zero on rows 0 and 3.
-  input.SetSelection(std::array<uint32_t, 7>{5, 1, 2, 0, 5, 3, 2});
-  bool handled = false, exhausted = false;
+  for (auto op : {kLike, kEquals}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    const auto keep = BinaryExpressionExp(ColumnValueExp("t.s"), op,
+                                          ConstantValueExp(Value("keep")));
+    const auto predicate = BinaryExpressionExp(positive, kAnd, keep);
+    auto stage = LambFilterStage::Match(predicate, schema);
+    ASSERT_EQ(stage.has_value(), op == kEquals);
+    FilterOp root(predicate, schema, std::move(stage),
+                  FilterOp::Estimate{{1, 7}, 100, 50});
+    auto worker = root.CloneForWorker();
+    DataChunk input(schema), output;
+    input.Append(Row({Value(0), Value("drop")}));
+    input.Append(Row({Value(-1), Value("keep")}));
+    input.Append(Row({Value(2), Value("keep")}), RowPosition(8, 2));
+    input.Append(Row({Value(0), Value()}));
+    input.Append(Row({Value(0), Value("keep")}));
+    input.Append(Row({Value(4), Value("keep")}), RowPosition(8, 5));
+    // A rejecting sibling suppresses division by zero on rows 0 and 3.
+    input.SetSelection(std::array<uint32_t, 7>{5, 1, 2, 0, 5, 3, 2});
+    bool handled = false, exhausted = false;
 
-  ASSERT_SUCCESS(root.Process(nullptr, input, &output, &exhausted));
-  ASSERT_SUCCESS(
-      worker->ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled));
+    ASSERT_SUCCESS(root.Process(nullptr, input, &output, &exhausted));
+    ASSERT_SUCCESS(
+        worker->ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled));
 
-  ASSERT_TRUE(handled);
-  ASSERT_EQ(input.Size(), 4U);
-  ASSERT_EQ(output.Size(), input.Size());
-  for (size_t i = 0; i < input.Size(); ++i) {
-    EXPECT_EQ(input.MapRowIndex(i), i % 2 ? 2U : 5U);
-    EXPECT_EQ(output.RowAt(i), input.RowAt(i));
-    EXPECT_EQ(output.PositionAt(i), input.PositionAt(i));
+    ASSERT_TRUE(handled);
+    ASSERT_EQ(input.Size(), 4U);
+    ASSERT_EQ(output.Size(), input.Size());
+    for (size_t i = 0; i < input.Size(); ++i) {
+      EXPECT_EQ(input.MapRowIndex(i), i % 2 ? 2U : 5U);
+      EXPECT_EQ(output.RowAt(i), input.RowAt(i));
+      EXPECT_EQ(output.PositionAt(i), input.PositionAt(i));
+    }
+    input.SetSelection(std::array<uint32_t, 3>{2, 4, 0});
+    const auto error = positive->TryEvaluate(input.RowAt(1), schema);
+    ASSERT_FALSE(error.HasValue());
+    EXPECT_EQ(
+        worker->ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled),
+        error.GetStatus());
+    EXPECT_FALSE(handled);
+    ASSERT_EQ(input.Size(), 3U);
+    EXPECT_EQ(input.MapRowIndex(1), 4U);
+    EXPECT_EQ(root.Process(nullptr, input, &output, &exhausted),
+              error.GetStatus());
+    EXPECT_TRUE(output.Empty());
+    const auto observed = root.ObservedRows();
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(observed->input, 14U);
+    EXPECT_EQ(observed->output, 8U);
+    std::ostringstream explain;
+    root.DumpExplain(explain, 0);
+    EXPECT_NE(
+        explain.str().find("SelectionStats rows_evaluated=14 rows_selected=8"),
+        std::string::npos);
   }
-  input.SetSelection(std::array<uint32_t, 3>{2, 4, 0});
-  const auto error = positive->TryEvaluate(input.RowAt(1), schema);
-  ASSERT_FALSE(error.HasValue());
-  EXPECT_EQ(
-      worker->ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled),
-      error.GetStatus());
-  EXPECT_FALSE(handled);
-  ASSERT_EQ(input.Size(), 3U);
-  EXPECT_EQ(input.MapRowIndex(1), 4U);
-  EXPECT_EQ(root.Process(nullptr, input, &output, &exhausted),
-            error.GetStatus());
-  EXPECT_TRUE(output.Empty());
-  const auto observed = root.ObservedRows();
-  ASSERT_TRUE(observed);
-  EXPECT_EQ(observed->input, 14U);
-  EXPECT_EQ(observed->output, 8U);
-  std::ostringstream explain;
-  root.DumpExplain(explain, 0);
-  EXPECT_NE(
-      explain.str().find("SelectionStats rows_evaluated=14 rows_selected=8"),
-      std::string::npos);
 }
 
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {

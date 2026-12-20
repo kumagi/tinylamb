@@ -51,6 +51,9 @@ class EvaluationContext;
 // to byte comparison.  Shared by the TryEvaluateBinary fast path and the
 // scan-filter simple-predicate compiler.
 [[nodiscard]] bool PlainStringComparable(std::string_view s);
+[[nodiscard]] StatusOr<Value> CompareUncollatedText(BinaryOperation op,
+                                                    std::string_view left,
+                                                    std::string_view right);
 
 // Cheap shape check before attempting timestamp comparison on string operands.
 [[nodiscard]] inline bool LooksLikeTimestampText(std::string_view text) {

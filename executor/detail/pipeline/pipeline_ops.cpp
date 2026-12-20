@@ -4166,7 +4166,9 @@ bool BindStageInputs(const DataChunk& input,
         (view.null_bitmap && view.null_words < (rows + 63) / 64))
       return false;
     if (LambScalar::SliceInput(inst.type)) {
-      if (col.StringSlices().size() != rows) return false;
+      if (col.StringSlices().size() != rows || col.HasMixedCollation() ||
+          col.ColumnCollation() != Collation::kNone)
+        return false;
       views.push_back({view.strings, view.null_bitmap});
     } else if (inst.type == ValueType::kDouble) {
       if (col.DoubleData().size() != rows) return false;
@@ -4201,6 +4203,19 @@ struct ScalarCell {
   size_t physical{};
   const Value* value{};
 
+  // No column and no row value denotes a non-NULL bound text literal.
+  bool Missing() const {
+    return value ? value->IsNull() : column && column->IsNull(physical);
+  }
+  bool PlainText() const {
+    if (value)
+      return value->type == ValueType::kVarChar && !value->Collation() &&
+             !value->IsJson() && !value->IsVector() && !value->IsInterval();
+    return !column ||
+           (column->Type() == ValueType::kVarChar &&
+            !column->IsHeterogeneous() && !column->HasMixedCollation() &&
+            column->ColumnCollation() == Collation::kNone);
+  }
   Value Read() const { return value ? *value : column->ValueAt(physical); }
   StatusOr<Value> Length(ScalarFunctionId fn, ValueType type) const {
     if (value ? value->type != type && !value->IsNull()
@@ -4265,6 +4280,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         values[id] = load(stage.inputs[inst.lhs]).Read();
         break;
       case kLiteral:
+        if (LambScalar::SliceInput(inst.type)) break;
         values[id] = inst.LiteralValue(literals[inst.lhs]);
         break;
       case kCast:
@@ -4289,6 +4305,36 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
             const Value args[] = {arg, values[inst.rhs]};
             return ExecuteMathBuiltin(inst.builtin, args);
+          }
+          if (LambScalar::SliceInput(code[inst.lhs].type)) {
+            auto text_cell = [&](uint32_t i) {
+              const auto& src = code[i];
+              if (src.kind == kInput) return load(stage.inputs[src.lhs]);
+              return ScalarCell{};
+            };
+            const auto left = text_cell(inst.lhs);
+            if (inst.kind == kUnary)
+              return Value(left.Missing() ==
+                           (inst.unary == UnaryOperation::kIsNull));
+            const auto right = text_cell(inst.rhs);
+            if (left.Missing() || right.Missing()) return Value();
+            auto view = [&](const ScalarCell& cell, uint32_t i) {
+              if (cell.value)
+                return std::string_view(cell.value->value.varchar_value);
+              if (cell.column) return cell.column->StringViewAt(cell.physical);
+              return LambScalar::LiteralText(literals.data() +
+                                             literals[code[i].lhs]);
+            };
+            if (left.PlainText() && right.PlainText())
+              return CompareUncollatedText(inst.op, view(left, inst.lhs),
+                                           view(right, inst.rhs));
+            auto read = [&](const ScalarCell& cell, uint32_t i) {
+              return cell.column || cell.value
+                         ? cell.Read()
+                         : Value(std::string(view(cell, i)));
+            };
+            return TryEvaluateBinary(inst.op, read(left, inst.lhs),
+                                     read(right, inst.rhs));
           }
           if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
           return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
@@ -4684,9 +4730,23 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
   // A failed JIT call has no visible output. Replay in logical order, so the
   // first live error is identical to ordinary execution.
   bool attempted = false;
-  ASSIGN_OR_RETURN(ColumnVector, flags,
-                   filter.Evaluate(input, input_schema_, &attempted));
-  AppendTruthyIndices(flags, n, &selection_vector_);
+  auto flags = filter.Evaluate(input, input_schema_, &attempted);
+  if (!flags.HasValue()) {
+    // WHERE can suppress an earlier arithmetic error with a rejecting
+    // sibling. Reuse Selection's tolerant conjunct replay, keeping the
+    // incoming selection untouched until the entire batch succeeds.
+    if (flags.GetStatus() == Status::kQueryCanceled ||
+        filter.stage.program.code.back().op != BinaryOperation::kAnd)
+      return flags.GetStatus();
+    if (!selection_)
+      selection_ =
+          std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+    ASSIGN_OR_RETURN(std::span<const uint32_t>, rows,
+                     selection_->SelectRows(input));
+    selection_vector_.assign(rows.begin(), rows.end());
+    return Status::kSuccess;
+  }
+  AppendTruthyIndices(flags.Value(), n, &selection_vector_);
   return Status::kSuccess;
 }
 

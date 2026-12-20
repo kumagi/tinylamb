@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -133,6 +134,13 @@ struct LambScalar {
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  // Frame slots precede a variable tail. A text slot holds a word offset
+  // to the byte count and payload, so a copied binding needs no relocation.
+  [[nodiscard]] static std::string_view LiteralText(
+      const int64_t* body) noexcept {
+    return {reinterpret_cast<const char*>(body + 1),
+            static_cast<size_t>(*body)};
+  }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
   }
@@ -212,7 +220,8 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> UnaryResult(
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
-    if (type == ValueType::kDate && (op == kIsNull || op == kIsNotNull))
+    if ((type == ValueType::kDate || SliceInput(type)) &&
+        (op == kIsNull || op == kIsNotNull))
       return ValueType::kInt64;
     if (type != ValueType::kInt64 && type != ValueType::kDouble) return {};
     switch (op) {
@@ -242,6 +251,7 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
+    if (lhs == kVarChar && rhs == kVarChar && IsComparison(op)) return kInt64;
     if (lhs == kDate && rhs == kDate && IsComparisonPredicate(op))
       return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
@@ -310,6 +320,8 @@ struct LambScalar {
           // The right argument follows the left subtree, so ordinal zero
           // unambiguously denotes a single-argument call.
           if (inst.lhs >= id || inst.op != BinaryOperation{} ||
+              (SliceInput(code[inst.lhs].type) &&
+               code[inst.lhs].kind != Kind::kInput) ||
               Predicate(code[inst.lhs]))
             return false;
           std::optional<ValueType> second;
@@ -339,7 +351,9 @@ struct LambScalar {
           if ((inst.type != ValueType::kInt64 &&
                inst.type != ValueType::kDouble &&
                inst.type != ValueType::kDate &&
-               !(inst.kind == Kind::kInput && SliceInput(inst.type))) ||
+               inst.type != ValueType::kVarChar &&
+               !(inst.kind == Kind::kInput &&
+                 inst.type == ValueType::kBytes)) ||
               inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;

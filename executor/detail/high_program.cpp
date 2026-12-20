@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -63,6 +64,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   Item item{output};
   auto& code = item.program.code;
   std::vector<int64_t> literals;
+  std::vector<std::pair<size_t, std::string_view>> text;
   auto boolean = [&](const LambScalar::Inst& value) {
     return LambScalar::Predicate(value) ||
            (value.kind == LambScalar::Kind::kInput &&
@@ -93,6 +95,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
+      if (literal.type == ValueType::kVarChar && !literal.IsNull() &&
+          !literal.IsInterval() && !literal.IsJson() && !literal.IsVector() &&
+          !literal.Collation()) {
+        code.push_back({LambScalar::Kind::kLiteral,
+                        static_cast<uint32_t>(literals.size()),
+                        0,
+                        {},
+                        literal.type});
+        if (bound)
+          text.emplace_back(literals.size(), literal.value.varchar_value);
+        literals.push_back(0);
+        return true;
+      }
       if (!StageInputType(literal.type) || literal.IsUnsigned() ||
           literal.IsInterval() || literal.IsNull())
         return false;
@@ -276,12 +291,27 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const auto type =
           LambScalar::BinaryResult(b.Op(), code[lhs].type, code.back().type);
       if (!type) return false;
+      if (code[lhs].type == ValueType::kVarChar) {
+        for (const auto* operand : {&code[lhs], &code.back()}) {
+          if (operand->kind == LambScalar::Kind::kInput &&
+              schema.GetColumn(item.inputs[operand->lhs]).GetCollation())
+            return false;
+        }
+      }
       code.push_back({LambScalar::Kind::kBinary, lhs,
                       static_cast<uint32_t>(code.size() - 1), b.Op(), *type});
     }
     return true;
   };
   if (!emit(emit, expression) || !item.program.Valid()) return {};
+  for (const auto& [slot, bytes] : text) {
+    literals[slot] = static_cast<int64_t>(literals.size());
+    literals.push_back(static_cast<int64_t>(bytes.size()));
+    const size_t start = literals.size();
+    literals.resize(start + bytes.size() / 8 + (bytes.size() % 8 != 0));
+    if (!bytes.empty())
+      std::memcpy(literals.data() + start, bytes.data(), bytes.size());
+  }
   if (bound) *bound = std::move(literals);
   return item;
 }
