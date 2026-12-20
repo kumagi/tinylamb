@@ -40,6 +40,15 @@ Range-index I/O uses direction-independent `ClusteringStrength`; ascending
 order certification still uses `Correlation` and its layout-generation gate.
 The persisted statistics format is unchanged.
 
+## TLCS statistics publication
+
+Compaction stages inline statistics in the caller's writable transaction.
+Only commit marks them fresh. Abort preserves pending Auto-ANALYZE work.
+A read-only caller cannot publish catalog changes. Explicit `ANALYZE` and
+`CompactAllTablesToTlcs` perform their own refresh after compaction.
+Checkpoint auto-compaction uses a fresh write context per table so that a
+previous table's catalog writes do not prevent subsequent compactions.
+
 ## Search flow
 
 `Optimizer::Optimize` rewrites expressions, decomposes conjuncts while building

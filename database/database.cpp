@@ -3019,8 +3019,15 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
     }
-    MarkTableStatsPublished(canonical, tbl.FirstPageId(),
-                            tbl.LayoutGeneration(), ts.Rows());
+    // A rolled-back ANALYZE must not clear pending work for committed rows.
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, canonical, pid = tbl.FirstPageId(),
+                        generation = tbl.LayoutGeneration(),
+                        rows = ts.Rows()](TransactionStatus status) {
+          if (status == TransactionStatus::kCommitted) {
+            MarkTableStatsPublished(canonical, pid, generation, rows);
+          }
+        }));
   } else if (any_written) {
     ctx.txn_.MarkFailed();
     MarkCatalogMutated(ctx);
@@ -4037,7 +4044,11 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
               ctx.txn_.HasAnyPageVersionChains()) {
             break;
           }
-          std::ignore = TryAutoCompactTable(ctx, name);
+          // Publishing statistics writes the catalog. Do not carry that write
+          // set into the next table's quiescence check.
+          TransactionContext compact = BeginContext();
+          std::ignore = TryAutoCompactTable(compact, name);
+          RETURN_IF_FAIL(compact.PreCommit());
         }
       }
     }
@@ -4277,8 +4288,10 @@ Status Database::CompactTableToTlcs(TransactionContext& ctx,
                                     bool write_checkpoint,
                                     bool refresh_statistics,
                                     bool non_blocking_quiescence) {
-  return CompactTableImpl(ctx, schema_name, write_checkpoint,
-                          refresh_statistics, non_blocking_quiescence, {});
+  return CompactTableImpl(
+      ctx, schema_name, write_checkpoint,
+      refresh_statistics ? CompactStats::kRefresh : CompactStats::kInline,
+      non_blocking_quiescence, {});
 }
 
 Status Database::ImportOfflineTable(TransactionContext& ctx,
@@ -4287,7 +4300,8 @@ Status Database::ImportOfflineTable(TransactionContext& ctx,
   if (!next || ctx.txn_.IsReadOnly() || ctx.txn_.HasLogRecord()) {
     return Status::kInvalidArgument;
   }
-  return CompactTableImpl(ctx, name, false, true, false, next);
+  return CompactTableImpl(ctx, name, false, CompactStats::kRefresh, false,
+                          next);
 }
 
 Status Database::ImportOfflineTable(TransactionContext& ctx,
@@ -4297,13 +4311,13 @@ Status Database::ImportOfflineTable(TransactionContext& ctx,
       ctx.txn_.HasLogRecord()) {
     return Status::kInvalidArgument;
   }
-  return CompactTableImpl(ctx, name, false, true, false, {}, &source);
+  return CompactTableImpl(ctx, name, false, CompactStats::kRefresh, false, {},
+                          &source);
 }
 
 Status Database::CompactTableImpl(TransactionContext& ctx,
                                   std::string_view schema_name,
-                                  bool write_checkpoint,
-                                  bool refresh_statistics,
+                                  bool write_checkpoint, CompactStats stats,
                                   bool non_blocking_quiescence,
                                   const ImportRowReader& next,
                                   const TlcsImportSource* chunks) {
@@ -4336,7 +4350,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     }
   }
   const auto refresh_or_ok = [&] {
-    return (refresh_statistics && !ctx.txn_.IsReadOnly())
+    return (stats == CompactStats::kRefresh && !ctx.txn_.IsReadOnly())
                ? RefreshStatistics(ctx, schema_name)
                : Status::kSuccess;
   };
@@ -4606,24 +4620,12 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
 
   const bool has_inline_tlcs_stats =
       opened != nullptr && !opened->SerializedColumnStats().empty();
-  if (refresh_statistics && !ctx.txn_.IsReadOnly()) {
+  // Publishing in a separate transaction advances the catalog past the
+  // caller's snapshot. ANALYZE and bulk compaction own their refresh.
+  if (!ctx.txn_.IsReadOnly() &&
+      (stats == CompactStats::kRefresh ||
+       (stats == CompactStats::kInline && has_inline_tlcs_stats))) {
     RETURN_IF_FAIL(RefreshStatistics(ctx, schema_name));
-  } else if (has_inline_tlcs_stats) {
-    // 3B: publish inline TLCS statistics collected during WriteTlcsTempFile
-    // with zero extra table scan; if publish conflicts, mark for async
-    // Auto-ANALYZE.
-    TransactionContext pub_ctx = BeginContext();
-    Status pub_st = RefreshStatistics(pub_ctx, schema_name);
-    if (pub_st.ok()) {
-      pub_st = pub_ctx.PreCommit();
-    } else {
-      (void)pub_ctx.txn_.Abort();
-    }
-    if (!pub_st.ok()) {
-      RecordTableDmlCommitted(tbl.GetSchema().Name(),
-                              std::max<uint64_t>(1, opened->TotalRows()));
-    }
-    BumpSchemaEpoch();
   } else {
     BumpSchemaEpoch();
   }
@@ -4632,7 +4634,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
 
 bool Database::TryAutoCompactTable(TransactionContext& ctx,
                                    std::string_view schema_name,
-                                   bool refresh_statistics) {
+                                   CompactStats stats) {
   if (storage_ == nullptr || storage_->pm_ == nullptr ||
       !ctx.txn_.WriteSetEmpty() || ctx.txn_.HasLogRecord()) {
     return false;
@@ -4688,9 +4690,8 @@ bool Database::TryAutoCompactTable(TransactionContext& ctx,
   // Persist the newly installed columnar stubs and retired page IDs before
   // any subsequent DML can reuse retired PIDs or log against stub layouts.
   const Status st =
-      CompactTableToTlcs(ctx, schema_name, /*write_checkpoint=*/true,
-                         /*refresh_statistics=*/refresh_statistics,
-                         /*non_blocking_quiescence=*/true);
+      CompactTableImpl(ctx, schema_name, /*write_checkpoint=*/true, stats,
+                       /*non_blocking_quiescence=*/true, {});
   if (st == Status::kSuccess) {
     return true;
   }
@@ -4709,7 +4710,8 @@ bool Database::AutoCompactTableForAnalyze(TransactionContext& ctx,
       analyze_tlcs == nullptr || analyze_tlcs[0] == '\0' ||
       ::tinylamb::platform::EnvTruthy("TINYLAMB_ANALYZE_AUTO_TLCS");
   return enabled && AutoTlcsEnabled() &&
-         TryAutoCompactTable(ctx, schema_name, /*refresh_statistics=*/false);
+         TryAutoCompactTable(ctx, schema_name,
+                             CompactStats::kCallerWillRefresh);
 }
 
 void Database::OnBulkInsertCommitted(std::string_view table_name) {
@@ -4758,9 +4760,9 @@ Status Database::CompactAllTablesToTlcs() {
   std::vector<std::string> compacted;
   for (const std::string& name : tables) {
     TransactionContext ctx = BeginContext();
-    const Status st = CompactTableToTlcs(ctx, name, /*write_checkpoint=*/false,
-                                         /*refresh_statistics=*/false,
-                                         /*non_blocking_quiescence=*/false);
+    const Status st = CompactTableImpl(ctx, name, /*write_checkpoint=*/false,
+                                       CompactStats::kCallerWillRefresh,
+                                       /*non_blocking_quiescence=*/false, {});
     if (st == Status::kNotImplemented) {
       RETURN_IF_FAIL(ctx.PreCommit());
       continue;

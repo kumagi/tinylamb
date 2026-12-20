@@ -3649,6 +3649,54 @@ TEST_F(DatabaseExtraTest, AutoCompactPersistsStubsAcrossSubsequentDmlAndCrash) {
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
+TEST_F(DatabaseExtraTest, InlineStatsRespectCallerAbortAndPendingAnalyze) {
+  SqlEngine engine(*db_);
+  auto setup = db_->BeginContext();
+  ASSERT_TRUE(RunStatement(&engine, &setup, "CREATE TABLE measured (k INT64)"));
+  ASSERT_TRUE(
+      RunStatement(&engine, &setup, "INSERT INTO measured VALUES (1), (2)"));
+  ASSERT_SUCCESS(setup.PreCommit());
+  db_->RecordTableDmlCommitted("measured", 300);
+  const auto before = db_->LastCatalogCommitTimestamp();
+
+  auto writer = db_->BeginContext();
+  ASSERT_SUCCESS(db_->CompactTableToTlcs(writer, "measured", true, false));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, local,
+                        db_->GetStatistics(writer, "measured"));
+  EXPECT_EQ(local.Rows(), 2U);
+  EXPECT_EQ(db_->LastCatalogCommitTimestamp(), before);
+  ASSERT_SUCCESS(writer.Abort());
+
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, persisted,
+                        db_->GetStatistics(reader, "measured"));
+  EXPECT_EQ(persisted.Rows(), 0U);
+  EXPECT_TRUE(db_->TableNeedsAutoAnalyze("measured"));
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, CheckpointPublishesInlineStatsForEachCompactedTable) {
+  SqlEngine engine(*db_);
+  auto setup = db_->BeginContext();
+  for (const std::string name : {"first_t", "second_t"}) {
+    ASSERT_TRUE(
+        RunStatement(&engine, &setup, "CREATE TABLE " + name + " (k INT64)"));
+    ASSERT_TRUE(RunStatement(&engine, &setup,
+                             "INSERT INTO " + name + " VALUES (1), (2)"));
+  }
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
+
+  auto reader = db_->BeginReadOnlyContext();
+  for (const std::string name : {"first_t", "second_t"}) {
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats,
+                          db_->GetStatistics(reader, name));
+    EXPECT_EQ(stats.Rows(), 2U) << name;
+  }
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
 TEST_F(DatabaseExtraTest,
        TlcsCompactionPublishesInlineStatsAndAutoAnalyzeTracksFreshness) {
   {

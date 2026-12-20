@@ -287,8 +287,9 @@ class Database final : public CatalogReader {
       const std::function<void()>& after_catalog_update);
   void PersistVectorArtifactsForTable(const std::string& name,
                                       const Table& tbl);
+  enum class CompactStats { kRefresh, kInline, kCallerWillRefresh };
   Status CompactTableImpl(TransactionContext& ctx, std::string_view schema_name,
-                          bool write_checkpoint, bool refresh_statistics,
+                          bool write_checkpoint, CompactStats stats,
                           bool non_blocking_quiescence,
                           const ImportRowReader& next,
                           const TlcsImportSource* chunks = nullptr);
@@ -351,7 +352,7 @@ class Database final : public CatalogReader {
 
   bool TryAutoCompactTable(TransactionContext& ctx,
                            std::string_view schema_name,
-                           bool refresh_statistics = false);
+                           CompactStats stats = CompactStats::kInline);
 
   struct TableStatsFreshness {
     page_id_t first_pid{0};
