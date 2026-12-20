@@ -244,6 +244,13 @@ class PipelineGroupTable {
   PipelineGroupTable(PipelineGroupTable&&) = delete;
   PipelineGroupTable& operator=(PipelineGroupTable&&) = delete;
   ~PipelineGroupTable() = default;
+  // Compact buckets reserve UINT32_MAX for empty. Ordinary buckets store
+  // gid + 1 with zero for empty. Both admit exactly UINT32_MAX groups.
+  [[nodiscard]] static constexpr bool FitsGroupIds(uint64_t groups,
+                                                   uint64_t additional) {
+    constexpr uint64_t limit = std::numeric_limits<uint32_t>::max();
+    return groups <= limit && additional <= limit - groups;
+  }
   [[nodiscard]] StatusOr<size_t> FindOrCreate(
       const std::vector<Value>& canonical_key);
   [[nodiscard]] StatusOr<size_t> FindOrCreate(Row key);

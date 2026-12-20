@@ -1259,6 +1259,68 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(txn.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, GroupIdsReserveEmptySlotsAcrossWorkerMerges) {
+  constexpr uint64_t limit = std::numeric_limits<uint32_t>::max();
+  constexpr uint64_t worker = uint64_t{1} << 31;
+  constexpr uint64_t large = std::numeric_limits<uint64_t>::max();
+
+  EXPECT_TRUE(PipelineGroupTable::FitsGroupIds(limit - 1, 1));
+  EXPECT_TRUE(PipelineGroupTable::FitsGroupIds(limit, 0));
+  EXPECT_FALSE(PipelineGroupTable::FitsGroupIds(limit, 1));
+  EXPECT_TRUE(PipelineGroupTable::FitsGroupIds(worker, worker - 1));
+  EXPECT_FALSE(PipelineGroupTable::FitsGroupIds(worker, worker));
+  EXPECT_FALSE(PipelineGroupTable::FitsGroupIds(0, limit + 1));
+  EXPECT_FALSE(PipelineGroupTable::FitsGroupIds(large, 1));
+  EXPECT_FALSE(PipelineGroupTable::FitsGroupIds(1, large));
+}
+
+TEST(PipelineP3bTest, CompactGroupIdsExpireOnMidBatchPrefixFlush) {
+  TestKnobsGuard knobs(64ULL << 10);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(4ULL << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  const Schema schema(
+      "s", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  const Schema result(
+      "out", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar),
+              Column("n", ValueType::kInt64)});
+  OocGroupAggSink sink(schema, {ColumnValueExp("k"), ColumnValueExp("v")},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kCount, ColumnValueExp("k"))},
+                       result);
+  ASSERT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+  DataChunk input(schema);
+  // The short pair owns ID zero. Neither arena key replaces the cached pair,
+  // but inserting the second forces a reset and reuses ID zero.
+  input.Append(Row({Value(1), Value("a")}));
+  input.Append(Row({Value(1), Value(std::string(40000, 'b'))}));
+  input.Append(Row({Value(1), Value(std::string(40000, 'c'))}));
+  input.Append(Row({Value(1), Value("a")}));
+
+  ASSERT_EQ(sink.Consume(&ctx, 0, input), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+  DataChunk output;
+  std::unordered_map<std::string, int64_t> counts;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          source->NextBatch(&ctx, &output, kDefaultVectorSize));
+    if (!got) break;
+    for (size_t i = 0; i < output.Size(); ++i) {
+      const Row row = output.RowAt(i);
+      ASSERT_TRUE(
+          counts.emplace(row[1].value.varchar_value, row[2].AsInt64()).second);
+    }
+  }
+
+  ASSERT_EQ(counts.size(), 3U);
+  EXPECT_EQ(counts["a"], 2);
+  EXPECT_EQ(counts[std::string(40000, 'b')], 1);
+  EXPECT_EQ(counts[std::string(40000, 'c')], 1);
+}
+
 TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});

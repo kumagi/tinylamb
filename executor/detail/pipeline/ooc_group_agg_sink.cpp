@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1236,7 +1237,10 @@ class
       const size_t current_leaf = leaf_idx_;
       const PartitionLeaf& leaf = leaves_.leaves[current_leaf];
       const size_t op_budget = EffectiveLeafBudgetBytes();
+      // A raw or packed row adds at most one key. Use the sorted, one-key
+      // reducer if a single leaf cannot prove that all its IDs fit.
       if (leaf.skew_fallback ||
+          !PipelineGroupTable::FitsGroupIds(0, leaf.row_count) ||
           (op_budget > 0 && leaf.estimated_bytes > op_budget)) {
         RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
         ++leaf_idx_;
@@ -2256,6 +2260,7 @@ StatusOr<size_t> PipelineGroupTable::FindOrCreate(
     slot = (slot + 1) & mask;
   }
   const size_t group = keys_.size();
+  if (!FitsGroupIds(group, 1)) return Status::kTooBigData;
   keys_.emplace_back(canonical_key);
   table_[slot] =
       KeySlot{.group_plus_1 = static_cast<uint32_t>(group + 1), .hash32 = h32};
@@ -2282,6 +2287,7 @@ StatusOr<size_t> PipelineGroupTable::FindOrCreate(Row key) {
     slot = (slot + 1) & mask;
   }
   const size_t group = keys_.size();
+  if (!FitsGroupIds(group, 1)) return Status::kTooBigData;
   keys_.push_back(std::move(key));
   table_[slot] =
       KeySlot{.group_plus_1 = static_cast<uint32_t>(group + 1), .hash32 = h32};
@@ -2462,6 +2468,7 @@ void OocGroupAggSink::BuildLayout() {
 struct OocGroupAggSink::CompactState {
   static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
   static constexpr uint64_t kMaxDenseSpan = 16384;
+  static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan, 1));  // NULL
   static constexpr size_t kDenseTableBytes = kMaxDenseSpan * sizeof(uint32_t);
   static constexpr uint8_t kKindMask = 0x07U;
   static constexpr uint8_t kKindEmpty = 0U;
@@ -2828,6 +2835,8 @@ struct OocGroupAggSink::CompactState {
   // vacant position. After either, the key is still known to be absent.
   uint32_t InsertMissing(size_t idx, const int64_t* kvals, uint16_t null_mask,
                          uint64_t hash, const std::string_view* strs) {
+    // Consume drains a full prefix and Finalize bounds all worker inputs.
+    assert(PipelineGroupTable::FitsGroupIds(num_groups, 1));
     if ((num_groups + 1) * 10 >= buckets.size() * 7) {
       Rehash(buckets.empty() ? 16 : buckets.size() * 2);
       idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
@@ -5203,11 +5212,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   }
   // A group ID remains valid across hash growth. Drain the ordered input
   // prefix only when the table must be reset, or at the end of the chunk.
+  bool has_last_i64_key = false;
+  bool has_last_pair_key = false;
   auto spill_prefix = [&](size_t end) -> Status {
     RETURN_IF_FAIL(apply_aggregates(agg_batch_start, end));
     agg_batch_start = end;
     RETURN_IF_FAIL(EnsurePartitioner(ctx));
     RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+    // An arena-backed pair that triggered a flush won't populate the cache.
+    has_last_i64_key = false;
+    has_last_pair_key = false;
     restore_latched_types();
     return Status::kSuccess;
   };
@@ -5225,7 +5239,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                     grant_cache_->Reserve(initial_delta);
     size_t charged_delta = initial_delta;
     bool flushed = false;
-    if ((!reserved || would_exceed_with_delta(initial_delta)) &&
+    if ((!reserved || !PipelineGroupTable::FitsGroupIds(compact_->Size(), 1) ||
+         would_exceed_with_delta(initial_delta)) &&
         !compact_->Empty()) {
       release_if(reserved, initial_delta);
       RETURN_IF_FAIL(spill_prefix(current_row_idx));
@@ -5263,11 +5278,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
   std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
   const bool use_varchar_keys = compact_->has_varchar_key;
-  bool has_last_i64_key = false;
   int64_t last_i64_key = 0;
   uint8_t last_i64_null = 0;
   uint32_t last_i64_gid = CompactState::kEmptyBucket;
-  bool has_last_pair_key = false;
   int64_t last_pair_k0 = 0;
   int64_t last_pair_k1 = 0;
   uint8_t last_pair_null = 0;
@@ -5474,8 +5487,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     if (inserted_new_group && (grant_exhausted || would_exceed_with_delta(0))) {
       RETURN_IF_FAIL(spill_prefix(idx + 1));
-      has_last_i64_key = false;
-      has_last_pair_key = false;
     }
   }
   if (agg_batch_start < active_rows) {
@@ -5739,6 +5750,9 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
 
     auto would_exceed_for = [&](size_t extra_delta) -> bool {
+      if (extra_delta &&
+          !PipelineGroupTable::FitsGroupIds(agg_table_->size(), 1))
+        return true;
       return WouldExceedGroupBudget(
           agg_table_->size(), mem_bytes_, budget_bytes_,
           partition_.Partitioned(), partition_.Shared(),
@@ -6008,7 +6022,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
     const size_t rb = EstimateRowMemoryBytes(row);
     const bool over_budget =
-        !raw_rows_.empty() && WillAddExceed(mem_bytes_, rb, budget_bytes_);
+        !PipelineGroupTable::FitsGroupIds(raw_rows_.size(), 1) ||
+        (!raw_rows_.empty() && WillAddExceed(mem_bytes_, rb, budget_bytes_));
     const bool grant_ok = !over_budget && (!grant_cache_.has_value() ||
                                            grant_cache_->Reserve(rb));
     if (over_budget || !grant_ok) {
@@ -6167,7 +6182,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   };
   if (!combined_) RETURN_IF_FAIL(Combine(ctx));
   if (!workers_.empty()) {
-    bool any_spilled = false;
+    bool partition_merge = false;
     std::vector<size_t> active_indices;
     active_indices.reserve(workers_.size());
     size_t total_partial_groups = 0;
@@ -6187,7 +6202,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       representative_rows_ += w->representative_rows_;
       filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
-      any_spilled |= w->partition_.Partitioned();
+      partition_merge |= w->partition_.Partitioned();
       const size_t w_groups =
           (w->compact_active_ && w->compact_ != nullptr)
               ? w->compact_->Size()
@@ -6200,8 +6215,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           largest_pos = active_indices.size();
         }
         active_indices.push_back(wi);
-        total_partial_groups += w_groups;
-        total_partial_bytes += w->mem_bytes_;
+        // Even the radix merge may route every group to one destination.
+        // Bound the worst case before adopting or mutating any worker.
+        if (!PipelineGroupTable::FitsGroupIds(total_partial_groups, w_groups)) {
+          partition_merge = true;
+        } else {
+          total_partial_groups += w_groups;
+        }
+        total_partial_bytes =
+            SaturatingAddBytes(total_partial_bytes, w->mem_bytes_);
       } else {
         if (w->grant_cache_.has_value()) {
           w->grant_cache_->ReleaseAll();
@@ -6289,7 +6311,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       return Status::kSuccess;
     };
 
-    if (!any_spilled) {
+    if (!partition_merge) {
       bool all_compact = !active_indices.empty();
       for (const size_t wi : active_indices) {
         if (!workers_[wi]->compact_active_ ||
