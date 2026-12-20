@@ -1945,6 +1945,22 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       out.access_rows = 0;
     } else if (n.op == HighOp::kDummyScan) {
       exact(1);
+    } else if (const auto& join = n.Join();
+               join && n.inputs.size() == 2 && out.rows) {
+      // A refreshed input estimate can exceed the one used by the physical
+      // planner. An outer join still emits each preserved row at least once.
+      // This adjusts sizing only: multiplicity can increase without bound.
+      for (size_t side = 0; side < n.inputs.size(); ++side) {
+        if (join->kind != JoinKind::kFullOuter &&
+            join->kind !=
+                (side == 0 ? JoinKind::kLeftOuter : JoinKind::kRightOuter))
+          continue;
+        const auto preserved = facts[n.inputs[side].producer].rows;
+        if (preserved && *preserved > *out.rows) {
+          out.rows = preserved;
+          out.basis = Basis::kDerived;
+        }
+      }
     } else if (n.inputs.size() == 1) {
       const auto& in = facts[n.inputs[0].producer];
       if (!out.access_rows) out.access_rows = in.access_rows;

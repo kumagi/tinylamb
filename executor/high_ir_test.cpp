@@ -3784,6 +3784,34 @@ TEST(HighProgramTest, PositionalOrderKeysSurvivePhysicalCompaction) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST(HighProgramTest, OuterJoinSizingFollowsRefreshedPreservedInputs) {
+  for (auto kind : {JoinKind::kLeftOuter, JoinKind::kRightOuter,
+                    JoinKind::kFullOuter, JoinKind::kInner}) {
+    auto right = std::make_shared<ValuesPlan>(
+        Schema("b", {Column("k", ValueType::kInt64)}),
+        std::vector<Row>{Row({Value(1)}), Row({Value(2)})});
+    const auto high = ImportHigh(std::make_shared<ProductPlan>(
+        Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, right,
+        std::vector<ColumnName>{ColumnName("b.k")}, kind));
+    ASSERT_SUCCESS(high.GetStatus());
+    HighProgram::Tail code(high.Instructions().begin(),
+                           high.Instructions().end());
+    code.back().planned_rows = 1;
+
+    LambEditor edit(std::move(code));
+    ASSERT_SUCCESS(edit.GetStatus());
+    const auto& output = edit.Cardinalities().back();
+
+    EXPECT_EQ(output.rows, kind == JoinKind::kInner        ? 1U
+                           : kind == JoinKind::kRightOuter ? 2U
+                                                           : 3U);
+    EXPECT_FALSE(output.upper_bound);
+    EXPECT_EQ(output.basis, kind == JoinKind::kInner
+                                ? LambCardinality::Basis::kStatistics
+                                : LambCardinality::Basis::kDerived);
+  }
+}
+
 TEST(HighProgramTest, CardinalityInvalidatesAfterEditAndRebindsAggregate) {
   const auto original = ImportHigh(Input("t"));
   HighProgram::Tail nodes(4);
