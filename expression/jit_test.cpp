@@ -124,6 +124,54 @@ TEST(JitTest, QueryBindingsAreIndependentOfRowAndStaticOperands) {
   EXPECT_FALSE(probe.Valid());
 }
 
+TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
+  using enum LambScalar::Kind;
+  using Scope = LambScalar::BindingScope;
+  using Mask = LambScalar::Mask;
+  using Op = BinaryOperation;
+  constexpr auto real = ValueType::kDouble;
+  // IFERROR(IFERROR(a / b, 1 / 0), 7). The recovery expression's
+  // literals are query-bound, but the mask on their use varies by row.
+  const LambScalar nested{{{kInput, 0},
+                           {kInput, 1},
+                           {kBinary, 0, 1, Op::kDivide, real},
+                           {kLiteral, 0},
+                           {kLiteral, 1},
+                           {kBinary, 3, 4, Op::kDivide, real},
+                           {kIfError, 2, 5, {}, real},
+                           {kLiteral, 2},
+                           {kIfError, 6, 7, {}, real}}};
+  ASSERT_TRUE(nested.Valid());
+  const auto meta = nested.Analyze();
+  ASSERT_EQ(meta.size(), 9U);
+  EXPECT_EQ(meta[0].handler, 6U);
+  EXPECT_EQ(meta[1].mask, Mask::kAfterLeft);
+  EXPECT_EQ(meta[2].next, Mask::kRecovery);
+  EXPECT_EQ(meta[3].guard, 6U);
+  EXPECT_EQ(meta[3].mask, Mask::kRecovery);
+  EXPECT_EQ(meta[3].handler, 8U);
+  EXPECT_EQ(meta[3].scope, Scope::kRow);
+  EXPECT_EQ(meta[4].guard, 5U);
+  EXPECT_EQ(meta[5].guard, 6U);
+  EXPECT_EQ(meta[7].handler, 0U);
+  EXPECT_EQ(meta[7].guard, 8U);
+  EXPECT_EQ(meta[8].scope, Scope::kRow);
+  EXPECT_EQ(meta[8].mask, Mask::kAll);
+
+  const LambScalar eager{{{kLiteral, 0},
+                          {kLiteral, 1},
+                          {kBinary, 0, 1, Op::kAdd},
+                          {kInput, 0},
+                          {kBinary, 2, 3, Op::kMultiply}},
+                         {2, 4}};
+  ASSERT_TRUE(eager.Valid());
+  EXPECT_TRUE(eager.ControlMeta().empty());
+  const auto scopes = eager.Analyze();
+  EXPECT_EQ(scopes[2].scope, Scope::kQuery);
+  EXPECT_EQ(scopes[4].scope, Scope::kRow);
+  EXPECT_EQ(scopes[2].parent, 0U);
+}
+
 TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   using enum LambScalar::Kind;
   const LambScalar add{

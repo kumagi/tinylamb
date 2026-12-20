@@ -4287,8 +4287,8 @@ struct ScalarCell {
 // same instruction order, nullable control flow and error handlers.
 Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          std::span<Value> values,
-                         std::span<const uint32_t> parents, auto&& load,
-                         LambStageArena* arena = nullptr,
+                         std::span<const LambScalar::InstMeta> meta,
+                         auto&& load, LambStageArena* arena = nullptr,
                          size_t end = SIZE_MAX) {
   const auto& stage = bound.stage;
   const auto& code = stage.program.code;
@@ -4300,17 +4300,6 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   auto storage = [&]() -> LambStageArena& {
     if (!arena) arena = &local.emplace();
     return *arena;
-  };
-  // A failure in a fallback belongs to the enclosing handler, never
-  // the handler whose primary expression has already failed.
-  auto handler_for = [&](size_t id) -> uint32_t {
-    while (!parents.empty() && parents[id]) {
-      const auto parent = parents[id];
-      if (LambScalar::HandlesError(code[parent].kind) && code[parent].lhs == id)
-        return parent;
-      id = parent;
-    }
-    return 0;
   };
   auto finish_branch = [&](size_t parent, size_t child) {
     // A verified control-flow program is a tree, so a selected arm has
@@ -4355,7 +4344,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           break;
         }
         if (!stage.program.MaterializeLiteral(
-                id, parents.empty() ? 0 : parents[id]))
+                id, meta.empty() ? 0 : meta[id].parent))
           break;
         const auto text =
             LambScalar::LiteralText(literals.data() + literals[inst.lhs]);
@@ -4544,7 +4533,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         }
         if (BatchExpression::MustAbort(result.GetStatus()))
           return result.GetStatus();
-        const auto handler = handler_for(id);
+        const auto handler = meta.empty() ? 0 : meta[id].handler;
         if (!handler) return result.GetStatus();
         if (code[handler].kind == kIfError) {
           // Continue at the first instruction of the fallback.
@@ -4557,27 +4546,23 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
       }
     }
     // A completed branch may itself decide an enclosing branch.
-    while (!parents.empty() && parents[id]) {
-      const auto parent = parents[id];
+    using Mask = LambScalar::Mask;
+    while (!meta.empty() && meta[id].next != Mask::kAll) {
+      const auto parent = meta[id].parent;
       const auto& branch = code[parent];
-      if (branch.kind != kSelect &&
-          (id != branch.lhs ||
-           (branch.kind != kIfError && branch.kind != kCoalesce &&
-            !(branch.kind == kBinary && LambScalar::IsLogical(branch.op)))))
-        break;
-      if (branch.kind == kSelect && id == parent - 1) break;
-      if (branch.kind == kSelect && id == branch.lhs) {
+      const auto next = meta[id].next;
+      if (next == Mask::kThen) {
         // The loop increment enters THEN, or ELSE after skipping THEN.
         if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
         break;
       }
-      if (branch.kind == kBinary) {
+      if (next == Mask::kAndRight || next == Mask::kOrRight) {
         ASSIGN_OR_RETURN(bool, active,
                          NeedsBooleanRight(branch.op, values[id]));
         if (active) break;
-        values[parent] = Value(branch.op == BinaryOperation::kOr);
+        values[parent] = Value(next == Mask::kOrRight);
       } else {
-        if (branch.kind == kCoalesce) {
+        if (next == Mask::kMissing) {
           const bool missing =
               code[id].kind == kInput && LambScalar::SliceInput(code[id].type)
                   ? load(stage.inputs[code[id].lhs]).Missing()
@@ -4597,11 +4582,11 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
                           auto&& emit) {
   const auto& program = bound.stage.program;
   std::vector<Value> values(program.code.size());
-  const auto parents = program.ControlParents();
+  const auto meta = program.ControlMeta();
   auto evaluate = [&](size_t lane, size_t end) {
     const auto physical = input.MapRowIndex(lane);
     return EvaluateStageLane(
-        bound, values, parents,
+        bound, values, meta,
         [&](size_t slot) {
           return ScalarCell{&input.ColumnAt(slot), physical};
         },
@@ -4711,7 +4696,7 @@ BatchExpression::RowEvaluator::RowEvaluator(const BatchExpression* predicate)
       if (!stage.inputs.empty())
         required_width_ = std::ranges::max(stage.inputs) + 1;
       values_.resize(stage.program.code.size());
-      parents_ = stage.program.ControlParents();
+      meta_ = stage.program.ControlMeta();
     } else if (auto* bc = std::get_if<Bytecode>(binding_)) {
       for (const auto& inst : bc->program->Instructions())
         if (inst.opcode == BytecodeOp::kLoadColumn)
@@ -4725,12 +4710,11 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
   if (!ReadsOnlyPrefix(left.Count() + (right ? right->Count() : 0)))
     return std::nullopt;
   if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
-    RETURN_IF_FAIL(
-        EvaluateStageLane(*bound, values_, parents_, [&](size_t slot) {
-          const auto& value =
-              slot < left.Count() ? left[slot] : (*right)[slot - left.Count()];
-          return ScalarCell{.value = &value};
-        }));
+    RETURN_IF_FAIL(EvaluateStageLane(*bound, values_, meta_, [&](size_t slot) {
+      const auto& value =
+          slot < left.Count() ? left[slot] : (*right)[slot - left.Count()];
+      return ScalarCell{.value = &value};
+    }));
     return values_.back().Truthy();
   }
   if (auto* bc = std::get_if<Bytecode>(binding_)) {
@@ -4761,12 +4745,10 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
     const auto l = left.MapRowIndex(lhs), r = right.MapRowIndex(rhs);
     if (l >= left.PhysicalSize() || r >= right.PhysicalSize())
       return Status::kInvalidArgument;
-    RETURN_IF_FAIL(
-        EvaluateStageLane(*bound, values_, parents_, [&](size_t slot) {
-          if (slot < left.ColumnCount())
-            return ScalarCell{&left.ColumnAt(slot), l};
-          return ScalarCell{&right.ColumnAt(slot - left.ColumnCount()), r};
-        }));
+    RETURN_IF_FAIL(EvaluateStageLane(*bound, values_, meta_, [&](size_t slot) {
+      if (slot < left.ColumnCount()) return ScalarCell{&left.ColumnAt(slot), l};
+      return ScalarCell{&right.ColumnAt(slot - left.ColumnCount()), r};
+    }));
     return values_.back().Truthy();
   }
   if (auto* bc = std::get_if<Bytecode>(binding_))

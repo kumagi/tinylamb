@@ -68,7 +68,7 @@ class BatchExpression {
     const Binding* binding_;
     size_t required_width_{};
     std::vector<Value> values_;
-    std::vector<uint32_t> parents_;
+    std::vector<LambScalar::InstMeta> meta_;
   };
   [[nodiscard]] bool UsesStage() const {
     return std::holds_alternative<LambProjectionStage::Bound>(code_);

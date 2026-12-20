@@ -2920,6 +2920,19 @@ std::string HighProgram::Explain() const {
     if (auto map = n.ProjectionStage(); map && map->filter_origin)
       out << " select_project=%" << n.inputs.front().producer << ".1";
     bool floating = false;
+    auto describe_domain = [&](const LambScalar& program) {
+      const auto meta = program.Analyze();
+      size_t row = 0, query = 0, guarded = 0;
+      for (const auto& inst : meta) {
+        row += inst.scope == LambScalar::BindingScope::kRow;
+        query += inst.scope == LambScalar::BindingScope::kQuery;
+        guarded += inst.guard != 0;
+      }
+      out << " scalar_scope(static=" << meta.size() - row - query
+          << ",query=" << query << ",row=" << row << ",guarded=" << guarded
+          << ",meta_bytes=" << meta.capacity() * sizeof(LambScalar::InstMeta)
+          << ")";
+    };
     auto scalar = [&](const auto& item, bool predicate, size_t slot,
                       size_t root) {
       floating |= std::ranges::any_of(item.program.code, [](const auto& inst) {
@@ -2933,15 +2946,17 @@ std::string HighProgram::Explain() const {
                                               : "i64")
           << "=%" << i << "." << slot + 1;
       if (!item.inputs.empty()) out << " column=" << item.inputs.front();
-      if (item.program.outputs.empty())
+      if (item.program.outputs.empty()) {
         out << " instructions=" << item.program.code.size();
-      else
+        describe_domain(item.program);
+      } else
         out << " root=" << root;
     };
     if (auto map = n.ProjectionStage()) {
       if (!map->result_slots.empty()) {
         const auto& dag = map->items.front();
         out << " dag_instructions=" << dag.program.code.size();
+        describe_domain(dag.program);
         for (size_t j = 0; j < map->OutputCount(); ++j)
           scalar(dag, false, map->OutputSlot(j), dag.program.outputs[j]);
       } else {

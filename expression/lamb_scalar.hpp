@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_LAMB_SCALAR_HPP
 #define TINYLAMB_EXPRESSION_LAMB_SCALAR_HPP
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <memory>
@@ -136,24 +137,95 @@ struct LambScalar {
            (from == kInt64 && to == kDouble) ||
            (from == kDouble && to == kInt64);
   }
-  // A verified control-flow program is a postorder tree. Index zero
-  // cannot be a parent. Numeric DAGs without control flow need no map.
-  [[nodiscard]] std::vector<uint32_t> ControlParents() const {
+  // A guard tests earlier operands of an enclosing operation. The guard
+  // of that operation supplies the next outer condition. Zero is the
+  // unguarded row domain (no parent can have instruction ID zero).
+  enum class Mask : uint8_t {
+    kAll,
+    kAfterLeft,
+    kAfterBoth,
+    kThen,
+    kElse,
+    kMissing,
+    kAndRight,
+    kOrRight,
+    kRecovery
+  };
+  struct InstMeta {
+    uint32_t parent{};
+    uint32_t guard{};
+    uint32_t handler{};
+    Mask mask{Mask::kAll};
+    // Which conditional edge must be resolved after this value completes.
+    Mask next{Mask::kAll};
+    BindingScope scope{BindingScope::kStatic};
+  };
+
+  static_assert(sizeof(InstMeta) <= 16);
+
+  // Valid() checks postorder and operand domains before analysis. Eager
+  // DAGs have no unique parent and need only the forward scope analysis.
+  [[nodiscard]] std::vector<InstMeta> Analyze() const {
     using enum Kind;
-    if (!HasShortCircuit()) return {};
-    std::vector<uint32_t> parents(code.size());
-    for (uint32_t id = 0; id < code.size(); ++id) {
-      const auto& node = code[id];
-      if (node.kind == kInput || node.kind == kLiteral || node.kind == kNull)
-        continue;
-      parents[node.lhs] = id;
-      if ((node.kind == kCallBuiltin && node.rhs) || node.kind == kBinary ||
-          node.kind == kNullIf || node.kind == kIfError ||
-          node.kind == kSelect || node.kind == kCoalesce)
-        parents[node.rhs] = id;
-      if (node.kind == kSelect || node.has_third) parents[id - 1] = id;
+    std::vector<InstMeta> meta(code.size());
+    const bool tree = HasShortCircuit();
+    auto operands = [&](uint32_t id, auto visit) {
+      const auto& op = code[id];
+      if (op.kind == kInput || op.kind == kLiteral || op.kind == kNull) return;
+      visit(op.lhs, Mask::kAll);
+      if (op.kind == kSelect) {
+        visit(op.rhs, Mask::kThen);
+        visit(id - 1, Mask::kElse);
+      } else if (op.kind == kIfError) {
+        visit(op.rhs, Mask::kRecovery);
+      } else if (op.kind == kCoalesce) {
+        visit(op.rhs, Mask::kMissing);
+      } else if (op.kind == kBinary && IsLogical(op.op)) {
+        visit(op.rhs, op.op == BinaryOperation::kAnd ? Mask::kAndRight
+                                                     : Mask::kOrRight);
+      } else if (op.kind == kBinary || op.kind == kNullIf ||
+                 (op.kind == kCallBuiltin && op.rhs)) {
+        visit(op.rhs, Mask::kAfterLeft);
+        if (op.has_third) visit(id - 1, Mask::kAfterBoth);
+      }
+    };
+    if (tree) {
+      for (auto id = static_cast<uint32_t>(code.size()); id-- > 0;) {
+        operands(id, [&](uint32_t child, Mask mask) {
+          auto& out = meta[child];
+          out.parent = id;
+          if (mask != Mask::kAll && mask != Mask::kAfterLeft &&
+              mask != Mask::kAfterBoth) {
+            const auto previous =
+                mask == Mask::kElse ? code[id].rhs : code[id].lhs;
+            meta[previous].next = mask;
+          }
+          out.handler = HandlesError(code[id].kind) && child == code[id].lhs
+                            ? id
+                            : meta[id].handler;
+          out.guard = mask == Mask::kAll ? meta[id].guard : id;
+          out.mask = mask == Mask::kAll ? meta[id].mask : mask;
+        });
+      }
     }
-    return parents;
+    // A constant in a row-dependent arm is demanded at row scope. This
+    // limits movement but does not authorize speculation past errors.
+    for (uint32_t id = 0; id < code.size(); ++id) {
+      auto& out = meta[id];
+      out.scope = code[id].Binding();
+      auto depend = [&](uint32_t def) {
+        out.scope = std::max(out.scope, meta[def].scope);
+      };
+      operands(id, [&](uint32_t def, Mask) { depend(def); });
+      if (out.guard) {
+        depend(code[out.guard].lhs);
+        if (out.mask == Mask::kAfterBoth) depend(code[out.guard].rhs);
+      }
+    }
+    return meta;
+  }
+  [[nodiscard]] std::vector<InstMeta> ControlMeta() const {
+    return HasShortCircuit() ? Analyze() : std::vector<InstMeta>{};
   }
   // A literal's frame-relative bytes need a slice descriptor only when
   // merging with another slice. Other consumers read the frame directly.

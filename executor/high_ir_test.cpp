@@ -1206,6 +1206,63 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
 }
 
+TEST(HighProgramTest, NestedRecoveryAndTernaryCallsUseDominatingMasks) {
+  const Schema schema("t", {Column("x", ValueType::kVarChar),
+                            Column("y", ValueType::kVarChar)});
+  DataChunk input(schema);
+  input.Append(Row({Value("bad"), Value("bad")}));
+  input.Append(Row({Value("bad"), Value("3")}));
+  input.Append(Row({Value("2"), Value("bad")}));
+  input.Append(Row({Value(), Value("1")}));
+  const auto x = ColumnValueExp("t.x"), y = ColumnValueExp("t.y");
+  const auto a = CastExpressionExp(x, "INT64"),
+             b = CastExpressionExp(y, "INT64");
+  const auto seven = ConstantValueExp(Value(7));
+  const auto nested =
+      FunctionCallExp("iferror", {FunctionCallExp("iferror", {a, b}), seven});
+  CheckBuiltinStage(schema, input, nested, {1, 0, 2, 3, 0}, {});
+
+  const auto text = ConstantValueExp(Value("abc"));
+  const auto repeat =
+      FunctionCallExp("repeat", {text, ConstantValueExp(Value(4096))});
+  const auto len = FunctionCallExp("length", {repeat});
+  const auto slice = FunctionCallExp("substr", {x, a, len});
+  const auto expr =
+      FunctionCallExp("iferror", {FunctionCallExp("length", {slice}), seven});
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  const auto meta = item->program.Analyze();
+  const auto& code = item->program.code;
+  auto third = std::ranges::find_if(
+      code, [](const auto& inst) { return inst.has_third; });
+  ASSERT_NE(third, code.end());
+  const auto id = static_cast<size_t>(third - code.begin());
+  EXPECT_EQ(meta[id - 1].guard, id);
+  EXPECT_EQ(meta[id - 1].mask, LambScalar::Mask::kAfterBoth);
+  EXPECT_EQ(meta[id - 1].scope, LambScalar::BindingScope::kRow);
+  CheckBuiltinStage(schema, input, expr, {0, 2, 1, 3}, {});
+  if (!JitInt64Kernels::Available()) return;
+  const auto kernel = JitInt64Kernels::CompileStage(item->program);
+  ASSERT_TRUE(kernel);
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, *item, views));
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1));
+  LambStageArena arena(&grant);
+  int64_t result{};
+  uint8_t missing{};
+
+  ASSERT_EQ(
+      kernel->RunStage(views.data(), bound.literals.data(), nullptr, 1, &result,
+                       &missing, nullptr, nullptr, nullptr, &arena),
+      1U);
+  ASSERT_SUCCESS(arena.GetStatus());
+  EXPECT_EQ(result, 7);
+  EXPECT_EQ(missing, 0);
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
 TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
   ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
   const Schema schema("t", {Column("i", ValueType::kInt64)});

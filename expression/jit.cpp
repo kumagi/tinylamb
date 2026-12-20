@@ -2573,40 +2573,40 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     // eagerly in the interpreter, including their error checks.
     Val* eager_error = BFalse(u);
     const bool masked = program.HasShortCircuit();
-    // Calls must not execute in untaken arms. Only control-flow trees
-    // need parents, and Valid has checked their contiguous postorder.
-    const auto parents = masked && has_call(&program) ? program.ControlParents()
-                                                      : vector<uint32_t>{};
+    const auto meta = masked && has_call(&program)
+                          ? program.Analyze()
+                          : vector<LambScalar::InstMeta>{};
     Val* runtime_failure = BFalse(u);
     vector<Checked> values;
     values.reserve(program.code.size());
     auto call_active = [&](Val* missing_arg, Val* child_failed) {
-      using enum LambScalar::Kind;
+      using Mask = LambScalar::Mask;
       auto* active =
           u.Not(u.Or(missing_arg, masked ? child_failed : eager_error));
       active = u.And(active, u.Not(runtime_failure));
       if (invalid_code) active = u.And(active, u.Not(invalid_code));
-      for (size_t i = values.size(); !parents.empty() && parents[i];
-           i = parents[i]) {
-        const auto& parent = program.code[parents[i]];
-        if (parent.lhs == i) continue;
-        const auto& left = values[parent.lhs];
-        if (parent.kind == kIfError) {
+      for (size_t i = values.size(); !meta.empty() && meta[i].guard;
+           i = meta[i].guard) {
+        const auto mask = meta[i].mask;
+        const auto& op = program.code[meta[i].guard];
+        const auto& left = values[op.lhs];
+        if (mask == Mask::kRecovery) {
           active = u.And(active, left.failed);
           continue;
         }
         active = u.And(active, u.Not(left.failed));
-        if (parent.has_third && parent.rhs != i)
-          active = u.And(active, u.Not(values[parent.rhs].failed));
+        if (mask == Mask::kAfterBoth)
+          active = u.And(active, u.Not(values[op.rhs].failed));
         auto* missing = left.value.is_null;
-        if (parent.kind == kCoalesce) {
+        if (mask == Mask::kMissing) {
           active = u.And(active, missing);
-        } else if (parent.kind == kSelect) {
+        } else if (mask == Mask::kThen || mask == Mask::kElse) {
           auto* take = u.And(u.Not(missing), u.Ne(left.value.bits, u.I64(0)));
-          active = u.And(active, parent.rhs == i ? take : u.Not(take));
-        } else if (LambScalar::IsLogical(parent.op)) {
-          auto* need = parent.op == BO::kAnd ? u.Ne(left.value.bits, u.I64(0))
-                                             : u.Eq(left.value.bits, u.I64(0));
+          active = u.And(active, mask == Mask::kThen ? take : u.Not(take));
+        } else if (mask == Mask::kAndRight || mask == Mask::kOrRight) {
+          auto* need = mask == Mask::kAndRight
+                           ? u.Ne(left.value.bits, u.I64(0))
+                           : u.Eq(left.value.bits, u.I64(0));
           active = u.And(active, u.Or(missing, need));
         }
       }
@@ -2651,7 +2651,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             value = {Gep(u, u.i64, literals, offset), BFalse(u)};
             if (program.MaterializeLiteral(
                     values.size(),
-                    parents.empty() ? 0 : parents[values.size()])) {
+                    meta.empty() ? 0 : meta[values.size()].parent)) {
               auto* active = call_active(value.is_null, failed);
               auto* slice = u.IfElse(
                   active, "literal_slice",
