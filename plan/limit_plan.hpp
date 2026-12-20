@@ -79,7 +79,7 @@ class LimitPlan final : public PlanBase {
            limit_offset - prior_offset_ == limit_offset_;
   }
   [[nodiscard]] bool EnforcesDistinct() const override {
-    return limit_count_ == 1;
+    return limit_count_ == 1 || (src_ != nullptr && src_->EnforcesDistinct());
   }
   [[nodiscard]] const Plan& Src() const { return src_; }
   [[nodiscard]] size_t LimitCount() const { return limit_count_; }

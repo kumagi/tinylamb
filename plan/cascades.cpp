@@ -1086,6 +1086,9 @@ std::string LogicalExpression::Fingerprint() const {
   }
   if (OneOf(operation, LO::kOuterJoin, LO::kUnnest)) {
     out << "#j:" << OuterJoinTypeName(join_type);
+  } else if (OneOf(operation, LO::kJoin, LO::kAntiJoin, LO::kApply) &&
+             join_type != 0) {
+    out << "#j:" << static_cast<unsigned>(join_type);
   }
   if (predicate && *predicate) {
     (out << "#p:").E(*predicate);
@@ -1840,7 +1843,9 @@ bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
   bool has_base_op = false;
   for (const LE& expr : grp.expressions) {
     if (expr.operation == LO::kScan || expr.operation == LO::kJoin ||
-        expr.operation == LO::kCrossJoin) {
+        expr.operation == LO::kCrossJoin ||
+        expr.operation == LO::kDerivedPlan || expr.operation == LO::kValues ||
+        expr.operation == LO::kRecursiveCte) {
       has_base_op = true;
       continue;
     }

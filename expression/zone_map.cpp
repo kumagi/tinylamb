@@ -274,13 +274,19 @@ bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
     return true;
   }
   if (constant.IsNull()) {
+    if (operation == BinaryOperation::kIsNotDistinctFrom) {
+      return null_count_ > 0;
+    }
+    if (operation == BinaryOperation::kIsDistinctFrom) {
+      return value_count_ > 0;
+    }
     return false;
   }
   if (envelope_untrusted_ || !minimum_ || !maximum_) {
     return value_count_ > 0;
   }
   if (minimum_->type != constant.type || constant.IsInterval() ||
-      has_collated_values_ ||
+      minimum_->IsInterval() || has_collated_values_ ||
       CollationOf(constant) == Collation::kCaseInsensitive) {
     return true;
   }

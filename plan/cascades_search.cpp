@@ -1512,26 +1512,29 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
   size_t complex_ops = 0;
   size_t apply_ops = 0;
   size_t max_apply_depth = 0;
-  std::function<size_t(GroupId, std::unordered_set<GroupId>&)> apply_depth =
-      [&](GroupId gid, std::unordered_set<GroupId>& vis) -> size_t {
-    if (gid >= memo_.GroupCount() || !vis.insert(gid).second) {
+  std::vector<int> depth_memo(memo_.GroupCount(), -1);
+  std::vector<uint8_t> in_stack(memo_.GroupCount(), 0);
+  std::function<size_t(GroupId)> apply_depth = [&](GroupId gid) -> size_t {
+    if (gid >= memo_.GroupCount() || in_stack[gid]) {
       return 0;
     }
+    if (depth_memo[gid] >= 0) {
+      return static_cast<size_t>(depth_memo[gid]);
+    }
+    in_stack[gid] = 1;
     size_t best_d = 0;
     for (const LE& expr : memo_.Get(gid).expressions) {
       size_t sub = 0;
       for (GroupId ch : expr.children) {
-        sub = std::max(sub, apply_depth(ch, vis));
+        sub = std::max(sub, apply_depth(ch));
       }
       best_d = std::max(best_d, sub + (expr.operation == LO::kApply ? 1U : 0U));
     }
-    vis.erase(gid);
+    in_stack[gid] = 0;
+    depth_memo[gid] = static_cast<int>(best_d);
     return best_d;
   };
-  {
-    std::unordered_set<GroupId> vis;
-    max_apply_depth = apply_depth(root, vis);
-  }
+  max_apply_depth = apply_depth(root);
   for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
     for (const LE& expr : memo_.Get(gid).expressions) {
       if (expr.operation == LO::kJoin || expr.operation == LO::kCrossJoin) {
