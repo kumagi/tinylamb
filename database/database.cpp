@@ -3405,8 +3405,8 @@ size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
   if (pending_auto_analyze_hint_.load(std::memory_order_relaxed) == 0) {
     return 0;
   }
-  // Throttle when foreground transactions are active or memory is tight.
-  if (TransactionStats().active_transactions > 1) {
+  // Throttle whenever any foreground transaction is active or memory is tight.
+  if (TransactionStats().active_transactions > 0) {
     return 0;
   }
   const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();

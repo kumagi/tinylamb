@@ -670,17 +670,11 @@ struct SqlEngine::PrecomputedTemplateArg {
 };
 
 StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
-  auto result = ExecutePreparedQuery(
+  return ExecutePreparedQuery(
       sql, &last_error_, &last_statement_type_, &result_column_names_,
       &result_column_types_, &result_columns_, &fused_sibling_aggregates_,
       &cte_restriction_pushdowns_, &inner_prefix_pullups_,
       &cte_materialization_attempts_, [&]() { return Prepare(ctx, sql); });
-  if (result.HasValue() && database_ != nullptr &&
-      database_->HasPendingAutoAnalyze() && ctx.txn_.WriteSetEmpty() &&
-      !ctx.txn_.IsCatalogDirty()) {
-    (void)database_->MaybeTriggerAutoAnalyzeIfIdle(1);
-  }
-  return result;
 }
 
 namespace {
