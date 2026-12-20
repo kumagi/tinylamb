@@ -6,6 +6,62 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Nullable XOR and cumulative LambIR results
+
+Thunder, `1cf27d61`. The stage verifier now accepts XOR over two
+predicates. Unlike AND and OR it must evaluate the right operand on
+every active row. The new test failed before binding was extended.
+It covers all nine truth values, division errors and an outer OR guard
+against the AST with both cold and LLVM stage evaluation.
+
+Native SF1 Q1–22 on CPUs 0–7, ABBA and BAAB, twelve warm samples per
+query and binary after dropping the first round in each process.
+Sum medians of execution plus collection, excluding prepare. Ratios
+use candidate over baseline. Drop-1 excludes the best speedup.
+The XOR-only baseline is `6851e0f1`, the cumulative one is `9ce0eb7b`.
+
+| Change | Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| XOR | 1 | 1737.38 → 1742.29 | 1.0030 | 1.0027 | 1.0092 | 5 | 1.0036 | 1403700 → 1404120 |
+| XOR | 8 | 342.35 → 341.53 | 0.9938 | 0.9940 | 1.0226 | 14 | 0.9955 | 1441444 → 1440036 |
+| Cumulative | 1 | 2084.96 → 1735.73 | 0.8782 | 0.9091 | 0.9934 | 20 | 0.8996 | 1483504 → 1403932 |
+| Cumulative | 8 | 349.52 → 339.06 | 0.9646 | 0.9780 | 1.0082 | 19 | 0.9706 | 1438384 → 1441004 |
+
+All four gates passed with zero result differences and zero reported
+spill. The cumulative 1T to 8T speedup changed from 5.97× to 5.12×.
+Q9 at 1T took 306.27 → 162.17 ms, Q4 at 8T took 15.02 → 12.71 ms
+and Q6 at 8T regressed 2.7%. One final 8T round counted 169 LLVM
+stages and 41,725 row conversions, down from 133,778 conversions.
+The six compact SQL session cases at 250k rows gave cumulative total
+ratios 0.98 and 1.00 at 1T and 0.97 in both orders at 8T. XOR alone
+gave 1.01 and 1.00 at 1T and 0.98 in both orders at 8T. These tests
+measure regression risk. They do not establish an XOR-specific speedup.
+
+Separate native comparison with DuckDB 1.5.5 including prepare, two
+warmups and seven samples per query. All 22 nonempty answers matched
+at each thread count with the multiset tolerances described below.
+
+| Threads | TinyLamb ms | DuckDB ms | Geo | Median | p90 | Wins /22 | Drop-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1680.45 | 1560.92 | 1.4680 | 1.5228 | 2.5622 | 3 | 1.5930 |
+| 8 | 324.76 | 360.02 | 1.0577 | 1.1354 | 1.9148 | 7 | 1.1268 |
+
+At 8T Q21 took 32.01 vs 114.38 ms. Removing it gives 292.75 vs
+245.64 ms. Five of seven wins had nonoverlapping sample ranges.
+Q20 took 22.9 vs 8.0 ms. In the paired 8T profiles the pipeline
+ending in HashAggregate took 20.19 ms with 6.69 ms in finish.
+Counting on the reference dataset, applying the 8,872 selected
+part/supplier pairs before grouping 1996 lineitems would leave
+10,110 of 913,487 rows and 6,073 of 544,869 groups. This is potential
+selectivity. Discarding entire groups must preserve observable errors
+including SUM overflow and any finalizer errors.
+
+LLVM CTest excluding scale passed 6898 tests with 3 skips. The LLVM-off
+selection passed 489 with 86 skips. All six lints passed. Five-minute
+libFuzzer runs completed 8120 expression, 12089 plan cache, 3689 Griffin,
+216 SQL oracle and 22 OOC inputs. The separate native OOC timeout
+reported below remains open.
+
 ## 2026-12-21 — Columnar hash builds, predicate binding and LambIR builtins
 
 Thunder, native TPC-H SF1, `9ce0eb7b` → `6851e0f1`. CPUs 0–7,
