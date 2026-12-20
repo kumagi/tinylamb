@@ -982,6 +982,27 @@ struct CachedPlanOptToggleBits {
                        : fingerprint + "\x1fopt:" + std::to_string(opt_bits);
 }
 
+// Phase 7A: Parameter-Sensitive Plan (PSP) selectivity bucket (4 log-scale
+// tiers) so skewed parameter values (e.g. 0.01% vs 50% selectivity) can
+// maintain distinct compiled plans without thrashing the plan cache.
+[[nodiscard]] inline uint8_t PspSelectivityBucket(double selectivity) noexcept {
+  if (!std::isfinite(selectivity) || selectivity < 0.001) {
+    return 0;
+  }
+  if (selectivity < 0.01) {
+    return 1;
+  }
+  if (selectivity < 0.1) {
+    return 2;
+  }
+  return 3;
+}
+
+[[nodiscard]] inline std::string PlanCacheKeyWithPspBucket(
+    const std::string& fingerprint, uint8_t psp_bucket) {
+  return fingerprint + "\x1fpsp:" + std::to_string(psp_bucket);
+}
+
 [[nodiscard]] inline std::string PlanCacheKeyWithSettings(
     const std::string& fingerprint, uint64_t opt_bits,
     const PlanMemorySettings& mem) {

@@ -5327,6 +5327,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  core_opt_options.ce_feedback = &ce_feedback_;
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
@@ -10153,6 +10154,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // Clustered order is a revocable proof; never cache plans that rely on it.
   OptimizerOptions opt_options = OptimizerOptions::Default();
   opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  opt_options.ce_feedback = &ce_feedback_;
   StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx, opt_options);
   if (!plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(plan_or.GetStatus(),

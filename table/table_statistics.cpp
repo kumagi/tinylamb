@@ -42,6 +42,7 @@
 #include "expression/unary_expression.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -2175,7 +2176,8 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
     if (l_hist_total > 0.0 && r_hist_total > 0.0) {
       const double l_scale = l_mass / l_hist_total;
       const double r_scale = r_mass / r_hist_total;
-      double bucket_pairs = 0.0;
+      std::vector<stats::FactorJoinBin> factor_bins;
+      factor_bins.reserve(histogram_.size() + other.histogram_.size());
       size_t li = 0, ri = 0;
       while (li < histogram_.size() && ri < other.histogram_.size()) {
         const auto& lb = histogram_[li];
@@ -2214,7 +2216,11 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
         const double r_cnt = Dbl(rb.count) * r_scale * fr;
         const double l_d = std::max(1.0, Dbl(lb.distinct) * fl);
         const double r_d = std::max(1.0, Dbl(rb.distinct) * fr);
-        bucket_pairs += (l_cnt * r_cnt) / std::max(l_d, r_d);
+        factor_bins.push_back(stats::FactorJoinBin{
+            .key_ndv = std::max(l_d, r_d),
+            .left_mass = l_cnt,
+            .right_mass = r_cnt,
+        });
         const int ucmp = CompareUnderCollation(lb.upper, rb.upper, coll);
         if (ucmp < 0) {
           ++li;
@@ -2225,7 +2231,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           ++ri;
         }
       }
-      pairs += bucket_pairs;
+      pairs += stats::EstimateFactorJoin(factor_bins);
       return std::clamp(pairs, 0.0, cross) + null_pairs;
     }
   }
