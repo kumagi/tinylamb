@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <string_view>
 
+#include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -3758,6 +3759,147 @@ TEST(CascadesTest, FixedStepBudgetBoundaryAndRuleOrderReversalAndF2Oracle) {
       }
     }
     EXPECT_GE(left_children.size(), 3U);
+  }
+}
+
+TEST(CascadesTest, Phase102GeneralDependentJoinUnnestingRulesAndMarkSingle) {
+  const Expression corr_eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+
+  // 1. ApplyPushdownProjection + ApplyPushdownSelection +
+  // ApplyDecorrelateToJoin
+  //    emitting JoinKind::kMark (join_type == 7) for Semi/Mark subqueries.
+  {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId gsel = memo.EnsureDerivedGroup({"r"}, "sel_corr");
+    memo.AddExpression(gsel, LogicalExpression{
+                                 .operation = LogicalOperator::kSelection,
+                                 .children = {gr},
+                                 .predicate = corr_eq,
+                             });
+    const GroupId gproj = memo.EnsureDerivedGroup({"r"}, "proj_r");
+    memo.AddExpression(
+        gproj, LogicalExpression{
+                   .operation = LogicalOperator::kProjection,
+                   .children = {gsel},
+                   .target_list = {{"k", ColumnValueExp(ColumnName("r", "k"))}},
+               });
+    const GroupId root = memo.EnsureDerivedGroup({"l", "r"}, "mark_apply");
+    memo.AddExpression(root,
+                       LogicalExpression{
+                           .operation = LogicalOperator::kApply,
+                           .children = {gl, gproj},
+                           .join_type = static_cast<uint8_t>(JoinKind::kMark),
+                       });
+    SearchEngine eng(memo, RuleSet::Default());
+    eng.Explore(root);
+    bool found_mark_join = false;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if (e.operation == LogicalOperator::kJoin &&
+          e.join_type == static_cast<uint8_t>(JoinKind::kMark)) {
+        found_mark_join = true;
+      }
+    }
+    EXPECT_TRUE(found_mark_join);
+  }
+
+  // 2. ApplyPushdownAggregation: SUM(v) under LEFT Apply decorrelates into
+  //    OuterJoin(L, Agg({r.k}, SUM, R)), whereas keyless COUNT(*) under LEFT
+  //    Apply is preserved (refused) so empty-input COUNT=0 is never lost.
+  {
+    auto run_agg_apply = [&](AggregationType at) {
+      Memo memo;
+      (void)memo.Build({"l", "r"});
+      const GroupId gl = memo.EnsureGroup({"l"});
+      const GroupId gr = memo.EnsureGroup({"r"});
+      const GroupId gsel = memo.EnsureDerivedGroup({"r"}, "sel_corr");
+      memo.AddExpression(gsel, LogicalExpression{
+                                   .operation = LogicalOperator::kSelection,
+                                   .children = {gr},
+                                   .predicate = corr_eq,
+                               });
+      const GroupId gagg = memo.EnsureDerivedGroup({"r"}, "agg_r");
+      memo.AddExpression(
+          gagg,
+          LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gsel},
+              .target_list = {{"a0",
+                               AggregateExpressionExp(
+                                   at, ColumnValueExp(ColumnName("r", "v")))}},
+          });
+      const GroupId root =
+          memo.EnsureDerivedGroup({"l", "r"}, "left_agg_apply");
+      memo.AddExpression(root, LogicalExpression{
+                                   .operation = LogicalOperator::kApply,
+                                   .children = {gl, gagg},
+                                   .join_type = 1,  // LEFT
+                               });
+      SearchEngine eng(memo, RuleSet::Default());
+      eng.Explore(root);
+      bool found_outer = false;
+      for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+        if (e.operation == LogicalOperator::kOuterJoin) {
+          found_outer = true;
+        }
+      }
+      return found_outer;
+    };
+    EXPECT_TRUE(run_agg_apply(AggregationType::kSum));
+    EXPECT_FALSE(run_agg_apply(AggregationType::kCount));
+  }
+
+  // 3. ApplyPushdownJoin + ApplyPushdownUnion + ApplyMagicSets.
+  {
+    Memo memo;
+    (void)memo.Build({"l", "r", "s"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId gs = memo.EnsureGroup({"s"});
+    const GroupId gsel = memo.EnsureDerivedGroup({"r"}, "sel_corr");
+    memo.AddExpression(gsel, LogicalExpression{
+                                 .operation = LogicalOperator::kSelection,
+                                 .children = {gr},
+                                 .predicate = corr_eq,
+                             });
+    const GroupId gj = memo.EnsureDerivedGroup({"r", "s"}, "inner_join");
+    memo.AddExpression(gj, LogicalExpression{
+                               .operation = LogicalOperator::kJoin,
+                               .children = {gsel, gs},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("r", "k")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("s", "k"))),
+                           });
+    const GroupId root = memo.EnsureDerivedGroup({"l", "r", "s"}, "apply_j");
+    memo.AddExpression(root, LogicalExpression{
+                                 .operation = LogicalOperator::kApply,
+                                 .children = {gl, gj},
+                                 .join_type = 0,
+                                 .correlated_columns = {ColumnName("l", "k")},
+                             });
+    SearchEngine eng(memo, RuleSet::Default());
+    eng.Explore(root);
+    bool found_pushed_join = false;
+    bool found_magic_join = false;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if (e.operation == LogicalOperator::kJoin && e.children.size() == 2) {
+        if (eng.GetMemo()
+                .Get(e.children[0])
+                .tag.starts_with("apply_push_join:")) {
+          found_pushed_join = true;
+        }
+        if (eng.GetMemo().Get(e.children[1]).tag.starts_with("magic_apply:")) {
+          found_magic_join = true;
+        }
+      }
+    }
+    EXPECT_TRUE(found_pushed_join);
+    EXPECT_TRUE(found_magic_join);
   }
 }
 
