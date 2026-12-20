@@ -469,6 +469,70 @@ theorem caught_failure :
     project (.ok true : Except Nat Bool) (.ok 0 : Except Nat Nat) Except.ok =
       .ok (some 0) := ⟨rfl, rfl⟩
 
+/-! Passing-row demand for short-circuit predicates. An operand's result
+describes what evaluating it would produce. Only a live operand supplies
+an SSA definition, even when the hypothetical result is successful. -/
+namespace Demand
+
+/-- SQL NOT preserves UNKNOWN and propagates failures. -/
+def negate : LeftResult → LeftResult
+  | .pass => .reject
+  | .reject => .pass
+  | other => other
+
+/-- Ordered AND uses the same right-hand mask as the error ballot. -/
+def checkedAnd (l r : LeftResult) : LeftResult :=
+  if needsRight l then
+    match l, r with
+    | .unknown, .pass => .unknown
+    | _, _ => r
+  else l
+
+/-- Ordered OR stops on TRUE or a left failure. -/
+def checkedOr (l r : LeftResult) : LeftResult :=
+  negate (checkedAnd (negate l) (negate r))
+
+/-- An enclosing NOT reverses the required truth of its operand. -/
+theorem not_demand (x : LeftResult) :
+    (negate x = .pass ↔ x = .reject) ∧
+    (negate x = .reject ↔ x = .pass) := by
+  cases x <;> simp [negate]
+
+/-- Both definitions dominate a projection reached through a true AND. -/
+theorem and_pass (l r : LeftResult) :
+    checkedAnd l r = .pass ↔
+      l = .pass ∧ needsRight l = true ∧ r = .pass := by
+  cases l <;> cases r <;> simp [checkedAnd, needsRight]
+
+/-- NOT of OR can pass only after both operands evaluated to FALSE. -/
+theorem or_reject (l r : LeftResult) :
+    checkedOr l r = .reject ↔
+      l = .reject ∧ needsRight (negate l) = true ∧ r = .reject := by
+  cases l <;> cases r <;> simp [checkedOr, negate, checkedAnd, needsRight]
+
+/-- Success of either connective requires successful evaluation of its
+left operand, including when the left value was SQL NULL. -/
+theorem left_succeeded (l r : LeftResult) :
+    leftFailure (checkedAnd l r) = none ∨ leftFailure (checkedOr l r) = none →
+      leftFailure l = none := by
+  cases l <;> simp [leftFailure, checkedAnd, checkedOr, negate, needsRight]
+
+/-- If the left operand is known to be NULL, both connectives require
+the right operand. A successful result rules out a masked right error. -/
+theorem unknown_left (r : LeftResult) :
+    needsRight .unknown = true ∧ needsRight (negate .unknown) = true ∧
+    leftFailure (checkedAnd .unknown r) = leftFailure r ∧
+    leftFailure (checkedOr .unknown r) = leftFailure r := by
+  cases r <;> simp [checkedAnd, checkedOr, needsRight, negate, leftFailure]
+
+/-- A passing OR can skip an overflowing right operand. Its value cannot
+be supplied to a projection that really demands it. -/
+theorem skipped_right :
+    checkedOr .pass (.fail .overflow) = .pass ∧
+    needsRight (negate .pass) = false := ⟨rfl, rfl⟩
+
+end Demand
+
 /-! The speculative interpreter publishes only complete batches. Here E
 represents replayable SQL errors. Cancellation and resource errors bypass
 this rule and must be propagated immediately. -/

@@ -913,6 +913,94 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   EXPECT_EQ(select.FusedJitBatches(), JitInt64Kernels::Available() ? 1U : 0U);
 }
 
+TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto square = BinaryExpressionExp(b, kMultiply, b);
+  const auto left = BinaryExpressionExp(a, kGreaterThan, zero);
+  const auto right = BinaryExpressionExp(square, kGreaterThan, zero);
+  const auto disjunction = BinaryExpressionExp(left, kOr, right);
+  const auto negated = UnaryExpressionExp(disjunction, UnaryOperation::kNot);
+  const auto conjunction = BinaryExpressionExp(left, kAnd, right);
+  const auto negative = UnaryExpressionExp(a, UnaryOperation::kMinus);
+  const auto recovered =
+      FunctionCallExp("iserror", {BinaryExpressionExp(negative, kAdd, square)});
+  const auto projection = LambProjectionStage::Match(0, square, schema);
+  ASSERT_TRUE(projection);
+  const LambScalar* programs[] = {&projection->program};
+  auto check = [&](const Expression& expr, uint32_t source) {
+    auto filter = LambFilterStage::Match(expr, schema);
+    ASSERT_TRUE(filter);
+    const auto& item = *filter->predicate;
+    const std::span<const size_t> columns[] = {item.inputs, projection->inputs};
+    const auto links = item.program.LinkPassingRows(programs, columns);
+    ASSERT_TRUE(links);
+    EXPECT_EQ(links->sources.front().back(), source);
+    if (!source)
+      EXPECT_EQ(links->sources.front(), (std::vector<uint32_t>{0, 0, 0}));
+  };
+  check(conjunction, 6U);
+  check(negated, 6U);
+  check(disjunction, 0U);
+  check(recovered, 0U);
+
+  std::vector<NamedExpression> outputs{
+      {"a2", BinaryExpressionExp(a, kMultiply, a)}, {"b2", square}};
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(2), Value(3)})});
+  auto run = [&](const Expression& predicate, const DataChunk& input,
+                 const std::vector<Row>& expected) {
+    auto filter =
+        std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+    auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto stage = high.Instructions().back().ProjectionStage();
+    ASSERT_TRUE(stage && stage->filter_origin);
+    FilterOp select(predicate, schema,
+                    LambFilterStage::Match(predicate, schema),
+                    FilterOp::Estimate{*stage->filter_origin, 4, 2});
+    ProjectOp project(outputs, schema, {}, stage);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    DataChunk warm(schema), out;
+    for (size_t i = 0; i < kDefaultVectorSize; ++i)
+      warm.Append(Row({Value(1), Value(1)}));
+    for (bool native : {false, true}) {
+      if (native) {
+        if (!JitInt64Kernels::Available()) break;
+        bool exhausted = false;
+        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+      }
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, ran, select.TrySelectProject(&ctx, input, project, &out));
+      ASSERT_TRUE(ran);
+      EXPECT_EQ(select.FusedJitBatches(), native ? 1U : 0U);
+      ASSERT_EQ(out.Size(), expected.size());
+      for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_EQ(out.RowAt(i), expected[i]);
+    }
+  };
+  DataChunk input(schema);
+  input.Append(Row({Value(0), Value(INT64_MAX)}));
+  input.Append(Row({Value(2), Value(3)}));
+  input.Append(Row({Value(), Value(4)}));
+  input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
+  run(conjunction, input,
+      {Row({Value(4), Value(9)}), Row({Value(4), Value(9)})});
+
+  DataChunk other(schema);
+  other.Append(Row({Value(0), Value(3)}));
+  other.Append(Row({Value(2), Value(5)}));
+  other.Append(Row({Value(2), Value()}));
+  run(disjunction, other,
+      {Row({Value(0), Value(9)}), Row({Value(4), Value(25)}),
+       Row({Value(4), Value()})});
+}
+
 TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");

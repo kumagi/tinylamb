@@ -172,6 +172,15 @@ struct LambScalar {
     kOrRight,
     kRecovery
   };
+  // A passing filter can imply a stronger condition than simple reachability.
+  // Attempted operands may have failed inside an error handler.
+  enum class Demand : uint8_t {
+    kUnknown,
+    kAttempted,
+    kSucceeded,
+    kTrue,
+    kFalse
+  };
   struct InstMeta {
     uint32_t parent{};
     uint32_t guard{};
@@ -180,9 +189,41 @@ struct LambScalar {
     // Which conditional edge must be resolved after this value completes.
     Mask next{Mask::kAll};
     BindingScope scope{BindingScope::kStatic};
+    Demand passing{Demand::kUnknown};
   };
 
   static_assert(sizeof(InstMeta) <= 16);
+
+  // Transfer the root's TRUE requirement down one edge of the control tree.
+  // A failing first argument can skip even an otherwise eager right operand.
+  static Demand PassingOperand(const Inst& parent, Demand result, Mask edge) {
+    using enum Demand;
+    if (result == kUnknown) return kUnknown;
+    if (result == kAttempted) return edge == Mask::kAll ? kAttempted : kUnknown;
+    if (HandlesError(parent.kind)) {
+      if (edge == Mask::kRecovery) return kUnknown;
+      return parent.kind == Kind::kIsError && result == kFalse ? kSucceeded
+                                                               : kAttempted;
+    }
+    if (parent.kind == Kind::kBinary &&
+        ((parent.op == BinaryOperation::kAnd && result == kTrue) ||
+         (parent.op == BinaryOperation::kOr && result == kFalse)))
+      return result;
+    if (edge != Mask::kAll && edge != Mask::kAfterLeft &&
+        edge != Mask::kAfterBoth)
+      return kUnknown;
+    if (parent.kind == Kind::kUnary && (result == kTrue || result == kFalse)) {
+      if (parent.unary == UnaryOperation::kNot)
+        return result == kTrue ? kFalse : kTrue;
+      if ((parent.unary == UnaryOperation::kIsTrue && result == kTrue) ||
+          (parent.unary == UnaryOperation::kIsNotTrue && result == kFalse))
+        return kTrue;
+      if ((parent.unary == UnaryOperation::kIsFalse && result == kTrue) ||
+          (parent.unary == UnaryOperation::kIsNotFalse && result == kFalse))
+        return kFalse;
+    }
+    return kSucceeded;
+  }
 
   // Valid() checks postorder and operand domains before analysis. Eager
   // DAGs have no unique parent and need only the forward scope analysis.
@@ -211,10 +252,12 @@ struct LambScalar {
       }
     };
     if (tree) {
+      if (IsPredicate()) meta.back().passing = Demand::kTrue;
       for (auto id = static_cast<uint32_t>(code.size()); id-- > 0;) {
         operands(id, [&](uint32_t child, Mask mask) {
           auto& out = meta[child];
           out.parent = id;
+          out.passing = PassingOperand(code[id], meta[id].passing, mask);
           if (mask != Mask::kAll && mask != Mask::kAfterLeft &&
               mask != Mask::kAfterBoth) {
             const auto previous =
@@ -576,6 +619,7 @@ struct LambScalar {
     // Zero means evaluate locally. Otherwise one plus a filter definition ID.
     std::vector<std::vector<uint32_t>> sources;
     std::vector<Alias> aliases;
+    std::vector<InstMeta> filter_meta;
   };
   using Columns = std::span<const std::span<const size_t>>;
   [[nodiscard]] std::optional<Dominance> LinkPassingRows(
@@ -585,7 +629,7 @@ struct LambScalar {
       return {};
     Dominance links;
     std::map<std::pair<Inst, size_t>, uint32_t> defs;
-    const bool eager = !HasShortCircuit();
+    links.filter_meta = ControlMeta();
     for (size_t frame = 0; frame < columns.size(); ++frame) {
       const auto* program = frame ? projections[frame - 1] : this;
       if (!program || (frame && !program->Valid())) return {};
@@ -601,8 +645,13 @@ struct LambScalar {
           inst.lhs = 0;
         }
         if (!FixedWidth(inst.type)) continue;
+        if (!frame && !links.filter_meta.empty()) {
+          const auto demand = links.filter_meta[id].passing;
+          if (demand == Demand::kUnknown ||
+              (demand == Demand::kAttempted && inst.kind != kInput))
+            continue;
+        }
         if (inst.kind != kInput) {
-          if (!eager) continue;
           const auto arity = EagerArity(inst);
           if (!arity || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;

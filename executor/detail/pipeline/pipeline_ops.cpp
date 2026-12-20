@@ -4616,7 +4616,8 @@ StatusOr<size_t> InterpretPassingRows(
     auto load = [&](size_t slot) {
       return ScalarCell{&input.ColumnAt(slot), input.MapRowIndex(lane)};
     };
-    RETURN_IF_FAIL(EvaluateStageLane(filter, predicate, {}, load));
+    RETURN_IF_FAIL(
+        EvaluateStageLane(filter, predicate, links.filter_meta, load));
     if (predicate.back().IsNull() || !predicate.back().Truthy()) continue;
     logical[count] = static_cast<uint32_t>(lane);
     auto remaining = results;
@@ -4947,9 +4948,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       return false;
     }
   }
-  if (!native &&
-      (!ctx || !stage || needs_arena || stage->stage.program.HasShortCircuit()))
-    return false;
+  if (!native && (!ctx || !stage || needs_arena)) return false;
   // The fixed single-result scratch fits on the stack. For wider maps
   // reserve the full working set before allocating or invoking LLVM.
   QueryMemoryGrant::LocalBatchCache charge;
