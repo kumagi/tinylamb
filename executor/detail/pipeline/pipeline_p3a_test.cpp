@@ -2212,6 +2212,51 @@ TEST(PipelineP3aTest, GrantUsesPhysicalStatesAndBoundsLocalGroups) {
   EXPECT_EQ(estimate("x", SIZE_MAX, SIZE_MAX, 2), SIZE_MAX);
 }
 
+TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("mixed_partial_" + RandomString()));
+  auto ro = db->BeginReadOnlyContext();
+  const Schema in(
+      "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema out(
+      "o", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+            Column("a", ValueType::kDouble), Column("n", ValueType::kInt64)});
+  const auto key = BinaryExpressionExp(
+      ColumnValueExp("k"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const auto x = ColumnValueExp("x");
+  PipelineContext ctx(&ro, QueryMemoryGrant(), 1);
+  OocGroupAggSink sink(in, std::vector<Expression>{key},
+                       std::vector<Expression>{
+                           AggregateExpressionExp(AggregationType::kSum, x),
+                           AggregateExpressionExp(AggregationType::kAvg, x),
+                           AggregateExpressionExp(AggregationType::kCount, x)},
+                       out);
+  DataChunk batch(in);
+  batch.Append(Row({Value(7), Value(2)}));
+  batch.Append(Row({Value(7), Value(5)}));
+  batch.Append(Row({Value(7), Value()}));
+
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+  ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+  // A computed group key with a selection demotes the second batch.
+  batch.SetSelection(std::vector<uint32_t>{1, 1, 2});
+  ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+  ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(result->Open(&ctx));
+  DataChunk rows;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, result->NextBatch(&ctx, &rows));
+
+  ASSERT_TRUE(got);
+  ASSERT_EQ(rows.Size(), 1U);
+  EXPECT_EQ(rows.RowAt(0), Row({Value(8), Value(17), Value(4.25), Value(4)}));
+  ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+  EXPECT_FALSE(more);
+}
+
 TEST(PipelineP3aTest, IntegerSumAndAverageShareOnlyTheTransition) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("int_share_" + RandomString()));

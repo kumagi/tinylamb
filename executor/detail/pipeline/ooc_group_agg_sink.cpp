@@ -1007,7 +1007,8 @@ class
       std::vector<const AggregateExpression*> aggregates,
       Expression having_predicate, std::vector<Expression> having_conjuncts,
       std::optional<size_t> output_limit, bool partial_mode,
-      bool has_collection_agg, std::optional<slot_t> single_distinct_child_slot,
+      std::shared_ptr<const StateBindings> layout, bool has_collection_agg,
+      std::optional<slot_t> single_distinct_child_slot,
       std::vector<size_t> shared_distinct_agg_indices,
       std::vector<std::shared_ptr<AggregateExpression>> skew_strip_aggregates,
       size_t budget_bytes, QueryMemoryGrant* grant,
@@ -1025,6 +1026,7 @@ class
         having_conjuncts_(std::move(having_conjuncts)),
         output_limit_(output_limit),
         partial_mode_(partial_mode),
+        layout_(std::move(layout)),
         has_collection_agg_(has_collection_agg),
         single_distinct_child_slot_(single_distinct_child_slot),
         shared_distinct_agg_indices_(std::move(shared_distinct_agg_indices)),
@@ -1270,10 +1272,19 @@ class
     return out;
   }
 
+  // A worker may demote after flushing compact groups. Generic partials
+  // still carry one state per output. Equal widths imply an identity map
+  // because StateBindings allocates slots in first-use order.
+  [[nodiscard]] bool ValidPartialWidth(size_t width) const {
+    return width == aggregates_.size() ||
+           (layout_ && layout_->states.size() == aggregates_.size() &&
+            width == layout_->updates.size());
+  }
+
   Status MergePackedPartialRow(PipelineGroupTable* table,
                                const Row& packed) const {
     const size_t gcnt = group_keys_.size();
-    if (packed.Count() < gcnt || packed.Count() - gcnt != aggregates_.size()) {
+    if (packed.Count() < gcnt || !ValidPartialWidth(packed.Count() - gcnt)) {
       return StatusError(SC::kCorrupt, "corrupt packed partial aggregate row");
     }
     std::vector<Value> key_vals;
@@ -1289,11 +1300,13 @@ class
   Status MergePackedPartialStates(PipelineGroupTable* table, size_t gid,
                                   const Row& packed) const {
     const size_t gcnt = group_keys_.size();
+    const bool shared = packed.Count() - gcnt != aggregates_.size();
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] == nullptr) {
         continue;
       }
-      const Value& blob_val = packed[gcnt + a];
+      const size_t slot = shared ? layout_->states[a] : a;
+      const Value& blob_val = packed[gcnt + slot];
       if (blob_val.type != VT::kVarChar) {
         return StatusError(SC::kCorrupt,
                            "invalid packed partial aggregate state");
@@ -1895,8 +1908,6 @@ class
     const size_t gcnt = group_keys_.size();
     const bool single_cd = !partial_mode_ && UseSingleCountDistinctSort();
     const size_t key_start = partial_mode_ ? 0 : skew_raw_width_;
-    const size_t suffix_count =
-        partial_mode_ ? aggregates_.size() : static_cast<size_t>(single_cd);
     Row sorted_row;
     size_t pump_iter = 0;
     while (out->Size() < max_rows && !LimitReached()) {
@@ -1918,7 +1929,9 @@ class
 
       const size_t total_columns = sorted_row.Count();
       if (key_start > total_columns || gcnt > total_columns - key_start ||
-          total_columns - key_start - gcnt != suffix_count) {
+          (partial_mode_ ? !ValidPartialWidth(total_columns - gcnt)
+                         : total_columns - key_start - gcnt !=
+                               static_cast<size_t>(single_cd))) {
         return StatusError(SC::kCorrupt,
                            "skew aggregate spill row width mismatch");
       }
@@ -2038,6 +2051,7 @@ class
   // every spilled partial-state merge below.
   std::vector<AggAcc::Shape> shapes_;
   bool partial_mode_{false};
+  std::shared_ptr<const StateBindings> layout_;
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
   std::vector<size_t> shared_distinct_agg_indices_;
@@ -3372,11 +3386,11 @@ struct OocGroupAggSink::CompactState {
       size_t g, const std::vector<const AggregateExpression*>& aggs,
       std::string* blob) const {
     std::vector<Value> packed;
-    packed.reserve(ng + na);
+    packed.reserve(ng + layout.updates.size());
     for (size_t k = 0; k < ng; ++k) {
       packed.push_back(KeyValueAt(g, k));
     }
-    for (size_t a = 0; a < na; ++a) {
+    for (size_t a : layout.updates) {
       if (aggs[a] == nullptr) {
         packed.emplace_back();
         continue;
@@ -6280,7 +6294,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         &ctx->spill_store, std::move(leaves), input_schema_, output_schema_,
         group_keys_, group_key_slots_, aggregate_owners_, aggregates_,
         having_predicate_, having_conjuncts_, output_limit_, all_combinable_,
-        has_collection_agg_, single_distinct_child_slot_,
+        compact_layout_, has_collection_agg_, single_distinct_child_slot_,
         shared_distinct_agg_indices_, skew_strip_aggregates_, budget_bytes_,
         &ctx->grant, std::move(leaf_guard), label_ + "Output", output_groups_);
   };
