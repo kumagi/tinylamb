@@ -9210,6 +9210,96 @@ TEST(PipelineP3bTest, CooperativeOnSpillRequestedFlushesMajorSinksCleanly) {
   EXPECT_EQ(agg_groups, 40U);
 }
 
+TEST(PipelineP3bTest,
+     SingleWorkerHashBuildCarriesSelectedBatchesThroughHybridSpill) {
+  const Schema left(
+      "b", {Column("k", ValueType::kInt64), Column("tag", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema right(
+      "p", {Column("pk", ValueType::kInt64), Column("pt", ValueType::kInt64)});
+  for (bool composite : {false, true}) {
+    for (bool spill : {false, true}) {
+      SCOPED_TRACE(composite);
+      SCOPED_TRACE(spill);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            QueryMemoryCoordinator::Global().AcquireGrant(
+                                size_t{8} << 20, size_t{2} << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      OocHashJoinSpec spec;
+      spec.build_left = true;
+      spec.left_schema = left;
+      spec.right_schema = right;
+      spec.left_cols = {0};
+      if (composite) spec.left_cols.push_back(1);
+      spec.right_cols = spec.left_cols;
+      auto join = std::make_shared<OocHashJoinContext>(spec);
+      join->planned_budget_bytes = size_t{2} << 20;
+      OocHashBuildSink build(join);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      const Value pad(std::string(spill ? 3072 : 4, 'x'));
+      DataChunk first(left), middle(left), last(left);
+      std::vector<Row> probe;
+      for (int64_t key = 0; key < 1024; ++key) {
+        auto& batch = key < 64 ? first : key < 1000 ? middle : last;
+        batch.Append(Row({Value(key), Value(key % 7), pad}));
+        probe.push_back(Row({Value(key), Value(key % 7)}));
+      }
+      first.SetSelection(std::array<uint32_t, 4>{62, 2, 2, 0});
+      last.SetSelection(std::array<uint32_t, 3>{23, 7, 0});
+      OocQueryMetrics metrics;
+
+      {
+        OocQueryScope scope(&metrics);
+        ASSERT_SUCCESS(build.Consume(&ctx, 0, first));
+      }
+      EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
+      {
+        OocQueryScope scope(&metrics);
+        ASSERT_SUCCESS(build.Consume(&ctx, 0, middle));
+        ASSERT_SUCCESS(build.Consume(&ctx, 0, last));
+      }
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      EXPECT_EQ(join->build_total_rows,
+                first.Size() + middle.Size() + last.Size());
+      EXPECT_EQ(join->spilled, spill);
+      EXPECT_EQ(join->hybrid_p0_resident, spill);
+      if (!spill) {
+        EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
+        EXPECT_TRUE(join->build_rows.empty());
+        EXPECT_EQ(join->tuple_index_ready, composite);
+        EXPECT_EQ(join->build_chunk.has_value(), !composite);
+      }
+      OocAdaptiveHashProbeSource source(
+          join, std::make_shared<RowVectorSource>(std::move(probe)), {});
+      ASSERT_SUCCESS(source.Open(&ctx));
+      std::array<size_t, 1024> counts{};
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &out, 17));
+        if (!more) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const Row row = out.RowAt(i);
+          ASSERT_EQ(row.Count(), 5U);
+          const auto key = static_cast<size_t>(row[0].AsInt64());
+          ASSERT_LT(key, counts.size());
+          EXPECT_EQ(row[0], row[3]);
+          EXPECT_EQ(row[1], row[4]);
+          EXPECT_EQ(row[2], pad);
+          ++counts[key];
+        }
+      }
+      for (size_t key = 0; key < counts.size(); ++key) {
+        const bool selected = key == 0 || key == 2 || key == 62 ||
+                              (64 <= key && key <= 1000) || key == 1007 ||
+                              key == 1023;
+        EXPECT_EQ(counts[key], key == 2 ? 2U : selected ? 1U : 0U) << key;
+      }
+    }
+  }
+}
+
 TEST(PipelineP3bTest, SealedGracePairsHaveIndependentResumableOwners) {
   for (bool force : {true, false}) {
     SCOPED_TRACE(force);

@@ -861,6 +861,7 @@ struct OocHashJoinContext {
   std::shared_ptr<const RuntimeFilterGroup> semi_probe_runtime_filter;
   std::vector<ExplainOperatorRef> build_ops_explain;
   std::vector<ExplainOperatorRef> probe_ops_explain;
+  bool probe_may_promote_ci{false};
   std::vector<uint8_t> semi_kept_ordinals;
   std::vector<Row> build_rows;
   std::vector<RowPosition> build_positions;
@@ -1065,6 +1066,8 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] Status SpillHybridPartitionZero(PipelineContext* ctx);
   [[nodiscard]] Status TransitionWorkerToSpill(PipelineContext* ctx,
                                                WorkerState* w);
+  [[nodiscard]] Status ConsumeSerial(PipelineContext* ctx,
+                                     const DataChunk& input);
   [[nodiscard]] Status ConsumeWorker(PipelineContext* ctx, WorkerState* w,
                                      const DataChunk& input);
   [[nodiscard]] Status MergeWorkersIntoContext(PipelineContext* ctx);

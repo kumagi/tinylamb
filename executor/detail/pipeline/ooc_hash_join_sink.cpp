@@ -2227,7 +2227,7 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept;
 
 bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
   const Spec& spec = jc.spec;
-  if (jc.any_null_safe || jc.semi_intake_completed ||
+  if (jc.probe_may_promote_ci || jc.any_null_safe || jc.semi_intake_completed ||
       (spec.dynamic_filter && BuildCols(spec).size() == 1) ||
       CanUseColumnarBuild(jc)) {
     return false;
@@ -2390,17 +2390,45 @@ bool AppendTupleKeyValue(const Value& v, ValueType expected, std::string* buf,
   return false;
 }
 
+// Read a single filter key from the resident build. A missing cell means
+// that the representation cannot support this filter, distinct from SQL NULL.
+std::optional<Value> FilterKey(const JoinCtx& jc, size_t i, slot_t col) {
+  if (!jc.build_rows.empty()) {
+    if (col >= jc.build_rows[i].Count()) return {};
+    return jc.build_rows[i][col];
+  }
+  if (!jc.build_tuples || i >= jc.build_tuple_ptrs.size()) return {};
+  const auto& layout = jc.build_tuples->Layout();
+  if (col >= layout.ColumnCount() || layout.IsUnsignedAt(col)) return {};
+  const auto* row = jc.build_tuple_ptrs[i];
+  if (ooc::TupleRowLayout::IsNullBit(row, col)) return Value();
+  const auto* cell = row + layout.OffsetAt(col);
+  const auto type = layout.TypeAt(col);
+  if (IsIntOrDate(type)) {
+    int64_t v;
+    std::memcpy(&v, cell, sizeof(v));
+    return type == Vt::kDate ? Value::DateFromDays(v) : Value(v);
+  }
+  if (type == Vt::kVarChar) {
+    StringSlice slice;
+    std::memcpy(&slice, cell, sizeof(slice));
+    return Value(std::string(slice.View()));
+  }
+  return {};
+}
+
 StatusOr<std::optional<RfGroupPtr>> BuildStringRuntimeFilter(
-    const PipelineContext* ctx, const std::vector<Row>& rows, slot_t bcol) {
+    const PipelineContext* ctx, const JoinCtx& jc, slot_t bcol) {
   // Always fold ASCII case so probe-only CI collation never drops valid
   // matches.
   StringRuntimeFilterBuilder sb(/*case_insensitive=*/true);
-  for (size_t i = 0; i < rows.size(); ++i) {
+  for (size_t i = 0; i < jc.BuildRowCount(); ++i) {
     RETURN_IF_FAIL(PollCancel(ctx, i));
-    if (bcol >= rows[i].Count()) {
+    auto key = FilterKey(jc, i, bcol);
+    if (!key) {
       return std::optional<RfGroupPtr>{std::nullopt};
     }
-    const Value& v = rows[i][bcol];
+    const Value& v = *key;
     if (v.IsNull()) {
       sb.ObserveNull();
     } else if (v.type != ValueType::kVarChar || v.IsInterval()) {
@@ -2480,9 +2508,8 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
       spec.runtime_filter_probe_target &&
       spec.runtime_filter_probe_col.has_value() &&
       spec.runtime_filter_probe_type == Vt::kVarChar) {
-    ASSIGN_OR_RETURN(
-        std::optional<RfGroupPtr>, rf_opt,
-        BuildStringRuntimeFilter(ctx, jc.build_rows, build_cols[0]));
+    ASSIGN_OR_RETURN(std::optional<RfGroupPtr>, rf_opt,
+                     BuildStringRuntimeFilter(ctx, jc, build_cols[0]));
     if (!rf_opt.has_value()) {
       jc.dynamic_filter_description = "skipped=incompatible_key_type";
     } else {
@@ -2511,7 +2538,7 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
       const slot_t bcol = build_cols[b.key_index];
       if (b.probe_type == ValueType::kVarChar) {
         ASSIGN_OR_RETURN(std::optional<RfGroupPtr>, rf_opt,
-                         BuildStringRuntimeFilter(ctx, jc.build_rows, bcol));
+                         BuildStringRuntimeFilter(ctx, jc, bcol));
         if (rf_opt && *rf_opt && !(*rf_opt)->empty() &&
             target->AttachRuntimeFilter(*rf_opt, b.probe_leaf_col,
                                         ValueType::kVarChar)) {
@@ -2520,22 +2547,21 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
         continue;
       }
       RuntimeFilterBuilder cb(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-      cb.Reserve(jc.build_rows.size());
+      cb.Reserve(jc.BuildRowCount());
       ValueType ct = ValueType::kNull;
       bool ok = true;
-      for (size_t i = 0; i < jc.build_rows.size() && ok; ++i) {
+      for (size_t i = 0; i < jc.BuildRowCount() && ok; ++i) {
         RETURN_IF_FAIL(PollCancel(ctx, i));
-        const Row& row = jc.build_rows[i];
-        if (bcol >= row.Count() ||
-            (!row[bcol].IsNull() &&
-             (row[bcol].IsUnsigned() || !IsIntOrDate(row[bcol].type) ||
-              (ct != ValueType::kNull && row[bcol].type != ct)))) {
+        auto key = FilterKey(jc, i, bcol);
+        if (!key ||
+            (!key->IsNull() && (key->IsUnsigned() || !IsIntOrDate(key->type) ||
+                                (ct != ValueType::kNull && key->type != ct)))) {
           ok = false;
-        } else if (row[bcol].IsNull()) {
+        } else if (key->IsNull()) {
           cb.ObserveNull();
         } else {
-          ct = row[bcol].type;
-          cb.Observe(row[bcol].value.int_value);
+          ct = key->type;
+          cb.Observe(key->value.int_value);
         }
       }
       const ValueType eff = ct != ValueType::kNull ? ct : b.probe_type;
@@ -2551,7 +2577,7 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
     const auto& primary = target_of(spec.runtime_filter_bindings[0]);
     const bool same =
         spec.runtime_filter_bindings.size() >= 2 &&
-        jc.build_rows.size() <=
+        jc.BuildRowCount() <=
             StringRuntimeFilterBuilder::kMaxTrackedStringKeys &&
         primary != nullptr &&
         std::ranges::all_of(spec.runtime_filter_bindings, [&](const auto& b) {
@@ -2572,16 +2598,16 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
         StringRuntimeFilterBuilder tb(/*case_insensitive=*/false);
         std::string buf;
         bool ok = true;
-        for (size_t i = 0; i < jc.build_rows.size() && ok; ++i) {
+        for (size_t i = 0; i < jc.BuildRowCount() && ok; ++i) {
           RETURN_IF_FAIL(PollCancel(ctx, i));
           buf.clear();
           bool any_null = false;
           for (const auto& b : spec.runtime_filter_bindings) {
-            if (b.key_index < build_cols.size() && !any_null) {
+            if (ok && b.key_index < build_cols.size() && !any_null) {
               const slot_t bcol = build_cols[b.key_index];
-              ok = bcol < jc.build_rows[i].Count() &&
-                   AppendTupleKeyValue(jc.build_rows[i][bcol], b.probe_type,
-                                       &buf, &any_null);
+              auto key = FilterKey(jc, i, bcol);
+              ok = key &&
+                   AppendTupleKeyValue(*key, b.probe_type, &buf, &any_null);
             }
           }
           if (ok) {
@@ -3529,10 +3555,16 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   hybrid_p0_budget_bytes_ = 0;
   partition_budget_.SetLimit(budget_bytes_);
   spill_grant_cache_.reset();
-  // A reduced build never uses hybrid partition zero. A single worker
-  // can transfer its selected columns and grant directly at Combine.
-  if (parallel || (jc.semi_intake_completed && jc.semi_probe_domain &&
-                   !jc.spec.residual_predicate && CanUseColumnarBuild(jc))) {
+  // With one worker the resident batch and its grant move to the
+  // probe without a merge copy. A capped domain still needs serial dedup.
+  const bool batch_build =
+      jc.semi_intake_completed
+          ? jc.semi_probe_domain && !jc.spec.residual_predicate &&
+                CanUseColumnarBuild(jc)
+          : CanUseColumnarBuild(jc) ||
+                ((!jc.spec.residual_predicate || jc.tuple_residual) &&
+                 CanUseDirectTupleBuild(jc));
+  if (parallel || batch_build) {
     InitWorkers(workers_, worker_count_, pwb,
                 ComputeOocGrantRefillBytes(pwb, 4096));
     FlushUnusedCache(jc.resident_grant_cache.get());
@@ -3642,63 +3674,58 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
   auto staging = std::make_unique<BatchCache>(&ctx->grant, wbuf);
   const bool columnar =
       jc.build_rows.empty() && (jc.build_chunk || jc.build_tuples);
-  bool keep_p0 = !columnar && allow_hybrid_p0 &&
-                 !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-                 !jc.semi_intake_completed &&
-                 jc.spec.kind != JoinKind::kNullAwareAnti &&
-                 budget >= (size_t{256} << 10) && !ctx->grant.SpillRequested();
+  bool keep_p0 =
+      allow_hybrid_p0 && !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+      !jc.semi_intake_completed && jc.spec.kind != JoinKind::kNullAwareAnti &&
+      budget >= (size_t{256} << 10) && !ctx->grant.SpillRequested();
   const size_t p0_budget = keep_p0 ? (budget / 2) : 0;
-  std::vector<size_t> p0_idx;
+  std::vector<Row> p0_rows;
+  std::vector<RowPosition> p0_pos;
   size_t p0_mem = 0, spilled_bytes = 0;
   std::unique_ptr<BatchCache> p0_grant;
   if (keep_p0) {
     p0_grant = std::make_unique<BatchCache>(&ctx->grant,
                                             ComputeOocGrantRefillBytes(budget));
   }
-  for (size_t i = 0; i < jc.build_rows.size(); ++i) {
-    RETURN_IF_FAIL(PollCancel(ctx, i));
-    const Row& row = jc.build_rows[i];
+  // Stage retained rows separately until every bucket write succeeds.
+  // The original rows, columns or tuples remain available on failure.
+  size_t seen = 0;
+  auto emit = [&](Row row, RowPosition pos) -> Status {
+    RETURN_IF_FAIL(PollCancel(ctx, seen++));
     const uint32_t bucket = BuildBucket(jc, row, &key_scratch_, bloom);
     const size_t rb = RowMemBytes(row);
     if (bucket == 0 && keep_p0) {
       if (!WillAdd2Exceed(
               p0_mem, rb,
-              PipelineJoinHashIndex::EstimateFixedBytes(p0_idx.size() + 1),
+              PipelineJoinHashIndex::EstimateFixedBytes(p0_rows.size() + 1),
               p0_budget) &&
-          (p0_grant == nullptr || p0_grant->Reserve(rb))) {
-        p0_idx.push_back(i);
+          p0_grant->Reserve(rb)) {
+        p0_rows.push_back(std::move(row));
+        p0_pos.push_back(pos);
         p0_mem += rb;
-        continue;
+        return Status::kSuccess;
       }
       keep_p0 = false;
-      ResetCache(p0_grant);
-      for (size_t fi = 0; fi < p0_idx.size(); ++fi) {
-        RETURN_IF_FAIL(PollCancel(ctx, fi));
-        const size_t pi = p0_idx[fi];
-        const size_t prb = RowMemBytes(jc.build_rows[pi]);
-        RETURN_IF_FAIL(gb.Append(staging.get(), 0, Row(jc.build_rows[pi]),
-                                 jc.build_positions[pi], prb));
-        spilled_bytes += prb;
+      for (size_t i = 0; i < p0_rows.size(); ++i) {
+        RETURN_IF_FAIL(PollCancel(ctx, i));
+        const size_t bytes = RowMemBytes(p0_rows[i]);
+        p0_grant->Release(bytes);
+        RETURN_IF_FAIL(gb.Append(staging.get(), 0, std::move(p0_rows[i]),
+                                 p0_pos[i], bytes));
       }
-      p0_idx.clear();
+      spilled_bytes += p0_mem;
+      ReleaseRows(p0_rows, p0_pos);
+      ResetCache(p0_grant);
       p0_mem = 0;
     }
-    RETURN_IF_FAIL(
-        gb.Append(staging.get(), bucket, Row(row), jc.build_positions[i], rb));
+    RETURN_IF_FAIL(gb.Append(staging.get(), bucket, std::move(row), pos, rb));
     spilled_bytes += rb;
-  }
+    return Status::kSuccess;
+  };
+  for (size_t i = 0; i < jc.build_rows.size(); ++i)
+    RETURN_IF_FAIL(emit(jc.build_rows[i], jc.build_positions[i]));
   if (columnar) {
-    size_t seen = 0;
-    RETURN_IF_FAIL(SpillBuildColumns(
-        ctx, jc, wbuf, [&](Row row, RowPosition pos) -> Status {
-          RETURN_IF_FAIL(PollCancel(ctx, seen++));
-          const auto bucket = BuildBucket(jc, row, &key_scratch_, bloom);
-          const size_t bytes = RowMemBytes(row);
-          RETURN_IF_FAIL(
-              gb.Append(staging.get(), bucket, std::move(row), pos, bytes));
-          spilled_bytes += bytes;
-          return Status::kSuccess;
-        }));
+    RETURN_IF_FAIL(SpillBuildColumns(ctx, jc, wbuf, emit));
     jc.build_chunk.reset();
     jc.build_tuples.reset();
   }
@@ -3709,15 +3736,6 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
   spill_grant_cache_ = std::move(staging);
   jc.total_build_bytes += spilled_bytes;
   if (keep_p0) {
-    std::vector<Row> p0_rows;
-    std::vector<RowPosition> p0_pos;
-    p0_rows.reserve(p0_idx.size());
-    p0_pos.reserve(p0_idx.size());
-    for (size_t ci = 0; ci < p0_idx.size(); ++ci) {
-      RETURN_IF_FAIL(PollCancel(ctx, ci));
-      p0_rows.push_back(std::move(jc.build_rows[p0_idx[ci]]));
-      p0_pos.push_back(jc.build_positions[p0_idx[ci]]);
-    }
     jc.build_rows = std::move(p0_rows);
     jc.build_positions = std::move(p0_pos);
     if (jc.resident_grant_cache != nullptr) {
@@ -3852,6 +3870,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     return claim(jc.semi_probe_domain->Find(HashBytesKey(w->key_scratch), 0,
                                             w->key_scratch));
   };
+  const bool serial =
+      workers_.size() == 1 && !semi_filter && !w->partition.Partitioned();
   if (!w->partition.Partitioned() && !w->columnar_disabled &&
       CanUseColumnarBuild(jc)) {
     const Schema& bschema = BuildSchema(jc.spec);
@@ -3913,7 +3933,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
         w->partition.Publish(w->mem_bytes);
         return Status::kSuccess;
       }
-      RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, w));
+      if (!serial) RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, w));
     }
   }
   if (!w->partition.Partitioned() && !semi_filter && !w->columnar_disabled &&
@@ -3948,8 +3968,14 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       if (reserved && w->grant_cache) {
         w->grant_cache->Release(est_bytes);
       }
-      RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, w));
+      if (!serial) RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, w));
     }
+  }
+  if (serial) {
+    // No lanes from this input have been consumed. Publish the previous
+    // batches before switching to the serial hybrid spill writer.
+    RETURN_IF_FAIL(MergeWorkersIntoContext(ctx));
+    return ConsumeSerial(ctx, input);
   }
   for (size_t r = 0; r < input.Size(); ++r) {
     RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
@@ -4039,11 +4065,14 @@ Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx) {
 
 Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx,
                                           size_t worker_id) {
-  if (workers_.empty()) {
-    return OnSpillRequested(ctx);
-  }
+  if (workers_.empty()) return OnSpillRequested(ctx);
   if (worker_id >= workers_.size() || !workers_[worker_id].initialized) {
     return Status::kSuccess;
+  }
+  if (workers_.size() == 1 && !workers_[0].partition.Partitioned() &&
+      workers_[0].build_total_rows > 0) {
+    RETURN_IF_FAIL(MergeWorkersIntoContext(ctx));
+    return OnSpillRequested(ctx);
   }
   WorkerState& w = workers_[worker_id];
   if (!w.partition.Partitioned() &&
@@ -4438,6 +4467,9 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
 
 Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
                                  const DataChunk& input) {
+  if (workers_.size() == 1 && !workers_[0].partition.Partitioned() &&
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled())
+    RETURN_IF_FAIL(MergeWorkersIntoContext(ctx));
   if (!workers_.empty()) {
     if (worker_id >= workers_.size()) {
       return StatusError(StatusCode::kInvalidArgument,
@@ -4445,6 +4477,11 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
     return ConsumeWorker(ctx, &workers_[worker_id], input);
   }
+  return ConsumeSerial(ctx, input);
+}
+
+Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
+                                       const DataChunk& input) {
   if (input.Empty()) {
     return Status::kSuccess;
   }
@@ -4453,8 +4490,11 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
   if (join_ctx_->build_key_ci.size() != build_cols.size()) {
     join_ctx_->build_key_ci.assign(build_cols.size(), 0);
   }
+  // After handing off a batch, a failed spill still owns those columns.
+  // Retry the write before appending rows, even if pressure has subsided.
   if (!partition_.Partitioned() &&
-      ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+      (join_ctx_->build_chunk || join_ctx_->build_tuples ||
+       ProcessMemoryBudget::Global().AlwaysSpillEnabled())) {
     RETURN_IF_FAIL(TransitionToSpill(ctx));
   }
   const GraceBucketRef gb{&bucket_writers_,     &bucket_chunks_,
@@ -4672,64 +4712,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     BuildTupleJoinIndexFromCollection(jc, std::move(merged), tuple_dop);
     if (jc.tuple_index_ready) {
       jc.finalized = true;
-      const bool rf_kind_ok =
-          spec.kind == JoinKind::kInner ||
-          (spec.kind == JoinKind::kSemi && !spec.build_left);
-      if (spec.dynamic_filter && !jc.any_null_safe && rf_kind_ok &&
-          !spec.runtime_filter_bindings.empty() &&
-          jc.build_tuples.has_value()) {
-        bool any_pushed = false;
-        size_t total_keys = 0;
-        std::string desc;
-        DataChunk key_chunk;
-        const size_t bn = jc.build_tuple_ptrs.size();
-        for (const auto& b : spec.runtime_filter_bindings) {
-          const auto& target = b.probe_target
-                                   ? b.probe_target
-                                   : spec.runtime_filter_probe_target;
-          if (b.key_index >= bcols.size() || !target ||
-              !IsIntOrDate(b.probe_type)) {
-            continue;
-          }
-          const size_t bcol = bcols[b.key_index];
-          const ValueType bt = BuildSchema(spec).GetColumn(bcol).Type();
-          if (!IsIntOrDate(bt) || bt != b.probe_type) {
-            continue;
-          }
-          std::array<size_t, 1> single_col = {bcol};
-          jc.build_tuples->GatherRowsToChunk(
-              std::span<const uint8_t* const>(jc.build_tuple_ptrs), &key_chunk,
-              single_col);
-          if (key_chunk.ColumnCount() != 1 || key_chunk.Size() != bn) {
-            continue;
-          }
-          const ColumnVector& cv = key_chunk.ColumnAt(0);
-          if (cv.IsHeterogeneous() || cv.IntegerData().size() < bn) {
-            continue;
-          }
-          RuntimeFilterBuilder cb(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
-          cb.Reserve(bn);
-          const int64_t* vals = cv.IntegerData().data();
-          const bool has_nulls = !cv.NullBitmap().empty();
-          for (size_t i = 0; i < bn; ++i) {
-            if (!has_nulls || !cv.IsNull(i)) {
-              cb.Observe(vals[i]);
-            }
-          }
-          if (RfGroupPtr rf = cb.Build(/*allow_reject_all=*/true);
-              rf != nullptr && !rf->empty() &&
-              target->AttachRuntimeFilter(rf, b.probe_leaf_col, b.probe_type)) {
-            any_pushed = true;
-            total_keys += rf->DistinctKeys();
-            AppendFilterDesc(desc, rf->Describe());
-          }
-        }
-        if (any_pushed) {
-          jc.dynamic_filter_published = true;
-          jc.dynamic_filter_keys = total_keys;
-          jc.dynamic_filter_description = std::move(desc);
-        }
-      }
+      RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
+      RETURN_IF_FAIL(PublishDynamicFilters(ctx, jc, false, Vt::kNull, builder));
       if (KeepBuildUnmatched(spec)) {
         const size_t bn = jc.build_tuple_ptrs.size();
         if (bn > 0 && jc.resident_grant_cache != nullptr) {
@@ -5779,7 +5763,13 @@ OocAdaptiveHashProbeSource::OocAdaptiveHashProbeSource(
       required_ready_(required_ready),
       probe_source_(std::move(probe_source)),
       probe_ops_(std::move(probe_ops)),
-      label_(std::move(label)) {}
+      label_(std::move(label)) {
+  // A tuple-only index has no row keys to rebuild on a later change
+  // in collation. Preserve the canonical row index in that case.
+  if (join_ctx_ && probe_source_ && !join_ctx_->finalized)
+    join_ctx_->probe_may_promote_ci |= ProbeMayPromoteCollation(
+        join_ctx_->spec, {}, *probe_source_, probe_ops_);
+}
 
 OocAdaptiveHashProbeSource::~OocAdaptiveHashProbeSource() {
   hybrid_state_.reset();
