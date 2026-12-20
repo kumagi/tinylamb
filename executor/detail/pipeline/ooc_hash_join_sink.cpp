@@ -2825,18 +2825,16 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
     }
   }
   if (jc.finalized && spec.kind == JoinKind::kInner) {
-    out << cpad
-        << "AdaptiveJoin mode=" << (jc.spilled ? "GraceSpill" : "InMemory")
+    out << cpad << "HashJoin spill=" << (jc.spilled ? "true" : "false")
         << " actual_build_rows=" << jc.build_total_rows
-        << " actual_probe_rows=" << stats.actual_probe_rows
-        << " join_matches=" << stats.join_matches << "\n";
-    out << cpad << "HashJoin actual_build_rows=" << jc.build_total_rows
         << " actual_probe_rows=" << stats.actual_probe_rows
         << " join_matches=" << stats.join_matches << "\n";
     if (jc.build_total_rows == 0 && !jc.probe_opened) {
       out << cpad << "EmptyBuildShortCircuit probe_opened=false\n";
     }
-    if (jc.small_build_runtime_filter) {
+    const bool rf_published =
+        jc.runtime_filter != nullptr || !jc.published_runtime_filter.expired();
+    if (jc.small_build_runtime_filter && rf_published) {
       uint64_t scan_rej = 0;
       if (jc.runtime_filter != nullptr) {
         scan_rej = jc.runtime_filter->RejectedRows();

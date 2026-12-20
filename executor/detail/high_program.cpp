@@ -553,11 +553,16 @@ bool LambOp::HasHashBuild() const {
 }
 
 bool LambOp::HasProbeFilter() const {
-  return HasHashBuild() && Join()->dynamic_filter &&
-         Join()->kind == JoinKind::kInner &&
-         inputs[0].keys.size() == inputs[1].keys.size() &&
-         std::ranges::none_of(Join()->null_safe,
-                              [](bool safe) { return safe; });
+  if (!HasHashBuild() || !Join()->dynamic_filter ||
+      inputs[0].keys.size() != inputs[1].keys.size() ||
+      std::ranges::any_of(Join()->null_safe, [](bool safe) { return safe; })) {
+    return false;
+  }
+  const JoinKind k = Join()->kind;
+  const bool build_left = Join()->build_left;
+  return k == JoinKind::kInner || (k == JoinKind::kSemi && !build_left) ||
+         (k == JoinKind::kLeftOuter && build_left) ||
+         (k == JoinKind::kRightOuter && !build_left);
 }
 
 StatusOr<LambOp> MakePublishedInput(
