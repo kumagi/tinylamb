@@ -4207,28 +4207,15 @@ struct ScalarCell {
   bool Missing() const {
     return value ? value->IsNull() : column && column->IsNull(physical);
   }
-  bool PlainText() const {
+  bool PlainText(ValueType type) const {
     if (value)
-      return value->type == ValueType::kVarChar && !value->Collation() &&
-             !value->IsJson() && !value->IsVector() && !value->IsInterval();
-    return !column ||
-           (column->Type() == ValueType::kVarChar &&
-            !column->IsHeterogeneous() && !column->HasMixedCollation() &&
-            column->ColumnCollation() == Collation::kNone);
+      return value->type == type && !value->Collation() && !value->IsJson() &&
+             !value->IsVector() && !value->IsInterval();
+    return !column || (column->Type() == type && !column->IsHeterogeneous() &&
+                       !column->HasMixedCollation() &&
+                       column->ColumnCollation() == Collation::kNone);
   }
   Value Read() const { return value ? *value : column->ValueAt(physical); }
-  StatusOr<Value> Length(ScalarFunctionId fn, ValueType type) const {
-    if (value ? value->type != type && !value->IsNull()
-              : column->Type() != type || column->IsHeterogeneous())
-      return ExecuteFunction(std::string(ScalarFunctionName(fn)), {Read()});
-    if (value ? value->IsNull() : column->IsNull(physical)) return Value();
-    const std::string_view bytes =
-        value ? std::string_view(value->value.varchar_value)
-              : column->StringViewAt(physical);
-    return Value(LambScalar::ByteLength(fn, type)
-                     ? static_cast<int64_t>(bytes.size())
-                     : Utf8CodePointCountSwar(bytes));
-  }
 };
 
 // Ordinary execution, pair evaluation and checked-kernel replay share the
@@ -4294,19 +4281,15 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             return TryCastValue(
                 arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
                 inst.type, inst.kind == kSafeCast);
-          if (inst.kind == kCallBuiltin) {
-            const auto source = code[inst.lhs].type;
-            if (LambScalar::SliceInput(source)) {
-              return load(stage.inputs[code[inst.lhs].lhs])
-                  .Length(inst.builtin, source);
-            }
+          const auto source = code[inst.lhs].type;
+          if (inst.kind == kCallBuiltin && !LambScalar::SliceInput(source)) {
             if (source == ValueType::kDate)
               return ExecuteDatePartBuiltin(inst.builtin, arg);
             if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
             const Value args[] = {arg, values[inst.rhs]};
             return ExecuteMathBuiltin(inst.builtin, args);
           }
-          if (LambScalar::SliceInput(code[inst.lhs].type)) {
+          if (LambScalar::SliceInput(source)) {
             auto text_cell = [&](uint32_t i) {
               const auto& src = code[i];
               if (src.kind == kInput) return load(stage.inputs[src.lhs]);
@@ -4316,7 +4299,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (inst.kind == kUnary)
               return Value(left.Missing() ==
                            (inst.unary == UnaryOperation::kIsNull));
-            const auto right = text_cell(inst.rhs);
+            const bool binary = inst.kind == kBinary || inst.rhs != 0;
+            const auto right = binary ? text_cell(inst.rhs) : ScalarCell{};
             if (left.Missing() || right.Missing()) return Value();
             auto view = [&](const ScalarCell& cell, uint32_t i) {
               if (cell.value)
@@ -4325,14 +4309,28 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               return LambScalar::LiteralText(literals.data() +
                                              literals[code[i].lhs]);
             };
-            if (left.PlainText() && right.PlainText())
-              return CompareUncollatedText(inst.op, view(left, inst.lhs),
-                                           view(right, inst.rhs));
+            if (left.PlainText(source) &&
+                (!binary || right.PlainText(code[inst.rhs].type))) {
+              const auto lhs = view(left, inst.lhs);
+              const auto rhs =
+                  binary ? view(right, inst.rhs) : std::string_view{};
+              if (inst.kind == kCallBuiltin)
+                return ExecuteSliceBuiltin(
+                    inst.builtin, source == ValueType::kBytes, lhs, rhs);
+              return CompareUncollatedText(inst.op, lhs, rhs);
+            }
             auto read = [&](const ScalarCell& cell, uint32_t i) {
-              return cell.column || cell.value
-                         ? cell.Read()
+              if (cell.column || cell.value) return cell.Read();
+              return code[i].type == ValueType::kBytes
+                         ? Value::Bytes(view(cell, i))
                          : Value(std::string(view(cell, i)));
             };
+            if (inst.kind == kCallBuiltin) {
+              std::vector<Value> args{read(left, inst.lhs)};
+              if (binary) args.push_back(read(right, inst.rhs));
+              return ExecuteFunction(
+                  std::string(ScalarFunctionName(inst.builtin)), args);
+            }
             return TryEvaluateBinary(inst.op, read(left, inst.lhs),
                                      read(right, inst.rhs));
           }

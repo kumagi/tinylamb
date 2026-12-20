@@ -37,6 +37,12 @@ bool JsonTextToValue(std::string_view text, Value* parsed);
 std::string EncodeStructMemberJson(const Value& value);
 
 class FunctionCallExpression;
+// Non-NULL, type-checked STRING/BYTES operands borrowed for this call.
+[[nodiscard]] StatusOr<Value> ExecuteSliceBuiltin(ScalarFunctionId id,
+                                                  bool bytes,
+                                                  std::string_view input,
+                                                  std::string_view second = {});
+
 // Single-argument YEAR, MONTH and DAY use the same checked calendar
 // conversion during ordinary stage evaluation and AST replay.
 [[nodiscard]] StatusOr<Value> ExecuteDatePartBuiltin(ScalarFunctionId id,

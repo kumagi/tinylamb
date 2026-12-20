@@ -3106,9 +3106,7 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     } else {
       in = RawV(av[0], buf);
     }
-    return Value((In(id, SF::kOctetLength, SF::kByteLength) || IsByt(av[0]))
-                     ? ToI64(in.size())
-                     : Utf8CodePointCountSwar(in));
+    return ExecuteSliceBuiltin(id, IsByt(av[0]), in);
   }
   if (In(id, SF::kLeft, SF::kByteLeft, SF::kUtf8Left, SF::kRight,
          SF::kByteRight, SF::kUtf8Right)) {
@@ -3152,18 +3150,7 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     const bool bfn = id == SF::kByteStrpos;
     PREP(2, bfn ? "BYTE_STRPOS" : "STRPOS");
     TRY(CheckRegexArgs(av, 2, "STRPOS", bfn));
-    const string hay = Raw(av[0]), needle = Raw(av[1]);
-    RET_IF(needle.empty(), Value(int64_t{1}));
-    size_t pos = hay.find(needle);
-    const bool is_b = bfn || IsByt(av[0]);
-    while (!is_b && pos != kNpos && pos > 0 && IsUtf8Cont(hay[pos])) {
-      pos = hay.find(needle, pos + 1);
-    }
-    return Value(pos == kNpos
-                     ? int64_t{0}
-                     : (is_b ? ToI64(pos)
-                             : Utf8CodePointCountSwar(SV(hay).substr(0, pos))) +
-                           1);
+    return ExecuteSliceBuiltin(id, bfn || IsByt(av[0]), Sv(av[0]), Sv(av[1]));
   }
   if (id == SF::kInstr) {
     PREPR(2, 4, "INSTR");
@@ -3171,6 +3158,9 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     const int64_t pos = ArgI64(av, 2, 1), occ = ArgI64(av, 3, 1);
     FAIL_IF(pos == 0 || occ <= 0,
             "position must be non-zero and occurrence must be positive");
+    if (av.size() == 2)
+      return ExecuteSliceBuiltin(id, IsByt(av[0]), RawV(av[0], sb),
+                                 RawV(av[1], tb));
     return Value(EvalInstrSearch(RawV(av[0], sb), RawV(av[1], tb), pos, occ));
   }
   RET_IF(In(id, SF::kLpad, SF::kRpad), EvalLpadRpad(name, av, id == SF::kLpad));
@@ -3213,6 +3203,8 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
               "Invalid json_scope argument to CONTAINS_SUBSTR: " + raw);
     }
     FAIL_IF(!IsStr(av[1]), "CONTAINS_SUBSTR search value must be STRING");
+    if (IsStr(av[0]) && av.size() == 2)
+      return ExecuteSliceBuiltin(id, false, Sv(av[0]), Sv(av[1]));
     const string needle = NfkcCaseFold(Raw(av[1]));
     std::function<bool(const Value&)> walk = [&](const Value& v) -> bool {
       RET_IF(v.IsNull(), false);
@@ -3232,8 +3224,7 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     PREP(2, lbl);
     TRY(CheckRegexArgs(av, 2, lbl, false));
     TRY(ReqArg(av[0].type == av[1].type, lbl, "matching argument types"));
-    return Value(id == SF::kStartsWith ? Sv(av[0]).starts_with(Sv(av[1]))
-                                       : Sv(av[0]).ends_with(Sv(av[1])));
+    return ExecuteSliceBuiltin(id, IsByt(av[0]), Sv(av[0]), Sv(av[1]));
   }
   if (In(id, SF::kReverse, SF::kByteReverse)) {
     const bool bfn = id == SF::kByteReverse;
@@ -3277,33 +3268,8 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     const bool is_a = id == SF::kAscii;
     const char* lbl = is_a ? "ASCII" : "UNICODE";
     PREP(1, lbl);
-    const SV sv = Sv(av[0]);
-    RET_IF(is_a && IsByt(av[0]),
-           Value(sv.empty() ? int64_t{0} : ToI64(ToUc(sv[0]))));
-    TRY(CheckTextKind(av[0], lbl, false, true));
-    if (is_a) {
-      RET_IF(sv.empty(), Value(int64_t{0}));
-      FAIL_IF(ToUc(sv[0]) > 0x7F,
-              "Argument to ASCII is not a structurally valid ASCII string");
-      return Value(ToI64(ToUc(sv[0])));
-    }
-    size_t i = 0;
-    while (i < sv.size() && IsUtf8Cont(sv[i])) {
-      ++i;
-    }
-    RET_IF(i >= sv.size(), Value(int64_t{0}));
-    const auto lead = ToUc(sv[i]);
-    size_t slen = (lead & 0xE0) == 0xC0   ? 2
-                  : (lead & 0xF0) == 0xE0 ? 3
-                  : (lead & 0xF8) == 0xF0 ? 4
-                                          : 1;
-    slen = i + slen > sv.size() ? 1 : slen;
-    static constexpr array<uint8_t, 5> kMask = {0, 0xFF, 0x1F, 0x0F, 0x07};
-    uint32_t code = lead & kMask[slen];
-    for (size_t k = 1; k < slen; ++k) {
-      code = (code << 6U) | (ToUc(sv[i + k]) & 0x3FU);
-    }
-    return Value(ToI64(code));
+    if (!is_a || !IsByt(av[0])) TRY(CheckTextKind(av[0], lbl, false, true));
+    return ExecuteSliceBuiltin(id, IsByt(av[0]), Sv(av[0]));
   }
   if (id == SF::kChr) {
     PREP(1, "CHR");
@@ -5027,6 +4993,62 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 }
 
 }  // namespace
+
+ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle) {
+  if (In(id, SF::kLength, SF::kCharLength, SF::kCharacterLength,
+         SF::kOctetLength, SF::kByteLength))
+    return Value((is_b || In(id, SF::kOctetLength, SF::kByteLength))
+                     ? ToI64(hay.size())
+                     : Utf8CodePointCountSwar(hay));
+  if (In(id, SF::kStrpos, SF::kByteStrpos)) {
+    RET_IF(needle.empty(), Value(int64_t{1}));
+    size_t pos = hay.find(needle);
+
+    while (!is_b && pos != kNpos && pos > 0 && IsUtf8Cont(hay[pos])) {
+      pos = hay.find(needle, pos + 1);
+    }
+    return Value(pos == kNpos
+                     ? int64_t{0}
+                     : (is_b ? ToI64(pos)
+                             : Utf8CodePointCountSwar(SV(hay).substr(0, pos))) +
+                           1);
+  }
+  if (id == SF::kInstr) return Value(EvalInstrSearch(hay, needle, 1, 1));
+  if (id == SF::kContainsSubstr)
+    return Value(NfkcCaseFold(hay).find(NfkcCaseFold(needle)) != kNpos);
+  if (In(id, SF::kStartsWith, SF::kEndsWith)) {
+    return Value(id == SF::kStartsWith ? hay.starts_with(needle)
+                                       : hay.ends_with(needle));
+  }
+  if (In(id, SF::kAscii, SF::kUnicode)) {
+    const bool is_a = id == SF::kAscii;
+    const SV sv = hay;
+    if (is_a) {
+      RET_IF(sv.empty(), Value(int64_t{0}));
+      FAIL_IF(!is_b && ToUc(sv[0]) > 0x7F,
+              "Argument to ASCII is not a structurally valid ASCII string");
+      return Value(ToI64(ToUc(sv[0])));
+    }
+    size_t i = 0;
+    while (i < sv.size() && IsUtf8Cont(sv[i])) {
+      ++i;
+    }
+    RET_IF(i >= sv.size(), Value(int64_t{0}));
+    const auto lead = ToUc(sv[i]);
+    size_t slen = (lead & 0xE0) == 0xC0   ? 2
+                  : (lead & 0xF0) == 0xE0 ? 3
+                  : (lead & 0xF8) == 0xF0 ? 4
+                                          : 1;
+    slen = i + slen > sv.size() ? 1 : slen;
+    static constexpr array<uint8_t, 5> kMask = {0, 0xFF, 0x1F, 0x0F, 0x07};
+    uint32_t code = lead & kMask[slen];
+    for (size_t k = 1; k < slen; ++k) {
+      code = (code << 6U) | (ToUc(sv[i + k]) & 0x3FU);
+    }
+    return Value(ToI64(code));
+  }
+  return Status::kInvalidArgument;
+}
 
 ValOr ExecuteDatePartBuiltin(SF id, const Value& input) {
   if (!In(id, SF::kExtractYear, SF::kExtractMonth, SF::kExtractDay))

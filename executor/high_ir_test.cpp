@@ -1105,9 +1105,58 @@ TEST(HighProgramTest, LengthStageCountsSelectedUtf8AndRawBytesLikeAst) {
                     {2, 3, 65, 0, 64}, {1});
   for (const auto& literal : {Value("text"), Value::Bytes("raw")}) {
     const auto call = FunctionCallExp("length", {ConstantValueExp(literal)});
-    EXPECT_FALSE(LambProjectionStage::Match(
-        0, BinaryExpressionExp(call, BinaryOperation::kAdd, chars), schema));
+    CheckBuiltinStage(schema, input, FunctionCallExp("coalesce", {chars, call}),
+                      order, {});
   }
+}
+
+TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b");
+  const auto str = ConstantValueExp(Value("é"));
+  const auto raw = ConstantValueExp(Value::Bytes(std::string("\0x", 2)));
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value::Bytes("")}));
+  input.Append(Row({Value(""), Value()}));
+  input.Append(Row({Value("éx"), Value::Bytes(std::string("\xff\0x", 3))}));
+  input.Append(Row({Value("aé"), Value::Bytes(std::string("\0x", 2))}));
+  input.Append(Row({Value("É"), Value::Bytes("é")}));
+  const std::vector<uint32_t> all{1, 4, 2, 0, 3, 2};
+  const auto check = [&](ScalarFunctionId id, std::vector<Expression> args) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, args), all, {}, id,
+                      ValueType::kInt64);
+  };
+
+  for (auto id : {kStrpos, kStartsWith, kEndsWith}) {
+    check(id, {s, str});
+    check(id, {str, s});
+    check(id, {b, raw});
+    check(id, {raw, b});
+  }
+  check(kStrpos, {s, b});
+  check(kByteStrpos, {b, s});
+  check(kInstr, {s, str});
+  check(kContainsSubstr, {s, str});
+  check(kUnicode, {s});
+  check(kAscii, {b});
+  const auto ascii = FunctionCallExp("ascii", {s});
+  CheckBuiltinStage(schema, input, ascii, {1, 0, 3}, {2, 4}, kAscii,
+                    ValueType::kInt64);
+  CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {ascii}), all,
+                    {});
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("if", {FunctionCallExp("starts_with", {s, str}),
+                             ConstantValueExp(Value(5)), ascii}),
+      {1, 0, 2, 3}, {4});
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("ends_with", {s, b}), schema));
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("unicode", {b}), schema));
 }
 
 TEST(HighProgramTest, NumericCastStageReplaysOnlyUncaughtConversionErrors) {

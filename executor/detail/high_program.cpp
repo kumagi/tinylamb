@@ -95,7 +95,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
-      if (literal.type == ValueType::kVarChar && !literal.IsNull() &&
+      if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsInterval() && !literal.IsJson() && !literal.IsVector() &&
           !literal.Collation()) {
         code.push_back({LambScalar::Kind::kLiteral,

@@ -89,6 +89,11 @@ struct LambScalar {
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
     if (inst.kind == Kind::kIsError) return true;
+    if (inst.kind == Kind::kCallBuiltin) {
+      using enum ScalarFunctionId;
+      return inst.builtin == kStartsWith || inst.builtin == kEndsWith ||
+             inst.builtin == kContainsSubstr;
+    }
     if (inst.kind == Kind::kUnary)
       return inst.unary != UnaryOperation::kMinus &&
              inst.unary != UnaryOperation::kBitwiseNot;
@@ -150,7 +155,11 @@ struct LambScalar {
   }
   [[nodiscard]] static bool ByteLength(ScalarFunctionId id,
                                        ValueType type) noexcept {
-    return type == ValueType::kBytes || id == ScalarFunctionId::kByteLength ||
+    return (type == ValueType::kBytes &&
+            (id == ScalarFunctionId::kCharLength ||
+             id == ScalarFunctionId::kCharacterLength ||
+             id == ScalarFunctionId::kLength)) ||
+           id == ScalarFunctionId::kByteLength ||
            id == ScalarFunctionId::kOctetLength;
   }
   // Part ordinals shared with the scalar date extraction emitter.
@@ -167,8 +176,23 @@ struct LambScalar {
       std::optional<ValueType> second = {}) noexcept {
     if (!second && input == ValueType::kDate && DatePart(builtin))
       return ValueType::kInt64;
-    if (!second && SliceInput(input)) {
+    if (SliceInput(input)) {
       using enum ScalarFunctionId;
+      if (second) {
+        if (!SliceInput(*second)) return {};
+        if (builtin == kStrpos ||
+            (builtin == kByteStrpos && input == ValueType::kBytes))
+          return ValueType::kInt64;
+        if (input != *second) return {};
+        if (builtin == kStartsWith || builtin == kEndsWith ||
+            (input == ValueType::kVarChar &&
+             (builtin == kContainsSubstr || builtin == kInstr)))
+          return ValueType::kInt64;
+        return {};
+      }
+      if (builtin == kAscii ||
+          (builtin == kUnicode && input == ValueType::kVarChar))
+        return ValueType::kInt64;
       if (builtin == kLength || builtin == kCharacterLength ||
           builtin == kCharLength || builtin == kByteLength ||
           builtin == kOctetLength)
@@ -325,8 +349,6 @@ struct LambScalar {
           // The right argument follows the left subtree, so ordinal zero
           // unambiguously denotes a single-argument call.
           if (inst.lhs >= id || inst.op != BinaryOperation{} ||
-              (SliceInput(code[inst.lhs].type) &&
-               code[inst.lhs].kind != Kind::kInput) ||
               Predicate(code[inst.lhs]))
             return false;
           std::optional<ValueType> second;
@@ -355,10 +377,7 @@ struct LambScalar {
         case Kind::kLiteral:
           if ((inst.type != ValueType::kInt64 &&
                inst.type != ValueType::kDouble &&
-               inst.type != ValueType::kDate &&
-               inst.type != ValueType::kVarChar &&
-               !(inst.kind == Kind::kInput &&
-                 inst.type == ValueType::kBytes)) ||
+               inst.type != ValueType::kDate && !SliceInput(inst.type)) ||
               inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
