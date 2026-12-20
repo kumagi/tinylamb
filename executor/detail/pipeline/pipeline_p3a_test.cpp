@@ -2535,7 +2535,10 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
     const bool dictionary = std::string_view(scheme) == "narrowdict" ||
                             std::string_view(scheme) == "DICT" ||
                             std::string_view(scheme) == "OPDICT";
-    EXPECT_EQ(ctx.lamb_for_jit_batches.load() > 0, use_jit && !dictionary);
+    const bool runs = std::string_view(scheme) == "RLE";
+    EXPECT_EQ(ctx.lamb_for_jit_batches.load() > 0,
+              use_jit && !dictionary && !runs);
+    EXPECT_EQ(ctx.lamb_rle_jit_batches.load() > 0, use_jit && runs);
     EXPECT_EQ(ctx.lamb_dict_jit_batches.load() > 0, use_jit && dictionary);
   }
   ASSERT_SUCCESS(reader.Abort());
@@ -2546,7 +2549,7 @@ TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
 }
 
 TEST(PipelineP3aTest, WorkerScanSelectsFromPaxSubregions) {
-  for (auto scheme : {"FORBP", "BITWEAVE", "PLAIN"}) {
+  for (auto scheme : {"FORBP", "BITWEAVE", "PLAIN", "RLE"}) {
     CheckProjectedPackedScan(scheme);
   }
 }

@@ -1531,6 +1531,17 @@ bool DeserializePaxNativeBlock(Span<const u8> raw, PaxNativeBlock* out) {
   }
   return ok;
 }
+bool PaxPackedView::NextRun(i64* value, u32* count) noexcept {
+  if (!value || !count || runs.size() < 12) return false;
+  const auto* record = reinterpret_cast<const char*>(runs.data());
+  const u32 n = ReadBE32(record + 8);
+  if (!n || n > row_count) return false;
+  *value = As<i64>(ReadBE64(record));
+  *count = n;
+  runs = runs.subspan(12);
+  return true;
+}
+
 std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
                                                u32 row) noexcept {
   size_t pos = 0;
@@ -1546,6 +1557,30 @@ std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
         const bool hit = row >= start && row - start < s.row_count;
         const auto len = As<size_t>(s.region_end - s.region);
         if (s.row_count == 0 || len == 0) return false;
+        if (s.scheme == kRle) {
+          if (!s.param || s.param > s.row_count ||
+              len != 4 + u64{12} * s.param || ReadBE32(s.region) != s.param)
+            return false;
+          PaxPackedView view{
+              .deltas = {},
+              .start_row = start,
+              .row_count = s.row_count,
+              .base = 0,
+              .bits = 0,
+              .msb_first = false,
+              .runs = {reinterpret_cast<const u8*>(s.region + 4), len - 4}};
+          u32 remaining = s.row_count;
+          for (auto cursor = view; !cursor.runs.empty();) {
+            i64 value;
+            u32 count;
+            if (!cursor.NextRun(&value, &count) || count > remaining)
+              return false;
+            remaining -= count;
+          }
+          if (remaining) return false;
+          if (hit) result = view;
+          return true;
+        }
         const bool dict = s.scheme == kDict || s.scheme == kOpDict;
         if (!dict && s.scheme != kPlain && s.scheme != kConst &&
             s.scheme != kForBp && s.scheme != kBitWeave)

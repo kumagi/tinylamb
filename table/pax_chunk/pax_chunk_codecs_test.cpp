@@ -47,11 +47,24 @@ TEST(PaxChunkCodecsTest, PackedViewBorrowsTheContainingNumericSubregion) {
   for (uint32_t row = 0; row < block.total_rows; ++row) {
     SCOPED_TRACE(row);
     const auto view = FindPaxPackedView(raw, row);
+    ASSERT_TRUE(view);
     if (row == 5 || row == 6) {
-      EXPECT_FALSE(view);
+      EXPECT_EQ(view->start_row, 5U);
+      EXPECT_EQ(view->row_count, 2U);
+      EXPECT_EQ(view->bits, 0);
+      EXPECT_FALSE(view->msb_first);
+      EXPECT_TRUE(view->dictionary.empty());
+      EXPECT_TRUE(view->deltas.empty());
+      auto cursor = *view;
+      int64_t value;
+      uint32_t count;
+      ASSERT_TRUE(cursor.NextRun(&value, &count));
+      EXPECT_EQ(value, expected[row]);
+      EXPECT_EQ(count, 2U);
+      EXPECT_TRUE(cursor.runs.empty());
       continue;
     }
-    ASSERT_TRUE(view);
+    EXPECT_TRUE(view->runs.empty());
     EXPECT_EQ(view->start_row, row < 2    ? 0U
                                : row < 5  ? 2U
                                : row < 12 ? 7U
@@ -77,6 +90,82 @@ TEST(PaxChunkCodecsTest, PackedViewBorrowsTheContainingNumericSubregion) {
   }
   EXPECT_FALSE(FindPaxPackedView(raw, block.total_rows));
   EXPECT_FALSE(FindPaxPackedView(raw, UINT32_MAX));
+}
+
+TEST(PaxChunkCodecsTest, PackedRunCursorBorrowsWholeSubregionFromAnyRow) {
+  using namespace pax_detail;
+  const auto runs =
+      EncRleI64({INT64_MIN, INT64_MIN, 0, INT64_MAX, INT64_MAX, INT64_MAX});
+  const PaxNativeBlock block{.type = ValueType::kInt64,
+                             .total_rows = 6,
+                             .subs = {{Scheme::kRle, runs.param, 6, runs.buf}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+
+  const auto view = FindPaxPackedView(raw, 5);
+
+  ASSERT_TRUE(view);
+  ASSERT_EQ(view->runs.size(), 36U);
+  EXPECT_EQ(view->runs.data(), raw.data() + raw.size() - 36);
+  auto cursor = *view;
+  int64_t value;
+  uint32_t count;
+  EXPECT_FALSE(cursor.NextRun(nullptr, &count));
+  EXPECT_FALSE(cursor.NextRun(&value, nullptr));
+  ASSERT_TRUE(cursor.NextRun(&value, &count));
+  EXPECT_EQ(value, INT64_MIN);
+  EXPECT_EQ(count, 2U);
+  ASSERT_TRUE(cursor.NextRun(&value, &count));
+  EXPECT_EQ(value, 0);
+  EXPECT_EQ(count, 1U);
+  ASSERT_TRUE(cursor.NextRun(&value, &count));
+  EXPECT_EQ(value, INT64_MAX);
+  EXPECT_EQ(count, 3U);
+  EXPECT_FALSE(cursor.NextRun(&value, &count));
+  EXPECT_EQ(view->runs.size(), 36U);
+  cursor.runs = view->runs.first(11);
+  EXPECT_FALSE(cursor.NextRun(&value, &count));
+  EXPECT_EQ(cursor.runs.size(), 11U);
+  EXPECT_FALSE(FindPaxPackedView(raw, 6));
+}
+
+TEST(PaxChunkCodecsTest, PackedViewRejectsMalformedRunsEvenOutsideTarget) {
+  using namespace pax_detail;
+  const auto runs = EncRleI64({-1, -1, 5});
+  PaxNativeBlock block{.type = ValueType::kInt64,
+                       .total_rows = 4,
+                       .subs = {{Scheme::kConst, 0, 1, EncConstI64(2).buf},
+                                {Scheme::kRle, runs.param, 3, runs.buf}}};
+  auto& sub = block.subs.back();
+  std::vector<uint8_t> raw;
+  auto rejects = [&] {
+    ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+    EXPECT_FALSE(FindPaxPackedView(raw, 0));
+    EXPECT_FALSE(FindPaxPackedView(raw, 3));
+    sub = {Scheme::kRle, runs.param, 3, runs.buf};
+  };
+
+  sub.param = UINT32_MAX;
+  rejects();
+  sub.param = 0;
+  rejects();
+  sub.bytes[3] = 1;
+  rejects();
+  sub.bytes.pop_back();
+  rejects();
+  sub.bytes.push_back(0);
+  rejects();
+  sub.bytes.resize(3);
+  rejects();
+  sub.bytes[15] = 0;
+  sub.bytes.back() = 3;
+  rejects();
+  sub.bytes[15] = 1;
+  rejects();
+  sub.bytes.back() = 2;
+  rejects();
+  std::fill(sub.bytes.end() - 4, sub.bytes.end(), static_cast<char>(0xff));
+  rejects();
 }
 
 TEST(PaxChunkCodecsTest, PackedViewSeparatesDictionaryCodesAndEntries) {

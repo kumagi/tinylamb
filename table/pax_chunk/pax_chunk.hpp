@@ -95,6 +95,10 @@ struct PaxPackedView {
   // When present, deltas are MSB-first codes into unaligned BE64 entries.
   // Check each code against dictionary.size() / 8 before looking it up.
   std::span<const uint8_t> dictionary{};
+  // RLE has no deltas. Each record is a BE64 value and a BE32 length.
+  // Copy the view before iterating to preserve the original run cursor.
+  std::span<const uint8_t> runs{};
+  [[nodiscard]] bool NextRun(int64_t* value, uint32_t* count) noexcept;
 };
 
 [[nodiscard]] std::optional<PaxPackedView> FindPaxPackedView(

@@ -2751,10 +2751,44 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
   out_sel->resize(n);
-  const auto count = kernel->RunPackedSelection(
-      view.deltas, offset, cb.has_null ? cb.Nulls().data() + r0 : nullptr,
-      view.base, n, predicate->cold.literals.data(), out_sel->data(),
-      view.dictionary);
+  const uint8_t* nulls = cb.has_null ? cb.Nulls().data() + r0 : nullptr;
+  const auto* literals = predicate->cold.literals.data();
+  const bool rle = !view.runs.empty();
+  size_t count = 0;
+  if (!rle) {
+    count =
+        kernel->RunPackedSelection(view.deltas, offset, nulls, view.base, n,
+                                   literals, out_sel->data(), view.dictionary);
+  } else {
+    // A run is a constant input. Clip both ends to this slice, keeping
+    // nulls and the output positions relative to the original batch.
+    size_t skip = offset;
+    for (size_t done = 0; done < n;) {
+      int64_t value;
+      uint32_t length;
+      if (!view.NextRun(&value, &length) || !length) {
+        count = n + 1;
+        break;
+      }
+      if (skip >= length) {
+        skip -= length;
+        continue;
+      }
+      const auto part = std::min(n - done, length - skip);
+      skip = 0;
+      const auto kept = kernel->RunPackedSelection(
+          {}, 0, nulls ? nulls + done : nullptr, value, part, literals,
+          out_sel->data() + count);
+      if (kept > part) {
+        count = n + 1;
+        break;
+      }
+      for (size_t k = 0; k < kept; ++k)
+        (*out_sel)[count + k] += static_cast<uint32_t>(done);
+      count += kept;
+      done += part;
+    }
+  }
   RETURN_IF_FAIL(ctx->CheckCancelled());
   if (count > n) {
     // Nothing has been emitted or advanced. Replay with the ordinary
@@ -2764,8 +2798,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
   }
   take = n;
   out_sel->resize(count);
-  auto& counter = view.dictionary.empty() ? ctx->lamb_for_jit_batches
-                                          : ctx->lamb_dict_jit_batches;
+  auto& counter = rle                       ? ctx->lamb_rle_jit_batches
+                  : view.dictionary.empty() ? ctx->lamb_for_jit_batches
+                                            : ctx->lamb_dict_jit_batches;
   counter.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
