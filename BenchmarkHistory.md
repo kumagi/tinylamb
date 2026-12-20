@@ -6,6 +6,44 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — NULLIF in LambIR after the Phase 10.1 merge
+
+Native TPC-H SF1 on CPUs 0–7, `105e0281` → `d84f8e2e`. Both builds
+include the Phase 10.1 optimizer merge. ABBA and BAAB, one cold and
+three warm rounds per process. Totals sum 22 query medians of 12 warm
+`ms - prepare_ms` samples including collection. Ratios are candidate /
+baseline, with the largest speedup excluded from Drop-1.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3422.0 → 3425.5 | 1.017 | 1.010 | 1.046 | 7 | 1.019 | 1482744 → 1482552 |
+| 8 | 676.8 → 689.8 | 1.013 | 1.026 | 1.120 | 6 | 1.025 | 1446140 → 1444064 |
+
+Both orders passed the aggregate gate and matched ordered rows within
+1e-8 for floating values. Zero reported spill. Scaling was 5.06× → 4.97×.
+Q11 at 1T took 10.59 → 12.83 ms and Q3 at 8T took 20.60 → 26.43 ms.
+These 22 SQL files contain no explicit NULLIF. The compact six-case
+SQL session geomeans varied with order (0.95 / 1.08 at 1T and 0.79 /
+1.17 at 8T), with concurrent background load including OOC fuzzing.
+
+Two focused lineitem probes used ABBA with one cold and six warm runs
+per process, 12 warm samples per build. Both returned identical results.
+
+| Probe | Count, sum | 1T ms | 8T ms |
+|---|---|---:|---:|
+| COUNT and SUM of `NULLIF(l_linenumber, 1)` | 4501215, 16507100 | 61.76 → 63.79 | 12.69 → 13.95 |
+| COUNT(*) and SUM(l_linenumber) where `NULLIF(l_linenumber, 1) > 2` | 3215387, 13935444 | 566.20 → 562.59 | 90.59 → 87.91 |
+
+A separate 4T profile showed 0 → 5861 fused aggregate batches for
+the first probe. This expands SSA coverage. The aggregate probe slowed
+down despite sharing the computed argument between two transitions.
+
+The pre-merge OOC campaign flagged seed 232 at the 120 s watchdog
+for a recursive UNION DISTINCT memory failure sweep. The same watchdog
+fired after the merge. Standalone replay without the watchdog completed
+in 138.08 s before and 139.77 s after, with 597 injection points and
+about 77.5 GB of spill across each trace. The watchdog overrun remains.
+
 ## 2026-12-20 — Shared selection for tuple hash join residuals
 
 Native TPC-H SF1, `550a07b9` → `108b9efc`, CPUs 0–7. ABBA and BAAB,
