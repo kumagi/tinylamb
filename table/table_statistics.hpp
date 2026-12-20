@@ -60,7 +60,8 @@ class ColumnStats {
       std::vector<ValueFrequency> highest_values,
       std::vector<ValueFrequency> most_common_values, double correlation,
       double degree_l2_norm = 0.0, double degree_linf_norm = 0.0,
-      double avg_width_bytes = 0.0, uint8_t collation = 0);
+      double avg_width_bytes = 0.0, uint8_t collation = 0,
+      bool norms_exact_upper = false);
 
   [[nodiscard]] ValueType Type() const { return type_; }
   [[nodiscard]] size_t Count() const { return non_null_count_; }
@@ -105,6 +106,7 @@ class ColumnStats {
   // LpBound (SIGMOD 2025) degree norms.
   [[nodiscard]] double DegreeL2Norm() const;
   [[nodiscard]] double DegreeLinfNorm() const;
+  [[nodiscard]] bool NormsExactUpper() const { return norms_exact_upper_; }
   [[nodiscard]] double AvgWidthBytes() const { return avg_width_bytes_; }
   [[nodiscard]] uint8_t CollationId() const { return collation_; }
   [[nodiscard]] double EstimateRange(const std::optional<Value>& lower,
@@ -151,6 +153,7 @@ class ColumnStats {
   double degree_linf_norm_{0.0};
   double avg_width_bytes_{0.0};
   uint8_t collation_{0};
+  bool norms_exact_upper_{false};
   std::optional<VectorColumnStatistics> vector_stats_;
 };
 

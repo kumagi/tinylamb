@@ -1138,7 +1138,7 @@ bool Deserialize(std::string_view from, Table* dst) {
   return decode(/*legacy=*/false) || decode(/*legacy=*/true);
 }
 
-constexpr uint64_t kStatisticsMetaMagic = 0x544C53544D455441ULL;  // "TLSTMETA"
+constexpr uint64_t kStatisticsMetaMagic = 0x544C53544D455437ULL;  // "TLSTMET7"
 
 std::string StatisticsColumnKey(std::string_view table, slot_t column) {
   static_assert(sizeof(slot_t) == 2,
@@ -1152,12 +1152,13 @@ std::string StatisticsColumnKey(std::string_view table, slot_t column) {
   return key;
 }
 
-std::string EncodeStatisticsMeta(size_t rows, uint64_t layout_generation) {
+std::string EncodeStatisticsMeta(const TableStatistics& stats) {
   std::string encoded;
-  encoded.reserve(3 * sizeof(uint64_t));
+  encoded.reserve(5 * sizeof(uint64_t));
   Encoder encoder(encoded);
-  encoder << kStatisticsMetaMagic << static_cast<uint64_t>(rows)
-          << layout_generation;
+  encoder << kStatisticsMetaMagic << static_cast<uint64_t>(stats.Rows())
+          << stats.LayoutGeneration() << stats.AnalyzedAtMs()
+          << stats.ModificationCount();
   return encoded;
 }
 
@@ -1181,9 +1182,8 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
                             std::string_view table_name,
                             const TableStatistics& stats,
                             bool* any_written = nullptr) {
-  RETURN_IF_FAIL(UpsertStatistics(
-      tree, txn, table_name,
-      EncodeStatisticsMeta(stats.Rows(), stats.LayoutGeneration())));
+  RETURN_IF_FAIL(
+      UpsertStatistics(tree, txn, table_name, EncodeStatisticsMeta(stats)));
   if (any_written != nullptr) {
     *any_written = true;
   }
@@ -3004,11 +3004,11 @@ StatusOr<TableStatistics> Database::GetStatistics(
     uint64_t magic = 0;
     uint64_t rows = 0;
     uint64_t layout_generation = 0;
+    int64_t analyzed_at_ms = 0;
+    uint64_t modification_count = 0;
     if (!RunDecoder(meta, [&](Decoder& decoder) {
-          decoder >> magic >> rows;
-          if (!decoder.AtEnd()) {
-            decoder >> layout_generation;
-          }
+          decoder >> magic >> rows >> layout_generation >> analyzed_at_ms >>
+              modification_count;
         })) {
       return Status::kCorrupt;
     }
@@ -3052,6 +3052,8 @@ StatusOr<TableStatistics> Database::GetStatistics(
       }
     }
     ts.Assign(rows, std::move(columns), layout_generation);
+    ts.SetAnalyzedAtMs(analyzed_at_ms);
+    ts.SetModificationCount(modification_count);
   }
   if (cache_eligible && SchemaEpoch() == epoch &&
       LastCatalogCommitTimestamp() == catalog_commit_ts) {

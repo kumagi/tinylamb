@@ -3832,7 +3832,9 @@ TEST_F(DatabaseExtraTest, AutoAnalyzeIdleTriggerAndReopenReevaluation) {
     EXPECT_EQ(db->MaybeTriggerAutoAnalyzeIfIdle(1), 1U);
     EXPECT_FALSE(db->TableNeedsAutoAnalyze("reopen_t"));
 
-    // Create a second un-analyzed table to test Database::Open re-evaluation.
+    ASSERT_TRUE(db->WriteCheckpoint().HasValue());
+    // Create a second un-analyzed table after checkpoint (replayed via WAL)
+    // to test Database::Open re-evaluation without checkpoint auto-compaction.
     {
       TransactionContext ctx = db->BeginContext();
       Schema sc("unanalyzed_t", {Column("k", ValueType::kInt64)});
@@ -3840,12 +3842,13 @@ TEST_F(DatabaseExtraTest, AutoAnalyzeIdleTriggerAndReopenReevaluation) {
       ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).HasValue());
       ASSERT_SUCCESS(ctx.PreCommit());
     }
-    ASSERT_TRUE(db->WriteCheckpoint().HasValue());
   }
   {
     auto reopened_or = Database::Create(reopen_path);
     ASSERT_SUCCESS(reopened_or.GetStatus());
     auto reopened = reopened_or.MoveValue();
+    // Already-analyzed table must retain analyzed_at_ms across reopen.
+    EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("reopen_t"));
     // Un-analyzed table must be flagged on Database::Open.
     EXPECT_TRUE(reopened->TableNeedsAutoAnalyze("unanalyzed_t"));
     EXPECT_GE(reopened->MaybeTriggerAutoAnalyzeIfIdle(2), 1U);

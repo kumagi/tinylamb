@@ -55,11 +55,12 @@
 namespace tinylamb {
 namespace {
 
-// TLSTATS + v6 (v6: avg_width_bytes, collation, analyzed_at_ms, mod_count;
+// TLSTATS + v7 (v7: norms_exact_upper, unified metadata persistence;
+// v6: avg_width_bytes, collation, analyzed_at_ms, mod_count;
 // v5: LpBound norms; ADR-0011: reject older versions).
 constexpr uint64_t kStatisticsMagic = 0x544C535441545302ULL;
 constexpr uint64_t kTlcsStatsNormsMagic = 0x544C4E4F524D5332ULL;
-constexpr uint64_t kStatisticsVersion = 6;
+constexpr uint64_t kStatisticsVersion = 7;
 constexpr size_t kMaxSublimeSketchBytes = size_t{36} * 1024;
 constexpr uint64_t kMaxStatisticsColumns = 4096;
 constexpr size_t kStoredStringPrefixLength = 32;
@@ -290,6 +291,7 @@ struct CollectedColumn {
   double degree_linf_norm{0.0};
   double avg_width_bytes{0.0};
   uint8_t collation{0};
+  bool norms_exact_upper{false};
 };
 
 bool SameValue(const Value& left, const Value& right) {
@@ -601,6 +603,7 @@ class ColumnCollector {
       }
       result->degree_l2_norm = std::sqrt(sum_sq);
       result->degree_linf_norm = max_deg;
+      result->norms_exact_upper = true;
       return;
     }
     if (result->most_common.empty()) {
@@ -2065,6 +2068,8 @@ bool ColumnStats::operator==(const ColumnStats& o) const {
          correlation_ == o.correlation_ &&
          degree_l2_norm_ == o.degree_l2_norm_ &&
          degree_linf_norm_ == o.degree_linf_norm_ &&
+         avg_width_bytes_ == o.avg_width_bytes_ && collation_ == o.collation_ &&
+         norms_exact_upper_ == o.norms_exact_upper_ &&
          vector_stats_ == o.vector_stats_;
 }
 
@@ -2118,6 +2123,50 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
     r_mass -= r;
     l_ndv -= l > 0.0 ? 1.0 : 0.0;
     r_ndv -= r > 0.0 ? 1.0 : 0.0;
+  }
+  if (histograms_disjoint) {
+    return std::clamp(pairs, 0.0, cross) + null_pairs;
+  }
+  if (same_collation && !histogram_.empty() && !other.histogram_.empty() &&
+      l_mass > 0.0 && r_mass > 0.0) {
+    // Two-pointer bucket-aligned join over non-MCV residual mass.
+    double l_hist_total = 0.0, r_hist_total = 0.0;
+    for (const auto& b : histogram_) l_hist_total += Dbl(b.count);
+    for (const auto& b : other.histogram_) r_hist_total += Dbl(b.count);
+    if (l_hist_total > 0.0 && r_hist_total > 0.0) {
+      const double l_scale = l_mass / l_hist_total;
+      const double r_scale = r_mass / r_hist_total;
+      double bucket_pairs = 0.0;
+      size_t li = 0, ri = 0;
+      while (li < histogram_.size() && ri < other.histogram_.size()) {
+        const auto& lb = histogram_[li];
+        const auto& rb = other.histogram_[ri];
+        if (CompareUnderCollation(lb.upper, rb.lower, coll) < 0) {
+          ++li;
+          continue;
+        }
+        if (CompareUnderCollation(rb.upper, lb.lower, coll) < 0) {
+          ++ri;
+          continue;
+        }
+        const double l_cnt = Dbl(lb.count) * l_scale;
+        const double r_cnt = Dbl(rb.count) * r_scale;
+        const double l_d = std::max(1.0, Dbl(lb.distinct));
+        const double r_d = std::max(1.0, Dbl(rb.distinct));
+        bucket_pairs += (l_cnt * r_cnt) / std::max(l_d, r_d);
+        const int ucmp = CompareUnderCollation(lb.upper, rb.upper, coll);
+        if (ucmp < 0) {
+          ++li;
+        } else if (ucmp > 0) {
+          ++ri;
+        } else {
+          ++li;
+          ++ri;
+        }
+      }
+      pairs += bucket_pairs;
+      return std::clamp(pairs, 0.0, cross) + null_pairs;
+    }
   }
   pairs += l_mass * r_mass / std::max({1.0, l_ndv, r_ndv});
   return std::clamp(pairs, 0.0, cross) + null_pairs;
@@ -2290,16 +2339,33 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
   return std::clamp(before_upper - before_lower, 0.0, Dbl(non_null_count_));
 }
 
+namespace {
+// Yao / Cardenas expected distinct count under uniform selection with rate p.
+size_t ScaleDistinctYao(size_t distinct, size_t old_nn, size_t new_nn,
+                        double mult) {
+  if (new_nn == 0 || distinct == 0) {
+    return 0;
+  }
+  if (mult >= 1.0 || old_nn == 0) {
+    return std::min(new_nn, distinct);
+  }
+  const double p = std::clamp(mult, 0.0, 1.0);
+  const double avg_freq = std::max(1.0, Dbl(old_nn) / Dbl(distinct));
+  const double expected = Dbl(distinct) * (1.0 - std::pow(1.0 - p, avg_freq));
+  return std::clamp(ScaleCount(expected, 1.0), size_t{1}, new_nn);
+}
+}  // namespace
+
 ColumnStats& ColumnStats::operator*=(double multiplier) {
+  const size_t old_nn = non_null_count_;
   non_null_count_ = ScaleCount(non_null_count_, multiplier);
   null_count_ = ScaleCount(null_count_, multiplier);
-  const double d_mult =
-      multiplier < 1 ? std::sqrt(std::max(0.0, multiplier)) : 1;
   distinct_count_ =
-      std::min(non_null_count_, ScaleCount(distinct_count_, d_mult));
+      ScaleDistinctYao(distinct_count_, old_nn, non_null_count_, multiplier);
   for (HistogramBucket& b : histogram_) {
+    const size_t old_bc = b.count;
     b.count = ScaleCount(b.count, multiplier);
-    b.distinct = std::min(b.count, ScaleCount(b.distinct, d_mult));
+    b.distinct = ScaleDistinctYao(b.distinct, old_bc, b.count, multiplier);
   }
   for (auto* v : {&lowest_values_, &highest_values_, &most_common_values_}) {
     ScaleFrequencyList(*v, multiplier);
@@ -2330,7 +2396,7 @@ ColumnStats ColumnStats::FromRawParts(
     std::vector<ValueFrequency> highest_values,
     std::vector<ValueFrequency> most_common_values, double correlation,
     double degree_l2_norm, double degree_linf_norm, double avg_width_bytes,
-    uint8_t collation) {
+    uint8_t collation, bool norms_exact_upper) {
   ColumnStats stats(type);
   stats.non_null_count_ = non_null_count;
   stats.null_count_ = null_count;
@@ -2348,6 +2414,7 @@ ColumnStats ColumnStats::FromRawParts(
   stats.avg_width_bytes_ =
       std::isfinite(avg_width_bytes) ? std::max(0.0, avg_width_bytes) : 0.0;
   stats.collation_ = collation;
+  stats.norms_exact_upper_ = norms_exact_upper;
   for (auto* v : {&stats.lowest_values_, &stats.highest_values_,
                   &stats.most_common_values_}) {
     CompactFrequencies(v);
@@ -2593,7 +2660,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
         schema.GetColumn(i).Type(), c.non_null_count, c.null_count,
         c.distinct_count, std::move(c.histogram), std::move(c.lowest),
         std::move(c.highest), std::move(c.most_common), c.correlation,
-        c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation);
+        c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation,
+        c.norms_exact_upper);
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -2941,20 +3009,27 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows) const {
   TableStatistics result(Schema("", {}));
   result.row_count_ = rows;
   const double mult = row_count_ == 0 ? 0 : Dbl(rows) / Dbl(row_count_);
-  const double d_mult = mult < 1 ? std::sqrt(std::max(0.0, mult)) : 1;
   result.stats_->reserve(stats_->size());
   for (const ColumnStats& s : *stats_) {
     ColumnStats scaled(s.type_);
     scaled.non_null_count_ = ScaleCount(s.non_null_count_, mult);
     scaled.null_count_ = ScaleCount(s.null_count_, mult);
-    scaled.distinct_count_ =
-        std::min(scaled.non_null_count_, ScaleCount(s.distinct_count_, d_mult));
+    scaled.distinct_count_ = ScaleDistinctYao(
+        s.distinct_count_, s.non_null_count_, scaled.non_null_count_, mult);
     scaled.correlation_ = s.correlation_;
+    scaled.avg_width_bytes_ = s.avg_width_bytes_;
+    scaled.collation_ = s.collation_;
+    scaled.norms_exact_upper_ = s.norms_exact_upper_;
     ApplyScaledNorms(s.DegreeL2Norm(), s.DegreeLinfNorm(),
                      scaled.non_null_count_, mult, &scaled.degree_l2_norm_,
                      &scaled.degree_linf_norm_);
     if (mult < 1.0) {
-      scaled.degree_l2_norm_ = 0.0;
+      if (s.norms_exact_upper_ && s.DegreeL2Norm() > 0.0) {
+        scaled.degree_l2_norm_ =
+            std::min(s.DegreeL2Norm(), Dbl(scaled.non_null_count_));
+      } else {
+        scaled.degree_l2_norm_ = 0.0;
+      }
     }
     result.stats_->push_back(std::move(scaled));
   }
@@ -3021,7 +3096,8 @@ Encoder& operator<<(Encoder& encoder, const ColumnStats& stats) {
   std::string blob;
   EncodeVectorStatsBlob(stats.vector_stats_, &blob);
   return encoder << blob << stats.degree_l2_norm_ << stats.degree_linf_norm_
-                 << stats.avg_width_bytes_ << stats.collation_;
+                 << stats.avg_width_bytes_ << stats.collation_
+                 << stats.norms_exact_upper_;
 }
 
 void ColumnStats::DecodeFixedFields(Decoder& decoder) {
@@ -3090,11 +3166,19 @@ void ColumnStats::DecodeTail(Decoder& decoder, bool has_correlation,
     uint8_t coll = 0;
     decoder >> w >> coll;
     if (!decoder.Failed()) {
-      if (!std::isfinite(w) || w < 0.0) {
+      if (!std::isfinite(w) || w < 0.0 ||
+          coll > static_cast<uint8_t>(Collation::kCaseInsensitive)) {
         decoder.Fail();
       } else {
         avg_width_bytes_ = w;
         collation_ = coll;
+      }
+    }
+    if (!decoder.Failed() && !decoder.AtEnd()) {
+      bool exact_upper = false;
+      decoder >> exact_upper;
+      if (!decoder.Failed()) {
+        norms_exact_upper_ = exact_upper;
       }
     }
   }
@@ -3120,7 +3204,7 @@ Encoder& operator<<(Encoder& encoder, const TableStatistics& stats) {
       encoder << blob;
     }
     encoder << c.degree_l2_norm_ << c.degree_linf_norm_ << c.avg_width_bytes_
-            << c.collation_;
+            << c.collation_ << c.norms_exact_upper_;
   }
   return encoder << stats.layout_generation_ << stats.analyzed_at_ms_
                  << stats.modification_count_;

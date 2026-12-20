@@ -376,7 +376,7 @@ TEST_F(TableStatisticsTest, Correlation_RoundTrip_PreservesValue) {
   // bin_size_t length prefix for the empty vector_stats blob.
   constexpr size_t kPreCorrelationTrailerBytes =
       sizeof(double) + sizeof(bin_size_t) + (2 * sizeof(double)) +
-      sizeof(double) + sizeof(uint8_t);
+      sizeof(double) + sizeof(uint8_t) + sizeof(bool);
   ASSERT_FALSE(column.VectorStats().has_value());
   ASSERT_GT(payload.size(), kPreCorrelationTrailerBytes);
   ASSIGN_OR_ASSERT_FAIL(ColumnStats, legacy,
