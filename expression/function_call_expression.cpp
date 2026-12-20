@@ -1942,7 +1942,8 @@ ValOr EvalUnaryDouble(std::span<const Value> av, SV label, Fn&& compute) {
   LET(double, v, ToDblChk(av[0], label));
   return compute(v);
 }
-ValOr ApplyRoundOrTrunc(const Vals& av, const string& label, bool truncate) {
+ValOr ApplyRoundOrTrunc(std::span<const Value> av, const string& label,
+                        bool truncate) {
   FAIL_IF(av.empty() || av.size() > 2, label + " requires 1 or 2 arguments");
   NULL_IF(av[0].IsNull() || (av.size() == 2 && av[1].IsNull()));
   int64_t digits = 0;
@@ -2158,7 +2159,8 @@ ValOr EvalCastVector(const string& name, const Vals& av, bool safe) {
   }
   return fail(ErrArg("cannot cast value to VECTOR"));
 }
-ValOr EvalGreatestOrLeast(const string& name, const Vals& av, bool find_max) {
+ValOr EvalGreatestOrLeast(const string& name, std::span<const Value> av,
+                          bool find_max) {
   FAIL_IF(av.empty(), name + " requires at least 1 argument");
   NULL_IF(HasNull(av));
   bool has_dbl = false, has_num = false;
@@ -5062,6 +5064,12 @@ ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
     if (arg.IsUnsigned() || !(arg.IsNull() || IsInt(arg) || IsDbl(arg)))
       return Status::kInvalidArgument;
   }
+  if (id == SF::kGreatest || id == SF::kLeast)
+    return EvalGreatestOrLeast({}, args, id == SF::kGreatest);
+  if (id == SF::kRound) return ApplyRoundOrTrunc(args, "ROUND", false);
+  if (id == SF::kTrunc || id == SF::kTruncate)
+    return ApplyRoundOrTrunc(args, id == SF::kTrunc ? "trunc" : "truncate",
+                             true);
   // Supported domain errors use fixed diagnostic labels. A valid typed
   // binding needs neither a registry name lookup nor an argument vector.
   bool found = false;

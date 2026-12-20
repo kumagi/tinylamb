@@ -2148,17 +2148,36 @@ extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
   }
 }
 
-extern "C" uint64_t TinylambMath(uint32_t id, uint32_t arity, double lhs,
-                                 double rhs, uint64_t* bits) noexcept {
+// Fixed-width math ABI. Keep signed inputs and precision arguments in their
+// original representation, including values outside binary64's exact range.
+enum MathLaneFlags : uint32_t {
+  kMathLeftDouble = 1,
+  kMathRightDouble = 2,
+  kMathBinary = 4,
+  kMathResultDouble = 8
+};
+
+extern "C" uint64_t TinylambMath(uint32_t id, uint32_t flags, uint64_t lhs,
+                                 uint64_t rhs, uint64_t* bits) noexcept {
   try {
-    const Value args[] = {Value(lhs), Value(rhs)};
-    if (arity != 1 && arity != 2) return 2;
-    auto result =
-        ExecuteMathBuiltin(static_cast<ScalarFunctionId>(id), {args, arity});
+    auto decode = [](uint64_t word, bool floating) {
+      return floating ? Value(std::bit_cast<double>(word))
+                      : Value(std::bit_cast<int64_t>(word));
+    };
+    const Value args[] = {decode(lhs, flags & kMathLeftDouble),
+                          decode(rhs, flags & kMathRightDouble)};
+    auto result = ExecuteMathBuiltin(static_cast<ScalarFunctionId>(id),
+                                     {args, (flags & kMathBinary) ? 2U : 1U});
     if (!result.HasValue()) return 1;
-    if (result.Value().IsNull()) return 3;
-    if (result.Value().type != ValueType::kDouble) return 2;
-    *bits = std::bit_cast<uint64_t>(result.Value().value.double_value);
+    const auto& value = result.Value();
+    if (value.IsNull()) return 3;
+    if (flags & kMathResultDouble) {
+      if (value.type != ValueType::kDouble) return 2;
+      *bits = std::bit_cast<uint64_t>(value.value.double_value);
+    } else {
+      if (value.type != ValueType::kInt64) return 2;
+      *bits = std::bit_cast<uint64_t>(value.value.int_value);
+    }
     return 0;
   } catch (...) {
     return 2;
@@ -2181,6 +2200,25 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
     return result;
   };
   switch (id) {
+    case kGreatest:
+    case kLeast: {
+      const auto& other = right ? *right : arg;
+      auto* missing = u.Or(arg.is_null, other.is_null);
+      if (!floating) {
+        auto* take = id == kGreatest ? u.Sgt(other.bits, arg.bits)
+                                     : u.Slt(other.bits, arg.bits);
+        return SsaLane{u.Sel(take, other.bits, arg.bits), missing};
+      }
+      auto* lhs = EmitLaneToF64(u, arg);
+      auto* rhs = EmitLaneToF64(u, other);
+      auto* take = id == kGreatest ? u.b.CreateFCmpOGT(rhs, lhs)
+                                   : u.b.CreateFCmpOLT(rhs, lhs);
+      auto* chosen = u.b.CreateBitCast(u.Sel(take, rhs, lhs), u.i64);
+      auto* nan = u.I64(
+          std::bit_cast<uint64_t>(std::numeric_limits<double>::quiet_NaN()));
+      return SsaLane{u.Sel(u.b.CreateFCmpUNO(lhs, rhs), nan, chosen), missing,
+                     true};
+    }
     case kSafeAdd:
     case kSafeSubtract:
     case kSafeMultiply:
@@ -2231,15 +2269,25 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
       return SsaLane{u.Z64(id == kIsInf ? u.Eq(mag, inf) : u.Ult(inf, mag)),
                      arg.is_null};
     }
+    case kRound:
+    case kTrunc:
+    case kTruncate:
     case kCeil:
     case kCeiling:
     case kFloor: {
+      // A supplied precision requires the checked decimal scaling routine.
+      if (right) return {};
       if (!arg.is_double) return arg;
       auto* x = EmitLaneToF64(u, arg);
-      auto* fn =
-          u.Intrinsic(id == kFloor ? Intr::floor : Intr::ceil, {x->getType()});
-      return SsaLane{u.b.CreateBitCast(u.b.CreateCall(fn, {x}), u.i64),
-                     arg.is_null, true};
+      const auto op = id == kFloor                      ? Intr::floor
+                      : id == kRound                    ? Intr::round
+                      : id == kTrunc || id == kTruncate ? Intr::trunc
+                                                        : Intr::ceil;
+      auto* fn = u.Intrinsic(op, {x->getType()});
+      auto* bits = u.b.CreateBitCast(u.b.CreateCall(fn, {x}), u.i64);
+      if (op == Intr::round || op == Intr::trunc)
+        bits = u.Sel(u.b.CreateFCmpUNO(x, x), arg.bits, bits);
+      return SsaLane{bits, arg.is_null, true};
     }
     case kBitCount:
       return SsaLane{
@@ -2652,22 +2700,28 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               active, "call_builtin",
               [&]() -> Val* {
                 auto* sig = llvm::FunctionType::get(
-                    u.i64,
-                    {u.i32, u.i32, u.b.getDoubleTy(), u.b.getDoubleTy(), u.ptr},
-                    false);
+                    u.i64, {u.i32, u.i32, u.i64, u.i64, u.ptr}, false);
                 auto* callee = u.b.CreateIntToPtr(
                     u.I64(reinterpret_cast<uintptr_t>(&TinylambMath)), u.ptr);
+                uint32_t flags = 0;
+                if (arg.value.is_double) flags |= kMathLeftDouble;
+                if (inst.type == ValueType::kDouble) flags |= kMathResultDouble;
+                Val* rhs = u.I64(0);
+                if (inst.rhs) {
+                  flags |= kMathBinary;
+                  const auto& right = values[inst.rhs].value;
+                  if (right.is_double) flags |= kMathRightDouble;
+                  rhs = right.bits;
+                }
                 return u.b.CreateCall(
                     sig, callee,
-                    {u.I32(static_cast<uint32_t>(inst.builtin)),
-                     u.I32(inst.rhs ? 2 : 1), EmitLaneToF64(u, arg.value),
-                     inst.rhs ? EmitLaneToF64(u, values[inst.rhs].value)
-                              : llvm::ConstantFP::get(u.b.getDoubleTy(), 0.0),
-                     call_result});
+                    {u.I32(static_cast<uint32_t>(inst.builtin)), u.I32(flags),
+                     arg.value.bits, rhs, call_result});
               },
               [&] { return u.I64(0); });
           value = {u.Load(u.i64, call_result),
-                   u.Or(missing_arg, u.Eq(code, u.I64(3))), true};
+                   u.Or(missing_arg, u.Eq(code, u.I64(3))),
+                   inst.type == ValueType::kDouble};
           // An ABI failure is not a SQL error and cannot be caught.
           runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
           failed = u.Or(child_failed, u.Eq(code, u.I64(1)));

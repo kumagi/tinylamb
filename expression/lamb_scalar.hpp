@@ -247,6 +247,10 @@ struct LambScalar {
     }
     if (input != ValueType::kInt64 && input != ValueType::kDouble) return {};
     using enum ScalarFunctionId;
+    if (builtin == kRound || builtin == kTrunc || builtin == kTruncate) {
+      if (second && *second != ValueType::kInt64) return {};
+      return input;
+    }
     if (second) {
       if (*second != ValueType::kInt64 && *second != ValueType::kDouble)
         return {};
@@ -254,6 +258,8 @@ struct LambScalar {
           *second == ValueType::kInt64)
         return ValueType::kInt64;
       switch (builtin) {
+        case kGreatest:
+        case kLeast:
         case kSafeAdd:
         case kSafeSubtract:
         case kSafeMultiply:
@@ -273,6 +279,8 @@ struct LambScalar {
     }
     if (builtin == kBitCount && input == ValueType::kInt64) return input;
     switch (builtin) {
+      case kGreatest:
+      case kLeast:
       case kAbs:
       case kSign:
       case kSafeNegate:

@@ -890,7 +890,15 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
   ASSERT_TRUE(item);
   ASSERT_TRUE(item->program.Valid());
-  if (direct != ScalarFunctionId::kUnknown) {
+  if ((direct == ScalarFunctionId::kGreatest ||
+       direct == ScalarFunctionId::kLeast) &&
+      expr->AsFunctionCallExpression().Args().size() > 2) {
+    const auto& root = item->program.code.back();
+    ASSERT_EQ(root.kind, LambScalar::Kind::kCallBuiltin);
+    EXPECT_EQ(root.builtin, direct);
+    EXPECT_EQ(root.type, result_type);
+    EXPECT_EQ(item->program.code[root.lhs].builtin, direct);
+  } else if (direct != ScalarFunctionId::kUnknown) {
     const auto arity = expr->AsFunctionCallExpression().Args().size();
     const bool nested =
         arity == 2 && expr->AsFunctionCallExpression().Args()[1]->Type() ==
@@ -2144,6 +2152,85 @@ TEST(HighProgramTest, DatePartStageMatchesAstAcrossEpochLeapDaysAndNulls) {
       0, FunctionCallExp("extract_hour", {date}), schema));
   EXPECT_FALSE(LambProjectionStage::Match(
       0, FunctionCallExp("extract_year", {date, date}), schema));
+}
+
+TEST(HighProgramTest, MathLanesKeepIntegerPrecisionAndVariableDigits) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("x", ValueType::kDouble),
+            Column("n", ValueType::kInt64)});
+  const auto i = ColumnValueExp("t.i"), x = ColumnValueExp("t.x"),
+             n = ColumnValueExp("t.n");
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value(2.25), Value(1)}));
+  input.Append(Row({Value(int64_t{9007199254740993}), Value(-0.0), Value(0)}));
+  input.Append(Row({Value(-155), Value(-155.5), Value(-1)}));
+  input.Append(Row({Value(INT64_MAX), Value(), Value(-1)}));
+  input.Append(Row({Value(INT64_MIN), Value(1.25), Value(-19)}));
+  input.Append(Row({Value(1), Value(std::numeric_limits<double>::quiet_NaN()),
+                    Value(INT64_MIN)}));
+  input.Append(Row(
+      {Value(2), Value(std::numeric_limits<double>::infinity()), Value(2)}));
+  input.Append(Row({Value(3), Value(-2.5), Value()}));
+  input.Append(Row({Value(4), Value(-1.25), Value(INT64_MAX)}));
+
+  for (auto id : {kRound, kTrunc, kTruncate}) {
+    const std::string name(ScalarFunctionName(id));
+    for (bool floating : {false, true}) {
+      for (bool binary : {false, true}) {
+        SCOPED_TRACE(name);
+        std::vector<Expression> args{floating ? x : i};
+        if (binary) args.push_back(n);
+        const auto expr = FunctionCallExp(name, args);
+        std::vector<uint32_t> safe{1}, bad;
+        for (uint32_t r = 0; r < input.Size(); ++r)
+          (expr->TryEvaluate(input.RowAt(r), schema).HasValue() ? safe : bad)
+              .push_back(r);
+
+        CheckBuiltinStage(schema, input, expr, safe, bad, id,
+                          floating ? ValueType::kDouble : ValueType::kInt64);
+      }
+    }
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, FunctionCallExp(name, {i, x}), schema));
+  }
+  auto rounded = FunctionCallExp("round", {i, n});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {rounded, n}),
+                    {3, 4, 1, 0, 7, 6, 8, 5}, {});
+}
+
+TEST(HighProgramTest, ExtremaPreserveFirstTieNanAndStrictArgumentOrder) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("x", ValueType::kDouble),
+            Column("y", ValueType::kDouble)});
+  const auto i = ColumnValueExp("t.i"), x = ColumnValueExp("t.x"),
+             y = ColumnValueExp("t.y");
+  DataChunk input(schema);
+  input.Append(Row({Value(0), Value(-0.0), Value(0.0)}));
+  input.Append(Row({Value(0), Value(0.0), Value(-0.0)}));
+  input.Append(Row(
+      {Value(3), Value(5.0), Value(std::numeric_limits<double>::quiet_NaN())}));
+  input.Append(Row({Value(1), Value(), Value(-1.0)}));
+  input.Append(Row({Value(INT64_MAX), Value(-4.5), Value(42.0)}));
+  input.Append(Row({Value(), Value(2.0), Value(1.0)}));
+  const std::vector<uint32_t> all{4, 1, 0, 3, 2, 5, 0};
+
+  for (auto id : {kGreatest, kLeast}) {
+    const std::string name(ScalarFunctionName(id));
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {x}), all, {}, id);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {x, y}), all, {},
+                      id);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {x, y, i, x}), all,
+                      {}, id);
+    CheckBuiltinStage(
+        schema, input,
+        FunctionCallExp(name, {i, ConstantValueExp(Value(INT64_MAX - 1)), i}),
+        all, {}, id, ValueType::kInt64);
+    const auto root = FunctionCallExp("sqrt", {y});
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {x, i, root}),
+                      {5, 0, 1, 4}, {3}, id);
+  }
 }
 
 TEST(HighProgramTest, BuiltinStageSeparatesSameShapeNumericCalls) {

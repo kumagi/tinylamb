@@ -186,8 +186,10 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const bool if_error = call && call->FuncId() == F::kIferror;
       if (call && !coalesce && !if_error && call->FuncId() != F::kIf) {
         const auto& args = call->Args();
-        if (args.empty() || args.size() > 3 || !self(self, args.front()) ||
-            code.size() >= UINT32_MAX)
+        const bool extrema =
+            call->FuncId() == F::kGreatest || call->FuncId() == F::kLeast;
+        if (args.empty() || (!extrema && args.size() > 3) ||
+            !self(self, args.front()) || code.size() >= UINT32_MAX)
           return false;
         const auto child = static_cast<uint32_t>(code.size() - 1);
         if (call->FuncId() == F::kIserror ||
@@ -206,6 +208,27 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           return true;
         }
         if (boolean(code[child])) return false;
+        if (extrema && args.size() > 2) {
+          // Left fold in argument order. Strict comparison keeps the first
+          // equal value. NULL results never skip a later argument.
+          for (size_t i = 1; i < args.size(); ++i) {
+            const auto left = static_cast<uint32_t>(code.size() - 1);
+            if (!self(self, args[i]) || code.size() >= UINT32_MAX ||
+                boolean(code.back()))
+              return false;
+            const auto type = LambScalar::BuiltinResult(
+                call->FuncId(), code[left].type, code.back().type);
+            if (!type) return false;
+            code.push_back({kCallBuiltin,
+                            left,
+                            static_cast<uint32_t>(code.size() - 1),
+                            {},
+                            *type,
+                            {},
+                            call->FuncId()});
+          }
+          return true;
+        }
         uint32_t rhs = 0;
         std::optional<ValueType> second, third;
         if (args.size() >= 2) {
