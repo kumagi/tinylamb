@@ -322,6 +322,60 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
   }
 }
 
+TEST(PipelineP3aTest, ReclaimReturnsSlackBeforeEvictingWorkerState) {
+  struct Sink final : PipelineSink {
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status Consume(PipelineContext*, size_t, const DataChunk&) override {
+      return Status::kSuccess;
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      return Status::kInvalidArgument;
+    }
+    Status OnSpillRequested(PipelineContext*, size_t id) override {
+      spills.push_back(id);
+      return Status::kNoSpace;
+    }
+    std::string Describe() const override { return "PressureSink"; }
+    std::vector<size_t> spills;
+  } sink;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(4U << 20, 0, 0, false);
+  const ScopeExit reset([&]() noexcept { budget.ResetForTest(0); });
+  QueryMemoryCoordinator coordinator(&budget);
+  constexpr size_t amount = 2U << 20;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(amount, amount, 50));
+  const size_t rest = budget.SoftLimit() - amount;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, peer,
+                        coordinator.AcquireGrant(rest, rest, 50));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+  Status failure;
+  ASSERT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
+                                            &failure));
+  ASSERT_TRUE(ctx.grant.SpillRequested());
+
+  ASSERT_SUCCESS(ctx.Reclaim(sink, 1));
+  ASSERT_SUCCESS(ctx.Reclaim(sink, 0));
+
+  EXPECT_TRUE(sink.spills.empty());
+  EXPECT_LT(ctx.grant.GrantedBytes(), amount);
+  EXPECT_FALSE(ctx.grant.SpillRequested());
+  EXPECT_EQ(ctx.Reclaim(sink, 1, PipelineContext::ReclaimCause::kFailedPull),
+            Status::kNoSpace);
+
+  const size_t held = ctx.grant.GrantedBytes();
+  ASSERT_TRUE(ctx.grant.TryConsume(held));
+  ASSERT_FALSE(budget.TryReserveWithReclaim(
+      MemoryPoolKind::kQuery,
+      budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), &failure));
+  ASSERT_TRUE(ctx.grant.SpillRequested());
+
+  EXPECT_EQ(ctx.Reclaim(sink, 0), Status::kNoSpace);
+  ctx.grant.ReleaseConsumed(held);
+  EXPECT_EQ(sink.spills, (std::vector<size_t>{1, 0}));
+}
+
 TEST(PipelineP3aTest, ResumePreservesPendingInputAndCommittedPrefix) {
   class PressureSource final : public PipelineSource {
    public:

@@ -809,15 +809,27 @@ void PipelineContext::BeginWave(
   }
 }
 
-Status PipelineContext::Reclaim(PipelineSink& sink,
-                                std::optional<size_t> worker) {
-  RETURN_IF_FAIL(worker ? sink.OnSpillRequested(this, *worker)
-                        : sink.OnSpillRequested(this));
+void PipelineContext::ReturnUnusedGrant(size_t minimum) noexcept {
   const size_t floor = grant.GrantedBytes() >= (size_t{8} << 20)
                            ? size_t{2} << 20
                            : size_t{64} << 10;
   (void)grant.ReleaseUnusedGrantForReclaim(
-      std::max({floor, wave_floor_, sink.MinWorkerBudgetBytes()}));
+      std::max({floor, wave_floor_, minimum}));
+}
+
+Status PipelineContext::Reclaim(PipelineSink& sink,
+                                std::optional<size_t> worker,
+                                ReclaimCause cause) {
+  const size_t minimum = sink.MinWorkerBudgetBytes();
+  if (cause == ReclaimCause::kPressure) {
+    // Releasing unused credit need not invalidate any resident state.
+    // Always recheck after the release, even if a peer claimed all bytes.
+    ReturnUnusedGrant(minimum);
+    if (!grant.SpillRequested()) return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(worker ? sink.OnSpillRequested(this, *worker)
+                        : sink.OnSpillRequested(this));
+  ReturnUnusedGrant(minimum);
   return Status::kSuccess;
 }
 
@@ -1474,7 +1486,8 @@ struct StageFrame {
           frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
         return frame.status;
       task.retry_pull = true;
-      RETURN_IF_FAIL(ctx->Reclaim(*stage->sink));
+      RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, std::nullopt,
+                                  PipelineContext::ReclaimCause::kFailedPull));
       return true;
     }
     task.early_stop = exhausted;
@@ -2200,8 +2213,13 @@ size_t PipelineExecutor::PullBatch(DataChunk* destination, size_t max_rows,
                 root_worker_ops_[id].clear();
               auto& store = root_outputs_[id];
               if (!store) continue;
-              if (ctx_->grant.SpillRequested())
-                RETURN_IF_FAIL(store->ForceSpill());
+              if (ctx_->grant.SpillRequested()) {
+                ctx_->ReturnUnusedGrant(0);
+                if (ctx_->grant.SpillRequested()) {
+                  RETURN_IF_FAIL(store->ForceSpill());
+                  ctx_->ReturnUnusedGrant(0);
+                }
+              }
               RETURN_IF_FAIL(store->Seal());
             }
             if (std::ranges::find(root_workers_, PullState::kReading) ==

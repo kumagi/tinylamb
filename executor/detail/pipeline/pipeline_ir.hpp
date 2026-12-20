@@ -154,8 +154,13 @@ class PipelineContext {
   }
   // Published before dispatch. No stage mutates the wave while workers run.
   void BeginWave(std::span<const PipelineStageState> stages) noexcept;
+  // At a pressure boundary a peer may have satisfied the request already.
+  // A failed pull instead requires freeing resident state before retrying.
+  enum class ReclaimCause { kPressure, kFailedPull };
+  void ReturnUnusedGrant(size_t minimum) noexcept;
   [[nodiscard]] Status Reclaim(PipelineSink& sink,
-                               std::optional<size_t> worker = {});
+                               std::optional<size_t> worker = {},
+                               ReclaimCause cause = ReclaimCause::kPressure);
   [[nodiscard]] Status CheckCancelled() const noexcept;
   [[nodiscard]] PipelineExecutionMetrics Snapshot() const noexcept;
 
