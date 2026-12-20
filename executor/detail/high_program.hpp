@@ -133,6 +133,17 @@ struct LambOrigin {
   auto operator<=>(const LambOrigin&) const = default;
 };
 
+// Runtime slots are not part of the retained program or compiled code key.
+// A copy keeps the IN indexes alive even after the source expression and
+// original frame disappear. Text offsets remain relative to words.data().
+struct LambLiteralFrame {
+  std::vector<int64_t> words;
+  std::vector<std::shared_ptr<const InExpression>> sets;
+  const int64_t* data() const noexcept { return words.data(); }
+  int64_t operator[](size_t i) const noexcept { return words[i]; }
+  bool operator==(const LambLiteralFrame&) const = default;
+};
+
 struct LambProjectionStage {
   // Parameter values belong to the execution frame, never the shared stage.
   struct Item {
@@ -145,7 +156,7 @@ struct LambProjectionStage {
   // Execution-local bindings. Only Item belongs to the retained program.
   struct Bound {
     Item stage;
-    std::vector<int64_t> literals;
+    LambLiteralFrame literals;
     std::optional<JitInt64Kernels> kernel;
     [[nodiscard]] StatusOr<ColumnVector> Evaluate(
         const DataChunk& input, const Schema& schema, bool* attempted,
@@ -161,7 +172,7 @@ struct LambProjectionStage {
                                                   const Schema& schema);
   static std::optional<Item> Match(size_t output, const Expression& expression,
                                    const Schema& schema,
-                                   std::vector<int64_t>* bound = nullptr);
+                                   LambLiteralFrame* bound = nullptr);
 };
 
 // A comparison defines an ordered selection in the input's row domain.
@@ -170,7 +181,7 @@ struct LambFilterStage {
   std::shared_ptr<const LambProjectionStage::Item> predicate;
   [[nodiscard]] static std::optional<LambFilterStage> Match(
       const Expression& predicate, const Schema& input,
-      std::vector<int64_t>* literals = nullptr);
+      LambLiteralFrame* literals = nullptr);
   bool operator==(const LambFilterStage& other) const {
     return predicate == other.predicate ||
            (predicate && other.predicate && *predicate == *other.predicate);

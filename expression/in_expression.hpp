@@ -72,6 +72,7 @@ struct CompiledInConstantSet {
     return kind != Kind::kNone && compiled_list_size == list_size;
   }
   [[nodiscard]] int8_t ProbeInt64(int64_t v) const noexcept;
+  [[nodiscard]] int8_t ProbeString(std::string_view v) const noexcept;
   [[nodiscard]] StatusOr<Value> LinearFallbackForIntSet(
       const Value& test) const;
   [[nodiscard]] size_t EstimatedBytes() const noexcept;
@@ -116,6 +117,9 @@ class InExpression : public ExpressionBase {
   // type requires mixed-domain coercion/collation checks.
   [[nodiscard]] std::optional<Value> TryFastProbe(
       const Value& test) const noexcept;
+  // Stage operands have already run. A compiled list contains only constants,
+  // so even a mixed-domain comparison never needs to re-evaluate the child.
+  [[nodiscard]] StatusOr<Value> ProbeConstantList(const Value& test) const;
 
   [[nodiscard]] const std::vector<Expression>& List() const noexcept {
     return list_;

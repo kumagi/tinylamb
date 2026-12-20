@@ -29,6 +29,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -43,8 +44,8 @@ static bool StageInputType(ValueType type) {
 
 std::optional<LambFilterStage> LambFilterStage::Match(
     const Expression& predicate, const Schema& input,
-    std::vector<int64_t>* literals) {
-  std::vector<int64_t> bound;
+    LambLiteralFrame* literals) {
+  LambLiteralFrame bound;
   auto item = LambProjectionStage::Match(0, predicate, input, &bound);
   if (!item || !item->program.IsPredicate()) return {};
   if (literals) *literals = std::move(bound);
@@ -54,16 +55,18 @@ std::optional<LambFilterStage> LambFilterStage::Match(
 
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     size_t output, const Expression& expression, const Schema& schema,
-    std::vector<int64_t>* bound) {
+    LambLiteralFrame* bound) {
   if (!expression || (expression->Type() != TypeTag::kUnaryExp &&
                       expression->Type() != TypeTag::kBinaryExp &&
                       expression->Type() != TypeTag::kCastExp &&
+                      expression->Type() != TypeTag::kInExp &&
                       expression->Type() != TypeTag::kCaseExp &&
                       expression->Type() != TypeTag::kFunctionCallExp))
     return {};
   Item item{output};
   auto& code = item.program.code;
-  std::vector<int64_t> literals;
+  LambLiteralFrame frame;
+  auto& literals = frame.words;
   std::vector<std::pair<size_t, std::string_view>> text;
   auto boolean = [&](const LambScalar::Inst& value) {
     return LambScalar::Predicate(value) ||
@@ -120,6 +123,20 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
+    } else if (expr->Type() == TypeTag::kInExp) {
+      const auto& in = expr->AsInExpression();
+      const auto& set = in.CompiledSetPtr();
+      if (InExpression::FastInDisabled() || !set ||
+          !set->ValidForSize(in.List().size()) || !self(self, in.child_) ||
+          code.size() >= UINT32_MAX || boolean(code.back()) ||
+          code.back().type != set->domain_type ||
+          code.back().kind == LambScalar::Kind::kLiteral)
+        return false;
+      code.push_back({LambScalar::Kind::kInSet,
+                      static_cast<uint32_t>(code.size() - 1),
+                      static_cast<uint32_t>(literals.size())});
+      if (bound) frame.sets.emplace_back(expr, &in);
+      literals.push_back(std::bit_cast<int64_t>(&in));
     } else if (expr->Type() == TypeTag::kCastExp) {
       using enum LambScalar::Kind;
       const auto& cast = expr->AsCastExpression();
@@ -325,7 +342,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     if (!bytes.empty())
       std::memcpy(literals.data() + start, bytes.data(), bytes.size());
   }
-  if (bound) *bound = std::move(literals);
+  if (bound) *bound = std::move(frame);
   return item;
 }
 

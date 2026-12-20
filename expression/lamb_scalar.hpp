@@ -39,6 +39,7 @@ struct LambScalar {
     kCoalesce,
     kUnary,
     kCallBuiltin,
+    kInSet,
     kIfError,
     kIsError,
     kNullIfError,
@@ -91,7 +92,7 @@ struct LambScalar {
     return IsComparison(op) || IsDistinct(op);
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
-    if (inst.kind == Kind::kIsError) return true;
+    if (inst.kind == Kind::kIsError || inst.kind == Kind::kInSet) return true;
     if (inst.kind == Kind::kCallBuiltin) {
       using enum ScalarFunctionId;
       return inst.builtin == kStartsWith || inst.builtin == kEndsWith ||
@@ -375,6 +376,7 @@ struct LambScalar {
       while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
              code[node].kind == Kind::kUnary ||
              code[node].kind == Kind::kCallBuiltin ||
+             code[node].kind == Kind::kInSet ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
              code[node].kind == Kind::kCoalesce)
@@ -409,6 +411,19 @@ struct LambScalar {
               !CanCast(code[inst.lhs].type, inst.type))
             return false;
           break;
+        case Kind::kInSet: {
+          // rhs indexes the execution frame rather than another definition.
+          if (inst.lhs >= id || (tree && inst.lhs != id - 1) ||
+              inst.type != ValueType::kInt64 || inst.op != BinaryOperation{} ||
+              inst.rhs != literals++ || Predicate(code[inst.lhs]) ||
+              code[inst.lhs].kind == Kind::kLiteral)
+            return false;
+          const auto domain = code[inst.lhs].type;
+          if (domain != ValueType::kInt64 && domain != ValueType::kDate &&
+              domain != ValueType::kVarChar)
+            return false;
+          break;
+        }
         case Kind::kCallBuiltin: {
           // The right argument follows the left subtree, so ordinal zero
           // unambiguously denotes a single-argument call.
@@ -494,6 +509,7 @@ struct LambScalar {
            (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
+            code.back().kind == Kind::kInSet ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||
             code.back().kind == Kind::kCoalesce) &&

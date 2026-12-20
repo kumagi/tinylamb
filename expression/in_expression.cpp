@@ -207,16 +207,8 @@ void ResolveInComparisonOperands(const ExpressionBase& child,
 }
 
 template <typename... Args>
-StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
-  if (!self.child_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "IN expression has null child");
-  }
-  ASSIGN_OR_RETURN(Value, child_value, self.child_->TryEvaluate(args...));
-  if (std::optional<Value> fast = self.TryFastProbe(child_value);
-      fast.has_value()) {
-    return std::move(*fast);
-  }
+StatusOr<Value> LinearMembership(const InExpression& self,
+                                 const Value& child_value, Args&&... args) {
   // Empty IN is FALSE even for NULL; otherwise evaluate left-to-right and stop
   // on the first TRUE match so later errors/conflicts remain suppressed.
   bool saw_null = !self.list_.empty() && child_value.IsNull();
@@ -256,6 +248,17 @@ StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
   }
   return saw_null ? Value() : Value(false);
 }
+
+template <typename... Args>
+StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
+  if (!self.child_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "IN expression has null child");
+  }
+  ASSIGN_OR_RETURN(Value, child_value, self.child_->TryEvaluate(args...));
+  if (auto fast = self.TryFastProbe(child_value)) return std::move(*fast);
+  return LinearMembership(self, child_value, args...);
+}
 }  // namespace
 
 std::shared_ptr<const CompiledInConstantSet>
@@ -292,6 +295,10 @@ int8_t CompiledInConstantSet::ProbeInt64(int64_t v) const noexcept {
     idx = (idx + 1U) & hash_mask;
   }
   return has_null ? -1 : 0;
+}
+
+int8_t CompiledInConstantSet::ProbeString(std::string_view v) const noexcept {
+  return string_set.contains(v) ? 1 : (has_null ? -1 : 0);
 }
 
 StatusOr<Value> CompiledInConstantSet::LinearFallbackForIntSet(
@@ -368,10 +375,8 @@ std::optional<Value> CompiledInConstantSet::Probe(
     return hit < 0 ? Value() : Value(hit != 0);
   }
   if (kind == Kind::kStringHash) {
-    if (string_set.contains(std::string_view(test.value.varchar_value))) {
-      return Value(true);
-    }
-    return has_null ? Value() : Value(false);
+    const int8_t hit = ProbeString(test.value.varchar_value);
+    return hit < 0 ? Value() : Value(hit != 0);
   }
   return std::nullopt;
 }
@@ -399,6 +404,13 @@ std::optional<Value> InExpression::TryFastProbe(
     return std::nullopt;
   }
   return compiled_->Probe(test);
+}
+
+StatusOr<Value> InExpression::ProbeConstantList(const Value& test) const {
+  if (!child_ || !compiled_ || !compiled_->ValidForSize(list_.size()))
+    return Status::kInvalidArgument;
+  if (auto fast = TryFastProbe(test)) return std::move(*fast);
+  return LinearMembership(*this, test, Row{}, Schema{});
 }
 
 void InExpression::SetFastInDisabledForTest(bool disabled) noexcept {

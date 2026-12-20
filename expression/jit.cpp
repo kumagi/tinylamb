@@ -40,6 +40,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_stage_arena.hpp"
@@ -779,7 +780,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
           impl->column_count = layouts.size();
           std::copy(layouts.begin(), layouts.end(), impl->layouts.begin());
           for (const auto& inst : filter->code)
-            impl->needs_literals |= inst.kind == LambScalar::Kind::kLiteral;
+            impl->needs_literals |= inst.kind == LambScalar::Kind::kLiteral ||
+                                    inst.kind == LambScalar::Kind::kInSet;
         } else {
           impl->stage = jit->Lookup<StageFn>(sym);
           if (!impl->stage) return nullptr;
@@ -861,6 +863,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   if (outputs.size() != impl_->output_count || (impl_->needs_arena && !arena) ||
       (impl_->filtered && (count > UINT32_MAX || (count && !logical_rows))))
     return UINT64_MAX;
+  if (!count) return 0;
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
                       filter_literals, logical_rows, arena);
 }
@@ -1988,6 +1991,26 @@ static std::string_view StageTextView(const void* data, bool literal) noexcept {
                  : static_cast<const StringSlice*>(data)->View();
 }
 
+// Validate a borrowed execution-local index once, never caching its address.
+extern "C" const CompiledInConstantSet* TinylambBindIn(
+    const int64_t* frame, uint32_t slot, uint32_t domain) noexcept {
+  if (!frame || InExpression::FastInDisabled()) return nullptr;
+  const auto* expr = std::bit_cast<const InExpression*>(frame[slot]);
+  if (!expr) return nullptr;
+  const auto* set = expr->CompiledSetPtr().get();
+  if (!set || !set->ValidForSize(expr->List().size()) ||
+      set->domain_type != static_cast<ValueType>(domain))
+    return nullptr;
+  return set;
+}
+
+extern "C" int64_t TinylambProbeIn(const CompiledInConstantSet* set,
+                                   int64_t bits) noexcept {
+  if (set->domain_type == ValueType::kVarChar)
+    return set->ProbeString(std::bit_cast<const StringSlice*>(bits)->View());
+  return set->ProbeInt64(bits);
+}
+
 // Conditional arms must agree on the representation of the selected value.
 // A frame-relative literal cannot be exposed as a column descriptor.
 extern "C" const StringSlice* TinylambLiteralSlice(LambStageArena* arena,
@@ -2223,6 +2246,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
            std::any_of(program->code.begin(), program->code.end(),
                        [](const auto& inst) {
                          return inst.kind == LambScalar::Kind::kCallBuiltin ||
+                                inst.kind == LambScalar::Kind::kInSet ||
                                 LambScalar::SliceInput(inst.type);
                        });
   };
@@ -2233,6 +2257,28 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     call_result = u.b.CreateAlloca(u.i64);
     u.Store(u.I64(0), call_result);
   }
+  auto* overflow = u.BB(fn, "overflow");
+  auto bind_sets = [&](const LambScalar& program, Val* literals) {
+    vector<Val*> sets;
+    for (const auto& inst : program.code) {
+      if (inst.kind != LambScalar::Kind::kInSet) continue;
+      auto* sig = llvm::FunctionType::get(u.ptr, {u.ptr, u.i32, u.i32}, false);
+      auto* callee = u.b.CreateIntToPtr(
+          u.I64(reinterpret_cast<uintptr_t>(&TinylambBindIn)), u.ptr);
+      auto* set = u.b.CreateCall(
+          sig, callee,
+          {literals, u.I32(inst.rhs),
+           u.I32(static_cast<uint32_t>(program.code[inst.lhs].type))});
+      auto* valid = u.BB(fn, "bound_in");
+      CBr(u, u.b.CreateIsNull(set), overflow, valid);
+      SetIP(u, valid);
+      sets.push_back(set);
+    }
+    return sets;
+  };
+  auto* filter_literals = fn->getArg(packed ? 1 : 4);
+  const auto filter_sets =
+      filter ? bind_sets(*filter, filter_literals) : vector<Val*>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
   static_assert(sizeof(Output) == 4 * sizeof(void*) &&
@@ -2241,6 +2287,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 offsetof(Output, nulls) == 3 * sizeof(void*));
   struct Binding {
     Val *inputs, *literals, *values, *nulls;
+    vector<Val*> sets;
   };
   vector<Binding> bindings;
   bindings.reserve(programs.size());
@@ -2248,7 +2295,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     auto field = [&](size_t slot) {
       return u.LoadAt(u.ptr, fn->getArg(0), u.I64(4 * i + slot));
     };
-    bindings.push_back({field(0), field(1), field(2), field(3)});
+    auto* literals = field(1);
+    bindings.push_back({field(0), literals, field(2), field(3),
+                        bind_sets(*programs[i], literals)});
   }
   using Column = JitInt64Kernels::Impl::PackedColumn;
   static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
@@ -2266,9 +2315,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     columns[i] = {field(u.ptr, 0), field(u.ptr, 1), field(u.ptr, 2),
                   field(u.i64, 3), field(u.i64, 4), field(u.i64, 5)};
   }
-  auto* overflow = u.BB(fn, "overflow");
   auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
-                      Val* physical, const SsaLane* decoded = nullptr,
+                      span<Val* const> sets, Val* physical,
+                      const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr) {
     struct Checked {
       SsaLane value;
@@ -2613,6 +2662,28 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             eager_error = u.Or(eager_error, failed);
           break;
         }
+        case kInSet: {
+          const auto& child = values[inst.lhs];
+          auto* set = sets.front();
+          sets = sets.subspan(1);
+          auto* hit = u.IfElse(
+              call_active(child.value.is_null, child.failed), "probe_in",
+              [&]() -> Val* {
+                auto* sig =
+                    llvm::FunctionType::get(u.i64, {u.ptr, u.i64}, false);
+                auto* callee = u.b.CreateIntToPtr(
+                    u.I64(reinterpret_cast<uintptr_t>(&TinylambProbeIn)),
+                    u.ptr);
+                auto* bits = child.value.bits;
+                if (program.code[inst.lhs].type == ValueType::kVarChar)
+                  bits = u.b.CreatePtrToInt(bits, u.i64);
+                return u.b.CreateCall(sig, callee, {set, bits});
+              },
+              [&] { return u.I64(UINT64_MAX); });
+          value = {u.Z64(u.Eq(hit, u.I64(1))), u.Eq(hit, u.I64(UINT64_MAX))};
+          failed = child.failed;
+          break;
+        }
         case kIsError:
           value = {u.Z64(values[inst.lhs].failed), BFalse(u), false};
           break;
@@ -2739,8 +2810,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       auto project = [&] {
         for (size_t i = 0; i < programs.size(); ++i) {
           const auto& out = bindings[i];
-          auto result =
-              evaluate(*programs[i], out.inputs, out.literals, physical);
+          auto result = evaluate(*programs[i], out.inputs, out.literals,
+                                 out.sets, physical);
           if (LambScalar::SliceInput(programs[i]->code.back().type))
             result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
           u.StoreAt(u.i64, result.bits, out.values, cursor[0]);
@@ -2772,7 +2843,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
       }
       auto test = evaluate(*filter, packed ? nullptr : fn->getArg(3),
-                           fn->getArg(packed ? 1 : 4), physical,
+                           filter_literals, filter_sets, physical,
                            packed ? decoded.data() : nullptr, invalid_code);
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {

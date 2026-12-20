@@ -435,7 +435,7 @@ class ParallelTableScanSource final : public PipelineSource {
   std::vector<Expression> row_filter_conjuncts_;
   struct ScanPredicate {
     ScanPredicate(const LambProjectionStage::Item& item,
-                  std::vector<int64_t> literals,
+                  LambLiteralFrame literals,
                   const ParallelTableScanSource& scan);
     const LambProjectionStage::Bound& ForBatch(size_t rows) const;
     LambProjectionStage::Bound cold;

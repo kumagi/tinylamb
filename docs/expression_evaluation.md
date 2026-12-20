@@ -28,6 +28,13 @@ non-NULL lanes. Both evaluators use the AST comparison rules for ambiguous
 text such as timestamps. A mixed or collated physical column prevents
 the native call and preserves the original value metadata during replay.
 
+A LambIR `IN` predicate can reuse the AST's compiled constant set when
+the probe and set share a signed INT64, DATE or uncollated STRING domain.
+The execution frame owns the expression and its index. Generated code
+binds the index once per batch and probes only active, non-NULL values.
+A miss returns NULL if the list contains NULL. Missing or disabled indexes
+force replay. Cached code holds neither set contents nor their addresses.
+
 `REPEAT` preserves the STRING or BYTES type of its first argument.
 `CONCAT` over BYTES resolves to BYTES, including when a surrounding
 `COALESCE` checks the types of its arms before evaluation. Mixing BYTES

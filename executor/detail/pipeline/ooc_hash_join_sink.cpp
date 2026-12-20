@@ -3233,7 +3233,7 @@ bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
   for (size_t slot : slots) columns.push_back(schema.GetColumn(slot));
   auto residual = std::make_shared<TupleResidual>();
   residual->schema = Schema(schema.Name(), std::move(columns));
-  std::vector<int64_t> literals;
+  LambLiteralFrame literals;
   if (auto filter =
           LambFilterStage::Match(predicate, residual->schema, &literals)) {
     // The candidate reservation only covers fixed-width input. Evaluate

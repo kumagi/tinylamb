@@ -2434,7 +2434,7 @@ void OocGroupAggSink::BindReduction(
       continue;
     // Rebind literals per execution. Physical slot numbers may differ after
     // pruning, so compare programs in the retained logical input domain.
-    std::vector<int64_t> literals;
+    LambLiteralFrame literals;
     auto bound = LambProjectionStage::Match(i, aggregates_[i]->Child(),
                                             input_schema_, &literals);
     if (!bound || bound->program != item.program ||

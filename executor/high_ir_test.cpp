@@ -32,6 +32,7 @@
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -597,7 +598,7 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
         BinaryExpressionExp(positive(ColumnValueExp("t.a")), outer,
                             BinaryExpressionExp(positive(ColumnValueExp("t.b")),
                                                 inner, positive(quotient)));
-    std::vector<int64_t> literals;
+    LambLiteralFrame literals;
     auto filter = LambFilterStage::Match(predicate, schema, &literals);
     ASSERT_TRUE(filter);
     const auto& program = filter->predicate->program;
@@ -905,6 +906,8 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 direct}));
   } else if (expr->Type() == TypeTag::kCastExp) {
     ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
+  } else if (expr->Type() == TypeTag::kInExp) {
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kInSet);
   } else if (expr->Type() == TypeTag::kBinaryExp) {
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kBinary);
     ASSERT_EQ(item->program.code.back().op, expr->AsBinaryExpression().Op());
@@ -969,6 +972,113 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
 }
 
+TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  const Schema schema("t", {Column("i", ValueType::kInt64)});
+  const auto i = ColumnValueExp("t.i");
+  auto predicate = [&](bool sparse) {
+    return InExpressionExp(
+        i, {ConstantValueExp(Value(0)), ConstantValueExp(Value(1)),
+            ConstantValueExp(sparse ? Value(INT64_MIN) : Value(2)),
+            ConstantValueExp(sparse ? Value(INT64_MAX) : Value(3)),
+            ConstantValueExp(sparse ? Value() : Value(3))});
+  };
+  DataChunk input(schema);
+  for (auto value : {Value(), Value(2), Value(INT64_MAX), Value(-1), Value(0)})
+    input.Append(Row({value}));
+  const std::vector<uint32_t> order{3, 1, 0, 2, 4, 1};
+  for (bool sparse : {false, true})
+    CheckBuiltinStage(schema, input, predicate(sparse), order, {});
+  input.SetSelection(order);
+  auto stage = LambProjectionStage::Match(0, predicate(false), schema);
+  ASSERT_TRUE(stage);
+  LambProjectionStage::Bound bound{};
+  bound.stage = *stage;
+  if (JitInt64Kernels::Available()) {
+    bound.kernel = JitInt64Kernels::CompileStage(stage->program);
+    ASSERT_TRUE(bound.kernel);
+  }
+
+  for (bool sparse : {false, true, false}) {
+    std::vector<Value> expected;
+    {
+      const auto expr = predicate(sparse);
+      LambProjectionStage::Bound temporary{};
+      ASSERT_EQ(
+          LambProjectionStage::Match(0, expr, schema, &temporary.literals),
+          stage);
+      bound.literals = temporary.literals;
+      for (size_t row = 0; row < input.Size(); ++row) {
+        ASSIGN_OR_ASSERT_FAIL(Value, value,
+                              expr->TryEvaluate(input.RowAt(row), schema));
+        expected.push_back(std::move(value));
+      }
+    }
+    bool attempted = false;
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
+                          bound.Evaluate(input, schema, &attempted));
+
+    EXPECT_EQ(attempted, bound.kernel.has_value());
+    ASSERT_EQ(result.Size(), expected.size());
+    for (size_t row = 0; row < input.Size(); ++row)
+      EXPECT_EQ(result.ValueAt(row), expected[row]) << row;
+  }
+
+  fast.Set("1");
+  EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
+}
+
+TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("s", ValueType::kVarChar),
+            Column("n", ValueType::kInt64)});
+  const auto d = ColumnValueExp("t.d"), s = ColumnValueExp("t.s"),
+             n = ColumnValueExp("t.n");
+  const auto day = [](int32_t days) {
+    return ConstantValueExp(Value::DateFromDays(days));
+  };
+  const auto missing = ConstantValueExp(Value());
+  const auto one = ConstantValueExp(Value(1));
+  const auto dates =
+      InExpressionExp(d, {day(-1), day(0), day(10), day(90), missing});
+  const auto slice = FunctionCallExp("substr", {s, one, n});
+  const auto text =
+      InExpressionExp(slice, {ConstantValueExp(Value("é")),
+                              ConstantValueExp(Value(std::string("a\0", 2))),
+                              ConstantValueExp(Value("")),
+                              ConstantValueExp(Value("z")), missing});
+  DataChunk input(schema);
+  input.Append(Row({Value::DateFromDays(-1), Value("éx"), Value(1)}));
+  input.Append(Row({Value(), Value(std::string("a\0b", 3)), Value(2)}));
+  input.Append(Row({Value::DateFromDays(3), Value("other"), Value(4)}));
+  input.Append(Row({Value::DateFromDays(0), Value(), Value(-1)}));
+  input.Append(Row({Value::DateFromDays(90), Value("err"), Value(-1)}));
+  input.Append(Row({Value::DateFromDays(4), Value("end"), Value(0)}));
+  const std::vector<uint32_t> all{4, 0, 1, 5, 2, 3, 0};
+
+  CheckBuiltinStage(schema, input, dates, all, {});
+  CheckBuiltinStage(
+      schema, input,
+      InExpressionExp(
+          s, {ConstantValueExp(Value("éx")), ConstantValueExp(Value("err")),
+              ConstantValueExp(Value("end")), ConstantValueExp(Value("z"))}),
+      all, {});
+  CheckBuiltinStage(schema, input, text, {1, 5, 0, 2, 3, 1}, {4});
+  const auto active = BinaryExpressionExp(
+      n, BinaryOperation::kGreaterThanEquals, ConstantValueExp(Value(0)));
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(active, BinaryOperation::kAnd, text),
+                    all, {});
+
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, InExpressionExp(n, {one, one, one}), schema));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, InExpressionExp(n, {one, one, one, n}), schema));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, InExpressionExp(n, {day(1), day(2), day(3), day(4)}), schema));
+}
+
 TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
   using Op = BinaryOperation;
   const Schema schema("t", {Column("s", ValueType::kVarChar),
@@ -993,7 +1103,7 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
     ASSERT_TRUE(stage) << expr->ToString();
     source.stage = *stage;
     LambProjectionStage::Bound bound{source.stage, source.literals, {}};
-    std::vector<int64_t>().swap(source.literals);
+    source.literals = {};
     for (bool jit : {false, true}) {
       if (jit) {
         if (!JitInt64Kernels::Available()) break;

@@ -12,7 +12,7 @@ BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
                                                const Schema& schema,
                                                std::optional<size_t> output) {
   if (!expression || !BytecodeEnabled()) return {};
-  std::vector<int64_t> literals;
+  LambLiteralFrame literals;
   if (auto item = LambProjectionStage::Match(output.value_or(0), expression,
                                              schema, &literals);
       item && (output || item->program.IsPredicate()))

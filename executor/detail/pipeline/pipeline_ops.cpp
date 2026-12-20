@@ -26,6 +26,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
@@ -1734,7 +1735,7 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
 }
 
 ParallelTableScanSource::ScanPredicate::ScanPredicate(
-    const LambProjectionStage::Item& item, std::vector<int64_t> literals,
+    const LambProjectionStage::Item& item, LambLiteralFrame literals,
     const ParallelTableScanSource& scan)
     : cold{item, std::move(literals), {}} {
   if (!JitInt64Kernels::Available()) return;
@@ -1840,7 +1841,7 @@ void ParallelTableScanSource::SetRowFilter(
       }
     }
     if (combined) {
-      std::vector<int64_t> literals;
+      LambLiteralFrame literals;
       if (auto stage =
               LambFilterStage::Match(combined, output_schema_, &literals)) {
         row_filter_batch_.emplace<ScanPredicate>(*stage->predicate,
@@ -4120,7 +4121,7 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
   } else if (predicate_ && BytecodeEnabled()) {
     // Projection pruning can change slot ordinals. Require an exact match
     // against the actual physical input before attaching generated code.
-    std::vector<int64_t> literals;
+    LambLiteralFrame literals;
     if (stage && stage->predicate &&
         LambFilterStage::Match(predicate_, input_schema_, &literals) == stage) {
       compiled->stage.emplace(*stage->predicate, std::move(literals),
@@ -4317,12 +4318,34 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
       }
       case kCast:
       case kSafeCast:
+      case kInSet:
       case kCallBuiltin:
       case kUnary:
       case kBinary: {
         auto result = [&]() -> StatusOr<Value> {
           const auto& arg = values[inst.lhs];
           const auto source = code[inst.lhs].type;
+          if (inst.kind == kInSet) {
+            const auto* in =
+                std::bit_cast<const InExpression*>(literals[inst.rhs]);
+            if (!in) return Status::kInvalidArgument;
+            const auto& child = code[inst.lhs];
+            if (source != ValueType::kVarChar || child.kind != kInput)
+              return in->ProbeConstantList(arg);
+            const auto cell = load(stage.inputs[child.lhs]);
+            if (cell.value) return in->ProbeConstantList(*cell.value);
+            if (cell.Missing()) return Value();
+            const auto& set = in->CompiledSetPtr();
+            if (cell.column && cell.PlainText(source) && set &&
+                set->kind == CompiledInConstantSet::Kind::kStringHash &&
+                set->ValidForSize(in->List().size()) &&
+                !InExpression::FastInDisabled()) {
+              const auto hit =
+                  set->ProbeString(cell.column->StringViewAt(cell.physical));
+              return hit < 0 ? Value() : Value(hit != 0);
+            }
+            return in->ProbeConstantList(cell.Read());
+          }
           auto cast = [&](const Value& input) {
             return TryCastValue(
                 input, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
