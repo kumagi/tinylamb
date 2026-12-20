@@ -3987,4 +3987,32 @@ TEST(CascadesTest, DPhypConflictRulesAndEagerAggSumOverLeftOuterJoin) {
   }
 }
 
+TEST(CascadesTest, SelfJoinOccurrenceQualifiedLogicalProperties) {
+  Column pk_col(ColumnName("t", "id"), ValueType::kInt64,
+                Constraint(Constraint::kPrimaryKey));
+  Column uniq_nullable(ColumnName("t", "u"), ValueType::kInt64,
+                       Constraint(Constraint::kUnique));
+  Schema phys_schema("t", {pk_col, uniq_nullable});
+
+  Memo memo;
+  ASSERT_TRUE(memo.TryBuild({"a", "b"}).HasValue());
+  memo.SetTableSchemas({{"a", phys_schema}, {"b", phys_schema}});
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+
+  memo.DeriveLogicalProperties(ga);
+  memo.DeriveLogicalProperties(gb);
+
+  const auto& pa = memo.Get(ga).logical_properties;
+  const auto& pb = memo.Get(gb).logical_properties;
+  EXPECT_TRUE(pa.IsNotNull("a.id"));
+  EXPECT_FALSE(pa.IsNotNull("t.id"));
+  EXPECT_TRUE(pb.IsNotNull("b.id"));
+  EXPECT_FALSE(pb.IsNotNull("t.id"));
+  EXPECT_TRUE(pa.IsUniqueOn({"a.id"}));
+  EXPECT_FALSE(pa.IsUniqueOn({"a.u"}));
+  EXPECT_TRUE(pb.IsUniqueOn({"b.id"}));
+  EXPECT_FALSE(pb.IsUniqueOn({"b.u"}));
+}
+
 }  // namespace tinylamb::cascades

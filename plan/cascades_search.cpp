@@ -600,7 +600,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       StrSet pk;
       for (size_t i = 0; i < sc->ColumnCount(); ++i) {
         const Column& col = sc->GetColumn(i);
-        const std::string name = col.Name().schema.empty()
+        const std::string name = !e.table.empty()
                                      ? e.table + "." + col.Name().name
                                      : col.Name().ToString();
         if (col.GetConstraint().ctype == Constraint::kPrimaryKey) {

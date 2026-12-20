@@ -616,10 +616,34 @@ Opt<QueryData> TryEliminateUnusedJoins(const QueryData& q,
     return nullopt;
   }
   Tables& tables = *tables_opt;
-  StrSet used, pinned;
-  const auto add_used = [&](const Expr& e) {
-    return CollectTouchedRels(e, tables, &used);
+  // Index every FROM entry by its table-occurrence ID (0..n-1) rather than
+  // relying on alias strings for degree/usage/removal bookkeeping.
+  const size_t n_occ = q.from_.size();
+  std::unordered_map<Str, size_t> occ_by_rel;
+  occ_by_rel.reserve(n_occ);
+  for (size_t i = 0; i < n_occ; ++i) {
+    if (!occ_by_rel.emplace(q.from_[i], i).second) {
+      return nullopt;
+    }
+  }
+  std::vector<bool> used(n_occ, false);
+  std::vector<bool> pinned(n_occ, false);
+  std::vector<bool> removed(n_occ, false);
+  const auto mark_rels = [&](const Expr& e, std::vector<bool>* dst) {
+    StrSet rels;
+    if (!CollectTouchedRels(e, tables, &rels)) {
+      return false;
+    }
+    for (const Str& r : rels) {
+      const auto it = occ_by_rel.find(r);
+      if (it == occ_by_rel.end()) {
+        return false;
+      }
+      (*dst)[it->second] = true;
+    }
+    return true;
   };
+  const auto add_used = [&](const Expr& e) { return mark_rels(e, &used); };
   if (!rg::all_of(exp_sel,
                   [&](const Named& i) { return add_used(i.expression); }) ||
       !rg::all_of(q.order_expressions_, add_used) || !add_used(q.qualify_) ||
@@ -627,41 +651,55 @@ Opt<QueryData> TryEliminateUnusedJoins(const QueryData& q,
     return nullopt;
   }
   const Exprs conjs = SplitConjuncts(q.where_);
-  std::vector<std::pair<Expr, CrossEq>> edges;
-  std::unordered_map<Str, size_t> deg;
+  struct OccEdge {
+    Expr conj;
+    CrossEq eq;
+    size_t left_occ = 0;
+    size_t right_occ = 0;
+  };
+  std::vector<OccEdge> edges;
+  std::vector<size_t> deg(n_occ, 0);
   for (const Expr& c : conjs) {
     if (auto eq = TryResolveCrossEq(c, tables)) {
-      ++deg[eq->left_rel];
-      ++deg[eq->right_rel];
-      edges.emplace_back(c, std::move(*eq));
-    } else if (!CollectTouchedRels(c, tables, &pinned)) {
+      const auto lit = occ_by_rel.find(eq->left_rel);
+      const auto rit = occ_by_rel.find(eq->right_rel);
+      if (lit == occ_by_rel.end() || rit == occ_by_rel.end()) {
+        return nullopt;
+      }
+      ++deg[lit->second];
+      ++deg[rit->second];
+      edges.push_back(OccEdge{c, std::move(*eq), lit->second, rit->second});
+    } else if (!mark_rels(c, &pinned)) {
       return nullopt;
     }
   }
   Opt<QueryData> rw;
   Exprs kept_conjs = conjs;
-  for (const auto& [conj, eq] : edges) {
-    const bool dl = used.contains(eq.right_rel);
-    const Str& dim = dl ? eq.left_rel : eq.right_rel;
-    const Str& kept = dl ? eq.right_rel : eq.left_rel;
-    if (used.contains(dim) || pinned.contains(dim) || deg[dim] != 1) {
+  size_t live_occ = n_occ;
+  for (const OccEdge& edge : edges) {
+    const bool dl = used[edge.right_occ];
+    const size_t dim_occ = dl ? edge.left_occ : edge.right_occ;
+    const size_t kept_occ = dl ? edge.right_occ : edge.left_occ;
+    if (dim_occ == kept_occ || removed[dim_occ] || removed[kept_occ] ||
+        used[dim_occ] || pinned[dim_occ] || deg[dim_occ] != 1) {
       continue;
     }
-    const QueryData& cur = rw ? *rw : q;
-    if (cur.from_.size() <= 1) {
+    if (live_occ <= 1) {
       break;
     }
+    const Str& dim = q.from_[dim_occ];
+    const Str& kept = q.from_[kept_occ];
     const auto dt = tables.find(dim), kt = tables.find(kept);
-    const Str& dn = (dl ? eq.left : eq.right).name;
-    const Str& kn = (dl ? eq.right : eq.left).name;
+    const Str& dn = (dl ? edge.eq.left : edge.eq.right).name;
+    const Str& kn = (dl ? edge.eq.right : edge.eq.left).name;
     int d_off = 0, k_off = 0;
     const Column* kc = nullptr;
-    if (rg::find(cur.from_, dim) == cur.from_.end() || dt == tables.end() ||
-        kt == tables.end() ||
+    if (dt == tables.end() || kt == tables.end() ||
         !CheckUniqueJoinPair(*dt->second, dn, *kt->second, kn, &d_off, &k_off,
                              &kc)) {
       continue;
     }
+    const QueryData& cur = rw ? *rw : q;
     const ProofKind pk = ProvenFkOrSnap(
         *kc, kept, kn, k_off, *kt->second, kt->second->GetSchema().Name(), dim,
         dn, d_off, *dt->second, PhysName(cur.aliases_, dim), kept_conjs, ctx,
@@ -675,9 +713,11 @@ Opt<QueryData> TryEliminateUnusedJoins(const QueryData& q,
     if (!rw) {
       rw = q;
     }
+    removed[dim_occ] = true;
+    --live_occ;
     rw->from_.erase(rg::find(rw->from_, dim));
     rw->aliases_.erase(dim);
-    std::erase(kept_conjs, conj);
+    std::erase(kept_conjs, edge.conj);
     tables.erase(dim);
   }
   if (rw) {
