@@ -144,6 +144,7 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
                            {kLiteral, 2},
                            {kIfError, 6, 7, {}, real}}};
   ASSERT_TRUE(nested.Valid());
+  EXPECT_EQ(nested.InvariantPrefix(), 0U);
   const auto meta = nested.Analyze();
   ASSERT_EQ(meta.size(), 9U);
   EXPECT_EQ(meta[0].handler, 6U);
@@ -168,6 +169,7 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
                          {2, 4}};
   ASSERT_TRUE(eager.Valid());
   EXPECT_TRUE(eager.ControlMeta().empty());
+  EXPECT_EQ(eager.InvariantPrefix(), 3U);
   const auto scopes = eager.Analyze();
   EXPECT_EQ(scopes[2].scope, Scope::kQuery);
   EXPECT_EQ(scopes[4].scope, Scope::kRow);
@@ -211,6 +213,56 @@ TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   ASSERT_EQ(kernel->RunStage(outputs, selection, 1, nullptr, args, logical),
             1U);
   EXPECT_EQ(out[0], 12);
+}
+
+TEST(JitTest, CheckedPrefixOverflowRequiresAPassingRow) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const LambScalar map{{{kLiteral, 0},
+                        {kLiteral, 1},
+                        {kBinary, 0, 1, Op::kAdd},
+                        {kLiteral, 2},
+                        {kBinary, 2, 3, Op::kMultiply},
+                        {kInput, 0},
+                        {kBinary, 4, 5, Op::kSubtract}},
+                       {4, 6}};
+  const LambScalar filter{
+      {{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, Op::kGreaterThan}}};
+  ASSERT_TRUE(map.Valid());
+  ASSERT_EQ(map.InvariantPrefix(), 5U);
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const auto kernel = JitInt64Kernels::CompileStage(map, &filter);
+  ASSERT_TRUE(kernel);
+  int64_t literals[] = {INT64_MAX, 1, 0};
+  const int64_t values[] = {1, 7};
+  const LambScalar::Input inputs[] = {{values, nullptr}};
+  int64_t cutoff = 9;
+  int64_t a[2] = {-1, -1}, b[2] = {-1, -1};
+  uint8_t na[2]{}, nb[2]{};
+  const LambScalar::Output outputs[] = {{inputs, literals, a, na},
+                                        {nullptr, nullptr, b, nb}};
+  uint32_t logical[2]{};
+  const uint32_t selected[] = {1, 1};
+
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 2, inputs, &cutoff, logical),
+            0U);
+  cutoff = 0;
+  EXPECT_EQ(kernel->RunStage(outputs, selected, 2, inputs, &cutoff, logical),
+            UINT64_MAX);
+  EXPECT_EQ(a[0], -1);
+  EXPECT_EQ(b[0], -1);
+  literals[0] = 4;
+  literals[2] = 3;
+  ASSERT_EQ(kernel->RunStage(outputs, selected, 2, inputs, &cutoff, logical),
+            2U);
+  EXPECT_EQ(a[1], 15);
+  EXPECT_EQ(b[1], 8);
+  literals[1] = 2;
+  ASSERT_EQ(kernel->RunStage(outputs, nullptr, 2, inputs, &cutoff, logical),
+            2U);
+  EXPECT_EQ(a[0], 18);
+  EXPECT_EQ(b[0], 17);
+  EXPECT_EQ(b[1], 11);
 }
 
 TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {

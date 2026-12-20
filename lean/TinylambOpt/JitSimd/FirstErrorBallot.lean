@@ -519,6 +519,29 @@ theorem commit_or_replay (test : Row → Except Err Bool)
     rw [hs]
     exact hp.symm
 
+/-- A pure checked prefix produces either its tuple of definitions or
+an error. Compute it once, but observe the error only for a nonempty
+demand. The suffix may itself fail on any row. -/
+theorem invariant_prefix {Defs : Type} (checked : Except Err Defs)
+    (suffix : Defs → Row → Except Err Out) (rows : List Row) :
+    (if rows.isEmpty then Except.ok [] else
+      checked.bind fun defs => projectRows (suffix defs) rows) =
+    projectRows (fun row => checked.bind fun defs => suffix defs row) rows := by
+  cases rows with
+  | nil => rfl
+  | cons row rows => cases checked <;> rfl
+
+/-- Propagating the precomputed error before inspecting demand would
+report an overflow when every row was filtered out. -/
+theorem rejected_prefix_counterexample :
+    let checked : Except Nat Nat := .error 1
+    let suffix := fun (v row : Nat) => (Except.ok (v + row) : Except Nat Nat)
+    checked.bind (fun defs => projectRows (suffix defs) []) ≠
+      projectRows (fun row => checked.bind fun defs => suffix defs row) [] := by
+  dsimp only
+  intro h
+  cases h
+
 end Batch
 
 end PassingRows

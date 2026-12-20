@@ -2616,6 +2616,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   };
   auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
                       span<Val* const> invariants, Val* physical,
+                      span<const Checked> prefix, size_t limit,
                       const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr,
                       span<const Checked> passing = {},
@@ -2629,7 +2630,11 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                           : vector<LambScalar::InstMeta>{};
     Val* runtime_failure = BFalse(u);
     vector<Checked> values;
-    values.reserve(program.code.size());
+    values.reserve(limit ? limit : program.code.size());
+    for (const auto& def : prefix) {
+      values.push_back(def);
+      eager_error = u.Or(eager_error, def.failed);
+    }
     auto call_active = [&](Val* missing_arg, Val* child_failed) {
       using Mask = LambScalar::Mask;
       auto* active =
@@ -2663,7 +2668,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       return active;
     };
-    for (const auto& inst : program.code) {
+    for (size_t id = prefix.size(); id < (limit ? limit : program.code.size());
+         ++id) {
+      const auto& inst = program.code[id];
       using enum LambScalar::Kind;
       if (!sources.empty() && sources[values.size()]) {
         values.push_back(passing[sources[values.size()] - 1]);
@@ -3135,6 +3142,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       values.push_back({value, failed});
     }
+    // The preheader computes facts only. A rejected row must never
+    // observe an overflow in its projection.
+    if (limit) return values;
     auto* valid = u.BB(fn, "valid");
     // Invalid non-NULL input codes invalidate the slice independently of
     // short-circuit suppression of arithmetic errors inside the predicate.
@@ -3144,6 +3154,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     SetIP(u, valid);
     return values;
   };
+  auto precompute = [&](const LambScalar& program, Val* literals) {
+    const auto limit = program.InvariantPrefix();
+    return limit ? evaluate(program, nullptr, literals, {}, nullptr, {}, limit)
+                 : vector<Checked>{};
+  };
+  const auto filter_prefix =
+      filter ? precompute(*filter, filter_literals) : vector<Checked>{};
+  vector<vector<Checked>> prefixes;
+  for (size_t i = 0; i < programs.size(); ++i)
+    prefixes.push_back(precompute(*programs[i], bindings[i].literals));
   // Only fixed-width results can release intermediates before publication.
   const bool reuse = ((filter && filter->NeedsArena()) ||
                       std::ranges::any_of(
@@ -3171,7 +3191,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& program = *programs[i];
           const auto values = evaluate(
               program, out.inputs, out.literals, out.invariants, physical,
-              nullptr, nullptr, passing,
+              prefixes[i], 0, nullptr, nullptr, passing,
               links.sources.empty() ? span<const uint32_t>{}
                                     : span<const uint32_t>{links.sources[i]});
           auto store = [&](size_t id, const Binding& dest) {
@@ -3214,9 +3234,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           decoded[i] = {u.Add(col.base, code), missing};
         }
       }
-      passing = evaluate(*filter, packed ? nullptr : fn->getArg(3),
-                         filter_literals, filter_invariants, physical,
-                         packed ? decoded.data() : nullptr, invalid_code);
+      passing =
+          evaluate(*filter, packed ? nullptr : fn->getArg(3), filter_literals,
+                   filter_invariants, physical, filter_prefix, 0,
+                   packed ? decoded.data() : nullptr, invalid_code);
       auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {

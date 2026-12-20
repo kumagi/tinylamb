@@ -1075,6 +1075,53 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
   }
 }
 
+TEST(HighProgramTest, ArithmeticPrefixRebindsAndReplaysInLogicalOrder) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value(10)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(20)}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  const auto add =
+      BinaryExpressionExp(ConstantValueExp(Value(4)), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(3)));
+  const auto expr = BinaryExpressionExp(add, BinaryOperation::kSubtract,
+                                        ColumnValueExp("t.a"));
+  LambProjectionStage::Bound bound{};
+  const auto item =
+      LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  bound.stage = *item;
+  ASSERT_EQ(bound.stage.program.InvariantPrefix(), 3U);
+  ASSERT_EQ(bound.literals.words.size(), 2U);
+  for (bool jit : {false, true}) {
+    if (jit) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted{};
+    bound.literals.words[0] = INT64_MAX;
+    ASSIGN_OR_ASSERT_FAIL(
+        ColumnVector, none,
+        bound.Evaluate(DataChunk(schema), schema, &attempted));
+    EXPECT_EQ(none.Size(), 0U);
+    EXPECT_EQ(bound.Evaluate(input, schema, &attempted).GetStatus().GetCode(),
+              StatusCode::kIsInfinity);
+
+    for (int n : {4, 7}) {
+      bound.literals.words[0] = n;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
+                            bound.Evaluate(input, schema, &attempted));
+      ASSERT_EQ(result.Size(), 4U);
+      EXPECT_EQ(result.ValueAt(0), Value(n - 17));
+      EXPECT_TRUE(result.ValueAt(1).IsNull());
+      EXPECT_EQ(result.ValueAt(2), Value(n - 7));
+      EXPECT_EQ(result.ValueAt(3), Value(n - 17));
+    }
+  }
+}
+
 TEST(HighProgramTest, QueryOnlyDivisionRespectsEmptyAndRepeatedRows) {
   const Schema schema("t", {Column("a", ValueType::kInt64)});
   DataChunk input(schema);

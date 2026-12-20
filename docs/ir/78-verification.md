@@ -99,6 +99,12 @@
 
 [KeyOperand.share_key](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は、キー評価が成功した行で引数も同じ生値を返すという前提から、再評価を省いても状態遷移とエラーが一致することを示す。`folded_key_counterexample` は正規化後のキーの一致だけでは不十分な例を与える。C++ の束縛が前提を満たすことは別途 [ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions](../../executor/high_ir_test.cpp) で検査する。候補番号の破損、定数の再束縛、NULL、重複、強制退避、未使用列を含む物理プランを対象にする。
 
+### LN-08 の先行検証　行に依存しない計算とエラー
+
+[Batch.invariant_prefix](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は、純粋な式の値またはエラーが全行で同一なら、要求行がある場合だけその結果を観測して残りの式を評価する方法が行ごとの評価と一致することを示す。`rejected_prefix_counterexample` は要求前にエラーを返す場合の反例である。任意の式の移動可能性を証明するものではない。
+
+[CheckedPrefixOverflowRequiresAPassingRow](../../expression/jit_test.cpp) では加算がオーバーフローした後に 0 を掛ける。全行拒否時は成功し、通過時は出力を書かず失敗する。再束縛後の通常入力と重複選択の結果も照合した。LLVM の最適化前後とも入口に検査付き加算と乗算が各 1 か所、行依存の減算は両ループに各 1 か所だった。[ArithmeticPrefixRebindsAndReplaysInLogicalOrder](../../executor/high_ir_test.cpp) は通常評価と JIT で空入力、失敗、再束縛、NULL、重複行を検査する。
+
 ### W0 で固定する数値回帰
 
 - `M = INT64_MAX` とする。`[M, 1, -1]` の SUM は M になる。64 bit で失った値を後から拡幅する実装を拒否する。

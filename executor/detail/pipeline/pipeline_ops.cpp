@@ -4291,7 +4291,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          auto&& load, LambStageArena* arena = nullptr,
                          size_t end = SIZE_MAX,
                          std::span<const Value> passing = {},
-                         std::span<const uint32_t> sources = {}) {
+                         std::span<const uint32_t> sources = {},
+                         size_t begin = 0) {
   const auto& stage = bound.stage;
   const auto& code = stage.program.code;
   const auto& literals = bound.literals;
@@ -4317,7 +4318,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          ? PromoteBranchToDouble(values[child])
                          : values[child];
   };
-  for (size_t id = 0; id < code.size() && id < end; ++id) {
+  for (size_t id = begin; id < code.size() && id < end; ++id) {
     const auto& inst = code[id];
     const Value* reused =
         !sources.empty() && sources[id] ? &passing[sources[id] - 1] : nullptr;
@@ -4651,6 +4652,8 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
   const auto& program = bound.stage.program;
   std::vector<Value> values(program.code.size());
   const auto meta = program.ControlMeta();
+  const auto prefix = program.InvariantPrefix();
+  size_t ready = 0;
   auto evaluate = [&](size_t lane, size_t end) {
     const auto physical = input.MapRowIndex(lane);
     return EvaluateStageLane(
@@ -4658,7 +4661,7 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
         [&](size_t slot) {
           return ScalarCell{&input.ColumnAt(slot), physical};
         },
-        arena, end);
+        arena, end, {}, {}, ready);
   };
   for (size_t lane = 0; lane < input.Size(); ++lane) {
     if (lane % kDefaultVectorSize == 0)
@@ -4681,6 +4684,9 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
       }
       return status;
     }
+    // Only a successful first lane can seed subsequent lanes. Keep the
+    // original evaluation order on empty batches and first-lane replay.
+    ready = prefix;
     emit(lane, std::span<const Value>(values));
     if (arena) arena->FinishLane();
   }
