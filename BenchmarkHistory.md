@@ -6,6 +6,93 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR stages, group merge and spill checks
+
+Embedded TPC-H SF10, compact native fixture, DuckDB 2.0.0, binary64,
+CPUs 0–7, profile enabled. Each run matched all 22 answers. After two
+warmups use three samples at 1T and seven at 8T. Exec subtracts the
+preparation time of each sample before taking the median. Totals sum
+per-query medians. Ratios use native elapsed time through result
+collection divided by DuckDB time. Drop best omits the smallest ratio.
+
+| Revision | Threads | Exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 9bdc4586 | 1 | 34,846.07 | 34,858.83 | 15,623.70 | 3.224 | 3.552 | 4.383 | 1/22 | 3.590 |
+| 9bdc4586 | 8 | 7,056.19 | 7,073.91 | 2,527.50 | 3.495 | 3.727 | 5.599 | 1/22 | 3.819 |
+| 3700177f | 1 | 36,427.44 | 36,445.18 | 17,872.32 | 3.168 | 3.541 | 4.190 | 1/22 | 3.560 |
+| 3700177f | 8 | 12,954.83 | 12,962.28 | 2,955.24 | 3.905 | 4.199 | 9.288 | 1/22 | 4.283 |
+| 895886d8 | 1 | 41,871.00 | 41,889.88 | 16,983.00 | 3.263 | 3.828 | 4.495 | 1/22 | 3.626 |
+| 895886d8 | 8 | 6,637.78 | 6,654.58 | 2,322.29 | 3.532 | 3.862 | 4.876 | 1/22 | 3.848 |
+| 9d571bdc | 1 | 34,988.16 | 35,021.34 | 16,298.33 | 3.168 | 3.744 | 4.248 | 1/22 | 3.540 |
+| 9d571bdc | 8 | 7,005.94 | 7,012.42 | 2,480.29 | 3.465 | 3.800 | 5.146 | 1/22 | 3.774 |
+
+| Query | 1T exec ms | 8T exec ms | 8T native ms | 8T DuckDB ms | Fused argument batches | Group update JIT batches |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 2329.54 | 312.33 | 312.47 | 77.14 | 57,894 | 57,956 |
+| Q2 | 140.78 | 19.94 | 20.22 | 12.54 | 0 | 31 |
+| Q3 | 1412.45 | 265.94 | 266.14 | 54.43 | 0 | 66,042 |
+| Q4 | 1171.23 | 182.66 | 182.80 | 51.51 | 0 | 2,059 |
+| Q5 | 1397.56 | 257.80 | 258.03 | 58.07 | 0 | 1,893 |
+| Q6 | 591.54 | 80.31 | 80.44 | 23.95 | 0 | 0 |
+| Q7 | 1449.33 | 279.33 | 279.61 | 61.13 | 0 | 0 |
+| Q8 | 1063.94 | 149.20 | 149.45 | 58.34 | 0 | 202 |
+| Q9 | 3284.82 | 647.67 | 648.03 | 211.40 | 0 | 7,179 |
+| Q10 | 1968.63 | 432.92 | 433.16 | 106.48 | 0 | 267,437 |
+| Q11 | 169.67 | 32.02 | 32.29 | 11.16 | 0 | 13,689 |
+| Q12 | 1202.88 | 232.30 | 232.53 | 46.56 | 0 | 1,437 |
+| Q13 | 2499.91 | 854.63 | 854.78 | 166.10 | 0 | 66,408 |
+| Q14 | 735.80 | 130.98 | 131.16 | 54.83 | 0 | 0 |
+| Q15 | 506.15 | 169.00 | 170.52 | 40.74 | 0 | 544,800 |
+| Q16 | 530.06 | 429.48 | 429.81 | 42.76 | 0 | 4,640 |
+| Q17 | 549.26 | 74.63 | 74.81 | 43.91 | 0 | 229 |
+| Q18 | 4218.20 | 826.46 | 826.62 | 187.24 | 0 | 59,206 |
+| Q19 | 411.87 | 61.04 | 61.50 | 36.97 | 0 | 0 |
+| Q20 | 6256.85 | 848.97 | 849.18 | 48.96 | 0 | 9,028 |
+| Q21 | 2392.08 | 606.28 | 606.60 | 1051.30 | 0 | 20,360 |
+| Q22 | 705.61 | 112.05 | 112.28 | 34.75 | 0 | 119 |
+
+At 9d571bdc warm execution scaled 4.99×. Only Q21 beat DuckDB.
+At 8T the sums of per-query median counters include 33,354 selection
+JIT batches and 1,122,715 group update JIT batches. Packed FOR, dictionary,
+RLE and fused filter/map counters were zero. Spill bytes were zero.
+The largest absolute gaps at 8T were Q20, Q13 and Q18.
+
+The Q18 regression at 3700177f reached 4,677.52 ms at 8T. A separate
+trace counted 15,000,169 partial groups. Reserving all destination groups
+up front added 2,551,691,809 bytes to 1,919,237,839 live bytes, exceeding
+the wave's 4 GiB stage share. At 895886d8 the merge reserves the output
+and permutation first, then charges destination space only for ranges
+that might share keys. Q18 returned to 739.48 ms. Separate Q13/Q18/Q20
+profiling matched 27/27 invocations. Q18 group finish took 106.68 ms.
+The 1T run of 895886d8 overlapped a large build. The last SF10 pair ran
+without a concurrent build. Fuzzers remained active on other CPUs.
+Treat cross-revision times as diagnostic observations.
+
+For SF1 compare fb4c5142 with 9d571bdc in both orders on the same CPUs.
+Each process had one warmup and three measured passes. All answers
+matched and no spills occurred at the default budget. A build ran on
+other CPUs during this comparison. The four-metric bench gate passed.
+
+| Threads | Before exec ms | After exec ms | Geo | Median | p90 | Wins | Drop best | Before / after peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2319.60 | 2317.92 | 1.001 | 0.999 | 1.018 | 12/22 | 1.003 | 1452124 / 1481716 |
+| 8 | 412.94 | 414.35 | 1.006 | 1.003 | 1.035 | 10/22 | 1.009 | 1468428 / 1446172 |
+
+At 8T all 88 outputs per binary and budget matched the unrestricted
+reference. RSS includes storage and other process allocations. Tracked
+bytes at the RSS peak were unavailable.
+
+| Query budget MiB | Before / after peak RSS KiB | Before / after total spill MiB |
+|---:|---:|---:|
+| 256 | 1540040 / 1553004 | 767.38 / 767.38 |
+| 128 | 1438008 / 1434592 | 1334.15 / 1334.08 |
+| 64 | 1442144 / 1460688 | 1764.05 / 1788.38 |
+
+The separate roadmap SQL session lane used 250,000 rows, two warmups
+and 15 samples. All six cases were comparable. The geometric time ratio
+was 1.10 at 1T and 1.01 at 8T. The largest regression, scan_filter_agg
+at 1.72× on one thread, needs isolation before attributing it to a change.
+
 ## 2026-12-20 — Blocking stage timing on the largest SF10 deficits
 
 At 5c1553ed the profiled 8T SF10 recheck matched DuckDB for all
