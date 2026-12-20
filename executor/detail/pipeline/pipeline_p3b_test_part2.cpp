@@ -7028,6 +7028,81 @@ TEST(PipelineP3bTest, SharedCteReplaysSelectedSlicesAndReleasesGrant) {
   }
 }
 
+TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  for (size_t workers : {1U, 2U}) {
+    SCOPED_TRACE(workers);
+    for (const bool spill : {false, true}) {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            QueryMemoryCoordinator::Global().AcquireGrant(
+                                size_t{4} << 20, size_t{64} << 10));
+      PipelineContext ctx(nullptr, std::move(grant), workers);
+      OocHashJoinSpec spec;
+      spec.left_cols = {0};
+      spec.right_cols = {0};
+      spec.left_schema = schema;
+      spec.right_schema = schema;
+      spec.kind = JoinKind::kSemi;
+      spec.build_left = false;
+      spec.semi_reduction = true;
+      auto join = std::make_shared<OocHashJoinContext>(spec);
+      OocSemiProbeIntakeSink intake(join);
+      ASSERT_SUCCESS(intake.Init(&ctx, 1));
+      DataChunk probe(schema);
+      for (int key : {1, 2, 3, 1}) probe.Append(Row({Value(key)}));
+      ASSERT_SUCCESS(intake.Consume(&ctx, 0, probe));
+      ASSERT_TRUE(intake.Finalize(&ctx).HasValue());
+      OocHashBuildSink build(join);
+      ASSERT_SUCCESS(build.Init(&ctx, workers));
+      DataChunk first(schema), second(schema);
+      first.Append(Row({Value(3)}));
+      first.Append(Row({Value()}));
+      first.Append(Row({Value(1)}));
+      first.Append(Row({Value(99)}));
+      std::vector<uint32_t> lanes(kDefaultVectorSize, 3);
+      lanes[0] = 1;
+      lanes.push_back(2);
+      lanes.push_back(2);
+      first.SetSelection(lanes);
+      second.Append(Row({Value(1)}));
+      second.Append(Row({Value(2)}));
+      OocQueryMetrics metrics;
+
+      {
+        OocQueryScope scope(&metrics);
+        ASSERT_SUCCESS(build.Consume(&ctx, 0, first));
+        ASSERT_SUCCESS(build.Consume(&ctx, workers - 1, second));
+      }
+      if (spill) ASSERT_SUCCESS(build.OnSpillRequested(&ctx, 0));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
+      EXPECT_EQ(join->semi_build_rows, first.Size() + second.Size());
+      EXPECT_EQ(join->build_total_rows, join->semi_build_rows);
+      EXPECT_EQ(join->semi_build_rows_kept, 2U);
+      EXPECT_EQ(join->semi_duplicate_keys_pruned, 2U);
+      EXPECT_EQ(join->spilled, spill);
+      if (!spill) {
+        ASSERT_TRUE(join->build_chunk);
+        EXPECT_EQ(join->build_chunk->Size(), 2U);
+      }
+      OocAdaptiveHashProbeSource source(join, nullptr, {});
+      ASSERT_SUCCESS(source.Open(&ctx));
+      DataChunk out;
+      std::vector<int64_t> keys;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &out, 2));
+        if (!more) break;
+        for (size_t i = 0; i < out.Size(); ++i)
+          keys.push_back(out.RowAt(i)[0].AsInt64());
+      }
+      std::ranges::sort(keys);
+      EXPECT_EQ(keys, (std::vector<int64_t>{1, 1, 2}));
+    }
+  }
+}
+
 TEST(PipelineP3bTest, SemiProbeIntakeRetainsGrantUntilBuildFinalize) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   OocHashJoinSpec spec;

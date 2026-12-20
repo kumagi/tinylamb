@@ -2269,8 +2269,8 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept {
   const Spec& spec = jc.spec;
   const auto& bcols = BuildCols(spec);
   const Schema& bschema = BuildSchema(spec);
-  if (jc.any_null_safe || jc.semi_intake_completed || bcols.size() != 1 ||
-      bschema.ColumnCount() == 0 || bcols[0] >= bschema.ColumnCount()) {
+  if (jc.any_null_safe || bcols.size() != 1 || bschema.ColumnCount() == 0 ||
+      bcols[0] >= bschema.ColumnCount()) {
     return false;
   }
   const Column& kc = bschema.GetColumn(bcols[0]);
@@ -2301,8 +2301,8 @@ bool CanAppendChunkColumnar(const DataChunk& input, const Schema& bschema,
   return true;
 }
 
-size_t EstimateChunkMemBytes(const DataChunk& chunk) noexcept {
-  const size_t n = chunk.Size();
+size_t EstimateChunkMemBytes(const DataChunk& chunk, size_t n) noexcept {
+  if (n == 0) return 0;
   size_t bytes = n * sizeof(RowPosition);
   for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
     const ColumnVector& col = chunk.ColumnAt(c);
@@ -2782,8 +2782,8 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
     }
   }
   if (jc.finalized && spec.kind == JoinKind::kInner) {
-    out << cpad << "AdaptiveJoin mode="
-        << (jc.spilled ? "GraceSpill" : "InMemory")
+    out << cpad
+        << "AdaptiveJoin mode=" << (jc.spilled ? "GraceSpill" : "InMemory")
         << " actual_build_rows=" << jc.build_total_rows
         << " actual_probe_rows=" << stats.actual_probe_rows
         << " join_matches=" << stats.join_matches << "\n";
@@ -3529,7 +3529,10 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   hybrid_p0_budget_bytes_ = 0;
   partition_budget_.SetLimit(budget_bytes_);
   spill_grant_cache_.reset();
-  if (parallel) {
+  // A reduced build never uses hybrid partition zero. A single worker
+  // can transfer its selected columns and grant directly at Combine.
+  if (parallel || (jc.semi_intake_completed && jc.semi_probe_domain &&
+                   !jc.spec.residual_predicate && CanUseColumnarBuild(jc))) {
     InitWorkers(workers_, worker_count_, pwb,
                 ComputeOocGrantRefillBytes(pwb, 4096));
     FlushUnusedCache(jc.resident_grant_cache.get());
@@ -3803,11 +3806,59 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
                                          : w->budget_bytes);
   const bool semi_filter =
       jc.semi_intake_completed && jc.semi_probe_domain != nullptr;
-  if (!w->partition.Partitioned() && !semi_filter && !w->columnar_disabled &&
+  const bool null_aware_anti = jc.spec.kind == JoinKind::kNullAwareAnti;
+  const auto& ns = jc.spec.key_null_safe;
+  const auto* semi_rf = jc.semi_probe_runtime_filter.get();
+  const int64_t* semi_rf_keys = nullptr;
+  const std::vector<uint64_t>* semi_rf_nulls = nullptr;
+  if (semi_filter && bcols.size() == 1 && bcols[0] < input.ColumnCount() &&
+      !jc.any_null_safe) {
+    const ColumnVector& bc = input.ColumnAt(bcols[0]);
+    if (!bc.IsHeterogeneous() && !bc.IsUnsigned() &&
+        (bc.Type() == Vt::kInt64 || bc.Type() == Vt::kDate) &&
+        bc.IntegerData().size() >= bc.Size()) {
+      semi_rf_keys = bc.IntegerData().data();
+      semi_rf_nulls = &bc.NullBitmap();
+    }
+  }
+  const bool direct_domain = semi_rf_keys != nullptr;
+  auto claim = [&](size_t entry) {
+    if (entry == kNil) return false;
+    if (jc.spec.residual_predicate) return true;
+    const size_t ord = jc.semi_probe_domain->RowIndex(entry);
+    std::atomic_ref<uint8_t> flag(jc.semi_kept_ordinals[ord]);
+    if (flag.load(std::memory_order_relaxed) != 0U ||
+        flag.exchange(1, std::memory_order_relaxed) != 0U) {
+      ++w->semi_duplicate_keys_pruned;
+      return false;
+    }
+    return true;
+  };
+  auto accept_direct = [&](size_t pr) {
+    if (pr / 64 < semi_rf_nulls->size() &&
+        ((*semi_rf_nulls)[pr / 64] >> (pr % 64) & 1U)) {
+      w->build_has_null_key = true;
+      return false;
+    }
+    const int64_t key = semi_rf_keys[pr];
+    if ((null_aware_anti && w->build_has_null_key) ||
+        jc.semi_reduction_probe_keys == 0 || (semi_rf && semi_rf->Reject(key)))
+      return false;
+    w->key_scratch.clear();
+    const Value kv = input.ColumnAt(bcols[0]).Type() == Vt::kDate
+                         ? Value::DateFromDays(key)
+                         : Value(key);
+    AppendJoinComparableValue(kv, &w->key_scratch, false);
+    return claim(jc.semi_probe_domain->Find(HashBytesKey(w->key_scratch), 0,
+                                            w->key_scratch));
+  };
+  if (!w->partition.Partitioned() && !w->columnar_disabled &&
       CanUseColumnarBuild(jc)) {
     const Schema& bschema = BuildSchema(jc.spec);
-    if (!w->columnar_mode && w->build_rows.empty() &&
-        CanAppendChunkColumnar(input, bschema, bcols[0])) {
+    const bool compatible =
+        (!semi_filter || (direct_domain && !jc.spec.residual_predicate)) &&
+        CanAppendChunkColumnar(input, bschema, bcols[0]);
+    if (!w->columnar_mode && w->build_rows.empty() && compatible) {
       w->columnar_mode = true;
       w->build_chunk.emplace(bschema);
     }
@@ -3820,18 +3871,42 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     }
     if (w->columnar_mode && w->build_chunk.has_value()) {
       const size_t chunk_n = input.Size();
-      const size_t est_bytes = EstimateChunkMemBytes(input);
+      size_t est_bytes = EstimateChunkMemBytes(input, chunk_n);
       const size_t next_rows = w->build_chunk->Size() + chunk_n;
       const size_t idx_est =
           PipelineJoinHashIndex::EstimateFixedBytes(next_rows, KeyMode::kInt64);
       const bool fits_budget =
           effective_budget == 0 ||
           !WillAdd2Exceed(w->mem_bytes, est_bytes, idx_est, effective_budget);
-      if (JoinCtx::FitsGather(next_rows) &&
-          CanAppendChunkColumnar(input, bschema, bcols[0]) && fits_budget &&
+      if (JoinCtx::FitsGather(next_rows) && compatible && fits_budget &&
           (w->grant_cache == nullptr || w->grant_cache->Reserve(est_bytes))) {
         RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
-        w->build_chunk->AppendChunk(input);
+        if (!semi_filter) {
+          w->build_chunk->AppendChunk(input);
+        } else {
+          // Reserve for the entire input before claiming keys. A rejected
+          // reservation can still spill and retry with no ordinals consumed.
+          std::array<uint32_t, kDefaultVectorSize> selected;
+          size_t kept = 0;
+          for (size_t base = 0; base < chunk_n; base += selected.size()) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+            size_t n = 0;
+            for (size_t r = base; r < std::min(chunk_n, base + selected.size());
+                 ++r) {
+              if (accept_direct(input.MapRowIndex(r))) {
+                selected[n++] = static_cast<uint32_t>(r);
+              }
+            }
+            if (n) w->build_chunk->AppendGather(input, selected.data(), n);
+            kept += n;
+          }
+          w->semi_build_rows += chunk_n;
+          w->semi_build_rows_kept += kept;
+          const size_t retained = EstimateChunkMemBytes(input, kept);
+          if (w->grant_cache && est_bytes > retained)
+            w->grant_cache->Release(est_bytes - retained);
+          est_bytes = retained;
+        }
         w->mem_bytes += est_bytes;
         w->build_total_rows += chunk_n;
         FlushOocPeakMemory(w->mem_bytes, &w->last_reported_peak_bytes);
@@ -3876,73 +3951,19 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, w));
     }
   }
-  const bool null_aware_anti = jc.spec.kind == JoinKind::kNullAwareAnti;
-  const auto& ns = jc.spec.key_null_safe;
-  const RuntimeFilterGroup* semi_rf =
-      (semi_filter && bcols.size() == 1 && bcols[0] < input.ColumnCount())
-          ? jc.semi_probe_runtime_filter.get()
-          : nullptr;
-  const int64_t* semi_rf_keys = nullptr;
-  const std::vector<uint64_t>* semi_rf_nulls = nullptr;
-  if (semi_rf != nullptr) {
-    const ColumnVector& bc = input.ColumnAt(bcols[0]);
-    if (!bc.IsHeterogeneous() && !bc.IsUnsigned() &&
-        (bc.Type() == Vt::kInt64 || bc.Type() == Vt::kDate) &&
-        bc.IntegerData().size() >= bc.Size()) {
-      semi_rf_keys = bc.IntegerData().data();
-      semi_rf_nulls = &bc.NullBitmap();
-    }
-  }
   for (size_t r = 0; r < input.Size(); ++r) {
     RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
     ++w->build_total_rows;
-    if (semi_rf_keys != nullptr) {
-      const size_t pr = input.MapRowIndex(r);
-      const size_t nw = pr >> 6;
-      const bool is_null = !semi_rf_nulls->empty() &&
-                           nw < semi_rf_nulls->size() &&
-                           (((*semi_rf_nulls)[nw] >> (pr & 63U)) & 1U) != 0U;
-      if (is_null) {
-        if (null_aware_anti) {
-          w->build_has_null_key = true;
-        }
-        ++w->semi_build_rows;
-        continue;
-      }
-      if (semi_rf->Reject(semi_rf_keys[pr])) {
-        ++w->semi_build_rows;
-        continue;
-      }
-      // Direct int64/date probe against semi_probe_domain before RowAt(r).
-      if (!jc.any_null_safe && !null_aware_anti &&
-          jc.semi_reduction_probe_keys > 0 && jc.semi_probe_domain != nullptr) {
-        w->key_scratch.clear();
-        const Value kv = input.ColumnAt(bcols[0]).Type() == Vt::kDate
-                             ? Value::DateFromDays(semi_rf_keys[pr])
-                             : Value(semi_rf_keys[pr]);
-        AppendJoinComparableValue(kv, &w->key_scratch, false);
-        const uint64_t kh = HashBytesKey(w->key_scratch);
-        const size_t entry = jc.semi_probe_domain->Find(kh, 0, w->key_scratch);
-        if (entry == kNil) {
-          ++w->semi_build_rows;
-          continue;
-        }
-        if (!jc.spec.residual_predicate) {
-          const size_t ord = jc.semi_probe_domain->RowIndex(entry);
-          std::atomic_ref<uint8_t> kept_flag(jc.semi_kept_ordinals[ord]);
-          if (kept_flag.load(std::memory_order_relaxed) != 0U) {
-            ++w->semi_build_rows;
-            ++w->semi_duplicate_keys_pruned;
-            continue;
-          }
-        }
-      }
+    if (direct_domain) {
+      ++w->semi_build_rows;
+      if (!accept_direct(input.MapRowIndex(r))) continue;
+      ++w->semi_build_rows_kept;
     }
     Row row = input.RowAt(r);
     const RowPosition pos = input.PositionAt(r);
     ObserveRowBuildKeyMeta(row, bcols, w->build_key_ci, jc.any_null_safe,
                            w->build_has_null_key);
-    if (semi_filter) {
+    if (semi_filter && !direct_domain) {
       ++w->semi_build_rows;
       if (null_aware_anti && w->build_has_null_key) {
         continue;
@@ -3964,15 +3985,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       const bool has_varchar = std::ranges::any_of(bcols, [&](slot_t c) {
         return c < row.Count() && row[c].type == ValueType::kVarChar;
       });
-      if (!has_varchar && !jc.spec.residual_predicate) {
-        const size_t ord = jc.semi_probe_domain->RowIndex(entry);
-        std::atomic_ref<uint8_t> kept_flag(jc.semi_kept_ordinals[ord]);
-        if (kept_flag.load(std::memory_order_relaxed) != 0U ||
-            kept_flag.exchange(1, std::memory_order_relaxed) != 0U) {
-          ++w->semi_duplicate_keys_pruned;
-          continue;
-        }
-      }
+      if (!has_varchar && !claim(entry)) continue;
       ++w->semi_build_rows_kept;
     }
     const size_t rb = RowMemBytes(row);
