@@ -1319,6 +1319,47 @@ TEST(JitTest,
 
 constexpr uint8_t kSinglePackedColumn[] = {0};
 
+TEST(JitTest, PackedSelectionKeepsRawDoubleSemanticsAcrossSlices) {
+  using enum LambScalar::Kind;
+  using ValueType::kDouble;
+  const LambScalar predicate{{{kInput, 0, 0, {}, kDouble},
+                              {kInput, 1},
+                              {kBinary, 0, 1, BinaryOperation::kGreaterThan}}};
+  constexpr std::array<uint8_t, 2> columns{0, 1};
+  constexpr JitPackedLayout delta{8};
+  constexpr JitPackedLayout raw{64, std::endian::native == std::endian::big,
+                                false, true};
+  for (auto invalid :
+       {JitPackedLayout{64}, JitPackedLayout{32, false, false, true},
+        JitPackedLayout{64, false, true, true}}) {
+    EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
+        predicate, std::array{invalid, delta}, columns));
+  }
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
+      predicate, std::array{raw, raw}, columns));
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto kernel = JitInt64Kernels::CompilePackedSelection(
+      predicate, std::array{raw, delta}, columns);
+  ASSERT_TRUE(kernel);
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  const double words[] = {42.,   -0., 0.,
+                          -inf,  inf, std::numeric_limits<double>::quiet_NaN(),
+                          -0.25, 0.5, 7.};
+  const uint8_t codes[] = {1, 1, 0, 2, 0, 0, 1, 2};
+  const uint8_t nulls[] = {0, 0, 0, 0, 0, 0, 0, 1};
+  JitPackedInput inputs[] = {
+      {{reinterpret_cast<const uint8_t*>(words), sizeof(words)}, 1, nulls, 0},
+      {codes, 0, nullptr, -1}};
+  uint32_t rows[8]{};
+
+  ASSERT_EQ(kernel->RunPackedSelection(inputs, 8, nullptr, rows), 3U);
+  EXPECT_EQ(rows[0], 3U);
+  EXPECT_EQ(rows[1], 5U);
+  EXPECT_EQ(rows[2], 6U);
+  inputs[0].base = 1;
+  EXPECT_EQ(kernel->RunPackedSelection(inputs, 8, nullptr, rows), UINT64_MAX);
+}
+
 TEST(JitTest, PackedSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
   auto predicate = PredicateStage(BinaryOperation::kGreaterThan);
   EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(

@@ -690,16 +690,21 @@ OptK JitInt64Kernels::CompilePackedSelection(
     span<const uint8_t> input_columns) {
   if (layouts.empty() || layouts.size() > kMaxJitCols) return std::nullopt;
   for (const auto& layout : layouts)
-    if (layout.bits > 64) return std::nullopt;
+    if (layout.bits > 64 ||
+        (layout.raw_double && (layout.bits != 64 || layout.dictionary)))
+      return std::nullopt;
   array<ValueType, kMaxJitCols> used{};
   size_t inputs = 0;
   for (const auto& inst : predicate.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
-    if (!JitPackedLayout::Supports(inst.type) || inst.lhs != inputs ||
+    if (!JitPackedLayout::SupportsSelection(inst.type) || inst.lhs != inputs ||
         inputs >= input_columns.size() ||
         input_columns[inputs] >= layouts.size())
       return std::nullopt;
-    auto& type = used[input_columns[inputs++]];
+    const auto column = input_columns[inputs++];
+    if (layouts[column].raw_double != (inst.type == ValueType::kDouble))
+      return std::nullopt;
+    auto& type = used[column];
     if (type != ValueType::kNull && type != inst.type) return std::nullopt;
     type = inst.type;
   }
@@ -732,6 +737,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     key.push_back(static_cast<char>(layout.bits));
     key.push_back(static_cast<char>(layout.msb_first));
     key.push_back(static_cast<char>(layout.dictionary));
+    key.push_back(static_cast<char>(layout.raw_double));
   }
   // Input ordinals are dense so the existing program length delimits the map.
   // Length-prefix the optional filter and each projection in order.
@@ -813,7 +819,8 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
     const auto& layout = impl_->layouts[i];
     // Two 32-bit row counts and a width <= 64 fit in uint64_t.
     const uint64_t bytes = ((first_row + count) * layout.bits + 7) / 8;
-    if (bytes > codes.size()) return UINT64_MAX;
+    if (bytes > codes.size() || (layout.raw_double && base != 0))
+      return UINT64_MAX;
     auto& arg = args[i];
     arg = {codes.data(), nulls, dictionary.data(), base, first_row, bytes};
     if (layout.dictionary) {
@@ -2858,6 +2865,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           decoded[i] =
               EmitDictionaryLookup(u, col.entries, col.base, code, missing,
                                    layout.msb_first, &invalid_code);
+        } else if (layout.raw_double) {
+          decoded[i] = {code, missing, true};
         } else {
           decoded[i] = {u.Add(col.base, code), missing};
         }

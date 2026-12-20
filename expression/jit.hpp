@@ -87,9 +87,14 @@ struct JitPackedLayout {
   static constexpr bool Supports(ValueType type) noexcept {
     return type == ValueType::kInt64 || type == ValueType::kDate;
   }
+  static constexpr bool SupportsSelection(ValueType type) noexcept {
+    return Supports(type) || type == ValueType::kDouble;
+  }
   uint8_t bits{};
   bool msb_first{};
   bool dictionary{};
+  // A raw IEEE word can accompany encoded keys. No integer reconstruction.
+  bool raw_double{};
   bool operator==(const JitPackedLayout&) const = default;
 };
 

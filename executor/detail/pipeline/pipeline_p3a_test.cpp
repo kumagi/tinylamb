@@ -2629,7 +2629,7 @@ TEST(PipelineP3aTest,
 }
 
 void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
-                              bool dates = false) {
+                              bool dates = false, bool floating = false) {
   SCOPED_TRACE(scheme);
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
   ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", scheme);
@@ -2638,9 +2638,10 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
                         Database::Create("scan_for_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
   const auto type = dates ? ValueType::kDate : ValueType::kInt64;
-  const Schema schema("t", {Column("k0", ValueType::kInt64), Column("k1", type),
-                            Column("k2", type), Column("k4", ValueType::kInt64),
-                            Column("id", ValueType::kInt64)});
+  const Schema schema(
+      "t", {Column("k0", ValueType::kInt64), Column("k1", type),
+            Column("k2", type), Column("k4", ValueType::kInt64),
+            Column("id", floating ? ValueType::kDouble : ValueType::kInt64)});
   {
     auto writer = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
@@ -2662,7 +2663,9 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
       const Row row({key(6, 6),
                      typed(i % 11 ? Value(i % 3 ? 5 : 250) : Value()),
                      typed(key(-9000, 50000)), key(-1000000000, 1800000000),
-                     i % 13 ? Value(id) : Value()});
+                     i % 13 == 0 ? Value()
+                     : floating  ? Value(i % 5 ? 0.25 : -0.5)
+                                 : Value(id)});
       ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
     }
     ASSERT_SUCCESS(writer.PreCommit());
@@ -2692,8 +2695,8 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
   };
   for (const auto [col, keys] : {Case{0, 1}, Case{1, 1}, Case{2, 1}, Case{3, 1},
                                  Case{2, 2}, Case{2, 3}, Case{2, 4}}) {
-    if ((dates && (col != 2 || keys > 2)) || (lazy && col != 2) ||
-        (keys >= 3 && std::string_view(scheme) != "for"))
+    if ((floating && keys != 4) || (dates && (col != 2 || keys > 2)) ||
+        (lazy && col != 2) || (keys >= 3 && std::string_view(scheme) != "for"))
       continue;
     SCOPED_TRACE(keys);
     SCOPED_TRACE(static_cast<int>(widths[col]));
@@ -2727,20 +2730,22 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     if (keys >= 2) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k1"));
     if (keys >= 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
     if (keys == 4) {
-      // A full-width signed column and three different FOR widths.
+      // A raw numeric column and three different FOR widths.
       const auto* id = store->ResolveBlockColumn(0, 4, &transient);
       ASSERT_NE(id, nullptr);
       ASSERT_TRUE(id->HasRawIntCells());
       sum = BinaryExpressionExp(ColumnValueExp("id"), kAdd, sum);
     }
     const auto predicate =
-        dates ? BinaryExpressionExp(
-                    k, kLessThan,
-                    keys == 1 ? ConstantValueExp(Value::DateFromDays(0))
-                              : ColumnValueExp("k1"))
-              : BinaryExpressionExp(
-                    BinaryExpressionExp(sum, kAdd, k), kGreaterThan,
-                    ConstantValueExp(Value(keys == 1 ? 10 : 100010)));
+        dates
+            ? BinaryExpressionExp(k, kLessThan,
+                                  keys == 1
+                                      ? ConstantValueExp(Value::DateFromDays(0))
+                                      : ColumnValueExp("k1"))
+            : BinaryExpressionExp(
+                  BinaryExpressionExp(sum, kAdd, k), kGreaterThan,
+                  ConstantValueExp(floating ? Value(100011.125)
+                                            : Value(keys == 1 ? 10 : 100010)));
     std::vector<Expression> clauses{predicate};
     auto filter = relational_detail::CompileScanFilter(
         clauses, projected, nullptr, /*compile_residual=*/false);
@@ -2790,14 +2795,14 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
 
     if (keys != 4) continue;
     ASSERT_SUCCESS(scan.Reset(&ctx));
-    ASSIGN_OR_ASSERT_FAIL(bool, first, scan.NextBatch(&ctx, &batch, 37));
+    ASSIGN_OR_ASSERT_FAIL(bool, first, scan.NextBatch(&ctx, &batch, 7));
     ASSERT_TRUE(first);
     ASSERT_FALSE(batch.Empty());
     ASSERT_GT(expected.size(), batch.Size());
     size_t seen = batch.Size();
     auto writer = db->BeginContext();
-    const Row replacement(
-        {Value(6), Value(5), Value(-9000), Value(0), Value(-1)});
+    const Row replacement({Value(6), Value(5), Value(-9000), Value(0),
+                           floating ? Value(-1.) : Value(-1)});
     ASSERT_SUCCESS(table.Update(writer.txn_, expected.back().first, replacement)
                        .GetStatus());
     ASSERT_SUCCESS(writer.PreCommit());
@@ -2822,6 +2827,11 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     EXPECT_EQ(seen, expected.size());
   }
   ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(PipelineP3aTest, FlatDoubleAndPackedIntegersShareSelection) {
+  for (bool lazy : {false, true})
+    CheckProjectedPackedScan("for", lazy, false, true);
 }
 
 TEST(PipelineP3aTest, MixedPackedScanBoundsSpecializationsAndReusesLayouts) {
