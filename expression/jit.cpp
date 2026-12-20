@@ -40,6 +40,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
@@ -2261,12 +2262,16 @@ extern "C" int64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
 // A failure rejects the private output batch for ordered status replay.
 // 0 = result bits, 1 = SQL error, 2 = ABI failure, 3 = SQL NULL.
 extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
-                                            uint32_t target,
-                                            uint64_t* bits) noexcept {
+                                            uint32_t target, uint64_t* bits,
+                                            LambStageArena* arena) noexcept {
   try {
     auto result = TryCastNumericText(StageTextView(data, literal),
                                      static_cast<ValueType>(target));
-    if (!result.HasValue()) return 1;
+    if (!result.HasValue()) {
+      if (!MustAbortEvaluation(result.GetStatus())) return 1;
+      arena->RecordFailure(result.GetStatus().GetCode());
+      return 2;
+    }
     const auto& value = result.Value();
     if (value.type == ValueType::kDouble)
       *bits = std::bit_cast<uint64_t>(value.value.double_value);
@@ -2275,6 +2280,9 @@ extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
     else
       return 2;
     return 0;
+  } catch (const std::bad_alloc&) {
+    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
+    return 2;
   } catch (...) {
     return 2;
   }
@@ -2692,7 +2700,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 call_active(arg.is_null, failed), "cast_text",
                 [&]() -> Val* {
                   auto* sig = llvm::FunctionType::get(
-                      u.i64, {u.ptr, u.i32, u.i32, u.ptr}, false);
+                      u.i64, {u.ptr, u.i32, u.i32, u.ptr, u.ptr}, false);
                   auto* callee =
                       u.b.CreateIntToPtr(u.I64(reinterpret_cast<uintptr_t>(
                                              &TinylambCastNumericText)),
@@ -2700,7 +2708,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   return u.b.CreateCall(
                       sig, callee,
                       {arg.bits, u.I32(source.kind == kLiteral),
-                       u.I32(static_cast<uint32_t>(inst.type)), call_result});
+                       u.I32(static_cast<uint32_t>(inst.type)), call_result,
+                       fn->getArg(6)});
                 },
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));

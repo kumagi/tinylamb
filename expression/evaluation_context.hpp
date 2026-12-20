@@ -13,6 +13,14 @@
 
 namespace tinylamb {
 
+// SQL error handlers cannot recover from cancellation or exhausted resources.
+[[nodiscard]] inline bool MustAbortEvaluation(const Status& status) {
+  const auto code = status.GetCode();
+  return code == Status::kQueryCanceled ||
+         code == Status::kMemoryLimitExceeded || code == Status::kTooBigData ||
+         code == Status::kNoSpace;
+}
+
 class AggregateExpression;
 struct Row;
 class Schema;

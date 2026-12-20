@@ -2036,6 +2036,7 @@ class FakeEvaluationContext : public EvaluationContext {
   StatusOr<std::vector<Value>> RunSubquery(const SelectStatement& /*statement*/,
                                            const Row* /*outer_row*/) override {
     ++subquery_calls_;
+    if (!subquery_status.ok()) return subquery_status;
     if (next_result_ < results_.size()) {
       return {results_[next_result_++]};
     }
@@ -2051,12 +2052,38 @@ class FakeEvaluationContext : public EvaluationContext {
 
   std::vector<std::pair<std::string, int>> registered{};
   int subquery_calls_{0};
+  Status subquery_status = Status::kSuccess;
   Status registration_status = Status::kSuccess;
 
  private:
   std::vector<std::vector<Value>> results_{};
   size_t next_result_{0};
 };
+
+TEST(ExpressionTest, ErrorHandlersPropagateResourceFailures) {
+  const Schema schema("s", {Column("i", ValueType::kInt64)});
+  const Row row({Value(7)});
+  const auto query = QueryExpressionExp(std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression("v")},
+      std::vector<std::string>{"t"}, nullptr));
+  const auto safe = CastExpressionExp(query, "INT64", true);
+  const auto recover = FunctionCallExp("iferror", {safe, query});
+
+  for (auto code : {Status::kMemoryLimitExceeded, Status::kQueryCanceled,
+                    Status::kTooBigData, Status::kNoSpace}) {
+    for (const auto& expression :
+         {safe, recover, FunctionCallExp("iserror", {recover}),
+          FunctionCallExp("nulliferror", {safe})}) {
+      FakeEvaluationContext context;
+      context.subquery_status = code;
+
+      const auto result = expression->TryEvaluate(row, schema, context);
+
+      EXPECT_EQ(result.GetStatus(), code);
+      EXPECT_EQ(context.subquery_calls_, 1);
+    }
+  }
+}
 
 TEST(ExpressionTest, UnsignedDateAdditionChecksBothOperandOrders) {
   const Value date = Value::DateFromDays(0);

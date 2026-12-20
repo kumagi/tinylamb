@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -11,6 +12,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
@@ -29,6 +31,8 @@ StatusOr<Value> TryEvaluateProtected(  // NOLINT(misc-no-recursion)
     const CteMap& ctes) {
   try {
     return TryEvaluate(expression, scope, aggregates, context, ctes);
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
   } catch (const std::exception& error) {
     return StatusError(StatusCode::kInvalidArgument, error.what());
   }
@@ -206,6 +210,8 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       }
       const TypeTag target = PromotedBranchType(scope, call.Args());
       StatusOr<Value> attempt = eval_prot(call.Args()[0]);
+      if (!attempt.HasValue() && MustAbortEvaluation(attempt.GetStatus()))
+        return attempt.GetStatus();
       if (attempt.HasValue()) {
         return NormalizeBranchValue(attempt.MoveValue(), target);
       }
@@ -216,13 +222,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       if (call.Args().size() != 1) {
         return err_arg("ISERROR requires 1 argument");
       }
-      return Value(!eval_prot(call.Args()[0]).HasValue());
+      StatusOr<Value> attempt = eval_prot(call.Args()[0]);
+      if (!attempt.HasValue() && MustAbortEvaluation(attempt.GetStatus()))
+        return attempt.GetStatus();
+      return Value(!attempt.HasValue());
     }
     case ScalarFunctionId::kNulliferror: {
       if (call.Args().size() != 1) {
         return err_arg("NULLIFERROR requires 1 argument");
       }
       StatusOr<Value> attempt = eval_prot(call.Args()[0]);
+      if (!attempt.HasValue() && MustAbortEvaluation(attempt.GetStatus()))
+        return attempt.GetStatus();
       return attempt.HasValue() ? std::move(attempt) : StatusOr<Value>(Value());
     }
     case ScalarFunctionId::kInternalBetween: {

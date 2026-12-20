@@ -2631,6 +2631,7 @@ TEST(HighProgramTest, TextCastFilterRebindsLiteralSlicesAcrossInvocations) {
   LambProjectionStage::Bound bound{};
   const auto stage = LambFilterStage::Match(predicate("0"), schema);
   ASSERT_TRUE(stage);
+  ASSERT_TRUE(stage->predicate->program.NeedsArena());
   bound.stage = *stage->predicate;
 
   for (bool native : {false, true}) {

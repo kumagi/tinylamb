@@ -242,6 +242,9 @@ struct LambScalar {
   [[nodiscard]] bool NeedsArena() const noexcept {
     for (size_t i = 0; i < code.size(); ++i) {
       const auto& inst = code[i];
+      if (IsCast(inst.kind) && inst.lhs < i &&
+          code[inst.lhs].type == ValueType::kVarChar)
+        return true;
       if (!SliceInput(inst.type)) continue;
       if (inst.kind == Kind::kCallBuiltin) return true;
       if (i && (MaterializeLiteral(i - 1, i) ||

@@ -9,6 +9,7 @@
 
 #include "executor/detail/high_program.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/jit.hpp"
 
 namespace tinylamb {
@@ -19,9 +20,7 @@ class BatchExpression {
  public:
   // Tolerant conjunct replay suppresses SQL errors only.
   [[nodiscard]] static bool MustAbort(const Status& status) {
-    return status == Status::kQueryCanceled ||
-           status == Status::kMemoryLimitExceeded ||
-           status == Status::kTooBigData;
+    return MustAbortEvaluation(status);
   }
   // Bind once against the physical ordinals. Stage formation and promotion
   // are caller decisions, independent of the choice of scalar evaluator.

@@ -2110,7 +2110,8 @@ StatusOr<CT> ShiftTz(CT ct, SV tz, bool at_utc, bool subtract = false) {
 }
 ValOr EvalCastVector(const string& name, const Vals& av, bool safe) {
   auto fail = [&](Status err) -> ValOr {
-    return safe ? ValOr(Value{}) : ValOr(std::move(err));
+    if (safe && !MustAbortEvaluation(err)) return Value{};
+    return err;
   };
   TRY(CheckArity(av, 2, name));
   FAIL_IF(av[1].IsNull() || !IsInt(av[1]),
@@ -5639,23 +5640,22 @@ ValOr EvalCall(const FunctionCallExpression& call, EvalArgFn&& eval_arg,
     LET(Value, taken, eval_arg(a[cond.Truthy() ? 1 : 2]));
     return NormalizeIfBranch(std::move(taken), prom(1));
   }
-  if (id == SF::kIferror) {
-    FAIL_IF(a.size() != 2, "IFERROR requires 2 arguments");
-    auto att = eval_arg(a[0]);
-    if (!att.HasValue()) {
-      LET(Value, fb, eval_arg(a[1]));
-      return NormalizeIfBranch(std::move(fb), prom(0));
-    }
-    return NormalizeIfBranch(att.MoveValue(), prom(0));
-  }
-  if (id == SF::kIserror) {
-    FAIL_IF(a.size() != 1, "ISERROR requires 1 argument");
-    return Value(ToI64(eval_arg(a[0]).HasValue() ? 0 : 1));
-  }
-  if (id == SF::kNulliferror) {
-    FAIL_IF(a.size() != 1, "NULLIFERROR requires 1 argument");
-    auto r = eval_arg(a[0]);
-    return r.HasValue() ? std::move(r) : ValOr(Value());
+  if (In(id, SF::kIferror, SF::kIserror, SF::kNulliferror)) {
+    FAIL_IF(id == SF::kIferror && a.size() != 2,
+            "IFERROR requires 2 arguments");
+    FAIL_IF(id == SF::kIserror && a.size() != 1, "ISERROR requires 1 argument");
+    FAIL_IF(id == SF::kNulliferror && a.size() != 1,
+            "NULLIFERROR requires 1 argument");
+    auto result = eval_arg(a[0]);
+    if (!result.HasValue() && MustAbortEvaluation(result.GetStatus()))
+      return result.GetStatus();
+    if (id == SF::kIserror) return Value(ToI64(!result.HasValue()));
+    if (id == SF::kNulliferror)
+      return result.HasValue() ? result.MoveValue() : Value();
+    if (result.HasValue())
+      return NormalizeIfBranch(result.MoveValue(), prom(0));
+    LET(Value, fb, eval_arg(a[1]));
+    return NormalizeIfBranch(std::move(fb), prom(0));
   }
   if (In(id, SF::kIfnull, SF::kCoalesce)) {
     FAIL_IF(id == SF::kIfnull && a.size() != 2, "IFNULL requires 2 arguments");

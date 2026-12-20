@@ -6,6 +6,13 @@
 for scalar SQL expressions. Any fast path must produce the same `Value` results
 for the rows and types it claims to support.
 
+`SAFE_CAST` can suppress conversion errors. `IFERROR`, `NULLIFERROR` and
+`ISERROR` can handle SQL errors in the protected argument. All must propagate
+cancellation, exhausted memory, exhausted spill space and oversized items
+according to [MustAbortEvaluation](../expression/evaluation_context.hpp).
+The text-to-number JIT helper records these failures in the invocation arena
+before returning to the caller. Check that status before replaying a batch.
+
 ## Batch evaluation
 
 `Selection`, `Projection` and computed compact aggregate keys share [BatchExpression](../executor/detail/batch_expression.hpp).

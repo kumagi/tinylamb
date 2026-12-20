@@ -30,6 +30,9 @@ class LambStageArena {
   ~LambStageArena() { Reset(); }
 
   [[nodiscard]] Status GetStatus() const { return status_; }
+  void RecordFailure(StatusCode code) noexcept {
+    if (status_ == StatusCode::kSuccess) status_ = code;
+  }
   // No descriptor from this lane may escape. Retain a single charged slab.
   // With multiple slabs, release them together so Cursor predicts new growth
   // exactly and the grant never pays twice for a reused slab.
@@ -55,7 +58,7 @@ class LambStageArena {
   [[nodiscard]] const StringSlice* BorrowResult(
       const StatusOr<std::string_view>& text) noexcept {
     if (text.HasValue()) return Borrow(text.Value());
-    if (status_ == StatusCode::kSuccess) status_ = text.GetStatus().GetCode();
+    RecordFailure(text.GetStatus().GetCode());
     return nullptr;
   }
 

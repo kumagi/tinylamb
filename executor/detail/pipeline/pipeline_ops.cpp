@@ -4448,7 +4448,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               const auto lhs = view(left, inst.lhs);
               if (LambScalar::IsCast(inst.kind)) {
                 auto parsed = TryCastNumericText(lhs, inst.type);
-                if (!parsed.HasValue() && inst.kind == kSafeCast)
+                if (!parsed.HasValue() && inst.kind == kSafeCast &&
+                    !MustAbortEvaluation(parsed.GetStatus()))
                   return Value();
                 return parsed;
               }

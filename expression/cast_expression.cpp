@@ -28,6 +28,7 @@
 #include "common/digest.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/expression.hpp"
 #include "expression/json_text.hpp"
 #include "expression/proto_schema.hpp"
@@ -1600,7 +1601,9 @@ SOV TryCastNumericText(SV text, ValueType target) try {
 SOV TryCastValue(const Value& val, const std::string& type_name,
                  ValueType target_type, bool safe) {
   SOV casted = TryCastValueCore(val, type_name, target_type);
-  return (!casted.HasValue() && safe) ? SOV(Value()) : casted;
+  if (safe && !casted.HasValue() && !MustAbortEvaluation(casted.GetStatus()))
+    return Value();
+  return casted;
 }
 CastExpression::CastExpression(Expression child, std::string target_type_name,
                                bool return_null_on_error)
