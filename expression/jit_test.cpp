@@ -556,9 +556,12 @@ TEST(JitTest, DateLeavesOnlyFeedComparisonsAndNullTests) {
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kLessThan, other, kDate));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, other));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, kDate, other));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kIsDistinctFrom, kDate, other));
+    EXPECT_FALSE(
+        LambScalar::BinaryResult(Op::kIsNotDistinctFrom, other, kDate));
   }
   for (auto op : {Op::kAdd, Op::kSubtract, Op::kMultiply, Op::kDivide, Op::kAnd,
-                  Op::kIsDistinctFrom})
+                  Op::kLike})
     EXPECT_FALSE(LambScalar::BinaryResult(op, kDate, kDate));
   for (auto op : {U::kMinus, U::kBitwiseNot, U::kIsTrue, U::kNot})
     EXPECT_FALSE(LambScalar::UnaryResult(op, kDate));
@@ -626,9 +629,9 @@ TEST(JitTest, DateComparisonsAndNullTestsMatchAstOnSelectedRows) {
     EXPECT_EQ(selected, kept);
   };
 
-  for (auto op :
-       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
-        Op::kGreaterThan, Op::kGreaterThanEquals}) {
+  for (auto op : {Op::kEquals, Op::kNotEquals, Op::kLessThan,
+                  Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
+                  Op::kIsDistinctFrom, Op::kIsNotDistinctFrom}) {
     SCOPED_TRACE(static_cast<int>(op));
     const LambScalar::Inst compare{kBinary, 0, 1, op};
     check({{date, {kInput, 1, 0, {}, kDate}, compare}}, nullptr);
@@ -678,9 +681,11 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
     const LambScalar::Input inputs[] = {input(lhs), input(rhs)};
     for (auto op : {Op::kAdd, Op::kSubtract, Op::kMultiply, Op::kEquals,
                     Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
-                    Op::kGreaterThan, Op::kGreaterThanEquals}) {
+                    Op::kGreaterThan, Op::kGreaterThanEquals,
+                    Op::kIsDistinctFrom, Op::kIsNotDistinctFrom}) {
       SCOPED_TRACE(static_cast<int>(op));
-      const auto type = IsComparison(op) ? kInt64 : kDouble;
+      const auto type =
+          LambScalar::IsComparisonPredicate(op) ? kInt64 : kDouble;
       LambScalar program{{{kInput, 0, 0, {}, lhs},
                           {kInput, 1, 0, {}, rhs},
                           {kBinary, 0, 1, op, type}}};
@@ -693,13 +698,14 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
       std::vector<uint32_t> expected;
       for (uint32_t lane = 0; lane < count; ++lane) {
         auto i = selection[lane];
-        ASSERT_EQ(missing[lane], i == 6);
-        if (missing[lane]) continue;
         auto cell = [&](ValueType t) {
+          if (i == 6) return Value();
           return t == kDouble ? Value(doubles[i]) : Value(integers[i]);
         };
         auto result = TryEvaluateBinary(op, cell(lhs), cell(rhs));
         ASSERT_TRUE(result.HasValue());
+        ASSERT_EQ(missing[lane], result.Value().IsNull());
+        if (missing[lane]) continue;
         ASSERT_EQ(result.Value().type, type);
         if (type == kDouble) {
           const auto d = result.Value().value.double_value;
@@ -713,7 +719,7 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
           if (result.Value().Truthy()) expected.push_back(lane);
         }
       }
-      if (IsComparison(op)) {
+      if (LambScalar::IsComparisonPredicate(op)) {
         auto filter = JitInt64Kernels::CompileSelection(program);
         ASSERT_TRUE(filter);
         ASSERT_EQ(filter->RunSelection(inputs, nullptr, selection, count, rows),
@@ -875,7 +881,7 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
   invalid.code[2].op = Op::kEquals;
   EXPECT_FALSE(invalid.Valid());
   invalid = test;
-  invalid.code.back().op = Op::kIsNotDistinctFrom;
+  invalid.code.back().op = Op::kLike;
   EXPECT_FALSE(invalid.Valid());
   const auto arithmetic = AffineStage();
   EXPECT_FALSE(arithmetic.IsPredicate());
@@ -891,9 +897,9 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
   int64_t output[6]{};
   uint8_t missing[6]{};
   uint32_t rows[6]{};
-  for (auto op :
-       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
-        Op::kGreaterThan, Op::kGreaterThanEquals}) {
+  for (auto op : {Op::kEquals, Op::kNotEquals, Op::kLessThan,
+                  Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
+                  Op::kIsDistinctFrom, Op::kIsNotDistinctFrom}) {
     test.code.back().op = op;
     auto select = JitInt64Kernels::CompileSelection(test);
     auto project = JitInt64Kernels::CompileStage(test);
@@ -909,10 +915,11 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
     std::array<uint32_t, 5> expected{};
     for (uint32_t lane = 0; lane < 5; ++lane) {
       const auto i = selection[lane];
-      ASSERT_EQ(missing[lane], i == 2);
-      if (missing[lane]) continue;
-      auto result = TryEvaluateBinary(op, Value(x[i] + delta), Value(y[i]));
+      auto result = TryEvaluateBinary(op, Value(x[i] + delta),
+                                      i == 2 ? Value() : Value(y[i]));
       ASSERT_TRUE(result.HasValue());
+      ASSERT_EQ(missing[lane], result.Value().IsNull());
+      if (missing[lane]) continue;
       EXPECT_EQ(output[lane], result.Value().Truthy());
       if (output[lane]) expected[n++] = lane;
     }

@@ -39,6 +39,7 @@
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/data_chunk.hpp"
@@ -546,6 +547,8 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
         Row({Value(2.5), Value(std::numeric_limits<double>::quiet_NaN())}),
         Row({Value(std::numeric_limits<double>::quiet_NaN()),
              Value(std::numeric_limits<double>::quiet_NaN())}),
+        Row({Value(std::numeric_limits<double>::quiet_NaN()),
+             Value(std::bit_cast<double>(uint64_t{0xfff8000000000002ULL}))}),
         Row({Value(std::numeric_limits<double>::quiet_NaN()), Value()}),
         Row({Value(), Value(std::numeric_limits<double>::quiet_NaN())}),
         Row({Value(std::numeric_limits<double>::infinity()),
@@ -581,6 +584,47 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
             {{"ast", EvaluateAst(predicate, family.rows[r], *family.schema)},
              {"bytecode",
               EvaluateBytecode(program, *family.schema, family.rows[r])}});
+      }
+      if (LambScalar::IsDistinct(op) &&
+          family.schema->GetColumn(0).Type() != ValueType::kVarChar) {
+        SCOPED_TRACE(std::string(family.type) + "/" + op_name);
+        auto stage = LambFilterStage::Match(predicate, *family.schema);
+        ASSERT_TRUE(stage && stage->predicate);
+        DataChunk input(*family.schema);
+        for (const auto& row : family.rows) input.Append(row);
+        LambProjectionStage::Bound bound{*stage->predicate, {}, {}};
+
+        auto check = [&](const ColumnVector& result) {
+          ASSERT_EQ(result.Size(), family.rows.size());
+          for (size_t r = 0; r < family.rows.size(); ++r) {
+            auto expected =
+                predicate->TryEvaluate(family.rows[r], *family.schema);
+            ASSERT_TRUE(expected.HasValue());
+            auto value = result.ValueAt(r);
+            ASSERT_FALSE(value.IsNull());
+            EXPECT_EQ(value.Truthy(), expected.Value().Truthy()) << r;
+          }
+        };
+        for (bool compile : {false, true}) {
+          if (compile)
+            bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+          bool attempted = false;
+          auto actual = bound.Evaluate(input, *family.schema, &attempted);
+
+          ASSERT_TRUE(actual.HasValue());
+          EXPECT_EQ(attempted, compile && JitInt64Kernels::Available());
+          check(actual.Value());
+        }
+        if (JitInt64Kernels::Available() &&
+            family.schema->GetColumn(0).Type() == ValueType::kDouble) {
+          ASSERT_TRUE(program);
+          auto jit =
+              JitBranchlessProgram::CompileForChunk(*program, *family.schema);
+          ASSERT_TRUE(jit);
+          ColumnVector result;
+          ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &result));
+          check(result);
+        }
       }
       // NOT-wrapped predicates pin the not_comparison rewrite end to end:
       // production evaluates the REWRITTEN tree (the optimizer folds

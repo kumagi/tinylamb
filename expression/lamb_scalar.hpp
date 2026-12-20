@@ -54,12 +54,19 @@ struct LambScalar {
   [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
     return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
   }
+  [[nodiscard]] static bool IsDistinct(BinaryOperation op) noexcept {
+    return op == BinaryOperation::kIsDistinctFrom ||
+           op == BinaryOperation::kIsNotDistinctFrom;
+  }
+  [[nodiscard]] static bool IsComparisonPredicate(BinaryOperation op) noexcept {
+    return IsComparison(op) || IsDistinct(op);
+  }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
     if (inst.kind == Kind::kUnary)
       return inst.unary != UnaryOperation::kMinus &&
              inst.unary != UnaryOperation::kBitwiseNot;
     return inst.kind == Kind::kBinary &&
-           (IsComparison(inst.op) || IsLogical(inst.op));
+           (IsComparisonPredicate(inst.op) || IsLogical(inst.op));
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     for (const auto& inst : code)
@@ -96,14 +103,15 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
-    if (lhs == kDate && rhs == kDate && IsComparison(op)) return kInt64;
+    if (lhs == kDate && rhs == kDate && IsComparisonPredicate(op))
+      return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     if (IsLogical(op)) {
       if (lhs != kInt64 || rhs != kInt64) return {};
       return kInt64;
     }
-    if (IsComparison(op)) return kInt64;
+    if (IsComparisonPredicate(op)) return kInt64;
     if (op == BinaryOperation::kDivide) return kDouble;
     if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
         op != BinaryOperation::kMultiply)

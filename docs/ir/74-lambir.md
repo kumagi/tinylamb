@@ -898,6 +898,8 @@ LLVM 無効時、混在型、定数列、符号の不一致、ビットマップ
 
 **選択と複数出力の射影の融合。** `RunLambPipeline` は数値述語の唯一の利用者が直後の射影で、出力が一つ以上の SSA 計算列とゼロ個以上の直接参照列からなり、どちらも共有 CTE や子領域を持たない場合、射影の `filter_origin` に比較の生成元を記録する。領域の追加時は生成元の領域番号も移し、`VerifyLamb` で入力辺と照合する。EXPLAIN の `select_project=%N.1` は融合候補を示す。走査に吸収された比較は融合しない。実行時にも隣接する `FilterOp` と `ProjectOp` の生成元、束縛済みの式と入力スキーマを照合する。
 
+P5d では符号付き INT64 と DOUBLE の比較（混合を含む）、DATE 同士の比較に `IS DISTINCT FROM` と `IS NOT DISTINCT FROM` を追加した。LambScalar から選択・射影・集約引数に共通の真偽値を生成する。型なしの NULL 定数や文字列比較は従来の式評価で処理する。
+
 P5d の固定幅の入力に DATE を追加した。DATE 同士の比較と NULL 判定は通常 SSA と LLVM の両方で扱い、リテラルは実行ごとに束縛する。
 
 P6 の先行実装では TLCS の符号付き INT64 の定数と 1・2・4 バイト FOR を狭幅で保持し、単一列の選択を同じ生成器に接続した。PAX の Plain・Const・ForBp・BitWeave は SubRegion ごとにビット幅とビット順を正規化し、同じ選択 ABI を使う。ブロックを遅延読み込みする場合も述語列を先に解決し、選択済みの行だけを残りの列から集める。TLCS の狭幅辞書と PAX の Dict・OpDict も INT64 の選択に対応した。RLE はスライス内の連続区間を定数として束縛し、追加のカーネルを生成しない。辞書の実行バッチは `lamb_dict_jit_batches`、RLE は `lamb_rle_jit_batches`、それ以外の圧縮入力は `lamb_for_jit_batches` で区別する。複数列、集約への拡張は残る。

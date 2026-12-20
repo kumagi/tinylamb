@@ -979,7 +979,7 @@ bool IsSupportedBranchlessUnary(UO op) noexcept {
 }
 bool IsSupportedBranchlessDoubleBinary(BO op) noexcept {
   return op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply ||
-         op == BO::kDivide || IsComparison(op);
+         op == BO::kDivide || LambScalar::IsComparisonPredicate(op);
 }
 bool IsSupportedBranchlessDoubleUnary(UO op) noexcept {
   return op == UO::kMinus || op == UO::kIsNull || op == UO::kIsNotNull;
@@ -1195,11 +1195,9 @@ optional<ValidatedProgram> ValidateBytecode(const BytecodeProgram& program,
       if (op == kBinaryInt64) {
         out.has_fallible_ops = true;
       }
-      const bool op_ok =
-          op == kBinaryInt64
-              ? IsSupportedBranchlessBinary(in.binary)
-              : (IsComparison(in.binary) || in.binary == BO::kIsDistinctFrom ||
-                 in.binary == BO::kIsNotDistinctFrom);
+      const bool op_ok = op == kBinaryInt64
+                             ? IsSupportedBranchlessBinary(in.binary)
+                             : LambScalar::IsComparisonPredicate(in.binary);
       if (op_ok) {
         if (!live) {
           ok = true;
@@ -1220,17 +1218,15 @@ optional<ValidatedProgram> ValidateBytecode(const BytecodeProgram& program,
       }
     } else if (op == kBinaryDouble) {
       out.has_double_ops = true;
-      if (!IsComparison(in.binary)) {
-        out.has_fallible_ops = true;
-      }
+      const bool predicate = LambScalar::IsComparisonPredicate(in.binary);
+      if (!predicate) out.has_fallible_ops = true;
       if (IsSupportedBranchlessDoubleBinary(in.binary)) {
         if (!live) {
           ok = true;
         } else if (d >= 2 && is_numeric(cur[d - 2].kind) &&
                    is_numeric(cur[d - 1].kind)) {
           cur.pop_back();
-          cur.back() = {
-              IsComparison(in.binary) ? SlotKind::kInt : SlotKind::kDouble, 0};
+          cur.back() = {predicate ? SlotKind::kInt : SlotKind::kDouble, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1858,6 +1854,15 @@ SsaLane EmitUnarySsa(IrUnit& u, UO op, const SsaLane& c, bool checked,
   return {u.Z64((op == kIsNotTrue || op == kIsNotFalse) ? u.Not(hit) : hit),
           BFalse(u)};
 }
+// SQL distinctness is total. Neither operand's payload is observable
+// when its null bit is set.
+SsaLane EmitDistinctSsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
+                        Val* equal) {
+  auto* same =
+      u.Sel(u.Or(l.is_null, r.is_null), u.And(l.is_null, r.is_null), equal);
+  return {u.Z64(op == BO::kIsNotDistinctFrom ? same : u.Not(same)), BFalse(u)};
+}
+
 SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
                       bool checked, Val** err) {
   using enum BO;
@@ -1881,11 +1886,8 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
                                      u.And(lt, r.is_null))
                               : u.And(u.Not(rb), en)};
   }
-  if (op == kIsDistinctFrom || op == kIsNotDistinctFrom) {
-    Val* eq =
-        u.Or(u.And(l.is_null, r.is_null), u.And(nn, u.Eq(l.bits, r.bits)));
-    return {u.Z64(op == kIsNotDistinctFrom ? eq : u.Not(eq)), BFalse(u)};
-  }
+  if (LambScalar::IsDistinct(op))
+    return EmitDistinctSsa(u, op, l, r, u.Eq(l.bits, r.bits));
   if (op == kAdd || op == kSubtract || op == kMultiply) {
     if (checked) {
       const Intr::ID id = op == kAdd        ? Intr::sadd_with_overflow
@@ -2148,6 +2150,14 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
   Ty* f64 = u.b.getDoubleTy();
   Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en);
   Val *lf = EmitLaneToF64(u, l), *rf = EmitLaneToF64(u, r);
+  if (LambScalar::IsDistinct(op)) {
+    // EvalDistinctBinary groups all NaNs together, regardless of payload.
+    // Ordered equality handles signed zeros and equal infinities.
+    auto* both_nan =
+        u.And(u.b.CreateFCmpUNO(lf, lf), u.b.CreateFCmpUNO(rf, rf));
+    return EmitDistinctSsa(u, op, l, r,
+                           u.Or(u.b.CreateFCmpOEQ(lf, rf), both_nan));
+  }
   if (IsComparison(op)) {
     Val* cmp = nullptr;
     switch (op) {
