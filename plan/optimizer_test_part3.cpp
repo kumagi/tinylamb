@@ -262,7 +262,6 @@ TEST_F(OptimizerTest, CommonEqualityInEveryOrBranchBecomesJoinKey) {
 
   OptimizerOptions options = OptimizerOptions::Default();
   options.expression_rules.Remove("factor_or_common_and");
-  options.expression_rules.Remove("boolean_filter_pullup");
   options.expression_rules.Remove("distribute_or_over_and_budgeted");
   options.disabled_implementation_rules = {"merge_join", "index_join",
                                            "nested_loop_join", "cross_join"};
@@ -305,7 +304,6 @@ TEST_F(OptimizerTest, EqualityMissingFromOneOrBranchDoesNotBecomeJoinKey) {
 
   OptimizerOptions options = OptimizerOptions::Default();
   options.expression_rules.Remove("factor_or_common_and");
-  options.expression_rules.Remove("boolean_filter_pullup");
   options.expression_rules.Remove("distribute_or_over_and_budgeted");
   options.disabled_implementation_rules = {"merge_join", "index_join"};
   ASSIGN_OR_ASSERT_FAIL(Plan, plan,

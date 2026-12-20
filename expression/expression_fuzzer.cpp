@@ -358,9 +358,8 @@ const ExpressionRuleSet& BytecodeMirrorValueRules() {
           "xor_boolean_identity", "xor_to_or_and_not", "and_idempotent",
           "or_idempotent", "absorption_and", "absorption_or",
           "absorption_and_reversed", "absorption_or_reversed",
-          "factor_or_common_and", "boolean_filter_pullup", "identity_add_zero",
-          "identity_subtract_zero", "identity_multiply_one",
-          "identity_divide_one"}) {
+          "factor_or_common_and", "identity_add_zero", "identity_subtract_zero",
+          "identity_multiply_one", "identity_divide_one"}) {
       r.Remove(name);
     }
     return r;
