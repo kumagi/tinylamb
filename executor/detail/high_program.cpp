@@ -1749,9 +1749,19 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
   AnalyzeLiveness();
   AnalyzeOrder();
   PlanConsumerHints(edit);
+  BindScalarStages(&edit);
+  for (size_t i = 0; i < nodes_.size(); ++i)
+    nodes_[i].working_set_bytes = WorkingSet(*this, i);
+  status_ = VerifyLamb(nodes_, output_);
+}
+
+void HighProgram::BindScalarStages(const LambEditor* edit) {
   for (auto& node : nodes_) {
     if (node.op == HighOp::kMap && node.inputs.size() == 1 &&
         node.projection.empty()) {
+      const auto prior = node.ProjectionStage();
+      if (prior && prior->masked_call) continue;
+      if (prior) node.attrs = std::monostate{};
       const auto& schema = nodes_[node.inputs.front().producer].schema;
       auto projection = MatchProjection(node.columns, schema, &node);
       if (!projection.items.empty()) {
@@ -1759,24 +1769,24 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
             std::make_shared<LambProjectionStage>(std::move(projection));
         const size_t src = node.inputs.front().producer;
         const auto& filter = nodes_[src];
+        // Region binding preserves the data-flow edges. Only a previously
+        // proved single-use selection can remain fused after rebinding.
+        const bool single = edit ? edit->Users(src).size() == 1
+                                 : prior && prior->filter_origin.has_value();
         if (CoversProjection(*stage, node, schema) && !node.shared_cte &&
-            !filter.shared_cte && edit.Users(src).size() == 1 &&
-            filter.FilterStage() && filter.regions.empty() &&
-            node.regions.empty())
+            !filter.shared_cte && single && filter.FilterStage() &&
+            filter.regions.empty() && node.regions.empty())
           stage->filter_origin = filter.origin;
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
       }
     }
-    if (node.op == HighOp::kFilter && !node.predicate_enforced &&
+    if (edit && node.op == HighOp::kFilter && !node.predicate_enforced &&
         node.inputs.size() == 1) {
       if (auto filter = LambFilterStage::Match(
               node.predicate, nodes_[node.inputs.front().producer].schema))
         node.attrs = LambStage{node.inputs.front().Rows(), *filter};
     }
   }
-  for (size_t i = 0; i < nodes_.size(); ++i)
-    nodes_[i].working_set_bytes = WorkingSet(*this, i);
-  status_ = VerifyLamb(nodes_, output_);
 }
 
 LambEvaluation HighProgram::Effects(size_t id) const {

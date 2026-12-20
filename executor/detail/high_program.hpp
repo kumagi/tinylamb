@@ -744,6 +744,7 @@ class HighProgram {
   } passes_;
   void BindInstructions();
   void AnalyzeLiveness();
+  void BindScalarStages(const LambEditor* edit);
   void AnalyzeOrder();
   void PlanConsumerHints(const LambEditor& edit);
   void Propagate(LambOp& node);

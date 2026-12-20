@@ -6299,16 +6299,23 @@ TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
                                                ValueType::kInt64, nullptr));
       return std::make_shared<HighProgram>(std::move(body));
     };
-    return PipelineLowering::Bind(Input("t"), ctx, {}, {caller}, scope);
+    auto mixed = std::make_shared<ProjectionPlan>(
+        Input("t"),
+        std::vector<NamedExpression>{{"unused", ConstantValueExp(Value(42))},
+                                     {"s", ColumnName("t.s")},
+                                     {"x", ColumnName("t.x")}});
+    return PipelineLowering::Bind(mixed, ctx, {}, {caller}, scope);
   }();
 
   ASSERT_SUCCESS(query.program.GetStatus());
   const auto code = query.program.Instructions();
-  ASSERT_EQ(code.size(), 4U);
-  EXPECT_EQ(query.program.Output().producer, 1U);
+  ASSERT_EQ(code.size(), 5U);
+  EXPECT_EQ(query.program.Output().producer, 2U);
   EXPECT_EQ(code[0].live, HighProgram::Mask({0, 0, 1}));
-  EXPECT_EQ(code[1].regions.at(0).root, 3U);
-  EXPECT_EQ(code[3].inputs.at(0).producer, 2U);
+  EXPECT_EQ(code[1].live, HighProgram::Mask({0, 0, 1}));
+  EXPECT_FALSE(code[1].ProjectionStage());
+  EXPECT_EQ(code[2].regions.at(0).root, 4U);
+  EXPECT_EQ(code[4].inputs.at(0).producer, 3U);
   for (int run = 0; run < 2; ++run) {
     PipelineGraph graph;
     ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));

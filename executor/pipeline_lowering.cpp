@@ -1388,6 +1388,9 @@ void HighProgram::BindRegions(TransactionContext& ctx,
                   rg::any_of(nodes_, [](const LambOp& n) {
                     return !n.regions.empty();
                   }))) {
+    // Binding captures replaces conservative all-column demand with exact uses.
+    AnalyzeLiveness();
+    BindScalarStages(nullptr);
     // Form masked calls only after their capture sets are bound.
     for (auto& node : nodes_) {
       if (node.regions.empty() || node.inputs.size() != 1 || node.Stage())
@@ -1399,7 +1402,6 @@ void HighProgram::BindRegions(TransactionContext& ctx,
         node.attrs = LambStage{edge.Rows(), std::move(stage)};
       }
     }
-    AnalyzeLiveness();
     status_ = VerifyLamb(nodes_, output_);
   }
 }
