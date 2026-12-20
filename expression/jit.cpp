@@ -2309,53 +2309,61 @@ Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
   return u.Phi2(u.i64, u.I64(1), hit, u.I64(0), miss);
 }
 
-// Each supported result is nonnegative. Reserve -1 for a SQL error and
-// -2 for ordered replay of a failed runtime invocation.
-extern "C" int64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
-                                        const void* lhs,
-                                        const void* rhs) noexcept {
+// Fixed-width calls return a tag separately from the result word. No bit
+// pattern (including -1 or -2) is reserved. Only SQL failures are catchable.
+// Without an arena, rejecting the private batch requests ordered replay.
+template <class Invoke>
+uint64_t FixedResult(ValueType expected, uint64_t* bits, LambStageArena* arena,
+                     Invoke&& invoke) noexcept {
+  auto reject = [arena](StatusCode code) -> uint64_t {
+    if (arena) arena->RecordFailure(code);
+    return 2;
+  };
   try {
-    auto result = ExecuteSliceBuiltin(
+    auto result = invoke();
+    if (!result.HasValue()) {
+      const auto& status = result.GetStatus();
+      if (MustAbortEvaluation(status) ||
+          status.GetCode() == StatusCode::kCorrupt)
+        return reject(status.GetCode());
+      return 1;
+    }
+    const auto& value = result.Value();
+    if (value.IsNull()) return 3;
+    if (value.type != expected) return reject(StatusCode::kCorrupt);
+    if (expected == ValueType::kDouble)
+      *bits = std::bit_cast<uint64_t>(value.value.double_value);
+    else if (expected == ValueType::kInt64)
+      *bits = std::bit_cast<uint64_t>(value.value.int_value);
+    else
+      return reject(StatusCode::kCorrupt);
+    return 0;
+  } catch (const std::bad_alloc&) {
+    return reject(StatusCode::kMemoryLimitExceeded);
+  } catch (...) {
+    return 2;
+  }
+}
+
+extern "C" uint64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
+                                         const void* lhs, const void* rhs,
+                                         uint64_t* bits,
+                                         LambStageArena* arena) noexcept {
+  return FixedResult(ValueType::kInt64, bits, arena, [&] {
+    return ExecuteSliceBuiltin(
         static_cast<ScalarFunctionId>(id), flags & 4,
         StageTextView(lhs, flags & 1),
         rhs ? StageTextView(rhs, flags & 2) : std::string_view{});
-    if (!result.HasValue()) return -1;
-    if (result.Value().type == ValueType::kInt64)
-      return result.Value().value.int_value;
-  } catch (...) {
-    // The caller owns the input and discards its private output on replay.
-  }
-  return -2;
+  });
 }
-// This address is process-local, like the exact SUM runtime helper. No
-// query-owned objects or exception state cross the generated call boundary.
-// A failure rejects the private output batch for ordered status replay.
-// 0 = result bits, 1 = SQL error, 2 = ABI failure, 3 = SQL NULL.
+
 extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
                                             uint32_t target, uint64_t* bits,
                                             LambStageArena* arena) noexcept {
-  try {
-    auto result = TryCastNumericText(StageTextView(data, literal),
-                                     static_cast<ValueType>(target));
-    if (!result.HasValue()) {
-      if (!MustAbortEvaluation(result.GetStatus())) return 1;
-      arena->RecordFailure(result.GetStatus().GetCode());
-      return 2;
-    }
-    const auto& value = result.Value();
-    if (value.type == ValueType::kDouble)
-      *bits = std::bit_cast<uint64_t>(value.value.double_value);
-    else if (value.type == ValueType::kInt64)
-      *bits = std::bit_cast<uint64_t>(value.value.int_value);
-    else
-      return 2;
-    return 0;
-  } catch (const std::bad_alloc&) {
-    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
-    return 2;
-  } catch (...) {
-    return 2;
-  }
+  const auto type = static_cast<ValueType>(target);
+  return FixedResult(type, bits, arena, [&] {
+    return TryCastNumericText(StageTextView(data, literal), type);
+  });
 }
 
 // Fixed-width math ABI. Keep signed inputs and precision arguments in their
@@ -2368,30 +2376,20 @@ enum MathLaneFlags : uint32_t {
 };
 
 extern "C" uint64_t TinylambMath(uint32_t id, uint32_t flags, uint64_t lhs,
-                                 uint64_t rhs, uint64_t* bits) noexcept {
-  try {
+                                 uint64_t rhs, uint64_t* bits,
+                                 LambStageArena* arena) noexcept {
+  const auto type =
+      flags & kMathResultDouble ? ValueType::kDouble : ValueType::kInt64;
+  return FixedResult(type, bits, arena, [&] {
     auto decode = [](uint64_t word, bool floating) {
       return floating ? Value(std::bit_cast<double>(word))
                       : Value(std::bit_cast<int64_t>(word));
     };
     const Value args[] = {decode(lhs, flags & kMathLeftDouble),
                           decode(rhs, flags & kMathRightDouble)};
-    auto result = ExecuteMathBuiltin(static_cast<ScalarFunctionId>(id),
-                                     {args, (flags & kMathBinary) ? 2U : 1U});
-    if (!result.HasValue()) return 1;
-    const auto& value = result.Value();
-    if (value.IsNull()) return 3;
-    if (flags & kMathResultDouble) {
-      if (value.type != ValueType::kDouble) return 2;
-      *bits = std::bit_cast<uint64_t>(value.value.double_value);
-    } else {
-      if (value.type != ValueType::kInt64) return 2;
-      *bits = std::bit_cast<uint64_t>(value.value.int_value);
-    }
-    return 0;
-  } catch (...) {
-    return 2;
-  }
+    return ExecuteMathBuiltin(static_cast<ScalarFunctionId>(id),
+                              {args, (flags & kMathBinary) ? 2U : 1U});
+  });
 }
 
 Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
@@ -2804,7 +2802,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
             auto* invalid = u.Eq(code, u.I64(1));
-            value = {u.Load(u.i64, call_result), arg.is_null,
+            value = {u.Load(u.i64, call_result),
+                     u.Or(arg.is_null, u.Eq(code, u.I64(3))),
                      inst.type == ValueType::kDouble};
             if (inst.kind == kSafeCast)
               value.is_null = u.Or(value.is_null, invalid);
@@ -2871,6 +2870,30 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           }
           auto* active = call_active(missing_arg, child_failed);
           const auto source = program.code[inst.lhs].type;
+          auto fixed_call = [&](uintptr_t address, uint32_t flags, Val* rhs) {
+            auto* lhs = arg.value.bits;
+            auto* sig = llvm::FunctionType::get(
+                u.i64,
+                {u.i32, u.i32, lhs->getType(), rhs->getType(), u.ptr, u.ptr},
+                false);
+            Val* arena = llvm::Constant::getNullValue(u.ptr);
+            if (!packed) arena = fn->getArg(6);
+            auto* code = u.IfElse(
+                active, "call_builtin",
+                [&]() -> Val* {
+                  auto* callee = u.b.CreateIntToPtr(u.I64(address), u.ptr);
+                  return u.b.CreateCall(
+                      sig, callee,
+                      {u.I32(static_cast<uint32_t>(inst.builtin)), u.I32(flags),
+                       lhs, rhs, call_result, arena});
+                },
+                [&] { return u.I64(3); });
+            runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+            failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
+            if (!masked) eager_error = u.Or(eager_error, failed);
+            value = {u.Load(u.i64, call_result), u.Ne(code, u.I64(0)),
+                     inst.type == ValueType::kDouble};
+          };
           if (LambScalar::SliceInput(source)) {
             const unsigned flags =
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
@@ -2916,86 +2939,58 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               value = {u.b.CreateIntToPtr(bits, u.ptr), absent};
               break;
             }
+            using enum ScalarFunctionId;
+            const bool byte_length =
+                LambScalar::ByteLength(inst.builtin, source);
+            const bool characters = inst.builtin == kLength ||
+                                    inst.builtin == kCharLength ||
+                                    inst.builtin == kCharacterLength;
+            const bool affix =
+                inst.builtin == kStartsWith || inst.builtin == kEndsWith;
+            if (!byte_length && !characters && !affix &&
+                inst.builtin != kAscii) {
+              fixed_call(reinterpret_cast<uintptr_t>(&TinylambSliceBuiltin),
+                         flags,
+                         inst.arity >= 2 ? values[inst.rhs].value.bits
+                                         : llvm::Constant::getNullValue(u.ptr));
+              break;
+            }
             auto* result = u.IfElse(
                 active, "slice_builtin",
                 [&]() -> Val* {
-                  auto* slice = arg.value.bits;
-                  using enum ScalarFunctionId;
-                  auto text = EmitSliceView(u, slice, flags & 1);
-                  if (LambScalar::ByteLength(inst.builtin, source))
-                    return text.length;
-                  if (inst.builtin == kLength || inst.builtin == kCharLength ||
-                      inst.builtin == kCharacterLength)
-                    return EmitCharacterCount(u, text);
-                  if (inst.builtin == kAscii) {
-                    return u.IfElse(
-                        u.Eq(text.length, u.I64(0)), "ascii.empty",
-                        [&] { return u.I64(0); },
-                        [&]() -> Val* {
-                          auto* byte = u.Z64(u.Load(u.i8, text.data));
-                          return source == ValueType::kBytes
-                                     ? byte
-                                     : u.Sel(u.Ult(byte, u.I64(128)), byte,
-                                             u.I64(U64(-1)));
-                        });
-                  }
-                  if (inst.builtin == kStartsWith || inst.builtin == kEndsWith)
+                  auto text = EmitSliceView(u, arg.value.bits, flags & 1);
+                  if (byte_length) return text.length;
+                  if (characters) return EmitCharacterCount(u, text);
+                  if (affix)
                     return EmitAffixMatch(
                         u, text,
                         EmitSliceView(u, values[inst.rhs].value.bits,
                                       flags & 2),
                         inst.builtin == kEndsWith);
-                  auto* sig = llvm::FunctionType::get(
-                      u.i64, {u.i32, u.i32, u.ptr, u.ptr}, false);
-                  auto* callee = u.b.CreateIntToPtr(
-                      u.I64(reinterpret_cast<uintptr_t>(&TinylambSliceBuiltin)),
-                      u.ptr);
-                  auto* rhs = inst.arity >= 2
-                                  ? values[inst.rhs].value.bits
-                                  : llvm::Constant::getNullValue(u.ptr);
-                  return u.b.CreateCall(
-                      sig, callee,
-                      {u.I32(static_cast<uint32_t>(inst.builtin)), u.I32(flags),
-                       slice, rhs});
+                  return u.IfElse(
+                      u.Eq(text.length, u.I64(0)), "ascii.empty",
+                      [&] { return u.I64(0); },
+                      [&]() -> Val* { return u.Z64(u.Load(u.i8, text.data)); });
                 },
                 [&] { return u.I64(0); });
             value = {result, missing_arg, false};
-            runtime_failure =
-                u.Or(runtime_failure, u.Eq(result, u.I64(U64(-2))));
-            failed = u.Or(child_failed, u.Eq(result, u.I64(U64(-1))));
+            failed = child_failed;
+            if (inst.builtin == kAscii && source != ValueType::kBytes)
+              failed = u.Or(failed, u.Ult(u.I64(127), result));
             if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
-          auto* code = u.IfElse(
-              active, "call_builtin",
-              [&]() -> Val* {
-                auto* sig = llvm::FunctionType::get(
-                    u.i64, {u.i32, u.i32, u.i64, u.i64, u.ptr}, false);
-                auto* callee = u.b.CreateIntToPtr(
-                    u.I64(reinterpret_cast<uintptr_t>(&TinylambMath)), u.ptr);
-                uint32_t flags = 0;
-                if (arg.value.is_double) flags |= kMathLeftDouble;
-                if (inst.type == ValueType::kDouble) flags |= kMathResultDouble;
-                Val* rhs = u.I64(0);
-                if (inst.arity >= 2) {
-                  flags |= kMathBinary;
-                  const auto& right = values[inst.rhs].value;
-                  if (right.is_double) flags |= kMathRightDouble;
-                  rhs = right.bits;
-                }
-                return u.b.CreateCall(
-                    sig, callee,
-                    {u.I32(static_cast<uint32_t>(inst.builtin)), u.I32(flags),
-                     arg.value.bits, rhs, call_result});
-              },
-              [&] { return u.I64(0); });
-          value = {u.Load(u.i64, call_result),
-                   u.Or(missing_arg, u.Eq(code, u.I64(3))),
-                   inst.type == ValueType::kDouble};
-          // An ABI failure is not a SQL error and cannot be caught.
-          runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
-          failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
-          if (!masked) eager_error = u.Or(eager_error, failed);
+          uint32_t flags = 0;
+          if (arg.value.is_double) flags |= kMathLeftDouble;
+          if (inst.type == ValueType::kDouble) flags |= kMathResultDouble;
+          Val* rhs = u.I64(0);
+          if (inst.arity >= 2) {
+            flags |= kMathBinary;
+            const auto& right = values[inst.rhs].value;
+            if (right.is_double) flags |= kMathRightDouble;
+            rhs = right.bits;
+          }
+          fixed_call(reinterpret_cast<uintptr_t>(&TinylambMath), flags, rhs);
           break;
         }
         case kUnary: {

@@ -98,6 +98,8 @@
 
 **W2.2 の DATE**。日付の分岐とエラー回復を既存の制御命令に接続した。[DateBranchesKeepDaysAndRecoverOnlySelectedErrors](../../executor/high_ir_test.cpp) は日付の上下限、型付き NULL、未選択時のエラー抑止、選択時の失敗と回復を AST に照合する。専用命令を使うため組込み ID の増減はない。
 
+**W2.2 の固定幅結果**。数値・文字列からの数値取得・数値への CAST が [共通の戻り値規約](73-execution-contract.md) を使う。位置や文字コードの結果にエラー用の負数を予約する処理を撤去した。[FixedWidthCallsSeparateNegativeWordsFromErrorsAndNulls](../../executor/high_ir_test.cpp) で負数、NULL、失敗、回復の混在を検査する。
+
 **W2.2 のエラー境界**。文字列から数値への SAFE_CAST と IFERROR 系では、変換失敗と資源不足・キャンセルを区別する。[共通の判定](../expression_evaluation.md) を通常評価と JIT に適用し、JIT の資源エラーを再実行前に返す。全組込みの移行は継続中。
 
 **検証記録**。`cc585ab9`・`085c3ac3`・`b898107c` を含む LLVM 有効の非 scale CTest は 6,932 件中 6,929 件成功、3 件スキップ。LLVM 無効の HighProgram・JIT・式差分・式テストは 448 件中 357 件成功、91 件スキップ。両構成とも失敗なし。続く `bb5681d3` の棚卸しを含む JIT 123 件も両構成で失敗なし。式オラクル 1,067 回、SQL オラクル 47 回、退避オラクル 6 回で不一致なし。`3e69cc9f`・`2c48676e` で LN-08 の初出共有と失敗行からの再実行を合成し、Lean の 16,151 宣言を監査した。

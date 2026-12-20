@@ -2108,6 +2108,27 @@ TEST(HighProgramTest, LengthStageCountsSelectedUtf8AndRawBytesLikeAst) {
   }
 }
 
+TEST(HighProgramTest, FixedWidthCallsSeparateNegativeWordsFromErrorsAndNulls) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  const auto position =
+      FunctionCallExp("strpos", {s, ConstantValueExp(Value("x"))});
+  const auto integer = CastExpressionExp(s, "INT64");
+  const auto root = FunctionCallExp("sqrt", {CastExpressionExp(s, "DOUBLE")});
+  DataChunk input(schema);
+  for (const Value& v : {Value("-1"), Value("-2"), Value("xx"), Value(),
+                         Value("-9223372036854775808"), Value("4")})
+    input.Append(Row({v}));
+  const std::vector<uint32_t> all{0, 2, 1, 3, 4, 5, 2, 3};
+
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {integer, position}), all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {root, position}),
+                    all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("nulliferror", {root}), all,
+                    {});
+}
+
 TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
   using enum ScalarFunctionId;
   const Schema schema(
