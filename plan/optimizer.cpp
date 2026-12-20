@@ -2286,6 +2286,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   }
   grouped.limit_count_ = tail.limit_count;
   grouped.limit_offset_ = tail.limit_offset;
+  grouped.with_ties_ = tail.with_ties && !grouped.order_expressions_.empty() &&
+                       tail.limit_count != 0;
   ASSIGN_OR_RETURN(Plan, agg_plan, Optimize(grouped, ctx, options));
   WrapPlan(agg_plan, std::make_shared<ProjectionPlan>(agg_plan, proj));
   if (tail.distinct) {
@@ -3091,6 +3093,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       if (topn) {
         ord.limit_count = q.limit_count_;
         ord.limit_offset = q.limit_offset_;
+        ord.with_ties = q.with_ties_;
       }
       wrap(topn ? "topn" : "sort", std::move(ord));
     }
