@@ -2282,6 +2282,32 @@ TEST(HighProgramTest, TextResultAbiSeparatesCutsetsCountsAndLengths) {
       {2, 1, 3, 2, 4, 0}, {});
 }
 
+TEST(HighProgramTest, Utf8RepairRequiresBytesAndPreservesEmbeddedZeros) {
+  const Schema schema(
+      "t", {Column("b", ValueType::kBytes), Column("s", ValueType::kVarChar)});
+  const auto convert = [](Expression x) {
+    return FunctionCallExp("safe_convert_bytes_to_string", {std::move(x)});
+  };
+  const auto expr = convert(ColumnValueExp("t.b"));
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value()}));
+  for (const auto& raw :
+       std::vector<std::string>{"", "羊", std::string("a\0b", 3), "\xf0\x9f",
+                                "\xed\xa0\x80", std::string(512, '\xff')})
+    input.Append(Row({Value::Bytes(raw), Value("fallback")}));
+
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, convert(ColumnValueExp("t.s")), schema));
+  const std::vector<uint32_t> selection{3, 6, 1, 0, 5, 2, 4, 6};
+  CheckBuiltinStage(schema, input, expr, selection, {},
+                    ScalarFunctionId::kSafeConvertBytesToString,
+                    ValueType::kVarChar);
+  const auto length = FunctionCallExp("length", {expr});
+  const auto fallback =
+      FunctionCallExp("ifnull", {length, ConstantValueExp(Value(-1))});
+  CheckBuiltinStage(schema, input, fallback, selection, {});
+}
+
 TEST(HighProgramTest, EncodingStagesChangeResultTypeAndReplayDecodeFailures) {
   using enum ScalarFunctionId;
   const Schema schema(

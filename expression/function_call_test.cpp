@@ -1868,6 +1868,16 @@ TEST(FunctionCallTest, ExtractSupportsQuarterWeekAndTimePartsInAst) {
   EXPECT_FALSE(bogus.HasValue());
 }
 
+TEST(FunctionCallTest, SafeConvertBytesReplacesEachInvalidByte) {
+  const std::string invalid("a\0\xf0\x9f", 4);
+  const auto result =
+      ExecuteFunction("safe_convert_bytes_to_string", {Value::Bytes(invalid)});
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_EQ(result.Value(),
+            Value(std::string("a\0", 2) + "\xef\xbf\xbd\xef\xbf\xbd"));
+}
+
 TEST(FunctionCallTest, ErrorAndSafeConvertBytesToStringInAst) {
   Row dummy_row;
   Schema dummy_schema;

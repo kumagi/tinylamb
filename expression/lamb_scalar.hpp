@@ -360,6 +360,8 @@ struct LambScalar {
       return ValueType::kInt64;
     if (SliceInput(input)) {
       using enum ScalarFunctionId;
+      if (builtin == kSafeConvertBytesToString && input != ValueType::kBytes)
+        return {};
       if (!second && TextEncoding::Encodes(builtin)) return ValueType::kVarChar;
       if (!second && TextEncoding::Decodes(builtin)) return ValueType::kBytes;
       if (!second && (builtin == kReverse ||

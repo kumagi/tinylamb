@@ -4494,23 +4494,6 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
          ErrArg(av.empty() || av[0].IsNull()
                     ? string("ERROR: user-raised")
                     : "generic::out_of_range: " + Raw(av[0])));
-  if (id == SF::kSafeConvertBytesToString) {
-    PREP(1, "SAFE_CONVERT_BYTES_TO_STRING");
-    TRY(CheckTextKind(av[0], "SAFE_CONVERT_BYTES_TO_STRING", true, false));
-    const SV in = Sv(av[0]);
-    string out;
-    out.reserve(in.size());
-    for (size_t i = 0; i < in.size();) {
-      if (const auto d = DecodeUtf8(in, i)) {
-        out.append(in, i, d->length);
-        i += d->length;
-      } else {
-        out.append("\xEF\xBF\xBD");
-        ++i;
-      }
-    }
-    return Value(std::move(out));
-  }
   RET_IF(id == SF::kInternalQuantified, EvalInternalQuantified(av));
   if (In(id, SF::kArrayElementOffset, SF::kArrayElementOrdinal,
          SF::kArrayElementSafeOffset, SF::kArrayElementSafeOrdinal)) {
@@ -4633,6 +4616,8 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   }
   if (TextEncoding::Encodes(id) || TextEncoding::Decodes(id)) {
     PREP(1, AsciiToUpper(name));
+    if (id == SF::kSafeConvertBytesToString)
+      TRY(CheckTextKind(av[0], "SAFE_CONVERT_BYTES_TO_STRING", true, false));
     FAIL_IF(id == SF::kToHex && !IsByt(av[0]) &&
                 (!IsStr(av[0]) || av[0].IsInterval()),
             "TO_HEX requires BYTES or STRING");
@@ -4875,7 +4860,33 @@ int BaseDigit(char c, bool b64) noexcept {
 
 }  // namespace
 
+namespace {
+// Each invalid byte contributes one U+FFFD, including a truncated sequence.
+// The sizing and writing passes traverse the same byte boundaries.
+size_t RepairUtf8(SV input, char* dst) noexcept {
+  size_t invalid = 0;
+  for (size_t i = 0; i < input.size();) {
+    const auto unit = DecodeUtf8(input, i);
+    if (!unit) ++invalid;
+    if (dst) {
+      const SV part = unit ? input.substr(i, unit->length) : SV("\xEF\xBF\xBD");
+      std::memcpy(dst, part.data(), part.size());
+      dst += part.size();
+    }
+    i += unit ? unit->length : 1;
+  }
+  return invalid;
+}
+}  // namespace
+
 StatusOr<TextEncoding> TextEncoding::Prepare(SF id, SV in) {
+  if (id == SF::kSafeConvertBytesToString) {
+    const auto limit = string{}.max_size();
+    const size_t invalid = RepairUtf8(in, nullptr);
+    if (in.size() > limit || invalid > (limit - in.size()) / 2)
+      return Status::kTooBigData;
+    return TextEncoding(id, in, in.size() + 2 * invalid);
+  }
   if (Encodes(id)) {
     const size_t group = id == SF::kToHex ? 1 : id == SF::kToBase64 ? 3 : 5;
     const size_t width = id == SF::kToHex ? 2 : id == SF::kToBase64 ? 4 : 8;
@@ -4914,6 +4925,10 @@ StatusOr<TextEncoding> TextEncoding::Prepare(SF id, SV in) {
 }
 
 void TextEncoding::WriteTo(char* out) const noexcept {
+  if (id_ == SF::kSafeConvertBytesToString) {
+    RepairUtf8(input_, out);
+    return;
+  }
   if (id_ == SF::kToHex) return digest::WriteHex(input_, out);
   if (id_ == SF::kToBase64) return json_text::WriteBase64(input_, out);
   if (id_ == SF::kFromHex) {

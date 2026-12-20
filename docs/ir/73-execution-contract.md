@@ -436,7 +436,7 @@ STRING から INT64・FLOAT64 への変換では、列またはリテラルか�
 
 `SUBSTR`、`SUBSTRING`、`BYTE_SUBSTR` は長さを省略できる。STRING は UTF-8 の文字、BYTES はバイトを単位とし、`BYTE_SUBSTR` は BYTES のみを受け取る。AST、通常評価、LLVM から呼ぶ関数で同じ `SubstringView` を使う。LLVM は元の列、実行時フレーム、アリーナのいずれかから部分列を借用し、記述子だけをアリーナに置く。
 
-文字列変換は入力表現と結果型を別に扱う。入力型はスライスの読み方を決め、通常評価と JIT の出力は `Inst::type` に従う。`TO_HEX`、`TO_BASE32`、`TO_BASE64` は STRING と BYTES から STRING を返し、対応する `FROM_*` はどちらからも BYTES を返す。AST と両ステージが [TextEncoding](../../expression/text_encoding.hpp) で検証とサイズ計算を共有し、引数の寿命内に結果領域へ書き込む。ステージは 32 ビット長に収まらない出力を割り当て前に拒否する。失敗した変換を NULL と区別し、未選択行では検証しない。
+文字列変換は入力表現と結果型を別に扱う。入力型はスライスの読み方を決め、通常評価と JIT の出力は `Inst::type` に従う。`TO_HEX`、`TO_BASE32`、`TO_BASE64` は STRING と BYTES から STRING を返し、対応する `FROM_*` はどちらからも BYTES を返す。`SAFE_CONVERT_BYTES_TO_STRING` は BYTES のみを受け取り、UTF-8 として読めない各バイトを U+FFFD に置き換える。埋め込み NUL を含め有効な部分はそのまま残す。AST と両ステージが [TextEncoding](../../expression/text_encoding.hpp) で検証とサイズ計算を共有し、引数の寿命内に結果領域へ書き込む。ステージは 32 ビット長に収まらない出力を割り当て前に拒否する。失敗した変換を NULL と区別し、未選択行では検証しない。
 
 `REVERSE` は STRING と BYTES で入力型を保ち、`BYTE_REVERSE` は BYTES のみを受け付ける。AST とステージで [ReversedText](../../expression/reversed_text.hpp) を共有する。BYTES は全バイトを逆順にする。STRING は先頭の孤立した UTF-8 継続バイトを除き、各非継続バイトと後続の継続バイトを一組として逆順にする。出力長の確定後、ステージではアリーナの領域に直接書く。TRIM、LTRIM、RTRIM も入力型を保つ。
 

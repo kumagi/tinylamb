@@ -18,7 +18,8 @@ class TextEncoding {
   }
   static constexpr bool Encodes(ScalarFunctionId id) {
     using enum ScalarFunctionId;
-    return id == kToHex || id == kToBase32 || id == kToBase64;
+    return id == kToHex || id == kToBase32 || id == kToBase64 ||
+           id == kSafeConvertBytesToString;
   }
   static StatusOr<TextEncoding> Prepare(ScalarFunctionId id,
                                         std::string_view input);
