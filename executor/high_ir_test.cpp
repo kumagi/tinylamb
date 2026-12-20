@@ -1162,6 +1162,88 @@ TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
       LambProjectionStage::Match(0, FunctionCallExp("unicode", {b}), schema));
 }
 
+TEST(HighProgramTest, UnaryNumericStagesMatchAstAcrossSignedAndFloatingEdges) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const auto i = ColumnValueExp("t.i"), d = ColumnValueExp("t.d");
+  const double inf = std::numeric_limits<double>::infinity();
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value()}));
+  input.Append(Row({Value(INT64_MIN), Value(-0.0)}));
+  input.Append(Row({Value(INT64_MAX), Value(0.0)}));
+  input.Append(Row({Value(-1), Value(-0.25)}));
+  input.Append(Row({Value(0), Value(0.75)}));
+  input.Append(Row({Value(3), Value(inf)}));
+  input.Append(Row({Value(-7), Value(-inf)}));
+  input.Append(
+      Row({Value(42), Value(std::numeric_limits<double>::quiet_NaN())}));
+  const std::vector<uint32_t> all{7, 3, 0, 2, 4, 1, 6, 5, 1};
+
+  CheckBuiltinStage(schema, input, FunctionCallExp("abs", {i}),
+                    {7, 3, 0, 2, 4, 6, 5}, {1}, kAbs, ValueType::kInt64);
+  CheckBuiltinStage(schema, input, FunctionCallExp("abs", {d}), all, {}, kAbs);
+  CheckBuiltinStage(schema, input, FunctionCallExp("bit_count", {i}), all, {},
+                    kBitCount, ValueType::kInt64);
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("bit_count", {d}), schema));
+  for (auto id :
+       {kSign, kSafeNegate, kCeil, kCeiling, kFloor, kIsInf, kIsNan}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {i}), all, {}, id,
+                      ValueType::kInt64);
+    CheckBuiltinStage(
+        schema, input, FunctionCallExp(name, {d}), all, {}, id,
+        id == kIsInf || id == kIsNan ? ValueType::kInt64 : ValueType::kDouble);
+  }
+}
+
+TEST(HighProgramTest, SafeArithmeticStagesSuppressOnlyTheirOwnOverflow) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("j", ValueType::kInt64),
+            Column("x", ValueType::kDouble), Column("y", ValueType::kDouble)});
+  const auto i = ColumnValueExp("t.i"), j = ColumnValueExp("t.j");
+  const auto x = ColumnValueExp("t.x"), y = ColumnValueExp("t.y");
+  const double max = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  DataChunk input(schema);
+  input.Append(Row({Value(INT64_MAX), Value(1), Value(max), Value(max)}));
+  input.Append(Row({Value(INT64_MIN), Value(1), Value(-max), Value(max)}));
+  input.Append(Row({Value(INT64_MIN), Value(-1), Value(max), Value(2.0)}));
+  input.Append(Row({Value(), Value(2), Value(), Value(-0.0)}));
+  input.Append(Row({Value(42), Value(), Value(0.0), Value()}));
+  input.Append(Row({Value(-3), Value(4), Value(-0.0), Value(0.0)}));
+  input.Append(Row({Value(0), Value(-2), Value(inf), Value(-inf)}));
+  input.Append(Row({Value(9), Value(7), Value(1.25),
+                    Value(std::numeric_limits<double>::quiet_NaN())}));
+  const std::vector<uint32_t> all{4, 2, 1, 5, 0, 3, 7, 6, 0};
+  const auto magnitude = FunctionCallExp("abs", {i});
+
+  for (auto id : {kSafeAdd, kSafeSubtract, kSafeMultiply}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {i, j}), all, {}, id,
+                      ValueType::kInt64);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {x, y}), all, {},
+                      id);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {i, y}), all, {},
+                      id);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {x, j}), all, {},
+                      id);
+    const auto nested = FunctionCallExp(name, {j, magnitude});
+    CheckBuiltinStage(schema, input, nested, {4, 5, 0, 3, 7, 6}, {1, 2}, id,
+                      ValueType::kInt64);
+    CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {nested}), all,
+                      {});
+  }
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("iserror", {FunctionCallExp("safe_negate", {magnitude})}),
+      all, {});
+}
+
 TEST(HighProgramTest, SignedDivModStagesPreserveDiagnosticsAndMaskedLanes) {
   const Schema schema(
       "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kInt64)});

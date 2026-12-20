@@ -2058,6 +2058,87 @@ Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
 SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
                                Val** err);
 
+// Inputs are already typed by LambScalar. Only errors produced here can be
+// absorbed by SAFE_* functions. The enclosing stage propagates child errors.
+optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
+                                     const SsaLane& arg, const SsaLane* right,
+                                     bool floating, Val** failed) {
+  using enum ScalarFunctionId;
+  auto* zero = u.I64(0);
+  auto safe = [&](SsaLane result, Val* invalid) {
+    result.is_null = u.Or(result.is_null, invalid);
+    return result;
+  };
+  switch (id) {
+    case kSafeAdd:
+    case kSafeSubtract:
+    case kSafeMultiply:
+    case kSafeDivide: {
+      const auto op = id == kSafeAdd        ? BO::kAdd
+                      : id == kSafeSubtract ? BO::kSubtract
+                      : id == kSafeMultiply ? BO::kMultiply
+                                            : BO::kDivide;
+      Val* invalid = BFalse(u);
+      auto result = floating
+                        ? EmitBinaryDoubleSsa(u, op, arg, *right, &invalid)
+                        : EmitBinarySsa(u, op, arg, *right, true, &invalid);
+      return safe(result, invalid);
+    }
+    case kSafeNegate: {
+      if (arg.is_double) return EmitUnaryDoubleSsa(u, UO::kMinus, arg);
+      Val* invalid = BFalse(u);
+      auto result = EmitUnarySsa(u, UO::kMinus, arg, true, &invalid);
+      return safe(result, invalid);
+    }
+    case kAbs:
+      if (arg.is_double)
+        return SsaLane{u.And(arg.bits, u.I64(0x7fffffffffffffffULL)),
+                       arg.is_null, true};
+      *failed = u.And(u.Not(arg.is_null), u.Eq(arg.bits, u.I64(U64(kI64Min))));
+      return SsaLane{
+          u.Sel(u.Slt(arg.bits, zero), u.b.CreateNeg(arg.bits), arg.bits),
+          arg.is_null};
+    case kSign: {
+      if (!arg.is_double)
+        return SsaLane{
+            u.Sub(u.Z64(u.Sgt(arg.bits, zero)), u.Z64(u.Slt(arg.bits, zero))),
+            arg.is_null};
+      auto* x = EmitLaneToF64(u, arg);
+      auto* z = llvm::ConstantFP::get(x->getType(), 0.0);
+      auto* v =
+          u.Sel(u.b.CreateFCmpOGT(x, z), u.I64(std::bit_cast<uint64_t>(1.0)),
+                u.Sel(u.b.CreateFCmpOLT(x, z),
+                      u.I64(std::bit_cast<uint64_t>(-1.0)), zero));
+      return SsaLane{u.Sel(u.b.CreateFCmpUNO(x, x), arg.bits, v), arg.is_null,
+                     true};
+    }
+    case kIsInf:
+    case kIsNan: {
+      if (!arg.is_double) return SsaLane{zero, arg.is_null};
+      auto* mag = u.And(arg.bits, u.I64(0x7fffffffffffffffULL));
+      auto* inf = u.I64(0x7ff0000000000000ULL);
+      return SsaLane{u.Z64(id == kIsInf ? u.Eq(mag, inf) : u.Ult(inf, mag)),
+                     arg.is_null};
+    }
+    case kCeil:
+    case kCeiling:
+    case kFloor: {
+      if (!arg.is_double) return arg;
+      auto* x = EmitLaneToF64(u, arg);
+      auto* fn =
+          u.Intrinsic(id == kFloor ? Intr::floor : Intr::ceil, {x->getType()});
+      return SsaLane{u.b.CreateBitCast(u.b.CreateCall(fn, {x}), u.i64),
+                     arg.is_null, true};
+    }
+    case kBitCount:
+      return SsaLane{
+          u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {arg.bits}),
+          arg.is_null};
+    default:
+      return {};
+  }
+}
+
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                span<const JitPackedLayout> layouts,
@@ -2297,6 +2378,15 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                 : BO::kModulo;
             value = EmitBinarySsa(u, op, arg.value, values[inst.rhs].value,
                                   true, &failed);
+            failed = u.Or(child_failed, failed);
+            if (!masked) eager_error = u.Or(eager_error, failed);
+            break;
+          }
+          if (auto direct = EmitNumericBuiltin(
+                  u, inst.builtin, arg.value,
+                  inst.rhs ? &values[inst.rhs].value : nullptr,
+                  inst.type == ValueType::kDouble, &failed)) {
+            value = *direct;
             failed = u.Or(child_failed, failed);
             if (!masked) eager_error = u.Or(eager_error, failed);
             break;

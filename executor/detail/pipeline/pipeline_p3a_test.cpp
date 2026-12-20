@@ -2609,9 +2609,10 @@ TEST(PipelineP3aTest,
   }
 
   // A replacement outside LambScalar must not reuse the promoted binding.
-  install(
-      {BinaryExpressionExp(FunctionCallExp("abs", {k}), kLessThan, number(3))},
-      false);
+  const auto narrow =
+      BinaryExpressionExp(CastExpressionExp(k, "INT32"), kLessThan, number(3));
+  ASSERT_FALSE(LambFilterStage::Match(narrow, schema));
+  install({narrow}, false);
   const auto before = select_batches();
   ASSIGN_OR_ASSERT_FAIL(bool, got,
                         scan.NextBatch(&ctx, &batch, kDefaultVectorSize));

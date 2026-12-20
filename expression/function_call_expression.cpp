@@ -2457,10 +2457,10 @@ Status CheckUIntDivisor(const Value& lhs, const Value& rhs, SV op) {
   return Uv(rhs) == 0 ? ErrInf("division by zero in " + string(op))
                       : Status::kSuccess;
 }
-ValOr EvalSafeArith(const string& name, const Vals& av, SF id) {
+ValOr EvalSafeArith(SV name, std::span<const Value> av, SF id) {
   PREP(2, name);
   FAIL_IF(!IsNumeric(av[0]) || !IsNumeric(av[1]),
-          name + " requires numeric arguments");
+          string(name) + " requires numeric arguments");
   N128 nl, nr;
   if (NumPair(av[0], av[1], true, &nl, &nr)) {
     return SafeNum(id == SF::kSafeAdd
@@ -2504,6 +2504,70 @@ ValOr EvalSafeArith(const string& name, const Vals& av, SF id) {
 ValOr EvalFixedMathTable(SV name, std::span<const Value> av, SF id,
                          bool* found) {
   *found = true;
+  if (id == SF::kAbs) {
+    PREP(1, "ABS");
+    if (IsInt(av[0])) {
+      RET_IF(av[0].IsUnsigned(), av[0]);
+      FAIL_INF_IF(Iv(av[0]) == kI64Min, "integer overflow in ABS");
+      return Value(std::abs(Iv(av[0])));
+    }
+    RET_IF(IsDbl(av[0]), Value(std::abs(Dv(av[0]))));
+    FAIL_IF(!IsNum(av[0]), "ABS requires numeric argument");
+    LET(N128, a, av[0].AsNumeric().Abs());
+    return Value::Numeric(a);
+  }
+  if (id == SF::kSign) {
+    PREP(1, "SIGN");
+    if (IsInt(av[0])) {
+      const int64_t v = Iv(av[0]);
+      return Value(av[0].IsUnsigned()
+                       ? int64_t{v != 0}
+                       : int64_t{(v > 0 ? 1 : 0) - (v < 0 ? 1 : 0)});
+    }
+    if (IsDbl(av[0])) {
+      const double v = Dv(av[0]);
+      return Value(isnan(v) ? v : ToDbl((v > 0.0 ? 1 : 0) - (v < 0.0 ? 1 : 0)));
+    }
+    RET_IF(IsNum(av[0]),
+           Value::Numeric(N128::FromInt64(av[0].AsNumeric().Sign(), 0)));
+    return ErrArg("SIGN requires numeric argument");
+  }
+  if (In(id, SF::kCeil, SF::kCeiling, SF::kFloor)) {
+    const bool fl = id == SF::kFloor;
+    const SV lbl = fl ? "FLOOR" : name;
+    PREP(1, lbl);
+    RET_IF(IsInt(av[0]), av[0]);
+    RET_IF(IsDbl(av[0]),
+           Value(fl ? std::floor(Dv(av[0])) : std::ceil(Dv(av[0]))));
+    FAIL_IF(!IsNum(av[0]), string(lbl) + " requires numeric argument");
+    LET(N128, r, fl ? av[0].AsNumeric().Floor() : av[0].AsNumeric().Ceil());
+    return Value::Numeric(r);
+  }
+
+  if (id == SF::kBitCount) {
+    PREP(1, "BIT_COUNT");
+    TRY(ReqArg(IsInt(av[0]), "BIT_COUNT", "an INT64 argument"));
+    return Value(ToI64(std::popcount(Uv(av[0]))));
+  }
+  RET_IF(In(id, SF::kSafeAdd, SF::kSafeSubtract, SF::kSafeMultiply),
+         EvalSafeArith(name, av, id));
+  if (id == SF::kSafeNegate) {
+    PREP(1, "SAFE_NEGATE");
+    RET_IF(IsNum(av[0]), SafeNum(av[0].AsNumeric().Negate()));
+    if (IsInt(av[0])) {
+      RET_IF(av[0].IsUnsigned(), Iv(av[0]) == 0 ? av[0] : Value());
+      return Iv(av[0]) == kI64Min ? Value() : Value(-Iv(av[0]));
+    }
+    return IsDbl(av[0]) ? ValOr(Value(-Dv(av[0])))
+                        : ErrArg("SAFE_NEGATE requires numeric argument");
+  }
+  if (In(id, SF::kIsInf, SF::kIsNan)) {
+    PREP(1, name);
+    RET_IF(IsInt(av[0]) || IsNum(av[0]), Value(int64_t{0}));
+    TRY(ReqArg(IsDbl(av[0]), name, "a FLOAT64 argument"));
+    return Value(
+        int64_t{id == SF::kIsInf ? isinf(Dv(av[0])) : isnan(Dv(av[0]))});
+  }
   if (In(id, SF::kMod, SF::kDiv)) {
     const bool is_div = (id == SF::kDiv);
     const char* op_lbl = is_div ? "DIV" : "MOD";
@@ -2687,72 +2751,8 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
   }
   RET_IF(id == SF::kRound, ApplyRoundOrTrunc(av, "ROUND", false));
   RET_IF(In(id, SF::kTrunc, SF::kTruncate), ApplyRoundOrTrunc(av, name, true));
-  if (id == SF::kAbs) {
-    PREP(1, "ABS");
-    if (IsInt(av[0])) {
-      RET_IF(av[0].IsUnsigned(), av[0]);
-      FAIL_INF_IF(Iv(av[0]) == kI64Min, "integer overflow in ABS");
-      return Value(std::abs(Iv(av[0])));
-    }
-    RET_IF(IsDbl(av[0]), Value(std::abs(Dv(av[0]))));
-    FAIL_IF(!IsNum(av[0]), "ABS requires numeric argument");
-    LET(N128, a, av[0].AsNumeric().Abs());
-    return Value::Numeric(a);
-  }
-  if (id == SF::kSign) {
-    PREP(1, "SIGN");
-    if (IsInt(av[0])) {
-      const int64_t v = Iv(av[0]);
-      return Value(av[0].IsUnsigned()
-                       ? int64_t{v != 0}
-                       : int64_t{(v > 0 ? 1 : 0) - (v < 0 ? 1 : 0)});
-    }
-    if (IsDbl(av[0])) {
-      const double v = Dv(av[0]);
-      return Value(isnan(v) ? v : ToDbl((v > 0.0 ? 1 : 0) - (v < 0.0 ? 1 : 0)));
-    }
-    RET_IF(IsNum(av[0]),
-           Value::Numeric(N128::FromInt64(av[0].AsNumeric().Sign(), 0)));
-    return ErrArg("SIGN requires numeric argument");
-  }
-  if (In(id, SF::kCeil, SF::kCeiling, SF::kFloor)) {
-    const bool fl = id == SF::kFloor;
-    const string lbl = fl ? "FLOOR" : name;
-    PREP(1, lbl);
-    RET_IF(IsInt(av[0]), av[0]);
-    RET_IF(IsDbl(av[0]),
-           Value(fl ? std::floor(Dv(av[0])) : std::ceil(Dv(av[0]))));
-    FAIL_IF(!IsNum(av[0]), lbl + " requires numeric argument");
-    LET(N128, r, fl ? av[0].AsNumeric().Floor() : av[0].AsNumeric().Ceil());
-    return Value::Numeric(r);
-  }
-
   RET_IF(id == SF::kPi,
          !av.empty() ? ErrArg("PI takes no arguments") : ValOr(Value(M_PI)));
-  if (id == SF::kBitCount) {
-    PREP(1, "BIT_COUNT");
-    TRY(ReqArg(IsInt(av[0]), "BIT_COUNT", "an INT64 argument"));
-    return Value(ToI64(std::popcount(Uv(av[0]))));
-  }
-  RET_IF(In(id, SF::kSafeAdd, SF::kSafeSubtract, SF::kSafeMultiply),
-         EvalSafeArith(name, av, id));
-  if (id == SF::kSafeNegate) {
-    PREP(1, "SAFE_NEGATE");
-    RET_IF(IsNum(av[0]), SafeNum(av[0].AsNumeric().Negate()));
-    if (IsInt(av[0])) {
-      RET_IF(av[0].IsUnsigned(), Iv(av[0]) == 0 ? av[0] : Value());
-      return Iv(av[0]) == kI64Min ? Value() : Value(-Iv(av[0]));
-    }
-    return IsDbl(av[0]) ? ValOr(Value(-Dv(av[0])))
-                        : ErrArg("SAFE_NEGATE requires numeric argument");
-  }
-  if (In(id, SF::kIsInf, SF::kIsNan)) {
-    PREP(1, name);
-    RET_IF(IsInt(av[0]) || IsNum(av[0]), Value(int64_t{0}));
-    TRY(ReqArg(IsDbl(av[0]), name, "a FLOAT64 argument"));
-    return Value(
-        int64_t{id == SF::kIsInf ? isinf(Dv(av[0])) : isnan(Dv(av[0]))});
-  }
   if (id == SF::kCosineDistance) {
     PREP(2, "COSINE_DISTANCE");
     TRY(ReqArg(av[0].IsVector() && av[1].IsVector(), "COSINE_DISTANCE",

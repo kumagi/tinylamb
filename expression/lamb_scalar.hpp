@@ -209,6 +209,12 @@ struct LambScalar {
           *second == ValueType::kInt64)
         return ValueType::kInt64;
       switch (builtin) {
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+          return input == ValueType::kDouble || *second == ValueType::kDouble
+                     ? ValueType::kDouble
+                     : ValueType::kInt64;
         case kPow:
         case kPower:
         case kLog:
@@ -220,7 +226,18 @@ struct LambScalar {
           return {};
       }
     }
+    if (builtin == kBitCount && input == ValueType::kInt64) return input;
     switch (builtin) {
+      case kAbs:
+      case kSign:
+      case kSafeNegate:
+      case kFloor:
+      case kCeil:
+      case kCeiling:
+        return input;
+      case kIsInf:
+      case kIsNan:
+        return ValueType::kInt64;
       case kLog:
       case kLog10:
       case kCbrt:
