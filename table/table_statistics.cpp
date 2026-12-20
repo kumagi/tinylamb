@@ -489,7 +489,7 @@ class ColumnCollector {
       }
     }
     ComputeNorms(&result, raw_counts, refined, sorted.size(), scale);
-    if (non_null_count_ > kStatSampleSize) {
+    {
       std::vector<ValueFrequency> filtered_mcv;
       filtered_mcv.reserve(result.most_common.size());
       for (size_t i = 0; i < result.most_common.size(); ++i) {
@@ -513,11 +513,34 @@ class ColumnCollector {
     if (values.empty()) {
       return result;
     }
-    const size_t target = std::max<size_t>(
-        1, (result.non_null_count + kHistogramBucketCount - 1) /
-               kHistogramBucketCount);
-    HistogramBucket bucket;
+    // Separate MCVs from the residual histogram so MCV frequency mass is not
+    // double-counted in buckets, and distribute residual NDV consistently.
+    std::vector<ValueFrequency> residual;
+    residual.reserve(values.size());
+    size_t mcv_mass = 0;
+    for (const ValueFrequency& mcv : result.most_common) {
+      mcv_mass += mcv.count;
+    }
     for (const ValueFrequency& f : values) {
+      const Value cv = CompactValue(f.value);
+      const bool is_mcv =
+          std::ranges::any_of(result.most_common, [&](const ValueFrequency& m) {
+            return CompareValue(m.value, cv) == 0;
+          });
+      if (!is_mcv) {
+        residual.push_back(f);
+      }
+    }
+    if (residual.empty()) {
+      return result;
+    }
+    const size_t residual_non_null =
+        result.non_null_count > mcv_mass ? result.non_null_count - mcv_mass : 0;
+    const size_t target =
+        std::max<size_t>(1, (residual_non_null + kHistogramBucketCount - 1) /
+                                kHistogramBucketCount);
+    HistogramBucket bucket;
+    for (const ValueFrequency& f : residual) {
       if (bucket.distinct > 0 && bucket.count >= target &&
           result.histogram.size() + 1 < kHistogramBucketCount) {
         result.histogram.push_back(std::move(bucket));
@@ -531,10 +554,14 @@ class ColumnCollector {
       ++bucket.distinct;
     }
     result.histogram.push_back(std::move(bucket));
+    const size_t residual_ndv =
+        result.distinct_count > result.most_common.size()
+            ? result.distinct_count - result.most_common.size()
+            : 0;
     const double ndv_scale =
-        (non_null_count_ > kStatSampleSize &&
-         result.distinct_count > values.size() && !values.empty())
-            ? Dbl(result.distinct_count) / Dbl(values.size())
+        (non_null_count_ > kStatSampleSize && residual_ndv > residual.size() &&
+         !residual.empty())
+            ? Dbl(residual_ndv) / Dbl(residual.size())
             : 1.0;
     for (HistogramBucket& b : result.histogram) {
       if (ndv_scale > 1.0 && b.distinct > 0) {
@@ -771,13 +798,18 @@ class ColumnCollector {
   bool has_prev_{false};
 };
 
-long double Position(const Value& value) {
+long double Position(const Value& value, uint8_t collation = 0) {
   switch (value.type) {
     case ValueType::kInt64:
     case ValueType::kDate:
       return static_cast<long double>(value.value.int_value);
-    case ValueType::kDouble:
-      return static_cast<long double>(value.value.double_value);
+    case ValueType::kDouble: {
+      const double d = value.value.double_value;
+      if (std::isnan(d)) {
+        return 0;
+      }
+      return static_cast<long double>(d == 0.0 ? 0.0 : d);
+    }
     case ValueType::kNumeric:
       return static_cast<long double>(value.AsNumeric().ToDouble());
     case ValueType::kVarChar:
@@ -786,7 +818,13 @@ long double Position(const Value& value) {
       for (size_t i = 0; i < 8; ++i) {
         pos *= 257;
         if (i < value.value.varchar_value.size()) {
-          pos += static_cast<unsigned char>(value.value.varchar_value[i]) + 1;
+          unsigned char ch =
+              static_cast<unsigned char>(value.value.varchar_value[i]);
+          if (value.type == ValueType::kVarChar && collation != 0 &&
+              ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<unsigned char>(ch - 'A' + 'a');
+          }
+          pos += ch + 1;
         }
       }
       return pos;
@@ -1408,7 +1446,44 @@ double EstimatePredicate(const TableStatistics& table,
   if (predicate->Type() == TypeTag::kUnaryExp) {
     const auto& unary = predicate->AsUnaryExpression();
     if (unary.Op() == UnaryOperation::kNot) {
-      return 1 - EstimatePredicate(table, schema, unary.Child());
+      const Expression& ch = unary.Child();
+      // 3-valued NOT: account for UNKNOWN probability from nullable columns
+      // and NULL elements in NOT IN lists.
+      if (ch && ch->Type() == TypeTag::kInExp) {
+        const auto& in = ch->AsInExpression();
+        for (const Expression& item : in.list_) {
+          if (item && item->Type() == TypeTag::kConstantValue &&
+              item->AsConstantValue().GetValue().IsNull()) {
+            return 0.0;
+          }
+        }
+        double null_frac = 0.0;
+        if (in.child_ && in.child_->Type() == TypeTag::kColumnValue &&
+            table.Rows() > 0) {
+          const int off = ResolveStatsColumn(
+              table, schema, in.child_->AsColumnValue().GetColumnName());
+          if (off >= 0) {
+            const ColumnStats& st = table.Column(static_cast<size_t>(off));
+            null_frac =
+                st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
+          }
+        }
+        const double p_in = EstimatePredicate(table, schema, ch);
+        return ClampProbability(1.0 - p_in - null_frac);
+      }
+      double unknown_frac = 0.0;
+      if (const auto atom = ExtractAtomicPredicate(schema, ch);
+          atom && atom->column >= 0 &&
+          static_cast<size_t>(atom->column) < table.Columns() &&
+          table.Rows() > 0 &&
+          atom->operation != BinaryOperation::kIsDistinctFrom &&
+          atom->operation != BinaryOperation::kIsNotDistinctFrom) {
+        const ColumnStats& st = table.Column(static_cast<size_t>(atom->column));
+        unknown_frac =
+            st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
+      }
+      return ClampProbability(1.0 - EstimatePredicate(table, schema, ch) -
+                              unknown_frac);
     }
     if ((unary.Op() == UnaryOperation::kIsNull ||
          unary.Op() == UnaryOperation::kIsNotNull) &&
@@ -1471,9 +1546,70 @@ double EstimatePredicate(const TableStatistics& table,
                    ? (l_eq ? r : l)
                    : ClampProbability(l + r);
       }
+      // Two range predicates on the same column: handle disjoint vs
+      // overlapping.
+      const bool l_upper = la->operation == BinaryOperation::kLessThan ||
+                           la->operation == BinaryOperation::kLessThanEquals;
+      const bool l_lower = la->operation == BinaryOperation::kGreaterThan ||
+                           la->operation == BinaryOperation::kGreaterThanEquals;
+      const bool r_upper = ra->operation == BinaryOperation::kLessThan ||
+                           ra->operation == BinaryOperation::kLessThanEquals;
+      const bool r_lower = ra->operation == BinaryOperation::kGreaterThan ||
+                           ra->operation == BinaryOperation::kGreaterThanEquals;
+      if ((l_upper && r_lower) || (l_lower && r_upper)) {
+        const auto& lo = l_upper ? *la : *ra;
+        const auto& hi = l_upper ? *ra : *la;
+        const int cmp = CompareForOrderBy(lo.value, hi.value);
+        if (cmp < 0 ||
+            (cmp == 0 && lo.operation == BinaryOperation::kLessThan &&
+             hi.operation == BinaryOperation::kGreaterThan)) {
+          return ClampProbability(l + r);
+        }
+        // Overlapping intervals cover all non-NULL values.
+        const double null_frac =
+            table.Rows() > 0 &&
+                    static_cast<size_t>(la->column) < table.Columns()
+                ? Dbl(table.Column(static_cast<size_t>(la->column))
+                          .NullCount()) /
+                      Dbl(table.Rows())
+                : 0.0;
+        return ClampProbability(1.0 - null_frac);
+      }
       return std::max(l, r);
     }
     return ClampProbability(l + r - (l * r));
+  }
+  if (binary.Op() == BinaryOperation::kIsDistinctFrom ||
+      binary.Op() == BinaryOperation::kIsNotDistinctFrom) {
+    const bool is_distinct = binary.Op() == BinaryOperation::kIsDistinctFrom;
+    const auto col_const = [&](const Expression& a,
+                               const Expression& b) -> std::optional<double> {
+      if (a->Type() != TypeTag::kColumnValue ||
+          b->Type() != TypeTag::kConstantValue || table.Rows() == 0) {
+        return std::nullopt;
+      }
+      const int off =
+          ResolveStatsColumn(table, schema, a->AsColumnValue().GetColumnName());
+      if (off < 0) {
+        return std::nullopt;
+      }
+      const ColumnStats& st = table.Column(static_cast<size_t>(off));
+      const Value& v = b->AsConstantValue().GetValue();
+      const double eq_prob =
+          v.IsNull()
+              ? (st.Unmeasured() ? 0.1
+                                 : Dbl(st.NullCount()) / Dbl(table.Rows()))
+              : ColumnConstantSelectivity(st, table.Rows(),
+                                          BinaryOperation::kEquals, v);
+      return is_distinct ? ClampProbability(1.0 - eq_prob)
+                         : ClampProbability(eq_prob);
+    };
+    if (const auto p = col_const(binary.Left(), binary.Right())) {
+      return *p;
+    }
+    if (const auto p = col_const(binary.Right(), binary.Left())) {
+      return *p;
+    }
   }
   if (const auto atom = ExtractAtomicPredicate(schema, predicate)) {
     if (atom->column < 0 ||
@@ -1629,7 +1765,21 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
     }
     return Dbl(non_null_count_) / Dbl(distinct_count_);
   }
-  return histogram_.empty() ? Dbl(non_null_count_) / Dbl(distinct_count_) : 0.0;
+  if (histogram_.empty()) {
+    size_t mcv_mass = 0;
+    for (const ValueFrequency& f : most_common_values_) {
+      mcv_mass += f.count;
+    }
+    if (mcv_mass >= non_null_count_ && !most_common_values_.empty()) {
+      return 0.0;
+    }
+    const size_t rem_rows = non_null_count_ - mcv_mass;
+    const size_t rem_ndv = distinct_count_ > most_common_values_.size()
+                               ? distinct_count_ - most_common_values_.size()
+                               : 1;
+    return Dbl(rem_rows) / Dbl(rem_ndv);
+  }
+  return 0.0;
 }
 
 double ColumnStats::ClusteringStrength() const {
@@ -1795,6 +1945,24 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
     return Dbl(non_null_count_) * 0.5;
   }
   double result = 0;
+  double hist_total = 0;
+  for (const HistogramBucket& b : histogram_) {
+    hist_total += Dbl(b.count);
+  }
+  double mcv_total = 0;
+  for (const ValueFrequency& f : most_common_values_) {
+    mcv_total += Dbl(f.count);
+  }
+  const bool separated_mcv =
+      !most_common_values_.empty() &&
+      (hist_total + mcv_total <= Dbl(non_null_count_) * 1.05 + 1.0);
+  if (separated_mcv) {
+    for (const ValueFrequency& f : most_common_values_) {
+      if (CompareForOrderBy(f.value, *value) < 0) {
+        result += Dbl(f.count);
+      }
+    }
+  }
   for (const HistogramBucket& b : histogram_) {
     if (CompareForOrderBy(*value, b.lower) <= 0) {
       break;

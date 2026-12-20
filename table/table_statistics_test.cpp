@@ -1849,4 +1849,59 @@ TEST_F(TableStatisticsTest, SampledUniqueColumnScalesBucketNdvAndFiltersMcv) {
   EXPECT_LE(est, 1.5);
 }
 
+TEST_F(TableStatisticsTest,
+       ThreeValuedNotNotInIsDistinctFromAndSameColOrRanges) {
+  auto ctx = db_->BeginContext();
+  Schema schema("est_edge", {Column("k", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(ctx, schema));
+  // 50 NULLs, 20 rows with k=1 (MCV), 30 distinct values k=11..40.
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(table.Insert(ctx.txn_, Row({Value()})).HasValue());
+  }
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(table.Insert(ctx.txn_, Row({Value(int64_t{1})})).HasValue());
+  }
+  for (int64_t v = 11; v <= 40; ++v) {
+    ASSERT_TRUE(table.Insert(ctx.txn_, Row({Value(v)})).HasValue());
+  }
+  TableStatistics stats(schema);
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const Expression col = ColumnValueExp(ColumnName("est_edge", "k"));
+  // NOT (k = 1) must exclude the 50% NULL rows (UNKNOWN), giving ~0.30 not
+  // 0.80.
+  const Expression not_eq1 = UnaryExpressionExp(
+      BinaryExpressionExp(col, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      UnaryOperation::kNot);
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, not_eq1), 0.30, 0.05);
+
+  // NOT (k IN (1, NULL)) is always FALSE/UNKNOWN -> 0.0.
+  const Expression not_in_null = UnaryExpressionExp(
+      InExpressionExp(col, {ConstantValueExp(Value(int64_t{1})),
+                            ConstantValueExp(Value())}),
+      UnaryOperation::kNot);
+  EXPECT_DOUBLE_EQ(stats.EstimateSelectivity(schema, not_in_null), 0.0);
+
+  // k IS NOT DISTINCT FROM NULL matches the 50% NULLs; IS DISTINCT FROM 1
+  // matches the 80% non-1 rows (including NULLs).
+  const Expression is_not_dist_null = BinaryExpressionExp(
+      col, BinaryOperation::kIsNotDistinctFrom, ConstantValueExp(Value()));
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, is_not_dist_null), 0.50, 0.02);
+  const Expression is_dist_1 =
+      BinaryExpressionExp(col, BinaryOperation::kIsDistinctFrom,
+                          ConstantValueExp(Value(int64_t{1})));
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, is_dist_1), 0.80, 0.05);
+
+  // Disjoint same-column OR: (k < 10) OR (k > 30) -> ~0.20 + ~0.10 = ~0.30.
+  const Expression disj_or = BinaryExpressionExp(
+      BinaryExpressionExp(col, BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{10}))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(col, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{30}))));
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, disj_or), 0.30, 0.06);
+}
+
 }  // namespace tinylamb
