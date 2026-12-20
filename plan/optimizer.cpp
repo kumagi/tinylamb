@@ -2060,10 +2060,6 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
       HasQuery(eff_having)) {
     return Status::kNotImplemented;
   }
-  if (tail.distinct && (!tail.order_expressions.empty() ||
-                        tail.limit_count != 0 || tail.limit_offset != 0)) {
-    return Status::kNotImplemented;
-  }
   if (!tail.order_expressions.empty() &&
       tail.order_expressions.size() != tail.order_ascending.size()) {
     return Status::kNotImplemented;
@@ -2276,10 +2272,37 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     WrapPlan(result, std::make_shared<ProjectionPlan>(dist, proj));
     return result;
   }
+  // AggregationPlan always outputs (grouping_keys..., aggs...), so DISTINCT
+  // inside the Memo deduplicates on the full grouped tuple (which is already
+  // unique). When SELECT drops any grouping key or computes new expressions,
+  // DISTINCT must run after ProjectionPlan.
+  const bool all_gkeys_projected = rg::all_of(res_keys, [&](const Expr& gk) {
+    if (!IsCol(gk)) {
+      return false;
+    }
+    const Str gname = ColOf(gk).name;
+    return rg::any_of(proj, [&](const Named& p) {
+      return p.expression && IsCol(p.expression) &&
+             ColOf(p.expression).name == gname;
+    });
+  });
+  const bool distinct_needs_post_proj =
+      tail.distinct &&
+      (!all_gkeys_projected || !rg::all_of(proj, [](const Named& p) {
+        return p.expression && IsCol(p.expression);
+      }));
+  if (distinct_needs_post_proj &&
+      (!rw_order.empty() || (tail.has_limit && tail.limit_count != 0) ||
+       tail.limit_offset != 0)) {
+    return Status::kNotImplemented;
+  }
   QueryData grouped = core;
   grouped.select_ = std::move(aggs);
   grouped.grouping_keys_ = std::move(res_keys);
   grouped.having_ = std::move(rw_having);
+  if (tail.distinct && !distinct_needs_post_proj) {
+    grouped.distinct_ = true;
+  }
   if (!rw_order.empty()) {
     grouped.order_expressions_ = std::move(rw_order);
     grouped.order_ascending_ = tail.order_ascending;
@@ -2291,10 +2314,111 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
                        tail.limit_count != 0;
   ASSIGN_OR_RETURN(Plan, agg_plan, Optimize(grouped, ctx, options));
   WrapPlan(agg_plan, std::make_shared<ProjectionPlan>(agg_plan, proj));
-  if (tail.distinct) {
+  if (distinct_needs_post_proj) {
     WrapPlan(agg_plan, std::make_shared<DistinctPlan>(agg_plan));
   }
+  if (tail.has_limit && tail.limit_count == 0) {
+    WrapPlan(agg_plan, std::make_shared<EmptyPlan>(agg_plan));
+  }
   return agg_plan;
+}
+
+StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
+    const std::vector<Plan>& children,
+    const std::vector<Expression>& order_expressions,
+    const std::vector<bool>& order_ascending,
+    const std::vector<std::optional<bool>>& order_nulls_first,
+    const std::vector<std::string>& order_collations, size_t limit_count,
+    size_t limit_offset, bool with_ties, TransactionContext& ctx) {
+  if (children.empty() || order_expressions.empty() ||
+      order_expressions.size() != order_ascending.size() ||
+      order_expressions.size() != order_nulls_first.size() ||
+      order_expressions.size() != order_collations.size()) {
+    return Status::kNotImplemented;
+  }
+  std::vector<ColumnName> req_cols;
+  req_cols.reserve(order_expressions.size());
+  for (const Expression& e : order_expressions) {
+    if (!e || e->Type() != TT::kColumnValue) {
+      return Status::kNotImplemented;
+    }
+    req_cols.push_back(ColOf(e));
+  }
+  cascades::Memo memo;
+  std::vector<cascades::GroupId> kid_groups;
+  std::vector<std::string> all_rels;
+  kid_groups.reserve(children.size());
+  all_rels.reserve(children.size());
+  for (size_t ci = 0; ci < children.size(); ++ci) {
+    const std::string rel = "$setop_" + std::to_string(ci);
+    all_rels.push_back(rel);
+    const cascades::GroupId g = memo.EnsureGroup({rel});
+    memo.AddExpression(g,
+                       cascades::LogicalExpression{
+                           .operation = cascades::LogicalOperator::kDerivedPlan,
+                           .derived_plan = children[ci],
+                       });
+    kid_groups.push_back(g);
+  }
+  const cascades::GroupId u_group =
+      memo.EnsureDerivedGroup(all_rels, "setop_union_all");
+  memo.AddExpression(u_group,
+                     cascades::LogicalExpression{
+                         .operation = cascades::LogicalOperator::kUnionAll,
+                         .children = std::move(kid_groups),
+                     });
+  const bool use_topn = limit_count != 0;
+  Nameds ord_targets;
+  ord_targets.reserve(order_expressions.size());
+  for (const Expression& e : order_expressions) {
+    ord_targets.emplace_back("", e);
+  }
+  cascades::LogicalExpression ord_le{
+      .operation = use_topn ? cascades::LogicalOperator::kTopN
+                            : cascades::LogicalOperator::kSort,
+      .children = {u_group},
+      .target_list = std::move(ord_targets),
+      .sort_ascending = order_ascending,
+      .sort_nulls_first = order_nulls_first,
+      .limit_count = use_topn ? limit_count : 0,
+      .limit_offset = use_topn ? limit_offset : 0,
+      .with_ties = use_topn && with_ties,
+  };
+  cascades::GroupId top_group =
+      memo.EnsureDerivedGroup(all_rels, use_topn ? "setop_topn" : "setop_sort");
+  memo.AddExpression(top_group, std::move(ord_le));
+  if (!use_topn && limit_offset != 0) {
+    const cascades::GroupId lim_group =
+        memo.EnsureDerivedGroup(all_rels, "setop_limit");
+    memo.AddExpression(lim_group,
+                       cascades::LogicalExpression{
+                           .operation = cascades::LogicalOperator::kLimit,
+                           .children = {top_group},
+                           .limit_count = 0,
+                           .limit_offset = limit_offset,
+                       });
+    top_group = lim_group;
+  }
+  cascades::PhysicalProperties req;
+  req.ordering = std::move(req_cols);
+  req.sort_ascending = order_ascending;
+  req.sort_nulls_first = order_nulls_first;
+  req.sort_collations = order_collations;
+  req.ordering_required = !use_topn;
+  if (use_topn) {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    req.limit_hint =
+        limit_offset > kMax - limit_count ? kMax : limit_offset + limit_count;
+  }
+  cascades::RuleContext rctx;
+  rctx.transaction = &ctx;
+  cascades::SearchEngine eng(memo, cascades::RuleSet::Default());
+  auto best = eng.Optimize(top_group, req, DefaultImplementationRules(), rctx);
+  if (!best || !best->plan) {
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+    return Status::kNotImplemented;
+  }
+  return best->plan;
 }
 
 StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,

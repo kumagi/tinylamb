@@ -49,6 +49,7 @@ struct GroupingTailSpec {
   std::vector<std::optional<bool>> order_nulls_first{};
   size_t limit_count{0};
   size_t limit_offset{0};
+  bool has_limit{false};
   bool with_ties{false};
   bool distinct{false};
 };
@@ -66,13 +67,23 @@ class Optimizer {
   static bool SupportsGrouping(const std::vector<Expression>& keys,
                                const std::vector<NamedExpression>& outputs);
   // Plan grouped SQL (including global agg, expression keys, HAVING, ORDER BY,
-  // LIMIT/OFFSET, and DISTINCT) with scan and aggregation in one Cascades Memo.
+  // LIMIT/OFFSET, WITH TIES, and DISTINCT) with scan and aggregation in one
+  // Cascades Memo.
   static StatusOr<Plan> OptimizeGrouping(
       const QueryData& core, const Plan& input,
       const std::vector<Expression>& keys,
       const std::vector<NamedExpression>& outputs, TransactionContext& ctx,
       const OptimizerOptions& options = OptimizerOptions::Default(),
       const Expression& having = nullptr, const GroupingTailSpec& tail = {});
+  // Plan UNION ALL with ORDER BY / LIMIT / OFFSET / WITH TIES in a Cascades
+  // Memo (comparing MergeAppend against Sort/TopN with per-key collations).
+  static StatusOr<Plan> OptimizeUnionAllOrdering(
+      const std::vector<Plan>& children,
+      const std::vector<Expression>& order_expressions,
+      const std::vector<bool>& order_ascending,
+      const std::vector<std::optional<bool>>& order_nulls_first,
+      const std::vector<std::string>& order_collations, size_t limit_count,
+      size_t limit_offset, bool with_ties, TransactionContext& ctx);
 };
 
 }  // namespace tinylamb
