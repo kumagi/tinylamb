@@ -58,6 +58,8 @@ struct OocTelemetrySnapshot {
   uint64_t tlcs_pread_calls{0};
   uint64_t tlcs_mapped_bytes{0};
   uint64_t row_conversions{0};
+  uint64_t grant_denials{0};
+  uint64_t max_denied_bytes{0};
   uint64_t serial_work_ns{0};
   uint64_t barrier_wait_ns{0};
   // Nonempty, sealed spill partitions. Each Grace side and each level is
@@ -82,7 +84,7 @@ struct OocTelemetrySnapshot {
   uint64_t reclaim_calls{0};
   uint64_t reclaim_bytes{0};
 
-  void ExplainPartitions(std::ostream& out) const;
+  void ExplainPressure(std::ostream& out) const;
 };
 
 struct OocQueryMetrics {
@@ -97,6 +99,8 @@ struct OocQueryMetrics {
   std::atomic<uint64_t> tlcs_pread_calls{0};
   std::atomic<uint64_t> tlcs_mapped_bytes{0};
   std::atomic<uint64_t> row_conversions{0};
+  std::atomic<uint64_t> grant_denials{0};
+  std::atomic<uint64_t> max_denied_bytes{0};
   std::atomic<uint64_t> serial_work_ns{0};
   std::atomic<uint64_t> barrier_wait_ns{0};
   std::atomic<uint64_t> partition_count{0};
@@ -149,6 +153,8 @@ class OocQueryScope {
   // without a transfer. Neither measures physical device traffic.
   static void RecordTlcsRead(size_t requested, size_t transferred,
                              bool mapped) noexcept;
+  // One failed TryConsume attempt, even if a smaller retry succeeds.
+  static void RecordGrantDenial(size_t bytes) noexcept;
   // Records columnar-to-Row conversions (e.g. DataChunk::RowAt).
   static void RecordRowConversion(size_t rows = 1) noexcept;
   // Records time spent in defined serial Combine/Finalize/index-build sections.

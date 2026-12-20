@@ -362,8 +362,12 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
   if (bytes == 0) {
     return true;
   }
-  if (ProcessMemoryBudget::Global().ConsumeInjectedMemoryFailure()) {
+  auto denied = [bytes] {
+    OocQueryScope::RecordGrantDenial(bytes);
     return false;
+  };
+  if (ProcessMemoryBudget::Global().ConsumeInjectedMemoryFailure()) {
+    return denied();
   }
   if (!limited_) {
     RecordPeak(AddSaturatingAtomic(used_bytes_, bytes, kAcqRel));
@@ -373,7 +377,7 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
   while (true) {
     const size_t limit = granted_bytes_.load(kAcq);
     if (cur > limit || bytes > limit - cur) {
-      return false;
+      return denied();
     }
     const size_t next = cur + bytes;
     if (used_bytes_.compare_exchange_weak(cur, next, kAcqRel, kAcq)) {
@@ -384,7 +388,7 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
         return true;
       }
       ReleaseConsumed(bytes);
-      return false;
+      return denied();
     }
   }
 }

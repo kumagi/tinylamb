@@ -98,12 +98,24 @@ struct TlcsReads {
   uint64_t mapped{};
 };
 thread_local TlcsReads pending_tlcs;
+thread_local uint64_t pending_denials = 0, largest_denial = 0;
+
+template <typename T>
+void UpdateMaxAtomic(std::atomic<T>& target, T val) noexcept {
+  T cur = target.load(kRlx);
+  while (val > cur && !target.compare_exchange_weak(cur, val, kRlx, kRlx)) {
+  }
+}
 
 void FlushMovement() noexcept {
-  if (!pending_rows && !pending_decode_bytes && !pending_tlcs.requested &&
-      !pending_tlcs.calls)
+  if (!pending_denials && !pending_rows && !pending_decode_bytes &&
+      !pending_tlcs.requested && !pending_tlcs.calls)
     return;
   ForEachQuery([](OocQueryMetrics& m) {
+    if (pending_denials) {
+      m.grant_denials.fetch_add(pending_denials, kRlx);
+      UpdateMaxAtomic(m.max_denied_bytes, largest_denial);
+    }
     if (pending_rows) m.row_conversions.fetch_add(pending_rows, kRlx);
     if (pending_decode_bytes)
       m.decoded_bytes.fetch_add(pending_decode_bytes, kRlx);
@@ -118,19 +130,13 @@ void FlushMovement() noexcept {
   });
   pending_rows = pending_decode_bytes = 0;
   pending_tlcs = {};
+  pending_denials = largest_denial = 0;
 }
 
 template <typename Fn>
 void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
   fn(global);
   ForEachQuery(fn);
-}
-
-template <typename T>
-void UpdateMaxAtomic(std::atomic<T>& target, T val) noexcept {
-  T cur = target.load(kRlx);
-  while (val > cur && !target.compare_exchange_weak(cur, val, kRlx, kRlx)) {
-  }
 }
 
 bool TryAddCappedAtomic(std::atomic<size_t>& counter, size_t bytes,
@@ -251,6 +257,8 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
           .tlcs_pread_calls = tlcs_pread_calls.load(kAcq),
           .tlcs_mapped_bytes = tlcs_mapped_bytes.load(kAcq),
           .row_conversions = row_conversions.load(kAcq),
+          .grant_denials = grant_denials.load(kAcq),
+          .max_denied_bytes = max_denied_bytes.load(kAcq),
           .serial_work_ns = serial_work_ns.load(kAcq),
           .barrier_wait_ns = barrier_wait_ns.load(kAcq),
           .partition_count = partition_count.load(kAcq),
@@ -307,6 +315,12 @@ void OocQueryScope::RecordCopy(size_t bytes, bool materialized) noexcept {
   });
 }
 
+void OocQueryScope::RecordGrantDenial(size_t bytes) noexcept {
+  if (!tl_ooc_query_scope) return;
+  ++pending_denials;
+  largest_denial = std::max<uint64_t>(largest_denial, bytes);
+}
+
 void OocQueryScope::RecordRowConversion(size_t rows) noexcept {
   if (tl_ooc_query_scope) pending_rows += rows;
 }
@@ -345,7 +359,10 @@ void OocQueryScope::RecordSpillPartition(uint64_t bytes,
   });
 }
 
-void OocTelemetrySnapshot::ExplainPartitions(std::ostream& out) const {
+void OocTelemetrySnapshot::ExplainPressure(std::ostream& out) const {
+  if (grant_denials)
+    out << " grant_denials=" << grant_denials
+        << " max_denied_bytes=" << max_denied_bytes;
   if (!partition_count) return;
   out << " partition_count=" << partition_count
       << " partition_bytes=" << partition_bytes

@@ -306,7 +306,18 @@ TEST(QueryGrantTest,
   const size_t full = grant.GrantedBytes();
   const size_t first_release = full / 2;
   const size_t second_release = full - first_release;
-  ASSERT_TRUE(grant.TryConsume(full));
+  OocQueryMetrics query, stage;
+  OocQueryScope outer(&query);
+  ASSERT_TRUE(grant.TryConsume(full - 1));
+  {
+    OocQueryScope inner(&stage);
+    QueryMemoryGrant::LocalBatchCache cache(&grant, 4096);
+    ASSERT_TRUE(cache.Reserve(1));
+    EXPECT_EQ(grant.UsedBytes(), full);
+  }
+  EXPECT_EQ(stage.Snapshot().grant_denials, 1U);
+  EXPECT_EQ(stage.Snapshot().max_denied_bytes, 4096U);
+  ASSERT_TRUE(grant.TryConsume(1));
   Status oom;
   EXPECT_FALSE(b.TryReserveWithReclaim(
       MemoryPoolKind::kQuery, b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
@@ -327,7 +338,10 @@ TEST(QueryGrantTest,
   EXPECT_FALSE(grant.TryConsume(1));
 
   grant.ReleaseGrant();
-  EXPECT_FALSE(grant.TryConsume(1));
+  EXPECT_FALSE(grant.TryConsume(8192));
+  EXPECT_EQ(query.Snapshot().grant_denials, 3U);
+  EXPECT_EQ(query.Snapshot().max_denied_bytes, 8192U);
+  EXPECT_EQ(stage.Snapshot().grant_denials, 1U);
 }
 
 TEST(QueryGrantTest, ConcurrentTryConsumeAndReclaimNeverExceedGrant) {
