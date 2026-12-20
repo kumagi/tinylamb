@@ -4466,36 +4466,23 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               }
               const auto rhs = binary && !integer_arg ? view(right, inst.rhs)
                                                       : std::string_view{};
-              const bool trim = LambScalar::IsTrim(inst.builtin);
-              if (inst.builtin == ScalarFunctionId::kConcat || integer_arg ||
-                  trim) {
-                const StringSlice* slice;
-                if (repeat) {
-                  ASSIGN_OR_RETURN(
-                      RepeatedText, text,
-                      RepeatedText::Prepare(lhs, right.value->value.int_value));
-                  slice = storage().Repeat(text);
-                } else if (substring) {
-                  ASSIGN_OR_RETURN(
-                      std::string_view, part,
-                      SubstringView(lhs, source == ValueType::kBytes,
-                                    inst.builtin, right.value->value.int_value,
-                                    length ? std::optional<int64_t>(
-                                                 length->value.int_value)
-                                           : std::nullopt));
-                  slice = storage().Borrow(part);
-                } else if (trim) {
-                  slice = storage().BorrowResult(
-                      TrimView(lhs, source == ValueType::kBytes, inst.builtin,
-                               binary ? std::optional{rhs} : std::nullopt));
-                } else {
+              if (inst.kind == kCallBuiltin &&
+                  LambScalar::SliceInput(inst.type)) {
+                if (inst.builtin == ScalarFunctionId::kConcat) {
                   if (rhs.empty() && (left.column || left.value))
                     return left.Read();
                   if (lhs.empty() && (right.column || right.value))
                     return right.Read();
-                  slice = storage().Concat(lhs, rhs);
                 }
-                if (!slice) return storage().GetStatus();
+                ASSIGN_OR_RETURN(
+                    const StringSlice*, slice,
+                    storage().TextResult(
+                        inst.builtin, source == ValueType::kBytes, lhs,
+                        binary && !integer_arg ? std::optional{rhs}
+                                               : std::nullopt,
+                        integer_arg ? right.value->value.int_value : 0,
+                        length ? std::optional<int64_t>(length->value.int_value)
+                               : std::nullopt));
                 return source == ValueType::kBytes
                            ? Value::Bytes(slice->View())
                            : Value(std::string(slice->View()));

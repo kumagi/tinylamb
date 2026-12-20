@@ -2168,6 +2168,35 @@ TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
       LambProjectionStage::Match(0, FunctionCallExp("concat", {s, b}), schema));
 }
 
+TEST(HighProgramTest, TextResultAbiSeparatesCutsetsCountsAndLengths) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar),
+                            Column("cut", ValueType::kVarChar),
+                            Column("n", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value(" é "), Value(""), Value(2)}));
+  input.Append(Row({Value("a long borrowed string a"), Value("a"), Value(3)}));
+  input.Append(Row({Value("ignored"), Value("x"), Value(-1)}));
+  input.Append(Row({Value(), Value(""), Value(-1)}));
+  input.Append(Row({Value("x"), Value("x"), Value(0)}));
+  const auto n = ColumnValueExp("t.n");
+  const auto trimmed =
+      FunctionCallExp("trim", {ColumnValueExp("t.s"), ColumnValueExp("t.cut")});
+  const auto repeated = FunctionCallExp("repeat", {trimmed, n});
+  const auto part =
+      FunctionCallExp("substr", {repeated, ConstantValueExp(Value(1)), n});
+  const auto joined = FunctionCallExp("concat", {part, trimmed});
+
+  const auto take = BinaryExpressionExp(n, BinaryOperation::kNotEquals,
+                                        ConstantValueExp(Value(0)));
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("if", {take, joined, trimmed}),
+                    {1, 0, 3, 4, 1}, {2});
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("iferror", {joined, ConstantValueExp(Value("caught"))}),
+      {2, 1, 3, 2, 4, 0}, {});
+}
+
 TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),

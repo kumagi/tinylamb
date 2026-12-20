@@ -47,6 +47,7 @@
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/repeated_text.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -74,6 +75,32 @@
 #endif
 
 namespace tinylamb {
+
+StatusOr<const StringSlice*> LambStageArena::TextResult(
+    ScalarFunctionId id, bool bytes, std::string_view input,
+    std::optional<std::string_view> second, int64_t arg,
+    std::optional<int64_t> length) {
+  RETURN_IF_FAIL(GetStatus());
+  const StringSlice* result;
+  if (id == ScalarFunctionId::kConcat && second) {
+    result = Concat(input, *second);
+  } else if (id == ScalarFunctionId::kRepeat) {
+    ASSIGN_OR_RETURN(RepeatedText, text, RepeatedText::Prepare(input, arg));
+    result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
+  } else if (LambScalar::IsTrim(id)) {
+    ASSIGN_OR_RETURN(std::string_view, part,
+                     TrimView(input, bytes, id, second));
+    result = Borrow(part);
+  } else if (LambScalar::IsSubstring(id)) {
+    ASSIGN_OR_RETURN(std::string_view, part,
+                     SubstringView(input, bytes, id, arg, length));
+    result = Borrow(part);
+  } else {
+    return Status::kCorrupt;
+  }
+  if (!result) return GetStatus();
+  return result;
+}
 
 namespace jit_detail {
 namespace {
@@ -2121,56 +2148,49 @@ extern "C" const StringSlice* TinylambLiteralSlice(LambStageArena* arena,
   return arena->Borrow(StageTextView(data, true));
 }
 
-// The arena keeps the failure status and owns descriptors and payloads.
-extern "C" const StringSlice* TinylambTextPair(LambStageArena* arena,
-                                               uint32_t operation,
-                                               uint32_t flags, const void* lhs,
-                                               const void* rhs) noexcept {
-  const auto left = StageTextView(lhs, flags & 1);
-  const auto id = static_cast<ScalarFunctionId>(operation);
-  // A missing operand selects the default cutset. A supplied empty
-  // string has a descriptor and trims nothing.
-  if (LambScalar::IsTrim(id))
-    return arena->BorrowResult(TrimView(
-        left, flags & 4, id,
-        rhs ? std::optional{StageTextView(rhs, flags & 2)} : std::nullopt));
-  const auto right = StageTextView(rhs, flags & 2);
-  // A frame literal has no StringSlice descriptor to lend.
-  if (right.empty() && !(flags & 1))
-    return static_cast<const StringSlice*>(lhs);
-  if (left.empty() && !(flags & 2)) return static_cast<const StringSlice*>(rhs);
-  return arena->Concat(left, right);
-}
-
 extern "C" void TinylambFinishLane(LambStageArena* arena) noexcept {
   arena->FinishLane();
 }
 
-// REPEAT and substring functions take text followed by signed integers.
-// A bad count or length is a SQL error. Arena failures survive IFERROR.
+// One ABI for all variable-length text results. A catchable SQL error
+// is distinct from a failed invocation, even inside a recovery arm.
 extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
                                        uint32_t operation, uint32_t flags,
-                                       const void* data, int64_t arg,
-                                       int64_t length,
+                                       const void* data, const void* rhs,
+                                       int64_t arg, int64_t length,
                                        uint64_t* bits) noexcept {
   try {
     const auto id = static_cast<ScalarFunctionId>(operation);
     const auto input = StageTextView(data, flags & 1);
-    const StringSlice* slice;
-    if (id == ScalarFunctionId::kRepeat) {
-      auto text = RepeatedText::Prepare(input, arg);
-      if (!text.HasValue()) return 1;
-      slice = arena->Repeat(text.Value());
-    } else {
-      auto part =
-          SubstringView(input, flags & 4, id, arg,
-                        flags & 8 ? optional<int64_t>(length) : std::nullopt);
-      if (!part.HasValue()) return 1;
-      slice = arena->Borrow(part.Value());
+    const auto second =
+        rhs ? std::optional{StageTextView(rhs, flags & 2)} : std::nullopt;
+    // Frame literals have no StringSlice descriptor to lend.
+    if (id == ScalarFunctionId::kConcat && second) {
+      if (second->empty() && !(flags & 1)) {
+        *bits = std::bit_cast<uint64_t>(data);
+        return 0;
+      }
+      if (input.empty() && !(flags & 2)) {
+        *bits = std::bit_cast<uint64_t>(rhs);
+        return 0;
+      }
     }
-    if (!slice) return 2;
-    *bits = std::bit_cast<uint64_t>(slice);
+    auto result =
+        arena->TextResult(id, flags & 4, input, second, arg,
+                          flags & 8 ? optional<int64_t>(length) : std::nullopt);
+    if (!result.HasValue()) {
+      const auto& status = result.GetStatus();
+      if (!MustAbortEvaluation(status) &&
+          status.GetCode() != StatusCode::kCorrupt)
+        return 1;
+      arena->RecordFailure(status.GetCode());
+      return 2;
+    }
+    *bits = std::bit_cast<uint64_t>(result.Value());
     return 0;
+  } catch (const std::bad_alloc&) {
+    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
+    return 2;
   } catch (...) {
     return 2;
   }
@@ -2842,15 +2862,18 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                      ? 2
                      : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
-            if (inst.builtin == ScalarFunctionId::kRepeat ||
-                LambScalar::IsSubstring(inst.builtin)) {
+            if (LambScalar::SliceInput(inst.type)) {
+              const bool text_rhs =
+                  inst.arity >= 2 &&
+                  LambScalar::SliceInput(program.code[inst.rhs].type);
               auto* code = u.IfElse(
                   active, "text_result",
                   [&]() -> Val* {
-                    auto* sig = llvm::FunctionType::get(
-                        u.i64,
-                        {u.ptr, u.i32, u.i32, u.ptr, u.i64, u.i64, u.ptr},
-                        false);
+                    auto* sig =
+                        llvm::FunctionType::get(u.i64,
+                                                {u.ptr, u.i32, u.i32, u.ptr,
+                                                 u.ptr, u.i64, u.i64, u.ptr},
+                                                false);
                     auto* callee = u.b.CreateIntToPtr(
                         u.I64(reinterpret_cast<uintptr_t>(&TinylambTextResult)),
                         u.ptr);
@@ -2859,7 +2882,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         {fn->getArg(6),
                          u.I32(static_cast<uint32_t>(inst.builtin)),
                          u.I32(flags | (inst.arity == 3 ? 8 : 0)),
-                         arg.value.bits, values[inst.rhs].value.bits,
+                         arg.value.bits,
+                         text_rhs ? values[inst.rhs].value.bits
+                                  : llvm::Constant::getNullValue(u.ptr),
+                         inst.arity >= 2 && !text_rhs
+                             ? values[inst.rhs].value.bits
+                             : u.I64(0),
                          inst.arity == 3 ? values.back().value.bits : u.I64(0),
                          call_result});
                   },
@@ -2870,34 +2898,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               auto* absent = u.Ne(code, u.I64(0));
               auto* bits = u.Sel(absent, u.I64(0), u.Load(u.i64, call_result));
               value = {u.b.CreateIntToPtr(bits, u.ptr), absent};
-              break;
-            }
-            if (inst.builtin == ScalarFunctionId::kConcat ||
-                LambScalar::IsTrim(inst.builtin)) {
-              auto* slice = u.IfElse(
-                  active, "text_pair",
-                  [&]() -> Val* {
-                    auto* sig = llvm::FunctionType::get(
-                        u.ptr, {u.ptr, u.i32, u.i32, u.ptr, u.ptr}, false);
-                    auto* callee = u.b.CreateIntToPtr(
-                        u.I64(reinterpret_cast<uintptr_t>(&TinylambTextPair)),
-                        u.ptr);
-                    return u.b.CreateCall(
-                        sig, callee,
-                        {fn->getArg(6),
-                         u.I32(static_cast<uint32_t>(inst.builtin)),
-                         u.I32(flags), arg.value.bits,
-                         inst.arity >= 2
-                             ? values[inst.rhs].value.bits
-                             : llvm::Constant::getNullValue(u.ptr)});
-                  },
-                  [&] { return llvm::Constant::getNullValue(u.ptr); });
-              // No payload exists on skipped lanes. A missing active result
-              // rejects the entire batch even under a SQL error handler.
-              auto* absent = u.b.CreateIsNull(slice);
-              runtime_failure = u.Or(runtime_failure, u.And(active, absent));
-              value = {slice, absent};
-              failed = child_failed;
               break;
             }
             auto* result = u.IfElse(

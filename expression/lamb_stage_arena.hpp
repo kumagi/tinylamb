@@ -7,13 +7,14 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/query_grant.hpp"
 #include "expression/data_chunk.hpp"
-#include "expression/repeated_text.hpp"
+#include "expression/function_registry.hpp"
 
 namespace tinylamb {
 
@@ -54,13 +55,12 @@ class LambStageArena {
     status_ = StatusCode::kSuccess;
   }
 
-  // Preserve allocation errors from functions that prepare a borrowed view.
-  [[nodiscard]] const StringSlice* BorrowResult(
-      const StatusOr<std::string_view>& text) noexcept {
-    if (text.HasValue()) return Borrow(text.Value());
-    RecordFailure(text.GetStatus().GetCode());
-    return nullptr;
-  }
+  // Arguments are validated by LambScalar and evaluated only on demand.
+  // A missing cutset differs from a supplied empty string.
+  [[nodiscard]] StatusOr<const StringSlice*> TextResult(
+      ScalarFunctionId id, bool bytes, std::string_view input,
+      std::optional<std::string_view> second, int64_t arg,
+      std::optional<int64_t> length);
 
   // The caller keeps the backing frame, input column or temporary alive
   // through the last read. Only the descriptor needs new storage.
@@ -90,10 +90,6 @@ class LambStageArena {
       if (!lhs.empty()) std::memcpy(out, lhs.data(), lhs.size());
       if (!rhs.empty()) std::memcpy(out + lhs.size(), rhs.data(), rhs.size());
     });
-  }
-
-  [[nodiscard]] const StringSlice* Repeat(const RepeatedText& text) noexcept {
-    return MakeSlice(text.Size(), [&](char* out) { text.WriteTo(out); });
   }
 
  private:
