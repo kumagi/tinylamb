@@ -448,12 +448,15 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
 }
 
 namespace {
-LambProjectionStage MatchProjection(const LambOp& node, const Schema& schema) {
+LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
+                                    const Schema& schema,
+                                    const LambOp* logical = nullptr) {
   LambProjectionStage stage;
   std::vector<LambProjectionStage::Bound> bindings;
   bool complete = true;
-  for (size_t i = 0; i < node.columns.size(); ++i) {
-    const auto& expr = node.columns[i].expression;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    if (logical && !logical->RetainMapOutput(i, schema)) continue;
+    const auto& expr = columns[i].expression;
     if (expr && expr->Type() == TypeTag::kColumnValue) continue;
     LambLiteralFrame frame;
     if (auto item = LambProjectionStage::Match(i, expr, schema, &frame))
@@ -484,6 +487,7 @@ bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
   size_t item = 0;
   const auto& required = map.inputs.front().required;
   for (size_t i = 0; i < map.columns.size(); ++i) {
+    if (!map.RetainMapOutput(i, input)) continue;
     if (item < stage.OutputCount() && stage.OutputSlot(item) == i) {
       ++item;
       continue;
@@ -1447,7 +1451,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
               src.shared_cte || !src.regions.empty() || !n.regions.empty())
             return invalid("invalid selection for projection");
         }
-        const auto expected = MatchProjection(n, input);
+        const auto expected = MatchProjection(n.columns, input, &n);
         if (map->items != expected.items ||
             map->result_slots != expected.result_slots)
           return invalid("projection stage does not match output");
@@ -1749,7 +1753,7 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
     if (node.op == HighOp::kMap && node.inputs.size() == 1 &&
         node.projection.empty()) {
       const auto& schema = nodes_[node.inputs.front().producer].schema;
-      auto projection = MatchProjection(node, schema);
+      auto projection = MatchProjection(node.columns, schema, &node);
       if (!projection.items.empty()) {
         auto stage =
             std::make_shared<LambProjectionStage>(std::move(projection));
@@ -2128,22 +2132,44 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
 }
 
 namespace {
+bool TotalMapColumn(const Expression& e, const Schema& source) {
+  if (high_detail::ResolveColumnExprOffset(source, e)) return true;
+  if (e && e->Type() == TypeTag::kConstantValue) {
+    const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
+    return !param || !param->UsesPreparedValues();
+  }
+  return ReusableSlotExpr(e, source) != nullptr;
+}
+
 // Discarding a suffix must not hide errors in a computed projection. This
 // proof also works before liveness has constructed the ordinal mapping.
 bool TotalMap(const LambOp& map, const Schema& source) {
   if (map.columns.empty() || map.columns.size() != map.schema.ColumnCount())
     return false;
   return std::ranges::all_of(map.columns, [&](const NamedExpression& col) {
-    const auto& e = col.expression;
-    if (high_detail::ResolveColumnExprOffset(source, e)) return true;
-    if (e && e->Type() == TypeTag::kConstantValue) {
-      const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
-      return !param || !param->UsesPreparedValues();
-    }
-    return ReusableSlotExpr(e, source) != nullptr;
+    return TotalMapColumn(col.expression, source);
   });
 }
 }  // namespace
+
+bool LambOp::RetainMapOutput(size_t slot, const Schema& input) const {
+  if (slot >= columns.size() || columns.size() != live.size() || live[slot])
+    return true;
+  if (!projection.empty()) return false;
+  // A region can capture other columns and execute under a per-call mask.
+  return !regions.empty() || shared_cte ||
+         !TotalMapColumn(columns[slot].expression, input);
+}
+
+LambStage::Project LambOp::RebindProjection(
+    std::span<const NamedExpression> retained, const Schema& input) const {
+  const auto stage = ProjectionStage();
+  if (!stage || retained.empty()) return stage;
+  auto bound = MatchProjection(retained, input);
+  if (bound.items.empty()) return {};
+  bound.filter_origin = stage->filter_origin;
+  return std::make_shared<LambProjectionStage>(std::move(bound));
+}
 
 void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
   using namespace high_detail;
@@ -2822,8 +2848,8 @@ void HighProgram::Propagate(LambOp& node) {
   switch (node.op) {
     case HighOp::kMap: {
       const auto& cols = node.columns;
-      // Only a total ordinal mapping may discard a dead output. Mixed
-      // projections retain their evaluation order and observable errors.
+      // A total ordinal mapping also preserves the exact observation mask.
+      // For a mixed map keep all potentially observable evaluations.
       for (const auto& col : cols) {
         const auto& e = col.expression;
         if (!e || e->Type() != TypeTag::kColumnValue) break;
@@ -2834,7 +2860,17 @@ void HighProgram::Propagate(LambOp& node) {
       if (node.projection.size() != cols.size() ||
           cols.size() != node.live.size()) {
         node.projection.clear();
-        read_all(cols);
+        for (size_t i = 0; i < cols.size(); ++i) {
+          if (!node.RetainMapOutput(i, schema)) continue;
+          const auto& e = cols[i].expression;
+          if (auto slot = high_detail::ResolveColumnExprOffset(schema, e);
+              slot && *slot < in.size() && i < node.live.size() &&
+              node.live[i] && node.regions.empty()) {
+            in[*slot] |= node.live[i];
+          } else {
+            Read(in, schema, e, node);
+          }
+        }
       } else {
         for (size_t i = 0; i < cols.size(); ++i)
           in[node.projection[i]] |= node.live[i];

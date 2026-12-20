@@ -58,4 +58,46 @@ theorem checkedProjection : CheckedProjectionGoal := by
     · exact (h _ (List.mem_cons_self)).elim
     all_goals simp [firstError] at tail ⊢ <;> assumption
 
+/-- Mixed projection pruning preserves the requested column sequence and the
+first error in original evaluation order. Each column reads the same immutable
+input. Only pure columns with a totality proof for every input may be marked
+removable. Effectful columns must remain even when no reader requests them. -/
+def MixedProjectionGoal : Prop :=
+  ∀ (C R E A : Type) (cols : List C) (requested removable : C → Bool)
+    (eval : R → C → Except E A),
+    (∀ c ∈ cols, removable c = true → ∀ r, ∃ v, eval r c = .ok v) →
+    ∀ r,
+      let kept := cols.filter fun c => requested c || !removable c
+      (kept.filter requested).map (eval r) = (cols.filter requested).map (eval r) ∧
+      firstError (kept.map (eval r)) = firstError (cols.map (eval r))
+
+/-- The stable filter keeps all requested and potentially failing columns.
+An excluded column cannot change the first error because its result is ok. -/
+theorem mixedProjection : MixedProjectionGoal := by
+  intro C R E A cols requested removable eval
+  induction cols with
+  | nil => simp
+  | cons c cols ih =>
+    intro total r
+    obtain ⟨values, errors⟩ := ih (fun k hk => total k (List.mem_cons_of_mem _ hk)) r
+    dsimp only at values errors ⊢
+    constructor
+    · cases h : requested c <;> cases g : removable c <;> simp [h, g, values, -List.filter_filter]
+    · by_cases keep : (requested c || !removable c) = true
+      · cases h : eval r c <;> simp [firstError, keep, h] at errors ⊢ <;> assumption
+      · have removableHead : removable c = true := by
+          cases h : removable c <;> simp [h] at keep ⊢
+        obtain ⟨v, hv⟩ := total c List.mem_cons_self removableHead r
+        simp [firstError, keep, hv] at errors ⊢
+        exact errors
+
+/-- Pruning solely by demand hides the first failure of an unused column
+and instead reports the later failure of a requested column. -/
+theorem demandOnlyChangesFirstError :
+    let cols : List (Except String Nat × Bool) :=
+      [(.error "early", false), (.error "late", true)]
+    firstError (cols.map Prod.fst) = some "early" ∧
+    firstError ((cols.filter Prod.snd).map Prod.fst) = some "late" :=
+  ⟨rfl, rfl⟩
+
 end TinylambOpt.Optimizer.HighIrLiveness

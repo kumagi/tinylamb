@@ -74,6 +74,8 @@
 
 **最初の検証例**は TPC-H Q20 相当の集約越しのフィルタ転送。`SUM(l_quantity)` は DOUBLE。除外される群も含めて、入力の有限性、積算の安全性、確定処理を含む全評価の省略可能性を証明する。行数上限には保証された境界を使う。推定だけなら変換を見送る。入力行数と群数の前後差を実測し、SQL 名による分岐は設けない。
 
+**W1.3 の列要求**。G3 の要求と R7 の式を省略できる条件を混合射影でも共有する。不要な安全な式を削除し、失敗し得る式と評価順を保持する。[実行契約](73-execution-contract.md) と [Lean の前提と反例](78-verification.md) を参照。固定幅の境界と領域を含む混合射影は全列を保持する。
+
 **W1.3 の順序伝播**。R5 と集約への TopN 要求が、混合射影の直接参照を同じ規則でたどる。計算列があっても順序の接頭辞を保持し、[DISTINCT ON の実行試験](../../executor/high_ir_test.cpp) で先頭行の選択と後続行のエラーを検査する。[projected_run_head](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) でキーが連続する入力について、直前行との比較と最初の出現の同値性を示した。
 
 **W1.3 の列需要**。右ビルドの SEMI・ANTI・NULL 対応 ANTI は条件を満たせば右の比較キーだけを要求する。[ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout](../../executor/high_ir_test.cpp) でルートと射影下、複合キー、重複、NULL、空のビルド、残余述語による抑止を検査する。[project_build_keys](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) はキーの再束縛が正しければ三値の比較列全体が保たれることを示す。

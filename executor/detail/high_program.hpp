@@ -633,6 +633,9 @@ struct LambOp {
     }
     return std::nullopt;
   }
+  [[nodiscard]] bool RetainMapOutput(size_t slot, const Schema& input) const;
+  [[nodiscard]] LambStage::Project RebindProjection(
+      std::span<const NamedExpression> retained, const Schema& input) const;
   [[nodiscard]] LambStage::Project ProjectionStage() const {
     if (auto* stage = Stage()) {
       if (auto* attr = std::get_if<LambStage::Project>(&stage->attrs))

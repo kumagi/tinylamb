@@ -1817,16 +1817,20 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     vector<size_t> input_slots;
     const auto* node = lower.consumer;
     const bool direct = node && !node->projection.empty();
+    // Use the retained program's proof. A rebound literal is not evidence
+    // that a parameter can be discarded on a later execution.
+    const auto& logical = code[id];
     const bool partial =
-        direct && rg::find(node->live, uint8_t{0}) != node->live.end();
+        logical.live.size() == ins.columns.size() &&
+        rg::find(logical.live, uint8_t{0}) != logical.live.end();
     // A fixed-width caller (e.g. a materialized CTE) needs the complete
     // projection even when ordinary consumers only request part of it.
     RETURN_IF_FAIL(
         lower.Input(out, partial && !output_slots ? nullptr : &input_slots));
     vector<NamedExpression> retained;
     if (partial && output_slots) {
-      for (size_t i = 0; i < node->live.size(); ++i) {
-        if (node->live[i]) {
+      for (size_t i = 0; i < logical.live.size(); ++i) {
+        if (logical.RetainMapOutput(i, input_schema())) {
           output_slots->push_back(i);
           retained.push_back(ins.columns[i]);
         }
@@ -1885,8 +1889,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           for (size_t slot : input_slots)
             last_use.push_back(edge.last_use[slot]);
       }
-      out->operators.push_back(MakeState<ProjectOp>(
-          graph, columns, src_schema, last_use, ins.ProjectionStage()));
+      out->operators.push_back(
+          MakeState<ProjectOp>(graph, columns, src_schema, last_use,
+                               ins.RebindProjection(retained, src_schema)));
     }
     out->schema = schema;
     return Status::kSuccess;

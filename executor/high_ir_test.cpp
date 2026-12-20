@@ -9223,6 +9223,70 @@ TEST(HighProgramTest,
   EXPECT_EQ(rows, std::vector<int64_t>({5, 7, 9, 5, 7, 9}));
 }
 
+TEST(HighProgramTest, MixedProjectionPrunesOnlyDiscardableBoundOutputs) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_trim_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  auto input = Input("t");
+  auto x = ColumnValueExp("t.x");
+  Plan project = std::make_shared<ProjectionPlan>(
+      input,
+      std::vector<NamedExpression>{
+          {"unused", ColumnName("t.s")},
+          {"next", BinaryExpressionExp(x, BinaryOperation::kAdd,
+                                       ConstantValueExp(Value(1)))},
+          {"missing",
+           UnaryExpressionExp(ColumnValueExp("t.k"), UnaryOperation::kIsNull)},
+          {"square", BinaryExpressionExp(x, BinaryOperation::kMultiply, x)}});
+  Plan root = std::make_shared<ProjectionPlan>(
+      project,
+      std::vector<ColumnName>{ColumnName("square"), ColumnName("next")});
+
+  auto high = ImportHigh(root);
+  ASSERT_SUCCESS(high.GetStatus());
+  auto* map = FindInstruction(high, project.get());
+  ASSERT_TRUE(map && map->ProjectionStage());
+  auto stage = map->ProjectionStage();
+  ASSERT_EQ(stage->OutputCount(), 2U);
+  EXPECT_EQ(stage->OutputSlot(0), 1U);
+  EXPECT_EQ(stage->OutputSlot(1), 3U);
+  EXPECT_EQ(FindInstruction(high, input.get())->live,
+            HighProgram::Mask({0, 0, 1}));
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(root, ctx));
+  DataChunk batch;
+  std::vector<int64_t> rows;
+  while (exec->NextBatch(&batch, 2)) {
+    ASSERT_EQ(batch.ColumnCount(), 2U);
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      rows.push_back(batch.ColumnAt(0).IntegerData()[i]);
+      rows.push_back(batch.ColumnAt(1).IntegerData()[i]);
+    }
+  }
+
+  EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rows, std::vector<int64_t>({25, 6, 49, 8, 81, 10}));
+}
+
+TEST(HighProgramTest, MixedProjectionForwardsNullDemand) {
+  auto input = Input("t");
+  Plan project = std::make_shared<ProjectionPlan>(
+      input, std::vector<NamedExpression>{
+                 {"key", ColumnName("t.k")},
+                 {"unused", UnaryExpressionExp(ColumnValueExp("t.x"),
+                                               UnaryOperation::kIsNull)}});
+  Plan root = std::make_shared<ProjectionPlan>(
+      project, std::vector<NamedExpression>{
+                   {"missing", UnaryExpressionExp(ColumnValueExp("key"),
+                                                  UnaryOperation::kIsNull)}});
+
+  auto high = ImportHigh(root);
+
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_EQ(FindInstruction(high, input.get())->live,
+            HighProgram::Mask({LambColumnDemand::kNull, 0, 0}));
+}
+
 TEST(HighProgramTest, UnusedCheckedExpressionStillRaisesError) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("high_checked_" + RandomString()));
@@ -9232,7 +9296,8 @@ TEST(HighProgramTest, UnusedCheckedExpressionStillRaisesError) {
       ColumnValueExp("t.x"), BinaryOperation::kAdd,
       ConstantValueExp(Value(std::numeric_limits<int64_t>::max())));
   Plan project = std::make_shared<ProjectionPlan>(
-      input, std::vector<NamedExpression>{{"keep", ColumnName("t.s")},
+      input, std::vector<NamedExpression>{{"unused", ColumnName("t.k")},
+                                          {"keep", ColumnName("t.s")},
                                           {"bad", overflow}});
   Plan root = std::make_shared<ProjectionPlan>(
       project, std::vector<ColumnName>{ColumnName("keep")});
