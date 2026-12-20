@@ -7577,6 +7577,125 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     }
     size_t non_combinable_agg_bytes = 0;
     if (!all_combinable_) {
+      // A non-mergeable state still admits parallelism across groups. Route
+      // rows stably so that each group sees exactly its original input order
+      // (including the floating-point update order of online moments).
+      const size_t rows = raw_rows_.size();
+      const size_t parts = ctx ? std::min(ctx->permitted_dop, rows / 4096) : 0;
+      const bool fixed =
+          parts > 1 && PipelineGroupTable::FitsGroupIds(rows, 0) &&
+          all_aggregates_direct_ && !group_keys_.empty() &&
+          !having_predicate_ && !output_limit_ &&
+          std::ranges::all_of(group_key_slots_,
+                              [](auto slot) { return slot.has_value(); }) &&
+          std::ranges::all_of(aggregates_, [](const AggregateExpression* agg) {
+            if (!agg) return true;
+            const AT type = agg->GetType();
+            return IsSimpleAggExpr(agg) && !agg->SecondaryArg() &&
+                   agg->TrailingArgs().empty() && !agg->HavingCondition() &&
+                   (type == AT::kCount || type == AT::kAvg ||
+                    type == AT::kSum || type == AT::kVarPop ||
+                    type == AT::kVarSamp || type == AT::kStddevPop ||
+                    type == AT::kStddevSamp);
+          });
+      if (fixed && !ctx->grant.SpillRequested()) {
+        // Admit the worst case before modifying any row. Each group owns
+        // at most one key from its input row. Include the tail block of
+        // each worker table and both the output values and the routing IDs.
+        using Wide = platform::UInt128;
+        const Wide bytes =
+            2 * Wide{mem_bytes_} +
+            Wide{rows} * (EstimateAggGroupCost(0, aggregates_, 128) +
+                          aggregates_.size() *
+                              (AggAcc::ColdStateBytes() + sizeof(Value))) +
+            Wide{parts} * (512 * sizeof(AggAcc) + 4096);
+        QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
+        if (bytes + mem_bytes_ <= SIZE_MAX &&
+            (!budget_bytes_ || bytes + mem_bytes_ <= budget_bytes_) &&
+            scratch.Reserve(static_cast<size_t>(bytes))) {
+          ObserveOocPeakMemory(mem_bytes_ + static_cast<size_t>(bytes),
+                               &last_reported_peak_bytes_);
+          // All inputs were allocated by the producer. Keep their ownership
+          // there, avoiding concurrent frees into one allocator arena.
+          std::vector<Row> winners(rows);
+          std::vector<uint32_t> links(rows);
+          RETURN_IF_FAIL(
+              RunParallelScoped(ctx, parts, [&](size_t part) -> Status {
+                Row key;
+                for (size_t i = rows * part / parts;
+                     i < rows * (part + 1) / parts; ++i) {
+                  if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  RETURN_IF_FAIL(ExtractCanonicalGroupKeys(raw_rows_[i], &key));
+                  links[i] = static_cast<uint32_t>(
+                      HashGroupKeyForPartition(key) % parts);
+                }
+                return Status::kSuccess;
+              }));
+          std::vector<uint32_t> heads(parts, UINT32_MAX);
+          for (size_t i = rows; i-- > 0;) {
+            if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+            links[i] = std::exchange(heads[links[i]], static_cast<uint32_t>(i));
+          }
+          // Serial execution consumes all rows before finishing groups.
+          // Keep the earliest SQL error in that order, irrespective of
+          // scheduler completion order or partition number.
+          struct FoldError {
+            uint64_t position{UINT64_MAX};
+            Status status{Status::kSuccess};
+          };
+          std::vector<FoldError> errors(parts);
+          RETURN_IF_FAIL(
+              RunParallelScoped(ctx, parts, [&](size_t part) -> Status {
+                PipelineGroupTable table(&input_schema_, &aggregates_);
+                std::vector<uint32_t> first;
+                Row key;
+                size_t step = 0;
+                for (uint32_t i = heads[part]; i != UINT32_MAX; i = links[i]) {
+                  if ((step++ & 4095U) == 0)
+                    RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  RETURN_IF_FAIL(ExtractCanonicalGroupKeys(raw_rows_[i], &key));
+                  ASSIGN_OR_RETURN(size_t, gid,
+                                   table.FindOrCreate(key.values_));
+                  if (gid == first.size()) first.push_back(i);
+                  Status st = table.Accumulate(gid, raw_rows_[i]);
+                  if (!st.ok()) {
+                    errors[part] = {i, std::move(st)};
+                    return Status::kSuccess;
+                  }
+                }
+                // Use the first row index for each group. This preserves
+                // first appearance order even when partitions finish out of
+                // order.
+                for (size_t g = 0; g < first.size(); ++g) {
+                  if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  auto result = table.Finish(g);
+                  if (!result.HasValue()) {
+                    errors[part] = {uint64_t{rows} + first[g],
+                                    result.GetStatus()};
+                    return Status::kSuccess;
+                  }
+                  winners[first[g]] = result.MoveValue();
+                }
+                return Status::kSuccess;
+              }));
+          RETURN_IF_FAIL(std::ranges::min_element(errors, std::less<>{},
+                                                  &FoldError::position)
+                             ->status);
+          std::vector<Row>().swap(raw_rows_);
+          size_t groups = 0;
+          for (size_t i = 0; i < rows; ++i) {
+            if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+            if (!winners[i].Count()) continue;
+            if (groups != i) winners[groups] = std::move(winners[i]);
+            ++groups;
+          }
+          return FinalizeBufferedOutput(
+              ctx, mem_bytes_, groups,
+              [&](size_t g) -> StatusOr<std::optional<Row>> {
+                return std::optional<Row>(std::move(winners[g]));
+              });
+        }
+      }
       // Keep agg_table_'s accumulated working set charged in grant_cache_
       // until agg_table_.reset() below instead of releasing the grant to 0 B
       // while DISTINCT sets / collection accumulators are still live (OOC-04).

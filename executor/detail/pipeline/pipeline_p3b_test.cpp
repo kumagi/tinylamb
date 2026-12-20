@@ -1692,6 +1692,62 @@ TEST(PipelineP3bTest, GroupAggSpillScatterBoundsAndReleasesVariableKeys) {
   }
 }
 
+TEST(PipelineP3bTest, RawGroupFoldPreservesOrderAcrossPartitions) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema result(
+      "o", {Column("k", ValueType::kInt64), Column("s", ValueType::kDouble),
+            Column("m", ValueType::kDouble)});
+  constexpr size_t budget = 64ULL << 20;
+  std::vector<Row> reference;
+  for (size_t dop : {1U, 2U}) {
+    TestKnobsGuard knobs(budget);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(budget));
+    PipelineContext ctx(nullptr, std::move(grant), dop);
+    OocGroupAggSink sink(
+        schema, {ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kStddevSamp,
+                                   ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v"))},
+        result);
+    ASSERT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+    for (int i = 0; i < 9; ++i) {
+      DataChunk chunk(schema);
+      for (int j = 0; j < 1024; ++j) {
+        const int k = j % 127;
+        chunk.Append(Row(
+            {k ? Value(k) : Value(), k ? Value(INT64_MAX - j - i) : Value()}));
+      }
+      ASSERT_EQ(sink.Consume(&ctx, 0, chunk), Status::kSuccess);
+    }
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+    DataChunk output;
+    std::vector<Row> rows;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &output, 31));
+      if (!got) break;
+      for (size_t i = 0; i < output.Size(); ++i)
+        rows.push_back(output.RowAt(i));
+    }
+
+    ASSERT_EQ(rows.size(), 127U);
+    EXPECT_TRUE(rows.front()[1].IsNull());
+    if (dop == 1)
+      reference = std::move(rows);
+    else {
+      EXPECT_EQ(rows, reference);
+      EXPECT_GT(metrics.Snapshot().op_peak_bytes, 4ULL << 20);
+    }
+  }
+}
+
 TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});

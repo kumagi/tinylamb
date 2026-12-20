@@ -923,6 +923,8 @@ struct Acc::ColdState {
   bool saw_any_ = false, saw_null_param_ = false;
 };
 
+size_t Acc::ColdStateBytes() noexcept { return sizeof(ColdState); }
+
 Acc::AggregateAccumulator(const AggregateExpression* aggregate,
                           const Shape& shape)
     : expression(aggregate),

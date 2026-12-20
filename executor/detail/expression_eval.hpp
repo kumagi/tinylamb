@@ -164,6 +164,7 @@ struct AggregateAccumulator {
     bool infer_timestamp{false};
     std::string resolved_element_type;
   };
+  [[nodiscard]] static size_t ColdStateBytes() noexcept;
   static Shape AnalyzeShape(const AggregateExpression* aggregate,
                             const Schema* input_schema);
   explicit AggregateAccumulator(const AggregateExpression* aggregate,
