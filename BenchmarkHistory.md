@@ -6,6 +6,35 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — String stages and multi-column RLE reduction
+
+Native TPC-H SF1, `6fb9896c` → `cd4b5be2`, CPUs 0–7. ABBA and BAAB
+with one cold and three warm rounds per process. Totals sum the medians
+of 12 warm `ms - prepare_ms` samples for each query including collection.
+Ratios are candidate / baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2074.0 → 2078.6 | 1.000 | 0.998 | 1.012 | 14 | 1.001 | 1483280 → 1483332 |
+| 8 | 340.4 → 341.1 | 0.998 | 1.000 | 1.022 | 11 | 1.001 | 1439400 → 1442224 |
+
+Both gates passed. Ordered results agreed at 1e-8 floating tolerance and
+reported spill was zero. Scaling held at 6.09×. Q18 regressed 3.4% / 4.2%
+at 1T / 8T. Compact six-case SQL session geomeans were 1.01 / 0.99 at 1T
+and 0.99 / 1.00 at 8T across the two orders.
+
+Focused ABBA runs discarded one cold call per process and checked results
+on every call.
+
+* Summing ASCII and LENGTH and counting STARTS_WITH('the') and ENDS_WITH('s')
+  over lineitem.l_comment, through `f4c4f4f5` only, took 1879.60 → 1588.78 ms
+  at 1T and 482.24 → 475.53 ms at 8T (12 warm samples each).
+* SUM and COUNT of two nullable signed columns on 2M rows, changing every
+  71 and 119 rows with NULL every 523 and 337 rows, took 22.80 → 4.78 ms
+  at 1T and 3.08 → 0.67 ms at 8T with RLE forced during compaction. With
+  automatic encoding it took 22.78 → 22.93 ms and 3.11 → 3.12 ms
+  (30 warm samples each). The large gain depends on the physical encoding.
+
 ## 2026-12-21 — Calendar extraction, sort demand and ordered DISTINCT ON
 
 Native TPC-H SF1, `e1b06fce` → `e149fedc`, CPUs 0–7. ABBA and BAAB,
