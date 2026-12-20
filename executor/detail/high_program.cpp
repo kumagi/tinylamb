@@ -1500,6 +1500,16 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
   users_.resize(nodes_.size());
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].origin = {0, i};
+    auto& node = nodes_[i];
+    if (auto* top = std::get_if<LambTopN>(&node.attrs); top && top->demand) {
+      if (top->demand->original_limit) {
+        top->limit = *top->demand->original_limit;
+        top->demand.reset();
+      } else {
+        node.op = HighOp::kOrder;
+        node.attrs = LambOrdering{std::move(top->keys), top->offset};
+      }
+    }
     if (auto* distinct = nodes_[i].Distinct();
         distinct && distinct->derived_unique) {
       nodes_[i].op = HighOp::kDistinct;
@@ -1565,6 +1575,7 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
     auto facts = std::move(*edit.analyses_.filters);
     passes_.rewritten_filters = facts.redundant.size();
     status_ = edit.RemoveRedundantFilters(std::move(facts));
+    if (Valid()) edit.BoundPrivateSorts();
     passes_.revision = edit.Revision();
     if (Valid()) {
       (void)edit.Cardinalities();
@@ -1919,6 +1930,75 @@ Status LambEditor::RemoveRedundantFilters(FilterFacts facts) {
   return Status::kSuccess;
 }
 
+namespace {
+// Discarding a suffix must not hide errors in a computed projection. This
+// proof also works before liveness has constructed the ordinal mapping.
+bool TotalMap(const LambOp& map, const Schema& source) {
+  if (map.columns.empty() || map.columns.size() != map.schema.ColumnCount())
+    return false;
+  return std::ranges::all_of(map.columns, [&](const NamedExpression& col) {
+    const auto& e = col.expression;
+    if (high_detail::ResolveColumnExprOffset(source, e)) return true;
+    if (!e || e->Type() != TypeTag::kConstantValue) return false;
+    const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
+    return !param || !param->UsesPreparedValues();
+  });
+}
+}  // namespace
+
+void LambEditor::BoundPrivateSorts() {
+  using namespace high_detail;
+  // Keep each slice at its original position. Its demand counts the prefix
+  // needed from its input, before the slice discards its own offset.
+  std::vector<size_t> demand;
+  bool changed = false;
+  for (size_t i = nodes_.size(); i-- > 0;) {
+    auto& node = nodes_[i];
+    if (node.inputs.size() != 1 || node.shared_cte || !node.regions.empty())
+      continue;
+    const size_t src = node.inputs.front().producer;
+    size_t need = demand.empty() ? kMaxSizeT : demand[i];
+    if (node.op == HighOp::kSlice) {
+      const auto slice = node.Bounds();
+      need = std::min(need, slice.limit.value_or(kMaxSizeT));
+      if (!need) continue;
+      need = SaturatingAdd(need, slice.offset);
+    } else if (need == kMaxSizeT) {
+      continue;
+    } else if (node.op == HighOp::kOrder || node.op == HighOp::kTopN) {
+      if (node.OrderKeys().empty() ||
+          SaturatingAdd(need, node.Bounds().offset) == kMaxSizeT)
+        continue;
+      if (auto* top = std::get_if<LambTopN>(&node.attrs)) {
+        if (top->with_ties || top->limit <= need) continue;
+        top->demand = LambTopN::Demand{top->limit};
+        top->limit = need;
+      } else {
+        // Bounded sorts append a sequence column after payload and computed
+        // keys. Leave room even if every key requires a separate slot.
+        if (SaturatingAdd(nodes_[src].schema.ColumnCount(),
+                          node.OrderKeys().size()) >
+            std::numeric_limits<slot_t>::max())
+          continue;
+        auto& order = *node.Ordering();
+        node.attrs = LambTopN{std::move(order.keys), need, order.offset, false,
+                              LambTopN::Demand{}};
+        node.op = HighOp::kTopN;
+      }
+      changed = true;
+      continue;
+    } else if (node.op != HighOp::kAlias &&
+               !(node.op == HighOp::kMap &&
+                 TotalMap(node, nodes_[src].schema))) {
+      continue;
+    }
+    if (need == kMaxSizeT || Users(src).size() != 1) continue;
+    if (demand.empty()) demand.resize(nodes_.size(), kMaxSizeT);
+    demand[src] = need;
+  }
+  if (changed) Changed();
+}
+
 void LambEditor::Changed() {
   ++revision_;
   analyses_ = {};
@@ -2244,17 +2324,8 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     // restricted to total ordinal maps.
     auto canTraceMap = [&](const LambOp& map) {
       if (!map.projection.empty()) return true;
-      if (n.op != HighOp::kTopN || map.columns.empty() ||
-          map.columns.size() != map.schema.ColumnCount())
-        return false;
-      const auto& source = nodes_[map.inputs.front().producer].schema;
-      return std::ranges::all_of(map.columns, [&](const NamedExpression& col) {
-        const auto& e = col.expression;
-        if (ResolveColumnExprOffset(source, e)) return true;
-        if (!e || e->Type() != TypeTag::kConstantValue) return false;
-        const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
-        return !param || !param->UsesPreparedValues();
-      });
+      return n.op == HighOp::kTopN &&
+             TotalMap(map, nodes_[map.inputs.front().producer].schema);
     };
     while (edit.Users(id).size() == 1 && !nodes_[id].shared_cte) {
       const auto& step = nodes_[id];
@@ -2601,6 +2672,8 @@ std::string HighProgram::Explain() const {
       out << "]";
     }
     out << " op=" << OpName(n.op);
+    if (const auto* top = n.TopN(); top && top->demand)
+      out << " demand=" << top->limit;
     if (auto repeat = n.Repeat())
       out << " repeat(rows=%" << repeat->rows.producer << ",matches=%"
           << repeat->matches.producer << ")";

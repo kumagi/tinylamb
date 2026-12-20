@@ -353,9 +353,15 @@ struct LambSet {
   SetOperationKind operation{SetOperationKind::kUnionAll};
 };
 struct LambTopN {
+  // A derived bound is local to the current use graph. An absent original
+  // limit denotes an unbounded ORDER BY.
+  struct Demand {
+    std::optional<size_t> original_limit;
+  };
   std::vector<HighOrderKey> keys;
   size_t limit{}, offset{};
   bool with_ties{};
+  std::optional<Demand> demand{};
 };
 struct LambIncrementalSort {
   std::vector<HighOrderKey> keys, suffix;
@@ -696,6 +702,7 @@ class LambEditor {
     std::optional<std::vector<LambCardinality>> cardinality;
   } analyses_;
   void Changed();
+  void BoundPrivateSorts();
   [[nodiscard]] FilterFacts AnalyzeFilters() const;
   [[nodiscard]] Status RemoveRedundantFilters(FilterFacts facts);
   HighProgram::Tail nodes_;

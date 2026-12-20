@@ -5055,6 +5055,115 @@ TEST(HighProgramTest, RemovedPredicateRefreshesGroupedDomainsAcrossMaps) {
   EXPECT_EQ(selective.Cardinality(5).rows, 2U);
 }
 
+TEST(HighProgramTest, SortDemandCrossesPrivateOrdinalMapsAndComposesOffsets) {
+  HighProgram::Tail nodes(5);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    nodes[i].schema = Input("t")->GetSchema();
+    if (i) nodes[i].inputs = {{i - 1, {}, {}}};
+  }
+  nodes[0].op = HighOp::kDelta;
+  nodes[0].label = "input";
+  nodes[0].planned_rows = 10000;
+  nodes[1].op = HighOp::kOrder;
+  nodes[1].attrs = LambOrdering{{{{}, false, true, Collation::kBinary, 2}}, 7};
+  nodes[2].op = HighOp::kMap;
+  nodes[2].columns = {{"k", ColumnValueExp("t.x")},
+                      {"s", ColumnValueExp("t.s")},
+                      {"x", ColumnValueExp("t.k")}};
+  nodes[3].op = nodes[4].op = HighOp::kSlice;
+  nodes[3].attrs = LambSlice{std::nullopt, 3};
+  nodes[4].attrs = LambSlice{10, 5};
+
+  const HighProgram bounded(nodes);
+
+  ASSERT_SUCCESS(bounded.GetStatus());
+  const auto& sort = bounded.Instructions()[1];
+  ASSERT_EQ(sort.op, HighOp::kTopN);
+  ASSERT_TRUE(sort.TopN());
+  EXPECT_EQ(sort.TopN()->limit, 18U);
+  EXPECT_EQ(sort.TopN()->offset, 7U);
+  EXPECT_EQ(bounded.Cardinality(1).upper_bound, 18U);
+  EXPECT_EQ(bounded.Cardinality(4).upper_bound, 10U);
+  ASSERT_EQ(sort.provided_order.size(), 1U);
+  EXPECT_FALSE(sort.provided_order.front().ascending);
+  EXPECT_EQ(sort.provided_order.front().nulls_first, true);
+  EXPECT_NE(bounded.Explain().find("op=topn demand=18"), std::string::npos);
+
+  HighProgram::Tail copy(bounded.Instructions().begin(),
+                         bounded.Instructions().end());
+  copy[4].attrs = LambSlice{std::nullopt, 5};
+  const HighProgram unbounded(copy);
+  ASSERT_SUCCESS(unbounded.GetStatus());
+  ASSERT_TRUE(unbounded.Instructions()[1].Ordering());
+  EXPECT_EQ(unbounded.Instructions()[1].Ordering()->offset, 7U);
+
+  nodes[1].attrs = LambTopN{sort.TopN()->keys, 1000, 7};
+  nodes[1].op = HighOp::kTopN;
+  nodes[3].attrs = LambSlice{12, 3};
+  const HighProgram tighter(nodes);
+  ASSERT_SUCCESS(tighter.GetStatus());
+  ASSERT_TRUE(tighter.Instructions()[1].TopN());
+  EXPECT_EQ(tighter.Instructions()[1].TopN()->limit, 15U);
+  copy.assign(tighter.Instructions().begin(), tighter.Instructions().end());
+  copy[3].attrs = LambSlice{std::nullopt, 3};
+  copy[4].attrs = LambSlice{2000, 5};
+  const HighProgram restored(copy);
+  ASSERT_SUCCESS(restored.GetStatus());
+  ASSERT_TRUE(restored.Instructions()[1].TopN());
+  EXPECT_EQ(restored.Instructions()[1].TopN()->limit, 1000U);
+}
+
+TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
+  HighProgram::Tail nodes(4);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    nodes[i].schema = Input("t")->GetSchema();
+    if (i) nodes[i].inputs = {{i - 1, {}, {}}};
+  }
+  nodes[0].op = HighOp::kDelta;
+  nodes[0].label = "input";
+  nodes[1].op = HighOp::kTopN;
+  nodes[1].attrs = LambTopN{{{{}, true, false, Collation::kBinary, 0}}, 100, 0};
+  nodes[2].op = HighOp::kAlias;
+  nodes[2].attrs = std::make_shared<HighSource>();
+  nodes[3].op = HighOp::kSlice;
+  nodes[3].attrs = LambSlice{1, 2};
+  auto check = [&] {
+    const HighProgram program(nodes);
+    ASSERT_SUCCESS(program.GetStatus());
+    ASSERT_TRUE(program.Instructions()[1].TopN());
+    EXPECT_EQ(program.Instructions()[1].TopN()->limit, 100U);
+  };
+
+  nodes[2].shared_cte = 42;
+  check();
+  nodes[2].shared_cte = 0;
+  auto& top = std::get<LambTopN>(nodes[1].attrs);
+  top.with_ties = true;
+  check();
+  top.with_ties = false;
+  nodes[3].attrs = LambSlice{0, 8};
+  check();
+  nodes[3].attrs = LambSlice{4, SIZE_MAX - 2};
+  check();
+  nodes[3].attrs = LambSlice{1, 2};
+  nodes[2].op = HighOp::kMap;
+  nodes[2].attrs = std::monostate{};
+  nodes[2].columns = {
+      {"k", ColumnValueExp("t.k")},
+      {"s", ColumnValueExp("t.s")},
+      {"x", BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
+                                ConstantValueExp(Value(1)))}};
+  check();
+  nodes[2].columns[2].expression = ColumnValueExp("t.x");
+  LambOp both;
+  both.schema = nodes[0].schema;
+  both.op = HighOp::kSet;
+  both.attrs = LambSet{};
+  both.inputs = {{1, {}, {}}, {3, {}, {}}};
+  nodes.push_back(std::move(both));
+  check();
+}
+
 TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {
   HighProgram::Tail nodes(3);
   nodes[0].op = HighOp::kDelta;
