@@ -1983,12 +1983,7 @@ GroupId BuildSampleRoot(cascades::Memo& memo, const QueryData& q,
 }
 
 const ExpressionRuleSet& DefaultValueContextRules() {
-  static const ExpressionRuleSet rules = [] {
-    ExpressionRuleSet built = ExpressionRuleSet::Default();
-    built.Remove("inner_join_not_null_inference");
-    return built;
-  }();
-  return rules;
+  return ExpressionRuleSet::DefaultValueContext();
 }
 
 }  // namespace

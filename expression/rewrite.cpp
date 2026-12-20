@@ -1110,16 +1110,64 @@ Expression ExpressionRule::Apply(const E& expr) const {
   ExpressionBindings bindings;
   return pattern_.Match(expr, &bindings) ? rewrite_(expr, bindings) : nullptr;
 }
+void ExpressionRuleSet::RebuildIndex() {
+  for (auto& bucket : by_type_) {
+    bucket.clear();
+  }
+  all_indices_.clear();
+  all_indices_.reserve(rules_.size());
+  for (size_t i = 0; i < rules_.size(); ++i) {
+    all_indices_.push_back(i);
+    if (const auto rt = rules_[i].RootType(); rt.has_value()) {
+      const auto idx = static_cast<size_t>(*rt);
+      if (idx < kTypeBuckets) {
+        by_type_[idx].push_back(i);
+      }
+    } else {
+      for (auto& bucket : by_type_) {
+        bucket.push_back(i);
+      }
+    }
+  }
+}
+
+const std::vector<size_t>& ExpressionRuleSet::CandidateIndices(
+    TypeTag type) const noexcept {
+  const auto idx = static_cast<size_t>(type);
+  return idx < kTypeBuckets ? by_type_[idx] : all_indices_;
+}
+
+ExpressionRuleSet ExpressionRuleSet::FilterValueContext() const {
+  ExpressionRuleSet out;
+  for (const ExpressionRule& r : rules_) {
+    if (!r.predicate_only()) {
+      out.rules_.push_back(r);
+    }
+  }
+  out.RebuildIndex();
+  return out;
+}
+
+const ExpressionRuleSet& ExpressionRuleSet::DefaultValueContext() {
+  static const ExpressionRuleSet rules = Default().FilterValueContext();
+  return rules;
+}
+
 ExpressionRuleSet& ExpressionRuleSet::Add(ExpressionRule rule) {
   Remove(rule.Name());
   rules_.push_back(std::move(rule));
+  RebuildIndex();
   return *this;
 }
 bool ExpressionRuleSet::Remove(SV name) {
   const auto old = rules_.size();
   std::erase_if(rules_,
                 [&](const ExpressionRule& r) { return r.Name() == name; });
-  return rules_.size() != old;
+  if (rules_.size() != old) {
+    RebuildIndex();
+    return true;
+  }
+  return false;
 }
 bool ExpressionRuleSet::Contains(SV name) const {
   return std::ranges::any_of(
@@ -1944,6 +1992,28 @@ E R_RegexPrefix(const E& expr) {
              ? Bin(in, BO::kLike, Lit(Value(prefix + "%")))
              : E{};
 }
+E R_StartsWithToLike(const E& expr) {
+  const auto& fn = AsFn(expr);
+  if (AsciiToLower(fn.FuncName()) != "starts_with" || fn.Args().size() != 2 ||
+      !fn.Args()[0] || !IsConst(fn.Args()[1])) {
+    return {};
+  }
+  const Value& pat = CVal(fn.Args()[1]);
+  const E& in = fn.Args()[0];
+  if (pat.IsNull() || pat.type != VT::kVarChar || !IsPlainStr(in) ||
+      pat.IsCaseInsensitive() ||
+      (ActS() != nullptr
+           ? CollationOfExpression(in, *ActS())
+           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
+      (IsConst(in) && CVal(in).IsCaseInsensitive())) {
+    return {};
+  }
+  const std::string_view prefix = pat.value.varchar_value;
+  if (prefix.empty() || HasLikeWildcard(prefix) || HasLikeEscape(prefix)) {
+    return {};
+  }
+  return Bin(in, BO::kLike, Lit(Value(std::string(prefix) + "%")));
+}
 E R_DetCse(const E& expr) {
   if (HasType(expr, TT::kFunctionCallExp)) {
     const auto& fn = AsFn(expr);
@@ -2221,12 +2291,15 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     ExpressionRuleSet built;
     using Rw = ExpressionRule::Rewrite;
     const auto add = [&](const char* n, ExpressionPattern p, Rw fn,
-                         bool root = false) {
-      built.Add(ExpressionRule(n, std::move(p), std::move(fn), root));
+                         bool root = false, bool pred_only = false) {
+      built.Add(
+          ExpressionRule(n, std::move(p), std::move(fn), root, pred_only));
     };
     const auto a1 = [&](const char* n, ExpressionPattern p, E (*fn)(const E&),
-                        bool root = false) {
-      add(n, std::move(p), [fn](const E& e, const EB&) { return fn(e); }, root);
+                        bool root = false, bool pred_only = false) {
+      add(
+          n, std::move(p), [fn](const E& e, const EB&) { return fn(e); }, root,
+          pred_only);
     };
     const auto ab_f = [&](const char* n, ExpressionPattern p,
                           E (*fn)(const EB&)) {
@@ -2335,8 +2408,10 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("or_of_ranges_to_in", lr(BO::kOr), R_OrToIn);
     a1("interval_normalize", Any(), R_IvNorm);
     a1("predicate_pushdown_case", Any(), R_PushCase);
-    a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true);
+    a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true,
+       true);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
+    a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("deterministic_function_cse", Any(), R_DetCse);
     a1("abs_of_abs", fn(), R_AbsAbs);
     a1("canonicalize_boolean", ab(), R_CanonBool);
@@ -2400,7 +2475,9 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
   if (AnyKid(current, [](const E& ch) { return !ch; }) || HasParam(current)) {
     return current;
   }
-  for (const ExpressionRule& rule : rules_->Rules()) {
+  const auto& rules_vec = rules_->Rules();
+  for (const size_t idx : rules_->CandidateIndices(current->Type())) {
+    const ExpressionRule& rule = rules_vec[idx];
     if (rule.root_only() && depth != 0) {
       continue;
     }

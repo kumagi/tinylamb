@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_REWRITE_HPP
 #define TINYLAMB_EXPRESSION_REWRITE_HPP
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -33,6 +34,9 @@ class ExpressionPattern {
 
   [[nodiscard]] bool Match(const Expression& expression,
                            ExpressionBindings* bindings) const;
+  [[nodiscard]] std::optional<TypeTag> RootType() const noexcept {
+    return type_;
+  }
 
  private:
   std::optional<TypeTag> type_;
@@ -85,15 +89,22 @@ class ExpressionRule {
         rewrite_(std::move(rewrite)) {}
 
   // D6: root_only applies to the root conjunct set only (prevents divergence).
+  // Phase 3B: predicate_only rules only fire in boolean filter context
+  // (WHERE/HAVING/ON), never in value/projection context.
   ExpressionRule(std::string name, ExpressionPattern pattern, Rewrite rewrite,
-                 bool root_only)
+                 bool root_only, bool predicate_only = false)
       : name_(std::move(name)),
         pattern_(std::move(pattern)),
         rewrite_(std::move(rewrite)),
-        root_only_(root_only) {}
+        root_only_(root_only),
+        predicate_only_(predicate_only) {}
 
   [[nodiscard]] const std::string& Name() const { return name_; }
   [[nodiscard]] bool root_only() const { return root_only_; }
+  [[nodiscard]] bool predicate_only() const { return predicate_only_; }
+  [[nodiscard]] std::optional<TypeTag> RootType() const noexcept {
+    return pattern_.RootType();
+  }
   [[nodiscard]] Expression Apply(const Expression& expression) const;
 
  private:
@@ -101,6 +112,7 @@ class ExpressionRule {
   ExpressionPattern pattern_;
   Rewrite rewrite_;
   bool root_only_ = false;
+  bool predicate_only_ = false;
 };
 
 class ExpressionRuleSet {
@@ -111,11 +123,20 @@ class ExpressionRuleSet {
   [[nodiscard]] const std::vector<ExpressionRule>& Rules() const {
     return rules_;
   }
+  [[nodiscard]] const std::vector<size_t>& CandidateIndices(
+      TypeTag type) const noexcept;
+  [[nodiscard]] ExpressionRuleSet FilterValueContext() const;
 
   static const ExpressionRuleSet& Default();
+  static const ExpressionRuleSet& DefaultValueContext();
 
  private:
+  static constexpr size_t kTypeBuckets = 64;
+  void RebuildIndex();
+
   std::vector<ExpressionRule> rules_;
+  std::array<std::vector<size_t>, kTypeBuckets> by_type_{};
+  std::vector<size_t> all_indices_;
 };
 
 // True when tree contains NOT(ordered-cmp) over columns that may be IEEE NaN.
