@@ -1964,6 +1964,7 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
     return morsel_status_;
   }
   table_lease_ = lease.MoveValue();
+  lease_owner_ = txn.ID();
 
   if (varchar_runtime_filters_.empty() && composite_runtime_filters_.empty() &&
       lstable_store_ == nullptr) {
@@ -2315,6 +2316,7 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
     workers_[w].next_morsel = w;
   }
   if (!rejected_by_membership_ && CanUseLSTableFastPath(ctx->txn->txn_)) {
+    lstable_snapshot_ts_ = ctx->txn->txn_.SnapshotTimestamp();
     lstable_fast_path_ = true;
   }
   opened_ = true;
@@ -2330,6 +2332,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   lstable_slices_.clear();
   lstable_store_.reset();
   table_lease_.reset();
+  lease_owner_ = TableLease::kInvalidOwner;
   morsels_built_ = false;
   rejected_by_membership_ = false;
   use_full_scan_tlcs_ = false;
@@ -3399,8 +3402,26 @@ std::optional<size_t> ParallelTableScanSource::NextLSTableBlockForWorker(
   }
 }
 
-bool ParallelTableScanSource::AdvanceToNextLSTableBlock(
-    WorkerState* w, size_t total_blocks) const {
+ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
+    WorkerState* w, const Transaction* check_pages) const {
+  // A chain on an unrelated table invalidates the global proof. Check each
+  // claimed page before pruning or reading it, including a resumed slice.
+  // Recheck both generations after the chain lookup. Once verified, the
+  // immutable block remains pinned for the snapshot even if a writer starts.
+  auto visible = [&](size_t bi) {
+    if (!check_pages) return true;
+    const auto pid = lstable_store_->blocks[bi].page_id;
+    return pid != 0 && pid != RowPosition{}.page_id &&
+           bi < lstable_store_->page_ids.size() &&
+           lstable_store_->page_ids[bi] == pid &&
+           !check_pages->HasPageVersionChains(pid) &&
+           !table_->RowsRewrittenInPlace() &&
+           SnapshotOf(*lstable_store_) == lstable_snapshot_ &&
+           lstable_snapshot_.MatchesLayout(*table_);
+  };
+  if (w->has_lstable_block)
+    return visible(w->lstable_block_idx) ? BlockState::kReady
+                                         : BlockState::kUnsafe;
   auto block_rejected_by_rf = [&](const LSTablePageBlock& blk,
                                   uint32_t slice_rows) -> bool {
     for (const auto& rf : runtime_filters_) {
@@ -3420,47 +3441,38 @@ bool ParallelTableScanSource::AdvanceToNextLSTableBlock(
     }
     return false;
   };
-  if (!lstable_slices_.empty()) {
-    while (true) {
+  while (true) {
+    if (!lstable_slices_.empty()) {
       const size_t si =
           next_lstable_block_.fetch_add(1, std::memory_order_relaxed);
-      if (si >= lstable_slices_.size()) {
-        return false;
-      }
+      if (si >= lstable_slices_.size()) return BlockState::kEnd;
       const LSTableSlice& sl = lstable_slices_[si];
-      const LSTablePageBlock& blk = lstable_store_->blocks[sl.block_idx];
-      if (sl.row_begin >= sl.row_end ||
-          (!peek_compares_.empty() &&
-           !blk.MatchesZoneMaps(&peek_compares_, nullptr, std::nullopt)) ||
-          block_rejected_by_rf(blk, sl.row_end - sl.row_begin)) {
-        continue;
-      }
-      w->lstable_started = true;
       w->lstable_block_idx = sl.block_idx;
       w->lstable_row_cursor = sl.row_begin;
       w->lstable_row_end = sl.row_end;
+    } else {
+      const auto bi =
+          NextLSTableBlockForWorker(w, lstable_store_->blocks.size());
+      if (!bi) return BlockState::kEnd;
+      w->lstable_block_idx = *bi;
+      w->lstable_row_cursor = 0;
+      w->lstable_row_end = lstable_store_->blocks[*bi].row_count;
+    }
+    if (!visible(w->lstable_block_idx)) {
+      // Keep the claim for the existing whole-page MVCC handoff.
       w->has_lstable_block = true;
-      return true;
+      return BlockState::kUnsafe;
     }
-  }
-  while (true) {
-    const std::optional<size_t> bi_opt =
-        NextLSTableBlockForWorker(w, total_blocks);
-    if (!bi_opt.has_value()) {
-      return false;
-    }
-    const LSTablePageBlock& blk = lstable_store_->blocks[*bi_opt];
-    if (blk.row_count == 0 ||
+    const auto& blk = lstable_store_->blocks[w->lstable_block_idx];
+    if (w->lstable_row_cursor >= w->lstable_row_end ||
         (!peek_compares_.empty() &&
          !blk.MatchesZoneMaps(&peek_compares_, nullptr, std::nullopt)) ||
-        block_rejected_by_rf(blk, blk.row_count)) {
+        block_rejected_by_rf(blk, w->lstable_row_end - w->lstable_row_cursor)) {
       continue;
     }
-    w->lstable_block_idx = *bi_opt;
-    w->lstable_row_cursor = 0;
-    w->lstable_row_end = blk.row_count;
+    w->lstable_started = true;
     w->has_lstable_block = true;
-    return true;
+    return BlockState::kReady;
   }
 }
 
@@ -3496,12 +3508,29 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     return false;
   }
   Transaction& txn = ctx->txn->txn_;
-  const size_t total_blocks = lstable_store_->blocks.size();
   const size_t chunk_cap = std::min(max_rows, kDefaultVectorSize);
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    if (!lstable_snapshot_.AllVisible(*table_, txn) ||
-        SnapshotOf(*lstable_store_) != lstable_snapshot_) {
+    const bool global = lstable_snapshot_.AllVisible(*table_, txn) &&
+                        SnapshotOf(*lstable_store_) == lstable_snapshot_;
+    BlockState state = BlockState::kUnsafe;
+    if (global) {
+      state = EnsureLSTableBlock(&w, nullptr);
+    } else if (w.lstable_started && txn.IsReadOnly() && !txn.IsFailed() &&
+               !txn.IsFinished() && txn.IsManagerAttached() &&
+               txn.ID() == lease_owner_ &&
+               txn.SnapshotTimestamp() == lstable_snapshot_ts_ &&
+               table_lease_ && table_lease_->Valid() &&
+               !table_->RowsRewrittenInPlace() &&
+               lstable_snapshot_.MatchesLayout(*table_) &&
+               SnapshotOf(*lstable_store_) == lstable_snapshot_) {
+      state = EnsureLSTableBlock(&w, &txn);
+    }
+    if (state == BlockState::kEnd) {
+      w.eof = true;
+      return !out->Empty();
+    }
+    if (state == BlockState::kUnsafe) {
       if (active_workers_ == 1 && !w.lstable_started && !w.has_lstable_block &&
           out->Empty()) {
         Status ms = Status::kSuccess;
@@ -3531,16 +3560,13 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
             return st;
           }
         }
+        // NextBatchWorker resets out. Return the completed prefix first.
+        if (!out->Empty()) return true;
         return NextBatchWorker(ctx, worker_id, out, max_rows);
       }
       return StatusError(StatusCode::kConflicts,
                          "table modified concurrently during columnar scan");
     }
-    if (!w.has_lstable_block && !AdvanceToNextLSTableBlock(&w, total_blocks)) {
-      w.eof = true;
-      return !out->Empty();
-    }
-
     const LSTablePageBlock& blk = lstable_store_->blocks[w.lstable_block_idx];
     if (w.lstable_row_cursor >= w.lstable_row_end) {
       w.has_lstable_block = false;
@@ -3620,8 +3646,10 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     const size_t decode_cap = std::min(remaining, kDefaultVectorSize);
     w.typed_chunk.Reset(output_schema_, decode_cap);
     while (w.typed_chunk.Size() < decode_cap) {
+      // With only a page-local proof, re-enter the guard before crossing
+      // the page boundary.
       if (!w.has_lstable_block &&
-          !AdvanceToNextLSTableBlock(&w, total_blocks)) {
+          (!global || EnsureLSTableBlock(&w, nullptr) == BlockState::kEnd)) {
         break;
       }
       const LSTablePageBlock& cur_blk =

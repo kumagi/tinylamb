@@ -365,8 +365,9 @@ class ParallelTableScanSource final : public PipelineSource {
       std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
       WorkerState* w, size_t total_blocks) const noexcept;
-  [[nodiscard]] bool AdvanceToNextLSTableBlock(WorkerState* w,
-                                               size_t total_blocks) const;
+  enum class BlockState { kReady, kEnd, kUnsafe };
+  [[nodiscard]] BlockState EnsureLSTableBlock(
+      WorkerState* w, const Transaction* check_pages) const;
   [[nodiscard]] bool ResolveFilterSlot(slot_t out_col,
                                        slot_t* tcol) const noexcept;
   void AttachFiltersToIterator(Iterator* iter) const;
@@ -461,6 +462,8 @@ class ParallelTableScanSource final : public PipelineSource {
   std::vector<LSTableSlice> lstable_slices_;
   mutable std::atomic<size_t> next_lstable_block_{0};
   relational_detail::ColumnarSnapshotGuard lstable_snapshot_{};
+  txn_id_t lease_owner_{TableLease::kInvalidOwner};
+  uint64_t lstable_snapshot_ts_{};
   std::optional<SearchHint> search_hint_;
   bool used_search_index_{false};
   std::vector<Row> search_rows_;

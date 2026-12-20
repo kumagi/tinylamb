@@ -2806,6 +2806,77 @@ TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST(PipelineP3aTest,
+     PartialColumnarScanChecksOnlyClaimedPagesAfterForeignUpdate) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_scan_chain_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("facts", {Column("k", ValueType::kInt64)});
+  const Schema other_schema("flags", {Column("flag", ValueType::kInt64)});
+  auto seed = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, facts, db->CreateTable(seed, schema));
+  ASSIGN_OR_ASSERT_FAIL(Table, flags, db->CreateTable(seed, other_schema));
+  ASSIGN_OR_ASSERT_FAIL(RowPosition, flag,
+                        flags.Insert(seed.txn_, Row({Value(0)})));
+  std::vector<RowPosition> positions;
+  for (int64_t i = 0; i < 4096; ++i) {
+    ASSIGN_OR_ASSERT_FAIL(RowPosition, pos,
+                          facts.Insert(seed.txn_, Row({Value(i)})));
+    positions.push_back(pos);
+  }
+  ASSERT_SUCCESS(seed.PreCommit());
+  auto reader = db->BeginReadOnlyContext();
+  const auto store = BuildLSTableStore(reader.txn_, facts);
+  ASSERT_TRUE(store);
+  ASSERT_GT(store->blocks.size(), 1U);
+  ASSERT_GT(store->blocks.front().row_count, 7U);
+  const relational_detail::ColumnarSnapshotGuard snapshot{
+      facts.LayoutGeneration(), facts.FirstPageId()};
+  ASSERT_TRUE(snapshot.AllVisible(facts, reader.txn_));
+  PipelineContext ctx(&reader, QueryMemoryGrant{}, 1);
+  ParallelTableScanSource scan(&facts, schema), blocked(&facts, schema);
+  DataChunk batch;
+  for (auto* source : {&blocked, &scan}) {
+    ASSERT_SUCCESS(source->OpenParallel(&ctx, 1));
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          source->NextBatchParallel(&ctx, 0, &batch, 7));
+    ASSERT_TRUE(more);
+    ASSERT_EQ(batch.Size(), 7U);
+  }
+  auto writer = db->BeginContext();
+  ASSERT_SUCCESS(flags.Update(writer.txn_, flag, Row({Value(1)})).GetStatus());
+  ASSERT_FALSE(snapshot.AllVisible(facts, reader.txn_));
+  ASSERT_TRUE(reader.txn_.HasPageVersionChains(flag.page_id));
+  ASSERT_FALSE(reader.txn_.HasPageVersionChains(facts.FirstPageId()));
+
+  size_t seen = 0;
+  for (;;) {
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      ASSERT_LT(seen, positions.size());
+      EXPECT_EQ(batch.PositionAt(r), positions[seen]);
+      EXPECT_EQ(batch.RowAt(r)[0], Value(static_cast<int64_t>(seen)));
+      ++seen;
+    }
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          scan.NextBatchParallel(&ctx, 0, &batch, 37));
+    if (!more) break;
+    ASSERT_FALSE(batch.Empty());
+  }
+
+  EXPECT_EQ(seen, positions.size());
+  ASSERT_SUCCESS(scan.Reset(&ctx));
+  // An intent on the very same block must stop the partially consumed
+  // reader even before a physical rewrite bumps the layout generation.
+  ASSERT_TRUE(writer.txn_.AddWriteSet(positions.front()));
+  ASSERT_TRUE(snapshot.MatchesLayout(facts));
+  ASSERT_TRUE(reader.txn_.HasPageVersionChains(facts.FirstPageId()));
+  EXPECT_EQ(blocked.NextBatchParallel(&ctx, 0, &batch, 7).GetStatus().GetCode(),
+            StatusCode::kConflicts);
+  ASSERT_SUCCESS(blocked.Reset(&ctx));
+  ASSERT_SUCCESS(writer.Abort());
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p3a_ptss_lstable_" + RandomString()));
