@@ -4115,12 +4115,48 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       folded_plans.push_back(std::move(branch_plans[i + 1]));
     }
   }
+  // Only combine siblings of this left fold. In particular, A EXCEPT
+  // (B EXCEPT C) keeps its right operand intact. A later widening or
+  // collation change must never affect an earlier equality test.
+  const auto same_domain = [](const Schema& left, const Schema& right) {
+    if (left.ColumnCount() != right.ColumnCount()) return false;
+    for (size_t i = 0; i < left.ColumnCount(); ++i) {
+      const auto& a = left.GetColumn(i);
+      const auto& b = right.GetColumn(i);
+      if (a.Type() == VT::kNull || a.Type() == VT::kStruct ||
+          a.Type() == VT::kArray || a.Projected({}) != b.Projected({}))
+        return false;
+    }
+    return true;
+  };
+  // An EXCEPT key removed from the first operand cannot be recovered if a
+  // subsequent dynamic value changes the equality domain. Only admit extra
+  // subtrahends with direct, statically typed scalar outputs.
+  const auto fixed_difference_input = [&](size_t index) {
+    if (terms.size() != folded_plans.size()) return false;
+    const auto& term = *terms[index];
+    return term.UnionAll().empty() && term.WithQueries().empty() &&
+           rg::none_of(term.Sources(),
+                       [&](const SelSrc& src) {
+                         return src.query || src.unnest ||
+                                preplanned_ctes.contains(src.table);
+                       }) &&
+           rg::all_of(term.SelectList(), [](const NamedExpr& item) {
+             return IsCol(item.expression) || IsConst(item.expression);
+           });
+  };
   Plan root_plan = std::move(folded_plans.front());
   for (size_t j = 1; j < folded_plans.size();) {
     const SetOperationKind op = low_ops[j - 1];
     vector<Plan> children{std::move(root_plan), std::move(folded_plans[j++])};
-    while (op == SetOperationKind::kUnionAll && j < folded_plans.size() &&
-           low_ops[j - 1] == SetOperationKind::kUnionAll) {
+    const auto& first = children.front()->GetSchema();
+    const bool distinct_run =
+        (op == SetOperationKind::kUnion || op == SetOperationKind::kExcept) &&
+        same_domain(first, children.back()->GetSchema());
+    while (j < folded_plans.size() && low_ops[j - 1] == op &&
+           (op == SetOperationKind::kUnionAll ||
+            (distinct_run && same_domain(first, folded_plans[j]->GetSchema()) &&
+             (op != SetOperationKind::kExcept || fixed_difference_input(j))))) {
       children.push_back(std::move(folded_plans[j++]));
     }
     root_plan = make_shared<SetOperationPlan>(std::move(children), op);

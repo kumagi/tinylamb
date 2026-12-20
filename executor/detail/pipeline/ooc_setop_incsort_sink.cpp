@@ -339,6 +339,15 @@ void DumpSetOpExplainRefs(std::ostream& out, int indent,
   }
 }
 
+// DISTINCT union needs one presence bit per key. DISTINCT difference
+// distinguishes the first input from the union of all later inputs. Keep
+// this same tag domain in memory, in spill records and in skew handling.
+size_t SetCountSlots(SetOperationKind op, size_t sources) {
+  if (op == SetOperationKind::kUnion) return std::min(sources, size_t{1});
+  if (op == SetOperationKind::kExcept) return std::min(sources, size_t{2});
+  return sources;
+}
+
 uint64_t ComputeSetOpEmitCount(SetOperationKind op,
                                const std::vector<uint64_t>& counts) {
   if (op == SetOperationKind::kUnion) {
@@ -1181,7 +1190,7 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
   if (groups_) {
     for (auto& entry : groups_->entries) {
       RETURN_IF_FAIL(CoerceValuesToTypes(entry.row.values_, common_types_));
-      for (size_t s = 0; s < num_sources_; ++s) {
+      for (size_t s = 0; s < entry.counts.size(); ++s) {
         const uint64_t n = all ? entry.counts[s] : (entry.counts[s] != 0);
         for (uint64_t i = 0; i < n; ++i) {
           RETURN_IF_FAIL(PollCancel(ctx, iter));
@@ -1232,6 +1241,8 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   }
   if (source_idx >= num_sources_)
     return InvalidArg("set operation source index out of range");
+  const size_t slots = SetCountSlots(operation_, num_sources_);
+  source_idx = std::min(source_idx, slots - 1);
   const bool force_spill = AlwaysSpill();
   // Once the common type is known, probe directly from the batch. Only a
   // new group or a spill needs an owned row. Widening still goes through the
@@ -1287,8 +1298,8 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
         if (!groups_) {
           RETURN_IF_FAIL(RunAllocSafe(
               [&] {
-                groups_ = std::make_unique<ResidentGroups>(cols, num_sources_,
-                                                           col_has_ci_);
+                groups_ =
+                    std::make_unique<ResidentGroups>(cols, slots, col_has_ci_);
               },
               "set operation group initialization failed"));
         }
@@ -1317,10 +1328,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
                          std::optional<PartitionLeafSet> leaves,
                          std::vector<Row> ready, StorePtr ready_store) {
     return std::make_shared<OocSetOpOutputSource>(
-        operation_, output_schema_, num_sources_, w, common_types_, col_has_ci_,
-        store, std::move(leaves), std::move(ready), std::move(ready_store),
-        budget_bytes_, std::move(consumer_guard_), std::move(grant_cache_),
-        explain_sources_);
+        operation_, output_schema_, SetCountSlots(operation_, num_sources_), w,
+        common_types_, col_has_ci_, store, std::move(leaves), std::move(ready),
+        std::move(ready_store), budget_bytes_, std::move(consumer_guard_),
+        std::move(grant_cache_), explain_sources_);
   };
   if (!spilled_) {
     std::vector<Row> ready;

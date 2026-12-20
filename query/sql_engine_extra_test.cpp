@@ -1773,6 +1773,104 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(distinct_res.Value().GetStatus(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       DistinctSetChainsShareOneCoordinatorInTheSameDomain) {
+  engine_->SetCapturePipelineExplain(true);
+  auto check_stages = [&](const std::string& sql, size_t expected) {
+    SCOPED_TRACE(sql);
+    auto prepared = engine_->Prepare(*context_, sql);
+    ASSERT_TRUE(prepared.HasValue()) << engine_->LastError();
+    std::ostringstream plan;
+    prepared.Value()->Dump(plan, 0);
+    const auto text = plan.str();
+    size_t count = 0;
+    for (auto pos = text.find("op=set"); pos != std::string::npos;
+         pos = text.find("op=set", pos + 1))
+      ++count;
+    EXPECT_EQ(count, expected) << text;
+    DataChunk batch;
+    while (prepared.Value()->NextBatch(&batch)) {
+    }
+    ASSERT_SUCCESS(prepared.Value()->GetStatus());
+  };
+  const std::string joined =
+      "SELECT k AS n, s AS tag FROM t WHERE k <= 2 UNION DISTINCT BY NAME "
+      "SELECT s AS tag, k AS n FROM t WHERE k >= 2 UNION DISTINCT BY NAME "
+      "SELECT k AS n, s AS tag FROM t ORDER BY n DESC LIMIT 1 OFFSET 1";
+  const std::string diff =
+      "SELECT k FROM t EXCEPT DISTINCT SELECT k FROM t WHERE k = 1 "
+      "EXCEPT DISTINCT SELECT k FROM t WHERE k = 2";
+  const std::string widened =
+      "SELECT 9007199254740993 AS k EXCEPT DISTINCT SELECT 9007199254740992 "
+      "EXCEPT DISTINCT SELECT 0.0";
+  const std::string grouped =
+      "SELECT k FROM t EXCEPT DISTINCT (SELECT k FROM t "
+      "EXCEPT DISTINCT SELECT k FROM t WHERE k = 3)";
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE set_ci (s STRING COLLATE 'und:ci')");
+  const std::string mixed_collation =
+      "SELECT s FROM t EXCEPT DISTINCT SELECT s FROM t WHERE k = 1 "
+      "EXCEPT DISTINCT SELECT s FROM set_ci";
+
+  check_stages(joined, 1);
+  check_stages(diff, 1);
+  check_stages(widened, 2);
+  check_stages(grouped, 2);
+  check_stages(mixed_collation, 2);
+
+  ExpectQuery(joined, {Row({Value(2), Value("b")})});
+  EXPECT_EQ(engine_->ResultColumnNames(),
+            (std::vector<std::string>{"n", "tag"}));
+  ExpectScalar(diff, Value(3));
+  ExpectScalar(grouped, Value(3));
+  ExpectScalar(widened, Value(9007199254740992.0));
+  ExpectScalar(mixed_collation, Value("b"));
+  ExpectScalar(
+      "SELECT k FROM t EXCEPT DISTINCT (SELECT k FROM t ORDER BY k LIMIT 1) "
+      "EXCEPT DISTINCT SELECT k FROM t WHERE k = 2",
+      Value(3));
+
+  auto error = engine_->Execute(
+      *context_,
+      "SELECT k FROM t UNION DISTINCT SELECT CAST(s AS INT64) FROM t "
+      "UNION DISTINCT SELECT k FROM t LIMIT 1");
+  if (error.HasValue()) {
+    error.Value().Drain();
+    EXPECT_FALSE(error.Value().GetStatus().ok());
+  } else {
+    EXPECT_FALSE(error.GetStatus().ok());
+  }
+}
+
+TEST_F(SqlEngineExtraTest,
+       DistinctSetChainSpillPreservesFloatingPeersAndNulls) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE fp_set (i INT64, x FLOAT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO fp_set VALUES (1, NULL),(1, -0.0),(1, CAST('NaN' AS "
+         "FLOAT64)),"
+         "(1, 7.5),(1, 7.5),(2, CAST('NaN' AS FLOAT64)),(2, NULL),(3, 0.0)");
+  const std::string united =
+      "SELECT COUNT(*) FROM (SELECT x FROM fp_set WHERE i=1 "
+      "UNION DISTINCT SELECT x FROM fp_set WHERE i=2 "
+      "UNION DISTINCT SELECT x FROM fp_set WHERE i=3) AS d";
+  const std::string removed =
+      "SELECT x FROM fp_set WHERE i=1 EXCEPT DISTINCT "
+      "SELECT x FROM fp_set WHERE i=2 EXCEPT DISTINCT "
+      "SELECT x FROM fp_set WHERE i=3";
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] { budget.SetTestAlwaysSpill(forced); });
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    budget.SetTestAlwaysSpill(spill);
+
+    ExpectScalar(united, Value(4));
+    ExpectScalar(removed, Value(7.5));
+  }
+}
+
 TEST_F(SqlEngineExtraTest, SetOperationRejectsNumericStringUnification) {
   auto run_status = [&](std::string_view sql) -> Status {
     auto res = engine_->Execute(*context_, sql);

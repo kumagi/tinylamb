@@ -736,6 +736,54 @@ TEST(PipelineP3bTest, SetGroupsProbeSelectedAndConstantKeysBeforeCopying) {
   EXPECT_EQ(sevens, 2U);
 }
 
+TEST(PipelineP3bTest, DistinctPresenceTagsSurviveManySourcesAndSpill) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  constexpr size_t inputs = 128;
+  DataChunk left, right, last;
+  for (int i = 0; i < 128; ++i) left.Append(Row({Value(i)}));
+  right.Append(Row({Value(0)}));
+  last.Append(Row({Value(1)}));
+  last.Append(Row({Value(128)}));
+
+  for (auto op : {SetOperationKind::kUnion, SetOperationKind::kExcept}) {
+    for (bool spill : {false, true}) {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            QueryMemoryCoordinator::Global().AcquireGrant(
+                                size_t{4} << 20, size_t{64} << 10));
+      PipelineContext ctx(nullptr, std::move(grant));
+      OocSetOpCoordinator coord(op, schema,
+                                std::vector<Schema>(inputs, schema));
+      EXPECT_NE(coord.ConsumeFromSource(&ctx, inputs, right), Status::kSuccess);
+      ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
+      for (size_t i = 1; i + 1 < inputs; ++i)
+        ASSERT_EQ(coord.ConsumeFromSource(&ctx, i, right), Status::kSuccess);
+      if (spill) ASSERT_EQ(coord.OnSpillRequested(&ctx), Status::kSuccess);
+      ASSERT_EQ(coord.ConsumeFromSource(&ctx, inputs - 1, last),
+                Status::kSuccess);
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                            coord.Finalize(&ctx));
+
+      ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+      std::vector<int> seen(129);
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &out, 11));
+        if (!got) break;
+        for (size_t i = 0; i < out.Size(); ++i) {
+          const auto key = out.RowAt(i)[0].value.int_value;
+          ASSERT_GE(key, 0);
+          ASSERT_LT(key, 129);
+          ++seen[key];
+        }
+      }
+      for (size_t i = 0; i < seen.size(); ++i)
+        EXPECT_EQ(
+            seen[i],
+            (op == SetOperationKind::kUnion || (i >= 2 && i < 128)) ? 1 : 0);
+    }
+  }
+}
+
 TEST(PipelineP3bTest, SetGroupsRetainCountsAcrossSpillAndBatchBoundaries) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   DataChunk input;
