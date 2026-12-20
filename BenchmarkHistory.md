@@ -6,6 +6,46 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Short IN lists and text distinctness in LambIR
+
+Native TPC-H SF1 on CPUs 0–7. The first pair compares `e05db8e4` to
+`f60ba4bd`, including the timestamp equality correction. The second
+compares `f60ba4bd` to `24c604cb`. Direct compares `e05db8e4` to `24c604cb`.
+Each ABBA pass uses one cold and three
+warm iterations. Totals sum 22 medians of six warm `ms - prepare_ms`
+samples. Ratios divide candidate time by baseline time. Drop-1 excludes
+the largest speedup. Session geo covers six compact 250k-row session
+cases with two warmups and 15 repeats.
+
+| Change | Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB | Session geo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| IN | 1 | 3907.4 → 3919.1 | 1.003 | 1.003 | 1.076 | 10 | 1.007 | 1482464 → 1482332 | 0.97x |
+| IN | 8 | 765.7 → 773.0 | 1.022 | 1.014 | 1.150 | 8 | 1.031 | 1435992 → 1436660 | 0.76x |
+| Distinctness | 1 | 3455.0 → 3458.6 | 1.016 | 1.003 | 1.043 | 7 | 1.018 | 1481952 → 1483264 | 0.99x |
+| Distinctness | 8 | 654.9 → 664.1 | 1.038 | 1.029 | 1.205 | 8 | 1.055 | 1444336 → 1442400 | 1.04x |
+| Direct | 1 | 3448.5 → 3443.3 | 0.992 | 1.000 | 1.024 | 11 | 0.999 | 1481704 → 1482100 | — |
+| Direct | 8 | 659.4 → 647.3 | 0.978 | 0.982 | 1.133 | 13 | 0.991 | 1438868 → 1441860 | — |
+
+All pairs passed the gate with no spill or result differences (absolute
+and relative float tolerance 1e-8). Isolated 4T lineitem probes below
+use 10 warm samples per binary, also in ABBA order. Each candidate
+processed 5,861 fused aggregate batches.
+
+| Probe | Median ms | Counts |
+|---|---:|---|
+| Two substring prefixes and three integer keys | 332.73 → 113.11 | 297720, 3214681 |
+| Ship mode distinct and not distinct from AIR | 702.11 → 94.14 | 5143111, 858104 |
+
+The direct comparison saw 8T Q3 change from 25.10 to 18.60 ms, Q11
+from 3.89 to 4.19 ms and Q19 from 15.67 to 16.06 ms. The short list
+made the Q19 lineitem predicate eligible for a 33-instruction SSA filter.
+Its isolated 40-sample 8T comparison moved from 14.82 to 12.80 ms.
+This improvement did not repeat in the direct full-suite run.
+
+The final non-scale suite passed 6,866 tests with three skips. The
+LLVM-disabled subset had 256 entries with two skips. All six lints
+and five 300-second libFuzzer sessions passed.
+
 ## 2026-12-20 — Additional Cascades merge, native TPC-H SF1
 
 Compared `4ee5d229` with `72c529d4` (second parent `e8559e08`) on CPUs
