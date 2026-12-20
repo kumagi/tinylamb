@@ -981,7 +981,7 @@ bool HasUnsigned(const E& expr, const Schema& schema) {  // NOLINT
 }
 bool MayUnsigned(const E& e) { return HasUnsigned(e, CurS()); }
 E KeepNumId(const E& input, const E& identity, BO op) {
-  if (!IsNum(input)) {
+  if (!IsNum(input) || MayUnsigned(input)) {
     return {};
   }
   const bool add = op == BO::kAdd;
@@ -1031,8 +1031,10 @@ bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
     }
     case TT::kCaseExp:
       return AnyWrapperBranch(expr, NonBool);
-    default:
+    case TT::kInExp:
       return false;
+    default:
+      return true;
   }
 }
 
@@ -1926,7 +1928,9 @@ E R_RegexPrefix(const E& expr) {
   const E& in = fn.Args()[0];
   std::string prefix, rem;
   if (pat.type != VT::kVarChar || !IsPlainStr(in) || pat.IsCaseInsensitive() ||
-      CollationOfExpression(in) == Collation::kCaseInsensitive ||
+      (ActS() != nullptr
+           ? CollationOfExpression(in, *ActS())
+           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
       (IsConst(in) && CVal(in).IsCaseInsensitive()) ||
       !ExtractRegexPrefix(pat.value.varchar_value, prefix, rem)) {
     return {};

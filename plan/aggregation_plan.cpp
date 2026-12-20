@@ -249,13 +249,21 @@ Schema AggregationPlan::GenerateSchema() const {
   cols.reserve(group_keys_.size() + aggregates_.size());
   for (const auto& k : group_keys_) {
     ColumnName cn("", k.name);
+    int src_off = -1;
     if (k.expression && k.expression->Type() == TypeTag::kColumnValue) {
       const ColumnName& ec = k.expression->AsColumnValue().GetColumnName();
       if (!ec.schema.empty() && k.name == ec.name) {
         cn = ec;
       }
+      src_off = in.Offset(ec);
     }
-    cols.emplace_back(cn, KeyValueType(k.expression, in));
+    if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
+      Column out_col = in.GetColumn(static_cast<size_t>(src_off));
+      out_col.Name() = cn;
+      cols.push_back(std::move(out_col));
+    } else {
+      cols.emplace_back(cn, KeyValueType(k.expression, in));
+    }
   }
   for (const auto& a : aggregates_) {
     ValueType t = ValueType::kInt64;
@@ -302,8 +310,9 @@ bool AggregationPlan::InstallParameterSlots(
 Collation AggregationPlan::OrderCollation() const {
   Collation res = Collation::kNone;
   if (strategy_ != AggregationStrategy::kHash) {
+    const Schema& in_sc = child_->GetSchema();
     for (const auto& k : group_keys_) {
-      res = ResolveCollation(res, CollationOfExpression(k.expression));
+      res = ResolveCollation(res, CollationOfExpression(k.expression, in_sc));
     }
   }
   return res;
@@ -314,7 +323,8 @@ Collation AggregationPlan::OrderCollationAt(size_t key_index) const {
       key_index >= group_keys_.size()) {
     return Collation::kNone;
   }
-  return CollationOfExpression(group_keys_[key_index].expression);
+  const Schema& in_sc = child_->GetSchema();
+  return CollationOfExpression(group_keys_[key_index].expression, in_sc);
 }
 
 std::string HashAggregatePlan::MemorySuffix() const {
