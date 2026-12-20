@@ -1942,7 +1942,7 @@ Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
-void LambEditor::AnalyzeFilters(ShrinkPlan& plan) const {
+void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
   using PredMap = std::unordered_map<std::string, Expression>;
   std::vector<PredMap> guaranteed(nodes_.size());
 
@@ -1958,14 +1958,19 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) const {
       return nullptr;
     return CanonicalizeSlotExpr(expr, schema);
   };
+  enum class Fact { kUnproven, kNew, kDuplicate };
   auto add_pred = [](PredMap& dst, const Expression& slot_expr) {
-    if (!slot_expr) return false;
+    if (!slot_expr) return Fact::kUnproven;
     auto key = ScalarExpressionCacheKey({slot_expr}, Schema{});
-    return key && !dst.try_emplace(std::move(*key), slot_expr).second;
+    if (!key) return Fact::kUnproven;
+    return dst.try_emplace(std::move(*key), slot_expr).second
+               ? Fact::kNew
+               : Fact::kDuplicate;
   };
 
   for (size_t i = 0; i < nodes_.size(); ++i) {
     const auto& n = nodes_[i];
+    nodes_[i].unproven_conjunct = false;
     PredMap& cur = guaranteed[i];
     switch (n.op) {
       case HighOp::kFilter: {
@@ -1988,7 +1993,9 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) const {
           if (!c) {
             continue;
           }
-          if (add_pred(cur, reusable(c, n.schema)) && !n.predicate_enforced) {
+          const auto fact = add_pred(cur, reusable(c, n.schema));
+          if (fact == Fact::kUnproven) nodes_[i].unproven_conjunct = true;
+          if (fact == Fact::kDuplicate && !n.predicate_enforced) {
             dropped_any = true;
             continue;
           }
@@ -2139,53 +2146,81 @@ bool TotalMap(const LambOp& map, const Schema& source) {
 }
 }  // namespace
 
-void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) const {
+void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
   using namespace high_detail;
-  // Keep each slice at its original position. Its demand counts the prefix
-  // needed from its input, before the slice discards its own offset.
+  using Stop = LambOp::PrefixStop;
+  // Keep each slice at its original position. A stop belongs to the
+  // instruction that blocked a finite request, not to every upstream sort.
   std::vector<size_t> demand;
   for (size_t i = nodes_.size(); i-- > 0;) {
-    const auto& node = nodes_[i];
-    if (node.inputs.size() != 1 || node.shared_cte || !node.regions.empty())
-      continue;
-    const size_t src = node.inputs.front().producer;
+    auto& node = nodes_[i];
+    node.prefix_stop = Stop::kNone;
     size_t need = demand.empty() ? kMaxSizeT : demand[i];
-    if (node.op == HighOp::kSlice) {
-      const auto slice = node.Bounds();
-      need = std::min(need, slice.limit.value_or(kMaxSizeT));
-      if (!need) continue;
-      need = SaturatingAdd(need, slice.offset);
-    } else if (need == kMaxSizeT) {
-      continue;
-    } else if (node.op == HighOp::kOrder || node.op == HighOp::kTopN) {
-      if (node.OrderKeys().empty() ||
-          SaturatingAdd(need, node.Bounds().offset) == kMaxSizeT)
-        continue;
-      if (auto* top = std::get_if<LambTopN>(&node.attrs)) {
-        if (top->with_ties || top->limit <= need) continue;
-      } else {
-        // Bounded sorts append a sequence column after payload and computed
-        // keys. Leave room even if every key requires a separate slot.
-        if (SaturatingAdd(nodes_[src].schema.ColumnCount(),
-                          node.OrderKeys().size()) >
-            std::numeric_limits<slot_t>::max())
-          continue;
-      }
-      plan.sorts.push_back({i, need});
-      continue;
-    } else if (node.op == HighOp::kFilter) {
-      // R3 records edits in instruction order. Only a fully discharged
-      // filter preserves the requested prefix. A residual can reject
-      // arbitrarily many rows, even if its estimated selectivity is 1.
-      const auto it =
-          std::ranges::lower_bound(plan.redundant, i, {}, &FilterEdit::id);
-      if (it == plan.redundant.end() || it->id != i || it->predicate) continue;
-    } else if (node.op != HighOp::kAlias &&
-               !(node.op == HighOp::kMap &&
-                 TotalMap(node, nodes_[src].schema))) {
+    if (node.op == HighOp::kSlice)
+      need = std::min(need, node.Bounds().limit.value_or(kMaxSizeT));
+    if (need == kMaxSizeT) continue;
+    if (node.shared_cte) {
+      node.prefix_stop = Stop::kShared;
       continue;
     }
-    if (need == kMaxSizeT || Users(src).size() != 1) continue;
+    if (!node.regions.empty()) {
+      node.prefix_stop = Stop::kRegion;
+      continue;
+    }
+    if (node.inputs.size() != 1) {
+      node.prefix_stop = Stop::kBarrier;
+      continue;
+    }
+    const size_t src = node.inputs.front().producer;
+    if (node.op == HighOp::kSlice) {
+      if (!need) {
+        node.prefix_stop = Stop::kZero;
+        continue;
+      }
+      need = SaturatingAdd(need, node.Bounds().offset);
+      if (need == kMaxSizeT) {
+        node.prefix_stop = Stop::kOverflow;
+        continue;
+      }
+    } else if (node.op == HighOp::kOrder || node.op == HighOp::kTopN) {
+      const auto* top = node.TopN();
+      if (node.OrderKeys().empty())
+        node.prefix_stop = Stop::kNoKeys;
+      else if (SaturatingAdd(need, node.Bounds().offset) == kMaxSizeT)
+        node.prefix_stop = Stop::kOverflow;
+      else if (top && top->with_ties)
+        node.prefix_stop = Stop::kTies;
+      else if (top && top->limit <= need)
+        node.prefix_stop = Stop::kAlreadyBounded;
+      // Leave room for a sequence column after payload and computed keys.
+      else if (!top && SaturatingAdd(nodes_[src].schema.ColumnCount(),
+                                     node.OrderKeys().size()) >
+                           std::numeric_limits<slot_t>::max())
+        node.prefix_stop = Stop::kWidth;
+      else
+        plan.sorts.push_back({i, need});
+      continue;
+    } else if (node.op == HighOp::kFilter) {
+      // Only a fully discharged filter preserves the requested prefix.
+      const auto it =
+          std::ranges::lower_bound(plan.redundant, i, {}, &FilterEdit::id);
+      if (it == plan.redundant.end() || it->id != i || it->predicate) {
+        node.prefix_stop = Stop::kResidual;
+        continue;
+      }
+    } else if (node.op == HighOp::kMap) {
+      if (!TotalMap(node, nodes_[src].schema)) {
+        node.prefix_stop = Stop::kUnsafeMap;
+        continue;
+      }
+    } else if (node.op != HighOp::kAlias) {
+      node.prefix_stop = Stop::kBarrier;
+      continue;
+    }
+    if (Users(src).size() != 1) {
+      node.prefix_stop = Stop::kShared;
+      continue;
+    }
     if (demand.empty()) demand.resize(nodes_.size(), kMaxSizeT);
     demand[src] = need;
   }
@@ -3100,7 +3135,20 @@ std::string HighProgram::Explain() const {
     const auto& estimate = cardinality_[i];
     out << " origin=" << n.origin.region << "." << n.origin.operation;
     if (n.reduced_filter)
-      out << (n.predicate ? " filter_residual" : " filter_redundant");
+      out << (n.predicate ? " filter_residual R3=partial"
+                          : " filter_redundant R3=removed");
+    else if (n.op == HighOp::kFilter && n.predicate && !n.predicate_enforced)
+      out << (n.unproven_conjunct ? " R3=unproven" : " R3=no_duplicate");
+    if (const auto* top = n.TopN(); top && top->demand) out << " R7=bounded";
+    if (n.prefix_stop != LambOp::PrefixStop::kNone) {
+      static constexpr const char* reasons[] = {
+          "",         "shared",   "region",     "zero",
+          "overflow", "no_keys",  "ties",       "already_bounded",
+          "width",    "residual", "unsafe_map", "barrier"};
+      const auto reason = static_cast<size_t>(n.prefix_stop);
+      out << " R7=stop("
+          << (reason < std::size(reasons) ? reasons[reason] : "unknown") << ")";
+    }
     out << " rows_est=";
     if (estimate.rows)
       out << *estimate.rows;

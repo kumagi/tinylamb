@@ -5152,6 +5152,7 @@ TEST(HighProgramTest, FilterFactsRetainPotentiallyThrowingEvaluations) {
   ASSERT_SUCCESS(high.GetStatus());
   const auto& residual = high.Instructions().back();
   EXPECT_TRUE(residual.reduced_filter);
+  EXPECT_NE(high.Explain().find("R3=unproven"), std::string::npos);
   EXPECT_FALSE(residual.predicate_enforced);
   ASSERT_TRUE(residual.predicate);
   EXPECT_EQ(residual.predicate->ToString(), checked->ToString());
@@ -6315,6 +6316,9 @@ TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
     const auto code = bound.Instructions();
     ASSERT_TRUE(code[3].reduced_filter);
     ASSERT_EQ(bool(code[2].TopN()), !partial);
+    EXPECT_NE(bound.Explain().find(partial ? "R3=partial R7=stop(residual)"
+                                           : "R3=removed"),
+              std::string::npos);
 
     LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
     ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
@@ -6327,6 +6331,10 @@ TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
     EXPECT_FALSE(filter.reduced_filter);
     EXPECT_TRUE(revised.Instructions()[2].Ordering());
     EXPECT_FALSE(revised.Cardinality(2).upper_bound);
+    EXPECT_NE(revised.Explain().find("R3=no_duplicate R7=stop(residual)"),
+              std::string::npos);
+    EXPECT_EQ(revised.Explain().find("R7=bounded"), std::string::npos);
+    EXPECT_EQ(revised.Explain().find("R3=removed"), std::string::npos);
 
     HighProgram::Tail replaced(code.begin(), code.end());
     replaced[3].predicate = extra;
@@ -6442,24 +6450,27 @@ TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
   nodes[2].attrs = std::make_shared<HighSource>();
   nodes[3].op = HighOp::kSlice;
   nodes[3].attrs = LambSlice{1, 2};
-  auto check = [&] {
+  auto check = [&](std::string reason) {
     const HighProgram program(nodes);
     ASSERT_SUCCESS(program.GetStatus());
     ASSERT_TRUE(program.Instructions()[1].TopN());
     EXPECT_EQ(program.Instructions()[1].TopN()->limit, 100U);
+    EXPECT_NE(program.Explain().find("R7=stop(" + reason + ")"),
+              std::string::npos)
+        << program.Explain();
   };
 
   nodes[2].shared_cte = 42;
-  check();
+  check("shared");
   nodes[2].shared_cte = 0;
   auto& top = std::get<LambTopN>(nodes[1].attrs);
   top.with_ties = true;
-  check();
+  check("ties");
   top.with_ties = false;
   nodes[3].attrs = LambSlice{0, 8};
-  check();
+  check("zero");
   nodes[3].attrs = LambSlice{4, SIZE_MAX - 2};
-  check();
+  check("overflow");
   nodes[3].attrs = LambSlice{1, 2};
   nodes[2].op = HighOp::kMap;
   nodes[2].attrs = std::monostate{};
@@ -6468,7 +6479,7 @@ TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
       {"s", ColumnValueExp("t.s")},
       {"x", BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
                                 ConstantValueExp(Value(1)))}};
-  check();
+  check("unsafe_map");
   nodes[2].columns[2].expression = ColumnValueExp("t.x");
   LambOp both;
   both.schema = nodes[0].schema;
@@ -6476,7 +6487,7 @@ TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
   both.attrs = LambSet{};
   both.inputs = {{1, {}, {}}, {3, {}, {}}};
   nodes.push_back(std::move(both));
-  check();
+  check("shared");
 }
 
 TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {

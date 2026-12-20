@@ -494,6 +494,23 @@ struct LambOp {
   std::vector<LambOrderKey> provided_order;
   Expression predicate;
   bool predicate_enforced{};
+  // Reasons belong to a single analysis revision, never to execution.
+  enum class PrefixStop : uint8_t {
+    kNone,
+    kShared,
+    kRegion,
+    kZero,
+    kOverflow,
+    kNoKeys,
+    kTies,
+    kAlreadyBounded,
+    kWidth,
+    kResidual,
+    kUnsafeMap,
+    kBarrier
+  };
+  PrefixStop prefix_stop{};
+  bool unproven_conjunct{};
   std::string label;
   std::vector<HighInput> inputs;
   std::vector<uint8_t> live;
@@ -779,8 +796,8 @@ class LambEditor {
     size_t reanalyzed{};
   } analyses_;
   void Changed(std::vector<Impact> changed);
-  void AnalyzeSortDemand(ShrinkPlan& plan) const;
-  void AnalyzeFilters(ShrinkPlan& plan) const;
+  void AnalyzeSortDemand(ShrinkPlan& plan);
+  void AnalyzeFilters(ShrinkPlan& plan);
   [[nodiscard]] Status ApplyShrink(ShrinkPlan plan);
   HighProgram::Tail nodes_;
   FilterInputs filter_inputs_;
