@@ -175,6 +175,13 @@ struct LambScalar {
     }
     return {};
   }
+  [[nodiscard]] static std::optional<ValueType> BranchResult(
+      ValueType lhs, ValueType rhs) noexcept {
+    using enum ValueType;
+    if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
+      return {};
+    return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
+  }
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
@@ -272,9 +279,8 @@ struct LambScalar {
               (select ? first(id - 1) != inst.rhs + 1 : inst.rhs != id - 1))
             return false;
           const auto& arm = code[select ? inst.rhs : inst.lhs];
-          if (inst.type == ValueType::kDate || arm.type != inst.type ||
-              code[id - 1].type != inst.type || Predicate(arm) ||
-              Predicate(code[id - 1]))
+          if (Predicate(arm) || Predicate(code[id - 1]) ||
+              BranchResult(arm.type, code[id - 1].type) != inst.type)
             return false;
           break;
         }

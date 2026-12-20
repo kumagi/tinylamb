@@ -2103,29 +2103,28 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           value.is_null = u.Or(value.is_null, input.failed);
           break;
         }
-        case kIfError: {
-          const auto& input = values[inst.lhs];
-          const auto& fallback = values[inst.rhs];
-          value = {
-              u.Sel(input.failed, fallback.value.bits, input.value.bits),
-              u.Sel(input.failed, fallback.value.is_null, input.value.is_null),
-              inst.type == ValueType::kDouble};
-          failed = u.And(input.failed, fallback.failed);
-          break;
-        }
+        case kIfError:
         case kSelect:
         case kCoalesce: {
           const auto& lhs = values[inst.lhs];
           const bool select = inst.kind == kSelect;
+          const bool recover = inst.kind == kIfError;
           const auto& yes = select ? values[inst.rhs] : lhs;
           const auto& no = select ? values.back() : values[inst.rhs];
-          auto* take = u.Not(lhs.value.is_null);
+          auto* take = u.Not(recover ? lhs.failed : lhs.value.is_null);
           if (select) take = u.And(take, u.Ne(lhs.value.bits, u.I64(0)));
-          value = {u.Sel(take, yes.value.bits, no.value.bits),
-                   u.Sel(take, yes.value.is_null, no.value.is_null),
-                   inst.type == ValueType::kDouble};
-          // The condition or first COALESCE argument always runs.
-          failed = u.Or(lhs.failed, u.Sel(take, yes.failed, no.failed));
+          const bool floating = inst.type == ValueType::kDouble;
+          auto bits = [&](const SsaLane& arm) {
+            return floating && !arm.is_double
+                       ? u.b.CreateBitCast(EmitLaneToF64(u, arm), u.i64)
+                       : arm.bits;
+          };
+          value = {u.Sel(take, bits(yes.value), bits(no.value)),
+                   u.Sel(take, yes.value.is_null, no.value.is_null), floating};
+          // IFERROR alone consumes a failure in its first argument.
+          failed = recover
+                       ? u.And(lhs.failed, no.failed)
+                       : u.Or(lhs.failed, u.Sel(take, yes.failed, no.failed));
           break;
         }
         case kBinary: {

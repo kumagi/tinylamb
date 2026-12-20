@@ -332,6 +332,46 @@ TEST(JitTest, DoubleSelectMasksOnlyUnchosenErrorsAndPreservesBits) {
             UINT64_MAX);
 }
 
+TEST(JitTest, MixedBranchPromotesCheckedIntegersOnlyAtTheJoin) {
+  using enum LambScalar::Kind;
+  using ValueType::kDouble;
+  using ValueType::kInt64;
+  // IFERROR(x + 1, -0.0) must detect overflow and round only the sum.
+  LambScalar program{{{kInput, 0},
+                      {kLiteral, 0},
+                      {kBinary, 0, 1, BinaryOperation::kAdd},
+                      {kLiteral, 1, 0, {}, kDouble},
+                      {kIfError, 2, 3, {}, kDouble}}};
+  ASSERT_TRUE(program.Valid());
+  auto invalid = program;
+  invalid.code.back().type = kInt64;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = program;
+  invalid.code[3].type = kInt64;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = program;
+  invalid.code[2].op = BinaryOperation::kEquals;
+  EXPECT_FALSE(invalid.Valid());
+  if (!JitInt64Kernels::Available()) return;
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(kernel);
+  constexpr int64_t large = (int64_t{1} << 53) + 1;
+  const int64_t x[] = {large, INT64_MAX, -3, 0};
+  const uint64_t missing = 8;
+  const LambScalar::Input input{x, &missing};
+  const int64_t literals[] = {1, std::bit_cast<int64_t>(-0.0)};
+  int64_t out[4]{};
+  uint8_t nulls[4]{};
+
+  ASSERT_EQ(kernel->RunStage(&input, literals, nullptr, 4, out, nulls), 4U);
+
+  EXPECT_EQ(out[0], std::bit_cast<int64_t>(static_cast<double>(large + 1)));
+  EXPECT_EQ(out[1], literals[1]);
+  EXPECT_EQ(out[2], std::bit_cast<int64_t>(-2.0));
+  EXPECT_EQ(nulls[0] | nulls[1] | nulls[2], 0);
+  EXPECT_EQ(nulls[3], 1U);
+}
+
 TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

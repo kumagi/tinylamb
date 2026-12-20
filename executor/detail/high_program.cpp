@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -139,6 +140,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // order without recursively constructing an auxiliary expression tree.
       const auto start = code.size();
       ValueType type = ValueType::kNull;
+      bool mixed = false;
       auto arm = [&](const Expression& e) {
         if (code.size() >= UINT32_MAX) return false;
         if (!e || (e->Type() == TypeTag::kConstantValue &&
@@ -148,8 +150,17 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           return true;
         }
         if (!self(self, e)) return false;
-        if (type == ValueType::kNull) type = code.back().type;
-        return code.back().type == type;
+        const auto& value = code.back();
+        if (LambScalar::Predicate(value) ||
+            (value.kind == kInput &&
+             schema.GetColumn(item.inputs[value.lhs]).IsBool()))
+          return false;
+        if (type == ValueType::kNull) type = value.type;
+        mixed |= type != value.type;
+        const auto common = LambScalar::BranchResult(type, value.type);
+        if (!common) return false;
+        type = *common;
+        return true;
       };
       auto last = [&] { return static_cast<uint32_t>(code.size() - 1); };
       std::vector<LambScalar::Inst> merges;
@@ -172,8 +183,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         if (std::ranges::any_of(args, [](const auto& a) { return !a; }))
           return false;
         if (coalesce || if_error) {
-          // IFERROR shares the two-arm layout with IFNULL. As with IF,
-          // leave mixed numeric promotion to the ordinary expression engine.
+          // IFERROR shares the two-arm layout with IFNULL.
           if (args.size() < 2 ||
               (call->FuncId() != F::kCoalesce && args.size() != 2))
             return false;
@@ -183,16 +193,34 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           }
         } else if (args.size() != 3 || !when(args[0], args[1]))
           return false;
-        if (!arm(args.back()) ||
-            (coalesce && !call->CoalesceType(schema).HasValue()))
-          return false;
+        if (!arm(args.back())) return false;
       }
       if (type == ValueType::kNull || merges.size() > UINT32_MAX - code.size())
         return false;
+      // The evaluator bases promotion on the resolved AST, including
+      // unchosen arms. Decline ambiguous bindings before emitting a cast.
+      if (coalesce) {
+        const auto common = call->CoalesceType(schema);
+        if (!common.HasValue() || (mixed && common.Value() != TypeTag::kDouble))
+          return false;
+      } else if (mixed) {
+        try {
+          if (expr->ResultType(schema).GetType() != TypeTag::kDouble)
+            return false;
+        } catch (const std::runtime_error&) {
+          return false;
+        }
+      }
       for (size_t i = start; i < code.size(); ++i)
         if (code[i].type == ValueType::kNull) code[i].type = type;
       for (auto it = merges.rbegin(); it != merges.rend(); ++it) {
-        it->type = type;
+        // A right-folded suffix can still be all INT64. Promote only at
+        // the join with a DOUBLE arm, after checked integer evaluation.
+        const auto arm_id = it->kind == kSelect ? it->rhs : it->lhs;
+        const auto result =
+            LambScalar::BranchResult(code[arm_id].type, code.back().type);
+        if (!result) return false;
+        it->type = *result;
         if (coalesce || if_error) it->rhs = last();
         code.push_back(*it);
       }

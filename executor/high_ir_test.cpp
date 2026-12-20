@@ -1083,9 +1083,33 @@ TEST(HighProgramTest, BuiltinStageCatchesCheckedArithmeticWithoutReplay) {
       schema, input,
       FunctionCallExp("iferror", {quotient, ConstantValueExp(Value(-0.0))}),
       all, {});
-  const auto mixed =
-      FunctionCallExp("iferror", {sum, ConstantValueExp(Value(0.5))});
-  EXPECT_FALSE(LambProjectionStage::Match(0, mixed, schema));
+  const auto half = ConstantValueExp(Value(0.5));
+  const auto negative_zero = ConstantValueExp(Value(-0.0));
+  const auto positive =
+      BinaryExpressionExp(i, BinaryOperation::kGreaterThan, one);
+  const auto negative = BinaryExpressionExp(i, BinaryOperation::kLessThan, one);
+  const auto mixed = FunctionCallExp("iferror", {sum, half});
+  CheckBuiltinStage(schema, input, mixed, all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {quotient, i}),
+                    all, {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("if", {positive, negative_zero, sum}), all,
+                    {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("ifnull", {i, half}), all,
+                    {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("coalesce", {i, mixed, one}),
+                    all, {});
+  CheckBuiltinStage(schema, input,
+                    CaseExpressionExp({{positive, half}, {negative, sum}}, one),
+                    all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("if", {positive, sum, half}),
+                    {2, 3, 1}, {0});
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("ifnull", {positive, half}), schema));
+  Column flag("i", ValueType::kInt64);
+  flag.SetBool(true);
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("ifnull", {i, half}), Schema("t", {flag})));
 }
 
 TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {
