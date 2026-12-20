@@ -88,6 +88,7 @@
 #include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/sample_plan.hpp"
+#include "plan/search/cte_dag.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
@@ -7562,11 +7563,26 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
           rg::any_of(cte.Sources(),
                      [](const SelSrc& s) { return s.query != nullptr; });
-      // Phase 1C: inline simple unfiltered single-reference non-recursive CTEs
-      // only (multi-ref CTE inline vs materialize is decided by cost in Phase
-      // 5D).
-      return kv.second <= 1 && !cte_has_setops && !cte_is_grouped_or_agg &&
-             !cte.WhereClause() && cte.Sources().size() <= 1;
+      // Phase 5D: cost-based CTE inline vs materialize decision via
+      // DecideCteMaterialization (single-ref non-recursive unfiltered CTEs
+      // inline; multi-ref compares compute+write+K*read vs pushdown benefit).
+      cascades::CteCostProfile profile;
+      profile.name = kv.first;
+      profile.ref_count = kv.second;
+      profile.is_recursive = sel.IsRecursiveWith(kv.first);
+      profile.output_rows = 100.0;
+      profile.base_compute_cost = 100.0;
+      if (cte.Sources().size() == 1 && !cte.Sources()[0].table.empty()) {
+        if (auto st_or = ctx.GetStats(cte.Sources()[0].table);
+            st_or.HasValue() && st_or.Value() && st_or.Value()->Rows() > 0) {
+          profile.output_rows = static_cast<double>(st_or.Value()->Rows());
+          profile.base_compute_cost = profile.output_rows;
+        }
+      }
+      const auto decision = cascades::DecideCteMaterialization(profile);
+      return !decision.materialize && kv.second <= 1 && !cte_has_setops &&
+             !cte_is_grouped_or_agg && !cte.WhereClause() &&
+             cte.Sources().size() <= 1;
     });
     if (all_small_refs) {
       unordered_map<string, shared_ptr<SelStmt>> resolved_with;

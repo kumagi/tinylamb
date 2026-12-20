@@ -57,6 +57,7 @@
 #include "skip_scan_distinct_plan.hpp"
 #include "sort_distinct_plan.hpp"
 #include "sort_plan.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/tlcs_file.hpp"
 #include "topn_plan.hpp"
 #include "unnest_plan.hpp"
@@ -302,7 +303,7 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
   size_t dop = 1;
   if (!req.require_row_position && scan_limit == kNoLimit &&
       st.Rows() >= kParallelScanMinRows &&
-      platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_SCAN") == nullptr) {
+      !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
     dop = ParallelWorkerCount(
         std::max({size_t{1}, (st.Rows() + 16383) / 16384, ToSz(blks)}));
   }
@@ -1214,9 +1215,7 @@ double SoundL2Upper(const ColumnStats& col, double l1, const LpShape& sh,
 }
 
 bool EnvFlagEnabled(const char* name) noexcept {
-  const char* raw = platform::GetEnv(name);
-  return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0" &&
-         std::string_view(raw) != "false";
+  return platform::EnvTruthy(name);
 }
 
 double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
@@ -1285,10 +1284,15 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       const double lil = SoundLinfUpper(*l, l1l, ls, lsc);
       const double l2l = SoundL2Upper(*l, l1l, ls, lsc);
       const double l2r = SoundL2Upper(*r, l1r, rs, rsc);
+      const std::array<stats::JoinKeyNorms, 2> norms = {
+          stats::JoinKeyNorms{l1l, l2l, lil, true},
+          stats::JoinKeyNorms{l1r, l2r, lir, true},
+      };
       double kb = l1l * l1r;
-      kb = lir > 0.0 ? std::min(kb, l1l * lir) : kb;
-      kb = lil > 0.0 ? std::min(kb, lil * l1r) : kb;
-      kb = (l2l > 0.0 && l2r > 0.0) ? std::min(kb, l2l * l2r) : kb;
+      if (auto bound = stats::ComputeExactLpUpperBound(norms);
+          bound.has_value()) {
+        kb = std::min(kb, *bound);
+      }
       lp = std::min(lp, kb + np);
     }
     est = std::min(est, lp);

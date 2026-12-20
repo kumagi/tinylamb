@@ -41,6 +41,7 @@
 #include "expression/unary_expression.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/search/order_fsm.hpp"
 #include "plan/sort_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1961,9 +1962,62 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               const double acc = alt.child_cost_override.value_or(ccost);
               double cost = acc + alt.local_cost;
               double score = cost;
-              if (need_ord && (!alt.plan->IsOrderedBy(req_ord, req_asc,
-                                                      props.sort_nulls_first) ||
-                               !SatisfiesOrderingCollation(alt.plan, props))) {
+              bool order_satisfied =
+                  !need_ord || (alt.plan->IsOrderedBy(req_ord, req_asc,
+                                                      props.sort_nulls_first) &&
+                                SatisfiesOrderingCollation(alt.plan, props));
+              if (!order_satisfied && need_ord &&
+                  !memo_.Get(g)
+                       .logical_properties.equivalence_classes.empty() &&
+                  SatisfiesOrderingCollation(alt.plan, props)) {
+                // Phase 3E: check whether required ordering is satisfied via
+                // Memo equivalence classes (e.g. a.id = b.id ORDER BY b.id).
+                OrderingEquivalenceSet fsm;
+                for (const auto& ec :
+                     memo_.Get(g).logical_properties.equivalence_classes) {
+                  if (ec.size() < 2) continue;
+                  const std::string& first = *ec.begin();
+                  for (const std::string& col : ec) {
+                    if (col != first) fsm.AddEquivalence(first, col);
+                  }
+                }
+                std::vector<Expr> mapped_ord = req_ord;
+                bool any_mapped = false;
+                for (size_t ki = 0; ki < mapped_ord.size(); ++ki) {
+                  if (!mapped_ord[ki] ||
+                      mapped_ord[ki]->Type() != TT::kColumnValue) {
+                    continue;
+                  }
+                  const std::string col_str = mapped_ord[ki]
+                                                  ->AsColumnValue()
+                                                  .GetColumnName()
+                                                  .ToString();
+                  for (const auto& ec :
+                       memo_.Get(g).logical_properties.equivalence_classes) {
+                    if (!ec.contains(col_str)) continue;
+                    for (const std::string& alt_col : ec) {
+                      if (alt_col == col_str) continue;
+                      const size_t dot = alt_col.find('.');
+                      ColumnName cn = dot == std::string::npos
+                                          ? ColumnName("", alt_col)
+                                          : ColumnName(alt_col.substr(0, dot),
+                                                       alt_col.substr(dot + 1));
+                      if (alt.plan->GetSchema().Offset(cn) >= 0) {
+                        mapped_ord[ki] = ColumnValueExp(std::move(cn));
+                        any_mapped = true;
+                        break;
+                      }
+                    }
+                    break;
+                  }
+                }
+                if (any_mapped &&
+                    alt.plan->IsOrderedBy(mapped_ord, req_asc,
+                                          props.sort_nulls_first)) {
+                  order_satisfied = true;
+                }
+              }
+              if (need_ord && !order_satisfied) {
                 const double rows = std::isfinite(alt.estimated_rows)
                                         ? std::max(0.0, alt.estimated_rows)
                                         : 0.0;
