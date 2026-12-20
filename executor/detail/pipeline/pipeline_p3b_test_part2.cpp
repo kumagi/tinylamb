@@ -8868,6 +8868,8 @@ TEST(PipelineP3bTest, SealedGracePairsHaveIndependentResumableOwners) {
     spec.right_schema = s;
     spec.kind = JoinKind::kFullOuter;
     spec.build_left = true;
+    spec.estimated_build_bytes =
+        1;  // Exercise both paths under underestimation.
     auto jc = std::make_shared<OocHashJoinContext>(spec);
     auto grant = QueryMemoryCoordinator::Global().AcquireGrant(8ULL << 20, 0);
     ASSERT_TRUE(grant.HasValue());
@@ -9639,6 +9641,38 @@ TEST(PipelineP3bTest, CompactGroupAggSumInt64OverflowRaisesIsInfinity) {
   (void)ExecuteSink(out_schema, std::move(input_rows), std::move(sink), &st);
 
   EXPECT_EQ(st, Status::kIsInfinity);
+}
+
+TEST(PipelineP3bTest, GraceRootUsesEstimatedBytesAndReloadShares) {
+  constexpr size_t mib = size_t{1} << 20;
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  auto check = [&](size_t estimate, size_t workers, uint32_t expected_bits) {
+    SCOPED_TRACE(testing::Message() << estimate << "/" << workers);
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema =
+        Schema("t", {Column("k", ValueType::kInt64)});
+    spec.left_cols = spec.right_cols = {0};
+    spec.estimated_build_bytes = estimate;
+    auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+    join->planned_budget_bytes = 8 * mib;
+    OocHashBuildSink sink(join);
+
+    ASSERT_SUCCESS(sink.Init(&ctx, workers));
+
+    EXPECT_EQ(join->root_fanout_bits, expected_bits);
+    EXPECT_LE(
+        workers * (size_t{1} << join->root_fanout_bits) * join->io_buf_bytes,
+        4 * mib);
+  };
+
+  check(0, 1, 6);
+  check(32 * mib, 1, 3);
+  check(32 * mib + 1, 1, 4);
+  check(8 * mib, 2, 3);
+  check(8 * mib + 1, 2, 4);
+  check(8 * mib, 8, 5);
+  check(1, 16, 4);
+  check(SIZE_MAX, 8, 6);
 }
 
 TEST(PipelineP3bTest, OocHashBuildSinkSizesRootFanoutByPerWorkerBudget) {

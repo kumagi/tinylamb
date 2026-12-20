@@ -1387,6 +1387,27 @@ size_t JoinSlotCount(uint64_t rows) noexcept {
       std::max<size_t>(16, (static_cast<size_t>(rows) * 10 + 6) / 7));
 }
 
+// When owners reload independently the downstream consumer keeps half
+// the budget. Use the same split for planning and for actual replay.
+size_t GraceReloadBudget(size_t budget, size_t owners) noexcept {
+  return owners > 1 ? budget / 2 / owners : budget;
+}
+
+uint32_t GraceRootBits(size_t budget, size_t workers, size_t estimate,
+                       size_t* writer_bytes) noexcept {
+  const auto limit =
+      RecursivePartitioner::ComputeFanoutBits(budget, writer_bytes);
+  if (!budget || !estimate) return limit;
+  // Leave half of each reload share for the hash index, key arena and
+  // reader buffers. Keep enough buckets for parallel owners within the
+  // writer budget. Actual bytes govern all recursive splits.
+  const size_t target =
+      std::max<size_t>(1, GraceReloadBudget(budget, workers) / 2);
+  const size_t needed = 1 + (estimate - 1) / target;
+  const auto bits = std::bit_width(std::max({size_t{8}, workers, needed}) - 1);
+  return std::min(limit, static_cast<uint32_t>(bits));
+}
+
 size_t GraceWriterBufferBytesFor(size_t budget, size_t fanout,
                                  size_t fallback) noexcept {
   // Clamp floor to `fallback` so std::clamp keeps lo <= hi for tiny buffers.
@@ -3496,7 +3517,8 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
       budget_bytes_, parallel ? worker_count_ : 1);
   size_t base_io = 0;
   jc.root_fanout_bits =
-      RecursivePartitioner::ComputeFanoutBits(budget_bytes_, &base_io);
+      GraceRootBits(budget_bytes_, parallel ? worker_count_ : 1,
+                    jc.spec.estimated_build_bytes, &base_io);
   const size_t fanout = size_t{1} << jc.root_fanout_bits;
   jc.serial_io_buf_bytes = base_io;
   jc.io_buf_bytes =
@@ -5890,7 +5912,7 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
   BatchCache* cache = CachePtr(work.cache);
   ReleaseCache(cache);
   const size_t op_budget =
-      ActiveBudget(*join_ctx_, ctx) / (work.shares > 1 ? 2 * work.shares : 1);
+      GraceReloadBudget(ActiveBudget(*join_ctx_, ctx), work.shares);
   size_t budget = op_budget;
   const size_t grant = ctx->grant.GrantedBytes();
   const bool grant_limited = grant > 0;
