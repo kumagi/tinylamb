@@ -1,4 +1,4 @@
-import TinylambOpt.Execution.RepresentativeRows
+import TinylambOpt.Algebra.RunExpansion
 
 /-!
 CodegenBuilder::EmitGroupAgg checks all slots before committing a run. State includes
@@ -7,7 +7,7 @@ counts, tags, values and the contents of mutable exact accumulators.
 
 namespace TinylambOpt.JitSimd.LowStateCommit
 
-open Execution.RepresentativeRows
+open Algebra.RunExpansion
 
 /-- A failed candidate rejects the entire write set. -/
 def commit {S : Type} (old : List S) (pending : List (Option S)) :=
@@ -37,7 +37,7 @@ def ResumeGoal : Prop :=
     ∀ s xs, let result := pump tryRun s xs
             (expand result.2).foldl step result.1 = (expand xs).foldl step s
 
-/-- Slot-major checks may report a different first failure than row-major evaluation.
+/-- For legacy per-row INT64 checks, slot-major checks may report a different first failure than row-major evaluation.
 A rejection flag alone is safe only if replay restores the required error order. -/
 def ErrorOrderCounterexampleGoal : Prop :=
   ∃ (count sum x : Int) (w : Nat),
@@ -74,7 +74,7 @@ theorem resume : ResumeGoal := by
       rw [ih, h s x w t he]
       simp [expand]
 
-/-- SUM fails at row one, COUNT only at row two. -/
+/-- Legacy sequential model only. Current SUM checks INT64 at finalization. -/
 theorem errorOrderCounterexample : ErrorOrderCounterexampleGoal := by
   exact ⟨2^63-2, 2^63-1, 1, 2, by decide⟩
 

@@ -15,13 +15,34 @@ import re
 import sys
 from pathlib import Path
 
-IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)", re.MULTILINE)
+IMPORT_RE = re.compile(r"^\s*(?:public\s+)?(?:meta\s+)?import\s+([A-Za-z0-9_.]+)", re.MULTILINE)
 FORBIDDEN_PATTERNS = [
+    ("unsafe", re.compile(r"\bunsafe\b")),
+    ("axiom", re.compile(r"\baxiom\b")),
+    ("unscoped or unlimited maxRecDepth",
+     re.compile(r"\bset_option\s+maxRecDepth\b(?!\s+[1-9]\d*\s+in\b)")),
     ("sorry", re.compile(r"\bsorry\b")),
     ("admit", re.compile(r"\badmit\b")),
     ("native_decide", re.compile(r"\bnative_decide\b")),
     ("maxHeartbeats 0", re.compile(r"\bset_option\s+maxHeartbeats\s+0\b")),
 ]
+
+
+# Cross-category dependencies. Intra-category imports are always permitted.
+BASES = {
+    "Algebra": set(),
+    "Optimizer": {"Algebra"},
+    "Execution": {"Algebra", "Optimizer"},
+    "JitSimd": {"Algebra", "Optimizer"},
+    "Storage": {"Algebra", "Optimizer", "Execution", "JitSimd"},
+    "Transactions": {"Algebra"},
+    "TextMatch": set(),
+    "flock": set(),
+}
+
+
+def category(module: str) -> str:
+    return module.split(".")[1] if module.startswith("TinylambOpt.") else module.split(".")[0]
 
 
 def collect_modules(lean_root: Path) -> dict[str, Path]:
@@ -143,10 +164,18 @@ def check_hygiene(mod_to_path: dict[str, Path]) -> list[str]:
     errors: list[str] = []
     body_hashes: dict[str, list[str]] = {}
     for mod, path in sorted(mod_to_path.items()):
-        if mod == "TinylambOpt":
-            continue
         raw = path.read_text(encoding="utf-8", errors="replace")
         masked = mask_code(raw)
+        if mod != "TinylambOpt":
+            src = category(mod)
+            if src not in BASES:
+                errors.append(f"{path}: unknown category {src}")
+            for dep in IMPORT_RE.findall(masked):
+                if dep.split(".")[0] not in {"TinylambOpt", "flock"}:
+                    continue
+                dst = category(dep)
+                if dst != src and dst not in BASES.get(src, set()):
+                    errors.append(f"{path}: forbidden import {mod} -> {dep}")
         for label, pat in FORBIDDEN_PATTERNS:
             for m in pat.finditer(masked):
                 line_no = masked.count("\n", 0, m.start()) + 1
@@ -169,6 +198,10 @@ def main() -> int:
     unimported = sorted(set(mod_to_path.keys()) - covered)
 
     errors: list[str] = []
+    umbrella = import_closure([lean_root / "TinylambOpt.lean"], mod_to_path, cache)
+    absent = sorted(m for m in mod_to_path if m.startswith("TinylambOpt.") and m not in umbrella)
+    if absent:
+        errors.append("missing from TinylambOpt.lean: " + ", ".join(absent))
     if unimported:
         errors.append(
             f"{len(unimported)} modules outside CheckProofs.lean import closure: "
@@ -184,6 +217,10 @@ def main() -> int:
 
     tinylamb_count = sum(1 for m in mod_to_path if m.startswith("TinylambOpt."))
     flock_count = sum(1 for m in mod_to_path if m.startswith("flock."))
+    sites = sum(len(re.findall(r"\bbv_decide\b", mask_code(path.read_text())))
+                for path in mod_to_path.values())
+    imports = sum(deps.count("Std.Tactic.BVDecide") for deps in cache.values())
+    print(f"bv_decide source sites={sites}, direct Std.Tactic.BVDecide imports={imports}")
     print(
         f"ProofHygiene OK: 0 unimported modules across {len(mod_to_path)} modules "
         f"(TinylambOpt={tinylamb_count}, flock={flock_count}, umbrella=1), "

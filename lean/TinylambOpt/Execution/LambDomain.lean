@@ -18,6 +18,7 @@ for a version, and identities must not wrap or be recycled while in use.
 namespace TinylambOpt.Execution.LambDomain
 
 open RepresentativeRows
+open Algebra.RunExpansion
 
 variable {n m k : Nat} {A : Type}
 

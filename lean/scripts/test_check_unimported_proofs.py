@@ -70,5 +70,21 @@ class CheckUnimportedProofsTest(unittest.TestCase):
             self.assertIn("exact duplicate module bodies", joined)
 
 
+    def test_library_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test.lean"
+            modules = {"TinylambOpt.JitSimd.Test": path}
+            for token in ("unsafe", "axiom", "sorry", "admit", "set_option maxRecDepth 0 in",
+                          "set_option maxRecDepth 300", "import TinylambOpt.Execution.Foo",
+                          "public import flock.BuildPrepare", "import TinylambOpt"):
+                with self.subTest(token=token):
+                    path.write_text(token)
+                    self.assertTrue(cup.check_hygiene(modules))
+            path.write_text("import TinylambOpt.Algebra.KeyGrouping\n"
+                            "set_option maxRecDepth 300 in\n"
+                            "theorem ok : True := trivial -- unsafe axiom\n")
+            self.assertEqual(cup.check_hygiene(modules), [])
+
+
 if __name__ == "__main__":
     unittest.main()

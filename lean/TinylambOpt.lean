@@ -1,4 +1,5 @@
 import TinylambOpt.Algebra.AggBase
+import TinylambOpt.Algebra.RunExpansion
 import TinylambOpt.Algebra.BagRel
 import TinylambOpt.Algebra.FloatIdentities
 import TinylambOpt.Algebra.KeyGrouping

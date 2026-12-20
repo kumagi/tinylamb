@@ -1,4 +1,4 @@
-import Std
+import TinylambOpt.Algebra.RunExpansion
 
 /-!
 PipelineStateBatch uses either one physical entry per logical row or one
@@ -7,9 +7,7 @@ representative per run. A rejected run resumes at its head in either layout.
 
 namespace TinylambOpt.Execution.RepresentativeRows
 
-/-- Logical sequence represented by an ordered batch. -/
-def expand {A : Type} (xs : List (A × Nat)) :=
-  xs.flatMap fun p => List.replicate p.2 p.1
+open Algebra.RunExpansion
 
 /-- The physical cursor returned by a kernel after a prefix of complete runs. -/
 def cursor {A : Type} (packed : Bool) (xs : List (A × Nat)) :=
