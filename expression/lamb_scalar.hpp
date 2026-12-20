@@ -95,6 +95,10 @@ struct LambScalar {
       return FixedValue(type, bits);
     }
   };
+  [[nodiscard]] static bool FixedWidth(ValueType type) noexcept {
+    return type == ValueType::kInt64 || type == ValueType::kDouble ||
+           type == ValueType::kDate;
+  }
   [[nodiscard]] static Value FixedValue(ValueType type, int64_t bits) {
     if (type == ValueType::kDate) return Value::DateFromDays(bits);
     if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
@@ -596,8 +600,7 @@ struct LambScalar {
           column = columns[frame][slots++];
           inst.lhs = 0;
         }
-        if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDouble)
-          continue;
+        if (!FixedWidth(inst.type)) continue;
         if (inst.kind != kInput) {
           if (!eager) continue;
           const auto arity = EagerArity(inst);
@@ -631,7 +634,7 @@ struct LambScalar {
     uint32_t inputs = 0, literals = 0, id = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
     // A predicate may precede a complete right subtree, even for eager
-    // XOR. Numeric DAGs may still share operands.
+    // XOR. Fixed-width DAGs may still share operands.
     const bool tree = NeedsPostorder(outputs.empty());
     auto first = [&](uint32_t node) {
       while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
@@ -736,9 +739,7 @@ struct LambScalar {
           [[fallthrough]];
         case Kind::kInput:
         case Kind::kLiteral:
-          if ((inst.type != ValueType::kInt64 &&
-               inst.type != ValueType::kDouble &&
-               inst.type != ValueType::kDate && !SliceInput(inst.type)) ||
+          if ((!FixedWidth(inst.type) && !SliceInput(inst.type)) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
           break;
@@ -780,7 +781,7 @@ struct LambScalar {
       ++id;
     }
     if (!outputs.empty()) {
-      // Explicit roots currently share an eager numeric domain. Prove
+      // Explicit roots currently share an eager fixed-width domain. Prove
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
@@ -794,9 +795,7 @@ struct LambScalar {
       }
       for (size_t i = code.size(); i-- > 0;) {
         const auto& inst = code[i];
-        if (!live[i] ||
-            (inst.type != ValueType::kInt64 && inst.type != ValueType::kDouble))
-          return false;
+        if (!live[i] || !FixedWidth(inst.type)) return false;
         if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
             inst.kind == Kind::kNull)
           continue;

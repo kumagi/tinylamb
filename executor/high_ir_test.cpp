@@ -1828,6 +1828,92 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
   EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
 }
 
+TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("n", ValueType::kInt64)});
+  const auto d = ColumnValueExp("t.d"), n = ColumnValueExp("t.n");
+  const auto shifted = FunctionCallExp("add_months", {d, n});
+  std::vector<NamedExpression> outputs{
+      {"shift", shifted},
+      {"days", FunctionCallExp("unix_date", {shifted})},
+      {"diff", FunctionCallExp("months_between", {shifted, d})},
+      {"month", FunctionCallExp("last_day", {shifted})}};
+  const auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(
+          schema, std::vector<Row>{Row({Value::DateFromDays(0), Value(1)})}),
+      outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& graph = stage->items.front().program;
+  ASSERT_EQ(graph.outputs, (std::vector<uint32_t>{2, 3, 4, 5}));
+  ASSERT_EQ(graph.code.size(), 6U);
+  for (size_t i = 3; i <= 5; ++i) EXPECT_EQ(graph.code[i].lhs, 2U);
+  const auto predicate =
+      BinaryExpressionExp(shifted, BinaryOperation::kGreaterThan, d);
+  auto filter = LambFilterStage::Match(predicate, schema);
+  ASSERT_TRUE(filter);
+  const LambScalar* maps[] = {&graph};
+  const auto& root = *filter->predicate;
+  const std::span<const size_t> slots[] = {root.inputs,
+                                           stage->items.front().inputs};
+  const auto links = root.program.LinkPassingRows(maps, slots);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0][2], 3U);
+
+  DataChunk input(schema);
+  input.Append(Row({Value::Date("2024-01-31"), Value(1)}));
+  input.Append(Row({Value(), Value(0)}));
+  input.Append(Row({Value::DateFromDays(-3), Value(-1)}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 0, 1, 0});
+  LambProjectionStage::Bound dag{};
+  dag.stage = stage->items.front();
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
+  std::array<std::array<int64_t, 4>, 4> values{};
+  std::array<std::array<uint8_t, 4>, 4> nulls{};
+  std::array<LambScalar::Output, 4> results{};
+  for (size_t i = 0; i < results.size(); ++i)
+    results[i] = {views.data(), nullptr, values[i].data(), nulls[i].data()};
+  ASSERT_SUCCESS(InterpretNumericRoots(input, dag, results));
+  EXPECT_EQ(values[0][0], Value::Date("1969-11-29").DateDays());
+  EXPECT_EQ(values[0][1], Value::Date("2024-02-29").DateDays());
+  EXPECT_EQ(values[0], values[1]);
+  EXPECT_EQ(nulls[0], (std::array<uint8_t, 4>{0, 0, 1, 0}));
+  if (JitInt64Kernels::Available()) {
+    auto kernel = JitInt64Kernels::CompileStage(graph);
+    ASSERT_TRUE(kernel);
+    const auto interpreted = values;
+    const auto missing = nulls;
+    values = {};
+    nulls = {};
+    ASSERT_EQ(kernel->RunStage(results, input.Selection().data(), 4), 4U);
+    EXPECT_EQ(nulls, missing);
+    for (size_t i = 0; i < results.size(); ++i)
+      for (size_t row = 0; row < input.Size(); ++row)
+        if (!nulls[i][row]) EXPECT_EQ(values[i][row], interpreted[i][row]);
+  }
+  ProjectOp project(outputs, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  bool exhausted = false;
+  for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
+    DataChunk result;
+    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t row = 0; row < input.Size(); ++row) {
+      for (size_t col = 0; col < outputs.size(); ++col) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, expected,
+            outputs[col].expression->TryEvaluate(input.RowAt(row), schema));
+        const Value actual = result.RowAt(row)[col];
+        EXPECT_EQ(actual.type, expected.type);
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, DateBuiltinsPreserveMonthEndsAndMaskRangeErrors) {
   using F = ScalarFunctionId;
   const Schema schema(

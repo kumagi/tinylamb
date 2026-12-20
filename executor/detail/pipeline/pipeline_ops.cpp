@@ -4575,9 +4575,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   return Status::kSuccess;
 }
 
-void StoreNumericRoots(const LambScalar& program, std::span<const Value> values,
-                       std::span<const LambScalar::Output>& results,
-                       size_t count) {
+void StoreFixedRoots(const LambScalar& program, std::span<const Value> values,
+                     std::span<const LambScalar::Output>& results,
+                     size_t count) {
   auto store = [&](size_t root) {
     const auto& result = results.front();
     results = results.subspan(1);
@@ -4625,7 +4625,7 @@ StatusOr<size_t> InterpretPassingRows(
       RETURN_IF_FAIL(EvaluateStageLane(*maps[i], values, controls[i], load,
                                        nullptr, program.code.size(), predicate,
                                        links.sources[i]));
-      StoreNumericRoots(program, values, remaining, count);
+      StoreFixedRoots(program, values, remaining, count);
     }
     ++count;
   }
@@ -4655,7 +4655,7 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
     const auto status = evaluate(lane, values.size());
     if (!status.ok()) {
       if (BatchExpression::MustAbort(status)) return status;
-      // Eager numeric roots are emitted in first-use order. A later
+      // Eager fixed-width roots follow first-use order. A later
       // output can fail on an earlier row. Replay only on error, by
       // increasing definition prefix, to recover column-major order.
       size_t end = 0;
@@ -4687,11 +4687,11 @@ Status InterpretNumericRoots(const DataChunk& input,
   const auto& program = dag.stage.program;
   if (results.empty() || program.outputs.size() != results.size())
     return Status::kCorrupt;
-  return InterpretStageRows(
-      dag, input, nullptr, [&](size_t lane, std::span<const Value> values) {
-        auto remaining = results;
-        StoreNumericRoots(program, values, remaining, lane);
-      });
+  return InterpretStageRows(dag, input, nullptr,
+                            [&](size_t lane, std::span<const Value> values) {
+                              auto remaining = results;
+                              StoreFixedRoots(program, values, remaining, lane);
+                            });
 }
 
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
@@ -5037,8 +5037,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           sizeof(LambScalar::Dominance::Alias);
       return std::ranges::all_of(program.code,
                                  [](const auto& inst) {
-                                   return inst.type == ValueType::kInt64 ||
-                                          inst.type == ValueType::kDouble;
+                                   return LambScalar::FixedWidth(inst.type);
                                  }) &&
              program.code.size() <= SIZE_MAX / per_definition &&
              charge.Reserve(program.code.size() * per_definition);

@@ -38,11 +38,6 @@
 #include "expression/unary_expression.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
-static bool StageInputType(ValueType type) {
-  return type == ValueType::kInt64 || type == ValueType::kDouble ||
-         type == ValueType::kDate;
-}
-
 std::optional<LambFilterStage> LambFilterStage::Match(
     const Expression& predicate, const Schema& input,
     LambLiteralFrame* literals) {
@@ -90,7 +85,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
       if (!slot || *slot >= schema.ColumnCount()) return false;
       const auto& col = schema.GetColumn(*slot);
-      if ((!StageInputType(col.Type()) &&
+      if ((!LambScalar::FixedWidth(col.Type()) &&
            !LambScalar::SliceInput(col.Type())) ||
           col.IsUnsigned() || col.IsInterval())
         return false;
@@ -115,7 +110,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         literals.push_back(0);
         return true;
       }
-      if (!StageInputType(literal.type) || literal.IsUnsigned() ||
+      if (!LambScalar::FixedWidth(literal.type) || literal.IsUnsigned() ||
           literal.IsInterval() || literal.IsNull())
         return false;
       code.push_back({LambScalar::Kind::kLiteral,
@@ -195,7 +190,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             call->FuncId() == F::kNulliferror) {
           const auto type = code.back().type;
           if (args.size() != 1 || LambScalar::Predicate(code.back()) ||
-              (!StageInputType(type) && !LambScalar::SliceInput(type)))
+              (!LambScalar::FixedWidth(type) && !LambScalar::SliceInput(type)))
             return false;
           const bool test = call->FuncId() == F::kIserror;
           code.push_back({test ? kIsError : kNullIfError,
@@ -410,8 +405,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
     ids.reserve(stage.program.code.size());
     for (auto inst : stage.program.code) {
       using enum LambScalar::Kind;
-      if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDouble)
-        return {};
+      if (!LambScalar::FixedWidth(inst.type)) return {};
       if (inst.kind == kInput) {
         if (rows == stage.inputs.size()) return {};
         const auto column = stage.inputs[rows++];
