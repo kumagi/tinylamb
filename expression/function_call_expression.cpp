@@ -1917,13 +1917,14 @@ int64_t SatI64(const Value& v, int64_t def) {
 int64_t ArgI64(const Vals& v, size_t idx, int64_t def) {
   return v.size() > idx ? SatI64(v[idx], def) : def;
 }
-string Utf8Substr(SV s, size_t start_cp, size_t count_cp) {
+SV Utf8Substr(SV s, size_t start_cp, size_t count_cp) {
   RET_IF(count_cp == 0, {});
   const auto byte_start = Utf8ByteOff(s, start_cp);
   RET_IF(!byte_start.has_value() || *byte_start >= s.size(), {});
   const SV tail = s.substr(*byte_start);
+  RET_IF(count_cp >= tail.size(), tail);
   const auto byte_len = Utf8ByteOff(tail, count_cp);
-  return string(tail.substr(0, byte_len.value_or(tail.size())));
+  return tail.substr(0, byte_len.value_or(tail.size()));
 }
 StatusOr<double> ToDblChk(const Value& val, SV fname) {
   RET_IF(IsNumeric(val), AsDbl(val));
@@ -2927,25 +2928,12 @@ ValOr EvalSubstr(const Vals& av, bool byte_fn) {
   FAIL_IF(!(byte_fn ? IsByt(av[0]) : IsTextArg(av[0])) || !IsInt(av[1]) ||
               (av.size() == 3 && !IsInt(av[2])),
           string(lbl) + " argument type mismatch");
-  const bool is_b = byte_fn || IsByt(av[0]);
-  const string in = Raw(av[0]);
+  const bool bytes = IsByt(av[0]);
   const int64_t start = byte_fn ? SatI64(av[1], 0) : Iv(av[1]);
-  int64_t len = 0;
-  if (av.size() == 3) {
-    len = SatI64(av[2], 0);
-    FAIL_IF(len < 0, string(lbl) + " length cannot be negative");
-    RET_IF(len == 0, MakeTextVal({}, is_b));
-  }
-  const size_t total = is_b ? in.size() : Utf8Len(in);
-  int64_t pos = start > 0 ? start - 1 : 0;
-  if (start < 0) {
-    const uint64_t nm = uint64_t{0} - ToU64(start);
-    pos = nm >= total ? 0 : ToI64(total - nm);
-  }
-  RET_IF(std::cmp_greater_equal(pos, total), MakeTextVal({}, is_b));
-  const size_t cnt = av.size() == 3 ? ToSz(len) : total;
-  return MakeTextVal(
-      is_b ? in.substr(ToSz(pos), cnt) : Utf8Substr(in, ToSz(pos), cnt), is_b);
+  optional<int64_t> length;
+  if (av.size() == 3) length = SatI64(av[2], 0);
+  LET(SV, part, SubstringView(Sv(av[0]), bytes, byte_fn, start, length));
+  return MakeTextVal(string(part), bytes);
 }
 ValOr EvalLpadRpad(const string& name, const Vals& av, bool is_lpad) {
   PREPR(2, 3, name);
@@ -2961,7 +2949,7 @@ ValOr EvalLpadRpad(const string& name, const Vals& av, bool is_lpad) {
   FAIL_IF(pad.empty(), "Pattern in LPAD/RPAD cannot be empty");
   const size_t total = is_b ? s.size() : Utf8Len(s);
   auto sub = [&](SV x, size_t n) {
-    return is_b ? string(x.substr(0, n)) : Utf8Substr(x, 0, n);
+    return string(is_b ? x.substr(0, n) : Utf8Substr(x, 0, n));
   };
   RET_IF(std::cmp_less_equal(tlen, total),
          MakeTextVal(sub(s, ToSz(tlen)), is_b));
@@ -3133,7 +3121,8 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
                : s.substr(s.size() >= ulen ? s.size() - ulen : 0));
     }
     const size_t tot = is_l ? 0 : Utf8Len(s);
-    return Value(Utf8Substr(s, is_l || tot < ulen ? 0 : tot - ulen, ulen));
+    return Value(
+        string(Utf8Substr(s, is_l || tot < ulen ? 0 : tot - ulen, ulen)));
   }
   if (In(id, SF::kUpper, SF::kLower)) {
     const bool up = id == SF::kUpper;
@@ -4987,6 +4976,24 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 
 }  // namespace
 
+StatusOr<SV> SubstringView(SV text, bool bytes, bool byte_fn, int64_t start,
+                           optional<int64_t> length) {
+  FAIL_IF(byte_fn && !bytes, "BYTE_SUBSTR argument type mismatch");
+  FAIL_IF(length && *length < 0, byte_fn
+                                     ? "BYTE_SUBSTR length cannot be negative"
+                                     : "SUBSTR length cannot be negative");
+  const size_t count = length ? ToSz(*length) : SV::npos;
+  RET_IF(start > 0 && std::cmp_greater(start, text.size()), SV{});
+  size_t pos = start > 0 ? ToSz(start - 1) : 0;
+  if (start < 0) {
+    const size_t total = bytes ? text.size() : Utf8Len(text);
+    const uint64_t distance = uint64_t{0} - ToU64(start);
+    pos = distance >= total ? 0 : total - ToSz(distance);
+  }
+  if (!bytes) return Utf8Substr(text, pos, count);
+  return text.substr(std::min(pos, text.size()), count);
+}
+
 ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle) {
   if (In(id, SF::kLength, SF::kCharLength, SF::kCharacterLength,
          SF::kOctetLength, SF::kByteLength))
@@ -5731,7 +5738,7 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
-  if (id == SF::kRepeat)
+  if (In(id, SF::kRepeat, SF::kSubstr, SF::kSubstring))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

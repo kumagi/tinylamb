@@ -31,7 +31,10 @@ the native call and preserves the original value metadata during replay.
 `REPEAT` preserves the STRING or BYTES type of its first argument.
 `CONCAT` over BYTES resolves to BYTES, including when a surrounding
 `COALESCE` checks the types of its arms before evaluation. Mixing BYTES
-with non-null STRING arguments remains an error.
+with non-null STRING arguments remains an error. `SUBSTR` and `SUBSTRING`
+also preserve the input type, counting UTF-8 characters in STRING and
+bytes in BYTES. `BYTE_SUBSTR` requires BYTES. A negative length raises
+a SQL error even when the start is beyond the end of a non-NULL input.
 
 A CASE, IF, IFNULL or COALESCE with a DOUBLE result promotes the chosen
 integer or decimal value before any parent expression runs. This also

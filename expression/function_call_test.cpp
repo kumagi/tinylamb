@@ -2960,6 +2960,36 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
+TEST(FunctionCallTest, SubstringViewsKeepUtf8BoundariesAndBytesType) {
+  const std::string malformed(
+      "\x80"
+      "A\x81"
+      "B",
+      4);
+  const auto bytes = ConstantValueExp(Value::Bytes(malformed));
+  const auto one = ConstantValueExp(Value(1));
+  const Schema schema;
+
+  const auto first = SubstringView(malformed, false, false, INT64_MIN, 1);
+  const auto last = SubstringView(malformed, false, false, -1, INT64_MAX);
+  const auto invalid = SubstringView(malformed, true, true, INT64_MAX, -1);
+
+  ASSERT_TRUE(first.HasValue());
+  EXPECT_EQ(first.Value(), std::string_view(malformed).substr(1, 2));
+  EXPECT_EQ(first.Value().data(), malformed.data() + 1);
+  ASSERT_TRUE(last.HasValue());
+  EXPECT_EQ(last.Value(), "B");
+  EXPECT_FALSE(invalid.HasValue());
+  for (const auto* name : {"substr", "substring", "byte_substr"}) {
+    const auto call = FunctionCallExp(name, {bytes, one, one});
+    ASSIGN_OR_ASSERT_FAIL(Value, value, call->TryEvaluate(Row{}, schema));
+
+    EXPECT_EQ(call->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(call->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(value, Value::Bytes("\x80"));
+  }
+}
+
 TEST(FunctionCallTest, RegexCacheEvictionUtf8SubstrOverflowAndLargeSplit) {
   // Exercise >64 distinct regex patterns (hits + LRU eviction) and byte vs
   // UTF-8 cache key separation on the same pattern text.

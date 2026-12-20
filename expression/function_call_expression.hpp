@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -42,6 +43,12 @@ class FunctionCallExpression;
                                                   bool bytes,
                                                   std::string_view input,
                                                   std::string_view second = {});
+
+// The view borrows text. BYTE_SUBSTR requires BYTES, while SUBSTR and
+// SUBSTRING choose byte or code point offsets from the input type.
+[[nodiscard]] StatusOr<std::string_view> SubstringView(
+    std::string_view text, bool bytes, bool byte_fn, int64_t start,
+    std::optional<int64_t> length);
 
 // Single-argument YEAR, MONTH and DAY use the same checked calendar
 // conversion during ordinary stage evaluation and AST replay.
