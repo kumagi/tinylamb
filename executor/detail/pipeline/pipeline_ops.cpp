@@ -1829,11 +1829,56 @@ bool ParallelTableScanSource::RejectedByIntegerMembership(
          });
 }
 
+size_t ParallelTableScanSource::MorselCount() const noexcept {
+  if (!morsel_store_ && !morsel_tlcs_) return morsels_.size();
+  const size_t n = morsel_store_ ? morsel_store_->page_ids.size()
+                                 : morsel_tlcs_->BlockCount();
+  return n ? 1 + (n - 1) / effective_morsel_pages_ : 0;
+}
+
+// Resolve only the claimed ordinal interval. Page IDs may be sparse or out of
+// order. BeginMorselScan still checks the individual pages for MVCC changes.
+Status ParallelTableScanSource::ResolveMorsel(size_t index,
+                                              Table::ScanMorsel* out) const {
+  if (!morsel_store_ && !morsel_tlcs_) {
+    *out = morsels_[index];
+    return Status::kSuccess;
+  }
+  const size_t first = index * effective_morsel_pages_;
+  if (morsel_store_) {
+    const auto pages = std::span(morsel_store_->page_ids).subspan(first);
+    out->assign(
+        pages.begin(),
+        pages.begin() + std::min(pages.size(), effective_morsel_pages_));
+    return Status::kSuccess;
+  }
+  const size_t width = morsel_tlcs_->DirGroupSize();
+  if (!width) return Status::kCorrupt;
+  size_t remaining =
+      std::min(effective_morsel_pages_, morsel_tlcs_->BlockCount() - first);
+  out->reserve(remaining);
+  for (size_t block = first; remaining;) {
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<const TlcsFile::DirGroup>, group,
+        morsel_tlcs_->GetDirGroup(static_cast<uint32_t>(block / width)));
+    const size_t offset = block % width;
+    const size_t n = std::min(remaining, width - offset);
+    if (offset + n > group->pids.size()) return Status::kCorrupt;
+    out->insert(out->end(), group->pids.begin() + offset,
+                group->pids.begin() + offset + n);
+    block += n;
+    remaining -= n;
+  }
+  return Status::kSuccess;
+}
+
 Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
   if (morsels_built_) {
     return morsel_status_;
   }
   morsels_built_ = true;
+  morsel_store_.reset();
+  morsel_tlcs_.reset();
   if (table_ == nullptr || ctx == nullptr || ctx->txn == nullptr) {
     morsel_status_ = StatusError(StatusCode::kInvalidArgument,
                                  "ParallelTableScanSource missing table/txn");
@@ -1880,23 +1925,23 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
   if (scheduling_store != nullptr) {
     const size_t n_pages = scheduling_store->page_ids.size();
     const size_t base_step = std::max<size_t>(1, pages_per_morsel_);
-    const size_t step = (n_pages < base_step * 16)
-                            ? std::max<size_t>(1, n_pages / 16)
-                            : base_step;
-    effective_morsel_pages_ = step;
-    morsels_.reserve((n_pages + step - 1) / step);
-    for (size_t i = 0; i < n_pages; i += step) {
-      const size_t end = std::min(n_pages, i + step);
-      morsels_.emplace_back(
-          scheduling_store->page_ids.begin() + static_cast<ptrdiff_t>(i),
-          scheduling_store->page_ids.begin() + static_cast<ptrdiff_t>(end));
-    }
+    effective_morsel_pages_ = n_pages / 16 < base_step
+                                  ? std::max<size_t>(1, n_pages / 16)
+                                  : base_step;
+    morsel_store_ = std::move(scheduling_store);
     morsel_status_ = Status::kSuccess;
   } else {
     effective_morsel_pages_ = std::max<size_t>(1, pages_per_morsel_);
-    Status ms = Status::kSuccess;
-    morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
-    morsel_status_ = ms;
+    auto file = table_->GetBackingTlcsStore();
+    if (file && txn.IsReadOnly() && file->BlockCount() &&
+        ColumnarSnapshotGuard{file->LayoutGeneration(), file->FirstPageId()}
+            .AllVisible(*table_, txn)) {
+      morsel_tlcs_ = std::move(file);
+      morsel_status_ = Status::kSuccess;
+    } else {
+      morsels_ =
+          table_->BuildScanMorsels(txn, pages_per_morsel_, &morsel_status_);
+    }
   }
   lstable_slices_.clear();
   if (lstable_store_ != nullptr && !rejected_by_membership_ &&
@@ -1940,7 +1985,7 @@ std::optional<size_t> ParallelTableScanSource::MaxParallelWorkers(
     return size_t{1};
   }
   return std::max<size_t>(
-      1, !lstable_slices_.empty() ? lstable_slices_.size() : morsels_.size());
+      1, !lstable_slices_.empty() ? lstable_slices_.size() : MorselCount());
 }
 
 Status ParallelTableScanSource::Open(PipelineContext* ctx) {
@@ -2219,6 +2264,8 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   (void)ctx;
   workers_.clear();
   morsels_.clear();
+  morsel_store_.reset();
+  morsel_tlcs_.reset();
   lstable_slices_.clear();
   lstable_store_.reset();
   table_lease_.reset();
@@ -3252,6 +3299,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       if (active_workers_ == 1 && !w.lstable_started && !w.has_lstable_block &&
           out->Empty()) {
         Status ms = Status::kSuccess;
+        morsel_store_.reset();
+        morsel_tlcs_.reset();
         morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
         RETURN_IF_FAIL(ms);
         lstable_fast_path_ = false;
@@ -3394,14 +3443,15 @@ Status ParallelTableScanSource::OpenNextMorselIter(Transaction& txn,
     morsel.push_back(lstable_store_->blocks[*bi_opt].page_id);
   } else {
     const size_t morsel_idx = w->next_morsel;
-    if (morsel_idx >= morsels_.size()) {
+    const size_t count = MorselCount();
+    if (morsel_idx >= count) {
       w->eof = true;
       return Status::kSuccess;
     }
-    w->next_morsel = (morsels_.size() - morsel_idx <= active_workers_)
-                         ? morsels_.size()
+    w->next_morsel = (count - morsel_idx <= active_workers_)
+                         ? count
                          : (morsel_idx + active_workers_);
-    morsel = morsels_[morsel_idx];
+    RETURN_IF_FAIL(ResolveMorsel(morsel_idx, &morsel));
   }
   Iterator& it = w->iter.emplace(table_->BeginMorselScan(
       txn, morsel, projection_, nullptr, std::nullopt,
@@ -3664,7 +3714,9 @@ void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
   }
   if (explain_as_parallel_ || active_workers_ > 1 || row_filter_ != nullptr) {
     out << pad << "ParallelScan: " << table_->GetSchema().Name() << " ("
-        << active_workers_ << " workers, " << morsels_.size() << " morsels)";
+        << active_workers_ << " workers, " << MorselCount() << " morsels)";
+    if (morsel_tlcs_) out << " ranges=tlcs";
+    if (morsel_store_) out << " ranges=lstable";
   } else {
     out << pad << "FullScan: " << table_->GetSchema().Name();
   }

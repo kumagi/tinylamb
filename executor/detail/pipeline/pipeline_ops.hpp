@@ -423,6 +423,13 @@ class ParallelTableScanSource final : public PipelineSource {
 
   std::optional<TableLease> table_lease_;
   std::shared_ptr<const LSTableStore> lstable_store_;
+  // Pin the page directory used for scheduling even when Open refreshes the
+  // projected scan store. Only the row-chain fallback needs explicit lists.
+  std::shared_ptr<const LSTableStore> morsel_store_;
+  std::shared_ptr<const TlcsFile> morsel_tlcs_;
+  [[nodiscard]] size_t MorselCount() const noexcept;
+  [[nodiscard]] Status ResolveMorsel(size_t index,
+                                     Table::ScanMorsel* out) const;
   std::vector<Table::ScanMorsel> morsels_;
   Status morsel_status_{Status::kSuccess};
   bool morsels_built_{false};

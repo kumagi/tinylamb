@@ -45,6 +45,7 @@
 #include "plan/selection_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
@@ -2433,6 +2434,72 @@ TEST(PipelineP3aTest,
   scan.ClearRowFilter();
   EXPECT_FALSE(scan.HasRowFilter());
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("tlcs_ranges_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("ranges", {Column("k", ValueType::kInt64),
+                                 Column("s", ValueType::kVarChar)});
+  constexpr size_t n = 65537;
+  {
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (size_t i = 0; i < n; ++i) {
+      ASSERT_SUCCESS(
+          table
+              .Insert(writer.txn_, Row({Value(static_cast<int64_t>(i)),
+                                        Value(std::string(80, 'x'))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "ranges"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "ranges"));
+  auto file = table.GetBackingTlcsStore();
+  ASSERT_NE(file, nullptr);
+  ASSERT_GT(file->BlockCount(), 2U);
+  reader.txn_.SweepCommittedVersionChains();
+  table.SetLSTableStore(nullptr);
+  table.SetProjectedLSTableStore(nullptr);
+  (void)table.EvictIdleColumnarHeadroom(SIZE_MAX);
+  (void)file->EvictDecodedCacheForTest(SIZE_MAX);
+  ASSERT_EQ(file->ResidentStore(), nullptr);
+  table.NoteLSTableCapacityRejected(table.LayoutGeneration());
+  PipelineContext ctx(&reader, QueryMemoryGrant{}, 4);
+  ParallelTableScanSource scan(&table, schema, std::nullopt, {}, 2);
+
+  for (size_t workers : {4U, 1U}) {
+    ASSERT_EQ(scan.MaxParallelWorkers(&ctx), (file->BlockCount() + 1) / 2);
+    ASSERT_SUCCESS(scan.OpenParallel(&ctx, workers));
+    std::ostringstream report;
+    scan.DumpExplain(report, 0);
+    ASSERT_NE(report.str().find("ranges=tlcs"), std::string::npos)
+        << report.str();
+    std::vector<int> seen(n);
+    for (size_t w = 0; w < workers; ++w) {
+      DataChunk batch;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              scan.NextBatchParallel(&ctx, w, &batch, 37));
+        if (!more) break;
+        for (size_t r = 0; r < batch.Size(); ++r) {
+          auto key = static_cast<size_t>(batch.RowAt(r)[0].AsInt64());
+          ASSERT_LT(key, n);
+          ++seen[key];
+        }
+      }
+    }
+    EXPECT_EQ(std::ranges::count(seen, 1), n);
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+  }
+  ASSERT_SUCCESS(reader.Abort());
 }
 
 TEST(PipelineP3aTest, ParallelTableScanSourceLsTableFastPathAndMvccFallback) {
