@@ -1,6 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <array>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 
 #include "common/container_util.hpp"
@@ -390,7 +392,7 @@ size_t SetCountSlots(SetOperationKind op, size_t sources) {
 }
 
 uint64_t ComputeSetOpEmitCount(SetOperationKind op,
-                               const std::vector<uint64_t>& counts) {
+                               std::span<const uint64_t> counts) {
   if (op == SetOperationKind::kUnion) {
     return std::ranges::any_of(counts, [](uint64_t c) { return c > 0; }) ? 1
                                                                          : 0;
@@ -431,7 +433,15 @@ Status AppendRowCopiesToVec(std::vector<Row>& dst, Row& row, uint64_t emit_n,
 
 struct SetOpGroupEntry {
   Row row;
-  std::vector<uint64_t> counts;
+  // A union needs one presence counter, and binary set operations need
+  // at most two. Wider inputs use the same counters in external storage.
+  static constexpr size_t kInline = 2;
+  std::array<uint64_t, kInline> local{};
+  std::unique_ptr<uint64_t[]> external;
+
+  std::span<uint64_t> Counts(size_t width) {
+    return {external ? external.get() : local.data(), width};
+  }
 };
 
 // Compact flat open-addressed group index (`OOC-04(h)`).
@@ -476,7 +486,7 @@ struct SetOpGroupTable {
       const uint32_t idx = slots[pos];
       if (hashes[idx] == hash &&
           ((hash & SetRowPrefixHash::kExact) || matches(entries[idx].row))) {
-        ++entries[idx].counts[src_idx];
+        ++entries[idx].Counts(num_sources)[src_idx];
         return true;
       }
     }
@@ -499,7 +509,9 @@ struct SetOpGroupTable {
             : cur_cap;
     const size_t add = ((new_cap - cur_cap) * sizeof(uint32_t)) +
                        VecGrowthBytes(hashes) + VecGrowthBytes(entries) +
-                       (num_sources * sizeof(uint64_t)) + 16 +
+                       (num_sources > SetOpGroupEntry::kInline
+                            ? num_sources * sizeof(uint64_t) + 16
+                            : 0) +
                        EstimateRowMemoryBytes(row);
     BatchCache* cache = opt_cache.has_value() ? &*opt_cache : nullptr;
     if (WillAddExceed(*charged, add, budget) ||
@@ -518,10 +530,10 @@ struct SetOpGroupTable {
     const auto new_idx = static_cast<uint32_t>(entries.size());
     RETURN_IF_FAIL(RunAllocSafeWithRollback(
         [&]() {
-          std::vector<uint64_t> cnts(num_sources, 0);
-          if (src_idx < cnts.size()) {
-            ++cnts[src_idx];
-          }
+          SetOpGroupEntry entry;
+          if (num_sources > SetOpGroupEntry::kInline)
+            entry.external = std::make_unique<uint64_t[]>(num_sources);
+          if (src_idx < num_sources) ++entry.Counts(num_sources)[src_idx];
           if (new_cap != cur_cap) {
             std::vector<uint32_t> ns(new_cap, kEmpty);
             for (size_t i = 0; i < hashes.size(); ++i) {
@@ -532,7 +544,8 @@ struct SetOpGroupTable {
           ReserveGeometric(hashes, 1);
           ReserveGeometric(entries, 1);
           hashes.push_back(hash);
-          entries.push_back({.row = std::move(row), .counts = std::move(cnts)});
+          entry.row = std::move(row);
+          entries.push_back(std::move(entry));
           slots[FindEmpty(slots, hash)] = new_idx;
         },
         [&]() {
@@ -557,8 +570,8 @@ Status EmitGroupEntries(PipelineContext* ctx, SetOperationKind op,
   const bool spill = store_out != nullptr;
   for (SetOpGroupEntry& e : groups.entries) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
-    const uint64_t n = ComputeSetOpEmitCount(op, e.counts);
-    FreeVec(e.counts);
+    const uint64_t n = ComputeSetOpEmitCount(op, e.Counts(groups.num_sources));
+    e.external.reset();
     if (n == 0) {
       continue;
     }
@@ -1236,8 +1249,9 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
   if (groups_) {
     for (auto& entry : groups_->entries) {
       RETURN_IF_FAIL(CoerceValuesToTypes(entry.row.values_, common_types_));
-      for (size_t s = 0; s < entry.counts.size(); ++s) {
-        const uint64_t n = all ? entry.counts[s] : (entry.counts[s] != 0);
+      const auto counts = entry.Counts(groups_->num_sources);
+      for (size_t s = 0; s < counts.size(); ++s) {
+        const uint64_t n = all ? counts[s] : (counts[s] != 0);
         for (uint64_t i = 0; i < n; ++i) {
           RETURN_IF_FAIL(PollCancel(ctx, iter));
           Row tagged = entry.row;

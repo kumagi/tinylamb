@@ -820,6 +820,41 @@ TEST(PipelineP3bTest, DistinctPresenceTagsSurviveManySourcesAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, SetCountsPreserveAllInputsThroughSpill) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  DataChunk input;
+  for (int i = 0; i < 100; ++i) input.Append(Row({Value(i)}));
+  for (size_t sources : {2U, 3U, 5U}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocSetOpCoordinator coord(SetOperationKind::kIntersectAll, schema,
+                              std::vector<Schema>(sources, schema));
+
+    for (size_t i = 0; i < sources; ++i) {
+      ASSERT_EQ(coord.ConsumeFromSource(&ctx, i, input), Status::kSuccess);
+      if (i + 1 != sources)
+        ASSERT_EQ(coord.ConsumeFromSource(&ctx, i, input), Status::kSuccess);
+    }
+    ASSERT_EQ(coord.OnSpillRequested(&ctx), Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          coord.Finalize(&ctx));
+    ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+
+    std::vector<int> counts(100);
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &out, 11));
+      if (!got) break;
+      for (size_t i = 0; i < out.Size(); ++i) {
+        auto key = out.RowAt(i)[0].AsInt64();
+        ASSERT_GE(key, 0);
+        ASSERT_LT(key, 100);
+        ++counts[key];
+      }
+    }
+    EXPECT_EQ(counts, std::vector<int>(100, 1));
+  }
+}
+
 TEST(PipelineP3bTest, SetGroupsRetainCountsAcrossSpillAndBatchBoundaries) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   DataChunk input;
