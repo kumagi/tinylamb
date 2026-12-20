@@ -2934,7 +2934,9 @@ ValOr EvalSubstr(const Vals& av, bool byte_fn) {
   const int64_t start = byte_fn ? SatI64(av[1], 0) : Iv(av[1]);
   optional<int64_t> length;
   if (av.size() == 3) length = SatI64(av[2], 0);
-  LET(SV, part, SubstringView(Sv(av[0]), bytes, byte_fn, start, length));
+  LET(SV, part,
+      SubstringView(Sv(av[0]), bytes, byte_fn ? SF::kByteSubstr : SF::kSubstr,
+                    start, length));
   return MakeTextVal(string(part), bytes);
 }
 ValOr EvalLpadRpad(const string& name, const Vals& av, bool is_lpad) {
@@ -3110,21 +3112,10 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
                                        : (is_l ? "LEFT" : "RIGHT"));
     PREP(2, lbl);
     TRY(CheckTextKind(av[0], lbl, b_only, u_only));
-    const SV s = Sv(av[0]);
-    const int64_t len = SatI64(av[1], 0);
-    FAIL_INF_IF(len < 0,
-                "Second argument in " + string(lbl) + "() cannot be negative");
-    const bool is_b = b_only || IsByt(av[0]);
-    RET_IF(len == 0, MakeTextVal({}, is_b));
-    const auto ulen = ToSz(len);
-    if (is_b) {
-      return Value::Bytes(
-          is_l ? s.substr(0, ulen)
-               : s.substr(s.size() >= ulen ? s.size() - ulen : 0));
-    }
-    const size_t tot = is_l ? 0 : Utf8Len(s);
-    return Value(
-        string(Utf8Substr(s, is_l || tot < ulen ? 0 : tot - ulen, ulen)));
+    const bool bytes = IsByt(av[0]);
+    LET(SV, part,
+        SubstringView(Sv(av[0]), bytes, id, SatI64(av[1], 0), std::nullopt));
+    return MakeTextVal(string(part), bytes);
   }
   if (In(id, SF::kUpper, SF::kLower)) {
     const bool up = id == SF::kUpper;
@@ -4978,8 +4969,22 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 
 }  // namespace
 
-StatusOr<SV> SubstringView(SV text, bool bytes, bool byte_fn, int64_t start,
+StatusOr<SV> SubstringView(SV text, bool bytes, SF id, int64_t start,
                            optional<int64_t> length) {
+  const bool byte_fn = id == SF::kByteSubstr;
+  if (!byte_fn && id != SF::kSubstr && id != SF::kSubstring) {
+    const bool left = In(id, SF::kLeft, SF::kByteLeft, SF::kUtf8Left);
+    FAIL_IF(!left && !In(id, SF::kRight, SF::kByteRight, SF::kUtf8Right),
+            "Invalid slice function");
+    FAIL_INF_IF(start < 0, "Second argument in " +
+                               AsciiToUpper(ScalarFunctionName(id)) +
+                               "() cannot be negative");
+    if (start == 0) return SV{};
+    // LEFT is a one-based prefix, RIGHT begins the requested distance
+    // from the end. A negative length is rejected before negation.
+    length = start;
+    start = left ? 1 : -start;
+  }
   FAIL_IF(byte_fn && !bytes, "BYTE_SUBSTR argument type mismatch");
   FAIL_IF(length && *length < 0, byte_fn
                                      ? "BYTE_SUBSTR length cannot be negative"
@@ -5745,7 +5750,7 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
-  if (In(id, SF::kRepeat, SF::kSubstr, SF::kSubstring))
+  if (In(id, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

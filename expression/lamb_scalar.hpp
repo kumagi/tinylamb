@@ -194,17 +194,25 @@ struct LambScalar {
   }
   [[nodiscard]] static bool IsSubstring(ScalarFunctionId id) noexcept {
     using enum ScalarFunctionId;
-    return id == kSubstr || id == kSubstring || id == kByteSubstr;
+    return id == kSubstr || id == kSubstring || id == kByteSubstr ||
+           id == kLeft || id == kByteLeft || id == kUtf8Left || id == kRight ||
+           id == kByteRight || id == kUtf8Right;
   }
   [[nodiscard]] static std::optional<ValueType> BuiltinResult(
       ScalarFunctionId builtin, ValueType input,
       std::optional<ValueType> second = {},
       std::optional<ValueType> third = {}) noexcept {
     if (IsSubstring(builtin)) {
+      using enum ScalarFunctionId;
       if (!SliceInput(input) || second != ValueType::kInt64 ||
-          (third && *third != ValueType::kInt64) ||
-          (builtin == ScalarFunctionId::kByteSubstr &&
-           input != ValueType::kBytes))
+          (third && (*third != ValueType::kInt64 ||
+                     (builtin != kSubstr && builtin != kSubstring &&
+                      builtin != kByteSubstr))) ||
+          ((builtin == kByteSubstr || builtin == kByteLeft ||
+            builtin == kByteRight) &&
+           input != ValueType::kBytes) ||
+          ((builtin == kUtf8Left || builtin == kUtf8Right) &&
+           input != ValueType::kVarChar))
         return {};
       return input;
     }

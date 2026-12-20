@@ -2960,6 +2960,26 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
+TEST(FunctionCallTest, LeftAndRightKeepByteResultsAndRejectNegativeLengths) {
+  const Schema schema;
+  const auto bytes = ConstantValueExp(Value::Bytes(std::string("a\0b", 3)));
+  const auto two = ConstantValueExp(Value(2));
+  const auto bad = ConstantValueExp(Value(INT64_MIN));
+  for (std::string_view name : {"left", "right", "byte_left", "byte_right"}) {
+    const auto call = FunctionCallExp(std::string(name), {bytes, two});
+    const auto invalid = FunctionCallExp(std::string(name), {bytes, bad});
+
+    ASSIGN_OR_ASSERT_FAIL(Value, value, call->TryEvaluate(Row{}, schema));
+
+    EXPECT_EQ(call->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(call->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(value,
+              Value::Bytes(name.ends_with("left") ? std::string("a\0", 2)
+                                                  : std::string("\0b", 2)));
+    EXPECT_FALSE(invalid->TryEvaluate(Row{}, schema).HasValue());
+  }
+}
+
 TEST(FunctionCallTest, SubstringViewsKeepUtf8BoundariesAndBytesType) {
   const std::string malformed(
       "\x80"
@@ -2970,9 +2990,12 @@ TEST(FunctionCallTest, SubstringViewsKeepUtf8BoundariesAndBytesType) {
   const auto one = ConstantValueExp(Value(1));
   const Schema schema;
 
-  const auto first = SubstringView(malformed, false, false, INT64_MIN, 1);
-  const auto last = SubstringView(malformed, false, false, -1, INT64_MAX);
-  const auto invalid = SubstringView(malformed, true, true, INT64_MAX, -1);
+  const auto first =
+      SubstringView(malformed, false, ScalarFunctionId::kSubstr, INT64_MIN, 1);
+  const auto last =
+      SubstringView(malformed, false, ScalarFunctionId::kSubstr, -1, INT64_MAX);
+  const auto invalid = SubstringView(
+      malformed, true, ScalarFunctionId::kByteSubstr, INT64_MAX, -1);
 
   ASSERT_TRUE(first.HasValue());
   EXPECT_EQ(first.Value(), std::string_view(malformed).substr(1, 2));

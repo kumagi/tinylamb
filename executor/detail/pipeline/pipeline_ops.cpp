@@ -4469,13 +4469,11 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                 } else if (substring) {
                   ASSIGN_OR_RETURN(
                       std::string_view, part,
-                      SubstringView(
-                          lhs, source == ValueType::kBytes,
-                          inst.builtin == ScalarFunctionId::kByteSubstr,
-                          right.value->value.int_value,
-                          length
-                              ? std::optional<int64_t>(length->value.int_value)
-                              : std::nullopt));
+                      SubstringView(lhs, source == ValueType::kBytes,
+                                    inst.builtin, right.value->value.int_value,
+                                    length ? std::optional<int64_t>(
+                                                 length->value.int_value)
+                                           : std::nullopt));
                   slice = storage().Borrow(part);
                 } else {
                   if (rhs.empty() && (left.column || left.value))

@@ -47,7 +47,7 @@ class FunctionCallExpression;
 // The view borrows text. BYTE_SUBSTR requires BYTES, while SUBSTR and
 // SUBSTRING choose byte or code point offsets from the input type.
 [[nodiscard]] StatusOr<std::string_view> SubstringView(
-    std::string_view text, bool bytes, bool byte_fn, int64_t start,
+    std::string_view text, bool bytes, ScalarFunctionId id, int64_t start,
     std::optional<int64_t> length);
 
 // Integer DATE fields use the same checked calendar

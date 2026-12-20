@@ -1705,6 +1705,34 @@ TEST(HighProgramTest, SubstringStagesRespectUnitsErrorsAndLazyArguments) {
   const auto count = BinaryExpressionExp(n, Op::kSubtract, one);
 
   for (const auto& [name, id] :
+       {std::pair{"left", kLeft}, std::pair{"right", kRight},
+        std::pair{"byte_left", kByteLeft}, std::pair{"byte_right", kByteRight},
+        std::pair{"utf8_left", kUtf8Left},
+        std::pair{"utf8_right", kUtf8Right}}) {
+    SCOPED_TRACE(name);
+    for (bool bytes : {false, true}) {
+      const auto column = bytes ? b : s;
+      const auto expr = FunctionCallExp(name, {column, n});
+      if ((bytes && (id == kUtf8Left || id == kUtf8Right)) ||
+          (!bytes && (id == kByteLeft || id == kByteRight))) {
+        EXPECT_FALSE(LambProjectionStage::Match(0, expr, schema));
+        continue;
+      }
+      CheckBuiltinStage(schema, input, expr, {0, 9, 8, 4, 2, 3, 7, 1, 0},
+                        {5, 6}, id,
+                        bytes ? ValueType::kBytes : ValueType::kVarChar);
+      CheckBuiltinStage(schema, input,
+                        FunctionCallExp("iferror", {expr, column}), all, {});
+      CheckBuiltinStage(
+          schema, input,
+          FunctionCallExp("nulliferror", {FunctionCallExp(name, {column, p})}),
+          all, {});
+      EXPECT_FALSE(LambProjectionStage::Match(
+          0, FunctionCallExp(name, {column, p, n}), schema));
+    }
+  }
+
+  for (const auto& [name, id] :
        {std::pair{"substr", kSubstr}, std::pair{"substring", kSubstring},
         std::pair{"byte_substr", kByteSubstr}}) {
     SCOPED_TRACE(name);

@@ -391,6 +391,8 @@ STRING から INT64・FLOAT64 への変換では、列またはリテラルか�
 
 `kInSet` は左辺の定義番号と実行時フレームのスロット番号を持つ。符号付き INT64、DATE、照合順序のない STRING で左辺と既存の定数集合の型が一致するときに使う。フレームは複製後も `InExpression` とその索引を保持する。保持プログラムとコードキャッシュには集合の実体もアドレスも含めない。LLVM はバッチ開始時に索引を検証し、有効な非 NULL 行だけを検索する。リストに NULL があれば不一致は NULL とする。索引が無効なら通常評価に戻る。
 
+`LEFT` と `RIGHT` は STRING または BYTES の入力型を保つ。`UTF8_LEFT` と `UTF8_RIGHT` は STRING 専用、`BYTE_LEFT` と `BYTE_RIGHT` は BYTES 専用とする。長さが負なら SQL エラー、ゼロなら空、全長以上なら全体を返す。通常評価と生成コードは、符号を反転する前に長さを検査し、次の部分列と同じ借用範囲を使う。
+
 `SUBSTR`、`SUBSTRING`、`BYTE_SUBSTR` は長さを省略できる。STRING は UTF-8 の文字、BYTES はバイトを単位とし、`BYTE_SUBSTR` は BYTES のみを受け取る。AST、通常評価、LLVM から呼ぶ関数で同じ `SubstringView` を使う。LLVM は元の列、実行時フレーム、アリーナのいずれかから部分列を借用し、記述子だけをアリーナに置く。
 
 2 引数の `CONCAT` は STRING 同士または BYTES 同士を連結する。片方が空で他方に既存のスライスがあるときは、呼び出し中だけそれを借用する。`REPEAT` は STRING または BYTES と INT64 の回数を受け取り、入力と同じ型で返す。AST とステージで [出力長の検査と書き込み](../../expression/repeated_text.hpp) を共有する。回数が負の場合と結果が 1,000,000 バイトを超える場合は、領域を確保する前に SQL エラーとする。`IFERROR` などの捕捉対象になる。

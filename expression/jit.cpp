@@ -2074,9 +2074,9 @@ extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
       if (!text.HasValue()) return 1;
       slice = arena->Repeat(text.Value());
     } else {
-      auto part = SubstringView(
-          input, flags & 4, id == ScalarFunctionId::kByteSubstr, arg,
-          flags & 8 ? optional<int64_t>(length) : std::nullopt);
+      auto part =
+          SubstringView(input, flags & 4, id, arg,
+                        flags & 8 ? optional<int64_t>(length) : std::nullopt);
       if (!part.HasValue()) return 1;
       slice = arena->Borrow(part.Value());
     }
