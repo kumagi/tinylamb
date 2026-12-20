@@ -518,6 +518,8 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       for (const auto& ec : props.equivalence_classes) {
         seen_ec.insert(SetKey(ec));
       }
+    } else {
+      props.equivalence_classes = std::move(kept);
     }
     PushUnique(props.equivalence_classes, seen_ec, std::move(s), 2);
   };

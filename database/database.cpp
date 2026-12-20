@@ -1869,8 +1869,20 @@ Status Database::DropTable(TransactionContext& ctx,
           incarnation->SetProjectedLSTableStoreRaw(nullptr);
           {
             std::scoped_lock f_lock(stats_freshness_mu_);
-            stats_freshness_.erase(canonical);
+            if (auto it = stats_freshness_.find(canonical);
+                it != stats_freshness_.end()) {
+              if (it->second.needs_auto_analyze) {
+                uint64_t prev =
+                    pending_auto_analyze_hint_.load(std::memory_order_relaxed);
+                while (prev > 0 &&
+                       !pending_auto_analyze_hint_.compare_exchange_weak(
+                           prev, prev - 1, std::memory_order_relaxed)) {
+                }
+              }
+              stats_freshness_.erase(it);
+            }
           }
+          stats_freshness_cv_.notify_all();
           const auto swallow = [](auto&& fn) noexcept {
             bool ok = true;
             try {
@@ -2316,18 +2328,29 @@ Status Database::RenameTable(TransactionContext& ctx,
         }));
   }
   if (target != canonical) {
-    ctx.txn_.AddFinishHook(
-        MakeFinishHook([this, canonical, target](TransactionStatus status) {
-          if (status != TransactionStatus::kCommitted) {
-            return;
+    ctx.txn_.AddFinishHook(MakeFinishHook([this, canonical,
+                                           target](TransactionStatus status) {
+      if (status != TransactionStatus::kCommitted) {
+        return;
+      }
+      {
+        std::scoped_lock f_lock(stats_freshness_mu_);
+        if (auto node = stats_freshness_.extract(canonical); !node.empty()) {
+          const auto dst_it = stats_freshness_.find(target);
+          if (dst_it != stats_freshness_.end() &&
+              dst_it->second.needs_auto_analyze) {
+            uint64_t prev =
+                pending_auto_analyze_hint_.load(std::memory_order_relaxed);
+            while (prev > 0 &&
+                   !pending_auto_analyze_hint_.compare_exchange_weak(
+                       prev, prev - 1, std::memory_order_relaxed)) {
+            }
           }
-          std::scoped_lock f_lock(stats_freshness_mu_);
-          if (auto it = stats_freshness_.find(canonical);
-              it != stats_freshness_.end()) {
-            stats_freshness_[target] = std::move(it->second);
-            stats_freshness_.erase(it);
-          }
-        }));
+          stats_freshness_.insert_or_assign(target, std::move(node.mapped()));
+        }
+      }
+      stats_freshness_cv_.notify_all();
+    }));
   }
   ctx.EraseCachedRelation(canonical);
   ctx.EraseCachedRelation(target);
@@ -3244,8 +3267,20 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
   TransactionContext scan_ctx = BeginReadOnlyContext();
   auto tbl_or = GetTable(scan_ctx, table_name);
   if (!tbl_or.HasValue()) {
-    std::scoped_lock lock(stats_freshness_mu_);
-    stats_freshness_.erase(key);
+    {
+      std::scoped_lock lock(stats_freshness_mu_);
+      if (auto it = stats_freshness_.find(key); it != stats_freshness_.end()) {
+        if (it->second.needs_auto_analyze) {
+          uint64_t prev =
+              pending_auto_analyze_hint_.load(std::memory_order_relaxed);
+          while (prev > 0 && !pending_auto_analyze_hint_.compare_exchange_weak(
+                                 prev, prev - 1, std::memory_order_relaxed)) {
+          }
+        }
+        stats_freshness_.erase(it);
+      }
+    }
+    stats_freshness_cv_.notify_all();
     return Status::kSuccess;
   }
   const Table& tbl = tbl_or.Value();
@@ -3366,10 +3401,12 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
       const bool age_stale =
           st.committed_mutations > 0 && st.last_analyzed_ms > 0 &&
           (now_ms - st.last_analyzed_ms) >= kAutoAnalyzeStaleAgeMs;
-      if (age_stale) {
+      if (age_stale && !st.needs_auto_analyze) {
         st.needs_auto_analyze = true;
+        pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
       }
-      if (st.needs_auto_analyze && !st.in_flight) {
+      if (st.needs_auto_analyze && !st.in_flight &&
+          (st.next_retry_ms <= 0 || now_ms >= st.next_retry_ms)) {
         pending.push_back(name);
         if (pending.size() >= max_tables) {
           break;

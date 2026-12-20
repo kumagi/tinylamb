@@ -3380,15 +3380,16 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
                    size_t max_rows = kDefaultVectorSize) override {
     const size_t n = inner_->NextBatch(dst, max_rows);
     if (n > 0) {
+      // Standard non-RETURNING DML emits a single 2-column summary row
+      // ("<Op> Rows", int64_count). RETURNING emits the actual affected rows.
       if (batches_seen_ == 0 && n == 1 && dst != nullptr &&
-          dst->ColumnCount() == 1) {
-        const Value v = dst->ColumnAt(0).ValueAt(0);
-        if (v.type == ValueType::kInt64) {
-          mutated_rows_ += v.value.int_value > 0
-                               ? static_cast<uint64_t>(v.value.int_value)
-                               : 0;
-        } else {
-          mutated_rows_ += n;
+          dst->ColumnCount() == 2 &&
+          dst->ColumnAt(0).Type() == ValueType::kVarChar &&
+          dst->ColumnAt(1).Type() == ValueType::kInt64) {
+        const Value v = dst->ColumnAt(1).ValueAt(0);
+        if (!v.IsNull() && v.type == ValueType::kInt64 &&
+            v.value.int_value > 0) {
+          mutated_rows_ += static_cast<uint64_t>(v.value.int_value);
         }
       } else {
         mutated_rows_ += n;

@@ -927,7 +927,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         double cost = ToD(st.Rows()) *
                       (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
         if (cov && !ks.empty()) {
-          cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
+          // Calibrated LSM distinct-key decode overhead (replaces 4.0 * NDV).
+          cost += 0.5 * st.EstimateDistinctRows({ks.begin(), ks.end()});
         }
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
       }
@@ -3654,7 +3655,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     bnl("batch_nested_loop", d::Join(), std::nullopt, true);
     bnl("batch_nested_loop_semi", d::SemiJoin(), JK::kSemi, false);
-    bnl("batch_nested_loop_anti", d::AntiJoin(), JK::kAnti, false);
+    addj("batch_nested_loop_anti", d::AntiJoin(), [](const RA& a) -> Alts {
+      if (a.le.operation != LO::kAntiJoin ||
+          a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti) ||
+          !a.le.predicate || !*a.le.predicate) {
+        return {};
+      }
+      return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], JK::kAnti,
+                                false);
+    });
     addj("batch_nested_loop_outer", d::OuterJoin(), [](const RA& a) -> Alts {
       const auto jt = a.le.join_type;
       if (a.le.operation != LO::kOuterJoin || (jt != 1 && jt != 2) ||

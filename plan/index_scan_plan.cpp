@@ -560,27 +560,29 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
     return true;
   }
   const Schema& sc = table_.GetSchema();
-  const size_t kp =
-      provided_order_.size() == 1
-          ? plan_detail::FindIndexKeyPos(sc, index_, provided_order_.front())
-          : ks.size();
-  if (kp == ks.size() || sc.GetColumn(ks[kp]).Type() != VT::kDouble) {
-    return kp != ks.size();
-  }
-  const slot_t s = ks[kp];
-  const auto fin = [&](const Vals& lo, const Vals& hi) {
+  const auto fin = [&](const Vals& lo, const Vals& hi, size_t kp) {
     return plan_detail::IndexPrefixPinned(lo, hi, kp) && hi.size() > kp &&
            hi[kp].type == VT::kDouble &&
            std::isfinite(hi[kp].value.double_value);
   };
-  if ((!end_key_.empty() && fin(begin_key_, end_key_)) ||
-      (!point_ranges_.empty() && rg::all_of(point_ranges_, [&](const auto& r) {
-        return fin(r.first, r.second);
-      }))) {
-    return true;
+  for (const ColumnName& col : provided_order_) {
+    const size_t kp = plan_detail::FindIndexKeyPos(sc, index_, col);
+    if (kp == ks.size()) {
+      return false;
+    }
+    if (sc.GetColumn(ks[kp]).Type() != VT::kDouble) {
+      continue;
+    }
+    const bool bounded = (!end_key_.empty() && fin(begin_key_, end_key_, kp)) ||
+                         (!point_ranges_.empty() &&
+                          rg::all_of(point_ranges_, [&](const auto& r) {
+                            return fin(r.first, r.second, kp);
+                          }));
+    if (!bounded) {
+      return false;
+    }
   }
-  (void)s;
-  return false;
+  return true;
 }
 
 bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {

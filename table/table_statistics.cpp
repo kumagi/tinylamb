@@ -832,7 +832,8 @@ long double Position(const Value& value, uint8_t collation = 0) {
         if (i < value.value.varchar_value.size()) {
           unsigned char ch =
               static_cast<unsigned char>(value.value.varchar_value[i]);
-          if (value.type == ValueType::kVarChar && collation != 0 &&
+          if (value.type == ValueType::kVarChar &&
+              CollationOf(collation) == Collation::kCaseInsensitive &&
               ch >= 'A' && ch <= 'Z') {
             ch = static_cast<unsigned char>(ch - 'A' + 'a');
           }
@@ -1386,6 +1387,9 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
   double total = 1.0;
   double pk_eq_sel = 1.0;
   bool has_pk_eq = false;
+  std::string_view pk_schema;
+  bool single_table_schema = true;
+  std::string_view first_schema;
   std::vector<double> non_pk_sels;
   non_pk_sels.reserve(col_groups.size());
   for (const auto& [col, atoms] : col_groups) {
@@ -1394,38 +1398,47 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
       return 0.0;
     }
     const Column& c = schema.GetColumn(static_cast<size_t>(col));
+    if (first_schema.empty()) {
+      first_schema = c.Name().schema;
+    } else if (c.Name().schema != first_schema) {
+      single_table_schema = false;
+    }
     const bool is_unique_key =
-        c.GetConstraint().ctype == Constraint::kPrimaryKey ||
-        (c.GetConstraint().ctype == Constraint::kUnique && c.IsNotNull());
+        (c.GetConstraint().ctype == Constraint::kPrimaryKey ||
+         (c.GetConstraint().ctype == Constraint::kUnique && c.IsNotNull())) &&
+        !table.Column(static_cast<size_t>(col)).Unmeasured();
     const bool has_eq = std::ranges::any_of(atoms, [](const GroupedAtom& ga) {
       return ga.atom.operation == BinaryOperation::kEquals;
     });
     if (is_unique_key && has_eq) {
       has_pk_eq = true;
+      pk_schema = c.Name().schema;
       pk_eq_sel = std::min(pk_eq_sel, s);
     } else {
       non_pk_sels.push_back(s);
     }
   }
-  if (has_pk_eq) {
-    // Functional dependency: PK/NOT-NULL-UNIQUE equality determines all other
-    // attributes on the table, so additional column predicates must not cascade
-    // into sub-row underestimation when non-contradictory.
+  if (has_pk_eq && single_table_schema && pk_schema == first_schema) {
+    // Functional dependency: PK/NOT-NULL-UNIQUE equality on a single base table
+    // determines all other attributes on that table, so additional predicates
+    // must not cascade into sub-row underestimation when non-contradictory.
     total = pk_eq_sel;
-  } else if (non_pk_sels.size() <= 2) {
-    for (const double s : non_pk_sels) {
-      total *= s;
-    }
   } else {
-    // Exponential-backoff correlation damping for 3+ column conjuncts
-    // (preserves exact independence for 1-2 columns while avoiding collapse on
-    // correlated multi-column filters).
-    std::ranges::sort(non_pk_sels);
-    total = non_pk_sels[0] * non_pk_sels[1];
-    double exp_weight = 0.75;
-    for (size_t i = 2; i < non_pk_sels.size(); ++i) {
-      total *= std::pow(non_pk_sels[i], exp_weight);
-      exp_weight *= 0.75;
+    if (has_pk_eq) {
+      non_pk_sels.push_back(pk_eq_sel);
+    }
+    if (non_pk_sels.size() <= 2) {
+      for (const double s : non_pk_sels) {
+        total *= s;
+      }
+    } else {
+      std::ranges::sort(non_pk_sels);
+      total = non_pk_sels[0] * non_pk_sels[1];
+      double exp_weight = 0.75;
+      for (size_t i = 2; i < non_pk_sels.size(); ++i) {
+        total *= std::pow(non_pk_sels[i], exp_weight);
+        exp_weight *= 0.75;
+      }
     }
   }
   std::vector<bool> used(cos_conjs.size(), false);
@@ -2071,11 +2084,14 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   const bool same_collation = (collation_ == other.collation_);
   const Collation coll =
       same_collation ? CollationOf(collation_) : Collation::kNone;
-  if (same_collation && !histogram_.empty() && !other.histogram_.empty() &&
+  const bool histograms_disjoint =
+      same_collation && !histogram_.empty() && !other.histogram_.empty() &&
       (CompareUnderCollation(histogram_.back().upper,
                              other.histogram_.front().lower, coll) < 0 ||
        CompareUnderCollation(other.histogram_.back().upper,
-                             histogram_.front().lower, coll) < 0)) {
+                             histogram_.front().lower, coll) < 0);
+  if (histograms_disjoint && most_common_values_.empty() &&
+      other.most_common_values_.empty()) {
     return null_pairs;
   }
   std::vector<Value> tracked;

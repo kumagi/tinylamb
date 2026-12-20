@@ -3230,39 +3230,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
-  if (q.join_tree_ != nullptr) {
-    std::vector<cascades::ConflictRule> conflicts;
-    auto collect_conflicts =
-        [&](auto& self, const QueryData::JoinTreeNode& node) -> uint64_t {
-      if (node.left == nullptr && node.right == nullptr) {
-        return node.from_index < q.from_.size()
-                   ? memo.RelationMask({q.from_[node.from_index]})
-                   : uint64_t{0};
-      }
-      const uint64_t lm = node.left ? self(self, *node.left) : 0;
-      const uint64_t rm = node.right ? self(self, *node.right) : 0;
-      if (lm != 0 && rm != 0) {
-        // TES/SES conflict rules for non-inner joins:
-        // LEFT OUTER (0): right side depends on left side.
-        // RIGHT OUTER (1): left side depends on right side.
-        // FULL OUTER (2): both sides mutually depend on each other.
-        if (node.join_kind == 0) {
-          conflicts.push_back(cascades::ConflictRule{.from = rm, .to = lm});
-        } else if (node.join_kind == 1) {
-          conflicts.push_back(cascades::ConflictRule{.from = lm, .to = rm});
-        } else if (node.join_kind == 2) {
-          conflicts.push_back(cascades::ConflictRule{.from = rm, .to = lm});
-          conflicts.push_back(cascades::ConflictRule{.from = lm, .to = rm});
-        }
-      }
-      return lm | rm;
-    };
-    (void)collect_conflicts(collect_conflicts, *q.join_tree_);
-    if (!conflicts.empty()) {
-      memo.SetConflictRules(std::move(conflicts));
-    }
-  }
-
   cascades::PhysicalProperties props;
   props.require_row_position = q.require_row_position_;
   props.wait_for_write_intent = q.wait_for_write_intent_;
@@ -3298,7 +3265,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                            : q.limit_offset_ + q.limit_count_;
   }
 
-  if (has_agg && q.grouping_keys_.empty() && !q.distinct_ &&
+  if (has_agg && q.grouping_keys_.empty() && !q.having_ && !q.distinct_ &&
       q.limit_count_ == 0 && q.limit_offset_ == 0 && q.samples_.empty() &&
       decorrs.empty() && opts.disabled_implementation_rules.empty() &&
       opts.extra_implementation_rules.empty()) {
