@@ -32,8 +32,8 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/time_format.hpp"
-#include "common/set_operation.hpp"
 #include "common/scope_exit.hpp"
+#include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
@@ -7392,7 +7392,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   const bool sources_setop_safe =
       rg::all_of(sel.Sources(), [](const SelSrc& s) { return !s.is_lateral; });
-  (void)MergeCompatibleUnionBranches(&sel, ctx);
+  const bool had_union_all =
+      !sel.UnionAll().empty() &&
+      (sel.SetOperationKinds().size() < sel.UnionAll().size() ||
+       rg::any_of(sel.SetOperationKinds(), [](SetOperationKind k) {
+         return k == SetOperationKind::kUnionAll;
+       }));
+  if (MergeCompatibleUnionBranches(&sel, ctx) && had_union_all) {
+    plan_cache_exact_only_ = true;
+  }
   const bool setop_with_ok =
       sel.WithQueries().empty() ||
       (!for_update && !has_table_sample &&

@@ -41,6 +41,7 @@
 #include "expression/window_function_expression.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/value.hpp"
@@ -2234,23 +2235,61 @@ bool MergeCompatibleUnionBranches(Stmt* outer, Txn& ctx) {
     }
   }
   if (all_all) {
-    std::unordered_map<Str, vector<optional<Value>>> by_col;
+    auto tbl = ctx.GetTable(hs.table);
+    if (!tbl.HasValue()) {
+      return false;
+    }
+    const Schema& schema = tbl.Value()->GetSchema();
+    const Str eff = SourceEffectiveName(hs);
+    auto col_offset = [&](const CN& cn) -> int {
+      if (!cn.schema.empty() && !IdEq(cn.schema, eff) &&
+          !IdEq(cn.schema, hs.table)) {
+        return -1;
+      }
+      return schema.Offset(CN("", cn.name));
+    };
+    auto is_comparable_scalar = [](const Column& col, const Value& v) -> bool {
+      if (v.IsNull() || v.type != col.Type() ||
+          v.IsUnsigned() != col.IsUnsigned() || col.IsInterval() ||
+          col.GetTextDomain() != TextDomain::kUnspecified ||
+          col.GetCivilKind() != CivilKind::kNone) {
+        return false;
+      }
+      switch (col.Type()) {
+        case VT::kInt64:
+        case VT::kDouble:
+        case VT::kVarChar:
+        case VT::kBytes:
+        case VT::kDate:
+        case VT::kNumeric:
+          return true;
+        default:
+          return false;
+      }
+    };
+    std::unordered_map<size_t, vector<optional<Value>>> by_col;
     for (const auto* p : parts) {
       if (ContainsParameterSlot(p->WhereClause())) {
         return false;
       }
-      std::unordered_map<Str, optional<Value>> cs;
+      std::unordered_map<size_t, optional<Value>> cs;
       for (const auto& c : SplitConjuncts(p->WhereClause())) {
         const CN* cn = nullptr;
         BO op{};
         const Value* v = nullptr;
-        if (MatchColConst(c, &cn, &op, &v) && op == BO::kEquals &&
-            !v->IsNull()) {
-          cs.emplace(Low(cn->name), *v);
+        if (MatchColConst(c, &cn, &op, &v) && op == BO::kEquals) {
+          const int off = col_offset(*cn);
+          if (off >= 0 && is_comparable_scalar(
+                              schema.GetColumn(static_cast<size_t>(off)), *v)) {
+            cs.emplace(static_cast<size_t>(off), *v);
+          }
         } else if (c && c->Type() == TT::kUnaryExp &&
                    c->AsUnaryExpression().Op() == UO::kIsNull &&
                    IsCol(c->AsUnaryExpression().Child())) {
-          cs.emplace(Low(Col(c->AsUnaryExpression().Child()).name), nullopt);
+          const int off = col_offset(Col(c->AsUnaryExpression().Child()));
+          if (off >= 0) {
+            cs.emplace(static_cast<size_t>(off), nullopt);
+          }
         }
       }
       for (const auto& [k, v] : cs) {
@@ -2258,18 +2297,29 @@ bool MergeCompatibleUnionBranches(Stmt* outer, Txn& ctx) {
       }
     }
     const bool disjoint = rg::any_of(by_col, [&](const auto& kv) {
+      const size_t off = kv.first;
       const auto& vs = kv.second;
       if (vs.size() != parts.size()) {
         return false;
       }
+      const Column& col = schema.GetColumn(off);
+      const Collation col_coll = CollationOf(col.GetCollation());
       for (size_t i = 0; i < vs.size(); ++i) {
         for (size_t j = i + 1; j < vs.size(); ++j) {
           if (!vs[i] || !vs[j]) {
             if (vs[i].has_value() == vs[j].has_value()) {
               return false;
             }
-          } else if (vs[i]->type != vs[j]->type || *vs[i] == *vs[j]) {
-            return false;
+          } else {
+            const Collation c_i = CollationOf(*vs[i]);
+            const Collation c_j = CollationOf(*vs[j]);
+            if ((c_i != Collation::kNone && c_i != col_coll) ||
+                (c_j != Collation::kNone && c_j != col_coll)) {
+              return false;
+            }
+            if (CompareUnderCollation(*vs[i], *vs[j], col_coll) == 0) {
+              return false;
+            }
           }
         }
       }

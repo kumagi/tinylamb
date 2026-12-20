@@ -2424,5 +2424,78 @@ TEST_F(SelectRewritesTest, DelimJoinUnnestsGroupedHavingExistsAndNotExists) {
   EXPECT_TRUE(not_exists_rows[2].IsNull());
 }
 
+TEST_F(SelectRewritesTest,
+       MergeCompatibleUnionBranchesRespectsCacheReplayAndCollation) {
+  for (const char* sql : {
+           "CREATE TABLE r8_a (k INT64);",
+           "INSERT INTO r8_a VALUES (1), (2);",
+           "CREATE TABLE r8_ci (s STRING COLLATE 'und:ci');",
+           "INSERT INTO r8_ci VALUES ('a');",
+           "CREATE TABLE r8_f (x DOUBLE);",
+           "INSERT INTO r8_f VALUES (0.0);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_vals = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Value> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(row[0]);
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // Disjoint followed by identical literals must not replay merged plan.
+  const std::string q_diff =
+      "SELECT k FROM r8_a WHERE k = 1 UNION ALL SELECT k FROM r8_a WHERE k = 2";
+  const std::string q_same =
+      "SELECT k FROM r8_a WHERE k = 1 UNION ALL SELECT k FROM r8_a WHERE k = 1";
+  const auto diff_rows = run_vals(q_diff);
+  ASSERT_EQ(diff_rows.size(), 2U);
+  const auto same_rows = run_vals(q_same);
+  ASSERT_EQ(same_rows.size(), 2U);
+  EXPECT_EQ(same_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(same_rows[1], Value(int64_t{1}));
+
+  // Reverse order as well.
+  const auto same_rows2 = run_vals(q_same);
+  ASSERT_EQ(same_rows2.size(), 2U);
+  const auto diff_rows2 = run_vals(q_diff);
+  ASSERT_EQ(diff_rows2.size(), 2U);
+
+  // Case-insensitive collation: 'a' and 'A' match the same row, not disjoint.
+  const std::string q_ci =
+      "SELECT s FROM r8_ci WHERE s = 'a' UNION ALL "
+      "SELECT s FROM r8_ci WHERE s = 'A'";
+  auto ci_parsed = ParseSelect(q_ci);
+  ASSERT_NE(ci_parsed, nullptr);
+  EXPECT_FALSE(MergeCompatibleUnionBranches(ci_parsed.get(), *ctx_));
+  const auto ci_rows = run_vals(q_ci);
+  ASSERT_EQ(ci_rows.size(), 2U);
+
+  // -0.0 and 0.0 are equal in SQL, not disjoint.
+  const std::string q_zero =
+      "SELECT x FROM r8_f WHERE x = 0.0 UNION ALL "
+      "SELECT x FROM r8_f WHERE x = -0.0";
+  auto zero_parsed = ParseSelect(q_zero);
+  ASSERT_NE(zero_parsed, nullptr);
+  EXPECT_FALSE(MergeCompatibleUnionBranches(zero_parsed.get(), *ctx_));
+  const auto zero_rows = run_vals(q_zero);
+  ASSERT_EQ(zero_rows.size(), 2U);
+}
+
 }  // namespace
 }  // namespace tinylamb
