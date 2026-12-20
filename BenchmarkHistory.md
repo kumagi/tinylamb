@@ -6,6 +6,59 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — SF1 after opt/cascade-overhaul-100 and statistics fixes
+
+[All 213 cases and raw samples](benchmark/comparison/reports/sf1-2d5b7260.csv)
+on Thunder with the 32-thread post-Cascades protocol below. The old binaries
+came from b320890b, which differs from pre-merge 860f72b9 only in benchmark
+records. The new binaries came from 2d5b7260. The runner was unchanged.
+We ran new, old, old, new, each alongside DuckDB 2.0.0. All four runs
+validated all 213 cases. Each case pools the warm samples for each build
+and all four DuckDB runs, then takes the median. CostBench retains its
+mixed rounds. Sums include overlapping work and are not elapsed times.
+
+The sum rose from 9121.9 to 9692.2 ms (+6.25%). The two pairs gave
++8.91% and +2.80%. High concurrent CPU load limits precision. The
+geometric mean new/old was 1.034, median 1.014, p90 1.359, and geometric
+mean excluding the best ratio 1.038. 98 cases became faster, 56 in both
+pairs. TinyLamb wins against DuckDB fell from 88 to 85 cases and from four
+to three suite sums. The previously archived b320890b run summed to
+10751.2 ms, illustrating why the contemporaneous baseline matters.
+
+| Suite | Cases | Old wins | New wins | Old ms | New ms | DuckDB ms | Change | New / DuckDB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tpch | 22 | 5 | 5 | 610.94 | 620.93 | 471.20 | +1.63% | 1.318 |
+| job | 5 | 3 | 3 | 24.71 | 42.24 | 29.09 | +70.99% | 1.452 |
+| stats_ceb | 5 | 2 | 1 | 77.80 | 83.22 | 32.62 | +6.97% | 2.551 |
+| h2o | 6 | 2 | 1 | 108.49 | 114.23 | 28.22 | +5.29% | 4.048 |
+| ldbc_snb | 5 | 2 | 2 | 81.96 | 75.10 | 72.15 | -8.37% | 1.041 |
+| bigbench | 5 | 3 | 3 | 51.65 | 54.97 | 33.64 | +6.43% | 1.634 |
+| costbench | 5 | 3 | 3 | 15.59 | 13.10 | 18.86 | -15.98% | 0.694 |
+| pbench | 8 | 8 | 8 | 247.43 | 243.34 | 447.62 | -1.65% | 0.544 |
+| iceberg | 4 | 4 | 4 | 9.11 | 7.92 | 11.16 | -13.05% | 0.710 |
+| public_bi | 6 | 5 | 5 | 24.54 | 22.72 | 13.30 | -7.43% | 1.708 |
+| clickbench | 43 | 23 | 25 | 575.28 | 591.83 | 407.52 | +2.88% | 1.452 |
+| tpcds | 99 | 28 | 25 | 7294.38 | 7822.59 | 2163.33 | +7.24% | 3.616 |
+| ALL | 213 | 88 | 85 | 9121.86 | 9692.18 | 3728.69 | +6.25% | 2.599 |
+
+TPC-DS Q4, Q51, Q88 and Q28 accounted for 434.2 ms of the 528.2 ms
+increase. A [separate native profile](benchmark/comparison/reports/sf1-2d5b7260-tpcds-native.csv)
+ran all 99 queries via `tinylamb_tpcds_compare --serve` with 32 threads
+and `--profile`, old/new/new/old, one warmup then three samples per
+query per pass. All row counts agreed. Each column sums independent
+per-query medians of the six warm samples. The sum excluding preparation
+(including collection) rose from 6437.92 to 6460.19 ms (+0.35%,
+geometric mean ratio 0.980). Preparation rose from 864.01 to 1145.43 ms.
+Q4, Q28 and Q88 together went from 2.05 to 297.09 ms in preparation.
+Each hit the 50,000-step search budget once per old ADBC run and four
+times per new run, consistent with excluding incomplete plans from reuse.
+
+[Q51 stage measurements](benchmark/comparison/reports/sf1-2d5b7260-q51.csv)
+showed the grant falling from 915,014,560 to 262,475,680 bytes without
+spill. Median stage 5 GroupAgg rose from 21.07 to 97.59 ms and stage 6
+Window from 26.70 to 50.25 ms. The grant's causal contribution has not
+been isolated.
+
 ## 2026-12-20 — SF1 validation after LIKE migration
 
 [All samples at b320890b](benchmark/comparison/reports/sf1-b320890b.csv)
