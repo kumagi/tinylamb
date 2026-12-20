@@ -6,6 +6,35 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Borrowed STRING and BYTES inputs in LambIR stages
+
+Compared 9b1869fc to e1e167ac on the shared host with background CPU load.
+Native TPC-H SF1 ran all 22 queries in old, new, new, old order per thread
+count. Each process ran one cold round followed by three warm rounds.
+We summed per-query warm median elapsed times excluding preparation.
+All outputs matched within the floating-point tolerance of 1e-8 and
+neither build spilled. The four aggregate performance gates passed.
+
+| Threads | Old ms | New ms | Geomean ratio | Median | p90 | Wins | Drop best | Peak RSS KiB old / new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3576.54 | 3576.21 | 1.003 | 1.003 | 1.021 | 8/22 | 1.008 | 1480548 / 1480524 |
+| 8 | 676.85 | 668.66 | 0.985 | 0.971 | 1.126 | 12/22 | 0.993 | 1443144 / 1445436 |
+
+The largest per-query slowdowns were Q2 at 1T (1.14x) and Q14 at 8T
+(1.21x). The six-query SQL session lane at 250k rows had execution sum
+ratios of 1.00 and 0.97 at 1T and 8T. These small aggregate changes
+do not establish a general speedup.
+
+A separate 4T diagnostic on the same lineitem data measured the affected
+functions directly. With the same build order and five warm samples per
+process, median execution fell from 691.25 to 110.59 ms. All 24 results
+including cold runs were (7051286, 55776760).
+
+```sql
+SELECT SUM(STRPOS(l_comment, 'a')), SUM(ASCII(l_shipmode))
+FROM lineitem WHERE STARTS_WITH(l_shipmode, 'A')
+```
+
 ## 2026-12-20 — Parallel group finalization and set operation changes at SF1
 
 [Raw samples for all 213 cases](benchmark/comparison/reports/sf1-9b1869fc.csv).
