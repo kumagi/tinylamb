@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -61,12 +62,22 @@ TEST(ParallelWorkTest, ReusesHelpersAndExecutesEveryIndex) {
   // IDs must not be compared across submissions. Reuse is pinned instead by
   // the number of distinct threads observed over many submissions: a pool
   // that spawned new helpers each time would blow past its 64-worker cap.
+  // The caller can drain every trivial task before a woken worker runs.
+  // Give a helper the first nonzero index once. A broken pool must still
+  // return to the assertions instead of blocking the test indefinitely.
+  std::binary_semaphore helper_started(0);
   std::array<std::thread::id, 129> ids{};
   std::unordered_set<std::thread::id> seen;
   for (int repeat = 0; repeat < 32; ++repeat) {
     ids = {};
     ASSERT_TRUE(RunParallelTasks(ids.size(), [&](size_t i) {
                   ids[i] = std::this_thread::get_id();
+                  if (repeat == 0) {
+                    if (i == 1) helper_started.release();
+                    if (i == 0)
+                      (void)helper_started.try_acquire_for(
+                          std::chrono::seconds(2));
+                  }
                 }).ok());
     seen.insert(ids.begin(), ids.end());
   }
