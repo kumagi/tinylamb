@@ -2548,6 +2548,24 @@ ValOr EvalFixedMathTable(SV name, std::span<const Value> av, SF id,
     return Value::Numeric(r);
   }
 
+  if (In(id, SF::kInternalBitAnd, SF::kInternalBitOr, SF::kInternalBitXor,
+         SF::kInternalShiftLeft, SF::kInternalShiftRight)) {
+    PREP(2, name);
+    TRY(ReqArg(IsInt(av[0]) && IsInt(av[1]), name, "integer arguments"));
+    const int64_t lhs = Iv(av[0]), rhs = Iv(av[1]);
+    auto with_u = [&](int64_t r) {
+      return av[0].IsUnsigned() ? Value(r).WithUnsigned() : Value(r);
+    };
+    RET_IF(id == SF::kInternalBitAnd, with_u(lhs & rhs));
+    RET_IF(id == SF::kInternalBitOr, with_u(lhs | rhs));
+    RET_IF(id == SF::kInternalBitXor, with_u(lhs ^ rhs));
+    FAIL_IF(!av[1].IsUnsigned() && rhs < 0,
+            "Bitwise shift by negative offset.");
+    const auto sh = ToU64(rhs), ul = ToU64(lhs);
+    return with_u(sh >= 64 ? 0
+                           : ToI64(id == SF::kInternalShiftLeft ? (ul << sh)
+                                                                : (ul >> sh)));
+  }
   if (id == SF::kBitCount) {
     PREP(1, "BIT_COUNT");
     TRY(ReqArg(IsInt(av[0]), "BIT_COUNT", "an INT64 argument"));
@@ -2735,24 +2753,6 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
   bool found = false;
   if (auto result = EvalFixedMathTable(name, av, id, &found); found)
     return result;
-  if (In(id, SF::kInternalBitAnd, SF::kInternalBitOr, SF::kInternalBitXor,
-         SF::kInternalShiftLeft, SF::kInternalShiftRight)) {
-    PREP(2, name);
-    TRY(ReqArg(IsInt(av[0]) && IsInt(av[1]), name, "integer arguments"));
-    const int64_t lhs = Iv(av[0]), rhs = Iv(av[1]);
-    auto with_u = [&](int64_t r) {
-      return av[0].IsUnsigned() ? Value(r).WithUnsigned() : Value(r);
-    };
-    RET_IF(id == SF::kInternalBitAnd, with_u(lhs & rhs));
-    RET_IF(id == SF::kInternalBitOr, with_u(lhs | rhs));
-    RET_IF(id == SF::kInternalBitXor, with_u(lhs ^ rhs));
-    FAIL_IF(!av[1].IsUnsigned() && rhs < 0,
-            "Bitwise shift by negative offset.");
-    const auto sh = ToU64(rhs), ul = ToU64(lhs);
-    return with_u(sh >= 64 ? 0
-                           : ToI64(id == SF::kInternalShiftLeft ? (ul << sh)
-                                                                : (ul >> sh)));
-  }
   RET_IF(id == SF::kRound, ApplyRoundOrTrunc(av, "ROUND", false));
   RET_IF(In(id, SF::kTrunc, SF::kTruncate), ApplyRoundOrTrunc(av, name, true));
   RET_IF(id == SF::kPi,

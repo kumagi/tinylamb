@@ -2119,6 +2119,46 @@ TEST(HighProgramTest, SafeArithmeticStagesSuppressOnlyTheirOwnOverflow) {
       all, {});
 }
 
+TEST(HighProgramTest, BitwiseStagesUseLogicalShiftsAndMaskInvalidCounts) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const auto i = ColumnValueExp("t.i"), d = ColumnValueExp("t.d");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto min = Value(std::numeric_limits<int64_t>::min());
+  DataChunk input(schema);
+  input.Append(Row({Value(-13), Value(0)}));
+  input.Append(Row({Value(-1), Value(63)}));
+  input.Append(Row({min, Value(1)}));
+  input.Append(Row({Value(-1), Value(64)}));
+  input.Append(Row({Value(3), Value(std::numeric_limits<int64_t>::max())}));
+  input.Append(Row({Value(), Value(-1)}));
+  input.Append(Row({min, Value()}));
+  input.Append(Row({Value(2), Value(-1)}));
+  input.Append(Row({Value(3), min}));
+  const std::vector<uint32_t> safe{6, 1, 0, 3, 2, 4, 5, 1},
+      all{8, 6, 1, 0, 3, 7, 2, 4, 5, 1};
+  using enum ScalarFunctionId;
+  for (auto id : {kInternalBitAnd, kInternalBitOr, kInternalBitXor,
+                  kInternalShiftLeft, kInternalShiftRight}) {
+    const auto expr =
+        FunctionCallExp(std::string(ScalarFunctionName(id)), {i, d});
+    SCOPED_TRACE(expr->ToString());
+    if (id != kInternalShiftLeft && id != kInternalShiftRight) {
+      CheckBuiltinStage(schema, input, expr, all, {}, id, ValueType::kInt64);
+      continue;
+    }
+    CheckBuiltinStage(schema, input, expr, safe, {7, 8}, id, ValueType::kInt64);
+    CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {expr, zero}),
+                      all, {});
+    CheckBuiltinStage(
+        schema, input,
+        FunctionCallExp(
+            "if", {BinaryExpressionExp(d, BinaryOperation::kGreaterThan, zero),
+                   expr, zero}),
+        all, {});
+  }
+}
+
 TEST(HighProgramTest, SignedDivModStagesPreserveDiagnosticsAndMaskedLanes) {
   const Schema schema(
       "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kInt64)});

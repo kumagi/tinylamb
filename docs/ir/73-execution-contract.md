@@ -409,6 +409,8 @@ STRING から INT64・FLOAT64 への変換では、列またはリテラルか�
 
 数値関数の `call_builtin` は型付きの子を一つか二つ持つ。二項では左の子、右の子の順に評価し、片方の NULL で他方のエラーを隠さない。関数 ID は生成コードのキャッシュキーに全幅を含める。
 
+符号付き INT64 同士の `__bit_and`、`__bit_or`、`__bit_xor` は全 64 ビットを対象にする。`__shift_left` と `__shift_right` は二項シフトと同じ LLVM 生成処理を使う。通常評価ではいずれも AST と同じ関数を呼び出す。
+
 符号付き INT64 と DOUBLE の `ABS`、`SIGN`、`FLOOR`、`CEIL`、`CEILING`、`IS_INF`、`IS_NAN` および INT64 の `BIT_COUNT` を LLVM に直接生成する。`ABS` の最小整数は SQL エラーになる。`SIGN` は NaN を保ち、両符号のゼロに正のゼロを返す。`SAFE_ADD`、`SAFE_SUBTRACT`、`SAFE_MULTIPLY`、`SAFE_DIVIDE`、`SAFE_NEGATE` は通常の検査付き演算と同じ命令を使い、その演算自身で生じたオーバーフローとゼロ除算だけを NULL に変換する。子のエラーは伝播する。
 
 数値の `GREATEST` と `LEAST` は、引数順に左から比較する SSA 命令列へ展開し、LLVM では比較と選択を直接生成する。等値なら先に出現した値を保持する。NULL があれば結果は NULL、NULL がなく NaN があれば標準の NaN とする。符号付き整数だけの比較は 64 ビット整数のまま行う。後続引数の評価を NULL で打ち切らない。

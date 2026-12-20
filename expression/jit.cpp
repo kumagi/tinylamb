@@ -2374,6 +2374,26 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
         bits = u.Sel(u.b.CreateFCmpUNO(x, x), arg.bits, bits);
       return SsaLane{bits, arg.is_null, true};
     }
+    case kInternalBitAnd:
+      return SsaLane{u.And(arg.bits, right->bits),
+                     u.Or(arg.is_null, right->is_null)};
+    case kInternalBitOr:
+      return SsaLane{u.Or(arg.bits, right->bits),
+                     u.Or(arg.is_null, right->is_null)};
+    case kInternalBitXor:
+      return SsaLane{u.b.CreateXor(arg.bits, right->bits),
+                     u.Or(arg.is_null, right->is_null)};
+    case kInternalShiftLeft:
+    case kInternalShiftRight:
+    case kDiv:
+    case kMod: {
+      // Only signed DIV uses integer division. Ordinary / produces DOUBLE.
+      const auto op = id == kDiv                 ? BO::kDivide
+                      : id == kMod               ? BO::kModulo
+                      : id == kInternalShiftLeft ? BO::kShiftLeft
+                                                 : BO::kShiftRight;
+      return EmitBinarySsa(u, op, arg, *right, true, failed);
+    }
     case kBitCount:
       return SsaLane{
           u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {arg.bits}),
@@ -2687,19 +2707,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           if (inst.has_third) {
             missing_arg = u.Or(missing_arg, values.back().value.is_null);
             child_failed = u.Or(child_failed, values.back().failed);
-          }
-          if (inst.builtin == ScalarFunctionId::kDiv ||
-              inst.builtin == ScalarFunctionId::kMod) {
-            // SQL / produces DOUBLE. Only the signed DIV builtin selects
-            // integer division, preserving its own diagnostics on replay.
-            const auto op = inst.builtin == ScalarFunctionId::kDiv
-                                ? BO::kDivide
-                                : BO::kModulo;
-            value = EmitBinarySsa(u, op, arg.value, values[inst.rhs].value,
-                                  true, &failed);
-            failed = u.Or(child_failed, failed);
-            if (!masked) eager_error = u.Or(eager_error, failed);
-            break;
           }
           if (auto direct = EmitNumericBuiltin(
                   u, inst.builtin, arg.value,

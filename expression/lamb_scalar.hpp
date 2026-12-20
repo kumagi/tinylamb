@@ -253,10 +253,17 @@ struct LambScalar {
     if (second) {
       if (*second != ValueType::kInt64 && *second != ValueType::kDouble)
         return {};
-      if ((builtin == kDiv || builtin == kMod) && input == ValueType::kInt64 &&
-          *second == ValueType::kInt64)
-        return ValueType::kInt64;
       switch (builtin) {
+        case kDiv:
+        case kMod:
+        case kInternalBitAnd:
+        case kInternalBitOr:
+        case kInternalBitXor:
+        case kInternalShiftLeft:
+        case kInternalShiftRight:
+          if (input == ValueType::kInt64 && *second == ValueType::kInt64)
+            return input;
+          return {};
         case kGreatest:
         case kLeast:
         case kSafeAdd:
