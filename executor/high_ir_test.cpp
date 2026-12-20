@@ -6960,6 +6960,85 @@ TEST(HighProgramTest, ApplyAndJoinRejectIncompatiblePayloads) {
   EXPECT_FALSE(ImportHigh(input, {op}).Valid());
 }
 
+TEST(HighProgramTest, ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("semi_columns_" + RandomString()));
+  auto tx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "b", {Column("unused", ValueType::kVarChar),
+            Column("s", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const auto right = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value("a"), Value(2), Value(7)}),
+                               Row({Value("b"), Value(2), Value(7)}),
+                               Row({Value("c"), Value(2), Value()})});
+  const auto empty = std::make_shared<ValuesPlan>(schema, std::vector<Row>{});
+  auto make = [&](JoinKind kind, Plan build) {
+    std::vector<ColumnName> left_keys{ColumnName("a.x")},
+        right_keys{ColumnName("b.x")};
+    if (kind != JoinKind::kNullAwareAnti) {
+      left_keys.emplace_back("a.s");
+      right_keys.emplace_back("b.s");
+    }
+    return std::make_shared<ProductPlan>(Input("a"), left_keys, build,
+                                         right_keys, kind);
+  };
+  for (auto kind :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kNullAwareAnti}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    for (bool no_rows : {false, true}) {
+      auto join = make(kind, no_rows ? empty : right);
+      const auto high = ImportHigh(join);
+      ASSERT_SUCCESS(high.GetStatus());
+      const auto& root = high.Instructions().back();
+      ASSERT_TRUE(root.HasHashBuild());
+      EXPECT_FALSE(root.HasProbeFilter());
+      EXPECT_EQ(root.inputs[1].required,
+                (std::vector<uint8_t>{
+                    0,
+                    static_cast<uint8_t>(kind == JoinKind::kNullAwareAnti
+                                             ? 0
+                                             : LambColumnDemand::kValue),
+                    LambColumnDemand::kValue}));
+
+      for (bool projected : {false, true}) {
+        Plan query = join;
+        if (projected)
+          query = std::make_shared<ProjectionPlan>(
+              join, std::vector<ColumnName>{ColumnName("a.x")});
+        ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                              PipelineLowering::Lower(query, tx));
+        ASSERT_SUCCESS(graph.Verify());
+        PipelineExecutor exec(&tx, std::move(graph));
+        DataChunk batch;
+        std::vector<int64_t> actual;
+        while (exec.NextBatch(&batch)) {
+          ASSERT_EQ(batch.ColumnCount(), projected ? 1U : 3U);
+          for (size_t i = 0; i < batch.Size(); ++i)
+            actual.push_back(batch.RowAt(i)[projected ? 0 : 2].value.int_value);
+        }
+
+        ASSERT_SUCCESS(exec.GetStatus());
+        std::ranges::sort(actual);
+        std::vector<int64_t> expected;
+        if (no_rows && kind != JoinKind::kSemi) expected = {5, 7, 9};
+        if (!no_rows && kind == JoinKind::kSemi) expected = {7};
+        if (!no_rows && kind == JoinKind::kAnti) expected = {5, 9};
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+
+  const auto residual = make(JoinKind::kSemi, right);
+  residual->SetJoinNotes({}, BinaryExpressionExp(ColumnValueExp("b.unused"),
+                                                 BinaryOperation::kEquals,
+                                                 ConstantValueExp(Value("a"))));
+  const auto high = ImportHigh(residual);
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_EQ(
+      LambColumnDemand::Count(high.Instructions().back().inputs[1].required),
+      3U);
+}
+
 TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
   auto plan = std::make_shared<ProductPlan>(
       Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),

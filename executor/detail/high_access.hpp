@@ -58,6 +58,11 @@ struct HighScan {
                                              const Fallback& fallback) const;
 };
 struct HighJoin {
+  [[nodiscard]] bool OutputsLeftOnly() const {
+    return kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+           kind == JoinKind::kNullAwareAnti;
+  }
+
   std::vector<ColumnName> left_keys, right_keys;
   const Table* table{};
   const Index *index{}, *left_index{};

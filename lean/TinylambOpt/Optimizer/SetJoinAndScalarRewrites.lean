@@ -1111,6 +1111,20 @@ theorem total {α : Type} (classes : List α) (emit budget : α → Nat)
     simp only [List.map_cons, List.sum_cons]
     exact Nat.add_le_add (bounded k) ih
 
+/-- An existence join without a residual observes only the list of
+three-valued comparisons. Rebinding keys through a build projection
+preserves that entire list, including duplicates, NULLs and empty input.
+This applies to any left-only decision over those comparisons. -/
+theorem project_build_keys {L R P K : Type} (probe : List L) (build : List R)
+    (project : R → P) (original : R → K) (physical : P → K)
+    (preserved : ∀ r, physical (project r) = original r)
+    (compareKeys : L → K → Option Bool) (accept : List (Option Bool) → Bool) :
+    probe.filter (fun l => accept ((build.map project).map
+      (fun r => compareKeys l (physical r)))) =
+    probe.filter (fun l => accept (build.map
+      (fun r => compareKeys l (original r)))) := by
+  simp [List.map_map, Function.comp_def, preserved]
+
 end RowBounds
 
 end TinylambOpt

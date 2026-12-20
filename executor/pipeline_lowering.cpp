@@ -621,9 +621,6 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
   spec.build_left = prod.build_left;
-  spec.estimated_build_bytes = EstimateRowSetMemoryBytes(
-      spec.build_left ? prod.left_rows : prod.right_rows,
-      (spec.build_left ? left : right).ColumnCount(), 32);
   spec.estimated_probe_rows =
       std::max<size_t>(1, spec.build_left ? prod.right_rows : prod.left_rows);
   return spec;
@@ -2082,15 +2079,15 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
                                 ins.inputs[0].keys, ins.inputs[1].keys);
       const bool build_left = spec.build_left;
-      const bool use_semi = spec.semi_reduction &&
-                            (spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
-                             spec.kind == JK::kNullAwareAnti);
+      const bool left_only = prod->OutputsLeftOnly();
+      const bool use_semi = spec.semi_reduction && left_only;
       vector<size_t> left_layout, right_layout;
       auto lower_side = [&](bool left, LoweredStream* stream,
                             OocHashJoinSpec& join) -> Status {
         auto& layout = left ? left_layout : right_layout;
-        RETURN_IF_FAIL(lower.Input(stream, output_slots ? &layout : nullptr,
-                                   left ? 0 : 1));
+        const bool rebind = left_only ? !left : output_slots != nullptr;
+        RETURN_IF_FAIL(
+            lower.Input(stream, rebind ? &layout : nullptr, left ? 0 : 1));
         if (layout.empty()) return Status::kSuccess;
         auto& keys = left ? join.left_cols : join.right_cols;
         for (auto& key : keys) {
@@ -2102,6 +2099,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       };
       LoweredStream build_stream;
       RETURN_IF_FAIL(lower_side(build_left, &build_stream, spec));
+      spec.estimated_build_bytes = EstimateRowSetMemoryBytes(
+          build_left ? prod->left_rows : prod->right_rows,
+          build_stream.schema.ColumnCount(), 32);
       auto join_ctx = MakeHashState(graph, std::move(spec));
       const LambHashBuild build{id};
       join_ctx->publication = OocHashJoinContext::Publication{build};
@@ -2166,8 +2166,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             binding.probe_target = slots.Get(binding.probe_target);
         });
       const size_t lw = join_ctx->spec.left_schema.ColumnCount();
-      record_layout(left_layout, right_layout, join_ctx->spec.left_schema,
-                    join_ctx->spec.right_schema);
+      if (!left_only)
+        record_layout(left_layout, right_layout, join_ctx->spec.left_schema,
+                      join_ctx->spec.right_schema);
       const bool pass_probe = !use_semi || join_ctx->semi_probe_rescan;
       const bool lifted_inner_residual = ins.predicate &&
                                          ins.Join()->kind == JK::kInner &&

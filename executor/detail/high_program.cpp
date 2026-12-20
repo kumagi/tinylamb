@@ -2028,11 +2028,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         const size_t rsrc = n.inputs[1].producer;
         const size_t lwidth = nodes_[lsrc].schema.ColumnCount();
         const size_t rwidth = nodes_[rsrc].schema.ColumnCount();
-        const bool is_semi_or_anti =
-            (n.Join()->kind == JoinKind::kSemi ||
-             n.Join()->kind == JoinKind::kAnti ||
-             n.Join()->kind == JoinKind::kNullAwareAnti);
-        if (is_semi_or_anti) {
+        if (n.Join()->OutputsLeftOnly()) {
           if (n.schema.ColumnCount() == lwidth) {
             cur = guaranteed[lsrc];
           }
@@ -2390,9 +2386,8 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       }
     } else if (const auto& join = n.Join(); join && n.inputs.size() == 2) {
       const auto& left = facts[n.inputs.front().producer];
-      if (join->kind == JoinKind::kSemi || join->kind == JoinKind::kAnti ||
-          join->kind == JoinKind::kNullAwareAnti ||
-          join->kind == JoinKind::kMark || join->kind == JoinKind::kSingle) {
+      if (join->OutputsLeftOnly() || join->kind == JoinKind::kMark ||
+          join->kind == JoinKind::kSingle) {
         out.upper_bound = left.upper_bound;
         out.snapshot_source = left.snapshot_source;
       }
@@ -2900,6 +2895,19 @@ void HighProgram::Propagate(LambOp& node) {
       return;
     }
     case HighOp::kJoin: {
+      if (node.HasHashBuild() && node.Join()->OutputsLeftOnly()) {
+        const auto& build = node.inputs[1];
+        if (node.Join()->build_left || node.predicate ||
+            !node.regions.empty() || node.live.size() != in.size() ||
+            node.inputs.front().keys.size() != build.keys.size())
+          break;
+        // The probe retains its positional ABI. The build contributes
+        // existence (including NULL evidence), never a payload column.
+        All(in);
+        for (auto key : build.keys)
+          node.inputs[1].required[key] |= LambColumnDemand::kValue;
+        return;
+      }
       if (node.inputs.size() != 2 ||
           (node.Join()->kind != JoinKind::kInner &&
            node.Join()->kind != JoinKind::kLeftOuter &&
