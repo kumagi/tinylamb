@@ -1385,6 +1385,7 @@ struct StageTask {
 };
 
 struct StageFrame {
+  std::chrono::steady_clock::time_point started;
   PipelineContext* ctx{};
   PipelineStageState* stage{};
   std::optional<JitBatchKernel> local;
@@ -1572,7 +1573,8 @@ bool PipelineExecutor::ThreadRuntimeProfiling() noexcept {
 
 void PipelineExecutor::EnterStage(std::optional<OocQueryScope>& scope,
                                   size_t ordinal) const {
-  if (stage_metrics_) scope.emplace(&stage_metrics_[ordinal], &ctx_->grant);
+  if (stage_metrics_)
+    scope.emplace(&stage_metrics_[ordinal].movement, &ctx_->grant);
 }
 
 Status PipelineExecutor::ExecuteBlockingStages(
@@ -1582,7 +1584,9 @@ Status PipelineExecutor::ExecuteBlockingStages(
   // need not have assigned diagnostic IDs to its stages.
   const auto first = static_cast<size_t>(group.data() - stages_.data());
   std::vector<StageFrame> frames(group.size());
+  using Clock = std::chrono::steady_clock;
   auto open = [&](StageFrame& frame) {
+    if (stage_metrics_) frame.started = Clock::now();
     PipelineEvaluationContext eval(ctx_.get());
     ScopedThreadEvaluationContext guard(ctx_->subquery_executor ? &eval
                                                                 : nullptr);
@@ -1598,7 +1602,21 @@ Status PipelineExecutor::ExecuteBlockingStages(
     PipelineEvaluationContext eval(ctx_.get());
     ScopedThreadEvaluationContext guard(ctx_->subquery_executor ? &eval
                                                                 : nullptr);
-    RETURN_IF_FAIL(frame.Finish());
+    const auto before = stage_metrics_ ? Clock::now() : Clock::time_point{};
+    const Status status = frame.Finish();
+    if (stage_metrics_) {
+      // The last lane owns Finish. Include scheduling gaps once, even when
+      // a continuation migrated between workers.
+      const auto end = Clock::now();
+      auto& metrics = stage_metrics_[first + frame.open.stage];
+      using namespace std::chrono;
+      metrics.finish_ns.store(duration_cast<nanoseconds>(end - before).count(),
+                              std::memory_order_relaxed);
+      metrics.elapsed_ns.store(
+          duration_cast<nanoseconds>(end - frame.started).count(),
+          std::memory_order_release);
+    }
+    RETURN_IF_FAIL(status);
     {
       std::scoped_lock lock(stage_meta_mu_);
       ctx_->effective_dop = std::max(ctx_->effective_dop, frame.dop);
@@ -2019,7 +2037,7 @@ Status PipelineExecutor::Initialize() {
   }
 
   if (graph_.capture_explain || ThreadRuntimeProfiling())
-    stage_metrics_ = std::make_unique<OocQueryMetrics[]>(stages_.size());
+    stage_metrics_ = std::make_unique<StageMetrics[]>(stages_.size());
   const bool has_blocking_stage =
       stages_.size() > 1 ||
       (!stages_.empty() && stages_.back().sink != nullptr);
@@ -2383,7 +2401,13 @@ static void ExplainCompaction(std::ostream& out,
 void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
   if (!stage_metrics_) return;
   for (size_t i = 0; i < stages_.size(); ++i) {
-    const auto m = stage_metrics_[i].Snapshot();
+    const auto& metrics = stage_metrics_[i];
+    const auto elapsed = metrics.elapsed_ns.load(std::memory_order_acquire);
+    if (elapsed >= 0)
+      out << " stage_time[" << i << "]{ elapsed_ns=" << elapsed
+          << " finish_ns=" << metrics.finish_ns.load(std::memory_order_relaxed)
+          << " }";
+    const auto m = metrics.movement.Snapshot();
     if (!(m.spill_bytes || m.row_conversions || m.decoded_bytes ||
           m.tlcs_requested_bytes || m.tlcs_pread_bytes || m.copied_bytes ||
           m.spill_repartition_bytes || m.max_partition_depth ||

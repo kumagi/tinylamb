@@ -292,7 +292,13 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       constexpr size_t batches = 34 + 51 + 68;
       EXPECT_EQ(exec.Metrics().ooc.decoded_bytes, batches * 6);
       const auto report = exec.ExplainPipeline();
+      EXPECT_EQ(report.find("stage_time[3]"), std::string::npos);
       for (const auto& stage : stages) {
+        const auto timing = report.find(
+            "stage_time[" + std::to_string(stage->stage) + "]{ elapsed_ns=");
+        ASSERT_NE(timing, std::string::npos) << report;
+        EXPECT_LT(report.find(" finish_ns=", timing),
+                  report.find(" }", timing));
         EXPECT_NE(
             report.find("stage_io[" + std::to_string(stage->stage) +
                         "]{ rows=" + std::to_string(batches) + " decoded=" +

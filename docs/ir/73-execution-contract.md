@@ -259,6 +259,8 @@ FULL OUTER JOIN の `RowPosition` は左入力の位置を表す。右だけが�
 
 `OocQueryScope` は実体化とコピーの計測として `selection_compactions` / `compacted_rows` / `compacted_bytes`（`DataChunk::MaterializeSelection` の出力バッファの使用バイト数）、`copied_bytes`（バッチの Gather、結合 Gather、Slice で増えた出力バッファの使用バイト数）、`row_conversions`（`DataChunk::RowAt` の変換行数）を集計し、EXPLAIN ANALYZE と Dump では未計測の項目をゼロ表示しない。コピーのうち行対応を解決して書き込んだ分が `materialized_bytes`、そのうち選択を詰めた分が `compacted_bytes` で、これらの数値は加算しない。列の値・文字列スライス・辞書コード・NULL ビットマップと行位置が対象で、共用する辞書本体、文字列の参照先、未使用の予約容量は含めない。`decoded_bytes` は TLCS のブロック列のデコードで生成した数値、辞書コード、文字列本体、終端オフセット、NULL 配列の使用バイト数。選択行だけをデコードした場合も生成したバッファを数える。キャッシュヒット、圧縮入力の読み込み量、単一行取得の Value は含めない。各値は対象ステートメントとその子フレームで累積する。
 
+ブロッキング段が確定処理から戻ったとき、プロファイルまたは EXPLAIN 記録が有効なら `stage_time[序数]` を表示する。`elapsed_ns` は Open の開始から Finish の終了までの経過時間、`finish_ns` はそのうち Finish に費やした時間で、単位はナノ秒。再開待ちを含み、同時進行した段の時間は重なるため合計して文の実行時間にはできない。消費側が駆動するルート出力には付けない。
+
 EXPLAIN の記録または実行時プロファイルを有効にすると、実行ごとに `stage_io[序数]` を作る。表示は非ゼロ項目に限り、`rows` は行変換回数、`decoded`、`copied`、`spill`、`repartition` はそれぞれ復号、コピー、退避書込、再分割のバイト数、`depth` は最大再分割深度、`reclaims` と `reclaimed` は回収回数とバイト数を示す。各ステージの開始、再開、確定、ルート出力を担当するタスクのスコープで記録し、同時実行中の別タスクは含めない。入れ子の実行は呼び出し側にも含むため、文全体には既存の集計値を用いる。
 
 全 10 種のパイプラインシンク（`OocSortSink`、`OocDistinctSink`、`OocGroupAggSink`、`OocSemiProbeIntakeSink`、`OocHashBuildSink`、`OocTransferFilterBuildSink`、`OocWindowSink`、`OocSetOpInputSink`、`OocCrossJoinBuildSink`、`OocSharedCteSink`）は選択付き入力を受け入れる。

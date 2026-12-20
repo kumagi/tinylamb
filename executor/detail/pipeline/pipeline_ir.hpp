@@ -843,7 +843,12 @@ class PipelineExecutor final : public ExecutorBase {
   std::shared_ptr<const PipelineFrame> frame_;
   std::vector<PipelineStageState> stages_;
   // Execution-local, indexed by ordinal even for graphs without diagnostic IDs.
-  std::unique_ptr<OocQueryMetrics[]> stage_metrics_;
+  struct StageMetrics {
+    OocQueryMetrics movement;
+    std::atomic<int64_t> elapsed_ns{-1};
+    std::atomic<int64_t> finish_ns{};
+  };
+  std::unique_ptr<StageMetrics[]> stage_metrics_;
   void ExplainStageMovement(std::ostream& out) const;
   void EnterStage(std::optional<OocQueryScope>& scope, size_t ordinal) const;
   SharedCteStates shared_cte_states_;
