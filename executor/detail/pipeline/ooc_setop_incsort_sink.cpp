@@ -287,14 +287,45 @@ struct SetRowPrefixHash {
     return SplitMix64(static_cast<uint64_t>(value));
   }
 
+  // The group index can use a lossless integer tuple in its existing hash
+  // word. Column types are fixed within the table (widening drains it).
+  // Leave negative bit patterns, NULL and oversized fields to full equality.
+  static constexpr uint64_t kExact = uint64_t{1} << 63;
+  template <typename Read>
+  static uint64_t Pack(size_t width, Read read) {
+    if (!width || width > 63) return 0;
+    const unsigned bits = 63 / width;
+    uint64_t packed = 0;
+    for (size_t i = 0; i < width; ++i) {
+      const uint64_t value = read(i);
+      if (value >> bits) return 0;
+      packed = (packed << bits) | value;
+    }
+    return kExact | packed;
+  }
+
+  uint64_t GroupKey(const Row& row) const {
+    const auto packed = Pack(cols, [&](size_t i) -> int64_t {
+      const auto& v = row[i];
+      return v.type == ValueType::kInt64 || v.type == ValueType::kDate
+                 ? v.value.int_value
+                 : -1;
+    });
+    return packed ? packed : ((*this)(row) & ~kExact);
+  }
+
   static uint64_t HashIntegers(std::span<const UnifiedVectorFormat> keys,
                                size_t r) {
+    const auto packed = Pack(keys.size(), [&](size_t i) {
+      return keys[i].IsNull(r) ? int64_t{-1} : keys[i].IntAt(r);
+    });
+    if (packed) return packed;
     uint64_t seed = keys.size();
     for (const auto& key : keys) {
       seed = HashCombine64(seed, key.IsNull(r) ? std::hash<Value>{}(Value())
                                                : Integer(key.IntAt(r)));
     }
-    return seed;
+    return seed & ~kExact;
   }
 
   size_t operator()(const Row& row) const {
@@ -412,10 +443,14 @@ struct SetOpGroupTable {
     FreeVec(entries);
   }
 
+  static size_t Bucket(uint64_t key, size_t mask) {
+    return (key & SetRowPrefixHash::kExact ? SplitMix64(key) : key) & mask;
+  }
+
   static size_t FindEmpty(const std::vector<uint32_t>& s,
                           uint64_t hash) noexcept {
     const size_t mask = s.size() - 1;
-    size_t pos = static_cast<size_t>(hash) & mask;
+    size_t pos = Bucket(hash, mask);
     while (s[pos] != kEmpty) {
       pos = (pos + 1) & mask;
     }
@@ -426,10 +461,11 @@ struct SetOpGroupTable {
   bool Accumulate(uint64_t hash, size_t src_idx, Matches matches) {
     if (slots.empty()) return false;
     const size_t mask = slots.size() - 1;
-    for (size_t pos = static_cast<size_t>(hash) & mask; slots[pos] != kEmpty;
+    for (size_t pos = Bucket(hash, mask); slots[pos] != kEmpty;
          pos = (pos + 1) & mask) {
       const uint32_t idx = slots[pos];
-      if (hashes[idx] == hash && matches(entries[idx].row)) {
+      if (hashes[idx] == hash &&
+          ((hash & SetRowPrefixHash::kExact) || matches(entries[idx].row))) {
         ++entries[idx].counts[src_idx];
         return true;
       }
@@ -441,7 +477,7 @@ struct SetOpGroupTable {
   StatusOr<bool> AddRow(Row&& row, size_t src_idx, size_t budget,
                         OptCache& opt_cache, size_t* charged,
                         std::optional<uint64_t> probed = std::nullopt) {
-    const uint64_t hash = probed ? *probed : hasher(row);
+    const uint64_t hash = probed ? *probed : hasher.GroupKey(row);
     if (!probed && Accumulate(hash, src_idx, [&](const Row& stored) {
           return SameSetRow(stored, row, width, hasher.ci);
         }))

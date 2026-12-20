@@ -689,6 +689,42 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(Status::kSuccess, txn.txn_.Abort());
 }
 
+TEST(PipelineP3bTest, SetGroupsMatchPackedKeysAcrossRowAndBatchInputs) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  OocSetOpCoordinator coord(SetOperationKind::kIntersectAll, schema,
+                            {schema, schema});
+  DataChunk left(schema), right(schema);
+  for (int i = 0; i < 80; ++i) {
+    left.Append(Row({Value(i), Value(i)}));
+    right.Append(Row({Value(i), Value(i)}));
+    right.Append(Row({Value(i), Value((int64_t{1} << 31) + i)}));
+  }
+  left.Append(Row({Value(0), Value()}));
+  left.Append(Row({Value(1), Value(int64_t{1} << 31)}));
+  right.Append(Row({Value(0), Value()}));
+  right.Append(Row({Value(1), Value(int64_t{1} << 31)}));
+
+  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
+  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        coord.Finalize(&ctx));
+  ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+
+  DataChunk out;
+  size_t seen = 0;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &out, 16));
+    if (!got) break;
+    for (size_t i = 0; i < out.Size(); ++i) {
+      ASSERT_LT(seen, left.Size());
+      EXPECT_EQ(out.RowAt(i), left.RowAt(seen++));
+    }
+  }
+  EXPECT_EQ(seen, left.Size());
+}
+
 TEST(PipelineP3bTest, SetGroupsProbeSelectedAndConstantKeysBeforeCopying) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kDate)});
