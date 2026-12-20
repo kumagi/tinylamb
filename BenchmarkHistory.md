@@ -6,6 +6,38 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Native numeric builtins and shared scalar fallback
+
+We compared 5d582fd6 to b2e82f85 using the native SF1 protocol below.
+All 22 TPC-H outputs matched at both thread counts and neither build
+spilled. All four aggregate performance gates passed. The 8T geometric
+mean regressed despite nearly unchanged summed latency.
+
+| Threads | Old ms | New ms | Geomean ratio | Median | p90 | Wins | Drop best | Peak RSS KiB old / new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3628.98 | 3604.38 | 0.998 | 0.991 | 1.044 | 14/22 | 1.001 | 1449916 / 1480656 |
+| 8 | 697.02 | 696.51 | 1.019 | 0.989 | 1.200 | 12/22 | 1.035 | 1455112 / 1440912 |
+
+At 8T Q11 took 1.58x as long in the suite. In isolation the median of
+24 warm samples per build rose from 2.866 to 3.675 ms. A longer repeat
+with 192 warm samples per build gave 3.324 to 3.475 ms. All 741 rows
+matched. Both builds used the same 11 stages. Background load on this
+shared host varied, including an OOC replay during the suite.
+The six-query SQL session lane at 250k rows gave sum ratios of 1.02 and
+0.95 at 1T and 8T. Reversing build order gave 0.96 and 0.99.
+
+The following separate 4T diagnostic used ten warm samples per build.
+Median execution fell from 600.69 to 30.91 ms. All 24 outputs including
+cold runs matched. The profile showed 5861 fused aggregate batches in
+one invocation, up from zero. Generated IR included population count and
+checked addition.
+
+```sql
+SELECT SUM(ABS(l_orderkey - 100)), SUM(SAFE_ADD(l_orderkey, l_linenumber)),
+       SUM(BIT_COUNT(l_orderkey)), SUM(SIGN(l_linenumber - 3))
+FROM lineitem;
+```
+
 ## 2026-12-20 — LambIR text casts and signed integer DIV and MOD
 
 Compared e1e167ac to 5d582fd6 with the native SF1 protocol below, including
