@@ -2088,6 +2088,18 @@ extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
   }
 }
 
+// Classify the current frame once per invocation. Exact patterns consume
+// the whole literal, prefixes omit the trailing '%' bytes. No validation
+// errors here: an invalid pattern is a SQL error only on an active lane.
+extern "C" uint64_t TinylambBindLike(const int64_t* body) noexcept {
+  using enum LiteralLikePattern::Kind;
+  const auto compiled =
+      LiteralLikePattern::Compile(LambScalar::LiteralText(body));
+  if (compiled && (compiled->kind == kExact || compiled->kind == kPrefix))
+    return compiled->literal.size();
+  return UINT64_MAX;
+}
+
 // Bits 0 and 1 of literal_mask distinguish frame-relative text from
 // borrowed column slices. 0/1 are results, 2 requests ordered replay,
 // and 3 is a SQL error that the enclosing expression may handle.
@@ -2145,12 +2157,14 @@ Val* EmitCharacterCount(IrUnit& u, SliceViewIr text) {
 }
 
 Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
-                    bool suffix) {
+                    bool suffix, Val* exact = nullptr) {
   auto* fn = u.b.GetInsertBlock()->getParent();
   auto* compare = u.BB(fn, "affix.compare");
   auto* miss = u.BB(fn, "affix.miss");
   auto* done = u.BB(fn, "affix.done");
-  CBr(u, u.Ule(needle.length, text.length), compare, miss);
+  auto* fits = u.Ule(needle.length, text.length);
+  if (exact) fits = u.Sel(exact, u.Eq(needle.length, text.length), fits);
+  CBr(u, fits, compare, miss);
   SetIP(u, compare);
   auto* start = suffix
                     ? Gep(u, u.i8, text.data, u.Sub(text.length, needle.length))
@@ -2400,9 +2414,26 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     u.Store(u.I64(0), call_result);
   }
   auto* overflow = u.BB(fn, "overflow");
-  auto bind_sets = [&](const LambScalar& program, Val* literals) {
-    vector<Val*> sets;
+  auto literal_like = [](const LambScalar& program,
+                         const LambScalar::Inst& inst) {
+    return inst.kind == LambScalar::Kind::kBinary &&
+           LambScalar::IsLike(inst.op) &&
+           program.code[inst.rhs].kind == LambScalar::Kind::kLiteral;
+  };
+  // IN and literal LIKE consume their invocation-local bindings in SSA order.
+  auto bind_invariants = [&](const LambScalar& program, Val* literals) {
+    vector<Val*> invariants;
     for (const auto& inst : program.code) {
+      if (literal_like(program, inst)) {
+        auto* sig = llvm::FunctionType::get(u.i64, {u.ptr}, false);
+        auto* callee = u.b.CreateIntToPtr(
+            u.I64(reinterpret_cast<uintptr_t>(&TinylambBindLike)), u.ptr);
+        auto* offset =
+            u.LoadAt(u.i64, literals, u.I64(program.code[inst.rhs].lhs));
+        invariants.push_back(
+            u.b.CreateCall(sig, callee, {Gep(u, u.i64, literals, offset)}));
+        continue;
+      }
       if (inst.kind != LambScalar::Kind::kInSet) continue;
       auto* sig = llvm::FunctionType::get(u.ptr, {u.ptr, u.i32, u.i32}, false);
       auto* callee = u.b.CreateIntToPtr(
@@ -2414,13 +2445,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       auto* valid = u.BB(fn, "bound_in");
       CBr(u, u.b.CreateIsNull(set), overflow, valid);
       SetIP(u, valid);
-      sets.push_back(set);
+      invariants.push_back(set);
     }
-    return sets;
+    return invariants;
   };
   auto* filter_literals = fn->getArg(packed ? 1 : 4);
-  const auto filter_sets =
-      filter ? bind_sets(*filter, filter_literals) : vector<Val*>{};
+  const auto filter_invariants =
+      filter ? bind_invariants(*filter, filter_literals) : vector<Val*>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
   static_assert(sizeof(Output) == 4 * sizeof(void*) &&
@@ -2429,7 +2460,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 offsetof(Output, nulls) == 3 * sizeof(void*));
   struct Binding {
     Val *inputs, *literals, *values, *nulls;
-    vector<Val*> sets;
+    vector<Val*> invariants;
   };
   vector<Binding> bindings;
   bindings.reserve(programs.size());
@@ -2439,7 +2470,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     };
     auto* literals = field(1);
     bindings.push_back({field(0), literals, field(2), field(3),
-                        bind_sets(*programs[i], literals)});
+                        bind_invariants(*programs[i], literals)});
   }
   using Column = JitInt64Kernels::Impl::PackedColumn;
   static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
@@ -2458,7 +2489,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   field(u.i64, 3), field(u.i64, 4), field(u.i64, 5)};
   }
   auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
-                      span<Val* const> sets, Val* physical,
+                      span<Val* const> invariants, Val* physical,
                       const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr) {
     struct Checked {
@@ -2833,8 +2864,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         case kInSet: {
           const auto& child = values[inst.lhs];
-          auto* set = sets.front();
-          sets = sets.subspan(1);
+          auto* set = invariants.front();
+          invariants = invariants.subspan(1);
           auto* hit = u.IfElse(
               call_active(child.value.is_null, child.failed), "probe_in",
               [&]() -> Val* {
@@ -2902,17 +2933,36 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 (program.code[inst.rhs].kind == kLiteral ? 2 : 0);
             const bool distinct = LambScalar::IsDistinct(inst.op);
             const auto compare = distinct ? BO::kEquals : inst.op;
+            auto runtime_compare = [&]() -> Val* {
+              auto* sig = llvm::FunctionType::get(
+                  u.i64, {u.i32, u.i32, u.ptr, u.ptr}, false);
+              auto* callee = u.b.CreateIntToPtr(
+                  u.I64(reinterpret_cast<uintptr_t>(&TinylambCompareText)),
+                  u.ptr);
+              return u.b.CreateCall(sig, callee,
+                                    {u.I32(static_cast<uint32_t>(compare)),
+                                     u.I32(mask), lhs.bits, rhs.bits});
+            };
+            Val* like_length = nullptr;
+            if (literal_like(program, inst)) {
+              like_length = invariants.front();
+              invariants = invariants.subspan(1);
+            }
             auto* result = u.IfElse(
                 active, "compare_text",
                 [&]() -> Val* {
-                  auto* sig = llvm::FunctionType::get(
-                      u.i64, {u.i32, u.i32, u.ptr, u.ptr}, false);
-                  auto* callee = u.b.CreateIntToPtr(
-                      u.I64(reinterpret_cast<uintptr_t>(&TinylambCompareText)),
-                      u.ptr);
-                  return u.b.CreateCall(sig, callee,
-                                        {u.I32(static_cast<uint32_t>(compare)),
-                                         u.I32(mask), lhs.bits, rhs.bits});
+                  if (!like_length) return runtime_compare();
+                  return u.IfElse(
+                      u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",
+                      runtime_compare, [&]() -> Val* {
+                        auto text = EmitSliceView(u, lhs.bits, mask & 1);
+                        auto pattern = EmitSliceView(u, rhs.bits, true);
+                        auto* hit = EmitAffixMatch(
+                            u, text, {like_length, pattern.data}, false,
+                            u.Eq(like_length, pattern.length));
+                        return compare == BO::kNotLike ? u.Xor(hit, u.I64(1))
+                                                       : hit;
+                      });
                 },
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
@@ -2994,7 +3044,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         for (size_t i = 0; i < programs.size(); ++i) {
           const auto& out = bindings[i];
           auto result = evaluate(*programs[i], out.inputs, out.literals,
-                                 out.sets, physical);
+                                 out.invariants, physical);
           if (LambScalar::SliceInput(programs[i]->code.back().type))
             result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
           u.StoreAt(u.i64, result.bits, out.values, cursor[0]);
@@ -3028,7 +3078,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
       }
       auto test = evaluate(*filter, packed ? nullptr : fn->getArg(3),
-                           filter_literals, filter_sets, physical,
+                           filter_literals, filter_invariants, physical,
                            packed ? decoded.data() : nullptr, invalid_code);
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {

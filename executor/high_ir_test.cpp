@@ -1265,6 +1265,99 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
       schema));
 }
 
+TEST(HighProgramTest, LikeKernelRebindsExactPrefixAndEscapedPatterns) {
+  using Op = BinaryOperation;
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  const Schema schema("t", {Column("s", ValueType::kVarChar),
+                            Column("p", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s"), p = ColumnValueExp("t.p");
+  const std::string nul("z\0x", 3);
+  const std::string key = "あいうえ" + nul;
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value("bad\\")}));
+  input.Append(Row({Value(""), Value("")}));
+  input.Append(Row({Value("あ%"), Value(R"(あ\%)")}));
+  input.Append(Row({Value("あ_"), Value(R"(あ\_%)")}));
+  input.Append(Row({Value(std::string(key)), Value(key + "%")}));
+  input.Append(Row({Value(key + "!"), Value("あ%_")}));
+  input.Append(Row({Value("bad"), Value("bad\\")}));
+  input.Append(Row({Value("あいうえ"), Value()}));
+  input.Append(Row({Value(std::string(nul)), Value("z_x")}));
+  const std::vector<uint32_t> order{5, 7, 3, 8, 0, 4, 2, 1, 4};
+  const auto zero = ConstantValueExp(Value(0));
+  auto recover = [&](const Expression& predicate) {
+    auto result =
+        FunctionCallExp("if", {predicate, ConstantValueExp(Value(1)), zero});
+    return FunctionCallExp("iferror", {result, ConstantValueExp(Value(-1))});
+  };
+  for (auto op : {Op::kLike, Op::kNotLike}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    const auto dynamic = BinaryExpressionExp(s, op, p);
+    CheckBuiltinStage(schema, input, dynamic, order, {6});
+    auto all = order;
+    all.push_back(6);
+    CheckBuiltinStage(schema, input, recover(dynamic), all, {});
+    const auto skip =
+        BinaryExpressionExp(s, Op::kEquals, ConstantValueExp(Value("bad")));
+    CheckBuiltinStage(schema, input,
+                      BinaryExpressionExp(skip, Op::kOr, dynamic), all, {});
+
+    const auto compare = [&](const std::string& pattern) {
+      return BinaryExpressionExp(s, op,
+                                 ConstantValueExp(Value(std::string(pattern))));
+    };
+    const auto invalid = compare("bad\\");
+    CheckBuiltinStage(schema, input, invalid, {0}, {1, 6});
+    CheckBuiltinStage(schema, input, recover(invalid), all, {});
+    if (!JitInt64Kernels::Available()) continue;
+    for (bool mixed : {false, true}) {
+      SCOPED_TRACE(mixed);
+      const auto projection = [&](const std::string& pattern) {
+        if (!mixed) return compare(pattern);
+        const auto member = InExpressionExp(
+            s, {ConstantValueExp(Value(std::string(pattern))),
+                ConstantValueExp(Value("bad")), ConstantValueExp(Value("あ%")),
+                ConstantValueExp(Value("other"))});
+        return BinaryExpressionExp(member, Op::kAnd, compare(pattern));
+      };
+      const auto stage = LambProjectionStage::Match(0, projection(key), schema);
+      ASSERT_TRUE(stage);
+      auto kernel = JitInt64Kernels::CompileStage(stage->program);
+      ASSERT_TRUE(kernel);
+      auto selected = input;
+      selected.SetSelection(all);
+      std::vector<LambScalar::Input> views;
+      ASSERT_TRUE(BindStageInputs(selected, *stage, views));
+      std::vector<int64_t> bits(all.size());
+      std::vector<uint8_t> nulls(all.size());
+      for (const auto& pattern : std::vector<std::string>{
+               key, key + "%", "", "%", "あいうえ", "あいうえ%", nul, nul + "%",
+               R"(あ\%)", "_%", "bad\\", key}) {
+        SCOPED_TRACE(pattern);
+        const auto expr = projection(pattern);
+        LambProjectionStage::Bound bound{};
+        ASSERT_EQ(LambProjectionStage::Match(0, expr, schema, &bound.literals),
+                  stage);
+
+        const auto count =
+            kernel->RunStage(views.data(), bound.literals.data(), all.data(),
+                             all.size(), bits.data(), nulls.data());
+
+        if (pattern == "bad\\") {
+          EXPECT_EQ(count, UINT64_MAX);
+          continue;
+        }
+        ASSERT_EQ(count, all.size());
+        for (size_t i = 0; i < all.size(); ++i) {
+          ASSIGN_OR_ASSERT_FAIL(Value, ast,
+                                expr->TryEvaluate(selected.RowAt(i), schema));
+          EXPECT_EQ(nulls[i] ? Value() : Value(bits[i]), ast) << i;
+        }
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, LengthStageCountsSelectedUtf8AndRawBytesLikeAst) {
   using enum ScalarFunctionId;
   const Schema schema(
