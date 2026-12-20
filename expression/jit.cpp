@@ -2106,6 +2106,77 @@ extern "C" uint64_t TinylambCompareText(uint32_t operation,
   return 2;
 }
 
+// Literal frame slots and borrowed StringSlice descriptors have different
+// layouts. Resolve both from this invocation's binding, only on active lanes.
+struct SliceViewIr {
+  Val* length;
+  Val* data;
+};
+SliceViewIr EmitSliceView(IrUnit& u, Val* slot, bool literal) {
+  if (literal) return {u.Load(u.i64, slot), Gep(u, u.i64, slot, u.I64(1))};
+  static_assert(offsetof(StringSlice, length) == 0);
+  auto* length = u.Z64(u.Load(u.i32, slot));
+  auto* prefix = Gep(u, u.i8, slot, u.I64(offsetof(StringSlice, prefix)));
+  auto* tail = Gep(u, u.i8, slot, u.I64(offsetof(StringSlice, tail)));
+  return {length, u.Sel(u.Ule(length, u.I64(StringSlice::kInlineLimit)), prefix,
+                        u.Load(u.ptr, tail))};
+}
+
+// Match Utf8CodePointCountSwar, including malformed continuation bytes.
+// Neither the word loop nor the tail assumes padding after borrowed bytes.
+Val* EmitCharacterCount(IrUnit& u, SliceViewIr text) {
+  auto* fn = u.b.GetInsertBlock()->getParent();
+  auto* end = u.And(text.length, u.I64(~uint64_t{7}));
+  auto words = u.ForLoop(
+      fn, u.I64(0), end, u.I64(8), {text.length}, nullptr, "utf8.words",
+      [&](Val* i, const auto& count) {
+        auto* w = u.Load(u.i64, Gep(u, u.i8, text.data, i), 1);
+        auto* cont = u.And(u.And(w, u.Not(u.Shl(w, u.I64(1)))),
+                           u.I64(0x8080808080808080ULL));
+        auto* n = u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {cont});
+        return array{u.Sub(count[0], n)};
+      });
+  return u.ForLoop(fn, end, text.length, u.I64(1), words, nullptr, "utf8.tail",
+                   [&](Val* i, const auto& count) {
+                     auto* c = u.LoadAt(u.i8, text.data, i);
+                     auto* cont = u.Eq(u.And(c, I8(u, 0xc0)), I8(u, 0x80));
+                     return array{u.Sub(count[0], u.Z64(cont))};
+                   })[0];
+}
+
+Val* EmitAffixMatch(IrUnit& u, SliceViewIr text, SliceViewIr needle,
+                    bool suffix) {
+  auto* fn = u.b.GetInsertBlock()->getParent();
+  auto* compare = u.BB(fn, "affix.compare");
+  auto* miss = u.BB(fn, "affix.miss");
+  auto* done = u.BB(fn, "affix.done");
+  CBr(u, u.Ule(needle.length, text.length), compare, miss);
+  SetIP(u, compare);
+  auto* start = suffix
+                    ? Gep(u, u.i8, text.data, u.Sub(text.length, needle.length))
+                    : text.data;
+  auto* end = u.And(needle.length, u.I64(~uint64_t{7}));
+  auto check = [&](Ty* type, Val* first, Val* last, unsigned stride) {
+    u.ForLoop(fn, first, last, u.I64(stride), {}, nullptr, "affix",
+              [&](Val* i, const auto&) {
+                auto* left = u.Load(type, Gep(u, u.i8, start, i), 1);
+                auto* right = u.Load(type, Gep(u, u.i8, needle.data, i), 1);
+                auto* next = u.BB(fn, "affix.next");
+                CBr(u, u.Eq(left, right), next, miss);
+                SetIP(u, next);
+                return array<Val*, 0>{};
+              });
+  };
+  check(u.i64, u.I64(0), end, 8);
+  check(u.i8, end, needle.length, 1);
+  auto* hit = u.b.GetInsertBlock();
+  Br(u, done);
+  SetIP(u, miss);
+  Br(u, done);
+  SetIP(u, done);
+  return u.Phi2(u.i64, u.I64(1), hit, u.I64(0), miss);
+}
+
 // Each supported result is nonnegative. Reserve -1 for a SQL error and
 // -2 for ordered replay of a failed runtime invocation.
 extern "C" int64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
@@ -2672,10 +2743,31 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 active, "slice_builtin",
                 [&]() -> Val* {
                   auto* slice = arg.value.bits;
-                  if (LambScalar::ByteLength(inst.builtin, source)) {
-                    if (flags & 1) return u.Load(u.i64, slice);
-                    return u.b.CreateZExt(u.Load(u.i32, slice), u.i64);
+                  using enum ScalarFunctionId;
+                  auto text = EmitSliceView(u, slice, flags & 1);
+                  if (LambScalar::ByteLength(inst.builtin, source))
+                    return text.length;
+                  if (inst.builtin == kLength || inst.builtin == kCharLength ||
+                      inst.builtin == kCharacterLength)
+                    return EmitCharacterCount(u, text);
+                  if (inst.builtin == kAscii) {
+                    return u.IfElse(
+                        u.Eq(text.length, u.I64(0)), "ascii.empty",
+                        [&] { return u.I64(0); },
+                        [&]() -> Val* {
+                          auto* byte = u.Z64(u.Load(u.i8, text.data));
+                          return source == ValueType::kBytes
+                                     ? byte
+                                     : u.Sel(u.Ult(byte, u.I64(128)), byte,
+                                             u.I64(U64(-1)));
+                        });
                   }
+                  if (inst.builtin == kStartsWith || inst.builtin == kEndsWith)
+                    return EmitAffixMatch(
+                        u, text,
+                        EmitSliceView(u, values[inst.rhs].value.bits,
+                                      flags & 2),
+                        inst.builtin == kEndsWith);
                   auto* sig = llvm::FunctionType::get(
                       u.i64, {u.i32, u.i32, u.ptr, u.ptr}, false);
                   auto* callee = u.b.CreateIntToPtr(
