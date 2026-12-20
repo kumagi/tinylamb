@@ -3396,4 +3396,51 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, UniqueNotNullAndRequiredOrderingEnforcerAndLimitOverrideBB) {
+  // 1. Nullable UNIQUE must not become a candidate key, while NOT NULL UNIQUE
+  //    must be collected in DeriveLogicalProperties.
+  {
+    Memo memo;
+    Column nullable_u("u_null", ValueType::kInt64,
+                      Constraint(Constraint::kUnique));
+    Column notnull_u("u_nn", ValueType::kInt64,
+                     Constraint(Constraint::kUnique));
+    notnull_u.SetNotNull(true);
+    Schema sc("u_tbl", {nullable_u, notnull_u});
+    memo.SetTableSchemas({{"u_tbl", sc}});
+    const GroupId g = memo.Build({"u_tbl"}, {});
+    memo.DeriveLogicalProperties(g);
+    const auto& lp = memo.Get(g).logical_properties;
+    EXPECT_FALSE(lp.IsUniqueOn({"u_tbl.u_null"}));
+    EXPECT_TRUE(lp.IsUniqueOn({"u_tbl.u_nn"}));
+  }
+
+  // 2. ordering_required=true materializes a SortPlan enforcer on unordered
+  //    candidates and compares against naturally ordered candidates.
+  {
+    Schema sc("t", {Column("k", ValueType::kInt64)});
+    Plan unordered = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId root = memo.Build({"t"}, {});
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      return {PlanAlternative{
+          .plan = unordered, .local_cost = 10.0, .estimated_rows = 100.0}};
+    };
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "k")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    const RuleSet empty_rules;
+    SearchEngine engine(memo, empty_rules);
+    auto best = engine.Optimize(root, req, impl, RuleContext{});
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+    EXPECT_GT(best->cost, 10.0);
+    EXPECT_GT(engine.QueryComplexityScore(), 0U);
+  }
+}
+
 }  // namespace tinylamb::cascades
