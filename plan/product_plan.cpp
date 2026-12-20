@@ -252,20 +252,31 @@ size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
                              OptSize match_rows) {
   using enum JoinKind;
   const size_t m = match_rows.value_or(SatMul(left_rows, right_rows));
-  if (kind == kSemi || kind == kLeftOuter || kind == kRightOuter) {
-    return kind == kSemi
-               ? std::min(left_rows, m)
-               : std::max(kind == kLeftOuter ? left_rows : right_rows, m);
+  auto expected_left_matched = [&](size_t pairs) -> size_t {
+    if (left_rows == 0 || pairs == 0) {
+      return 0;
+    }
+    const double lambda =
+        static_cast<double>(pairs) / static_cast<double>(left_rows);
+    const double p_match = -std::expm1(-lambda);
+    const auto est = static_cast<size_t>(
+        std::llround(static_cast<double>(left_rows) * p_match));
+    return std::clamp<size_t>(est, 1, left_rows);
+  };
+  if (kind == kSemi) {
+    return match_rows.has_value() ? expected_left_matched(*match_rows)
+                                  : std::min(left_rows, m);
+  }
+  if (kind == kLeftOuter || kind == kRightOuter) {
+    return std::max(kind == kLeftOuter ? left_rows : right_rows, m);
   }
   if (kind == kAnti || kind == kNullAwareAnti) {
     if (!match_rows.has_value()) {
       return left_rows;
     }
-    // Separate expected output from the upper bound (left_rows): unmatched
-    // rows are left_rows - min(left_rows, expected_matched), clamped to [0,
-    // left_rows].
-    const size_t matched = std::min(left_rows, *match_rows);
-    return left_rows - matched;
+    // Use Poisson at-least-one-match probability so duplicates on the right
+    // side do not collapse anti-join estimates to 0.
+    return left_rows - expected_left_matched(*match_rows);
   }
   return kind == kFullOuter
              ? SatAdd(m, SatAdd(left_rows - std::min(left_rows, m),
