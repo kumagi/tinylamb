@@ -6,6 +6,28 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Blocking stage timing on the largest SF10 deficits
+
+At 5c1553ed the profiled 8T SF10 recheck matched DuckDB for all
+22 queries during compilation. After compilation and CTest, repeat
+Q13, Q18 and Q20 separately in one native worker on CPUs 0–7, two
+warmups and seven measured samples per query. Out-of-process fuzzing
+continued on other CPUs. All 27 results matched the recheck and no
+pass spilled. Times below are independent medians in milliseconds.
+
+| Query | Pure execution | Longest blocking stage | Elapsed | Of which Finish |
+|---|---:|---|---:|---:|
+| Q13 | 758.15 | 1 GroupAgg | 738.62 | 257.35 |
+| Q18 | 713.10 | 1 GroupAgg | 382.96 | 91.50 |
+| Q20 | 859.99 | 2 GroupAgg | 477.13 | 177.06 |
+
+The stage includes upstream scans, probes, scheduling waits and sink
+work. Finish includes combination and publication. These measurements
+locate the largest stages without attributing their entire cost to
+aggregation. In Q20 the following Distinct stage took 212.71 ms,
+including just 2.36 ms in Finish. Concurrent stages can overlap.
+Do not combine this diagnostic subset with full-suite totals.
+
 ## 2026-12-20 — LambIR aggregate arguments, encoded selection and DATE predicates
 
 `benchmark/comparison/tpch.py` ran TPC-H SF10 on the same compacted
