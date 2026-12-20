@@ -424,12 +424,13 @@ class ParallelTableScanSource final : public PipelineSource {
     mutable std::once_flag promote;
     mutable std::optional<LambProjectionStage::Bound> hot;
     // Input ordinals are independent of projected and physical column slots.
-    std::array<slot_t, kMaxPackedColumns> slots{};
+    std::array<slot_t, kMaxJitCols> slots{};
     size_t slot_count{};
     std::vector<uint8_t> input_columns;
     // Only specialize observed layouts, with a fixed budget per predicate.
     struct PackedBinding {
-      std::atomic<uint32_t> tag{};
+      std::once_flag claim;
+      std::array<JitPackedLayout, kMaxJitCols> layouts;
       std::atomic<size_t> rows{};
       std::once_flag promote;
       std::optional<JitInt64Kernels> kernel;

@@ -82,10 +82,12 @@ struct VarcharPeekCompare {
 // False leaves the input for ordinary decoding. Only an entirely selected
 // output batch sets applied.
 struct TypedColumnSelection {
-  static constexpr size_t kMaxColumns = 2;
   // Physical slots in predicate order. The resolved views are borrowed
   // only for the callback, before gathering any payload columns.
   std::span<const slot_t> columns;
+  // Caller-owned scratch for column resolution. A short span declines
+  // selection without accessing the pointers or consuming any rows.
+  std::span<const LSTableColumnBlock*> scratch;
   std::vector<uint32_t>* rows{};
   std::function<StatusOr<bool>(std::span<const LSTableColumnBlock* const>,
                                uint32_t, size_t&, std::vector<uint32_t>*)>

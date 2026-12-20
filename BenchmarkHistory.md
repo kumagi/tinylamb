@@ -6,6 +6,17 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Compressed predicate coverage at SF10
+
+TPC-H Q1/4/6/12/14/15/21, 8 threads on CPUs 16–23, one warmup and three
+repetitions per build. All 56 result sets matched the DuckDB-checked
+9d571bdc reference. That baseline reported zero `lamb_for_jit_batches`
+throughout. With DATE support and up to 32 physical predicate columns,
+the last Q1/4/14/15 runs counted 168343/200690/389548/423534 respectively.
+These count compressed subregions. Q6 still uses flat selection for its
+mixed floating-point predicate. Concurrent fixture generation and other
+queries make this a coverage check only.
+
 ## 2026-12-20 — LambIR stages, group merge and spill checks
 
 Embedded TPC-H SF10, compact native fixture, DuckDB 2.0.0, binary64,

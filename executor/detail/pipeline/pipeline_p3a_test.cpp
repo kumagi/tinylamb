@@ -2695,7 +2695,7 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     const auto k = ColumnValueExp("k" + std::to_string(widths[col]));
     using enum BinaryOperation;
     // Resolve the first operand from the second projected slot and reuse it
-    // after the other key. A third distinct operand must use ordinary SSA.
+    // after the other keys, including the three-column FOR case.
     Expression sum = k;
     if (keys >= 2) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k1"));
     if (keys == 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
@@ -2742,7 +2742,7 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     ASSERT_SUCCESS(it.GetStatus());
     ASSERT_FALSE(expected.empty());
     EXPECT_EQ(actual, expected);
-    const bool use_jit = keys <= kMaxPackedColumns && BytecodeEnabled() &&
+    const bool use_jit = keys <= kMaxJitCols && BytecodeEnabled() &&
                          JitInt64Kernels::Available();
     const bool dictionary = std::string_view(scheme) == "narrowdict" ||
                             std::string_view(scheme) == "DICT" ||
@@ -2753,6 +2753,95 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     EXPECT_EQ(ctx.lamb_rle_jit_batches.load() > 0, use_jit && runs);
     EXPECT_EQ(ctx.lamb_dict_jit_batches.load() > 0, use_jit && dictionary);
   }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(PipelineP3aTest, MixedPackedScanBoundsSpecializationsAndReusesLayouts) {
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "PaxNativeNumeric");
+  ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("mixed_packed_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("x", ValueType::kInt64),
+            Column("r", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  using enum BinaryOperation;
+  auto sum =
+      BinaryExpressionExp(ColumnValueExp("x"), kAdd, ColumnValueExp("r"));
+  sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("s"));
+  const auto predicate = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("d"), kLessThan,
+                          ConstantValueExp(Value::DateFromDays(2048))),
+      kAnd, BinaryExpressionExp(sum, kGreaterThan, ConstantValueExp(Value(0))));
+  // Two RLE streams with different run boundaries, one dictionary and
+  // five date widths. The final region repeats the first width.
+  constexpr int64_t group = PaxChunk::kRowGroupSize;
+  constexpr int64_t regions = 6;
+  std::vector<Row> expected;
+  {
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (int64_t i = 0; i < regions * group; ++i) {
+      const auto d = ((i * 351) % group - group / 2) * (1LL << (i / group % 5));
+      const Row row({i % 257 ? Value::DateFromDays(d) : Value(),
+                     Value((i % 8) * 100000000), Value((i / 183 % 3) * 1000000),
+                     Value((i / 191 % 4) * 1000)});
+      ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Value, keep, predicate->TryEvaluate(row, schema));
+      if (!keep.IsNull() && keep.Truthy()) expected.push_back(row);
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "t"));
+  const auto store =
+      GetOrBuildLSTableStore(reader.txn_, table, true, nullptr, false);
+  ASSERT_NE(store, nullptr);
+  ASSERT_EQ(store->blocks.size(), 1U);
+  const auto& physical = store->blocks.front().columns;
+  for (uint32_t g = 0; g < regions; ++g) {
+    auto view = [&](slot_t col) {
+      return FindPaxPackedView(physical[col].pax_native_bytes, g * group);
+    };
+    const auto d = view(0), x = view(1), r = view(2), s = view(3);
+    ASSERT_TRUE(d && x && r && s);
+    EXPECT_EQ(d->bits, 10 + g % 5);
+    ASSERT_FALSE(x->dictionary.empty());
+    ASSERT_FALSE(r->runs.empty());
+    ASSERT_FALSE(s->runs.empty());
+  }
+  auto filter =
+      relational_detail::CompileScanFilter({predicate}, schema, nullptr, false);
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  scan.SetRowFilter({predicate}, std::move(filter), {});
+
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  size_t seen = 0;
+  DataChunk batch;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, group));
+    if (!more) break;
+    for (size_t row = 0; row < batch.Size(); ++row) {
+      ASSERT_LT(seen, expected.size());
+      ASSERT_EQ(batch.RowAt(row), expected[seen++]);
+    }
+  }
+
+  EXPECT_EQ(seen, expected.size());
+  // The fifth layout uses ordinary evaluation. All others, including
+  // the sixth, count once per participating representation per region.
+  const size_t packed =
+      BytecodeEnabled() && JitInt64Kernels::Available() ? regions - 1 : 0;
+  EXPECT_EQ(ctx.lamb_for_jit_batches.load(), packed);
+  EXPECT_EQ(ctx.lamb_rle_jit_batches.load(), packed);
+  EXPECT_EQ(ctx.lamb_dict_jit_batches.load(), packed);
   ASSERT_SUCCESS(reader.Abort());
 }
 

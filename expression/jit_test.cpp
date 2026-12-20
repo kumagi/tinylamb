@@ -2433,6 +2433,65 @@ TEST(JitTest, PackedDateGuardMasksOnlySkippedArithmeticOverflow) {
   EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), UINT64_MAX);
 }
 
+TEST(JitTest, PackedSelectionRespectsPhysicalColumnBudgetAndLastLayout) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const auto sum_positive = [](uint32_t n) {
+    LambScalar predicate;
+    auto& code = predicate.code;
+    code.push_back({kInput, 0});
+    uint32_t sum = 0;
+    for (uint32_t i = 1; i < n; ++i) {
+      code.push_back({kInput, i});
+      code.push_back({kBinary, sum, sum + 1, Op::kAdd});
+      sum += 2;
+    }
+    code.push_back({kLiteral, 0});
+    code.push_back({kBinary, sum, sum + 1, Op::kGreaterThan});
+    return predicate;
+  };
+  std::array<JitPackedLayout, kMaxJitCols + 1> layouts{};
+  std::array<uint8_t, kMaxJitCols + 1> mapping{};
+  std::iota(mapping.begin(), mapping.end(), uint8_t{0});
+  const auto over = sum_positive(kMaxJitCols + 1);
+  ASSERT_TRUE(over.Valid());
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(over, layouts, mapping));
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+
+  const auto predicate = sum_positive(kMaxJitCols);
+  auto layout = std::span(layouts).first(kMaxJitCols);
+  const auto columns = std::span(mapping).first(kMaxJitCols);
+  layout.back() = {2, false, false};
+  auto direct =
+      JitInt64Kernels::CompilePackedSelection(predicate, layout, columns);
+  layout.back().dictionary = true;
+  auto dictionary =
+      JitInt64Kernels::CompilePackedSelection(predicate, layout, columns);
+  ASSERT_TRUE(direct && dictionary);
+
+  std::array<JitPackedInput, kMaxJitCols> inputs{};
+  const uint8_t codes[] = {0b11'01'00};
+  const uint8_t nulls[] = {0, 0, 1};
+  const int64_t values[] = {1, -1};
+  uint8_t entries[sizeof(values)];
+  std::memcpy(entries, values, sizeof(values));
+  inputs.back() = {codes, 0, nulls, 0};
+  const int64_t cutoff = 0;
+  uint32_t rows[3]{};
+  ASSERT_EQ(direct->RunPackedSelection(inputs, 3, &cutoff, rows), 1U);
+  EXPECT_EQ(rows[0], 1U);
+  inputs.back().dictionary = entries;
+  ASSERT_EQ(dictionary->RunPackedSelection(inputs, 3, &cutoff, rows), 1U);
+  EXPECT_EQ(rows[0], 0U);
+  inputs.back().nulls = nullptr;
+  EXPECT_EQ(dictionary->RunPackedSelection(inputs, 3, &cutoff, rows),
+            UINT64_MAX);
+
+  // The same physical column may occur more than once.
+  mapping.back() = 0;
+  EXPECT_TRUE(JitInt64Kernels::CompilePackedSelection(over, layout, mapping));
+}
+
 TEST(JitTest, PackedSelectionChecksEveryLayoutAndInputIndex) {
   using enum LambScalar::Kind;
   const LambScalar predicate{{{kInput, 0},
@@ -2448,8 +2507,7 @@ TEST(JitTest, PackedSelectionChecksEveryLayoutAndInputIndex) {
   EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
       predicate, std::array{layouts[0], JitPackedLayout{65}}, mapping));
   EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
-      predicate, std::array<JitPackedLayout, kMaxPackedColumns + 1>{},
-      mapping));
+      predicate, std::array<JitPackedLayout, kMaxJitCols + 1>{}, mapping));
 }
 
 TEST(JitTest, PackedSelectionSeparatesLayoutsAndOperandMappings) {

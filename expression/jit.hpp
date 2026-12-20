@@ -92,7 +92,11 @@ struct JitPackedLayout {
   bool operator==(const JitPackedLayout&) const = default;
 };
 
-inline constexpr size_t kMaxPackedColumns = 2;
+// Flat and packed stages share a physical input budget. Both the cache
+// layout count and the input ordinal mapping occupy one byte each.
+inline constexpr size_t kMaxJitCols = 32;
+static_assert(kMaxJitCols <= UINT8_MAX);
+
 struct JitPackedInput {
   std::span<const uint8_t> codes;
   uint32_t first_row{};

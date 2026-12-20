@@ -1740,7 +1740,6 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
     const LambProjectionStage::Item& item, std::vector<int64_t> literals,
     const ParallelTableScanSource& scan)
     : cold{item, std::move(literals), {}} {
-  static_assert(kMaxPackedColumns <= TypedColumnSelection::kMaxColumns);
   if (!JitInt64Kernels::Available()) return;
   // The planner can already have installed these same peeks. Require an
   // exact match against those derived from the worker predicate, including
@@ -1793,19 +1792,17 @@ ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
     std::span<const JitPackedLayout> layouts, size_t rows) const {
   if (!JitInt64Kernels::Available()) return nullptr;
-  // Each slot is claimed once. Limit specialization even if neighboring
-  // subregions use different bit widths. call_once publishes the kernel.
-  static_assert(9 * kMaxPackedColumns < 32);
-  uint32_t tag = 1;
-  for (const auto& layout : layouts)
-    tag = (tag << 9) | layout.bits | (uint32_t{layout.msb_first} << 7) |
-          (uint32_t{layout.dictionary} << 8);
+  // The physical column count and operand mapping are immutable for this
+  // activation. Publish each observed layout tuple exactly once. Compare
+  // every column before sharing a kernel, even at the same bit width.
+  if (layouts.size() != slot_count) return nullptr;
   for (auto& binding : compressed) {
-    auto seen = binding.tag.load(std::memory_order_relaxed);
-    if (seen == 0 && binding.tag.compare_exchange_strong(
-                         seen, tag, std::memory_order_relaxed))
-      seen = tag;
-    if (seen != tag) continue;
+    std::call_once(binding.claim, [&] {
+      std::ranges::copy(layouts, binding.layouts.begin());
+    });
+    if (!std::ranges::equal(layouts,
+                            std::span(binding.layouts).first(slot_count)))
+      continue;
     if (binding.rows.load(std::memory_order_relaxed) < threshold) {
       const auto before =
           binding.rows.fetch_add(rows, std::memory_order_relaxed);
@@ -1813,7 +1810,8 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
     }
     std::call_once(binding.promote, [&] {
       binding.kernel = JitInt64Kernels::CompilePackedSelection(
-          cold.stage.program, layouts, input_columns);
+          cold.stage.program, std::span(binding.layouts).first(slot_count),
+          input_columns);
     });
     return binding.kernel ? &*binding.kernel : nullptr;
   }
@@ -2798,10 +2796,10 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   if (!predicate || !take || take > UINT32_MAX - r0 || columns.empty() ||
       columns.size() != predicate->slot_count)
     return false;
-  std::array<PaxPackedView, kMaxPackedColumns> views{};
-  std::array<JitPackedLayout, kMaxPackedColumns> layouts{};
-  std::array<JitPackedInput, kMaxPackedColumns> inputs{};
-  std::array<uint32_t, kMaxPackedColumns> run_end{};
+  std::array<PaxPackedView, kMaxJitCols> views{};
+  std::array<JitPackedLayout, kMaxJitCols> layouts{};
+  std::array<JitPackedInput, kMaxJitCols> inputs{};
+  std::array<uint32_t, kMaxJitCols> run_end{};
   bool has_runs = false, has_dict = false, has_for = false;
   size_t n = take;
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -3617,7 +3615,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     size_t direct_take = std::min({avail, remaining, chunk_cap});
     bool direct = false;
     if (const auto cols = CompressedFilterColumns(); !cols.empty()) {
-      std::array<const LSTableColumnBlock*, kMaxPackedColumns> keys{};
+      std::array<const LSTableColumnBlock*, kMaxJitCols> keys;
       for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
       ASSIGN_OR_RETURN(bool, compressed,
                        TryFilterPackedColumns(
@@ -3847,11 +3845,13 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         return !out->Empty();
       }
       w.typed_chunk.Reset();
+      std::array<const LSTableColumnBlock*, kMaxJitCols> scratch;
       TypedColumnSelection selection;
       selection.columns = CompressedFilterColumns();
       if (!selection.columns.empty()) {
         // A packed binding proves coverage of the complete peek list.
         selection.covered_peeks = &peek_compares_;
+        selection.scratch = scratch;
         selection.rows = &w.filter_sel;
         selection.select =
             [this, ctx](std::span<const LSTableColumnBlock* const> keys,

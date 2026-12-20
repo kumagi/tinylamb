@@ -2116,13 +2116,16 @@ TEST_F(FullScanIteratorTest, TypedSelectionKeepsIndependentPeeksOnDecline) {
   TableScanOptions opts;
   opts.projection = std::vector<slot_t>{0};
   opts.peek_compares = &peeks;
-  for (auto covered : {&other, &peeks}) {
+  for (const auto& [covered, available] :
+       {std::pair{&other, 1U}, std::pair{&peeks, 0U}, std::pair{&peeks, 1U}}) {
     auto scan = table.BeginFullScan(reader.txn_, opts);
     std::vector<uint32_t> rows;
     const slot_t columns[] = {0};
     bool called = false;
+    const LSTableColumnBlock* scratch[std::size(columns)];
     TypedColumnSelection selection{
         .columns = columns,
+        .scratch = std::span(scratch).first(available),
         .rows = &rows,
         .select = [&](std::span<const LSTableColumnBlock* const>, uint32_t,
                       size_t&, std::vector<uint32_t>*) -> StatusOr<bool> {
@@ -2134,7 +2137,7 @@ TEST_F(FullScanIteratorTest, TypedSelectionKeepsIndependentPeeksOnDecline) {
     batch.selection = &selection;
 
     ASSERT_EQ(scan.DecodeNextTypedBatch(&batch, 8), 3U);
-    EXPECT_EQ(called, covered == &peeks);
+    EXPECT_EQ(called, covered == &peeks && available > 0);
     EXPECT_FALSE(selection.applied);
     for (size_t i = 0; i < 3; ++i)
       EXPECT_EQ(batch.cells[i * batch.stride], static_cast<int64_t>(i));
@@ -2154,8 +2157,10 @@ TEST_F(FullScanIteratorTest, TypedSelectionStopsBeforeUnfilteredRows) {
   auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0, 2});
   std::vector<uint32_t> rows, starts;
   const slot_t columns[] = {2, 0};
+  const LSTableColumnBlock* scratch[std::size(columns)];
   TypedColumnSelection selection{
       .columns = columns,
+      .scratch = scratch,
       .rows = &rows,
       .select = [&](std::span<const LSTableColumnBlock* const> keys,
                     uint32_t start, size_t& take,
@@ -2204,8 +2209,10 @@ TEST_F(FullScanIteratorTest,
     auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0});
     std::vector<uint32_t> rows;
     const slot_t columns[] = {0};
+    const LSTableColumnBlock* scratch[std::size(columns)];
     TypedColumnSelection selection{
         .columns = columns,
+        .scratch = scratch,
         .rows = &rows,
         .select = [&](std::span<const LSTableColumnBlock* const>, uint32_t,
                       size_t& take,

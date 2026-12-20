@@ -378,7 +378,7 @@ using OptB = optional<JitBranchlessProgram>;
 using Clock = std::chrono::steady_clock;
 constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
 constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
-constexpr size_t kMaxJitCols = 32, kZeroNullSliceRows = 4096;
+constexpr size_t kZeroNullSliceRows = 4096;
 alignas(64) constexpr array<uint8_t, kZeroNullSliceRows> kZeroNullSlice{};
 constexpr int64_t kDummyDictZero = 0;
 inline constexpr auto kRelaxed = std::memory_order_relaxed;
@@ -460,7 +460,7 @@ struct JitInt64Kernels::Impl {
                       span<const uint8_t> input_columns);
   StageFn stage{};
   PackedFn packed_selection{};
-  array<JitPackedLayout, kMaxPackedColumns> layouts{};
+  array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
   bool needs_literals{};
   size_t output_count{};
@@ -683,11 +683,10 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
 OptK JitInt64Kernels::CompilePackedSelection(
     const LambScalar& predicate, span<const JitPackedLayout> layouts,
     span<const uint8_t> input_columns) {
-  if (layouts.empty() || layouts.size() > kMaxPackedColumns)
-    return std::nullopt;
+  if (layouts.empty() || layouts.size() > kMaxJitCols) return std::nullopt;
   for (const auto& layout : layouts)
     if (layout.bits > 64) return std::nullopt;
-  array<ValueType, kMaxPackedColumns> used{};
+  array<ValueType, kMaxJitCols> used{};
   size_t inputs = 0;
   for (const auto& inst : predicate.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
@@ -795,7 +794,7 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
     return UINT64_MAX;
   if (!count) return 0;
   if (!logical || (impl_->needs_literals && !literals)) return UINT64_MAX;
-  array<Impl::PackedColumn, kMaxPackedColumns> args;
+  array<Impl::PackedColumn, kMaxJitCols> args;
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& [codes, first_row, nulls, base, dictionary] = columns[i];
     const auto& layout = impl_->layouts[i];
@@ -2035,7 +2034,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   struct PackedBinding {
     Val *codes, *nulls, *entries, *base, *first, *bytes;
   };
-  array<PackedBinding, kMaxPackedColumns> columns;
+  array<PackedBinding, kMaxJitCols> columns;
   for (size_t i = 0; i < layouts.size(); ++i) {
     auto field = [&](auto* type, size_t slot) {
       return u.LoadAt(type, fn->getArg(0), u.I64(6 * i + slot));
@@ -2319,7 +2318,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         return u.Add(cursor[0], u.I64(1));
       };
       if (!filter) return {project()};
-      array<SsaLane, kMaxPackedColumns> decoded;
+      array<SsaLane, kMaxJitCols> decoded;
       Val* invalid_code = nullptr;
       // Reconstruct each physical column once, including repeated references.
       for (size_t i = 0; i < layouts.size(); ++i) {
