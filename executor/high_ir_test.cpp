@@ -6146,8 +6146,13 @@ TEST(HighProgramTest, SortDemandPreservesBothOffsetsAcrossSpill) {
   }
   auto source =
       std::make_shared<ValuesPlan>(Input("t")->GetSchema(), std::move(input));
+  const auto pred =
+      BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(2)));
+  auto before =
+      std::make_shared<SelectionPlan>(source, pred, source->GetStats());
   auto sorted = std::make_shared<TopNPlan>(
-      source,
+      before,
       std::vector<TopNKey>{{.expression = ColumnValueExp("t.k"),
                             .ascending = true,
                             .nulls_first = true},
@@ -6155,15 +6160,31 @@ TEST(HighProgramTest, SortDemandPreservesBothOffsetsAcrossSpill) {
                             .ascending = false,
                             .nulls_first = false}},
       1500, 10);
-  Plan plan = std::make_shared<LimitPlan>(sorted, 3, 5);
+  auto after =
+      std::make_shared<SelectionPlan>(sorted, pred, sorted->GetStats());
+  Plan plan = std::make_shared<LimitPlan>(after, 3, 5);
 
   const auto high = ImportHigh(plan);
   ASSERT_SUCCESS(high.GetStatus());
+  const auto* filter = FindInstruction(high, after.get());
+  ASSERT_TRUE(filter);
+  EXPECT_TRUE(filter->predicate_enforced);
+  EXPECT_FALSE(filter->predicate);
   const auto* order = FindInstruction(high, sorted.get());
   ASSERT_NE(order, nullptr);
   ASSERT_TRUE(order->TopN());
   EXPECT_EQ(order->TopN()->limit, 8U);
   EXPECT_EQ(order->TopN()->offset, 10U);
+
+  HighProgram::Tail copy(high.Instructions().begin(),
+                         high.Instructions().end());
+  copy.back().attrs = LambSlice{5, 7};
+  const HighProgram rebound(std::move(copy));
+  ASSERT_SUCCESS(rebound.GetStatus());
+  const auto* changed = FindInstruction(rebound, sorted.get());
+  ASSERT_TRUE(changed && changed->TopN());
+  EXPECT_EQ(changed->TopN()->limit, 12U);
+  EXPECT_EQ(changed->TopN()->offset, 10U);
 
   auto& budget = ProcessMemoryBudget::Global();
   const ScopeExit restore([&] { budget.SetTestAlwaysSpill(false); });
@@ -6262,6 +6283,38 @@ TEST(HighProgramTest, ForwardAndBackwardShrinksCommitOneRevision) {
   EXPECT_NE(high.Explain().find("LambIR revision=1 "), std::string::npos);
   EXPECT_NE(high.Explain().find("bounded_sort(rewritten=1)"),
             std::string::npos);
+}
+
+TEST(HighProgramTest, SortDemandStopsAtResidualAfterDuplicateRemoval) {
+  const auto source = Input("t");
+  const auto pred =
+      BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(2)));
+  const auto before =
+      std::make_shared<SelectionPlan>(source, pred, source->GetStats());
+  const auto sorted = std::make_shared<TopNPlan>(
+      before,
+      std::vector<TopNKey>{{.expression = ColumnValueExp("t.x"),
+                            .ascending = true,
+                            .nulls_first = false}},
+      100, 0);
+  const auto residual =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(7)));
+  const auto after = std::make_shared<SelectionPlan>(
+      sorted, BinaryExpressionExp(pred, BinaryOperation::kAnd, residual),
+      sorted->GetStats());
+
+  const auto high = ImportHigh(std::make_shared<LimitPlan>(after, 1, 0));
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto* filter = FindInstruction(high, after.get());
+  ASSERT_TRUE(filter);
+  EXPECT_TRUE(filter->reduced_filter);
+  EXPECT_TRUE(filter->predicate);
+  const auto* order = FindInstruction(high, sorted.get());
+  ASSERT_TRUE(order && order->TopN());
+  EXPECT_EQ(order->TopN()->limit, 100U);
 }
 
 TEST(HighProgramTest, SortDemandCrossesPrivateOrdinalMapsAndComposesOffsets) {

@@ -593,4 +593,19 @@ theorem sound : TinylambOpt.ResearchGoals.BoundedHeapTopNMerge.Goal := by
           = (sortRows chunks.flatten).take (off + lim)
         exact take_sortRows_flatten (off + lim) chunks [])
 
+/-- R3 supplies a total, already satisfied predicate on sorted output.
+R7 can then bound that output before the external OFFSET is applied. -/
+theorem discharged_filter_demand {α : Type} (rows : List α) (p : α → Bool)
+    (holds : ∀ x ∈ rows, p x = true) (off lim : Nat) :
+    ((rows.filter p).drop off).take lim =
+      (rows.take (off + lim)).drop off := by
+  rw [List.filter_eq_self.mpr holds, List.take_drop]
+
+/-- Removing only a conjunct does not license the same bound. -/
+theorem residual_demand_counterexample :
+    let rows := [0, 1]
+    let keep := fun n : Nat => n == 1
+    (rows.filter keep).take 1 ≠ (rows.take 1).filter keep := by
+  decide
+
 end TinylambOpt.ResearchProofs.BoundedHeapTopNMerge

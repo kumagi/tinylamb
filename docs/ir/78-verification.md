@@ -83,6 +83,10 @@
 
 [incremental_rows](../../lean/TinylambOpt/Execution/LambDomain.lean) は、依存先がすべて先行し、失効が全利用先へ伝わり、未変更の命令が同じ規則と入力情報を使うなら、再利用と再計算を混ぜた結果が全件再計算と一致することを示す。依存情報には入力から参照する統計も含める。この証明は C++ の失効範囲の実装を前提とする。[HighProgramTest](../../executor/high_ir_test.cpp) の `IncrementalRowsJoinPendingChangesAtSharedUsers` と `ForwardAndBackwardShrinksCommitOneRevision` で、複数回の付け替え、共有辺、変更拒否、R3 と R7 の同時適用について全件再計算との一致と再計算数を比較する。
 
+### R3 と R7 の合成
+
+[discharged_filter_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は、ソート済みの各行で全条件が成立するなら、フィルタ後の OFFSET と LIMIT が、先頭の OFFSET + LIMIT 行から OFFSET 行を除いた結果に等しいことを示す。`residual_demand_counterexample` は先頭行が残余条件で除外される反例。条件の評価を省略してよいことは R3 側で検査する。[HighProgramTest](../../executor/high_ir_test.cpp) の `SortDemandPreservesBothOffsetsAcrossSpill` と `SortDemandStopsAtResidualAfterDuplicateRemoval` で、ソート両側の重複述語、二つのオフセット、強制退避と残余条件を検査する。
+
 ### G2 の先行検証　集合演算と結合の行数
 
 [RowBounds](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) では、入力列の連結の長さ、出現数の最小値と減算、重複除去、各同値類または左行の上限を合計するときの単調性を証明する。SQL の同値類の構成と各結合の出力契約は前提に置く。[HighProgramTest](../../executor/high_ir_test.cpp) の `SetBoundsCountEdgesAndKeepEstimatesSeparate` と `OnlyNonExpandingJoinsInheritLeftRowBound` で、共有辺、推定値、未知の入力、空集合、合計の桁あふれ、入力を複製し得る結合を区別する。

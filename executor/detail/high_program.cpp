@@ -1713,9 +1713,9 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
   status_ = edit.GetStatus();
   if (Valid() && !edit.nodes_.empty()) {
     // R3 consumes guaranteed predicates forward. R7 propagates demand
-    // backward, stopping at every filter even when it can be elided.
-    // Neither changes the other's evidence. Each reaches closure in one
-    // traversal of the verified DAG, on the same input revision.
+    // backward through the residual predicates of that same revision.
+    // A bounded sort preserves every guarantee of the unbounded sort,
+    // so R7 never invalidates R3's evidence.
     LambEditor::ShrinkPlan plan{edit.Revision(), {}, {}};
     edit.AnalyzeFilters(plan);
     edit.AnalyzeSortDemand(plan);
@@ -2165,6 +2165,18 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) const {
       }
       plan.sorts.push_back({i, need});
       continue;
+    } else if (node.op == HighOp::kFilter) {
+      // R3 records edits in instruction order. Only a fully discharged
+      // filter preserves the requested prefix. A residual can reject
+      // arbitrarily many rows, even if its estimated selectivity is 1.
+      // Re-editing a bound region restores its original sort limit.
+      // An already eliminated predicate is still an identity.
+      if (!node.reduced_filter || !node.predicate_enforced || node.predicate) {
+        const auto it =
+            std::ranges::lower_bound(plan.redundant, i, {}, &FilterEdit::id);
+        if (it == plan.redundant.end() || it->id != i || it->predicate)
+          continue;
+      }
     } else if (node.op != HighOp::kAlias &&
                !(node.op == HighOp::kMap &&
                  TotalMap(node, nodes_[src].schema))) {
