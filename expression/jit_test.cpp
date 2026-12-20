@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -41,6 +42,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/unary_expression.hpp"
@@ -209,6 +211,55 @@ TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   ASSERT_EQ(kernel->RunStage(outputs, selection, 1, nullptr, args, logical),
             1U);
   EXPECT_EQ(out[0], 12);
+}
+
+TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
+  using enum LambScalar::Kind;
+  constexpr std::array types{ValueType::kInt64, ValueType::kDouble,
+                             ValueType::kVarChar, ValueType::kBytes,
+                             ValueType::kDate};
+  size_t functions = 0, signatures = 0;
+  for (size_t i = 1; i < detail::kScalarFunctionIdTableSize; ++i) {
+    const auto id = static_cast<ScalarFunctionId>(i);
+    const auto before = signatures;
+    auto check = [&](ValueType first, std::optional<ValueType> second = {},
+                     std::optional<ValueType> third = {}) {
+      const auto result = LambScalar::BuiltinResult(id, first, second, third);
+      if (!result) return;
+      SCOPED_TRACE(::testing::Message()
+                   << ScalarFunctionName(id) << " " << ValueTypeToString(first)
+                   << " " << (second ? ValueTypeToString(*second) : "-") << " "
+                   << (third ? ValueTypeToString(*third) : "-"));
+      LambScalar program;
+      auto input = [&](ValueType type) {
+        program.code.emplace_back(kInput,
+                                  static_cast<uint32_t>(program.code.size()), 0,
+                                  BinaryOperation{}, type);
+      };
+      input(first);
+      if (second) input(*second);
+      if (third) input(*third);
+      program.code.emplace_back(kCallBuiltin, 0, second ? 1 : 0,
+                                BinaryOperation{}, *result, UnaryOperation{},
+                                id, third.has_value());
+
+      ASSERT_TRUE(program.Valid());
+      if (JitInt64Kernels::Available())
+        EXPECT_TRUE(JitInt64Kernels::CompileStage(program));
+      ++signatures;
+    };
+    for (auto first : types) {
+      check(first);
+      for (auto second : types) {
+        check(first, second);
+        for (auto third : types) check(first, second, third);
+      }
+    }
+    if (signatures != before) ++functions;
+  }
+  // Coverage floors from the W2.2 inventory. Aliases share a registry ID.
+  EXPECT_GE(functions, 95U);
+  EXPECT_GE(signatures, 205U);
 }
 
 TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {

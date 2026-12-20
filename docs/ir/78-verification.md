@@ -180,3 +180,91 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
   計画・コンパイル時間、幾何平均、中央値、p90、勝率、最大改善 1 件を除いた結果、単一・複数スレッドの伸び、
   ピーク RSS、未追跡分、spill 量、失敗・未完走も残す。行数差・結果差はゼロを要求する。
   主要な測定を [BenchmarkHistory](../../BenchmarkHistory.md) に記録する。SF=300 は SF=100 の全クエリで勝った後に進める。
+
+## 7. W2.2 組込み関数の棚卸し
+
+[関数レジストリ](../../expression/function_registry.hpp) の `kUnknown` を除く 286 ID を一度ずつ分類する。固定名は先頭の登録名、動的な EXTRACT は列挙名を使う。別名は二重に数えない。
+
+[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 95 ID、205 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
+
+残り 184 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+
+### 専用の分岐・エラー処理命令（7 ID）
+
+`coalesce`, `if`, `iferror`, `ifnull`, `iserror`, `nullif`,
+`nulliferror`
+
+### kCallBuiltin（95 ID）
+
+`__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (2),
+`acos` (2), `ascii` (2), `asin` (2), `atan` (2), `atan2` (4), `bit_count` (1),
+`byte_left` (1), `byte_length` (2), `byte_right` (1), `byte_strpos` (2), `byte_substr` (2), `cbrt` (2),
+`ceil` (2), `ceiling` (2), `char_length` (2), `character_length` (2), `concat` (2), `contains_substr` (1),
+`cos` (2), `cosh` (2), `cot` (2), `coth` (2), `csc` (2), `csch` (2),
+`degrees` (2), `div` (1), `ends_with` (2), `exp` (2), `extract_day` (1), `extract_dayofweek` (1),
+`extract_dayofyear` (1), `extract_hour` (1), `extract_isoweek` (1), `extract_isoyear` (1), `extract_microsecond` (1), `extract_millisecond` (1),
+`extract_minute` (1), `extract_month` (1), `extract_nanosecond` (1), `extract_quarter` (1), `extract_second` (1), `extract_week` (1),
+`extract_weekday` (1), `extract_year` (1), `floor` (2), `greatest` (6), `ieee_divide` (4), `instr` (1),
+`is_inf` (2), `is_nan` (2), `least` (6), `left` (2), `length` (2), `ln` (2),
+`log` (6), `log10` (2), `ltrim` (4), `mod` (1), `octet_length` (2), `pow` (4),
+`power` (4), `radians` (2), `repeat` (2), `right` (2), `round` (4), `rtrim` (4),
+`safe_add` (4), `safe_divide` (4), `safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2),
+`sech` (2), `sign` (2), `sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2),
+`strpos` (4), `substr` (4), `substring` (4), `tan` (2), `tanh` (2), `trim` (4),
+`trunc` (4), `truncate` (4), `unicode` (1), `utf8_left` (1), `utf8_right` (1)
+
+### 内部演算・プロトコルバッファ（19 ID）
+
+`$proto_enum_guard`, `$proto_field_guard`, `$proto_repeated_guard`, `__between`, `__bool_tag__`, `__cast_vector`,
+`__get_extension`, `__get_field_safe`, `__pipe_concat`, `__proto_new`, `__proto_set`, `__quantified__`,
+`__row_struct`, `__safe_cast_vector`, `__struct_json__`, `__struct_set`, `__value_table_proto`, `__value_table_proto_existing`,
+`__value_table_value`
+
+### 配列・位置・ベクトル（20 ID）
+
+`array_concat`, `array_element_offset`, `array_element_ordinal`, `array_element_safe_offset`, `array_element_safe_ordinal`, `array_first`,
+`array_includes`, `array_includes_all`, `array_includes_any`, `array_is_distinct`, `array_last`, `array_length`,
+`array_reverse`, `array_slice`, `array_to_string`, `cosine_distance`, `element`, `euclidean_distance`,
+`offset`, `ordinal`
+
+### JSON と緩い型変換（25 ID）
+
+`json_array`, `json_array_length`, `json_exists`, `json_extract`, `json_extract_array`, `json_extract_scalar`,
+`json_extract_string_array`, `json_insert`, `json_keys`, `json_object`, `json_query`, `json_query_array`,
+`json_remove`, `json_replace`, `json_set`, `json_type`, `json_value`, `json_value_array`,
+`lax_bool`, `lax_float64`, `lax_int64`, `lax_string`, `parse_json`, `to_json`,
+`to_json_string`
+
+### 時刻・日付・期間（56 ID）
+
+`add_months`, `current_date`, `current_datetime`, `current_time`, `current_timestamp`, `date`,
+`date_add`, `date_bucket`, `date_diff`, `date_from_unix_date`, `date_sub`, `date_trunc`,
+`datetime`, `datetime_add`, `datetime_bucket`, `datetime_diff`, `datetime_sub`, `datetime_trunc`,
+`extract_date`, `extract_datetime`, `extract_time`, `kExtractWeekWithParam`, `kExtractOther`, `format_date`,
+`format_datetime`, `format_time`, `format_timestamp`, `generate_date_array`, `generate_timestamp_array`, `justify_days`,
+`justify_hours`, `justify_interval`, `last_day`, `make_interval`, `months_between`, `next_day`,
+`parse_date`, `parse_datetime`, `parse_time`, `parse_timestamp`, `time`, `time_add`,
+`time_diff`, `time_sub`, `time_trunc`, `timestamp`, `timestamp_add`, `timestamp_bucket`,
+`timestamp_diff`, `timestamp_sub`, `timestamp_trunc`, `unix_date`, `unix_micros`, `unix_millis`,
+`unix_seconds`, `week`
+
+### 正規表現（13 ID）
+
+`byte_regexp_extract`, `byte_regexp_extract_all`, `byte_regexp_instr`, `byte_regexp_match`, `byte_regexp_replace`, `regexp_contains`,
+`regexp_extract`, `regexp_extract_all`, `regexp_extract_groups`, `regexp_instr`, `regexp_match`, `regexp_replace`,
+`regexp_substr`
+
+### 文脈・乱数・明示的エラー（5 ID）
+
+`current_user`, `error`, `rand`, `session_user`, `user`
+
+### 残る文字列・変換・その他（46 ID）
+
+`bit_cast_to_int64`, `bit_cast_to_uint64`, `bool`, `byte_reverse`, `chr`, `code_points_to_bytes`,
+`code_points_to_string`, `collate`, `edit_distance`, `farm_fingerprint`, `float64`, `format`,
+`from_base32`, `from_base64`, `from_hex`, `generate_array`, `generate_series`, `generate_uuid`,
+`get_field`, `hll_count.extract`, `initcap`, `int64`, `lower`, `lpad`,
+`md5`, `normalize`, `normalize_and_casefold`, `pi`, `replace`, `reverse`,
+`rpad`, `safe_convert_bytes_to_string`, `search_substring`, `sha1`, `sha256`, `sha512`,
+`soundex`, `split`, `split_substr`, `string`, `to_base32`, `to_base64`,
+`to_code_points`, `to_hex`, `translate`, `upper`
