@@ -6,6 +6,97 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR aggregate arguments, encoded selection and DATE predicates
+
+`benchmark/comparison/tpch.py` ran TPC-H SF10 on the same compacted
+fixture, CPUs 0–7, with native TinyLamb profiling and DuckDB 2.0.0 via
+ADBC. Each run warmed up twice, then measured seven passes at 8T or
+three at 1T. All 22 results matched in all six runs. Spill was zero
+throughout. Times are sums of per-query medians in milliseconds.
+Pure execution subtracts preparation from each TinyLamb sample before
+taking the median. Ratios and wins compare native time including
+preparation to DuckDB. Q21 was the sole win in each run.
+
+Compilation and fuzzing overlapped on other CPUs for the first two
+revisions. Only fuzzing overlapped for the last revision. The 1T
+checkout advanced to ce4b50db during the b2e22fd7 series, but both
+executables had the same SHA-256 digest beginning cd5afb5ba062.
+Treat changes across series as observations with different machine
+load. Pure execution scaled 4.94× on 9bdc4586.
+
+| Revision | Threads | Pure exec | Native | DuckDB | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0677f7ec | 1 | 33,587.81 | 33,606.08 | 15,997.67 | 3.140 | 3.641 | 4.184 | 1/22 | 3.510 |
+| 0677f7ec | 8 | 7,512.32 | 7,520.04 | 2,662.63 | 3.537 | 3.774 | 5.472 | 1/22 | 3.867 |
+| b2e22fd7 | 1 | 36,005.91 | 36,024.64 | 17,242.77 | 3.152 | 3.727 | 4.138 | 1/22 | 3.533 |
+| b2e22fd7 | 8 | 8,285.68 | 8,295.14 | 2,866.46 | 3.587 | 4.121 | 6.093 | 1/22 | 3.929 |
+| 9bdc4586 | 1 | 34,846.07 | 34,858.83 | 15,623.70 | 3.224 | 3.552 | 4.383 | 1/22 | 3.590 |
+| 9bdc4586 | 8 | 7,056.19 | 7,073.91 | 2,527.50 | 3.495 | 3.727 | 5.599 | 1/22 | 3.819 |
+
+The following breakdown uses 9bdc4586. Counts are per-query medians
+of measured passes at 8T. Fused argument evaluation ran in Q1.
+Grouped update kernels ran in 18 queries, totaling 1,122,715 batches.
+Selection JIT batches increased from 16,177 at b2e22fd7 to 28,027
+with DATE support. The FOR, dictionary, RLE and fused filter/project
+counters all remained zero on this fixture. This workload provides no
+evidence of a speedup from compressed selection.
+
+| Query | 1T exec ms | 8T exec ms | 8T native ms | 8T DuckDB ms | Fused argument batches | Group update JIT batches |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 2289.12 | 314.35 | 314.48 | 75.99 | 57,894 | 57,956 |
+| Q2 | 124.53 | 19.44 | 19.73 | 13.12 | 0 | 31 |
+| Q3 | 1147.53 | 175.44 | 175.64 | 56.37 | 0 | 66,042 |
+| Q4 | 1046.41 | 281.06 | 281.21 | 50.22 | 0 | 2,059 |
+| Q5 | 1375.28 | 273.69 | 273.94 | 58.76 | 0 | 1,893 |
+| Q6 | 574.47 | 84.59 | 84.78 | 26.83 | 0 | 0 |
+| Q7 | 1400.37 | 288.29 | 288.67 | 61.47 | 0 | 0 |
+| Q8 | 952.79 | 153.87 | 154.13 | 59.52 | 0 | 202 |
+| Q9 | 3234.63 | 517.40 | 528.76 | 194.58 | 0 | 7,179 |
+| Q10 | 1970.41 | 382.82 | 383.02 | 94.30 | 0 | 267,437 |
+| Q11 | 158.03 | 28.09 | 28.35 | 10.28 | 0 | 13,689 |
+| Q12 | 1180.02 | 230.80 | 231.00 | 46.53 | 0 | 1,437 |
+| Q13 | 2925.59 | 915.27 | 915.51 | 166.00 | 0 | 66,408 |
+| Q14 | 736.04 | 131.71 | 131.89 | 56.24 | 0 | 0 |
+| Q15 | 499.18 | 165.21 | 166.72 | 36.35 | 0 | 544,800 |
+| Q16 | 525.96 | 415.55 | 415.81 | 41.52 | 0 | 4,640 |
+| Q17 | 539.39 | 74.19 | 74.38 | 42.17 | 0 | 229 |
+| Q18 | 4063.81 | 812.50 | 812.70 | 172.94 | 0 | 59,206 |
+| Q19 | 410.24 | 64.59 | 65.09 | 38.88 | 0 | 0 |
+| Q20 | 6494.83 | 996.35 | 996.59 | 49.22 | 0 | 9,028 |
+| Q21 | 2489.46 | 618.33 | 618.60 | 1142.95 | 0 | 20,360 |
+| Q22 | 707.97 | 112.66 | 112.89 | 33.27 | 0 | 119 |
+
+The three largest 8T native deficits were Q20 (947 ms), Q13
+(750 ms) and Q18 (640 ms). Together they account for 51% of the
+net difference. Q21 saved 524 ms. The SF10 worker did not record
+peak RSS or the difference between RSS and tracked allocations.
+
+For SF1, alternate b2e22fd7 and 9bdc4586 in both orders with one
+warmup and three measured passes per invocation. Compare all rows
+including warmups, with floating tolerance 1e-8. All matched, spill
+was zero, and `bench_gate.py` passed. Ratios here compare pure execution
+on 9bdc4586 to b2e22fd7. The measured differences do not establish a
+speedup.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Excluding best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,235.27 | 2,236.41 | 1.002 | 1.002 | 1.015 | 10/22 | 1.003 | 1,481,580 / 1,481,188 |
+| 8 | 375.74 | 379.39 | 1.011 | 1.008 | 1.047 | 7/22 | 1.013 | 1,467,128 / 1,474,736 |
+
+Under lower SF1 query budgets, all four 8T passes of each revision
+matched the unrestricted reference. Spill totals include all four passes.
+
+| Budget MiB | Spill MiB before / after | Peak RSS KiB before / after |
+|---|---:|---:|
+| 256 | 767.38 / 776.15 | 1,551,028 / 1,535,008 |
+| 128 | 1,334.14 / 1,334.11 | 1,431,304 / 1,431,060 |
+| 64 | 1,736.33 / 1,764.33 | 1,449,252 / 1,444,948 |
+
+The separate `roadmap_bench.py` SQL session lane used 250,000 rows,
+two warmups and 15 repetitions. Its six-query geomean, median, p90,
+wins and geomean excluding best were 1.00, 1.00, 1.02, 4/6, 1.00
+at 1T and 0.99, 1.01, 1.03, 1/6, 1.01 at 8T.
+
 ## 2026-12-20 — Grant-backed transient decode and columnar scan ranges
 
 SF10 revision 40c80952. CPU affinity 0–7, native TinyLamb with profiling
