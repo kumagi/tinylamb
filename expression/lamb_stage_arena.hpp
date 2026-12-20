@@ -15,6 +15,7 @@
 #include "common/query_grant.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/function_registry.hpp"
+#include "type/numeric.hpp"
 
 namespace tinylamb {
 
@@ -55,6 +56,13 @@ class LambStageArena {
     status_ = StatusCode::kSuccess;
   }
 
+  // Numeric lanes carry pointers until publication, never truncated words.
+  [[nodiscard]] const Numeric128* StoreNumeric(Numeric128 value) noexcept {
+    if (status_ != StatusCode::kSuccess) return nullptr;
+    auto* slot = AllocateObject<Numeric128>(0);
+    return slot ? std::construct_at(slot, value) : nullptr;
+  }
+
   // Arguments are validated by LambScalar and evaluated only on demand.
   // A missing cutset differs from a supplied empty string.
   [[nodiscard]] StatusOr<const StringSlice*> TextResult(
@@ -70,7 +78,7 @@ class LambStageArena {
       status_ = StatusCode::kTooBigData;
       return nullptr;
     }
-    auto* slice = AllocateSlice(0);
+    auto* slice = AllocateObject<StringSlice>(0);
     if (!slice) return nullptr;
     return std::construct_at(
         slice, text.size() <= StringSlice::kInlineLimit
@@ -93,8 +101,9 @@ class LambStageArena {
   }
 
  private:
-  StringSlice* AllocateSlice(size_t payload) noexcept {
-    constexpr size_t overhead = sizeof(StringSlice) + alignof(StringSlice) - 1;
+  template <class T>
+  T* AllocateObject(size_t payload) noexcept {
+    constexpr size_t overhead = sizeof(T) + alignof(T) - 1;
     if (payload > SIZE_MAX - overhead) {
       status_ = StatusCode::kTooBigData;
       return nullptr;
@@ -102,8 +111,7 @@ class LambStageArena {
     size_t available = overhead + payload;
     void* base = Allocate(available);
     if (!base) return nullptr;
-    return static_cast<StringSlice*>(
-        std::align(alignof(StringSlice), sizeof(StringSlice), base, available));
+    return static_cast<T*>(std::align(alignof(T), sizeof(T), base, available));
   }
 
   template <typename Fill>
@@ -114,7 +122,7 @@ class LambStageArena {
       status_ = StatusCode::kTooBigData;
       return nullptr;
     }
-    auto* slice = AllocateSlice(small ? 0 : length);
+    auto* slice = AllocateObject<StringSlice>(small ? 0 : length);
     if (!slice) return nullptr;
     char local[StringSlice::kInlineLimit];
     char* out =

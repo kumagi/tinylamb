@@ -26,7 +26,8 @@ namespace tinylamb {
 // defines value i. Only input and literal ordinals cross the kernel ABI.
 struct LambScalar {
   struct Input {
-    const void* values;  // int64_t[], double[] or borrowed StringSlice[].
+    const void*
+        values;  // int64_t[], double[], StringSlice[] or NUMERIC Value[].
     const uint64_t* nulls;
   };
   struct Output {
@@ -52,6 +53,7 @@ struct LambScalar {
     kNullIfError,
     kCast,
     kSafeCast,
+    kPromoteNumeric,
     kNullIf
   };
   // G1 for direct sources only. A binding describes the lifetime of the
@@ -141,7 +143,8 @@ struct LambScalar {
   }
   // SAFE_CAST handles only a conversion failure, never a child error.
   [[nodiscard]] static bool IsCast(Kind kind) noexcept {
-    return kind == Kind::kCast || kind == Kind::kSafeCast;
+    return kind == Kind::kCast || kind == Kind::kSafeCast ||
+           kind == Kind::kPromoteNumeric;
   }
   // After signature validation, these operators consume fixed SSA operands
   // in the current mask. Zero means a leaf or a non-shareable instruction.
@@ -157,7 +160,9 @@ struct LambScalar {
   }
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
     using enum ValueType;
-    return (from == kVarChar && (to == kInt64 || to == kDouble)) ||
+    return (from == kNumeric && (to == kInt64 || to == kDouble)) ||
+           (to == kNumeric && (from == kInt64 || from == kDouble)) ||
+           (from == kVarChar && (to == kInt64 || to == kDouble)) ||
            (from == kInt64 && to == kDouble) ||
            (from == kDouble && to == kInt64);
   }
@@ -310,6 +315,7 @@ struct LambScalar {
     if (!code.empty() && MaterializeLiteral(code.size() - 1, 0)) return true;
     for (size_t i = 0; i < code.size(); ++i) {
       const auto& inst = code[i];
+      if (inst.type == ValueType::kNumeric) return true;
       if (IsCast(inst.kind) && inst.lhs < i &&
           code[inst.lhs].type == ValueType::kVarChar)
         return true;
@@ -424,6 +430,13 @@ struct LambScalar {
       return input;
     }
     if (third) return {};
+    if (input == ValueType::kNumeric) {
+      using enum ScalarFunctionId;
+      if (!second && (builtin == kAbs || builtin == kSign || builtin == kCeil ||
+                      builtin == kCeiling || builtin == kFloor))
+        return input;
+      return {};
+    }
     if (input == ValueType::kDate) {
       using enum ScalarFunctionId;
       if (!second && (IsIntegerDatePart(builtin) || builtin == kUnixDate))
@@ -555,7 +568,9 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> UnaryResult(
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
-    if ((type == ValueType::kDate || SliceInput(type)) &&
+    if (type == ValueType::kNumeric && op == kMinus) return type;
+    if ((type == ValueType::kDate || type == ValueType::kNumeric ||
+         SliceInput(type)) &&
         (op == kIsNull || op == kIsNotNull))
       return ValueType::kInt64;
     if (type != ValueType::kInt64 && type != ValueType::kDouble) return {};
@@ -579,7 +594,8 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BranchResult(
       ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
-    if (lhs == rhs && (lhs == kDate || SliceInput(lhs))) return lhs;
+    if (lhs == rhs && (lhs == kDate || lhs == kNumeric || SliceInput(lhs)))
+      return lhs;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
@@ -587,6 +603,16 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
+    if (lhs == kNumeric || rhs == kNumeric) {
+      const auto other = lhs == kNumeric ? rhs : lhs;
+      if (other != kNumeric && other != kInt64 && other != kDouble) return {};
+      if (IsComparisonPredicate(op)) return kInt64;
+      if (op == BinaryOperation::kModulo && other != kDouble) return kNumeric;
+      if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
+          op == BinaryOperation::kMultiply || op == BinaryOperation::kDivide)
+        return other == kDouble ? kDouble : kNumeric;
+      return {};
+    }
     if (lhs == kVarChar && rhs == kVarChar &&
         (IsComparisonPredicate(op) || IsLike(op)))
       return kInt64;
@@ -747,6 +773,11 @@ struct LambScalar {
                                                         : code[inst.lhs].type))
             return false;
           break;
+        case Kind::kPromoteNumeric:
+          if (inst.lhs >= id || code[inst.lhs].type != ValueType::kInt64 ||
+              inst.type != ValueType::kNumeric)
+            return false;
+          [[fallthrough]];
         case Kind::kCast:
         case Kind::kSafeCast:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
@@ -805,7 +836,8 @@ struct LambScalar {
           [[fallthrough]];
         case Kind::kInput:
         case Kind::kLiteral:
-          if ((!FixedWidth(inst.type) && !SliceInput(inst.type)) ||
+          if ((!FixedWidth(inst.type) && !SliceInput(inst.type) &&
+               inst.type != ValueType::kNumeric) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
           break;
@@ -828,6 +860,8 @@ struct LambScalar {
         }
         case Kind::kNullIf:
           if (inst.op != BinaryOperation::kEquals || inst.lhs >= id ||
+              inst.rhs >= id || inst.type == ValueType::kNumeric ||
+              code[inst.rhs].type == ValueType::kNumeric ||
               inst.type != code[inst.lhs].type)
             return false;
           [[fallthrough]];

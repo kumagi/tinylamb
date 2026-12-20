@@ -76,6 +76,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   LambLiteralFrame frame;
   auto& literals = frame.words;
   TextSlots text;
+  std::vector<std::pair<size_t, Numeric128>> decimals;
   auto boolean = [&](const LambScalar::Inst& value) {
     return LambScalar::Predicate(value) ||
            (value.kind == LambScalar::Kind::kInput &&
@@ -100,7 +101,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (!slot || *slot >= schema.ColumnCount()) return false;
       const auto& col = schema.GetColumn(*slot);
       if ((!LambScalar::FixedWidth(col.Type()) &&
-           !LambScalar::SliceInput(col.Type())) ||
+           !LambScalar::SliceInput(col.Type()) &&
+           col.Type() != ValueType::kNumeric) ||
           col.IsUnsigned() || col.IsInterval())
         return false;
       code.push_back({LambScalar::Kind::kInput,
@@ -111,6 +113,16 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
+      if (literal.type == ValueType::kNumeric && !literal.IsNull()) {
+        code.push_back({LambScalar::Kind::kLiteral,
+                        static_cast<uint32_t>(literals.size()),
+                        0,
+                        {},
+                        literal.type});
+        if (bound) decimals.emplace_back(literals.size(), literal.AsNumeric());
+        literals.push_back(0);
+        return true;
+      }
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsInterval() && !literal.IsJson() && !literal.IsVector() &&
           !literal.Collation()) {
@@ -156,8 +168,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // TargetValueType alone also covers BOOL, narrow and unsigned
       // integer widths, and casts that round through FLOAT32.
       const auto target = AsciiToUpper(cast.TargetTypeName());
-      const bool numeric =
-          target == "INT64" || target == "DOUBLE" || target == "FLOAT64";
+      const bool numeric = target == "INT64" || target == "DOUBLE" ||
+                           target == "FLOAT64" || target == "NUMERIC";
       const auto type = cast.TargetValueType();
       // Only a syntactic NULL has static lifetime. Keep temporal strings,
       // JSON and other semantic subtypes out of the plain slice ABI.
@@ -208,7 +220,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             call->FuncId() == F::kNulliferror) {
           const auto type = code.back().type;
           if (args.size() != 1 || LambScalar::Predicate(code.back()) ||
-              (!LambScalar::FixedWidth(type) && !LambScalar::SliceInput(type)))
+              (!LambScalar::FixedWidth(type) && !LambScalar::SliceInput(type) &&
+               type != ValueType::kNumeric))
             return false;
           const bool test = call->FuncId() == F::kIserror;
           code.push_back({test ? kIsError : kNullIfError,
@@ -280,6 +293,14 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // order without recursively constructing an auxiliary expression tree.
       const auto start = code.size();
       ValueType type = ValueType::kNull;
+      // The result type depends on all arms, even those not selected.
+      // Keep any conversion inside its arm, after checked arithmetic.
+      TypeTag target;
+      try {
+        target = expr->ResultType(schema).GetType();
+      } catch (const std::runtime_error&) {
+        return false;
+      }
       bool mixed = false;
       auto arm = [&](const Expression& e) {
         if (code.size() >= UINT32_MAX) return false;
@@ -287,9 +308,20 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           code.push_back({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
-        if (!self(self, e)) return false;
+        if (!self(self, e) || boolean(code.back())) return false;
+        if ((target == TypeTag::kNumeric &&
+             code.back().type == ValueType::kInt64) ||
+            (target == TypeTag::kDouble &&
+             code.back().type == ValueType::kNumeric)) {
+          if (code.size() >= UINT32_MAX) return false;
+          const bool decimal = target == TypeTag::kNumeric;
+          code.push_back({decimal ? kPromoteNumeric : kCast,
+                          static_cast<uint32_t>(code.size() - 1),
+                          0,
+                          {},
+                          decimal ? ValueType::kNumeric : ValueType::kDouble});
+        }
         const auto& value = code.back();
-        if (boolean(value)) return false;
         if (type == ValueType::kNull) type = value.type;
         mixed |= type != value.type;
         const auto common = LambScalar::BranchResult(type, value.type);
@@ -332,20 +364,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       }
       if (type == ValueType::kNull || merges.size() > UINT32_MAX - code.size())
         return false;
-      // The evaluator bases promotion on the resolved AST, including
-      // unchosen arms. Decline ambiguous bindings before emitting a cast.
-      if (coalesce) {
-        const auto common = call->CoalesceType(schema);
-        if (!common.HasValue() || (mixed && common.Value() != TypeTag::kDouble))
-          return false;
-      } else if (mixed) {
-        try {
-          if (expr->ResultType(schema).GetType() != TypeTag::kDouble)
-            return false;
-        } catch (const std::runtime_error&) {
-          return false;
-        }
-      }
+      if ((coalesce && target == TypeTag::kInvalid) ||
+          (mixed && target != TypeTag::kDouble))
+        return false;
       for (size_t i = start; i < code.size(); ++i)
         if (code[i].type == ValueType::kNull) code[i].type = type;
       for (auto it = merges.rbegin(); it != merges.rend(); ++it) {
@@ -389,6 +410,12 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   }
   if (!item.program.Valid()) return {};
   PackTextLiterals(literals, text);
+  for (const auto& [slot, number] : decimals) {
+    literals[slot] = static_cast<int64_t>(literals.size());
+    literals.push_back(number.RawHi());
+    literals.push_back(std::bit_cast<int64_t>(number.RawLo()));
+    literals.push_back(number.Scale());
+  }
   if (bound) *bound = std::move(frame);
   return item;
 }
@@ -548,7 +575,10 @@ std::vector<LambProjectionStage::Item> MatchReductionKeys(
 std::optional<LambProjectionStage::Item> MatchAggregateChild(
     size_t ordinal, const AggregateExpression& agg, const Schema& input) {
   if (!LambAggregateTraits::Simple(agg)) return {};
-  return LambProjectionStage::Match(ordinal, agg.Child(), input);
+  auto item = LambProjectionStage::Match(ordinal, agg.Child(), input);
+  // The reduction input view currently accepts word-sized results only.
+  if (item && item->program.code.back().type == ValueType::kNumeric) return {};
+  return item;
 }
 }  // namespace
 

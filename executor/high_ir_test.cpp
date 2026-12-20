@@ -55,6 +55,7 @@
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "type/date.hpp"
+#include "type/numeric.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {
@@ -289,6 +290,7 @@ TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
                                                       {"DOUBLE", kDouble},
                                                       {"FLOAT64", kDouble},
                                                       {"DATE", kDate},
+                                                      {"NUMERIC", kNumeric},
                                                       {"STRING", kVarChar},
                                                       {"VARCHAR", kVarChar},
                                                       {"BYTES", kBytes}}) {
@@ -304,7 +306,7 @@ TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
       EXPECT_EQ(item->program.code.front().type, type);
       EXPECT_TRUE(item->program.RequiredBindings().Accepts(nullptr, nullptr));
       EXPECT_TRUE(bound.literals.words.empty());
-      EXPECT_FALSE(item->program.NeedsArena());
+      EXPECT_EQ(item->program.NeedsArena(), type == kNumeric);
       for (bool native : {false, true}) {
         if (native) {
           if (!JitInt64Kernels::Available()) break;
@@ -1836,6 +1838,10 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 {},
                                 direct,
                                 static_cast<uint8_t>(arity)}));
+  } else if (expr->Type() == TypeTag::kUnaryExp) {
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kUnary);
+  } else if (expr->Type() == TypeTag::kConstantValue) {
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kLiteral);
   } else if (expr->Type() == TypeTag::kCastExp) {
     ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
   } else if (expr->Type() == TypeTag::kInExp) {
@@ -1884,6 +1890,12 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       const auto value = output.ValueAt(i);
       ASSERT_EQ(value.type, ast.type);
       EXPECT_EQ(value, ast) << i;
+      if (ast.type == ValueType::kNumeric) {
+        const auto actual = value.AsNumeric(), expected = ast.AsNumeric();
+        EXPECT_EQ(actual.RawHi(), expected.RawHi()) << i;
+        EXPECT_EQ(actual.RawLo(), expected.RawLo()) << i;
+        EXPECT_EQ(actual.Scale(), expected.Scale()) << i;
+      }
       if (ast.type == ValueType::kDouble && ast.AsDouble() == 0.0)
         EXPECT_EQ(std::signbit(value.AsDouble()), std::signbit(ast.AsDouble()));
     }
@@ -1901,6 +1913,220 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       EXPECT_EQ(result.GetStatus(), ast.GetStatus());
       EXPECT_EQ(result.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
     }
+  }
+}
+
+TEST(HighProgramTest, NumericOperandsKeepEveryDigitAndScale) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
+            Column("i", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b"),
+             i = ColumnValueExp("t.i");
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, large,
+                        Numeric128::Parse("9007199254740993.000000001"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, negative,
+                        Numeric128::Parse("-9007199254740993.000000002"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, small, Numeric128::Parse("-1.200", 38, 3));
+  const auto two = Value::Numeric(Numeric128::FromInt64(2));
+  const auto zero = Value::Numeric(Numeric128::Zero(6));
+  const auto literal = ConstantValueExp(Value::Numeric(negative));
+  DataChunk input(schema);
+  input.Append(
+      Row({Value::Numeric(large), two, Value(INT64_C(9007199254740993))}));
+  input.Append(Row({Value::Numeric(small), Value::Numeric(small), Value(-1)}));
+  input.Append(Row({Value(), two, Value(INT64_MIN)}));
+  input.Append(Row({two, Value(), Value()}));
+  input.Append(Row({Value(), Value(), Value(INT64_MAX)}));
+  input.Append(Row({two, zero, Value(0)}));
+  const std::vector<uint32_t> all{1, 0, 2, 5, 4, 3, 0};
+
+  CheckBuiltinStage(schema, input, literal, all, {});
+  for (auto op : {kAdd, kSubtract, kMultiply, kEquals, kLessThan, kGreaterThan,
+                  kIsDistinctFrom, kIsNotDistinctFrom}) {
+    auto expr = BinaryExpressionExp(a, op, b);
+    SCOPED_TRACE(expr->ToString());
+    CheckBuiltinStage(schema, input, expr, all, {});
+  }
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(a, kDivide, b),
+                    {0, 2, 1, 4, 3, 0}, {5});
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(a, kAdd, literal), all,
+                    {});
+  for (auto expr :
+       {BinaryExpressionExp(a, kEquals, i),
+        BinaryExpressionExp(i, kLessThan, a),
+        BinaryExpressionExp(i, kSubtract, a), BinaryExpressionExp(a, kAdd, i),
+        CastExpressionExp(i, "NUMERIC"), CastExpressionExp(i, "NUMERIC", true),
+        UnaryExpressionExp(a, UnaryOperation::kMinus),
+        UnaryExpressionExp(a, UnaryOperation::kIsNull),
+        UnaryExpressionExp(a, UnaryOperation::kIsNotNull)}) {
+    SCOPED_TRACE(expr->ToString());
+    CheckBuiltinStage(schema, input, expr, all, {});
+  }
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(a, kModulo, b),
+                    {0, 1, 2, 3, 4}, {5});
+  using F = ScalarFunctionId;
+  for (const auto& [name, id] :
+       std::vector<std::pair<std::string, F>>{{"abs", F::kAbs},
+                                              {"sign", F::kSign},
+                                              {"ceil", F::kCeil},
+                                              {"ceiling", F::kCeiling},
+                                              {"floor", F::kFloor}}) {
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {a}), all, {}, id,
+                      ValueType::kNumeric);
+  }
+}
+
+TEST(HighProgramTest, NumericBranchesMaskAndRecoverCheckedArithmetic) {
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("a", ValueType::kNumeric),
+                            Column("b", ValueType::kNumeric)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  const auto sum = BinaryExpressionExp(a, kAdd, b);
+  const auto ratio = BinaryExpressionExp(a, kDivide, b);
+  const auto positive = BinaryExpressionExp(
+      b, kGreaterThan, ConstantValueExp(Value::Numeric(Numeric128::Zero())));
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, max,
+      Numeric128::Parse("99999999999999999999999999999.999999999"));
+  const auto one = Value::Numeric(Numeric128::FromInt64(1));
+  DataChunk input(schema);
+  input.Append(Row({Value::Numeric(max), one}));
+  input.Append(Row({one, Value::Numeric(Numeric128::Zero())}));
+  input.Append(Row({Value(), one}));
+  input.Append(Row({one, Value::Numeric(Numeric128::FromInt64(-3))}));
+  const std::vector<uint32_t> all{2, 1, 3, 0, 1};
+  auto checked = FunctionCallExp("if", {positive, sum, ratio});
+
+  CheckBuiltinStage(schema, input, checked, {2, 3, 2}, {0, 1});
+  for (const auto& expr : {CaseExpressionExp({{positive, a}}, sum),
+                           FunctionCallExp("if", {positive, ratio, a}),
+                           FunctionCallExp("coalesce", {a, sum, b}),
+                           FunctionCallExp("iferror", {checked, b}),
+                           FunctionCallExp("iserror", {checked}),
+                           FunctionCallExp("nulliferror", {checked})}) {
+    SCOPED_TRACE(expr->ToString());
+    CheckBuiltinStage(schema, input, expr, all, {});
+  }
+}
+
+TEST(HighProgramTest, ConditionalNumericPromotionRetainsIntegerScale) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kNumeric), Column("n", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), n = ColumnValueExp("t.n");
+  const auto positive = BinaryExpressionExp(n, BinaryOperation::kGreaterThan,
+                                            ConstantValueExp(Value(0)));
+  const auto doubled = BinaryExpressionExp(n, BinaryOperation::kAdd, n);
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, exact,
+                        Numeric128::Parse("9007199254740993.005", 38, 3));
+  DataChunk input(schema);
+  input.Append(Row({Value::Numeric(exact), Value(9)}));
+  input.Append(Row({Value::Numeric(exact), Value(-2)}));
+  input.Append(Row({Value(), Value(INT64_MAX)}));
+  input.Append(Row({Value::Numeric(exact), Value()}));
+  const std::vector<uint32_t> rows{0, 2, 3, 1, 0};
+  for (const auto& expr :
+       {CaseExpressionExp({{positive, n}}, a),
+        FunctionCallExp("if", {positive, a, n}),
+        FunctionCallExp("coalesce", {a, n}),
+        FunctionCallExp("iferror", {doubled, a}),
+        FunctionCallExp("if", {positive, a, ConstantValueExp(Value(0.5))}),
+        CastExpressionExp(n, "NUMERIC")}) {
+    SCOPED_TRACE(expr->ToString());
+    CheckBuiltinStage(schema, input, expr, rows, {});
+  }
+}
+
+TEST(HighProgramTest, NumericCastsDistinguishConversionAndOperandErrors) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kNumeric), Column("x", ValueType::kDouble)});
+  const auto a = ColumnValueExp("t.a"), x = ColumnValueExp("t.x");
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, huge,
+      Numeric128::Parse("99999999999999999999999999999.999999999"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, half, Numeric128::Parse("-2.5"));
+  DataChunk input(schema);
+  input.Append(Row({Value::Numeric(half), Value(1.125)}));
+  input.Append(Row(
+      {Value::Numeric(huge), Value(std::numeric_limits<double>::infinity())}));
+  input.Append(Row({Value(), Value()}));
+  input.Append(Row({Value::Numeric(Numeric128::Zero()),
+                    Value(std::numeric_limits<double>::quiet_NaN())}));
+  const auto doubled = BinaryExpressionExp(a, BinaryOperation::kAdd, a);
+  const std::vector<uint32_t> all{2, 0, 1, 3, 0};
+
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(x, BinaryOperation::kLessThan, a), all,
+                    {});
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(a, BinaryOperation::kNotEquals, x), all,
+                    {});
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(a, BinaryOperation::kSubtract, x),
+                    {2, 0, 0}, {});
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(x, BinaryOperation::kDivide, a),
+                    {0, 2, 0}, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(x, "NUMERIC"), {0, 2},
+                    {1, 3});
+  CheckBuiltinStage(schema, input, CastExpressionExp(x, "NUMERIC", true), all,
+                    {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(a, "INT64"), {0, 2, 3},
+                    {1});
+  CheckBuiltinStage(schema, input, CastExpressionExp(a, "INT64", true), all,
+                    {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(a, "DOUBLE"), all, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(doubled, "INT64", true),
+                    {0, 2, 3}, {1});
+}
+
+TEST(HighProgramTest, NumericResultsOutliveStageArenaAndLiteralRebinding) {
+  const Schema schema("t", {Column("a", ValueType::kNumeric)});
+  const auto a = ColumnValueExp("t.a");
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, first,
+                        Numeric128::Parse("987654321012345678.000000001"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, next,
+                        Numeric128::Parse("-0.00000000000000000001", 38, 20));
+  const auto add = [&](Numeric128 v) {
+    return BinaryExpressionExp(a, BinaryOperation::kAdd,
+                               ConstantValueExp(Value::Numeric(v)));
+  };
+  LambProjectionStage::Bound bound{};
+  auto item =
+      LambProjectionStage::Match(0, add(first), schema, &bound.literals);
+  ASSERT_TRUE(item);
+  ASSERT_TRUE(item->program.NeedsArena());
+  LambLiteralFrame other;
+  auto rebound = LambProjectionStage::Match(0, add(next), schema, &other);
+  ASSERT_TRUE(rebound);
+  ASSERT_EQ(item->program, rebound->program);
+  bound.stage = *item;
+  DataChunk batch(schema), second(schema);
+  batch.Append(Row({Value::Numeric(Numeric128::Zero())}));
+  second.Append(Row({Value()}));
+  second.Append(Row({Value::Numeric(Numeric128::Zero())}));
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                          bound.Evaluate(batch, schema, &attempted));
+    EXPECT_EQ(attempted, native);
+    std::swap(bound.literals, other);
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, again,
+                          bound.Evaluate(second, schema, &attempted));
+    std::swap(bound.literals, other);
+
+    EXPECT_EQ(attempted, native);
+    EXPECT_EQ(out.ValueAt(0), Value::Numeric(first));
+    EXPECT_TRUE(again.ValueAt(0).IsNull());
+    EXPECT_EQ(again.ValueAt(1), Value::Numeric(next));
+    EXPECT_EQ(again.ValueAt(1).AsNumeric().Scale(), next.Scale());
   }
 }
 
@@ -3952,7 +4178,7 @@ TEST(HighProgramTest, NumericCastStageReplaysOnlyUncaughtConversionErrors) {
                       {valid, strict,
                        CastExpressionExp(ConstantValueExp(Value()), "INT64")}),
       all, {});
-  for (const auto* target : {"UINT64", "INT32", "BOOL", "NUMERIC"})
+  for (const auto* target : {"UINT64", "INT32", "BOOL", "NUMERIC(10,2)"})
     EXPECT_FALSE(
         LambProjectionStage::Match(0, CastExpressionExp(d, target), schema));
 }

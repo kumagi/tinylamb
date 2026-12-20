@@ -232,7 +232,7 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [関数レジストリ](../../expression/function_registry.hpp) の `kUnknown` を除く 286 ID を一度ずつ分類する。固定名は先頭の登録名、動的な EXTRACT は列挙名を使う。別名は二重に数えない。
 
-[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 109 ID、226 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
+[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE、NUMERIC の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 109 ID、231 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
 
 残り 170 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
 
@@ -247,23 +247,25 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [Utf8RepairRequiresBytesAndPreservesEmbeddedZeros](../../executor/high_ir_test.cpp) で BYTES 限定の型検査、UTF-8 の途切れ、埋め込み NUL、NULL、選択行の重複と変換後の LENGTH を検査する。
 
+NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProgramTest](../../executor/high_ir_test.cpp) は AST と通常評価・LLVM の係数の上位、下位、小数桁、NULL とエラーを比較する。選択行の順序、リテラル再束縛、分岐、変換、オーバーフローも対象とする。[NumericArenaFailureCannotBeCaughtByIsError](../../expression/jit_test.cpp) は NULL 行の読み飛ばしとメモリ不足の伝播を検査する。
+
 ### kCallBuiltin（109 ID）
 
-`__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (2),
+`__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (3),
 `acos` (2), `add_months` (1), `ascii` (2), `asin` (2), `atan2` (4), `atan` (2),
 `bit_count` (1), `byte_left` (1), `byte_length` (2), `byte_reverse` (1), `byte_right` (1), `byte_strpos` (2),
-`byte_substr` (2), `cbrt` (2), `ceil` (2), `ceiling` (2), `char_length` (2), `character_length` (2),
+`byte_substr` (2), `cbrt` (2), `ceil` (3), `ceiling` (3), `char_length` (2), `character_length` (2),
 `concat` (2), `contains_substr` (1), `cos` (2), `cosh` (2), `cot` (2), `coth` (2),
 `csc` (2), `csch` (2), `date_from_unix_date` (1), `degrees` (2), `div` (1), `ends_with` (2),
 `exp` (2), `extract_day` (1), `extract_dayofweek` (1), `extract_dayofyear` (1), `extract_hour` (1), `extract_isoweek` (1),
 `extract_isoyear` (1), `extract_microsecond` (1), `extract_millisecond` (1), `extract_minute` (1), `extract_month` (1), `extract_nanosecond` (1),
-`extract_quarter` (1), `extract_second` (1), `extract_week` (1), `extract_weekday` (1), `extract_year` (1), `floor` (2),
+`extract_quarter` (1), `extract_second` (1), `extract_week` (1), `extract_weekday` (1), `extract_year` (1), `floor` (3),
 `from_base32` (2), `from_base64` (2), `from_hex` (2), `greatest` (6), `ieee_divide` (4), `instr` (1),
 `is_inf` (2), `is_nan` (2), `last_day` (1), `least` (6), `left` (2), `length` (2),
 `ln` (2), `log10` (2), `log` (6), `ltrim` (4), `mod` (1), `months_between` (1),
 `octet_length` (2), `pow` (4), `power` (4), `radians` (2), `repeat` (2), `reverse` (2),
 `right` (2), `round` (4), `rtrim` (4), `safe_add` (4), `safe_convert_bytes_to_string` (1), `safe_divide` (4),
-`safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2), `sech` (2), `sign` (2),
+`safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2), `sech` (2), `sign` (3),
 `sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2), `strpos` (4), `substr` (4),
 `substring` (4), `tan` (2), `tanh` (2), `to_base32` (2), `to_base64` (2), `to_hex` (2),
 `trim` (4), `trunc` (4), `truncate` (4), `unicode` (1), `unix_date` (1), `utf8_left` (1),

@@ -28,6 +28,7 @@
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
@@ -4223,6 +4224,10 @@ bool BindStageInputs(const DataChunk& input,
           col.ColumnCollation() != Collation::kNone)
         return false;
       views.push_back({view.strings, view.null_bitmap});
+    } else if (inst.type == ValueType::kNumeric) {
+      const auto& cells = col.NestedData();
+      if (cells.size() != rows) return false;
+      views.push_back({cells.data(), view.null_bitmap});
     } else if (inst.type == ValueType::kDouble) {
       if (col.DoubleData().size() != rows) return false;
       views.push_back({view.doubles, view.null_bitmap});
@@ -4251,6 +4256,13 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
       result.Append(type == ValueType::kBytes ? Value::Bytes(text)
                                               : Value(std::string(text)));
     }
+  } else if (type == ValueType::kNumeric) {
+    // Numeric results borrow arena storage until the batch is published.
+    // Read only live pointers and preserve the exact coefficient and scale.
+    for (size_t i = 0; i < count; ++i)
+      result.Append(nulls[i] ? Value()
+                             : Value::Numeric(
+                                   *std::bit_cast<const Numeric128*>(bits[i])));
   } else if (type == ValueType::kDouble) {
     std::array<double, kDefaultVectorSize> values;
     for (size_t i = 0; i < count; ++i)
@@ -4345,6 +4357,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         values[id] = reused ? *reused : load(stage.inputs[inst.lhs]).Read();
         break;
       case kLiteral: {
+        if (inst.type == ValueType::kNumeric) {
+          values[id] = LambNumericLiteral(literals.data() + literals[inst.lhs]);
+          break;
+        }
         if (!LambScalar::SliceInput(inst.type)) {
           values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
@@ -4361,6 +4377,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          : Value(std::string(slice->View()));
         break;
       }
+      case kPromoteNumeric:
       case kCast:
       case kSafeCast:
       case kInSet:
@@ -4395,6 +4412,14 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               return hit < 0 ? Value() : Value(hit != 0);
             }
             return in->ProbeConstantList(cell.Read());
+          }
+          if (source == ValueType::kNumeric ||
+              inst.type == ValueType::kNumeric ||
+              (inst.kind == kBinary &&
+               code[inst.rhs].type == ValueType::kNumeric)) {
+            if (inst.kind == kBinary)
+              return EvaluateLambNumeric(inst, arg, values[inst.rhs]);
+            return EvaluateLambNumeric(inst, arg, Value());
           }
           auto cast = [&](const Value& input) {
             return TryCastValue(

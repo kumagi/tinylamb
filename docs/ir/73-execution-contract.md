@@ -544,7 +544,11 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 
 通常評価と CodegenBuilder は同じ結果 ID を読む。出力順と行順が競合する場合、通常評価は最初に失敗した行以降について、出力順にその結果までの命令を再評価し、先の列で発生したエラーを優先する。キャンセルやメモリ不足は直ちに返す。出力 ID 列は JIT キャッシュキーに含め、実行時の入力と定数は先頭の出力記述子に束縛する。
 
-明示的な `CAST(NULL AS T)` と `SAFE_CAST(NULL AS T)` は INT64・DOUBLE（FLOAT64）・DATE・STRING（VARCHAR）・BYTES の場合に `kNull` を生成する。静的な NULL は列や定数フレームを読まず、選択後の行数だけ型付きの NULL を出力する。実行時パラメータの現在値が NULL でも静的な NULL と見なさない。単独の定数出力は命令が一つの場合に限る。複数出力の DAG では同じ型の NULL を共有できる。固定幅の出力だけを許し、全命令がいずれかの出力から到達できることを検査する。
+**NUMERIC の束縛と寿命**。NUMERIC は符号付き 128 ビットの係数と小数桁を保持する。入力は平坦な列の `NestedData()` にある Value と NULL ビットを借用する。実行フレームのリテラルスロットは、係数上位・下位・小数桁を並べた 3 ワードの先頭を相対位置で指す。LLVM は有効かつ非 NULL の行だけを読み、[LambStageArena](../../expression/lamb_stage_arena.hpp) に整列して格納した Numeric128 の参照を 1 ワードのレーンで渡す。NUMERIC を含むカーネルはアリーナを要求する。NUMERIC の結果がある場合は行ごとに領域を再利用せず、[StageResult](../../executor/detail/pipeline/pipeline_ops.cpp) が公開前に各値を複製する。確保失敗は SQL のエラー回復を経由せず呼び出し元へ返す。
+
+通常評価と LLVM は [EvaluateLambNumeric](../../expression/lamb_numeric.hpp) を介して AST の演算を使う。符号反転、NULL 判定、ABS・SIGN・CEIL・CEILING・FLOOR、四則と比較、DISTINCT 判定、DOUBLE を含まない剰余、INT64・DOUBLE と NUMERIC 間の CAST・SAFE_CAST を扱う。CASE・IF・COALESCE・IFNULL・IFERROR の整数の枝は、結果が NUMERIC なら `kPromoteNumeric` で小数桁 0 に昇格する。明示的な CAST AS NUMERIC は既定の小数桁を使う。結果が DOUBLE のときは NUMERIC の枝を DOUBLE に変換する。変換は各枝の評価後に置き、元の短絡条件と子のエラーを保つ。NUMERIC は共有 DAG の固定幅値、圧縮列の直接入力、集約の 1 ワード入力として扱わない。
+
+明示的な `CAST(NULL AS T)` と `SAFE_CAST(NULL AS T)` は INT64・DOUBLE（FLOAT64）・DATE・STRING（VARCHAR）・BYTES・NUMERIC の場合に `kNull` を生成する。静的な NULL は列や定数フレームを読まず、選択後の行数だけ型付きの NULL を出力する。実行時パラメータの現在値が NULL でも静的な NULL と見なさない。単独の定数出力は命令が一つの場合に限る。複数出力の DAG では同じ型の NULL を共有できる。固定幅の出力だけを許し、全命令がいずれかの出力から到達できることを検査する。
 
 射影の入力列は直接転送する。非 NULL の符号付き INT64、DOUBLE、DATE の定数だけを出力する場合は、[射影ステージ](../../executor/detail/high_program.cpp) が入力列を要求せず、実行ごとの定数フレームを読む。出力行数は選択後の論理行数に従う。複数の数値出力を一つの SSA にまとめる際も、値が等しい定数のスロットは別々に保つ。再束縛後もコンパイル済みコードを共有できる。
 

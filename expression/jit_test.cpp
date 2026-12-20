@@ -45,6 +45,7 @@
 #include "expression/function_registry.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
+#include "expression/lamb_stage_arena.hpp"
 #include "expression/unary_expression.hpp"
 #include "gtest/gtest.h"
 #include "type/date.hpp"
@@ -310,9 +311,9 @@ TEST(JitTest, CheckedInvariantOverflowRequiresAPassingRow) {
 
 TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
   using enum LambScalar::Kind;
-  constexpr std::array types{ValueType::kInt64, ValueType::kDouble,
+  constexpr std::array types{ValueType::kInt64,   ValueType::kDouble,
                              ValueType::kVarChar, ValueType::kBytes,
-                             ValueType::kDate};
+                             ValueType::kDate,    ValueType::kNumeric};
   size_t functions = 0, signatures = 0;
   for (size_t i = 1; i < detail::kScalarFunctionIdTableSize; ++i) {
     const auto id = static_cast<ScalarFunctionId>(i);
@@ -357,7 +358,38 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
   }
   // Coverage floors from the W2.2 inventory. Aliases share a registry ID.
   EXPECT_GE(functions, 109U);
-  EXPECT_GE(signatures, 226U);
+  EXPECT_GE(signatures, 231U);
+}
+
+TEST(JitTest, NumericArenaFailureCannotBeCaughtByIsError) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  LambScalar program{{{kInput, 0, 0, {}, ValueType::kNumeric}, {kIsError, 0}}};
+  ASSERT_TRUE(program.Valid());
+  ASSERT_TRUE(program.NeedsArena());
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(kernel);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coordinator.AcquireGrant(1));
+  LambStageArena arena(&grant);
+  const Value cell = Value::Numeric(Numeric128::FromInt64(123));
+  uint64_t missing = 1;
+  const LambScalar::Input input{&cell, &missing};
+  int64_t bits{};
+  uint8_t nulls{};
+  auto run = [&] {
+    return kernel->RunStage(&input, nullptr, nullptr, 1, &bits, &nulls, nullptr,
+                            nullptr, nullptr, &arena);
+  };
+
+  EXPECT_EQ(run(), 1U);
+  EXPECT_EQ(bits, 0);
+  ASSERT_SUCCESS(arena.GetStatus());
+  missing = 0;
+  EXPECT_EQ(run(), UINT64_MAX);
+  EXPECT_EQ(arena.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  arena.Reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
 TEST(JitTest, TypedNullRootsCannotHideUnreachableCheckedWork) {

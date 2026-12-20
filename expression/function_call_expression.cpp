@@ -5127,6 +5127,11 @@ ValOr ExecuteFixedBuiltin(SF id, std::span<const Value> args) {
 
 ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
   if (args.empty() || args.size() > 2) return Status::kInvalidArgument;
+  if (args.size() == 1 && IsNum(args.front()) &&
+      In(id, SF::kAbs, SF::kSign, SF::kFloor, SF::kCeil, SF::kCeiling)) {
+    bool found = false;
+    return EvalFixedMathTable({}, args, id, &found);
+  }
   for (const auto& arg : args) {
     if (arg.IsUnsigned() || !(arg.IsNull() || IsInt(arg) || IsDbl(arg)))
       return Status::kInvalidArgument;

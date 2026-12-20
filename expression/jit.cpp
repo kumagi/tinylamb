@@ -46,6 +46,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
+#include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/repeated_text.hpp"
 #include "expression/reversed_text.hpp"
@@ -2331,7 +2332,11 @@ uint64_t FixedResult(ValueType expected, uint64_t* bits, LambStageArena* arena,
     const auto& value = result.Value();
     if (value.IsNull()) return 3;
     if (value.type != expected) return reject(StatusCode::kCorrupt);
-    if (expected == ValueType::kDouble)
+    if (expected == ValueType::kNumeric) {
+      const auto* stored = arena->StoreNumeric(value.AsNumeric());
+      if (!stored) return 2;
+      *bits = std::bit_cast<uint64_t>(stored);
+    } else if (expected == ValueType::kDouble)
       *bits = std::bit_cast<uint64_t>(value.value.double_value);
     else if (expected == ValueType::kDate)
       *bits = std::bit_cast<uint64_t>(value.DateDays());
@@ -2375,6 +2380,63 @@ constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
   return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
          (static_cast<uint32_t>(result) << 16);
 }
+// A numeric input comes from a nested Value column or a frame-relative
+// triple. Only active, non-NULL lanes may inspect either representation.
+extern "C" const Numeric128* TinylambNumericLeaf(LambStageArena* arena,
+                                                 const void* base,
+                                                 uint64_t index,
+                                                 uint32_t literal) noexcept {
+  if (literal) {
+    const auto* frame = static_cast<const int64_t*>(base);
+    const auto* body = frame + frame[index];
+    if (body[2] < 0 || body[2] > Numeric128::kMaxScale) {
+      arena->RecordFailure(StatusCode::kCorrupt);
+      return nullptr;
+    }
+    return arena->StoreNumeric(
+        Numeric128::FromRaw(body[0], std::bit_cast<uint64_t>(body[1]),
+                            static_cast<uint8_t>(body[2])));
+  }
+  const auto& cell = static_cast<const Value*>(base)[index];
+  if (!cell.IsNumeric()) {
+    arena->RecordFailure(StatusCode::kCorrupt);
+    return nullptr;
+  }
+  return arena->StoreNumeric(cell.AsNumeric());
+}
+
+// The compiled module can outlive its source program. Carry the operation
+// tags as constants, not a pointer into that program's instruction vector.
+extern "C" uint64_t TinylambNumericOp(uint32_t tags, uint32_t signature,
+                                      uint64_t lhs, uint64_t rhs,
+                                      uint64_t lhs_null, uint64_t rhs_null,
+                                      uint64_t* bits,
+                                      LambStageArena* arena) noexcept {
+  using enum LambScalar::Kind;
+  const auto kind = static_cast<LambScalar::Kind>(tags & 255);
+  const auto op = tags >> 8;
+  const auto first = static_cast<ValueType>(signature & 255);
+  const auto second = static_cast<ValueType>((signature >> 8) & 255);
+  const auto result = static_cast<ValueType>(signature >> 16);
+  LambScalar::Inst inst(kind, 0, 0, {}, result);
+  if (kind == kBinary) inst.op = static_cast<BinaryOperation>(op);
+  if (kind == kUnary) inst.unary = static_cast<UnaryOperation>(op);
+  if (kind == kCallBuiltin) {
+    inst.builtin = static_cast<ScalarFunctionId>(op);
+    inst.arity = second == ValueType::kNull ? 1 : 2;
+  }
+  auto read = [](ValueType type, uint64_t word, bool missing) {
+    if (missing || type == ValueType::kNull) return Value();
+    if (type == ValueType::kNumeric)
+      return Value::Numeric(*std::bit_cast<const Numeric128*>(word));
+    return LambScalar::FixedValue(type, std::bit_cast<int64_t>(word));
+  };
+  return FixedResult(result, bits, arena, [&] {
+    const auto a = read(first, lhs, lhs_null);
+    return EvaluateLambNumeric(inst, a, read(second, rhs, rhs_null));
+  });
+}
+
 extern "C" uint64_t TinylambFixedBuiltin(uint32_t id, uint32_t signature,
                                          uint64_t lhs, uint64_t rhs,
                                          uint64_t* bits,
@@ -2546,6 +2608,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                        [](const auto& inst) {
                          return inst.kind == LambScalar::Kind::kCallBuiltin ||
                                 inst.kind == LambScalar::Kind::kInSet ||
+                                inst.type == ValueType::kNumeric ||
                                 LambScalar::SliceInput(inst.type);
                        });
   };
@@ -2692,6 +2755,24 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       return active;
     };
+    auto numeric_leaf = [&](Val* base, Val* index, Val* missing, bool literal) {
+      auto* active = call_active(missing, BFalse(u));
+      auto* number = u.IfElse(
+          active, "numeric_leaf",
+          [&]() -> Val* {
+            auto* sig = llvm::FunctionType::get(
+                u.ptr, {u.ptr, u.ptr, u.i64, u.i32}, false);
+            auto* callee = u.b.CreateIntToPtr(
+                u.I64(reinterpret_cast<uintptr_t>(&TinylambNumericLeaf)),
+                u.ptr);
+            return u.b.CreateCall(sig, callee,
+                                  {fn->getArg(6), base, index, u.I32(literal)});
+          },
+          [&] { return llvm::Constant::getNullValue(u.ptr); });
+      auto* absent = u.b.CreateIsNull(number);
+      runtime_failure = u.Or(runtime_failure, u.And(active, absent));
+      return SsaLane{u.b.CreatePtrToInt(number, u.i64), absent};
+    };
     for (size_t id = 0; id < count; ++id) {
       if (!hoist.empty() && !hoist[id]) {
         // Preserve definition IDs. No hoisted operation can read this slot.
@@ -2711,6 +2792,50 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       SsaLane value;
       Val* failed = BFalse(u);
+      const bool two_args = inst.kind == kBinary ||
+                            (inst.kind == kCallBuiltin && inst.arity == 2);
+      if ((two_args || inst.kind == kUnary || LambScalar::IsCast(inst.kind) ||
+           inst.kind == kCallBuiltin) &&
+          (inst.type == ValueType::kNumeric ||
+           program.code[inst.lhs].type == ValueType::kNumeric ||
+           (two_args && program.code[inst.rhs].type == ValueType::kNumeric))) {
+        const auto& left = values[inst.lhs];
+        const auto& right = two_args ? values[inst.rhs] : left;
+        auto* child_failed = u.Or(left.failed, right.failed);
+        const auto opcode =
+            inst.kind == kCallBuiltin ? static_cast<uint32_t>(inst.builtin)
+            : inst.kind == kUnary     ? static_cast<uint32_t>(inst.unary)
+                                      : static_cast<uint32_t>(inst.op);
+        const auto tags = static_cast<uint32_t>(inst.kind) | (opcode << 8);
+        const auto signature = FixedSignature(
+            program.code[inst.lhs].type,
+            two_args ? program.code[inst.rhs].type : ValueType::kNull,
+            inst.type);
+        auto* code = u.IfElse(
+            call_active(BFalse(u), child_failed), "numeric_op",
+            [&]() -> Val* {
+              auto* sig = llvm::FunctionType::get(
+                  u.i64,
+                  {u.i32, u.i32, u.i64, u.i64, u.i64, u.i64, u.ptr, u.ptr},
+                  false);
+              auto* callee = u.b.CreateIntToPtr(
+                  u.I64(reinterpret_cast<uintptr_t>(&TinylambNumericOp)),
+                  u.ptr);
+              return u.b.CreateCall(
+                  sig, callee,
+                  {u.I32(tags), u.I32(signature), left.value.bits,
+                   right.value.bits, u.Z64(left.value.is_null),
+                   u.Z64(right.value.is_null), call_result, fn->getArg(6)});
+            },
+            [&] { return u.I64(3); });
+        runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+        failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
+        if (!masked) eager_error = u.Or(eager_error, failed);
+        values.push_back({{u.Load(u.i64, call_result), u.Eq(code, u.I64(3)),
+                           inst.type == ValueType::kDouble},
+                          failed});
+        continue;
+      }
       switch (inst.kind) {
         case kInput: {
           if (decoded) {
@@ -2726,6 +2851,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           auto* missing = u.IfElse(
               u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
               [&] { return IsNull(bitmap, physical); });
+          if (inst.type == ValueType::kNumeric) {
+            value = numeric_leaf(data, physical, missing, false);
+            break;
+          }
           if (LambScalar::SliceInput(inst.type)) {
             // Never load a slice payload
             // before resolving the input NULL and control-flow masks.
@@ -2741,6 +2870,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           break;
         }
         case kLiteral:
+          if (inst.type == ValueType::kNumeric) {
+            value = numeric_leaf(literals, u.I64(inst.lhs), BFalse(u), true);
+            break;
+          }
           if (LambScalar::SliceInput(inst.type)) {
             auto* offset = u.LoadAt(u.i64, literals, u.I64(inst.lhs));
             value = {Gep(u, u.i64, literals, offset), BFalse(u)};
@@ -2776,6 +2909,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                        : u.I64(0),
                    BTrue(u), inst.type == ValueType::kDouble};
           break;
+        case kPromoteNumeric:
         case kCast:
         case kSafeCast: {
           const auto& child = values[inst.lhs];
@@ -3175,7 +3309,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       std::ranges::any_of(
                           programs, [](auto* p) { return p->NeedsArena(); })) &&
                      std::ranges::none_of(programs, [](auto* p) {
-                       return LambScalar::SliceInput(p->code.back().type);
+                       return p->code.back().type == ValueType::kNumeric ||
+                              LambScalar::SliceInput(p->code.back().type);
                      });
   auto emit_loop = [&](Val* optional_rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
