@@ -1956,12 +1956,16 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
 // This address is process-local, like the exact SUM runtime helper. No
 // query-owned objects or exception state cross the generated call boundary.
 // A failure rejects the private output batch for ordered status replay.
-extern "C" uint64_t TinylambUnaryMath(uint32_t id, double input,
-                                      uint64_t* bits) noexcept {
+// 0 = DOUBLE, 1 = SQL error, 2 = ABI failure, 3 = SQL NULL.
+extern "C" uint64_t TinylambMath(uint32_t id, uint32_t arity, double lhs,
+                                 double rhs, uint64_t* bits) noexcept {
   try {
-    auto result = ExecuteUnaryMathBuiltin(static_cast<ScalarFunctionId>(id),
-                                          Value(input));
+    const Value args[] = {Value(lhs), Value(rhs)};
+    if (arity != 1 && arity != 2) return 2;
+    auto result =
+        ExecuteMathBuiltin(static_cast<ScalarFunctionId>(id), {args, arity});
     if (!result.HasValue()) return 1;
+    if (result.Value().IsNull()) return 3;
     if (result.Value().type != ValueType::kDouble) return 2;
     *bits = std::bit_cast<uint64_t>(result.Value().value.double_value);
     return 0;
@@ -2112,8 +2116,15 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
+          auto* missing_arg = arg.value.is_null;
+          auto* child_failed = arg.failed;
+          if (inst.rhs) {
+            const auto& right = values[inst.rhs];
+            missing_arg = u.Or(missing_arg, right.value.is_null);
+            child_failed = u.Or(child_failed, right.failed);
+          }
           auto* active =
-              u.Not(u.Or(arg.value.is_null, masked ? arg.failed : eager_error));
+              u.Not(u.Or(missing_arg, masked ? child_failed : eager_error));
           if (invalid_code) active = u.And(active, u.Not(invalid_code));
           for (size_t i = values.size(); !parents.empty() && parents[i];
                i = parents[i]) {
@@ -2143,20 +2154,25 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               active, "call_builtin",
               [&]() -> Val* {
                 auto* sig = llvm::FunctionType::get(
-                    u.i64, {u.i32, u.b.getDoubleTy(), u.ptr}, false);
+                    u.i64,
+                    {u.i32, u.i32, u.b.getDoubleTy(), u.b.getDoubleTy(), u.ptr},
+                    false);
                 auto* callee = u.b.CreateIntToPtr(
-                    u.I64(reinterpret_cast<uintptr_t>(&TinylambUnaryMath)),
-                    u.ptr);
+                    u.I64(reinterpret_cast<uintptr_t>(&TinylambMath)), u.ptr);
                 return u.b.CreateCall(
                     sig, callee,
                     {u.I32(static_cast<uint32_t>(inst.builtin)),
-                     EmitLaneToF64(u, arg.value), call_result});
+                     u.I32(inst.rhs ? 2 : 1), EmitLaneToF64(u, arg.value),
+                     inst.rhs ? EmitLaneToF64(u, values[inst.rhs].value)
+                              : llvm::ConstantFP::get(u.b.getDoubleTy(), 0.0),
+                     call_result});
               },
               [&] { return u.I64(0); });
-          value = {u.Load(u.i64, call_result), arg.value.is_null, true};
+          value = {u.Load(u.i64, call_result),
+                   u.Or(missing_arg, u.Eq(code, u.I64(3))), true};
           // An ABI failure is not a SQL error and cannot be caught.
-          runtime_failure = u.Or(runtime_failure, u.Ult(u.I64(1), code));
-          failed = u.Or(arg.failed, u.Ne(code, u.I64(0)));
+          runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+          failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
           if (!masked) eager_error = u.Or(eager_error, failed);
           break;
         }

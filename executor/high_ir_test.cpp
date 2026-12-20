@@ -883,11 +883,15 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   ASSERT_TRUE(item);
   ASSERT_TRUE(item->program.Valid());
   if (direct != ScalarFunctionId::kUnknown) {
-    ASSERT_EQ(item->program.code.size(), 2U);
+    const auto arity = expr->AsFunctionCallExpression().Args().size();
+    const bool nested =
+        arity == 2 && expr->AsFunctionCallExpression().Args()[1]->Type() ==
+                          TypeTag::kFunctionCallExp;
+    ASSERT_EQ(item->program.code.size(), arity + 1 + nested);
     EXPECT_EQ(item->program.code.back(),
               (LambScalar::Inst{LambScalar::Kind::kCallBuiltin,
                                 0,
-                                0,
+                                arity == 2 ? 1U + nested : 0U,
                                 {},
                                 ValueType::kDouble,
                                 {},
@@ -1034,9 +1038,10 @@ TEST(HighProgramTest, BuiltinStageSeparatesSameShapeNumericCalls) {
       Row({Value(INT64_MIN), Value(std::numeric_limits<double>::quiet_NaN())}));
 
   for (const auto* col : {"t.i", "t.d"}) {
-    for (auto id : {kSqrt, kLn,  kAcos, kAsin,    kCbrt,    kExp,  kCos,
-                    kSin,  kTan, kAtan, kRadians, kDegrees, kCosh, kSinh,
-                    kTanh, kCsc, kSec,  kCot,     kSech,    kCsch, kCoth}) {
+    for (auto id :
+         {kLog,  kLog10, kSqrt, kLn,   kAcos,    kAsin,    kCbrt, kExp,
+          kCos,  kSin,   kTan,  kAtan, kRadians, kDegrees, kCosh, kSinh,
+          kTanh, kCsc,   kSec,  kCot,  kSech,    kCsch,    kCoth}) {
       const std::string name(ScalarFunctionName(id));
       SCOPED_TRACE(name + "(" + col + ")");
       auto expr = FunctionCallExp(name, {ColumnValueExp(col)});
@@ -1048,6 +1053,46 @@ TEST(HighProgramTest, BuiltinStageSeparatesSameShapeNumericCalls) {
       CheckBuiltinStage(schema, input, expr, safe, bad, id);
     }
   }
+}
+
+TEST(HighProgramTest, BinaryMathHandlesNullableResultsAndArgumentErrors) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kDouble)});
+  DataChunk input(schema);
+  input.Append(Row({Value(4), Value(2.0)}));
+  input.Append(Row({Value(-2), Value(0.5)}));
+  input.Append(Row({Value(1), Value(-0.0)}));
+  input.Append(Row({Value(0), Value(-1.0)}));
+  input.Append(Row({Value(), Value(-1.0)}));
+  input.Append(Row({Value(3), Value()}));
+  input.Append(Row({Value(INT64_MAX), Value(1.0)}));
+  input.Append(Row({Value(7), Value(1e-309)}));
+  auto x = ColumnValueExp("t.x");
+  auto y = ColumnValueExp("t.y");
+
+  for (auto id : {kLog, kAtan2, kIeeeDivide, kSafeDivide, kPow, kPower}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    auto expr = FunctionCallExp(name, {x, y});
+    std::vector<uint32_t> safe{0}, bad;
+    for (uint32_t i = 0; i < input.Size(); ++i) {
+      const auto ast = expr->TryEvaluate(input.RowAt(i), schema);
+      (ast.HasValue() ? safe : bad).push_back(i);
+    }
+    CheckBuiltinStage(schema, input, expr, safe, bad, id);
+  }
+  auto root = FunctionCallExp("sqrt", {y});
+  auto nested = FunctionCallExp("safe_divide", {x, root});
+  CheckBuiltinStage(schema, input, nested, {2, 5, 0, 1, 6}, {3, 4},
+                    kSafeDivide);
+  auto fallback =
+      FunctionCallExp("iferror", {nested, ConstantValueExp(Value(42.0))});
+  CheckBuiltinStage(schema, input, fallback, {4, 3, 2, 0, 1, 5, 7, 6, 4}, {});
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("sqrt", {x, y}), schema));
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("pow", {x}), schema));
 }
 
 TEST(HighProgramTest, BuiltinStageReplaysOnlyActiveDomainErrorsInLogicalOrder) {

@@ -1,3 +1,4 @@
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -3028,6 +3029,74 @@ TEST(FunctionCallTest, FunctionRegistryO1LookupAndAliasDispatch) {
 
   const auto unk = ExecuteFunction("definitely_not_a_builtin", {});
   EXPECT_FALSE(unk.HasValue());
+}
+
+TEST(FunctionCallTest, FixedMathArgumentsMatchAstNullsDomainsAndSignedZero) {
+  using enum ScalarFunctionId;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double max = std::numeric_limits<double>::max();
+  const auto check = [](ScalarFunctionId id, const auto& args) {
+    SCOPED_TRACE(std::string(ScalarFunctionName(id)));
+    std::vector<Expression> children;
+    for (const auto& arg : args) children.push_back(ConstantValueExp(arg));
+    const auto ast = FunctionCallExp(std::string(ScalarFunctionName(id)),
+                                     std::move(children))
+                         ->TryEvaluate(Row(), Schema());
+
+    const auto typed = ExecuteMathBuiltin(id, args);
+
+    ASSERT_EQ(typed.HasValue(), ast.HasValue());
+    if (!ast.HasValue()) {
+      EXPECT_EQ(typed.GetStatus(), ast.GetStatus());
+      EXPECT_EQ(typed.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
+      return;
+    }
+    ASSERT_EQ(typed.Value().type, ast.Value().type);
+    if (ast.Value().IsNull()) return;
+    ASSERT_EQ(typed.Value().type, ValueType::kDouble);
+    const auto actual = typed.Value().AsDouble();
+    const auto expected = ast.Value().AsDouble();
+    if (std::isnan(expected)) {
+      EXPECT_TRUE(std::isnan(actual));
+    } else {
+      EXPECT_EQ(actual, expected);
+      if (expected == 0)
+        EXPECT_EQ(std::signbit(actual), std::signbit(expected));
+    }
+  };
+
+  for (auto id : {kSqrt, kLog, kLog10}) {
+    for (auto value : {Value(), Value(100), Value(-1), Value(-0.0), Value(nan)})
+      check(id, std::array{value});
+  }
+  for (auto id : {kPow, kPower, kLog, kAtan2, kIeeeDivide, kSafeDivide}) {
+    for (const auto& args :
+         {std::array{Value(8), Value(2)}, std::array{Value(-1), Value(0.5)},
+          std::array{Value(0), Value(-1)}, std::array{Value(-2.0), Value(1)},
+          std::array{Value(1), Value(-0.0)}, std::array{Value(-0.0), Value(2)},
+          std::array{Value(0), Value(0)}, std::array{Value(max), Value(0.5)},
+          std::array{Value(max), Value(2)}, std::array{Value(inf), Value(1)},
+          std::array{Value(1), Value(inf)}, std::array{Value(nan), Value(2)},
+          std::array{Value(), Value(0)}, std::array{Value(-1), Value()}})
+      check(id, args);
+  }
+}
+
+TEST(FunctionCallTest, FixedMathRejectsUnsupportedBindingsBeforeEvaluation) {
+  using enum ScalarFunctionId;
+  const std::array two{Value(2), Value(3)};
+
+  EXPECT_FALSE(ExecuteMathBuiltin(kLog, {}).HasValue());
+  EXPECT_FALSE(ExecuteMathBuiltin(kLog10, two).HasValue());
+  EXPECT_FALSE(ExecuteMathBuiltin(kAtan2, std::array{Value()}).HasValue());
+  EXPECT_FALSE(ExecuteMathBuiltin(kUnknown, two).HasValue());
+  for (auto invalid : {Value(1).WithUnsigned(), Value::DateFromDays(0),
+                       Value(std::string("1"))}) {
+    EXPECT_FALSE(ExecuteMathBuiltin(kExp, std::array{invalid}).HasValue());
+    EXPECT_FALSE(ExecuteMathBuiltin(kSafeDivide, std::array{Value(), invalid})
+                     .HasValue());
+  }
 }
 
 TEST(FunctionCallTest, FunctionCallExpressionCachesScalarFunctionId) {

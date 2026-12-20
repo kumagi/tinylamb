@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,9 +37,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed);
 std::string EncodeStructMemberJson(const Value& value);
 
 class FunctionCallExpression;
-// Allocation-free argument binding for a fixed-width unary math stage.
-[[nodiscard]] StatusOr<Value> ExecuteUnaryMathBuiltin(ScalarFunctionId id,
-                                                      const Value& input);
+// Fixed-width math stages supply one or two signed INT64, DOUBLE or NULL
+// arguments in evaluation order. SAFE_DIVIDE may also return NULL on failure.
+[[nodiscard]] StatusOr<Value> ExecuteMathBuiltin(ScalarFunctionId id,
+                                                 std::span<const Value> args);
 
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);

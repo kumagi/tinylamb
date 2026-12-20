@@ -4183,8 +4183,11 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
               return TryCastValue(
                   arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
                   inst.type, inst.kind == kSafeCast);
-            if (inst.kind == kCallBuiltin)
-              return ExecuteUnaryMathBuiltin(inst.builtin, arg);
+            if (inst.kind == kCallBuiltin) {
+              if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
+              const Value args[] = {arg, values[inst.rhs]};
+              return ExecuteMathBuiltin(inst.builtin, args);
+            }
             if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
             return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
           }();

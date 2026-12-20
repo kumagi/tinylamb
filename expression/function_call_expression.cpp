@@ -2498,8 +2498,61 @@ ValOr EvalSafeArith(const string& name, const Vals& av, SF id) {
       id == SF::kSafeAdd ? l + r : (id == SF::kSafeSubtract ? l - r : l * r);
   return (isfinite(l) && isfinite(r) && !isfinite(chk)) ? Value() : Value(chk);
 }
-ValOr EvalUnaryMathTable(SV name, std::span<const Value> av, SF id,
+// Shared between the general AST evaluator and the fixed-width numeric
+// stage. AST arguments may also carry NUMERIC and unsigned values.
+ValOr EvalFixedMathTable(SV name, std::span<const Value> av, SF id,
                          bool* found) {
+  *found = true;
+  if (In(id, SF::kPow, SF::kPower)) {
+    PREP(2, name);
+    FAIL_IF(!IsNumeric(av[0]) || !IsNumeric(av[1]),
+            "unsupported argument type for " + string(name));
+    const double l = AsDbl(av[0]), r = AsDbl(av[1]);
+    FAIL_IF(l < 0.0 && !isinf(l) && !isnan(r) && std::floor(r) != r,
+            "Floating point error in function: POW");
+    FAIL_INF_IF(l == 0.0 && r < 0.0, "division by zero in POW");
+    return CheckFpOverflow(isinf(l) ? l : r, std::pow(l, r), "POW");
+  }
+  if (In(id, SF::kLog, SF::kLog10)) {
+    FAIL_IF(av.empty() || av.size() > (id == SF::kLog10 ? 1U : 2U),
+            string(name) + " argument count mismatch");
+    NULL_IF(HasNull(av));
+    LET(double, v, ToDblChk(av[0], name));
+    if (id == SF::kLog10 || av.size() == 1) {
+      FAIL_IF(v <= 0.0, string(id == SF::kLog10 ? "LOG10" : "LOG") +
+                            " of non-positive number");
+      return Value(id == SF::kLog10 ? std::log10(v) : std::log(v));
+    }
+    LET(double, base, ToDblChk(av[1], "LOG base"));
+    RET_IF(base == 1.0, !isfinite(v) ? ValOr(Value(kNan))
+                                     : ErrArg("LOG base must not be 1"));
+    RET_IF(v == 1.0 && isinf(base), Value(kNan));
+    FAIL_IF(v <= 0.0, "LOG of non-positive number");
+    FAIL_IF(base <= 0.0, "LOG base must be positive");
+    return Value(std::log(v) / std::log(base));
+  }
+  if (id == SF::kAtan2) {
+    PREP(2, "ATAN2");
+    LET(double, y, ToDblChk(av[0], "ATAN2"));
+    LET(double, x, ToDblChk(av[1], "ATAN2"));
+    return Value(std::atan2(y, x));
+  }
+  if (In(id, SF::kIeeeDivide, SF::kSafeDivide)) {
+    PREP(2, name);
+    N128 nl, nr;
+    if (id == SF::kSafeDivide && NumPair(av[0], av[1], true, &nl, &nr)) {
+      NULL_IF(nr.IsZero());
+      return SafeNum(N128::Divide(nl, nr));
+    }
+    LET(double, l, ToDblChk(av[0], name));
+    LET(double, r, ToDblChk(av[1], name));
+    RET_IF(r == 0.0, id == SF::kSafeDivide ? Value() : Value(l / r));
+    const double res = l / r;
+    return (id == SF::kSafeDivide && !isfinite(res) && isfinite(l) &&
+            isfinite(r))
+               ? Value()
+               : Value(res);
+  }
   struct Entry {
     SF id;
     const char* lbl;
@@ -2526,7 +2579,6 @@ ValOr EvalUnaryMathTable(SV name, std::span<const Value> av, SF id,
       {.id = SF::kSinh, .lbl = "SINH", .op = std::sinh, .ovf = true},
       {.id = SF::kTanh, .lbl = "TANH", .op = std::tanh, .ovf = false},
   }};
-  *found = true;
   for (const auto& e : kSimple) {
     RET_IF(e.id == id, EvalUnaryDouble(av, e.lbl, [&](double v) {
              const double r = e.op(v);
@@ -2575,9 +2627,9 @@ ValOr EvalUnaryMathTable(SV name, std::span<const Value> av, SF id,
 ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
                       bool* handled) {
   *handled = true;
-  bool unary_hit = false;
-  LET(Value, unary_val, EvalUnaryMathTable(name, av, id, &unary_hit));
-  RET_IF(unary_hit, unary_val);
+  bool found = false;
+  if (auto result = EvalFixedMathTable(name, av, id, &found); found)
+    return result;
   if (In(id, SF::kInternalBitAnd, SF::kInternalBitOr, SF::kInternalBitXor,
          SF::kInternalShiftLeft, SF::kInternalShiftRight)) {
     PREP(2, name);
@@ -2673,56 +2725,8 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
         "DIV result out of range for INT64");
     return Value(ToI64(q));
   }
-  if (In(id, SF::kPow, SF::kPower)) {
-    PREP(2, name);
-    FAIL_IF(!IsNumeric(av[0]) || !IsNumeric(av[1]),
-            "unsupported argument type for " + name);
-    const double l = AsDbl(av[0]), r = AsDbl(av[1]);
-    FAIL_IF(l < 0.0 && !isinf(l) && !isnan(r) && std::floor(r) != r,
-            "Floating point error in function: POW");
-    FAIL_INF_IF(l == 0.0 && r < 0.0, "division by zero in POW");
-    return CheckFpOverflow(isinf(l) ? l : r, std::pow(l, r), "POW");
-  }
-  if (In(id, SF::kLog, SF::kLog10)) {
-    PREP_RANGE(1, id == SF::kLog10 ? 1 : 2, name + " argument count mismatch");
-    LET(double, v, ToDblChk(av[0], name));
-    if (id == SF::kLog10 || av.size() == 1) {
-      FAIL_IF(v <= 0.0, string(id == SF::kLog10 ? "LOG10" : "LOG") +
-                            " of non-positive number");
-      return Value(id == SF::kLog10 ? std::log10(v) : std::log(v));
-    }
-    LET(double, base, ToDblChk(av[1], "LOG base"));
-    RET_IF(base == 1.0, !isfinite(v) ? ValOr(Value(kNan))
-                                     : ErrArg("LOG base must not be 1"));
-    RET_IF(v == 1.0 && isinf(base), Value(kNan));
-    FAIL_IF(v <= 0.0, "LOG of non-positive number");
-    FAIL_IF(base <= 0.0, "LOG base must be positive");
-    return Value(std::log(v) / std::log(base));
-  }
-  if (id == SF::kAtan2) {
-    PREP(2, "ATAN2");
-    LET(double, y, ToDblChk(av[0], "ATAN2"));
-    LET(double, x, ToDblChk(av[1], "ATAN2"));
-    return Value(std::atan2(y, x));
-  }
   RET_IF(id == SF::kPi,
          !av.empty() ? ErrArg("PI takes no arguments") : ValOr(Value(M_PI)));
-  if (In(id, SF::kIeeeDivide, SF::kSafeDivide)) {
-    PREP(2, name);
-    N128 nl, nr;
-    if (id == SF::kSafeDivide && NumPair(av[0], av[1], true, &nl, &nr)) {
-      NULL_IF(nr.IsZero());
-      return SafeNum(N128::Divide(nl, nr));
-    }
-    LET(double, l, ToDblChk(av[0], name));
-    LET(double, r, ToDblChk(av[1], name));
-    RET_IF(r == 0.0, id == SF::kSafeDivide ? Value() : Value(l / r));
-    const double res = l / r;
-    return (id == SF::kSafeDivide && !isfinite(res) && isfinite(l) &&
-            isfinite(r))
-               ? Value()
-               : Value(res);
-  }
   if (id == SF::kBitCount) {
     PREP(1, "BIT_COUNT");
     TRY(ReqArg(IsInt(av[0]), "BIT_COUNT", "an INT64 argument"));
@@ -5023,13 +5027,16 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 
 }  // namespace
 
-ValOr ExecuteUnaryMathBuiltin(SF id, const Value& input) {
+ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
+  if (args.empty() || args.size() > 2) return Status::kInvalidArgument;
+  for (const auto& arg : args) {
+    if (arg.IsUnsigned() || !(arg.IsNull() || IsInt(arg) || IsDbl(arg)))
+      return Status::kInvalidArgument;
+  }
+  // Supported domain errors use fixed diagnostic labels. A valid typed
+  // binding needs neither a registry name lookup nor an argument vector.
   bool found = false;
-  // The typed caller supplies a single signed numeric value or NULL.
-  // The name is only needed to diagnose an invalid argument binding.
-  const auto label =
-      input.IsNull() || IsNumeric(input) ? SV{} : ScalarFunctionName(id);
-  auto result = EvalUnaryMathTable(label, {&input, 1}, id, &found);
+  auto result = EvalFixedMathTable({}, args, id, &found);
   if (!found) return Status::kInvalidArgument;
   return result;
 }

@@ -146,14 +146,14 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const bool if_error = call && call->FuncId() == F::kIferror;
       if (call && !coalesce && !if_error && call->FuncId() != F::kIf) {
         const auto& args = call->Args();
-        if (args.size() != 1 || !self(self, args.front()) ||
+        if (args.empty() || args.size() > 2 || !self(self, args.front()) ||
             code.size() >= UINT32_MAX)
           return false;
         const auto child = static_cast<uint32_t>(code.size() - 1);
         if (call->FuncId() == F::kIserror ||
             call->FuncId() == F::kNulliferror) {
           const auto type = code.back().type;
-          if (LambScalar::Predicate(code.back()) ||
+          if (args.size() != 1 || LambScalar::Predicate(code.back()) ||
               (type != ValueType::kInt64 && type != ValueType::kDouble))
             return false;
           const bool test = call->FuncId() == F::kIserror;
@@ -164,10 +164,21 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                           test ? ValueType::kInt64 : type});
           return true;
         }
+        if (boolean(code[child])) return false;
+        uint32_t rhs = 0;
+        std::optional<ValueType> second;
+        if (args.size() == 2) {
+          if (!self(self, args[1]) || code.size() >= UINT32_MAX ||
+              boolean(code.back()))
+            return false;
+          rhs = static_cast<uint32_t>(code.size() - 1);
+          second = code[rhs].type;
+        }
         const auto type =
-            LambScalar::BuiltinResult(call->FuncId(), code.back().type);
+            LambScalar::BuiltinResult(call->FuncId(), code[child].type, second);
         if (!type) return false;
-        code.push_back({kCallBuiltin, child, 0, {}, *type, {}, call->FuncId()});
+        code.push_back(
+            {kCallBuiltin, child, rhs, {}, *type, {}, call->FuncId()});
         return true;
       }
       // Fold multi-arm expressions from the right, keeping source evaluation

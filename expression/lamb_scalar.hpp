@@ -115,8 +115,9 @@ struct LambScalar {
       if (node.kind == kInput || node.kind == kLiteral || node.kind == kNull)
         continue;
       parents[node.lhs] = id;
-      if (node.kind == kBinary || node.kind == kIfError ||
-          node.kind == kSelect || node.kind == kCoalesce)
+      if ((node.kind == kCallBuiltin && node.rhs) || node.kind == kBinary ||
+          node.kind == kIfError || node.kind == kSelect ||
+          node.kind == kCoalesce)
         parents[node.rhs] = id;
       if (node.kind == kSelect) parents[id - 1] = id;
     }
@@ -133,10 +134,28 @@ struct LambScalar {
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
   [[nodiscard]] static std::optional<ValueType> BuiltinResult(
-      ScalarFunctionId builtin, ValueType input) noexcept {
+      ScalarFunctionId builtin, ValueType input,
+      std::optional<ValueType> second = {}) noexcept {
     if (input != ValueType::kInt64 && input != ValueType::kDouble) return {};
     using enum ScalarFunctionId;
+    if (second) {
+      if (*second != ValueType::kInt64 && *second != ValueType::kDouble)
+        return {};
+      switch (builtin) {
+        case kPow:
+        case kPower:
+        case kLog:
+        case kAtan2:
+        case kSafeDivide:
+        case kIeeeDivide:
+          return ValueType::kDouble;
+        default:
+          return {};
+      }
+    }
     switch (builtin) {
+      case kLog:
+      case kLog10:
       case kCbrt:
       case kExp:
       case kCos:
@@ -258,12 +277,27 @@ struct LambScalar {
               !CanCast(code[inst.lhs].type, inst.type))
             return false;
           break;
-        case Kind::kCallBuiltin:
-          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
-              (tree && inst.lhs != id - 1) || Predicate(code[inst.lhs]) ||
-              BuiltinResult(inst.builtin, code[inst.lhs].type) != inst.type)
+        case Kind::kCallBuiltin: {
+          // The right argument follows the left subtree, so ordinal zero
+          // unambiguously denotes a single-argument call.
+          if (inst.lhs >= id || inst.op != BinaryOperation{} ||
+              Predicate(code[inst.lhs]))
+            return false;
+          std::optional<ValueType> second;
+          if (inst.rhs) {
+            if (inst.rhs <= inst.lhs || inst.rhs >= id ||
+                Predicate(code[inst.rhs]) ||
+                (tree &&
+                 (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)))
+              return false;
+            second = code[inst.rhs].type;
+          } else if (tree && inst.lhs != id - 1)
+            return false;
+          if (BuiltinResult(inst.builtin, code[inst.lhs].type, second) !=
+              inst.type)
             return false;
           break;
+        }
         case Kind::kUnary:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
               (tree && inst.lhs != id - 1) ||
