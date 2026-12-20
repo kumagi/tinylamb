@@ -582,7 +582,21 @@ StatusOr<BestPlan> OptimizeStage(DistributedStage& stage,
   }
   RuleContext context;
   context.distribution = &stage;
-  SearchEngine search(std::move(memo), RuleSet::Default());
+  // Phase 7C: use a minimal distributed join/aggregate RuleSet instead of all
+  // 100+ single-node logical rules.
+  static const RuleSet kDistributedRules = [] {
+    RuleSet filtered;
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      const std::string& n = r.Name();
+      if (n == "join_commutativity" || n == "join_enumeration" ||
+          n == "join_associativity_left" || n == "join_associativity_right" ||
+          n == "eager_aggregate_over_join" || n == "aggregate_join_transpose") {
+        filtered.Add(r);
+      }
+    }
+    return filtered;
+  }();
+  SearchEngine search(std::move(memo), kDistributedRules);
   auto best = search.Optimize(root, {}, rules, context);
   if (!best || search.RuleFailureCount())
     return StatusError(StatusCode::kRuntimeError,

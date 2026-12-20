@@ -37,6 +37,7 @@
 #include "plan/empty_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/normalize/pass_manager.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
@@ -2492,41 +2493,69 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   val_rw.set_schema(&in_sc);
 
   Opt<QueryData> norm_q;
-  Exprs new_ord;
-  std::vector<bool> new_asc;
-  std::vector<Opt<bool>> new_nf;
-  bool changed = false, stripped = false;
-  for (size_t i = 0; i < input_query.order_expressions_.size(); ++i) {
-    Expr e = input_query.order_expressions_[i];
-    if (e && !rd::TreeContainsWindowCall(e)) {
-      ASSIGN_OR_RETURN(Expr, rw, (val_rw.TryRewrite(e)));
-      if (!rw) {
+  {
+    QueryData working = input_query;
+    bool mutated = false;
+    normalize::PassManager<QueryData> pm;
+    pm.AddPass("order_by_normalize", [&](QueryData& qd) -> StatusOr<size_t> {
+      Exprs new_ord;
+      std::vector<bool> new_asc;
+      std::vector<Opt<bool>> new_nf;
+      size_t rewrites = 0;
+      bool stripped = false;
+      for (size_t i = 0; i < qd.order_expressions_.size(); ++i) {
+        Expr e = qd.order_expressions_[i];
+        if (e && !rd::TreeContainsWindowCall(e)) {
+          ASSIGN_OR_RETURN(Expr, rw, (val_rw.TryRewrite(e)));
+          if (!rw) {
+            return StatusError(StatusCode::kRuntimeError,
+                               "ORDER BY rewrite returned an empty expression");
+          }
+          if (rw->ToString() != e->ToString()) {
+            e = std::move(rw);
+            ++rewrites;
+          }
+        }
+        if (IsConst(e)) {
+          stripped = true;
+          ++rewrites;
+          continue;
+        }
+        new_ord.push_back(std::move(e));
+        if (i < qd.order_ascending_.size()) {
+          new_asc.push_back(qd.order_ascending_[i]);
+        }
+        if (i < qd.order_nulls_first_.size()) {
+          new_nf.push_back(qd.order_nulls_first_[i]);
+        }
+      }
+      if (rewrites > 0) {
+        qd.order_expressions_ = std::move(new_ord);
+        if (stripped) {
+          qd.order_ascending_ = std::move(new_asc);
+          qd.order_nulls_first_ = std::move(new_nf);
+        }
+        mutated = true;
+      }
+      return rewrites;
+    });
+    pm.SetVerifier([](const QueryData& qd) -> Status {
+      if (!qd.order_ascending_.empty() &&
+          qd.order_ascending_.size() > qd.order_expressions_.size()) {
         return StatusError(StatusCode::kRuntimeError,
-                           "ORDER BY rewrite returned an empty expression");
+                           "ORDER BY direction vector exceeds expressions");
       }
-      if (rw->ToString() != e->ToString()) {
-        e = std::move(rw);
-        changed = true;
+      if (!qd.order_nulls_first_.empty() &&
+          qd.order_nulls_first_.size() > qd.order_expressions_.size()) {
+        return StatusError(StatusCode::kRuntimeError,
+                           "ORDER BY nulls-first vector exceeds expressions");
       }
-    }
-    if (IsConst(e)) {
-      stripped = true;
-      continue;
-    }
-    new_ord.push_back(std::move(e));
-    if (i < input_query.order_ascending_.size()) {
-      new_asc.push_back(input_query.order_ascending_[i]);
-    }
-    if (i < input_query.order_nulls_first_.size()) {
-      new_nf.push_back(input_query.order_nulls_first_[i]);
-    }
-  }
-  if (changed || stripped) {
-    norm_q = input_query;
-    norm_q->order_expressions_ = std::move(new_ord);
-    if (stripped) {
-      norm_q->order_ascending_ = std::move(new_asc);
-      norm_q->order_nulls_first_ = std::move(new_nf);
+      return Status::kSuccess;
+    });
+    auto pass_stats = pm.Run(working, /*max_rounds=*/2);
+    RETURN_IF_FAIL(pass_stats.GetStatus());
+    if (mutated) {
+      norm_q = std::move(working);
     }
   }
   const QueryData& q = norm_q ? *norm_q : input_query;
