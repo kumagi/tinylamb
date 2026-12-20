@@ -601,6 +601,21 @@ theorem discharged_filter_demand {α : Type} (rows : List α) (p : α → Bool)
       (rows.take (off + lim)).drop off := by
   rw [List.filter_eq_self.mpr holds, List.take_drop]
 
+/-- A stable total projection preserves order and one output per input.
+The sort's own offset has already been applied to rows. -/
+theorem total_map_demand {α β : Type} (rows : List α) (project : α → β)
+    (off lim : Nat) :
+    ((rows.map project).drop off).take lim =
+      ((rows.take (off + lim)).map project).drop off := by
+  rw [List.take_drop, List.map_take]
+
+/-- Checking only the retained rows can suppress a projection error. -/
+theorem partial_map_counterexample :
+    let check := fun n : Nat => if n == 0 then none else some n
+    let rows := [1, 0]
+    (rows.mapM check).map (List.take 1) ≠ (rows.take 1).mapM check := by
+  decide
+
 /-- Removing only a conjunct does not license the same bound. -/
 theorem residual_demand_counterexample :
     let rows := [0, 1]

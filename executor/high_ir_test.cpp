@@ -6537,6 +6537,42 @@ TEST(HighProgramTest, SortDemandCrossesPrivateOrdinalMapsAndComposesOffsets) {
   EXPECT_EQ(restored.Instructions()[1].TopN()->limit, 1000U);
 }
 
+TEST(HighProgramTest, SortDemandRequiresDiscardableBoundMapExpressions) {
+  const auto source = Input("t");
+  const auto x = ColumnValueExp("t.x"), k = ColumnValueExp("t.k");
+  const auto sorted = std::make_shared<TopNPlan>(
+      source,
+      std::vector<TopNKey>{
+          {.expression = x, .ascending = true, .nulls_first = false}},
+      100, 3);
+  const auto check = [&](Expression expr, bool bounded) {
+    const auto map = std::make_shared<ProjectionPlan>(
+        sorted, std::vector<NamedExpression>{{"key", k},
+                                             {"computed", std::move(expr)}});
+
+    const auto high = ImportHigh(std::make_shared<LimitPlan>(map, 2, 4));
+
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto* sort = FindInstruction(high, sorted.get());
+    ASSERT_TRUE(sort && sort->TopN());
+    EXPECT_EQ(sort->TopN()->limit, bounded ? 6U : 100U) << high.Explain();
+    EXPECT_EQ(sort->TopN()->offset, 3U);
+    EXPECT_EQ(high.Explain().find("R7=stop(unsafe_map)") == std::string::npos,
+              bounded);
+    const auto* projection = FindInstruction(high, map.get());
+    ASSERT_TRUE(projection);
+    EXPECT_TRUE(projection->projection.empty());
+  };
+
+  check(BinaryExpressionExp(x, BinaryOperation::kGreaterThan, k), true);
+  check(UnaryExpressionExp(x, UnaryOperation::kIsNull), true);
+  check(BinaryExpressionExp(x, BinaryOperation::kDivide, k), false);
+  check(FunctionCallExp("rand", {}), false);
+  check(BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                            std::make_shared<ParameterSlot>(0, Value(5))),
+        false);
+}
+
 TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
   HighProgram::Tail nodes(4);
   for (size_t i = 0; i < nodes.size(); ++i) {

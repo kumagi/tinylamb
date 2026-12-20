@@ -1910,6 +1910,17 @@ Expression CanonicalizeSlotExpr(  // NOLINT(misc-no-recursion)
   return WithExpressionChildren(expr, std::move(kids));
 }
 
+// Check effects in the original schema before canonicalization. The stable
+// ordinal form also proves that all column references bind to this input.
+// A parameter's current value is not a proof across executions.
+Expression ReusableSlotExpr(const Expression& expr, const Schema& schema) {
+  if (!expr || ContainsParameterSlot(expr) ||
+      !LambEvaluation::Scalar(expr, schema)
+           .CanDiscard(LambEvaluation::Scope::kRow))
+    return nullptr;
+  return CanonicalizeSlotExpr(expr, schema);
+}
+
 Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
     const Expression& expr, size_t offset) {
   if (!expr || offset == 0) {
@@ -1940,18 +1951,6 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
   using PredMap = std::unordered_map<std::string, Expression>;
   std::vector<PredMap> guaranteed(nodes_.size());
 
-  // Slot ordinals are already canonical. Printed SQL omits literal domains,
-  // and the current value of a parameter is not stable across executions.
-  // Check effects before replacing column names with ordinals. The
-  // non-throwing proof needs the original schema, including signedness.
-  auto reusable = [](const Expression& expr,
-                     const Schema& schema) -> Expression {
-    if (!expr || ContainsParameterSlot(expr) ||
-        !LambEvaluation::Scalar(expr, schema)
-             .CanDiscard(LambEvaluation::Scope::kRow))
-      return nullptr;
-    return CanonicalizeSlotExpr(expr, schema);
-  };
   enum class Fact { kUnproven, kNew, kDuplicate };
   auto add_pred = [](PredMap& dst, const Expression& slot_expr) {
     if (!slot_expr) return Fact::kUnproven;
@@ -1987,7 +1986,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
           if (!c) {
             continue;
           }
-          const auto fact = add_pred(cur, reusable(c, n.schema));
+          const auto fact = add_pred(cur, ReusableSlotExpr(c, n.schema));
           if (fact == Fact::kUnproven) nodes_[i].unproven_conjunct = true;
           if (fact == Fact::kDuplicate && !n.predicate_enforced) {
             dropped_any = true;
@@ -2047,7 +2046,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         }
         if (n.predicate && n.Join()->kind == JoinKind::kInner) {
           for (const Expression& c : SplitConjuncts(n.predicate)) {
-            add_pred(cur, reusable(c, n.schema));
+            add_pred(cur, ReusableSlotExpr(c, n.schema));
           }
         }
         break;
@@ -2133,9 +2132,11 @@ bool TotalMap(const LambOp& map, const Schema& source) {
   return std::ranges::all_of(map.columns, [&](const NamedExpression& col) {
     const auto& e = col.expression;
     if (high_detail::ResolveColumnExprOffset(source, e)) return true;
-    if (!e || e->Type() != TypeTag::kConstantValue) return false;
-    const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
-    return !param || !param->UsesPreparedValues();
+    if (e && e->Type() == TypeTag::kConstantValue) {
+      const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
+      return !param || !param->UsesPreparedValues();
+    }
+    return ReusableSlotExpr(e, source) != nullptr;
   });
 }
 }  // namespace
@@ -2642,10 +2643,9 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       continue;
     size_t id = n.inputs.front().producer;
     std::vector<const LambOp*> maps;
-    // Pruning groups skips every output of the intervening maps. A literal
-    // beside an ORDER BY column is harmless, but a computed expression can
-    // raise an error even on a discarded group. Keep projection/liveness
-    // restricted to total ordinal maps.
+    // Pruning skips every output of intervening maps. Non-key expressions
+    // must be discardable. The key itself still needs an ordinal tracing
+    // all the way to the group, checked separately below.
     auto canTraceMap = [&](const LambOp& map) {
       if (!map.projection.empty()) return true;
       return n.op == HighOp::kTopN &&
