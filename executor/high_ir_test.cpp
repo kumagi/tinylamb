@@ -8983,6 +8983,78 @@ TEST(HighProgramTest, SharedReadersUnionColumnObservations) {
   ASSERT_SUCCESS(VerifyLamb(high.Instructions(), high.Output()));
 }
 
+TEST(HighProgramTest, CountCarriesRowsThroughDirectMapSlot) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_rows_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  auto source = Input("t");
+  auto map = std::make_shared<ProjectionPlan>(
+      source, std::vector<NamedExpression>{
+                  {"missing", UnaryExpressionExp(ColumnValueExp("t.x"),
+                                                 UnaryOperation::kIsNull)},
+                  {"nullable", ColumnName("t.k")}});
+  AggregatePayload payload;
+  payload.aggregates.emplace_back(
+      "n",
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")));
+  auto plan = std::make_shared<HashAggregatePlan>(map, std::move(payload));
+
+  auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx));
+  DataChunk out;
+
+  EXPECT_EQ(FindInstruction(high, map.get())->live,
+            HighProgram::Mask({0, LambColumnDemand::kExistence}));
+  EXPECT_EQ(FindInstruction(high, source.get())->live,
+            HighProgram::Mask({LambColumnDemand::kExistence, 0, 0}));
+  ASSERT_EQ(exec->NextBatch(&out), 1U);
+  const auto row = out.RowAt(0);
+  EXPECT_EQ(row[0], Value(3));
+  EXPECT_EQ(exec->NextBatch(&out), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
+}
+
+TEST(HighProgramTest, CountSeparatesRowNullAndValueDemand) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_count_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  auto source = Input("t");
+  using D = LambColumnDemand;
+  auto check = [&](Expression arg, bool distinct, uint8_t demand,
+                   int64_t expected) {
+    AggregatePayload payload;
+    payload.aggregates.emplace_back(
+        "n", AggregateExpressionExp(AggregationType::kCount, std::move(arg),
+                                    distinct));
+    auto plan = std::make_shared<HashAggregatePlan>(source, std::move(payload));
+
+    auto high = ImportHigh(plan);
+    ASSERT_SUCCESS(high.GetStatus());
+    EXPECT_EQ(FindInstruction(high, source.get())->live,
+              HighProgram::Mask({demand, 0, 0}));
+    EXPECT_EQ(high.Explain().find("+rows") != std::string::npos,
+              demand == D::kExistence);
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(plan, ctx));
+    DataChunk out;
+
+    ASSERT_EQ(exec->NextBatch(&out), 1U);
+    const auto row = out.RowAt(0);
+    EXPECT_EQ(row[0], Value(expected));
+    EXPECT_EQ(exec->NextBatch(&out), 0U);
+    ASSERT_SUCCESS(exec->GetStatus());
+  };
+
+  check(ColumnValueExp("*"), false, D::kExistence, 3);
+  check(ColumnValueExp("t.k"), false, D::kNull, 2);
+  check(ColumnValueExp("t.k"), true, D::kValue, 1);
+  check(BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kAdd,
+                            ConstantValueExp(Value(1))),
+        false, D::kValue, 2);
+}
+
 TEST(HighProgramTest, RejectsPrematureTransferOnSharedInput) {
   auto source = Input("a");
   auto join = std::make_shared<ProductPlan>(source, source, JoinKind::kInner);

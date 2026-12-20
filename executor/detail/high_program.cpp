@@ -1145,11 +1145,10 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
   const auto* aggregate = e->Type() == TypeTag::kAggregateExp
                               ? &e->AsAggregateExpression()
                               : nullptr;
-  const bool star =
-      aggregate && aggregate->GetType() == AggregationType::kCount &&
-      aggregate->Child() &&
-      aggregate->Child()->Type() == TypeTag::kColumnValue &&
-      aggregate->Child()->AsColumnValue().GetColumnName().name == "*";
+  const bool star = aggregate && LambAggregateTraits::CountStar(*aggregate);
+  if (aggregate && !star && aggregate->GetType() == AggregationType::kCount &&
+      LambAggregateTraits::Simple(*aggregate) && direct(aggregate->Child()))
+    demand = LambColumnDemand::kNull;
   for (const auto& col : e->TouchedColumns()) {
     if (!star || col.name != "*") Require(mask, schema, col, demand);
   }
@@ -2535,7 +2534,7 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
 
 namespace {
 // A computed sibling does not change a direct column's identity. Keep
-// partial lineage separate from the all-or-nothing pruning permission.
+// partial lineage separate from the proof that an expression can be dropped.
 std::optional<size_t> MapInputSlot(const LambOp& map, const Schema& input,
                                    size_t output) {
   if (!map.projection.empty()) {
@@ -2928,7 +2927,20 @@ void HighProgram::Propagate(LambOp& node) {
                  std::ranges::none_of(in, [](uint8_t v) { return v; })) {
         // A column-free reduction needs only the row domain. DataChunk
         // currently requires one physical column to carry it.
-        in.front() = 1;
+        // Prefer an existing slot so a discarded expression does not
+        // become live solely because it happens to be first.
+        size_t carrier = 0;
+        const auto& src = nodes_[node.inputs.front().producer];
+        if (src.op == HighOp::kMap && src.inputs.size() == 1) {
+          const auto& input = nodes_[src.inputs.front().producer].schema;
+          for (size_t i = 0; i < in.size(); ++i) {
+            if (MapInputSlot(src, input, i)) {
+              carrier = i;
+              break;
+            }
+          }
+        }
+        in[carrier] = LambColumnDemand::kExistence;
       }
       return;
     }
@@ -3068,6 +3080,7 @@ std::string HighProgram::Explain() const {
           if (!first) out << ",";
           out << j;
           const auto demand = e.required[j];
+          if (demand & LambColumnDemand::kExistence) out << "+rows";
           if (demand & LambColumnDemand::kNull) out << "+null";
           if (demand & LambColumnDemand::kByteLength) out << "+bytes";
           if ((demand & LambColumnDemand::kValue) &&
