@@ -79,6 +79,10 @@
 | LN-17 | 固定幅復号は開始ビットの剰余から必要な読取長を導き、両ビット順で値と境界を保つ。 | バイト境界から詰めた幅 57・58・60 は最大 8 バイト、59・61・62・63 は位置により 9 バイト。最終要素も検査する。 |
 | LN-18 | prefix sum の予約区間が重複・欠落・溢れなく出力を覆い、SWC 排出と AMAC の残件処理が多重度と要求順を保つ。 | 空バケット、偏り、端数、yield と再開、宛先変更。並行時の所有権は TL-02・05 で補う。 |
 
+### W1.1 の先行検証　前方解析の失効
+
+[incremental_rows](../../lean/TinylambOpt/Execution/LambDomain.lean) は、依存先がすべて先行し、失効が全利用先へ伝わり、未変更の命令が同じ規則と入力情報を使うなら、再利用と再計算を混ぜた結果が全件再計算と一致することを示す。依存情報には入力から参照する統計も含める。この証明は C++ の失効範囲の実装を前提とする。[HighProgramTest](../../executor/high_ir_test.cpp) の `IncrementalRowsJoinPendingChangesAtSharedUsers` と `ForwardAndBackwardShrinksCommitOneRevision` で、複数回の付け替え、共有辺、変更拒否、R3 と R7 の同時適用について全件再計算との一致と再計算数を比較する。
+
 ### G2 の先行検証　集合演算と結合の行数
 
 [RowBounds](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) では、入力列の連結の長さ、出現数の最小値と減算、重複除去、各同値類または左行の上限を合計するときの単調性を証明する。SQL の同値類の構成と各結合の出力契約は前提に置く。[HighProgramTest](../../executor/high_ir_test.cpp) の `SetBoundsCountEdgesAndKeepEstimatesSeparate` と `OnlyNonExpandingJoinsInheritLeftRowBound` で、共有辺、推定値、未知の入力、空集合、合計の桁あふれ、入力を複製し得る結合を区別する。

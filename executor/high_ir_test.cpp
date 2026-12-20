@@ -6159,6 +6159,45 @@ TEST(HighProgramTest, SortDemandPreservesBothOffsetsAcrossSpill) {
   }
 }
 
+TEST(HighProgramTest, IncrementalRowsJoinPendingChangesAtSharedUsers) {
+  HighProgram::Tail nodes(7);
+  const auto base = ImportHigh(Input("t"));
+  nodes[0] = nodes[1] = base.Instructions().front();
+  nodes[1].attrs = std::make_shared<const std::vector<Row>>();
+  for (size_t i = 2; i < nodes.size(); ++i) {
+    nodes[i].schema = nodes[0].schema;
+    nodes[i].op = HighOp::kSlice;
+    nodes[i].inputs = {{0, {}, {}}};
+    nodes[i].attrs = LambSlice{2, 0};
+  }
+  nodes[5].op = HighOp::kSet;
+  nodes[5].attrs = LambSet{};
+  nodes[5].inputs = {{2, {}, {}}, {3, {}, {}}, {4, {}, {}}, {2, {}, {}}};
+  nodes[6].inputs = {{5, {}, {}}};
+  nodes[6].attrs = LambSlice{std::nullopt, 1};
+  LambEditor edit(nodes);
+  ASSERT_SUCCESS(edit.GetStatus());
+  ASSERT_EQ(edit.Cardinalities().back().rows, 7U);
+
+  for (const size_t src : {1U, 0U}) {
+    for (const size_t user : {2U, 3U}) {
+      ASSERT_SUCCESS(edit.ReplaceOperand({user, 0}, src));
+      nodes[user].inputs.front().producer = src;
+    }
+    ASSERT_FALSE(edit.ReplaceOperand({4, 0}, 6).ok());
+    ASSERT_SUCCESS(edit.ReplaceOperand({4, 0}, 0));
+    LambEditor fresh(nodes);
+    ASSERT_SUCCESS(fresh.GetStatus());
+    EXPECT_TRUE(
+        std::ranges::equal(edit.Cardinalities(), fresh.Cardinalities()));
+    EXPECT_EQ(edit.Cardinalities().back().rows, src ? 1U : 7U);
+  }
+  EXPECT_EQ(edit.Revision(), 4U);
+  const auto high = std::move(edit).Finish();
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_NE(high.Explain().find("rows_reanalyzed=8"), std::string::npos);
+}
+
 TEST(HighProgramTest, ForwardAndBackwardShrinksCommitOneRevision) {
   HighProgram::Tail nodes(5);
   for (size_t i = 0; i < nodes.size(); ++i) {
@@ -6176,9 +6215,18 @@ TEST(HighProgramTest, ForwardAndBackwardShrinksCommitOneRevision) {
   nodes[4].op = HighOp::kSlice;
   nodes[4].attrs = LambSlice{3, 1};
 
-  const HighProgram high(std::move(nodes));
+  const HighProgram fresh(nodes);
+  LambEditor edit(std::move(nodes));
+  ASSERT_EQ(edit.Cardinalities().size(), 5U);
+  EXPECT_FALSE(edit.Cardinalities()[3].upper_bound);
+  const auto high = std::move(edit).Finish();
 
+  ASSERT_SUCCESS(fresh.GetStatus());
   ASSERT_SUCCESS(high.GetStatus());
+  for (size_t i = 0; i < 5; ++i)
+    EXPECT_EQ(high.Cardinality(i), fresh.Cardinality(i));
+  EXPECT_NE(high.Explain().find("rows_reanalyzed=3"), std::string::npos);
+  EXPECT_EQ(high.Cardinality(3).upper_bound, 4U);
   EXPECT_TRUE(high.Instructions()[2].predicate_enforced);
   ASSERT_TRUE(high.Instructions()[3].TopN());
   EXPECT_EQ(high.Instructions()[3].TopN()->limit, 4U);

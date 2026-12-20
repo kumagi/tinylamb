@@ -373,6 +373,7 @@ struct LambCardinality {
   // Output contains at most the rows of this scan. Its count is valid only
   // after the storage visibility guard succeeds in the current transaction.
   std::optional<HighRows> snapshot_source;
+  bool operator==(const LambCardinality&) const = default;
   [[nodiscard]] bool KnownEmpty() const { return upper_bound == 0; }
   [[nodiscard]] size_t WorkRows() const;
   [[nodiscard]] size_t RequestedDop(size_t minimum = size_t{64} << 10) const;
@@ -713,7 +714,7 @@ class HighProgram {
   void RunLambPipeline(LambEditor&& edit);
   struct PassStats {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
-        live_slots{};
+        live_slots{}, reanalyzed{};
   } passes_;
   void BindInstructions();
   void AnalyzeLiveness();
@@ -764,12 +765,16 @@ class LambEditor {
     std::vector<FilterEdit> redundant;
     std::vector<SortEdit> sorts;
   };
-  // Each editor owns one region. Results never survive a successful edit
-  // or escape to a different activation through a global cache.
+  // Facts are local to the editor. Only nodes outside the changed
+  // producer-to-user closure can retain facts across revisions.
+  enum class Impact : uint8_t { kNone, kRows, kFilterInput, kDistribution };
   struct LambAnalyses {
     std::optional<std::vector<LambCardinality>> cardinality;
+    FilterInputs refreshed;
+    std::vector<bool> stale;
+    size_t reanalyzed{};
   } analyses_;
-  void Changed();
+  void Changed(std::vector<Impact> changed);
   void AnalyzeSortDemand(ShrinkPlan& plan) const;
   void AnalyzeFilters(ShrinkPlan& plan) const;
   [[nodiscard]] Status ApplyShrink(ShrinkPlan plan);

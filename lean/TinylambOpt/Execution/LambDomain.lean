@@ -242,4 +242,35 @@ theorem observed_reselection {width : Nat} (hw : 0 < width) (layout : Nat)
   rw [mapping, eq] at seen ⊢
   exact ⟨done, Nat.pos_of_ne_zero seen, rfl, rfl⟩
 
+/-! ## Incremental forward analysis of a LambIR region
+
+An instruction may have arbitrarily many consumers. Local transfer reads
+only its operands. A clean instruction retains its own transfer and all
+its producers are clean. A dirty instruction uses the new transfer even
+when its operands have changed. -/
+theorem incremental_rows {Fact : Type}
+    (uses : Nat → Nat → Prop) (dirty : Nat → Prop)
+    (old fresh partialFacts : Nat → Fact)
+    (transfer : Nat → (Nat → Fact) → Fact)
+    (prior : ∀ i j, uses i j → j < i)
+    (closure : ∀ i j, uses i j → dirty j → dirty i)
+    (locality : ∀ i a b, (∀ j, uses i j → a j = b j) →
+      transfer i a = transfer i b)
+    (full : ∀ i, fresh i = transfer i fresh)
+    (unchanged : ∀ i, ¬dirty i → old i = transfer i old)
+    (retain : ∀ i, ¬dirty i → partialFacts i = old i)
+    (update : ∀ i, dirty i → partialFacts i = transfer i partialFacts)
+    (i : Nat) : partialFacts i = fresh i := by
+  induction i using Nat.strongRecOn with
+  | ind i ih =>
+    rw [full i]
+    by_cases h : dirty i
+    · rw [update i h]
+      exact locality i _ _ fun j edge => ih j (prior i j edge)
+    · rw [retain i h, unchanged i h]
+      apply locality
+      intro j edge
+      have clean : ¬dirty j := fun hj => h (closure i j edge hj)
+      exact (retain j clean).symm.trans (ih j (prior i j edge))
+
 end TinylambOpt.Execution.LambDomain

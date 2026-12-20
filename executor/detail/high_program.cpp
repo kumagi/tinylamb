@@ -1690,26 +1690,12 @@ Status LambEditor::ReplaceOperand(Use use, size_t producer) {
   auto& next = users_[producer];
   auto it = std::ranges::lower_bound(old, use);
   if (it == old.end() || *it != use) return Status::kInvalidArgument;
-  std::vector<bool> changed(nodes_.size());
+  std::vector<Impact> changed(nodes_.size());
   next.insert(std::ranges::lower_bound(next, use), use);
   old.erase(it);
   edge = {producer, {}, {}};
-  // Estimates of a consumer depend on the entire upstream distribution.
-  // Invalidate only the affected closure, including shared descendants.
-  changed[use.user] = true;
-  for (size_t i = use.user; i < nodes_.size(); ++i) {
-    if (!changed[i]) continue;
-    auto& n = nodes_[i];
-    filter_inputs_.erase(i);
-    n.planned_rows = n.access_rows = 0;
-    if (auto spec = n.ReduceSpec(); spec && spec->group_domain) {
-      auto local = std::make_shared<LambReduceSpec>(*spec);
-      local->group_domain = 0;
-      n.attrs = std::move(local);
-    }
-    for (auto next_use : Users(i)) changed[next_use.user] = true;
-  }
-  Changed();
+  changed[use.user] = Impact::kDistribution;
+  Changed(std::move(changed));
   return Status::kSuccess;
 }
 
@@ -1739,6 +1725,7 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
     passes_.revision = edit.Revision();
     if (Valid()) {
       (void)edit.Cardinalities();
+      passes_.reanalyzed = edit.analyses_.reanalyzed;
       cardinality_ = std::move(*edit.analyses_.cardinality);
     }
   }
@@ -2101,9 +2088,10 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
          (node.TopN()->with_ties || node.TopN()->limit <= change.limit)))
       return Status::kInvalidArgument;
   }
-  std::vector<bool> stale(plan.redundant.empty() ? 0 : nodes_.size());
+  std::vector<Impact> changed(nodes_.size());
   for (const auto& change : plan.sorts) {
     auto& node = nodes_[change.id];
+    changed[change.id] = Impact::kRows;
     if (auto* top = std::get_if<LambTopN>(&node.attrs)) {
       top->demand = LambTopN::Demand{top->limit};
       top->limit = change.limit;
@@ -2120,14 +2108,10 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
     node.predicate = std::move(change.predicate);
     node.predicate_enforced = !node.predicate;
     node.reduced_filter = true;
-    for (auto use : Users(change.id)) stale[use.user] = true;
+    changed[change.id] = std::max(changed[change.id], Impact::kRows);
+    for (auto use : Users(change.id)) changed[use.user] = Impact::kFilterInput;
   }
-  for (size_t i = 0; i < stale.size(); ++i) {
-    if (!stale[i]) continue;
-    filter_inputs_.erase(i);
-    for (auto use : Users(i)) stale[use.user] = true;
-  }
-  Changed();
+  Changed(std::move(changed));
   return Status::kSuccess;
 }
 
@@ -2192,9 +2176,32 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) const {
   }
 }
 
-void LambEditor::Changed() {
+void LambEditor::Changed(std::vector<Impact> changed) {
   ++revision_;
-  analyses_ = {};
+  // Users always follow their operands. Merge simultaneous edits at the
+  // strongest invalidation required before visiting a shared descendant.
+  if (analyses_.cardinality && analyses_.stale.empty())
+    analyses_.stale.resize(nodes_.size());
+  for (size_t i = 0; i < changed.size(); ++i) {
+    const auto impact = changed[i];
+    if (impact == Impact::kNone) continue;
+    if (analyses_.cardinality) {
+      analyses_.stale[i] = true;
+      analyses_.refreshed.erase(i);
+    }
+    if (impact >= Impact::kFilterInput) filter_inputs_.erase(i);
+    if (impact == Impact::kDistribution) {
+      auto& n = nodes_[i];
+      n.planned_rows = n.access_rows = 0;
+      if (auto spec = n.ReduceSpec(); spec && spec->group_domain) {
+        auto local = std::make_shared<LambReduceSpec>(*spec);
+        local->group_domain = 0;
+        n.attrs = std::move(local);
+      }
+    }
+    for (auto use : Users(i))
+      changed[use.user] = std::max(changed[use.user], impact);
+  }
 }
 
 namespace {
@@ -2247,11 +2254,18 @@ std::optional<size_t> RefinedGroups(const HighProgram::Tail& nodes,
 
 std::span<const LambCardinality> LambEditor::Cardinalities() {
   if (!status_.ok()) return {};
-  if (analyses_.cardinality) return *analyses_.cardinality;
-  auto& facts = analyses_.cardinality.emplace(nodes_.size());
-  FilterInputs refreshed;
+  const bool incremental = analyses_.cardinality.has_value();
+  if (incremental && analyses_.stale.empty()) return *analyses_.cardinality;
+  if (!incremental) analyses_.cardinality.emplace(nodes_.size());
+  auto& facts = *analyses_.cardinality;
+  auto& refreshed = analyses_.refreshed;
   using Basis = LambCardinality::Basis;
   for (size_t i = 0; i < nodes_.size(); ++i) {
+    if (incremental) {
+      if (!analyses_.stale[i]) continue;
+      facts[i] = {};
+      ++analyses_.reanalyzed;
+    }
     const auto& n = nodes_[i];
     auto& out = facts[i];
     if (n.access_rows) out.access_rows = n.access_rows;
@@ -2431,6 +2445,7 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
     if (out.rows && out.upper_bound)
       out.rows = std::min(*out.rows, *out.upper_bound);
   }
+  analyses_.stale.clear();
   return facts;
 }
 
@@ -2915,6 +2930,7 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
     nodes_.push_back(std::move(n));
   }
   passes_.uses += body.passes_.uses;
+  passes_.reanalyzed += body.passes_.reanalyzed;
   passes_.rewritten_filters += body.passes_.rewritten_filters;
   passes_.bounded_sorts += body.passes_.bounded_sorts;
   passes_.live_slots += body.passes_.live_slots;
@@ -3114,7 +3130,8 @@ std::string HighProgram::Explain() const {
         << " filter_facts redundant_filter(rewritten="
         << passes_.rewritten_filters
         << ") bounded_sort(rewritten=" << passes_.bounded_sorts
-        << ") liveness(live_slots=" << passes_.live_slots << ")\n";
+        << ") liveness(live_slots=" << passes_.live_slots
+        << ") rows_reanalyzed=" << passes_.reanalyzed << "\n";
   return out.str();
 }
 }  // namespace tinylamb

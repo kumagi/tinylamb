@@ -26,7 +26,9 @@ ORDER BY では、単独の名前でも式の内部でも SELECT の別名を入
 
 ### 行数の推定と上限
 
-EXPLAIN の `origin` は領域番号と取り込み時の命令番号の組である。部分プログラムを追加するときは領域番号を衝突しない範囲へ移し、領域内の元の命令番号を保つ。入力を付け替えた場合は、その利用者から下流の統計を破棄する。編集前の述語分析と行数分析は再利用しない。
+EXPLAIN の `origin` は領域番号と取り込み時の命令番号の組である。部分プログラムを追加するときは領域番号を衝突しない範囲へ移し、領域内の元の命令番号を保つ。入力を付け替えた場合は、その利用者から下流の統計を破棄する。編集前の述語分析は再利用しない。
+
+行数を解析済みなら、LambEditor は変更した命令からすべての利用先に失効を伝える。ソート上限の変更では行数、フィルタの縮小ではさらに後続のフィルタの入力統計、入力の付け替えではさらに物理プランの推定行数・アクセス行数と集約のグループ数の根拠を破棄する。変更が合流した場合は必要な破棄をすべて行う。次に行数を要求された時点で、最後の解析以後に失効した命令だけを入力順に再計算する。未変更の枝の行数と更新済みフィルタ統計は同じ編集領域内だけで再利用する。初回は全件を解析する。`rows_reanalyzed` は初回を除く延べ再計算命令数で、複数経路から失効した命令も 1 回の再解析につき 1 件と数える。
 
 `LambCardinality` は推定出力行数（`rows_est`）、その根拠（`basis`）、証明できた上限（`rows_max`）、アクセス行数（`access_rows`）を分けて持つ。物理プランの推定値 0 は不明として扱う。空の証明には上限 0 を使う。キーなし・HAVING なしの集約は空入力でも 1 行を返す。WITH TIES の件数を出力上限には使わない。
 
@@ -560,7 +562,7 @@ JIT の起動行数に達する前と LLVM 無効時にも、[InterpretPassingRo
 
 ## High IR 最適化とプランキャッシュ契約
 
-- [LambEditor::RemoveRedundantFilters](../../executor/detail/high_program.cpp) は `AnalyzeLiveness()` の前に前方データフローで支配的な述語集合を追跡し、上流の `kFilter` / `kJoin` で既に保証された重複述語を除去する（パラメータスロットを含む述語や非決定的な式は対象外）。
+- [LambEditor::AnalyzeFilters](../../executor/detail/high_program.cpp) は `AnalyzeLiveness()` の前に前方データフローで支配的な述語集合を追跡し、上流の `kFilter` / `kJoin` で既に保証された重複述語を除去する（パラメータスロットを含む述語や非決定的な式は対象外）。
 - [PlanBase::DependsOnClusteredOrder](../../plan/plan.hpp) は、実測クラスタ順序に依存するプラン（根の `OrderIsMeasured()`、クラスタ走査への `LIMIT` 畳み込み、`MergeJoin` / `IncrementalSort` / `Limit` / `Window` / `Distinct` による実測順序の消費）およびスナップショット証明（`DependsOnSnapshotProof()`）を判定する。これらに該当するプランはキャッシュしない。
 - [CompiledPlan](../../query/plan_cache.hpp) は単一表のスロット化 SELECT に加え、複数表・派生表 SELECT および集約 SELECT（`CompiledPlan::Kind::kGroupedSelect`）をスレッドローカルに完全一致リテラル（`parameter_slots` 空）でキャッシュする。カタログ清浄性（`IsCatalogClean`）、`SchemaEpoch()`、`IsCurrentIncarnation()`、`opt_bits`、メモリ設定、`inherited_shared_ctes_.empty()`、`lifted_ctes_` 空、および `TimedSelectReuse` による劣化退避をすべて維持し、再実行時は常に新しいトランザクションのスナップショット上でパイプラインを生成する。
 - 通常の SELECT および集約 SELECT で探索手数を使い切った場合（`step_budget_exhausted`）、手数と上限が一致し、物理候補の費用が確定していて、通常の完全一致キャッシュの条件を満たすときに限り、選択済みの実行計画をセッション内で再利用する。探索完了や最適性の証明には使わない。[SqlEngine](../../query/sql_engine.cpp) は既存のキー・無効化条件に加えて SQL 本文のバイト一致を要求し、本文も LRU に課金する。パラメータの再束縛、共通キャッシュへの公開、スナップショットの証明に依存する計画、ほかの理由による探索打ち切りは対象外とする。文のタイムアウトはエラーとして扱う。
