@@ -13,6 +13,7 @@
 
 #include "expression/expression.hpp"
 #include "table/vector_statistics.hpp"
+#include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 
@@ -199,6 +200,12 @@ class TableStatistics {
   }
   void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
   void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
+  [[nodiscard]] const std::vector<Row>* RowSample() const noexcept {
+    return row_sample_ ? row_sample_.get() : nullptr;
+  }
+  void SetRowSampleForTesting(std::vector<Row> sample) {
+    row_sample_ = std::make_shared<std::vector<Row>>(std::move(sample));
+  }
   [[nodiscard]] static uint64_t FullScanCountForTesting() noexcept;
 
   [[nodiscard]] double EstimateCount(int column_index, const Value& from,
@@ -235,6 +242,7 @@ class TableStatistics {
   }
   std::shared_ptr<std::vector<ColumnStats>> stats_ =
       std::make_shared<std::vector<ColumnStats>>();
+  std::shared_ptr<std::vector<Row>> row_sample_;
   uint64_t layout_generation_{0};
   int64_t analyzed_at_ms_{0};
   uint64_t modification_count_{0};

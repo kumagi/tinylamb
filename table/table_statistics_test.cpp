@@ -1936,4 +1936,39 @@ TEST_F(TableStatisticsTest, CollationAwareEstimateRangeAndJoinMatches) {
   EXPECT_NEAR(s1[0].EstimateJoinMatches(s2[0], false), 100.0, 1.0);
 }
 
+TEST_F(TableStatisticsTest, RowSampleHandlesCorrelatedAndAndContainsLike) {
+  const Schema sc(
+      "corr", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("note", ValueType::kVarChar)});
+  StreamingStatsCollector collector(sc);
+  std::vector<Row> sample;
+  for (int i = 0; i < 200; ++i) {
+    const int64_t g = i % 10;
+    const std::string note = (i % 4 == 0) ? "xx_promo_yy" : "regular_item";
+    Row r({Value(g), Value(g), Value(std::string(note))});
+    collector.AddRow(r);
+    sample.push_back(std::move(r));
+  }
+  TableStatistics stats(sc);
+  stats.Assign(200, collector.FinishStats());
+  stats.SetRowSampleForTesting(std::move(sample));
+
+  // Perfectly correlated: a = 1 AND b = 1 holds on 20/200 = 0.10 (not 0.01).
+  const Expression corr_and = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("corr", "a")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("corr", "b")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))));
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, corr_and), 0.10, 0.02);
+
+  // Non-Sargable substring LIKE '%promo%' holds on 50/200 = 0.25.
+  const Expression sub_like = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("corr", "note")), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("%promo%"))));
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, sub_like), 0.25, 0.02);
+}
+
 }  // namespace tinylamb

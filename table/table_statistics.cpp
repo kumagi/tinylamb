@@ -2609,9 +2609,14 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     bool overflowed{false};
     std::mt19937_64 rng;  // NOLINT(cert-msc32-c,cert-msc51-cpp)
   };
+  constexpr size_t kMaxRowSampleRows = 512;
+  constexpr size_t kMaxRowSampleRowBytes = 2048;
   struct alignas(64) WorkerState {
     std::vector<ColumnCollector> collectors;
     std::vector<std::unique_ptr<VectorReservoir>> vector_reservoirs;
+    std::vector<Row> row_sample;
+    uint64_t row_sample_seen{0};
+    std::mt19937_64 row_rng{kStatisticsMagic ^ 0x517CC1B727220A95ULL};
     size_t scanned_rows{0};
     Status status{Status::kSuccess};
   };
@@ -2646,6 +2651,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   std::vector<WorkerState> workers(nworkers);
   for (size_t w = 0; w < nworkers; ++w) {
     const uint64_t salt = U64(w) * 0xBF58476D1CE4E5B9ULL;
+    workers[w].row_rng.seed(kStatisticsMagic ^ 0x517CC1B727220A95ULL ^ salt);
     workers[w].collectors.reserve(col_count);
     workers[w].vector_reservoirs.resize(col_count);
     for (size_t i = 0; i < col_count; ++i) {
@@ -2667,6 +2673,18 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
           }
         }
         ++ws.scanned_rows;
+        if (row.Size() <= kMaxRowSampleRowBytes) {
+          ++ws.row_sample_seen;
+          if (ws.row_sample.size() < kMaxRowSampleRows) {
+            ws.row_sample.push_back(row);
+          } else {
+            const uint64_t slot = platform::UniformInt<uint64_t>(
+                ws.row_rng, 0, ws.row_sample_seen - 1);
+            if (slot < kMaxRowSampleRows) {
+              ws.row_sample[static_cast<size_t>(slot)] = row;
+            }
+          }
+        }
         for (size_t i = 0; i < col_count; ++i) {
           ws.collectors[i].Add(row[i]);
           if (!is_vector_col[i]) {
@@ -2692,6 +2710,11 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       }));
   for (size_t w = 1; w < nworkers; ++w) {
     workers[0].scanned_rows += workers[w].scanned_rows;
+    MergeUniformReservoir(
+        &workers[0].row_sample, static_cast<size_t>(workers[0].row_sample_seen),
+        &workers[w].row_sample, static_cast<size_t>(workers[w].row_sample_seen),
+        kMaxRowSampleRows, &workers[0].row_rng);
+    workers[0].row_sample_seen += workers[w].row_sample_seen;
     for (size_t i = 0; i < col_count; ++i) {
       workers[0].collectors[i].MergeOrdered(
           std::move(workers[w].collectors[i]));
@@ -2867,6 +2890,10 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
       generation != 0 && target.LayoutGeneration() == generation;
   row_count_ = workers[0].scanned_rows;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
+  row_sample_ = workers[0].row_sample.empty()
+                    ? nullptr
+                    : std::make_shared<std::vector<Row>>(
+                          std::move(workers[0].row_sample));
   layout_generation_ = stable ? generation : 0;
   analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
@@ -2885,6 +2912,69 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
                                             const Expression& predicate) const {
   if (row_count_ == 0) {
     return 0;
+  }
+  // Phase 2D: use persisted/ANALYZE row sample for multi-column correlated
+  // predicates or non-Sargable expressions (LIKE '%...', CASE, UDFs, OR).
+  if (predicate != nullptr && row_sample_ != nullptr &&
+      row_sample_->size() >= 32 &&
+      schema.ColumnCount() == (*row_sample_)[0].Count()) {
+    bool has_unsafe = false;
+    bool is_complex = predicate->TouchedColumns().size() >= 2;
+    auto inspect = [&](const auto& self, const Expression& e,
+                       int depth) -> void {
+      if (!e || has_unsafe || depth > 16) {
+        if (depth > 16) {
+          has_unsafe = true;
+        }
+        return;
+      }
+      const TypeTag t = e->Type();
+      if (t == TypeTag::kBinaryExp) {
+        const auto& bin = e->AsBinaryExpression();
+        if (bin.Op() == BinaryOperation::kOr ||
+            bin.Op() == BinaryOperation::kLike ||
+            bin.Op() == BinaryOperation::kNotLike) {
+          is_complex = true;
+        }
+        self(self, bin.Left(), depth + 1);
+        self(self, bin.Right(), depth + 1);
+      } else if (t == TypeTag::kUnaryExp) {
+        self(self, e->AsUnaryExpression().Child(), depth + 1);
+      } else if (t == TypeTag::kInExp) {
+        const auto& in = e->AsInExpression();
+        self(self, in.child_, depth + 1);
+        for (const auto& cand : in.List()) {
+          self(self, cand, depth + 1);
+        }
+      } else if (t != TypeTag::kColumnValue && t != TypeTag::kConstantValue) {
+        has_unsafe = true;
+      }
+    };
+    inspect(inspect, predicate, 0);
+    if (is_complex && !has_unsafe) {
+      size_t hits = 0;
+      bool eval_ok = true;
+      for (const Row& r : *row_sample_) {
+        if (r.Count() != schema.ColumnCount()) {
+          eval_ok = false;
+          break;
+        }
+        auto v_or = predicate->TryEvaluate(r, schema);
+        if (!v_or.HasValue()) {
+          eval_ok = false;
+          break;
+        }
+        const Value& v = v_or.Value();
+        if (!v.IsNull() && v.type == ValueType::kInt64 &&
+            v.value.int_value != 0) {
+          ++hits;
+        }
+      }
+      if (eval_ok && hits >= 16) {
+        return ClampProbability(static_cast<double>(hits) /
+                                static_cast<double>(row_sample_->size()));
+      }
+    }
   }
   return ClampProbability(EstimatePredicate(*this, schema, predicate));
 }
@@ -3103,6 +3193,7 @@ void TableStatistics::Concat(const TableStatistics& rhs) {
   }
   auto& cols = MutableColumns();
   cols.insert(cols.end(), rhs.stats_->begin(), rhs.stats_->end());
+  row_sample_.reset();
   layout_generation_ = 0;
 }
 
