@@ -7152,15 +7152,18 @@ TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
       DataChunk out;
       std::vector<int64_t> keys;
       size_t nulls = 0;
+      OocQueryScope probe_scope(&metrics);
       for (;;) {
         ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &out, 2));
         if (!more) break;
         for (size_t i = 0; i < out.Size(); ++i)
-          if (out.RowAt(i)[0].IsNull())
+          if (out.ColumnAt(0).ValueAt(out.MapRowIndex(i)).IsNull())
             ++nulls;
           else
-            keys.push_back(out.RowAt(i)[0].AsInt64());
+            keys.push_back(
+                out.ColumnAt(0).ValueAt(out.MapRowIndex(i)).AsInt64());
       }
+      if (!spill) EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
       std::ranges::sort(keys);
       EXPECT_EQ(nulls, kind == JoinKind::kAnti ? 1U : 0U);
       EXPECT_EQ(keys, (kind == JoinKind::kSemi ? std::vector<int64_t>{1, 1, 2}

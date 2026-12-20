@@ -1173,8 +1173,8 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   if (!JoinCtx::FitsGather(probe_chunk.Size()) ||
       jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
       jc.spec.residual_predicate != nullptr ||
-      (!build_only_outer &&
-       ((kind != JoinKind::kInner && kind != JoinKind::kSemi && !is_anti) ||
+      (!build_only_outer && !is_anti &&
+       ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
         KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) ||
       probe_cols.size() != 1 || probe_cols[0] >= probe_chunk.ColumnCount() ||
       probe_chunk.ColumnAt(probe_cols[0]).Type() != jc.int_key_type ||
