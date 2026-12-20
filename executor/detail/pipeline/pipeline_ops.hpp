@@ -225,6 +225,14 @@ struct LambSelectionKernel {
   std::optional<JitInt64Kernels> kernel;
 };
 
+// Success returns whether LLVM ran. Both modes produce logical positions.
+StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
+                               const Schema& schema,
+                               const LambProjectionStage::Bound& filter,
+                               LambSelectionKernel& binding, size_t threshold,
+                               std::vector<uint32_t>& rows,
+                               bool require_names = true);
+
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
  public:

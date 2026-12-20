@@ -1096,57 +1096,68 @@ TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
   auto safe = BinaryExpressionExp(rv, kGreaterThan, ConstantValueExp(Value(0)));
   auto matches = BinaryExpressionExp(FunctionCallExp("sqrt", {rv}), kEquals,
                                      ColumnValueExp("lv"));
-  for (bool exhaust : {false, true}) {
-    for (bool guarded : {false, true}) {
-      SCOPED_TRACE(testing::Message() << exhaust << "/" << guarded);
-      const auto predicate = guarded ? BinaryExpressionExp(safe, kAnd, matches)
-                                     : BinaryExpressionExp(matches, kAnd, safe);
-      OocHashJoinSpec spec;
-      spec.left_cols = spec.right_cols = {0};
-      spec.left_schema = left;
-      spec.right_schema = right;
-      auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
-      ASSERT_TRUE(join->TryBindTupleResidual(predicate, left + right));
-      ASSIGN_OR_ASSERT_FAIL(
-          QueryMemoryGrant, grant,
-          QueryMemoryCoordinator::Global().AcquireGrant(1U << 20, 1U << 20));
-      PipelineContext ctx(nullptr, std::move(grant), 1);
-      OocHashBuildSink sink(join);
-      ASSERT_SUCCESS(sink.Init(&ctx, 1));
-      ASSERT_SUCCESS(sink.Consume(&ctx, 0, build));
-      ASSERT_SUCCESS(sink.Combine(&ctx));
-      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
-      ASSERT_TRUE(join->tuple_index_ready);
-      auto input =
-          std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{probe});
-      OocAdaptiveHashProbeSource source(join, input, {}, "Probe");
-      ASSERT_TRUE(source.BindOutputColumns({1}, 5));
-      ASSERT_SUCCESS(source.Open(&ctx));
-      const size_t held =
-          exhaust ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
-      ASSERT_TRUE(ctx.grant.TryConsume(held));
-      const auto before = ctx.grant.UsedBytes();
+  // The first four candidates run cold at threshold eight. Later batches
+  // promote the same predicate, even when a previous pair failed to match.
+  for (const char* limit : {"1", "8", "1000"}) {
+    ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
+    SCOPED_TRACE(limit);
+    for (bool exhaust : {false, true}) {
+      for (bool guarded : {false, true}) {
+        SCOPED_TRACE(testing::Message() << exhaust << "/" << guarded);
+        const auto predicate = guarded
+                                   ? BinaryExpressionExp(safe, kAnd, matches)
+                                   : BinaryExpressionExp(matches, kAnd, safe);
+        OocHashJoinSpec spec;
+        spec.left_cols = spec.right_cols = {0};
+        spec.left_schema = left;
+        spec.right_schema = right;
+        auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+        ASSERT_TRUE(join->TryBindTupleResidual(predicate, left + right));
+        ASSIGN_OR_ASSERT_FAIL(
+            QueryMemoryGrant, grant,
+            QueryMemoryCoordinator::Global().AcquireGrant(1U << 20, 1U << 20));
+        PipelineContext ctx(nullptr, std::move(grant), 1);
+        OocHashBuildSink sink(join);
+        ASSERT_SUCCESS(sink.Init(&ctx, 1));
+        ASSERT_SUCCESS(sink.Consume(&ctx, 0, build));
+        ASSERT_SUCCESS(sink.Combine(&ctx));
+        ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+        ASSERT_TRUE(join->tuple_index_ready);
+        auto input =
+            std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{probe});
+        OocAdaptiveHashProbeSource source(join, input, {}, "Probe");
+        ASSERT_TRUE(source.BindOutputColumns({1}, 5));
+        ASSERT_SUCCESS(source.Open(&ctx));
+        const size_t held =
+            exhaust ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+        ASSERT_TRUE(ctx.grant.TryConsume(held));
+        const auto before = ctx.grant.UsedBytes();
 
-      DataChunk out;
-      auto next = source.NextBatch(&ctx, &out, 4);
+        DataChunk out;
+        auto next = source.NextBatch(&ctx, &out, 4);
 
-      EXPECT_EQ(ctx.grant.UsedBytes(), before);
-      EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
-                !exhaust && JitInt64Kernels::Available());
-      if (!guarded) {
-        EXPECT_EQ(next.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-        EXPECT_TRUE(out.Empty());
-      } else {
-        std::vector<int64_t> payload;
-        while (next.HasValue() && next.Value()) {
-          for (size_t i = 0; i < out.Size(); ++i)
-            payload.push_back(out.RowAt(i)[0].AsInt64());
-          next = source.NextBatch(&ctx, &out, 4);
+        EXPECT_EQ(ctx.grant.UsedBytes(), before);
+        const bool native = guarded && !exhaust && JitInt64Kernels::Available();
+        EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
+                  native && std::string_view(limit) == "1");
+        if (!guarded) {
+          EXPECT_EQ(next.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+          EXPECT_TRUE(out.Empty());
+        } else {
+          std::vector<int64_t> payload;
+          while (next.HasValue() && next.Value()) {
+            for (size_t i = 0; i < out.Size(); ++i)
+              payload.push_back(out.RowAt(i)[0].AsInt64());
+            next = source.NextBatch(&ctx, &out, 4);
+          }
+          ASSERT_SUCCESS(next.GetStatus());
+          EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
+                    native && std::string_view(limit) != "1000");
+          EXPECT_EQ(ctx.grant.UsedBytes(), held);
+          EXPECT_EQ(payload, (std::vector<int64_t>{9, 7, 9}));
         }
-        ASSERT_SUCCESS(next.GetStatus());
-        EXPECT_EQ(payload, (std::vector<int64_t>{9, 7, 9}));
+        ctx.grant.ReleaseConsumed(held);
       }
-      ctx.grant.ReleaseConsumed(held);
     }
   }
 }

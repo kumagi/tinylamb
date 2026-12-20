@@ -53,6 +53,8 @@ struct OocHashJoinContext::TupleResidual {
   JoinOutputLayout layout;
   Schema schema;
   std::variant<LambProjectionStage::Bound, BytecodeProgram> program;
+  mutable LambSelectionKernel selection;
+  size_t threshold{JitDefaultThresholdRows()};
 };
 
 namespace {
@@ -1075,43 +1077,29 @@ Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
     BatchCache scratch;
     bool replay = false;
     if (stage) {
-      // Charge numeric gather, result, and interpreter scratch for the
+      // Charge numeric gather, selection, and interpreter scratch for the
       // actual candidates, including the checked-kernel error path.
       const auto rows = psel->size();
       const auto per_column = 2 * (sizeof(ColumnVector) + sizeof(ZoneMap)) +
                               sizeof(std::string) + sizeof(ValueType) +
                               sizeof(uint64_t) +
                               rows * (sizeof(int64_t) + sizeof(uint8_t));
-      const auto bytes = (residual->layout.slots.size() + 1) * per_column +
-                         3 * rows * sizeof(RowPosition) +
+      const auto bytes = residual->layout.slots.size() * per_column +
+                         rows * (3 * sizeof(RowPosition) + sizeof(uint32_t)) +
                          stage->stage.program.code.size() *
                              (sizeof(Value) + sizeof(uint32_t)) +
                          stage->stage.inputs.size() * sizeof(LambScalar::Input);
       if (ctx) scratch = BatchCache(&ctx->grant, 0);
       replay = !ctx || ctx->grant.SpillRequested() || !scratch.Reserve(bytes);
     }
-    ColumnVector keep(ValueType::kNull, 0);
-    if (!replay) {
-      DataChunk inputs;
-      GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out, &residual->layout,
-                       &inputs);
-      bool attempted = false;
-      // AdoptColumns drops names; the projected slots are in gather order.
-      auto result = stage
-                        ? stage->Evaluate(inputs, residual->schema, &attempted,
-                                          /*require_names=*/false)
-                        : std::get<BytecodeProgram>(residual->program)
-                              .TryEvaluateBatch(inputs);
-      if (attempted)
-        ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
-      if (!result.HasValue()) return result.GetStatus();
-      keep = result.MoveValue();
-    }
     size_t dst = 0;
-    for (size_t src = 0; src < psel->size(); ++src) {
-      if (replay) {
-        // With no batch credit evaluate one pair at a time. Use the same
-        // strict ON semantics as row probing and recursive spill replay.
+    auto retain = [&](size_t src) {
+      (*psel)[dst] = (*psel)[src];
+      (*bptrs_out)[dst++] = (*bptrs_out)[src];
+    };
+    if (replay) {
+      // Strict ON evaluation also applies to the one-pair low-credit path.
+      for (size_t src = 0; src < psel->size(); ++src) {
         DataChunk pair;
         GatherTuplePairs(jc, probe_chunk, std::span(*psel).subspan(src, 1),
                          std::span(*bptrs_out).subspan(src, 1),
@@ -1119,11 +1107,28 @@ Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
         ASSIGN_OR_RETURN(Value, value,
                          jc.spec.residual_predicate->TryEvaluate(
                              pair.RowAt(0), residual->schema));
-        if (!relational_detail::Truthy(value)) continue;
-      } else if (!relational_detail::Truthy(keep.ValueAt(src)))
-        continue;
-      (*psel)[dst] = (*psel)[src];
-      (*bptrs_out)[dst++] = (*bptrs_out)[src];
+        if (relational_detail::Truthy(value)) retain(src);
+      }
+    } else {
+      DataChunk inputs;
+      GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out, &residual->layout,
+                       &inputs);
+      if (stage) {
+        // Gather order fixes the slot mapping. AdoptColumns drops names.
+        // Only compact after every candidate has passed strict ON evaluation.
+        std::vector<uint32_t> selected;
+        const auto result = SelectStageRows(
+            ctx, inputs, residual->schema, *stage, residual->selection,
+            residual->threshold, selected, /*require_names=*/false);
+        if (!result.HasValue()) return result.GetStatus();
+        for (auto src : selected) retain(src);
+      } else {
+        ASSIGN_OR_RETURN(ColumnVector, keep,
+                         std::get<BytecodeProgram>(residual->program)
+                             .TryEvaluateBatch(inputs));
+        for (size_t src = 0; src < psel->size(); ++src)
+          if (relational_detail::Truthy(keep.ValueAt(src))) retain(src);
+      }
     }
     psel->resize(dst);
     bptrs_out->resize(dst);
@@ -3243,8 +3248,7 @@ bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
             [](const auto& inst) { return LambScalar::SliceInput(inst.type); }))
       return false;
     residual->program.emplace<LambProjectionStage::Bound>(
-        *filter->predicate, std::move(literals),
-        JitInt64Kernels::CompileStage(filter->predicate->program));
+        *filter->predicate, std::move(literals), std::nullopt);
   } else {
     auto program = BytecodeCompiler::Compile(
         predicate, residual->schema, BytecodeCompiler::Context::kFilter);

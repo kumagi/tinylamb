@@ -1783,12 +1783,6 @@ const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
   return binding.kernel ? &*binding.kernel : nullptr;
 }
 
-// Success returns whether LLVM ran. Both modes produce logical positions.
-StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
-                               const Schema& schema,
-                               const LambProjectionStage::Bound& filter,
-                               LambSelectionKernel& binding, size_t threshold,
-                               std::vector<uint32_t>& rows);
 }  // namespace
 
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
@@ -4566,12 +4560,14 @@ Status InterpretStageRows(const LambProjectionStage::Bound& filter,
   return Status::kSuccess;
 }
 
-// Success returns whether LLVM ran. Both modes produce logical positions.
+}  // namespace
+
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                                const Schema& schema,
                                const LambProjectionStage::Bound& filter,
                                LambSelectionKernel& binding, size_t threshold,
-                               std::vector<uint32_t>& rows) {
+                               std::vector<uint32_t>& rows,
+                               bool require_names) {
   rows.clear();
   const size_t n = input.Size();
   if (n > UINT32_MAX || input.ColumnCount() != schema.ColumnCount() ||
@@ -4589,7 +4585,9 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
       arena.emplace();
   }
   std::vector<LambScalar::Input> views;
-  if (JitInt64Kernels::Available() && input.HasNamedLayout(schema) &&
+  if (JitInt64Kernels::Available() &&
+      (require_names ? input.HasNamedLayout(schema)
+                     : input.HasLayout(schema)) &&
       BindStageInputs(input, filter.stage, views)) {
     const auto* kernel = BindSelectionKernel(binding, n, threshold, [&] {
       return JitInt64Kernels::CompileSelection(filter.stage.program);
@@ -4629,7 +4627,6 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
   }
   return false;
 }
-}  // namespace
 
 BatchExpression::PairEvaluator::PairEvaluator(const BatchExpression* predicate)
     : binding_(predicate ? &predicate->code_ : nullptr) {
