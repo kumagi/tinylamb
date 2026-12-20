@@ -3169,6 +3169,94 @@ TEST(FunctionCallTest, FunctionRegistryO1LookupAndAliasDispatch) {
   EXPECT_FALSE(unk.HasValue());
 }
 
+TEST(FunctionCallTest, AddMonthsPreservesDateOrTextWithTime) {
+  const Schema schema;
+  const auto add = [](Value input) {
+    return FunctionCallExp("add_months", {ConstantValueExp(std::move(input)),
+                                          ConstantValueExp(Value(1))});
+  };
+
+  const auto date = add(Value::DateFromDays(30));
+  const auto text = add(Value("1970-01-31 09:12:30"));
+
+  EXPECT_EQ(date->ResultType(schema).GetType(), TypeTag::kDate);
+  EXPECT_EQ(text->ResultType(schema).GetType(), TypeTag::kVarChar);
+  EXPECT_EQ(text->Evaluate(Row(), schema), Value("1970-02-28 09:12:30"));
+  for (const char* invalid : {"1970-01-31 09:61:30", "1970-01-31 bad"})
+    EXPECT_FALSE(add(Value(invalid))->TryEvaluate(Row(), schema).HasValue());
+}
+
+TEST(FunctionCallTest, CalendarResultTypesSurviveNesting) {
+  const Schema schema;
+  const auto offset = ConstantValueExp(Value(-1));
+  const auto date = FunctionCallExp("date_from_unix_date", {offset});
+  const auto end = FunctionCallExp("last_day", {date});
+  const auto months = FunctionCallExp("months_between", {end, date});
+  const auto days = FunctionCallExp("unix_date", {end});
+
+  for (const auto& [expr, type] :
+       std::vector<std::pair<Expression, TypeTag>>{{date, TypeTag::kDate},
+                                                   {end, TypeTag::kDate},
+                                                   {months, TypeTag::kDouble},
+                                                   {days, TypeTag::kBigInt}}) {
+    EXPECT_EQ(expr->ResultType(schema).GetType(), type);
+    EXPECT_EQ(expr->ResultType(schema, schema).GetType(), type);
+  }
+}
+
+TEST(FunctionCallTest, FixedCalendarArgumentsMatchAstAndRangeErrors) {
+  using enum ScalarFunctionId;
+  const auto epoch = Value::DateFromDays(0);
+  const auto jan = Value::DateFromDays(30);
+  const auto feb = Value::DateFromDays(58);
+  const auto check = [](ScalarFunctionId id, const auto& args,
+                        const Value& expected) {
+    SCOPED_TRACE(std::string(ScalarFunctionName(id)));
+    const auto ast =
+        ExecuteFunction(std::string(ScalarFunctionName(id)),
+                        std::vector<Value>(args.begin(), args.end()));
+
+    const auto typed = ExecuteFixedBuiltin(id, args);
+
+    ASSERT_TRUE(ast.HasValue());
+    ASSERT_TRUE(typed.HasValue());
+    EXPECT_EQ(typed.Value().type, expected.type);
+    EXPECT_EQ(typed.Value(), expected);
+    EXPECT_EQ(typed.Value(), ast.Value());
+  };
+
+  check(kUnixDate, std::array{epoch}, Value(0));
+  check(kDateFromUnixDate, std::array{Value(-1)}, Value::DateFromDays(-1));
+  check(kLastDay, std::array{epoch}, jan);
+  check(kAddMonths, std::array{jan, Value(1)}, feb);
+  check(kMonthsBetween, std::array{feb, jan}, Value(1.0));
+  check(kAddMonths, std::array{jan, Value()}, Value());
+  check(kUnixDate, std::array{Value()}, Value());
+  check(kDateFromUnixDate, std::array{Value()}, Value());
+  check(kAddMonths, std::array{epoch, Value(-23628)},
+        Value::DateFromDays(-719162));
+  check(kAddMonths, std::array{jan, Value(96359)},
+        Value::DateFromDays(2932896));
+
+  for (int64_t n :
+       std::array<int64_t, 4>{INT64_MIN, -23629, 96360, INT64_MAX}) {
+    const auto ast = ExecuteFunction("add_months", {epoch, Value(n)});
+
+    const auto typed =
+        ExecuteFixedBuiltin(kAddMonths, std::array{epoch, Value(n)});
+
+    ASSERT_FALSE(ast.HasValue());
+    ASSERT_FALSE(typed.HasValue());
+    EXPECT_EQ(ast.GetStatus().GetCode(), StatusCode::kIsInfinity);
+    EXPECT_EQ(typed.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
+  }
+  EXPECT_FALSE(ExecuteFixedBuiltin(kAddMonths, std::array{epoch}).HasValue());
+  EXPECT_FALSE(
+      ExecuteFixedBuiltin(kDateFromUnixDate, std::array{Value(INT64_MAX)})
+          .HasValue());
+  EXPECT_FALSE(ExecuteFixedBuiltin(kLastDay, std::array{Value(1)}).HasValue());
+}
+
 TEST(FunctionCallTest, FixedMathArgumentsMatchAstNullsDomainsAndSignedZero) {
   using enum ScalarFunctionId;
   const double inf = std::numeric_limits<double>::infinity();

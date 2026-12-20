@@ -4404,12 +4404,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           if (LambScalar::IsCast(inst.kind) && !LambScalar::SliceInput(source))
             return cast(arg);
           if (inst.kind == kCallBuiltin && !LambScalar::SliceInput(source)) {
-            if (source == ValueType::kDate)
-              return ExecuteDatePartBuiltin(inst.builtin, arg);
             if (inst.arity == 1)
-              return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
+              return ExecuteFixedBuiltin(inst.builtin, {&arg, 1});
             const Value args[] = {arg, values[inst.rhs]};
-            return ExecuteMathBuiltin(inst.builtin, args);
+            return ExecuteFixedBuiltin(inst.builtin, args);
           }
           if (LambScalar::SliceInput(source)) {
             auto text_cell = [&](uint32_t i) {

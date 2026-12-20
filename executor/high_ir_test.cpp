@@ -1828,6 +1828,48 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
   EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
 }
 
+TEST(HighProgramTest, DateBuiltinsPreserveMonthEndsAndMaskRangeErrors) {
+  using F = ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("n", ValueType::kInt64)});
+  const auto day = ColumnValueExp("t.d"), n = ColumnValueExp("t.n");
+  const auto leap = ConstantValueExp(Value::Date("2024-02-29"));
+  const auto shifted = FunctionCallExp("add_months", {day, n});
+  const auto decoded = FunctionCallExp("date_from_unix_date", {n});
+  const auto days = FunctionCallExp("unix_date", {day});
+  const auto one = BinaryExpressionExp(n, BinaryOperation::kEquals,
+                                       ConstantValueExp(Value(1)));
+  DataChunk input(schema);
+  input.Append(Row({Value::Date("2024-01-31"), Value(1)}));
+  input.Append(Row({Value::Date("2024-02-29"), Value(-1)}));
+  input.Append(Row({Value::Date("2023-03-15"), Value()}));
+  input.Append(Row({Value(), Value(1)}));
+  input.Append(Row({Value::DateFromDays(kDateMinDays), Value(-1)}));
+  input.Append(Row({Value::DateFromDays(kDateMaxDays), Value(2)}));
+  input.Append(Row({Value::DateFromDays(0), Value(INT64_MAX)}));
+  input.Append(Row({Value::DateFromDays(-1), Value(INT64_MIN)}));
+  const std::vector<uint32_t> all{5, 0, 7, 3, 2, 6, 4, 1, 0};
+
+  CheckBuiltinStage(schema, input, days, all, {}, F::kUnixDate,
+                    ValueType::kInt64);
+  CheckBuiltinStage(schema, input, decoded, {0, 4, 2, 5, 3, 1}, {6, 7},
+                    F::kDateFromUnixDate, ValueType::kDate);
+  CheckBuiltinStage(schema, input, FunctionCallExp("last_day", {day}), all, {},
+                    F::kLastDay, ValueType::kDate);
+  CheckBuiltinStage(schema, input, shifted, {1, 3, 0, 2, 1}, {4, 5, 6, 7},
+                    F::kAddMonths, ValueType::kDate);
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("months_between", {day, leap}), all, {},
+                    F::kMonthsBetween, ValueType::kDouble);
+  for (const auto& expr :
+       {FunctionCallExp("if", {one, shifted, day}),
+        FunctionCallExp("iferror", {shifted, leap}),
+        FunctionCallExp("iferror", {decoded, day}),
+        FunctionCallExp(
+            "ifnull", {FunctionCallExp("date_from_unix_date", {days}), leap})})
+    CheckBuiltinStage(schema, input, expr, all, {});
+}
+
 TEST(HighProgramTest, DateBranchesKeepDaysAndRecoverOnlySelectedErrors) {
   const Schema schema(
       "t", {Column("d", ValueType::kDate), Column("i", ValueType::kInt64)});

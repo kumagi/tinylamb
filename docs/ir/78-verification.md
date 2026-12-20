@@ -222,9 +222,9 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [関数レジストリ](../../expression/function_registry.hpp) の `kUnknown` を除く 286 ID を一度ずつ分類する。固定名は先頭の登録名、動的な EXTRACT は列挙名を使う。別名は二重に数えない。
 
-[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 104 ID、221 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
+[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 109 ID、226 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
 
-残り 175 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+残り 170 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
 
 [ReverseStagesPreserveBytesAndUtf8Boundaries](../../executor/high_ir_test.cpp) は NULL、空、埋め込み NUL、孤立した継続バイト、長い文字列を重複・並べ替えた選択で比較する。[ReverseAndTrimKeepByteResults](../../expression/function_call_test.cpp) は単一・二入力スキーマで静的な戻り型と評価結果を確認する。
 
@@ -237,25 +237,26 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [Utf8RepairRequiresBytesAndPreservesEmbeddedZeros](../../executor/high_ir_test.cpp) で BYTES 限定の型検査、UTF-8 の途切れ、埋め込み NUL、NULL、選択行の重複と変換後の LENGTH を検査する。
 
-### kCallBuiltin（104 ID）
+### kCallBuiltin（109 ID）
 
 `__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (2),
-`acos` (2), `ascii` (2), `asin` (2), `atan` (2), `atan2` (4), `bit_count` (1),
-`byte_left` (1), `byte_length` (2), `byte_reverse` (1), `byte_right` (1), `byte_strpos` (2), `byte_substr` (2),
-`cbrt` (2), `ceil` (2), `ceiling` (2), `char_length` (2), `character_length` (2), `concat` (2),
-`contains_substr` (1), `cos` (2), `cosh` (2), `cot` (2), `coth` (2), `csc` (2),
-`csch` (2), `degrees` (2), `div` (1), `ends_with` (2), `exp` (2), `extract_day` (1),
-`extract_dayofweek` (1), `extract_dayofyear` (1), `extract_hour` (1), `extract_isoweek` (1), `extract_isoyear` (1), `extract_microsecond` (1),
-`extract_millisecond` (1), `extract_minute` (1), `extract_month` (1), `extract_nanosecond` (1), `extract_quarter` (1), `extract_second` (1),
-`extract_week` (1), `extract_weekday` (1), `extract_year` (1), `floor` (2), `from_base32` (2), `from_base64` (2),
-`from_hex` (2), `greatest` (6), `ieee_divide` (4), `instr` (1), `is_inf` (2), `is_nan` (2),
-`least` (6), `left` (2), `length` (2), `ln` (2), `log` (6), `log10` (2),
-`ltrim` (4), `mod` (1), `octet_length` (2), `pow` (4), `power` (4), `radians` (2),
-`repeat` (2), `reverse` (2), `right` (2), `round` (4), `rtrim` (4), `safe_add` (4),
-`safe_convert_bytes_to_string` (1), `safe_divide` (4), `safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2), `sech` (2),
-`sign` (2), `sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2), `strpos` (4),
-`substr` (4), `substring` (4), `tan` (2), `tanh` (2), `to_base32` (2), `to_base64` (2),
-`to_hex` (2), `trim` (4), `trunc` (4), `truncate` (4), `unicode` (1), `utf8_left` (1),
+`acos` (2), `add_months` (1), `ascii` (2), `asin` (2), `atan2` (4), `atan` (2),
+`bit_count` (1), `byte_left` (1), `byte_length` (2), `byte_reverse` (1), `byte_right` (1), `byte_strpos` (2),
+`byte_substr` (2), `cbrt` (2), `ceil` (2), `ceiling` (2), `char_length` (2), `character_length` (2),
+`concat` (2), `contains_substr` (1), `cos` (2), `cosh` (2), `cot` (2), `coth` (2),
+`csc` (2), `csch` (2), `date_from_unix_date` (1), `degrees` (2), `div` (1), `ends_with` (2),
+`exp` (2), `extract_day` (1), `extract_dayofweek` (1), `extract_dayofyear` (1), `extract_hour` (1), `extract_isoweek` (1),
+`extract_isoyear` (1), `extract_microsecond` (1), `extract_millisecond` (1), `extract_minute` (1), `extract_month` (1), `extract_nanosecond` (1),
+`extract_quarter` (1), `extract_second` (1), `extract_week` (1), `extract_weekday` (1), `extract_year` (1), `floor` (2),
+`from_base32` (2), `from_base64` (2), `from_hex` (2), `greatest` (6), `ieee_divide` (4), `instr` (1),
+`is_inf` (2), `is_nan` (2), `last_day` (1), `least` (6), `left` (2), `length` (2),
+`ln` (2), `log10` (2), `log` (6), `ltrim` (4), `mod` (1), `months_between` (1),
+`octet_length` (2), `pow` (4), `power` (4), `radians` (2), `repeat` (2), `reverse` (2),
+`right` (2), `round` (4), `rtrim` (4), `safe_add` (4), `safe_convert_bytes_to_string` (1), `safe_divide` (4),
+`safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2), `sech` (2), `sign` (2),
+`sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2), `strpos` (4), `substr` (4),
+`substring` (4), `tan` (2), `tanh` (2), `to_base32` (2), `to_base64` (2), `to_hex` (2),
+`trim` (4), `trunc` (4), `truncate` (4), `unicode` (1), `unix_date` (1), `utf8_left` (1),
 `utf8_right` (1)
 
 ### 内部演算・プロトコルバッファ（19 ID）
@@ -280,18 +281,17 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 `lax_bool`, `lax_float64`, `lax_int64`, `lax_string`, `parse_json`, `to_json`,
 `to_json_string`
 
-### 時刻・日付・期間（56 ID）
+### 時刻・日付・期間（51 ID）
 
-`add_months`, `current_date`, `current_datetime`, `current_time`, `current_timestamp`, `date`,
-`date_add`, `date_bucket`, `date_diff`, `date_from_unix_date`, `date_sub`, `date_trunc`,
-`datetime`, `datetime_add`, `datetime_bucket`, `datetime_diff`, `datetime_sub`, `datetime_trunc`,
-`extract_date`, `extract_datetime`, `extract_time`, `kExtractWeekWithParam`, `kExtractOther`, `format_date`,
-`format_datetime`, `format_time`, `format_timestamp`, `generate_date_array`, `generate_timestamp_array`, `justify_days`,
-`justify_hours`, `justify_interval`, `last_day`, `make_interval`, `months_between`, `next_day`,
-`parse_date`, `parse_datetime`, `parse_time`, `parse_timestamp`, `time`, `time_add`,
-`time_diff`, `time_sub`, `time_trunc`, `timestamp`, `timestamp_add`, `timestamp_bucket`,
-`timestamp_diff`, `timestamp_sub`, `timestamp_trunc`, `unix_date`, `unix_micros`, `unix_millis`,
-`unix_seconds`, `week`
+`current_date`, `current_datetime`, `current_time`, `current_timestamp`, `date`, `date_add`,
+`date_bucket`, `date_diff`, `date_sub`, `date_trunc`, `datetime`, `datetime_add`,
+`datetime_bucket`, `datetime_diff`, `datetime_sub`, `datetime_trunc`, `extract_date`, `extract_datetime`,
+`extract_time`, `kExtractWeekWithParam`, `kExtractOther`, `format_date`, `format_datetime`, `format_time`,
+`format_timestamp`, `generate_date_array`, `generate_timestamp_array`, `justify_days`, `justify_hours`, `justify_interval`,
+`make_interval`, `next_day`, `parse_date`, `parse_datetime`, `parse_time`, `parse_timestamp`,
+`time`, `time_add`, `time_diff`, `time_sub`, `time_trunc`, `timestamp`,
+`timestamp_add`, `timestamp_bucket`, `timestamp_diff`, `timestamp_sub`, `timestamp_trunc`, `unix_micros`,
+`unix_millis`, `unix_seconds`, `week`
 
 ### 正規表現（13 ID）
 

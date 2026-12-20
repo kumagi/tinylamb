@@ -92,13 +92,15 @@
 
 `11e8dfc7` と `1f2b9997` で数値の四則演算の複数出力 DAG を保持する。共有対象を符号反転、ビット反転、INT64 と DOUBLE 間の CAST・SAFE_CAST、数値の 1〜2 引数の組込み関数に拡張した。関数 ID と引数の個数、順序を共有の判定に含める。数値比較、NULL・真偽判定、XOR、剰余、シフトも同じ DAG に束縛する。検証・射影統合・通過行の再利用で同一マスク上の演算の判定を統一した。通常評価と CodegenBuilder が同じ命令列を読み、共通の入力と演算を共有する。定数の独立した再束縛、出力 ID の重複と並べ替え、直接参照列との混在、失敗時の列順は [73](73-execution-contract.md) と [78](78-verification.md) に記録した。`b7be421b` で LN-08 のうち列順のエラー再生を証明した。
 
-**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。104 ID の 221 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 175 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
+**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。109 ID の 226 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 170 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
 **W2.2 の可変長結果**。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
 
 **W2.2 の DATE**。日付の分岐とエラー回復を既存の制御命令に接続した。[DateBranchesKeepDaysAndRecoverOnlySelectedErrors](../../executor/high_ir_test.cpp) は日付の上下限、型付き NULL、未選択時のエラー抑止、選択時の失敗と回復を AST に照合する。専用命令を使うため組込み ID の増減はない。
 
 **W2.2 の固定幅結果**。数値・文字列からの数値取得・数値への CAST が [共通の戻り値規約](73-execution-contract.md) を使う。位置や文字コードの結果にエラー用の負数を予約する処理を撤去した。[FixedWidthCallsSeparateNegativeWordsFromErrorsAndNulls](../../executor/high_ir_test.cpp) で負数、NULL、失敗、回復の混在を検査する。
+
+**W2.2 の日付関数**。固定幅の呼び出し規約を数値と日付で共有した。[DateBuiltinsPreserveMonthEndsAndMaskRangeErrors](../../executor/high_ir_test.cpp) で日数との往復、月末、月加算と月差を AST に照合する。[型推論と範囲の検査](../../expression/function_call_test.cpp) は入れ子、時刻付き文字列、INT64 の両端を含む。文字列・時刻入力、日付単位を指定する LAST_DAY はこの移行の対象外。
 
 **W2.2 のエラー境界**。文字列から数値への SAFE_CAST と IFERROR 系では、変換失敗と資源不足・キャンセルを区別する。[共通の判定](../expression_evaluation.md) を通常評価と JIT に適用し、JIT の資源エラーを再実行前に返す。全組込みの移行は継続中。
 
@@ -148,10 +150,11 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `ce3e1c6c` 混合射影の順序と `d14e1f2b` 存在結合の列需要 | 6,964 | 87 | 2,646 | 10 |
 | `918345b6` BYTES の UTF-8 変換 | 6,966 | 63 | 1,583 | 10 |
 | `dbf6ce66` DATE 分岐と固定幅結果の規約 | 6,968 | 53 | 1,455 | 10 |
+| `a64f847f` 定数射影と退避後の共有状態の復元 | 6,971 | 70 | 2,140 | 8 |
 
 `ad5b9c63` の DATE 分岐単独でも SQL・式・退避のオラクルを 71・2,110・14 回実行し、不一致なし。
 
-`d14e1f2b` で Lean は 16,214 宣言を監査した。`519c5ffb` の退避の長時間検査は 795 セッション、288,914 検査で検出なし。`ce21148c` の長時間検査は 796 セッション、265,591 検査で、メモリ失敗注入時に再帰 CTE（42120）、窓関数（42595）、CROSS JOIN（42606）が標準の 120 秒を超えた。診断用の `--op-timeout 420 --session-timeout 600` で 3 入力を再生し、すべて `signature: ok` を確認した。42120 は変更前の `519c5ffb` でも同じ診断条件で正常終了した。標準時間内の完了は未解決。
+`d14e1f2b` で Lean は 16,214 宣言を監査した。`519c5ffb` の退避の長時間検査は 795 セッション、288,914 検査で検出なし。`ce21148c` の長時間検査は 796 セッション、265,591 検査で、メモリ失敗注入時に再帰 CTE（42120）、窓関数（42595）、CROSS JOIN（42606）が標準の 120 秒を超えた。診断用の `--op-timeout 420 --session-timeout 600` で 3 入力を再生し、すべて `signature: ok` を確認した。42120 は変更前の `519c5ffb` でも同じ診断条件で正常終了した。42595 を 3 操作に縮小した入力の再生は標準の設定でも成功した。元の 3 入力の標準時間内の完了は未解決。
 
 ### Wave 3　ブロッキング演算の構造変更（P3a・P3b、P4b〜P4d、P5b）
 

@@ -65,6 +65,10 @@ class FunctionCallExpression;
 [[nodiscard]] StatusOr<Value> ExecuteMathBuiltin(ScalarFunctionId id,
                                                  std::span<const Value> args);
 
+// Typed fixed-width stages share the AST calendar and math implementations.
+[[nodiscard]] StatusOr<Value> ExecuteFixedBuiltin(ScalarFunctionId id,
+                                                  std::span<const Value> args);
+
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
 

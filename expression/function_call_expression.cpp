@@ -2085,8 +2085,9 @@ Status CheckArity(std::span<const Value> av, size_t exact, SV label) {
   return ErrArg(string(label) + " requires " + to_string(exact) +
                 (exact == 1 ? " argument" : " arguments"));
 }
-Status CheckArityMsg(const Vals& av, size_t min_n, size_t max_n, string msg) {
-  return (av.size() < min_n || av.size() > max_n) ? ErrArg(std::move(msg))
+Status CheckArityMsg(std::span<const Value> av, size_t min_n, size_t max_n,
+                     SV msg) {
+  return (av.size() < min_n || av.size() > max_n) ? ErrArg(string(msg))
                                                   : Status::kSuccess;
 }
 Status CheckArityRange(std::span<const Value> av, size_t lo, size_t hi,
@@ -3916,7 +3917,7 @@ ValOr EvalParseDate(const Vals& av) {
                  tm.tm_mon + 1, tm.tm_mday);
   return Value::TryDate(string(buf.data()));
 }
-ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
+ValOr EvalDateMonthOps(SF id, SV name, std::span<const Value> av) {
   auto ymd_of = [](int64_t d) { return Ymd{MakeSd(d)}; };
   auto date_ymd = [](int y, int m, int d) {
     return Value::DateFromDays(SysDaysCount(y, m, d));
@@ -3947,14 +3948,32 @@ ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
     return ErrArg("unsupported LAST_DAY date_part " + part);
   }
   PREP(2, name);
-  LET(int64_t, days, ArgDateDays(av[0], true));
+  // DATETIME values use the canonical civil text representation. Validate
+  // the whole value before preserving the time suffix in ADD_MONTHS.
+  auto month_days = [id](const Value& value) -> StatusOr<int64_t> {
+    if (id == SF::kAddMonths && IsStr(value)) {
+      const auto text = Sv(value);
+      if (text.size() > 10 && text[4] == '-' && text[7] == '-' &&
+          (text[10] == ' ' || text[10] == 'T')) {
+        CT civil;
+        FAIL_IF(text.size() < 19 ||
+                    text.find_first_not_of("0123456789:.", 11) != kNpos ||
+                    !ParseCivilTime(text, &civil),
+                "invalid DATETIME value");
+        return EpochDays(CivilSd(civil));
+      }
+    }
+    return ArgDateDays(value, true);
+  };
+  LET(int64_t, days, month_days(av[0]));
   const auto ymd = ymd_of(days);
   if (id == SF::kAddMonths) {
     LET(int64_t, n, ArgI64Strict(av[1]));
-    const int64_t tot_m =
-        (ToI64(ToInt(ymd.year())) * 12) + ToU(ymd.month()) - 1 + n;
-    const auto ty64 = FloorDiv<int64_t>(tot_m, 12);
-    FAIL_INF_IF(ty64 < 1 || ty64 > 9999, kDateOor);
+    const int64_t base = (ToI64(ToInt(ymd.year())) * 12) + ToU(ymd.month()) - 1;
+    // Bound the offset before addition, including for INT64_MAX.
+    FAIL_INF_IF(n < 12 - base || n >= 10000 * 12 - base, kDateOor);
+    const int64_t tot_m = base + n;
+    const auto ty64 = tot_m / 12;
     const int ty = ToInt(ty64), tm = ToInt(tot_m - (int64_t{ty} * 12) + 1);
     const unsigned lday = MonthLastDay(ty, tm);
     const int64_t rdays = SysDaysCount(
@@ -3991,6 +4010,7 @@ ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
   const int d1 = ToInt(ToU(ymd.day())), d2 = ToInt(ToU(ymd2.day()));
   RET_IF(d1 == d2 || (IsLastDay(ymd) && IsLastDay(ymd2)), Value(full_m));
   auto tfrac = [](const Value& v) {
+    if (IsDat(v)) return 0.0;
     const string s = Raw(v);
     int h = 0, m = 0, sec = 0;
     // NOLINTBEGIN(cert-err34-c)
@@ -4000,6 +4020,17 @@ ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
     return ok ? ((h * 3600) + (m * 60) + sec) / 86400.0 : 0.0;
   };
   return Value(full_m + (((d1 + tfrac(av[0])) - (d2 + tfrac(av[1]))) / 31.0));
+}
+
+Value EvalUnixDate(const Value& date) {
+  return date.IsNull() ? Value() : Value(date.DateDays());
+}
+
+ValOr EvalDateFromUnixDate(std::span<const Value> av) {
+  PREP(1, "DATE_FROM_UNIX_DATE");
+  LET(int64_t, days, ArgDateDays(av[0], true));
+  FAIL_IF(BadDate(days), "DATE_FROM_UNIX_DATE: day count out of range");
+  return Value::DateFromDays(days);
 }
 
 ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
@@ -4084,7 +4115,7 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     FAIL_IF(av.size() != 1, name + " requires one TIMESTAMP argument");
     NULL_IF(av[0].IsNull());
     if (id == SF::kUnixDate) {
-      RET_IF(IsDat(av[0]), Value(av[0].DateDays()));
+      RET_IF(IsDat(av[0]), EvalUnixDate(av[0]));
       if (IsStr(av[0])) {
         if (const SV sv = Sv(av[0]);
             sv.size() == 10 && sv[4] == '-' && sv[7] == '-') {
@@ -4112,12 +4143,7 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
   }
   RET_IF(id == SF::kGenerateDateArray, EvalGenerateDateArray(av));
   RET_IF(id == SF::kGenerateTimestampArray, EvalGenerateTimestampArray(av));
-  if (id == SF::kDateFromUnixDate) {
-    PREP(1, "DATE_FROM_UNIX_DATE");
-    LET(int64_t, days, ArgDateDays(av[0], true));
-    FAIL_IF(BadDate(days), "DATE_FROM_UNIX_DATE: day count out of range");
-    return Value::DateFromDays(days);
-  }
+  RET_IF(id == SF::kDateFromUnixDate, EvalDateFromUnixDate(av));
   if (id == SF::kDate) {
     PREP_RANGE(1, 2, "DATE takes 1 or 2 arguments");
     RET_IF(IsDat(av[0]) && av.size() == 1, av[0]);
@@ -5074,6 +5100,31 @@ ValOr ExecuteDatePartBuiltin(SF id, const Value& input) {
   return EvalExtractTemporal(id, {}, {&input, 1});
 }
 
+ValOr ExecuteFixedBuiltin(SF id, std::span<const Value> args) {
+  if (args.empty() || args.size() > 2) return Status::kInvalidArgument;
+  if (IsIntegerDatePart(id)) {
+    if (args.size() != 1) return Status::kInvalidArgument;
+    return ExecuteDatePartBuiltin(id, args.front());
+  }
+  if (!In(id, SF::kLastDay, SF::kMonthsBetween, SF::kAddMonths, SF::kUnixDate,
+          SF::kDateFromUnixDate))
+    return ExecuteMathBuiltin(id, args);
+  const bool binary = id == SF::kAddMonths || id == SF::kMonthsBetween;
+  if (args.size() != (binary ? 2U : 1U)) return Status::kInvalidArgument;
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto& arg = args[i];
+    if (arg.IsNull()) continue;
+    const bool integer =
+        id == SF::kDateFromUnixDate || (id == SF::kAddMonths && i == 1);
+    if (integer ? !IsInt(arg) || arg.IsUnsigned() || arg.IsInterval()
+                : !IsDat(arg))
+      return Status::kInvalidArgument;
+  }
+  if (id == SF::kUnixDate) return EvalUnixDate(args[0]);
+  if (id == SF::kDateFromUnixDate) return EvalDateFromUnixDate(args);
+  return EvalDateMonthOps(id, ScalarFunctionName(id), args);
+}
+
 ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
   if (args.empty() || args.size() > 2) return Status::kInvalidArgument;
   for (const auto& arg : args) {
@@ -5761,6 +5812,8 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
+  // ADD_MONTHS preserves a trailing time component on string inputs.
+  RET_IF(id == SF::kAddMonths && first_t().GetType() == TT::kDate, {TT::kDate});
   if (In(id, SF::kReverse, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft,
          SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};

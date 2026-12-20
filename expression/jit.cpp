@@ -2333,6 +2333,8 @@ uint64_t FixedResult(ValueType expected, uint64_t* bits, LambStageArena* arena,
     if (value.type != expected) return reject(StatusCode::kCorrupt);
     if (expected == ValueType::kDouble)
       *bits = std::bit_cast<uint64_t>(value.value.double_value);
+    else if (expected == ValueType::kDate)
+      *bits = std::bit_cast<uint64_t>(value.DateDays());
     else if (expected == ValueType::kInt64)
       *bits = std::bit_cast<uint64_t>(value.value.int_value);
     else
@@ -2366,29 +2368,26 @@ extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
   });
 }
 
-// Fixed-width math ABI. Keep signed inputs and precision arguments in their
-// original representation, including values outside binary64's exact range.
-enum MathLaneFlags : uint32_t {
-  kMathLeftDouble = 1,
-  kMathRightDouble = 2,
-  kMathBinary = 4,
-  kMathResultDouble = 8
-};
-
-extern "C" uint64_t TinylambMath(uint32_t id, uint32_t flags, uint64_t lhs,
-                                 uint64_t rhs, uint64_t* bits,
-                                 LambStageArena* arena) noexcept {
-  const auto type =
-      flags & kMathResultDouble ? ValueType::kDouble : ValueType::kInt64;
-  return FixedResult(type, bits, arena, [&] {
-    auto decode = [](uint64_t word, bool floating) {
-      return floating ? Value(std::bit_cast<double>(word))
-                      : Value(std::bit_cast<int64_t>(word));
-    };
-    const Value args[] = {decode(lhs, flags & kMathLeftDouble),
-                          decode(rhs, flags & kMathRightDouble)};
-    return ExecuteMathBuiltin(static_cast<ScalarFunctionId>(id),
-                              {args, (flags & kMathBinary) ? 2U : 1U});
+// Each validated fixed-width type occupies one byte. A missing second
+// argument uses kNull. Actual SQL NULLs are handled by the lane mask.
+constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
+                                  ValueType result) {
+  return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
+         (static_cast<uint32_t>(result) << 16);
+}
+extern "C" uint64_t TinylambFixedBuiltin(uint32_t id, uint32_t signature,
+                                         uint64_t lhs, uint64_t rhs,
+                                         uint64_t* bits,
+                                         LambStageArena* arena) noexcept {
+  const auto first = static_cast<ValueType>(signature & 255);
+  const auto second = static_cast<ValueType>((signature >> 8) & 255);
+  const auto result = static_cast<ValueType>(signature >> 16);
+  return FixedResult(result, bits, arena, [&] {
+    const Value args[] = {
+        LambScalar::FixedValue(first, std::bit_cast<int64_t>(lhs)),
+        LambScalar::FixedValue(second, std::bit_cast<int64_t>(rhs))};
+    return ExecuteFixedBuiltin(static_cast<ScalarFunctionId>(id),
+                               {args, second == ValueType::kNull ? 1U : 2U});
   });
 }
 
@@ -2980,17 +2979,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
-          uint32_t flags = 0;
-          if (arg.value.is_double) flags |= kMathLeftDouble;
-          if (inst.type == ValueType::kDouble) flags |= kMathResultDouble;
-          Val* rhs = u.I64(0);
-          if (inst.arity >= 2) {
-            flags |= kMathBinary;
-            const auto& right = values[inst.rhs].value;
-            if (right.is_double) flags |= kMathRightDouble;
-            rhs = right.bits;
-          }
-          fixed_call(reinterpret_cast<uintptr_t>(&TinylambMath), flags, rhs);
+          const bool binary = inst.arity == 2;
+          const auto second =
+              binary ? program.code[inst.rhs].type : ValueType::kNull;
+          fixed_call(reinterpret_cast<uintptr_t>(&TinylambFixedBuiltin),
+                     FixedSignature(source, second, inst.type),
+                     binary ? values[inst.rhs].value.bits : u.I64(0));
           break;
         }
         case kUnary: {

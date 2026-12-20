@@ -92,11 +92,14 @@ struct LambScalar {
       return BindingScope::kStatic;  // No external operand of its own.
     }
     [[nodiscard]] Value LiteralValue(int64_t bits) const {
-      if (type == ValueType::kDate) return Value::DateFromDays(bits);
-      if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
-      return Value(bits);
+      return FixedValue(type, bits);
     }
   };
+  [[nodiscard]] static Value FixedValue(ValueType type, int64_t bits) {
+    if (type == ValueType::kDate) return Value::DateFromDays(bits);
+    if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
+    return Value(bits);
+  }
   [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
     return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
   }
@@ -357,8 +360,20 @@ struct LambScalar {
       return input;
     }
     if (third) return {};
-    if (!second && input == ValueType::kDate && IsIntegerDatePart(builtin))
-      return ValueType::kInt64;
+    if (input == ValueType::kDate) {
+      using enum ScalarFunctionId;
+      if (!second && (IsIntegerDatePart(builtin) || builtin == kUnixDate))
+        return ValueType::kInt64;
+      if ((!second && builtin == kLastDay) ||
+          (second == ValueType::kInt64 && builtin == kAddMonths))
+        return ValueType::kDate;
+      if (second == ValueType::kDate && builtin == kMonthsBetween)
+        return ValueType::kDouble;
+      return {};
+    }
+    if (!second && input == ValueType::kInt64 &&
+        builtin == ScalarFunctionId::kDateFromUnixDate)
+      return ValueType::kDate;
     if (SliceInput(input)) {
       using enum ScalarFunctionId;
       if (builtin == kSafeConvertBytesToString && input != ValueType::kBytes)
