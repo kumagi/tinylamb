@@ -1085,6 +1085,30 @@ TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
       0, InExpressionExp(n, {day(1), day(2), day(3), day(4)}), schema));
 }
 
+TEST(HighProgramTest, TextDistinctnessEvaluatesBothNullableOperands) {
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("n", ValueType::kInt64)});
+  const auto s = ColumnValueExp("t.s");
+  const auto slice = FunctionCallExp(
+      "substr", {ConstantValueExp(Value("a")), ConstantValueExp(Value(1)),
+                 ColumnValueExp("t.n")});
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value(-1)}));
+  input.Append(Row({Value(), Value()}));
+  input.Append(Row({Value("a"), Value(1)}));
+  input.Append(Row({Value("a"), Value()}));
+  input.Append(Row({Value("b"), Value(1)}));
+  const std::vector<uint32_t> good{1, 3, 2, 4, 1};
+
+  for (auto op : {Op::kIsDistinctFrom, Op::kIsNotDistinctFrom}) {
+    CheckBuiltinStage(schema, input, BinaryExpressionExp(s, op, slice), good,
+                      {0});
+    CheckBuiltinStage(schema, input, BinaryExpressionExp(slice, op, s), good,
+                      {0});
+  }
+}
+
 TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
   using Op = BinaryOperation;
   const Schema schema("t", {Column("s", ValueType::kVarChar),
@@ -1101,7 +1125,8 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
   input.Append(
       Row({Value("2024-01-01T00:00:00Z"), Value("2023-12-31T19:00:00-05:00")}));
   input.Append(Row({Value("あ"), Value("い")}));
-  const std::vector<uint32_t> selected{3, 2, 4, 0, 5, 1, 2};
+  input.Append(Row({Value(), Value()}));
+  const std::vector<uint32_t> selected{3, 2, 4, 0, 5, 1, 2, 6};
   input.SetSelection(selected);
   auto check = [&](const Expression& expr) {
     LambProjectionStage::Bound source{};
@@ -1138,9 +1163,9 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
   };
   const auto a = ConstantValueExp(Value(std::string(nul)));
   const auto b = ConstantValueExp(Value(std::string(long_text)));
-  for (auto op :
-       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
-        Op::kGreaterThan, Op::kGreaterThanEquals}) {
+  for (auto op : {Op::kEquals, Op::kNotEquals, Op::kLessThan,
+                  Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
+                  Op::kIsDistinctFrom, Op::kIsNotDistinctFrom}) {
     check(BinaryExpressionExp(s, op, r));
     check(BinaryExpressionExp(s, op, a));
     check(BinaryExpressionExp(b, op, s));

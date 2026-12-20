@@ -2728,6 +2728,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             const unsigned mask =
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
                 (program.code[inst.rhs].kind == kLiteral ? 2 : 0);
+            const bool distinct = LambScalar::IsDistinct(inst.op);
+            const auto compare = distinct ? BO::kEquals : inst.op;
             auto* result = u.IfElse(
                 active, "compare_text",
                 [&]() -> Val* {
@@ -2737,14 +2739,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       u.I64(reinterpret_cast<uintptr_t>(&TinylambCompareText)),
                       u.ptr);
                   return u.b.CreateCall(sig, callee,
-                                        {u.I32(static_cast<uint32_t>(inst.op)),
+                                        {u.I32(static_cast<uint32_t>(compare)),
                                          u.I32(mask), lhs.bits, rhs.bits});
                 },
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
             failed = u.Or(child_failed, u.Eq(result, u.I64(3)));
             if (!masked) eager_error = u.Or(eager_error, failed);
-            value = {u.And(result, u.I64(1)), missing};
+            value = distinct ? EmitDistinctSsa(u, inst.op, lhs, rhs,
+                                               u.Eq(result, u.I64(1)))
+                             : SsaLane{u.And(result, u.I64(1)), missing};
             break;
           }
           const bool floating =

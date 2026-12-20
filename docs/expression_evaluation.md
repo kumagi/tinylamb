@@ -17,7 +17,10 @@ augmented layout has lost its column names. Selection replays failed
 batches against the original conjuncts to preserve error suppression.
 
 A stage can compare uncollated VARCHAR inputs and literals with the six
-ordered comparison operators, LIKE and NOT LIKE. Patterns can come from
+ordered comparison operators, IS DISTINCT FROM, IS NOT DISTINCT FROM,
+LIKE and NOT LIKE. Both distinctness tests produce non-NULL booleans,
+treat two NULLs as equal, and use ordinary equality for present strings.
+An error evaluating either operand is still observable. Patterns can come from
 a literal or a column. Both evaluators share the AST pattern matcher.
 A trailing unescaped backslash raises the AST error only on an active
 lane with two non-NULL operands. VARCHAR and BYTES also support NULL tests.

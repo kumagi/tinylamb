@@ -4380,9 +4380,15 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                : binary ? text_cell(inst.rhs)
                                         : ScalarCell{};
             const auto* length = inst.has_third ? &values[id - 1] : nullptr;
+            const bool distinct =
+                inst.kind == kBinary && LambScalar::IsDistinct(inst.op);
             if (left.Missing() || right.Missing() ||
-                (length && length->IsNull()))
+                (length && length->IsNull())) {
+              if (distinct)
+                return Value((left.Missing() && right.Missing()) ==
+                             (inst.op == BinaryOperation::kIsNotDistinctFrom));
               return Value();
+            }
             auto signed_integer = [](const Value& value) {
               return value.type == ValueType::kInt64 && !value.IsUnsigned() &&
                      !value.IsInterval();
@@ -4441,7 +4447,13 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               if (inst.kind == kCallBuiltin)
                 return ExecuteSliceBuiltin(
                     inst.builtin, source == ValueType::kBytes, lhs, rhs);
-              return CompareUncollatedText(inst.op, lhs, rhs);
+              // With both inputs present, text distinctness is inequality.
+              auto op = inst.op;
+              if (distinct)
+                op = op == BinaryOperation::kIsNotDistinctFrom
+                         ? BinaryOperation::kEquals
+                         : BinaryOperation::kNotEquals;
+              return CompareUncollatedText(op, lhs, rhs);
             }
             auto read = [&](const ScalarCell& cell, uint32_t i) {
               if (cell.column || cell.value) return cell.Read();

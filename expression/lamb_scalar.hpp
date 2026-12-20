@@ -344,7 +344,8 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
-    if (lhs == kVarChar && rhs == kVarChar && (IsComparison(op) || IsLike(op)))
+    if (lhs == kVarChar && rhs == kVarChar &&
+        (IsComparisonPredicate(op) || IsLike(op)))
       return kInt64;
     if (lhs == kDate && rhs == kDate && IsComparisonPredicate(op))
       return kInt64;
