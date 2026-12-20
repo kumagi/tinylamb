@@ -3331,8 +3331,75 @@ Expr CloneColumnValuesForDisplay(const Expr& expr) {
 
 }  // namespace
 
+namespace {
+class DmlFreshnessTrackerExecutor final : public ExecutorBase {
+ public:
+  DmlFreshnessTrackerExecutor(Executor inner, Database* db, TxnCtx* ctx,
+                              string table_name)
+      : inner_(std::move(inner)),
+        db_(db),
+        ctx_(ctx),
+        table_name_(std::move(table_name)) {}
+
+  size_t NextBatch(DataChunk* dst,
+                   size_t max_rows = kDefaultVectorSize) override {
+    const size_t n = inner_->NextBatch(dst, max_rows);
+    if (n > 0) {
+      if (batches_seen_ == 0 && n == 1 && dst != nullptr &&
+          dst->ColumnCount() == 1) {
+        const Value v = dst->ColumnAt(0).ValueAt(0);
+        if (v.type == ValueType::kInt64) {
+          mutated_rows_ += v.value.int_value > 0
+                               ? static_cast<uint64_t>(v.value.int_value)
+                               : 0;
+        } else {
+          mutated_rows_ += n;
+        }
+      } else {
+        mutated_rows_ += n;
+      }
+      ++batches_seen_;
+    } else if (!recorded_ && inner_->ok() && mutated_rows_ > 0 &&
+               db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
+      recorded_ = true;
+      db_->RecordTableDmlOnCommit(*ctx_, table_name_, mutated_rows_);
+    }
+    return n;
+  }
+
+  void Dump(std::ostream& o, int indent) const override {
+    inner_->Dump(o, indent);
+  }
+  void Explain(std::ostream& o, int indent) const override {
+    inner_->Explain(o, indent);
+  }
+  [[nodiscard]] Status GetStatus() const override {
+    return inner_->GetStatus();
+  }
+
+ private:
+  Executor inner_;
+  Database* db_{nullptr};
+  TxnCtx* ctx_{nullptr};
+  string table_name_;
+  uint64_t mutated_rows_{0};
+  size_t batches_seen_{0};
+  bool recorded_{false};
+};
+}  // namespace
+
 StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
-  return PrepareImpl(ctx, sql, /*begin_timer=*/true);
+  auto res = PrepareImpl(ctx, sql, /*begin_timer=*/true);
+  if (res.HasValue() && database_ != nullptr && !last_dml_table_.empty() &&
+      last_statement_type_.has_value() &&
+      (*last_statement_type_ == StatementType::kInsert ||
+       *last_statement_type_ == StatementType::kUpdate ||
+       *last_statement_type_ == StatementType::kDelete ||
+       *last_statement_type_ == StatementType::kMerge)) {
+    return Executor(make_shared<DmlFreshnessTrackerExecutor>(
+        std::move(res.Value()), database_, &ctx, last_dml_table_));
+  }
+  return res;
 }
 
 StatusOr<Executor> SqlEngine::PrepareParameterized(

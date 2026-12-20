@@ -3690,10 +3690,11 @@ TEST_F(DatabaseExtraTest, CheckpointDefersStatsAcrossAnOpenSnapshot) {
 
   EXPECT_EQ(db_->LastCatalogCommitTimestamp(), before);
   EXPECT_TRUE(db_->TableNeedsAutoAnalyze("deferred_t"));
-  EXPECT_EQ(db_->TablePendingMutations("deferred_t"), 0U);
+  EXPECT_GT(db_->TablePendingMutations("deferred_t"), 0U);
   ASSERT_SUCCESS(writer.PreCommit());
   ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
   EXPECT_FALSE(db_->TableNeedsAutoAnalyze("deferred_t"));
+  EXPECT_EQ(db_->TablePendingMutations("deferred_t"), 0U);
   auto reader = db_->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats,
                         db_->GetStatistics(reader, "deferred_t"));
@@ -3770,6 +3771,31 @@ TEST_F(DatabaseExtraTest,
   EXPECT_EQ(db_->RunPendingAutoAnalyze(), 1U);
   EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
   EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
+
+  // RecordTableDmlOnCommit ignores aborted txns and records committed txns.
+  {
+    TransactionContext aborted = db_->BeginContext();
+    db_->RecordTableDmlOnCommit(aborted, "stats3b", 400);
+    ASSERT_SUCCESS(aborted.txn_.Abort());
+    EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
+    EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+  }
+  {
+    TransactionContext committed = db_->BeginContext();
+    db_->RecordTableDmlOnCommit(committed, "stats3b", 300);
+    ASSERT_SUCCESS(committed.PreCommit());
+    EXPECT_EQ(db_->TablePendingMutations("stats3b"), 300U);
+    EXPECT_TRUE(db_->TableNeedsAutoAnalyze("stats3b"));
+  }
+
+  // DropTable cleans up freshness tracking for the dropped table.
+  {
+    TransactionContext drop_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(drop_ctx, "stats3b"));
+    ASSERT_SUCCESS(drop_ctx.PreCommit());
+    EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
+    EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+  }
 }
 
 }  // namespace tinylamb
