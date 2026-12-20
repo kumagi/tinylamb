@@ -271,7 +271,7 @@ constexpr size_t SaturatingAddBytes(size_t a, size_t b) noexcept {
 }
 
 template <typename OnWord>
-void ForEachNullBitmapWord(const std::vector<uint64_t>& null_bitmap, size_t n,
+void ForEachNullBitmapWord(std::span<const uint64_t> null_bitmap, size_t n,
                            OnWord&& on_word) noexcept {
   const size_t full_words = n / 64;
   const size_t covered_full = std::min(full_words, null_bitmap.size());
@@ -284,19 +284,25 @@ void ForEachNullBitmapWord(const std::vector<uint64_t>& null_bitmap, size_t n,
   }
 }
 
-size_t CountValidRows(const ColumnVector& col) noexcept {
-  const size_t n = col.Size();
-  if (n == 0 || (col.Type() == VT::kNull && !col.IsHeterogeneous())) {
+size_t CountValidRows(const AggregateInputView& col) noexcept {
+  const size_t n = col.size;
+  if (n == 0 || col.col_type == VT::kNull) {
     return 0;
   }
-  if (col.NullBitmap().empty()) {
+  if (col.nulls.empty()) {
     return n;
   }
   size_t null_count = 0;
-  ForEachNullBitmapWord(col.NullBitmap(), n, [&](uint64_t w) {
+  ForEachNullBitmapWord(col.nulls, n, [&](uint64_t w) {
     null_count += static_cast<size_t>(std::popcount(w));
   });
   return n - null_count;
+}
+
+bool HasNullBits(std::span<const uint64_t> bits, size_t n) noexcept {
+  uint64_t any = 0;
+  ForEachNullBitmapWord(bits, n, [&](uint64_t w) { any |= w; });
+  return any != 0;
 }
 
 bool HasAnyNullInColumn(const ColumnVector& col) noexcept {
@@ -307,16 +313,11 @@ bool HasAnyNullInColumn(const ColumnVector& col) noexcept {
   if (col.Type() == VT::kNull && !col.IsHeterogeneous()) {
     return true;
   }
-  if (col.NullBitmap().empty()) {
-    return false;
-  }
-  uint64_t any = 0;
-  ForEachNullBitmapWord(col.NullBitmap(), n, [&](uint64_t w) { any |= w; });
-  return any != 0;
+  return HasNullBits(col.NullBitmap(), n);
 }
 
-uint64_t ValidWordMask(const std::vector<uint64_t>& null_bitmap,
-                       size_t word_idx, size_t n) noexcept {
+uint64_t ValidWordMask(std::span<const uint64_t> null_bitmap, size_t word_idx,
+                       size_t n) noexcept {
   const size_t base = word_idx * 64;
   if (base >= n) {
     return 0;
@@ -330,7 +331,7 @@ uint64_t ValidWordMask(const std::vector<uint64_t>& null_bitmap,
 }
 
 template <typename OnFullBlock, typename OnSparseIdx>
-void ForEachValidWordRange(const std::vector<uint64_t>& null_bitmap, size_t n,
+void ForEachValidWordRange(std::span<const uint64_t> null_bitmap, size_t n,
                            bool has_nulls, OnFullBlock&& on_full,
                            OnSparseIdx&& on_idx) {
   if (!has_nulls) {
@@ -378,7 +379,7 @@ T ReduceUnrolled4(size_t base, size_t len, T init, Get&& get,
 }
 
 template <typename OnFullBlock, typename OnSparseIdx>
-void ForEachActiveCell(const ColumnVector& col, size_t n, bool has_nulls,
+void ForEachActiveCell(const AggregateInputView& col, size_t n, bool has_nulls,
                        std::span<const uint32_t> selected,
                        OnFullBlock&& on_full, OnSparseIdx&& on_idx) {
   if (!selected.empty()) {
@@ -389,15 +390,16 @@ void ForEachActiveCell(const ColumnVector& col, size_t n, bool has_nulls,
     }
     return;
   }
-  ForEachValidWordRange(col.NullBitmap(), n, has_nulls,
+  ForEachValidWordRange(col.nulls, n, has_nulls,
                         std::forward<OnFullBlock>(on_full),
                         std::forward<OnSparseIdx>(on_idx));
 }
 
 template <typename T, typename Get, typename MakeVal>
-Status AccumulateExtremeInt(const ColumnVector& col, size_t n, bool has_nulls,
-                            std::span<const uint32_t> selected, bool is_min,
-                            AggAcc* state, Get&& get, MakeVal&& make_val) {
+Status AccumulateExtremeInt(const AggregateInputView& col, size_t n,
+                            bool has_nulls, std::span<const uint32_t> selected,
+                            bool is_min, AggAcc* state, Get&& get,
+                            MakeVal&& make_val) {
   auto pick = [is_min](T a, T b) noexcept -> T {
     return is_min ? (b < a ? b : a) : (a < b ? b : a);
   };
@@ -423,7 +425,7 @@ Status AccumulateExtremeInt(const ColumnVector& col, size_t n, bool has_nulls,
 }
 
 template <typename Get>
-void AccumulateFloating(const ColumnVector& col, size_t n, bool has_nulls,
+void AccumulateFloating(const AggregateInputView& col, size_t n, bool has_nulls,
                         std::span<const uint32_t> selected, AggAcc* state,
                         Get&& get) {
   auto& sum = state->Floating();
@@ -780,9 +782,10 @@ std::optional<int> ResolveDirectAggChildOffset(const AggregateExpression* agg,
   return std::nullopt;
 }
 
-StatusOr<bool> TryBulkAccumulateColumnVector(
-    const AggregateExpression* agg, AggAcc* state, const ColumnVector& col,
-    size_t n, std::span<const uint32_t> selected = {}) {
+StatusOr<bool> TryBulkAccumulateColumn(
+    const AggregateExpression* agg, AggAcc* state,
+    const AggregateInputView& col, size_t n,
+    std::span<const uint32_t> selected = {}) {
   if (agg == nullptr || state == nullptr) {
     return false;
   }
@@ -801,12 +804,11 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
     state->count += static_cast<int64_t>(active_n);
     return true;
   }
-  if (col.IsHeterogeneous() || (selected.empty() && col.Size() != n)) {
+  if (col.heterogeneous || (selected.empty() && col.size != n)) {
     return false;
   }
-  const size_t col_n = col.Size();
-  const bool is_all_null = (col.Type() == VT::kNull);
-  const bool has_nulls = !is_all_null && HasAnyNullInColumn(col);
+  const bool is_all_null = (col.col_type == VT::kNull);
+  const bool has_nulls = !is_all_null && HasNullBits(col.nulls, col.size);
 
   if (agg_type == AT::kCount) {
     if (is_all_null) {
@@ -833,17 +835,17 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
            agg_type == AT::kBitAnd || agg_type == AT::kBitOr ||
            agg_type == AT::kBitXor || !selected.empty();
   }
-  const auto& null_bitmap = col.NullBitmap();
+  const auto& null_bitmap = col.nulls;
 
   switch (agg_type) {
     case AT::kSum: {
-      if (col.Type() == VT::kInt64 && !col.IsUnsigned() &&
+      if (col.col_type == VT::kInt64 && !col.is_unsigned &&
           !state->sum_is_uint64 && !state->total_is_double &&
           !state->total_is_numeric) {
-        if (col.IntegerData().size() < col_n) {
+        if (!col.i64) {
           return false;
         }
-        const int64_t* data = col.IntegerData().data();
+        const int64_t* data = col.i64;
         platform::Int128 subtotal = 0;
         int64_t valid = 0;
         auto add_i64 = [&](size_t idx) {
@@ -861,14 +863,13 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
         RETURN_IF_FAIL(state->AddSignedSum(subtotal, valid));
         return true;
       }
-      if (col.Type() == VT::kDouble) {
-        if (col.DoubleData().size() < col_n) {
+      if (col.col_type == VT::kDouble) {
+        if (!col.f64) {
           return false;
         }
-        const double* data = col.DoubleData().data();
         auto before = state->count;
         AccumulateFloating(col, n, has_nulls, selected, state,
-                           [data](size_t i) { return data[i]; });
+                           [&col](size_t i) { return col.DoubleAt(i); });
         if (before != state->count) {
           state->total_is_double = true;
           state->sum_saw_infinite_input_ = state->total->InfiniteInput();
@@ -879,21 +880,20 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
     }
 
     case AT::kAvg: {
-      if (col.Type() == VT::kDouble) {
-        if (col.DoubleData().size() < col_n) {
+      if (col.col_type == VT::kDouble) {
+        if (!col.f64) {
           return false;
         }
-        const double* data = col.DoubleData().data();
         AccumulateFloating(col, n, has_nulls, selected, state,
-                           [data](size_t i) { return data[i]; });
+                           [&col](size_t i) { return col.DoubleAt(i); });
         return true;
       }
-      if (col.Type() == VT::kInt64 || col.Type() == VT::kDate) {
-        if (col.IntegerData().size() < col_n) {
+      if (col.col_type == VT::kInt64 || col.col_type == VT::kDate) {
+        if (!col.i64) {
           return false;
         }
-        const int64_t* data = col.IntegerData().data();
-        const bool is_unsigned = col.IsUnsigned() && col.Type() == VT::kInt64;
+        const int64_t* data = col.i64;
+        const bool is_unsigned = col.is_unsigned && col.col_type == VT::kInt64;
         AccumulateFloating(
             col, n, has_nulls, selected, state,
             [data, is_unsigned](size_t i) noexcept -> double {
@@ -909,12 +909,12 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
     case AT::kMin:
     case AT::kMax: {
       const bool is_min = (agg_type == AT::kMin);
-      if (col.Type() == VT::kInt64 || col.Type() == VT::kDate) {
-        if (col.IntegerData().size() < col_n) {
+      if (col.col_type == VT::kInt64 || col.col_type == VT::kDate) {
+        if (!col.i64) {
           return false;
         }
-        const int64_t* data = col.IntegerData().data();
-        if (col.IsUnsigned() && col.Type() == VT::kInt64) {
+        const int64_t* data = col.i64;
+        if (col.is_unsigned && col.col_type == VT::kInt64) {
           RETURN_IF_FAIL(AccumulateExtremeInt<uint64_t>(
               col, n, has_nulls, selected, is_min, state,
               [data](size_t i) { return static_cast<uint64_t>(data[i]); },
@@ -923,7 +923,7 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
               }));
           return true;
         }
-        const bool is_date = (col.Type() == VT::kDate);
+        const bool is_date = (col.col_type == VT::kDate);
         RETURN_IF_FAIL(AccumulateExtremeInt<int64_t>(
             col, n, has_nulls, selected, is_min, state,
             [data](size_t i) { return data[i]; },
@@ -932,16 +932,15 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
             }));
         return true;
       }
-      if (col.Type() == VT::kDouble) {
-        if (col.DoubleData().size() < col_n) {
+      if (col.col_type == VT::kDouble) {
+        if (!col.f64) {
           return false;
         }
-        const double* data = col.DoubleData().data();
         bool any_nan = false;
         RETURN_IF_FAIL(AccumulateExtremeInt<double>(
             col, n, has_nulls, selected, is_min, state,
-            [data, &any_nan](size_t i) {
-              const double v = data[i];
+            [&col, &any_nan](size_t i) {
+              const double v = col.DoubleAt(i);
               any_nan |= std::isnan(v);
               return v;
             },
@@ -957,11 +956,10 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
     case AT::kBitAnd:
     case AT::kBitOr:
     case AT::kBitXor: {
-      if (!selected.empty() || col.Type() != VT::kInt64 ||
-          col.IntegerData().size() < n) {
+      if (!selected.empty() || col.col_type != VT::kInt64 || !col.i64) {
         return false;
       }
-      const int64_t* data = col.IntegerData().data();
+      const int64_t* data = col.i64;
       auto combine = [agg_type](uint64_t a, uint64_t b) noexcept -> uint64_t {
         if (agg_type == AT::kBitAnd) {
           return a & b;
@@ -989,8 +987,8 @@ StatusOr<bool> TryBulkAccumulateColumnVector(
           });
       if (any_valid) {
         const auto folded = static_cast<int64_t>(acc);
-        RETURN_IF_FAIL(state->Add(
-            col.IsUnsigned() ? Value(folded).WithUnsigned() : Value(folded)));
+        RETURN_IF_FAIL(state->Add(col.is_unsigned ? Value(folded).WithUnsigned()
+                                                  : Value(folded)));
       }
       return true;
     }
@@ -1033,7 +1031,8 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
       col.Type() != VT::kDouble) {
     return false;
   }
-  return TryBulkAccumulateColumnVector(agg, state, col, n, selected);
+  return TryBulkAccumulateColumn(agg, state, AggregateInputView::Borrow(col), n,
+                                 selected);
 }
 
 bool IsStrippableDistinctAgg(const AggregateExpression* agg) {
@@ -2403,7 +2402,20 @@ void PipelineGroupTable::Clear() {
   }
 }
 
+AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
+  AggregateInputView view{column.Type(), column.Size(), column.NullBitmap()};
+  view.is_unsigned = column.IsUnsigned();
+  view.heterogeneous = column.IsHeterogeneous();
+  if ((view.col_type == VT::kInt64 || view.col_type == VT::kDate) &&
+      column.IntegerData().size() >= view.size)
+    view.i64 = column.IntegerData().data();
+  if (view.col_type == VT::kDouble && column.DoubleData().size() >= view.size)
+    view.f64 = column.DoubleData().data();
+  return view;
+}
+
 struct OocGroupAggSink::ChildStages {
+  bool fused{};
   std::vector<Child> unique;
   std::vector<size_t> outputs;
   std::optional<JitInt64Kernels> kernel;
@@ -2463,8 +2475,8 @@ void OocGroupAggSink::BindReduction(
     std::vector<const LambScalar*> programs;
     for (const auto& child : stages->unique)
       programs.push_back(&child.stage.program);
-    auto& kernel = count == 1 ? stages->unique.front().kernel : stages->kernel;
-    kernel = JitInt64Kernels::CompileStage(programs);
+    stages->fused = count > 1;
+    stages->kernel = JitInt64Kernels::CompileStage(programs);
   }
   child_stages_ = std::move(stages);
 }
@@ -2476,7 +2488,7 @@ struct OocGroupAggSink::ChildBatch {
   QueryMemoryGrant::LocalBatchCache charge;
   std::optional<LambStageArena> arena;
   std::unique_ptr<int64_t[]> values;
-  std::unique_ptr<uint8_t[]> nulls;
+  std::unique_ptr<uint64_t[]> nulls;
   bool prepared{}, attempted{};
 
   Status Prepare(PipelineContext* ctx, const DataChunk& input,
@@ -2491,8 +2503,9 @@ struct OocGroupAggSink::ChildBatch {
          })))
       return Status::kSuccess;
     RETURN_IF_FAIL(CheckOocCancel(ctx));
-    const size_t per_output =
-        sizeof(LambScalar::Output) + n * (sizeof(int64_t) + sizeof(uint8_t));
+    const size_t per_output = sizeof(LambScalar::Output) +
+                              n * (sizeof(int64_t) + sizeof(uint8_t)) +
+                              ((n + 63) / 64) * sizeof(uint64_t);
     if (width > SIZE_MAX / per_output) return Status::kSuccess;
     size_t slots = 0;
     for (const auto& child : stages.unique) {
@@ -2529,41 +2542,64 @@ struct OocGroupAggSink::ChildBatch {
       if (arena) RETURN_IF_FAIL(arena->GetStatus());
       if (count != n) arena.reset();
       if (count == n) {
+        // Pack once per distinct output, before exposing any lane to a
+        // transition. High bits in the last word must never cross outputs.
+        const size_t words = (n + 63) / 64;
+        auto packed = std::make_unique_for_overwrite<uint64_t[]>(width * words);
+        for (size_t i = 0; i < width; ++i) {
+          for (size_t w = 0; w < words; ++w) {
+            const size_t len = std::min<size_t>(64, n - w * 64);
+            const auto* src = mask.get() + i * n + w * 64;
+            uint64_t word = 0;
+            for (size_t j = 0; j < len; ++j) word |= uint64_t(src[j] != 0) << j;
+            packed[i * words + w] = word;
+          }
+        }
         charge = std::move(local);
         values = std::move(bits);
-        nulls = std::move(mask);
+        nulls = std::move(packed);
       }
       return Status::kSuccess;
     });
   }
 };
 
-StatusOr<ColumnVector> OocGroupAggSink::EvaluateChild(PipelineContext* ctx,
-                                                      size_t i,
-                                                      const DataChunk& input,
-                                                      ChildBatch& batch) {
+StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
+    PipelineContext* ctx, size_t i, const DataChunk& input, ChildBatch& batch,
+    ColumnVector& scratch) {
   if (const auto* stage = ChildStage(i)) {
     if (child_stages_->kernel && !batch.prepared) {
       RETURN_IF_FAIL(batch.Prepare(ctx, input, input_schema_, *child_stages_));
-      fused_child_batches_ += batch.values != nullptr;
+      fused_child_batches_ += child_stages_->fused && batch.values != nullptr;
     }
     ++lamb_agg_batches_;
     // Preserve the existing per-child counters even for shared results.
     lamb_agg_jit_attempts_ += batch.attempted;
     if (batch.values) {
-      const auto offset = child_stages_->outputs[i] * input.Size();
-      return StageResult(stage->stage.program.code.back().type,
-                         batch.values.get() + offset,
-                         batch.nulls.get() + offset, input.Size());
+      const size_t index = child_stages_->outputs[i], n = input.Size();
+      const size_t words = (n + 63) / 64;
+      AggregateInputView view{stage->stage.program.code.back().type,
+                              n,
+                              {batch.nulls.get() + index * words, words}};
+      const auto* data = batch.values.get() + index * n;
+      if (view.col_type == VT::kDouble)
+        view.f64 = data;
+      else if (view.col_type == VT::kInt64 || view.col_type == VT::kDate)
+        view.i64 = data;
+      return view;
     }
     bool attempted = false;
-    auto result = stage->Evaluate(input, input_schema_, &attempted, false);
-    lamb_agg_jit_attempts_ += attempted;
-    return result;
+    ASSIGN_OR_RETURN(ColumnVector, result,
+                     stage->Evaluate(input, input_schema_, &attempted, false));
+    scratch = std::move(result);
+  } else {
+    ASSIGN_OR_RETURN(ColumnVector, result,
+                     agg_child_programs_[i]->Evaluate(
+                         input, input_schema_, batch_threshold_,
+                         batch_early_threshold_, child_jit_batches_));
+    scratch = std::move(result);
   }
-  return agg_child_programs_[i]->Evaluate(
-      input, input_schema_, batch_threshold_, batch_early_threshold_,
-      child_jit_batches_);
+  return AggregateInputView::Borrow(scratch);
 }
 
 // Direct Pipeline IR clients have no HighProgram. Bind their physical
@@ -4901,17 +4937,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       v.is_count_star = true;
       continue;
     }
-    const ColumnVector* col = nullptr;
+    AggregateInputView& col = v;
     size_t expected_col_size = phys_n;
     if (agg_direct_slots_[a].child_slot.has_value()) {
       const slot_t cslot = *agg_direct_slots_[a].child_slot;
       if (cslot >= input.ColumnCount()) {
         return demote();
       }
-      col = &input.ColumnAt(cslot);
+      col = AggregateInputView::Borrow(input.ColumnAt(cslot));
       v.is_physical_col = true;
     } else {
-      auto result = EvaluateChild(ctx, a, input, children);
+      auto result =
+          EvaluateChild(ctx, a, input, children, compact_eval_cols_[a]);
       if (!result.HasValue()) {
         // A later expression error may hide an earlier accumulator error.
         // No row in this batch has touched the table yet.
@@ -4922,26 +4959,23 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           return demote();
         return result.GetStatus();
       }
-      compact_eval_cols_[a] = result.MoveValue();
-      col = &compact_eval_cols_[a];
+      col = result.MoveValue();
       v.is_physical_col = false;
       expected_col_size = n;
     }
-    if (col->IsHeterogeneous() || col->Size() != expected_col_size) {
+    if (col.heterogeneous || col.size != expected_col_size) {
       return demote();
     }
-    const ValueType ctype = col->Type();
+    const ValueType ctype = col.col_type;
     if (compact_->layout.exact_input[a] && ctype != VT::kDouble &&
         ctype != VT::kNull)
       return demote();
-    v.col_type = ctype;
-    v.col = col;
     v.all_null = (ctype == VT::kNull);
-    v.has_nulls = v.all_null || HasAnyNullInColumn(*col);
+    v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
     if (v.agg_type == AT::kCount || v.all_null) {
       continue;
     }
-    if (ctype == VT::kInt64 && col->IsUnsigned()) {
+    if (ctype == VT::kInt64 && col.is_unsigned) {
       return demote();
     }
     if (!multiplicities.empty() && v.agg_type == AT::kSum &&
@@ -4952,14 +4986,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (is_sum_avg || is_min_max) {
       const bool int_ok =
           ctype == VT::kInt64 || (is_min_max && ctype == VT::kDate);
-      if (int_ok && col->IntegerData().size() >= expected_col_size) {
-        v.i64 = col->IntegerData().data();
-      } else if (ctype == VT::kDouble &&
-                 col->DoubleData().size() >= expected_col_size) {
-        v.f64 = col->DoubleData().data();
-      } else {
+      if (!(int_ok && v.i64) && !(ctype == VT::kDouble && v.f64))
         return demote();
-      }
       if (v.agg_type != AT::kAvg &&
           compact_->agg_expected_types[a] != VT::kNull &&
           compact_->agg_expected_types[a] != ctype) {
@@ -5075,7 +5103,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       const size_t base = static_cast<size_t>(gids[idx]) * width;
       auto active = [&](size_t a, const CompactAggInputView& av, size_t r) {
         return aggregates_[updates[a]] && !av.all_null &&
-               !(av.has_nulls && av.col->IsNull(r));
+               !(av.has_nulls && av.IsNull(r));
       };
       // Preflight every fallible transition before touching any mutable slot.
       for (size_t a = 0; a < width; ++a) {
@@ -5110,7 +5138,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             for (uint32_t k = 0; k < weight; ++k)
               CompactState::AddDoubleExactLazy(
                   &slot, &meta, &compact_->sums,
-                  av.f64 ? av.f64[r] : static_cast<double>(av.i64[r]));
+                  av.f64 ? av.DoubleAt(r) : static_cast<double>(av.i64[r]));
             break;
           case AT::kMin:
           case AT::kMax: {
@@ -5132,7 +5160,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                 slot.count += weight;
               }
             } else {
-              const double val = av.f64[r];
+              const double val = av.DoubleAt(r);
               if (std::isnan(val)) {
                 meta = CompactState::kKindNan;
                 slot.count += weight;
@@ -5184,8 +5212,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           break;
         }
         if (av.has_nulls) {
-          const auto& bits = av.col->NullBitmap();
-          if (bits.size() < (av.col->Size() + 63) / 64) {
+          const auto& bits = av.nulls;
+          if (bits.size() < (av.size + 63) / 64) {
             can_jit = false;
             break;
           }
@@ -5285,13 +5313,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const size_t l = v.RowAt(rows, left);
         const size_t r = v.RowAt(rows, right);
         if (v.has_nulls) {
-          if (v.col->IsNull(l) != v.col->IsNull(r)) return false;
-          if (v.col->IsNull(l)) continue;
+          if (v.IsNull(l) != v.IsNull(r)) return false;
+          if (v.IsNull(l)) continue;
         }
         if (v.agg_type == AT::kCount) continue;
         if (v.i64 && v.i64[l] != v.i64[r]) return false;
-        if (v.f64 && std::bit_cast<uint64_t>(v.f64[l]) !=
-                         std::bit_cast<uint64_t>(v.f64[r]))
+        if (v.f64 && std::bit_cast<uint64_t>(v.DoubleAt(l)) !=
+                         std::bit_cast<uint64_t>(v.DoubleAt(r)))
           return false;
       }
       return true;
@@ -5794,7 +5822,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             (ChildStage(a) ||
              (!input.HasSelection() && agg_child_programs_[a])) &&
             IsSimpleAggExpr(aggregates_[a])) {
-          auto eval_or = EvaluateChild(ctx, a, input, children);
+          ColumnVector scratch;
+          auto eval_or = EvaluateChild(ctx, a, input, children, scratch);
           if (!eval_or.HasValue() && ChildStage(a)) {
             const auto code = eval_or.GetStatus().GetCode();
             if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
@@ -5803,12 +5832,12 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             // Evaluate this and the remaining transitions in row order.
             break;
           }
-          if (eval_or.HasValue() && eval_or.Value().Size() == input.Size() &&
-              !eval_or.Value().IsHeterogeneous()) {
+          if (eval_or.HasValue() && eval_or.Value().size == input.Size() &&
+              !eval_or.Value().heterogeneous) {
             ASSIGN_OR_RETURN(
                 bool, bc_handled,
-                TryBulkAccumulateColumnVector(aggregates_[a], state,
-                                              eval_or.Value(), input.Size()));
+                TryBulkAccumulateColumn(aggregates_[a], state, eval_or.Value(),
+                                        input.Size()));
             handled = bc_handled;
           }
         }

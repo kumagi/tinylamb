@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <list>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -301,6 +303,29 @@ class PipelineGroupTable {
       states_;
 };
 
+// Borrows either a physical column or one logical SSA output for the duration
+// of Consume. The latter stores floating lanes as integer words.
+struct AggregateInputView {
+  ValueType col_type{ValueType::kNull};
+  size_t size{};
+  std::span<const uint64_t> nulls;
+  const int64_t* i64{};
+  const void* f64{};
+  bool is_unsigned{};
+  bool heterogeneous{};
+
+  static AggregateInputView Borrow(const ColumnVector& column);
+  bool IsNull(size_t i) const noexcept {
+    return i / 64 < nulls.size() && ((nulls[i / 64] >> (i % 64)) & 1);
+  }
+  double DoubleAt(size_t i) const noexcept {
+    double value;
+    std::memcpy(&value, static_cast<const std::byte*>(f64) + i * sizeof(value),
+                sizeof(value));
+    return value;
+  }
+};
+
 class OocGroupAggSink final : public PipelineSink {
  public:
   OocGroupAggSink(Schema input_schema, std::vector<Expression> group_keys,
@@ -406,7 +431,7 @@ class OocGroupAggSink final : public PipelineSink {
     bool volatile_child{false};
     std::optional<slot_t> child_slot;
   };
-  struct CompactAggInputView {
+  struct CompactAggInputView : AggregateInputView {
     size_t RowAt(RowMapping rows, size_t logical) const noexcept {
       return is_physical_col ? rows[logical] : logical;
     }
@@ -415,10 +440,6 @@ class OocGroupAggSink final : public PipelineSink {
     bool is_physical_col{true};
     bool all_null{false};
     bool has_nulls{false};
-    ValueType col_type{ValueType::kNull};
-    const ColumnVector* col{nullptr};
-    const int64_t* i64{nullptr};
-    const double* f64{nullptr};
   };
   struct FlatInt64GroupMap {
     struct Entry {
@@ -565,9 +586,10 @@ class OocGroupAggSink final : public PipelineSink {
   struct ChildStages;
   std::shared_ptr<const ChildStages> child_stages_;
   const Child* ChildStage(size_t i) const;
-  StatusOr<ColumnVector> EvaluateChild(PipelineContext* ctx, size_t i,
-                                       const DataChunk& input,
-                                       ChildBatch& batch);
+  StatusOr<AggregateInputView> EvaluateChild(PipelineContext* ctx, size_t i,
+                                             const DataChunk& input,
+                                             ChildBatch& batch,
+                                             ColumnVector& scratch);
   uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{},
       fused_child_batches_{};
   size_t group_domain_{}, input_rows_estimate_{};

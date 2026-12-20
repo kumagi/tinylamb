@@ -5066,6 +5066,74 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
   }
 }
 
+TEST(PipelineP3bTest, ReductionBorrowsDistinctMasksAndSelectedFloatingLanes) {
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("i", ValueType::kInt64),
+            Column("x", ValueType::kDouble)});
+  const auto i = BinaryExpressionExp(
+      ColumnValueExp("t.i"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const auto x =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(0.5)));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kCount, i),
+      AggregateExpressionExp(AggregationType::kSum, i),
+      AggregateExpressionExp(AggregationType::kMin, i),
+      AggregateExpressionExp(AggregationType::kMax, i),
+      AggregateExpressionExp(AggregationType::kSum, x),
+      AggregateExpressionExp(AggregationType::kMax, x)};
+  std::vector<LambProjectionStage::Item> stages;
+  for (size_t a = 0; a < aggs.size(); ++a) {
+    auto item = LambProjectionStage::Match(
+        a, aggs[a]->AsAggregateExpression().Child(), schema);
+    ASSERT_TRUE(item);
+    stages.push_back(*item);
+  }
+  DataChunk input(schema);
+  input.Append(Row({Value(9), Value(4), Value(1.25)}));
+  input.Append(Row({Value(9), Value(), Value(3.0)}));
+  input.Append(Row({Value(9), Value(7), Value()}));
+  std::vector<uint32_t> rows(131);
+  rows[0] = rows[63] = rows[128] = 1;
+  rows[64] = rows[127] = rows[130] = 2;
+  input.SetSelection(rows);
+
+  for (bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    std::vector<Expression> keys;
+    std::vector<Column> columns;
+    if (grouped) {
+      keys.push_back(ColumnValueExp("t.g"));
+      columns.emplace_back("g", ValueType::kInt64);
+    }
+    for (size_t a = 0; a < aggs.size(); ++a)
+      columns.emplace_back("a" + std::to_string(a),
+                           a < 4 ? ValueType::kInt64 : ValueType::kDouble);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(schema, keys, aggs, Schema("o", columns));
+    sink.BindReduction({0}, {0}, nullptr, stages);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(result.Size(), 1U);
+    std::vector<Value> expected{Value(128), Value(649),    Value(5),
+                                Value(8),   Value(229.25), Value(3.5)};
+    if (grouped) expected.insert(expected.begin(), Value(9));
+    EXPECT_EQ(result.RowAt(0), Row(expected));
+    if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT"))
+      EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), 1U);
+  }
+}
+
 TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Schema output(
