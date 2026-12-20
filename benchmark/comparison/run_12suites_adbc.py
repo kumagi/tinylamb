@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
+import importlib.util
 import json
 import math
 import multiprocessing
@@ -22,6 +23,7 @@ import adbc_support as adbc
 import analytics_bench as analytics
 import clickbench
 import cloud_bi_bench as cloud
+from run import file_sha256
 import suite_metrics
 import tpcds
 import workloads
@@ -432,14 +434,34 @@ def run_core_engine(name, suite, scale, args, fixture, scratch):
     write_json(scratch / f"{name}.json", {"records": records, "sizes": sizes})
 
 
-def run_core(suite, scale, args, fixture, scratch, sizes):
+def core_binary_sha256(name, args):
+    # Hash the selected engine, not the server CLI for embedded ADBC reads.
+    # Never include a local executable path or a diagnostic in the manifest.
+    try:
+        if name == "duckdb":
+            spec = importlib.util.find_spec("_duckdb")
+            if not spec or not spec.origin:
+                return None
+            path = spec.origin
+        elif name == "tinylamb":
+            path = args.tinylamb_adbc_library
+        else:
+            path = getattr(args, name)
+        return file_sha256(path)
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def run_core(suite, scale, args, fixture, scratch, sizes, binaries):
     # Release driver allocations before starting the next engine.
     context = multiprocessing.get_context("spawn")
     for name in args.engines:
         print(f"{suite} SF {scale:g} — {name}", flush=True)
         worker = context.Process(target=run_core_engine,
                                  args=(name, suite, scale, args, fixture, scratch))
-        log_trial(args.output, suite, scale, name, "worker_start")
+        binaries[name] = core_binary_sha256(name, args)
+        log_trial(args.output, suite, scale, name, "worker_start",
+                  binary_sha256=binaries[name])
         worker.start()
         try:
             worker.join()
@@ -520,7 +542,7 @@ def group_path(output, suite, scale):
     return output / (suite + suffix + ".json")
 
 
-def write_group(output, suite, scale, records, sizes=None, engines=ENGINES):
+def write_group(output, suite, scale, records, sizes=None, engines=ENGINES, *, binaries=None):
     measures = {(r["query"], r.get("mode")) for r in records}
     observed = {(r["engine"], r["query"], r.get("mode")) for r in records}
     expected = {(name, query, mode) for name in engines for query, mode in measures}
@@ -583,6 +605,10 @@ def write_group(output, suite, scale, records, sizes=None, engines=ENGINES):
                    },
                    comparisons_vs_duckdb=comparisons,
                    storage_bytes=sizes or {})
+    # A resumed run may retain groups measured with different binaries.
+    # Keep identities with their results, outside the resume settings.
+    if binaries:
+        summary["binary_sha256"] = dict(binaries)
     path = group_path(output, suite, scale)
     write_json(path, dict(summary=summary, records=records))
     print(f"{path.stem}: {len(common)}/{len(measures)} results verified on all {len(engines)} engines", flush=True)
@@ -679,13 +705,15 @@ def main():
             with TemporaryDirectory(dir=args.output, prefix="work-") as work:
                 work = Path(work)
                 sizes = {}
+                binaries = {}
                 if suite in CORE_SUITES:
-                    records = run_core(suite, scale, args, fixtures[suite, scale], work, sizes)
+                    records = run_core(suite, scale, args, fixtures[suite, scale], work, sizes, binaries)
                 elif suite in BI_SUITES:
                     records = run_bi(suite, args, work, sizes)
                 else:
                     records = run_family(analytics.FAMILY_BY_KEY[suite], scale, args, work, sizes)
-                manifest["groups"].append(write_group(args.output, suite, scale, list(records), sizes, args.engines))
+                manifest["groups"].append(write_group(
+                    args.output, suite, scale, list(records), sizes, args.engines, binaries=binaries))
                 write_json(path, manifest)
     return 0 if all(g["common"] == g["measured"] for g in manifest["groups"]) else 1
 

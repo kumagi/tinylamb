@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 import tempfile
 from types import SimpleNamespace
@@ -186,6 +187,55 @@ class StrictAdbcTest(unittest.TestCase):
 
 
 class TrialLogTest(unittest.TestCase):
+    def test_core_binary_identity_survives_worker_exit_without_leaking_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(engines=["tinylamb"], output=root,
+                                   tinylamb_adbc_library=root / "private.so",
+                                   tinylamb_server=root / "wrong-server")
+            args.tinylamb_adbc_library.write_bytes(b"embedded")
+            digest = hashlib.sha256(b"embedded").hexdigest()
+            checkpoint = runner.group_path(root, "tpch", 300)
+            binaries = {}
+            with patch.object(runner.multiprocessing, "get_context") as context:
+                worker = context.return_value.Process.return_value
+                worker.exitcode = -9
+                worker.is_alive.return_value = False
+                with self.assertRaisesRegex(RuntimeError, "exited with -9"):
+                    list(runner.run_core("tpch", 300, args, None, root, {}, binaries))
+
+            log = checkpoint.with_suffix(".jsonl").read_text()
+            start, end = map(json.loads, log.splitlines())
+            self.assertNotIn("private", log)
+            self.assertEqual(start["binary_sha256"], digest)
+            self.assertEqual(end["exitcode"], -9)
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual(binaries, {"tinylamb": digest})
+
+    def test_binary_identity_is_per_group_and_unavailable_stays_unknown(self):
+        engines = ("duckdb", "tinylamb")
+        records = [dict(engine=name, query="q1", median_ms=2, transport=f"adbc-{name}")
+                   for name in engines]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "private.so"
+            args = SimpleNamespace(tinylamb_adbc_library=root / "missing")
+            binary.write_bytes(b"duck")
+            with patch.object(runner.importlib.util, "find_spec",
+                              return_value=SimpleNamespace(origin=str(binary))):
+                ids = {name: runner.core_binary_sha256(name, args) for name in engines}
+            group = runner.write_group(root, "tpch", 300, records, engines=engines, binaries=ids)
+            binary.write_bytes(b"next version")
+            ids["duckdb"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+            checkpoint = json.loads(runner.group_path(root, "tpch", 300).read_text())
+
+            self.assertEqual(group, checkpoint["summary"])
+            self.assertEqual(group["binary_sha256"],
+                             {"duckdb": hashlib.sha256(b"duck").hexdigest(), "tinylamb": None})
+            self.assertNotIn("private", json.dumps(group))
+            self.assertNotIn("binary_sha256", runner.write_group(
+                root, "pbench", None, records, engines=engines))
+
     def test_embedded_io_includes_failure_and_excludes_comparison(self):
         answer = dict(rows=[[1]], ms=2.0)
         timeout = TimeoutError("timeout")
