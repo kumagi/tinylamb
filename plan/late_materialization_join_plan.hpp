@@ -68,6 +68,10 @@ class LateMaterializationJoinPlan final : public PlanBase {
   [[nodiscard]] std::string ToString() const override;
 
   [[nodiscard]] const Plan& Left() const { return left_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return left_ ? std::vector<const PlanBase*>{left_.get()}
+                 : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] const Table* RightTable() const { return right_table_; }
   [[nodiscard]] const Index* RightIndex() const { return right_index_; }
   [[nodiscard]] const std::vector<ColumnName>& LeftKeys() const {

@@ -55,6 +55,16 @@ class ZigZagJoinPlan final : public PlanBase {
 
   [[nodiscard]] const Plan& Left() const { return left_; }
   [[nodiscard]] const Plan& Right() const { return right_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    if (left_) {
+      out.push_back(left_.get());
+    }
+    if (right_) {
+      out.push_back(right_.get());
+    }
+    return out;
+  }
   [[nodiscard]] const ColumnName& LeftKey() const { return left_key_; }
   [[nodiscard]] const ColumnName& RightKey() const { return right_key_; }
   [[nodiscard]] std::vector<ColumnName> LeftKeys() const { return {left_key_}; }

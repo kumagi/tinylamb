@@ -108,6 +108,10 @@ class AggregationPlan : public PlanBase {
   [[nodiscard]] double EstimatedGroups() const { return estimated_groups_; }
   [[nodiscard]] const AggregateMemoryPolicy& Memory() const { return memory_; }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] virtual size_t RowCapacity() const {
     return AggregateGroupCapacity(memory_);
   }
@@ -189,6 +193,11 @@ class StreamAggregatePlan final : public AggregationPlan {
     return "StreamAggregate";
   }
   [[nodiscard]] std::string MemorySuffix() const override;
+  [[nodiscard]] bool DependsOnClusteredOrder() const override {
+    return AggregationPlan::DependsOnClusteredOrder() ||
+           (RequiresOrderedInput() && child_ != nullptr &&
+            child_->OrderIsMeasured());
+  }
   [[nodiscard]] size_t RowCapacity() const override { return 1; }
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,

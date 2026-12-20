@@ -144,11 +144,24 @@ class PlanBase {
   // True when ordering was measured from stored layout (clustered full scan),
   // so costing does not treat it as a free early stop.
   [[nodiscard]] virtual bool OrderIsMeasured() const { return false; }
+  // Child plans for generic tree traversal (e.g., clustered-order dependency
+  // propagation and structural EXPLAIN inspection).
+  [[nodiscard]] virtual std::vector<const PlanBase*> PlanChildren() const {
+    return {};
+  }
   // True when this plan or a descendant relied on a revocable measured
   // clustered-order claim (folded LIMIT, order-consuming op on a clustered
   // scan) or a snapshot-level data proof.
   [[nodiscard]] virtual bool DependsOnClusteredOrder() const {
-    return OrderIsMeasured() || DependsOnSnapshotProof();
+    if (OrderIsMeasured() || DependsOnSnapshotProof()) {
+      return true;
+    }
+    for (const PlanBase* child : PlanChildren()) {
+      if (child != nullptr && child->DependsOnClusteredOrder()) {
+        return true;
+      }
+    }
+    return false;
   }
   // True when output is already capped to `limit_count` after `limit_offset`.
   [[nodiscard]] virtual bool EnforcesLimit(size_t /*limit_count*/,

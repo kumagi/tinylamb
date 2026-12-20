@@ -47,6 +47,10 @@ class EmptyPlan final : public PlanBase {
     return true;
   }
   [[nodiscard]] bool EnforcesDistinct() const override { return true; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

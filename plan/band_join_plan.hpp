@@ -46,6 +46,16 @@ class BandJoinPlan final : public PlanBase {
 
   [[nodiscard]] const Plan& Left() const { return left_; }
   [[nodiscard]] const Plan& Right() const { return right_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    if (left_) {
+      out.push_back(left_.get());
+    }
+    if (right_) {
+      out.push_back(right_.get());
+    }
+    return out;
+  }
   [[nodiscard]] const std::vector<ColumnName>& LeftKeys() const {
     return left_keys_;
   }

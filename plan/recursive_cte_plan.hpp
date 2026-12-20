@@ -67,6 +67,16 @@ class RecursiveCtePlan final : public PlanBase {
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const Plan& RecursiveChild() const { return recursive_child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    if (child_) {
+      out.push_back(child_.get());
+    }
+    if (recursive_child_) {
+      out.push_back(recursive_child_.get());
+    }
+    return out;
+  }
   [[nodiscard]] const std::string& CteName() const { return cte_name_; }
   [[nodiscard]] const std::shared_ptr<const SelectStatement>& Body() const {
     return body_;

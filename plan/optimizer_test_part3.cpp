@@ -19,9 +19,14 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
+#include "plan/distinct_plan.hpp"
+#include "plan/empty_plan.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/sample_plan.hpp"
 #include "plan/set_operation_plan.hpp"
+#include "plan/sort_distinct_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "type/collation.hpp"
 
@@ -2711,6 +2716,40 @@ TEST_F(OptimizerTest, P0Section2FingerprintInListDoubleOrderAndTryBuild64) {
     EXPECT_FALSE(res.HasValue());
     ASSERT_SUCCESS(ctx.PreCommit());
   }
+}
+
+TEST_F(OptimizerTest, DependsOnClusteredOrderPropagatesThroughAllWrappers) {
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->GetTable(ctx, "Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats, rs_->GetStatistics(ctx, "Sc1"));
+
+  auto leaf = std::make_shared<FullScanPlan>(tbl, stats);
+  leaf->MarkDependsOnSnapshotProof();
+  ASSERT_TRUE(leaf->DependsOnClusteredOrder());
+
+  auto distinct = std::make_shared<DistinctPlan>(leaf);
+  EXPECT_TRUE(distinct->DependsOnClusteredOrder());
+
+  auto sort_distinct = std::make_shared<SortDistinctPlan>(leaf);
+  EXPECT_TRUE(sort_distinct->DependsOnClusteredOrder());
+
+  auto agg = std::make_shared<HashAggregatePlan>(
+      leaf, std::vector<NamedExpression>{NamedExpression(
+                "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                              ConstantValueExp(Value(1))))});
+  EXPECT_TRUE(agg->DependsOnClusteredOrder());
+
+  TableSampleSpec spec;
+  spec.method = TableSampleMethod::kSystem;
+  spec.unit = TableSampleUnit::kPercent;
+  spec.size = ConstantValueExp(Value(100));
+  auto sample = std::make_shared<SamplePlan>(leaf, std::move(spec));
+  EXPECT_TRUE(sample->DependsOnClusteredOrder());
+
+  auto empty = std::make_shared<EmptyPlan>(leaf);
+  EXPECT_TRUE(empty->DependsOnClusteredOrder());
+
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 }  // namespace tinylamb

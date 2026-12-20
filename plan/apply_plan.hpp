@@ -53,6 +53,16 @@ class ApplyPlan final : public PlanBase {
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const Plan& InnerChild() const { return inner_child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    std::vector<const PlanBase*> out;
+    if (child_) {
+      out.push_back(child_.get());
+    }
+    if (inner_child_) {
+      out.push_back(inner_child_.get());
+    }
+    return out;
+  }
   [[nodiscard]] const std::shared_ptr<const SelectStatement>& InnerQuery()
       const {
     return inner_query_;
