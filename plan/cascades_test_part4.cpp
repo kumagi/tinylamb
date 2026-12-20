@@ -3649,4 +3649,116 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
   }
 }
 
+TEST(CascadesTest, FixedStepBudgetBoundaryAndRuleOrderReversalAndF2Oracle) {
+  // 1. Fixed step budget boundary: just-before vs just-after cutoff both
+  //    produce legal plans with valid costs.
+  {
+    Schema sa("a", {Column("k", ValueType::kInt64)});
+    Schema sb("b", {Column("k", ValueType::kInt64)});
+    Plan pa = std::make_shared<ValuesPlan>(sa, std::vector<Row>{});
+    Plan pb = std::make_shared<ValuesPlan>(sb, std::vector<Row>{});
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    auto run_with_budget = [&](size_t budget) {
+      Memo memo;
+      memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+      const GroupId root =
+          memo.Build({"a", "b"}, {ConjunctInfo{eq, {"a", "b"}}});
+      SearchEngine eng(memo, RuleSet::Default());
+      eng.SetStepBudget(budget);
+      auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                      const std::vector<BestPlan>& kids,
+                      const PhysicalProperties&,
+                      const RuleContext&) -> std::vector<PlanAlternative> {
+        if (e.operation == LogicalOperator::kScan) {
+          return {PlanAlternative{.plan = e.table == "a" ? pa : pb,
+                                  .local_cost = 5.0,
+                                  .estimated_rows = 10.0}};
+        }
+        if (e.operation == LogicalOperator::kJoin && kids.size() == 2) {
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 10.0,
+                                  .estimated_rows = 10.0}};
+        }
+        return {};
+      };
+      return eng.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+    };
+    const auto tight = run_with_budget(1);
+    const auto full = run_with_budget(1024);
+    ASSERT_TRUE(tight.has_value());
+    ASSERT_TRUE(full.has_value());
+    EXPECT_DOUBLE_EQ(tight->cost, full->cost);
+  }
+
+  // 2. Rule-order reversal: reversing Default() rules must not mix a tagged
+  //    outer-join child group into base inner-join enumeration.
+  {
+    Memo m1, m2;
+    (void)m1.Build({"a", "b", "c"}, {});
+    (void)m2.Build({"a", "b", "c"}, {});
+    const GroupId o1 = m1.EnsureDerivedGroup({"a", "b"}, "outer_branch");
+    m1.AddExpression(
+        o1, LogicalExpression{
+                .operation = LogicalOperator::kOuterJoin,
+                .children = {m1.EnsureGroup({"a"}), m1.EnsureGroup({"b"})},
+                .join_type = 0,
+            });
+    const GroupId r1 = m1.EnsureDerivedGroup({"a", "b", "c"}, "top_branch");
+    m1.AddExpression(r1, LogicalExpression{
+                             .operation = LogicalOperator::kJoin,
+                             .children = {o1, m1.EnsureGroup({"c"})},
+                         });
+    const GroupId o2 = m2.EnsureDerivedGroup({"a", "b"}, "outer_branch");
+    m2.AddExpression(
+        o2, LogicalExpression{
+                .operation = LogicalOperator::kOuterJoin,
+                .children = {m2.EnsureGroup({"a"}), m2.EnsureGroup({"b"})},
+                .join_type = 0,
+            });
+    const GroupId r2 = m2.EnsureDerivedGroup({"a", "b", "c"}, "top_branch");
+    m2.AddExpression(r2, LogicalExpression{
+                             .operation = LogicalOperator::kJoin,
+                             .children = {o2, m2.EnsureGroup({"c"})},
+                         });
+    RuleSet rev;
+    const auto& def_rules = RuleSet::Default().Rules();
+    for (auto it = def_rules.rbegin(); it != def_rules.rend(); ++it) {
+      rev.Add(*it);
+    }
+    SearchEngine e1(m1, RuleSet::Default());
+    e1.Explore(r1);
+    SearchEngine e2(m2, rev);
+    e2.Explore(r2);
+    EXPECT_FALSE(e1.GetMemo().JoinEnumerationClaimed(r1));
+    EXPECT_FALSE(e2.GetMemo().JoinEnumerationClaimed(r2));
+  }
+
+  // 3. F2 all-permutations oracle for a pure 3-way ternary hyperedge.
+  {
+    const Expression ternary = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),
+                            BinaryOperation::kAdd,
+                            ColumnValueExp(ColumnName("b", "k"))),
+        BinaryOperation::kEquals, ColumnValueExp(ColumnName("c", "k")));
+    Memo memo;
+    const GroupId root =
+        memo.Build({"a", "b", "c"}, {ConjunctInfo{ternary, {"a", "b", "c"}}});
+    SearchEngine eng(memo, RuleSet::Default());
+    eng.Explore(root);
+    EXPECT_FALSE(eng.GetMemo().HasBinarySpanningGraph());
+    // All 3 bipartitions {a}|{b,c}, {b}|{a,c}, {c}|{a,b} must be present.
+    std::unordered_set<GroupId> left_children;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if ((e.operation == LogicalOperator::kJoin ||
+           e.operation == LogicalOperator::kCrossJoin) &&
+          e.children.size() == 2) {
+        left_children.insert(e.children[0]);
+      }
+    }
+    EXPECT_GE(left_children.size(), 3U);
+  }
+}
+
 }  // namespace tinylamb::cascades

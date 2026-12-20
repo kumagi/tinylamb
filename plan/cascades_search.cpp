@@ -1294,12 +1294,20 @@ void SearchEngine::Explore(GroupId root) {
   const int64_t deadline_ns = ThreadStatementDeadlineNs();
   while (!queue.empty() && pops < kMaxExploreSteps && !budget_exhausted_ &&
          !explore_limit_reached_) {
-    if (deadline_ns > 0 && (pops & 63U) == 0) {
-      const int64_t now_ns =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now().time_since_epoch())
-              .count();
-      if (now_ns >= deadline_ns) {
+    if ((pops & 63U) == 0) {
+      if (deadline_ns > 0) {
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        if (now_ns >= deadline_ns) {
+          explore_limit_reached_ = true;
+          break;
+        }
+      }
+      const auto& pmb = ProcessMemoryBudget::Global();
+      if (const size_t hard = pmb.RssHardLimit();
+          hard > 0 && pmb.TotalUsed() >= hard) {
         explore_limit_reached_ = true;
         break;
       }
@@ -1759,6 +1767,13 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
         optimizing_.erase(key);
         return std::nullopt;
       }
+    }
+    const auto& pmb = ProcessMemoryBudget::Global();
+    if (const size_t hard = pmb.RssHardLimit();
+        hard > 0 && pmb.TotalUsed() >= hard) {
+      optimize_limit_reached_ = true;
+      optimizing_.erase(key);
+      return std::nullopt;
     }
   }
   ++optimize_steps_;
