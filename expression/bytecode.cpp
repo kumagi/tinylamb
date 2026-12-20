@@ -18,7 +18,6 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2208,48 +2207,6 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
   }
 }
 
-template <typename T>
-size_t VecCapBytes(const std::vector<T>& v) noexcept {
-  return v.capacity() * sizeof(T);
-}
-
-size_t EstimateBytecodeProgramBytes(
-    const std::string& key, const std::optional<BytecodeProgram>& value) {
-  size_t result = key.capacity() + 128;
-  if (!value) {
-    return result;
-  }
-  result += VecCapBytes(value->Instructions()) +
-            VecCapBytes(value->Constants()) + VecCapBytes(value->Casts()) +
-            VecCapBytes(value->StringSets()) + VecCapBytes(value->IntSets()) +
-            VecCapBytes(value->Int64Ranges()) +
-            VecCapBytes(value->Reciprocals()) +
-            VecCapBytes(value->RowInMasks()) + VecCapBytes(value->Rounds());
-  for (const Value& c : value->Constants()) {
-    if (c.type == VT::kVarChar || c.type == VT::kBytes) {
-      result += (2 * c.value.varchar_value.size()) + 32;
-    }
-  }
-  for (const CastSpec& cast : value->Casts()) {
-    result += cast.target_type_name.capacity();
-  }
-  for (const StringSetSpec& set : value->StringSets()) {
-    result += set.arena.capacity() + VecCapBytes(set.table);
-  }
-  for (const auto& int_set : value->IntSets()) {
-    if (int_set) {
-      result += int_set->EstimatedBytes();
-    }
-  }
-  for (const RowInMaskSpec& mask : value->RowInMasks()) {
-    result += VecCapBytes(mask.chunks);
-    for (const RowInMaskSpec::Chunk& chunk : mask.chunks) {
-      result += VecCapBytes(chunk.columns);
-    }
-  }
-  return result;
-}
-
 bool BatchCoalesceTypesSafe(  // NOLINT(misc-no-recursion)
     const Expression& node, const Schema& schema) {
   if (!node) {
@@ -2352,70 +2309,6 @@ Expression FreezeScalarBindings(const Expression& expression) {
     child = FreezeScalarBindings(child);
   }
   return WithExpressionChildren(expression, std::move(children));
-}
-
-std::optional<BytecodeProgram> BytecodeCompiler::CompileRowCached(
-    const Expression& expression, const Schema& schema, Context context) {
-  if (!expression) {
-    return std::nullopt;
-  }
-  std::string key;
-  key.reserve(512);
-  Encoder encoder(key);
-  encoder << static_cast<uint8_t>(context) << BytecodeOptToggleBits()
-          << GetDefaultTimeZone() << schema;
-  size_t nodes = 0;
-  try {
-    if (!EncodeCompileTree(expression, &encoder, &nodes)) {
-      return Compile(expression, schema, context);
-    }
-  } catch (...) {
-    return Compile(expression, schema, context);
-  }
-  if (encoder.GetStatus() != Status::kSuccess || key.size() > 16384) {
-    return Compile(expression, schema, context);
-  }
-  struct CacheEntry {
-    std::optional<BytecodeProgram> program;
-    size_t bytes;
-  };
-  struct Cache {
-    size_t bytes{0};
-    std::unordered_map<std::string, CacheEntry> entries;
-  };
-  static thread_local Cache cache;
-  if (auto found = cache.entries.find(key); found != cache.entries.end()) {
-    return found->second.program;
-  }
-  auto program = Compile(expression, schema, context);
-  if (!program && (expression->Type() == TT::kCaseExp ||
-                   expression->Type() == TT::kFunctionCallExp)) {
-    BytecodeProgram dynamic;
-    try {
-      if (CompileNode(expression, schema, &dynamic)) {
-        dynamic.SetResultType(VT::kNull);
-        dynamic.SetFastInterpretable(ProgramIsFastInterpretable(dynamic));
-        program = std::move(dynamic);
-      }
-    } catch (...) {
-      program = std::nullopt;
-    }
-  }
-  const size_t bytes = EstimateBytecodeProgramBytes(key, program);
-  constexpr size_t kLimit = size_t{2} * 1024 * 1024;
-  if (bytes > kLimit) {
-    return program;
-  }
-  while (!cache.entries.empty() &&
-         (cache.entries.size() >= 256 || cache.bytes > kLimit - bytes)) {
-    const auto victim = cache.entries.begin();
-    cache.bytes -= victim->second.bytes;
-    cache.entries.erase(victim);
-  }
-  cache.entries.emplace(std::move(key),
-                        CacheEntry{.program = program, .bytes = bytes});
-  cache.bytes += bytes;
-  return program;
 }
 
 std::optional<BytecodeProgram> BytecodeCompiler::Compile(

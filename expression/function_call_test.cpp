@@ -299,8 +299,7 @@ TEST(FunctionCallAstTest, RegexpReplacementViewsPreserveValuesAndNulls) {
       const auto call = FunctionCallExp("regexp_replace", std::move(args));
       ASSIGN_OR_ASSERT_FAIL(Value, actual, call->TryEvaluate(Row{}, Schema{}));
       EXPECT_EQ(actual, item.expected);
-      if (const auto program =
-              BytecodeCompiler::CompileRowCached(call, Schema{})) {
+      if (const auto program = BytecodeCompiler::Compile(call, Schema{})) {
         ASSIGN_OR_ASSERT_FAIL(Value, bytecode, program->TryEvaluateRow(Row{}));
         EXPECT_EQ(bytecode, item.expected);
       }
@@ -1637,8 +1636,7 @@ TEST(FunctionCallTest, TypedIntervalExtractUsesSignedComponents) {
       ASSIGN_OR_ASSERT_FAIL(Value, actual,
                             expression->TryEvaluate(Row({interval}), schema));
       EXPECT_EQ(actual, Value(sign * expected)) << part;
-      const auto program =
-          BytecodeCompiler::CompileRowCached(expression, schema);
+      const auto program = BytecodeCompiler::Compile(expression, schema);
       // The VM has dedicated opcodes for calendar and H/M/S parts; sub-second
       // EXTRACT components retain its documented AST fallback.
       EXPECT_EQ(program.has_value(), part == "year" || part == "month" ||

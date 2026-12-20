@@ -276,7 +276,7 @@ TEST(BytecodeTest, ByteLengthMatchesAstForStringsAndDynamicDomains) {
   for (const std::string name :
        {"byte_length", "octet_length", "length", "char_length"}) {
     const auto expression = FunctionCallExp(name, {ColumnValueExp("v")});
-    const auto program = BytecodeCompiler::CompileRowCached(expression, schema);
+    const auto program = BytecodeCompiler::Compile(expression, schema);
     ASSERT_TRUE(program);
     if (!program) {
       return;
@@ -333,7 +333,7 @@ TEST(BytecodeTest, DirectColumnAndNullTestsKeepEveryValueDomain) {
     for (const auto& expression :
          {column, is_null, not_null,
           UnaryExpressionExp(is_null, UnaryOperation::kNot)}) {
-      auto program = BytecodeCompiler::CompileRowCached(expression, schema);
+      auto program = BytecodeCompiler::Compile(expression, schema);
       ASSERT_TRUE(program);
       if (!program) {
         return;
@@ -388,7 +388,7 @@ TEST(BytecodeTest, CoalescePreservesShortCircuitAndDynamicValueTypes) {
       FunctionCallExp("coalesce",
                       {ColumnValueExp("i"), ConstantValueExp(Value(7))})};
   for (const auto& expression : expressions) {
-    const auto program = BytecodeCompiler::CompileRowCached(expression, schema);
+    const auto program = BytecodeCompiler::Compile(expression, schema);
     ASSERT_TRUE(program);
     if (!program) {
       return;
@@ -499,8 +499,7 @@ TEST(BytecodeTest, FastNullSafeComparisonKeepsTextAndDateDomains) {
       const Schema schema("domains", {Column("a", type), Column("b", type)});
       const auto expression =
           BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
-      const auto program =
-          BytecodeCompiler::CompileRowCached(expression, schema);
+      const auto program = BytecodeCompiler::Compile(expression, schema);
       ASSERT_TRUE(program);
       if (!program) {
         return;
@@ -525,7 +524,7 @@ TEST(BytecodeTest, FastNullSafeComparisonKeepsTextAndDateDomains) {
     const auto double_expr =
         BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
     const auto double_program =
-        BytecodeCompiler::CompileRowCached(double_expr, double_schema);
+        BytecodeCompiler::Compile(double_expr, double_schema);
     ASSERT_TRUE(double_program);
     if (!double_program) {
       return;
@@ -547,7 +546,7 @@ TEST(BytecodeTest, FastNullSafeComparisonKeepsTextAndDateDomains) {
                                   Column("b", ValueType::kInt64)});
     const auto expression =
         BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
-    const auto program = BytecodeCompiler::CompileRowCached(expression, schema);
+    const auto program = BytecodeCompiler::Compile(expression, schema);
     ASSERT_TRUE(program);
     if (!program) {
       return;
@@ -592,7 +591,7 @@ TEST(BytecodeTest, OversizedSchemaNameFallsBackToUncachedCompilation) {
                       {Column("k", ValueType::kInt64)});
   const auto expression = ColumnValueExp("k");
   EXPECT_FALSE(ScalarExpressionCacheKey({expression}, schema));
-  const auto program = BytecodeCompiler::CompileRowCached(expression, schema);
+  const auto program = BytecodeCompiler::Compile(expression, schema);
   if (!program.has_value()) {
     ADD_FAILURE() << "expected optional value";
     return;
@@ -601,7 +600,7 @@ TEST(BytecodeTest, OversizedSchemaNameFallsBackToUncachedCompilation) {
                         Value(7));
 }
 
-TEST(BytecodeTest, RowCompileCacheKeepsBindingsSchemasAndDynamicCaseTypes) {
+TEST(BytecodeTest, CompilationKeepsBindingsSchemasAndDynamicCaseTypes) {
   const Schema schema("cache", {Column("i", ValueType::kInt64),
                                 Column("d", ValueType::kDouble)});
   auto slot = std::make_shared<ParameterSlot>(0, Value(1));
@@ -611,8 +610,7 @@ TEST(BytecodeTest, RowCompileCacheKeepsBindingsSchemasAndDynamicCaseTypes) {
     slot->Bind(Value(bound));
     for (auto context : {BytecodeCompiler::Context::kValue,
                          BytecodeCompiler::Context::kFilter}) {
-      auto program =
-          BytecodeCompiler::CompileRowCached(predicate, schema, context);
+      auto program = BytecodeCompiler::Compile(predicate, schema, context);
       ASSERT_TRUE(program);
       if (!program) {
         return;
@@ -627,7 +625,7 @@ TEST(BytecodeTest, RowCompileCacheKeepsBindingsSchemasAndDynamicCaseTypes) {
                                              ConstantValueExp(Value(0)));
   EXPECT_TRUE(BytecodeCompiler::Compile(conditional, schema));
   for (int repetition = 0; repetition < 2; ++repetition) {
-    auto program = BytecodeCompiler::CompileRowCached(conditional, schema);
+    auto program = BytecodeCompiler::Compile(conditional, schema);
     ASSERT_TRUE(program);
     if (!program) {
       return;
@@ -646,8 +644,7 @@ TEST(BytecodeTest, RowCompileCacheKeepsBindingsSchemasAndDynamicCaseTypes) {
   }
   const Schema reordered("cache", {Column("d", ValueType::kDouble),
                                    Column("i", ValueType::kInt64)});
-  auto reordered_program =
-      BytecodeCompiler::CompileRowCached(predicate, reordered);
+  auto reordered_program = BytecodeCompiler::Compile(predicate, reordered);
   ASSERT_TRUE(reordered_program);
   if (!reordered_program) {
     return;
@@ -658,7 +655,7 @@ TEST(BytecodeTest, RowCompileCacheKeepsBindingsSchemasAndDynamicCaseTypes) {
   for (const Value& constant :
        {signed_value, signed_value.WithUnsigned(), signed_value}) {
     auto program =
-        BytecodeCompiler::CompileRowCached(ConstantValueExp(constant), schema);
+        BytecodeCompiler::Compile(ConstantValueExp(constant), schema);
     ASSERT_TRUE(program);
     if (!program) {
       return;
@@ -3803,8 +3800,7 @@ TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
                    Row({Value()}), Row({Value(int64_t{0})})},
                   true, "round(k / 3, 2)");
 
-  // Cache keys distinguish precision and function name; dynamic NULL literal
-  // compiles cleanly through CompileRowCached.
+  // Scalar cache keys distinguish precision and function name.
   const Expression r2 = FunctionCallExp(
       "round", {ColumnValueExp("x"), ConstantValueExp(Value(int64_t{2}))});
   const Expression r3 = FunctionCallExp(
@@ -3819,18 +3815,11 @@ TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
   }
   EXPECT_NE(*k_r2, *k_r3);
   EXPECT_NE(*k_r2, *k_t2);
-  const auto cached_null = BytecodeCompiler::CompileRowCached(
-      FunctionCallExp("round",
-                      {ConstantValueExp(Value()), ConstantValueExp(Value(2))}),
-      dbl_schema);
-  if (!cached_null.has_value()) {
-    FAIL() << "cached_null failed to compile";
-  }
-  Value cached_out;
-  Status cached_err;
-  ASSERT_EQ(cached_null->TryEvaluateRowFast(Row(), &cached_out, &cached_err),
-            BytecodeProgram::FastEval::kDone);
-  EXPECT_TRUE(cached_out.IsNull());
+  // Untyped NULL and heterogeneous COALESCE are evaluated through the
+  // projection's ordinary fallback (ExecutorTest.DynamicProjectionMatchesAst).
+  const auto untyped = FunctionCallExp(
+      "round", {ConstantValueExp(Value()), ConstantValueExp(Value(2))});
+  EXPECT_FALSE(BytecodeCompiler::Compile(untyped, dbl_schema));
 
   // Columnar fast path with selection vector and NULLs.
   const auto round2_prog = BytecodeCompiler::Compile(r2, dbl_schema);
@@ -3951,7 +3940,7 @@ TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
   }
 }
 
-TEST(BytecodeTest, NumericOperationsMatchAstAndCache) {
+TEST(BytecodeTest, NumericOperationsMatchAst) {
   const Schema schema(
       "t", {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
             Column("i", ValueType::kInt64)});
@@ -3974,9 +3963,9 @@ TEST(BytecodeTest, NumericOperationsMatchAstAndCache) {
       "coalesce",
       {ConstantValueExp(Value()), ColumnValueExp("i"), ColumnValueExp("a")});
 
-  const std::vector<Expression> exprs{add_expr,     cmp_expr,  neg_expr,
-                                      abs_expr,     cast_expr, case_expr,
-                                      coalesce_expr};
+  EXPECT_FALSE(BytecodeCompiler::Compile(coalesce_expr, schema));
+  const std::vector<Expression> exprs{add_expr, cmp_expr,  neg_expr,
+                                      abs_expr, cast_expr, case_expr};
   const std::vector<Row> rows{
       Row({Value::Numeric(Numeric128::FromInt64(125, 2)),
            Value::Numeric(Numeric128::FromInt64(-25, 2)), Value(int64_t{3})}),
@@ -3986,7 +3975,7 @@ TEST(BytecodeTest, NumericOperationsMatchAstAndCache) {
   };
 
   for (const Expression& expr : exprs) {
-    const auto prog = BytecodeCompiler::CompileRowCached(expr, schema);
+    const auto prog = BytecodeCompiler::Compile(expr, schema);
     if (!prog.has_value()) {
       FAIL() << expr->ToString();
     }
@@ -4018,7 +4007,7 @@ TEST(BytecodeTest, InInt64SetUsesDedicatedOpcodeAndFastPath) {
        ConstantValueExp(Value(int64_t{999999999})), ConstantValueExp(Value())});
 
   for (const Expression& expr : {dense_in, sparse_in}) {
-    const auto prog = BytecodeCompiler::CompileRowCached(
+    const auto prog = BytecodeCompiler::Compile(
         expr, schema, BytecodeCompiler::Context::kFilter);
     if (!prog.has_value()) {
       FAIL() << "IN expr failed to compile";
@@ -4081,9 +4070,7 @@ TEST(BytecodeTest, ExplicitCollationOverridesImplicitSchemaCollation) {
                               static_cast<uint8_t>(Collation::kBinary))));
   const std::optional<BytecodeProgram> compiled =
       BytecodeCompiler::Compile(expr, schema);
-  const std::optional<BytecodeProgram> cached =
-      BytecodeCompiler::CompileRowCached(expr, schema);
-  if (!compiled.has_value() || !cached.has_value()) {
+  if (!compiled.has_value()) {
     FAIL() << "collation expr failed to compile";
   }
   const Row alice_row({Value("Alice").WithCollation(2)});
@@ -4098,8 +4085,8 @@ TEST(BytecodeTest, ExplicitCollationOverridesImplicitSchemaCollation) {
   const StatusOr<Value> vm_alice = compiled->TryEvaluateRow(alice_row);
   const StatusOr<Value> vm_upper = compiled->TryEvaluateRow(upper_row);
   const StatusOr<Value> vm_null = compiled->TryEvaluateRow(null_row);
-  const StatusOr<Value> auto_alice = TryEvaluateRowAuto(*cached, alice_row);
-  const StatusOr<Value> auto_upper = TryEvaluateRowAuto(*cached, upper_row);
+  const StatusOr<Value> auto_alice = TryEvaluateRowAuto(*compiled, alice_row);
+  const StatusOr<Value> auto_upper = TryEvaluateRowAuto(*compiled, upper_row);
   const StatusOr<ColumnVector> batch = compiled->TryEvaluateBatch(chunk);
 
   ASSERT_TRUE(vm_alice.HasValue()) << vm_alice.GetStatus();

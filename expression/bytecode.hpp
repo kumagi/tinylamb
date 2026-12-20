@@ -461,12 +461,9 @@ class BytecodeProgram {
 
 class BytecodeCompiler {
  public:
-  // Context partitions CompileRowCached; both keep truthiness-only rules off.
+  // Both contexts keep truthiness-only rules off.
   enum class Context { kValue, kFilter };
   [[nodiscard]] static std::optional<BytecodeProgram> Compile(
-      const Expression& expression, const Schema& schema,
-      Context context = Context::kValue);
-  [[nodiscard]] static std::optional<BytecodeProgram> CompileRowCached(
       const Expression& expression, const Schema& schema,
       Context context = Context::kValue);
 };

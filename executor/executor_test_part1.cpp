@@ -720,6 +720,41 @@ TEST_F(ExecutorTest, SelectionUsesJitForLargeIntegerBatches) {
   }
 }
 
+TEST_F(ExecutorTest, DynamicProjectionMatchesAst) {
+  const Schema schema(
+      "t", {Column("a", ValueType::kNumeric), Column("i", ValueType::kInt64)});
+  const auto null = ConstantValueExp(Value());
+  const auto round =
+      FunctionCallExp("round", {null, ConstantValueExp(Value(2))});
+  const auto choose = FunctionCallExp(
+      "coalesce", {null, ColumnValueExp("i"), ColumnValueExp("a")});
+  const std::vector<Row> rows{
+      Row({Value::Numeric(Numeric128::FromInt64(125, 2)), Value(3)}),
+      Row({Value::Numeric(Numeric128::FromInt64(-75, 1)), Value(-2)}),
+      Row({Value(), Value()}),
+      Row({Value::Numeric(Numeric128::FromInt64(125, 2)), Value()})};
+  Projection projection(
+      {NamedExpression("n", round), NamedExpression("v", choose)}, schema,
+      std::make_shared<ConstantExecutor>(rows));
+
+  DataChunk output;
+  size_t offset = 0;
+  while (projection.NextBatch(&output)) {
+    for (size_t i = 0; i < output.Size(); ++i, ++offset) {
+      ASSERT_LT(offset, rows.size());
+      const auto actual = output.RowAt(i);
+      ASSERT_EQ(actual.Count(), 2U);
+      EXPECT_TRUE(actual[0].IsNull());
+      ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                            choose->TryEvaluate(rows[offset], schema));
+      EXPECT_EQ(actual[1].type, expected.type);
+      EXPECT_EQ(actual[1], expected);
+    }
+  }
+  ASSERT_SUCCESS(projection.GetStatus());
+  EXPECT_EQ(offset, rows.size());
+}
+
 TEST_F(ExecutorTest, ProjectionUsesJitForLargeAffineIntegerBatches) {
   std::vector<Row> rows;
   rows.reserve(2048);

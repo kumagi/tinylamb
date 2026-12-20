@@ -58,6 +58,14 @@ applies when the physical input differs from its declared type and the
 stage runs in the interpreter. Rounding after the next operation could
 change comparisons or cause a spurious integer overflow.
 
+Row predicates use the same scalar binding as batches. Worker-local
+`RowEvaluator` objects hold temporary values and refer to immutable bindings.
+The index-only scan binds its predicates once per open. Scan filter caching
+owns the frozen literals and the residual predicate. There is no separate
+thread-local cache of row bytecode. An untyped NULL result or a COALESCE
+with incompatible physical types can fall back to AST evaluation without
+assuming a homogeneous result column.
+
 For remaining supported expressions the binding uses `BytecodeCompiler`.
 
 1. `ExpressionRewriter` constant-folds where possible. Boolean absorption,
