@@ -3675,6 +3675,32 @@ TEST_F(DatabaseExtraTest, InlineStatsRespectCallerAbortAndPendingAnalyze) {
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
+TEST_F(DatabaseExtraTest, CheckpointDefersStatsAcrossAnOpenSnapshot) {
+  SqlEngine engine(*db_);
+  auto setup = db_->BeginContext();
+  ASSERT_TRUE(
+      RunStatement(&engine, &setup, "CREATE TABLE deferred_t (k INT64)"));
+  ASSERT_TRUE(
+      RunStatement(&engine, &setup, "INSERT INTO deferred_t VALUES (1), (2)"));
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  auto writer = db_->BeginContext();
+  const auto before = db_->LastCatalogCommitTimestamp();
+  ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
+
+  EXPECT_EQ(db_->LastCatalogCommitTimestamp(), before);
+  EXPECT_TRUE(db_->TableNeedsAutoAnalyze("deferred_t"));
+  EXPECT_EQ(db_->TablePendingMutations("deferred_t"), 0U);
+  ASSERT_SUCCESS(writer.PreCommit());
+  ASSERT_SUCCESS(db_->WriteCheckpoint().GetStatus());
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("deferred_t"));
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats,
+                        db_->GetStatistics(reader, "deferred_t"));
+  EXPECT_EQ(stats.Rows(), 2U);
+  ASSERT_SUCCESS(reader.PreCommit());
+}
+
 TEST_F(DatabaseExtraTest, CheckpointPublishesInlineStatsForEachCompactedTable) {
   SqlEngine engine(*db_);
   auto setup = db_->BeginContext();

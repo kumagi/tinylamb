@@ -3082,8 +3082,7 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
 bool Database::TableNeedsAutoAnalyze(std::string_view table_name) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(std::string(table_name));
-  return it != stats_freshness_.end() && it->second.needs_auto_analyze &&
-         it->second.committed_mutations > 0;
+  return it != stats_freshness_.end() && it->second.needs_auto_analyze;
 }
 
 uint64_t Database::TablePendingMutations(std::string_view table_name) const {
@@ -3107,7 +3106,7 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     std::scoped_lock lock(stats_freshness_mu_);
     auto it = stats_freshness_.find(key);
     if (it == stats_freshness_.end() || !it->second.needs_auto_analyze ||
-        it->second.committed_mutations == 0 || it->second.in_flight ||
+        it->second.in_flight ||
         (it->second.next_retry_ms > 0 && now_ms < it->second.next_retry_ms)) {
       return Status::kSuccess;
     }
@@ -3199,8 +3198,7 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
   {
     std::scoped_lock lock(stats_freshness_mu_);
     for (const auto& [name, st] : stats_freshness_) {
-      if (st.needs_auto_analyze && st.committed_mutations > 0 &&
-          !st.in_flight) {
+      if (st.needs_auto_analyze && !st.in_flight) {
         pending.push_back(name);
         if (pending.size() >= max_tables) {
           break;
@@ -4030,6 +4028,9 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
     ScopeExit guard([&] {
       auto_tlcs_in_progress_.store(false, std::memory_order_release);
     });
+    // A checkpoint may run inside an existing session. Do not introduce
+    // a catalog commit past its snapshot just to publish optimizer stats.
+    const bool defer_stats = TransactionStats().active_transactions != 0;
     TransactionContext ctx = BeginContext();
     ctx.txn_.SweepCommittedVersionChains();
     if (!ctx.txn_.HasOtherCatalogDirtyTransactions() &&
@@ -4044,6 +4045,15 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
               ctx.txn_.HasAnyPageVersionChains()) {
             break;
           }
+          if (defer_stats) {
+            if (TryAutoCompactTable(ctx, name,
+                                    CompactStats::kCallerWillRefresh)) {
+              // Layout changes require a refresh even without new DML.
+              std::scoped_lock lock(stats_freshness_mu_);
+              stats_freshness_[name].needs_auto_analyze = true;
+            }
+            continue;
+          }
           // Publishing statistics writes the catalog. Do not carry that write
           // set into the next table's quiescence check.
           TransactionContext compact = BeginContext();
@@ -4053,6 +4063,9 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
       }
     }
     RETURN_IF_FAIL(ctx.PreCommit());
+    if (!defer_stats && TransactionStats().active_transactions == 0) {
+      RunPendingAutoAnalyze();
+    }
   }
   ASSIGN_OR_RETURN(lsn_t, ckpt_lsn, storage_->cm_->WriteCheckpoint());
   if (storage_->pm_ != nullptr) {

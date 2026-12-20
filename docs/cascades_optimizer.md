@@ -46,8 +46,12 @@ Compaction stages inline statistics in the caller's writable transaction.
 Only commit marks them fresh. Abort preserves pending Auto-ANALYZE work.
 A read-only caller cannot publish catalog changes. Explicit `ANALYZE` and
 `CompactAllTablesToTlcs` perform their own refresh after compaction.
-Checkpoint auto-compaction uses a fresh write context per table so that a
-previous table's catalog writes do not prevent subsequent compactions.
+When a checkpoint starts with active transactions, auto-compaction leaves
+statistics publication pending, even if no DML has been recorded. This
+avoids advancing the catalog past an existing session's snapshot. A later
+idle checkpoint drains a bounded batch via Auto-ANALYZE. Idle checkpoints
+use a fresh write context per table so an earlier table's catalog writes
+do not prevent subsequent compactions.
 
 ## Search flow
 
