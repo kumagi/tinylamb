@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -252,6 +253,10 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
           .row_conversions = row_conversions.load(kAcq),
           .serial_work_ns = serial_work_ns.load(kAcq),
           .barrier_wait_ns = barrier_wait_ns.load(kAcq),
+          .partition_count = partition_count.load(kAcq),
+          .partition_bytes = partition_bytes.load(kAcq),
+          .min_partition_bytes = min_partition_bytes.load(kAcq),
+          .max_partition_bytes = max_partition_bytes.load(kAcq),
           .spill_repartition_bytes = spill_repartition_bytes.load(kAcq),
           .op_peak_bytes = op_peak_bytes.load(kAcq),
           .spill_bytes = spill_bytes.load(kAcq),
@@ -324,13 +329,29 @@ void OocQueryScope::RecordBarrierWaitNs(uint64_t ns) noexcept {
   });
 }
 
-void OocQueryScope::RecordSpillRepartition(size_t bytes) noexcept {
-  if (bytes == 0 || tl_ooc_query_scope == nullptr) {
-    return;
-  }
+void OocQueryScope::RecordSpillPartition(uint64_t bytes,
+                                         bool repartition) noexcept {
+  if (!bytes || !tl_ooc_query_scope) return;
   ForEachQuery([&](OocQueryMetrics& metrics) {
-    metrics.spill_repartition_bytes.fetch_add(bytes, kRlx);
+    metrics.partition_count.fetch_add(1, kRlx);
+    metrics.partition_bytes.fetch_add(bytes, kRlx);
+    UpdateMaxAtomic(metrics.max_partition_bytes, bytes);
+    auto min = metrics.min_partition_bytes.load(kRlx);
+    while (
+        (!min || bytes < min) &&
+        !metrics.min_partition_bytes.compare_exchange_weak(min, bytes, kRlx)) {
+    }
+    if (repartition) metrics.spill_repartition_bytes.fetch_add(bytes, kRlx);
   });
+}
+
+void OocTelemetrySnapshot::ExplainPartitions(std::ostream& out) const {
+  if (!partition_count) return;
+  out << " partition_count=" << partition_count
+      << " partition_bytes=" << partition_bytes
+      << " min_partition_bytes=" << min_partition_bytes
+      << " mean_partition_bytes=" << partition_bytes / partition_count
+      << " max_partition_bytes=" << max_partition_bytes;
 }
 
 OocQueryScope::OocQueryScope(OocQueryMetrics* metrics,

@@ -67,6 +67,7 @@ void CheckGraceBloom(JoinKind kind, size_t workers, bool build_left,
   spec.dynamic_filter = true;
   auto jc = std::make_shared<OocHashJoinContext>(spec);
   OocHashBuildSink build(jc);
+  OocQueryScope scope(&ctx.ooc_metrics);
   ASSERT_SUCCESS(build.Init(&ctx, workers));
   for (int64_t k = -4; k < 0; ++k) {
     DataChunk initial(schema);
@@ -91,6 +92,24 @@ void CheckGraceBloom(JoinKind kind, size_t workers, bool build_left,
   ASSERT_SUCCESS(build.Combine(&ctx));
   ASSERT_TRUE(build.Finalize(&ctx).HasValue());
   ASSERT_TRUE(jc->spilled);
+  // A parallel build writes several segments for the same bucket.
+  // Compare the logical sizes against the sealed store, not row estimates.
+  uint64_t count = 0, total = 0, maximum = 0;
+  for (const auto& bucket : jc->build_buckets) {
+    uint64_t bytes = 0;
+    for (auto id : bucket.segment_ids) {
+      ASSIGN_OR_ASSERT_FAIL(uint64_t, size, ctx.spill_store.SegmentSize(id));
+      bytes += size;
+    }
+    if (bytes) ++count;
+    total += bytes;
+    maximum = std::max(maximum, bytes);
+  }
+  const auto stats = ctx.ooc_metrics.Snapshot();
+  EXPECT_EQ(stats.partition_count, count);
+  EXPECT_EQ(stats.partition_bytes, total);
+  EXPECT_EQ(stats.max_partition_bytes, maximum);
+  EXPECT_GT(maximum, 0U);
   const bool filter =
       !deny_filter && (kind == JoinKind::kInner || kind == JoinKind::kSemi);
   if (filter) {
@@ -412,6 +431,7 @@ TEST(PipelineP3aTest, OocHashJoinCoversAllKindsSpillAndSkewFallback) {
         join_ctx, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{});
 
     PipelineGraph g;
+    g.capture_explain = true;
     g.output_schema = left_s + right_s;
     g.stages.push_back(PipelineStage{
         .id = 0,
@@ -432,6 +452,20 @@ TEST(PipelineP3aTest, OocHashJoinCoversAllKindsSpillAndSkewFallback) {
     PipelineExecutor exec(nullptr, std::move(g));
     std::vector<Row> res = DrainExecutor(&exec);
     EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kSuccess);
+    const auto stats = exec.Metrics().ooc;
+    if (stats.partition_count) {
+      std::ostringstream profile;
+      exec.Dump(profile, 0);
+      for (const auto& report : {exec.ExplainPipeline(), profile.str()}) {
+        EXPECT_NE(report.find(" max_partition_bytes=" +
+                              std::to_string(stats.max_partition_bytes)),
+                  std::string::npos);
+        const auto stage = report.find("stage_io[0]{");
+        EXPECT_NE(stage, std::string::npos);
+        EXPECT_LT(report.find(" partition_count=", stage),
+                  report.find('}', stage));
+      }
+    }
     return std::make_pair(std::move(res), exec.Metrics());
   };
 
@@ -455,6 +489,9 @@ TEST(PipelineP3aTest, OocHashJoinCoversAllKindsSpillAndSkewFallback) {
       run_join(JoinKind::kInner, probe_rows, heavy_build);
   EXPECT_EQ(inner_res.size(), 481U);
   EXPECT_GT(inner_metrics.ooc.spill_bytes, 0U);
+  EXPECT_GT(inner_metrics.ooc.partition_count, 1U);
+  EXPECT_GT(inner_metrics.ooc.max_partition_bytes,
+            inner_metrics.ooc.min_partition_bytes);
   EXPECT_GT(inner_metrics.ooc.skew_fallbacks, 0U);
 
   // LeftOuter preserves unmatched 99999 & NULL probe rows too -> 483 rows.

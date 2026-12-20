@@ -2398,6 +2398,7 @@ static void ExplainCompaction(std::ostream& out,
         << "B spill_read_ops=" << m.spill_read_ops
         << " spill_read_ns=" << m.spill_read_ns;
   if (m.spill_write_ns) out << " spill_write_ns=" << m.spill_write_ns;
+  m.ExplainPartitions(out);
   if (m.spill_repartition_bytes > 0) {
     out << " spill_repartition_bytes=" << m.spill_repartition_bytes << "B";
   }
@@ -2415,7 +2416,7 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
     const auto m = metrics.movement.Snapshot();
     if (!(m.spill_bytes || m.spill_read_ops || m.row_conversions ||
           m.decoded_bytes || m.tlcs_requested_bytes || m.tlcs_pread_bytes ||
-          m.copied_bytes || m.spill_repartition_bytes ||
+          m.copied_bytes || m.spill_repartition_bytes || m.partition_count ||
           m.max_partition_depth || m.reclaim_calls))
       continue;
     out << " stage_io[" << i << "]{";
@@ -2434,6 +2435,7 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
     if (m.spill_write_ns) out << " write_ns=" << m.spill_write_ns;
     if (m.spill_repartition_bytes)
       out << " repartition=" << m.spill_repartition_bytes;
+    m.ExplainPartitions(out);
     if (m.max_partition_depth) out << " depth=" << m.max_partition_depth;
     if (m.reclaim_calls)
       out << " reclaims=" << m.reclaim_calls

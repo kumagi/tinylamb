@@ -665,14 +665,14 @@ Status RecursivePartitioner::SplitOversizedPartition(
         }
 
         ReserveGeometric(*children_out, writers.size());
-        size_t repartitioned_bytes = 0;
         for (BucketWriter& bw : writers) {
           if (bw.row_count == 0) {
             continue;
           }
           RETURN_IF_FAIL(FlushBucket(&bw, &scratch, bounded_writer_buf));
           ASSIGN_OR_RETURN(SpillSegmentId, id, bw.writer->Finish(false));
-          repartitioned_bytes += bw.estimated_bytes;
+          OocQueryScope::RecordSpillPartition(bw.writer->BytesWritten(),
+                                              /*repartition=*/true);
           children_out->push_back(PendingPartition{
               .segment_id = id,
               .row_count = bw.row_count,
@@ -682,7 +682,6 @@ Status RecursivePartitioner::SplitOversizedPartition(
               .bit_offset = part.bit_offset + fanout_bits,
           });
         }
-        OocQueryScope::RecordSpillRepartition(repartitioned_bytes);
         return Status::kSuccess;
       },
       "RecursivePartitioner SplitOversizedPartition out of memory",
@@ -774,6 +773,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             bw.batch_reserved_bytes = 0;
           }
           ASSIGN_OR_RETURN(SpillSegmentId, id, bw.writer->Finish(false));
+          OocQueryScope::RecordSpillPartition(bw.writer->BytesWritten());
           pending_partitions_.push_back(PendingPartition{
               .segment_id = id,
               .row_count = bw.row_count,

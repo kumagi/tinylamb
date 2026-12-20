@@ -1534,9 +1534,10 @@ struct GraceBucketRef {
       if ((*row_counts)[b] > 0) {
         const auto written = (*writers)[b]->BytesWritten();
         ASSIGN_OR_RETURN(SpillSegmentId, seg, (*writers)[b]->Finish(false));
-        if (repartition) OocQueryScope::RecordSpillRepartition(written);
+        if (repartition) OocQueryScope::RecordSpillPartition(written, true);
         (*out)[b] = OocBuildSpillBucket{
             .segment_ids = {seg},
+            .encoded_bytes = written,
             .row_count = (*row_counts)[b],
             .estimated_bytes = (*est_bytes)[b],
         };
@@ -1725,6 +1726,7 @@ Status FinishProbeBuckets(Ctx* ctx, JoinCtx& jc, const GraceBucketRef& gb,
       continue;
     }
     ASSIGN_OR_RETURN(SpillSegmentId, pseg, (*gb.writers)[b]->Finish(false));
+    OocQueryScope::RecordSpillPartition((*gb.writers)[b]->BytesWritten());
     probe_segs[b] = pseg;
   }
   RETURN_IF_FAIL(ReservePairs(*pairs, fanout));
@@ -4415,6 +4417,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
           dst.segment_ids.push_back(seg);
         }
       }
+      dst.encoded_bytes += wb.encoded_bytes;
       dst.row_count += wb.row_count;
       dst.estimated_bytes += wb.estimated_bytes;
       wb.segment_ids.clear();
@@ -4628,6 +4631,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     }
     jc.hybrid_p0_resident = keep_p0;
     consumer_guard_.reset();
+    // Record root builds here, after Combine has merged all worker segments.
+    // A resident hybrid bucket has no spill bytes.
+    for (const auto& bucket : jc.build_buckets)
+      OocQueryScope::RecordSpillPartition(bucket.encoded_bytes);
     jc.spilled = jc.finalized = true;
     if (spec.dynamic_filter) {
       auto& bloom = jc.grace_bloom;

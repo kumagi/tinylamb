@@ -775,6 +775,7 @@ struct OocHashJoinSpec {
 
 struct OocBuildSpillBucket {
   std::vector<SpillSegmentId> segment_ids;
+  uint64_t encoded_bytes{0};
   uint64_t row_count{0};
   uint64_t estimated_bytes{0};
 };

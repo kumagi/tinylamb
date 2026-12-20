@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -59,6 +60,12 @@ struct OocTelemetrySnapshot {
   uint64_t row_conversions{0};
   uint64_t serial_work_ns{0};
   uint64_t barrier_wait_ns{0};
+  // Nonempty, sealed spill partitions. Each Grace side and each level is
+  // a separate observation. Segments from peer builders form one partition.
+  uint64_t partition_count{0};
+  uint64_t partition_bytes{0};
+  uint64_t min_partition_bytes{0};
+  uint64_t max_partition_bytes{0};
   uint64_t spill_repartition_bytes{0};
   size_t op_peak_bytes{0};
   uint64_t spill_bytes{0};
@@ -74,6 +81,8 @@ struct OocTelemetrySnapshot {
   uint64_t skew_fallbacks{0};
   uint64_t reclaim_calls{0};
   uint64_t reclaim_bytes{0};
+
+  void ExplainPartitions(std::ostream& out) const;
 };
 
 struct OocQueryMetrics {
@@ -90,6 +99,10 @@ struct OocQueryMetrics {
   std::atomic<uint64_t> row_conversions{0};
   std::atomic<uint64_t> serial_work_ns{0};
   std::atomic<uint64_t> barrier_wait_ns{0};
+  std::atomic<uint64_t> partition_count{0};
+  std::atomic<uint64_t> partition_bytes{0};
+  std::atomic<uint64_t> min_partition_bytes{0};
+  std::atomic<uint64_t> max_partition_bytes{0};
   std::atomic<uint64_t> spill_repartition_bytes{0};
   alignas(64) std::atomic<size_t> op_peak_bytes{0};
   alignas(64) std::atomic<uint64_t> spill_bytes{0};
@@ -143,8 +156,9 @@ class OocQueryScope {
   // Records per-worker synchronization / barrier wait time (summed across
   // workers, distinct from wall-clock duration).
   static void RecordBarrierWaitNs(uint64_t ns) noexcept;
-  // Records logical bytes rewritten during recursive spill repartitioning.
-  static void RecordSpillRepartition(size_t bytes) noexcept;
+  // Record encoded bytes only after finishing the logical partition.
+  static void RecordSpillPartition(uint64_t bytes,
+                                   bool repartition = false) noexcept;
 
   [[nodiscard]] static OocQueryMetrics* Current() noexcept;
   [[nodiscard]] static OocQueryScope* CurrentScope() noexcept;

@@ -4183,6 +4183,7 @@ ExecOr SqlEngine::ExecuteExplain(
         << " max_depth=" << ooc.max_partition_depth
         << " skew_fallbacks=" << ooc.skew_fallbacks
         << " reclaim_calls=" << ooc.reclaim_calls;
+    ooc.ExplainPartitions(out);
   }
   return finish(out.str());
 }

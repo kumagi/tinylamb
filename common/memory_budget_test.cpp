@@ -367,6 +367,44 @@ TEST(MemoryBudgetTest, SpillIoSumsWorkersWithoutCountingRepeatedScopes) {
   EXPECT_EQ(after.spill_read_ns - before.spill_read_ns, total.spill_read_ns);
 }
 
+TEST(MemoryBudgetTest, PartitionSizesMergeAcrossWorkersAndNestedScopes) {
+  OocQueryMetrics query, build, probe;
+  constexpr uint64_t base = uint64_t{1} << 32;
+
+  {
+    OocQueryScope outer(&query);
+    {
+      OocQueryScope stage(&build);
+      ASSERT_TRUE(RunParallelTasks(4, [&](size_t i) {
+                    OocQueryScope worker(&query);
+                    OocQueryScope::RecordSpillPartition(base + i);
+                  }).ok());
+    }
+    {
+      OocQueryScope stage(&probe);
+      OocQueryScope::RecordSpillPartition(0);
+      OocQueryScope::RecordSpillPartition(32, true);
+    }
+  }
+
+  const auto root = build.Snapshot();
+  EXPECT_EQ(root.partition_count, 4U);
+  EXPECT_EQ(root.partition_bytes, 4 * base + 6);
+  EXPECT_EQ(root.max_partition_bytes, base + 3);
+  EXPECT_EQ(root.min_partition_bytes, base);
+  EXPECT_EQ(root.spill_repartition_bytes, 0U);
+  const auto child = probe.Snapshot();
+  EXPECT_EQ(child.partition_count, 1U);
+  EXPECT_EQ(child.partition_bytes, 32U);
+  EXPECT_EQ(child.min_partition_bytes, 32U);
+  const auto total = query.Snapshot();
+  EXPECT_EQ(total.partition_count, 5U);
+  EXPECT_EQ(total.partition_bytes, 4 * base + 38);
+  EXPECT_EQ(total.max_partition_bytes, base + 3);
+  EXPECT_EQ(total.min_partition_bytes, 32U);
+  EXPECT_EQ(total.spill_repartition_bytes, 32U);
+}
+
 TEST(MemoryBudgetTest, TlcsReadCountsTransfersAndViewsInTheirOwnStage) {
   OocQueryMetrics query, scan, mapped;
   OocQueryScope::RecordTlcsRead(7, 7, false);

@@ -1163,6 +1163,8 @@ TEST(RecursivePartitionerTest, UniformKeysReachDepth3AndReconstructAllRows) {
     return x ^ (x >> 31);
   };
 
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
   PartitionLeafSet leaves;
   uint32_t max_depth = 0;
   uint32_t skews = 0;
@@ -1185,6 +1187,13 @@ TEST(RecursivePartitionerTest, UniformKeysReachDepth3AndReconstructAllRows) {
     skews = part.SkewFallbackCount();
   }
 
+  const auto stats = metrics.Snapshot();
+  EXPECT_EQ(stats.partition_bytes, store.Stats().bytes_written);
+  EXPECT_GT(stats.partition_count, leaves.leaves.size());
+  EXPECT_GT(stats.max_partition_bytes, stats.min_partition_bytes);
+  EXPECT_GT(stats.min_partition_bytes, 0U);
+  EXPECT_GT(stats.spill_repartition_bytes, 0U);
+  EXPECT_LT(stats.spill_repartition_bytes, stats.partition_bytes);
   EXPECT_GE(max_depth, 3U);
   EXPECT_EQ(skews, 0U);
 
