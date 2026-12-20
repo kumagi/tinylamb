@@ -402,7 +402,10 @@ TEST_F(SqlEngineExtraTest, CommandInputsShareTheCommandInstructionSpace) {
 
   ASSERT_SUCCESS(exec->GetStatus());
   EXPECT_NE(dump.find("op=command Insert call=%"), std::string::npos) << dump;
-  EXPECT_NE(dump.find("op=map call=%"), std::string::npos) << dump;
+  const auto map = dump.find("op=map ");
+  ASSERT_NE(map, std::string::npos) << dump;
+  // Scalar projection metadata can precede the subquery edge.
+  EXPECT_LT(dump.find(" call=%", map), dump.find('\n', map)) << dump;
   EXPECT_NE(dump.find("op=reduce"), std::string::npos) << dump;
   ExpectQuery("SELECT f FROM t WHERE k=4", {Row({Value(3.5)})});
 }
