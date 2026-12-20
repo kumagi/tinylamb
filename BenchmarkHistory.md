@@ -6,6 +6,69 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Grant-backed transient decode and columnar scan ranges
+
+SF10 revision 40c80952. CPU affinity 0–7, native TinyLamb with profiling
+and DuckDB 2.0.0 via ADBC. The same compacted fixture and reference as
+below, two warmups and seven measured passes at 8T, then two warmups and
+three measured passes at 1T. Fuzzing and some compilation overlapped
+on other CPUs. All 22 results matched at each thread count. Neither run
+recorded spill, including warmups. Sums of query medians in milliseconds,
+with preparation subtracted per sample for pure execution. Ratios compare
+TinyLamb including preparation against DuckDB.
+
+| Threads | Pure exec | Native | DuckDB | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 33303.28 | 33310.28 | 16174.59 | 3.130 | 3.544 | 4.085 | 1/22 | 3.504 |
+| 8 | 7695.49 | 7713.83 | 2705.64 | 3.479 | 3.720 | 6.289 | 1/22 | 3.804 |
+
+Pure execution scaled 4.33×. The 8T sum of median row conversions fell
+from 69,783,415 at e1312099 to 913,230. In an isolated Q20 diagnosis,
+optional column cache admission triggered 675–680 MB of spill in the
+aggregate stage. With transient decode charged against the existing grant,
+three runs returned the same 1,782 rows in order and spilled zero bytes.
+At 8T the selection and projection JITs processed 145,593 and 36 batches
+across all passes, versus 81,150 and 20 at 1T. Aggregate JIT attempts
+were 1,189,539 and 660,825 respectively. Neither run exercised fused
+JIT batches or the subsequent Grace Bloom change.
+
+| Query | 1T exec ms | 8T exec ms | 8T native ms | 8T DuckDB ms | 8T spill MiB | 8T row conversions |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 2257.24 | 318.22 | 318.37 | 78.42 | 0.0 | 4 |
+| Q2 | 138.29 | 20.23 | 20.52 | 12.76 | 0.0 | 4,692 |
+| Q3 | 1156.32 | 164.05 | 164.35 | 59.34 | 0.0 | 33 |
+| Q4 | 1075.04 | 290.97 | 291.13 | 46.29 | 0.0 | 526,492 |
+| Q5 | 1312.45 | 266.89 | 267.12 | 56.68 | 0.0 | 11 |
+| Q6 | 633.59 | 86.79 | 87.05 | 24.51 | 0.0 | 0 |
+| Q7 | 1417.10 | 282.37 | 282.72 | 64.27 | 0.0 | 58,075 |
+| Q8 | 973.18 | 144.87 | 145.18 | 60.08 | 0.0 | 36 |
+| Q9 | 3058.61 | 630.15 | 640.92 | 199.83 | 0.0 | 200 |
+| Q10 | 1916.81 | 402.05 | 402.29 | 95.15 | 0.0 | 75 |
+| Q11 | 156.48 | 38.10 | 38.38 | 11.21 | 0.0 | 9,385 |
+| Q12 | 1162.75 | 275.37 | 275.69 | 54.24 | 0.0 | 2 |
+| Q13 | 2391.82 | 1159.44 | 1159.73 | 186.75 | 0.0 | 46 |
+| Q14 | 721.33 | 137.29 | 137.57 | 70.51 | 0.0 | 0 |
+| Q15 | 493.59 | 179.97 | 181.87 | 46.76 | 0.0 | 100,000 |
+| Q16 | 505.74 | 421.68 | 421.94 | 52.91 | 0.0 | 27,896 |
+| Q17 | 531.73 | 79.88 | 80.20 | 45.71 | 0.0 | 0 |
+| Q18 | 3821.32 | 871.25 | 871.44 | 182.50 | 0.0 | 100 |
+| Q19 | 394.90 | 66.15 | 66.77 | 40.54 | 0.0 | 0 |
+| Q20 | 6166.45 | 1092.65 | 1092.90 | 52.93 | 0.0 | 58,593 |
+| Q21 | 2317.54 | 654.92 | 655.20 | 1226.64 | 0.0 | 801 |
+| Q22 | 701.00 | 112.20 | 112.48 | 37.61 | 0.0 | 126,789 |
+
+SF1 interleaved native A/B from 29b9b5ed to 533a55a5, CPUs 0–7,
+two pairs in alternating order, one warmup and three measured repeats
+each. All four 10% checks passed, with no result differences or spill.
+The slight 8T slowdown merits monitoring. The separate six-query
+roadmap_bench SQL session lane used 250,000 rows, two warmups and
+15 repeats, with 1T and 8T geomean ratios 0.94 and 1.02.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Excluding best | Peak RSS before → after KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2278.63 | 2274.00 | 0.997 | 0.996 | 1.004 | 17/22 | 0.998 | 1481676 → 1481312 |
+| 8 | 402.46 | 406.57 | 1.018 | 1.018 | 1.054 | 6/22 | 1.021 | 1474260 → 1468800 |
+
 ## 2026-12-20 — Return idle grants before spilling parallel hash builds
 
 Revisions 29b9b5ed and e1312099. Warm execution subtracts preparation
