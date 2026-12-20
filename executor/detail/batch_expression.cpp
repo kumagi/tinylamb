@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/batch_expression.hpp"
+#include "executor/detail/batch_expression.hpp"
 
 namespace tinylamb {
 

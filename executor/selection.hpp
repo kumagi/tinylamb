@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-#include "executor/batch_expression.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor_base.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"

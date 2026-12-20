@@ -4247,12 +4247,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   }
 
   BindAggregateInputs();
-  group_key_bytecode_.resize(group_keys_.size());
-  for (auto& bc : group_key_bytecode_) {
-    bc.reset();
-  }
-  group_key_jit_.clear();
-  group_key_jit_.resize(group_keys_.size());
+  group_key_programs_.clear();
+  key_jit_batches_ = 0;
   agg_child_bytecode_.resize(aggregates_.size());
   for (auto& bc : agg_child_bytecode_) {
     bc.reset();
@@ -4265,24 +4261,17 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
                       (weight_operand_ &&
                        weight_operand_->use == HighMultiplicity::Use::kRuns)) &&
                      group_keys_.size() <= CompactState::kMaxCompactKeys;
-  for (size_t ki = 0; ki < group_keys_.size(); ++ki) {
-    if (!group_key_slots_[ki].has_value()) {
-      if (compact_capable_ && group_keys_[ki] != nullptr && BytecodeEnabled()) {
-        group_key_bytecode_[ki] = BytecodeCompiler::Compile(
-            group_keys_[ki], input_schema_, BytecodeCompiler::Context::kValue);
-        if (!group_key_bytecode_[ki].has_value()) {
-          compact_capable_ = false;
-          break;
-        }
-        if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-          group_key_jit_[ki] = JitBranchlessProgram::CompileForChunk(
-              *group_key_bytecode_[ki], input_schema_);
-        }
-      } else {
-        compact_capable_ = false;
-        break;
-      }
+  for (size_t ki = 0; compact_capable_ && ki < group_keys_.size(); ++ki) {
+    if (group_key_slots_[ki]) continue;
+    if (group_key_programs_.empty()) {
+      group_key_programs_.resize(group_keys_.size());
+      const bool disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+      key_threshold_ = disabled ? SIZE_MAX : JitDefaultThresholdRows();
+      key_early_threshold_ = disabled ? SIZE_MAX : JitEarlyPromotionRows();
     }
+    const auto& program =
+        group_key_programs_[ki].emplace(group_keys_[ki], input_schema_, ki);
+    if (program.Empty()) compact_capable_ = false;
   }
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const AggregateExpression* agg = aggregates_[ai];
@@ -4469,6 +4458,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     if (workers_[wi] == nullptr) {
       continue;
     }
+    key_jit_batches_ += workers_[wi]->key_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
     fused_child_batches_ += workers_[wi]->fused_child_batches_;
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
@@ -4820,22 +4810,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       col_ptr = &input.ColumnAt(slot);
     } else {
-      if (input_has_sel || k >= group_key_bytecode_.size() ||
-          !group_key_bytecode_[k].has_value()) {
+      // Computed columns are dense in logical order. The compact probe
+      // still indexes physical lanes on selected inputs.
+      if (input_has_sel || k >= group_key_programs_.size() ||
+          !group_key_programs_[k])
         return demote();
-      }
-      ColumnVector jit_key_col;
-      if (k < group_key_jit_.size() && group_key_jit_[k].has_value() &&
-          TryEvaluateChunkWithJit(*group_key_jit_[k], input, &jit_key_col)) {
-        compact_key_eval_cols_[k] = std::move(jit_key_col);
-      } else {
-        StatusOr<ColumnVector> eval_or =
-            group_key_bytecode_[k]->TryEvaluateBatch(input);
-        if (!eval_or.HasValue()) {
-          return demote();
-        }
-        compact_key_eval_cols_[k] = std::move(eval_or.Value());
-      }
+      auto result = group_key_programs_[k]->Evaluate(
+          input, input_schema_, key_threshold_, key_early_threshold_,
+          key_jit_batches_);
+      if (!result.HasValue()) return demote();
+      compact_key_eval_cols_[k] = result.MoveValue();
       col_ptr = &compact_key_eval_cols_[k];
     }
     const ColumnVector& col = *col_ptr;
@@ -7689,11 +7673,8 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
         ++jit_agg_cnt;
       }
     }
-    for (const auto& j : group_key_jit_) {
-      if (j.has_value()) {
-        ++jit_agg_cnt;
-      }
-    }
+    if (key_jit_batches_)
+      out << " [jit_group_key_batches=" << key_jit_batches_ << "]";
     if (jit_agg_cnt > 0 || group_agg_jit_batches_ > 0) {
       out << " [";
       if (jit_agg_cnt > 0) {

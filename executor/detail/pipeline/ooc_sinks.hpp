@@ -27,6 +27,7 @@
 #include "common/set_operation.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
@@ -556,8 +557,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::optional<TopKHint> topk_hint_;
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
-  std::vector<std::optional<BytecodeProgram>> group_key_bytecode_;
-  std::vector<std::optional<JitBranchlessProgram>> group_key_jit_;
+  std::vector<std::optional<BatchExpression>> group_key_programs_;
+  size_t key_threshold_{}, key_early_threshold_{}, key_jit_batches_{};
   void BindAggregateInputs();
   using Child = LambProjectionStage::Bound;
   struct ChildStages;

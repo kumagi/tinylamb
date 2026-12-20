@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_EXECUTOR_BATCH_EXPRESSION_HPP
-#define TINYLAMB_EXECUTOR_BATCH_EXPRESSION_HPP
+#ifndef TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP
 
 #include <memory>
 #include <optional>
@@ -40,4 +40,4 @@ class BatchExpression {
 };
 
 }  // namespace tinylamb
-#endif  // TINYLAMB_EXECUTOR_BATCH_EXPRESSION_HPP
+#endif  // TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP

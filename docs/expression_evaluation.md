@@ -8,7 +8,7 @@ for the rows and types it claims to support.
 
 ## Batch evaluation
 
-`Selection` and `Projection` share [BatchExpression](../executor/batch_expression.hpp).
+`Selection`, `Projection` and computed compact aggregate keys share [BatchExpression](../executor/detail/batch_expression.hpp).
 Each output, hidden common expression and independently compiled conjunct
 owns one binding and counts rows offered to that binding for JIT promotion.
 Numeric expressions lower directly into LambIR SSA. Predicates retain

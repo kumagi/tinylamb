@@ -890,7 +890,7 @@ end[m,p]   = begin[m,p] + H[m,p]
 
 LLVM 無効時、混在型、定数列、符号の不一致、ビットマップの不足、コンパイル失敗時は同じ演算の通常実行を使う。実際に完了した呼び出しを `lamb_select_jit_batches` に数える。従来の制御 JIT の `llvm_stages` はこの数に含めない。P5a のうち整数比較をここで先行検証する。
 
-**式評価の統合（P5e、移行中）。** `Selection` と `Projection` は [BatchExpression](../../executor/batch_expression.hpp) に数値述語・射影・共通部分式・個別の連言項を束縛する。通常実行と JIT は同じ命令列を使う。単一の整数比較専用の LLVM 生成は撤去した。並列スキャンの残余条件も対応する数値式を同じ命令列に下ろし、ワーカー全体で一度だけ昇格する。未対応の式、結合の残余条件などは引き続きバイトコードを使う。
+**式評価の統合（P5e、移行中）。** `Selection`、`Projection` とコンパクト集約の計算キーは [BatchExpression](../../executor/detail/batch_expression.hpp) に数値述語・射影・共通部分式・個別の連言項を束縛する。通常実行と JIT は同じ命令列を使う。単一の整数比較専用の LLVM 生成は撤去した。並列スキャンの残余条件も対応する数値式を同じ命令列に下ろし、ワーカー全体で一度だけ昇格する。未対応の式、結合の残余条件などは引き続きバイトコードを使う。
 
 **数値の射影。** 符号付き INT64 と DOUBLE の単項マイナス・NULL 判定・四則演算、INT64 のビット反転・NOT・真偽判定、INT64 と DOUBLE の混在を含む数値の CASE・IF・COALESCE・IFNULL を、出力ごとに [LambScalar](../../expression/lamb_scalar.hpp) の命令列にする。複数列を参照でき、`(x + c) * y` の加算と乗算はこの順序で検査する。`ProjectOp` は実際の入力スキーマで全入力列と命令列を照合し、定数を実行ごとに束縛する。通常評価と [CodegenBuilder::EmitStage](../../expression/jit.cpp) は同じ命令列を直接読む。ORC では命令ごとの型、演算、参照先が一致するコードを共有する。DOUBLE の乗算と加算は融合せず、有限値から無限大が生じた場合は通常実行で再生する。
 
