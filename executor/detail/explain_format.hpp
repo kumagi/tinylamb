@@ -2,14 +2,9 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_EXPLAIN_FORMAT_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_EXPLAIN_FORMAT_HPP
 
-#include <iosfwd>
+#include <cstddef>
 #include <string>
 #include <string_view>
-
-namespace tinylamb {
-class SelectStatement;
-class TransactionContext;
-}  // namespace tinylamb
 
 namespace tinylamb::relational_detail {
 
@@ -18,10 +13,6 @@ std::string IndentLines(std::string_view text, int spaces);
 // place for scaled units; zero is "0B"). Convert or clamp signed estimates
 // before calling this unsigned API.
 std::string FormatBytes(size_t bytes);
-
-void WriteEstimatedPhysicalPlan(TransactionContext& context,
-                                const SelectStatement& statement,
-                                std::ostream& output, int indent);
 
 }  // namespace tinylamb::relational_detail
 

@@ -5222,10 +5222,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       // Snapshot optimizer metadata before lowering. Only operator counters
       // depend on the eventual execution.
       std::ostringstream plan_text;
-      plan_text << "  Relational Physical Plan (heuristic estimate; not "
-                   "selected)\n";
-      rd::WriteEstimatedPhysicalPlan(ctx, *stmt, plan_text, 2);
-      plan_text << "\n  Selected Cascades Core (FROM + WHERE)\n";
+      plan_text << "  Selected Cascades Core (FROM + WHERE)\n";
       plan_core->Dump(plan_text, 2);
       explain_producer = [pipe_slot, text = std::move(plan_text).str()]() {
         std::ostringstream oss;

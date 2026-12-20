@@ -1606,13 +1606,9 @@ TEST_F(SqlUdfTest, ExplainGroupedPipelineReportsRealStagesAndRoute) {
   EXPECT_NE(explain_grouped.find("Selected Cascades Core (FROM + WHERE)"),
             std::string::npos)
       << explain_grouped;
-  EXPECT_NE(explain_grouped.find(
+  EXPECT_EQ(explain_grouped.find(
                 "Relational Physical Plan (heuristic estimate; not selected)"),
             std::string::npos)
-      << explain_grouped;
-  EXPECT_NE(explain_grouped.find("HashAggregate"), std::string::npos)
-      << explain_grouped;
-  EXPECT_NE(explain_grouped.find("TopN limit=1"), std::string::npos)
       << explain_grouped;
   EXPECT_EQ(explain_grouped.find("(heuristic estimate; selected route)"),
             std::string::npos)

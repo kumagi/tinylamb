@@ -2591,12 +2591,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     return Status::kSuccess;
   }
   if (kind == HighOp::kIndexSkipScan) {
-    RETURN_IF_FAIL(lower.Input(out));
-    return ReturnSource(
-        out,
-        MakeState<IndexSkipScanSource>(graph, std::move(out->source),
-                                       std::move(out->operators), ins.schema),
-        ins.schema);
+    return lower.Input(out);
   }
   if (kind == HighOp::kMinMaxIndex) {
     RETURN_IF_FAIL(lower.Input(out));
