@@ -2888,7 +2888,7 @@ StatusOr<bool> TryComputeSlidingFrame(
              is_ext = op == PrefixOp::kMin || op == PrefixOp::kMax;
   const bool is_cnt_star = IsCountStarWindow(window);
   int64_t soff = 0, eoff = 0;
-  // Non-physical AVG retains AggregateOverFrame's floating conversion.
+  // Keep non-ROWS AVG on the general frame evaluator.
   if (!physical && is_avg) return false;
   if (physical && !ParseSlidingRowsBounds(window, &soff, &eoff)) return false;
   const size_t m = ordered.size();
@@ -2924,8 +2924,7 @@ StatusOr<bool> TryComputeSlidingFrame(
       if (is_cnt || v.IsNull()) continue;
       if (v.IsUnsigned() ||
           (v.type != VT::kInt64 && !(is_ext && v.type == VT::kDate)) ||
-          (type != VT::kNull && v.type != type) ||
-          (is_avg && v.value.int_value == INT64_MIN))
+          (type != VT::kNull && v.type != type))
         return false;
       type = v.type;
     }
@@ -3069,6 +3068,9 @@ StatusOr<bool> TryComputeSlidingFrame(
               if (is_ext)
                 restart = acc.value == old.value;
               else
+                // Both operands were widened before subtraction. The departing
+                // row belongs to the old frame, including for INT64_MIN.
+                // TinylambOpt/Execution/WideIntegerAggregate.lean (evict_bits)
                 acc.value -= old.value;
               --acc.count;
             }

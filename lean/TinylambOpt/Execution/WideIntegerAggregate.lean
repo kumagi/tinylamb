@@ -56,6 +56,22 @@ theorem merge_bits (x y : BitVec 128) (n m : Int)
   rw [BitVec.toInt_add]
   apply Int.bmod_eq_of_le <;> omega
 
+/-- A sliding frame removes a member of the previous frame. Its residual
+bag must be valid and the removed summand must have been widened first.
+Subtracting even INT64_MIN in i128 then restores the exact residual state. -/
+theorem evict_bits (whole removed : BitVec 128) (n : Int) (rest : State)
+    (valid : Valid rest)
+    (member : (⟨whole.toInt, n⟩ : State) = merge rest (run removed.toInt 1)) :
+    (whole - removed).toInt = rest.total ∧ n - 1 = rest.count := by
+  have bounds := fits rest valid
+  simp only [merge, run, Int.mul_one, State.mk.injEq] at member
+  rw [BitVec.toInt_sub]
+  have exactSub : whole.toInt - removed.toInt = rest.total := by omega
+  rw [exactSub]
+  constructor
+  · apply Int.bmod_eq_of_le <;> omega
+  · omega
+
 /-- Grouping into partial aggregates preserves the complete state. -/
 theorem merge_assoc (a b c : State) :
     merge (merge a b) c = merge a (merge b c) := by

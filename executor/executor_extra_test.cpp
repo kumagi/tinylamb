@@ -1059,6 +1059,44 @@ TEST(JoinAuditTest, BiasedKeysRequireBothSignedIntegerDomains) {
       1U);
 }
 
+TEST(WindowEvalTest, SlidingIntegerAvgRemovesMinimumWithoutNegatingIt) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("win_evict_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  constexpr int64_t large = int64_t{1} << 53;
+  std::vector<Row> rows{
+      Row({Value(1), Value(INT64_MIN)}), Row({Value(2), Value(INT64_MAX)}),
+      Row({Value(3), Value(INT64_MIN)}), Row({Value(4), Value()}),
+      Row({Value(5), Value()}),          Row({Value(6), Value(large + 1)}),
+      Row({Value(7), Value(-large)})};
+  WindowFunctionCallExpression avg;
+  avg.function = "AVG";
+  avg.args = {ColumnValueExp("x")};
+  avg.order_by = {{.expression = ColumnValueExp("k"),
+                   .ascending = true,
+                   .nulls_first = std::nullopt}};
+  avg.has_frame = true;
+  avg.frame_unit = WindowFrameUnit::kRows;
+  avg.frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                     .offset = ConstantValueExp(Value(1))};
+  avg.frame_end = {.type = WindowFrameBoundType::kCurrentRow,
+                   .offset = nullptr};
+  relational_detail::CteMap ctes;
+  std::vector<std::vector<Value>> out;
+
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      ctx, {&avg}, rows, schema, nullptr, ctes, &out));
+
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(
+      out.front(),
+      (std::vector<Value>{Value(-0x1p63), Value(-0.5), Value(-0.5),
+                          Value(-0x1p63), Value(), Value(0x1p53), Value(0.5)}));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 TEST(WindowEvalTest, RowsFollowingInt64MaxDoesNotWrap) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("win_rows_max_" + RandomString()));
