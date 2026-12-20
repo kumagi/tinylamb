@@ -1134,61 +1134,17 @@ SOV CastToEnum(const Value& val, const std::string& type_name, SV enum_short,
                              : (!m.empty() ? SOV(str_err(m, true)) : SOV(val));
 }
 
-SOV CastToInteger(const Value& val, SV upper) {
-  const bool is_u64 = (upper == "UINT64");
-  const auto finish_signed = [&](int64_t v) -> SOV {
-    RETURN_IF_FAIL(ValidateIntWidth(upper, v));
-    return is_u64 ? Value(v).WithUnsigned() : Value(v);
-  };
+SOV FinishSigned(SV upper, int64_t v) {
+  RETURN_IF_FAIL(ValidateIntWidth(upper, v));
+  return upper == "UINT64" ? Value(v).WithUnsigned() : Value(v);
+}
+
+SOV ParseIntegerText(SV text, SV upper) {
+  const bool is_u64 = upper == "UINT64";
   const auto bad_val = [&](SV tok) {
     return Inv("Bad " + AsciiToLower(upper) + " value: " + std::string(tok));
   };
-  const auto oor_val = [&](const std::string& msg) {
-    return Oor(AsciiToLower(upper) + " out of range: " + msg);
-  };
-  if (val.type == VT::kInt64) {
-    RETURN_IF_FAIL(
-        ValidateIntWidth(upper, val.value.int_value, val.IsUnsigned()));
-    return is_u64 ? val.WithUnsigned()
-                  : (val.IsUnsigned() ? Value(val.value.int_value) : val);
-  }
-  if (val.type == VT::kNumeric) {
-    const Numeric128 num = val.AsNumeric();
-    if (is_u64) {
-      ASSIGN_OR_RETURN(Numeric128, r, num.Round(0));
-      if (r.IsNegative() ||
-          r.CompareWithUint64(std::numeric_limits<uint64_t>::max()) > 0) {
-        return Inv("uint64 out of range: " + num.ToString());
-      }
-      ASSIGN_OR_RETURN(Numeric128, sc, r.Rescale(38, 0));
-      return Value(static_cast<int64_t>(sc.RawLo())).WithUnsigned();
-    }
-    ASSIGN_OR_RETURN(int64_t, i64, num.TryToInt64());
-    return finish_signed(i64);
-  }
-  if (val.type == VT::kDouble) {
-    const double d = val.value.double_value;
-    if (std::isnan(d) || std::isinf(d)) {
-      return Oor("cannot cast NaN/Inf float to int");
-    }
-    const double r = std::round(d);
-    if (is_u64) {
-      return (r >= 18446744073709551616.0 || r < 0.0)
-                 ? SOV(Oor("uint64 out of range: " + std::to_string(d)))
-                 : SOV(Value(static_cast<int64_t>(static_cast<uint64_t>(r)))
-                           .WithUnsigned());
-    }
-    return (r >= 9223372036854775808.0 || r < -9223372036854775808.0)
-               ? SOV(oor_val(std::to_string(d)))
-               : finish_signed(static_cast<int64_t>(r));
-  }
-  if (val.type == VT::kDate) {
-    return Value(val.DateDays());
-  }
-  if (val.type != VT::kVarChar) {
-    return Inv("unsupported cast to " + std::string(upper));
-  }
-  const SV s = TrimWs(val.value.varchar_value);
+  const SV s = TrimWs(text);
   if (s.empty()) {
     return Inv("cannot cast empty string to int");
   }
@@ -1204,16 +1160,17 @@ SOV CastToInteger(const Value& val, SV upper) {
       return bad_val(s);
     }
     if (hex_neg) {
-      return finish_signed(std::bit_cast<int64_t>(~mag + 1));
+      return FinishSigned(upper, std::bit_cast<int64_t>(~mag + 1));
     }
     if (mag <= 0x7fffffffffffffffULL) {
-      return finish_signed(static_cast<int64_t>(mag));
+      return FinishSigned(upper, static_cast<int64_t>(mag));
     }
     return is_u64 ? SOV(Value(static_cast<int64_t>(mag)).WithUnsigned())
-                  : SOV(oor_val(std::string(s)));
+                  : SOV(Oor(AsciiToLower(upper) +
+                            " out of range: " + std::string(s)));
   }
   if (const std::optional<int64_t> ord = OrdinalForEnumMemberName(s)) {
-    return finish_signed(*ord);
+    return FinishSigned(upper, *ord);
   }
   const bool plus = s.starts_with('+');
   if (plus && (s.size() == 1 || !IsDig(s[1]))) {
@@ -1239,42 +1196,78 @@ SOV CastToInteger(const Value& val, SV upper) {
   }
   int64_t iv = 0;
   RETURN_IF_FAIL(parse_dec(iv));
-  return finish_signed(iv);
+  return FinishSigned(upper, iv);
 }
 
-SOV CastToDouble(const Value& val, SV upper) {
-  const bool f32 = upper == "FLOAT" || upper == "FLOAT32" || upper == "REAL";
-  const auto finish = [&](double d) -> SOV {
-    if (f32 && std::isfinite(d) &&
-        (d > std::numeric_limits<float>::max() ||
-         d < std::numeric_limits<float>::lowest())) {
-      return Oor("float overflow: " + std::to_string(d));
-    }
-    return Value(f32 ? static_cast<double>(static_cast<float>(d)) : d);
-  };
-  if (val.type == VT::kDouble) {
-    return finish(val.value.double_value);
+SOV CastToInteger(const Value& val, SV upper) {
+  const bool is_u64 = upper == "UINT64";
+  if (val.type == VT::kInt64) {
+    RETURN_IF_FAIL(
+        ValidateIntWidth(upper, val.value.int_value, val.IsUnsigned()));
+    return is_u64 ? val.WithUnsigned()
+                  : (val.IsUnsigned() ? Value(val.value.int_value) : val);
   }
   if (val.type == VT::kNumeric) {
-    return finish(val.AsNumeric().ToDouble());
+    const Numeric128 num = val.AsNumeric();
+    if (is_u64) {
+      ASSIGN_OR_RETURN(Numeric128, r, num.Round(0));
+      if (r.IsNegative() ||
+          r.CompareWithUint64(std::numeric_limits<uint64_t>::max()) > 0) {
+        return Inv("uint64 out of range: " + num.ToString());
+      }
+      ASSIGN_OR_RETURN(Numeric128, sc, r.Rescale(38, 0));
+      return Value(static_cast<int64_t>(sc.RawLo())).WithUnsigned();
+    }
+    ASSIGN_OR_RETURN(int64_t, i64, num.TryToInt64());
+    return FinishSigned(upper, i64);
   }
-  if (val.type == VT::kInt64) {
-    return finish(val.IsUnsigned()
-                      ? static_cast<double>(U64(val.value.int_value))
-                      : static_cast<double>(val.value.int_value));
+  if (val.type == VT::kDouble) {
+    const double d = val.value.double_value;
+    if (std::isnan(d) || std::isinf(d)) {
+      return Oor("cannot cast NaN/Inf float to int");
+    }
+    const double r = std::round(d);
+    if (is_u64) {
+      return (r >= 18446744073709551616.0 || r < 0.0)
+                 ? SOV(Oor("uint64 out of range: " + std::to_string(d)))
+                 : SOV(Value(static_cast<int64_t>(static_cast<uint64_t>(r)))
+                           .WithUnsigned());
+    }
+    return (r >= 9223372036854775808.0 || r < -9223372036854775808.0)
+               ? SOV(Oor(AsciiToLower(upper) +
+                         " out of range: " + std::to_string(d)))
+               : FinishSigned(upper, static_cast<int64_t>(r));
+  }
+  if (val.type == VT::kDate) {
+    return Value(val.DateDays());
   }
   if (val.type != VT::kVarChar) {
     return Inv("unsupported cast to " + std::string(upper));
   }
-  const std::string s = AsciiToLower(TrimWs(val.value.varchar_value));
+  return ParseIntegerText(val.value.varchar_value, upper);
+}
+
+SOV FinishFloat(SV upper, double d) {
+  const bool f32 = upper == "FLOAT" || upper == "FLOAT32" || upper == "REAL";
+
+  if (f32 && std::isfinite(d) &&
+      (d > std::numeric_limits<float>::max() ||
+       d < std::numeric_limits<float>::lowest())) {
+    return Oor("float overflow: " + std::to_string(d));
+  }
+  return Value(f32 ? static_cast<double>(static_cast<float>(d)) : d);
+}
+
+SOV ParseFloatText(SV text, SV upper) {
+  const std::string s = AsciiToLower(TrimWs(text));
   const bool has_sign = !s.empty() && (s[0] == '+' || s[0] == '-');
   const SV mag = has_sign ? SV(s).substr(1) : s;
   if (mag == "nan") {
-    return finish(std::numeric_limits<double>::quiet_NaN());
+    return FinishFloat(upper, std::numeric_limits<double>::quiet_NaN());
   }
   if (mag == "inf" || mag == "infinity") {
     const double inf = std::numeric_limits<double>::infinity();
-    return finish((has_sign && s[0] == '-') ? -inf : inf);
+    return FinishFloat(upper, (has_sign && s[0] == '-') ? -inf : inf);
   }
   size_t pos = has_sign ? 1 : 0;
   const auto eat = [&] {
@@ -1302,7 +1295,25 @@ SOV CastToDouble(const Value& val, SV upper) {
     return Inv("invalid float string: " + s);
   }
   return std::isinf(parsed) ? SOV(Inv("float out of range: " + s))
-                            : finish(parsed);
+                            : FinishFloat(upper, parsed);
+}
+
+SOV CastToDouble(const Value& val, SV upper) {
+  if (val.type == VT::kDouble) {
+    return FinishFloat(upper, val.value.double_value);
+  }
+  if (val.type == VT::kNumeric) {
+    return FinishFloat(upper, val.AsNumeric().ToDouble());
+  }
+  if (val.type == VT::kInt64) {
+    return FinishFloat(
+        upper, val.IsUnsigned() ? static_cast<double>(U64(val.value.int_value))
+                                : static_cast<double>(val.value.int_value));
+  }
+  if (val.type != VT::kVarChar) {
+    return Inv("unsupported cast to " + std::string(upper));
+  }
+  return ParseFloatText(val.value.varchar_value, upper);
 }
 
 SOV CastToVarChar(const Value& val, SV upper) {
@@ -1572,6 +1583,19 @@ SOV EvalAndCast(const CastExpression& self, const Expression& child, Fn&& fn) {
 }
 
 }  // namespace
+
+SOV TryCastNumericText(SV text, ValueType target) try {
+  if (target == VT::kInt64) return ParseIntegerText(text, "INT64");
+  if (target == VT::kDouble) return ParseFloatText(text, "FLOAT64");
+  return Status::kInvalidArgument;
+} catch (const std::bad_alloc&) {
+  return StatusError(SC::kMemoryLimitExceeded,
+                     target == VT::kInt64
+                         ? "out of memory during cast to INT64"
+                         : "out of memory during cast to FLOAT64");
+} catch (const std::exception& e) {
+  return StatusError(SC::kRuntimeError, e.what());
+}
 
 SOV TryCastValue(const Value& val, const std::string& type_name,
                  ValueType target_type, bool safe) {

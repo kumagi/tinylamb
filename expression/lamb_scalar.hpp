@@ -111,7 +111,8 @@ struct LambScalar {
   }
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
     using enum ValueType;
-    return (from == kInt64 && to == kDouble) ||
+    return (from == kVarChar && (to == kInt64 || to == kDouble)) ||
+           (from == kInt64 && to == kDouble) ||
            (from == kDouble && to == kInt64);
   }
   // A verified control-flow program is a postorder tree. Index zero

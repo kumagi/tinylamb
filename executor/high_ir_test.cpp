@@ -1159,6 +1159,81 @@ TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
       LambProjectionStage::Match(0, FunctionCallExp("unicode", {b}), schema));
 }
 
+TEST(HighProgramTest, TextCastStageSharesParsingAndMasksConversionErrors) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  DataChunk input(schema);
+  input.Append(Row({Value()}));
+  for (const auto* text :
+       {" +42 ", "-0", "0x7f", "-9223372036854775808", "9223372036854775808",
+        "", "1.25e-3", "+Inf", "-1e900", "oops", "-0x8000000000000000"})
+    input.Append(Row({Value(text)}));
+  input.Append(Row({Value(std::string("2\0x", 3))}));
+  const std::vector<uint32_t> all{12, 11, 10, 1, 0, 2, 5, 3, 7, 9, 6, 4, 8, 10};
+  const auto strict = CastExpressionExp(s, "INT64");
+  const auto safe = CastExpressionExp(s, "INT64", true);
+  const auto real = CastExpressionExp(s, "FLOAT64");
+  const auto fallback =
+      CastExpressionExp(ConstantValueExp(Value(" +17 ")), "INT64");
+
+  CheckBuiltinStage(schema, input, strict, {0, 4, 3, 2, 11, 1, 3},
+                    {5, 6, 7, 8, 9, 10, 12});
+  CheckBuiltinStage(schema, input, real, {2, 0, 1, 4, 5, 7, 8, 2},
+                    {3, 6, 9, 10, 11, 12});
+  CheckBuiltinStage(schema, input, safe, all, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(s, "DOUBLE", true), all,
+                    {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {strict, fallback}), all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {real}), all, {});
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("if", {UnaryExpressionExp(safe, UnaryOperation::kIsNull),
+                             fallback, strict}),
+      all, {});
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, CastExpressionExp(s, "UINT64"), schema));
+}
+
+TEST(HighProgramTest, TextCastFilterRebindsLiteralSlicesAcrossInvocations) {
+  const Schema schema("t", {Column("i", ValueType::kInt64)});
+  const auto predicate = [](const char* text) {
+    return BinaryExpressionExp(
+        ColumnValueExp("t.i"), BinaryOperation::kLessThan,
+        CastExpressionExp(ConstantValueExp(Value(text)), "INT64", true));
+  };
+  DataChunk input(schema);
+  input.Append(Row({Value(-1)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(42)}));
+  LambProjectionStage::Bound bound{};
+  const auto stage = LambFilterStage::Match(predicate("0"), schema);
+  ASSERT_TRUE(stage);
+  bound.stage = *stage->predicate;
+
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    for (auto* text : {"0", "9223372036854775807", "invalid", "-1"}) {
+      const auto expr = predicate(text);
+      ASSERT_EQ(LambFilterStage::Match(expr, schema, &bound.literals), stage);
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                            bound.Evaluate(input, schema, &attempted));
+
+      EXPECT_EQ(attempted, native);
+      for (size_t i = 0; i < input.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              expr->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(flags.ValueAt(i), expected);
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, NumericCastStageReplaysOnlyUncaughtConversionErrors) {
   const Schema schema("t", {Column("d", ValueType::kDouble)});
   const auto d = ColumnValueExp("t.d");

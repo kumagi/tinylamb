@@ -3,6 +3,7 @@
 #define TINYLAMB_CAST_EXPRESSION_HPP
 
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -57,6 +58,11 @@ class CastExpression : public ExpressionBase {
   TypeTag target_type_tag_{TypeTag::kInvalid};
   bool return_null_on_error_{false};
 };
+
+// Parse a borrowed STRING as INT64 or FLOAT64. The caller owns NULL and
+// SAFE_CAST handling and must keep the slice alive through the call.
+[[nodiscard]] StatusOr<Value> TryCastNumericText(std::string_view text,
+                                                 ValueType target);
 
 // Direct value cast used by CastExpression and the bytecode VM.
 [[nodiscard]] StatusOr<Value> TryCastValue(const Value& val,

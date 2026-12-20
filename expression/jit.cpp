@@ -36,6 +36,7 @@
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/function_call_expression.hpp"
@@ -2010,7 +2011,27 @@ extern "C" int64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
 // This address is process-local, like the exact SUM runtime helper. No
 // query-owned objects or exception state cross the generated call boundary.
 // A failure rejects the private output batch for ordered status replay.
-// 0 = DOUBLE, 1 = SQL error, 2 = ABI failure, 3 = SQL NULL.
+// 0 = result bits, 1 = SQL error, 2 = ABI failure, 3 = SQL NULL.
+extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
+                                            uint32_t target,
+                                            uint64_t* bits) noexcept {
+  try {
+    auto result = TryCastNumericText(StageTextView(data, literal),
+                                     static_cast<ValueType>(target));
+    if (!result.HasValue()) return 1;
+    const auto& value = result.Value();
+    if (value.type == ValueType::kDouble)
+      *bits = std::bit_cast<uint64_t>(value.value.double_value);
+    else if (value.type == ValueType::kInt64)
+      *bits = std::bit_cast<uint64_t>(value.value.int_value);
+    else
+      return 2;
+    return 0;
+  } catch (...) {
+    return 2;
+  }
+}
+
 extern "C" uint64_t TinylambMath(uint32_t id, uint32_t arity, double lhs,
                                  double rhs, uint64_t* bits) noexcept {
   try {
@@ -2191,6 +2212,34 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& child = values[inst.lhs];
           const auto& arg = child.value;
           failed = child.failed;
+          const auto& source = program.code[inst.lhs];
+          if (source.type == ValueType::kVarChar) {
+            auto* code = u.IfElse(
+                call_active(arg.is_null, failed), "cast_text",
+                [&]() -> Val* {
+                  auto* sig = llvm::FunctionType::get(
+                      u.i64, {u.ptr, u.i32, u.i32, u.ptr}, false);
+                  auto* callee =
+                      u.b.CreateIntToPtr(u.I64(reinterpret_cast<uintptr_t>(
+                                             &TinylambCastNumericText)),
+                                         u.ptr);
+                  return u.b.CreateCall(
+                      sig, callee,
+                      {arg.bits, u.I32(source.kind == kLiteral),
+                       u.I32(static_cast<uint32_t>(inst.type)), call_result});
+                },
+                [&] { return u.I64(0); });
+            runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
+            auto* invalid = u.Eq(code, u.I64(1));
+            value = {u.Load(u.i64, call_result), arg.is_null,
+                     inst.type == ValueType::kDouble};
+            if (inst.kind == kSafeCast)
+              value.is_null = u.Or(value.is_null, invalid);
+            else
+              failed = u.Or(failed, invalid);
+            if (!masked) eager_error = u.Or(eager_error, failed);
+            break;
+          }
           auto* number = EmitLaneToF64(u, arg);
           if (inst.type == ValueType::kDouble) {
             value = {u.b.CreateBitCast(number, u.i64), arg.is_null, true};

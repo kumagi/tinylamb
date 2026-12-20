@@ -4262,7 +4262,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         finish_branch(id, id - 1);
         break;
       case kInput:
-        // A length call borrows the slice directly, also during replay.
+        // Slice consumers borrow directly, including during replay.
         if (LambScalar::SliceInput(inst.type)) break;
         values[id] = load(stage.inputs[inst.lhs]).Read();
         break;
@@ -4277,11 +4277,14 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
       case kBinary: {
         auto result = [&]() -> StatusOr<Value> {
           const auto& arg = values[inst.lhs];
-          if (inst.kind == kCast || inst.kind == kSafeCast)
-            return TryCastValue(
-                arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
-                inst.type, inst.kind == kSafeCast);
           const auto source = code[inst.lhs].type;
+          auto cast = [&](const Value& input) {
+            return TryCastValue(
+                input, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
+                inst.type, inst.kind == kSafeCast);
+          };
+          if (LambScalar::IsCast(inst.kind) && !LambScalar::SliceInput(source))
+            return cast(arg);
           if (inst.kind == kCallBuiltin && !LambScalar::SliceInput(source)) {
             if (source == ValueType::kDate)
               return ExecuteDatePartBuiltin(inst.builtin, arg);
@@ -4312,6 +4315,12 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (left.PlainText(source) &&
                 (!binary || right.PlainText(code[inst.rhs].type))) {
               const auto lhs = view(left, inst.lhs);
+              if (LambScalar::IsCast(inst.kind)) {
+                auto parsed = TryCastNumericText(lhs, inst.type);
+                if (!parsed.HasValue() && inst.kind == kSafeCast)
+                  return Value();
+                return parsed;
+              }
               const auto rhs =
                   binary ? view(right, inst.rhs) : std::string_view{};
               if (inst.kind == kCallBuiltin)
@@ -4325,6 +4334,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          ? Value::Bytes(view(cell, i))
                          : Value(std::string(view(cell, i)));
             };
+            if (LambScalar::IsCast(inst.kind))
+              return cast(read(left, inst.lhs));
             if (inst.kind == kCallBuiltin) {
               std::vector<Value> args{read(left, inst.lhs)};
               if (binary) args.push_back(read(right, inst.rhs));
