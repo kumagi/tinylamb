@@ -6,6 +6,82 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Warm plan reuse and compact aggregate reservations at SF1
+
+[All 213 cases and raw samples](benchmark/comparison/reports/sf1-5755e063.csv).
+We reran the same Thunder protocol with 32 threads, 24 GiB and DuckDB
+2.0.0 in every pass. The order was fixed (5755e063), merged (2d5b7260),
+pre-merge (b320890b), then the reverse. All 1,278 case checks passed.
+We took the median per case across both passes of each build and across
+all six DuckDB passes. This gives six and eighteen warm samples respectively,
+except for the mixed CostBench rounds. Sums include overlapping work.
+Concurrent compilation, fuzzing and other host load affected the timings.
+The DuckDB sums per pass ranged from 3.90 to 5.20 s. Treat these as
+observations on a shared machine.
+
+| Suite | Cases | Wins pre / merged / fixed | Pre ms | Merged ms | Fixed ms | DuckDB ms | Fixed vs merged | Fixed / DuckDB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tpch | 22 | 5 / 6 / 5 | 787.29 | 754.07 | 812.30 | 575.48 | +7.72% | 1.412 |
+| job | 5 | 3 / 2 / 3 | 30.81 | 45.34 | 27.42 | 29.63 | -39.53% | 0.925 |
+| stats_ceb | 5 | 0 / 0 / 0 | 81.63 | 92.97 | 85.03 | 33.81 | -8.54% | 2.515 |
+| h2o | 6 | 2 / 1 / 2 | 125.05 | 120.50 | 127.83 | 34.50 | +6.08% | 3.705 |
+| ldbc_snb | 5 | 2 / 1 / 2 | 87.36 | 84.91 | 84.73 | 73.72 | -0.20% | 1.149 |
+| bigbench | 5 | 1 / 2 / 1 | 59.81 | 62.77 | 54.57 | 33.67 | -13.06% | 1.621 |
+| costbench | 5 | 2 / 3 / 3 | 20.40 | 19.77 | 15.39 | 22.71 | -22.14% | 0.678 |
+| pbench | 8 | 8 / 8 / 8 | 250.91 | 242.13 | 247.70 | 460.02 | +2.30% | 0.538 |
+| iceberg | 4 | 4 / 4 / 4 | 8.46 | 9.89 | 8.22 | 13.03 | -16.91% | 0.631 |
+| public_bi | 6 | 2 / 3 / 4 | 28.73 | 34.40 | 23.80 | 14.36 | -30.83% | 1.658 |
+| clickbench | 43 | 22 / 12 / 25 | 656.54 | 928.94 | 635.27 | 462.96 | -31.61% | 1.372 |
+| tpcds | 99 | 26 / 22 / 25 | 8382.88 | 9177.68 | 8088.88 | 2487.20 | -11.86% | 3.252 |
+| ALL | 213 | 77 / 64 / 82 | 10519.88 | 11573.37 | 10211.14 | 4241.08 | -11.77% | 2.408 |
+
+The two fixed/merged pairs changed by -6.27% and -17.60%. Across cases
+the geometric mean ratio was 0.841 (0.845 excluding the best), median
+0.882 and p90 1.120. 158 cases improved, 88 in both pairs. 23 slowed in
+both pairs. TPC-H rose 7.72% overall. The fixed build won the JOB,
+CostBench, PBench and Iceberg suite sums.
+
+Q4, Q28 and Q88 together took 440.16 / 745.74 / 408.68 ms. For each,
+the step cap fired four times per merged pass and once per fixed pass.
+Q17, Q25, Q29, Q72, Q85 and TPC-H Q9 retained one search per pass.
+JOB J3 took 7.77 / 23.92 / 7.62 ms. Q51 improved in both pairs, yet its
+438.60 ms median remained above the pre-merge 411.98 ms.
+
+[Native TPC-DS samples](benchmark/comparison/reports/sf1-5755e063-tpcds-native.csv)
+cover all 99 queries in merged, fixed, fixed, merged order using the
+same native protocol as below. Every row count matched. The sum of
+per-query medians fell from 7690.69 to 7263.67 ms including preparation.
+The independently summed preparation medians fell from 1143.88 to
+847.43 ms. Q4, Q28 and Q88 alone went from 302.71 to 2.04 ms. Execution
+including collection went from 6543.51 to 6423.83 ms (-1.83%, geometric
+mean ratio 1.008). The effect was concentrated in a few queries.
+
+[Q51 stages](benchmark/comparison/reports/sf1-5755e063-q51.csv) show
+the grant moving from 262,475,680 to 297,172,896 bytes with zero spill.
+The preserved input now sets a floor on the outer join estimate.
+Read-only compact partials release unused sum promotion reservations
+before merge. Stage 5 GroupAgg fell from 96.90 to 36.62 ms and stage 6
+Window from 49.06 to 24.27 ms. Stage 7 rose from 231.47 to 244.12 ms.
+Warm Q51 execution including collection fell from 418.12 to 344.41 ms.
+
+[Isolated Q51 runs](benchmark/comparison/reports/sf1-5755e063-q51-paired.csv)
+used all six permutations of the three builds, each with one warmup
+and three measured executions. All 72 results matched exactly. The
+18 warm samples per build gave pre-merge / merged / fixed execution
+medians of 321.81 / 424.23 / 330.65 ms. This recovered 91.4% of the
+increase. The fixed build still trailed pre-merge in every block.
+Stage 5 took 19.90 / 94.92 / 36.68 ms and stage 6 took 23.27 / 48.32 /
+22.81 ms. The remaining gap is concentrated in the aggregate.
+
+The interleaved native TPC-H SF1 gate passed all four metrics with
+identical results and zero spill. Warm execution sums changed from
+3658.39 to 3651.96 ms at 1T and from 696.78 to 694.05 ms at 8T. Peak
+RSS was 1,481,120 / 1,479,372 KiB at 1T and 1,445,100 / 1,449,872 KiB at
+8T. The separate six-query SQL session lane (250k rows) showed fixed
+to merged sum ratios of 1.15 and 1.08 at 1T and 8T. Reversing the order
+gave 1.03 and 1.00. The 8T low-cardinality group by remained slower
+in both orders (0.64 to 1.05 ms and 0.53 to 1.01 ms).
+
 ## 2026-12-20 — SF1 after opt/cascade-overhaul-100 and statistics fixes
 
 [All 213 cases and raw samples](benchmark/comparison/reports/sf1-2d5b7260.csv)
