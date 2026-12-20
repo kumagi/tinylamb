@@ -1016,16 +1016,29 @@ TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
 }
 
 TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
-  enum class Keys { kDisjoint, kMixed, kShared, kStrings, kConstrained };
+  enum class Keys {
+    kDisjoint,
+    kMixed,
+    kShared,
+    kStrings,
+    kTightPrivate,
+    kTightShared,
+    kConstrained
+  };
   struct Totals {
     int64_t rows{}, present{}, sum{};
   };
-  for (auto mode : {Keys::kDisjoint, Keys::kMixed, Keys::kShared,
-                    Keys::kStrings, Keys::kConstrained}) {
+  for (auto mode :
+       {Keys::kDisjoint, Keys::kMixed, Keys::kShared, Keys::kStrings,
+        Keys::kTightPrivate, Keys::kTightShared, Keys::kConstrained}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const bool constrained = mode == Keys::kConstrained;
+    const bool tight =
+        mode == Keys::kTightPrivate || mode == Keys::kTightShared;
+    const bool disjoint =
+        mode == Keys::kDisjoint || mode == Keys::kTightPrivate;
     // A constrained donor must exceed all workers' unused refill credit.
-    const int64_t groups = constrained ? 16384 : 1536;
+    const int64_t groups = constrained || tight ? 16384 : 1536;
     const auto type =
         mode == Keys::kStrings ? ValueType::kVarChar : ValueType::kInt64;
     const Schema schema("t",
@@ -1056,11 +1069,12 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
       DataChunk input(schema);
       for (int64_t i = 0; i < groups + 1025; ++i) {
         const auto local = i < groups ? i : 7;  // One hot group per range.
-        const bool shared =
-            mode == Keys::kShared || (mode != Keys::kDisjoint && local < 64);
+        const bool shared = mode == Keys::kShared ||
+                            mode == Keys::kTightShared ||
+                            (!disjoint && local < 64);
         const auto id = local + (shared ? 0 : worker * (groups + 512));
         Value key;
-        if (local != 1 || (mode == Keys::kDisjoint && worker != 0)) {
+        if (local != 1 || (disjoint && worker != 0)) {
           if (mode == Keys::kStrings)
             key = Value((id % 2 ? "long-key-with-shared-prefix-" : "") +
                         std::to_string(id));
@@ -1088,12 +1102,24 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
     ASSERT_SUCCESS(sink.Combine(&ctx));
     // Pin the remaining grant only after all partial groups are live.
     // The first rejected insertion must be included in the spilled suffix.
-    const size_t pinned =
-        constrained ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+    // Leave enough for the permutation and output but not a second
+    // full set of groups. Shared keys must retire the scratch reservation
+    // before the serial merge, private ranges can publish directly.
+    const size_t available = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    constexpr size_t room = 5U << 20;
+    if (tight) {
+      ASSERT_GT(available, room);
+    }
+    const size_t pinned = constrained ? available
+                          : tight     ? available - room
+                                      : 0;
     ASSERT_TRUE(ctx.grant.TryConsume(pinned));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ctx.grant.ReleaseConsumed(pinned);
+    if (mode == Keys::kTightPrivate) {
+      EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    }
     if (constrained)
       EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
     else {

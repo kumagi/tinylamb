@@ -6507,16 +6507,25 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 output_schema_.ColumnCount();
 
         size_t output_reservation = 0;
-        auto reserve_merge = [&] {
-          if (!ctx || ctx->grant.SpillRequested()) return false;
-          // Source groups stay charged until all partitions finish. Reserve
-          // scatter, destination and output together before any worker
-          // changes state. Assume all partial groups survive.
+        const bool use_topk_hint =
+            topk_hint_.has_value() && !topk_hint_->keys.empty() &&
+            topk_hint_->keep_count <= 16384 && !having_predicate_ &&
+            !output_limit_.has_value() &&
+            group_keys_.size() + aggregates_.size() ==
+                output_schema_.ColumnCount();
+
+        std::vector<RadixGroups> buckets;
+        bool used_range_disjoint = false;
+        auto prepare_merge = [&]() -> StatusOr<bool> {
+          if (!can_parallel_radix_merge() || !ctx ||
+              ctx->grant.SpillRequested())
+            return false;
+          // Charge the permutation and the maximum output before classifying
+          // keys. Worker tables remain immutable until admission succeeds.
           constexpr size_t kWorkerBytes =
               2 * kRangeWords * sizeof(uint64_t) + 2 * sizeof(int64_t) +
               2 * sizeof(uint8_t) + sizeof(RadixGroups);
           using Wide = platform::UInt128;
-          Wide bytes = static_cast<Wide>(num_active) * kWorkerBytes;
           const Wide columns = group_keys_.size() + aggregates_.size();
           Wide output = 0;
           if (emit_compact_chunks) {
@@ -6526,48 +6535,25 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             output =
                 (sizeof(Row) + columns * sizeof(Value)) * total_partial_groups;
           }
-          // HashCapacityForGroups rounds (10*n/7 + 8) up to a power of two.
-          bytes += (Wide{3} * total_partial_groups + 16 * num_parts) *
-                   sizeof(uint32_t);
           for (size_t wi : active_indices) {
             auto& worker = *workers_[wi];
-            const auto& src = *worker.compact_;
-            bytes += static_cast<Wide>(src.Size()) *
-                     (src.GroupCostBytes() + sizeof(uint32_t) +
-                      SumStorage(aggregates_, src.agg_expected_types,
-                                 src.layout.updates));
-            // A growing arena can temporarily hold old and new storage.
-            bytes += Wide{3} * src.str_arena.size();
-            output += src.str_arena.size();
+            output += worker.compact_->str_arena.size();
             if (worker.grant_cache_) worker.grant_cache_->FlushUnusedCache();
           }
-          bytes += output;
-          if (bytes > SIZE_MAX ||
-              WillAddExceed(total_partial_bytes, static_cast<size_t>(bytes),
-                            budget_bytes_))
+          auto reserve = [&](Wide bytes) {
+            const Wide peak =
+                Wide{total_partial_bytes} + scratch.HeldBytes() + bytes;
+            return peak <= SIZE_MAX &&
+                   (!budget_bytes_ || peak <= budget_bytes_) &&
+                   !ctx->grant.SpillRequested() &&
+                   scratch.Reserve(static_cast<size_t>(bytes));
+          };
+          scratch = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+          if (!reserve(output + Wide{num_active} * kWorkerBytes +
+                       Wide{total_partial_groups} * sizeof(uint32_t)))
             return false;
           output_reservation = static_cast<size_t>(output);
-          scratch = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
-          return scratch.Reserve(static_cast<size_t>(bytes));
-        };
-        if (can_parallel_radix_merge() && reserve_merge()) {
-          const bool use_topk_hint =
-              topk_hint_.has_value() && !topk_hint_->keys.empty() &&
-              topk_hint_->keep_count <= 16384 && !having_predicate_ &&
-              !output_limit_.has_value() &&
-              group_keys_.size() + aggregates_.size() ==
-                  output_schema_.ColumnCount();
-
-          // Range-disjoint fast finalize for single integer/date group keys:
-          // partition [global_min, global_max] into up to 1024 power-of-two
-          // buckets (one 128-byte bitmap per worker). Any group whose bucket
-          // bit is 0 in all other workers is guaranteed globally unique and is
-          // finalized directly without scattering or rebuilding a second hash
-          // table; only keys in shared buckets go through radix merge.
-          bool used_range_disjoint = false;
-          std::vector<std::vector<DataChunk>> disjoint_out_chunks;
-          std::vector<size_t> disjoint_group_counts;
-          std::vector<RadixGroups> buckets(num_active);
+          buckets.resize(num_active);
           auto scatter = [&](size_t ai, const CompactState& src,
                              auto is_unique) -> Status {
             auto& dst = buckets[ai];
@@ -6706,8 +6692,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               // worker buckets are globally unique.
               if (total_bits > 0 && disjoint_bits * 4 >= total_bits) {
                 used_range_disjoint = true;
-                disjoint_out_chunks.resize(num_active);
-                disjoint_group_counts.assign(num_active, 0);
                 RETURN_IF_FAIL(RunParallelScoped(
                     ctx, num_active, [&](size_t ai) -> Status {
                       const CompactState& wc =
@@ -6722,12 +6706,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                           }
                         }
                       }
-                      if (!any_ov) {
-                        return wc.FinishToChunks(ctx, aggregates_,
-                                                 output_schema_, std::nullopt,
-                                                 &disjoint_out_chunks[ai],
-                                                 &disjoint_group_counts[ai]);
-                      }
+                      if (!any_ov) return Status::kSuccess;
                       RETURN_IF_FAIL(scatter(ai, wc, [&](size_t g) {
                         if (wc.key_nulls[g] & 1U) return !nulls_overlap;
                         const auto b = static_cast<size_t>(
@@ -6736,13 +6715,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                             bucket_shift);
                         return ((omask[b >> 6] >> (b & 63U)) & 1ULL) == 0;
                       }));
-                      const auto unique_gids = buckets[ai].Slice(num_parts);
-                      if (!unique_gids.empty()) {
-                        RETURN_IF_FAIL(wc.FinishGidsToChunks(
-                            ctx, unique_gids, aggregates_, output_schema_,
-                            &disjoint_out_chunks[ai],
-                            &disjoint_group_counts[ai]));
-                      }
                       return Status::kSuccess;
                     }));
               }
@@ -6757,6 +6729,43 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 }));
           }
 
+          // Only shared ranges need destination groups. HashCapacityForGroups
+          // rounds (10*n/7 + 8) up to a power of two per partition.
+          Wide destinations = 0;
+          for (size_t ai = 0; ai < num_active; ++ai) {
+            const auto n = buckets[ai].offsets[num_parts];
+            if (!n) continue;
+            const auto& src = *workers_[active_indices[ai]]->compact_;
+            destinations +=
+                Wide{n} * (src.GroupCostBytes() + 3 * sizeof(uint32_t) +
+                           SumStorage(aggregates_, src.agg_expected_types,
+                                      src.layout.updates));
+            destinations += Wide{3} * src.str_arena.size();
+          }
+          return !destinations ||
+                 reserve(destinations + 16 * num_parts * sizeof(uint32_t));
+        };
+        ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
+        if (admitted) {
+          std::vector<std::vector<DataChunk>> disjoint_out_chunks;
+          std::vector<size_t> disjoint_group_counts;
+          if (used_range_disjoint) {
+            disjoint_out_chunks.resize(num_active);
+            disjoint_group_counts.resize(num_active);
+            RETURN_IF_FAIL(
+                RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                  const auto& wc = *workers_[active_indices[ai]]->compact_;
+                  if (!buckets[ai].gids)
+                    return wc.FinishToChunks(
+                        ctx, aggregates_, output_schema_, std::nullopt,
+                        &disjoint_out_chunks[ai], &disjoint_group_counts[ai]);
+                  const auto unique_gids = buckets[ai].Slice(num_parts);
+                  if (unique_gids.empty()) return Status::kSuccess;
+                  return wc.FinishGidsToChunks(
+                      ctx, unique_gids, aggregates_, output_schema_,
+                      &disjoint_out_chunks[ai], &disjoint_group_counts[ai]);
+                }));
+          }
           auto run_compact_merge = [&](auto&& finish_part) -> Status {
             const ScopeExit release([&]() noexcept {
               decltype(buckets){}.swap(buckets);
@@ -6927,6 +6936,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           return FinalizeParallelOutRows(ctx, &part_out_rows);
         }
 
+        decltype(buckets){}.swap(buckets);
+        scratch.ReleaseAll();
         adopt_worker(active_indices[largest_pos], /*is_compact=*/true);
         size_t pending_bytes = total_partial_bytes - mem_bytes_;
         for (size_t ai = 0; ai < active_indices.size(); ++ai) {
