@@ -60,7 +60,8 @@ class Optimizer {
       const QueryData& core, const Plan& input,
       const std::vector<Expression>& keys,
       const std::vector<NamedExpression>& outputs, TransactionContext& ctx,
-      const OptimizerOptions& options = OptimizerOptions::Default());
+      const OptimizerOptions& options = OptimizerOptions::Default(),
+      const Expression& having = nullptr);
 };
 
 }  // namespace tinylamb

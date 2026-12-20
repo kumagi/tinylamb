@@ -2222,8 +2222,9 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  return from_size >= 1 && !s.GroupBy().empty() && !s.Having() &&
-         !s.Qualify() && s.OrderBy().empty() && !s.HasLimit() && !s.Distinct();
+  return from_size >= 1 && !s.GroupBy().empty() && !s.Qualify() &&
+         s.OrderBy().empty() && !s.HasLimit() && !s.Distinct() &&
+         !s.HasDistinctOn() && !s.WithTies();
 }
 
 Status RewriteQueryData(QueryData* q, TxnCtx& ctx, string* last_error) {
@@ -5484,20 +5485,16 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     remember_group(plan);
     return exec;
   };
-  // Phase 10.1a: for multi-table grouped queries matching the unified Memo
-  // shape, plan joins and aggregation together in one Cascades Memo before
-  // falling back to grouped_pipeline_lowering.
-  if (core.from_.size() >= 2 &&
-      IsSimpleGroupedMemoShape(select, core.from_.size()) &&
+  // Phase 10.1a: plan single-table and multi-table grouped queries (including
+  // HAVING and TABLESAMPLE) directly in ONE Cascades Memo without double
+  // optimizing the core first.
+  if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
       select.WithQueries().empty()) {
-    if (const StatusOr<Plan>& memo_core = optimize_core_once();
-        memo_core.HasValue()) {
-      auto grouped = Optimizer::OptimizeGrouping(
-          core, memo_core.Value(), select.GroupBy(), select.SelectList(), ctx,
-          core_opt_options);
-      if (grouped.HasValue()) {
-        return lower_memo_group(grouped.Value());
-      }
+    auto grouped = Optimizer::OptimizeGrouping(
+        core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
+        core_opt_options, select.Having());
+    if (grouped.HasValue()) {
+      return lower_memo_group(grouped.Value());
     }
   }
   bool tried_grouped_pipeline = false;

@@ -1975,11 +1975,46 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
                                            const Plan& input, const Exprs& keys,
                                            const Nameds& outputs,
                                            TransactionContext& ctx,
-                                           const OptimizerOptions& options) {
-  if (!SupportsGrouping(keys, outputs) || HasQuery(core.where_)) {
+                                           const OptimizerOptions& options,
+                                           const Expression& having) {
+  if (!SupportsGrouping(keys, outputs) || HasQuery(core.where_) ||
+      HasQuery(having)) {
     return Status::kNotImplemented;
   }
-  const Schema& in_sc = input->GetSchema();
+  Schema computed_sc;
+  const Schema* in_sc_ptr = nullptr;
+  if (input != nullptr) {
+    in_sc_ptr = &input->GetSchema();
+  } else {
+    for (const Str& rel : core.from_) {
+      if (const auto dit = core.derived_plans_.find(rel);
+          dit != core.derived_plans_.end() && dit->second != nullptr) {
+        computed_sc = computed_sc + BuildRelSchema(dit->second->GetSchema(),
+                                                   rel, true, &core);
+        continue;
+      }
+      if (const auto cit = core.lifted_ctes_.cells.find(rel);
+          cit != core.lifted_ctes_.cells.end() && cit->second != nullptr) {
+        computed_sc =
+            computed_sc + BuildRelSchema(cit->second->schema, rel, true, &core);
+        continue;
+      }
+      if (const auto rit = core.lifted_ctes_.recursive.find(rel);
+          rit != core.lifted_ctes_.recursive.end()) {
+        computed_sc = computed_sc + BuildRelSchema(rit->second.output_schema,
+                                                   rel, true, &core);
+        continue;
+      }
+      auto tbl_or = ctx.GetTable(PhysName(core.aliases_, rel));
+      if (!tbl_or.HasValue()) {
+        return Status::kNotImplemented;
+      }
+      computed_sc = computed_sc + BuildRelSchema(tbl_or.Value()->GetSchema(),
+                                                 rel, true, &core);
+    }
+    in_sc_ptr = &computed_sc;
+  }
+  const Schema& in_sc = *in_sc_ptr;
   Exprs res_keys;
   std::unordered_map<int, Str> key_names;
   StrSet names;
@@ -1999,6 +2034,37 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     res_keys.push_back(ColumnValueExp(cn));
   }
   Nameds aggs, proj;
+  std::unordered_map<Str, Str> agg_text_to_name;
+  auto register_agg = [&](const Expr& agg_expr) -> Opt<Str> {
+    if (!agg_expr || agg_expr->Type() != TT::kAggregateExp) {
+      return nullopt;
+    }
+    const auto& a = agg_expr->AsAggregateExpression();
+    const AT at = a.GetType();
+    if (a.Distinct() || a.NeedsGroupContext() || a.WhereFilter() ||
+        !a.InnerGroupBy().empty() ||
+        (at != AT::kCount && at != AT::kSum && at != AT::kMin &&
+         at != AT::kMax && at != AT::kAvg)) {
+      return nullopt;
+    }
+    if (rg::any_of(agg_expr->TouchedColumns(), [&](const Col& c) {
+          return (at != AT::kCount || c.name != "*") && in_sc.Offset(c) < 0;
+        })) {
+      return nullopt;
+    }
+    const Str text = ExprText(agg_expr);
+    if (const auto it = agg_text_to_name.find(text);
+        it != agg_text_to_name.end()) {
+      return it->second;
+    }
+    Str name = "$group_aggregate_" + std::to_string(aggs.size());
+    while (!names.insert(name).second) {
+      name += "_";
+    }
+    aggs.emplace_back(name, agg_expr);
+    agg_text_to_name.emplace(text, name);
+    return name;
+  };
   for (const Named& o : outputs) {
     if (IsCol(o.expression)) {
       const auto it = key_names.find(in_sc.Offset(ColOf(o.expression)));
@@ -2008,20 +2074,55 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
       proj.emplace_back(o.name, ColumnValueExp(it->second));
       continue;
     }
-    const AT at = o.expression->AsAggregateExpression().GetType();
-    if (rg::any_of(o.expression->TouchedColumns(), [&](const Col& c) {
-          return (at != AT::kCount || c.name != "*") && in_sc.Offset(c) < 0;
-        })) {
+    Opt<Str> aname = register_agg(o.expression);
+    if (!aname) {
       return Status::kNotImplemented;
     }
-    Str name = "$group_aggregate_" + std::to_string(aggs.size());
-    while (!names.insert(name).second) {
-      name += "_";
+    proj.emplace_back(o.name, ColumnValueExp(*aname));
+  }
+  Expr rw_having;
+  if (having) {
+    bool having_ok = true;
+    auto bind_having = [&](auto& self, const Expr& e) -> Expr {
+      if (!e || !having_ok) {
+        return e;
+      }
+      if (e->Type() == TT::kAggregateExp) {
+        Opt<Str> aname = register_agg(e);
+        if (!aname) {
+          having_ok = false;
+          return e;
+        }
+        return ColumnValueExp(*aname);
+      }
+      if (IsCol(e)) {
+        const auto it = key_names.find(in_sc.Offset(ColOf(e)));
+        if (it == key_names.end()) {
+          having_ok = false;
+          return e;
+        }
+        return ColumnValueExp(it->second);
+      }
+      Exprs ch = ExpressionChildren(e);
+      bool changed_ch = false;
+      for (Expr& c : ch) {
+        Expr nc = self(self, c);
+        if (nc != c) {
+          c = std::move(nc);
+          changed_ch = true;
+        }
+      }
+      return changed_ch ? WithExpressionChildren(e, std::move(ch)) : e;
+    };
+    rw_having = bind_having(bind_having, having);
+    if (!having_ok) {
+      return Status::kNotImplemented;
     }
-    aggs.emplace_back(name, o.expression);
-    proj.emplace_back(o.name, ColumnValueExp(name));
   }
   if (aggs.empty()) {
+    if (input == nullptr || rw_having) {
+      return Status::kNotImplemented;
+    }
     Nameds key_outs;
     for (const Expr& k : res_keys) {
       key_outs.emplace_back(ColOf(k).name, k);
@@ -2035,6 +2136,7 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   QueryData grouped = core;
   grouped.select_ = std::move(aggs);
   grouped.grouping_keys_ = std::move(res_keys);
+  grouped.having_ = std::move(rw_having);
   ASSIGN_OR_RETURN(Plan, agg_plan, Optimize(grouped, ctx, options));
   WrapPlan(agg_plan, std::make_shared<ProjectionPlan>(agg_plan, proj));
   return agg_plan;

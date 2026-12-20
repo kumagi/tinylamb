@@ -916,7 +916,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
                                 req, full_ord, req.limit_hint);
         const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
-        const double cost = ToD(st.Rows()) * (cov ? kCoveringIndexCostFactor
+        // An unfiltered full-table IndexOnlyScan walks every LSM index entry
+        // plus visibility-map checks, costing slightly more per row than a
+        // sequential heap/TLCS FullScan unless it delivers a required order.
+        constexpr double kFullIndexOnlyScanFactor = 1.25;
+        const double cost = ToD(st.Rows()) * (cov ? kFullIndexOnlyScanFactor
                                                   : kIndexHeapFetchCost);
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
       }
