@@ -7030,8 +7030,12 @@ TEST(PipelineP3bTest, SharedCteReplaysSelectedSlicesAndReleasesGrant) {
 
 TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
-  for (size_t workers : {1U, 2U}) {
+  for (auto [kind, workers] : {std::pair{JoinKind::kSemi, 1U},
+                               {JoinKind::kSemi, 2U},
+                               {JoinKind::kAnti, 1U},
+                               {JoinKind::kAnti, 2U}}) {
     SCOPED_TRACE(workers);
+    SCOPED_TRACE(static_cast<int>(kind));
     for (const bool spill : {false, true}) {
       ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                             QueryMemoryCoordinator::Global().AcquireGrant(
@@ -7042,7 +7046,7 @@ TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
       spec.right_cols = {0};
       spec.left_schema = schema;
       spec.right_schema = schema;
-      spec.kind = JoinKind::kSemi;
+      spec.kind = kind;
       spec.build_left = false;
       spec.semi_reduction = true;
       auto join = std::make_shared<OocHashJoinContext>(spec);
@@ -7050,6 +7054,7 @@ TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
       ASSERT_SUCCESS(intake.Init(&ctx, 1));
       DataChunk probe(schema);
       for (int key : {1, 2, 3, 1}) probe.Append(Row({Value(key)}));
+      probe.Append(Row({Value()}));
       ASSERT_SUCCESS(intake.Consume(&ctx, 0, probe));
       ASSERT_TRUE(intake.Finalize(&ctx).HasValue());
       OocHashBuildSink build(join);
@@ -7091,14 +7096,20 @@ TEST(PipelineP3bTest, SemiReductionGathersSelectedBuildKeysAcrossWorkers) {
       ASSERT_SUCCESS(source.Open(&ctx));
       DataChunk out;
       std::vector<int64_t> keys;
+      size_t nulls = 0;
       for (;;) {
         ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &out, 2));
         if (!more) break;
         for (size_t i = 0; i < out.Size(); ++i)
-          keys.push_back(out.RowAt(i)[0].AsInt64());
+          if (out.RowAt(i)[0].IsNull())
+            ++nulls;
+          else
+            keys.push_back(out.RowAt(i)[0].AsInt64());
       }
       std::ranges::sort(keys);
-      EXPECT_EQ(keys, (std::vector<int64_t>{1, 1, 2}));
+      EXPECT_EQ(nulls, kind == JoinKind::kAnti ? 1U : 0U);
+      EXPECT_EQ(keys, (kind == JoinKind::kSemi ? std::vector<int64_t>{1, 1, 2}
+                                               : std::vector<int64_t>{3}));
     }
   }
 }

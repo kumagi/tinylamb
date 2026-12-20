@@ -2280,7 +2280,11 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept {
   }
   const bool build_only_outer =
       KeepBuildUnmatched(spec) && !KeepProbeUnmatched(spec);
+  // An ordinary anti join can use the same integer membership test. NULL
+  // aware anti joins must also preserve a NULL on the build side.
   return spec.kind == JoinKind::kInner || spec.kind == JoinKind::kSemi ||
+         (!spec.build_left && spec.kind == JoinKind::kAnti &&
+          !spec.residual_predicate) ||
          build_only_outer;
 }
 
