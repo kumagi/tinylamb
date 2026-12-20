@@ -53,14 +53,14 @@ AllTopoReady == \A r \in Ranks : topoReady[r]
 
 StartQuery ==
     /\ curAttempt < MaxAttempt
-    /\ (curAttempt = 0 \/ coordState[curAttempt] \in {"aborted", "ok"})
+    /\ IF curAttempt = 0 THEN TRUE ELSE coordState[curAttempt] \in {"aborted", "ok"}
     /\ (RequireTopologySync => AllTopoReady)
     /\ LET nextA == curAttempt + 1
        IN /\ curAttempt' = nextA
           /\ coordState' = [coordState EXCEPT ![nextA] = "running"]
           /\ rankAttempt' = [r \in Ranks |-> nextA]
           /\ rankDone' = [r \in Ranks |-> FALSE]
-          /\ badTopoStart' = badTopoStart \/ (~AllTopoReady)
+          /\ badTopoStart' = (badTopoStart \/ ~AllTopoReady)
     /\ UNCHANGED <<topoReady, net, delivered, endedFrom, badAttemptPkt>>
 
 CancelOrTimeoutAttempt ==
