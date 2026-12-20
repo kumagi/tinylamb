@@ -483,7 +483,11 @@ struct LambOp {
   // cardinality analysis may turn it into a proof of emptiness.
   size_t planned_rows{}, access_rows{};
   LambOrigin origin{};
-  bool reduced_filter{};
+  // Revalidate R3 against the new inputs when importing a bound program.
+  struct FilterReduction {
+    Expression original, residual;
+  };
+  std::shared_ptr<const FilterReduction> reduced_filter;
   std::shared_ptr<const CosineRangeFilter> vector_range;
   size_t working_set_bytes{};
   std::vector<NamedExpression> columns;

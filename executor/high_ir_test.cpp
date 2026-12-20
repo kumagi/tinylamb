@@ -6285,6 +6285,59 @@ TEST(HighProgramTest, ForwardAndBackwardShrinksCommitOneRevision) {
             std::string::npos);
 }
 
+TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
+  const auto key =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  const auto extra =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(7)));
+  for (bool partial : {false, true}) {
+    HighProgram::Tail nodes(5);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      nodes[i].schema = Input("t")->GetSchema();
+      if (i) nodes[i].inputs = {{i - 1, {}, {}}};
+    }
+    nodes[0].op = HighOp::kDelta;
+    nodes[0].label = "input";
+    nodes[1].op = nodes[3].op = HighOp::kFilter;
+    nodes[1].predicate = key;
+    nodes[2].op = HighOp::kOrder;
+    nodes[2].attrs =
+        LambOrdering{{{{}, true, false, Collation::kBinary, 0}}, 0};
+    const auto original =
+        partial ? BinaryExpressionExp(key, BinaryOperation::kAnd, extra) : key;
+    nodes[3].predicate = original;
+    nodes[4].op = HighOp::kSlice;
+    nodes[4].attrs = LambSlice{2, 0};
+    const HighProgram bound(nodes);
+    ASSERT_SUCCESS(bound.GetStatus());
+    const auto code = bound.Instructions();
+    ASSERT_TRUE(code[3].reduced_filter);
+    ASSERT_EQ(bool(code[2].TopN()), !partial);
+
+    LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+    const auto revised = std::move(edit).Finish();
+
+    ASSERT_SUCCESS(revised.GetStatus());
+    const auto& filter = revised.Instructions()[3];
+    EXPECT_EQ(filter.predicate, original);
+    EXPECT_FALSE(filter.predicate_enforced);
+    EXPECT_FALSE(filter.reduced_filter);
+    EXPECT_TRUE(revised.Instructions()[2].Ordering());
+    EXPECT_FALSE(revised.Cardinality(2).upper_bound);
+
+    HighProgram::Tail replaced(code.begin(), code.end());
+    replaced[3].predicate = extra;
+    const HighProgram changed(std::move(replaced));
+    ASSERT_SUCCESS(changed.GetStatus());
+    EXPECT_EQ(changed.Instructions()[3].predicate, extra);
+    EXPECT_FALSE(changed.Instructions()[3].predicate_enforced);
+    EXPECT_TRUE(changed.Instructions()[2].Ordering());
+  }
+}
+
 TEST(HighProgramTest, SortDemandStopsAtResidualAfterDuplicateRemoval) {
   const auto source = Input("t");
   const auto pred =

@@ -792,6 +792,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(distinct->Readers().capacity(), sizeof(Expression) + 96);
     }
     add(size_t(bool(n.predicate)), sizeof(Expression) + 96);
+    if (n.reduced_filter) add(1, sizeof(LambOp::FilterReduction) + 96);
     add(n.OrderKeyCapacity(), sizeof(HighOrderKey) + 96);
     auto account_scalar = [&](const LambProjectionStage::Item& item) {
       add(item.inputs.capacity(), sizeof(size_t));
@@ -1656,6 +1657,12 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].origin = {0, i};
     auto& node = nodes_[i];
+    if (auto prior = std::move(node.reduced_filter);
+        prior && node.op == HighOp::kFilter) {
+      // An explicitly replaced predicate supersedes the old reduction.
+      if (node.predicate == prior->residual) node.predicate = prior->original;
+      node.predicate_enforced = false;
+    }
     if (auto* top = std::get_if<LambTopN>(&node.attrs); top && top->demand) {
       if (top->demand->original_limit) {
         top->limit = *top->demand->original_limit;
@@ -2105,9 +2112,10 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
   // A later selection's statistics may include a removed predicate.
   for (auto& change : plan.redundant) {
     auto& node = nodes_[change.id];
+    node.reduced_filter = std::make_shared<const LambOp::FilterReduction>(
+        node.predicate, change.predicate);
     node.predicate = std::move(change.predicate);
     node.predicate_enforced = !node.predicate;
-    node.reduced_filter = true;
     changed[change.id] = std::max(changed[change.id], Impact::kRows);
     for (auto use : Users(change.id)) changed[use.user] = Impact::kFilterInput;
   }
@@ -2169,14 +2177,9 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) const {
       // R3 records edits in instruction order. Only a fully discharged
       // filter preserves the requested prefix. A residual can reject
       // arbitrarily many rows, even if its estimated selectivity is 1.
-      // Re-editing a bound region restores its original sort limit.
-      // An already eliminated predicate is still an identity.
-      if (!node.reduced_filter || !node.predicate_enforced || node.predicate) {
-        const auto it =
-            std::ranges::lower_bound(plan.redundant, i, {}, &FilterEdit::id);
-        if (it == plan.redundant.end() || it->id != i || it->predicate)
-          continue;
-      }
+      const auto it =
+          std::ranges::lower_bound(plan.redundant, i, {}, &FilterEdit::id);
+      if (it == plan.redundant.end() || it->id != i || it->predicate) continue;
     } else if (node.op != HighOp::kAlias &&
                !(node.op == HighOp::kMap &&
                  TotalMap(node, nodes_[src].schema))) {

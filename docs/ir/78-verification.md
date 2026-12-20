@@ -85,7 +85,7 @@
 
 ### R3 と R7 の合成
 
-[discharged_filter_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は、ソート済みの各行で全条件が成立するなら、フィルタ後の OFFSET と LIMIT が、先頭の OFFSET + LIMIT 行から OFFSET 行を除いた結果に等しいことを示す。`residual_demand_counterexample` は先頭行が残余条件で除外される反例。条件の評価を省略してよいことは R3 側で検査する。[HighProgramTest](../../executor/high_ir_test.cpp) の `SortDemandPreservesBothOffsetsAcrossSpill` と `SortDemandStopsAtResidualAfterDuplicateRemoval` で、ソート両側の重複述語、二つのオフセット、強制退避と残余条件を検査する。
+[discharged_filter_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は、ソート済みの各行で全条件が成立するなら、フィルタ後の OFFSET と LIMIT が、先頭の OFFSET + LIMIT 行から OFFSET 行を除いた結果に等しいことを示す。`residual_demand_counterexample` は先頭行が残余条件で除外される反例。条件の評価を省略してよいことは R3 側で検査する。[HighProgramTest](../../executor/high_ir_test.cpp) の `SortDemandPreservesBothOffsetsAcrossSpill` と `SortDemandStopsAtResidualAfterDuplicateRemoval` で、ソート両側の重複述語、二つのオフセット、強制退避と残余条件を検査する。さらに同じテスト群の `RewiringSortInputInvalidatesPredicateAndPrefixProofs` は、ソート入力が先行フィルタを迂回するように辺を張り替える。全削除・一部削除の両方で元の述語が復元され、古い上限が消えること、明示的な述語の置換が失われないことを検査する。
 
 ### G2 の先行検証　集合演算と結合の行数
 
