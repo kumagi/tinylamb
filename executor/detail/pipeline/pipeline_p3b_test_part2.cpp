@@ -417,7 +417,7 @@ TEST(PipelineP3bTest, JoinPairMatchesAstOnNullAndArithmeticErrors) {
                           ConstantValueExp(Value(1))));
   ctx.BindResidual(ctx.residual);
   if (BytecodeEnabled()) ASSERT_TRUE(ctx.pair_predicate);
-  BatchExpression::PairEvaluator ast(nullptr), bound(ctx.pair_predicate.get());
+  BatchExpression::RowEvaluator ast(nullptr), bound(ctx.pair_predicate.get());
   const Row left({Value(4)});
 
   for (auto kind : {JoinKind::kInner, JoinKind::kLeftOuter}) {

@@ -31,6 +31,7 @@
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -181,6 +182,7 @@ StatusOr<bool> EvaluateConjunctsTolerant(
     }
     StatusOr<Value> res = eval(conjunct);
     if (!res.HasValue()) {
+      if (BatchExpression::MustAbort(res.GetStatus())) return res.GetStatus();
       if (first_error.ok()) {
         first_error = res.GetStatus();
       }

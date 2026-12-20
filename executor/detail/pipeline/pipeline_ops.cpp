@@ -4669,7 +4669,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
   return false;
 }
 
-BatchExpression::PairEvaluator::PairEvaluator(const BatchExpression* predicate)
+BatchExpression::RowEvaluator::RowEvaluator(const BatchExpression* predicate)
     : binding_(predicate ? &predicate->code_ : nullptr) {
   if (binding_) {
     if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
@@ -4677,27 +4677,35 @@ BatchExpression::PairEvaluator::PairEvaluator(const BatchExpression* predicate)
         required_width_ = std::ranges::max(bound->stage.inputs) + 1;
       values_.resize(bound->stage.program.code.size());
       parents_ = bound->stage.program.ControlParents();
+    } else if (auto* bc = std::get_if<Bytecode>(binding_)) {
+      for (const auto& inst : bc->program->Instructions())
+        if (inst.opcode == BytecodeOp::kLoadColumn)
+          required_width_ = std::max(required_width_, size_t{inst.operand} + 1);
     }
   }
 }
 
-StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
-    const Row& left, const Row& right) {
-  if (!binding_ || left.Count() + right.Count() < required_width_)
+StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
+    const Row& left, const Row* right) {
+  if (!ReadsOnlyPrefix(left.Count() + (right ? right->Count() : 0)))
     return std::nullopt;
   if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
     RETURN_IF_FAIL(
         EvaluateStageLane(*bound, values_, parents_, [&](size_t slot) {
           const auto& value =
-              slot < left.Count() ? left[slot] : right[slot - left.Count()];
+              slot < left.Count() ? left[slot] : (*right)[slot - left.Count()];
           return ScalarCell{.value = &value};
         }));
     return values_.back().Truthy();
   }
   if (auto* bc = std::get_if<Bytecode>(binding_)) {
+    if (!right) {
+      ASSIGN_OR_RETURN(Value, result, TryEvaluateRowAuto(*bc->program, left));
+      return result.Truthy();
+    }
     Value value;
     Status error;
-    switch (bc->program->TryEvaluateRowFast(left, &value, &error, &right)) {
+    switch (bc->program->TryEvaluateRowFast(left, &value, &error, right)) {
       case BytecodeProgram::FastEval::kDone:
         return value.Truthy();
       case BytecodeProgram::FastEval::kError:
@@ -4709,7 +4717,7 @@ StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
   return std::nullopt;
 }
 
-StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
+StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
     const DataChunk& left, size_t lhs, const DataChunk& right, size_t rhs) {
   if (!binding_ || left.ColumnCount() + right.ColumnCount() < required_width_ ||
       lhs >= left.Size() || rhs >= right.Size())

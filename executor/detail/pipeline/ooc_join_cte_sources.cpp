@@ -1935,7 +1935,7 @@ void OocCrossJoinContext::BindResidual(Expression predicate) {
 
 StatusOr<bool> OocCrossJoinContext::PairPasses(
     const Row& left, const Row& right,
-    BatchExpression::PairEvaluator& evaluator) const {
+    BatchExpression::RowEvaluator& evaluator) const {
   if (pair_predicate && left.Count() == left_width &&
       right.Count() == right_width) {
     auto match = evaluator.Match(left, right);
@@ -2335,7 +2335,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
     pw.eof = true;
     return false;
   }
-  BatchExpression::PairEvaluator evaluator(cross_ctx_->pair_predicate.get());
+  BatchExpression::RowEvaluator evaluator(cross_ctx_->pair_predicate.get());
   size_t evals = 1;
   while (out->Size() < max_rows) {
     if (!pw.has_cur_left) {
@@ -2533,7 +2533,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       release_left();
     }
   };
-  BatchExpression::PairEvaluator evaluator(cross_ctx_->pair_predicate.get());
+  BatchExpression::RowEvaluator evaluator(cross_ctx_->pair_predicate.get());
   auto handle_pair = [&](LeftEntry& le, const Row& rr,
                          uint64_t gidx) -> Status {
     ASSIGN_OR_RETURN(bool, ok, cross_ctx_->PairPasses(le.row, rr, evaluator));
@@ -3000,7 +3000,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
     has_cur_left_ = false;
     right_phase_ = RightScanPhase::kIdle;
   };
-  BatchExpression::PairEvaluator evaluator(cross_ctx_->pair_predicate.get());
+  BatchExpression::RowEvaluator evaluator(cross_ctx_->pair_predicate.get());
   auto eval_and_emit = [&](const DataChunk& right,
                            size_t row) -> StatusOr<bool> {
     std::optional<bool> match;

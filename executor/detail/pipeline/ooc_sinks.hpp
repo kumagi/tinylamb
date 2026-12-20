@@ -1947,7 +1947,7 @@ struct OocCrossJoinContext {
   void BindResidual(Expression predicate);
   [[nodiscard]] StatusOr<bool> PairPasses(
       const Row& left, const Row& right,
-      BatchExpression::PairEvaluator& evaluator) const;
+      BatchExpression::RowEvaluator& evaluator) const;
   bool prefer_bnl{false};
   size_t budget_bytes{0};
   size_t block_size_hint{1024};

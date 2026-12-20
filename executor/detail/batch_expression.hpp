@@ -45,11 +45,19 @@ class BatchExpression {
   // Worker-local workspace for one pull. It borrows a single immutable
   // binding, never the rows or selections. An empty verdict requests AST
   // fallback; an error remains available for the join's suppression policy.
-  class PairEvaluator {
+  class RowEvaluator {
    public:
-    explicit PairEvaluator(const BatchExpression* predicate);
+    explicit RowEvaluator(const BatchExpression* predicate);
+    [[nodiscard]] bool ReadsOnlyPrefix(size_t width) const {
+      return binding_ && !std::holds_alternative<std::monostate>(*binding_) &&
+             required_width_ <= width;
+    }
+    [[nodiscard]] StatusOr<std::optional<bool>> Match(
+        const Row& left, const Row* right = nullptr);
     [[nodiscard]] StatusOr<std::optional<bool>> Match(const Row& left,
-                                                      const Row& right);
+                                                      const Row& right) {
+      return Match(left, &right);
+    }
     [[nodiscard]] StatusOr<std::optional<bool>> Match(const DataChunk& left,
                                                       size_t lhs,
                                                       const DataChunk& right,

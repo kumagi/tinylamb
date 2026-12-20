@@ -361,6 +361,59 @@ TEST_F(ExecutorTest, IndexOnlyResidualFailureDiscardsPartialBatch) {
   EXPECT_EQ(scan.GetStatus(), status);
 }
 
+TEST_F(ExecutorTest, IndexOnlyArithmeticRespectsIncludeAndWhereSuppression) {
+  auto seed = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, table,
+      rs_->CreateTable(
+          seed, Schema("IndexOperands", {Column("v", ValueType::kInt64),
+                                         Column("k", ValueType::kInt64)})));
+  for (int k : {0, 1}) {
+    for (const auto& v : {Value(0), Value(2), Value(), Value(4), Value(8)}) {
+      ASSERT_SUCCESS(table.Insert(seed.txn_, Row({v, Value(k)})).GetStatus());
+    }
+  }
+  ASSERT_SUCCESS(
+      rs_->CreateIndex(seed, "IndexOperands",
+                       IndexSchema("kv", {1}, {0}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(seed.PreCommit());
+  auto reader = rs_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, current, rs_->GetTable(reader, "IndexOperands"));
+  using enum BinaryOperation;
+  const auto num = [](int i) { return ConstantValueExp(Value(i)); };
+  const auto k = ColumnValueExp("k"), v = ColumnValueExp("v");
+  const auto key = BinaryExpressionExp(BinaryExpressionExp(k, kAdd, num(1)),
+                                       kEquals, num(2));
+  const auto ratio = BinaryExpressionExp(
+      BinaryExpressionExp(num(8), kDivide, v), kGreaterThan, num(1));
+  const auto nonzero = BinaryExpressionExp(v, kNotEquals, num(0));
+
+  auto check = [&](const Expression& where, std::vector<Row> expected) {
+    for (bool ascending : {true, false}) {
+      IndexOnlyScan scan(reader.txn_, current, current.GetIndex(0), Value(),
+                         Value(), ascending, where, current.GetSchema());
+      DataChunk batch;
+      std::vector<Row> actual;
+      while (scan.NextBatch(&batch, 1)) actual.push_back(batch.RowAt(0));
+
+      ASSERT_SUCCESS(scan.GetStatus());
+      EXPECT_TRUE(std::is_permutation(actual.begin(), actual.end(),
+                                      expected.begin(), expected.end()));
+    }
+  };
+
+  // Index output is (k, v), the reverse of the table. Only the key-only
+  // verdict may survive across single-row pulls within a duplicate list.
+  check(key, {Row({Value(1), Value(0)}), Row({Value(1), Value(2)}),
+              Row({Value(1), Value()}), Row({Value(1), Value(4)}),
+              Row({Value(1), Value(8)})});
+  for (const auto& payload : {BinaryExpressionExp(ratio, kAnd, nonzero),
+                              BinaryExpressionExp(nonzero, kAnd, ratio)}) {
+    check(BinaryExpressionExp(key, kAnd, payload),
+          {Row({Value(1), Value(2)}), Row({Value(1), Value(4)})});
+  }
+}
+
 TEST_F(ExecutorTest, IndexOnlyKeyPredicatesKeepMultiplicityAndIncludeVersions) {
   auto seed = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(

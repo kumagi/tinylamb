@@ -74,27 +74,16 @@ IndexOnlyScan::IndexOnlyScan(
   constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
                    cond_->AsConstantValue().GetValue().Truthy();
   key_only_condition_ = nonunique_keys_ && !cond_conjuncts_.empty();
-  for (const auto& conjunct : cond_conjuncts_) {
-    if (!conjunct) {
-      continue;
-    }
-    auto program = BytecodeEnabled() ? BytecodeCompiler::CompileRowCached(
-                                           conjunct, output_schema_)
-                                     : std::nullopt;
-    // A context-free program is deterministic over its input cells. Reuse
-    // its predicate verdict within one duplicate-key value list only when
-    // every loaded cell belongs to the key, never to an INCLUDE payload.
-    if (!program) {
-      key_only_condition_ = false;
-    } else {
-      for (const auto& instruction : program->Instructions()) {
-        if (instruction.opcode == BytecodeOp::kLoadColumn &&
-            instruction.operand >= key_schema_.ColumnCount()) {
-          key_only_condition_ = false;
-        }
-      }
-    }
-    cond_programs_.push_back(std::move(program));
+  cond_programs_.reserve(cond_conjuncts_.size());
+  for (const auto& conjunct : cond_conjuncts_)
+    if (conjunct) cond_programs_.emplace_back(conjunct, output_schema_);
+
+  // Evaluators borrow immutable bindings. Only key-dependent verdicts can
+  // survive a change of INCLUDE payload within the same duplicate list.
+  evaluators_.reserve(cond_programs_.size());
+  for (const auto& program : cond_programs_) {
+    auto& evaluator = evaluators_.emplace_back(&program);
+    key_only_condition_ &= evaluator.ReadsOnlyPrefix(key_schema_.ColumnCount());
   }
 }
 
@@ -206,10 +195,11 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
       size_t predicate_index = 0;
       StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
-          cond_conjuncts_, [&](const Expression& conjunct) {
-            const auto& program = cond_programs_[predicate_index++];
-            return program ? TryEvaluateRowAuto(*program, dst)
-                           : conjunct->TryEvaluate(dst, output_schema_);
+          cond_conjuncts_, [&](const Expression& conjunct) -> StatusOr<Value> {
+            ASSIGN_OR_RETURN(std::optional<bool>, verdict,
+                             evaluators_[predicate_index++].Match(dst));
+            if (verdict) return Value(static_cast<int64_t>(*verdict));
+            return conjunct->TryEvaluate(dst, output_schema_);
           });
       if (!pass.HasValue()) {
         return fail_batch(pass.GetStatus());

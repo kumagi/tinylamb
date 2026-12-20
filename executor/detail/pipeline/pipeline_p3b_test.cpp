@@ -185,7 +185,7 @@ TEST(PipelineP3bTest, CrossPairsUseIndependentSelectionsAndOrderedReplay) {
   left.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 0});
   right.SetSelection(std::array<uint32_t, 4>{0, 1, 1, 1});
 
-  BatchExpression::PairEvaluator evaluator(cross->pair_predicate.get());
+  BatchExpression::RowEvaluator evaluator(cross->pair_predicate.get());
   for (size_t i = 0; i < left.Size(); ++i) {
     ASSIGN_OR_ASSERT_FAIL(std::optional<bool>, selected,
                           evaluator.Match(left, i, right, i));
@@ -198,7 +198,7 @@ TEST(PipelineP3bTest, CrossPairsUseIndependentSelectionsAndOrderedReplay) {
 
   auto reversed = CrossResidual(BinaryExpressionExp(root, kAnd, positive));
   ASSERT_TRUE(reversed->pair_predicate);
-  BatchExpression::PairEvaluator strict(reversed->pair_predicate.get());
+  BatchExpression::RowEvaluator strict(reversed->pair_predicate.get());
   EXPECT_EQ(strict.Match(left, 0, right, 0).GetStatus(),
             Status::kInvalidArgument);
   ASSIGN_OR_ASSERT_FAIL(
@@ -214,7 +214,7 @@ TEST(PipelineP3bTest, CrossPairKeepsBytecodeForBareRightColumn) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   auto cross = CrossResidual(ColumnValueExp("y"));
   ASSERT_TRUE(cross->pair_predicate);
-  BatchExpression::PairEvaluator evaluator(cross->pair_predicate.get());
+  BatchExpression::RowEvaluator evaluator(cross->pair_predicate.get());
   const Row left({Value(0)});
 
   ASSIGN_OR_ASSERT_FAIL(std::optional<bool>, hit,

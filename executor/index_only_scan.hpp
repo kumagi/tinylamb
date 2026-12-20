@@ -5,8 +5,8 @@
 
 #include <vector>
 
+#include "executor/detail/batch_expression.hpp"
 #include "executor_base.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "type/schema.hpp"
@@ -56,7 +56,8 @@ class IndexOnlyScan : public ExecutorBase {
   // semantics (executor/detail/scan_filter.hpp) so conjunct order is not
   // observable.
   std::vector<Expression> cond_conjuncts_;
-  std::vector<std::optional<BytecodeProgram>> cond_programs_;
+  std::vector<BatchExpression> cond_programs_;
+  std::vector<BatchExpression::RowEvaluator> evaluators_;
   bool key_only_condition_{false};
   std::optional<size_t> condition_key_generation_;
   bool condition_key_passed_{false};

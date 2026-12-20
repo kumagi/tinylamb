@@ -858,6 +858,22 @@ TEST(ScanFilterTest, EvaluateConjunctsTolerantSuppressesSiblingErrorsOnReject) {
   EXPECT_FALSE(surfaced.HasValue());
 }
 
+TEST(ScanFilterTest, RejectingSiblingCannotHideResourceOrCancellationErrors) {
+  const auto first = ConstantValueExp(Value(1));
+  const auto reject = ConstantValueExp(Value(0));
+  for (const auto code : {StatusCode::kQueryCanceled, StatusCode::kTooBigData,
+                          StatusCode::kMemoryLimitExceeded}) {
+    const auto result = EvaluateConjunctsTolerant(
+        {first, reject}, [&](const Expression& e) -> StatusOr<Value> {
+          if (e == first) return Status(code, "aborted");
+          return Value(0);
+        });
+
+    ASSERT_FALSE(result.HasValue());
+    EXPECT_EQ(result.GetStatus().GetCode(), code);
+  }
+}
+
 TEST(ScanFilterTest, BuildIntegerPeeksRemapsProjectedColumns) {
   const Schema full_schema = MakeTestSchema();
   const Schema projected_schema(
