@@ -2458,7 +2458,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
     if (st->Rows() == 0) {
       if (const auto tlcs = tbl->GetBackingTlcsStore();
-          tlcs != nullptr && tlcs->TotalRows() > 0 &&
+          tlcs != nullptr && tlcs->TotalRows() >= 64 &&
           tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
           !tlcs->SerializedColumnStats().empty()) {
         if (auto decoded = DecodeTlcsColumnStats(
