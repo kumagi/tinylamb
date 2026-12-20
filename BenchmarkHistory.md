@@ -6,6 +6,25 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Shared row evaluation for index and parallel scan filters
+
+Native TPC-H SF1, `cd4b5be2` → `46b0dfce`, CPUs 0–7. ABBA and BAAB with
+one cold and three warm rounds per process. Totals sum the medians of 12
+warm `ms - prepare_ms` samples per query including collection. Ratios are
+candidate / baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2079.5 → 2084.3 | 1.002 | 1.001 | 1.011 | 8 | 1.003 | 1483660 → 1483264 |
+| 8 | 346.1 → 343.8 | 0.994 | 0.996 | 1.015 | 15 | 0.996 | 1442048 → 1444036 |
+
+Both gates passed, zero reported spill and no ordered row differences at
+1e-8 floating tolerance. Scaling went from 6.01× to 6.06×. The 8T change
+reversed direction between orders (1.011× vs 0.977× geomean). Compact
+six-case SQL sessions slowed down in both orders, with geomeans of 1.01×
+and 1.03× at 1T, 1.03× and 1.04× at 8T. The largest slowdown was 1.11×
+for scan_filter_agg. These runs do not establish an index scan speedup.
+
 ## 2026-12-21 — String stages and multi-column RLE reduction
 
 Native TPC-H SF1, `6fb9896c` → `cd4b5be2`, CPUs 0–7. ABBA and BAAB
