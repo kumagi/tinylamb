@@ -202,20 +202,30 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
   if (chunk->ColumnCount() != types.size()) {
     return InvalidArg(kColCountErr);
   }
-  size_t c = 0;
-  while (
-      c < types.size() &&
-      (types[c] == ValueType::kNull || chunk->ColumnAt(c).Type() == types[c]) &&
-      (c >= output_schema.ColumnCount() ||
-       output_schema.GetColumn(c).GetCollation() == 0 ||
-       chunk->ColumnAt(c).Type() != ValueType::kVarChar ||
-       static_cast<uint8_t>(chunk->ColumnAt(c).ColumnCollation()) ==
-           output_schema.GetColumn(c).GetCollation())) {
-    ++c;
+  // An untyped NULL vector can adopt its resolved type without boxing
+  // the other columns or changing physical row indices and selections.
+  bool needs_values = false;
+  for (size_t c = 0; c < types.size(); ++c) {
+    auto& col = chunk->ColumnAt(c);
+    if (col.Type() == ValueType::kNull && !col.IsHeterogeneous() &&
+        types[c] != ValueType::kNull) {
+      ColumnVector typed(types[c], chunk->PhysicalSize());
+      if (c < output_schema.ColumnCount()) {
+        typed.SetUnsigned(output_schema.GetColumn(c).IsUnsigned());
+      }
+      typed.AppendNullBatch(chunk->PhysicalSize());
+      col = std::move(typed);
+    }
+    if ((types[c] != ValueType::kNull && col.Type() != types[c]) ||
+        (col.Type() == ValueType::kVarChar && c < output_schema.ColumnCount() &&
+         output_schema.GetColumn(c).GetCollation() != 0 &&
+         static_cast<uint8_t>(col.ColumnCollation()) !=
+             output_schema.GetColumn(c).GetCollation())) {
+      needs_values = true;
+      break;
+    }
   }
-  if (c == types.size()) {
-    return Status::kSuccess;
-  }
+  if (!needs_values) return Status::kSuccess;
   Schema coerced_schema = output_schema;
   if (coerced_schema.ColumnCount() == types.size()) {
     std::vector<Column> cols;

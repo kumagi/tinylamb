@@ -861,6 +861,34 @@ TEST(PipelineP3bTest, SetGroupsRetainCountsAcrossSpillAndBatchBoundaries) {
   }
 }
 
+TEST(PipelineP3bTest, UnionAllResolvesNullColumnsWithoutRebuildingPayload) {
+  const Schema input("n", {Column("key", ValueType::kInt64),
+                           Column("data", ValueType::kNull)});
+  const Schema output("o", {Column("key", ValueType::kInt64),
+                            Column("data", ValueType::kVarChar)});
+  auto source = std::make_shared<RowVectorSource>(
+      std::vector<Row>{Row({Value(1), Value()}), Row({Value(2), Value()})});
+  OocConcatSource concat({{.source = source, .operators = {}, .schema = input},
+                          {.source = std::make_shared<RowVectorSource>(
+                               std::vector<Row>{Row({Value(3), Value("abc")})}),
+                           .operators = {},
+                           .schema = output}},
+                         output);
+  DataChunk batch;
+
+  ASSERT_EQ(concat.Open(nullptr), Status::kSuccess);
+  auto first = concat.NextBatch(nullptr, &batch, 2);
+  ASSERT_TRUE(first.HasValue() && first.Value());
+  ASSERT_EQ(batch.Size(), 2U);
+  EXPECT_EQ(batch.ColumnAt(1).Type(), ValueType::kVarChar);
+  EXPECT_EQ(batch.RowAt(0), Row({Value(1), Value()}));
+  EXPECT_EQ(batch.RowAt(1), Row({Value(2), Value()}));
+
+  auto second = concat.NextBatch(nullptr, &batch, 2);
+  ASSERT_TRUE(second.HasValue() && second.Value());
+  EXPECT_EQ(batch.RowAt(0), Row({Value(3), Value("abc")}));
+}
+
 TEST(PipelineP3bTest, SetOperationsAcceptEntirelyNullColumns) {
   const Schema schema("n", {Column("x", ValueType::kNull)});
   auto input_stream = [&] {
