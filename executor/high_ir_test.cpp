@@ -1748,14 +1748,15 @@ TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
       EXPECT_EQ(
           item->program.code.back(),
           (LambScalar::Inst{LambScalar::Kind::kUnary, 0, 0, {}, type, op}));
-      ASSERT_EQ(filter.has_value(), type == ValueType::kInt64);
-      if (filter && item->program.IsPredicate()) {
+      ASSERT_TRUE(filter);
+      if (item->program.IsPredicate()) {
         EXPECT_EQ(*filter->predicate, *item);
-      } else if (filter) {
+      } else {
         const auto& predicate = filter->predicate->program;
         ASSERT_TRUE(predicate.IsPredicate());
         ASSERT_EQ(predicate.code.size(), 4U);
         EXPECT_EQ(predicate.code[1], item->program.code[1]);
+        EXPECT_EQ(predicate.code[2].type, type);
         EXPECT_EQ(predicate.code.back().op, BinaryOperation::kNotEquals);
       }
 
@@ -1917,6 +1918,63 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       EXPECT_EQ(result.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
     }
   }
+}
+
+TEST(HighProgramTest, CaseIfAndFilterUseTheSameValueTruthiness) {
+  using enum ValueType;
+  const auto condition = ColumnValueExp("t.c");
+  const auto one = ConstantValueExp(Value(1));
+  const auto zero = ConstantValueExp(Value(0));
+  const auto checked = BinaryExpressionExp(one, BinaryOperation::kModulo,
+                                           ColumnValueExp("t.divisor"));
+  const auto choose = CaseExpressionExp({{condition, one}}, zero);
+  const auto guarded = FunctionCallExp("if", {condition, checked, one});
+  const std::vector<uint32_t> order{3, 0, 2, 1, 4, 3};
+  const auto check = [&](ValueType type, Value a, Value b, Value c) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const Schema schema("t", {Column("c", type), Column("divisor", kInt64)});
+    DataChunk input(schema);
+    input.Append(Row({Value(), Value(0)}));
+    input.Append(Row({a, Value(a.Truthy() ? 1 : 0)}));
+    input.Append(Row({b, Value(b.Truthy() ? 1 : 0)}));
+    input.Append(Row({c, Value(1)}));
+    input.Append(Row({c, Value(0)}));
+
+    CheckBuiltinStage(schema, input, choose, order, {});
+    CheckBuiltinStage(schema, input, guarded, {3, 0, 2, 1, 3}, {4});
+    LambLiteralFrame literals;
+    const auto filter = LambFilterStage::Match(condition, schema, &literals);
+    ASSERT_TRUE(filter);
+    LambProjectionStage::Bound bound{*filter->predicate, literals, {}};
+    ASSERT_TRUE(bound.stage.program.IsPredicate());
+    input.SetSelection(order);
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                            bound.Evaluate(input, schema, &attempted));
+
+      EXPECT_EQ(attempted, jit);
+      ASSERT_EQ(flags.Size(), input.Size());
+      for (size_t i = 0; i < input.Size(); ++i)
+        EXPECT_EQ(flags.ValueAt(i).Truthy(), input.RowAt(i)[0].Truthy()) << i;
+    }
+  };
+
+  check(kInt64, Value(0), Value(2), Value(INT64_MIN));
+  check(kDouble, Value(0.0), Value(-0.0),
+        Value(std::numeric_limits<double>::quiet_NaN()));
+  check(kNumeric, Value::Numeric(Numeric128::Zero(7)),
+        Value::Numeric(Numeric128::FromInt64(1, 3)),
+        Value::Numeric(Numeric128::FromInt64(-1, 3)));
+  check(kVarChar, Value(""), Value("false"), Value("0"));
+  check(kBytes, Value::Bytes(""), Value::Bytes("false"), Value::Bytes("0"));
+  check(kDate, Value::DateFromDays(0), Value::DateFromDays(-1),
+        Value::DateFromDays(1));
 }
 
 TEST(HighProgramTest, NumericOperandsKeepEveryDigitAndScale) {

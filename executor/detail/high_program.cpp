@@ -91,6 +91,41 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
            !dynamic_cast<const ParameterSlot*>(e.get()) &&
            e->AsConstantValue().GetValue().IsNull();
   };
+  // Only selection and conditional arms use Value::Truthy. Keep the strict
+  // SQL boolean checks on AND, OR, NOT and IS TRUE. UNKNOWN takes the same
+  // path as false at these consumers, but must not swallow a child error.
+  auto condition = [&](auto&& emit, const Expression& test) {
+    using enum LambScalar::Kind;
+    if (null_literal(test)) {
+      if (code.size() >= UINT32_MAX) return false;
+      code.push_back({kNull});
+    } else if (!emit(emit, test)) {
+      return false;
+    }
+    if (LambScalar::Predicate(code.back())) return true;
+    if (code.size() >= UINT32_MAX) return false;
+    const auto root = static_cast<uint32_t>(code.size() - 1);
+    const auto type = code.back().type;
+    if (type == ValueType::kDate || LambScalar::SliceInput(type)) {
+      code.push_back(
+          {kUnary, root, 0, {}, ValueType::kInt64, UnaryOperation::kIsNotNull});
+      return true;
+    }
+    if ((type != ValueType::kInt64 && type != ValueType::kDouble &&
+         type != ValueType::kNumeric) ||
+        code.size() > UINT32_MAX - 2)
+      return false;
+    // NUMERIC compares exactly with integer zero. Floating inequality
+    // accepts NaN and rejects both signs of zero.
+    code.push_back({kLiteral,
+                    static_cast<uint32_t>(literals.size()),
+                    0,
+                    {},
+                    type == ValueType::kDouble ? type : ValueType::kInt64});
+    literals.push_back(0);
+    code.push_back({kBinary, root, root + 1, BinaryOperation::kNotEquals});
+    return true;
+  };
   // Emit in SQL evaluation order. In particular, a NULL sibling cannot
   // suppress an earlier overflowing intermediate.
   auto emit = [&](auto&& self, const Expression& expr) -> bool {
@@ -337,11 +372,10 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       auto last = [&] { return static_cast<uint32_t>(code.size() - 1); };
       std::vector<LambScalar::Inst> merges;
       auto when = [&](const Expression& test, const Expression& value) {
-        if (!self(self, test) || !LambScalar::Predicate(code.back()))
-          return false;
-        const auto condition = last();
+        if (!condition(self, test)) return false;
+        const auto predicate = last();
         if (!arm(value)) return false;
-        merges.push_back({kSelect, condition, last()});
+        merges.push_back({kSelect, predicate, last()});
         return true;
       };
       if (!call) {
@@ -400,19 +434,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     }
     return true;
   };
-  if (!emit(emit, expression)) return {};
-  if (!output && !item.program.IsPredicate()) {
-    // IS TRUE rejects integers outside {0,1}. Filter consumers instead
-    // accept every nonzero integer and drop UNKNOWN at selection time.
-    if (code.back().type != ValueType::kInt64 || code.size() > UINT32_MAX - 2)
-      return {};
-    const auto root = static_cast<uint32_t>(code.size() - 1);
-    code.push_back(
-        {LambScalar::Kind::kLiteral, static_cast<uint32_t>(literals.size())});
-    literals.push_back(0);
-    code.push_back({LambScalar::Kind::kBinary, root, root + 1,
-                    BinaryOperation::kNotEquals});
-  }
+  if (!(output ? emit(emit, expression) : condition(emit, expression)))
+    return {};
   if (!item.program.Valid()) return {};
   PackTextLiterals(literals, text);
   for (const auto& [slot, number] : decimals) {

@@ -138,7 +138,7 @@
 
 **W2.3 の型付き NULL**。静的な NULL を単独の射影と固定幅の複数出力 DAG で受け付ける。[射影の試験](../../executor/high_ir_test.cpp) で入力選択・重複・型・パラメータを、[LLVM の試験](../../expression/jit_test.cpp) で先行する検査付き演算の到達性とエラーを確認する。型が確定していない NULL と、日時などの意味を持つ文字列は対象外。
 
-**W2.3 の移行状況**。HighProgram と BatchExpression のフィルタ束縛を [同じ判定](../../executor/detail/high_program.cpp) に統一した。符号付き整数の列・定数・計算結果を条件にする場合は、既存の比較命令で非零を判定する。[バッチ評価](../../executor/executor_extra_test.cpp) と [結合残余条件](../../executor/detail/pipeline/pipeline_p3b_test.cpp) で確認する。未対応の型・関数は引き続き VM または AST で評価する。W2.2 と撤去条件が揃うまで VM は残す。
+**W2.3 の移行状況**。HighProgram と BatchExpression のフィルタ束縛を [同じ判定](../../executor/detail/high_program.cpp) に統一した。CASE・IF とフィルタの条件を共通化し、既存の比較と NULL 判定で数値・日付・文字列の真偽を判定する。[CaseIfAndFilterUseTheSameValueTruthiness](../../executor/high_ir_test.cpp) で NaN、符号付きゼロ、空の文字列とバイト列、非選択枝のエラーを照合する。[バッチ評価](../../executor/executor_extra_test.cpp) と [結合残余条件](../../executor/detail/pipeline/pipeline_p3b_test.cpp) で確認する。未対応の型・関数は引き続き VM または AST で評価する。W2.2 と撤去条件が揃うまで VM は残す。
 
 固定長の非 NULL 定数も射影の出力にできる。数値の複数出力で末尾が定数でもフィルタとの融合を維持する。[FixedLiteralOutputsRebindIndependentlyWithoutRowInputs](../../executor/high_ir_test.cpp) で選択行の重複、負のゼロ、DATE と、同じ値だった二つの定数を個別に再束縛できることを確認する。
 
