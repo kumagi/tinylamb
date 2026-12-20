@@ -4015,4 +4015,57 @@ TEST(CascadesTest, SelfJoinOccurrenceQualifiedLogicalProperties) {
   EXPECT_FALSE(pb.IsUniqueOn({"b.u"}));
 }
 
+TEST(CascadesTest, GroupJoinEliminatesOuterAggregationOnUniqueJoinKey) {
+  auto run_group_join = [](bool dim_is_pk) {
+    Schema dim_sc("dim", {Column(ColumnName("dim", "id"), ValueType::kInt64,
+                                 dim_is_pk ? Constraint(Constraint::kPrimaryKey)
+                                           : Constraint())});
+    Schema fact_sc("fact",
+                   {Column(ColumnName("fact", "dim_id"), ValueType::kInt64),
+                    Column(ColumnName("fact", "v"), ValueType::kInt64)});
+    Memo memo;
+    (void)memo.TryBuild({"dim", "fact"});
+    memo.SetTableSchemas({{"dim", dim_sc}, {"fact", fact_sc}});
+    const GroupId gd = memo.EnsureGroup({"dim"});
+    const GroupId gf = memo.EnsureGroup({"fact"});
+    memo.DeriveLogicalProperties(gd);
+    memo.DeriveLogicalProperties(gf);
+    const GroupId gj = memo.EnsureDerivedGroup({"dim", "fact"}, "j");
+    memo.AddExpression(
+        gj,
+        LogicalExpression{.operation = LogicalOperator::kJoin,
+                          .children = {gd, gf},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("dim", "id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("fact", "dim_id")))});
+    const GroupId root = memo.EnsureDerivedGroup({"dim", "fact"}, "agg");
+    memo.AddExpression(
+        root,
+        LogicalExpression{
+            .operation = LogicalOperator::kAggregation,
+            .children = {gj},
+            .target_list = {{"id", ColumnValueExp(ColumnName("dim", "id"))},
+                            {"s",
+                             AggregateExpressionExp(
+                                 AggregationType::kSum,
+                                 ColumnValueExp(ColumnName("fact", "v")))}},
+            .grouping_sets = {ColumnValueExp(ColumnName("dim", "id"))}});
+    SearchEngine eng(std::move(memo), RuleSet::Default());
+    eng.Explore(root);
+    bool found_group_join = false;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if (e.operation == LogicalOperator::kProjection &&
+          e.children.size() == 1 &&
+          eng.GetMemo().Get(e.children[0]).tag.starts_with("group_join:")) {
+        found_group_join = true;
+      }
+    }
+    return found_group_join;
+  };
+
+  EXPECT_TRUE(run_group_join(true));
+  EXPECT_FALSE(run_group_join(false));
+}
+
 }  // namespace tinylamb::cascades

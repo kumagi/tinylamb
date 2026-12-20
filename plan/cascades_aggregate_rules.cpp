@@ -486,6 +486,129 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   ForEachOp<true>(m, in_id, Op::kOuterJoin, 2, visit_join);
 }
 
+// GroupJoin: Aggregation(Join(L, R, L.k = R.k)) where L.k is unique on L,
+// grouping keys are {L.k}, and all aggregates depend only on R (or COUNT(*)),
+// transforms directly into Projection(Join(L, Aggregation(R, group_by={R.k})))
+// eliminating the outer Aggregation completely.
+void GroupJoinOverUniqueKey(const Bindings& bd, Memo& m, GId g,
+                            const LE& expr) {
+  const GId in_id = bd.at("input");
+  if (expr.target_list.empty() || HasPred(expr) ||
+      expr.grouping_sets.size() != 1 || in_id == g ||
+      Tagged(m, g, "group_join_pre_agg:") || Tagged(m, in_id, "group_join:")) {
+    return;
+  }
+  const Expr& gk_expr = expr.grouping_sets.front();
+  if (!IsCol(gk_expr)) {
+    return;
+  }
+  const Col gk = ColOf(gk_expr);
+  if (gk.schema.empty()) {
+    return;
+  }
+
+  RuleBuilder b(m, g);
+  ForEachOp<true>(m, in_id, Op::kJoin, 2, [&](const LE& j) {
+    if (!j.predicate || !*j.predicate ||
+        !SafePlannerExpression(m, *j.predicate)) {
+      return;
+    }
+    const auto conjs = SplitConjuncts(*j.predicate);
+    if (conjs.size() != 1) {
+      return;
+    }
+    const auto eq = MatchColEq(conjs.front());
+    if (!eq || eq->first.schema.empty() || eq->second.schema.empty()) {
+      return;
+    }
+    const GId l_id = j.children[0], r_id = j.children[1];
+    const StrVec& lv = m.Get(l_id).relations;
+    const StrVec& rv = m.Get(r_id).relations;
+    const StrSet lr = RelSet(lv), rr = RelSet(rv);
+    const auto& [c1, c2] = *eq;
+    const bool c1_in_l = lr.contains(c1.schema) && rr.contains(c2.schema);
+    const bool c2_in_l = lr.contains(c2.schema) && rr.contains(c1.schema);
+    if (!c1_in_l && !c2_in_l) {
+      return;
+    }
+    const Col l_key = c1_in_l ? c1 : c2;
+    const Col r_key = c1_in_l ? c2 : c1;
+    int dim_side = -1;
+    if (gk == l_key &&
+        m.Get(l_id).logical_properties.IsUniqueOn({l_key.ToString()})) {
+      dim_side = 0;
+    } else if (gk == r_key &&
+               m.Get(r_id).logical_properties.IsUniqueOn({r_key.ToString()})) {
+      dim_side = 1;
+    }
+    if (dim_side < 0) {
+      return;
+    }
+    const GId dim_id = dim_side == 0 ? l_id : r_id;
+    const GId agg_id = dim_side == 0 ? r_id : l_id;
+    const Col& dim_key = dim_side == 0 ? l_key : r_key;
+    const Col& agg_key = dim_side == 0 ? r_key : l_key;
+    const StrVec& agg_rels = m.Get(agg_id).relations;
+    const StrSet agg_rel_set = RelSet(agg_rels);
+
+    TVec pre_tgts;
+    pre_tgts.emplace_back(agg_key.name, ColumnValueExp(agg_key));
+    TVec proj_tgts;
+    proj_tgts.reserve(expr.target_list.size());
+    size_t agg_idx = 0;
+    for (const NE& tgt : expr.target_list) {
+      if (!tgt.expression) {
+        return;
+      }
+      if (IsCol(tgt.expression) && ColOf(tgt.expression) == dim_key) {
+        proj_tgts.emplace_back(tgt.name.empty() ? dim_key.name : tgt.name,
+                               tgt.expression);
+        continue;
+      }
+      if (tgt.expression->Type() != Tag::kAggregateExp) {
+        return;
+      }
+      const auto& ae = tgt.expression->AsAggregateExpression();
+      if (ae.Distinct() || !SimpleAgg(ae)) {
+        return;
+      }
+      const auto at = ae.GetType();
+      if (at != AT::kCount && at != AT::kSum && at != AT::kMin &&
+          at != AT::kMax) {
+        return;
+      }
+      if (ae.Child() != nullptr) {
+        for (const Col& tc : ae.Child()->TouchedColumns()) {
+          if (tc.schema.empty() || !agg_rel_set.contains(tc.schema)) {
+            return;
+          }
+        }
+      }
+      const std::string alias =
+          tgt.name.empty() ? "$gj_" + std::to_string(agg_idx++) : tgt.name;
+      pre_tgts.emplace_back(alias, tgt.expression);
+      proj_tgts.emplace_back(alias, ColumnValueExp(Col("", alias)));
+    }
+
+    const GId pre_agg =
+        b.Derive(agg_rels,
+                 "group_join_pre_agg:" + std::to_string(agg_id) + ":" +
+                     agg_key.ToString(),
+                 {.operation = Op::kAggregation,
+                  .children = {agg_id},
+                  .target_list = std::move(pre_tgts),
+                  .grouping_sets = {ColumnValueExp(agg_key)}},
+                 {in_id, agg_id}, true);
+    const GId gj = DeriveSideJoin(b, m.Get(in_id).relations,
+                                  "group_join:", dim_side == 0 ? 1 : 0, pre_agg,
+                                  dim_id, j.predicate, {in_id});
+    b.Emit(LE{.operation = Op::kProjection,
+              .children = {gj},
+              .target_list = std::move(proj_tgts),
+              .output_schema = expr.output_schema});
+  });
+}
+
 bool HasDisjointUnionTag(const std::vector<Col>& gkeys, const StrVec& ucols,
                          const std::vector<TVec>& btgts) {
   return rg::any_of(gkeys, [&](const Col& key) {
@@ -1362,6 +1485,7 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("having_extremum_bound_pushdown", sa, &HavingExtremumPush);
   add("outer_to_inner_join_on_null_rejecting_having", sa, &OuterToInnerHaving);
   add("eager_aggregation_over_join", ai, &EagerAggOverJoin);
+  add("group_join_over_unique_key", ai, &GroupJoinOverUniqueKey);
   add("disjoint_union_group_by_bypass", ai, &DisjointUnionAggBypass);
   add("outer_to_anti_join_through_inner_join", Selection(in), &OuterToAntiThru);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);

@@ -1384,10 +1384,48 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     }
   }
   double total = 1.0;
+  double pk_eq_sel = 1.0;
+  bool has_pk_eq = false;
+  std::vector<double> non_pk_sels;
+  non_pk_sels.reserve(col_groups.size());
   for (const auto& [col, atoms] : col_groups) {
-    total *= EstimateColumnConjuncts(table, schema, col, atoms);
-    if (total == 0.0) {
+    const double s = EstimateColumnConjuncts(table, schema, col, atoms);
+    if (s == 0.0) {
       return 0.0;
+    }
+    const Column& c = schema.GetColumn(static_cast<size_t>(col));
+    const bool is_unique_key =
+        c.GetConstraint().ctype == Constraint::kPrimaryKey ||
+        (c.GetConstraint().ctype == Constraint::kUnique && c.IsNotNull());
+    const bool has_eq = std::ranges::any_of(atoms, [](const GroupedAtom& ga) {
+      return ga.atom.operation == BinaryOperation::kEquals;
+    });
+    if (is_unique_key && has_eq) {
+      has_pk_eq = true;
+      pk_eq_sel = std::min(pk_eq_sel, s);
+    } else {
+      non_pk_sels.push_back(s);
+    }
+  }
+  if (has_pk_eq) {
+    // Functional dependency: PK/NOT-NULL-UNIQUE equality determines all other
+    // attributes on the table, so additional column predicates must not cascade
+    // into sub-row underestimation when non-contradictory.
+    total = pk_eq_sel;
+  } else if (non_pk_sels.size() <= 2) {
+    for (const double s : non_pk_sels) {
+      total *= s;
+    }
+  } else {
+    // Exponential-backoff correlation damping for 3+ column conjuncts
+    // (preserves exact independence for 1-2 columns while avoiding collapse on
+    // correlated multi-column filters).
+    std::ranges::sort(non_pk_sels);
+    total = non_pk_sels[0] * non_pk_sels[1];
+    double exp_weight = 0.75;
+    for (size_t i = 2; i < non_pk_sels.size(); ++i) {
+      total *= std::pow(non_pk_sels[i], exp_weight);
+      exp_weight *= 0.75;
     }
   }
   std::vector<bool> used(cos_conjs.size(), false);
