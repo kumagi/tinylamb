@@ -6,6 +6,100 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — SF1 across twelve suites after the aggregate and LambIR changes
+
+[All samples](benchmark/comparison/reports/sf1-435861d5.csv) compare
+5755e063 with 435861d5 including intervening changes. We used the same
+32-thread, 24 GiB ADBC protocol as for 9b1869fc. DuckDB 2.0.0 ran on
+each pass. Order was new, old, old, new. All 852 validations passed.
+Median times per case include Arrow collection. CostBench includes
+overlapping measurements. Eight suites use SF1 and four use fixed inputs.
+
+| Suite | Cases | Wins old / new | Old ms | New ms | DuckDB ms | Change | New / DuckDB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| tpch | 22 | 9 / 6 | 585.39 | 678.27 | 495.13 | +15.87% | 1.370 |
+| job | 5 | 4 / 2 | 23.59 | 34.54 | 29.62 | +46.40% | 1.166 |
+| stats_ceb | 5 | 1 / 0 | 77.86 | 97.66 | 32.21 | +25.43% | 3.032 |
+| h2o | 6 | 3 / 3 | 105.85 | 136.53 | 35.94 | +28.98% | 3.799 |
+| ldbc_snb | 5 | 2 / 2 | 78.56 | 79.83 | 72.30 | +1.62% | 1.104 |
+| bigbench | 5 | 1 / 1 | 58.86 | 60.98 | 33.32 | +3.59% | 1.830 |
+| costbench | 5 | 3 / 1 | 15.58 | 23.93 | 22.24 | +53.59% | 1.076 |
+| pbench | 8 | 8 / 8 | 243.27 | 266.60 | 454.31 | +9.59% | 0.587 |
+| iceberg | 4 | 4 / 4 | 8.82 | 8.73 | 12.90 | -1.05% | 0.677 |
+| public_bi | 6 | 5 / 5 | 23.16 | 22.42 | 13.57 | -3.18% | 1.653 |
+| clickbench | 43 | 21 / 23 | 569.09 | 554.82 | 392.07 | -2.51% | 1.415 |
+| tpcds | 99 | 18 / 25 | 8164.85 | 6737.80 | 2061.76 | -17.48% | 3.268 |
+| ALL | 213 | 79 / 80 | 9954.89 | 8702.10 | 3655.37 | -12.58% | 2.381 |
+
+Per-case new/old ratios had geometric mean 0.969, median 0.974,
+p90 1.352 and geometric mean 0.972 without the best case. Of 213 cases,
+122 improved, 56 in both pairs. 50 regressed in both pairs. The size
+of the total change varied markedly between pairs (−1.34% and −23.08%).
+TPC-H slowed in both pairs (+2.92% and +33.45%). PBench and Iceberg
+were faster than DuckDB by summed medians. The five TPC-DS targets
+took 2574.46 → 1907.40 ms (-25.91%) versus 297.75 ms for DuckDB.
+Q14 changed direction between pairs.
+
+| TPC-DS | Old ms | New ms | DuckDB ms | Change | New / DuckDB |
+|---|---:|---:|---:|---:|---:|
+| q14 | 590.58 | 581.22 | 57.29 | -1.59% | 10.146 |
+| q39 | 512.49 | 276.53 | 19.25 | -46.04% | 14.367 |
+| q51 | 470.67 | 331.06 | 83.30 | -29.66% | 3.974 |
+| q67 | 542.39 | 365.87 | 107.22 | -32.54% | 3.412 |
+| q75 | 458.33 | 352.73 | 30.70 | -23.04% | 11.490 |
+
+We reran TPC-H at 32T using the native binaries for the same two
+revisions in four pairs (old first, new first, new first, old first).
+Twelve warm observations per query excluding preparation gave
+591.01 → 584.35 ms, with 13/22 improving, geometric ratio 0.988,
+median 0.971, p90 1.163 and drop-best ratio 1.002. All results
+matched with no spill. Peak RSS was 1567100 / 1558948 KiB.
+The ADBC slowdown did not reproduce under this protocol. The runs
+differed in load and measurement boundaries, so the cause remains open.
+
+## 2026-12-20 — LambIR string intermediates and grant pressure
+
+We compared b2e82f85 to 435861d5 on native TPC-H SF1. Two pairs of
+interleaved runs reversed the starting build. We pooled twelve warm
+samples per query and build, subtracting preparation before taking
+medians. All 22 results matched at both thread counts with zero spills.
+Both runs passed all four bench gates. The 8T sum moved +2.53% and
+−3.09% in the separate runs. Its pooled sum was flat, with more queries
+slowing down than speeding up. Background OOC fuzzing ran on separate
+cores of the same host.
+
+| Threads | Old ms | New ms | Geomean ratio | Median | p90 | Wins | Drop best | Peak RSS KiB old / new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4353.30 | 4206.07 | 0.962 | 0.969 | 0.997 | 20/22 | 0.966 | 1513972 / 1513376 |
+| 8 | 872.47 | 872.53 | 1.014 | 1.031 | 1.162 | 9/22 | 1.022 | 1479728 / 1477624 |
+
+The six 250k-row SQL sessions had 1T / 8T geometric ratios of
+0.95 / 0.97 and 1.05 / 1.07 in reverse order. Low-cardinality grouping
+at 8T slowed by 1.62× and 1.70×. A repeat with 45 samples per pass
+failed to reproduce this consistently (0.837 → 0.693 and 0.927 → 0.939 ms).
+These sessions do not isolate string
+operations. The two direct 4T probes below each produced identical
+results and 5,861 fused aggregate batches after the change, up from
+zero. Times are medians of ten warm executions per build on SF1
+lineitem. The REPEAT change also replaced repeated appends in the
+ordinary evaluator with doubling copies.
+
+| Aggregate inputs | Before ms | After ms |
+|---|---:|---:|
+| LENGTH(CONCAT(l_shipmode, l_comment)), STRPOS(CONCAT(l_comment, 'abc'), 'a') | 1385.80 | 201.10 |
+| LENGTH(REPEAT(l_shipmode, l_linenumber)), STRPOS(REPEAT(l_shipmode, 2), 'A') | 1228.82 | 164.48 |
+
+A wide-string regression exposed an unnecessary copy of an existing
+slice when concatenating an empty string under a full sort grant. The
+stage can now borrow that descriptor. Fixed-width consumers also reuse
+one charged slab across lanes. Variable-width output descriptors remain
+live until the result column owns its copy.
+
+The 30-minute OOC campaign included 1,869 sessions and ran across the
+arena revisions as the test binary was rebuilt. Eight traces exceeded
+the 120-second operation watchdog. All completed on diagnostic replay
+with a longer limit. The original run still had eight timeouts.
+
 ## 2026-12-20 — Native numeric builtins and shared scalar fallback
 
 We compared 5d582fd6 to b2e82f85 using the native SF1 protocol below.
