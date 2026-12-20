@@ -94,7 +94,7 @@ struct TransferAnalysis {
         if (!node.resource_id || references[node.resource_id] != 1 ||
             !node.Scan() || node.Scan()->lock_rows ||
             node.Scan()->max_rows != SIZE_MAX || node.Scan()->vector_search ||
-            !node.Evaluation(schema).CanDiscard(LambEvaluation::Scope::kRow))
+            !high.Effects(id).CanDiscard(LambEvaluation::Scope::kRow))
           return origins;
         const bool filtered =
             node.op != HighOp::kScan ||
@@ -122,8 +122,7 @@ struct TransferAnalysis {
       case HighOp::kFilter:
       case HighOp::kAlias: {
         const auto& pred = node.predicate;
-        if (!node.Evaluation(code[child()].schema)
-                 .CanDiscard(LambEvaluation::Scope::kRow))
+        if (!high.Effects(id).CanDiscard(LambEvaluation::Scope::kRow))
           return boundary();
         std::optional<size_t> leaf;
         origins = TraceOrigins(child(), comp, &leaf);
@@ -165,8 +164,8 @@ struct TransferAnalysis {
         const auto scope = node.op == HighOp::kReduce
                                ? LambEvaluation::Scope::kWholeGroup
                                : LambEvaluation::Scope::kRow;
-        if (!node.Evaluation(input).CanDiscard(
-                scope, high.Cardinality(child()).upper_bound))
+        if (!high.Effects(id).CanDiscard(scope,
+                                         high.Cardinality(child()).upper_bound))
           return boundary();
         const auto co = TraceOrigins(child(), comp, nullptr);
         for (size_t i = 0; i < cols.size() && i < origins.size(); ++i) {

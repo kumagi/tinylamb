@@ -1639,6 +1639,24 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
   status_ = VerifyLamb(nodes_, output_);
 }
 
+LambEvaluation HighProgram::Effects(size_t id) const {
+  const auto& op = nodes_.at(id);
+  // Lexical regions can be attached after the statement has been bound.
+  if (!op.regions.empty() || op.shared_cte) return {.unknown = true};
+  return op.bound_effects;
+}
+
+LambEvaluation HighProgram::Effects(size_t id, const LambOp& instance,
+                                    const Schema& input) const {
+  const auto& op = nodes_.at(id);
+  // Lowering can substitute parameters or prune/reorder the input schema.
+  // Such facts live only for this call, never in the reusable program.
+  if (&op != &instance || op.inputs.size() != 1 ||
+      !(input == nodes_[op.inputs.front().producer].schema))
+    return instance.Evaluation(input);
+  return Effects(id);
+}
+
 void HighProgram::BindInstructions() {
   size_t index = 0;
   for (auto& n : nodes_) {
@@ -1715,6 +1733,11 @@ void HighProgram::BindInstructions() {
       reduce->bindings = std::move(bindings);
       n.attrs = LambStage{n.inputs.front().Rows(), std::move(reduce)};
     }
+    // The reducer's transitions and finalizers are known only after binding.
+    const auto& input_schema = n.inputs.size() == 1
+                                   ? nodes_[n.inputs.front().producer].schema
+                                   : n.schema;
+    n.bound_effects = n.Evaluation(input_schema);
     ++index;
   }
   output_.producer = nodes_.size() - 1;
@@ -2085,7 +2108,9 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       out.basis = Basis::kExact;
       out.rows = out.upper_bound = count;
     };
-    if (n.op == HighOp::kPublishedInput) {
+    if (n.op == HighOp::kScan) {
+      out.snapshot_source = HighRows{i};
+    } else if (n.op == HighOp::kPublishedInput) {
       // The verifier has matched the immutable publication, including zero.
       exact(n.input_rows);
       out.access_rows = n.input_rows;
@@ -2127,6 +2152,9 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       switch (n.op) {
         case HighOp::kAlias:
         case HighOp::kMap:
+          out.snapshot_source = in.snapshot_source;
+          preserve();
+          break;
         case HighOp::kWindow:
         case HighOp::kIncrementalSort:
           preserve();
@@ -2150,6 +2178,7 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
           break;
         }
         case HighOp::kFilter:
+          out.snapshot_source = in.snapshot_source;
           out.upper_bound = in.upper_bound;
           if (n.reduced_filter) {
             // A residual conjunction no longer has the original selectivity.
@@ -2180,6 +2209,7 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
             if (!n.ReduceSpec()->having) exact(1);
           } else {
             out.upper_bound = in.upper_bound;
+            out.snapshot_source = in.snapshot_source;
             if (auto groups = RefinedGroups(nodes_, refreshed, n)) {
               out.rows = groups;
               out.basis = Basis::kDerived;
@@ -2189,9 +2219,11 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
         case HighOp::kUnnest:
           if (in.KnownEmpty()) exact(0);
           break;
-        case HighOp::kSample:
         case HighOp::kDistinct:
         case HighOp::kUniqueAdjacent:
+          out.snapshot_source = in.snapshot_source;
+          [[fallthrough]];
+        case HighOp::kSample:
           out.upper_bound = in.upper_bound;
           break;
         default:
@@ -2655,6 +2687,9 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   region.root = region.begin + body.output_.producer;
   const size_t region_base = region_count_;
   region_count_ += body.region_count_;
+  for (auto& fact : body.cardinality_) {
+    if (fact.snapshot_source) fact.snapshot_source->producer += region.begin;
+  }
   cardinality_.insert(cardinality_.end(), body.cardinality_.begin(),
                       body.cardinality_.end());
   for (auto& n : body.nodes_) {

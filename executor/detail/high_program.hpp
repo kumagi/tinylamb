@@ -315,6 +315,9 @@ struct LambCardinality {
   enum class Basis : uint8_t { kUnknown, kStatistics, kDerived, kExact };
   Basis basis{Basis::kUnknown};
   std::optional<size_t> rows, upper_bound, access_rows;
+  // Output contains at most the rows of this scan. Its count is valid only
+  // after the storage visibility guard succeeds in the current transaction.
+  std::optional<HighRows> snapshot_source;
   [[nodiscard]] bool KnownEmpty() const { return upper_bound == 0; }
   [[nodiscard]] size_t WorkRows() const;
   [[nodiscard]] size_t RequestedDop(size_t minimum = size_t{64} << 10) const;
@@ -410,6 +413,9 @@ struct LambEvaluation {
 
 struct LambOp {
   std::vector<HighRegion> regions;
+  // Recomputed after each binding. Regions and activation-local substitutions
+  // must be checked by HighProgram::Effects before using this proof.
+  LambEvaluation bound_effects{.unknown = true};
 
   HighOp op{HighOp::kInvalid};
   LambAttrs attrs;
@@ -623,6 +629,9 @@ class HighProgram {
   using Tail = std::vector<LambOp>;
   explicit HighProgram(std::vector<LambOp> instructions);
   [[nodiscard]] std::span<const LambOp> Instructions() const { return nodes_; }
+  [[nodiscard]] LambEvaluation Effects(size_t id) const;
+  [[nodiscard]] LambEvaluation Effects(size_t id, const LambOp& instance,
+                                       const Schema& input) const;
   [[nodiscard]] const LambCardinality& Cardinality(size_t id) const {
     return cardinality_.at(id);
   }

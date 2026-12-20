@@ -4435,7 +4435,7 @@ TEST(HighProgramTest, CountRequiresProvenBoundAndWholeGroupElimination) {
   const auto& bound = high.Cardinality(reduce.inputs[0].producer).upper_bound;
   using Scope = LambEvaluation::Scope;
 
-  const auto effects = reduce.Evaluation(source->GetSchema());
+  const auto effects = high.Effects(high.Instructions().size() - 1);
 
   ASSERT_TRUE(effects.needs_count_bound);
   EXPECT_TRUE(effects.CanDiscard(Scope::kWholeGroup, bound));
@@ -4443,6 +4443,35 @@ TEST(HighProgramTest, CountRequiresProvenBoundAndWholeGroupElimination) {
   EXPECT_FALSE(effects.CanDiscard(Scope::kWholeGroup));
   EXPECT_TRUE(effects.CanDiscard(Scope::kWholeGroup, INT64_MAX));
   EXPECT_FALSE(effects.CanDiscard(Scope::kWholeGroup, uint64_t{INT64_MAX} + 1));
+}
+
+TEST(HighProgramTest, BoundEffectsStayLocalToProgramAndActivation) {
+  const auto input = Input("t");
+  const auto safe =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(5)));
+  const auto high = ImportHigh(
+      std::make_shared<SelectionPlan>(input, safe, input->GetStats()));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto code = high.Instructions();
+  const auto id = code.size() - 1;
+  ASSERT_EQ(code[id].op, HighOp::kFilter);
+  const auto& schema = code[code[id].inputs.front().producer].schema;
+  using Scope = LambEvaluation::Scope;
+
+  LambOp rebound = code[id];
+  rebound.predicate = FunctionCallExp("rand", {});
+  auto edited = HighProgram::Tail(code.begin(), code.end());
+  edited.back().predicate = BinaryExpressionExp(
+      ColumnValueExp("t.x"), BinaryOperation::kDivide, ColumnValueExp("t.k"));
+  const HighProgram changed(std::move(edited));
+
+  ASSERT_SUCCESS(changed.GetStatus());
+  EXPECT_TRUE(high.Effects(id).CanDiscard(Scope::kRow));
+  EXPECT_TRUE(high.Effects(id, rebound, schema).volatile_call);
+  EXPECT_TRUE(changed.Effects(id).may_raise);
+  EXPECT_FALSE(changed.Effects(id).CanDiscard(Scope::kRow));
+  EXPECT_TRUE(high.Effects(id, code[id], schema).CanDiscard(Scope::kRow));
 }
 
 TEST(HighProgramTest, FilterFactsRetainPotentiallyThrowingEvaluations) {
@@ -7600,6 +7629,70 @@ TEST(HighProgramTest, BytecodePromotionStaysLocalAndReplaysSelectedRows) {
   input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
   check(binding, 2 * promoted);
   check(worker, 2 * promoted);
+}
+
+TEST(HighProgramTest, SnapshotSourceStopsAtOrderAndRebindsAfterEdit) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const Table table(schema, 1);
+  auto scan = std::make_shared<FullScanPlan>(
+      table, TableStatistics(schema).ScaleToRows(7));
+  LambOp order;
+  order.op = HighOp::kOrder;
+  order.schema = schema;
+  order.attrs.emplace<LambOrdering>().keys.push_back(
+      {{}, true, false, Collation::kBinary, 0});
+  LambOp distinct;
+  distinct.op = HighOp::kDistinct;
+  distinct.attrs.emplace<LambDistinct>();
+  distinct.schema = schema;
+  const auto program = ImportHigh(scan, {order, distinct});
+  ASSERT_SUCCESS(program.GetStatus());
+  LambEditor edit(HighProgram::Tail(program.Instructions().begin(),
+                                    program.Instructions().end()));
+  ASSERT_SUCCESS(edit.GetStatus());
+  ASSERT_FALSE(edit.Cardinalities()[2].snapshot_source);
+
+  ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+  auto rebound = std::move(edit).Finish();
+
+  ASSERT_SUCCESS(rebound.GetStatus());
+  EXPECT_EQ(rebound.Cardinality(2).snapshot_source, HighRows{0});
+  EXPECT_FALSE(rebound.Cardinality(2).upper_bound);
+}
+
+TEST(HighProgramTest, SnapshotSourceRelocatesWithBoundRegion) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("snapshot_source_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema("inner", {Column("k", ValueType::kInt64)});
+  const Table table(schema, 1);
+  auto scan = std::make_shared<FullScanPlan>(
+      table, TableStatistics(schema).ScaleToRows(7));
+  auto projection = std::make_shared<ProjectionPlan>(
+      scan, std::vector<NamedExpression>{{"v", ColumnValueExp("inner.k")}});
+  LambOp caller;
+  caller.op = HighOp::kMap;
+  caller.schema = Schema("", {Column("v", ValueType::kInt64)});
+  caller.columns.emplace_back(
+      "v", QueryExpressionExp(std::make_shared<SelectStatement>()));
+  PipelineContext::SubqueryExecuteFn scope;
+  scope.bind = [&](TransactionContext&, const SelectStatement&, HighRegion&,
+                   const Schema&,
+                   HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    return std::make_shared<HighProgram>(ImportHigh(projection));
+  };
+
+  const auto query =
+      PipelineLowering::Bind(Input("t"), ctx, {}, {caller}, scope);
+
+  ASSERT_SUCCESS(query.program.GetStatus());
+  ASSERT_EQ(query.program.Instructions().size(), 4U);
+  EXPECT_FALSE(query.program.Cardinality(1).snapshot_source);
+  EXPECT_EQ(query.program.Cardinality(2).snapshot_source, HighRows{2});
+  EXPECT_EQ(query.program.Cardinality(3).snapshot_source, HighRows{2});
+  EXPECT_FALSE(query.program.Cardinality(3).upper_bound);
+  ASSERT_SUCCESS(ctx.Abort());
 }
 }  // namespace
 }  // namespace tinylamb
