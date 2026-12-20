@@ -2083,7 +2083,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
             return false;
           }
           pp->PreferDynamicFilter(build_l);
-          cost = std::max(0.0, lr + rr + delta);
+          cost = std::max(0.0, cost + delta);
           return true;
         };
         const bool r_ann =
@@ -3269,16 +3269,16 @@ Alts ImplWindow(const RuleArgs& a) {
     return {};
   }
   const double rows = a.ch[0].estimated_rows;
-  const auto pol = WindowPolicyForRows(
-      rows,
-      c::EffectiveOperatorMemoryBudgetBytes(a.ctx,
-                                            kWindowDefaultMemoryBudgetBytes),
-      c::EffectiveEstimatedRowBytes(a.ctx, a.ch[0].plan->GetSchema(),
-                                    kWindowEstimatedRowBytes));
-  return One(
-      make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol),
-      SortCmpCost(rows) + SpillCost(c::OperatorCostKind::kSort, rows, pol),
-      rows);
+  const size_t budget_bytes = c::EffectiveOperatorMemoryBudgetBytes(
+      a.ctx, kWindowDefaultMemoryBudgetBytes);
+  const size_t row_bytes = c::EffectiveEstimatedRowBytes(
+      a.ctx, a.ch[0].plan->GetSchema(), kWindowEstimatedRowBytes);
+  const auto pol = WindowPolicyForRows(rows, budget_bytes, row_bytes);
+  const double spill = pol.memory_budget_bytes > 0
+                           ? SpillCost(c::OperatorCostKind::kSort, rows, pol)
+                           : 0.0;
+  return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol),
+             SortCmpCost(rows) + spill, rows);
 }
 Alts ImplDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();

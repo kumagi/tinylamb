@@ -489,6 +489,16 @@ class ColumnCollector {
       }
     }
     ComputeNorms(&result, raw_counts, refined, sorted.size(), scale);
+    if (non_null_count_ > kStatSampleSize) {
+      std::vector<ValueFrequency> filtered_mcv;
+      filtered_mcv.reserve(result.most_common.size());
+      for (size_t i = 0; i < result.most_common.size(); ++i) {
+        if (raw_counts[i] >= 2) {
+          filtered_mcv.push_back(std::move(result.most_common[i]));
+        }
+      }
+      result.most_common = std::move(filtered_mcv);
+    }
     std::ranges::sort(result.most_common, [this](const ValueFrequency& l,
                                                  const ValueFrequency& r) {
       return l.count != r.count ? l.count > r.count
@@ -521,7 +531,18 @@ class ColumnCollector {
       ++bucket.distinct;
     }
     result.histogram.push_back(std::move(bucket));
+    const double ndv_scale =
+        (non_null_count_ > kStatSampleSize &&
+         result.distinct_count > values.size() && !values.empty())
+            ? Dbl(result.distinct_count) / Dbl(values.size())
+            : 1.0;
     for (HistogramBucket& b : result.histogram) {
+      if (ndv_scale > 1.0 && b.distinct > 0) {
+        const size_t scaled =
+            static_cast<size_t>(std::llround(Dbl(b.distinct) * ndv_scale));
+        b.distinct = std::clamp<size_t>(scaled, b.distinct,
+                                        std::max<size_t>(b.distinct, b.count));
+      }
       b.lower = CompactValue(b.lower);
       b.upper = CompactValue(b.upper);
     }

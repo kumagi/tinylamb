@@ -1829,4 +1829,24 @@ TEST(LpBoundScalingTest,
   EXPECT_DOUBLE_EQ(rows_zero.Column(0).DegreeLinfNorm(), 0.0);
 }
 
+TEST_F(TableStatisticsTest, SampledUniqueColumnScalesBucketNdvAndFiltersMcv) {
+  auto ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, table,
+      db_->CreateTable(ctx,
+                       Schema("uniq65k", {Column("k", ValueType::kInt64)})));
+  for (int64_t i = 1; i <= 65536; ++i) {
+    ASSERT_TRUE(table.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+  }
+  TableStatistics stats(table.GetSchema());
+  ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  const ColumnStats& col = stats.Column(0);
+  EXPECT_TRUE(col.MostCommonValues().empty());
+  const double est = col.EstimateEqual(Value(int64_t{33445}));
+  EXPECT_GE(est, 0.8);
+  EXPECT_LE(est, 1.5);
+}
+
 }  // namespace tinylamb
