@@ -6,6 +6,34 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Direct logical row selection in scans and filters
+
+Native TPC-H SF1 on CPUs 0–7, `4c9027f6` → `d7513544`. ABBA and BAAB,
+one cold and three warm rounds per process. Totals sum 22 per-query
+medians of 12 warm `ms - prepare_ms` samples including result collection.
+Ratios divide candidate time by baseline time. Drop-1 excludes the largest
+speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3381.6 → 3363.3 | 0.995 | 0.996 | 1.017 | 14 | 0.996 | 1482556 → 1482100 |
+| 8 | 665.2 → 648.7 | 0.977 | 0.961 | 1.110 | 13 | 0.988 | 1443940 → 1435604 |
+
+Both orders passed the aggregate gate. Ordered results agreed with
+1e-8 floating tolerance, with zero reported spill. Scaling was 5.08× →
+5.19×. Q22 took 74.28 → 72.54 ms at 1T and 12.98 → 12.47 ms at 8T.
+Q2 and Q11 rose from 4.63 to 5.26 ms and 3.71 to 4.20 ms at 8T.
+Six compact 250k-row SQL session cases (two warmups, 15 repeats) gave
+geomean time ratios of 1.00/0.99 at 1T and 0.89/0.97 at 8T in opposite
+orders. Concurrent host load limits conclusions for individual queries.
+
+In a separate paired run, a lineitem scan summing l_quantity and counting
+rows where l_discount * l_extendedprice > 1000.0 returned (110158028,
+3497814) throughout. Medians over 40 warm runs per build were 144.87 →
+103.38 ms at 1T and 24.84 → 19.07 ms at 8T. The 4T profile showed 5798
+flat selection JIT batches on both builds. The worker now writes logical
+positions directly without materializing and reading back a flag column.
+
 ## 2026-12-20 — Mixed DOUBLE and packed LambIR scan inputs
 
 Native TPC-H SF1 on CPUs 0–7, `7970cffe` → `1aa8d83d`. ABBA and BAAB,
