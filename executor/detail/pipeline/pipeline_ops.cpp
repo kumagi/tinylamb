@@ -2795,8 +2795,19 @@ std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
             false,
             {reinterpret_cast<const uint8_t*>(entries.data()),
              entries.size_bytes()}};
+  } else if (cb.HasRawIntCells()) {
+    // Flat signed words share the 64-bit decoder with a zero base. The
+    // storage owner pins the cells for this call, including lazy blocks.
+    if (cb.int_cells.size() < r0 + take) return std::nullopt;
+    view = {{reinterpret_cast<const uint8_t*>(cb.int_cells.data()),
+             cb.int_cells.size_bytes()},
+            0,
+            static_cast<uint32_t>(r0 + take),
+            0,
+            64,
+            std::endian::native == std::endian::big};
   } else {
-    if (!cb.int_cells.empty() || cb.dict ||
+    if (cb.dict ||
         (!cb.for_width && (!cb.has_min_max || cb.min_int != cb.max_int ||
                            cb.min_int != cb.for_base)) ||
         (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
@@ -2883,9 +2894,11 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
       has_runs = true;
     else if (dict)
       has_dict = true;
-    else
+    else if (!cb.HasRawIntCells() || !cb.pax_native_bytes.empty())
       has_for = true;
   }
+  // Leave purely flat predicates to the flat stage and its promotion budget.
+  if (!has_runs && !has_dict && !has_for) return false;
   const auto* kernel =
       predicate->BindPacked(std::span(layouts).first(columns.size()), n);
   if (!kernel) return false;

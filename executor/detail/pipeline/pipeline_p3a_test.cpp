@@ -2656,10 +2656,13 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
                    ? Value::DateFromDays(value.value.int_value)
                    : value;
       };
+      // Keep some keys near the predicate threshold so the narrow
+      // columns affect the result even alongside full-width words.
+      const int64_t id = i % 5 ? i + (i % 2 ? 1LL : -1LL) * (1LL << 40) : i;
       const Row row({key(6, 6),
                      typed(i % 11 ? Value(i % 3 ? 5 : 250) : Value()),
                      typed(key(-9000, 50000)), key(-1000000000, 1800000000),
-                     i % 13 ? Value(i) : Value()});
+                     i % 13 ? Value(id) : Value()});
       ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
     }
     ASSERT_SUCCESS(writer.PreCommit());
@@ -2688,13 +2691,16 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     size_t keys;
   };
   for (const auto [col, keys] : {Case{0, 1}, Case{1, 1}, Case{2, 1}, Case{3, 1},
-                                 Case{2, 2}, Case{2, 3}}) {
+                                 Case{2, 2}, Case{2, 3}, Case{2, 4}}) {
     if ((dates && (col != 2 || keys > 2)) || (lazy && col != 2) ||
-        (keys == 3 && std::string_view(scheme) != "for"))
+        (keys >= 3 && std::string_view(scheme) != "for"))
       continue;
     SCOPED_TRACE(keys);
     SCOPED_TRACE(static_cast<int>(widths[col]));
-    const auto& packed = store->blocks.front().columns[col];
+    std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
+    const auto* key_block = store->ResolveBlockColumn(0, col, &transient);
+    ASSERT_NE(key_block, nullptr);
+    const auto& packed = *key_block;
     if (std::string_view(scheme) == "for") {
       ASSERT_TRUE(packed.int_cells.empty());
       ASSERT_EQ(packed.for_width, widths[col]);
@@ -2706,7 +2712,7 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     }
     ASSERT_TRUE(packed.has_null);
     std::vector<slot_t> slots;
-    if (keys == 3) slots.push_back(0);
+    if (keys >= 3) slots.push_back(0);
     if (keys >= 2) slots.push_back(1);
     slots.push_back(col);
     slots.push_back(4);
@@ -2719,7 +2725,14 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     // after the other keys, including the three-column FOR case.
     Expression sum = k;
     if (keys >= 2) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k1"));
-    if (keys == 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
+    if (keys >= 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
+    if (keys == 4) {
+      // A full-width signed column and three different FOR widths.
+      const auto* id = store->ResolveBlockColumn(0, 4, &transient);
+      ASSERT_NE(id, nullptr);
+      ASSERT_TRUE(id->HasRawIntCells());
+      sum = BinaryExpressionExp(ColumnValueExp("id"), kAdd, sum);
+    }
     const auto predicate =
         dates ? BinaryExpressionExp(
                     k, kLessThan,
@@ -2740,16 +2753,6 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     scan.SetRowFilter(std::move(clauses), std::move(filter), {});
 
     std::vector<std::pair<RowPosition, Row>> expected, actual;
-    ASSERT_SUCCESS(scan.Open(&ctx));
-    DataChunk batch;
-    for (;;) {
-      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 37));
-      if (!more) break;
-      ASSERT_LE(batch.Size(), 37U);
-      for (size_t r = 0; r < batch.Size(); ++r)
-        actual.emplace_back(batch.PositionAt(r), batch.RowAt(r));
-    }
-
     auto it = table.BeginFullScan(reader.txn_);
     for (; it.IsValid(); ++it) {
       const Row row = *it;
@@ -2762,6 +2765,17 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     }
     ASSERT_SUCCESS(it.GetStatus());
     ASSERT_FALSE(expected.empty());
+
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    DataChunk batch;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 37));
+      if (!more) break;
+      ASSERT_LE(batch.Size(), 37U);
+      for (size_t r = 0; r < batch.Size(); ++r)
+        actual.emplace_back(batch.PositionAt(r), batch.RowAt(r));
+    }
+
     EXPECT_EQ(actual, expected);
     const bool use_jit = keys <= kMaxJitCols && BytecodeEnabled() &&
                          JitInt64Kernels::Available();
@@ -2773,6 +2787,39 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
               use_jit && !dictionary && !runs);
     EXPECT_EQ(ctx.lamb_rle_jit_batches.load() > 0, use_jit && runs);
     EXPECT_EQ(ctx.lamb_dict_jit_batches.load() > 0, use_jit && dictionary);
+
+    if (keys != 4) continue;
+    ASSERT_SUCCESS(scan.Reset(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(bool, first, scan.NextBatch(&ctx, &batch, 37));
+    ASSERT_TRUE(first);
+    ASSERT_FALSE(batch.Empty());
+    ASSERT_GT(expected.size(), batch.Size());
+    size_t seen = batch.Size();
+    auto writer = db->BeginContext();
+    const Row replacement(
+        {Value(6), Value(5), Value(-9000), Value(0), Value(-1)});
+    ASSERT_SUCCESS(table.Update(writer.txn_, expected.back().first, replacement)
+                       .GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    // An eager worker cannot restart a partially consumed page after losing
+    // its visibility proof. The lazy iterator pinned the whole snapshot.
+    if (!lazy) {
+      EXPECT_EQ(scan.NextBatch(&ctx, &batch, 37).GetStatus().GetCode(),
+                StatusCode::kConflicts);
+      continue;
+    }
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 37));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        ASSERT_LT(seen, expected.size());
+        ASSERT_EQ(batch.PositionAt(r), expected[seen].first);
+        ASSERT_EQ(batch.RowAt(r), expected[seen].second);
+        ++seen;
+      }
+    }
+    EXPECT_EQ(seen, expected.size());
   }
   ASSERT_SUCCESS(reader.Abort());
 }
@@ -2873,6 +2920,10 @@ TEST(PipelineP3aTest, DateSelectionMatchesAstAcrossPackedBlocks) {
 
 TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
   CheckProjectedPackedScan("for");
+}
+
+TEST(PipelineP3aTest, LazyScanCombinesFlatAndForKeysAcrossBlocks) {
+  CheckProjectedPackedScan("for", true);
 }
 
 TEST(PipelineP3aTest, WorkerScanSelectsFromPaxSubregions) {
