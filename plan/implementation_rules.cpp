@@ -3501,7 +3501,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       return alts;
     });
     addj("cross_join", d::CrossJoin(), [](const RA& a) {
-      return (a.m.JoinGraphConnected() && a.m.HasColumnEqualityConjunct())
+      return (a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct())
                  ? Alts{}
                  : JoinAlternatives(a.m, a.le.children[1], std::nullopt,
                                     a.ch[0], a.ch[1], a.ctx, false, false,
@@ -3520,7 +3520,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     addj("nested_loop_join", d::Join(), [](const RA& a) -> Alts {
       if ((!a.le.predicate || !*a.le.predicate ||
            IsConstTrue(*a.le.predicate)) &&
-          a.m.JoinGraphConnected() && a.m.HasColumnEqualityConjunct()) {
+          a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct()) {
         return {};
       }
       if (a.le.predicate && *a.le.predicate &&

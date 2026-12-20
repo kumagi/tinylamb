@@ -1400,6 +1400,29 @@ bool Memo::JoinGraphConnected() const {
   }
   return all != 0 && InducedSubgraphConnected(all);
 }
+bool Memo::HasBinarySpanningGraph() const {
+  uint64_t all = 0;
+  for (const auto& [rel, idx] : relation_index_) {
+    (void)rel;
+    all |= uint64_t{1} << idx;
+  }
+  if (all == 0 || std::popcount(all) <= 1) {
+    return all != 0;
+  }
+  uint64_t seen = all & (~all + 1);
+  for (uint64_t f = seen; f != 0; seen |= f) {
+    uint64_t nb = 0;
+    for (size_t i = 0; i < conjunct_masks_.size(); ++i) {
+      const uint64_t m = conjunct_masks_[i];
+      if (conjunct_root_only_[i] == 0U && std::popcount(m) == 2 &&
+          (m & ~all) == 0 && (m & f) != 0) {
+        nb |= m & all & ~f;
+      }
+    }
+    f = nb & ~seen;
+  }
+  return seen == all;
+}
 bool Memo::HasColumnEqualityConjunct() const {
   for (size_t i = 0; i < conjuncts_.size() && i < conjunct_masks_.size(); ++i) {
     if (conjunct_root_only_[i] != 0U || std::popcount(conjunct_masks_[i]) < 2 ||
@@ -1422,7 +1445,7 @@ uint64_t Memo::NeighborBits(uint64_t subset, uint64_t within) const {
   for (size_t i = 0; i < conjunct_masks_.size(); ++i) {
     const uint64_t m = conjunct_masks_[i];
     if (conjunct_root_only_[i] == 0U && std::popcount(m) >= 2 &&
-        (m & subset) != 0) {
+        (m & ~within) == 0 && (m & subset) != 0) {
       nb |= m & within & ~subset;
     }
   }
@@ -1809,7 +1832,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     gbit[i] = m.RelationMask({rels[i]});
   }
   if (!connected) {
-    const bool prune = m.JoinGraphConnected();
+    const bool prune = m.HasBinarySpanningGraph();
     const uint64_t lim = uint64_t{1} << n;
     for (uint64_t loc = 1, em = 0; loc + 1 < lim && em < 2048 && !hit_cap();
          loc += 2) {

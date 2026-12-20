@@ -246,6 +246,7 @@ class Memo {
     return group < join_enumerated_.size() && join_enumerated_[group] != 0;
   }
   [[nodiscard]] bool JoinGraphConnected() const;
+  [[nodiscard]] bool HasBinarySpanningGraph() const;
   [[nodiscard]] bool HasColumnEqualityConjunct() const;
 
   void MarkProvenOneToOne(const std::string& outer, const std::string& inner,
