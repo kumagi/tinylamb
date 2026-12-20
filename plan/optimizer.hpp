@@ -42,6 +42,16 @@ struct OptimizerOptions {
   }
 };
 
+struct GroupingTailSpec {
+  Expression having{nullptr};
+  std::vector<Expression> order_expressions{};
+  std::vector<bool> order_ascending{};
+  std::vector<std::optional<bool>> order_nulls_first{};
+  size_t limit_count{0};
+  size_t limit_offset{0};
+  bool distinct{false};
+};
+
 class Optimizer {
  public:
   explicit Optimizer() = default;
@@ -54,14 +64,14 @@ class Optimizer {
   // Syntactic admission shared by SQL routing and the grouped memo bridge.
   static bool SupportsGrouping(const std::vector<Expression>& keys,
                                const std::vector<NamedExpression>& outputs);
-  // Plan simple grouped SQL with the scan and aggregation in one memo.
-  // The narrow column-key/scalar-aggregate contract declines richer SQL shapes.
+  // Plan grouped SQL (including global agg, expression keys, HAVING, ORDER BY,
+  // LIMIT/OFFSET, and DISTINCT) with scan and aggregation in one Cascades Memo.
   static StatusOr<Plan> OptimizeGrouping(
       const QueryData& core, const Plan& input,
       const std::vector<Expression>& keys,
       const std::vector<NamedExpression>& outputs, TransactionContext& ctx,
       const OptimizerOptions& options = OptimizerOptions::Default(),
-      const Expression& having = nullptr);
+      const Expression& having = nullptr, const GroupingTailSpec& tail = {});
 };
 
 }  // namespace tinylamb

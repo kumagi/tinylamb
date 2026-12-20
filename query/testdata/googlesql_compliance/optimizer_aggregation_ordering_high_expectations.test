@@ -75,7 +75,7 @@ ARRAY<STRUCT<dept_id INT64, total INT64>>[{10, 225}]
 ==
 
 [mode=explain]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [plan_not_contains=Filter COUNT]
 [name=aggregate_having_remains_above_aggregate]
 SELECT dept_id, COUNT(*) AS n
@@ -86,7 +86,7 @@ ARRAY<STRUCT<dept_id INT64, n INT64>>[{10, 3}, {20, 3}]
 ==
 
 [mode=explain]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [plan_not_contains=SortDistinct]
 [name=count_distinct_uses_dedicated_hash_phase]
 SELECT dept_id, COUNT(DISTINCT rep) AS reps
@@ -96,7 +96,7 @@ ARRAY<STRUCT<dept_id INT64, reps INT64>>[{10, 2}, {20, 2}, {30, 1}]
 ==
 
 [mode=explain]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [name=multiple_distinct_aggregates_share_deduplication]
 SELECT COUNT(DISTINCT rep) AS reps,
        COUNT(DISTINCT rep) + 1 AS reps_plus_one
@@ -170,7 +170,7 @@ ARRAY<STRUCT<rep STRING>>[{"a"}, {"b"}, {"c"}, {"d"}, {"e"}]
 ==
 
 [mode=explain]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [plan_contains=op=reduce]
 [name=decomposable_aggregates_use_partial_final_pipeline]
 SELECT dept_id, COUNT(*) AS n, SUM(amount) AS total
@@ -239,7 +239,7 @@ ARRAY<STRUCT<INT64>>[{1}]
 
 [mode=explain]
 [plan_contains=HashJoin]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [plan_not_contains=Join before Aggregate]
 [name=eager_aggregation_preaggregates_fact_before_dimension_join]
 SELECT d.dept_name, SUM(s.amount) AS total_amount

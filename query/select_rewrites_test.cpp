@@ -3004,5 +3004,73 @@ TEST_F(SelectRewritesTest, MultiTableGroupedSelectPlansInUnifiedMemo) {
   EXPECT_EQ(got[2], (std::pair<int64_t, int64_t>{1, 30}));
 }
 
+TEST_F(SelectRewritesTest, SingleMemoGlobalAggExprKeysHavingOrderLimit) {
+  for (const char* sql : {
+           "CREATE TABLE sm10 (k INT64, v INT64);",
+           "CREATE TABLE sm10_empty (k INT64, v INT64);",
+           "INSERT INTO sm10 VALUES (1, 10), (1, 20), (2, 5), (3, 40), (4, "
+           "50);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  auto run_all = [&](const std::string& sql) {
+    auto r = engine_->Execute(ro, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> rows;
+    if (!r.HasValue()) {
+      return rows;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      rows.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return rows;
+  };
+  auto explain_text = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& row : run_all("EXPLAIN " + sql)) {
+      out.append(row[0].AsStringView());
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  // 1. Global aggregate on non-empty and empty tables in ONE Memo.
+  const auto g_nonempty = run_all("SELECT COUNT(*), SUM(v) FROM sm10");
+  ASSERT_EQ(g_nonempty.size(), 1U);
+  EXPECT_EQ(g_nonempty[0][0].AsInt64(), 5);
+  EXPECT_EQ(g_nonempty[0][1].AsInt64(), 125);
+
+  const auto g_empty = run_all("SELECT COUNT(*), SUM(v) FROM sm10_empty");
+  ASSERT_EQ(g_empty.size(), 1U);
+  EXPECT_EQ(g_empty[0][0].AsInt64(), 0);
+  EXPECT_TRUE(g_empty[0][1].IsNull());
+
+  // 2. Expression group key + compound output + HAVING + ORDER BY + LIMIT +
+  // OFFSET all inside ONE Cascades Memo (no GroupedPipeline fallback).
+  const std::string q_expr =
+      "SELECT k + 1 AS kp, SUM(v) + 10 AS sv FROM sm10 "
+      "GROUP BY k + 1 HAVING SUM(v) >= 10 ORDER BY sv DESC LIMIT 2 OFFSET 1";
+  const std::string plan = explain_text(q_expr);
+  EXPECT_EQ(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
+  const auto rows = run_all(q_expr);
+  ASSERT_EQ(rows.size(), 2U);
+  // Groups with SUM(v) >= 10: (k+1=5, sv=60), (k+1=4, sv=50), (k+1=2, sv=40).
+  // LIMIT 2 OFFSET 1 -> (4, 50), (2, 40).
+  EXPECT_EQ(rows[0][0].AsInt64(), 4);
+  EXPECT_EQ(rows[0][1].AsInt64(), 50);
+  EXPECT_EQ(rows[1][0].AsInt64(), 2);
+  EXPECT_EQ(rows[1][1].AsInt64(), 40);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -4107,7 +4107,7 @@ TEST_F(SqlEngineExtraTest,
     plan.append(row[0].AsStringView());
     plan.push_back('\n');
   }
-  EXPECT_NE(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(rows[0][0].AsInt64(), 0);
   EXPECT_EQ(rows[0][1].AsInt64(), 1);
@@ -4153,10 +4153,8 @@ TEST_F(SqlEngineExtraTest,
     }
     return out;
   };
-  EXPECT_NE(join_lines(exists_explain).find("GroupedPipeline (OOC)"),
-            std::string::npos);
-  EXPECT_NE(join_lines(in_explain).find("GroupedPipeline (OOC)"),
-            std::string::npos);
+  EXPECT_NE(join_lines(exists_explain).find("op=reduce"), std::string::npos);
+  EXPECT_NE(join_lines(in_explain).find("op=reduce"), std::string::npos);
 
   ASSERT_EQ(exists_rows.size(), 2U);
   EXPECT_EQ(exists_rows[0][0].AsStringView(), "P1");
@@ -4243,7 +4241,7 @@ TEST_F(SqlEngineExtraTest, SubstrScalarSubqueryAndNotInUseCanonicalPipeline) {
     plan.append(r[0].AsStringView());
     plan.push_back('\n');
   }
-  EXPECT_NE(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0].AsStringView(), "19");
   EXPECT_EQ(rows[0][1].AsInt64(), 1);
@@ -4318,7 +4316,7 @@ TEST_F(SqlEngineExtraTest, ExtractYearGroupedDerivedJoinUsesCanonicalPipeline) {
     plan.append(r[0].AsStringView());
     plan.push_back('\n');
   }
-  EXPECT_NE(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0][0].AsStringView(), "FRANCE");
   EXPECT_EQ(rows[0][1].AsInt64(), 1996);

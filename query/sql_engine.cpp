@@ -2222,9 +2222,36 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  return from_size >= 1 && !s.GroupBy().empty() && !s.Qualify() &&
-         s.OrderBy().empty() && !s.HasLimit() && !s.Distinct() &&
-         !s.HasDistinctOn() && !s.WithTies();
+  if (from_size < 1 || s.Qualify() || s.HasDistinctOn() || s.WithTies()) {
+    return false;
+  }
+  if (s.HasLimit() && s.Limit() == 0) {
+    return false;
+  }
+  if (s.Distinct() &&
+      (!s.OrderBy().empty() || s.HasLimit() || s.Offset() != 0)) {
+    return false;
+  }
+  return true;
+}
+
+GroupingTailSpec BuildGroupingTailSpec(const SelStmt& s) {
+  GroupingTailSpec tail;
+  tail.having = s.Having();
+  tail.distinct = s.Distinct();
+  if (s.HasLimit()) {
+    tail.limit_count = s.Limit();
+  }
+  tail.limit_offset = s.Offset();
+  tail.order_expressions.reserve(s.OrderBy().size());
+  tail.order_ascending.reserve(s.OrderBy().size());
+  tail.order_nulls_first.reserve(s.OrderBy().size());
+  for (const auto& term : s.OrderBy()) {
+    tail.order_expressions.push_back(term.expression);
+    tail.order_ascending.push_back(term.ascending);
+    tail.order_nulls_first.push_back(term.nulls_first);
+  }
+  return tail;
 }
 
 Status RewriteQueryData(QueryData* q, TxnCtx& ctx, string* last_error) {
@@ -5485,14 +5512,16 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     remember_group(plan);
     return exec;
   };
-  // Phase 10.1a: plan single-table and multi-table grouped queries (including
-  // HAVING and TABLESAMPLE) directly in ONE Cascades Memo without double
-  // optimizing the core first.
+  // Phase 10.1a/10.1b: plan single-table and multi-table grouped queries
+  // (including global aggregates, expression keys, HAVING, ORDER BY,
+  // LIMIT/OFFSET, DISTINCT, and TABLESAMPLE) directly in ONE Cascades Memo
+  // without double optimizing the core first.
   if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
       select.WithQueries().empty()) {
+    const GroupingTailSpec tail = BuildGroupingTailSpec(select);
     auto grouped = Optimizer::OptimizeGrouping(
         core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
-        core_opt_options, select.Having());
+        core_opt_options, select.Having(), tail);
     if (grouped.HasValue()) {
       return lower_memo_group(grouped.Value());
     }
@@ -5520,9 +5549,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   Plan core_plan = core_plan_or.Value();
   if (IsSimpleGroupedMemoShape(select, core.from_.size())) {
-    auto grouped =
-        Optimizer::OptimizeGrouping(core, core_plan, select.GroupBy(),
-                                    select.SelectList(), ctx, core_opt_options);
+    const GroupingTailSpec tail = BuildGroupingTailSpec(select);
+    auto grouped = Optimizer::OptimizeGrouping(
+        core, core_plan, select.GroupBy(), select.SelectList(), ctx,
+        core_opt_options, select.Having(), tail);
     if (!grouped.HasValue()) {
       WarnOnUnexpectedOptimizerFailure(grouped.GetStatus(),
                                        "Optimizer::OptimizeGrouping");
