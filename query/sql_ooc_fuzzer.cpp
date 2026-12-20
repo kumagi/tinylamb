@@ -32,6 +32,7 @@
 #include "common/digest.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -1452,21 +1453,8 @@ class OocSession {
       // Mid-publication spill/memory fault tripped fail-stop: the in-memory
       // engine intentionally refuses further work, so crash-reopen and verify
       // that WAL recovery restores an atomic image (pre- or post-transaction).
-      PauseEvictThread pause(this);
-      evict_pm_ = nullptr;
-      if (!sdb_->CrashAndReopen() || !*sdb_) {
-        return "commit fail-stop crash recovery failed to reopen the database\n"
-               "  status: " +
-               ToString(sdb_->last_reopen_status()) + "\n";
-      }
-      snap_.reset();
-      snap_tables_.clear();
-      ctx_.reset();
-      Bump(&OocStats::crashes);
-      db_ = sdb_->get();
-      ctx_.emplace(db_->BeginContext());
-      ResetFdBaseline();
-      RebindEvictThreadLocked();
+      if (auto error = ReopenDatabase(true, true); !error.empty())
+        return "commit fail-stop " + error;
     } else {
       std::ignore = ActiveContext().txn_.Abort();
       ctx_.emplace(db_->BeginContext());
@@ -1477,17 +1465,7 @@ class OocSession {
     // not match" and report a bogus torn transaction.
     const Knobs session = CurrentKnobs();
     SetKnobs(Knobs{});
-    // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) guard type is
-    // non-copyable by design
-    // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions): local scope
-    // guard.
-    struct
-        RestoreKnobs {  // NOLINT(cppcoreguidelines-special-member-functions):
-                        // local scope guard.
-      OocSession* self;
-      Knobs knobs;
-      ~RestoreKnobs() { self->SetKnobs(knobs); }
-    } restore(this, session);
+    ScopeExit restore([&] { SetKnobs(session); });
     if (ImageMatches(committed_)) {
       work_ = committed_;
       return "";
@@ -1520,48 +1498,61 @@ class OocSession {
     }
   }
 
-  std::string OpCrash() {
-    // The in-flight writer and snapshot reader die with the process: keep
-    // them alive across the reopen (their destructors are no-ops once the
-    // old TransactionManager is gone), so no abort record is written.
+  std::string ReopenDatabase(bool crash, bool ambiguous = false) {
     PauseEvictThread pause(this);
     evict_pm_ = nullptr;
-    if (!sdb_->CrashAndReopen() || !*sdb_) {
-      return "crash recovery failed to reopen the database\n  status: " +
-             ToString(sdb_->last_reopen_status()) + "\n";
+    // Keep in-flight contexts through a crash so no abort record is written.
+    if (!crash) ctx_.reset();
+    const Knobs session = CurrentKnobs();
+    bool retried = false;
+    ScopeExit restore([&] {
+      if (retried) SetKnobs(session);
+    });
+    const bool opened = sdb_->Reopen(crash, [&](const Status& st) {
+      // Recovery can reconstruct more out-of-line bytes than a cap lowered
+      // after insertion permits. Never retry physical disk or I/O failures.
+      if (!session.temp || st.GetCode() != StatusCode::kNoSpace ||
+          st.GetMessage() != "temp spill limit exceeded")
+        return false;
+      ProcessMemoryBudget::Global().SetTestTempLimitBytes(0);
+      retried = true;
+      return true;
+    });
+    if (!opened || !*sdb_) {
+      const std::string label =
+          crash ? "crash recovery failed to reopen the database"
+                : "clean reopen failed";
+      return label + "\n  status: " + ToString(sdb_->last_reopen_status()) +
+             "\n";
     }
     snap_.reset();
     snap_tables_.clear();
     ctx_.reset();
-    Bump(&OocStats::crashes);
+    Bump(crash ? &OocStats::crashes : &OocStats::reopens);
     db_ = sdb_->get();
     ctx_.emplace(db_->BeginContext());
     ResetFdBaseline();
     RebindEvictThreadLocked();
+    // The fail-stop caller checks both possible whole transaction images.
+    if (ambiguous) return "";
     work_ = committed_;
-    return QuickCheckAll("post-crash");
+    if (retried) {
+      SetKnobs(Knobs{});
+      if (!ImageMatches(committed_))
+        return "recovery after temp cap failed committed image check";
+      Bump(&OocStats::tolerated_failures);
+      return "";
+    }
+    return QuickCheckAll(crash ? "post-crash" : "post-reopen");
   }
+
+  std::string OpCrash() { return ReopenDatabase(true); }
 
   std::string OpReopen() {
     CloseSnapshot();
-    // An open transaction is rolled back before the clean shutdown.
-    if (ActiveContext().txn_.Abort() != Status::kSuccess) {
+    if (ActiveContext().txn_.Abort() != Status::kSuccess)
       return "reopen: Abort failed\n";
-    }
-    PauseEvictThread pause(this);
-    evict_pm_ = nullptr;
-    ctx_.reset();
-    if (!sdb_->CloseAndReopen() || !*sdb_) {
-      return "clean reopen failed\n  status: " +
-             ToString(sdb_->last_reopen_status()) + "\n";
-    }
-    Bump(&OocStats::reopens);
-    db_ = sdb_->get();
-    ctx_.emplace(db_->BeginContext());
-    ResetFdBaseline();
-    RebindEvictThreadLocked();
-    work_ = committed_;
-    return QuickCheckAll("post-reopen");
+    return ReopenDatabase(false);
   }
 
   std::string OpCheckpoint() {

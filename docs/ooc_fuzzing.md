@@ -71,6 +71,15 @@ ambiguous-commit check outside injection. After abort or fail-stop recovery,
 the ordered rows of every model table must match one whole pre-commit or
 post-commit image under relaxed statement budgets. A mismatch remains a finding.
 
+A session can lower its temporary space cap after inserting out-of-line
+values. If reopening returns `kNoSpace` with the out-of-line store's
+`temp spill limit exceeded` diagnostic while that cap is active, retry
+once on the same files with only the test cap lifted. Before resuming,
+compare all ordered rows to the committed model under relaxed statement
+budgets, then restore the session settings. Fail-stop commit recovery
+retains the two-image check above. Any other reopen error, a failed retry
+or an image mismatch remains a finding.
+
 ## Running it
 
 ```bash

@@ -488,6 +488,27 @@ TEST(SqlOocFuzzer, MinimizerKeepsOnlyWhatTheFailureNeeds) {
   EXPECT_EQ(minimized.profile, OocProfile{});
 }
 
+TEST(SqlOocFuzzer, TempCapDuringRecoveryPreservesCommittedOutOfLineRows) {
+  OocTrace trace;
+  trace.profile.always_spill = true;
+  trace.ops = {"create t0 58 32359 4704",
+               "ins_bulk t0 17 129 695",
+               "knob temp 2691072",
+               "commit",
+               "crash",
+               "knob temp 0",
+               "check full t0",
+               "crash",
+               "check full t0"};
+  OocStats stats;
+
+  const auto error = ReplayOocTrace(trace, Verbose(), &stats);
+
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_EQ(stats.crashes, 2);
+  EXPECT_EQ(stats.tolerated_failures, 1);
+}
+
 // A hand-written trace touching every op kind: guards the interpreter
 // itself (a malformed-op regression would otherwise only show up as a
 // fuzzer "finding").

@@ -218,25 +218,7 @@ class ScopedDb {
   // down before Create so no shutdown-time writeback resurrects images
   // that never made it out of the pool.
   bool CrashAndReopen() {
-    if (db_ != nullptr) {
-      db_->EmulateCrash();
-    }
-    db_.reset();
-    StatusOr<std::unique_ptr<Database>> reopened = Database::Create(name_);
-    last_reopen_status_ = reopened.GetStatus();
-    if (!reopened.HasValue()) {
-      // Recovery diagnostics: a silent false here turns long fuzz sweeps
-      // into "replay crash reopen failed" mysteries.
-      LOG(ERROR) << "ScopedDb::CrashAndReopen: reopen failed: "
-                 << ToString(reopened.GetStatus());
-      // Keep the harness reusable after a failed recovery attempt. Database::
-      // Create may have opened and modified some files before returning its
-      // error, and this object has no Database left to clean them up.
-      RemoveDbFiles();
-      return false;
-    }
-    db_ = reopened.MoveValue();
-    return true;
+    return Reopen(true, [](const Status&) { return false; });
   }
 
   // Release the file lock while another reader prepares a snapshot. The
@@ -248,11 +230,20 @@ class ScopedDb {
   // the reopen must see exactly the committed state.  Callers must have
   // ended every transaction first.
   bool CloseAndReopen() {
+    return Reopen(false, [](const Status&) { return false; });
+  }
+
+  // Give pressure oracles one opportunity to relieve an injected limit and
+  // recover the same files before the usual terminal-failure cleanup.
+  bool Reopen(bool crash, auto retry) {
+    if (crash && db_) db_->EmulateCrash();
     Close();
-    StatusOr<std::unique_ptr<Database>> reopened = Database::Create(name_);
+    auto reopened = Database::Create(name_);
+    if (!reopened.HasValue() && retry(reopened.GetStatus()))
+      reopened = Database::Create(name_);
     last_reopen_status_ = reopened.GetStatus();
     if (!reopened.HasValue()) {
-      LOG(ERROR) << "ScopedDb::CloseAndReopen: reopen failed: "
+      LOG(ERROR) << "ScopedDb::Reopen: reopen failed: "
                  << ToString(reopened.GetStatus());
       RemoveDbFiles();
       return false;
