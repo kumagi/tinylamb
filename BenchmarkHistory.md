@@ -6,6 +6,34 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Cascades production wiring (`LO::kApply`, `ordering_required`, DPhyp `ConflictRule`, calibrated heap-fetch cost, idle Auto-ANALYZE)
+
+Branch `opt/cascade-complete` completes production wiring for
+`LO::kApply` decorrelation (removing `defer_post_where`), production
+`PhysicalProperties::ordering_required = true`, DPhyp `ConflictRule`
+extraction and projection in `EnumerateJoinGroup`, single-Memo grouped derived
+table optimization, TLSTATS v6 `AvgWidthBytes`-calibrated heap-fetch costing,
+and out-of-checkpoint idle Auto-ANALYZE (`Database::MaybeTriggerAutoAnalyzeIfIdle`).
+
+Verification:
+- All 6 lints (`check_layering.py`, `check_ooc_invariants.py --strict-stale`,
+  `check_perf_antipatterns.py --strict-stale`, `check_code_budget.py --strict-stale`,
+  `check_docs_links.py`, `check_tlaplus.py`): exit 0.
+- Full non-scale CTest (`ctest --test-dir build --output-on-failure -LE scale -j32`):
+  6,832 / 6,832 passed (0 failures, 2 standard skipped tests, 83.30 s).
+- `roadmap_bench.py run --lane sql_micro --threads 1,4 --quick` (20,000 rows,
+  `RelWithDebInfo`, 0 row-count diffs):
+
+| Case | 1T ms | 4T ms |
+|---|---:|---:|
+| `scan_filter_agg` | 33.1 | 46.3 |
+| `groupby_low_card` | 48.2 | 61.5 |
+| `groupby_high_card_topk` | 48.5 | 46.1 |
+| `groupby_high_card_full` | 59.9 | 54.9 |
+| `join_star_4way` | 95.7 | 93.7 |
+| `sort_window_topk` | 41.9 | 36.9 |
+| **Geomean** | **51.4** | **54.1** |
+
 ## 2026-12-20 — Native numeric builtins and shared scalar fallback
 
 We compared 5d582fd6 to b2e82f85 using the native SF1 protocol below.
