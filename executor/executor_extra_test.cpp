@@ -32,7 +32,6 @@
 #include "executor/detail/batch_expression.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
-#include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -964,27 +963,6 @@ TEST(ProjectionAuditTest, AffineFoldingPreservesIntermediateOverflow) {
   }
 }
 
-TEST(JoinAuditTest, BiasedKeysRequireBothSignedIntegerDomains) {
-  const Expression predicate = BinaryExpressionExp(
-      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "v")),
-                          BinaryOperation::kAdd, ConstantValueExp(Value(5))),
-      BinaryOperation::kEquals, ColumnValueExp(ColumnName("r", "v")));
-  const Schema right("r", {Column("v", ValueType::kInt64)});
-  Column unsigned_column("v", ValueType::kInt64);
-  unsigned_column.SetUnsigned(true);
-  for (const Column& column : {unsigned_column, Column("v", ValueType::kDouble),
-                               Column("v", ValueType::kVarChar)}) {
-    const Schema left("l", {column});
-    EXPECT_TRUE(
-        relational_detail::EqualityKeys(left, right, {predicate}).empty());
-  }
-  EXPECT_EQ(
-      relational_detail::EqualityKeys(
-          Schema("l", {Column("v", ValueType::kInt64)}), right, {predicate})
-          .size(),
-      1U);
-}
-
 TEST(WindowEvalTest, RowsFollowingInt64MaxDoesNotWrap) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("win_rows_max_" + RandomString()));
@@ -1294,47 +1272,6 @@ TEST(PipelineLoweringExtraTest, LimitPlanClearsScanOrigin) {
   EXPECT_FALSE(stream.scan_origin.has_value());
   ASSERT_SUCCESS(reader.PreCommit());
   db->DeleteAll();
-}
-
-TEST(ExecutorExtraTest,
-     CollectAndCountTableRefsVisitSampleVectorSearchDistinctOn) {
-  SelectStatement stmt;
-  SelectSource src;
-  src.table = "base_t";
-  TableSampleSpec sample;
-  auto sample_sub = std::make_shared<SelectStatement>();
-  sample_sub->SetSources({SelectSource("sample_dim", "")});
-  sample.size =
-      std::make_shared<QueryExpression>(sample_sub, nullptr, false, false);
-  src.sample = std::move(sample);
-
-  VectorSearchSpec vs;
-  vs.table = "base_t";
-  vs.column = "emb";
-  auto vs_sub = std::make_shared<SelectStatement>();
-  vs_sub->SetSources({SelectSource("vs_dim", "")});
-  vs.query = std::make_shared<QueryExpression>(vs_sub, nullptr, false, false);
-  src.vector_search = std::move(vs);
-  stmt.SetSources({std::move(src)});
-
-  auto dist_sub = std::make_shared<SelectStatement>();
-  dist_sub->SetSources({SelectSource("distinct_dim", "")});
-  stmt.SetDistinctOn(
-      {std::make_shared<QueryExpression>(dist_sub, nullptr, false, false)});
-
-  std::unordered_set<std::string> refs;
-  relational_detail::CollectStatementTableRefs(stmt, {}, &refs);
-  std::unordered_map<std::string, size_t> counts;
-  relational_detail::CountStatementTables(stmt, &counts);
-
-  EXPECT_TRUE(refs.contains("base_t"));
-  EXPECT_TRUE(refs.contains("sample_dim"));
-  EXPECT_TRUE(refs.contains("vs_dim"));
-  EXPECT_TRUE(refs.contains("distinct_dim"));
-  EXPECT_EQ(counts["base_t"], 1U);
-  EXPECT_EQ(counts["sample_dim"], 1U);
-  EXPECT_EQ(counts["vs_dim"], 1U);
-  EXPECT_EQ(counts["distinct_dim"], 1U);
 }
 
 TEST(ExecutorExtraTest, SelectionSimdStringHandlesTimestampTextSemantics) {

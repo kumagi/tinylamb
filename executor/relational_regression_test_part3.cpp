@@ -512,26 +512,6 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-TEST(RelationalPlanningTest, NullRejectingPredicateClassification) {
-  const Expression strict = BinaryExpressionExp(
-      ColumnValueExp(ColumnName("r", "v")), BinaryOperation::kGreaterThan,
-      ConstantValueExp(Value(int64_t{0})));
-  const Expression not_null = UnaryExpressionExp(
-      ColumnValueExp(ColumnName("r", "v")), UnaryOperation::kIsNotNull);
-  const Expression null_test = UnaryExpressionExp(
-      ColumnValueExp(ColumnName("r", "v")), UnaryOperation::kIsNull);
-  const Expression coalesced = BinaryExpressionExp(
-      FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("r", "v")),
-                                   ConstantValueExp(Value(int64_t{0}))}),
-      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
-  EXPECT_TRUE(relational_detail::IsNullRejectingPredicate(strict));
-  EXPECT_TRUE(relational_detail::IsNullRejectingPredicate(not_null));
-  EXPECT_TRUE(relational_detail::IsNullRejectingPredicate(
-      BinaryExpressionExp(strict, BinaryOperation::kAnd, null_test)));
-  EXPECT_FALSE(relational_detail::IsNullRejectingPredicate(null_test));
-  EXPECT_FALSE(relational_detail::IsNullRejectingPredicate(coalesced));
-}
-
 TEST_F(RelationalRegressionTest,
        FusedDimensionTupleKeepsNullsAndWideProbeKeys) {
   RelationalRun(*rs_,

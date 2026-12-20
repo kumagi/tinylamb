@@ -601,9 +601,7 @@ class PlannedExplainExecutor final : public ExecutorBase {
     if (!info.applied_rules.empty()) {
       out << "\n" << pad << "Applied rules: " << info.applied_rules;
     }
-    if (info.rule_name != "relational_ir") {
-      out << "\n" << pad << "Estimated rows: rows~" << rows_;
-    }
+    out << "\n" << pad << "Estimated rows: rows~" << rows_;
     if (info.local_cost.has_value() || info.cumulative_cost.has_value()) {
       out << "\n" << pad << "Cost:";
       if (info.local_cost.has_value()) {
@@ -1856,8 +1854,7 @@ Executor WithPlanExplain(Executor executor, Plan plan, vector<VT>* output_types,
       info.applied_rules.empty() && info.fallback_reason.empty()) {
     return executor;
   }
-  const size_t rows =
-      info.rule_name == "relational_ir" ? 0 : plan->EmitRowCount();
+  const size_t rows = plan->EmitRowCount();
   return make_shared<PlannedExplainExecutor>(std::move(executor), info, rows);
 }
 optional<ExplainRequest> ParseExplain(SV sql) {

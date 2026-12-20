@@ -25,9 +25,6 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   relational-path form of the dynamic join filter published in
   `common/runtime_filter.hpp`; it is applied as a pre-decode peek when the
   guarded column maps into the scan, and post-decode otherwise.
-- `planning_heuristics.{hpp,cpp}` — predicate analysis, join order/shape
-  choices (`AnalyzePredicates/Join/InnerJoin/HybridHashJoin/BuildInput`),
-  outer→inner reduction.
 - `subquery_runtime.{hpp,cpp}` — `Scope/CteMap/ExecutionRuntime`,
   `TableKeyFilter` (the owner-scoped stash of a published dynamic filter; the
   filter is a `RuntimeFilterGroup`, not a bare key set),
@@ -84,7 +81,7 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   debt was resolved in Wave 10 when `statement.hpp` moved to `expression/`.)
 - **Canonical vs. frozen**: `ooc/` and `pipeline/` are the canonical runtime.
   Legacy `Relation`-based fallback helpers (`relation`, `build_input`,
-  `planning_heuristics`, `subquery_runtime`, `relational_sort_limit`,
+  `subquery_runtime`, `relational_sort_limit`,
   `scan_source`, `inner_row_join`, `row_join`, `query_memory`, `spill_file`)
   are shrink-only — do not place new fast paths here to bypass
   `scripts/check_code_budget.py` (see root [`AGENTS.md`](../../AGENTS.md) §2).

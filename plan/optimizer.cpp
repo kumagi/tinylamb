@@ -2648,7 +2648,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
 
   Nameds proj_items = RewriteNotNullCounts(exp_sel, rctx.tables);
-  bool hid_semi = false, hid_ord = false;
+  bool hid_ord = false;
   const bool valid_ord =
       !q.order_expressions_.empty() &&
       q.order_expressions_.size() == q.order_ascending_.size();
@@ -3202,7 +3202,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     if (has_agg && q.having_) {
       wrap("having", {.operation = Op::kSelection, .predicate = q.having_});
     }
-    if (q.distinct_ && !hid_semi) {
+    if (q.distinct_) {
       wrap("distinct", {.operation = Op::kDistinct});
     }
     if (valid_ord) {
