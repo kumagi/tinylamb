@@ -2740,6 +2740,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                        : u.Or(lhs.failed, u.Sel(take, yes.failed, no.failed));
           break;
         }
+        case kNullIf:
         case kBinary: {
           const auto& lhs = values[inst.lhs].value;
           const auto& rhs = values[inst.rhs].value;
@@ -2749,7 +2750,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
             auto* active = call_active(missing, child_failed);
             const unsigned mask =
-                (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
+                (program.code[inst.lhs].kind == kLiteral && inst.kind != kNullIf
+                     ? 1
+                     : 0) |
                 (program.code[inst.rhs].kind == kLiteral ? 2 : 0);
             const bool distinct = LambScalar::IsDistinct(inst.op);
             const auto compare = distinct ? BO::kEquals : inst.op;
@@ -2795,7 +2798,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           break;
         }
       }
-      // DATE is a leaf only. Match Value::DateFromDays for both literal
+      if (inst.kind == kNullIf) {
+        // Equality determines only nullability. Preserve the original lane,
+        // including its type and signed zero, even for mixed comparisons.
+        auto* equal = u.And(u.Not(value.is_null), u.Ne(value.bits, u.I64(0)));
+        value = values[inst.lhs].value;
+        value.is_null = u.Or(value.is_null, equal);
+      }
+      // Match Value::DateFromDays for both literal
       // bindings and raw column words before comparing signed day counts.
       if (inst.type == ValueType::kDate) {
         auto* lo = u.I64(U64(kDateMinDays));

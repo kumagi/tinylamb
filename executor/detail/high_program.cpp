@@ -73,6 +73,11 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
            (value.kind == LambScalar::Kind::kInput &&
             schema.GetColumn(item.inputs[value.lhs]).IsBool());
   };
+  auto collated = [&](const LambScalar::Inst& operand) {
+    return operand.type == ValueType::kVarChar &&
+           operand.kind == LambScalar::Kind::kInput &&
+           schema.GetColumn(item.inputs[operand.lhs]).GetCollation();
+  };
   auto null_literal = [](const Expression& e) {
     return e && e->Type() == TypeTag::kConstantValue &&
            !dynamic_cast<const ParameterSlot*>(e.get()) &&
@@ -216,6 +221,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             return false;
           third = code.back().type;
         }
+        if (call->FuncId() == F::kNullif) {
+          if (args.size() != 2 || collated(code[child]) || collated(code[rhs]))
+            return false;
+          code.push_back({kNullIf, child, rhs, BinaryOperation::kEquals,
+                          code[child].type});
+          return true;
+        }
         const auto type = LambScalar::BuiltinResult(
             call->FuncId(), code[child].type, second, third);
         if (!type) return false;
@@ -321,13 +333,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const auto type =
           LambScalar::BinaryResult(b.Op(), code[lhs].type, code.back().type);
       if (!type) return false;
-      if (code[lhs].type == ValueType::kVarChar) {
-        for (const auto* operand : {&code[lhs], &code.back()}) {
-          if (operand->kind == LambScalar::Kind::kInput &&
-              schema.GetColumn(item.inputs[operand->lhs]).GetCollation())
-            return false;
-        }
-      }
+      if (collated(code[lhs]) || collated(code.back())) return false;
       code.push_back({LambScalar::Kind::kBinary, lhs,
                       static_cast<uint32_t>(code.size() - 1), b.Op(), *type});
     }

@@ -1085,6 +1085,50 @@ TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
       0, InExpressionExp(n, {day(1), day(2), day(3), day(4)}), schema));
 }
 
+TEST(HighProgramTest, NullIfChecksBothArgumentsAndReturnsTheOriginalLeftLane) {
+  const Schema schema(
+      "t", {Column("n", ValueType::kInt64), Column("x", ValueType::kDouble),
+            Column("s", ValueType::kVarChar), Column("d", ValueType::kDate)});
+  const auto n = ColumnValueExp("t.n"), x = ColumnValueExp("t.x"),
+             s = ColumnValueExp("t.s"), d = ColumnValueExp("t.d");
+  const auto day = Value::DateFromDays(-1);
+  const auto a = ConstantValueExp(Value("a"));
+  const auto one = ConstantValueExp(Value(1));
+  const auto slice = FunctionCallExp("substr", {a, one, n});
+  auto nullif = [](const Expression& left, const Expression& right) {
+    return FunctionCallExp("nullif", {left, right});
+  };
+  DataChunk input(schema);
+  input.Append(Row({Value(1), Value(1.0), Value("a"), day}));
+  input.Append(
+      Row({Value(2), Value(-0.0), Value("ab"), Value::DateFromDays(3)}));
+  input.Append(Row({Value(), Value(1.5), Value(), Value()}));
+  input.Append(Row({Value(3), Value(), Value("b"), day}));
+  input.Append(Row({Value(-1), Value(0.0), Value(), day}));
+  const std::vector<uint32_t> order{2, 1, 0, 3, 1, 4};
+
+  CheckBuiltinStage(schema, input, nullif(n, x), order, {});
+  CheckBuiltinStage(schema, input, nullif(x, n), order, {});
+  CheckBuiltinStage(schema, input, nullif(d, ConstantValueExp(day)), order, {});
+  CheckBuiltinStage(schema, input, nullif(s, a), order, {});
+  CheckBuiltinStage(schema, input, nullif(a, s), order, {});
+  CheckBuiltinStage(schema, input, nullif(nullif(a, s), s), order, {});
+  CheckBuiltinStage(schema, input, nullif(s, slice), {2, 1, 0, 3}, {4});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {nullif(s, slice), a}), order,
+                    {});
+
+  auto item = LambProjectionStage::Match(0, nullif(x, n), schema);
+  ASSERT_TRUE(item);
+  auto& root = item->program.code.back();
+  ASSERT_EQ(root.kind, LambScalar::Kind::kNullIf);
+  root.type = ValueType::kInt64;
+  EXPECT_FALSE(item->program.Valid());
+  root.type = ValueType::kDouble;
+  root.op = BinaryOperation::kAdd;
+  EXPECT_FALSE(item->program.Valid());
+}
+
 TEST(HighProgramTest, TextDistinctnessEvaluatesBothNullableOperands) {
   using Op = BinaryOperation;
   const Schema schema(

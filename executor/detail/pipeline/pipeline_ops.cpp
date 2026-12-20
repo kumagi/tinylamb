@@ -4328,6 +4328,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
       case kInSet:
       case kCallBuiltin:
       case kUnary:
+      case kNullIf:
       case kBinary: {
         auto result = [&]() -> StatusOr<Value> {
           const auto& arg = values[inst.lhs];
@@ -4484,7 +4485,14 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
         }();
         if (result.HasValue()) {
-          values[id] = result.MoveValue();
+          if (inst.kind == kNullIf) {
+            if (result.Value().IsNull() || !result.Value().Truthy())
+              finish_branch(id, inst.lhs);
+            else
+              values[id] = Value();
+          } else {
+            values[id] = result.MoveValue();
+          }
           break;
         }
         if (BatchExpression::MustAbort(result.GetStatus()))

@@ -44,7 +44,8 @@ struct LambScalar {
     kIsError,
     kNullIfError,
     kCast,
-    kSafeCast
+    kSafeCast,
+    kNullIf
   };
   struct Inst {
     // Keep the four byte-sized tags together so a full registry ID fits
@@ -131,8 +132,8 @@ struct LambScalar {
         continue;
       parents[node.lhs] = id;
       if ((node.kind == kCallBuiltin && node.rhs) || node.kind == kBinary ||
-          node.kind == kIfError || node.kind == kSelect ||
-          node.kind == kCoalesce)
+          node.kind == kNullIf || node.kind == kIfError ||
+          node.kind == kSelect || node.kind == kCoalesce)
         parents[node.rhs] = id;
       if (node.kind == kSelect || node.has_third) parents[id - 1] = id;
     }
@@ -146,7 +147,8 @@ struct LambScalar {
         !SliceInput(code[id].type))
       return false;
     const auto kind = code[parent].kind;
-    return kind == Kind::kSelect || kind == Kind::kCoalesce ||
+    return (kind == Kind::kNullIf && code[parent].lhs == id) ||
+           kind == Kind::kSelect || kind == Kind::kCoalesce ||
            kind == Kind::kIfError || kind == Kind::kNullIfError;
   }
   [[nodiscard]] bool NeedsArena() const noexcept {
@@ -163,8 +165,8 @@ struct LambScalar {
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     for (const auto& inst : code)
-      if (HandlesError(inst.kind) || inst.kind == Kind::kSelect ||
-          inst.kind == Kind::kCoalesce ||
+      if (HandlesError(inst.kind) || inst.kind == Kind::kNullIf ||
+          inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
           (inst.kind == Kind::kBinary && IsLogical(inst.op)))
         return true;
     return false;
@@ -378,6 +380,7 @@ struct LambScalar {
              code[node].kind == Kind::kUnary ||
              code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kInSet ||
+             code[node].kind == Kind::kNullIf ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
              code[node].kind == Kind::kCoalesce)
@@ -491,6 +494,11 @@ struct LambScalar {
             return false;
           break;
         }
+        case Kind::kNullIf:
+          if (inst.op != BinaryOperation::kEquals || inst.lhs >= id ||
+              inst.type != code[inst.lhs].type)
+            return false;
+          [[fallthrough]];
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
               Predicate(code[inst.lhs]) != IsLogical(inst.op) ||
@@ -498,7 +506,7 @@ struct LambScalar {
               (tree &&
                (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)) ||
               BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=
-                  inst.type)
+                  (inst.kind == Kind::kNullIf ? ValueType::kInt64 : inst.type))
             return false;
           break;
         default:
@@ -511,6 +519,7 @@ struct LambScalar {
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kInSet ||
+            code.back().kind == Kind::kNullIf ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||
             code.back().kind == Kind::kCoalesce) &&
