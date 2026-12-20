@@ -2525,8 +2525,9 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
         return Value(i % 4 == 0 ? hi : lo);
       };
       // Exercise unsigned offsets above the sign bit of each packed width.
-      const Row row({key(6, 6), key(5, 250), key(-9000, 50000),
-                     key(-1000000000, 1800000000),
+      // The two predicate columns have different NULL maps and run ends.
+      const Row row({key(6, 6), i % 11 ? Value(i % 3 ? 5 : 250) : Value(),
+                     key(-9000, 50000), key(-1000000000, 1800000000),
                      i % 13 ? Value(i) : Value()});
       ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
     }
@@ -2551,8 +2552,15 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
   ASSERT_EQ(store->is_block_lazy, lazy);
   ASSERT_FALSE(store->blocks.empty());
   constexpr std::array<uint8_t, 4> widths{0, 1, 2, 4};
-  for (slot_t col = 0; col < widths.size(); ++col) {
-    if (lazy && col != 2) continue;
+  struct Case {
+    slot_t col;
+    size_t keys;
+  };
+  for (const auto [col, keys] : {Case{0, 1}, Case{1, 1}, Case{2, 1}, Case{3, 1},
+                                 Case{2, 2}, Case{2, 3}}) {
+    if ((lazy && col != 2) || (keys == 3 && std::string_view(scheme) != "for"))
+      continue;
+    SCOPED_TRACE(keys);
     SCOPED_TRACE(static_cast<int>(widths[col]));
     const auto& packed = store->blocks.front().columns[col];
     if (std::string_view(scheme) == "for") {
@@ -2565,17 +2573,29 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
       ASSERT_TRUE(FindPaxPackedView(packed.pax_native_bytes, 0));
     }
     ASSERT_TRUE(packed.has_null);
-    const Schema projected("t", {schema.GetColumn(col), schema.GetColumn(4)});
+    std::vector<slot_t> slots;
+    if (keys == 3) slots.push_back(0);
+    if (keys >= 2) slots.push_back(1);
+    slots.push_back(col);
+    slots.push_back(4);
+    std::vector<Column> fields;
+    for (auto slot : slots) fields.push_back(schema.GetColumn(slot));
+    const Schema projected("t", std::move(fields));
     const auto k = ColumnValueExp("k" + std::to_string(widths[col]));
     using enum BinaryOperation;
-    std::vector<Expression> clauses{
-        BinaryExpressionExp(BinaryExpressionExp(k, kAdd, k), kGreaterThan,
-                            ConstantValueExp(Value(10)))};
+    // Resolve the first operand from the second projected slot and reuse it
+    // after the other key. A third distinct operand must use ordinary SSA.
+    Expression sum = k;
+    if (keys >= 2) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k1"));
+    if (keys == 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
+    const auto predicate =
+        BinaryExpressionExp(BinaryExpressionExp(sum, kAdd, k), kGreaterThan,
+                            ConstantValueExp(Value(keys == 1 ? 10 : 100010)));
+    std::vector<Expression> clauses{predicate};
     auto filter = relational_detail::CompileScanFilter(
         clauses, projected, nullptr, /*compile_residual=*/false);
     PipelineContext ctx(&reader, QueryMemoryGrant{});
-    ParallelTableScanSource scan(&table, projected,
-                                 std::vector<slot_t>{col, 4});
+    ParallelTableScanSource scan(&table, projected, slots);
     scan.SetRowFilter(std::move(clauses), std::move(filter), {});
 
     std::vector<std::pair<RowPosition, Row>> expected, actual;
@@ -2592,13 +2612,18 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
     auto it = table.BeginFullScan(reader.txn_);
     for (; it.IsValid(); ++it) {
       const Row row = *it;
-      if (!row[col].IsNull() && row[col].AsInt64() + row[col].AsInt64() > 10)
-        expected.emplace_back(it.Position(), Row({row[col], row[4]}));
+      ASSIGN_OR_ASSERT_FAIL(Value, keep, predicate->TryEvaluate(row, schema));
+      if (!keep.IsNull() && keep.Truthy()) {
+        std::vector<Value> projected_values;
+        for (auto slot : slots) projected_values.push_back(row[slot]);
+        expected.emplace_back(it.Position(), Row(std::move(projected_values)));
+      }
     }
     ASSERT_SUCCESS(it.GetStatus());
     ASSERT_FALSE(expected.empty());
     EXPECT_EQ(actual, expected);
-    const bool use_jit = BytecodeEnabled() && JitInt64Kernels::Available();
+    const bool use_jit = keys <= kMaxPackedColumns && BytecodeEnabled() &&
+                         JitInt64Kernels::Available();
     const bool dictionary = std::string_view(scheme) == "narrowdict" ||
                             std::string_view(scheme) == "DICT" ||
                             std::string_view(scheme) == "OPDICT";

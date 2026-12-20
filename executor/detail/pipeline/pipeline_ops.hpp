@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -355,10 +356,10 @@ class ParallelTableScanSource final : public PipelineSource {
                                               uint32_t r0, size_t count,
                                               const uint32_t* rel_sel,
                                               DataChunk* dst) const;
-  [[nodiscard]] std::optional<slot_t> CompressedFilterColumn() const;
-  [[nodiscard]] StatusOr<bool> TryFilterPackedColumn(
-      PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
-      size_t& take, std::vector<uint32_t>* out_sel) const;
+  [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
+  [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
+      PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
+      uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const;
@@ -412,24 +413,27 @@ class ParallelTableScanSource final : public PipelineSource {
   std::vector<Expression> row_filter_conjuncts_;
   struct ScanPredicate {
     ScanPredicate(const LambProjectionStage::Item& item,
-                  std::vector<int64_t> literals)
-        : cold{item, std::move(literals), {}} {}
+                  std::vector<int64_t> literals,
+                  const ParallelTableScanSource& scan);
     const LambProjectionStage::Bound& ForBatch(size_t rows) const;
     LambProjectionStage::Bound cold;
     size_t threshold{JitDefaultThresholdRows()};
     mutable std::atomic<size_t> eligible_rows{};
     mutable std::once_flag promote;
     mutable std::optional<LambProjectionStage::Bound> hot;
-    // One kernel per physical width for a single referenced column, including
-    // repeated operands. No cross-product of column representations.
+    // Input ordinals are independent of projected and physical column slots.
+    std::array<slot_t, kMaxPackedColumns> slots{};
+    size_t slot_count{};
+    std::vector<uint8_t> input_columns;
+    // Only specialize observed layouts, with a fixed budget per predicate.
     struct PackedBinding {
-      std::atomic<uint16_t> tag{};
+      std::atomic<uint32_t> tag{};
       std::atomic<size_t> rows{};
       std::once_flag promote;
       std::optional<JitInt64Kernels> kernel;
     };
     mutable std::array<PackedBinding, 4> compressed;
-    const JitInt64Kernels* BindPacked(JitPackedLayout layout,
+    const JitInt64Kernels* BindPacked(std::span<const JitPackedLayout> layouts,
                                       size_t rows) const;
   };
   std::variant<std::monostate, ScanPredicate, BytecodeProgram>

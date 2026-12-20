@@ -1735,6 +1735,32 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   return true;
 }
 
+ParallelTableScanSource::ScanPredicate::ScanPredicate(
+    const LambProjectionStage::Item& item, std::vector<int64_t> literals,
+    const ParallelTableScanSource& scan)
+    : cold{item, std::move(literals), {}} {
+  static_assert(kMaxPackedColumns <= TypedColumnSelection::kMaxColumns);
+  if (!JitInt64Kernels::Available()) return;
+  input_columns.reserve(item.inputs.size());
+  size_t count = 0;
+  for (const auto& inst : item.program.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.type != ValueType::kInt64) return;
+    const auto column = item.inputs[inst.lhs];
+    if (column >= scan.OutputColumnCount()) return;
+    const auto slot = scan.TableColumnSlot(column);
+    if (slot >= scan.table_->GetSchema().ColumnCount()) return;
+    size_t index = 0;
+    while (index < count && slots[index] != slot) ++index;
+    if (index == count) {
+      if (count == slots.size()) return;
+      slots[count++] = slot;
+    }
+    input_columns.push_back(static_cast<uint8_t>(index));
+  }
+  slot_count = count;
+}
+
 const LambProjectionStage::Bound&
 ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
   if (!JitInt64Kernels::Available()) return cold;
@@ -1753,12 +1779,15 @@ ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
 }
 
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
-    JitPackedLayout layout, size_t rows) const {
+    std::span<const JitPackedLayout> layouts, size_t rows) const {
   if (!JitInt64Kernels::Available()) return nullptr;
   // Each slot is claimed once. Limit specialization even if neighboring
   // subregions use different bit widths. call_once publishes the kernel.
-  const auto tag = static_cast<uint16_t>(
-      1 + layout.bits + 128 * layout.msb_first + 256 * layout.dictionary);
+  static_assert(9 * kMaxPackedColumns < 32);
+  uint32_t tag = 1;
+  for (const auto& layout : layouts)
+    tag = (tag << 9) | layout.bits | (uint32_t{layout.msb_first} << 7) |
+          (uint32_t{layout.dictionary} << 8);
   for (auto& binding : compressed) {
     auto seen = binding.tag.load(std::memory_order_relaxed);
     if (seen == 0 && binding.tag.compare_exchange_strong(
@@ -1771,8 +1800,8 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
       if (before < threshold && rows < threshold - before) return nullptr;
     }
     std::call_once(binding.promote, [&] {
-      binding.kernel =
-          JitInt64Kernels::CompilePackedSelection(cold.stage.program, layout);
+      binding.kernel = JitInt64Kernels::CompilePackedSelection(
+          cold.stage.program, layouts, input_columns);
     });
     return binding.kernel ? &*binding.kernel : nullptr;
   }
@@ -1808,7 +1837,7 @@ void ParallelTableScanSource::SetRowFilter(
       if (auto stage =
               LambFilterStage::Match(combined, output_schema_, &literals)) {
         row_filter_batch_.emplace<ScanPredicate>(*stage->predicate,
-                                                 std::move(literals));
+                                                 std::move(literals), *this);
       } else if (programs.complete) {
         if (auto bytecode = BytecodeCompiler::Compile(
                 combined, output_schema_, BytecodeCompiler::Context::kFilter))
@@ -2699,33 +2728,28 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
                                       dst);
 }
 
-std::optional<slot_t> ParallelTableScanSource::CompressedFilterColumn() const {
+std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
+    const {
   const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || HasRuntimeFilters() || !JitInt64Kernels::Available())
-    return std::nullopt;
-  const auto& inputs = predicate->cold.stage.inputs;
-  if (inputs.empty() || !std::ranges::all_of(inputs, [&](size_t col) {
-        return col == inputs.front();
-      }))
-    return std::nullopt;
-  return TableColumnSlot(inputs.front());
+  if (!predicate || !predicate->slot_count || HasRuntimeFilters()) return {};
+  return std::span(predicate->slots).first(predicate->slot_count);
 }
 
-StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
-    PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
-    size_t& take, std::vector<uint32_t>* out_sel) const {
-  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || !take || cb.type != ValueType::kInt64 || cb.is_unsigned ||
-      take > UINT32_MAX - r0 || (cb.has_null && cb.Nulls().size() < r0 + take))
-    return false;
+namespace {
+std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
+                                            uint32_t r0, size_t take) {
+  if (cb.type != ValueType::kInt64 || cb.is_unsigned ||
+      (cb.has_null && cb.Nulls().size() < r0 + take))
+    return std::nullopt;
   PaxPackedView view{};
   if (!cb.pax_native_bytes.empty()) {
     const auto sub = FindPaxPackedView(cb.pax_native_bytes, r0);
-    if (!sub) return false;
+    if (!sub) return std::nullopt;
     view = *sub;
   } else if (cb.dict && cb.dict->active && !cb.dict_codes.empty()) {
     const auto entries = cb.dict->IntEntries();
-    if (entries.empty() || cb.dict_codes.size() < r0 + take) return false;
+    if (entries.empty() || cb.dict_codes.size() < r0 + take)
+      return std::nullopt;
     view = {cb.dict_codes,
             0,
             static_cast<uint32_t>(r0 + take),
@@ -2740,7 +2764,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
                            cb.min_int != cb.for_base)) ||
         (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
          cb.for_width != 4))
-      return false;
+      return std::nullopt;
     view = {cb.for_bytes,
             0,
             static_cast<uint32_t>(r0 + take),
@@ -2748,65 +2772,98 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
             static_cast<uint8_t>(8 * cb.for_width),
             false};
   }
-  const auto offset = r0 - view.start_row;
-  if (offset >= view.row_count) return false;
-  const auto n = std::min<size_t>(take, view.row_count - offset);
-  const auto* kernel = predicate->BindPacked(
-      {view.bits, view.msb_first, !view.dictionary.empty()}, n);
+  return view;
+}
+}  // namespace
+
+StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
+    PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
+    uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const {
+  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
+  if (!predicate || !take || take > UINT32_MAX - r0 || columns.empty() ||
+      columns.size() != predicate->slot_count)
+    return false;
+  std::array<PaxPackedView, kMaxPackedColumns> views{};
+  std::array<JitPackedLayout, kMaxPackedColumns> layouts{};
+  std::array<JitPackedInput, kMaxPackedColumns> inputs{};
+  std::array<uint32_t, kMaxPackedColumns> run_end{};
+  bool has_runs = false, has_dict = false, has_for = false;
+  size_t n = take;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& cb = *columns[i];
+    auto sub = ScanPackedView(cb, r0, take);
+    if (!sub) return false;
+    auto& view = views[i];
+    view = *sub;
+    const auto offset = r0 - view.start_row;
+    if (offset >= view.row_count) return false;
+    n = std::min<size_t>(n, view.row_count - offset);
+    const bool dict = !view.dictionary.empty();
+    layouts[i] = {view.bits, view.msb_first, dict};
+    inputs[i] = {view.deltas, offset,
+                 cb.has_null ? cb.Nulls().data() + r0 : nullptr, view.base,
+                 view.dictionary};
+    if (!view.runs.empty())
+      has_runs = true;
+    else if (dict)
+      has_dict = true;
+    else
+      has_for = true;
+  }
+  const auto* kernel =
+      predicate->BindPacked(std::span(layouts).first(columns.size()), n);
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
   out_sel->resize(n);
-  const uint8_t* nulls = cb.has_null ? cb.Nulls().data() + r0 : nullptr;
-  const auto* literals = predicate->cold.literals.data();
-  const bool rle = !view.runs.empty();
+  // A run is a constant (width zero). Each cursor advances independently
+  // in its own subregion; split at the earliest run end across all keys.
   size_t count = 0;
-  if (!rle) {
-    count =
-        kernel->RunPackedSelection(view.deltas, offset, nulls, view.base, n,
-                                   literals, out_sel->data(), view.dictionary);
-  } else {
-    // A run is a constant input. Clip both ends to this slice, keeping
-    // nulls and the output positions relative to the original batch.
-    size_t skip = offset;
-    for (size_t done = 0; done < n;) {
-      int64_t value;
-      uint32_t length;
-      if (!view.NextRun(&value, &length) || !length) {
-        count = n + 1;
-        break;
+  for (size_t done = 0; done < n;) {
+    size_t part = n - done;
+    for (size_t i = 0; i < columns.size(); ++i) {
+      auto& input = inputs[i];
+      if (run_end[i] || !views[i].runs.empty()) {
+        while (run_end[i] <= input.first_row) {
+          uint32_t length;
+          if (!views[i].NextRun(&input.base, &length) || !length ||
+              length > views[i].row_count - run_end[i]) {
+            out_sel->clear();
+            return false;
+          }
+          run_end[i] += length;
+        }
+        part = std::min<size_t>(part, run_end[i] - input.first_row);
       }
-      if (skip >= length) {
-        skip -= length;
-        continue;
-      }
-      const auto part = std::min(n - done, length - skip);
-      skip = 0;
-      const auto kept = kernel->RunPackedSelection(
-          {}, 0, nulls ? nulls + done : nullptr, value, part, literals,
-          out_sel->data() + count);
-      if (kept > part) {
-        count = n + 1;
-        break;
-      }
+    }
+    const auto kept = kernel->RunPackedSelection(
+        std::span(inputs).first(columns.size()), part,
+        predicate->cold.literals.data(), out_sel->data() + count);
+    if (kept > part) {
+      // Replay the entire slice. Neither the input cursor nor any prefix
+      // of the logical selection has been published.
+      out_sel->clear();
+      return false;
+    }
+    if (done)
       for (size_t k = 0; k < kept; ++k)
         (*out_sel)[count + k] += static_cast<uint32_t>(done);
-      count += kept;
-      done += part;
-    }
+    count += kept;
+    done += part;
+    if (done != n)
+      for (auto& input : std::span(inputs).first(columns.size())) {
+        input.first_row += static_cast<uint32_t>(part);
+        if (input.nulls) input.nulls += part;
+      }
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  if (count > n) {
-    // Nothing has been emitted or advanced. Replay with the ordinary
-    // evaluator so that overflow and short-circuit semantics are preserved.
-    out_sel->clear();
-    return false;
-  }
   take = n;
   out_sel->resize(count);
-  auto& counter = rle                       ? ctx->lamb_rle_jit_batches
-                  : view.dictionary.empty() ? ctx->lamb_for_jit_batches
-                                            : ctx->lamb_dict_jit_batches;
-  counter.fetch_add(1, std::memory_order_relaxed);
+  if (has_runs)
+    ctx->lamb_rle_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  if (has_dict)
+    ctx->lamb_dict_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  if (has_for)
+    ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -3522,11 +3579,14 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
                                               direct_take, &w.filter_sel);
     if (!direct) {
       direct_take = std::min(direct_take, remaining);
-      if (const auto col = CompressedFilterColumn()) {
-        ASSIGN_OR_RETURN(
-            bool, compressed,
-            TryFilterPackedColumn(ctx, blk.columns[*col], w.lstable_row_cursor,
-                                  direct_take, &w.filter_sel));
+      if (const auto cols = CompressedFilterColumns(); !cols.empty()) {
+        std::array<const LSTableColumnBlock*, kMaxPackedColumns> keys{};
+        for (size_t i = 0; i < cols.size(); ++i)
+          keys[i] = &blk.columns[cols[i]];
+        ASSIGN_OR_RETURN(bool, compressed,
+                         TryFilterPackedColumns(
+                             ctx, std::span(keys).first(cols.size()),
+                             w.lstable_row_cursor, direct_take, &w.filter_sel));
         direct = compressed;
       }
     }
@@ -3746,14 +3806,14 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
       }
       w.typed_chunk.Reset();
       TypedColumnSelection selection;
-      if (const auto col = CompressedFilterColumn()) {
-        selection.column = *col;
+      selection.columns = CompressedFilterColumns();
+      if (!selection.columns.empty()) {
         selection.rows = &w.filter_sel;
-        selection.select = [this, ctx](const LSTableColumnBlock& cb,
-                                       uint32_t r0, size_t& n,
-                                       std::vector<uint32_t>* rows) {
-          return TryFilterPackedColumn(ctx, cb, r0, n, rows);
-        };
+        selection.select =
+            [this, ctx](std::span<const LSTableColumnBlock* const> keys,
+                        uint32_t r0, size_t& n, std::vector<uint32_t>* rows) {
+              return TryFilterPackedColumns(ctx, keys, r0, n, rows);
+            };
         w.typed_batch.selection = &selection;
       }
       const auto decoded = FillTypedBatch(

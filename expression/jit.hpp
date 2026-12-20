@@ -87,6 +87,15 @@ struct JitPackedLayout {
   bool operator==(const JitPackedLayout&) const = default;
 };
 
+inline constexpr size_t kMaxPackedColumns = 2;
+struct JitPackedInput {
+  std::span<const uint8_t> codes;
+  uint32_t first_row{};
+  const uint8_t* nulls{};
+  int64_t base{};
+  std::span<const uint8_t> dictionary{};
+};
+
 // The handle pins the ORC module across cache eviction.
 class JitInt64Kernels {
  public:
@@ -96,9 +105,10 @@ class JitInt64Kernels {
   [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter);
-  // All predicate inputs name the same signed INT64 column.
+  // Map each INT64 input occurrence to one physical column.
   static std::optional<JitInt64Kernels> CompilePackedSelection(
-      const LambScalar& predicate, JitPackedLayout layout);
+      const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
+      std::span<const uint8_t> input_columns);
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr);
   static std::optional<JitInt64Kernels> CompileStage(
@@ -120,9 +130,8 @@ class JitInt64Kernels {
   // Dictionary mode ignores base and takes unaligned INT64 entries
   // in big-endian order for MSB-first codes and native order otherwise.
   [[nodiscard]] uint64_t RunPackedSelection(
-      std::span<const uint8_t> codes, uint32_t first_row, const uint8_t* nulls,
-      int64_t base, uint64_t count, const int64_t* literals, uint32_t* logical,
-      std::span<const uint8_t> dictionary = {}) const noexcept;
+      std::span<const JitPackedInput> columns, uint64_t count,
+      const int64_t* literals, uint32_t* logical) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,
