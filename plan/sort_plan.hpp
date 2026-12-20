@@ -116,6 +116,10 @@ class SortPlan : public PlanBase {
            (child_ != nullptr && child_->DependsOnClusteredOrder());
   }
   [[nodiscard]] Collation OrderCollation() const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return key_index < keys_.size() ? keys_[key_index].collation
+                                    : Collation::kNone;
+  }
   [[nodiscard]] const std::vector<SortKey>& Keys() const { return keys_; }
   [[nodiscard]] const Plan& Child() const { return child_; }
   void Dump(std::ostream& output, int indent) const override;

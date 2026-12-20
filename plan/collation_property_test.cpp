@@ -259,4 +259,25 @@ TEST(CollationPropertyTest, ExplainTextNamesTheCollationOnlyWhenSet) {
             std::string::npos);
 }
 
+TEST(CollationPropertyTest, PerKeyCollationDistinguishesMixedOrderings) {
+  Plan mixed = std::make_shared<SortPlan>(
+      Leaf(), std::vector<SortKey>{BinarySortKey(), CiSortKey()});
+  PhysicalProperties req_match;
+  req_match.ordering = {ColumnName("name"), ColumnName("name")};
+  req_match.sort_ascending = {true, true};
+  req_match.sort_collations = {"", "und:ci"};
+
+  PhysicalProperties req_swapped = req_match;
+  req_swapped.sort_collations = {"und:ci", ""};
+
+  PhysicalProperties req_all_bin = req_match;
+  req_all_bin.sort_collations = {"", ""};
+
+  EXPECT_NE(req_match.Key(), req_swapped.Key());
+  EXPECT_NE(req_match.Key(), req_all_bin.Key());
+  EXPECT_TRUE(SatisfiesOrderingCollation(mixed, req_match));
+  EXPECT_FALSE(SatisfiesOrderingCollation(mixed, req_swapped));
+  EXPECT_FALSE(SatisfiesOrderingCollation(mixed, req_all_bin));
+}
+
 }  // namespace tinylamb::cascades

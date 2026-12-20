@@ -572,6 +572,7 @@ struct PhysicalProperties {
   std::vector<ColumnName> ordering;
   std::vector<bool> sort_ascending{};
   std::vector<std::optional<bool>> sort_nulls_first{};
+  std::vector<std::string> sort_collations{};
   std::string collation{};
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};

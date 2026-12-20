@@ -188,6 +188,7 @@ void ClearOrdering(PP& p) {
   p.ordering.clear();
   p.sort_ascending.clear();
   p.sort_nulls_first.clear();
+  p.sort_collations.clear();
   p.collation.clear();
 }
 size_t CappedLimit(size_t off, size_t cnt, size_t outer) {
@@ -217,6 +218,9 @@ std::string FormatProps(const PP& p) {
       if (const auto nf = p.sort_nulls_first[i]; nf.has_value()) {
         out += *nf ? " NULLS FIRST" : " NULLS LAST";
       }
+    }
+    if (i < p.sort_collations.size() && !p.sort_collations[i].empty()) {
+      out.append(" COLLATE ").append(p.sort_collations[i]);
     }
   }
   out += "], limit_hint=";
@@ -887,6 +891,10 @@ std::string PhysicalProperties::Key() const {
     k += i >= sort_ascending.size() || sort_ascending[i] ? 'a' : 'd';
     k += has_nf ? ':' : '=';
     k += nf.has_value() ? (*nf ? 'f' : 'l') : '?';
+    if (i < sort_collations.size() && !sort_collations[i].empty()) {
+      k += ':';
+      esc(sort_collations[i]);
+    }
   }
   if (!collation.empty()) {
     k += "|col:";
@@ -1039,9 +1047,36 @@ bool ImplementationRuleSet::Contains(std::string_view name) const {
 }
 
 bool SatisfiesOrderingCollation(const Plan& plan, const PP& req) {
-  return plan != nullptr &&
-         (plan->OrderCollation() == Collation::kCaseInsensitive) ==
-             (CollationFromName(req.collation) == Collation::kCaseInsensitive);
+  if (plan == nullptr) {
+    return false;
+  }
+  const bool fallback_ci =
+      CollationFromName(req.collation) == Collation::kCaseInsensitive;
+  if (!req.sort_collations.empty()) {
+    const size_t n = std::max(req.ordering.size(), req.sort_collations.size());
+    for (size_t i = 0; i < n; ++i) {
+      const bool want_ci =
+          (i < req.sort_collations.size() && !req.sort_collations[i].empty())
+              ? (CollationFromName(req.sort_collations[i]) ==
+                 Collation::kCaseInsensitive)
+              : fallback_ci;
+      if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
+          want_ci) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (req.ordering.size() > 1) {
+    for (size_t i = 0; i < req.ordering.size(); ++i) {
+      if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
+          fallback_ci) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return (plan->OrderCollation() == Collation::kCaseInsensitive) == fallback_ci;
 }
 
 void AttachPlanExplainInfo(PlanAlternative& alt, const PP& req,

@@ -141,6 +141,10 @@ class PlanBase {
   [[nodiscard]] virtual Collation OrderCollation() const {
     return Collation::kNone;
   }
+  // Per-key collation for multi-key orderings (defaults to OrderCollation()).
+  [[nodiscard]] virtual Collation OrderCollationAt(size_t /*key_index*/) const {
+    return OrderCollation();
+  }
   // True when ordering was measured from stored layout (clustered full scan),
   // so costing does not treat it as a free early stop.
   [[nodiscard]] virtual bool OrderIsMeasured() const { return false; }

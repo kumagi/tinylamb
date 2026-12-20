@@ -70,6 +70,9 @@ class LimitPlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return src_->OrderCollationAt(key_index);
+  }
   [[nodiscard]] bool EnforcesLimit(size_t limit_count,
                                    size_t limit_offset) const override {
     return limit_count == limit_count_ && limit_offset >= prior_offset_ &&

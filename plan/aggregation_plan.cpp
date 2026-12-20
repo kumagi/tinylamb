@@ -309,6 +309,14 @@ Collation AggregationPlan::OrderCollation() const {
   return res;
 }
 
+Collation AggregationPlan::OrderCollationAt(size_t key_index) const {
+  if (strategy_ == AggregationStrategy::kHash ||
+      key_index >= group_keys_.size()) {
+    return Collation::kNone;
+  }
+  return CollationOfExpression(group_keys_[key_index].expression);
+}
+
 std::string HashAggregatePlan::MemorySuffix() const {
   return " (hash table, budget=" +
          std::to_string(Memory().memory_budget_bytes) +

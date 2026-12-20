@@ -63,6 +63,9 @@ class RelationRenamePlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return src_->OrderCollationAt(key_index);
+  }
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }

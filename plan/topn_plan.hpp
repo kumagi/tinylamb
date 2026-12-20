@@ -76,6 +76,10 @@ class TopNPlan final : public PlanBase {
            (child_ != nullptr && child_->DependsOnClusteredOrder());
   }
   [[nodiscard]] Collation OrderCollation() const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return key_index < keys_.size() ? keys_[key_index].collation
+                                    : Collation::kNone;
+  }
   [[nodiscard]] const std::vector<TopNKey>& Keys() const { return keys_; }
   [[nodiscard]] size_t Limit() const { return limit_; }
   [[nodiscard]] size_t Offset() const { return offset_; }

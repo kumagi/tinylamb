@@ -97,6 +97,7 @@ class AggregationPlan : public PlanBase {
     return false;
   }
   [[nodiscard]] Collation OrderCollation() const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override;
 
   [[nodiscard]] const std::vector<NamedExpression>& GroupKeys() const {
     return group_keys_;
