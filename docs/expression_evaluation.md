@@ -17,7 +17,10 @@ augmented layout has lost its column names. Selection replays failed
 batches against the original conjuncts to preserve error suppression.
 
 A stage can compare uncollated VARCHAR inputs and literals with the six
-ordered comparison operators. VARCHAR and BYTES also support NULL tests.
+ordered comparison operators, LIKE and NOT LIKE. Patterns can come from
+a literal or a column. Both evaluators share the AST pattern matcher.
+A trailing unescaped backslash raises the AST error only on an active
+lane with two non-NULL operands. VARCHAR and BYTES also support NULL tests.
 A text literal slot stores a word offset to a byte length and payload
 in the same execution frame. Frame copies and changed literal lengths do
 not affect generated code. Borrowed column slices are read only on active,

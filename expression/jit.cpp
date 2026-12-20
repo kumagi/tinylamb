@@ -1967,7 +1967,8 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
 // A borrowed slice remains valid only for the current stage invocation.
 // Bits 0 and 1 of literal_mask distinguish frame-relative text from
-// borrowed column slices. 0/1 are results, 2 requests ordered replay.
+// borrowed column slices. 0/1 are results, 2 requests ordered replay,
+// and 3 is a SQL error that the enclosing expression may handle.
 extern "C" uint64_t TinylambCompareText(uint32_t operation,
                                         uint32_t literal_mask, const void* lhs,
                                         const void* rhs) noexcept {
@@ -1979,8 +1980,8 @@ extern "C" uint64_t TinylambCompareText(uint32_t operation,
   try {
     auto result = CompareUncollatedText(static_cast<BO>(operation),
                                         view(lhs, 1), view(rhs, 2));
-    if (result.HasValue() && !result.Value().IsNull())
-      return result.Value().Truthy();
+    if (!result.HasValue()) return 3;
+    if (!result.Value().IsNull()) return result.Value().Truthy();
   } catch (...) {
     // Exceptions cannot cross the JIT boundary.
   }
@@ -2331,7 +2332,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 },
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
-            value = {result, missing};
+            failed = u.Eq(result, u.I64(3));
+            if (!masked) eager_error = u.Or(eager_error, failed);
+            value = {u.And(result, u.I64(1)), missing};
             break;
           }
           const bool floating =

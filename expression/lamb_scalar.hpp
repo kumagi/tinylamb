@@ -81,6 +81,9 @@ struct LambScalar {
     return op == BinaryOperation::kIsDistinctFrom ||
            op == BinaryOperation::kIsNotDistinctFrom;
   }
+  [[nodiscard]] static bool IsLike(BinaryOperation op) noexcept {
+    return op == BinaryOperation::kLike || op == BinaryOperation::kNotLike;
+  }
   [[nodiscard]] static bool IsComparisonPredicate(BinaryOperation op) noexcept {
     return IsComparison(op) || IsDistinct(op);
   }
@@ -90,7 +93,8 @@ struct LambScalar {
       return inst.unary != UnaryOperation::kMinus &&
              inst.unary != UnaryOperation::kBitwiseNot;
     return inst.kind == Kind::kBinary &&
-           (IsComparisonPredicate(inst.op) || IsLogical(inst.op));
+           (IsComparisonPredicate(inst.op) || IsLike(inst.op) ||
+            IsLogical(inst.op));
   }
   [[nodiscard]] static bool HandlesError(Kind kind) noexcept {
     return kind == Kind::kIfError || kind == Kind::kIsError ||
@@ -251,7 +255,8 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
-    if (lhs == kVarChar && rhs == kVarChar && IsComparison(op)) return kInt64;
+    if (lhs == kVarChar && rhs == kVarChar && (IsComparison(op) || IsLike(op)))
+      return kInt64;
     if (lhs == kDate && rhs == kDate && IsComparisonPredicate(op))
       return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))

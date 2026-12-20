@@ -472,8 +472,30 @@ bool PlainStringComparable(std::string_view s) {
   return true;
 }
 
+static StatusOr<Value> EvaluateTextLike(BinaryOperation op,
+                                        std::string_view text,
+                                        std::string_view pattern,
+                                        bool case_insensitive) {
+  if (HasTrailingUnescapedBackslash(pattern)) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "generic::out_of_range: LIKE pattern ends with a backslash");
+  }
+  if (case_insensitive && HasUnescapedLikeUnderscore(pattern)) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "LIKE pattern has '_' which is not allowed when its operands have "
+        "collation: " +
+            std::string(pattern));
+  }
+  const bool matched = EscapedLikeMatch(text, pattern);
+  return Value(op == BinaryOperation::kLike ? matched : !matched);
+}
+
 StatusOr<Value> CompareUncollatedText(BinaryOperation op, std::string_view left,
                                       std::string_view right) {
+  if (op == BinaryOperation::kLike || op == BinaryOperation::kNotLike)
+    return EvaluateTextLike(op, left, right, false);
   if (PlainStringComparable(left) && PlainStringComparable(right))
     return EvalOrdered(op, left, right);
   // Keep the AST's timestamp and interval rules for ambiguous text.
@@ -598,23 +620,9 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                          "LIKE requires string operands");
     }
     const std::string_view pattern = folded_right->value.varchar_value;
-    if (HasTrailingUnescapedBackslash(pattern)) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "generic::out_of_range: LIKE pattern ends with a backslash");
-    }
-    if ((folded_left->IsCaseInsensitive() ||
-         folded_right->IsCaseInsensitive()) &&
-        HasUnescapedLikeUnderscore(pattern)) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
-          "LIKE pattern has '_' which is not allowed when its operands have "
-          "collation: " +
-              std::string(pattern));
-    }
-    const bool matched =
-        EscapedLikeMatch(folded_left->value.varchar_value, pattern);
-    return Value(op == BinaryOperation::kLike ? matched : !matched);
+    return EvaluateTextLike(
+        op, folded_left->value.varchar_value, pattern,
+        folded_left->IsCaseInsensitive() || folded_right->IsCaseInsensitive());
   }
   if ((left.type == ValueType::kNumeric || right.type == ValueType::kNumeric) &&
       (left.type == ValueType::kNumeric || left.type == ValueType::kInt64 ||
