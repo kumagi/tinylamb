@@ -1067,16 +1067,16 @@ TEST(JitTest,
             UINT64_MAX);
 }
 
-TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
+TEST(JitTest, PackedSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
   auto predicate = PredicateStage(BinaryOperation::kGreaterThan);
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, {65}));
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, {255}));
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(AffineStage(), {8}));
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(predicate, {65}));
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(predicate, {255}));
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(AffineStage(), {8}));
   auto floating = predicate;
   floating.code.front().type = ValueType::kDouble;
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(floating, {8}));
+  EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(floating, {8}));
   if (!JitInt64Kernels::Available()) {
-    EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, {0}));
+    EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(predicate, {0}));
     return;
   }
   auto flat = JitInt64Kernels::CompileSelection(predicate);
@@ -1087,7 +1087,7 @@ TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
 
   for (uint8_t width : {0, 1, 2, 4}) {
     SCOPED_TRACE(unsigned(width));
-    auto kernel = JitInt64Kernels::CompileForSelection(
+    auto kernel = JitInt64Kernels::CompilePackedSelection(
         predicate, {static_cast<uint8_t>(8 * width)});
     ASSERT_TRUE(kernel);
     // An unaligned slice of deltas {0, max, max, 0} in every byte order.
@@ -1095,33 +1095,33 @@ TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
     std::memset(bytes + 1 + width, 255, 2 * width);
     const std::span<const uint8_t> deltas(bytes + 1, 4U * width);
     const auto n =
-        kernel->RunForSelection(deltas, 0, nulls, -1, 4, &threshold, rows);
+        kernel->RunPackedSelection(deltas, 0, nulls, -1, 4, &threshold, rows);
 
     ASSERT_EQ(n, width ? 1U : 0U);
     if (n) EXPECT_EQ(rows[0], 1U);
     // With base INT64_MAX each nonzero delta wraps into negative territory.
-    const auto m = kernel->RunForSelection(deltas, 0, nullptr, INT64_MAX, 4,
-                                           &threshold, rows);
+    const auto m = kernel->RunPackedSelection(deltas, 0, nullptr, INT64_MAX, 4,
+                                              &threshold, rows);
     ASSERT_EQ(m, width ? 2U : 4U);
     EXPECT_EQ(rows[0], 0U);
     EXPECT_EQ(rows[m - 1], 3U);
     EXPECT_EQ(rows[4], UINT32_MAX);
-    EXPECT_EQ(kernel->RunForSelection({}, 0, nullptr, 0, 0, nullptr, nullptr),
-              0U);
     EXPECT_EQ(
-        kernel->RunForSelection(deltas, 0, nullptr, 0, uint64_t{UINT32_MAX} + 1,
-                                &threshold, rows),
+        kernel->RunPackedSelection({}, 0, nullptr, 0, 0, nullptr, nullptr), 0U);
+    EXPECT_EQ(
+        kernel->RunPackedSelection(deltas, 0, nullptr, 0,
+                                   uint64_t{UINT32_MAX} + 1, &threshold, rows),
         UINT64_MAX);
   }
   const int64_t data[] = {1, -1};
   const LambScalar::Input input{data, nullptr};
   ASSERT_EQ(flat->RunSelection(&input, &threshold, nullptr, 2, rows), 1U);
   EXPECT_EQ(rows[0], 0U);
-  EXPECT_EQ(flat->RunForSelection({}, 0, nullptr, 1, 2, &threshold, rows),
+  EXPECT_EQ(flat->RunPackedSelection({}, 0, nullptr, 1, 2, &threshold, rows),
             UINT64_MAX);
 }
 
-TEST(JitTest, ForSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
+TEST(JitTest, PackedSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
   using enum LambScalar::Kind;
   // x + x > limit
   const LambScalar predicate{{{kInput, 0},
@@ -1129,7 +1129,7 @@ TEST(JitTest, ForSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
                               {kBinary, 0, 1, BinaryOperation::kAdd},
                               {kLiteral, 0},
                               {kBinary, 2, 3, BinaryOperation::kGreaterThan}}};
-  auto kernel = JitInt64Kernels::CompileForSelection(predicate, {8});
+  auto kernel = JitInt64Kernels::CompilePackedSelection(predicate, {8});
   if (!kernel) {
     ASSERT_FALSE(JitInt64Kernels::Available());
     return;
@@ -1140,14 +1140,15 @@ TEST(JitTest, ForSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
   uint32_t rows[3]{};
   constexpr int64_t base = INT64_MAX / 2;
 
-  ASSERT_EQ(kernel->RunForSelection(deltas, 0, nulls, base, 3, &limit, rows),
+  ASSERT_EQ(kernel->RunPackedSelection(deltas, 0, nulls, base, 3, &limit, rows),
             2U);
   EXPECT_EQ(rows[0], 0U);
   EXPECT_EQ(rows[1], 2U);
-  EXPECT_EQ(kernel->RunForSelection(deltas, 0, nullptr, base, 3, &limit, rows),
-            UINT64_MAX);
+  EXPECT_EQ(
+      kernel->RunPackedSelection(deltas, 0, nullptr, base, 3, &limit, rows),
+      UINT64_MAX);
   limit = 0;
-  ASSERT_EQ(kernel->RunForSelection(deltas, 0, nullptr, 0, 3, &limit, rows),
+  ASSERT_EQ(kernel->RunPackedSelection(deltas, 0, nullptr, 0, 3, &limit, rows),
             1U);
   EXPECT_EQ(rows[0], 1U);
 }
@@ -2148,7 +2149,7 @@ std::vector<uint8_t> PackUnsignedCodes(std::span<const uint64_t> codes,
 
 }  // namespace
 
-TEST(JitTest, ForSelectionPackedSlicesRespectBitOrderAndRegionEnd) {
+TEST(JitTest, PackedSelectionSlicesRespectBitOrderAndRegionEnd) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const auto predicate = PredicateStage(BinaryOperation::kEquals);
   const std::array<uint64_t, 11> data{
@@ -2163,7 +2164,7 @@ TEST(JitTest, ForSelectionPackedSlicesRespectBitOrderAndRegionEnd) {
       SCOPED_TRACE(msb);
       const auto packed = PackUnsignedCodes(codes, bits, msb);
       auto kernel =
-          JitInt64Kernels::CompileForSelection(predicate, {bits, msb});
+          JitInt64Kernels::CompilePackedSelection(predicate, {bits, msb});
       ASSERT_TRUE(kernel);
       uint32_t rows[data.size()]{};
 
@@ -2172,8 +2173,8 @@ TEST(JitTest, ForSelectionPackedSlicesRespectBitOrderAndRegionEnd) {
         const auto n = codes.size() - first;
         const auto literal =
             std::bit_cast<int64_t>(static_cast<uint64_t>(base) + codes[first]);
-        const auto found = kernel->RunForSelection(packed, first, nullptr, base,
-                                                   n, &literal, rows);
+        const auto found = kernel->RunPackedSelection(packed, first, nullptr,
+                                                      base, n, &literal, rows);
         size_t expected = 0;
         for (size_t i = first; i < codes.size(); ++i) {
           if (codes[i] != codes[first]) continue;
@@ -2181,19 +2182,96 @@ TEST(JitTest, ForSelectionPackedSlicesRespectBitOrderAndRegionEnd) {
           EXPECT_EQ(rows[expected++], i - first);
         }
         EXPECT_EQ(found, expected);
-        EXPECT_EQ(
-            kernel->RunForSelection(std::span(packed).first(packed.size() - 1),
-                                    first, nullptr, base, n, &literal, rows),
-            UINT64_MAX);
+        EXPECT_EQ(kernel->RunPackedSelection(
+                      std::span(packed).first(packed.size() - 1), first,
+                      nullptr, base, n, &literal, rows),
+                  UINT64_MAX);
       }
       const uint8_t nulls[] = {0, 1};
       const auto last =
           std::bit_cast<int64_t>(static_cast<uint64_t>(base) + codes.back());
-      EXPECT_EQ(kernel->RunForSelection(packed, codes.size() - 2, nulls, base,
-                                        2, &last, rows),
+      EXPECT_EQ(kernel->RunPackedSelection(packed, codes.size() - 2, nulls,
+                                           base, 2, &last, rows),
                 0U);
     }
   }
+}
+
+TEST(JitTest, PackedSelectionReadsUnalignedDictionaryAndValidatesLiveCodes) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const auto predicate = PredicateStage(BinaryOperation::kEquals);
+  constexpr int64_t target = -0x102030405060708LL;
+  const uint8_t nulls[] = {0, 0, 255, 0, 0};
+  const std::array<uint64_t, 6> indices{7, 1, 2, 7, 0, 1};
+  uint32_t rows[5]{};
+
+  for (bool msb : {false, true}) {
+    SCOPED_TRACE(msb);
+    const auto codes = PackUnsignedCodes(indices, 3, msb);
+    auto direct = JitInt64Kernels::CompilePackedSelection(predicate, {3, msb});
+    auto indirect =
+        JitInt64Kernels::CompilePackedSelection(predicate, {3, msb, true});
+    ASSERT_TRUE(direct);
+    ASSERT_TRUE(indirect);
+    alignas(8) uint8_t storage[25]{};
+    auto entries = std::span(storage).subspan(1);
+    auto set = [&](size_t slot, int64_t value) {
+      auto* dst = entries.data() + slot * sizeof(value);
+      std::memcpy(dst, &value, sizeof(value));
+      if (msb && std::endian::native == std::endian::little)
+        std::reverse(dst, dst + sizeof(value));
+    };
+    set(0, INT64_MIN);
+    set(1, target);
+    set(2, 1);
+
+    EXPECT_EQ(direct->RunPackedSelection(codes, 1, nulls, 0, 5, &target, rows),
+              0U);
+    ASSERT_EQ(indirect->RunPackedSelection(codes, 1, nulls, 9, 5, &target, rows,
+                                           entries),
+              2U);
+    EXPECT_EQ(rows[0], 0U);
+    EXPECT_EQ(rows[1], 4U);
+    EXPECT_EQ(indirect->RunPackedSelection(codes, 1, nullptr, 0, 5, &target,
+                                           rows, entries),
+              UINT64_MAX);
+    EXPECT_EQ(indirect->RunPackedSelection(codes, 1, nulls, 0, 5, &target, rows,
+                                           entries.first(23)),
+              UINT64_MAX);
+    EXPECT_EQ(indirect->RunPackedSelection(codes, 1, nulls, 0, 5, &target, rows,
+                                           entries.first(16)),
+              UINT64_MAX);
+
+    set(1, 1);
+    set(2, target);
+    ASSERT_EQ(indirect->RunPackedSelection(codes, 1, nulls, 0, 5, &target, rows,
+                                           entries),
+              1U);
+    EXPECT_EQ(rows[0], 1U);
+  }
+}
+
+TEST(JitTest, PackedSelectionZeroBitDictionaryAllowsEmptyNullSlices) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  const LambScalar predicate{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kIsNull}}};
+  auto kernel =
+      JitInt64Kernels::CompilePackedSelection(predicate, {0, true, true});
+  ASSERT_TRUE(kernel);
+  const uint8_t nulls[] = {1, 1, 0};
+  uint32_t rows[3]{};
+
+  ASSERT_EQ(kernel->RunPackedSelection({}, 7, nulls, 0, 2, nullptr, rows), 2U);
+  EXPECT_EQ(rows[0], 0U);
+  EXPECT_EQ(rows[1], 1U);
+  EXPECT_EQ(kernel->RunPackedSelection({}, 7, nulls, 0, 3, nullptr, rows),
+            UINT64_MAX);
+  const uint8_t one_entry[8]{};
+  EXPECT_EQ(
+      kernel->RunPackedSelection({}, 7, nulls, 0, 3, nullptr, rows, one_entry),
+      2U);
 }
 
 TEST(JitTest, BranchlessCompressedForBitPackAllWidthsAndConstant) {

@@ -22,7 +22,7 @@ namespace {
 
 using Scheme = PaxChunk::Scheme;
 
-TEST(PaxChunkCodecsTest, ForViewBorrowsTheContainingNumericSubregion) {
+TEST(PaxChunkCodecsTest, PackedViewBorrowsTheContainingNumericSubregion) {
   using namespace pax_detail;
   const auto bytes = EncForBA({-42, 0, 100000});
   const auto woven = EncBitWeaveI64({-7, -2, -5, 0, -6});
@@ -46,7 +46,7 @@ TEST(PaxChunkCodecsTest, ForViewBorrowsTheContainingNumericSubregion) {
 
   for (uint32_t row = 0; row < block.total_rows; ++row) {
     SCOPED_TRACE(row);
-    const auto view = FindPaxForView(raw, row);
+    const auto view = FindPaxPackedView(raw, row);
     if (row == 5 || row == 6) {
       EXPECT_FALSE(view);
       continue;
@@ -62,6 +62,7 @@ TEST(PaxChunkCodecsTest, ForViewBorrowsTheContainingNumericSubregion) {
                                           : 2U);
     EXPECT_EQ(view->bits, row < 2 ? 0 : row < 5 ? 24 : row < 12 ? 3 : 64);
     EXPECT_EQ(view->msb_first, row >= 7);
+    EXPECT_TRUE(view->dictionary.empty());
     ASSERT_GE(view->deltas.data(), raw.data());
     ASSERT_LE(view->deltas.data() + view->deltas.size(),
               raw.data() + raw.size());
@@ -74,11 +75,55 @@ TEST(PaxChunkCodecsTest, ForViewBorrowsTheContainingNumericSubregion) {
     EXPECT_EQ(static_cast<int64_t>(static_cast<uint64_t>(view->base) + delta),
               expected[row]);
   }
-  EXPECT_FALSE(FindPaxForView(raw, block.total_rows));
-  EXPECT_FALSE(FindPaxForView(raw, UINT32_MAX));
+  EXPECT_FALSE(FindPaxPackedView(raw, block.total_rows));
+  EXPECT_FALSE(FindPaxPackedView(raw, UINT32_MAX));
 }
 
-TEST(PaxChunkCodecsTest, ForViewRejectsInvalidHeadersWidthsAndPayloadLengths) {
+TEST(PaxChunkCodecsTest, PackedViewSeparatesDictionaryCodesAndEntries) {
+  using namespace pax_detail;
+  const std::vector<int64_t> values{42, INT64_MIN, 1, -5, INT64_MAX, 1, 42};
+  const auto dict = EncDictI64(values);
+  const auto ordered = EncOpDictI64(values);
+  const auto singleton = EncDictI64({-42, -42});
+  const PaxNativeBlock block{
+      .type = ValueType::kInt64,
+      .total_rows = 16,
+      .subs = {{Scheme::kDict, dict.param, 7, dict.buf},
+               {Scheme::kOpDict, ordered.param, 7, ordered.buf},
+               {Scheme::kDict, singleton.param, 2, singleton.buf}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+
+  for (uint32_t row = 0; row < block.total_rows; ++row) {
+    SCOPED_TRACE(row);
+    const auto view = FindPaxPackedView(raw, row);
+    ASSERT_TRUE(view);
+    const bool single = row >= 14;
+    EXPECT_EQ(view->start_row, row / 7 * 7);
+    EXPECT_EQ(view->row_count, single ? 2U : 7U);
+    EXPECT_EQ(view->base, 0);
+    EXPECT_TRUE(view->msb_first);
+    ASSERT_EQ(view->bits, single ? 0 : 3);
+    ASSERT_EQ(view->deltas.size(), single ? 0U : 3U);
+    ASSERT_EQ(view->dictionary.size(), single ? 8U : 40U);
+    ASSERT_GE(view->deltas.data(), raw.data());
+    ASSERT_EQ(view->deltas.data() + view->deltas.size(),
+              view->dictionary.data());
+    ASSERT_LE(view->dictionary.data() + view->dictionary.size(),
+              raw.data() + raw.size());
+    const auto code =
+        UnpackBitAt(reinterpret_cast<const char*>(view->deltas.data()),
+                    (row - view->start_row) * view->bits, view->bits);
+    ASSERT_LT(code, view->dictionary.size() / 8);
+    const auto* entry =
+        reinterpret_cast<const char*>(view->dictionary.data() + code * 8);
+    EXPECT_EQ(static_cast<int64_t>(ReadBE64(entry)),
+              single ? -42 : values[row % 7]);
+  }
+}
+
+TEST(PaxChunkCodecsTest,
+     PackedViewRejectsInvalidHeadersWidthsAndPayloadLengths) {
   using namespace pax_detail;
   const auto woven = EncBitWeaveI64({0, 7});
   PaxNativeBlock block{
@@ -88,16 +133,16 @@ TEST(PaxChunkCodecsTest, ForViewRejectsInvalidHeadersWidthsAndPayloadLengths) {
                {Scheme::kBitWeave, woven.param, 2, woven.buf}}};
   std::vector<uint8_t> raw;
   ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
-  ASSERT_TRUE(FindPaxForView(raw, 0));
+  ASSERT_TRUE(FindPaxPackedView(raw, 0));
 
   for (size_t n = 0; n < raw.size(); ++n)
-    EXPECT_FALSE(FindPaxForView(std::span(raw).first(n), 0));
+    EXPECT_FALSE(FindPaxPackedView(std::span(raw).first(n), 0));
   raw.push_back(0);
-  EXPECT_FALSE(FindPaxForView(raw, 0));
+  EXPECT_FALSE(FindPaxPackedView(raw, 0));
   auto rejects = [&] {
     ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
-    EXPECT_FALSE(FindPaxForView(raw, 0));
-    EXPECT_FALSE(FindPaxForView(raw, 2));
+    EXPECT_FALSE(FindPaxPackedView(raw, 0));
+    EXPECT_FALSE(FindPaxPackedView(raw, 2));
   };
   block.type = ValueType::kDouble;
   rejects();
@@ -118,6 +163,20 @@ TEST(PaxChunkCodecsTest, ForViewRejectsInvalidHeadersWidthsAndPayloadLengths) {
   sub = {Scheme::kPlain, 0, 2, std::vector<char>(15)};
   rejects();
   sub = {Scheme::kConst, 0, 2, std::vector<char>(7)};
+  rejects();
+  const auto dict = EncDictI64({3, -4});
+  sub = {Scheme::kDict, 0, 2, dict.buf};
+  rejects();
+  sub.param = 3;
+  rejects();
+  sub.param = dict.param;
+  sub.bytes.pop_back();
+  rejects();
+  sub = {Scheme::kOpDict, dict.param, 2, dict.buf};
+  sub.bytes.push_back(0);
+  rejects();
+  sub.bytes.pop_back();
+  sub.bytes[1] = 0;
   rejects();
 }
 

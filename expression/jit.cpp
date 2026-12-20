@@ -445,14 +445,15 @@ struct JitInt64Kernels::Impl {
   using StageFn = uint64_t (*)(const LambScalar::Output*, const uint32_t*,
                                uint64_t, const LambScalar::Input*,
                                const int64_t*, uint32_t*);
-  using ForFn = uint64_t (*)(const uint8_t*, const uint8_t*, uint64_t, int64_t,
-                             const int64_t*, uint32_t*, uint64_t, uint64_t);
+  using PackedFn = uint64_t (*)(const uint8_t*, const uint8_t*, uint64_t,
+                                int64_t, const int64_t*, uint32_t*, uint64_t,
+                                uint64_t, const uint8_t*);
   static OptK Compile(span<const LambScalar* const> programs,
                       const LambScalar* filter,
-                      optional<JitForLayout> for_layout);
+                      optional<JitPackedLayout> packed_layout);
   StageFn stage{};
-  ForFn for_selection{};
-  uint8_t delta_bits{};
+  PackedFn packed_selection{};
+  JitPackedLayout layout{};
   bool needs_literals{};
   size_t output_count{};
   bool filtered{};
@@ -616,7 +617,8 @@ class CodegenBuilder {
     RetV(u);
   }
   void EmitStage(span<const LambScalar* const> programs,
-                 const LambScalar* filter, optional<JitForLayout> for_layout);
+                 const LambScalar* filter,
+                 optional<JitPackedLayout> packed_layout);
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -670,8 +672,8 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    const LambScalar* filter) {
   return Impl::Compile(programs, filter, std::nullopt);
 }
-OptK JitInt64Kernels::CompileForSelection(const LambScalar& predicate,
-                                          JitForLayout layout) {
+OptK JitInt64Kernels::CompilePackedSelection(const LambScalar& predicate,
+                                             JitPackedLayout layout) {
   if (layout.bits > 64) return std::nullopt;
   bool has_input = false;
   for (const auto& inst : predicate.code) {
@@ -684,20 +686,23 @@ OptK JitInt64Kernels::CompileForSelection(const LambScalar& predicate,
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
-                                    const LambScalar*, optional<JitForLayout>) {
+                                    const LambScalar*,
+                                    optional<JitPackedLayout>) {
   return std::nullopt;
 }
 #else
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                                     const LambScalar* filter,
-                                    optional<JitForLayout> for_layout) {
+                                    optional<JitPackedLayout> packed_layout) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->Valid() || !filter->IsPredicate())))
     return std::nullopt;
   string key;
   // A constant FOR input (width zero) still uses the compressed ABI.
-  key.push_back(static_cast<char>(for_layout ? for_layout->bits : UINT8_MAX));
-  key.push_back(static_cast<char>(for_layout && for_layout->msb_first));
+  key.push_back(
+      static_cast<char>(packed_layout ? packed_layout->bits : UINT8_MAX));
+  key.push_back(static_cast<char>(packed_layout && packed_layout->msb_first));
+  key.push_back(static_cast<char>(packed_layout && packed_layout->dictionary));
   // Length-prefix the optional filter and each projection in order.
   // The full key determines the output count but excludes all bindings.
   auto append = [&](const LambScalar* program) {
@@ -725,14 +730,14 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         const auto t0 = Clock::now();
         constexpr auto sym = "tinylamb_scalar_stage";
         IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(programs, filter, for_layout);
+        CodegenBuilder(unit).EmitStage(programs, filter, packed_layout);
         auto jit = unit.Compile(sym);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
-        if (for_layout) {
-          impl->for_selection = jit->Lookup<ForFn>(sym);
-          if (!impl->for_selection) return nullptr;
-          impl->delta_bits = for_layout->bits;
+        if (packed_layout) {
+          impl->packed_selection = jit->Lookup<PackedFn>(sym);
+          if (!impl->packed_selection) return nullptr;
+          impl->layout = *packed_layout;
           for (const auto& inst : filter->code)
             impl->needs_literals |= inst.kind == LambScalar::Kind::kLiteral;
         } else {
@@ -749,20 +754,28 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
 }
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
-uint64_t JitInt64Kernels::RunForSelection(span<const uint8_t> deltas,
-                                          uint32_t first_row,
-                                          const uint8_t* nulls, int64_t base,
-                                          uint64_t count,
-                                          const int64_t* literals,
-                                          uint32_t* logical) const noexcept {
-  if (!impl_ || !impl_->for_selection || count > UINT32_MAX) return UINT64_MAX;
+uint64_t JitInt64Kernels::RunPackedSelection(
+    span<const uint8_t> codes, uint32_t first_row, const uint8_t* nulls,
+    int64_t base, uint64_t count, const int64_t* literals, uint32_t* logical,
+    span<const uint8_t> dictionary) const noexcept {
+  if (!impl_ || !impl_->packed_selection || count > UINT32_MAX)
+    return UINT64_MAX;
   if (!count) return 0;
   // Two 32-bit row counts and a width <= 64 fit in uint64_t.
-  const uint64_t bytes = ((first_row + count) * impl_->delta_bits + 7) / 8;
-  if (!logical || bytes > deltas.size() || (impl_->needs_literals && !literals))
+  const uint64_t bytes = ((first_row + count) * impl_->layout.bits + 7) / 8;
+  if (!logical || bytes > codes.size() || (impl_->needs_literals && !literals))
     return UINT64_MAX;
-  return impl_->for_selection(deltas.data(), nulls, count, base, literals,
-                              logical, first_row, bytes);
+  const uint8_t* entries = dictionary.data();
+  if (impl_->layout.dictionary) {
+    if (dictionary.size() % sizeof(int64_t)) return UINT64_MAX;
+    base = static_cast<int64_t>(dictionary.size() / sizeof(int64_t));
+    // Even an empty dictionary may back a slice containing only NULLs.
+    if (!base) entries = reinterpret_cast<const uint8_t*>(&kDummyDictZero);
+  } else if (!dictionary.empty()) {
+    return UINT64_MAX;
+  }
+  return impl_->packed_selection(codes.data(), nulls, count, base, literals,
+                                 logical, first_row, bytes, entries);
 }
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const int64_t* literals,
@@ -1639,6 +1652,15 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                                  {load_b(8), lo, bit_off});
   return u.And(sh, u.I64((uint64_t{1} << w) - 1ULL));
 }
+SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
+                             Val* missing, bool big_endian, Val** err_io) {
+  Val* ok = u.Ult(code, size);
+  *err_io = u.Or(*err_io, u.And(u.Not(missing), u.Not(ok)));
+  Val* bits = u.LoadAt(u.i64, dict, u.Sel(ok, code, u.I64(0)), 1);
+  if (big_endian && std::endian::native == std::endian::little)
+    bits = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {bits});
+  return {bits, missing};
+}
 SsaLane EmitLoadCompressedColumn(IrUnit& u, const EncSpec& es,
                                  const StageInputArgs& in, size_t c, Val* idx,
                                  Val** err_io) {
@@ -1657,9 +1679,7 @@ SsaLane EmitLoadCompressedColumn(IrUnit& u, const EncSpec& es,
   if (es.encoding == Enc::kForBitPack) {
     return {es.bit_width == 0 ? scalar : u.Add(scalar, code), is_n};
   }
-  Val* ok = u.Ult(code, scalar);
-  *err_io = u.Or(*err_io, u.And(u.Not(is_n), u.Not(ok)));
-  return {u.LoadAt(u.i64, dict, u.Sel(ok, code, u.I64(0))), is_n};
+  return EmitDictionaryLookup(u, dict, scalar, code, is_n, false, err_io);
 }
 Val* EmitBranchlessInRange(IrUnit& u, const ValidatedProgram& spec, size_t pc,
                            span<Val* const> pool, Val* x) {
@@ -1897,15 +1917,16 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
-                               optional<JitForLayout> for_layout) {
-  auto* fn =
-      for_layout
-          ? u.CreateFn(
-                u.i64, {u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.i64, u.i64},
-                "tinylamb_scalar_stage", LFn::ExternalLinkage, {5}, {0, 1, 4})
-          : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
-                       "tinylamb_scalar_stage", LFn::ExternalLinkage, {5},
-                       {0, 1, 3, 4});
+                               optional<JitPackedLayout> packed_layout) {
+  auto* fn = packed_layout
+                 ? u.CreateFn(u.i64,
+                              {u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.i64,
+                               u.i64, u.ptr},
+                              "tinylamb_scalar_stage", LFn::ExternalLinkage,
+                              {5}, {0, 1, 4, 8})
+                 : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
+                              "tinylamb_scalar_stage", LFn::ExternalLinkage,
+                              {5}, {0, 1, 3, 4});
   u.Entry(fn);
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
@@ -1926,7 +1947,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   }
   auto* overflow = u.BB(fn, "overflow");
   auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
-                      Val* physical, const SsaLane* decoded = nullptr) {
+                      Val* physical, const SsaLane* decoded = nullptr,
+                      Val* invalid_code = nullptr) {
     struct Checked {
       SsaLane value;
       Val* failed;
@@ -2020,15 +2042,18 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       values.push_back({value, failed});
     }
     auto* valid = u.BB(fn, "valid");
-    CBr(u, masked ? values.back().failed : eager_error, overflow, valid);
+    // Invalid non-NULL input codes invalidate the slice independently of
+    // short-circuit suppression of arithmetic errors inside the predicate.
+    auto* failed = masked ? values.back().failed : eager_error;
+    CBr(u, invalid_code ? u.Or(failed, invalid_code) : failed, overflow, valid);
     SetIP(u, valid);
     return values.back().value;
   };
-  // Argument 1 is either a dense FOR slice's null bytes or a flat
+  // Argument 1 is either a packed slice's null bytes or a flat
   // stage's selection vector. Specialize for absence outside the loop.
   SplitPointer(fn, fn->getArg(1), [&](Val* optional_rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
-      Val* physical = for_layout ? lane : PhysicalRow(optional_rows, lane);
+      Val* physical = packed_layout ? lane : PhysicalRow(optional_rows, lane);
       auto record = [&] {
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(5),
                   cursor[0]);
@@ -2046,21 +2071,29 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       };
       if (!filter) return {project()};
       SsaLane decoded;
-      if (for_layout) {
+      Val* invalid_code = nullptr;
+      if (packed_layout) {
         // Reconstruct once per row, including repeated column references.
         // Unsigned deltas wrap modulo 2^64 before checked SQL arithmetic.
         auto* index = u.Add(fn->getArg(6), lane);
         auto* total = fn->getArg(7);
-        auto* delta = EmitBitUnpackCode(
+        auto* code = EmitBitUnpackCode(
             u, fn->getArg(0), index, total, u.Sub(total, u.I64(1)),
-            for_layout->bits, for_layout->msb_first);
+            packed_layout->bits, packed_layout->msb_first);
         auto* missing =
             optional_rows ? u.Ne(u.LoadAt(u.i8, optional_rows, lane), I8(u, 0))
                           : BFalse(u);
-        decoded = {u.Add(fn->getArg(3), delta), missing};
+        if (packed_layout->dictionary) {
+          invalid_code = BFalse(u);
+          decoded = EmitDictionaryLookup(u, fn->getArg(8), fn->getArg(3), code,
+                                         missing, packed_layout->msb_first,
+                                         &invalid_code);
+        } else {
+          decoded = {u.Add(fn->getArg(3), code), missing};
+        }
       }
       auto test = evaluate(*filter, fn->getArg(3), fn->getArg(4), physical,
-                           for_layout ? &decoded : nullptr);
+                           packed_layout ? &decoded : nullptr, invalid_code);
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {
         // Rejected lanes overwrite only the unpublished tail.

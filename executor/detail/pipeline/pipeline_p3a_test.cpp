@@ -2436,7 +2436,7 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
 }
 
-void CheckProjectedForScan(const char* scheme, bool lazy = false) {
+void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
   SCOPED_TRACE(scheme);
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
   ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", scheme);
@@ -2490,8 +2490,11 @@ void CheckProjectedForScan(const char* scheme, bool lazy = false) {
     if (std::string_view(scheme) == "for") {
       ASSERT_TRUE(packed.int_cells.empty());
       ASSERT_EQ(packed.for_width, widths[col]);
+    } else if (std::string_view(scheme) == "narrowdict") {
+      ASSERT_NE(packed.dict, nullptr);
+      ASSERT_FALSE(packed.dict_codes.empty());
     } else {
-      ASSERT_TRUE(FindPaxForView(packed.pax_native_bytes, 0));
+      ASSERT_TRUE(FindPaxPackedView(packed.pax_native_bytes, 0));
     }
     ASSERT_TRUE(packed.has_null);
     const Schema projected("t", {schema.GetColumn(col), schema.GetColumn(4)});
@@ -2528,27 +2531,34 @@ void CheckProjectedForScan(const char* scheme, bool lazy = false) {
     ASSERT_SUCCESS(it.GetStatus());
     ASSERT_FALSE(expected.empty());
     EXPECT_EQ(actual, expected);
-    if (BytecodeEnabled() && JitInt64Kernels::Available()) {
-      EXPECT_GT(ctx.lamb_for_jit_batches.load(), 0U);
-    } else {
-      EXPECT_EQ(ctx.lamb_for_jit_batches.load(), 0U);
-    }
+    const bool use_jit = BytecodeEnabled() && JitInt64Kernels::Available();
+    const bool dictionary = std::string_view(scheme) == "narrowdict" ||
+                            std::string_view(scheme) == "DICT" ||
+                            std::string_view(scheme) == "OPDICT";
+    EXPECT_EQ(ctx.lamb_for_jit_batches.load() > 0, use_jit && !dictionary);
+    EXPECT_EQ(ctx.lamb_dict_jit_batches.load() > 0, use_jit && dictionary);
   }
   ASSERT_SUCCESS(reader.Abort());
 }
 
 TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
-  CheckProjectedForScan("for");
+  CheckProjectedPackedScan("for");
 }
 
 TEST(PipelineP3aTest, WorkerScanSelectsFromPaxSubregions) {
   for (auto scheme : {"FORBP", "BITWEAVE", "PLAIN"}) {
-    CheckProjectedForScan(scheme);
+    CheckProjectedPackedScan(scheme);
+  }
+}
+
+TEST(PipelineP3aTest, WorkerScanSelectsFromPackedNumericDictionaries) {
+  for (auto scheme : {"narrowdict", "DICT", "OPDICT"}) {
+    CheckProjectedPackedScan(scheme);
   }
 }
 
 TEST(PipelineP3aTest, LazyPaxSelectionPreservesPositionsAcrossBlocks) {
-  CheckProjectedForScan("BITWEAVE", true);
+  CheckProjectedPackedScan("BITWEAVE", true);
 }
 
 TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {

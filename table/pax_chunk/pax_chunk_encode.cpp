@@ -1531,12 +1531,13 @@ bool DeserializePaxNativeBlock(Span<const u8> raw, PaxNativeBlock* out) {
   }
   return ok;
 }
-std::optional<PaxForView> FindPaxForView(Span<const u8> raw, u32 row) noexcept {
+std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
+                                               u32 row) noexcept {
   size_t pos = 0;
   PaxWireHeader hdr;
   if (!ReadHdr(raw, &pos, &hdr) || hdr.type != kInt64 || row >= hdr.total_rows)
     return std::nullopt;
-  std::optional<PaxForView> result;
+  std::optional<PaxPackedView> result;
   // Finish the directory walk even after finding the row. A truncated tail
   // or inconsistent total invalidates the block.
   const bool ok = ForEachBytesSub(
@@ -1545,11 +1546,31 @@ std::optional<PaxForView> FindPaxForView(Span<const u8> raw, u32 row) noexcept {
         const bool hit = row >= start && row - start < s.row_count;
         const auto len = As<size_t>(s.region_end - s.region);
         if (s.row_count == 0 || len == 0) return false;
-        if (s.scheme != kPlain && s.scheme != kConst && s.scheme != kForBp &&
-            s.scheme != kBitWeave)
+        const bool dict = s.scheme == kDict || s.scheme == kOpDict;
+        if (!dict && s.scheme != kPlain && s.scheme != kConst &&
+            s.scheme != kForBp && s.scheme != kBitWeave)
           return !hit && s.scheme != kFsst;
-        if (!ValidateFastRaNum(s.region, len, s.scheme, s.param, s.row_count))
+        ParsedDictHeader d;
+        if (!ValidateFastRaNum(s.region, len, s.scheme, s.param, s.row_count,
+                               nullptr, &d))
           return false;
+        if (dict) {
+          const size_t bytes = size_t{d.ncodes} * sizeof(i64);
+          if (s.param != d.ncodes || As<size_t>(s.region_end - d.dict) != bytes)
+            return false;
+          if (hit) {
+            result = PaxPackedView{
+                .deltas = {reinterpret_cast<const u8*>(d.codes),
+                           As<size_t>(d.dict - d.codes)},
+                .start_row = start,
+                .row_count = s.row_count,
+                .base = 0,
+                .bits = As<u8>(d.cw),
+                .msb_first = true,
+                .dictionary = {reinterpret_cast<const u8*>(d.dict), bytes}};
+          }
+          return true;
+        }
         const bool plain = s.scheme == kPlain;
         const bool weave = s.scheme == kBitWeave;
         const size_t prefix = plain ? 0 : weave ? 9 : 8;
@@ -1561,7 +1582,7 @@ std::optional<PaxForView> FindPaxForView(Span<const u8> raw, u32 row) noexcept {
             len != prefix + PackB(s.row_count, bits))
           return false;
         if (hit) {
-          result = PaxForView{
+          result = PaxPackedView{
               .deltas = {reinterpret_cast<const u8*>(s.region + prefix),
                          len - prefix},
               .start_row = start,

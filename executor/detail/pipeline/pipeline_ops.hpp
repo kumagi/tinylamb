@@ -356,7 +356,7 @@ class ParallelTableScanSource final : public PipelineSource {
                                               const uint32_t* rel_sel,
                                               DataChunk* dst) const;
   [[nodiscard]] std::optional<slot_t> CompressedFilterColumn() const;
-  [[nodiscard]] StatusOr<bool> TryFilterForColumn(
+  [[nodiscard]] StatusOr<bool> TryFilterPackedColumn(
       PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
       size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
@@ -422,14 +422,15 @@ class ParallelTableScanSource final : public PipelineSource {
     mutable std::optional<LambProjectionStage::Bound> hot;
     // One kernel per physical width for a single referenced column, including
     // repeated operands. No cross-product of column representations.
-    struct ForBinding {
+    struct PackedBinding {
       std::atomic<uint16_t> tag{};
       std::atomic<size_t> rows{};
       std::once_flag promote;
       std::optional<JitInt64Kernels> kernel;
     };
-    mutable std::array<ForBinding, 4> compressed;
-    const JitInt64Kernels* ForLayout(JitForLayout layout, size_t rows) const;
+    mutable std::array<PackedBinding, 4> compressed;
+    const JitInt64Kernels* BindPacked(JitPackedLayout layout,
+                                      size_t rows) const;
   };
   std::variant<std::monostate, ScanPredicate, BytecodeProgram>
       row_filter_batch_;

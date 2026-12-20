@@ -1750,13 +1750,13 @@ ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
   return hot ? *hot : cold;
 }
 
-const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::ForLayout(
-    JitForLayout layout, size_t rows) const {
+const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
+    JitPackedLayout layout, size_t rows) const {
   if (!JitInt64Kernels::Available()) return nullptr;
   // Each slot is claimed once. Limit specialization even if neighboring
   // subregions use different bit widths. call_once publishes the kernel.
-  const auto tag =
-      static_cast<uint16_t>(1 + layout.bits + 128 * layout.msb_first);
+  const auto tag = static_cast<uint16_t>(
+      1 + layout.bits + 128 * layout.msb_first + 256 * layout.dictionary);
   for (auto& binding : compressed) {
     auto seen = binding.tag.load(std::memory_order_relaxed);
     if (seen == 0 && binding.tag.compare_exchange_strong(
@@ -1770,7 +1770,7 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::ForLayout(
     }
     std::call_once(binding.promote, [&] {
       binding.kernel =
-          JitInt64Kernels::CompileForSelection(cold.stage.program, layout);
+          JitInt64Kernels::CompilePackedSelection(cold.stage.program, layout);
     });
     return binding.kernel ? &*binding.kernel : nullptr;
   }
@@ -2706,18 +2706,29 @@ std::optional<slot_t> ParallelTableScanSource::CompressedFilterColumn() const {
   return TableColumnSlot(inputs.front());
 }
 
-StatusOr<bool> ParallelTableScanSource::TryFilterForColumn(
+StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
     PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
     size_t& take, std::vector<uint32_t>* out_sel) const {
   const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
   if (!predicate || !take || cb.type != ValueType::kInt64 || cb.is_unsigned ||
       take > UINT32_MAX - r0 || (cb.has_null && cb.Nulls().size() < r0 + take))
     return false;
-  PaxForView view{};
+  PaxPackedView view{};
   if (!cb.pax_native_bytes.empty()) {
-    const auto sub = FindPaxForView(cb.pax_native_bytes, r0);
+    const auto sub = FindPaxPackedView(cb.pax_native_bytes, r0);
     if (!sub) return false;
     view = *sub;
+  } else if (cb.dict && cb.dict->active && !cb.dict_codes.empty()) {
+    const auto entries = cb.dict->IntEntries();
+    if (entries.empty() || cb.dict_codes.size() < r0 + take) return false;
+    view = {cb.dict_codes,
+            0,
+            static_cast<uint32_t>(r0 + take),
+            0,
+            8,
+            false,
+            {reinterpret_cast<const uint8_t*>(entries.data()),
+             entries.size_bytes()}};
   } else {
     if (!cb.int_cells.empty() || cb.dict ||
         (!cb.for_width && (!cb.has_min_max || cb.min_int != cb.max_int ||
@@ -2735,13 +2746,15 @@ StatusOr<bool> ParallelTableScanSource::TryFilterForColumn(
   const auto offset = r0 - view.start_row;
   if (offset >= view.row_count) return false;
   const auto n = std::min<size_t>(take, view.row_count - offset);
-  const auto* kernel = predicate->ForLayout({view.bits, view.msb_first}, n);
+  const auto* kernel = predicate->BindPacked(
+      {view.bits, view.msb_first, !view.dictionary.empty()}, n);
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
   out_sel->resize(n);
-  const auto count = kernel->RunForSelection(
+  const auto count = kernel->RunPackedSelection(
       view.deltas, offset, cb.has_null ? cb.Nulls().data() + r0 : nullptr,
-      view.base, n, predicate->cold.literals.data(), out_sel->data());
+      view.base, n, predicate->cold.literals.data(), out_sel->data(),
+      view.dictionary);
   RETURN_IF_FAIL(ctx->CheckCancelled());
   if (count > n) {
     // Nothing has been emitted or advanced. Replay with the ordinary
@@ -2751,7 +2764,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterForColumn(
   }
   take = n;
   out_sel->resize(count);
-  ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  auto& counter = view.dictionary.empty() ? ctx->lamb_for_jit_batches
+                                          : ctx->lamb_dict_jit_batches;
+  counter.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -3470,8 +3485,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       if (const auto col = CompressedFilterColumn()) {
         ASSIGN_OR_RETURN(
             bool, compressed,
-            TryFilterForColumn(ctx, blk.columns[*col], w.lstable_row_cursor,
-                               direct_take, &w.filter_sel));
+            TryFilterPackedColumn(ctx, blk.columns[*col], w.lstable_row_cursor,
+                                  direct_take, &w.filter_sel));
         direct = compressed;
       }
     }
@@ -3697,7 +3712,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         selection.select = [this, ctx](const LSTableColumnBlock& cb,
                                        uint32_t r0, size_t& n,
                                        std::vector<uint32_t>* rows) {
-          return TryFilterForColumn(ctx, cb, r0, n, rows);
+          return TryFilterPackedColumn(ctx, cb, r0, n, rows);
         };
         w.typed_batch.selection = &selection;
       }

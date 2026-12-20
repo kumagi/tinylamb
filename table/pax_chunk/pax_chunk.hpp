@@ -85,16 +85,19 @@ struct PaxColumnSchemeHint {
 // A borrowed INT64 subregion. Rows start at start_row within the block.
 // Add unsigned deltas to base modulo 2^64. Plain and BitWeave are MSB-first,
 // ForBp stores whole little-endian bytes, and constants have no payload.
-struct PaxForView {
+struct PaxPackedView {
   std::span<const uint8_t> deltas;
   uint32_t start_row;
   uint32_t row_count;
   int64_t base;
   uint8_t bits;
   bool msb_first;
+  // When present, deltas are MSB-first codes into unaligned BE64 entries.
+  // Check each code against dictionary.size() / 8 before looking it up.
+  std::span<const uint8_t> dictionary{};
 };
 
-[[nodiscard]] std::optional<PaxForView> FindPaxForView(
+[[nodiscard]] std::optional<PaxPackedView> FindPaxPackedView(
     std::span<const uint8_t> raw, uint32_t row) noexcept;
 
 [[nodiscard]] bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,

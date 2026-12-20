@@ -78,12 +78,13 @@ class JitBranchlessProgram;
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
 
-// One unsigned delta per row, packed contiguously from the indicated
-// end of each byte. Zero bits names a constant without a delta stream.
-struct JitForLayout {
+// One unsigned FOR delta or dictionary index per row. Zero bits means
+// code zero for all rows and requires no packed data.
+struct JitPackedLayout {
   uint8_t bits{};
   bool msb_first{};
-  bool operator==(const JitForLayout&) const = default;
+  bool dictionary{};
+  bool operator==(const JitPackedLayout&) const = default;
 };
 
 // The handle pins the ORC module across cache eviction.
@@ -96,8 +97,8 @@ class JitInt64Kernels {
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter);
   // All predicate inputs name the same signed INT64 column.
-  static std::optional<JitInt64Kernels> CompileForSelection(
-      const LambScalar& predicate, JitForLayout layout);
+  static std::optional<JitInt64Kernels> CompilePackedSelection(
+      const LambScalar& predicate, JitPackedLayout layout);
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr);
   static std::optional<JitInt64Kernels> CompileStage(
@@ -114,14 +115,14 @@ class JitInt64Kernels {
                                       const int64_t* literals,
                                       const uint32_t* selection, uint64_t count,
                                       uint32_t* logical_rows) const noexcept;
-  // Deltas start at row zero of the packed region, even for a slice.
+  // Codes start at row zero of the packed region, even for a slice.
   // The optional byte null map and returned ordinals are slice-relative.
-  [[nodiscard]] uint64_t RunForSelection(std::span<const uint8_t> deltas,
-                                         uint32_t first_row,
-                                         const uint8_t* nulls, int64_t base,
-                                         uint64_t count,
-                                         const int64_t* literals,
-                                         uint32_t* logical) const noexcept;
+  // Dictionary mode ignores base and takes unaligned INT64 entries
+  // in big-endian order for MSB-first codes and native order otherwise.
+  [[nodiscard]] uint64_t RunPackedSelection(
+      std::span<const uint8_t> codes, uint32_t first_row, const uint8_t* nulls,
+      int64_t base, uint64_t count, const int64_t* literals, uint32_t* logical,
+      std::span<const uint8_t> dictionary = {}) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,
