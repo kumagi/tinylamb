@@ -132,6 +132,24 @@ TEST(FastInExpressionTest, DenseDomainLimitAndInvalidKeysUseNoScratchGrant) {
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
+TEST(FastInExpressionTest, TimestampTextUsesInstantEquality) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  InExpression in(ColumnValueExp("s"),
+                  {ConstantValueExp(Value("a")), ConstantValueExp(Value()),
+                   ConstantValueExp(Value("2020-01-01T01:00:00+01:00")),
+                   ConstantValueExp(Value("b"))});
+
+  const auto hit = in.TryEvaluate(Row({Value("2020-01-01T00:00:00Z")}), schema);
+  const auto miss =
+      in.TryEvaluate(Row({Value("2020-01-02T00:00:00Z")}), schema);
+
+  ASSERT_TRUE(hit.HasValue());
+  EXPECT_EQ(hit.Value(), Value(true));
+  ASSERT_TRUE(miss.HasValue());
+  EXPECT_TRUE(miss.Value().IsNull());
+  EXPECT_FALSE(in.CompiledSetPtr());
+}
+
 TEST(FastInExpressionTest, ExactThreeValuedSemanticsParity) {
   const Schema schema("t", {Column(ColumnName("t", "k"), ValueType::kInt64),
                             Column(ColumnName("t", "s"), ValueType::kVarChar)});

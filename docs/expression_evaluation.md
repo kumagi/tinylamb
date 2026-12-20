@@ -30,7 +30,9 @@ the native call and preserves the original value metadata during replay.
 
 A LambIR `IN` predicate can reuse the AST's compiled constant set when
 the probe and set share a signed INT64, DATE or uncollated STRING domain.
-The execution frame owns the expression and its index. Generated code
+A timestamp-shaped string in the list prevents indexing because the AST
+can compare different offsets by instant. The execution frame owns the
+expression and its index. Generated code
 binds the index once per batch and probes only active, non-NULL values.
 A miss returns NULL if the list contains NULL. Missing or disabled indexes
 force replay. Cached code holds neither set contents nor their addresses.
