@@ -1699,11 +1699,14 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
   // Enough for the worker tables and the merge, but not a second charge
   // for the already resident tables.
   constexpr size_t grant_bytes = 1ULL << 20;
-  enum class Mode { kAdmit, kDenyGrant, kDenyBudget };
-  for (auto mode : {Mode::kAdmit, Mode::kDenyGrant, Mode::kDenyBudget}) {
+  enum class Mode { kAdmit, kLimitedTopK, kDenyGrant, kDenyBudget };
+  for (auto mode : {Mode::kAdmit, Mode::kLimitedTopK, Mode::kDenyGrant,
+                    Mode::kDenyBudget}) {
     SCOPED_TRACE(static_cast<int>(mode));
-    TestKnobsGuard knobs(mode == Mode::kDenyBudget ? 512ULL << 10
-                                                   : grant_bytes);
+    const bool limited = mode == Mode::kLimitedTopK;
+    TestKnobsGuard knobs(limited                     ? 640ULL << 10
+                         : mode == Mode::kDenyBudget ? 512ULL << 10
+                                                     : grant_bytes);
     QueryMemoryCoordinator coord(nullptr);
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                           coord.AcquireGrant(grant_bytes));
@@ -1713,6 +1716,10 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
                            std::vector<Expression>{AggregateExpressionExp(
                                AggregationType::kSum, ColumnValueExp("v"))},
                            schema);
+      // 640 KiB holds two input tables and a subset of the four
+      // destinations. Preserve one winner per partition, not per worker.
+      if (limited)
+        sink.SetTopKHint({.keys = {{.agg_output_slot = 0}}, .keep_count = 1});
       ASSERT_EQ(sink.Init(&ctx, 2), Status::kSuccess);
       // Overlap every key. One worker's partial is outside INT64 until
       // the other worker's contribution is merged.
@@ -1739,7 +1746,7 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
       ctx.grant.ReleaseConsumed(held);
 
       EXPECT_EQ(metrics.Snapshot().op_peak_bytes > resident,
-                mode == Mode::kAdmit);
+                mode == Mode::kAdmit || limited);
       EXPECT_LT(ctx.grant.UsedBytes(), resident);
       ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
       DataChunk output;
@@ -1760,7 +1767,12 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
           ++rows;
         }
       }
-      EXPECT_EQ(rows, groups);
+      if (limited) {
+        EXPECT_EQ(rows, 4U);
+        EXPECT_TRUE(seen[0]);
+      } else {
+        EXPECT_EQ(rows, groups);
+      }
       EXPECT_EQ(metrics.Snapshot().spill_bytes, 0U);
     }
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);

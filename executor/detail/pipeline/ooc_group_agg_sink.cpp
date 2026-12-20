@@ -6471,6 +6471,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         struct RadixGroups {
           std::unique_ptr<uint32_t[]> gids;
           std::array<size_t, kMaxRadixParts + 2> offsets{};
+          std::array<size_t, kMaxRadixParts> arena_bytes{};
           std::span<const uint32_t> Slice(size_t part) const {
             const auto n = offsets[part + 1] - offsets[part];
             if (!n) return {};
@@ -6478,6 +6479,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           }
         };
         const size_t num_parts = compute_radix_parts();
+        size_t merge_width = num_parts;
         const size_t num_active = active_indices.size();
         constexpr size_t kRangeWords = 16;
         QueryMemoryGrant::LocalBatchCache scratch;
@@ -6489,10 +6491,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         size_t output_reservation = 0;
         const bool use_topk_hint =
             topk_hint_.has_value() && !topk_hint_->keys.empty() &&
-            topk_hint_->keep_count <= 16384 && !having_predicate_ &&
-            !output_limit_.has_value() &&
-            group_keys_.size() + aggregates_.size() ==
-                output_schema_.ColumnCount();
+            topk_hint_->keep_count <= 16384 && emit_compact_chunks &&
+            std::ranges::all_of(topk_hint_->keys, [&](const auto& key) {
+              return key.agg_output_slot < output_schema_.ColumnCount();
+            });
 
         std::vector<RadixGroups> buckets;
         bool used_range_disjoint = false;
@@ -6509,8 +6511,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           const Wide columns = group_keys_.size() + aggregates_.size();
           Wide output = 0;
           if (emit_compact_chunks) {
+            // Pruning happens only after all contributions for a key have
+            // merged. A valid hint bounds the output of each partition.
+            const size_t groups =
+                use_topk_hint ? std::min(total_partial_groups,
+                                         num_parts * topk_hint_->keep_count)
+                              : total_partial_groups;
             output = CompactState::ChunkOutputBytes(
-                output_schema_, total_partial_groups, num_parts + num_active);
+                output_schema_, groups,
+                use_topk_hint ? num_parts : num_parts + num_active);
           } else {
             output =
                 (sizeof(Row) + columns * sizeof(Value)) * total_partial_groups;
@@ -6544,7 +6553,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             };
             for (size_t g = 0; g < n; ++g) {
               if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-              ++dst.offsets[part(g) + 1];
+              const auto p = part(g);
+              ++dst.offsets[p + 1];
+              if (!src.str_arena.empty() && p < num_parts) {
+                std::array<std::string_view, CompactState::kMaxCompactKeys>
+                    strings{};
+                src.ExtractOtherStrings(src, g, &strings);
+                for (size_t k = 0; k < src.ng; ++k)
+                  dst.arena_bytes[p] += strings[k].size();
+              }
             }
             for (size_t p = 0; p <= num_parts; ++p)
               dst.offsets[p + 1] += dst.offsets[p];
@@ -6709,21 +6726,44 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 }));
           }
 
-          // Only shared ranges need destination groups. HashCapacityForGroups
-          // rounds (10*n/7 + 8) up to a power of two per partition.
-          Wide destinations = 0;
+          // The permutation and every output live across waves. Only
+          // destination tables (including long keys) and TopK heaps die
+          // at the barrier. Admit the widest wave whose peak fits.
+          std::array<Wide, kMaxRadixParts> costs{};
+          std::array<size_t, kMaxRadixParts> groups{};
           for (size_t ai = 0; ai < num_active; ++ai) {
-            const auto n = buckets[ai].offsets[num_parts];
-            if (!n) continue;
             const auto& src = *workers_[active_indices[ai]]->compact_;
-            destinations +=
-                Wide{n} * (src.GroupCostBytes() + 3 * sizeof(uint32_t) +
-                           SumStorage(aggregates_, src.agg_expected_types,
-                                      src.layout.updates));
-            destinations += Wide{3} * src.str_arena.size();
+            const auto bytes = src.GroupCostBytes() +
+                               SumStorage(aggregates_, src.agg_expected_types,
+                                          src.layout.updates);
+            for (size_t p = 0; p < num_parts; ++p) {
+              const auto n = buckets[ai].Slice(p).size();
+              groups[p] += n;
+              costs[p] +=
+                  Wide{n} * bytes + Wide{3} * buckets[ai].arena_bytes[p];
+            }
           }
-          return !destinations ||
-                 reserve(destinations + 16 * num_parts * sizeof(uint32_t));
+          for (size_t p = 0; p < num_parts; ++p) {
+            if (!groups[p]) continue;
+            if (groups[p] > SIZE_MAX / 16) return false;
+            costs[p] += Wide{CompactState::HashCapacityForGroups(groups[p])} *
+                        sizeof(uint32_t);
+            if (use_topk_hint && groups[p] > topk_hint_->keep_count)
+              costs[p] += Wide{topk_hint_->keep_count} * sizeof(uint32_t);
+          }
+          // num_parts is a power of two. Do not mutate or release any
+          // input until the same reservation covers every wave.
+          for (; merge_width; merge_width /= 2) {
+            Wide peak = 0;
+            for (size_t first = 0; first < num_parts; first += merge_width) {
+              Wide wave = 0;
+              for (size_t p = first; p < first + merge_width; ++p)
+                wave += costs[p];
+              peak = std::max(peak, wave);
+            }
+            if (!peak || reserve(peak)) return true;
+          }
+          return false;
         };
         ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
         if (admitted) {
@@ -6757,60 +6797,62 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                                return worker.offsets[num_parts] != 0;
                              }))
               return Status::kSuccess;
-            const Status st =
-                RunParallelScoped(ctx, num_parts, [&](size_t p) -> Status {
-                  size_t max_ai = 0;
-                  size_t max_len = 0;
-                  size_t sum_len = 0;
-                  for (size_t ai = 0; ai < num_active; ++ai) {
-                    const size_t sz = buckets[ai].Slice(p).size();
-                    sum_len += sz;
-                    if (sz > max_len) {
-                      max_len = sz;
-                      max_ai = ai;
-                    }
+            auto merge_partition = [&](size_t p) -> Status {
+              size_t max_ai = 0;
+              size_t max_len = 0;
+              size_t sum_len = 0;
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                const size_t sz = buckets[ai].Slice(p).size();
+                sum_len += sz;
+                if (sz > max_len) {
+                  max_len = sz;
+                  max_ai = ai;
+                }
+              }
+              if (sum_len == 0) {
+                return Status::kSuccess;
+              }
+              // No cross-worker duplicates are possible in this slice.
+              if (sum_len == max_len && emit_compact_chunks && !use_topk_hint)
+                return finish_part(p,
+                                   *workers_[active_indices[max_ai]]->compact_,
+                                   buckets[max_ai].Slice(p));
+              CompactState local_compact(group_keys_.size(), *compact_layout_);
+              local_compact.ReserveGroups(
+                  std::min<size_t>(sum_len, total_partial_groups));
+              size_t step_iter = 0;
+              auto merge_worker_slice = [&](size_t ai) -> Status {
+                const CompactState& src =
+                    *workers_[active_indices[ai]]->compact_;
+                for (uint32_t gid : buckets[ai].Slice(p)) {
+                  if ((step_iter++ & 4095U) == 0) {
+                    RETURN_IF_FAIL(CheckOocCancel(ctx));
                   }
-                  if (sum_len == 0) {
-                    return Status::kSuccess;
-                  }
-                  // No cross-worker duplicates are possible in this slice.
-                  if (sum_len == max_len && emit_compact_chunks &&
-                      !use_topk_hint)
-                    return finish_part(
-                        p, *workers_[active_indices[max_ai]]->compact_,
-                        buckets[max_ai].Slice(p));
-                  CompactState local_compact(group_keys_.size(),
-                                             *compact_layout_);
-                  local_compact.ReserveGroups(
-                      std::min<size_t>(sum_len, total_partial_groups));
-                  size_t step_iter = 0;
-                  auto merge_worker_slice = [&](size_t ai) -> Status {
-                    const CompactState& src =
-                        *workers_[active_indices[ai]]->compact_;
-                    for (uint32_t gid : buckets[ai].Slice(p)) {
-                      if ((step_iter++ & 4095U) == 0) {
-                        RETURN_IF_FAIL(CheckOocCancel(ctx));
-                      }
-                      ASSIGN_OR_RETURN(
-                          bool, merged,
-                          local_compact.TryMergeGroup(
-                              src, gid, aggregates_,
-                              [](size_t, size_t) { return true; }));
-                      if (!merged) return Status::kMemoryLimitExceeded;
-                    }
-                    return Status::kSuccess;
-                  };
-                  if (max_len > 0) {
-                    RETURN_IF_FAIL(merge_worker_slice(max_ai));
-                  }
-                  for (size_t ai = 0; ai < num_active; ++ai) {
-                    if (ai != max_ai && !buckets[ai].Slice(p).empty()) {
-                      RETURN_IF_FAIL(merge_worker_slice(ai));
-                    }
-                  }
-                  return finish_part(p, local_compact, {});
-                });
-            return st;
+                  ASSIGN_OR_RETURN(bool, merged,
+                                   local_compact.TryMergeGroup(
+                                       src, gid, aggregates_,
+                                       [](size_t, size_t) { return true; }));
+                  if (!merged) return Status::kMemoryLimitExceeded;
+                }
+                return Status::kSuccess;
+              };
+              if (max_len > 0) {
+                RETURN_IF_FAIL(merge_worker_slice(max_ai));
+              }
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                if (ai != max_ai && !buckets[ai].Slice(p).empty()) {
+                  RETURN_IF_FAIL(merge_worker_slice(ai));
+                }
+              }
+              return finish_part(p, local_compact, {});
+            };
+            for (size_t first = 0; first < num_parts; first += merge_width) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+              RETURN_IF_FAIL(RunParallelScoped(ctx, merge_width, [&](size_t i) {
+                return merge_partition(first + i);
+              }));
+            }
+            return Status::kSuccess;
           };
 
           if (emit_compact_chunks) {
