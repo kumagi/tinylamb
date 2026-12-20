@@ -2523,11 +2523,12 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
   }
   if (!jc.any_null_safe && rf_kind_ok && build_cols.size() > 1 &&
       !spec.runtime_filter_bindings.empty()) {
-    bool any_pushed = false;
+    size_t published = 0, largest_domain = 0;
     size_t total_keys = 0;
     std::string desc;
     auto record = [&](const RfGroupPtr& rf, std::string_view label) {
-      any_pushed = true;
+      ++published;
+      largest_domain = std::max(largest_domain, rf->DistinctKeys());
       total_keys += rf->DistinctKeys();
       AppendFilterDesc(desc, label);
     };
@@ -2579,8 +2580,15 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
     }
     // Tuple-level composite filter when all bindings share one leaf scan.
     const auto& primary = target_of(spec.runtime_filter_bindings[0]);
+    // With every component already pushed, avoid a second approximate
+    // filter when even one component exceeds the exact composite budget.
+    // Use observed distinct counts so repeated rows do not suppress an
+    // exact filter on a small domain.
+    const bool covered =
+        published == spec.runtime_filter_bindings.size() &&
+        largest_domain > StringRuntimeFilterBuilder::kMaxExactStringKeys;
     const bool same =
-        spec.runtime_filter_bindings.size() >= 2 &&
+        !covered && spec.runtime_filter_bindings.size() >= 2 &&
         jc.BuildRowCount() <=
             StringRuntimeFilterBuilder::kMaxTrackedStringKeys &&
         primary != nullptr &&
@@ -2625,6 +2633,7 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
         }
       }
     }
+    const bool any_pushed = published != 0;
     jc.dynamic_filter_published = any_pushed;
     jc.dynamic_filter_keys = total_keys;
     jc.dynamic_filter_description =

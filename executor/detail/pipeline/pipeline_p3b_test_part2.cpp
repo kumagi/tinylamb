@@ -1888,36 +1888,91 @@ TEST(PipelineP3bTest, AttachRuntimeFilterRejectsProjectedOrMultiStageGraph) {
   }
 }
 
+class RecordingFilterSource final : public PipelineSource {
+ public:
+  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
+                           size_t /*max_rows*/) override {
+    out->Reset();
+    return false;
+  }
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType /*type*/) override {
+    if (refuse == column) return false;
+    if (column < domains.size()) domains[column] = group->DistinctKeys();
+    ++single_attached;
+    return true;
+  }
+  bool AttachCompositeRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& /*group*/,
+      const std::vector<slot_t>& /*columns*/,
+      const std::vector<ValueType>& /*types*/,
+      const std::vector<bool>& /*case_insensitive*/) override {
+    ++composite_attached;
+    return true;
+  }
+  [[nodiscard]] std::string Describe() const override {
+    return "RecordingFilterSource";
+  }
+  std::optional<slot_t> refuse;
+  std::array<size_t, 2> domains{};
+  size_t single_attached{0};
+  size_t composite_attached{0};
+};
+
+TEST(PipelineP3bTest, CompositeFilterUsesPublishedComponentCardinality) {
+  constexpr auto limit = StringRuntimeFilterBuilder::kMaxExactStringKeys;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  struct Case {
+    size_t a, b;
+    std::optional<slot_t> refuse;
+    bool composite;
+  };
+  for (size_t dop : {1U, 2U}) {
+    for (const auto& [a, b, refuse, composite] :
+         {Case{limit, 2, {}, true}, Case{limit + 1, 2, {}, false},
+          Case{2, limit + 1, {}, false}, Case{2, 3, {}, true},
+          Case{limit + 1, 2, 1, true}, Case{2, limit + 1, 1, true}}) {
+      SCOPED_TRACE(dop);
+      SCOPED_TRACE(a);
+      SCOPED_TRACE(b);
+      SCOPED_TRACE(refuse.has_value());
+      auto target = std::make_shared<RecordingFilterSource>();
+      target->refuse = refuse;
+      OocHashJoinSpec spec;
+      spec.left_schema = spec.right_schema = schema;
+      spec.left_cols = spec.right_cols = {0, 1};
+      spec.dynamic_filter = true;
+      spec.runtime_filter_bindings = {{0, 0, ValueType::kInt64, target},
+                                      {1, 1, ValueType::kInt64, target}};
+      PipelineContext ctx(nullptr, QueryMemoryGrant{}, dop);
+      auto join = std::make_shared<OocHashJoinContext>(spec);
+      OocHashBuildSink build(join);
+      ASSERT_SUCCESS(build.Init(&ctx, dop));
+
+      for (size_t w = 0; w < dop; ++w) {
+        DataChunk input(schema);
+        for (size_t i = w; i < limit + 2; i += dop) {
+          input.Append(Row({Value(static_cast<int64_t>(i % a)),
+                            Value(static_cast<int64_t>(i % b))}));
+        }
+        ASSERT_SUCCESS(build.Consume(&ctx, w, input));
+      }
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      ASSERT_FALSE(join->spilled);
+      EXPECT_EQ(target->single_attached, refuse ? 1U : 2U);
+      EXPECT_EQ(target->domains[0], a);
+      EXPECT_EQ(target->domains[1], refuse ? 0U : b);
+      EXPECT_EQ(target->composite_attached, composite ? 1U : 0U);
+    }
+  }
+}
+
 TEST(PipelineP3bTest,
      AttachRuntimeFilterBlocksLimitOffsetDistinctAndCustomOps) {
-  class RecordingFilterSource final : public PipelineSource {
-   public:
-    StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
-                             size_t /*max_rows*/) override {
-      out->Reset();
-      return false;
-    }
-    bool AttachRuntimeFilter(
-        const std::shared_ptr<const RuntimeFilterGroup>& /*group*/,
-        slot_t /*column*/, ValueType /*type*/) override {
-      ++single_attached;
-      return true;
-    }
-    bool AttachCompositeRuntimeFilter(
-        const std::shared_ptr<const RuntimeFilterGroup>& /*group*/,
-        const std::vector<slot_t>& /*columns*/,
-        const std::vector<ValueType>& /*types*/,
-        const std::vector<bool>& /*case_insensitive*/) override {
-      ++composite_attached;
-      return true;
-    }
-    [[nodiscard]] std::string Describe() const override {
-      return "RecordingFilterSource";
-    }
-    size_t single_attached{0};
-    size_t composite_attached{0};
-  };
-
   class CustomOpaqueOp final : public PipelineOperator {
    public:
     Status Process(PipelineContext* /*ctx*/, const DataChunk& input,
