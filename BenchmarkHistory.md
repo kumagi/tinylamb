@@ -6,6 +6,28 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Additional Cascades merge, native TPC-H SF1
+
+Compared `4ee5d229` with `72c529d4` (second parent `e8559e08`) on CPUs
+0–7 using the same compact database. Combined ABBA and BAAB passes, each
+with one cold and three warm iterations of all 22 queries. Totals sum
+12-sample per-query medians of `ms - prepare_ms`, including collection.
+Ratios use candidate / baseline. Drop-1 excludes the best speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3459.1 → 3468.9 | 1.011 | 1.003 | 1.036 | 8 | 1.012 | 1486636 → 1487720 |
+| 8 | 652.7 → 659.4 | 1.037 | 1.033 | 1.192 | 9 | 1.049 | 1446384 → 1452092 |
+
+All ordered outputs matched (floating tolerance 1e-8), with no reported
+spill. The first ABBA comparison passed the 10% gate. At 8T Q11 rose
+from 2.75 to 4.38 ms, Q19 from 12.03 to 15.47 ms and Q3 from 19.86 to
+23.67 ms. EXPLAIN text excluding planning time matched for Q3, Q11, Q14
+and Q19. The six-case compact session benchmark (250k rows, 2 warmups,
+15 repeats) varied with run order. The 8T geometric ratio was 1.17x
+then 0.96x. Non-scale CTest passed 6,863 tests with three skips and
+all six lints passed.
+
 ## 2026-12-20 — LambIR text stages and Cascades merge, native TPC-H SF1
 
 Each step compares two binaries on CPUs 0–7 in ABBA order. Each pass runs
