@@ -316,20 +316,6 @@ TEST_F(SelectRewritesTest,
   }
 }
 
-TEST_F(SelectRewritesTest, TryNarrowCteBodyPushesOuterBoundsIntoCte) {
-  auto stmt = ParseSelect(
-      "WITH cte AS (SELECT id, price FROM items) "
-      "SELECT c.id FROM cte c WHERE c.price >= 150");
-  ASSERT_NE(stmt, nullptr);
-  auto it = stmt->WithQueries().find("cte");
-  ASSERT_NE(it, stmt->WithQueries().end());
-  SelectStatement body = *it->second;
-  EXPECT_EQ(body.WhereClause(), nullptr);
-
-  EXPECT_TRUE(TryNarrowCteBody(&body, *stmt, {"c"}));
-  EXPECT_NE(body.WhereClause(), nullptr);
-}
-
 TEST_F(SelectRewritesTest, ReduceGroupByFunctionalDependenciesDropsNonPkCols) {
   auto stmt =
       ParseSelect("SELECT id, name, SUM(price) FROM items GROUP BY id, name");

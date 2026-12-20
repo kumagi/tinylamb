@@ -65,8 +65,6 @@ bool DecorrelateSingleTableLaterals(SelectStatement* outer,
 size_t FuseSiblingDerivedAggregates(SelectStatement* outer);
 bool FlattenDerivedSources(SelectStatement* outer, TransactionContext& ctx,
                            const LiftedCtes* lifted = nullptr);
-bool TryNarrowCteBody(SelectStatement* body, const SelectStatement& outer,
-                      const std::vector<std::string>& site_aliases);
 bool ReduceGroupByFunctionalDependencies(SelectStatement* select,
                                          TransactionContext& ctx);
 bool StripIdempotentDistinctAggregates(SelectStatement* select);
