@@ -803,15 +803,20 @@ class LimitOp final : public PipelineOperator {
 // Streaming adjacent duplicate suppressor for `SortDistinctPlan`.
 class AdjacentDistinctOp final : public PipelineOperator {
  public:
+  AdjacentDistinctOp() = default;
+  explicit AdjacentDistinctOp(const std::vector<slot_t>& keys) : keys_(keys) {}
   Status Open(PipelineContext* ctx) override;
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
-  [[nodiscard]] std::string Describe() const override { return "SortDistinct"; }
+  [[nodiscard]] std::string Describe() const override {
+    return keys_.empty() ? "SortDistinct" : "SortDistinctOn";
+  }
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return true;
   }
 
  private:
+  std::vector<slot_t> keys_;
   bool have_prev_{false};
   Row prev_;
 };

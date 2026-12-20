@@ -46,8 +46,11 @@ bool IsSameIntType(VT lt, bool lu, VT rt, bool ru) noexcept {
          (lt == ValueType::kDate && rt == ValueType::kDate);
 }
 
-bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2) {
-  for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2,
+                            std::span<const slot_t> keys) {
+  const auto width = keys.empty() ? chunk.ColumnCount() : keys.size();
+  for (size_t i = 0; i < width; ++i) {
+    const size_t c = keys.empty() ? i : keys[i];
     const ColumnVector& col = chunk.ColumnAt(c);
     if (col.IsHeterogeneous()) {
       if (!EqualUnderCollation(col.ValueAt(r1), col.ValueAt(r2))) {
@@ -78,13 +81,16 @@ bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2) {
   return true;
 }
 
-bool RowEqualsChunkRow(const Row& prev, const DataChunk& chunk, size_t r) {
-  if (prev.values_.size() != chunk.ColumnCount()) {
+bool RowEqualsChunkRow(const Row& prev, const DataChunk& chunk, size_t r,
+                       std::span<const slot_t> keys) {
+  const auto width = keys.empty() ? chunk.ColumnCount() : keys.size();
+  if (prev.Count() != width) {
     return false;
   }
-  for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+  for (size_t i = 0; i < width; ++i) {
+    const size_t c = keys.empty() ? i : keys[i];
     const ColumnVector& col = chunk.ColumnAt(c);
-    const Value& pv = prev.values_[c];
+    const Value& pv = prev[i];
     if (!col.IsHeterogeneous()) {
       const bool cn = col.IsNull(r);
       if (pv.IsNull() != cn) {
@@ -5579,21 +5585,32 @@ Status AdjacentDistinctOp::Process(PipelineContext* /*ctx*/,
   if (input.Empty()) {
     return Status::kSuccess;
   }
+  for (const auto slot : keys_)
+    if (slot >= input.ColumnCount()) return Status::kInvalidArgument;
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   output->Reserve(input.Size());
   std::optional<size_t> last_in_chunk;
   for (size_t r = 0; r < input.Size(); ++r) {
+    const size_t physical = input.MapRowIndex(r);
     const bool duplicate =
         last_in_chunk.has_value()
-            ? AdjacentChunkRowsEqual(input, *last_in_chunk, r)
-            : (have_prev_ && RowEqualsChunkRow(prev_, input, r));
+            ? AdjacentChunkRowsEqual(input, *last_in_chunk, physical, keys_)
+            : (have_prev_ && RowEqualsChunkRow(prev_, input, physical, keys_));
     if (!duplicate) {
       output->AppendFrom(input, r);
-      last_in_chunk = r;
+      last_in_chunk = physical;
       have_prev_ = true;
     }
   }
   if (last_in_chunk.has_value()) {
-    prev_ = input.RowAt(*last_in_chunk);
+    // Keep only one boundary key even when the payload is very wide.
+    const auto width = keys_.empty() ? input.ColumnCount() : keys_.size();
+    prev_.values_.clear();
+    prev_.values_.reserve(width);
+    for (size_t i = 0; i < width; ++i) {
+      const size_t c = keys_.empty() ? i : keys_[i];
+      prev_.values_.push_back(input.ColumnAt(c).ValueAt(*last_in_chunk));
+    }
   }
   return Status::kSuccess;
 }

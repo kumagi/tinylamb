@@ -6923,6 +6923,44 @@ TEST(PipelineP3bTest, LimitAndAdjacentDistinctResetOnReopen) {
   EXPECT_EQ(out.RowAt(0), Row({Value(int64_t{7})}));
 }
 
+TEST(PipelineP3bTest,
+     AdjacentDistinctOnKeepsFirstPayloadAcrossSelectedBatches) {
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  AdjacentDistinctOp op(std::vector<slot_t>{1});
+  DataChunk input, output;
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  input.Append(Row({Value(0), Value(nan)}));
+  input.Append(Row({Value(1), Value(-0.0)}));
+  input.Append(Row({Value(2), Value()}));
+  input.Append(Row({Value(3), Value(0.0)}));
+  input.Append(Row({Value(4), Value(-nan)}));
+  input.Append(Row({Value(5), Value()}));
+  bool exhausted = false;
+  ASSERT_SUCCESS(op.Open(&ctx));
+
+  input.SetSelection(std::array<uint32_t, 3>{5, 2, 4});
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+
+  ASSERT_EQ(output.Size(), 2U);
+  EXPECT_EQ(output.RowAt(0)[0], Value(5));
+  EXPECT_EQ(output.RowAt(1)[0], Value(4));
+
+  input.SetSelection(std::array<uint32_t, 2>{0, 0});
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  EXPECT_TRUE(output.Empty());
+  input.SetSelection(std::array<uint32_t, 3>{0, 1, 3});
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_EQ(output.Size(), 1U);
+  EXPECT_EQ(output.RowAt(0)[0], Value(1));
+  EXPECT_TRUE(std::signbit(output.RowAt(0)[1].AsDouble()));
+
+  ASSERT_SUCCESS(op.Open(&ctx));
+  input.SetSelection(std::array<uint32_t, 1>{3});
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+  ASSERT_EQ(output.Size(), 1U);
+  EXPECT_EQ(output.RowAt(0)[0], Value(3));
+}
+
 TEST(PipelineP3bTest, SharedCteReplaysSelectedSlicesAndReleasesGrant) {
   for (const bool spill : {false, true}) {
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,

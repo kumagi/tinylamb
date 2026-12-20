@@ -6253,6 +6253,90 @@ TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {
   EXPECT_TRUE(missing.Instructions()[2].provided_order.empty());
 }
 
+TEST(HighProgramTest, DistinctOnUsesOnlyTheContiguousKeyPrefix) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("distinct_prefix_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  const auto k = ColumnValueExp("t.k"), s = ColumnValueExp("t.s"),
+             x = ColumnValueExp("t.x");
+  auto sorted = std::make_shared<SortPlan>(
+      Input("t"),
+      std::vector<SortKey>{
+          {.expression = k, .ascending = true, .nulls_first = true},
+          {.expression = s, .ascending = true, .nulls_first = true},
+          {.expression = x, .ascending = false, .nulls_first = false}});
+  auto distinct = [&](std::vector<Expression> keys) {
+    return std::make_shared<DistinctPlan>(sorted, std::move(keys));
+  };
+  Plan plan = distinct({s, k});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto code = high.Instructions();
+  const auto& root = code.back();
+  ASSERT_EQ(root.op, HighOp::kUniqueAdjacent);
+  EXPECT_EQ(root.inputs.front().keys, (LambDistinct::Slots{1, 0}));
+  EXPECT_EQ(root.Distinct()->Readers().size(), 2U);
+  EXPECT_EQ(root.working_set_bytes, 0U);
+  HighProgram::Tail changed(code.begin(), code.end());
+  changed.back().inputs.front().keys[0] = 2;
+  EXPECT_FALSE(VerifyLamb(changed, high.Output()).ok());
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx));
+  ASSERT_SUCCESS(graph.Verify());
+  ASSERT_EQ(graph.stages.size(), 2U);
+  PipelineExecutor exec(&tx, std::move(graph));
+  DataChunk batch;
+  std::vector<Row> rows;
+  while (exec.NextBatch(&batch))
+    for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+
+  ASSERT_SUCCESS(exec.GetStatus());
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(), Value(2), Value(9)}));
+  EXPECT_EQ(rows[1], Row({Value(1), Value(2), Value(7)}));
+  for (auto other :
+       {distinct({s}), distinct({k, x}), distinct({k, k}),
+        distinct({BinaryExpressionExp(k, BinaryOperation::kAdd,
+                                      ConstantValueExp(Value(1)))})}) {
+    const auto fallback = ImportHigh(other);
+    ASSERT_SUCCESS(fallback.GetStatus());
+    EXPECT_EQ(fallback.Instructions().back().op, HighOp::kDistinct);
+  }
+}
+
+TEST(HighProgramTest, DistinctOnSlotProofIsRecomputedAfterRebinding) {
+  auto source = Input("t");
+  LambOp order;
+  order.op = HighOp::kOrder;
+  order.schema = source->GetSchema();
+  order.attrs.emplace<LambOrdering>().keys.push_back(
+      {{}, true, false, Collation::kBinary, 1});
+  LambOp distinct;
+  distinct.op = HighOp::kDistinct;
+  distinct.attrs.emplace<LambDistinct>().keys = LambDistinct::Slots{1};
+  distinct.schema = order.schema;
+  const auto ordered = ImportHigh(source, {order, distinct});
+  ASSERT_SUCCESS(ordered.GetStatus());
+  ASSERT_EQ(ordered.Instructions().back().op, HighOp::kUniqueAdjacent);
+
+  LambEditor edit(HighProgram::Tail(ordered.Instructions().begin(),
+                                    ordered.Instructions().end()));
+  ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+  const auto rebound = std::move(edit).Finish();
+  order.Ordering()->keys.front().collation = Collation::kCaseInsensitive;
+  const auto mixed = ImportHigh(source, {order, distinct});
+
+  for (const auto* high : {&rebound, &mixed}) {
+    ASSERT_SUCCESS(high->GetStatus());
+    const auto& op = high->Instructions().back();
+    EXPECT_EQ(op.op, HighOp::kDistinct);
+    EXPECT_TRUE(op.inputs.front().keys.empty());
+    EXPECT_EQ(op.Distinct()->KeySlots(), LambDistinct::Slots{1});
+  }
+}
+
 TEST(HighProgramTest, InvalidAccessOrderIsRejectedBeforePropagation) {
   LambOp leaf;
   leaf.op = HighOp::kEmpty;

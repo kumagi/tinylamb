@@ -1917,7 +1917,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kUniqueAdjacent) {
     RETURN_IF_FAIL(lower.Input(out));
-    out->operators.push_back(MakeState<AdjacentDistinctOp>(graph));
+    out->operators.push_back(
+        MakeState<AdjacentDistinctOp>(graph, ins.inputs.front().keys));
     out->schema = ins.schema;
     out->scan_origin.reset();
     return Status::kSuccess;

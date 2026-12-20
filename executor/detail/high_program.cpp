@@ -991,6 +991,8 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
 }
 
 bool CoversPartition(const LambOp& window, const LambOp& input);
+std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
+                                                const LambOp& input);
 
 bool ValidOperands(const LambOp& n) {
   const auto arity = n.inputs.size();
@@ -1079,8 +1081,10 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kDistinct:
       return arity == 1 && n.Distinct() && !n.Distinct()->derived_unique;
     case HighOp::kUniqueAdjacent:
-      return arity == 1 && n.Distinct() && n.Distinct()->KeySlots().empty() &&
-             n.Distinct()->Readers().empty();
+      return arity == 1 && n.Distinct() &&
+             (n.Distinct()->derived_unique ||
+              (n.Distinct()->KeySlots().empty() &&
+               n.Distinct()->Readers().empty()));
     case HighOp::kWindow:
       return arity == 1 && n.Window() && n.Window()->spec;
     case HighOp::kReduce:
@@ -1301,6 +1305,15 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (key >= width) return invalid("key outside producer");
     }
     RETURN_IF_FAIL(VerifyShape(code, i));
+    if (n.op == HighOp::kUniqueAdjacent) {
+      const auto& edge = n.inputs.front();
+      if (n.Distinct()->derived_unique) {
+        if (AdjacentKeys(n, code[edge.producer]) != edge.keys)
+          return invalid("unproven adjacent distinct keys");
+      } else if (!edge.keys.empty()) {
+        return invalid("unexpected adjacent distinct keys");
+      }
+    }
     if (HasJoinKeys(n)) {
       for (size_t side = 0; side < 2; ++side) {
         const auto& edge = n.inputs[side];
@@ -2191,22 +2204,43 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
 }
 
 namespace {
-bool CoversDistinct(const Schema& schema, std::span<const LambOrderKey> keys) {
-  if (schema.ColumnCount() == 0 || keys.size() < schema.ColumnCount())
-    return false;
-  std::vector<bool> seen(schema.ColumnCount());
-  for (const auto& key : keys.first(schema.ColumnCount())) {
-    if (key.slot >= seen.size() || seen[key.slot]) return false;
+// A permutation of the distinct key must be the entire leading prefix.
+// Later sort terms choose the first payload within each contiguous run.
+std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
+                                                const LambOp& input) {
+  const auto& schema = input.schema;
+  const auto& distinct = *op.Distinct();
+  const auto& keys = input.provided_order;
+  if (keys.empty() || op.shared_cte || input.shared_cte ||
+      op.schema.ColumnCount() != schema.ColumnCount())
+    return {};
+  LambDistinct::Slots slots = distinct.KeySlots();
+  for (const auto& expr : distinct.Readers()) {
+    auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
+    if (!slot || !std::in_range<slot_t>(*slot) ||
+        CollationOfExpression(expr) == Collation::kCaseInsensitive)
+      return {};
+    slots.push_back(static_cast<slot_t>(*slot));
+  }
+  const size_t width = slots.empty() ? schema.ColumnCount() : slots.size();
+  if (!width || keys.size() < width) return {};
+  std::vector<bool> remaining(schema.ColumnCount(), slots.empty());
+  for (auto slot : slots) {
+    if (slot >= remaining.size() || remaining[slot]) return {};
+    remaining[slot] = true;
+  }
+  for (const auto& key : std::span(keys).first(width)) {
+    if (key.slot >= remaining.size() || !remaining[key.slot]) return {};
     const auto& column = schema.GetColumn(key.slot);
     if (key.collation == Collation::kCaseInsensitive ||
         static_cast<Collation>(column.GetCollation()) ==
             Collation::kCaseInsensitive ||
         column.Type() == ValueType::kArray ||
         column.Type() == ValueType::kStruct)
-      return false;
-    seen[key.slot] = true;
+      return {};
+    remaining[key.slot] = false;
   }
-  return true;
+  return slots;
 }
 
 bool CoversPartition(const LambOp& window, const LambOp& input) {
@@ -2279,10 +2313,10 @@ void HighProgram::AnalyzeOrder() {
       case HighOp::kDistinct: {
         auto& distinct = *n.Distinct();
         distinct.ordered = !keys.empty();
-        if (distinct.KeySlots().empty() && distinct.Readers().empty() &&
-            CoversDistinct(n.schema, keys)) {
+        if (auto slots = AdjacentKeys(n, input)) {
           n.op = HighOp::kUniqueAdjacent;
           distinct.derived_unique = true;
+          n.inputs.front().keys = std::move(*slots);
           order = keys;
         }
         break;
