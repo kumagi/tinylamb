@@ -61,7 +61,7 @@ struct LambScalar {
                    BinaryOperation binary = {},
                    ValueType result = ValueType::kInt64,
                    UnaryOperation operation = {},
-                   ScalarFunctionId function = {}, bool third = false)
+                   ScalarFunctionId function = {}, uint8_t argc = 0)
         : kind(tag),
           op(binary),
           type(result),
@@ -69,7 +69,7 @@ struct LambScalar {
           lhs(left),
           rhs(right),
           builtin(function),
-          has_third(third) {}
+          arity(argc) {}
     Kind kind;
     BinaryOperation op{};
     ValueType type{ValueType::kInt64};
@@ -78,7 +78,8 @@ struct LambScalar {
     uint32_t rhs{};
     ScalarFunctionId builtin{};
     // Ternary calls end with the third operand, as kSelect does.
-    bool has_third{};
+    // A shared second operand can have ID zero or precede the first.
+    uint8_t arity{};
     bool operator==(const Inst&) const = default;
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
@@ -187,9 +188,9 @@ struct LambScalar {
         visit(op.rhs, op.op == BinaryOperation::kAnd ? Mask::kAndRight
                                                      : Mask::kOrRight);
       } else if (op.kind == kBinary || op.kind == kNullIf ||
-                 (op.kind == kCallBuiltin && op.rhs)) {
+                 (op.kind == kCallBuiltin && op.arity >= 2)) {
         visit(op.rhs, Mask::kAfterLeft);
-        if (op.has_third) visit(id - 1, Mask::kAfterBoth);
+        if (op.arity == 3) visit(id - 1, Mask::kAfterBoth);
       }
     };
     if (tree) {
@@ -539,7 +540,7 @@ struct LambScalar {
       if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
         return false;
       if (inst.kind != Kind::kCallBuiltin &&
-          (inst.has_third || inst.builtin != ScalarFunctionId::kUnknown))
+          (inst.arity || inst.builtin != ScalarFunctionId::kUnknown))
         return false;
       // Outside a control-flow tree a boolean can only feed another
       // boolean operation or a null test, never an arithmetic operand.
@@ -577,22 +578,21 @@ struct LambScalar {
           break;
         }
         case Kind::kCallBuiltin: {
-          // The right argument follows the left subtree, so ordinal zero
-          // unambiguously denotes a single-argument call.
-          if (inst.lhs >= id || inst.op != BinaryOperation{} ||
+          if (!inst.arity || inst.arity > 3 || (inst.arity == 1 && inst.rhs) ||
+              inst.lhs >= id || inst.op != BinaryOperation{} ||
               Predicate(code[inst.lhs]))
             return false;
           std::optional<ValueType> second, third;
-          if (inst.has_third) {
+          if (inst.arity == 3) {
             if (!inst.rhs || inst.rhs >= id - 1 || Predicate(code[id - 1]) ||
                 (tree && first(id - 1) != inst.rhs + 1))
               return false;
             third = code[id - 1].type;
           }
-          if (inst.rhs) {
-            if (inst.rhs <= inst.lhs || inst.rhs >= id ||
+          if (inst.arity >= 2) {
+            if ((outputs.empty() && inst.rhs <= inst.lhs) || inst.rhs >= id ||
                 Predicate(code[inst.rhs]) ||
-                (tree && ((!inst.has_third && inst.rhs != id - 1) ||
+                (tree && ((inst.arity != 3 && inst.rhs != id - 1) ||
                           first(inst.rhs) != inst.lhs + 1)))
               return false;
             second = code[inst.rhs].type;
@@ -667,7 +667,8 @@ struct LambScalar {
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
           (code.back().kind != Kind::kBinary &&
-           !EagerNumericUnary(code.back())))
+           !EagerNumericUnary(code.back()) &&
+           code.back().kind != Kind::kCallBuiltin))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
@@ -683,6 +684,14 @@ struct LambScalar {
         if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
             inst.kind == Kind::kNull)
           continue;
+        if (inst.kind == Kind::kCallBuiltin) {
+          // BuiltinResult already checked the signature. In the numeric
+          // domain all supported calls are deterministic and eager.
+          if (inst.arity > 2) return false;
+          live[inst.lhs] = true;
+          if (inst.arity == 2) live[inst.rhs] = true;
+          continue;
+        }
         if (EagerNumericUnary(inst)) {
           live[inst.lhs] = true;
           continue;

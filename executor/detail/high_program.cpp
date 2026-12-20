@@ -226,7 +226,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                             {},
                             *type,
                             {},
-                            call->FuncId()});
+                            call->FuncId(),
+                            2});
           }
           return true;
         }
@@ -262,7 +263,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                         *type,
                         {},
                         call->FuncId(),
-                        third.has_value()});
+                        static_cast<uint8_t>(args.size())});
         return true;
       }
       // Fold multi-arm expressions from the right, keeping source evaluation
@@ -385,8 +386,9 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   program.outputs.reserve(items.size());
   // First-use order preserves the evaluation point of each eager operation.
   // Never commute operands, even for nominally commutative operations.
-  using Key = std::tuple<LambScalar::Kind, ValueType, BinaryOperation,
-                         UnaryOperation, uint32_t, uint32_t>;
+  using Key =
+      std::tuple<LambScalar::Kind, ValueType, BinaryOperation, UnaryOperation,
+                 ScalarFunctionId, uint8_t, uint32_t, uint32_t>;
   std::map<Key, uint32_t> definitions;
   std::map<size_t, uint32_t> columns;
   std::vector<uint32_t> ids;
@@ -420,7 +422,11 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         inst.lhs = static_cast<uint32_t>(merged.literals.words.size());
         merged.literals.words.push_back(item->literals[words++]);
       } else {
-        if (inst.kind == kBinary) {
+        if (inst.kind == kCallBuiltin) {
+          if (inst.arity > 2) return {};
+          inst.lhs = ids[inst.lhs];
+          if (inst.arity == 2) inst.rhs = ids[inst.rhs];
+        } else if (inst.kind == kBinary) {
           inst.lhs = ids[inst.lhs];
           inst.rhs = ids[inst.rhs];
         } else if (LambScalar::EagerNumericUnary(inst)) {
@@ -428,8 +434,8 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         } else if (inst.kind != kNull) {
           return {};
         }
-        const Key key{inst.kind,  inst.type, inst.op,
-                      inst.unary, inst.lhs,  inst.rhs};
+        const Key key{inst.kind,    inst.type,  inst.op,  inst.unary,
+                      inst.builtin, inst.arity, inst.lhs, inst.rhs};
         auto [it, fresh] = definitions.try_emplace(key, program.code.size());
         if (!fresh) {
           ids.push_back(it->second);

@@ -520,6 +520,75 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
     EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
 }
 
+TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  std::vector<NamedExpression> outputs{
+      {"magnitude", FunctionCallExp("abs", {a})},
+      {"single", FunctionCallExp("greatest", {b})},
+      {"maximum", FunctionCallExp("greatest", {b, a})},
+      {"minimum", FunctionCallExp("least", {b, a})},
+      {"forward", FunctionCallExp("safe_subtract", {b, a})},
+      {"reverse", FunctionCallExp("safe_subtract", {a, b})},
+      {"same", FunctionCallExp("safe_subtract", {a, a})},
+      {"repeat", FunctionCallExp("greatest", {b, a})},
+      {"remainder", FunctionCallExp("mod", {b, a})}};
+  const auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema,
+                                   std::vector<Row>{Row({Value(3), Value(2)})}),
+      outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& graph = stage->items.front().program;
+  ASSERT_EQ(graph.outputs, (std::vector<uint32_t>{1, 3, 4, 5, 6, 7, 8, 4, 9}));
+  ASSERT_EQ(graph.code.size(), 10U);
+  EXPECT_EQ(graph.code[3].rhs, 0U);
+  EXPECT_EQ(graph.code[4].rhs, 0U);
+  EXPECT_EQ(graph.code[3].arity, 1);
+  EXPECT_EQ(graph.code[4].arity, 2);
+  auto invalid = graph;
+  invalid.code[4].arity = 0;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = graph;
+  invalid.code[7].arity = 1;
+  EXPECT_FALSE(invalid.Valid());
+  ProjectOp project(outputs, schema, {}, stage);
+  DataChunk input(schema), bad(schema);
+  input.Append(Row({Value(7), Value(2)}));
+  input.Append(Row({Value(), Value(5)}));
+  input.Append(Row({Value(-1), Value(INT64_MAX)}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 0, 1, 2});
+  bad.Append(Row({Value(0), Value(1)}));
+  bad.Append(Row({Value(INT64_MIN), Value(2)}));
+  auto expected = outputs.front().expression->TryEvaluate(bad.RowAt(1), schema);
+  ASSERT_FALSE(expected.HasValue());
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  bool exhausted = false;
+
+  for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
+    DataChunk result;
+    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t row = 0; row < input.Size(); ++row)
+      for (size_t col = 0; col < outputs.size(); ++col) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, value,
+            outputs[col].expression->TryEvaluate(input.RowAt(row), schema));
+        EXPECT_EQ(result.RowAt(row)[col], value) << row << " " << col;
+      }
+    auto status = project.Process(context, bad, &result, &exhausted);
+    EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
+    EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
+    EXPECT_TRUE(result.Empty());
+  }
+  if (JitInt64Kernels::Available())
+    EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+}
+
 TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
   using enum BinaryOperation;
   const Schema schema("t", {Column("a", ValueType::kInt64)});
@@ -1188,7 +1257,8 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 {},
                                 result_type,
                                 {},
-                                direct}));
+                                direct,
+                                static_cast<uint8_t>(arity)}));
   } else if (expr->Type() == TypeTag::kCastExp) {
     ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
   } else if (expr->Type() == TypeTag::kInExp) {
@@ -1286,7 +1356,7 @@ TEST(HighProgramTest, NestedRecoveryAndTernaryCallsUseDominatingMasks) {
   const auto meta = item->program.Analyze();
   const auto& code = item->program.code;
   auto third = std::ranges::find_if(
-      code, [](const auto& inst) { return inst.has_third; });
+      code, [](const auto& inst) { return inst.arity == 3; });
   ASSERT_NE(third, code.end());
   const auto id = static_cast<size_t>(third - code.begin());
   EXPECT_EQ(meta[id - 1].guard, id);
@@ -1970,25 +2040,25 @@ TEST(HighProgramTest, TernaryCallValidatesLastOperandAndKeysItsArity) {
   auto item = LambProjectionStage::Match(0, slice, schema);
   ASSERT_TRUE(item);
   const auto& program = item->program;
-  ASSERT_TRUE(program.code.back().has_third);
+  ASSERT_EQ(program.code.back().arity, 3);
   auto invalid = program;
   invalid.code.back().rhs = 2;
   EXPECT_FALSE(invalid.Valid());
   invalid = program;
-  invalid.code[1].has_third = true;
+  invalid.code[1].arity = 3;
   EXPECT_FALSE(invalid.Valid());
   invalid = program;
   invalid.code.back().builtin = ScalarFunctionId::kRepeat;
   EXPECT_FALSE(invalid.Valid());
 
   // Without short circuit, an unused input in the DAG is legal. Only the
-  // arity bit distinguishes these two otherwise identical kernel keys.
+  // arity distinguishes these two otherwise identical kernel keys.
   DataChunk input(schema);
   input.Append(Row({Value("abcd"), Value(2), Value(1)}));
   for (bool third : {true, false}) {
     LambProjectionStage::Bound bound{};
     bound.stage = *item;
-    bound.stage.program.code.back().has_third = third;
+    bound.stage.program.code.back().arity = third ? 3 : 2;
     ASSERT_TRUE(bound.stage.program.Valid());
     if (JitInt64Kernels::Available()) {
       bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);

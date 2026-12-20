@@ -241,7 +241,10 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
       if (third) input(*third);
       program.code.emplace_back(kCallBuiltin, 0, second ? 1 : 0,
                                 BinaryOperation{}, *result, UnaryOperation{},
-                                id, third.has_value());
+                                id,
+                                third    ? 3
+                                : second ? 2
+                                         : 1);
 
       ASSERT_TRUE(program.Valid());
       if (JitInt64Kernels::Available())
@@ -260,6 +263,43 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
   // Coverage floors from the W2.2 inventory. Aliases share a registry ID.
   EXPECT_GE(functions, 95U);
   EXPECT_GE(signatures, 205U);
+}
+
+TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {
+  using enum LambScalar::Kind;
+  LambScalar graph{{{kInput, 0},
+                    {kInput, 1},
+                    {kCallBuiltin,
+                     1,
+                     0,
+                     {},
+                     ValueType::kInt64,
+                     {},
+                     ScalarFunctionId::kGreatest,
+                     1}}};
+  graph.outputs = {0, 2};
+  const int64_t first[] = {9, 2}, second[] = {4, 3};
+  const uint64_t missing = 2;
+  const LambScalar::Input inputs[] = {{first, &missing}, {second, nullptr}};
+  int64_t values[2][2]{};
+  uint8_t nulls[2][2]{};
+  const LambScalar::Output outputs[] = {
+      {inputs, nullptr, values[0], nulls[0]},
+      {nullptr, nullptr, values[1], nulls[1]}};
+
+  for (uint8_t arity : std::array<uint8_t, 3>{1, 2, 1}) {
+    graph.code.back().arity = arity;
+    ASSERT_TRUE(graph.Valid());
+    if (!JitInt64Kernels::Available()) continue;
+    const auto kernel = JitInt64Kernels::CompileStage(graph);
+    ASSERT_TRUE(kernel);
+    ASSERT_EQ(kernel->RunStage(outputs, nullptr, 2), 2U);
+
+    EXPECT_EQ(values[1][0], arity == 1 ? 4 : 9);
+    EXPECT_FALSE(nulls[1][0]);
+    EXPECT_EQ(nulls[1][1], arity == 2);
+    if (arity == 1) EXPECT_EQ(values[1][1], 3);
+  }
 }
 
 TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {

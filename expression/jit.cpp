@@ -772,7 +772,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
       if (inst.kind == LambScalar::Kind::kCallBuiltin) {
-        key.push_back(static_cast<char>(inst.has_third));
+        key.push_back(static_cast<char>(inst.arity));
         key.append(reinterpret_cast<const char*>(&inst.builtin),
                    sizeof(inst.builtin));
       }
@@ -2761,18 +2761,18 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           }
           auto* missing_arg = arg.value.is_null;
           auto* child_failed = arg.failed;
-          if (inst.rhs) {
+          if (inst.arity >= 2) {
             const auto& right = values[inst.rhs];
             missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
           }
-          if (inst.has_third) {
+          if (inst.arity == 3) {
             missing_arg = u.Or(missing_arg, values.back().value.is_null);
             child_failed = u.Or(child_failed, values.back().failed);
           }
           if (auto direct = EmitNumericBuiltin(
                   u, inst.builtin, arg.value,
-                  inst.rhs ? &values[inst.rhs].value : nullptr,
+                  inst.arity >= 2 ? &values[inst.rhs].value : nullptr,
                   inst.type == ValueType::kDouble, &failed)) {
             value = *direct;
             failed = u.Or(child_failed, failed);
@@ -2784,7 +2784,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           if (LambScalar::SliceInput(source)) {
             const unsigned flags =
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
-                (inst.rhs && program.code[inst.rhs].kind == kLiteral ? 2 : 0) |
+                (inst.arity >= 2 && program.code[inst.rhs].kind == kLiteral
+                     ? 2
+                     : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
             if (inst.builtin == ScalarFunctionId::kRepeat ||
                 LambScalar::IsSubstring(inst.builtin)) {
@@ -2802,9 +2804,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         sig, callee,
                         {fn->getArg(6),
                          u.I32(static_cast<uint32_t>(inst.builtin)),
-                         u.I32(flags | (inst.has_third ? 8 : 0)),
+                         u.I32(flags | (inst.arity == 3 ? 8 : 0)),
                          arg.value.bits, values[inst.rhs].value.bits,
-                         inst.has_third ? values.back().value.bits : u.I64(0),
+                         inst.arity == 3 ? values.back().value.bits : u.I64(0),
                          call_result});
                   },
                   [&] { return u.I64(3); });
@@ -2831,8 +2833,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         {fn->getArg(6),
                          u.I32(static_cast<uint32_t>(inst.builtin)),
                          u.I32(flags), arg.value.bits,
-                         inst.rhs ? values[inst.rhs].value.bits
-                                  : llvm::Constant::getNullValue(u.ptr)});
+                         inst.arity >= 2
+                             ? values[inst.rhs].value.bits
+                             : llvm::Constant::getNullValue(u.ptr)});
                   },
                   [&] { return llvm::Constant::getNullValue(u.ptr); });
               // No payload exists on skipped lanes. A missing active result
@@ -2877,8 +2880,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   auto* callee = u.b.CreateIntToPtr(
                       u.I64(reinterpret_cast<uintptr_t>(&TinylambSliceBuiltin)),
                       u.ptr);
-                  auto* rhs = inst.rhs ? values[inst.rhs].value.bits
-                                       : llvm::Constant::getNullValue(u.ptr);
+                  auto* rhs = inst.arity >= 2
+                                  ? values[inst.rhs].value.bits
+                                  : llvm::Constant::getNullValue(u.ptr);
                   return u.b.CreateCall(
                       sig, callee,
                       {u.I32(static_cast<uint32_t>(inst.builtin)), u.I32(flags),
@@ -2903,7 +2907,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 if (arg.value.is_double) flags |= kMathLeftDouble;
                 if (inst.type == ValueType::kDouble) flags |= kMathResultDouble;
                 Val* rhs = u.I64(0);
-                if (inst.rhs) {
+                if (inst.arity >= 2) {
                   flags |= kMathBinary;
                   const auto& right = values[inst.rhs].value;
                   if (right.is_double) flags |= kMathRightDouble;

@@ -4396,7 +4396,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           if (inst.kind == kCallBuiltin && !LambScalar::SliceInput(source)) {
             if (source == ValueType::kDate)
               return ExecuteDatePartBuiltin(inst.builtin, arg);
-            if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
+            if (inst.arity == 1)
+              return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
             const Value args[] = {arg, values[inst.rhs]};
             return ExecuteMathBuiltin(inst.builtin, args);
           }
@@ -4411,7 +4412,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (inst.kind == kUnary)
               return Value(left.Missing() ==
                            (inst.unary == UnaryOperation::kIsNull));
-            const bool binary = inst.kind == kBinary || inst.rhs != 0;
+            const bool binary =
+                inst.kind == kBinary || inst.kind == kNullIf || inst.arity >= 2;
             const bool repeat = inst.builtin == ScalarFunctionId::kRepeat;
             const bool substring = LambScalar::IsSubstring(inst.builtin);
             const bool integer_arg = repeat || substring;
@@ -4419,7 +4421,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                    ? ScalarCell{.value = &values[inst.rhs]}
                                : binary ? text_cell(inst.rhs)
                                         : ScalarCell{};
-            const auto* length = inst.has_third ? &values[id - 1] : nullptr;
+            const auto* length = inst.arity == 3 ? &values[id - 1] : nullptr;
             const bool distinct =
                 inst.kind == kBinary && LambScalar::IsDistinct(inst.op);
             if (left.Missing() || right.Missing() ||
