@@ -47,6 +47,7 @@
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -872,6 +873,16 @@ std::optional<Value> CoerceValue(const Value& value, ValueType type) {
         value.IsUnsigned() ? Numeric128::FromUint64(U64(value.value.int_value))
                            : Numeric128::FromInt64(value.value.int_value));
   }
+  if (type == ValueType::kDate && value.type == ValueType::kVarChar) {
+    if (auto days = TryParseDateDays(value.value.varchar_value);
+        days.HasValue()) {
+      return Value::DateFromDays(days.Value());
+    }
+    return std::nullopt;
+  }
+  if (type == ValueType::kDouble && value.type == ValueType::kNumeric) {
+    return Value(value.AsNumeric().ToDouble());
+  }
   if (type == ValueType::kNumeric && value.type == ValueType::kDouble) {
     if (auto num = Numeric128::FromDouble(value.value.double_value);
         num.HasValue()) {
@@ -972,6 +983,34 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
     double match = 0;
     if (!has_wildcard) {
       match = stats.EstimateEqual(*value);
+    } else if (value->type == ValueType::kVarChar &&
+               !value->IsCaseInsensitive() &&
+               CollationOf(stats.CollationId()) !=
+                   Collation::kCaseInsensitive) {
+      const std::string_view pat = value->value.varchar_value;
+      const size_t wild = pat.find_first_of("%_\\");
+      if (wild != std::string_view::npos && wild > 0 && pat[wild] == '%') {
+        std::string lo(pat.substr(0, wild));
+        std::string hi = lo;
+        while (!hi.empty() && static_cast<unsigned char>(hi.back()) == 0xFF) {
+          hi.pop_back();
+        }
+        if (!hi.empty()) {
+          hi.back() =
+              static_cast<char>(static_cast<unsigned char>(hi.back()) + 1U);
+          match = stats.EstimateRange(Value(std::move(lo)), true,
+                                      Value(std::move(hi)), false);
+        } else {
+          match = stats.EstimateRange(Value(std::move(lo)), true, std::nullopt,
+                                      false);
+        }
+      } else {
+        const double base = stats.Distinct() == 0
+                                ? 0.0
+                                : 1.0 / std::sqrt(Dbl(stats.Distinct()));
+        const double sel = std::clamp(base, 0.05, 0.25);
+        match = Dbl(stats.NonNullCount()) * sel;
+      }
     } else {
       const double base =
           stats.Distinct() == 0 ? 0.0 : 1.0 / std::sqrt(Dbl(stats.Distinct()));

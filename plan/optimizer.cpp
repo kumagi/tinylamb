@@ -48,6 +48,7 @@
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 
@@ -2454,6 +2455,21 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
+    if (st->Rows() == 0) {
+      if (const auto tlcs = tbl->GetBackingTlcsStore();
+          tlcs != nullptr && tlcs->TotalRows() > 0 &&
+          tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
+          !tlcs->SerializedColumnStats().empty()) {
+        if (auto decoded = DecodeTlcsColumnStats(
+                tlcs->SerializedColumnStats(), tbl->GetSchema().ColumnCount());
+            decoded.has_value()) {
+          auto live = std::make_shared<TableStatistics>(tbl->GetSchema());
+          live->Assign(tlcs->TotalRows(), std::move(*decoded),
+                       tbl->LayoutGeneration());
+          st = std::move(live);
+        }
+      }
+    }
     in_sc = in_sc + BuildRelSchema(tbl->GetSchema(), rel, true, &input_query);
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));
