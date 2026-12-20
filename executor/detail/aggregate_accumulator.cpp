@@ -660,8 +660,8 @@ StatusOr<Value> FinishColdState(auto& cold, AT type, int64_t n) {
       std::string et = (cold.elem_type_.empty() && first != nullptr)
                            ? RuntimeElementSqlType(*first)
                            : cold.elem_type_;
-      if (cold.elem_type_.empty() && et == "STRING" && first != nullptr &&
-          first->type == kVarChar &&
+      if ((cold.infer_timestamp_ || cold.elem_type_.empty()) &&
+          et == "STRING" && first != nullptr && first->type == kVarChar &&
           LooksLikeZonedTimestampText(first->value.varchar_value)) {
         et = "TIMESTAMP";
       }
@@ -798,15 +798,15 @@ void CollectAggregates(const Expression& expression,
   }
 }
 
-std::string ArrayAggElementSqlType(const Expression& arg, const Schema& schema,
-                                   std::span<const Value> values) {
+static std::string ArrayAggElementSqlType(const Expression& arg,
+                                          const Column& col,
+                                          std::span<const Value> values) {
   // A text Value cannot distinguish TIME, DATETIME, TIMESTAMP and STRING.
   // Inspect the declared input even when the frame has non-NULL elements.
   const Value* first = FirstNonNull(values);
   if (first && (first->type != kVarChar || first->IsInterval()))
     return RuntimeElementSqlType(*first);
   if (arg) {
-    const Column col = ProjectionExpressionColumn("", arg, schema);
     if (col.Type() == kVarChar &&
         (col.GetCivilKind() != CivilKind::kNone ||
          col.GetTextDomain() == TextDomain::kTimestamp || col.IsInterval()))
@@ -825,6 +825,14 @@ std::string ArrayAggElementSqlType(const Expression& arg, const Schema& schema,
   return values.empty() ? "" : "INT64";
 }
 
+std::string ArrayAggElementSqlType(const Expression& arg, const Schema& schema,
+                                   std::span<const Value> values) {
+  return ArrayAggElementSqlType(
+      arg,
+      arg ? ProjectionExpressionColumn("", arg, schema) : Column("", kNull),
+      values);
+}
+
 Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
                              const Schema* input_schema) {
   Shape shape;
@@ -839,11 +847,17 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
       OneOf(t, kApproxQuantiles, kArrayAgg)) {
     static const Schema kEmpty;
     const auto& schema = input_schema != nullptr ? *input_schema : kEmpty;
+    const Column col = ProjectionExpressionColumn("", agg->Child(), schema);
     if (t == kArrayAgg) {
       shape.resolved_element_type =
-          ArrayAggElementSqlType(agg->Child(), schema);
+          ArrayAggElementSqlType(agg->Child(), col, {});
+      // Legacy projections can carry timestamp text in an untyped VARCHAR.
+      // Never reclassify a declared STRING based on its first value.
+      shape.infer_timestamp = col.Type() == kVarChar &&
+                              col.GetTextDomain() == TextDomain::kUnspecified &&
+                              col.GetCivilKind() == CivilKind::kNone &&
+                              !col.IsInterval();
     } else {
-      const Column col = ProjectionExpressionColumn("", agg->Child(), schema);
       const TextDomain dom = col.GetTextDomain();
       shape.resolved_element_type = dom == TextDomain::kString ? "STRING"
                                     : dom == TextDomain::kTimestamp
@@ -899,6 +913,7 @@ struct Acc::ColdState {
   std::optional<double> percentile_p_;
   // Shared by disjoint ARRAY_AGG/APPROX_QUANTILES/ARRAY_CONCAT/ELEMENTWISE_*.
   std::string elem_type_;
+  bool infer_timestamp_{false};
   EF sx = 0, sxx = 0, sy = 0, syy = 0, sxy = 0;
   size_t concat_array_count_ = 0, percentile_null_count_ = 0;
   int64_t sketch_precision_ = 0;
@@ -920,6 +935,7 @@ Acc::AggregateAccumulator(const AggregateExpression* aggregate,
     ColdState& cold = EnsureCold();
     if (keep_elem) {
       cold.elem_type_ = shape.resolved_element_type;
+      cold.infer_timestamp_ = shape.infer_timestamp;
     }
     if (shape.needs_buffer) {
       cold.buffer_ = std::make_unique<std::vector<AggregateInput>>();

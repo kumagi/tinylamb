@@ -161,6 +161,7 @@ struct AggregateAccumulator {
     bool distinct_mode{false};
     bool sum_is_uint64{false};
     bool needs_buffer{false};
+    bool infer_timestamp{false};
     std::string resolved_element_type;
   };
   static Shape AnalyzeShape(const AggregateExpression* aggregate,
