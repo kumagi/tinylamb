@@ -813,6 +813,67 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
   }
 }
 
+TEST(JitTest, StageShiftsAreLogicalAndMaskInvalidLanes) {
+  using enum LambScalar::Kind;
+  using ValueType::kInt64, ValueType::kDouble, ValueType::kDate,
+      ValueType::kVarChar;
+  using Op = BinaryOperation;
+  const int64_t values[] = {-1, 1, -1, INT64_MIN, 5, 2, 7, 3, 9};
+  const int64_t amounts[] = {1, 63, 64, 0, INT64_MAX, -1, INT64_MIN, -2, -1};
+  const uint64_t null_l = 1U << 5, null_r = 1U << 7;
+  const LambScalar::Input inputs[] = {{values, &null_l}, {amounts, &null_r}};
+  const uint32_t selection[] = {0, 1, 2, 3, 4, 5, 7, 0, 6, 8};
+  constexpr auto n = std::size(selection);
+  const auto nonnegative = PredicateStage(Op::kGreaterThanEquals);
+  for (auto op : {Op::kShiftLeft, Op::kShiftRight}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    EXPECT_EQ(LambScalar::BinaryResult(op, kInt64, kInt64), kInt64);
+    for (auto other : {kDouble, kDate, kVarChar}) {
+      EXPECT_FALSE(LambScalar::BinaryResult(op, kInt64, other));
+      EXPECT_FALSE(LambScalar::BinaryResult(op, other, kInt64));
+    }
+    LambScalar stage{{{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, op}}};
+    ASSERT_TRUE(stage.Valid());
+    EXPECT_FALSE(stage.IsPredicate());
+    if (!JitInt64Kernels::Available()) continue;
+    auto kernel = JitInt64Kernels::CompileStage(stage);
+    auto fused = JitInt64Kernels::CompileStage(stage, &nonnegative);
+    ASSERT_TRUE(kernel);
+    ASSERT_TRUE(fused);
+    int64_t result[n]{};
+    uint8_t nulls[n]{};
+    uint32_t rows[n]{};
+    const int64_t zero = 0;
+
+    ASSERT_EQ(
+        kernel->RunStage(inputs, nullptr, selection, n - 2, result, nulls),
+        n - 2);
+    EXPECT_EQ(result[0], op == Op::kShiftLeft ? -2 : INT64_MAX);
+    EXPECT_EQ(result[1], op == Op::kShiftLeft ? INT64_MIN : 0);
+    EXPECT_EQ(result[2], 0);
+    EXPECT_EQ(result[3], INT64_MIN);
+    EXPECT_EQ(result[4], 0);
+    EXPECT_TRUE(nulls[5]);
+    EXPECT_TRUE(nulls[6]);
+    EXPECT_EQ(result[7], result[0]);
+    EXPECT_EQ(kernel->RunStage(inputs, nullptr, selection, n, result, nulls),
+              UINT64_MAX);
+
+    ASSERT_EQ(fused->RunStage(inputs, nullptr, selection, n, result, nulls,
+                              inputs + 1, &zero, rows),
+              6U);
+    EXPECT_EQ(rows[5], 7U);
+    EXPECT_EQ(result[5], result[0]);
+    stage.code.push_back({kNullIfError, 2});
+    auto safe = JitInt64Kernels::CompileStage(stage);
+    ASSERT_TRUE(safe);
+    ASSERT_EQ(safe->RunStage(inputs, nullptr, selection, n, result, nulls), n);
+    EXPECT_TRUE(nulls[8]);
+    EXPECT_TRUE(nulls[9]);
+    EXPECT_FALSE(nulls[2]);
+  }
+}
+
 TEST(JitTest, StageDivisionPromotesAllNumericPairsAndMatchesAst) {
   using enum LambScalar::Kind;
   using ValueType::kDouble, ValueType::kInt64;

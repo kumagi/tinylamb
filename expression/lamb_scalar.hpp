@@ -235,7 +235,8 @@ struct LambScalar {
       return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
-    if (IsLogical(op)) {
+    if (IsLogical(op) || op == BinaryOperation::kShiftLeft ||
+        op == BinaryOperation::kShiftRight) {
       if (lhs != kInt64 || rhs != kInt64) return {};
       return kInt64;
     }

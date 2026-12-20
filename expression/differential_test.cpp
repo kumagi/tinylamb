@@ -462,11 +462,69 @@ std::vector<InCell> BuildInCells() {
 
 }  // namespace
 
+TEST(DifferentialTest, BoundShiftsMatchAstWithSelectionAndCheckedReplay) {
+  using Op = BinaryOperation;
+  const auto& schema = IntSchema();
+  const std::vector<Row> rows{
+      Row({Value(-1), Value(1)}),         Row({Value(3), Value(-1)}),
+      Row({Value(kInt64Min), Value(63)}), Row({Value(), Value(-1)}),
+      Row({Value(1), Value()}),           Row({Value(-7), Value(kInt64Max)}),
+      Row({Value(17), Value(64)})};
+  for (auto op : {Op::kShiftLeft, Op::kShiftRight}) {
+    auto expr =
+        BinaryExpressionExp(ColumnValueExp("i"), op, ColumnValueExp("j"));
+    auto stage = LambProjectionStage::Match(0, expr, schema);
+    ASSERT_TRUE(stage);
+    ASSERT_FALSE(LambProjectionStage::Match(
+        0,
+        BinaryExpressionExp(ColumnValueExp("i"), op,
+                            ConstantValueExp(Value(-1).WithUnsigned())),
+        schema));
+    LambProjectionStage::Bound bound{*stage, {}, {}};
+    DataChunk input(schema);
+    for (const auto& row : rows) input.Append(row);
+    for (bool compile : {false, true}) {
+      if (compile)
+        bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      const std::array<uint32_t, 7> selected{6, 2, 3, 0, 4, 5, 2};
+      input.SetSelection(selected);
+      bool attempted = false;
+
+      auto result = bound.Evaluate(input, schema, &attempted);
+
+      ASSERT_TRUE(result.HasValue());
+      EXPECT_EQ(attempted, compile && JitInt64Kernels::Available());
+      ASSERT_EQ(result.Value().Size(), selected.size());
+      for (size_t i = 0; i < selected.size(); ++i) {
+        auto expected = expr->TryEvaluate(rows[selected[i]], schema);
+        ASSERT_TRUE(expected.HasValue());
+        const auto value = result.Value().ValueAt(i);
+        if (expected.Value().IsNull())
+          EXPECT_TRUE(value.IsNull());
+        else
+          EXPECT_EQ(value, expected.Value());
+      }
+      input.SetSelection(std::array<uint32_t, 3>{0, 1, 3});
+      auto error = bound.Evaluate(input, schema, &attempted);
+      auto expected = expr->TryEvaluate(rows[1], schema);
+      ASSERT_EQ(expected.GetStatus(), Status::kInvalidArgument);
+      EXPECT_EQ(error.GetStatus(), expected.GetStatus());
+      EXPECT_EQ(error.GetStatus().GetMessage(),
+                expected.GetStatus().GetMessage());
+      EXPECT_EQ(attempted, compile && JitInt64Kernels::Available());
+    }
+  }
+}
+
 TEST(DifferentialTest, Evaluate_ArithmeticMatrix_MatchesAcrossPaths) {
   const std::vector<std::pair<std::string, BinaryOperation>> operations{
-      {"add", BinaryOperation::kAdd},      {"sub", BinaryOperation::kSubtract},
-      {"mul", BinaryOperation::kMultiply}, {"div", BinaryOperation::kDivide},
-      {"mod", BinaryOperation::kModulo},   {"shl", BinaryOperation::kShiftLeft},
+      {"add", BinaryOperation::kAdd},
+      {"sub", BinaryOperation::kSubtract},
+      {"mul", BinaryOperation::kMultiply},
+      {"div", BinaryOperation::kDivide},
+      {"mod", BinaryOperation::kModulo},
+      {"shl", BinaryOperation::kShiftLeft},
+      {"shr", BinaryOperation::kShiftRight},
       {"xor", BinaryOperation::kXor},
   };
   const std::vector<Row> int_rows{

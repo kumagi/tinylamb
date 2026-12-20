@@ -1940,6 +1940,16 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
                                  : u.Mul(l.bits, r.bits);
     return {res, en};
   }
+  if (op == kShiftLeft || op == kShiftRight) {
+    // LLVM shifts by >= 64 are poison, including on speculative lanes.
+    // SQL returns zero for large offsets and rejects negative offsets only
+    // when both operands are present. Right shift always zero-fills.
+    *err = u.And(nn, u.Slt(r.bits, z));
+    Val* amount = u.And(r.bits, u.I64(63));
+    Val* shifted =
+        op == kShiftLeft ? u.Shl(l.bits, amount) : u.LShr(l.bits, amount);
+    return {u.Sel(u.Ult(r.bits, u.I64(64)), shifted, z), en};
+  }
   if (op == kModulo) {
     Val* m1 = u.I64(~uint64_t{0});
     Val* bad = u.Or(u.Eq(r.bits, z),
