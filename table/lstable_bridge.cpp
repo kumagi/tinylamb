@@ -2391,9 +2391,12 @@ const LSTableColumnBlock* LSTableStore::ResolveBlockColumn(
        gbudget.ColumnarUsed() <= lazy_cache_cap - decoded->charged_bytes);
   auto charge =
       std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
+  // Cache admission is optional when the caller can own the decoded
+  // block. Do not ask running operators to spill to grow this cache.
   bool budgeted =
-      allow_perm && (decoded->charged_bytes == 0 ||
-                     charge->TryAddWithReclaim(decoded->charged_bytes));
+      allow_perm &&
+      (transient_out ? charge->TryAdd(decoded->charged_bytes, true)
+                     : charge->TryAddWithReclaim(decoded->charged_bytes));
   if (budgeted && transient_out != nullptr && lazy_cache_cap > 0 &&
       decoded->charged_bytes > 0 && gbudget.ColumnarUsed() > lazy_cache_cap) {
     charge.reset();

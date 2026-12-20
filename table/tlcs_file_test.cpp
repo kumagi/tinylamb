@@ -2556,6 +2556,8 @@ TEST(TlcsFileTest, DenseGetOrBuildUpgradesLazyCachedColumnsAndReusesBlocks) {
 TEST(TlcsFileTest,
      LazyBlockDecodeFallsBackToTransientUnderTightColumnarBudget) {
   TlcsBudgetResetGuard budget_guard;
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{1} << 30);
   const std::string prefix = "tlcs_lazy_transient_" + RandomString();
   Schema schema("trans_tbl", {Column("id", ValueType::kInt64),
                               Column("txt", ValueType::kVarChar)});
@@ -2593,7 +2595,6 @@ TEST(TlcsFileTest,
     ASSERT_NE(lazy_store, nullptr);
     EXPECT_TRUE(lazy_store->is_block_lazy);
 
-    auto& budget = ProcessMemoryBudget::Global();
     budget.SetColumnarPoolLimitForTest(budget.ColumnarUsed() + 64);
 
     std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
@@ -2645,6 +2646,39 @@ TEST(TlcsFileTest,
     EXPECT_EQ(budget.QueryUsed(), before);
     EXPECT_EQ(lazy_store->column_owners[0]->LazyDecodedBlockCount(), 0U);
     transient.clear();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+
+    // The columnar pool has room, but the process soft limit binds.
+    // A cache miss can use the grant without asking any sink to spill.
+    budget.SetColumnarPoolLimitForTest(0);
+    ASSERT_LT(budget.ColumnarUsed() + bytes,
+              budget.EffectivePoolMaxBytes(MemoryPoolKind::kColumnar) / 2);
+    ASSERT_LT(budget.TotalUsed(), budget.SoftLimit());
+    ProcessMemoryCharge pressure(MemoryPoolKind::kQuery);
+    ASSERT_TRUE(pressure.TryAdd(
+        budget.SoftLimit() - budget.TotalUsed() + (size_t{16} << 20), false));
+    ASSERT_FALSE(grant.SpillRequested());
+
+    block = lazy_store->ResolveBlockColumn(0, 0, &transient, &memory_limited,
+                                           &grant);
+
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(block->IntAt(12345), 12345);
+    EXPECT_FALSE(memory_limited);
+    EXPECT_FALSE(grant.SpillRequested());
+    EXPECT_EQ(grant.UsedBytes(), bytes);
+    EXPECT_EQ(lazy_store->column_owners[0]->LazyDecodedBlockCount(), 0U);
+    transient.clear();
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+
+    pressure.ReleaseAll();
+    block = lazy_store->ResolveBlockColumn(0, 0, &transient, &memory_limited,
+                                           &grant);
+
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(block->IntAt(12345), 12345);
+    EXPECT_TRUE(transient.empty());
+    EXPECT_EQ(lazy_store->column_owners[0]->LazyDecodedBlockCount(), 1U);
     EXPECT_EQ(grant.UsedBytes(), 0U);
   }
   db->DeleteAll();
