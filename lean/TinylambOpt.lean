@@ -38,7 +38,7 @@ import TinylambOpt.Optimizer.UnionAndJoinRewrites
 import TinylambOpt.Optimizer.UniqueKeyLeftJoinElisionAndMark
 import TinylambOpt.Optimizer.WindowTopNDecorrelate
 
--- Execution (71 modules)
+-- Execution (72 modules)
 import TinylambOpt.Execution.AdaptiveMemo
 import TinylambOpt.Execution.AdaptiveRadixReplay
 import TinylambOpt.Execution.AdaptiveSelection
@@ -74,6 +74,7 @@ import TinylambOpt.Execution.IncrementalSortPage
 import TinylambOpt.Execution.IntervalCountSweep
 import TinylambOpt.Execution.JoinMultiplicityAndZoneFilters
 import TinylambOpt.Execution.JoinMultiplicityPropagation
+import TinylambOpt.Execution.LambDomain
 import TinylambOpt.Execution.LimitErrorFrontier
 import TinylambOpt.Execution.MaskToRanges
 import TinylambOpt.Execution.MonoContiguousFactSlice
