@@ -926,6 +926,9 @@ void ApplyDecorrelateToJoin(const Bindings& bd, Memo& m, GId g,
     target_op = Op::kSemiJoin;
   } else if (expr.join_type == 5) {
     target_op = Op::kAntiJoin;
+  } else if (expr.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti)) {
+    target_op = Op::kAntiJoin;
+    target_join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
   } else if (expr.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
              expr.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
     target_op = Op::kJoin;

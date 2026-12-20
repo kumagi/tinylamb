@@ -3253,6 +3253,10 @@ Alts ImplApply(const RuleArgs& a) {
     return {};
   }
   const LE& le = a.le;
+  if (a.ch.size() == 2 && le.relational_statement == nullptr &&
+      le.table.empty()) {
+    return {};
+  }
   const auto k = static_cast<JK>(le.join_type);
   Expr pred = le.predicate.value_or(nullptr);
   Plan p = a.ch.size() == 1
@@ -3263,7 +3267,9 @@ Alts ImplApply(const RuleArgs& a) {
                                         le.relational_statement, le.table,
                                         std::move(pred), k, le.output_schema);
   const double r = a.ch[0].estimated_rows;
-  return One(std::move(p), r * 2.0,
+  const double inner_r =
+      a.ch.size() == 2 ? std::max(2.0, a.ch[1].estimated_rows) : 2.0;
+  return One(std::move(p), r * inner_r,
              r * ToD(ApplyPlan::RowsPerOuterRowEstimate(k)));
 }
 Alts ImplRecCte(const RuleArgs& a) {
@@ -3565,9 +3571,21 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                     true);
     });
     ja("semi_hash_join", d::SemiJoin(), true, false, JK::kSemi);
-    ja("anti_hash_join", d::AntiJoin(), true, false, JK::kAnti);
+    addj("anti_hash_join", d::AntiJoin(), [](const RA& a) {
+      const JK k = a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
+                       ? JK::kNullAwareAnti
+                       : JK::kAnti;
+      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                              a.ch[1], a.ctx, true, false, false, k);
+    });
     mj("semi_merge_join", d::SemiJoin(), JK::kSemi);
-    mj("anti_merge_join", d::AntiJoin(), JK::kAnti);
+    addj("anti_merge_join", d::AntiJoin(), [](const RA& a) {
+      if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
+        return Alts{};
+      }
+      return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx,
+                                  JK::kAnti);
+    });
     ja("index_join", d::Join(), false, true, JK::kInner);
     addj("late_materialization_join", d::Join(),
          [is_mark_or_single](const RA& a) {

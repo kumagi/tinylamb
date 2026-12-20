@@ -890,7 +890,8 @@ TEST_F(OptimizerTest, NotExistsBecomesAntiJoin) {
   const Plan& plan = plan_or.Value();
   std::ostringstream logical;
   logical << *plan;
-  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+  EXPECT_TRUE(logical.str().find("Anti Join") != std::string::npos ||
+              logical.str().find("MergeAntiJoin") != std::string::npos)
       << logical.str();
   EXPECT_EQ(logical.str().find("Null-aware Anti Join"), std::string::npos)
       << logical.str();
@@ -920,7 +921,8 @@ TEST_F(OptimizerTest, NotExistsChecksResidualBeforeRejectingProbe) {
   logical << *plan;
   Executor executor = plan->EmitExecutor(context);
 
-  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+  EXPECT_TRUE(logical.str().find("Anti Join") != std::string::npos ||
+              logical.str().find("MergeAntiJoin") != std::string::npos)
       << logical.str();
   // All keys match, but d4 = 16 only excludes c1 in [0, 16).
   EXPECT_EQ(CountRows(executor), 84);
@@ -1042,7 +1044,8 @@ TEST_F(OptimizerTest, NotInWithNotNullKeysBecomesAntiJoin) {
   const Plan& plan = plan_or.Value();
   std::ostringstream logical;
   logical << *plan;
-  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+  EXPECT_TRUE(logical.str().find("Anti Join") != std::string::npos ||
+              logical.str().find("MergeAntiJoin") != std::string::npos)
       << logical.str();
   EXPECT_EQ(logical.str().find("Null-aware Anti Join"), std::string::npos)
       << logical.str();

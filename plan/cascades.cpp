@@ -1523,6 +1523,16 @@ GroupId Memo::EnsureGroup(StrVec relations) {
   }
   return res.Value();
 }
+bool Memo::RegisterAuxRelation(const std::string& name) {
+  if (relation_index_.contains(name)) {
+    return true;
+  }
+  if (relation_index_.size() >= 63) {
+    return false;
+  }
+  relation_index_.emplace(name, relation_index_.size());
+  return true;
+}
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
                                  std::string_view tag) {
   const StrVec norm = NormalizeRels(relations);

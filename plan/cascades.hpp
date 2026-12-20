@@ -208,6 +208,7 @@ class Memo {
   [[nodiscard]] StatusOr<GroupId> TryEnsureGroup(
       std::vector<std::string> relations);
   GroupId EnsureGroup(std::vector<std::string> relations);
+  bool RegisterAuxRelation(const std::string& name);
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
   [[nodiscard]] StatusOr<bool> TryAddExpression(GroupId group,
