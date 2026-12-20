@@ -2067,9 +2067,27 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       continue;
     size_t id = n.inputs.front().producer;
     std::vector<const LambOp*> maps;
+    // Pruning groups skips every output of the intervening maps. A literal
+    // beside an ORDER BY column is harmless, but a computed expression can
+    // raise an error even on a discarded group. Keep projection/liveness
+    // restricted to total ordinal maps.
+    auto canTraceMap = [&](const LambOp& map) {
+      if (!map.projection.empty()) return true;
+      if (n.op != HighOp::kTopN || map.columns.empty() ||
+          map.columns.size() != map.schema.ColumnCount())
+        return false;
+      const auto& source = nodes_[map.inputs.front().producer].schema;
+      return std::ranges::all_of(map.columns, [&](const NamedExpression& col) {
+        const auto& e = col.expression;
+        if (ResolveColumnExprOffset(source, e)) return true;
+        if (!e || e->Type() != TypeTag::kConstantValue) return false;
+        const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
+        return !param || !param->UsesPreparedValues();
+      });
+    };
     while (edit.Users(id).size() == 1 && !nodes_[id].shared_cte) {
       const auto& step = nodes_[id];
-      if (step.op == HighOp::kMap && !step.projection.empty())
+      if (step.op == HighOp::kMap && canTraceMap(step))
         maps.push_back(&step);
       else if (step.op != HighOp::kAlias)
         break;
@@ -2081,8 +2099,16 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     auto trace = [&](std::optional<size_t> slot) -> std::optional<size_t> {
       if (!slot) return {};
       for (const auto* map : maps) {
-        if (*slot >= map->projection.size()) return {};
-        slot = map->projection[*slot];
+        if (map->projection.empty()) {
+          if (*slot >= map->columns.size()) return {};
+          slot = ResolveColumnExprOffset(
+              nodes_[map->inputs.front().producer].schema,
+              map->columns[*slot].expression);
+          if (!slot) return {};
+        } else {
+          if (*slot >= map->projection.size()) return {};
+          slot = map->projection[*slot];
+        }
       }
       if (*slot >= target.schema.ColumnCount()) return {};
       return slot;

@@ -5027,6 +5027,61 @@ TEST(HighProgramTest, TopKUsesAggregateSlotsAndKeepsTheOuterLimit) {
   EXPECT_FALSE(shared.Instructions()[1].Reduction()->topk_hint);
 }
 
+TEST(HighProgramTest, TopKTracesKeysAcrossLiteralAndAliasProjections) {
+  Plan reduce = std::make_shared<HashAggregatePlan>(
+      Input("t"),
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("t.k"))},
+          .aggregates = {NamedExpression(
+              "total", AggregateExpressionExp(AggregationType::kSum,
+                                              ColumnValueExp("t.x")))}});
+  auto query = [&](Expression extra, const char* order) {
+    Plan map = std::make_shared<ProjectionPlan>(
+        reduce,
+        std::vector<NamedExpression>{{"extra", extra},
+                                     {"s", ColumnValueExp("total")},
+                                     {"g", ColumnValueExp("k")},
+                                     {"sort", ColumnValueExp("total")}});
+    Plan aliases = std::make_shared<ProjectionPlan>(
+        map, std::vector<NamedExpression>{{"v", ColumnValueExp("s")},
+                                          {"rank_key", ColumnValueExp("sort")},
+                                          {"tag", ColumnValueExp("extra")},
+                                          {"key", ColumnValueExp("g")}});
+    return ImportHigh(std::make_shared<TopNPlan>(
+        aliases,
+        std::vector<TopNKey>{
+            {.expression = ColumnValueExp(order), .ascending = false},
+            {.expression = ColumnValueExp("key")}},
+        3, 2));
+  };
+
+  auto literal = ConstantValueExp(Value(7));
+  auto projected = query(literal, "rank_key");
+  auto bound = query(std::make_shared<ParameterSlot>(0, Value(5)), "rank_key");
+  auto literal_key = query(literal, "tag");
+  auto may_throw = query(BinaryExpressionExp(literal, BinaryOperation::kDivide,
+                                             ColumnValueExp("k")),
+                         "rank_key");
+
+  for (const auto* program : {&projected, &bound}) {
+    ASSERT_SUCCESS(program->GetStatus());
+    const auto& ops = program->Instructions();
+    const auto& hint = ops[1].Reduction()->topk_hint;
+    ASSERT_TRUE(hint);
+    EXPECT_EQ(hint->keep_count, 5U);
+    ASSERT_EQ(hint->keys.size(), 2U);
+    EXPECT_EQ(hint->keys[0].agg_output_slot, 1U);
+    EXPECT_FALSE(hint->keys[0].ascending);
+    EXPECT_EQ(hint->keys[1].agg_output_slot, 0U);
+    EXPECT_TRUE(ops[2].projection.empty());
+    EXPECT_EQ(ops.back().TopN()->offset, 2U);
+  }
+  for (const auto* program : {&literal_key, &may_throw}) {
+    ASSERT_SUCCESS(program->GetStatus());
+    EXPECT_FALSE(program->Instructions()[1].Reduction()->topk_hint);
+  }
+}
+
 TEST(HighProgramTest, VectorRangeStaysOnAPrivateProjectedScan) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("vector_range_" + RandomString()));
