@@ -1919,18 +1919,31 @@ void OocBandJoinSource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 3. OocCrossJoinBuildSink & OocCrossJoinProbeSource ---
 
-StatusOr<bool> OocCrossJoinContext::PairPasses(const Row& left,
-                                               const Row& right) const {
+void OocCrossJoinContext::BindResidual(Expression predicate) {
+  residual = std::move(predicate);
+  residual_conjuncts = SplitConjuncts(residual);
+  pair_predicate.reset();
+  // Both single-pair and batch evaluation can require ordered SQL replay.
+  if (!residual || left_width + right_width != combined_schema.ColumnCount() ||
+      relational_detail::ContainsQuery(residual) ||
+      ContainsVolatileCall(residual))
+    return;
+  auto bound =
+      std::make_unique<const BatchExpression>(residual, combined_schema);
+  if (!bound->Empty()) pair_predicate = std::move(bound);
+}
+
+StatusOr<bool> OocCrossJoinContext::PairPasses(
+    const Row& left, const Row& right,
+    BatchExpression::PairEvaluator& evaluator) const {
   if (pair_predicate && left.Count() == left_width &&
       right.Count() == right_width) {
-    Value result;
-    Status error;
-    if (pair_predicate->TryEvaluateRowFast(left, &result, &error, &right) ==
-        BytecodeProgram::FastEval::kDone) {
-      return !result.IsNull() && result.Truthy();
+    auto match = evaluator.Match(left, right);
+    if (match.HasValue()) {
+      if (match.Value()) return *match.Value();
+    } else if (!IsJoinPredicateError(match.GetStatus())) {
+      return match.GetStatus();
     }
-    // Re-evaluate unsupported values and errors against the AST to keep
-    // the original diagnostics and join-specific suppression rules.
   }
   return EvalJoinPair(kind, residual, residual_conjuncts, combined_schema, left,
                       right);
@@ -2248,7 +2261,8 @@ bool OocCrossJoinProbeSource::SupportsParallelPull() const noexcept {
       left_.source == nullptr || !left_.source->SupportsParallelPull() ||
       IsRightOuter(cross_ctx_->kind) || cross_ctx_->kind == JoinKind::kSingle ||
       (cross_ctx_->residual &&
-       relational_detail::ContainsQuery(cross_ctx_->residual))) {
+       (relational_detail::ContainsQuery(cross_ctx_->residual) ||
+        ContainsVolatileCall(cross_ctx_->residual)))) {
     return false;
   }
   return std::ranges::all_of(left_.operators, [](const auto& op) {
@@ -2321,6 +2335,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
     pw.eof = true;
     return false;
   }
+  BatchExpression::PairEvaluator evaluator(cross_ctx_->pair_predicate.get());
   size_t evals = 1;
   while (out->Size() < max_rows) {
     if (!pw.has_cur_left) {
@@ -2353,7 +2368,8 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
     }
     RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
     const Row rr = right_cache_[pw.right_chunk_idx].RowAt(pw.right_row_idx++);
-    ASSIGN_OR_RETURN(bool, ok, PairPasses(pw.cur_left_row, rr));
+    ASSIGN_OR_RETURN(bool, ok,
+                     cross_ctx_->PairPasses(pw.cur_left_row, rr, evaluator));
     if (!ok) {
       continue;
     }
@@ -2368,11 +2384,6 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatchParallel(PipelineContext* ctx,
     out->Append(pw.cur_left_row + rr, pw.cur_left_pos);
   }
   return !out->Empty();
-}
-
-StatusOr<bool> OocCrossJoinProbeSource::PairPasses(const Row& left_row,
-                                                   const Row& right_row) const {
-  return cross_ctx_->PairPasses(left_row, right_row);
 }
 
 Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
@@ -2522,9 +2533,10 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
       release_left();
     }
   };
+  BatchExpression::PairEvaluator evaluator(cross_ctx_->pair_predicate.get());
   auto handle_pair = [&](LeftEntry& le, const Row& rr,
                          uint64_t gidx) -> Status {
-    ASSIGN_OR_RETURN(bool, ok, PairPasses(le.row, rr));
+    ASSIGN_OR_RETURN(bool, ok, cross_ctx_->PairPasses(le.row, rr, evaluator));
     if (!ok) {
       return Status::kSuccess;
     }
@@ -2762,17 +2774,11 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
           return Status::kSuccess;
         }
         parallel_left_chunk_.Reset();
-        std::optional<BatchExpression> residual;
-        if (cross_ctx_->residual != nullptr) {
-          // An error in a deterministic conjunction can require ordered
-          // replay. Volatile calls must execute once in the serial stream.
-          if (!ContainsVolatileCall(cross_ctx_->residual))
-            residual.emplace(cross_ctx_->residual, cross_ctx_->combined_schema);
-          if (!residual || residual->Empty()) {
-            left_eof_ = left_done;
-            parallel_serial_fallback_ = true;
-            return Status::kSuccess;
-          }
+        const auto& residual = cross_ctx_->pair_predicate;
+        if (cross_ctx_->residual && !residual) {
+          left_eof_ = left_done;
+          parallel_serial_fallback_ = true;
+          return Status::kSuccess;
         }
         if (total_left_rows > 0) {
           DataChunk scratch;
@@ -2936,11 +2942,6 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
   }
 }
 
-StatusOr<bool> OocLazyCrossJoinSource::PairPasses(const Row& left_row,
-                                                  const Row& right_row) const {
-  return cross_ctx_->PairPasses(left_row, right_row);
-}
-
 Status OocLazyCrossJoinSource::EnsureRightOpened(PipelineContext* ctx) {
   return EnsureStreamOpened(ctx, right_, &right_opened_);
 }
@@ -2999,21 +3000,35 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
     has_cur_left_ = false;
     right_phase_ = RightScanPhase::kIdle;
   };
+  BatchExpression::PairEvaluator evaluator(cross_ctx_->pair_predicate.get());
   auto eval_and_emit = [&](const DataChunk& right,
                            size_t row) -> StatusOr<bool> {
     std::optional<bool> match;
+    bool replay = false;
     if (cross_ctx_->pair_predicate &&
         in_left_chunk_.ColumnCount() == cross_ctx_->left_width &&
         right.ColumnCount() == cross_ctx_->right_width) {
-      match = cross_ctx_->pair_predicate->TryMatchPair(
-          in_left_chunk_, in_left_idx_ - 1, right, row);
+      auto verdict =
+          evaluator.Match(in_left_chunk_, in_left_idx_ - 1, right, row);
+      if (!verdict.HasValue()) {
+        if (!IsJoinPredicateError(verdict.GetStatus()))
+          return verdict.GetStatus();
+        replay = true;
+      } else {
+        match = verdict.Value();
+      }
       if (match && !*match) return false;
     }
     if (cur_left_row_.Count() != in_left_chunk_.ColumnCount())
       cur_left_row_ = in_left_chunk_.RowAt(in_left_idx_ - 1);
     const auto rr = right.RowAt(row);
     if (!match) {
-      ASSIGN_OR_RETURN(bool, ok, PairPasses(cur_left_row_, rr));
+      ASSIGN_OR_RETURN(
+          bool, ok,
+          replay ? EvalJoinPair(cross_ctx_->kind, cross_ctx_->residual,
+                                cross_ctx_->residual_conjuncts,
+                                cross_ctx_->combined_schema, cur_left_row_, rr)
+                 : cross_ctx_->PairPasses(cur_left_row_, rr, evaluator));
       if (!ok) return false;
     }
     return EmitMatchedPair(cross_ctx_->kind, out, cur_left_row_, cur_left_pos_,

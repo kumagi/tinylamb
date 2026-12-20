@@ -1920,9 +1920,11 @@ struct OocCrossJoinContext {
   Schema output_schema;
   Expression residual;
   std::vector<Expression> residual_conjuncts;
-  std::optional<BytecodeProgram> pair_predicate;
-  [[nodiscard]] StatusOr<bool> PairPasses(const Row& left,
-                                          const Row& right) const;
+  std::unique_ptr<const BatchExpression> pair_predicate;
+  void BindResidual(Expression predicate);
+  [[nodiscard]] StatusOr<bool> PairPasses(
+      const Row& left, const Row& right,
+      BatchExpression::PairEvaluator& evaluator) const;
   bool prefer_bnl{false};
   size_t budget_bytes{0};
   size_t block_size_hint{1024};
@@ -2009,8 +2011,6 @@ class
   };
   struct DisjunctiveJoinIndex;
   [[nodiscard]] Status InitRightState(PipelineContext* ctx);
-  [[nodiscard]] StatusOr<bool> PairPasses(const Row& left_row,
-                                          const Row& right_row) const;
   Status FillNextLeftBlock(PipelineContext* ctx);
   [[nodiscard]] StatusOr<bool> NextDisjunctiveBatch(PipelineContext* ctx,
                                                     DataChunk* out,
@@ -2090,8 +2090,6 @@ class OocLazyCrossJoinSource final : public PipelineSource {
     kReplayCache = 1,
     kStreamRight = 2,
   };
-  [[nodiscard]] StatusOr<bool> PairPasses(const Row& left_row,
-                                          const Row& right_row) const;
   [[nodiscard]] Status EnsureRightOpened(PipelineContext* ctx);
   [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
   void EmitUnmatchedLeftRow(DataChunk* out) const;

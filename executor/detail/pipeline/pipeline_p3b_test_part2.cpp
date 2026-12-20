@@ -415,10 +415,9 @@ TEST(PipelineP3bTest, JoinPairMatchesAstOnNullAndArithmeticErrors) {
       ColumnValueExp("a"), BinaryOperation::kEquals,
       BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
                           ConstantValueExp(Value(1))));
-  ctx.residual_conjuncts = {ctx.residual};
-  const auto program = BytecodeCompiler::Compile(
-      ctx.residual, ctx.combined_schema, BytecodeCompiler::Context::kFilter);
-  ASSERT_TRUE(program);
+  ctx.BindResidual(ctx.residual);
+  if (BytecodeEnabled()) ASSERT_TRUE(ctx.pair_predicate);
+  BatchExpression::PairEvaluator ast(nullptr), bound(ctx.pair_predicate.get());
   const Row left({Value(4)});
 
   for (auto kind : {JoinKind::kInner, JoinKind::kLeftOuter}) {
@@ -426,10 +425,8 @@ TEST(PipelineP3bTest, JoinPairMatchesAstOnNullAndArithmeticErrors) {
     for (const auto& v : {Value(), Value(3), Value(4),
                           Value(std::numeric_limits<int64_t>::max())}) {
       const Row right({v});
-      ctx.pair_predicate.reset();
-      const auto expected = ctx.PairPasses(left, right);
-      ctx.pair_predicate = program;
-      const auto actual = ctx.PairPasses(left, right);
+      const auto expected = ctx.PairPasses(left, right, ast);
+      const auto actual = ctx.PairPasses(left, right, bound);
 
       ASSERT_EQ(actual.HasValue(), expected.HasValue());
       if (expected.HasValue()) {
@@ -7122,8 +7119,7 @@ TEST(PipelineP3bTest,
     ctx->output_schema = (kind == JoinKind::kSemi || kind == JoinKind::kAnti)
                              ? side
                              : out_schema;
-    ctx->residual = std::move(residual);
-    ctx->residual_conjuncts = SplitConjuncts(ctx->residual);
+    ctx->BindResidual(std::move(residual));
     return ctx;
   };
 
@@ -7140,9 +7136,7 @@ TEST(PipelineP3bTest,
               ColumnValueExp("lk"), BinaryOperation::kEquals,
               BinaryExpressionExp(ColumnValueExp("rk"), BinaryOperation::kAdd,
                                   ConstantValueExp(Value(1)))));
-      context->pair_predicate = BytecodeCompiler::Compile(
-          context->residual, out_schema, BytecodeCompiler::Context::kFilter);
-      ASSERT_TRUE(context->pair_predicate);
+      if (BytecodeEnabled()) ASSERT_TRUE(context->pair_predicate);
       OocLazyCrossJoinSource join(
           context,
           {.source = std::make_shared<RowVectorSource>(left),

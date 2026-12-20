@@ -4198,6 +4198,213 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
   return result;
 }
 
+namespace {
+
+struct ScalarCell {
+  const ColumnVector* column{};
+  size_t physical{};
+  const Value* value{};
+
+  Value Read() const { return value ? *value : column->ValueAt(physical); }
+  StatusOr<Value> Length(ScalarFunctionId fn, ValueType type) const {
+    if (value ? value->type != type && !value->IsNull()
+              : column->Type() != type || column->IsHeterogeneous())
+      return ExecuteFunction(std::string(ScalarFunctionName(fn)), {Read()});
+    if (value ? value->IsNull() : column->IsNull(physical)) return Value();
+    const std::string_view bytes =
+        value ? std::string_view(value->value.varchar_value)
+              : column->StringViewAt(physical);
+    return Value(LambScalar::ByteLength(fn, type)
+                     ? static_cast<int64_t>(bytes.size())
+                     : Utf8CodePointCountSwar(bytes));
+  }
+};
+
+// Ordinary execution, pair evaluation and checked-kernel replay share the
+// same instruction order, nullable control flow and error handlers.
+Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
+                         std::span<Value> values,
+                         std::span<const uint32_t> parents, auto&& load) {
+  const auto& stage = bound.stage;
+  const auto& code = stage.program.code;
+  const auto& literals = bound.literals;
+  using enum LambScalar::Kind;
+  // A failure in a fallback belongs to the enclosing handler, never
+  // the handler whose primary expression has already failed.
+  auto handler_for = [&](size_t id) -> uint32_t {
+    while (!parents.empty() && parents[id]) {
+      const auto parent = parents[id];
+      if (LambScalar::HandlesError(code[parent].kind) && code[parent].lhs == id)
+        return parent;
+      id = parent;
+    }
+    return 0;
+  };
+  auto finish_branch = [&](size_t parent, size_t child) {
+    values[parent] = code[parent].type == ValueType::kDouble
+                         ? PromoteBranchToDouble(values[child])
+                         : values[child];
+  };
+  for (size_t id = 0; id < code.size(); ++id) {
+    const auto& inst = code[id];
+    switch (inst.kind) {
+      case kNull:
+        values[id] = Value();
+        break;
+      case kIsError:
+        values[id] = Value(0);
+        break;
+      case kNullIfError:
+        values[id] = values[inst.lhs];
+        break;
+      case kIfError:
+      case kSelect:
+      case kCoalesce:
+        // Only the final arm falls through to the parent instruction.
+        finish_branch(id, id - 1);
+        break;
+      case kInput:
+        // A length call borrows the slice directly, also during replay.
+        if (LambScalar::SliceInput(inst.type)) break;
+        values[id] = load(stage.inputs[inst.lhs]).Read();
+        break;
+      case kLiteral:
+        values[id] = inst.LiteralValue(literals[inst.lhs]);
+        break;
+      case kCast:
+      case kSafeCast:
+      case kCallBuiltin:
+      case kUnary:
+      case kBinary: {
+        auto result = [&]() -> StatusOr<Value> {
+          const auto& arg = values[inst.lhs];
+          if (inst.kind == kCast || inst.kind == kSafeCast)
+            return TryCastValue(
+                arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
+                inst.type, inst.kind == kSafeCast);
+          if (inst.kind == kCallBuiltin) {
+            const auto source = code[inst.lhs].type;
+            if (LambScalar::SliceInput(source)) {
+              return load(stage.inputs[code[inst.lhs].lhs])
+                  .Length(inst.builtin, source);
+            }
+            if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
+            const Value args[] = {arg, values[inst.rhs]};
+            return ExecuteMathBuiltin(inst.builtin, args);
+          }
+          if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
+          return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
+        }();
+        if (result.HasValue()) {
+          values[id] = result.MoveValue();
+          break;
+        }
+        const auto handler = handler_for(id);
+        if (!handler) return result.GetStatus();
+        if (code[handler].kind == kIfError) {
+          // Continue at the first instruction of the fallback.
+          id = code[handler].lhs;
+          continue;
+        }
+        id = handler;
+        values[id] = code[id].kind == kIsError ? Value(1) : Value();
+        break;
+      }
+    }
+    // A completed branch may itself decide an enclosing branch.
+    while (!parents.empty() && parents[id]) {
+      const auto parent = parents[id];
+      const auto& branch = code[parent];
+      if (branch.kind != kSelect &&
+          (id != branch.lhs ||
+           (branch.kind != kIfError && branch.kind != kCoalesce &&
+            !(branch.kind == kBinary && LambScalar::IsLogical(branch.op)))))
+        break;
+      if (branch.kind == kSelect && id == parent - 1) break;
+      if (branch.kind == kSelect && id == branch.lhs) {
+        // The loop increment enters THEN, or ELSE after skipping THEN.
+        if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
+        break;
+      }
+      if (branch.kind == kBinary) {
+        ASSIGN_OR_RETURN(bool, active,
+                         NeedsBooleanRight(branch.op, values[id]));
+        if (active) break;
+        values[parent] = Value(branch.op == BinaryOperation::kOr);
+      } else {
+        if (branch.kind == kCoalesce && values[id].IsNull()) break;
+        finish_branch(parent, id);
+      }
+      id = parent;
+    }
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+BatchExpression::PairEvaluator::PairEvaluator(const BatchExpression* predicate)
+    : binding_(predicate ? &predicate->code_ : nullptr) {
+  if (binding_) {
+    if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
+      if (!bound->stage.inputs.empty())
+        required_width_ = std::ranges::max(bound->stage.inputs) + 1;
+      values_.resize(bound->stage.program.code.size());
+      parents_ = bound->stage.program.ControlParents();
+    }
+  }
+}
+
+StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
+    const Row& left, const Row& right) {
+  if (!binding_ || left.Count() + right.Count() < required_width_)
+    return std::nullopt;
+  if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
+    RETURN_IF_FAIL(
+        EvaluateStageLane(*bound, values_, parents_, [&](size_t slot) {
+          const auto& value =
+              slot < left.Count() ? left[slot] : right[slot - left.Count()];
+          return ScalarCell{.value = &value};
+        }));
+    return values_.back().Truthy();
+  }
+  if (auto* bc = std::get_if<Bytecode>(binding_)) {
+    Value value;
+    Status error;
+    switch ((*bc)->TryEvaluateRowFast(left, &value, &error, &right)) {
+      case BytecodeProgram::FastEval::kDone:
+        return value.Truthy();
+      case BytecodeProgram::FastEval::kError:
+        return error;
+      case BytecodeProgram::FastEval::kUnsupported:
+        break;
+    }
+  }
+  return std::nullopt;
+}
+
+StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
+    const DataChunk& left, size_t lhs, const DataChunk& right, size_t rhs) {
+  if (!binding_ || left.ColumnCount() + right.ColumnCount() < required_width_ ||
+      lhs >= left.Size() || rhs >= right.Size())
+    return std::nullopt;
+  if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
+    const auto l = left.MapRowIndex(lhs), r = right.MapRowIndex(rhs);
+    if (l >= left.PhysicalSize() || r >= right.PhysicalSize())
+      return Status::kInvalidArgument;
+    RETURN_IF_FAIL(
+        EvaluateStageLane(*bound, values_, parents_, [&](size_t slot) {
+          if (slot < left.ColumnCount())
+            return ScalarCell{&left.ColumnAt(slot), l};
+          return ScalarCell{&right.ColumnAt(slot - left.ColumnCount()), r};
+        }));
+    return values_.back().Truthy();
+  }
+  if (auto* bc = std::get_if<Bytecode>(binding_))
+    return (*bc)->TryMatchPair(left, lhs, right, rhs);
+  return std::nullopt;
+}
+
 StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     const DataChunk& input, const Schema& schema, bool* attempted,
     bool require_names) const {
@@ -4225,136 +4432,16 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                          nulls.data(), count);
     }
   }
-  // Ordinary execution and overflow replay use the same ordered SSA.
-  // Values are private to one lane. No last-use move has occurred.
-  const auto& code = stage.program.code;
-  ColumnVector col(code.back().type, input.Size());
-  std::vector<Value> values(code.size());
-  using enum LambScalar::Kind;
+  ColumnVector col(stage.program.code.back().type, input.Size());
+  std::vector<Value> values(stage.program.code.size());
   const auto parents = stage.program.ControlParents();
-  // A failure in a fallback belongs to the enclosing handler, never
-  // the handler whose primary expression has already failed.
-  auto handler_for = [&](size_t id) -> uint32_t {
-    while (!parents.empty() && parents[id]) {
-      const auto parent = parents[id];
-      if (LambScalar::HandlesError(code[parent].kind) && code[parent].lhs == id)
-        return parent;
-      id = parent;
-    }
-    return 0;
-  };
-  auto finish_branch = [&](size_t parent, size_t child) {
-    values[parent] = code[parent].type == ValueType::kDouble
-                         ? PromoteBranchToDouble(values[child])
-                         : values[child];
-  };
   for (size_t lane = 0; lane < input.Size(); ++lane) {
     if (lane % kDefaultVectorSize == 0)
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    for (size_t id = 0; id < code.size(); ++id) {
-      const auto& inst = code[id];
-      switch (inst.kind) {
-        case kNull:
-          values[id] = Value();
-          break;
-        case kIsError:
-          values[id] = Value(0);
-          break;
-        case kNullIfError:
-          values[id] = values[inst.lhs];
-          break;
-        case kIfError:
-        case kSelect:
-        case kCoalesce:
-          // Only the final arm falls through to the parent instruction.
-          finish_branch(id, id - 1);
-          break;
-        case kInput:
-          // A length call borrows the slice directly, also during replay.
-          if (LambScalar::SliceInput(inst.type)) break;
-          values[id] = input.ColumnAt(stage.inputs[inst.lhs])
-                           .ValueAt(rows ? rows[lane] : lane);
-          break;
-        case kLiteral:
-          values[id] = inst.LiteralValue(literals[inst.lhs]);
-          break;
-        case kCast:
-        case kSafeCast:
-        case kCallBuiltin:
-        case kUnary:
-        case kBinary: {
-          auto result = [&]() -> StatusOr<Value> {
-            const auto& arg = values[inst.lhs];
-            if (inst.kind == kCast || inst.kind == kSafeCast)
-              return TryCastValue(
-                  arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
-                  inst.type, inst.kind == kSafeCast);
-            if (inst.kind == kCallBuiltin) {
-              const auto source = code[inst.lhs].type;
-              if (LambScalar::SliceInput(source)) {
-                const auto& src =
-                    input.ColumnAt(stage.inputs[code[inst.lhs].lhs]);
-                const auto row = rows ? rows[lane] : lane;
-                if (src.Type() != source || src.IsHeterogeneous())
-                  return ExecuteFunction(
-                      std::string(ScalarFunctionName(inst.builtin)),
-                      {src.ValueAt(row)});
-                if (src.IsNull(row)) return Value();
-                const auto bytes = src.StringViewAt(row);
-                return Value(LambScalar::ByteLength(inst.builtin, source)
-                                 ? static_cast<int64_t>(bytes.size())
-                                 : Utf8CodePointCountSwar(bytes));
-              }
-              if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
-              const Value args[] = {arg, values[inst.rhs]};
-              return ExecuteMathBuiltin(inst.builtin, args);
-            }
-            if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
-            return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
-          }();
-          if (result.HasValue()) {
-            values[id] = result.MoveValue();
-            break;
-          }
-          const auto handler = handler_for(id);
-          if (!handler) return result.GetStatus();
-          if (code[handler].kind == kIfError) {
-            // Continue at the first instruction of the fallback.
-            id = code[handler].lhs;
-            continue;
-          }
-          id = handler;
-          values[id] = code[id].kind == kIsError ? Value(1) : Value();
-          break;
-        }
-      }
-      // A completed branch may itself decide an enclosing branch.
-      while (!parents.empty() && parents[id]) {
-        const auto parent = parents[id];
-        const auto& branch = code[parent];
-        if (branch.kind != kSelect &&
-            (id != branch.lhs ||
-             (branch.kind != kIfError && branch.kind != kCoalesce &&
-              !(branch.kind == kBinary && LambScalar::IsLogical(branch.op)))))
-          break;
-        if (branch.kind == kSelect && id == parent - 1) break;
-        if (branch.kind == kSelect && id == branch.lhs) {
-          // The loop increment enters THEN, or ELSE after skipping THEN.
-          if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
-          break;
-        }
-        if (branch.kind == kBinary) {
-          ASSIGN_OR_RETURN(bool, active,
-                           NeedsBooleanRight(branch.op, values[id]));
-          if (active) break;
-          values[parent] = Value(branch.op == BinaryOperation::kOr);
-        } else {
-          if (branch.kind == kCoalesce && values[id].IsNull()) break;
-          finish_branch(parent, id);
-        }
-        id = parent;
-      }
-    }
+    const auto physical = rows ? rows[lane] : lane;
+    RETURN_IF_FAIL(EvaluateStageLane(*this, values, parents, [&](size_t slot) {
+      return ScalarCell{&input.ColumnAt(slot), physical};
+    }));
     col.Append(values.back());
   }
   return col;

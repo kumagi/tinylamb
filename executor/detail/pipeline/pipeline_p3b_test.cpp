@@ -165,9 +165,65 @@ std::shared_ptr<OocCrossJoinContext> CrossResidual(Expression predicate) {
   cross->right_schema = Schema("r", {Column("y", ValueType::kInt64)});
   cross->combined_schema = cross->left_schema + cross->right_schema;
   cross->output_schema = cross->combined_schema;
-  cross->residual = std::move(predicate);
-  cross->residual_conjuncts = SplitConjuncts(cross->residual);
+  cross->BindResidual(std::move(predicate));
   return cross;
+}
+
+TEST(PipelineP3bTest, CrossPairsUseIndependentSelectionsAndOrderedReplay) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const auto x = ColumnValueExp("x");
+  const auto positive =
+      BinaryExpressionExp(x, kGreaterThan, ConstantValueExp(Value(0)));
+  const auto root = BinaryExpressionExp(
+      FunctionCallExp("sqrt", {ColumnValueExp("y")}), kEquals, x);
+  auto cross = CrossResidual(BinaryExpressionExp(positive, kAnd, root));
+  ASSERT_TRUE(cross->pair_predicate);
+  DataChunk left(cross->left_schema), right(cross->right_schema);
+  for (auto v : {Value(2), Value(-1), Value()}) left.Append(Row({v}));
+  for (auto v : {Value(-1), Value(4)}) right.Append(Row({v}));
+  left.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 0});
+  right.SetSelection(std::array<uint32_t, 4>{0, 1, 1, 1});
+
+  BatchExpression::PairEvaluator evaluator(cross->pair_predicate.get());
+  for (size_t i = 0; i < left.Size(); ++i) {
+    ASSIGN_OR_ASSERT_FAIL(std::optional<bool>, selected,
+                          evaluator.Match(left, i, right, i));
+    ASSIGN_OR_ASSERT_FAIL(std::optional<bool>, rows,
+                          evaluator.Match(left.RowAt(i), right.RowAt(i)));
+    ASSERT_TRUE(selected.has_value());
+    EXPECT_EQ(*selected, i == 1 || i == 3);
+    EXPECT_EQ(rows, selected);
+  }
+
+  auto reversed = CrossResidual(BinaryExpressionExp(root, kAnd, positive));
+  ASSERT_TRUE(reversed->pair_predicate);
+  BatchExpression::PairEvaluator strict(reversed->pair_predicate.get());
+  EXPECT_EQ(strict.Match(left, 0, right, 0).GetStatus(),
+            Status::kInvalidArgument);
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, inner, reversed->PairPasses(left.RowAt(0), right.RowAt(0), strict));
+  EXPECT_FALSE(inner);
+  reversed->kind = JoinKind::kLeftOuter;
+  EXPECT_EQ(
+      reversed->PairPasses(left.RowAt(0), right.RowAt(0), strict).GetStatus(),
+      Status::kInvalidArgument);
+}
+
+TEST(PipelineP3bTest, CrossPairKeepsBytecodeForBareRightColumn) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  auto cross = CrossResidual(ColumnValueExp("y"));
+  ASSERT_TRUE(cross->pair_predicate);
+  BatchExpression::PairEvaluator evaluator(cross->pair_predicate.get());
+  const Row left({Value(0)});
+
+  ASSIGN_OR_ASSERT_FAIL(std::optional<bool>, hit,
+                        evaluator.Match(left, Row({Value(1)})));
+  ASSIGN_OR_ASSERT_FAIL(std::optional<bool>, miss,
+                        evaluator.Match(left, Row({Value()})));
+
+  EXPECT_EQ(hit, true);
+  EXPECT_EQ(miss, false);
 }
 
 TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {

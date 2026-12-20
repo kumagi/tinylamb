@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <variant>
+#include <vector>
 
 #include "executor/detail/high_program.hpp"
 #include "expression/bytecode.hpp"
@@ -27,6 +28,25 @@ class BatchExpression {
   BatchExpression(const Expression& expression, const Schema& schema,
                   std::optional<size_t> output = std::nullopt);
   [[nodiscard]] BatchExpression CloneForWorker() const;
+  // Worker-local workspace for one pull. It borrows a single immutable
+  // binding, never the rows or selections. An empty verdict requests AST
+  // fallback; an error remains available for the join's suppression policy.
+  class PairEvaluator {
+   public:
+    explicit PairEvaluator(const BatchExpression* predicate);
+    [[nodiscard]] StatusOr<std::optional<bool>> Match(const Row& left,
+                                                      const Row& right);
+    [[nodiscard]] StatusOr<std::optional<bool>> Match(const DataChunk& left,
+                                                      size_t lhs,
+                                                      const DataChunk& right,
+                                                      size_t rhs);
+
+   private:
+    const Binding* binding_;
+    size_t required_width_{};
+    std::vector<Value> values_;
+    std::vector<uint32_t> parents_;
+  };
   [[nodiscard]] bool Empty() const {
     return std::holds_alternative<std::monostate>(code_);
   }
