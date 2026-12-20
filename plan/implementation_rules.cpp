@@ -106,6 +106,14 @@ constexpr size_t kNoLimit = std::numeric_limits<size_t>::max();
 constexpr double kIndexRangeClusteringPenalty = 2.0;
 constexpr double kCoveringIndexCostFactor = 0.5;
 constexpr double kIndexHeapFetchCost = 4.0;
+double CalibratedHeapFetchCost(const c::RuleContext& ctx, const Schema& sc) {
+  const size_t row_bytes = c::EffectiveEstimatedRowBytes(ctx, sc, 64);
+  if (row_bytes <= 256) {
+    return kIndexHeapFetchCost;
+  }
+  return kIndexHeapFetchCost *
+         std::min(4.0, static_cast<double>(row_bytes) / 256.0);
+}
 constexpr double kOrderedLookupProbeFactor = 0.75;
 constexpr double kDynamicFilterBuildRowCost = 0.5;
 constexpr double kDynamicFilterProbeMembershipCost = 0.25;
@@ -1042,8 +1050,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       }
       p = fin(std::move(p), true);
       const size_t acc = p->AccessRowCount();
+      const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
       double cost = (has_rng && acc > 0)
-                        ? ToD(acc) * (cov ? 1.0 : rpen * kIndexHeapFetchCost)
+                        ? ToD(acc) * (cov ? 1.0 : rpen * heap_fetch)
                         : std::min(std::max(1.0, ToD(acc)),
                                    EqualityPrefixRows(st, idx, eq_vals));
       cost *= cov ? kCoveringIndexCostFactor : 1.0;
@@ -1914,7 +1923,8 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
             ? 1.0
             : (has_stats ? std::max(1.0, ToD(rst->Rows()) / doms) : 16.0);
     const double crows = std::max(equi_est, std::max(1.0, l_rows) * per);
-    double cost = 12.0 + (l_rows * pfac) + (crows * kIndexHeapFetchCost);
+    double cost = 12.0 + (l_rows * pfac) +
+                  (crows * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
     cost = adopted ? std::max(1.0, cost * RangeClusteringPenalty(*rst, rslot))
                    : cost;
     const double orows = ToD(lp->EmitRowCount());
@@ -2275,9 +2285,11 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     // keys or bypasses an inner filter.
     const bool selective_point_probe =
         (uniq || per <= 2.0) && !inf && cands <= std::max(est * 1.5, lr);
-    double cost = selective_point_probe
-                      ? (lr * 0.5) + (cands * 0.5)
-                      : 12.0 + lr + (cands * kIndexHeapFetchCost);
+    double cost =
+        selective_point_probe
+            ? (lr * 0.5) + (cands * 0.5)
+            : 12.0 + lr +
+                  (cands * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
     ApplyLimitHint(late, req, ctx, 1.0, &cost, &est);
     alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
   }

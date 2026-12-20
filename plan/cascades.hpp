@@ -667,13 +667,9 @@ struct MemoryBudget {
              : default_bytes;
 }
 
-[[nodiscard]] inline size_t EffectiveEstimatedRowBytes(
-    const RuleContext& context, const Schema& schema,
-    size_t default_row_bytes = 64) {
-  return context.operator_memory_budget_bytes > 0
-             ? EstimateSchemaRowBytes(schema, default_row_bytes)
-             : default_row_bytes;
-}
+[[nodiscard]] size_t EffectiveEstimatedRowBytes(const RuleContext& context,
+                                                const Schema& schema,
+                                                size_t default_row_bytes = 64);
 
 [[nodiscard]] inline MemoryBudget EffectiveMemoryBudget(
     const RuleContext& context, const Schema& schema, size_t default_bytes,

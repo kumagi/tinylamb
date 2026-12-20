@@ -42,6 +42,8 @@
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/sort_plan.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -1146,6 +1148,56 @@ size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
     total += w;
   }
   return std::max(floor_bytes, total);
+}
+
+size_t EffectiveEstimatedRowBytes(const RuleContext& context,
+                                  const Schema& schema,
+                                  size_t default_row_bytes) {
+  if (schema.ColumnCount() == 0) {
+    return default_row_bytes;
+  }
+  if (!context.statistics.empty()) {
+    size_t measured_total = 16;
+    bool any_measured = false;
+    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+      const Column& c = schema.GetColumn(i);
+      const std::string rel(!c.Name().schema.empty()
+                                ? std::string_view(c.Name().schema)
+                                : schema.Name());
+      size_t w = 0;
+      if (const auto sit = context.statistics.find(rel);
+          sit != context.statistics.end() && sit->second != nullptr) {
+        if (const auto tit = context.tables.find(rel);
+            tit != context.tables.end() && tit->second != nullptr) {
+          const int off =
+              tit->second->GetSchema().Offset(ColumnName(c.Name().name));
+          if (off >= 0 && static_cast<size_t>(off) < sit->second->Columns()) {
+            const double avg_w =
+                sit->second->Column(static_cast<size_t>(off)).AvgWidthBytes();
+            if (avg_w > 0.0 && std::isfinite(avg_w)) {
+              w = static_cast<size_t>(std::ceil(avg_w)) + 8;
+              any_measured = true;
+            }
+          }
+        }
+      }
+      if (w == 0) {
+        w = c.Type() == VT::kNumeric                    ? 24
+            : OneOf(c.Type(), VT::kVarChar, VT::kBytes) ? 64
+                                                        : 8;
+      }
+      if (measured_total > kMaxSize - w) {
+        return kMaxSize;
+      }
+      measured_total += w;
+    }
+    if (any_measured) {
+      return std::max(default_row_bytes, measured_total);
+    }
+  }
+  return context.operator_memory_budget_bytes > 0
+             ? EstimateSchemaRowBytes(schema, default_row_bytes)
+             : default_row_bytes;
 }
 
 size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept {
