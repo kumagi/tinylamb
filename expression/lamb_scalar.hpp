@@ -37,7 +37,10 @@ struct LambScalar {
     kSelect,
     kCoalesce,
     kUnary,
-    kCallBuiltin
+    kCallBuiltin,
+    kIfError,
+    kIsError,
+    kNullIfError
   };
   struct Inst {
     // Keep the four byte-sized tags together so a full registry ID fits
@@ -79,15 +82,39 @@ struct LambScalar {
     return IsComparison(op) || IsDistinct(op);
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
+    if (inst.kind == Kind::kIsError) return true;
     if (inst.kind == Kind::kUnary)
       return inst.unary != UnaryOperation::kMinus &&
              inst.unary != UnaryOperation::kBitwiseNot;
     return inst.kind == Kind::kBinary &&
            (IsComparisonPredicate(inst.op) || IsLogical(inst.op));
   }
+  [[nodiscard]] static bool HandlesError(Kind kind) noexcept {
+    return kind == Kind::kIfError || kind == Kind::kIsError ||
+           kind == Kind::kNullIfError;
+  }
+  // A verified control-flow program is a postorder tree. Index zero
+  // cannot be a parent. Numeric DAGs without control flow need no map.
+  [[nodiscard]] std::vector<uint32_t> ControlParents() const {
+    using enum Kind;
+    if (!HasShortCircuit()) return {};
+    std::vector<uint32_t> parents(code.size());
+    for (uint32_t id = 0; id < code.size(); ++id) {
+      const auto& node = code[id];
+      if (node.kind == kInput || node.kind == kLiteral || node.kind == kNull)
+        continue;
+      parents[node.lhs] = id;
+      if (node.kind == kBinary || node.kind == kIfError ||
+          node.kind == kSelect || node.kind == kCoalesce)
+        parents[node.rhs] = id;
+      if (node.kind == kSelect) parents[id - 1] = id;
+    }
+    return parents;
+  }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     for (const auto& inst : code)
-      if (inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
+      if (HandlesError(inst.kind) || inst.kind == Kind::kSelect ||
+          inst.kind == Kind::kCoalesce ||
           (inst.kind == Kind::kBinary && IsLogical(inst.op)))
         return true;
     return false;
@@ -176,7 +203,7 @@ struct LambScalar {
     // postorder for these trees only. Numeric DAGs may still share operands.
     const bool tree = HasShortCircuit();
     auto first = [&](uint32_t node) {
-      while (code[node].kind == Kind::kUnary ||
+      while (HandlesError(code[node].kind) || code[node].kind == Kind::kUnary ||
              code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
@@ -196,6 +223,15 @@ struct LambScalar {
           (code[id + 1].kind != Kind::kUnary || code[id + 1].lhs != id))
         return false;
       switch (inst.kind) {
+        case Kind::kIsError:
+        case Kind::kNullIfError:
+          if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
+              inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
+              code[inst.lhs].type == ValueType::kDate ||
+              inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
+                                                        : code[inst.lhs].type))
+            return false;
+          break;
         case Kind::kCallBuiltin:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
               (tree && inst.lhs != id - 1) || Predicate(code[inst.lhs]) ||
@@ -224,6 +260,7 @@ struct LambScalar {
                inst.type != ValueType::kDouble))
             return false;
           break;
+        case Kind::kIfError:
         case Kind::kSelect:
         case Kind::kCoalesce: {
           // Check all edges before following them. The trailing operand
@@ -257,7 +294,8 @@ struct LambScalar {
       ++id;
     }
     return inputs != 0 &&
-           (code.back().kind == Kind::kUnary ||
+           (HandlesError(code.back().kind) ||
+            code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||

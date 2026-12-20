@@ -1929,12 +1929,12 @@ extern "C" uint64_t TinylambUnaryMath(uint32_t id, double input,
   try {
     auto result = ExecuteUnaryMathBuiltin(static_cast<ScalarFunctionId>(id),
                                           Value(input));
-    if (!result.HasValue() || result.Value().type != ValueType::kDouble)
-      return 1;
+    if (!result.HasValue()) return 1;
+    if (result.Value().type != ValueType::kDouble) return 2;
     *bits = std::bit_cast<uint64_t>(result.Value().value.double_value);
     return 0;
   } catch (...) {
-    return 1;
+    return 2;
   }
 }
 
@@ -1998,20 +1998,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     const bool masked = program.HasShortCircuit();
     // Calls must not execute in untaken arms. Only control-flow trees
     // need parents, and Valid has checked their contiguous postorder.
-    vector<size_t> parents;
-    if (masked && has_call(&program)) {
-      using enum LambScalar::Kind;
-      parents.resize(program.code.size(), program.code.size());
-      for (size_t i = 0; i < program.code.size(); ++i) {
-        const auto& node = program.code[i];
-        if (node.kind == kInput || node.kind == kLiteral || node.kind == kNull)
-          continue;
-        parents[node.lhs] = i;
-        if (node.kind == kUnary || node.kind == kCallBuiltin) continue;
-        parents[node.rhs] = i;
-        if (node.kind == kSelect) parents[i - 1] = i;
-      }
-    }
+    const auto parents = masked && has_call(&program) ? program.ControlParents()
+                                                      : vector<uint32_t>{};
+    Val* runtime_failure = BFalse(u);
     vector<Checked> values;
     values.reserve(program.code.size());
     for (const auto& inst : program.code) {
@@ -2049,12 +2038,15 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           auto* active =
               u.Not(u.Or(arg.value.is_null, masked ? arg.failed : eager_error));
           if (invalid_code) active = u.And(active, u.Not(invalid_code));
-          for (size_t i = values.size();
-               i < parents.size() && parents[i] < parents.size();
+          for (size_t i = values.size(); !parents.empty() && parents[i];
                i = parents[i]) {
             const auto& parent = program.code[parents[i]];
             if (parent.lhs == i) continue;
             const auto& left = values[parent.lhs];
+            if (parent.kind == kIfError) {
+              active = u.And(active, left.failed);
+              continue;
+            }
             active = u.And(active, u.Not(left.failed));
             auto* missing = left.value.is_null;
             if (parent.kind == kCoalesce) {
@@ -2085,6 +2077,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               },
               [&] { return u.I64(0); });
           value = {u.Load(u.i64, call_result), arg.value.is_null, true};
+          // An ABI failure is not a SQL error and cannot be caught.
+          runtime_failure = u.Or(runtime_failure, u.Ult(u.I64(1), code));
           failed = u.Or(arg.failed, u.Ne(code, u.I64(0)));
           if (!masked) eager_error = u.Or(eager_error, failed);
           break;
@@ -2098,6 +2092,25 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             failed = u.Or(child.failed, failed);
           else
             eager_error = u.Or(eager_error, failed);
+          break;
+        }
+        case kIsError:
+          value = {u.Z64(values[inst.lhs].failed), BFalse(u), false};
+          break;
+        case kNullIfError: {
+          const auto& input = values[inst.lhs];
+          value = input.value;
+          value.is_null = u.Or(value.is_null, input.failed);
+          break;
+        }
+        case kIfError: {
+          const auto& input = values[inst.lhs];
+          const auto& fallback = values[inst.rhs];
+          value = {
+              u.Sel(input.failed, fallback.value.bits, input.value.bits),
+              u.Sel(input.failed, fallback.value.is_null, input.value.is_null),
+              inst.type == ValueType::kDouble};
+          failed = u.And(input.failed, fallback.failed);
           break;
         }
         case kSelect:
@@ -2152,7 +2165,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     auto* valid = u.BB(fn, "valid");
     // Invalid non-NULL input codes invalidate the slice independently of
     // short-circuit suppression of arithmetic errors inside the predicate.
-    auto* failed = masked ? values.back().failed : eager_error;
+    auto* failed =
+        u.Or(runtime_failure, masked ? values.back().failed : eager_error);
     CBr(u, invalid_code ? u.Or(failed, invalid_code) : failed, overflow, valid);
     SetIP(u, valid);
     return values.back().value;

@@ -930,12 +930,12 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       const auto value = output.ValueAt(i);
       ASSERT_EQ(value.type, ast.type);
       EXPECT_EQ(value, ast) << i;
-      if (!ast.IsNull() && ast.AsDouble() == 0.0)
+      if (ast.type == ValueType::kDouble && ast.AsDouble() == 0.0)
         EXPECT_EQ(std::signbit(value.AsDouble()), std::signbit(ast.AsDouble()));
     }
-    for (auto row : bad) {
-      input.SetSelection(
-          std::array<uint32_t, 3>{safe.front(), row, bad.front()});
+    for (size_t i = 0; i < bad.size(); ++i) {
+      input.SetSelection(std::array<uint32_t, 3>{safe.front(), bad[i],
+                                                 bad[(i + 1) % bad.size()]});
       const auto ast = expr->TryEvaluate(input.RowAt(1), schema);
       ASSERT_FALSE(ast.HasValue());
       check_kernel(UINT64_MAX);
@@ -1000,6 +1000,92 @@ TEST(HighProgramTest, BuiltinStageReplaysOnlyActiveDomainErrorsInLogicalOrder) {
   input.Append(Row({Value(0), Value(4), Value(0.0)}));
 
   CheckBuiltinStage(schema, input, expr, {1, 2, 0, 1}, {3, 4});
+}
+
+TEST(HighProgramTest, BuiltinStageCatchesOnlyErrorsInTheProtectedExpression) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kDouble),
+            Column("z", ValueType::kInt64)});
+  const auto x = ColumnValueExp("t.x"), y = ColumnValueExp("t.y");
+  const auto z = ColumnValueExp("t.z");
+  const auto root = FunctionCallExp("sqrt", {x});
+  const auto recover =
+      FunctionCallExp("iferror", {root, FunctionCallExp("ln", {y})});
+  const auto failed = FunctionCallExp("iserror", {recover});
+  const auto one = ConstantValueExp(Value(1));
+  const auto quotient = BinaryExpressionExp(one, BinaryOperation::kDivide, z);
+  const auto fallback =
+      FunctionCallExp("if", {BinaryExpressionExp(z, BinaryOperation::kEquals,
+                                                 ConstantValueExp(Value(0))),
+                             quotient, FunctionCallExp("sqrt", {y})});
+  DataChunk input(schema);
+  input.Append(Row({Value(4), Value(0.0), Value(INT64_MAX)}));
+  input.Append(Row({Value(-1), Value(1.0), Value(3)}));
+  input.Append(Row({Value(), Value(-1.0), Value()}));
+  input.Append(Row({Value(-9), Value(0.0), Value(0)}));
+  input.Append(Row({Value(-1), Value(), Value(INT64_MAX)}));
+  input.Append(Row({Value(0), Value(2.0), Value(-1)}));
+  input.Append(Row({Value(-1), Value(-1.0), Value(2)}));
+  const std::vector<uint32_t> all{6, 2, 1, 3, 0, 4, 5, 6};
+  const std::vector<uint32_t> safe{0, 4, 2, 1, 5, 1};
+
+  // A NULL first argument suppresses LN(-1). For rows 3 and 6 the
+  // handler itself fails and only an enclosing handler can catch it.
+  CheckBuiltinStage(schema, input, recover, safe, {3, 6});
+  CheckBuiltinStage(schema, input, failed, all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("nulliferror", {recover}),
+                    all, {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {recover, quotient}),
+                    {6, 0, 1, 2, 4, 5, 6}, {3});
+  // Reversing the two failing rows switches the first error from division
+  // by zero to SQRT(-1), independently of physical row order.
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {recover, fallback}), safe,
+                    {3, 6});
+
+  const auto filter = LambFilterStage::Match(failed, schema);
+  ASSERT_TRUE(filter);
+  if (!JitInt64Kernels::Available()) return;
+  input.SetSelection(all);
+  auto kernel = JitInt64Kernels::CompileSelection(filter->predicate->program);
+  ASSERT_TRUE(kernel);
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, *filter->predicate, views));
+  std::vector<uint32_t> rows(all.size());
+  const auto count = kernel->RunSelection(views.data(), nullptr, all.data(),
+                                          all.size(), rows.data());
+
+  ASSERT_EQ(count, 3U);
+  rows.resize(count);
+  EXPECT_EQ(rows, (std::vector<uint32_t>{0, 3, 7}));
+}
+
+TEST(HighProgramTest, BuiltinStageCatchesCheckedArithmeticWithoutReplay) {
+  const Schema schema("t", {Column("i", ValueType::kInt64)});
+  const auto i = ColumnValueExp("t.i"), one = ConstantValueExp(Value(1));
+  const auto sum = BinaryExpressionExp(i, BinaryOperation::kAdd, one);
+  const auto quotient = BinaryExpressionExp(one, BinaryOperation::kDivide, i);
+  DataChunk input(schema);
+  for (auto value : {Value(INT64_MAX), Value(), Value(-2), Value(0)})
+    input.Append(Row({value}));
+  const std::vector<uint32_t> all{2, 0, 3, 1, 0, 2};
+
+  for (const auto& expr : {sum, quotient}) {
+    CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {expr}), all,
+                      {});
+    CheckBuiltinStage(schema, input, FunctionCallExp("nulliferror", {expr}),
+                      all, {});
+  }
+  CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {sum, i}), all,
+                    {});
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("iferror", {quotient, ConstantValueExp(Value(-0.0))}),
+      all, {});
+  const auto mixed =
+      FunctionCallExp("iferror", {sum, ConstantValueExp(Value(0.5))});
+  EXPECT_FALSE(LambProjectionStage::Match(0, mixed, schema));
 }
 
 TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {

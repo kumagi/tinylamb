@@ -108,19 +108,31 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                              : nullptr;
       const bool coalesce = call && (call->FuncId() == F::kCoalesce ||
                                      call->FuncId() == F::kIfnull);
-      if (call && !coalesce && call->FuncId() != F::kIf) {
+      const bool if_error = call && call->FuncId() == F::kIferror;
+      if (call && !coalesce && !if_error && call->FuncId() != F::kIf) {
         const auto& args = call->Args();
-        if (args.size() != 1 || !self(self, args.front())) return false;
+        if (args.size() != 1 || !self(self, args.front()) ||
+            code.size() >= UINT32_MAX)
+          return false;
+        const auto child = static_cast<uint32_t>(code.size() - 1);
+        if (call->FuncId() == F::kIserror ||
+            call->FuncId() == F::kNulliferror) {
+          const auto type = code.back().type;
+          if (LambScalar::Predicate(code.back()) ||
+              (type != ValueType::kInt64 && type != ValueType::kDouble))
+            return false;
+          const bool test = call->FuncId() == F::kIserror;
+          code.push_back({test ? kIsError : kNullIfError,
+                          child,
+                          0,
+                          {},
+                          test ? ValueType::kInt64 : type});
+          return true;
+        }
         const auto type =
             LambScalar::BuiltinResult(call->FuncId(), code.back().type);
-        if (!type || code.size() >= UINT32_MAX) return false;
-        code.push_back({kCallBuiltin,
-                        static_cast<uint32_t>(code.size() - 1),
-                        0,
-                        {},
-                        *type,
-                        {},
-                        call->FuncId()});
+        if (!type) return false;
+        code.push_back({kCallBuiltin, child, 0, {}, *type, {}, call->FuncId()});
         return true;
       }
       // Fold multi-arm expressions from the right, keeping source evaluation
@@ -159,13 +171,15 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         const auto& args = call->Args();
         if (std::ranges::any_of(args, [](const auto& a) { return !a; }))
           return false;
-        if (coalesce) {
+        if (coalesce || if_error) {
+          // IFERROR shares the two-arm layout with IFNULL. As with IF,
+          // leave mixed numeric promotion to the ordinary expression engine.
           if (args.size() < 2 ||
-              (call->FuncId() == F::kIfnull && args.size() != 2))
+              (call->FuncId() != F::kCoalesce && args.size() != 2))
             return false;
           for (size_t i = 0; i + 1 < args.size(); ++i) {
             if (!arm(args[i])) return false;
-            merges.push_back({kCoalesce, last()});
+            merges.push_back({if_error ? kIfError : kCoalesce, last()});
           }
         } else if (args.size() != 3 || !when(args[0], args[1]))
           return false;
@@ -179,7 +193,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         if (code[i].type == ValueType::kNull) code[i].type = type;
       for (auto it = merges.rbegin(); it != merges.rend(); ++it) {
         it->type = type;
-        if (coalesce) it->rhs = last();
+        if (coalesce || if_error) it->rhs = last();
         code.push_back(*it);
       }
     } else {

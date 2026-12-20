@@ -4062,22 +4062,19 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto& code = stage.program.code;
   ColumnVector col(code.back().type, input.Size());
   std::vector<Value> values(code.size());
-  // In a verified postorder tree each child ends at one instruction.
-  // Record only edges that can skip the following subtree. Zero cannot
-  // be a parent instruction.
   using enum LambScalar::Kind;
-  std::vector<uint32_t> control_parent;
-  if (stage.program.HasShortCircuit()) {
-    control_parent.resize(code.size());
-    for (size_t id = 0; id < code.size(); ++id) {
-      const auto& inst = code[id];
-      if (inst.kind == kSelect || inst.kind == kCoalesce ||
-          (inst.kind == kBinary && LambScalar::IsLogical(inst.op)))
-        control_parent[inst.lhs] = static_cast<uint32_t>(id);
-      if (inst.kind == kSelect)
-        control_parent[inst.rhs] = static_cast<uint32_t>(id);
+  const auto parents = stage.program.ControlParents();
+  // A failure in a fallback belongs to the enclosing handler, never
+  // the handler whose primary expression has already failed.
+  auto handler_for = [&](size_t id) -> uint32_t {
+    while (!parents.empty() && parents[id]) {
+      const auto parent = parents[id];
+      if (LambScalar::HandlesError(code[parent].kind) && code[parent].lhs == id)
+        return parent;
+      id = parent;
     }
-  }
+    return 0;
+  };
   auto finish_branch = [&](size_t parent, size_t child) {
     values[parent] = code[parent].type == ValueType::kDouble
                          ? PromoteBranchToDouble(values[child])
@@ -4092,6 +4089,13 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kNull:
           values[id] = Value();
           break;
+        case kIsError:
+          values[id] = Value(0);
+          break;
+        case kNullIfError:
+          values[id] = values[inst.lhs];
+          break;
+        case kIfError:
         case kSelect:
         case kCoalesce:
           // Only the final arm falls through to the parent instruction.
@@ -4104,31 +4108,42 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kLiteral:
           values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
-        case kCallBuiltin: {
-          ASSIGN_OR_RETURN(
-              Value, result,
-              ExecuteUnaryMathBuiltin(inst.builtin, values[inst.lhs]));
-          values[id] = std::move(result);
-          break;
-        }
-        case kUnary: {
-          ASSIGN_OR_RETURN(Value, result,
-                           TryEvaluateUnary(inst.unary, values[inst.lhs]));
-          values[id] = std::move(result);
-          break;
-        }
+        case kCallBuiltin:
+        case kUnary:
         case kBinary: {
-          ASSIGN_OR_RETURN(
-              Value, result,
-              TryEvaluateBinary(inst.op, values[inst.lhs], values[inst.rhs]));
-          values[id] = std::move(result);
+          auto result =
+              inst.kind == kCallBuiltin
+                  ? ExecuteUnaryMathBuiltin(inst.builtin, values[inst.lhs])
+              : inst.kind == kUnary
+                  ? TryEvaluateUnary(inst.unary, values[inst.lhs])
+                  : TryEvaluateBinary(inst.op, values[inst.lhs],
+                                      values[inst.rhs]);
+          if (result.HasValue()) {
+            values[id] = result.MoveValue();
+            break;
+          }
+          const auto handler = handler_for(id);
+          if (!handler) return result.GetStatus();
+          if (code[handler].kind == kIfError) {
+            // Continue at the first instruction of the fallback.
+            id = code[handler].lhs;
+            continue;
+          }
+          id = handler;
+          values[id] = code[id].kind == kIsError ? Value(1) : Value();
           break;
         }
       }
       // A completed branch may itself decide an enclosing branch.
-      while (!control_parent.empty() && control_parent[id]) {
-        const auto parent = control_parent[id];
+      while (!parents.empty() && parents[id]) {
+        const auto parent = parents[id];
         const auto& branch = code[parent];
+        if (branch.kind != kSelect &&
+            (id != branch.lhs ||
+             (branch.kind != kIfError && branch.kind != kCoalesce &&
+              !(branch.kind == kBinary && LambScalar::IsLogical(branch.op)))))
+          break;
+        if (branch.kind == kSelect && id == parent - 1) break;
         if (branch.kind == kSelect && id == branch.lhs) {
           // The loop increment enters THEN, or ELSE after skipping THEN.
           if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
