@@ -7141,17 +7141,27 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       !key_specs.empty() ? ooc::ComputeNormalizedKeyWidth(in_layout, key_specs)
                          : 0;
 
-  // Hold the index, normalized keys, radix workspace and result vectors
-  // only while computing. The output collection owns a separate charge.
-  const size_t per_row = sizeof(const uint8_t*) + full_key_width +
-                         2 * sizeof(uint32_t) +
-                         calls.size() * (sizeof(int64_t) + sizeof(uint8_t));
-  if (n > UINT32_MAX || n > SIZE_MAX / per_row || !ctx)
+  // Input and result vectors survive publication. Index and radix workspace
+  // are released before the next stage starts pulling.
+  using WindowColumns = TupleCollectionSource::WindowColumns;
+  using OutBuffer = WindowColumns::Column;
+  const size_t per_row =
+      sizeof(const uint8_t*) + full_key_width + 2 * sizeof(uint32_t);
+  if (n > UINT32_MAX || n > SIZE_MAX / per_row || !ctx ||
+      n > (SIZE_MAX - sizeof(OutBuffer)) / (sizeof(int64_t) + sizeof(uint8_t)))
     return std::shared_ptr<PipelineSource>{};
   const size_t scratch_bytes = n * per_row;
+  const size_t per_result =
+      sizeof(OutBuffer) + n * (sizeof(int64_t) + sizeof(uint8_t));
+  if (calls.size() > (SIZE_MAX - scratch_bytes) / per_result)
+    return std::shared_ptr<PipelineSource>{};
+  const size_t result_bytes = calls.size() * per_result;
   QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
-  if (WillAddExceed(buffered_bytes_, scratch_bytes, budget_bytes_) ||
-      !scratch.Reserve(scratch_bytes))
+  WindowColumns window{QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0), {}};
+  if (grant_cache_) grant_cache_->FlushUnusedCache();
+  if (WillAddExceed(buffered_bytes_, scratch_bytes + result_bytes,
+                    budget_bytes_) ||
+      !scratch.Reserve(scratch_bytes) || !window.charge.Reserve(result_bytes))
     return std::shared_ptr<PipelineSource>{};
 
   std::vector<const uint8_t*> row_ptrs;
@@ -7323,16 +7333,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
            varchar_range_equal(a, b, part_key_count, key_specs.size());
   };
 
-  struct OutBuffer {
-    std::vector<int64_t> ints;
-    std::vector<double> dbls;
-    std::vector<uint8_t> nulls;
-    bool is_double{false};
-  };
-  std::vector<OutBuffer> out_bufs(calls.size());
+  auto& out_bufs = window.columns;
+  out_bufs.resize(calls.size());
   for (size_t ci = 0; ci < calls.size(); ++ci) {
-    out_bufs[ci].is_double = (calls[ci].out_type == ValueType::kDouble);
-    if (out_bufs[ci].is_double) {
+    out_bufs[ci].type = calls[ci].out_type;
+    if (out_bufs[ci].type == ValueType::kDouble) {
       out_bufs[ci].dbls.resize(n, 0.0);
     } else {
       out_bufs[ci].ints.resize(n, 0);
@@ -7606,57 +7611,16 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     p_start = p_end;
   }
 
-  // Pack output columns into an immutable TupleDataCollection.
-  ooc::TupleRowLayout out_layout;
-  if (!out_layout.Initialize(output_schema_)) {
-    return std::shared_ptr<PipelineSource>{};
-  }
-  auto out_col = std::make_shared<ooc::TupleDataCollection>(out_layout);
-  // Buffered windows retain their input order, including under LIMIT.
-  QueryMemoryGrant::LocalBatchCache output_charge(&ctx->grant, 0);
-  DataChunk chunk;
-  for (size_t base = 0; base < n; base += kDefaultVectorSize) {
-    RETURN_IF_FAIL(ctx->CheckCancelled());
-    const size_t take = std::min(kDefaultVectorSize, n - base);
-    in_mem_tuples_->GatherRowsToChunk(std::span(row_ptrs).subspan(base, take),
-                                      &chunk);
-    std::vector<ColumnVector> all_cols;
-    all_cols.reserve(input_schema_.ColumnCount() + calls.size());
-    for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
-      all_cols.push_back(std::move(chunk.ColumnAt(c)));
-    }
-    for (size_t ci = 0; ci < calls.size(); ++ci) {
-      const OutBuffer& ob = out_bufs[ci];
-      ColumnVector wcol(calls[ci].out_type, /*is_unsigned=*/false);
-      wcol.Reserve(take);
-      if (ob.is_double) {
-        wcol.AppendDoubleBatch(ob.dbls.data() + base, ob.nulls.data() + base,
-                               take);
-      } else {
-        wcol.AppendIntBatch(calls[ci].out_type, false, ob.ints.data() + base,
-                            ob.nulls.data() + base, take);
-      }
-      all_cols.push_back(std::move(wcol));
-    }
-    chunk.AdoptColumns(std::move(all_cols), take, /*pos_source=*/nullptr,
-                       /*populate_zone_maps=*/false);
-    const auto bytes = out_col->AppendAllocationBytes(chunk);
-    if (WillAddExceed(SaturatingAddSize(buffered_bytes_ + scratch_bytes,
-                                        out_col->MemoryBytes()),
-                      bytes, budget_bytes_) ||
-        !output_charge.Reserve(bytes) || !out_col->AppendChunk(chunk)) {
-      return std::shared_ptr<PipelineSource>{};
-    }
-  }
-
+  RETURN_IF_FAIL(ctx->CheckCancelled());
   RecordPeakRows(*runtime_peak_resident_rows_, n);
   runtime_partitions_->store(part_count, std::memory_order_relaxed);
+  auto input =
+      std::make_shared<ooc::TupleDataCollection>(std::move(*in_mem_tuples_));
   in_mem_tuples_.reset();
-  grant_cache_.reset();
   *handled = true;
-  return std::make_shared<TupleCollectionSource>(std::move(out_col), "Window",
-                                                 std::move(consumer_guard_),
-                                                 std::move(output_charge));
+  return std::make_shared<TupleCollectionSource>(
+      std::move(input), "Window", std::move(consumer_guard_),
+      std::move(grant_cache_), std::move(window));
 }
 
 Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {

@@ -139,26 +139,39 @@ class RowVectorSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
-// Lock-free reusable source over an immutable TupleDataCollection.
-// Supports both parallel block claiming via fetch_add and Reset() for
-// multi-consumer Shared-CTE scans.
+// Immutable input blocks and optional window results share the same original
+// row ordinals. Only the per-reader cursor changes during a pull.
 class TupleCollectionSource final : public PipelineSource {
  public:
+  struct WindowColumns {
+    struct Column {
+      ValueType type{};
+      std::vector<int64_t> ints;
+      std::vector<double> dbls;
+      std::vector<uint8_t> nulls;
+    };
+    QueryMemoryGrant::LocalBatchCache charge;
+    std::vector<Column> columns;
+  };
+
   explicit TupleCollectionSource(
       std::shared_ptr<const ooc::TupleDataCollection> collection,
       std::string label = "TupleCollection",
       std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
-      std::optional<QueryMemoryGrant::LocalBatchCache> charge = std::nullopt)
+      std::optional<QueryMemoryGrant::LocalBatchCache> charge = std::nullopt,
+      std::optional<WindowColumns> window = std::nullopt)
       : guard_(std::move(guard)),
         charge_(std::move(charge)),
         collection_(std::move(collection)),
-        label_(std::move(label)) {}
+        window_(std::move(window)),
+        label_(std::move(label)) {
+    serial_.block_end = collection_ ? collection_->BlockCount() : 0;
+  }
 
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
   Status Open(PipelineContext* /*ctx*/) override {
-    next_block_.store(0, std::memory_order_relaxed);
-    serial_leftover_.Reset();
-    serial_leftover_row_ = 0;
+    serial_ = {.block_end = collection_ ? collection_->BlockCount() : 0};
+    worker_cursors_.clear();
     return Status::kSuccess;
   }
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
@@ -189,16 +202,17 @@ class TupleCollectionSource final : public PipelineSource {
   struct alignas(64) WorkerCursor {
     size_t block_next{0};
     size_t block_end{0};
-    DataChunk leftover;
-    size_t leftover_row{0};
+    size_t row_in_block{0};
+    size_t ordinal{0};
   };
+  StatusOr<bool> Pull(PipelineContext* ctx, WorkerCursor& cursor,
+                      DataChunk* out, size_t max_rows) const;
 
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> charge_;
   std::shared_ptr<const ooc::TupleDataCollection> collection_;
-  std::atomic<size_t> next_block_{0};
-  DataChunk serial_leftover_;
-  size_t serial_leftover_row_{0};
+  std::optional<WindowColumns> window_;
+  WorkerCursor serial_;
   std::vector<WorkerCursor> worker_cursors_;
   std::string label_;
 };

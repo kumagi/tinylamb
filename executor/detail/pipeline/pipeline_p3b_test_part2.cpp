@@ -9998,6 +9998,107 @@ TEST(PipelineP3bTest, CrossJoinParallelBuildAndParallelProbeWithWeakExplain) {
   EXPECT_EQ(spill_pctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, TupleWindowRetainsInputAndResultsAcrossPartialPulls) {
+  const TestKnobsGuard knobs(8U << 20);
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+            Column("text", ValueType::kVarChar)});
+  const auto output = schema + Schema("w", {Column("total", ValueType::kDouble),
+                                            Column("seen", ValueType::kInt64)});
+  const std::vector<WindowOrderTerm> order{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = std::nullopt}};
+  const std::vector<NamedExpression> outputs{
+      {"total",
+       MakeWindowCall(
+           "SUM", {ColumnValueExp("v")}, order, WindowFrameUnit::kRows,
+           {.type = WindowFrameBoundType::kUnboundedPreceding,
+            .offset = nullptr},
+           {.type = WindowFrameBoundType::kCurrentRow, .offset = nullptr},
+           true)},
+      {"seen",
+       MakeWindowCall(
+           "COUNT", {ColumnValueExp("v")}, order, WindowFrameUnit::kRows,
+           {.type = WindowFrameBoundType::kUnboundedPreceding,
+            .offset = nullptr},
+           {.type = WindowFrameBoundType::kCurrentRow, .offset = nullptr},
+           true)}};
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 3);
+  OocWindowSink sink(schema, output, outputs, true, true, 8U << 20);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+  ooc::TupleDataCollection expected(layout);
+  constexpr int64_t n = 6 * 911;
+  auto label = [](int64_t k) {
+    return Value(std::string("out-of-line string ") + std::to_string(k));
+  };
+  // This chunk size leaves unused space at the end of interior blocks.
+  for (int64_t base = 0; base < n; base += 911) {
+    DataChunk input(schema);
+    for (int64_t k = n - base - 1; k >= n - base - 911; --k)
+      input.Append(Row({Value(k), k ? Value(1.0) : Value(), label(k)}));
+    ASSERT_TRUE(expected.AppendChunk(input));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+
+  ASSERT_FALSE(sink.Spilled());
+  ASSERT_TRUE(std::dynamic_pointer_cast<TupleCollectionSource>(source));
+  const size_t held =
+      expected.MemoryBytes() +
+      2 * (sizeof(TupleCollectionSource::WindowColumns::Column) +
+           n * (sizeof(int64_t) + sizeof(uint8_t)));
+  EXPECT_EQ(ctx.grant.UsedBytes(), held);
+  ASSERT_SUCCESS(source->Open(&ctx));
+  DataChunk batch;
+  {
+    Transaction::ScopedThreadStatementDeadline expired(1);
+    EXPECT_EQ(source->NextBatch(&ctx, &batch, 1).GetStatus().GetCode(),
+              StatusCode::kQueryCanceled);
+  }
+  ASSIGN_OR_ASSERT_FAIL(bool, first, source->NextBatch(&ctx, &batch, 1));
+  ASSERT_TRUE(first);
+  ASSERT_EQ(batch.Size(), 1U);
+  EXPECT_EQ(batch.RowAt(0)[0], Value(n - 1));
+
+  for (bool parallel : {false, true, false}) {
+    ASSERT_SUCCESS(parallel ? source->OpenParallel(&ctx, 3)
+                            : source->Reset(&ctx));
+    int64_t key = n;
+    for (size_t worker = 0; worker < (parallel ? 3U : 1U); ++worker) {
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got,
+            parallel ? source->NextBatchParallel(&ctx, worker, &batch, 37)
+                     : source->NextBatch(&ctx, &batch, 37));
+        if (!got) break;
+        ASSERT_GT(batch.Size(), 0U);
+        ASSERT_LE(batch.Size(), 37U);
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          const auto row = batch.RowAt(i);
+          ASSERT_EQ(row.Count(), 5U);
+          --key;
+          ASSERT_EQ(row[0], Value(key));
+          ASSERT_EQ(row[2], label(key));
+          if (key) {
+            ASSERT_EQ(row[3], Value(static_cast<double>(key)));
+          } else {
+            ASSERT_TRUE(row[3].IsNull());
+          }
+          ASSERT_EQ(row[4], Value(key));
+        }
+      }
+    }
+    EXPECT_EQ(key, 0);
+    EXPECT_EQ(ctx.grant.UsedBytes(), held);
+  }
+  source.reset();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 TEST(PipelineP3bTest, WindowSinkSlidingMinMaxBudgetAndParallelPull) {
   const Schema in_schema(
       "t", {Column("p", ValueType::kInt64), Column("o", ValueType::kInt64),

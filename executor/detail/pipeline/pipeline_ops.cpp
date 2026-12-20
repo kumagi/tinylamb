@@ -1515,95 +1515,91 @@ StatusOr<bool> RowVectorSource::NextBatchParallel(PipelineContext* /*ctx*/,
   return true;
 }
 
-StatusOr<bool> TupleCollectionSource::NextBatch(PipelineContext* /*ctx*/,
-                                                DataChunk* out,
-                                                size_t max_rows) {
+StatusOr<bool> TupleCollectionSource::Pull(PipelineContext* ctx,
+                                           WorkerCursor& cursor, DataChunk* out,
+                                           size_t max_rows) const {
   out->Reset();
-  if (max_rows == 0 || collection_ == nullptr) {
-    return false;
+  if (max_rows == 0 || !collection_) return false;
+  if (ctx) RETURN_IF_FAIL(ctx->CheckCancelled());
+  while (cursor.block_next < cursor.block_end &&
+         cursor.row_in_block == collection_->RowsInBlock(cursor.block_next)) {
+    ++cursor.block_next;
+    cursor.row_in_block = 0;
   }
-  if (serial_leftover_row_ < serial_leftover_.Size()) {
-    EmitChunkSlice(serial_leftover_, &serial_leftover_row_, max_rows, out);
-    if (serial_leftover_row_ >= serial_leftover_.Size()) {
-      serial_leftover_.Reset();
-      serial_leftover_row_ = 0;
+  if (cursor.block_next == cursor.block_end) return false;
+
+  // Gather only the requested slice. Neither a partial pull nor a reset
+  // needs an extra per-worker copy of a whole block.
+  const size_t block = cursor.block_next;
+  const size_t take =
+      std::min({max_rows, kDefaultVectorSize,
+                collection_->RowsInBlock(block) - cursor.row_in_block});
+  std::array<const uint8_t*, kDefaultVectorSize> rows;
+  for (size_t i = 0; i < take; ++i)
+    rows[i] = collection_->RowPtr(block, cursor.row_in_block + i);
+  collection_->GatherRowsToChunk(std::span(rows).first(take), out);
+  if (window_) {
+    const auto base = cursor.ordinal;
+    std::vector<ColumnVector> cols;
+    cols.reserve(out->ColumnCount() + window_->columns.size());
+    for (size_t c = 0; c < out->ColumnCount(); ++c)
+      cols.push_back(std::move(out->ColumnAt(c)));
+    for (const auto& result : window_->columns) {
+      if (result.nulls.size() != collection_->RowCount() ||
+          (result.type == ValueType::kDouble
+               ? result.dbls.size()
+               : result.ints.size()) != collection_->RowCount())
+        return Status::kInvalidArgument;
+      auto& col = cols.emplace_back(result.type, take);
+      const auto* nulls = result.nulls.data() + base;
+      if (result.type == ValueType::kDouble)
+        col.AppendDoubleBatch(result.dbls.data() + base, nulls, take);
+      else
+        col.AppendIntBatch(result.type, false, result.ints.data() + base, nulls,
+                           take);
     }
-    return true;
+    out->AdoptColumns(std::move(cols), take, nullptr, false);
   }
-  while (true) {
-    const size_t blk = next_block_.fetch_add(1, std::memory_order_relaxed);
-    if (blk >= collection_->BlockCount()) {
-      return false;
-    }
-    const size_t rows = collection_->RowsInBlock(blk);
-    if (rows == 0) {
-      continue;
-    }
-    if (rows <= max_rows) {
-      collection_->ScatterBlockToChunk(blk, out);
-      return true;
-    }
-    serial_leftover_.Reset();
-    collection_->ScatterBlockToChunk(blk, &serial_leftover_);
-    serial_leftover_row_ = 0;
-    EmitChunkSlice(serial_leftover_, &serial_leftover_row_, max_rows, out);
-    return true;
-  }
+  cursor.row_in_block += take;
+  cursor.ordinal += take;
+  return true;
 }
 
-Status TupleCollectionSource::OpenParallel(PipelineContext* /*ctx*/,
+StatusOr<bool> TupleCollectionSource::NextBatch(PipelineContext* ctx,
+                                                DataChunk* out,
+                                                size_t max_rows) {
+  return Pull(ctx, serial_, out, max_rows);
+}
+
+Status TupleCollectionSource::OpenParallel(PipelineContext* ctx,
                                            size_t worker_count) {
+  RETURN_IF_FAIL(Open(ctx));
   const size_t wcount = std::max<size_t>(1, worker_count);
-  next_block_.store(0, std::memory_order_relaxed);
-  serial_leftover_.Reset();
-  serial_leftover_row_ = 0;
-  worker_cursors_.clear();
   worker_cursors_.resize(wcount);
-  const size_t nblocks = collection_ != nullptr ? collection_->BlockCount() : 0;
+  size_t block = 0, ordinal = 0;
   for (size_t w = 0; w < wcount; ++w) {
-    worker_cursors_[w].block_next = (nblocks * w) / wcount;
-    worker_cursors_[w].block_end = (nblocks * (w + 1)) / wcount;
+    auto& cursor = worker_cursors_[w];
+    cursor.block_next = block;
+    cursor.block_end = (serial_.block_end * (w + 1)) / wcount;
+    cursor.ordinal = ordinal;
+    // AppendChunk may leave partially filled blocks before the last one.
+    while (block < cursor.block_end) {
+      if (ctx && (block & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+      ordinal += collection_->RowsInBlock(block++);
+    }
   }
   return Status::kSuccess;
 }
 
-StatusOr<bool> TupleCollectionSource::NextBatchParallel(
-    PipelineContext* /*ctx*/, size_t worker_id, DataChunk* out,
-    size_t max_rows) {
-  out->Reset();
-  if (max_rows == 0 || collection_ == nullptr) {
-    return false;
-  }
+StatusOr<bool> TupleCollectionSource::NextBatchParallel(PipelineContext* ctx,
+                                                        size_t worker_id,
+                                                        DataChunk* out,
+                                                        size_t max_rows) {
   if (worker_id >= worker_cursors_.size()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "TupleCollectionSource worker_id out of range");
   }
-  WorkerCursor& wc = worker_cursors_[worker_id];
-  if (wc.leftover_row < wc.leftover.Size()) {
-    EmitChunkSlice(wc.leftover, &wc.leftover_row, max_rows, out);
-    if (wc.leftover_row >= wc.leftover.Size()) {
-      wc.leftover.Reset();
-      wc.leftover_row = 0;
-    }
-    return true;
-  }
-  while (wc.block_next < wc.block_end) {
-    const size_t blk = wc.block_next++;
-    const size_t rows = collection_->RowsInBlock(blk);
-    if (rows == 0) {
-      continue;
-    }
-    if (rows <= max_rows) {
-      collection_->ScatterBlockToChunk(blk, out);
-      return true;
-    }
-    wc.leftover.Reset();
-    collection_->ScatterBlockToChunk(blk, &wc.leftover);
-    wc.leftover_row = 0;
-    EmitChunkSlice(wc.leftover, &wc.leftover_row, max_rows, out);
-    return true;
-  }
-  return false;
+  return Pull(ctx, worker_cursors_[worker_id], out, max_rows);
 }
 
 // --- ParallelTableScanSource (`PIPE-02`) ---
