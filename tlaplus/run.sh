@@ -33,14 +33,17 @@ declare -A EXPECT=(
   [mvccgc_design]=pass [mvccgc_bug_empty_snap]=fail [mvccgc_bug_undurable]=fail
   [oolgc_design]=pass [oolgc_bug_pre_scan_only]=fail [oolgc_bug_no_cutoff_epoch]=fail [oolgc_bug_unlink_before_ckpt]=fail [oolgc_bug_ignore_pins]=fail
   [walv9_design]=pass [walv9_bug_no_seal]=fail [walv9_bug_seal_mismatch]=fail [walv9_bug_recycle_early]=fail
+  [hashbuild_design_success]=pass [hashbuild_bug_worker_error]=fail
+  [hashbuild_bug_publish_failed]=fail [hashbuild_bug_probe_build]=fail
   [hashbuild_design]=pass [hashbuild_bug_early_done]=fail [hashbuild_bug_failed_worker]=fail
   [hashbuild_bug_lost_spill]=fail [hashbuild_bug_cancel]=fail [hashbuild_bug_early_publish]=fail
   [hashbuild_bug_duplicate]=fail [hashbuild_bug_early_read]=fail [hashbuild_bug_stale]=fail
   [flock_design]=pass [flock_bug_no_attempt_fence]=fail [flock_bug_stale_topology]=fail [flock_bug_partial_ack]=fail
 )
-# config -> invariant the README promises to trip (fail configs only; configs
-# absent here accept any violation, matching the README's "違反" entries).
+# Each negative must violate the specified invariant or temporal property.
 declare -A EXPECT_INV=(
+  [bug_stale]=LiveStateCorrect [bug_nowait]=WalBeforeData
+  [hashbuild_bug_worker_error]=FinalRead [hashbuild_bug_publish_failed]=NoFailedPublication [hashbuild_bug_probe_build]=ReadyBeforeProbe
   [bug_record]=WalBeforeData [bug_record_harm]=CommittedStateCorrect
   [bug_gen]=EvictedPageReadable [bug_forget]=CommittedStateCorrect
   [s3wal_bug_noncontig]=DurableIsOfficial [s3wal_bug_same_epoch]=ActiveWriterAgrees
@@ -105,6 +108,7 @@ ORDER=(current current_harm bug_record bug_record_harm fixed bug_stale bug_gen b
   mvccgc_design mvccgc_bug_empty_snap mvccgc_bug_undurable
   oolgc_design oolgc_bug_pre_scan_only oolgc_bug_no_cutoff_epoch oolgc_bug_unlink_before_ckpt oolgc_bug_ignore_pins
   walv9_design walv9_bug_no_seal walv9_bug_seal_mismatch walv9_bug_recycle_early
+  hashbuild_design_success hashbuild_bug_worker_error hashbuild_bug_publish_failed hashbuild_bug_probe_build
   hashbuild_design hashbuild_bug_early_done hashbuild_bug_failed_worker
   hashbuild_bug_lost_spill hashbuild_bug_cancel hashbuild_bug_early_publish
   hashbuild_bug_duplicate hashbuild_bug_early_read hashbuild_bug_stale
@@ -129,21 +133,47 @@ for name in "${TARGETS[@]}"; do
   metadir="$run_dir/states-$name"
   # -noGenerateSpecTE: keep counterexample traces in the log only, so no
   # <Module>_TTrace_*.tla/.bin files are left next to the models.
-  java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -noGenerateSpecTE \
+  timeout "${TLC_TIMEOUT:-45m}" java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -noGenerateSpecTE \
        -metadir "$metadir" -config "cfg/$name.cfg" "$(module_for "$name")" >"$log" 2>&1
   rc=$?
-  if [[ $rc -eq 0 ]]; then got=pass; else got=fail; fi
-  violated=$(grep -oE '(Invariant|Action property) [A-Za-z0-9_]+ is violated' "$log" | head -1)
   states=$(grep -oE '[0-9,]+ distinct states found' "$log" | tail -1)
-  # A pass must also show TLC actually explored states; rc==0 with an empty
-  # state space would mean the spec degenerated rather than verified. A
-  # fail-expected config must trip the invariant the README promises, not
-  # just any invariant (a regression flipping which one trips is a bug).
-  inv_ok=1
-  if [[ -n "${EXPECT_INV[$name]:-}" ]] &&
-     ! grep -qE "(Invariant|Action property) ${EXPECT_INV[$name]} is violated" "$log"; then
-    inv_ok=0
+  violated=""
+  # TLC process exit codes distinguish violations from parser/runtime errors.
+  # Match the first diagnostic and require a real counterexample, even if
+  # the process emitted a plausible-looking message before being killed.
+  diagnostic=$(grep -m1 '^Error:' "$log")
+  got=error
+  case "$rc" in
+    0) if [[ -z "$diagnostic" && "$states" =~ [1-9] ]] &&
+          grep -q 'Model checking completed. No error has been found.' "$log"; then
+         got=pass
+       fi ;;
+    11) got=deadlock ;;
+    12) got=safety
+        if [[ "$diagnostic" =~ ^Error:\ (Invariant|Action\ property)\ ([A-Za-z0-9_]+)\ is\ violated\. ]]; then
+          violated=${BASH_REMATCH[2]}
+        fi ;;
+    13) got=temporal
+        # TLC reports violations of two-state action properties as rc=13.
+        if [[ "$diagnostic" =~ ^Error:\ Action\ property\ ([A-Za-z0-9_]+)\ is\ violated\. ]]; then
+          violated=${BASH_REMATCH[1]}
+        elif [[ "$diagnostic" =~ ^Error:\ Temporal\ property\ ([A-Za-z0-9_]+)\ was\ violated\. ]]; then
+          violated=${BASH_REMATCH[1]}
+        elif [[ "$diagnostic" == "Error: Temporal properties were violated." ]]; then
+          # Older TLC releases omit the name. Only accept a single property.
+          violated=$(python3 ../scripts/check_tlaplus.py --sole-property "cfg/$name.cfg")
+        fi ;;
+    124) got=timeout ;;
+    150) got=syntax ;;
+    151) got=config ;;
+  esac
+  if [[ -n "$violated" && "$violated" == "${EXPECT_INV[$name]:-}" ]] &&
+     grep -q '^State 1:' "$log"; then
+    got=fail
   fi
+  # Keep the checked constants and properties with the TLC version and trace.
+  printf "\n--- %s.cfg (TLC rc=%s) ---\n" "$name" "$rc" >>"$log" || got=error
+  cat "cfg/$name.cfg" >>"$log" || got=error
   dest="out/$name.log"
   log_ok=1
   if [[ -d "$dest" ]] || ! mv -fT "$log" "$dest"; then
@@ -151,8 +181,7 @@ for name in "${TARGETS[@]}"; do
     log_ok=0
     preserve_run_dir=1
   fi
-  if [[ $log_ok -eq 1 && "$got" == "$exp" && ( $rc -eq 0 || ( -n "$violated" && $inv_ok -eq 1 ) ) ]] &&
-     [[ "$got" != pass || "$states" =~ [1-9] ]]; then mark=OK
+  if [[ $log_ok -eq 1 && "$got" == "$exp" ]]; then mark=OK
   else mark=UNEXPECTED; status=1; fi
   printf '%-11s %-21s expected=%-4s got=%-4s rc=%-3s %s %s\n' \
     "$mark" "$name" "$exp" "$got" "$rc" "${violated:-}" "${states:-}"

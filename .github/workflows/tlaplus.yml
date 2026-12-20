@@ -3,12 +3,12 @@ on:
   push:
     paths:
       - 'tlaplus/**'
-      - 'scripts/check_tlaplus.py'
+      - 'scripts/check_tlaplus*.py'
       - '.github/workflows/tlaplus.yml'
   pull_request:
     paths:
       - 'tlaplus/**'
-      - 'scripts/check_tlaplus.py'
+      - 'scripts/check_tlaplus*.py'
       - '.github/workflows/tlaplus.yml'
   schedule:
     - cron: '0 4 * * 0'
@@ -49,7 +49,7 @@ jobs:
       - name: run SANY syntax & semantic check on all TLA+ modules
         run: python3 scripts/check_tlaplus.py --sany --jar tlaplus/tools/tla2tools.jar
 
-      - name: run TLC model checker (fast on PR/push, full 63 configs on schedule/dispatch)
+      - name: run TLC model checker (fast on PR/push, full suite on schedule/dispatch)
         run: |
           if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             python3 scripts/check_tlaplus.py --tlc --jar tlaplus/tools/tla2tools.jar
@@ -57,10 +57,10 @@ jobs:
             python3 scripts/check_tlaplus.py --tlc --fast --jar tlaplus/tools/tla2tools.jar
           fi
 
-      - name: upload TLC logs on failure
-        if: failure()
+      - name: upload TLC verification records
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: tlaplus-tlc-logs
-          path: tlaplus/out/
+          path: tlaplus/out/*.log
           if-no-files-found: ignore

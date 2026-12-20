@@ -6,7 +6,8 @@ and `docs/AGENTS.md` / `tlaplus/README.md`.
 ## Structure & invariants
 
 - Specifications (`*.tla`): storage & WAL recovery (`TxSpill.tla`, `WalV9.tla`),
-  MVCC & OOL blob GC (`MvccGc.tla`, `OolBlobGc.tla`), distributed Flock shuffle
+  MVCC & OOL blob GC (`MvccGc.tla`, `OolBlobGc.tla`), LambIR hash publication
+  (`LambHashBuild.tla`), distributed Flock shuffle
   (`FlockExchange.tla`), and Primary+S3 models (`S3Wal.tla`, `ReplyBarrier.tla`,
   `ObjectGc.tla`, `GcRegistry.tla`, `BranchGc.tla`, `GcHandover.tla`,
   `RestoreCutover.tla`, `PageEvict.tla`, `BranchTxn.tla`, `ManifestGc.tla`).
@@ -16,7 +17,7 @@ and `docs/AGENTS.md` / `tlaplus/README.md`.
   in both `EXPECT` (`pass` or `fail`) and `ORDER` in `run.sh`.
 - Negative regression discipline: every `*_design*.cfg` must hold all listed
   invariants, and every `*_bug_*.cfg` must disable one rule and list its target
-  broken invariant in `EXPECT_INV` (`run.sh`).
+  broken invariant or temporal property in `EXPECT_INV` (`run.sh`).
 
 ## Verification
 

@@ -21,7 +21,8 @@ TLA+ による設計モデル。
 ./run.sh fixed        # 1 つだけ
 ```
 
-結果は `out/<設定名>.log` に出る。反例の手順もここに出る。
+`out/<設定名>.log` に TLC の版、探索状態数、反例、使用した構成を記録する。負例は対象の不変条件または性質の違反と反例トレースが揃ったときだけ合格とする。
+構文・設定エラー、デッドロック、時間切れは別に報告する。各構成の制限時間は `TLC_TIMEOUT` で設定でき、既定値は 45 分。
 
 ## TxSpill.tla が表すもの
 
@@ -75,10 +76,10 @@ TLA+ による設計モデル。
 | `bug_record` | 修正前の更新レコードだけを待つ版 | `WalBeforeData` 違反 |
 | `current_harm` | 現行実装の耐久化待ちで 2 ページの再起動結果を検査 | 全て成立 |
 | `bug_record_harm` | 修正前の版、2 ページ。`WalBeforeData` を外し、再起動後の害だけを見る | `CommittedStateCorrect` 違反 |
-| `bug_stale` | `EvictBatch` が公開前に `live_seq_` / `committed_seq_` を見ない | 違反 |
+| `bug_stale` | `EvictBatch` が公開前に `live_seq_` / `committed_seq_` を見ない | `LiveStateCorrect` 違反 |
 | `bug_gen` | 公開前に blocks 世代の生存を見ない（page_manager.cpp の "zombie" コメントの件） | `EvictedPageReadable` 違反 |
 | `bug_forget` | 反映が終わる前に `active_transactions_` から外す | `CommittedStateCorrect` 違反 |
-| `bug_nowait` | blocks へ書く前に WAL を待たない | 違反 |
+| `bug_nowait` | blocks へ書く前に WAL を待たない | `WalBeforeData` 違反 |
 
 `bug_*` は、モデルが既知のバグを実際に捕まえることの確認用。
 
@@ -231,16 +232,22 @@ snap より後に追記されたコミットがこの穴を通る。
 4. `Probe` は直列・並列の探索と多重度準備の共通の読み取り許可を表す。`Reenter` は同じ領域の再実行ごとに新しい `OocHashJoinContext` を使う。`published` は検査用の履歴で、前の実行が公開した行を保存しても新しい実行の読み取り権限にはならない。
 
 正常系は 2 世代で安全性とデッドロックの有無を検査する。`EventuallyFinished` は、実行可能な遷移を永遠に先送りしないという弱公平性の下で、最後の世代も探索・失敗・キャンセルのいずれかに到達することを表す。
+無故障の `SuccessSpec` では Cancel、Fail と Return の error を除外し、最後の世代の公開と読み取りを `FinalRead` で要求する。
+各世代でワーカーの返却と区画ごとの退避・確定は各一度に限られるため、無限に競合する処理はない。`NoAbortSpec` でワーカーの error だけを許すと、終了しても探索できない反例が得られる。
 キャンセル後のワーカー停止と合流は一つの操作にまとめた。C++ のメモリ順序、退避データの符号化やバイト数、L1a の再計画と世代をまたぐハッシュ表の再利用は扱わない。
 
 | 設定 | 検査する変更 | 期待する結果 |
 |---|---|---|
 | `hashbuild_design` | 上記の公開手順 | 全条件が成立 |
+| `hashbuild_design_success` | 無故障時に最後の世代を読み取る | `FinalRead` 成立 |
+| `hashbuild_bug_worker_error` | ワーカーの失敗を許し、成功を要求する | `FinalRead` 違反 |
+| `hashbuild_bug_publish_failed` | 失敗後も段階を問わず公開を許す | `NoFailedPublication` 違反 |
+| `hashbuild_bug_probe_build` | 構築中に公開検査も省いて読み取る | `ReadyBeforeProbe` 違反 |
 | `hashbuild_bug_early_done` | 一部のワーカーが終了した時点で完了とする | `DoneAfterSuccess` 違反 |
 | `hashbuild_bug_failed_worker` | ワーカーの失敗を無視する | `DoneAfterSuccess` 違反 |
 | `hashbuild_bug_lost_spill` | 未確定の退避区画を残して最終化する | `CompleteImage` 違反 |
 | `hashbuild_bug_cancel` | 最終化後のキャンセルを無視して公開する | `NoFailedPublication` 違反 |
-| `hashbuild_bug_early_publish` | 統合だけで公開を許す | `FinalizedBeforeReady` 違反 |
+| `hashbuild_bug_early_publish` | 空入力のとき統合だけで公開を許す | `FinalizedBeforeReady` 違反 |
 | `hashbuild_bug_duplicate` | 同じ世代で二度の公開を許す | `PublishedOnce` 違反 |
 | `hashbuild_bug_early_read` | 最終化済みなら公開前でも読む | `ReadyBeforeProbe` 違反 |
 | `hashbuild_bug_stale` | 前回の公開で今回の読み取りを許す | `SameGeneration` 違反 |

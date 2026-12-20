@@ -10,7 +10,8 @@ EXTENDS Naturals
 CONSTANTS Workers, MaxGeneration, Fault
 ASSUME /\ Workers # {} /\ MaxGeneration \in Nat /\ MaxGeneration > 0
        /\ Fault \in {"none", "early_done", "failed_worker", "lost_spill",
-                      "cancel", "early_publish", "duplicate", "early_read", "stale"}
+                      "cancel", "early_publish", "duplicate", "early_read", "stale",
+                      "publish_failed", "probe_build"}
 
 VARIABLES gen, ctx, published
 vars == <<gen, ctx, published>>
@@ -87,18 +88,21 @@ Cancel ==
     /\ UNCHANGED <<gen, published>>
 
 Publish ==
-    /\ ~ctx.failed /\ ctx.read = 0
+    /\ (~ctx.failed \/ Fault = "publish_failed") /\ ctx.read = 0
     /\ ~ctx.cancelled \/ Fault = "cancel"
-    /\ ctx.phase = "finalized" \/ (Fault = "early_publish" /\ ctx.phase = "combined")
+    /\ \/ ctx.phase = "finalized"
+       \/ (Fault = "early_publish" /\ ctx.phase = "combined" /\ ctx.input = {})
+       \/ (Fault = "publish_failed" /\ ctx.failed)
     /\ ~Ready(gen) \/ (Fault = "duplicate" /\ published[gen].count = 1)
     /\ published' = [published EXCEPT ![gen].count = @ + 1, ![gen].image = Image]
     /\ UNCHANGED <<gen, ctx>>
 
 \* Serial open, parallel probe and multiplicity preparation share this gate.
 Probe(g) ==
-    /\ Active /\ ctx.phase = "finalized"
+    /\ Active
+    /\ ctx.phase = "finalized" \/ (Fault = "probe_build" /\ ctx.phase = "build")
     /\ g = gen \/ Fault = "stale"
-    /\ Ready(g) \/ Fault = "early_read"
+    /\ Ready(g) \/ Fault = "early_read" \/ (Fault = "probe_build" /\ ctx.phase = "build")
     /\ ctx' = [ctx EXCEPT !.read = g]
     /\ UNCHANGED <<gen, published>>
 
@@ -118,6 +122,15 @@ Next ==
     \/ Finished /\ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+
+\* All successful paths are bounded: each worker returns once, each
+\* bucket spills at most once and each generation advances only forward.
+\* Exclude the failure actions, then separately exclude worker errors.
+NoAbort == Next /\ ~Cancel /\ ~Fail
+Success == NoAbort /\ (WithStatus("error")' = {})
+NoAbortSpec == Init /\ [][NoAbort]_vars /\ WF_vars(NoAbort)
+SuccessSpec == Init /\ [][Success]_vars /\ WF_vars(Success)
+FinalRead == <>(gen = MaxGeneration /\ ctx.read = gen /\ Ready(gen))
 
 DoneAfterSuccess ==
     ctx.phase # "build" => WithStatus("running") = {} /\ WithStatus("error") = {}

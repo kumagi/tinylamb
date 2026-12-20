@@ -150,6 +150,7 @@ def check_static(tla_dir: Path) -> tuple[list[str], dict[str, int]]:
 
   # 1. Validate each .tla module header/footer and collect defined symbols.
   defs_by_module: dict[str, set[str]] = {}
+  extends = {}
   for tla in tla_files:
     raw = tla.read_text(encoding="utf-8", errors="replace")
     m_hdr = MODULE_HDR_RE.search(raw)
@@ -161,6 +162,32 @@ def check_static(tla_dir: Path) -> tuple[list[str], dict[str, int]]:
       errors.append(f"{tla.name}: missing '====' module terminator")
     cleaned = _strip_tla_comments(raw)
     defs_by_module[tla.name] = set(TLA_DEF_RE.findall(cleaned))
+
+    parents = re.search(r"^\s*EXTENDS\s+(\w+(?:\s*,\s*\w+)*)", cleaned, re.MULTILINE)
+    extends[tla.name] = re.findall(r"\w+", parents[1]) if parents else []
+
+  # Resolve repository-local imports regardless of file order. SANY handles
+  # standard libraries and checks the full grammar and visibility rules.
+  resolved = set()
+
+  def inherit(name: str, stack: tuple[str, ...]) -> None:
+    if name in stack:
+      errors.append(f"cyclic EXTENDS: {' -> '.join((*stack, name))}")
+      return
+    if name in resolved:
+      return
+    for parent in extends[name]:
+      target = parent + ".tla"
+      if target in defs_by_module:
+        inherit(target, (*stack, name))
+        defs_by_module[name].update(defs_by_module[target])
+      elif parent not in {"Naturals", "Integers", "Sequences", "FiniteSets", "TLC",
+                          "Bags", "Reals", "RealTime", "Randomization", "Json"}:
+        errors.append(f"{name}: unknown EXTENDS module {parent!r}")
+    resolved.add(name)
+
+  for name in defs_by_module:
+    inherit(name, ())
 
   # 2. Cross-check run.sh EXPECT / ORDER / EXPECT_INV against cfg/*.cfg and *.tla.
   expect, expect_inv, order, rules = _parse_run_sh(run_sh)
@@ -178,6 +205,8 @@ def check_static(tla_dir: Path) -> tuple[list[str], dict[str, int]]:
     errors.append("run.sh ORDER contains duplicate config names")
 
   for cfg_name, exp_val in sorted(expect.items()):
+    if exp_val == "fail" and cfg_name not in expect_inv:
+      errors.append(f"run.sh EXPECT_INV[{cfg_name}]: missing negative target")
     if exp_val not in ("pass", "fail"):
       errors.append(f"run.sh EXPECT[{cfg_name}]: invalid value {exp_val!r} (expected pass|fail)")
 
@@ -196,6 +225,10 @@ def check_static(tla_dir: Path) -> tuple[list[str], dict[str, int]]:
       continue
     mod_defs = defs_by_module[mod_name]
     syms = _parse_cfg_symbols(cfg)
+    if not (syms["SPECIFICATION"] or (syms["INIT"] and syms["NEXT"])):
+      errors.append(f"cfg/{cfg.name}: missing SPECIFICATION or INIT/NEXT")
+    if not (syms["INVARIANT"] or syms["PROPERTY"]):
+      errors.append(f"cfg/{cfg.name}: no invariant or property enabled")
     for section, names in syms.items():
       for sym in names:
         if sym not in mod_defs:
@@ -239,6 +272,7 @@ def run_sany(tla_dir: Path, jar: Path) -> int:
 def run_tlc(tla_dir: Path, jar: Path, *, fast: bool) -> int:
   _, _, order, _ = _parse_run_sh(tla_dir / "run.sh")
   targets = [c for c in order if not (fast and c in SLOW_CONFIGS)]
+  print(f"TLC selection: {len(targets)} of {len(order)} configurations", flush=True)
   env = os.environ.copy()
   env["TLA2TOOLS_JAR"] = str(jar.resolve())
   cmd = ["bash", str((tla_dir / "run.sh").resolve()), *targets]
@@ -253,7 +287,14 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--sany", action="store_true", help="run tla2sany.SANY on all .tla modules")
   parser.add_argument("--tlc", action="store_true", help="run tlaplus/run.sh via tlc2.TLC")
   parser.add_argument("--fast", action="store_true", help="skip slow configs (fixed_2pages) under --tlc")
+  parser.add_argument("--sole-property", type=Path, help=argparse.SUPPRESS)
   args = parser.parse_args(argv)
+  if args.sole_property:
+    names = _parse_cfg_symbols(args.sole_property)["PROPERTY"]
+    if len(names) != 1:
+      return 1
+    print(names[0])
+    return 0
 
   tla_dir = args.root / "tlaplus"
   errors, stats = check_static(tla_dir)
@@ -276,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
       print(f"tla2tools.jar not found: {jar}", file=sys.stderr)
       return 2
     if args.sany:
-      rc = run_sany(tla_dir, jar)
+      rc = run_sany(tla_dir, jar.resolve())
       if rc != 0:
         return rc
     if args.tlc:
