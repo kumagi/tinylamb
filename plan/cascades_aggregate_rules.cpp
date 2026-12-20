@@ -842,6 +842,56 @@ void EagerDistFactKeys(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   });
 }
 
+// Phase 10.2: decorrelate a dependent join (kApply) into a regular join when
+// the inner group does not reference any outer relation.
+void ApplyDecorrelateToJoin(const Bindings& bd, Memo& m, GId g,
+                            const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  StrSet outer_set(outer_rels.begin(), outer_rels.end());
+  auto refs_outer = [&](const Expr& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    for (const Col& c : e->TouchedColumns()) {
+      if (!c.schema.empty() && outer_set.contains(c.schema)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto& inner_grp = m.Get(inner);
+  if (inner_grp.filter && refs_outer(inner_grp.filter)) {
+    return;
+  }
+  for (const LE& ie : inner_grp.expressions) {
+    if (ie.predicate && refs_outer(*ie.predicate)) {
+      return;
+    }
+    for (const NE& t : ie.target_list) {
+      if (refs_outer(t.expression)) {
+        return;
+      }
+    }
+  }
+  Op target_op = expr.predicate && *expr.predicate ? Op::kJoin : Op::kCrossJoin;
+  if (expr.join_type == 1) {
+    target_op = Op::kOuterJoin;
+  } else if (expr.join_type == 4) {
+    target_op = Op::kSemiJoin;
+  } else if (expr.join_type == 5) {
+    target_op = Op::kAntiJoin;
+  }
+  LE out = expr;
+  out.operation = target_op;
+  out.children = {outer, inner};
+  m.AddExpression(g, std::move(out));
+}
+
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
@@ -860,6 +910,8 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("outer_to_anti_join_through_inner_join", Selection(in), &OuterToAntiThru);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
   add("eager_distinct_fact_keys_before_join", Distinct(in), &EagerDistFactKeys);
+  add("apply_decorrelate_to_join", Apply(Any("outer"), Any("inner")),
+      &ApplyDecorrelateToJoin);
 }
 
 }  // namespace tinylamb::cascades::rule_detail
