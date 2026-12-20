@@ -2149,10 +2149,32 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           ++ri;
           continue;
         }
-        const double l_cnt = Dbl(lb.count) * l_scale;
-        const double r_cnt = Dbl(rb.count) * r_scale;
-        const double l_d = std::max(1.0, Dbl(lb.distinct));
-        const double r_d = std::max(1.0, Dbl(rb.distinct));
+        const Value& ov_lo =
+            CompareUnderCollation(lb.lower, rb.lower, coll) >= 0 ? lb.lower
+                                                                 : rb.lower;
+        const Value& ov_hi =
+            CompareUnderCollation(lb.upper, rb.upper, coll) <= 0 ? lb.upper
+                                                                 : rb.upper;
+        auto frac = [&](const HistogramBucket& b) -> double {
+          const double b_lo = Position(b.lower, collation_);
+          const double b_hi = Position(b.upper, collation_);
+          const double span = b_hi - b_lo;
+          if (!std::isfinite(span) || span <= 0.0) {
+            return 1.0;
+          }
+          const double sub =
+              Position(ov_hi, collation_) - Position(ov_lo, collation_);
+          if (!std::isfinite(sub) || sub <= 0.0) {
+            return 1.0 / std::max(1.0, Dbl(b.distinct));
+          }
+          return std::clamp(sub / span, 0.0, 1.0);
+        };
+        const double fl = frac(lb);
+        const double fr = frac(rb);
+        const double l_cnt = Dbl(lb.count) * l_scale * fl;
+        const double r_cnt = Dbl(rb.count) * r_scale * fr;
+        const double l_d = std::max(1.0, Dbl(lb.distinct) * fl);
+        const double r_d = std::max(1.0, Dbl(rb.distinct) * fr);
         bucket_pairs += (l_cnt * r_cnt) / std::max(l_d, r_d);
         const int ucmp = CompareUnderCollation(lb.upper, rb.upper, coll);
         if (ucmp < 0) {

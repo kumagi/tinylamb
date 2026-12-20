@@ -927,8 +927,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         double cost = ToD(st.Rows()) *
                       (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
         if (cov && !ks.empty()) {
-          // Calibrated LSM distinct-key decode overhead (replaces 4.0 * NDV).
-          cost += 0.5 * st.EstimateDistinctRows({ks.begin(), ks.end()});
+          // Calibrated LSM distinct-key navigation cost for unfiltered full
+          // IndexOnlyScan (selective range scans do not enter this branch).
+          cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
         }
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
       }
@@ -3077,8 +3078,8 @@ Alts ImplAggregation(const RuleArgs& a) {
                 : ch.plan;
   const double hcost =
       rows + SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
-  const double scost = hcost + SortCmpCost(orows) + orows +
-                       SpillCost(c::OperatorCostKind::kSort, orows, pl.memory);
+  const double scost = SortCmpCost(rows) + rows +
+                       SpillCost(c::OperatorCostKind::kSort, rows, pl.memory);
   Alts alts{
       MkAlt(make_shared<HashAggregatePlan>(in, pl), hcost + carg, orows),
       MkAlt(make_shared<SortAggregatePlan>(in, pl), scost + carg, orows),

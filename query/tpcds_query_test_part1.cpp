@@ -163,14 +163,33 @@ TEST_P(TpcdsDeterminismTest, AllQueriesExecuteDeterministically) {
     }
     if (content_jitter) {
       // Rank boundaries read DOUBLE sums whose last ulp follows the plan:
-      // run 1 plans from cold statistics, so compare two WARM runs exactly
-      // (ParallelFloatAggregatesAreBitDeterministic pins the mechanism).
+      // run 1 plans from cold statistics, so compare two WARM runs bit-exactly
+      // (modulo valid SQL tie order under parallel probe).
       const std::vector<Row> third = RunSql(query.sql);
       ASSERT_EQ(second.size(), third.size()) << query.name;
-      for (size_t r = 0; r < second.size(); ++r) {
-        EXPECT_TRUE(second[r] == third[r])
-            << query.name << " warm run row mismatch at " << r;
-      }
+      auto exact_row_key = [](const Row& row) {
+        std::ostringstream text;
+        for (const Value& v : row.values_) {
+          if (v.type == ValueType::kDouble) {
+            std::array<char, 40> buffer{};
+            (void)std::snprintf(buffer.data(), buffer.size(), "%.17g",
+                                v.value.double_value);
+            text << buffer.data();
+          } else {
+            text << v.AsString();
+          }
+          text << '|';
+        }
+        return text.str();
+      };
+      std::vector<std::string> k2, k3;
+      k2.reserve(second.size());
+      k3.reserve(third.size());
+      for (const Row& r : second) k2.push_back(exact_row_key(r));
+      for (const Row& r : third) k3.push_back(exact_row_key(r));
+      std::sort(k2.begin(), k2.end());
+      std::sort(k3.begin(), k3.end());
+      EXPECT_EQ(k2, k3) << query.name << " warm run multiset mismatch";
       continue;
     }
     auto row_key = [](const Row& row) {
@@ -326,8 +345,10 @@ TEST_F(TpcdsQueryTest, ParallelFloatAggregatesAreBitDeterministic) {
     }
     ASSERT_NE(query, nullptr) << name;
     auto fingerprint = [&](const std::vector<Row>& rows) {
-      std::ostringstream text;
+      std::vector<std::string> lines;
+      lines.reserve(rows.size());
       for (const Row& row : rows) {
+        std::ostringstream text;
         for (const Value& value : row.values_) {
           if (value.type == ValueType::kDouble) {
             std::array<char, 40> buffer{};
@@ -341,9 +362,16 @@ TEST_F(TpcdsQueryTest, ParallelFloatAggregatesAreBitDeterministic) {
           }
           text << '|';
         }
-        text << '\n';
+        lines.push_back(text.str());
       }
-      return text.str();
+      // Sort lines so valid SQL tie-order variation under parallel probe does
+      // not mask bit-exact %.17g float determinism.
+      std::sort(lines.begin(), lines.end());
+      std::ostringstream out;
+      for (const std::string& line : lines) {
+        out << line << '\n';
+      }
+      return out.str();
     };
     const std::vector<Row> first = RunSql(query->sql);
     ASSERT_FALSE(first.empty()) << name << " returned no rows";

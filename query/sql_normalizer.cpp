@@ -2947,17 +2947,26 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
       sources.push_back(std::move(kept));
     }
   }
-  Expr fused_where;
+  ExprVec unique_wheres;
   bool all_have_where = !members.empty();
   for (const auto& m : members) {
     const Expr& mw = m.body->WhereClause();
     if (!mw) {
       all_have_where = false;
-      fused_where = nullptr;
+      unique_wheres.clear();
       break;
     }
-    fused_where =
-        fused_where ? BinExp(std::move(fused_where), BO::kOr, mw) : mw;
+    if (rg::none_of(unique_wheres,
+                    [&](const Expr& w) { return ExprAstEquals(w, mw); })) {
+      unique_wheres.push_back(mw);
+    }
+  }
+  Expr fused_where;
+  if (all_have_where) {
+    for (const Expr& w : unique_wheres) {
+      fused_where =
+          fused_where ? BinExp(std::move(fused_where), BO::kOr, w) : w;
+    }
   }
   rep.body->SetSelectList(std::move(fused_list));
   rep.body->SetWhereClause(all_have_where ? std::move(fused_where) : nullptr);

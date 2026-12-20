@@ -2222,10 +2222,8 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  if (from_size < 1 || s.Qualify() || s.HasDistinctOn()) {
-    return false;
-  }
-  if (s.GroupBy().empty() && !HasAnySelectAggregate(s)) {
+  if (from_size < 1 || s.GroupBy().empty() || s.Qualify() ||
+      s.HasDistinctOn()) {
     return false;
   }
   if (s.WithTies() &&
@@ -2234,7 +2232,7 @@ bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
   }
   // Constant-only GROUP BY (e.g. GROUP BY () / GROUPING SETS (())) has
   // grand-total empty-input semantics handled by the grouping-sets path.
-  if (!s.GroupBy().empty() && rg::any_of(s.GroupBy(), [](const Expr& k) {
+  if (rg::any_of(s.GroupBy(), [](const Expr& k) {
         return !k || k->TouchedColumns().empty();
       })) {
     return false;
@@ -7560,9 +7558,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       const SelStmt& cte = *it->second;
       const bool cte_has_setops = HasSetOps(cte);
-      // Phase 1C: inline single-reference non-recursive CTEs only (multi-ref
-      // CTE inline vs materialize is decided by cost in Phase 5D).
-      return kv.second <= 1 && !cte_has_setops;
+      const bool cte_is_grouped_or_agg =
+          !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
+          rg::any_of(cte.Sources(),
+                     [](const SelSrc& s) { return s.query != nullptr; });
+      // Phase 1C: inline simple unfiltered single-reference non-recursive CTEs
+      // only (multi-ref CTE inline vs materialize is decided by cost in Phase
+      // 5D).
+      return kv.second <= 1 && !cte_has_setops && !cte_is_grouped_or_agg &&
+             !cte.WhereClause() && cte.Sources().size() <= 1;
     });
     if (all_small_refs) {
       unordered_map<string, shared_ptr<SelStmt>> resolved_with;

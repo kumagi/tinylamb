@@ -1142,7 +1142,7 @@ TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndEmptyPipeline) {
   EXPECT_FALSE(parenthesized_query.empty());
 
   const auto unsupported =
-      engine_->Execute(*context_, "EXPLAIN (FORMAT JSON) SELECT 1");
+      engine_->Execute(*context_, "EXPLAIN (FORMAT XML) SELECT 1");
   EXPECT_FALSE(unsupported.HasValue());
   EXPECT_NE(engine_->LastError().find("FORMAT"), std::string::npos);
 
