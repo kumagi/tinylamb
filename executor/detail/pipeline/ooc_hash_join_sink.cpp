@@ -879,6 +879,19 @@ void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
   if (layout) {
     jc.build_tuples->GatherRowsToChunk(bptrs_out, &b_out,
                                        std::span(layout->build));
+    // AppendGatherProjected otherwise allocates a full vector even for
+    // a single pair during low-credit replay. Size this temporary to the
+    // candidates we reserved for, retaining the actual probe layout.
+    if (jc.tuple_residual && layout == &jc.tuple_residual->layout) {
+      std::vector<ValueType> types;
+      types.reserve(layout->probe.size());
+      for (auto slot : layout->probe)
+        types.push_back(probe_chunk.ColumnAt(slot).Type());
+      p_out.Initialize(types, psel.size());
+      for (size_t i = 0; i < types.size(); ++i)
+        p_out.ColumnAt(i).SetUnsigned(
+            probe_chunk.ColumnAt(layout->probe[i]).IsUnsigned());
+    }
     p_out.AppendGatherProjected(probe_chunk, psel.data(), psel.size(),
                                 layout->probe);
     cols.reserve(layout->slots.size());
@@ -1066,6 +1079,8 @@ Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
       // actual candidates, including the checked-kernel error path.
       const auto rows = psel->size();
       const auto per_column = 2 * (sizeof(ColumnVector) + sizeof(ZoneMap)) +
+                              sizeof(std::string) + sizeof(ValueType) +
+                              sizeof(uint64_t) +
                               rows * (sizeof(int64_t) + sizeof(uint8_t));
       const auto bytes = (residual->layout.slots.size() + 1) * per_column +
                          3 * rows * sizeof(RowPosition) +
@@ -1075,7 +1090,7 @@ Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
       if (ctx) scratch = BatchCache(&ctx->grant, 0);
       replay = !ctx || ctx->grant.SpillRequested() || !scratch.Reserve(bytes);
     }
-    ColumnVector keep;
+    ColumnVector keep(ValueType::kNull, 0);
     if (!replay) {
       DataChunk inputs;
       GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out, &residual->layout,
