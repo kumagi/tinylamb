@@ -5,7 +5,8 @@
 #include <cstdint>
 
 namespace tinylamb {
-// Scalar aggregate operation lowered into a fused stage-wide ORC JIT loop.
+// SUM and AVG use the same typed sum and non-null count transition. Only
+// the consumer finalizes (range-checks SUM or divides for AVG).
 enum class JitStageAggKind : uint8_t {
   kCountStar = 0,
   kCountExpr = 1,
@@ -15,7 +16,6 @@ enum class JitStageAggKind : uint8_t {
   kSumDouble = 5,
   kMinDouble = 6,
   kMaxDouble = 7,
-  kAvgDouble = 8,
 };
 
 // Compile-time specification of one aggregate in a fused `JitGroupAggKernel`.
@@ -24,8 +24,6 @@ struct JitGroupAggSpec {
   // Meta tag byte written on first non-null value for a group (e.g.
   // kKindInt64 / kKindDate / kKindDouble). Ignored for kCountStar / kCountExpr.
   uint8_t meta_kind_byte{0};
-  // True when input column holds int64_t values for kAvgDouble (needs sitofp).
-  bool input_is_int64{false};
   // True when the aggregate column may contain nulls in this batch.
   bool nullable{false};
   // Computed columns have already been compacted into logical row order.

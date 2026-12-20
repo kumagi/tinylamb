@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "common/hash.hpp"
-#include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
@@ -33,16 +32,6 @@ namespace tinylamb::relational_detail {
 struct alignas(64) PaddedAtomicBool {
   std::atomic<bool> value{false};
 };
-
-[[nodiscard]] inline double FinalizeWindowInt128Avg(platform::Int128 total,
-                                                    int64_t count) noexcept {
-  using EF = platform::ExtendedFloat;
-  const platform::Int128 quotient = total / count;
-  const platform::Int128 remainder = total % count;
-  return static_cast<double>(
-      static_cast<EF>(quotient) +
-      (static_cast<EF>(remainder) / static_cast<EF>(count)));
-}
 
 [[nodiscard]] inline StatusOr<Numeric128> WindowInt128ToNumeric(
     platform::Int128 total) {

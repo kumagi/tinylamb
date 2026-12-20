@@ -100,6 +100,11 @@ using GroupKeyMap = std::unordered_map<Row, size_t, GroupKeyTransparentHash,
   return Value(static_cast<int64_t>(total));
 }
 
+// The caller handles empty groups. Count is strictly positive.
+[[nodiscard]] double FinalizeInt128Avg(platform::Int128 total,
+                                       int64_t count) noexcept;
+void AddInt128ToExactSum(ExactF64Sum& dst, platform::Int128 total);
+
 inline StatusOr<double> CheckedDoubleSumAdd(double lhs, double rhs) {
   const double result = lhs + rhs;
   if (std::isinf(result) && std::isfinite(lhs) && std::isfinite(rhs)) {

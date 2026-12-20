@@ -1417,6 +1417,52 @@ TEST(PipelineP3bTest, MinMaxIndexSourceSkipsNullsAndReturnsNullForEmptyScan) {
   }
 }
 
+TEST(PipelineP3bTest, SpilledWindowAvgKeepsSignedNumeratorThroughCancellation) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("window_avg_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema input(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema output =
+      input + Schema("w", {Column("avg_v", ValueType::kDouble)});
+  constexpr int64_t kLarge = int64_t{1} << 53;
+  const Value padding(std::string(384, 'w'));
+  std::vector<Row> rows;
+  for (int64_t k = 0; k < 384; ++k) {
+    Value v;
+    if (k == 1) v = Value(kLarge + 1);
+    if (k == 2) v = Value(-kLarge);
+    rows.emplace_back(Row({Value(k), v, padding}));
+  }
+  const std::vector<WindowOrderTerm> order{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = std::nullopt}};
+  const std::vector<NamedExpression> outputs{
+      {"avg_v",
+       MakeWindowCall(
+           "AVG", {ColumnValueExp("v")}, order, WindowFrameUnit::kRows,
+           {.type = WindowFrameBoundType::kUnboundedPreceding,
+            .offset = nullptr},
+           {.type = WindowFrameBoundType::kCurrentRow, .offset = nullptr},
+           true)}};
+  const TestKnobsGuard budget(32ULL << 10, true);
+  auto sink =
+      std::make_shared<OocWindowSink>(input, output, outputs, true, true);
+  Status status;
+
+  const auto actual =
+      ExecuteSink(output, rows, sink, &status, nullptr, &reader);
+
+  ASSERT_EQ(status, Status::kSuccess);
+  EXPECT_TRUE(sink->Spilled());
+  ASSERT_EQ(actual.size(), rows.size());
+  EXPECT_TRUE(actual[0][3].IsNull());
+  EXPECT_EQ(actual[1][3], Value(static_cast<double>(kLarge + 1)));
+  for (size_t i = 2; i < actual.size(); ++i)
+    EXPECT_EQ(actual[i][3], Value(0.5)) << i;
+}
+
 TEST(PipelineP3bTest, SpilledWindowKeepsEmptyAndClampedRowsFrames) {
   const std::string prefix = "p3b_window_rows_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -5526,6 +5572,51 @@ TEST(PipelineP3bTest, FilterOpAllPassAndEmptyFastPaths) {
             Status::kSuccess);
   EXPECT_TRUE(out.Empty());
   EXPECT_EQ(const_false_op.EmptyBatches(), 1U);
+}
+
+TEST(PipelineP3bTest, IntegerAvgCombinesWorkerPartialsAcrossSpill) {
+  const Schema input(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema output("out", {Column("k", ValueType::kInt64),
+                              Column("avg", ValueType::kDouble)});
+  constexpr int64_t large = int64_t{1} << 53;
+  DataChunk left(input, 3), right(input, 3);
+  for (auto* chunk : {&left, &right}) {
+    chunk->Append(Row({Value(1), Value(chunk == &left ? large + 1 : -large)}),
+                  RowPosition());
+    chunk->Append(Row({Value(2), Value(INT64_MAX)}), RowPosition());
+    chunk->Append(Row({Value(3), Value()}), RowPosition());
+  }
+
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(
+        input, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v"))},
+        output);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, left));
+    if (spill) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 1, right));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(result->Open(&ctx));
+    std::vector<Row> rows;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has, result->NextBatch(&ctx, &batch));
+      if (!has) break;
+      for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+    }
+
+    std::sort(rows.begin(), rows.end(),
+              [](const Row& a, const Row& b) { return a[0] < b[0]; });
+    EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1), Value(0.5)}),
+                                      Row({Value(2), Value(0x1p63)}),
+                                      Row({Value(3), Value()})}));
+  }
 }
 
 TEST(PipelineP3bTest, OocGroupAggSingleInt64KeyColumnarPath) {

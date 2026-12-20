@@ -321,8 +321,7 @@ double SumAsDouble(const Acc& a) {
   return a.total ? a.total->RoundWith(integer) : integer;
 }
 Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
-  if (!is_avg && a.count == INT64_MAX)
-    return OverflowErr("aggregate count overflow");
+  if (a.count == INT64_MAX) return OverflowErr("aggregate count overflow");
   if (v.type == kNumeric) {
     const Numeric128& nv = v.value.numeric_value;
     if (a.total_is_double || (is_avg && a.count > 0 && !a.total_is_numeric)) {
@@ -349,8 +348,9 @@ Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
           uns ? Numeric128::FromUint64(uv, 0) : Numeric128::FromInt64(iv, 0);
       ASSIGN_OR_RETURN(Numeric128, u, Numeric128::Add(a.numeric_total, in));
       a.numeric_total = u;
-    } else if (is_avg) {
+    } else if (is_avg && (uns || v.type == kDate)) {
       a.Floating().Add(uns ? static_cast<double>(uv) : static_cast<double>(iv));
+      a.total_is_double = true;
     } else {
       RETURN_IF_FAIL(AddCheckedSum(a, uns, uns ? Int128{uv} : Int128{iv}));
     }
@@ -361,19 +361,21 @@ Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
   return Ok();
 }
 Status MergeSumAvg(Acc& a, const Acc& b, bool is_avg) {
-  if (!is_avg && (b.count < 0 || a.count > INT64_MAX - b.count))
+  if (b.count < 0 || a.count > INT64_MAX - b.count)
     return OverflowErr("aggregate count overflow");
   if (a.total_is_numeric || b.total_is_numeric) {
-    // AVG over INT64 uses `total` without setting `total_is_double`.
     const bool to_dbl = a.total_is_double || b.total_is_double ||
                         (is_avg && ((!a.total_is_numeric && a.count > 0) ||
                                     (!b.total_is_numeric && b.count > 0)));
     if (to_dbl) {
       FlushNumericToDouble(a);
       if (b.total) a.Floating().Merge(*b.total);
-      if (b.total_is_numeric || b.sum_is_uint64 || b.int_total)
-        a.Floating().Add(b.total_is_numeric ? b.numeric_total.ToDouble()
-                                            : static_cast<double>(b.int_total));
+      if (b.total_is_numeric)
+        a.Floating().Add(b.numeric_total.ToDouble());
+      else if (is_avg && b.int_total)
+        AddInt128ToExactSum(a.Floating(), b.int_total);
+      else if (b.sum_is_uint64 || b.int_total)
+        a.Floating().Add(static_cast<double>(b.int_total));
       a.total_is_double = true;
       a.sum_saw_infinite_input_ =
           a.sum_saw_infinite_input_ || (!is_avg && b.sum_saw_infinite_input_);
@@ -385,12 +387,10 @@ Status MergeSumAvg(Acc& a, const Acc& b, bool is_avg) {
       SetNumericTotal(a, m);
     }
   } else {
-    if (!is_avg) {
-      RETURN_IF_FAIL(AddCheckedSum(a, b.sum_is_uint64, b.int_total));
-      a.total_is_double = a.total_is_double || b.total_is_double;
-      a.sum_saw_infinite_input_ =
-          a.sum_saw_infinite_input_ || b.sum_saw_infinite_input_;
-    }
+    RETURN_IF_FAIL(AddCheckedSum(a, b.sum_is_uint64, b.int_total));
+    a.total_is_double = a.total_is_double || b.total_is_double;
+    a.sum_saw_infinite_input_ =
+        a.sum_saw_infinite_input_ || b.sum_saw_infinite_input_;
     if (b.total) a.Floating().Merge(*b.total);
   }
   a.count += b.count;
@@ -1748,7 +1748,7 @@ Status Acc::Add(const Value& value) {
     count += value.IsNull() ? 0 : 1;
     return Ok();
   }
-  if (core_type_ == kSum && !distinct_mode_ && !sum_is_uint64 &&
+  if (OneOf(core_type_, kSum, kAvg) && !distinct_mode_ && !sum_is_uint64 &&
       !total_is_numeric && value.type == kInt64 && !value.IsNull() &&
       !value.IsUnsigned()) {
     return AddSignedSum(value.value.int_value);
@@ -1806,8 +1806,13 @@ StatusOr<Value> Acc::TryFinish() {
     }
     if (t == kAvg) {
       if (!total_is_numeric) {
-        return Value((Rounded() + static_cast<double>(int_total)) /
-                     static_cast<double>(count));
+        if (!total) return Value(FinalizeInt128Avg(int_total, count));
+        if (!int_total) return Value(Rounded() / static_cast<double>(count));
+        // A mixed group can carry both kinds of partials. Preserve the
+        // integer bits through cancellation without consuming reusable state.
+        auto mixed = *total;
+        AddInt128ToExactSum(mixed, int_total);
+        return Value(mixed.Round() / static_cast<double>(count));
       }
       ASSIGN_OR_RETURN(
           Numeric128, avg,

@@ -1604,9 +1604,11 @@ class StreamingWindowAggState {
                               : Value(s_.numeric_sum.ToDouble() /
                                       static_cast<double>(s_.non_null_count));
       }
-      const double sum = s_.any_double ? s_.double_sum.Round()
-                                       : static_cast<double>(s_.int_sum);
-      return Value(sum / static_cast<double>(s_.non_null_count));
+      if (!s_.any_double)
+        return Value(relational_detail::FinalizeInt128Avg(s_.int_sum,
+                                                          s_.non_null_count));
+      return Value(s_.double_sum.Round() /
+                   static_cast<double>(s_.non_null_count));
     }
     if (fn_ == "MIN" || fn_ == "MAX") {
       return s_.has_best ? s_.best_val : Value();
@@ -1713,7 +1715,9 @@ class StreamingWindowAggState {
 
   void PromoteIntSumToDouble() {
     if (!s_.any_double) {
-      if (s_.uint_sum || s_.int_sum)
+      if (fn_ == "AVG")
+        relational_detail::AddInt128ToExactSum(s_.double_sum, s_.int_sum);
+      else if (s_.uint_sum || s_.int_sum)
         s_.double_sum.Add(s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum)
                                            : static_cast<double>(s_.int_sum));
       s_.int_sum = 0;
@@ -1774,8 +1778,8 @@ class StreamingWindowAggState {
     if (v.type == VT::kNumeric) {
       if (s_.any_double ||
           (fn_ == "AVG" && s_.non_null_count > 1 && !s_.any_numeric)) {
+        PromoteIntSumToDouble();
         s_.double_sum.Add(v.value.numeric_value.ToDouble());
-        s_.any_double = true;
         return Status::kSuccess;
       }
       if (!s_.any_numeric) {
@@ -1814,9 +1818,13 @@ class StreamingWindowAggState {
                                static_cast<uint64_t>(v.value.int_value), 0)
                          : Numeric128::FromInt64(v.value.int_value, 0));
     }
-    if (fn_ == "AVG" || s_.any_double) {
+    if (s_.any_double || (fn_ == "AVG" && v.IsUnsigned())) {
       PromoteIntSumToDouble();
-      s_.double_sum.Add(NumericValueOf(v));
+      if (fn_ == "AVG" && !v.IsUnsigned())
+        relational_detail::AddInt128ToExactSum(s_.double_sum,
+                                               v.value.int_value);
+      else
+        s_.double_sum.Add(NumericValueOf(v));
       return Status::kSuccess;
     }
     if (s_.sum_is_uint64 || v.IsUnsigned()) {
@@ -7567,16 +7575,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 ob.nulls[order[j]] = 0;
               }
               return true;
-            case TupleWinKind::kAvgInt:
+            case TupleWinKind::kAvgInt: {
               if (cnt == 0) {
                 return true;
               }
+              const double avg =
+                  relational_detail::FinalizeInt128Avg(sum_i, cnt);
               for (size_t j = lo; j < hi; ++j) {
-                ob.dbls[order[j]] =
-                    static_cast<double>(sum_i) / static_cast<double>(cnt);
+                ob.dbls[order[j]] = avg;
                 ob.nulls[order[j]] = 0;
               }
               return true;
+            }
             case TupleWinKind::kAvgDouble:
               if (cnt == 0) {
                 return true;

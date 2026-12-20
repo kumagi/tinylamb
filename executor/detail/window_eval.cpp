@@ -715,10 +715,7 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
         num = Numeric128::Zero(0);
         is_num = false;
       } else if (is_avg && all_int && seen > 0) {
-        const auto hi = static_cast<double>(i128);
-        dacc.Add(hi);
-        dacc.Add(static_cast<double>(static_cast<ExtF>(i128) -
-                                     static_cast<ExtF>(hi)));
+        AddInt128ToExactSum(dacc, i128);
       }
       all_int = false;
       dacc.Add(v.value.double_value);
@@ -726,7 +723,10 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
     } else if (is_num) {
       RETURN_IF_FAIL(NumericAddValue(num, v));
     } else if (is_dbl) {
-      dacc.Add(static_cast<double>(ExtFloatOf(v)));
+      if (is_avg && !v.IsUnsigned())
+        AddInt128ToExactSum(dacc, v.value.int_value);
+      else
+        dacc.Add(static_cast<double>(ExtFloatOf(v)));
     } else if (is_avg) {
       i128 += as_i128(v);
     } else if (sum_u64 || v.IsUnsigned()) {
@@ -756,7 +756,7 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
     return Value::Numeric(avg);
   }
   if (is_avg) {
-    return all_int ? Value(FinalizeWindowInt128Avg(i128, n))
+    return all_int ? Value(FinalizeInt128Avg(i128, n))
                    : Value(dacc.Round() / static_cast<double>(n));
   }
   if (!is_dbl) {
@@ -1084,7 +1084,7 @@ StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
       out.emplace_back();
     } else if (is_avg) {
       if (!any_dbl) {
-        out.emplace_back(FinalizeWindowInt128Avg(avg_i128, seen));
+        out.emplace_back(FinalizeInt128Avg(avg_i128, seen));
       } else {
         out.emplace_back(dacc.RoundWith(static_cast<double>(avg_i128)) /
                          static_cast<double>(seen));
@@ -2748,7 +2748,7 @@ StatusOr<bool> ComputeTypedScalarPrefix(const vector<Row>& rows, size_t slot,
                        : dsum.Round());
     } else {
       if constexpr (kOp == PrefixOp::kAvg)
-        return Value(FinalizeWindowInt128Avg(isum, count));
+        return Value(FinalizeInt128Avg(isum, count));
       return FinalizeInt64Sum(isum);
     }
   };
@@ -3091,8 +3091,7 @@ StatusOr<bool> TryComputeSlidingFrame(
             }
             result = checked.MoveValue();
           } else if (is_avg)
-            result = Value(static_cast<double>(acc.value) /
-                           static_cast<double>(acc.count));
+            result = Value(FinalizeInt128Avg(acc.value, acc.count));
           else
             result = type == VT::kDate
                          ? Value::DateFromDays(static_cast<int64_t>(acc.value))
@@ -3860,7 +3859,7 @@ inline StatusOr<Value> FinalizeCoEvalAgg(const CoEvalTask& task,
   }
   if (!task.is_double) {
     if (task.op == CoEvalOp::kAvg)
-      return Value(FinalizeWindowInt128Avg(st.int128_acc, st.count));
+      return Value(FinalizeInt128Avg(st.int128_acc, st.count));
     return FinalizeInt64Sum(st.int128_acc);
   }
   return Value(task.op == CoEvalOp::kAvg

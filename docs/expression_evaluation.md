@@ -325,7 +325,12 @@ accumulates in signed 128 bits. Each non-NULL input has magnitude at most
 weighted updates therefore preserve cancellation across the INT64 boundary.
 Only the final group or window frame must fit INT64, including groups pruned
 by Top-K. For instance, MAX_INT64, 1, −1 produce MAX_INT64 in any order.
-Scalar argument arithmetic, unsigned SUM and AVG retain their own rules.
+Signed INT64 AVG keeps the same wide numerator and a non-NULL count.
+The empty result is NULL. Otherwise the exact quotient rounds once to
+binary64 (nearest, ties to even), without an INT64 check on the numerator.
+This applies to partials, DISTINCT and window frames. Explicit casts to
+DOUBLE still round each argument before aggregation. Scalar argument
+arithmetic and unsigned aggregates retain their own rules.
 
 For floating SUM and AVG the generated loop checks all slots before updating the
 [ExactF64Sum](../expression/exact_sum.cpp) digits directly in LLVM. It uses

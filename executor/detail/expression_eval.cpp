@@ -2,6 +2,7 @@
 #include "executor/detail/expression_eval.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -39,6 +40,44 @@
 #include "type/collation.hpp"
 
 namespace tinylamb::relational_detail {
+
+double FinalizeInt128Avg(platform::Int128 total, int64_t count) noexcept {
+  if (!total) return 0.0;
+  using platform::UInt128;
+  UInt128 n = static_cast<UInt128>(total);
+  if (total < 0) n = UInt128{0} - n;
+  UInt128 d = static_cast<uint64_t>(count);
+  const auto high = static_cast<uint64_t>(n >> 64);
+  const int width = high ? 64 + std::bit_width(high)
+                         : std::bit_width(static_cast<uint64_t>(n));
+  // Normalize n/d to a 53-bit significand. For signed INT64 inputs
+  // the scaled numerator needs at most max(127, 63 + 53) bits.
+  int scale = 53 +
+              static_cast<int>(std::bit_width(static_cast<uint64_t>(count))) -
+              width;
+  if (scale >= 0)
+    n <<= scale;
+  else
+    d <<= -scale;
+  if (n >= (d << 53)) {
+    d <<= 1;
+    --scale;
+  }
+  auto significand = static_cast<uint64_t>(n / d);
+  const auto twice = (n % d) << 1;
+  if (twice > d || (twice == d && (significand & 1))) ++significand;
+  // A carry to 2^53 is exact too. No second rounding or subnormal result.
+  const double value = std::ldexp(static_cast<double>(significand), -scale);
+  return total < 0 ? -value : value;
+}
+
+void AddInt128ToExactSum(ExactF64Sum& dst, platform::Int128 total) {
+  // Each signed remainder and its power-of-two scaling are exact in binary64.
+  constexpr platform::Int128 base = platform::Int128{1} << 52;
+  for (int shift = 0; total != 0; shift += 52, total /= base) {
+    dst.Add(std::ldexp(static_cast<double>(total % base), shift));
+  }
+}
 
 namespace {
 namespace rg = std::ranges;

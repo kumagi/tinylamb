@@ -4598,16 +4598,12 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         candidate = u.Sel(u.And(valid, u.Or(first, better)), raw, old);
         break;
       }
-      case Agg::kSumDouble:
-      case Agg::kAvgDouble: {
+      case Agg::kSumDouble: {
         // Never scale an exact sum or treat a promoted pointer as a double.
         failed = u.Or(failed, u.Not(u.Eq(weight, u.I64(1))));
-        auto* bits = spec.input_is_int64
-                         ? u.b.CreateBitCast(u.b.CreateSIToFP(raw, f64), u.i64)
-                         : raw;
         auto* state = u.b.CreateIntToPtr(old, u.ptr);
         if (!spec.lazy_exact_f64) {
-          commit([&] { EmitExactAdd(u, fn, state, bits, valid); });
+          commit([&] { EmitExactAdd(u, fn, state, raw, valid); });
           break;
         }
         auto* tag = u.And(u.LoadAt(u.i8, tags, slot), I8(u, 7));
@@ -4618,7 +4614,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         CBr(u, is_exact, merge_bb, check_bb);
         SetIP(u, check_bb);
         auto* is_empty = u.Eq(tag, I8(u, 0));
-        auto* x_f = u.b.CreateBitCast(bits, f64);
+        auto* x_f = u.b.CreateBitCast(raw, f64);
         auto* cur_f = u.b.CreateBitCast(old, f64);
         auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
         auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
@@ -4626,7 +4622,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
             u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
                            u.b.CreateFSub(x_f, bb_f));
         auto* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
-        auto* cand_bits = u.Sel(is_empty, bits, sum_bits);
+        auto* cand_bits = u.Sel(is_empty, raw, sum_bits);
         auto* cand_finite = EmitIsFiniteBits(u, cand_bits);
         auto* zero_err =
             u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0));
@@ -4655,7 +4651,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           u.StoreAt(u.i8, I8(u, 3), tags, slot);
           Br(u, done_bb);
           SetIP(u, exact_bb);
-          EmitExactAdd(u, fn, state, bits, BTrue(u));
+          EmitExactAdd(u, fn, state, raw, BTrue(u));
           Br(u, done_bb);
           SetIP(u, done_bb);
         });
@@ -4708,9 +4704,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   key.reserve(specs.size() * 8 + 8);
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
-               (sp.input_is_int64 ? '1' : '0') + (sp.nullable ? '1' : '0') +
-               (sp.logical ? '1' : '0') + (sp.lazy_exact_f64 ? '1' : '0') +
-               ';');
+               (sp.nullable ? '1' : '0') + (sp.logical ? '1' : '0') +
+               (sp.lazy_exact_f64 ? '1' : '0') + ';');
   }
   auto impl = group_agg_cache.GetOrCompile(
       key,

@@ -278,6 +278,42 @@ TEST_F(CascadesRulesCoverageTest, GroupedSqlSelectsHashAndStreamAlternatives) {
   }
 }
 
+TEST_F(CascadesRulesCoverageTest, IntegerAvgKeepsWideNumeratorAcrossDistinct) {
+  Run("CREATE TABLE avg_inputs (g INT64, x INT64)");
+  Run("INSERT INTO avg_inputs VALUES "
+      "(1, 9007199254740993), (1, -9007199254740992), (1, 0), (1, 0), "
+      "(1, NULL), (2, 9223372036854775807), (2, 9223372036854775807), "
+      "(3, NULL)");
+
+  const auto paired =
+      Run("SELECT g, SUM(x), AVG(x) FROM avg_inputs WHERE g != 2 "
+          "GROUP BY g ORDER BY g");
+  const auto grouped =
+      Run("SELECT g, AVG(x), AVG(CAST(x AS FLOAT64)) "
+          "FROM avg_inputs GROUP BY g ORDER BY g");
+  const auto distinct =
+      Run("SELECT g, AVG(DISTINCT x) "
+          "FROM avg_inputs GROUP BY g ORDER BY g");
+  const auto mixed =
+      Run("SELECT g, AVG(x), COUNT(DISTINCT x) "
+          "FROM avg_inputs GROUP BY g ORDER BY g");
+
+  // The low bit survives cancellation only if rounding follows accumulation.
+  // Group 2 needs a numerator wider than an ordinary INT64 SUM result.
+  EXPECT_EQ(paired, (std::vector<Row>{Row({Value(1), Value(1), Value(0.25)}),
+                                      Row({Value(3), Value(), Value()})}));
+  EXPECT_EQ(grouped,
+            (std::vector<Row>{Row({Value(1), Value(0.25), Value(0.0)}),
+                              Row({Value(2), Value(0x1p63), Value(0x1p63)}),
+                              Row({Value(3), Value(), Value()})}));
+  EXPECT_EQ(distinct, (std::vector<Row>{Row({Value(1), Value(1.0 / 3.0)}),
+                                        Row({Value(2), Value(0x1p63)}),
+                                        Row({Value(3), Value()})}));
+  EXPECT_EQ(mixed, (std::vector<Row>{Row({Value(1), Value(0.25), Value(3)}),
+                                     Row({Value(2), Value(0x1p63), Value(1)}),
+                                     Row({Value(3), Value(), Value(0)})}));
+}
+
 TEST_F(CascadesRulesCoverageTest, OrderedDistinctSelectsSortDistinct) {
   const std::string sql = "SELECT DISTINCT e1, e2 FROM Sc3 ORDER BY e1, e2";
   const std::string plan = Explain(sql);

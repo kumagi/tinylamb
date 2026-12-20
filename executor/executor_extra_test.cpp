@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -855,6 +856,79 @@ class DrainFailingRows final : public ExecutorBase {
   size_t fail_after_{0};
   size_t emitted_{0};
 };
+
+TEST(AggregateAuditTest, IntegerAvgRoundsExactQuotientOnce) {
+  using relational_detail::FinalizeInt128Avg;
+  constexpr int64_t n = INT64_MAX;
+  constexpr platform::Int128 base = platform::Int128{1} << 53;
+  const auto midpoint = (base + 1) * n;
+
+  // One unit on either side of a binary64 tie is lost even in extended
+  // precision if the quotient is rounded before the final conversion.
+  EXPECT_EQ(FinalizeInt128Avg(midpoint - 1, n), 0x1p53);
+  EXPECT_EQ(FinalizeInt128Avg(midpoint, n), 0x1p53);
+  EXPECT_EQ(FinalizeInt128Avg(midpoint + 1, n), 0x1p53 + 2);
+  EXPECT_EQ(FinalizeInt128Avg(-midpoint - 1, n), -0x1p53 - 2);
+  EXPECT_EQ(FinalizeInt128Avg(base + 3, 1), 0x1p53 + 4);
+  EXPECT_EQ(FinalizeInt128Avg(platform::Int128{INT64_MIN} * n, n), -0x1p63);
+  EXPECT_EQ(FinalizeInt128Avg(1, n), 0x1p-63);
+  EXPECT_EQ(FinalizeInt128Avg(0, n), 0.0);
+}
+
+TEST(AggregateAuditTest, IntegerAvgRetainsExactPartialNumerator) {
+  const auto avg =
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v"));
+  using Acc = relational_detail::AggregateAccumulator;
+  const auto* expression = &avg->AsAggregateExpression();
+  Acc left(expression), right(expression), restored(expression);
+  constexpr int64_t large = int64_t{1} << 53;
+  ASSERT_EQ(left.Add(Value(large + 1)), Status::kSuccess);
+  ASSERT_EQ(left.Add(Value()), Status::kSuccess);
+  ASSERT_EQ(right.Add(Value(-large)), Status::kSuccess);
+
+  std::string bytes;
+  ASSERT_EQ(left.SerializePartialState(&bytes), Status::kSuccess);
+  std::string_view input(bytes);
+  ASSERT_EQ(restored.MergeSerializedPartialState(&input), Status::kSuccess);
+  ASSERT_EQ(restored.Merge(right), Status::kSuccess);
+  const auto result = restored.TryFinish();
+
+  EXPECT_TRUE(input.empty());
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_EQ(result.Value(), Value(0.5));
+}
+
+TEST(AggregateAuditTest, IntegerAvgMergedWithFloatingPartialKeepsLowBits) {
+  const auto avg =
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v"));
+  using Acc = relational_detail::AggregateAccumulator;
+  const auto* expression = &avg->AsAggregateExpression();
+  constexpr int64_t large = int64_t{1} << 53;
+  Acc integers(expression), floating(expression);
+  ASSERT_EQ(integers.Add(Value(large + 1)), Status::kSuccess);
+  ASSERT_EQ(floating.Add(Value(-static_cast<double>(large))), Status::kSuccess);
+
+  ASSERT_EQ(floating.Merge(integers), Status::kSuccess);
+  const auto result = floating.TryFinish();
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_EQ(result.Value(), Value(0.5));
+}
+
+TEST(AggregateAuditTest, IntegerAvgDistinctFinalizesOnlyAfterDivision) {
+  const AggregateExpression avg(AggregationType::kAvg, ColumnValueExp("v"),
+                                true);
+  relational_detail::AggregateAccumulator state(&avg);
+  constexpr int64_t large = int64_t{1} << 53;
+
+  for (const int64_t value : {large + 1, large + 1, -large}) {
+    ASSERT_EQ(state.Add(Value(value)), Status::kSuccess);
+  }
+  const auto result = state.TryFinish();
+
+  ASSERT_TRUE(result.HasValue());
+  EXPECT_EQ(result.Value(), Value(0.5));
+}
 
 TEST(AggregateAuditTest, MixedSignedUnsignedSumsKeepBothPartialTotals) {
   const auto sum =

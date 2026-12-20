@@ -20,6 +20,7 @@
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
@@ -27,7 +28,6 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
-#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/lamb_stage_arena.hpp"
@@ -190,35 +190,20 @@ Status AccumulateDirectColumnCell(const AggregateExpression* agg, AggAcc* state,
     return Status::kSuccess;
   }
   if (!col.IsHeterogeneous()) {
-    if (agg_type == AT::kSum) {
+    if (agg_type == AT::kSum || agg_type == AT::kAvg) {
       if (col.Type() == VT::kInt64 && !col.IsUnsigned() &&
-          !state->sum_is_uint64 && !state->total_is_double &&
+          !state->sum_is_uint64 &&
+          (agg_type == AT::kAvg || !state->total_is_double) &&
           !state->total_is_numeric && col.IntegerData().size() > r) {
         return state->AddSignedSum(col.IntegerData()[r]);
       }
       if (col.Type() == VT::kDouble && col.DoubleData().size() > r) {
         const double v = col.DoubleData()[r];
-        if (std::isinf(v)) {
+        if (agg_type == AT::kSum && std::isinf(v)) {
           state->sum_saw_infinite_input_ = true;
         }
         state->Floating().Add(v);
         state->total_is_double = true;
-        state->count += 1;
-        return Status::kSuccess;
-      }
-    } else if (agg_type == AT::kAvg) {
-      if (col.Type() == VT::kDouble && col.DoubleData().size() > r) {
-        state->Floating().Add(col.DoubleData()[r]);
-        state->count += 1;
-        return Status::kSuccess;
-      }
-      if ((col.Type() == VT::kInt64 || col.Type() == VT::kDate) &&
-          col.IntegerData().size() > r) {
-        const int64_t raw = col.IntegerData()[r];
-        const bool is_unsigned = col.IsUnsigned() && col.Type() == VT::kInt64;
-        state->Floating().Add(
-            is_unsigned ? static_cast<double>(static_cast<uint64_t>(raw))
-                        : static_cast<double>(raw));
         state->count += 1;
         return Status::kSuccess;
       }
@@ -566,8 +551,8 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
     const auto i = updates.empty() ? index : updates[index];
     if (!aggs[i]) continue;
     const auto op = aggs[i]->GetType();
-    if (op == AT::kAvg ||
-        (op == AT::kSum && (types.empty() || types[i] != VT::kInt64)))
+    if ((op == AT::kAvg || op == AT::kSum) &&
+        (types.empty() || types[i] != VT::kInt64))
       bytes += kSumStorageBytes;
   }
   return bytes;
@@ -749,39 +734,6 @@ struct BufferedRowSpillSink {
   }
 };
 
-std::optional<int> ResolveDirectAggChildOffset(const AggregateExpression* agg,
-                                               const Schema& input_schema,
-                                               bool allow_unsigned) {
-  if (agg == nullptr || agg->Child() == nullptr) {
-    return std::nullopt;
-  }
-  const ExpressionBase* child = agg->Child().get();
-  if (child->Type() == TypeTag::kColumnValue) {
-    const int off = input_schema.Offset(child->AsColumnValue().GetColumnName());
-    return off >= 0 ? std::optional<int>(off) : std::nullopt;
-  }
-  if (agg->GetType() == AT::kAvg && child->Type() == TypeTag::kCastExp) {
-    const auto* cast = dynamic_cast<const CastExpression*>(child);
-    if (cast != nullptr && cast->TargetValueType() == VT::kDouble &&
-        cast->Child() != nullptr &&
-        cast->Child()->Type() == TypeTag::kColumnValue) {
-      const int off =
-          input_schema.Offset(cast->Child()->AsColumnValue().GetColumnName());
-      if (off >= 0 && std::cmp_less(off, input_schema.ColumnCount())) {
-        const Column& col_def =
-            input_schema.GetColumn(static_cast<size_t>(off));
-        const ValueType vt = col_def.Type();
-        if ((vt == VT::kInt64 && !col_def.IsBool() &&
-             (allow_unsigned || !col_def.IsUnsigned())) ||
-            vt == VT::kDouble) {
-          return off;
-        }
-      }
-    }
-  }
-  return std::nullopt;
-}
-
 StatusOr<bool> TryBulkAccumulateColumn(
     const AggregateExpression* agg, AggAcc* state,
     const AggregateInputView& col, size_t n,
@@ -838,9 +790,11 @@ StatusOr<bool> TryBulkAccumulateColumn(
   const auto& null_bitmap = col.nulls;
 
   switch (agg_type) {
-    case AT::kSum: {
+    case AT::kSum:
+    case AT::kAvg: {
       if (col.col_type == VT::kInt64 && !col.is_unsigned &&
-          !state->sum_is_uint64 && !state->total_is_double &&
+          !state->sum_is_uint64 &&
+          (agg_type == AT::kAvg || !state->total_is_double) &&
           !state->total_is_numeric) {
         if (!col.i64) {
           return false;
@@ -872,35 +826,9 @@ StatusOr<bool> TryBulkAccumulateColumn(
                            [&col](size_t i) { return col.DoubleAt(i); });
         if (before != state->count) {
           state->total_is_double = true;
-          state->sum_saw_infinite_input_ = state->total->InfiniteInput();
+          if (agg_type == AT::kSum)
+            state->sum_saw_infinite_input_ = state->total->InfiniteInput();
         }
-        return true;
-      }
-      return false;
-    }
-
-    case AT::kAvg: {
-      if (col.col_type == VT::kDouble) {
-        if (!col.f64) {
-          return false;
-        }
-        AccumulateFloating(col, n, has_nulls, selected, state,
-                           [&col](size_t i) { return col.DoubleAt(i); });
-        return true;
-      }
-      if (col.col_type == VT::kInt64 || col.col_type == VT::kDate) {
-        if (!col.i64) {
-          return false;
-        }
-        const int64_t* data = col.i64;
-        const bool is_unsigned = col.is_unsigned && col.col_type == VT::kInt64;
-        AccumulateFloating(
-            col, n, has_nulls, selected, state,
-            [data, is_unsigned](size_t i) noexcept -> double {
-              return is_unsigned
-                         ? static_cast<double>(static_cast<uint64_t>(data[i]))
-                         : static_cast<double>(data[i]);
-            });
         return true;
       }
       return false;
@@ -1013,8 +941,7 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
         static_cast<int64_t>(selected.empty() ? n : selected.size());
     return true;
   }
-  const std::optional<int> off =
-      ResolveDirectAggChildOffset(agg, input_schema, /*allow_unsigned=*/true);
+  const auto off = ResolveColumnSlot(agg->Child(), input_schema);
   if (!off.has_value() || static_cast<size_t>(*off) >= input.ColumnCount()) {
     return false;
   }
@@ -1024,11 +951,6 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
     selected = input.Selection();
   }
   if (col.Size() != input.PhysicalSize() || col.IsHeterogeneous()) {
-    return false;
-  }
-  if (agg->Child() != nullptr && agg->Child()->Type() == TypeTag::kCastExp &&
-      col.Type() != VT::kNull && col.Type() != VT::kInt64 &&
-      col.Type() != VT::kDouble) {
     return false;
   }
   return TryBulkAccumulateColumn(agg, state, AggregateInputView::Borrow(col), n,
@@ -3095,8 +3017,7 @@ struct OocGroupAggSink::CompactState {
         if (slot.count == 0) {
           return Value();
         }
-        return Value(SlotAsDouble(slot, kind) /
-                     static_cast<double>(slot.count));
+        return Value(SlotAverage(slot, kind));
       case AT::kSum:
         if (slot.count == 0 || kind == kKindEmpty) {
           return Value();
@@ -3187,7 +3108,12 @@ struct OocGroupAggSink::CompactState {
       return Status::kSuccess;
     }
     const uint8_t dk = *dst_meta & kKindMask;
-    if (sk == kKindExact || dk == kKindExact) {
+    // Workers can latch different input types for a dynamically typed
+    // column. Preserve the low integer bits until after cancellation.
+    const bool mixed_avg =
+        t == AT::kAvg && ((dk == kKindInt64 && sk == kKindDouble) ||
+                          (sk == kKindInt64 && dk == kKindDouble));
+    if (sk == kKindExact || dk == kKindExact || mixed_avg) {
       if (dk == kKindEmpty && sk == kKindExact) {
         auto& sum = sums.emplace_back(*src.exact);
         dst->exact = &sum;
@@ -3198,7 +3124,10 @@ struct OocGroupAggSink::CompactState {
       if (dk != kKindExact) {
         auto& sum = sums.emplace_back();
         if (dk == kKindInt64) {
-          sum.Add(static_cast<double>(dst->IntTotal()));
+          if (t == AT::kAvg)
+            relational_detail::AddInt128ToExactSum(sum, dst->IntTotal());
+          else
+            sum.Add(static_cast<double>(dst->IntTotal()));
         } else if (dk == kKindDouble) {
           sum.Add(dst->f64);
         }
@@ -3209,6 +3138,8 @@ struct OocGroupAggSink::CompactState {
         dst->exact->Merge(*src.exact);
       } else if (sk == kKindDouble) {
         dst->exact->Add(src.f64);
+      } else if (t == AT::kAvg) {
+        relational_detail::AddInt128ToExactSum(*dst->exact, src.IntTotal());
       } else {
         dst->exact->Add(static_cast<double>(src.IntTotal()));
       }
@@ -3223,7 +3154,7 @@ struct OocGroupAggSink::CompactState {
     switch (t) {
       case AT::kSum:
       case AT::kAvg:
-        if (dk == kKindDouble || sk == kKindDouble || t == AT::kAvg) {
+        if (dk == kKindDouble || sk == kKindDouble) {
           const double dval = (dk == kKindDouble)
                                   ? dst->f64
                                   : static_cast<double>(dst->IntTotal());
@@ -3381,11 +3312,11 @@ struct OocGroupAggSink::CompactState {
         if (kind == kKindInt64) acc.int_total = slot.IntTotal();
         if (kind == kKindDouble) {
           acc.Floating().Add(slot.f64);
-          acc.total_is_double = agg->GetType() == AT::kSum;
+          acc.total_is_double = true;
         }
         if (kind == kKindExact) {
           acc.Floating() = *slot.exact;
-          acc.total_is_double = agg->GetType() == AT::kSum;
+          acc.total_is_double = true;
           acc.sum_saw_infinite_input_ = slot.exact->InfiniteInput();
         }
         return acc.SerializePartialState(dst);
@@ -3509,6 +3440,13 @@ struct OocGroupAggSink::CompactState {
     return (kind == kKindDouble) ? s.f64 : static_cast<double>(s.value);
   }
 
+  [[nodiscard]] static double SlotAverage(const CompactAggSlot& slot,
+                                          uint8_t kind) noexcept {
+    if (kind == kKindInt64)
+      return relational_detail::FinalizeInt128Avg(slot.IntTotal(), slot.count);
+    return SlotAsDouble(slot, kind) / static_cast<double>(slot.count);
+  }
+
   Status EmitChunkForGids(PipelineContext* ctx,
                           const std::vector<const AggregateExpression*>& aggs,
                           const Schema& output_schema,
@@ -3624,9 +3562,7 @@ struct OocGroupAggSink::CompactState {
               const CompactAggSlot& s = slots[idx];
               const uint8_t kind = slot_meta[idx] & kKindMask;
               null_buf[i] = s.count == 0 ? 1U : 0U;
-              dbl_buf[i] = s.count == 0 ? 0.0
-                                        : SlotAsDouble(s, kind) /
-                                              static_cast<double>(s.count);
+              dbl_buf[i] = s.count == 0 ? 0.0 : SlotAverage(s, kind);
               any_valid |= (s.count != 0);
             }
             if (!any_valid) {
@@ -3858,10 +3794,8 @@ struct OocGroupAggSink::CompactState {
             }
             break;
           }
-          const double va =
-              SlotAsDouble(sa, ma & kKindMask) / static_cast<double>(sa.count);
-          const double vb =
-              SlotAsDouble(sb, mb & kKindMask) / static_cast<double>(sb.count);
+          const double va = SlotAverage(sa, ma & kKindMask);
+          const double vb = SlotAverage(sb, mb & kKindMask);
           if (const int c = cmp_f64(va, vb, tk.ascending); c != 0) {
             return c;
           }
@@ -4147,16 +4081,9 @@ void OocGroupAggSink::BindAggregateInputs() {
       agg_direct_slots_[ai].is_count_star = true;
       continue;
     }
-    if (const std::optional<int> off = ResolveDirectAggChildOffset(
-            agg, input_schema_, /*allow_unsigned=*/false);
-        off.has_value() &&
-        std::cmp_less_equal(
-            *off,
-            std::numeric_limits<slot_t>::
-                max())) {  // NOLINT(modernize-use-integer-sign-comparison)
-      agg_direct_slots_[ai].child_slot = static_cast<slot_t>(*off);
-      continue;
-    }
+    // Explicit casts must round before AVG updates its numerator.
+    agg_direct_slots_[ai].child_slot =
+        ResolveColumnSlot(agg->Child(), input_schema_);
   }
 }
 
@@ -4623,6 +4550,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
         case AT::kCount:
           break;
         case AT::kSum:
+        case AT::kAvg:
           if (kind == CompactState::kKindInt64) {
             dst->int_total = slot.IntTotal();
           } else if (kind == CompactState::kKindDouble) {
@@ -4632,15 +4560,6 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
             dst->Floating() = *slot.exact;
             dst->total_is_double = true;
             dst->sum_saw_infinite_input_ = slot.exact->InfiniteInput();
-          }
-          break;
-        case AT::kAvg:
-          if (slot.count) {
-            if (kind == CompactState::kKindExact) {
-              dst->Floating() = *slot.exact;
-            } else if (kind == CompactState::kKindDouble) {
-              dst->Floating().Add(slot.f64);
-            }
           }
           break;
         case AT::kMin:
@@ -4988,8 +4907,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           ctype == VT::kInt64 || (is_min_max && ctype == VT::kDate);
       if (!(int_ok && v.i64) && !(ctype == VT::kDouble && v.f64))
         return demote();
-      if (v.agg_type != AT::kAvg &&
-          compact_->agg_expected_types[a] != VT::kNull &&
+      if (compact_->agg_expected_types[a] != VT::kNull &&
           compact_->agg_expected_types[a] != ctype) {
         return demote();
       }
@@ -5010,6 +4928,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       if (aggregates_[a] != nullptr && !compact_agg_views_[a].is_count_star &&
           !compact_agg_views_[a].all_null &&
           (compact_agg_views_[a].agg_type == AT::kSum ||
+           compact_agg_views_[a].agg_type == AT::kAvg ||
            compact_agg_views_[a].agg_type == AT::kMin ||
            compact_agg_views_[a].agg_type == AT::kMax) &&
           compact_->agg_expected_types[a] == VT::kNull) {
@@ -5125,6 +5044,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             slot.count += weight;
             break;
           case AT::kSum:
+          case AT::kAvg:
             if (av.i64 != nullptr) {
               slot.SetIntTotal(static_cast<platform::Int128>(av.i64[r]) *
                                    weight +
@@ -5133,12 +5053,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               slot.count += weight;
               break;
             }
-            [[fallthrough]];
-          case AT::kAvg:
             for (uint32_t k = 0; k < weight; ++k)
-              CompactState::AddDoubleExactLazy(
-                  &slot, &meta, &compact_->sums,
-                  av.f64 ? av.DoubleAt(r) : static_cast<double>(av.i64[r]));
+              CompactState::AddDoubleExactLazy(&slot, &meta, &compact_->sums,
+                                               av.DoubleAt(r));
             break;
           case AT::kMin:
           case AT::kMax: {
@@ -5223,7 +5140,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           specs[a] = {.kind = JitStageAggKind::kCountExpr,
                       .nullable = av.has_nulls};
           col_vals[a] = nullptr;
-        } else if (av.agg_type == AT::kSum) {
+        } else if (av.agg_type == AT::kSum || av.agg_type == AT::kAvg) {
           if (av.i64 != nullptr) {
             specs[a] = {.kind = JitStageAggKind::kSumInt64,
                         .meta_kind_byte = CompactState::kKindInt64,
@@ -5232,25 +5149,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           } else if (av.f64 != nullptr) {
             specs[a] = {.kind = JitStageAggKind::kSumDouble,
                         .meta_kind_byte = CompactState::kKindDouble,
-                        .nullable = av.has_nulls,
-                        .lazy_exact_f64 = true};
-            col_vals[a] = reinterpret_cast<const int64_t*>(av.f64);
-          } else {
-            can_jit = false;
-            break;
-          }
-        } else if (av.agg_type == AT::kAvg) {
-          if (av.i64 != nullptr) {
-            specs[a] = {.kind = JitStageAggKind::kAvgDouble,
-                        .meta_kind_byte = CompactState::kKindDouble,
-                        .input_is_int64 = true,
-                        .nullable = av.has_nulls,
-                        .lazy_exact_f64 = true};
-            col_vals[a] = av.i64;
-          } else if (av.f64 != nullptr) {
-            specs[a] = {.kind = JitStageAggKind::kAvgDouble,
-                        .meta_kind_byte = CompactState::kKindDouble,
-                        .input_is_int64 = false,
                         .nullable = av.has_nulls,
                         .lazy_exact_f64 = true};
             col_vals[a] = reinterpret_cast<const int64_t*>(av.f64);
