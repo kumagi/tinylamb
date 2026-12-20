@@ -6,6 +6,109 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Columnar hash builds, predicate binding and LambIR builtins
+
+Thunder, native TPC-H SF1, `9ce0eb7b` → `6851e0f1`. CPUs 0–7,
+ABBA and BAAB. Each process ran Q1–22 four times. Discard the first
+round and sum the 22 medians of 12 warm samples each, including result
+collection and subtracting prepare. Ratios use candidate over baseline.
+Drop-1 excludes the largest speedup. Other cores ran OOC tests and the
+host was trimming the filesystem during these runs.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2232.81 → 1905.97 | 0.9006 | 0.9342 | 1.0028 | 18 | 0.9222 | 1482572 → 1403836 |
+| 8 | 383.18 → 372.43 | 0.9642 | 0.9771 | 1.0179 | 17 | 0.9713 | 1444436 → 1440916 |
+
+Both orders passed `bench_gate.py` with zero result differences and zero
+reported spill. The runner reports peak RSS without a synchronized
+tracked-memory sample. The 8T speedup over 1T went from 5.83× to 5.12×.
+Q12 at 8T regressed 3.4% and Q21 regressed 2.8%. The six SQL session
+cases from `roadmap_bench.py` gave total ratios 1.01 and 0.99 at 1T,
+0.97 and 0.94 at 8T. Scan/filter/aggregate at 1T slowed in both orders
+(1.12 and 1.05).
+
+In the last round of the first pair, row conversions fell from 2,156,615
+to 59,357 at 1T and from 133,775 to 41,725 at 8T. Q9 at 1T fell from
+400,571 to 175 conversions and from 329.86 to 180.29 ms. At 8T Q4 fell
+from 52,871 to 5 conversions. The 8T profile counted 169 LLVM stages.
+An intermediate build at `fbf64a9b` failed the reverse 8T gate during
+concurrent builds. Subsequent changes avoided a redundant composite
+filter and enabled unmatched anti probe batches.
+
+Separate SF1 lineitem checks at `ab2882d6` before the spill retry and
+collation fixes used six warm samples per side. The three TRIM variants
+together took 3842.87 → 522.75 ms at 1T and 629.27 → 71.90 ms at 8T.
+The bitwise expressions took 1478.99 → 42.33 and 211.24 → 6.48 ms.
+Both checks returned matching results.
+
+### Native comparison with DuckDB 1.5.5
+
+Separate `benchmark/comparison/tpch.py` run with two warmups and seven
+samples per query. Compare the sum of query medians including prepare
+on both sides. All 22 nonempty answers matched at each thread count
+under the duplicate-sensitive multiset comparison. It ignores ordering
+and uses relative 1e-9 and absolute 1e-7 floating point tolerances.
+
+| Threads | TinyLamb ms | DuckDB ms | Geo | Median | p90 | Wins /22 | Drop-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1751.13 | 1662.97 | 1.4860 | 1.5342 | 2.5456 | 3 | 1.6179 |
+| 8 | 348.64 | 385.23 | 1.0631 | 1.1727 | 1.8839 | 6 | 1.1313 |
+
+Q21 contributed 89.04 ms of savings at 8T. Excluding Q21 gives
+312.62 vs 260.17 ms. Q20 had the largest deficit at both thread counts,
+113.8 vs 31.8 ms and 24.0 vs 8.6 ms.
+
+### Repeat after filesystem maintenance
+
+Repeat both comparisons on the same binaries after the complete CTest
+run, with OOC campaigns on separate cores. Prefer these measurements.
+All four A/B gates across both runs passed. The repeat had zero result
+differences and zero reported spill. The six SQL session cases gave
+total ratios 1.01 and 1.00 at 1T and 0.97 in both orders at 8T.
+
+| Threads | Total execution ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2127.01 → 1796.67 | 0.8891 | 0.9205 | 0.9922 | 21 | 0.9099 | 1482972 → 1403420 |
+| 8 | 356.13 → 349.01 | 0.9715 | 0.9879 | 1.0159 | 15 | 0.9771 | 1442196 → 1438072 |
+
+The 1T to 8T speedup went from 5.97× to 5.15×. Q9 took 309.33 →
+169.46 ms at 1T. Q1 regressed 1.8% at 1T and 2.2% at 8T.
+
+| Threads | TinyLamb ms | DuckDB ms | Geo | Median | p90 | Wins /22 | Drop-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1721.69 | 1624.39 | 1.5001 | 1.5631 | 2.5407 | 3 | 1.6347 |
+| 8 | 330.58 | 367.15 | 1.0588 | 1.1720 | 1.9546 | 6 | 1.1293 |
+
+All queries matched again. Excluding Q21 gives 298.20 vs 248.75 ms
+at 8T. Q20 took 23.9 vs 8.6 ms. In the paired 8T profiles its pipeline
+ending in HashAggregate took a median 20.91 ms with 6.74 ms in finish.
+The corresponding Q1 and Q18 pipelines took 28.46 and 23.59 ms with
+0.06 and 5.22 ms in finish. These stage times include upstream work.
+
+### Validation
+
+LLVM CTest excluding scale passed 6897 tests with 3 skips on a clean
+rerun. The first attempt had five failures during filesystem maintenance.
+All five also passed with a tmpfs working directory and unchanged limits.
+The LLVM-off selection passed 488 with 86 skips. All six lints passed.
+Five-minute libFuzzer campaigns completed 2360 expression, 1529 plan
+cache, 1799 Griffin and 188 SQL oracle runs. The OOC target exceeded
+90 seconds on empty input during maintenance. It replayed in 27 seconds
+on tmpfs, where a new campaign completed 16 runs. The earlier two-byte
+input `27 0a` still exceeded 90 seconds and completed separately in
+154 seconds with instrumentation.
+
+Five 30-minute native OOC campaigns completed 319, 181, 600, 474 and
+534 sessions respectively with zero worker errors. The final campaign
+hit the 120-second operation timeout at seed 1283, a 160-point memory
+failure sweep over a three-table join. The same trace exceeded the
+limit on a pre-change binary. A separate diagnostic run completed the
+full trace in 198.55 seconds without a result discrepancy. Keep this
+timeout open. Intermediate timeouts on seeds 148, 207, 227, 232, 755
+and 958 replayed within the limit on the final binary, although seed
+232 also exceeded it under load.
+
 ## 2026-12-21 — Cumulative LambIR stages, scan binding and row cache retirement
 
 Native TPC-H SF1 on Thunder, `6fb9896c` → `3446ade2`, CPUs 0–7.
