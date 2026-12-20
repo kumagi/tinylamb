@@ -2592,6 +2592,52 @@ TEST(CascadesTest, DistinctEagerOverJoinSkipsNonUniqueSide) {
   EXPECT_FALSE(search.AppliedRuleNames().contains("distinct_eager_over_join"));
 }
 
+TEST(CascadesTest, UnionBranchTopNUsesProjectedKeys) {
+  Memo memo;
+  const GroupId scan = memo.Build({"t"});
+  const GroupId branch = memo.EnsureDerivedGroup({"t"}, "branch");
+  const auto raw = ColumnValueExp("t.a");
+  const auto computed = BinaryExpressionExp(raw, BinaryOperation::kAdd,
+                                            ConstantValueExp(Value(1)));
+  ASSERT_TRUE(memo.AddExpression(
+      branch, LogicalExpression{
+                  .operation = LogicalOperator::kProjection,
+                  .children = {scan},
+                  .target_list = {NamedExpression("renamed", raw),
+                                  NamedExpression("computed", computed)}}));
+  const auto un = memo.EnsureDerivedGroup({"t"}, "union");
+  ASSERT_TRUE(memo.AddExpression(
+      un, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                            .children = {branch, branch}}));
+  const auto top = memo.EnsureDerivedGroup({"t"}, "top");
+  ASSERT_TRUE(memo.AddExpression(
+      top, LogicalExpression{
+               .operation = LogicalOperator::kTopN,
+               .children = {un},
+               .target_list = {NamedExpression("", ColumnValueExp("computed")),
+                               NamedExpression("", ColumnValueExp("renamed"))},
+               .sort_ascending = {false, true},
+               .limit_count = 3}));
+  SearchEngine search(std::move(memo), RuleSet::Default());
+
+  search.Explore(top);
+
+  size_t checked = 0;
+  for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
+    const Group& g = search.GetMemo().Get(i);
+    if (!g.tag.starts_with("topn_union_child:")) continue;
+    for (const auto& e : g.expressions) {
+      if (e.operation != LogicalOperator::kTopN || e.children.front() != branch)
+        continue;
+      ASSERT_EQ(e.target_list.size(), 2);
+      EXPECT_EQ(e.target_list[0].expression->ToString(), "computed");
+      EXPECT_EQ(e.target_list[1].expression->ToString(), "renamed");
+      ++checked;
+    }
+  }
+  EXPECT_GT(checked, 0);
+}
+
 TEST(CascadesTest, TopNPushThroughUnionAllCapsBranches) {
   Memo memo;
   (void)memo.Build({"t"});

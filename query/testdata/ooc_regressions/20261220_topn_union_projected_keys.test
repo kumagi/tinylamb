@@ -1,0 +1,9 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1109
+-- profile: pool=262144 columnar=0 opmem=65536 spill=0 temp=1379328 route=0
+-- failure: reference execution (every memory knob relaxed) failed [limit+orderby] | stream: InvalidArgument :: reference execution (every memory knob relaxed) failed [limit+orderby]: SELECT k AS c1, t AS c2, t AS c3 FROM t0 WHERE (t IS NULL OR v IS NULL) ORDER BY MOD(k, 9) DESC, v * -1 NULLS LAST, k LIMIT 7 |   stream: InvalidArgument: column t0.k not found column t0.k not found
+create t0 2 3 16 3 2 0
+ins_bulk t0 1 4808 308
+commit
+analyze t0
+q ord=1 heavy=0 take=-1 nv=2 vs=290465269 ex=1 snap=0 :: SELECT k AS c1, t AS c2, t AS c3 FROM t0 WHERE (t IS NULL OR v IS NULL) ORDER BY MOD(k, 9) DESC, v * -1 NULLS LAST, k LIMIT 7

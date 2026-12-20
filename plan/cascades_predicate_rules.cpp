@@ -626,6 +626,22 @@ void CopyChildGroupAlternatives(Memo& memo, GroupId dest, GroupId src) {
 std::optional<std::vector<NamedExpression>> BranchOutputColumns(
     const Memo& memo, const Group& branch) {
   for (const LE& be : branch.expressions) {
+    // Operators pushed into a set operation still run above each projection.
+    // Refer to its outputs, leaving substitution to projection pushdown.
+    if (be.operation == Op::kProjection && !be.target_list.empty()) {
+      if (be.output_schema.ColumnCount() == be.target_list.size())
+        return SchemaToTargets(be.output_schema);
+      TVec outputs = be.target_list;
+      for (size_t i = 0; i < outputs.size(); ++i) {
+        auto& out = outputs[i];
+        if (out.name.empty()) {
+          if (IsCol(out.expression)) continue;
+          out.name = "$col" + std::to_string(i);
+        }
+        out.expression = ColumnValueExp(out.name);
+      }
+      return outputs;
+    }
     if (!be.target_list.empty() || be.output_schema.ColumnCount() > 0) {
       return !be.target_list.empty() ? be.target_list
                                      : SchemaToTargets(be.output_schema);
