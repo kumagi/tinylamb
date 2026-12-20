@@ -6,6 +6,60 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — LambIR Wave 0 signed integer AVG baseline
+
+Thunder, native TPC-H SF1, execution changes through `b33f69fc`,
+recorded at `edf829e7` (binary SHA-256 prefix `90249cc51d1c`).
+DuckDB 1.5.5. CPUs 0–7, two warmups and seven repetitions per query,
+`benchmark/comparison/tpch.py --profile`. Each query matched as a
+duplicate-sensitive multiset with exact integers and NULLs, relative
+float tolerance 1e-9 and absolute tolerance 1e-7. Order was not checked.
+The separate OOC campaign was pinned to other physical cores. This is a
+working baseline under shared host load. Repeat on an idle host before
+drawing regression conclusions.
+
+Times below are median milliseconds, summed across queries in the total.
+Exec subtracts TinyLamb prepare time within each repetition. DuckDB did
+not report prepare separately, so wins and ratios use native warm times
+through result EOF on both engines.
+
+| Threads | Exec | Native | DuckDB | Wins | Geomean ratio | Median ratio | p90 | Geomean without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1751.31 | 1755.98 | 1665.61 | 5/22 | 1.408 | 1.514 | 2.590 | 1.527 |
+| 8 | 329.95 | 334.11 | 368.78 | 6/22 | 1.068 | 1.144 | 2.003 | 1.134 |
+
+| Query | Exec 1T | Native 1T | DuckDB 1T | Exec 8T | Native 8T | DuckDB 8T |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 197.59 | 197.71 | 125.76 | 26.99 | 27.13 | 18.20 |
+| Q2 | 5.86 | 6.02 | 7.66 | 1.77 | 1.91 | 4.49 |
+| Q3 | 56.17 | 56.38 | 36.25 | 10.62 | 10.74 | 8.70 |
+| Q4 | 62.29 | 62.38 | 31.06 | 12.49 | 12.58 | 8.36 |
+| Q5 | 72.98 | 73.15 | 40.80 | 12.10 | 12.25 | 8.64 |
+| Q6 | 34.86 | 34.98 | 26.29 | 4.72 | 4.82 | 4.12 |
+| Q7 | 81.76 | 81.97 | 47.74 | 11.61 | 11.79 | 10.67 |
+| Q8 | 64.12 | 64.30 | 32.94 | 11.25 | 11.43 | 9.11 |
+| Q9 | 163.60 | 163.79 | 121.97 | 33.61 | 33.79 | 31.15 |
+| Q10 | 112.74 | 112.91 | 58.65 | 20.01 | 20.19 | 18.01 |
+| Q11 | 6.38 | 6.48 | 4.58 | 1.56 | 1.65 | 2.00 |
+| Q12 | 85.91 | 86.09 | 33.24 | 12.61 | 12.78 | 6.33 |
+| Q13 | 117.61 | 117.73 | 96.32 | 26.92 | 27.04 | 27.72 |
+| Q14 | 46.14 | 46.28 | 47.27 | 7.32 | 7.43 | 7.40 |
+| Q15 | 31.60 | 32.91 | 36.76 | 8.01 | 9.20 | 4.59 |
+| Q16 | 53.75 | 54.04 | 31.80 | 16.92 | 17.10 | 12.59 |
+| Q17 | 42.79 | 42.90 | 29.13 | 6.78 | 6.87 | 6.29 |
+| Q18 | 160.42 | 160.56 | 120.29 | 31.95 | 32.08 | 25.15 |
+| Q19 | 45.74 | 45.95 | 61.31 | 6.54 | 6.71 | 15.58 |
+| Q20 | 106.80 | 106.97 | 31.69 | 22.82 | 23.00 | 8.85 |
+| Q21 | 159.01 | 159.20 | 628.36 | 36.36 | 36.55 | 119.23 |
+| Q22 | 43.19 | 43.27 | 15.75 | 7.00 | 7.08 | 11.60 |
+
+Q21 accounts for the 8T total win. Excluding Q21, the native totals
+were 297.56 vs 249.55 ms. Q20 had the largest absolute loss at both
+thread counts. Profile logs showed zero spill bytes and recorded
+17,082 / 16,555 selection JIT batches and 99 / 99 projection JIT
+batches for 1T / 8T. The runs establish neither full JIT coverage
+nor a causal effect of the AVG fix.
+
 ## 2026-12-21 — Nullable XOR and cumulative LambIR results
 
 Thunder, `1cf27d61`. The stage verifier now accepts XOR over two
