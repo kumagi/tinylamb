@@ -31,6 +31,7 @@
 #include "common/join_hash.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
@@ -475,9 +476,10 @@ struct JitInt64Kernels::Impl {
   PackedFn packed_selection{};
   array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
-  bool needs_literals{};
+  bool filter_needs_literals{};
   bool needs_arena{};
-  size_t output_count{};
+  ProcessMemoryCharge output_charge{MemoryPoolKind::kColumnar};
+  vector<uint8_t> output_needs_literals;
   bool filtered{};
   double compile_ms{0};
 };
@@ -795,21 +797,25 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
           if (!impl->packed_selection) return nullptr;
           impl->column_count = layouts.size();
           std::copy(layouts.begin(), layouts.end(), impl->layouts.begin());
-          for (const auto& inst : filter->code)
-            impl->needs_literals |= inst.kind == LambScalar::Kind::kLiteral ||
-                                    inst.kind == LambScalar::Kind::kInSet;
         } else {
           impl->stage = jit->Lookup<StageFn>(sym);
           if (!impl->stage) return nullptr;
         }
         impl->jit = std::move(jit);
         impl->needs_arena = needs_arena;
-        impl->output_count = programs.size();
+        impl->filter_needs_literals = filter && filter->NeedsQueryFrame();
+        impl->output_needs_literals.reserve(programs.size());
+        if (!impl->output_charge.TryAdd(impl->output_needs_literals.capacity()))
+          return nullptr;
+        for (const auto* program : programs)
+          impl->output_needs_literals.push_back(program->NeedsQueryFrame());
         impl->filtered = filter != nullptr;
         impl->compile_ms = ElapsedMs(t0);
         return impl;
       },
-      [](const KernelImplPtr& p) { return p->jit->ChargedBytes(); }));
+      [](const KernelImplPtr& p) {
+        return p->jit->ChargedBytes() + p->output_charge.Bytes();
+      }));
 }
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -821,7 +827,8 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
       columns.size() != impl_->column_count)
     return UINT64_MAX;
   if (!count) return 0;
-  if (!logical || (impl_->needs_literals && !literals)) return UINT64_MAX;
+  if (!logical || (impl_->filter_needs_literals && !literals))
+    return UINT64_MAX;
   array<Impl::PackedColumn, kMaxJitCols> args;
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& [codes, first_row, nulls, base, dictionary] = columns[i];
@@ -849,7 +856,7 @@ uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const uint32_t* selection,
                                        uint64_t count, uint32_t* logical_rows,
                                        LambStageArena* arena) const noexcept {
-  CHECK_MSG(impl_ && impl_->stage && !impl_->output_count,
+  CHECK_MSG(impl_ && impl_->stage && impl_->output_needs_literals.empty(),
             "not a selection kernel");
   return RunStage(span<const LambScalar::Output>{}, selection, count, inputs,
                   literals, logical_rows, arena);
@@ -877,10 +884,18 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                    uint32_t* logical_rows,
                                    LambStageArena* arena) const noexcept {
   CHECK_MSG(impl_ && impl_->stage, "not a scalar stage kernel");
-  if (outputs.size() != impl_->output_count || (impl_->needs_arena && !arena) ||
+  if (outputs.size() != impl_->output_needs_literals.size() ||
+      (impl_->needs_arena && !arena) ||
       (impl_->filtered && (count > UINT32_MAX || (count && !logical_rows))))
     return UINT64_MAX;
   if (!count) return 0;
+  if ((impl_->filtered && !filter_inputs) ||
+      (impl_->filter_needs_literals && !filter_literals))
+    return UINT64_MAX;
+  for (size_t i = 0; i < outputs.size(); ++i)
+    if (!outputs[i].inputs ||
+        (impl_->output_needs_literals[i] && !outputs[i].literals))
+      return UINT64_MAX;
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
                       filter_literals, logical_rows, arena);
 }

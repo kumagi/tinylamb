@@ -16,6 +16,13 @@ named-layout checks for JIT. Projection can bind by ordinal when the
 augmented layout has lost its column names. Selection replays failed
 batches against the original conjuncts to preserve error suppression.
 
+A LambScalar instruction identifies its direct binding source. Row inputs
+and query slots have independent dense ordinals. Literal values and IN sets
+belong to the query frame. A static instruction can still consume row-dependent
+operands. Before running a nonempty stage, the JIT wrapper checks the input
+array and any required query frame for the filter and every output. A missing
+binding rejects the entire batch before the first store.
+
 A stage can compare uncollated VARCHAR inputs and literals with the six
 ordered comparison operators, IS DISTINCT FROM, IS NOT DISTINCT FROM,
 LIKE and NOT LIKE. Both distinctness tests produce non-NULL booleans,

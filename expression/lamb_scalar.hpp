@@ -47,6 +47,10 @@ struct LambScalar {
     kSafeCast,
     kNullIf
   };
+  // G1 for direct sources only. A binding describes the lifetime of the
+  // external operand, not permission to move or omit the instruction.
+  // In particular IN reads a query-bound set even for a row-varying probe.
+  enum class BindingScope : uint8_t { kStatic, kQuery, kRow };
   struct Inst {
     // Keep the four byte-sized tags together so a full registry ID fits
     // without expanding each instruction. Operand order stays unchanged.
@@ -73,6 +77,12 @@ struct LambScalar {
     // Ternary calls end with the third operand, as kSelect does.
     bool has_third{};
     bool operator==(const Inst&) const = default;
+    [[nodiscard]] BindingScope Binding() const noexcept {
+      if (kind == Kind::kInput) return BindingScope::kRow;
+      if (kind == Kind::kLiteral || kind == Kind::kInSet)
+        return BindingScope::kQuery;
+      return BindingScope::kStatic;  // No external operand of its own.
+    }
     [[nodiscard]] Value LiteralValue(int64_t bits) const {
       if (type == ValueType::kDate) return Value::DateFromDays(bits);
       if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
@@ -396,6 +406,11 @@ struct LambScalar {
   [[nodiscard]] bool IsPredicate() const noexcept {
     return !code.empty() && Predicate(code.back());
   }
+  [[nodiscard]] bool NeedsQueryFrame() const noexcept {
+    for (const auto& inst : code)
+      if (inst.Binding() == BindingScope::kQuery) return true;
+    return false;
+  }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
@@ -415,6 +430,18 @@ struct LambScalar {
       return node;
     };
     for (const auto& inst : code) {
+      // Row and query slots are independent dense ordinal spaces.
+      switch (inst.Binding()) {
+        case BindingScope::kStatic:
+          break;
+        case BindingScope::kQuery:
+          if ((inst.kind == Kind::kInSet ? inst.rhs : inst.lhs) != literals++)
+            return false;
+          break;
+        case BindingScope::kRow:
+          if (inst.lhs != inputs++) return false;
+          break;
+      }
       if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
         return false;
       if (inst.kind != Kind::kCallBuiltin &&
@@ -446,7 +473,7 @@ struct LambScalar {
           // rhs indexes the execution frame rather than another definition.
           if (inst.lhs >= id || (tree && inst.lhs != id - 1) ||
               inst.type != ValueType::kInt64 || inst.op != BinaryOperation{} ||
-              inst.rhs != literals++ || Predicate(code[inst.lhs]) ||
+              Predicate(code[inst.lhs]) ||
               code[inst.lhs].kind == Kind::kLiteral)
             return false;
           const auto domain = code[inst.lhs].type;
@@ -494,7 +521,6 @@ struct LambScalar {
           if ((inst.type != ValueType::kInt64 &&
                inst.type != ValueType::kDouble &&
                inst.type != ValueType::kDate && !SliceInput(inst.type)) ||
-              inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
           break;

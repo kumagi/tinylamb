@@ -106,6 +106,55 @@ TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
   EXPECT_TRUE(group);
 }
 
+TEST(JitTest, QueryBindingsAreIndependentOfRowAndStaticOperands) {
+  using enum LambScalar::Kind;
+  using Scope = LambScalar::BindingScope;
+  const LambScalar stage{{{kInput, 0}, {kNull}, {kCoalesce, 0, 1}}};
+  auto probe = stage;
+  probe.code.emplace_back(kInSet, 2, 0);
+
+  ASSERT_TRUE(stage.Valid());
+  EXPECT_EQ(stage.code[0].Binding(), Scope::kRow);
+  EXPECT_EQ(stage.code[1].Binding(), Scope::kStatic);
+  EXPECT_FALSE(stage.NeedsQueryFrame());
+  ASSERT_TRUE(probe.Valid());
+  EXPECT_TRUE(probe.NeedsQueryFrame());
+  EXPECT_EQ(probe.code.back().Binding(), Scope::kQuery);
+  probe.code.back().rhs = 1;
+  EXPECT_FALSE(probe.Valid());
+}
+
+TEST(JitTest, RejectsMissingBindingsBeforeEnteringFusedStage) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  const LambScalar stage{{{kInput, 0}, {kNull}, {kCoalesce, 0, 1}}};
+  const auto add = PredicateStage(BinaryOperation::kAdd);
+  const auto filter = PredicateStage(BinaryOperation::kGreaterThan);
+  const LambScalar* programs[] = {&stage, &add};
+  const auto kernel = JitInt64Kernels::CompileStage(programs, &filter);
+  ASSERT_TRUE(kernel);
+  const int64_t x = 3, zero = 0, one = 1;
+  const LambScalar::Input input{&x, nullptr};
+  int64_t a = -1, b = -1;
+  uint8_t na{}, nb{};
+  uint32_t row{};
+  LambScalar::Output outputs[] = {{&input, nullptr, &a, &na},
+                                  {&input, nullptr, &b, &nb}};
+
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 0), 0U);
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 1, &input, &zero, &row),
+            UINT64_MAX);
+  EXPECT_EQ(a, -1);
+  outputs[1].literals = &one;
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 1, &input, nullptr, &row),
+            UINT64_MAX);
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 1, nullptr, &zero, &row),
+            UINT64_MAX);
+  ASSERT_EQ(kernel->RunStage(outputs, nullptr, 1, &input, &zero, &row), 1U);
+  EXPECT_EQ(a, 3);
+  EXPECT_EQ(b, 4);
+}
+
 TEST(JitTest, UnaryStageRejectsMalformedInstructions) {
   using enum LambScalar::Kind;
   using U = UnaryOperation;
