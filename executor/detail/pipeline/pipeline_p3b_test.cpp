@@ -1321,6 +1321,69 @@ TEST(PipelineP3bTest, CompactGroupIdsExpireOnMidBatchPrefixFlush) {
   EXPECT_EQ(counts[std::string(40000, 'c')], 1);
 }
 
+TEST(PipelineP3bTest, GroupAggSpillScatterBoundsAndReleasesVariableKeys) {
+  const Schema schema(
+      "s", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  DataChunk input(schema);
+  std::unordered_set<std::string> keys;
+  for (int i = 0; i < 100; ++i) {
+    auto key = std::string(i == 50 ? 10000 : 36, 'a') + std::to_string(i);
+    keys.insert(key);
+    input.Append(Row({Value(std::move(key)), Value(1)}));
+  }
+  constexpr size_t grant_bytes = 4ULL << 20;
+  enum class Mode { kBuffered, kNoGrant, kTinyOperator };
+  for (auto mode : {Mode::kBuffered, Mode::kNoGrant, Mode::kTinyOperator}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const size_t budget = mode == Mode::kTinyOperator ? 16384 : 131072;
+    TestKnobsGuard knobs(budget, /*always_spill=*/true);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(grant_bytes));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    {
+      OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                           std::vector<Expression>{AggregateExpressionExp(
+                               AggregationType::kSum, ColumnValueExp("v"))},
+                           schema);
+      ASSERT_EQ(sink.Init(&ctx, 2), Status::kSuccess);
+      for (size_t wi = 0; wi < 2; ++wi)
+        ASSERT_EQ(sink.Consume(&ctx, wi, input), Status::kSuccess);
+      ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+      const size_t held =
+          mode == Mode::kNoGrant ? grant_bytes - ctx.grant.UsedBytes() : 0;
+      ASSERT_TRUE(ctx.grant.TryConsume(held));
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics);
+
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                            sink.Finalize(&ctx));
+      ctx.grant.ReleaseConsumed(held);
+
+      EXPECT_EQ(metrics.Snapshot().op_peak_bytes >= budget / 4,
+                mode == Mode::kBuffered);
+      EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      EXPECT_GT(ctx.spill_store.Stats().live_segments, 0U);
+      ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+      auto unseen = keys;
+      DataChunk output;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, source->NextBatch(&ctx, &output, kDefaultVectorSize));
+        if (!got) break;
+        for (size_t i = 0; i < output.Size(); ++i) {
+          const Row row = output.RowAt(i);
+          ASSERT_EQ(unseen.erase(std::string(row[0].value.varchar_value)), 1U);
+          EXPECT_EQ(row[1], Value(2));
+        }
+      }
+      EXPECT_TRUE(unseen.empty());
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  }
+}
+
 TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
