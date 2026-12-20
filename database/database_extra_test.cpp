@@ -3697,40 +3697,6 @@ TEST_F(DatabaseExtraTest, CheckpointPublishesInlineStatsForEachCompactedTable) {
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
-TEST_F(DatabaseExtraTest, IndependentAppendsReusePartialStubWithoutPriorRead) {
-  db_->SetDeadlockPolicy(Database::DeadlockPolicy::kNoWait);
-  SqlEngine engine(*db_);
-  auto setup = db_->BeginContext();
-  ASSERT_TRUE(RunStatement(&engine, &setup, "CREATE TABLE appends (k INT64)"));
-  ASSERT_TRUE(RunStatement(&engine, &setup, "INSERT INTO appends VALUES (1)"));
-  ASSERT_SUCCESS(setup.PreCommit());
-  auto compact = db_->BeginContext();
-  ASSERT_SUCCESS(db_->CompactTableToTlcs(compact, "appends"));
-  ASSERT_SUCCESS(compact.PreCommit());
-
-  auto a = db_->BeginContext();
-  auto b = db_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, t, db_->GetTable(a, "appends"));
-  ASSIGN_OR_ASSERT_FAIL(Table, peer, db_->GetTable(b, "appends"));
-  ASSIGN_OR_ASSERT_FAIL(RowPosition, x, t.Insert(a.txn_, Row({Value(2)})));
-  ASSIGN_OR_ASSERT_FAIL(RowPosition, y, peer.Insert(b.txn_, Row({Value(3)})));
-
-  EXPECT_EQ(x.page_id, t.FirstPageId());
-  EXPECT_EQ(y.page_id, t.FirstPageId());
-  ASSERT_SUCCESS(a.Abort());
-  ASSERT_SUCCESS(b.PreCommit());
-  db_->EmulateCrash();
-  db_.reset();
-  db_ = Database::Create(prefix_).MoveValue();
-  auto reader = db_->BeginReadOnlyContext();
-  SqlEngine reopened(*db_);
-  std::vector<Row> rows;
-  ASSERT_TRUE(RunStatement(&reopened, &reader,
-                           "SELECT k FROM appends ORDER BY k", &rows));
-  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1)}), Row({Value(3)})}));
-  ASSERT_SUCCESS(reader.PreCommit());
-}
-
 TEST_F(DatabaseExtraTest,
        TlcsCompactionPublishesInlineStatsAndAutoAnalyzeTracksFreshness) {
   {

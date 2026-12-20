@@ -887,19 +887,6 @@ struct TableInternal {
     constexpr int kMaxUnreadableRetries = 250;
     int unreadable_retries = 0;
     for (;;) {
-      // A compacted tail reports zero free space until hydrated. Reuse its
-      // slots just as we would after a point read, before reserving an
-      // unpublished successor that would block other appenders.
-      const RowPage& tail = ref->body.row_page;
-      if (tail.IsColumnarStub() && tail.next_page_id_ == 0 &&
-          tail.ColumnarRowCount() < RowPage::kMaxSlotsPerBlock) {
-        const page_id_t pid = ref->PageID();
-        ref.PageUnlock();
-        RETURN_IF_FAIL(t.EnsurePageHydratedIfStub(txn, pid));
-        RETURN_IF_FAIL(
-            TakeInto(GetPageOrHeadChecked(pm, pid, t.first_pid_), &ref));
-        continue;
-      }
       if (first_attempt && allow_prealloc) {
         txn.DebugSetPhase("rowpage-insert");
       }
