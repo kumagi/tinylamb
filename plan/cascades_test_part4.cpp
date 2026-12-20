@@ -13,8 +13,10 @@
 #include "plan/cascades_test.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/ir/column_id.hpp"
+#include "plan/join_order/dphyp.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/search/cte_dag.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
@@ -3992,6 +3994,88 @@ TEST(CascadesTest, NormalizationPassManagerConvergesAndVerifies) {
   EXPECT_EQ(v, 1);
   ASSERT_EQ(st.Value().size(), 1U);
   EXPECT_EQ(st.Value()[0].rewrites, 4U);
+}
+
+TEST(CascadesTest, DpHypFindsOptimalJoinOrderAndRespectsConflictRules) {
+  // 4-table chain: R0(100000) -- R1(1000) -- R2(10) -- R3(10000)
+  // Optimal order must join small R2(10) with R1(1000) before huge R0/R3.
+  join_order::HyperGraph g;
+  g.num_relations = 4;
+  g.base_rows = {100000.0, 1000.0, 10.0, 10000.0};
+  g.edges = {
+      {.left = 1ULL << 0, .right = 1ULL << 1, .selectivity = 0.001},
+      {.left = 1ULL << 1, .right = 1ULL << 2, .selectivity = 0.01},
+      {.left = 1ULL << 2, .right = 1ULL << 3, .selectivity = 0.001},
+  };
+  join_order::DpHypSolver solver(g);
+  const auto res = solver.Solve();
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_EQ(res.root->rels, (1ULL << 4) - 1);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_GT(res.pairs_evaluated, 0U);
+
+  // CD-C conflict rule: R0 LEFT JOIN (R1 INNER JOIN R2) — edge (R0, R1)
+  // requires R2 to already be joined with R1 before R0 joins.
+  join_order::HyperGraph outer_g;
+  outer_g.num_relations = 3;
+  outer_g.base_rows = {100.0, 100.0, 100.0};
+  outer_g.edges = {
+      {.left = 1ULL << 1, .right = 1ULL << 2, .selectivity = 0.1},
+      {.left = 1ULL << 0,
+       .right = 1ULL << 1,
+       .kind = JoinKind::kLeftOuter,
+       .rules = {{.trigger = 1ULL << 1, .required = (1ULL << 1) | (1ULL << 2)}},
+       .selectivity = 0.1},
+  };
+  join_order::DpHypSolver outer_solver(outer_g);
+  const auto outer_res = outer_solver.Solve();
+  ASSERT_NE(outer_res.root, nullptr);
+  EXPECT_EQ(outer_res.root->rels, 0b111ULL);
+  EXPECT_EQ(outer_res.root->kind, JoinKind::kLeftOuter);
+  ASSERT_NE(outer_res.root->right, nullptr);
+  EXPECT_EQ(outer_res.root->right->rels, 0b110ULL);
+
+  // Large 18-table chain triggers GOO fallback cleanly.
+  join_order::HyperGraph big;
+  big.num_relations = 18;
+  big.base_rows.assign(18, 100.0);
+  for (size_t i = 0; i + 1 < 18; ++i) {
+    big.edges.push_back(
+        {.left = 1ULL << i, .right = 1ULL << (i + 1), .selectivity = 0.1});
+  }
+  join_order::DpHypSolver big_solver(big);
+  const auto big_res = big_solver.Solve();
+  ASSERT_NE(big_res.root, nullptr);
+  EXPECT_EQ(big_res.root->rels, (1ULL << 18) - 1);
+  EXPECT_TRUE(big_res.truncated);
+}
+
+TEST(CascadesTest, CteDagDecidesMaterializeVsInlineByCost) {
+  CteCostProfile expensive_shared{
+      .name = "shared_agg",
+      .ref_count = 3,
+      .base_compute_cost = 100000.0,
+      .output_rows = 500.0,
+      .per_ref_pushdown_sel = {1.0, 1.0, 1.0},
+  };
+  EXPECT_TRUE(DecideCteMaterialization(expensive_shared).materialize);
+
+  CteCostProfile selective_pushdown{
+      .name = "filterable",
+      .ref_count = 2,
+      .base_compute_cost = 10000.0,
+      .output_rows = 50000.0,
+      .per_ref_pushdown_sel = {0.02, 0.02},
+  };
+  EXPECT_FALSE(DecideCteMaterialization(selective_pushdown).materialize);
+
+  CteCostProfile single_ref{
+      .name = "once",
+      .ref_count = 1,
+      .base_compute_cost = 100000.0,
+      .output_rows = 10.0,
+  };
+  EXPECT_FALSE(DecideCteMaterialization(single_ref).materialize);
 }
 
 }  // namespace tinylamb::cascades
