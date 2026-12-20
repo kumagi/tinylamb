@@ -2367,9 +2367,10 @@ extern "C" uint64_t TinylambSliceBuiltin(uint32_t id, uint32_t flags,
 extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
                                             uint32_t target, uint64_t* bits,
                                             LambStageArena* arena) noexcept {
-  const auto type = static_cast<ValueType>(target);
+  const auto type = static_cast<ValueType>(target & 255);
   return FixedResult(type, bits, arena, [&] {
-    return TryCastNumericText(StageTextView(data, literal), type);
+    return TryCastNumericText(StageTextView(data, literal), type,
+                              NumericCastSpec::Decode(target >> 8));
   });
 }
 
@@ -2418,7 +2419,7 @@ extern "C" uint64_t TinylambNumericOp(uint32_t tags, uint32_t signature,
   const auto first = static_cast<ValueType>(signature & 255);
   const auto second = static_cast<ValueType>((signature >> 8) & 255);
   const auto result = static_cast<ValueType>(signature >> 16);
-  LambScalar::Inst inst(kind, 0, 0, {}, result);
+  LambScalar::Inst inst(kind, 0, LambScalar::IsCast(kind) ? op : 0, {}, result);
   if (kind == kBinary) inst.op = static_cast<BinaryOperation>(op);
   if (kind == kUnary) inst.unary = static_cast<UnaryOperation>(op);
   if (kind == kCallBuiltin) {
@@ -2803,6 +2804,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                             (inst.kind == kCallBuiltin && inst.arity == 2);
       if ((two_args || inst.kind == kUnary || LambScalar::IsCast(inst.kind) ||
            inst.kind == kCallBuiltin) &&
+          program.code[inst.lhs].type != ValueType::kVarChar &&
           (inst.type == ValueType::kNumeric ||
            program.code[inst.lhs].type == ValueType::kNumeric ||
            (two_args && program.code[inst.rhs].type == ValueType::kNumeric))) {
@@ -2810,9 +2812,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         const auto& right = two_args ? values[inst.rhs] : left;
         auto* child_failed = u.Or(left.failed, right.failed);
         const auto opcode =
-            inst.kind == kCallBuiltin ? static_cast<uint32_t>(inst.builtin)
-            : inst.kind == kUnary     ? static_cast<uint32_t>(inst.unary)
-                                      : static_cast<uint32_t>(inst.op);
+            LambScalar::IsCast(inst.kind) ? inst.rhs
+            : inst.kind == kCallBuiltin   ? static_cast<uint32_t>(inst.builtin)
+            : inst.kind == kUnary         ? static_cast<uint32_t>(inst.unary)
+                                          : static_cast<uint32_t>(inst.op);
         const auto kind = inst.kind == kNullIf ? kBinary : inst.kind;
         const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
         const auto signature = FixedSignature(
@@ -2938,8 +2941,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   return u.b.CreateCall(
                       sig, callee,
                       {arg.bits, u.I32(source.kind == kLiteral),
-                       u.I32(static_cast<uint32_t>(inst.type)), call_result,
-                       fn->getArg(6)});
+                       u.I32(static_cast<uint32_t>(inst.type) |
+                             (inst.rhs << 8)),
+                       call_result, fn->getArg(6)});
                 },
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));

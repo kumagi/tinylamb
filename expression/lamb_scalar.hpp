@@ -17,6 +17,7 @@
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/numeric_cast.hpp"
 #include "expression/text_encoding.hpp"
 #include "type/value.hpp"
 
@@ -161,7 +162,8 @@ struct LambScalar {
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
     using enum ValueType;
     return (from == kNumeric && (to == kInt64 || to == kDouble)) ||
-           (to == kNumeric && (from == kInt64 || from == kDouble)) ||
+           (to == kNumeric && (from == kInt64 || from == kDouble ||
+                               from == kNumeric || from == kVarChar)) ||
            (from == kVarChar && (to == kInt64 || to == kDouble)) ||
            (from == kInt64 && to == kDouble) ||
            (from == kDouble && to == kInt64);
@@ -774,14 +776,20 @@ struct LambScalar {
             return false;
           break;
         case Kind::kPromoteNumeric:
-          if (inst.lhs >= id || code[inst.lhs].type != ValueType::kInt64 ||
+          if (inst.rhs || inst.lhs >= id ||
+              code[inst.lhs].type != ValueType::kInt64 ||
               inst.type != ValueType::kNumeric)
             return false;
           [[fallthrough]];
         case Kind::kCast:
         case Kind::kSafeCast:
-          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
-              (tree && inst.lhs != id - 1) || Predicate(code[inst.lhs]) ||
+          // For a decimal target rhs is the type immediate, not an SSA edge.
+          if (inst.lhs >= id ||
+              (inst.type == ValueType::kNumeric
+                   ? !NumericCastSpec::Valid(inst.rhs)
+                   : inst.rhs != 0) ||
+              inst.op != BinaryOperation{} || (tree && inst.lhs != id - 1) ||
+              Predicate(code[inst.lhs]) ||
               !CanCast(code[inst.lhs].type, inst.type))
             return false;
           break;

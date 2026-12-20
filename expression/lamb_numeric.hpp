@@ -7,6 +7,7 @@
 
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/lamb_scalar.hpp"
 #include "expression/unary_expression.hpp"
@@ -41,9 +42,14 @@ inline StatusOr<Value> EvaluateLambNumeric(const LambScalar::Inst& inst,
       return Value::Numeric(Numeric128::FromInt64(lhs.value.int_value, 0));
     case kCast:
     case kSafeCast: {
-      const auto* target = inst.type == ValueType::kNumeric ? "NUMERIC"
-                           : inst.type == ValueType::kInt64 ? "INT64"
-                                                            : "FLOAT64";
+      if (inst.type == ValueType::kNumeric) {
+        auto result = CastToNumeric(lhs, NumericCastSpec::Decode(inst.rhs));
+        if (inst.kind == kSafeCast && !result.HasValue() &&
+            !MustAbortEvaluation(result.GetStatus()))
+          return Value();
+        return result;
+      }
+      const auto* target = inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64";
       return TryCastValue(lhs, target, inst.type, inst.kind == kSafeCast);
     }
     default:

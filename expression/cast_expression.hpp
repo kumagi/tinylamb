@@ -9,6 +9,7 @@
 
 #include "common/value_type.hpp"
 #include "expression/expression.hpp"
+#include "expression/numeric_cast.hpp"
 #include "type/type.hpp"
 
 namespace tinylamb {
@@ -59,10 +60,11 @@ class CastExpression : public ExpressionBase {
   bool return_null_on_error_{false};
 };
 
-// Parse a borrowed STRING as INT64 or FLOAT64. The caller owns NULL and
-// SAFE_CAST handling and must keep the slice alive through the call.
+// Parse a borrowed STRING as INT64, FLOAT64 or NUMERIC. The caller owns NULL
+// and SAFE_CAST handling and must keep the slice alive through the call.
 [[nodiscard]] StatusOr<Value> TryCastNumericText(std::string_view text,
-                                                 ValueType target);
+                                                 ValueType target,
+                                                 NumericCastSpec spec = {});
 
 // Direct value cast used by CastExpression and the bytecode VM.
 [[nodiscard]] StatusOr<Value> TryCastValue(const Value& val,

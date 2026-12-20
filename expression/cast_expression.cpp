@@ -1467,28 +1467,12 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
       case VT::kInt64:
         return CastToInteger(val, upper);
       case VT::kNumeric: {
-        ParsedNumericParams np;
-        RETURN_IF_FAIL(ParseNumericParams(upper, &np));
-        const uint8_t p = (np.scale == 0xFF || np.precision == 0 ||
-                           np.precision > Numeric128::kMaxPrecision)
-                              ? Numeric128::kDefaultPrecision
-                              : np.precision;
-        const uint8_t s = np.scale == 0xFF ? Numeric128::kDefaultScale
-                                           : std::min(np.scale, p);
-        StatusOr<Numeric128> num = Inv("unsupported cast to " + type_name);
-        if (val.type == VT::kNumeric) {
-          num = val.AsNumeric().Rescale(p, s);
-        } else if (val.type == VT::kInt64) {
-          num = val.IsUnsigned()
-                    ? Numeric128::TryFromUint64(U64(val.value.int_value), p, s)
-                    : Numeric128::TryFromInt64(val.value.int_value, p, s);
-        } else if (val.type == VT::kDouble) {
-          num = Numeric128::FromDouble(val.value.double_value, p, s);
-        } else if (val.type == VT::kVarChar && !val.IsInterval()) {
-          num = Numeric128::Parse(val.value.varchar_value, p, s);
-        }
-        RETURN_IF_FAIL(num.GetStatus());
-        return Value::Numeric(num.Value());
+        ASSIGN_OR_RETURN(NumericCastSpec, spec, ResolveNumericCast(upper));
+        if (val.type != VT::kNumeric && val.type != VT::kInt64 &&
+            val.type != VT::kDouble &&
+            (val.type != VT::kVarChar || val.IsInterval()))
+          return Inv("unsupported cast to " + type_name);
+        return CastToNumeric(val, spec);
       }
       case VT::kDouble:
         return CastToDouble(val, upper);
@@ -1585,14 +1569,55 @@ SOV EvalAndCast(const CastExpression& self, const Expression& child, Fn&& fn) {
 
 }  // namespace
 
-SOV TryCastNumericText(SV text, ValueType target) try {
+StatusOr<NumericCastSpec> ResolveNumericCast(SV upper) {
+  ParsedNumericParams np;
+  RETURN_IF_FAIL(ParseNumericParams(upper, &np));
+  const uint8_t p = (np.scale == 0xFF || np.precision == 0 ||
+                     np.precision > Numeric128::kMaxPrecision)
+                        ? Numeric128::kDefaultPrecision
+                        : np.precision;
+  const uint8_t s =
+      np.scale == 0xFF ? Numeric128::kDefaultScale : std::min(np.scale, p);
+  return NumericCastSpec{p, s};
+}
+SOV CastToNumeric(const Value& val, NumericCastSpec spec) try {
+  if (val.IsNull()) return Value();
+  const auto [p, s] = spec;
+  StatusOr<Numeric128> num = Status::kInvalidArgument;
+  if (val.type == VT::kNumeric) {
+    num = val.AsNumeric().Rescale(p, s);
+  } else if (val.type == VT::kInt64) {
+    num = val.IsUnsigned()
+              ? Numeric128::TryFromUint64(U64(val.value.int_value), p, s)
+              : Numeric128::TryFromInt64(val.value.int_value, p, s);
+  } else if (val.type == VT::kDouble) {
+    num = Numeric128::FromDouble(val.value.double_value, p, s);
+  } else if (val.type == VT::kVarChar && !val.IsInterval()) {
+    num = Numeric128::Parse(val.value.varchar_value, p, s);
+  }
+  RETURN_IF_FAIL(num.GetStatus());
+  return Value::Numeric(num.Value());
+} catch (const std::bad_alloc&) {
+  return StatusError(SC::kMemoryLimitExceeded,
+                     "out of memory during cast to NUMERIC");
+} catch (const std::exception& e) {
+  return StatusError(SC::kRuntimeError, e.what());
+}
+
+SOV TryCastNumericText(SV text, ValueType target, NumericCastSpec spec) try {
+  if (target == VT::kNumeric) {
+    ASSIGN_OR_RETURN(Numeric128, result,
+                     Numeric128::Parse(text, spec.precision, spec.scale));
+    return Value::Numeric(result);
+  }
   if (target == VT::kInt64) return ParseIntegerText(text, "INT64");
   if (target == VT::kDouble) return ParseFloatText(text, "FLOAT64");
   return Status::kInvalidArgument;
 } catch (const std::bad_alloc&) {
   return StatusError(SC::kMemoryLimitExceeded,
-                     target == VT::kInt64
-                         ? "out of memory during cast to INT64"
+                     target == VT::kInt64 ? "out of memory during cast to INT64"
+                     : target == VT::kNumeric
+                         ? "out of memory during cast to NUMERIC"
                          : "out of memory during cast to FLOAT64");
 } catch (const std::exception& e) {
   return StatusError(SC::kRuntimeError, e.what());

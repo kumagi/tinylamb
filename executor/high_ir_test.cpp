@@ -2090,6 +2090,88 @@ TEST(HighProgramTest, NumericCastsDistinguishConversionAndOperandErrors) {
                     {0, 2, 3}, {1});
 }
 
+TEST(HighProgramTest, NumericCastPrecisionAndScaleSurviveKernelReuse) {
+  const Schema schema(
+      "t", {Column("n", ValueType::kNumeric), Column("i", ValueType::kInt64),
+            Column("d", ValueType::kDouble)});
+  const auto n = ColumnValueExp("t.n"), i = ColumnValueExp("t.i"),
+             d = ColumnValueExp("t.d");
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, half, Numeric128::Parse("-1.235"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, carry, Numeric128::Parse("99.999"));
+  DataChunk input(schema);
+  input.Append(Row({Value::Numeric(half), Value(-12), Value(-1.125)}));
+  input.Append(Row({Value::Numeric(carry), Value(100), Value(100.0)}));
+  input.Append(Row({Value(), Value(), Value()}));
+  const std::vector<uint32_t> all{2, 0, 1, 0};
+
+  for (const auto& source : {n, i, d}) {
+    SCOPED_TRACE(source->ToString());
+    for (const auto* target :
+         {"NUMERIC(5,2)", "NUMERIC(5)", "DECIMAL(5,1)", "BIGNUMERIC(40,12)",
+          "BIGDECIMAL(MAX,11)", "NUMERIC(5,2)"}) {
+      SCOPED_TRACE(target);
+      CheckBuiltinStage(schema, input, CastExpressionExp(source, target), all,
+                        {});
+    }
+    CheckBuiltinStage(schema, input, CastExpressionExp(source, "NUMERIC(4,2)"),
+                      {2, 0}, {1});
+    CheckBuiltinStage(schema, input,
+                      CastExpressionExp(source, "NUMERIC(4,2)", true), all, {});
+  }
+  const auto checked = BinaryExpressionExp(
+      i, BinaryOperation::kMultiply, ConstantValueExp(Value(INT64_MAX / 20)));
+  CheckBuiltinStage(schema, input,
+                    CastExpressionExp(checked, "NUMERIC(4,2)", true), {0, 2},
+                    {1});
+}
+
+TEST(HighProgramTest, NumericCastValidatesTargetImmediate) {
+  const Schema schema("t", {Column("i", ValueType::kInt64)});
+  auto item = LambProjectionStage::Match(
+      0, CastExpressionExp(ColumnValueExp("t.i"), "NUMERIC(5,2)"), schema);
+  ASSERT_TRUE(item);
+  auto& program = item->program;
+  auto& cast = program.code.back();
+
+  EXPECT_EQ(cast.rhs, (5U << 8) | 2U);
+  for (auto invalid :
+       {1U, (5U << 8) | 6U, 39U << 8, (38U << 8) | 9U, 0x10000U | (5U << 8)}) {
+    cast.rhs = invalid;
+    EXPECT_FALSE(program.Valid());
+  }
+  cast.rhs = 0;
+  EXPECT_TRUE(program.Valid());
+  cast.type = ValueType::kDouble;
+  cast.rhs = (5U << 8) | 2U;
+  EXPECT_FALSE(program.Valid());
+}
+
+TEST(HighProgramTest, NumericTextCastsRespectMasksAndRecoverConversionErrors) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto text = ColumnValueExp("t.s");
+  const auto strict = CastExpressionExp(text, "NUMERIC(6, 2)");
+  const auto safe = CastExpressionExp(text, "NUMERIC(6, 2)", true);
+  const auto valid = UnaryExpressionExp(safe, UnaryOperation::kIsNotNull);
+  const auto fallback =
+      CastExpressionExp(ConstantValueExp(Value("-1.125")), "DECIMAL(6,2)");
+  DataChunk input(schema);
+  input.Append(Row({Value("-12.345")}));
+  input.Append(Row({Value("abc")}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value("10000")}));
+  input.Append(Row({Value("1.25e2")}));
+  const std::vector<uint32_t> all{3, 0, 2, 4, 1, 0};
+
+  CheckBuiltinStage(schema, input, strict, {4, 2, 0, 0}, {1, 3});
+  CheckBuiltinStage(schema, input, safe, all, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(text, "NUMERIC"),
+                    {4, 2, 0, 3}, {1});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("if", {valid, strict, fallback}), all, {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {strict, fallback}), all, {});
+}
+
 TEST(HighProgramTest, NumericResultsOutliveStageArenaAndLiteralRebinding) {
   const Schema schema("t", {Column("a", ValueType::kNumeric)});
   const auto a = ColumnValueExp("t.a");
@@ -4187,7 +4269,8 @@ TEST(HighProgramTest, NumericCastStageReplaysOnlyUncaughtConversionErrors) {
                       {valid, strict,
                        CastExpressionExp(ConstantValueExp(Value()), "INT64")}),
       all, {});
-  for (const auto* target : {"UINT64", "INT32", "BOOL", "NUMERIC(10,2)"})
+  for (const auto* target :
+       {"UINT64", "INT32", "BOOL", "NUMERIC(2,3)", "DECIMAL(39,0)"})
     EXPECT_FALSE(
         LambProjectionStage::Match(0, CastExpressionExp(d, target), schema));
 }

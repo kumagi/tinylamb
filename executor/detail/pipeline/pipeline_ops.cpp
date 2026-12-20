@@ -4418,7 +4418,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                code[inst.rhs].type == ValueType::kNumeric))
             return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
           if (source == ValueType::kNumeric ||
-              inst.type == ValueType::kNumeric ||
+              (inst.type == ValueType::kNumeric &&
+               source != ValueType::kVarChar) ||
               (inst.kind == kBinary &&
                code[inst.rhs].type == ValueType::kNumeric)) {
             if (inst.kind == kBinary)
@@ -4426,6 +4427,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             return EvaluateLambNumeric(inst, arg, Value());
           }
           auto cast = [&](const Value& input) {
+            if (inst.type == ValueType::kNumeric)
+              return EvaluateLambNumeric(inst, input, Value());
             return TryCastValue(
                 input, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
                 inst.type, inst.kind == kSafeCast);
@@ -4486,7 +4489,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                               : right.PlainText(code[inst.rhs].type)))) {
               const auto lhs = view(left, inst.lhs);
               if (LambScalar::IsCast(inst.kind)) {
-                auto parsed = TryCastNumericText(lhs, inst.type);
+                auto parsed = TryCastNumericText(
+                    lhs, inst.type, NumericCastSpec::Decode(inst.rhs));
                 if (!parsed.HasValue() && inst.kind == kSafeCast &&
                     !MustAbortEvaluation(parsed.GetStatus()))
                   return Value();

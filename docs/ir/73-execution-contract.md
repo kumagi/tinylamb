@@ -418,7 +418,7 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 
 INT64 と DOUBLE の相互変換は `CAST` と `SAFE_CAST` を区別する。DOUBLE から整数へは端数がちょうど半分ならゼロから遠い側に丸め、範囲外・NaN・無限大を LLVM の整数変換に渡さない。`SAFE_CAST` が NULL にするのは変換自体のエラーに限り、入力式の失敗は外側に伝える。
 
-STRING から INT64・FLOAT64 への変換では、列またはリテラルから借用したバイト列を AST と共通のパーサーに渡す。LLVM は有効な非 NULL 行でのみ変換を呼び出す。戻り値の状態と 64 ビットの結果は分離し、最小整数や負のゼロを保持する。変換エラーは `CAST` なら式のエラーマスクに渡し、`SAFE_CAST` なら NULL にする。ランタイムの呼び出し自体に失敗した場合は通常評価で再実行する。
+STRING から INT64・FLOAT64・NUMERIC への変換では、列またはリテラルから借用したバイト列を AST と共通のパーサーに渡す。LLVM は有効な非 NULL 行でのみ変換を呼び出す。戻り値の状態と 64 ビットの結果は分離し、最小整数や負のゼロを保持する。NUMERIC では結果ワードがアリーナ内の値を指す。変換エラーは `CAST` なら式のエラーマスクに渡し、`SAFE_CAST` なら NULL にする。ランタイムの呼び出し自体に失敗した場合は通常評価で再実行する。
 
 符号付き INT64 同士の `DIV` はゼロ方向へ丸める整数除算、`MOD` と二項の `%` はその剰余を生成する。`/` の結果は引き続き DOUBLE とする。NULL、除数ゼロ、最小整数と −1 の組には LLVM の `sdiv`・`srem` を実行する前に安全な除数を選ぶ。両辺が非 NULL のときだけ後二者をエラーとし、捕捉されない場合は元の演算に従って診断を再現する。
 
@@ -546,7 +546,7 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 
 **NUMERIC の束縛と寿命**。NUMERIC は符号付き 128 ビットの係数と小数桁を保持する。入力は平坦な列の `NestedData()` にある Value と NULL ビットを借用する。実行フレームのリテラルスロットは、係数上位・下位・小数桁を並べた 3 ワードの先頭を相対位置で指す。LLVM は有効かつ非 NULL の行だけを読み、[LambStageArena](../../expression/lamb_stage_arena.hpp) に整列して格納した Numeric128 の参照を 1 ワードのレーンで渡す。NUMERIC を含むカーネルはアリーナを要求する。NUMERIC の結果がある場合は行ごとに領域を再利用せず、[StageResult](../../executor/detail/pipeline/pipeline_ops.cpp) が公開前に各値を複製する。確保失敗は SQL のエラー回復を経由せず呼び出し元へ返す。
 
-通常評価と LLVM は [EvaluateLambNumeric](../../expression/lamb_numeric.hpp) を介して AST の演算を使う。符号反転、NULL 判定、ABS・SIGN・CEIL・CEILING・FLOOR、四則と比較、DISTINCT 判定、DOUBLE を含まない剰余、INT64・DOUBLE と NUMERIC 間の CAST・SAFE_CAST を扱う。`NULLIF` は左右を順に評価し、等価比較が真のときだけ結果を NULL に置き換える。左辺を返す場合は型、係数、小数桁を保持する。CASE・IF・COALESCE・IFNULL・IFERROR の整数の枝は、結果が NUMERIC なら `kPromoteNumeric` で小数桁 0 に昇格する。明示的な CAST AS NUMERIC は既定の小数桁を使う。結果が DOUBLE のときは NUMERIC の枝を DOUBLE に変換する。変換は各枝の評価後に置き、元の短絡条件と子のエラーを保つ。NUMERIC は共有 DAG の固定幅値、圧縮列の直接入力、集約の 1 ワード入力として扱わない。
+通常評価と LLVM は [EvaluateLambNumeric](../../expression/lamb_numeric.hpp) を介して AST の演算を使う。符号反転、NULL 判定、ABS・SIGN・CEIL・CEILING・FLOOR、四則と比較、DISTINCT 判定、DOUBLE を含まない剰余、INT64・DOUBLE と NUMERIC 間の CAST・SAFE_CAST を扱う。`NULLIF` は左右を順に評価し、等価比較が真のときだけ結果を NULL に置き換える。左辺を返す場合は型、係数、小数桁を保持する。CASE・IF・COALESCE・IFNULL・IFERROR の整数の枝は、結果が NUMERIC なら `kPromoteNumeric` で小数桁 0 に昇格する。明示的な CAST AS NUMERIC は既定の小数桁 9 を使う。`NUMERIC(p)` は小数桁 0、`NUMERIC(p,s)` は指定の小数桁を使う。型名の別名と BIGNUMERIC の実効精度は AST と同じ [ResolveNumericCast](../../expression/cast_expression.cpp) で解決する。`kCast` と `kSafeCast` の NUMERIC 宛ての rhs は [精度と小数桁](../../expression/numeric_cast.hpp) を表す即値で、既定値は 0 とする。命令検証で範囲外・非正準の値を拒否し、JIT キャッシュキーに即値を含める。結果が DOUBLE のときは NUMERIC の枝を DOUBLE に変換する。変換は各枝の評価後に置き、元の短絡条件と子のエラーを保つ。NUMERIC は共有 DAG の固定幅値、圧縮列の直接入力、集約の 1 ワード入力として扱わない。
 
 明示的な `CAST(NULL AS T)` と `SAFE_CAST(NULL AS T)` は INT64・DOUBLE（FLOAT64）・DATE・STRING（VARCHAR）・BYTES・NUMERIC の場合に `kNull` を生成する。静的な NULL は列や定数フレームを読まず、選択後の行数だけ型付きの NULL を出力する。実行時パラメータの現在値が NULL でも静的な NULL と見なさない。単独の定数出力は命令が一つの場合に限る。複数出力の DAG では同じ型の NULL を共有できる。固定幅の出力だけを許し、全命令がいずれかの出力から到達できることを検査する。
 
