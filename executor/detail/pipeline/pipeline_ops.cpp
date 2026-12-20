@@ -1770,22 +1770,26 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
   slot_count = count;
 }
 
-const LambProjectionStage::Bound&
-ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
-  if (!JitInt64Kernels::Available()) return cold;
-  if (eligible_rows.load(std::memory_order_relaxed) < threshold) {
-    const size_t before =
-        eligible_rows.fetch_add(rows, std::memory_order_relaxed);
-    if (before < threshold && rows < threshold - before) return cold;
+namespace {
+template <typename Compile>
+const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
+                                           size_t rows, size_t threshold,
+                                           Compile compile) {
+  if (binding.rows.load(std::memory_order_relaxed) < threshold) {
+    const auto before = binding.rows.fetch_add(rows, std::memory_order_relaxed);
+    if (before < threshold && rows < threshold - before) return nullptr;
   }
-  // Concurrent workers may still be evaluating the cold binding. Publish
-  // a separate immutable binding once, including a failed compile attempt.
-  std::call_once(promote, [&] {
-    if (auto kernel = JitInt64Kernels::CompileStage(cold.stage.program))
-      hot.emplace(cold.stage, cold.literals, std::move(kernel));
-  });
-  return hot ? *hot : cold;
+  std::call_once(binding.promote, [&] { binding.kernel = compile(); });
+  return binding.kernel ? &*binding.kernel : nullptr;
 }
+
+// Success returns whether LLVM ran. Both modes produce logical positions.
+StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
+                               const Schema& schema,
+                               const LambProjectionStage::Bound& filter,
+                               LambSelectionKernel& binding, size_t threshold,
+                               std::vector<uint32_t>& rows);
+}  // namespace
 
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
     std::span<const JitPackedLayout> layouts, size_t rows) const {
@@ -1801,17 +1805,11 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
     if (!std::ranges::equal(layouts,
                             std::span(binding.layouts).first(slot_count)))
       continue;
-    if (binding.rows.load(std::memory_order_relaxed) < threshold) {
-      const auto before =
-          binding.rows.fetch_add(rows, std::memory_order_relaxed);
-      if (before < threshold && rows < threshold - before) return nullptr;
-    }
-    std::call_once(binding.promote, [&] {
-      binding.kernel = JitInt64Kernels::CompilePackedSelection(
+    return BindSelectionKernel(binding.selection, rows, threshold, [&] {
+      return JitInt64Kernels::CompilePackedSelection(
           cold.stage.program, std::span(binding.layouts).first(slot_count),
           input_columns);
     });
-    return binding.kernel ? &*binding.kernel : nullptr;
   }
   return nullptr;
 }
@@ -2599,16 +2597,14 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
   }
   if (const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_)) {
     if (chunk.HasNamedLayout(output_schema_)) {
-      bool attempted = false;
-      auto flags =
-          predicate->ForBatch(n).Evaluate(chunk, output_schema_, &attempted);
+      const auto selected =
+          SelectStageRows(ctx, chunk, output_schema_, predicate->cold,
+                          predicate->flat, predicate->threshold, w->filter_sel);
       RETURN_IF_FAIL(ctx->CheckCancelled());
-      if (!flags.HasValue() && BatchExpression::MustAbort(flags.GetStatus()))
-        return flags.GetStatus();
-      if (flags.HasValue()) {
-        if (attempted)
-          ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
-        AppendTruthyIndices(flags.Value(), n, &w->filter_sel);
+      if (!selected.HasValue() &&
+          BatchExpression::MustAbort(selected.GetStatus()))
+        return selected.GetStatus();
+      if (selected.HasValue()) {
         apply_int_runtime_filters();
         return Status::kSuccess;
       }
@@ -4547,6 +4543,92 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   return Status::kSuccess;
 }
 
+Status InterpretStageRows(const LambProjectionStage::Bound& filter,
+                          const DataChunk& input, LambStageArena* arena,
+                          auto&& emit) {
+  const auto& program = filter.stage.program;
+  std::vector<Value> values(program.code.size());
+  const auto parents = program.ControlParents();
+  const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
+  for (size_t lane = 0; lane < input.Size(); ++lane) {
+    if (lane % kDefaultVectorSize == 0)
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const auto physical = rows ? rows[lane] : lane;
+    RETURN_IF_FAIL(EvaluateStageLane(
+        filter, values, parents,
+        [&](size_t slot) {
+          return ScalarCell{&input.ColumnAt(slot), physical};
+        },
+        arena));
+    emit(lane, values.back());
+    if (arena) arena->FinishLane();
+  }
+  return Status::kSuccess;
+}
+
+// Success returns whether LLVM ran. Both modes produce logical positions.
+StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
+                               const Schema& schema,
+                               const LambProjectionStage::Bound& filter,
+                               LambSelectionKernel& binding, size_t threshold,
+                               std::vector<uint32_t>& rows) {
+  rows.clear();
+  const size_t n = input.Size();
+  if (n > UINT32_MAX || input.ColumnCount() != schema.ColumnCount() ||
+      (input.HasSelection() &&
+       std::ranges::any_of(input.Selection(), [&](uint32_t row) {
+         return row >= input.PhysicalSize();
+       })))
+    return Status::kInvalidArgument;
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  std::optional<LambStageArena> arena;
+  if (filter.stage.program.NeedsArena()) {
+    if (ctx)
+      arena.emplace(&ctx->grant);
+    else
+      arena.emplace();
+  }
+  std::vector<LambScalar::Input> views;
+  if (JitInt64Kernels::Available() && input.HasNamedLayout(schema) &&
+      BindStageInputs(input, filter.stage, views)) {
+    const auto* kernel = BindSelectionKernel(binding, n, threshold, [&] {
+      return JitInt64Kernels::CompileSelection(filter.stage.program);
+    });
+    if (kernel) {
+      rows.resize(n);
+      const auto count = kernel->RunSelection(
+          views.data(), filter.literals.data(),
+          input.HasSelection() ? input.Selection().data() : nullptr, n,
+          rows.data(), arena ? &*arena : nullptr);
+      const auto status = arena ? arena->GetStatus() : Status::kSuccess;
+      const auto checked = ctx ? ctx->CheckCancelled()
+                               : Transaction::CheckThreadStatementTimeout();
+      if (status.ok() && checked.ok() && count <= n) {
+        rows.resize(count);
+        if (ctx)
+          ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        return true;
+      }
+      rows.clear();
+      RETURN_IF_FAIL(status);
+      RETURN_IF_FAIL(checked);
+      if (arena) arena->Reset();
+    }
+  }
+  // Replay failed kernels in logical order. Never publish a partial prefix.
+  rows.reserve(n);
+  const auto status =
+      InterpretStageRows(filter, input, arena ? &*arena : nullptr,
+                         [&](size_t lane, const Value& value) {
+                           if (!value.IsNull() && value.Truthy())
+                             rows.push_back(static_cast<uint32_t>(lane));
+                         });
+  if (!status.ok()) {
+    rows.clear();
+    return status;
+  }
+  return false;
+}
 }  // namespace
 
 BatchExpression::PairEvaluator::PairEvaluator(const BatchExpression* predicate)
@@ -4644,21 +4726,9 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     if (arena) arena->Reset();
   }
   ColumnVector col(stage.program.code.back().type, input.Size());
-  std::vector<Value> values(stage.program.code.size());
-  const auto parents = stage.program.ControlParents();
-  for (size_t lane = 0; lane < input.Size(); ++lane) {
-    if (lane % kDefaultVectorSize == 0)
-      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    const auto physical = rows ? rows[lane] : lane;
-    RETURN_IF_FAIL(EvaluateStageLane(
-        *this, values, parents,
-        [&](size_t slot) {
-          return ScalarCell{&input.ColumnAt(slot), physical};
-        },
-        arena ? &*arena : nullptr));
-    col.Append(values.back());
-    if (arena) arena->FinishLane();
-  }
+  RETURN_IF_FAIL(InterpretStageRows(
+      *this, input, arena ? &*arena : nullptr,
+      [&](size_t, const Value& value) { col.Append(value); }));
   return col;
 }
 
@@ -4687,20 +4757,15 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
 
   // Below threshold the ordinary filter will account for this batch. Peek
   // here without consuming the same eligibility credit twice.
-  if (!promoted_) {
-    const size_t before =
-        compiled_->eligible_rows.load(std::memory_order_relaxed);
-    if (before < compiled_->threshold && n < compiled_->threshold - before)
-      return false;
-  }
+  const size_t before = compiled_->flat.rows.load(std::memory_order_relaxed);
+  if (before < compiled_->threshold && n < compiled_->threshold - before)
+    return false;
   ASSIGN_OR_RETURN(bool, ran,
                    project.TryRunStage(ctx, input, output, nullptr, this));
   if (!ran) return false;
   const size_t count = output->Size();
-  if (!promoted_) {
-    compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
-    promoted_ = true;
-  }
+  if (before < compiled_->threshold)
+    compiled_->flat.rows.fetch_add(n, std::memory_order_relaxed);
   RecordBatch(n, count);
   compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
   if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
@@ -4870,72 +4935,24 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
 Status FilterOp::EvaluateSelection(PipelineContext* ctx,
                                    const DataChunk& input) {
   const auto& filter = *compiled_->stage;
-  const auto n = input.Size();
-  if (n > UINT32_MAX ||
-      (input.HasSelection() &&
-       std::ranges::any_of(input.Selection(), [&](uint32_t row) {
-         return row >= input.PhysicalSize();
-       })))
-    return Status::kInvalidArgument;
-  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-  std::vector<LambScalar::Input> views;
-  if (input.HasNamedLayout(input_schema_) &&
-      BindStageInputs(input, filter.stage, views)) {
-    if (!promoted_) {
-      const auto threshold = compiled_->threshold;
-      const auto before =
-          compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
-      promoted_ = before >= threshold || n >= threshold - before;
-    }
-    if (promoted_ && !predicate_code_.attempted) {
-      predicate_code_.attempted = true;
-      predicate_code_.code =
-          JitInt64Kernels::CompileSelection(filter.stage.program);
-    }
-    if (predicate_code_.code) {
-      selection_vector_.resize(n);
-      std::optional<LambStageArena> arena;
-      if (filter.stage.program.NeedsArena()) {
-        if (ctx)
-          arena.emplace(&ctx->grant);
-        else
-          arena.emplace();
-      }
-      auto count = predicate_code_.code->RunSelection(
-          views.data(), filter.literals.data(),
-          input.HasSelection() ? input.Selection().data() : nullptr, n,
-          selection_vector_.data(), arena ? &*arena : nullptr);
-      if (arena) RETURN_IF_FAIL(arena->GetStatus());
-      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      if (count <= n) {
-        selection_vector_.resize(count);
-        compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
-        if (ctx)
-          ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
-        return Status::kSuccess;
-      }
-    }
-  }
-  // A failed JIT call has no visible output. Replay in logical order, so the
-  // first live error is identical to ordinary execution.
-  bool attempted = false;
-  auto flags = filter.Evaluate(input, input_schema_, &attempted);
-  if (!flags.HasValue()) {
-    // WHERE can suppress an earlier arithmetic error with a rejecting
-    // sibling. Reuse Selection's tolerant conjunct replay, keeping the
-    // incoming selection untouched until the entire batch succeeds.
-    if (BatchExpression::MustAbort(flags.GetStatus()) ||
-        filter.stage.program.code.back().op != BinaryOperation::kAnd)
-      return flags.GetStatus();
-    if (!selection_)
-      selection_ =
-          std::make_unique<Selection>(predicate_, input_schema_, nullptr);
-    ASSIGN_OR_RETURN(std::span<const uint32_t>, rows,
-                     selection_->SelectRows(input));
-    selection_vector_.assign(rows.begin(), rows.end());
+  const auto selected =
+      SelectStageRows(ctx, input, input_schema_, filter, compiled_->flat,
+                      compiled_->threshold, selection_vector_);
+  if (selected.HasValue()) {
+    if (selected.Value())
+      compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
     return Status::kSuccess;
   }
-  AppendTruthyIndices(flags.Value(), n, &selection_vector_);
+  // A rejecting WHERE sibling can suppress an earlier arithmetic error.
+  if (BatchExpression::MustAbort(selected.GetStatus()) ||
+      filter.stage.program.code.back().op != BinaryOperation::kAnd)
+    return selected.GetStatus();
+  if (!selection_)
+    selection_ =
+        std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+  ASSIGN_OR_RETURN(std::span<const uint32_t>, rows,
+                   selection_->SelectRows(input));
+  selection_vector_.assign(rows.begin(), rows.end());
   return Status::kSuccess;
 }
 

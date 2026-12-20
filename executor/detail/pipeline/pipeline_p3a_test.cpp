@@ -2628,6 +2628,65 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3aTest,
+     SelectionReplayChargesOnlyLiveRowsAndDiscardsFailedPrefix) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64)});
+  const auto s = ColumnValueExp("s");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto active = BinaryExpressionExp(ColumnValueExp("i"),
+                                          BinaryOperation::kGreaterThan, zero);
+  const auto length =
+      FunctionCallExp("length", {FunctionCallExp("concat", {s, s})});
+  const auto predicate = BinaryExpressionExp(
+      FunctionCallExp("if", {active, length, ConstantValueExp(Value(1))}),
+      BinaryOperation::kGreaterThan, zero);
+  const auto stage = LambFilterStage::Match(predicate, schema);
+  ASSERT_TRUE(stage && stage->predicate);
+  ASSERT_TRUE(stage->predicate->program.NeedsArena());
+
+  for (const char* threshold : {"1000", "1"}) {
+    SCOPED_TRACE(threshold);
+    ScopedEnvVar limit("TINYLAMB_JIT_THRESHOLD_ROWS", threshold);
+    FilterOp op(predicate, schema, stage);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(1024, 1024));
+    PipelineContext ctx(nullptr, std::move(grant));
+    DataChunk input(schema);
+    input.Append(Row({Value("skip"), Value(0)}));
+    input.Append(Row({Value(), Value(1)}));
+    input.Append(Row({Value(std::string(8192, 'b')), Value(1)}));
+    const std::array<uint32_t, 4> original{0, 1, 2, 0};
+    input.SetSelection(original);
+    bool exhausted = false, handled = false;
+
+    const auto failure =
+        op.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled);
+
+    EXPECT_EQ(failure.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_FALSE(handled);
+    ASSERT_TRUE(std::ranges::equal(input.Selection(), original));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(op.DirectJitBatches(), 0U);
+
+    input.SetSelection(std::array<uint32_t, 3>{0, 1, 0});
+    ASSERT_SUCCESS(
+        op.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled));
+
+    EXPECT_TRUE(handled);
+    ASSERT_EQ(input.Size(), 2U);
+    EXPECT_TRUE(
+        std::ranges::equal(input.Selection(), std::array<uint32_t, 2>{0, 0}));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(op.DirectJitBatches(),
+              JitInt64Kernels::Available() && std::string_view(threshold) == "1"
+                  ? 1U
+                  : 0U);
+  }
+}
+
 void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
                               bool dates = false, bool floating = false) {
   SCOPED_TRACE(scheme);

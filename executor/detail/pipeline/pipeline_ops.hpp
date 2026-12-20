@@ -217,6 +217,14 @@ class TupleCollectionSource final : public PipelineSource {
   std::string label_;
 };
 
+// One promotion per activation and input layout. Only immutable generated
+// code is shared. Input pointers and output rows belong to the caller.
+struct LambSelectionKernel {
+  std::atomic<size_t> rows{};
+  std::once_flag promote;
+  std::optional<JitInt64Kernels> kernel;
+};
+
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
  public:
@@ -437,12 +445,9 @@ class ParallelTableScanSource final : public PipelineSource {
     ScanPredicate(const LambProjectionStage::Item& item,
                   LambLiteralFrame literals,
                   const ParallelTableScanSource& scan);
-    const LambProjectionStage::Bound& ForBatch(size_t rows) const;
     LambProjectionStage::Bound cold;
     size_t threshold{JitDefaultThresholdRows()};
-    mutable std::atomic<size_t> eligible_rows{};
-    mutable std::once_flag promote;
-    mutable std::optional<LambProjectionStage::Bound> hot;
+    mutable LambSelectionKernel flat;
     // Input ordinals are independent of projected and physical column slots.
     std::array<slot_t, kMaxJitCols> slots{};
     size_t slot_count{};
@@ -451,9 +456,7 @@ class ParallelTableScanSource final : public PipelineSource {
     struct PackedBinding {
       std::once_flag claim;
       std::array<JitPackedLayout, kMaxJitCols> layouts;
-      std::atomic<size_t> rows{};
-      std::once_flag promote;
-      std::optional<JitInt64Kernels> kernel;
+      LambSelectionKernel selection;
     };
     mutable std::array<PackedBinding, 4> compressed;
     const JitInt64Kernels* BindPacked(std::span<const JitPackedLayout> layouts,
@@ -606,7 +609,7 @@ class FilterOp final : public PipelineOperator {
   struct SharedCompiledFilter {
     std::optional<LambProjectionStage::Bound> stage;
     // The prototype and all its workers belong to one graph activation.
-    mutable std::atomic<size_t> eligible_rows{};
+    mutable LambSelectionKernel flat;
     std::optional<Estimate> estimate;
     mutable std::atomic<uint64_t> input_rows{}, output_rows{};
     mutable std::atomic<size_t> direct_batches{}, fused_batches{};
@@ -625,13 +628,7 @@ class FilterOp final : public PipelineOperator {
                                                   const DataChunk& input,
                                                   bool* all_pass);
   Status EvaluateSelection(PipelineContext* ctx, const DataChunk& input);
-  bool promoted_{};
   bool worker_{};
-  struct Kernel {
-    bool attempted{};
-    std::optional<JitInt64Kernels> code;
-  };
-  Kernel predicate_code_;
   std::optional<JitInt64Kernels> fused_;
   std::weak_ptr<const void> fused_project_;
 
