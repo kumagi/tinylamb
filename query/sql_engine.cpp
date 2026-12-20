@@ -2076,6 +2076,85 @@ Status PopulateFromSources(
     const vector<Expr>* slotted_joins = nullptr,
     vector<optional<TableSampleSpec>>* slotted_samples = nullptr,
     bool* outer_first = nullptr) {
+  auto has_nested_subtree = [](auto& self, const vector<SelSrc>& srcs) -> bool {
+    for (const SelSrc& src : srcs) {
+      if (!src.nested_sources.empty() || self(self, src.nested_sources)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (has_nested_subtree(has_nested_subtree, s.Sources())) {
+    unordered_set<string> seen;
+    auto join_kind_code = [](JoinType jt) -> uint8_t {
+      switch (jt) {
+        case JT::kLeft:
+          return 0;
+        case JT::kRight:
+          return 1;
+        case JT::kFull:
+          return 2;
+        case JT::kInner:
+          return 3;
+        case JT::kCross:
+        default:
+          return 4;
+      }
+    };
+    auto build_list =
+        [&](auto& self, const vector<SelSrc>& srcs,
+            bool is_root) -> StatusOr<shared_ptr<QueryData::JoinTreeNode>> {
+      if (srcs.empty()) {
+        return Status::kInvalidArgument;
+      }
+      shared_ptr<QueryData::JoinTreeNode> acc;
+      for (size_t i = 0; i < srcs.size(); ++i) {
+        const SelSrc& src = srcs[i];
+        shared_ptr<QueryData::JoinTreeNode> node;
+        if (!src.nested_sources.empty()) {
+          ASSIGN_OR_RETURN(shared_ptr<QueryData::JoinTreeNode>, sub,
+                           self(self, src.nested_sources, false));
+          node = std::move(sub);
+        } else {
+          const string rel = SourceEffectiveName(src);
+          if (!seen.insert(AsciiToLower(rel)).second) {
+            *last_error = "duplicate FROM relation; use distinct aliases";
+            return Status::kInvalidArgument;
+          }
+          const size_t idx = q->from_.size();
+          q->from_.push_back(rel);
+          if (!src.alias.empty() && src.alias != src.table) {
+            q->aliases_.emplace(src.alias, src.table);
+          }
+          if (src.sample.has_value()) {
+            q->samples_.emplace(rel, src.sample.value());
+          }
+          node = make_shared<QueryData::JoinTreeNode>();
+          node->from_index = idx;
+        }
+        if (i == 0) {
+          if (is_root && outer_first != nullptr && src.join_condition &&
+              IsOuterJoinType(src.join_type)) {
+            *outer_first = true;
+            return node;
+          }
+          acc = std::move(node);
+        } else {
+          auto jn = make_shared<QueryData::JoinTreeNode>();
+          jn->join_kind = join_kind_code(src.join_type);
+          jn->on_condition = src.join_condition;
+          jn->left = std::move(acc);
+          jn->right = std::move(node);
+          acc = std::move(jn);
+        }
+      }
+      return acc;
+    };
+    ASSIGN_OR_RETURN(shared_ptr<QueryData::JoinTreeNode>, tree,
+                     build_list(build_list, s.Sources(), true));
+    q->join_tree_ = std::move(tree);
+    return Status::kSuccess;
+  }
   unordered_set<string> seen;
   seen.reserve(s.Sources().size());
   for (size_t i = 0; i < s.Sources().size(); ++i) {
@@ -8816,27 +8895,51 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   const bool outer_bridge_slice_eff = [&] {
-    for (size_t i = 0; i < sel.Sources().size(); ++i) {
-      const SelSrc& s = sel.Sources()[i];
-      if (!s.using_columns.empty() || s.from_nested_join) {
-        return false;
+    auto check_sources = [&](auto& self, const vector<SelSrc>& srcs) -> bool {
+      for (size_t i = 0; i < srcs.size(); ++i) {
+        const SelSrc& s = srcs[i];
+        if (!s.using_columns.empty()) {
+          return false;
+        }
+        if (!s.nested_sources.empty()) {
+          if (i == 0 && s.join_condition && IsOuterJoinType(s.join_type)) {
+            return false;
+          }
+          if (s.join_condition && NeedsRelationalEvaluation(s.join_condition)) {
+            return false;
+          }
+          if (!self(self, s.nested_sources)) {
+            return false;
+          }
+          continue;
+        }
+        if (s.from_nested_join) {
+          return false;
+        }
+        if (!s.join_condition || !IsOuterJoinType(s.join_type)) {
+          continue;
+        }
+        if (i == 0 || NeedsRelationalEvaluation(s.join_condition)) {
+          return false;
+        }
       }
-      if (!s.join_condition || !IsOuterJoinType(s.join_type)) {
-        continue;
-      }
-      if (i == 0 || NeedsRelationalEvaluation(s.join_condition)) {
-        return false;
-      }
-    }
-    return true;
+      return true;
+    };
+    return check_sources(check_sources, sel.Sources());
   }();
+  auto sources_plain_rec = [&](auto& self, const vector<SelSrc>& srcs) -> bool {
+    return rg::all_of(srcs, [&](const SelSrc& s) {
+      if (!s.nested_sources.empty()) {
+        return !s.unnest && !s.is_lateral && self(self, s.nested_sources);
+      }
+      const bool ld =
+          s.query && !s.alias.empty() && derived_plans.contains(s.alias);
+      return (!s.query || ld) && !s.unnest && !s.is_lateral &&
+             (!s.table.empty() || ld);
+    });
+  };
   const bool sources_effectively_plain =
-      rg::all_of(sel.Sources(), [&](const SelSrc& s) {
-        const bool ld =
-            s.query && !s.alias.empty() && derived_plans.contains(s.alias);
-        return (!s.query || ld) && !s.unnest && !s.is_lateral &&
-               (!s.table.empty() || ld);
-      });
+      sources_plain_rec(sources_plain_rec, sel.Sources());
   if (sel.WithQueries().empty() && sources_effectively_plain) {
     if (Status gc =
             ValidateGroupedSelectColumns(sel, ctx, &lifted, &derived_plans);
@@ -9186,8 +9289,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   vector<optional<TableSampleSpec>> slotted_samples;
   slotted_samples.reserve(sel.Sources().size());
   for (const SelSrc& source : sel.Sources()) {
-    if (source.query != nullptr) {
+    if (source.query != nullptr || !source.nested_sources.empty()) {
       literal_slots.ok = false;
+      plan_cache_exact_only_ = true;
     }
     if (source.sample) {
       TableSampleSpec sample = *source.sample;

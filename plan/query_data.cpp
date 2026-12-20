@@ -700,6 +700,18 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
     for (OuterJoinEdge& edge : outer_joins_) {
       edge.on_condition = fn(edge.on_condition);
     }
+    auto apply_tree = [&](auto& self,
+                          const std::shared_ptr<JoinTreeNode>& n) -> void {
+      if (!n) {
+        return;
+      }
+      if (n->on_condition) {
+        n->on_condition = fn(n->on_condition);
+      }
+      self(self, n->left);
+      self(self, n->right);
+    };
+    apply_tree(apply_tree, join_tree_);
   };
   apply_main([&](const Expression& e) { return BindFieldPaths(e, sc); });
   for (auto& [_, sample] : samples_) {
@@ -780,6 +792,18 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
   for (OuterJoinEdge& edge : outer_joins_) {
     RETURN_IF_FAIL(check(ResolveExpression(edge.on_condition, sc)));
   }
+  auto resolve_tree = [&](auto& self,
+                          const std::shared_ptr<JoinTreeNode>& n) -> Status {
+    if (!n) {
+      return Status::kSuccess;
+    }
+    if (n->on_condition) {
+      RETURN_IF_FAIL(check(ResolveExpression(n->on_condition, sc)));
+    }
+    RETURN_IF_FAIL(self(self, n->left));
+    return self(self, n->right);
+  };
+  RETURN_IF_FAIL(resolve_tree(resolve_tree, join_tree_));
   for (auto& [_, sample] : samples_) {
     for (Expression& p : sample.partition_by) {
       RETURN_IF_FAIL(check(ResolveExpression(p, sc)));

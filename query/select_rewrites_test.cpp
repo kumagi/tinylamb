@@ -2497,5 +2497,107 @@ TEST_F(SelectRewritesTest,
   ASSERT_EQ(zero_rows.size(), 2U);
 }
 
+TEST_F(SelectRewritesTest,
+       ParenthesizedJoinDerivedNullProjectionAndSampledOuterPrefix) {
+  for (const char* sql : {
+           "CREATE TABLE p03_a (k INT64);",
+           "CREATE TABLE p03_b (k INT64);",
+           "CREATE TABLE p03_c (k INT64);",
+           "CREATE TABLE p03_empty (k INT64);",
+           "INSERT INTO p03_a VALUES (1), (2);",
+           "INSERT INTO p03_b VALUES (1);",
+           "INSERT INTO p03_c VALUES (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_rows = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // R1: a LEFT JOIN (b JOIN c ON b.k = c.k) ON a.k = b.k
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, p03_b.k, p03_c.k "
+        "FROM p03_a LEFT JOIN (p03_b JOIN p03_c ON p03_b.k = p03_c.k) "
+        "ON p03_a.k = p03_b.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_TRUE(rows[1][2].IsNull());
+  }
+
+  // R1 with empty right subtree.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, p03_b.k, p03_empty.k "
+        "FROM p03_a LEFT JOIN (p03_b JOIN p03_empty ON p03_b.k = p03_empty.k) "
+        "ON p03_a.k = p03_b.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_TRUE(rows[0][1].IsNull());
+    EXPECT_TRUE(rows[1][1].IsNull());
+  }
+
+  // R2: non-null-preserving projection on null-supplying side of LEFT JOIN.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, d.flag, d.nz "
+        "FROM p03_a LEFT JOIN "
+        "(SELECT k, 1 AS flag, COALESCE(k, 99) AS nz FROM p03_b) d "
+        "ON p03_a.k = d.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_TRUE(rows[1][2].IsNull());
+  }
+
+  // R2 flipped: RIGHT JOIN with non-null-preserving derived on left.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, d.flag "
+        "FROM (SELECT k, 1 AS flag FROM p03_b) d RIGHT JOIN p03_a "
+        "ON p03_a.k = d.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+  }
+
+  // F1: sampled prefix of 2+ tables before LEFT JOIN.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, p03_b.k, p03_c.k "
+        "FROM p03_a TABLESAMPLE SYSTEM (100 PERCENT) "
+        "JOIN p03_b ON p03_a.k = p03_b.k "
+        "LEFT JOIN p03_c ON p03_c.k = p03_a.k");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

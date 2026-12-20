@@ -974,9 +974,30 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
   for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
     hidden.insert(Low(base_schema.GetColumn(i).Name().name));
   }
+  auto is_null_preserving = [](auto& self, const Expr& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    if (IsCol(e)) {
+      return true;
+    }
+    if (e->Type() == TT::kCastExp) {
+      return self(self, e->AsCastExpression().Child());
+    }
+    if (e->Type() == TT::kUnaryExp) {
+      const auto& u = e->AsUnaryExpression();
+      return (u.Op() == UO::kMinus || u.Op() == UO::kNot) &&
+             self(self, u.Child());
+    }
+    return false;
+  };
   ExprMap outputs;
   for (const auto& item : *inner_items) {
     if (item.name.empty() || !IsSafeScalarItem(item.expression)) {
+      return false;
+    }
+    if (where_to_on &&
+        !is_null_preserving(is_null_preserving, item.expression)) {
       return false;
     }
     auto rb = rebind_inner(item.expression);

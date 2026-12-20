@@ -318,9 +318,15 @@ struct Binder {
     }
     auto items = select.SelectList();
     RETURN_IF_FAIL(Bind(items));
+    auto bind_source = [&](auto& self, Src& s) -> Status {
+      for (Src& child : s.nested_sources) {
+        RETURN_IF_FAIL(self(self, child));
+      }
+      return Bind(s.query, s.sample, s.unnest, s.join_condition);
+    };
     auto sources = select.Sources();
     for (Src& s : sources) {
-      RETURN_IF_FAIL(Bind(s.query, s.sample, s.unnest, s.join_condition));
+      RETURN_IF_FAIL(bind_source(bind_source, s));
     }
     result->SetSources(std::move(sources));
     auto where = select.WhereClause();

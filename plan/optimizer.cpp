@@ -1692,8 +1692,25 @@ GroupId BuildOuterChain(cascades::Memo& memo, const QueryData& q,
                         const std::unordered_map<Str, GroupId>* leaves) {
   const size_t pc = q.outer_joins_.front().right_index;
   Strs cov(q.from_.begin(), q.from_.begin() + static_cast<std::ptrdiff_t>(pc));
-  GroupId acc =
-      leaves != nullptr ? leaves->at(cov.front()) : memo.EnsureGroup(cov);
+  GroupId acc = 0;
+  if (leaves != nullptr) {
+    acc = leaves->at(cov.front());
+    Strs pref{cov.front()};
+    for (size_t i = 1; i < pc; ++i) {
+      pref.push_back(cov[i]);
+      const GroupId r = leaves->at(cov[i]);
+      LE j = memo.NewJoin(acc, r);
+      const bool hp = j.predicate && *j.predicate;
+      j.operation = hp ? j.operation : Op::kCrossJoin;
+      acc = memo.EnsureDerivedGroup(
+          pref, "sample_outer_prefix|" + std::to_string(acc) + "|" +
+                    std::to_string(r) + "|" +
+                    (hp ? LenTag(ExprText(*j.predicate)) : Str("cross")));
+      memo.AddExpression(acc, std::move(j));
+    }
+  } else {
+    acc = memo.EnsureGroup(cov);
+  }
   size_t oi = 0;
   for (size_t fi = pc; fi < q.from_.size(); ++fi) {
     const Str& rn = q.from_[fi];
@@ -1800,8 +1817,48 @@ StatusOr<Plan> OptimizeNoFrom(const QueryData& q, const Nameds& exp_sel,
   return std::move(trace.plan);
 }
 
+GroupId BuildJoinTree(
+    cascades::Memo& memo, const QueryData& q,
+    const QueryData::JoinTreeNode& root,
+    const std::unordered_map<const QueryData::JoinTreeNode*, Expr>& on_map,
+    const std::unordered_map<Str, GroupId>* leaves) {
+  size_t seq = 0;
+  auto rec = [&](auto& self,
+                 const QueryData::JoinTreeNode& n) -> std::pair<GroupId, Strs> {
+    if (!n.left && !n.right) {
+      const Str& rel = q.from_.at(n.from_index);
+      const GroupId g =
+          leaves != nullptr ? leaves->at(rel) : memo.EnsureGroup({rel});
+      return {g, Strs{rel}};
+    }
+    auto [lg, lrels] = self(self, *n.left);
+    auto [rg, rrels] = self(self, *n.right);
+    Strs cov = std::move(lrels);
+    cov.insert(cov.end(), rrels.begin(), rrels.end());
+    const auto it = on_map.find(&n);
+    const Expr on = it != on_map.end() ? it->second : n.on_condition;
+    const Str tag = "join_tree|" + std::to_string(seq++) + "|" +
+                    std::to_string(static_cast<int>(n.join_kind));
+    const GroupId o = memo.EnsureDerivedGroup(cov, tag);
+    if (n.join_kind <= 2) {
+      memo.AddExpression(o,
+                         cascades::Memo::NewOuterJoin(lg, rg, on, n.join_kind));
+    } else if (n.join_kind == 3 && on) {
+      memo.AddExpression(o, memo.NewJoin(lg, rg, on));
+    } else {
+      memo.AddExpression(o,
+                         LE{.operation = Op::kCrossJoin, .children = {lg, rg}});
+    }
+    return {o, std::move(cov)};
+  };
+  return rec(rec, root).first;
+}
+
 GroupId BuildSampleRoot(cascades::Memo& memo, const QueryData& q,
-                        const Exprs& outer_ons, bool is_outer) {
+                        const Exprs& outer_ons,
+                        const std::unordered_map<const QueryData::JoinTreeNode*,
+                                                 Expr>& join_tree_ons,
+                        bool is_outer) {
   std::unordered_map<Str, GroupId> leaves;
   for (const Str& rel : q.from_) {
     const GroupId base = memo.EnsureGroup({rel});
@@ -1823,6 +1880,9 @@ GroupId BuildSampleRoot(cascades::Memo& memo, const QueryData& q,
     se.sample_with_weight = s->second.with_weight;
     se.sample_weight_alias = s->second.weight_alias;
     leaves[rel] = WrapUnary(memo, {rel}, "sample|" + rel, src, std::move(se));
+  }
+  if (q.join_tree_ != nullptr) {
+    return BuildJoinTree(memo, q, *q.join_tree_, join_tree_ons, &leaves);
   }
   if (is_outer) {
     return BuildOuterChain(memo, q, outer_ons, &leaves);
@@ -2068,7 +2128,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   const bool has_win = !win_specs.empty();
 
   // Skip join elimination while extracted $winN references are live.
-  if (q.samples_.empty() && !has_win) {
+  if (q.samples_.empty() && !has_win && q.join_tree_ == nullptr) {
     bool used_snap = false;
     auto elim =
         q.outer_joins_.empty()
@@ -2118,14 +2178,43 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(Expr, simp_pred, rw_bool(pred, true));
   pred = std::move(simp_pred);
 
-  const bool is_outer = !q.outer_joins_.empty();
-  const bool left_chain = LeftDeepLeftJoinSpine(q);
+  const bool has_join_tree = q.join_tree_ != nullptr;
+  const bool is_outer = !q.outer_joins_.empty() || has_join_tree;
+  const bool left_chain = !has_join_tree && LeftDeepLeftJoinSpine(q);
   Exprs outer_ons;
   for (const auto& edge : q.outer_joins_) {
     ASSIGN_OR_RETURN(Expr, on, rw_bool(edge.on_condition, true));
     outer_ons.push_back(std::move(on));
   }
-  if (is_outer && !SupportsOuterSlice(q, has_agg, pred, outer_ons, exp_sel)) {
+  std::unordered_map<const QueryData::JoinTreeNode*, Expr> join_tree_ons;
+  if (has_join_tree) {
+    if (has_agg || q.require_row_position_ || q.from_.size() < 2) {
+      return Status::kNotImplemented;
+    }
+    auto rw_tree = [&](auto& self, const QueryData::JoinTreeNode& n) -> Status {
+      if (!n.left && !n.right) {
+        return n.from_index < q.from_.size() ? Status::kSuccess
+                                             : Status::kInvalidArgument;
+      }
+      if (!n.left || !n.right || n.join_kind > 4) {
+        return Status::kInvalidArgument;
+      }
+      if (n.join_kind <= 2 && !n.on_condition) {
+        return Status::kNotImplemented;
+      }
+      if (n.on_condition) {
+        if (rd::TreeContainsWindowCall(n.on_condition)) {
+          return Status::kNotImplemented;
+        }
+        ASSIGN_OR_RETURN(Expr, on, rw_bool(n.on_condition, true));
+        join_tree_ons.emplace(&n, std::move(on));
+      }
+      RETURN_IF_FAIL(self(self, *n.left));
+      return self(self, *n.right);
+    };
+    RETURN_IF_FAIL(rw_tree(rw_tree, *q.join_tree_));
+  } else if (is_outer &&
+             !SupportsOuterSlice(q, has_agg, pred, outer_ons, exp_sel)) {
     return Status::kNotImplemented;
   }
   if (has_win && (has_agg || q.require_row_position_ ||
@@ -2409,7 +2498,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   } else {
     ASSIGN_OR_RETURN(GroupId, unused, memo.TryBuild(q.from_, conjs));
     (void)unused;
-    root = BuildOuterChain(memo, q, outer_ons, nullptr);
+    root = has_join_tree
+               ? BuildJoinTree(memo, q, *q.join_tree_, join_tree_ons, nullptr)
+               : BuildOuterChain(memo, q, outer_ons, nullptr);
   }
   for (const auto& lf : lifted) {
     if (lf.expr.operation != Op::kScan && memo.ContainsRelation({lf.alias})) {
@@ -2429,7 +2520,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   memo.SetTableSchemas(schemas);
 
   if (!q.samples_.empty()) {
-    root = BuildSampleRoot(memo, q, outer_ons, is_outer);
+    root = BuildSampleRoot(memo, q, outer_ons, join_tree_ons, is_outer);
   } else if (!is_outer) {
     MarkProvenOneToOneJoins(q, ctx, memo, opts.allow_snapshot_proof_scans);
   }
