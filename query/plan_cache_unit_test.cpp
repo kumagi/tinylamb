@@ -115,10 +115,21 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
       }
     }
   };
+  constexpr auto split = "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN";
+  const ScopedEnv clear_split(split, nullptr);
   const ScopedEnv clear_scalar("TINYLAMB_SCALAR_FN_CASCADES", nullptr);
   const ScopedEnv clear_dis("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
   const ScopedEnv clear_route("TINYLAMB_GROUPED_ROUTE", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
+
+  {
+    const ScopedEnv disable(split, "1");
+    const uint64_t disabled = CurrentPlanOptToggleBits();
+    EXPECT_NE(disabled, baseline);
+    const ScopedEnv enable(split, "off");
+    EXPECT_EQ(CurrentPlanOptToggleBits(), baseline);
+  }
+  EXPECT_EQ(CurrentPlanOptToggleBits(), baseline);
 
   {
     const ScopedEnv e("TINYLAMB_SCALAR_FN_CASCADES", "1");
@@ -409,7 +420,8 @@ TEST(PlanCacheToggleInvalidationTest, BothCachesCheckAllMemorySettings) {
                .always_spill = !settings.always_spill});
 }
 
-TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
+static void CheckPlanToggleIsolation(const char* toggle,
+                                     const std::string& fp) {
   struct ScopedUnset {  // NOLINT(cppcoreguidelines-special-member-functions):
                         // scope-owned cleanup.
     const char* name;
@@ -431,13 +443,13 @@ TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
     }
   };
 
-  ScopedUnset guard("TINYLAMB_DISABLE_ROW_IN_MASK");
+  SCOPED_TRACE(toggle);
+  ScopedUnset guard(toggle);
   PreparedPlanSessionCache session;
   ScopedPreparedPlanSession session_scope(&session);
 
   const auto* dummy_db = reinterpret_cast<const Database*>(0x123456);
   const uint64_t epoch = 42;
-  const std::string fp = "SELECT * FROM t WHERE (a, b) IN ((1, 2))";
 
   const uint64_t bits_on = CurrentPlanOptToggleBits();
   auto plan_on = std::make_shared<CompiledPlan>();
@@ -451,7 +463,7 @@ TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
   EXPECT_EQ(PreparedPlanCache::Instance().Find(fp, dummy_db, epoch, bits_on),
             plan_on);
 
-  ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_ROW_IN_MASK", "1", 1);
+  ::tinylamb::platform::SetEnv(toggle, "1", 1);
   const uint64_t bits_off = CurrentPlanOptToggleBits();
   EXPECT_NE(bits_off, bits_on);
   EXPECT_NE(PlanCacheKeyWithOptBits(fp, bits_off),
@@ -478,6 +490,13 @@ TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
   EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, bits_on), nullptr);
   EXPECT_EQ(FindThreadCompiledPlan(fp, dummy_db, epoch, bits_off), plan_off);
   ForgetThreadCompiledPlan(fp, bits_off);
+}
+
+TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
+  CheckPlanToggleIsolation("TINYLAMB_DISABLE_ROW_IN_MASK",
+                           "SELECT * FROM t WHERE (a, b) IN ((1, 2))");
+  CheckPlanToggleIsolation("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN",
+                           "SELECT * FROM t WHERE COSINE_DISTANCE(a,b) < 0.1");
 }
 
 TEST(PlanCacheToggleInvalidationTest,
