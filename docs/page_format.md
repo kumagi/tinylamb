@@ -22,6 +22,13 @@ This version applies to the column payload only.
   have been removed; all indexes and catalog maps are stored as LSM-Tree runs
   in `PageManager`.
 
+An append to a terminal columnar stub with fewer than
+`RowPage::kMaxSlotsPerBlock` rows hydrates that page from TLCS and retries
+the normal slot and byte capacity checks. Hydration runs without the page
+latch, so the writer reacquires the page and rechecks its state. If the row
+does not fit, the usual tail reservation and commit rules still apply.
+Other transactions cannot follow an unpublished successor.
+
 ## `<dbname>.db` snapshot format (`page/page_manager.cpp`)
 
 When LSM compaction completes or an explicit `WriteCheckpoint` runs with a
