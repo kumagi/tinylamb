@@ -1016,6 +1016,46 @@ TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
   EXPECT_EQ(renders.load(), 1);
 }
 
+TEST(PipelineP3aTest, AggregateFilterUsesLogicalRowsBeforeEvaluatingChild) {
+  const Schema input("t", {Column("x", ValueType::kInt64)});
+  const Schema output("o", {Column("total", ValueType::kDouble)});
+  const auto x = ColumnValueExp("x");
+  auto child = FunctionCallExp("sqrt", {x});
+  auto positive = BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(0)));
+  const auto ratio =
+      FunctionCallExp("safe_divide", {ConstantValueExp(Value(16)), x});
+  auto filter = BinaryExpressionExp(ratio, BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(1.0)));
+  DataChunk input_rows(input);
+  for (auto v : {Value(-1), Value(4), Value(0), Value(), Value(9), Value(16)})
+    input_rows.Append(Row({v}));
+  input_rows.SetSelection(std::array<uint32_t, 7>{4, 0, 2, 4, 3, 1, 5});
+  PipelineContext ctx(nullptr, QueryMemoryGrant(), 2);
+  OocGroupAggSink sink(input, {},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kSum, child)},
+                       output);
+  sink.SetInputFilter(
+      BinaryExpressionExp(filter, BinaryOperation::kAnd, positive));
+
+  ASSERT_SUCCESS(sink.Init(&ctx, 2));
+  for (size_t i = 0; i < sink.WorkerCount(); ++i) {
+    ASSERT_SUCCESS(sink.Consume(&ctx, i, input_rows));
+  }
+  const auto workers = sink.WorkerCount();
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  DataChunk result;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 2));
+
+  ASSERT_TRUE(got);
+  ASSERT_EQ(result.Size(), 1U);
+  EXPECT_EQ(result.RowAt(0)[0], Value(8.0 * workers));
+}
+
 TEST(PipelineP3aTest, ComputedGroupKeysShareLambScalarAndReplaySelections) {
   const Schema input("t", {Column("k", ValueType::kInt64)});
   const Schema output("o", {Column("key", ValueType::kDouble),

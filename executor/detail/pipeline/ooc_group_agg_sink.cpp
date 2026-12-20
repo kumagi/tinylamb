@@ -2553,11 +2553,9 @@ StatusOr<ColumnVector> OocGroupAggSink::EvaluateChild(PipelineContext* ctx,
     lamb_agg_jit_attempts_ += attempted;
     return result;
   }
-  ColumnVector out;
-  if (agg_child_jit_[i] &&
-      TryEvaluateChunkWithJit(*agg_child_jit_[i], input, &out))
-    return out;
-  return agg_child_bytecode_[i]->TryEvaluateBatch(input);
+  return agg_child_programs_[i]->Evaluate(
+      input, input_schema_, batch_threshold_, batch_early_threshold_,
+      child_jit_batches_);
 }
 
 // Direct Pipeline IR clients have no HighProgram. Bind their physical
@@ -4059,7 +4057,7 @@ void OocGroupAggSink::SetInputFilter(Expression predicate) {
       input_filter_ ? SplitConjuncts(input_filter_) : std::vector<Expression>{};
   input_filter_always_true_ = false;
   input_filter_always_false_ = false;
-  input_filter_bytecode_.reset();
+  input_filter_program_.reset();
   if (!input_filter_) {
     return;
   }
@@ -4072,10 +4070,8 @@ void OocGroupAggSink::SetInputFilter(Expression predicate) {
     }
     return;
   }
-  if (BytecodeEnabled()) {
-    input_filter_bytecode_ = BytecodeCompiler::Compile(
-        input_filter_, input_schema_, BytecodeCompiler::Context::kFilter);
-  }
+  if (input_filter_program_.emplace(input_filter_, input_schema_).Empty())
+    input_filter_program_.reset();
 }
 
 StatusOr<bool> OocGroupAggSink::KeepsGroupRow(const Row& group_row) const {
@@ -4248,13 +4244,12 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
 
   BindAggregateInputs();
   group_key_programs_.clear();
-  key_jit_batches_ = 0;
-  agg_child_bytecode_.resize(aggregates_.size());
-  for (auto& bc : agg_child_bytecode_) {
-    bc.reset();
-  }
-  agg_child_jit_.clear();
-  agg_child_jit_.resize(aggregates_.size());
+  key_jit_batches_ = filter_jit_batches_ = child_jit_batches_ = 0;
+  const bool stage_disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  batch_threshold_ = stage_disabled ? SIZE_MAX : JitDefaultThresholdRows();
+  batch_early_threshold_ = stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
+  agg_child_programs_.clear();
+  agg_child_programs_.resize(aggregates_.size());
   all_aggregates_direct_ = true;
   compact_capable_ = all_combinable_ &&
                      (!group_keys_.empty() ||
@@ -4263,12 +4258,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
                      group_keys_.size() <= CompactState::kMaxCompactKeys;
   for (size_t ki = 0; compact_capable_ && ki < group_keys_.size(); ++ki) {
     if (group_key_slots_[ki]) continue;
-    if (group_key_programs_.empty()) {
+    if (group_key_programs_.empty())
       group_key_programs_.resize(group_keys_.size());
-      const bool disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
-      key_threshold_ = disabled ? SIZE_MAX : JitDefaultThresholdRows();
-      key_early_threshold_ = disabled ? SIZE_MAX : JitEarlyPromotionRows();
-    }
     const auto& program =
         group_key_programs_[ki].emplace(group_keys_[ki], input_schema_, ki);
     if (program.Empty()) compact_capable_ = false;
@@ -4291,13 +4282,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
         agg->Child() != nullptr && BytecodeEnabled()) {
       agg_direct_slots_[ai].volatile_child = ContainsVolatileCall(agg->Child());
-      agg_child_bytecode_[ai] = BytecodeCompiler::Compile(
-          agg->Child(), input_schema_, BytecodeCompiler::Context::kValue);
-      if (!agg_child_bytecode_[ai].has_value()) {
+      auto& program = agg_child_programs_[ai];
+      if (program.emplace(agg->Child(), input_schema_, ai).Empty()) {
+        program.reset();
         compact_capable_ = false;
-      } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        agg_child_jit_[ai] = JitBranchlessProgram::CompileForChunk(
-            *agg_child_bytecode_[ai], input_schema_);
       }
     } else {
       compact_capable_ = false;
@@ -4373,7 +4361,12 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   auto child = std::make_unique<OocGroupAggSink>(
       input_schema_, group_keys_, aggregates_, output_schema_, label_);
   if (input_filter_) {
-    child->SetInputFilter(input_filter_);
+    child->input_filter_ = input_filter_;
+    child->input_filter_conjuncts_ = input_filter_conjuncts_;
+    child->input_filter_always_true_ = input_filter_always_true_;
+    child->input_filter_always_false_ = input_filter_always_false_;
+    if (input_filter_program_)
+      child->input_filter_program_ = input_filter_program_->CloneForWorker();
   }
   child->compact_layout_ = compact_layout_;
   child->child_stages_ = child_stages_;
@@ -4459,6 +4452,8 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
       continue;
     }
     key_jit_batches_ += workers_[wi]->key_jit_batches_;
+    filter_jit_batches_ += workers_[wi]->filter_jit_batches_;
+    child_jit_batches_ += workers_[wi]->child_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
     fused_child_batches_ += workers_[wi]->fused_child_batches_;
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
@@ -4816,7 +4811,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           !group_key_programs_[k])
         return demote();
       auto result = group_key_programs_[k]->Evaluate(
-          input, input_schema_, key_threshold_, key_early_threshold_,
+          input, input_schema_, batch_threshold_, batch_early_threshold_,
           key_jit_batches_);
       if (!result.HasValue()) return demote();
       compact_key_eval_cols_[k] = result.MoveValue();
@@ -5700,18 +5695,19 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       const size_t n = input.Size();
       input_filter_selected_.clear();
       input_filter_selected_.reserve(n);
-      bool used_bytecode = false;
-      if (!input.HasSelection() && input_filter_bytecode_.has_value() &&
+      bool used_batch = false;
+      if (input_filter_program_ &&
           input.ColumnCount() == input_schema_.ColumnCount()) {
-        StatusOr<ColumnVector> batch =
-            input_filter_bytecode_->TryEvaluateBatch(input);
+        StatusOr<ColumnVector> batch = input_filter_program_->Evaluate(
+            input, input_schema_, batch_threshold_, batch_early_threshold_,
+            filter_jit_batches_);
         if (batch.HasValue()) {
-          used_bytecode = true;
+          used_batch = true;
           RETURN_IF_FAIL(
               SelectTruthyRows(batch.Value(), n, ctx, &input_filter_selected_));
         }
       }
-      if (!used_bytecode) {
+      if (!used_batch) {
         for (size_t i = 0; i < n; ++i) {
           if ((i & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -5787,7 +5783,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                              aggregates_[a], state, input, input_schema_));
         if (!handled &&
             (ChildStage(a) ||
-             (!input.HasSelection() && agg_child_bytecode_[a])) &&
+             (!input.HasSelection() && agg_child_programs_[a])) &&
             IsSimpleAggExpr(aggregates_[a])) {
           auto eval_or = EvaluateChild(ctx, a, input, children);
           if (!eval_or.HasValue() && ChildStage(a)) {
@@ -7667,27 +7663,14 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (fused_child_batches_)
       out << " [lamb_agg_fused_batches=" << fused_child_batches_
           << " outputs=" << child_stages_->unique.size() << "]";
-    size_t jit_agg_cnt = 0;
-    for (const auto& j : agg_child_jit_) {
-      if (j.has_value()) {
-        ++jit_agg_cnt;
-      }
-    }
+    if (filter_jit_batches_)
+      out << " [jit_agg_filter_batches=" << filter_jit_batches_ << "]";
+    if (child_jit_batches_)
+      out << " [jit_agg_child_batches=" << child_jit_batches_ << "]";
     if (key_jit_batches_)
       out << " [jit_group_key_batches=" << key_jit_batches_ << "]";
-    if (jit_agg_cnt > 0 || group_agg_jit_batches_ > 0) {
-      out << " [";
-      if (jit_agg_cnt > 0) {
-        out << "jit_agg=" << jit_agg_cnt;
-      }
-      if (group_agg_jit_batches_ > 0) {
-        if (jit_agg_cnt > 0) {
-          out << ", ";
-        }
-        out << "jit_group_agg=" << group_agg_jit_batches_;
-      }
-      out << "]";
-    }
+    if (group_agg_jit_batches_)
+      out << " [jit_group_agg=" << group_agg_jit_batches_ << "]";
     out << "\n"
         << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "Aggregate input_rows=" << total_input_rows_ << " groups=";

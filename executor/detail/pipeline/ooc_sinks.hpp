@@ -550,7 +550,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<Expression> input_filter_conjuncts_;
   bool input_filter_always_true_{false};
   bool input_filter_always_false_{false};
-  std::optional<BytecodeProgram> input_filter_bytecode_;
+  std::optional<BatchExpression> input_filter_program_;
   std::vector<uint32_t> input_filter_selected_;
   uint64_t filtered_input_rows_{0};
   std::optional<size_t> output_limit_;
@@ -558,7 +558,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BatchExpression>> group_key_programs_;
-  size_t key_threshold_{}, key_early_threshold_{}, key_jit_batches_{};
+  size_t batch_threshold_{}, batch_early_threshold_{};
+  size_t key_jit_batches_{}, filter_jit_batches_{}, child_jit_batches_{};
   void BindAggregateInputs();
   using Child = LambProjectionStage::Bound;
   struct ChildStages;
@@ -571,8 +572,7 @@ class OocGroupAggSink final : public PipelineSink {
       fused_child_batches_{};
   size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
-  std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;
-  std::vector<std::optional<JitBranchlessProgram>> agg_child_jit_;
+  std::vector<std::optional<BatchExpression>> agg_child_programs_;
   std::optional<JitGroupAggKernel> group_agg_jit_;
   std::vector<JitGroupAggSpec> group_agg_jit_specs_;
   size_t folded_rows_{};
