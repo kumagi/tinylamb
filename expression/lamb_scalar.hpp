@@ -18,7 +18,7 @@ namespace tinylamb {
 // defines value i. Only input and literal ordinals cross the kernel ABI.
 struct LambScalar {
   struct Input {
-    const void* values;  // int64_t[] or double[] according to the input type.
+    const void* values;  // int64_t[], double[] or borrowed StringSlice[].
     const uint64_t* nulls;
   };
   struct Output {
@@ -133,9 +133,25 @@ struct LambScalar {
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
+    return type == ValueType::kVarChar || type == ValueType::kBytes;
+  }
+  [[nodiscard]] static bool ByteLength(ScalarFunctionId id,
+                                       ValueType type) noexcept {
+    return type == ValueType::kBytes || id == ScalarFunctionId::kByteLength ||
+           id == ScalarFunctionId::kOctetLength;
+  }
   [[nodiscard]] static std::optional<ValueType> BuiltinResult(
       ScalarFunctionId builtin, ValueType input,
       std::optional<ValueType> second = {}) noexcept {
+    if (!second && SliceInput(input)) {
+      using enum ScalarFunctionId;
+      if (builtin == kLength || builtin == kCharacterLength ||
+          builtin == kCharLength || builtin == kByteLength ||
+          builtin == kOctetLength)
+        return ValueType::kInt64;
+      return {};
+    }
     if (input != ValueType::kInt64 && input != ValueType::kDouble) return {};
     using enum ScalarFunctionId;
     if (second) {
@@ -265,7 +281,8 @@ struct LambScalar {
         case Kind::kNullIfError:
           if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
               inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
-              code[inst.lhs].type == ValueType::kDate ||
+              (code[inst.lhs].type == ValueType::kDate ||
+               SliceInput(code[inst.lhs].type)) ||
               inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
                                                         : code[inst.lhs].type))
             return false;
@@ -309,7 +326,8 @@ struct LambScalar {
         case Kind::kLiteral:
           if ((inst.type != ValueType::kInt64 &&
                inst.type != ValueType::kDouble &&
-               inst.type != ValueType::kDate) ||
+               inst.type != ValueType::kDate &&
+               !(inst.kind == Kind::kInput && SliceInput(inst.type))) ||
               inst.lhs != (inst.kind == Kind::kInput ? inputs++ : literals++) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;

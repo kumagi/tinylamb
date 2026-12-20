@@ -32,6 +32,7 @@
 #include "common/log_message.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
+#include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -1953,6 +1954,10 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
 SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
+// A borrowed slice remains valid only for the current stage invocation.
+extern "C" int64_t TinylambCharacterLength(const StringSlice* slice) noexcept {
+  return Utf8CodePointCountSwar(slice->View());
+}
 // This address is process-local, like the exact SUM runtime helper. No
 // query-owned objects or exception state cross the generated call boundary.
 // A failure rejects the private output batch for ordered status replay.
@@ -2074,6 +2079,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           auto* missing = u.IfElse(
               u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
               [&] { return IsNull(bitmap, physical); });
+          if (LambScalar::SliceInput(inst.type)) {
+            // Only length calls can consume a slice. Never load its payload
+            // before resolving the input NULL and control-flow masks.
+            static_assert(sizeof(StringSlice) == 16 &&
+                          offsetof(StringSlice, length) == 0);
+            value = {
+                Gep(u, u.i8, data, u.Mul(physical, u.I64(sizeof(StringSlice)))),
+                missing};
+            break;
+          }
           value = {u.LoadAt(u.i64, data, physical), missing,
                    inst.type == ValueType::kDouble};
           break;
@@ -2149,6 +2164,26 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                : u.Eq(left.value.bits, u.I64(0));
               active = u.And(active, u.Or(missing, need));
             }
+          }
+          const auto source = program.code[inst.lhs].type;
+          if (LambScalar::SliceInput(source)) {
+            auto* length = u.IfElse(
+                active, "slice_length",
+                [&]() -> Val* {
+                  auto* slice = arg.value.bits;
+                  if (LambScalar::ByteLength(inst.builtin, source))
+                    return u.b.CreateZExt(u.Load(u.i32, slice), u.i64);
+                  auto* sig = llvm::FunctionType::get(u.i64, {u.ptr}, false);
+                  auto* callee =
+                      u.b.CreateIntToPtr(u.I64(reinterpret_cast<uintptr_t>(
+                                             &TinylambCharacterLength)),
+                                         u.ptr);
+                  return u.b.CreateCall(sig, callee, {slice});
+                },
+                [&] { return u.I64(0); });
+            value = {length, missing_arg, false};
+            failed = child_failed;
+            break;
           }
           auto* code = u.IfElse(
               active, "call_builtin",

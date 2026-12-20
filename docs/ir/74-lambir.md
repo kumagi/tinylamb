@@ -902,7 +902,9 @@ INT64 と DOUBLE の相互変換は `CAST` と `SAFE_CAST` を区別する。DOU
 
 P5d のエラー処理では数値式の `ISERROR`、`NULLIFERROR`、数値の `IFERROR` をステージ内で扱う。JIT はレーンごとの NULL と失敗を別々に伝え、未処理のエラーだけで通常評価に戻る。
 
-P5d の `call_builtin` は単項数学関数 23 種と二項の `POW`、`POWER`、`LOG`、`ATAN2`、`IEEE_DIVIDE`、`SAFE_DIVIDE` を接続した。入力は符号付き INT64 または DOUBLE、出力は DOUBLE。通常評価と LLVM が AST と同じ関数表を使う。現時点の C ABI は活性な 1 レーンずつを扱い、可変長値、三引数以上、列ビュー単位の呼び出しは未対応。
+P5d の `call_builtin` は単項数学関数 23 種と二項の `POW`、`POWER`、`LOG`、`ATAN2`、`IEEE_DIVIDE`、`SAFE_DIVIDE` を接続した。入力は符号付き INT64 または DOUBLE、出力は DOUBLE。通常評価と LLVM が AST と同じ関数表を使う。現時点の C ABI は活性な 1 レーンずつを扱い、三引数以上、可変長の戻り値、列ビュー単位の呼び出しは未対応。
+
+STRING と BYTES の列入力には `LENGTH`、`CHAR_LENGTH`、`CHARACTER_LENGTH`、`BYTE_LENGTH`、`OCTET_LENGTH` を接続した。活性な非 NULL 行のスライスを借用し、文字数は UTF-8 の共通関数、バイト数は格納長から INT64 へ下げる。
 
 P5d では符号付き INT64 と DOUBLE の比較（混合を含む）、DATE 同士の比較に `IS DISTINCT FROM` と `IS NOT DISTINCT FROM` を追加した。LambScalar から選択・射影・集約引数に共通の真偽値を生成する。型なしの NULL 定数や文字列比較は従来の式評価で処理する。
 

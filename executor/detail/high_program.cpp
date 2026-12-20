@@ -80,7 +80,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
       if (!slot || *slot >= schema.ColumnCount()) return false;
       const auto& col = schema.GetColumn(*slot);
-      if (!StageInputType(col.Type()) || col.IsUnsigned() || col.IsInterval())
+      if ((!StageInputType(col.Type()) &&
+           !LambScalar::SliceInput(col.Type())) ||
+          col.IsUnsigned() || col.IsInterval())
         return false;
       code.push_back({LambScalar::Kind::kInput,
                       static_cast<uint32_t>(item.inputs.size()),

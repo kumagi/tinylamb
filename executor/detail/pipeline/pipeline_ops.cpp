@@ -18,6 +18,7 @@
 #endif
 
 #include "common/platform/process.hpp"
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
@@ -4077,7 +4078,10 @@ bool BindStageInputs(const DataChunk& input,
         col.Size() != rows ||
         (view.null_bitmap && view.null_words < (rows + 63) / 64))
       return false;
-    if (inst.type == ValueType::kDouble) {
+    if (LambScalar::SliceInput(inst.type)) {
+      if (col.StringSlices().size() != rows) return false;
+      views.push_back({view.strings, view.null_bitmap});
+    } else if (inst.type == ValueType::kDouble) {
       if (col.DoubleData().size() != rows) return false;
       views.push_back({view.doubles, view.null_bitmap});
     } else {
@@ -4175,6 +4179,8 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
           finish_branch(id, id - 1);
           break;
         case kInput:
+          // A length call borrows the slice directly, also during replay.
+          if (LambScalar::SliceInput(inst.type)) break;
           values[id] = input.ColumnAt(stage.inputs[inst.lhs])
                            .ValueAt(rows ? rows[lane] : lane);
           break;
@@ -4193,6 +4199,21 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
                   arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
                   inst.type, inst.kind == kSafeCast);
             if (inst.kind == kCallBuiltin) {
+              const auto source = code[inst.lhs].type;
+              if (LambScalar::SliceInput(source)) {
+                const auto& src =
+                    input.ColumnAt(stage.inputs[code[inst.lhs].lhs]);
+                const auto row = rows ? rows[lane] : lane;
+                if (src.Type() != source || src.IsHeterogeneous())
+                  return ExecuteFunction(
+                      std::string(ScalarFunctionName(inst.builtin)),
+                      {src.ValueAt(row)});
+                if (src.IsNull(row)) return Value();
+                const auto bytes = src.StringViewAt(row);
+                return Value(LambScalar::ByteLength(inst.builtin, source)
+                                 ? static_cast<int64_t>(bytes.size())
+                                 : Utf8CodePointCountSwar(bytes));
+              }
               if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
               const Value args[] = {arg, values[inst.rhs]};
               return ExecuteMathBuiltin(inst.builtin, args);

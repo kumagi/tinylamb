@@ -1058,6 +1058,25 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
   }
 }
 
+TEST(PipelineP3aTest, TupleResidualLeavesSliceGatherAfterProbe) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  OocHashJoinSpec spec;
+  spec.left_cols = spec.right_cols = {0};
+  spec.left_schema = Schema("l", {Column("lk", ValueType::kVarChar),
+                                  Column("payload", ValueType::kInt64)});
+  spec.right_schema = Schema("r", {Column("rk", ValueType::kVarChar),
+                                   Column("rv", ValueType::kInt64)});
+  const auto schema = spec.left_schema + spec.right_schema;
+  auto predicate = BinaryExpressionExp(
+      FunctionCallExp("length", {ColumnValueExp("r.rk")}),
+      BinaryOperation::kEquals, ColumnValueExp("l.payload"));
+  OocHashJoinContext join(std::move(spec));
+
+  ASSERT_TRUE(LambFilterStage::Match(predicate, schema, nullptr));
+  EXPECT_FALSE(join.TryBindTupleResidual(predicate, schema));
+  EXPECT_FALSE(join.tuple_residual);
+}
+
 TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   using enum BinaryOperation;

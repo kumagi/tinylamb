@@ -877,7 +877,8 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                        const Expression& expr,
                        const std::vector<uint32_t>& safe,
                        const std::vector<uint32_t>& bad,
-                       ScalarFunctionId direct = ScalarFunctionId::kUnknown) {
+                       ScalarFunctionId direct = ScalarFunctionId::kUnknown,
+                       ValueType result_type = ValueType::kDouble) {
   LambProjectionStage::Bound bound{};
   auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
   ASSERT_TRUE(item);
@@ -893,7 +894,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 0,
                                 arity == 2 ? 1U + nested : 0U,
                                 {},
-                                ValueType::kDouble,
+                                result_type,
                                 {},
                                 direct}));
   } else if (expr->Type() == TypeTag::kCastExp) {
@@ -953,6 +954,56 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       EXPECT_EQ(result.GetStatus(), ast.GetStatus());
       EXPECT_EQ(result.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
     }
+  }
+}
+
+TEST(HighProgramTest, LengthStageCountsSelectedUtf8AndRawBytesLikeAst) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  const auto text = ColumnValueExp("t.s"), bytes = ColumnValueExp("t.b");
+  std::string utf8;
+  for (size_t i = 0; i < 64; ++i)
+    utf8 += "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80";
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value::Bytes("abc")}));
+  input.Append(Row({Value(""), Value::Bytes("")}));
+  input.Append(Row({Value(std::string("a\0\xc3\xa9", 4)),
+                    Value::Bytes(std::string("\xff\0\x80", 3))}));
+  input.Append(Row({Value(std::string(utf8)), Value::Bytes(utf8)}));
+  for (size_t i = 4; i < 64; ++i)
+    input.Append(Row({Value("ascii"), Value::Bytes("xyz")}));
+  input.Append(Row({Value("abc"), Value()}));
+  input.Append(Row({Value(), Value()}));
+  const std::vector<uint32_t> order{65, 1, 3, 0, 2, 64, 63, 3, 2, 1};
+
+  for (auto id :
+       {kLength, kCharLength, kCharacterLength, kByteLength, kOctetLength}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    for (const auto& column : {text, bytes}) {
+      SCOPED_TRACE(column->ToString());
+      CheckBuiltinStage(schema, input, FunctionCallExp(name, {column}), order,
+                        {}, id, ValueType::kInt64);
+    }
+  }
+  const auto chars = FunctionCallExp("length", {text});
+  const auto octets = FunctionCallExp("byte_length", {bytes});
+  const auto sum = BinaryExpressionExp(chars, BinaryOperation::kAdd, octets);
+  CheckBuiltinStage(schema, input, FunctionCallExp("coalesce", {sum, octets}),
+                    order, {});
+  const auto zero = ConstantValueExp(Value(0));
+  const auto empty = BinaryExpressionExp(chars, BinaryOperation::kEquals, zero);
+  const auto ratio =
+      BinaryExpressionExp(octets, BinaryOperation::kDivide, chars);
+  CheckBuiltinStage(schema, input, FunctionCallExp("if", {empty, zero, ratio}),
+                    order, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("if", {empty, ratio, zero}),
+                    {2, 3, 65, 0, 64}, {1});
+  for (const auto& literal : {Value("text"), Value::Bytes("raw")}) {
+    const auto call = FunctionCallExp("length", {ConstantValueExp(literal)});
+    EXPECT_FALSE(LambProjectionStage::Match(
+        0, BinaryExpressionExp(call, BinaryOperation::kAdd, chars), schema));
   }
 }
 

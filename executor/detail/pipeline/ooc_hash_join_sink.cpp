@@ -3215,6 +3215,12 @@ bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
   std::vector<int64_t> literals;
   if (auto filter =
           LambFilterStage::Match(predicate, residual->schema, &literals)) {
+    // The candidate reservation only covers fixed-width input. Evaluate
+    // variable payloads after probe until gather charges their actual sizes.
+    if (std::ranges::any_of(
+            filter->predicate->program.code,
+            [](const auto& inst) { return LambScalar::SliceInput(inst.type); }))
+      return false;
     residual->program.emplace<LambProjectionStage::Bound>(
         *filter->predicate, std::move(literals),
         JitInt64Kernels::CompileStage(filter->predicate->program));
