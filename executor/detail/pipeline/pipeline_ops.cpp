@@ -2455,11 +2455,16 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
 bool ParallelTableScanSource::CanReadRuns() const noexcept {
   if (!opened_ || !lstable_fast_path_ || capture_positions_ || row_filter_ ||
       !peek_compares_.empty() || HasRuntimeFilters() || search_hint_ ||
-      output_schema_.ColumnCount() != 1 || OutputColumnCount() != 1)
+      !OutputColumnCount() ||
+      output_schema_.ColumnCount() != OutputColumnCount())
     return false;
-  const auto& column = output_schema_.GetColumn(0);
-  return JitPackedLayout::Supports(column.Type()) && !column.IsUnsigned() &&
-         !column.IsBool() && !column.IsInterval();
+  for (size_t i = 0; i < OutputColumnCount(); ++i) {
+    const auto& column = output_schema_.GetColumn(i);
+    if (!JitPackedLayout::Supports(column.Type()) || column.IsUnsigned() ||
+        column.IsBool() || column.IsInterval())
+      return false;
+  }
+  return true;
 }
 
 StatusOr<bool> ParallelTableScanSource::PrepareMultiplicity(PipelineContext*) {
@@ -2821,42 +2826,56 @@ std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
   return view;
 }
 
-// One visible slice, one physical column. The payload run and the validity
-// run can have different boundaries (NULL and zero can share a PAX run).
-// No cursor or weight count is published here.
-size_t GatherRunStarts(const LSTableColumnBlock& column, uint32_t r0,
-                       size_t& take, std::span<uint32_t> starts,
-                       PipelineWeights& weights) {
-  auto view = ScanPackedView(column, r0, take);
-  if (!view || view->bits || !view->dictionary.empty()) return 0;
-  const uint32_t offset = r0 - view->start_row;
-  if (offset >= view->row_count) return 0;
-  take = std::min<size_t>(take, view->row_count - offset);
-  const uint32_t end = offset + static_cast<uint32_t>(take);
-  uint32_t run_end = view->runs.empty() ? view->row_count : 0;
-  size_t n = 0;
-  const auto nulls = column.Nulls();
-  for (uint32_t pos = offset; pos < end;) {
-    while (run_end <= pos) {
-      int64_t value;
-      uint32_t length;
-      if (!view->NextRun(&value, &length) || length > view->row_count - run_end)
-        return 0;
-      run_end += length;
+// Only adjacent rows with identical payload AND validity in every projected
+// column can share a representative. Each column can end its subregion at a
+// different row. Discard marks beyond the shortest common prefix on export.
+struct RunBoundaries {
+  std::array<uint64_t, (kDefaultVectorSize + 63) / 64> words{};
+  size_t length;
+
+  void Mark(size_t row) { words[row / 64] |= uint64_t{1} << (row % 64); }
+
+  bool Intersect(const LSTableColumnBlock& column, uint32_t r0) {
+    auto view = ScanPackedView(column, r0, length);
+    if (!view || view->bits || !view->dictionary.empty()) return false;
+    const uint32_t offset = r0 - view->start_row;
+    if (offset >= view->row_count) return false;
+    length = std::min<size_t>(length, view->row_count - offset);
+    if (length < 2) return false;
+    if (!view->runs.empty()) {
+      uint32_t pos = 0;
+      while (pos < offset + length) {
+        int64_t value;
+        uint32_t count;
+        if (!view->NextRun(&value, &count) || count > view->row_count - pos)
+          return false;
+        pos += count;
+        if (pos > offset && pos < offset + length) Mark(pos - offset);
+      }
     }
-    uint32_t stop = std::min(end, run_end);
     if (column.has_null) {
-      const auto* mask = nulls.data() + view->start_row;
-      uint32_t next = pos + 1;
-      while (next < stop && mask[next] == mask[pos]) ++next;
-      stop = next;
+      const auto* mask = column.Nulls().data() + r0;
+      for (size_t i = 1; i < length; ++i)
+        if (mask[i] != mask[i - 1]) Mark(i);
     }
-    starts[n] = pos - offset;
-    weights.values[n++] = stop - pos;
-    pos = stop;
+    return true;
   }
-  return n < take ? n : 0;
-}
+
+  size_t Gather(std::span<uint32_t> starts, PipelineWeights& weights) const {
+    size_t n = 1;
+    starts[0] = 0;
+    for (size_t base = 0; base < length; base += 64) {
+      for (auto bits = words[base / 64]; bits; bits &= bits - 1) {
+        const auto row = base + std::countr_zero(bits);
+        if (row >= length) break;
+        weights.values[n - 1] = row - starts[n - 1];
+        starts[n++] = row;
+      }
+    }
+    weights.values[n - 1] = length - starts[n - 1];
+    return n < length ? n : 0;
+  }
+};
 }  // namespace
 
 StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
@@ -3674,10 +3693,18 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       size_t representatives = 0;
       if (weights && global && out->Empty()) {
         std::array<uint32_t, kDefaultVectorSize> starts;
-        representatives =
-            GatherRunStarts(blk.columns[TableColumnSlot(0)],
-                            w.lstable_row_cursor, take, starts, *weights);
+        RunBoundaries runs{.length = take};
+        size_t col = 0;
+        for (; col < OutputColumnCount(); ++col) {
+          const auto& block = blk.columns[TableColumnSlot(col)];
+          if (block.type != output_schema_.GetColumn(col).Type() ||
+              !runs.Intersect(block, w.lstable_row_cursor))
+            break;
+        }
+        if (col == OutputColumnCount())
+          representatives = runs.Gather(starts, *weights);
         if (representatives) {
+          take = runs.length;
           RETURN_IF_FAIL(AppendLSTableBlockRows<true>(
               blk, w.lstable_row_cursor, representatives, starts.data(), out));
           weights->size = representatives;

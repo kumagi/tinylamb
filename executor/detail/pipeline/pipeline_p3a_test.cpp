@@ -3168,6 +3168,126 @@ TEST(PipelineP3aTest, ConstantForFeedsWeightedReductionAndSpill) {
   CheckRunMultiplicity(false);
 }
 
+void CheckRunColumns(bool rle) {
+  ScopedEnvVar scheme("TINYLAMB_FORCE_SCHEME", rle ? "RLE" : "FOR");
+  ScopedEnvVar mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("run_columns_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("runs", {Column("x", ValueType::kInt64),
+                               Column("unused", ValueType::kInt64),
+                               Column("y", ValueType::kInt64)});
+  // NULLs split zero-valued payload runs independently. In FOR mode the
+  // constant first column alone cannot justify folding the second column.
+  auto x = [rle](int64_t i) {
+    if (!rle) return Value(7);
+    return i % 113 < 3 ? Value() : Value((i / 191 % 3) - 1);
+  };
+  auto y = [rle](int64_t i) {
+    if (!rle) return Value(i);
+    return i % 89 < 5 ? Value() : Value((i / 73 % 7) - 3);
+  };
+  constexpr int64_t n = 4123;
+  int64_t sx = 0, sy = 0, cy = 0;
+  {
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (int64_t i = 0; i < n; ++i) {
+      const Row row({x(i), Value(9), y(i)});
+      ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
+      if (!row[0].IsNull()) sx += row[0].AsInt64();
+      if (!row[2].IsNull()) {
+        sy += row[2].AsInt64();
+        ++cy;
+      }
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "runs"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "runs"));
+  reader.txn_.SweepCommittedVersionChains();
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(
+      &table, Schema("runs", {schema.GetColumn(0), schema.GetColumn(2)}),
+      std::vector<slot_t>{0, 2});
+  scan.SetCapturePositions(false);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+
+  PipelineWeights weights;
+  DataChunk batch;
+  int64_t consumed = 0;
+  bool folded = false;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, more, scan.PullBatch(&ctx, std::nullopt, &batch, 137, &weights));
+    if (!more) break;
+    if (weights.size) {
+      ASSERT_EQ(weights.size, batch.Size());
+    }
+    const auto first = consumed;
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      const auto row = batch.RowAt(r);
+      const uint32_t count = weights.size ? weights.values[r] : 1;
+      ASSERT_GT(count, 0U);
+      folded |= count > 1;
+      for (uint32_t j = 0; j < count; ++j, ++consumed)
+        ASSERT_EQ(row, Row({x(consumed), y(consumed)}));
+    }
+    ASSERT_LE(consumed - first, 137);
+  }
+  EXPECT_EQ(consumed, n);
+  EXPECT_EQ(folded, rle);
+  ASSERT_SUCCESS(scan.Reset(&ctx));
+
+  const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
+  const auto source = std::make_shared<FullScanPlan>(table, stats);
+  using enum AggregationType;
+  auto agg = std::make_shared<HashAggregatePlan>(
+      source,
+      std::vector<NamedExpression>{
+          {"sx", AggregateExpressionExp(kSum, ColumnValueExp("x"))},
+          {"sy", AggregateExpressionExp(kSum, ColumnValueExp("y"))},
+          {"cy", AggregateExpressionExp(kCount, ColumnValueExp("y"))},
+          {"rows", AggregateExpressionExp(kCount, ColumnValueExp("*"))}});
+  auto& memory = ProcessMemoryBudget::Global();
+  const bool previous = memory.AlwaysSpillEnabled();
+  const ScopeExit restore([&] { memory.SetTestAlwaysSpill(previous); });
+  for (bool spill : {false, true}) {
+    memory.SetTestAlwaysSpill(spill);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.requested_dop = 3;
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(agg, reader, opts));
+    const auto result = DrainExecutor(exec.get());
+
+    ASSERT_SUCCESS(exec->GetStatus());
+    ASSERT_EQ(result.size(), 1U);
+    EXPECT_EQ(result[0], Row({Value(sx), Value(sy), Value(cy), Value(n)}));
+    if (!spill) {
+      std::ostringstream dump;
+      exec->Dump(dump, 0);
+      EXPECT_EQ(dump.str().find(" represented_rows=") != std::string::npos, rle)
+          << dump.str();
+    }
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(PipelineP3aTest, StaggeredRunColumnsFeedWeightedReductionAndSpill) {
+  CheckRunColumns(true);
+}
+
+TEST(PipelineP3aTest, NonconstantForColumnRequiresPlainReduction) {
+  CheckRunColumns(false);
+}
+
 TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("tlcs_ranges_" + RandomString()));
