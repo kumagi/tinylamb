@@ -4284,6 +4284,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               return load(stage.inputs[code[inst.lhs].lhs])
                   .Length(inst.builtin, source);
             }
+            if (source == ValueType::kDate)
+              return ExecuteDatePartBuiltin(inst.builtin, arg);
             if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
             const Value args[] = {arg, values[inst.rhs]};
             return ExecuteMathBuiltin(inst.builtin, args);

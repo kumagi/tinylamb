@@ -2083,7 +2083,8 @@ Status CheckArityMsg(const Vals& av, size_t min_n, size_t max_n, string msg) {
   return (av.size() < min_n || av.size() > max_n) ? ErrArg(std::move(msg))
                                                   : Status::kSuccess;
 }
-Status CheckArityRange(const Vals& av, size_t lo, size_t hi, SV lbl) {
+Status CheckArityRange(std::span<const Value> av, size_t lo, size_t hi,
+                       SV lbl) {
   RET_IF(lo == hi, CheckArity(av, lo, lbl));
   RET_IF(av.size() >= lo && av.size() <= hi, Status::kSuccess);
   return ErrArg(string(lbl) + " requires " + to_string(lo) +
@@ -3769,7 +3770,7 @@ ValOr EvalGenerateTimestampArray(const Vals& av) {
   }
   return Value::Array(std::move(els), "TIMESTAMP");
 }
-ValOr EvalExtractTemporal(SF id, SV name_view, const Vals& av) {
+ValOr EvalExtractTemporal(SF id, SV name_view, std::span<const Value> av) {
   RET_IF(!av.empty() && av[0].IsInterval(),
          av.size() != 1 ? ErrArg("EXTRACT from INTERVAL requires one argument")
                         : EvaluateExtractInterval(id, av[0]));
@@ -5026,6 +5027,12 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 }
 
 }  // namespace
+
+ValOr ExecuteDatePartBuiltin(SF id, const Value& input) {
+  if (!In(id, SF::kExtractYear, SF::kExtractMonth, SF::kExtractDay))
+    return Status::kInvalidArgument;
+  return EvalExtractTemporal(id, {}, {&input, 1});
+}
 
 ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
   if (args.empty() || args.size() > 2) return Status::kInvalidArgument;

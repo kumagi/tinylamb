@@ -1991,6 +1991,8 @@ extern "C" uint64_t TinylambMath(uint32_t id, uint32_t arity, double lhs,
 }
 
 Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
+SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
+                               Val** err);
 
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
@@ -2142,6 +2144,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
+          if (auto part = LambScalar::DatePart(inst.builtin)) {
+            // Pure integer arithmetic on safe day counts. As for unary
+            // operations, enclosing control flow masks inactive failures.
+            value = EmitExtractDatePartSsa(u, *part, arg.value, &failed);
+            if (masked)
+              failed = u.Or(arg.failed, failed);
+            else
+              eager_error = u.Or(eager_error, failed);
+            break;
+          }
           auto* missing_arg = arg.value.is_null;
           auto* child_failed = arg.failed;
           if (inst.rhs) {

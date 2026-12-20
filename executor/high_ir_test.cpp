@@ -49,6 +49,7 @@
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "type/date.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {
@@ -1071,6 +1072,41 @@ TEST(HighProgramTest, SafeCastPropagatesFailuresInItsChild) {
       CastExpressionExp(BinaryExpressionExp(i, BinaryOperation::kEquals, one),
                         "DOUBLE"),
       schema));
+}
+
+TEST(HighProgramTest, DatePartStageMatchesAstAcrossEpochLeapDaysAndNulls) {
+  using enum ScalarFunctionId;
+  const Schema schema("t", {Column("d", ValueType::kDate)});
+  const auto date = ColumnValueExp("t.d");
+  DataChunk input(schema);
+  ASSIGN_OR_ASSERT_FAIL(Value, leap, Value::TryDate("2000-02-29"));
+  for (auto v :
+       {Value::DateFromDays(kDateMinDays), Value::DateFromDays(-1), Value(),
+        Value::DateFromDays(0), leap, Value::DateFromDays(kDateMaxDays)})
+    input.Append(Row({v}));
+  const std::vector<uint32_t> rows{5, 2, 0, 3, 4, 1, 2, 4};
+
+  for (auto id : {kExtractYear, kExtractMonth, kExtractDay}) {
+    const std::string name(ScalarFunctionName(id));
+    SCOPED_TRACE(name);
+    CheckBuiltinStage(schema, input, FunctionCallExp(name, {date}), rows, {},
+                      id, ValueType::kInt64);
+  }
+  const auto year = FunctionCallExp("extract_year", {date});
+  const auto before = BinaryExpressionExp(year, BinaryOperation::kLessThan,
+                                          ConstantValueExp(Value(1970)));
+  const auto day = FunctionCallExp("extract_day", {date});
+  const auto month = FunctionCallExp("extract_month", {date});
+
+  ASSERT_TRUE(LambFilterStage::Match(before, schema));
+  CheckBuiltinStage(schema, input, FunctionCallExp("if", {before, month, day}),
+                    rows, {});
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, year, Schema("t", {Column("d", ValueType::kVarChar)})));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("extract_hour", {date}), schema));
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("extract_year", {date, date}), schema));
 }
 
 TEST(HighProgramTest, BuiltinStageSeparatesSameShapeNumericCalls) {

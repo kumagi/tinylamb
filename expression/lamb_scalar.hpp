@@ -141,9 +141,20 @@ struct LambScalar {
     return type == ValueType::kBytes || id == ScalarFunctionId::kByteLength ||
            id == ScalarFunctionId::kOctetLength;
   }
+  // Part ordinals shared with the scalar date extraction emitter.
+  [[nodiscard]] static std::optional<uint16_t> DatePart(
+      ScalarFunctionId id) noexcept {
+    using enum ScalarFunctionId;
+    if (id == kExtractYear) return 0;
+    if (id == kExtractMonth) return 1;
+    if (id == kExtractDay) return 2;
+    return {};
+  }
   [[nodiscard]] static std::optional<ValueType> BuiltinResult(
       ScalarFunctionId builtin, ValueType input,
       std::optional<ValueType> second = {}) noexcept {
+    if (!second && input == ValueType::kDate && DatePart(builtin))
+      return ValueType::kInt64;
     if (!second && SliceInput(input)) {
       using enum ScalarFunctionId;
       if (builtin == kLength || builtin == kCharacterLength ||

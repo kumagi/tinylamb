@@ -37,6 +37,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed);
 std::string EncodeStructMemberJson(const Value& value);
 
 class FunctionCallExpression;
+// Single-argument YEAR, MONTH and DAY use the same checked calendar
+// conversion during ordinary stage evaluation and AST replay.
+[[nodiscard]] StatusOr<Value> ExecuteDatePartBuiltin(ScalarFunctionId id,
+                                                     const Value& input);
 // Fixed-width math stages supply one or two signed INT64, DOUBLE or NULL
 // arguments in evaluation order. SAFE_DIVIDE may also return NULL on failure.
 [[nodiscard]] StatusOr<Value> ExecuteMathBuiltin(ScalarFunctionId id,
