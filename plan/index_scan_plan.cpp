@@ -17,7 +17,6 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "index/index.hpp"
-#include "plan/index_skip_scan_plan.hpp"
 #include "table/table.hpp"
 
 namespace tinylamb {
@@ -669,11 +668,6 @@ std::string IndexScanPlan::ToString() const {
   Dump(oss, 0);
   return oss.str();
 }
-void IndexSkipScanPlan::Dump(std::ostream& o, int indent) const {
-  o << Indent(ToSz(indent)) << "IndexSkipScan\n";
-  DumpChild(o, *inner_, indent + 2);
-}
-std::string IndexSkipScanPlan::ToString() const { return "IndexSkipScan"; }
 bool IndexScanPlan::ContainsParameterSlots() const {
   return ContainsParameterSlot(where_);
 }

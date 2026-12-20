@@ -49,7 +49,6 @@ enum class PlanKind : uint8_t {
   kFullScan,
   kIndexScan,
   kIndexOnlyScan,
-  kIndexSkipScan,
   kBitmapScan,
   kMultiIndexCoveringScan,
   kMinMaxIndex,

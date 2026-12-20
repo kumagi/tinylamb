@@ -4543,7 +4543,6 @@ bool PlanTreeHasSort(const Plan& plan) {  // NOLINT(misc-no-recursion)
       return PlanTreeHasSort(dynamic_cast<const DistinctPlan&>(*plan).Child());
     case PlanKind::kIndexScan:
     case PlanKind::kIndexOnlyScan:
-    case PlanKind::kIndexSkipScan:
     case PlanKind::kFullScan:
     case PlanKind::kValues:
     case PlanKind::kEmpty:

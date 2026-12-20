@@ -2777,6 +2777,11 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
     }
   }
   if (jc.finalized && spec.kind == JoinKind::kInner) {
+    out << cpad << "AdaptiveJoin mode="
+        << (jc.spilled ? "GraceSpill" : "InMemory")
+        << " actual_build_rows=" << jc.build_total_rows
+        << " actual_probe_rows=" << stats.actual_probe_rows
+        << " join_matches=" << stats.join_matches << "\n";
     out << cpad << "HashJoin actual_build_rows=" << jc.build_total_rows
         << " actual_probe_rows=" << stats.actual_probe_rows
         << " join_matches=" << stats.join_matches << "\n";

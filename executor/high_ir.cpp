@@ -28,7 +28,6 @@
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
-#include "plan/index_skip_scan_plan.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
@@ -203,8 +202,6 @@ const Index* ZigZagIndexOf(const Plan& plan) {
       return &As<IndexScanPlan>(plan.get())->GetIndex();
     case PK::kIndexOnlyScan:
       return &As<IndexOnlyScanPlan>(plan.get())->GetIndex();
-    case PK::kIndexSkipScan:
-      return ZigZagIndexOf(As<IndexSkipScanPlan>(plan.get())->GetSource());
     default:
       return nullptr;
   }
@@ -417,8 +414,6 @@ HighOp ImportOp(PlanKind kind) {
       return HighOp::kIndexScan;
     case Kind::kIndexOnlyScan:
       return HighOp::kIndexOnlyScan;
-    case Kind::kIndexSkipScan:
-      return HighOp::kIndexSkipScan;
     case Kind::kBitmapScan:
       return HighOp::kBitmapScan;
     case Kind::kMultiIndexCoveringScan:
@@ -909,9 +904,6 @@ size_t Importer::Add(const Plan& binding) {
       for (const auto& c : ins.Children()) input(c);
       break;
     }
-    case Kind::kIndexSkipScan:
-      input(static_cast<const IndexSkipScanPlan*>(p)->GetSource());
-      break;
     case Kind::kMinMaxIndex:
       node.attrs =
           LambMinMax{static_cast<const MinMaxIndexPlan*>(p)->ValueSlot()};

@@ -127,44 +127,6 @@ class IndexScan : public ExecutorBase {
   uint64_t rows_emitted_{0};
 };
 
-// EXPLAIN-facing wrapper over an index scan executor: marks the access path
-// as the skip-scan family (seek-driven index navigation) while delegating
-// every operation to the wrapped scan.
-class IndexSkipScanExecutor final : public ExecutorBase {
- public:
-  explicit IndexSkipScanExecutor(Executor inner) : inner_(std::move(inner)) {}
-  IndexSkipScanExecutor(const IndexSkipScanExecutor&) = delete;
-  IndexSkipScanExecutor& operator=(const IndexSkipScanExecutor&) = delete;
-  IndexSkipScanExecutor(IndexSkipScanExecutor&&) = delete;
-  IndexSkipScanExecutor& operator=(IndexSkipScanExecutor&&) = delete;
-  ~IndexSkipScanExecutor() override = default;
-
-  size_t NextBatch(DataChunk* destination,
-                   size_t max_rows = kDefaultVectorSize) override {
-    return inner_->NextBatch(destination, max_rows);
-  }
-  bool AttachRuntimeFilter(
-      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
-      ValueType type) override {
-    return inner_->AttachRuntimeFilter(group, column, type);
-  }
-  bool AttachCompositeRuntimeFilter(
-      const std::shared_ptr<const RuntimeFilterGroup>& group,
-      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
-      const std::vector<bool>& case_insensitive) override {
-    return inner_->AttachCompositeRuntimeFilter(group, columns, types,
-                                                case_insensitive);
-  }
-  void Dump(std::ostream& o, int indent) const override;
-  void Explain(std::ostream& o, int indent) const override { Dump(o, indent); }
-  [[nodiscard]] Status GetStatus() const override {
-    return inner_->GetStatus();
-  }
-
- private:
-  Executor inner_;
-};
-
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_INDEX_SCAN_HPP

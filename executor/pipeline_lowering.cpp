@@ -2613,9 +2613,6 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     return Status::kSuccess;
   }
-  if (kind == HighOp::kIndexSkipScan) {
-    return lower.Input(out);
-  }
   if (kind == HighOp::kMinMaxIndex) {
     RETURN_IF_FAIL(lower.Input(out));
     return ReturnSource(

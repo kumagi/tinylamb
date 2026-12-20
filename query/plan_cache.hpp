@@ -65,6 +65,7 @@ struct PlanCacheCounters {
   alignas(64) std::atomic<uint64_t> template_fills{0};
   alignas(64) std::atomic<uint64_t> template_hits{0};
   alignas(64) std::atomic<uint64_t> template_evictions{0};
+  alignas(64) std::atomic<uint64_t> pgwire_probe_executions{0};
 };
 
 inline PlanCacheCounters& PlanCacheStats() {

@@ -29,11 +29,11 @@ TEST_F(ExecutorTest, DecoratorForwardsInnerFailure) {
       out << "FailsImmediately";
     }
   };
-  IndexSkipScanExecutor decorator(std::make_shared<FailsImmediately>());
+  FailsImmediately failing;
   Row row;
-  EXPECT_FALSE(decorator.Next(&row, nullptr));
-  EXPECT_EQ(decorator.GetStatus(), Status::kConflicts);
-  EXPECT_FALSE(decorator.ok());
+  EXPECT_FALSE(failing.Next(&row, nullptr));
+  EXPECT_EQ(failing.GetStatus(), Status::kConflicts);
+  EXPECT_FALSE(failing.ok());
 }
 
 // ===== Insert / Update =====

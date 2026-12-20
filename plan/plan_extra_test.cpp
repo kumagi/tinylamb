@@ -39,7 +39,6 @@
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
-#include "plan/index_skip_scan_plan.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
@@ -1064,22 +1063,6 @@ TEST(PlanExtraTest, PlanWrapperAccessorsAndSpillWindowCoverage) {
   std::ostringstream win_dump;
   spill_window.Dump(win_dump, 0);
   EXPECT_NE(win_dump.str().find("spill: partitions=4"), std::string::npos);
-
-  IndexSkipScanPlan skip(base);
-  EXPECT_FALSE(skip.ContainsParameterSlots());
-  EXPECT_TRUE(skip.InstallParameterSlots({}, &cursor, &slots));
-  EXPECT_EQ(skip.ScanSource(), nullptr);
-  EXPECT_EQ(skip.GetSchema().ColumnCount(), 2U);
-  EXPECT_EQ(skip.GetStats().Rows(), 2U);
-  EXPECT_EQ(skip.GetSource().get(), base.get());
-  EXPECT_EQ(skip.AccessRowCount(), 2U);
-  EXPECT_EQ(skip.EmitRowCount(), 2U);
-  EXPECT_FALSE(skip.IsOrderedBy({ColumnValueExp("a")}, {true}));
-  EXPECT_FALSE(skip.IsOrderedBy({ColumnValueExp("a")}, {true}, {true}));
-  EXPECT_FALSE(skip.EnforcesLimit(1, 0));
-  EXPECT_FALSE(skip.EnforcesDistinct());
-  EXPECT_EQ(skip.OrderCollation(), Collation::kNone);
-  EXPECT_FALSE(skip.OrderIsMeasured());
 
   Schema l_schema("l", {Column("k", ValueType::kInt64)});
   Schema r_schema("r", {Column("k", ValueType::kInt64)});

@@ -40,7 +40,6 @@
 #include "index/index.hpp"
 #include "index_only_scan_plan.hpp"
 #include "index_scan_plan.hpp"
-#include "index_skip_scan_plan.hpp"
 #include "late_materialization_join_plan.hpp"
 #include "limit_plan.hpp"
 #include "merge_join_plan.hpp"
@@ -2277,8 +2276,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
 
 bool IsOrderedIndexPlan(const Plan& p, const CN& key) {
   const PlanKind k = p->NodeKind();
-  return (k == PlanKind::kIndexScan || k == PlanKind::kIndexOnlyScan ||
-          k == PlanKind::kIndexSkipScan) &&
+  return (k == PlanKind::kIndexScan || k == PlanKind::kIndexOnlyScan) &&
          p->IsOrderedBy({ColumnValueExp(key)}, {true});
 }
 
