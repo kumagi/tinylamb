@@ -6,6 +6,41 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR text casts and signed integer DIV and MOD
+
+Compared e1e167ac to 5d582fd6 with the native SF1 protocol below, including
+the same old, new, new, old order and six warm samples per query per build.
+All 22 TPC-H results matched at both thread counts. There was no spill.
+All four aggregate performance gates passed.
+
+| Threads | Old ms | New ms | Geomean ratio | Median | p90 | Wins | Drop best | Peak RSS KiB old / new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3628.68 | 3593.90 | 0.993 | 0.992 | 1.012 | 15/22 | 0.995 | 1452000 / 1480464 |
+| 8 | 721.58 | 702.27 | 0.978 | 0.990 | 1.096 | 12/22 | 0.988 | 1445180 / 1442416 |
+
+Q2 at 1T (1.09x) and Q7 at 8T (1.15x) had the largest slowdowns.
+The shared host had background CPU load including a separate OOC replay
+on other cores. The six-query SQL session lane at 250k rows had execution
+sum ratios of 1.02 and 1.11 at 1T and 8T. Reversing the build order gave
+1.01 and 0.99. The measurements do not isolate small changes reliably.
+
+Two separate 4T diagnostics used ten warm samples per build. The first
+exercised failed conversions and returned two NULLs on all 24 executions
+including cold runs. Median execution fell from 708.34 to 294.20 ms.
+The second returned (18001079, 1385022073515, 6002952) on all 24 runs.
+It took 246.76 and 31.45 ms respectively. Its generated LLVM IR contained
+both signed division and remainder. The profile showed 5861 fused aggregate
+batches in one invocation, up from zero on the old build.
+
+```sql
+SELECT SUM(SAFE_CAST(l_shipmode AS INT64)), SUM(SAFE_CAST(l_comment AS FLOAT64))
+FROM lineitem;
+
+SELECT SUM(MOD(l_orderkey, 7)), SUM(DIV(l_orderkey, 13)),
+       SUM(MOD(l_orderkey, l_linenumber))
+FROM lineitem;
+```
+
 ## 2026-12-20 — Borrowed STRING and BYTES inputs in LambIR stages
 
 Compared 9b1869fc to e1e167ac on the shared host with background CPU load.
