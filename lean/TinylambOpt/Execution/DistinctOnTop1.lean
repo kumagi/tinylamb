@@ -375,4 +375,24 @@ theorem sound : Goal := by
               · simpa [hyEq]
     simp [sorted, hfind, hmSome]
 
+/-- In a successfully evaluated projection, a direct key retains the
+input's run boundaries even if arbitrary payloads were computed alongside
+it. Equality is SQL grouping equality via canonical keys. The input order
+must guarantee contiguous runs, not just a sorted suffix. -/
+theorem projected_run_head {K : Type} (before after : Nat → K) (i : Nat)
+    (direct : ∀ j, j ≤ i → after j = before j)
+    (runs : ∀ j k, j ≤ k → k ≤ i → before j = before i → before k = before i) :
+    (i = 0 ∨ after (i - 1) ≠ after i) ↔ ∀ j, j < i → after j ≠ after i := by
+  constructor
+  · rintro (zero | fresh) j earlier same
+    · omega
+    apply fresh
+    rw [direct _ (by omega), direct i (by omega)]
+    apply runs j _ (by omega) (by omega)
+    rwa [direct j (by omega), direct i (by omega)] at same
+  · intro first
+    by_cases zero : i = 0
+    · exact .inl zero
+    exact .inr (first (i - 1) (by omega))
+
 end TinylambOpt.Execution.DistinctOnTop1

@@ -7959,6 +7959,73 @@ TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {
   EXPECT_TRUE(missing.Instructions()[2].provided_order.empty());
 }
 
+TEST(HighProgramTest, MixedProjectionKeepsOnlyDirectLeadingOrderForDistinct) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("distinct_map_" + RandomString()));
+  auto tx = db->BeginReadOnlyContext();
+  const auto k = ColumnValueExp("t.k"), x = ColumnValueExp("t.x");
+  const auto source = std::make_shared<ValuesPlan>(
+      Schema("t",
+             {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(1), Value(7)}), Row({Value(1), Value(5)})});
+  const auto sorted = std::make_shared<SortPlan>(
+      source, std::vector<SortKey>{
+                  {.expression = k, .ascending = false, .nulls_first = true},
+                  {.expression = x, .ascending = true, .nulls_first = false}});
+  auto project = [&](Expression direct, int64_t delta) {
+    auto payload = BinaryExpressionExp(x, BinaryOperation::kAdd,
+                                       ConstantValueExp(Value(delta)));
+    return std::make_shared<ProjectionPlan>(
+        sorted,
+        std::vector<NamedExpression>{{"payload", payload}, {"key", direct}});
+  };
+  auto on_key = [](Plan map) {
+    return std::make_shared<DistinctPlan>(
+        map, std::vector<Expression>{ColumnValueExp("key")});
+  };
+  auto map = project(k, 1);
+  const auto plan = on_key(map);
+  const auto high = ImportHigh(plan);
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto* projected = FindInstruction(high, map.get());
+  ASSERT_TRUE(projected);
+  EXPECT_TRUE(projected->projection.empty());
+  ASSERT_EQ(projected->provided_order.size(), 1U);
+  EXPECT_EQ(projected->provided_order.front().slot, 1U);
+  EXPECT_FALSE(projected->provided_order.front().ascending);
+  EXPECT_EQ(projected->provided_order.front().nulls_first, true);
+  EXPECT_EQ(high.Instructions().back().op, HighOp::kUniqueAdjacent);
+  for (const auto& other :
+       {on_key(project(x, 1)), std::make_shared<DistinctPlan>(map),
+        std::make_shared<DistinctPlan>(
+            map, std::vector<Expression>{ColumnValueExp("payload")})}) {
+    const auto fallback = ImportHigh(other);
+    ASSERT_SUCCESS(fallback.GetStatus());
+    EXPECT_EQ(fallback.Instructions().back().op, HighOp::kDistinct);
+  }
+
+  for (bool overflow : {false, true}) {
+    const auto query = overflow ? on_key(project(k, INT64_MAX - 6)) : plan;
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(query, tx));
+    PipelineExecutor exec(&tx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> rows;
+    while (exec.NextBatch(&batch))
+      for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+
+    if (overflow) {
+      // Only the second row of the same run fails. It must still be evaluated.
+      EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kIsInfinity);
+    } else {
+      ASSERT_SUCCESS(exec.GetStatus());
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(rows.front(), Row({Value(6), Value(1)}));
+    }
+  }
+}
+
 TEST(HighProgramTest, DistinctOnUsesOnlyTheContiguousKeyPrefix) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("distinct_prefix_" + RandomString()));

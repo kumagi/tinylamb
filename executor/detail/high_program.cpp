@@ -2511,6 +2511,19 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
 }
 
 namespace {
+// A computed sibling does not change a direct column's identity. Keep
+// partial lineage separate from the all-or-nothing pruning permission.
+std::optional<size_t> MapInputSlot(const LambOp& map, const Schema& input,
+                                   size_t output) {
+  if (!map.projection.empty()) {
+    if (output >= map.projection.size()) return {};
+    return map.projection[output];
+  }
+  if (output >= map.columns.size()) return {};
+  return high_detail::ResolveColumnExprOffset(input,
+                                              map.columns[output].expression);
+}
+
 // A permutation of the distinct key must be the entire leading prefix.
 // Later sort terms choose the first payload within each contiguous run.
 std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
@@ -2610,10 +2623,13 @@ void HighProgram::AnalyzeOrder() {
         break;
       case HighOp::kMap:
         for (auto key : keys) {
-          auto pos = std::ranges::find(n.projection, key.slot);
+          size_t pos = 0;
+          while (pos < n.schema.ColumnCount() &&
+                 MapInputSlot(n, input.schema, pos) != key.slot)
+            ++pos;
           // Losing a leading key invalidates the whole remaining suffix.
-          if (pos == n.projection.end()) break;
-          key.slot = pos - n.projection.begin();
+          if (pos == n.schema.ColumnCount()) break;
+          key.slot = pos;
           order.push_back(key);
         }
         break;
@@ -2681,16 +2697,9 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     auto trace = [&](std::optional<size_t> slot) -> std::optional<size_t> {
       if (!slot) return {};
       for (const auto* map : maps) {
-        if (map->projection.empty()) {
-          if (*slot >= map->columns.size()) return {};
-          slot = ResolveColumnExprOffset(
-              nodes_[map->inputs.front().producer].schema,
-              map->columns[*slot].expression);
-          if (!slot) return {};
-        } else {
-          if (*slot >= map->projection.size()) return {};
-          slot = map->projection[*slot];
-        }
+        slot = MapInputSlot(*map, nodes_[map->inputs.front().producer].schema,
+                            *slot);
+        if (!slot) return {};
       }
       if (*slot >= target.schema.ColumnCount()) return {};
       return slot;
