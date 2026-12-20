@@ -3601,6 +3601,52 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
     return e.operation == LogicalOperator::kJoin ||
            e.operation == LogicalOperator::kCrossJoin;
   }));
+
+  // Phase 10.2: correlated Selection beneath kApply is pulled up by
+  // apply_pushdown_selection and then decorrelated into kSemiJoin.
+  {
+    Memo m2;
+    (void)m2.Build({"a", "b"}, {});
+    const GroupId g_a = m2.EnsureGroup({"a"});
+    const GroupId g_b = m2.EnsureGroup({"b"});
+    const Expression local_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "v")), BinaryOperation::kGreaterThan,
+        ConstantValueExp(Value(int64_t{10})));
+    const Expression both_pred =
+        BinaryExpressionExp(pred, BinaryOperation::kAnd, local_pred);
+    const GroupId g_sel = m2.EnsureDerivedGroup({"b"}, "corr_sel_inner");
+    m2.AddExpression(g_sel, LogicalExpression{
+                                .operation = LogicalOperator::kSelection,
+                                .children = {g_b},
+                                .predicate = both_pred,
+                            });
+    const GroupId g_app = m2.EnsureDerivedGroup({"a", "b"}, "corr_semi_apply");
+    LogicalExpression app_le;
+    app_le.operation = LogicalOperator::kApply;
+    app_le.join_type = 4;  // Semi
+    app_le.children = {g_a, g_sel};
+    app_le.correlated_columns = {ColumnName("a", "k")};
+    m2.AddExpression(g_app, app_le);
+
+    LogicalExpression app_no_corr = app_le;
+    app_no_corr.correlated_columns.clear();
+    EXPECT_NE(app_le.Fingerprint(), app_no_corr.Fingerprint());
+
+    RuleSet rules;
+    for (const auto& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "apply_pushdown_selection" ||
+          r.Name() == "apply_decorrelate_to_join") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine eng2(m2, rules);
+    eng2.Explore(g_app);
+    const auto& out_exprs = eng2.GetMemo().Get(g_app).expressions;
+    EXPECT_TRUE(std::ranges::any_of(out_exprs, [](const LogicalExpression& e) {
+      return e.operation == LogicalOperator::kSemiJoin && e.predicate &&
+             *e.predicate;
+    }));
+  }
 }
 
 }  // namespace tinylamb::cascades

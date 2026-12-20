@@ -892,6 +892,70 @@ void ApplyDecorrelateToJoin(const Bindings& bd, Memo& m, GId g,
   m.AddExpression(g, std::move(out));
 }
 
+// Phase 10.2: pull correlated conjuncts out of an inner Selection beneath
+// kApply into the Apply join predicate, shrinking correlated_columns so
+// ApplyDecorrelateToJoin can turn it into a regular Join/Outer/Semi/Anti.
+void ApplyPushdownSelection(const Bindings& bd, Memo& m, GId g,
+                            const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr) {
+    return;
+  }
+  // Safe for Inner (0), LeftOuter (1), Semi (4), Anti (5).
+  if (expr.join_type != 0 && expr.join_type != 1 && expr.join_type != 4 &&
+      expr.join_type != 5) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  StrSet outer_set(outer_rels.begin(), outer_rels.end());
+  auto refs_outer = [&](const Expr& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    for (const Col& c : e->TouchedColumns()) {
+      if (!c.schema.empty() && outer_set.contains(c.schema)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const LE& ie : m.Get(inner).expressions) {
+    if (ie.operation != Op::kSelection || ie.children.size() != 1 ||
+        !ie.predicate || !*ie.predicate) {
+      continue;
+    }
+    std::vector<Expr> corr, local;
+    for (const Expr& cj : SplitConjuncts(*ie.predicate)) {
+      (refs_outer(cj) ? corr : local).push_back(cj);
+    }
+    if (corr.empty()) {
+      continue;
+    }
+    GId new_inner = ie.children[0];
+    if (!local.empty()) {
+      const Expr local_pred = CombineConjuncts(local);
+      new_inner = m.EnsureDerivedGroup(
+          m.Get(ie.children[0]).relations,
+          "apply_local_sel:" + std::to_string(ie.children[0]) + ":" +
+              local_pred->ToString());
+      m.AddExpression(new_inner, LE{.operation = Op::kSelection,
+                                    .children = {ie.children[0]},
+                                    .predicate = local_pred});
+    }
+    std::vector<Expr> combined;
+    if (expr.predicate && *expr.predicate) {
+      combined.push_back(*expr.predicate);
+    }
+    combined.insert(combined.end(), corr.begin(), corr.end());
+    LE out = expr;
+    out.children = {outer, new_inner};
+    out.predicate = CombineConjuncts(combined);
+    out.correlated_columns.clear();
+    m.AddExpression(g, std::move(out));
+  }
+}
+
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
@@ -910,6 +974,8 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("outer_to_anti_join_through_inner_join", Selection(in), &OuterToAntiThru);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
   add("eager_distinct_fact_keys_before_join", Distinct(in), &EagerDistFactKeys);
+  add("apply_pushdown_selection",
+      Apply(Any("outer"), Selection(Any(), "inner")), &ApplyPushdownSelection);
   add("apply_decorrelate_to_join", Apply(Any("outer"), Any("inner")),
       &ApplyDecorrelateToJoin);
 }

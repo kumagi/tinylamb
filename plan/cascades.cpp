@@ -1154,6 +1154,12 @@ std::string LogicalExpression::Fingerprint() const {
           << static_cast<int>(col.IntegerBits()) << ';';
     }
   }
+  if (!correlated_columns.empty()) {
+    out << "#corr:";
+    for (const Col& c : correlated_columns) {
+      out << c.ToString() << ';';
+    }
+  }
   const auto evec = [&](std::string_view tag, const std::vector<Expr>& v) {
     out << tag;
     for (const Expr& e : v) {
@@ -1855,6 +1861,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     m.AddExpression(g, m.NewJoin(e.children[1], e.children[0]));
   };
   if (hit_cap() || (!connected && n > kMaxJoinEnumerationRelations)) {
+    m.MarkJoinEnumerationDegraded();
     commute();
     return;
   }

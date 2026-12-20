@@ -916,12 +916,14 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
                                 req, full_ord, req.limit_hint);
         const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
-        // An unfiltered full-table IndexOnlyScan walks every LSM index entry
-        // plus visibility-map checks, costing slightly more per row than a
-        // sequential heap/TLCS FullScan unless it delivers a required order.
-        constexpr double kFullIndexOnlyScanFactor = 1.25;
-        const double cost = ToD(st.Rows()) * (cov ? kFullIndexOnlyScanFactor
-                                                  : kIndexHeapFetchCost);
+        const bool count_only_unfiltered =
+            !filter && req.ordering.empty() &&
+            (!ctx.scan_projections.contains(rel) ||
+             ctx.scan_projections.at(rel).empty());
+        const double cov_factor =
+            count_only_unfiltered ? 1.25 : kCoveringIndexCostFactor;
+        const double cost =
+            ToD(st.Rows()) * (cov ? cov_factor : kIndexHeapFetchCost);
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
       }
     }
@@ -1138,6 +1140,16 @@ LpShape AnalyzeLpSubtree(const Plan& root) {
   for (Plan cur = root; cur != nullptr;
        cur = UnwrapUnaryChild(cur, &sh.filtered)) {
     const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kProjection) {
+      const auto& proj = static_cast<const ProjectionPlan&>(*cur);
+      const bool all_injective_cols =
+          rg::all_of(proj.Columns(), [](const NamedExpression& ne) {
+            return ne.expression && ne.expression->Type() == TT::kColumnValue;
+          });
+      if (!all_injective_cols) {
+        return {.unexpanded = false, .filtered = true};
+      }
+    }
     if (k == PlanKind::kFullScan || k == PlanKind::kIndexScan ||
         k == PlanKind::kIndexOnlyScan || k == PlanKind::kBitmapScan ||
         k == PlanKind::kMultiIndexCoveringScan) {

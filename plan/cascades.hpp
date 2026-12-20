@@ -103,6 +103,7 @@ struct LogicalExpression {
   std::string sample_weight_alias{};
   size_t depth_limit{0};
   std::optional<RecursiveDepthSpec> depth_spec{};
+  std::vector<ColumnName> correlated_columns{};
 
   [[nodiscard]] const std::vector<Row>& ValuesRows() const {
     return shared_values ? *shared_values : values;
@@ -271,6 +272,10 @@ class Memo {
 
   std::vector<GroupId> DrainTouchedGroups();
   [[nodiscard]] bool Degraded() const { return degraded_; }
+  void MarkJoinEnumerationDegraded() { join_enumeration_degraded_ = true; }
+  [[nodiscard]] bool JoinEnumerationDegraded() const {
+    return join_enumeration_degraded_;
+  }
   [[nodiscard]] size_t Revision() const { return revision_; }
 
   void SetTableSchemas(std::unordered_map<std::string, Schema> schemas) {
@@ -330,6 +335,7 @@ class Memo {
   const size_t expression_cap_;
   size_t revision_{0};
   bool degraded_{false};
+  bool join_enumeration_degraded_{false};
 };
 
 using Bindings = std::unordered_map<std::string, GroupId>;

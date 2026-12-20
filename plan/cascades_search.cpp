@@ -1925,6 +1925,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
       info.step_budget = effective_step_budget_;
       info.query_complexity_score = query_complexity_score_;
       info.truncation_reason = TruncationReason();
+      if (memo_.JoinEnumerationDegraded() && info.fallback_reason.empty()) {
+        info.fallback_reason = "join_enumeration_degraded";
+      }
       best->plan->SetExplainInfo(std::move(info));
       if (budget_exhausted_ || explore_limit_reached_ ||
           optimize_limit_reached_) {
