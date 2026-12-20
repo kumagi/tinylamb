@@ -354,6 +354,46 @@ TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {
   }
 }
 
+TEST(JitTest, PassingRowsShareComparisonsButKeepOperandOrder) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const LambScalar filter{
+      {{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, Op::kGreaterThan}}};
+  auto project = filter;
+  project.code.push_back({kBinary, 1, 0, Op::kGreaterThan});
+  project.outputs = {3, 2};
+  const LambScalar* programs[] = {&project};
+  const size_t slots[] = {2, 3};
+  const std::span<const size_t> columns[] = {slots, slots};
+  const auto links = filter.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0], (std::vector<uint32_t>{1, 2, 3, 0}));
+  if (!JitInt64Kernels::Available()) return;
+  const auto kernel = JitInt64Kernels::CompileStage(programs, &filter, columns);
+  ASSERT_TRUE(kernel);
+  const int64_t a[] = {4, 8, 1}, b[] = {2, 3, 5};
+  const uint64_t missing = 2;
+  LambScalar::Input inputs[] = {{a, &missing}, {b, nullptr}};
+  int64_t values[2][4]{};
+  uint8_t nulls[2][4]{};
+  const LambScalar::Output outputs[] = {
+      {inputs, nullptr, values[0], nulls[0]},
+      {nullptr, nullptr, values[1], nulls[1]}};
+  const uint32_t selection[] = {2, 0, 1, 0};
+  uint32_t rows[4]{};
+
+  ASSERT_EQ(kernel->RunStage(outputs, selection, 4, inputs, nullptr, rows), 2U);
+
+  EXPECT_EQ(rows[0], 1U);
+  EXPECT_EQ(rows[1], 3U);
+  for (size_t i : {0U, 1U}) {
+    EXPECT_EQ(values[0][i], 0);
+    EXPECT_EQ(values[1][i], 1);
+    EXPECT_FALSE(nulls[0][i]);
+    EXPECT_FALSE(nulls[1][i]);
+  }
+}
+
 TEST(JitTest, PassingRowsLinkPhysicalDefinitionsAndRecheckBindings) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;

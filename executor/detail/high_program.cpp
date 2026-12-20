@@ -419,17 +419,11 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         inst.lhs = static_cast<uint32_t>(merged.literals.words.size());
         merged.literals.words.push_back(item->literals[words++]);
       } else {
-        if (inst.kind == kCallBuiltin) {
-          if (inst.arity > 2) return {};
+        if (inst.kind != kNull) {
+          const auto arity = LambScalar::EagerArity(inst);
+          if (!arity) return {};
           inst.lhs = ids[inst.lhs];
-          if (inst.arity == 2) inst.rhs = ids[inst.rhs];
-        } else if (inst.kind == kBinary) {
-          inst.lhs = ids[inst.lhs];
-          inst.rhs = ids[inst.rhs];
-        } else if (LambScalar::EagerNumericUnary(inst)) {
-          inst.lhs = ids[inst.lhs];
-        } else if (inst.kind != kNull) {
-          return {};
+          if (arity == 2) inst.rhs = ids[inst.rhs];
         }
         auto [it, fresh] = definitions.try_emplace(inst, program.code.size());
         if (!fresh) {

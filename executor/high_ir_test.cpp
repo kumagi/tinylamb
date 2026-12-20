@@ -469,6 +469,78 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
     EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
 }
 
+TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  auto product = [&] { return BinaryExpressionExp(a, kMultiply, b); };
+  auto greater = [&] {
+    return BinaryExpressionExp(product(), kGreaterThan, a);
+  };
+  auto missing = [&] {
+    return UnaryExpressionExp(product(), UnaryOperation::kIsNull);
+  };
+  std::vector<NamedExpression> outputs{
+      {"product", product()},
+      {"cmp", greater()},
+      {"missing", missing()},
+      {"xor", BinaryExpressionExp(greater(), kXor, missing())},
+      {"distinct", BinaryExpressionExp(product(), kIsDistinctFrom, a)},
+      {"rem", BinaryExpressionExp(product(), kModulo, b)},
+      {"shift", BinaryExpressionExp(a, kShiftLeft, b)},
+      {"again", greater()}};
+  const auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(1), Value(2)})});
+  const auto high =
+      ImportHigh(std::make_shared<ProjectionPlan>(source, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& graph = stage->items.front().program;
+  EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{2, 3, 4, 5, 6, 7, 8, 3}));
+  EXPECT_EQ(graph.code.size(), 9U);
+  auto guarded = graph;
+  guarded.code[5].op = kAnd;
+  EXPECT_FALSE(guarded.Valid());
+  guarded.code[5].op = kOr;
+  EXPECT_FALSE(guarded.Valid());
+  ProjectOp project(outputs, schema, {}, stage);
+  DataChunk input(schema), bad(schema);
+  input.Append(Row({Value(3), Value(2)}));
+  input.Append(Row({Value(), Value(2)}));
+  input.Append(Row({Value(-1), Value(1)}));
+  input.Append(Row({Value(3), Value()}));
+  input.SetSelection(std::array<uint32_t, 5>{3, 0, 2, 1, 0});
+  bad.Append(Row({Value(2), Value(0)}));
+  bad.Append(Row({Value(INT64_MAX), Value(2)}));
+  const auto expected =
+      outputs[0].expression->TryEvaluate(bad.RowAt(1), schema);
+  ASSERT_FALSE(expected.HasValue());
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
+    DataChunk result;
+    bool exhausted = false;
+    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t r = 0; r < input.Size(); ++r)
+      for (size_t c = 0; c < outputs.size(); ++c) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, value,
+            outputs[c].expression->TryEvaluate(input.RowAt(r), schema));
+        EXPECT_EQ(result.RowAt(r)[c], value) << r << " " << c;
+      }
+    const auto status = project.Process(context, bad, &result, &exhausted);
+    EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
+    EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
+    EXPECT_TRUE(result.Empty());
+  }
+  if (JitInt64Kernels::Available())
+    EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+}
+
 TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("d", ValueType::kDouble)});
@@ -626,6 +698,10 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
   EXPECT_FALSE(graph.Valid());
   graph.outputs = {2, 4};
   graph.code.back().op = kEquals;
+  EXPECT_TRUE(graph.Valid());
+  EXPECT_FALSE(graph.IsPredicate());
+  graph.code.push_back({LambScalar::Kind::kBinary, 4, 2, kAdd});
+  graph.outputs.push_back(5);
   EXPECT_FALSE(graph.Valid());
 }
 

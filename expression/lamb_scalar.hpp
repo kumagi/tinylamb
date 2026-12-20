@@ -135,8 +135,14 @@ struct LambScalar {
   [[nodiscard]] static bool IsCast(Kind kind) noexcept {
     return kind == Kind::kCast || kind == Kind::kSafeCast;
   }
-  [[nodiscard]] static bool EagerNumericUnary(const Inst& inst) noexcept {
-    return IsCast(inst.kind) || (inst.kind == Kind::kUnary && !Predicate(inst));
+  // After signature validation, these operators consume fixed SSA operands
+  // in the current mask. Zero means a leaf or a non-shareable instruction.
+  // In particular XOR is eager, whereas AND and OR guard the right operand.
+  [[nodiscard]] static unsigned EagerArity(const Inst& inst) noexcept {
+    if (IsCast(inst.kind) || inst.kind == Kind::kUnary) return 1;
+    if (inst.kind == Kind::kBinary && !IsLogical(inst.op)) return 2;
+    if (inst.kind == Kind::kCallBuiltin && inst.arity <= 2) return inst.arity;
+    return 0;
   }
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
     using enum ValueType;
@@ -512,7 +518,7 @@ struct LambScalar {
     return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
   }
   [[nodiscard]] bool IsPredicate() const noexcept {
-    return !code.empty() && Predicate(code.back());
+    return outputs.empty() && !code.empty() && Predicate(code.back());
   }
   struct Bindings {
     bool row{};
@@ -568,12 +574,10 @@ struct LambScalar {
           continue;
         if (inst.kind != kInput) {
           if (!eager) continue;
-          const bool binary = inst.kind == kBinary && !Predicate(inst);
-          const bool call = inst.kind == kCallBuiltin && inst.arity <= 2;
-          if (!binary && !call && !EagerNumericUnary(inst)) continue;
-          if (!ids[inst.lhs]) continue;
+          const auto arity = EagerArity(inst);
+          if (!arity || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
-          if (binary || (call && inst.arity == 2)) {
+          if (arity == 2) {
             if (!ids[inst.rhs]) continue;
             inst.rhs = ids[inst.rhs] - 1;
           }
@@ -602,7 +606,7 @@ struct LambScalar {
     if (code.empty() || code.size() > UINT32_MAX) return false;
     // A predicate may precede a complete right subtree, even for eager
     // XOR. Numeric DAGs may still share operands.
-    const bool tree = NeedsPostorder(true);
+    const bool tree = NeedsPostorder(outputs.empty());
     auto first = [&](uint32_t node) {
       while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
              code[node].kind == Kind::kUnary ||
@@ -635,7 +639,8 @@ struct LambScalar {
         return false;
       // Outside a control-flow tree a boolean can only feed another
       // boolean operation or a null test, never an arithmetic operand.
-      if (!tree && id + 1 != code.size() && Predicate(inst) &&
+      if (outputs.empty() && !tree && id + 1 != code.size() &&
+          Predicate(inst) &&
           (code[id + 1].kind != Kind::kUnary || code[id + 1].lhs != id))
         return false;
       switch (inst.kind) {
@@ -757,9 +762,7 @@ struct LambScalar {
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
-          (code.back().kind != Kind::kBinary &&
-           !EagerNumericUnary(code.back()) &&
-           code.back().kind != Kind::kCallBuiltin))
+          !EagerArity(code.back()))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
@@ -775,24 +778,10 @@ struct LambScalar {
         if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
             inst.kind == Kind::kNull)
           continue;
-        if (inst.kind == Kind::kCallBuiltin) {
-          // BuiltinResult already checked the signature. In the numeric
-          // domain all supported calls are deterministic and eager.
-          if (inst.arity > 2) return false;
-          live[inst.lhs] = true;
-          if (inst.arity == 2) live[inst.rhs] = true;
-          continue;
-        }
-        if (EagerNumericUnary(inst)) {
-          live[inst.lhs] = true;
-          continue;
-        }
-        using enum BinaryOperation;
-        if (inst.kind != Kind::kBinary ||
-            (inst.op != kAdd && inst.op != kSubtract && inst.op != kMultiply &&
-             inst.op != kDivide))
-          return false;
-        live[inst.lhs] = live[inst.rhs] = true;
+        const auto arity = EagerArity(inst);
+        if (!arity) return false;
+        live[inst.lhs] = true;
+        if (arity == 2) live[inst.rhs] = true;
       }
       return true;
     }

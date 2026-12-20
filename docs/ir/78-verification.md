@@ -97,6 +97,8 @@
 
 [InterpretStageRows](../../executor/detail/pipeline/pipeline_ops.cpp) の対象は、`LambProjectionStage::Merge` が初出順に構築した数値演算の DAG に限る。`HighProgramTest.SharedNumericCastsPreserveRecoveryAndUnaryIdentity` は通常変換と SAFE_CAST、符号反転とビット反転の識別を AST と照合する。`HighProgramTest.SharedNumericRootsReplayInProjectionOrder` は先の出力の乗算オーバーフローと後の出力のゼロ除算を異なる行で起こし、入力選択の重複、NULL、同一結果の再利用も検査する。
 
+[SharedPredicatesKeepNullsAndEagerBooleanDomains](../../executor/high_ir_test.cpp) は乗算、比較、NULL、XOR、DISTINCT 判定、剰余とシフトが入力を共有する DAG を検査する。重複した選択で各出力を AST と照合し、異なる列・行での失敗順と AND・OR への置換拒否を確認する。[PassingRowsShareComparisonsButKeepOperandOrder](../../expression/jit_test.cpp) はフィルタと順序の一致する比較だけを再利用して、逆向きの比較とともに出力する。
+
 `fresh_row` と `share_columns` は同一行内と出力間で重複する定義 ID を初出だけ残しても、最初の SQL エラーが変わらないことを示す。`shared_replay` で共有後の命令列で最初に失敗した行からの列順再実行と、共有前の全行評価が同じエラーを返すことを示した。同じ ID の計算は各論理行で同じ成功・失敗を返すと仮定する。C++ のキーから ID を割り当てる処理、値の同一性、マスク、SAFE の意味、揮発性、外部状態、致命的失敗はこの定理では検証していない。
 
 ### LN-08 の先行検証　通過行での定義共有
