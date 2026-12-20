@@ -1870,9 +1870,7 @@ bool TryGatherNumericSpan(const Meta& m, uint32_t n, U8Span d, U32Span sel,
     return true;
   }
   if (m.encoding == Enc::kBitPackedFor) {
-    // Lean proof:
-    //   lean/TinylambOpt/ResearchProofs/StorageExecution/BitLayoutsA.lean
-    //     (RowMajor.Lossless, RowMajor.SparseGather, RowMajor.PointSpan)
+    // Sparse gather and point-span bounds still need a Lean proof.
     return tlcs_compression::GatherBitPackedFor(d, n, m.for_base, sel, out);
   }
   if (m.encoding == Enc::kPaxNativeNumeric) {
@@ -3738,7 +3736,8 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col,
       }
       std::string min_s, max_s, ne_s;
       bool has_mm = false, has_ne = false;
-      // Lean proof: lean/TinylambOpt/CountBoundsAndBlockAggregates.lean
+      // Lean proof:
+      // lean/TinylambOpt/Execution/CountBoundsAndBlockAggregates.lean
       //   (bottom_exclusion_tightens_min_bound_sound,
       //    interior_exclusion_min_bound_unsound_bug)
       auto observe = [&](std::string_view sv) {

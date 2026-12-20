@@ -1989,7 +1989,7 @@ TEST(BytecodeTest, SubstrAcceptsUnsignedArgumentsLikeAst) {
   }
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/RowInMask.lean (sound)
+// Lean proof: lean/TinylambOpt/JitSimd/RowInMask.lean (sound)
 TEST(BytecodeTest, RowInMaskMatchesAstAcrossNullsWideTuplesAndMultiWord) {
   struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
                       // scoped environment restore.

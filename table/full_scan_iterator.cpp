@@ -1259,7 +1259,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
         batch->MaterializeDictSlotToBytes(vs);
       }
     }
-    // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
+    // Lean proof: lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean
     //   (fast_readonly_row_page_filter_eq)
     if (!lock_rows_ && page_ != nullptr &&
         !(*page_)->body.row_page.IsColumnarStub() &&
@@ -2859,7 +2859,7 @@ bool FullScanIterator::EnsureStubBlockColumns(
   return true;
 }
 
-// Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
+// Lean proof: lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean
 //   (filterColumnAtATime_eq_row_at_a_time)
 void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
   stub_match_rows_.clear();

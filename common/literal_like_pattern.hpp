@@ -17,9 +17,10 @@
 namespace tinylamb {
 
 // Lean proofs:
-//   - lean/TinylambOpt/LikeSegmentChain.lean (anchored_chain_iff)
-//   - lean/TinylambOpt/LikeUnderscore.lean (raw_like_fast_sound)
-//   - lean/TinylambOpt/LikeShiftAnd.lean (shiftAnd_iff)
+//   - lean/TinylambOpt/TextMatch/LikeSegmentChain.lean (anchored_chain_iff)
+//   - lean/TinylambOpt/TextMatch/LikeUnderscore.lean (raw_like_fast_sound)
+//   - lean/TinylambOpt/TextMatch/LikeShiftAnd.lean (like_shift_and_sound,
+//   shift_and_contains)
 inline std::atomic<bool>& FastLikeDisabledFlag() noexcept {
   static std::atomic<bool> flag =
       platform::EnvTruthy("TINYLAMB_DISABLE_FAST_LIKE");
@@ -249,7 +250,8 @@ struct CompiledLikePattern {
 
   [[nodiscard]] bool Matches(std::string_view value) const {
     if (fallback_only || !IsAllAscii(value)) {
-      // Lean proof: lean/TinylambOpt/LikeUnderscore.lean (raw_like_fast_sound)
+      // Lean proof: lean/TinylambOpt/TextMatch/LikeUnderscore.lean
+      // (raw_like_fast_sound)
       return EscapedLikeMatchUtf8(value, source);
     }
     const size_t n = value.size();
@@ -277,7 +279,8 @@ struct CompiledLikePattern {
     };
 
     if (!has_underscore) {
-      // Lean proof: lean/TinylambOpt/LikeSegmentChain.lean (anchored_chain_iff)
+      // Lean proof: lean/TinylambOpt/TextMatch/LikeSegmentChain.lean
+      // (anchored_chain_iff)
       if (!match_ends(
               head_literal.size(),
               [&](std::string_view v) { return v == head_literal; },
@@ -312,7 +315,7 @@ struct CompiledLikePattern {
       }
       bool matched = false;
       if (seg.use_shift_and) {
-        // Lean proof: lean/TinylambOpt/LikeShiftAnd.lean
+        // Lean proof: lean/TinylambOpt/TextMatch/LikeShiftAnd.lean
         //   (like_shift_and_sound, shift_and_contains)
         uint64_t state = 0;
         for (size_t i = pos; i < end; ++i) {

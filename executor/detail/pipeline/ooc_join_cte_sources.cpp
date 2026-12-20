@@ -2218,7 +2218,7 @@ Status OocCrossJoinProbeSource::Open(PipelineContext* ctx) {
         if (!guard.Reserve(est)) {
           return InitRightState(ctx);
         }
-        // Lean proof: lean/TinylambOpt/OuterOrBranches.lean
+        // Lean proof: lean/TinylambOpt/Execution/OuterOrBranches.lean
         //   (outer_or_branches_sound)
         auto idx = std::make_unique<DisjunctiveJoinIndex>();
         idx->mem_guard = std::move(guard);

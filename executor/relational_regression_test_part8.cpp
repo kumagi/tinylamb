@@ -906,7 +906,7 @@ TEST_F(RelationalRegressionTest, OrderedFetchTopNMatchesCanonical) {
 TEST_F(RelationalRegressionTest,
        SurrogateIntersectAndExceptCountMatchesCanonical) {
   // Verifies SurrogateIntersectSetCount_sound
-  // (lean/TinylambOpt/ResearchProofs/QueryRewrites/SurrogateKeyRollupsAndSetCounts.lean)
+  // (lean/TinylambOpt/Optimizer/SurrogateKeyRollupsAndSetCounts.lean)
   // for both INTERSECT DISTINCT (TPC-DS Q38) and EXCEPT DISTINCT (TPC-DS Q87),
   // including:
   //   - two distinct customer_sk rows sharing the exact same (last, first) name

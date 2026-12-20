@@ -26,13 +26,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: layering, OOC invariant, perf antipattern, code budget, docs link, and TLA+ lint
+      - name: layering, OOC invariant, perf antipattern, code budget, docs link, Lean reference, and TLA+ lint
         run: |
           python3 scripts/check_layering.py
           python3 scripts/check_ooc_invariants.py
           python3 scripts/check_perf_antipatterns.py
           python3 scripts/check_code_budget.py
           python3 scripts/check_docs_links.py
+          python3 scripts/check_lean_refs.py
           python3 scripts/check_tlaplus.py
       - name: unit tests for CI helper scripts
         run: |
@@ -40,6 +41,7 @@ jobs:
             scripts.bench_gate_test \
             scripts.check_code_budget_test \
             scripts.check_docs_links_test \
+            scripts.check_lean_refs_test \
             scripts.check_layering_test \
             scripts.check_ooc_invariants_test \
             scripts.check_perf_antipatterns_test \

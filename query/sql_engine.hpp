@@ -68,7 +68,7 @@ class QueryResult {
 
   bool Next(Row* row);
   // Lean proof:
-  // lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
+  // lean/TinylambOpt/Execution/ColumnarToPgWireChunkedFramingEquiv.lean
   size_t NextBatch(DataChunk* chunk, size_t max_rows = kDefaultVectorSize);
   [[nodiscard]] Status GetStatus() const {
     return executor_ ? executor_->GetStatus() : Status::kSuccess;

@@ -114,9 +114,10 @@ StatusOr<std::regex> CompileCheckedRegex(const std::string& pattern);
 StatusOr<std::regex> CompileCheckedUtf8Regex(const std::string& pattern);
 
 // Lean proofs:
-//   - lean/TinylambOpt/RegexMandatoryLiteral.lean (mandatory_search_sound)
-//   - lean/TinylambOpt/RegexBitsetNfa.lean +
-//     lean/TinylambOpt/ThompsonSearch.lean (compiled_search_iff)
+//   - lean/TinylambOpt/TextMatch/RegexMandatoryLiteral.lean
+//   (mandatory_search_sound)
+//   - lean/TinylambOpt/TextMatch/RegexBitsetNfa.lean +
+//     lean/TinylambOpt/TextMatch/ThompsonSearch.lean (compiled_search_iff)
 inline std::atomic<bool>& FastRegexDisabledFlag() noexcept {
   static std::atomic<bool> flag =
       ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FAST_REGEX");

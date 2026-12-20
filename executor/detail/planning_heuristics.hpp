@@ -110,7 +110,7 @@ bool MapsToEqualityKey(const Schema& left, const Schema& right,
                        const Expression& predicate);
 
 // Lean proof:
-// lean/TinylambOpt/ResearchProofs/BinaryCollationStringEquiJoinElision.lean
+// lean/TinylambOpt/Optimizer/BinaryCollationStringEquiJoinElision.lean
 // (sound) `allow_binary_varchar` may be true only after runtime validation
 // proved no key carries a non-binary collation or mixed signedness/type.
 std::vector<Expression> ResidualJoinPredicates(

@@ -803,7 +803,7 @@ bool TouchesDropped(const Expr& e, const Tables& tables, const Str& dropped) {
   return !CollectTouchedRels(e, tables, &rels) || rels.contains(dropped);
 }
 
-// Lean proof: lean/TinylambOpt/AvgMinMaxHavingDistinct.lean
+// Lean proof: lean/TinylambOpt/Optimizer/AvgMinMaxHavingDistinct.lean
 Opt<QueryData> TryEliminateUnusedOuterJoin(const QueryData& q,
                                            const Nameds& exp_sel,
                                            TransactionContext& ctx) {
@@ -1082,7 +1082,7 @@ Opt<bool> EvalConst(BO op, const Value& l, const Value& r) {
              : Opt<bool>(res.Value().Truthy());
 }
 
-// Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
+// Lean proof: lean/TinylambOpt/Optimizer/ScalarOverflowAndCoreAlgebra.lean
 bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
   struct EqClass {
     Exprs members;
@@ -1552,7 +1552,7 @@ ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
              : ConjClass::kReject;
 }
 
-// Lean proof: lean/TinylambOpt/WindowTopNDecorrelate.lean
+// Lean proof: lean/TinylambOpt/Optimizer/WindowTopNDecorrelate.lean
 Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
                                const Schema& outer_schema,
                                TransactionContext& ctx) {

@@ -965,7 +965,7 @@ struct CachedPlanOptToggleBits {
 
 }  // namespace plan_cache_detail
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
+// Lean proof: lean/TinylambOpt/Optimizer/PlanCacheToggleInvalidation.lean
 [[nodiscard]] inline uint64_t CurrentPlanOptToggleBits() noexcept {
   thread_local plan_cache_detail::CachedPlanOptToggleBits tl_cache;
   return plan_cache_detail::LookupOrComputePlanOptToggleBits(
@@ -1143,7 +1143,7 @@ class PreparedPlanCache {
   PreparedPlanCache& operator=(PreparedPlanCache&&) = delete;
 
   // Lean proof:
-  // lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
+  // lean/TinylambOpt/Optimizer/PlanCacheToggleInvalidation.lean
   CompiledPlanPtr Find(std::string_view fingerprint, const Database* database,
                        uint64_t epoch,
                        uint64_t opt_bits = CurrentPlanOptToggleBits(),

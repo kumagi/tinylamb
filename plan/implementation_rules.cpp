@@ -2755,7 +2755,7 @@ std::optional<VT> ResolveAntiColType(const CN& col,
   return res;
 }
 
-// Lean proof: lean/TinylambOpt/OuterJoinToAntiJoin.lean
+// Lean proof: lean/TinylambOpt/Optimizer/OuterJoinToAntiJoin.lean
 // (outer_to_anti_join_aggressive)
 Expr FoldAntiColsToNull(const Expr& e, const Schema& csc,
                         const AntiJoinRightInfo& info, const Memo& memo,

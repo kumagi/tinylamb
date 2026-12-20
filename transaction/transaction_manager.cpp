@@ -890,7 +890,7 @@ void TransactionManager::GcWorkerLoop() {
       continue;
     }
     // Lean proof:
-    // lean/TinylambOpt/ResearchProofs/EngineDecisions/Goal_MVCC_GcWakeup.lean
+    // lean/TinylambOpt/Transactions/MvccGcWakeup.lean
     // (sound): when no new commits landed since the last full sweep (with no
     // pending writers), skip scanning all 256 shards if neither the oldest
     // active snapshot nor the WAL durability frontier crossed the wakeup fence.

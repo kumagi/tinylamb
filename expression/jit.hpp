@@ -184,7 +184,7 @@ class JitInt64Kernels {
 // into a SINGLE straight-line loop-body basic block using predicated SSA
 // `select` merges and trap-sanitized speculative arithmetic.
 //
-// Lean proofs: lean/TinylambOpt/BranchlessJitCodegen.lean
+// Lean proofs: lean/TinylambOpt/JitSimd/BranchlessJitCodegen.lean
 //   - `jit_3vl_lane_sound`
 //   - `branchlessAbsBV_exact`
 //   - `safeDivisorBV_never_traps_and_exact`

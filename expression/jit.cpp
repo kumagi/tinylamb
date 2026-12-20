@@ -1049,7 +1049,7 @@ bool IsSupportedDictVarcharBinary(BO op) noexcept {
   return IsComparison(op) || op == BO::kLike || op == BO::kNotLike;
 }
 // Static Bytecode DAG & Stack-Depth Verifier (`ValidStackDepths`,
-// `stepInst_forward` in `lean/TinylambOpt/BranchlessJitCodegen.lean`).
+// `stepInst_forward` in `lean/TinylambOpt/JitSimd/BranchlessJitCodegen.lean`).
 optional<ValidatedProgram> ValidateBytecode(const BytecodeProgram& program,
                                             const Schema& schema,
                                             span<const EncSpec> schema_encs,

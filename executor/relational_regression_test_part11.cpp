@@ -862,7 +862,7 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(sset_rel, sset_opt);
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/NthNonNullFrame.lean (sound)
+// Lean proof: lean/TinylambOpt/Execution/NthNonNullFrame.lean (sound)
 TEST_F(RelationalRegressionTest,
        NthNonNullFrameMatchesFallbackAcrossIgnoreNullsAndExclusions) {
   struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
@@ -975,7 +975,7 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/RangeDistinctIndex.lean (sound)
+// Lean proof: lean/TinylambOpt/Execution/RangeDistinctIndex.lean (sound)
 TEST_F(RelationalRegressionTest,
        RangeDistinctIndexMatchesFallbackAcrossArbitraryFrames) {
   struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
@@ -1231,8 +1231,8 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PackedOrderKey.lean (sound)
-// Lean proof: lean/TinylambOpt/ResearchProofs/StableRadix.lean (sound)
+// Lean proof: lean/TinylambOpt/Execution/PackedOrderKey.lean (sound)
+// Lean proof: lean/TinylambOpt/Execution/StableRadix.lean (sound)
 TEST_F(RelationalRegressionTest,
        ExternalSorterPackedOrderKeyMatchesFallbackViaSql) {
   struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):

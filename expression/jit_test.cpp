@@ -2054,8 +2054,7 @@ TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
             UINT64_MAX);
 }
 
-//   lean/TinylambOpt/ResearchProofs/JitFrontiers/VectorMemory/
-//     (ForwardCopy.DisjointDistance)
+// Regression only. The former ForwardCopy proof is no longer in the tree.
 TEST(JitTest, JitFrontiersDisjointOutputGuard) {
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -2095,15 +2094,7 @@ TEST(JitTest, JitFrontiersDisjointOutputGuard) {
                               out_nulls.data(), &any_null));
 }
 
-// Lean proofs:
-//   lean/TinylambOpt/ResearchProofs/JitFrontiers/RelationalGuards/
-//     (Goal_CorrelatedSub_FoldCompare, Goal_CorrelatedSub_DeadEdge,
-//      Goal_CorrelatedSub_OmitOverflow)
-//   lean/TinylambOpt/ResearchProofs/JitFrontiers/PrefixKernels/
-//     (Goal_SignedSum_PeakEnvelope, Goal_SignedSum_TwoEntryChecks)
-//   lean/TinylambOpt/ResearchProofs/JitFrontiers/PackedKeys/
-//     (Goal_OrderBiased_ReuseForSort, Goal_MixedDirection_ReverseTie,
-//      Goal_CorrelatedDelta_Recover)
+// These historical JitFrontiers examples have no current Lean coverage.
 TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
   // 1. RelationalGuards.FoldCompare + DeadEdge:
   //    `(a <> 0) AND ((b % a) = 0)` on a block where ZoneMap proves `a == 0`.

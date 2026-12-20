@@ -1942,7 +1942,7 @@ std::string DataRow(const Row& row, const std::vector<uint16_t>& result_formats,
 namespace {
 
 // Lean proof:
-// lean/TinylambOpt/ResearchProofs/AnalyticsWorkloads/PhysicalChoices.lean
+// lean/TinylambOpt/Execution/PhysicalChoices.lean
 // (FieldBytes_sound)
 void AppendHotOrDecimalIntCell(std::string* out, int64_t raw_v,
                                bool is_unsigned, std::array<char, 64>* buf) {
@@ -1994,7 +1994,7 @@ Status ValidateChunkRowSpec(const std::vector<uint16_t>& fmts, size_t ncols) {
 }  // namespace
 
 // Lean proof:
-// lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
+// lean/TinylambOpt/Execution/ColumnarToPgWireChunkedFramingEquiv.lean
 // (sound)
 Status AppendDataRowFromChunk(std::string* wire_out, const DataChunk& chunk,
                               size_t row_idx,

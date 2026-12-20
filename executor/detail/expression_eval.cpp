@@ -601,8 +601,9 @@ StatusOr<Value> TryLookup(const CN& name, const Scope& scope) {
 }
 
 bool Like(std::string_view value, std::string_view pattern) {
-  // Lean proofs: lean/TinylambOpt/LikeSegmentChain.lean, LikeUnderscore.lean,
-  // LikeShiftAnd.lean
+  // Lean proofs: lean/TinylambOpt/TextMatch/LikeSegmentChain.lean,
+  // lean/TinylambOpt/TextMatch/LikeUnderscore.lean,
+  // lean/TinylambOpt/TextMatch/LikeShiftAnd.lean
   return EscapedLikeMatch(value, pattern);
 }
 

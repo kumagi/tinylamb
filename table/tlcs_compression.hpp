@@ -37,10 +37,8 @@ namespace tinylamb::tlcs_compression {
 
 // O(|rows|) / O(|rows| log k) sparse random-access gather directly from a raw
 // or compact nullmap without materializing all `n` null flags.
-// Lean proof:
-//   lean/TinylambOpt/ResearchProofs/StorageExecution/BitLayoutsA.lean
-//     (RowMajor.SparseGather, RowMajor.PointSpan)
-//   lean/TinylambOpt/ResearchProofs/Compression/Nullable.lean
+// Lean proof for the bitmap and minority round trips only:
+//   lean/TinylambOpt/Storage/Compression/Nullable.lean
 //     (sound_ValidityBits, sound_MinorityRoundTrip)
 [[nodiscard]] bool GatherCompactNulls(std::span<const uint8_t> encoded,
                                       uint32_t n,
@@ -126,9 +124,7 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
 
 // O(|rows|) sparse random-access gather directly from bit-packed FOR payload
 // without decompressing the entire block.
-// Lean proof:
-//   lean/TinylambOpt/ResearchProofs/StorageExecution/BitLayoutsA.lean
-//     (RowMajor.Lossless, RowMajor.SparseGather, RowMajor.PointSpan)
+// Sparse gather and point-span bounds still need a Lean proof.
 [[nodiscard]] bool GatherBitPackedFor(std::span<const uint8_t> encoded,
                                       uint32_t n, int64_t min_int,
                                       std::span<const uint32_t> rows,

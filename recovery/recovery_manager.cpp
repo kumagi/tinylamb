@@ -1071,7 +1071,7 @@ struct RecoveryDetail {
     return Status::kSuccess;
   }
   // Lean proof:
-  // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Recovery_DestroySummary.lean
+  // lean/TinylambOpt/Transactions/WalDestroySummary.lean
   static Status RunPass1(const RecoveryManager& rm, lsn_t scan_start,
                          lsn_t on_disk, size_t single_buf,
                          CompactTxnBitmap* committed, DestroyMap* destroys,

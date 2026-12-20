@@ -249,7 +249,7 @@ StatusOr<std::string> TryDataRow(
 // When `result_formats` selects text format (empty or 0), output is
 // byte-for-byte identical to `wire_out->append(DataRow(chunk.RowAt(row_idx)))`.
 // Lean proof:
-// lean/TinylambOpt/ResearchProofs/ColumnarToPgWireChunkedFramingEquiv.lean
+// lean/TinylambOpt/Execution/ColumnarToPgWireChunkedFramingEquiv.lean
 // (sound)
 Status AppendDataRowFromChunk(
     std::string* wire_out, const DataChunk& chunk, size_t row_idx,

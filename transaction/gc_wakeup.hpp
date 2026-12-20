@@ -13,8 +13,8 @@ namespace tinylamb::mvcc {
 // ============================================================================
 // EngineDecisions.MVCC.GcWakeup
 // Lean proof:
-//   lean/TinylambOpt/ResearchProofs/EngineDecisions/Goal_MVCC_GcWakeup.lean
-//     (GcWakeup.Goal)
+//   lean/TinylambOpt/Transactions/MvccGcWakeup.lean
+//     (sound)
 // After one GC sweep over an oldest-first committed version chain, another
 // sweep can release an entry at `(snap, durable)` if and only if either:
 //   1. `live.size() >= 2` and `live[1].ts <= snap`, OR

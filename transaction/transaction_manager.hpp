@@ -114,7 +114,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   };
 
   // Lean proof:
-  // lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Concurrency_CycleInstant.lean
+  // lean/TinylambOpt/Transactions/DeadlockCycleInstant.lean
   // (sound): a non-empty set of closed wait-edge observation intervals
   // [start, end] forces a simultaneous cycle instant iff max(start) <=
   // min(end). Note: when called on a mutex-consistent snapshot taken under

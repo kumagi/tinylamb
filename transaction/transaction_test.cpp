@@ -2106,7 +2106,7 @@ TEST_F(TransactionP6aTest,
 }
 
 // Lean proof:
-// lean/TinylambOpt/ResearchProofs/RestartRaces/Goal_Concurrency_CycleInstant.lean
+// lean/TinylambOpt/Transactions/DeadlockCycleInstant.lean
 TEST(TransactionCycleInstantTest, SimultaneousWaitCycleCriterion) {
   using W = TransactionManager::WaitEdgeWindow;
   EXPECT_FALSE(TransactionManager::IsSimultaneousWaitCycle({}));

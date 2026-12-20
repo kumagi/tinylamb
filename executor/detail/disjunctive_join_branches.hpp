@@ -32,8 +32,8 @@
 namespace tinylamb::relational_detail {
 
 // Lean proofs:
-//   - lean/TinylambOpt/OuterOrBranches.lean (outer_or_branches_sound)
-//   - lean/TinylambOpt/ResearchProofs/CrossTableDisjunctiveBranchMask.lean
+//   - lean/TinylambOpt/Execution/OuterOrBranches.lean (outer_or_branches_sound)
+//   - lean/TinylambOpt/Execution/CrossTableDisjunctiveBranchMask.lean
 //     (sound)
 // Splits `ON p OR q` (up to 4 error-free disjunctive equi-branches) into
 // exclusive branch-by-branch hash lookups. A right row emits in branch i iff

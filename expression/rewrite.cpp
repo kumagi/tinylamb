@@ -730,7 +730,7 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
   return AllOf(ats, &SB::is_constant) ? EvalConstSB(expr) : std::nullopt;
 }
 
-// Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
+// Lean proof: lean/TinylambOpt/Optimizer/PredicateAndRelationalLowering.lean
 
 OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
                   size_t depth = 0) {
@@ -1286,7 +1286,7 @@ bool AllBranchesNumOrNull(const E& node, const Schema& ts) {  // NOLINT
                }());
 }
 
-// Lean proof: lean/TinylambOpt/ScalarOverflowAndCoreAlgebra.lean
+// Lean proof: lean/TinylambOpt/Optimizer/ScalarOverflowAndCoreAlgebra.lean
 E R_SimpCase(const E& expr) {
   const auto& src = AsCase(expr);
   std::vector<std::pair<E, E>> clauses;
@@ -2737,7 +2737,7 @@ ExtractWindowCalls(const E& expression, size_t* counter,
             : std::nullopt;
 }
 
-// Lean proof: lean/TinylambOpt/NullRejectionAndGroupRewrites.lean
+// Lean proof: lean/TinylambOpt/Optimizer/NullRejectionAndGroupRewrites.lean
 bool IsNullStrictWhere(
     const E& expr,  // NOLINT(misc-no-recursion)
     const std::function<bool(const ColumnName&)>& match_column,

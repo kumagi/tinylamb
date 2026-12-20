@@ -432,8 +432,8 @@ int ExternalSorter::CompareRows(const Row& lhs, const Row& rhs) const noexcept {
   return 0;
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PackedOrderKey.lean (sound)
-// Lean proof: lean/TinylambOpt/ResearchProofs/StableRadix.lean (sound)
+// Lean proof: lean/TinylambOpt/Execution/PackedOrderKey.lean (sound)
+// Lean proof: lean/TinylambOpt/Execution/StableRadix.lean (sound)
 bool ExternalSorter::TrySortRowsPackedTwoKey(
     const std::vector<Row>& rows, std::vector<uint32_t>* order_out) const {
   if (::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PACKED_ORDER_KEY")) {

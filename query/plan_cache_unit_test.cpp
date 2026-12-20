@@ -393,7 +393,7 @@ TEST(PlanCacheParameterSlotTest,
   EXPECT_EQ(out.InnerGroupBy().size(), 1U);
 }
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
+// Lean proof: lean/TinylambOpt/Optimizer/PlanCacheToggleInvalidation.lean
 // (sound)
 TEST(PlanCacheToggleInvalidationTest, BothCachesCheckAllMemorySettings) {
   PreparedPlanSessionCache session;

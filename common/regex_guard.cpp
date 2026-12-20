@@ -1019,9 +1019,10 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
 }
 
 // Lean proofs:
-//   - lean/TinylambOpt/RegexMandatoryLiteral.lean (mandatory_search_sound)
-//   - lean/TinylambOpt/RegexBitsetNfa.lean +
-//     lean/TinylambOpt/ThompsonSearch.lean (compiled_search_iff)
+//   - lean/TinylambOpt/TextMatch/RegexMandatoryLiteral.lean
+//   (mandatory_search_sound)
+//   - lean/TinylambOpt/TextMatch/RegexBitsetNfa.lean +
+//     lean/TinylambOpt/TextMatch/ThompsonSearch.lean (compiled_search_iff)
 struct BitsetThompsonNfa {
   static constexpr size_t kMaxStates = 64;
   uint64_t start_mask{0}, accept_mask{0};

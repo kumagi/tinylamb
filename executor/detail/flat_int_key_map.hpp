@@ -279,7 +279,7 @@ class FlatIntSet {
     return true;
   }
 
-  // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
+  // Lean proof: lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean
   //   (dense_compact_membership_eq)
   bool TryCompactToDense() {
     if (dense_mode_ || !has_bounds_.load(std::memory_order_relaxed)) {
@@ -320,7 +320,7 @@ class FlatIntSet {
     return dense_bits_.size();
   }
 
-  // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
+  // Lean proof: lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean
   //   (parallel_bitset_or_eq_union)
   void MergeDenseWordsAtomic(const uint64_t* local_words,
                              size_t count) noexcept {
@@ -553,7 +553,7 @@ class FlatIntSet {
       }
       return (dense_bits_[word_hi] & high_mask) != 0;
     }
-    // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
+    // Lean proof: lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean
     //   (range_check_conservative_sound)
     if (lo <= min_k && hi >= max_k) {
       return true;

@@ -53,26 +53,26 @@ enum class BytecodeOp : uint8_t {
   kPop,
   kDup,
   kCast,
-  // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
+  // Lean proof: lean/TinylambOpt/Optimizer/PredicateAndRelationalLowering.lean
   //   (in_const_set_3vl_sound)
   kInStringSet,
   kInInt64Set,
-  // Lean proof: lean/TinylambOpt/PredicateAndRelationalLowering.lean
+  // Lean proof: lean/TinylambOpt/Optimizer/PredicateAndRelationalLowering.lean
   //   (ascii_substr_1based_slice_sound)
   kSubstr,
-  // Lean proof: lean/TinylambOpt/SimdInRange.lean
+  // Lean proof: lean/TinylambOpt/JitSimd/SimdInRange.lean
   //   (simd_in_range_sound, int64_range_lowering)
   kInt64InRange,
-  // Lean proof: lean/TinylambOpt/ResearchProofs/ReciprocalDivMod.lean
+  // Lean proof: lean/TinylambOpt/JitSimd/ReciprocalDivMod.lean
   //   (est_bounds, sound)
   kDivInt64Const,
   kModInt64Const,
-  // Lean proof: lean/TinylambOpt/ResearchProofs/RowInMask.lean (sound)
+  // Lean proof: lean/TinylambOpt/JitSimd/RowInMask.lean (sound)
   kRowInMask,
   kRound,
 };
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/RowInMask.lean (sound)
+// Lean proof: lean/TinylambOpt/JitSimd/RowInMask.lean (sound)
 struct RowInMaskSpec {
   struct Column {
     uint64_t null_mask{0};

@@ -495,7 +495,8 @@ bool IsNullLiteral(const Expression& e) {
          e->AsConstantValue().GetValue().IsNull();
 }
 
-// Lean proof: lean/TinylambOpt/FilterEvalOrder.lean (filter_eval_order_sound)
+// Lean proof: lean/TinylambOpt/Optimizer/FilterEvalOrder.lean
+// (filter_eval_order_sound)
 bool ErrorFreePred(  // NOLINT(misc-no-recursion)
     const Expression& expr, const Schema& sc, bool vol = true) {
   if (!expr) {
@@ -5849,7 +5850,7 @@ namespace {
 std::atomic<bool> g_bytecode_disabled_override{false};
 }  // namespace
 
-// Lean proof: lean/TinylambOpt/ResearchProofs/PlanCacheToggleInvalidation.lean
+// Lean proof: lean/TinylambOpt/Optimizer/PlanCacheToggleInvalidation.lean
 //   (sound)
 uint8_t BytecodeOptToggleBits() noexcept {
   return CachedEnvDisableMask() & 0x0FU;

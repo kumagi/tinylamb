@@ -65,7 +65,7 @@ Status OverflowErr(std::string m) {
   return StatusError(StatusCode::kIsInfinity, std::move(m));
 }
 
-// Lean proof: lean/TinylambOpt/AvgMinMaxHavingDistinct.lean
+// Lean proof: lean/TinylambOpt/Optimizer/AvgMinMaxHavingDistinct.lean
 constexpr bool IsIdempotentDistinct(AT t) noexcept {
   return OneOf(t, kMin, kMax, kLogicalAnd, kLogicalOr, kBitAnd, kBitOr);
 }
