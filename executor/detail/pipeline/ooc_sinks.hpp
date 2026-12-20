@@ -2132,6 +2132,8 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   RightScanPhase right_phase_{RightScanPhase::kIdle};
   struct ParallelRightWorker {
     std::vector<std::shared_ptr<PipelineOperator>> ops;
+    std::optional<BatchExpression> residual;
+    size_t next_pair{0};
     DataChunk right_chunk;
     DataChunk scratch;
     std::vector<uint32_t> left_sel;
@@ -2141,7 +2143,9 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   bool parallel_serial_fallback_{false};
   std::mutex parallel_fallback_mu_;
   DataChunk parallel_left_chunk_;
-  std::optional<BytecodeProgram> parallel_residual_bc_;
+  size_t residual_threshold_{SIZE_MAX};
+  size_t residual_early_threshold_{SIZE_MAX};
+  std::atomic<size_t> residual_jit_batches_{};
   std::vector<DataChunk> left_prefetch_;
   size_t left_prefetch_idx_{0};
   std::vector<std::unique_ptr<ParallelRightWorker>> parallel_workers_;

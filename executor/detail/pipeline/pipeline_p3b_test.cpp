@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,6 +20,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/scope_exit.hpp"
@@ -42,7 +44,10 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/function_call_expression.hpp"
+#include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
@@ -151,6 +156,156 @@ TEST(PipelineP3bTest, ArrayAggRetainsTemporalDomainsThroughWindowSpill) {
   }
   ASSERT_EQ(reader.Abort(), Status::kSuccess);
   db->DeleteAll();
+}
+
+std::shared_ptr<OocCrossJoinContext> CrossResidual(Expression predicate) {
+  auto cross = std::make_shared<OocCrossJoinContext>();
+  cross->left_width = cross->right_width = 1;
+  cross->left_schema = Schema("l", {Column("x", ValueType::kInt64)});
+  cross->right_schema = Schema("r", {Column("y", ValueType::kInt64)});
+  cross->combined_schema = cross->left_schema + cross->right_schema;
+  cross->output_schema = cross->combined_schema;
+  cross->residual = std::move(predicate);
+  cross->residual_conjuncts = SplitConjuncts(cross->residual);
+  return cross;
+}
+
+TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const TestKnobsGuard knobs(4ULL << 20);
+  auto cross = CrossResidual(
+      BinaryExpressionExp(FunctionCallExp("sqrt", {ColumnValueExp("y")}),
+                          BinaryOperation::kEquals, ColumnValueExp("x")));
+  DataChunk left(cross->left_schema);
+  left.Append(Row({Value(2)}), RowPosition(9, 3));
+  constexpr size_t batches = 20;
+  std::vector<DataChunk> chunks;
+  std::vector<uint32_t> selected(kDefaultVectorSize);
+  for (size_t i = 0; i < selected.size(); ++i)
+    selected[i] = std::array<uint32_t, 4>{1, 2, 3, 1}[i % 4];
+  for (size_t i = 0; i < 2 * batches; ++i) {
+    auto& chunk = chunks.emplace_back(cross->right_schema);
+    for (const Value& value : {Value(-1), Value(4), Value(), Value(9)})
+      chunk.Append(Row({value}));
+    chunk.SetSelection(selected);
+  }
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
+  OocLazyCrossJoinSource join(
+      cross,
+      {std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{left}),
+       {},
+       cross->left_schema},
+      {std::make_shared<ChunkVectorSource>(std::move(chunks)),
+       {},
+       cross->right_schema});
+  ASSERT_TRUE(join.SupportsParallelPull());
+  ASSERT_EQ(join.OpenParallel(&ctx, 2), Status::kSuccess);
+
+  size_t expected_jit = 0;
+  for (size_t worker : {0U, 1U}) {
+    DataChunk out;
+    for (size_t i = 1; i <= batches; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, got,
+          join.NextBatchParallel(&ctx, worker, &out, kDefaultVectorSize));
+      ASSERT_TRUE(got);
+      ASSERT_EQ(out.Size(), kDefaultVectorSize / 2);
+      EXPECT_EQ(out.PositionAt(0), RowPosition(9, 3));
+      EXPECT_EQ(out.RowAt(0)[0], Value(2));
+      EXPECT_EQ(out.RowAt(out.Size() - 1)[1], Value(4));
+      if (JitInt64Kernels::Available() &&
+          !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+          i * kDefaultVectorSize >=
+              std::min(JitDefaultThresholdRows(), JitEarlyPromotionRows()))
+        ++expected_jit;
+    }
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          join.NextBatchParallel(&ctx, worker, &out, 1));
+    EXPECT_FALSE(more);
+    std::ostringstream plan;
+    join.DumpExplain(plan, 0);
+    if (expected_jit)
+      EXPECT_NE(plan.str().find("jit_residual_batches=" +
+                                std::to_string(expected_jit) + "\n"),
+                std::string::npos)
+          << plan.str();
+    else
+      EXPECT_EQ(plan.str().find("jit_residual_batches="), std::string::npos);
+  }
+}
+
+TEST(PipelineP3bTest, LazyCrossResidualReplaysOnlyRequestedPairs) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const TestKnobsGuard knobs(4ULL << 20);
+  using enum BinaryOperation;
+  const auto x = ColumnValueExp("x");
+  const auto match = BinaryExpressionExp(FunctionCallExp("sqrt", {x}), kEquals,
+                                         ColumnValueExp("y"));
+  for (bool tolerant : {false, true}) {
+    auto cross = CrossResidual(
+        tolerant ? BinaryExpressionExp(
+                       match, kAnd,
+                       BinaryExpressionExp(x, kGreaterThan,
+                                           ConstantValueExp(Value(0))))
+                 : match);
+    DataChunk left(cross->left_schema);
+    for (auto v : {Value(-1), Value(4), Value(), Value(4)})
+      left.Append(Row({v}));
+    left.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 3});
+    OocLazyCrossJoinSource join(
+        cross,
+        {std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{left}),
+         {},
+         cross->left_schema},
+        {std::make_shared<RowVectorSource>(std::vector<Row>{Row({Value(2)})}),
+         {},
+         cross->right_schema});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    ASSERT_EQ(join.OpenParallel(&ctx, 1), Status::kSuccess);
+    DataChunk out;
+
+    ASSIGN_OR_ASSERT_FAIL(bool, got, join.NextBatchParallel(&ctx, 0, &out, 1));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(out.Size(), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(4));
+    auto next = join.NextBatchParallel(&ctx, 0, &out, 3);
+    if (!tolerant) {
+      EXPECT_EQ(next.GetStatus(), Status::kInvalidArgument);
+      EXPECT_TRUE(out.Empty());
+      continue;
+    }
+    ASSERT_TRUE(next.HasValue()) << next.GetStatus();
+    ASSERT_TRUE(next.Value());
+    ASSERT_EQ(out.Size(), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(4));
+    ASSIGN_OR_ASSERT_FAIL(bool, more, join.NextBatchParallel(&ctx, 0, &out, 1));
+    EXPECT_FALSE(more);
+  }
+}
+
+TEST(PipelineP3bTest, LazyCrossVolatileResidualReplaysPrefetchedLeftSerially) {
+  using enum BinaryOperation;
+  auto cross = CrossResidual(BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), kEquals, ColumnValueExp("y")),
+      kOr,
+      BinaryExpressionExp(FunctionCallExp("rand", {}), kLessThan,
+                          ConstantValueExp(Value(0.0)))));
+  const std::vector<Row> rows{Row({Value(5)})};
+  OocLazyCrossJoinSource join(
+      cross, {std::make_shared<RowVectorSource>(rows), {}, cross->left_schema},
+      {std::make_shared<RowVectorSource>(rows), {}, cross->right_schema});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
+  ASSERT_EQ(join.OpenParallel(&ctx, 2), Status::kSuccess);
+  DataChunk out;
+
+  ASSIGN_OR_ASSERT_FAIL(bool, got, join.NextBatchParallel(&ctx, 0, &out, 1));
+
+  ASSERT_TRUE(got);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(5), Value(5)}));
+  ASSIGN_OR_ASSERT_FAIL(bool, more, join.NextBatchParallel(&ctx, 1, &out, 1));
+  EXPECT_FALSE(more);
 }
 
 TEST(PipelineP3bTest, OocWindowSkewPartitionStreamingAndRejectsNonStreaming) {

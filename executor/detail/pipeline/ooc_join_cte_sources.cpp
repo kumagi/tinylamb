@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 
+#include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
@@ -475,6 +476,27 @@ int CompareJoinKeys(const Row& a, const Row& b, const std::vector<slot_t>& ac,
   return 0;
 }
 
+bool IsJoinPredicateError(const Status& status) {
+  return status == Status::kInvalidArgument || status == Status::kIsInfinity;
+}
+
+StatusOr<bool> EvalInnerJoinConjuncts(const std::vector<Expression>& conjuncts,
+                                      const Schema& schema, const Row& row) {
+  Status fatal = Status::kSuccess;
+  const auto pass = relational_detail::EvaluateConjunctsTolerant(
+      conjuncts, [&](const Expression& c) -> StatusOr<Value> {
+        auto value = c->TryEvaluate(row, schema);
+        if (!value.HasValue() && !IsJoinPredicateError(value.GetStatus())) {
+          // Stop on cancellation, resource failures and internal errors.
+          fatal = value.GetStatus();
+          return Value();
+        }
+        return value;
+      });
+  if (!fatal.ok()) return fatal;
+  return pass;
+}
+
 StatusOr<bool> EvalJoinPair(JoinKind kind, const Expression& pred,
                             const std::vector<Expression>& conjuncts,
                             const Schema& schema, const Row& l, const Row& r) {
@@ -483,9 +505,7 @@ StatusOr<bool> EvalJoinPair(JoinKind kind, const Expression& pred,
   }
   const Row combined = l + r;
   if (kind == JoinKind::kInner) {
-    return relational_detail::EvaluateConjunctsTolerant(
-        conjuncts,
-        [&](const Expression& c) { return c->TryEvaluate(combined, schema); });
+    return EvalInnerJoinConjuncts(conjuncts, schema, combined);
   }
   ASSIGN_OR_RETURN(Value, res, pred->TryEvaluate(combined, schema));
   return !res.IsNull() && res.Truthy();
@@ -2689,6 +2709,7 @@ Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
   left_prefetch_.clear();
   left_prefetch_idx_ = 0;
   parallel_left_chunk_.Reset();
+  residual_jit_batches_.store(0, std::memory_order_relaxed);
   parallel_workers_.clear();
   parallel_serial_fallback_ = false;
   return OpenStream(ctx, left_);
@@ -2741,11 +2762,13 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
           return Status::kSuccess;
         }
         parallel_left_chunk_.Reset();
-        parallel_residual_bc_.reset();
+        std::optional<BatchExpression> residual;
         if (cross_ctx_->residual != nullptr) {
-          parallel_residual_bc_ = BytecodeCompiler::Compile(
-              cross_ctx_->residual, cross_ctx_->combined_schema);
-          if (!parallel_residual_bc_.has_value()) {
+          // An error in a deterministic conjunction can require ordered
+          // replay. Volatile calls must execute once in the serial stream.
+          if (!ContainsVolatileCall(cross_ctx_->residual))
+            residual.emplace(cross_ctx_->residual, cross_ctx_->combined_schema);
+          if (!residual || residual->Empty()) {
             left_eof_ = left_done;
             parallel_serial_fallback_ = true;
             return Status::kSuccess;
@@ -2774,8 +2797,14 @@ Status OocLazyCrossJoinSource::OpenParallel(PipelineContext* ctx,
         const size_t nworkers = std::max<size_t>(1, worker_count);
         parallel_workers_.reserve(nworkers);
         for (size_t w = 0; w < nworkers; ++w) {
-          parallel_workers_.push_back(std::make_unique<ParallelRightWorker>());
+          auto worker = std::make_unique<ParallelRightWorker>();
+          if (residual) worker->residual = residual->CloneForWorker();
+          parallel_workers_.push_back(std::move(worker));
         }
+        const bool disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+        residual_threshold_ = disabled ? SIZE_MAX : JitDefaultThresholdRows();
+        residual_early_threshold_ =
+            disabled ? SIZE_MAX : JitEarlyPromotionRows();
         RETURN_IF_FAIL(right_.source->OpenParallel(ctx, nworkers));
         for (const auto& op : right_.operators) {
           bool opened_shared = false;
@@ -2814,65 +2843,86 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatchParallel(PipelineContext* ctx,
     return InvalidArg("lazy cross join worker_id out of range");
   }
   ParallelRightWorker& pw = *parallel_workers_[worker_id];
-  if (pw.eof) {
-    return false;
-  }
   const size_t lcount = parallel_left_chunk_.Size();
-  const size_t right_cap = std::max<size_t>(
-      1, std::min<size_t>(kDefaultVectorSize, max_rows / lcount));
+  const size_t cap = std::min(max_rows, kDefaultVectorSize);
+  const size_t right_cap = std::max<size_t>(1, cap / lcount);
   while (true) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
-    pw.right_chunk.Reset();
-    ASSIGN_OR_RETURN(
-        bool, got,
-        PullStreamChunk(ctx, right_.source.get(), pw.ops, &pw.right_chunk,
-                        right_cap, &pw.eof, worker_id));
-    if (!got || pw.right_chunk.Empty()) {
-      pw.eof = true;
-      return false;
+    if (pw.next_pair == 0) {
+      if (pw.eof) return false;
+      ASSIGN_OR_RETURN(
+          bool, got,
+          PullStreamChunk(ctx, right_.source.get(), pw.ops, &pw.right_chunk,
+                          right_cap, &pw.eof, worker_id));
+      if (!got || pw.right_chunk.Empty()) {
+        pw.eof = true;
+        return false;
+      }
+      if (pw.right_chunk.HasSelection())
+        pw.right_chunk.MaterializeSelection(&pw.scratch);
     }
-    if (pw.right_chunk.HasSelection()) {
-      pw.right_chunk.MaterializeSelection(&pw.scratch);
-    }
+    // Keep the rest of a broadcast fan-out for the next pull. In particular
+    // a one-row LIMIT must not evaluate a later, failing pair.
     const size_t rcount = pw.right_chunk.Size();
-    const size_t total = lcount * rcount;
+    const size_t total = std::min(cap, lcount * rcount - pw.next_pair);
     pw.left_sel.resize(total);
     pw.right_sel.resize(total);
-    size_t pos = 0;
-    for (size_t li = 0; li < lcount; ++li) {
-      for (size_t ri = 0; ri < rcount; ++ri) {
-        pw.left_sel[pos] = static_cast<uint32_t>(li);
-        pw.right_sel[pos] = static_cast<uint32_t>(ri);
-        ++pos;
+    size_t li = pw.next_pair / rcount;
+    size_t ri = pw.next_pair % rcount;
+    for (size_t pos = 0; pos < total; ++pos) {
+      pw.left_sel[pos] = static_cast<uint32_t>(li);
+      pw.right_sel[pos] = static_cast<uint32_t>(ri);
+      if (++ri == rcount) {
+        ++li;
+        ri = 0;
       }
     }
+    pw.next_pair += total;
+    if (pw.next_pair == lcount * rcount) pw.next_pair = 0;
     out->Reset(cross_ctx_->output_schema, total);
     out->AppendJoinedGather(parallel_left_chunk_, pw.right_chunk,
                             JoinMatches{pw.left_sel, pw.right_sel},
                             /*position_from_left=*/true);
-    if (!parallel_residual_bc_.has_value()) {
-      return !out->Empty();
-    }
-    ASSIGN_OR_RETURN(ColumnVector, pred_col,
-                     parallel_residual_bc_->TryEvaluateBatch(*out));
+    if (!pw.residual) return !out->Empty();
+    size_t jit_batches = 0;
+    auto result = pw.residual->Evaluate(*out, cross_ctx_->combined_schema,
+                                        residual_threshold_,
+                                        residual_early_threshold_, jit_batches);
+    if (jit_batches)
+      residual_jit_batches_.fetch_add(jit_batches, std::memory_order_relaxed);
     const size_t n = out->Size();
     pw.left_sel.clear();
-    if (pred_col.Type() == ValueType::kInt64 && !pred_col.IsHeterogeneous() &&
-        pred_col.IntegerData().size() == n) {
-      const int64_t* bits = pred_col.IntegerData().data();
-      const bool has_nulls = !pred_col.NullBitmap().empty();
+    if (!result.HasValue()) {
+      auto fail = [&](Status status) -> StatusOr<bool> {
+        out->Reset();
+        return status;
+      };
+      const auto& conjuncts = cross_ctx_->residual_conjuncts;
+      if (conjuncts.size() < 2 || !IsJoinPredicateError(result.GetStatus()))
+        return fail(result.GetStatus());
+      // Only the already gathered, logical candidate pairs participate.
+      // Another false/NULL conjunct can suppress a scalar error for that pair.
       for (size_t i = 0; i < n; ++i) {
-        if ((!has_nulls || !pred_col.IsNull(i)) && bits[i] != 0) {
-          pw.left_sel.push_back(static_cast<uint32_t>(i));
-        }
+        if (auto status = CheckOocCancel(ctx); !status.ok())
+          return fail(status);
+        auto keep = EvalInnerJoinConjuncts(
+            conjuncts, cross_ctx_->combined_schema, out->RowAt(i));
+        if (!keep.HasValue()) return fail(keep.GetStatus());
+        if (keep.Value()) pw.left_sel.push_back(static_cast<uint32_t>(i));
       }
     } else {
-      for (size_t i = 0; i < n; ++i) {
-        const Value v = pred_col.ValueAt(i);
-        if (!v.IsNull() && v.type == ValueType::kInt64 &&
-            v.value.int_value != 0) {
-          pw.left_sel.push_back(static_cast<uint32_t>(i));
-        }
+      const auto& pred_col = result.Value();
+      if (pred_col.Type() == ValueType::kInt64 && !pred_col.IsHeterogeneous() &&
+          pred_col.IntegerData().size() == n) {
+        const int64_t* bits = pred_col.IntegerData().data();
+        const bool has_nulls = !pred_col.NullBitmap().empty();
+        for (size_t i = 0; i < n; ++i)
+          if ((!has_nulls || !pred_col.IsNull(i)) && bits[i] != 0)
+            pw.left_sel.push_back(static_cast<uint32_t>(i));
+      } else {
+        for (size_t i = 0; i < n; ++i)
+          if (pred_col.ValueAt(i).Truthy())
+            pw.left_sel.push_back(static_cast<uint32_t>(i));
       }
     }
     if (pw.left_sel.empty()) {
@@ -3114,6 +3164,9 @@ std::string OocLazyCrossJoinSource::Describe() const {
 
 void OocLazyCrossJoinSource::DumpExplain(std::ostream& out, int indent) const {
   DumpCrossHeader(out, indent, *cross_ctx_);
+  if (const auto batches =
+          residual_jit_batches_.load(std::memory_order_relaxed))
+    out << Pad(indent + 2) << "jit_residual_batches=" << batches << "\n";
   DumpStreamChain(out, indent + 2, true, left_.source, left_.operators);
   DumpStreamChain(out, indent + 2, true, right_.source, right_.operators);
 }
