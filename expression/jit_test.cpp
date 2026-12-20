@@ -10,6 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <span>
@@ -30,6 +33,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
+#include "common/random_string.hpp"
 #include "common/regex_guard.hpp"
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
@@ -57,6 +61,49 @@ static LambScalar AffineStage() {
 static LambScalar PredicateStage(BinaryOperation op) {
   using enum LambScalar::Kind;
   return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+}
+
+TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / ("lamb-ir-" + RandomString());
+  ASSERT_TRUE(fs::create_directory(dir));
+  ScopeExit cleanup([&] {
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+  });
+  const ScopedEnvVar dump("TINYLAMB_JIT_DUMP_DIR", dir.string().c_str());
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const JitGroupAggSpec specs[] = {
+      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
+
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(AffineStage()));
+  ASSERT_TRUE(JitGroupAggKernel::Compile(specs));
+
+  bool stage = false, group = false;
+  for (const auto& file : fs::directory_iterator(dir)) {
+    if (file.path().extension() != ".o") continue;
+    const auto prefix = file.path().parent_path() / file.path().stem();
+    const bool scalar =
+        file.path().stem().string().starts_with("tinylamb_scalar_stage-");
+    if (!scalar &&
+        !file.path().stem().string().starts_with("tinylamb_group_agg-"))
+      continue;
+    EXPECT_GT(file.file_size(), 0U);
+    for (const char* ext : {".pre.ll", ".ll"}) {
+      std::ifstream input(prefix.string() + ext);
+      ASSERT_TRUE(input) << prefix << ext;
+      const std::string ir((std::istreambuf_iterator<char>(input)), {});
+      EXPECT_NE(ir.find("target triple ="), std::string::npos);
+      EXPECT_NE(ir.find(scalar ? "@tinylamb_scalar_stage("
+                               : "@tinylamb_group_agg_exec("),
+                std::string::npos);
+      if (!scalar) EXPECT_NE(ir.find("i128"), std::string::npos);
+    }
+    (scalar ? stage : group) = true;
+  }
+  EXPECT_TRUE(stage);
+  EXPECT_TRUE(group);
 }
 
 TEST(JitTest, UnaryStageRejectsMalformedInstructions) {

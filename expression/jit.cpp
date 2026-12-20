@@ -244,6 +244,29 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   if (llvm::verifyModule(*module, &llvm::errs())) {
     return nullptr;
   }
+  const uint64_t seq = module_seq_.fetch_add(1, kRelaxed);
+  string dump_prefix;
+  if (const char* dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
+    std::error_code err;
+    fs::create_directories(dir, err);
+    if (!err) {
+      dump_prefix =
+          (fs::path(dir) / (string(dump_tag.empty() ? "jit" : dump_tag) + "-" +
+                            std::to_string(seq)))
+              .string();
+    }
+  }
+  auto dump_ir = [&](const char* extension) {
+    if (dump_prefix.empty()) return;
+    std::error_code err;
+    llvm::raw_fd_ostream ir(dump_prefix + extension, err);
+    if (err) return;
+    module->print(ir, nullptr);
+    ir.close();
+    // A diagnostic write failure must not abort the query on destruction.
+    ir.clear_error();
+  };
+  dump_ir(".pre.ll");
   if (!g_disable_jit_opt_env.Get()) {
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
@@ -257,23 +280,9 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     pb.crossRegisterProxies(lam, fam, cgam, mam);
     pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3)
         .run(*module, mam);
+    if (llvm::verifyModule(*module, &llvm::errs())) return nullptr;
   }
-  const uint64_t seq = module_seq_.fetch_add(1, kRelaxed);
-  string dump_prefix;
-  if (const char* dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
-    std::error_code err;
-    fs::create_directories(dir, err);
-    if (!err) {
-      dump_prefix =
-          (fs::path(dir) / (string(dump_tag.empty() ? "jit" : dump_tag) + "-" +
-                            std::to_string(seq)))
-              .string();
-      llvm::raw_fd_ostream ir(dump_prefix + ".ll", err);
-      if (!err) {
-        module->print(ir, nullptr);
-      }
-    }
-  }
+  dump_ir(".ll");
   const string suffix = "$tl" + std::to_string(seq);
   vector<pair<string, string>> exported;
   for (auto& fn : *module) {

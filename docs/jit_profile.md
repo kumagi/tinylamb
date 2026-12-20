@@ -292,8 +292,14 @@ They now run the target-aware LLVM O3 middle-end before code generation, with
 host CPU/features and aggressive backend optimization. The kernel shape cache
 still owns code for the process lifetime; kernels contain no captured table
 addresses or query results. Changed input buffers can use the same code.
-`TINYLAMB_JIT_DUMP_DIR` saves IR and object files, and
-`TINYLAMB_JIT_DISABLE_OPT` provides a fresh-process A/B comparison.
+Set `TINYLAMB_JIT_DUMP_DIR` to an empty directory for each process. Each
+cache miss that compiles a kernel writes a matched set of files. The
+`.pre.ll` file contains verified input to the LLVM middle-end. The
+`.ll` file contains verified output before ORC symbol renaming, and
+`.o` contains native code. The three files share a kernel tag and
+sequence number. With `TINYLAMB_JIT_DISABLE_OPT=1` both IR snapshots
+use the same unoptimized module. Use separate processes for timing
+and diagnostics so file writes stay out of the measurement.
 
 The benchmark uses identical buffers, call-level result observation, full
 result checks before timing, and a memory compiler barrier between iterations.
