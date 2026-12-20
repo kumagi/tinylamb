@@ -187,7 +187,9 @@ struct LambProjectionStage {
   std::optional<BinaryOperation> masked_call{};
   static std::optional<BinaryOperation> MatchCall(const Expression& expression,
                                                   const Schema& schema);
-  static std::optional<Item> Match(size_t output, const Expression& expression,
+  // No output slot means a filter root, evaluated under Value::Truthy.
+  static std::optional<Item> Match(std::optional<size_t> output,
+                                   const Expression& expression,
                                    const Schema& schema,
                                    LambLiteralFrame* bound = nullptr);
 };

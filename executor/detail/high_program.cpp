@@ -47,24 +47,23 @@ std::optional<LambFilterStage> LambFilterStage::Match(
     const Expression& predicate, const Schema& input,
     LambLiteralFrame* literals) {
   LambLiteralFrame bound;
-  auto item = LambProjectionStage::Match(0, predicate, input, &bound);
-  if (!item || !item->program.IsPredicate()) return {};
+  auto item =
+      LambProjectionStage::Match(std::nullopt, predicate, input, &bound);
+  if (!item) return {};
   if (literals) *literals = std::move(bound);
   return LambFilterStage{
       std::make_shared<const LambProjectionStage::Item>(std::move(*item))};
 }
 
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
-    size_t output, const Expression& expression, const Schema& schema,
-    LambLiteralFrame* bound) {
-  if (!expression || (expression->Type() != TypeTag::kUnaryExp &&
-                      expression->Type() != TypeTag::kBinaryExp &&
-                      expression->Type() != TypeTag::kCastExp &&
-                      expression->Type() != TypeTag::kInExp &&
-                      expression->Type() != TypeTag::kCaseExp &&
-                      expression->Type() != TypeTag::kFunctionCallExp))
+    std::optional<size_t> output, const Expression& expression,
+    const Schema& schema, LambLiteralFrame* bound) {
+  // Direct projection leaves are handled by the existing passthrough binding.
+  if (!expression ||
+      (output && (expression->Type() == TypeTag::kColumnValue ||
+                  expression->Type() == TypeTag::kConstantValue)))
     return {};
-  Item item{output};
+  Item item{output.value_or(0)};
   auto& code = item.program.code;
   LambLiteralFrame frame;
   auto& literals = frame.words;
@@ -364,7 +363,20 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     }
     return true;
   };
-  if (!emit(emit, expression) || !item.program.Valid()) return {};
+  if (!emit(emit, expression)) return {};
+  if (!output && !item.program.IsPredicate()) {
+    // IS TRUE rejects integers outside {0,1}. Filter consumers instead
+    // accept every nonzero integer and drop UNKNOWN at selection time.
+    if (code.back().type != ValueType::kInt64 || code.size() > UINT32_MAX - 2)
+      return {};
+    const auto root = static_cast<uint32_t>(code.size() - 1);
+    code.push_back(
+        {LambScalar::Kind::kLiteral, static_cast<uint32_t>(literals.size())});
+    literals.push_back(0);
+    code.push_back({LambScalar::Kind::kBinary, root, root + 1,
+                    BinaryOperation::kNotEquals});
+  }
+  if (!item.program.Valid()) return {};
   for (const auto& [slot, bytes] : text) {
     literals[slot] = static_cast<int64_t>(literals.size());
     literals.push_back(static_cast<int64_t>(bytes.size()));

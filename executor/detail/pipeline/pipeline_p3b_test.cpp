@@ -210,10 +210,11 @@ TEST(PipelineP3bTest, CrossPairsUseIndependentSelectionsAndOrderedReplay) {
       Status::kInvalidArgument);
 }
 
-TEST(PipelineP3bTest, CrossPairKeepsBytecodeForBareRightColumn) {
+TEST(PipelineP3bTest, CrossPairBindsBareRightColumnAsStage) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   auto cross = CrossResidual(ColumnValueExp("y"));
   ASSERT_TRUE(cross->pair_predicate);
+  ASSERT_TRUE(cross->pair_predicate->UsesStage());
   BatchExpression::RowEvaluator evaluator(cross->pair_predicate.get());
   const Row left({Value(0)});
 

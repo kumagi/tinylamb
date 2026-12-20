@@ -1434,8 +1434,16 @@ TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
       EXPECT_EQ(
           item->program.code.back(),
           (LambScalar::Inst{LambScalar::Kind::kUnary, 0, 0, {}, type, op}));
-      ASSERT_EQ(filter.has_value(), op != kMinus && op != kBitwiseNot);
-      if (filter) EXPECT_EQ(*filter->predicate, *item);
+      ASSERT_EQ(filter.has_value(), type == ValueType::kInt64);
+      if (filter && item->program.IsPredicate()) {
+        EXPECT_EQ(*filter->predicate, *item);
+      } else if (filter) {
+        const auto& predicate = filter->predicate->program;
+        ASSERT_TRUE(predicate.IsPredicate());
+        ASSERT_EQ(predicate.code.size(), 4U);
+        EXPECT_EQ(predicate.code[1], item->program.code[1]);
+        EXPECT_EQ(predicate.code.back().op, BinaryOperation::kNotEquals);
+      }
 
       std::vector<uint32_t> safe, errors;
       for (uint32_t i = 0; i < rows.Size(); ++i) {

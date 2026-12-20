@@ -14,9 +14,8 @@ BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
                                                bool allow_fallback) {
   if (!expression || !BytecodeEnabled()) return {};
   LambLiteralFrame literals;
-  if (auto item = LambProjectionStage::Match(output.value_or(0), expression,
-                                             schema, &literals);
-      item && (output || item->program.IsPredicate()))
+  if (auto item =
+          LambProjectionStage::Match(output, expression, schema, &literals))
     return LambProjectionStage::Bound{std::move(*item), std::move(literals),
                                       std::nullopt};
   if (!allow_fallback) return {};

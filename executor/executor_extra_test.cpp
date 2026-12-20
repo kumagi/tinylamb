@@ -164,6 +164,39 @@ TEST(SelectionExecutorTest, RuntimeColumnTypesControlPruning) {
   EXPECT_EQ(output.RowAt(1)[0], Value(200.0));
 }
 
+TEST(BatchExpressionTest, IntegerFilterRootsUseNonzeroTruthAndKeepUnknown) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  const auto x = ColumnValueExp("x");
+  DataChunk input(schema);
+  for (auto v : {Value(-1), Value(0), Value(2), Value()})
+    input.Append(Row({v}));
+  size_t compiled = 0;
+
+  for (const auto& expr :
+       {x, BinaryExpressionExp(x, BinaryOperation::kAdd,
+                               ConstantValueExp(Value(0)))}) {
+    BatchExpression filter(expr, schema);
+    ASSERT_TRUE(filter.UsesStage());
+    ASSERT_TRUE(LambFilterStage::Match(expr, schema));
+    for (size_t threshold : {100U, 1U}) {
+      ASSIGN_OR_ASSERT_FAIL(
+          ColumnVector, result,
+          filter.Evaluate(input, schema, threshold, threshold, compiled));
+
+      EXPECT_EQ(result.ValueAt(0), Value(1));
+      EXPECT_EQ(result.ValueAt(1), Value(0));
+      EXPECT_EQ(result.ValueAt(2), Value(1));
+      EXPECT_TRUE(result.IsNull(3));
+    }
+  }
+  BatchExpression constant(ConstantValueExp(Value(-1)), schema);
+  ASSERT_TRUE(constant.UsesStage());
+  ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
+                        constant.Evaluate(input, schema, 4, 1, compiled));
+  EXPECT_EQ(result.ValueAt(3), Value(1));
+}
+
 TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("s", {Column("x", ValueType::kInt64)});
