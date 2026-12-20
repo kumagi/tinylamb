@@ -6,6 +6,46 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Cumulative LambIR stages, scan binding and row cache retirement
+
+Native TPC-H SF1 on Thunder, `6fb9896c` → `3446ade2`, CPUs 0–7.
+Each process ran Q1–22 four times. Exclude round one and sum the 22
+per-query medians of `ms - prepare_ms` including collection. ABBA plus
+BAAB gives 12 warm samples per query and revision. Ratios use candidate
+over baseline, with the biggest speedup removed for Drop-1.
+
+| Threads and order | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 paired | 2089.65 → 2093.41 | 0.9984 | 1.0020 | 1.0109 | 10 | 1.0006 | 1483020 → 1483304 |
+| 8 paired | 349.98 → 361.57 | 1.0237 | 1.0224 | 1.0637 | 3 | 1.0263 | 1441364 → 1442312 |
+| 8 all orders | 343.56 → 344.73 | 0.9985 | 0.9991 | 1.0169 | 12 | 1.0007 | 1443156 → 1445796 |
+
+The initial 8T total regressed 3.3% during concurrent OOC replays on
+separate CPUs. Q9 grew from 36.52 to 39.43 ms. After the replays ended,
+run all six permutations of baseline, `1f1ef75a` (before cache deletion)
+and candidate, giving 18 warm samples each. The intermediate build totaled
+342.88 ms. The candidate was 0.34% slower than baseline on this repeat.
+Background fuzzing continued. The larger regression did not repeat and
+the runs establish no overall speedup. Both roadmap smoke gates passed.
+All TPC-H outputs matched across revisions (float tolerance 1e-8 absolute
+and relative), with zero spill. One warm 8T candidate round counted 169
+LLVM stages and zero interpreted stages, yet 133,778 row conversions and
+73,370 compacted rows remained. These counters do not prove full coverage.
+
+The LLVM suite ran 6,892 tests (3 skipped), and the LLVM-off subset ran
+587 (86 skipped), both without failures. Five 300 s libFuzzer campaigns
+passed on the candidate. Two timeout observations remain open.
+
+- The 30-minute OOC campaign on `de98b2ec` ran 422 sessions and
+  reported one timeout at seed 232 on
+  `sweep mem 348` on a recursive UNION DISTINCT. The sweep exceeded
+  120 s on an older build as well. One candidate replay passed in 83.68 s.
+  A sweep can try 257 injection points at this cap.
+- The OOC libFuzzer input `27 0a` (hex) from the intermediate build
+  timed out again under instrumentation at a 90 s limit on the candidate.
+  A native replay completed in 30.74 s. Neither observation establishes
+  a fix or proves an infinite loop.
+
 ## 2026-12-21 — Bound LIKE patterns and LEFT / RIGHT stages
 
 Native TPC-H SF1, `46b0dfce` → `1f1ef75a`, CPUs 0–7. ABBA and BAAB with
