@@ -314,6 +314,65 @@ theorem crossed_failures :
     scan err [0, 1] [0, 1] = some 1 ∧
     replay err [0, 1] [] [[0], [], [1]] = some 0 := by decide
 
+/-- Keep a shared definition at its first use, preserving operand order.
+IDs identify identical deterministic computations, including the cast mode. -/
+def fresh (seen : List Nat) : List Nat → List Nat
+  | [] => []
+  | op :: ops =>
+    if op ∈ seen then fresh seen ops else op :: fresh (op :: seen) ops
+
+def share (seen : List Nat) : List (List Nat) → List (List Nat)
+  | [] => []
+  | defs :: more => fresh seen defs :: share (seen ++ defs) more
+
+theorem fresh_row (err : Nat → Option E) (seen ops : List Nat)
+    (ok : ∀ op ∈ seen, err op = none) :
+    (fresh seen ops).findSome? err = ops.findSome? err := by
+  induction ops generalizing seen with
+  | nil => rfl
+  | cons op ops ih =>
+    rw [fresh]
+    split
+    · next h => simp [List.findSome?, ok op h, ih seen ok]
+    · cases he : err op with
+      | some e => simp [List.findSome?, he]
+      | none =>
+        have h : ∀ i ∈ op :: seen, err i = none := by
+          intro i hi
+          rcases List.mem_cons.mp hi with rfl | hi
+          · exact he
+          · exact ok i hi
+        simp [List.findSome?, he, ih _ h]
+
+/-- A later column may drop earlier definitions only after every logical
+row of each earlier column has succeeded. -/
+theorem share_columns (err : Nat → Nat → Option E) (rows seen : List Nat)
+    (groups : List (List Nat)) (ok : scan err rows seen = none) :
+    (share seen groups).findSome? (scan err rows) =
+      groups.findSome? (scan err rows) := by
+  induction groups generalizing seen with
+  | nil => rfl
+  | cons defs more ih =>
+    have step : scan err rows (fresh seen defs) = scan err rows defs := by
+      apply findSome_congr
+      intro row hr
+      exact fresh_row _ _ _ (List.findSome?_eq_none_iff.mp
+        (List.findSome?_eq_none_iff.mp ok row hr))
+    rw [share]
+    cases h : scan err rows defs with
+    | some e => simp [List.findSome?, step, h]
+    | none =>
+      have next := (extend err rows seen defs ok).trans h
+      simp [List.findSome?, step, h, ih _ next]
+
+theorem shared_replay (err : Nat → Nat → Option E) (rows : List Nat)
+    (groups : List (List Nat)) :
+    replay err rows [] (share [] groups) =
+      groups.findSome? (scan err rows) := by
+  have empty : scan err rows [] = none :=
+    List.findSome?_eq_none_iff.mpr fun _ _ => rfl
+  exact (ordered _ _ _ _ empty).trans (share_columns _ _ _ _ empty)
+
 end ProjectionReplay
 
 end TinylambOpt.FirstErrorBallot
