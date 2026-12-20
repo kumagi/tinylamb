@@ -177,4 +177,186 @@ theorem midpoint_examples :
     roundEven (2^53 + 3) 2 = 2^52 + 2 ∧
     roundEven (2^54 - 1) 2 = 2^53 := by decide
 
+/-- Reinterpreting the signed accumulator as UInt128 and negating in unsigned
+arithmetic on the negative branch gives the exact magnitude. -/
+theorem magnitude (x : BitVec 128) :
+    (if x.toInt < 0 then -x else x).toNat = x.toInt.natAbs := by
+  rw [BitVec.toInt_eq_toNat_cond]
+  have := x.isLt
+  split
+  · rw [ite_eq_right (by omega)]; simp
+  · rw [ite_eq_left (by omega), BitVec.toNat_neg, Nat.mod_eq_of_lt (by omega)]
+    omega
+
+/-- Integer semantics of bit_width with two 64-bit limbs. Zero is handled
+by the early return before the bit-width computation. -/
+def limbWidth (n : Nat) : Nat :=
+  let hi := n / 2^64
+  if hi = 0 then (n % 2^64).log2 + 1 else 64 + (hi.log2 + 1)
+
+/-- Keeping just the high nonzero word preserves the exact width. -/
+theorem width_correct (n : Nat) (hn : 0 < n) (hw : n < 2^128) :
+    n / 2^64 < 2^64 ∧ limbWidth n = n.log2 + 1 := by
+  refine ⟨by omega, ?_⟩
+  unfold limbWidth
+  dsimp only
+  split
+  · rw [Nat.mod_eq_of_lt (by omega)]
+  · rename_i h
+    have hl := (Nat.le_div_iff_mul_le (by decide : 0 < 2^64)).mp (Nat.log2_self_le h)
+    have hu := (Nat.div_lt_iff_lt_mul (by decide : 0 < 2^64)).mp
+      (Nat.lt_log2_self (n := n / 2^64))
+    rw [← Nat.pow_add] at hl hu
+    have := (Nat.le_log2 (by omega : n ≠ 0)).mpr hl
+    have := (Nat.log2_lt (by omega : n ≠ 0)).mpr hu
+    omega
+
+/-- A left shift of a positive mathematical integer adds exactly its shift
+amount to the logarithm. Fixed-width safety is established below. -/
+private theorem log_shift (n k : Nat) (hn : 0 < n) :
+    0 < n * 2^k ∧ (n * 2^k).log2 = n.log2 + k := by
+  have hp : 0 < 2^k := Nat.pow_pos (by decide)
+  have hm := Nat.mul_pos hn hp
+  refine ⟨hm, (Nat.log2_eq_iff (by omega)).mpr ?_⟩
+  rw [show n.log2 + k + 1 = n.log2 + 1 + k by omega, Nat.pow_add, Nat.pow_add 2 (n.log2 + 1)]
+  exact ⟨Nat.mul_le_mul_right _ (Nat.log2_self_le (by omega)),
+    Nat.mul_lt_mul_of_pos_right Nat.lt_log2_self hp⟩
+
+/-- Exact pre-normalization quotient interval given the two bit widths. -/
+private theorem scaled_bounds (a b : Nat) (ha : 0 < a) (hb : 0 < b)
+    (h : a.log2 = b.log2 + 53) : b * 2^52 ≤ a ∧ a < b * 2^54 := by
+  have l := Nat.log2_self_le (by omega : a ≠ 0)
+  have u := Nat.lt_log2_self (n := a)
+  rw [h, Nat.pow_add] at l
+  rw [h, show b.log2 + 53 + 1 = b.log2 + 54 by omega, Nat.pow_add] at u
+  have bl := Nat.log2_self_le (by omega : b ≠ 0)
+  have bu := Nat.lt_log2_self (n := b)
+  rw [Nat.pow_add] at bu
+  omega
+
+/-- The signed C++ shift count before the optional normalization step.
+Positive shifts apply to the numerator, negative shifts to the denominator. -/
+def scale (n d : Nat) : Int :=
+  53 + (d.log2 + 1 : Nat) - (limbWidth n : Int)
+
+/-- Valid nonzero aggregate inputs fit the scale computation. The zero
+numerator requires neither division nor a normalized significand. -/
+theorem inputs (s : State) (h : Valid s) (hn : s.total ≠ 0) :
+    0 < s.total.natAbs ∧ s.total.natAbs < 2^127 ∧
+    0 < s.count.toNat ∧ s.count.toNat < 2^63 ∧
+    (BitVec.ofInt 128 s.total).toInt = s.total := by
+  have := fits s h
+  unfold Valid at h
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  apply BitVec.toInt_ofInt_eq_self (by decide) <;> omega
+
+/-- Both variable shifts are strictly below the word size. Neither result
+wraps, and the shifted quotient needs at most one further normalization. -/
+theorem initial_scale (n d : Nat) (hn : 0 < n) (hw : n < 2^127)
+    (hd : 0 < d) (hc : d < 2^63) :
+    let s := scale n d
+    let a := n * 2 ^ s.toNat
+    let b := d * 2 ^ ((-s).toNat);
+    -73 ≤ s ∧ s ≤ 115 ∧ 0 < a ∧ a < 2 ^ 127 ∧ 0 < b ∧ b < 2 ^ 74 ∧
+      b * 2 ^ 52 ≤ a ∧ a < b * 2 ^ 54 := by
+  intro s a b
+  have hw' := (Nat.log2_lt (by omega : n ≠ 0)).mpr hw
+  have hc' := (Nat.log2_lt (by omega : d ≠ 0)).mpr hc
+  have hs : s = 53 + (d.log2 : Int) - n.log2 := by
+    unfold s scale
+    rw [(width_correct n hn (by omega)).2]
+    omega
+  obtain ⟨ha, hla⟩ := log_shift n s.toNat hn
+  obtain ⟨hb, hlb⟩ := log_shift d (-s).toNat hd
+  change 0 < a at ha
+  change 0 < b at hb
+  change a.log2 = _ at hla
+  change b.log2 = _ at hlb
+  refine ⟨by omega, by omega, ha, (Nat.log2_lt (by omega : a ≠ 0)).mp (by omega),
+    hb, (Nat.log2_lt (by omega : b ≠ 0)).mp (by omega), scaled_bounds a b ha hb (by omega)⟩
+
+/-- Exact scale accounting. The comparison branch doubles the divisor and
+decrements scale together, so a / divisor = (n / d) * 2^adjusted even when
+the adjustment crosses zero. Expressed by cross multiplication. -/
+theorem ratio (n d : Nat) (s : Int) (extra : Bool) :
+    let a := n * 2 ^ s.toNat
+    let b := d * 2 ^ (-s).toNat
+    let divisor := if extra then 2 * b else b
+    let adjusted := if extra then s - 1 else s
+    a * d * 2 ^ (-adjusted).toNat = n * divisor * 2 ^ adjusted.toNat := by
+  intro a b divisor adjusted
+  have shift : s.toNat + (-adjusted).toNat =
+      (-s).toNat + adjusted.toNat + (if extra then 1 else 0) := by
+    unfold adjusted
+    split <;> omega
+  calc
+    _ = n * d * 2 ^ (s.toNat + (-adjusted).toNat) := by
+      unfold a
+      rw [Nat.pow_add]
+      ac_rfl
+    _ = _ := by
+      rw [shift, Nat.pow_add, Nat.pow_add]
+      unfold divisor b
+      cases extra <;> simp <;> ac_rfl
+
+/-- Magnitudes representable as normal binary64, using an explicit
+53-bit significand and unbiased exponent. The equation denotes exact
+equality with y * 2^k in units of 2^-1074. Sign is an independent bit. -/
+def Normal (y : Nat) (k : Int) : Prop :=
+  ∃ (m : Nat) (e : Int), 2^52 ≤ m ∧ m < 2^53 ∧ -1022 ≤ e ∧ e ≤ 1023 ∧
+    y * 2 ^ (k + 1074).toNat = m * 2 ^ (e + 1022).toNat
+
+/-- The significand conversion and subsequent ldexp are both exact within
+these bounds. A carry to 2^53 advances the exponent and resets the fraction. -/
+theorem normal_scale (y : Nat) (k : Int) (hy : 2^52 ≤ y ∧ y ≤ 2^53)
+    (hk : -115 ≤ k ∧ k ≤ 74) : Normal y k := by
+  by_cases h : y = 2^53
+  · refine ⟨2^52, k + 53, by decide, by decide, by omega, by omega, ?_⟩
+    rw [h, ← Nat.pow_add, ← Nat.pow_add]
+    congr 1
+    omega
+  · refine ⟨y, k + 52, hy.1, by omega, by omega, by omega, ?_⟩
+    rw [show k + 52 + 1022 = k + 1074 by omega]
+
+/-- Bridge the product bounds to the unsigned machine shifts. -/
+theorem shift_exact (x : BitVec 128) (k : Nat) (h : x.toNat * 2^k < 2^128) :
+    (x <<< k).toNat = x.toNat * 2^k := by
+  rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt h]
+
+/-- End-to-end nonzero magnitude contract for FinalizeInt128Avg. In the
+selected binade, the unrounded ratio is in [2^52, 2^53), so a unit here
+equals one step between adjacent binary64 significands. The error does not
+exceed half that step, and exact ties select the even endpoint. Both casts
+and scaling can be performed exactly under normal binary64 semantics. -/
+theorem finalize (state : State) (h : Valid state) (hne : state.total ≠ 0) :
+    let n := state.total.natAbs
+    let d := state.count.toNat
+    let s := scale n d
+    let a := n * 2 ^ s.toNat
+    let b := d * 2 ^ (-s).toNat
+    let divisor := if a ≥ b * 2^53 then 2 * b else b
+    let adjusted := if a ≥ b * 2^53 then s - 1 else s
+    let y := roundEven a divisor
+    a * d * 2 ^ (-adjusted).toNat = n * divisor * 2 ^ adjusted.toNat ∧
+    divisor * 2^52 ≤ a ∧ a < divisor * 2^53 ∧
+    2 * (divisor * y) ≤ 2 * a + divisor ∧ 2 * a ≤ 2 * (divisor * y) + divisor ∧
+    ((2 * (divisor * y) = 2 * a + divisor ∨ 2 * a = 2 * (divisor * y) + divisor) →
+      y % 2 = 0) ∧ Normal y 0 ∧ Normal y (-adjusted) := by
+  intro n d s a b divisor adjusted y
+  obtain ⟨hn, hw, hd, hc, _⟩ := inputs state h hne
+  have hi := initial_scale n d hn hw hd hc
+  change -73 ≤ s ∧ s ≤ 115 ∧ 0 < a ∧ a < 2^127 ∧ 0 < b ∧ b < 2^74 ∧
+    b * 2^52 ≤ a ∧ a < b * 2^54 at hi
+  obtain ⟨sl, su, _, _, hb, width, lo, up⟩ := hi
+  have bound : 0 < divisor ∧ divisor * 2^52 ≤ a ∧ a < divisor * 2^53 := by
+    unfold divisor
+    split <;> omega
+  obtain ⟨l, u, ties⟩ := nearest_even a divisor bound.1
+  have hy : 2^52 ≤ y ∧ y ≤ 2^53 := (normalize a b hb width lo up).2.2
+  refine ⟨?_, bound.2.1, bound.2.2, l, u, ties, normal_scale y 0 hy (by decide),
+    normal_scale y _ hy ?_⟩
+  · simpa only [decide_eq_true_eq] using ratio n d s (decide (a ≥ b * 2^53))
+  · unfold adjusted
+    split <;> omega
+
 end TinylambOpt.Execution.WideIntegerAggregate
