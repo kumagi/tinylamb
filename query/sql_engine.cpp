@@ -167,7 +167,6 @@ const Value& AsConst(const Expr& e) { return e->AsConstantValue().GetValue(); }
 bool EqCi(string_view a, string_view b) { return IdentifierEquals(a, b); }
 
 thread_local uint64_t tls_sql_execution_count = 0;
-thread_local bool tls_sql_runtime_profiling = false;
 thread_local SqlRuntimeStats tls_sql_runtime_stats;
 thread_local bool compliance_primary_key_mode = false;
 
@@ -408,10 +407,10 @@ size_t QueryResult::Drain() {
 }
 
 vector<Row> QueryResult::Collect() {
-  const auto started = NowIf(tls_sql_runtime_profiling);
+  const auto started = NowIf(PipelineExecutor::ThreadRuntimeProfiling());
   vector<Row> rows;
   ForEach([&](const Row& row) { rows.push_back(row); });
-  if (tls_sql_runtime_profiling) {
+  if (PipelineExecutor::ThreadRuntimeProfiling()) {
     tls_sql_runtime_stats.collect_ns += ElapsedNs(started);
   }
   return rows;
@@ -540,10 +539,10 @@ StatusOr<QueryResult> ExecutePreparedQuery(
   }
   ++tls_sql_execution_count;
   *fused = *cte_push = *inner_pull = *cte_mat = 0;
-  const auto started = NowIf(tls_sql_runtime_profiling);
+  const auto started = NowIf(PipelineExecutor::ThreadRuntimeProfiling());
   try {
     StatusOr<Executor> prepared = prepare_fn();
-    if (tls_sql_runtime_profiling) {
+    if (PipelineExecutor::ThreadRuntimeProfiling()) {
       tls_sql_runtime_stats.prepare_ns += ElapsedNs(started);
     }
     if (!prepared.HasValue()) {
@@ -1156,7 +1155,7 @@ StatusOr<QueryResult> SqlEngine::ExecuteParameterized(
 uint64_t SqlEngine::ThreadExecutionCount() { return tls_sql_execution_count; }
 
 void SqlEngine::SetThreadRuntimeProfiling(bool enabled) {
-  tls_sql_runtime_profiling = enabled;
+  PipelineExecutor::SetThreadRuntimeProfiling(enabled);
   tls_sql_runtime_stats = {};
 }
 

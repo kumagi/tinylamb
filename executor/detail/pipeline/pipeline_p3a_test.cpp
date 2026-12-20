@@ -213,6 +213,7 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       }
       if (fault == Fault::kPull && id == 1 && batch == 33)
         return Status::kIOError;
+      OocQueryScope::RecordDecode(stage + 1);
       out->Append(Row({Value(Token(id, batch))}));
       return true;
     }
@@ -248,6 +249,7 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
                            Fault::kCombine, Fault::kFinalize, Fault::kCancel}) {
     SCOPED_TRACE(static_cast<int>(fault));
     PipelineGraph graph;
+    graph.capture_explain = fault == Fault::kNone;
     graph.requested_dop = 3;
     graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
     std::array<std::shared_ptr<Recorder>, 3> stages;
@@ -286,7 +288,16 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       ASSERT_EQ(rows.size(), 1U);
       EXPECT_EQ(rows.front()[0], Value(2));
       ASSERT_TRUE(binding->Bound());
+      constexpr size_t batches = 34 + 51 + 68;
+      EXPECT_EQ(exec.Metrics().ooc.decoded_bytes, batches * 6);
+      const auto report = exec.ExplainPipeline();
       for (const auto& stage : stages) {
+        EXPECT_NE(
+            report.find("stage_io[" + std::to_string(stage->stage) +
+                        "]{ rows=" + std::to_string(batches) + " decoded=" +
+                        std::to_string(batches * (stage->stage + 1)) + " "),
+            std::string::npos)
+            << report;
         EXPECT_EQ(stage->opens.load(), 1U);
         EXPECT_EQ(stage->inits.load(), 1U);
         EXPECT_EQ(stage->combines.load(), 1U);

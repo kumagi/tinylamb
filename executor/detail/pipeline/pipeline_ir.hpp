@@ -786,6 +786,8 @@ class PipelineExecutor final : public ExecutorBase {
                    std::shared_ptr<const PipelineGraph> body,
                    std::shared_ptr<const PipelineFrame> frame);
   ~PipelineExecutor() override;
+  static void SetThreadRuntimeProfiling(bool enabled) noexcept;
+  static bool ThreadRuntimeProfiling() noexcept;
 
   PipelineExecutor(const PipelineExecutor&) = delete;
   PipelineExecutor& operator=(const PipelineExecutor&) = delete;
@@ -834,6 +836,10 @@ class PipelineExecutor final : public ExecutorBase {
   const PipelineGraph& graph_;
   std::shared_ptr<const PipelineFrame> frame_;
   std::vector<PipelineStageState> stages_;
+  // Execution-local, indexed by ordinal even for graphs without diagnostic IDs.
+  std::unique_ptr<OocQueryMetrics[]> stage_metrics_;
+  void ExplainStageMovement(std::ostream& out) const;
+  void EnterStage(std::optional<OocQueryScope>& scope, size_t ordinal) const;
   SharedCteStates shared_cte_states_;
   mutable std::once_flag plan_explain_once_;
   mutable std::string lazy_plan_explain_text_;

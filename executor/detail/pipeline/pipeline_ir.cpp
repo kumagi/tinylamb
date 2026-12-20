@@ -1552,6 +1552,21 @@ void PipelineGraph::CompileRegionControl() {
   }
 }
 
+namespace {
+thread_local bool runtime_profiling = false;
+}
+void PipelineExecutor::SetThreadRuntimeProfiling(bool enabled) noexcept {
+  runtime_profiling = enabled;
+}
+bool PipelineExecutor::ThreadRuntimeProfiling() noexcept {
+  return runtime_profiling;
+}
+
+void PipelineExecutor::EnterStage(std::optional<OocQueryScope>& scope,
+                                  size_t ordinal) const {
+  if (stage_metrics_) scope.emplace(&stage_metrics_[ordinal], &ctx_->grant);
+}
+
 Status PipelineExecutor::ExecuteBlockingStages(
     std::span<PipelineStageState> group) {
   const bool single = group.size() == 1;
@@ -1640,6 +1655,8 @@ Status PipelineExecutor::ExecuteBlockingStages(
     }
     if (!single && !frame.pending) enqueue(frame.open);
   }
+  std::optional<OocQueryScope> single_scope;
+  if (single) EnterStage(single_scope, first);
   // Single-stage finalize may itself use the worker pool. Keep it outside
   // the dispatch so that partition merges retain their full parallelism.
   if (single) {
@@ -1670,6 +1687,8 @@ Status PipelineExecutor::ExecuteBlockingStages(
         head = job->next;
         if (!head) tail = nullptr;
       }
+      std::optional<OocQueryScope> stage_scope;
+      if (!single) EnterStage(stage_scope, first + job->stage);
       auto& frame = frames[job->stage];
       bool complete = false;
       const bool opening = job == &frame.open;
@@ -1991,6 +2010,8 @@ Status PipelineExecutor::Initialize() {
                        "pipeline graph has no stages");
   }
 
+  if (graph_.capture_explain || ThreadRuntimeProfiling())
+    stage_metrics_ = std::make_unique<OocQueryMetrics[]>(stages_.size());
   const bool has_blocking_stage =
       stages_.size() > 1 ||
       (!stages_.empty() && stages_.back().sink != nullptr);
@@ -2029,6 +2050,8 @@ Status PipelineExecutor::Initialize() {
     i = end;
   }
 
+  std::optional<OocQueryScope> root_scope;
+  EnterStage(root_scope, stages_.size() - 1);
   PipelineStageState& root = stages_.back();
   ctx_->BeginWave(std::span(stages_).last(1));
   if (root.sink != nullptr) {
@@ -2136,6 +2159,8 @@ size_t PipelineExecutor::PullBatch(DataChunk* destination, size_t max_rows,
         }
 
         OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
+        std::optional<OocQueryScope> root_scope;
+        EnterStage(root_scope, stages_.size() - 1);
         if (ctx_->subquery_executor && !root_eval_ctx_) {
           root_eval_ctx_ =
               std::make_unique<PipelineEvaluationContext>(ctx_.get());
@@ -2342,6 +2367,29 @@ static void ExplainCompaction(std::ostream& out,
   }
 }
 
+void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
+  if (!stage_metrics_) return;
+  for (size_t i = 0; i < stages_.size(); ++i) {
+    const auto m = stage_metrics_[i].Snapshot();
+    if (!(m.spill_bytes || m.row_conversions || m.decoded_bytes ||
+          m.copied_bytes || m.spill_repartition_bytes ||
+          m.max_partition_depth || m.reclaim_calls))
+      continue;
+    out << " stage_io[" << i << "]{";
+    if (m.row_conversions) out << " rows=" << m.row_conversions;
+    if (m.decoded_bytes) out << " decoded=" << m.decoded_bytes;
+    if (m.copied_bytes) out << " copied=" << m.copied_bytes;
+    if (m.spill_bytes) out << " spill=" << m.spill_bytes;
+    if (m.spill_repartition_bytes)
+      out << " repartition=" << m.spill_repartition_bytes;
+    if (m.max_partition_depth) out << " depth=" << m.max_partition_depth;
+    if (m.reclaim_calls)
+      out << " reclaims=" << m.reclaim_calls
+          << " reclaimed=" << m.reclaim_bytes;
+    out << " }";
+  }
+}
+
 std::string PipelineExecutor::ExplainPipeline() const {
   EnsureStageDescriptions();
   const PipelineExecutionMetrics m = Metrics();
@@ -2362,6 +2410,7 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(oss, m.ooc);
+  ExplainStageMovement(oss);
   return oss.str();
 }
 
@@ -2455,6 +2504,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(output, m.ooc);
+  ExplainStageMovement(output);
   if (m.subquery_cache_hits > 0) {
     output << " correlated_result_cache_hits=" << m.subquery_cache_hits;
   }
