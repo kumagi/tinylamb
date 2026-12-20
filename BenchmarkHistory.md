@@ -6,6 +6,31 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — SF1 follow-up through 52829143
+
+A 16-thread rerun of all 12 suites validated all 213 cases on each build.
+At 52829143 TinyLamb won 78 cases and four suite sums against DuckDB.
+Load changed between builds, with DuckDB's own TPC-H sum rising about 49%.
+To check sensitivity, the embedded suites were repeated on CPUs 0–7 with
+8 threads and 24 GiB per engine. For each query, alternate TinyLamb build
+order and measure DuckDB in each round. All 164 cases passed verification.
+Times below sum the per-query medians of four warm ADBC samples in seconds.
+Distribution ratios compare 52829143 with 24743337.
+
+| Suite | 24743337 | 52829143 | DuckDB | Wins vs DuckDB | Wins vs old | Geo | Median | p90 | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H | 1.054 | 0.979 | 0.699 | 3/22 | 13/22 | 0.978 | 0.940 | 1.460 | 0.945 |
+| ClickBench | 1.153 | 1.087 | 0.512 | 19/43 | 22/43 | 0.950 | 0.998 | 1.246 | 0.992 |
+| TPC-DS | 8.902 | 8.365 | 2.581 | 23/99 | 56/99 | 0.957 | 0.990 | 1.148 | 0.968 |
+
+TPC-DS Q97 fell from 472 to 206 ms, Q51 from 514 to 350 ms and ClickBench
+Q33 from 135 to 77 ms. A separate alternating TPC-H pure execution run
+had no row-count differences or spills. At 1T the sum moved from 3971 to
+3935 ms, peak RSS from 1480576 to 1480364 KiB. At 8T the sum rose from
+815 to 916 ms, peak RSS from 1438524 to 1436172 KiB. The 8T sum failed
+the 10% bench gate. Concurrent CPU load and the difference between the
+two timing methods leave the performance verdict open.
+
 ## 2026-12-20 — Post-Cascades SF1 comparison across 12 suites
 
 [Case medians and samples](benchmark/comparison/reports/sf1-20261220.csv)
