@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/runtime_filter.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
@@ -662,13 +663,16 @@ class ProjectOp final : public PipelineOperator {
  private:
   friend class FilterOp;
   struct SharedCompiledProject {
-    std::unique_ptr<BytecodeProgram> call_guard;
+    BatchExpression::Binding call_guard;
+    bool HasCallGuard() const {
+      return !std::holds_alternative<std::monostate>(call_guard);
+    }
     mutable std::atomic<size_t> masked_batches{};
     bool is_direct{false};
     bool has_query{false};
     std::vector<size_t> direct_cols;
     struct ScalarFallback {
-      BytecodeProgram program;
+      BatchExpression::Bytecode program;
       std::optional<JitBranchlessProgram> kernel;
     };
     using Output =

@@ -4683,10 +4683,11 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     const auto& expr = expressions_.front().expression;
     if (LambProjectionStage::MatchCall(expr, input_schema_) ==
         stage->masked_call) {
-      if (auto guard = BytecodeCompiler::Compile(
-              expr->AsBinaryExpression().Left(), input_schema_))
-        compiled->call_guard =
-            std::make_unique<BytecodeProgram>(std::move(*guard));
+      compiled->call_guard = BatchExpression::Bind(
+          expr->AsBinaryExpression().Left(), input_schema_, 0);
+      if (auto* bound =
+              std::get_if<LambProjectionStage::Bound>(&compiled->call_guard))
+        bound->kernel = JitInt64Kernels::CompileStage(bound->stage.program);
     }
   }
   for (const NamedExpression& named : expressions_) {
@@ -4703,8 +4704,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     compiled->direct_cols.clear();
     // Per-output programs cannot share a computed value across expressions.
     // Keep Projection's hidden slots whenever a common expression can bind.
-    if (!stage || stage->items.size() != expressions_.size() - direct ||
-        Projection::HasCseCandidates(expressions_, input_schema_))
+    if (Projection::HasCseCandidates(expressions_, input_schema_))
       compiled->explain_projection =
           std::make_shared<Projection>(expressions_, input_schema_, nullptr);
     if (BytecodeEnabled() &&
@@ -4712,7 +4712,8 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
          compiled->explain_projection->CseUseCounts().empty())) {
       auto& outputs = compiled->outputs;
       outputs.reserve(expressions_.size());
-      size_t cursor = 0;
+      bool matches =
+          stage && stage->items.size() == expressions_.size() - direct;
       for (size_t i = 0; i < expressions_.size(); ++i) {
         const auto& expr = expressions_[i].expression;
         if (expr && expr->Type() == TypeTag::kColumnValue) {
@@ -4723,24 +4724,21 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             continue;
           }
         }
-        if (stage && cursor < stage->items.size() &&
-            stage->items[cursor].output == i) {
-          const auto& item = stage->items[cursor++];
-          std::vector<int64_t> literals;
-          if (LambProjectionStage::Match(i, expr, input_schema_, &literals) ==
-              item) {
-            outputs.emplace_back(LambProjectionStage::Bound{
-                item, std::move(literals), std::nullopt});
-            ++compiled->bound_count;
-            continue;
-          }
+        auto binding = BatchExpression::Bind(expr, input_schema_, i);
+        if (auto* bound = std::get_if<LambProjectionStage::Bound>(&binding)) {
+          matches =
+              matches && stage->items[compiled->bound_count] == bound->stage;
+          outputs.emplace_back(std::move(*bound));
+          ++compiled->bound_count;
+          continue;
         }
-        auto bc = BytecodeCompiler::Compile(expr, input_schema_);
+        auto* bc = std::get_if<BatchExpression::Bytecode>(&binding);
         if (!bc) {
           outputs.clear();
           break;
         }
-        auto kernel = JitBranchlessProgram::CompileForChunk(*bc, input_schema_);
+        auto kernel =
+            JitBranchlessProgram::CompileForChunk(**bc, input_schema_);
         outputs.emplace_back(SharedCompiledProject::ScalarFallback{
             std::move(*bc), std::move(kernel)});
       }
@@ -4753,7 +4751,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           if (auto* map = std::get_if<LambProjectionStage::Bound>(&output))
             map->kernel = JitInt64Kernels::CompileStage(map->stage.program);
       // A stale descriptor or any bytecode fallback invalidates the pair.
-      if (stage && compiled->bound_count == stage->items.size() &&
+      if (matches && compiled->bound_count == stage->items.size() &&
           compiled->bound_count + direct == outputs.size() &&
           outputs.size() == expressions_.size())
         compiled->filter_origin = stage->filter_origin;
@@ -4816,11 +4814,19 @@ Status ProjectOp::Process(PipelineContext* ctx, const DataChunk& input,
   if (!compiled_->outputs.empty() && input.HasLayout(input_schema_)) {
     return EvaluateColumns(ctx, input, output, nullptr);
   }
-  if (compiled_->call_guard && input.Size() <= kDefaultVectorSize &&
+  if (compiled_->HasCallGuard() && input.Size() <= kDefaultVectorSize &&
       input.HasNamedLayout(input_schema_) && ActiveThreadEvaluationContext()) {
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const auto& binary = expressions_.front().expression->AsBinaryExpression();
-    auto left = compiled_->call_guard->TryEvaluateBatch(input);
+    const auto& guard = compiled_->call_guard;
+    bool attempted = false;
+    auto* stage = std::get_if<LambProjectionStage::Bound>(&guard);
+    auto left =
+        stage ? stage->Evaluate(input, input_schema_, &attempted)
+              : std::get<BatchExpression::Bytecode>(guard)->TryEvaluateBatch(
+                    input);
+    if (attempted && ctx)
+      ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
     // Guard failures must go through the original row order. No call has run
     // yet.
     std::bitset<kDefaultVectorSize> active_mask;
@@ -4924,7 +4930,7 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
       }
     }
     ASSIGN_OR_RETURN(ColumnVector, col,
-                     fallback.program.TryEvaluateBatch(input));
+                     fallback.program->TryEvaluateBatch(input));
     cols.push_back(std::move(col));
   }
   if (owned) {
@@ -4961,7 +4967,7 @@ Status ProjectOp::ProcessInPlaceSelection(PipelineContext* ctx,
 }
 
 void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
-  if (compiled_ && compiled_->call_guard)
+  if (compiled_ && compiled_->HasCallGuard())
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "lamb_masked_call_batches="
         << compiled_->masked_batches.load(std::memory_order_relaxed) << "\n";

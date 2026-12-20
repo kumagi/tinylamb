@@ -6,26 +6,23 @@ namespace tinylamb {
 BatchExpression::BatchExpression(const Expression& expression,
                                  const Schema& schema,
                                  std::optional<size_t> output)
-    : predicate_(!output) {
-  if (!expression || !BytecodeEnabled()) return;
+    : code_(Bind(expression, schema, output)), predicate_(!output) {}
+
+BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
+                                               const Schema& schema,
+                                               std::optional<size_t> output) {
+  if (!expression || !BytecodeEnabled()) return {};
   std::vector<int64_t> literals;
-  if (output) {
-    if (auto stage = LambProjectionStage::Match(*output, expression, schema,
-                                                &literals)) {
-      code_.emplace<LambProjectionStage::Bound>(
-          std::move(*stage), std::move(literals), std::nullopt);
-      return;
-    }
-  } else if (auto filter =
-                 LambFilterStage::Match(expression, schema, &literals)) {
-    code_.emplace<LambProjectionStage::Bound>(
-        *filter->predicate, std::move(literals), std::nullopt);
-    return;
-  }
+  if (auto item = LambProjectionStage::Match(output.value_or(0), expression,
+                                             schema, &literals);
+      item && (output || item->program.IsPredicate()))
+    return LambProjectionStage::Bound{std::move(*item), std::move(literals),
+                                      std::nullopt};
   using Context = BytecodeCompiler::Context;
   if (auto bc = BytecodeCompiler::Compile(
-          expression, schema, predicate_ ? Context::kFilter : Context::kValue))
-    code_ = std::make_shared<const BytecodeProgram>(std::move(*bc));
+          expression, schema, output ? Context::kValue : Context::kFilter))
+    return std::make_shared<const BytecodeProgram>(std::move(*bc));
+  return {};
 }
 
 BatchExpression BatchExpression::CloneForWorker() const {

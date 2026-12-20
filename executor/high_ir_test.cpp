@@ -1630,6 +1630,29 @@ TEST(HighProgramTest, FilterObservationRequiresActualEofAfterWorkersFinish) {
   }
 }
 
+TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("t.k"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  ProjectOp op({{"n", expr}}, schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), output;
+  bool exhausted = false;
+  input.Append(Row({Value(INT64_MAX)}));
+  input.Append(Row({Value(9)}));
+  input.Append(Row({Value()}));
+  input.SetSelection(std::array<uint32_t, 3>{1, 2, 1});
+
+  ASSERT_SUCCESS(op.Process(&ctx, input, &output, &exhausted));
+
+  ASSERT_EQ(output.Size(), 3U);
+  EXPECT_EQ(output.RowAt(0)[0], Value(10));
+  EXPECT_TRUE(output.RowAt(1)[0].IsNull());
+  EXPECT_EQ(output.RowAt(2)[0], Value(10));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(),
+            BytecodeEnabled() && JitInt64Kernels::Available() ? 1U : 0U);
+}
+
 TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto expr = BinaryExpressionExp(
@@ -1943,7 +1966,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
   // Reuse only the verified shape. Both literal slots change at binding.
   const std::vector<NamedExpression> columns{{"v", formula(2, 3)}};
   ProjectOp op(columns, schema, {}, stage);
-  ProjectOp reference(columns, schema);
+
   PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
   bool exhausted = false;
   DataChunk input(schema), out;
@@ -1958,14 +1981,14 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
   EXPECT_TRUE(out.RowAt(1)[0].IsNull());
   EXPECT_EQ(out.RowAt(2)[0], Value(-5));
   for (int64_t n : {INT64_MIN / 2 - 1, INT64_MAX / 2}) {
-    DataChunk failing(schema), ordinary;
+    DataChunk failing(schema);
     failing.Append(Row({Value(2)}));
     failing.Append(Row({Value(n)}));
     const auto expected =
-        reference.Process(&ctx, failing, &ordinary, &exhausted);
-    ASSERT_FALSE(expected.ok());
+        columns.front().expression->TryEvaluate(failing.RowAt(1), schema);
+    ASSERT_FALSE(expected.HasValue());
     const auto actual = op.Process(&ctx, failing, &out, &exhausted);
-    EXPECT_EQ(actual.GetCode(), expected.GetCode());
+    EXPECT_EQ(actual.GetCode(), expected.GetStatus().GetCode());
     EXPECT_TRUE(out.Empty());
   }
   const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
@@ -3349,6 +3372,8 @@ TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
   EXPECT_EQ(output.RowAt(2)[0], Value(1));
   EXPECT_TRUE(output.RowAt(3)[0].IsNull());
   EXPECT_EQ(output.PositionAt(3), RowPosition(4, 2));
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(),
+            BytecodeEnabled() && JitInt64Kernels::Available() ? 1U : 0U);
   std::ostringstream explain;
   op.DumpExplain(explain, 0);
   if (BytecodeEnabled())

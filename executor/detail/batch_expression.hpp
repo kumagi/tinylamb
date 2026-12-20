@@ -16,6 +16,14 @@ namespace tinylamb {
 // denotes a predicate. Callers own AST replay and conjunct error suppression.
 class BatchExpression {
  public:
+  // Bind once against the physical ordinals. Stage formation and promotion
+  // are caller decisions, independent of the choice of scalar evaluator.
+  using Bytecode = std::shared_ptr<const BytecodeProgram>;
+  using Binding =
+      std::variant<std::monostate, LambProjectionStage::Bound, Bytecode>;
+  [[nodiscard]] static Binding Bind(const Expression& expression,
+                                    const Schema& schema,
+                                    std::optional<size_t> output);
   BatchExpression(const Expression& expression, const Schema& schema,
                   std::optional<size_t> output = std::nullopt);
   [[nodiscard]] BatchExpression CloneForWorker() const;
@@ -31,8 +39,7 @@ class BatchExpression {
 
  private:
   explicit BatchExpression(bool predicate) : predicate_(predicate) {}
-  using Bytecode = std::shared_ptr<const BytecodeProgram>;
-  std::variant<std::monostate, LambProjectionStage::Bound, Bytecode> code_;
+  Binding code_;
   std::optional<JitBranchlessProgram> branchless_;
   size_t rows_seen_{};
   bool attempted_{};
