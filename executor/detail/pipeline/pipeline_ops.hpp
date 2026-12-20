@@ -573,6 +573,7 @@ class FilterOp final : public PipelineOperator {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  friend class ProjectOp;
   struct SharedCompiledFilter {
     std::optional<LambProjectionStage::Bound> stage;
     // The prototype and all its workers belong to one graph activation.
@@ -687,6 +688,9 @@ class ProjectOp final : public PipelineOperator {
         std::variant<size_t, LambProjectionStage::Bound, ScalarFallback>;
     std::vector<Output> outputs;
     size_t bound_count{};
+    bool wide{};
+    mutable std::once_flag compile_wide;
+    mutable std::optional<JitInt64Kernels> wide_kernel;
     std::optional<LambOrigin> filter_origin;
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
@@ -695,6 +699,9 @@ class ProjectOp final : public PipelineOperator {
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::shared_ptr<const SharedCompiledProject> compiled);
   Projection* EnsureProjection();
+  StatusOr<bool> TryRunStage(PipelineContext* ctx, const DataChunk& input,
+                             DataChunk* output, DataChunk* owned,
+                             FilterOp* filter);
   Status EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                          DataChunk* output, DataChunk* owned);
   Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,

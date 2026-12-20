@@ -1514,7 +1514,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   EXPECT_FALSE(exec.NextBatch(&batch));
   ASSERT_SUCCESS(exec.GetStatus());
   const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
-  EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, jit ? 2U : 0U);
+  EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, jit ? 1U : 0U);
 
   ProjectOp op(columns, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
@@ -1533,7 +1533,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   ASSERT_EQ(batch.Size(), 1U);
   EXPECT_EQ(batch.RowAt(0)[0], Value(12));
   EXPECT_EQ(batch.RowAt(0)[1], Value(-14));
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 4U : 0U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
   input.SetSelection(std::array<uint32_t, 4>{1, 0, 0, 1});
   bool handled = false;
   ASSERT_SUCCESS(
@@ -1546,7 +1546,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
     EXPECT_EQ(input.RowAt(2)[1], Value(-2));
     EXPECT_TRUE(input.RowAt(3)[1].IsNull());
   }
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 6U : 0U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
   for (int64_t value : {INT64_MAX, INT64_MIN}) {
     DataChunk overflow(schema);
     overflow.Append(Row({Value(1)}));
@@ -1554,7 +1554,88 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
     EXPECT_NE(op.Process(&ctx, overflow, &batch, &exhausted), Status::kSuccess);
     EXPECT_TRUE(batch.Empty());
   }
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 9U : 0U);
+  // Both rejected batches count once each, including the checked failure.
+  // Replaying the outputs in C++ must not launch any further kernels.
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 5U : 0U);
+}
+
+TEST(HighProgramTest,
+     StandaloneProjectionSharesOneAttemptAndReplaysInColumnOrder) {
+  const Schema schema(
+      "t", {Column("n", ValueType::kInt64), Column("d", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const auto inc = BinaryExpressionExp(
+      ColumnValueExp("t.n"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const auto ratio =
+      BinaryExpressionExp(ConstantValueExp(Value(9)), BinaryOperation::kDivide,
+                          ColumnValueExp("t.d"));
+  const std::vector<NamedExpression> columns{
+      {"name", ColumnValueExp("t.s")},
+      {"inc", inc},
+      {"original", ColumnValueExp("t.n")},
+      {"ratio", ratio},
+      {"copy", ColumnValueExp("t.s")}};
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(
+          schema, std::vector<Row>{Row({Value(3), Value(2), Value("a")})}),
+      columns));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && !stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 2U);
+  DataChunk input(schema), out;
+  const Value text("a long string beyond inline storage");
+  input.Append(Row({Value(INT64_MAX), Value(1), Value("overflow")}));
+  input.Append(Row({Value(3), Value(2), text}));
+  input.Append(Row({Value(), Value(3), Value()}));
+  input.Append(Row({Value(7), Value(), Value("xyz")}));
+  input.Append(Row({Value(5), Value(0), Value("zero")}));
+  input.SetPositionAt(1, RowPosition{14, 8});
+  input.SetPositionAt(2, RowPosition{23, 6});
+  input.SetPositionAt(3, RowPosition{32, 4});
+  QueryMemoryCoordinator coord(nullptr);
+  bool exhausted = false;
+  for (size_t budget : {1U, 1U << 20}) {
+    SCOPED_TRACE(budget);
+    ProjectOp op(columns, schema, {}, stage);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(budget));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &ctx.grant);
+    const bool jit =
+        budget > 1 && BytecodeEnabled() && JitInt64Kernels::Available();
+    input.SetSelection(std::array<uint32_t, 6>{3, 1, 2, 1, 3, 2});
+
+    ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+
+    EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 1U : 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    if (jit) EXPECT_GT(metrics.op_peak_bytes.load(), 0U);
+    ASSERT_EQ(out.Size(), input.Size());
+    for (size_t i = 0; i < input.Size(); ++i) {
+      EXPECT_EQ(out.PositionAt(i), input.PositionAt(i));
+      const auto row = input.RowAt(i);
+      ASSIGN_OR_ASSERT_FAIL(Value, n, inc->TryEvaluate(row, schema));
+      ASSIGN_OR_ASSERT_FAIL(Value, d, ratio->TryEvaluate(row, schema));
+      EXPECT_EQ(out.RowAt(i), Row({row[2], n, row[0], d, row[2]}));
+    }
+
+    // The second expression fails on the first logical row. Column-wise
+    // replay must still report the earlier expression's overflow. With
+    // bytecode disabled the existing AST evaluator works row by row.
+    input.SetSelection(std::array<uint32_t, 3>{4, 1, 0});
+    const auto expected = BytecodeEnabled()
+                              ? inc->TryEvaluate(input.RowAt(2), schema)
+                              : ratio->TryEvaluate(input.RowAt(0), schema);
+    ASSERT_FALSE(expected.HasValue());
+    const auto status = op.Process(&ctx, input, &out, &exhausted);
+
+    EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
+    EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
+    EXPECT_TRUE(out.Empty());
+    EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 2U : 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
 }
 
 TEST(HighProgramTest, ScalarStageKeepsOperandOrderAndReplaysLiveErrors) {

@@ -4200,15 +4200,42 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
     if (before < compiled_->threshold && n < compiled_->threshold - before)
       return false;
   }
-  if (!input.HasNamedLayout(input_schema_)) return false;
-  const auto& stage = *compiled_->stage;
-  const auto& projection = *project.compiled_;
+  ASSIGN_OR_RETURN(bool, ran,
+                   project.TryRunStage(ctx, input, output, nullptr, this));
+  if (!ran) return false;
+  const size_t count = output->Size();
+  if (!promoted_) {
+    compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
+    promoted_ = true;
+  }
+  if (selection_) selection_->RecordEvaluated(n, count);
+  if (!count) ++empty_batches_;
+  if (count == n) ++all_pass_batches_;
+  RecordBatch(n, count);
+  compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
+  if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
+                                      const DataChunk& input, DataChunk* output,
+                                      DataChunk* owned, FilterOp* filter) {
+  const size_t n = input.Size();
+  if (!n || n > kDefaultVectorSize || input.PhysicalSize() > UINT32_MAX ||
+      !input.HasNamedLayout(input_schema_))
+    return false;
+  const auto check = [&]() {
+    return ctx ? ctx->CheckCancelled()
+               : Transaction::CheckThreadStatementTimeout();
+  };
+  const auto* stage = filter ? &*filter->compiled_->stage : nullptr;
+  const auto& projection = *compiled_;
   const auto maps = projection.bound_count;
   struct Scratch {
     std::array<int64_t, kDefaultVectorSize> values;
     std::array<uint8_t, kDefaultVectorSize> nulls;
   };
-  size_t slots = 0;
+  size_t slots = stage ? stage->stage.inputs.size() : 0;
   for (const auto& binding : projection.outputs) {
     if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {
       if (item->stage.inputs.size() > SIZE_MAX - slots) return false;
@@ -4232,7 +4259,10 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
       return false;
   }
   std::vector<LambScalar::Input> predicates, views;
-  if (!BindStageInputs(input, stage.stage, predicates)) return false;
+  if (stage) {
+    slots -= stage->stage.inputs.size();
+    if (!BindStageInputs(input, stage->stage, predicates)) return false;
+  }
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
       std::ranges::any_of(input.Selection(), [&](uint32_t i) {
@@ -4246,44 +4276,72 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   results.reserve(maps);
   views.reserve(
       slots);  // Output descriptors borrow slices until RunStage returns.
-  const bool compile = fused_project_.lock() != project.compiled_;
-  std::vector<const LambScalar*> programs;
-  if (compile) programs.reserve(maps);
   for (const auto& binding : projection.outputs) {
     const auto* item = std::get_if<LambProjectionStage::Bound>(&binding);
     if (!item) continue;
     const auto base = views.size();
     if (!BindStageInputs(input, item->stage, views)) return false;
-    if (compile) programs.push_back(&item->stage.program);
     auto& scratch = results.empty() ? first : extra[results.size() - 1];
     results.push_back({views.data() + base, item->literals.data(),
                        scratch.values.data(), scratch.nulls.data()});
   }
-  if (compile) {
-    fused_ = JitInt64Kernels::CompileStage(programs, &stage.stage.program);
-    fused_project_ = project.compiled_;
-    RETURN_IF_FAIL(check());
+  // Workers share the standalone kernel. An adjacent filter owns its
+  // fused binding and may be paired with a different projection on replay.
+  auto compile = [&] {
+    std::vector<const LambScalar*> programs;
+    programs.reserve(maps);
+    for (const auto& binding : projection.outputs)
+      if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
+        programs.push_back(&item->stage.program);
+    return JitInt64Kernels::CompileStage(
+        programs, stage ? &stage->stage.program : nullptr);
+  };
+  if (filter) {
+    if (filter->fused_project_.lock() != compiled_) {
+      filter->fused_ = compile();
+      filter->fused_project_ = compiled_;
+    }
+  } else {
+    std::call_once(projection.compile_wide,
+                   [&] { projection.wide_kernel = compile(); });
   }
-  if (!fused_) return false;
+  const auto& kernel = filter ? filter->fused_ : projection.wide_kernel;
+  if (!kernel) return false;
+  RETURN_IF_FAIL(check());
   std::array<uint32_t, kDefaultVectorSize> logical, physical;
-  const auto count = fused_->RunStage(
+  const auto count = kernel->RunStage(
       results, input.HasSelection() ? input.Selection().data() : nullptr, n,
-      predicates.data(), stage.literals.data(), logical.data());
+      predicates.data(), stage ? stage->literals.data() : nullptr,
+      stage ? logical.data() : nullptr);
+  if (!filter && ctx)
+    ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
   for (size_t i = 0; i < count; ++i) {
+    if (!filter) logical[i] = static_cast<uint32_t>(i);
     if (logical[i] >= n) return Status::kInvalidArgument;
     physical[i] = static_cast<uint32_t>(input.MapRowIndex(logical[i]));
   }
 
-  // Gather even last-use references. Publication must leave the original
-  // batch available to replay every output on failure.
+  // Last-use transfers are possible only for unfiltered owned input.
+  // Keep every input available until all fallible checks have succeeded.
   std::vector<ColumnVector> cols;
   cols.reserve(projection.outputs.size());
   size_t index = 0;
+  auto next = projection.transfers.begin();
   for (const auto& binding : projection.outputs) {
+    if (owned && next != projection.transfers.end() &&
+        next->first == cols.size()) {
+      cols.emplace_back();
+      ++next;
+      continue;
+    }
     if (const auto* slot = std::get_if<size_t>(&binding)) {
       const auto& src = input.ColumnAt(*slot);
+      if (!filter && !input.HasSelection()) {
+        cols.push_back(src);
+        continue;
+      }
       auto& dst = cols.emplace_back(src.Type(), count);
       dst.SetAllowHeterogeneous(src.AllowHeterogeneous() ||
                                 src.IsHeterogeneous());
@@ -4302,17 +4360,10 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
     if (pos != RowPosition{}) batch.SetPositionAt(i, pos);
   }
   RETURN_IF_FAIL(check());
+  if (owned)
+    for (auto [dst, src] : projection.transfers)
+      batch.ColumnAt(dst) = std::move(owned->ColumnAt(src));
   *output = std::move(batch);
-  if (!promoted_) {
-    compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
-    promoted_ = true;
-  }
-  if (selection_) selection_->RecordEvaluated(n, count);
-  if (!count) ++empty_batches_;
-  if (count == n) ++all_pass_batches_;
-  RecordBatch(n, count);
-  compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
-  if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -4840,8 +4891,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           if (LambProjectionStage::Match(i, expr, input_schema_, &literals) ==
               item) {
             outputs.emplace_back(LambProjectionStage::Bound{
-                item, std::move(literals),
-                JitInt64Kernels::CompileStage(item.program)});
+                item, std::move(literals), std::nullopt});
             ++compiled->bound_count;
             continue;
           }
@@ -4855,6 +4905,14 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         outputs.emplace_back(SharedCompiledProject::ScalarFallback{
             std::move(*bc), std::move(kernel)});
       }
+      // A complete multi-output map has a single kernel. Its checked
+      // failure replays in output order using the ordinary SSA evaluator.
+      compiled->wide = compiled->bound_count > 1 &&
+                       compiled->bound_count + direct == outputs.size();
+      if (!compiled->wide)
+        for (auto& output : outputs)
+          if (auto* map = std::get_if<LambProjectionStage::Bound>(&output))
+            map->kernel = JitInt64Kernels::CompileStage(map->stage.program);
       // A stale descriptor or any bytecode fallback invalidates the pair.
       if (stage && compiled->bound_count == stage->items.size() &&
           compiled->bound_count + direct == outputs.size() &&
@@ -4976,6 +5034,11 @@ Status ProjectOp::ProcessOwned(PipelineContext* ctx, DataChunk* input,
 Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                                   DataChunk* output, DataChunk* owned) {
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  if (compiled_->wide) {
+    ASSIGN_OR_RETURN(bool, ran,
+                     TryRunStage(ctx, input, output, owned, nullptr));
+    if (ran) return Status::kSuccess;
+  }
   std::vector<ColumnVector> cols;
   cols.reserve(compiled_->outputs.size());
   if (input.HasSelection() &&
