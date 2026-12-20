@@ -6113,5 +6113,38 @@ TEST(HighProgramTest, AggregateUsesPayloadOrdinalAfterKeyExpires) {
         << dump.str();
   }
 }
+
+TEST(HighProgramTest, BytecodePromotionStaysLocalAndReplaysSelectedRows) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto column = ColumnValueExp("t.k");
+  ASSERT_TRUE(std::holds_alternative<BatchExpression::Bytecode>(
+      BatchExpression::Bind(column, schema, 0)));
+  BatchExpression binding(column, schema, 0);
+  DataChunk input(schema);
+  input.Append(Row({Value(7)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(-3)}));
+  size_t calls = 0;
+  const size_t promoted = JitInt64Kernels::Available() ? 1 : 0;
+  const auto check = [&](BatchExpression& expr, size_t expected_calls) {
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
+                          expr.Evaluate(input, schema, 6, 6, calls));
+
+    EXPECT_EQ(calls, expected_calls);
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t i = 0; i < input.Size(); ++i)
+      EXPECT_EQ(result.ValueAt(i), input.RowAt(i)[0]);
+  };
+
+  check(binding, 0);
+  check(binding, promoted);
+  auto worker = binding.CloneForWorker();
+  check(worker, promoted);
+  check(worker, 2 * promoted);
+  input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  check(binding, 2 * promoted);
+  check(worker, 2 * promoted);
+}
 }  // namespace
 }  // namespace tinylamb

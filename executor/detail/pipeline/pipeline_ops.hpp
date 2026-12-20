@@ -692,12 +692,8 @@ class ProjectOp final : public PipelineOperator {
     bool is_direct{false};
     bool has_query{false};
     std::vector<size_t> direct_cols;
-    struct ScalarFallback {
-      BatchExpression::Bytecode program;
-      std::optional<JitBranchlessProgram> kernel;
-    };
-    using Output =
-        std::variant<size_t, LambProjectionStage::Bound, ScalarFallback>;
+    using Output = std::variant<size_t, LambProjectionStage::Bound,
+                                BatchExpression::Bytecode>;
     std::vector<Output> outputs;
     size_t bound_count{};
     bool wide{};

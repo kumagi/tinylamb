@@ -4424,7 +4424,7 @@ StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
   if (auto* bc = std::get_if<Bytecode>(binding_)) {
     Value value;
     Status error;
-    switch ((*bc)->TryEvaluateRowFast(left, &value, &error, &right)) {
+    switch (bc->program->TryEvaluateRowFast(left, &value, &error, &right)) {
       case BytecodeProgram::FastEval::kDone:
         return value.Truthy();
       case BytecodeProgram::FastEval::kError:
@@ -4454,7 +4454,7 @@ StatusOr<std::optional<bool>> BatchExpression::PairEvaluator::Match(
     return values_.back().Truthy();
   }
   if (auto* bc = std::get_if<Bytecode>(binding_))
-    return (*bc)->TryMatchPair(left, lhs, right, rhs);
+    return bc->program->TryMatchPair(left, lhs, right, rhs);
   return std::nullopt;
 }
 
@@ -4982,10 +4982,8 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           outputs.clear();
           break;
         }
-        auto kernel =
-            JitBranchlessProgram::CompileForChunk(**bc, input_schema_);
-        outputs.emplace_back(SharedCompiledProject::ScalarFallback{
-            std::move(*bc), std::move(kernel)});
+        bc->Promote(input_schema_);
+        outputs.emplace_back(std::move(*bc));
       }
       // A complete multi-output map has a single kernel. Its checked
       // failure replays in output order using the ordinary SSA evaluator.
@@ -5066,10 +5064,9 @@ Status ProjectOp::Process(PipelineContext* ctx, const DataChunk& input,
     const auto& guard = compiled_->call_guard;
     bool attempted = false;
     auto* stage = std::get_if<LambProjectionStage::Bound>(&guard);
-    auto left =
-        stage ? stage->Evaluate(input, input_schema_, &attempted)
-              : std::get<BatchExpression::Bytecode>(guard)->TryEvaluateBatch(
-                    input);
+    auto left = stage ? stage->Evaluate(input, input_schema_, &attempted)
+                      : std::get<BatchExpression::Bytecode>(guard)
+                            .program->TryEvaluateBatch(input);
     if (attempted && ctx)
       ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
     // Guard failures must go through the original row order. No call has run
@@ -5165,17 +5162,10 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
       cols.push_back(std::move(result.Value()));
       continue;
     }
-    const auto& fallback =
-        std::get<SharedCompiledProject::ScalarFallback>(binding);
-    if (const auto& kernel = fallback.kernel) {
-      ColumnVector value;
-      if (TryEvaluateChunkWithJit(*kernel, input, &value)) {
-        cols.push_back(std::move(value));
-        continue;
-      }
-    }
+    // Process and ProcessOwned already checked the entire input layout.
+    const auto& fallback = std::get<BatchExpression::Bytecode>(binding);
     ASSIGN_OR_RETURN(ColumnVector, col,
-                     fallback.program->TryEvaluateBatch(input));
+                     fallback.Evaluate(input, /*layout_matches=*/true));
     cols.push_back(std::move(col));
   }
   if (owned) {

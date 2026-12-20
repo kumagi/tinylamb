@@ -21,7 +21,8 @@ BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
   using Context = BytecodeCompiler::Context;
   if (auto bc = BytecodeCompiler::Compile(
           expression, schema, output ? Context::kValue : Context::kFilter))
-    return std::make_shared<const BytecodeProgram>(std::move(*bc));
+    return Bytecode{std::make_shared<const BytecodeProgram>(std::move(*bc)),
+                    std::nullopt};
   return {};
 }
 
@@ -32,15 +33,32 @@ BatchExpression BatchExpression::CloneForWorker() const {
     copy.code_.emplace<LambProjectionStage::Bound>(
         stage->stage, stage->literals, std::nullopt);
   else if (auto* bc = std::get_if<Bytecode>(&code_))
-    copy.code_ = *bc;
+    copy.code_ = Bytecode{bc->program, std::nullopt};
   return copy;
 }
 
 ValueType BatchExpression::ResultType() const {
   if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
     return stage->stage.program.code.back().type;
-  if (auto* bc = std::get_if<Bytecode>(&code_)) return (*bc)->ResultType();
+  if (auto* bc = std::get_if<Bytecode>(&code_))
+    return bc->program->ResultType();
   return ValueType::kNull;
+}
+
+void BatchExpression::Bytecode::Promote(const Schema& schema) {
+  kernel = JitBranchlessProgram::CompileForChunk(*program, schema);
+}
+
+StatusOr<ColumnVector> BatchExpression::Bytecode::Evaluate(
+    const DataChunk& input, bool layout_matches, size_t* jit_batches) const {
+  if (kernel && layout_matches) {
+    ColumnVector output;
+    if (TryEvaluateChunkWithJit(*kernel, input, &output)) {
+      if (jit_batches) ++*jit_batches;
+      return output;
+    }
+  }
+  return program->TryEvaluateBatch(input);
 }
 
 StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
@@ -50,7 +68,7 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
                                                  size_t& jit_batches) {
   if (Empty()) return Status::kInvalidArgument;
   auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
-  const auto* bytecode = stage ? nullptr : std::get<Bytecode>(code_).get();
+  auto* bytecode = std::get_if<Bytecode>(&code_);
   rows_seen_ += input.Size();
   if (!attempted_ &&
       (rows_seen_ >= threshold ||
@@ -58,8 +76,8 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
     attempted_ = true;
     if (stage) {
       stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
-    } else if (bytecode->ResultType() == ValueType::kInt64) {
-      branchless_ = JitBranchlessProgram::CompileForChunk(*bytecode, schema);
+    } else if (bytecode->program->ResultType() == ValueType::kInt64) {
+      bytecode->Promote(schema);
     }
   }
   if (stage) {
@@ -70,15 +88,10 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
     if (attempted) ++jit_batches;
     return result;
   }
-  if (branchless_ &&
-      (predicate_ ? input.HasNamedLayout(schema) : input.HasLayout(schema))) {
-    ColumnVector output;
-    if (TryEvaluateChunkWithJit(*branchless_, input, &output)) {
-      ++jit_batches;
-      return output;
-    }
-  }
-  return bytecode->TryEvaluateBatch(input);
+  const bool layout_matches =
+      bytecode->kernel &&
+      (predicate_ ? input.HasNamedLayout(schema) : input.HasLayout(schema));
+  return bytecode->Evaluate(input, layout_matches, &jit_batches);
 }
 
 }  // namespace tinylamb
