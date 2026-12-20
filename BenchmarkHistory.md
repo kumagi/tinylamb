@@ -6,6 +6,34 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Mixed DOUBLE and packed LambIR scan inputs
+
+Native TPC-H SF1 on CPUs 0–7, `7970cffe` → `1aa8d83d`. ABBA and BAAB,
+one cold and three warm rounds per process. Totals sum 22 per-query
+medians of 12 warm `ms - prepare_ms` samples including result collection.
+Ratios divide candidate time by baseline time. Drop-1 excludes Q6, the
+largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3421.3 → 3372.0 | 0.971 | 0.996 | 1.013 | 14 | 0.994 | 1482152 → 1482700 |
+| 8 | 649.6 → 636.1 | 0.980 | 0.975 | 1.063 | 14 | 1.000 | 1441428 → 1444776 |
+
+Both orders passed the aggregate gate. Ordered results agreed with
+1e-8 float tolerance and zero reported spill. Scaling was 5.27× → 5.30×.
+Q6 was the only new user of the packed FOR kernel. In the suite it
+took 93.02 → 56.27 ms at 1T and 15.04 → 9.63 ms at 8T. At 8T median
+materialized bytes fell from 5,773,904 to 673,192, copied bytes from
+5,773,904 to 934,208. Isolated Q6 (160 warm samples per build, both
+orders) took 91.76 → 54.34 ms at 1T and 14.93 → 9.32 ms at 8T.
+
+Q22 at 8T rose from 12.70 to 15.25 ms and Q2 from 4.68 to 5.23 ms.
+Neither showed packed FOR batches. Concurrent host load and run order
+remain sources of variability. Six compact 250k-row SQL sessions
+(two warmups, 15 repeats) had geomean time ratios 1.02/0.98 at 1T and
+1.16/0.95 at 8T in opposite orders. The 8T scan_filter_agg case reached
+2.16× in the first pass. The full-suite gain is concentrated in Q6.
+
 ## 2026-12-20 — Flat and compressed keys in one scan predicate
 
 Native TPC-H SF1 on CPUs 0–7, `eba6aa13` → `4d7d44b5`. ABBA then BAAB,
