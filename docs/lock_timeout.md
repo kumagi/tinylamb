@@ -112,3 +112,7 @@ snapshots and WAL retention (`Transaction::BeginStatementTimer` /
 `TINYLAMB_STATEMENT_TIMEOUT_MS` (or calling
 `Transaction::SetStatementTimeout`) caps execution duration in milliseconds;
 `0` (the default) disables the per-statement deadline.
+
+After Cascades search, the optimizer checks the active statement deadline
+and cancellation flag before interpreting the search result. An interrupted
+search returns `kQueryCanceled` even if it found no physical implementation.

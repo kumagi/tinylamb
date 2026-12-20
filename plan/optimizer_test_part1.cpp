@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "common/statement_deadline.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/optimizer_test.hpp"
@@ -26,6 +27,17 @@ TEST_F(OptimizerTest, Construct) {
   // Act + Assert: database fixture is usable
   TransactionContext ctx = rs_->BeginContext();
   ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
+TEST_F(OptimizerTest, ExpiredSearchReportsCancellation) {
+  QueryData query{{"Sc1"}, nullptr, {NamedExpression("c1")}};
+  TransactionContext context = rs_->BeginContext();
+  ASSERT_SUCCESS(query.Rewrite(context));
+
+  ScopedStatementDeadline expired(1);
+  const auto plan = Optimizer::Optimize(query, context);
+
+  EXPECT_EQ(plan.GetStatus().GetCode(), StatusCode::kQueryCanceled);
 }
 
 TEST_F(OptimizerTest, Simple) {

@@ -48,6 +48,7 @@
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -3161,6 +3162,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   rctx.implementation_rules = impl;
   auto best = search.Optimize(root, props, *impl, rctx);
   log_prof("search.Optimize");
+  // A deadline can stop Cascades before it finds any implementation.
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (!best) {
     return Status::kNotImplemented;
   }
