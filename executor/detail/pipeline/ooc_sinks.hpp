@@ -863,8 +863,8 @@ struct OocHashJoinContext {
   // partition replay share the same output contract.
   JoinOutputLayout output_layout;
   bool TryBindTupleResidual(const Expression& predicate, const Schema& schema);
-  JoinOutputLayout residual_layout;
-  std::optional<BytecodeProgram> tuple_residual;
+  struct TupleResidual;
+  std::shared_ptr<const TupleResidual> tuple_residual;
   // Indexed by chain head. Reserving the optional counts must never
   // displace the resident join itself.
   std::vector<uint32_t> match_counts;

@@ -21,6 +21,7 @@
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/container_util.hpp"
@@ -45,6 +46,15 @@
 #include "type/collation.hpp"
 
 namespace tinylamb {
+
+// Rebound by MakeHashState for each activation. The probe workers only
+// borrow the binding; gathered inputs, result and grant belong to a call.
+struct OocHashJoinContext::TupleResidual {
+  JoinOutputLayout layout;
+  Schema schema;
+  std::variant<LambProjectionStage::Bound, BytecodeProgram> program;
+};
+
 namespace {
 
 using BatchCache = QueryMemoryGrant::LocalBatchCache;
@@ -860,16 +870,16 @@ void SetJoinLayout(const Spec& spec, const std::vector<size_t>& slots,
 }
 
 void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
-                      const std::vector<uint32_t>* psel,
-                      const std::vector<const uint8_t*>* bptrs_out,
+                      std::span<const uint32_t> psel,
+                      std::span<const uint8_t* const> bptrs_out,
                       const JoinOutputLayout* layout, DataChunk* out) {
   DataChunk b_out;
   DataChunk p_out;
   std::vector<ColumnVector> cols;
   if (layout) {
-    jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out,
+    jc.build_tuples->GatherRowsToChunk(bptrs_out, &b_out,
                                        std::span(layout->build));
-    p_out.AppendGatherProjected(probe_chunk, psel->data(), psel->size(),
+    p_out.AppendGatherProjected(probe_chunk, psel.data(), psel.size(),
                                 layout->probe);
     cols.reserve(layout->slots.size());
     size_t bi = 0, pi = 0;
@@ -880,8 +890,8 @@ void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
           std::move(build ? b_out.ColumnAt(bi++) : p_out.ColumnAt(pi++)));
     }
   } else {
-    jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out);
-    p_out.AppendGather(probe_chunk, psel->data(), psel->size());
+    jc.build_tuples->GatherRowsToChunk(bptrs_out, &b_out);
+    p_out.AppendGather(probe_chunk, psel.data(), psel.size());
     cols.reserve(b_out.ColumnCount() + p_out.ColumnCount());
     for (DataChunk* chunk : {jc.spec.build_left ? &b_out : &p_out,
                              jc.spec.build_left ? &p_out : &b_out}) {
@@ -890,21 +900,21 @@ void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
     }
   }
   if (out->Empty()) {
-    out->AdoptColumns(std::move(cols), psel->size(),
+    out->AdoptColumns(std::move(cols), psel.size(),
                       jc.spec.build_left ? &b_out : &p_out,
                       /*populate_zone_maps=*/false);
   } else {
     DataChunk tmp;
-    tmp.AdoptColumns(std::move(cols), psel->size(),
+    tmp.AdoptColumns(std::move(cols), psel.size(),
                      jc.spec.build_left ? &b_out : &p_out,
                      /*populate_zone_maps=*/false);
     out->AppendChunk(tmp);
   }
 }
 
-Status ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
-                       size_t max_rows, size_t* rcur, size_t* ccur,
-                       std::vector<uint32_t>* psel,
+Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
+                       const DataChunk& probe_chunk, size_t max_rows,
+                       size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
                        std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
                        OocHashProbeStats& stats,
                        std::vector<uint8_t>* build_matched = nullptr,
@@ -917,7 +927,10 @@ Status ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
   const size_t n = probe_chunk.Size();
   if (!JoinCtx::FitsGather(n))
     return StatusError(Sc::kTooBigData, "tuple probe exceeds gather row limit");
-  const size_t cap = max_rows - out->Size();
+  const auto* residual = jc.tuple_residual.get();
+  const size_t cap =
+      residual ? std::min<size_t>(max_rows - out->Size(), kDefaultVectorSize)
+               : max_rows - out->Size();
   const bool encode = weights && layout && jc.key_mode != KeyMode::kInt64 &&
                       !jc.match_counts.empty() && cap <= weights->values.size();
   const auto& bl = jc.build_tuples->Layout();
@@ -1042,15 +1055,58 @@ Status ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
   // Only inner joins can discard a candidate without tracking unmatched
   // rows. Evaluate on the matching pairs in chain order before copying
   // payload columns. Both selections remain aligned across batch splits.
-  if (jc.tuple_residual && !psel->empty()) {
-    DataChunk inputs;
-    GatherTuplePairs(jc, probe_chunk, psel, bptrs_out, &jc.residual_layout,
-                     &inputs);
-    ASSIGN_OR_RETURN(ColumnVector, keep,
-                     jc.tuple_residual->TryEvaluateBatch(inputs));
+  if (residual && !psel->empty()) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    const auto* stage =
+        std::get_if<LambProjectionStage::Bound>(&residual->program);
+    BatchCache scratch;
+    bool replay = false;
+    if (stage) {
+      // Charge numeric gather, result, and interpreter scratch for the
+      // actual candidates, including the checked-kernel error path.
+      const auto rows = psel->size();
+      const auto per_column = 2 * (sizeof(ColumnVector) + sizeof(ZoneMap)) +
+                              rows * (sizeof(int64_t) + sizeof(uint8_t));
+      const auto bytes = (residual->layout.slots.size() + 1) * per_column +
+                         3 * rows * sizeof(RowPosition) +
+                         stage->stage.program.code.size() *
+                             (sizeof(Value) + sizeof(uint32_t)) +
+                         stage->stage.inputs.size() * sizeof(LambScalar::Input);
+      if (ctx) scratch = BatchCache(&ctx->grant, 0);
+      replay = !ctx || ctx->grant.SpillRequested() || !scratch.Reserve(bytes);
+    }
+    ColumnVector keep;
+    if (!replay) {
+      DataChunk inputs;
+      GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out, &residual->layout,
+                       &inputs);
+      bool attempted = false;
+      // AdoptColumns drops names; the projected slots are in gather order.
+      auto result = stage
+                        ? stage->Evaluate(inputs, residual->schema, &attempted,
+                                          /*require_names=*/false)
+                        : std::get<BytecodeProgram>(residual->program)
+                              .TryEvaluateBatch(inputs);
+      if (attempted)
+        ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+      if (!result.HasValue()) return result.GetStatus();
+      keep = result.MoveValue();
+    }
     size_t dst = 0;
     for (size_t src = 0; src < psel->size(); ++src) {
-      if (!relational_detail::Truthy(keep.ValueAt(src))) continue;
+      if (replay) {
+        // With no batch credit evaluate one pair at a time. Use the same
+        // strict ON semantics as row probing and recursive spill replay.
+        DataChunk pair;
+        GatherTuplePairs(jc, probe_chunk, std::span(*psel).subspan(src, 1),
+                         std::span(*bptrs_out).subspan(src, 1),
+                         &residual->layout, &pair);
+        ASSIGN_OR_RETURN(Value, value,
+                         jc.spec.residual_predicate->TryEvaluate(
+                             pair.RowAt(0), residual->schema));
+        if (!relational_detail::Truthy(value)) continue;
+      } else if (!relational_detail::Truthy(keep.ValueAt(src)))
+        continue;
       (*psel)[dst] = (*psel)[src];
       (*bptrs_out)[dst++] = (*bptrs_out)[src];
     }
@@ -1075,7 +1131,7 @@ Status ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
   }
   if (layout && ProjectRepeatedRows(jc, probe_chunk, *psel, out))
     return Status::kSuccess;
-  GatherTuplePairs(jc, probe_chunk, psel, bptrs_out, layout, out);
+  GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out, layout, out);
   return Status::kSuccess;
 }
 
@@ -3139,12 +3195,22 @@ bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
   if (slots.empty() || slots.size() == schema.ColumnCount()) return false;
   std::vector<Column> columns;
   for (size_t slot : slots) columns.push_back(schema.GetColumn(slot));
-  auto program = BytecodeCompiler::Compile(
-      predicate, Schema(schema.Name(), std::move(columns)),
-      BytecodeCompiler::Context::kFilter);
-  if (!program) return false;
-  SetJoinLayout(spec, slots, residual_layout);
-  tuple_residual = std::move(program);
+  auto residual = std::make_shared<TupleResidual>();
+  residual->schema = Schema(schema.Name(), std::move(columns));
+  std::vector<int64_t> literals;
+  if (auto filter =
+          LambFilterStage::Match(predicate, residual->schema, &literals)) {
+    residual->program.emplace<LambProjectionStage::Bound>(
+        *filter->predicate, std::move(literals),
+        JitInt64Kernels::CompileStage(filter->predicate->program));
+  } else {
+    auto program = BytecodeCompiler::Compile(
+        predicate, residual->schema, BytecodeCompiler::Context::kFilter);
+    if (!program) return false;
+    residual->program.emplace<BytecodeProgram>(std::move(*program));
+  }
+  SetJoinLayout(spec, slots, residual->layout);
+  tuple_residual = std::move(residual);
   // Row probing and recursive spill replay still need the unprojected schema.
   spec.residual_predicate = predicate;
   spec.residual_schema = schema;
@@ -6407,7 +6473,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
       if (CanProbeTupleBatch(jc, pw.active_probe_chunk, *out)) {
         std::vector<const uint8_t*> bptrs;
         RETURN_IF_FAIL(ProbeTupleBatch(
-            jc, pw.active_probe_chunk, max_rows, &pw.active_probe_row,
+            ctx, jc, pw.active_probe_chunk, max_rows, &pw.active_probe_row,
             &pw.batch_chain_cursor, &pw.probe_match_indices, &bptrs, out,
             pw.stats, parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
             !join_ctx_->output_layout.slots.empty() && out->Empty()
@@ -6614,7 +6680,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
       if (CanProbeTupleBatch(jc, active_probe_chunk_, *out)) {
         std::vector<const uint8_t*> bptrs;
         RETURN_IF_FAIL(ProbeTupleBatch(
-            jc, active_probe_chunk_, max_rows, &active_probe_row_,
+            ctx, jc, active_probe_chunk_, max_rows, &active_probe_row_,
             &batch_chain_cursor_, &probe_match_indices_, &bptrs, out,
             jc.probe_stats,
             KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,

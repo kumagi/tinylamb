@@ -1058,6 +1058,80 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
   }
 }
 
+TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const Schema left("l", {Column("lk", ValueType::kVarChar),
+                          Column("payload", ValueType::kInt64),
+                          Column("lv", ValueType::kInt64)});
+  const Schema right("r", {Column("rk", ValueType::kVarChar),
+                           Column("rv", ValueType::kInt64)});
+  DataChunk build(right), probe(left);
+  for (auto v : {Value(4), Value(), Value(-1), Value(9)})
+    build.Append(Row({Value("a"), v}));
+  probe.Append(Row({Value("a"), Value(7), Value(2)}));
+  probe.Append(Row({Value("a"), Value(8), Value()}));
+  probe.Append(Row({Value("a"), Value(9), Value(3)}));
+  probe.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  auto rv = ColumnValueExp("rv");
+  auto safe = BinaryExpressionExp(rv, kGreaterThan, ConstantValueExp(Value(0)));
+  auto matches = BinaryExpressionExp(FunctionCallExp("sqrt", {rv}), kEquals,
+                                     ColumnValueExp("lv"));
+  for (bool exhaust : {false, true}) {
+    for (bool guarded : {false, true}) {
+      SCOPED_TRACE(testing::Message() << exhaust << "/" << guarded);
+      const auto predicate = guarded ? BinaryExpressionExp(safe, kAnd, matches)
+                                     : BinaryExpressionExp(matches, kAnd, safe);
+      OocHashJoinSpec spec;
+      spec.left_cols = spec.right_cols = {0};
+      spec.left_schema = left;
+      spec.right_schema = right;
+      auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+      ASSERT_TRUE(join->TryBindTupleResidual(predicate, left + right));
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(1U << 20, 1U << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      OocHashBuildSink sink(join);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_SUCCESS(sink.Consume(&ctx, 0, build));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+      ASSERT_TRUE(join->tuple_index_ready);
+      auto input =
+          std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{probe});
+      OocAdaptiveHashProbeSource source(join, input, {}, "Probe");
+      ASSERT_TRUE(source.BindOutputColumns({1}, 5));
+      ASSERT_SUCCESS(source.Open(&ctx));
+      const size_t held =
+          exhaust ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+      ASSERT_TRUE(ctx.grant.TryConsume(held));
+      const auto before = ctx.grant.UsedBytes();
+
+      DataChunk out;
+      auto next = source.NextBatch(&ctx, &out, 4);
+
+      EXPECT_EQ(ctx.grant.UsedBytes(), before);
+      EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
+                !exhaust && JitInt64Kernels::Available());
+      if (!guarded) {
+        EXPECT_EQ(next.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+        EXPECT_TRUE(out.Empty());
+      } else {
+        std::vector<int64_t> payload;
+        while (next.HasValue() && next.Value()) {
+          for (size_t i = 0; i < out.Size(); ++i)
+            payload.push_back(out.RowAt(i)[0].AsInt64());
+          next = source.NextBatch(&ctx, &out, 4);
+        }
+        ASSERT_SUCCESS(next.GetStatus());
+        EXPECT_EQ(payload, (std::vector<int64_t>{9, 7, 9}));
+      }
+      ctx.grant.ReleaseConsumed(held);
+    }
+  }
+}
+
 TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
   OocHashJoinContext join(OocHashJoinSpec{});
   join.build_tuples.emplace();
