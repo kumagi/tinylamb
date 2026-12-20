@@ -579,6 +579,25 @@ TEST(FunctionCallAstTest, FoldMathFunctions) {
       rewritten_ceil->AsConstantValue().GetValue().value.double_value, 3.0);
 }
 
+TEST(FunctionCallAstTest, ByteStringProducersKeepTheirBranchType) {
+  const Schema schema;
+  const auto bytes = ConstantValueExp(Value::Bytes(std::string("x\0", 2)));
+  const auto repeat =
+      FunctionCallExp("repeat", {bytes, ConstantValueExp(Value(2))});
+  const auto concat = FunctionCallExp("concat", {bytes, bytes});
+
+  for (const auto& expr : {repeat, concat}) {
+    const auto branch = FunctionCallExp("coalesce", {expr, bytes});
+    auto result = branch->TryEvaluate(Row{}, schema);
+
+    ASSERT_TRUE(result.HasValue());
+    EXPECT_EQ(result.Value(), Value::Bytes(std::string("x\0x\0", 4)));
+    EXPECT_EQ(result.Value().type, ValueType::kBytes);
+    EXPECT_EQ(branch->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(branch->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+  }
+}
+
 TEST(FunctionCallAstTest, ResultTypeMixedNumeric) {
   Schema dummy_schema;
   Expression safe_add_int = FunctionCallExp(

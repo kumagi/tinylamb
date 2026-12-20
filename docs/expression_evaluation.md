@@ -28,6 +28,11 @@ non-NULL lanes. Both evaluators use the AST comparison rules for ambiguous
 text such as timestamps. A mixed or collated physical column prevents
 the native call and preserves the original value metadata during replay.
 
+`REPEAT` preserves the STRING or BYTES type of its first argument.
+`CONCAT` over BYTES resolves to BYTES, including when a surrounding
+`COALESCE` checks the types of its arms before evaluation. Mixing BYTES
+with non-null STRING arguments remains an error.
+
 A CASE, IF, IFNULL or COALESCE with a DOUBLE result promotes the chosen
 integer or decimal value before any parent expression runs. This also
 applies when the physical input differs from its declared type and the

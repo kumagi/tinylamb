@@ -5731,11 +5731,16 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
+  if (id == SF::kRepeat)
+    return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
+    bool bytes = false;
     for (const Expression& arg : a) {
-      RET_IF(try_t(arg).GetType() == TT::kArray, {TT::kArray});
+      const auto type = try_t(arg).GetType();
+      RET_IF(type == TT::kArray, {TT::kArray});
+      bytes |= type == TT::kBytes;
     }
-    return {TT::kVarChar};
+    return {bytes ? TT::kBytes : TT::kVarChar};
   }
   return call.FuncName().starts_with("unix_") ? Type{TT::kBigInt}
                                               : Type{TT::kVarChar};

@@ -627,7 +627,7 @@ inline constexpr auto kBuiltinScalarFunctions = std::to_array<
     {"regexp_match", ScalarFunctionId::kRegexpMatch, ScalarResultKind::kBigInt},
     {"regexp_replace", ScalarFunctionId::kRegexpReplace},
     {"regexp_substr", ScalarFunctionId::kRegexpSubstr},
-    {"repeat", ScalarFunctionId::kRepeat},
+    {"repeat", ScalarFunctionId::kRepeat, ScalarResultKind::kCustom},
     {"replace", ScalarFunctionId::kReplace},
     {"reverse", ScalarFunctionId::kReverse},
     {"right", ScalarFunctionId::kRight},
