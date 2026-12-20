@@ -323,9 +323,8 @@ TEST(TableStatisticsSerializationTest,
   Decoder decoder(stream);
   decoder >> statistics;
 
-  EXPECT_EQ(statistics.Rows(), 100);
-  EXPECT_EQ(statistics.Column(0).Distinct(), 100);
-  EXPECT_NEAR(statistics.EstimateCount(0, Value(10), Value(19)), 10, 2.0);
+  // ADR-0011 / TLSTATS v6: pre-v6 payloads fail closed.
+  EXPECT_TRUE(decoder.Failed());
 }
 
 TEST_F(TableStatisticsTest, Serialize_ColumnStats_FitsInOneLeafEntry) {
@@ -376,7 +375,8 @@ TEST_F(TableStatisticsTest, Correlation_RoundTrip_PreservesValue) {
   // fully-clustered default. Encoder::operator<<(string_view) writes a
   // bin_size_t length prefix for the empty vector_stats blob.
   constexpr size_t kPreCorrelationTrailerBytes =
-      sizeof(double) + sizeof(bin_size_t) + (2 * sizeof(double));
+      sizeof(double) + sizeof(bin_size_t) + (2 * sizeof(double)) +
+      sizeof(double) + sizeof(uint8_t);
   ASSERT_FALSE(column.VectorStats().has_value());
   ASSERT_GT(payload.size(), kPreCorrelationTrailerBytes);
   ASSIGN_OR_ASSERT_FAIL(ColumnStats, legacy,
@@ -632,20 +632,17 @@ TEST_F(TableStatisticsTest, LayoutGeneration_PreProofPayloadsDecodeAsUnknown) {
     EXPECT_EQ(decoded, statistics);
   }
 
-  // A v2 payload (written before the stamp existed) still decodes, and carries
-  // no proof: its measurement describes a chain in a previous process.
+  // ADR-0011 / TLSTATS v6: older payloads (v2..v5) are rejected fail-closed.
   {
     std::stringstream stream;
     Encoder encoder(stream);
     const std::vector<ColumnStats> columns{statistics.Column(0)};
-    encoder << uint64_t{0x544C535441545302ULL} << uint64_t{2}
+    encoder << uint64_t{0x544C535441545302ULL} << uint64_t{5}
             << static_cast<uint64_t>(statistics.Rows()) << columns;
     TableStatistics old(table.GetSchema());
     Decoder decoder(stream);
     decoder >> old;
-    EXPECT_FALSE(decoder.Failed());
-    EXPECT_EQ(old.Rows(), statistics.Rows());
-    EXPECT_EQ(old.LayoutGeneration(), 0U);
+    EXPECT_TRUE(decoder.Failed());
   }
   ASSERT_SUCCESS(context.PreCommit());
 }
@@ -865,46 +862,16 @@ TEST(TableStatisticsSerializationTest,
 
 TEST(TableStatisticsSerializationTest,
      Deserialize_LegacyDoubleDateVarchar_ReconstructsBucketsAndCounts) {
-  {
+  for (ValueType vt :
+       {ValueType::kDouble, ValueType::kDate, ValueType::kVarChar}) {
     std::stringstream stream;
     Encoder encoder(stream);
-    encoder << uint64_t{1} << ValueType::kDouble << 5.5 << 1.5 << uint64_t{3}
-            << uint64_t{2};
-    TableStatistics statistics(Schema("T", {Column("d", ValueType::kDouble)}));
+    encoder << uint64_t{1} << vt << uint64_t{7} << uint64_t{6};
+    TableStatistics statistics(Schema("T", {Column("v", vt)}));
     Decoder decoder(stream);
     decoder >> statistics;
-
-    EXPECT_EQ(statistics.Rows(), 3);
-    EXPECT_EQ(statistics.Column(0).NonNullCount(), 3);
-    EXPECT_EQ(statistics.Column(0).Distinct(), 2);
-    ASSERT_EQ(statistics.Column(0).Histogram().size(), 1);
-    EXPECT_EQ(statistics.Column(0).Histogram().front().count, 3);
-  }
-  {
-    std::stringstream stream;
-    Encoder encoder(stream);
-    encoder << uint64_t{1} << ValueType::kDate << int64_t{20000}
-            << int64_t{10000} << uint64_t{4} << uint64_t{3};
-    TableStatistics statistics(Schema("T", {Column("t", ValueType::kDate)}));
-    Decoder decoder(stream);
-    decoder >> statistics;
-
-    EXPECT_EQ(statistics.Rows(), 4);
-    ASSERT_EQ(statistics.Column(0).Histogram().size(), 1);
-    EXPECT_EQ(statistics.Column(0).Histogram().front().count, 4);
-  }
-  {
-    std::stringstream stream;
-    Encoder encoder(stream);
-    encoder << uint64_t{1} << ValueType::kVarChar << uint64_t{7} << uint64_t{6};
-    TableStatistics statistics(Schema("T", {Column("v", ValueType::kVarChar)}));
-    Decoder decoder(stream);
-    decoder >> statistics;
-
-    EXPECT_EQ(statistics.Rows(), 7);
-    EXPECT_EQ(statistics.Column(0).NonNullCount(), 7);
-    EXPECT_EQ(statistics.Column(0).Distinct(), 6);
-    EXPECT_TRUE(statistics.Column(0).Histogram().empty());
+    // ADR-0011 / TLSTATS v6: legacy unversioned payloads fail closed.
+    EXPECT_TRUE(decoder.Failed());
   }
 }
 
@@ -936,17 +903,29 @@ TEST(TableStatisticsSerializationTest,
 TEST(
     TableStatisticsSerializationTest,
     EstimateRange_LegacyVarcharWithoutHistogram_FallsBackToAverageSelectivity) {
+  TableStatistics statistics(Schema("T", {Column("v", ValueType::kVarChar)}));
+  statistics.Assign(
+      7, {ColumnStats::FromRawParts(ValueType::kVarChar, 7, 0, 6, {}, {}, {},
+                                    {}, 1.0, 0.0, 0.0, 12.0, 2)});
+  statistics.SetAnalyzedAtMs(123456789);
+  statistics.SetModificationCount(42);
+
   std::stringstream stream;
   Encoder encoder(stream);
-  encoder << uint64_t{1} << ValueType::kVarChar << uint64_t{7} << uint64_t{6};
-  TableStatistics statistics(Schema("T", {Column("v", ValueType::kVarChar)}));
+  encoder << statistics;
+  TableStatistics decoded(Schema("T", {Column("v", ValueType::kVarChar)}));
   Decoder decoder(stream);
-  decoder >> statistics;
+  decoder >> decoded;
+  ASSERT_FALSE(decoder.Failed());
+  EXPECT_DOUBLE_EQ(decoded.Column(0).AvgWidthBytes(), 12.0);
+  EXPECT_EQ(decoded.Column(0).CollationId(), 2U);
+  EXPECT_EQ(decoded.AnalyzedAtMs(), 123456789);
+  EXPECT_EQ(decoded.ModificationCount(), 42U);
 
-  EXPECT_DOUBLE_EQ(statistics.Column(0).EstimateEqual(Value("xyz")), 7.0 / 6.0);
-  EXPECT_NEAR(statistics.Column(0).EstimateRange(std::nullopt, false,
-                                                 Value("z"), false),
-              7.0 * 0.5, 0.001);
+  EXPECT_DOUBLE_EQ(decoded.Column(0).EstimateEqual(Value("xyz")), 7.0 / 6.0);
+  EXPECT_NEAR(
+      decoded.Column(0).EstimateRange(std::nullopt, false, Value("z"), false),
+      7.0 * 0.5, 0.001);
 }
 
 TEST_F(TableStatisticsTest,

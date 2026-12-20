@@ -916,11 +916,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
                                 req, full_ord, req.limit_hint);
         const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
-        double cost = ToD(st.Rows()) *
-                      (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
-        if (cov && !ks.empty()) {
-          cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
-        }
+        const double cost = ToD(st.Rows()) * (cov ? kCoveringIndexCostFactor
+                                                  : kIndexHeapFetchCost);
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
       }
     }
@@ -2547,9 +2544,13 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
   const double cap =
       std::min(in_rows, ToD(le.limit_count) + ToD(le.limit_offset));
   // WITH TIES sorts the full input in ooc_sort_distinct_sink; price it
-  // accordingly instead of using the bounded heap capacity.
+  // accordingly (including spill cost) instead of bounded heap capacity.
   const double sort_width = le.with_ties ? in_rows : cap;
-  const double cost = in_rows * std::log2(std::max(2.0, sort_width));
+  double cost = in_rows * std::log2(std::max(2.0, sort_width));
+  if (le.with_ties) {
+    const SortMemoryPolicy m;
+    cost = SortSpillCost(in_rows, m);
+  }
   return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
                                    le.limit_count, le.limit_offset,
                                    le.with_ties, le.prior_limit_offset),
