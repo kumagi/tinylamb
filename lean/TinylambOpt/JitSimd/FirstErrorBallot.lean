@@ -523,4 +523,52 @@ end Batch
 
 end PassingRows
 
+/-! ## LN-08. Computed group keys consumed by state transitions.
+
+A group lookup may canonicalize its input. A transition still observes
+the original value, including its NULL tag and representation. State can
+include all groups, ordered error effects and pending spill partitions. -/
+namespace KeyOperand
+
+variable {Row Raw Key State Err : Type}
+
+def reduce (key : Row → Except Err Raw)
+    (child : Row → Raw → Except Err Raw) (canonical : Raw → Key)
+    (step : State → Row → Key → Raw → Except Err State) :
+    List Row → State → Except Err State
+  | [], state => .ok state
+  | row :: rows, state => (key row).bind fun raw =>
+      (child row raw).bind fun value =>
+        (step state row (canonical raw) value).bind fun next =>
+          reduce key child canonical step rows next
+
+/-- The successful key determines the child only for matching bindings.
+No injectivity of the canonicalization function is required. -/
+theorem share_key (key child : Row → Except Err Raw)
+    (canonical : Raw → Key)
+    (step : State → Row → Key → Raw → Except Err State)
+    (same : ∀ row raw, key row = .ok raw → child row = .ok raw)
+    (rows : List Row) (initial : State) :
+    reduce key (fun _ raw => .ok raw) canonical step rows initial =
+      reduce key (fun row _ => child row) canonical step rows initial := by
+  induction rows generalizing initial with
+  | nil => rfl
+  | cons row rows ih =>
+    rw [reduce, reduce]
+    cases hk : key row with
+    | error => rfl
+    | ok raw =>
+      simp only [Except.bind, same row raw hk]
+      exact congrArg (Except.bind (step initial row (canonical raw) raw)) (funext ih)
+
+/-- Group equality alone is not a sufficient test for transition sharing. -/
+theorem folded_key_counterexample :
+    let key : Nat → Except Nat Nat := fun _ => .ok 3
+    let step := fun (_ _ _ v : Nat) => (Except.ok v : Except Nat Nat)
+    reduce key (fun _ v => .ok v) (· % 2) step [0] 0 = .ok 3 ∧
+    reduce key (fun _ v => .ok (v % 2)) (· % 2) step [0] 0 = .ok 1 :=
+  ⟨rfl, rfl⟩
+
+end KeyOperand
+
 end TinylambOpt.FirstErrorBallot

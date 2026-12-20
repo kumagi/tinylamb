@@ -151,6 +151,10 @@ struct LambProjectionStage {
     LambScalar program{};
     std::vector<size_t> inputs{};
     LambInputGuard guard{};
+    [[nodiscard]] bool SameDefinition(const Item& other) const {
+      return program == other.program && inputs == other.inputs &&
+             guard == other.guard;
+    }
     bool operator==(const Item&) const = default;
   };
   // Execution-local bindings. Only Item belongs to the retained program.
@@ -225,6 +229,9 @@ struct LambReduction {
   std::vector<Transition> transitions{};
   // Sparse by transition ordinal, independent of shared accumulator IDs.
   std::vector<LambProjectionStage::Item> child_stages{};
+  // Matching group definitions, sparse by group ordinal. Literal identity
+  // is checked again in the execution frame, never assumed from shape.
+  std::vector<LambProjectionStage::Item> key_stages{};
   std::shared_ptr<const StateBindings> bindings{};
   std::vector<NamedExpression> finalizers{};
   Expression final_filter{};

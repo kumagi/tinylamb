@@ -497,6 +497,21 @@ bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
   return item != 0 && item == stage.OutputCount();
 }
 
+std::vector<LambProjectionStage::Item> MatchReductionKeys(
+    const LambReduction& reduce, const Schema& input) {
+  std::vector<LambProjectionStage::Item> keys;
+  if (reduce.child_stages.empty()) return keys;
+  const auto& groups = reduce.spec->groups;
+  for (size_t k = 0; k < groups.size(); ++k) {
+    auto key = LambProjectionStage::Match(k, groups[k].expression, input);
+    if (key && std::ranges::any_of(reduce.child_stages, [&](const auto& child) {
+          return child.SameDefinition(*key);
+        }))
+      keys.push_back(std::move(*key));
+  }
+  return keys;
+}
+
 std::optional<LambProjectionStage::Item> MatchAggregateChild(
     size_t ordinal, const AggregateExpression& agg, const Schema& input) {
   if (!LambAggregateTraits::Simple(agg)) return {};
@@ -814,6 +829,8 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(r->transitions.capacity(), sizeof(LambReduction::Transition));
       add(r->child_stages.capacity(), sizeof(LambProjectionStage::Item));
       for (const auto& item : r->child_stages) account_scalar(item);
+      add(r->key_stages.capacity(), sizeof(LambProjectionStage::Item));
+      for (const auto& item : r->key_stages) account_scalar(item);
       add(r->finalizers.capacity(), sizeof(NamedExpression) + 96);
       if (r->bindings) {
         const auto& b = *r->bindings;
@@ -1532,6 +1549,9 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       }
       if (child != reduce->child_stages.size())
         return invalid("extraneous transition operand");
+      if (!reduce->spec ||
+          reduce->key_stages != MatchReductionKeys(*reduce, input))
+        return invalid("invalid aggregate key operand");
       if (b.states != expected.states || b.updates != expected.updates ||
           b.exact_input != expected.exact_input || b.use != expected.use)
         return invalid("incompatible aggregate state bindings");
@@ -1849,6 +1869,7 @@ void HighProgram::BindInstructions() {
           reduce->finalizers.emplace_back(col.name, std::move(result));
       }
       if (compound) reduce->final_filter = bind(bind, spec.having);
+      reduce->key_stages = MatchReductionKeys(*reduce, input);
       bindings->Seal();
       reduce->bindings = std::move(bindings);
       n.attrs = LambStage{n.inputs.front().Rows(), std::move(reduce)};
@@ -2905,6 +2926,8 @@ std::string HighProgram::Explain() const {
           out << " accepts=ordered";
           break;
       }
+      if (!reduce->key_stages.empty())
+        out << " lamb_agg_key_candidates=" << reduce->key_stages.size();
       if (!reduce->child_stages.empty())
         out << " lamb_agg_exprs=" << reduce->child_stages.size();
       for (const auto& t : reduce->transitions)

@@ -4440,6 +4440,122 @@ TEST(HighProgramTest, TopKValidatesWideSumsBeforeDiscardingGroups) {
   }
 }
 
+TEST(HighProgramTest, ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const Schema output(
+      "o",
+      {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+       Column("n", ValueType::kInt64), Column("other", ValueType::kInt64)});
+  auto add = [](int n) {
+    return BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
+                               ConstantValueExp(Value(n)));
+  };
+  auto sum = [&](int n) {
+    return AggregateExpressionExp(AggregationType::kSum, add(n));
+  };
+  const std::vector<Expression> keys{add(1)};
+  const std::vector<Expression> aggs{
+      sum(1), AggregateExpressionExp(AggregationType::kCount, add(1)), sum(2)};
+  const auto plan = std::make_shared<HashAggregatePlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{}),
+      AggregatePayload{.group_keys = {NamedExpression("k", keys[0])},
+                       .aggregates = {NamedExpression("s", aggs[0]),
+                                      NamedExpression("n", aggs[1]),
+                                      NamedExpression("other", aggs[2])}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& op = high.Instructions().back();
+  const auto reduce = op.Reduction();
+  ASSERT_TRUE(reduce);
+  ASSERT_EQ(reduce->key_stages.size(), 1U);
+  ASSERT_EQ(reduce->child_stages.size(), 3U);
+  EXPECT_NE(high.Explain().find("lamb_agg_key_candidates=1"),
+            std::string::npos);
+  HighProgram::Tail broken(high.Instructions().begin(),
+                           high.Instructions().end());
+  auto invalid = std::make_shared<LambReduction>(*reduce);
+  invalid->key_stages.front().output = 1;
+  broken.back().Stage()->attrs = invalid;
+  EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
+  const auto& edge = op.inputs.front();
+  for (bool spill : {false, true}) {
+    for (bool rebound : {false, true}) {
+      auto actual = aggs;
+      if (rebound) actual[0] = sum(3);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      OocGroupAggSink sink(schema, keys, actual, output);
+      sink.BindReduction(edge.Rows(), edge.Multiplicity(reduce->bindings->use),
+                         reduce->bindings, reduce->child_stages, {},
+                         reduce->key_stages);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      DataChunk input(schema);
+      input.Append(Row({Value(4)}));
+      input.Append(Row({Value()}));
+      input.Append(Row({Value(4)}));
+
+      ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+      if (spill) {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+      }
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                            sink.Finalize(&ctx));
+      ASSERT_SUCCESS(source->Open(&ctx));
+      DataChunk rows;
+      size_t count = 0, nulls = 0;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, source->NextBatch(&ctx, &rows, kDefaultVectorSize));
+        if (!got) break;
+        for (size_t i = 0; i < rows.Size(); ++i) {
+          const auto row = rows.RowAt(i);
+          EXPECT_EQ(row, row[0].IsNull()
+                             ? Row({Value(), Value(), Value(0), Value()})
+                             : Row({Value(5), Value(rebound ? 14 : 10),
+                                    Value(2), Value(12)}));
+          ++count;
+          nulls += row[0].IsNull();
+        }
+      }
+      EXPECT_EQ(count, 2U);
+      EXPECT_EQ(nulls, 1U);
+      std::ostringstream profile;
+      sink.DumpExplain(profile, 0);
+      EXPECT_NE(profile.str().find(rebound ? "lamb_agg_key_reads=1]"
+                                           : "lamb_agg_key_reads=2]"),
+                std::string::npos)
+          << profile.str();
+    }
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("reduce_key_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const auto input = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("unused", ValueType::kInt64),
+                   Column("x", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(99), Value(4)}), Row({Value(37), Value(4)})});
+  const auto grouped = std::make_shared<HashAggregatePlan>(
+      input, AggregatePayload{.group_keys = {NamedExpression("k", keys[0])},
+                              .aggregates = {NamedExpression("s", aggs[0])}});
+  PipelineLoweringOptions opts;
+  opts.capture_explain = false;
+  opts.requested_dop = 1;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(grouped, ctx, opts));
+  DataChunk out;
+  ASSERT_EQ(exec->NextBatch(&out), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(5), Value(10)}));
+  EXPECT_EQ(exec->NextBatch(&out), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream dump;
+  exec->Dump(dump, 0);
+  EXPECT_NE(dump.str().find(" lamb_agg_batches=0 "), std::string::npos)
+      << dump.str();
+}
+
 TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("reduce_ssa_" + RandomString()));

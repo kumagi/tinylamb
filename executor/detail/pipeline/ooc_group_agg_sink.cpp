@@ -2322,6 +2322,7 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
 struct OocGroupAggSink::ChildStages {
   bool fused{};
   std::vector<Child> unique;
+  std::vector<size_t> keys;
   std::vector<size_t> outputs;
   std::optional<JitInt64Kernels> kernel;
 };
@@ -2335,7 +2336,8 @@ void OocGroupAggSink::BindReduction(
     HighRows rows, HighMultiplicity multiplicity,
     std::shared_ptr<const StateBindings> bindings,
     std::span<const LambProjectionStage::Item> children,
-    std::span<const size_t> input_slots) {
+    std::span<const size_t> input_slots,
+    std::span<const LambProjectionStage::Item> keys) {
   row_operand_ = rows;
   weight_operand_ = multiplicity;
   compact_layout_ = std::move(bindings);
@@ -2343,17 +2345,13 @@ void OocGroupAggSink::BindReduction(
   if (children.empty() || !BytecodeEnabled()) return;
   auto stages = std::make_shared<ChildStages>();
   stages->outputs.resize(aggregates_.size(), SIZE_MAX);
-  size_t count = 0;
-  for (const auto& item : children) {
-    const size_t i = item.output;
-    if (i >= aggregates_.size() || stages->outputs[i] != SIZE_MAX ||
-        !aggregates_[i] || !LambAggregateTraits::Simple(*aggregates_[i]))
-      continue;
-    // Rebind literals per execution. Physical slot numbers may differ after
-    // pruning, so compare programs in the retained logical input domain.
+  stages->keys.resize(aggregates_.size(), SIZE_MAX);
+  // Rebind after pruning and check the retained logical column ordinals.
+  auto rebind = [&](const LambProjectionStage::Item& item,
+                    const Expression& expr) -> std::optional<Child> {
     LambLiteralFrame literals;
-    auto bound = LambProjectionStage::Match(i, aggregates_[i]->Child(),
-                                            input_schema_, &literals);
+    auto bound =
+        LambProjectionStage::Match(item.output, expr, input_schema_, &literals);
     if (!bound || bound->program != item.program ||
         bound->guard != item.guard ||
         !std::ranges::equal(
@@ -2362,21 +2360,42 @@ void OocGroupAggSink::BindReduction(
                                          : slot < input_slots.size() &&
                                                input_slots[slot] == logical;
             }))
+      return {};
+    return Child{std::move(*bound), std::move(literals), {}};
+  };
+  std::vector<Child> groups;
+  for (const auto& key : keys)
+    if (key.output < group_keys_.size())
+      if (auto bound = rebind(key, group_keys_[key.output]))
+        groups.push_back(std::move(*bound));
+  size_t count = 0, shared = 0;
+  for (const auto& item : children) {
+    const size_t i = item.output;
+    if (i >= aggregates_.size() || stages->outputs[i] != SIZE_MAX ||
+        stages->keys[i] != SIZE_MAX || !aggregates_[i] ||
+        !LambAggregateTraits::Simple(*aggregates_[i]))
       continue;
+    auto bound = rebind(item, aggregates_[i]->Child());
+    if (!bound) continue;
+    auto matches = [&](const Child& c) {
+      return c.stage.SameDefinition(bound->stage) &&
+             c.literals == bound->literals;
+    };
+    if (auto key = std::ranges::find_if(groups, matches); key != groups.end()) {
+      stages->keys[i] = key->stage.output;
+      ++shared;
+      continue;
+    }
     // One numeric result may feed several transitions. Output ordinals
     // differ, but physical inputs and execution-local literal bits must match.
-    const auto same = std::ranges::find_if(stages->unique, [&](const Child& c) {
-      return c.stage.program == bound->program &&
-             c.stage.inputs == bound->inputs && c.stage.guard == bound->guard &&
-             c.literals == literals;
-    });
+    const auto same = std::ranges::find_if(stages->unique, matches);
     stages->outputs[i] = static_cast<size_t>(same - stages->unique.begin());
     if (same == stages->unique.end())
-      stages->unique.push_back({std::move(*bound), std::move(literals), {}});
+      stages->unique.push_back(std::move(*bound));
     ++count;
   }
-  if (!count) return;
-  if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+  if (!count && !shared) return;
+  if (count && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     std::vector<const LambScalar*> programs;
     for (const auto& child : stages->unique)
       programs.push_back(&child.stage.program);
@@ -4234,7 +4253,9 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg_direct_slots_[ai].is_count_star || agg_direct_slots_[ai].child_slot)
       continue;
     all_aggregates_direct_ = false;
-    if (ChildStage(ai)) continue;
+    if (ChildStage(ai) ||
+        (child_stages_ && child_stages_->keys[ai] != SIZE_MAX))
+      continue;
     if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
         agg->Child() != nullptr && BytecodeEnabled()) {
       agg_direct_slots_[ai].volatile_child = ContainsVolatileCall(agg->Child());
@@ -4267,7 +4288,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   last_reported_peak_bytes_ = 0;
   total_input_rows_ = 0;
   lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
-  group_agg_jit_batches_ = fused_child_batches_ = 0;
+  group_agg_jit_batches_ = fused_child_batches_ = shared_key_reads_ = 0;
   compact_merge_width_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   filtered_input_rows_ = 0;
@@ -4413,6 +4434,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
     fused_child_batches_ += workers_[wi]->fused_child_batches_;
+    shared_key_reads_ += workers_[wi]->shared_key_reads_;
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
     lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
     if (workers_[wi]->partition_.Partitioned()) {
@@ -4762,7 +4784,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       auto result = group_key_programs_[k]->Evaluate(
           input, input_schema_, batch_threshold_, batch_early_threshold_,
           key_jit_batches_);
-      if (!result.HasValue()) return demote();
+      if (!result.HasValue()) {
+        if (BatchExpression::MustAbort(result.GetStatus()))
+          return result.GetStatus();
+        return demote();
+      }
       compact_key_eval_cols_[k] = result.MoveValue();
       col_ptr = &compact_key_eval_cols_[k];
     }
@@ -4850,6 +4876,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       col = AggregateInputView::Borrow(input.ColumnAt(cslot));
       v.is_physical_col = true;
+    } else if (child_stages_ && child_stages_->keys[a] != SIZE_MAX) {
+      // These are the original evaluated values, before key canonicalization.
+      // Computed keys on selected input have already demoted above.
+      const auto key = child_stages_->keys[a];
+      if (key >= ng || group_key_slots_[key] || input_has_sel) return demote();
+      col = AggregateInputView::Borrow(*key_cols[key]);
+      v.is_physical_col = false;
+      ++shared_key_reads_;
     } else {
       auto result =
           EvaluateChild(ctx, a, input, children, compact_eval_cols_[a]);
@@ -7808,6 +7842,8 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (lamb_agg_batches_)
       out << " [lamb_agg_batches=" << lamb_agg_batches_
           << " lamb_agg_jit_attempts=" << lamb_agg_jit_attempts_ << "]";
+    if (shared_key_reads_)
+      out << " [lamb_agg_key_reads=" << shared_key_reads_ << "]";
     if (fused_child_batches_)
       out << " [lamb_agg_fused_batches=" << fused_child_batches_
           << " outputs=" << child_stages_->unique.size() << "]";

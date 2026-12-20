@@ -689,13 +689,15 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
        domain = reduce->spec->group_domain, rows = reduce->input_rows,
        explain = reduce->spec->explain, row_map = agg.inputs.front().Rows(),
        weight = agg.inputs.front().Multiplicity(bindings->use), bindings,
-       children = reduce->child_stages, input_slots = std::move(input_slots),
+       children = reduce->child_stages, keys = reduce->key_stages,
+       input_slots = std::move(input_slots),
        hint = reduce->topk_hint](vector<Expression> groups,
                                  vector<Expression> owners, Expression having) {
         auto sink =
             make_shared<OocGroupAggSink>(input_schema, std::move(groups),
                                          std::move(owners), agg_schema, label);
-        sink->BindReduction(row_map, weight, bindings, children, input_slots);
+        sink->BindReduction(row_map, weight, bindings, children, input_slots,
+                            keys);
         sink->SetGroupEstimate(domain, rows);
         if (hint) sink->SetTopKHint(*hint);
         sink->SetExplainHeader(explain);

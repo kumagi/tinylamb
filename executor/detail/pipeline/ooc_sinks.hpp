@@ -346,7 +346,8 @@ class OocGroupAggSink final : public PipelineSink {
   void BindReduction(HighRows rows, HighMultiplicity multiplicity,
                      std::shared_ptr<const StateBindings> bindings,
                      std::span<const LambProjectionStage::Item> children = {},
-                     std::span<const size_t> input_slots = {});
+                     std::span<const size_t> input_slots = {},
+                     std::span<const LambProjectionStage::Item> keys = {});
   void SetGroupEstimate(size_t domain, size_t rows);
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
@@ -591,7 +592,7 @@ class OocGroupAggSink final : public PipelineSink {
                                              ChildBatch& batch,
                                              ColumnVector& scratch);
   uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{},
-      fused_child_batches_{};
+      fused_child_batches_{}, shared_key_reads_{};
   size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BatchExpression>> agg_child_programs_;

@@ -95,6 +95,10 @@
 
 [PassingRows.Batch](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `published` と `commit_or_replay` は、決定的な行単位の選択・射影を仮実行し、成功したバッチだけを公開して SQL エラー時に元の演算子順で再実行すると、先に全行を選択してから射影する評価と一致することを示す。射影を行内の単一関数として扱う。複数列の先頭エラーは ProjectionReplay の検証範囲で、資源不足・キャンセルはこのモデルから除く。`HighProgramTest.FilterProductFeedsSharedProjectionRootsOnPassingRows` は起動行数の前後、重複行、行位置、予約拒否、失敗時の出力・観測行数の保持を検査する。`PassingRowReplayReportsLaterFilterFailureFirst` は先頭行の射影のゼロ除算より後続行のフィルタの乗算オーバーフローを優先することをパイプラインで確認する。
 
+### LN-08 の先行検証　グループキーと集約引数
+
+[KeyOperand.share_key](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は、キー評価が成功した行で引数も同じ生値を返すという前提から、再評価を省いても状態遷移とエラーが一致することを示す。`folded_key_counterexample` は正規化後のキーの一致だけでは不十分な例を与える。C++ の束縛が前提を満たすことは別途 [ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions](../../executor/high_ir_test.cpp) で検査する。候補番号の破損、定数の再束縛、NULL、重複、強制退避、未使用列を含む物理プランを対象にする。
+
 ### W0 で固定する数値回帰
 
 - `M = INT64_MAX` とする。`[M, 1, -1]` の SUM は M になる。64 bit で失った値を後から拡幅する実装を拒否する。
