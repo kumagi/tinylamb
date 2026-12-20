@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -1550,6 +1551,15 @@ void HighProgram::BindInstructions() {
       BindGroupKeys(*bindings, n, input);
       auto reduce = std::make_shared<LambReduction>();
       reduce->spec = n.ReduceSpec();
+      // A refreshed group estimate is local to this binding. Other consumers
+      // may share the imported spec and its pre-filter allocation hint.
+      const auto& groups = cardinality_[index];
+      if (groups.basis == LambCardinality::Basis::kDerived && groups.rows &&
+          *groups.rows > reduce->spec->group_domain) {
+        auto local = std::make_shared<LambReduceSpec>(*reduce->spec);
+        local->group_domain = *groups.rows;
+        reduce->spec = std::move(local);
+      }
       reduce->input_rows = rows.rows.value_or(0);
       const auto& spec = *reduce->spec;
       const bool compound =
@@ -1827,10 +1837,59 @@ void LambEditor::Changed() {
   analyses_ = {};
 }
 
+namespace {
+// Follow only direct key references to a distribution refreshed in this
+// revision. Trace each consumer independently, including permuted projections.
+std::optional<size_t> RefinedGroups(const HighProgram::Tail& nodes,
+                                    const LambEditor::FilterInputs& refreshed,
+                                    const LambOp& reduce) {
+  const auto spec = reduce.ReduceSpec();
+  if (refreshed.empty() || spec->having || spec->case_insensitive) return {};
+  size_t source = reduce.inputs.front().producer;
+  std::vector<size_t> keys;
+  for (const auto& group : spec->groups) {
+    auto slot = high_detail::ResolveColumnExprOffset(nodes[source].schema,
+                                                     group.expression);
+    if (!slot) return {};
+    keys.push_back(*slot);
+  }
+  while (true) {
+    const auto& n = nodes[source];
+    if (n.op != HighOp::kMap && n.op != HighOp::kAlias) break;
+    source = n.inputs.front().producer;
+    const auto& input = nodes[source].schema;
+    if (n.op == HighOp::kAlias) {
+      if (input.ColumnCount() != n.schema.ColumnCount()) return {};
+      continue;
+    }
+    for (auto& key : keys) {
+      if (key >= n.columns.size()) return {};
+      auto slot = high_detail::ResolveColumnExprOffset(
+          input, n.columns[key].expression);
+      if (!slot) return {};
+      key = *slot;
+    }
+  }
+  auto it = refreshed.find(source);
+  if (it == refreshed.end()) return {};
+  const auto& stats = it->second;
+  for (size_t key : keys) {
+    const auto& c = stats.Column(key);
+    if (c.Unmeasured() || (c.NonNullCount() && !c.Distinct())) return {};
+  }
+  const double groups = std::ceil(stats.EstimateDistinctRows(keys));
+  if (!std::isfinite(groups) || groups <= 0) return {};
+  return groups >= static_cast<double>(stats.Rows())
+             ? stats.Rows()
+             : static_cast<size_t>(groups);
+}
+}  // namespace
+
 std::span<const LambCardinality> LambEditor::Cardinalities() {
   if (!status_.ok()) return {};
   if (analyses_.cardinality) return *analyses_.cardinality;
   auto& facts = analyses_.cardinality.emplace(nodes_.size());
+  FilterInputs refreshed;
   using Basis = LambCardinality::Basis;
   for (size_t i = 0; i < nodes_.size(); ++i) {
     const auto& n = nodes_[i];
@@ -1899,16 +1958,20 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
             // Never reuse its old coefficient for a different predicate.
             out.rows.reset();
             out.basis = Basis::kUnknown;
-            if (!n.predicate) {
-              preserve();
-            } else if (auto it = filter_inputs_.find(i);
-                       it != filter_inputs_.end() && in.rows &&
-                       *in.rows == it->second.Rows() &&
-                       n.schema.ColumnCount() == it->second.Columns()) {
-              const auto rows = it->second.Filter(n.schema, n.predicate).Rows();
-              if (rows) {
-                out.rows = rows;
-                out.basis = Basis::kDerived;
+            if (!n.predicate) preserve();
+            if (auto it = filter_inputs_.find(i);
+                it != filter_inputs_.end() && in.rows && *in.rows &&
+                *in.rows == it->second.Rows() &&
+                n.schema.ColumnCount() == it->second.Columns()) {
+              auto stats = n.predicate
+                               ? it->second.Filter(n.schema, n.predicate)
+                               : it->second;
+              if (stats.Rows()) {
+                if (n.predicate) {
+                  out.rows = stats.Rows();
+                  out.basis = Basis::kDerived;
+                }
+                refreshed.emplace(i, std::move(stats));
               }
             }
           }
@@ -1917,8 +1980,13 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
           if (n.ReduceSpec()->groups.empty()) {
             out.upper_bound = 1;
             if (!n.ReduceSpec()->having) exact(1);
-          } else
+          } else {
             out.upper_bound = in.upper_bound;
+            if (auto groups = RefinedGroups(nodes_, refreshed, n)) {
+              out.rows = groups;
+              out.basis = Basis::kDerived;
+            }
+          }
           break;
         case HighOp::kUnnest:
           if (in.KnownEmpty()) exact(0);

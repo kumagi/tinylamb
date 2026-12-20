@@ -3752,6 +3752,99 @@ TEST(HighProgramTest, ResidualUsesOnlyIndependentSelectivity) {
   EXPECT_EQ(program.Cardinality(2).basis, LambCardinality::Basis::kDerived);
 }
 
+TEST(HighProgramTest, RemovedPredicateRefreshesGroupedDomainsAcrossMaps) {
+  const auto schema = Input("t")->GetSchema();
+  StreamingStatsCollector collector(schema);
+  for (int i = 0; i < 100; ++i)
+    collector.AddRow(
+        Row({i % 2 ? Value(1) : Value(), Value(5), Value(i % 10)}));
+  TableStatistics stats(schema);
+  stats.Assign(100, collector.FinishStats());
+  const Schema keys(
+      "p", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  HighProgram::Tail nodes(7);
+  nodes[0].op = HighOp::kDelta;
+  nodes[0].schema = schema;
+  nodes[0].label = "recursive";
+  auto condition =
+      BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(5)));
+  for (size_t i : {1U, 2U}) {
+    nodes[i].op = HighOp::kFilter;
+    nodes[i].schema = schema;
+    nodes[i].inputs = {{i - 1, {}, {}}};
+    nodes[i].predicate = condition;
+    nodes[i].planned_rows = i == 1 ? 100 : 2;
+  }
+  nodes[3].op = HighOp::kMap;
+  nodes[3].schema = keys;
+  nodes[3].inputs = {{2, {}, {}}};
+  nodes[3].columns.emplace_back("a", ColumnValueExp("t.x"));
+  nodes[3].columns.emplace_back("b", ColumnValueExp("t.k"));
+  nodes[4].op = HighOp::kAlias;
+  nodes[4].schema = keys;
+  nodes[4].attrs = std::make_shared<HighSource>();
+  nodes[4].inputs = {{3, {}, {}}};
+  auto spec = std::make_shared<LambReduceSpec>();
+  spec->groups.emplace_back("a", ColumnValueExp("p.a"));
+  spec->groups.emplace_back("b", ColumnValueExp("p.b"));
+  spec->group_domain = 2;
+  nodes[5].op = HighOp::kReduce;
+  nodes[5].inputs = {{4, {}, {}}};
+  nodes[5].attrs = spec;
+  nodes[5].schema = keys;
+  nodes[5].planned_rows = 2;
+  nodes[6] = nodes[5];
+  auto having = std::make_shared<LambReduceSpec>(*spec);
+  having->having = ConstantValueExp(Value(true));
+  nodes[6].attrs = having;
+
+  auto high = LambEditor(nodes, {{2, stats}}).Finish();
+
+  ASSERT_SUCCESS(high.GetStatus());
+  ASSERT_EQ(high.Cardinality(4).rows, 100U);
+  // ceil(10 * sqrt(2)), including the NULL group in k.
+  EXPECT_EQ(high.Cardinality(5).rows, 15U);
+  EXPECT_EQ(high.Cardinality(5).basis, LambCardinality::Basis::kDerived);
+  EXPECT_EQ(high.Instructions()[5].Reduction()->input_rows, 100U);
+  EXPECT_EQ(high.Instructions()[5].ReduceSpec()->group_domain, 15U);
+  EXPECT_EQ(spec->group_domain, 2U);
+  EXPECT_EQ(high.Cardinality(6).rows, 2U);
+
+  LambEditor rebound(nodes, {{2, stats}});
+  ASSERT_SUCCESS(rebound.ReplaceOperand({3, 0}, 1));
+  const auto fresh = std::move(rebound).Finish();
+  ASSERT_SUCCESS(fresh.GetStatus());
+  EXPECT_FALSE(fresh.Cardinality(5).rows);
+  EXPECT_EQ(fresh.Instructions()[5].ReduceSpec()->group_domain, 0U);
+
+  auto unknown =
+      LambEditor(nodes, {{2, Input("t")->GetStats().ScaleToRows(100)}})
+          .Finish();
+  ASSERT_SUCCESS(unknown.GetStatus());
+  EXPECT_EQ(unknown.Cardinality(5).rows, 2U);
+
+  auto residual =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(4)));
+  nodes[2].predicate =
+      BinaryExpressionExp(condition, BinaryOperation::kAnd, residual);
+  const auto filtered = stats.Filter(schema, residual);
+  auto partial = LambEditor(nodes, {{2, stats}}).Finish();
+  ASSERT_SUCCESS(partial.GetStatus());
+  ASSERT_LT(filtered.Rows(), 100U);
+  EXPECT_EQ(partial.Cardinality(4).rows, filtered.Rows());
+  EXPECT_EQ(
+      partial.Cardinality(5).rows,
+      static_cast<size_t>(std::ceil(filtered.EstimateDistinctRows({2, 0}))));
+
+  nodes[2].predicate = residual;
+  auto selective = LambEditor(nodes, {{2, stats}}).Finish();
+  ASSERT_SUCCESS(selective.GetStatus());
+  EXPECT_EQ(selective.Cardinality(4).rows, 2U);
+  EXPECT_EQ(selective.Cardinality(5).rows, 2U);
+}
+
 TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {
   HighProgram::Tail nodes(3);
   nodes[0].op = HighOp::kDelta;
@@ -5050,8 +5143,10 @@ TEST(HighProgramTest, TopKTracesKeysAcrossLiteralAndAliasProjections) {
     return ImportHigh(std::make_shared<TopNPlan>(
         aliases,
         std::vector<TopNKey>{
-            {.expression = ColumnValueExp(order), .ascending = false},
-            {.expression = ColumnValueExp("key")}},
+            {.expression = ColumnValueExp(order),
+             .ascending = false,
+             .nulls_first = std::nullopt},
+            {.expression = ColumnValueExp("key"), .nulls_first = std::nullopt}},
         3, 2));
   };
 
