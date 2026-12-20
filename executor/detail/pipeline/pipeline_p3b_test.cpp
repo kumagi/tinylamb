@@ -28,6 +28,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -55,6 +56,77 @@
 namespace tinylamb {
 namespace {
 using namespace pipeline_p3b_test;
+
+TEST(PipelineP3bTest, ArrayAggRetainsTemporalDomainsThroughWindowSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_array_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Value zoned("2024-01-02 12:34:56+00");
+  const Expression arg = ColumnValueExp("v");
+  const AggregateExpression agg(AggregationType::kArrayAgg, arg);
+  const auto call =
+      MakeWindowCall("ARRAY_AGG", {arg},
+                     {{.expression = ColumnValueExp("k"), .ascending = true}},
+                     WindowFrameUnit::kRows,
+                     {.type = WindowFrameBoundType::kUnboundedPreceding},
+                     {.type = WindowFrameBoundType::kCurrentRow}, true);
+  const std::vector<NamedExpression> outputs{{"a", call}};
+  const std::vector<std::pair<std::string, Value>> cases{
+      {"DATE", Value::DateFromDays(1)},
+      {"TIME", Value("12:34:56")},
+      {"DATETIME", Value("2024-01-02 12:34:56")},
+      {"TIMESTAMP", zoned},
+      {"INTERVAL", Value("0-0 0 1:2:3").WithInterval()},
+      {"STRING", zoned}};
+  for (const auto& [name, value] : cases) {
+    SCOPED_TRACE(name);
+    const auto col = Column::OfRuntimeSqlTypeName(name);
+    ASSERT_TRUE(col);
+    const Schema schema("w", {Column("k", ValueType::kInt64),
+                              col->Projected(ColumnName("", "v")),
+                              Column("pad", ValueType::kVarChar)});
+    const Schema result =
+        schema + Schema("out", {Column("a", ValueType::kArray)});
+    std::vector<Row> rows;
+    for (int i = 0; i < 32; ++i)
+      rows.push_back(
+          Row({Value(i), i ? value : Value(), Value(std::string(1024, 'p'))}));
+
+    relational_detail::AggregateAccumulator group(&agg, &schema);
+    ASSERT_EQ(group.Add(value), Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(Value, aggregated, group.TryFinish());
+    std::vector<Value> frames;
+    ASSERT_EQ(relational_detail::ComputeOneWindow(
+                  reader, call->AsWindowFunctionCallExpression(), rows, schema,
+                  nullptr, {}, &frames),
+              Status::kSuccess);
+    const TestKnobsGuard budget(16ULL << 10, true);
+    auto sink = std::make_shared<OocWindowSink>(schema, result, outputs, false,
+                                                true, 16ULL << 10);
+    Status status;
+    PipelineExecutionMetrics metrics;
+    const auto spilled =
+        ExecuteSink(result, rows, sink, &status, &metrics, &reader);
+
+    ASSERT_TRUE(aggregated.IsArray());
+    EXPECT_EQ(aggregated.ArrayElementSqlType(), name);
+    ASSERT_EQ(status, Status::kSuccess);
+    ASSERT_EQ(spilled.size(), rows.size());
+    ASSERT_EQ(frames.size(), rows.size());
+    EXPECT_GT(metrics.ooc.spill_bytes, 0U);
+    for (const auto& row : spilled) {
+      const size_t k = row[0].AsInt64();
+      ASSERT_LT(k, frames.size());
+      ASSERT_TRUE(frames[k].IsArray());
+      ASSERT_TRUE(row[3].IsArray());
+      EXPECT_EQ(frames[k].ArrayElementSqlType(), name);
+      EXPECT_EQ(row[3].ArrayElementSqlType(), name);
+      EXPECT_EQ(row[3].ArrayElements(), frames[k].ArrayElements());
+    }
+  }
+  ASSERT_EQ(reader.Abort(), Status::kSuccess);
+  db->DeleteAll();
+}
 
 TEST(PipelineP3bTest, OocWindowSkewPartitionStreamingAndRejectsNonStreaming) {
   const std::string prefix = "p3b_win_" + RandomString();

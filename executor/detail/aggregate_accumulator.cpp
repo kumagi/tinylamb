@@ -79,7 +79,7 @@ T& EnsurePtr(std::unique_ptr<T>& ptr) {
 bool OrderByLess(const Value& a, const Value& b) {
   return CompareForOrderBy(a, b) < 0;
 }
-const Value* FirstNonNull(const VV& vs) {
+const Value* FirstNonNull(std::span<const Value> vs) {
   const auto it = rg::find_if(vs, [](const Value& v) { return !v.IsNull(); });
   return it == vs.end() ? nullptr : &*it;
 }
@@ -660,7 +660,8 @@ StatusOr<Value> FinishColdState(auto& cold, AT type, int64_t n) {
       std::string et = (cold.elem_type_.empty() && first != nullptr)
                            ? RuntimeElementSqlType(*first)
                            : cold.elem_type_;
-      if (et == "STRING" && first != nullptr && first->type == kVarChar &&
+      if (cold.elem_type_.empty() && et == "STRING" && first != nullptr &&
+          first->type == kVarChar &&
           LooksLikeZonedTimestampText(first->value.varchar_value)) {
         et = "TIMESTAMP";
       }
@@ -797,6 +798,33 @@ void CollectAggregates(const Expression& expression,
   }
 }
 
+std::string ArrayAggElementSqlType(const Expression& arg, const Schema& schema,
+                                   std::span<const Value> values) {
+  // A text Value cannot distinguish TIME, DATETIME, TIMESTAMP and STRING.
+  // Inspect the declared input even when the frame has non-NULL elements.
+  const Value* first = FirstNonNull(values);
+  if (first && (first->type != kVarChar || first->IsInterval()))
+    return RuntimeElementSqlType(*first);
+  if (arg) {
+    const Column col = ProjectionExpressionColumn("", arg, schema);
+    if (col.Type() == kVarChar &&
+        (col.GetCivilKind() != CivilKind::kNone ||
+         col.GetTextDomain() == TextDomain::kTimestamp || col.IsInterval()))
+      return col.RuntimeSqlTypeName();
+    if (!first) {
+      if (arg->Type() == TypeTag::kCastExp)
+        return arg->AsCastExpression().TargetTypeName();
+      if (col.Type() == kInt64 && col.IsUnsigned()) return "UINT64";
+      if (col.Type() == kArray && !values.empty())
+        return col.RuntimeSqlTypeName();
+      if (auto t = ElementSqlTypeName(col.Type()); !t.empty())
+        return std::string(t);
+    }
+  }
+  if (first) return RuntimeElementSqlType(*first);
+  return values.empty() ? "" : "INT64";
+}
+
 Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
                              const Schema* input_schema) {
   Shape shape;
@@ -809,24 +837,18 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
   shape.resolved_element_type = agg->ArrayElementSqlType();
   if (shape.resolved_element_type.empty() && agg->Child() != nullptr &&
       OneOf(t, kApproxQuantiles, kArrayAgg)) {
-    if (t == kArrayAgg && agg->Child()->Type() == TypeTag::kCastExp) {
+    static const Schema kEmpty;
+    const auto& schema = input_schema != nullptr ? *input_schema : kEmpty;
+    if (t == kArrayAgg) {
       shape.resolved_element_type =
-          agg->Child()->AsCastExpression().TargetTypeName();
+          ArrayAggElementSqlType(agg->Child(), schema);
     } else {
-      static const Schema kEmpty;
-      const Column col = ProjectionExpressionColumn(
-          "", agg->Child(), input_schema != nullptr ? *input_schema : kEmpty);
+      const Column col = ProjectionExpressionColumn("", agg->Child(), schema);
       const TextDomain dom = col.GetTextDomain();
-      const ValueType ct = col.Type();
-      shape.resolved_element_type =
-          t == kApproxQuantiles ? (dom == TextDomain::kString      ? "STRING"
-                                   : dom == TextDomain::kTimestamp ? "TIMESTAMP"
-                                                                   : "")
-          : (ct == kInt64 && col.IsUnsigned())   ? "UINT64"
-          : (ct == kVarChar && col.IsInterval()) ? "INTERVAL"
-          : (ct == kVarChar && dom == TextDomain::kTimestamp)
-              ? "TIMESTAMP"
-              : std::string(ElementSqlTypeName(ct));
+      shape.resolved_element_type = dom == TextDomain::kString ? "STRING"
+                                    : dom == TextDomain::kTimestamp
+                                        ? "TIMESTAMP"
+                                        : "";
     }
   }
   shape.sum_is_uint64 = t == kSum && shape.resolved_element_type == "UINT64";

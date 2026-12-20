@@ -1984,48 +1984,9 @@ class SlidingMinMax {
 [[nodiscard]] std::string InferWindowArrayElementType(
     const WindowFunctionCallExpression& window, const Schema& input_schema,
     std::span<const Value> values) {
-  for (const Value& value : values) {
-    if (!value.IsNull()) {
-      std::string t = ElementSqlTypeForWindowArray(value);
-      if (!t.empty()) {
-        return t;
-      }
-      break;
-    }
-  }
-  if (!window.args.empty() && window.args[0] != nullptr) {
-    if (window.args[0]->Type() == TypeTag::kCastExp) {
-      std::string target = window.args[0]->AsCastExpression().TargetTypeName();
-      if (!target.empty()) {
-        return target;
-      }
-    } else {
-      const Column col = relational_detail::ProjectionExpressionColumn(
-          "", window.args[0], input_schema);
-      switch (col.Type()) {
-        case VT::kInt64:
-          return col.IsUnsigned() ? "UINT64" : "INT64";
-        case VT::kDouble:
-          return "FLOAT64";
-        case VT::kVarChar:
-          if (col.IsInterval()) {
-            return "INTERVAL";
-          }
-          return col.GetTextDomain() == TextDomain::kTimestamp ? "TIMESTAMP"
-                                                               : "STRING";
-        case VT::kArray:
-          return "ARRAY<INT64>";
-        default: {
-          if (const std::string_view sql_name = ElementSqlTypeName(col.Type());
-              !sql_name.empty()) {
-            return std::string(sql_name);
-          }
-          break;
-        }
-      }
-    }
-  }
-  return "INT64";
+  return relational_detail::ArrayAggElementSqlType(
+      window.args.empty() ? Expression{} : window.args.front(), input_schema,
+      values);
 }
 
 void AppendStringAggText(const Value& element, std::string* out) {

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -149,6 +150,11 @@ struct ApproxQuantilesKll {
   std::vector<std::vector<Value>> levels;
   std::vector<uint8_t> level_parity;
 };
+
+// Window frames can supply runtime values. An empty span resolves the
+// declared type alone for binding a group accumulator.
+std::string ArrayAggElementSqlType(const Expression& arg, const Schema& schema,
+                                   std::span<const Value> values = {});
 
 struct AggregateAccumulator {
   struct Shape {
