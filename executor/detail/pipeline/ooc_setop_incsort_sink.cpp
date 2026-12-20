@@ -1721,32 +1721,7 @@ void IncrementalSortSource::DumpExplain(std::ostream& out, int indent) const {
   DumpStreamChain(out, indent + 2, true, upstream_source_, upstream_ops_);
 }
 
-// --- 5. IndexSkipScanSource & MinMaxIndexSource ---
-
-IndexSkipScanSource::IndexSkipScanSource(
-    std::shared_ptr<PipelineSource> inner_source, OpVec ops, Schema schema)
-    : inner_source_(std::move(inner_source)),
-      ops_(std::move(ops)),
-      schema_(std::move(schema)) {}
-
-Status IndexSkipScanSource::Open(PipelineContext* ctx) {
-  return OpenStreamChain(ctx, inner_source_, ops_);
-}
-
-StatusOr<bool> IndexSkipScanSource::NextBatch(PipelineContext* ctx,
-                                              DataChunk* out, size_t max_rows) {
-  bool eof = false;
-  return PullStreamChunk(ctx, inner_source_.get(), ops_, out, max_rows, &eof);
-}
-
-void IndexSkipScanSource::Explain(std::ostream& out, int indent) const {
-  DumpExplain(out, indent);
-}
-
-void IndexSkipScanSource::DumpExplain(std::ostream& out, int indent) const {
-  out << Pad(indent) << "IndexSkipScan\n";
-  DumpStreamChain(out, indent + 2, true, inner_source_, ops_);
-}
+// --- 5. MinMaxIndexSource ---
 
 MinMaxIndexSource::MinMaxIndexSource(
     std::shared_ptr<PipelineSource> child_source, OpVec ops, Schema out_schema,

@@ -316,20 +316,6 @@ TEST_F(SelectRewritesTest,
   }
 }
 
-TEST_F(SelectRewritesTest, TryNarrowCteBodyPushesOuterBoundsIntoCte) {
-  auto stmt = ParseSelect(
-      "WITH cte AS (SELECT id, price FROM items) "
-      "SELECT c.id FROM cte c WHERE c.price >= 150");
-  ASSERT_NE(stmt, nullptr);
-  auto it = stmt->WithQueries().find("cte");
-  ASSERT_NE(it, stmt->WithQueries().end());
-  SelectStatement body = *it->second;
-  EXPECT_EQ(body.WhereClause(), nullptr);
-
-  EXPECT_TRUE(TryNarrowCteBody(&body, *stmt, {"c"}));
-  EXPECT_NE(body.WhereClause(), nullptr);
-}
-
 TEST_F(SelectRewritesTest, ReduceGroupByFunctionalDependenciesDropsNonPkCols) {
   auto stmt =
       ParseSelect("SELECT id, name, SUM(price) FROM items GROUP BY id, name");
@@ -2422,6 +2408,319 @@ TEST_F(SelectRewritesTest, DelimJoinUnnestsGroupedHavingExistsAndNotExists) {
   EXPECT_EQ(not_exists_rows[0], Value(int64_t{2}));
   EXPECT_EQ(not_exists_rows[1], Value(int64_t{3}));
   EXPECT_TRUE(not_exists_rows[2].IsNull());
+}
+
+TEST_F(SelectRewritesTest,
+       MergeCompatibleUnionBranchesRespectsCacheReplayAndCollation) {
+  for (const char* sql : {
+           "CREATE TABLE r8_a (k INT64);",
+           "INSERT INTO r8_a VALUES (1), (2);",
+           "CREATE TABLE r8_ci (s STRING COLLATE 'und:ci');",
+           "INSERT INTO r8_ci VALUES ('a');",
+           "CREATE TABLE r8_f (x DOUBLE);",
+           "INSERT INTO r8_f VALUES (0.0);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_vals = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Value> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(row[0]);
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // Disjoint followed by identical literals must not replay merged plan.
+  const std::string q_diff =
+      "SELECT k FROM r8_a WHERE k = 1 UNION ALL SELECT k FROM r8_a WHERE k = 2";
+  const std::string q_same =
+      "SELECT k FROM r8_a WHERE k = 1 UNION ALL SELECT k FROM r8_a WHERE k = 1";
+  const auto diff_rows = run_vals(q_diff);
+  ASSERT_EQ(diff_rows.size(), 2U);
+  const auto same_rows = run_vals(q_same);
+  ASSERT_EQ(same_rows.size(), 2U);
+  EXPECT_EQ(same_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(same_rows[1], Value(int64_t{1}));
+
+  // Reverse order as well.
+  const auto same_rows2 = run_vals(q_same);
+  ASSERT_EQ(same_rows2.size(), 2U);
+  const auto diff_rows2 = run_vals(q_diff);
+  ASSERT_EQ(diff_rows2.size(), 2U);
+
+  // Case-insensitive collation: 'a' and 'A' match the same row, not disjoint.
+  const std::string q_ci =
+      "SELECT s FROM r8_ci WHERE s = 'a' UNION ALL "
+      "SELECT s FROM r8_ci WHERE s = 'A'";
+  auto ci_parsed = ParseSelect(q_ci);
+  ASSERT_NE(ci_parsed, nullptr);
+  EXPECT_FALSE(MergeCompatibleUnionBranches(ci_parsed.get(), *ctx_));
+  const auto ci_rows = run_vals(q_ci);
+  ASSERT_EQ(ci_rows.size(), 2U);
+
+  // -0.0 and 0.0 are equal in SQL, not disjoint.
+  const std::string q_zero =
+      "SELECT x FROM r8_f WHERE x = 0.0 UNION ALL "
+      "SELECT x FROM r8_f WHERE x = -0.0";
+  auto zero_parsed = ParseSelect(q_zero);
+  ASSERT_NE(zero_parsed, nullptr);
+  EXPECT_FALSE(MergeCompatibleUnionBranches(zero_parsed.get(), *ctx_));
+  const auto zero_rows = run_vals(q_zero);
+  ASSERT_EQ(zero_rows.size(), 2U);
+}
+
+TEST_F(SelectRewritesTest,
+       ParenthesizedJoinDerivedNullProjectionAndSampledOuterPrefix) {
+  for (const char* sql : {
+           "CREATE TABLE p03_a (k INT64);",
+           "CREATE TABLE p03_b (k INT64);",
+           "CREATE TABLE p03_c (k INT64);",
+           "CREATE TABLE p03_empty (k INT64);",
+           "INSERT INTO p03_a VALUES (1), (2);",
+           "INSERT INTO p03_b VALUES (1);",
+           "INSERT INTO p03_c VALUES (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_rows = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // R1: a LEFT JOIN (b JOIN c ON b.k = c.k) ON a.k = b.k
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, p03_b.k, p03_c.k "
+        "FROM p03_a LEFT JOIN (p03_b JOIN p03_c ON p03_b.k = p03_c.k) "
+        "ON p03_a.k = p03_b.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_TRUE(rows[1][2].IsNull());
+  }
+
+  // R1 with empty right subtree.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, p03_b.k, p03_empty.k "
+        "FROM p03_a LEFT JOIN (p03_b JOIN p03_empty ON p03_b.k = p03_empty.k) "
+        "ON p03_a.k = p03_b.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_TRUE(rows[0][1].IsNull());
+    EXPECT_TRUE(rows[1][1].IsNull());
+  }
+
+  // R2: non-null-preserving projection on null-supplying side of LEFT JOIN.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, d.flag, d.nz "
+        "FROM p03_a LEFT JOIN "
+        "(SELECT k, 1 AS flag, COALESCE(k, 99) AS nz FROM p03_b) d "
+        "ON p03_a.k = d.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_TRUE(rows[1][2].IsNull());
+  }
+
+  // R2 flipped: RIGHT JOIN with non-null-preserving derived on left.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, d.flag "
+        "FROM (SELECT k, 1 AS flag FROM p03_b) d RIGHT JOIN p03_a "
+        "ON p03_a.k = d.k ORDER BY p03_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_TRUE(rows[1][1].IsNull());
+  }
+
+  // F1: sampled prefix of 2+ tables before LEFT JOIN.
+  {
+    const auto rows = run_rows(
+        "SELECT p03_a.k, p03_b.k, p03_c.k "
+        "FROM p03_a TABLESAMPLE SYSTEM (100 PERCENT) "
+        "JOIN p03_b ON p03_a.k = p03_b.k "
+        "LEFT JOIN p03_c ON p03_c.k = p03_a.k");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+  }
+}
+
+TEST_F(SelectRewritesTest,
+       DecorrelationPreservesWindowOrderUnionQualifyAndProjectionSafety) {
+  for (const char* sql : {
+           "CREATE TABLE p04_a (k INT64);",
+           "CREATE TABLE p04_b (k INT64);",
+           "CREATE TABLE p04_d (k INT64);",
+           "CREATE TABLE p04_n (k INT64);",
+           "CREATE TABLE p04_e (k INT64);",
+           "INSERT INTO p04_a VALUES (1), (2);",
+           "INSERT INTO p04_b VALUES (1);",
+           "INSERT INTO p04_d VALUES (2);",
+           "INSERT INTO p04_n VALUES (1), (NULL);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_rows = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // R3: WHERE EXISTS must filter BEFORE Window evaluation.
+  {
+    const auto rows = run_rows(
+        "SELECT k, ROW_NUMBER() OVER(ORDER BY k DESC) AS rn "
+        "FROM p04_a WHERE EXISTS (SELECT 1 FROM p04_b WHERE p04_b.k = "
+        "p04_a.k)");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+  }
+
+  // R4: EXISTS with UNION ALL must not drop second branch.
+  {
+    const auto rows = run_rows(
+        "SELECT p04_a.k FROM p04_a WHERE EXISTS ("
+        "  SELECT k FROM p04_b WHERE p04_b.k = p04_a.k "
+        "  UNION ALL "
+        "  SELECT k FROM p04_d WHERE p04_d.k = p04_a.k"
+        ") ORDER BY p04_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  }
+
+  // R5: EXISTS with QUALIFY must not drop QUALIFY filter.
+  {
+    const auto rows = run_rows(
+        "SELECT p04_a.k FROM p04_a WHERE EXISTS ("
+        "  SELECT k FROM p04_b WHERE p04_b.k = p04_a.k "
+        "  QUALIFY ROW_NUMBER() OVER(ORDER BY k) = 2"
+        ")");
+    EXPECT_TRUE(rows.empty());
+  }
+
+  // Projection division-by-zero must not fire on rows rejected by EXISTS.
+  {
+    const auto rows = run_rows(
+        "SELECT 1 / (k - 2) FROM p04_a "
+        "WHERE EXISTS (SELECT 1 FROM p04_b WHERE p04_b.k = p04_a.k)");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(double{-1.0}));
+  }
+
+  // Empty set & NOT IN with NULL.
+  {
+    const auto empty_rows = run_rows(
+        "SELECT k FROM p04_a "
+        "WHERE EXISTS (SELECT 1 FROM p04_e WHERE p04_e.k = p04_a.k)");
+    EXPECT_TRUE(empty_rows.empty());
+
+    const auto not_in_null =
+        run_rows("SELECT k FROM p04_a WHERE k NOT IN (SELECT k FROM p04_n)");
+    EXPECT_TRUE(not_in_null.empty());
+  }
+}
+
+TEST_F(SelectRewritesTest, TableSamplePreservesGroupByAndHaving) {
+  for (const char* sql : {
+           "CREATE TABLE p05_a (k INT64);",
+           "INSERT INTO p05_a VALUES (1), (2), (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_vals = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Value> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(row[0]);
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // R6: GROUP BY + HAVING over TABLESAMPLE.
+  const auto having_rows = run_vals(
+      "SELECT k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "GROUP BY k HAVING COUNT(*) > 1");
+  ASSERT_EQ(having_rows.size(), 1U);
+  EXPECT_EQ(having_rows[0], Value(int64_t{1}));
+
+  // R6 without HAVING: duplicates must still be grouped.
+  const auto grouped_rows = run_vals(
+      "SELECT k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "GROUP BY k ORDER BY k");
+  ASSERT_EQ(grouped_rows.size(), 2U);
+  EXPECT_EQ(grouped_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(grouped_rows[1], Value(int64_t{2}));
 }
 
 }  // namespace

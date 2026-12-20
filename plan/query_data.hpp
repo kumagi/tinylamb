@@ -141,6 +141,18 @@ struct QueryData {
     Expression on_condition{};
   };
   std::vector<OuterJoinEdge> outer_joins_;
+  // Explicit join subtree for parenthesized joins (e.g. `a LEFT JOIN (b JOIN
+  // c)`). Leaf nodes have left == nullptr && right == nullptr and index into
+  // `from_`. Join nodes have join_kind: 0=LEFT, 1=RIGHT, 2=FULL, 3=INNER,
+  // 4=CROSS.
+  struct JoinTreeNode {
+    size_t from_index{0};
+    uint8_t join_kind{4};
+    Expression on_condition{};
+    std::shared_ptr<JoinTreeNode> left;
+    std::shared_ptr<JoinTreeNode> right;
+  };
+  std::shared_ptr<JoinTreeNode> join_tree_;
   // Lifted CTE layer (M4): shared eager cells and opaque recursive leaves
   // keyed by FROM-alias. Empty for statements without lifted CTEs. Plans
   // embedding eager cells must never enter the plan cache (rows are data);

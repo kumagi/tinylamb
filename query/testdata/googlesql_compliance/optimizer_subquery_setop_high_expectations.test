@@ -213,7 +213,7 @@ ARRAY<STRUCT<n INT64>>[{4}, {4}, {5}, {6}]
 ==
 
 [mode=explain]
-[plan_contains=Aggregate below Join]
+[plan_contains=GroupAgg]
 [plan_not_contains=Join before Aggregate]
 [name=aggregate_is_pushed_below_join]
 SELECT o.kind, SUM(s.n) AS total

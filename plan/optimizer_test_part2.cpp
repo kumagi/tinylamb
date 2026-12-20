@@ -1930,6 +1930,60 @@ TEST_F(OptimizerTest, BytesColumnSelfPredicateAndCutConnectedHyperedge) {
 
   EXPECT_FALSE(hyper_memo.CutConnected(0b001ULL, 0b011ULL));
   EXPECT_TRUE(hyper_memo.CutConnected(0b001ULL, 0b111ULL));
+  EXPECT_EQ(hyper_memo.NeighborBits(0b001ULL, 0b011ULL), 0ULL);
+  EXPECT_FALSE(hyper_memo.InducedSubgraphConnected(0b011ULL));
+  EXPECT_TRUE(hyper_memo.InducedSubgraphConnected(0b111ULL));
+  EXPECT_FALSE(hyper_memo.HasBinarySpanningGraph());
+}
+
+TEST_F(OptimizerTest, FourTableBinaryPlusTernaryHyperedgePlansAndExecutes) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    for (const char* name : {"F2A", "F2B", "F2C", "F2D"}) {
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          rs_->CreateTable(writer,
+                           Schema(name, {Column("k", ValueType::kInt64)})));
+      if (std::string_view(name) == "F2A") {
+        ASSERT_TRUE(
+            tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).HasValue());
+        ASSERT_TRUE(
+            tbl.Insert(writer.txn_, Row({Value(int64_t{2})})).HasValue());
+      } else if (std::string_view(name) == "F2D") {
+        ASSERT_TRUE(
+            tbl.Insert(writer.txn_, Row({Value(int64_t{2})})).HasValue());
+      } else {
+        ASSERT_TRUE(
+            tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).HasValue());
+      }
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("F2A", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("F2B", "k")));
+  const Expression hyper_acd = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("F2A", "k")),
+                          BinaryOperation::kAdd,
+                          ColumnValueExp(ColumnName("F2C", "k"))),
+      BinaryOperation::kEquals, ColumnValueExp(ColumnName("F2D", "k")));
+  QueryData q{{"F2A", "F2B", "F2C", "F2D"},
+              BinaryExpressionExp(eq_ab, BinaryOperation::kAnd, hyper_acd),
+              {NamedExpression("k", ColumnValueExp(ColumnName("F2A", "k")))}};
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  Executor exec = plan->EmitExecutor(ctx);
+  Row row;
+  std::vector<Value> vals;
+  while (exec->Next(&row, nullptr)) {
+    vals.push_back(row[0]);
+    row = Row();
+  }
+  ASSERT_EQ(vals.size(), 1U);
+  EXPECT_EQ(vals[0], Value(int64_t{1}));
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 TEST_F(OptimizerTest, LimitOverSortAndProductBuildLeftContracts) {

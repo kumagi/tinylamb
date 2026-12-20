@@ -3,6 +3,7 @@
 #define TINYLAMB_LIMIT_PLAN_HPP
 
 #include <cstddef>
+#include <optional>
 
 #include "plan/plan.hpp"
 #include "table/table_statistics.hpp"
@@ -40,7 +41,10 @@ class LimitPlan final : public PlanBase {
   }
   [[nodiscard]] const Schema& GetSchema() const override;
   [[nodiscard]] const TableStatistics& GetStats() const override {
-    return src_->GetStats();
+    if (!stats_.has_value()) {
+      stats_ = src_->GetStats().ScaleToRows(EmitRowCount());
+    }
+    return *stats_;
   }
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
@@ -86,6 +90,7 @@ class LimitPlan final : public PlanBase {
   size_t limit_count_;
   size_t limit_offset_;
   size_t prior_offset_{0};
+  mutable std::optional<TableStatistics> stats_;
 };
 
 }  // namespace tinylamb

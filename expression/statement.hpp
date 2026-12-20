@@ -132,6 +132,7 @@ struct SelectSource {
   std::string offset_alias;
   bool is_lateral{false};
   bool from_nested_join{false};
+  std::vector<SelectSource> nested_sources;
   std::vector<std::string> using_columns;
   std::optional<TableSampleSpec> sample;
   std::optional<VectorSearchSpec> vector_search;
@@ -839,7 +840,11 @@ class SelectStatement : public Statement {
       emit_e(src.join_condition);
       emit_e(src.unnest);
       str(src.offset_alias);
-      s << src.is_lateral << src.from_nested_join << ';';
+      s << src.is_lateral << src.from_nested_join;
+      if (!src.nested_sources.empty()) {
+        s << "[nested:" << src.nested_sources.size() << "]";
+      }
+      s << ';';
       for (const std::string& col : src.using_columns) {
         str(col);
       }

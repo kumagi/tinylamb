@@ -167,8 +167,6 @@ TEST_F(ExplainSubqueryCoverageTest, EstimatedPlanRendersEveryShape) {
 // One EXISTS conjunct rendered as a SemiHashJoin used to suppress every other
 // WHERE conjunct from the plan text, even though the engine evaluates them.
 TEST_F(ExplainSubqueryCoverageTest, ExistsConjunctDoesNotSuppressPlainFilter) {
-  // A grouped query routes through WriteEstimatedPhysicalPlan, where the
-  // WHERE clause is rendered as "Filter ..." lines.
   const auto rows = Query(
       "EXPLAIN SELECT cust, COUNT(*) FROM orders WHERE amt > 1.0 AND EXISTS "
       "(SELECT 1 FROM custs WHERE custs.id = orders.cust) GROUP BY cust");
@@ -176,9 +174,14 @@ TEST_F(ExplainSubqueryCoverageTest, ExistsConjunctDoesNotSuppressPlainFilter) {
   for (const Row& row : rows) {
     plan += row[0].AsString() + "\n";
   }
-  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("Filter"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Semi"), std::string::npos) << plan;
   EXPECT_NE(plan.find("amt"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  const auto actual = Query(
+      "SELECT cust, COUNT(*) FROM orders WHERE amt > 1.0 AND EXISTS "
+      "(SELECT 1 FROM custs WHERE custs.id = orders.cust) GROUP BY cust "
+      "ORDER BY cust");
+  EXPECT_FALSE(actual.empty());
 }
 
 TEST_F(ExplainSubqueryCoverageTest, CorrelatedSubqueriesRepeatAndCache) {

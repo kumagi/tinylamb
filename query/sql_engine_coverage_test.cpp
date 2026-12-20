@@ -277,7 +277,10 @@ TEST_F(SqlEngineCoverageTest, PrimaryKeyDefinitionCreatesUniqueIndex) {
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("group_keys=id"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("__tinylamb_grp_0 AS id, __tinylamb_agg_0 AS payload"),
+            std::string::npos)
+      << plan;
 }
 
 TEST_F(SqlEngineCoverageTest, NullableUniqueDoesNotProveGroupDependency) {
@@ -335,7 +338,10 @@ TEST_F(SqlEngineCoverageTest,
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("group_keys=id"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("__tinylamb_grp_0 AS id, __tinylamb_agg_0 AS payload"),
+            std::string::npos)
+      << plan;
 }
 
 // ------------------------------------------------------------- EXPLAIN ------

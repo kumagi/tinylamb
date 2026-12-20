@@ -41,6 +41,7 @@
 #include "expression/window_function_expression.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/value.hpp"
@@ -973,9 +974,30 @@ bool FlattenOneDerivedSource(Stmt* outer, size_t index, Txn& ctx) {
   for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
     hidden.insert(Low(base_schema.GetColumn(i).Name().name));
   }
+  auto is_null_preserving = [](auto& self, const Expr& e) -> bool {
+    if (!e) {
+      return false;
+    }
+    if (IsCol(e)) {
+      return true;
+    }
+    if (e->Type() == TT::kCastExp) {
+      return self(self, e->AsCastExpression().Child());
+    }
+    if (e->Type() == TT::kUnaryExp) {
+      const auto& u = e->AsUnaryExpression();
+      return (u.Op() == UO::kMinus || u.Op() == UO::kNot) &&
+             self(self, u.Child());
+    }
+    return false;
+  };
   ExprMap outputs;
   for (const auto& item : *inner_items) {
     if (item.name.empty() || !IsSafeScalarItem(item.expression)) {
+      return false;
+    }
+    if (where_to_on &&
+        !is_null_preserving(is_null_preserving, item.expression)) {
       return false;
     }
     auto rb = rebind_inner(item.expression);
@@ -2234,23 +2256,61 @@ bool MergeCompatibleUnionBranches(Stmt* outer, Txn& ctx) {
     }
   }
   if (all_all) {
-    std::unordered_map<Str, vector<optional<Value>>> by_col;
+    auto tbl = ctx.GetTable(hs.table);
+    if (!tbl.HasValue()) {
+      return false;
+    }
+    const Schema& schema = tbl.Value()->GetSchema();
+    const Str eff = SourceEffectiveName(hs);
+    auto col_offset = [&](const CN& cn) -> int {
+      if (!cn.schema.empty() && !IdEq(cn.schema, eff) &&
+          !IdEq(cn.schema, hs.table)) {
+        return -1;
+      }
+      return schema.Offset(CN("", cn.name));
+    };
+    auto is_comparable_scalar = [](const Column& col, const Value& v) -> bool {
+      if (v.IsNull() || v.type != col.Type() ||
+          v.IsUnsigned() != col.IsUnsigned() || col.IsInterval() ||
+          col.GetTextDomain() != TextDomain::kUnspecified ||
+          col.GetCivilKind() != CivilKind::kNone) {
+        return false;
+      }
+      switch (col.Type()) {
+        case VT::kInt64:
+        case VT::kDouble:
+        case VT::kVarChar:
+        case VT::kBytes:
+        case VT::kDate:
+        case VT::kNumeric:
+          return true;
+        default:
+          return false;
+      }
+    };
+    std::unordered_map<size_t, vector<optional<Value>>> by_col;
     for (const auto* p : parts) {
       if (ContainsParameterSlot(p->WhereClause())) {
         return false;
       }
-      std::unordered_map<Str, optional<Value>> cs;
+      std::unordered_map<size_t, optional<Value>> cs;
       for (const auto& c : SplitConjuncts(p->WhereClause())) {
         const CN* cn = nullptr;
         BO op{};
         const Value* v = nullptr;
-        if (MatchColConst(c, &cn, &op, &v) && op == BO::kEquals &&
-            !v->IsNull()) {
-          cs.emplace(Low(cn->name), *v);
+        if (MatchColConst(c, &cn, &op, &v) && op == BO::kEquals) {
+          const int off = col_offset(*cn);
+          if (off >= 0 && is_comparable_scalar(
+                              schema.GetColumn(static_cast<size_t>(off)), *v)) {
+            cs.emplace(static_cast<size_t>(off), *v);
+          }
         } else if (c && c->Type() == TT::kUnaryExp &&
                    c->AsUnaryExpression().Op() == UO::kIsNull &&
                    IsCol(c->AsUnaryExpression().Child())) {
-          cs.emplace(Low(Col(c->AsUnaryExpression().Child()).name), nullopt);
+          const int off = col_offset(Col(c->AsUnaryExpression().Child()));
+          if (off >= 0) {
+            cs.emplace(static_cast<size_t>(off), nullopt);
+          }
         }
       }
       for (const auto& [k, v] : cs) {
@@ -2258,18 +2318,29 @@ bool MergeCompatibleUnionBranches(Stmt* outer, Txn& ctx) {
       }
     }
     const bool disjoint = rg::any_of(by_col, [&](const auto& kv) {
+      const size_t off = kv.first;
       const auto& vs = kv.second;
       if (vs.size() != parts.size()) {
         return false;
       }
+      const Column& col = schema.GetColumn(off);
+      const Collation col_coll = CollationOf(col.GetCollation());
       for (size_t i = 0; i < vs.size(); ++i) {
         for (size_t j = i + 1; j < vs.size(); ++j) {
           if (!vs[i] || !vs[j]) {
             if (vs[i].has_value() == vs[j].has_value()) {
               return false;
             }
-          } else if (vs[i]->type != vs[j]->type || *vs[i] == *vs[j]) {
-            return false;
+          } else {
+            const Collation c_i = CollationOf(*vs[i]);
+            const Collation c_j = CollationOf(*vs[j]);
+            if ((c_i != Collation::kNone && c_i != col_coll) ||
+                (c_j != Collation::kNone && c_j != col_coll)) {
+              return false;
+            }
+            if (CompareUnderCollation(*vs[i], *vs[j], col_coll) == 0) {
+              return false;
+            }
           }
         }
       }
@@ -2912,147 +2983,6 @@ bool FlattenDerivedSources(Stmt* outer, Txn& ctx, const LiftedCtes* lifted) {
     }
   }
   return changed;
-}
-
-bool TryNarrowCteBody(Stmt* body, const Stmt& outer,
-                      const vector<Str>& site_aliases) {
-  if ((body == nullptr) || site_aliases.empty() ||
-      body->Sources().size() != 1 || body->WithTies() ||
-      !IsSimpleBlock(*body) ||
-      !IsPlainTableSource(body->Sources().front(), false, false, true) ||
-      body->Sources().front().join_type != JT::kCross ||
-      rg::any_of(body->SelectList(),
-                 [](const auto& it) { return ContainsStar(it.expression); })) {
-    return false;
-  }
-  std::unordered_map<Str, CN> out_to_base;
-  for (const auto& it : body->SelectList()) {
-    if (!it.name.empty() && IsCol(it.expression)) {
-      out_to_base.emplace(Low(it.name), Col(it.expression));
-    }
-  }
-  if (out_to_base.empty()) {
-    return false;
-  }
-  struct ColBounds {
-    bool usable{true};
-    optional<Value> lo, hi, eq;
-  };
-  struct Site {
-    bool dead{false};
-    std::unordered_map<Str, ColBounds> cols;
-  };
-  std::unordered_map<Str, size_t> sidx;
-  for (size_t i = 0; i < site_aliases.size(); ++i) {
-    sidx.emplace(Low(site_aliases[i]), i);
-  }
-  vector<Site> sites(site_aliases.size());
-  for (const auto& conj : SplitConjuncts(outer.WhereClause())) {
-    const CN* cn = nullptr;
-    BO op{};
-    const Value* val = nullptr;
-    if (!MatchColConst(conj, &cn, &op, &val) || val->IsNull()) {
-      continue;
-    }
-    auto sit = sidx.find(Low(cn->schema));
-    if (sit == sidx.end() || sites[sit->second].dead) {
-      continue;
-    }
-    const Str key = Low(cn->name);
-    if (!out_to_base.contains(key)) {
-      continue;
-    }
-    auto& b = sites[sit->second].cols[key];
-    if (!b.usable) {
-      continue;
-    }
-    if (op == BO::kEquals) {
-      if (!b.eq) {
-        b.eq = *val;
-      } else if (b.eq->type != val->type) {
-        b = {.usable = false, .lo = {}, .hi = {}, .eq = {}};
-      } else if (!(*b.eq == *val)) {
-        sites[sit->second].dead = true;
-        sites[sit->second].cols.clear();
-      }
-      continue;
-    }
-    const bool is_lo = op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
-    auto& slot = is_lo ? b.lo : b.hi;
-    if (slot && slot->type != val->type) {
-      b = {.usable = false, .lo = {}, .hi = {}, .eq = {}};
-    } else if (!slot || (is_lo ? (*slot < *val) : (*val < *slot))) {
-      slot = *val;
-    }
-  }
-  ExprVec injected;
-  for (const auto& [out, bcol] : out_to_base) {
-    bool all_lo = true, all_hi = true, all_eq = true, usable = true,
-         live = false;
-    optional<Value> lo, hi, eq;
-    auto merge = [](bool& all, optional<Value>& acc, const optional<Value>& cur,
-                    auto&& pick) {
-      if (!cur || (acc && acc->type != cur->type)) {
-        all = false;
-      } else if (!acc) {
-        acc = cur;
-      } else {
-        pick(*acc, *cur, all);
-      }
-    };
-    for (const auto& s : sites) {
-      if (s.dead) {
-        continue;
-      }
-      live = true;
-      auto it = s.cols.find(out);
-      if (it == s.cols.end() || !it->second.usable) {
-        all_lo = all_hi = all_eq = false;
-        if (it != s.cols.end()) {
-          usable = false;
-        }
-        continue;
-      }
-      merge(all_lo, lo, it->second.lo, [](Value& a, const Value& c, bool&) {
-        if (c < a) {
-          a = c;
-        }
-      });
-      merge(all_hi, hi, it->second.hi, [](Value& a, const Value& c, bool&) {
-        if (a < c) {
-          a = c;
-        }
-      });
-      merge(all_eq, eq, it->second.eq, [](Value& a, const Value& c, bool& ok) {
-        if (!(a == c)) {
-          ok = false;
-        }
-      });
-    }
-    if (!live || !usable) {
-      continue;
-    }
-    auto emit_b = [&](BO op, const Value& v) {
-      injected.push_back(BinExp(ColumnValueExp(bcol), op, ConstantValueExp(v)));
-    };
-    if (all_eq && eq) {
-      emit_b(BO::kEquals, *eq);
-      continue;
-    }
-    if (all_lo && lo) {
-      emit_b(BO::kGreaterThanEquals, *lo);
-    }
-    if (all_hi && hi) {
-      emit_b(BO::kLessThanEquals, *hi);
-    }
-  }
-  if (injected.empty()) {
-    return false;
-  }
-  auto cs = SplitConjuncts(body->WhereClause());
-  cs.insert(cs.end(), injected.begin(), injected.end());
-  body->SetWhereClause(CombineConjuncts(cs));
-  return true;
 }
 
 namespace {

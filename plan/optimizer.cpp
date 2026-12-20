@@ -41,8 +41,10 @@
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -528,14 +530,19 @@ bool ProvenBySnapshot(const Table& outer, int o_off, std::string_view o_phys,
 }
 
 bool ProvenByFk(const Column& oc, const Str& o_rel, const Str& o_name,
-                const Str& i_rel, std::string_view i_phys, const Table& i_tbl,
-                const Str& i_name, const Exprs& conjs) {
+                const Str& /*i_rel*/, std::string_view i_phys,
+                const Table& i_tbl, const Str& i_name, const Exprs& conjs) {
   Str ref_tbl;
   Strs ref_cols;
   if (!ParseForeignKeyReference(oc.GetConstraint(), &ref_tbl, &ref_cols) ||
-      ref_cols.size() != 1 || ref_cols.front() != i_name ||
-      (ref_tbl != i_rel && ref_tbl != i_phys &&
-       ref_tbl != i_tbl.GetSchema().Name())) {
+      ref_cols.size() != 1 || ref_cols.front() != i_name) {
+    return false;
+  }
+  const std::string_view catalog_name = i_tbl.GetSchema().Name();
+  const bool matches_catalog = !catalog_name.empty()
+                                   ? (ref_tbl == catalog_name)
+                                   : (!i_phys.empty() && ref_tbl == i_phys);
+  if (!matches_catalog) {
     return false;
   }
   return oc.IsNotNull() || rg::any_of(conjs, [&](const Expr& c) {
@@ -543,7 +550,13 @@ bool ProvenByFk(const Column& oc, const Str& o_rel, const Str& o_name,
              return false;
            }
            const Col& t = ColOf(UnOf(c).Child());
-           return t.name == o_name && (t.schema.empty() || t.schema == o_rel);
+           if (t.name != o_name) {
+             return false;
+           }
+           if (!t.schema.empty()) {
+             return t.schema == o_rel;
+           }
+           return FindBareCol(i_tbl, o_name) == nullptr;
          });
 }
 
@@ -552,7 +565,10 @@ bool CheckUniqueJoinPair(const Table& dt, const Str& dn, const Table& kt,
                          int* k_off = nullptr, const Column** k_out = nullptr) {
   const Column* dc = FindBareCol(dt, dn, d_off);
   const Column* kc = FindBareCol(kt, kn, k_off);
-  if (dc == nullptr || kc == nullptr ||
+  if (dc == nullptr || kc == nullptr || dc->Type() != kc->Type() ||
+      dc->IsUnsigned() != kc->IsUnsigned() ||
+      dc->IsInterval() != kc->IsInterval() ||
+      dc->GetTextDomain() != kc->GetTextDomain() ||
       dc->GetCollation() != kc->GetCollation() ||
       CollationOf(dc->GetCollation()) == Collation::kCaseInsensitive ||
       !IsUniqueOrPk(*dc)) {
@@ -1178,13 +1194,33 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
     return ((IsUn(a, o1) && IsUn(b, o2)) || (IsUn(a, o2) && IsUn(b, o1))) &&
            SamePrintedExpression(UnOf(a).Child(), UnOf(b).Child());
   };
-  const auto same_set = [](const InExpression& l, const InExpression& r) {
-    return l.list_.size() == r.list_.size() &&
-           rg::all_of(l.list_, [&](const Expr& a) {
-             return rg::any_of(r.list_, [&](const Expr& b) {
-               return IsConst(a) && IsConst(b) && ValOf(a) == ValOf(b);
-             });
-           });
+  const auto in_subset = [&sc](const InExpression& sub_in,
+                               const InExpression& sup_in) {
+    if (sub_in.list_.empty() || sup_in.list_.empty()) {
+      return false;
+    }
+    Collation coll = Collation::kNone;
+    if (IsCol(sub_in.child_)) {
+      const int off = sc.Offset(ColOf(sub_in.child_));
+      if (off >= 0) {
+        coll =
+            CollationOf(sc.GetColumn(static_cast<size_t>(off)).GetCollation());
+      }
+    }
+    return rg::all_of(sub_in.list_, [&](const Expr& a) {
+      if (!IsConst(a) || ValOf(a).IsNull()) {
+        return false;
+      }
+      return rg::any_of(sup_in.list_, [&](const Expr& b) {
+        if (!IsConst(b) || ValOf(b).IsNull()) {
+          return false;
+        }
+        const Value& va = ValOf(a);
+        const Value& vb = ValOf(b);
+        return va.type == vb.type && va.IsUnsigned() == vb.IsUnsigned() &&
+               CompareUnderCollation(va, vb, coll) == 0;
+      });
+    });
   };
   for (size_t i = 0; i < conjs.size(); ++i) {
     const auto li = ExtractIn(conjs[i]);
@@ -1194,7 +1230,8 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
           opp(conjs[i], conjs[j], UO::kIsNull, UO::kIsNotNull) ||
           (ri && li->second != ri->second &&
            SamePrintedExpression(li->first->child_, ri->first->child_) &&
-           same_set(*li->first, *ri->first))) {
+           in_subset(li->second ? *ri->first : *li->first,
+                     li->second ? *li->first : *ri->first))) {
         return False();
       }
     }
@@ -1495,8 +1532,16 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       grouped_exists || rg::none_of(sub.SelectList(), [](const Named& i) {
         return rd::ContainsAggregate(i.expression);
       });
-  if (!sub.WithQueries().empty() || !having_ok || !limit_ok ||
-      sub.Offset() != 0 || sub.Sources().empty() || (exists && qe.Test()) ||
+  if (!sub.WithQueries().empty() || !sub.UnionAll().empty() ||
+      sub.GetSetOperationTree() != nullptr || sub.Qualify() != nullptr ||
+      rg::any_of(sub.SelectList(),
+                 [](const Named& i) {
+                   return rd::TreeContainsWindowCall(i.expression);
+                 }) ||
+      sub.IsGroupAll() || sub.IsGroupByAll() || sub.HasDistinctOn() ||
+      sub.WithTies() || (!exists && !sub.GroupBy().empty()) || !having_ok ||
+      !limit_ok || sub.Offset() != 0 || sub.Sources().empty() ||
+      (exists && qe.Test()) ||
       (!exists && (sub.SelectList().size() != 1 ||
                    !IsCol(sub.SelectList().front().expression))) ||
       !select_agg_ok) {
@@ -1509,6 +1554,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   Exprs jconds;
   for (const SelectSource& src : sub.Sources()) {
     if (src.query != nullptr || src.sample.has_value() ||
+        src.unnest != nullptr || src.is_lateral || src.from_nested_join ||
+        !src.nested_sources.empty() || !src.using_columns.empty() ||
         src.join_type == JoinType::kLeft || src.join_type == JoinType::kRight ||
         src.join_type == JoinType::kFull) {
       return nullopt;
@@ -1678,8 +1725,25 @@ GroupId BuildOuterChain(cascades::Memo& memo, const QueryData& q,
                         const std::unordered_map<Str, GroupId>* leaves) {
   const size_t pc = q.outer_joins_.front().right_index;
   Strs cov(q.from_.begin(), q.from_.begin() + static_cast<std::ptrdiff_t>(pc));
-  GroupId acc =
-      leaves != nullptr ? leaves->at(cov.front()) : memo.EnsureGroup(cov);
+  GroupId acc = 0;
+  if (leaves != nullptr) {
+    acc = leaves->at(cov.front());
+    Strs pref{cov.front()};
+    for (size_t i = 1; i < pc; ++i) {
+      pref.push_back(cov[i]);
+      const GroupId r = leaves->at(cov[i]);
+      LE j = memo.NewJoin(acc, r);
+      const bool hp = j.predicate && *j.predicate;
+      j.operation = hp ? j.operation : Op::kCrossJoin;
+      acc = memo.EnsureDerivedGroup(
+          pref, "sample_outer_prefix|" + std::to_string(acc) + "|" +
+                    std::to_string(r) + "|" +
+                    (hp ? LenTag(ExprText(*j.predicate)) : Str("cross")));
+      memo.AddExpression(acc, std::move(j));
+    }
+  } else {
+    acc = memo.EnsureGroup(cov);
+  }
   size_t oi = 0;
   for (size_t fi = pc; fi < q.from_.size(); ++fi) {
     const Str& rn = q.from_[fi];
@@ -1786,8 +1850,48 @@ StatusOr<Plan> OptimizeNoFrom(const QueryData& q, const Nameds& exp_sel,
   return std::move(trace.plan);
 }
 
+GroupId BuildJoinTree(
+    cascades::Memo& memo, const QueryData& q,
+    const QueryData::JoinTreeNode& root,
+    const std::unordered_map<const QueryData::JoinTreeNode*, Expr>& on_map,
+    const std::unordered_map<Str, GroupId>* leaves) {
+  size_t seq = 0;
+  auto rec = [&](auto& self,
+                 const QueryData::JoinTreeNode& n) -> std::pair<GroupId, Strs> {
+    if (!n.left && !n.right) {
+      const Str& rel = q.from_.at(n.from_index);
+      const GroupId g =
+          leaves != nullptr ? leaves->at(rel) : memo.EnsureGroup({rel});
+      return {g, Strs{rel}};
+    }
+    auto [lg, lrels] = self(self, *n.left);
+    auto [rg, rrels] = self(self, *n.right);
+    Strs cov = std::move(lrels);
+    cov.insert(cov.end(), rrels.begin(), rrels.end());
+    const auto it = on_map.find(&n);
+    const Expr on = it != on_map.end() ? it->second : n.on_condition;
+    const Str tag = "join_tree|" + std::to_string(seq++) + "|" +
+                    std::to_string(static_cast<int>(n.join_kind));
+    const GroupId o = memo.EnsureDerivedGroup(cov, tag);
+    if (n.join_kind <= 2) {
+      memo.AddExpression(o,
+                         cascades::Memo::NewOuterJoin(lg, rg, on, n.join_kind));
+    } else if (n.join_kind == 3 && on) {
+      memo.AddExpression(o, memo.NewJoin(lg, rg, on));
+    } else {
+      memo.AddExpression(o,
+                         LE{.operation = Op::kCrossJoin, .children = {lg, rg}});
+    }
+    return {o, std::move(cov)};
+  };
+  return rec(rec, root).first;
+}
+
 GroupId BuildSampleRoot(cascades::Memo& memo, const QueryData& q,
-                        const Exprs& outer_ons, bool is_outer) {
+                        const Exprs& outer_ons,
+                        const std::unordered_map<const QueryData::JoinTreeNode*,
+                                                 Expr>& join_tree_ons,
+                        bool is_outer) {
   std::unordered_map<Str, GroupId> leaves;
   for (const Str& rel : q.from_) {
     const GroupId base = memo.EnsureGroup({rel});
@@ -1809,6 +1913,9 @@ GroupId BuildSampleRoot(cascades::Memo& memo, const QueryData& q,
     se.sample_with_weight = s->second.with_weight;
     se.sample_weight_alias = s->second.weight_alias;
     leaves[rel] = WrapUnary(memo, {rel}, "sample|" + rel, src, std::move(se));
+  }
+  if (q.join_tree_ != nullptr) {
+    return BuildJoinTree(memo, q, *q.join_tree_, join_tree_ons, &leaves);
   }
   if (is_outer) {
     return BuildOuterChain(memo, q, outer_ons, &leaves);
@@ -2054,7 +2161,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   const bool has_win = !win_specs.empty();
 
   // Skip join elimination while extracted $winN references are live.
-  if (q.samples_.empty() && !has_win) {
+  if (q.samples_.empty() && !has_win && q.join_tree_ == nullptr) {
     bool used_snap = false;
     auto elim =
         q.outer_joins_.empty()
@@ -2104,14 +2211,43 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(Expr, simp_pred, rw_bool(pred, true));
   pred = std::move(simp_pred);
 
-  const bool is_outer = !q.outer_joins_.empty();
-  const bool left_chain = LeftDeepLeftJoinSpine(q);
+  const bool has_join_tree = q.join_tree_ != nullptr;
+  const bool is_outer = !q.outer_joins_.empty() || has_join_tree;
+  const bool left_chain = !has_join_tree && LeftDeepLeftJoinSpine(q);
   Exprs outer_ons;
   for (const auto& edge : q.outer_joins_) {
     ASSIGN_OR_RETURN(Expr, on, rw_bool(edge.on_condition, true));
     outer_ons.push_back(std::move(on));
   }
-  if (is_outer && !SupportsOuterSlice(q, has_agg, pred, outer_ons, exp_sel)) {
+  std::unordered_map<const QueryData::JoinTreeNode*, Expr> join_tree_ons;
+  if (has_join_tree) {
+    if (has_agg || q.require_row_position_ || q.from_.size() < 2) {
+      return Status::kNotImplemented;
+    }
+    auto rw_tree = [&](auto& self, const QueryData::JoinTreeNode& n) -> Status {
+      if (!n.left && !n.right) {
+        return n.from_index < q.from_.size() ? Status::kSuccess
+                                             : Status::kInvalidArgument;
+      }
+      if (!n.left || !n.right || n.join_kind > 4) {
+        return Status::kInvalidArgument;
+      }
+      if (n.join_kind <= 2 && !n.on_condition) {
+        return Status::kNotImplemented;
+      }
+      if (n.on_condition) {
+        if (rd::TreeContainsWindowCall(n.on_condition)) {
+          return Status::kNotImplemented;
+        }
+        ASSIGN_OR_RETURN(Expr, on, rw_bool(n.on_condition, true));
+        join_tree_ons.emplace(&n, std::move(on));
+      }
+      RETURN_IF_FAIL(self(self, *n.left));
+      return self(self, *n.right);
+    };
+    RETURN_IF_FAIL(rw_tree(rw_tree, *q.join_tree_));
+  } else if (is_outer &&
+             !SupportsOuterSlice(q, has_agg, pred, outer_ons, exp_sel)) {
     return Status::kNotImplemented;
   }
   if (has_win && (has_agg || q.require_row_position_ ||
@@ -2191,35 +2327,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
     }
     for (auto& [spec, orig] : cands) {
-      bool all_cov = true;
-      for (const Expr& ok : spec.outer_keys) {
-        const Col& key = ColOf(ok);
-        const bool has_k = rg::any_of(proj_items, [&](const Named& i) {
-          return IsCol(i.expression) && ColOf(i.expression) == key &&
-                 (i.name.empty() || Col(i.name) == key);
-        });
-        if (!has_k && !has_agg) {
-          proj_items.emplace_back("", ok);
-          hid_semi = true;
-        }
-        all_cov = all_cov && (has_k || !has_agg);
-      }
-      for (const Col& key : spec.extra_outer_cols) {
-        const bool has_k = rg::any_of(proj_items, [&](const Named& i) {
-          return IsCol(i.expression) && ColOf(i.expression) == key &&
-                 (i.name.empty() || Col(i.name) == key);
-        });
-        if (!has_k && !has_agg) {
-          proj_items.emplace_back("", ColumnValueExp(key));
-          hid_semi = true;
-        }
-        all_cov = all_cov && (has_k || !has_agg);
-      }
-      if (all_cov) {
-        decorrs.push_back(std::move(spec));
-      } else {
-        kept.push_back(orig);
-      }
+      (void)orig;
+      decorrs.push_back(std::move(spec));
     }
     if (!decorrs.empty()) {
       eff_pred = And(kept);
@@ -2243,6 +2352,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   rg::for_each(win_specs, [&](const auto& s) { touch(s.call); });
   for (const auto& [_, smp] : q.samples_) {
     rg::for_each(smp.partition_by, touch);
+  }
+  for (const DecorrSpec& spec : decorrs) {
+    rg::for_each(spec.outer_keys, touch);
+    for (const Col& col : spec.extra_outer_cols) {
+      touched.insert(col);
+    }
+  }
+  for (const auto& [_, on_e] : join_tree_ons) {
+    touch(on_e);
   }
   touch(win_qual);
 
@@ -2391,11 +2509,14 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   log_prof("stats+schema+rewrites (pre memo.Build)");
   GroupId root = cascades::kInvalidGroup;
   if (!is_outer) {
-    root = memo.Build(q.from_, conjs);
+    ASSIGN_OR_RETURN(GroupId, built_root, memo.TryBuild(q.from_, conjs));
+    root = built_root;
   } else {
     ASSIGN_OR_RETURN(GroupId, unused, memo.TryBuild(q.from_, conjs));
     (void)unused;
-    root = BuildOuterChain(memo, q, outer_ons, nullptr);
+    root = has_join_tree
+               ? BuildJoinTree(memo, q, *q.join_tree_, join_tree_ons, nullptr)
+               : BuildOuterChain(memo, q, outer_ons, nullptr);
   }
   for (const auto& lf : lifted) {
     if (lf.expr.operation != Op::kScan && memo.ContainsRelation({lf.alias})) {
@@ -2415,7 +2536,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   memo.SetTableSchemas(schemas);
 
   if (!q.samples_.empty()) {
-    root = BuildSampleRoot(memo, q, outer_ons, is_outer);
+    root = BuildSampleRoot(memo, q, outer_ons, join_tree_ons, is_outer);
   } else if (!is_outer) {
     MarkProvenOneToOneJoins(q, ctx, memo, opts.allow_snapshot_proof_scans);
   }
@@ -2426,63 +2547,66 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   if (need_root_sel) {
     wrap("selection", {.operation = Op::kSelection, .predicate = eff_pred});
   }
-  if (has_win) {
-    Strs pord;
-    std::unordered_map<Str, Nameds> tgts;
-    std::unordered_map<Str, Exprs> pkeys;
-    for (const ExtractedWindow& s : win_specs) {
-      if (s.call->Type() != TT::kWindowFunctionExp) {
-        return Status::kNotImplemented;
+  const bool defer_post_where = !decorrs.empty();
+  if (!defer_post_where) {
+    if (has_win) {
+      Strs pord;
+      std::unordered_map<Str, Nameds> tgts;
+      std::unordered_map<Str, Exprs> pkeys;
+      for (const ExtractedWindow& s : win_specs) {
+        if (s.call->Type() != TT::kWindowFunctionExp) {
+          return Status::kNotImplemented;
+        }
+        const auto& call = s.call->AsWindowFunctionCallExpression();
+        Str sig = std::to_string(call.partition_by.size()) + ":";
+        for (const Expr& k : call.partition_by) {
+          sig += LenTag(ExprText(k));
+        }
+        if (!tgts.contains(sig)) {
+          pord.push_back(sig);
+          pkeys.emplace(sig, call.partition_by);
+        }
+        tgts[sig].emplace_back(s.output.name, s.call);
       }
-      const auto& call = s.call->AsWindowFunctionCallExpression();
-      Str sig = std::to_string(call.partition_by.size()) + ":";
-      for (const Expr& k : call.partition_by) {
-        sig += LenTag(ExprText(k));
+      for (const Str& sig : pord) {
+        wrap("window|" + sig, {.operation = Op::kWindow,
+                               .target_list = std::move(tgts[sig]),
+                               .partition_by = std::move(pkeys[sig])});
       }
-      if (!tgts.contains(sig)) {
-        pord.push_back(sig);
-        pkeys.emplace(sig, call.partition_by);
+    }
+    if (win_qual) {
+      wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
+    }
+    wrap(has_agg ? "aggregation" : "projection",
+         has_agg ? LE{.operation = Op::kAggregation,
+                      .target_list = proj_items,
+                      .grouping_sets = q.grouping_keys_}
+                 : LE{.operation = Op::kProjection, .target_list = proj_items});
+    if (q.distinct_ && !hid_semi) {
+      wrap("distinct", {.operation = Op::kDistinct});
+    }
+    if (valid_ord) {
+      Nameds keys;
+      for (const Expr& e : NormalizeOrdering(eff_order, proj_items)) {
+        keys.emplace_back("", e);
       }
-      tgts[sig].emplace_back(s.output.name, s.call);
+      const bool topn = q.limit_count_ != 0;
+      LE ord{.operation = topn ? Op::kTopN : Op::kSort,
+             .target_list = std::move(keys),
+             .sort_ascending = q.order_ascending_,
+             .sort_nulls_first = q.order_nulls_first_};
+      if (topn) {
+        ord.limit_count = q.limit_count_;
+        ord.limit_offset = q.limit_offset_;
+      }
+      wrap(topn ? "topn" : "sort", std::move(ord));
     }
-    for (const Str& sig : pord) {
-      wrap("window|" + sig, {.operation = Op::kWindow,
-                             .target_list = std::move(tgts[sig]),
-                             .partition_by = std::move(pkeys[sig])});
+    if ((q.limit_count_ != 0 || q.limit_offset_ != 0) &&
+        (!valid_ord || q.limit_count_ == 0)) {
+      wrap("limit", {.operation = Op::kLimit,
+                     .limit_count = q.limit_count_,
+                     .limit_offset = q.limit_offset_});
     }
-  }
-  if (win_qual) {
-    wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
-  }
-  wrap(has_agg ? "aggregation" : "projection",
-       has_agg ? LE{.operation = Op::kAggregation,
-                    .target_list = proj_items,
-                    .grouping_sets = q.grouping_keys_}
-               : LE{.operation = Op::kProjection, .target_list = proj_items});
-  if (q.distinct_ && !hid_semi) {
-    wrap("distinct", {.operation = Op::kDistinct});
-  }
-  if (valid_ord && (q.limit_count_ != 0 || decorrs.empty())) {
-    Nameds keys;
-    for (const Expr& e : NormalizeOrdering(eff_order, proj_items)) {
-      keys.emplace_back("", e);
-    }
-    const bool topn = q.limit_count_ != 0;
-    LE ord{.operation = topn ? Op::kTopN : Op::kSort,
-           .target_list = std::move(keys),
-           .sort_ascending = q.order_ascending_,
-           .sort_nulls_first = q.order_nulls_first_};
-    if (topn) {
-      ord.limit_count = q.limit_count_;
-      ord.limit_offset = q.limit_offset_;
-    }
-    wrap(topn ? "topn" : "sort", std::move(ord));
-  }
-  if ((q.limit_count_ != 0 || q.limit_offset_ != 0) &&
-      (!valid_ord || q.limit_count_ == 0)) {
-    wrap("limit", {.operation = Op::kLimit,
-                   .limit_count = q.limit_count_,
-                   .limit_offset = q.limit_offset_});
   }
 
   cascades::PhysicalProperties props;
@@ -2562,7 +2686,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
-  if (!has_agg) {
+  if (!defer_post_where && !has_agg) {
     const Schema& act = best->plan->GetSchema();
     bool same = proj_items.size() == act.ColumnCount();
     for (size_t i = 0; same && i < proj_items.size(); ++i) {
@@ -2708,6 +2832,59 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
+  if (defer_post_where) {
+    if (has_win) {
+      Strs pord;
+      std::unordered_map<Str, Nameds> tgts;
+      for (const ExtractedWindow& s : win_specs) {
+        if (s.call->Type() != TT::kWindowFunctionExp) {
+          return Status::kNotImplemented;
+        }
+        const auto& call = s.call->AsWindowFunctionCallExpression();
+        Str sig = std::to_string(call.partition_by.size()) + ":";
+        for (const Expr& k : call.partition_by) {
+          sig += LenTag(ExprText(k));
+        }
+        if (!tgts.contains(sig)) {
+          pord.push_back(sig);
+        }
+        tgts[sig].emplace_back(s.output.name, s.call);
+      }
+      for (const Str& sig : pord) {
+        const auto pol = WindowPolicyForRows(
+            static_cast<double>(best->plan->EmitRowCount()));
+        WrapPlan(best->plan, std::make_shared<WindowPlan>(
+                                 best->plan, std::move(tgts[sig]), pol));
+      }
+    }
+    if (win_qual) {
+      WrapPlan(best->plan, std::make_shared<SelectionPlan>(
+                               best->plan, win_qual, best->plan->GetStats()));
+    }
+    if (has_agg) {
+      AggregatePayload pl;
+      for (const Expr& gk : q.grouping_keys_) {
+        pl.group_keys.emplace_back(IsCol(gk) ? ColOf(gk).name : Str{}, gk);
+      }
+      pl.aggregates = proj_items;
+      pl.estimated_groups =
+          q.grouping_keys_.empty()
+              ? 1.0
+              : std::max(1.0, best->plan->EmitRowCount() * 0.5);
+      if (opts.operator_memory_budget_bytes > 0) {
+        pl.memory.memory_budget_bytes = opts.operator_memory_budget_bytes;
+      }
+      WrapPlan(best->plan,
+               std::make_shared<HashAggregatePlan>(best->plan, std::move(pl)));
+    } else {
+      WrapPlan(best->plan,
+               std::make_shared<ProjectionPlan>(best->plan, proj_items));
+    }
+    if (q.distinct_) {
+      WrapPlan(best->plan, std::make_shared<DistinctPlan>(best->plan));
+    }
+  }
+
   const bool def_sort = !decorrs.empty() && valid_ord;
   const auto wrap_sort = [&](const Nameds& items) {
     const Exprs es = NormalizeOrdering(eff_order, items);
@@ -2734,7 +2911,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   if (def_sort && (has_agg || hid_ord)) {
     wrap_sort(proj_items);
   }
-  if (!has_agg && (!decorrs.empty() || hid_ord)) {
+  if (!has_agg && hid_ord) {
     // Trim positionally so already-evaluated SELECT expressions do not rerun.
     const Schema& csc = best->plan->GetSchema();
     Nameds trim;
@@ -2743,12 +2920,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                         ColumnValueExp(csc.GetColumn(i).Name()));
     }
     WrapPlan(best->plan, std::make_shared<ProjectionPlan>(best->plan, trim));
-    if (q.distinct_ && hid_semi) {
-      WrapPlan(best->plan, std::make_shared<DistinctPlan>(best->plan));
-    }
-    if (def_sort && !hid_ord) {
-      wrap_sort(exp_sel);
-    }
+  }
+  if (def_sort && !has_agg && !hid_ord) {
+    wrap_sort(exp_sel);
   }
 
   if (opts.dump_memo) {

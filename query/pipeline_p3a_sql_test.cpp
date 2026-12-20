@@ -526,9 +526,8 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
   }
 
   const std::string explain_topn = ExplainText("EXPLAIN " + queries[0]);
-  EXPECT_NE(explain_topn.find("HashAggregate"), std::string::npos)
-      << explain_topn;
-  EXPECT_NE(explain_topn.find("TopN limit=15"), std::string::npos)
+  EXPECT_NE(explain_topn.find("GroupAgg"), std::string::npos) << explain_topn;
+  EXPECT_NE(explain_topn.find("TopN (limit=15"), std::string::npos)
       << explain_topn;
 }
 

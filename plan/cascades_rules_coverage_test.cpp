@@ -255,7 +255,8 @@ TEST_F(CascadesRulesCoverageTest, GroupedSqlSelectsHashAndStreamAlternatives) {
 
   const std::string hash_sql =
       "SELECT d4 AS g, COUNT(*) AS n, SUM(d1) AS total FROM Sc2 GROUP BY d4";
-  EXPECT_NE(Explain(hash_sql).find("HashAggregate"), std::string::npos);
+  EXPECT_NE(Explain(hash_sql).find("GroupAgg Aggregate strategy=hash"),
+            std::string::npos);
   const auto rows = Run(hash_sql);
   ASSERT_EQ(rows.size(), 4U);
   for (const Row& row : rows) {

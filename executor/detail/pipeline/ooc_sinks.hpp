@@ -1648,26 +1648,6 @@ class IncrementalSortSource final : public PipelineSource {
   TransactionContext* txn_{nullptr};
 };
 
-class IndexSkipScanSource final : public PipelineSource {
- public:
-  IndexSkipScanSource(std::shared_ptr<PipelineSource> inner_source,
-                      std::vector<std::shared_ptr<PipelineOperator>> ops,
-                      Schema schema);
-  Status Open(PipelineContext* ctx) override;
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override;
-  [[nodiscard]] std::string Describe() const override {
-    return "IndexSkipScan";
-  }
-  void Explain(std::ostream& out, int indent) const override;
-  void DumpExplain(std::ostream& out, int indent) const override;
-
- private:
-  std::shared_ptr<PipelineSource> inner_source_;
-  std::vector<std::shared_ptr<PipelineOperator>> ops_;
-  Schema schema_;
-};
-
 class MinMaxIndexSource final : public PipelineSource {
  public:
   MinMaxIndexSource(std::shared_ptr<PipelineSource> child_source,

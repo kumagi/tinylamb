@@ -1396,6 +1396,16 @@ Status AppendSources(const Node& node, JoinType incoming, Expression condition,
     }
     ASSIGN_OR_RETURN(const Node*, nested,
                      ReqChildAst(node, "Join", "empty parenthesized join"));
+    if (!sources->empty()) {
+      SelectSource nested_src;
+      nested_src.join_type = incoming;
+      nested_src.join_condition = std::move(condition);
+      nested_src.from_nested_join = true;
+      RETURN_IF_FAIL(AppendSources(*nested, JoinType::kCross, nullptr,
+                                   &nested_src.nested_sources));
+      sources->push_back(std::move(nested_src));
+      return Status::kSuccess;
+    }
     const size_t nested_begin = sources->size();
     RETURN_IF_FAIL(
         AppendSources(*nested, incoming, std::move(condition), sources));

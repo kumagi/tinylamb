@@ -347,17 +347,6 @@ TEST_F(SqlAuditRegressionTest, InvalidTimeZonesAreRejected) {
 TEST_F(SqlAuditRegressionTest, ExplainDoesNotInventUniqueEventId) {
   Rows("CREATE TABLE audit_events (event_id INT64)");
   Rows("INSERT INTO audit_events VALUES (1),(1)");
-  auto window = std::make_shared<WindowFunctionCallExpression>();
-  window->function = "ROW_NUMBER";
-  window->partition_by = {ColumnValueExp("event_id")};
-  SelectStatement statement({NamedExpression("rn", window)}, {"audit_events"},
-                            nullptr);
-  auto context = database_->BeginContext();
-  std::ostringstream estimate;
-  relational_detail::WriteEstimatedPhysicalPlan(context, statement, estimate,
-                                                0);
-  EXPECT_EQ(estimate.str().find("Project constant 1"), std::string::npos);
-  EXPECT_EQ(estimate.str().find("constant_partition=true"), std::string::npos);
   const auto plan = Rows(
       "EXPLAIN SELECT ROW_NUMBER() OVER (PARTITION BY event_id) FROM "
       "audit_events");

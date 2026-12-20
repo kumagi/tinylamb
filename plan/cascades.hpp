@@ -246,6 +246,7 @@ class Memo {
     return group < join_enumerated_.size() && join_enumerated_[group] != 0;
   }
   [[nodiscard]] bool JoinGraphConnected() const;
+  [[nodiscard]] bool HasBinarySpanningGraph() const;
   [[nodiscard]] bool HasColumnEqualityConjunct() const;
 
   void MarkProvenOneToOne(const std::string& outer, const std::string& inner,
@@ -724,6 +725,11 @@ class SearchEngine {
 
   void Explore(GroupId root);
   void SetStepBudget(size_t budget) { step_budget_ = budget; }
+  [[nodiscard]] size_t EffectiveStepBudget() const {
+    return effective_step_budget_ != 0 ? effective_step_budget_ : step_budget_;
+  }
+  [[nodiscard]] size_t ConsumedSteps() const { return steps_; }
+  [[nodiscard]] std::string TruncationReason() const;
   [[nodiscard]] bool BudgetExhausted() const { return budget_exhausted_; }
   [[nodiscard]] bool ExploreLimitReached() const {
     return explore_limit_reached_;
@@ -787,6 +793,7 @@ class SearchEngine {
   std::unordered_map<std::string, uint64_t> rule_attempt_nanos_;
   bool rule_stats_{false};
   size_t step_budget_{0};
+  size_t effective_step_budget_{0};
   size_t steps_{0};
   bool budget_exhausted_{false};
   bool explore_limit_reached_{false};

@@ -2083,7 +2083,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
             return false;
           }
           pp->PreferDynamicFilter(build_l);
-          cost = std::max(0.0, lr + rr + delta);
+          cost = std::max(0.0, cost + delta);
           return true;
         };
         const bool r_ann =
@@ -3269,16 +3269,16 @@ Alts ImplWindow(const RuleArgs& a) {
     return {};
   }
   const double rows = a.ch[0].estimated_rows;
-  const auto pol = WindowPolicyForRows(
-      rows,
-      c::EffectiveOperatorMemoryBudgetBytes(a.ctx,
-                                            kWindowDefaultMemoryBudgetBytes),
-      c::EffectiveEstimatedRowBytes(a.ctx, a.ch[0].plan->GetSchema(),
-                                    kWindowEstimatedRowBytes));
-  return One(
-      make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol),
-      SortCmpCost(rows) + SpillCost(c::OperatorCostKind::kSort, rows, pol),
-      rows);
+  const size_t budget_bytes = c::EffectiveOperatorMemoryBudgetBytes(
+      a.ctx, kWindowDefaultMemoryBudgetBytes);
+  const size_t row_bytes = c::EffectiveEstimatedRowBytes(
+      a.ctx, a.ch[0].plan->GetSchema(), kWindowEstimatedRowBytes);
+  const auto pol = WindowPolicyForRows(rows, budget_bytes, row_bytes);
+  const double spill = pol.memory_budget_bytes > 0
+                           ? SpillCost(c::OperatorCostKind::kSort, rows, pol)
+                           : 0.0;
+  return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol),
+             SortCmpCost(rows) + spill, rows);
 }
 Alts ImplDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();
@@ -3501,7 +3501,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       return alts;
     });
     addj("cross_join", d::CrossJoin(), [](const RA& a) {
-      return (a.m.JoinGraphConnected() && a.m.HasColumnEqualityConjunct())
+      return (a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct())
                  ? Alts{}
                  : JoinAlternatives(a.m, a.le.children[1], std::nullopt,
                                     a.ch[0], a.ch[1], a.ctx, false, false,
@@ -3520,7 +3520,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     addj("nested_loop_join", d::Join(), [](const RA& a) -> Alts {
       if ((!a.le.predicate || !*a.le.predicate ||
            IsConstTrue(*a.le.predicate)) &&
-          a.m.JoinGraphConnected() && a.m.HasColumnEqualityConjunct()) {
+          a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct()) {
         return {};
       }
       if (a.le.predicate && *a.le.predicate &&

@@ -32,8 +32,8 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/time_format.hpp"
-#include "common/set_operation.hpp"
 #include "common/scope_exit.hpp"
+#include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
@@ -2076,6 +2076,85 @@ Status PopulateFromSources(
     const vector<Expr>* slotted_joins = nullptr,
     vector<optional<TableSampleSpec>>* slotted_samples = nullptr,
     bool* outer_first = nullptr) {
+  auto has_nested_subtree = [](auto& self, const vector<SelSrc>& srcs) -> bool {
+    for (const SelSrc& src : srcs) {
+      if (!src.nested_sources.empty() || self(self, src.nested_sources)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (has_nested_subtree(has_nested_subtree, s.Sources())) {
+    unordered_set<string> seen;
+    auto join_kind_code = [](JoinType jt) -> uint8_t {
+      switch (jt) {
+        case JT::kLeft:
+          return 0;
+        case JT::kRight:
+          return 1;
+        case JT::kFull:
+          return 2;
+        case JT::kInner:
+          return 3;
+        case JT::kCross:
+        default:
+          return 4;
+      }
+    };
+    auto build_list =
+        [&](auto& self, const vector<SelSrc>& srcs,
+            bool is_root) -> StatusOr<shared_ptr<QueryData::JoinTreeNode>> {
+      if (srcs.empty()) {
+        return Status::kInvalidArgument;
+      }
+      shared_ptr<QueryData::JoinTreeNode> acc;
+      for (size_t i = 0; i < srcs.size(); ++i) {
+        const SelSrc& src = srcs[i];
+        shared_ptr<QueryData::JoinTreeNode> node;
+        if (!src.nested_sources.empty()) {
+          ASSIGN_OR_RETURN(shared_ptr<QueryData::JoinTreeNode>, sub,
+                           self(self, src.nested_sources, false));
+          node = std::move(sub);
+        } else {
+          const string rel = SourceEffectiveName(src);
+          if (!seen.insert(AsciiToLower(rel)).second) {
+            *last_error = "duplicate FROM relation; use distinct aliases";
+            return Status::kInvalidArgument;
+          }
+          const size_t idx = q->from_.size();
+          q->from_.push_back(rel);
+          if (!src.alias.empty() && src.alias != src.table) {
+            q->aliases_.emplace(src.alias, src.table);
+          }
+          if (src.sample.has_value()) {
+            q->samples_.emplace(rel, src.sample.value());
+          }
+          node = make_shared<QueryData::JoinTreeNode>();
+          node->from_index = idx;
+        }
+        if (i == 0) {
+          if (is_root && outer_first != nullptr && src.join_condition &&
+              IsOuterJoinType(src.join_type)) {
+            *outer_first = true;
+            return node;
+          }
+          acc = std::move(node);
+        } else {
+          auto jn = make_shared<QueryData::JoinTreeNode>();
+          jn->join_kind = join_kind_code(src.join_type);
+          jn->on_condition = src.join_condition;
+          jn->left = std::move(acc);
+          jn->right = std::move(node);
+          acc = std::move(jn);
+        }
+      }
+      return acc;
+    };
+    ASSIGN_OR_RETURN(shared_ptr<QueryData::JoinTreeNode>, tree,
+                     build_list(build_list, s.Sources(), true));
+    q->join_tree_ = std::move(tree);
+    return Status::kSuccess;
+  }
   unordered_set<string> seen;
   seen.reserve(s.Sources().size());
   for (size_t i = 0; i < s.Sources().size(); ++i) {
@@ -5143,10 +5222,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       // Snapshot optimizer metadata before lowering. Only operator counters
       // depend on the eventual execution.
       std::ostringstream plan_text;
-      plan_text << "  Relational Physical Plan (heuristic estimate; not "
-                   "selected)\n";
-      rd::WriteEstimatedPhysicalPlan(ctx, *stmt, plan_text, 2);
-      plan_text << "\n  Selected Cascades Core (FROM + WHERE)\n";
+      plan_text << "  Selected Cascades Core (FROM + WHERE)\n";
       plan_core->Dump(plan_text, 2);
       explain_producer = [pipe_slot, text = std::move(plan_text).str()]() {
         std::ostringstream oss;
@@ -5289,7 +5365,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return core_plan_or.GetStatus();
   }
   Plan core_plan = core_plan_or.Value();
-  if (IsSimpleGroupedMemoShape(select, core.from_.size())) {
+  if (core.samples_.empty() &&
+      IsSimpleGroupedMemoShape(select, core.from_.size())) {
     auto grouped =
         Optimizer::OptimizeGrouping(core, core_plan, select.GroupBy(),
                                     select.SelectList(), ctx, core_opt_options);
@@ -7392,7 +7469,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   const bool sources_setop_safe =
       rg::all_of(sel.Sources(), [](const SelSrc& s) { return !s.is_lateral; });
-  (void)MergeCompatibleUnionBranches(&sel, ctx);
+  const bool had_union_all =
+      !sel.UnionAll().empty() &&
+      (sel.SetOperationKinds().size() < sel.UnionAll().size() ||
+       rg::any_of(sel.SetOperationKinds(), [](SetOperationKind k) {
+         return k == SetOperationKind::kUnionAll;
+       }));
+  if (MergeCompatibleUnionBranches(&sel, ctx) && had_union_all) {
+    plan_cache_exact_only_ = true;
+  }
   const bool setop_with_ok =
       sel.WithQueries().empty() ||
       (!for_update && !has_table_sample &&
@@ -8808,27 +8893,51 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   const bool outer_bridge_slice_eff = [&] {
-    for (size_t i = 0; i < sel.Sources().size(); ++i) {
-      const SelSrc& s = sel.Sources()[i];
-      if (!s.using_columns.empty() || s.from_nested_join) {
-        return false;
+    auto check_sources = [&](auto& self, const vector<SelSrc>& srcs) -> bool {
+      for (size_t i = 0; i < srcs.size(); ++i) {
+        const SelSrc& s = srcs[i];
+        if (!s.using_columns.empty()) {
+          return false;
+        }
+        if (!s.nested_sources.empty()) {
+          if (i == 0 && s.join_condition && IsOuterJoinType(s.join_type)) {
+            return false;
+          }
+          if (s.join_condition && NeedsRelationalEvaluation(s.join_condition)) {
+            return false;
+          }
+          if (!self(self, s.nested_sources)) {
+            return false;
+          }
+          continue;
+        }
+        if (s.from_nested_join) {
+          return false;
+        }
+        if (!s.join_condition || !IsOuterJoinType(s.join_type)) {
+          continue;
+        }
+        if (i == 0 || NeedsRelationalEvaluation(s.join_condition)) {
+          return false;
+        }
       }
-      if (!s.join_condition || !IsOuterJoinType(s.join_type)) {
-        continue;
-      }
-      if (i == 0 || NeedsRelationalEvaluation(s.join_condition)) {
-        return false;
-      }
-    }
-    return true;
+      return true;
+    };
+    return check_sources(check_sources, sel.Sources());
   }();
+  auto sources_plain_rec = [&](auto& self, const vector<SelSrc>& srcs) -> bool {
+    return rg::all_of(srcs, [&](const SelSrc& s) {
+      if (!s.nested_sources.empty()) {
+        return !s.unnest && !s.is_lateral && self(self, s.nested_sources);
+      }
+      const bool ld =
+          s.query && !s.alias.empty() && derived_plans.contains(s.alias);
+      return (!s.query || ld) && !s.unnest && !s.is_lateral &&
+             (!s.table.empty() || ld);
+    });
+  };
   const bool sources_effectively_plain =
-      rg::all_of(sel.Sources(), [&](const SelSrc& s) {
-        const bool ld =
-            s.query && !s.alias.empty() && derived_plans.contains(s.alias);
-        return (!s.query || ld) && !s.unnest && !s.is_lateral &&
-               (!s.table.empty() || ld);
-      });
+      sources_plain_rec(sources_plain_rec, sel.Sources());
   if (sel.WithQueries().empty() && sources_effectively_plain) {
     if (Status gc =
             ValidateGroupedSelectColumns(sel, ctx, &lifted, &derived_plans);
@@ -9064,12 +9173,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
     }
-    const bool remaining_table_sample = rg::any_of(
-        sel.Sources(), [](const SelSrc& s) { return s.sample.has_value(); });
-    if (!remaining_table_sample && has_grouping && !simple_count_star &&
-        !has_windows && sel.WithQueries().empty() &&
-        sources_effectively_plain && outer_bridge_slice_eff &&
-        !has_star_modifiers) {
+    if (has_grouping && !simple_count_star && !has_windows &&
+        sel.WithQueries().empty() && sources_effectively_plain &&
+        outer_bridge_slice_eff && !has_star_modifiers) {
       if (rg::none_of(sel.Sources(), [](const SelSrc& s) {
             return IsOuterJoinType(s.join_type);
           })) {
@@ -9147,6 +9253,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return unnest_exec.GetStatus();
     }
   }
+  if (!sel.GroupBy().empty() || sel.Having() != nullptr || sel.IsGroupAll() ||
+      sel.IsGroupByAll()) {
+    return FailCode(
+        &last_error_, Status::kNotImplemented,
+        "GROUP BY / HAVING clause is not supported on this query shape");
+  }
   const bool multi_relation = sel.Sources().size() > 1;
   const bool has_aggregate =
       select_has_agg || rd::ContainsAggregate(sel.Having());
@@ -9178,8 +9290,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   vector<optional<TableSampleSpec>> slotted_samples;
   slotted_samples.reserve(sel.Sources().size());
   for (const SelSrc& source : sel.Sources()) {
-    if (source.query != nullptr) {
+    if (source.query != nullptr || !source.nested_sources.empty()) {
       literal_slots.ok = false;
+      plan_cache_exact_only_ = true;
     }
     if (source.sample) {
       TableSampleSpec sample = *source.sample;

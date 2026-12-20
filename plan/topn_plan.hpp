@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "plan/plan.hpp"
+#include "table/table_statistics.hpp"
 
 namespace tinylamb {
 
@@ -41,7 +42,12 @@ class TopNPlan final : public PlanBase {
     return child_->ScanSource();
   }
   [[nodiscard]] const TableStatistics& GetStats() const override {
-    return child_->GetStats();
+    if (!stats_.has_value()) {
+      const size_t target =
+          with_ties_ ? child_->GetStats().Rows() : EmitRowCount();
+      stats_ = child_->GetStats().ScaleToRows(target);
+    }
+    return *stats_;
   }
   [[nodiscard]] const Schema& GetSchema() const override {
     return child_->GetSchema();
@@ -85,6 +91,7 @@ class TopNPlan final : public PlanBase {
   size_t offset_{0};
   bool with_ties_{false};
   size_t prior_offset_{0};
+  mutable std::optional<TableStatistics> stats_;
 };
 
 }  // namespace tinylamb

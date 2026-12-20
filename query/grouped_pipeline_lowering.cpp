@@ -1165,7 +1165,8 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
         AggregateExpressionExp(AT::kCount, ColumnValueExp(CN("", "*"))));
   }
   bool use_stream_agg = false;
-  if (core_plan != nullptr && !select.Distinct() && !order_keys.empty() &&
+  if (core_plan != nullptr && !select.Distinct() && !select.HasDistinctOn() &&
+      !select.WithTies() && !order_keys.empty() &&
       order_keys.size() <= rewriter.group_keys.size() &&
       CanStreamGroupKeys(rewriter.group_keys, core_schema)) {
     bool matches = true;
