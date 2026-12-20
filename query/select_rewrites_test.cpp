@@ -2583,6 +2583,29 @@ TEST_F(SelectRewritesTest,
     EXPECT_EQ(rows[0][1], Value(int64_t{1}));
     EXPECT_EQ(rows[0][2], Value(int64_t{1}));
   }
+
+  // R1 Fingerprint must recursively include nested_sources (distinct subtrees
+  // of the same size must not collide).
+  {
+    auto make_table = [](std::string name) {
+      SelectSource s;
+      s.table = std::move(name);
+      return s;
+    };
+    SelectStatement s1;
+    SelectStatement s2;
+    SelectSource nested1;
+    nested1.join_type = JoinType::kLeft;
+    nested1.from_nested_join = true;
+    nested1.nested_sources = {make_table("p03_b"), make_table("p03_c")};
+    SelectSource nested2;
+    nested2.join_type = JoinType::kLeft;
+    nested2.from_nested_join = true;
+    nested2.nested_sources = {make_table("p03_b"), make_table("p03_empty")};
+    s1.SetSources({make_table("p03_a"), std::move(nested1)});
+    s2.SetSources({make_table("p03_a"), std::move(nested2)});
+    EXPECT_NE(s1.Fingerprint(), s2.Fingerprint());
+  }
 }
 
 TEST_F(SelectRewritesTest,
