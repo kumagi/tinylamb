@@ -4413,6 +4413,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             }
             return in->ProbeConstantList(cell.Read());
           }
+          if (inst.kind == kNullIf &&
+              (source == ValueType::kNumeric ||
+               code[inst.rhs].type == ValueType::kNumeric))
+            return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
           if (source == ValueType::kNumeric ||
               inst.type == ValueType::kNumeric ||
               (inst.kind == kBinary &&

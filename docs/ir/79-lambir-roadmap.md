@@ -100,7 +100,7 @@
 
 **W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。109 ID の 231 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 170 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
-**W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、エラー回復を含む。精度・小数桁を指定した CAST、文字列からの変換、NUMERIC の NULLIF、複数出力間での共有、集約の入力表現は残る。
+**W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST、文字列からの変換、複数出力間での共有、集約の入力表現は残る。
 
 **W2.2 の可変長結果**。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
 
@@ -168,6 +168,7 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `97eef94d` 混合射影・相関先の再束縛・COUNT の列要求 | 6,982 | 100 | 4,053 | 16 |
 | `34961015` STRING・BYTES の入力共有 | 6,985 | 57 | 1,645 | 12 |
 | `f038db08` 固定幅 NULLIF の共有 | 6,987 | 72 | 2,379 | 13 |
+| `960ac54b` NUMERIC の束縛・演算・分岐 | 6,996 | 105 | 3,950 | 10 |
 
 `f038db08` では LLVM 有効・無効で HighProgram 210 件が成功。Lean は 226 モジュールを検査し、16,240 宣言を監査した。
 

@@ -860,9 +860,7 @@ struct LambScalar {
         }
         case Kind::kNullIf:
           if (inst.op != BinaryOperation::kEquals || inst.lhs >= id ||
-              inst.rhs >= id || inst.type == ValueType::kNumeric ||
-              code[inst.rhs].type == ValueType::kNumeric ||
-              inst.type != code[inst.lhs].type)
+              inst.rhs >= id || inst.type != code[inst.lhs].type)
             return false;
           [[fallthrough]];
         case Kind::kBinary:

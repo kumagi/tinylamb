@@ -2792,7 +2792,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       SsaLane value;
       Val* failed = BFalse(u);
-      const bool two_args = inst.kind == kBinary ||
+      auto apply_nullif = [&] {
+        // Equality determines only nullability. Preserve the original lane,
+        // including its type, decimal scale and signed zero.
+        auto* equal = u.And(u.Not(value.is_null), u.Ne(value.bits, u.I64(0)));
+        value = values[inst.lhs].value;
+        value.is_null = u.Or(value.is_null, equal);
+      };
+      const bool two_args = inst.kind == kBinary || inst.kind == kNullIf ||
                             (inst.kind == kCallBuiltin && inst.arity == 2);
       if ((two_args || inst.kind == kUnary || LambScalar::IsCast(inst.kind) ||
            inst.kind == kCallBuiltin) &&
@@ -2806,11 +2813,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             inst.kind == kCallBuiltin ? static_cast<uint32_t>(inst.builtin)
             : inst.kind == kUnary     ? static_cast<uint32_t>(inst.unary)
                                       : static_cast<uint32_t>(inst.op);
-        const auto tags = static_cast<uint32_t>(inst.kind) | (opcode << 8);
+        const auto kind = inst.kind == kNullIf ? kBinary : inst.kind;
+        const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
         const auto signature = FixedSignature(
             program.code[inst.lhs].type,
             two_args ? program.code[inst.rhs].type : ValueType::kNull,
-            inst.type);
+            inst.kind == kNullIf ? ValueType::kInt64 : inst.type);
         auto* code = u.IfElse(
             call_active(BFalse(u), child_failed), "numeric_op",
             [&]() -> Val* {
@@ -2831,9 +2839,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
         failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
         if (!masked) eager_error = u.Or(eager_error, failed);
-        values.push_back({{u.Load(u.i64, call_result), u.Eq(code, u.I64(3)),
-                           inst.type == ValueType::kDouble},
-                          failed});
+        value = {u.Load(u.i64, call_result), u.Eq(code, u.I64(3)),
+                 inst.type == ValueType::kDouble};
+        if (inst.kind == kNullIf) apply_nullif();
+        values.push_back({value, failed});
         continue;
       }
       switch (inst.kind) {
@@ -3264,13 +3273,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           break;
         }
       }
-      if (inst.kind == kNullIf) {
-        // Equality determines only nullability. Preserve the original lane,
-        // including its type and signed zero, even for mixed comparisons.
-        auto* equal = u.And(u.Not(value.is_null), u.Ne(value.bits, u.I64(0)));
-        value = values[inst.lhs].value;
-        value.is_null = u.Or(value.is_null, equal);
-      }
+      if (inst.kind == kNullIf) apply_nullif();
       // Match Value::DateFromDays for both literal
       // bindings and raw column words before comparing signed day counts.
       if (inst.type == ValueType::kDate) {

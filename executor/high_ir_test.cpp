@@ -1963,6 +1963,15 @@ TEST(HighProgramTest, NumericOperandsKeepEveryDigitAndScale) {
     SCOPED_TRACE(expr->ToString());
     CheckBuiltinStage(schema, input, expr, all, {});
   }
+  for (auto expr :
+       {FunctionCallExp("nullif", {a, b}), FunctionCallExp("nullif", {a, i}),
+        FunctionCallExp("nullif", {i, a}),
+        FunctionCallExp("nullif", {a, literal})})
+    CheckBuiltinStage(schema, input, expr, all, {});
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("nullif", {a, BinaryExpressionExp(a, kDivide, b)}),
+      {0, 1, 2, 3, 4}, {5});
   CheckBuiltinStage(schema, input, BinaryExpressionExp(a, kModulo, b),
                     {0, 1, 2, 3, 4}, {5});
   using F = ScalarFunctionId;
