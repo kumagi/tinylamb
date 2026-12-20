@@ -276,7 +276,8 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] bool EnforcesCompositeRuntimeFilters() const noexcept override;
   // Borrowed (must outlive scan); TLCS stub block-level VARCHAR zone-map
   // pruning only; callers still evaluate the exact residual predicate.
-  void SetVarcharPeekCompares(const std::vector<VarcharPeekCompare>* peeks);
+  void SetVarcharPeekCompares(
+      const std::vector<VarcharPeekCompare>* peeks) override;
 
   struct MaterializeTelemetry {
     uint64_t materialized_rows{0};

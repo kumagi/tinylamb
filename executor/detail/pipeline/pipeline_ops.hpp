@@ -436,6 +436,7 @@ class ParallelTableScanSource final : public PipelineSource {
   Schema output_schema_;
   std::optional<std::vector<slot_t>> projection_;
   std::vector<IntegerPeekCompare> peek_compares_;
+  std::vector<VarcharPeekCompare> varchar_peek_compares_;
   size_t base_peek_compare_count_{0};
   size_t pages_per_morsel_{8};
   bool explain_as_parallel_{true};

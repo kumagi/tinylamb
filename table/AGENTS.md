@@ -48,7 +48,8 @@ and removed).
   (`plan/full_scan_plan.hpp::ClusteredOrderColumn`), it persists in the
   per-table statistics meta record, and every derived estimate
   (Filter/TransformBy/ScaleToRows/ScaleCardinality/Concat/`operator*`) clears
-  it. Payload format is TLSTATS v5 (adds LpBound `degree_l2_norm_` /
+  it. Payload format is TLSTATS v7 (adds `norms_exact_upper_`, `avg_width_bytes_`,
+  `collation_`, `analyzed_at_ms_`, `modification_count_`, and LpBound `degree_l2_norm_` /
   `degree_linf_norm_` via `kTlcsStatsNormsMagic` on top of v4 optional
   `VectorColumnStatistics`); v4/v3/v2 remain decodable cleanly
   (`TINYLAMB_DISABLE_SUBLIME_SKETCH` disables Sublime Sketch collection).

@@ -1826,6 +1826,8 @@ void ParallelTableScanSource::SetRowFilter(
   const auto peeks = relational_detail::BuildIntegerPeeks(
       filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
   peek_compares_.insert(peek_compares_.end(), peeks.begin(), peeks.end());
+  varchar_peek_compares_ = relational_detail::BuildVarcharPeeks(
+      filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
   row_filter_conjuncts_ = std::move(conjuncts);
   if (!row_filter_conjuncts_.empty() && BytecodeEnabled()) {
     Expression combined = row_filter_conjuncts_[0];
@@ -1868,6 +1870,7 @@ void ParallelTableScanSource::ClearRowFilter() noexcept {
   if (peek_compares_.size() > base_peek_compare_count_) {
     peek_compares_.resize(base_peek_compare_count_);
   }
+  varchar_peek_compares_.clear();
   row_filter_conjuncts_.clear();
   row_filter_batch_.emplace<std::monostate>();
   row_filter_.reset();
@@ -1877,8 +1880,8 @@ void ParallelTableScanSource::ClearRowFilter() noexcept {
 std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
     PipelineContext* ctx) const {
   if (opened_ || row_filter_ != nullptr || HasRuntimeFilters() ||
-      !peek_compares_.empty() || table_ == nullptr || ctx == nullptr ||
-      ctx->txn == nullptr) {
+      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
+      table_ == nullptr || ctx == nullptr || ctx->txn == nullptr) {
     return std::nullopt;
   }
   return relational_detail::SnapshotRowCount(*table_, ctx->txn->txn_);
@@ -2088,7 +2091,8 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
   // columns. Keep block-lazy decoding for storage pruning and residuals
   // that still require the worker expression evaluator.
   const bool allow_block_lazy =
-      !peek_compares_.empty() || HasRuntimeFilters() ||
+      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
+      HasRuntimeFilters() ||
       (row_filter_ && !HasOnlySimplePredicates(*row_filter_));
   lstable_store_ = GetOrBuildLSTableStore(
       txn, *table_, true, projection_ ? &needed : nullptr, allow_block_lazy);
@@ -2218,6 +2222,9 @@ void ParallelTableScanSource::AttachFiltersToIterator(Iterator* iter) const {
     std::vector<uint8_t> ci_bytes(cf.case_insensitive.begin(),
                                   cf.case_insensitive.end());
     iter->AddCompositeRuntimeFilter(cf.group.get(), cf.table_cols, ci_bytes);
+  }
+  if (!varchar_peek_compares_.empty()) {
+    iter->SetVarcharPeekCompares(&varchar_peek_compares_);
   }
 }
 
@@ -2454,8 +2461,8 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
 
 bool ParallelTableScanSource::CanReadRuns() const noexcept {
   if (!opened_ || !lstable_fast_path_ || capture_positions_ || row_filter_ ||
-      !peek_compares_.empty() || HasRuntimeFilters() || search_hint_ ||
-      !OutputColumnCount() ||
+      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
+      HasRuntimeFilters() || search_hint_ || !OutputColumnCount() ||
       output_schema_.ColumnCount() != OutputColumnCount())
     return false;
   for (size_t i = 0; i < OutputColumnCount(); ++i) {

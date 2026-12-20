@@ -10,6 +10,7 @@
 
 namespace tinylamb {
 struct Row;
+struct VarcharPeekCompare;
 
 class IteratorBase {
  public:
@@ -47,6 +48,10 @@ class IteratorBase {
                                        slot_t column) {
     (void)group;
     (void)column;
+  }
+  virtual void SetVarcharPeekCompares(
+      const std::vector<VarcharPeekCompare>* peeks) {
+    (void)peeks;
   }
   [[nodiscard]] virtual bool EnforcesVarcharRuntimeFilters() const noexcept {
     return false;

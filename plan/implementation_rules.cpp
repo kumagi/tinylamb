@@ -2109,7 +2109,18 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
             return false;
           }
           pp->PreferDynamicFilter(build_l);
-          cost = std::max(0.0, cost + delta);
+          double flip_delta = 0.0;
+          if (build_l != bl) {
+            // Recompute build-side memory & spill penalty when DF flips build.
+            const c::MemoryBudget new_b = c::EffectiveMemoryBudget(
+                ctx, bp->GetSchema(), size_t{256} << 20, 64);
+            const double new_spill = c::EstimateMemorySpillCost(
+                c::OperatorCostKind::kHashJoin, b_r, new_b);
+            const double old_spill = c::EstimateMemorySpillCost(
+                c::OperatorCostKind::kHashJoin, br, budget);
+            flip_delta = ((b_r - br) * 0.5) + (new_spill - old_spill);
+          }
+          cost = std::max(0.0, cost + delta + flip_delta);
           return true;
         };
         const bool r_ann =
