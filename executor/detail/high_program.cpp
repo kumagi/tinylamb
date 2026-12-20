@@ -1470,7 +1470,9 @@ void StateBindings::Define(const AggregateExpression* agg, const Schema& schema,
   const bool direct = column && *column < schema.ColumnCount();
   if (!simple || agg->GetType() == A::kAvg) {
     use = Use::kOrdered;
-  } else if (use == Use::kRuns) {
+  } else if (use != Use::kOrdered) {
+    // A computed key or earlier operand may already require evaluation.
+    // Later transitions can still require preserving every row in order.
     const auto kind = agg->GetType();
     const bool star =
         kind == A::kCount &&

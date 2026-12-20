@@ -6053,6 +6053,38 @@ TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   ASSERT_SUCCESS(exec.GetStatus());
 }
 
+TEST(HighProgramTest, ComputedKeysCannotRelaxOrderedAggregateInputs) {
+  using Use = HighMultiplicity::Use;
+  const auto input = std::make_shared<ValuesPlan>(
+      Schema("t",
+             {Column("k", ValueType::kInt64), Column("x", ValueType::kDouble)}),
+      std::vector<Row>{Row({Value(1), Value(1.5)})});
+  const auto key = BinaryExpressionExp(
+      ColumnValueExp("t.k"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const NamedExpression sum("s", AggregateExpressionExp(AggregationType::kSum,
+                                                        ColumnValueExp("t.x")));
+  const NamedExpression minimum(
+      "m", AggregateExpressionExp(AggregationType::kMin, key));
+
+  for (const bool computed : {false, true}) {
+    for (const bool reverse : {false, true}) {
+      auto plan = std::make_shared<HashAggregatePlan>(
+          input,
+          AggregatePayload{.group_keys = {NamedExpression(
+                               "g", computed ? key : ColumnValueExp("t.k"))},
+                           .aggregates = {reverse ? minimum : sum,
+                                          reverse ? sum : minimum}});
+      const auto high = ImportHigh(plan);
+
+      ASSERT_SUCCESS(high.GetStatus());
+      const auto reduction = high.Instructions().back().Reduction();
+      ASSERT_TRUE(reduction && reduction->bindings);
+      EXPECT_EQ(reduction->bindings->use, Use::kOrdered)
+          << computed << " " << reverse;
+    }
+  }
+}
+
 TEST(HighProgramTest, RejectsIncompatibleSharedAggregateState) {
   auto column = ColumnValueExp("t.x");
   auto plan = std::make_shared<HashAggregatePlan>(
