@@ -7346,25 +7346,41 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     out_bufs[ci].nulls.resize(n, 1);
   }
 
-  // The range containing the first sorted row owns the whole partition.
-  // Skip the incoming tail only inside this range, but process the last
-  // partition in full. Each ordinal has one writer even under extreme skew.
+  const bool single = !part_key_width || same_partition(0, n - 1);
+  // These calls depend only on sorted ordinals and peer boundaries. Calls
+  // sharing an accumulator still need a complete partition.
+  const bool split = single && std::ranges::all_of(calls, [](const auto& c) {
+                       return c.kind == TupleWinKind::kRowNumber ||
+                              c.kind == TupleWinKind::kRank ||
+                              c.kind == TupleWinKind::kDenseRank ||
+                              c.kind == TupleWinKind::kCountStar;
+                     });
+  struct Range {
+    uint64_t count{0};
+    StatusOr<bool> result{false};
+    size_t first{}, last{}, starts{};
+    size_t preceding_start{}, following_start{}, preceding_groups{};
+  };
+  // With multiple partitions the range owning the first row owns the whole
+  // partition. With one splittable partition every range owns just its rows.
   auto evaluate = [&](size_t p_start, size_t end,
-                      uint64_t& part_count) -> StatusOr<bool> {
-    while (p_start && p_start < end && same_partition(p_start - 1, p_start)) {
+                      Range& range) -> StatusOr<bool> {
+    while (!single && p_start && p_start < end &&
+           same_partition(p_start - 1, p_start)) {
       if ((p_start & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
       ++p_start;
     }
     while (p_start < end) {
-      if ((part_count & 63U) == 0) {
+      if ((range.count & 63U) == 0) {
         RETURN_IF_FAIL(ctx->CheckCancelled());
       }
-      size_t p_end = p_start + 1;
-      while (p_end < n && same_partition(p_start, p_end)) {
+      const size_t base = single ? 0 : p_start;
+      size_t p_end = single ? end : p_start + 1;
+      while (!single && p_end < n && same_partition(p_start, p_end)) {
         if ((p_end & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
         ++p_end;
       }
-      ++part_count;
+      if (p_start == base) ++range.count;
 
       for (size_t ci = 0; ci < calls.size(); ++ci) {
         const TupleWinCall& call = calls[ci];
@@ -7390,29 +7406,44 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           return true;
         };
 
-        if (call.kind == TupleWinKind::kRowNumber) {
+        if (call.kind == TupleWinKind::kRowNumber ||
+            (call.kind == TupleWinKind::kCountStar &&
+             call.frame != TupleFrameKind::kRangeUnboundedToCurrent)) {
+          const bool whole = call.frame == TupleFrameKind::kWholePartition;
           for (size_t i = p_start; i < p_end; ++i) {
-            ob.ints[order[i]] = static_cast<int64_t>(i - p_start + 1);
+            if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+            ob.ints[order[i]] = static_cast<int64_t>(
+                (whole ? (single ? n : p_end) : i + 1) - base);
             ob.nulls[order[i]] = 0;
           }
           continue;
         }
         if (call.kind == TupleWinKind::kRank ||
-            call.kind == TupleWinKind::kDenseRank) {
-          int64_t dense = 0;
+            call.kind == TupleWinKind::kDenseRank ||
+            call.kind == TupleWinKind::kCountStar) {
+          size_t dense = range.preceding_groups;
           size_t pos = p_start;
           while (pos < p_end) {
+            const bool continuation =
+                single && pos == p_start && pos && same_peer(pos - 1, pos);
+            if (!continuation) ++dense;
+            const size_t head = continuation ? range.preceding_start : pos;
             size_t peer_end = pos + 1;
             while (peer_end < p_end && same_peer(pos, peer_end)) {
+              if ((peer_end & 4095U) == 0)
+                RETURN_IF_FAIL(ctx->CheckCancelled());
               ++peer_end;
             }
-            ++dense;
-            const int64_t rank_val =
-                (call.kind == TupleWinKind::kRank)
-                    ? static_cast<int64_t>(pos - p_start + 1)
-                    : dense;
+            const size_t tail = single && peer_end == p_end && p_end < n
+                                    ? range.following_start
+                                    : peer_end;
+            const size_t value =
+                call.kind == TupleWinKind::kRank        ? head - base + 1
+                : call.kind == TupleWinKind::kDenseRank ? dense
+                                                        : tail - base;
             for (size_t j = pos; j < peer_end; ++j) {
-              ob.ints[order[j]] = rank_val;
+              if ((j & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+              ob.ints[order[j]] = static_cast<int64_t>(value);
               ob.nulls[order[j]] = 0;
             }
             pos = peer_end;
@@ -7429,9 +7460,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         bool has_val = false;
         auto step_row = [&](size_t pos) -> bool {
           switch (call.kind) {
-            case TupleWinKind::kCountStar:
-              ++cnt;
-              return true;
             case TupleWinKind::kCountCol: {
               const uint8_t* rp = row_ptrs[order[pos]];
               if (!ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
@@ -7511,7 +7539,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         };
         auto emit_range = [&](size_t lo, size_t hi) noexcept -> bool {
           switch (call.kind) {
-            case TupleWinKind::kCountStar:
             case TupleWinKind::kCountCol:
               for (size_t j = lo; j < hi; ++j) {
                 ob.ints[order[j]] = cnt;
@@ -7624,28 +7651,62 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     return true;
   };
   uint64_t part_count = 0;
-  const size_t workers = part_key_width && !same_partition(0, n - 1)
+  const size_t workers = (!single || split)
                              ? ParallelWorkerCount(std::min(
                                    ctx->permitted_dop,
                                    std::max<size_t>(1, n / kDefaultVectorSize)))
                              : 1;
   if (workers <= 1) {
-    ASSIGN_OR_RETURN(bool, ok, evaluate(0, n, part_count));
+    Range range;
+    ASSIGN_OR_RETURN(bool, ok, evaluate(0, n, range));
     if (!ok) return std::shared_ptr<PipelineSource>{};
+    part_count = range.count;
   } else {
-    struct Range {
-      uint64_t count{0};
-      StatusOr<bool> result{false};
-    };
     // Reuse the radix sort's now-dead temporary index reservation.
     static_assert(sizeof(Range) <= kDefaultVectorSize * sizeof(uint32_t));
     std::vector<Range> ranges(workers);
     auto boundary = [&](size_t i) {
       return (n / workers) * i + std::min(i, n % workers);
     };
+    if (single && std::ranges::any_of(calls, [](const auto& c) {
+          return c.frame == TupleFrameKind::kRangeUnboundedToCurrent;
+        })) {
+      // Count peer starts, not peer fragments. An arbitrarily long peer
+      // can cover entire ranges with no starts. The two exclusive scans
+      // supply its true rank and RANGE end without crossing worker writes.
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t i) {
+        auto& r = ranges[i];
+        const size_t end = boundary(i + 1);
+        for (size_t j = boundary(i); j < end; ++j) {
+          if ((j & 4095U) == 0) {
+            if (auto st = ctx->CheckCancelled(); !st.ok()) {
+              r.result = std::move(st);
+              return;
+            }
+          }
+          if (j && same_peer(j - 1, j)) continue;
+          if (!r.starts) r.first = j;
+          r.last = j;
+          ++r.starts;
+        }
+      }));
+      size_t previous = 0, groups = 0, next = n;
+      for (auto& r : ranges) {
+        if (!r.result.HasValue()) return r.result.GetStatus();
+        r.preceding_start = previous;
+        r.preceding_groups = groups;
+        if (r.starts) previous = r.last;
+        groups += r.starts;
+      }
+      for (size_t i = workers; i-- > 0;) {
+        auto& r = ranges[i];
+        r.following_start = next;
+        if (r.starts) next = r.first;
+      }
+    }
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t i) {
       auto& range = ranges[i];
-      range.result = evaluate(boundary(i), boundary(i + 1), range.count);
+      range.result = evaluate(boundary(i), boundary(i + 1), range);
     }));
     bool supported = true;
     for (const auto& range : ranges) {

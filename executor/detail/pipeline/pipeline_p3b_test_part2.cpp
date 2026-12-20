@@ -10097,6 +10097,90 @@ TEST(PipelineP3bTest, TupleWindowRangesOwnWholeSkewedPartitionsAndPeers) {
   }
 }
 
+TEST(PipelineP3bTest, SingleTuplePartitionCarriesPeersAcrossWorkerRanges) {
+  const TestKnobsGuard knobs(8U << 20);
+  const Schema input(
+      "t", {Column("id", ValueType::kInt64), Column("k", ValueType::kVarChar)});
+  const auto output = input + Schema("w", {Column("rn", ValueType::kInt64),
+                                           Column("r", ValueType::kInt64),
+                                           Column("d", ValueType::kInt64),
+                                           Column("peers", ValueType::kInt64),
+                                           Column("prefix", ValueType::kInt64),
+                                           Column("total", ValueType::kInt64)});
+  const std::vector<WindowOrderTerm> order{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = true}};
+  const WindowFrameBound start{
+      .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
+  const WindowFrameBound current{.type = WindowFrameBoundType::kCurrentRow,
+                                 .offset = nullptr};
+  const WindowFrameBound last{.type = WindowFrameBoundType::kUnboundedFollowing,
+                              .offset = nullptr};
+  const std::vector<NamedExpression> calls{
+      {"rn", MakeWindowCall("ROW_NUMBER", {}, order)},
+      {"r", MakeWindowCall("RANK", {}, order)},
+      {"d", MakeWindowCall("DENSE_RANK", {}, order)},
+      {"peers", MakeWindowCall("COUNT", {}, order)},
+      {"prefix", MakeWindowCall("COUNT", {}, order, WindowFrameUnit::kRows,
+                                start, current, true)},
+      {"total", MakeWindowCall("COUNT", {}, order, WindowFrameUnit::kRows,
+                               start, last, true)}};
+  constexpr int64_t n = 10009, nulls = 1001, tail = 8120;
+  for (auto dop : {1U, 4U}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, dop);
+    OocWindowSink sink(input, output, calls, true, true, 8U << 20);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk data(input);
+    for (int64_t i = n - 1; i >= 0; --i) {
+      // All non-NULL keys collide in the radix prefix. The middle peer
+      // spans multiple complete ranges, and the final peer is short.
+      const auto key =
+          i < nulls ? Value()
+                    : Value("shared-prefix-" +
+                            std::to_string(i < tail ? 10000 : 10000 + i / 7));
+      data.Append(Row({Value(i), key}));
+      if (data.Size() == kDefaultVectorSize || i == 0) {
+        ASSERT_SUCCESS(sink.Consume(&ctx, 0, data));
+        data.Reset(input, kDefaultVectorSize);
+      }
+    }
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+
+    ASSERT_TRUE(std::dynamic_pointer_cast<TupleCollectionSource>(source));
+    EXPECT_EQ(sink.PartitionCount(), 1U);
+    ASSERT_SUCCESS(source->Open(&ctx));
+    int64_t i = n;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, source->NextBatch(&ctx, &data, 127));
+      if (!more) break;
+      for (size_t j = 0; j < data.Size(); ++j) {
+        --i;
+        const auto row = data.RowAt(j);
+        const int64_t begin = i < nulls ? 0 : i < tail ? nulls : i / 7 * 7;
+        const int64_t end = i < nulls  ? nulls
+                            : i < tail ? tail
+                                       : std::min(n, begin + 7);
+        const int64_t dense = i < nulls ? 1 : i < tail ? 2 : 3 + (i - tail) / 7;
+        // Reverse input order is retained inside each peer.
+        const int64_t ordinal = begin + end - i;
+        ASSERT_EQ(row[0], Value(i));
+        ASSERT_EQ(row[2], Value(ordinal));
+        ASSERT_EQ(row[3], Value(begin + 1));
+        ASSERT_EQ(row[4], Value(dense));
+        ASSERT_EQ(row[5], Value(end));
+        ASSERT_EQ(row[6], Value(ordinal));
+        ASSERT_EQ(row[7], Value(n));
+      }
+    }
+    EXPECT_EQ(i, 0);
+    source.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(PipelineP3bTest, TupleWindowRetainsInputAndResultsAcrossPartialPulls) {
   const TestKnobsGuard knobs(8U << 20);
   const Schema schema(
