@@ -3934,25 +3934,37 @@ TEST_F(SqlEngineExtraTest,
 
   const size_t tight_baseline = budget.ColumnarUsed();
   budget.SetColumnarPoolLimitForTest(tight_baseline + 16U);
-  EXPECT_EQ(RunSql(engine_.get(), context_.get(), "SELECT k AS tight_c FROM t")
+  EXPECT_EQ(RunSql(engine_.get(), context_.get(),
+                   "SELECT k AS tight_c FROM t WHERE k > 0")
                 .size(),
             3U);
   EXPECT_EQ(SqlEngine::TemplateCacheCountForTest(), 0U);
   EXPECT_EQ(SqlEngine::TemplateCacheBytesForTest(), 0U);
 
   budget.SetColumnarPoolLimitForTest(saved_columnar_limit);
-  EXPECT_EQ(RunSql(engine_.get(), context_.get(), "SELECT k AS shared_w FROM t")
+  EXPECT_EQ(RunSql(engine_.get(), context_.get(),
+                   "SELECT k AS shared_w FROM t WHERE k > 0")
                 .size(),
             3U);
+  // Force the worker through the shared template lookup. A literal-free
+  // query never enters this cache, and a compiled plan can mask a miss.
+  PreparedPlanCache::Instance().Clear();
+  const auto hits = PlanCacheStats().template_hits.load();
+  const auto bytes = SqlEngine::TemplateCacheBytesForTest();
+  ASSERT_GT(bytes, 0U);
   const size_t before_worker_used = budget.ColumnarUsed();
   std::thread worker([&] {
     TransactionContext worker_tx = database_->BeginContext();
     SqlEngine worker_engine(*database_);
-    EXPECT_EQ(RunSql(&worker_engine, &worker_tx, "SELECT k AS shared_w FROM t")
+    EXPECT_EQ(RunSql(&worker_engine, &worker_tx,
+                     "SELECT k AS shared_w FROM t WHERE k > 0")
                   .size(),
               3U);
   });
   worker.join();
+  PreparedPlanCache::Instance().Clear();
+  EXPECT_EQ(PlanCacheStats().template_hits.load(), hits + 1);
+  EXPECT_EQ(SqlEngine::TemplateCacheBytesForTest(), bytes);
   EXPECT_EQ(budget.ColumnarUsed(), before_worker_used);
 }
 
