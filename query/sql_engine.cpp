@@ -2237,13 +2237,6 @@ bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
       })) {
     return false;
   }
-  if (s.HasLimit() && s.Limit() == 0) {
-    return false;
-  }
-  if (s.Distinct() &&
-      (!s.OrderBy().empty() || s.HasLimit() || s.Offset() != 0)) {
-    return false;
-  }
   return true;
 }
 
@@ -2251,6 +2244,7 @@ GroupingTailSpec BuildGroupingTailSpec(const SelStmt& s) {
   GroupingTailSpec tail;
   tail.having = s.Having();
   tail.distinct = s.Distinct();
+  tail.has_limit = s.HasLimit();
   if (s.HasLimit()) {
     tail.limit_count = s.Limit();
   }
@@ -4348,7 +4342,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           sop != nullptr && sop->Operation() == SetOperationKind::kUnionAll &&
           (!select.HasLimit() || select.Limit() > 0)) {
         const Schema& sc = sop->GetSchema();
-        vector<CN> req_cols;
+        vector<Expr> req_exprs;
         vector<bool> req_asc;
         vector<optional<bool>> req_nf;
         vector<string> req_colls;
@@ -4363,7 +4357,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
             cols_ok = false;
             break;
           }
-          req_cols.push_back(cn);
+          req_exprs.push_back(ks.expression);
           req_asc.push_back(ks.ascending);
           req_nf.push_back(ks.nulls_first);
           req_colls.emplace_back(CollationName(
@@ -4371,78 +4365,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
                   ? CollationOfExpression(ks.expression)
                   : CollationOfOrdering({ks.expression}, sc)));
         }
-        if (cols_ok && !req_cols.empty()) {
-          namespace cas = cascades;
-          cas::Memo memo;
-          vector<cas::GroupId> kid_groups;
-          vector<string> all_rels;
-          for (size_t ci = 0; ci < sop->Children().size(); ++ci) {
-            const string rel = "$setop_" + to_string(ci);
-            all_rels.push_back(rel);
-            const cas::GroupId g = memo.EnsureGroup({rel});
-            memo.AddExpression(
-                g, cas::LogicalExpression{
-                       .operation = cas::LogicalOperator::kDerivedPlan,
-                       .derived_plan = sop->Children()[ci],
-                   });
-            kid_groups.push_back(g);
-          }
-          const cas::GroupId u_group =
-              memo.EnsureDerivedGroup(all_rels, "setop_union_all");
-          memo.AddExpression(u_group,
-                             cas::LogicalExpression{
-                                 .operation = cas::LogicalOperator::kUnionAll,
-                                 .children = std::move(kid_groups),
-                             });
-          const bool use_topn = select.HasLimit() && select.Limit() != 0;
-          vector<NamedExpr> ord_targets;
-          ord_targets.reserve(sort_keys.size());
-          for (const KeySpec& ks : sort_keys) {
-            ord_targets.emplace_back("", ks.expression);
-          }
-          cas::LogicalExpression ord_le{
-              .operation = use_topn ? cas::LogicalOperator::kTopN
-                                    : cas::LogicalOperator::kSort,
-              .children = {u_group},
-              .target_list = std::move(ord_targets),
-              .sort_ascending = req_asc,
-              .sort_nulls_first = req_nf,
-              .limit_count = use_topn ? select.Limit() : 0,
-              .limit_offset = use_topn ? select.Offset() : 0,
-          };
-          cas::GroupId top_group = memo.EnsureDerivedGroup(
-              all_rels, use_topn ? "setop_topn" : "setop_sort");
-          memo.AddExpression(top_group, std::move(ord_le));
-          if (!use_topn && select.Offset() != 0) {
-            cas::GroupId lim_group =
-                memo.EnsureDerivedGroup(all_rels, "setop_limit");
-            memo.AddExpression(lim_group,
-                               cas::LogicalExpression{
-                                   .operation = cas::LogicalOperator::kLimit,
-                                   .children = {top_group},
-                                   .limit_count = 0,
-                                   .limit_offset = select.Offset(),
-                               });
-            top_group = lim_group;
-          }
-          cas::PhysicalProperties req;
-          req.ordering = std::move(req_cols);
-          req.sort_ascending = std::move(req_asc);
-          req.sort_nulls_first = std::move(req_nf);
-          req.sort_collations = std::move(req_colls);
-          if (select.HasLimit() && select.Limit() != 0) {
-            constexpr size_t kMax = std::numeric_limits<size_t>::max();
-            req.limit_hint = select.Offset() > kMax - select.Limit()
-                                 ? kMax
-                                 : select.Offset() + select.Limit();
-          }
-          cas::RuleContext rctx;
-          rctx.transaction = &ctx;
-          cas::SearchEngine eng(memo, cas::RuleSet::Default());
-          if (auto best = eng.Optimize(top_group, req,
-                                       DefaultImplementationRules(), rctx);
-              best && best->plan) {
-            root_plan = std::move(best->plan);
+        if (cols_ok && !req_exprs.empty()) {
+          if (auto opt_plan = Optimizer::OptimizeUnionAllOrdering(
+                  sop->Children(), req_exprs, req_asc, req_nf, req_colls,
+                  select.HasLimit() ? select.Limit() : 0, select.Offset(),
+                  select.WithTies(), ctx);
+              opt_plan.HasValue() && opt_plan.Value() != nullptr) {
+            root_plan = opt_plan.MoveValue();
             memo_ok = true;
           }
         }

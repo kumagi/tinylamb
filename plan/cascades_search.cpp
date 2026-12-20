@@ -681,11 +681,25 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       if (e.grouping_sets.empty()) {
         props.max_1_row = true;
       } else if (rg::all_of(e.grouping_sets, IsCol)) {
-        StrSet gk;
-        for (const Expr& g : e.grouping_sets) {
-          gk.insert(ColOf(g).ToString());
+        // Grouping keys form a candidate key on the aggregation's output only
+        // when every grouping key is actually projected in target_list.
+        const bool all_keys_projected =
+            e.target_list.empty() ||
+            rg::all_of(e.grouping_sets, [&](const Expr& g) {
+              const Col& gc = ColOf(g);
+              return rg::any_of(e.target_list, [&](const NE& t) {
+                return IsCol(t.expression) &&
+                       (ColOf(t.expression) == gc ||
+                        ColOf(t.expression).name == gc.name);
+              });
+            });
+        if (all_keys_projected) {
+          StrSet gk;
+          for (const Expr& g : e.grouping_sets) {
+            gk.insert(ColOf(g).ToString());
+          }
+          push_ck(std::move(gk));
         }
-        push_ck(std::move(gk));
       }
     } else if (op == LO::kEmpty ||
                (op == LO::kValues && e.ValuesRows().size() <= 1)) {

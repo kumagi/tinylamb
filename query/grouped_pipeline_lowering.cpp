@@ -788,23 +788,6 @@ struct GroupedRewriter {
   }
 };
 
-bool CanStreamGroupKeys(const vector<Expr>& group_keys,
-                        const Schema& core_schema) {
-  return !group_keys.empty() && rg::all_of(group_keys, [&](const Expr& key) {
-    const int off = ColOffset(key, core_schema);
-    if (off < 0) {
-      return false;
-    }
-    const Column& col = core_schema.GetColumn(static_cast<size_t>(off));
-    if (col.IsInterval()) {
-      return false;
-    }
-    const ValueType vt = col.Type();
-    return vt == VT::kInt64 || vt == VT::kDate || vt == VT::kVarChar ||
-           vt == VT::kBytes || vt == VT::kNumeric;
-  });
-}
-
 struct PreparedGroupedPlan {
   vector<Expr> group_keys, agg_exprs;
   Schema agg_schema;
@@ -814,7 +797,6 @@ struct PreparedGroupedPlan {
   vector<OocSortSink::KeySpec> order_keys;
   vector<NamedExpr> strip_items;
   Schema final_schema;
-  bool use_stream_agg{false};
   bool distinct{false};
   bool with_ties{false};
   vector<slot_t> distinct_on_slots;
@@ -826,7 +808,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     const SelStmt& select, const Schema& core_schema,
     const std::function<Expr(const Expr&)>& resolve_alias,
     const Schema* override_output_schema = nullptr,
-    const Plan& core_plan = nullptr, TransactionContext* ctx = nullptr,
+    const Plan& /*core_plan*/ = nullptr, TransactionContext* ctx = nullptr,
     const PipelineContext::SubqueryExecuteFn* scope = nullptr) {
   if (select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
       !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
@@ -1164,62 +1146,6 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     rewriter.agg_exprs.push_back(
         AggregateExpressionExp(AT::kCount, ColumnValueExp(CN("", "*"))));
   }
-  bool use_stream_agg = false;
-  if (core_plan != nullptr && !select.Distinct() && !select.HasDistinctOn() &&
-      !select.WithTies() && !order_keys.empty() &&
-      order_keys.size() <= rewriter.group_keys.size() &&
-      CanStreamGroupKeys(rewriter.group_keys, core_schema)) {
-    bool matches = true;
-    for (size_t i = 0; i < order_keys.size() && matches; ++i) {
-      const Expr& oe = order_rw[i];
-      if (!oe || oe->Type() != TT::kColumnValue || !order_keys[i].ascending) {
-        matches = false;
-        break;
-      }
-      const CN& oc = AsCol(oe);
-      const int goff = ColOffset(rewriter.group_keys[i], core_schema);
-      const Column& gcol = core_schema.GetColumn(static_cast<size_t>(goff));
-      const Collation gc =
-          CollationOfOrdering({rewriter.group_keys[i]}, core_schema);
-      const Collation oc_coll = order_keys[i].collation;
-      const bool coll_ok = (gc == Collation::kCaseInsensitive)
-                               ? (oc_coll == Collation::kCaseInsensitive ||
-                                  oc_coll == Collation::kNone)
-                               : (oc_coll != Collation::kCaseInsensitive);
-      matches =
-          oc.schema.empty() && oc.name == "__tinylamb_grp_" + to_string(i) &&
-          (order_keys[i].nulls_first.value_or(true) || gcol.IsNotNull()) &&
-          coll_ok;
-    }
-    if (matches) {
-      vector<Expr> canon;
-      canon.reserve(rewriter.group_keys.size());
-      for (const Expr& gk : rewriter.group_keys) {
-        const auto off = static_cast<size_t>(ColOffset(gk, core_schema));
-        canon.push_back(ColumnValueExp(core_schema.GetColumn(off).Name()));
-      }
-      bool coll_ok = true;
-      for (size_t i = 0; i < canon.size(); ++i) {
-        const Collation gc = CollationOfOrdering({canon[i]}, core_schema);
-        const Collation cc = core_plan->OrderCollationAt(i);
-        if ((gc == Collation::kCaseInsensitive) !=
-            (cc == Collation::kCaseInsensitive)) {
-          coll_ok = false;
-          break;
-        }
-      }
-      if (coll_ok &&
-          core_plan->IsOrderedBy(canon, vector<bool>(canon.size(), true),
-                                 vector<optional<bool>>(canon.size(), true))) {
-        use_stream_agg = true;
-        proj_items.erase(proj_items.begin() + static_cast<std::ptrdiff_t>(
-                                                  select.SelectList().size()),
-                         proj_items.end());
-        order_keys.clear();
-        order_rw.clear();
-      }
-    }
-  }
   vector<Column> agg_cols;
   agg_cols.reserve(rewriter.group_keys.size() + rewriter.agg_exprs.size());
   for (size_t i = 0; i < rewriter.group_keys.size(); ++i) {
@@ -1287,7 +1213,6 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       .final_schema = override_output_schema != nullptr
                           ? *override_output_schema
                           : Schema("group_out", std::move(final_cols)),
-      .use_stream_agg = use_stream_agg,
       .distinct = select.Distinct(),
       .with_ties = select.WithTies(),
       .distinct_on_slots = std::move(distinct_on_slots),
@@ -1320,8 +1245,6 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
                     const vector<Expr>& aggs, const char* label) {
     auto& n = append(HighOp::kReduce, schema);
     auto spec = std::make_shared<LambReduceSpec>();
-    spec->stream_aggregate = prep->use_stream_agg;
-    spec->ordered = prep->use_stream_agg;
     n.label = label;
     const auto input_rows = core_plan->EmitRowCount();
     spec->group_domain = keys.empty() ? 1 : std::max<size_t>(1, input_rows / 4);
@@ -1352,7 +1275,7 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
     for (const auto& agg : aggs) spec->outputs.emplace_back("", agg);
     n.attrs = std::move(spec);
   };
-  if (!prep->use_stream_agg) {
+  {
     // 2-phase distinct aggregation lowering: when every aggregate is a plain
     // COUNT/SUM/AVG(DISTINCT col) over the same CompactState-eligible column
     // and (group_keys + 1) <= 8, deduplicate (group_keys..., col) first on
@@ -1443,8 +1366,7 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
       prep->agg_exprs = std::move(stage2_aggs);
     }
   }
-  reduce(prep->agg_schema, prep->group_keys, prep->agg_exprs,
-         prep->use_stream_agg ? "StreamAggregate" : "GroupAgg");
+  reduce(prep->agg_schema, prep->group_keys, prep->agg_exprs, "GroupAgg");
   if (prep->having_rewritten)
     append(HighOp::kFilter, prep->agg_schema).predicate =
         prep->having_rewritten;
