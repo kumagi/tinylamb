@@ -1668,6 +1668,21 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
   }
   if (is_root && best_alt) {
     AttachPlanExplainInfo(*best_alt, props, ctx);
+    if (best && best->plan) {
+      PlanExplainInfo info = best->plan->ExplainInfo();
+      info.local_cost = best_alt->local_cost;
+      info.cumulative_cost = best->cost;
+      info.memo_groups = memo_.GroupCount();
+      info.pruned_branches = pruned_branches_;
+      info.consumed_steps = steps_;
+      info.step_budget = effective_step_budget_;
+      info.truncation_reason = TruncationReason();
+      best->plan->SetExplainInfo(std::move(info));
+      if (budget_exhausted_ || explore_limit_reached_ ||
+          optimize_limit_reached_) {
+        best->plan->MarkSearchIncomplete();
+      }
+    }
   }
   optimizing_.erase(key);
   if (any_cycle) {

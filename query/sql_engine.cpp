@@ -9888,8 +9888,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   const bool exact_only_select_cache =
       plan_cache_exact_only_ || multi_relation || !query.derived_plans_.empty();
-  const bool plan_uses_clustered_order =
-      plan->OrderIsMeasured() || plan->DependsOnClusteredOrder();
+  const bool plan_uses_clustered_order = plan->OrderIsMeasured() ||
+                                         plan->DependsOnClusteredOrder() ||
+                                         plan->SearchIncomplete();
   const bool can_cache_select_plan =
       !derived_plan_out && !plan_cache_fingerprint_.empty() &&
       !plan_uses_clustered_order && inherited_shared_ctes_.empty() &&

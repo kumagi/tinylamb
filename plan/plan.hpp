@@ -34,6 +34,13 @@ struct PlanExplainInfo {
   std::string provided_properties{};
   std::string applied_rules{};
   std::string fallback_reason{};
+  std::optional<double> local_cost{};
+  std::optional<double> cumulative_cost{};
+  std::optional<size_t> memo_groups{};
+  std::optional<size_t> pruned_branches{};
+  std::optional<size_t> consumed_steps{};
+  std::optional<size_t> step_budget{};
+  std::string truncation_reason{};
 };
 
 enum class PlanKind : uint8_t {
@@ -186,6 +193,10 @@ class PlanBase {
   [[nodiscard]] bool DependsOnSnapshotProof() const {
     return depends_on_snapshot_proof_;
   }
+  // True when Cascades exploration stopped before exhausting the search space;
+  // callers must not treat the plan as an optimality-certified cache entry.
+  void MarkSearchIncomplete() { search_incomplete_ = true; }
+  [[nodiscard]] bool SearchIncomplete() const { return search_incomplete_; }
 
   virtual void Dump(std::ostream& o, int indent) const = 0;
   virtual void Explain(std::ostream& o, int indent) const;
@@ -218,6 +229,7 @@ class PlanBase {
  private:
   PlanExplainInfo explain_info_{};
   bool depends_on_snapshot_proof_{false};
+  bool search_incomplete_{false};
 };
 
 using Plan = std::shared_ptr<PlanBase>;

@@ -2801,13 +2801,6 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
           << "probe_rows_null_rejected=" << stats.dynamic_filter_null_rejected
           << "\n";
     }
-    if (full_details && !spec.dynamic_filter && !jc.spilled &&
-        jc.small_build_runtime_filter &&
-        stats.actual_probe_rows > kNestedLoopProbeLimit &&
-        stats.actual_probe_rows < kAdaptiveParallelProbeLimit) {
-      out << cpad << "AdaptiveJoin initial=NestedLoop final=HashJoin\n"
-          << cpad << "switch_reason=outer_rows_exceeded_threshold\n";
-    }
   }
 }
 

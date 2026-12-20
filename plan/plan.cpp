@@ -43,6 +43,33 @@ void PlanBase::Explain(std::ostream& o, int indent) const {
   if (info.rule_name != "relational_ir") {
     o << "\n" << pad << "Estimated rows: rows~" << EmitRowCount();
   }
+  if (info.local_cost.has_value() || info.cumulative_cost.has_value()) {
+    o << "\n" << pad << "Cost:";
+    if (info.local_cost.has_value()) {
+      o << " local=" << *info.local_cost;
+    }
+    if (info.cumulative_cost.has_value()) {
+      o << " cumulative=" << *info.cumulative_cost;
+    }
+  }
+  if (info.memo_groups.has_value() || info.consumed_steps.has_value()) {
+    o << "\n" << pad << "Search:";
+    if (info.memo_groups.has_value()) {
+      o << " groups=" << *info.memo_groups;
+    }
+    if (info.pruned_branches.has_value()) {
+      o << " pruned=" << *info.pruned_branches;
+    }
+    if (info.consumed_steps.has_value()) {
+      o << " steps=" << *info.consumed_steps;
+    }
+    if (info.step_budget.has_value()) {
+      o << "/" << *info.step_budget;
+    }
+    if (!info.truncation_reason.empty()) {
+      o << " truncated=" << info.truncation_reason;
+    }
+  }
   if (!info.fallback_reason.empty()) {
     o << "\n" << pad << "Optimizer fallback: " << info.fallback_reason;
   }
