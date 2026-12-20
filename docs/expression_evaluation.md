@@ -9,8 +9,8 @@ for the rows and types it claims to support.
 ## Batch evaluation
 
 `Selection`, `Projection` and computed compact aggregate keys share [BatchExpression](../executor/detail/batch_expression.hpp).
-Each output, hidden common expression and independently compiled conjunct
-owns one binding and counts rows offered to that binding for JIT promotion.
+A binding can cover several projection outputs. Separately compiled conjuncts
+and hidden common expressions count the rows offered to each binding.
 Numeric expressions lower directly into LambIR SSA. Predicates retain
 named-layout checks for JIT. Projection can bind by ordinal when the
 augmented layout has lost its column names. Selection replays failed
@@ -24,6 +24,23 @@ array when row slots are used and the query frame when query slots are used.
 These checks cover the filter and every output before the first store.
 Expressions with no row slots use the logical row count, including repeated
 selection indices. An empty batch never evaluates their arithmetic.
+
+A complete projection of eager INT64 and DOUBLE arithmetic can share one
+LambScalar DAG across its computed outputs. Direct columns retain their own
+positions. Each input column has one definition, identical arithmetic reuses
+the first definition, and each literal occurrence has an independent slot.
+`outputs` lists result IDs in projection order and allows repeats. The JIT
+cache key includes that order. Only the first output descriptor supplies
+the shared inputs and literals. Every descriptor supplies a value buffer
+and a NULL buffer. Verification rejects unreachable operations, invalid
+roots, and control flow in an eager multi-output program.
+
+The interpreter and CodegenBuilder read the same definitions. A checked
+failure discards the batch. If the interpreter encounters an arithmetic
+error, it replays definition prefixes in output order starting at that
+logical row. This preserves the first error of the original column-at-a-time
+evaluation even if a later output fails on an earlier row. Fatal errors
+return immediately.
 
 A stage can compare uncollated VARCHAR inputs and literals with the six
 ordered comparison operators, IS DISTINCT FROM, IS NOT DISTINCT FROM,
@@ -270,7 +287,7 @@ Both paths preserve the same NULL, evaluation order and error rules.
 | LambIR unary operations | Signed INT64 or DOUBLE | Both support negation and NULL tests. INT64 also supports bitwise complement, NOT and truth tests. Boolean operations reject non-NULL inputs outside 0 and 1. Checked negation and boolean validation report errors only on active branches. The unary operation participates in the stage cache key. |
 | LambIR DATE extraction | YEAR, MONTH or DAY of a DATE | Ordinary SSA execution shares the AST calendar conversion. LLVM uses checked integer day arithmetic and retains NULL and branch error masks. |
 | LambIR bitwise operations | Signed INT64 operands | AND, OR and XOR operate on all 64 bits. Shift builtins share the LLVM emitter with binary shifts. Right shifts zero-fill. A NULL operand yields NULL. Otherwise a negative count raises an error and a count of at least 64 yields zero. The LLVM shift amount is always masked to prevent poison on speculative lanes. |
-| LambIR numeric projection | signed INT64 and DOUBLE columns, literals and ordered add/subtract/multiply/divide instructions. Division always produces DOUBLE, even for two integers. Either signed zero as a non-NULL divisor triggers ordered replay for a non-NULL dividend | `Projection` and `ProjectOp` evaluate the same LambIR SSA. CSE builds a dense input in logical selection order before binding the rewritten expression. |
+| LambIR numeric projection | signed INT64 and DOUBLE columns, literals and ordered add/subtract/multiply/divide instructions. Division always produces DOUBLE, even for two integers. Either signed zero as a non-NULL divisor triggers ordered replay for a non-NULL dividend | `Projection` and `ProjectOp` evaluate the same LambIR SSA. Complete eager arithmetic maps share definitions in the DAG. Other supported common expressions use dense hidden columns in logical selection order. |
 | LambIR selection and projection | INT64 and DOUBLE comparison of arithmetic expressions, optionally followed by multiple scalar outputs | `CompileSelection` and `CompileStage` check each live operation separately on passing rows, including child operations whose parent returns NULL. On overflow the caller discards temporary output and resumes at the filter. |
 | Aggregation | group keys and aggregate arguments | `OocGroupAggSink` binds matching LambReduction argument stages to the pruned input schema, compiles remaining eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
 

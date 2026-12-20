@@ -162,7 +162,20 @@ struct LambProjectionStage {
         const DataChunk& input, const Schema& schema, bool* attempted,
         bool require_names = true) const;
   };
+  // In output order. The returned program has one binding frame and
+  // explicit result IDs, including repeated uses of the same result.
+  [[nodiscard]] static std::optional<Bound> Merge(
+      std::span<const Bound* const> items);
   std::vector<Item> items;
+  // A shared DAG has one item. Each explicit root targets a separate
+  // logical output, interleaved with any direct passthrough columns.
+  std::vector<size_t> result_slots;
+  [[nodiscard]] size_t OutputCount() const {
+    return result_slots.empty() ? items.size() : result_slots.size();
+  }
+  [[nodiscard]] size_t OutputSlot(size_t i) const {
+    return result_slots.empty() ? items[i].output : result_slots[i];
+  }
   // A fusion candidate, identified before lowering can absorb a predicate.
   std::optional<LambOrigin> filter_origin{};
   // The guard and the bound call are the two operands of output zero.
@@ -623,8 +636,8 @@ struct LambOp {
       auto map = ProjectionStage();
       if (!map) return std::nullopt;
       if (map->masked_call && index == 1) return LambType::kVec;
-      for (const auto& item : map->items)
-        if (item.output == index - 1) return LambType::kVec;
+      for (size_t i = 0; i < map->OutputCount(); ++i)
+        if (map->OutputSlot(i) == index - 1) return LambType::kVec;
     }
     if (index == 1 && op == HighOp::kFilter && FilterStage())
       return LambType::kSel;

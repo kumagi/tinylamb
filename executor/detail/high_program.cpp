@@ -7,6 +7,7 @@
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -375,7 +376,105 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   return item;
 }
 
+std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
+    std::span<const Bound* const> items) {
+  if (items.size() < 2 || !items.front()) return {};
+  Bound merged{};
+  merged.stage.output = items.front()->stage.output;
+  auto& program = merged.stage.program;
+  program.outputs.reserve(items.size());
+  // First-use order preserves the evaluation point of each eager operation.
+  // Never commute operands, even for nominally commutative operations.
+  using Key = std::tuple<LambScalar::Kind, ValueType, BinaryOperation, uint32_t,
+                         uint32_t>;
+  std::map<Key, uint32_t> definitions;
+  std::map<size_t, uint32_t> columns;
+  std::vector<uint32_t> ids;
+  for (const auto* item : items) {
+    if (!item || !item->literals.sets.empty()) return {};
+    const auto& stage = item->stage;
+    if (stage.guard != LambInputGuard{} || !stage.program.outputs.empty() ||
+        !stage.program.Valid())
+      return {};
+    size_t rows = 0, words = 0;
+    ids.clear();
+    ids.reserve(stage.program.code.size());
+    for (auto inst : stage.program.code) {
+      using enum LambScalar::Kind;
+      if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDouble)
+        return {};
+      if (inst.kind == kInput) {
+        if (rows == stage.inputs.size()) return {};
+        const auto column = stage.inputs[rows++];
+        auto [it, fresh] = columns.try_emplace(column, program.code.size());
+        if (!fresh) {
+          if (program.code[it->second].type != inst.type) return {};
+          ids.push_back(it->second);
+          continue;
+        }
+        inst.lhs = static_cast<uint32_t>(merged.stage.inputs.size());
+        merged.stage.inputs.push_back(column);
+      } else if (inst.kind == kLiteral) {
+        // Equal words today can be rebound independently on the next run.
+        if (words == item->literals.words.size()) return {};
+        inst.lhs = static_cast<uint32_t>(merged.literals.words.size());
+        merged.literals.words.push_back(item->literals[words++]);
+      } else {
+        if (inst.kind == kBinary) {
+          inst.lhs = ids[inst.lhs];
+          inst.rhs = ids[inst.rhs];
+        } else if (inst.kind != kNull) {
+          return {};
+        }
+        const Key key{inst.kind, inst.type, inst.op, inst.lhs, inst.rhs};
+        auto [it, fresh] = definitions.try_emplace(key, program.code.size());
+        if (!fresh) {
+          ids.push_back(it->second);
+          continue;
+        }
+      }
+      if (program.code.size() == UINT32_MAX) return {};
+      ids.push_back(static_cast<uint32_t>(program.code.size()));
+      program.code.push_back(inst);
+    }
+    if (rows != stage.inputs.size() || words != item->literals.words.size())
+      return {};
+    program.outputs.push_back(ids.back());
+  }
+  if (!program.Valid()) return {};
+  return merged;
+}
+
 namespace {
+LambProjectionStage MatchProjection(const LambOp& node, const Schema& schema) {
+  LambProjectionStage stage;
+  std::vector<LambProjectionStage::Bound> bindings;
+  bool complete = true;
+  for (size_t i = 0; i < node.columns.size(); ++i) {
+    const auto& expr = node.columns[i].expression;
+    if (expr && expr->Type() == TypeTag::kColumnValue) continue;
+    LambLiteralFrame frame;
+    if (auto item = LambProjectionStage::Match(i, expr, schema, &frame))
+      bindings.push_back({std::move(*item), std::move(frame), {}});
+    else
+      complete = false;
+  }
+  if (complete && bindings.size() > 1) {
+    std::vector<const LambProjectionStage::Bound*> maps;
+    maps.reserve(bindings.size());
+    for (const auto& binding : bindings) maps.push_back(&binding);
+    if (auto dag = LambProjectionStage::Merge(maps)) {
+      stage.items.push_back(std::move(dag->stage));
+      for (const auto& binding : bindings)
+        stage.result_slots.push_back(binding.stage.output);
+      return stage;
+    }
+  }
+  for (auto& binding : bindings)
+    stage.items.push_back(std::move(binding.stage));
+  return stage;
+}
+
 // The kernel produces every computed value. Only direct references can
 // be gathered from its logical selection without evaluating more SQL.
 bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
@@ -383,7 +482,7 @@ bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
   size_t item = 0;
   const auto& required = map.inputs.front().required;
   for (size_t i = 0; i < map.columns.size(); ++i) {
-    if (item < stage.items.size() && stage.items[item].output == i) {
+    if (item < stage.OutputCount() && stage.OutputSlot(item) == i) {
       ++item;
       continue;
     }
@@ -391,7 +490,7 @@ bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
         high_detail::ResolveColumnExprOffset(input, map.columns[i].expression);
     if (!slot || *slot >= required.size() || !required[*slot]) return false;
   }
-  return item != 0 && item == stage.items.size();
+  return item != 0 && item == stage.OutputCount();
 }
 
 std::optional<LambProjectionStage::Item> MatchAggregateChild(
@@ -678,6 +777,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     auto account_scalar = [&](const LambProjectionStage::Item& item) {
       add(item.inputs.capacity(), sizeof(size_t));
       add(item.program.code.capacity(), sizeof(LambScalar::Inst));
+      add(item.program.outputs.capacity(), sizeof(uint32_t));
     };
     if (auto f = n.FilterStage(); f && f->predicate) {
       add(1, sizeof(LambProjectionStage::Item));
@@ -686,6 +786,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     if (auto map = n.ProjectionStage()) {
       add(1, sizeof(LambProjectionStage));
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
+      add(map->result_slots.capacity(), sizeof(size_t));
       for (const auto& item : map->items) account_scalar(item);
     }
     if (const auto* w = n.Window(); w && w->spec) {
@@ -1322,16 +1423,13 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
               src.shared_cte || !src.regions.empty() || !n.regions.empty())
             return invalid("invalid selection for projection");
         }
-        size_t next = 0;
-        for (const auto& item : map->items) {
-          if (!std::ranges::all_of(item.inputs, reads) || item.output < next ||
-              item.output >= n.columns.size() ||
-              LambProjectionStage::Match(item.output,
-                                         n.columns[item.output].expression,
-                                         input) != item)
-            return invalid("projection stage does not match output");
-          next = item.output + 1;
-        }
+        const auto expected = MatchProjection(n, input);
+        if (map->items != expected.items ||
+            map->result_slots != expected.result_slots)
+          return invalid("projection stage does not match output");
+        for (const auto& item : map->items)
+          if (!std::ranges::all_of(item.inputs, reads))
+            return invalid("projection input is not live");
       }
     }
     if (n.live.size() != n.schema.ColumnCount())
@@ -1631,15 +1729,10 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
     if (node.op == HighOp::kMap && node.inputs.size() == 1 &&
         node.projection.empty()) {
       const auto& schema = nodes_[node.inputs.front().producer].schema;
-      std::shared_ptr<LambProjectionStage> stage;
-      for (size_t i = 0; i < node.columns.size(); ++i) {
-        if (auto item = LambProjectionStage::Match(
-                i, node.columns[i].expression, schema)) {
-          if (!stage) stage = std::make_shared<LambProjectionStage>();
-          stage->items.push_back(std::move(*item));
-        }
-      }
-      if (stage) {
+      auto projection = MatchProjection(node, schema);
+      if (!projection.items.empty()) {
+        auto stage =
+            std::make_shared<LambProjectionStage>(std::move(projection));
         const size_t src = node.inputs.front().producer;
         const auto& filter = nodes_[src];
         if (CoversProjection(*stage, node, schema) && !node.shared_cte &&
@@ -2827,23 +2920,39 @@ std::string HighProgram::Explain() const {
     if (auto map = n.ProjectionStage(); map && map->filter_origin)
       out << " select_project=%" << n.inputs.front().producer << ".1";
     bool floating = false;
-    auto scalar = [&](const auto& item, bool predicate) {
+    auto scalar = [&](const auto& item, bool predicate, size_t slot,
+                      size_t root) {
       floating |= std::ranges::any_of(item.program.code, [](const auto& inst) {
         return inst.type == ValueType::kDouble;
       });
-      const auto result = item.program.code.back().type;
+      const auto result = item.program.code[root].type;
       out << (predicate ? " select_" : " project_")
           << (result == ValueType::kDouble    ? "f64"
               : result == ValueType::kVarChar ? "string"
               : result == ValueType::kBytes   ? "bytes"
                                               : "i64")
-          << "=%" << i << "." << item.output + 1;
+          << "=%" << i << "." << slot + 1;
       if (!item.inputs.empty()) out << " column=" << item.inputs.front();
-      out << " instructions=" << item.program.code.size();
+      if (item.program.outputs.empty())
+        out << " instructions=" << item.program.code.size();
+      else
+        out << " root=" << root;
     };
-    if (auto map = n.ProjectionStage())
-      for (const auto& item : map->items) scalar(item, false);
-    if (auto filter = n.FilterStage()) scalar(*filter->predicate, true);
+    if (auto map = n.ProjectionStage()) {
+      if (!map->result_slots.empty()) {
+        const auto& dag = map->items.front();
+        out << " dag_instructions=" << dag.program.code.size();
+        for (size_t j = 0; j < map->OutputCount(); ++j)
+          scalar(dag, false, map->OutputSlot(j), dag.program.outputs[j]);
+      } else {
+        for (const auto& item : map->items)
+          scalar(item, false, item.output, item.program.code.size() - 1);
+      }
+    }
+    if (auto filter = n.FilterStage()) {
+      const auto& item = *filter->predicate;
+      scalar(item, true, item.output, item.program.code.size() - 1);
+    }
     if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;
     if (n.FilterStage() ||
         (n.ProjectionStage() && !n.ProjectionStage()->items.empty()))

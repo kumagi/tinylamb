@@ -4288,7 +4288,8 @@ struct ScalarCell {
 Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          std::span<Value> values,
                          std::span<const uint32_t> parents, auto&& load,
-                         LambStageArena* arena = nullptr) {
+                         LambStageArena* arena = nullptr,
+                         size_t end = SIZE_MAX) {
   const auto& stage = bound.stage;
   const auto& code = stage.program.code;
   const auto& literals = bound.literals;
@@ -4325,7 +4326,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          ? PromoteBranchToDouble(values[child])
                          : values[child];
   };
-  for (size_t id = 0; id < code.size(); ++id) {
+  for (size_t id = 0; id < code.size() && id < end; ++id) {
     const auto& inst = code[id];
     switch (inst.kind) {
       case kNull:
@@ -4591,24 +4592,43 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   return Status::kSuccess;
 }
 
-Status InterpretStageRows(const LambProjectionStage::Bound& filter,
+Status InterpretStageRows(const LambProjectionStage::Bound& bound,
                           const DataChunk& input, LambStageArena* arena,
                           auto&& emit) {
-  const auto& program = filter.stage.program;
+  const auto& program = bound.stage.program;
   std::vector<Value> values(program.code.size());
   const auto parents = program.ControlParents();
-  const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
-  for (size_t lane = 0; lane < input.Size(); ++lane) {
-    if (lane % kDefaultVectorSize == 0)
-      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    const auto physical = rows ? rows[lane] : lane;
-    RETURN_IF_FAIL(EvaluateStageLane(
-        filter, values, parents,
+  auto evaluate = [&](size_t lane, size_t end) {
+    const auto physical = input.MapRowIndex(lane);
+    return EvaluateStageLane(
+        bound, values, parents,
         [&](size_t slot) {
           return ScalarCell{&input.ColumnAt(slot), physical};
         },
-        arena));
-    emit(lane, values.back());
+        arena, end);
+  };
+  for (size_t lane = 0; lane < input.Size(); ++lane) {
+    if (lane % kDefaultVectorSize == 0)
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const auto status = evaluate(lane, values.size());
+    if (!status.ok()) {
+      if (BatchExpression::MustAbort(status)) return status;
+      // Eager numeric roots are emitted in first-use order. A later
+      // output can fail on an earlier row. Replay only on error, by
+      // increasing definition prefix, to recover column-major order.
+      size_t end = 0;
+      for (auto root : program.outputs) {
+        if (root < end) continue;
+        end = static_cast<size_t>(root) + 1;
+        for (size_t r = lane; r < input.Size(); ++r) {
+          if (r % kDefaultVectorSize == 0)
+            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          RETURN_IF_FAIL(evaluate(r, end));
+        }
+      }
+      return status;
+    }
+    emit(lane, std::span<const Value>(values));
     if (arena) arena->FinishLane();
   }
   return Status::kSuccess;
@@ -4671,7 +4691,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
   rows.reserve(n);
   const auto status =
       InterpretStageRows(filter, input, arena ? &*arena : nullptr,
-                         [&](size_t lane, const Value& value) {
+                         [&](size_t lane, std::span<const Value> values) {
+                           const auto& value = values.back();
                            if (!value.IsNull() && value.Truthy())
                              rows.push_back(static_cast<uint32_t>(lane));
                          });
@@ -4757,6 +4778,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     const DataChunk& input, const Schema& schema, bool* attempted,
     bool require_names) const {
   *attempted = false;
+  if (!stage.program.outputs.empty()) return Status::kInvalidArgument;
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   if (input.ColumnCount() != schema.ColumnCount() ||
       (input.HasSelection() &&
@@ -4786,9 +4808,10 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     if (arena) arena->Reset();
   }
   ColumnVector col(stage.program.code.back().type, input.Size());
-  RETURN_IF_FAIL(InterpretStageRows(
-      *this, input, arena ? &*arena : nullptr,
-      [&](size_t, const Value& value) { col.Append(value); }));
+  RETURN_IF_FAIL(InterpretStageRows(*this, input, arena ? &*arena : nullptr,
+                                    [&](size_t, std::span<const Value> values) {
+                                      col.Append(values.back());
+                                    }));
   return col;
 }
 
@@ -4852,13 +4875,17 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   };
   bool needs_arena = stage && stage->stage.program.NeedsArena();
   size_t slots = stage ? stage->stage.inputs.size() : 0;
+  if (projection.dag) {
+    if (projection.dag->stage.inputs.size() > SIZE_MAX - slots) return false;
+    slots += projection.dag->stage.inputs.size();
+  }
   for (const auto& binding : projection.outputs) {
     if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {
       if (item->stage.inputs.size() > SIZE_MAX - slots) return false;
       slots += item->stage.inputs.size();
       needs_arena |= item->stage.program.NeedsArena();
-    } else if (input.ColumnAt(std::get<size_t>(binding)).Size() !=
-               input.PhysicalSize()) {
+    } else if (const auto* slot = std::get_if<size_t>(&binding);
+               slot && input.ColumnAt(*slot).Size() != input.PhysicalSize()) {
       return false;
     }
   }
@@ -4894,17 +4921,25 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   views.reserve(
       slots);  // Output descriptors borrow slices until RunStage returns.
   for (const auto& binding : projection.outputs) {
-    const auto* item = std::get_if<LambProjectionStage::Bound>(&binding);
-    if (!item) continue;
+    if (std::holds_alternative<size_t>(binding)) continue;
+    const auto* item = projection.dag
+                           ? (results.empty() ? &*projection.dag : nullptr)
+                           : &std::get<LambProjectionStage::Bound>(binding);
     const auto base = views.size();
-    if (!BindStageInputs(input, item->stage, views)) return false;
+    if (item && !BindStageInputs(input, item->stage, views)) return false;
     auto& scratch = results.empty() ? first : extra[results.size() - 1];
-    results.push_back({views.data() + base, item->literals.data(),
-                       scratch.values.data(), scratch.nulls.data()});
+    results.push_back(
+        {item && views.size() != base ? views.data() + base : nullptr,
+         item ? item->literals.data() : nullptr, scratch.values.data(),
+         scratch.nulls.data()});
   }
   // Workers share the standalone kernel. An adjacent filter owns its
   // fused binding and may be paired with a different projection on replay.
   auto compile = [&] {
+    if (projection.dag)
+      return JitInt64Kernels::CompileStage(
+          projection.dag->stage.program,
+          stage ? &stage->stage.program : nullptr);
     std::vector<const LambScalar*> programs;
     programs.reserve(maps);
     for (const auto& binding : projection.outputs)
@@ -4973,9 +5008,15 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       dst.AppendGatherFrom(src, physical.data(), count);
     } else {
       const auto& result = results[index++];
-      const auto& item = std::get<LambProjectionStage::Bound>(binding);
-      cols.push_back(StageResult(item.stage.program.code.back().type,
-                                 result.values, result.nulls, count));
+      const auto type =
+          projection.dag
+              ? projection.dag->stage.program
+                    .code[std::get<SharedCompiledProject::Root>(binding).id]
+                    .type
+              : std::get<LambProjectionStage::Bound>(binding)
+                    .stage.program.code.back()
+                    .type;
+      cols.push_back(StageResult(type, result.values, result.nulls, count));
     }
   }
   DataChunk batch;
@@ -5204,18 +5245,11 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     compiled->is_direct = true;
   } else {
     compiled->direct_cols.clear();
-    // Per-output programs cannot share a computed value across expressions.
-    // Keep Projection's hidden slots whenever a common expression can bind.
-    if (Projection::HasCseCandidates(expressions_, input_schema_))
-      compiled->explain_projection =
-          std::make_shared<Projection>(expressions_, input_schema_, nullptr);
-    if (BytecodeEnabled() &&
-        (!compiled->explain_projection ||
-         compiled->explain_projection->CseUseCounts().empty())) {
+    if (BytecodeEnabled()) {
       auto& outputs = compiled->outputs;
       outputs.reserve(expressions_.size());
       bool matches =
-          stage && stage->items.size() == expressions_.size() - direct;
+          stage && stage->OutputCount() == expressions_.size() - direct;
       for (size_t i = 0; i < expressions_.size(); ++i) {
         const auto& expr = expressions_[i].expression;
         if (expr && expr->Type() == TypeTag::kColumnValue) {
@@ -5228,8 +5262,9 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         }
         auto binding = BatchExpression::Bind(expr, input_schema_, i);
         if (auto* bound = std::get_if<LambProjectionStage::Bound>(&binding)) {
-          matches =
-              matches && stage->items[compiled->bound_count] == bound->stage;
+          matches = matches && stage->OutputSlot(compiled->bound_count) == i &&
+                    (!stage->result_slots.empty() ||
+                     stage->items[compiled->bound_count] == bound->stage);
           outputs.emplace_back(std::move(*bound));
           ++compiled->bound_count;
           continue;
@@ -5246,12 +5281,31 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
       // failure replays in output order using the ordinary SSA evaluator.
       compiled->wide = compiled->bound_count > 1 &&
                        compiled->bound_count + direct == outputs.size();
+      if (compiled->wide) {
+        std::vector<const LambProjectionStage::Bound*> maps;
+        maps.reserve(compiled->bound_count);
+        for (const auto& output : outputs)
+          if (const auto* map =
+                  std::get_if<LambProjectionStage::Bound>(&output))
+            maps.push_back(map);
+        compiled->dag = LambProjectionStage::Merge(maps);
+        if (compiled->dag) {
+          const auto& roots = compiled->dag->stage.program.outputs;
+          size_t next = 0;
+          for (auto& output : outputs)
+            if (std::holds_alternative<LambProjectionStage::Bound>(output))
+              output = SharedCompiledProject::Root{roots[next++]};
+        }
+      }
       if (!compiled->wide)
         for (auto& output : outputs)
           if (auto* map = std::get_if<LambProjectionStage::Bound>(&output))
             map->kernel = JitInt64Kernels::CompileStage(map->stage.program);
       // A stale descriptor or any bytecode fallback invalidates the pair.
-      if (matches && compiled->bound_count == stage->items.size() &&
+      if (matches && !stage->result_slots.empty())
+        matches = stage->items.size() == 1 && compiled->dag &&
+                  compiled->dag->stage == stage->items.front();
+      if (matches && compiled->bound_count == stage->OutputCount() &&
           compiled->bound_count + direct == outputs.size() &&
           outputs.size() == expressions_.size())
         compiled->filter_origin = stage->filter_origin;
@@ -5267,6 +5321,19 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           }
         }
         std::ranges::reverse(compiled->transfers);
+      }
+    }
+    // Keep hidden projection slots for expressions outside the shared DAG.
+    if (!compiled->dag &&
+        Projection::HasCseCandidates(expressions_, input_schema_)) {
+      compiled->explain_projection =
+          std::make_shared<Projection>(expressions_, input_schema_, nullptr);
+      if (!compiled->explain_projection->CseUseCounts().empty()) {
+        compiled->outputs.clear();
+        compiled->bound_count = 0;
+        compiled->wide = false;
+        compiled->filter_origin.reset();
+        compiled->transfers.clear();
       }
     }
   }
@@ -5410,6 +5477,11 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
       }
       continue;
     }
+    if (const auto* root = std::get_if<SharedCompiledProject::Root>(&binding)) {
+      cols.emplace_back(compiled_->dag->stage.program.code[root->id].type,
+                        input.Size());
+      continue;
+    }
     if (auto map = std::get_if<LambProjectionStage::Bound>(&binding)) {
       bool attempted = false;
       auto result = map->Evaluate(input, input_schema_, &attempted);
@@ -5424,6 +5496,16 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
     ASSIGN_OR_RETURN(ColumnVector, col,
                      fallback.Evaluate(input, /*layout_matches=*/true));
     cols.push_back(std::move(col));
+  }
+  if (compiled_->dag) {
+    RETURN_IF_FAIL(InterpretStageRows(
+        *compiled_->dag, input, nullptr,
+        [&](size_t, std::span<const Value> values) {
+          for (size_t i = 0; i < cols.size(); ++i)
+            if (auto* root = std::get_if<SharedCompiledProject::Root>(
+                    &compiled_->outputs[i]))
+              cols[i].Append(values[root->id]);
+        }));
   }
   if (owned) {
     for (auto [dst, src] : compiled_->transfers)
@@ -5459,6 +5541,29 @@ Status ProjectOp::ProcessInPlaceSelection(PipelineContext* ctx,
 }
 
 void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
+  if (compiled_ && compiled_->dag) {
+    const auto& program = compiled_->dag->stage.program;
+    const auto pad = std::string(static_cast<size_t>(std::max(0, indent)), ' ');
+    out << pad << "lamb_scalar_dag outputs=" << program.outputs.size()
+        << " inputs=" << compiled_->dag->stage.inputs.size()
+        << " instructions=" << program.code.size() << "\n";
+    std::vector<size_t> uses(program.code.size());
+    for (const auto& inst : program.code)
+      if (inst.kind == LambScalar::Kind::kBinary) {
+        ++uses[inst.lhs];
+        ++uses[inst.rhs];
+      }
+    for (auto id : program.outputs) ++uses[id];
+    size_t shared = 0, readers = 0;
+    for (size_t i = 0; i < uses.size(); ++i)
+      if (uses[i] > 1 && program.code[i].kind == LambScalar::Kind::kBinary) {
+        ++shared;
+        readers += uses[i];
+      }
+    if (shared)
+      out << pad << "ComputeScalar slots=" << shared << " uses=" << readers
+          << "\n";
+  }
   if (compiled_ && compiled_->HasCallGuard())
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "lamb_masked_call_batches="

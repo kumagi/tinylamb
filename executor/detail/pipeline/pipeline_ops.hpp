@@ -697,7 +697,11 @@ class ProjectOp final : public PipelineOperator {
     bool is_direct{false};
     bool has_query{false};
     std::vector<size_t> direct_cols;
-    using Output = std::variant<size_t, LambProjectionStage::Bound,
+    struct Root {
+      uint32_t id;
+    };
+    std::optional<LambProjectionStage::Bound> dag;
+    using Output = std::variant<size_t, Root, LambProjectionStage::Bound,
                                 BatchExpression::Bytecode>;
     std::vector<Output> outputs;
     size_t bound_count{};

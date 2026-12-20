@@ -245,8 +245,8 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   auto code = high.Instructions();
   auto stage = code.back().ProjectionStage();
   ASSERT_TRUE(stage && stage->filter_origin);
-  ASSERT_EQ(stage->items.size(), 2U);
-  EXPECT_EQ(stage->items[1].output, 2U);
+  ASSERT_EQ(stage->OutputCount(), 2U);
+  EXPECT_EQ(stage->OutputSlot(1), 2U);
 
   HighProgram::Tail broken(code.begin(), code.end());
   auto missing = std::make_shared<LambProjectionStage>(*stage);
@@ -399,6 +399,114 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
               before + (jit ? (overflow ? 3 : 4) : 0));
     ASSERT_SUCCESS(tx.PreCommit());
   }
+}
+
+TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
+  auto product = [&] { return BinaryExpressionExp(a, kMultiply, b); };
+  std::vector<NamedExpression> outputs{
+      {"ab", product()},
+      {"a", a},
+      {"plus",
+       BinaryExpressionExp(product(), kAdd, ConstantValueExp(Value(1)))},
+      {"ratio", BinaryExpressionExp(product(), kDivide, b)},
+      {"copy", product()}};
+  const auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema,
+                                   std::vector<Row>{Row({Value(2), Value(3)})}),
+      outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  EXPECT_EQ(stage->result_slots, (std::vector<size_t>{0, 2, 3, 4}));
+  EXPECT_EQ(stage->items.front().program.outputs,
+            (std::vector<uint32_t>{2, 4, 5, 2}));
+  EXPECT_NE(high.Explain().find("dag_instructions=6"), std::string::npos);
+  ProjectOp project(outputs, schema, {}, stage);
+  std::ostringstream explain;
+  project.DumpExplain(explain, 0);
+  EXPECT_NE(
+      explain.str().find("lamb_scalar_dag outputs=4 inputs=2 instructions=6"),
+      std::string::npos)
+      << explain.str();
+  EXPECT_NE(explain.str().find("ComputeScalar slots=1 uses=4"),
+            std::string::npos);
+  DataChunk input(schema), bad(schema);
+  input.Append(Row({Value(2), Value(3)}));
+  input.Append(Row({Value(), Value(7)}));
+  input.Append(Row({Value(-4), Value(-2)}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 0, 1, 2});
+  bad.Append(Row({Value(4), Value(0)}));
+  bad.Append(Row({Value(INT64_MAX), Value(2)}));
+  const auto expected =
+      outputs.front().expression->TryEvaluate(bad.RowAt(1), schema);
+  ASSERT_FALSE(expected.HasValue());
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  bool exhausted = false;
+  for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
+    DataChunk result;
+    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t row = 0; row < input.Size(); ++row)
+      for (size_t col = 0; col < outputs.size(); ++col) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, value,
+            outputs[col].expression->TryEvaluate(input.RowAt(row), schema));
+        EXPECT_EQ(result.RowAt(row)[col], value) << row << " " << col;
+      }
+
+    const auto status = project.Process(context, bad, &result, &exhausted);
+    EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
+    EXPECT_EQ(status.GetMessage(), expected.GetStatus().GetMessage());
+    EXPECT_TRUE(result.Empty());
+  }
+  if (JitInt64Kernels::Available())
+    EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+}
+
+TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  auto bind = [&](size_t slot, int n) {
+    LambProjectionStage::Bound bound{};
+    auto item = LambProjectionStage::Match(
+        slot,
+        BinaryExpressionExp(ColumnValueExp("t.a"), kAdd,
+                            ConstantValueExp(Value(n))),
+        schema, &bound.literals);
+    EXPECT_TRUE(item);
+    if (item) bound.stage = *item;
+    return bound;
+  };
+  auto left = bind(0, 3), right = bind(1, 3);
+  const LambProjectionStage::Bound* items[] = {&left, &right};
+  auto first = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(first);
+  auto& graph = first->stage.program;
+  ASSERT_TRUE(graph.Valid());
+  EXPECT_EQ(first->stage.inputs.size(), 1U);
+  EXPECT_EQ(first->literals.words, (std::vector<int64_t>{3, 3}));
+  EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{2, 4}));
+
+  right = bind(1, 8);
+  auto second = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(first->stage, second->stage);
+  EXPECT_EQ(second->literals.words, (std::vector<int64_t>{3, 8}));
+  right.literals.words.clear();
+  EXPECT_FALSE(LambProjectionStage::Merge(items));
+  graph.outputs = {4, 4};
+  EXPECT_FALSE(graph.Valid());
+  graph.outputs = {2, 5};
+  EXPECT_FALSE(graph.Valid());
+  graph.outputs = {2, 4};
+  graph.code.back().op = kEquals;
+  EXPECT_FALSE(graph.Valid());
 }
 
 TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
@@ -3341,7 +3449,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   const auto view = retained->program.Instructions();
   const auto stage = view.back().ProjectionStage();
   ASSERT_TRUE(stage);
-  ASSERT_EQ(stage->items.size(), 2U);
+  ASSERT_EQ(stage->OutputCount(), 2U);
   EXPECT_EQ(view.back().ResultType(1), LambType::kVec);
   EXPECT_EQ(view.back().ResultType(2), LambType::kVec);
   EXPECT_FALSE(view.back().ResultType(3));
@@ -3360,7 +3468,8 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   broken.back().Stage()->attrs = invalid;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   invalid->items.back().guard = {};
-  invalid->items.back().output = 0;
+  ASSERT_EQ(invalid->result_slots, (std::vector<size_t>{0, 1}));
+  invalid->result_slots[1] = 0;
   ASSERT_TRUE(broken.back().Stage());
   broken.back().Stage()->attrs = LambStage::Project{};
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
@@ -3450,7 +3559,7 @@ TEST(HighProgramTest,
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
   ASSERT_TRUE(stage && !stage->filter_origin);
-  ASSERT_EQ(stage->items.size(), 2U);
+  ASSERT_EQ(stage->OutputCount(), 2U);
   DataChunk input(schema), out;
   const Value text("a long string beyond inline storage");
   input.Append(Row({Value(INT64_MAX), Value(1), Value("overflow")}));
