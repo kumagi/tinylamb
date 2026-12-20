@@ -110,6 +110,10 @@ class LambStageArena {
   const StringSlice* MakeSlice(size_t length, Fill fill) noexcept {
     if (status_ != StatusCode::kSuccess) return nullptr;
     const bool small = length <= StringSlice::kInlineLimit;
+    if (length > UINT32_MAX) {
+      status_ = StatusCode::kTooBigData;
+      return nullptr;
+    }
     auto* slice = AllocateSlice(small ? 0 : length);
     if (!slice) return nullptr;
     char local[StringSlice::kInlineLimit];

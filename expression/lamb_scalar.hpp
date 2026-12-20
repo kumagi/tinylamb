@@ -17,6 +17,7 @@
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/text_encoding.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -359,6 +360,8 @@ struct LambScalar {
       return ValueType::kInt64;
     if (SliceInput(input)) {
       using enum ScalarFunctionId;
+      if (!second && TextEncoding::Encodes(builtin)) return ValueType::kVarChar;
+      if (!second && TextEncoding::Decodes(builtin)) return ValueType::kBytes;
       if (!second && (builtin == kReverse ||
                       (builtin == kByteReverse && input == ValueType::kBytes)))
         return input;

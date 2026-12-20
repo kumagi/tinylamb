@@ -49,6 +49,7 @@
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/repeated_text.hpp"
 #include "expression/reversed_text.hpp"
+#include "expression/text_encoding.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -85,6 +86,9 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   const StringSlice* result;
   if (id == ScalarFunctionId::kConcat && second) {
     result = Concat(input, *second);
+  } else if (TextEncoding::Encodes(id) || TextEncoding::Decodes(id)) {
+    ASSIGN_OR_RETURN(TextEncoding, text, TextEncoding::Prepare(id, input));
+    result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
   } else if (id == ScalarFunctionId::kReverse ||
              id == ScalarFunctionId::kByteReverse) {
     if (!bytes && id == ScalarFunctionId::kByteReverse) return Status::kCorrupt;

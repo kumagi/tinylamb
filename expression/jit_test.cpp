@@ -356,8 +356,8 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
     if (signatures != before) ++functions;
   }
   // Coverage floors from the W2.2 inventory. Aliases share a registry ID.
-  EXPECT_GE(functions, 97U);
-  EXPECT_GE(signatures, 208U);
+  EXPECT_GE(functions, 103U);
+  EXPECT_GE(signatures, 220U);
 }
 
 TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {

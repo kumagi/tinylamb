@@ -4484,7 +4484,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                         integer_arg ? right.value->value.int_value : 0,
                         length ? std::optional<int64_t>(length->value.int_value)
                                : std::nullopt));
-                return source == ValueType::kBytes
+                return inst.type == ValueType::kBytes
                            ? Value::Bytes(slice->View())
                            : Value(std::string(slice->View()));
               }

@@ -2958,6 +2958,48 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
+TEST(FunctionCallTest, EncodingResultsPreserveBinaryPayloadAndStaticType) {
+  const Schema schema;
+  const auto bytes = Value::Bytes(std::string("\xff\0a", 3));
+  for (const auto& [format, expected] : {std::pair{"hex", "ff0061"},
+                                         {"base32", "74AGC==="},
+                                         {"base64", "/wBh"}}) {
+    const auto encode =
+        FunctionCallExp(std::string("to_") + format, {ConstantValueExp(bytes)});
+    const auto decode =
+        FunctionCallExp(std::string("from_") + format, {encode});
+
+    ASSIGN_OR_ASSERT_FAIL(Value, text, encode->TryEvaluate(Row{}, schema));
+    ASSIGN_OR_ASSERT_FAIL(Value, raw, decode->TryEvaluate(Row{}, schema));
+
+    EXPECT_EQ(text, Value(expected));
+    EXPECT_EQ(raw, bytes);
+    EXPECT_EQ(encode->ResultType(schema).GetType(), TypeTag::kVarChar);
+    EXPECT_EQ(decode->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(decode->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+  }
+}
+
+TEST(FunctionCallTest, DecodersKeepPaddingAndOddHexSemantics) {
+  const auto odd = ExecuteFunction("from_hex", {Value("a00")});
+  const auto lower = ExecuteFunction("from_base32", {Value("m y=ignore!")});
+  const auto spaced = ExecuteFunction("from_base64", {Value(" Z\ng= = ")});
+  const auto unpadded = ExecuteFunction("from_base64", {Value("Zg")});
+
+  ASSERT_TRUE(odd.HasValue());
+  EXPECT_EQ(odd.Value(), Value::Bytes(std::string("\x0a\0", 2)));
+  for (const auto* result : {&lower, &spaced, &unpadded}) {
+    ASSERT_TRUE(result->HasValue());
+    EXPECT_EQ(result->Value(), Value::Bytes("f"));
+  }
+  EXPECT_EQ(
+      ExecuteFunction("from_hex", {Value("01x")}).GetStatus().GetMessage(),
+      "FROM_HEX: invalid hex character at offset 2 in '01x'");
+  EXPECT_EQ(
+      ExecuteFunction("from_base64", {Value("Z=g")}).GetStatus().GetMessage(),
+      "FROM_BASE64: invalid character after padding");
+}
+
 TEST(FunctionCallTest, ReverseAndTrimKeepByteResults) {
   const Schema schema;
   const auto bytes = ConstantValueExp(Value::Bytes(std::string("a\0b", 3)));

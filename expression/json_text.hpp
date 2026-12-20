@@ -233,22 +233,25 @@ class Validator {
 inline bool IsValid(std::string_view text) {
   return IsValidUtf8Text(text) && Validator(text).Valid();
 }
-inline std::string EncodeBase64(std::string_view input) {
+inline void WriteBase64(std::string_view input, char* out) noexcept {
   static constexpr std::string_view kAlphabet =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve((input.size() + 2) / 3 * 4);
   for (size_t i = 0; i < input.size(); i += 3) {
     const size_t rem = input.size() - i;
     const auto byte = [&](size_t off) -> uint32_t {
       return rem > off ? static_cast<unsigned char>(input[i + off]) : 0U;
     };
     const uint32_t triple = (byte(0) << 16) | (byte(1) << 8) | byte(2);
-    out.push_back(kAlphabet[(triple >> 18) & 0x3F]);
-    out.push_back(kAlphabet[(triple >> 12) & 0x3F]);
-    out.push_back(rem > 1 ? kAlphabet[(triple >> 6) & 0x3F] : '=');
-    out.push_back(rem > 2 ? kAlphabet[triple & 0x3F] : '=');
+    *out++ = kAlphabet[(triple >> 18) & 0x3F];
+    *out++ = kAlphabet[(triple >> 12) & 0x3F];
+    *out++ = rem > 1 ? kAlphabet[(triple >> 6) & 0x3F] : '=';
+    *out++ = rem > 2 ? kAlphabet[triple & 0x3F] : '=';
   }
+}
+
+inline std::string EncodeBase64(std::string_view input) {
+  std::string out((input.size() + 2) / 3 * 4, '\0');
+  WriteBase64(input, out.data());
   return out;
 }
 

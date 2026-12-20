@@ -6,6 +6,7 @@
 #include "common/platform/process.hpp"
 #include "expression/repeated_text.hpp"
 #include "expression/reversed_text.hpp"
+#include "expression/text_encoding.hpp"
 
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX gmtime_r/timegm
 #include <time.h>
@@ -4431,48 +4432,6 @@ ValOr EvalArrayConcat(const Vals& av) {
   }
   return Value::Array(std::move(merged), std::move(elem_type));
 }
-ValOr EvalFromBase(const Vals& av, bool b64) {
-  const char* lbl = b64 ? "FROM_BASE64" : "FROM_BASE32";
-  PREP(1, lbl);
-  const string in = Raw(av[0]);
-  const int step = b64 ? 6 : 5;
-  string out;
-  out.reserve(in.size() * ToSz(step) / 8);
-  uint32_t buf = 0;
-  int bits = 0;
-  size_t data_c = 0, pad_c = 0;
-  for (char c : in) {
-    if (IsSp(c)) {
-      continue;
-    }
-    if (c == '=') {
-      if (!b64) {
-        break;
-      }
-      FAIL_IF(++pad_c > 2, "FROM_BASE64: invalid padding");
-      continue;
-    }
-    FAIL_IF(b64 && pad_c > 0, "FROM_BASE64: invalid character after padding");
-    const int d = (c >= 'A' && c <= 'Z')   ? (c - 'A')
-                  : (c >= 'a' && c <= 'z') ? (c - 'a' + (b64 ? 26 : 0))
-                  : (b64 ? IsDig(c) : (c >= '2' && c <= '7'))
-                      ? (b64 ? (c - '0' + 52) : (c - '2' + 26))
-                  : (b64 && (c == '+' || c == '/')) ? (c == '+' ? 62 : 63)
-                                                    : -1;
-    FAIL_IF(d < 0, string(lbl) + ": invalid character in input");
-    ++data_c;
-    buf = (buf << step) | ToU(d);
-    bits += step;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push_back(ToCh((buf >> bits) & 0xFF));
-    }
-  }
-  FAIL_IF(b64 && pad_c > 0 && ((data_c + pad_c) % 4 != 0),
-          "FROM_BASE64: invalid padding");
-  return Value::Bytes(std::move(out));
-}
-
 ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
                                   bool* handled) {
   *handled = true;
@@ -4672,68 +4631,16 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
                    static_cast<unsigned long long>(r2 & 0xFFFFFFFFFFFFULL));
     return Value(string(buf.data(), 36));
   }
-  if (id == SF::kToHex) {
-    PREP(1, "TO_HEX");
-    FAIL_IF(!IsByt(av[0]) && (!IsStr(av[0]) || av[0].IsInterval()),
+  if (TextEncoding::Encodes(id) || TextEncoding::Decodes(id)) {
+    PREP(1, AsciiToUpper(name));
+    FAIL_IF(id == SF::kToHex && !IsByt(av[0]) &&
+                (!IsStr(av[0]) || av[0].IsInterval()),
             "TO_HEX requires BYTES or STRING");
-    return Value(digest::ToHex(Raw(av[0])));
-  }
-  if (id == SF::kToBase64) {
-    PREP(1, "TO_BASE64");
-    return Value(json_text::EncodeBase64(Raw(av[0])));
-  }
-  RET_IF(In(id, SF::kFromBase64, SF::kFromBase32),
-         EvalFromBase(av, id == SF::kFromBase64));
-  if (id == SF::kToBase32) {
-    PREP(1, "TO_BASE32");
-    static constexpr SV kAlpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    static constexpr array<size_t, 5> kPad{0, 6, 4, 3, 1};
-    const string in = Raw(av[0]);
-    string out;
-    out.reserve((in.size() + 4) / 5 * 8);
-    uint64_t buf = 0;
-    int bits = 0;
-    for (char c : in) {
-      buf = (buf << 8) | ToUc(c);
-      bits += 8;
-      while (bits >= 5) {
-        out.push_back(kAlpha[(buf >> (bits -= 5)) & 0x1F]);
-      }
-    }
-    if (bits > 0) {
-      out.push_back(kAlpha[(buf << (5 - bits)) & 0x1F]);
-    }
-    out.append(kPad[in.size() % 5], '=');
-    return Value(std::move(out));
-  }
-  if (id == SF::kFromHex) {
-    PREP(1, "FROM_HEX");
-    const string t = Raw(av[0]);
-    string out;
-    out.reserve(t.size() / 2);
-    auto nib = [](char c) -> int {
-      const int lc = ToUc(c) | 32;
-      return IsDig(c) ? c - '0'
-                      : ((lc >= 'a' && lc <= 'f') ? lc - 'a' + 10 : -1);
-    };
-    auto bad = [&](size_t off) {
-      return ErrArg("FROM_HEX: invalid hex character at offset " +
-                    to_string(off) + " in '" +
-                    (t.size() > 64 ? (t.substr(0, 64) + "...") : t) + "'");
-    };
-    size_t i = 0;
-    if (t.size() % 2 != 0) {
-      const int hi = nib(t[0]);
-      RET_IF(hi < 0, bad(0));
-      out.push_back(ToCh(hi));
-      i = 1;
-    }
-    for (; i + 1 < t.size(); i += 2) {
-      const int hi = nib(t[i]), lo = nib(t[i + 1]);
-      RET_IF(hi < 0 || lo < 0, bad(hi < 0 ? i : i + 1));
-      out.push_back(ToCh((hi * 16) + lo));
-    }
-    return Value::Bytes(std::move(out));
+    string storage;
+    LET(TextEncoding, text, TextEncoding::Prepare(id, RawV(av[0], storage)));
+    string out(text.Size(), '\0');
+    text.WriteTo(out.data());
+    return MakeTextVal(std::move(out), TextEncoding::Decodes(id));
   }
   if (id == SF::kArrayReverse) {
     PREP(1, "ARRAY_REVERSE");
@@ -4953,7 +4860,94 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
   return ErrArg("Function calls are not yet executable: " + name);
 }
 
+int HexNibble(char c) noexcept {
+  const int lc = ToUc(c) | 32;
+  return IsDig(c) ? c - '0' : (lc >= 'a' && lc <= 'f' ? lc - 'a' + 10 : -1);
+}
+
+int BaseDigit(char c, bool b64) noexcept {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + (b64 ? 26 : 0);
+  if (!b64) return c >= '2' && c <= '7' ? c - '2' + 26 : -1;
+  if (IsDig(c)) return c - '0' + 52;
+  return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
 }  // namespace
+
+StatusOr<TextEncoding> TextEncoding::Prepare(SF id, SV in) {
+  if (Encodes(id)) {
+    const size_t group = id == SF::kToHex ? 1 : id == SF::kToBase64 ? 3 : 5;
+    const size_t width = id == SF::kToHex ? 2 : id == SF::kToBase64 ? 4 : 8;
+    const size_t groups = in.size() / group + (in.size() % group != 0);
+    if (groups > string{}.max_size() / width) return Status::kTooBigData;
+    return TextEncoding(id, in, groups * width);
+  }
+  if (id == SF::kFromHex) {
+    for (size_t i = 0; i < in.size(); ++i) {
+      if (HexNibble(in[i]) < 0)
+        return ErrArg("FROM_HEX: invalid hex character at offset " +
+                      to_string(i) + " in '" + string(in.substr(0, 64)) +
+                      (in.size() > 64 ? "...'" : "'"));
+    }
+    return TextEncoding(id, in, in.size() / 2 + in.size() % 2);
+  }
+  if (!Decodes(id)) return Status::kCorrupt;
+  const bool b64 = id == SF::kFromBase64;
+  size_t digits = 0, padding = 0;
+  for (char c : in) {
+    if (IsSp(c)) continue;
+    if (c == '=') {
+      if (!b64) break;
+      FAIL_IF(++padding > 2, "FROM_BASE64: invalid padding");
+      continue;
+    }
+    FAIL_IF(padding, "FROM_BASE64: invalid character after padding");
+    FAIL_IF(BaseDigit(c, b64) < 0,
+            b64 ? "FROM_BASE64: invalid character in input"
+                : "FROM_BASE32: invalid character in input");
+    ++digits;
+  }
+  FAIL_IF(padding && (digits + padding) % 4, "FROM_BASE64: invalid padding");
+  const size_t step = b64 ? 6 : 5;
+  return TextEncoding(id, in, (digits / 8) * step + ((digits % 8) * step) / 8);
+}
+
+void TextEncoding::WriteTo(char* out) const noexcept {
+  if (id_ == SF::kToHex) return digest::WriteHex(input_, out);
+  if (id_ == SF::kToBase64) return json_text::WriteBase64(input_, out);
+  if (id_ == SF::kFromHex) {
+    size_t i = 0;
+    if (input_.size() % 2) *out++ = ToCh(HexNibble(input_[i++]));
+    for (; i < input_.size(); i += 2)
+      *out++ = ToCh(HexNibble(input_[i]) * 16 + HexNibble(input_[i + 1]));
+    return;
+  }
+  uint32_t buf = 0;
+  int bits = 0;
+  if (id_ == SF::kToBase32) {
+    static constexpr SV alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    char* const end = out + size_;
+    for (char c : input_) {
+      buf = (buf << 8) | ToUc(c);
+      bits += 8;
+      while (bits >= 5) *out++ = alphabet[(buf >> (bits -= 5)) & 31];
+    }
+    if (bits) *out++ = alphabet[(buf << (5 - bits)) & 31];
+    std::fill(out, end, '=');
+    return;
+  }
+  const bool b64 = id_ == SF::kFromBase64;
+  const int step = b64 ? 6 : 5;
+  for (char c : input_) {
+    if (c == '=') break;
+    const int digit = BaseDigit(c, b64);
+    if (digit < 0) continue;  // Whitespace was validated by Prepare.
+    buf = (buf << step) | ToU(digit);
+    bits += step;
+    if (bits >= 8) *out++ = ToCh((buf >> (bits -= 8)) & 255);
+  }
+}
 
 StatusOr<SV> TrimView(SV input, bool bytes, SF id, optional<SV> cutset) {
   const bool lead = id != SF::kRtrim, trail = id != SF::kLtrim;

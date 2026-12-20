@@ -17,18 +17,22 @@
 
 namespace tinylamb::digest {
 
-inline std::string ToHex(std::string_view raw) {
+// The caller supplies exactly two output bytes per input byte.
+inline void WriteHex(std::string_view raw, char* out) noexcept {
   static constexpr std::string_view kDigits = "0123456789abcdef";
-  std::string out;
-  if (raw.size() > out.max_size() / 2) {
-    throw std::length_error("hex digest is too large");
-  }
-  out.reserve(raw.size() * 2);
   for (const char c : raw) {
     const auto b = static_cast<unsigned char>(c);
-    out.push_back(kDigits[b >> 4]);
-    out.push_back(kDigits[b & 0xF]);
+    *out++ = kDigits[b >> 4];
+    *out++ = kDigits[b & 0xF];
   }
+}
+
+inline std::string ToHex(std::string_view raw) {
+  if (raw.size() > std::string{}.max_size() / 2) {
+    throw std::length_error("hex digest is too large");
+  }
+  std::string out(raw.size() * 2, '\0');
+  WriteHex(raw, out.data());
   return out;
 }
 

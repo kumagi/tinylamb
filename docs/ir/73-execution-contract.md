@@ -430,6 +430,8 @@ STRING から INT64・FLOAT64 への変換では、列またはリテラルか�
 
 `SUBSTR`、`SUBSTRING`、`BYTE_SUBSTR` は長さを省略できる。STRING は UTF-8 の文字、BYTES はバイトを単位とし、`BYTE_SUBSTR` は BYTES のみを受け取る。AST、通常評価、LLVM から呼ぶ関数で同じ `SubstringView` を使う。LLVM は元の列、実行時フレーム、アリーナのいずれかから部分列を借用し、記述子だけをアリーナに置く。
 
+文字列変換は入力表現と結果型を別に扱う。入力型はスライスの読み方を決め、通常評価と JIT の出力は `Inst::type` に従う。`TO_HEX`、`TO_BASE32`、`TO_BASE64` は STRING と BYTES から STRING を返し、対応する `FROM_*` はどちらからも BYTES を返す。AST と両ステージが [TextEncoding](../../expression/text_encoding.hpp) で検証とサイズ計算を共有し、引数の寿命内に結果領域へ書き込む。ステージは 32 ビット長に収まらない出力を割り当て前に拒否する。失敗した変換を NULL と区別し、未選択行では検証しない。
+
 `REVERSE` は STRING と BYTES で入力型を保ち、`BYTE_REVERSE` は BYTES のみを受け付ける。AST とステージで [ReversedText](../../expression/reversed_text.hpp) を共有する。BYTES は全バイトを逆順にする。STRING は先頭の孤立した UTF-8 継続バイトを除き、各非継続バイトと後続の継続バイトを一組として逆順にする。出力長の確定後、ステージではアリーナの領域に直接書く。TRIM、LTRIM、RTRIM も入力型を保つ。
 
 2 引数の `CONCAT` は STRING 同士または BYTES 同士を連結する。片方が空で他方に既存のスライスがあるときは、呼び出し中だけそれを借用する。`REPEAT` は STRING または BYTES と INT64 の回数を受け取り、入力と同じ型で返す。AST とステージで [出力長の検査と書き込み](../../expression/repeated_text.hpp) を共有する。回数が負の場合と結果が 1,000,000 バイトを超える場合は、領域を確保する前に SQL エラーとする。`IFERROR` などの捕捉対象になる。

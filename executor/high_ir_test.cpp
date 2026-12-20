@@ -2274,6 +2274,90 @@ TEST(HighProgramTest, TextResultAbiSeparatesCutsetsCountsAndLengths) {
       {2, 1, 3, 2, 4, 0}, {});
 }
 
+TEST(HighProgramTest, EncodingStagesChangeResultTypeAndReplayDecodeFailures) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b");
+  struct Codec {
+    ScalarFunctionId encode, decode;
+    const char* valid;
+    const char* invalid;
+  };
+  for (const auto& codec : {Codec{kToHex, kFromHex, "a00", "aaX"},
+                            Codec{kToBase32, kFromBase32, "m y======", "1"},
+                            Codec{kToBase64, kFromBase64, " Zg==", "ab=c"}}) {
+    const std::string to(ScalarFunctionName(codec.encode)),
+        from(ScalarFunctionName(codec.decode));
+    DataChunk input(schema);
+    input.Append(Row({Value(), Value()}));
+    for (const auto& text : std::vector<std::string>{
+             "", codec.valid, codec.invalid, std::string(96, 'A'), "!",
+             std::string("\xff\0a", 3)})
+      input.Append(Row({Value(std::string(text)), Value::Bytes(text)}));
+    const std::vector<uint32_t> all{5, 0, 4, 1, 6, 2, 3, 4};
+    for (const auto& column : {s, b}) {
+      const auto encode = FunctionCallExp(to, {column});
+      const auto decode = FunctionCallExp(from, {column});
+      CheckBuiltinStage(schema, input, encode, all, {}, codec.encode,
+                        ValueType::kVarChar);
+      CheckBuiltinStage(schema, input, decode, {2, 4, 0, 1, 2}, {3, 5, 6},
+                        codec.decode, ValueType::kBytes);
+      CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {decode, b}),
+                        all, {});
+      CheckBuiltinStage(
+          schema, input,
+          FunctionCallExp("ifnull", {FunctionCallExp(from, {encode}), b}), all,
+          {});
+    }
+  }
+}
+
+TEST(HighProgramTest,
+     EncodingChargesOnlyDemandedResultsAndCannotCatchGrantFailure) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  DataChunk input(schema);
+  for (const auto& v : {Value("skip"), Value()})
+    input.Append(Row({v, Value::Bytes(std::string(8192, 'a'))}));
+  const auto s = ColumnValueExp("t.s");
+  const auto encode = FunctionCallExp("to_hex", {ColumnValueExp("t.b")});
+  const auto expr =
+      FunctionCallExp("iferror", {FunctionCallExp("ifnull", {s, encode}), s});
+  LambProjectionStage::Bound bound{};
+  const auto item =
+      LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  bound.stage = *item;
+
+  for (bool jit : {false, true}) {
+    if (jit) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096));
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &grant);
+    for (uint32_t row : {0U, 1U, 0U}) {
+      input.SetSelection(std::array<uint32_t, 1>{row});
+      bool attempted = false;
+      auto result = bound.Evaluate(input, schema, &attempted);
+
+      EXPECT_EQ(attempted, jit);
+      EXPECT_EQ(grant.UsedBytes(), 0U);
+      if (row) {
+        EXPECT_EQ(result.GetStatus(), Status::kMemoryLimitExceeded);
+      } else {
+        ASSERT_SUCCESS(result.GetStatus());
+        EXPECT_EQ(result.Value().ValueAt(0), Value("skip"));
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, ReverseStagesPreserveBytesAndUtf8Boundaries) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
