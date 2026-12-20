@@ -4,6 +4,8 @@
 
 #include <bit>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -15,7 +17,7 @@
 
 namespace tinylamb {
 
-// One pure, ordered scalar expression in a LambIR stage. Instruction i
+// A pure, ordered scalar DAG in a LambIR stage. Instruction i
 // defines value i. Only input and literal ordinals cross the kernel ABI.
 struct LambScalar {
   struct Input {
@@ -190,6 +192,9 @@ struct LambScalar {
     return NeedsPostorder(false);
   }
   std::vector<Inst> code;
+  // The implicit single output is code.back(). Explicit outputs share one
+  // input and literal frame. Result order need not match definition order.
+  std::vector<uint32_t> outputs{};
   bool operator==(const LambScalar&) const = default;
   // Frame slots precede a variable tail. A text slot holds a word offset
   // to the byte count and payload, so a copied binding needs no relocation.
@@ -577,6 +582,36 @@ struct LambScalar {
           return false;
       }
       ++id;
+    }
+    if (!outputs.empty()) {
+      // Explicit roots currently share an eager numeric domain. Prove
+      // reachability before allowing an otherwise dead checked operation
+      // to introduce an observable error.
+      if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
+          code.back().kind != Kind::kBinary)
+        return false;
+      std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
+      if (!live) return false;
+      for (auto root : outputs) {
+        if (root >= code.size()) return false;
+        live[root] = true;
+      }
+      for (size_t i = code.size(); i-- > 0;) {
+        const auto& inst = code[i];
+        if (!live[i] ||
+            (inst.type != ValueType::kInt64 && inst.type != ValueType::kDouble))
+          return false;
+        if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
+            inst.kind == Kind::kNull)
+          continue;
+        using enum BinaryOperation;
+        if (inst.kind != Kind::kBinary ||
+            (inst.op != kAdd && inst.op != kSubtract && inst.op != kMultiply &&
+             inst.op != kDivide))
+          return false;
+        live[inst.lhs] = live[inst.rhs] = true;
+      }
+      return true;
     }
     return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||

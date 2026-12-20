@@ -129,7 +129,9 @@ class JitInt64Kernels {
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr);
-  // Bind one Output per compiled projection in program order.
+  // Bind one Output per compiled projection in program order. A single
+  // multi-root program binds one Output per root in declared order and
+  // takes its row and literal inputs only from the first descriptor.
   // All entry points require valid input/literal bindings and selection
   // indices. DOUBLE literals and outputs use bit_cast<int64_t> storage.
   // Stages that allocate slices require a fresh arena. Non-NULL slice

@@ -551,6 +551,12 @@ struct SsaLane {
   SsaLane(Val* b, Val* n, bool dbl = false) noexcept
       : bits(b), is_null(n), is_double(dbl) {}
 };
+static size_t StageOutputCount(span<const LambScalar* const> programs) {
+  return programs.size() == 1 && !programs.front()->outputs.empty()
+             ? programs.front()->outputs.size()
+             : programs.size();
+}
+
 // Emits into the current LLVM module. No independent instruction stream or
 // interpreter is created between the stage declaration and llvm::IRBuilder.
 class CodegenBuilder {
@@ -738,7 +744,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                                     span<const JitPackedLayout> layouts,
                                     span<const uint8_t> input_columns) {
   if ((!filter && programs.empty()) ||
-      (filter && (!filter->Valid() || !filter->IsPredicate())))
+      (filter && (!filter->outputs.empty() || !filter->Valid() ||
+                  !filter->IsPredicate())))
     return std::nullopt;
   string key;
   bool needs_arena = filter && filter->NeedsArena();
@@ -757,6 +764,10 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     const auto n = program ? static_cast<uint32_t>(program->code.size()) : 0U;
     key.append(reinterpret_cast<const char*>(&n), sizeof(n));
     if (!program) return;
+    const auto roots = program->outputs.size();
+    key.append(reinterpret_cast<const char*>(&roots), sizeof(roots));
+    for (auto id : program->outputs)
+      key.append(reinterpret_cast<const char*>(&id), sizeof(id));
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
       if (inst.kind == LambScalar::Kind::kCallBuiltin) {
@@ -774,7 +785,9 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
   append(filter);
   for (auto col : input_columns) key.push_back(static_cast<char>(col));
   for (const auto* program : programs) {
-    if (!program || !program->Valid()) return std::nullopt;
+    if (!program || !program->Valid() ||
+        (!program->outputs.empty() && programs.size() != 1))
+      return std::nullopt;
     needs_arena |= program->NeedsArena();
     append(program);
   }
@@ -804,12 +817,13 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         impl->jit = std::move(jit);
         impl->needs_arena = needs_arena;
         if (filter) impl->filter_bindings = filter->RequiredBindings();
-        impl->output_bindings.reserve(programs.size());
+        impl->output_bindings.resize(StageOutputCount(programs));
         if (!impl->output_charge.TryAdd(impl->output_bindings.capacity() *
                                         sizeof(LambScalar::Bindings)))
           return nullptr;
-        for (const auto* program : programs)
-          impl->output_bindings.push_back(program->RequiredBindings());
+        // All roots of a shared DAG consume the first descriptor's frame.
+        for (size_t i = 0; i < programs.size(); ++i)
+          impl->output_bindings[i] = programs[i]->RequiredBindings();
         impl->filtered = filter != nullptr;
         impl->compile_ms = ElapsedMs(t0);
         return impl;
@@ -893,7 +907,8 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   if (!impl_->filter_bindings.Accepts(filter_inputs, filter_literals))
     return UINT64_MAX;
   for (size_t i = 0; i < outputs.size(); ++i)
-    if (!impl_->output_bindings[i].Accepts(outputs[i].inputs,
+    if (!outputs[i].values || !outputs[i].nulls ||
+        !impl_->output_bindings[i].Accepts(outputs[i].inputs,
                                            outputs[i].literals))
       return UINT64_MAX;
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
@@ -2515,11 +2530,17 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     vector<Val*> invariants;
   };
   vector<Binding> bindings;
-  bindings.reserve(programs.size());
-  for (size_t i = 0; i < programs.size(); ++i) {
+  const size_t output_count = StageOutputCount(programs);
+  bindings.reserve(output_count);
+  for (size_t i = 0; i < output_count; ++i) {
     auto field = [&](size_t slot) {
       return u.LoadAt(u.ptr, fn->getArg(0), u.I64(4 * i + slot));
     };
+    // Only the first output binds operands for a multi-root graph.
+    if (i >= programs.size()) {
+      bindings.push_back({nullptr, nullptr, field(2), field(3), {}});
+      continue;
+    }
     auto* literals = field(1);
     bindings.push_back({field(0), literals, field(2), field(3),
                         bind_invariants(*programs[i], literals)});
@@ -3061,7 +3082,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         u.Or(runtime_failure, masked ? values.back().failed : eager_error);
     CBr(u, invalid_code ? u.Or(failed, invalid_code) : failed, overflow, valid);
     SetIP(u, valid);
-    return values.back().value;
+    return values;
   };
   // Only fixed-width results can release intermediates before publication.
   const bool reuse = ((filter && filter->NeedsArena()) ||
@@ -3086,12 +3107,21 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       auto project = [&] {
         for (size_t i = 0; i < programs.size(); ++i) {
           const auto& out = bindings[i];
-          auto result = evaluate(*programs[i], out.inputs, out.literals,
-                                 out.invariants, physical);
-          if (LambScalar::SliceInput(programs[i]->code.back().type))
-            result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
-          u.StoreAt(u.i64, result.bits, out.values, cursor[0]);
-          u.StoreAt(u.i8, u.Z8(result.is_null), out.nulls, cursor[0]);
+          const auto& program = *programs[i];
+          const auto values = evaluate(program, out.inputs, out.literals,
+                                       out.invariants, physical);
+          auto store = [&](size_t id, const Binding& dest) {
+            auto result = values[id].value;
+            if (LambScalar::SliceInput(program.code[id].type))
+              result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
+            u.StoreAt(u.i64, result.bits, dest.values, cursor[0]);
+            u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor[0]);
+          };
+          if (program.outputs.empty())
+            store(values.size() - 1, out);
+          else
+            for (size_t j = 0; j < program.outputs.size(); ++j)
+              store(program.outputs[j], bindings[j]);
         }
         if (filter) record();
         return u.Add(cursor[0], u.I64(1));
@@ -3122,7 +3152,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       auto test = evaluate(*filter, packed ? nullptr : fn->getArg(3),
                            filter_literals, filter_invariants, physical,
-                           packed ? decoded.data() : nullptr, invalid_code);
+                           packed ? decoded.data() : nullptr, invalid_code)
+                      .back()
+                      .value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {
         // Rejected lanes overwrite only the unpublished tail.

@@ -163,6 +163,72 @@ TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   EXPECT_EQ(out[0], 12);
 }
 
+TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  LambScalar graph{{{kInput, 0},
+                    {kLiteral, 0},
+                    {kBinary, 0, 1, Op::kAdd},
+                    {kBinary, 2, 1, Op::kDivide, ValueType::kDouble}}};
+  graph.outputs = {2, 3, 3};
+  const auto filter = PredicateStage(Op::kGreaterThan);
+  const auto first = JitInt64Kernels::CompileStage(graph, &filter);
+  ASSERT_TRUE(first);
+  graph.outputs = {3, 2, 3};
+  const auto second = JitInt64Kernels::CompileStage(graph, &filter);
+  ASSERT_TRUE(second);
+  const LambScalar* mixed[] = {&graph, &filter};
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(mixed));
+  EXPECT_FALSE(JitInt64Kernels::CompileSelection(graph));
+
+  const int64_t data[] = {INT64_MAX, 5, 9};
+  int64_t flags[] = {0, 1, 1};
+  const uint64_t missing = 1ULL << 2;
+  const LambScalar::Input input{data, &missing}, guard{flags, nullptr};
+  int64_t literal = 2;
+  const int64_t zero = 0;
+  const uint32_t selected[] = {0, 1, 2, 1};
+  uint32_t rows[4]{};
+  int64_t output[3][4]{};
+  uint8_t nulls[3][4]{};
+  LambScalar::Output descriptors[] = {{&input, &literal, output[0], nulls[0]},
+                                      {nullptr, nullptr, output[1], nulls[1]},
+                                      {nullptr, nullptr, output[2], nulls[2]}};
+  auto run = [&](const auto& kernel) {
+    return kernel->RunStage(descriptors, selected, 4, &guard, &zero, rows);
+  };
+
+  for (size_t k : {0U, 1U}) {
+    ASSERT_EQ(run(k ? second : first), 3U);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(rows[i], i + 1);
+      for (const auto& bitmap : nulls) EXPECT_EQ(bitmap[i], i == 1);
+      if (i != 1) {
+        EXPECT_EQ(output[k][i], 7);
+        EXPECT_EQ(std::bit_cast<double>(output[1 - k][i]), 3.5);
+        EXPECT_EQ(output[2][i], output[1 - k][i]);
+      }
+    }
+  }
+  literal = 4;
+  ASSERT_EQ(run(first), 3U);
+  EXPECT_EQ(output[0][0], 9);
+  EXPECT_EQ(std::bit_cast<double>(output[1][0]), 2.25);
+  literal = 0;
+  EXPECT_EQ(run(first), UINT64_MAX);
+  EXPECT_EQ(output[0][0], 9);
+  literal = 2;
+  flags[0] = 1;
+  EXPECT_EQ(run(first), UINT64_MAX);
+  flags[0] = 0;
+  descriptors[2].nulls = nullptr;
+  EXPECT_EQ(run(first), UINT64_MAX);
+  EXPECT_EQ(first->RunStage(std::span(descriptors).first(2), selected, 4,
+                            &guard, &zero, rows),
+            UINT64_MAX);
+}
+
 TEST(JitTest, RejectsMissingBindingsBeforeEnteringFusedStage) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
