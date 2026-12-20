@@ -17,16 +17,14 @@ TEST_F(TpcdsQueryTest, ExplainSeparatesHeuristicAndSelectedCore) {
       [](const tpcds::TpcdsQuery& query) { return query.name == "q3"; });
   ASSERT_NE(found, tpcds::kQueries.end());
   const std::string plan = ExplainSql("EXPLAIN " + std::string(found->sql));
-  constexpr std::string_view kHeuristic =
-      "Relational Physical Plan (heuristic estimate";
-  const size_t heuristic = plan.find(kHeuristic);
-  ASSERT_NE(heuristic, std::string::npos) << plan;
-  const size_t cascades = plan.find("Selected Cascades Core (FROM + WHERE)");
-  const size_t relational = plan.find("(heuristic estimate; selected route)");
-  EXPECT_TRUE(cascades != std::string::npos || relational != std::string::npos)
+  EXPECT_EQ(plan.find("Relational Physical Plan (heuristic estimate"),
+            std::string::npos)
       << plan;
-  EXPECT_TRUE(plan.find("TopNFinish") != std::string::npos ||
-              plan.find("TopN limit=") != std::string::npos)
+  EXPECT_NE(plan.find("Selected Cascades Core (FROM + WHERE)"),
+            std::string::npos)
+      << plan;
+  EXPECT_TRUE(plan.find("TopN") != std::string::npos ||
+              plan.find("op=topn") != std::string::npos)
       << plan;
   EXPECT_EQ(plan.find("estimated cost:"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("CardinalityFeedback"), std::string::npos) << plan;

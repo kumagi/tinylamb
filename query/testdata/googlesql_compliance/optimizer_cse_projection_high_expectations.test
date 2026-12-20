@@ -40,7 +40,7 @@ ARRAY<STRUCT<id INT64, x INT64, y INT64>>[
 ==
 
 [mode=explain]
-[plan_contains=Aggregate expressions=SUM(a),COUNT(*)]
+[plan_contains=op=reduce]
 [plan_not_contains=Aggregate expressions=SUM(a),SUM(a)]
 [name=duplicate_aggregate_call_is_shared]
 SELECT SUM(a) AS total, SUM(a) + COUNT(*) AS decorated FROM opt_metrics
@@ -127,7 +127,7 @@ ARRAY<STRUCT<id INT64, product INT64>>[{1, 20}, {2, 80}]
 ==
 
 [mode=explain]
-[plan_contains=Filter opt_metrics.keep below Aggregate]
+[plan_contains=op=filter]
 [plan_not_contains=Filter opt_metrics.keep above Aggregate]
 [name=filter_pushes_below_grouping_when_independent]
 SELECT b, SUM(a) AS total

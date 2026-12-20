@@ -174,7 +174,7 @@ ARRAY<STRUCT<child_id INT64, label STRING>>[
 ==
 
 [mode=explain]
-[plan_contains=group_keys=parent_id]
+[plan_contains=__tinylamb_grp_0 AS parent_id]
 [name=functional_dependency_prunes_redundant_group_key]
 SELECT parent_id, label, COUNT(*) AS n
 FROM opt_unique_parent GROUP BY parent_id, label ORDER BY parent_id

@@ -342,7 +342,7 @@ class Database final : public CatalogReader {
 
   bool TryAutoCompactTable(TransactionContext& ctx,
                            std::string_view schema_name,
-                           bool refresh_statistics = true);
+                           bool refresh_statistics = false);
 
   std::unique_ptr<PageStorage> storage_;
 

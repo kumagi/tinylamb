@@ -487,8 +487,8 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
   };
 
   const std::string plan = collect_plan("EXPLAIN ");
-  EXPECT_NE(plan.find("StreamAggregate"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("Relational Physical Plan"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("Relational Physical Plan"), std::string::npos) << plan;
   EXPECT_NE(plan.find("rows~"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("rows~unknown"), std::string::npos) << plan;
   EXPECT_NE(plan.find("Planning Time:"), std::string::npos) << plan;

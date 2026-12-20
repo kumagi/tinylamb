@@ -2293,8 +2293,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                             &rkeys);
       const bool any_ns = rg::any_of(prod->null_safe, [](bool s) { return s; });
       auto append_lookup_range_residual =
-          [](Expression base,
-             const optional<LookupSeek>& lookup) -> Expression {
+          [](Expression base, const optional<LookupSeek>& lookup,
+             const Schema& lschema, const Schema& rschema) -> Expression {
         if (!lookup.has_value() || !lookup->range_position.has_value()) {
           return base;
         }
@@ -2303,23 +2303,43 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             pos >= lookup->right_columns.size()) {
           return base;
         }
+        const auto resolve_name =
+            [](const Schema& sc, const ColumnName& cn) -> optional<ColumnName> {
+          if (const auto off = ResolveColumnOffset(sc, cn)) {
+            return sc.GetColumn(*off).Name();
+          }
+          if (!cn.schema.empty()) {
+            if (const auto off =
+                    ResolveColumnOffset(sc, ColumnName("", cn.name))) {
+              return sc.GetColumn(*off).Name();
+            }
+          }
+          return nullopt;
+        };
+        const auto rcol = resolve_name(rschema, lookup->right_columns[pos]);
+        const auto lcol = resolve_name(lschema, lookup->left_columns[pos]);
+        if (!rcol.has_value() || !lcol.has_value()) {
+          return base;
+        }
         auto add = [&](const Expression& pred) {
           base = base ? BinaryExpressionExp(base, BO::kAnd, pred) : pred;
         };
-        add(BinaryExpressionExp(ColumnValueExp(lookup->right_columns[pos]),
-                                lookup->range_operation,
-                                ColumnValueExp(lookup->left_columns[pos])));
+        add(BinaryExpressionExp(ColumnValueExp(*rcol), lookup->range_operation,
+                                ColumnValueExp(*lcol)));
         if (lookup->second_range_left_column.has_value() &&
             lookup->second_range_operation.has_value()) {
-          add(BinaryExpressionExp(
-              ColumnValueExp(lookup->right_columns[pos]),
-              *lookup->second_range_operation,
-              ColumnValueExp(*lookup->second_range_left_column)));
+          if (const auto lcol2 =
+                  resolve_name(lschema, *lookup->second_range_left_column)) {
+            add(BinaryExpressionExp(ColumnValueExp(*rcol),
+                                    *lookup->second_range_operation,
+                                    ColumnValueExp(*lcol2)));
+          }
         }
         return base;
       };
-      const Expression fallback_residual =
-          append_lookup_range_residual(ins.predicate, prod->lookup);
+      const Expression fallback_residual = append_lookup_range_residual(
+          ins.predicate, prod->lookup, input_schema(),
+          prod->table->GetSchema());
       if (prod->index != nullptr && ok_keys && !any_ns &&
           !ctx.txn_.IndexKeysMayBeStale(prod->index->Root()) &&
           prod->lookup.has_value()) {

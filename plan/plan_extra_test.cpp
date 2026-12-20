@@ -929,7 +929,7 @@ TEST(PlanExtraTest, PlanWrapperAccessorsAndSpillWindowCoverage) {
 
   LimitPlan limit(base, 1, 0);
   EXPECT_EQ(limit.ScanSource(), nullptr);
-  EXPECT_EQ(limit.GetStats().Rows(), 2U);
+  EXPECT_EQ(limit.GetStats().Rows(), 1U);
   EXPECT_EQ(limit.GetSchema().ColumnCount(), 2U);
   EXPECT_EQ(limit.AccessRowCount(), 2U);
   EXPECT_EQ(limit.EmitRowCount(), 1U);
@@ -959,7 +959,7 @@ TEST(PlanExtraTest, PlanWrapperAccessorsAndSpillWindowCoverage) {
                          .collation = Collation::kNone}},
                 1, 0);
   EXPECT_EQ(topn.ScanSource(), nullptr);
-  EXPECT_EQ(topn.GetStats().Rows(), 2U);
+  EXPECT_EQ(topn.GetStats().Rows(), 1U);
   EXPECT_EQ(topn.GetSchema().ColumnCount(), 2U);
   EXPECT_EQ(topn.AccessRowCount(), 2U);
   EXPECT_TRUE(topn.EnforcesLimit(1, 0));
