@@ -17,7 +17,9 @@ class LimitPlan final : public PlanBase {
       : src_(std::move(src)),
         limit_count_(limit_count),
         limit_offset_(limit_offset),
-        prior_offset_(prior_offset) {}
+        prior_offset_(prior_offset),
+        stats_(src_ ? src_->GetStats().ScaleToRows(EmitRowCount())
+                    : TableStatistics(Schema("", {}))) {}
   LimitPlan(const LimitPlan&) = delete;
   LimitPlan(LimitPlan&&) = delete;
   LimitPlan& operator=(const LimitPlan&) = delete;
@@ -41,10 +43,7 @@ class LimitPlan final : public PlanBase {
   }
   [[nodiscard]] const Schema& GetSchema() const override;
   [[nodiscard]] const TableStatistics& GetStats() const override {
-    if (!stats_.has_value()) {
-      stats_ = src_->GetStats().ScaleToRows(EmitRowCount());
-    }
-    return *stats_;
+    return stats_;
   }
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
@@ -93,7 +92,7 @@ class LimitPlan final : public PlanBase {
   size_t limit_count_;
   size_t limit_offset_;
   size_t prior_offset_{0};
-  mutable std::optional<TableStatistics> stats_;
+  TableStatistics stats_;
 };
 
 }  // namespace tinylamb

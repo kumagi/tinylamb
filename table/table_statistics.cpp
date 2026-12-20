@@ -821,7 +821,7 @@ long double Position(const Value& value, uint8_t collation = 0) {
     case ValueType::kDouble: {
       const double d = value.value.double_value;
       if (std::isnan(d)) {
-        return 0;
+        return std::numeric_limits<long double>::quiet_NaN();
       }
       return static_cast<long double>(d == 0.0 ? 0.0 : d);
     }

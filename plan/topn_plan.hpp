@@ -29,7 +29,9 @@ class TopNPlan final : public PlanBase {
         limit_(limit),
         offset_(offset),
         with_ties_(with_ties),
-        prior_offset_(prior_offset) {}
+        prior_offset_(prior_offset),
+        stats_(child_ ? child_->GetStats().ScaleToRows(EmitRowCount())
+                      : TableStatistics(Schema("", {}))) {}
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kTopN;
@@ -42,10 +44,7 @@ class TopNPlan final : public PlanBase {
     return child_->ScanSource();
   }
   [[nodiscard]] const TableStatistics& GetStats() const override {
-    if (!stats_.has_value()) {
-      stats_ = child_->GetStats().ScaleToRows(EmitRowCount());
-    }
-    return *stats_;
+    return stats_;
   }
   [[nodiscard]] const Schema& GetSchema() const override {
     return child_->GetSchema();
@@ -93,7 +92,7 @@ class TopNPlan final : public PlanBase {
   size_t offset_{0};
   bool with_ties_{false};
   size_t prior_offset_{0};
-  mutable std::optional<TableStatistics> stats_;
+  TableStatistics stats_;
 };
 
 }  // namespace tinylamb

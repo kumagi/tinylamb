@@ -1219,9 +1219,7 @@ size_t EffectiveEstimatedRowBytes(const RuleContext& context,
         }
       }
       if (w == 0) {
-        w = c.Type() == VT::kNumeric                    ? 24
-            : OneOf(c.Type(), VT::kVarChar, VT::kBytes) ? 64
-                                                        : 8;
+        w = EstimateSchemaRowBytes(Schema("", {c}), 8);
       }
       if (measured_total > kMaxSize - w) {
         return kMaxSize;

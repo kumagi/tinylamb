@@ -2449,12 +2449,18 @@ Schema ResolveGroupSchema(const Memo& m, GroupId c) {
 void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
                           const char* la, const char* ra, const char* ob_name,
                           bool left_outer) {
-  if (m.JoinEnumerationClaimed(g) ||
+  if (e.join_type != 0 || m.JoinEnumerationClaimed(g) ||
       !HasCanonicalStoredJoinPred(m, e.children[0], e.children[1], e)) {
     return;
   }
   const Group& a = m.Get(b.at(la));
   const Group& c = m.Get(b.at(ra));
+  const GroupId ob = b.at(ob_name);
+  const Group& ob_g = m.Get(ob);
+  if (!a.tag.empty() || !c.tag.empty() || !ob_g.tag.empty() || a.branch_local ||
+      c.branch_local || ob_g.branch_local) {
+    return;
+  }
   if (m.JoinGraphConnected()) {
     const uint64_t mask = a.relation_mask | c.relation_mask;
     if (mask != 0 && !m.InducedSubgraphConnected(mask)) {
@@ -2462,7 +2468,6 @@ void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
     }
   }
   const GroupId inner = m.EnsureGroup(UnionRels(a.relations, c.relations));
-  const GroupId ob = b.at(ob_name);
   m.AddExpression(g, left_outer ? m.NewJoin(ob, inner) : m.NewJoin(inner, ob));
 }
 
@@ -4073,8 +4078,23 @@ const RuleSet& RuleSet::Default() {
     add("split_selection_over_join", Selection(Join(Any(), Any(), "input")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           const GroupId in = b.at("input");
+          auto subtree_has_outer = [&](GroupId root) {
+            std::vector<GroupId> stack{root};
+            std::vector<uint8_t> seen(m.GroupCount(), 0);
+            while (!stack.empty()) {
+              const GroupId cur = stack.back();
+              stack.pop_back();
+              if (cur >= m.GroupCount() || seen[cur] != 0) continue;
+              seen[cur] = 1;
+              for (const LE& ce : m.Get(cur).expressions) {
+                if (ce.operation == LO::kOuterJoin) return true;
+                for (GroupId ch : ce.children) stack.push_back(ch);
+              }
+            }
+            return false;
+          };
           if (HasPred(e) && SelectionMayStrengthenSharedScans(m, g) &&
-              !HasOp(m, in, LO::kOuterJoin)) {
+              !subtree_has_outer(in)) {
             PushSingleRelationConjuncts(m, in, *e.predicate);
           }
         });
