@@ -2648,7 +2648,7 @@ TEST(JitTest, PackedSelectionSlicesRespectBitOrderAndRegionEnd) {
       7, 0, 37, 912, UINT64_MAX, 43, 16, 95, 66, 0x8201020304050606ULL, 3};
   constexpr int64_t base = -31;
 
-  for (uint8_t bits : {1, 5, 13, 16, 24, 57, 58, 63, 64}) {
+  for (uint8_t bits = 1; bits <= 64; ++bits) {
     SCOPED_TRACE(unsigned(bits));
     std::array<uint64_t, data.size()> codes = data;
     for (auto& code : codes) code &= UINT64_MAX >> (64 - bits);

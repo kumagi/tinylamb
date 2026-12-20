@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -1675,30 +1676,45 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
   }
   Val* bp = u.Mul(idx, u.I64(w));
   Val *byte_pos = u.LShr(bp, u.I64(3)), *bit_off = u.And(bp, u.I64(7));
-  auto load_b = [&](unsigned off) {
-    Val* a = off == 0 ? byte_pos : u.Add(byte_pos, u.I64(off));
-    return u.Z64(u.LoadAt(
-        u.i8, packed, off == 0 ? byte_pos : u.Sel(u.Ult(a, total), a, last)));
-  };
-  const unsigned span_b = (static_cast<unsigned>(w) + 14U) / 8U;
-  // Place the first stream byte at the corresponding end of the word.
-  // A code starting near a byte boundary may extend into a ninth byte.
-  Val* lo = u.I64(0);
-  for (unsigned b = 0; b < std::min(span_b, 8U); ++b) {
-    lo = u.Or(lo, u.Shl(load_b(b), u.I64((msb_first ? 7 - b : b) * 8)));
+  // A w-bit code always occupies at least ceil(w/8) bytes. Load exactly
+  // that prefix, even at the end of an unpadded region. Integer widths such
+  // as i24 have a three-byte store size, so use byte addressing and align 1.
+  const unsigned bytes = (w + 7U) / 8U;
+  auto* addr = u.b.CreateGEP(u.i8, packed, byte_pos);
+  Val* word = u.Load(u.b.getIntNTy(bytes * 8), addr, 1);
+  if (bytes < 8) word = u.Z64(word);
+  constexpr bool native_msb = std::endian::native == std::endian::big;
+  if (msb_first != native_msb)
+    word = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {word});
+  if (native_msb && bytes < 8) {
+    auto* pad = u.I64(64 - bytes * 8);
+    word = msb_first ? u.Shl(word, pad) : u.LShr(word, pad);
+  }
+
+  // Possible starting offsets are multiples of gcd(w, 8). Only the
+  // optional final byte needs clamping. When absent its bits shift out.
+  Val* carry = nullptr;
+  if (w + 8U - std::gcd(8U, unsigned(w)) > bytes * 8) {
+    auto* next = u.Add(byte_pos, u.I64(bytes));
+    auto* tail =
+        u.Z64(u.LoadAt(u.i8, packed, u.Sel(u.Ult(next, total), next, last)));
+    if (bytes < 8) {
+      word =
+          u.Or(word, u.Shl(tail, u.I64((msb_first ? 7 - bytes : bytes) * 8)));
+    } else {
+      carry = msb_first ? u.Shl(tail, u.I64(56)) : tail;
+    }
   }
   if (msb_first) {
     Val* aligned =
-        span_b <= 8U
-            ? u.Shl(lo, bit_off)
-            : u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshl, {u.i64}),
-                             {lo, u.Shl(load_b(8), u.I64(56)), bit_off});
+        carry ? u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshl, {u.i64}),
+                               {word, carry, bit_off})
+              : u.Shl(word, bit_off);
     return u.LShr(aligned, u.I64(64 - w));
   }
-  Val* sh = span_b <= 8U
-                ? u.LShr(lo, bit_off)
-                : u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshr, {u.i64}),
-                                 {load_b(8), lo, bit_off});
+  Val* sh = carry ? u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshr, {u.i64}),
+                                   {carry, word, bit_off})
+                  : u.LShr(word, bit_off);
   return u.And(sh, u.I64((uint64_t{1} << w) - 1ULL));
 }
 SsaLane EmitDictionaryLookup(IrUnit& u, Val* dict, Val* size, Val* code,
