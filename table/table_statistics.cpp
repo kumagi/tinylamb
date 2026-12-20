@@ -27,6 +27,7 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/hash.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/random.hpp"
@@ -1569,55 +1570,219 @@ double EstimatePredicate(const TableStatistics& table,
   }
   if (binary.Op() == BinaryOperation::kOr ||
       binary.Op() == BinaryOperation::kXor) {
-    const double l = EstimatePredicate(table, schema, binary.Left());
-    const double r = EstimatePredicate(table, schema, binary.Right());
     if (binary.Op() == BinaryOperation::kXor) {
+      const double l = EstimatePredicate(table, schema, binary.Left());
+      const double r = EstimatePredicate(table, schema, binary.Right());
       return ClampProbability((l * (1 - r)) + (r * (1 - l)));
     }
-    const auto la = ExtractAtomicPredicate(schema, binary.Left());
-    const auto ra = ExtractAtomicPredicate(schema, binary.Right());
-    if (la && ra && la->column >= 0 && la->column == ra->column) {
-      if (la->operation == BinaryOperation::kEquals ||
-          ra->operation == BinaryOperation::kEquals) {
-        const bool l_eq = la->operation == BinaryOperation::kEquals;
-        const auto& eq = l_eq ? *la : *ra;
-        const auto& other = l_eq ? *ra : *la;
-        return ValueSatisfies(eq.value, other.operation, other.value)
-                   ? (l_eq ? r : l)
-                   : ClampProbability(l + r);
+    // Flatten multi-branch OR trees so 3+ same-column disjuncts and overlapping
+    // compound range intervals like (a>1 AND a<5) OR (a>3 AND a<7) merge
+    // cleanly without double-counting overlap.
+    std::vector<Expression> disjuncts;
+    std::vector<Expression> stack{binary.Right(), binary.Left()};
+    while (!stack.empty()) {
+      Expression cur = std::move(stack.back());
+      stack.pop_back();
+      if (cur && cur->Type() == TypeTag::kBinaryExp &&
+          cur->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+        stack.push_back(cur->AsBinaryExpression().Right());
+        stack.push_back(cur->AsBinaryExpression().Left());
+      } else if (cur) {
+        disjuncts.push_back(std::move(cur));
       }
-      // Two range predicates on the same column: handle disjoint vs
-      // overlapping.
-      const bool l_upper = la->operation == BinaryOperation::kLessThan ||
-                           la->operation == BinaryOperation::kLessThanEquals;
-      const bool l_lower = la->operation == BinaryOperation::kGreaterThan ||
-                           la->operation == BinaryOperation::kGreaterThanEquals;
-      const bool r_upper = ra->operation == BinaryOperation::kLessThan ||
-                           ra->operation == BinaryOperation::kLessThanEquals;
-      const bool r_lower = ra->operation == BinaryOperation::kGreaterThan ||
-                           ra->operation == BinaryOperation::kGreaterThanEquals;
-      if ((l_upper && r_lower) || (l_lower && r_upper)) {
-        const auto& lo = l_upper ? *la : *ra;
-        const auto& hi = l_upper ? *ra : *la;
-        const int cmp = CompareForOrderBy(lo.value, hi.value);
-        if (cmp < 0 ||
-            (cmp == 0 && lo.operation == BinaryOperation::kLessThan &&
-             hi.operation == BinaryOperation::kGreaterThan)) {
-          return ClampProbability(l + r);
-        }
-        // Overlapping intervals cover all non-NULL values.
-        const double null_frac =
-            table.Rows() > 0 &&
-                    static_cast<size_t>(la->column) < table.Columns()
-                ? Dbl(table.Column(static_cast<size_t>(la->column))
-                          .NullCount()) /
-                      Dbl(table.Rows())
-                : 0.0;
-        return ClampProbability(1.0 - null_frac);
-      }
-      return std::max(l, r);
     }
-    return ClampProbability(l + r - (l * r));
+    struct ColInterval {
+      int column{-1};
+      std::optional<Value> lower;
+      bool lower_inc{false};
+      std::optional<Value> upper;
+      bool upper_inc{false};
+      bool empty{false};
+    };
+    auto extract_interval =
+        [&](const Expression& expr) -> std::optional<ColInterval> {
+      std::vector<Expression> conjs;
+      std::vector<Expression> cstack{expr};
+      while (!cstack.empty()) {
+        Expression c = std::move(cstack.back());
+        cstack.pop_back();
+        if (c && c->Type() == TypeTag::kBinaryExp &&
+            c->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+          cstack.push_back(c->AsBinaryExpression().Right());
+          cstack.push_back(c->AsBinaryExpression().Left());
+        } else if (c) {
+          conjs.push_back(std::move(c));
+        }
+      }
+      ColInterval iv;
+      for (const Expression& c : conjs) {
+        const auto atom = ExtractAtomicPredicate(schema, c);
+        if (!atom || atom->column < 0 ||
+            static_cast<size_t>(atom->column) >= table.Columns()) {
+          return std::nullopt;
+        }
+        if (iv.column < 0) {
+          iv.column = atom->column;
+        } else if (iv.column != atom->column) {
+          return std::nullopt;
+        }
+        const ColumnStats& st = table.Column(static_cast<size_t>(iv.column));
+        const Collation coll = CollationOf(st.CollationId());
+        const auto apply_lower = [&](const Value& v, bool inc) {
+          if (!iv.lower) {
+            iv.lower = v;
+            iv.lower_inc = inc;
+          } else {
+            const int cmp = CompareUnderCollation(v, *iv.lower, coll);
+            if (cmp > 0 || (cmp == 0 && !inc)) {
+              iv.lower = v;
+              iv.lower_inc = inc;
+            }
+          }
+        };
+        const auto apply_upper = [&](const Value& v, bool inc) {
+          if (!iv.upper) {
+            iv.upper = v;
+            iv.upper_inc = inc;
+          } else {
+            const int cmp = CompareUnderCollation(v, *iv.upper, coll);
+            if (cmp < 0 || (cmp == 0 && !inc)) {
+              iv.upper = v;
+              iv.upper_inc = inc;
+            }
+          }
+        };
+        switch (atom->operation) {
+          case BinaryOperation::kEquals:
+            apply_lower(atom->value, true);
+            apply_upper(atom->value, true);
+            break;
+          case BinaryOperation::kGreaterThan:
+            apply_lower(atom->value, false);
+            break;
+          case BinaryOperation::kGreaterThanEquals:
+            apply_lower(atom->value, true);
+            break;
+          case BinaryOperation::kLessThan:
+            apply_upper(atom->value, false);
+            break;
+          case BinaryOperation::kLessThanEquals:
+            apply_upper(atom->value, true);
+            break;
+          default:
+            return std::nullopt;
+        }
+      }
+      if (iv.column < 0) {
+        return std::nullopt;
+      }
+      if (iv.lower && iv.upper) {
+        const Collation coll = CollationOf(
+            table.Column(static_cast<size_t>(iv.column)).CollationId());
+        const int cmp = CompareUnderCollation(*iv.lower, *iv.upper, coll);
+        if (cmp > 0 || (cmp == 0 && (!iv.lower_inc || !iv.upper_inc))) {
+          iv.empty = true;
+        }
+      }
+      return iv;
+    };
+
+    // Group interval disjuncts by column; keep non-interval disjuncts separate.
+    std::vector<std::pair<int, std::vector<ColInterval>>> by_col;
+    std::vector<Expression> others;
+    for (const Expression& d : disjuncts) {
+      if (auto iv = extract_interval(d)) {
+        auto it = std::ranges::find_if(
+            by_col, [&](const auto& kv) { return kv.first == iv->column; });
+        if (it == by_col.end()) {
+          by_col.push_back({iv->column, {*iv}});
+        } else {
+          it->second.push_back(*iv);
+        }
+      } else {
+        others.push_back(d);
+      }
+    }
+
+    double not_sel = 1.0;
+    for (auto& [col, ivs] : by_col) {
+      const ColumnStats& st = table.Column(static_cast<size_t>(col));
+      const Collation coll = CollationOf(st.CollationId());
+      std::vector<ColInterval> non_empty;
+      for (const ColInterval& iv : ivs) {
+        if (!iv.empty) {
+          non_empty.push_back(iv);
+        }
+      }
+      if (non_empty.empty() || table.Rows() == 0) {
+        continue;
+      }
+      std::sort(non_empty.begin(), non_empty.end(),
+                [&](const ColInterval& a, const ColInterval& b) {
+                  if (!a.lower && !b.lower) {
+                    return false;
+                  }
+                  if (!a.lower) {
+                    return true;
+                  }
+                  if (!b.lower) {
+                    return false;
+                  }
+                  const int cmp =
+                      CompareUnderCollation(*a.lower, *b.lower, coll);
+                  if (cmp != 0) {
+                    return cmp < 0;
+                  }
+                  return a.lower_inc && !b.lower_inc;
+                });
+      std::vector<ColInterval> merged;
+      for (const ColInterval& iv : non_empty) {
+        if (merged.empty()) {
+          merged.push_back(iv);
+          continue;
+        }
+        ColInterval& cur = merged.back();
+        bool overlaps = false;
+        if (!cur.upper || !iv.lower) {
+          overlaps = true;
+        } else {
+          const int cmp = CompareUnderCollation(*iv.lower, *cur.upper, coll);
+          if (cmp < 0 || (cmp == 0 && (cur.upper_inc || iv.lower_inc))) {
+            overlaps = true;
+          }
+        }
+        if (!overlaps) {
+          merged.push_back(iv);
+        } else if (!iv.upper) {
+          cur.upper = std::nullopt;
+          cur.upper_inc = false;
+        } else if (cur.upper) {
+          const int ucmp = CompareUnderCollation(*iv.upper, *cur.upper, coll);
+          if (ucmp > 0 || (ucmp == 0 && iv.upper_inc)) {
+            cur.upper = iv.upper;
+            cur.upper_inc = iv.upper_inc;
+          }
+        }
+      }
+      double col_sel = 0.0;
+      for (const ColInterval& iv : merged) {
+        if (!iv.lower && !iv.upper) {
+          col_sel = Dbl(st.NonNullCount()) / Dbl(table.Rows());
+          break;
+        }
+        col_sel +=
+            st.EstimateRange(iv.lower, iv.lower_inc, iv.upper, iv.upper_inc) /
+            Dbl(table.Rows());
+      }
+      const double max_non_null =
+          st.Unmeasured() ? 1.0 : Dbl(st.NonNullCount()) / Dbl(table.Rows());
+      col_sel = std::min(ClampProbability(col_sel), max_non_null);
+      not_sel *= (1.0 - col_sel);
+    }
+    for (const Expression& d : others) {
+      not_sel *= (1.0 - EstimatePredicate(table, schema, d));
+    }
+    return ClampProbability(1.0 - not_sel);
   }
   if (binary.Op() == BinaryOperation::kIsDistinctFrom ||
       binary.Op() == BinaryOperation::kIsNotDistinctFrom) {
@@ -1865,18 +2030,24 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
                         {size_t{1}, distinct_count_, other.distinct_count_}))) +
            null_pairs;
   }
-  if (!histogram_.empty() && !other.histogram_.empty() &&
-      (CompareForOrderBy(histogram_.back().upper,
-                         other.histogram_.front().lower) < 0 ||
-       CompareForOrderBy(other.histogram_.back().upper,
-                         histogram_.front().lower) < 0)) {
+  const bool same_collation = (collation_ == other.collation_);
+  const Collation coll =
+      same_collation ? CollationOf(collation_) : Collation::kNone;
+  if (same_collation && !histogram_.empty() && !other.histogram_.empty() &&
+      (CompareUnderCollation(histogram_.back().upper,
+                             other.histogram_.front().lower, coll) < 0 ||
+       CompareUnderCollation(other.histogram_.back().upper,
+                             histogram_.front().lower, coll) < 0)) {
     return null_pairs;
   }
   std::vector<Value> tracked;
   for (const auto* mcv : {&most_common_values_, &other.most_common_values_}) {
     for (const auto& entry : *mcv) {
       if (std::ranges::none_of(tracked, [&](const Value& v) {
-            return SameValue(v, entry.value);
+            return same_collation
+                       ? (v.type == entry.value.type &&
+                          CompareUnderCollation(v, entry.value, coll) == 0)
+                       : SameValue(v, entry.value);
           })) {
         tracked.push_back(entry.value);
       }
@@ -2048,7 +2219,7 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
   const std::optional<Value> cu =
       upper ? std::optional<Value>(CompactValue(*upper)) : std::nullopt;
   if (cl && cu) {
-    const int cmp = CompareForOrderBy(*cl, *cu);
+    const int cmp = CompareUnderCollation(*cl, *cu, CollationOf(collation_));
     if (cmp > 0) {
       return 0;
     }
@@ -2981,12 +3152,26 @@ struct StreamingStatsCollector::Impl {
     for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
       types.push_back(col.Type());
+      if (col.IsVector()) {
+        has_vector_columns = true;
+      }
       collectors.emplace_back(col.Type(), 0, col.GetCollation());
+    }
+  }
+  void CheckBudget() {
+    if ((row_count & 1023U) == 0 && !budget_exceeded) {
+      const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();
+      if (rss_hard > 0 &&
+          ProcessMemoryBudget::Global().TotalUsed() >= rss_hard) {
+        budget_exceeded = true;
+      }
     }
   }
   std::vector<ValueType> types;
   std::vector<ColumnCollector> collectors;
   uint64_t row_count{0};
+  bool has_vector_columns{false};
+  bool budget_exceeded{false};
 };
 
 StreamingStatsCollector::StreamingStatsCollector(const Schema& schema)
@@ -3002,6 +3187,10 @@ void StreamingStatsCollector::AddRow(const Row& row) {
     return;
   }
   ++impl_->row_count;
+  impl_->CheckBudget();
+  if (impl_->budget_exceeded) {
+    return;
+  }
   const size_t n = std::min(row.Count(), impl_->collectors.size());
   for (size_t i = 0; i < n; ++i) {
     impl_->collectors[i].Add(row[i]);
@@ -3011,18 +3200,19 @@ void StreamingStatsCollector::AddRow(const Row& row) {
 void StreamingStatsCollector::BeginRow() {
   if (impl_) {
     ++impl_->row_count;
+    impl_->CheckBudget();
   }
 }
 
 void StreamingStatsCollector::AddNull(slot_t col) {
-  if (impl_ && col < impl_->collectors.size()) {
+  if (impl_ && !impl_->budget_exceeded && col < impl_->collectors.size()) {
     impl_->collectors[col].AddNull();
   }
 }
 
 void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
                                      bool is_unsigned) {
-  if (!impl_ || col >= impl_->collectors.size()) {
+  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
     return;
   }
   Value v(val);
@@ -3034,19 +3224,27 @@ void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
 }
 
 void StreamingStatsCollector::AddDouble(slot_t col, double val) {
-  if (impl_ && col < impl_->collectors.size()) {
+  if (impl_ && !impl_->budget_exceeded && col < impl_->collectors.size()) {
     impl_->collectors[col].Add(Value(val));
   }
 }
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
-  if (impl_ && col < impl_->collectors.size()) {
+  if (impl_ && !impl_->budget_exceeded && col < impl_->collectors.size()) {
     impl_->collectors[col].AddVarChar(val);
   }
 }
 
 uint64_t StreamingStatsCollector::RowCount() const noexcept {
   return impl_ ? impl_->row_count : 0;
+}
+
+bool StreamingStatsCollector::BudgetExceeded() const noexcept {
+  return impl_ ? impl_->budget_exceeded : false;
+}
+
+bool StreamingStatsCollector::HasVectorColumns() const noexcept {
+  return impl_ ? impl_->has_vector_columns : false;
 }
 
 std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {

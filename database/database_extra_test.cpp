@@ -3788,13 +3788,24 @@ TEST_F(DatabaseExtraTest,
     EXPECT_TRUE(db_->TableNeedsAutoAnalyze("stats3b"));
   }
 
+  // RenameTable migrates freshness tracking from old name to new name.
+  {
+    TransactionContext ren_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(ren_ctx, "stats3b", "stats3b_renamed"));
+    ASSERT_SUCCESS(ren_ctx.PreCommit());
+    EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
+    EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+    EXPECT_EQ(db_->TablePendingMutations("stats3b_renamed"), 300U);
+    EXPECT_TRUE(db_->TableNeedsAutoAnalyze("stats3b_renamed"));
+  }
+
   // DropTable cleans up freshness tracking for the dropped table.
   {
     TransactionContext drop_ctx = db_->BeginContext();
-    ASSERT_SUCCESS(db_->DropTable(drop_ctx, "stats3b"));
+    ASSERT_SUCCESS(db_->DropTable(drop_ctx, "stats3b_renamed"));
     ASSERT_SUCCESS(drop_ctx.PreCommit());
-    EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
-    EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+    EXPECT_EQ(db_->TablePendingMutations("stats3b_renamed"), 0U);
+    EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b_renamed"));
   }
 }
 

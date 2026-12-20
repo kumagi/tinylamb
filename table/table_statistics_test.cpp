@@ -1881,6 +1881,59 @@ TEST_F(TableStatisticsTest,
       BinaryExpressionExp(col, BinaryOperation::kGreaterThan,
                           ConstantValueExp(Value(int64_t{30}))));
   EXPECT_NEAR(stats.EstimateSelectivity(schema, disj_or), 0.30, 0.06);
+
+  // 3-branch same-column OR: (k = 1) OR (k = 15) OR (k = 25) -> ~0.22.
+  const Expression three_or = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(col, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kOr,
+          BinaryExpressionExp(col, BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{15})))),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(col, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{25}))));
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, three_or), 0.22, 0.05);
+
+  // Overlapping compound ranges: (k >= 11 AND k <= 25) OR (k >= 20 AND k <= 35)
+  // merges to [11, 35] (~25/100 = 0.25), NOT double-counting [20, 25].
+  const Expression range1 = BinaryExpressionExp(
+      BinaryExpressionExp(col, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{11}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col, BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(int64_t{25}))));
+  const Expression range2 = BinaryExpressionExp(
+      BinaryExpressionExp(col, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{20}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col, BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(int64_t{35}))));
+  const Expression merged_range_or =
+      BinaryExpressionExp(range1, BinaryOperation::kOr, range2);
+  EXPECT_NEAR(stats.EstimateSelectivity(schema, merged_range_or), 0.25, 0.06);
+}
+
+TEST_F(TableStatisticsTest, CollationAwareEstimateRangeAndJoinMatches) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Schema ci_schema("ci_t", {ci_col});
+  StreamingStatsCollector c1(ci_schema);
+  StreamingStatsCollector c2(ci_schema);
+  for (int i = 0; i < 10; ++i) {
+    c1.AddRow(Row({Value(std::string("Alpha"))}));
+    c2.AddRow(Row({Value(std::string("alpha"))}));
+  }
+  const auto s1 = c1.FinishStats();
+  const auto s2 = c2.FinishStats();
+  ASSERT_EQ(s1.size(), 1U);
+  ASSERT_EQ(s2.size(), 1U);
+  // Under und:ci, "Alpha" and "alpha" are equal, so range ["alpha", "ALPHA"]
+  // and join matches must both recognize the match (10 and 100 respectively).
+  EXPECT_NEAR(s1[0].EstimateRange(Value(std::string("alpha")), true,
+                                  Value(std::string("ALPHA")), true),
+              10.0, 0.5);
+  EXPECT_NEAR(s1[0].EstimateJoinMatches(s2[0], false), 100.0, 1.0);
 }
 
 }  // namespace tinylamb

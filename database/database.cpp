@@ -836,11 +836,14 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
                    BPlusTree::Open(ctx.txn_, kDefaultFunctionRoot));
   database->functions_ = functions;
   std::vector<std::string> orphaned_temp_tables;
+  std::vector<std::string> persisted_tables;
   {
     BPlusTreeIterator iter = database->catalog_.Begin(ctx.txn_);
     for (; iter.IsValid(); ++iter) {
       if (IsTempTablePhysicalName(iter.Key())) {
         orphaned_temp_tables.push_back(iter.Key());
+      } else {
+        persisted_tables.push_back(iter.Key());
       }
     }
     RETURN_IF_FAIL(iter.GetStatus());
@@ -871,6 +874,26 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     RETURN_IF_FAIL(cleanup_ctx.PreCommit());
   }
   RETURN_IF_FAIL(database->ReconcileVersionMismatchedTlcsOnOpen());
+  if (!persisted_tables.empty()) {
+    TransactionContext stats_ctx = database->BeginReadOnlyContext();
+    std::scoped_lock lock(database->stats_freshness_mu_);
+    for (const std::string& tname : persisted_tables) {
+      auto st_or = database->GetStatistics(stats_ctx, tname);
+      if (!st_or.HasValue()) {
+        continue;
+      }
+      const TableStatistics& st = st_or.Value();
+      auto& entry = database->stats_freshness_[tname];
+      entry.analyzed_rows = st.Rows();
+      entry.committed_mutations = st.ModificationCount();
+      entry.last_analyzed_ms = st.AnalyzedAtMs();
+      entry.layout_generation = st.LayoutGeneration();
+      const uint64_t threshold = std::max<uint64_t>(256, st.Rows() / 5);
+      if (st.AnalyzedAtMs() == 0 || st.ModificationCount() >= threshold) {
+        entry.needs_auto_analyze = true;
+      }
+    }
+  }
   database_files::RegisterCreated(dbname);
   return database;
 }
@@ -2285,6 +2308,20 @@ Status Database::RenameTable(TransactionContext& ctx,
           if (storage_ != nullptr && !vsplit_cols.empty()) {
             RemoveVsplitFiles(storage_->DBName() + ".vsplit." + canonical + ".",
                               vsplit_cols);
+          }
+        }));
+  }
+  if (target != canonical) {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, canonical, target](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            return;
+          }
+          std::scoped_lock f_lock(stats_freshness_mu_);
+          if (auto it = stats_freshness_.find(canonical);
+              it != stats_freshness_.end()) {
+            stats_freshness_[target] = std::move(it->second);
+            stats_freshness_.erase(it);
           }
         }));
   }

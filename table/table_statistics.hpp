@@ -254,6 +254,8 @@ class StreamingStatsCollector {
   void AddDouble(slot_t col, double val);
   void AddVarChar(slot_t col, std::string_view val);
   [[nodiscard]] uint64_t RowCount() const noexcept;
+  [[nodiscard]] bool BudgetExceeded() const noexcept;
+  [[nodiscard]] bool HasVectorColumns() const noexcept;
   [[nodiscard]] std::vector<ColumnStats> FinishStats() const;
   [[nodiscard]] std::string FinishEncoded() const;
 
