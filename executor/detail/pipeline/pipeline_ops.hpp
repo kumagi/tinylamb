@@ -355,6 +355,8 @@ class ParallelTableScanSource final : public PipelineSource {
     TypedCellBatch typed_batch;
     DataChunk typed_chunk;
     std::vector<uint32_t> filter_sel;
+    std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
+        filter_cursor;
     std::string tuple_buf;
     bool eof{false};
   };

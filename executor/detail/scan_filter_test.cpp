@@ -20,6 +20,7 @@
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
 #include "database/database.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/join_driver_filter.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -1041,6 +1042,56 @@ TEST(ScanFilterTest, ManualNullBinaryChildrenStayOnResidualPath) {
   EXPECT_GE(filter.residual.size(), 1U);
 }
 
+TEST(ScanFilterTest, IndependentWorkerCursorsEvaluateNullableStageResiduals) {
+  using relational_detail::CompileWorkerFilter;
+  using relational_detail::MatchScanFilterWorker;
+  using relational_detail::WorkerScanFilterPrograms;
+  using enum BinaryOperation;
+  const Schema schema(
+      "test", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const auto k = ColumnValueExp("k"), v = ColumnValueExp("v");
+  const auto num = [](int n) { return ConstantValueExp(Value(n)); };
+  const auto positive = BinaryExpressionExp(
+      BinaryExpressionExp(num(8), kDivide, v), kGreaterThan, num(0));
+  const auto filter = CompileScanFilter({positive}, schema);
+  const auto programs = CompileWorkerFilter(filter, schema);
+
+  ASSERT_TRUE(filter.residual_program);
+  ASSERT_TRUE(filter.residual_program->UsesStage());
+  ASSERT_TRUE(programs.complete);
+  WorkerScanFilterPrograms::Cursor a(programs), b(programs);
+  const Row missing({Value(1), Value()}), zero({Value(1), Value(0)}),
+      two({Value(1), Value(2)});
+
+  EXPECT_EQ(MatchScanFilterWorker(two, schema, filter, a), 1);
+  EXPECT_EQ(MatchScanFilterWorker(missing, schema, filter, b), 0);
+  EXPECT_EQ(MatchScanFilterWorker(zero, schema, filter, a), 2);
+  EXPECT_EQ(MatchScanFilterWorker(two, schema, filter, b), 1);
+  EXPECT_EQ(MatchScanFilterWorker(missing, schema, filter, a), 0);
+  EXPECT_TRUE(a.error.ok());
+  EXPECT_TRUE(b.error.ok());
+
+  // Only nonthrowing residuals may move into a disjunctive branch.
+  const auto first =
+      BinaryExpressionExp(BinaryExpressionExp(k, kEquals, num(1)), kAnd,
+                          UnaryExpressionExp(v, UnaryOperation::kIsNull));
+  const auto disjunction =
+      BinaryExpressionExp(first, kOr, BinaryExpressionExp(k, kEquals, num(2)));
+  const auto branches = CompileScanFilter({disjunction}, schema);
+  const auto alternatives = CompileWorkerFilter(branches, schema);
+
+  ASSERT_TRUE(alternatives.complete);
+  ASSERT_EQ(alternatives.branch_residuals.size(), 2U);
+  ASSERT_TRUE(alternatives.branch_residuals[0]);
+  EXPECT_TRUE(alternatives.branch_residuals[0]->UsesStage());
+  WorkerScanFilterPrograms::Cursor cursor(alternatives);
+  EXPECT_EQ(MatchScanFilterWorker(missing, schema, branches, cursor), 1);
+  EXPECT_EQ(MatchScanFilterWorker(two, schema, branches, cursor), 0);
+  EXPECT_EQ(MatchScanFilterWorker(Row({Value(2), Value(3)}), schema, branches,
+                                  cursor),
+            1);
+}
+
 TEST(ScanFilterTest, LikeTrailingEscapeDoesNotBypassErrorInOrDisjunction) {
   const Schema schema("test", {Column(ColumnName("s"), ValueType::kVarChar)});
   const Expression bad_like =
@@ -1056,11 +1107,12 @@ TEST(ScanFilterTest, LikeTrailingEscapeDoesNotBypassErrorInOrDisjunction) {
   const CompiledScanFilter filter = CompileScanFilter({disj}, schema);
   const relational_detail::WorkerScanFilterPrograms programs =
       relational_detail::CompileWorkerFilter(filter, schema);
+  relational_detail::WorkerScanFilterPrograms::Cursor cursor(programs);
 
   EXPECT_FALSE(disj->TryEvaluate(row, schema).HasValue());
   if (programs.complete) {
     EXPECT_NE(
-        relational_detail::MatchScanFilterWorker(row, schema, filter, programs),
+        relational_detail::MatchScanFilterWorker(row, schema, filter, cursor),
         1);
   }
 }
@@ -1085,11 +1137,12 @@ TEST(ScanFilterTest,
   const CompiledScanFilter filter = CompileScanFilter({disj}, schema);
   const relational_detail::WorkerScanFilterPrograms programs =
       relational_detail::CompileWorkerFilter(filter, schema);
+  relational_detail::WorkerScanFilterPrograms::Cursor cursor(programs);
 
   EXPECT_FALSE(disj->TryEvaluate(row, schema).HasValue());
   if (programs.complete) {
     EXPECT_NE(
-        relational_detail::MatchScanFilterWorker(row, schema, filter, programs),
+        relational_detail::MatchScanFilterWorker(row, schema, filter, cursor),
         1);
   }
 }

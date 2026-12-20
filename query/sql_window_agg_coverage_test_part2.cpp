@@ -1039,10 +1039,10 @@ TEST_F(ScanFilterDirectTest, BranchResidualErrorIsReportedToCaller) {
   EXPECT_TRUE(ok_error.ok());
 }
 
-TEST_F(ScanFilterDirectTest, ResidualBytecodeErrorFallsBackPerConjunct) {
+TEST_F(ScanFilterDirectTest, ResidualProgramErrorFallsBackPerConjunct) {
   const Schema schema("t", {Column("v", ValueType::kInt64)});
-  // 10/(v-v) > 0 raises on every row: bytecode eval fails, the per-conjunct
-  // fallback records the error, and the row is rejected.
+  // 10/(v-v) > 0 raises on every row: program evaluation fails, the
+  // per-conjunct fallback records the error, and the row is rejected.
   Expression division = BinaryExpressionExp(
       ConstantValueExp(Value(int64_t{10})), BinaryOperation::kDivide,
       BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kSubtract,
@@ -1051,13 +1051,13 @@ TEST_F(ScanFilterDirectTest, ResidualBytecodeErrorFallsBackPerConjunct) {
       Compile({BinaryExpressionExp(division, BinaryOperation::kGreaterThan,
                                    ConstantValueExp(Value(int64_t{0})))},
               schema);
-  EXPECT_TRUE(f.residual_bytecode.has_value() || !f.residual.empty());
+  EXPECT_TRUE(f.residual_program || !f.residual.empty());
   Status error{Status::kSuccess};
   EXPECT_FALSE(Match(f, Row({Value(int64_t{1})}), schema, &error));
   EXPECT_FALSE(error.ok());
 }
 
-TEST_F(ScanFilterDirectTest, ResidualOnlyFiltersUseBytecode) {
+TEST_F(ScanFilterDirectTest, ResidualOnlyFiltersUseCompiledProgram) {
   const Schema schema("t", {Column("v", ValueType::kInt64)});
   CompiledScanFilter f = Compile(
       {BinaryExpressionExp(
@@ -1066,9 +1066,9 @@ TEST_F(ScanFilterDirectTest, ResidualOnlyFiltersUseBytecode) {
           BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})))},
       schema);
   // v % 2 is not a simple compare, so the whole predicate is residual and is
-  // carried as compiled bytecode rather than a per-row AST residual.
+  // carried as a compiled program.
   EXPECT_TRUE(f.simple.empty());
-  EXPECT_TRUE(f.residual_bytecode.has_value());
+  EXPECT_TRUE(f.residual_program);
   EXPECT_TRUE(Match(f, Row({Value(int64_t{4})}), schema));
   EXPECT_FALSE(Match(f, Row({Value(int64_t{5})}), schema));
   EXPECT_FALSE(Match(f, Row({Value()}), schema));

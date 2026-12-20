@@ -2544,7 +2544,7 @@ TEST(PipelineP3aTest,
         relational_detail::CompileScanFilter(clauses, schema, nullptr, !scalar);
     relational_detail::WorkerScanFilterPrograms programs;
     if (scalar) {
-      EXPECT_FALSE(filter.residual_bytecode);
+      EXPECT_FALSE(filter.residual_program);
     } else {
       programs = relational_detail::CompileWorkerFilter(filter, schema);
       ASSERT_TRUE(programs.complete);
@@ -2591,9 +2591,9 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(ctx.lamb_select_jit_batches.load(), before + (jit && !reverse));
   }
 
-  // Warming the bytecode variant must not override the metadata-only binding.
+  // Warming the compiled residual must not override the metadata-only binding.
   ASSERT_TRUE(relational_detail::CompileScanFilter({positive}, schema)
-                  .residual_bytecode);
+                  .residual_program);
   install({positive});
   const auto failure = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
   EXPECT_EQ(failure.GetStatus().GetCode(), StatusCode::kIsInfinity);

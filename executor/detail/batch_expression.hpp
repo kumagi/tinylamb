@@ -69,6 +69,9 @@ class BatchExpression {
     std::vector<Value> values_;
     std::vector<uint32_t> parents_;
   };
+  [[nodiscard]] bool UsesStage() const {
+    return std::holds_alternative<LambProjectionStage::Bound>(code_);
+  }
   [[nodiscard]] bool Empty() const {
     return std::holds_alternative<std::monostate>(code_);
   }

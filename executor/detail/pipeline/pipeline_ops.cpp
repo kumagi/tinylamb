@@ -2627,10 +2627,12 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
   // sibling can suppress an arithmetic error in a worker filter.
   w->filter_sel.clear();
   w->filter_sel.reserve(n);
+  if (!w->filter_cursor) w->filter_cursor.emplace(*row_filter_programs_);
   for (size_t i = 0; i < n; ++i) {
     const Row row = chunk.RowAt(i);
     const int verdict = relational_detail::MatchScanFilterWorker(
-        row, output_schema_, *row_filter_, *row_filter_programs_);
+        row, output_schema_, *row_filter_, *w->filter_cursor);
+    RETURN_IF_FAIL(w->filter_cursor->error);
     if (verdict == 1) {
       w->filter_sel.push_back(static_cast<uint32_t>(i));
     } else if (verdict == 2) {
@@ -4065,13 +4067,15 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
         continue;
       }
       if (row_filter_ != nullptr) {
+        if (!w.filter_cursor) w.filter_cursor.emplace(*row_filter_programs_);
         const int verdict = relational_detail::MatchScanFilterWorker(
-            row, output_schema_, *row_filter_, *row_filter_programs_);
+            row, output_schema_, *row_filter_, *w.filter_cursor);
         if (verdict == 0) {
           continue;
         }
         if (verdict == 2) {
           w.iter->DropPageLatch();
+          RETURN_IF_FAIL(w.filter_cursor->error);
           ASSIGN_OR_RETURN(bool, matched,
                            relational_detail::EvaluateConjunctsTolerant(
                                row_filter_conjuncts_,
@@ -4672,11 +4676,12 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
 BatchExpression::RowEvaluator::RowEvaluator(const BatchExpression* predicate)
     : binding_(predicate ? &predicate->code_ : nullptr) {
   if (binding_) {
-    if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
-      if (!bound->stage.inputs.empty())
-        required_width_ = std::ranges::max(bound->stage.inputs) + 1;
-      values_.resize(bound->stage.program.code.size());
-      parents_ = bound->stage.program.ControlParents();
+    if (predicate->UsesStage()) {
+      const auto& stage = std::get<LambProjectionStage::Bound>(*binding_).stage;
+      if (!stage.inputs.empty())
+        required_width_ = std::ranges::max(stage.inputs) + 1;
+      values_.resize(stage.program.code.size());
+      parents_ = stage.program.ControlParents();
     } else if (auto* bc = std::get_if<Bytecode>(binding_)) {
       for (const auto& inst : bc->program->Instructions())
         if (inst.opcode == BytecodeOp::kLoadColumn)

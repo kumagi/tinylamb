@@ -376,9 +376,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const WorkerScanFilterPrograms programs =
         CompileWorkerFilter(compiled, schema);
     if (programs.complete) {
+      WorkerScanFilterPrograms::Cursor cursor(programs);
       for (const Row& row : rows) {
         const int worker_verdict =
-            MatchScanFilterWorker(row, schema, compiled, programs);
+            MatchScanFilterWorker(row, schema, compiled, cursor);
         if (worker_verdict == 2) {
           continue;  // deferred to contextual path
         }

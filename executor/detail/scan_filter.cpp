@@ -31,7 +31,6 @@
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -168,6 +167,13 @@ Expr ConjoinAll(const Exprs& predicates) {
     combined = BinaryExpressionExp(combined, BO::kAnd, predicates[i]);
   }
   return combined;
+}
+
+std::shared_ptr<const BatchExpression> BindResidual(const Exprs& predicates,
+                                                    const Schema& schema) {
+  auto program =
+      std::make_shared<const BatchExpression>(ConjoinAll(predicates), schema);
+  return program->Empty() ? nullptr : program;
 }
 
 }  // namespace
@@ -1374,13 +1380,8 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
   }
   OrderResidualsByCost(&compiled.residual, schema);
   if (compile_residual && !compiled.residual.empty() &&
-      !compiled.residual_bytecode && !SchemaHasDuplicateNames(schema)) {
-    if (auto bytecode =
-            BytecodeCompiler::Compile(ConjoinAll(compiled.residual), schema,
-                                      BytecodeCompiler::Context::kFilter)) {
-      compiled.residual_bytecode = std::move(*bytecode);
-    }
-  }
+      !SchemaHasDuplicateNames(schema))
+    compiled.residual_program = BindResidual(compiled.residual, schema);
   return compiled;
 }
 
@@ -1733,18 +1734,24 @@ bool MatchScanFilter(const Row& row, const Schema& schema,
     return true;
   }
   Status residual_error{Status::kSuccess};
-  if (filter.residual_bytecode) {
-    StatusOr<Value> result =
-        TryEvaluateRowAuto(*filter.residual_bytecode, match_row);
-    if (result.HasValue()) {
-      const bool matches = !result.Value().IsNull() && result.Value().Truthy();
+  if (filter.residual_program) {
+    BatchExpression::RowEvaluator evaluator(filter.residual_program.get());
+    auto result = evaluator.Match(match_row);
+    if (result.HasValue() && result.Value()) {
+      const bool matches = *result.Value();
       if (matches && !simple_error.ok()) {
         record_error(std::move(simple_error));
         return false;
       }
       return matches;
     }
-    residual_error = result.GetStatus();
+    if (!result.HasValue()) {
+      residual_error = result.GetStatus();
+      if (BatchExpression::MustAbort(residual_error)) {
+        record_error(std::move(residual_error));
+        return false;
+      }
+    }
   }
   if (!eval_residuals(filter.residual, &residual_error)) {
     record_error(std::move(residual_error));
@@ -1850,39 +1857,37 @@ WorkerScanFilterPrograms CompileWorkerFilter(const CompiledScanFilter& filter,
   if (!BytecodeEnabled() || SchemaHasDuplicateNames(schema)) {
     return programs;
   }
-  auto compile_res = [&](const Exprs& exprs, auto& dst) {
-    auto compiled = BytecodeCompiler::CompileRowCached(
-        ConjoinAll(exprs), schema, BytecodeCompiler::Context::kFilter);
-    if (!compiled) {
-      return false;
-    }
-    dst = std::move(*compiled);
-    return true;
-  };
   if (!filter.residual.empty()) {
-    if (filter.residual_bytecode) {
-      programs.residual = *filter.residual_bytecode;
-    } else if (!compile_res(filter.residual, programs.residual)) {
-      return programs;
-    }
+    programs.residual = filter.residual_program
+                            ? filter.residual_program
+                            : BindResidual(filter.residual, schema);
+    if (!programs.residual) return programs;
   }
-  if (!filter.disjunctive_branches.empty()) {
+  if (has_branch_residual) {
     programs.branch_residuals.resize(filter.disjunctive_branches.size());
     for (size_t b = 0; b < filter.disjunctive_branches.size(); ++b) {
       const auto& branch = filter.disjunctive_branches[b];
-      if (!branch.residual.empty() &&
-          !compile_res(branch.residual, programs.branch_residuals[b])) {
-        return programs;
-      }
+      if (branch.residual.empty()) continue;
+      auto& program = programs.branch_residuals[b];
+      program = BindResidual(branch.residual, schema);
+      if (!program) return programs;
     }
   }
   programs.complete = true;
   return programs;
 }
 
+WorkerScanFilterPrograms::Cursor::Cursor(
+    const WorkerScanFilterPrograms& programs)
+    : residual(programs.residual.get()) {
+  branch_residuals.reserve(programs.branch_residuals.size());
+  for (const auto& branch : programs.branch_residuals)
+    branch_residuals.emplace_back(branch.get());
+}
+
 int MatchScanFilterWorker(const Row& row, const Schema& /*schema*/,
                           const CompiledScanFilter& filter,
-                          const WorkerScanFilterPrograms& programs) {
+                          WorkerScanFilterPrograms::Cursor& programs) {
   if (filter.compile_decided_reject) {
     return 0;
   }
@@ -1894,12 +1899,14 @@ int MatchScanFilterWorker(const Row& row, const Schema& /*schema*/,
   if (top != 1) {
     return top;
   }
-  auto eval_prog = [&](const auto& opt) {
-    if (!opt.has_value()) {
+  auto eval_prog = [&](BatchExpression::RowEvaluator& evaluator) {
+    auto decided = evaluator.Match(match_row);
+    if (!decided.HasValue()) {
+      if (BatchExpression::MustAbort(decided.GetStatus()))
+        programs.error = decided.GetStatus();
       return 2;
     }
-    StatusOr<Value> decided = TryEvaluateRowAuto(*opt, match_row);
-    return decided.HasValue() ? (Truthy(decided.Value()) ? 1 : 0) : 2;
+    return decided.Value() ? static_cast<int>(*decided.Value()) : 2;
   };
   if (!filter.disjunctive_branches.empty()) {
     bool any_branch_passed = false;

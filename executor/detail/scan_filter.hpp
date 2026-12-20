@@ -6,16 +6,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "common/runtime_filter.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "type/column_name.hpp"
@@ -113,7 +114,7 @@ struct CompiledScanFilter {
   std::vector<DisjunctiveBranch> disjunctive_branches;
   bool needs_unsigned_tagging{false};
   std::vector<slot_t> unsigned_columns;
-  std::optional<BytecodeProgram> residual_bytecode;
+  std::shared_ptr<const BatchExpression> residual_program;
 };
 
 bool FastLikeMatch(std::string_view value, std::string_view pattern);
@@ -162,8 +163,17 @@ std::vector<IntegerPeekCompare> BuildIntegerPeeks(
 
 struct WorkerScanFilterPrograms {
   bool complete{false};
-  std::optional<BytecodeProgram> residual;
-  std::vector<std::optional<BytecodeProgram>> branch_residuals;
+  std::shared_ptr<const BatchExpression> residual;
+  std::vector<std::shared_ptr<const BatchExpression>> branch_residuals;
+
+  // Only bindings are shared. A cursor borrows them for a worker's lifetime.
+  struct Cursor {
+    explicit Cursor(const WorkerScanFilterPrograms& programs);
+    Cursor(WorkerScanFilterPrograms&&) = delete;
+    BatchExpression::RowEvaluator residual;
+    std::vector<BatchExpression::RowEvaluator> branch_residuals;
+    Status error{Status::kSuccess};
+  };
 };
 
 WorkerScanFilterPrograms CompileWorkerFilter(const CompiledScanFilter& filter,
@@ -172,7 +182,7 @@ WorkerScanFilterPrograms CompileWorkerFilter(const CompiledScanFilter& filter,
 // 0 = reject, 1 = accept, 2 = defer to contextual MatchScanFilter.
 int MatchScanFilterWorker(const Row& row, const Schema& schema,
                           const CompiledScanFilter& filter,
-                          const WorkerScanFilterPrograms& programs);
+                          WorkerScanFilterPrograms::Cursor& cursor);
 
 StatusOr<Relation> LoadSource(
     TransactionContext& context, const SelectSource& source, const Scope* outer,

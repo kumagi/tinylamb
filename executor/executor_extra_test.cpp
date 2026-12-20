@@ -342,11 +342,12 @@ TEST(ScanFilterExecutorTest,
     ASSERT_EQ(filter.simple.size(), 1U);
     const relational_detail::WorkerScanFilterPrograms programs =
         relational_detail::CompileWorkerFilter(filter, schema);
+    relational_detail::WorkerScanFilterPrograms::Cursor cursor(programs);
     EXPECT_EQ(relational_detail::MatchScanFilterWorker(row_pass, schema, filter,
-                                                       programs),
+                                                       cursor),
               1);
     EXPECT_EQ(relational_detail::MatchScanFilterWorker(row_reject, schema,
-                                                       filter, programs),
+                                                       filter, cursor),
               0);
   }
   {
@@ -362,11 +363,12 @@ TEST(ScanFilterExecutorTest,
     EXPECT_TRUE(filter.residual.empty());
     const relational_detail::WorkerScanFilterPrograms programs =
         relational_detail::CompileWorkerFilter(filter, schema);
+    relational_detail::WorkerScanFilterPrograms::Cursor cursor(programs);
     EXPECT_EQ(relational_detail::MatchScanFilterWorker(row_pass, schema, filter,
-                                                       programs),
+                                                       cursor),
               0);
     EXPECT_EQ(relational_detail::MatchScanFilterWorker(row_reject, schema,
-                                                       filter, programs),
+                                                       filter, cursor),
               0);
   }
   {
@@ -413,12 +415,13 @@ TEST(ScanFilterExecutorTest,
       relational_detail::CompileScanFilter({or_pred}, schema);
   const relational_detail::WorkerScanFilterPrograms programs =
       relational_detail::CompileWorkerFilter(compiled, schema);
+  relational_detail::WorkerScanFilterPrograms::Cursor cursor(programs);
   const Row row({Value(int64_t{0}), Value()});
 
   EXPECT_TRUE(compiled.disjunctive_branches.empty());
   ASSERT_TRUE(programs.complete);
   EXPECT_EQ(
-      relational_detail::MatchScanFilterWorker(row, schema, compiled, programs),
+      relational_detail::MatchScanFilterWorker(row, schema, compiled, cursor),
       2);
 }
 
@@ -466,10 +469,10 @@ TEST(ScanFilterExecutorTest,
         relational_detail::CompileScanFilter({conjunct}, schema);
     EXPECT_FALSE(filter.compile_decided_reject);
     // The comparison stays a live runtime predicate in some component
-    // (simple / residual list / residual bytecode / prebuilt compare).
+    // (simple / residual list / residual program / prebuilt compare).
     EXPECT_FALSE(filter.simple.empty() && filter.residual.empty() &&
                  filter.prebuilt_membership.empty() &&
-                 !filter.residual_bytecode.has_value() &&
+                 !filter.residual_program &&
                  filter.disjunctive_branches.empty());
   }
 }
