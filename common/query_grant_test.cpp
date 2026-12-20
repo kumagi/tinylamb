@@ -357,6 +357,7 @@ TEST(QueryGrantTest, ConcurrentTryConsumeAndReclaimNeverExceedGrant) {
         std::this_thread::yield();
       }
       for (int i = 0; i < 8; ++i) {
+        (void)grant.SpillRequested();
         if (grant.TryConsume(kChunk)) {
           held.fetch_add(kChunk, std::memory_order_relaxed);
         }
@@ -367,6 +368,7 @@ TEST(QueryGrantTest, ConcurrentTryConsumeAndReclaimNeverExceedGrant) {
         std::this_thread::yield();
       }
       for (int i = 0; i < 8; ++i) {
+        (void)grant.SpillRequested();
         if (grant.TryConsume(kChunk)) {
           held.fetch_add(kChunk, std::memory_order_relaxed);
         }
@@ -390,6 +392,12 @@ TEST(QueryGrantTest, ConcurrentTryConsumeAndReclaimNeverExceedGrant) {
     EXPECT_EQ(b.QueryUsed(), grant.GrantedBytes());
 
     grant.ReleaseConsumed(held.load(std::memory_order_relaxed));
+    // The requested amount covers the full grant. A competing poll must
+    // not lose credit that could not be returned while a consumer held it.
+    const size_t remaining = grant.GrantedBytes();
+    if (remaining) EXPECT_TRUE(grant.SpillRequested());
+    EXPECT_EQ(grant.ReleaseUnusedGrantForReclaim(0), remaining);
+    EXPECT_EQ(grant.GrantedBytes(), 0U);
     grant.ReleaseGrant();
     EXPECT_EQ(b.QueryUsed(), 0U);
   }

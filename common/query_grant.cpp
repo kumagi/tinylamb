@@ -106,6 +106,21 @@ void QueryMemoryGrant::InvalidateAliveToken() noexcept {
   alive_token_.reset();
 }
 
+struct QueryMemoryGrant::ReclaimState {
+  // Bit 0 marks pending pressure. The other bits distinguish successive
+  // requests from a concurrent attempt to clear the previous request.
+  std::atomic<uint64_t> spill_state{0};
+  std::atomic<size_t> reclaim_target_bytes{0};
+
+  void Request(size_t bytes) noexcept {
+    if (bytes) AddSaturatingAtomic(reclaim_target_bytes, bytes);
+    uint64_t cur = spill_state.load(kRlx);
+    while (!spill_state.compare_exchange_weak(cur, (cur | 1ULL) + 2ULL, kAcqRel,
+                                              kRlx)) {
+    }
+  }
+};
+
 void QueryMemoryGrant::ResetSpillRequestedIfSubsided() const noexcept {
   if (reclaim_state_ == nullptr) {
     return;
@@ -251,15 +266,7 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
     reclaim_hook_id_ = budget_->RegisterReclaimHook(
         ReclaimStage::kSpillableQuery,
         [weak_state](size_t target_bytes) -> size_t {
-          if (auto st = weak_state.lock()) {
-            if (target_bytes > 0) {
-              AddSaturatingAtomic(st->reclaim_target_bytes, target_bytes);
-            }
-            uint64_t cur = st->spill_state.load(kRlx);
-            while (!st->spill_state.compare_exchange_weak(
-                cur, (cur | 1ULL) + 2ULL, kAcqRel, kRlx)) {
-            }
-          }
+          if (auto st = weak_state.lock()) st->Request(target_bytes);
           return 0;
         });
   } catch (...) {
@@ -426,7 +433,9 @@ size_t QueryMemoryGrant::ReleaseUnusedGrantForReclaim(
   while (true) {
     const size_t floor = std::max(used_bytes_.load(kAcq), min_retain_bytes);
     if (granted <= floor) {
-      AddSaturatingAtomic(reclaim_state_->reclaim_target_bytes, target);
+      // Another worker can clear the bit while our claim is in flight.
+      // Republish any remainder with its own epoch, just like a new request.
+      reclaim_state_->Request(target);
       return 0;
     }
     const size_t give_back = std::min(granted - floor, target);
@@ -442,8 +451,7 @@ size_t QueryMemoryGrant::ReleaseUnusedGrantForReclaim(
         released = give_back - overshoot;
       }
       if (target > released) {
-        AddSaturatingAtomic(reclaim_state_->reclaim_target_bytes,
-                            target - released);
+        reclaim_state_->Request(target - released);
       }
       if (released > 0) {
         budget_->Release(MemoryPoolKind::kQuery, released);

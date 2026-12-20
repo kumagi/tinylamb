@@ -130,11 +130,7 @@ class QueryMemoryGrant {
 
  private:
   friend class QueryMemoryCoordinator;
-  struct ReclaimState {
-    // Bit 0: spill requested; bits 1..63: monotonic hook epoch.
-    std::atomic<uint64_t> spill_state{0};
-    std::atomic<size_t> reclaim_target_bytes{0};
-  };
+  struct ReclaimState;
 
   QueryMemoryGrant(ProcessMemoryBudget* budget, size_t granted_bytes,
                    bool limited, uint64_t wait_ns) noexcept;
