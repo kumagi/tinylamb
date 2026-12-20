@@ -14,6 +14,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/table_statistics.hpp"
 
@@ -3285,6 +3286,114 @@ TEST(CascadesTest, InferJoinPredicatesRepropagatesAfterScanFilterVersionBump) {
   ASSERT_TRUE(search.GetMemo().Get(gb).filter);
   EXPECT_NE(search.GetMemo().Get(gb).filter->ToString().find("50"),
             std::string::npos);
+}
+
+TEST(CascadesTest,
+     TransitiveEquivalenceClosureAndDynamicBudgetAndPruningBound) {
+  // 1. Transitive closure in DeriveLogicalProperties: a.k = b.k AND b.k = c.k
+  //    implies AreEqual(a.k, c.k).
+  {
+    Memo memo;
+    const Expression eq_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    const Expression eq_bc = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("c", "k")));
+    const GroupId root =
+        memo.Build({"a", "b", "c"}, {{eq_ab, {"a", "b"}}, {eq_bc, {"b", "c"}}});
+    memo.DeriveLogicalProperties(root);
+    EXPECT_TRUE(memo.Get(root).logical_properties.AreEqual("a.k", "c.k"));
+  }
+
+  // 2. Dynamic search budget scales with query complexity and reports
+  //    truncation when explicit tight budget is exhausted.
+  {
+    auto make_stub = []() -> Plan {
+      return std::make_shared<ValuesPlan>(Schema("stub", {}),
+                                          std::vector<Row>{});
+    };
+    Memo small_memo;
+    const GroupId small_root = small_memo.Build({"a"});
+    SearchEngine small_search(small_memo, RuleSet::Default());
+    auto dummy_impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                          const std::vector<BestPlan>&,
+                          const PhysicalProperties&,
+                          const RuleContext&) -> std::vector<PlanAlternative> {
+      if (e.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{
+            .plan = make_stub(), .local_cost = 1.0, .estimated_rows = 1.0}};
+      }
+      return {};
+    };
+    auto small_best = small_search.Optimize(small_root, PhysicalProperties{},
+                                            dummy_impl, RuleContext{});
+    ASSERT_TRUE(small_best.has_value());
+    EXPECT_EQ(small_search.EffectiveStepBudget(), 4096U);
+    EXPECT_TRUE(small_search.TruncationReason().empty());
+
+    Memo join_memo;
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    const GroupId join_root =
+        join_memo.Build({"a", "b", "c"}, {{eq, {"a", "b"}}});
+    SearchEngine join_search(join_memo, RuleSet::Default());
+    join_search.SetStepBudget(1);
+    (void)join_search.Optimize(join_root, PhysicalProperties{}, dummy_impl,
+                               RuleContext{});
+    EXPECT_TRUE(join_search.BudgetExhausted());
+    EXPECT_EQ(join_search.TruncationReason(), "step_budget_exhausted");
+  }
+
+  // 3. Branch-and-bound does not prune a join whose right child has cost 90
+  //    when an alternative overrides child cost to left(20) + lookup(10) = 30
+  //    against an existing best of 100.
+  {
+    auto make_stub = []() -> Plan {
+      return std::make_shared<ValuesPlan>(Schema("stub", {}),
+                                          std::vector<Row>{});
+    };
+    Memo memo;
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("r", "k")));
+    const GroupId root = memo.Build({"l", "r"}, {{eq, {"l", "r"}}});
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      if (e.operation == LogicalOperator::kScan) {
+        const double cost = e.table == "l" ? 20.0 : 90.0;
+        return {PlanAlternative{
+            .plan = make_stub(), .local_cost = cost, .estimated_rows = 10.0}};
+      }
+      if (e.operation == LogicalOperator::kJoin && kids.size() == 2) {
+        return {
+            PlanAlternative{
+                .plan = make_stub(), .local_cost = 0.0, .estimated_rows = 10.0},
+            PlanAlternative{.plan = make_stub(),
+                            .local_cost = 10.0,
+                            .estimated_rows = 10.0,
+                            .child_cost_override = kids[0].cost},
+        };
+      }
+      return {};
+    };
+    const RuleSet empty_rules;
+    SearchEngine exhaustive(memo, empty_rules);
+    exhaustive.SetBranchAndBoundForTest(false);
+    auto exact =
+        exhaustive.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+    ASSERT_TRUE(exact.has_value());
+
+    SearchEngine bounded(memo, empty_rules);
+    bounded.SetBranchAndBoundForTest(true);
+    auto bb = bounded.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+    ASSERT_TRUE(bb.has_value());
+    EXPECT_DOUBLE_EQ(bb->cost, exact->cost);
+    EXPECT_DOUBLE_EQ(bb->cost, 30.0);
+  }
 }
 
 }  // namespace tinylamb::cascades

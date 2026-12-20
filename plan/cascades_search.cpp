@@ -462,6 +462,29 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   }
   props.single_relation = (grp.relations.size() == 1);
   const auto push_ec = [&](StrSet s) {
+    if (s.size() < 2) {
+      return;
+    }
+    bool merged_any = false;
+    std::vector<StrSet> kept;
+    kept.reserve(props.equivalence_classes.size() + 1);
+    for (auto& existing : props.equivalence_classes) {
+      const bool overlaps = rg::any_of(
+          s, [&](const std::string& col) { return existing.contains(col); });
+      if (overlaps) {
+        s.insert(existing.begin(), existing.end());
+        merged_any = true;
+      } else {
+        kept.push_back(std::move(existing));
+      }
+    }
+    if (merged_any) {
+      props.equivalence_classes = std::move(kept);
+      seen_ec.clear();
+      for (const auto& ec : props.equivalence_classes) {
+        seen_ec.insert(SetKey(ec));
+      }
+    }
     PushUnique(props.equivalence_classes, seen_ec, std::move(s), 2);
   };
   const auto push_ck = [&](StrSet s) {
@@ -1149,7 +1172,9 @@ void SearchEngine::ExploreGroup(GroupId g,
                            "join_associativity_right")) {
         continue;
       }
-      if (step_budget_ != 0 && steps_ >= step_budget_) {
+      const size_t active_budget =
+          effective_step_budget_ != 0 ? effective_step_budget_ : step_budget_;
+      if (active_budget != 0 && steps_ >= active_budget) {
         budget_exhausted_ = true;
         return false;
       }
@@ -1199,17 +1224,58 @@ void SearchEngine::ExploreGroup(GroupId g,
   }
 }
 
+std::string SearchEngine::TruncationReason() const {
+  if (budget_exhausted_) {
+    return "step_budget_exhausted";
+  }
+  if (explore_limit_reached_) {
+    return "explore_limit_reached";
+  }
+  if (optimize_limit_reached_) {
+    return "optimize_limit_reached";
+  }
+  return {};
+}
+
 std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
                                                const PP& properties,
                                                const Implement& impl,
                                                const RuleContext& context) {
   branch_and_bound_active_ = branch_and_bound_override_.value_or(false);
+  if (step_budget_ != 0) {
+    effective_step_budget_ = step_budget_;
+  } else {
+    // 2C complexity-proportional search budget: small queries get a compact
+    // budget; multi-join/agg/window queries scale up to kMaxExploreRuleSteps.
+    const size_t rels = memo_.RelationCount();
+    size_t complex_ops = 0;
+    for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
+      for (const LE& expr : memo_.Get(gid).expressions) {
+        if (OneOf(expr.operation, LO::kAggregation, LO::kWindow, LO::kSort,
+                  LO::kTopN, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin,
+                  LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
+                  LO::kExcept, LO::kExceptAll, LO::kApply)) {
+          ++complex_ops;
+        }
+      }
+    }
+    size_t dyn = 4096;
+    if (rels >= 5 || complex_ops >= 4) {
+      dyn = kMaxExploreRuleSteps;
+    } else if (rels >= 3 || complex_ops >= 2) {
+      dyn = 65536;
+    } else if (rels == 2 || complex_ops >= 1) {
+      dyn = 16384;
+    }
+    effective_step_budget_ = std::min(dyn, kMaxExploreRuleSteps);
+  }
   const bool prof =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
   const auto t0 = std::chrono::steady_clock::now();
   Explore(root);
   if (BudgetExhausted()) {
-    LOG(WARN) << "Cascades search step budget exhausted (" << step_budget_
+    LOG(WARN) << "Cascades search step budget exhausted ("
+              << EffectiveStepBudget()
               << " steps); returning best plan from the explored subset";
   }
   if (ExploreLimitReached()) {
@@ -1482,7 +1548,9 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
             any_pruned = true;
             break;
           }
-          if (cp[c].ordering.empty()) {
+          const bool child_cost_may_be_overridden =
+              (is_join && c == 1) || (e.operation == LO::kLimit && c == 0);
+          if (!child_cost_may_be_overridden && cp[c].ordering.empty()) {
             cb = std::nextafter(cur - ccost, kInf);
           }
         }
