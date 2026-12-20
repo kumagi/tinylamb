@@ -6491,7 +6491,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           total_partial_bytes -= unused;
         }
         // A worker owns one stable permutation. The final slice holds
-        // range-disjoint groups, which never enter a merge partition.
+        // groups proven disjoint, which never enter a merge partition.
         struct RadixGroups {
           std::unique_ptr<uint32_t[]> gids;
           std::array<size_t, kMaxRadixParts + 2> offsets{};
@@ -6521,7 +6521,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             });
 
         std::vector<RadixGroups> buckets;
-        bool used_range_disjoint = false;
+        bool used_disjoint = false;
         auto prepare_merge = [&]() -> StatusOr<bool> {
           if (!can_parallel_radix_merge() || !ctx ||
               ctx->grant.SpillRequested())
@@ -6712,7 +6712,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               // Use the range-disjoint path whenever at least 25% of occupied
               // worker buckets are globally unique.
               if (total_bits > 0 && disjoint_bits * 4 >= total_bits) {
-                used_range_disjoint = true;
+                used_disjoint = true;
                 RETURN_IF_FAIL(RunParallelScoped(
                     ctx, num_active, [&](size_t ai) -> Status {
                       const CompactState& wc =
@@ -6742,7 +6742,50 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
           }
 
-          if (!used_range_disjoint) {
+          // Ranges cannot establish ownership of interleaved or composite
+          // keys. A hash bit seen in just one partial group proves that
+          // group has no peer. Collisions only send extra groups through
+          // the ordinary radix merge, which still compares full keys.
+          if (!used_disjoint && emit_compact_chunks && !use_topk_hint) {
+            const size_t words = std::bit_floor(total_partial_groups) / 8;
+            const size_t mask = words * 64 - 1;
+            const size_t bytes = words * 2 * sizeof(uint64_t);
+            if (reserve(bytes)) {
+              const ScopeExit release_masks(
+                  [&]() noexcept { scratch.Release(bytes); });
+              std::vector<uint64_t> seen(words), repeated(words);
+              for (size_t wi : active_indices) {
+                const auto& hashes = workers_[wi]->compact_->key_hashes;
+                for (size_t g = 0; g < hashes.size(); ++g) {
+                  if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  const size_t b = hashes[g] & mask;
+                  const auto bit = uint64_t{1} << (b & 63U);
+                  repeated[b >> 6] |= seen[b >> 6] & bit;
+                  seen[b >> 6] |= bit;
+                }
+              }
+              size_t singles = 0;
+              for (size_t w = 0; w < words; ++w) {
+                if ((w & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                singles +=
+                    static_cast<size_t>(std::popcount(seen[w] & ~repeated[w]));
+              }
+              // Avoid fragmenting output for mostly shared keys.
+              if (singles >= total_partial_groups / 4) {
+                used_disjoint = true;
+                RETURN_IF_FAIL(RunParallelScoped(
+                    ctx, num_active, [&](size_t ai) -> Status {
+                      const auto& wc = *workers_[active_indices[ai]]->compact_;
+                      return scatter(ai, wc, [&](size_t g) {
+                        const size_t b = wc.key_hashes[g] & mask;
+                        return (repeated[b >> 6] &
+                                (uint64_t{1} << (b & 63U))) == 0;
+                      });
+                    }));
+              }
+            }
+          }
+          if (!used_disjoint) {
             RETURN_IF_FAIL(
                 RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
                   return scatter(ai, *workers_[active_indices[ai]]->compact_,
@@ -6794,7 +6837,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           compact_merge_width_ = static_cast<uint8_t>(merge_width);
           std::vector<std::vector<DataChunk>> disjoint_out_chunks;
           std::vector<size_t> disjoint_group_counts;
-          if (used_range_disjoint) {
+          if (used_disjoint) {
             disjoint_out_chunks.resize(num_active);
             disjoint_group_counts.resize(num_active);
             RETURN_IF_FAIL(

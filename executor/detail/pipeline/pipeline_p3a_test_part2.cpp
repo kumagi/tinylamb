@@ -1228,19 +1228,21 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
     kShared,
     kStrings,
     kTightPrivate,
+    kInterleaved,
     kTightShared,
     kConstrained
   };
   struct Totals {
     int64_t rows{}, present{}, sum{};
   };
-  for (auto mode :
-       {Keys::kDisjoint, Keys::kMixed, Keys::kShared, Keys::kStrings,
-        Keys::kTightPrivate, Keys::kTightShared, Keys::kConstrained}) {
+  for (auto mode : {Keys::kDisjoint, Keys::kMixed, Keys::kShared,
+                    Keys::kStrings, Keys::kTightPrivate, Keys::kInterleaved,
+                    Keys::kTightShared, Keys::kConstrained}) {
     SCOPED_TRACE(static_cast<int>(mode));
     const bool constrained = mode == Keys::kConstrained;
-    const bool tight =
-        mode == Keys::kTightPrivate || mode == Keys::kTightShared;
+    const bool interleaved = mode == Keys::kInterleaved;
+    const bool tight = interleaved || mode == Keys::kTightPrivate ||
+                       mode == Keys::kTightShared;
     const bool disjoint =
         mode == Keys::kDisjoint || mode == Keys::kTightPrivate;
     // A constrained donor must exceed all workers' unused refill credit.
@@ -1278,7 +1280,11 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
         const bool shared = mode == Keys::kShared ||
                             mode == Keys::kTightShared ||
                             (!disjoint && local < 64);
-        const auto id = local + (shared ? 0 : worker * (groups + 512));
+        // Identical worker ranges, but only the first 64 keys (including
+        // NULL) are shared. Hash collisions must preserve all other keys.
+        const auto id = interleaved
+                            ? local * 4 + (shared ? 0 : worker)
+                            : local + (shared ? 0 : worker * (groups + 512));
         Value key;
         if (local != 1 || (disjoint && worker != 0)) {
           if (mode == Keys::kStrings)
@@ -1312,7 +1318,7 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
     // full set of groups. Shared keys must retire the scratch reservation
     // before the serial merge, private ranges can publish directly.
     const size_t available = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
-    constexpr size_t room = 5U << 20;
+    const size_t room = (interleaved ? 6U : 5U) << 20;
     if (tight) {
       ASSERT_GT(available, room);
     }
@@ -1323,7 +1329,15 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ctx.grant.ReleaseConsumed(pinned);
-    if (mode == Keys::kTightPrivate) {
+    if (interleaved) {
+      // A full second table exceeds this grant. Skipping proven singletons
+      // admits all four merge partitions in one wave.
+      std::ostringstream plan;
+      sink.DumpExplain(plan, 0);
+      EXPECT_NE(plan.str().find("compact_merge_width=4"), std::string::npos)
+          << plan.str();
+    }
+    if (mode == Keys::kTightPrivate || interleaved) {
       EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
     }
     if (constrained)
