@@ -3809,4 +3809,49 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST_F(DatabaseExtraTest, AutoAnalyzeIdleTriggerAndReopenReevaluation) {
+  const std::string reopen_path = "auto_analyze_reopen_" + RandomString();
+  {
+    auto db_or = Database::Create(reopen_path);
+    ASSERT_SUCCESS(db_or.GetStatus());
+    auto db = db_or.MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      Schema sc("reopen_t", {Column("k", ValueType::kInt64),
+                             Column("v", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 300; ++i) {
+        ASSERT_TRUE(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).HasValue());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    // Outside checkpoint: record mutations and trigger via idle hook.
+    db->RecordTableDmlCommitted("reopen_t", 300);
+    EXPECT_TRUE(db->TableNeedsAutoAnalyze("reopen_t"));
+    EXPECT_EQ(db->MaybeTriggerAutoAnalyzeIfIdle(1), 1U);
+    EXPECT_FALSE(db->TableNeedsAutoAnalyze("reopen_t"));
+
+    // Create a second un-analyzed table to test Database::Open re-evaluation.
+    {
+      TransactionContext ctx = db->BeginContext();
+      Schema sc("unanalyzed_t", {Column("k", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).HasValue());
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_TRUE(db->WriteCheckpoint().HasValue());
+  }
+  {
+    auto reopened_or = Database::Create(reopen_path);
+    ASSERT_SUCCESS(reopened_or.GetStatus());
+    auto reopened = reopened_or.MoveValue();
+    // Un-analyzed table must be flagged on Database::Open.
+    EXPECT_TRUE(reopened->TableNeedsAutoAnalyze("unanalyzed_t"));
+    EXPECT_GE(reopened->MaybeTriggerAutoAnalyzeIfIdle(2), 1U);
+    EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("unanalyzed_t"));
+    reopened->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

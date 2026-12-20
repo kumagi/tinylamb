@@ -166,6 +166,7 @@ class Database final : public CatalogReader {
       std::string_view table_name) const;
   Status RunAutoAnalyzeTable(std::string_view table_name);
   size_t RunPendingAutoAnalyze(size_t max_tables = 4);
+  size_t MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables = 1);
 
   StatusOr<bool> TableExists(TransactionContext& ctx,
                              std::string_view name) override;
@@ -378,6 +379,7 @@ class Database final : public CatalogReader {
 
   mutable std::mutex stats_freshness_mu_;
   std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
+  std::atomic<bool> auto_analyze_running_{false};
 
   std::unique_ptr<PageStorage> storage_;
 

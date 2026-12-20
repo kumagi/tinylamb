@@ -3348,6 +3348,30 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
   return ran.load(std::memory_order_relaxed);
 }
 
+size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
+  if (storage_ == nullptr || storage_->pm_ == nullptr || max_tables == 0) {
+    return 0;
+  }
+  // Throttle when foreground transactions are active or memory is tight.
+  if (TransactionStats().active_transactions > 1) {
+    return 0;
+  }
+  const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();
+  if (rss_hard > 0 &&
+      ProcessMemoryBudget::Global().TotalUsed() * 10 >= rss_hard * 8) {
+    return 0;
+  }
+  bool expected = false;
+  if (!auto_analyze_running_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel)) {
+    return 0;
+  }
+  ScopeExit release([this] {
+    auto_analyze_running_.store(false, std::memory_order_release);
+  });
+  return RunPendingAutoAnalyze(max_tables);
+}
+
 Database::~Database() {
   if (storage_ != nullptr && storage_->tm_ != nullptr) {
     storage_->tm_->SetCatalogCommitCallback({});
