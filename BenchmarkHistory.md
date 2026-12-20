@@ -6,6 +6,33 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Shared selection for tuple hash join residuals
+
+Native TPC-H SF1, `550a07b9` → `108b9efc`, CPUs 0–7. ABBA and BAAB,
+one cold and three warm rounds per process. Totals sum the 22 query
+medians of 12 warm `ms - prepare_ms` samples including collection.
+Ratios are candidate / baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3362.5 → 3393.1 | 1.005 | 1.008 | 1.034 | 6 | 1.009 | 1515900 → 1516456 |
+| 8 | 684.7 → 650.1 | 0.958 | 0.948 | 1.049 | 16 | 0.966 | 1462176 → 1472132 |
+
+Both aggregate gates passed. Ordered results matched within 1e-8 for
+floating values. Zero reported spill. Scaling was 4.91× → 5.22×. The
+1T total regressed 0.9%. At 8T Q6 took 8.99 → 11.89 ms and Q19 took
+13.90 → 15.14 ms. There was concurrent background load including OOC
+fuzzing on CPUs 22–23. The compact six-case SQL session geomeans varied
+with order (0.97 / 1.06 at 1T and 0.89 / 0.97 at 8T).
+
+Separately, a lineitem/partsupp join on part and supplier keys with
+`ps_supplycost * l_quantity > l_extendedprice * 0.5` returned the same
+count and sum of line numbers (1503155, 4510461). ABBA, one cold and
+six warm runs per process, gave medians of 2215.79 → 2123.43 ms at 1T
+and 229.69 → 225.00 ms at 8T. A 4T profile showed 5861 → 5798 selection
+JIT batches as the first 63 full batches ran interpreted below the
+65536-pair threshold.
+
 ## 2026-12-20 — Direct logical row selection in scans and filters
 
 Native TPC-H SF1 on CPUs 0–7, `4c9027f6` → `d7513544`. ABBA and BAAB,
