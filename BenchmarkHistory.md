@@ -6,6 +6,24 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — SF1 validation after LIKE migration
+
+[All samples at b320890b](benchmark/comparison/reports/sf1-b320890b.csv)
+using the 32-thread post-Cascades protocol below. All 213 cases passed
+validation. TinyLamb won 84 cases and the JOB, PBench and Iceberg suite
+sums. The embedded results were 6/22 on TPC-H (680 vs 497 ms), 30/99 on
+TPC-DS (8569 vs 2869 ms) and 20/43 on ClickBench (813 vs 536 ms).
+Concurrent CPU contention was substantial. These are correctness and
+workload observations, not a controlled comparison with the earlier run.
+
+Reversing build order for the SQL session lane still showed a 1.96 ratio
+for scan_filter_agg at 8T. Alternating the same query across five builds
+with copies of one compacted 250,000-row fixture, five warmups and 100
+measured executions per build gave 0.980 → 1.082 ms median and
+2.203 → 2.084 ms p90 for 52829143 → b320890b at 8T. At 1T the medians
+were 3.796 → 3.761 ms. Results matched. The magnitude of the 8T regression
+depends on the protocol.
+
 ## 2026-12-20 — LambIR scalar and set-operation stages at SF1
 
 Compared 52829143 with 10636ec5 on Thunder, Release with LLVM, CPUs 0–7.
