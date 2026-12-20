@@ -1220,7 +1220,8 @@ void OrderResidualsByCost(Exprs* residual, const Schema& schema) {
 
 CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
                                              const Schema& schema,
-                                             const FilterCompileEnv* env) {
+                                             const FilterCompileEnv* env,
+                                             bool compile_residual) {
   CompiledScanFilter compiled;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
     if (schema.GetColumn(i).IsInterval()) {
@@ -1370,8 +1371,8 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
     }
   }
   OrderResidualsByCost(&compiled.residual, schema);
-  if (!compiled.residual.empty() && !compiled.residual_bytecode &&
-      BytecodeEnabled() && !SchemaHasDuplicateNames(schema)) {
+  if (compile_residual && !compiled.residual.empty() &&
+      !compiled.residual_bytecode && !SchemaHasDuplicateNames(schema)) {
     if (auto bytecode =
             BytecodeCompiler::Compile(ConjoinAll(compiled.residual), schema,
                                       BytecodeCompiler::Context::kFilter)) {
@@ -1389,15 +1390,17 @@ bool IsNonThrowingScanFilter(const Expr& predicate, const Schema& schema) {
 
 CompiledScanFilter CompileScanFilter(const Exprs& predicates,
                                      const Schema& schema,
-                                     const FilterCompileEnv* env) {
+                                     const FilterCompileEnv* env,
+                                     bool compile_residual) {
+  compile_residual = compile_residual && BytecodeEnabled();
   if (predicates.empty()) {
-    return CompileScanFilterUncached(predicates, schema, env);
+    return CompileScanFilterUncached(predicates, schema, env, compile_residual);
   }
   auto key = ScalarExpressionCacheKey(predicates, schema);
   if (!key) {
-    return CompileScanFilterUncached(predicates, schema, env);
+    return CompileScanFilterUncached(predicates, schema, env, compile_residual);
   }
-  key->push_back(BytecodeEnabled() ? char{1} : char{0});
+  key->push_back(compile_residual ? char{1} : char{0});
   key->push_back(EnvOff("TINYLAMB_DISABLE_FILTER_ORDER") ? char{1} : char{0});
   constexpr size_t kNumShards = 16;
   struct CacheShard {
@@ -1456,7 +1459,8 @@ CompiledScanFilter CompileScanFilter(const Exprs& predicates,
   for (const auto& predicate : predicates) {
     frozen.push_back(FreezeScalarBindings(predicate));
   }
-  auto filter = CompileScanFilterUncached(frozen, schema, env);
+  auto filter =
+      CompileScanFilterUncached(frozen, schema, env, compile_residual);
   const bool has_prebuilt =
       !filter.prebuilt_membership.empty() ||
       rg::any_of(filter.disjunctive_branches,

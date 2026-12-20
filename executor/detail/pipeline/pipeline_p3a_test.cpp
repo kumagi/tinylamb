@@ -36,6 +36,7 @@
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -2358,6 +2359,51 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_ssa_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  auto writer = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+  for (const auto& value : {Value(0), Value(), Value(4), Value(9)})
+    ASSERT_SUCCESS(table.Insert(writer.txn_, Row({value})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+  auto reader = db->BeginReadOnlyContext();
+  const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
+  const auto scan = std::make_shared<FullScanPlan>(table, stats);
+  for (bool force_ast : {false, true}) {
+    const ScopedEnvVar ast("TINYLAMB_DISABLE_BYTECODE",
+                           force_ast ? "1" : nullptr);
+    for (int limit : {1, 2}) {
+      const auto predicate = BinaryExpressionExp(
+          FunctionCallExp("sqrt", {ColumnValueExp("k")}),
+          BinaryOperation::kGreaterThan, ConstantValueExp(Value(limit)));
+      auto plan = std::make_shared<SelectionPlan>(scan, predicate, stats);
+
+      ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                            PipelineLowering::Lower(plan, reader));
+      ASSERT_FALSE(graph.stages.empty());
+      const auto* source = dynamic_cast<const ParallelTableScanSource*>(
+          graph.stages.back().source.get());
+      ASSERT_NE(source, nullptr);
+      EXPECT_EQ(source->HasRowFilter(), !force_ast);
+      PipelineExecutor exec(&reader, std::move(graph));
+      const auto rows = DrainExecutor(&exec);
+
+      ASSERT_SUCCESS(exec.GetStatus());
+      ASSERT_EQ(rows.size(), limit == 1 ? 2U : 1U);
+      int64_t sum = 0;
+      for (const Row& row : rows) sum += row[0].AsInt64();
+      EXPECT_EQ(sum, limit == 1 ? 13 : 9);
+    }
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 TEST(PipelineP3aTest,
      WorkerScanPromotesNumericFiltersAndReplaysConjunctErrors) {
   if (!BytecodeEnabled()) GTEST_SKIP();
@@ -2378,11 +2424,17 @@ TEST(PipelineP3aTest,
   auto reader = db->BeginReadOnlyContext();
   PipelineContext ctx(&reader, QueryMemoryGrant{});
   ParallelTableScanSource scan(&table, schema);
-  auto install = [&](std::vector<Expression> clauses) {
+  auto install = [&](std::vector<Expression> clauses, bool scalar = true) {
     ASSERT_EQ(scan.Reset(&ctx), Status::kSuccess);
-    auto filter = relational_detail::CompileScanFilter(clauses, schema);
-    auto programs = relational_detail::CompileWorkerFilter(filter, schema);
-    ASSERT_TRUE(programs.complete);
+    auto filter =
+        relational_detail::CompileScanFilter(clauses, schema, nullptr, !scalar);
+    relational_detail::WorkerScanFilterPrograms programs;
+    if (scalar) {
+      EXPECT_FALSE(filter.residual_bytecode);
+    } else {
+      programs = relational_detail::CompileWorkerFilter(filter, schema);
+      ASSERT_TRUE(programs.complete);
+    }
     scan.SetRowFilter(std::move(clauses), std::move(filter),
                       std::move(programs));
     ASSERT_EQ(scan.Open(&ctx), Status::kSuccess);
@@ -2425,6 +2477,9 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(ctx.lamb_select_jit_batches.load(), before + (jit && !reverse));
   }
 
+  // Warming the bytecode variant must not override the metadata-only binding.
+  ASSERT_TRUE(relational_detail::CompileScanFilter({positive}, schema)
+                  .residual_bytecode);
   install({positive});
   const auto failure = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
   EXPECT_EQ(failure.GetStatus().GetCode(), StatusCode::kIsInfinity);
@@ -2432,7 +2487,8 @@ TEST(PipelineP3aTest,
 
   // A replacement outside LambScalar must not reuse the promoted binding.
   install({BinaryExpressionExp(BinaryExpressionExp(k, kModulo, number(2)),
-                               kEquals, number(0))});
+                               kEquals, number(0))},
+          false);
   const auto before = ctx.lamb_select_jit_batches.load();
   ASSIGN_OR_ASSERT_FAIL(bool, got,
                         scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
@@ -2515,13 +2571,12 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
     std::vector<Expression> clauses{
         BinaryExpressionExp(BinaryExpressionExp(k, kAdd, k), kGreaterThan,
                             ConstantValueExp(Value(10)))};
-    auto filter = relational_detail::CompileScanFilter(clauses, projected);
-    auto programs = relational_detail::CompileWorkerFilter(filter, projected);
+    auto filter = relational_detail::CompileScanFilter(
+        clauses, projected, nullptr, /*compile_residual=*/false);
     PipelineContext ctx(&reader, QueryMemoryGrant{});
     ParallelTableScanSource scan(&table, projected,
                                  std::vector<slot_t>{col, 4});
-    scan.SetRowFilter(std::move(clauses), std::move(filter),
-                      std::move(programs));
+    scan.SetRowFilter(std::move(clauses), std::move(filter), {});
 
     std::vector<std::pair<RowPosition, Row>> expected, actual;
     ASSERT_SUCCESS(scan.Open(&ctx));

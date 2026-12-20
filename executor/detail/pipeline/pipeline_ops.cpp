@@ -1808,15 +1808,18 @@ void ParallelTableScanSource::SetRowFilter(
               LambFilterStage::Match(combined, output_schema_, &literals)) {
         row_filter_batch_.emplace<ScanPredicate>(*stage->predicate,
                                                  std::move(literals));
-      } else if (auto bytecode = BytecodeCompiler::Compile(
-                     combined, output_schema_,
-                     BytecodeCompiler::Context::kFilter)) {
-        row_filter_batch_.emplace<BytecodeProgram>(std::move(*bytecode));
+      } else if (programs.complete) {
+        if (auto bytecode = BytecodeCompiler::Compile(
+                combined, output_schema_, BytecodeCompiler::Context::kFilter))
+          row_filter_batch_.emplace<BytecodeProgram>(std::move(*bytecode));
       }
     }
   }
   row_filter_ = std::make_unique<relational_detail::CompiledScanFilter>(
       std::move(filter));
+  // With no worker programs MatchScanFilterWorker still checks fixed
+  // comparisons and returns "defer" for each unresolved residual. This
+  // preserves tolerant row replay on layout mismatch or scalar failure.
   row_filter_programs_ =
       std::make_unique<relational_detail::WorkerScanFilterPrograms>(
           std::move(programs));

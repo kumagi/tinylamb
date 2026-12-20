@@ -136,9 +136,12 @@ bool IsNonThrowingScanFilter(const Expression& predicate, const Schema& schema);
 std::optional<SimpleComparePredicate> TryCompileSimpleCompare(
     const Expression& predicate, const Schema& schema);
 
+// A bound scalar stage evaluates the whole predicate. In that case keep
+// residual expressions for row replay without compiling a second evaluator.
 CompiledScanFilter CompileScanFilter(const std::vector<Expression>& predicates,
                                      const Schema& schema,
-                                     const FilterCompileEnv* env = nullptr);
+                                     const FilterCompileEnv* env = nullptr,
+                                     bool compile_residual = true);
 
 bool MatchScanFilter(const Row& row, const Schema& schema,
                      const CompiledScanFilter& filter, const Scope* outer,
