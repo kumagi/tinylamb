@@ -1364,6 +1364,67 @@ TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
       LambProjectionStage::Match(0, FunctionCallExp("unicode", {b}), schema));
 }
 
+TEST(HighProgramTest, SliceBuiltinsCrossWordAndInlineStorageBoundaries) {
+  using enum ScalarFunctionId;
+  for (const auto type : {ValueType::kVarChar, ValueType::kBytes}) {
+    const bool bytes = type == ValueType::kBytes;
+    SCOPED_TRACE(bytes ? "BYTES" : "STRING");
+    const Schema schema("t", {Column("s", type), Column("p", type)});
+    const auto value = [bytes](std::string s) {
+      return bytes ? Value::Bytes(s) : Value(std::move(s));
+    };
+    const auto s = ColumnValueExp("t.s"), p = ColumnValueExp("t.p");
+    // Include embedded NUL and continuation bytes on both sides of a word.
+    const std::string sample("abc\0def\xc3\xa9\x80\xff", 11);
+    const std::string long_text = sample + sample + sample;
+    const auto literal = ConstantValueExp(value(long_text));
+    DataChunk input(schema);
+    input.Append(Row({Value(), value("")}));
+    input.Append(Row({value(""), Value()}));
+    input.Append(Row({value("\xff" + long_text), value(long_text)}));
+    for (size_t n = 0; n <= long_text.size(); ++n) {
+      const auto part = long_text.substr(0, n);
+      input.Append(Row({value(part), value(part)}));
+      input.Append(Row({value(part), value(part + "!")}));
+      input.Append(Row({value(part + "!"), value(part)}));
+      input.Append(Row({value("!" + part), value(part)}));
+      if (n > 0) {
+        auto changed = part;
+        changed.back() ^= 1;
+        input.Append(Row({value(part), value(changed)}));
+      }
+    }
+    std::vector<uint32_t> all{1, 0, 3};
+    for (size_t i = input.Size(); i > 0; --i)
+      all.push_back(static_cast<uint32_t>(i - 1));
+
+    for (auto id : {kStartsWith, kEndsWith}) {
+      const std::string name(ScalarFunctionName(id));
+      SCOPED_TRACE(name);
+      for (const auto& args :
+           {std::vector<Expression>{s, p}, {s, literal}, {literal, p}})
+        CheckBuiltinStage(schema, input, FunctionCallExp(name, args), all, {},
+                          id, ValueType::kInt64);
+    }
+    for (auto id : {kLength, kCharLength, kCharacterLength}) {
+      const std::string name(ScalarFunctionName(id));
+      SCOPED_TRACE(name);
+      CheckBuiltinStage(schema, input, FunctionCallExp(name, {s}), all, {}, id,
+                        ValueType::kInt64);
+    }
+    const auto ascii = FunctionCallExp("ascii", {s});
+    CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {ascii}), all,
+                      {});
+    std::vector<uint32_t> bad;
+    if (!bytes) {
+      bad.push_back(2);
+      std::erase(all, 2U);
+    }
+    CheckBuiltinStage(schema, input, ascii, all, bad, kAscii,
+                      ValueType::kInt64);
+  }
+}
+
 TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("r", ValueType::kVarChar),
