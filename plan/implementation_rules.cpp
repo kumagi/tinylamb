@@ -531,7 +531,7 @@ void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
   if (plan->IsOrderedBy(q.order_expressions_, q.order_ascending_,
                         q.order_nulls_first_) &&
       c::SatisfiesOrderingCollation(plan, req) && !plan->OrderIsMeasured()) {
-    *cost = std::min(*cost, rows / std::max(fsel, 0.01));
+    *cost = std::min(*cost, rows / std::max(fsel, 1e-6));
     *est_rows = std::min(*est_rows, rows);
   }
 }
@@ -3077,8 +3077,8 @@ Alts ImplAggregation(const RuleArgs& a) {
                 : ch.plan;
   const double hcost =
       rows + SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
-  const double scost = SortCmpCost(rows) + rows +
-                       SpillCost(c::OperatorCostKind::kSort, rows, pl.memory);
+  const double scost = hcost + SortCmpCost(orows) + orows +
+                       SpillCost(c::OperatorCostKind::kSort, orows, pl.memory);
   Alts alts{
       MkAlt(make_shared<HashAggregatePlan>(in, pl), hcost + carg, orows),
       MkAlt(make_shared<SortAggregatePlan>(in, pl), scost + carg, orows),
@@ -3196,8 +3196,12 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     if (!oexprs.empty() &&
         (!c::SatisfiesOrderingCollation(p, a.req) ||
          !p->IsOrderedBy(oexprs, asc, a.req.sort_nulls_first))) {
+      const c::MemoryBudget smem =
+          c::EffectiveMemoryBudget(a.ctx, p->GetSchema(), size_t{64} << 20, 64);
       p = MakeSortPlan(std::move(p), okeys, ch.estimated_rows);
-      merge_sort_cost += SortCmpCost(ch.estimated_rows) + ch.estimated_rows;
+      merge_sort_cost += SortCmpCost(ch.estimated_rows) + ch.estimated_rows +
+                         c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
+                                                    ch.estimated_rows, smem);
       any_child_sorted = true;
     }
     plans.push_back(std::move(p));
@@ -3207,7 +3211,13 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   using SO = SetOperationKind;
   const bool is_u = op == SO::kUnionAll || op == SO::kUnion;
   const bool is_i = op == SO::kIntersect || op == SO::kIntersectAll;
-  const double op_cost = in_rows;
+  double op_cost = in_rows;
+  if (op != SO::kUnionAll) {
+    const c::MemoryBudget hmem = c::EffectiveMemoryBudget(
+        a.ctx, a.ch.front().plan->GetSchema(), size_t{64} << 20, 64);
+    op_cost += c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
+                                          in_rows, hmem);
+  }
   const double out_rows =
       is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
   Alts alts;

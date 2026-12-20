@@ -902,7 +902,7 @@ namespace plan_cache_detail {
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 10> kToggles = {{
+  static constexpr std::array<Entry, 15> kToggles = {{
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
       {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
       {"TINYLAMB_DISABLE_OUTER_OR_BRANCHES", 11, M::kStarts1},
@@ -911,8 +911,13 @@ namespace plan_cache_detail {
       {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kOn},
       {"TINYLAMB_FUSE_SIBLING_AGG", 26, M::kEq0},
       {"TINYLAMB_DISABLE_LPBOUND", 30, M::kTruthy},
-      {"TINYLAMB_SCALAR_FN_CASCADES", 32, M::kEq1},
-      {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kOn},
+      {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kTruthy},
+      {"TINYLAMB_DISABLE_PARALLEL_SCAN", 38, M::kTruthy},
+      {"TINYLAMB_DISABLE_RPT", 39, M::kTruthy},
+      {"TINYLAMB_DISABLE_RPT_BACKWARD", 40, M::kTruthy},
+      {"TINYLAMB_DISABLE_RPT_DYNAMIC", 41, M::kTruthy},
+      {"TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", 42, M::kTruthy},
+      {"TINYLAMB_DISABLE_WORKER_SCAN_FILTER", 43, M::kTruthy},
   }};
   for (const Entry& e : kToggles) {
     bool hit = false;

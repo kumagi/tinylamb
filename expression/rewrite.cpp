@@ -342,6 +342,8 @@ bool SafeToReduceEvaluationCount(  // NOLINT(misc-no-recursion)
     const E& expr) {
   return expr && (ActS() == nullptr || ExpressionCannotThrowForPlanner(expr)) &&
          !HasType(expr, TT::kQueryExp) && !HasType(expr, TT::kAggregateExp) &&
+         !HasType(expr, TT::kWindowFunctionExp) &&
+         !HasType(expr, TT::kLambdaExp) &&
          (!HasType(expr, TT::kFunctionCallExp) ||
           GetFunctionVolatility(AsFn(expr).FuncName()) ==
               Volatility::kImmutable) &&
@@ -364,8 +366,17 @@ bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
 namespace {
 
 bool TimestampShapedConstant(SV s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                        s.front() == '\n' || s.front() == '\r')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\n' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
   return s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
-         (s[10] == ' ' || s[10] == 'T') && s[13] == ':' && s[16] == ':';
+         (s[10] == ' ' || s[10] == 'T' || s[10] == 't') && s[13] == ':' &&
+         s[16] == ':';
 }
 bool JsonNestingExceedsDepth(SV text, int max_depth) {
   int depth = 0;
@@ -2702,11 +2713,12 @@ std::optional<E> ExtractWindowCallsIn(  // NOLINT(misc-no-recursion)
         (w.where_filter ? " WHERE " + w.where_filter->ToString() : "") +
         (w.respect_nulls ? " RESPECT NULLS" : "") +
         (w.ignore_nulls ? " IGNORE NULLS" : "");
-    constexpr std::array<SV, 6> kSubq = {
-        "SCALAR_SUBQUERY", "ARRAY_SUBQUERY", "EXISTS(", "IN(", "ANY(", "ALL("};
-    const bool safe_dedup = !HasParam(expr) && !AnyOf(kSubq, [&](SV t) {
-      return key.find(t) != kNpos;
-    });
+    const auto has_query = [](auto&& self, const E& n) -> bool {
+      return n && (HasType(n, TT::kQueryExp) ||
+                   AnyKid(n, [&](const E& c) { return self(self, c); }));
+    };
+    const bool safe_dedup = !HasParam(expr) && !ContainsVolatileCall(expr) &&
+                            !has_query(has_query, expr);
     const bool hit = safe_dedup && dedup->contains(key);
     const size_t idx = hit ? dedup->at(key) : (*counter)++;
     ColumnName col("", "$win" + std::to_string(idx));
