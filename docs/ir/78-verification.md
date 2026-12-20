@@ -117,7 +117,9 @@
 
 [Batch.invariant_prefix](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) は、純粋な式の値またはエラーが全行で同一なら、要求行がある場合だけその結果を観測して残りの式を評価する方法が行ごとの評価と一致することを示す。`rejected_prefix_counterexample` は要求前にエラーを返す場合の反例である。任意の式の移動可能性を証明するものではない。
 
-[CheckedPrefixOverflowRequiresAPassingRow](../../expression/jit_test.cpp) では加算がオーバーフローした後に 0 を掛ける。全行拒否時は成功し、通過時は出力を書かず失敗する。再束縛後の通常入力と重複選択の結果も照合した。LLVM の最適化前後とも入口に検査付き加算と乗算が各 1 か所、行依存の減算は両ループに各 1 か所だった。[ArithmeticPrefixRebindsAndReplaysInLogicalOrder](../../executor/high_ir_test.cpp) は通常評価と JIT で空入力、失敗、再束縛、NULL、重複行を検査する。
+同ファイルの `ProjectionReplay.sparse_invariants` は、対象の定義で全行の失敗情報がキャッシュと一致するなら、非連続な定義集合でも元の列順の再実行と同じ先頭エラーを返すことを示す。依存の閉包を正しく選ぶことは C++ 側の前提とする。`sparse_failure_order` は失敗の判定まで前に移したときの反例。[SparseCheckedDefinitionsRetainAllFailureBits](../../expression/jit_test.cpp) では列読み込み後に現れる符号反転、剰余、シフトで別々に失敗を起こし、同じカーネルを再束縛して成功することを確認する。
+
+[CheckedInvariantOverflowRequiresAPassingRow](../../expression/jit_test.cpp) では入力列の読み込みを二つの定数の間に挟み、加算がオーバーフローした後に 0 を掛ける。全行拒否時は成功し、通過時は出力を書かず失敗する。再束縛後の通常入力と重複選択の結果も照合した。LLVM の最適化前後とも入口に検査付き加算と乗算が各 1 か所、行依存の減算は両ループに各 1 か所だった。[ArithmeticPrefixRebindsAndReplaysInLogicalOrder](../../executor/high_ir_test.cpp) は通常評価と JIT で空入力、失敗、再束縛、NULL、重複行を検査する。
 
 ### W0 で固定する数値回帰
 

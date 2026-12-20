@@ -144,7 +144,7 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
                            {kLiteral, 2},
                            {kIfError, 6, 7, {}, real}}};
   ASSERT_TRUE(nested.Valid());
-  EXPECT_EQ(nested.InvariantPrefix(), 0U);
+  EXPECT_TRUE(nested.InvariantMask().empty());
   const auto meta = nested.Analyze();
   ASSERT_EQ(meta.size(), 9U);
   EXPECT_EQ(meta[0].handler, 6U);
@@ -169,7 +169,7 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
                          {2, 4}};
   ASSERT_TRUE(eager.Valid());
   EXPECT_TRUE(eager.ControlMeta().empty());
-  EXPECT_EQ(eager.InvariantPrefix(), 3U);
+  EXPECT_EQ(eager.InvariantMask(), (std::vector<uint8_t>{1, 1, 1}));
   const auto scopes = eager.Analyze();
   EXPECT_EQ(scopes[2].scope, Scope::kQuery);
   EXPECT_EQ(scopes[4].scope, Scope::kRow);
@@ -215,21 +215,64 @@ TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   EXPECT_EQ(out[0], 12);
 }
 
-TEST(JitTest, CheckedPrefixOverflowRequiresAPassingRow) {
+TEST(JitTest, SparseCheckedDefinitionsRetainAllFailureBits) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const LambScalar map{
+      {{kInput, 0},
+       {kLiteral, 0},
+       {kUnary, 1, 0, {}, ValueType::kInt64, UnaryOperation::kMinus},
+       {kBinary, 0, 2, Op::kAdd},
+       {kLiteral, 1},
+       {kBinary, 2, 4, Op::kModulo},
+       {kBinary, 5, 4, Op::kShiftRight},
+       {kBinary, 6, 0, Op::kEquals}},
+      {3, 7}};
+  ASSERT_TRUE(map.Valid());
+  ASSERT_EQ(map.InvariantMask(), (std::vector<uint8_t>{0, 1, 1, 0, 1, 1, 1}));
+  if (!JitInt64Kernels::Available()) return;
+  const auto kernel = JitInt64Kernels::CompileStage(map);
+  ASSERT_TRUE(kernel);
+  const int64_t data[] = {0, 1};
+  const LambScalar::Input input{data, nullptr};
+  int64_t literals[] = {INT64_MIN, 2};
+  int64_t a[2]{}, b[2]{};
+  uint8_t na[2]{}, nb[2]{};
+  const LambScalar::Output outputs[] = {{&input, literals, a, na},
+                                        {nullptr, nullptr, b, nb}};
+  auto run = [&] {
+    return kernel->RunStage(outputs, nullptr, 2, nullptr, nullptr, nullptr);
+  };
+
+  EXPECT_EQ(run(), UINT64_MAX);
+  literals[0] = -5;
+  literals[1] = 0;
+  EXPECT_EQ(run(), UINT64_MAX);
+  literals[1] = -1;
+  EXPECT_EQ(run(), UINT64_MAX);
+  literals[1] = 2;
+  ASSERT_EQ(run(), 2U);
+  EXPECT_EQ(a[0], 5);
+  EXPECT_EQ(a[1], 6);
+  EXPECT_EQ(b[0], 1);
+  EXPECT_EQ(b[1], 0);
+}
+
+TEST(JitTest, CheckedInvariantOverflowRequiresAPassingRow) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
   const LambScalar map{{{kLiteral, 0},
-                        {kLiteral, 1},
-                        {kBinary, 0, 1, Op::kAdd},
-                        {kLiteral, 2},
-                        {kBinary, 2, 3, Op::kMultiply},
                         {kInput, 0},
-                        {kBinary, 4, 5, Op::kSubtract}},
-                       {4, 6}};
+                        {kLiteral, 1},
+                        {kBinary, 0, 2, Op::kAdd},
+                        {kLiteral, 2},
+                        {kBinary, 3, 4, Op::kMultiply},
+                        {kBinary, 5, 1, Op::kSubtract}},
+                       {5, 6}};
   const LambScalar filter{
       {{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, Op::kGreaterThan}}};
   ASSERT_TRUE(map.Valid());
-  ASSERT_EQ(map.InvariantPrefix(), 5U);
+  ASSERT_EQ(map.InvariantMask(), (std::vector<uint8_t>{1, 0, 1, 1, 1, 1}));
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const auto kernel = JitInt64Kernels::CompileStage(map, &filter);
   ASSERT_TRUE(kernel);

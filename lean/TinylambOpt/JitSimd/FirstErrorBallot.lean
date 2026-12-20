@@ -377,6 +377,31 @@ theorem shared_replay (err : Nat → Nat → Option E) (passed remaining : List 
     List.findSome?_eq_none_iff.mpr fun _ _ => rfl
   exact (from_first_failure _ _ _ _ ok).trans (share_columns _ _ _ _ empty)
 
+/-- An invariant may occur after a row-dependent definition. Read the
+cached failure at the original definition ID. No prefix assumption about
+the invariant set, and no demand assumption about the batch, is needed. -/
+theorem sparse_invariants (err : Nat → Nat → Option E) (cache : Nat → Option E)
+    (hoist : Nat → Bool) (passed remaining : List Nat)
+    (groups : List (List Nat))
+    (stable : ∀ row id, hoist id = true → cache id = err row id)
+    (ok : ∀ defs ∈ share [] groups, scan err passed defs = none) :
+    replay (fun row id => if hoist id then cache id else err row id)
+      remaining [] (share [] groups) =
+      groups.findSome? (scan err (passed ++ remaining)) := by
+  have eq : (fun row id => if hoist id then cache id else err row id) = err := by
+    funext row id
+    cases h : hoist id with
+    | false => rfl
+    | true => exact stable row id h
+  rw [eq]
+  exact shared_replay err passed remaining groups ok
+
+/-- Moving the failure itself ahead of a row-dependent error is unsound. -/
+theorem sparse_failure_order :
+    let err := fun (_row id : Nat) => some id
+    scan err [0] [0, 1] ≠ scan err [0] [1, 0] := by
+  decide
+
 end ProjectionReplay
 
 /-! ## LN-08. Passing filter definitions and their use in projections.

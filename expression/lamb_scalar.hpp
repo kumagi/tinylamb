@@ -276,23 +276,28 @@ struct LambScalar {
         return true;
     return false;
   }
-  // Validated SSA only refers backwards. Until the first row operand,
-  // checked integer arithmetic on literal slots is invocation-invariant.
-  // The value and overflow bit may move together, never the error branch.
-  [[nodiscard]] size_t InvariantPrefix() const noexcept {
+  // A checked expression may be independent of the row even when it
+  // follows a row load. Close the set over backwards edges, never across
+  // guards or recovery. Only values move, not the point of failure.
+  [[nodiscard]] std::vector<uint8_t> InvariantMask() const {
     using enum Kind;
-    using enum BinaryOperation;
+    if (HasShortCircuit()) return {};
+    std::vector<uint8_t> ready;
     size_t end = 0;
     for (size_t id = 0; id < code.size(); ++id) {
       const auto& op = code[id];
-      if (op.type != ValueType::kInt64) break;
-      if (op.kind == kLiteral || op.kind == kNull) continue;
-      if (op.kind != kBinary ||
-          (op.op != kAdd && op.op != kSubtract && op.op != kMultiply))
-        break;
-      end = id + 1;
+      if (op.type != ValueType::kInt64) continue;
+      if (op.kind == kLiteral || op.kind == kNull) {
+        if (ready.empty()) ready.resize(code.size());
+        ready[id] = 1;
+      } else if (!ready.empty() && (op.kind == kBinary || op.kind == kUnary) &&
+                 ready[op.lhs] && (op.kind == kUnary || ready[op.rhs])) {
+        ready[id] = 1;
+        end = id + 1;
+      }
     }
-    return end && !HasShortCircuit() ? end : 0;
+    ready.resize(end);
+    return ready;
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     return NeedsPostorder(false);

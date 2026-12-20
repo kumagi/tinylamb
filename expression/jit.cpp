@@ -2642,7 +2642,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   };
   auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
                       span<Val* const> invariants, Val* physical,
-                      span<const Checked> prefix, size_t limit,
+                      span<const Checked> cached, span<const uint8_t> hoist,
                       const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr,
                       span<const Checked> passing = {},
@@ -2656,11 +2656,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                           : vector<LambScalar::InstMeta>{};
     Val* runtime_failure = BFalse(u);
     vector<Checked> values;
-    values.reserve(limit ? limit : program.code.size());
-    for (const auto& def : prefix) {
-      values.push_back(def);
-      eager_error = u.Or(eager_error, def.failed);
-    }
+    const auto count = hoist.empty() ? program.code.size() : hoist.size();
+    values.reserve(count);
     auto call_active = [&](Val* missing_arg, Val* child_failed) {
       using Mask = LambScalar::Mask;
       auto* active =
@@ -2694,8 +2691,17 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       return active;
     };
-    for (size_t id = prefix.size(); id < (limit ? limit : program.code.size());
-         ++id) {
+    for (size_t id = 0; id < count; ++id) {
+      if (!hoist.empty() && !hoist[id]) {
+        // Preserve definition IDs. No hoisted operation can read this slot.
+        values.push_back({});
+        continue;
+      }
+      if (id < cached.size() && cached[id].failed) {
+        values.push_back(cached[id]);
+        eager_error = u.Or(eager_error, cached[id].failed);
+        continue;
+      }
       const auto& inst = program.code[id];
       using enum LambScalar::Kind;
       if (!sources.empty() && sources[values.size()]) {
@@ -3150,7 +3156,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     }
     // The preheader computes facts only. A rejected row must never
     // observe an overflow in its projection.
-    if (limit) return values;
+    if (!hoist.empty()) return values;
     auto* valid = u.BB(fn, "valid");
     // Invalid non-NULL input codes invalidate the slice independently of
     // short-circuit suppression of arithmetic errors inside the predicate.
@@ -3161,15 +3167,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     return values;
   };
   auto precompute = [&](const LambScalar& program, Val* literals) {
-    const auto limit = program.InvariantPrefix();
-    return limit ? evaluate(program, nullptr, literals, {}, nullptr, {}, limit)
-                 : vector<Checked>{};
+    const auto mask = program.InvariantMask();
+    return !mask.empty()
+               ? evaluate(program, nullptr, literals, {}, nullptr, {}, mask)
+               : vector<Checked>{};
   };
-  const auto filter_prefix =
+  const auto filter_cache =
       filter ? precompute(*filter, filter_literals) : vector<Checked>{};
-  vector<vector<Checked>> prefixes;
+  vector<vector<Checked>> precomputed;
   for (size_t i = 0; i < programs.size(); ++i)
-    prefixes.push_back(precompute(*programs[i], bindings[i].literals));
+    precomputed.push_back(precompute(*programs[i], bindings[i].literals));
   // Only fixed-width results can release intermediates before publication.
   const bool reuse = ((filter && filter->NeedsArena()) ||
                       std::ranges::any_of(
@@ -3197,7 +3204,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& program = *programs[i];
           const auto values = evaluate(
               program, out.inputs, out.literals, out.invariants, physical,
-              prefixes[i], 0, nullptr, nullptr, passing,
+              precomputed[i], {}, nullptr, nullptr, passing,
               links.sources.empty() ? span<const uint32_t>{}
                                     : span<const uint32_t>{links.sources[i]});
           auto store = [&](size_t id, const Binding& dest) {
@@ -3242,7 +3249,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       passing =
           evaluate(*filter, packed ? nullptr : fn->getArg(3), filter_literals,
-                   filter_invariants, physical, filter_prefix, 0,
+                   filter_invariants, physical, filter_cache, {},
                    packed ? decoded.data() : nullptr, invalid_code);
       auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));

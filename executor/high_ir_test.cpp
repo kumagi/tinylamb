@@ -1161,14 +1161,15 @@ TEST(HighProgramTest, ArithmeticPrefixRebindsAndReplaysInLogicalOrder) {
   const auto add =
       BinaryExpressionExp(ConstantValueExp(Value(4)), BinaryOperation::kAdd,
                           ConstantValueExp(Value(3)));
-  const auto expr = BinaryExpressionExp(add, BinaryOperation::kSubtract,
-                                        ColumnValueExp("t.a"));
+  const auto expr = BinaryExpressionExp(ColumnValueExp("t.a"),
+                                        BinaryOperation::kSubtract, add);
   LambProjectionStage::Bound bound{};
   const auto item =
       LambProjectionStage::Match(0, expr, schema, &bound.literals);
   ASSERT_TRUE(item);
   bound.stage = *item;
-  ASSERT_EQ(bound.stage.program.InvariantPrefix(), 3U);
+  ASSERT_EQ(bound.stage.program.InvariantMask(),
+            (std::vector<uint8_t>{0, 1, 1, 1}));
   ASSERT_EQ(bound.literals.words.size(), 2U);
   for (bool jit : {false, true}) {
     if (jit) {
@@ -1190,10 +1191,10 @@ TEST(HighProgramTest, ArithmeticPrefixRebindsAndReplaysInLogicalOrder) {
       ASSIGN_OR_ASSERT_FAIL(ColumnVector, result,
                             bound.Evaluate(input, schema, &attempted));
       ASSERT_EQ(result.Size(), 4U);
-      EXPECT_EQ(result.ValueAt(0), Value(n - 17));
+      EXPECT_EQ(result.ValueAt(0), Value(17 - n));
       EXPECT_TRUE(result.ValueAt(1).IsNull());
-      EXPECT_EQ(result.ValueAt(2), Value(n - 7));
-      EXPECT_EQ(result.ValueAt(3), Value(n - 17));
+      EXPECT_EQ(result.ValueAt(2), Value(7 - n));
+      EXPECT_EQ(result.ValueAt(3), Value(17 - n));
     }
   }
 }
