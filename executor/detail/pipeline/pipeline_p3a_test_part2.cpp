@@ -49,6 +49,171 @@ namespace tinylamb {
 namespace {
 using namespace pipeline_p3a_test;
 
+void CheckGraceBloom(JoinKind kind, size_t workers, bool build_left,
+                     bool deny_filter) {
+  SCOPED_TRACE(testing::Message() << static_cast<int>(kind) << "/" << workers
+                                  << "/" << build_left << "/" << deny_filter);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(16U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), workers);
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  OocHashJoinSpec spec;
+  spec.left_cols = spec.right_cols = {0};
+  spec.left_schema = spec.right_schema = schema;
+  spec.kind = kind;
+  spec.build_left = build_left;
+  spec.dynamic_filter = true;
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  OocHashBuildSink build(jc);
+  ASSERT_SUCCESS(build.Init(&ctx, workers));
+  for (int64_t k = -4; k < 0; ++k) {
+    DataChunk initial(schema);
+    initial.Append(Row({Value(k)}));
+    ASSERT_SUCCESS(
+        build.Consume(&ctx, static_cast<size_t>(k + 4) % workers, initial));
+  }
+  // In a multi-worker build, worker zero has a complete filter, worker one
+  // may lack one and the remaining workers transition during Combine.
+  if (workers > 1) ASSERT_SUCCESS(build.OnSpillRequested(&ctx, 0));
+  const auto held =
+      deny_filter ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+  ASSERT_TRUE(ctx.grant.TryConsume(held));
+  ASSERT_SUCCESS(build.OnSpillRequested(&ctx, workers > 1 ? 1 : 0));
+  ctx.grant.ReleaseConsumed(held);
+  constexpr int64_t kLate = int64_t{1} << 42;
+  DataChunk late(schema);
+  late.Append(Row({Value(kLate)}));
+  late.Append(Row({Value(-4)}));
+  late.Append(Row({Value()}));
+  ASSERT_SUCCESS(build.Consume(&ctx, 0, late));
+  ASSERT_SUCCESS(build.Combine(&ctx));
+  ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+  ASSERT_TRUE(jc->spilled);
+  const bool filter =
+      !deny_filter && (kind == JoinKind::kInner || kind == JoinKind::kSemi);
+  if (filter) {
+    EXPECT_NE(jc->dynamic_filter_description.find("grace_bloom"),
+              std::string::npos);
+    EXPECT_GT(ctx.grant.UsedBytes(), 0U);
+  } else {
+    EXPECT_EQ(jc->dynamic_filter_description, "skipped=build_spilled");
+  }
+
+  // All misses lie inside the build min/max. Bloom false positives must
+  // still pass through the equality test in the partition.
+  constexpr int64_t kMisses = 2048;
+  constexpr int64_t kNull = std::numeric_limits<int64_t>::min();
+  DataChunk input(schema);
+  for (int64_t k = 0; k < kMisses; ++k) input.Append(Row({Value(k)}));
+  for (int64_t k = -4; k < 0; ++k) input.Append(Row({Value(k)}));
+  input.Append(Row({Value(kLate)}));
+  input.Append(Row({Value()}));
+  auto source = std::make_shared<ChunkVectorSource>(
+      std::vector<DataChunk>{std::move(input)}, "Probe");
+  OocAdaptiveHashProbeSource probe(jc, source, {});
+  if (workers == 1) {
+    ASSERT_SUCCESS(probe.Open(&ctx));
+  } else {
+    ASSERT_TRUE(probe.SupportsParallelPull());
+    ASSERT_SUCCESS(probe.OpenParallel(&ctx, workers));
+  }
+  DataChunk output;
+  std::vector<int64_t> actual;
+  for (size_t worker = 0; worker < workers; ++worker) {
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, more,
+          workers == 1 ? probe.NextBatch(&ctx, &output, 63)
+                       : probe.NextBatchParallel(&ctx, worker, &output, 63));
+      if (!more) break;
+      for (size_t i = 0; i < output.Size(); ++i) {
+        const auto row = output.RowAt(i);
+        const auto key = row[0].IsNull() ? kNull : row[0].AsInt64();
+        actual.push_back(key);
+        if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter) {
+          EXPECT_EQ(row[1], key == kNull || (key >= 0 && key < kMisses)
+                                ? Value()
+                                : row[0]);
+        }
+      }
+    }
+  }
+
+  std::vector<int64_t> expected;
+  if (kind != JoinKind::kAnti) {
+    expected = {-4, -3, -2, -1, kLate};
+    if (kind != JoinKind::kSemi) expected.push_back(-4);
+  }
+  if (kind == JoinKind::kLeftOuter || kind == JoinKind::kAnti) {
+    expected.push_back(kNull);
+    for (int64_t k = 0; k < kMisses; ++k) expected.push_back(k);
+  }
+  std::ranges::sort(expected);
+  std::ranges::sort(actual);
+  EXPECT_EQ(actual, expected);
+  if (filter) {
+    // Dropping just the NULL probe is not evidence of membership filtering.
+    EXPECT_GT(jc->probe_stats.dynamic_filter_rejected, 1U);
+    EXPECT_LE(jc->probe_stats.dynamic_filter_rejected,
+              static_cast<size_t>(kMisses) + 1);
+  } else {
+    EXPECT_EQ(jc->probe_stats.dynamic_filter_rejected, 0U);
+  }
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, GraceBloomReleasesSaturatedFilterBeforeProbe) {
+  OpBudgetOverrideGuard small(64U << 10);
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(8U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  OocHashJoinSpec spec;
+  spec.left_cols = spec.right_cols = {0};
+  spec.left_schema = spec.right_schema = schema;
+  spec.kind = JoinKind::kInner;
+  spec.dynamic_filter = true;
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  OocHashBuildSink build(jc);
+  ASSERT_SUCCESS(build.Init(&ctx, 1));
+  DataChunk input(schema);
+  input.Append(Row({Value(0)}));
+  ASSERT_SUCCESS(build.Consume(&ctx, 0, input));
+  ASSERT_SUCCESS(build.OnSpillRequested(&ctx));
+  ASSERT_NE(jc->grace_bloom.words, nullptr);
+
+  for (int64_t i = 0; i < 16; ++i) {
+    input.Reset();
+    for (int64_t j = 0; j < 1024; ++j)
+      input.Append(Row({Value(i * 1024 + j + 1)}));
+    ASSERT_SUCCESS(build.Consume(&ctx, 0, input));
+  }
+  ASSERT_SUCCESS(build.Combine(&ctx));
+  ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+  EXPECT_EQ(jc->grace_bloom.words, nullptr);
+  EXPECT_EQ(jc->dynamic_filter_description, "skipped=build_spilled");
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, GraceBloomCoversEveryBuildInput) {
+  for (size_t workers : {1U, 4U}) {
+    CheckGraceBloom(JoinKind::kInner, workers, false, false);
+    CheckGraceBloom(JoinKind::kInner, workers, true, false);
+    CheckGraceBloom(JoinKind::kSemi, workers, false, false);
+  }
+}
+
+TEST(PipelineP3aTest, GraceBloomRequiresCompleteFilterAndDiscardableProbeRows) {
+  for (size_t workers : {1U, 4U}) {
+    CheckGraceBloom(JoinKind::kInner, workers, false, true);
+    CheckGraceBloom(JoinKind::kLeftOuter, workers, false, false);
+    CheckGraceBloom(JoinKind::kAnti, workers, false, false);
+  }
+}
+
 TEST(PipelineP3aTest, FullOuterKeepsLeftPositionsThroughTupleSpill) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   DataChunk left(schema), right(schema);

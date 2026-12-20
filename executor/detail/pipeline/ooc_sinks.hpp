@@ -775,6 +775,14 @@ struct OocBuildSpillBucket {
   uint64_t estimated_bytes{0};
 };
 
+// Each writer covers every root partition. The probe sees the OR only
+// after all builders have finished, never a partially populated filter.
+struct GraceBloom {
+  std::optional<QueryMemoryGrant::LocalBatchCache> charge;
+  std::unique_ptr<uint64_t[]> words;
+  size_t count{};
+};
+
 struct OocHashProbeStats {
   size_t jit_probe_batches{0};
   size_t actual_probe_rows{0};
@@ -830,6 +838,7 @@ struct OocHashJoinContext {
   std::vector<RowPosition> build_positions;
   std::vector<uint8_t> build_matched;
   std::vector<uint8_t> build_key_ci;
+  GraceBloom grace_bloom;
   std::vector<OocBuildSpillBucket> build_buckets;
   std::string build_explain_snapshot;
   std::string probe_explain_snapshot;
@@ -991,6 +1000,7 @@ class OocHashBuildSink final : public PipelineSink {
 
  private:
   struct alignas(64) WorkerState {
+    GraceBloom grace_bloom;
     std::vector<Row> build_rows;
     std::vector<RowPosition> build_positions;
     std::optional<DataChunk> build_chunk;

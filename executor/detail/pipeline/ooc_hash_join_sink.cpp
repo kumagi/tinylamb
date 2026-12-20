@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <ostream>
@@ -1516,11 +1517,59 @@ void MoveBucketSetTo(GraceBucketSet& src, std::vector<WriterPtr>& writers,
   total_bytes = src.total_bytes;
 }
 
-uint32_t RootBucket(const JoinCtx& jc, const Row& row, bool probe,
-                    std::string* scratch) {
-  const uint64_t h = PartitionHashForRow(
-      row, probe ? ProbeCols(jc.spec) : BuildCols(jc.spec),
-      NullSafePtr(jc.spec, jc.any_null_safe), jc.any_null_safe, scratch);
+GraceBloom BeginGraceBloom(PipelineContext* ctx, const JoinCtx& jc,
+                           size_t budget) {
+  const auto& spec = jc.spec;
+  if (!spec.dynamic_filter || jc.any_null_safe ||
+      !(spec.kind == JoinKind::kInner ||
+        (spec.kind == JoinKind::kSemi && !spec.build_left)) ||
+      spec.left_cols.size() != 1 || spec.right_cols.size() != 1)
+    return {};
+  const auto supported = [](const Schema& schema, size_t slot) {
+    return slot < schema.ColumnCount() &&
+           schema.GetColumn(slot).Type() == Vt::kInt64 &&
+           !schema.GetColumn(slot).IsUnsigned();
+  };
+  if (!supported(spec.left_schema, spec.left_cols[0]) ||
+      !supported(spec.right_schema, spec.right_cols[0]))
+    return {};
+  // Bound every local copy by its worker share, including during merge.
+  const size_t bytes = std::bit_floor(std::min<size_t>(budget / 64, 1U << 20));
+  GraceBloom filter;
+  if (bytes < 64) return {};
+  filter.charge.emplace(&ctx->grant, 0);
+  if (!filter.charge->Reserve(bytes)) return {};
+  filter.count = bytes / sizeof(uint64_t);
+  filter.words.reset(new (std::nothrow) uint64_t[filter.count]());
+  if (!filter.words) return {};
+  return filter;
+}
+
+uint32_t BuildBucket(const JoinCtx& jc, const Row& row, std::string* scratch,
+                     GraceBloom& filter) {
+  const uint64_t h = PartitionHashForRow(row, BuildCols(jc.spec),
+                                         NullSafePtr(jc.spec, jc.any_null_safe),
+                                         jc.any_null_safe, scratch);
+  if (filter.words)
+    filter.words[(h >> 32U) & (filter.count - 1)] |=
+        BlockedBloomRuntimeFilter::WordMask(h);
+  return RecursivePartitioner::RadixBucket(h, 0, jc.root_fanout_bits);
+}
+
+std::optional<uint32_t> ProbeBucket(JoinCtx& jc, const Row& row,
+                                    std::string* scratch) {
+  const uint64_t h = PartitionHashForRow(row, ProbeCols(jc.spec),
+                                         NullSafePtr(jc.spec, jc.any_null_safe),
+                                         jc.any_null_safe, scratch);
+  const auto& filter = jc.grace_bloom;
+  if (jc.finalized && filter.words) {
+    ++jc.probe_stats.dynamic_filter_probe_rows;
+    const uint64_t mask = BlockedBloomRuntimeFilter::WordMask(h);
+    if ((filter.words[(h >> 32U) & (filter.count - 1)] & mask) != mask) {
+      ++jc.probe_stats.dynamic_filter_rejected;
+      return std::nullopt;
+    }
+  }
   return RecursivePartitioner::RadixBucket(h, 0, jc.root_fanout_bits);
 }
 
@@ -1880,7 +1929,12 @@ Status RouteHybridProbeRow(PipelineContext* ctx, OocHashJoinContext& jc,
                            bool p0, BucketSet& bkts, BatchCache* cache,
                            Row&& row, RowPosition ppos, ProbeState& ps,
                            std::string* ks, bool* went_p0) {
-  const uint32_t b = RootBucket(jc, row, true, ks);
+  const auto bucket = ProbeBucket(jc, row, ks);
+  if (!bucket) {
+    *went_p0 = false;
+    return Status::kSuccess;
+  }
+  const uint32_t b = *bucket;
   if (b == 0 && p0) {
     const JoinSide side = SideOf(jc);
     RETURN_IF_FAIL(MaybePromoteRowCiAndRebuild(ctx, side, row, ks));
@@ -2615,7 +2669,7 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
       out << "none " << jc.dynamic_filter_description << "\n";
     } else {
       out << (jc.dynamic_filter_published ? "scan" : "join");
-      if (!jc.dynamic_filter_published) {
+      if (!jc.dynamic_filter_published && !jc.spilled) {
         out << " attach_reason="
             << (spec.runtime_filter_probe_target ? "target_refused"
                                                  : "no_probe_target");
@@ -3045,6 +3099,7 @@ void OocHashJoinContext::SetProbeOpsExplain(
 }
 
 void OocHashJoinContext::ReleaseResidentMemory() noexcept {
+  grace_bloom = {};
   // swap releases capacity without allocating (shrink_to_fit may throw).
   build_chunk.reset();
   tuple_index_ready = false;
@@ -3342,6 +3397,7 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (join_ctx_ && join_ctx_->published_ready) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
   InitJoinStore(ctx, jc, consumer_guard_);
+  jc.grace_bloom = {};
   partition_.PublishResident();
   budget_bytes_ = ActiveBudget(jc, ctx);
   jc.resident_grant_cache = std::make_unique<BatchCache>(
@@ -3471,6 +3527,7 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
   const size_t wbuf = SerialWriterBuf(jc, budget, fanout);
   GraceBucketSet gb;
   gb.Init(&ctx->spill_store, fanout, wbuf, budget);
+  auto bloom = BeginGraceBloom(ctx, jc, budget);
   gb.scratch = std::move(codec_scratch_);
   auto staging = std::make_unique<BatchCache>(&ctx->grant, wbuf);
   const bool columnar =
@@ -3491,7 +3548,7 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
   for (size_t i = 0; i < jc.build_rows.size(); ++i) {
     RETURN_IF_FAIL(PollCancel(ctx, i));
     const Row& row = jc.build_rows[i];
-    const uint32_t bucket = RootBucket(jc, row, false, &key_scratch_);
+    const uint32_t bucket = BuildBucket(jc, row, &key_scratch_, bloom);
     const size_t rb = RowMemBytes(row);
     if (bucket == 0 && keep_p0) {
       if (!WillAdd2Exceed(
@@ -3525,7 +3582,7 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
     RETURN_IF_FAIL(SpillBuildColumns(
         ctx, jc, wbuf, [&](Row row, RowPosition pos) -> Status {
           RETURN_IF_FAIL(PollCancel(ctx, seen++));
-          const auto bucket = RootBucket(jc, row, false, &key_scratch_);
+          const auto bucket = BuildBucket(jc, row, &key_scratch_, bloom);
           const size_t bytes = RowMemBytes(row);
           RETURN_IF_FAIL(
               gb.Append(staging.get(), bucket, std::move(row), pos, bytes));
@@ -3564,6 +3621,7 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
     ReleaseCache(jc.resident_grant_cache.get());
   }
   mem_bytes_ = keep_p0 ? p0_mem : 0;
+  jc.grace_bloom = std::move(bloom);
   hybrid_p0_active_ = keep_p0;
   hybrid_p0_budget_bytes_ = keep_p0 ? p0_budget : 0;
   partition_.PublishSpill();
@@ -3581,6 +3639,7 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
       GraceWriterBufferBytesFor(w->budget_bytes, fanout, jc.io_buf_bytes);
   GraceBucketSet gb;
   gb.Init(&ctx->spill_store, fanout, wbuf, w->budget_bytes);
+  auto bloom = BeginGraceBloom(ctx, jc, w->budget_bytes);
   gb.scratch = std::move(w->codec_scratch);
   BatchCache staging(&ctx->grant, wbuf);
   // Keep resident storage intact until every write succeeds. Decode at
@@ -3588,7 +3647,7 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
   size_t seen = 0;
   auto emit = [&](Row row, RowPosition pos) -> Status {
     RETURN_IF_FAIL(PollCancel(ctx, seen++));
-    const auto bucket = RootBucket(jc, row, false, &w->key_scratch);
+    const auto bucket = BuildBucket(jc, row, &w->key_scratch, bloom);
     const size_t bytes = RowMemBytes(row);
     return gb.Append(&staging, bucket, std::move(row), pos, bytes);
   };
@@ -3611,6 +3670,7 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
   }
   w->partition.Detach();
   w->total_build_bytes += std::exchange(w->mem_bytes, 0);
+  w->grace_bloom = std::move(bloom);
   w->partition.PublishSpill();
   return Status::kSuccess;
 }
@@ -3815,7 +3875,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
         w->partition.Partitioned(), std::move(row), pos, rb,
         [&]() { return TransitionWorkerToSpill(ctx, w); },
         [&](Row&& srow) {
-          const uint32_t b = RootBucket(jc, srow, false, &w->key_scratch);
+          const uint32_t b =
+              BuildBucket(jc, srow, &w->key_scratch, w->grace_bloom);
           w->total_build_bytes += rb;
           return gb.Append(w->grant_cache.get(), b, std::move(srow), pos, rb,
                            GraceWriteBatchBytesFor(w->budget_bytes,
@@ -4219,6 +4280,18 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
   for (const size_t wi : active_workers) {
     join_ctx_->total_build_bytes += workers_[wi].total_build_bytes;
   }
+  if (!active_workers.empty()) {
+    auto& bloom = join_ctx_->grace_bloom;
+    bloom = std::move(workers_[active_workers.front()].grace_bloom);
+    for (size_t i = 1; i < active_workers.size() && bloom.words; ++i) {
+      const auto& other = workers_[active_workers[i]].grace_bloom;
+      if (!other.words || other.count != bloom.count) {
+        bloom = {};
+        break;
+      }
+      for (size_t j = 0; j < bloom.count; ++j) bloom.words[j] |= other.words[j];
+    }
+  }
   workers_.clear();
   join_ctx_->build_buckets.assign(fanout, OocBuildSpillBucket{});
   for (size_t b = 0; b < fanout; ++b) {
@@ -4349,7 +4422,8 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
         pos, rb, [&]() { return TransitionToSpill(ctx); },
         [&](Row&& srow) -> Status {
           auto& jc = *join_ctx_;
-          const uint32_t bucket = RootBucket(jc, srow, false, &key_scratch_);
+          const uint32_t bucket =
+              BuildBucket(jc, srow, &key_scratch_, jc.grace_bloom);
           auto spill_bucket = [&](Row&& br) {
             const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
             jc.total_build_bytes += rb;
@@ -4447,7 +4521,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     consumer_guard_.reset();
     jc.spilled = jc.finalized = true;
     if (spec.dynamic_filter) {
-      jc.dynamic_filter_description = "skipped=build_spilled";
+      auto& bloom = jc.grace_bloom;
+      if (bloom.words) {
+        size_t set = 0;
+        for (size_t i = 0; i < bloom.count; ++i)
+          set += std::popcount(bloom.words[i]);
+        if (set >= 56 * bloom.count) bloom = {};
+      }
+      jc.dynamic_filter_description =
+          bloom.words ? "grace_bloom bytes=" +
+                            std::to_string(bloom.count * sizeof(uint64_t))
+                      : "skipped=build_spilled";
     }
     return EmptySource("BuildSpilled");
   }
@@ -5682,14 +5766,17 @@ Status OocAdaptiveHashProbeSource::PrepareGracePartitions(
         RETURN_IF_FAIL(PollCancel(ctx, r));
       }
       Row row = batch.RowAt(r);
-      const uint32_t bucket = RootBucket(jc, row, true, &key_scratch_);
+      const auto bucket = ProbeBucket(jc, row, &key_scratch_);
+      if (!bucket) continue;
       const size_t rb = RowMemBytes(row);
       RETURN_IF_FAIL(
-          gb.Append(cache, bucket, std::move(row), batch.PositionAt(r), rb));
+          gb.Append(cache, *bucket, std::move(row), batch.PositionAt(r), rb));
     }
   }
-  return FinishProbeBuckets(ctx, jc, gb.Ref(), cache, 0,
-                            /*keep_build_only=*/true, &grace_.pending);
+  RETURN_IF_FAIL(FinishProbeBuckets(ctx, jc, gb.Ref(), cache, 0,
+                                    /*keep_build_only=*/true, &grace_.pending));
+  jc.grace_bloom = {};
+  return Status::kSuccess;
 }
 
 StatusOr<bool> OocAdaptiveHashProbeSource::PullGrace(PipelineContext* ctx,
