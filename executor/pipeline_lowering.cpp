@@ -616,11 +616,14 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
       (spec.kind == JK::kLeftOuter || spec.kind == JK::kRightOuter ||
        spec.kind == JK::kFullOuter || spec.kind == JK::kInner ||
        spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
-       spec.kind == JK::kNullAwareAnti)) {
+       spec.kind == JK::kNullAwareAnti || spec.kind == JK::kSingle ||
+       spec.kind == JK::kMark)) {
     spec.residual_predicate = ins.predicate;
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
-  spec.build_left = prod.build_left;
+  spec.build_left = (spec.kind == JK::kSingle || spec.kind == JK::kMark)
+                        ? false
+                        : prod.build_left;
   spec.estimated_build_bytes = EstimateRowSetMemoryBytes(
       spec.build_left ? prod.left_rows : prod.right_rows,
       (spec.build_left ? left : right).ColumnCount(), 32);

@@ -440,6 +440,10 @@ StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
 
 void EmitUnmatchedProbeTuple(const Spec& spec, const Row& probe_row,
                              const RowPosition& probe_pos, DataChunk* out) {
+  if (spec.kind == JoinKind::kMark) {
+    out->Append(probe_row + Row({Value(int64_t{0})}), probe_pos);
+    return;
+  }
   if (IsExistenceJoin(spec.kind)) {
     out->Append(probe_row, probe_pos);
     return;
@@ -454,7 +458,8 @@ bool KeepProbeUnmatched(const Spec& s) noexcept {
     return s.kind == JoinKind::kRightOuter || s.kind == JoinKind::kFullOuter;
   }
   return s.kind == JoinKind::kLeftOuter || s.kind == JoinKind::kFullOuter ||
-         s.kind == JoinKind::kAnti || s.kind == JoinKind::kNullAwareAnti;
+         s.kind == JoinKind::kAnti || s.kind == JoinKind::kNullAwareAnti ||
+         s.kind == JoinKind::kSingle || s.kind == JoinKind::kMark;
 }
 
 bool KeepBuildUnmatched(const Spec& s) noexcept {
@@ -495,7 +500,8 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           ProbeState* state, DataChunk* out, size_t max_rows,
                           const DataChunk* build_chunk = nullptr) {
   const bool exist = IsExistenceJoin(spec.kind);
-  const bool reuse_combined = spec.residual_predicate && !exist;
+  const bool reuse_combined =
+      spec.residual_predicate && !exist && spec.kind != JoinKind::kMark;
   size_t chain_iter = 0;
   while (state->next_entry != kNil && out->Size() < max_rows) {
     RETURN_IF_FAIL(PollCancel(nullptr, chain_iter++));
@@ -516,6 +522,12 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     if (!pass) {
       continue;
     }
+    if (spec.kind == JoinKind::kSingle &&
+        (state->matched_any ||
+         (chunked_skew_mode && TestBit(probe_matched_bits, state->gidx)))) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "HashJoin single join matched more than once");
+    }
     state->matched_any = true;
     if (build_matched != nullptr && !build_matched->empty()) {
       std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
@@ -523,8 +535,19 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
         slot.store(1, std::memory_order_relaxed);
       }
     }
-    if (chunked_skew_mode && spec.kind != JoinKind::kSemi) {
+    if (chunked_skew_mode && spec.kind != JoinKind::kSemi &&
+        spec.kind != JoinKind::kMark) {
       RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
+    }
+    if (spec.kind == JoinKind::kMark) {
+      if (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx)) {
+        if (chunked_skew_mode) {
+          RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
+        }
+        out->Append(state->row + Row({Value(int64_t{1})}), state->pos);
+      }
+      state->next_entry = kNil;
+      break;
     }
     if (exist) {
       if (spec.kind == JoinKind::kSemi &&

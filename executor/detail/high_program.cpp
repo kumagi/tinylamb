@@ -548,7 +548,9 @@ std::optional<HighRepeat> LambOp::Repeat() const {
 bool LambOp::HasHashBuild() const {
   const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
-         Join()->kind != JoinKind::kSingle && Join()->kind != JoinKind::kMark &&
+         ((Join()->kind != JoinKind::kSingle &&
+           Join()->kind != JoinKind::kMark) ||
+          !join->build_left) &&
          !inputs[0].keys.empty();
 }
 
