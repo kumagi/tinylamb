@@ -1916,6 +1916,117 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
   EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
 }
 
+TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b");
+  auto length = FunctionCallExp("length", {s});
+  auto predicate = BinaryExpressionExp(length, BinaryOperation::kGreaterThan,
+                                       ConstantValueExp(Value(0)));
+  std::vector<NamedExpression> outputs{
+      {"chars", length},
+      {"bytes", FunctionCallExp("byte_length", {s})},
+      {"again", FunctionCallExp("length", {s})},
+      {"bin", FunctionCallExp("byte_length", {b})},
+      {"pos", FunctionCallExp("strpos", {s, ConstantValueExp(Value("z"))})},
+      {"needle",
+       FunctionCallExp("byte_strpos", {b, ConstantValueExp(Value::Bytes(
+                                              std::string("a\0", 2)))})}};
+  const Row data({Value("éz"), Value::Bytes(std::string("ba\0c", 4))});
+  auto source = std::make_shared<ValuesPlan>(schema, std::vector<Row>{data});
+  auto filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& map = stage->items.front();
+  ASSERT_EQ(map.program.outputs.size(), 6U);
+  EXPECT_EQ(map.program.outputs[0], map.program.outputs[2]);
+  EXPECT_EQ(map.inputs, (std::vector<size_t>{0, 1}));
+  EXPECT_FALSE(map.program.NeedsArena());
+  auto match = LambFilterStage::Match(predicate, schema);
+  ASSERT_TRUE(match);
+  const LambScalar* programs[] = {&map.program};
+  const std::span<const size_t> columns[] = {match->predicate->inputs,
+                                             map.inputs};
+  auto links = match->predicate->program.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0][map.program.outputs[0]], 2U);
+
+  FilterOp select(predicate, schema, match,
+                  FilterOp::Estimate{*stage->filter_origin, 5, 3});
+  ProjectOp project(outputs, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), warm(schema), out;
+  input.Append(Row({Value(), Value::Bytes("x")}));
+  input.Append(Row({Value(""), Value()}));
+  input.Append(data);
+  input.Append(Row({Value("z"), Value()}));
+  input.SetSelection(std::array<uint32_t, 5>{2, 1, 3, 0, 2});
+  for (bool compiled : {false, true}) {
+    if (compiled) {
+      bool exhausted = false;
+      for (size_t i = 0; i < kDefaultVectorSize; ++i) warm.Append(data);
+      for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(bool, ran,
+                          select.TrySelectProject(&ctx, input, project, &out));
+
+    ASSERT_TRUE(ran);
+    ASSERT_EQ(out.Size(), 3U);
+    EXPECT_EQ(out.RowAt(0), Row({Value(2), Value(3), Value(2), Value(4),
+                                 Value(2), Value(2)}));
+    EXPECT_EQ(out.RowAt(1),
+              Row({Value(1), Value(1), Value(1), Value(), Value(1), Value()}));
+    EXPECT_EQ(out.RowAt(2), out.RowAt(0));
+    EXPECT_EQ(select.FusedJitBatches(),
+              compiled && JitInt64Kernels::Available() ? 1U : 0U);
+  }
+}
+
+TEST(HighProgramTest, SliceDagRebasesIndependentLiteralFrames) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  auto bind = [&](size_t output, std::string text) {
+    LambProjectionStage::Bound item{};
+    auto expr = FunctionCallExp(
+        "strpos",
+        {ColumnValueExp("t.s"), ConstantValueExp(Value(std::move(text)))});
+    auto matched =
+        LambProjectionStage::Match(output, expr, schema, &item.literals);
+    if (matched) item.stage = *matched;
+    return item;
+  };
+  auto left = bind(0, ""), right = bind(1, "0123456789");
+  const LambProjectionStage::Bound* items[] = {&left, &right};
+  auto dag = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(dag);
+  auto graph = dag->stage.program;
+  EXPECT_EQ(LambScalar::LiteralText(dag->literals.data() + dag->literals[0]),
+            "");
+  EXPECT_EQ(LambScalar::LiteralText(dag->literals.data() + dag->literals[1]),
+            "0123456789");
+  left = bind(0, "longer than a word");
+  right = bind(1, "z");
+  auto rebound = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(rebound);
+  EXPECT_EQ(rebound->stage.program, graph);
+  EXPECT_EQ(
+      LambScalar::LiteralText(rebound->literals.data() + rebound->literals[1]),
+      "z");
+  graph.outputs.push_back(0);
+  EXPECT_FALSE(graph.Valid());
+  right.literals.words.pop_back();
+  EXPECT_FALSE(LambProjectionStage::Merge(items));
+  left.literals.words[0] = -1;
+  EXPECT_FALSE(LambProjectionStage::Merge(items));
+}
+
 TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
   const Schema schema(
       "t", {Column("d", ValueType::kDate), Column("n", ValueType::kInt64)});

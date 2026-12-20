@@ -94,6 +94,8 @@
 
 `11e8dfc7` と `1f2b9997` で数値の四則演算の複数出力 DAG を保持する。共有対象を符号反転、ビット反転、INT64 と DOUBLE 間の CAST・SAFE_CAST、数値の 1〜2 引数の組込み関数に拡張した。関数 ID と引数の個数、順序を共有の判定に含める。数値比較、NULL・真偽判定、XOR、剰余、シフトも同じ DAG に束縛する。検証・射影統合・通過行の再利用で同一マスク上の演算の判定を統一した。通常評価と CodegenBuilder が同じ命令列を読み、共通の入力と演算を共有する。定数の独立した再束縛、出力 ID の重複と並べ替え、直接参照列との混在、失敗時の列順は [73](73-execution-contract.md) と [78](78-verification.md) に記録した。`b7be421b` で LN-08 のうち列順のエラー再生を証明した。
 
+**W2.1 の可変長入力**。STRING・BYTES から固定幅の結果を作る複数の式で、入力列と同じ演算を共有する。[通過行とリテラルの再束縛](../../executor/high_ir_test.cpp) は文字数・バイト長・部分文字列の位置を一つの DAG で検査する。[LLVM のフレーム変更試験](../../expression/jit_test.cpp) は同じコードでリテラルの格納位置と内容を変える。可変長の中間結果と出力の共有は残る。
+
 **W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。109 ID の 226 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 170 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
 **W2.2 の可変長結果**。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
@@ -157,6 +159,9 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `918345b6` BYTES の UTF-8 変換 | 6,966 | 63 | 1,583 | 10 |
 | `dbf6ce66` DATE 分岐と固定幅結果の規約 | 6,968 | 53 | 1,455 | 10 |
 | `a64f847f` 定数射影と退避後の共有状態の復元 | 6,971 | 70 | 2,140 | 8 |
+| `97eef94d` 混合射影・相関先の再束縛・COUNT の列要求 | 6,982 | 100 | 4,053 | 16 |
+
+`97eef94d` の検査は [退避テストの手順](../../query/testdata/ooc_regressions/README.md) に従い `TINYLAMB_FUZZ_DB_DIR` を専用の tmpfs に設定した。通常ディスクでは WAL 復旧と大規模トランザクションのシード 3001 が制限時間を超えた。
 
 `e19c3bd8` の日付関数は LLVM 有効の非 scale CTest が 6,975 件中 6,972 件成功、3 件スキップ、失敗なし。LLVM 有効・無効で関数 96 件、HighProgram 200 件が成功。時刻付き ADD_MONTHS の入力検査を修正する前の版では SQL・式・退避のオラクルを 83・1,990・11 回実行し、不一致なし。
 

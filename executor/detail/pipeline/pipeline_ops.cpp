@@ -5036,7 +5036,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
           sizeof(LambScalar::Dominance::Alias);
       return std::ranges::all_of(program.code,
                                  [](const auto& inst) {
-                                   return LambScalar::FixedWidth(inst.type);
+                                   return LambScalar::ShareableType(inst);
                                  }) &&
              program.code.size() <= SIZE_MAX / per_definition &&
              charge.Reserve(program.code.size() * per_definition);

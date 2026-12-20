@@ -360,6 +360,54 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
   EXPECT_GE(signatures, 226U);
 }
 
+TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndCannotEscape) {
+  using enum LambScalar::Kind;
+  LambScalar graph{{{kLiteral, 0, 0, {}, ValueType::kVarChar},
+                    {kCallBuiltin,
+                     0,
+                     0,
+                     {},
+                     ValueType::kInt64,
+                     {},
+                     ScalarFunctionId::kLength,
+                     1},
+                    {kCallBuiltin,
+                     0,
+                     0,
+                     {},
+                     ValueType::kInt64,
+                     {},
+                     ScalarFunctionId::kByteLength,
+                     1}}};
+  graph.outputs = {0, 1, 2};
+  EXPECT_FALSE(graph.Valid());
+  graph.outputs = {1, 2};
+  ASSERT_TRUE(graph.Valid());
+  if (!JitInt64Kernels::Available()) return;
+  auto kernel = JitInt64Kernels::CompileStage(graph);
+  ASSERT_TRUE(kernel);
+  int64_t values[2]{};
+  uint8_t nulls[2]{};
+  int64_t frame[4]{};
+  const LambScalar::Output outputs[] = {
+      {nullptr, frame, &values[0], &nulls[0]},
+      {nullptr, nullptr, &values[1], &nulls[1]}};
+
+  for (int offset : {1, 2, 1}) {
+    const std::string_view text = offset == 1 ? "é猫" : "abcd";
+    frame[0] = offset;
+    frame[offset] = static_cast<int64_t>(text.size());
+    std::memcpy(frame + offset + 1, text.data(), text.size());
+
+    ASSERT_EQ(kernel->RunStage(outputs, nullptr, 1), 1U);
+
+    EXPECT_FALSE(nulls[0]);
+    EXPECT_FALSE(nulls[1]);
+    EXPECT_EQ(values[0], offset == 1 ? 2 : 4);
+    EXPECT_EQ(values[1], static_cast<int64_t>(text.size()));
+  }
+}
+
 TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {
   using enum LambScalar::Kind;
   LambScalar graph{{{kInput, 0},

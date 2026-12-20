@@ -366,6 +366,13 @@ struct LambScalar {
     return {reinterpret_cast<const char*>(body + 1),
             static_cast<size_t>(*body)};
   }
+  // Borrowed leaves have the same batch lifetime in every consumer.
+  // A computed slice needs its own lifetime and cannot be a fixed SSA root.
+  [[nodiscard]] static bool ShareableType(const Inst& inst) noexcept {
+    return FixedWidth(inst.type) ||
+           (SliceInput(inst.type) &&
+            (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral));
+  }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
   }
@@ -644,7 +651,7 @@ struct LambScalar {
           column = columns[frame][slots++];
           inst.lhs = 0;
         }
-        if (!FixedWidth(inst.type)) continue;
+        if (!ShareableType(inst)) continue;
         if (!frame && !links.filter_meta.empty()) {
           const auto demand = links.filter_meta[id].passing;
           if (demand == Demand::kUnknown ||
@@ -833,18 +840,18 @@ struct LambScalar {
       // Explicit roots currently share an eager fixed-width domain. Prove
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
-      if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
+      if (outputs.size() < 2 || outputs.size() > UINT32_MAX || NeedsArena() ||
           (!EagerArity(code.back()) && code.back().kind != Kind::kLiteral))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
       for (auto root : outputs) {
-        if (root >= code.size()) return false;
+        if (root >= code.size() || !FixedWidth(code[root].type)) return false;
         live[root] = true;
       }
       for (size_t i = code.size(); i-- > 0;) {
         const auto& inst = code[i];
-        if (!live[i] || !FixedWidth(inst.type)) return false;
+        if (!live[i] || !ShareableType(inst)) return false;
         if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
             inst.kind == Kind::kNull)
           continue;
