@@ -304,6 +304,33 @@ enum class ScalarFunctionId : uint16_t {
   kWeek,
 };
 
+// Fixed, single-argument EXTRACT fields returning INT64 on DATE.
+// Parameterized week starts depend on the function spelling.
+[[nodiscard]] constexpr bool IsIntegerDatePart(ScalarFunctionId id) noexcept {
+  using enum ScalarFunctionId;
+  switch (id) {
+    case kExtractYear:
+    case kExtractMonth:
+    case kExtractDay:
+    case kExtractQuarter:
+    case kExtractDayofweek:
+    case kExtractWeekday:
+    case kExtractDayofyear:
+    case kExtractWeek:
+    case kExtractIsoweek:
+    case kExtractIsoyear:
+    case kExtractHour:
+    case kExtractMinute:
+    case kExtractSecond:
+    case kExtractMillisecond:
+    case kExtractMicrosecond:
+    case kExtractNanosecond:
+      return true;
+    default:
+      return false;
+  }
+}
+
 enum class ScalarResultKind : uint8_t {
   kVarChar = 0,
   kBigInt,

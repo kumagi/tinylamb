@@ -50,7 +50,7 @@ class FunctionCallExpression;
     std::string_view text, bool bytes, bool byte_fn, int64_t start,
     std::optional<int64_t> length);
 
-// Single-argument YEAR, MONTH and DAY use the same checked calendar
+// Integer DATE fields use the same checked calendar
 // conversion during ordinary stage evaluation and AST replay.
 [[nodiscard]] StatusOr<Value> ExecuteDatePartBuiltin(ScalarFunctionId id,
                                                      const Value& input);

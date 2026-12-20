@@ -192,15 +192,6 @@ struct LambScalar {
            id == ScalarFunctionId::kByteLength ||
            id == ScalarFunctionId::kOctetLength;
   }
-  // Part ordinals shared with the scalar date extraction emitter.
-  [[nodiscard]] static std::optional<uint16_t> DatePart(
-      ScalarFunctionId id) noexcept {
-    using enum ScalarFunctionId;
-    if (id == kExtractYear) return 0;
-    if (id == kExtractMonth) return 1;
-    if (id == kExtractDay) return 2;
-    return {};
-  }
   [[nodiscard]] static bool IsSubstring(ScalarFunctionId id) noexcept {
     using enum ScalarFunctionId;
     return id == kSubstr || id == kSubstring || id == kByteSubstr;
@@ -218,7 +209,7 @@ struct LambScalar {
       return input;
     }
     if (third) return {};
-    if (!second && input == ValueType::kDate && DatePart(builtin))
+    if (!second && input == ValueType::kDate && IsIntegerDatePart(builtin))
       return ValueType::kInt64;
     if (SliceInput(input)) {
       using enum ScalarFunctionId;

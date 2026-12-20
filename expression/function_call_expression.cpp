@@ -5053,8 +5053,7 @@ ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle) {
 }
 
 ValOr ExecuteDatePartBuiltin(SF id, const Value& input) {
-  if (!In(id, SF::kExtractYear, SF::kExtractMonth, SF::kExtractDay))
-    return Status::kInvalidArgument;
+  if (!IsIntegerDatePart(id)) return Status::kInvalidArgument;
   return EvalExtractTemporal(id, {}, {&input, 1});
 }
 

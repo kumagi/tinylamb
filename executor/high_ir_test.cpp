@@ -2129,9 +2129,22 @@ TEST(HighProgramTest, DatePartStageMatchesAstAcrossEpochLeapDaysAndNulls) {
        {Value::DateFromDays(kDateMinDays), Value::DateFromDays(-1), Value(),
         Value::DateFromDays(0), leap, Value::DateFromDays(kDateMaxDays)})
     input.Append(Row({v}));
-  const std::vector<uint32_t> rows{5, 2, 0, 3, 4, 1, 2, 4};
+  std::vector<uint32_t> rows{5, 2, 0, 3, 4, 1, 2, 4};
+  // Non-leap centuries, leap centuries, week 0, and ISO weeks spanning
+  // either side of a year boundary (including a 53-week year).
+  for (auto text : {"0001-01-01", "1900-03-01", "2000-03-01", "2004-12-31",
+                    "2005-01-01", "2005-01-03", "2017-01-01", "2018-12-31",
+                    "2020-12-31", "2021-01-03", "2021-01-04", "2100-03-01"}) {
+    ASSIGN_OR_ASSERT_FAIL(Value, sample, Value::TryDate(text));
+    rows.push_back(static_cast<uint32_t>(input.Size()));
+    input.Append(Row({sample}));
+  }
 
-  for (auto id : {kExtractYear, kExtractMonth, kExtractDay}) {
+  for (auto id : {kExtractYear, kExtractMonth, kExtractDay, kExtractQuarter,
+                  kExtractDayofweek, kExtractWeekday, kExtractDayofyear,
+                  kExtractWeek, kExtractIsoweek, kExtractIsoyear, kExtractHour,
+                  kExtractMinute, kExtractSecond, kExtractMillisecond,
+                  kExtractMicrosecond, kExtractNanosecond}) {
     const std::string name(ScalarFunctionName(id));
     SCOPED_TRACE(name);
     CheckBuiltinStage(schema, input, FunctionCallExp(name, {date}), rows, {},
@@ -2149,7 +2162,7 @@ TEST(HighProgramTest, DatePartStageMatchesAstAcrossEpochLeapDaysAndNulls) {
   EXPECT_FALSE(LambProjectionStage::Match(
       0, year, Schema("t", {Column("d", ValueType::kVarChar)})));
   EXPECT_FALSE(LambProjectionStage::Match(
-      0, FunctionCallExp("extract_hour", {date}), schema));
+      0, FunctionCallExp("extract_week(monday)", {date}), schema));
   EXPECT_FALSE(LambProjectionStage::Match(
       0, FunctionCallExp("extract_year", {date, date}), schema));
 }

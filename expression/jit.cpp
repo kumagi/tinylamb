@@ -2185,8 +2185,8 @@ extern "C" uint64_t TinylambMath(uint32_t id, uint32_t flags, uint64_t lhs,
 }
 
 Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
-SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
-                               Val** err);
+SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
+                               const SsaLane& c, Val** err);
 
 // Inputs are already typed by LambScalar. Only errors produced here can be
 // absorbed by SAFE_* functions. The enclosing stage propagates child errors.
@@ -2565,10 +2565,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
-          if (auto part = LambScalar::DatePart(inst.builtin)) {
+          if (IsIntegerDatePart(inst.builtin)) {
             // Pure integer arithmetic on safe day counts. As for unary
             // operations, enclosing control flow masks inactive failures.
-            value = EmitExtractDatePartSsa(u, *part, arg.value, &failed);
+            value = EmitExtractDatePartSsa(u, inst.builtin, arg.value, &failed);
             if (masked)
               failed = u.Or(arg.failed, failed);
             else
@@ -3047,14 +3047,35 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
   *err = u.And(nn, u.Or(div_zero, ovf));
   return {db, en, true};
 }
-SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
-                               Val** err) {
+SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
+                               const SsaLane& c, Val** err) {
   Val* nn = u.Not(c.is_null);
   Val* oob = u.Or(u.Slt(c.bits, u.I64(U64(kDateMinDays))),
                   u.Sgt(c.bits, u.I64(U64(kDateMaxDays))));
   *err = u.And(nn, oob);
   Val* safe = u.Sel(u.Or(c.is_null, oob), u.I64(0), c.bits);
-  Val* z = u.Add(safe, u.I64(719468));
+  using enum ScalarFunctionId;
+  // DATE has midnight clock fields. Keep the input NULL and failure masks.
+  if (part == kExtractHour || part == kExtractMinute ||
+      part == kExtractSecond || part == kExtractMillisecond ||
+      part == kExtractMicrosecond || part == kExtractNanosecond)
+    return {u.I64(0), c.is_null, false};
+
+  // The epoch was Thursday. Shift by whole weeks before unsigned division
+  // so that dates before the epoch also have a non-negative remainder.
+  auto weekday = [&](uint64_t epoch) {
+    constexpr uint64_t shift = ((-kDateMinDays + 6) / 7) * 7;
+    return u.b.CreateURem(u.Add(safe, u.I64(shift + epoch)), u.I64(7));
+  };
+  if (part == kExtractDayofweek || part == kExtractWeekday)
+    return {u.Add(weekday(part == kExtractDayofweek ? 4 : 3), u.I64(1)),
+            c.is_null, false};
+
+  // Use the Thursday of this ISO week to select both its calendar year
+  // and its ordinal among the Thursdays of that year.
+  const bool iso = part == kExtractIsoyear || part == kExtractIsoweek;
+  Val* days = iso ? u.Sub(u.Add(safe, u.I64(3)), weekday(3)) : safe;
+  Val* z = u.Add(days, u.I64(719468));
   Val* neg = u.Slt(z, u.I64(0));
   Val* z_adj = u.Sel(neg, u.Sub(z, u.I64(146096)), z);
   Val* era = u.b.CreateSDiv(z_adj, u.I64(146097));
@@ -3075,15 +3096,31 @@ SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
       u.I64(1));
   Val* m = u.Add(mp, u.Sel(u.Ult(mp, u.I64(10)), u.I64(3),
                            u.I64(U64(static_cast<int64_t>(-9)))));
-  Val* res = nullptr;
-  if (part == 0) {
-    res = u.Add(y, u.Z64(u.Ule(m, u.I64(2))));
-  } else if (part == 1) {
-    res = m;
-  } else {
-    res = d;
-  }
-  return {res, c.is_null, false};
+  if (part == kExtractMonth) return {m, c.is_null, false};
+  if (part == kExtractDay) return {d, c.is_null, false};
+  if (part == kExtractQuarter)
+    return {u.b.CreateUDiv(u.Add(m, u.I64(2)), u.I64(3)), c.is_null, false};
+  auto* jan_feb = u.Ule(m, u.I64(2));
+  auto* year = u.Add(y, u.Z64(jan_feb));
+  if (part == kExtractYear || part == kExtractIsoyear)
+    return {year, c.is_null, false};
+
+  // doy starts at zero on March 1. January starts at index 306 and
+  // March starts 59 or 60 days into the calendar year.
+  auto divisible = [&](uint64_t n) {
+    return u.Eq(u.b.CreateSRem(year, u.I64(n)), u.I64(0));
+  };
+  auto* leap = u.And(divisible(4), u.Or(u.Not(divisible(100)), divisible(400)));
+  auto* ordinal = u.Sel(jan_feb, u.Sub(doy, u.I64(306)),
+                        u.Add(doy, u.Add(u.I64(59), u.Z64(leap))));
+  if (part == kExtractDayofyear)
+    return {u.Add(ordinal, u.I64(1)), c.is_null, false};
+  if (part == kExtractIsoweek)
+    return {u.Add(u.b.CreateUDiv(ordinal, u.I64(7)), u.I64(1)), c.is_null,
+            false};
+  // WEEK counts Sundays, including today. Days before the first use week 0.
+  return {u.b.CreateUDiv(u.Sub(u.Add(ordinal, u.I64(7)), weekday(4)), u.I64(7)),
+          c.is_null, false};
 }
 // Validation proves all edges point forward and merged stacks agree in depth.
 // Only pending branches retain LLVM values. A popped result may be discarded
@@ -3191,7 +3228,11 @@ optional<pair<SsaLane, Val*>> CodegenBuilder::EmitScalar(
                BFalse(u), dbl};
       }
     } else if (op == kExtractDatePart) {
-      dst = EmitExtractDatePartSsa(u, in.operand, a, &err);
+      // Bytecode validation accepts only these three historical ordinals.
+      constexpr ScalarFunctionId fields[] = {ScalarFunctionId::kExtractYear,
+                                             ScalarFunctionId::kExtractMonth,
+                                             ScalarFunctionId::kExtractDay};
+      dst = EmitExtractDatePartSsa(u, fields[in.operand], a, &err);
     } else if (op == kCast) {
       dst = {u.b.CreateBitCast(EmitLaneToF64(u, a), u.i64), a.is_null, true};
     } else if (op == kAbs) {
