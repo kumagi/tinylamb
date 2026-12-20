@@ -4359,6 +4359,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                       RepeatedText::Prepare(lhs, right.value->value.int_value));
                   slice = storage.Repeat(text);
                 } else {
+                  if (rhs.empty() && (left.column || left.value))
+                    return left.Read();
+                  if (lhs.empty() && (right.column || right.value))
+                    return right.Read();
                   slice = storage.Concat(lhs, rhs);
                 }
                 if (!slice) return storage.GetStatus();

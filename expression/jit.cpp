@@ -1990,8 +1990,13 @@ static std::string_view StageTextView(const void* data, bool literal) noexcept {
 extern "C" const StringSlice* TinylambConcat(LambStageArena* arena,
                                              uint32_t flags, const void* lhs,
                                              const void* rhs) noexcept {
-  return arena->Concat(StageTextView(lhs, flags & 1),
-                       StageTextView(rhs, flags & 2));
+  const auto left = StageTextView(lhs, flags & 1);
+  const auto right = StageTextView(rhs, flags & 2);
+  // A frame literal has no StringSlice descriptor to lend.
+  if (right.empty() && !(flags & 1))
+    return static_cast<const StringSlice*>(lhs);
+  if (left.empty() && !(flags & 2)) return static_cast<const StringSlice*>(rhs);
+  return arena->Concat(left, right);
 }
 
 // A bad count is a SQL error. An arena failure must survive IFERROR.
