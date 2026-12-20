@@ -1,8 +1,9 @@
 import TinylambOpt.JitSimd.BranchlessJitCodegen
 
 /-!
-CodegenBuilder::EmitGroupAgg widens before multiplying. Only the combined
-total is narrowed, including when the product alone would overflow INT64.
+WidenGoal covers a signed 64-bit initial state and an unsigned 32-bit
+weight. PrefixGoal and CheckedRunGoal describe the legacy per-run INT64
+check. Current SUM retains i128 across runs and checks only at finalization.
 -/
 
 namespace TinylambOpt.JitSimd.LowStateWeightedArithmetic

@@ -2,6 +2,9 @@ import Std
 import Std.Tactic
 import TinylambOpt.Optimizer.JoinPreaggregation
 /-!
+Bounds for the older checked-prefix implementation remain sufficient
+conditions, not necessary conditions, for the final-only INT64 range check.
+
 SQL equality cannot match NULL, including NULL on both sides. The right input is a bag:
 each matching row produces another copy of the left row.
 

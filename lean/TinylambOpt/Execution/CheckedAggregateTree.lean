@@ -1,9 +1,12 @@
 import Std.Tactic
 
 /-!
+Legacy sequential INT64 checks only. The failure-ordinal counterexamples
+do not apply to the final-only SUM in Execution.WideIntegerAggregate.
+
 # Checked INT64 SUM over an ordered chunk tree
 
-C++ counterpart: `executor/detail/pipeline/ooc_group_agg_sink.cpp`.
+Historical C++ counterpart: `executor/detail/pipeline/ooc_group_agg_sink.cpp`.
 
 The **reference** walks the rows of a group in input order. After every
 non-NULL value it checks that the mathematical running sum still fits in

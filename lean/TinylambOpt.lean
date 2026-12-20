@@ -51,6 +51,7 @@ import TinylambOpt.Execution.BoundedHeapTopNMerge
 import TinylambOpt.Execution.BoundedMultiKeyDirectArrayAggregate
 import TinylambOpt.Execution.BytecodeSideTableEquiv
 import TinylambOpt.Execution.CheckedAggregateTree
+import TinylambOpt.Execution.WideIntegerAggregate
 import TinylambOpt.Execution.CheckedEagerSum
 import TinylambOpt.Execution.ColumnarToPgWireChunkedFramingEquiv
 import TinylambOpt.Execution.CompressedStringPrefixHashEquiv

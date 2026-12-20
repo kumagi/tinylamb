@@ -1,6 +1,9 @@
 import Std.Tactic
 
 /-!
+Any per-prefix INT64 checks below are sufficient conditions only. Current
+integer SUM retains a signed i128 total until SQL finalization.
+
 SUM merge for nullable values: NULL is the identity, and an all-NULL group stays NULL
 (never `some 0`).
 
