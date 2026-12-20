@@ -156,14 +156,18 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // TargetValueType alone also covers BOOL, narrow and unsigned
       // integer widths, and casts that round through FLOAT32.
       const auto target = AsciiToUpper(cast.TargetTypeName());
-      if (target != "INT64" && target != "DOUBLE" && target != "FLOAT64")
-        return false;
+      const bool numeric =
+          target == "INT64" || target == "DOUBLE" || target == "FLOAT64";
       const auto type = cast.TargetValueType();
-      if (null_literal(cast.Child())) {
+      // Only a syntactic NULL has static lifetime. Keep temporal strings,
+      // JSON and other semantic subtypes out of the plain slice ABI.
+      if (null_literal(cast.Child()) &&
+          (numeric || target == "DATE" || target == "STRING" ||
+           target == "VARCHAR" || target == "BYTES")) {
         code.push_back({kNull, 0, 0, {}, type});
         return true;
       }
-      if (!self(self, cast.Child()) || code.size() >= UINT32_MAX ||
+      if (!numeric || !self(self, cast.Child()) || code.size() >= UINT32_MAX ||
           boolean(code.back()) || !LambScalar::CanCast(code.back().type, type))
         return false;
       code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,

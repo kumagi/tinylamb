@@ -277,6 +277,106 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   EXPECT_FALSE(subset->filter_origin);
 }
 
+TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
+  const Schema schema("t", {Column("n", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value(7)}));
+  input.Append(Row({Value()}));
+  input.SetSelection(std::array<uint32_t, 3>{1, 0, 1});
+  using enum ValueType;
+  for (const auto& [name, type] :
+       std::vector<std::pair<std::string, ValueType>>{{"INT64", kInt64},
+                                                      {"DOUBLE", kDouble},
+                                                      {"FLOAT64", kDouble},
+                                                      {"DATE", kDate},
+                                                      {"STRING", kVarChar},
+                                                      {"VARCHAR", kVarChar},
+                                                      {"BYTES", kBytes}}) {
+    SCOPED_TRACE(name);
+    for (bool safe : {false, true}) {
+      auto expr = CastExpressionExp(ConstantValueExp(Value()), name, safe);
+      LambProjectionStage::Bound bound{};
+      auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+      ASSERT_TRUE(item);
+      bound.stage = *item;
+      ASSERT_EQ(item->program.code.size(), 1U);
+      EXPECT_EQ(item->program.code.front().kind, LambScalar::Kind::kNull);
+      EXPECT_EQ(item->program.code.front().type, type);
+      EXPECT_TRUE(item->program.RequiredBindings().Accepts(nullptr, nullptr));
+      EXPECT_TRUE(bound.literals.words.empty());
+      EXPECT_FALSE(item->program.NeedsArena());
+      for (bool native : {false, true}) {
+        if (native) {
+          if (!JitInt64Kernels::Available()) break;
+          bound.kernel = JitInt64Kernels::CompileStage(item->program);
+          ASSERT_TRUE(bound.kernel);
+        }
+        bool attempted = false;
+
+        ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                              bound.Evaluate(input, schema, &attempted));
+
+        EXPECT_EQ(attempted, native);
+        EXPECT_EQ(out.Type(), type);
+        ASSERT_EQ(out.Size(), input.Size());
+        for (size_t i = 0; i < input.Size(); ++i) {
+          ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                                expr->TryEvaluate(input.RowAt(i), schema));
+          EXPECT_TRUE(expected.IsNull());
+          EXPECT_TRUE(out.ValueAt(i).IsNull());
+        }
+      }
+    }
+  }
+  auto param = std::make_shared<ParameterSlot>(0, Value());
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, CastExpressionExp(param, "INT64"), schema));
+  for (auto target : {"JSON", "INTERVAL", "DATETIME", "VECTOR", "BOOL"})
+    EXPECT_FALSE(LambProjectionStage::Match(
+        0, CastExpressionExp(ConstantValueExp(Value()), target), schema))
+        << target;
+}
+
+TEST(HighProgramTest, TypedNullRootsShareByTypeAndPreserveRowDomain) {
+  auto null = [](std::string type) {
+    return CastExpressionExp(ConstantValueExp(Value()), std::move(type));
+  };
+  std::vector<NamedExpression> outputs{
+      {"n", null("INT64")},
+      {"again", null("INT64")},
+      {"bytes", FunctionCallExp("byte_length", {null("BYTES")})},
+      {"date", null("DATE")},
+      {"x", null("DOUBLE")}};
+  auto source = Input("t");
+  auto plan = std::make_shared<ProjectionPlan>(source, outputs);
+  auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& graph = stage->items.front().program;
+  EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{0, 0, 2, 3, 4}));
+  EXPECT_TRUE(graph.RequiredBindings().Accepts(nullptr, nullptr));
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_null_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx));
+  DataChunk out;
+  size_t rows = 0;
+  while (exec->NextBatch(&out, 2)) {
+    ASSERT_EQ(out.ColumnCount(), outputs.size());
+    for (size_t i = 0; i < out.Size(); ++i)
+      for (size_t j = 0; j < outputs.size(); ++j)
+        EXPECT_TRUE(out.ColumnAt(j).ValueAt(i).IsNull());
+    rows += out.Size();
+  }
+
+  ASSERT_SUCCESS(exec->GetStatus());
+  EXPECT_EQ(rows, 3U);
+}
+
 TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   DataChunk input(schema);

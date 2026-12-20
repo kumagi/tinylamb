@@ -360,6 +360,34 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
   EXPECT_GE(signatures, 226U);
 }
 
+TEST(JitTest, TypedNullRootsCannotHideUnreachableCheckedWork) {
+  using enum LambScalar::Kind;
+  LambScalar graph{{{kInput, 0},
+                    {kBinary, 0, 0, BinaryOperation::kAdd},
+                    {kNull, 0, 0, {}, ValueType::kDate}}};
+  EXPECT_FALSE(graph.Valid());
+  graph.outputs = {2, 2};
+  EXPECT_FALSE(graph.Valid());
+  graph.outputs = {1, 2};
+  ASSERT_TRUE(graph.Valid());
+  if (!JitInt64Kernels::Available()) return;
+  auto kernel = JitInt64Kernels::CompileStage(graph);
+  ASSERT_TRUE(kernel);
+  const int64_t input[] = {4, INT64_MAX};
+  LambScalar::Input view{input, nullptr};
+  int64_t values[2][2]{};
+  uint8_t nulls[2][2]{};
+  const LambScalar::Output outputs[] = {
+      {&view, nullptr, values[0], nulls[0]},
+      {nullptr, nullptr, values[1], nulls[1]}};
+
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 0), 0U);
+  ASSERT_EQ(kernel->RunStage(outputs, nullptr, 1), 1U);
+  EXPECT_EQ(values[0][0], 8);
+  EXPECT_TRUE(nulls[1][0]);
+  EXPECT_EQ(kernel->RunStage(outputs, nullptr, 2), UINT64_MAX);
+}
+
 TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndCannotEscape) {
   using enum LambScalar::Kind;
   LambScalar graph{{{kLiteral, 0, 0, {}, ValueType::kVarChar},

@@ -371,12 +371,17 @@ struct LambScalar {
     return {reinterpret_cast<const char*>(body + 1),
             static_cast<size_t>(*body)};
   }
+  // A static NULL needs no external binding. Like a query literal it can
+  // be a complete projection, but cannot hide preceding checked work.
+  [[nodiscard]] static bool ConstantLeaf(const Inst& inst) noexcept {
+    return inst.kind == Kind::kLiteral || inst.kind == Kind::kNull;
+  }
   // Borrowed leaves have the same batch lifetime in every consumer.
   // A computed slice needs its own lifetime and cannot be a fixed SSA root.
   [[nodiscard]] static bool ShareableType(const Inst& inst) noexcept {
     return FixedWidth(inst.type) ||
            (SliceInput(inst.type) &&
-            (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral));
+            (inst.kind == Kind::kInput || ConstantLeaf(inst)));
   }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
@@ -663,7 +668,7 @@ struct LambScalar {
               (demand == Demand::kAttempted && inst.kind != kInput))
             continue;
         }
-        if (inst.kind != kInput) {
+        if (inst.kind != kInput && inst.kind != kNull) {
           const auto arity = EagerArity(inst);
           if (!arity || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
@@ -846,7 +851,7 @@ struct LambScalar {
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX || NeedsArena() ||
-          (!EagerArity(code.back()) && code.back().kind != Kind::kLiteral))
+          (!EagerArity(code.back()) && !ConstantLeaf(code.back())))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
@@ -857,9 +862,7 @@ struct LambScalar {
       for (size_t i = code.size(); i-- > 0;) {
         const auto& inst = code[i];
         if (!live[i] || !ShareableType(inst)) return false;
-        if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
-            inst.kind == Kind::kNull)
-          continue;
+        if (inst.kind == Kind::kInput || ConstantLeaf(inst)) continue;
         const auto arity = EagerArity(inst);
         if (!arity) return false;
         live[inst.lhs] = true;
@@ -867,7 +870,7 @@ struct LambScalar {
       }
       return true;
     }
-    if (code.back().kind == Kind::kLiteral) return code.size() == 1;
+    if (ConstantLeaf(code.back())) return code.size() == 1;
     return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
