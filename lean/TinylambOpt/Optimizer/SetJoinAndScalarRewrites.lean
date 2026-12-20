@@ -1067,6 +1067,52 @@ theorem coalesce_and_nullif_rules_sound {α : Type} [DecidableEq α]
     | none => rfl
     | some va => simp [sqlEq, SqlBool.inWhere]
 
+/-! ## LambIR G2. Row bounds are independent of estimated selectivity.
+Each position in a multiplicity vector denotes one SQL equality class,
+including any NULL class. Each UNION operand is a use, even when several
+operands name the same producer. -/
+namespace RowBounds
+
+theorem union_all {α : Type} (inputs : List (List α)) :
+    inputs.flatten.length = (inputs.map List.length).sum := by
+  induction inputs with
+  | nil => rfl
+  | cons first rest ih => simp [ih]
+
+theorem all_inputs (x : Nat) (xs : List Nat) :
+    ∀ n ∈ x :: xs, xs.foldl min x ≤ n := by
+  induction xs generalizing x with
+  | nil => simp
+  | cons y ys ih =>
+    intro n hn
+    have h := ih (min x y)
+    have hmin := h _ (List.mem_cons_self ..)
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp hn with rfl | hn
+    · exact Nat.le_trans hmin (Nat.min_le_left ..)
+    rcases List.mem_cons.mp hn with rfl | hn
+    · exact Nat.le_trans hmin (Nat.min_le_right ..)
+    exact h n (List.mem_cons_of_mem _ hn)
+
+theorem except_first (first sub : Nat) : first - sub ≤ first :=
+  Nat.sub_le ..
+
+theorem distinct_cap (n : Nat) : (if n > 0 then 1 else 0) ≤ n := by
+  split <;> omega
+
+/-- Applied per equality class for INTERSECT/EXCEPT, or per left row
+with a budget of one for a non-expanding join. -/
+theorem total {α : Type} (classes : List α) (emit budget : α → Nat)
+    (bounded : ∀ k, emit k ≤ budget k) :
+    (classes.map emit).sum ≤ (classes.map budget).sum := by
+  induction classes with
+  | nil => exact Nat.le_refl 0
+  | cons k rest ih =>
+    simp only [List.map_cons, List.sum_cons]
+    exact Nat.add_le_add (bounded k) ih
+
+end RowBounds
+
 end TinylambOpt
 
 -- C++ references to this model or its proof.

@@ -79,6 +79,10 @@
 | LN-17 | 固定幅復号は開始ビットの剰余から必要な読取長を導き、両ビット順で値と境界を保つ。 | バイト境界から詰めた幅 57・58・60 は最大 8 バイト、59・61・62・63 は位置により 9 バイト。最終要素も検査する。 |
 | LN-18 | prefix sum の予約区間が重複・欠落・溢れなく出力を覆い、SWC 排出と AMAC の残件処理が多重度と要求順を保つ。 | 空バケット、偏り、端数、yield と再開、宛先変更。並行時の所有権は TL-02・05 で補う。 |
 
+### G2 の先行検証　集合演算と結合の行数
+
+[RowBounds](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) では、入力列の連結の長さ、出現数の最小値と減算、重複除去、各同値類または左行の上限を合計するときの単調性を証明する。SQL の同値類の構成と各結合の出力契約は前提に置く。[HighProgramTest](../../executor/high_ir_test.cpp) の `SetBoundsCountEdgesAndKeepEstimatesSeparate` と `OnlyNonExpandingJoinsInheritLeftRowBound` で、共有辺、推定値、未知の入力、空集合、合計の桁あふれ、入力を複製し得る結合を区別する。
+
 ### LN-08 の先行検証　数値射影のエラー順
 
 [ProjectionReplay](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `ordered` と `from_first_failure` は、出力ごとに初めて必要になった定義を順に連結する場合を扱う。再利用だけの出力は空の定義群となる。同じ論理行・命令で同じエラーを観測することを前提に、先に失敗を見つけた行より前を省き、各出力の末尾まで命令を再実行しても、列順で最初に発生するエラーを返すことを示した。`crossed_failures` は行順で即時報告すると別の列のエラーになる反例である。

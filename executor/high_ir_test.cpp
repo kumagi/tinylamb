@@ -6331,6 +6331,74 @@ TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {
   EXPECT_TRUE(bounded.Cardinality(2).KnownEmpty());
 }
 
+TEST(HighProgramTest, SetBoundsCountEdgesAndKeepEstimatesSeparate) {
+  using enum SetOperationKind;
+  using Basis = LambCardinality::Basis;
+  const auto values = ImportHigh(Input("t"));
+  HighProgram::Tail code(4);
+  code[0] = values.Instructions().front();
+  for (size_t i = 1; i < code.size(); ++i) code[i].schema = code[0].schema;
+  code[1].op = HighOp::kDelta;
+  code[1].label = "recursive";
+  code[1].planned_rows = 1;
+  code[2].op = HighOp::kSlice;
+  code[2].inputs = {{1, {}, {}}};
+  code[2].attrs = LambSlice{2, 0};
+  code[3].op = HighOp::kSet;
+  auto& set = code[3].attrs.emplace<LambSet>();
+  auto check = [&](SetOperationKind kind, std::optional<size_t> upper,
+                   bool exact = false) {
+    set.operation = kind;
+    LambEditor edit(code);
+    ASSERT_SUCCESS(edit.GetStatus());
+    const auto& fact = edit.Cardinalities().back();
+    EXPECT_EQ(fact.upper_bound, upper);
+    EXPECT_EQ(fact.basis == Basis::kExact, exact);
+    if (exact) {
+      EXPECT_EQ(fact.rows, upper);
+    }
+  };
+
+  code[3].inputs = {{0, {}, {}}, {0, {}, {}}};
+  check(kUnionAll, 6, true);
+  check(kUnion, 6);
+  code[3].inputs.push_back({2, {}, {}});
+  check(kUnionAll, 8);
+  check(kIntersectAll, 2);
+  check(kIntersect, 2);
+  check(kExcept, 3);
+  check(kExceptAll, 3);
+  code[3].inputs.front().producer = 1;
+  check(kUnionAll, {});
+  check(kIntersectAll, 2);
+  check(kExceptAll, {});
+  code[2].attrs = LambSlice{0, 0};
+  check(kIntersect, 0, true);
+  code[3].inputs.front().producer = 0;
+  code[2].attrs = LambSlice{SIZE_MAX - 1, 0};
+  check(kUnionAll, {});
+}
+
+TEST(HighProgramTest, OnlyNonExpandingJoinsInheritLeftRowBound) {
+  for (const auto kind :
+       {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kNullAwareAnti,
+        JoinKind::kMark, JoinKind::kSingle, JoinKind::kInner,
+        JoinKind::kLeftOuter, JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    const auto plan = std::make_shared<ProductPlan>(
+        Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
+        std::vector<ColumnName>{ColumnName("b.k")}, kind);
+    const auto high = ImportHigh(plan);
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto& join = high.Instructions().back();
+    ASSERT_TRUE(join.Join());
+    const auto& bound = high.Cardinality(high.Output().producer).upper_bound;
+    const bool expanding =
+        kind == JoinKind::kInner || kind == JoinKind::kLeftOuter ||
+        kind == JoinKind::kRightOuter || kind == JoinKind::kFullOuter;
+    EXPECT_EQ(bound, expanding ? std::nullopt : std::optional<size_t>(3));
+  }
+}
+
 TEST(HighProgramTest, EditorTracksEachUseAndRejectsCyclesAtomically) {
   auto first = ImportHigh(Input("a"));
   HighProgram::Tail code(3);

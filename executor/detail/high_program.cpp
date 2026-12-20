@@ -2277,12 +2277,54 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       out.access_rows = 0;
     } else if (n.op == HighOp::kDummyScan) {
       exact(1);
-    } else if (const auto& join = n.Join();
-               join && n.inputs.size() == 2 && out.rows) {
+    } else if (const auto* set = n.Set(); set && !n.inputs.empty()) {
+      using enum SetOperationKind;
+      const auto kind = set->operation;
+      if (kind == kUnion || kind == kUnionAll) {
+        size_t total = 0;
+        bool complete = true, known = kind == kUnionAll;
+        // Count operand occurrences, including repeated uses of a producer.
+        // Saturation could turn an unrepresentable count into an exact one.
+        for (const auto& edge : n.inputs) {
+          const auto& in = facts[edge.producer];
+          if (!in.upper_bound || *in.upper_bound > SIZE_MAX - total) {
+            complete = false;
+            break;
+          }
+          total += *in.upper_bound;
+          known &= in.basis == Basis::kExact;
+        }
+        if (complete) {
+          if (known)
+            exact(total);
+          else
+            out.upper_bound = total;
+        }
+      } else {
+        // Per-key multiplicity cannot exceed the first input for EXCEPT,
+        // or any input for INTERSECT. No alignment of column identities
+        // or distinctness assumptions are needed for these row bounds.
+        for (const auto& edge : n.inputs) {
+          const auto& in = facts[edge.producer];
+          if (!out.snapshot_source) out.snapshot_source = in.snapshot_source;
+          if (in.upper_bound &&
+              (!out.upper_bound || *in.upper_bound < *out.upper_bound))
+            out.upper_bound = in.upper_bound;
+          if (kind == kExcept || kind == kExceptAll) break;
+        }
+      }
+    } else if (const auto& join = n.Join(); join && n.inputs.size() == 2) {
+      const auto& left = facts[n.inputs.front().producer];
+      if (join->kind == JoinKind::kSemi || join->kind == JoinKind::kAnti ||
+          join->kind == JoinKind::kNullAwareAnti ||
+          join->kind == JoinKind::kMark || join->kind == JoinKind::kSingle) {
+        out.upper_bound = left.upper_bound;
+        out.snapshot_source = left.snapshot_source;
+      }
       // A refreshed input estimate can exceed the one used by the physical
       // planner. An outer join still emits each preserved row at least once.
       // This adjusts sizing only: multiplicity can increase without bound.
-      for (size_t side = 0; side < n.inputs.size(); ++side) {
+      for (size_t side = 0; out.rows && side < n.inputs.size(); ++side) {
         if (join->kind != JoinKind::kFullOuter &&
             join->kind !=
                 (side == 0 ? JoinKind::kLeftOuter : JoinKind::kRightOuter))
