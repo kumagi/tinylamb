@@ -2434,6 +2434,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           ? opts.operator_memory_budget_bytes
           : cascades::DefaultPlannerOperatorMemoryBudgetBytes();
   rctx.cardinality_oracle = opts.cardinality_oracle;
+  rctx.ce_feedback = opts.ce_feedback;
 
   std::set<Str> rel_ids;
   Schema in_sc, lifted_sc;
@@ -2470,6 +2471,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
       }
     }
+    rctx.layout_generation_hash ^=
+        std::hash<uint64_t>{}(tbl->LayoutGeneration()) + 0x9e3779b97f4a7c15ULL +
+        (rctx.layout_generation_hash << 6U) +
+        (rctx.layout_generation_hash >> 2U);
     in_sc = in_sc + BuildRelSchema(tbl->GetSchema(), rel, true, &input_query);
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));

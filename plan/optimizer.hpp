@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
 
@@ -34,6 +35,9 @@ struct OptimizerOptions {
   // separating CE error from cost-model / search-space error.
   std::function<std::optional<double>(const std::vector<std::string>&)>
       cardinality_oracle;
+  // Independent LayoutGeneration-scoped LRU cardinality feedback cache
+  // (Phase 7B, docs/ir/74-lambir.md §4.12).
+  const feedback::CeFeedbackCache* ce_feedback{nullptr};
 
   [[nodiscard]] static const OptimizerOptions& Default() {
     static const OptimizerOptions options = [] {

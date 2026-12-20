@@ -154,3 +154,25 @@ is charged to the columnar pool. A transient block uses the scan's limited
 query grant when available. If the grant cannot cover it or there is no
 limited grant, the scan requests space from the process query pool. The
 transient charge ends when the iterator releases the block.
+
+## Catalog Statistics Format (`TLSTATS v7` / `TLSTMET7`)
+
+Table and column statistics persisted in the catalog follow ADR-0011
+(fail-closed on version mismatch; no backward-compatibility shims):
+
+- **Table statistics metadata (`TLSTMET7`)**:
+  - `magic` (`uint64_t` = `0x544C53544D455437`, ASCII `"TLSTMET7"`),
+    `row_count` (`uint64_t`), `page_count` (`uint64_t`),
+    `analyzed_at_ms` (`int64_t`, epoch ms), `modification_count` (`uint64_t`),
+    `column_count` (`uint32_t`).
+  - Old `TLSTMETA` payloads are rejected fail-closed so the table is
+    re-analyzed cleanly.
+- **Full serialized `TableStatistics` (`TLSTATS` v7)**:
+  - `magic` (`uint64_t` = `0x544C535441545300`), `version` (`uint32_t` = `7`),
+    `row_count`, `page_count`, `analyzed_at_ms`, `modification_count`,
+    followed by per-column `ColumnStats` records carrying `non_null_count`,
+    `null_count`, `distinct`, `mcv`, equi-depth `histogram`, `avg_width_bytes`,
+    `collation_id`, degree norms (`l2`, `linf`, `norms_exact_upper`), and
+    optional `VectorColumnStatistics` / `SublimeSketch`.
+  - Any payload with `version != 7` is rejected fail-closed (`kCorrupt`).
+

@@ -1958,6 +1958,19 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                     ov && std::isfinite(*ov) && *ov >= 0.0) {
                   alt.estimated_rows = *ov;
                 }
+              } else if (ctx.ce_feedback != nullptr) {
+                uint64_t sig =
+                    static_cast<uint64_t>(e.operation) * 0x9e3779b97f4a7c15ULL;
+                for (const std::string& rn : memo_.Get(g).relations) {
+                  sig ^= std::hash<std::string>{}(rn) + 0x9e3779b97f4a7c15ULL +
+                         (sig << 6U) + (sig >> 2U);
+                }
+                if (const auto obs = ctx.ce_feedback->Lookup(
+                        feedback::FeedbackKey{sig, ctx.layout_generation_hash});
+                    obs.has_value() && std::isfinite(obs->observed_rows) &&
+                    obs->observed_rows >= 0.0) {
+                  alt.estimated_rows = obs->observed_rows;
+                }
               }
               const double acc = alt.child_cost_override.value_or(ccost);
               double cost = acc + alt.local_cost;
