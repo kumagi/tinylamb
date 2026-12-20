@@ -2627,4 +2627,90 @@ TEST_F(OptimizerTest, ForeignKeyJoinEliminationChecksCatalogTableNotAlias) {
   }
 }
 
+TEST_F(OptimizerTest, P0Section2FingerprintInListDoubleOrderAndTryBuild64) {
+  // 1. Fingerprint separates LEFT vs CROSS UNNEST and column collation/sign.
+  {
+    cascades::LogicalExpression u_cross;
+    u_cross.operation = cascades::LogicalOperator::kUnnest;
+    u_cross.join_type = 0;
+    cascades::LogicalExpression u_left = u_cross;
+    u_left.join_type = 1;
+    EXPECT_NE(u_cross.Fingerprint(), u_left.Fingerprint());
+
+    Column signed_col("k", ValueType::kInt64);
+    Column unsigned_col("k", ValueType::kInt64);
+    unsigned_col.SetUnsigned(true);
+    cascades::LogicalExpression e_signed;
+    e_signed.operation = cascades::LogicalOperator::kValues;
+    e_signed.output_schema = Schema("s", {signed_col});
+    cascades::LogicalExpression e_unsigned = e_signed;
+    e_unsigned.output_schema = Schema("s", {unsigned_col});
+    EXPECT_NE(e_signed.Fingerprint(), e_unsigned.Fingerprint());
+
+    Column bin_col("s", ValueType::kVarChar);
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(2);
+    cascades::LogicalExpression e_bin;
+    e_bin.operation = cascades::LogicalOperator::kValues;
+    e_bin.output_schema = Schema("s", {bin_col});
+    cascades::LogicalExpression e_ci = e_bin;
+    e_ci.output_schema = Schema("s", {ci_col});
+    EXPECT_NE(e_bin.Fingerprint(), e_ci.Fingerprint());
+  }
+
+  // 2. SimplifyFilter: k NOT IN (1, 1) AND k IN (1, 2) must NOT fold to FALSE.
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(writer,
+                         Schema("P02In", {Column("k", ValueType::kInt64)})));
+    ASSERT_TRUE(tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).HasValue());
+    ASSERT_TRUE(tbl.Insert(writer.txn_, Row({Value(int64_t{2})})).HasValue());
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    const Expression col = ColumnValueExp(ColumnName("P02In", "k"));
+    const Expression not_in_11 = UnaryExpressionExp(
+        InExpressionExp(col, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{1}))}),
+        UnaryOperation::kNot);
+    const Expression in_12 =
+        InExpressionExp(col, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2}))});
+    QueryData q{{"P02In"},
+                BinaryExpressionExp(not_in_11, BinaryOperation::kAnd, in_12),
+                {NamedExpression("k", col)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    std::vector<Value> vals;
+    while (exec->Next(&row, nullptr)) {
+      vals.push_back(row[0]);
+      row = Row();
+    }
+    ASSERT_EQ(vals.size(), 1U);
+    EXPECT_EQ(vals[0], Value(int64_t{2}));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // 3. 64-table query returns clean Status error via TryBuild instead of UB.
+  {
+    QueryData big;
+    for (int i = 0; i < 64; ++i) {
+      const std::string alias = "t" + std::to_string(i);
+      big.from_.push_back(alias);
+      big.aliases_[alias] = "Sc1";
+    }
+    big.select_ = {
+        NamedExpression("c1", ColumnValueExp(ColumnName("t0", "c1")))};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(big.Rewrite(ctx));
+    const auto res = Optimizer::Optimize(big, ctx);
+    EXPECT_FALSE(res.HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

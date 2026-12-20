@@ -1084,7 +1084,7 @@ std::string LogicalExpression::Fingerprint() const {
   for (GroupId c : children) {
     out << ':' << c;
   }
-  if (operation == LO::kOuterJoin) {
+  if (OneOf(operation, LO::kOuterJoin, LO::kUnnest)) {
     out << "#j:" << OuterJoinTypeName(join_type);
   }
   if (predicate && *predicate) {
@@ -1146,7 +1146,12 @@ std::string LogicalExpression::Fingerprint() const {
       const auto& col = output_schema.GetColumn(i);
       out << col.Name().ToString() << ':' << static_cast<int>(col.Type()) << ':'
           << static_cast<int>(col.GetConstraint().ctype) << ':'
-          << (col.IsNotNull() ? 1 : 0) << ';';
+          << (col.IsNotNull() ? 1 : 0) << ':' << (col.IsUnsigned() ? 1 : 0)
+          << ':' << static_cast<int>(col.GetCollation()) << ':'
+          << static_cast<int>(col.GetTextDomain()) << ':'
+          << (col.IsInterval() ? 1 : 0) << ':'
+          << static_cast<int>(col.GetCivilKind()) << ':'
+          << static_cast<int>(col.IntegerBits()) << ';';
     }
   }
   const auto evec = [&](std::string_view tag, const std::vector<Expr>& v) {
@@ -1812,6 +1817,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   const StrVec rels = m.Get(g).relations;
   const size_t n = rels.size();
   if (n < 3 || n >= std::numeric_limits<uint64_t>::digits ||
+      !m.Get(g).tag.empty() ||
       !HasCanonicalStoredJoinPred(m, e.children[0], e.children[1], e) ||
       !m.ClaimJoinEnumeration(g)) {
     return;

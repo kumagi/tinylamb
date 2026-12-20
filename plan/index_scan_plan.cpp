@@ -580,14 +580,8 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
       }))) {
     return true;
   }
-  if (ToSz(s) >= stats_.Columns() || stats_.Column(s).Unmeasured()) {
-    return false;
-  }
-  const auto& col = stats_.Column(s);
-  const auto& lo = col.LowestValues();
-  return col.NonNullCount() == 0 ||
-         (!lo.empty() && lo.front().value.type == VT::kDouble &&
-          std::isfinite(lo.front().value.value.double_value));
+  (void)s;
+  return false;
 }
 
 bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {

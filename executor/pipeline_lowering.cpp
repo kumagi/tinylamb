@@ -719,7 +719,7 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
         .expression = ColumnValueExp(agg_schema.GetColumn(i).Name()),
         .ascending = true,
         .nulls_first = true,
-        .collation = Collation::kNone,
+        .collation = CollationOf(agg_schema.GetColumn(i).GetCollation()),
         .column_slot = i,
     });
   }
@@ -2292,6 +2292,34 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           ResolveKeyOffsets(prod->table->GetSchema(), ins.Join()->right_keys,
                             &rkeys);
       const bool any_ns = rg::any_of(prod->null_safe, [](bool s) { return s; });
+      auto append_lookup_range_residual =
+          [](Expression base,
+             const optional<LookupSeek>& lookup) -> Expression {
+        if (!lookup.has_value() || !lookup->range_position.has_value()) {
+          return base;
+        }
+        const size_t pos = *lookup->range_position;
+        if (pos >= lookup->left_columns.size() ||
+            pos >= lookup->right_columns.size()) {
+          return base;
+        }
+        auto add = [&](const Expression& pred) {
+          base = base ? BinaryExpressionExp(base, BO::kAnd, pred) : pred;
+        };
+        add(BinaryExpressionExp(ColumnValueExp(lookup->right_columns[pos]),
+                                lookup->range_operation,
+                                ColumnValueExp(lookup->left_columns[pos])));
+        if (lookup->second_range_left_column.has_value() &&
+            lookup->second_range_operation.has_value()) {
+          add(BinaryExpressionExp(
+              ColumnValueExp(lookup->right_columns[pos]),
+              *lookup->second_range_operation,
+              ColumnValueExp(*lookup->second_range_left_column)));
+        }
+        return base;
+      };
+      const Expression fallback_residual =
+          append_lookup_range_residual(ins.predicate, prod->lookup);
       if (prod->index != nullptr && ok_keys && !any_ns &&
           !ctx.txn_.IndexKeysMayBeStale(prod->index->Root()) &&
           prod->lookup.has_value()) {
@@ -2379,14 +2407,14 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                         },
                         "LookupJoin", explain);
                   },
-                  std::move(lsrc), std::move(lops), ins.predicate),
+                  std::move(lsrc), std::move(lops), fallback_residual),
               ins.schema);
         }
       }
       if (ok_keys && !lkeys.empty()) {
         OocHashJoinSpec spec = BuildRightTableHashSpec(
             lkeys, rkeys, input_schema(), prod->table->GetSchema(),
-            ins.Join()->kind, prod->null_safe, ins.predicate);
+            ins.Join()->kind, prod->null_safe, fallback_residual);
         spec.estimated_probe_rows = std::max<size_t>(1, prod->left_rows);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));

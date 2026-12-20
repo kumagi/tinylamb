@@ -1194,13 +1194,33 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
     return ((IsUn(a, o1) && IsUn(b, o2)) || (IsUn(a, o2) && IsUn(b, o1))) &&
            SamePrintedExpression(UnOf(a).Child(), UnOf(b).Child());
   };
-  const auto same_set = [](const InExpression& l, const InExpression& r) {
-    return l.list_.size() == r.list_.size() &&
-           rg::all_of(l.list_, [&](const Expr& a) {
-             return rg::any_of(r.list_, [&](const Expr& b) {
-               return IsConst(a) && IsConst(b) && ValOf(a) == ValOf(b);
-             });
-           });
+  const auto in_subset = [&sc](const InExpression& sub_in,
+                               const InExpression& sup_in) {
+    if (sub_in.list_.empty() || sup_in.list_.empty()) {
+      return false;
+    }
+    Collation coll = Collation::kNone;
+    if (IsCol(sub_in.child_)) {
+      const int off = sc.Offset(ColOf(sub_in.child_));
+      if (off >= 0) {
+        coll =
+            CollationOf(sc.GetColumn(static_cast<size_t>(off)).GetCollation());
+      }
+    }
+    return rg::all_of(sub_in.list_, [&](const Expr& a) {
+      if (!IsConst(a) || ValOf(a).IsNull()) {
+        return false;
+      }
+      return rg::any_of(sup_in.list_, [&](const Expr& b) {
+        if (!IsConst(b) || ValOf(b).IsNull()) {
+          return false;
+        }
+        const Value& va = ValOf(a);
+        const Value& vb = ValOf(b);
+        return va.type == vb.type && va.IsUnsigned() == vb.IsUnsigned() &&
+               CompareUnderCollation(va, vb, coll) == 0;
+      });
+    });
   };
   for (size_t i = 0; i < conjs.size(); ++i) {
     const auto li = ExtractIn(conjs[i]);
@@ -1210,7 +1230,8 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
           opp(conjs[i], conjs[j], UO::kIsNull, UO::kIsNotNull) ||
           (ri && li->second != ri->second &&
            SamePrintedExpression(li->first->child_, ri->first->child_) &&
-           same_set(*li->first, *ri->first))) {
+           in_subset(li->second ? *ri->first : *li->first,
+                     li->second ? *li->first : *ri->first))) {
         return False();
       }
     }
@@ -2488,7 +2509,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   log_prof("stats+schema+rewrites (pre memo.Build)");
   GroupId root = cascades::kInvalidGroup;
   if (!is_outer) {
-    root = memo.Build(q.from_, conjs);
+    ASSIGN_OR_RETURN(GroupId, built_root, memo.TryBuild(q.from_, conjs));
+    root = built_root;
   } else {
     ASSIGN_OR_RETURN(GroupId, unused, memo.TryBuild(q.from_, conjs));
     (void)unused;
