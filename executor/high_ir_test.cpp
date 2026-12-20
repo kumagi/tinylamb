@@ -714,6 +714,51 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
   }
 }
 
+TEST(HighProgramTest, QueryOnlyDivisionRespectsEmptyAndRepeatedRows) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value(10)}));
+  input.Append(Row({Value(20)}));
+  input.SetSelection(std::array<uint32_t, 3>{1, 0, 1});
+  const DataChunk empty(schema);
+
+  for (int divisor : {0, 2}) {
+    const auto expr = BinaryExpressionExp(ConstantValueExp(Value(5)),
+                                          BinaryOperation::kDivide,
+                                          ConstantValueExp(Value(divisor)));
+    LambProjectionStage::Bound bound{};
+    const auto item =
+        LambProjectionStage::Match(0, expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    ASSERT_TRUE(item->inputs.empty());
+    bound.stage = *item;
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      bool attempted{};
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, none,
+                            bound.Evaluate(empty, schema, &attempted));
+      EXPECT_EQ(none.Size(), 0U);
+
+      auto actual = bound.Evaluate(input, schema, &attempted);
+      EXPECT_EQ(attempted, jit);
+      if (!divisor) {
+        auto expected = expr->TryEvaluate(input.RowAt(0), schema);
+        ASSERT_FALSE(expected.HasValue());
+        EXPECT_EQ(actual.GetStatus().GetCode(), expected.GetStatus().GetCode());
+      } else {
+        ASSERT_TRUE(actual.HasValue());
+        ASSERT_EQ(actual.Value().Size(), 3U);
+        for (size_t i = 0; i < 3; ++i)
+          EXPECT_EQ(actual.Value().ValueAt(i), Value(2.5));
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, NullableXorEvaluatesBothOperandsOnActiveLanes) {
   using enum BinaryOperation;
   const Schema schema(

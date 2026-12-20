@@ -116,12 +116,51 @@ TEST(JitTest, QueryBindingsAreIndependentOfRowAndStaticOperands) {
   ASSERT_TRUE(stage.Valid());
   EXPECT_EQ(stage.code[0].Binding(), Scope::kRow);
   EXPECT_EQ(stage.code[1].Binding(), Scope::kStatic);
-  EXPECT_FALSE(stage.NeedsQueryFrame());
+  EXPECT_FALSE(stage.RequiredBindings().query);
   ASSERT_TRUE(probe.Valid());
-  EXPECT_TRUE(probe.NeedsQueryFrame());
+  EXPECT_TRUE(probe.RequiredBindings().query);
   EXPECT_EQ(probe.code.back().Binding(), Scope::kQuery);
   probe.code.back().rhs = 1;
   EXPECT_FALSE(probe.Valid());
+}
+
+TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
+  using enum LambScalar::Kind;
+  const LambScalar add{
+      {{kLiteral, 0}, {kLiteral, 1}, {kBinary, 0, 1, BinaryOperation::kAdd}}};
+  auto filter = add;
+  filter.code.back().op = BinaryOperation::kGreaterThan;
+  ASSERT_TRUE(add.Valid());
+  ASSERT_TRUE(filter.Valid());
+  EXPECT_FALSE(add.RequiredBindings().row);
+  EXPECT_TRUE(add.RequiredBindings().query);
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const LambScalar* programs[] = {&add};
+  const auto kernel = JitInt64Kernels::CompileStage(programs, &filter);
+  ASSERT_TRUE(kernel);
+  const uint32_t selection[] = {7, 1, 7};
+  int64_t args[] = {5, 2};
+  int64_t out[3]{};
+  uint8_t nulls[3]{};
+  uint32_t logical[3]{};
+  const LambScalar::Output outputs[] = {{nullptr, args, out, nulls}};
+
+  EXPECT_EQ(kernel->RunStage(outputs, selection, 3, nullptr, nullptr, logical),
+            UINT64_MAX);
+  ASSERT_EQ(kernel->RunStage(outputs, selection, 3, nullptr, args, logical),
+            3U);
+  for (uint32_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(logical[i], i);
+    EXPECT_EQ(out[i], 7);
+    EXPECT_EQ(nulls[i], 0);
+  }
+  args[0] = 1;
+  EXPECT_EQ(kernel->RunStage(outputs, selection, 3, nullptr, args, logical),
+            0U);
+  args[0] = 10;
+  ASSERT_EQ(kernel->RunStage(outputs, selection, 1, nullptr, args, logical),
+            1U);
+  EXPECT_EQ(out[0], 12);
 }
 
 TEST(JitTest, RejectsMissingBindingsBeforeEnteringFusedStage) {

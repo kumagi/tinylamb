@@ -20,8 +20,10 @@ A LambScalar instruction identifies its direct binding source. Row inputs
 and query slots have independent dense ordinals. Literal values and IN sets
 belong to the query frame. A static instruction can still consume row-dependent
 operands. Before running a nonempty stage, the JIT wrapper checks the input
-array and any required query frame for the filter and every output. A missing
-binding rejects the entire batch before the first store.
+array when row slots are used and the query frame when query slots are used.
+These checks cover the filter and every output before the first store.
+Expressions with no row slots use the logical row count, including repeated
+selection indices. An empty batch never evaluates their arithmetic.
 
 A stage can compare uncollated VARCHAR inputs and literals with the six
 ordered comparison operators, IS DISTINCT FROM, IS NOT DISTINCT FROM,

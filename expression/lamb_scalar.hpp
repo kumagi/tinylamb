@@ -406,10 +406,21 @@ struct LambScalar {
   [[nodiscard]] bool IsPredicate() const noexcept {
     return !code.empty() && Predicate(code.back());
   }
-  [[nodiscard]] bool NeedsQueryFrame() const noexcept {
-    for (const auto& inst : code)
-      if (inst.Binding() == BindingScope::kQuery) return true;
-    return false;
+  struct Bindings {
+    bool row{};
+    bool query{};
+    [[nodiscard]] bool Accepts(const Input* inputs,
+                               const int64_t* literals) const noexcept {
+      return (!row || inputs) && (!query || literals);
+    }
+  };
+  [[nodiscard]] Bindings RequiredBindings() const noexcept {
+    Bindings result;
+    for (const auto& inst : code) {
+      result.row |= inst.Binding() == BindingScope::kRow;
+      result.query |= inst.Binding() == BindingScope::kQuery;
+    }
+    return result;
   }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;
@@ -567,8 +578,7 @@ struct LambScalar {
       }
       ++id;
     }
-    return inputs != 0 &&
-           (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
+    return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kInSet ||

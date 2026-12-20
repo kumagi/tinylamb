@@ -2804,9 +2804,9 @@ std::string HighProgram::Explain() const {
               : result == ValueType::kVarChar ? "string"
               : result == ValueType::kBytes   ? "bytes"
                                               : "i64")
-          << "=%" << i << "." << item.output + 1
-          << " column=" << item.inputs.front()
-          << " instructions=" << item.program.code.size();
+          << "=%" << i << "." << item.output + 1;
+      if (!item.inputs.empty()) out << " column=" << item.inputs.front();
+      out << " instructions=" << item.program.code.size();
     };
     if (auto map = n.ProjectionStage())
       for (const auto& item : map->items) scalar(item, false);
