@@ -4438,7 +4438,8 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
 }
 
 bool Database::TryAutoCompactTable(TransactionContext& ctx,
-                                   std::string_view schema_name) {
+                                   std::string_view schema_name,
+                                   bool refresh_statistics) {
   if (storage_ == nullptr || storage_->pm_ == nullptr ||
       !ctx.txn_.WriteSetEmpty() || ctx.txn_.HasLogRecord()) {
     return false;
@@ -4493,9 +4494,10 @@ bool Database::TryAutoCompactTable(TransactionContext& ctx,
   }
   // Persist the newly installed columnar stubs and retired page IDs before
   // any subsequent DML can reuse retired PIDs or log against stub layouts.
-  const Status st = CompactTableToTlcs(
-      ctx, schema_name, /*write_checkpoint=*/true,
-      /*refresh_statistics=*/false, /*non_blocking_quiescence=*/true);
+  const Status st =
+      CompactTableToTlcs(ctx, schema_name, /*write_checkpoint=*/true,
+                         /*refresh_statistics=*/refresh_statistics,
+                         /*non_blocking_quiescence=*/true);
   if (st == Status::kSuccess) {
     return true;
   }
@@ -4513,7 +4515,8 @@ bool Database::AutoCompactTableForAnalyze(TransactionContext& ctx,
   const bool enabled =
       analyze_tlcs == nullptr || analyze_tlcs[0] == '\0' ||
       ::tinylamb::platform::EnvTruthy("TINYLAMB_ANALYZE_AUTO_TLCS");
-  return enabled && AutoTlcsEnabled() && TryAutoCompactTable(ctx, schema_name);
+  return enabled && AutoTlcsEnabled() &&
+         TryAutoCompactTable(ctx, schema_name, /*refresh_statistics=*/false);
 }
 
 void Database::OnBulkInsertCommitted(std::string_view table_name) {

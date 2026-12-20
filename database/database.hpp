@@ -341,7 +341,8 @@ class Database final : public CatalogReader {
   std::function<void()> before_drop_table_destroy_hook_for_test_;
 
   bool TryAutoCompactTable(TransactionContext& ctx,
-                           std::string_view schema_name);
+                           std::string_view schema_name,
+                           bool refresh_statistics = true);
 
   std::unique_ptr<PageStorage> storage_;
 
