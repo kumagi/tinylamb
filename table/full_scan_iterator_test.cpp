@@ -174,6 +174,87 @@ TEST_F(FullScanIteratorTest, DecrementReportsInvalidArgumentInsteadOfAborting) {
   EXPECT_FALSE(it.IsValid());
 }
 
+TEST_F(FullScanIteratorTest,
+       PinnedMorselKeepsSnapshotAndRejectsStaleSelfReads) {
+  for (bool commit : {false, true}) {
+    SCOPED_TRACE(commit);
+    auto seed = db_->BeginContext();
+    const Schema schema(commit ? "committed" : "aborted",
+                        {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(seed, schema));
+    std::vector<RowPosition> positions;
+    for (int i = 0; i < 12; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, p,
+                            table.Insert(seed.txn_, Row({Value(i)})));
+      positions.push_back(p);
+    }
+    ASSERT_SUCCESS(seed.PreCommit());
+    auto old = db_->BeginReadOnlyContext();
+    const auto store = BuildLSTableStore(old.txn_, table);
+    ASSERT_TRUE(store);
+    ASSERT_EQ(store->page_ids.size(), 1U);
+    const std::vector<slot_t> projection{0};
+    auto writer = db_->BeginContext();
+    ASSERT_EQ(GetOrBuildLSTableStore(writer.txn_, table, false), store);
+    auto pinned = table.BeginMorselScan(old.txn_, store->page_ids, projection);
+    auto active =
+        table.BeginMorselScan(writer.txn_, store->page_ids, projection);
+    auto rows = table.BeginFullScan(writer.txn_, projection);
+    ASSERT_TRUE(rows.IsValid());
+    EXPECT_EQ((*rows)[0], Value(0));
+    rows.DropPageLatch();
+    TypedCellBatch batch;
+    batch.capture_positions = true;
+    for (auto* scan : {&pinned, &active}) {
+      ASSERT_EQ(scan->DecodeNextTypedBatch(&batch, 3), 3U);
+      EXPECT_EQ(batch.cells[2], 2);
+    }
+    auto verify = [&](size_t start, Iterator& scan, int updated) {
+      size_t i = start;
+      while (const auto count = scan.DecodeNextTypedBatch(&batch, 4)) {
+        ASSERT_EQ(batch.positions.size(), count);
+        for (size_t r = 0; r < count; ++r, ++i) {
+          ASSERT_LT(i, positions.size());
+          EXPECT_EQ(batch.positions[r], positions[i]);
+          EXPECT_EQ(batch.cells[r], i == 5 ? updated : static_cast<int>(i));
+        }
+      }
+      EXPECT_EQ(i, positions.size());
+      ASSERT_SUCCESS(scan.GetStatus());
+    };
+    auto check_new_scan = [&](Transaction& txn, int expected) {
+      auto scan = table.BeginMorselScan(txn, store->page_ids, projection);
+      verify(0, scan, expected);
+    };
+
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pos,
+        table.Update(writer.txn_, positions[5], Row({Value(99)})));
+
+    ASSERT_EQ(pos, positions[5]);
+    ASSERT_NE(store->layout_generation, table.LayoutGeneration());
+    EXPECT_EQ(active.DecodeNextTypedBatch(&batch, 4), 0U);
+    EXPECT_EQ(active.GetStatus(), Status::kConflicts);
+    EXPECT_EQ(active.DecodeNextTypedBatch(&batch, 4), 0U);
+    EXPECT_EQ(active.GetStatus(), Status::kConflicts);
+    ++rows;
+    EXPECT_FALSE(rows.IsValid());
+    EXPECT_EQ(rows.GetStatus(), Status::kConflicts);
+    check_new_scan(writer.txn_, 99);
+    auto during = db_->BeginReadOnlyContext();
+    check_new_scan(during.txn_, 5);
+    ASSERT_SUCCESS(commit ? writer.PreCommit() : writer.Abort());
+    verify(3, pinned, 5);
+    check_new_scan(old.txn_, 5);
+    check_new_scan(during.txn_, 5);
+    auto fresh = db_->BeginReadOnlyContext();
+    check_new_scan(fresh.txn_, commit ? 99 : 5);
+    ASSERT_SUCCESS(fresh.Abort());
+    ASSERT_SUCCESS(during.Abort());
+    ASSERT_SUCCESS(old.Abort());
+  }
+}
+
 // A non-empty columnar store built before a committed row mutation is stale,
 // not a reason to keep declining rebuilds: columnar acceleration must come
 // back on the next read transaction.

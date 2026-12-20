@@ -616,6 +616,7 @@ IteratorBase& FullScanIterator::operator++() {
     }
   }
   if (lstable_store_ != nullptr) {
+    if (!CheckLSTableResume()) return *this;
     ++lstable_row_cursor_;
     SeekLSTableRow();
     return *this;
@@ -1209,6 +1210,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     }
   }
   if (lstable_store_ != nullptr) {
+    if (!CheckLSTableResume()) return 0;
     return DecodeNextTypedBatchFromLSTable(batch, max_rows);
   }
   const Schema& schema = table_->schema_;
@@ -1815,6 +1817,8 @@ bool FullScanIterator::TryInitLSTableScan() {
     }
   }
   lstable_store_ = std::move(store);
+  lstable_owner_ = txn_->ID();
+  lstable_snapshot_ts_ = txn_->SnapshotTimestamp();
   lstable_page_cursor_ = 0;
   lstable_row_cursor_ = 0;
   lstable_row_materialized_ = true;
@@ -1822,6 +1826,26 @@ bool FullScanIterator::TryInitLSTableScan() {
   ResetLSTableLazyCache(SIZE_MAX);
   SeekLSTableRow();
   return true;
+}
+
+bool FullScanIterator::CheckLSTableResume() {
+  // Opening the iterator checked every requested page and pinned immutable
+  // data for this snapshot. Other writers cannot change that image, but our
+  // own writes are immediately visible and can invalidate even a pruned row.
+  // A continuation cannot safely restart the scan after returning a prefix.
+  if (txn_->ID() == lstable_owner_ &&
+      txn_->SnapshotTimestamp() == lstable_snapshot_ts_ &&
+      txn_->IsManagerAttached() && !txn_->IsFinished() && !txn_->IsFailed() &&
+      (txn_->IsReadOnly() || txn_->WriteSetEmpty() ||
+       table_->LayoutGeneration() == lstable_store_->layout_generation))
+    return true;
+  status_ = StatusError(StatusCode::kConflicts,
+                        "transaction changed during columnar scan");
+  pos_.page_id = ~0ULL;
+  current_row_.Clear();
+  lstable_row_materialized_ = true;
+  ResetLSTableLazyCache(SIZE_MAX);
+  return false;
 }
 
 const LSTablePageBlock* FullScanIterator::CurrentLSTableBlock() const noexcept {

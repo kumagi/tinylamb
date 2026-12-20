@@ -363,6 +363,7 @@ class FullScanIterator : public IteratorBase {
       std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out)
       const noexcept;
   [[nodiscard]] bool TryInitLSTableScan();
+  [[nodiscard]] bool CheckLSTableResume();
   [[nodiscard]] const LSTablePageBlock* CurrentLSTableBlock() const noexcept;
   [[nodiscard]] size_t LSTableBlockIndex(
       const LSTablePageBlock* blk) const noexcept;
@@ -414,6 +415,8 @@ class FullScanIterator : public IteratorBase {
   std::shared_ptr<const OutOfLineGenerationPin> ool_pin_;
   std::unique_ptr<PageRef> page_;
   std::shared_ptr<const LSTableStore> lstable_store_;
+  txn_id_t lstable_owner_{TableLease::kInvalidOwner};
+  uint64_t lstable_snapshot_ts_{0};
   size_t lstable_page_cursor_{0};
   uint32_t lstable_row_cursor_{0};
   mutable bool lstable_row_materialized_{true};
