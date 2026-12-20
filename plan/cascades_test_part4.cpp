@@ -12,7 +12,10 @@
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/ir/column_id.hpp"
+#include "plan/normalize/pass_manager.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -3920,6 +3923,75 @@ TEST(CascadesTest, CardinalityOracleOverridesEstimatedRows) {
 
   ASSERT_TRUE(best.has_value());
   EXPECT_DOUBLE_EQ(best->estimated_rows, 42.0);
+}
+
+TEST(CascadesTest, RelBitSetSupportsOver64RelationsAndSetOperations) {
+  plan_ir::RelBitSet a;
+  a.Set(0);
+  a.Set(63);
+  EXPECT_EQ(a.PopCount(), 2U);
+  EXPECT_TRUE(a.Test(0));
+  EXPECT_TRUE(a.Test(63));
+  EXPECT_FALSE(a.Test(64));
+
+  plan_ir::RelBitSet b;
+  b.Set(64);
+  b.Set(129);
+  EXPECT_TRUE(a.Disjoint(b));
+
+  const plan_ir::RelBitSet u = a.Union(b);
+  EXPECT_EQ(u.PopCount(), 4U);
+  EXPECT_TRUE(a.IsSubsetOf(u));
+  EXPECT_TRUE(b.IsSubsetOf(u));
+  EXPECT_EQ(u.Intersect(b), b);
+  EXPECT_EQ(u.Intersect(a), a);
+  EXPECT_NE(u.Hash(), a.Hash());
+}
+
+TEST(CascadesTest, OrderingFsmProvesConstantsEquivalenceAndFunctionalDeps) {
+  OrderingEquivalenceSet fsm;
+  fsm.AddConstant("t.c");
+  fsm.AddEquivalence("a.id", "b.id");
+  fsm.AddFunctionalDep({.determinant = {"a.id"}, .dependent = {"a.name"}});
+
+  const std::vector<OrderKeySpec> prov = {
+      {.column = "b.id", .ascending = true, .nulls_first = true}};
+  const std::vector<OrderKeySpec> req = {
+      {.column = "t.c", .ascending = false},
+      {.column = "a.id", .ascending = true, .nulls_first = true},
+      {.column = "a.name", .ascending = false}};
+  EXPECT_TRUE(fsm.Satisfies(prov, req));
+
+  const std::vector<OrderKeySpec> bad_dir = {
+      {.column = "a.id", .ascending = false}};
+  EXPECT_FALSE(fsm.Satisfies(prov, bad_dir));
+
+  const std::vector<OrderKeySpec> bad_coll = {
+      {.column = "a.id",
+       .ascending = true,
+       .collation = Collation::kCaseInsensitive}};
+  EXPECT_FALSE(fsm.Satisfies(prov, bad_coll));
+}
+
+TEST(CascadesTest, NormalizationPassManagerConvergesAndVerifies) {
+  normalize::PassManager<int> pm;
+  pm.AddPass("halve", [](int& x) -> StatusOr<size_t> {
+    if (x > 1) {
+      x /= 2;
+      return size_t{1};
+    }
+    return size_t{0};
+  });
+  pm.SetVerifier([](const int& x) -> Status {
+    return x > 0 ? Status::kSuccess : Status::kCorrupt;
+  });
+
+  int v = 16;
+  const auto st = pm.Run(v, 10);
+  ASSERT_TRUE(st.HasValue());
+  EXPECT_EQ(v, 1);
+  ASSERT_EQ(st.Value().size(), 1U);
+  EXPECT_EQ(st.Value()[0].rewrites, 4U);
 }
 
 }  // namespace tinylamb::cascades
