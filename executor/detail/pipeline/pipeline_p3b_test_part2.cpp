@@ -9998,6 +9998,57 @@ TEST(PipelineP3bTest, CrossJoinParallelBuildAndParallelProbeWithWeakExplain) {
   EXPECT_EQ(spill_pctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, TupleWindowRangesOwnWholeSkewedPartitionsAndPeers) {
+  const TestKnobsGuard knobs(8U << 20);
+  const Schema input(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const auto output = input + Schema("w", {Column("rank", ValueType::kInt64)});
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "RANK";
+  call->partition_by = {ColumnValueExp("p")};
+  call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                    .ascending = true,
+                                    .nulls_first = true}};
+  constexpr int64_t n = 10000;
+  for (auto dop : {1U, 4U}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, dop);
+    OocWindowSink sink(input, output, {{"rank", call}}, true, true, 8U << 20);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk data(input);
+    for (int64_t i = n - 1; i >= 0; --i) {
+      // One NULL partition spans two internal boundaries. Other partitions
+      // straddle a range boundary and contain four-row peer groups.
+      data.Append(Row({i < 6000 ? Value() : Value(i / 40), Value(i / 4)}));
+      if (data.Size() == kDefaultVectorSize || i == 0) {
+        ASSERT_SUCCESS(sink.Consume(&ctx, 0, data));
+        data.Reset(input, kDefaultVectorSize);
+      }
+    }
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+
+    ASSERT_TRUE(std::dynamic_pointer_cast<TupleCollectionSource>(source));
+    EXPECT_EQ(sink.PartitionCount(), 101U);
+    ASSERT_SUCCESS(source->Open(&ctx));
+    int64_t i = n;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, source->NextBatch(&ctx, &data, 127));
+      if (!more) break;
+      for (size_t j = 0; j < data.Size(); ++j) {
+        --i;
+        const auto row = data.RowAt(j);
+        ASSERT_EQ(row[1], Value(i / 4));
+        ASSERT_EQ(row[2], Value((i < 6000 ? i : i % 40) / 4 * 4 + 1));
+      }
+    }
+    EXPECT_EQ(i, 0);
+    source.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(PipelineP3bTest, TupleWindowRetainsInputAndResultsAcrossPartialPulls) {
   const TestKnobsGuard knobs(8U << 20);
   const Schema schema(
