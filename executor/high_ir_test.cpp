@@ -266,7 +266,9 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   EXPECT_EQ(fused->items[0].program.code.back().kind,
             LambScalar::Kind::kLiteral);
 
-  columns.emplace_back("text", ConstantValueExp(Value("unbound slice")));
+  Value unsigned_literal(1);
+  unsigned_literal.SetUnsigned();
+  columns.emplace_back("unsigned", ConstantValueExp(unsigned_literal));
   auto partial = ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
   ASSERT_SUCCESS(partial.GetStatus());
   auto subset = partial.Instructions().back().ProjectionStage();
@@ -335,6 +337,50 @@ TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
       EXPECT_EQ(left[i], n);
       EXPECT_EQ(right[i], 2);
       EXPECT_FALSE(nl[i] || nr[i]);
+    }
+  }
+}
+
+TEST(HighProgramTest, SliceLiteralResultsOutliveReboundFrames) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value(5)}));
+  input.SetSelection(std::array<uint32_t, 2>{0, 0});
+  for (bool bytes : {false, true}) {
+    for (bool native : {false, true}) {
+      if (native && !JitInt64Kernels::Available()) continue;
+      LambProjectionStage::Bound binding{};
+      std::vector<ColumnVector> results;
+      for (const auto& text :
+           {std::string("first\0payload", 13), std::string()}) {
+        const auto value =
+            bytes ? Value::Bytes(text) : Value(std::string(text));
+        auto item = LambProjectionStage::Match(0, ConstantValueExp(value),
+                                               schema, &binding.literals);
+        ASSERT_TRUE(item);
+        ASSERT_TRUE(item->program.NeedsArena());
+        if (results.empty()) {
+          binding.stage = *item;
+          if (native) {
+            binding.kernel = JitInt64Kernels::CompileStage(item->program);
+            ASSERT_TRUE(binding.kernel);
+          }
+        }
+        bool attempted = false;
+        ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
+                              binding.Evaluate(input, schema, &attempted));
+        EXPECT_EQ(attempted, native);
+        ASSERT_EQ(output.Size(), 2U);
+        results.push_back(std::move(output));
+        binding.literals = {};
+      }
+
+      const std::string first("first\0payload", 13);
+      for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(results[0].ValueAt(i),
+                  bytes ? Value::Bytes(first) : Value(std::string(first)));
+        EXPECT_EQ(results[1].ValueAt(i), bytes ? Value::Bytes("") : Value(""));
+      }
     }
   }
 }

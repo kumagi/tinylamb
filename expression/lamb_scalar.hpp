@@ -241,19 +241,20 @@ struct LambScalar {
   [[nodiscard]] std::vector<InstMeta> ControlMeta() const {
     return HasShortCircuit() ? Analyze() : std::vector<InstMeta>{};
   }
-  // A literal's frame-relative bytes need a slice descriptor only when
-  // merging with another slice. Other consumers read the frame directly.
+  // Slice results and control-flow merges require descriptors. Other
+  // consumers read the literal's frame-relative bytes directly.
   [[nodiscard]] bool MaterializeLiteral(size_t id,
                                         size_t parent) const noexcept {
-    if (!parent || code[id].kind != Kind::kLiteral ||
-        !SliceInput(code[id].type))
+    if (code[id].kind != Kind::kLiteral || !SliceInput(code[id].type))
       return false;
+    if (!parent) return id + 1 == code.size();
     const auto kind = code[parent].kind;
     return (kind == Kind::kNullIf && code[parent].lhs == id) ||
            kind == Kind::kSelect || kind == Kind::kCoalesce ||
            kind == Kind::kIfError || kind == Kind::kNullIfError;
   }
   [[nodiscard]] bool NeedsArena() const noexcept {
+    if (!code.empty() && MaterializeLiteral(code.size() - 1, 0)) return true;
     for (size_t i = 0; i < code.size(); ++i) {
       const auto& inst = code[i];
       if (IsCast(inst.kind) && inst.lhs < i &&
@@ -791,10 +792,7 @@ struct LambScalar {
       }
       return true;
     }
-    // A standalone slice literal still points into its variable-width
-    // binding frame and cannot escape without a result descriptor.
-    if (code.back().kind == Kind::kLiteral)
-      return code.size() == 1 && !SliceInput(code.back().type);
+    if (code.back().kind == Kind::kLiteral) return code.size() == 1;
     return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
