@@ -21,6 +21,7 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -1741,9 +1742,9 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
 }
 
 ParallelTableScanSource::ScanPredicate::ScanPredicate(
-    const LambProjectionStage::Item& item, LambLiteralFrame literals,
-    const ParallelTableScanSource& scan)
-    : cold{item, std::move(literals), {}} {
+    LambProjectionStage::Bound bound, const ParallelTableScanSource& scan)
+    : cold(std::move(bound)) {
+  const auto& item = cold.stage;
   if (!JitInt64Kernels::Available()) return;
   // The planner can already have installed these same peeks. Require an
   // exact match against those derived from the worker predicate, including
@@ -1839,15 +1840,14 @@ void ParallelTableScanSource::SetRowFilter(
       }
     }
     if (combined) {
-      LambLiteralFrame literals;
-      if (auto stage =
-              LambFilterStage::Match(combined, output_schema_, &literals)) {
-        row_filter_batch_.emplace<ScanPredicate>(*stage->predicate,
-                                                 std::move(literals), *this);
-      } else if (programs.complete) {
-        if (auto bytecode = BytecodeCompiler::Compile(
-                combined, output_schema_, BytecodeCompiler::Context::kFilter))
-          row_filter_batch_.emplace<BytecodeProgram>(std::move(*bytecode));
+      auto binding = BatchExpression::Bind(combined, output_schema_,
+                                           std::nullopt, programs.complete);
+      if (auto* stage = std::get_if<LambProjectionStage::Bound>(&binding)) {
+        row_filter_batch_.emplace<ScanPredicate>(std::move(*stage), *this);
+      } else if (auto* fallback =
+                     std::get_if<BatchExpression::Bytecode>(&binding)) {
+        row_filter_batch_.emplace<BatchExpression::Bytecode>(
+            std::move(*fallback));
       }
     }
   }
@@ -2614,10 +2614,15 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
         return Status::kSuccess;
       }
     }
-  } else if (const auto* bytecode =
-                 std::get_if<BytecodeProgram>(&row_filter_batch_);
-             bytecode && chunk.ColumnCount() == output_schema_.ColumnCount()) {
-    if (auto flags = bytecode->TryEvaluateBatch(chunk); flags.HasValue()) {
+  } else if (const auto* fallback =
+                 std::get_if<BatchExpression::Bytecode>(&row_filter_batch_);
+             fallback && chunk.ColumnCount() == output_schema_.ColumnCount()) {
+    // Only ScanPredicate promotes across workers. The fallback stays immutable.
+    auto flags = fallback->Evaluate(chunk, /*layout_matches=*/false);
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (!flags.HasValue() && BatchExpression::MustAbort(flags.GetStatus()))
+      return flags.GetStatus();
+    if (flags.HasValue()) {
       AppendTruthyIndices(flags.Value(), n, &w->filter_sel);
       apply_int_runtime_filters();
       return Status::kSuccess;

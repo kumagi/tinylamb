@@ -38,7 +38,8 @@ class BatchExpression {
       std::variant<std::monostate, LambProjectionStage::Bound, Bytecode>;
   [[nodiscard]] static Binding Bind(const Expression& expression,
                                     const Schema& schema,
-                                    std::optional<size_t> output);
+                                    std::optional<size_t> output,
+                                    bool allow_fallback = true);
   BatchExpression(const Expression& expression, const Schema& schema,
                   std::optional<size_t> output = std::nullopt);
   [[nodiscard]] BatchExpression CloneForWorker() const;

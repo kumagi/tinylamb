@@ -23,7 +23,6 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
@@ -452,8 +451,7 @@ class ParallelTableScanSource final : public PipelineSource {
 
   std::vector<Expression> row_filter_conjuncts_;
   struct ScanPredicate {
-    ScanPredicate(const LambProjectionStage::Item& item,
-                  LambLiteralFrame literals,
+    ScanPredicate(LambProjectionStage::Bound bound,
                   const ParallelTableScanSource& scan);
     LambProjectionStage::Bound cold;
     size_t threshold{JitDefaultThresholdRows()};
@@ -472,7 +470,7 @@ class ParallelTableScanSource final : public PipelineSource {
     const JitInt64Kernels* BindPacked(std::span<const JitPackedLayout> layouts,
                                       size_t rows) const;
   };
-  std::variant<std::monostate, ScanPredicate, BytecodeProgram>
+  std::variant<std::monostate, ScanPredicate, BatchExpression::Bytecode>
       row_filter_batch_;
   std::unique_ptr<relational_detail::CompiledScanFilter> row_filter_;
   std::unique_ptr<relational_detail::WorkerScanFilterPrograms>

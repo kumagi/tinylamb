@@ -31,6 +31,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
@@ -39,7 +40,6 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/unary_expression.hpp"
 #include "transaction/transaction.hpp"
@@ -52,7 +52,7 @@ namespace tinylamb {
 struct OocHashJoinContext::TupleResidual {
   JoinOutputLayout layout;
   Schema schema;
-  std::variant<LambProjectionStage::Bound, BytecodeProgram> program;
+  BatchExpression::Binding program;
   mutable LambSelectionKernel selection;
   size_t threshold{JitDefaultThresholdRows()};
 };
@@ -1124,8 +1124,8 @@ Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
         for (auto src : selected) retain(src);
       } else {
         ASSIGN_OR_RETURN(ColumnVector, keep,
-                         std::get<BytecodeProgram>(residual->program)
-                             .TryEvaluateBatch(inputs));
+                         std::get<BatchExpression::Bytecode>(residual->program)
+                             .Evaluate(inputs, /*layout_matches=*/false));
         for (size_t src = 0; src < psel->size(); ++src)
           if (relational_detail::Truthy(keep.ValueAt(src))) retain(src);
       }
@@ -3220,7 +3220,6 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
 bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
                                               const Schema& schema) {
   if (!predicate || spec.kind != JoinKind::kInner || spec.repeat ||
-      !BytecodeEnabled() ||
       schema.ColumnCount() !=
           spec.left_schema.ColumnCount() + spec.right_schema.ColumnCount() ||
       !CanUseDirectTupleBuild(*this))
@@ -3238,22 +3237,17 @@ bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
   for (size_t slot : slots) columns.push_back(schema.GetColumn(slot));
   auto residual = std::make_shared<TupleResidual>();
   residual->schema = Schema(schema.Name(), std::move(columns));
-  LambLiteralFrame literals;
-  if (auto filter =
-          LambFilterStage::Match(predicate, residual->schema, &literals)) {
+  residual->program =
+      BatchExpression::Bind(predicate, residual->schema, std::nullopt);
+  if (std::holds_alternative<std::monostate>(residual->program)) return false;
+  if (const auto* stage =
+          std::get_if<LambProjectionStage::Bound>(&residual->program)) {
     // The candidate reservation only covers fixed-width input. Evaluate
     // variable payloads after probe until gather charges their actual sizes.
-    if (std::ranges::any_of(
-            filter->predicate->program.code,
-            [](const auto& inst) { return LambScalar::SliceInput(inst.type); }))
+    if (std::ranges::any_of(stage->stage.program.code, [](const auto& inst) {
+          return LambScalar::SliceInput(inst.type);
+        }))
       return false;
-    residual->program.emplace<LambProjectionStage::Bound>(
-        *filter->predicate, std::move(literals), std::nullopt);
-  } else {
-    auto program = BytecodeCompiler::Compile(
-        predicate, residual->schema, BytecodeCompiler::Context::kFilter);
-    if (!program) return false;
-    residual->program.emplace<BytecodeProgram>(std::move(*program));
   }
   SetJoinLayout(spec, slots, residual->layout);
   tuple_residual = std::move(residual);

@@ -9584,41 +9584,49 @@ TEST(PipelineP3bTest, TupleResidualFiltersPairsBeforeProjectionAndAfterSpill) {
   const ScopeExit cleanup([&] { db->DeleteAll(); });
   auto ro = db->BeginReadOnlyContext();
 
-  for (bool build_left : {false, true})
-    for (bool spill : {false, true}) {
-      OocHashJoinSpec spec;
-      spec.left_cols = spec.right_cols = {0};
-      spec.left_schema = left;
-      spec.right_schema = right;
-      spec.build_left = build_left;
-      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
-      ASSERT_TRUE(jc->TryBindTupleResidual(predicate, left + right));
-      PipelineContext ctx(&ro, QueryMemoryGrant(), 2);
-      OocHashBuildSink sink(jc, "Build");
-      ASSERT_SUCCESS(sink.Init(&ctx, 2));
-      ASSERT_SUCCESS(sink.Consume(&ctx, 0, build_left ? l : r));
-      if (spill) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
-      ASSERT_SUCCESS(sink.Combine(&ctx));
-      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
-      auto input = std::make_shared<ChunkVectorSource>(
-          std::vector<DataChunk>{build_left ? r : l});
-      OocAdaptiveHashProbeSource source(jc, input, {}, "Probe");
-      ASSERT_TRUE(source.BindOutputColumns({2}, 5));
-      ASSERT_SUCCESS(source.Open(&ctx));
-      DataChunk output;
-      std::vector<int64_t> values;
-      for (;;) {
-        ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &output, 1));
-        if (!more) break;
-        ASSERT_EQ(output.ColumnCount(), 1U);
-        for (size_t i = 0; i < output.Size(); ++i)
-          values.push_back(output.RowAt(i)[0].AsInt64());
-      }
+  // A bare column uses the shared scalar fallback. Its single input must be
+  // rebound to slot zero even when the build and probe sides swap.
+  for (bool bare_column : {false, true}) {
+    const auto condition = bare_column ? ColumnValueExp("rv") : predicate;
+    const std::vector<int64_t> expected =
+        bare_column ? std::vector<int64_t>{5, 5, 7, 7, 11, 11}
+                    : std::vector<int64_t>{5, 7};
+    for (bool build_left : {false, true})
+      for (bool spill : {false, true}) {
+        OocHashJoinSpec spec;
+        spec.left_cols = spec.right_cols = {0};
+        spec.left_schema = left;
+        spec.right_schema = right;
+        spec.build_left = build_left;
+        auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+        ASSERT_TRUE(jc->TryBindTupleResidual(condition, left + right));
+        PipelineContext ctx(&ro, QueryMemoryGrant(), 2);
+        OocHashBuildSink sink(jc, "Build");
+        ASSERT_SUCCESS(sink.Init(&ctx, 2));
+        ASSERT_SUCCESS(sink.Consume(&ctx, 0, build_left ? l : r));
+        if (spill) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+        ASSERT_SUCCESS(sink.Combine(&ctx));
+        ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+        auto input = std::make_shared<ChunkVectorSource>(
+            std::vector<DataChunk>{build_left ? r : l});
+        OocAdaptiveHashProbeSource source(jc, input, {}, "Probe");
+        ASSERT_TRUE(source.BindOutputColumns({2}, 5));
+        ASSERT_SUCCESS(source.Open(&ctx));
+        DataChunk output;
+        std::vector<int64_t> values;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &output, 1));
+          if (!more) break;
+          ASSERT_EQ(output.ColumnCount(), 1U);
+          for (size_t i = 0; i < output.Size(); ++i)
+            values.push_back(output.RowAt(i)[0].AsInt64());
+        }
 
-      EXPECT_EQ(jc->spilled, spill);
-      std::ranges::sort(values);
-      EXPECT_EQ(values, (std::vector<int64_t>{5, 7}));
-    }
+        EXPECT_EQ(jc->spilled, spill);
+        std::ranges::sort(values);
+        EXPECT_EQ(values, expected);
+      }
+  }
 }
 
 TEST(PipelineP3bTest, ResidualProbeKeepsColumnarBuildAcrossChainSplits) {

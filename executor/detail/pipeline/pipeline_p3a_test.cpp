@@ -2633,6 +2633,23 @@ TEST(PipelineP3aTest,
   for (size_t i = 0; i < batch.Size(); ++i)
     EXPECT_EQ(batch.RowAt(i)[0], Value(static_cast<int64_t>(i)));
   EXPECT_EQ(select_batches(), before);
+
+  // A mixed binding must replay the original clauses on a batch error.
+  // The zero divisor is rejected by the final clause only on the first scan.
+  install({narrow, positive, nonzero}, false);
+  ASSIGN_OR_ASSERT_FAIL(bool, matched,
+                        scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+
+  ASSERT_TRUE(matched);
+  ASSERT_EQ(batch.Size(), 1U);
+  EXPECT_EQ(batch.RowAt(0)[0], Value(0));
+  EXPECT_EQ(select_batches(), before);
+
+  install({narrow, positive}, false);
+  const auto unsuppressed = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
+
+  EXPECT_EQ(unsuppressed.GetStatus().GetCode(), StatusCode::kIsInfinity);
+  EXPECT_TRUE(batch.Empty());
   ASSERT_EQ(scan.Reset(&ctx), Status::kSuccess);
   scan.ClearRowFilter();
   EXPECT_FALSE(scan.HasRowFilter());

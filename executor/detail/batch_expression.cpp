@@ -10,7 +10,8 @@ BatchExpression::BatchExpression(const Expression& expression,
 
 BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
                                                const Schema& schema,
-                                               std::optional<size_t> output) {
+                                               std::optional<size_t> output,
+                                               bool allow_fallback) {
   if (!expression || !BytecodeEnabled()) return {};
   LambLiteralFrame literals;
   if (auto item = LambProjectionStage::Match(output.value_or(0), expression,
@@ -18,6 +19,7 @@ BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
       item && (output || item->program.IsPredicate()))
     return LambProjectionStage::Bound{std::move(*item), std::move(literals),
                                       std::nullopt};
+  if (!allow_fallback) return {};
   using Context = BytecodeCompiler::Context;
   if (auto bc = BytecodeCompiler::Compile(
           expression, schema, output ? Context::kValue : Context::kFilter))
