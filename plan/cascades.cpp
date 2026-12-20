@@ -1929,8 +1929,28 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     return;
   }
 
+  // Project global Memo conflict rules (TES/SES for outer/semi/anti joins)
+  // onto this group's local bit coordinates 0..n-1.
+  std::vector<ConflictRule> local_conflicts;
+  for (const ConflictRule& cr : m.ConflictRules()) {
+    uint64_t lfrom = 0;
+    uint64_t lto = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if ((cr.from & gbit[i]) != 0) {
+        lfrom |= uint64_t{1} << i;
+      }
+      if ((cr.to & gbit[i]) != 0) {
+        lto |= uint64_t{1} << i;
+      }
+    }
+    if (lfrom != 0 && lto != 0) {
+      local_conflicts.push_back(ConflictRule{.from = lfrom, .to = lto});
+    }
+  }
+
   const bool complete = ::tinylamb::cascades::EnumerateHypergraphPairs(
-      n, hyper_edges, {}, max_pairs, [&](uint64_t s1, uint64_t /*s2*/) {
+      n, hyper_edges, local_conflicts, max_pairs,
+      [&](uint64_t s1, uint64_t /*s2*/) {
         if (hit_cap()) {
           return false;
         }

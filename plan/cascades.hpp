@@ -186,6 +186,21 @@ struct ConjunctInfo {
   std::vector<std::string> relations;
 };
 
+// DPhyp (Moerkotte & Neumann 2008) hyperedge and conflict-rule (TES/SES)
+// primitives for connected subgraph-complement pair enumeration.
+struct HyperEdge {
+  uint64_t left{0};
+  uint64_t right{0};
+  [[nodiscard]] uint64_t Full() const noexcept { return left | right; }
+};
+
+struct ConflictRule {
+  // If a join's combined subset intersects `from`, then `to` must be completely
+  // contained within that join's combined subset (Moerkotte-Neumann CD-C).
+  uint64_t from{0};
+  uint64_t to{0};
+};
+
 class Memo {
  public:
   static constexpr size_t kDefaultExpressionCap = 4096;
@@ -309,6 +324,12 @@ class Memo {
   [[nodiscard]] const std::vector<uint64_t>& ConjunctMasks() const {
     return conjunct_masks_;
   }
+  void SetConflictRules(std::vector<ConflictRule> rules) {
+    conflict_rules_ = std::move(rules);
+  }
+  [[nodiscard]] const std::vector<ConflictRule>& ConflictRules() const {
+    return conflict_rules_;
+  }
   void Dump(std::ostream& out) const;
   [[nodiscard]] Expression ScanFilterFor(const Group& group) const;
   [[nodiscard]] Expression JoinConditionFor(const Group& left,
@@ -327,6 +348,7 @@ class Memo {
   std::vector<Expression> conjuncts_;
   std::vector<uint64_t> conjunct_masks_;
   std::vector<uint8_t> conjunct_root_only_;
+  std::vector<ConflictRule> conflict_rules_;
   std::vector<GroupId> touched_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
   std::unordered_map<std::string, std::vector<std::vector<std::string>>>
@@ -841,21 +863,6 @@ class SearchEngine {
   bool branch_and_bound_active_{false};
   size_t pruned_branches_{0};
   size_t rule_failure_count_{0};
-};
-
-// DPhyp (Moerkotte & Neumann 2008) hyperedge and conflict-rule (TES/SES)
-// primitives for connected subgraph-complement pair enumeration.
-struct HyperEdge {
-  uint64_t left{0};
-  uint64_t right{0};
-  [[nodiscard]] uint64_t Full() const noexcept { return left | right; }
-};
-
-struct ConflictRule {
-  // If a join's combined subset intersects `from`, then `to` must be completely
-  // contained within that join's combined subset (Moerkotte-Neumann CD-C).
-  uint64_t from{0};
-  uint64_t to{0};
 };
 
 // Enumerate connected (S1, S2) bipartitions of `full = (1ULL << n) - 1` (for
