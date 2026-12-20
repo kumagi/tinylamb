@@ -3205,6 +3205,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   auto best = search.Optimize(root, props, *impl, rctx);
   log_prof("search.Optimize");
   if (!best) {
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     return Status::kNotImplemented;
   }
   if (best->plan != nullptr) {
