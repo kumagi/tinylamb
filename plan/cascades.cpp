@@ -1869,6 +1869,36 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   for (size_t i = 0; i < n; ++i) {
     gbit[i] = m.RelationMask({rels[i]});
   }
+  const size_t max_pairs = n <= 8 ? 2048 : (n <= 12 ? 256 : 64);
+
+  // Build local hyperedges (both binary edges from adjacency and n-ary
+  // hyperedges from multi-relation conjuncts) for DPhyp enumeration.
+  std::vector<HyperEdge> hyper_edges;
+  for (size_t a = 0; a < n; ++a) {
+    const uint64_t nb = m.NeighborBits(gbit[a], within);
+    for (size_t b = a + 1; b < n; ++b) {
+      if ((nb & gbit[b]) != 0) {
+        hyper_edges.push_back(
+            HyperEdge{.left = uint64_t{1} << a, .right = uint64_t{1} << b});
+      }
+    }
+  }
+  for (const uint64_t cm : m.ConjunctMasks()) {
+    if (cm == 0 || (cm & within) != cm || std::popcount(cm) < 3) {
+      continue;
+    }
+    uint64_t loc = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if ((cm & gbit[i]) != 0) {
+        loc |= uint64_t{1} << i;
+      }
+    }
+    if (std::popcount(loc) >= 3) {
+      const uint64_t first = loc & (~loc + 1);
+      hyper_edges.push_back(HyperEdge{.left = first, .right = loc & ~first});
+    }
+  }
+
   if (!connected) {
     const bool prune = m.HasBinarySpanningGraph();
     const uint64_t lim = uint64_t{1} << n;
@@ -1885,69 +1915,20 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
         ++em;
       }
     }
+    commute();
     return;
   }
-  std::array<uint64_t, 64> adj{};
-  for (size_t a = 0; a < n; ++a) {
-    const uint64_t nb = m.NeighborBits(gbit[a], within);
-    for (size_t b = a + 1; b < n; ++b) {
-      if ((nb & gbit[b]) != 0) {
-        adj[a] |= uint64_t{1} << b;
-        adj[b] |= uint64_t{1} << a;
-      }
-    }
-  }
-  const auto expand = [&](uint64_t bits) {
-    uint64_t out = 0;
-    for (; bits != 0; bits &= bits - 1) {
-      out |= adj[static_cast<size_t>(std::countr_zero(bits))];
-    }
-    return out;
-  };
-  struct Frame {
-    uint64_t s, f;
-    bool emit;
-  };
-  std::vector<Frame> stack;
-  stack.reserve(n * 2);
-  stack.push_back({1, 0, true});
-  const uint64_t full = (uint64_t{1} << n) - 1;
-  const size_t max_pairs = n <= 8 ? 2048 : (n <= 12 ? 256 : 64);
-  size_t emitted = 0;
-  while (!stack.empty() && emitted < max_pairs && !hit_cap()) {
-    const Frame fr = stack.back();
-    stack.pop_back();
-    const uint64_t r = full & ~fr.s;
-    if (r == 0) {
-      continue;
-    }
-    const uint64_t src = fr.f != 0 ? fr.f : r;
-    uint64_t comp = src & (~src + 1);
-    for (uint64_t bfs = comp; bfs != 0; comp |= bfs) {
-      bfs = expand(bfs) & r & ~comp;
-    }
-    if ((fr.f & ~comp) != 0) {
-      continue;
-    }
-    if (fr.emit && comp == r) {
-      EmitBipartition(m, g, rels, fr.s);
-      if (++emitted >= max_pairs || hit_cap()) {
-        break;
-      }
-    }
-    const uint64_t frontier = expand(fr.s) & r & ~fr.f;
-    if (frontier == 0) {
-      continue;
-    }
-    const uint64_t forced = fr.f != 0 ? (frontier & (r & ~comp)) : 0;
-    const uint64_t pick = forced != 0 ? forced : frontier;
-    const uint64_t v = pick & (~pick + 1);
-    if (forced == 0) {
-      stack.push_back({fr.s, fr.f | v, false});
-    }
-    if ((fr.s | v) != full) {
-      stack.push_back({fr.s | v, fr.f, true});
-    }
+
+  const bool complete = ::tinylamb::cascades::EnumerateHypergraphPairs(
+      n, hyper_edges, {}, max_pairs, [&](uint64_t s1, uint64_t /*s2*/) {
+        if (hit_cap()) {
+          return false;
+        }
+        EmitBipartition(m, g, rels, s1);
+        return true;
+      });
+  if (!complete) {
+    m.MarkJoinEnumerationDegraded();
   }
   commute();
 }
@@ -4328,6 +4309,155 @@ const RuleSet& RuleSet::Default() {
     return built;
   }();
   return rules;
+}
+
+bool EnumerateHypergraphPairs(
+    size_t n, const std::vector<HyperEdge>& edges,
+    const std::vector<ConflictRule>& conflict_rules, size_t max_pairs,
+    const std::function<bool(uint64_t, uint64_t)>& on_pair) {
+  if (n < 2 || n >= 64) {
+    return true;
+  }
+  const uint64_t full = (uint64_t{1} << n) - 1;
+  std::array<uint64_t, 64> bin_adj{};
+  std::vector<HyperEdge> hyper_edges;
+  for (const HyperEdge& he : edges) {
+    const uint64_t u = he.left & full;
+    const uint64_t v = he.right & full;
+    if (u == 0 || v == 0 || (u & v) != 0) {
+      continue;
+    }
+    if (std::popcount(u) == 1 && std::popcount(v) == 1) {
+      const size_t a = static_cast<size_t>(std::countr_zero(u));
+      const size_t b = static_cast<size_t>(std::countr_zero(v));
+      bin_adj[a] |= v;
+      bin_adj[b] |= u;
+    } else {
+      hyper_edges.push_back(HyperEdge{.left = u, .right = v});
+    }
+  }
+  auto is_connected_subset = [&](uint64_t s) -> bool {
+    if (s == 0) {
+      return false;
+    }
+    if (std::popcount(s) == 1) {
+      return true;
+    }
+    uint64_t comp = s & (~s + 1);
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      uint64_t next = 0;
+      for (uint64_t bits = comp; bits != 0; bits &= bits - 1) {
+        next |= bin_adj[static_cast<size_t>(std::countr_zero(bits))];
+      }
+      next &= (s & ~comp);
+      if (next != 0) {
+        comp |= next;
+        progress = true;
+      }
+      for (const HyperEdge& he : hyper_edges) {
+        const uint64_t fm = he.Full();
+        if ((fm & s) != fm) {
+          continue;
+        }
+        if ((fm & comp) != 0 && (fm & ~comp) != 0) {
+          comp |= fm;
+          progress = true;
+        }
+      }
+    }
+    return comp == s;
+  };
+  auto edge_spans = [&](uint64_t s1, uint64_t s2) -> bool {
+    for (uint64_t bits = s1; bits != 0; bits &= bits - 1) {
+      if ((bin_adj[static_cast<size_t>(std::countr_zero(bits))] & s2) != 0) {
+        return true;
+      }
+    }
+    const uint64_t both = s1 | s2;
+    for (const HyperEdge& he : hyper_edges) {
+      const uint64_t fm = he.Full();
+      if ((fm & both) == fm && (fm & s1) != 0 && (fm & s2) != 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto satisfies_conflicts = [&](uint64_t s1, uint64_t s2) -> bool {
+    const uint64_t both = s1 | s2;
+    for (const ConflictRule& cr : conflict_rules) {
+      if ((s1 & cr.from) != 0 && (s1 & cr.to) != cr.to) {
+        return false;
+      }
+      if ((s2 & cr.from) != 0 && (s2 & cr.to) != cr.to) {
+        return false;
+      }
+      if ((both & cr.from) != 0 && (both & cr.to) != cr.to) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto neighbors = [&](uint64_t s, uint64_t forbidden) -> uint64_t {
+    uint64_t nb = 0;
+    for (uint64_t bits = s; bits != 0; bits &= bits - 1) {
+      nb |= bin_adj[static_cast<size_t>(std::countr_zero(bits))];
+    }
+    nb &= ~(s | forbidden);
+    for (const HyperEdge& he : hyper_edges) {
+      const uint64_t fm = he.Full();
+      if ((fm & s) != 0 && (fm & forbidden) == 0) {
+        const uint64_t rem = fm & ~s;
+        if (rem != 0) {
+          nb |= (rem & (~rem + 1));
+        }
+      }
+    }
+    return nb & full;
+  };
+
+  size_t emitted = 0;
+  bool truncated = false;
+  std::function<void(uint64_t, uint64_t)> enum_csg = [&](uint64_t s1,
+                                                         uint64_t forbidden) {
+    if (truncated) {
+      return;
+    }
+    const uint64_t s2 = full & ~s1;
+    if (s2 != 0 && is_connected_subset(s1) && is_connected_subset(s2) &&
+        edge_spans(s1, s2) && satisfies_conflicts(s1, s2)) {
+      if (emitted >= max_pairs || !on_pair(s1, s2)) {
+        truncated = true;
+        return;
+      }
+      ++emitted;
+    }
+    const uint64_t nb = neighbors(s1, forbidden);
+    if (nb == 0) {
+      return;
+    }
+    std::vector<uint64_t> nbits;
+    for (uint64_t b = nb; b != 0; b &= b - 1) {
+      nbits.push_back(b & (~b + 1));
+    }
+    const uint64_t next_forb = forbidden | nb;
+    const size_t k = nbits.size();
+    const uint64_t sub_lim = k < 20 ? (uint64_t{1} << k) : (uint64_t{1} << 20);
+    for (uint64_t mask = 1; mask < sub_lim && !truncated; ++mask) {
+      uint64_t add = 0;
+      for (size_t i = 0; i < k && i < 20; ++i) {
+        if (((mask >> i) & 1U) != 0) {
+          add |= nbits[i];
+        }
+      }
+      if ((s1 | add) != full) {
+        enum_csg(s1 | add, next_forb);
+      }
+    }
+  };
+  enum_csg(uint64_t{1}, uint64_t{1});
+  return !truncated;
 }
 
 }  // namespace tinylamb::cascades

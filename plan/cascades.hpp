@@ -305,6 +305,9 @@ class Memo {
     return found == relation_rows_.end() ? 1.0 : found->second;
   }
 
+  [[nodiscard]] const std::vector<uint64_t>& ConjunctMasks() const {
+    return conjunct_masks_;
+  }
   void Dump(std::ostream& out) const;
   [[nodiscard]] Expression ScanFilterFor(const Group& group) const;
   [[nodiscard]] Expression JoinConditionFor(const Group& left,
@@ -838,6 +841,30 @@ class SearchEngine {
   size_t pruned_branches_{0};
   size_t rule_failure_count_{0};
 };
+
+// DPhyp (Moerkotte & Neumann 2008) hyperedge and conflict-rule (TES/SES)
+// primitives for connected subgraph-complement pair enumeration.
+struct HyperEdge {
+  uint64_t left{0};
+  uint64_t right{0};
+  [[nodiscard]] uint64_t Full() const noexcept { return left | right; }
+};
+
+struct ConflictRule {
+  // If a join's combined subset intersects `from`, then `to` must be completely
+  // contained within that join's combined subset (Moerkotte-Neumann CD-C).
+  uint64_t from{0};
+  uint64_t to{0};
+};
+
+// Enumerate connected (S1, S2) bipartitions of `full = (1ULL << n) - 1` (for
+// 2 <= n <= 63) connected by at least one hyperedge and satisfying all
+// conflict rules. Invokes `on_pair(s1, s2)` up to `max_pairs`; returns false
+// if truncated by `max_pairs`.
+bool EnumerateHypergraphPairs(
+    size_t n, const std::vector<HyperEdge>& edges,
+    const std::vector<ConflictRule>& conflict_rules, size_t max_pairs,
+    const std::function<bool(uint64_t, uint64_t)>& on_pair);
 
 bool IsStrictOnRelations(const Expression& expr,
                          const std::vector<std::string>& relations);

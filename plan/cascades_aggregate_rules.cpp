@@ -337,6 +337,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   TVec pre_tgts, fin_tgts;
   size_t pidx = 0;
+  bool has_sum = false;
   for (const NE& t : expr.target_list) {
     if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
       fin_tgts.push_back(t);
@@ -346,14 +347,16 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     const auto& a = t.expression->AsAggregateExpression();
-    // Partial SUM can overflow on unmatched keys.
     if (a.Distinct() || !SimpleAgg(a) ||
         (a.GetType() != AT::kCount && a.GetType() != AT::kMin &&
-         a.GetType() != AT::kMax) ||
+         a.GetType() != AT::kMax && a.GetType() != AT::kSum) ||
         (a.Child() && !IsCol(a.Child()) &&
          !SafePlannerExpression(m, a.Child())) ||
         !CollectSchemas(t.expression, &req, /*allow_star=*/true)) {
       return;
+    }
+    if (a.GetType() == AT::kSum) {
+      has_sum = true;
     }
     Str synth = "$pre_agg_" + IntegerToString(pidx++);
     pre_tgts.emplace_back(synth, CloneAggregate(a, false));
@@ -374,6 +377,26 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     if (Tagged(m, sid, "eager_pre_agg:") || !AllIn(req, sr)) {
       return;
     }
+    const bool is_left_outer =
+        (j.operation == Op::kOuterJoin && j.join_type == 0);
+    if (is_left_outer) {
+      // Only push onto the preserved left side (side == 0) when the right side
+      // is unique on the join keys (so every left row survives with exact
+      // multiplicity 1, making COUNT/MIN/MAX/SUM including INT64 100% exact).
+      if (side != 0) {
+        return;
+      }
+      StrSet right_keys;
+      for (const auto& p : eqs) {
+        right_keys.insert(p.second.ToString());
+      }
+      if (!m.Get(oid).logical_properties.IsUniqueOn(right_keys)) {
+        return;
+      }
+    } else if (has_sum) {
+      // Partial SUM on an inner join could overflow on unmatched keys.
+      return;
+    }
     StrSet seen, kstrs;
     std::vector<Col> pkeys;
     std::vector<Expr> pgrp, nn;
@@ -392,7 +415,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const auto& lp = m.Get(sid).logical_properties;
     auto add_eq = [&](const auto& p) {
       const Col& col = side == 0 ? p.first : p.second;
-      if (!lp.IsNotNull(col.ToString())) {
+      if (!is_left_outer && !lp.IsNotNull(col.ToString())) {
         nn.push_back(UnaryExpressionExp(ColumnValueExp(col),
                                         UnaryOperation::kIsNotNull));
       }
@@ -415,13 +438,26 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                   .target_list = pre_tgts,
                   .grouping_sets = std::move(pgrp)},
                  {in_id, sid}, true);
-    b.Emit(WithChild(
-        expr,
-        DeriveSideJoin(b, m.Get(in_id).relations, "eager_agg_join:", side,
-                       pre_agg, oid, j.predicate, {in_id}),
-        fin_tgts));
+    if (is_left_outer) {
+      const GId outer_j =
+          b.Derive(m.Get(in_id).relations,
+                   "eager_agg_join:" + GroupIdsTag({pre_agg, oid}) +
+                       (*j.predicate)->ToString(),
+                   {.operation = Op::kOuterJoin,
+                    .children = {pre_agg, oid},
+                    .predicate = j.predicate,
+                    .join_type = 0},
+                   {in_id}, false);
+      b.Emit(WithChild(expr, outer_j, fin_tgts));
+    } else {
+      b.Emit(WithChild(
+          expr,
+          DeriveSideJoin(b, m.Get(in_id).relations, "eager_agg_join:", side,
+                         pre_agg, oid, j.predicate, {in_id}),
+          fin_tgts));
+    }
   };
-  ForEachOp<true>(m, in_id, Op::kJoin, 2, [&](const LE& j) {
+  auto visit_join = [&](const LE& j) {
     if (!SafePlannerExpression(m, *j.predicate)) {
       return;
     }
@@ -445,7 +481,9 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       try_side(j, 0, lv, lr, eqs);
       try_side(j, 1, rv, rr, eqs);
     }
-  });
+  };
+  ForEachOp<true>(m, in_id, Op::kJoin, 2, visit_join);
+  ForEachOp<true>(m, in_id, Op::kOuterJoin, 2, visit_join);
 }
 
 bool HasDisjointUnionTag(const std::vector<Col>& gkeys, const StrVec& ucols,

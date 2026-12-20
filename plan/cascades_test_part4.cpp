@@ -3903,4 +3903,88 @@ TEST(CascadesTest, Phase102GeneralDependentJoinUnnestingRulesAndMarkSingle) {
   }
 }
 
+TEST(CascadesTest, DPhypConflictRulesAndEagerAggSumOverLeftOuterJoin) {
+  // 1. DPhyp hypergraph + conflict rule (TES/SES): 3-relation chain a - b - c
+  //    with conflict rule {b} -> {a} (e.g. a LEFT JOIN b) forbids splitting {b,
+  //    c} away from {a}.
+  {
+    const std::vector<HyperEdge> edges = {
+        HyperEdge{.left = 0b001, .right = 0b010},
+        HyperEdge{.left = 0b010, .right = 0b100},
+    };
+    const std::vector<ConflictRule> rules = {
+        ConflictRule{.from = 0b010, .to = 0b001},
+    };
+    std::vector<std::pair<uint64_t, uint64_t>> pairs;
+    const bool complete = EnumerateHypergraphPairs(
+        3, edges, rules, 64, [&](uint64_t s1, uint64_t s2) {
+          pairs.emplace_back(s1, s2);
+          return true;
+        });
+    EXPECT_TRUE(complete);
+    // Only ({a,b}, {c}) = (0b011, 0b100) satisfies {b}->{a}; ({a}, {b,c}) is
+    // forbidden because s2={b,c} intersects {b} without containing {a}.
+    ASSERT_EQ(pairs.size(), 1U);
+    EXPECT_EQ(pairs[0].first, 0b011U);
+    EXPECT_EQ(pairs[0].second, 0b100U);
+  }
+
+  // 2. EagerAggOverJoin: SUM(INT64) pushed onto preserved left side of LEFT
+  //    OUTER JOIN when right join key is unique, and refused when not unique.
+  {
+    auto run_eager_sum = [&](bool right_unique) {
+      Memo memo;
+      (void)memo.Build({"fact", "dim"});
+      memo.SetTableSchemas(
+          {{"fact", Schema("fact", {Column("g", ValueType::kInt64),
+                                    Column("fk", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)})},
+           {"dim", Schema("dim", {Column("pk", ValueType::kInt64)})}});
+      if (right_unique) {
+        memo.SetTableUniqueKeys({{"dim", {{"pk"}}}});
+      }
+      const GroupId gf = memo.EnsureGroup({"fact"});
+      const GroupId gd = memo.EnsureGroup({"dim"});
+      const GroupId gj = memo.EnsureDerivedGroup({"fact", "dim"}, "loj");
+      memo.AddExpression(gj, LogicalExpression{
+                                 .operation = LogicalOperator::kOuterJoin,
+                                 .children = {gf, gd},
+                                 .predicate = BinaryExpressionExp(
+                                     ColumnValueExp(ColumnName("fact", "fk")),
+                                     BinaryOperation::kEquals,
+                                     ColumnValueExp(ColumnName("dim", "pk"))),
+                                 .join_type = 0,  // LEFT
+                             });
+      const GroupId root = memo.EnsureDerivedGroup({"fact", "dim"}, "agg_top");
+      memo.AddExpression(
+          root,
+          LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gj},
+              .target_list = {{"g", ColumnValueExp(ColumnName("fact", "g"))},
+                              {"s",
+                               AggregateExpressionExp(
+                                   AggregationType::kSum,
+                                   ColumnValueExp(ColumnName("fact", "v")))}},
+              .grouping_sets = {ColumnValueExp(ColumnName("fact", "g"))},
+          });
+      SearchEngine eng(memo, RuleSet::Default());
+      eng.Explore(root);
+      bool found_eager = false;
+      for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+        if (e.operation == LogicalOperator::kAggregation &&
+            e.children.size() == 1 &&
+            eng.GetMemo()
+                .Get(e.children[0])
+                .tag.starts_with("eager_agg_join:")) {
+          found_eager = true;
+        }
+      }
+      return found_eager;
+    };
+    EXPECT_TRUE(run_eager_sum(true));
+    EXPECT_FALSE(run_eager_sum(false));
+  }
+}
+
 }  // namespace tinylamb::cascades
