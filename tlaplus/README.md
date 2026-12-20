@@ -8,6 +8,7 @@ TLA+ による設計モデル。
 | `MvccGc.tla` | MVCC 版チェーン GC（`GarbageCollectVersions`）と読者スナップショット捕捉（TXN-002）・`durable_lsn` 保持（[lock order](../docs/lock_order.md)） |
 | `OolBlobGc.tla` | Out-of-line ブロブ GC（`CollectOutOfLineGarbage`）の heap→MVCC TOCTOU 対策・`gc_cutoff_epoch`・チェックポイント先行公開・ピン保護 |
 | `WalV9.tla` | WAL v9 の `kValueChunk` / `kValueSeal`・チェックポイントアンカー・セグメント回収・クラッシュリカバリ（[WAL format](../docs/wal_format.md)） |
+| `LambHashBuild.tla` | [LambIR P3a](../docs/ir/74-lambir.md) のハッシュ構築完了・退避・公開・探索と実行世代 |
 | `FlockExchange.tla` | Flock 分散シャッフルの `SetTopology` 同期・`ChannelKey{attempt, channel}` 試行フェンス・全ランク `END` 完了（`cloud/flock/`） |
 | `S3Wal.tla` 〜 `ManifestGc.tla` | Primary + S3 構成の WAL/GC/分岐/退避モデル（下の「Primary + S3 のモデル」節を参照） |
 
@@ -217,3 +218,34 @@ snap より後に追記されたコミットがこの穴を通る。
 | `flock_bug_no_attempt_fence` | `FlockExchange.tla` | 違反 | `NoAttemptContamination` |
 | `flock_bug_stale_topology` | `FlockExchange.tla` | 違反 | `TopologyReadyBeforeQuery` |
 | `flock_bug_partial_ack` | `FlockExchange.tla` | 違反 | `ShuffleConservation` |
+
+## LambHashBuild.tla とハッシュ構築の公開（P3a）
+
+[PipelineGraph::Verify](../executor/detail/pipeline/pipeline_ir.cpp) が書き手と探索側の状態と結果番号を照合済みの等値ハッシュ結合を一つ扱う。
+ワーカーごとに 0 行か 1 行を割り当て、行をワーカー番号で識別する。2 ワーカーの全 4 通りを各世代で選び直す。
+空の構築側にも同じ公開手順が必要になる。
+
+1. `Return` と `JoinWorkers` が全ワーカーの終了と成功を確認し、結果 2（`kDone`）を確定する。退避の書き込み待ちはシンクに残り得る。
+2. [OocHashBuildSink](../executor/detail/pipeline/ooc_hash_join_sink.cpp) の `Combine` で常駐行と退避待ちを集める。最終化中の予算不足でも `Spill` が常駐行を退避待ちへ移す。`FinishBucket` で読み出せる区画が確定し、退避待ちが空になれば `Finalize` が成功できる。
+3. `Publish` が結果 3（`kReady`）を一度だけ公開する。ワーカー、統合、退避、最終化の失敗と、公開直前までに実行側が確認したキャンセルは公開を阻止する。
+4. `Probe` は直列・並列の探索と多重度準備の共通の読み取り許可を表す。`Reenter` は同じ領域の再実行ごとに新しい `OocHashJoinContext` を使う。`published` は検査用の履歴で、前の実行が公開した行を保存しても新しい実行の読み取り権限にはならない。
+
+正常系は 2 世代で安全性とデッドロックの有無を検査する。`EventuallyFinished` は、実行可能な遷移を永遠に先送りしないという弱公平性の下で、最後の世代も探索・失敗・キャンセルのいずれかに到達することを表す。
+キャンセル後のワーカー停止と合流は一つの操作にまとめた。C++ のメモリ順序、退避データの符号化やバイト数、L1a の再計画と世代をまたぐハッシュ表の再利用は扱わない。
+
+| 設定 | 検査する変更 | 期待する結果 |
+|---|---|---|
+| `hashbuild_design` | 上記の公開手順 | 全条件が成立 |
+| `hashbuild_bug_early_done` | 一部のワーカーが終了した時点で完了とする | `DoneAfterSuccess` 違反 |
+| `hashbuild_bug_failed_worker` | ワーカーの失敗を無視する | `DoneAfterSuccess` 違反 |
+| `hashbuild_bug_lost_spill` | 未確定の退避区画を残して最終化する | `CompleteImage` 違反 |
+| `hashbuild_bug_cancel` | 最終化後のキャンセルを無視して公開する | `NoFailedPublication` 違反 |
+| `hashbuild_bug_early_publish` | 統合だけで公開を許す | `FinalizedBeforeReady` 違反 |
+| `hashbuild_bug_duplicate` | 同じ世代で二度の公開を許す | `PublishedOnce` 違反 |
+| `hashbuild_bug_early_read` | 最終化済みなら公開前でも読む | `ReadyBeforeProbe` 違反 |
+| `hashbuild_bug_stale` | 前回の公開で今回の読み取りを許す | `SameGeneration` 違反 |
+
+```sh
+cd tlaplus
+./run.sh hashbuild_design hashbuild_bug_lost_spill hashbuild_bug_stale
+```

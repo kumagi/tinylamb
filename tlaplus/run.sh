@@ -33,6 +33,9 @@ declare -A EXPECT=(
   [mvccgc_design]=pass [mvccgc_bug_empty_snap]=fail [mvccgc_bug_undurable]=fail
   [oolgc_design]=pass [oolgc_bug_pre_scan_only]=fail [oolgc_bug_no_cutoff_epoch]=fail [oolgc_bug_unlink_before_ckpt]=fail [oolgc_bug_ignore_pins]=fail
   [walv9_design]=pass [walv9_bug_no_seal]=fail [walv9_bug_seal_mismatch]=fail [walv9_bug_recycle_early]=fail
+  [hashbuild_design]=pass [hashbuild_bug_early_done]=fail [hashbuild_bug_failed_worker]=fail
+  [hashbuild_bug_lost_spill]=fail [hashbuild_bug_cancel]=fail [hashbuild_bug_early_publish]=fail
+  [hashbuild_bug_duplicate]=fail [hashbuild_bug_early_read]=fail [hashbuild_bug_stale]=fail
   [flock_design]=pass [flock_bug_no_attempt_fence]=fail [flock_bug_stale_topology]=fail [flock_bug_partial_ack]=fail
 )
 # config -> invariant the README promises to trip (fail configs only; configs
@@ -59,6 +62,9 @@ declare -A EXPECT_INV=(
   [mvccgc_bug_empty_snap]=SnapshotConsistent [mvccgc_bug_undurable]=UndurableChainRetained
   [oolgc_bug_pre_scan_only]=LiveBlobsExist [oolgc_bug_no_cutoff_epoch]=LiveBlobsExist [oolgc_bug_unlink_before_ckpt]=CkptBlobsExist [oolgc_bug_ignore_pins]=PinnedSegsExist
   [walv9_bug_no_seal]=CommittedBlobsIntact [walv9_bug_seal_mismatch]=CommittedBlobsIntact [walv9_bug_recycle_early]=CommittedBlobsIntact
+  [hashbuild_bug_early_done]=DoneAfterSuccess [hashbuild_bug_failed_worker]=DoneAfterSuccess [hashbuild_bug_lost_spill]=CompleteImage
+  [hashbuild_bug_cancel]=NoFailedPublication [hashbuild_bug_early_publish]=FinalizedBeforeReady [hashbuild_bug_duplicate]=PublishedOnce
+  [hashbuild_bug_early_read]=ReadyBeforeProbe [hashbuild_bug_stale]=SameGeneration
   [flock_bug_no_attempt_fence]=NoAttemptContamination [flock_bug_stale_topology]=TopologyReadyBeforeQuery [flock_bug_partial_ack]=ShuffleConservation
 )
 # config name prefix -> module
@@ -77,6 +83,7 @@ module_for() {
     mvccgc_*) echo MvccGc.tla ;;
     oolgc_*) echo OolBlobGc.tla ;;
     walv9_*) echo WalV9.tla ;;
+    hashbuild_*) echo LambHashBuild.tla ;;
     flock_*) echo FlockExchange.tla ;;
     *) echo TxSpill.tla ;;
   esac
@@ -98,6 +105,9 @@ ORDER=(current current_harm bug_record bug_record_harm fixed bug_stale bug_gen b
   mvccgc_design mvccgc_bug_empty_snap mvccgc_bug_undurable
   oolgc_design oolgc_bug_pre_scan_only oolgc_bug_no_cutoff_epoch oolgc_bug_unlink_before_ckpt oolgc_bug_ignore_pins
   walv9_design walv9_bug_no_seal walv9_bug_seal_mismatch walv9_bug_recycle_early
+  hashbuild_design hashbuild_bug_early_done hashbuild_bug_failed_worker
+  hashbuild_bug_lost_spill hashbuild_bug_cancel hashbuild_bug_early_publish
+  hashbuild_bug_duplicate hashbuild_bug_early_read hashbuild_bug_stale
   flock_design flock_bug_no_attempt_fence flock_bug_stale_topology flock_bug_partial_ack)
 TARGETS=("${@:-${ORDER[@]}}")
 mkdir -p out || { echo "cannot create output directory: out" >&2; exit 2; }
