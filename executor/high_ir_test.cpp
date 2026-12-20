@@ -469,6 +469,57 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
     EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
 }
 
+TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("d", ValueType::kDouble)});
+  auto cast = [](bool safe) {
+    return CastExpressionExp(ColumnValueExp("t.d"), "INT64", safe);
+  };
+  std::vector<NamedExpression> outputs{
+      {"safe", cast(true)},
+      {"neg", UnaryExpressionExp(cast(true), UnaryOperation::kMinus)},
+      {"bits", UnaryExpressionExp(cast(true), UnaryOperation::kBitwiseNot)},
+      {"strict", cast(false)}};
+  const auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{Row({Value(2.5)})}),
+      outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& graph = stage->items.front().program;
+  EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{1, 2, 3, 4}));
+  EXPECT_EQ(graph.code.size(), 5U);
+  ProjectOp project(outputs, schema, {}, stage);
+  DataChunk input(schema), bad(schema);
+  input.Append(Row({Value(-2.5)}));
+  input.Append(Row({Value()}));
+  bad.Append(Row({Value(1e100)}));
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  bool exhausted = false;
+
+  for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
+    DataChunk result;
+    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t row = 0; row < input.Size(); ++row)
+      for (size_t col = 0; col < outputs.size(); ++col) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, expected,
+            outputs[col].expression->TryEvaluate(input.RowAt(row), schema));
+        EXPECT_EQ(result.RowAt(row)[col], expected);
+      }
+    const auto expected =
+        outputs.back().expression->TryEvaluate(bad.RowAt(0), schema);
+    ASSERT_FALSE(expected.HasValue());
+    EXPECT_EQ(project.Process(context, bad, &result, &exhausted).GetCode(),
+              expected.GetStatus().GetCode());
+    EXPECT_TRUE(result.Empty());
+  }
+  if (JitInt64Kernels::Available())
+    EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+}
+
 TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
   using enum BinaryOperation;
   const Schema schema("t", {Column("a", ValueType::kInt64)});

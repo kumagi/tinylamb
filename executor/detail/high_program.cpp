@@ -385,8 +385,8 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   program.outputs.reserve(items.size());
   // First-use order preserves the evaluation point of each eager operation.
   // Never commute operands, even for nominally commutative operations.
-  using Key = std::tuple<LambScalar::Kind, ValueType, BinaryOperation, uint32_t,
-                         uint32_t>;
+  using Key = std::tuple<LambScalar::Kind, ValueType, BinaryOperation,
+                         UnaryOperation, uint32_t, uint32_t>;
   std::map<Key, uint32_t> definitions;
   std::map<size_t, uint32_t> columns;
   std::vector<uint32_t> ids;
@@ -423,10 +423,13 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         if (inst.kind == kBinary) {
           inst.lhs = ids[inst.lhs];
           inst.rhs = ids[inst.rhs];
+        } else if (LambScalar::EagerNumericUnary(inst)) {
+          inst.lhs = ids[inst.lhs];
         } else if (inst.kind != kNull) {
           return {};
         }
-        const Key key{inst.kind, inst.type, inst.op, inst.lhs, inst.rhs};
+        const Key key{inst.kind,  inst.type, inst.op,
+                      inst.unary, inst.lhs,  inst.rhs};
         auto [it, fresh] = definitions.try_emplace(key, program.code.size());
         if (!fresh) {
           ids.push_back(it->second);

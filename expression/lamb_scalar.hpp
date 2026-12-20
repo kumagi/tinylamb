@@ -131,6 +131,9 @@ struct LambScalar {
   [[nodiscard]] static bool IsCast(Kind kind) noexcept {
     return kind == Kind::kCast || kind == Kind::kSafeCast;
   }
+  [[nodiscard]] static bool EagerNumericUnary(const Inst& inst) noexcept {
+    return IsCast(inst.kind) || (inst.kind == Kind::kUnary && !Predicate(inst));
+  }
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
     using enum ValueType;
     return (from == kVarChar && (to == kInt64 || to == kDouble)) ||
@@ -663,7 +666,8 @@ struct LambScalar {
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
-          code.back().kind != Kind::kBinary)
+          (code.back().kind != Kind::kBinary &&
+           !EagerNumericUnary(code.back())))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
@@ -679,6 +683,10 @@ struct LambScalar {
         if (inst.kind == Kind::kInput || inst.kind == Kind::kLiteral ||
             inst.kind == Kind::kNull)
           continue;
+        if (EagerNumericUnary(inst)) {
+          live[inst.lhs] = true;
+          continue;
+        }
         using enum BinaryOperation;
         if (inst.kind != Kind::kBinary ||
             (inst.op != kAdd && inst.op != kSubtract && inst.op != kMultiply &&

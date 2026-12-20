@@ -83,7 +83,7 @@
 
 [ProjectionReplay](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `ordered` と `from_first_failure` は、出力ごとに初めて必要になった定義を順に連結する場合を扱う。再利用だけの出力は空の定義群となる。同じ論理行・命令で同じエラーを観測することを前提に、先に失敗を見つけた行より前を省き、各出力の末尾まで命令を再実行しても、列順で最初に発生するエラーを返すことを示した。`crossed_failures` は行順で即時報告すると別の列のエラーになる反例である。
 
-[InterpretStageRows](../../executor/detail/pipeline/pipeline_ops.cpp) の対象は、`LambProjectionStage::Merge` が初出順に構築した四則演算の DAG に限る。`HighProgramTest.SharedNumericRootsReplayInProjectionOrder` は先の出力の乗算オーバーフローと後の出力のゼロ除算を異なる行で起こし、入力選択の重複、NULL、同一結果の再利用も検査する。定義群の構築そのもの、マスク、SAFE、揮発性、外部状態、致命的失敗はこの定理では検証していない。
+[InterpretStageRows](../../executor/detail/pipeline/pipeline_ops.cpp) の対象は、`LambProjectionStage::Merge` が初出順に構築した数値演算の DAG に限る。`HighProgramTest.SharedNumericCastsPreserveRecoveryAndUnaryIdentity` は通常変換と SAFE_CAST、符号反転とビット反転の識別を AST と照合する。`HighProgramTest.SharedNumericRootsReplayInProjectionOrder` は先の出力の乗算オーバーフローと後の出力のゼロ除算を異なる行で起こし、入力選択の重複、NULL、同一結果の再利用も検査する。定義群の構築そのもの、マスク、SAFE、揮発性、外部状態、致命的失敗はこの定理では検証していない。
 
 ### W0 で固定する数値回帰
 
