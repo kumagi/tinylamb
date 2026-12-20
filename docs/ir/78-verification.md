@@ -79,6 +79,12 @@
 | LN-17 | 固定幅復号は開始ビットの剰余から必要な読取長を導き、両ビット順で値と境界を保つ。 | バイト境界から詰めた幅 57・58・60 は最大 8 バイト、59・61・62・63 は位置により 9 バイト。最終要素も検査する。 |
 | LN-18 | prefix sum の予約区間が重複・欠落・溢れなく出力を覆い、SWC 排出と AMAC の残件処理が多重度と要求順を保つ。 | 空バケット、偏り、端数、yield と再開、宛先変更。並行時の所有権は TL-02・05 で補う。 |
 
+### LN-08 の先行検証　数値射影のエラー順
+
+[ProjectionReplay](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `ordered` と `from_first_failure` は、出力ごとに初めて必要になった定義を順に連結する場合を扱う。再利用だけの出力は空の定義群となる。同じ論理行・命令で同じエラーを観測することを前提に、先に失敗を見つけた行より前を省き、各出力の末尾まで命令を再実行しても、列順で最初に発生するエラーを返すことを示した。`crossed_failures` は行順で即時報告すると別の列のエラーになる反例である。
+
+[InterpretStageRows](../../executor/detail/pipeline/pipeline_ops.cpp) の対象は、`LambProjectionStage::Merge` が初出順に構築した四則演算の DAG に限る。`HighProgramTest.SharedNumericRootsReplayInProjectionOrder` は先の出力の乗算オーバーフローと後の出力のゼロ除算を異なる行で起こし、入力選択の重複、NULL、同一結果の再利用も検査する。定義群の構築そのもの、マスク、SAFE、揮発性、外部状態、致命的失敗はこの定理では検証していない。
+
 ### W0 で固定する数値回帰
 
 - `M = INT64_MAX` とする。`[M, 1, -1]` の SUM は M になる。64 bit で失った値を後から拡幅する実装を拒否する。

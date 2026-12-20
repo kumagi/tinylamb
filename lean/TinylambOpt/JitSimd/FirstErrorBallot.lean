@@ -235,4 +235,85 @@ theorem and_active_error_ballot (base w : Nat) (left : Nat → LeftResult)
   cases h : left (base+i) <;> cases h' : right (base+i) <;>
     simp [rowFirst, sequentialAnd,live,errs,h,h',leftFailure,needsRight,List.range_succ]
 
+/-! ## LN-08. Ordered replay of eager projection results
+
+Each output contributes its newly defined operations in first-use order.
+A repeated root contributes an empty group. The error function returns the
+same observation on repeated evaluation of a logical row and definition.
+This excludes volatile operations, masked branches and fatal runtime errors.
+The result may encode row, instruction and SQL error together. -/
+namespace ProjectionReplay
+
+variable {E : Type}
+
+/-- First error of an ordered group of definitions across logical rows. -/
+def scan (err : Nat → Nat → Option E) (rows defs : List Nat) : Option E :=
+  rows.findSome? fun row => defs.findSome? (err row)
+
+/-- InterpretStageRows replays each growing prefix and skips repeated roots. -/
+def replay (err : Nat → Nat → Option E) (rows prior : List Nat) :
+    List (List Nat) → Option E
+  | [] => none
+  | [] :: more => replay err rows prior more
+  | (op :: ops) :: more =>
+    let combined := prior ++ (op :: ops)
+    (scan err rows combined).or (replay err rows combined more)
+
+/-- Already successful definitions cannot change a later column's error. -/
+theorem extend (err : Nat → Nat → Option E) (rows prior next : List Nat)
+    (ok : scan err rows prior = none) :
+    scan err rows (prior ++ next) = scan err rows next := by
+  apply findSome_congr
+  intro row hr
+  rw [List.findSome?_append, List.findSome?_eq_none_iff.mp ok row hr]
+  rfl
+
+/-- Prefix replay gives the same first error as output-major evaluation. -/
+theorem ordered (err : Nat → Nat → Option E) (rows prior : List Nat)
+    (groups : List (List Nat)) (ok : scan err rows prior = none) :
+    replay err rows prior groups = groups.findSome? (scan err rows) := by
+  induction groups generalizing prior with
+  | nil => rfl
+  | cons group more ih =>
+    rw [List.findSome?_cons]
+    cases group with
+    | nil =>
+      have empty : scan err rows [] = none :=
+        List.findSome?_eq_none_iff.mpr fun _ _ => rfl
+      rw [replay, empty]
+      exact ih prior ok
+    | cons op ops =>
+      rw [replay]
+      have step := extend err rows prior (op :: ops) ok
+      cases h : scan err rows (op :: ops) with
+      | some e => rw [step, h]; rfl
+      | none =>
+        rw [step, h]
+        exact ih _ (step.trans h)
+
+/-- Successful rows before the first failing lane can be omitted even if a
+later lane fails in an earlier output. This is the interpreter replay cut. -/
+theorem from_first_failure (err : Nat → Nat → Option E) (passed remaining : List Nat)
+    (groups : List (List Nat))
+    (ok : ∀ defs ∈ groups, scan err passed defs = none) :
+    replay err remaining [] groups =
+      groups.findSome? (scan err (passed ++ remaining)) := by
+  rw [ordered err remaining [] groups
+    (List.findSome?_eq_none_iff.mpr fun _ _ => rfl)]
+  apply findSome_congr
+  intro defs hd
+  have h := ok defs hd
+  unfold scan at *
+  rw [List.findSome?_append, h]
+  rfl
+
+/-- Direct row-major reporting would select the later output on row zero.
+The earlier output's failure on row one must be reported instead. -/
+theorem crossed_failures :
+    let err := fun row op : Nat => if row + op = 1 then some op else none
+    scan err [0, 1] [0, 1] = some 1 ∧
+    replay err [0, 1] [] [[0], [], [1]] = some 0 := by decide
+
+end ProjectionReplay
+
 end TinylambOpt.FirstErrorBallot
