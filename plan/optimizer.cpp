@@ -2800,8 +2800,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         need_root_sel = true;
         continue;
       }
-      need_root_sel =
-          need_root_sel || rels.size() == 1 || TouchesAny(rels, opaque);
+      need_root_sel = need_root_sel || TouchesAny(rels, opaque);
       conjs.push_back({c, {rels.begin(), rels.end()}});
     }
     for (const CrossEq& eq :

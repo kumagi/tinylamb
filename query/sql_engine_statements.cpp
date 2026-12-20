@@ -604,6 +604,36 @@ class PlannedExplainExecutor final : public ExecutorBase {
     if (info.rule_name != "relational_ir") {
       out << "\n" << pad << "Estimated rows: rows~" << rows_;
     }
+    if (info.local_cost.has_value() || info.cumulative_cost.has_value()) {
+      out << "\n" << pad << "Cost:";
+      if (info.local_cost.has_value()) {
+        out << " local=" << *info.local_cost;
+      }
+      if (info.cumulative_cost.has_value()) {
+        out << " cumulative=" << *info.cumulative_cost;
+      }
+    }
+    if (info.memo_groups.has_value() || info.consumed_steps.has_value()) {
+      out << "\n" << pad << "Search:";
+      if (info.memo_groups.has_value()) {
+        out << " groups=" << *info.memo_groups;
+      }
+      if (info.pruned_branches.has_value()) {
+        out << " pruned=" << *info.pruned_branches;
+      }
+      if (info.consumed_steps.has_value()) {
+        out << " steps=" << *info.consumed_steps;
+      }
+      if (info.step_budget.has_value()) {
+        out << "/" << *info.step_budget;
+      }
+      if (info.query_complexity_score.has_value()) {
+        out << " complexity=" << *info.query_complexity_score;
+      }
+      if (!info.truncation_reason.empty()) {
+        out << " truncated=" << info.truncation_reason;
+      }
+    }
     if (!info.fallback_reason.empty()) {
       out << "\n" << pad << "Optimizer fallback: " << info.fallback_reason;
     }

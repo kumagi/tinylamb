@@ -3538,7 +3538,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
              {"except_all", LO::kExceptAll, SO::kExceptAll},
          })) {
       add(
-          name, Pat::Op(lo, {d::Any(), d::Any()}),
+          name, Pat::Op(lo, {}),
           [lo, so](const RA& a) {
             return a.le.operation == lo ? ImplSetOp(so, a) : Alts{};
           },

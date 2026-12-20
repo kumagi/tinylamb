@@ -7572,16 +7572,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
           rg::any_of(cte.Sources(),
                      [](const SelSrc& s) { return s.query != nullptr; });
-      if (outer_has_setops) {
-        return !cte_has_setops && kv.second <= 4;
-      }
-      if (cte_is_grouped_or_agg) {
-        return kv.second <= (any_setop ? 4U : (has_where_subquery ? 2U : 1U));
-      }
-      if (cte_has_setops) {
-        return kv.second <= 1;
-      }
-      return has_where_subquery && kv.second <= 2;
+      // Phase 1C: inline single-reference non-recursive CTEs only (multi-ref
+      // CTE inline vs materialize is decided by cost in Phase 5D).
+      return kv.second <= 1 && !cte_has_setops;
     });
     if (all_small_refs) {
       unordered_map<string, shared_ptr<SelStmt>> resolved_with;
@@ -7697,12 +7690,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           auto tcopy = make_shared<SetOperationTree>(*orig_tree);
           if (tcopy->first) {
             tcopy->first = make_shared<SelStmt>(*tcopy->first);
-            self(self, tcopy->first.get(), env);
+            self(self, tcopy->first.get(), *active_env);
           }
           for (auto& br : tcopy->branches) {
             if (br) {
               br = make_shared<SelStmt>(*br);
-              self(self, br.get(), env);
+              self(self, br.get(), *active_env);
             }
           }
           target->SetSetOperationTree(std::move(tcopy));
@@ -7733,12 +7726,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       if (ready_env.size() == resolved_with.size()) {
         SelStmt cand = sel;
+        cand.ClearWithQueries();
         inline_stmt(inline_stmt, &cand, ready_env);
         unordered_map<string, size_t> remaining_refs;
         sr::CountCteReferencesInStatement(cand, cte_names, &remaining_refs);
         if (rg::all_of(remaining_refs,
                        [](const auto& kv) { return kv.second == 0; })) {
-          cand.ClearWithQueries();
           sel = std::move(cand);
           if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
             (void)DecorrelateGroupedSubqueries(&sel, ctx);
