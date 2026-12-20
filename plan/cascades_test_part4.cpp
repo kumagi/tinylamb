@@ -3396,4 +3396,107 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, UniqueNotNullAndRequiredOrderingEnforcerAndLimitOverrideBB) {
+  // 1. Nullable UNIQUE must not become a candidate key, while NOT NULL UNIQUE
+  //    must be collected in DeriveLogicalProperties.
+  {
+    Memo memo;
+    Column nullable_u("u_null", ValueType::kInt64,
+                      Constraint(Constraint::kUnique));
+    Column notnull_u("u_nn", ValueType::kInt64,
+                     Constraint(Constraint::kUnique));
+    notnull_u.SetNotNull(true);
+    Schema sc("u_tbl", {nullable_u, notnull_u});
+    memo.SetTableSchemas({{"u_tbl", sc}});
+    const GroupId g = memo.Build({"u_tbl"}, {});
+    memo.DeriveLogicalProperties(g);
+    const auto& lp = memo.Get(g).logical_properties;
+    EXPECT_FALSE(lp.IsUniqueOn({"u_tbl.u_null"}));
+    EXPECT_TRUE(lp.IsUniqueOn({"u_tbl.u_nn"}));
+  }
+
+  // 2. ordering_required=true materializes a SortPlan enforcer on unordered
+  //    candidates and compares against naturally ordered candidates.
+  {
+    Schema sc("t", {Column("k", ValueType::kInt64)});
+    Plan unordered = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId root = memo.Build({"t"}, {});
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      return {PlanAlternative{
+          .plan = unordered, .local_cost = 10.0, .estimated_rows = 100.0}};
+    };
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "k")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    const RuleSet empty_rules;
+    SearchEngine engine(memo, empty_rules);
+    auto best = engine.Optimize(root, req, impl, RuleContext{});
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kSort);
+    EXPECT_GT(best->cost, 10.0);
+    EXPECT_GT(engine.QueryComplexityScore(), 0U);
+  }
+}
+
+TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
+  Memo memo;
+  const GroupId a = memo.Build({"a", "b"}, {});
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+  (void)a;
+
+  // Uncorrelated kApply(a, b) with predicate a.k = b.k -> kJoin.
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k")));
+  const GroupId root = memo.EnsureDerivedGroup({"a", "b"}, "test_apply");
+  memo.AddExpression(root, LogicalExpression{
+                               .operation = LogicalOperator::kApply,
+                               .children = {ga, gb},
+                               .predicate = pred,
+                           });
+  SearchEngine engine(memo, RuleSet::Default());
+  engine.Explore(root);
+  const auto& exprs = engine.GetMemo().Get(root).expressions;
+  EXPECT_TRUE(std::ranges::any_of(exprs, [](const LogicalExpression& e) {
+    return e.operation == LogicalOperator::kJoin;
+  }));
+
+  // Correlated kApply where inner group filter references outer 'a' must stay
+  // kApply and not become kJoin.
+  Memo corr_memo;
+  (void)corr_memo.Build({"a", "b"}, {});
+  const GroupId cga = corr_memo.EnsureGroup({"a"});
+  const GroupId cgb = corr_memo.EnsureDerivedGroup({"b"}, "corr_inner");
+  corr_memo.Get(cgb).filter = pred;
+  corr_memo.AddExpression(cgb, LogicalExpression{
+                                   .operation = LogicalOperator::kScan,
+                                   .table = "b",
+                               });
+  const GroupId croot =
+      corr_memo.EnsureDerivedGroup({"a", "b"}, "test_corr_apply");
+  corr_memo.AddExpression(croot, LogicalExpression{
+                                     .operation = LogicalOperator::kApply,
+                                     .children = {cga, cgb},
+                                 });
+  RuleSet only_apply;
+  for (const auto& r : RuleSet::Default().Rules()) {
+    if (r.Name() == "apply_decorrelate_to_join") {
+      only_apply.Add(r);
+    }
+  }
+  SearchEngine corr_engine(corr_memo, only_apply);
+  corr_engine.Explore(croot);
+  const auto& cexprs = corr_engine.GetMemo().Get(croot).expressions;
+  EXPECT_FALSE(std::ranges::any_of(cexprs, [](const LogicalExpression& e) {
+    return e.operation == LogicalOperator::kJoin ||
+           e.operation == LogicalOperator::kCrossJoin;
+  }));
+}
+
 }  // namespace tinylamb::cascades

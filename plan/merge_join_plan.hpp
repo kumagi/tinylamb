@@ -45,6 +45,11 @@ class MergeJoinPlan final : public PlanBase {
                ? Collation::kNone
                : left_->OrderCollation();
   }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)
+               ? Collation::kNone
+               : left_->OrderCollationAt(key_index);
+  }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
     return DependsOnSnapshotProof() ||
            (left_ != nullptr &&

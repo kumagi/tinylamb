@@ -572,7 +572,9 @@ struct PhysicalProperties {
   std::vector<ColumnName> ordering;
   std::vector<bool> sort_ascending{};
   std::vector<std::optional<bool>> sort_nulls_first{};
+  std::vector<std::string> sort_collations{};
   std::string collation{};
+  bool ordering_required{false};
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};
   bool distinct{false};
@@ -729,12 +731,18 @@ class SearchEngine {
     return effective_step_budget_ != 0 ? effective_step_budget_ : step_budget_;
   }
   [[nodiscard]] size_t ConsumedSteps() const { return steps_; }
+  [[nodiscard]] size_t QueryComplexityScore() const {
+    return query_complexity_score_;
+  }
   [[nodiscard]] std::string TruncationReason() const;
   [[nodiscard]] bool BudgetExhausted() const { return budget_exhausted_; }
   [[nodiscard]] bool ExploreLimitReached() const {
     return explore_limit_reached_;
   }
-  void SetOptimizeStepLimit(size_t limit) { optimize_step_limit_ = limit; }
+  void SetOptimizeStepLimit(size_t limit) {
+    optimize_step_limit_ = limit;
+    explicit_optimize_limit_ = (limit != 0);
+  }
   [[nodiscard]] bool OptimizeLimitReached() const {
     return optimize_limit_reached_;
   }
@@ -794,10 +802,12 @@ class SearchEngine {
   bool rule_stats_{false};
   size_t step_budget_{0};
   size_t effective_step_budget_{0};
+  size_t query_complexity_score_{0};
   size_t steps_{0};
   bool budget_exhausted_{false};
   bool explore_limit_reached_{false};
   size_t optimize_step_limit_{0};
+  bool explicit_optimize_limit_{false};
   size_t optimize_steps_{0};
   bool optimize_limit_reached_{false};
   std::optional<bool> branch_and_bound_override_{};

@@ -831,7 +831,7 @@ class SelectStatement : public Statement {
     for (const std::string& table : from_clause_) {
       str(table);
     }
-    for (const SelectSource& src : sources_) {
+    auto emit_src = [&](auto& self, const SelectSource& src) -> void {
       str(src.table);
       str(src.alias);
       s << "q=";
@@ -842,7 +842,11 @@ class SelectStatement : public Statement {
       str(src.offset_alias);
       s << src.is_lateral << src.from_nested_join;
       if (!src.nested_sources.empty()) {
-        s << "[nested:" << src.nested_sources.size() << "]";
+        s << "[nested:" << src.nested_sources.size() << ":";
+        for (const SelectSource& nested : src.nested_sources) {
+          self(self, nested);
+        }
+        s << "]";
       }
       s << ';';
       for (const std::string& col : src.using_columns) {
@@ -850,6 +854,9 @@ class SelectStatement : public Statement {
       }
       stmt_detail::DumpOptionalSample(src.sample, s);
       s << ';';
+    };
+    for (const SelectSource& src : sources_) {
+      emit_src(emit_src, src);
     }
     s << "where;";
     emit_e(where_clause_);

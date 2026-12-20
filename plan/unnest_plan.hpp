@@ -59,6 +59,10 @@ class UnnestPlan final : public PlanBase {
                : child_rows * 10;
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] const Expression& UnnestExpr() const noexcept {
     return unnest_expr_;
   }

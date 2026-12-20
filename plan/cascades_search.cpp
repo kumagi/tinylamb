@@ -40,6 +40,7 @@
 #include "expression/unary_expression.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/sort_plan.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -188,7 +189,9 @@ void ClearOrdering(PP& p) {
   p.ordering.clear();
   p.sort_ascending.clear();
   p.sort_nulls_first.clear();
+  p.sort_collations.clear();
   p.collation.clear();
+  p.ordering_required = false;
 }
 size_t CappedLimit(size_t off, size_t cnt, size_t outer) {
   const size_t eff = std::min(cnt, outer);
@@ -217,6 +220,9 @@ std::string FormatProps(const PP& p) {
       if (const auto nf = p.sort_nulls_first[i]; nf.has_value()) {
         out += *nf ? " NULLS FIRST" : " NULLS LAST";
       }
+    }
+    if (i < p.sort_collations.size() && !p.sort_collations[i].empty()) {
+      out.append(" COLLATE ").append(p.sort_collations[i]);
     }
   }
   out += "], limit_hint=";
@@ -571,6 +577,11 @@ void Memo::DeriveLogicalProperties(GroupId group) {
                                      : col.Name().ToString();
         if (col.GetConstraint().ctype == Constraint::kPrimaryKey) {
           pk.insert(name);
+        } else if (col.GetConstraint().ctype == Constraint::kUnique &&
+                   col.IsNotNull()) {
+          // Only NOT NULL UNIQUE guarantees row uniqueness for DISTINCT
+          // elision; nullable UNIQUE columns permit multiple NULLs in SQL.
+          push_ck(StrSet{name});
         }
         if (col.IsNotNull()) {
           props.not_null_columns.insert(name);
@@ -887,10 +898,17 @@ std::string PhysicalProperties::Key() const {
     k += i >= sort_ascending.size() || sort_ascending[i] ? 'a' : 'd';
     k += has_nf ? ':' : '=';
     k += nf.has_value() ? (*nf ? 'f' : 'l') : '?';
+    if (i < sort_collations.size() && !sort_collations[i].empty()) {
+      k += ':';
+      esc(sort_collations[i]);
+    }
   }
   if (!collation.empty()) {
     k += "|col:";
     esc(collation);
+  }
+  if (ordering_required) {
+    k += "|ordreq:1";
   }
   k += "|lim:";
   AppendInteger(k, limit_hint);
@@ -1039,9 +1057,36 @@ bool ImplementationRuleSet::Contains(std::string_view name) const {
 }
 
 bool SatisfiesOrderingCollation(const Plan& plan, const PP& req) {
-  return plan != nullptr &&
-         (plan->OrderCollation() == Collation::kCaseInsensitive) ==
-             (CollationFromName(req.collation) == Collation::kCaseInsensitive);
+  if (plan == nullptr) {
+    return false;
+  }
+  const bool fallback_ci =
+      CollationFromName(req.collation) == Collation::kCaseInsensitive;
+  if (!req.sort_collations.empty()) {
+    const size_t n = std::max(req.ordering.size(), req.sort_collations.size());
+    for (size_t i = 0; i < n; ++i) {
+      const bool want_ci =
+          (i < req.sort_collations.size() && !req.sort_collations[i].empty())
+              ? (CollationFromName(req.sort_collations[i]) ==
+                 Collation::kCaseInsensitive)
+              : fallback_ci;
+      if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
+          want_ci) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (req.ordering.size() > 1) {
+    for (size_t i = 0; i < req.ordering.size(); ++i) {
+      if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
+          fallback_ci) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return (plan->OrderCollation() == Collation::kCaseInsensitive) == fallback_ci;
 }
 
 void AttachPlanExplainInfo(PlanAlternative& alt, const PP& req,
@@ -1242,32 +1287,53 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
                                                const Implement& impl,
                                                const RuleContext& context) {
   branch_and_bound_active_ = branch_and_bound_override_.value_or(false);
+  const size_t rels = memo_.RelationCount();
+  size_t join_ops = 0;
+  size_t complex_ops = 0;
+  size_t apply_ops = 0;
+  for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
+    for (const LE& expr : memo_.Get(gid).expressions) {
+      if (expr.operation == LO::kJoin || expr.operation == LO::kCrossJoin) {
+        ++join_ops;
+      }
+      if (expr.operation == LO::kApply) {
+        ++apply_ops;
+      }
+      if (OneOf(expr.operation, LO::kAggregation, LO::kWindow, LO::kSort,
+                LO::kTopN, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin,
+                LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
+                LO::kExcept, LO::kExceptAll, LO::kApply)) {
+        ++complex_ops;
+      }
+    }
+  }
+  query_complexity_score_ =
+      rels + join_ops + (complex_ops * 2) + (apply_ops * 3);
   if (step_budget_ != 0) {
     effective_step_budget_ = step_budget_;
   } else {
     // 2C complexity-proportional search budget: small queries get a compact
-    // budget; multi-join/agg/window queries scale up to kMaxExploreRuleSteps.
-    const size_t rels = memo_.RelationCount();
-    size_t complex_ops = 0;
-    for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
-      for (const LE& expr : memo_.Get(gid).expressions) {
-        if (OneOf(expr.operation, LO::kAggregation, LO::kWindow, LO::kSort,
-                  LO::kTopN, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin,
-                  LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
-                  LO::kExcept, LO::kExceptAll, LO::kApply)) {
-          ++complex_ops;
-        }
-      }
-    }
+    // budget; multi-join/agg/window/correlated queries scale up to
+    // kMaxExploreRuleSteps, and physical evaluation scales under the same
+    // policy while preserving headroom.
     size_t dyn = 4096;
-    if (rels >= 5 || complex_ops >= 4) {
+    if (rels >= 5 || query_complexity_score_ >= 12) {
       dyn = kMaxExploreRuleSteps;
-    } else if (rels >= 3 || complex_ops >= 2) {
+    } else if (rels >= 3 || query_complexity_score_ >= 6) {
       dyn = 65536;
-    } else if (rels == 2 || complex_ops >= 1) {
+    } else if (rels == 2 || query_complexity_score_ >= 3) {
       dyn = 16384;
     }
     effective_step_budget_ = std::min(dyn, kMaxExploreRuleSteps);
+  }
+  if (!explicit_optimize_limit_) {
+    // Unify physical optimization budget with the complexity-derived explore
+    // budget, reserving headroom for physical candidate evaluation.
+    const size_t phys_floor = 4096;
+    const size_t scaled = effective_step_budget_ <= kMaxSize / 2
+                              ? effective_step_budget_ * 2
+                              : kDefaultMaxOptSteps;
+    optimize_step_limit_ = std::clamp(scaled, phys_floor, kDefaultMaxOptSteps);
   }
   const bool prof =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
@@ -1591,7 +1657,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                 continue;
               }
               const double acc = alt.child_cost_override.value_or(ccost);
-              const double cost = acc + alt.local_cost;
+              double cost = acc + alt.local_cost;
               double score = cost;
               if (need_ord && (!alt.plan->IsOrderedBy(req_ord, req_asc,
                                                       props.sort_nulls_first) ||
@@ -1601,9 +1667,38 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                                         : 0.0;
                 const MemoryBudget sb = EffectiveMemoryBudget(
                     ctx, alt.plan->GetSchema(), size_t{64} << 20, 64);
-                score +=
+                const double sort_cost =
                     (rows * std::log2(std::max(2.0, rows))) +
                     EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sb);
+                if (props.ordering_required) {
+                  std::vector<SortKey> enforcer_keys;
+                  enforcer_keys.reserve(req_ord.size());
+                  const Collation fb_coll = CollationFromName(props.collation);
+                  for (size_t ki = 0; ki < req_ord.size(); ++ki) {
+                    const bool asc_k = ki < req_asc.size() ? req_asc[ki] : true;
+                    const std::optional<bool> nf_k =
+                        ki < props.sort_nulls_first.size()
+                            ? props.sort_nulls_first[ki]
+                            : std::nullopt;
+                    const Collation ck =
+                        (ki < props.sort_collations.size() &&
+                         !props.sort_collations[ki].empty())
+                            ? CollationFromName(props.sort_collations[ki])
+                            : fb_coll;
+                    enforcer_keys.push_back(
+                        SortKey{req_ord[ki], asc_k, nf_k, ck});
+                  }
+                  SortMemoryPolicy mp;
+                  mp.memory_budget_bytes =
+                      EffectiveOperatorMemoryBudgetBytes(ctx, size_t{64} << 20);
+                  mp.estimated_row_bytes = EffectiveEstimatedRowBytes(
+                      ctx, alt.plan->GetSchema(), 64);
+                  alt.plan = MakeSortPlan(std::move(alt.plan),
+                                          std::move(enforcer_keys), rows, mp);
+                  alt.local_cost += sort_cost;
+                  cost += sort_cost;
+                }
+                score += sort_cost;
               }
               if (!std::isfinite(cost) || !std::isfinite(score)) {
                 continue;
@@ -1633,6 +1728,21 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
   }
   if (is_root && best_alt) {
     AttachPlanExplainInfo(*best_alt, props, ctx);
+    if (best && best->plan) {
+      PlanExplainInfo info = best->plan->ExplainInfo();
+      info.local_cost = best_alt->local_cost;
+      info.cumulative_cost = best->cost;
+      info.memo_groups = memo_.GroupCount();
+      info.pruned_branches = pruned_branches_;
+      info.consumed_steps = steps_;
+      info.step_budget = effective_step_budget_;
+      info.truncation_reason = TruncationReason();
+      best->plan->SetExplainInfo(std::move(info));
+      if (budget_exhausted_ || explore_limit_reached_ ||
+          optimize_limit_reached_) {
+        best->plan->MarkSearchIncomplete();
+      }
+    }
   }
   optimizing_.erase(key);
   if (any_cycle) {

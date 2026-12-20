@@ -2578,10 +2578,13 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
     }
     wrap(has_agg ? "aggregation" : "projection",
-         has_agg ? LE{.operation = Op::kAggregation,
-                      .target_list = proj_items,
-                      .grouping_sets = q.grouping_keys_}
-                 : LE{.operation = Op::kProjection, .target_list = proj_items});
+         has_agg
+             ? LE{.operation = Op::kAggregation,
+                  .predicate = q.having_ ? std::optional<Expression>(q.having_)
+                                         : std::nullopt,
+                  .target_list = proj_items,
+                  .grouping_sets = q.grouping_keys_}
+             : LE{.operation = Op::kProjection, .target_list = proj_items});
     if (q.distinct_ && !hid_semi) {
       wrap("distinct", {.operation = Op::kDistinct});
     }

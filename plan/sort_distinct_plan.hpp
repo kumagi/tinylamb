@@ -49,6 +49,10 @@ class SortDistinctPlan final : public PlanBase {
     return child_->IsOrderedBy(expressions, ascending, nulls_first);
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] Collation OrderCollation() const override {
     return child_->OrderCollation();
   }

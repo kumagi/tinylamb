@@ -34,6 +34,13 @@ struct PlanExplainInfo {
   std::string provided_properties{};
   std::string applied_rules{};
   std::string fallback_reason{};
+  std::optional<double> local_cost{};
+  std::optional<double> cumulative_cost{};
+  std::optional<size_t> memo_groups{};
+  std::optional<size_t> pruned_branches{};
+  std::optional<size_t> consumed_steps{};
+  std::optional<size_t> step_budget{};
+  std::string truncation_reason{};
 };
 
 enum class PlanKind : uint8_t {
@@ -141,14 +148,31 @@ class PlanBase {
   [[nodiscard]] virtual Collation OrderCollation() const {
     return Collation::kNone;
   }
+  // Per-key collation for multi-key orderings (defaults to OrderCollation()).
+  [[nodiscard]] virtual Collation OrderCollationAt(size_t /*key_index*/) const {
+    return OrderCollation();
+  }
   // True when ordering was measured from stored layout (clustered full scan),
   // so costing does not treat it as a free early stop.
   [[nodiscard]] virtual bool OrderIsMeasured() const { return false; }
+  // Child plans for generic tree traversal (e.g., clustered-order dependency
+  // propagation and structural EXPLAIN inspection).
+  [[nodiscard]] virtual std::vector<const PlanBase*> PlanChildren() const {
+    return {};
+  }
   // True when this plan or a descendant relied on a revocable measured
   // clustered-order claim (folded LIMIT, order-consuming op on a clustered
   // scan) or a snapshot-level data proof.
   [[nodiscard]] virtual bool DependsOnClusteredOrder() const {
-    return OrderIsMeasured() || DependsOnSnapshotProof();
+    if (OrderIsMeasured() || DependsOnSnapshotProof()) {
+      return true;
+    }
+    for (const PlanBase* child : PlanChildren()) {
+      if (child != nullptr && child->DependsOnClusteredOrder()) {
+        return true;
+      }
+    }
+    return false;
   }
   // True when output is already capped to `limit_count` after `limit_offset`.
   [[nodiscard]] virtual bool EnforcesLimit(size_t /*limit_count*/,
@@ -169,6 +193,10 @@ class PlanBase {
   [[nodiscard]] bool DependsOnSnapshotProof() const {
     return depends_on_snapshot_proof_;
   }
+  // True when Cascades exploration stopped before exhausting the search space;
+  // callers must not treat the plan as an optimality-certified cache entry.
+  void MarkSearchIncomplete() { search_incomplete_ = true; }
+  [[nodiscard]] bool SearchIncomplete() const { return search_incomplete_; }
 
   virtual void Dump(std::ostream& o, int indent) const = 0;
   virtual void Explain(std::ostream& o, int indent) const;
@@ -201,6 +229,7 @@ class PlanBase {
  private:
   PlanExplainInfo explain_info_{};
   bool depends_on_snapshot_proof_{false};
+  bool search_incomplete_{false};
 };
 
 using Plan = std::shared_ptr<PlanBase>;

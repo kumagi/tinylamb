@@ -86,6 +86,10 @@ class SamplePlan final : public PlanBase {
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] const TableSampleSpec& Spec() const noexcept { return spec_; }
 
  private:

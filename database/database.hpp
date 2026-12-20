@@ -153,6 +153,15 @@ class Database final : public CatalogReader {
   Status RefreshStatistics(TransactionContext& ctx,
                            std::string_view schema_name);
 
+  // 3B statistics freshness tracking & coalesced Auto-ANALYZE.
+  void RecordTableDmlCommitted(std::string_view table_name,
+                               uint64_t mutated_rows);
+  [[nodiscard]] bool TableNeedsAutoAnalyze(std::string_view table_name) const;
+  [[nodiscard]] uint64_t TablePendingMutations(
+      std::string_view table_name) const;
+  Status RunAutoAnalyzeTable(std::string_view table_name);
+  size_t RunPendingAutoAnalyze(size_t max_tables = 4);
+
   StatusOr<bool> TableExists(TransactionContext& ctx,
                              std::string_view name) override;
   StatusOr<Table> GetTable(TransactionContext& ctx,
@@ -343,6 +352,25 @@ class Database final : public CatalogReader {
   bool TryAutoCompactTable(TransactionContext& ctx,
                            std::string_view schema_name,
                            bool refresh_statistics = false);
+
+  struct TableStatsFreshness {
+    page_id_t first_pid{0};
+    uint64_t analyzed_rows{0};
+    uint64_t committed_mutations{0};
+    uint64_t analyze_generation{0};
+    uint64_t layout_generation{0};
+    int64_t last_analyzed_ms{0};
+    int64_t next_retry_ms{0};
+    uint32_t consecutive_failures{0};
+    bool needs_auto_analyze{false};
+    bool in_flight{false};
+  };
+  void MarkTableStatsPublished(std::string_view canonical_name,
+                               page_id_t first_pid, uint64_t layout_generation,
+                               uint64_t rows);
+
+  mutable std::mutex stats_freshness_mu_;
+  std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
 
   std::unique_ptr<PageStorage> storage_;
 

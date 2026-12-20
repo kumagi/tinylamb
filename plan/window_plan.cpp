@@ -62,6 +62,26 @@ Schema BuildWindowSchema(const Schema& input,
   return {"", std::move(columns)};
 }
 
+TableStatistics BuildWindowStats(const Plan& child, const Schema& schema) {
+  if (!child) {
+    return plan_detail::MakeSchemaStats(schema, 0);
+  }
+  const TableStatistics& child_stats = child->GetStats();
+  const size_t rows = child->EmitRowCount();
+  std::vector<ColumnStats> cols;
+  cols.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    if (i < child_stats.Columns()) {
+      cols.push_back(child_stats.Column(i));
+    } else {
+      cols.emplace_back(schema.GetColumn(i).Type());
+    }
+  }
+  TableStatistics out(schema);
+  out.Assign(rows, std::move(cols));
+  return out;
+}
+
 }  // namespace
 
 WindowPlan::WindowPlan(Plan child, std::vector<NamedExpression> window_outputs,
@@ -70,8 +90,7 @@ WindowPlan::WindowPlan(Plan child, std::vector<NamedExpression> window_outputs,
       window_outputs_(std::move(window_outputs)),
       schema_(BuildWindowSchema(child_ ? child_->GetSchema() : Schema(),
                                 window_outputs_)),
-      stats_(plan_detail::MakeSchemaStats(schema_,
-                                          child_ ? child_->EmitRowCount() : 0)),
+      stats_(BuildWindowStats(child_, schema_)),
       memory_(memory) {}
 
 bool WindowPlan::CallsShareOnePartitionKey() const {

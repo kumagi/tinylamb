@@ -268,7 +268,7 @@ struct RuleBuilder {
   [[nodiscard]] GroupId Derive(const std::vector<std::string>& rels,
                                std::string_view tag, LogicalExpression e,
                                std::initializer_list<GroupId> forbid = {},
-                               bool inherit = false) const {
+                               bool inherit = true) const {
     const GroupId id = Has(e.children, kInvalidGroup)
                            ? kInvalidGroup
                            : m.EnsureDerivedGroup(rels, tag);
@@ -285,7 +285,7 @@ struct RuleBuilder {
                                   std::string_view pfx, GroupId c,
                                   const Expression& p,
                                   std::initializer_list<GroupId> forbid = {},
-                                  bool inherit = false) const {
+                                  bool inherit = true) const {
     return Derive(rels, std::string(pfx) + GroupIdsTag({c}) + p->ToString(),
                   MakeLE(LogicalOperator::kSelection, {c}, p), forbid, inherit);
   }

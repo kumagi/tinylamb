@@ -2222,7 +2222,7 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  return from_size == 1 && !s.GroupBy().empty() && !s.Having() &&
+  return from_size >= 1 && !s.GroupBy().empty() && !s.Having() &&
          !s.Qualify() && s.OrderBy().empty() && !s.HasLimit() && !s.Distinct();
 }
 
@@ -5328,6 +5328,24 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         BindHighInput(core_plan, std::move(*group), MakeGroupedBinder());
     return Executor{};
   }
+  // Phase 10.1a: for multi-table grouped queries matching the unified Memo
+  // shape, plan joins and aggregation together in one Cascades Memo before
+  // falling back to grouped_pipeline_lowering.
+  if (core.from_.size() >= 2 &&
+      IsSimpleGroupedMemoShape(select, core.from_.size()) &&
+      select.WithQueries().empty()) {
+    if (const StatusOr<Plan>& memo_core = optimize_core_once();
+        memo_core.HasValue()) {
+      auto grouped = Optimizer::OptimizeGrouping(
+          core, memo_core.Value(), select.GroupBy(), select.SelectList(), ctx,
+          core_opt_options);
+      if (grouped.HasValue()) {
+        return LowerAndWrap(std::move(grouped.Value()), ctx,
+                            capture_pipeline_explain_, MakeSubqueryExecutor(),
+                            &result_column_types_, &result_columns_);
+      }
+    }
+  }
   bool tried_grouped_pipeline = false;
   if (grouped_pipeline_enabled) {
     if (const StatusOr<Plan>& pipe_core = optimize_core_once();
@@ -5401,8 +5419,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return core_plan_or.GetStatus();
   }
   Plan core_plan = core_plan_or.Value();
-  if (core.samples_.empty() &&
-      IsSimpleGroupedMemoShape(select, core.from_.size())) {
+  if (IsSimpleGroupedMemoShape(select, core.from_.size())) {
     auto grouped =
         Optimizer::OptimizeGrouping(core, core_plan, select.GroupBy(),
                                     select.SelectList(), ctx, core_opt_options);
@@ -9924,8 +9941,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   const bool exact_only_select_cache =
       plan_cache_exact_only_ || multi_relation || !query.derived_plans_.empty();
-  const bool plan_uses_clustered_order =
-      plan->OrderIsMeasured() || plan->DependsOnClusteredOrder();
+  const bool plan_uses_clustered_order = plan->OrderIsMeasured() ||
+                                         plan->DependsOnClusteredOrder() ||
+                                         plan->SearchIncomplete();
   const bool can_cache_select_plan =
       !derived_plan_out && !plan_cache_fingerprint_.empty() &&
       !plan_uses_clustered_order && inherited_shared_ctes_.empty() &&

@@ -501,11 +501,9 @@ Plan BuildIndexScan(const Table& tbl, const Index& idx, const TS& st, Vals beg,
                                           std::move(end), asc, pred,
                                           std::move(order));
   }
-  Plan scan = make_shared<IndexScanPlan>(
+  return make_shared<IndexScanPlan>(
       tbl, idx, st, std::move(beg), std::move(end), asc, pred, std::move(order),
       req.require_row_position, req.wait_for_write_intent, limit_hint);
-  return idx.IsUnique() ? std::move(scan)
-                        : make_shared<IndexSkipScanPlan>(std::move(scan));
 }
 
 void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
@@ -2550,10 +2548,10 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
   }
   const double cap =
       std::min(in_rows, ToD(le.limit_count) + ToD(le.limit_offset));
-  // Lean proof: lean/TinylambOpt/OuterFetchTies.lean
-  // (sql_outer_fetch_ties_sound)
-  const double cost =
-      in_rows * std::log2(std::max(2.0, cap)) * (le.with_ties ? 1.05 : 1.0);
+  // WITH TIES sorts the full input in ooc_sort_distinct_sink; price it
+  // accordingly instead of using the bounded heap capacity.
+  const double sort_width = le.with_ties ? in_rows : cap;
+  const double cost = in_rows * std::log2(std::max(2.0, sort_width));
   return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
                                    le.limit_count, le.limit_offset,
                                    le.with_ties, le.prior_limit_offset),

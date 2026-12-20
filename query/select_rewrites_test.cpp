@@ -2583,6 +2583,29 @@ TEST_F(SelectRewritesTest,
     EXPECT_EQ(rows[0][1], Value(int64_t{1}));
     EXPECT_EQ(rows[0][2], Value(int64_t{1}));
   }
+
+  // R1 Fingerprint must recursively include nested_sources (distinct subtrees
+  // of the same size must not collide).
+  {
+    auto make_table = [](std::string name) {
+      SelectSource s;
+      s.table = std::move(name);
+      return s;
+    };
+    SelectStatement s1;
+    SelectStatement s2;
+    SelectSource nested1;
+    nested1.join_type = JoinType::kLeft;
+    nested1.from_nested_join = true;
+    nested1.nested_sources = {make_table("p03_b"), make_table("p03_c")};
+    SelectSource nested2;
+    nested2.join_type = JoinType::kLeft;
+    nested2.from_nested_join = true;
+    nested2.nested_sources = {make_table("p03_b"), make_table("p03_empty")};
+    s1.SetSources({make_table("p03_a"), std::move(nested1)});
+    s2.SetSources({make_table("p03_a"), std::move(nested2)});
+    EXPECT_NE(s1.Fingerprint(), s2.Fingerprint());
+  }
 }
 
 TEST_F(SelectRewritesTest,
@@ -2721,6 +2744,125 @@ TEST_F(SelectRewritesTest, TableSamplePreservesGroupByAndHaving) {
   ASSERT_EQ(grouped_rows.size(), 2U);
   EXPECT_EQ(grouped_rows[0], Value(int64_t{1}));
   EXPECT_EQ(grouped_rows[1], Value(int64_t{2}));
+
+  // R6 with QUALIFY, DISTINCT ON, and WITH TIES.
+  const auto qualify_rows = run_vals(
+      "SELECT k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY k) = 1 ORDER BY k");
+  ASSERT_EQ(qualify_rows.size(), 2U);
+  EXPECT_EQ(qualify_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(qualify_rows[1], Value(int64_t{2}));
+
+  const auto ties_rows = run_vals(
+      "SELECT k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "ORDER BY k LIMIT 1 WITH TIES");
+  ASSERT_EQ(ties_rows.size(), 2U);
+  EXPECT_EQ(ties_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(ties_rows[1], Value(int64_t{1}));
+}
+
+TEST_F(SelectRewritesTest, StaleIndexLookupRangeAndPostAnalyzeNanOrdering) {
+  for (const char* sql : {
+           "CREATE TABLE s2_l (k INT64, lo INT64, hi INT64);",
+           "CREATE TABLE s2_r (k INT64, v INT64);",
+           "CREATE INDEX idx_s2_r_kv ON s2_r (k, v);",
+           "INSERT INTO s2_l VALUES (1, 10, 20), (2, 10, 20);",
+           "INSERT INTO s2_r VALUES (1, 5), (1, 15), (1, 25), (2, 12);",
+           "CREATE TABLE s2_d (x DOUBLE);",
+           "CREATE INDEX idx_s2_d_x ON s2_d (x);",
+           "INSERT INTO s2_d VALUES (1.0), (2.0), (3.0);",
+           "ANALYZE s2_d;",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  // Same-transaction update makes idx_s2_r_kv stale; range residual must still
+  // be enforced by hash fallback.
+  {
+    TransactionContext rw = db_->BeginContext();
+    auto ins = engine_->Execute(rw, "INSERT INTO s2_r VALUES (1, 18), (1, 99)");
+    ASSERT_TRUE(ins.HasValue()) << engine_->LastError();
+    ins.Value().Drain();
+    ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+
+    auto q = engine_->Execute(
+        rw,
+        "SELECT s2_r.v FROM s2_l JOIN s2_r "
+        "ON s2_l.k = s2_r.k AND s2_r.v >= s2_l.lo AND s2_r.v <= s2_l.hi "
+        "ORDER BY s2_r.v");
+    ASSERT_TRUE(q.HasValue()) << engine_->LastError();
+    std::vector<int64_t> got;
+    Row row;
+    while (q.Value().Next(&row)) {
+      got.push_back(row[0].value.int_value);
+      row = Row();
+    }
+    ASSERT_EQ(q.Value().GetStatus(), Status::kSuccess);
+    EXPECT_EQ(got, (std::vector<int64_t>{12, 15, 18}));
+    ASSERT_EQ(rw.txn_.PreCommit(), Status::kSuccess);
+  }
+
+  // Insert NaN after ANALYZE on indexed DOUBLE column; ORDER BY must stay
+  // sound.
+  {
+    TransactionContext rw = db_->BeginContext();
+    auto ins =
+        engine_->Execute(rw, "INSERT INTO s2_d VALUES (CAST('NaN' AS DOUBLE))");
+    ASSERT_TRUE(ins.HasValue()) << engine_->LastError();
+    ins.Value().Drain();
+    ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rw.txn_.PreCommit(), Status::kSuccess);
+
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto q = engine_->Execute(ro, "SELECT x FROM s2_d ORDER BY x");
+    ASSERT_TRUE(q.HasValue()) << engine_->LastError();
+    std::vector<double> got;
+    Row row;
+    while (q.Value().Next(&row)) {
+      got.push_back(row[0].value.double_value);
+      row = Row();
+    }
+    ASSERT_EQ(q.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(got.size(), 4U);
+    EXPECT_TRUE(std::isnan(got[0]) || std::isnan(got[3]));
+  }
+}
+
+TEST_F(SelectRewritesTest, MultiTableGroupedSelectPlansInUnifiedMemo) {
+  for (const char* sql : {
+           "CREATE TABLE m10_a (k INT64, v INT64);",
+           "CREATE TABLE m10_b (k INT64, w INT64);",
+           "INSERT INTO m10_a VALUES (1, 10), (1, 20), (2, 30);",
+           "INSERT INTO m10_b VALUES (1, 5), (2, 7), (3, 9);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  auto r = engine_->Execute(ro,
+                            "SELECT m10_a.k, COUNT(*), SUM(m10_a.v) "
+                            "FROM m10_a JOIN m10_b ON m10_a.k = m10_b.k "
+                            "GROUP BY m10_a.k");
+  ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+  std::map<int64_t, std::pair<int64_t, int64_t>> got;
+  Row row;
+  while (r.Value().Next(&row)) {
+    got[row[0].value.int_value] = {row[1].value.int_value,
+                                   row[2].value.int_value};
+    row = Row();
+  }
+  ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(got.size(), 2U);
+  EXPECT_EQ(got[1], (std::pair<int64_t, int64_t>{2, 30}));
+  EXPECT_EQ(got[2], (std::pair<int64_t, int64_t>{1, 30}));
 }
 
 }  // namespace

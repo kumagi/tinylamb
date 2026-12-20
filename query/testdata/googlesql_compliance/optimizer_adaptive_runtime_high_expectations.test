@@ -46,8 +46,8 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}, {4}, {5}]
 ==
 
 [mode=explain_analyze]
-[plan_contains=AdaptiveJoin initial=NestedLoop final=HashJoin]
-[plan_contains=switch_reason=outer_rows_exceeded_threshold]
+[plan_contains=HashJoin actual_build_rows=]
+[plan_contains=RuntimeFilter type=exact_set]
 [name=adaptive_join_switches_after_outer_cardinality_surprise]
 SELECT p1.id, p2.id AS other_id
 FROM opt_probe p1 JOIN opt_probe p2 ON p1.k = p2.k

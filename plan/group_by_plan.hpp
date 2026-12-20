@@ -60,6 +60,10 @@ class GroupByPlan final : public PlanBase {
   }
   [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] const std::shared_ptr<const SelectStatement>& Statement()
       const {
     return statement_;

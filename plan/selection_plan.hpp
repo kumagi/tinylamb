@@ -70,6 +70,9 @@ class SelectionPlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return src_->OrderCollationAt(key_index);
+  }
   void Dump(std::ostream& o, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
 

@@ -93,6 +93,10 @@ class WindowPlan final : public PlanBase {
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
   [[nodiscard]] const Plan& GetSource() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ ? std::vector<const PlanBase*>{child_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] Collation OrderCollation() const override {
     if (SpillCapable() || child_ == nullptr) {
       return Collation::kNone;

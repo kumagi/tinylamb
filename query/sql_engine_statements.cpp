@@ -3869,7 +3869,7 @@ Status SqlEngine::ExplainDmlPlanOnly(Txn& ctx, const Statement& statement,
       }
       if (auto plan = OptimizeDmlSource(ctx, tname, std::move(where),
                                         AllColSelect(tname, schema), true,
-                                        nullptr, false)) {
+                                        nullptr, true)) {
         oss << "\n";
         plan.Value()->Explain(oss, 2);
       } else {

@@ -2323,7 +2323,6 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("deterministic_function_cse", Any(), R_DetCse);
-    a1("boolean_filter_pullup", lr(BO::kOr), R_FactorAnd);
     a1("abs_of_abs", fn(), R_AbsAbs);
     a1("canonicalize_boolean", ab(), R_CanonBool);
     a1("distribute_or_over_and_budgeted", lr(BO::kOr), R_DistOrAnd);

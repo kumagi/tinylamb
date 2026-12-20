@@ -39,6 +39,10 @@ class IndexSkipScanPlan final : public PlanBase {
     return inner_->GetStats();
   }
   [[nodiscard]] const Plan& GetSource() const { return inner_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return inner_ ? std::vector<const PlanBase*>{inner_.get()}
+                  : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] size_t AccessRowCount() const override {
     return inner_->AccessRowCount();
   }
