@@ -707,7 +707,8 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
   jc.tuple_index_ready = true;
 }
 
-void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
+void TryBuildTupleJoinIndex(OocHashJoinContext& jc, size_t mem_bytes,
+                            size_t budget) {
   const Spec& spec = jc.spec;
   if (jc.build_chunk.has_value() || jc.build_rows.empty() ||
       !JoinCtx::FitsTupleIndex(jc.build_rows.size()) || jc.any_null_safe ||
@@ -754,27 +755,46 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
     }
   }
   ooc::TupleRowLayout layout;
-  if (!layout.Initialize(bschema)) {
+  if (!layout.Initialize(bschema, spec.build_left)) {
     return;
   }
   ooc::TupleDataCollection collection(layout);
   DataChunk tmp(bschema, std::min<size_t>(jc.build_rows.size(), 1024));
-  for (const Row& r : jc.build_rows) {
+  // The optional tuple copy coexists with the row index. Charge its blocks
+  // (including positions) before appending, or retain the row implementation.
+  size_t reserved = 0;
+  ScopeExit rollback([&] {
+    if (reserved && jc.resident_grant_cache)
+      jc.resident_grant_cache->Release(reserved);
+  });
+  auto append = [&] {
+    const size_t bytes = collection.AppendAllocationBytes(tmp);
+    if (WillAdd2Exceed(mem_bytes, reserved, bytes, budget) ||
+        (jc.resident_grant_cache && !jc.resident_grant_cache->Reserve(bytes)))
+      return false;
+    reserved += bytes;
+    return collection.AppendChunk(tmp);
+  };
+  for (size_t i = 0; i < jc.build_rows.size(); ++i) {
+    const Row& r = jc.build_rows[i];
     if (r.Count() != bschema.ColumnCount()) {
       return;
     }
-    tmp.Append(r);
+    tmp.Append(r, spec.build_left && i < jc.build_positions.size()
+                      ? jc.build_positions[i]
+                      : RowPosition{});
     if (tmp.Size() >= 1024) {
-      if (!collection.AppendChunk(tmp)) {
+      if (!append()) {
         return;
       }
       tmp.Reset();
     }
   }
-  if (!tmp.Empty() && !collection.AppendChunk(tmp)) {
+  if (!tmp.Empty() && !append()) {
     return;
   }
   BuildTupleJoinIndexFromCollection(jc, std::move(collection));
+  rollback.Release();
 }
 
 bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
@@ -869,11 +889,13 @@ void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
     }
   }
   if (out->Empty()) {
-    out->AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+    out->AdoptColumns(std::move(cols), psel->size(),
+                      jc.spec.build_left ? &b_out : &p_out,
                       /*populate_zone_maps=*/false);
   } else {
     DataChunk tmp;
-    tmp.AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+    tmp.AdoptColumns(std::move(cols), psel->size(),
+                     jc.spec.build_left ? &b_out : &p_out,
                      /*populate_zone_maps=*/false);
     out->AppendChunk(tmp);
   }
@@ -1989,11 +2011,13 @@ Status DrainUnmatchedBuildTuples(const PipelineContext* ctx,
     }
   }
   if (out->Empty()) {
-    out->AdoptColumns(std::move(cols), take, /*pos_source=*/nullptr,
+    out->AdoptColumns(std::move(cols), take,
+                      spec.build_left ? &build_out : nullptr,
                       /*populate_zone_maps=*/false);
   } else {
     DataChunk tmp;
-    tmp.AdoptColumns(std::move(cols), take, /*pos_source=*/nullptr,
+    tmp.AdoptColumns(std::move(cols), take,
+                     spec.build_left ? &build_out : nullptr,
                      /*populate_zone_maps=*/false);
     out->AppendChunk(tmp);
   }
@@ -2011,7 +2035,7 @@ void DemoteTupleCollectionToRows(const ooc::TupleDataCollection& tuples,
     tuples.ScatterBlockToChunk(b, &blk);
     for (size_t r = 0; r < blk.Size(); ++r) {
       out_rows->push_back(blk.RowAt(r));
-      out_positions->push_back(RowPosition());
+      out_positions->push_back(blk.PositionAt(r));
     }
   }
 }
@@ -3418,7 +3442,7 @@ static Status SpillBuildColumns(PipelineContext* ctx, const Build& build,
       if (decode.Reserve(bytes)) {
         tuples.ScatterBlockToChunk(b, &batch);
         for (size_t i = 0; i < batch.Size(); ++i) {
-          RETURN_IF_FAIL(emit(batch.RowAt(i), RowPosition()));
+          RETURN_IF_FAIL(emit(batch.RowAt(i), batch.PositionAt(i)));
         }
         batch = DataChunk();
         decode.Release(bytes);
@@ -3426,7 +3450,7 @@ static Status SpillBuildColumns(PipelineContext* ctx, const Build& build,
         for (size_t i = 0; i < tuples.RowsInBlock(b); ++i) {
           const uint8_t* ptr = tuples.RowPtr(b, i);
           tuples.GatherRowsToChunk({&ptr, 1}, &batch);
-          RETURN_IF_FAIL(emit(batch.RowAt(0), RowPosition()));
+          RETURN_IF_FAIL(emit(batch.RowAt(0), batch.PositionAt(0)));
         }
       }
     }
@@ -3656,7 +3680,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     const Schema& bschema = BuildSchema(jc.spec);
     if (!w->tuple_mode && w->build_rows.empty()) {
       ooc::TupleRowLayout layout;
-      if (layout.Initialize(bschema)) {
+      if (layout.Initialize(bschema, jc.spec.build_left)) {
         w->tuple_mode = true;
         w->build_tuples.emplace(std::move(layout));
       }
@@ -4636,7 +4660,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     jc.build_matched.assign(n, 0);
   }
   RETURN_IF_FAIL(TryBuildColumnarBuildChunk(ctx, jc, mem_bytes_));
-  TryBuildTupleJoinIndex(jc);
+  TryBuildTupleJoinIndex(jc, mem_bytes_, budget_bytes_);
   jc.resident_guard = std::move(consumer_guard_);
   return EmptySource("BuildComplete");
 }

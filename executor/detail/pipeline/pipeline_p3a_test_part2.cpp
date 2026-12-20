@@ -49,6 +49,167 @@ namespace tinylamb {
 namespace {
 using namespace pipeline_p3a_test;
 
+TEST(PipelineP3aTest, FullOuterKeepsLeftPositionsThroughTupleSpill) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  DataChunk left(schema), right(schema);
+  left.Append(Row({Value(2)}), RowPosition(7, 0));
+  left.Append(Row({Value(3)}), RowPosition(7, 1));
+  left.Append(Row({Value(2)}), RowPosition(7, 2));
+  left.Append(Row({Value()}), RowPosition(7, 3));
+  right.Append(Row({Value(2)}), RowPosition(9, 0));
+  right.Append(Row({Value(4)}), RowPosition(9, 1));
+  for (bool build_left : {true, false})
+    for (size_t dop : {8U, 1U})
+      for (bool spill : {true, false}) {
+        SCOPED_TRACE(testing::Message()
+                     << build_left << "/" << dop << "/" << spill);
+        QueryMemoryCoordinator coordinator(nullptr);
+        ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                              coordinator.AcquireGrant(8U << 20));
+        PipelineContext ctx(nullptr, std::move(grant), dop);
+        OocHashJoinSpec spec;
+        spec.left_cols = spec.right_cols = {0};
+        spec.left_schema = spec.right_schema = schema;
+        spec.kind = JoinKind::kFullOuter;
+        spec.build_left = build_left;
+        auto jc = std::make_shared<OocHashJoinContext>(spec);
+        OocHashBuildSink build(jc);
+        ASSERT_SUCCESS(build.Init(&ctx, dop));
+        auto batch = build_left ? left : right;
+        for (uint32_t i = 0; i < batch.PhysicalSize(); ++i) {
+          batch.SetSelection(std::array<uint32_t, 1>{
+              static_cast<uint32_t>(batch.PhysicalSize() - 1 - i)});
+          ASSERT_SUCCESS(build.Consume(&ctx, i % dop, batch));
+        }
+        if (spill) ASSERT_SUCCESS(build.OnSpillRequested(&ctx, 0));
+        ASSERT_SUCCESS(build.Combine(&ctx));
+        ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+        ASSERT_EQ(jc->spilled, spill);
+        if (!spill) ASSERT_TRUE(jc->tuple_index_ready);
+        auto source = std::make_shared<ChunkVectorSource>(
+            std::vector<DataChunk>{build_left ? right : left}, "Probe");
+        OocAdaptiveHashProbeSource probe(jc, source, {});
+        ASSERT_SUCCESS(probe.Open(&ctx));
+        DataChunk output;
+        std::array<unsigned, 5> seen{};
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more, probe.NextBatch(&ctx, &output, 2));
+          if (!more) break;
+          for (size_t i = 0; i < output.Size(); ++i) {
+            const auto row = output.RowAt(i);
+            const auto pos = output.PositionAt(i);
+            if (row[1] == Value(4)) {
+              EXPECT_TRUE(row[0].IsNull());
+              EXPECT_FALSE(pos.IsValid());
+              ++seen.back();
+              continue;
+            }
+            ASSERT_EQ(pos.page_id, 7U) << row;
+            ASSERT_LT(pos.slot, left.Size());
+            EXPECT_EQ(row[0], left.RowAt(pos.slot)[0]);
+            EXPECT_EQ(row[1], row[0] == Value(2) ? Value(2) : Value());
+            ++seen[pos.slot];
+          }
+        }
+
+        EXPECT_EQ(seen, (std::array<unsigned, 5>{1, 1, 1, 1, 1}));
+        EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+      }
+}
+
+TEST(PipelineP3aTest, FullOuterKeepsLeftPositionsAfterRecursivePartition) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(8U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 8);
+  OocQueryScope scope(&ctx.ooc_metrics, &ctx.grant);
+  OocHashJoinSpec spec;
+  spec.left_cols = spec.right_cols = {0};
+  spec.left_schema = Schema(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
+  spec.right_schema = Schema("r", {Column("k", ValueType::kInt64)});
+  spec.kind = JoinKind::kFullOuter;
+  spec.build_left = true;
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  OocHashBuildSink build(jc);
+  DataChunk left(spec.left_schema), right(spec.right_schema);
+  constexpr size_t kRows = 600;
+  for (size_t i = 0; i < kRows; ++i) {
+    left.Append(Row({Value(static_cast<int64_t>(i % 2 ? 10 : 1000 + i)),
+                     Value(std::string(150, 'x'))}),
+                RowPosition(7, i));
+  }
+  right.Append(Row({Value(10)}), RowPosition(9, 0));
+
+  ASSERT_SUCCESS(build.Init(&ctx, 8));
+  ASSERT_SUCCESS(build.Consume(&ctx, 0, left));
+  ASSERT_SUCCESS(build.OnSpillRequested(&ctx, 0));
+  ASSERT_SUCCESS(build.Combine(&ctx));
+  ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+  ASSERT_TRUE(jc->spilled);
+  jc->planned_budget_bytes = 64U << 10;
+  auto source = std::make_shared<ChunkVectorSource>(
+      std::vector<DataChunk>{right}, "Probe");
+  OocAdaptiveHashProbeSource probe(jc, source, {});
+  ASSERT_SUCCESS(probe.Open(&ctx));
+  DataChunk output;
+  std::array<bool, kRows> seen{};
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, probe.NextBatch(&ctx, &output, 63));
+    if (!more) break;
+    for (size_t i = 0; i < output.Size(); ++i) {
+      const auto pos = output.PositionAt(i);
+      ASSERT_EQ(pos.page_id, 7U);
+      ASSERT_LT(pos.slot, kRows);
+      EXPECT_FALSE(seen[pos.slot]);
+      seen[pos.slot] = true;
+      EXPECT_EQ(output.RowAt(i)[0], left.RowAt(pos.slot)[0]);
+      EXPECT_EQ(output.RowAt(i)[2], pos.slot % 2 ? Value(10) : Value());
+    }
+  }
+
+  EXPECT_EQ(std::count(seen.begin(), seen.end(), true), kRows);
+  EXPECT_GT(ctx.Snapshot().ooc.spill_repartition_bytes, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3aTest, FullOuterKeepsLeftPositionsWhenTupleWorkersDemote) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(8U << 20));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+  OocHashJoinSpec spec;
+  spec.left_cols = spec.right_cols = {0};
+  spec.left_schema = spec.right_schema =
+      Schema("t", {Column("k", ValueType::kInt64)});
+  spec.kind = JoinKind::kFullOuter;
+  spec.build_left = true;
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  jc->planned_budget_bytes = 96U << 10;
+  OocHashBuildSink build(jc);
+  DataChunk batch(spec.left_schema);
+  batch.Append(Row({Value(2)}), RowPosition(7, 4));
+  batch.Append(Row({Value(3)}));
+
+  ASSERT_SUCCESS(build.Init(&ctx, 2));
+  ASSERT_SUCCESS(build.Consume(&ctx, 0, batch));
+  // Exercise the mixed-representation merge by forcing row intake for
+  // the other worker. No threads run while the option changes.
+  jc->spec.dynamic_filter = true;
+  ASSERT_SUCCESS(build.Consume(&ctx, 1, batch));
+  ASSERT_SUCCESS(build.Combine(&ctx));
+
+  ASSERT_EQ(jc->build_positions.size(), 4U);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(jc->build_positions[i], batch.PositionAt(i % 2));
+  }
+  ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+  EXPECT_FALSE(jc->tuple_index_ready);
+  EXPECT_FALSE(jc->spilled);
+  jc->ReleaseResidentMemory();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 TEST(PipelineP3aTest, OocHashJoinCoversAllKindsSpillAndSkewFallback) {
   OpBudgetOverrideGuard guard(64ULL << 10);
 

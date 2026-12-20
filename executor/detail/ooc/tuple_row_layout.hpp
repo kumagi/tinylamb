@@ -42,6 +42,9 @@ class TupleRowLayout {
   static bool CanRepresent(const DataChunk& chunk) noexcept;
 
   bool Initialize(const Schema& schema);
+  // Optional trailing position is part of RowWidth, outside the SQL columns.
+  bool Initialize(const Schema& schema, bool keep_positions);
+  [[nodiscard]] bool KeepsPositions() const noexcept { return keep_positions_; }
   bool Initialize(std::span<const ValueType> types,
                   std::span<const uint8_t> is_unsigned = {});
 
@@ -80,6 +83,7 @@ class TupleRowLayout {
   size_t validity_bytes_{0};
   size_t row_width_{0};
   bool has_varlen_{false};
+  bool keep_positions_{false};
 };
 
 // Contiguous block-based binary tuple store (zero std::vector<Row>, zero

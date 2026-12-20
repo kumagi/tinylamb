@@ -12,6 +12,7 @@
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
+#include "page/row_position.hpp"
 #include "type/numeric.hpp"
 
 namespace tinylamb::ooc {
@@ -80,6 +81,10 @@ bool TupleRowLayout::CanRepresent(const DataChunk& chunk) noexcept {
 }
 
 bool TupleRowLayout::Initialize(const Schema& schema) {
+  return Initialize(schema, false);
+}
+
+bool TupleRowLayout::Initialize(const Schema& schema, bool keep_positions) {
   std::vector<ValueType> types;
   std::vector<uint8_t> uns;
   types.reserve(schema.ColumnCount());
@@ -92,7 +97,10 @@ bool TupleRowLayout::Initialize(const Schema& schema) {
     types.push_back(col.Type());
     uns.push_back(col.IsUnsigned() ? 1 : 0);
   }
-  return Initialize(types, uns);
+  if (!Initialize(types, uns)) return false;
+  keep_positions_ = keep_positions;
+  if (keep_positions_) row_width_ += AlignUp8(sizeof(RowPosition));
+  return true;
 }
 
 bool TupleRowLayout::Initialize(std::span<const ValueType> types,
@@ -104,6 +112,7 @@ bool TupleRowLayout::Initialize(std::span<const ValueType> types,
   }
   offsets_.assign(types.size(), 0);
   has_varlen_ = false;
+  keep_positions_ = false;
   validity_bytes_ = AlignUp8((types.size() + 7U) / 8U);
   size_t off = validity_bytes_;
   for (size_t i = 0; i < types.size(); ++i) {
@@ -251,6 +260,13 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
     const size_t take = std::min(n - done, rows_per_block_);
     size_t bi = 0, start = 0;
     uint8_t* base = AllocateRows(take, &bi, &start);
+    if (layout_.KeepsPositions()) {
+      static_assert(std::is_trivially_copyable_v<RowPosition>);
+      for (size_t i = 0; i < take; ++i) {
+        const auto& pos = chunk.PositionAt(done + i);
+        std::memcpy(base + (i + 1) * w - sizeof(pos), &pos, sizeof(pos));
+      }
+    }
 
     for (size_t c = 0; c < ncols; ++c) {
       const ColumnVector& col = chunk.ColumnAt(c);
@@ -498,6 +514,14 @@ void TupleDataCollection::GatherRowsToChunk(
   }
   out->AdoptColumns(std::move(cols), n, /*pos_source=*/nullptr,
                     /*populate_zone_maps=*/false);
+  if (layout_.KeepsPositions()) {
+    const size_t offset = layout_.RowWidth() - sizeof(RowPosition);
+    for (size_t i = 0; i < n; ++i) {
+      RowPosition pos;
+      if (row_ptrs[i]) std::memcpy(&pos, row_ptrs[i] + offset, sizeof(pos));
+      out->SetPositionAt(i, pos);
+    }
+  }
 }
 
 void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
