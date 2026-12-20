@@ -4,7 +4,9 @@
 
 現行の実装範囲と設計案との差分は [実行時の契約](73-execution-contract.md) に記載する。
 
-> **現行仕様の参照先と旧記述の整理方針（2026-12-20）**: 現行の規範・設計は **[73](73-execution-contract.md)（実行契約）・[74](74-lambir.md)（LambIR）・[75](75-distributed.md)（分散実行）** に集約している。下表の 2026-12-06〜12-18 の記録にある「旧 68 方式（`67-scheme`）」「`SUM(DOUBLE)` の非正確案」「`SUM(INT64)` の途中溢れ案」「`RelProgram`・汎用 `Low IR`」は調査・試作時点の履歴であり、現行方針は **11 方式 PAX（`kPaxSchemeCount == 11`）・`ExactF64Sum`・`SUM(INT64)` の `Int128` 累積＋最終 `INT64` 範囲検査・`CodegenBuilder` による直接 LLVM IR 生成** に統一されている。過去に 68/67 方式があったことの名残（テスト名などのコード中の痕跡を含む）はコードから一掃し、P5〜P6 の移行完了に合わせて旧調査文書（[20](20-codec-primitives.md)〜[40](40-high-spec-v0.1.md)、[70](70-pipeline-ir-v0.1.md)、[80](80-low-spec-v0.1.md) 等）の旧記述もドキュメントから削除・整理する。
+実装順と進捗は [79 のロードマップ](79-lambir-roadmap.md) に集約する。適用条件は [77](77-optimization-rules.md)、検証方法は [78](78-verification.md) を参照する。
+
+> **現行仕様の参照先と旧記述の整理方針（2026-12-21）**: 現行の規範・設計は **[73](73-execution-contract.md)（実行契約）・[74](74-lambir.md)（LambIR）・[75](75-distributed.md)（分散実行）** と 77〜79 に記載する。下表の 2026-12-06〜12-18 の記録にある「旧 68 方式（`67-scheme`）」「`SUM(DOUBLE)` の非正確案」「`SUM(INT64)` の途中溢れ案」「`RelProgram`・汎用 `Low IR`」は調査・試作時点の履歴であり、現行方針は **11 方式 PAX（`kPaxSchemeCount == 11`）・`ExactF64Sum`・`SUM(INT64)` の `Int128` 累積＋最終 `INT64` 範囲検査・`CodegenBuilder` による直接 LLVM IR 生成** に統一されている。過去に 68/67 方式があったことの名残（テスト名などのコード中の痕跡を含む）はコードから一掃し、P5〜P6 の移行完了に合わせて旧調査文書（[20](20-codec-primitives.md)〜[40](40-high-spec-v0.1.md)、[70](70-pipeline-ir-v0.1.md)、[80](80-low-spec-v0.1.md) 等）の旧記述もドキュメントから削除・整理する。
 
 ## 目的
 
@@ -18,15 +20,16 @@
 
 ## 層の構成
 
-2026-12-19 に改訂した。上位の IR は LambIR の 1 層とし、その土台は master の `HighProgram` である。圧縮列・パイプライン（ステージ）は別の層ではなく、LambIR の中の命令の種類として持つ。詳細は [74](74-lambir.md)。
+上位 IR は `HighProgram` を土台とする LambIR 一層とし、四つの Tier で同じプログラムを扱う。詳細は [74](74-lambir.md) と [77](77-optimization-rules.md)。
 
 ```
 Statement IR ─→ Cascades（memo、コストで候補を探す）
                   ↓ 物理プラン（ImportLamb で 1 回だけ取り込み、ここで捨てる）
 LambIR（1 つの仕組み: 値と命令の表し方・検証・編集・分析・パスの並び）
-  ├ 関係の命令     scan / filter / map / join / reduce / window / …
-  ├ ステージの命令  sel / vec / gather / join.probe / agg.upsert / …（ブランチの RelProgram の命令）
-  └ 圧縮列の命令   部品の木への述語と集約の押し込み（40）
+  ├ Tier R  関係 DAG と状態の公開
+  ├ Tier S  複数出力 SSA と状態更新
+  ├ Tier E  符号化ビューと物理表現
+  ├ Tier L  タイル・SIMD・先読みの領域属性
   ├─ 出口 1 → PipelineGraph（全ステージ、通常実行を含む）
   └─ 出口 2 → CodegenBuilder → LLVM IR → ORC JIT（対象ステージのみ）
                                       ↓ 生成関数を対応するステージに接続
@@ -49,8 +52,12 @@ Cascades が物理プランを選び、LambIR がその実現方法を決める�
 | [60-operator-inventory.md](60-operator-inventory.md) | 12 ベンチの演算子・状態・式の棚卸し（実行経路、時間の配分、状態の型の優先順位、IR の入口の選択肢） |
 | [70-pipeline-ir-v0.1.md](70-pipeline-ir-v0.1.md) | **パイプライン IR v0.1**（案 1: RelationalExecutor の経路を入口にした `RelProgram`。型・命令・TPC-H Q1/Q3/Q6 の IR の例・Low への下ろし方） |
 | [72-nested-types.md](72-nested-types.md) | ARRAY と STRUCT を IR の値にする（型、値の置き方、`unnest` と `seg.agg`、進める順）。段階 1・2 は実装済み |
-| [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。行対応と MVCC 可視性、状態の公開、編集と分析の無効化、見積もり、キャッシュと実行の寿命、実行中の再最適化と JIT フック（4.12、4.13）、物理特性と CPU キャッシュを考慮した計画（4.14〜4.17）、書き込みと並列ハッシュ構築（4.18〜4.20）、LLVM IR の直接生成・スカラー式の完全対応・圧縮列の 2 段境界・ウォーム実行基盤とブロッキング演算高速化（6.1〜6.7）、移行順序と完了条件（10〜10.4）、決定事項と今後の評価（11） |
+| [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。行対応と MVCC 可視性、状態の公開、編集と分析の無効化、見積もり、キャッシュと実行の寿命、実行中の再最適化と JIT フック（4.12、4.13）、物理特性と CPU キャッシュを考慮した計画（4.14〜4.17）、書き込みと並列ハッシュ構築（4.18〜4.20）、LLVM IR の直接生成・スカラー式の完全対応・圧縮列の 2 段境界・ウォーム実行基盤とブロッキング演算高速化（6.1〜6.7）、分野別の完了条件（10〜10.4）、決定事項と今後の評価（11） |
 | [75-distributed.md](75-distributed.md) | **分散実行（設計案）**。S3 上の不変データを対象に、スピルと交換で共通の論理区画、ステージごとの台数選択、1 台での完遂、プールのスケジューラ、断片の再実行、移行順序、TPC-DS SF10000 の試算 |
+| [76-lambir-proposal.md](76-lambir-proposal.md) | 単機 OOC と HTAP の設計レビュー記録 |
+| [77-optimization-rules.md](77-optimization-rules.md) | 共有解析、上流 3 規則と LambIR 48 規則、停止条件 |
+| [78-verification.md](78-verification.md) | Lean・TLA+、差分試験、LLVM IR と性能の確認 |
+| [79-lambir-roadmap.md](79-lambir-roadmap.md) | **実装順と進捗**。Wave 0〜5 の依存関係、削除対象、完了条件 |
 | [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **旧案・実装記録**。汎用 Low IR は移植しない。現行の設計は [74 §6](74-lambir.md) を参照 |
 
 ## 決定事項
