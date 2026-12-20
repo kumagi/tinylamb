@@ -2556,4 +2556,75 @@ TEST_F(OptimizerTest, UnstattedEquiJoinPrefersHashJoinOverMergeJoin) {
   EXPECT_EQ(dumped.find("MergeJoin"), std::string::npos) << dumped;
 }
 
+TEST_F(OptimizerTest, ForeignKeyJoinEliminationChecksCatalogTableNotAlias) {
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim_tbl,
+        rs_->CreateTable(
+            writer,
+            Schema("R7Dim", {Column("id", ValueType::kInt64,
+                                    Constraint(Constraint::kPrimaryKey))})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, other_tbl,
+        rs_->CreateTable(
+            writer,
+            Schema("R7Other", {Column("id", ValueType::kInt64,
+                                      Constraint(Constraint::kPrimaryKey))})));
+    (void)other_tbl;
+    Column fk_col("id", ValueType::kInt64,
+                  Constraint(Constraint::kForeign, Value("R7Dim(id)")));
+    fk_col.SetNotNull(true);
+    ASSIGN_OR_ASSERT_FAIL(Table, fact_tbl,
+                          rs_->CreateTable(writer, Schema("R7Fact", {fk_col})));
+    ASSERT_TRUE(
+        dim_tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).HasValue());
+    ASSERT_TRUE(
+        fact_tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).HasValue());
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  // R7: fact JOIN other AS R7Dim must NOT eliminate other even though its
+  // alias matches the FK target table name R7Dim.
+  {
+    QueryData aliased_other{
+        {"R7Fact", "R7Dim"},
+        BinaryExpressionExp(ColumnValueExp(ColumnName("R7Fact", "id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("R7Dim", "id"))),
+        {NamedExpression("id", ColumnValueExp(ColumnName("R7Fact", "id")))}};
+    aliased_other.aliases_["R7Dim"] = "R7Other";
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(aliased_other.Rewrite(ctx));
+    OptimizerOptions opts = OptimizerOptions::Default();
+    opts.allow_snapshot_proof_scans = false;
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan,
+                          Optimizer::Optimize(aliased_other, ctx, opts));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_NE(dump.str().find("R7Other"), std::string::npos) << dump.str();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Positive case: fact JOIN R7Dim AS d CAN eliminate R7Dim via catalog name.
+  {
+    QueryData real_fk{
+        {"R7Fact", "d"},
+        BinaryExpressionExp(ColumnValueExp(ColumnName("R7Fact", "id")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("d", "id"))),
+        {NamedExpression("id", ColumnValueExp(ColumnName("R7Fact", "id")))}};
+    real_fk.aliases_["d"] = "R7Dim";
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(real_fk.Rewrite(ctx));
+    OptimizerOptions opts = OptimizerOptions::Default();
+    opts.allow_snapshot_proof_scans = false;
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(real_fk, ctx, opts));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_EQ(dump.str().find("R7Dim"), std::string::npos) << dump.str();
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

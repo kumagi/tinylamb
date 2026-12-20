@@ -528,14 +528,19 @@ bool ProvenBySnapshot(const Table& outer, int o_off, std::string_view o_phys,
 }
 
 bool ProvenByFk(const Column& oc, const Str& o_rel, const Str& o_name,
-                const Str& i_rel, std::string_view i_phys, const Table& i_tbl,
-                const Str& i_name, const Exprs& conjs) {
+                const Str& /*i_rel*/, std::string_view i_phys,
+                const Table& i_tbl, const Str& i_name, const Exprs& conjs) {
   Str ref_tbl;
   Strs ref_cols;
   if (!ParseForeignKeyReference(oc.GetConstraint(), &ref_tbl, &ref_cols) ||
-      ref_cols.size() != 1 || ref_cols.front() != i_name ||
-      (ref_tbl != i_rel && ref_tbl != i_phys &&
-       ref_tbl != i_tbl.GetSchema().Name())) {
+      ref_cols.size() != 1 || ref_cols.front() != i_name) {
+    return false;
+  }
+  const std::string_view catalog_name = i_tbl.GetSchema().Name();
+  const bool matches_catalog = !catalog_name.empty()
+                                   ? (ref_tbl == catalog_name)
+                                   : (!i_phys.empty() && ref_tbl == i_phys);
+  if (!matches_catalog) {
     return false;
   }
   return oc.IsNotNull() || rg::any_of(conjs, [&](const Expr& c) {
@@ -543,7 +548,13 @@ bool ProvenByFk(const Column& oc, const Str& o_rel, const Str& o_name,
              return false;
            }
            const Col& t = ColOf(UnOf(c).Child());
-           return t.name == o_name && (t.schema.empty() || t.schema == o_rel);
+           if (t.name != o_name) {
+             return false;
+           }
+           if (!t.schema.empty()) {
+             return t.schema == o_rel;
+           }
+           return FindBareCol(i_tbl, o_name) == nullptr;
          });
 }
 
@@ -552,7 +563,10 @@ bool CheckUniqueJoinPair(const Table& dt, const Str& dn, const Table& kt,
                          int* k_off = nullptr, const Column** k_out = nullptr) {
   const Column* dc = FindBareCol(dt, dn, d_off);
   const Column* kc = FindBareCol(kt, kn, k_off);
-  if (dc == nullptr || kc == nullptr ||
+  if (dc == nullptr || kc == nullptr || dc->Type() != kc->Type() ||
+      dc->IsUnsigned() != kc->IsUnsigned() ||
+      dc->IsInterval() != kc->IsInterval() ||
+      dc->GetTextDomain() != kc->GetTextDomain() ||
       dc->GetCollation() != kc->GetCollation() ||
       CollationOf(dc->GetCollation()) == Collation::kCaseInsensitive ||
       !IsUniqueOrPk(*dc)) {

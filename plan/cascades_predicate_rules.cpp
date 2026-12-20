@@ -323,6 +323,16 @@ bool IsProvenOneToOneJoinSide(const Memo& m, GId pid, GId oid, const Str& prel,
   if (m.IsProvenOneToOne(prel, orel)) {
     return true;
   }
+  Str o_phys_table;
+  for (const LE& ocand : og.expressions) {
+    if (ocand.operation == Op::kScan && !ocand.table.empty()) {
+      o_phys_table = ocand.table;
+      break;
+    }
+  }
+  if (o_phys_table.empty()) {
+    return false;
+  }
   const Group& pg = m.Get(pid);
   for (const LE& cand : pg.expressions) {
     for (size_t i = 0; i < cand.output_schema.ColumnCount(); ++i) {
@@ -333,7 +343,7 @@ bool IsProvenOneToOneJoinSide(const Memo& m, GId pid, GId oid, const Str& prel,
            pcols.contains(col.Name().name)) &&
           col.GetConstraint().ctype == Constraint::kForeign &&
           ParseForeignKeyReference(col.GetConstraint(), &rt, &rcs) &&
-          rt == orel && rcs.size() == conjs.size() &&
+          rt == o_phys_table && rcs.size() == conjs.size() &&
           rg::all_of(rcs, [&](const Str& rc) { return ocols.contains(rc); })) {
         return pg.logical_properties.IsNotNull(col.Name().ToString()) ||
                pg.logical_properties.IsNotNull(col.Name().name);
