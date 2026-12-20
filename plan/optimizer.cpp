@@ -169,6 +169,9 @@ Strs SortedAppliedRules(const cascades::SearchEngine& s) {
 void WrapPlan(Plan& cur, Plan next) {
   if (next != nullptr && cur != nullptr) {
     next->SetExplainInfo(cur->ExplainInfo());
+    if (cur->SearchIncomplete()) {
+      next->MarkSearchIncomplete();
+    }
     if (cur->DependsOnSnapshotProof()) {
       next->MarkDependsOnSnapshotProof();
     }
@@ -2024,15 +2027,16 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     }
     Plan dist = std::make_shared<DistinctPlan>(
         std::make_shared<ProjectionPlan>(input, key_outs));
-    return Plan(std::make_shared<ProjectionPlan>(dist, proj));
+    Plan result = input;
+    WrapPlan(result, std::make_shared<ProjectionPlan>(dist, proj));
+    return result;
   }
   QueryData grouped = core;
   grouped.select_ = std::move(aggs);
   grouped.grouping_keys_ = std::move(res_keys);
   ASSIGN_OR_RETURN(Plan, agg_plan, Optimize(grouped, ctx, options));
-  Plan res = std::make_shared<ProjectionPlan>(agg_plan, proj);
-  res->SetExplainInfo(agg_plan->ExplainInfo());
-  return res;
+  WrapPlan(agg_plan, std::make_shared<ProjectionPlan>(agg_plan, proj));
+  return agg_plan;
 }
 
 StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,

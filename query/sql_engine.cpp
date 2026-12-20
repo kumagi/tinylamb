@@ -2419,28 +2419,22 @@ bool GroupedPipelineDisabled() noexcept {
   return pl::EnvTruthy("TINYLAMB_DISABLE_GROUPED_PIPELINE");
 }
 
-StatusOr<Executor> LowerOptimizedPlanToExecutor(
-    const Plan& plan, TxnCtx& ctx, bool capture_explain, SubqFn subq,
-    const string& fallback_reason = {}, HighBinder custom_lowerer = {}) {
+StatusOr<Executor> LowerAndWrap(Plan plan, TxnCtx& ctx, bool capture_explain,
+                                SubqFn subq, vector<VT>* out_types,
+                                vector<Column>* out_cols,
+                                const string& fallback_reason = {},
+                                optional<HighQuery>* prepared = nullptr) {
   if (!fallback_reason.empty() && plan != nullptr) {
     PlanExplainInfo info = plan->ExplainInfo();
     info.fallback_reason = fallback_reason;
     plan->SetExplainInfo(std::move(info));
   }
-  return PipelineLowering::LowerToExecutor(
-      plan, ctx,
-      MakePipeOpts(POpts::kAutoDop, capture_explain, std::move(subq),
-                   MakeGroupedBinder(std::move(custom_lowerer))));
-}
-
-StatusOr<Executor> LowerAndWrap(Plan plan, TxnCtx& ctx, bool capture_explain,
-                                SubqFn subq, vector<VT>* out_types,
-                                vector<Column>* out_cols,
-                                const string& fallback_reason = {}) {
-  ASSIGN_OR_RETURN(
-      Executor, exec,
-      LowerOptimizedPlanToExecutor(plan, ctx, capture_explain, std::move(subq),
-                                   fallback_reason));
+  ASSIGN_OR_RETURN(Executor, exec,
+                   PipelineLowering::LowerToExecutor(
+                       plan, ctx,
+                       MakePipeOpts(POpts::kAutoDop, capture_explain,
+                                    std::move(subq), MakeGroupedBinder()),
+                       prepared));
   return WithPlanExplain(std::move(exec), std::move(plan), out_types, out_cols);
 }
 
@@ -3495,11 +3489,16 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   const bool use_compiled_cache = !force_cascades_grouped_route_ &&
                                   allow_snapshot_proof_scans_ &&
                                   catalog_clean && !has_session_local_defs;
+  // A prepared parameter template can have identical parser text across
+  // bindings. Only original statement text can identify an exact replay.
+  const string_view source_sql = !precomputed_template && templated.templatable
+                                     ? query_sql
+                                     : string_view{};
   if (!explain && use_compiled_cache &&
       (templated.templatable || templated.parameters.empty())) {
     if (optional<Executor> served =
             ServeFromPlanCache(ctx, templated.fingerprint, templated.parameters,
-                               !templated.templatable)) {
+                               !templated.templatable, source_sql)) {
       return finish(std::move(*served));
     }
   }
@@ -3631,7 +3630,8 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   dml_fold_applied_ = false;
   ScopedFoldFingerprint fold_guard(templated.fingerprint, dml_fold_applied_);
   if (use_compiled_cache) {
-    set_plan_cache_candidate(templated.fingerprint, templated.parameters);
+    set_plan_cache_candidate(templated.fingerprint, templated.parameters,
+                             source_sql);
   }
   PlanCacheCandidateGuard candidate_guard{this};
   if (StatementClockFolder clock_folder; clock_folder.Fold(statement)) {
@@ -5328,6 +5328,72 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         BindHighInput(core_plan, std::move(*group), MakeGroupedBinder());
     return Executor{};
   }
+  const auto remember_group = [&](const Plan& plan) {
+    const auto has_post_core_subquery = [&](const SelStmt& s) {
+      return rg::any_of(s.SelectList(),
+                        [](const NamedExpr& item) {
+                          return ContainsQueryExpression(item.expression);
+                        }) ||
+             ContainsQueryExpression(s.Having()) ||
+             ContainsQueryExpression(s.Qualify()) ||
+             rg::any_of(s.OrderBy(), [](const SelStmt::OrderByTerm& term) {
+               return ContainsQueryExpression(term.expression);
+             });
+    };
+    if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
+        allow_snapshot_proof_scans_ && database_ != nullptr &&
+        IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
+        inherited_shared_ctes_.empty() && core.lifted_ctes_.cells.empty() &&
+        core.lifted_ctes_.recursive.empty() && !select.ForUpdate() &&
+        (select.WithQueries().empty() || !has_post_core_subquery(select)) &&
+        plan != nullptr && !capture_pipeline_explain_ &&
+        !plan->SearchIncomplete() &&
+        plan->ExplainInfo().truncation_reason.empty() &&
+        !plan->OrderIsMeasured() && !plan->DependsOnClusteredOrder() &&
+        !plan->ContainsParameterSlots() && prepared_group) {
+      auto shape = make_shared<CompiledPlan::SelectShape>();
+      shape->column_names = result_column_names_;
+      shape->column_types = result_column_types_;
+      shape->columns = result_columns_;
+      auto compiled = make_shared<CompiledPlan>();
+      compiled->kind = CompiledPlan::Kind::kGroupedSelect;
+      compiled->database = database_;
+      compiled->epoch = database_->SchemaEpoch();
+      compiled->opt_bits = CurrentPlanOptToggleBits();
+      compiled->parameters = plan_cache_parameters_;
+      // Literal-free statements do not necessarily have a SQL template.
+      // Audit every expression before allowing exact replay in this
+      // session.
+      const auto safe_item = [](const auto& item) {
+        return IsImmutableReadExpr(item.expression);
+      };
+      compiled->immutable_exact_read =
+          compiled->parameters.empty() && IsStrictFlat(select) &&
+          select.Sources().size() == 1 && !select.Sources()[0].query &&
+          !select.Sources()[0].sample && !select.Sources()[0].unnest &&
+          !select.Sources()[0].join_condition &&
+          IsImmutableReadExpr(select.WhereClause()) &&
+          rg::all_of(select.GroupBy(), IsImmutableReadExpr) &&
+          rg::all_of(select.SelectList(), safe_item) &&
+          rg::all_of(select.OrderBy(), safe_item);
+      compiled->program =
+          make_shared<const HighQuery>(std::move(*prepared_group));
+      compiled->retained_tables = CollectMapValues(ctx.tables_);
+      compiled->retained_stats = CollectMapValues(ctx.stats_);
+      compiled->select_shape = std::move(shape);
+      StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
+    }
+  };
+  const auto lower_memo_group = [&](const Plan& plan) -> StatusOr<Executor> {
+    ASSIGN_OR_RETURN(
+        Executor, exec,
+        LowerAndWrap(
+            plan, ctx, capture_pipeline_explain_, MakeSubqueryExecutor(),
+            &result_column_types_, &result_columns_, {},
+            plan_cache_fingerprint_.empty() ? nullptr : &prepared_group));
+    remember_group(plan);
+    return exec;
+  };
   // Phase 10.1a: for multi-table grouped queries matching the unified Memo
   // shape, plan joins and aggregation together in one Cascades Memo before
   // falling back to grouped_pipeline_lowering.
@@ -5340,9 +5406,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           core, memo_core.Value(), select.GroupBy(), select.SelectList(), ctx,
           core_opt_options);
       if (grouped.HasValue()) {
-        return LowerAndWrap(std::move(grouped.Value()), ctx,
-                            capture_pipeline_explain_, MakeSubqueryExecutor(),
-                            &result_column_types_, &result_columns_);
+        return lower_memo_group(grouped.Value());
       }
     }
   }
@@ -5355,59 +5419,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           Executor, grouped_exec,
           try_build_grouped_pipeline(statement, pipe_core.Value(), Plan{}));
       if (grouped_exec) {
-        const auto has_post_core_subquery = [&](const SelStmt& s) {
-          return rg::any_of(s.SelectList(),
-                            [](const NamedExpr& item) {
-                              return ContainsQueryExpression(item.expression);
-                            }) ||
-                 ContainsQueryExpression(s.Having()) ||
-                 ContainsQueryExpression(s.Qualify()) ||
-                 rg::any_of(s.OrderBy(), [](const SelStmt::OrderByTerm& term) {
-                   return ContainsQueryExpression(term.expression);
-                 });
-        };
-        if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
-            allow_snapshot_proof_scans_ && database_ != nullptr &&
-            IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
-            inherited_shared_ctes_.empty() && core.lifted_ctes_.cells.empty() &&
-            core.lifted_ctes_.recursive.empty() && !select.ForUpdate() &&
-            (select.WithQueries().empty() || !has_post_core_subquery(select)) &&
-            pipe_core.Value() != nullptr &&
-            !pipe_core.Value()->OrderIsMeasured() &&
-            !pipe_core.Value()->DependsOnClusteredOrder() &&
-            !pipe_core.Value()->ContainsParameterSlots() && prepared_group) {
-          auto shape = make_shared<CompiledPlan::SelectShape>();
-          shape->column_names = result_column_names_;
-          shape->column_types = result_column_types_;
-          shape->columns = result_columns_;
-          auto compiled = make_shared<CompiledPlan>();
-          compiled->kind = CompiledPlan::Kind::kGroupedSelect;
-          compiled->database = database_;
-          compiled->epoch = database_->SchemaEpoch();
-          compiled->opt_bits = CurrentPlanOptToggleBits();
-          compiled->parameters = plan_cache_parameters_;
-          // Literal-free statements do not necessarily have a SQL template.
-          // Audit every expression before allowing exact replay in this
-          // session.
-          const auto safe_item = [](const auto& item) {
-            return IsImmutableReadExpr(item.expression);
-          };
-          compiled->immutable_exact_read =
-              compiled->parameters.empty() && IsStrictFlat(select) &&
-              select.Sources().size() == 1 && !select.Sources()[0].query &&
-              !select.Sources()[0].sample && !select.Sources()[0].unnest &&
-              !select.Sources()[0].join_condition &&
-              IsImmutableReadExpr(select.WhereClause()) &&
-              rg::all_of(select.GroupBy(), IsImmutableReadExpr) &&
-              rg::all_of(select.SelectList(), safe_item) &&
-              rg::all_of(select.OrderBy(), safe_item);
-          compiled->program =
-              make_shared<const HighQuery>(std::move(*prepared_group));
-          compiled->retained_tables = CollectMapValues(ctx.tables_);
-          compiled->retained_stats = CollectMapValues(ctx.stats_);
-          compiled->select_shape = std::move(shape);
-          StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
-        }
+        remember_group(pipe_core.Value());
         return grouped_exec;
       }
     }
@@ -5427,9 +5439,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       WarnOnUnexpectedOptimizerFailure(grouped.GetStatus(),
                                        "Optimizer::OptimizeGrouping");
     } else {
-      return LowerAndWrap(std::move(grouped.Value()), ctx,
-                          capture_pipeline_explain_, MakeSubqueryExecutor(),
-                          &result_column_types_, &result_columns_);
+      return lower_memo_group(grouped.Value());
     }
   }
   Plan finish = make_shared<GroupByPlan>(
@@ -9939,15 +9949,25 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         sort_expressions[i], static_cast<bool>(sort_ascending[i]),
         sel.OrderBy()[i].nulls_first));
   }
-  const bool exact_only_select_cache =
-      plan_cache_exact_only_ || multi_relation || !query.derived_plans_.empty();
-  const bool plan_uses_clustered_order = plan->OrderIsMeasured() ||
-                                         plan->DependsOnClusteredOrder() ||
-                                         plan->SearchIncomplete();
+  // The rule-step cap limits exploration, not the legality of the selected
+  // physical implementation. Preserve its status through wrappers that
+  // copy ExplainInfo. Unknown or physical search cutoffs remain ineligible.
+  const auto& search = plan->ExplainInfo();
+  const bool incomplete =
+      plan->SearchIncomplete() || !search.truncation_reason.empty();
+  const bool bounded = incomplete && !plan_cache_source_sql_.empty() &&
+                       search.truncation_reason == "step_budget_exhausted" &&
+                       search.step_budget.value_or(0) != 0 &&
+                       search.consumed_steps == search.step_budget &&
+                       search.cumulative_cost.has_value();
+  const bool exact_only_select_cache = incomplete || plan_cache_exact_only_ ||
+                                       multi_relation ||
+                                       !query.derived_plans_.empty();
   const bool can_cache_select_plan =
       !derived_plan_out && !plan_cache_fingerprint_.empty() &&
-      !plan_uses_clustered_order && inherited_shared_ctes_.empty() &&
-      query.lifted_ctes_.cells.empty() &&
+      (!incomplete || bounded) && !plan->OrderIsMeasured() &&
+      !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof() &&
+      inherited_shared_ctes_.empty() && query.lifted_ctes_.cells.empty() &&
       query.lifted_ctes_.recursive.empty() &&
       (!exact_only_select_cache ||
        (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
@@ -9995,6 +10015,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (derived_plan_out) return Executor{};
   if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
+    if (bounded) {
+      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      shape->bounded_search_sql = plan_cache_source_sql_;
+    }
     shape->column_names = result_column_names_;
     if (!exact_only_select_cache &&
         slotted_select.size() == sel.SelectList().size()) {
@@ -10094,7 +10118,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                                rg::all_of(sel.SelectList(), [&](const auto& i) {
                                  return IsImmutableReadExpr(i.expression);
                                });
-    if (plain_single_table_read && (is_bounded_read || is_scalar_agg)) {
+    if (!bounded && plain_single_table_read &&
+        (is_bounded_read || is_scalar_agg)) {
       compiled->immutable_exact_read = true;
       StoreCompiledPlan(plan_cache_fingerprint_, compiled);
     }
@@ -10108,7 +10133,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
 
 optional<Executor> SqlEngine::ServeFromPlanCache(
     TxnCtx& ctx, const string& fingerprint, const vector<Value>& parameters,
-    bool require_immutable_exact_read) {
+    bool require_immutable_exact_read, string_view source_sql) {
   if (HasSessionLocalDefinitions() || IsVolatileSpecializedPlan(fingerprint)) {
     return nullopt;
   }
@@ -10131,6 +10156,12 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
       PreparedPlanCache::Instance().Erase(fingerprint, opt_bits);
     }
   };
+  if (compiled->select_shape &&
+      !compiled->select_shape->bounded_search_sql.empty() &&
+      compiled->select_shape->bounded_search_sql != source_sql) {
+    Bump(PlanCacheStats().parameter_mismatches);
+    return nullopt;
+  }
   // A compiled DML command can execute during replay, before the caller
   // gets an executor. Decline it before binding any mutable parameter slots.
   if (select_only_ && compiled->kind != CompiledPlan::Kind::kSelect &&

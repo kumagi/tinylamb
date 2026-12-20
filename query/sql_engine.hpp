@@ -245,14 +245,17 @@ class SqlEngine {
                                          Plan* derived_plan_out = nullptr);
   std::optional<Executor> ServeFromPlanCache(
       TransactionContext& ctx, const std::string& fingerprint,
-      const std::vector<Value>& parameters,
-      bool require_immutable_exact_read = false);
-  void set_plan_cache_candidate(std::string fp, std::vector<Value> params) {
+      const std::vector<Value>& parameters, bool require_immutable_exact_read,
+      std::string_view source_sql);
+  void set_plan_cache_candidate(std::string fp, std::vector<Value> params,
+                                std::string_view source_sql) {
+    plan_cache_source_sql_ = source_sql;
     plan_cache_fingerprint_ = std::move(fp);
     plan_cache_parameters_ = std::move(params);
     plan_cache_exact_only_ = false;
   }
   void clear_plan_cache_candidate() {
+    plan_cache_source_sql_ = {};
     plan_cache_fingerprint_.clear();
     plan_cache_parameters_.clear();
     plan_cache_exact_only_ = false;
@@ -294,6 +297,8 @@ class SqlEngine {
   std::vector<ValueType> result_column_types_;
   std::vector<Column> result_columns_;
   std::string plan_cache_fingerprint_;
+  // Borrowed only inside PrepareImpl's PlanCacheCandidateGuard.
+  std::string_view plan_cache_source_sql_;
   bool plan_cache_exact_only_{false};
   size_t fused_sibling_aggregates_{0};
   size_t cte_restriction_pushdowns_{0};
@@ -348,6 +353,7 @@ class SqlEngine {
                     e.result_column_types_, e.result_columns_, e.last_error_,
                     e.last_parse_input_offset_, e.last_parse_failure_retryable_,
                     e.plan_cache_fingerprint_, e.plan_cache_parameters_,
+                    e.plan_cache_source_sql_, e.plan_cache_exact_only_,
                     e.fused_sibling_aggregates_, e.cte_restriction_pushdowns_,
                     e.inner_prefix_pullups_, e.cte_materialization_attempts_);
   }
@@ -358,8 +364,8 @@ class SqlEngine {
         std::tuple<std::optional<StatementType>, bool, std::string,
                    std::vector<std::string>, std::vector<ValueType>,
                    std::vector<Column>, std::string, std::optional<size_t>,
-                   bool, std::string, std::vector<Value>, size_t, size_t,
-                   size_t, size_t>;
+                   bool, std::string, std::vector<Value>, std::string_view,
+                   bool, size_t, size_t, size_t, size_t>;
     explicit NestedPrepareState(SqlEngine& engine)
         : e_(engine),
           saved_(TieStmtState(engine)),

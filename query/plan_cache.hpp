@@ -395,6 +395,10 @@ struct CompiledPlan {
   std::vector<std::shared_ptr<TableStatistics>> retained_stats;
 
   struct SelectShape {
+    // A completed physical candidate from a step-bounded search is valid
+    // for this statement only. Never generalize it to a template or publish
+    // it to the global cache.
+    std::string bounded_search_sql;
     std::vector<std::string> column_names;
     std::vector<Expression> column_name_expressions;
     std::vector<ValueType> column_types;
@@ -435,7 +439,7 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
   }
   if (plan.select_shape != nullptr) {
     const auto& s = *plan.select_shape;
-    bytes += sizeof(CompiledPlan::SelectShape) +
+    bytes += sizeof(CompiledPlan::SelectShape) + s.bounded_search_sql.size() +
              (s.column_name_expressions.size() * (sizeof(Expression) + 64U)) +
              (s.column_types.size() * sizeof(ValueType)) +
              (s.columns.size() * sizeof(Column));
@@ -1164,8 +1168,11 @@ class PreparedPlanCache {
   }
 
   void Store(std::string_view fingerprint, CompiledPlanPtr plan) {
-    if (plan == nullptr || (plan->kind != CompiledPlan::Kind::kInsert &&
-                            !AreParameterSlotsImmutable(*plan))) {
+    if (plan == nullptr ||
+        (plan->select_shape &&
+         !plan->select_shape->bounded_search_sql.empty()) ||
+        (plan->kind != CompiledPlan::Kind::kInsert &&
+         !AreParameterSlotsImmutable(*plan))) {
       return;
     }
     const size_t entry_bytes = EstimateCompiledPlanBytes(fingerprint, *plan);

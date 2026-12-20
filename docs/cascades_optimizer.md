@@ -18,12 +18,11 @@ implementations; changes to physical operators may touch both.
 The current audit and complete registry are in [optimizer_rule_audit.md](optimizer_rule_audit.md).
 There are 95 logical and 46 physical registrations. Normal single-table queries
 use the same memo as joins; only exact MIN/MAX index endpoint retrieval retains
-its specialized shortcut. For grouped statements, `SqlEngine` defaults to the
-hand-rolled relational route (`OptimizeRelational`); `TINYLAMB_GROUPED_ROUTE=cascades`
-(or an OOC-constrained budget forcing `TryLowerGroupedStatementToPipeline`)
-restores the Cascades-first order where simple single-table column-key GROUP BY
-enters `Optimizer::OptimizeGrouping` on the memo and richer grouped SQL falls
-back to `GroupByPlan` / relational finish.
+its specialized shortcut. For multi-table GROUP BY without WITH,
+HAVING, QUALIFY, ORDER BY, LIMIT or DISTINCT, `SqlEngine` first tries
+`Optimizer::OptimizeGrouping` so Cascades can optimize joins and aggregation
+together. Other grouped statements use the grouped pipeline binder when
+eligible, with `GroupByPlan` available for the general finish.
 
 Exploration seeds reachable children before parents. A changed child group
 requeues previously processed dependents from their first expression, while
@@ -196,12 +195,19 @@ spillable pipelines (the historical `TINYLAMB_EXEC_ENGINE=legacy`,
 `TryCreateDirectColumnarScanOrTopNExecutor`, and `WITH TIES` bypasses have been
 retired, and `PlanBase::EmitExecutor` on retired physical `Plan` nodes in
 `executor/relational_factory.cpp` likewise routes through `EmitViaPipeline`).
-For grouped statements, `SqlEngine` routes supported single-table queries (and
-Cascades/OOC-pressure routes controlled by `TINYLAMB_GROUPED_ROUTE` and memory
-budgets) through `TryLowerGroupedStatementToPipeline`
-(`query/grouped_pipeline_lowering.hpp`) when eligible, and uses the relational
-route (`RelationalPlan` / `GroupByPlan` in `executor/relational_factory.cpp`)
-otherwise. Notice also that planner shape policies
+Both memo aggregation and `TryLowerGroupedStatementToPipeline` feed the same
+compiled grouped SELECT cache. Only a retainable `HighQuery` may be replayed.
+Replay checks literal values and rebuilds execution state for the current
+transaction. Plans with incomplete search, parameter slots, measured order or
+snapshot-dependent proofs are ineligible. Projection wrappers propagate
+search and snapshot flags from the selected plan.
+
+Flat SELECT has one exception for incomplete search. If rule exploration
+exhausts its step budget (`step_budget_exhausted`) and yields a costed plan,
+the session may reuse it in its existing LRU for identical SQL text only.
+Other search cutoffs remain ineligible.
+
+Notice also that planner shape policies
 (`kSortDefaultMemoryBudgetBytes`, `kWindowDefaultMemoryBudgetBytes`,
 `kAggregateDefaultMemoryBudgetBytes` = 64 MiB) still use static defaults for cost
 modeling independently of dynamic runtime `QueryMemoryGrant` admission.

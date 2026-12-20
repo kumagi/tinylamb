@@ -129,6 +129,67 @@ class SqlEngineExtraTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
+TEST_F(SqlEngineExtraTest, BudgetedSearchReplaysOnlyTheSameSessionStatement) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache cache;
+  ScopedPreparedPlanSession scope(&cache);
+  // Six independent sources exercise the join search cap with one output
+  // row per source. Their aggregates must still read the current snapshot.
+  const auto query = [](int first_limit) {
+    std::string sql = "SELECT * FROM ";
+    for (int i = 1; i <= 6; ++i) {
+      if (i != 1) sql += ", ";
+      sql += "(SELECT COUNT(DISTINCT k) AS n" + std::to_string(i) +
+             " FROM t WHERE k <= " + std::to_string(i == 1 ? first_limit : i) +
+             ") AS src" + std::to_string(i);
+    }
+    return sql;
+  };
+  const auto sql = query(1);
+  const auto key = ExtractSqlTemplate(sql).fingerprint;
+  ASSERT_EQ(ExtractSqlTemplate(query(2)).fingerprint, key);
+  const auto lookup = [&] {
+    return FindThreadCompiledPlan(key, database_.get(),
+                                  database_->SchemaEpoch());
+  };
+
+  ExpectQuery(
+      sql, {Row({Value(1), Value(2), Value(3), Value(3), Value(3), Value(3)})});
+  auto cached = lookup();
+  ASSERT_TRUE(cached && cached->program && cached->select_shape);
+  EXPECT_EQ(cached->select_shape->bounded_search_sql, sql);
+  EXPECT_TRUE(cached->parameter_slots.empty());
+  EXPECT_FALSE(cached->immutable_exact_read);
+  PreparedPlanCache::Instance().Store(key, cached);
+  {
+    PreparedPlanSessionCache other;
+    ScopedPreparedPlanSession separate(&other);
+    EXPECT_FALSE(lookup());
+    EXPECT_FALSE(PreparedPlanCache::Instance().Find(key, database_.get(),
+                                                    database_->SchemaEpoch()));
+  }
+
+  RunSql(engine_.get(), context_.get(), "INSERT INTO t VALUES (4, 'd', 4.5)");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const auto before = PlanCacheStats().replays.load();
+  ExpectQuery(
+      sql, {Row({Value(1), Value(2), Value(3), Value(4), Value(4), Value(4)})});
+  EXPECT_EQ(PlanCacheStats().replays.load(), before + 1);
+  EXPECT_EQ(lookup(), cached);
+  ExpectQuery(
+      query(2),
+      {Row({Value(2), Value(2), Value(3), Value(4), Value(4), Value(4)})});
+  EXPECT_EQ(PlanCacheStats().replays.load(), before + 1);
+  EXPECT_NE(lookup(), cached);
+
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE cache_epoch (x INT64)");
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  EXPECT_FALSE(lookup());
+}
+
 TEST_F(SqlEngineExtraTest, SelectOnlyEnforcesKindBeforeReplayAndPreparation) {
   ASSERT_SUCCESS(context_->PreCommit());
   *context_ = database_->BeginContext();
@@ -4271,6 +4332,47 @@ TEST_F(SqlEngineExtraTest, FilteredSmallDimJoinStatsDoNotCollapseToZero) {
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0].AsInt64(), 2);
   EXPECT_EQ(plan.find("estimated rows: 0)"), std::string::npos) << plan;
+}
+
+TEST_F(SqlEngineExtraTest, GroupedMemoReplaysExactPlanAcrossTransactions) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE memo_fact (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE memo_dim (k INT64, tag STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO memo_fact VALUES (1, 5), (1, 7), (2, 9)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO memo_dim VALUES (1, 'x'), (2, 'y')");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  PreparedPlanCache::Instance().Clear();
+  thread_compiled_plans.clear();
+  const auto read = [&](const std::string& tag) {
+    auto ctx = database_->BeginReadOnlyContext();
+    auto rows = RunSql(engine_.get(), &ctx,
+                       "SELECT d.tag, COUNT(*) AS n, AVG(f.v) AS mean_v "
+                       "FROM memo_fact f, memo_dim d WHERE f.k = d.k "
+                       "AND d.tag = '" +
+                           tag + "' GROUP BY d.tag");
+    EXPECT_EQ(ctx.PreCommit(), Status::kSuccess);
+    return rows;
+  };
+
+  const auto first = read("x");
+  const auto before = PlanCacheStats().replays.load();
+  const auto replay = read("x");
+
+  ASSERT_EQ(first.size(), 1U);
+  EXPECT_EQ(first[0][0].AsStringView(), "x");
+  EXPECT_EQ(first[0][1].AsInt64(), 2);
+  EXPECT_DOUBLE_EQ(first[0][2].value.double_value, 6.0);
+  EXPECT_EQ(first, replay);
+  EXPECT_GT(PlanCacheStats().replays.load(), before);
+
+  const auto changed = read("y");
+  ASSERT_EQ(changed.size(), 1U);
+  EXPECT_EQ(changed[0][0].AsStringView(), "y");
+  EXPECT_EQ(changed[0][1].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(changed[0][2].value.double_value, 9.0);
 }
 
 TEST_F(SqlEngineExtraTest, GroupedCorePlanCacheHitsAndInvalidatesOnDdl) {
