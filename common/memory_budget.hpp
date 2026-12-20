@@ -63,6 +63,13 @@ struct OocTelemetrySnapshot {
   size_t op_peak_bytes{0};
   uint64_t spill_bytes{0};
   uint64_t spill_ops{0};
+  // Successful SpillStore reads, counted once per nonempty Read even
+  // across multiple runs. Times sum synchronous PreadAll/PwriteAll work
+  // across workers and include page-cache hits, not just device waits.
+  uint64_t spill_read_bytes{0};
+  uint64_t spill_read_ops{0};
+  uint64_t spill_read_ns{0};
+  uint64_t spill_write_ns{0};
   uint32_t max_partition_depth{0};
   uint64_t skew_fallbacks{0};
   uint64_t reclaim_calls{0};
@@ -87,13 +94,18 @@ struct OocQueryMetrics {
   alignas(64) std::atomic<size_t> op_peak_bytes{0};
   alignas(64) std::atomic<uint64_t> spill_bytes{0};
   std::atomic<uint64_t> spill_ops{0};
+  std::atomic<uint64_t> spill_read_bytes{0};
+  std::atomic<uint64_t> spill_read_ops{0};
+  std::atomic<uint64_t> spill_read_ns{0};
+  std::atomic<uint64_t> spill_write_ns{0};
   alignas(64) std::atomic<uint32_t> max_partition_depth{0};
   std::atomic<uint64_t> skew_fallbacks{0};
   alignas(64) std::atomic<uint64_t> reclaim_calls{0};
   std::atomic<uint64_t> reclaim_bytes{0};
 
   void RecordOperatorPeakBytes(size_t bytes) noexcept;
-  void RecordSpillBytes(size_t bytes) noexcept;
+  void RecordSpillBytes(size_t bytes, uint64_t write_ns = 0) noexcept;
+  void RecordSpillRead(size_t bytes, uint64_t read_ns) noexcept;
   void RecordPartitionDepth(uint32_t depth) noexcept;
   void RecordSkewFallback() noexcept;
   void RecordReclaim(size_t bytes) noexcept;
@@ -225,7 +237,8 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void ResetPeaks() noexcept;
 
   void RecordOperatorPeakBytes(size_t bytes) noexcept;
-  void RecordSpillBytes(size_t bytes) noexcept;
+  void RecordSpillBytes(size_t bytes, uint64_t write_ns = 0) noexcept;
+  void RecordSpillRead(size_t bytes, uint64_t read_ns) noexcept;
   void RecordPartitionDepth(uint32_t depth) noexcept;
   void RecordSkewFallback() noexcept;
   void RecordReclaim(size_t bytes) noexcept;

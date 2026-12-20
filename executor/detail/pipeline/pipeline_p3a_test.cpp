@@ -216,6 +216,7 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       if (fault == Fault::kPull && id == 1 && batch == 33)
         return Status::kIOError;
       OocQueryScope::RecordDecode(stage + 1);
+      ProcessMemoryBudget::Global().RecordSpillRead(2, 3);
       out->Append(Row({Value(Token(id, batch))}));
       return true;
     }
@@ -293,6 +294,10 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       constexpr size_t batches = 34 + 51 + 68;
       EXPECT_EQ(exec.Metrics().ooc.decoded_bytes, batches * 6);
       const auto report = exec.ExplainPipeline();
+      EXPECT_NE(report.find("spill_read_bytes=" + std::to_string(6 * batches) +
+                            "B spill_read_ops=" + std::to_string(3 * batches) +
+                            " spill_read_ns=" + std::to_string(9 * batches)),
+                std::string::npos);
       EXPECT_EQ(report.find("stage_time[3]"), std::string::npos);
       for (const auto& stage : stages) {
         const auto timing = report.find(
@@ -306,6 +311,11 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
                         std::to_string(batches * (stage->stage + 1)) + " "),
             std::string::npos)
             << report;
+        EXPECT_NE(report.find(" read=" + std::to_string(2 * batches) +
+                                  " reads=" + std::to_string(batches) +
+                                  " read_ns=" + std::to_string(3 * batches),
+                              timing),
+                  std::string::npos);
         EXPECT_EQ(stage->opens.load(), 1U);
         EXPECT_EQ(stage->inits.load(), 1U);
         EXPECT_EQ(stage->combines.load(), 1U);

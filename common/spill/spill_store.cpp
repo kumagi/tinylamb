@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -24,6 +25,14 @@ namespace {
 constexpr size_t kBlk = SpillStore::kBlockSize;
 constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
 constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+
+using Clock = std::chrono::steady_clock;
+
+uint64_t IoElapsedNs(Clock::time_point start) noexcept {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start)
+          .count());
+}
 
 constexpr int64_t BlockOffset(uint64_t block, size_t intra = 0) noexcept {
   return static_cast<int64_t>((block * kBlk) + intra);
@@ -593,6 +602,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
   // Run coalesced Pwrite I/O outside `stripe.mu`.
   Status io_status = Status::kSuccess;
   uint64_t written_extent = 0;
+  uint64_t write_ns = 0;
   const auto* bytes = static_cast<const uint8_t*>(data);
   try {
     for (const IoRun& run : plan) {
@@ -606,8 +616,10 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
           BlockOffset(run.start_block, run.offset_in_first_block);
       size_t written = 0;
       physical_write_ops_.fetch_add(1, std::memory_order_relaxed);
+      const auto start = Clock::now();
       const int rc = platform::PwriteAll(fd, bytes + run.buf_offset,
                                          run.total_len, file_off, &written);
+      if (rc == 0) write_ns += IoElapsedNs(start);
       if (written != 0) {
         written_extent =
             std::max(written_extent, static_cast<uint64_t>(file_off) + written);
@@ -661,7 +673,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     NotifyIfDrainedLocked(stripe);
   }
   bytes_written_.fetch_add(len, std::memory_order_relaxed);
-  ProcessMemoryBudget::Global().RecordSpillBytes(len);
+  ProcessMemoryBudget::Global().RecordSpillBytes(len, write_ns);
   return Status::kSuccess;
 }
 
@@ -720,6 +732,7 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
 
   ScopeExit unpin([&] { ReleaseReadPin(stripe, id); });
   auto* out = static_cast<uint8_t*>(dst);
+  uint64_t read_ns = 0;
   try {
     for (const IoRun& run : plan) {
       // T37: consume once per physical Pread, mirroring Append.
@@ -730,8 +743,10 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
       const int64_t file_off =
           BlockOffset(run.start_block, run.offset_in_first_block);
       physical_read_ops_.fetch_add(1, std::memory_order_relaxed);
+      const auto start = Clock::now();
       const int rc =
           platform::PreadAll(fd, out + run.buf_offset, run.total_len, file_off);
+      if (rc == 0) read_ns += IoElapsedNs(start);
       if (rc > 0) {
         return StatusError(StatusCode::kCorrupt,
                            "unexpected EOF while reading spill segment");
@@ -744,6 +759,7 @@ Status SpillStore::Read(SpillSegmentId id, uint64_t offset, void* dst,
     return StatusFromCurrentException("exception during spill read");
   }
   bytes_read_.fetch_add(len, std::memory_order_relaxed);
+  ProcessMemoryBudget::Global().RecordSpillRead(len, read_ns);
   return Status::kSuccess;
 }
 

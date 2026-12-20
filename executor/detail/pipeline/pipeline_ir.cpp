@@ -2393,6 +2393,11 @@ static void ExplainCompaction(std::ostream& out,
   if (m.barrier_wait_ns > 0) {
     out << " barrier_wait_ns=" << m.barrier_wait_ns;
   }
+  if (m.spill_read_ops)
+    out << " spill_read_bytes=" << m.spill_read_bytes
+        << "B spill_read_ops=" << m.spill_read_ops
+        << " spill_read_ns=" << m.spill_read_ns;
+  if (m.spill_write_ns) out << " spill_write_ns=" << m.spill_write_ns;
   if (m.spill_repartition_bytes > 0) {
     out << " spill_repartition_bytes=" << m.spill_repartition_bytes << "B";
   }
@@ -2408,10 +2413,10 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
           << " finish_ns=" << metrics.finish_ns.load(std::memory_order_relaxed)
           << " }";
     const auto m = metrics.movement.Snapshot();
-    if (!(m.spill_bytes || m.row_conversions || m.decoded_bytes ||
-          m.tlcs_requested_bytes || m.tlcs_pread_bytes || m.copied_bytes ||
-          m.spill_repartition_bytes || m.max_partition_depth ||
-          m.reclaim_calls))
+    if (!(m.spill_bytes || m.spill_read_ops || m.row_conversions ||
+          m.decoded_bytes || m.tlcs_requested_bytes || m.tlcs_pread_bytes ||
+          m.copied_bytes || m.spill_repartition_bytes ||
+          m.max_partition_depth || m.reclaim_calls))
       continue;
     out << " stage_io[" << i << "]{";
     if (m.row_conversions) out << " rows=" << m.row_conversions;
@@ -2423,6 +2428,10 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
           << " tlcs_mapped=" << m.tlcs_mapped_bytes;
     if (m.copied_bytes) out << " copied=" << m.copied_bytes;
     if (m.spill_bytes) out << " spill=" << m.spill_bytes;
+    if (m.spill_read_ops)
+      out << " read=" << m.spill_read_bytes << " reads=" << m.spill_read_ops
+          << " read_ns=" << m.spill_read_ns;
+    if (m.spill_write_ns) out << " write_ns=" << m.spill_write_ns;
     if (m.spill_repartition_bytes)
       out << " repartition=" << m.spill_repartition_bytes;
     if (m.max_partition_depth) out << " depth=" << m.max_partition_depth;
