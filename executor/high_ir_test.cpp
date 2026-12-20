@@ -30,6 +30,7 @@
 #include "expression/case_expression.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
@@ -870,6 +871,135 @@ TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
       }
     }
   }
+}
+
+void CheckBuiltinStage(const Schema& schema, DataChunk input,
+                       const Expression& expr,
+                       const std::vector<uint32_t>& safe,
+                       const std::vector<uint32_t>& bad,
+                       ScalarFunctionId direct = ScalarFunctionId::kUnknown) {
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  ASSERT_TRUE(item->program.Valid());
+  if (direct != ScalarFunctionId::kUnknown) {
+    ASSERT_EQ(item->program.code.size(), 2U);
+    EXPECT_EQ(item->program.code.back(),
+              (LambScalar::Inst{LambScalar::Kind::kCallBuiltin,
+                                0,
+                                0,
+                                {},
+                                ValueType::kDouble,
+                                {},
+                                direct}));
+  } else {
+    ASSERT_TRUE(item->program.HasShortCircuit());
+  }
+  bound.stage = *item;
+  ASSERT_FALSE(safe.empty());
+  for (bool jit : {false, true}) {
+    SCOPED_TRACE(jit ? "LLVM" : "C++");
+    if (jit) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    // A successful replay alone would hide a spurious kernel rejection.
+    auto check_kernel = [&](uint64_t expected) {
+      if (!jit) return;
+      std::vector<LambScalar::Input> views;
+      ASSERT_TRUE(BindStageInputs(input, *item, views));
+      std::vector<int64_t> bits(input.Size());
+      std::vector<uint8_t> nulls(input.Size());
+      EXPECT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
+                                       input.Selection().data(), input.Size(),
+                                       bits.data(), nulls.data()),
+                expected);
+    };
+    input.SetSelection(safe);
+    check_kernel(safe.size());
+    bool attempted = false;
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
+                          bound.Evaluate(input, schema, &attempted));
+
+    EXPECT_EQ(attempted, jit);
+    ASSERT_EQ(output.Size(), safe.size());
+    for (size_t i = 0; i < safe.size(); ++i) {
+      ASSIGN_OR_ASSERT_FAIL(Value, ast,
+                            expr->TryEvaluate(input.RowAt(i), schema));
+      const auto value = output.ValueAt(i);
+      ASSERT_EQ(value.type, ast.type);
+      EXPECT_EQ(value, ast) << i;
+      if (!ast.IsNull() && ast.AsDouble() == 0.0)
+        EXPECT_EQ(std::signbit(value.AsDouble()), std::signbit(ast.AsDouble()));
+    }
+    for (auto row : bad) {
+      input.SetSelection(
+          std::array<uint32_t, 3>{safe.front(), row, bad.front()});
+      const auto ast = expr->TryEvaluate(input.RowAt(1), schema);
+      ASSERT_FALSE(ast.HasValue());
+      check_kernel(UINT64_MAX);
+
+      const auto result = bound.Evaluate(input, schema, &attempted);
+
+      EXPECT_EQ(attempted, jit);
+      ASSERT_FALSE(result.HasValue());
+      EXPECT_EQ(result.GetStatus(), ast.GetStatus());
+      EXPECT_EQ(result.GetStatus().GetMessage(), ast.GetStatus().GetMessage());
+    }
+  }
+}
+
+TEST(HighProgramTest, BuiltinStageSeparatesSameShapeNumericCalls) {
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value()}));
+  input.Append(Row({Value(1), Value(0.5)}));
+  input.Append(Row({Value(0), Value(-0.0)}));
+  input.Append(Row({Value(-1), Value(-1.0)}));
+  input.Append(Row({Value(2), Value(2.0)}));
+  input.Append(
+      Row({Value(INT64_MAX), Value(std::numeric_limits<double>::infinity())}));
+  input.Append(
+      Row({Value(INT64_MIN), Value(std::numeric_limits<double>::quiet_NaN())}));
+
+  for (const auto* col : {"t.i", "t.d"}) {
+    for (auto id : {kSqrt, kLn,  kAcos, kAsin,    kCbrt,    kExp,  kCos,
+                    kSin,  kTan, kAtan, kRadians, kDegrees, kCosh, kSinh,
+                    kTanh, kCsc, kSec,  kCot,     kSech,    kCsch, kCoth}) {
+      const std::string name(ScalarFunctionName(id));
+      SCOPED_TRACE(name + "(" + col + ")");
+      auto expr = FunctionCallExp(name, {ColumnValueExp(col)});
+      std::vector<uint32_t> safe{1}, bad;
+      for (uint32_t i = 0; i < input.Size(); ++i) {
+        const auto ast = expr->TryEvaluate(input.RowAt(i), schema);
+        (ast.HasValue() ? safe : bad).push_back(i);
+      }
+      CheckBuiltinStage(schema, input, expr, safe, bad, id);
+    }
+  }
+}
+
+TEST(HighProgramTest, BuiltinStageReplaysOnlyActiveDomainErrorsInLogicalOrder) {
+  const Schema schema(
+      "t", {Column("flag", ValueType::kInt64), Column("x", ValueType::kInt64),
+            Column("y", ValueType::kDouble)});
+  auto positive = BinaryExpressionExp(ColumnValueExp("t.flag"),
+                                      BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(0)));
+  auto expr = FunctionCallExp(
+      "if", {positive, FunctionCallExp("sqrt", {ColumnValueExp("t.x")}),
+             FunctionCallExp("ln", {ColumnValueExp("t.y")})});
+  DataChunk input(schema);
+  input.Append(Row({Value(0), Value(-1), Value(1.0)}));
+  input.Append(Row({Value(1), Value(4), Value(-1.0)}));
+  input.Append(Row({Value(), Value(-1), Value()}));
+  input.Append(Row({Value(1), Value(-1), Value(1.0)}));
+  input.Append(Row({Value(0), Value(4), Value(0.0)}));
+
+  CheckBuiltinStage(schema, input, expr, {1, 2, 0, 1}, {3, 4});
 }
 
 TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {

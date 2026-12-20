@@ -108,7 +108,21 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                              : nullptr;
       const bool coalesce = call && (call->FuncId() == F::kCoalesce ||
                                      call->FuncId() == F::kIfnull);
-      if (call && !coalesce && call->FuncId() != F::kIf) return false;
+      if (call && !coalesce && call->FuncId() != F::kIf) {
+        const auto& args = call->Args();
+        if (args.size() != 1 || !self(self, args.front())) return false;
+        const auto type =
+            LambScalar::BuiltinResult(call->FuncId(), code.back().type);
+        if (!type || code.size() >= UINT32_MAX) return false;
+        code.push_back({kCallBuiltin,
+                        static_cast<uint32_t>(code.size() - 1),
+                        0,
+                        {},
+                        *type,
+                        {},
+                        call->FuncId()});
+        return true;
+      }
       // Fold multi-arm expressions from the right, keeping source evaluation
       // order without recursively constructing an auxiliary expression tree.
       const auto start = code.size();

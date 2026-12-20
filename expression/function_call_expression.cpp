@@ -40,6 +40,7 @@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -1933,7 +1934,7 @@ ValOr CheckFpOverflow(double input_val, double result_val, SV label) {
   return Value(result_val);
 }
 template <typename Fn>
-ValOr EvalUnaryDouble(const Vals& av, SV label, Fn&& compute) {
+ValOr EvalUnaryDouble(std::span<const Value> av, SV label, Fn&& compute) {
   FAIL_IF(av.size() != 1, string(label) + " requires 1 argument");
   NULL_IF(av[0].IsNull());
   LET(double, v, ToDblChk(av[0], label));
@@ -2073,7 +2074,7 @@ ValOr EvaluateValueTableProto(const string& name, const Vals& av,
   LET(string, proto_text, TryConstructProtoText(type_name, fields));
   return Value(std::move(proto_text));
 }
-Status CheckArity(const Vals& av, size_t exact, SV label) {
+Status CheckArity(std::span<const Value> av, size_t exact, SV label) {
   RET_IF(av.size() == exact, Status::kSuccess);
   return ErrArg(string(label) + " requires " + to_string(exact) +
                 (exact == 1 ? " argument" : " arguments"));
@@ -2089,7 +2090,7 @@ Status CheckArityRange(const Vals& av, size_t lo, size_t hi, SV lbl) {
                 (hi == lo + 1 ? " or " : " to ") + to_string(hi) +
                 " arguments");
 }
-bool HasNull(const Vals& av) {
+bool HasNull(std::span<const Value> av) {
   return std::ranges::any_of(av, [](const Value& v) { return v.IsNull(); });
 }
 std::mt19937_64& SharedThreadRng() {
@@ -2497,7 +2498,7 @@ ValOr EvalSafeArith(const string& name, const Vals& av, SF id) {
       id == SF::kSafeAdd ? l + r : (id == SF::kSafeSubtract ? l - r : l * r);
   return (isfinite(l) && isfinite(r) && !isfinite(chk)) ? Value() : Value(chk);
 }
-ValOr EvalUnaryMathTable(const string& name, const Vals& av, SF id,
+ValOr EvalUnaryMathTable(SV name, std::span<const Value> av, SF id,
                          bool* found) {
   struct Entry {
     SF id;
@@ -5021,6 +5022,17 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
 }
 
 }  // namespace
+
+ValOr ExecuteUnaryMathBuiltin(SF id, const Value& input) {
+  bool found = false;
+  // The typed caller supplies a single signed numeric value or NULL.
+  // The name is only needed to diagnose an invalid argument binding.
+  const auto label =
+      input.IsNull() || IsNumeric(input) ? SV{} : ScalarFunctionName(id);
+  auto result = EvalUnaryMathTable(label, {&input, 1}, id, &found);
+  if (!found) return Status::kInvalidArgument;
+  return result;
+}
 
 ValOr ExecuteFunction(const string& name, const Vals& values) {
   return ExecuteBuiltin(name, values, LookupScalarFunctionId(name));

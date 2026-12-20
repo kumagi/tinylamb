@@ -23,6 +23,7 @@
 #include "expression/case_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -4103,6 +4104,13 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kLiteral:
           values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
+        case kCallBuiltin: {
+          ASSIGN_OR_RETURN(
+              Value, result,
+              ExecuteUnaryMathBuiltin(inst.builtin, values[inst.lhs]));
+          values[id] = std::move(result);
+          break;
+        }
         case kUnary: {
           ASSIGN_OR_RETURN(Value, result,
                            TryEvaluateUnary(inst.unary, values[inst.lhs]));

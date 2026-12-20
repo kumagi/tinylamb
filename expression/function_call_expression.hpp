@@ -36,6 +36,10 @@ bool JsonTextToValue(std::string_view text, Value* parsed);
 std::string EncodeStructMemberJson(const Value& value);
 
 class FunctionCallExpression;
+// Allocation-free argument binding for a fixed-width unary math stage.
+[[nodiscard]] StatusOr<Value> ExecuteUnaryMathBuiltin(ScalarFunctionId id,
+                                                      const Value& input);
+
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
 

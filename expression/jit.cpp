@@ -37,6 +37,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "type/date.hpp"
@@ -711,6 +712,9 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     if (!program) return;
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
+      if (inst.kind == LambScalar::Kind::kCallBuiltin)
+        key.append(reinterpret_cast<const char*>(&inst.builtin),
+                   sizeof(inst.builtin));
       key.push_back(static_cast<char>(inst.unary));
       key.push_back(static_cast<char>(inst.op));
       key.push_back(static_cast<char>(inst.type));
@@ -1917,6 +1921,25 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
 SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c);
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
+// This address is process-local, like the exact SUM runtime helper. No
+// query-owned objects or exception state cross the generated call boundary.
+// A failure rejects the private output batch for ordered status replay.
+extern "C" uint64_t TinylambUnaryMath(uint32_t id, double input,
+                                      uint64_t* bits) noexcept {
+  try {
+    auto result = ExecuteUnaryMathBuiltin(static_cast<ScalarFunctionId>(id),
+                                          Value(input));
+    if (!result.HasValue() || result.Value().type != ValueType::kDouble)
+      return 1;
+    *bits = std::bit_cast<uint64_t>(result.Value().value.double_value);
+    return 0;
+  } catch (...) {
+    return 1;
+  }
+}
+
+Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
+
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                optional<JitPackedLayout> packed_layout) {
@@ -1930,6 +1953,20 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                               "tinylamb_scalar_stage", LFn::ExternalLinkage,
                               {5}, {0, 1, 3, 4});
   u.Entry(fn);
+  auto has_call = [](const LambScalar* program) {
+    return program &&
+           std::any_of(program->code.begin(), program->code.end(),
+                       [](const auto& inst) {
+                         return inst.kind == LambScalar::Kind::kCallBuiltin;
+                       });
+  };
+  // One slot per invocation, outside all lane loops.
+  Val* call_result = nullptr;
+  if (has_call(filter) ||
+      std::any_of(programs.begin(), programs.end(), has_call)) {
+    call_result = u.b.CreateAlloca(u.i64);
+    u.Store(u.I64(0), call_result);
+  }
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
   static_assert(sizeof(Output) == 4 * sizeof(void*) &&
@@ -1959,6 +1996,22 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     // eagerly in the interpreter, including their error checks.
     Val* eager_error = BFalse(u);
     const bool masked = program.HasShortCircuit();
+    // Calls must not execute in untaken arms. Only control-flow trees
+    // need parents, and Valid has checked their contiguous postorder.
+    vector<size_t> parents;
+    if (masked && has_call(&program)) {
+      using enum LambScalar::Kind;
+      parents.resize(program.code.size(), program.code.size());
+      for (size_t i = 0; i < program.code.size(); ++i) {
+        const auto& node = program.code[i];
+        if (node.kind == kInput || node.kind == kLiteral || node.kind == kNull)
+          continue;
+        parents[node.lhs] = i;
+        if (node.kind == kUnary || node.kind == kCallBuiltin) continue;
+        parents[node.rhs] = i;
+        if (node.kind == kSelect) parents[i - 1] = i;
+      }
+    }
     vector<Checked> values;
     values.reserve(program.code.size());
     for (const auto& inst : program.code) {
@@ -1991,6 +2044,51 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         case kNull:
           value = {u.I64(0), BTrue(u), inst.type == ValueType::kDouble};
           break;
+        case kCallBuiltin: {
+          const auto& arg = values[inst.lhs];
+          auto* active =
+              u.Not(u.Or(arg.value.is_null, masked ? arg.failed : eager_error));
+          if (invalid_code) active = u.And(active, u.Not(invalid_code));
+          for (size_t i = values.size();
+               i < parents.size() && parents[i] < parents.size();
+               i = parents[i]) {
+            const auto& parent = program.code[parents[i]];
+            if (parent.lhs == i) continue;
+            const auto& left = values[parent.lhs];
+            active = u.And(active, u.Not(left.failed));
+            auto* missing = left.value.is_null;
+            if (parent.kind == kCoalesce) {
+              active = u.And(active, missing);
+            } else if (parent.kind == kSelect) {
+              auto* take =
+                  u.And(u.Not(missing), u.Ne(left.value.bits, u.I64(0)));
+              active = u.And(active, parent.rhs == i ? take : u.Not(take));
+            } else if (LambScalar::IsLogical(parent.op)) {
+              auto* need = parent.op == BO::kAnd
+                               ? u.Ne(left.value.bits, u.I64(0))
+                               : u.Eq(left.value.bits, u.I64(0));
+              active = u.And(active, u.Or(missing, need));
+            }
+          }
+          auto* code = u.IfElse(
+              active, "call_builtin",
+              [&]() -> Val* {
+                auto* sig = llvm::FunctionType::get(
+                    u.i64, {u.i32, u.b.getDoubleTy(), u.ptr}, false);
+                auto* callee = u.b.CreateIntToPtr(
+                    u.I64(reinterpret_cast<uintptr_t>(&TinylambUnaryMath)),
+                    u.ptr);
+                return u.b.CreateCall(
+                    sig, callee,
+                    {u.I32(static_cast<uint32_t>(inst.builtin)),
+                     EmitLaneToF64(u, arg.value), call_result});
+              },
+              [&] { return u.I64(0); });
+          value = {u.Load(u.i64, call_result), arg.value.is_null, true};
+          failed = u.Or(arg.failed, u.Ne(code, u.I64(0)));
+          if (!masked) eager_error = u.Or(eager_error, failed);
+          break;
+        }
         case kUnary: {
           const auto& child = values[inst.lhs];
           value = child.value.is_double

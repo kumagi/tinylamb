@@ -9,6 +9,7 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
+#include "expression/function_registry.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -35,15 +36,31 @@ struct LambScalar {
     kNull,
     kSelect,
     kCoalesce,
-    kUnary
+    kUnary,
+    kCallBuiltin
   };
   struct Inst {
+    // Keep the four byte-sized tags together so a full registry ID fits
+    // without expanding each instruction. Operand order stays unchanged.
+    constexpr Inst(Kind tag = {}, uint32_t left = {}, uint32_t right = {},
+                   BinaryOperation binary = {},
+                   ValueType result = ValueType::kInt64,
+                   UnaryOperation operation = {},
+                   ScalarFunctionId function = {})
+        : kind(tag),
+          op(binary),
+          type(result),
+          unary(operation),
+          lhs(left),
+          rhs(right),
+          builtin(function) {}
     Kind kind;
-    uint32_t lhs;
-    uint32_t rhs{};
     BinaryOperation op{};
     ValueType type{ValueType::kInt64};
     UnaryOperation unary{};
+    uint32_t lhs;
+    uint32_t rhs{};
+    ScalarFunctionId builtin{};
     bool operator==(const Inst&) const = default;
     [[nodiscard]] Value LiteralValue(int64_t bits) const {
       if (type == ValueType::kDate) return Value::DateFromDays(bits);
@@ -77,6 +94,37 @@ struct LambScalar {
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  [[nodiscard]] static std::optional<ValueType> BuiltinResult(
+      ScalarFunctionId builtin, ValueType input) noexcept {
+    if (input != ValueType::kInt64 && input != ValueType::kDouble) return {};
+    using enum ScalarFunctionId;
+    switch (builtin) {
+      case kCbrt:
+      case kExp:
+      case kCos:
+      case kSin:
+      case kTan:
+      case kAtan:
+      case kRadians:
+      case kDegrees:
+      case kCosh:
+      case kSinh:
+      case kTanh:
+      case kCsc:
+      case kSec:
+      case kCot:
+      case kSech:
+      case kCsch:
+      case kCoth:
+      case kSqrt:
+      case kLn:
+      case kAcos:
+      case kAsin:
+        return ValueType::kDouble;
+      default:
+        return {};
+    }
+  }
   [[nodiscard]] static std::optional<ValueType> UnaryResult(
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
@@ -129,6 +177,7 @@ struct LambScalar {
     const bool tree = HasShortCircuit();
     auto first = [&](uint32_t node) {
       while (code[node].kind == Kind::kUnary ||
+             code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
              code[node].kind == Kind::kCoalesce)
@@ -138,12 +187,21 @@ struct LambScalar {
     for (const auto& inst : code) {
       if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
         return false;
+      if (inst.kind != Kind::kCallBuiltin &&
+          inst.builtin != ScalarFunctionId::kUnknown)
+        return false;
       // Outside a control-flow tree a boolean can only feed another
       // boolean operation or a null test, never an arithmetic operand.
       if (!tree && id + 1 != code.size() && Predicate(inst) &&
           (code[id + 1].kind != Kind::kUnary || code[id + 1].lhs != id))
         return false;
       switch (inst.kind) {
+        case Kind::kCallBuiltin:
+          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
+              (tree && inst.lhs != id - 1) || Predicate(code[inst.lhs]) ||
+              BuiltinResult(inst.builtin, code[inst.lhs].type) != inst.type)
+            return false;
+          break;
         case Kind::kUnary:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
               (tree && inst.lhs != id - 1) ||
@@ -200,6 +258,7 @@ struct LambScalar {
     }
     return inputs != 0 &&
            (code.back().kind == Kind::kUnary ||
+            code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||
             code.back().kind == Kind::kCoalesce) &&
