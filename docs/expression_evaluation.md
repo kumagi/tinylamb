@@ -30,6 +30,10 @@ the native call and preserves the original value metadata during replay.
 
 A LambIR `IN` predicate can reuse the AST's compiled constant set when
 the probe and set share a signed INT64, DATE or uncollated STRING domain.
+Even a single constant can bind a set so a short list does not prevent stage
+compilation. Empty, all-NULL, dynamic or mixed-domain lists use ordinary
+expression evaluation. Materialized integer subqueries retain a four-value
+minimum for their optional index.
 A timestamp-shaped string in the list prevents indexing because the AST
 can compare different offsets by instant. The execution frame owns the
 expression and its index. Generated code

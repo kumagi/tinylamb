@@ -34,7 +34,7 @@ namespace tinylamb {
 
 namespace {
 
-constexpr size_t kFastInMinListSize = 4;
+constexpr size_t kMinMaterializedIndexSize = 4;
 constexpr uint64_t kMaxDenseBitsetBits = (64ULL << 10) * 8;
 constexpr size_t kMaxBitsetSparsityFactor = 64;
 
@@ -137,7 +137,7 @@ std::shared_ptr<const CompiledInConstantSet> CompileIntegerKeys(
 // Validate and size a borrowed list, then populate only its chosen layout.
 std::shared_ptr<const CompiledInConstantSet> CompileSet(
     size_t size, const auto& read, ValueType domain, QueryMemoryGrant* grant) {
-  if (size < kFastInMinListSize || size > (size_t{1} << 28U)) return {};
+  if (!size || size > (size_t{1} << 28U)) return {};
   size_t count = 0;
   int64_t mn = std::numeric_limits<int64_t>::max();
   int64_t mx = std::numeric_limits<int64_t>::min();
@@ -176,8 +176,6 @@ std::shared_ptr<const CompiledInConstantSet> CompileSet(
 
 std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
     const std::vector<Expression>& list) {
-  if (list.size() < kFastInMinListSize)
-    return std::make_shared<CompiledInConstantSet>();
   return CompileSet(
       list.size(),
       [&](size_t i) -> const Value* {
@@ -269,6 +267,9 @@ StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
 std::shared_ptr<const CompiledInConstantSet>
 CompiledInConstantSet::CompileIntegers(std::span<const Value> values,
                                        QueryMemoryGrant* grant) {
+  // Only a materialized subquery has an existing compact value array to
+  // probe directly. Constant lists also need a binding for stage evaluation.
+  if (values.size() < kMinMaterializedIndexSize) return {};
   try {
     return CompileSet(
         values.size(), [&](size_t i) { return &values[i]; }, ValueType::kInt64,

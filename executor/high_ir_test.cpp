@@ -1071,8 +1071,14 @@ TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
                     BinaryExpressionExp(active, BinaryOperation::kAnd, text),
                     all, {});
 
+  CheckBuiltinStage(schema, input, InExpressionExp(n, {one, one, one}), all,
+                    {});
+  CheckBuiltinStage(schema, input, InExpressionExp(d, {day(-1)}), all, {});
+  CheckBuiltinStage(
+      schema, input,
+      InExpressionExp(s, {ConstantValueExp(Value("éx")), missing}), all, {});
   EXPECT_FALSE(LambProjectionStage::Match(
-      0, InExpressionExp(n, {one, one, one}), schema));
+      0, InExpressionExp(n, {missing, missing}), schema));
   EXPECT_FALSE(LambProjectionStage::Match(
       0, InExpressionExp(n, {one, one, one, n}), schema));
   EXPECT_FALSE(LambProjectionStage::Match(

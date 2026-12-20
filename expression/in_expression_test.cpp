@@ -132,6 +132,33 @@ TEST(FastInExpressionTest, DenseDomainLimitAndInvalidKeysUseNoScratchGrant) {
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
+TEST(FastInExpressionTest, ShortListsBindOnlyHomogeneousConstants) {
+  const auto x = ColumnValueExp("x");
+  const auto one = ConstantValueExp(Value(1));
+  const auto other = ConstantValueExp(Value(INT64_MIN));
+  const auto missing = ConstantValueExp(Value());
+
+  const InExpression dense(x, {one});
+  const InExpression sparse(x, {other, one, missing});
+  const InExpression text(x, {ConstantValueExp(Value("a")), missing});
+
+  ASSERT_TRUE(dense.CompiledSetPtr());
+  EXPECT_EQ(dense.CompiledSetPtr()->Probe(Value(1)), Value(true));
+  EXPECT_EQ(dense.CompiledSetPtr()->Probe(Value(0)), Value(false));
+  ASSERT_TRUE(sparse.CompiledSetPtr());
+  EXPECT_EQ(sparse.CompiledSetPtr()->Probe(Value(INT64_MIN)), Value(true));
+  EXPECT_EQ(sparse.CompiledSetPtr()->Probe(Value(2)), Value());
+  ASSERT_TRUE(text.CompiledSetPtr());
+  EXPECT_EQ(text.CompiledSetPtr()->Probe(Value("a")), Value(true));
+  EXPECT_EQ(text.CompiledSetPtr()->Probe(Value("b")), Value());
+  EXPECT_FALSE(InExpression(x, {}).CompiledSetPtr());
+  EXPECT_FALSE(InExpression(x, {one, x}).CompiledSetPtr());
+  EXPECT_FALSE(
+      InExpression(x, {one, ConstantValueExp(Value(1.5))}).CompiledSetPtr());
+  EXPECT_FALSE(CompiledInConstantSet::CompileIntegers(
+      std::vector<Value>{Value(1), Value(2), Value(3)}));
+}
+
 TEST(FastInExpressionTest, TimestampTextUsesInstantEquality) {
   const Schema schema("t", {Column("s", ValueType::kVarChar)});
   InExpression in(ColumnValueExp("s"),
