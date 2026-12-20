@@ -35,6 +35,24 @@
 `lean/` で `lake build CheckProofs && lake env lean CheckProofs.lean` を実行し、
 リポジトリ直下で `python3 lean/scripts/check_unimported_proofs.py` も通す。モデルの仮定に結論と同値な命題を置かず、前提を満たす具体例も示す。
 
+### W0 の修復記録（2026-12-21）
+
+- `9fd73730` と `44320b78` で検査対象は 226 モジュール、定理 14,801、命題定義 1,273。追加証明 `400c8866` 後は定理 14,856、命題定義 1,274。未解決の 100 件を理由付きで追跡する。未解決名を一覧から一つ消した場合と `bv_decide` の上限を 19 にした場合に検査の失敗を確認した。
+- [WideIntegerAggregate](../../lean/TinylambOpt/Execution/WideIntegerAggregate.lean) で重み付き整数の範囲、部分状態の併合、最終 SUM と AVG の分離、正規化した商の最近接偶数丸めを検証した。`400c8866` で非ゼロの有効な状態について、ビット幅からの初期スケール選択、シフト後の幅、調整前後の比、半 ULP 以内と同距離時の偶数選択、結果の正常な binary64 表現可能性まで証明した。全呼出元での前提の成立、C++ との自動対応、`bit_width`・`ldexp` 自体の実装は証明の範囲外。別途、符号付き分子・正の件数 20 万組を Python の Fraction からの変換と照合した。
+- `962250e0` の `python3 scripts/check_lean_refs.py` は C++ からのファイル参照 73 件（`3faed917` 後は 74 件）と併記した宣言名を検査する。削除された証明は未カバーと記した。各 C++ 分岐が定理の仮定をすべて満たすかは個別にレビューする。
+
+### LN-14 の前提と実装上の確認箇所
+
+`Valid` は非 NULL 件数 n が 0 以上 2^63 未満で、分子が −2^63 × n 以上 (2^63 − 1) × n 以下であることを要求する。以下は符号付き INT64 のみを入力とする場合に限る。DOUBLE、NUMERIC との混在や明示 CAST には適用しない。
+
+| 定理 | 実装と照合する条件 |
+|---|---|
+| `run_valid`、`merge_valid`、`fits`、`merge_bits` | 入力の重みが非負で、併合後の件数も上限内にあること。部分和は拡幅して加算する。[通常集約](../../executor/detail/aggregate_accumulator.cpp) の AVG は件数 0 で NULL を返す。[compact 集約](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) の `SlotAverage` は呼出側で空の群を分離する。JIT、退避からの復元を含む全更新箇所の件数上限は別に監査する。 |
+| `evict_bits` | [TryComputeSlidingFrame](../../executor/detail/window_eval.cpp) は区画長を INT64_MAX 以下に制限し、符号付き整数を確認する。重なる ROWS フレームで古い行を一度だけ除き、NULL は無視する。残りが有効な部分集合なら Int128 の減算は INT64_MIN でも正確。非連続なら作り直す。[退避窓](../../executor/detail/pipeline/ooc_window_sink.cpp) の SUM・AVG は逆更新を使わず再計算する。 |
+| `initial_scale`、`ratio`、`finalize` | [FinalizeInt128Avg](../../executor/detail/expression_eval.cpp) には正の件数を渡す。分子 0 は直接 0.0 を返す。非ゼロでは絶対値に対して商と余りから丸め、最後に符号を戻す。 |
+
+`3faed917` 後の Lean 検査は定理 14,862、命題定義 1,274。`evict_bits` は除いた行の所属を前提とするため、フレーム端の計算は C++ の回帰試験でも検査する。
+
 ## 3. Lean の証明義務
 
 各行の対象はモデル内で示す性質と、実装で照合すべき境界条件を併記したもの。
@@ -92,6 +110,12 @@ FinalRead == <>(gen = MaxGeneration /\ ctx.read = gen /\ Ready(gen))
   継承した定義と未定義名の両方をテストする。
 - **TG-3**　モデル一覧、CI、ローカルの選択構成を照合し、TLC の版、定数、探索状態数、検査した性質を記録する。
   構成数は一覧から集計する。静的検査と TLC 実行は別々に報告する。
+
+### TG の修復記録（2026-12-21）
+
+`9a476d39` と `edf829e7` で 16 モジュール、92 構成。全モジュールの構文・意味検査、ハッシュ構築 13 構成、全モデルの負例 66 構成を確認した。全構成の再実行では 89 構成が期待と一致し、`current`、`fixed`、`fixed_2pages` は探索中のため集計に含めていない。TLC の評価エラーを負例の成功から除外した結果、FlockExchange の初回試行と次状態の不具合が判明し、修正後の通常構成は 55,480 状態を探索した。
+
+[ハッシュ構築モデル](../../tlaplus/LambHashBuild.tla) では `SuccessSpec` による無故障系の 590 状態と、worker の失敗を許す系で `FinalRead` に違反する 948 状態を回帰検査にした。失敗時に最終出力を要求する仕様にはしていない。
 
 ### モデル別の合格条件
 
