@@ -357,7 +357,7 @@ class ParallelTableScanSource final : public PipelineSource {
                                               DataChunk* dst) const;
   [[nodiscard]] StatusOr<bool> TryFilterForBlock(
       PipelineContext* ctx, const LSTablePageBlock& block, uint32_t r0,
-      size_t take, std::vector<uint32_t>* out_sel) const;
+      size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const;
@@ -421,12 +421,13 @@ class ParallelTableScanSource final : public PipelineSource {
     // One kernel per physical width for a single referenced column, including
     // repeated operands. No cross-product of column representations.
     struct ForBinding {
+      std::atomic<uint16_t> tag{};
       std::atomic<size_t> rows{};
       std::once_flag promote;
       std::optional<JitInt64Kernels> kernel;
     };
     mutable std::array<ForBinding, 4> compressed;
-    const JitInt64Kernels* ForWidth(uint8_t width, size_t rows) const;
+    const JitInt64Kernels* ForLayout(JitForLayout layout, size_t rows) const;
   };
   std::variant<std::monostate, ScanPredicate, BytecodeProgram>
       row_filter_batch_;

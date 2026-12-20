@@ -1750,20 +1750,31 @@ ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
   return hot ? *hot : cold;
 }
 
-const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::ForWidth(
-    uint8_t width, size_t rows) const {
+const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::ForLayout(
+    JitForLayout layout, size_t rows) const {
   if (!JitInt64Kernels::Available()) return nullptr;
-  // Validated block widths 0, 1, 2 and 4 map to slots 0 through 3.
-  auto& binding = compressed[std::bit_width(width)];
-  if (binding.rows.load(std::memory_order_relaxed) < threshold) {
-    const auto before = binding.rows.fetch_add(rows, std::memory_order_relaxed);
-    if (before < threshold && rows < threshold - before) return nullptr;
+  // Each slot is claimed once. Limit specialization even if neighboring
+  // subregions use different bit widths. call_once publishes the kernel.
+  const auto tag =
+      static_cast<uint16_t>(1 + layout.bits + 128 * layout.msb_first);
+  for (auto& binding : compressed) {
+    auto seen = binding.tag.load(std::memory_order_relaxed);
+    if (seen == 0 && binding.tag.compare_exchange_strong(
+                         seen, tag, std::memory_order_relaxed))
+      seen = tag;
+    if (seen != tag) continue;
+    if (binding.rows.load(std::memory_order_relaxed) < threshold) {
+      const auto before =
+          binding.rows.fetch_add(rows, std::memory_order_relaxed);
+      if (before < threshold && rows < threshold - before) return nullptr;
+    }
+    std::call_once(binding.promote, [&] {
+      binding.kernel =
+          JitInt64Kernels::CompileForSelection(cold.stage.program, layout);
+    });
+    return binding.kernel ? &*binding.kernel : nullptr;
   }
-  std::call_once(binding.promote, [&] {
-    binding.kernel =
-        JitInt64Kernels::CompileForSelection(cold.stage.program, width);
-  });
-  return binding.kernel ? &*binding.kernel : nullptr;
+  return nullptr;
 }
 
 void ParallelTableScanSource::SetRowFilter(
@@ -2685,7 +2696,7 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
 
 StatusOr<bool> ParallelTableScanSource::TryFilterForBlock(
     PipelineContext* ctx, const LSTablePageBlock& block, uint32_t r0,
-    size_t take, std::vector<uint32_t>* out_sel) const {
+    size_t& take, std::vector<uint32_t>* out_sel) const {
   const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
   if (!predicate || HasRuntimeFilters() || !take) return false;
   const auto& inputs = predicate->cold.stage.inputs;
@@ -2696,25 +2707,42 @@ StatusOr<bool> ParallelTableScanSource::TryFilterForBlock(
   // CanUseLSTableFastPath checked projection, null bytes, delta extent and
   // constant bounds. Only the current slice belongs to this worker.
   const auto& cb = block.columns[TableColumnSlot(inputs.front())];
-  if (cb.type != ValueType::kInt64 || !cb.int_cells.empty() || cb.dict ||
-      (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
-       cb.for_width != 4))
-    return false;
-  const auto* kernel = predicate->ForWidth(cb.for_width, take);
+  if (cb.type != ValueType::kInt64 || cb.is_unsigned) return false;
+  PaxForView view{};
+  if (!cb.pax_native_bytes.empty()) {
+    const auto sub = FindPaxForView(cb.pax_native_bytes, r0);
+    if (!sub) return false;
+    view = *sub;
+  } else {
+    if (!cb.int_cells.empty() || cb.dict ||
+        (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
+         cb.for_width != 4))
+      return false;
+    view = {cb.for_bytes,
+            0,
+            block.row_count,
+            cb.for_base,
+            static_cast<uint8_t>(8 * cb.for_width),
+            false};
+  }
+  const auto offset = r0 - view.start_row;
+  if (offset >= view.row_count) return false;
+  const auto n = std::min<size_t>(take, view.row_count - offset);
+  const auto* kernel = predicate->ForLayout({view.bits, view.msb_first}, n);
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  out_sel->resize(take);
+  out_sel->resize(n);
   const auto count = kernel->RunForSelection(
-      cb.for_width ? cb.for_bytes.data() + size_t{r0} * cb.for_width : nullptr,
-      cb.has_null ? cb.Nulls().data() + r0 : nullptr, cb.for_base, take,
-      predicate->cold.literals.data(), out_sel->data());
+      view.deltas, offset, cb.has_null ? cb.Nulls().data() + r0 : nullptr,
+      view.base, n, predicate->cold.literals.data(), out_sel->data());
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  if (count > take) {
+  if (count > n) {
     // Nothing has been emitted or advanced. Replay with the ordinary
     // evaluator so that overflow and short-circuit semantics are preserved.
     out_sel->clear();
     return false;
   }
+  take = n;
   out_sel->resize(count);
   ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;

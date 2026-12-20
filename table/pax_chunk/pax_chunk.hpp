@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -80,6 +81,21 @@ struct PaxColumnSchemeHint {
 
 [[nodiscard]] bool DeserializePaxNativeBlock(std::span<const uint8_t> raw,
                                              PaxNativeBlock* out);
+
+// A borrowed INT64 subregion. Rows start at start_row within the block.
+// Add unsigned deltas to base modulo 2^64. Plain and BitWeave are MSB-first,
+// ForBp stores whole little-endian bytes, and constants have no payload.
+struct PaxForView {
+  std::span<const uint8_t> deltas;
+  uint32_t start_row;
+  uint32_t row_count;
+  int64_t base;
+  uint8_t bits;
+  bool msb_first;
+};
+
+[[nodiscard]] std::optional<PaxForView> FindPaxForView(
+    std::span<const uint8_t> raw, uint32_t row) noexcept;
 
 [[nodiscard]] bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,
                                                uint32_t expected_rows,

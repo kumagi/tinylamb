@@ -1069,14 +1069,14 @@ TEST(JitTest,
 
 TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
   auto predicate = PredicateStage(BinaryOperation::kGreaterThan);
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, 3));
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, 8));
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(AffineStage(), 1));
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, {65}));
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, {255}));
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(AffineStage(), {8}));
   auto floating = predicate;
   floating.code.front().type = ValueType::kDouble;
-  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(floating, 1));
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(floating, {8}));
   if (!JitInt64Kernels::Available()) {
-    EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, 0));
+    EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, {0}));
     return;
   }
   auto flat = JitInt64Kernels::CompileSelection(predicate);
@@ -1087,28 +1087,29 @@ TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
 
   for (uint8_t width : {0, 1, 2, 4}) {
     SCOPED_TRACE(unsigned(width));
-    auto kernel = JitInt64Kernels::CompileForSelection(predicate, width);
+    auto kernel = JitInt64Kernels::CompileForSelection(
+        predicate, {static_cast<uint8_t>(8 * width)});
     ASSERT_TRUE(kernel);
     // An unaligned slice of deltas {0, max, max, 0} in every byte order.
     alignas(4) uint8_t bytes[17]{};
     std::memset(bytes + 1 + width, 255, 2 * width);
-    const void* deltas = width ? bytes + 1 : nullptr;
+    const std::span<const uint8_t> deltas(bytes + 1, 4U * width);
     const auto n =
-        kernel->RunForSelection(deltas, nulls, -1, 4, &threshold, rows);
+        kernel->RunForSelection(deltas, 0, nulls, -1, 4, &threshold, rows);
 
     ASSERT_EQ(n, width ? 1U : 0U);
     if (n) EXPECT_EQ(rows[0], 1U);
     // With base INT64_MAX each nonzero delta wraps into negative territory.
-    const auto m = kernel->RunForSelection(deltas, nullptr, INT64_MAX, 4,
+    const auto m = kernel->RunForSelection(deltas, 0, nullptr, INT64_MAX, 4,
                                            &threshold, rows);
     ASSERT_EQ(m, width ? 2U : 4U);
     EXPECT_EQ(rows[0], 0U);
     EXPECT_EQ(rows[m - 1], 3U);
     EXPECT_EQ(rows[4], UINT32_MAX);
-    EXPECT_EQ(kernel->RunForSelection(nullptr, nullptr, 0, 0, nullptr, nullptr),
+    EXPECT_EQ(kernel->RunForSelection({}, 0, nullptr, 0, 0, nullptr, nullptr),
               0U);
     EXPECT_EQ(
-        kernel->RunForSelection(deltas, nullptr, 0, uint64_t{UINT32_MAX} + 1,
+        kernel->RunForSelection(deltas, 0, nullptr, 0, uint64_t{UINT32_MAX} + 1,
                                 &threshold, rows),
         UINT64_MAX);
   }
@@ -1116,7 +1117,7 @@ TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
   const LambScalar::Input input{data, nullptr};
   ASSERT_EQ(flat->RunSelection(&input, &threshold, nullptr, 2, rows), 1U);
   EXPECT_EQ(rows[0], 0U);
-  EXPECT_EQ(flat->RunForSelection(nullptr, nullptr, 1, 2, &threshold, rows),
+  EXPECT_EQ(flat->RunForSelection({}, 0, nullptr, 1, 2, &threshold, rows),
             UINT64_MAX);
 }
 
@@ -1128,7 +1129,7 @@ TEST(JitTest, ForSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
                               {kBinary, 0, 1, BinaryOperation::kAdd},
                               {kLiteral, 0},
                               {kBinary, 2, 3, BinaryOperation::kGreaterThan}}};
-  auto kernel = JitInt64Kernels::CompileForSelection(predicate, 1);
+  auto kernel = JitInt64Kernels::CompileForSelection(predicate, {8});
   if (!kernel) {
     ASSERT_FALSE(JitInt64Kernels::Available());
     return;
@@ -1139,13 +1140,15 @@ TEST(JitTest, ForSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
   uint32_t rows[3]{};
   constexpr int64_t base = INT64_MAX / 2;
 
-  ASSERT_EQ(kernel->RunForSelection(deltas, nulls, base, 3, &limit, rows), 2U);
+  ASSERT_EQ(kernel->RunForSelection(deltas, 0, nulls, base, 3, &limit, rows),
+            2U);
   EXPECT_EQ(rows[0], 0U);
   EXPECT_EQ(rows[1], 2U);
-  EXPECT_EQ(kernel->RunForSelection(deltas, nullptr, base, 3, &limit, rows),
+  EXPECT_EQ(kernel->RunForSelection(deltas, 0, nullptr, base, 3, &limit, rows),
             UINT64_MAX);
   limit = 0;
-  ASSERT_EQ(kernel->RunForSelection(deltas, nullptr, 0, 3, &limit, rows), 1U);
+  ASSERT_EQ(kernel->RunForSelection(deltas, 0, nullptr, 0, 3, &limit, rows),
+            1U);
   EXPECT_EQ(rows[0], 1U);
 }
 
@@ -2122,8 +2125,9 @@ TEST(JitTest, BranchlessJitDeclinesUnknownUnaryInt64Op) {
 
 namespace {
 
-std::vector<uint8_t> PackLsbCodes(std::span<const uint64_t> codes,
-                                  uint8_t bit_width) {
+std::vector<uint8_t> PackUnsignedCodes(std::span<const uint64_t> codes,
+                                       uint8_t bit_width,
+                                       bool msb_first = false) {
   if (bit_width == 0 || codes.empty()) {
     return {};
   }
@@ -2132,9 +2136,10 @@ std::vector<uint8_t> PackLsbCodes(std::span<const uint64_t> codes,
   for (size_t i = 0; i < codes.size(); ++i) {
     const uint64_t code = codes[i];
     for (uint8_t b = 0; b < bit_width; ++b) {
-      if (((code >> b) & 1ULL) != 0ULL) {
+      if (((code >> (msb_first ? bit_width - 1 - b : b)) & 1ULL) != 0ULL) {
         const size_t bit_pos = (i * static_cast<size_t>(bit_width)) + b;
-        out[bit_pos / 8U] |= static_cast<uint8_t>(1U << (bit_pos % 8U));
+        const size_t shift = msb_first ? 7U - bit_pos % 8U : bit_pos % 8U;
+        out[bit_pos / 8U] |= static_cast<uint8_t>(1U << shift);
       }
     }
   }
@@ -2142,6 +2147,54 @@ std::vector<uint8_t> PackLsbCodes(std::span<const uint64_t> codes,
 }
 
 }  // namespace
+
+TEST(JitTest, ForSelectionPackedSlicesRespectBitOrderAndRegionEnd) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const auto predicate = PredicateStage(BinaryOperation::kEquals);
+  const std::array<uint64_t, 11> data{
+      7, 0, 37, 912, UINT64_MAX, 43, 16, 95, 66, 0x8201020304050606ULL, 3};
+  constexpr int64_t base = -31;
+
+  for (uint8_t bits : {1, 5, 13, 16, 24, 57, 58, 63, 64}) {
+    SCOPED_TRACE(unsigned(bits));
+    std::array<uint64_t, data.size()> codes = data;
+    for (auto& code : codes) code &= UINT64_MAX >> (64 - bits);
+    for (bool msb : {false, true}) {
+      SCOPED_TRACE(msb);
+      const auto packed = PackUnsignedCodes(codes, bits, msb);
+      auto kernel =
+          JitInt64Kernels::CompileForSelection(predicate, {bits, msb});
+      ASSERT_TRUE(kernel);
+      uint32_t rows[data.size()]{};
+
+      // Hit each possible intra-byte start, ending at the last packed byte.
+      for (uint32_t first = 0; first < codes.size(); ++first) {
+        const auto n = codes.size() - first;
+        const auto literal =
+            std::bit_cast<int64_t>(static_cast<uint64_t>(base) + codes[first]);
+        const auto found = kernel->RunForSelection(packed, first, nullptr, base,
+                                                   n, &literal, rows);
+        size_t expected = 0;
+        for (size_t i = first; i < codes.size(); ++i) {
+          if (codes[i] != codes[first]) continue;
+          ASSERT_LT(expected, found);
+          EXPECT_EQ(rows[expected++], i - first);
+        }
+        EXPECT_EQ(found, expected);
+        EXPECT_EQ(
+            kernel->RunForSelection(std::span(packed).first(packed.size() - 1),
+                                    first, nullptr, base, n, &literal, rows),
+            UINT64_MAX);
+      }
+      const uint8_t nulls[] = {0, 1};
+      const auto last =
+          std::bit_cast<int64_t>(static_cast<uint64_t>(base) + codes.back());
+      EXPECT_EQ(kernel->RunForSelection(packed, codes.size() - 2, nulls, base,
+                                        2, &last, rows),
+                0U);
+    }
+  }
+}
 
 TEST(JitTest, BranchlessCompressedForBitPackAllWidthsAndConstant) {
   if (!JitInt64Kernels::Available()) {
@@ -2172,7 +2225,7 @@ TEST(JitTest, BranchlessCompressedForBitPackAllWidthsAndConstant) {
       logical_a[i] =
           static_cast<int64_t>(static_cast<uint64_t>(base) + codes[i]);
     }
-    const std::vector<uint8_t> packed = PackLsbCodes(codes, bw);
+    const std::vector<uint8_t> packed = PackUnsignedCodes(codes, bw);
 
     const std::array<JitColumnEncodingSpec, 2> specs{{
         {.encoding = JitColumnEncoding::kForBitPack,
@@ -2253,7 +2306,7 @@ TEST(JitTest, BranchlessCompressedDictInt64AllWidthsAndBoundsCheck) {
         codes[i] = i % dict_vals.size();
       }
     }
-    const std::vector<uint8_t> packed = PackLsbCodes(codes, bw);
+    const std::vector<uint8_t> packed = PackUnsignedCodes(codes, bw);
     const std::array<JitColumnEncodingSpec, 1> specs{{
         {.encoding = JitColumnEncoding::kDictInt64,
          .bit_width = bw,
@@ -2294,7 +2347,7 @@ TEST(JitTest, BranchlessCompressedDictInt64AllWidthsAndBoundsCheck) {
     std::vector<uint8_t> bad_nulls = nulls;
     bad_nulls[3] = 0;
     bad_codes[3] = dict_vals.size();
-    const std::vector<uint8_t> bad_packed = PackLsbCodes(bad_codes, bw);
+    const std::vector<uint8_t> bad_packed = PackUnsignedCodes(bad_codes, bw);
     const std::array<JitColumnInput, 1> bad_inputs{{
         {.nulls = bad_nulls.data(),
          .has_nulls = true,
@@ -2370,7 +2423,7 @@ TEST(JitTest, BranchlessCompressedMixedEncodingNullsOverflowAndDivByZero) {
     flat_vals[i] = (i % 5 == 0) ? 0 : static_cast<int64_t>(i) - 50;
     flat_nulls[i] = (i % 17 == 0) ? 1 : 0;
   }
-  const std::vector<uint8_t> for_packed = PackLsbCodes(for_codes, 7);
+  const std::vector<uint8_t> for_packed = PackUnsignedCodes(for_codes, 7);
 
   const std::array<JitColumnInput, 4> inputs{{
       {.nulls = for_nulls.data(),
@@ -2563,7 +2616,7 @@ TEST(JitTest, BranchlessCompressedCacheKeyIsolation) {
   const std::array<int64_t, 3> flat_v{1, 2, 3};
   const std::array<uint8_t, 3> for8_c{1, 2, 3};
   const std::vector<uint8_t> for12_c =
-      PackLsbCodes(std::array<uint64_t, 3>{100, 200, 300}, 12);
+      PackUnsignedCodes(std::array<uint64_t, 3>{100, 200, 300}, 12);
   const std::array<int64_t, 3> dict_v{1000, 2000, 3000};
   const std::array<uint8_t, 3> dict_c{2, 0, 1};
   std::array<int64_t, 3> out{};
@@ -2745,7 +2798,8 @@ TEST(JitTest, StageFilterProjectCompressedEncodingsAndCacheIsolation) {
   ASSERT_TRUE(filter && first && second && flat);
   EXPECT_EQ(second->ColumnEncodings()[0], specs[0]);
   EXPECT_EQ(flat->ColumnEncodings()[0].encoding, Enc::kFlat);
-  const auto packed = PackLsbCodes(std::array<uint64_t, 3>{0, 100, 200}, 12);
+  const auto packed =
+      PackUnsignedCodes(std::array<uint64_t, 3>{0, 100, 200}, 12);
   const JitColumnInput amounts{.encoding = Enc::kForBitPack,
                                .bit_width = 12,
                                .base_value = 50,

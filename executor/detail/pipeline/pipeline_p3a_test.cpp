@@ -2436,9 +2436,10 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
 }
 
-TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
+void CheckProjectedForScan(const char* scheme) {
+  SCOPED_TRACE(scheme);
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
-  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "for");
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", scheme);
   ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("scan_for_" + RandomString()));
@@ -2477,8 +2478,12 @@ TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
   for (slot_t col = 0; col < widths.size(); ++col) {
     SCOPED_TRACE(static_cast<int>(widths[col]));
     const auto& packed = store->blocks.front().columns[col];
-    ASSERT_TRUE(packed.int_cells.empty());
-    ASSERT_EQ(packed.for_width, widths[col]);
+    if (std::string_view(scheme) == "for") {
+      ASSERT_TRUE(packed.int_cells.empty());
+      ASSERT_EQ(packed.for_width, widths[col]);
+    } else {
+      ASSERT_TRUE(FindPaxForView(packed.pax_native_bytes, 0));
+    }
     ASSERT_TRUE(packed.has_null);
     const Schema projected("t", {schema.GetColumn(col), schema.GetColumn(4)});
     const auto k = ColumnValueExp("k" + std::to_string(widths[col]));
@@ -2521,6 +2526,16 @@ TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
     }
   }
   ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
+  CheckProjectedForScan("for");
+}
+
+TEST(PipelineP3aTest, WorkerScanSelectsFromPaxSubregions) {
+  for (auto scheme : {"FORBP", "BITWEAVE", "PLAIN"}) {
+    CheckProjectedForScan(scheme);
+  }
 }
 
 TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {

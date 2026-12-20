@@ -445,13 +445,14 @@ struct JitInt64Kernels::Impl {
   using StageFn = uint64_t (*)(const LambScalar::Output*, const uint32_t*,
                                uint64_t, const LambScalar::Input*,
                                const int64_t*, uint32_t*);
-  using ForFn = uint64_t (*)(const void*, const uint8_t*, uint64_t, int64_t,
-                             const int64_t*, uint32_t*);
+  using ForFn = uint64_t (*)(const uint8_t*, const uint8_t*, uint64_t, int64_t,
+                             const int64_t*, uint32_t*, uint64_t, uint64_t);
   static OptK Compile(span<const LambScalar* const> programs,
-                      const LambScalar* filter, optional<uint8_t> for_width);
+                      const LambScalar* filter,
+                      optional<JitForLayout> for_layout);
   StageFn stage{};
   ForFn for_selection{};
-  bool needs_deltas{};
+  uint8_t delta_bits{};
   bool needs_literals{};
   size_t output_count{};
   bool filtered{};
@@ -615,7 +616,7 @@ class CodegenBuilder {
     RetV(u);
   }
   void EmitStage(span<const LambScalar* const> programs,
-                 const LambScalar* filter, optional<uint8_t> for_width);
+                 const LambScalar* filter, optional<JitForLayout> for_layout);
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -670,8 +671,8 @@ OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
   return Impl::Compile(programs, filter, std::nullopt);
 }
 OptK JitInt64Kernels::CompileForSelection(const LambScalar& predicate,
-                                          uint8_t width) {
-  if (width != 0 && width != 1 && width != 2 && width != 4) return std::nullopt;
+                                          JitForLayout layout) {
+  if (layout.bits > 64) return std::nullopt;
   bool has_input = false;
   for (const auto& inst : predicate.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
@@ -679,23 +680,24 @@ OptK JitInt64Kernels::CompileForSelection(const LambScalar& predicate,
     has_input = true;
   }
   if (!has_input) return std::nullopt;
-  return Impl::Compile({}, &predicate, width);
+  return Impl::Compile({}, &predicate, layout);
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
-                                    const LambScalar*, optional<uint8_t>) {
+                                    const LambScalar*, optional<JitForLayout>) {
   return std::nullopt;
 }
 #else
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                                     const LambScalar* filter,
-                                    optional<uint8_t> for_width) {
+                                    optional<JitForLayout> for_layout) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->Valid() || !filter->IsPredicate())))
     return std::nullopt;
   string key;
   // A constant FOR input (width zero) still uses the compressed ABI.
-  key.push_back(static_cast<char>(for_width.value_or(UINT8_MAX)));
+  key.push_back(static_cast<char>(for_layout ? for_layout->bits : UINT8_MAX));
+  key.push_back(static_cast<char>(for_layout && for_layout->msb_first));
   // Length-prefix the optional filter and each projection in order.
   // The full key determines the output count but excludes all bindings.
   auto append = [&](const LambScalar* program) {
@@ -723,14 +725,14 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         const auto t0 = Clock::now();
         constexpr auto sym = "tinylamb_scalar_stage";
         IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(programs, filter, for_width);
+        CodegenBuilder(unit).EmitStage(programs, filter, for_layout);
         auto jit = unit.Compile(sym);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
-        if (for_width) {
+        if (for_layout) {
           impl->for_selection = jit->Lookup<ForFn>(sym);
           if (!impl->for_selection) return nullptr;
-          impl->needs_deltas = *for_width != 0;
+          impl->delta_bits = for_layout->bits;
           for (const auto& inst : filter->code)
             impl->needs_literals |= inst.kind == LambScalar::Kind::kLiteral;
         } else {
@@ -747,17 +749,20 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
 }
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
-uint64_t JitInt64Kernels::RunForSelection(const void* deltas,
+uint64_t JitInt64Kernels::RunForSelection(span<const uint8_t> deltas,
+                                          uint32_t first_row,
                                           const uint8_t* nulls, int64_t base,
                                           uint64_t count,
                                           const int64_t* literals,
                                           uint32_t* logical) const noexcept {
   if (!impl_ || !impl_->for_selection || count > UINT32_MAX) return UINT64_MAX;
   if (!count) return 0;
-  if (!logical || (impl_->needs_deltas && !deltas) ||
-      (impl_->needs_literals && !literals))
+  // Two 32-bit row counts and a width <= 64 fit in uint64_t.
+  const uint64_t bytes = ((first_row + count) * impl_->delta_bits + 7) / 8;
+  if (!logical || bytes > deltas.size() || (impl_->needs_literals && !literals))
     return UINT64_MAX;
-  return impl_->for_selection(deltas, nulls, count, base, literals, logical);
+  return impl_->for_selection(deltas.data(), nulls, count, base, literals,
+                              logical, first_row, bytes);
 }
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const int64_t* literals,
@@ -1593,15 +1598,17 @@ struct StageInputArgs {
 inline bool IsByteAlignedWidth(uint8_t w) noexcept {
   return w == 8 || w == 16 || w == 32 || w == 64;
 }
-// Unpacks an unsigned `w`-bit LSB-first code without reading past `total`.
+// Unpacks an unsigned code without reading past the final required byte.
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
-                       uint8_t w) {
+                       uint8_t w, bool msb_first = false) {
   if (w == 0) {
     return u.I64(0);
   }
   if (IsByteAlignedWidth(w)) {
     Ty* ty = w == 8 ? u.i8 : (w == 16 ? u.i16 : (w == 32 ? u.i32 : u.i64));
     Val* v = u.LoadAt(ty, packed, idx, 1);
+    if (w > 8 && msb_first != (std::endian::native == std::endian::big))
+      v = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {ty}), {v});
     return w == 64 ? v : u.Z64(v);
   }
   Val* bp = u.Mul(idx, u.I64(w));
@@ -1612,9 +1619,19 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
         u.i8, packed, off == 0 ? byte_pos : u.Sel(u.Ult(a, total), a, last)));
   };
   const unsigned span_b = (static_cast<unsigned>(w) + 14U) / 8U;
-  Val* lo = load_b(0);
-  for (unsigned b = 1; b < std::min(span_b, 8U); ++b) {
-    lo = u.Or(lo, u.Shl(load_b(b), u.I64(uint64_t{b} * 8)));
+  // Place the first stream byte at the corresponding end of the word.
+  // A code starting near a byte boundary may extend into a ninth byte.
+  Val* lo = u.I64(0);
+  for (unsigned b = 0; b < std::min(span_b, 8U); ++b) {
+    lo = u.Or(lo, u.Shl(load_b(b), u.I64((msb_first ? 7 - b : b) * 8)));
+  }
+  if (msb_first) {
+    Val* aligned =
+        span_b <= 8U
+            ? u.Shl(lo, bit_off)
+            : u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshl, {u.i64}),
+                             {lo, u.Shl(load_b(8), u.I64(56)), bit_off});
+    return u.LShr(aligned, u.I64(64 - w));
   }
   Val* sh = span_b <= 8U
                 ? u.LShr(lo, bit_off)
@@ -1880,14 +1897,15 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
-                               optional<uint8_t> for_width) {
-  auto* fn = for_width
-                 ? u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr},
-                              "tinylamb_scalar_stage", LFn::ExternalLinkage,
-                              {5}, {0, 1, 4})
-                 : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
-                              "tinylamb_scalar_stage", LFn::ExternalLinkage,
-                              {5}, {0, 1, 3, 4});
+                               optional<JitForLayout> for_layout) {
+  auto* fn =
+      for_layout
+          ? u.CreateFn(
+                u.i64, {u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.i64, u.i64},
+                "tinylamb_scalar_stage", LFn::ExternalLinkage, {5}, {0, 1, 4})
+          : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
+                       "tinylamb_scalar_stage", LFn::ExternalLinkage, {5},
+                       {0, 1, 3, 4});
   u.Entry(fn);
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
@@ -2010,7 +2028,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   // stage's selection vector. Specialize for absence outside the loop.
   SplitPointer(fn, fn->getArg(1), [&](Val* optional_rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
-      Val* physical = for_width ? lane : PhysicalRow(optional_rows, lane);
+      Val* physical = for_layout ? lane : PhysicalRow(optional_rows, lane);
       auto record = [&] {
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(5),
                   cursor[0]);
@@ -2028,18 +2046,21 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       };
       if (!filter) return {project()};
       SsaLane decoded;
-      if (for_width) {
+      if (for_layout) {
         // Reconstruct once per row, including repeated column references.
         // Unsigned deltas wrap modulo 2^64 before checked SQL arithmetic.
-        auto* delta = EmitBitUnpackCode(u, fn->getArg(0), lane, nullptr,
-                                        nullptr, *for_width * 8);
+        auto* index = u.Add(fn->getArg(6), lane);
+        auto* total = fn->getArg(7);
+        auto* delta = EmitBitUnpackCode(
+            u, fn->getArg(0), index, total, u.Sub(total, u.I64(1)),
+            for_layout->bits, for_layout->msb_first);
         auto* missing =
             optional_rows ? u.Ne(u.LoadAt(u.i8, optional_rows, lane), I8(u, 0))
                           : BFalse(u);
         decoded = {u.Add(fn->getArg(3), delta), missing};
       }
       auto test = evaluate(*filter, fn->getArg(3), fn->getArg(4), physical,
-                           for_width ? &decoded : nullptr);
+                           for_layout ? &decoded : nullptr);
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {
         // Rejected lanes overwrite only the unpublished tail.

@@ -1531,6 +1531,50 @@ bool DeserializePaxNativeBlock(Span<const u8> raw, PaxNativeBlock* out) {
   }
   return ok;
 }
+std::optional<PaxForView> FindPaxForView(Span<const u8> raw, u32 row) noexcept {
+  size_t pos = 0;
+  PaxWireHeader hdr;
+  if (!ReadHdr(raw, &pos, &hdr) || hdr.type != kInt64 || row >= hdr.total_rows)
+    return std::nullopt;
+  std::optional<PaxForView> result;
+  // Finish the directory walk even after finding the row. A truncated tail
+  // or inconsistent total invalidates the block.
+  const bool ok = ForEachBytesSub(
+      raw, hdr.sub_count, hdr.total_rows, pos,
+      [&](const PaxSubView& s, u32 start) {
+        const bool hit = row >= start && row - start < s.row_count;
+        const auto len = As<size_t>(s.region_end - s.region);
+        if (s.row_count == 0 || len == 0) return false;
+        if (s.scheme != kPlain && s.scheme != kConst && s.scheme != kForBp &&
+            s.scheme != kBitWeave)
+          return !hit && s.scheme != kFsst;
+        if (!ValidateFastRaNum(s.region, len, s.scheme, s.param, s.row_count))
+          return false;
+        const bool plain = s.scheme == kPlain;
+        const bool weave = s.scheme == kBitWeave;
+        const size_t prefix = plain ? 0 : weave ? 9 : 8;
+        const u8 bits = plain   ? 64
+                        : weave ? As<u8>(s.region[8])
+                                : As<u8>(s.param * 8);
+        if (((plain || s.scheme == kConst) && s.param != 0) ||
+            (weave && (!bits || bits != s.param)) ||
+            len != prefix + PackB(s.row_count, bits))
+          return false;
+        if (hit) {
+          result = PaxForView{
+              .deltas = {reinterpret_cast<const u8*>(s.region + prefix),
+                         len - prefix},
+              .start_row = start,
+              .row_count = s.row_count,
+              .base = plain ? 0 : As<i64>(ReadBE64(s.region)),
+              .bits = bits,
+              .msb_first = plain || weave};
+        }
+        return true;
+      });
+  return ok ? result : std::nullopt;
+}
+
 bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block, u32 expected_rows,
                                  i64* dst) {
   return IsNumType(block.type) && block.total_rows == expected_rows &&

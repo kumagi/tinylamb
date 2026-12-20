@@ -22,6 +22,105 @@ namespace {
 
 using Scheme = PaxChunk::Scheme;
 
+TEST(PaxChunkCodecsTest, ForViewBorrowsTheContainingNumericSubregion) {
+  using namespace pax_detail;
+  const auto bytes = EncForBA({-42, 0, 100000});
+  const auto woven = EncBitWeaveI64({-7, -2, -5, 0, -6});
+  const auto runs = EncRleI64({9, 9});
+  std::vector<char> plain;
+  AppendBE64(plain, UINT64_MAX);
+  AppendBE64(plain, 13);
+  const PaxNativeBlock block{
+      .type = ValueType::kInt64,
+      .total_rows = 14,
+      .subs = {{Scheme::kConst, 0, 2, EncConstI64(-9).buf},
+               {Scheme::kForBp, bytes.param, 3, bytes.buf},
+               {Scheme::kRle, runs.param, 2, runs.buf},
+               {Scheme::kBitWeave, woven.param, 5, woven.buf},
+               {Scheme::kPlain, 0, 2, plain}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+  std::array<int64_t, 14> expected{};
+  ASSERT_TRUE(
+      DecodePaxNativeNumericBytes(raw, block.total_rows, expected.data()));
+
+  for (uint32_t row = 0; row < block.total_rows; ++row) {
+    SCOPED_TRACE(row);
+    const auto view = FindPaxForView(raw, row);
+    if (row == 5 || row == 6) {
+      EXPECT_FALSE(view);
+      continue;
+    }
+    ASSERT_TRUE(view);
+    EXPECT_EQ(view->start_row, row < 2    ? 0U
+                               : row < 5  ? 2U
+                               : row < 12 ? 7U
+                                          : 12U);
+    EXPECT_EQ(view->row_count, row < 2    ? 2U
+                               : row < 5  ? 3U
+                               : row < 12 ? 5U
+                                          : 2U);
+    EXPECT_EQ(view->bits, row < 2 ? 0 : row < 5 ? 24 : row < 12 ? 3 : 64);
+    EXPECT_EQ(view->msb_first, row >= 7);
+    ASSERT_GE(view->deltas.data(), raw.data());
+    ASSERT_LE(view->deltas.data() + view->deltas.size(),
+              raw.data() + raw.size());
+    const auto* data = reinterpret_cast<const char*>(view->deltas.data());
+    const auto index = row - view->start_row;
+    const auto delta = view->msb_first
+                           ? UnpackBitAt(data, index * view->bits, view->bits)
+                           : ReadForByteOffset(data + index * (view->bits / 8),
+                                               view->bits / 8, false);
+    EXPECT_EQ(static_cast<int64_t>(static_cast<uint64_t>(view->base) + delta),
+              expected[row]);
+  }
+  EXPECT_FALSE(FindPaxForView(raw, block.total_rows));
+  EXPECT_FALSE(FindPaxForView(raw, UINT32_MAX));
+}
+
+TEST(PaxChunkCodecsTest, ForViewRejectsInvalidHeadersWidthsAndPayloadLengths) {
+  using namespace pax_detail;
+  const auto woven = EncBitWeaveI64({0, 7});
+  PaxNativeBlock block{
+      .type = ValueType::kInt64,
+      .total_rows = 3,
+      .subs = {{Scheme::kConst, 0, 1, EncConstI64(42).buf},
+               {Scheme::kBitWeave, woven.param, 2, woven.buf}}};
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+  ASSERT_TRUE(FindPaxForView(raw, 0));
+
+  for (size_t n = 0; n < raw.size(); ++n)
+    EXPECT_FALSE(FindPaxForView(std::span(raw).first(n), 0));
+  raw.push_back(0);
+  EXPECT_FALSE(FindPaxForView(raw, 0));
+  auto rejects = [&] {
+    ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+    EXPECT_FALSE(FindPaxForView(raw, 0));
+    EXPECT_FALSE(FindPaxForView(raw, 2));
+  };
+  block.type = ValueType::kDouble;
+  rejects();
+  block.type = ValueType::kInt64;
+  ++block.total_rows;
+  rejects();
+  --block.total_rows;
+  auto& sub = block.subs.back();
+  sub.param = 2;
+  rejects();
+  sub.param = 65;
+  sub.bytes[8] = 65;
+  rejects();
+  sub = {Scheme::kForBp, 9, 2, std::vector<char>(26)};
+  rejects();
+  sub = {Scheme::kForBp, 2, 2, std::vector<char>(11)};
+  rejects();
+  sub = {Scheme::kPlain, 0, 2, std::vector<char>(15)};
+  rejects();
+  sub = {Scheme::kConst, 0, 2, std::vector<char>(7)};
+  rejects();
+}
+
 TEST(PaxChunkCodecsTest, ForByteRandomAccessHandlesTheLastOffset) {
   using namespace pax_detail;
   std::vector<char> region;
