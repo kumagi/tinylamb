@@ -1015,6 +1015,114 @@ TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
   EXPECT_EQ(renders.load(), 1);
 }
 
+TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
+  enum class Keys { kDisjoint, kMixed, kShared, kStrings, kConstrained };
+  struct Totals {
+    int64_t rows{}, present{}, sum{};
+  };
+  for (auto mode : {Keys::kDisjoint, Keys::kMixed, Keys::kShared,
+                    Keys::kStrings, Keys::kConstrained}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const bool constrained = mode == Keys::kConstrained;
+    // A constrained donor must exceed all workers' unused refill credit.
+    const int64_t groups = constrained ? 16384 : 1536;
+    const auto type =
+        mode == Keys::kStrings ? ValueType::kVarChar : ValueType::kInt64;
+    const Schema schema("t",
+                        {Column("k", type), Column("v", ValueType::kInt64)});
+    const Schema output("g",
+                        {Column("k", type), Column("rows", ValueType::kInt64),
+                         Column("present", ValueType::kInt64),
+                         Column("total", ValueType::kInt64)});
+    QueryMemoryCoordinator coordinator(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(64U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 4);
+    OocGroupAggSink sink(
+        schema, {ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kCount, Expression()),
+            AggregateExpressionExp(AggregationType::kCount,
+                                   ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        output);
+    ASSERT_SUCCESS(sink.Init(&ctx, 4));
+    ASSERT_EQ(sink.WorkerCount(), 4U);
+
+    // Four explicit worker slots guarantee >4096 partial groups even when
+    // every key overlaps. Strings cover both inline and arena-backed keys.
+    std::unordered_map<std::string, Totals> expected;
+    for (int64_t worker : {3, 1, 0, 2}) {
+      DataChunk input(schema);
+      for (int64_t i = 0; i < groups + 1025; ++i) {
+        const auto local = i < groups ? i : 7;  // One hot group per range.
+        const bool shared =
+            mode == Keys::kShared || (mode != Keys::kDisjoint && local < 64);
+        const auto id = local + (shared ? 0 : worker * (groups + 512));
+        Value key;
+        if (local != 1 || (mode == Keys::kDisjoint && worker != 0)) {
+          if (mode == Keys::kStrings)
+            key = Value((id % 2 ? "long-key-with-shared-prefix-" : "") +
+                        std::to_string(id));
+          else
+            key = Value(id * 16 - 32768);
+        }
+        auto& totals = expected[key.AsString()];
+        ++totals.rows;
+        Value value;
+        if (local % 31 != 0 && (i + worker) % 5 != 0) {
+          const auto v = (i * 13 + worker * 11) % 101 - 50;
+          value = Value(v);
+          ++totals.present;
+          totals.sum += v;
+        }
+        input.Append(Row({key, value}));
+        if (input.Size() == 503 || i == groups + 1024) {
+          ASSERT_SUCCESS(
+              sink.Consume(&ctx, static_cast<size_t>(worker), input));
+          input.Reset(schema, 503);
+        }
+      }
+    }
+
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    // Pin the remaining grant only after all partial groups are live.
+    // The first rejected insertion must be included in the spilled suffix.
+    const size_t pinned =
+        constrained ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+    ASSERT_TRUE(ctx.grant.TryConsume(pinned));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ctx.grant.ReleaseConsumed(pinned);
+    if (constrained)
+      EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    else {
+      ASSERT_EQ(sink.OutputGroupsSnapshot(), expected.size());
+      EXPECT_GT(ctx.grant.UsedBytes(), 0U);
+    }
+    ASSERT_SUCCESS(source->Open(&ctx));
+    for (;;) {
+      DataChunk result;
+      ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 113));
+      if (!got) break;
+      ASSERT_FALSE(result.Empty());
+      for (size_t r = 0; r < result.Size(); ++r) {
+        const Row row = result.RowAt(r);
+        const auto key = row[0].AsString();
+        const auto it = expected.find(key);
+        ASSERT_NE(it, expected.end()) << "unexpected or repeated key " << key;
+        const auto& totals = it->second;
+        EXPECT_EQ(row[1], Value(totals.rows)) << key;
+        EXPECT_EQ(row[2], Value(totals.present)) << key;
+        EXPECT_EQ(row[3], totals.present ? Value(totals.sum) : Value()) << key;
+        expected.erase(it);
+      }
+    }
+    EXPECT_TRUE(expected.empty());
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(PipelineP3aTest, NonCombinableGroupAggFinalizeChargesFinishedOutput) {
   auto& mb = ProcessMemoryBudget::Global();
   const ScopeExit guard([&mb] { mb.ResetForTest(0); });
