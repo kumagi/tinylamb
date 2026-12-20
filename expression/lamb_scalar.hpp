@@ -348,6 +348,9 @@ struct LambScalar {
       return ValueType::kInt64;
     if (SliceInput(input)) {
       using enum ScalarFunctionId;
+      if (!second && (builtin == kReverse ||
+                      (builtin == kByteReverse && input == ValueType::kBytes)))
+        return input;
       if (IsTrim(builtin) && (!second || *second == input)) return input;
       if (second) {
         if (builtin == kRepeat && *second == ValueType::kInt64) return input;

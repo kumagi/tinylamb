@@ -48,6 +48,7 @@
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/repeated_text.hpp"
+#include "expression/reversed_text.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -84,6 +85,11 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   const StringSlice* result;
   if (id == ScalarFunctionId::kConcat && second) {
     result = Concat(input, *second);
+  } else if (id == ScalarFunctionId::kReverse ||
+             id == ScalarFunctionId::kByteReverse) {
+    if (!bytes && id == ScalarFunctionId::kByteReverse) return Status::kCorrupt;
+    const ReversedText text(input, bytes);
+    result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
   } else if (id == ScalarFunctionId::kRepeat) {
     ASSIGN_OR_RETURN(RepeatedText, text, RepeatedText::Prepare(input, arg));
     result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });

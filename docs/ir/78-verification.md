@@ -215,20 +215,22 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [関数レジストリ](../../expression/function_registry.hpp) の `kUnknown` を除く 286 ID を一度ずつ分類する。固定名は先頭の登録名、動的な EXTRACT は列挙名を使う。別名は二重に数えない。
 
-[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 95 ID、205 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
+[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 97 ID、208 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
 
-残り 184 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+残り 182 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+
+[ReverseStagesPreserveBytesAndUtf8Boundaries](../../executor/high_ir_test.cpp) は NULL、空、埋め込み NUL、孤立した継続バイト、長い文字列を重複・並べ替えた選択で比較する。[ReverseAndTrimKeepByteResults](../../expression/function_call_test.cpp) は単一・二入力スキーマで静的な戻り型と評価結果を確認する。
 
 ### 専用の分岐・エラー処理命令（7 ID）
 
 `coalesce`, `if`, `iferror`, `ifnull`, `iserror`, `nullif`,
 `nulliferror`
 
-### kCallBuiltin（95 ID）
+### kCallBuiltin（97 ID）
 
 `__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (2),
 `acos` (2), `ascii` (2), `asin` (2), `atan` (2), `atan2` (4), `bit_count` (1),
-`byte_left` (1), `byte_length` (2), `byte_right` (1), `byte_strpos` (2), `byte_substr` (2), `cbrt` (2),
+`byte_left` (1), `byte_length` (2), `byte_reverse` (1), `byte_right` (1), `byte_strpos` (2), `byte_substr` (2), `cbrt` (2),
 `ceil` (2), `ceiling` (2), `char_length` (2), `character_length` (2), `concat` (2), `contains_substr` (1),
 `cos` (2), `cosh` (2), `cot` (2), `coth` (2), `csc` (2), `csch` (2),
 `degrees` (2), `div` (1), `ends_with` (2), `exp` (2), `extract_day` (1), `extract_dayofweek` (1),
@@ -237,7 +239,7 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 `extract_weekday` (1), `extract_year` (1), `floor` (2), `greatest` (6), `ieee_divide` (4), `instr` (1),
 `is_inf` (2), `is_nan` (2), `least` (6), `left` (2), `length` (2), `ln` (2),
 `log` (6), `log10` (2), `ltrim` (4), `mod` (1), `octet_length` (2), `pow` (4),
-`power` (4), `radians` (2), `repeat` (2), `right` (2), `round` (4), `rtrim` (4),
+`power` (4), `radians` (2), `repeat` (2), `reverse` (2), `right` (2), `round` (4), `rtrim` (4),
 `safe_add` (4), `safe_divide` (4), `safe_multiply` (4), `safe_negate` (2), `safe_subtract` (4), `sec` (2),
 `sech` (2), `sign` (2), `sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2),
 `strpos` (4), `substr` (4), `substring` (4), `tan` (2), `tanh` (2), `trim` (4),
@@ -288,13 +290,13 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 `current_user`, `error`, `rand`, `session_user`, `user`
 
-### 残る文字列・変換・その他（46 ID）
+### 残る文字列・変換・その他（44 ID）
 
-`bit_cast_to_int64`, `bit_cast_to_uint64`, `bool`, `byte_reverse`, `chr`, `code_points_to_bytes`,
+`bit_cast_to_int64`, `bit_cast_to_uint64`, `bool`, `chr`, `code_points_to_bytes`,
 `code_points_to_string`, `collate`, `edit_distance`, `farm_fingerprint`, `float64`, `format`,
 `from_base32`, `from_base64`, `from_hex`, `generate_array`, `generate_series`, `generate_uuid`,
 `get_field`, `hll_count.extract`, `initcap`, `int64`, `lower`, `lpad`,
-`md5`, `normalize`, `normalize_and_casefold`, `pi`, `replace`, `reverse`,
+`md5`, `normalize`, `normalize_and_casefold`, `pi`, `replace`,
 `rpad`, `safe_convert_bytes_to_string`, `search_substring`, `sha1`, `sha256`, `sha512`,
 `soundex`, `split`, `split_substr`, `string`, `to_base32`, `to_base64`,
 `to_code_points`, `to_hex`, `translate`, `upper`

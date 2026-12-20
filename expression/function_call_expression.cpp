@@ -5,6 +5,7 @@
 #include "common/exception_status.hpp"
 #include "common/platform/process.hpp"
 #include "expression/repeated_text.hpp"
+#include "expression/reversed_text.hpp"
 
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX gmtime_r/timegm
 #include <time.h>
@@ -3209,21 +3210,11 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     const bool bfn = id == SF::kByteReverse;
     PREP(1, bfn ? "BYTE_REVERSE" : "REVERSE");
     TRY(CheckTextKind(av[0], bfn ? "BYTE_REVERSE" : "REVERSE", bfn, false));
-    if (bfn || IsByt(av[0])) {
-      string s = Raw(av[0]);
-      std::ranges::reverse(s);
-      return Value::Bytes(std::move(s));
-    }
-    const SV s = Sv(av[0]);
-    string res;
-    res.reserve(s.size());
-    for (size_t i = s.size(), end = s.size(); i > 0; --i) {
-      if (!IsUtf8Cont(s[i - 1])) {
-        res.append(s.data() + i - 1, end - (i - 1));
-        end = i - 1;
-      }
-    }
-    return Value(std::move(res));
+    const bool bytes = IsByt(av[0]);
+    const ReversedText text(Sv(av[0]), bytes);
+    string res(text.Size(), '\0');
+    text.WriteTo(res.data());
+    return MakeTextVal(std::move(res), bytes);
   }
   if (id == SF::kRepeat) {
     PREP(2, "REPEAT");
@@ -5761,8 +5752,8 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     return {TT::kInvalid};
   }
   RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
-  if (In(id, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight,
-         SF::kTrim, SF::kLtrim, SF::kRtrim))
+  if (In(id, SF::kReverse, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft,
+         SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

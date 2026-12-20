@@ -2197,6 +2197,30 @@ TEST(HighProgramTest, TextResultAbiSeparatesCutsetsCountsAndLengths) {
       {2, 1, 3, 2, 4, 0}, {});
 }
 
+TEST(HighProgramTest, ReverseStagesPreserveBytesAndUtf8Boundaries) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b");
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value()}));
+  for (const std::string& str :
+       std::vector<std::string>{"", "aあé", std::string("a\0b", 3), "\x80\xbf",
+                                "\x80"
+                                "x\x80y",
+                                std::string(256, 'z') + "é"})
+    input.Append(Row({Value(std::string(str)), Value::Bytes(str)}));
+  const std::vector<uint32_t> order{5, 0, 2, 4, 1, 3, 6, 2, 5};
+
+  CheckBuiltinStage(schema, input, FunctionCallExp("reverse", {s}), order, {},
+                    ScalarFunctionId::kReverse, ValueType::kVarChar);
+  CheckBuiltinStage(schema, input, FunctionCallExp("reverse", {b}), order, {},
+                    ScalarFunctionId::kReverse, ValueType::kBytes);
+  CheckBuiltinStage(schema, input, FunctionCallExp("byte_reverse", {b}), order,
+                    {}, ScalarFunctionId::kByteReverse, ValueType::kBytes);
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("byte_reverse", {s}), schema));
+}
+
 TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),

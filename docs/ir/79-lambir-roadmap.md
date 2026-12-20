@@ -88,7 +88,7 @@
 
 `11e8dfc7` と `1f2b9997` で数値の四則演算の複数出力 DAG を保持する。共有対象を符号反転、ビット反転、INT64 と DOUBLE 間の CAST・SAFE_CAST、数値の 1〜2 引数の組込み関数に拡張した。関数 ID と引数の個数、順序を共有の判定に含める。通常評価と CodegenBuilder が同じ命令列を読み、共通の入力と演算を共有する。定数の独立した再束縛、出力 ID の重複と並べ替え、直接参照列との混在、失敗時の列順は [73](73-execution-contract.md) と [78](78-verification.md) に記録した。`b7be421b` で LN-08 のうち列順のエラー再生を証明した。
 
-**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。95 ID の 205 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 184 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
+**W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。97 ID の 208 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 182 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
 **W2.2 の可変長結果**。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
 

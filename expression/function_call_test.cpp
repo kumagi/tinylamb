@@ -2958,6 +2958,22 @@ TEST(FunctionCallTest, HashAndSafeConvertBytesToStringEnforceTypeGates) {
   EXPECT_EQ(safe_conv_bytes.Value(), Value("abc"));
 }
 
+TEST(FunctionCallTest, ReverseAndTrimKeepByteResults) {
+  const Schema schema;
+  const auto bytes = ConstantValueExp(Value::Bytes(std::string("a\0b", 3)));
+  for (std::string_view name :
+       {"reverse", "byte_reverse", "trim", "ltrim", "rtrim"}) {
+    const auto call = FunctionCallExp(std::string(name), {bytes});
+
+    ASSIGN_OR_ASSERT_FAIL(Value, value, call->TryEvaluate(Row{}, schema));
+
+    EXPECT_EQ(call->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(call->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(value, Value::Bytes(std::string(
+                         name.ends_with("reverse") ? "b\0a" : "a\0b", 3)));
+  }
+}
+
 TEST(FunctionCallTest, LeftAndRightKeepByteResultsAndRejectNegativeLengths) {
   const Schema schema;
   const auto bytes = ConstantValueExp(Value::Bytes(std::string("a\0b", 3)));
