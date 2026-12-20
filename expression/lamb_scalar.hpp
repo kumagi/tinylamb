@@ -768,7 +768,7 @@ struct LambScalar {
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
-          !EagerArity(code.back()))
+          (!EagerArity(code.back()) && code.back().kind != Kind::kLiteral))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
@@ -791,6 +791,10 @@ struct LambScalar {
       }
       return true;
     }
+    // A standalone slice literal still points into its variable-width
+    // binding frame and cannot escape without a result descriptor.
+    if (code.back().kind == Kind::kLiteral)
+      return code.size() == 1 && !SliceInput(code.back().type);
     return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||

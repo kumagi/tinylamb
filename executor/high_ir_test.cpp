@@ -255,11 +255,88 @@ TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
   EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
 
   columns.emplace_back("constant", zero);
+  auto with_constant =
+      ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
+  ASSERT_SUCCESS(with_constant.GetStatus());
+  auto fused = with_constant.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(fused && fused->filter_origin);
+  ASSERT_EQ(fused->OutputCount(), 3U);
+  EXPECT_EQ(fused->OutputSlot(2), 3U);
+  ASSERT_EQ(fused->items.size(), 1U);
+  EXPECT_EQ(fused->items[0].program.code.back().kind,
+            LambScalar::Kind::kLiteral);
+
+  columns.emplace_back("text", ConstantValueExp(Value("unbound slice")));
   auto partial = ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
   ASSERT_SUCCESS(partial.GetStatus());
   auto subset = partial.Instructions().back().ProjectionStage();
   ASSERT_TRUE(subset);
   EXPECT_FALSE(subset->filter_origin);
+}
+
+TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(9)}));
+  input.SetSelection(std::array<uint32_t, 3>{1, 0, 1});
+
+  for (const auto& constant :
+       {Value(-7), Value(-0.0), Value::DateFromDays(-1)}) {
+    LambProjectionStage::Bound binding{};
+    auto item = LambProjectionStage::Match(0, ConstantValueExp(constant),
+                                           schema, &binding.literals);
+    ASSERT_TRUE(item);
+    EXPECT_TRUE(item->inputs.empty());
+    binding.stage = *item;
+    for (bool native : {false, true}) {
+      if (native) {
+        if (!JitInt64Kernels::Available()) break;
+        binding.kernel = JitInt64Kernels::CompileStage(item->program);
+        ASSERT_TRUE(binding.kernel);
+      }
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
+                            binding.Evaluate(input, schema, &attempted));
+      ASSERT_EQ(output.Size(), 3U);
+      EXPECT_EQ(attempted, native);
+      for (size_t i = 0; i < output.Size(); ++i) {
+        EXPECT_EQ(output.ValueAt(i).type, constant.type);
+        EXPECT_EQ(output.ValueAt(i), constant);
+        if (constant.type == ValueType::kDouble)
+          EXPECT_TRUE(std::signbit(output.ValueAt(i).AsDouble()));
+      }
+    }
+  }
+
+  LambProjectionStage::Bound a{}, b{};
+  const auto zero = ConstantValueExp(Value(0));
+  auto first = LambProjectionStage::Match(0, zero, schema, &a.literals);
+  auto last = LambProjectionStage::Match(1, zero, schema, &b.literals);
+  ASSERT_TRUE(first && last);
+  a.stage = *first;
+  b.stage = *last;
+  const LambProjectionStage::Bound* bindings[] = {&a, &b};
+  const auto dag = LambProjectionStage::Merge(bindings);
+  ASSERT_TRUE(dag);
+  const auto& program = dag->stage.program;
+  ASSERT_EQ(program.outputs, (std::vector<uint32_t>{0, 1}));
+  if (!JitInt64Kernels::Available()) return;
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(kernel);
+  int64_t words[] = {1, 2}, left[3]{}, right[3]{};
+  uint8_t nl[3]{}, nr[3]{};
+  const LambScalar::Output out[] = {{nullptr, words, left, nl},
+                                    {nullptr, words, right, nr}};
+  for (int64_t n : {1, 4}) {
+    words[0] = n;
+    ASSERT_EQ(kernel->RunStage(out, input.Selection().data(), 3), 3U);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(left[i], n);
+      EXPECT_EQ(right[i], 2);
+      EXPECT_FALSE(nl[i] || nr[i]);
+    }
+  }
 }
 
 TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {

@@ -58,10 +58,9 @@ std::optional<LambFilterStage> LambFilterStage::Match(
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     std::optional<size_t> output, const Expression& expression,
     const Schema& schema, LambLiteralFrame* bound) {
-  // Direct projection leaves are handled by the existing passthrough binding.
-  if (!expression ||
-      (output && (expression->Type() == TypeTag::kColumnValue ||
-                  expression->Type() == TypeTag::kConstantValue)))
+  // Only columns have a passthrough binding. Constants use the execution
+  // frame even when the projection has no input operands.
+  if (!expression || (output && expression->Type() == TypeTag::kColumnValue))
     return {};
   Item item{output.value_or(0)};
   auto& code = item.program.code;
