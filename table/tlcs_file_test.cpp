@@ -224,18 +224,19 @@ TEST(TlcsFileTest, PagedProjectionCoalescesSeparateSpansWithinGrant) {
     ASSERT_TRUE(tlcs->IsPaged());
     ASSERT_FALSE(tlcs->HasResidentMmapForTest());
     // Request out of file order. Bypass decoded column cache on every pass.
-    constexpr std::array<slot_t, 4> projection{4, 0, 3, 1};
-    constexpr size_t bytes = kRows * sizeof(int64_t) * projection.size();
+    constexpr std::array<slot_t, 4> interleaved{4, 0, 3, 1};
+    constexpr size_t stream = kRows * sizeof(int64_t);
+    constexpr size_t bytes = stream * interleaved.size();
     QueryMemoryCoordinator coordinator;
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                           coordinator.AcquireGrant(2U << 20, bytes));
 
-    for (bool full : {false, true, false}) {
-      SCOPED_TRACE(full);
+    const auto check = [&](std::array<slot_t, 4> projection, size_t available,
+                           size_t calls, size_t transferred) {
+      SCOPED_TRACE(available);
       QueryMemoryGrant::LocalBatchCache held(&grant, 0);
-      if (full) {
-        ASSERT_TRUE(held.Reserve(grant.GrantedBytes()));
-      }
+      ASSERT_GE(grant.GrantedBytes(), available);
+      ASSERT_TRUE(held.Reserve(grant.GrantedBytes() - available));
       const size_t before = grant.UsedBytes();
       OocQueryMetrics metrics;
       TlcsFile::DecodedBlock block;
@@ -248,8 +249,8 @@ TEST(TlcsFileTest, PagedProjectionCoalescesSeparateSpansWithinGrant) {
 
       const auto io = metrics.Snapshot();
       EXPECT_EQ(io.tlcs_requested_bytes, bytes);
-      EXPECT_EQ(io.tlcs_pread_bytes, bytes);
-      EXPECT_EQ(io.tlcs_pread_calls, full ? 4U : 2U);
+      EXPECT_EQ(io.tlcs_pread_bytes, transferred);
+      EXPECT_EQ(io.tlcs_pread_calls, calls);
       EXPECT_EQ(io.tlcs_mapped_bytes, 0U);
       EXPECT_EQ(grant.UsedBytes(), before);
       ASSERT_EQ(block.row_count, kRows);
@@ -263,7 +264,19 @@ TEST(TlcsFileTest, PagedProjectionCoalescesSeparateSpansWithinGrant) {
               << "row " << i << " column " << c;
         }
       }
-    }
+    };
+    check(interleaved, grant.GrantedBytes(), 2, bytes);
+    check(interleaved, 0, 4, bytes);
+    // The grant holds one 160 KiB window at a time. In projection order
+    // the first window stays live across the first use of the other pair.
+    constexpr size_t one_window = 192U << 10;
+    check(interleaved, one_window, 3, bytes);
+    // After the last use, the released credit funds the next pair.
+    check({4, 3, 0, 1}, one_window, 2, bytes);
+    check({3, 2, 1, 0}, one_window, 2, bytes);
+    // Nonadjacent repeated ordinals borrow the same window through last use.
+    check({0, 1, 0, 1}, one_window, 1, 2 * stream);
+    check(interleaved, grant.GrantedBytes(), 2, bytes);
     EXPECT_EQ(grant.UsedBytes(), 0U);
     ASSERT_SUCCESS(ctx.PreCommit());
   }

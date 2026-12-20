@@ -1283,85 +1283,131 @@ struct StreamReader {
   uint64_t fsize{0};
   bool record_raw_read{false};
   std::vector<uint8_t>* scratch{nullptr};
+  static constexpr size_t kMaxBuffer = 2U << 20;
   struct Span {
     uint64_t off, end;
-    size_t buffer_offset;
+    size_t last_column;
+    std::unique_ptr<uint8_t[]> data{};
+    bool attempted{};
   };
   struct ReadWindows {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant;
     ProcessMemoryCharge charge;
     std::unique_ptr<Span[]> spans;
-    std::unique_ptr<uint8_t[]> data;
-    size_t count{};
+    size_t count{}, live_bytes{};
+    // Null, data and auxiliary streams can share a window. All three
+    // views must remain valid until DecodeFullColumnCore has returned.
+    std::array<Span*, 3> active{};
 
     bool Reserve(size_t bytes) {
       return grant ? grant->Reserve(bytes) : charge.TryAdd(bytes);
     }
+    void Release(size_t bytes) {
+      if (grant)
+        grant->Release(bytes);
+      else
+        charge.Release(bytes);
+    }
+
+    Span* Find(uint64_t off, uint64_t size) {
+      if (!size) return nullptr;
+      const std::span<Span> ranges(spans.get(), count);
+      auto next = std::ranges::upper_bound(ranges, off, {}, &Span::off);
+      if (next == ranges.begin()) return nullptr;
+      auto& range = *std::prev(next);
+      return InWindow(off - range.off, size, range.end - range.off) ? &range
+                                                                    : nullptr;
+    }
+
+    Status BeginColumn(int file, const Meta& m) {
+      active = {Find(m.nulls_offset, m.nulls_size),
+                Find(m.data_offset, m.data_size),
+                Find(m.aux_offset, m.aux_size)};
+      for (auto* range : active) {
+        if (!range || range->attempted) continue;
+        range->attempted = true;
+        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        const size_t len = range->end - range->off;
+        // Overlapping lifetimes (out-of-order projections) and concurrent
+        // grant users may shrink the available space after planning. Bypass
+        // just this window, before reading any of its streams.
+        if (len > kMaxBuffer - live_bytes || !Reserve(len)) continue;
+        range->data.reset(new (std::nothrow) uint8_t[len]);
+        if (!range->data) {
+          Release(len);
+          continue;
+        }
+        live_bytes += len;
+        RETURN_IF_FAIL(PreadAllFd(file, range->data.get(), len, range->off));
+        OocQueryScope::RecordTlcsRead(0, len, false);
+      }
+      return Status::kSuccess;
+    }
+
+    void EndColumn(size_t index) {
+      for (auto* range : active) {
+        if (!range || !range->data || range->last_column != index) continue;
+        const size_t len = range->end - range->off;
+        range->data.reset();
+        live_bytes -= len;
+        Release(len);
+      }
+    }
   };
   std::optional<ReadWindows> windows;
 
-  // A distant stream or an oversized payload must not prevent independent
-  // nearby columns sharing a read. See GatherPlansA.lean
-  // (Contiguous.LeastCost).
-  Status TryPrefetchWindows(const BlkDir& blk, std::span<const slot_t> cols,
-                            std::span<const size_t> misses,
-                            const auto& lengths_only) {
-    constexpr size_t kMaxGap = 64U << 10, kMaxBuffer = 2U << 20;
+  // Plan by file offset, consume in projection order. The byte limit
+  // applies to live windows, not the sum of transfers over a wide block.
+  void PlanWindows(const BlkDir& blk, std::span<const slot_t> cols,
+                   std::span<const size_t> misses) {
+    constexpr size_t kMaxGap = 64U << 10;
     if (misses.empty() || misses.size() > kMaxBuffer / (3 * sizeof(Span)))
-      return Status::kSuccess;
+      return;
     ReadWindows plan;
+    size_t limit = kMaxBuffer;
+    const size_t capacity = 3 * misses.size();
+    const size_t metadata = capacity * sizeof(Span);
     for (auto* scope = OocQueryScope::CurrentScope(); scope;
          scope = scope->PrevScope()) {
       if (auto* grant = scope->Grant(); grant && !grant->Unlimited()) {
         plan.grant.emplace(grant, 0);
+        const size_t granted = grant->GrantedBytes();
+        const size_t available =
+            granted - std::min(granted, grant->UsedBytes());
+        if (available <= metadata) return;
+        limit = std::min(limit, available - metadata);
         break;
       }
     }
-    const size_t capacity = 3 * misses.size();
-    if (!plan.Reserve(capacity * sizeof(Span))) return Status::kSuccess;
+    if (!plan.Reserve(metadata)) return;
     plan.spans.reset(new (std::nothrow) Span[capacity]);
-    if (!plan.spans) return Status::kSuccess;
+    if (!plan.spans) return;
     size_t n = 0;
-    auto push = [&](uint64_t o, uint64_t sz) {
-      if (sz && sz <= kMaxBuffer && InWindow(o, sz, fsize))
-        plan.spans[n++] = {o, o + sz, 0};
-    };
     for (size_t i : misses) {
+      auto push = [&](uint64_t o, uint64_t sz) {
+        if (sz && sz <= limit && InWindow(o, sz, fsize))
+          plan.spans[n++] = {o, o + sz, i};
+      };
+      // Match the streams consumed by DecodeFullColumnCore. Length-only
+      // decoding suppresses materialization, not the encoded stream reads.
       const auto& m = blk.columns[cols[i]];
-      push(m.nulls_offset, m.nulls_size);
-      if (!lengths_only(i)) {
-        push(m.data_offset, m.data_size);
-        push(m.aux_offset, m.aux_size);
-      }
+      if (m.has_null) push(m.nulls_offset, m.nulls_size);
+      push(m.data_offset, m.data_size);
+      push(m.aux_offset, m.aux_size);
     }
     std::span<Span> sp(plan.spans.get(), n);
     std::ranges::sort(sp, {}, &Span::off);
-    size_t bytes = 0;
     for (size_t i = 0; i < n;) {
       const size_t first = i;
-      Span window = sp[i++];
-      while (i < n && sp[i].end - window.off <= kMaxBuffer - bytes &&
+      Span window = std::move(sp[i++]);
+      while (i < n && sp[i].end - window.off <= limit &&
              (sp[i].off <= window.end || sp[i].off - window.end <= kMaxGap)) {
+        window.last_column = std::max(window.last_column, sp[i].last_column);
         window.end = std::max(window.end, sp[i++].end);
       }
-      if (i == first + 1 || window.end - window.off > kMaxBuffer - bytes)
-        continue;
-      window.buffer_offset = bytes;
-      bytes += window.end - window.off;
-      sp[plan.count++] = window;
+      if (i != first + 1) sp[plan.count++] = std::move(window);
     }
-    if (!bytes || !plan.Reserve(bytes)) return Status::kSuccess;
-    plan.data.reset(new (std::nothrow) uint8_t[bytes]);
-    if (!plan.data) return Status::kSuccess;
-    for (const auto& range : sp.first(plan.count)) {
-      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      const size_t len = range.end - range.off;
-      RETURN_IF_FAIL(PreadAllFd(fd, plan.data.get() + range.buffer_offset, len,
-                                range.off));
-      OocQueryScope::RecordTlcsRead(0, len, false);
-    }
-    windows.emplace(std::move(plan));
-    return Status::kSuccess;
+    if (plan.count) windows.emplace(std::move(plan));
   }
 
   Status Read(uint64_t off, uint64_t sz, slot_t col, std::vector<uint8_t>* alt,
@@ -1382,12 +1428,10 @@ struct StreamReader {
       return Status::kSuccess;
     }
     if (windows) {
-      const std::span<const Span> ranges(windows->spans.get(), windows->count);
-      auto next = std::ranges::upper_bound(ranges, off, {}, &Span::off);
-      if (next != ranges.begin()) {
-        const auto& range = *std::prev(next);
-        if (InWindow(off - range.off, sz, range.end - range.off)) {
-          *out = {windows->data.get() + range.buffer_offset + (off - range.off),
+      for (const auto* range : windows->active) {
+        if (range && range->data && off >= range->off &&
+            InWindow(off - range->off, sz, range->end - range->off)) {
+          *out = {range->data.get() + (off - range->off),
                   static_cast<size_t>(sz)};
           if (record_raw_read) OocQueryScope::RecordTlcsRead(sz, 0, false);
           return Status::kSuccess;
@@ -3848,7 +3892,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ") ==
           nullptr &&
       misses.size() > 1) {
-    RETURN_IF_FAIL(sr.TryPrefetchWindows(blk, column_ids, misses, is_len_only));
+    sr.PlanWindows(blk, column_ids, misses);
   }
 
   for (size_t idx : misses) {
@@ -3867,7 +3911,9 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
         .chunk = &out->columns[idx],
         .sparse_applied = &sparse_applied,
     };
+    if (sr.windows) RETURN_IF_FAIL(sr.windows->BeginColumn(fd_, m));
     RETURN_IF_FAIL(DecodeFullColumnCore(sr, fopt, &alt_n, &alt_a));
+    if (sr.windows) sr.windows->EndColumn(idx);
     if (OocQueryScope::CurrentScope()) {
       const auto& col = out->columns[idx];
       OocQueryScope::RecordDecode(
