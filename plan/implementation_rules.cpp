@@ -3160,21 +3160,30 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
                           })) {
       asc = q->order_ascending_;
     }
-    const Collation coll = CollationFromName(a.req.collation);
     const auto& nf = a.req.sort_nulls_first;
     for (size_t i = 0; i < oexprs.size(); ++i) {
+      const Collation key_coll =
+          i < a.req.sort_collations.size()
+              ? CollationFromName(a.req.sort_collations[i])
+              : CollationFromName(a.req.collation);
       okeys.push_back(
-          {oexprs[i], asc[i], i < nf.size() ? nf[i] : std::nullopt, coll});
+          {oexprs[i], asc[i], i < nf.size() ? nf[i] : std::nullopt, key_coll});
     }
   }
   std::vector<Plan> plans;
+  std::vector<Plan> raw_plans;
   double in_rows = 0, min_rows = a.ch.front().estimated_rows;
+  double merge_sort_cost = 0.0;
+  bool any_child_sorted = false;
   for (const BP& ch : a.ch) {
     Plan p = ch.plan;
+    raw_plans.push_back(p);
     if (!oexprs.empty() &&
         (!c::SatisfiesOrderingCollation(p, a.req) ||
          !p->IsOrderedBy(oexprs, asc, a.req.sort_nulls_first))) {
       p = MakeSortPlan(std::move(p), okeys, ch.estimated_rows);
+      merge_sort_cost += SortCmpCost(ch.estimated_rows) + ch.estimated_rows;
+      any_child_sorted = true;
     }
     plans.push_back(std::move(p));
     in_rows += ch.estimated_rows;
@@ -3186,9 +3195,18 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   const double op_cost = in_rows;
   const double out_rows =
       is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
-  return One(
+  Alts alts;
+  alts.push_back(MkAlt(
       make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
-      op_cost, out_rows);
+      op_cost + merge_sort_cost, out_rows));
+  if (any_child_sorted) {
+    // Also offer unsorted UNION ALL so Cascades can compare MergeAppend vs
+    // downstream Sort/TopN.
+    alts.push_back(
+        MkAlt(make_shared<SetOperationPlan>(std::move(raw_plans), op), op_cost,
+              out_rows));
+  }
+  return alts;
 }
 Alts ImplLimit(const RuleArgs& a) {
   const BP& ch = a.ch[0];
