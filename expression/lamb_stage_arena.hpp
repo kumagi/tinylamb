@@ -30,6 +30,17 @@ class LambStageArena {
   ~LambStageArena() { Reset(); }
 
   [[nodiscard]] Status GetStatus() const { return status_; }
+  // No descriptor from this lane may escape. Retain a single charged slab.
+  // With multiple slabs, release them together so Cursor predicts new growth
+  // exactly and the grant never pays twice for a reused slab.
+  void FinishLane() noexcept {
+    if (status_ != StatusCode::kSuccess) return;
+    if (slabs_.SlabCount() <= 1)
+      slabs_.Reset();
+    else
+      Reset();
+  }
+
   void Reset() noexcept {
     slabs_.Clear();
     charge_.ReleaseAll();

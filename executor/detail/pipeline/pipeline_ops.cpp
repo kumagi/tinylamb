@@ -4553,6 +4553,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         },
         arena ? &*arena : nullptr));
     col.Append(values.back());
+    if (arena) arena->FinishLane();
   }
   return col;
 }

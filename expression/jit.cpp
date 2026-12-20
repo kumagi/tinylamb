@@ -1999,6 +1999,10 @@ extern "C" const StringSlice* TinylambConcat(LambStageArena* arena,
   return arena->Concat(left, right);
 }
 
+extern "C" void TinylambFinishLane(LambStageArena* arena) noexcept {
+  arena->FinishLane();
+}
+
 // A bad count is a SQL error. An arena failure must survive IFERROR.
 extern "C" uint64_t TinylambRepeat(LambStageArena* arena, uint32_t literal,
                                    const void* data, int64_t count,
@@ -2652,9 +2656,22 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     SetIP(u, valid);
     return values.back().value;
   };
+  // Only fixed-width results can release intermediates before publication.
+  const bool reuse = ((filter && filter->NeedsArena()) ||
+                      std::ranges::any_of(
+                          programs, [](auto* p) { return p->NeedsArena(); })) &&
+                     std::ranges::none_of(programs, [](auto* p) {
+                       return LambScalar::SliceInput(p->code.back().type);
+                     });
   auto emit_loop = [&](Val* optional_rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
       Val* physical = PhysicalRow(optional_rows, lane);
+      if (reuse) {
+        auto* sig = llvm::FunctionType::get(u.b.getVoidTy(), {u.ptr}, false);
+        auto* callee = u.b.CreateIntToPtr(
+            u.I64(reinterpret_cast<uintptr_t>(&TinylambFinishLane)), u.ptr);
+        u.b.CreateCall(sig, callee, {fn->getArg(6)});
+      }
       auto record = [&] {
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32),
                   fn->getArg(packed ? 3 : 5), cursor[0]);

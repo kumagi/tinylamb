@@ -1320,6 +1320,42 @@ TEST(HighProgramTest, ConcatBorrowsExistingSliceUnderTightGrant) {
   }
 }
 
+TEST(HighProgramTest, FixedWidthResultsReuseOneSlabAcrossLanes) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  DataChunk input(schema);
+  for (size_t i = 0; i < 64; ++i)
+    input.Append(Row({Value(std::string(500 + i, 'a'))}));
+  const auto length =
+      FunctionCallExp("length", {FunctionCallExp("concat", {s, s})});
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096));
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics, &grant);
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, length, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  bound.stage = *item;
+
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                          bound.Evaluate(input, schema, &attempted));
+
+    EXPECT_EQ(attempted, native);
+    ASSERT_EQ(out.Size(), input.Size());
+    for (size_t i = 0; i < input.Size(); ++i)
+      EXPECT_EQ(out.ValueAt(i), Value(static_cast<int64_t>(1000 + 2 * i)));
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64)});
