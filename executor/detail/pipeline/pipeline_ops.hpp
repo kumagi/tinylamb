@@ -355,8 +355,9 @@ class ParallelTableScanSource final : public PipelineSource {
                                               uint32_t r0, size_t count,
                                               const uint32_t* rel_sel,
                                               DataChunk* dst) const;
-  [[nodiscard]] StatusOr<bool> TryFilterForBlock(
-      PipelineContext* ctx, const LSTablePageBlock& block, uint32_t r0,
+  [[nodiscard]] std::optional<slot_t> CompressedFilterColumn() const;
+  [[nodiscard]] StatusOr<bool> TryFilterForColumn(
+      PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
       size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
@@ -370,7 +371,8 @@ class ParallelTableScanSource final : public PipelineSource {
   void AttachFiltersToIterator(Iterator* iter) const;
   [[nodiscard]] Status EmitFilteredTypedChunk(PipelineContext* ctx,
                                               WorkerState* w, DataChunk* out,
-                                              bool* full_swap) const;
+                                              bool* full_swap,
+                                              bool applied = false) const;
   [[nodiscard]] Status OpenNextMorselIter(Transaction& txn,
                                           QueryMemoryGrant* grant,
                                           WorkerState* w);

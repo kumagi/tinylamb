@@ -2436,7 +2436,7 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
 }
 
-void CheckProjectedForScan(const char* scheme) {
+void CheckProjectedForScan(const char* scheme, bool lazy = false) {
   SCOPED_TRACE(scheme);
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
   ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", scheme);
@@ -2451,7 +2451,7 @@ void CheckProjectedForScan(const char* scheme) {
   {
     auto writer = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
-    for (int64_t i = 0; i < 257; ++i) {
+    for (int64_t i = 0; i < (lazy ? 65537 : 257); ++i) {
       const auto key = [i](int64_t lo, int64_t hi) {
         if (i % 7 == 0) return Value();
         return Value(i % 4 == 0 ? hi : lo);
@@ -2471,11 +2471,20 @@ void CheckProjectedForScan(const char* scheme) {
   }
   auto reader = db->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "t"));
-  const auto store = GetOrBuildLSTableStore(reader.txn_, table, true);
+  if (lazy) {
+    table.SetLSTableStore(nullptr);
+    ASSERT_NE(table.GetBackingTlcsStore(), nullptr);
+    (void)table.GetBackingTlcsStore()->EvictDecodedCacheForTest(SIZE_MAX);
+    (void)table.EvictIdleColumnarHeadroom(SIZE_MAX);
+  }
+  const auto store =
+      GetOrBuildLSTableStore(reader.txn_, table, true, nullptr, lazy);
   ASSERT_NE(store, nullptr);
-  ASSERT_EQ(store->blocks.size(), 1U);
+  ASSERT_EQ(store->is_block_lazy, lazy);
+  ASSERT_FALSE(store->blocks.empty());
   constexpr std::array<uint8_t, 4> widths{0, 1, 2, 4};
   for (slot_t col = 0; col < widths.size(); ++col) {
+    if (lazy && col != 2) continue;
     SCOPED_TRACE(static_cast<int>(widths[col]));
     const auto& packed = store->blocks.front().columns[col];
     if (std::string_view(scheme) == "for") {
@@ -2500,13 +2509,6 @@ void CheckProjectedForScan(const char* scheme) {
                       std::move(programs));
 
     std::vector<std::pair<RowPosition, Row>> expected, actual;
-    auto it = table.BeginFullScan(reader.txn_);
-    for (; it.IsValid(); ++it) {
-      const Row row = *it;
-      if (!row[col].IsNull() && row[col].AsInt64() + row[col].AsInt64() > 10)
-        expected.emplace_back(it.Position(), Row({row[col], row[4]}));
-    }
-    ASSERT_SUCCESS(it.GetStatus());
     ASSERT_SUCCESS(scan.Open(&ctx));
     DataChunk batch;
     for (;;) {
@@ -2517,6 +2519,13 @@ void CheckProjectedForScan(const char* scheme) {
         actual.emplace_back(batch.PositionAt(r), batch.RowAt(r));
     }
 
+    auto it = table.BeginFullScan(reader.txn_);
+    for (; it.IsValid(); ++it) {
+      const Row row = *it;
+      if (!row[col].IsNull() && row[col].AsInt64() + row[col].AsInt64() > 10)
+        expected.emplace_back(it.Position(), Row({row[col], row[4]}));
+    }
+    ASSERT_SUCCESS(it.GetStatus());
     ASSERT_FALSE(expected.empty());
     EXPECT_EQ(actual, expected);
     if (BytecodeEnabled() && JitInt64Kernels::Available()) {
@@ -2536,6 +2545,10 @@ TEST(PipelineP3aTest, WorkerScanSelectsFromPaxSubregions) {
   for (auto scheme : {"FORBP", "BITWEAVE", "PLAIN"}) {
     CheckProjectedForScan(scheme);
   }
+}
+
+TEST(PipelineP3aTest, LazyPaxSelectionPreservesPositionsAcrossBlocks) {
+  CheckProjectedForScan("BITWEAVE", true);
 }
 
 TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {

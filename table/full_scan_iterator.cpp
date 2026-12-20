@@ -1170,6 +1170,7 @@ void FullScanIterator::BuildTypedDecodePlan() {
 size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
                                               size_t max_rows) {
   batch->Reset();
+  if (batch->selection) batch->selection->applied = false;
   if (!pos_.IsValid() || max_rows == 0) {
     return 0;
   }
@@ -2003,7 +2004,7 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
     if constexpr (Dense) {
       return r0 + i;
     } else {
-      return match_rows[i];
+      return r0 + match_rows[i];
     }
   };
   for (size_t k = 0; k < keep_slots.size(); ++k) {
@@ -2023,11 +2024,11 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
           if (raw) {
             const int64_t* __restrict src = col.int_cells;
             for (size_t i = 0; i < n; ++i) {
-              dst[i] = src[match_rows[i]];
+              dst[i] = src[row_of(i)];
             }
           } else {
             for (size_t i = 0; i < n; ++i) {
-              dst[i] = col.IntAt(match_rows[i]);
+              dst[i] = col.IntAt(row_of(i));
             }
           }
         }
@@ -2403,7 +2404,7 @@ struct ColWrapper {
       } else {
         const uint8_t* __restrict src = col.dict_codes.data();
         for (size_t i = 0; i < n; ++i) {
-          out[i] = src[match_rows[i]];
+          out[i] = src[r0 + match_rows[i]];
         }
       }
       return true;
@@ -2436,7 +2437,7 @@ struct ColWrapper {
         dst_bytes.resize(dst_base + n);
         uint8_t* __restrict out_bytes = dst_bytes.data() + dst_base;
         for (size_t i = 0; i < n; ++i) {
-          out_bytes[i] = src[match_rows[i]];
+          out_bytes[i] = src[r0 + match_rows[i]];
           out_ends[i] = dst_base + static_cast<uint32_t>(i + 1);
         }
       }
@@ -2494,11 +2495,72 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
       continue;
     }
     const size_t bi = LSTableBlockIndex(blk);
-    if (!blk->has_any_null && !batch->capture_positions &&
-        LSTableBlockAllRowsMatch(*blk)) {
-      const uint32_t r0 = lstable_row_cursor_;
-      const size_t take =
-          std::min<size_t>(blk->row_count - r0, max_rows - count);
+    const uint32_t r0 = lstable_row_cursor_;
+    const size_t take = std::min<size_t>(blk->row_count - r0, max_rows - count);
+    const bool all = LSTableBlockAllRowsMatch(*blk);
+    auto emit_row = [&](uint32_t r) {
+      if (!EmitColumnarRowAt(batch, count, r, resolve, [&](auto& positions) {
+            positions.emplace_back(blk->page_id, blk->SlotAt(r));
+          }))
+        return false;
+      ++count;
+      return true;
+    };
+    auto gather = [&](uint32_t start, std::span<const uint32_t> rows) {
+      if (rows.empty()) return true;
+      if (!ResolveLSTableColumns(bi, typed_keep_slots_)) return false;
+      if (blk->has_any_null) {
+        for (auto row : rows)
+          if (!emit_row(start + row)) return false;
+      } else {
+        if (!EmitColumnarSlice<false>(batch, count, start, rows.data(),
+                                      rows.size(), typed_keep_slots_,
+                                      typed_varchar_slot_, resolve, &status_))
+          return false;
+        if (batch->capture_positions) {
+          for (auto row : rows)
+            batch->positions.emplace_back(blk->page_id,
+                                          blk->SlotAt(start + row));
+        }
+        count += rows.size();
+      }
+      return true;
+    };
+
+    auto* selection = batch->selection;
+    const auto* key = selection && (count == 0 || selection->applied) && all &&
+                              selection->rows && selection->select
+                          ? ResolveLSTableColumn(bi, selection->column)
+                          : nullptr;
+    if (!status_.ok()) return stop_decode(0, true);
+    if (key) {
+      auto& rows = *selection->rows;
+      rows.clear();
+      size_t consumed = take;
+      auto selected = selection->select(*key, r0, consumed, &rows);
+      if (!selected.HasValue()) {
+        status_ = selected.GetStatus();
+        return stop_decode(0, true);
+      }
+      if (selected.Value()) {
+        if (!consumed || consumed > take || rows.size() > consumed ||
+            (!rows.empty() && rows.back() >= consumed) ||
+            std::adjacent_find(rows.begin(), rows.end(),
+                               std::greater_equal<>()) != rows.end()) {
+          status_ = StatusError(StatusCode::kInvalidArgument,
+                                "invalid typed scan selection");
+          return stop_decode(0, true);
+        }
+        if (!gather(r0, rows)) return stop_decode(0, true);
+        selection->applied = count != 0;
+        lstable_row_cursor_ += static_cast<uint32_t>(consumed);
+        advance_block_if_done(blk->row_count);
+        continue;
+      }
+    }
+    // Never append unfiltered rows to an already filtered batch.
+    if (selection && selection->applied) break;
+    if (!blk->has_any_null && !batch->capture_positions && all) {
       if (!ResolveLSTableColumns(bi, typed_keep_slots_) ||
           !EmitColumnarSlice<true>(batch, count, r0, nullptr, take,
                                    typed_keep_slots_, typed_varchar_slot_,
@@ -2523,15 +2585,8 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
           match_rows[n_match++] = lstable_row_cursor_;
         }
       }
-      if (n_match > 0) {
-        if (!ResolveLSTableColumns(bi, typed_keep_slots_) ||
-            !EmitColumnarSlice<false>(batch, count, 0, match_rows.data(),
-                                      n_match, typed_keep_slots_,
-                                      typed_varchar_slot_, resolve, &status_)) {
-          return stop_decode(0, true);
-        }
-        count += n_match;
-      }
+      if (!gather(0, std::span(match_rows).first(n_match)))
+        return stop_decode(0, true);
       advance_block_if_done(blk->row_count);
       continue;
     }
@@ -2548,12 +2603,7 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
         }
         kept_resolved = true;
       }
-      if (!EmitColumnarRowAt(batch, count, r, resolve, [&](auto& positions) {
-            positions.emplace_back(blk->page_id, blk->SlotAt(r));
-          })) {
-        return stop_decode(0, true);
-      }
-      ++count;
+      if (!emit_row(r)) return stop_decode(0, true);
     }
     advance_block_if_done(blk->row_count);
   }

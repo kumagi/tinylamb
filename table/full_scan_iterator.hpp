@@ -3,6 +3,7 @@
 #define TINYLAMB_FULL_SCAN_ITERATOR_HPP
 #include <compare>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -13,6 +14,7 @@
 #include "common/container_util.hpp"
 #include "common/incarnation.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/status_or.hpp"
 #include "page/out_of_line_store.hpp"
 #include "page/page_ref.hpp"
 #include "page/row_position.hpp"
@@ -75,6 +77,19 @@ struct VarcharPeekCompare {
   }
 }
 
+// Borrowed for one DecodeNextTypedBatch call. On success select consumes a
+// nonempty prefix and returns increasing row offsets relative to that slice.
+// False leaves the input for ordinary decoding. Only an entirely selected
+// output batch sets applied.
+struct TypedColumnSelection {
+  slot_t column{};
+  std::vector<uint32_t>* rows{};
+  std::function<StatusOr<bool>(const LSTableColumnBlock&, uint32_t, size_t&,
+                               std::vector<uint32_t>*)>
+      select;
+  bool applied{};
+};
+
 // Schema-typed row batch decoded from page images (no trailing sentinel on
 // ends; one null byte per cell).
 struct TypedCellBatch {
@@ -94,6 +109,7 @@ struct TypedCellBatch {
   bool columnar_layout{false};
   bool capture_positions{false};
   std::vector<RowPosition> positions;
+  TypedColumnSelection* selection{};
 
   void Configure(size_t stride_in, std::vector<ValueType> types,
                  std::vector<bool> unsigned_flags) {

@@ -2694,20 +2694,25 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
                                       dst);
 }
 
-StatusOr<bool> ParallelTableScanSource::TryFilterForBlock(
-    PipelineContext* ctx, const LSTablePageBlock& block, uint32_t r0,
-    size_t& take, std::vector<uint32_t>* out_sel) const {
+std::optional<slot_t> ParallelTableScanSource::CompressedFilterColumn() const {
   const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || HasRuntimeFilters() || !take) return false;
+  if (!predicate || HasRuntimeFilters() || !JitInt64Kernels::Available())
+    return std::nullopt;
   const auto& inputs = predicate->cold.stage.inputs;
   if (inputs.empty() || !std::ranges::all_of(inputs, [&](size_t col) {
         return col == inputs.front();
       }))
+    return std::nullopt;
+  return TableColumnSlot(inputs.front());
+}
+
+StatusOr<bool> ParallelTableScanSource::TryFilterForColumn(
+    PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
+    size_t& take, std::vector<uint32_t>* out_sel) const {
+  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
+  if (!predicate || !take || cb.type != ValueType::kInt64 || cb.is_unsigned ||
+      take > UINT32_MAX - r0 || (cb.has_null && cb.Nulls().size() < r0 + take))
     return false;
-  // CanUseLSTableFastPath checked projection, null bytes, delta extent and
-  // constant bounds. Only the current slice belongs to this worker.
-  const auto& cb = block.columns[TableColumnSlot(inputs.front())];
-  if (cb.type != ValueType::kInt64 || cb.is_unsigned) return false;
   PaxForView view{};
   if (!cb.pax_native_bytes.empty()) {
     const auto sub = FindPaxForView(cb.pax_native_bytes, r0);
@@ -2715,12 +2720,14 @@ StatusOr<bool> ParallelTableScanSource::TryFilterForBlock(
     view = *sub;
   } else {
     if (!cb.int_cells.empty() || cb.dict ||
+        (!cb.for_width && (!cb.has_min_max || cb.min_int != cb.max_int ||
+                           cb.min_int != cb.for_base)) ||
         (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
          cb.for_width != 4))
       return false;
     view = {cb.for_bytes,
             0,
-            block.row_count,
+            static_cast<uint32_t>(r0 + take),
             cb.for_base,
             static_cast<uint8_t>(8 * cb.for_width),
             false};
@@ -3348,17 +3355,20 @@ bool ParallelTableScanSource::AdvanceToNextLSTableBlock(
 Status ParallelTableScanSource::EmitFilteredTypedChunk(PipelineContext* ctx,
                                                        WorkerState* w,
                                                        DataChunk* out,
-                                                       bool* full_swap) const {
+                                                       bool* full_swap,
+                                                       bool applied) const {
   *full_swap = false;
   const size_t n = w->typed_chunk.Size();
-  RETURN_IF_FAIL(FilterChunkRows(ctx, w->typed_chunk, w));
-  if (w->filter_sel.size() == n && out->Empty()) {
+  if (!applied) RETURN_IF_FAIL(FilterChunkRows(ctx, w->typed_chunk, w));
+  if ((applied || w->filter_sel.size() == n) && out->Empty()) {
     std::swap(*out, w->typed_chunk);
     w->typed_chunk.Reset();
     *full_swap = true;
     return Status::kSuccess;
   }
-  if (!w->filter_sel.empty()) {
+  if (applied) {
+    out->AppendSlice(w->typed_chunk, 0, n);
+  } else if (!w->filter_sel.empty()) {
     out->AppendGather(w->typed_chunk, w->filter_sel.data(),
                       w->filter_sel.size());
   }
@@ -3457,10 +3467,13 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
                                               direct_take, &w.filter_sel);
     if (!direct) {
       direct_take = std::min(direct_take, remaining);
-      ASSIGN_OR_RETURN(bool, compressed,
-                       TryFilterForBlock(ctx, blk, w.lstable_row_cursor,
-                                         direct_take, &w.filter_sel));
-      direct = compressed;
+      if (const auto col = CompressedFilterColumn()) {
+        ASSIGN_OR_RETURN(
+            bool, compressed,
+            TryFilterForColumn(ctx, blk.columns[*col], w.lstable_row_cursor,
+                               direct_take, &w.filter_sel));
+        direct = compressed;
+      }
     }
     if (direct) {
       const size_t sel_n = w.filter_sel.size();
@@ -3677,11 +3690,25 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         return !out->Empty();
       }
       w.typed_chunk.Reset();
-      RETURN_IF_FAIL(FillTypedBatch(&*w.iter, &w.typed_batch, &w.typed_chunk,
-                                    max_rows - out->Size()));
+      TypedColumnSelection selection;
+      if (const auto col = CompressedFilterColumn()) {
+        selection.column = *col;
+        selection.rows = &w.filter_sel;
+        selection.select = [this, ctx](const LSTableColumnBlock& cb,
+                                       uint32_t r0, size_t& n,
+                                       std::vector<uint32_t>* rows) {
+          return TryFilterForColumn(ctx, cb, r0, n, rows);
+        };
+        w.typed_batch.selection = &selection;
+      }
+      const auto decoded = FillTypedBatch(
+          &*w.iter, &w.typed_batch, &w.typed_chunk, max_rows - out->Size());
+      w.typed_batch.selection = nullptr;
+      RETURN_IF_FAIL(decoded);
       if (!w.typed_chunk.Empty()) {
         bool full_swap = false;
-        RETURN_IF_FAIL(EmitFilteredTypedChunk(ctx, &w, out, &full_swap));
+        RETURN_IF_FAIL(EmitFilteredTypedChunk(ctx, &w, out, &full_swap,
+                                              selection.applied));
         if (!w.iter->IsValid()) {
           RETURN_IF_FAIL(retire_invalid_iter());
         }
