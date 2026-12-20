@@ -3884,4 +3884,42 @@ TEST(CascadesTest, SelfJoinOccurrenceQualifiedLogicalProperties) {
   EXPECT_FALSE(pb.IsUniqueOn({"b.u"}));
 }
 
+TEST(CascadesTest, CardinalityOracleOverridesEstimatedRows) {
+  const std::string db_name = "oracle_ce_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext setup = db->BeginContext();
+  const Schema sc("t", {Column(ColumnName("t", "id"), ValueType::kInt64)});
+  ASSERT_SUCCESS(db->CreateTable(setup, sc).GetStatus());
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext ctx_tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx_tx.GetTable("t"));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(1000, {ColumnStats(ValueType::kInt64)});
+
+  Memo memo;
+  const auto root_or = memo.TryBuild({"t"});
+  ASSERT_TRUE(root_or.HasValue());
+  const GroupId root = root_or.Value();
+
+  RuleContext rc;
+  rc.tables = {{"t", tbl}};
+  rc.statistics = {{"t", st}};
+  rc.cardinality_oracle =
+      [](const std::vector<std::string>& rels) -> std::optional<double> {
+    if (rels.size() == 1 && rels[0] == "t") {
+      return 42.0;
+    }
+    return std::nullopt;
+  };
+  RuleSet empty_rules;
+  SearchEngine search(std::move(memo), empty_rules);
+  const auto best = search.Optimize(root, PhysicalProperties{},
+                                    tinylamb::DefaultImplementationRules(), rc);
+
+  ASSERT_TRUE(best.has_value());
+  EXPECT_DOUBLE_EQ(best->estimated_rows, 42.0);
+}
+
 }  // namespace tinylamb::cascades

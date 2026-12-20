@@ -9,9 +9,11 @@ morsel-driven out-of-core (OOC) pipeline execution, and a PostgreSQL v3
 > **Core rule — one canonical path, no ad-hoc side paths.**
 > This repository previously grew to ~723K production C++ LOC via overlapping
 > execution stacks, benchmark-specific fast paths, and default-OFF experimental
-> modules, and was consolidated to ~297K LOC (target envelope: **250K–300K**).
-> **Do not add parallel fast paths or query-shape shortcuts.** Fix and extend
-> the single canonical path so it is complete, fast, parallel, and OOC-safe.
+> modules, and was consolidated down to ~297K LOC. There is no hard global LOC
+> cap — well-engineered, general optimizations on the canonical path are welcome
+> — but **do not add parallel fast paths or query-shape shortcuts.** Fix and
+> extend the single canonical path so it is complete, fast, parallel, and
+> OOC-safe.
 
 Each directory has its own `AGENTS.md` (24 total). **Before touching code in a
 directory, read its `AGENTS.md` first.** If `AGENTS.local.md` exists in the
@@ -158,7 +160,7 @@ When unsure where code belongs: **place it in the lowest valid layer.** See
    TPC-H/TPC-DS/ClickBench-specific branches, hand-fused operators, or
    `*_fastpath.cpp`. `scripts/check_code_budget.py` freezes
    `executor/detail/fused_*.cpp`, `executor/detail/typed_stream_aggregate*.cpp`,
-   `executor/relational_*.cpp` (4 remaining files, 5,309 LOC), and
+   `executor/relational_*.cpp` (1 remaining file, 17 LOC), and
    `query/*_rewrites.cpp` — **never evade it** by putting new ad-hoc fast paths
    in `executor/relational.cpp`, `executor/detail/*.cpp`,
    `query/sql_normalizer.cpp`, or differently named files.
@@ -176,8 +178,8 @@ When unsure where code belongs: **place it in the lowest valid layer.** See
 3. **No default-OFF speculative features or dead code.** Do not land
    `TINYLAMB_ENABLE_*` paper prototypes, unconnected helpers (including
    `lean/`-only bridge headers with zero production callers), or keep an old
-   path alive beside its replacement. Follow one-in, one-out to stay in the
-   250K–300K production C++ LOC envelope.
+   path alive beside its replacement. New code should earn its keep with
+   general, verified value on the canonical path (no arbitrary global LOC cap).
 4. **No resurrecting retired subsystems**
    ([ADR-0006](docs/adr/0006-ooc-parts-on-new-sinks-only.md)). All of the
    following are retired/deleted: `parser/` and `legacy/`, `PagePool`,

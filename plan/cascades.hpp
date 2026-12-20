@@ -609,6 +609,8 @@ struct RuleContext {
   const ImplementationRuleSet* implementation_rules{nullptr};
   size_t operator_memory_budget_bytes{0};
   const DistributedStage* distribution{nullptr};
+  std::function<std::optional<double>(const std::vector<std::string>&)>
+      cardinality_oracle;
 
   static const RuleContext& Empty();
 };

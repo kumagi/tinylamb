@@ -2431,6 +2431,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       opts.operator_memory_budget_bytes > 0
           ? opts.operator_memory_budget_bytes
           : cascades::DefaultPlannerOperatorMemoryBudgetBytes();
+  rctx.cardinality_oracle = opts.cardinality_oracle;
 
   std::set<Str> rel_ids;
   Schema in_sc, lifted_sc;

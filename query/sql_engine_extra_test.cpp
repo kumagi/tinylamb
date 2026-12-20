@@ -4509,4 +4509,27 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(PlanCacheStats().replays.load(), replays_after_ddl);
 }
 
+TEST_F(SqlEngineExtraTest, ExplainFormatJsonEmitsStructuredPlanAndCost) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE ej_t (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO ej_t VALUES (1, 10), (2, 20), (3, 30)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto rows =
+      RunSql(engine_.get(), &ctx1,
+             "EXPLAIN (FORMAT JSON) SELECT id FROM ej_t WHERE v > 15");
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  ASSERT_EQ(rows.size(), 1U);
+  const std::string json(rows[0][0].AsStringView());
+  EXPECT_NE(json.find("\"format\":\"json\""), std::string::npos);
+  EXPECT_NE(json.find("\"planning_ms\":"), std::string::npos);
+  EXPECT_NE(json.find("\"estimated_rows\":"), std::string::npos);
+  EXPECT_NE(json.find("\"cumulative_cost\":"), std::string::npos);
+  EXPECT_NE(json.find("\"consumed_steps\":"), std::string::npos);
+  EXPECT_NE(json.find("\"plan_lines\":["), std::string::npos);
+}
+
 }  // namespace tinylamb

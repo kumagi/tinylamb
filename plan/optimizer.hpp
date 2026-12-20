@@ -30,6 +30,10 @@ struct OptimizerOptions {
   size_t search_step_budget{0};  // 0 = unlimited (still bounded by cap)
   size_t operator_memory_budget_bytes{0};
   bool allow_snapshot_proof_scans{true};
+  // Oracle-CE hook (Phase 1B): inject true cardinalities by relation set for
+  // separating CE error from cost-model / search-space error.
+  std::function<std::optional<double>(const std::vector<std::string>&)>
+      cardinality_oracle;
 
   [[nodiscard]] static const OptimizerOptions& Default() {
     static const OptimizerOptions options = [] {

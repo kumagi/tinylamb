@@ -1932,6 +1932,13 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               if (!alt.plan || !std::isfinite(alt.local_cost)) {
                 continue;
               }
+              if (ctx.cardinality_oracle) {
+                if (const auto ov =
+                        ctx.cardinality_oracle(memo_.Get(g).relations);
+                    ov && std::isfinite(*ov) && *ov >= 0.0) {
+                  alt.estimated_rows = *ov;
+                }
+              }
               const double acc = alt.child_cost_override.value_or(ccost);
               double cost = acc + alt.local_cost;
               double score = cost;

@@ -7548,16 +7548,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     for (const auto& [_, cte_ptr] : sel.WithQueries()) {
       count_refs_stmt(count_refs_stmt, *cte_ptr, &total_refs);
     }
-    const bool has_where_subquery =
-        sel.WhereClause() && rd::ContainsQuery(sel.WhereClause());
-    const bool outer_has_setops =
-        HasSetOps(sel) || rg::any_of(sel.Sources(), [](const SelSrc& s) {
-          return s.query && HasSetOps(*s.query);
-        });
-    const bool any_setop =
-        outer_has_setops || rg::any_of(sel.WithQueries(), [](const auto& kv) {
-          return kv.second && HasSetOps(*kv.second);
-        });
     const bool all_small_refs = rg::all_of(total_refs, [&](const auto& kv) {
       if (inherited_shared_ctes_.contains(kv.first)) {
         return false;
@@ -7568,10 +7558,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       const SelStmt& cte = *it->second;
       const bool cte_has_setops = HasSetOps(cte);
-      const bool cte_is_grouped_or_agg =
-          !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
-          rg::any_of(cte.Sources(),
-                     [](const SelSrc& s) { return s.query != nullptr; });
       // Phase 1C: inline single-reference non-recursive CTEs only (multi-ref
       // CTE inline vs materialize is decided by cost in Phase 5D).
       return kv.second <= 1 && !cte_has_setops;

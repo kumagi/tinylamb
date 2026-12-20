@@ -640,6 +640,8 @@ class PlannedExplainExecutor final : public ExecutorBase {
   }
   Status GetStatus() const override { return inner_->GetStatus(); }
   [[nodiscard]] const Executor& Inner() const noexcept { return inner_; }
+  [[nodiscard]] const PlanExplainInfo& Info() const noexcept { return info_; }
+  [[nodiscard]] size_t EstimatedRows() const noexcept { return rows_; }
 
  private:
   PlanExplainInfo info_;
@@ -1866,7 +1868,8 @@ optional<ExplainRequest> ParseExplain(SV sql) {
   auto err = [](Str m) {
     return ExplainRequest{.query = {}, .error = std::move(m)};
   };
-  bool analyze = false, pipeline = false, paren_opts = false;
+  bool analyze = false, pipeline = false, format_json = false,
+       paren_opts = false;
   rem = TrimSql(rem);
   // Distinguish EXPLAIN (ANALYZE ...) from EXPLAIN (SELECT ...) / ((SELECT)).
   if (rem.starts_with('(')) {
@@ -1886,24 +1889,36 @@ optional<ExplainRequest> ParseExplain(SV sql) {
         if (opt.empty()) {
           return err("invalid EXPLAIN option list");
         }
-        bool* dst = opt == "ANALYZE"    ? &analyze
-                    : opt == "PIPELINE" ? &pipeline
-                                        : nullptr;
-        if (dst == nullptr) {
-          return err("EXPLAIN option '" + opt + "' is not supported");
-        }
-        inner = TrimSql(inner);
-        bool flag = true;
-        if (!inner.empty() && inner.front() != ',' && inner.front() != ')') {
-          const Str val = AsciiToUpper(ReadWord(&inner));
-          if (In(val, "FALSE", "OFF", "0")) {
-            flag = false;
-          } else if (!In(val, "TRUE", "ON", "1")) {
-            return err("invalid boolean value for EXPLAIN option '" + opt +
-                       "'");
+        if (opt == "FORMAT") {
+          inner = TrimSql(inner);
+          const Str fmt = AsciiToUpper(ReadWord(&inner));
+          if (fmt == "JSON") {
+            format_json = true;
+          } else if (fmt == "TEXT") {
+            format_json = false;
+          } else {
+            return err("EXPLAIN FORMAT '" + fmt + "' is not supported");
           }
+        } else {
+          bool* dst = opt == "ANALYZE"    ? &analyze
+                      : opt == "PIPELINE" ? &pipeline
+                                          : nullptr;
+          if (dst == nullptr) {
+            return err("EXPLAIN option '" + opt + "' is not supported");
+          }
+          inner = TrimSql(inner);
+          bool flag = true;
+          if (!inner.empty() && inner.front() != ',' && inner.front() != ')') {
+            const Str val = AsciiToUpper(ReadWord(&inner));
+            if (In(val, "FALSE", "OFF", "0")) {
+              flag = false;
+            } else if (!In(val, "TRUE", "ON", "1")) {
+              return err("invalid boolean value for EXPLAIN option '" + opt +
+                         "'");
+            }
+          }
+          *dst = flag;
         }
-        *dst = flag;
         inner = TrimSql(inner);
         if (inner.starts_with(')')) {
           rem = inner.substr(1);
@@ -1923,6 +1938,7 @@ optional<ExplainRequest> ParseExplain(SV sql) {
   }
   return ExplainRequest{.analyze = analyze,
                         .pipeline = pipeline,
+                        .format_json = format_json,
                         .query = TrimSql(rem),
                         .error = {}};
 }
@@ -4214,6 +4230,80 @@ ExecOr SqlEngine::ExecuteExplain(
         << " skew_fallbacks=" << ooc.skew_fallbacks
         << " reclaim_calls=" << ooc.reclaim_calls;
     ooc.ExplainPressure(out);
+  }
+  if (explain.format_json) {
+    auto json_escape = [](SV s) {
+      Str res;
+      res.reserve(s.size() + 8);
+      for (const char c : s) {
+        switch (c) {
+          case '"':
+            res += "\\\"";
+            break;
+          case '\\':
+            res += "\\\\";
+            break;
+          case '\n':
+            res += "\\n";
+            break;
+          case '\r':
+            res += "\\r";
+            break;
+          case '\t':
+            res += "\\t";
+            break;
+          default:
+            res.push_back(c);
+            break;
+        }
+      }
+      return res;
+    };
+    const Str text = out.str();
+    std::ostringstream js;
+    js << "{\"format\":\"json\",\"planning_ms\":" << to_ms(total_prep - eager);
+    if (explain.analyze) {
+      js << ",\"execution_ms\":" << to_ms((exec_end - plan_end) + eager)
+         << ",\"actual_rows\":" << rows;
+    }
+    if (const auto* pe = dynamic_cast<const PlannedExplainExecutor*>(
+            prepared.Value().get())) {
+      const auto& pi = pe->Info();
+      js << ",\"rule\":\"" << json_escape(pi.rule_name)
+         << "\",\"physical_operator\":\"" << json_escape(pi.physical_operator)
+         << "\",\"estimated_rows\":" << pe->EstimatedRows();
+      if (pi.local_cost.has_value()) {
+        js << ",\"local_cost\":" << *pi.local_cost;
+      }
+      if (pi.cumulative_cost.has_value()) {
+        js << ",\"cumulative_cost\":" << *pi.cumulative_cost;
+      }
+      if (pi.consumed_steps.has_value()) {
+        js << ",\"consumed_steps\":" << *pi.consumed_steps;
+      }
+      if (pi.step_budget.has_value()) {
+        js << ",\"step_budget\":" << *pi.step_budget;
+      }
+      if (!pi.truncation_reason.empty()) {
+        js << ",\"truncation_reason\":\"" << json_escape(pi.truncation_reason)
+           << "\"";
+      }
+    }
+    js << ",\"plan_lines\":[";
+    bool first = true;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+      const size_t nl = text.find('\n', pos);
+      const SV line =
+          nl == kNpos ? SV(text).substr(pos) : SV(text).substr(pos, nl - pos);
+      if (!first) js << ',';
+      first = false;
+      js << '"' << json_escape(line) << '"';
+      if (nl == kNpos) break;
+      pos = nl + 1;
+    }
+    js << "]}";
+    return finish(js.str());
   }
   return finish(out.str());
 }
