@@ -2599,5 +2599,98 @@ TEST_F(SelectRewritesTest,
   }
 }
 
+TEST_F(SelectRewritesTest,
+       DecorrelationPreservesWindowOrderUnionQualifyAndProjectionSafety) {
+  for (const char* sql : {
+           "CREATE TABLE p04_a (k INT64);",
+           "CREATE TABLE p04_b (k INT64);",
+           "CREATE TABLE p04_d (k INT64);",
+           "CREATE TABLE p04_n (k INT64);",
+           "CREATE TABLE p04_e (k INT64);",
+           "INSERT INTO p04_a VALUES (1), (2);",
+           "INSERT INTO p04_b VALUES (1);",
+           "INSERT INTO p04_d VALUES (2);",
+           "INSERT INTO p04_n VALUES (1), (NULL);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_rows = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // R3: WHERE EXISTS must filter BEFORE Window evaluation.
+  {
+    const auto rows = run_rows(
+        "SELECT k, ROW_NUMBER() OVER(ORDER BY k DESC) AS rn "
+        "FROM p04_a WHERE EXISTS (SELECT 1 FROM p04_b WHERE p04_b.k = "
+        "p04_a.k)");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{1}));
+  }
+
+  // R4: EXISTS with UNION ALL must not drop second branch.
+  {
+    const auto rows = run_rows(
+        "SELECT p04_a.k FROM p04_a WHERE EXISTS ("
+        "  SELECT k FROM p04_b WHERE p04_b.k = p04_a.k "
+        "  UNION ALL "
+        "  SELECT k FROM p04_d WHERE p04_d.k = p04_a.k"
+        ") ORDER BY p04_a.k");
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{2}));
+  }
+
+  // R5: EXISTS with QUALIFY must not drop QUALIFY filter.
+  {
+    const auto rows = run_rows(
+        "SELECT p04_a.k FROM p04_a WHERE EXISTS ("
+        "  SELECT k FROM p04_b WHERE p04_b.k = p04_a.k "
+        "  QUALIFY ROW_NUMBER() OVER(ORDER BY k) = 2"
+        ")");
+    EXPECT_TRUE(rows.empty());
+  }
+
+  // Projection division-by-zero must not fire on rows rejected by EXISTS.
+  {
+    const auto rows = run_rows(
+        "SELECT 1 / (k - 2) FROM p04_a "
+        "WHERE EXISTS (SELECT 1 FROM p04_b WHERE p04_b.k = p04_a.k)");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(double{-1.0}));
+  }
+
+  // Empty set & NOT IN with NULL.
+  {
+    const auto empty_rows = run_rows(
+        "SELECT k FROM p04_a "
+        "WHERE EXISTS (SELECT 1 FROM p04_e WHERE p04_e.k = p04_a.k)");
+    EXPECT_TRUE(empty_rows.empty());
+
+    const auto not_in_null =
+        run_rows("SELECT k FROM p04_a WHERE k NOT IN (SELECT k FROM p04_n)");
+    EXPECT_TRUE(not_in_null.empty());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

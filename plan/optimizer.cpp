@@ -41,8 +41,10 @@
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1509,8 +1511,16 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       grouped_exists || rg::none_of(sub.SelectList(), [](const Named& i) {
         return rd::ContainsAggregate(i.expression);
       });
-  if (!sub.WithQueries().empty() || !having_ok || !limit_ok ||
-      sub.Offset() != 0 || sub.Sources().empty() || (exists && qe.Test()) ||
+  if (!sub.WithQueries().empty() || !sub.UnionAll().empty() ||
+      sub.GetSetOperationTree() != nullptr || sub.Qualify() != nullptr ||
+      rg::any_of(sub.SelectList(),
+                 [](const Named& i) {
+                   return rd::TreeContainsWindowCall(i.expression);
+                 }) ||
+      sub.IsGroupAll() || sub.IsGroupByAll() || sub.HasDistinctOn() ||
+      sub.WithTies() || (!exists && !sub.GroupBy().empty()) || !having_ok ||
+      !limit_ok || sub.Offset() != 0 || sub.Sources().empty() ||
+      (exists && qe.Test()) ||
       (!exists && (sub.SelectList().size() != 1 ||
                    !IsCol(sub.SelectList().front().expression))) ||
       !select_agg_ok) {
@@ -1523,6 +1533,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   Exprs jconds;
   for (const SelectSource& src : sub.Sources()) {
     if (src.query != nullptr || src.sample.has_value() ||
+        src.unnest != nullptr || src.is_lateral || src.from_nested_join ||
+        !src.nested_sources.empty() || !src.using_columns.empty() ||
         src.join_type == JoinType::kLeft || src.join_type == JoinType::kRight ||
         src.join_type == JoinType::kFull) {
       return nullopt;
@@ -2294,35 +2306,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
     }
     for (auto& [spec, orig] : cands) {
-      bool all_cov = true;
-      for (const Expr& ok : spec.outer_keys) {
-        const Col& key = ColOf(ok);
-        const bool has_k = rg::any_of(proj_items, [&](const Named& i) {
-          return IsCol(i.expression) && ColOf(i.expression) == key &&
-                 (i.name.empty() || Col(i.name) == key);
-        });
-        if (!has_k && !has_agg) {
-          proj_items.emplace_back("", ok);
-          hid_semi = true;
-        }
-        all_cov = all_cov && (has_k || !has_agg);
-      }
-      for (const Col& key : spec.extra_outer_cols) {
-        const bool has_k = rg::any_of(proj_items, [&](const Named& i) {
-          return IsCol(i.expression) && ColOf(i.expression) == key &&
-                 (i.name.empty() || Col(i.name) == key);
-        });
-        if (!has_k && !has_agg) {
-          proj_items.emplace_back("", ColumnValueExp(key));
-          hid_semi = true;
-        }
-        all_cov = all_cov && (has_k || !has_agg);
-      }
-      if (all_cov) {
-        decorrs.push_back(std::move(spec));
-      } else {
-        kept.push_back(orig);
-      }
+      (void)orig;
+      decorrs.push_back(std::move(spec));
     }
     if (!decorrs.empty()) {
       eff_pred = And(kept);
@@ -2346,6 +2331,15 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   rg::for_each(win_specs, [&](const auto& s) { touch(s.call); });
   for (const auto& [_, smp] : q.samples_) {
     rg::for_each(smp.partition_by, touch);
+  }
+  for (const DecorrSpec& spec : decorrs) {
+    rg::for_each(spec.outer_keys, touch);
+    for (const Col& col : spec.extra_outer_cols) {
+      touched.insert(col);
+    }
+  }
+  for (const auto& [_, on_e] : join_tree_ons) {
+    touch(on_e);
   }
   touch(win_qual);
 
@@ -2531,63 +2525,66 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   if (need_root_sel) {
     wrap("selection", {.operation = Op::kSelection, .predicate = eff_pred});
   }
-  if (has_win) {
-    Strs pord;
-    std::unordered_map<Str, Nameds> tgts;
-    std::unordered_map<Str, Exprs> pkeys;
-    for (const ExtractedWindow& s : win_specs) {
-      if (s.call->Type() != TT::kWindowFunctionExp) {
-        return Status::kNotImplemented;
+  const bool defer_post_where = !decorrs.empty();
+  if (!defer_post_where) {
+    if (has_win) {
+      Strs pord;
+      std::unordered_map<Str, Nameds> tgts;
+      std::unordered_map<Str, Exprs> pkeys;
+      for (const ExtractedWindow& s : win_specs) {
+        if (s.call->Type() != TT::kWindowFunctionExp) {
+          return Status::kNotImplemented;
+        }
+        const auto& call = s.call->AsWindowFunctionCallExpression();
+        Str sig = std::to_string(call.partition_by.size()) + ":";
+        for (const Expr& k : call.partition_by) {
+          sig += LenTag(ExprText(k));
+        }
+        if (!tgts.contains(sig)) {
+          pord.push_back(sig);
+          pkeys.emplace(sig, call.partition_by);
+        }
+        tgts[sig].emplace_back(s.output.name, s.call);
       }
-      const auto& call = s.call->AsWindowFunctionCallExpression();
-      Str sig = std::to_string(call.partition_by.size()) + ":";
-      for (const Expr& k : call.partition_by) {
-        sig += LenTag(ExprText(k));
+      for (const Str& sig : pord) {
+        wrap("window|" + sig, {.operation = Op::kWindow,
+                               .target_list = std::move(tgts[sig]),
+                               .partition_by = std::move(pkeys[sig])});
       }
-      if (!tgts.contains(sig)) {
-        pord.push_back(sig);
-        pkeys.emplace(sig, call.partition_by);
+    }
+    if (win_qual) {
+      wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
+    }
+    wrap(has_agg ? "aggregation" : "projection",
+         has_agg ? LE{.operation = Op::kAggregation,
+                      .target_list = proj_items,
+                      .grouping_sets = q.grouping_keys_}
+                 : LE{.operation = Op::kProjection, .target_list = proj_items});
+    if (q.distinct_ && !hid_semi) {
+      wrap("distinct", {.operation = Op::kDistinct});
+    }
+    if (valid_ord) {
+      Nameds keys;
+      for (const Expr& e : NormalizeOrdering(eff_order, proj_items)) {
+        keys.emplace_back("", e);
       }
-      tgts[sig].emplace_back(s.output.name, s.call);
+      const bool topn = q.limit_count_ != 0;
+      LE ord{.operation = topn ? Op::kTopN : Op::kSort,
+             .target_list = std::move(keys),
+             .sort_ascending = q.order_ascending_,
+             .sort_nulls_first = q.order_nulls_first_};
+      if (topn) {
+        ord.limit_count = q.limit_count_;
+        ord.limit_offset = q.limit_offset_;
+      }
+      wrap(topn ? "topn" : "sort", std::move(ord));
     }
-    for (const Str& sig : pord) {
-      wrap("window|" + sig, {.operation = Op::kWindow,
-                             .target_list = std::move(tgts[sig]),
-                             .partition_by = std::move(pkeys[sig])});
+    if ((q.limit_count_ != 0 || q.limit_offset_ != 0) &&
+        (!valid_ord || q.limit_count_ == 0)) {
+      wrap("limit", {.operation = Op::kLimit,
+                     .limit_count = q.limit_count_,
+                     .limit_offset = q.limit_offset_});
     }
-  }
-  if (win_qual) {
-    wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
-  }
-  wrap(has_agg ? "aggregation" : "projection",
-       has_agg ? LE{.operation = Op::kAggregation,
-                    .target_list = proj_items,
-                    .grouping_sets = q.grouping_keys_}
-               : LE{.operation = Op::kProjection, .target_list = proj_items});
-  if (q.distinct_ && !hid_semi) {
-    wrap("distinct", {.operation = Op::kDistinct});
-  }
-  if (valid_ord && (q.limit_count_ != 0 || decorrs.empty())) {
-    Nameds keys;
-    for (const Expr& e : NormalizeOrdering(eff_order, proj_items)) {
-      keys.emplace_back("", e);
-    }
-    const bool topn = q.limit_count_ != 0;
-    LE ord{.operation = topn ? Op::kTopN : Op::kSort,
-           .target_list = std::move(keys),
-           .sort_ascending = q.order_ascending_,
-           .sort_nulls_first = q.order_nulls_first_};
-    if (topn) {
-      ord.limit_count = q.limit_count_;
-      ord.limit_offset = q.limit_offset_;
-    }
-    wrap(topn ? "topn" : "sort", std::move(ord));
-  }
-  if ((q.limit_count_ != 0 || q.limit_offset_ != 0) &&
-      (!valid_ord || q.limit_count_ == 0)) {
-    wrap("limit", {.operation = Op::kLimit,
-                   .limit_count = q.limit_count_,
-                   .limit_offset = q.limit_offset_});
   }
 
   cascades::PhysicalProperties props;
@@ -2667,7 +2664,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
-  if (!has_agg) {
+  if (!defer_post_where && !has_agg) {
     const Schema& act = best->plan->GetSchema();
     bool same = proj_items.size() == act.ColumnCount();
     for (size_t i = 0; same && i < proj_items.size(); ++i) {
@@ -2813,6 +2810,59 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
+  if (defer_post_where) {
+    if (has_win) {
+      Strs pord;
+      std::unordered_map<Str, Nameds> tgts;
+      for (const ExtractedWindow& s : win_specs) {
+        if (s.call->Type() != TT::kWindowFunctionExp) {
+          return Status::kNotImplemented;
+        }
+        const auto& call = s.call->AsWindowFunctionCallExpression();
+        Str sig = std::to_string(call.partition_by.size()) + ":";
+        for (const Expr& k : call.partition_by) {
+          sig += LenTag(ExprText(k));
+        }
+        if (!tgts.contains(sig)) {
+          pord.push_back(sig);
+        }
+        tgts[sig].emplace_back(s.output.name, s.call);
+      }
+      for (const Str& sig : pord) {
+        const auto pol = WindowPolicyForRows(
+            static_cast<double>(best->plan->EmitRowCount()));
+        WrapPlan(best->plan, std::make_shared<WindowPlan>(
+                                 best->plan, std::move(tgts[sig]), pol));
+      }
+    }
+    if (win_qual) {
+      WrapPlan(best->plan, std::make_shared<SelectionPlan>(
+                               best->plan, win_qual, best->plan->GetStats()));
+    }
+    if (has_agg) {
+      AggregatePayload pl;
+      for (const Expr& gk : q.grouping_keys_) {
+        pl.group_keys.emplace_back(IsCol(gk) ? ColOf(gk).name : Str{}, gk);
+      }
+      pl.aggregates = proj_items;
+      pl.estimated_groups =
+          q.grouping_keys_.empty()
+              ? 1.0
+              : std::max(1.0, best->plan->EmitRowCount() * 0.5);
+      if (opts.operator_memory_budget_bytes > 0) {
+        pl.memory.memory_budget_bytes = opts.operator_memory_budget_bytes;
+      }
+      WrapPlan(best->plan,
+               std::make_shared<HashAggregatePlan>(best->plan, std::move(pl)));
+    } else {
+      WrapPlan(best->plan,
+               std::make_shared<ProjectionPlan>(best->plan, proj_items));
+    }
+    if (q.distinct_) {
+      WrapPlan(best->plan, std::make_shared<DistinctPlan>(best->plan));
+    }
+  }
+
   const bool def_sort = !decorrs.empty() && valid_ord;
   const auto wrap_sort = [&](const Nameds& items) {
     const Exprs es = NormalizeOrdering(eff_order, items);
@@ -2839,7 +2889,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   if (def_sort && (has_agg || hid_ord)) {
     wrap_sort(proj_items);
   }
-  if (!has_agg && (!decorrs.empty() || hid_ord)) {
+  if (!has_agg && hid_ord) {
     // Trim positionally so already-evaluated SELECT expressions do not rerun.
     const Schema& csc = best->plan->GetSchema();
     Nameds trim;
@@ -2848,12 +2898,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                         ColumnValueExp(csc.GetColumn(i).Name()));
     }
     WrapPlan(best->plan, std::make_shared<ProjectionPlan>(best->plan, trim));
-    if (q.distinct_ && hid_semi) {
-      WrapPlan(best->plan, std::make_shared<DistinctPlan>(best->plan));
-    }
-    if (def_sort && !hid_ord) {
-      wrap_sort(exp_sel);
-    }
+  }
+  if (def_sort && !has_agg && !hid_ord) {
+    wrap_sort(exp_sel);
   }
 
   if (opts.dump_memo) {
