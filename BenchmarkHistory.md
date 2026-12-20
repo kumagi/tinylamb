@@ -6,6 +6,37 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Calendar extraction, sort demand and ordered DISTINCT ON
+
+Native TPC-H SF1, `e1b06fce` → `e149fedc`, CPUs 0–7. ABBA and BAAB,
+one cold and three warm rounds per process. Totals sum 22 medians of 12
+warm `ms - prepare_ms` samples per query including collection. Ratios are
+candidate / baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2192.1 → 2186.9 | 0.995 | 0.992 | 1.008 | 13 | 0.996 | 1483112 → 1483056 |
+| 8 | 466.7 → 468.5 | 1.000 | 1.000 | 1.043 | 11 | 1.004 | 1439728 → 1436980 |
+
+Both aggregate gates passed. Ordered rows matched within 1e-8 for floating
+values. Zero reported spill. Scaling was 4.70× → 4.67×. Q19 at 8T took
+9.57 → 10.09 ms and Q6 took 7.32 → 7.70 ms. The compact six-case SQL
+session geomeans were 1.01 / 0.98 at 1T and 1.03 / 1.04 at 8T, including
+a reverse-order 1.38× slowdown for groupby_high_card_topk.
+
+Focused lineitem comparisons used ABBA with one cold and six warm calls
+per process. The candidate here included calendar and sort demand changes
+before the DISTINCT ON extension. Every call matched the baseline result.
+
+* Sums of ISOYEAR, ISOWEEK, DAYOFYEAR and QUARTER from l_shipdate took
+  2179.48 → 211.11 ms at 1T and 569.97 → 41.31 ms at 8T. The 4T profile
+  went from 6001215 row conversions to 5861 fused aggregate batches.
+* For l_orderkey < 200000, order by l_orderkey DESC and l_linenumber,
+  take 100000 after offset 10 in a derived table, then take 10 after
+  offset 5. Time was 53.75 → 45.94 ms at 1T and 46.66 → 30.78 ms at 8T.
+  Both 4T plans read 200360 rows. The inner TopN returned 100000 → 15
+  rows and its estimated working set fell from 16001600 to 4000 bytes.
+
 ## 2026-12-21 — Typed math, rounding and variadic numeric extrema
 
 Native TPC-H SF1, `503b6a3c` → `4c052863`, CPUs 0–7. ABBA and BAAB,
