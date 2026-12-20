@@ -2222,8 +2222,10 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  if (from_size < 1 || s.GroupBy().empty() || s.Qualify() ||
-      s.HasDistinctOn()) {
+  if (from_size < 1 || s.Qualify() || s.HasDistinctOn()) {
+    return false;
+  }
+  if (s.GroupBy().empty() && !HasAnySelectAggregate(s)) {
     return false;
   }
   if (s.WithTies() &&
@@ -2232,7 +2234,7 @@ bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
   }
   // Constant-only GROUP BY (e.g. GROUP BY () / GROUPING SETS (())) has
   // grand-total empty-input semantics handled by the grouping-sets path.
-  if (rg::any_of(s.GroupBy(), [](const Expr& k) {
+  if (!s.GroupBy().empty() && rg::any_of(s.GroupBy(), [](const Expr& k) {
         return !k || k->TouchedColumns().empty();
       })) {
     return false;

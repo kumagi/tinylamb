@@ -1342,7 +1342,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
     if (auto* window = n.Window()) {
       if (window->ranking_limit &&
           !HighRankingLimit::Supports(window->spec->outputs,
-                                      window->ranking_limit->slot))
+                                      window->ranking_limit->slot,
+                                      window->ranking_limit->limit))
         return invalid("unsupported window ranking limit");
       if (window->partition_ordered &&
           !CoversPartition(n, code[n.inputs.front().producer]))
@@ -2437,13 +2438,13 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       auto slot = trace(
           ResolveColumnExprOffset(input, flipped ? bin.Right() : bin.Left()));
       const auto width = nodes_[target.inputs[0].producer].schema.ColumnCount();
-      if (!slot || *slot < width ||
-          !HighRankingLimit::Supports(target.Window()->spec->outputs,
-                                      *slot - width))
-        continue;
       const auto bound = v.value.int_value;
       const auto cap =
           bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
+      if (!slot || *slot < width ||
+          !HighRankingLimit::Supports(target.Window()->spec->outputs,
+                                      *slot - width, cap))
+        continue;
       target.Window()->ranking_limit = HighRankingLimit{*slot - width, cap};
       continue;
     }

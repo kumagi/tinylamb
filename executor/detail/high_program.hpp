@@ -265,7 +265,7 @@ struct CosineRangeFilter;
 struct HighRankingLimit {
   size_t slot, limit;
   [[nodiscard]] static bool Supports(std::span<const NamedExpression> outputs,
-                                     size_t slot);
+                                     size_t slot, size_t limit = 0);
 };
 struct LambWindow {
   struct Spec {
