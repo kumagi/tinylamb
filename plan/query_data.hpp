@@ -123,6 +123,7 @@ struct QueryData {
   // Resolved column keys supplied by the grouped-SQL bridge. Aggregation
   // outputs contain these keys followed by select_'s aggregate targets.
   std::vector<Expression> grouping_keys_;
+  Expression having_;
   std::unordered_map<std::string, std::string> aliases_;
   // QUALIFY clause (window-filter). Like WHERE it filters rows, but it
   // evaluates after window functions; the optimizer lowers it to a Selection

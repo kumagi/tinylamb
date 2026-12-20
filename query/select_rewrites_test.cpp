@@ -2832,5 +2832,38 @@ TEST_F(SelectRewritesTest, StaleIndexLookupRangeAndPostAnalyzeNanOrdering) {
   }
 }
 
+TEST_F(SelectRewritesTest, MultiTableGroupedSelectPlansInUnifiedMemo) {
+  for (const char* sql : {
+           "CREATE TABLE m10_a (k INT64, v INT64);",
+           "CREATE TABLE m10_b (k INT64, w INT64);",
+           "INSERT INTO m10_a VALUES (1, 10), (1, 20), (2, 30);",
+           "INSERT INTO m10_b VALUES (1, 5), (2, 7), (3, 9);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  auto r = engine_->Execute(ro,
+                            "SELECT m10_a.k, COUNT(*), SUM(m10_a.v) "
+                            "FROM m10_a JOIN m10_b ON m10_a.k = m10_b.k "
+                            "GROUP BY m10_a.k");
+  ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+  std::map<int64_t, std::pair<int64_t, int64_t>> got;
+  Row row;
+  while (r.Value().Next(&row)) {
+    got[row[0].value.int_value] = {row[1].value.int_value,
+                                   row[2].value.int_value};
+    row = Row();
+  }
+  ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(got.size(), 2U);
+  EXPECT_EQ(got[1], (std::pair<int64_t, int64_t>{2, 30}));
+  EXPECT_EQ(got[2], (std::pair<int64_t, int64_t>{1, 30}));
+}
+
 }  // namespace
 }  // namespace tinylamb
