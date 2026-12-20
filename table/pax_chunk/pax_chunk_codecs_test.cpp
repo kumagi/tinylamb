@@ -421,6 +421,68 @@ TEST(PaxChunkCodecsTest, GatherPaxSubRegionNumericRejectsMalformedRegions) {
                                          out.data()));
 }
 
+TEST(PaxChunkCodecsTest,
+     NumericDictionaryRejectsUnusedCodeInFullAndPointReads) {
+  using namespace pax_detail;
+  const std::vector<int64_t> values{0, -1, 42, 0, 42, -1, 42, 0};
+  const std::array<uint32_t, 1> point{7};
+  for (const auto scheme : {Scheme::kDict, Scheme::kOpDict, Scheme::kAlp}) {
+    SCOPED_TRACE(static_cast<unsigned>(scheme));
+    const bool alp = scheme == Scheme::kAlp;
+    const auto encoded =
+        scheme == Scheme::kOpDict ? EncOpDictI64(values) : EncDictI64(values);
+    ASSERT_EQ(encoded.param, 3U);
+    std::vector<char> payload;
+    if (alp) payload = {0, static_cast<char>(Scheme::kDict), 0, 0};
+    const size_t header = payload.size();
+    payload.insert(payload.end(), encoded.buf.begin(), encoded.buf.end());
+    PaxNativeBlock block{
+        .type = alp ? ValueType::kDouble : ValueType::kInt64,
+        .total_rows = 8,
+        .subs = {{scheme, alp ? 0U : encoded.param, 8, payload}}};
+    auto& data = block.subs[0].bytes;
+    std::array<int64_t, 8> out{};
+    std::vector<uint8_t> raw;
+    ASSERT_TRUE(DecodePaxNativeNumericBlock(block, 8, out.data()));
+    ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+    uint64_t points = 0;
+    ASSERT_TRUE(
+        GatherPaxNativeNumericBytes(raw, 8, point, out.data(), &points));
+    ASSERT_EQ(points, 1U);
+    EXPECT_EQ(out[0], 0);
+
+    // The last two bits in the second code byte are row 7. Three is
+    // representable, but there are only three dictionary entries.
+    data[header + 3] |= 3;
+    ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+
+    EXPECT_FALSE(DecodePaxNativeNumericBlock(block, 8, out.data()));
+    EXPECT_FALSE(DecodePaxNativeNumericBytes(raw, 8, out.data()));
+    EXPECT_FALSE(GatherPaxNativeNumericBytes(raw, 8, point, out.data()));
+  }
+}
+
+TEST(PaxChunkCodecsTest, VarcharDictionaryRejectsUnusedCodeEvenForNullPayload) {
+  using namespace pax_detail;
+  const auto encoded = EncOpDictStr({"", "b", "a", ""});
+  ASSERT_EQ(encoded.param, 3U);
+  const uint8_t nulls[] = {0, 0, 0, 1};
+  const std::array<uint32_t, 1> point{3};
+  PaxNativeBlock block{.type = ValueType::kVarChar,
+                       .total_rows = 4,
+                       .subs = {{Scheme::kOpDict, 3, 4, encoded.buf}}};
+  std::vector<uint8_t> raw, bytes;
+  std::vector<uint32_t> ends;
+  ASSERT_TRUE(DecodePaxNativeVarcharBlock(block, nulls, 4, &bytes, &ends));
+
+  block.subs[0].bytes[2] |= 3;
+  ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
+
+  EXPECT_FALSE(DecodePaxNativeVarcharBlock(block, nulls, 4, &bytes, &ends));
+  EXPECT_FALSE(
+      DecodePaxNativeVarcharBytes(raw, nulls, 4, &bytes, &ends, false, point));
+}
+
 TEST(PaxChunkCodecsTest, ForcePlainZeroIsPresenceConsistentAcrossEncode) {
   ScopedEnvVar force_plain("TINYLAMB_FORCE_PLAIN", "0");
   std::vector<int64_t> vals(64, 42);

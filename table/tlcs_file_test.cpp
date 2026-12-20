@@ -4508,6 +4508,102 @@ TEST(TlcsFileTest, BlockMatchesZoneMapsSkipsCollatedAndTimestampVarchar) {
   cleanup->DeleteAll();
 }
 
+TEST(TlcsFileTest, NarrowDictRejectsOutOfRangeCodesOnlyOnNonNullRows) {
+  ScopedEnvVar force("TINYLAMB_FORCE_SCHEME", "NarrowDict");
+  const std::string prefix = "tlcs_bad_codes_" + RandomString();
+  const Schema schema(
+      "codes", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+                Column("s", ValueType::kVarChar)});
+  const std::vector<slot_t> cols{0, 1, 2};
+  auto db = Database::Create(prefix).MoveValue();
+  page_id_t pid = 0;
+  {
+    auto ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 256; ++i) {
+      const Row row =
+          i == 0 ? Row({Value(), Value(), Value()})
+                 : Row({Value(i % 3), Value(static_cast<double>(i % 3)),
+                        Value(i % 2 ? "one" : "two")});
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "codes"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+  const auto path = prefix + ".db.tlcs." + std::to_string(pid);
+  std::array<uint64_t, 3> offsets{};
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                          TlcsFile::Open(path, schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, group,
+                          file->GetDirGroup(0));
+    for (auto c : cols) {
+      const auto& m = group->blocks[0].columns[c];
+      ASSERT_EQ(m.encoding, TlcsColumnEncoding::kNarrowDict);
+      ASSERT_EQ(m.data_size, 256U);
+      offsets[c] = m.data_offset;
+    }
+  }
+
+  // Only row 0 is NULL. Its sentinel must never index the dictionary.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                          TlcsFile::Open(path, schema));
+    TlcsFile::DecodedBlock decoded;
+    ASSERT_SUCCESS(file->DecodeBlockColumns(0, cols, schema, &decoded, false));
+    for (auto c : cols) EXPECT_TRUE(decoded.Column(c).IsNull(0));
+  }
+  {
+    std::fstream stream(path, std::ios::in | std::ios::out | std::ios::binary);
+    for (auto c : cols) {
+      stream.seekp(static_cast<std::streamoff>(offsets[c] + c + 1));
+      stream.put(static_cast<char>(c == 0 ? 3 : 0xff));
+      ASSERT_TRUE(stream.good());
+    }
+  }
+
+  for (const char* limit : {"67108864", "0"}) {
+    ScopedEnvVar env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", limit);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                          TlcsFile::Open(path, schema));
+    Row row;
+    ASSERT_SUCCESS(file->ReadRowByBlockIndex(0, 0, schema, &row));
+    auto lazy = file->BuildLazyColumnCacheEntries(
+        schema, file->LayoutGeneration(), cols);
+    ASSERT_EQ(lazy.size(), cols.size());
+    for (auto c : cols) {
+      SCOPED_TRACE(c);
+      EXPECT_TRUE(row[c].IsNull());
+      const std::array<slot_t, 1> column{c};
+      const std::array<uint32_t, 1> bad_row{static_cast<uint32_t>(c) + 1};
+      Row bad;
+      EXPECT_EQ(file->ReadRowByBlockIndex(0, bad_row[0], schema, &bad),
+                Status::kCorrupt);
+      TlcsFile::DecodedBlock decoded;
+      for (bool expand : {false, true}) {
+        EXPECT_EQ(file->DecodeBlockColumns(0, column, schema, &decoded, expand),
+                  Status::kCorrupt);
+      }
+      EXPECT_EQ(
+          file->DecodeBlockColumnsWithOptions(0, column, schema, &decoded, true,
+                                              nullptr, {}, false, bad_row),
+          Status::kCorrupt);
+      ASSERT_NE(lazy[c], nullptr);
+      std::unique_ptr<LSTableLazyDecodedBlock> out;
+      EXPECT_FALSE(file->DecodeSingleColumnBlockForCache(0, c, *lazy[c], &out));
+      EXPECT_EQ(out, nullptr);
+    }
+  }
+  Database::Create(prefix).MoveValue()->DeleteAll();
+}
+
 TEST(TlcsFileTest, DecodeBlockRejectsCorruptRawVarcharEnds) {
   const std::string prefix = "vends_corrupt-" + RandomString();
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();

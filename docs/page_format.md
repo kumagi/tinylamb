@@ -137,6 +137,12 @@ rejects older versions, including v2, per ADR 0011:
   (`version >= 3`), but `Open` currently accepts only v3, so every readable
   file carries it.
 
+For narrow TLCS dictionaries, every non-NULL row must reference an existing
+entry. The NULL bitmap permits a sentinel code on a NULL row. PAX Dict and
+OpDict payloads encode valid indices even for NULL placeholders, including
+dictionary-backed ALP mantissas. Decoders reject out-of-range references
+before exposing decoded values or dictionary codes.
+
 A TLCS reader pins one file generation when it opens the file. Metadata
 reads, positional reads, and both initial and lazy memory mappings use the
 same open file descriptor. After an atomic replacement at the same path,

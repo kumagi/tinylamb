@@ -1163,6 +1163,13 @@ bool DeserializeMeta(U8Span src, size_t* pos, ValueType t, bool u, Meta* m) {
   return true;
 }
 
+size_t DictionaryEntryCount(ValueType type,
+                            const LSTableColumnDictionary& dict) noexcept {
+  return IsIntLikeType(type)          ? dict.IntEntryCount()
+         : type == ValueType::kDouble ? dict.DoubleEntryCount()
+                                      : dict.StringEntryCount();
+}
+
 bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
                              uint64_t dir_off, uint64_t fsize,
                              const LSTableColumnDictionary* dict) {
@@ -1194,9 +1201,7 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
       if (dict == nullptr) {
         return false;
       }
-      const size_t nent = IsIntLikeType(t)          ? dict->IntEntryCount()
-                          : t == ValueType::kDouble ? dict->DoubleEntryCount()
-                                                    : dict->StringEntryCount();
+      const size_t nent = DictionaryEntryCount(t, *dict);
       if (nent == 0 || (m.is_const_code && m.const_code >= nent)) {
         return false;
       }
@@ -1497,9 +1502,6 @@ Status ExpandDictVarChars(U8Span codes, const uint8_t* nulls,
       continue;
     }
     const uint8_t c = codes[r];
-    if (c == LSTableColumnDictionary::kNullCode) {
-      continue;
-    }
     if (c >= nent) {
       return Corrupt("tlcs corrupt varchar dict code");
     }
@@ -1912,6 +1914,19 @@ Status DecodeFullColumnCore(const StreamReader& reader,
         reader.Read(m.aux_offset, m.aux_size, opt.col_id, alt_aux, &a_span));
   }
 
+  // The bitmap alone identifies NULL. Check before publishing either
+  // expanded cells or a borrowed dictionary representation to a scan.
+  if (m.encoding == Enc::kNarrowDict) {
+    RETURN_IF_FAIL(Require(opt.dict != nullptr && d_span.size() == n,
+                           "tlcs invalid dictionary payload"));
+    const size_t entries = DictionaryEntryCount(m.type, *opt.dict);
+    for (size_t row = 0; row < n; ++row) {
+      if (d_span[row] >= entries && (!np || !np[row])) {
+        return Corrupt("tlcs out-of-range dictionary code");
+      }
+    }
+  }
+
   auto store_codes = [&](U8Span s) {
     uint8_t* dst = nullptr;
     if (opt.lazy != nullptr) {
@@ -2131,7 +2146,8 @@ bool GatherSingleNumericRow(const StreamReader& r, const Meta& m,
   }
   if (m.encoding == Enc::kNarrowDict) {
     uint8_t code = 0;
-    if (dict == nullptr || !ReadNarrowDictCode(r, m, row, col, &code)) {
+    if (dict == nullptr || !ReadNarrowDictCode(r, m, row, col, &code) ||
+        code >= DictionaryEntryCount(m.type, *dict)) {
       return false;
     }
     ExpandDictInts({&code, 1}, *dict, m.type, 1, out);

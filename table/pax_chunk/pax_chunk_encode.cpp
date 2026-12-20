@@ -1298,7 +1298,8 @@ bool ValidateFastRaNum(const char* r, sz len, Scheme s, u32 p, u32 n,
   }
   ParsedAlpHeader alp{};
   const bool ok = s == kAlp && ParseAlpHeader(r, len, n, &alp) &&
-                  alp.backend != kRle && ValidateAlpInner(alp, n);
+                  alp.backend != kRle &&
+                  ValidateAlpInner(alp, n, nullptr, dict_out);
   SetOpt(alp_out, alp);
   return ok;
 }
@@ -1322,9 +1323,8 @@ bool DecodeNumSub(const PaxSubView& s, i64* out) {
        !ValidateFastRaNum(s.region, len, s.scheme, s.param, s.row_count))) {
     return false;
   }
-  DecodeInt64RegionFast(s.region, s.region_end, s.scheme, s.param, s.row_count,
-                        out);
-  return true;
+  return DecodeInt64RegionFast(s.region, s.region_end, s.scheme, s.param,
+                               s.row_count, out);
 }
 bool DecodeStrSub(const PaxSubView& s, const u8* nulls, u32 row_base,
                   Vec<u8>* bytes_out, Vec<u32>* ends_out, bool lengths_only,
@@ -1384,9 +1384,9 @@ bool DecodeStrSub(const PaxSubView& s, const u8* nulls, u32 row_base,
     return false;
   }
   for (u32 i = 0; i < s.row_count; ++i) {
-    const u64 c =
-        is_null(i) ? u64{d.ncodes} : UnpackBitAt(d.codes, u64{i} * d.cw, d.cw);
-    emit(i, c < d.ncodes ? dict[c] : Sv{});
+    const u64 c = UnpackBitAt(d.codes, u64{i} * d.cw, d.cw);
+    if (c >= d.ncodes) return false;
+    emit(i, dict[c]);
   }
   return true;
 }
@@ -1787,7 +1787,9 @@ bool DecodePaxNativeVarcharBytes(Span<const u8> raw, const u8* nulls,
             const u32 r = selected_rows[j];
             Value owned;
             Sv sv = csv;
-            if (s.scheme != kConst && (nulls == nullptr || nulls[r] == 0)) {
+            if (s.scheme != kConst &&
+                (s.scheme == kDict || s.scheme == kOpDict || nulls == nullptr ||
+                 nulls[r] == 0)) {
               owned = VarcharRegionAt(s.region, s.scheme, s.param, s.row_count,
                                       r - base, s.region_end);
               if (owned.type != kVarChar) {
@@ -1842,6 +1844,15 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
                   [&](u32 r) { return r >= n; })) {
     return false;
   }
+  // Decode only requested codes, including dictionary-backed ALP mantissas.
+  // ALP exceptions also have a valid encoded placeholder.
+  if (d.codes) {
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      const u64 code = UnpackBitAt(d.codes, u64{row_indices[i]} * d.cw, d.cw);
+      if (!d.ReadInt64(code, dst + i)) return false;
+    }
+    if (scheme != kAlp) return true;
+  }
   const char* end = region + region_len;
   auto emit = [&](auto&& fn) {
     for (u32 r : row_indices) {
@@ -1863,6 +1874,7 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
                           ? AlpDecodeMantissa(As<i64>(ReadBE64(alp.inner)), f)
                           : 0;
     u32 ek = 0, prev_r = 0;
+    const i64* mantissas = dst;
     return emit([&](u32 r) {
       if (r < prev_r) {
         ek = 0;
@@ -1872,14 +1884,13 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
         ++ek;
       }
       const char* ep = alp.exc + (size_t{ek} * 10);
-      return (ek < alp.nexc && ReadBE16(ep) == r)
-                 ? As<i64>(ReadBE64(ep + 2))
-                 : (alp.backend == kConst
-                        ? cbits
-                        : AlpDecodeMantissa(
-                              Int64RegionAt(alp.inner, alp.backend, 0, n, r,
-                                            end),
-                              f));
+      const auto mantissa = d.codes ? *mantissas++ : 0;
+      if (ek < alp.nexc && ReadBE16(ep) == r) return As<i64>(ReadBE64(ep + 2));
+      if (alp.backend == kConst) return cbits;
+      return AlpDecodeMantissa(
+          d.codes ? mantissa
+                  : Int64RegionAt(alp.inner, alp.backend, 0, n, r, end),
+          f);
     });
   }
   if (scheme == kForBp) {
@@ -1897,9 +1908,7 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
       return As<i64>(base + UnpackBitAt(region + 9, u64{r} * w, w));
     });
   }
-  return emit([&](u32 r) {
-    return d.ValueAt(UnpackBitAt(d.codes, u64{r} * d.cw, d.cw));
-  });
+  return false;
 }
 Arr<u64, kPaxSchemeCount> GetPaxNativeSchemeHistogram() noexcept {
   Arr<u64, kPaxSchemeCount> snap{};

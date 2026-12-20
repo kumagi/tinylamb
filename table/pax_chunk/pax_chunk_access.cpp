@@ -356,9 +356,10 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
       if (!ParseI64DictAllowUnbounded(r, end, n, &d)) {
         return 0;
       }
-      return d.ValueAt(UnpackBitAt(
-          d.codes, static_cast<uint64_t>(idx) * static_cast<uint64_t>(d.cw),
-          d.cw));
+      const auto code =
+          UnpackBitAt(d.codes, static_cast<uint64_t>(idx) * d.cw, d.cw);
+      int64_t value;
+      return d.ReadInt64(code, &value) ? value : 0;
     }
     case Scheme::kDeltaFp: {
       uint32_t cks = 0;
@@ -463,13 +464,12 @@ bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
   return true;
 }
 
-void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
+bool DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
                            uint32_t prm, uint32_t rc, int64_t* out) {
   if (rc == 0) {
-    return;
+    return true;
   }
   const size_t len = RegLen(region, region_end);
-  auto zero = [&] { std::fill_n(out, rc, 0); };
   auto make_br = [&](const char* p, U32 n, U32 w) {
     return WordBitReader(
         p, std::min(p + (((static_cast<size_t>(n) * w) + 7) / 8), region_end));
@@ -479,26 +479,27 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
       len >= 8 + (static_cast<size_t>(rc) * prm)) {
     UnpackForBaSimd(reinterpret_cast<const unsigned char*>(region) + 8, rc, prm,
                     static_cast<I64>(ReadBE64(region)), out);
-    return;
+    return true;
   }
   if (s == S::kPlain && len >= static_cast<size_t>(rc) * 8) {
     DecodePlainSimd(region, rc, out);
-    return;
+    return true;
   }
 #endif
   if (s == S::kRle && prm <= rc && len >= 4 && prm <= (len - 4) / 12 &&
       DecodeInnerI64All(region, static_cast<U8>(s), prm, rc, region_end, out)) {
-    return;
+    return true;
   }
   if (s == S::kAlp) {
     ParsedAlpHeader alp;
     U32 iprm = 0;
     if (!ParseAlpHeader(region, len, rc, &alp) ||
         !ValidateAlpInner(alp, rc, &iprm)) {
-      zero();
-      return;
+      return false;
     }
-    DecodeInt64RegionFast(alp.inner, region_end, alp.backend, iprm, rc, out);
+    if (!DecodeInt64RegionFast(alp.inner, region_end, alp.backend, iprm, rc,
+                               out))
+      return false;
     const double f10 = AlpFactorOf(alp.exp);
     for (U32 i = 0; i < rc; ++i) {
       out[i] = AlpDecodeMantissa(out[i], f10);
@@ -509,7 +510,7 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
         out[pos] = static_cast<I64>(ReadBE64(ep + 2));
       }
     }
-    return;
+    return true;
   }
   if (s == S::kDeltaFp) {
     const size_t hdr =
@@ -517,8 +518,7 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
                                  kDeltaCheckpointEvery) *
              8);
     if (len < hdr || prm > 64) {
-      zero();
-      return;
+      return false;
     }
     U64 v = ReadBE64(region);
     out[0] = static_cast<I64>(v);
@@ -529,47 +529,46 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
         out[i] = static_cast<I64>(v);
       }
     }
-    return;
+    return true;
   }
   if (s == S::kDict || s == S::kOpDict) {
     ParsedDictHeader d;
     if (!ParseDictHeader(region, region_end, rc, 8, &d)) {
-      zero();
-      return;
+      return false;
     }
     WordBitReader br(d.codes, d.dict);
     for (U32 i = 0; i < rc; ++i) {
-      out[i] = d.ValueAt(br.get(d.cw));
+      if (!d.ReadInt64(br.get(d.cw), out + i)) return false;
     }
-    return;
+    return true;
   }
   if (s == S::kBitWeave) {
     if (len < 9) {
-      zero();
-      return;
+      return false;
     }
     const I64 bv = static_cast<I64>(ReadBE64(region));
     const int w = static_cast<U8>(region[8]);
     if (w > 64) {
       std::fill_n(out, rc, bv);
-      return;
+      return true;
     }
     WordBitReader br = make_br(region + 9, rc, static_cast<U32>(w));
     for (U32 i = 0; i < rc; ++i) {
       out[i] = static_cast<I64>(static_cast<U64>(bv) + br.get(w));
     }
-    return;
+    return true;
   }
   if (s == S::kConst && len >= 8) {
     std::fill_n(out, rc, static_cast<I64>(ReadBE64(region)));
-    return;
+    return true;
   }
   if (DecodeCascadeI64All(region, s, prm, rc, region_end, out)) {
-    return;
+    return true;
   }
   for (U32 i = 0; i < rc; ++i) {
     out[i] = Int64RegionAt(region, s, prm, rc, i, region_end);
   }
+  return true;
 }
 
 Value VarcharRegionAt(const char* r, Scheme s, uint32_t /*param*/, uint32_t n,
@@ -580,13 +579,13 @@ Value VarcharRegionAt(const char* r, Scheme s, uint32_t /*param*/, uint32_t n,
   } else if (s == Scheme::kDict || s == Scheme::kOpDict) {
     ParsedDictHeader d;
     if (!ParseDictHeader(r, end, n, 0, &d)) {
-      return Value(std::string());
+      return {};
     }
     const uint64_t code = UnpackBitAt(
         d.codes, static_cast<uint64_t>(idx) * static_cast<uint64_t>(d.cw),
         d.cw);
     if (code >= d.ncodes) {
-      return Value(std::string());
+      return {};
     }
     p = SkipLenPrefixed(d.dict, end, static_cast<uint32_t>(code));
   } else if (s == Scheme::kFsst) {

@@ -448,9 +448,12 @@ struct ParsedDictHeader {
   uint16_t ncodes = 0;
   int cw = 0;
   const char *codes = nullptr, *dict = nullptr;
-  [[nodiscard]] int64_t ValueAt(uint64_t code) const {
-    return code < ncodes ? static_cast<int64_t>(ReadBE64(dict + (code * 8)))
-                         : 0;
+  // Unlike TLCS narrow dictionaries, PAX has no NULL sentinel. Its writer
+  // encodes a real dictionary entry even for the payload of a NULL row.
+  [[nodiscard]] bool ReadInt64(uint64_t code, int64_t* out) const {
+    if (code >= ncodes) return false;
+    *out = static_cast<int64_t>(ReadBE64(dict + (code * 8)));
+    return true;
   }
 };
 
@@ -632,7 +635,8 @@ TINYLAMB_ALWAYS_INLINE int64_t AlpDecodeMantissa(int64_t m,
 }
 
 inline bool ValidateAlpInner(const ParsedAlpHeader& alp, uint32_t n,
-                             uint32_t* inner_param_out = nullptr) noexcept {
+                             uint32_t* inner_param_out = nullptr,
+                             ParsedDictHeader* dict_out = nullptr) noexcept {
   const char* inner = alp.inner;
   const char* inner_end = inner + alp.inner_len;
   uint32_t prm = 0;
@@ -649,7 +653,7 @@ inline bool ValidateAlpInner(const ParsedAlpHeader& alp, uint32_t n,
          alp.inner_len >= 4U + (static_cast<size_t>(prm) * 12U);
   } else if (alp.backend == Scheme::kDict) {
     ParsedDictHeader d;
-    ok = ParseDictHeader(inner, inner_end, n, 8U, &d);
+    ok = ParseDictHeader(inner, inner_end, n, 8U, dict_out ? dict_out : &d);
   }
   if (ok && inner_param_out != nullptr) {
     *inner_param_out = prm;
@@ -717,8 +721,10 @@ bool DecodeInnerI64All(const char* r, uint8_t scheme, uint32_t param,
                        uint32_t cnt, const char* end, int64_t* out);
 bool DecodeCascadeI64All(const char* region, Scheme s, uint32_t param,
                          uint32_t n, const char* region_end, int64_t* out);
-void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
-                           uint32_t prm, uint32_t rc, int64_t* out);
+[[nodiscard]] bool DecodeInt64RegionFast(const char* region,
+                                         const char* region_end, Scheme s,
+                                         uint32_t prm, uint32_t rc,
+                                         int64_t* out);
 Value VarcharRegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* region_end);
 EncodedCol EncConstI64(int64_t v);
