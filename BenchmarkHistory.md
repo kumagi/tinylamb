@@ -6,6 +6,96 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Parallel group finalization and set operation changes at SF1
+
+[Raw samples for all 213 cases](benchmark/comparison/reports/sf1-9b1869fc.csv).
+We compared 5755e063 and 9b1869fc with DuckDB 2.0.0 on Thunder under the
+32-thread, 24 GiB protocol below. We ran new, old, old, new with DuckDB
+in every pass. All 852 case validations passed. We took the median of six
+warm samples per build and twelve DuckDB samples per case, retaining
+CostBench's mixed rounds. The sums include overlapping work. The results
+come from a shared host with background CPU load including OOC fuzzing.
+DuckDB's per-pass sums varied from 3.89 to 4.75 seconds.
+
+| Suite | Cases | Wins old / new | Old ms | New ms | DuckDB ms | Change | New / DuckDB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| tpch | 22 | 4 / 7 | 838.12 | 738.84 | 568.94 | -11.85% | 1.299 |
+| job | 5 | 3 / 3 | 27.61 | 31.59 | 30.63 | +14.41% | 1.031 |
+| stats_ceb | 5 | 0 / 0 | 81.50 | 80.04 | 37.64 | -1.79% | 2.127 |
+| h2o | 6 | 2 / 2 | 123.84 | 122.53 | 30.63 | -1.05% | 4.001 |
+| ldbc_snb | 5 | 2 / 2 | 89.50 | 81.53 | 75.86 | -8.91% | 1.075 |
+| bigbench | 5 | 2 / 3 | 61.58 | 53.22 | 35.80 | -13.58% | 1.487 |
+| costbench | 5 | 3 / 3 | 17.91 | 14.99 | 23.16 | -16.28% | 0.647 |
+| pbench | 8 | 8 / 8 | 262.73 | 276.98 | 468.79 | +5.42% | 0.591 |
+| iceberg | 4 | 4 / 4 | 9.73 | 10.79 | 14.44 | +10.87% | 0.747 |
+| public_bi | 6 | 5 / 5 | 26.92 | 27.50 | 14.70 | +2.17% | 1.871 |
+| clickbench | 43 | 23 / 25 | 644.53 | 599.68 | 432.71 | -6.96% | 1.386 |
+| tpcds | 99 | 19 / 24 | 8440.32 | 7324.80 | 2306.63 | -13.22% | 3.176 |
+| ALL | 213 | 75 / 86 | 10624.28 | 9362.49 | 4039.91 | -11.88% | 2.317 |
+
+The paired changes were -12.62% and -11.82%. Across individual cases
+the geometric mean new/old ratio was 0.917 (0.921 excluding the best),
+median 0.936 and p90 1.251. 150 cases improved, 91 in both pairs.
+25 were slower in both pairs. Suite sum wins fell from four to three as
+JOB moved behind DuckDB by 0.96 ms. JOB changed direction between pairs.
+The three remaining wins were CostBench, PBench and Iceberg. Changes in
+unrelated workloads cannot be attributed to this patch from timing alone.
+
+All five target queries improved in both pairs. Their combined medians
+fell from 2429.79 to 2060.13 ms (-15.21%). DuckDB took 336.91 ms.
+
+| TPC-DS | Old ms | New ms | Change | DuckDB ms | New / DuckDB |
+|---|---:|---:|---:|---:|---:|
+| q14 | 646.16 | 618.54 | -4.27% | 65.23 | 9.482 |
+| q39 | 433.46 | 281.86 | -34.97% | 22.84 | 12.338 |
+| q51 | 397.98 | 375.96 | -5.53% | 97.99 | 3.837 |
+| q67 | 520.70 | 398.55 | -23.46% | 117.47 | 3.393 |
+| q75 | 431.50 | 385.22 | -10.72% | 33.37 | 11.545 |
+
+[All native TPC-DS samples](benchmark/comparison/reports/sf1-9b1869fc-tpcds-native.csv)
+were collected via the same 32-thread native comparison as below in old,
+new, new, old order. Every row count matched. Independently summing warm
+per-query medians gave 9047.51 to 7460.17 ms including preparation,
+944.26 to 893.52 ms for preparation, and 8104.10 to 6577.55 ms excluding
+preparation and including collection (geometric mean ratio 0.858).
+[Stage measurements](benchmark/comparison/reports/sf1-9b1869fc-stages.csv)
+include upstream pulls and nested producers. Stage times overlap.
+
+We repeated the five queries in isolation for eight passes, reversing
+the first four for the second four. [All 160 outputs](benchmark/comparison/reports/sf1-9b1869fc-targeted.csv)
+matched the respective first native output exactly. The following
+execution and stage medians use 12 warm observations per build.
+
+| Query | Old exec ms | New exec ms | Selected stage | Old ms | New ms |
+|---|---:|---:|---|---:|---:|
+| Q14 | 582.16 | 565.07 | 2 GroupAgg | 331.99 | 318.72 |
+| Q39 | 436.54 | 285.80 | 4 GroupAgg | 264.27 | 117.82 |
+| Q51 | 386.51 | 390.51 | 5 GroupAgg | 49.48 | 19.25 |
+| Q51 | 386.51 | 390.51 | 7 join into Window | 269.27 | 300.73 |
+| Q67 | 468.97 | 411.19 | 13 SetOperation into Window | 432.87 | 376.75 |
+| Q75 | 415.54 | 394.62 | 13 SetOperation | 54.93 | 45.85 |
+
+Q39 preserves the input order within each group while distributing
+independent groups across workers. Partial aggregate keys proven unique
+can skip merge. This reduced Q51 stage 5, though stage 7 dominated.
+[Separate single-query measurements](benchmark/comparison/reports/sf1-9b1869fc-isolated.csv)
+with 20 warm samples per build and thread count show execution changing
+from 402.03 to 384.83 ms at 32T, 461.66 to 425.12 ms at 8T, and 864.26
+to 876.64 ms at 1T. Q51's end-to-end gain was sensitive to load.
+
+The native TPC-H performance gate passed. Warm execution sums were
+3809.46 to 3777.62 ms at 1T and 729.72 to 730.42 ms at 8T, with identical
+results and no spill. Peak RSS was 1,480,648 / 1,479,440 KiB and
+1,446,616 / 1,447,356 KiB respectively. The six-query SQL session lane
+at 250k rows gave new/old execution sum ratios of 0.94 at 1T and 0.83
+at 8T, with geometric means of 0.95 and 0.87.
+
+The same 32T isolation protocol gave 561.75 to 539.86 ms for Q14 and
+402.05 to 377.17 ms for Q75. The latter's stage 13 fell from 54.69
+to 45.56 ms. All 240 single-query outputs matched the first result for
+their query. Set operations still spend time probing and materializing
+rows, particularly across the inputs of Q75's UNION DISTINCT.
+
 ## 2026-12-20 — Warm plan reuse and compact aggregate reservations at SF1
 
 [All 213 cases and raw samples](benchmark/comparison/reports/sf1-5755e063.csv).
