@@ -501,11 +501,9 @@ Plan BuildIndexScan(const Table& tbl, const Index& idx, const TS& st, Vals beg,
                                           std::move(end), asc, pred,
                                           std::move(order));
   }
-  Plan scan = make_shared<IndexScanPlan>(
+  return make_shared<IndexScanPlan>(
       tbl, idx, st, std::move(beg), std::move(end), asc, pred, std::move(order),
       req.require_row_position, req.wait_for_write_intent, limit_hint);
-  return idx.IsUnique() ? std::move(scan)
-                        : make_shared<IndexSkipScanPlan>(std::move(scan));
 }
 
 void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,

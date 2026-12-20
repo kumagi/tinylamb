@@ -227,7 +227,7 @@ ARRAY<STRUCT<id INT64, score INT64>>[
 
 # Without that order requirement the selective secondary range wins.
 [mode=explain]
-[plan_contains=op=indexskipscan]
+[plan_contains=op=indexscan]
 [plan_not_contains=FullScan: access_input]
 [name=secondary_range_without_order_requirement]
 SELECT id, score FROM access_input WHERE score >= 80
@@ -239,7 +239,7 @@ ARRAY<STRUCT<id INT64, score INT64>>[unknown order:
 
 # A narrow descending-clustered secondary range still wins after pricing sort.
 [mode=explain]
-[plan_contains=op=indexskipscan]
+[plan_contains=op=indexscan]
 [plan_not_contains=FullScan: access_input]
 [name=descending_clustered_range_has_sequential_locality]
 SELECT id, score FROM access_input WHERE score >= 80 ORDER BY id
