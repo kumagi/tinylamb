@@ -41,6 +41,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -5053,6 +5054,59 @@ TEST(HighProgramTest, RemovedPredicateRefreshesGroupedDomainsAcrossMaps) {
   ASSERT_SUCCESS(selective.GetStatus());
   EXPECT_EQ(selective.Cardinality(4).rows, 2U);
   EXPECT_EQ(selective.Cardinality(5).rows, 2U);
+}
+
+TEST(HighProgramTest, SortDemandPreservesBothOffsetsAcrossSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("sort_demand_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  std::vector<Row> input;
+  for (int64_t i = 0; i < 2050; ++i) {
+    input.emplace_back(Row({i % 2 ? Value(1) : Value(), Value(2), Value(i)}));
+  }
+  auto source =
+      std::make_shared<ValuesPlan>(Input("t")->GetSchema(), std::move(input));
+  auto sorted = std::make_shared<TopNPlan>(
+      source,
+      std::vector<TopNKey>{{.expression = ColumnValueExp("t.k"),
+                            .ascending = true,
+                            .nulls_first = true},
+                           {.expression = ColumnValueExp("t.x"),
+                            .ascending = false,
+                            .nulls_first = false}},
+      1500, 10);
+  Plan plan = std::make_shared<LimitPlan>(sorted, 3, 5);
+
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto* order = FindInstruction(high, sorted.get());
+  ASSERT_NE(order, nullptr);
+  ASSERT_TRUE(order->TopN());
+  EXPECT_EQ(order->TopN()->limit, 8U);
+  EXPECT_EQ(order->TopN()->offset, 10U);
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] { budget.SetTestAlwaysSpill(false); });
+  for (bool spill : {false, true}) {
+    budget.SetTestAlwaysSpill(spill);
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, tx));
+    ASSERT_SUCCESS(graph.Verify());
+    PipelineExecutor exec(&tx, std::move(graph));
+    std::vector<Row> rows;
+    DataChunk batch;
+    while (exec.NextBatch(&batch))
+      for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+
+    ASSERT_SUCCESS(exec.GetStatus());
+    if (spill) {
+      EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
+    }
+    ASSERT_EQ(rows.size(), 3U);
+    for (int64_t i = 0; i < 3; ++i)
+      EXPECT_EQ(rows[i], Row({Value(), Value(2), Value(2018 - 2 * i)}));
+  }
 }
 
 TEST(HighProgramTest, SortDemandCrossesPrivateOrdinalMapsAndComposesOffsets) {
