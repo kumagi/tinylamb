@@ -99,7 +99,16 @@ TPC-H、TPC-DS、ClickBench と分析系スイートの `timed_reads` は、各�
 Arrow 結果の Python 変換までが対象になる。結果照合は除く。
 試行は `pid`、`start_ns`（開始記録時の UNIX 時刻）、`trial` で対応づける。
 期限とメモリ予算は `summary.json` の `timeout_seconds` と `memory_mib` を参照する。
-失敗時の `timed_out` はクライアントのタイムアウト例外を示す。`sqlstate` はドライバーが
+失敗時の `timed_out` はクライアントのタイムアウト例外または親による打ち切りを示す。
+TPC-H、TPC-DS、ClickBench の DuckDB と埋め込み TinyLamb では、各試行の
+`sample(sql)` が `--timeout` 秒に取消猶予 5 秒を加えた時間内に戻らなければ、
+親が当該ワーカーの停止を確認し、次の問から新しいワーカーで再開する。
+この期限は Python 側の結果変換を含み、接続準備・結果照合・参照データ保存は除く。
+打ち切った問は `worker_timeout=true` で失敗として残す。完了した試行の記録は保持し、
+中断時の I/O 差分は `null`、DuckDB の中断問については比較側も参照結果なしとする。
+`.jsonl` の `worker_start.first_query` は各ワーカーの先頭の問を示す。
+外部サーバーは従来のクライアント側タイムアウトを使う。
+`sqlstate` はドライバーが
 公開したエラー分類で、メモリ割当の拒否回数や最後の処理区画は取得できない。
 `spill_available_before` と `spill_available_after` は退避先に指定した出力ディレクトリの
 利用可能バイト数で、実行中の最小値は分からない。欠測やカウンタの逆行は `null` で記録する。

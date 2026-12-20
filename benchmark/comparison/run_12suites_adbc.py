@@ -34,6 +34,7 @@ CORE_SUITES = {"tpch": 22, "tpcds": 99, "clickbench": 43}
 BI_SUITES = ("costbench", "pbench", "iceberg", "public_bi")
 SUITES = (*CORE_SUITES, *analytics.ALL_FAMILIES, *BI_SUITES)
 DEFAULT_MEMORY_MIB = 24 * 1024
+CANCEL_GRACE_SECONDS = 5.0
 NO_REFERENCE = "DuckDB reference unavailable"
 
 
@@ -338,7 +339,8 @@ def available_bytes(path):
         return None
 
 
-def timed_reads(suite, scale, name, transport, queries, sample, answers, compare, repeats, output):
+def timed_reads(suite, scale, name, transport, queries, sample, answers, compare, repeats, output,
+                *, watchdog=None):
     """Use one untimed warmup, then validate every measured Arrow result."""
     records = []
     for query, sql in queries:
@@ -354,6 +356,8 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
                 record.setdefault("trial_io", []).append(io)
                 diagnostics["io"] = io
             log_trial(output, suite, scale, name, "start", query=query, trial=i, **diagnostics)
+            if watchdog is not None:
+                watchdog.send(("start", record, i, time.monotonic()))
             if diagnostics:
                 before = process_storage_io()
             start = time.monotonic()
@@ -367,6 +371,11 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
                             valid = key in before and key in after and after[key] >= before[key]
                             io["process_" + key] = after[key] - before[key] if valid else None
                         io["spill_available_after"] = available_bytes(output)
+                    if watchdog is not None:
+                        watchdog.send(None)
+                        # Do not publish, log, or start another trial until the
+                        # parent has disarmed this deadline.
+                        watchdog.recv()
                 if "error" in answer:
                     raise RuntimeError(answer["error"])
                 reference = answers.get(query, first)
@@ -405,33 +414,36 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
     return records
 
 
-def run_core_engine(name, suite, scale, args, fixture, scratch):
-    reference = scratch / "reference.pickle"
-    if name == "duckdb":
-        answers = {}
-    else:
-        with reference.open("rb") as handle:
-            answers = pickle.load(handle)
+def run_core_engine(name, suite, scale, args, fixture, scratch, work, first, channel):
     sizes = {}
-    with TemporaryDirectory(dir=scratch, prefix=f"{suite}-{name}-") as path:
-        work = Path(path)
-        with core_reader(name, suite, fixture, args, work, sizes) as (transport, sample):
-            def compare(answer, reference, query):
+    # External servers own additional processes and need their normal teardown.
+    watchdog = channel if name in ("duckdb", "tinylamb") else None
+    with channel, core_reader(name, suite, fixture, args, work, sizes) as (transport, sample):
+        channel.send(("sizes", sizes))
+        for index in range(first, CORE_SUITES[suite] + 1):
+            query = f"q{index}"
+            sql = fixture.sql(name, suite, query)
+            oracle_sql = fixture.sql("duckdb", suite, query)
+
+            def compare(answer, reference, _):
                 if suite == "clickbench":
-                    # Verification uses the reference dialect and names.
-                    return clickbench.verify(answer, reference, oracle_sql[query],
+                    return clickbench.verify(answer, reference, oracle_sql,
                                              DuckOracle(fixture, args, work))
                 return tpcds.compare(answer["rows"], reference["rows"])
 
-            ids = [f"q{i}" for i in range(1, CORE_SUITES[suite] + 1)]
-            queries = [(q, fixture.sql(name, suite, q)) for q in ids]
-            oracle_sql = {q: fixture.sql("duckdb", suite, q) for q in ids}
-            records = timed_reads(suite, scale, name, transport, queries, sample,
-                                  answers, compare, args.repeats, args.output)
-    if name == "duckdb":
-        with reference.open("wb") as handle:
-            pickle.dump(answers, handle)
-    write_json(scratch / f"{name}.json", {"records": records, "sizes": sizes})
+            # Only completed DuckDB queries publish reference data. Preserve
+            # earlier references across restarts without sending rows over IPC.
+            path = scratch / f"{query}.pickle"
+            answers = {}
+            if name != "duckdb" and path.exists():
+                with path.open("rb") as handle:
+                    answers[query] = pickle.load(handle)
+            record, = timed_reads(suite, scale, name, transport, [(query, sql)], sample,
+                                  answers, compare, args.repeats, args.output, watchdog=watchdog)
+            if name == "duckdb" and query in answers:
+                with path.open("wb") as handle:
+                    pickle.dump(answers[query], handle)
+            channel.send(("result", record))
 
 
 def core_binary_sha256(name, args):
@@ -452,30 +464,91 @@ def core_binary_sha256(name, args):
         return None
 
 
+def stop_worker(worker):
+    if worker.is_alive():
+        worker.terminate()
+        worker.join(2)
+        if worker.is_alive():
+            worker.kill()
+            worker.join(2)
+        if worker.is_alive():
+            raise RuntimeError("worker still alive, cannot reopen fixture")
+
+
+def collect_core(worker, channel, args, sizes, records):
+    # Setup, comparison and reference storage are outside the per-sample
+    # timeout. The driver still gets the first chance to cancel.
+    try:
+        while True:
+            kind, *data = channel.recv()
+            if kind == "sizes":
+                sizes.update(data[0])
+            elif kind == "result":
+                records.append(data[0])
+            elif kind == "start":
+                record, trial, start = data
+                deadline = start + args.timeout + CANCEL_GRACE_SECONDS
+                if not channel.poll(max(0, deadline - time.monotonic())):
+                    if not worker.is_alive():
+                        return False
+                    elapsed = (time.monotonic() - start) * 1000
+                    stop_worker(worker)
+                    if "trial_io" in record:
+                        record["trial_io"][-1].update(
+                            process_read_bytes=None, process_write_bytes=None,
+                            spill_available_after=None)
+                    record.update(error="TimeoutError: worker exceeded cancellation grace",
+                                  timed_out=True, worker_timeout=True, failed_trial=trial,
+                                  failed_elapsed_ms=elapsed, sqlstate=None)
+                    log_trial(args.output, record["suite"], record["scale"], record["engine"],
+                              "result", query=record["query"], record=record)
+                    records.append(record)
+                    print(f"  {record['suite']} {record['scale']} {record['engine']} "
+                          f"{record['query']} {record['error']}", flush=True)
+                    return True
+                if channel.recv() is not None:
+                    raise RuntimeError("invalid trial completion")
+                channel.send(None)
+            else:
+                raise RuntimeError("invalid worker event")
+    except EOFError:
+        return False
+
+
 def run_core(suite, scale, args, fixture, scratch, sizes, binaries):
-    # Release driver allocations before starting the next engine.
     context = multiprocessing.get_context("spawn")
     for name in args.engines:
         print(f"{suite} SF {scale:g} — {name}", flush=True)
-        worker = context.Process(target=run_core_engine,
-                                 args=(name, suite, scale, args, fixture, scratch))
-        binaries[name] = core_binary_sha256(name, args)
-        log_trial(args.output, suite, scale, name, "worker_start",
-                  binary_sha256=binaries[name])
-        worker.start()
-        try:
-            worker.join()
-            log_trial(args.output, suite, scale, name, "worker_exit", exitcode=worker.exitcode)
-            if worker.exitcode != 0:
-                raise RuntimeError(f"{suite} SF {scale:g} {name} worker exited with {worker.exitcode}")
-        finally:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join()
-            worker.close()
-        result = json.loads((scratch / f"{name}.json").read_text())
-        sizes.update(result["sizes"])
-        yield from result["records"]
+        records = []
+        while len(records) < CORE_SUITES[suite]:
+            digest = core_binary_sha256(name, args)
+            if name in binaries and digest != binaries[name]:
+                raise RuntimeError(f"{name} binary changed during restart")
+            binaries[name] = digest
+            first = len(records) + 1
+            log_trial(args.output, suite, scale, name, "worker_start",
+                      binary_sha256=digest, first_query=f"q{first}")
+            # The parent owns cleanup even when the worker cannot unwind.
+            with TemporaryDirectory(dir=scratch, prefix=f"{suite}-{name}-") as path:
+                parent, child = context.Pipe()
+                with parent, child:
+                    worker = context.Process(target=run_core_engine, args=(
+                        name, suite, scale, args, fixture, scratch, Path(path), first, child))
+                    worker.start()
+                    child.close()
+                    try:
+                        expired = collect_core(worker, parent, args, sizes, records)
+                        worker.join()
+                        log_trial(args.output, suite, scale, name, "worker_exit",
+                                  exitcode=worker.exitcode, worker_timeout=expired)
+                        if not expired and worker.exitcode != 0:
+                            raise RuntimeError(f"{suite} SF {scale:g} {name} worker exited with {worker.exitcode}")
+                        if not expired and len(records) != CORE_SUITES[suite]:
+                            raise RuntimeError(f"{suite} SF {scale:g} {name} incomplete worker output")
+                    finally:
+                        stop_worker(worker)
+                        worker.close()
+        yield from records
 
 
 def run_family(family, scale, args, work, sizes):

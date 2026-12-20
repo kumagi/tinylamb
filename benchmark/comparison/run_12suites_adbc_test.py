@@ -4,7 +4,7 @@ import json
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cloud_bi_bench as cloud
 import prepare_adbc_fixtures as fixtures
@@ -198,6 +198,9 @@ class TrialLogTest(unittest.TestCase):
             checkpoint = runner.group_path(root, "tpch", 300)
             binaries = {}
             with patch.object(runner.multiprocessing, "get_context") as context:
+                parent = MagicMock()
+                parent.recv.side_effect = EOFError
+                context.return_value.Pipe.return_value = parent, MagicMock()
                 worker = context.return_value.Process.return_value
                 worker.exitcode = -9
                 worker.is_alive.return_value = False
@@ -235,6 +238,93 @@ class TrialLogTest(unittest.TestCase):
             self.assertNotIn("private", json.dumps(group))
             self.assertNotIn("binary_sha256", runner.write_group(
                 root, "pbench", None, records, engines=engines))
+
+    def test_hard_timeout_reaps_worker_before_resuming_and_preserves_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(engines=["tinylamb"], output=root, timeout=10)
+            previous, following = dict(query="q1"), dict(query="q3")
+            active = dict(suite="tpch", scale=1, engine="tinylamb", query="q2",
+                          samples_ms=[3.5], validation_error="earlier mismatch",
+                          trial_io=[{"trial": 1, "process_read_bytes": 77}, {"trial": 2}])
+            stalled, resumed = MagicMock(), MagicMock()
+            stalled.recv.side_effect = [("sizes", {"tinylamb": 100}), ("result", previous),
+                                        ("start", active, 2, 100)]
+            stalled.poll.return_value = False
+            resumed.recv.side_effect = [("result", following), EOFError()]
+            first, second = MagicMock(exitcode=-9), MagicMock(exitcode=0)
+            first.is_alive.side_effect = [True, True, True, False, False]
+            second.is_alive.return_value = False
+            sizes = {}
+            with patch.object(runner.multiprocessing, "get_context") as context, \
+                    patch.object(runner.time, "monotonic", side_effect=[101, 116]), \
+                    patch.object(runner, "core_binary_sha256", return_value="digest"), \
+                    patch.dict(runner.CORE_SUITES, tpch=3):
+                context.return_value.Pipe.side_effect = [(stalled, MagicMock()), (resumed, MagicMock())]
+                context.return_value.Process.side_effect = [first, second]
+                records = list(runner.run_core("tpch", 1, args, None, root, sizes, {}))
+            events = [json.loads(line) for line in (root / "tpch-sf1.jsonl").read_text().splitlines()]
+
+        stalled.poll.assert_called_once_with(14)
+        first.terminate.assert_called_once()
+        first.kill.assert_called_once()
+        second.terminate.assert_not_called()
+        self.assertEqual(sizes, {"tinylamb": 100})
+        self.assertEqual([r["query"] for r in records], ["q1", "q2", "q3"])
+        self.assertEqual([r["first_query"] for r in events if r["event"] == "worker_start"],
+                         ["q1", "q3"])
+        self.assertEqual([r["record"] for r in events if r["event"] == "result"], [records[1]])
+        failed = records[1]
+        self.assertTrue(failed["timed_out"] and failed["worker_timeout"])
+        self.assertEqual(failed["failed_elapsed_ms"], 16000)
+        self.assertEqual(failed["failed_trial"], 2)
+        self.assertEqual(failed["samples_ms"], [3.5])
+        self.assertEqual(failed["validation_error"], "earlier mismatch")
+        self.assertEqual(failed["trial_io"][0]["process_read_bytes"], 77)
+        self.assertIsNone(failed["trial_io"][1]["process_read_bytes"])
+        self.assertNotIn("median_ms", failed)
+
+    def test_worker_only_arms_around_sample_and_keeps_completed_oracles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(output=root, repeats=1)
+            fixture = SimpleNamespace(sql=lambda engine, suite, query: query)
+            channel = MagicMock()
+            sample = MagicMock(return_value={"rows": [[42]], "ms": 1})
+            with patch.dict(runner.CORE_SUITES, tpch=2), \
+                    patch.object(runner, "core_reader") as reader:
+                reader.return_value.__enter__.return_value = ("adbc-duckdb", sample)
+                runner.run_core_engine("duckdb", "tpch", 1, args, fixture, root, root, 2, channel)
+                events = [call.args[0] for call in channel.send.call_args_list]
+                self.assertEqual([event[0] if event else None for event in events],
+                                 ["sizes", "start", None, "start", None, "result"])
+                self.assertEqual(channel.recv.call_count, 2)
+                self.assertFalse((root / "q1.pickle").exists())
+                self.assertTrue((root / "q2.pickle").exists())
+
+                reader.return_value.__enter__.return_value = ("adbc-tinylamb-embedded", sample)
+                channel.reset_mock()
+                runner.run_core_engine("tinylamb", "tpch", 1, args, fixture, root, root, 1, channel)
+                missing, ok = [c.args[0][1] for c in channel.send.call_args_list
+                               if c.args[0] and c.args[0][0] == "result"]
+
+        self.assertEqual(missing["validation_error"], runner.NO_REFERENCE)
+        self.assertNotIn("validation_error", ok)
+        self.assertEqual(ok["median_ms"], 1)
+
+    def test_cooperative_cancellation_disarms_without_killing_worker(self):
+        channel, worker = MagicMock(), MagicMock()
+        answer = {"error": "cancelled", "timed_out": True}
+        channel.recv.side_effect = [("start", {}, 0, 100), None, ("result", answer), EOFError()]
+        channel.poll.return_value = True
+        records = []
+        with patch.object(runner.time, "monotonic", return_value=101):
+            expired = runner.collect_core(worker, channel, SimpleNamespace(timeout=2), {}, records)
+
+        self.assertFalse(expired)
+        channel.send.assert_called_once_with(None)
+        worker.terminate.assert_not_called()
+        self.assertEqual(records, [answer])
 
     def test_embedded_io_includes_failure_and_excludes_comparison(self):
         answer = dict(rows=[[1]], ms=2.0)
