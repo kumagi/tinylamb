@@ -205,6 +205,9 @@ struct LambScalar {
     if (second) {
       if (*second != ValueType::kInt64 && *second != ValueType::kDouble)
         return {};
+      if ((builtin == kDiv || builtin == kMod) && input == ValueType::kInt64 &&
+          *second == ValueType::kInt64)
+        return ValueType::kInt64;
       switch (builtin) {
         case kPow:
         case kPower:
@@ -286,7 +289,8 @@ struct LambScalar {
       return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
-    if (IsLogical(op) || op == BinaryOperation::kShiftLeft ||
+    if (IsLogical(op) || op == BinaryOperation::kModulo ||
+        op == BinaryOperation::kShiftLeft ||
         op == BinaryOperation::kShiftRight) {
       if (lhs != kInt64 || rhs != kInt64) return {};
       return kInt64;

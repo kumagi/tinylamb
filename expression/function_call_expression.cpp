@@ -2504,6 +2504,42 @@ ValOr EvalSafeArith(const string& name, const Vals& av, SF id) {
 ValOr EvalFixedMathTable(SV name, std::span<const Value> av, SF id,
                          bool* found) {
   *found = true;
+  if (In(id, SF::kMod, SF::kDiv)) {
+    const bool is_div = (id == SF::kDiv);
+    const char* op_lbl = is_div ? "DIV" : "MOD";
+    PREP(2, op_lbl);
+    N128 nl, nr;
+    if (NumPair(av[0], av[1], true, &nl, &nr)) {
+      FAIL_INF_IF(nr.IsZero(), string("division by zero in ") + op_lbl);
+      LET(N128, res, is_div ? N128::IntDiv(nl, nr) : N128::Mod(nl, nr));
+      return Value::Numeric(res);
+    }
+    if (IsInt(av[0]) && IsInt(av[1])) {
+      if (av[0].IsUnsigned() || av[1].IsUnsigned()) {
+        TRY(CheckUIntDivisor(av[0], av[1], op_lbl));
+        return av[0].TryArithmetic(av[1], is_div ? BO::kDivide : BO::kModulo);
+      }
+      FAIL_INF_IF(Iv(av[1]) == 0, string("division by zero in ") + op_lbl);
+      FAIL_INF_IF(
+          Iv(av[0]) == kI64Min && Iv(av[1]) == -1,
+          is_div ? "integer overflow in DIV" : "integer overflow on '%'");
+      return Value(is_div ? (Iv(av[0]) / Iv(av[1])) : (Iv(av[0]) % Iv(av[1])));
+    }
+    FAIL_IF(!is_div && IsDbl(av[0]) && IsDbl(av[1]),
+            "unsupported binary operation");
+    RET_IF((!IsDbl(av[0]) && !IsInt(av[0])) || (!IsDbl(av[1]) && !IsInt(av[1])),
+           ErrArg(is_div ? "DIV requires numeric argument"
+                         : "unsupported argument type for MOD"));
+    const double r = AsDbl(av[1]);
+    FAIL_INF_IF(r == 0.0,
+                is_div ? "division by zero in DIV" : "division by zero");
+    RET_IF(!is_div, Value(std::fmod(AsDbl(av[0]), r)));
+    const double q = std::trunc(AsDbl(av[0]) / r);
+    FAIL_INF_IF(
+        isnan(q) || isinf(q) || q < ToDbl(kI64Min) || q >= -ToDbl(kI64Min),
+        "DIV result out of range for INT64");
+    return Value(ToI64(q));
+  }
   if (In(id, SF::kPow, SF::kPower)) {
     PREP(2, name);
     FAIL_IF(!IsNumeric(av[0]) || !IsNumeric(av[1]),
@@ -2690,42 +2726,7 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
     LET(N128, r, fl ? av[0].AsNumeric().Floor() : av[0].AsNumeric().Ceil());
     return Value::Numeric(r);
   }
-  if (In(id, SF::kMod, SF::kDiv)) {
-    const bool is_div = (id == SF::kDiv);
-    const char* op_lbl = is_div ? "DIV" : "MOD";
-    PREP(2, op_lbl);
-    N128 nl, nr;
-    if (NumPair(av[0], av[1], true, &nl, &nr)) {
-      FAIL_INF_IF(nr.IsZero(), string("division by zero in ") + op_lbl);
-      LET(N128, res, is_div ? N128::IntDiv(nl, nr) : N128::Mod(nl, nr));
-      return Value::Numeric(res);
-    }
-    if (IsInt(av[0]) && IsInt(av[1])) {
-      if (av[0].IsUnsigned() || av[1].IsUnsigned()) {
-        TRY(CheckUIntDivisor(av[0], av[1], op_lbl));
-        return av[0].TryArithmetic(av[1], is_div ? BO::kDivide : BO::kModulo);
-      }
-      FAIL_INF_IF(Iv(av[1]) == 0, string("division by zero in ") + op_lbl);
-      FAIL_INF_IF(
-          Iv(av[0]) == kI64Min && Iv(av[1]) == -1,
-          is_div ? "integer overflow in DIV" : "integer overflow on '%'");
-      return Value(is_div ? (Iv(av[0]) / Iv(av[1])) : (Iv(av[0]) % Iv(av[1])));
-    }
-    FAIL_IF(!is_div && IsDbl(av[0]) && IsDbl(av[1]),
-            "unsupported binary operation");
-    RET_IF((!IsDbl(av[0]) && !IsInt(av[0])) || (!IsDbl(av[1]) && !IsInt(av[1])),
-           ErrArg(is_div ? "DIV requires numeric argument"
-                         : "unsupported argument type for MOD"));
-    const double r = AsDbl(av[1]);
-    FAIL_INF_IF(r == 0.0,
-                is_div ? "division by zero in DIV" : "division by zero");
-    RET_IF(!is_div, Value(std::fmod(AsDbl(av[0]), r)));
-    const double q = std::trunc(AsDbl(av[0]) / r);
-    FAIL_INF_IF(
-        isnan(q) || isinf(q) || q < ToDbl(kI64Min) || q >= -ToDbl(kI64Min),
-        "DIV result out of range for INT64");
-    return Value(ToI64(q));
-  }
+
   RET_IF(id == SF::kPi,
          !av.empty() ? ErrArg("PI takes no arguments") : ValOr(Value(M_PI)));
   if (id == SF::kBitCount) {

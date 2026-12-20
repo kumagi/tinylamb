@@ -2588,19 +2588,39 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(failure.GetStatus().GetCode(), StatusCode::kIsInfinity);
   EXPECT_TRUE(batch.Empty());
 
+  // A single input column can also run directly on its packed representation.
+  const auto select_batches = [&] {
+    return ctx.lamb_select_jit_batches.load() +
+           ctx.lamb_for_jit_batches.load() + ctx.lamb_dict_jit_batches.load() +
+           ctx.lamb_rle_jit_batches.load();
+  };
+  for (const auto& rem : {BinaryExpressionExp(k, kModulo, number(2)),
+                          FunctionCallExp("mod", {k, number(2)})}) {
+    install({BinaryExpressionExp(rem, kEquals, number(0))});
+    const auto before = select_batches();
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(batch.Size(), 3U);
+    for (size_t i = 0; i < batch.Size(); ++i)
+      EXPECT_EQ(batch.RowAt(i)[0], Value(static_cast<int64_t>(i * 2)));
+    EXPECT_EQ(select_batches(), before + jit);
+  }
+
   // A replacement outside LambScalar must not reuse the promoted binding.
-  install({BinaryExpressionExp(BinaryExpressionExp(k, kModulo, number(2)),
-                               kEquals, number(0))},
-          false);
-  const auto before = ctx.lamb_select_jit_batches.load();
+  install(
+      {BinaryExpressionExp(FunctionCallExp("abs", {k}), kLessThan, number(3))},
+      false);
+  const auto before = select_batches();
   ASSIGN_OR_ASSERT_FAIL(bool, got,
                         scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
 
   ASSERT_TRUE(got);
   ASSERT_EQ(batch.Size(), 3U);
   for (size_t i = 0; i < batch.Size(); ++i)
-    EXPECT_EQ(batch.RowAt(i)[0], Value(static_cast<int64_t>(i * 2)));
-  EXPECT_EQ(ctx.lamb_select_jit_batches.load(), before);
+    EXPECT_EQ(batch.RowAt(i)[0], Value(static_cast<int64_t>(i)));
+  EXPECT_EQ(select_batches(), before);
   ASSERT_EQ(scan.Reset(&ctx), Status::kSuccess);
   scan.ClearRowFilter();
   EXPECT_FALSE(scan.HasRowFilter());

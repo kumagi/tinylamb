@@ -1951,14 +1951,19 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
         op == kShiftLeft ? u.Shl(l.bits, amount) : u.LShr(l.bits, amount);
     return {u.Sel(u.Ult(r.bits, u.I64(64)), shifted, z), en};
   }
-  if (op == kModulo) {
+  if (op == kModulo || op == kDivide) {
     Val* m1 = u.I64(~uint64_t{0});
     Val* bad = u.Or(u.Eq(r.bits, z),
                     u.And(u.Eq(l.bits, u.I64(U64(kI64Min))), u.Eq(r.bits, m1)));
     if (checked) {
       *err = u.And(nn, bad);
     }
-    return {u.b.CreateSRem(l.bits, u.Sel(u.Or(en, bad), u.I64(1), r.bits)), en};
+    // Both sdiv and srem are poison for INT64_MIN / -1 and zero
+    // divisors, even on lanes discarded by an enclosing branch.
+    auto* divisor = u.Sel(u.Or(en, bad), u.I64(1), r.bits);
+    return {op == kModulo ? u.b.CreateSRem(l.bits, divisor)
+                          : u.b.CreateSDiv(l.bits, divisor),
+            en};
   }
   *err = BTrue(u);
   return {z, BTrue(u)};
@@ -2282,6 +2287,19 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             const auto& right = values[inst.rhs];
             missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
+          }
+          if (inst.builtin == ScalarFunctionId::kDiv ||
+              inst.builtin == ScalarFunctionId::kMod) {
+            // SQL / produces DOUBLE. Only the signed DIV builtin selects
+            // integer division, preserving its own diagnostics on replay.
+            const auto op = inst.builtin == ScalarFunctionId::kDiv
+                                ? BO::kDivide
+                                : BO::kModulo;
+            value = EmitBinarySsa(u, op, arg.value, values[inst.rhs].value,
+                                  true, &failed);
+            failed = u.Or(child_failed, failed);
+            if (!masked) eager_error = u.Or(eager_error, failed);
+            break;
           }
           auto* active = call_active(missing_arg, child_failed);
           const auto source = program.code[inst.lhs].type;

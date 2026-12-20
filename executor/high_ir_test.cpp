@@ -900,6 +900,9 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
                                 direct}));
   } else if (expr->Type() == TypeTag::kCastExp) {
     ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
+  } else if (expr->Type() == TypeTag::kBinaryExp) {
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kBinary);
+    ASSERT_EQ(item->program.code.back().op, expr->AsBinaryExpression().Op());
   } else {
     ASSERT_TRUE(item->program.HasShortCircuit());
   }
@@ -1157,6 +1160,48 @@ TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
       0, FunctionCallExp("ends_with", {s, b}), schema));
   EXPECT_FALSE(
       LambProjectionStage::Match(0, FunctionCallExp("unicode", {b}), schema));
+}
+
+TEST(HighProgramTest, SignedDivModStagesPreserveDiagnosticsAndMaskedLanes) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const auto i = ColumnValueExp("t.i"), d = ColumnValueExp("t.d");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto min = Value(std::numeric_limits<int64_t>::min());
+  DataChunk input(schema);
+  input.Append(Row({Value(-13), Value(5)}));
+  input.Append(Row({Value(13), Value(-5)}));
+  input.Append(Row({Value(), Value(0)}));
+  input.Append(Row({min, Value()}));
+  input.Append(Row({min, Value(-1)}));
+  input.Append(Row({Value(1), Value(0)}));
+  input.Append(Row({min, Value(1)}));
+  const std::vector<uint32_t> valid{6, 1, 0, 3, 2, 1},
+      all{5, 4, 3, 0, 1, 2, 6, 5};
+
+  for (auto id : {ScalarFunctionId::kDiv, ScalarFunctionId::kMod,
+                  ScalarFunctionId::kUnknown}) {
+    const auto call = [&](const Expression& divisor) {
+      return id == ScalarFunctionId::kUnknown
+                 ? BinaryExpressionExp(i, BinaryOperation::kModulo, divisor)
+                 : FunctionCallExp(std::string(ScalarFunctionName(id)),
+                                   {i, divisor});
+    };
+    const auto expr = call(d);
+    SCOPED_TRACE(expr->ToString());
+    CheckBuiltinStage(schema, input, expr, valid, {4, 5}, id,
+                      ValueType::kInt64);
+    CheckBuiltinStage(schema, input, call(ConstantValueExp(Value(-7))), all, {},
+                      id, ValueType::kInt64);
+    CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {expr, zero}),
+                      all, {});
+    CheckBuiltinStage(
+        schema, input,
+        FunctionCallExp(
+            "if", {BinaryExpressionExp(d, BinaryOperation::kGreaterThan, zero),
+                   expr, zero}),
+        all, {});
+  }
 }
 
 TEST(HighProgramTest, TextCastStageSharesParsingAndMasksConversionErrors) {
