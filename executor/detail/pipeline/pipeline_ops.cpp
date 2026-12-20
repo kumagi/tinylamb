@@ -2456,6 +2456,30 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
   return Status::kSuccess;
 }
 
+bool ParallelTableScanSource::CanReadRuns() const noexcept {
+  if (!opened_ || !lstable_fast_path_ || capture_positions_ || row_filter_ ||
+      !peek_compares_.empty() || HasRuntimeFilters() || search_hint_ ||
+      output_schema_.ColumnCount() != 1 || OutputColumnCount() != 1)
+    return false;
+  const auto& column = output_schema_.GetColumn(0);
+  return JitPackedLayout::Supports(column.Type()) && !column.IsUnsigned() &&
+         !column.IsBool() && !column.IsInterval();
+}
+
+StatusOr<bool> ParallelTableScanSource::PrepareMultiplicity(PipelineContext*) {
+  return CanReadRuns();
+}
+
+StatusOr<bool> ParallelTableScanSource::PullBatch(PipelineContext* ctx,
+                                                  std::optional<size_t> worker,
+                                                  DataChunk* out, size_t limit,
+                                                  PipelineWeights* weights) {
+  if (weights) weights->size = 0;
+  if (!weights || !CanReadRuns())
+    return PipelineSource::PullBatch(ctx, worker, out, limit, nullptr);
+  return NextBatchWorker(ctx, worker.value_or(0), out, limit, weights);
+}
+
 StatusOr<bool> ParallelTableScanSource::NextBatch(PipelineContext* ctx,
                                                   DataChunk* out,
                                                   size_t max_rows) {
@@ -2786,6 +2810,43 @@ std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
             false};
   }
   return view;
+}
+
+// One visible slice, one physical column. The payload run and the validity
+// run can have different boundaries (NULL and zero can share a PAX run).
+// No cursor or weight count is published here.
+size_t GatherRunStarts(const LSTableColumnBlock& column, uint32_t r0,
+                       size_t& take, std::span<uint32_t> starts,
+                       PipelineWeights& weights) {
+  auto view = ScanPackedView(column, r0, take);
+  if (!view || view->bits || !view->dictionary.empty()) return 0;
+  const uint32_t offset = r0 - view->start_row;
+  if (offset >= view->row_count) return 0;
+  take = std::min<size_t>(take, view->row_count - offset);
+  const uint32_t end = offset + static_cast<uint32_t>(take);
+  uint32_t run_end = view->runs.empty() ? view->row_count : 0;
+  size_t n = 0;
+  const auto nulls = column.Nulls();
+  for (uint32_t pos = offset; pos < end;) {
+    while (run_end <= pos) {
+      int64_t value;
+      uint32_t length;
+      if (!view->NextRun(&value, &length) || length > view->row_count - run_end)
+        return 0;
+      run_end += length;
+    }
+    uint32_t stop = std::min(end, run_end);
+    if (column.has_null) {
+      const auto* mask = nulls.data() + view->start_row;
+      uint32_t next = pos + 1;
+      while (next < stop && mask[next] == mask[pos]) ++next;
+      stop = next;
+    }
+    starts[n] = pos - offset;
+    weights.values[n++] = stop - pos;
+    pos = stop;
+  }
+  return n < take ? n : 0;
 }
 }  // namespace
 
@@ -3513,7 +3574,8 @@ Status ParallelTableScanSource::EmitFilteredTypedChunk(PipelineContext* ctx,
 }
 
 StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
-    PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows) {
+    PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows,
+    PipelineWeights* weights) {
   WorkerState& w = workers_[worker_id];
   if (row_filter_ != nullptr && row_filter_->compile_decided_reject) {
     w.eof = true;
@@ -3593,14 +3655,29 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       const size_t space = chunk_cap - out->Size();
       const auto avail =
           static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
-      const size_t take = std::min(space, avail);
-      RETURN_IF_FAIL(
-          AppendLSTableBlockSlice(blk, w.lstable_row_cursor, take, out));
+      size_t take = std::min(space, avail);
+      // Keep weighted and plain output in separate batches. A local page
+      // check alone does not authorize a closed aggregate.
+      size_t representatives = 0;
+      if (weights && global && out->Empty()) {
+        std::array<uint32_t, kDefaultVectorSize> starts;
+        representatives =
+            GatherRunStarts(blk.columns[TableColumnSlot(0)],
+                            w.lstable_row_cursor, take, starts, *weights);
+        if (representatives) {
+          RETURN_IF_FAIL(AppendLSTableBlockRows<true>(
+              blk, w.lstable_row_cursor, representatives, starts.data(), out));
+          weights->size = representatives;
+        }
+      }
+      if (!representatives)
+        RETURN_IF_FAIL(
+            AppendLSTableBlockSlice(blk, w.lstable_row_cursor, take, out));
       w.lstable_row_cursor += static_cast<uint32_t>(take);
       if (w.lstable_row_cursor >= w.lstable_row_end) {
         w.has_lstable_block = false;
       }
-      if (out->Size() >= chunk_cap) {
+      if (representatives || out->Size() >= chunk_cap) {
         return true;
       }
       continue;
@@ -3728,10 +3805,9 @@ Status ParallelTableScanSource::OpenNextMorselIter(Transaction& txn,
   return Status::kSuccess;
 }
 
-StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
-                                                        size_t worker_id,
-                                                        DataChunk* out,
-                                                        size_t max_rows) {
+StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
+    PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows,
+    PipelineWeights* weights) {
   out->Reset();
   if (max_rows == 0) {
     return false;
@@ -3770,7 +3846,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
   }
   if (lstable_fast_path_ && lstable_store_ != nullptr &&
       !w.lstable_mvcc_fallback) {
-    return NextBatchLSTableFast(ctx, worker_id, out, max_rows);
+    return NextBatchLSTableFast(ctx, worker_id, out, max_rows, weights);
   }
   Transaction& txn = ctx->txn->txn_;
   const bool use_typed_fast_path = typed_decode_ok_ &&

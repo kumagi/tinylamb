@@ -218,6 +218,10 @@ class ParallelTableScanSource final : public PipelineSource {
   ParallelTableScanSource(ParallelTableScanSource&&) = delete;
   ParallelTableScanSource& operator=(ParallelTableScanSource&&) = delete;
   ~ParallelTableScanSource() override = default;
+  StatusOr<bool> PrepareMultiplicity(PipelineContext*) override;
+  StatusOr<bool> PullBatch(PipelineContext* ctx, std::optional<size_t> worker,
+                           DataChunk* out, size_t limit,
+                           PipelineWeights* weights) override;
   [[nodiscard]] bool EmitsUncollatedVarchar(
       slot_t slot) const noexcept override {
     if (!table_ || slot >= OutputColumnCount()) return false;
@@ -379,13 +383,15 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] Status OpenNextMorselIter(Transaction& txn,
                                           QueryMemoryGrant* grant,
                                           WorkerState* w);
+  [[nodiscard]] bool CanReadRuns() const noexcept;
   [[nodiscard]] StatusOr<bool> NextBatchLSTableFast(PipelineContext* ctx,
                                                     size_t worker_id,
                                                     DataChunk* out,
-                                                    size_t max_rows);
-  [[nodiscard]] StatusOr<bool> NextBatchWorker(PipelineContext* ctx,
-                                               size_t worker_id, DataChunk* out,
-                                               size_t max_rows);
+                                                    size_t max_rows,
+                                                    PipelineWeights* weights);
+  [[nodiscard]] StatusOr<bool> NextBatchWorker(
+      PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows,
+      PipelineWeights* weights = nullptr);
   [[nodiscard]] Status FillTypedBatch(Iterator* iter, TypedCellBatch* batch,
                                       DataChunk* out, size_t max_rows) const;
 

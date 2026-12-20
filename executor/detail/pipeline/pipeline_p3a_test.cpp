@@ -2870,6 +2870,152 @@ TEST(PipelineP3aTest, LazyPaxSelectionPreservesPositionsAcrossBlocks) {
   CheckProjectedPackedScan("BITWEAVE", true);
 }
 
+void CheckRunMultiplicity(bool rle) {
+  SCOPED_TRACE(rle);
+  ScopedEnvVar scheme("TINYLAMB_FORCE_SCHEME", rle ? "RLE" : "FOR");
+  ScopedEnvVar mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("run_scan_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("runs", {Column("x", ValueType::kInt64)});
+  // Cross a TLCS block and the parallel slice boundary. The leading
+  // partial sums exceed INT64 before cancellation. PAX can store a NULL
+  // in the same payload run as zero.
+  const int64_t n = rle ? 32791 : 257;
+  auto value = [rle](int64_t i) {
+    if (rle && i < 1024) return Value(i < 512 ? INT64_MAX : -INT64_MAX);
+    if (i % 113 < 3) return Value();
+    return Value(rle ? (i / 191 % 3) - 1 : int64_t{7});
+  };
+  int64_t non_null = 0, sum = 0;
+  {
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (int64_t i = 0; i < n; ++i) {
+      const auto v = value(i);
+      ASSERT_SUCCESS(table.Insert(writer.txn_, Row({v})).GetStatus());
+      if (!v.IsNull()) {
+        ++non_null;
+        if (!rle || i >= 1024) sum += v.AsInt64();
+      }
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "runs"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "runs"));
+  reader.txn_.SweepCommittedVersionChains();
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(bool, with_positions, scan.PrepareMultiplicity(&ctx));
+  EXPECT_FALSE(with_positions);
+  PipelineWeights weights;
+  weights.size = 1;
+  DataChunk batch;
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, first, scan.PullBatch(&ctx, std::nullopt, &batch, 37, &weights));
+  ASSERT_TRUE(first);
+  EXPECT_EQ(weights.size, 0U);
+  ASSERT_EQ(batch.Size(), 37U);
+  ASSERT_SUCCESS(scan.Reset(&ctx));
+  scan.SetCapturePositions(false);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(bool, allowed, scan.PrepareMultiplicity(&ctx));
+  ASSERT_TRUE(allowed);
+  {
+    Transaction::ScopedThreadStatementDeadline expired(1);
+    weights.size = 1;
+    auto cancelled = scan.PullBatch(&ctx, std::nullopt, &batch, 37, &weights);
+    EXPECT_EQ(cancelled.GetStatus().GetCode(), StatusCode::kQueryCanceled);
+    EXPECT_EQ(weights.size, 0U);
+    EXPECT_TRUE(batch.Empty());
+  }
+  int64_t consumed = 0;
+  bool folded = false;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(
+        bool, more, scan.PullBatch(&ctx, std::nullopt, &batch, 37, &weights));
+    if (!more) break;
+    if (weights.size) ASSERT_EQ(weights.size, batch.Size());
+    size_t logical = 0;
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      const uint32_t count = weights.size ? weights.values[r] : 1;
+      ASSERT_GT(count, 0U);
+      folded |= count > 1;
+      logical += count;
+      ASSERT_LE(logical, 37U);
+      const auto row = batch.RowAt(r);
+      for (uint32_t j = 0; j < count; ++j) {
+        ASSERT_LT(consumed, n);
+        const auto want = value(consumed++);
+        ASSERT_EQ(row[0].IsNull(), want.IsNull());
+        if (!want.IsNull()) ASSERT_EQ(row[0], want);
+      }
+    }
+  }
+  EXPECT_EQ(consumed, n);
+  EXPECT_TRUE(folded);
+  EXPECT_EQ(weights.size, 0U);
+  ASSERT_SUCCESS(scan.Reset(&ctx));
+
+  const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
+  const auto source = std::make_shared<FullScanPlan>(table, stats);
+  using enum AggregationType;
+  auto agg = std::make_shared<HashAggregatePlan>(
+      source,
+      std::vector<NamedExpression>{
+          {"sum", AggregateExpressionExp(kSum, ColumnValueExp("x"))},
+          {"count", AggregateExpressionExp(kCount, ColumnValueExp("x"))},
+          {"rows", AggregateExpressionExp(kCount, ColumnValueExp("*"))},
+          {"lo", AggregateExpressionExp(kMin, ColumnValueExp("x"))},
+          {"hi", AggregateExpressionExp(kMax, ColumnValueExp("x"))}});
+  auto& memory = ProcessMemoryBudget::Global();
+  const bool previous = memory.AlwaysSpillEnabled();
+  const ScopeExit restore([&] { memory.SetTestAlwaysSpill(previous); });
+  for (bool spill : {false, true}) {
+    for (size_t dop : {1U, 3U}) {
+      SCOPED_TRACE(spill);
+      SCOPED_TRACE(dop);
+      memory.SetTestAlwaysSpill(spill);
+      PipelineLoweringOptions opts;
+      opts.capture_explain = true;
+      opts.requested_dop = dop;
+      ASSIGN_OR_ASSERT_FAIL(
+          Executor, exec, PipelineLowering::LowerToExecutor(agg, reader, opts));
+      const auto result = DrainExecutor(exec.get());
+
+      ASSERT_SUCCESS(exec->GetStatus());
+      ASSERT_EQ(result.size(), 1U);
+      EXPECT_EQ(result[0], Row({Value(sum), Value(non_null), Value(n),
+                                Value(rle ? -INT64_MAX : int64_t{7}),
+                                Value(rle ? INT64_MAX : int64_t{7})}));
+      std::ostringstream dump;
+      exec->Dump(dump, 0);
+      if (!spill) {
+        EXPECT_NE(
+            dump.str().find("represented_rows=" + std::to_string(n) + "]"),
+            std::string::npos)
+            << dump.str();
+      }
+    }
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(PipelineP3aTest, PackedRleFeedsWeightedReductionAndSpill) {
+  CheckRunMultiplicity(true);
+}
+
+TEST(PipelineP3aTest, ConstantForFeedsWeightedReductionAndSpill) {
+  CheckRunMultiplicity(false);
+}
+
 TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("tlcs_ranges_" + RandomString()));
