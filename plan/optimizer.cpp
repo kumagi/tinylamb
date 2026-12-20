@@ -2529,8 +2529,32 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
   std::unordered_map<Str, Schema> schemas;
+  std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
   for (const auto& [rel, tbl] : rctx.tables) {
-    schemas.emplace(rel, tbl->GetSchema());
+    const Schema& tsc = tbl->GetSchema();
+    schemas.emplace(rel, tsc);
+    std::vector<std::vector<Str>> ukeys;
+    for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
+      const Index& idx = tbl->GetIndex(ii);
+      if (!idx.IsUnique()) {
+        continue;
+      }
+      std::vector<Str> cols;
+      bool all_not_null = !idx.sc_.key_.empty();
+      for (slot_t s : idx.sc_.key_) {
+        if (s >= tsc.ColumnCount() || !tsc.GetColumn(s).IsNotNull()) {
+          all_not_null = false;
+          break;
+        }
+        cols.push_back(tsc.GetColumn(s).Name().name);
+      }
+      if (all_not_null && !cols.empty()) {
+        ukeys.push_back(std::move(cols));
+      }
+    }
+    if (!ukeys.empty()) {
+      unique_keys.emplace(rel, std::move(ukeys));
+    }
   }
   for (const auto& [rel, der] : q.derived_plans_) {
     if (der != nullptr && der->NodeKind() == PlanKind::kRelationRename &&
@@ -2539,6 +2563,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
   memo.SetTableSchemas(schemas);
+  if (!unique_keys.empty()) {
+    memo.SetTableUniqueKeys(std::move(unique_keys));
+  }
 
   if (!q.samples_.empty()) {
     root = BuildSampleRoot(memo, q, outer_ons, join_tree_ons, is_outer);
@@ -2642,6 +2669,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       props.sort_collations = std::move(sort_collations);
       props.collation =
           Str(CollationName(CollationOfOrdering(q.order_expressions_, in_sc)));
+      props.ordering_required = q.limit_count_ == 0;
     }
   }
   if (q.limit_count_ != 0) {

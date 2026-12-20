@@ -26,6 +26,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
+#include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
@@ -613,6 +614,16 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         }
       }
       push_ck(std::move(pk));
+      if (const auto ukit = table_unique_keys_.find(e.table);
+          ukit != table_unique_keys_.end()) {
+        for (const auto& key_cols : ukit->second) {
+          StrSet ck;
+          for (const std::string& cname : key_cols) {
+            ck.insert(e.table + "." + cname);
+          }
+          push_ck(std::move(ck));
+        }
+      }
     } else if (op == LO::kProjection) {
       if (e.children.size() != 1 || e.children[0] >= groups_.size()) {
         continue;
@@ -866,14 +877,112 @@ bool Pattern::MatchExpression(const Memo& m, GroupId g, const LE& e,
   return false;
 }
 
-bool Rule::Apply(Memo& m, GroupId g, const LE& e) const {
+bool Pattern::HasNestedOp() const {
+  return rg::any_of(children_, [](const Pattern& c) {
+    return c.operation_.has_value() || c.HasNestedOp();
+  });
+}
+
+std::vector<Bindings> Pattern::MatchAll(const Memo& m, GroupId g, const LE& e,
+                                        size_t max_bindings) const {
+  std::vector<Bindings> results;
+  if (max_bindings == 0) {
+    return results;
+  }
+  std::unordered_set<std::string> seen;
+  const auto emit_binding = [&](const Bindings& b) {
+    std::vector<std::pair<std::string, GroupId>> pairs(b.begin(), b.end());
+    rg::sort(pairs);
+    std::string sig;
+    for (const auto& [k, gid] : pairs) {
+      sig.append(k).push_back('=');
+      AppendInteger(sig, gid);
+      sig.push_back(';');
+    }
+    if (seen.insert(std::move(sig)).second) {
+      results.push_back(b);
+    }
+  };
+  const std::function<void(const Pattern&, GroupId, const LE&, Bindings*,
+                           CaptureLog*, const std::function<void()>&)>
+      match_expr = [&](const Pattern& pat, GroupId grp, const LE& expr,
+                       Bindings* b, CaptureLog* ins,
+                       const std::function<void()>& cont) {
+        if (results.size() >= max_bindings) {
+          return;
+        }
+        if ((pat.operation_ && expr.operation != *pat.operation_) ||
+            (!pat.children_.empty() &&
+             pat.children_.size() != expr.children.size())) {
+          return;
+        }
+        const size_t cp = ins->size();
+        if (!pat.Capture(grp, b, ins)) {
+          return;
+        }
+        const std::function<void(size_t)> match_child = [&](size_t ci) {
+          if (results.size() >= max_bindings) {
+            return;
+          }
+          if (ci == pat.children_.size()) {
+            if (pat.MatchPayload(m, expr, *b)) {
+              cont();
+            }
+            return;
+          }
+          const Pattern& cp_pat = pat.children_[ci];
+          const GroupId cg = expr.children[ci];
+          if (!cp_pat.operation_) {
+            const size_t cp2 = ins->size();
+            if (cp_pat.Capture(cg, b, ins)) {
+              match_child(ci + 1);
+            }
+            while (ins->size() > cp2) {
+              b->erase(*ins->back());
+              ins->pop_back();
+            }
+            return;
+          }
+          for (const LE& ce : m.Get(cg).expressions) {
+            if (results.size() >= max_bindings) {
+              break;
+            }
+            match_expr(cp_pat, cg, ce, b, ins, [&] { match_child(ci + 1); });
+          }
+        };
+        match_child(0);
+        while (ins->size() > cp) {
+          b->erase(*ins->back());
+          ins->pop_back();
+        }
+      };
   Bindings b;
-  if (!MayApply(e.operation) || !pattern_.Match(m, g, e, &b)) {
+  CaptureLog ins;
+  match_expr(*this, g, e, &b, &ins, [&] { emit_binding(b); });
+  return results;
+}
+
+bool Rule::Apply(Memo& m, GroupId g, const LE& e) const {
+  if (!MayApply(e.operation)) {
     return false;
   }
   const size_t g0 = m.GroupCount(), e0 = m.ExpressionCount(g),
                r0 = m.Revision();
-  transform_(b, m, g, e);
+  if (pattern_.HasNestedOp()) {
+    const auto all_bindings = pattern_.MatchAll(m, g, e, 64);
+    if (all_bindings.empty()) {
+      return false;
+    }
+    for (const Bindings& b : all_bindings) {
+      transform_(b, m, g, e);
+    }
+  } else {
+    Bindings b;
+    if (!pattern_.Match(m, g, e, &b)) {
+      return false;
+    }
+    transform_(b, m, g, e);
+  }
   return m.GroupCount() != g0 || m.ExpressionCount(g) != e0 ||
          m.Revision() != r0;
 }
@@ -1090,11 +1199,10 @@ bool SatisfiesOrderingCollation(const Plan& plan, const PP& req) {
   if (!req.sort_collations.empty()) {
     const size_t n = std::max(req.ordering.size(), req.sort_collations.size());
     for (size_t i = 0; i < n; ++i) {
-      const bool want_ci =
-          (i < req.sort_collations.size() && !req.sort_collations[i].empty())
-              ? (CollationFromName(req.sort_collations[i]) ==
-                 Collation::kCaseInsensitive)
-              : fallback_ci;
+      const bool want_ci = i < req.sort_collations.size()
+                               ? (CollationFromName(req.sort_collations[i]) ==
+                                  Collation::kCaseInsensitive)
+                               : fallback_ci;
       if ((plan->OrderCollationAt(i) == Collation::kCaseInsensitive) !=
           want_ci) {
         return false;
@@ -1183,8 +1291,19 @@ void SearchEngine::Explore(GroupId root) {
   rule_attempt_counts_.clear();
   rule_attempt_nanos_.clear();
   size_t pops = 0;
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
   while (!queue.empty() && pops < kMaxExploreSteps && !budget_exhausted_ &&
          !explore_limit_reached_) {
+    if (deadline_ns > 0 && (pops & 63U) == 0) {
+      const int64_t now_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      if (now_ns >= deadline_ns) {
+        explore_limit_reached_ = true;
+        break;
+      }
+    }
     ++pops;
     const GroupId g = queue.front();
     queue.pop_front();
@@ -1316,6 +1435,27 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
   size_t join_ops = 0;
   size_t complex_ops = 0;
   size_t apply_ops = 0;
+  size_t max_apply_depth = 0;
+  std::function<size_t(GroupId, std::unordered_set<GroupId>&)> apply_depth =
+      [&](GroupId gid, std::unordered_set<GroupId>& vis) -> size_t {
+    if (gid >= memo_.GroupCount() || !vis.insert(gid).second) {
+      return 0;
+    }
+    size_t best_d = 0;
+    for (const LE& expr : memo_.Get(gid).expressions) {
+      size_t sub = 0;
+      for (GroupId ch : expr.children) {
+        sub = std::max(sub, apply_depth(ch, vis));
+      }
+      best_d = std::max(best_d, sub + (expr.operation == LO::kApply ? 1U : 0U));
+    }
+    vis.erase(gid);
+    return best_d;
+  };
+  {
+    std::unordered_set<GroupId> vis;
+    max_apply_depth = apply_depth(root, vis);
+  }
   for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
     for (const LE& expr : memo_.Get(gid).expressions) {
       if (expr.operation == LO::kJoin || expr.operation == LO::kCrossJoin) {
@@ -1332,8 +1472,10 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
       }
     }
   }
-  query_complexity_score_ =
-      rels + join_ops + (complex_ops * 2) + (apply_ops * 3);
+  const size_t ordering_keys = properties.ordering.size();
+  query_complexity_score_ = rels + join_ops + (complex_ops * 2) +
+                            (apply_ops * 3) + (max_apply_depth * 4) +
+                            ordering_keys;
   if (step_budget_ != 0) {
     effective_step_budget_ = step_budget_;
   } else {
@@ -1605,6 +1747,20 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
     optimizing_.erase(key);
     return std::nullopt;
   }
+  if ((optimize_steps_ & 127U) == 0) {
+    if (const int64_t deadline_ns = ThreadStatementDeadlineNs();
+        deadline_ns > 0) {
+      const int64_t now_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      if (now_ns >= deadline_ns) {
+        optimize_limit_reached_ = true;
+        optimizing_.erase(key);
+        return std::nullopt;
+      }
+    }
+  }
   ++optimize_steps_;
 
   const bool need_ord = !props.ordering.empty();
@@ -1707,8 +1863,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                             ? props.sort_nulls_first[ki]
                             : std::nullopt;
                     const Collation ck =
-                        (ki < props.sort_collations.size() &&
-                         !props.sort_collations[ki].empty())
+                        ki < props.sort_collations.size()
                             ? CollationFromName(props.sort_collations[ki])
                             : fb_coll;
                     enforcer_keys.push_back(
@@ -1744,6 +1899,12 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                                 .children_cost = acc,
                                 .group = g,
                                 .expression_index = idx};
+                if (alt.plan != nullptr && !is_root) {
+                  PlanExplainInfo node_info = alt.plan->ExplainInfo();
+                  node_info.local_cost = alt.local_cost;
+                  node_info.cumulative_cost = cost;
+                  alt.plan->SetExplainInfo(std::move(node_info));
+                }
                 if (is_root) {
                   best_alt = std::move(alt);
                 }
@@ -1762,6 +1923,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
       info.pruned_branches = pruned_branches_;
       info.consumed_steps = steps_;
       info.step_budget = effective_step_budget_;
+      info.query_complexity_score = query_complexity_score_;
       info.truncation_reason = TruncationReason();
       best->plan->SetExplainInfo(std::move(info));
       if (budget_exhausted_ || explore_limit_reached_ ||

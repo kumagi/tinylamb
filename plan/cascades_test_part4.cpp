@@ -3441,6 +3441,110 @@ TEST(CascadesTest, UniqueNotNullAndRequiredOrderingEnforcerAndLimitOverrideBB) {
     EXPECT_GT(best->cost, 10.0);
     EXPECT_GT(engine.QueryComplexityScore(), 0U);
   }
+
+  // 3. Composite NOT NULL UNIQUE key registered via SetTableUniqueKeys.
+  {
+    Memo memo;
+    Column c1("a", ValueType::kInt64);
+    Column c2("b", ValueType::kInt64);
+    c1.SetNotNull(true);
+    c2.SetNotNull(true);
+    memo.SetTableSchemas({{"cu", Schema("cu", {c1, c2})}});
+    memo.SetTableUniqueKeys({{"cu", {{"a", "b"}}}});
+    const GroupId g = memo.Build({"cu"}, {});
+    memo.DeriveLogicalProperties(g);
+    const auto& lp = memo.Get(g).logical_properties;
+    EXPECT_FALSE(lp.IsUniqueOn({"cu.a"}));
+    EXPECT_TRUE(lp.IsUniqueOn({"cu.a", "cu.b"}));
+  }
+
+  // 4. Limit(Sort -> TopN) child_cost_override under Branch-and-Bound must
+  //    match exhaustive optimal cost even when Sort alone exceeds best_score.
+  {
+    Schema sc("t", {Column("k", ValueType::kInt64)});
+    Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    Memo memo;
+    const GroupId g_scan = memo.Build({"t"}, {});
+    const GroupId g_sort = memo.EnsureDerivedGroup({"t"}, "sort_bb");
+    memo.AddExpression(g_sort,
+                       LogicalExpression{
+                           .operation = LogicalOperator::kSort,
+                           .children = {g_scan},
+                           .target_list = {NamedExpression(
+                               "k", ColumnValueExp(ColumnName("t", "k")))},
+                           .sort_ascending = {true},
+                       });
+    const GroupId g_lim = memo.EnsureDerivedGroup({"t"}, "lim_bb");
+    // Alternative 0: cheap dummy limit with cost 50.
+    memo.AddExpression(g_lim, LogicalExpression{
+                                  .operation = LogicalOperator::kScan,
+                                  .table = "t",
+                              });
+    // Alternative 1: Limit(Sort(Scan)) where Scan=10, Sort=80 (total 90 > 50),
+    // but TopN override drops Sort cost and pays Scan(10) + TopN(15) = 25.
+    memo.AddExpression(g_lim, LogicalExpression{
+                                  .operation = LogicalOperator::kLimit,
+                                  .children = {g_sort},
+                                  .limit_count = 5,
+                              });
+    auto impl = [&](GroupId g, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      if (g == g_lim && e.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 50.0, .estimated_rows = 5.0}};
+      }
+      if (e.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 10.0, .estimated_rows = 100.0}};
+      }
+      if (e.operation == LogicalOperator::kSort) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 80.0, .estimated_rows = 100.0}};
+      }
+      if (e.operation == LogicalOperator::kLimit) {
+        return {PlanAlternative{.plan = leaf,
+                                .local_cost = 15.0,
+                                .estimated_rows = 5.0,
+                                .child_cost_override = kids[0].children_cost}};
+      }
+      return {};
+    };
+    const RuleSet empty_rules;
+    SearchEngine exhaust(memo, empty_rules);
+    exhaust.SetBranchAndBoundForTest(false);
+    auto best_ex = exhaust.Optimize(g_lim, PhysicalProperties{}, impl, {});
+    SearchEngine bb(memo, empty_rules);
+    bb.SetBranchAndBoundForTest(true);
+    auto best_bb = bb.Optimize(g_lim, PhysicalProperties{}, impl, {});
+    ASSERT_TRUE(best_ex.has_value());
+    ASSERT_TRUE(best_bb.has_value());
+    EXPECT_DOUBLE_EQ(best_ex->cost, 25.0);
+    EXPECT_DOUBLE_EQ(best_bb->cost, 25.0);
+  }
+
+  // 5. Pattern::MatchAll enumerates multiple grandchild bindings instead of
+  //    stopping at the first matching child expression.
+  {
+    Memo memo;
+    (void)memo.Build({"a", "b", "c"}, {});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gab = memo.EnsureGroup({"a", "b"});
+    memo.AddExpression(gab, memo.NewJoin(ga, gb));
+    memo.AddExpression(gab, memo.NewJoin(gb, ga));
+    const GroupId gabc = memo.EnsureGroup({"a", "b", "c"});
+    memo.AddExpression(gabc, memo.NewJoin(gab, gc));
+
+    const Pattern pat =
+        dsl::Join(dsl::Join(dsl::Any("x"), dsl::Any("y")), dsl::Any("z"));
+    const auto all =
+        pat.MatchAll(memo, gabc, memo.Get(gabc).expressions.back());
+    ASSERT_EQ(all.size(), 2U);
+    EXPECT_NE(all[0].at("x"), all[1].at("x"));
+  }
 }
 
 TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {

@@ -277,9 +277,20 @@ class Memo {
     table_schemas_ = std::move(schemas);
     RefreshLogicalProperties();
   }
+  void SetTableUniqueKeys(
+      std::unordered_map<std::string, std::vector<std::vector<std::string>>>
+          unique_keys) {
+    table_unique_keys_ = std::move(unique_keys);
+    RefreshLogicalProperties();
+  }
   [[nodiscard]] const std::unordered_map<std::string, Schema>& GetTableSchemas()
       const {
     return table_schemas_;
+  }
+  [[nodiscard]] const std::unordered_map<std::string,
+                                         std::vector<std::vector<std::string>>>&
+  GetTableUniqueKeys() const {
+    return table_unique_keys_;
   }
   void SetRelationRows(std::unordered_map<std::string, double> rows) {
     relation_rows_ = std::move(rows);
@@ -309,6 +320,8 @@ class Memo {
   std::vector<uint8_t> conjunct_root_only_;
   std::vector<GroupId> touched_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
+  std::unordered_map<std::string, std::vector<std::vector<std::string>>>
+      table_unique_keys_;
   std::unordered_set<std::string> proven_one_to_one_;
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
@@ -338,6 +351,10 @@ class Pattern {
   [[nodiscard]] bool Match(const Memo& memo, GroupId group,
                            const LogicalExpression& expression,
                            Bindings* bindings) const;
+  [[nodiscard]] std::vector<Bindings> MatchAll(
+      const Memo& memo, GroupId group, const LogicalExpression& expression,
+      size_t max_bindings = 64) const;
+  [[nodiscard]] bool HasNestedOp() const;
   [[nodiscard]] std::optional<LogicalOperator> RootOperation() const {
     return operation_;
   }

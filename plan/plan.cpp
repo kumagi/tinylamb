@@ -66,6 +66,9 @@ void PlanBase::Explain(std::ostream& o, int indent) const {
     if (info.step_budget.has_value()) {
       o << "/" << *info.step_budget;
     }
+    if (info.query_complexity_score.has_value()) {
+      o << " complexity=" << *info.query_complexity_score;
+    }
     if (!info.truncation_reason.empty()) {
       o << " truncated=" << info.truncation_reason;
     }
