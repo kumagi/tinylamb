@@ -2030,7 +2030,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
 
   Alts out;
   if (cross) {
-    auto pp = make_shared<ProductPlan>(left.plan, right.plan);
+    auto pp = (kind == JK::kInner)
+                  ? make_shared<ProductPlan>(left.plan, right.plan)
+                  : make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
+                                             Cols{}, HashJoinMode::kInMemory,
+                                             kind, std::nullopt);
     Plan p = pp;
     if (pred) {
       pp->SetJoinNotes({}, pred);

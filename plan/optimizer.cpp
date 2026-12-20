@@ -2257,8 +2257,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     }
   }
   if (aggs.empty()) {
-    if (input == nullptr || rw_having || !rw_order.empty() ||
-        tail.limit_count != 0 || tail.limit_offset != 0 ||
+    if (input == nullptr || rw_having || !rw_order.empty() || tail.has_limit ||
+        tail.limit_count != 0 || tail.limit_offset != 0 || tail.distinct ||
         !rg::all_of(res_keys, IsCol)) {
       return Status::kNotImplemented;
     }
@@ -2418,6 +2418,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     return Status::kNotImplemented;
   }
+  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
   return best->plan;
 }
 

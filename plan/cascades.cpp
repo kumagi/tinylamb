@@ -4422,12 +4422,6 @@ bool EnumerateHypergraphPairs(
   auto satisfies_conflicts = [&](uint64_t s1, uint64_t s2) -> bool {
     const uint64_t both = s1 | s2;
     for (const ConflictRule& cr : conflict_rules) {
-      if ((s1 & cr.from) != 0 && (s1 & cr.to) != cr.to) {
-        return false;
-      }
-      if ((s2 & cr.from) != 0 && (s2 & cr.to) != cr.to) {
-        return false;
-      }
       if ((both & cr.from) != 0 && (both & cr.to) != cr.to) {
         return false;
       }

@@ -692,15 +692,36 @@ void Memo::DeriveLogicalProperties(GroupId group) {
               return rg::any_of(e.target_list, [&](const NE& t) {
                 return IsCol(t.expression) &&
                        (ColOf(t.expression) == gc ||
-                        ColOf(t.expression).name == gc.name);
+                        (ColOf(t.expression).schema.empty() &&
+                         ColOf(t.expression).name == gc.name));
               });
             });
         if (all_keys_projected) {
           StrSet gk;
+          StrSet aliased_gk;
+          bool any_aliased = false;
           for (const Expr& g : e.grouping_sets) {
-            gk.insert(ColOf(g).ToString());
+            const Col& gc = ColOf(g);
+            gk.insert(gc.ToString());
+            std::string out_name = gc.ToString();
+            for (const NE& t : e.target_list) {
+              if (IsCol(t.expression) &&
+                  (ColOf(t.expression) == gc ||
+                   (ColOf(t.expression).schema.empty() &&
+                    ColOf(t.expression).name == gc.name))) {
+                if (!t.name.empty() && t.name != gc.name) {
+                  out_name = t.name;
+                  any_aliased = true;
+                }
+                break;
+              }
+            }
+            aliased_gk.insert(std::move(out_name));
           }
           push_ck(std::move(gk));
+          if (any_aliased) {
+            push_ck(std::move(aliased_gk));
+          }
         }
       }
     } else if (op == LO::kEmpty ||

@@ -2360,6 +2360,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             if (const auto off = ResolveColumnOffset(
                     input_schema(), *seek.second_range_left_column)) {
               second_range_col = static_cast<slot_t>(*off);
+            } else {
+              return Status::kInvalidArgument;
             }
           }
           const Table* rtbl = prod->table;
