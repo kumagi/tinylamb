@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_PIPELINE_PIPELINE_OPS_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_PIPELINE_PIPELINE_OPS_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -354,6 +355,9 @@ class ParallelTableScanSource final : public PipelineSource {
                                               uint32_t r0, size_t count,
                                               const uint32_t* rel_sel,
                                               DataChunk* dst) const;
+  [[nodiscard]] StatusOr<bool> TryFilterForBlock(
+      PipelineContext* ctx, const LSTablePageBlock& block, uint32_t r0,
+      size_t take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const;
@@ -414,6 +418,15 @@ class ParallelTableScanSource final : public PipelineSource {
     mutable std::atomic<size_t> eligible_rows{};
     mutable std::once_flag promote;
     mutable std::optional<LambProjectionStage::Bound> hot;
+    // One kernel per physical width for a single referenced column, including
+    // repeated operands. No cross-product of column representations.
+    struct ForBinding {
+      std::atomic<size_t> rows{};
+      std::once_flag promote;
+      std::optional<JitInt64Kernels> kernel;
+    };
+    mutable std::array<ForBinding, 4> compressed;
+    const JitInt64Kernels* ForWidth(uint8_t width, size_t rows) const;
   };
   std::variant<std::monostate, ScanPredicate, BytecodeProgram>
       row_filter_batch_;

@@ -4337,6 +4337,16 @@ Status FlushDirGroup(BufferedSeqWriter& w, std::vector<page_id_t>& pids,
   return Status::kSuccess;
 }
 
+// Byte deltas borrow the pinned mapping. Width zero carries the value in
+// the directory and is independent of byte order.
+bool PreserveFor(const Meta& m, bool mapped) {
+  return m.type == ValueType::kInt64 && !m.is_unsigned &&
+         m.encoding == Enc::kFor &&
+         (m.for_width == 0 ||
+          (mapped && kIsLittleEndian &&
+           (m.for_width == 1 || m.for_width == 2 || m.for_width == 4)));
+}
+
 struct BlockStorageLayout {
   bool is_64{false}, compact_numeric{false}, mapped_varchar{false};
   uint64_t null_heap{0}, vc_heap{0}, mapped{0};
@@ -4411,7 +4421,7 @@ Status DecodeIntoStoreBlock(const StreamReader& sr, const Meta& m, uint32_t rc,
       .ext_codes = ext_c,
   };
   RETURN_IF_FAIL(DecodeFullColumnCore(sr, o, alt_n, alt_a));
-  dc->dict = dict;
+  dc->dict = m.encoding == Enc::kFor ? nullptr : dict;
   if (!need_int && (m.encoding == Enc::kConstNull ||
                     (m.encoding == Enc::kFor && m.for_width == 0))) {
     dc->for_width = 0;
@@ -4428,6 +4438,7 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
   const ValueType t = col_types_[col];
   const bool dict_act = (dict_kinds_[col] == TlcsDictKind::kCompleteNarrow);
   const bool numeric = IsIntLikeType(t) || t == ValueType::kDouble;
+  bool packed = !dict_act;
   uint64_t null_heap = 0, vc_heap = 0;
   for (const auto& g : groups) {
     for (const auto& blk : g->blocks) {
@@ -4436,6 +4447,7 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
       }
       const auto info = InspectBlockLayout(blk.columns[col], blk.row_count,
                                            using_mmap, dict_act);
+      packed = packed && PreserveFor(blk.columns[col], using_mmap);
       null_heap += info.null_heap;
       vc_heap += info.vc_heap;
       plan.mapped_bytes += info.mapped;
@@ -4443,9 +4455,8 @@ TlcsFile::ColumnDecodePlan TlcsFile::PlanColumnDecode(
   }
   plan.heap_bytes = null_heap;
   if (numeric) {
-    plan.need_int_vec = true;
-    plan.zero_copy_64 = false;
-    plan.heap_bytes += total_rows_ * sizeof(int64_t);
+    plan.need_int_vec = !packed;
+    if (!packed) plan.heap_bytes += total_rows_ * sizeof(int64_t);
   } else {
     plan.heap_bytes += vc_heap;
   }
@@ -4618,12 +4629,12 @@ bool ProveInt64BitsetUnique(uint64_t total_rows, int64_t min_int,
   const auto base_u = static_cast<uint64_t>(min_int);
   for (size_t bi = 0; bi < blocks.size(); ++bi) {
     const uint32_t n = row_counts[bi];
-    const int64_t* cells = blocks[bi].int_cells.data();
-    if (cells == nullptr && n > 0) {
+    const auto& block = blocks[bi];
+    if (block.int_cells.empty() &&
+        (block.dict || block.for_bytes.size() < size_t{n} * block.for_width))
       return false;
-    }
     for (uint32_t r = 0; r < n; ++r) {
-      const uint64_t off = static_cast<uint64_t>(cells[r]) - base_u;
+      const uint64_t off = static_cast<uint64_t>(block.IntAt(r)) - base_u;
       if (off > span) {
         return false;
       }
@@ -4887,7 +4898,8 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
   const auto info =
       InspectBlockLayout(m, bm.row_count, um, entry.dictionary.active);
   const bool need_int_vec =
-      (IsIntLikeType(m.type) || m.type == ValueType::kDouble) && !info.is_64;
+      (IsIntLikeType(m.type) || m.type == ValueType::kDouble) && !info.is_64 &&
+      !PreserveFor(m, um);
 
   auto lazy = std::make_unique<LSTableLazyDecodedBlock>();
   if (block_idx < entry.blocks.size()) {

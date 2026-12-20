@@ -87,6 +87,10 @@ class JitInt64Kernels {
   [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter);
+  // All predicate inputs name the same signed INT64 column. Width is
+  // the native-endian unsigned delta size in bytes (0 = constant, 1, 2, 4).
+  static std::optional<JitInt64Kernels> CompileForSelection(
+      const LambScalar& predicate, uint8_t width);
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr);
   static std::optional<JitInt64Kernels> CompileStage(
@@ -103,6 +107,13 @@ class JitInt64Kernels {
                                       const int64_t* literals,
                                       const uint32_t* selection, uint64_t count,
                                       uint32_t* logical_rows) const noexcept;
+  // Dense slice. Deltas may be unaligned and nulls is an optional array
+  // of one byte per row. Ordinals are relative to the supplied slice.
+  [[nodiscard]] uint64_t RunForSelection(const void* deltas,
+                                         const uint8_t* nulls, int64_t base,
+                                         uint64_t count,
+                                         const int64_t* literals,
+                                         uint32_t* logical) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,

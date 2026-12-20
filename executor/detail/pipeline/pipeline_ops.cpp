@@ -1750,6 +1750,22 @@ ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
   return hot ? *hot : cold;
 }
 
+const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::ForWidth(
+    uint8_t width, size_t rows) const {
+  if (!JitInt64Kernels::Available()) return nullptr;
+  // Validated block widths 0, 1, 2 and 4 map to slots 0 through 3.
+  auto& binding = compressed[std::bit_width(width)];
+  if (binding.rows.load(std::memory_order_relaxed) < threshold) {
+    const auto before = binding.rows.fetch_add(rows, std::memory_order_relaxed);
+    if (before < threshold && rows < threshold - before) return nullptr;
+  }
+  std::call_once(binding.promote, [&] {
+    binding.kernel =
+        JitInt64Kernels::CompileForSelection(cold.stage.program, width);
+  });
+  return binding.kernel ? &*binding.kernel : nullptr;
+}
+
 void ParallelTableScanSource::SetRowFilter(
     std::vector<Expression> conjuncts,
     relational_detail::CompiledScanFilter filter,
@@ -2667,6 +2683,43 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
                                       dst);
 }
 
+StatusOr<bool> ParallelTableScanSource::TryFilterForBlock(
+    PipelineContext* ctx, const LSTablePageBlock& block, uint32_t r0,
+    size_t take, std::vector<uint32_t>* out_sel) const {
+  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
+  if (!predicate || HasRuntimeFilters() || !take) return false;
+  const auto& inputs = predicate->cold.stage.inputs;
+  if (inputs.empty() || !std::ranges::all_of(inputs, [&](size_t col) {
+        return col == inputs.front();
+      }))
+    return false;
+  // CanUseLSTableFastPath checked projection, null bytes, delta extent and
+  // constant bounds. Only the current slice belongs to this worker.
+  const auto& cb = block.columns[TableColumnSlot(inputs.front())];
+  if (cb.type != ValueType::kInt64 || !cb.int_cells.empty() || cb.dict ||
+      (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
+       cb.for_width != 4))
+    return false;
+  const auto* kernel = predicate->ForWidth(cb.for_width, take);
+  if (!kernel) return false;
+  RETURN_IF_FAIL(ctx->CheckCancelled());
+  out_sel->resize(take);
+  const auto count = kernel->RunForSelection(
+      cb.for_width ? cb.for_bytes.data() + size_t{r0} * cb.for_width : nullptr,
+      cb.has_null ? cb.Nulls().data() + r0 : nullptr, cb.for_base, take,
+      predicate->cold.literals.data(), out_sel->data());
+  RETURN_IF_FAIL(ctx->CheckCancelled());
+  if (count > take) {
+    // Nothing has been emitted or advanced. Replay with the ordinary
+    // evaluator so that overflow and short-circuit semantics are preserved.
+    out_sel->clear();
+    return false;
+  }
+  out_sel->resize(count);
+  ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
 bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
     std::vector<uint32_t>* out_sel) const {
@@ -2791,6 +2844,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         static_cast<__int128>(cb.for_base) +
         static_cast<__int128>(std::numeric_limits<T>::max());
     if (max_val > static_cast<__int128>(std::numeric_limits<int64_t>::max()) ||
+        reinterpret_cast<uintptr_t>(cb.for_bytes.data()) % alignof(T) != 0 ||
         cb.for_bytes.size() < (static_cast<size_t>(r0) + take) * sizeof(T)) {
       return 0;  // fallback to materialize
     }
@@ -2800,6 +2854,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       const bool all_true = (op == BO::kNotEquals || op == BO::kGreaterThan ||
                              op == BO::kGreaterThanEquals);
       if (!all_true) {
+        first = false;
         out_sel->clear();
         return 1;
       }
@@ -2810,6 +2865,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       const bool all_true = (op == BO::kNotEquals || op == BO::kLessThan ||
                              op == BO::kLessThanEquals);
       if (!all_true) {
+        first = false;
         out_sel->clear();
         return 1;
       }
@@ -3368,9 +3424,17 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     }
     const auto avail =
         static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
-    const size_t direct_take = std::min(avail, chunk_cap);
-    if (TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor, direct_take,
-                                    &w.filter_sel)) {
+    size_t direct_take = std::min(avail, chunk_cap);
+    bool direct = TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor,
+                                              direct_take, &w.filter_sel);
+    if (!direct) {
+      direct_take = std::min(direct_take, remaining);
+      ASSIGN_OR_RETURN(bool, compressed,
+                       TryFilterForBlock(ctx, blk, w.lstable_row_cursor,
+                                         direct_take, &w.filter_sel));
+      direct = compressed;
+    }
+    if (direct) {
       const size_t sel_n = w.filter_sel.size();
       if (sel_n <= chunk_cap - out->Size()) {
         if (sel_n > 0) {

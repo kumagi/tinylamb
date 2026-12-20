@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <span>
@@ -1064,6 +1065,88 @@ TEST(JitTest,
   EXPECT_EQ(kernel->RunSelection(&column, &zero, rows.data(),
                                  uint64_t{UINT32_MAX} + 1, output.data()),
             UINT64_MAX);
+}
+
+TEST(JitTest, ForSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
+  auto predicate = PredicateStage(BinaryOperation::kGreaterThan);
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, 3));
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, 8));
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(AffineStage(), 1));
+  auto floating = predicate;
+  floating.code.front().type = ValueType::kDouble;
+  EXPECT_FALSE(JitInt64Kernels::CompileForSelection(floating, 1));
+  if (!JitInt64Kernels::Available()) {
+    EXPECT_FALSE(JitInt64Kernels::CompileForSelection(predicate, 0));
+    return;
+  }
+  auto flat = JitInt64Kernels::CompileSelection(predicate);
+  ASSERT_TRUE(flat);
+  const int64_t threshold = 0;
+  const uint8_t nulls[] = {0, 0, 255, 0};
+  uint32_t rows[5]{0, 0, 0, 0, UINT32_MAX};
+
+  for (uint8_t width : {0, 1, 2, 4}) {
+    SCOPED_TRACE(unsigned(width));
+    auto kernel = JitInt64Kernels::CompileForSelection(predicate, width);
+    ASSERT_TRUE(kernel);
+    // An unaligned slice of deltas {0, max, max, 0} in every byte order.
+    alignas(4) uint8_t bytes[17]{};
+    std::memset(bytes + 1 + width, 255, 2 * width);
+    const void* deltas = width ? bytes + 1 : nullptr;
+    const auto n =
+        kernel->RunForSelection(deltas, nulls, -1, 4, &threshold, rows);
+
+    ASSERT_EQ(n, width ? 1U : 0U);
+    if (n) EXPECT_EQ(rows[0], 1U);
+    // With base INT64_MAX each nonzero delta wraps into negative territory.
+    const auto m = kernel->RunForSelection(deltas, nullptr, INT64_MAX, 4,
+                                           &threshold, rows);
+    ASSERT_EQ(m, width ? 2U : 4U);
+    EXPECT_EQ(rows[0], 0U);
+    EXPECT_EQ(rows[m - 1], 3U);
+    EXPECT_EQ(rows[4], UINT32_MAX);
+    EXPECT_EQ(kernel->RunForSelection(nullptr, nullptr, 0, 0, nullptr, nullptr),
+              0U);
+    EXPECT_EQ(
+        kernel->RunForSelection(deltas, nullptr, 0, uint64_t{UINT32_MAX} + 1,
+                                &threshold, rows),
+        UINT64_MAX);
+  }
+  const int64_t data[] = {1, -1};
+  const LambScalar::Input input{data, nullptr};
+  ASSERT_EQ(flat->RunSelection(&input, &threshold, nullptr, 2, rows), 1U);
+  EXPECT_EQ(rows[0], 0U);
+  EXPECT_EQ(flat->RunForSelection(nullptr, nullptr, 1, 2, &threshold, rows),
+            UINT64_MAX);
+}
+
+TEST(JitTest, ForSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
+  using enum LambScalar::Kind;
+  // x + x > limit
+  const LambScalar predicate{{{kInput, 0},
+                              {kInput, 1},
+                              {kBinary, 0, 1, BinaryOperation::kAdd},
+                              {kLiteral, 0},
+                              {kBinary, 2, 3, BinaryOperation::kGreaterThan}}};
+  auto kernel = JitInt64Kernels::CompileForSelection(predicate, 1);
+  if (!kernel) {
+    ASSERT_FALSE(JitInt64Kernels::Available());
+    return;
+  }
+  const uint8_t deltas[] = {0, 1, 0};
+  const uint8_t nulls[] = {0, 1, 0};
+  int64_t limit = INT64_MAX - 2;
+  uint32_t rows[3]{};
+  constexpr int64_t base = INT64_MAX / 2;
+
+  ASSERT_EQ(kernel->RunForSelection(deltas, nulls, base, 3, &limit, rows), 2U);
+  EXPECT_EQ(rows[0], 0U);
+  EXPECT_EQ(rows[1], 2U);
+  EXPECT_EQ(kernel->RunForSelection(deltas, nullptr, base, 3, &limit, rows),
+            UINT64_MAX);
+  limit = 0;
+  ASSERT_EQ(kernel->RunForSelection(deltas, nullptr, 0, 3, &limit, rows), 1U);
+  EXPECT_EQ(rows[0], 1U);
 }
 
 TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {

@@ -331,6 +331,7 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.native_stages = native_stages;
   m.interpreted_stages = interpreted_stages;
+  m.lamb_for_jit_batches = lamb_for_jit_batches.load(std::memory_order_relaxed);
   m.lamb_select_jit_batches =
       lamb_select_jit_batches.load(std::memory_order_relaxed);
   m.lamb_project_jit_batches =
@@ -2414,6 +2415,7 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << "B grant_wait_ms=" << m.grant_wait_ms
       << " llvm_stages=" << m.native_stages
       << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
+      << " lamb_for_jit_batches=" << m.lamb_for_jit_batches
       << " lamb_project_jit_batches=" << m.lamb_project_jit_batches
       << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
       << " lamb_agg_batches=" << m.lamb_agg_batches
@@ -2508,6 +2510,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << "B grant_wait_ms=" << m.grant_wait_ms
          << " llvm_stages=" << m.native_stages
          << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
+         << " lamb_for_jit_batches=" << m.lamb_for_jit_batches
          << " lamb_project_jit_batches=" << m.lamb_project_jit_batches
          << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
          << " lamb_agg_batches=" << m.lamb_agg_batches

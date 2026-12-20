@@ -2436,6 +2436,93 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(reader.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3aTest, WorkerScanEvaluatesArithmeticOnProjectedForColumns) {
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "for");
+  ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_for_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("k0", ValueType::kInt64), Column("k1", ValueType::kInt64),
+            Column("k2", ValueType::kInt64), Column("k4", ValueType::kInt64),
+            Column("id", ValueType::kInt64)});
+  {
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (int64_t i = 0; i < 257; ++i) {
+      const auto key = [i](int64_t lo, int64_t hi) {
+        if (i % 7 == 0) return Value();
+        return Value(i % 4 == 0 ? hi : lo);
+      };
+      // Exercise unsigned offsets above the sign bit of each packed width.
+      const Row row({key(6, 6), key(5, 250), key(-9000, 50000),
+                     key(-1000000000, 1800000000),
+                     i % 13 ? Value(i) : Value()});
+      ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "t"));
+  const auto store = GetOrBuildLSTableStore(reader.txn_, table, true);
+  ASSERT_NE(store, nullptr);
+  ASSERT_EQ(store->blocks.size(), 1U);
+  constexpr std::array<uint8_t, 4> widths{0, 1, 2, 4};
+  for (slot_t col = 0; col < widths.size(); ++col) {
+    SCOPED_TRACE(static_cast<int>(widths[col]));
+    const auto& packed = store->blocks.front().columns[col];
+    ASSERT_TRUE(packed.int_cells.empty());
+    ASSERT_EQ(packed.for_width, widths[col]);
+    ASSERT_TRUE(packed.has_null);
+    const Schema projected("t", {schema.GetColumn(col), schema.GetColumn(4)});
+    const auto k = ColumnValueExp("k" + std::to_string(widths[col]));
+    using enum BinaryOperation;
+    std::vector<Expression> clauses{
+        BinaryExpressionExp(BinaryExpressionExp(k, kAdd, k), kGreaterThan,
+                            ConstantValueExp(Value(10)))};
+    auto filter = relational_detail::CompileScanFilter(clauses, projected);
+    auto programs = relational_detail::CompileWorkerFilter(filter, projected);
+    PipelineContext ctx(&reader, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&table, projected,
+                                 std::vector<slot_t>{col, 4});
+    scan.SetRowFilter(std::move(clauses), std::move(filter),
+                      std::move(programs));
+
+    std::vector<std::pair<RowPosition, Row>> expected, actual;
+    auto it = table.BeginFullScan(reader.txn_);
+    for (; it.IsValid(); ++it) {
+      const Row row = *it;
+      if (!row[col].IsNull() && row[col].AsInt64() + row[col].AsInt64() > 10)
+        expected.emplace_back(it.Position(), Row({row[col], row[4]}));
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    DataChunk batch;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextBatch(&ctx, &batch, 37));
+      if (!more) break;
+      ASSERT_LE(batch.Size(), 37U);
+      for (size_t r = 0; r < batch.Size(); ++r)
+        actual.emplace_back(batch.PositionAt(r), batch.RowAt(r));
+    }
+
+    ASSERT_FALSE(expected.empty());
+    EXPECT_EQ(actual, expected);
+    if (BytecodeEnabled() && JitInt64Kernels::Available()) {
+      EXPECT_GT(ctx.lamb_for_jit_batches.load(), 0U);
+    } else {
+      EXPECT_EQ(ctx.lamb_for_jit_batches.load(), 0U);
+    }
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 TEST(PipelineP3aTest, ParallelTlcsRangesSurviveResetAndPartialLastMorsel) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("tlcs_ranges_" + RandomString()));
