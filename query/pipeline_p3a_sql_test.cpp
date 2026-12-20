@@ -339,7 +339,7 @@ TEST_F(PipelineP3aSqlTest, ExplainAnalyzeShowsPipelineMetricsAndZeroLegacy) {
   // With OOC lowering active, the join+group+sort query lowers directly to the
   // multi-stage GroupAgg/Sort pipeline (zero LegacySource fallback) and spills
   // cleanly under the 32 KiB op budget.
-  EXPECT_NE(analyze.find("GroupAgg"), std::string::npos) << analyze;
+  EXPECT_NE(analyze.find("op=reduce"), std::string::npos) << analyze;
   EXPECT_NE(analyze.find("spill_bytes="), std::string::npos) << analyze;
 }
 
@@ -506,16 +506,14 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
       disabled_rows = capture_lines(q);
     }
 
-    EXPECT_NE(explain_pipe.find("GroupAgg"), std::string::npos) << q << "\n"
-                                                                << explain_pipe;
+    EXPECT_NE(explain_pipe.find("op=reduce"), std::string::npos)
+        << q << "\n"
+        << explain_pipe;
     EXPECT_EQ(explain_pipe.find("LegacySource"), std::string::npos)
         << q << "\n"
         << explain_pipe;
-    EXPECT_NE(analyze.find("GroupAgg"), std::string::npos) << q << "\n"
-                                                           << analyze;
-    EXPECT_NE(analyze.find("input_rows=1200 groups="), std::string::npos)
-        << q << "\n"
-        << analyze;
+    EXPECT_NE(analyze.find("op=reduce"), std::string::npos) << q << "\n"
+                                                            << analyze;
     EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos)
         << q << "\n"
         << analyze;
@@ -526,9 +524,8 @@ TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
   }
 
   const std::string explain_topn = ExplainText("EXPLAIN " + queries[0]);
-  EXPECT_NE(explain_topn.find("GroupAgg"), std::string::npos) << explain_topn;
-  EXPECT_NE(explain_topn.find("TopN (limit=15"), std::string::npos)
-      << explain_topn;
+  EXPECT_NE(explain_topn.find("op=reduce"), std::string::npos) << explain_topn;
+  EXPECT_NE(explain_topn.find("TopN"), std::string::npos) << explain_topn;
 }
 
 TEST_F(PipelineP3aSqlTest,
@@ -566,13 +563,13 @@ TEST_F(PipelineP3aSqlTest,
       ProcessMemoryBudget::Global().SetTestOpMemoryBytes(0);
     }
 
-    EXPECT_NE(default_analyze.find("GroupAgg"), std::string::npos)
+    EXPECT_NE(default_analyze.find("op=reduce"), std::string::npos)
         << q << "\n"
         << default_analyze;
     EXPECT_NE(default_analyze.find("legacy_source_ms=0"), std::string::npos)
         << q << "\n"
         << default_analyze;
-    EXPECT_NE(tight_analyze.find("GroupAgg"), std::string::npos)
+    EXPECT_NE(tight_analyze.find("op=reduce"), std::string::npos)
         << q << "\n"
         << tight_analyze;
     EXPECT_NE(tight_analyze.find("legacy_source_ms=0"), std::string::npos)

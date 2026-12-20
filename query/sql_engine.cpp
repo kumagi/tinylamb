@@ -2222,7 +2222,15 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  if (from_size < 1 || s.Qualify() || s.HasDistinctOn() || s.WithTies()) {
+  if (from_size < 1 || s.GroupBy().empty() || s.Qualify() ||
+      s.HasDistinctOn() || s.WithTies()) {
+    return false;
+  }
+  // Constant-only GROUP BY (e.g. GROUP BY () / GROUPING SETS (())) has
+  // grand-total empty-input semantics handled by the grouping-sets path.
+  if (rg::any_of(s.GroupBy(), [](const Expr& k) {
+        return !k || k->TouchedColumns().empty();
+      })) {
     return false;
   }
   if (s.HasLimit() && s.Limit() == 0) {

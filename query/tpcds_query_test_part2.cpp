@@ -20,9 +20,8 @@ TEST_F(TpcdsQueryTest, ExplainSeparatesHeuristicAndSelectedCore) {
   EXPECT_EQ(plan.find("Relational Physical Plan (heuristic estimate"),
             std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("Selected Cascades Core (FROM + WHERE)"),
-            std::string::npos)
-      << plan;
+  EXPECT_NE(plan.find("HashAggregate"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
   EXPECT_TRUE(plan.find("TopN") != std::string::npos ||
               plan.find("op=topn") != std::string::npos)
       << plan;
