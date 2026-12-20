@@ -630,9 +630,8 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
 }
 
 TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
-  if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
-      JitDefaultThresholdRows() > 1000000)
-    GTEST_SKIP();
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -661,14 +660,10 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   ProjectOp project(outputs, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk warm(schema), input(schema), out;
-  bool exhausted = false;
-  for (size_t i = 0; i < kDefaultVectorSize; ++i)
-    warm.Append(Row({Value(2), Value(3)}));
-  for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
-    ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
   input.Append(Row({Value(), Value(8)}));
   input.Append(Row({Value(-3), Value(-4)}));
   input.Append(Row({Value(0), Value(8)}));
+  input.SetPositionAt(1, RowPosition(9, 2));
   input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
 
   ASSIGN_OR_ASSERT_FAIL(bool, ran,
@@ -678,7 +673,93 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
   ASSERT_EQ(out.Size(), 2U);
   EXPECT_EQ(out.RowAt(0), Row({Value(12), Value(13)}));
   EXPECT_EQ(out.RowAt(1), out.RowAt(0));
-  EXPECT_EQ(select.FusedJitBatches(), 1U);
+  EXPECT_EQ(out.PositionAt(1), RowPosition(9, 2));
+  EXPECT_EQ(select.FusedJitBatches(), 0U);
+  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), 0U);
+  const auto observed = select.ObservedRows();
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(observed->input, 4U);
+  EXPECT_EQ(observed->output, 2U);
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, small, coord.AcquireGrant(1));
+  PipelineContext tight(nullptr, std::move(small));
+  ASSIGN_OR_ASSERT_FAIL(bool, admitted,
+                        select.TrySelectProject(&tight, input, project, &out));
+  EXPECT_FALSE(admitted);
+  EXPECT_EQ(tight.grant.UsedBytes(), 0U);
+
+  DataChunk bad(schema);
+  bad.Append(Row({Value(INT64_MAX), Value(1)}));
+  bad.Append(Row({Value(INT64_MAX), Value(2)}));
+  ASSIGN_OR_ASSERT_FAIL(bool, committed,
+                        select.TrySelectProject(&ctx, bad, project, &out));
+  EXPECT_FALSE(committed);
+  ASSERT_EQ(out.Size(), 2U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(12), Value(13)}));
+  EXPECT_EQ(select.ObservedRows()->input, 4U);
+  EXPECT_EQ(select.ObservedRows()->output, 2U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+  bool exhausted = false;
+  for (size_t i = 0; i < kDefaultVectorSize; ++i)
+    warm.Append(Row({Value(2), Value(3)}));
+  for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+    ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+  ASSIGN_OR_ASSERT_FAIL(bool, again,
+                        select.TrySelectProject(&ctx, input, project, &out));
+  ASSERT_TRUE(again);
+  ASSERT_EQ(out.Size(), 2U);
+  EXPECT_EQ(out.RowAt(1), Row({Value(12), Value(13)}));
+  EXPECT_EQ(select.FusedJitBatches(), JitInt64Kernels::Available() ? 1U : 0U);
+}
+
+TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("c", ValueType::kInt64)});
+  auto product = BinaryExpressionExp(ColumnValueExp("t.a"), kMultiply,
+                                     ColumnValueExp("t.b"));
+  auto predicate =
+      BinaryExpressionExp(product, kGreaterThan, ConstantValueExp(Value(0)));
+  auto remainder = FunctionCallExp("mod", {product, ColumnValueExp("t.c")});
+  std::vector<NamedExpression> outputs{{"r", remainder}};
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(2), Value(3), Value(1)})});
+  auto filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  auto select = std::make_shared<FilterOp>(
+      predicate, schema, LambFilterStage::Match(predicate, schema),
+      FilterOp::Estimate{*stage->filter_origin, 2, 1});
+  auto project = std::make_shared<ProjectOp>(outputs, schema,
+                                             std::span<const uint8_t>{}, stage);
+  std::vector<std::shared_ptr<PipelineOperator>> ops{select, project};
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), scratch;
+  input.Append(Row({Value(2), Value(3), Value(0)}));
+  input.Append(Row({Value(INT64_MAX), Value(2), Value(1)}));
+  const auto first = remainder->TryEvaluate(input.RowAt(0), schema);
+  const auto second = predicate->TryEvaluate(input.RowAt(1), schema);
+  ASSERT_FALSE(first.HasValue());
+  ASSERT_FALSE(second.HasValue());
+  ASSERT_TRUE(first.GetStatus().GetCode() != second.GetStatus().GetCode() ||
+              first.GetStatus().GetMessage() !=
+                  second.GetStatus().GetMessage());
+  bool exhausted = false;
+
+  const auto status =
+      ApplyOperatorChain(&ctx, ops, &input, &scratch, &exhausted);
+
+  EXPECT_EQ(status.GetCode(), second.GetStatus().GetCode());
+  EXPECT_EQ(status.GetMessage(), second.GetStatus().GetMessage());
+  EXPECT_EQ(select->FusedJitBatches(), 0U);
 }
 
 TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {

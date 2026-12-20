@@ -718,7 +718,7 @@ class ProjectOp final : public PipelineOperator {
   Projection* EnsureProjection();
   StatusOr<bool> TryRunStage(PipelineContext* ctx, const DataChunk& input,
                              DataChunk* output, DataChunk* owned,
-                             FilterOp* filter);
+                             FilterOp* filter, bool native = true);
   Status EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                          DataChunk* output, DataChunk* owned);
   Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,

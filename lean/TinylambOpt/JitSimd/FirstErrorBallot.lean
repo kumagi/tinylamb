@@ -444,6 +444,83 @@ theorem caught_failure :
     project (.ok true : Except Nat Bool) (.ok 0 : Except Nat Nat) Except.ok =
       .ok (some 0) := ⟨rfl, rfl⟩
 
+/-! The speculative interpreter publishes only complete batches. Here E
+represents replayable SQL errors. Cancellation and resource errors bypass
+this rule and must be propagated immediately. -/
+namespace Batch
+
+variable {Row Out Err : Type}
+
+def selectRows (test : Row → Except Err Bool) : List Row → Except Err (List Row)
+  | [] => .ok []
+  | row :: rows => (test row).bind fun keep =>
+    (selectRows test rows).map fun rest => if keep then row :: rest else rest
+
+def projectRows (emit : Row → Except Err Out) : List Row → Except Err (List Out)
+  | [] => .ok []
+  | row :: rows => (emit row).bind fun value =>
+    (projectRows emit rows).map fun rest => value :: rest
+
+def attempt (test : Row → Except Err Bool) (emit : Row → Except Err Out) :
+    List Row → Option (List Out)
+  | [] => some []
+  | row :: rows =>
+    match test row with
+    | .error _ => none
+    | .ok false => attempt test emit rows
+    | .ok true =>
+      match emit row with
+      | .error _ => none
+      | .ok value => (attempt test emit rows).map (value :: ·)
+
+/-- Successful fused execution produces the same selected sequence and
+output values, including repeated logical rows. -/
+theorem published (test : Row → Except Err Bool) (emit : Row → Except Err Out)
+    (rows : List Row) (out : List Out) (ok : attempt test emit rows = some out) :
+    ∃ kept, selectRows test rows = .ok kept ∧ projectRows emit kept = .ok out := by
+  induction rows generalizing out with
+  | nil =>
+    simp [attempt] at ok
+    subst out
+    exact ⟨[], rfl, rfl⟩
+  | cons row rows ih =>
+    cases ht : test row with
+    | error => simp [attempt, ht] at ok
+    | ok keep =>
+      cases keep with
+      | false =>
+        rw [attempt, ht] at ok
+        obtain ⟨kept, hs, hp⟩ := ih out ok
+        exact ⟨kept, by rw [selectRows, ht, hs]; rfl, hp⟩
+      | true =>
+        cases he : emit row with
+        | error => simp [attempt, ht, he] at ok
+        | ok value =>
+          cases tail : attempt test emit rows with
+          | none => simp [attempt, ht, he, tail] at ok
+          | some rest =>
+            simp [attempt, ht, he, tail] at ok
+            subst out
+            obtain ⟨kept, hs, hp⟩ := ih rest tail
+            exact ⟨row :: kept, by rw [selectRows, ht, hs]; rfl,
+              by rw [projectRows, he, hp]; rfl⟩
+
+theorem commit_or_replay (test : Row → Except Err Bool)
+    (emit : Row → Except Err Out) (rows : List Row) :
+    let reference := (selectRows test rows).bind (projectRows emit)
+    (match attempt test emit rows with
+      | none => reference
+      | some out => Except.ok out) = reference := by
+  dsimp only
+  cases h : attempt test emit rows with
+  | none => rfl
+  | some out =>
+    obtain ⟨kept, hs, hp⟩ := published test emit rows out h
+    rw [hs]
+    exact hp.symm
+
+end Batch
+
 end PassingRows
 
 end TinylambOpt.FirstErrorBallot
