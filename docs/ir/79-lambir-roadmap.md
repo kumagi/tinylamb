@@ -163,7 +163,7 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 
 全作業で既存の OOC sink/source を拡張する。予約、取消、期限、退避、復帰、失敗後の解放を同じ契約で扱い、状態更新後のバッチを先頭から再実行しない。
 
-**W3.1 の状態共有**。同じ符号付き INT64 列の単純な SUM と AVG を compact 集約の一つの更新に束縛した。出力順に依存せず、SUM の範囲検査と AVG の一度の丸めは個別に行う。[LN-14](78-verification.md) で部分状態の共有条件を確認した。compact の部分状態は更新単位で一度だけ直列化する。[SpillMergesSharedAndDemotedPartialLayouts](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で通常集約へ移行した後の退避行との混在を検査する。葉の汎用集約表では引き続き出力ごとに復元しており、状態共有の維持と行変換の撤去は残っている。
+**W3.1 の状態共有**。同じ符号付き INT64 列の単純な SUM と AVG を compact 集約の一つの更新に束縛した。出力順に依存せず、SUM の範囲検査と AVG の一度の丸めは個別に行う。[LN-14](78-verification.md) で部分状態の共有条件を確認した。compact の部分状態は更新単位で一度だけ直列化する。[SpillMergesSharedAndDemotedPartialLayouts](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で通常集約へ移行した後の退避行との混在を検査する。全ワーカーが compact 形式を保った場合は復元先でも共有する。[SharedStateRestoresAcrossSkewSortRuns](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で偏ったキーの外部ソートと共有状態数を確認する。汎用形式との混在時は出力ごとに復元する。行変換の撤去は残っている。
 
 ### Wave 4　LLVM 生成、圧縮列とメモリ階層（P3b、P4d、P5a〜P5d、P6）
 

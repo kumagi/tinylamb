@@ -1756,6 +1756,42 @@ Status Acc::Add(const Value& value) {
   return TryApplyCore(value);
 }
 
+StatusOr<Value> Acc::TryFinishTotal(AT t) const {
+  if (!OneOf(t, kAvg, kSum) || !OneOf(core_type_, kAvg, kSum))
+    return InvalidArg("SUM/AVG requires an additive transition");
+  if (count == 0) {
+    return Value();
+  }
+  if (t == kAvg) {
+    if (!total_is_numeric) {
+      if (!total) return Value(FinalizeInt128Avg(int_total, count));
+      if (!int_total) return Value(Rounded() / static_cast<double>(count));
+      // A mixed group can carry both kinds of partials. Preserve the
+      // integer bits through cancellation without consuming reusable state.
+      auto mixed = *total;
+      AddInt128ToExactSum(mixed, int_total);
+      return Value(mixed.Round() / static_cast<double>(count));
+    }
+    ASSIGN_OR_RETURN(
+        Numeric128, avg,
+        Numeric128::Divide(numeric_total, Numeric128::FromInt64(count, 0)));
+    return Value::Numeric(avg);
+  }
+  if (total_is_numeric) {
+    return Value::Numeric(numeric_total);
+  }
+  if (!total_is_double && (sum_is_uint64 || !total)) {
+    if (sum_is_uint64)
+      return Value(static_cast<int64_t>(int_total)).WithUnsigned();
+    return FinalizeInt64Sum(int_total);
+  }
+  const double res = SumAsDouble(*this);
+  if (!sum_saw_infinite_input_ && std::isinf(res)) {
+    return OverflowErr("SUM overflow: result is infinite");
+  }
+  return Value(res);
+}
+
 StatusOr<Value> Acc::TryFinish() {
   if (cold_ && cold_->buffer_) {
     if (expression == nullptr) {
@@ -1800,39 +1836,7 @@ StatusOr<Value> Acc::TryFinish() {
   }
 
   const AT t = expression->GetType();
-  if (OneOf(t, kAvg, kSum)) {
-    if (count == 0) {
-      return Value();
-    }
-    if (t == kAvg) {
-      if (!total_is_numeric) {
-        if (!total) return Value(FinalizeInt128Avg(int_total, count));
-        if (!int_total) return Value(Rounded() / static_cast<double>(count));
-        // A mixed group can carry both kinds of partials. Preserve the
-        // integer bits through cancellation without consuming reusable state.
-        auto mixed = *total;
-        AddInt128ToExactSum(mixed, int_total);
-        return Value(mixed.Round() / static_cast<double>(count));
-      }
-      ASSIGN_OR_RETURN(
-          Numeric128, avg,
-          Numeric128::Divide(numeric_total, Numeric128::FromInt64(count, 0)));
-      return Value::Numeric(avg);
-    }
-    if (total_is_numeric) {
-      return Value::Numeric(numeric_total);
-    }
-    if (!total_is_double && (sum_is_uint64 || !total)) {
-      if (sum_is_uint64)
-        return Value(static_cast<int64_t>(int_total)).WithUnsigned();
-      return FinalizeInt64Sum(int_total);
-    }
-    const double res = SumAsDouble(*this);
-    if (!sum_saw_infinite_input_ && std::isinf(res)) {
-      return OverflowErr("SUM overflow: result is infinite");
-    }
-    return Value(res);
-  }
+  if (OneOf(t, kAvg, kSum)) return TryFinishTotal(t);
   return OneOf(t, kCount, kCountIf, kRegrCount) ? Value(count)
          : OneOf(t, kMin, kMax) ? (saw_nan_ ? Value(kNaN) : extreme)
          : OneOf(t, kLogicalAnd, kLogicalOr)

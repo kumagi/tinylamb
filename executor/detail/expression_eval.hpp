@@ -201,6 +201,8 @@ struct AggregateAccumulator {
   bool InsertDistinctValue(Value canonical);
   Status Add(AggregateInput input);
   StatusOr<Value> TryFinish();
+  // SUM and AVG can read the same merged transition in either output order.
+  [[nodiscard]] StatusOr<Value> TryFinishTotal(AggregationType output) const;
   [[nodiscard]] bool IsDone() const;
 
   [[nodiscard]] size_t ApproxDistinctRetainedBytesForTest() const noexcept;

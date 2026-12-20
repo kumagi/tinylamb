@@ -991,6 +991,32 @@ Status EvalDistinctChild(const Expression& child, std::optional<slot_t> slot,
   return indices;
 }
 
+StatusOr<Row> FinishGroup(PipelineGroupTable& table, size_t group,
+                          std::span<const AggregateExpression* const> outputs,
+                          std::span<const size_t> slots) {
+  const Row& key = table.Key(group);
+  std::vector<Value> values;
+  values.reserve(key.values_.size() + outputs.size());
+  for (const Value& value : key.values_) {
+    values.push_back(value);
+  }
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (outputs[i] == nullptr) {
+      values.emplace_back();
+      continue;
+    }
+    const size_t slot = slots.empty() ? i : slots[i];
+    ASSIGN_OR_RETURN(AggAcc*, state, table.StateFor(group, slot));
+    const auto kind = outputs[i]->GetType();
+    ASSIGN_OR_RETURN(Value, finished,
+                     !slots.empty() && (kind == AT::kSum || kind == AT::kAvg)
+                         ? state->TryFinishTotal(kind)
+                         : state->TryFinish());
+    values.push_back(std::move(finished));
+  }
+  return Row(std::move(values));
+}
+
 // Streams finished aggregate rows lazily from PartitionLeafSet one leaf at a
 // time so working memory stays <= B_op throughout Finalize -> NextBatch.
 class
@@ -1007,8 +1033,8 @@ class
       std::vector<const AggregateExpression*> aggregates,
       Expression having_predicate, std::vector<Expression> having_conjuncts,
       std::optional<size_t> output_limit, bool partial_mode,
-      std::shared_ptr<const StateBindings> layout, bool has_collection_agg,
-      std::optional<slot_t> single_distinct_child_slot,
+      std::shared_ptr<const StateBindings> layout, bool compact_only,
+      bool has_collection_agg, std::optional<slot_t> single_distinct_child_slot,
       std::vector<size_t> shared_distinct_agg_indices,
       std::vector<std::shared_ptr<AggregateExpression>> skew_strip_aggregates,
       size_t budget_bytes, QueryMemoryGrant* grant,
@@ -1036,6 +1062,17 @@ class
         consumer_guard_(std::move(consumer_guard)),
         label_(std::move(label)),
         output_groups_(std::move(output_groups)) {
+    // Compact workers never promote a demoted table back to compact. When
+    // every producer retained that layout, allocate, charge and merge one
+    // accumulator per physical update. Mixed leaves need independent states.
+    if (partial_mode_ && compact_only && layout_ &&
+        layout_->updates.size() < aggregates_.size()) {
+      outputs_ = std::move(aggregates_);
+      aggregates_.clear();
+      aggregates_.reserve(layout_->updates.size());
+      for (size_t output : layout_->updates)
+        aggregates_.push_back(outputs_[output]);
+    }
     shapes_.resize(aggregates_.size());
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] != nullptr) {
@@ -1105,7 +1142,7 @@ class
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
           ASSIGN_OR_RETURN(Row, finished,
-                           active_table_->Finish(active_table_cursor_++));
+                           FinishLeaf(*active_table_, active_table_cursor_++));
           RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(finished)).GetStatus());
         }
         if (active_table_cursor_ >= active_table_->size() || LimitReached()) {
@@ -1232,9 +1269,17 @@ class
     return false;
   }
 
-  [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] std::string Describe() const override {
+    if (outputs_.empty()) return label_;
+    return label_ + " [restore_states=" + std::to_string(aggregates_.size()) +
+           "/" + std::to_string(outputs_.size()) + "]";
+  }
 
  private:
+  StatusOr<Row> FinishLeaf(PipelineGroupTable& table, size_t group) const {
+    if (outputs_.empty()) return table.Finish(group);
+    return FinishGroup(table, group, outputs_, layout_->states);
+  }
   [[nodiscard]] bool LimitReached() const noexcept {
     return output_limit_.has_value() && emitted_groups_ >= *output_limit_;
   }
@@ -1917,7 +1962,7 @@ class
       ASSIGN_OR_RETURN(bool, has, skew_sorter_->NextRow(&sorted_row));
       if (!has) {
         if (skew_table_ != nullptr && !skew_table_->empty()) {
-          ASSIGN_OR_RETURN(Row, fin, skew_table_->Finish(0));
+          ASSIGN_OR_RETURN(Row, fin, FinishLeaf(*skew_table_, 0));
           RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(fin)).GetStatus());
         }
         skew_table_.reset();
@@ -1946,7 +1991,7 @@ class
         // group's state is resident regardless of partition skew. Per-group
         // bytes are O(1) on the stripped-distinct path and budget-guarded
         // (kTooBigData) for collection/distinct-state aggregates below.
-        ASSIGN_OR_RETURN(Row, fin, skew_table_->Finish(0));
+        ASSIGN_OR_RETURN(Row, fin, FinishLeaf(*skew_table_, 0));
         RETURN_IF_FAIL(TryEmitGroupRow(out, std::move(fin)).GetStatus());
         skew_table_.reset();
         have_active_skew_key_ = false;
@@ -2042,7 +2087,7 @@ class
   std::vector<Expression> group_keys_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<Expression> aggregate_owners_;
-  std::vector<const AggregateExpression*> aggregates_;
+  std::vector<const AggregateExpression*> aggregates_, outputs_;
   Expression having_predicate_;
   std::vector<Expression> having_conjuncts_;
   std::optional<size_t> output_limit_;
@@ -2292,22 +2337,7 @@ StatusOr<Row> PipelineGroupTable::Finish(size_t group) {
     return StatusError(SC::kInvalidArgument,
                        "aggregate group index out of range");
   }
-  const Row& key = Key(group);
-  std::vector<Value> values;
-  values.reserve(key.values_.size() + AggregateCount());
-  for (const Value& value : key.values_) {
-    values.push_back(value);
-  }
-  for (size_t i = 0; i < AggregateCount(); ++i) {
-    if ((*aggregates_)[i] == nullptr) {
-      values.emplace_back();
-      continue;
-    }
-    ASSIGN_OR_RETURN(AggAcc*, state, StateFor(group, i));
-    ASSIGN_OR_RETURN(Value, finished, state->TryFinish());
-    values.push_back(std::move(finished));
-  }
-  return Row(std::move(values));
+  return FinishGroup(*this, group, *aggregates_, {});
 }
 
 void PipelineGroupTable::Clear() {
@@ -6280,7 +6310,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     }
   });
   auto make_leaf_source =
-      [&](PartitionLeafSet leaves) -> std::shared_ptr<PipelineSource> {
+      [&](PartitionLeafSet leaves,
+          bool compact_only) -> std::shared_ptr<PipelineSource> {
     ResetInt64KeyIndex();
     if (grant_cache_.has_value()) {
       grant_cache_->ReleaseAll();
@@ -6294,9 +6325,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         &ctx->spill_store, std::move(leaves), input_schema_, output_schema_,
         group_keys_, group_key_slots_, aggregate_owners_, aggregates_,
         having_predicate_, having_conjuncts_, output_limit_, all_combinable_,
-        compact_layout_, has_collection_agg_, single_distinct_child_slot_,
-        shared_distinct_agg_indices_, skew_strip_aggregates_, budget_bytes_,
-        &ctx->grant, std::move(leaf_guard), label_ + "Output", output_groups_);
+        compact_layout_, compact_only, has_collection_agg_,
+        single_distinct_child_slot_, shared_distinct_agg_indices_,
+        skew_strip_aggregates_, budget_bytes_, &ctx->grant,
+        std::move(leaf_guard), label_ + "Output", output_groups_);
   };
   auto finish_chunk_source =
       [&](size_t out_count, size_t release_live_bytes,
@@ -6449,15 +6481,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       return Status::kSuccess;
     };
 
+    const bool all_compact =
+        !active_indices.empty() &&
+        std::ranges::all_of(active_indices, [&](size_t wi) {
+          return workers_[wi]->compact_active_ && workers_[wi]->compact_;
+        });
     if (!partition_merge) {
-      bool all_compact = !active_indices.empty();
-      for (const size_t wi : active_indices) {
-        if (!workers_[wi]->compact_active_ ||
-            workers_[wi]->compact_ == nullptr) {
-          all_compact = false;
-          break;
-        }
-      }
       if (!all_compact) {
         for (const size_t wi : active_indices) {
           if (workers_[wi]->compact_active_) {
@@ -7518,7 +7547,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       agg_table_.reset();
       ResetInt64KeyIndex();
       ResetAllMemBytes();
-      return make_leaf_source(std::move(leaves));
+      return make_leaf_source(std::move(leaves), all_compact);
     }
   }
   if (!partition_.Partitioned()) {
@@ -7773,7 +7802,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   RETURN_IF_FAIL(partitioner_->Finalize(&leaves));
   RETURN_IF_FAIL(partition_key_status_);
   partitioner_.reset();
-  return make_leaf_source(std::move(leaves));
+  return make_leaf_source(std::move(leaves), compact_active_);
 }
 
 StatusOr<std::shared_ptr<PipelineSource>>

@@ -2246,6 +2246,7 @@ TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {
   ASSERT_SUCCESS(sink.Combine(&ctx));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
                         sink.Finalize(&ctx));
+  EXPECT_EQ(result->Describe().find("restore_states="), std::string::npos);
   ASSERT_SUCCESS(result->Open(&ctx));
   DataChunk rows;
   ASSIGN_OR_ASSERT_FAIL(bool, got, result->NextBatch(&ctx, &rows));
@@ -2253,6 +2254,53 @@ TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {
   ASSERT_TRUE(got);
   ASSERT_EQ(rows.Size(), 1U);
   EXPECT_EQ(rows.RowAt(0), Row({Value(8), Value(17), Value(4.25), Value(4)}));
+  ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
+  EXPECT_FALSE(more);
+}
+
+TEST(PipelineP3aTest, SharedStateRestoresAcrossSkewSortRuns) {
+  OpBudgetOverrideGuard guard(64ULL << 10);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("skew_states_" + RandomString()));
+  auto ro = db->BeginReadOnlyContext();
+  const Schema in(
+      "v", {Column("k", ValueType::kVarChar), Column("x", ValueType::kInt64)});
+  const Schema out(
+      "o", {Column("k", ValueType::kVarChar), Column("a", ValueType::kDouble),
+            Column("c", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  PipelineContext ctx(&ro, QueryMemoryGrant(), 1);
+  OocQueryScope scope(&ctx.ooc_metrics, &ctx.grant);
+  const auto x = ColumnValueExp("x");
+  OocGroupAggSink sink(in, std::vector<Expression>{ColumnValueExp("k")},
+                       std::vector<Expression>{
+                           AggregateExpressionExp(AggregationType::kAvg, x),
+                           AggregateExpressionExp(AggregationType::kCount, x),
+                           AggregateExpressionExp(AggregationType::kSum, x)},
+                       out);
+  const Value key(std::string(4096, 'k'));
+  DataChunk batch(in);
+  batch.Append(Row({key, Value(INT64_MAX)}));
+  batch.Append(Row({key, Value(3)}));
+  batch.Append(Row({key, Value(-INT64_MAX)}));
+  batch.Append(Row({key, Value()}));
+
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, batch));
+    ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, result,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(result->Open(&ctx));
+  DataChunk rows;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, result->NextBatch(&ctx, &rows));
+
+  EXPECT_GT(ctx.ooc_metrics.skew_fallbacks.load(), 0U);
+  EXPECT_NE(result->Describe().find("restore_states=2/3"), std::string::npos);
+  ASSERT_TRUE(got);
+  ASSERT_EQ(rows.Size(), 1U);
+  EXPECT_EQ(rows.RowAt(0), Row({key, Value(1.0), Value(120), Value(120)}));
   ASSIGN_OR_ASSERT_FAIL(bool, more, result->NextBatch(&ctx, &rows));
   EXPECT_FALSE(more);
 }
@@ -2293,6 +2341,10 @@ TEST(PipelineP3aTest, IntegerSumAndAverageShareOnlyTheTransition) {
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, result,
                      sink.Finalize(&ctx));
     RETURN_IF_FAIL(result->Open(&ctx));
+    if (memory.AlwaysSpillEnabled()) {
+      EXPECT_NE(result->Describe().find("restore_states=1/2"),
+                std::string::npos);
+    }
 
     std::ostringstream explain;
     sink.DumpExplain(explain, 0);
