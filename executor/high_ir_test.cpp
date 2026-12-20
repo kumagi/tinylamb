@@ -7247,8 +7247,8 @@ TEST(HighProgramTest, AggregateTraitsSeparateSharingFromGroupElision) {
     const auto sum_traits = LambAggregateTraits::Analyze(sum, input, slot);
     const auto avg_traits = LambAggregateTraits::Analyze(avg, input, slot);
 
-    EXPECT_EQ(bindings.updates.size(), slot ? 1U : 2U);
-    EXPECT_EQ(bindings.exact_input.front(), slot == 1);
+    EXPECT_EQ(bindings.updates.size(), 1U);
+    EXPECT_TRUE(bindings.exact_input.front());
     EXPECT_EQ(bindings.use, Use::kOrdered);
     EXPECT_EQ(sum_traits.use, slot ? Use::kOrdered : Use::kRuns);
     EXPECT_FALSE(sum_traits.group_elision);

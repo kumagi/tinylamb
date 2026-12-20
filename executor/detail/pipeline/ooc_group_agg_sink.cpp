@@ -4937,9 +4937,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       return demote();
     }
     const ValueType ctype = col.col_type;
-    if (compact_->layout.exact_input[a] && ctype != VT::kDouble &&
-        ctype != VT::kNull)
-      return demote();
+    if (compact_->layout.exact_input[a] && ctype != VT::kNull) {
+      // The shared transition was proved for the declared direct input.
+      // Never merge a different runtime representation into that state.
+      const auto slot = agg_direct_slots_[a].child_slot;
+      if (!slot || *slot >= input_schema_.ColumnCount() ||
+          ctype != input_schema_.GetColumn(*slot).Type())
+        return demote();
+    }
     v.all_null = (ctype == VT::kNull);
     v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
     if (v.agg_type == AT::kCount || v.all_null) {

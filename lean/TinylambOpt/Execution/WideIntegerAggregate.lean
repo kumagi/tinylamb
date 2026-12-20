@@ -98,6 +98,27 @@ def finishSum (s : State) : SumResult :=
 def avgRatio (s : State) : Option (Int × Int) :=
   if s.count = 0 then none else some (s.total, s.count)
 
+/-- Two independent update streams may visit worker partials in different
+orders. This requires the same bag, including multiplicities, after masking
+NULLs. Machine-level checked merges additionally require merge_valid. -/
+theorem permute_partials {xs ys : List State} (h : xs.Perm ys) (init : State) :
+    xs.foldl merge init = ys.foldl merge init := by
+  induction h generalizing init with
+  | nil => rfl
+  | cons _ _ ih => exact ih _
+  | swap a b tail =>
+    simp only [List.foldl_cons, merge_assoc, merge_comm a b]
+  | trans _ _ left right => exact (left init).trans (right init)
+
+/-- Either output may own the shared slot. Finalizing SUM does not narrow
+the numerator observed by AVG, even when SUM would report overflow. -/
+theorem share_transition {sums avgs : List State} (same : sums.Perm avgs)
+    (init : State) (sumFirst : Bool) :
+    let shared := (if sumFirst then sums else avgs).foldl merge init
+    (finishSum shared, avgRatio shared) =
+      (finishSum (sums.foldl merge init), avgRatio (avgs.foldl merge init)) := by
+  cases sumFirst <;> simp [permute_partials same init]
+
 /-- A nonempty average has a positive divisor and lies in the input envelope. -/
 theorem avg_bounds (s : State) (h : Valid s) (hne : s.count ≠ 0) :
     avgRatio s = some (s.total, s.count) ∧ 0 < s.count ∧

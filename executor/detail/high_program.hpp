@@ -273,7 +273,7 @@ struct LambAggregateTraits {
 };
 
 // Transition identity is independent of finalization (e.g. SUM and AVG
-// over the same DOUBLE share the exact sum and its non-null count).
+// over the same signed INT64 or DOUBLE share the total and non-null count).
 struct StateBindings {
   std::vector<size_t> states, updates;
   // Repeated inputs may be scaled only when the transition permits it.

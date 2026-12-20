@@ -38,6 +38,7 @@
 ### W0 の修復記録（2026-12-21）
 
 - `9fd73730` と `44320b78` で検査対象は 226 モジュール、定理 14,801、命題定義 1,273。追加証明 `400c8866` 後は定理 14,856、命題定義 1,274。未解決の 100 件を理由付きで追跡する。未解決名を一覧から一つ消した場合と `bv_decide` の上限を 19 にした場合に検査の失敗を確認した。
+- LN-14 の `permute_partials` と `share_transition` は、マスク適用後の部分状態が多重度込みで同じなら、結合順と状態を所有する出力によらず SUM と AVG の確定結果を保つことを示す。件数制限と型検査は別途必要。[IntegerSumAndAverageShareOnlyTheTransition](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で出力順、部分和の相殺、最終オーバーフロー、全 NULL、2 ワーカーと強制退避を検査する。
 - [WideIntegerAggregate](../../lean/TinylambOpt/Execution/WideIntegerAggregate.lean) で重み付き整数の範囲、部分状態の併合、最終 SUM と AVG の分離、正規化した商の最近接偶数丸めを検証した。`400c8866` で非ゼロの有効な状態について、ビット幅からの初期スケール選択、シフト後の幅、調整前後の比、半 ULP 以内と同距離時の偶数選択、結果の正常な binary64 表現可能性まで証明した。全呼出元での前提の成立、C++ との自動対応、`bit_width`・`ldexp` 自体の実装は証明の範囲外。別途、符号付き分子・正の件数 20 万組を Python の Fraction からの変換と照合した。
 - `962250e0` の `python3 scripts/check_lean_refs.py` は C++ からのファイル参照 73 件（`3faed917` 後は 74 件）と併記した宣言名を検査する。削除された証明は未カバーと記した。各 C++ 分岐が定理の仮定をすべて満たすかは個別にレビューする。
 

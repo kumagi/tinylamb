@@ -548,7 +548,11 @@ LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
   const bool extreme = kind == A::kMin || kind == A::kMax;
   out.group_elision = extreme || out.needs_count_bound;
   if (direct && CompactKind(kind)) {
-    out.exact_input = floating && (kind == A::kSum || kind == A::kAvg);
+    const bool integer = direct->Type() == ValueType::kInt64 &&
+                         !direct->IsUnsigned() && !direct->IsBool() &&
+                         !direct->IsInterval();
+    out.exact_input =
+        (floating || integer) && (kind == A::kSum || kind == A::kAvg);
     out.shared_transition = out.exact_input ? A::kSum : kind;
   }
   if (kind == A::kAvg) return out;

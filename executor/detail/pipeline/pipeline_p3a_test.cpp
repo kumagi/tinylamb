@@ -2212,6 +2212,81 @@ TEST(PipelineP3aTest, GrantUsesPhysicalStatesAndBoundsLocalGroups) {
   EXPECT_EQ(estimate("x", SIZE_MAX, SIZE_MAX, 2), SIZE_MAX);
 }
 
+TEST(PipelineP3aTest, IntegerSumAndAverageShareOnlyTheTransition) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("int_share_" + RandomString()));
+  auto ro = db->BeginReadOnlyContext();
+  auto& memory = ProcessMemoryBudget::Global();
+  const bool previous = memory.AlwaysSpillEnabled();
+  const ScopeExit restore([&] { memory.SetTestAlwaysSpill(previous); });
+  const Schema in(
+      "v", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"));
+  const auto avg =
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("x"));
+  auto run = [&](bool sum_first, bool overflow) -> Status {
+    const Column s("s", ValueType::kInt64), a("a", ValueType::kDouble);
+    const Schema out("o", {Column("k", ValueType::kInt64), sum_first ? s : a,
+                           sum_first ? a : s});
+    PipelineContext ctx(&ro, QueryMemoryGrant(), 2);
+    OocGroupAggSink sink(
+        in, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{sum_first ? sum : avg, sum_first ? avg : sum},
+        out);
+    DataChunk left(in), right(in);
+    left.Append(Row({Value(0), Value(INT64_MAX)}));
+    left.Append(Row({Value(0), Value(1)}));
+    left.Append(Row({Value(1), Value()}));
+    right.Append(Row({Value(0), Value(overflow ? INT64_MAX : -INT64_MAX)}));
+    right.Append(Row({Value(0), Value()}));
+
+    RETURN_IF_FAIL(sink.Init(&ctx, 2));
+    RETURN_IF_FAIL(sink.Consume(&ctx, 0, left));
+    RETURN_IF_FAIL(sink.Consume(&ctx, 1, right));
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, result,
+                     sink.Finalize(&ctx));
+    RETURN_IF_FAIL(result->Open(&ctx));
+
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    EXPECT_NE(explain.str().find("states=1/2"), std::string::npos)
+        << explain.str();
+    size_t seen = 0;
+    for (;;) {
+      DataChunk rows;
+      ASSIGN_OR_RETURN(bool, more, result->NextBatch(&ctx, &rows));
+      if (!more) break;
+      for (size_t i = 0; i < rows.Size(); ++i) {
+        const auto row = rows.RowAt(i);
+        if (row[0] == Value(0)) {
+          EXPECT_EQ(row[sum_first ? 1 : 2], Value(1));
+          EXPECT_EQ(row[sum_first ? 2 : 1], Value(1.0 / 3.0));
+          seen |= 1;
+        } else {
+          EXPECT_EQ(row[0], Value(1));
+          EXPECT_TRUE(row[1].IsNull());
+          EXPECT_TRUE(row[2].IsNull());
+          seen |= 2;
+        }
+      }
+    }
+    EXPECT_EQ(seen, 3U);
+    return Status::kSuccess;
+  };
+
+  for (bool spill : {false, true}) {
+    memory.SetTestAlwaysSpill(spill);
+    for (bool sum_first : {false, true}) {
+      SCOPED_TRACE(spill);
+      SCOPED_TRACE(sum_first);
+      ASSERT_SUCCESS(run(sum_first, false));
+      EXPECT_EQ(run(sum_first, true).GetCode(), StatusCode::kIsInfinity);
+    }
+  }
+}
+
 TEST(PipelineP3aTest, GroupInsertionPreservesExactSumsAcrossRehashAndFlush) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("group_insert_" + RandomString()));
