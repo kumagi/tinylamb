@@ -6,6 +6,48 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Post-Cascades SF1 comparison across 12 suites
+
+[Case medians and samples](benchmark/comparison/reports/sf1-20261220.csv)
+from Thunder, TinyLamb 24743337 (Release, LLVM enabled), DuckDB 2.0.0,
+`run_12suites_adbc.py` at 6634857e, CPUs 0–31, 32 threads, 24576 MiB,
+300 s per trial. TPC-H, TPC-DS and ClickBench use embedded ADBC on both
+sides. The other nine suites use TinyLamb over PGWire and embedded DuckDB.
+The eight scalable suites use SF1. Four BI workloads have fixed fixtures.
+Read times cover execution through Arrow EOF, one warmup then median of
+three. PBench includes EXPLAIN. CostBench uses twelve concurrent rounds
+and counts both individual operations and the whole round. Its sum does
+not measure wall time.
+
+All 213 cases passed the runner's checks. TinyLamb won 95 cases and five
+suite sums. Ratios divide TinyLamb by DuckDB. Drop best excludes the largest
+absolute time saving in each suite.
+
+| Suite | Wins | Tiny ms | Duck ms | Sum ratio | Geo | Median | p90 | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tpch | 6/22 | 339.37 | 301.11 | 1.127 | 1.262 | 1.271 | 2.612 | 1.518 |
+| job | 4/5 | 12.30 | 17.73 | 0.694 | 0.687 | 0.638 | 1.487 | 0.803 |
+| stats_ceb | 0/5 | 47.80 | 19.13 | 2.499 | 1.911 | 1.776 | 4.711 | 2.707 |
+| h2o | 3/6 | 66.76 | 17.22 | 3.877 | 1.432 | 1.685 | 6.491 | 4.200 |
+| ldbc_snb | 3/5 | 43.53 | 45.58 | 0.955 | 0.860 | 0.869 | 1.366 | 1.065 |
+| bigbench | 2/5 | 32.15 | 21.04 | 1.528 | 0.986 | 1.004 | 2.473 | 1.645 |
+| costbench | 5/5 | 7.06 | 9.90 | 0.713 | 0.736 | 0.749 | 0.815 | 0.735 |
+| pbench | 8/8 | 140.07 | 278.47 | 0.503 | 0.345 | 0.315 | 0.707 | 0.508 |
+| iceberg | 4/4 | 4.38 | 7.46 | 0.587 | 0.507 | 0.608 | 0.694 | 0.559 |
+| public_bi | 5/6 | 15.72 | 8.29 | 1.896 | 0.749 | 0.578 | 6.198 | 2.474 |
+| clickbench | 29/43 | 530.93 | 252.19 | 2.105 | 0.912 | 0.812 | 4.243 | 2.217 |
+| tpcds | 26/99 | 4781.72 | 1235.83 | 3.869 | 1.999 | 1.882 | 7.467 | 3.923 |
+
+The embedded suites accounted for 61 wins out of 164. TPC-DS Q75, Q14,
+Q39, Q97, Q51 and Q67 together account for 1.62 s of the 3.55 s net
+TPC-DS gap. A separate native 32-thread profile showed set operations on
+Q75, shared CTE materialization on Q14, grouping on Q39 and Q97, and
+windows on Q51 and Q67. Q97 received 39,410,448 bytes of grant and spilled
+29.97–31.33 MB across the three measured runs. ClickBench Q33 and TPC-H
+Q13 spent 107.3 and 50.5 ms in pipelines ending in GroupAgg. Stage times
+include upstream work and may overlap. These are investigation targets.
+Defer SF300 until every SF100 query beats DuckDB.
+
 ## 2026-12-20 — Compressed predicate coverage at SF10
 
 TPC-H Q1/4/6/12/14/15/21, 8 threads on CPUs 16–23, one warmup and three
