@@ -280,13 +280,12 @@ TEST(StringUtilTest, TrimCodePointsMultiByteCutset) {
   // Leading byte of a well-formed sequence stripped by a one-byte (invalid
   // lead) cutset point.
   EXPECT_EQ(TrimCodePoints("\xC3\xA9x", "\xC3", true, true), "\xA9x");
-  // More multi-byte points than the inline array (8) exercises the overflow
-  // bucket.
+  // Exercise the overflow bucket with a large custom set.
   std::string big_cutset;
-  big_cutset.reserve(20);
+  big_cutset.reserve(80);
   std::string big_text;
-  big_text.reserve(20);
-  for (int i = 0; i < 10; ++i) {
+  big_text.reserve(161);
+  for (int i = 0; i < 40; ++i) {
     big_cutset.append("\xC3", 1);
     big_cutset.push_back(static_cast<char>(0x81 + i));
     big_text.append("\xC3", 1);
@@ -295,6 +294,17 @@ TEST(StringUtilTest, TrimCodePointsMultiByteCutset) {
   big_text += "x";
   big_text += big_cutset;
   EXPECT_EQ(TrimCodePoints(big_text, big_cutset, true, true), "x");
+}
+
+TEST(StringUtilTest, TrimDefaultCutsetPreservesMalformedAndNonWhitespaceBytes) {
+  const std::string inner = "\xC0\xE2\x80\x8B\xFF";
+  const std::string padded = kDefaultTrimCutset + inner + kDefaultTrimCutset;
+
+  EXPECT_EQ(TrimCodePoints(padded, kDefaultTrimCutset, true, true), inner);
+  EXPECT_EQ(TrimCodePoints(padded, kDefaultTrimCutset, false, true),
+            kDefaultTrimCutset + inner);
+  EXPECT_EQ(TrimCodePoints(padded, kDefaultTrimCutset, true, false),
+            inner + kDefaultTrimCutset);
 }
 
 TEST(StringUtilTest, TrimCodePointsDoesNotAllocateForTypicalCutsets) {
@@ -328,7 +338,8 @@ TEST(StringUtilTest, TrimCodePointsDoesNotAllocateForTypicalCutsets) {
   EXPECT_EQ(measure(ascii_cutset), 0U);
   const std::string multi = "\xC3\x81\xC3\x82\xC3\x83";  // 3 inline points
   EXPECT_EQ(measure(multi), 0U);
-  EXPECT_EQ(sink.load(), 100U * (text.size() + trimmed.size()));
+  EXPECT_EQ(measure(kDefaultTrimCutset), 0U);
+  EXPECT_EQ(sink.load(), 100U * (text.size() + 2 * trimmed.size()));
 }
 
 // T1542: overlong leads (0xC0/0xC1) and above-U+10FFFF leads (0xF5..0xF7)

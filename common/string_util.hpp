@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -229,33 +230,46 @@ inline constexpr char kDefaultTrimCutset[] =
                                                      std::string_view cutset,
                                                      bool leading,
                                                      bool trailing) {
-  // Stack bitmap + 8-slot inline array keeps common TRIM zero-allocation.
-  std::array<uint64_t, 4> single_bits{};
-  std::array<std::string_view, 8> multi_points{};
-  size_t multi_count = 0;
-  std::vector<std::string_view> overflow;
-  for (size_t i = 0; i < cutset.size();) {
-    const size_t lo =
-        std::min(Utf8SequenceLength(static_cast<unsigned char>(cutset[i])),
-                 cutset.size() - i);
-    const std::string_view pt = cutset.substr(i, lo);
-    if (pt.size() == 1) {
-      const auto b = static_cast<unsigned char>(pt[0]);
-      single_bits[b >> 6] |= uint64_t{1} << (b & 63U);
-    } else if (multi_count < multi_points.size()) {
-      multi_points[multi_count++] = pt;
-    } else {
-      overflow.push_back(pt);
+  // The default descriptor borrows a static string. A custom descriptor
+  // borrows the caller's cutset until the end of this call.
+  struct Cutset {
+    std::array<uint64_t, 4> single_bits{};
+    // Each multi-byte point takes at least two bytes. The default
+    // therefore fits at compile time without any overflow storage.
+    std::array<std::string_view, sizeof(kDefaultTrimCutset) / 2> multi_points{};
+    size_t multi_count{};
+    constexpr Cutset(std::string_view source,
+                     std::vector<std::string_view>* overflow) {
+      for (size_t i = 0; i < source.size();) {
+        const size_t lo =
+            std::min(Utf8SequenceLength(static_cast<unsigned char>(source[i])),
+                     source.size() - i);
+        const std::string_view pt = source.substr(i, lo);
+        if (pt.size() == 1) {
+          const auto b = static_cast<unsigned char>(pt[0]);
+          single_bits[b >> 6] |= uint64_t{1} << (b & 63U);
+        } else if (multi_count < multi_points.size()) {
+          multi_points[multi_count++] = pt;
+        } else {
+          overflow->push_back(pt);
+        }
+        i += lo;
+      }
     }
-    i += lo;
-  }
+  };
+  static constexpr Cutset whitespace(kDefaultTrimCutset, nullptr);
+  std::vector<std::string_view> overflow;
+  std::optional<Cutset> custom;
+  const auto& points = cutset == kDefaultTrimCutset
+                           ? whitespace
+                           : custom.emplace(cutset, &overflow);
   const auto in_cutset = [&](std::string_view pt) -> bool {
     if (pt.size() == 1) {
       const auto b = static_cast<unsigned char>(pt[0]);
-      return ((single_bits[b >> 6] >> (b & 63U)) & 1U) != 0U;
+      return ((points.single_bits[b >> 6] >> (b & 63U)) & 1U) != 0U;
     }
     for (const std::string_view& known :
-         std::span(multi_points).first(multi_count)) {
+         std::span(points.multi_points).first(points.multi_count)) {
       if (known == pt) {
         return true;
       }
