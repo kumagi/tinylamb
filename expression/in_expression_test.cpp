@@ -9,7 +9,10 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
+#include "common/scope_exit.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -41,6 +44,94 @@ TEST(FastInExpressionTest, MaterializedIntegersKeepNullAndDomainRules) {
   EXPECT_FALSE(CompiledInConstantSet::CompileIntegers(values));
 }
 
+TEST(FastInExpressionTest, DenseSubqueryIndexFitsReclaimedGrant) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(4U << 20);
+  const ScopeExit reset([&] { budget.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&budget);
+  auto acquired = coord.AcquireGrant(2U << 20, 512U << 10, 50);
+  ASSERT_TRUE(acquired.HasValue());
+  auto grant = acquired.MoveValue();
+  std::vector<Value> values;
+  for (int64_t i = -65536; i < 65536; ++i)
+    if (i != 3) values.emplace_back(i);
+  values.emplace_back();
+  values.emplace_back(-1);
+  const std::vector<Value> sparse{Value(-1), Value(1), Value(3),
+                                  Value(INT64_MAX)};
+  auto hash = CompiledInConstantSet::CompileIntegers(sparse, &grant);
+  ASSERT_TRUE(hash);
+  EXPECT_EQ(hash->kind, CompiledInConstantSet::Kind::kIntHash);
+  EXPECT_GE(grant.UsedBytes(), hash->EstimatedBytes());
+  hash.reset();
+  ASSERT_EQ(grant.UsedBytes(), 0U);
+  Status oom;
+  ASSERT_FALSE(budget.TryReserveWithReclaim(
+      MemoryPoolKind::kQuery,
+      budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), &oom));
+  ASSERT_TRUE(grant.SpillRequested());
+  ASSERT_FALSE(CompiledInConstantSet::CompileIntegers(sparse, &grant));
+  ASSERT_EQ(grant.UsedBytes(), 0U);
+  ASSERT_TRUE(grant.SpillRequested());
+  auto compact = CompiledInConstantSet::CompileIntegers(values, &grant);
+  ASSERT_TRUE(compact);
+  EXPECT_EQ(compact->kind, CompiledInConstantSet::Kind::kIntBitset);
+  compact.reset();
+  ASSERT_GT(grant.ReleaseUnusedGrantForReclaim(64U << 10), 0U);
+  ASSERT_GE(grant.GrantedBytes(), 64U << 10);
+  const size_t occupied = grant.GrantedBytes() - 4096;
+  ASSERT_TRUE(grant.TryConsume(occupied));
+  EXPECT_FALSE(CompiledInConstantSet::CompileIntegers(values, &grant));
+  EXPECT_EQ(grant.UsedBytes(), occupied);
+  grant.ReleaseConsumed(occupied);
+
+  auto index = CompiledInConstantSet::CompileIntegers(values, &grant);
+
+  ASSERT_TRUE(index);
+  EXPECT_EQ(index->kind, CompiledInConstantSet::Kind::kIntBitset);
+  EXPECT_EQ(index->bitset.size() * sizeof(uint64_t), 16U << 10);
+  EXPECT_TRUE(index->ValidForSize(values.size()));
+  EXPECT_EQ(index->Probe(Value(-65536)), Value(true));
+  EXPECT_EQ(index->Probe(Value(65535)), Value(true));
+  EXPECT_EQ(index->Probe(Value(3)), Value());
+  EXPECT_EQ(index->Probe(Value(INT64_MAX)), Value());
+  const auto held = grant.UsedBytes();
+  EXPECT_GE(held, index->EstimatedBytes());
+  EXPECT_LT(held, 17U << 10);
+  auto reader = index;
+  index.reset();
+  EXPECT_EQ(grant.UsedBytes(), held);
+  reader.reset();
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
+TEST(FastInExpressionTest, DenseDomainLimitAndInvalidKeysUseNoScratchGrant) {
+  using Kind = CompiledInConstantSet::Kind;
+  QueryMemoryGrant grant;
+  std::vector<Value> values;
+  for (int64_t i = 0; i < 8192; ++i) values.emplace_back(INT64_MIN + 64 * i);
+  values.emplace_back(INT64_MIN + 524287);
+
+  auto index = CompiledInConstantSet::CompileIntegers(values, &grant);
+
+  ASSERT_TRUE(index);
+  EXPECT_EQ(index->kind, Kind::kIntBitset);
+  EXPECT_EQ(index->bitset.size() * sizeof(uint64_t), 64U << 10);
+  EXPECT_EQ(index->Probe(Value(INT64_MIN)), Value(true));
+  EXPECT_EQ(index->Probe(values.back()), Value(true));
+  EXPECT_EQ(index->Probe(Value(INT64_MIN + 1)), Value(false));
+  index.reset();
+  values.emplace_back(INT64_MIN + 524288);
+  index = CompiledInConstantSet::CompileIntegers(values, &grant);
+  ASSERT_TRUE(index);
+  EXPECT_EQ(index->kind, Kind::kIntHash);
+  EXPECT_EQ(index->Probe(values.back()), Value(true));
+  index.reset();
+  values.emplace_back(Value(1).WithUnsigned());
+  EXPECT_FALSE(CompiledInConstantSet::CompileIntegers(values, &grant));
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
 TEST(FastInExpressionTest, ExactThreeValuedSemanticsParity) {
   const Schema schema("t", {Column(ColumnName("t", "k"), ValueType::kInt64),
                             Column(ColumnName("t", "s"), ValueType::kVarChar)});
@@ -58,7 +149,7 @@ TEST(FastInExpressionTest, ExactThreeValuedSemanticsParity) {
   auto dense_in = std::make_shared<InExpression>(
       ColumnValueExp(ColumnName("t", "k")),
       make_int_list({Value(10), Value(20), Value(), Value(30), Value(40)}));
-  // Sparse hash with NULL (span > 65535)
+  // Sparse hash with NULL beyond the dense bitset limit
   auto sparse_in = std::make_shared<InExpression>(
       ColumnValueExp(ColumnName("t", "k")),
       make_int_list(

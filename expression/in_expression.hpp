@@ -19,11 +19,12 @@
 namespace tinylamb {
 
 class EvaluationContext;
+class QueryMemoryGrant;
 
 // CIDR 2026 "On the Vexing Difficulty of Evaluating IN Predicates"
 // (Birler & Neumann):
 // Precompiles constant IN lists into an adaptive O(1) lookup structure
-// (L1-resident dense bitset for compact integer/date domains, flat
+// (bounded dense bitset for compact integer/date domains, flat
 // open-addressed hash table with min/max range guard for sparse integer/date
 // domains, or transparent string hash set for default-collation strings),
 // while preserving exact SQL three-valued NULL and short-circuit semantics.
@@ -62,8 +63,11 @@ struct CompiledInConstantSet {
   std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>
       string_set;
 
+  // A materialized subquery's grant follows the shared index. An empty
+  // result declines indexing; the original values remain authoritative.
   [[nodiscard]] static std::shared_ptr<const CompiledInConstantSet>
-  CompileIntegers(std::span<const Value> values);
+  CompileIntegers(std::span<const Value> values,
+                  QueryMemoryGrant* grant = nullptr);
   [[nodiscard]] bool ValidForSize(size_t list_size) const noexcept {
     return kind != Kind::kNone && compiled_list_size == list_size;
   }

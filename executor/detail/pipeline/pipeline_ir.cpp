@@ -1168,8 +1168,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
     ASSIGN_OR_RETURN(SubqueryResult, out,
                      EvaluateCall(statement, outer_ptr, cache_key.has_value()));
     if (cache_key && subquery_cache_.size() < 4096) {
-      auto [it, inserted] =
-          subquery_cache_.try_emplace(std::move(*cache_key), &ctx_->grant);
+      auto [it, inserted] = subquery_cache_.try_emplace(std::move(*cache_key));
       if (inserted) {
         auto& entry = it->second;
         if (out.values.size() <= 16384) {
@@ -1313,33 +1312,14 @@ class PipelineEvaluationContext final : public EvaluationContext {
   }
 
   struct CachedResult {
-    explicit CachedResult(QueryMemoryGrant* grant) : charge(grant) {}
     std::optional<SubqueryResult> result;
-    QueryMemoryGrant::LocalBatchCache charge;
     std::shared_ptr<const CompiledInConstantSet> index;
     bool attempted{false};
 
     void BuildIndex(const SubqueryResult& source, QueryMemoryGrant& grant) {
       attempted = true;
-      const auto& values = source.values;
-      if (source.column_count != 1 || values.size() < 4 ||
-          values.size() > (size_t{1} << 28U) || grant.SpillRequested() ||
-          InExpression::FastInDisabled())
-        return;
-      // Include temporary keys and the next power-of-two hash capacity.
-      const size_t bytes =
-          sizeof(CompiledInConstantSet) + 128 +
-          values.size() * (sizeof(int64_t) + 4 * (sizeof(int64_t) + 1));
-      if (!charge.Reserve(bytes)) return;
-      index = CompiledInConstantSet::CompileIntegers(values);
-      const size_t retained = index ? index->EstimatedBytes() + 64 : 0;
-      if (retained > bytes) {
-        index.reset();
-        charge.ReleaseAll();
-        return;
-      }
-      charge.Release(bytes - retained);
-      charge.FlushUnusedCache();
+      if (source.column_count == 1 && !InExpression::FastInDisabled())
+        index = CompiledInConstantSet::CompileIntegers(source.values, &grant);
     }
   };
   std::unordered_map<std::string, CachedResult> subquery_cache_;

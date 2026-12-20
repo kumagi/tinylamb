@@ -7,7 +7,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <new>
 #include <ostream>
 #include <string>
 #include <typeinfo>
@@ -17,6 +19,7 @@
 #include "common/constants.hpp"
 #include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
@@ -32,7 +35,7 @@ namespace tinylamb {
 namespace {
 
 constexpr size_t kFastInMinListSize = 4;
-constexpr uint64_t kMaxDenseBitsetSpan = 65535ULL;
+constexpr uint64_t kMaxDenseBitsetBits = (64ULL << 10) * 8;
 constexpr size_t kMaxBitsetSparsityFactor = 64;
 
 struct FastInToggleState {
@@ -58,102 +61,128 @@ bool IsFastInCandidate(const Value& val) noexcept {
   return val.type == ValueType::kVarChar && !val.IsInterval() && !val.IsJson();
 }
 
+// A subquery index owns its reservation until the last reader releases it.
+// Constant lists instead belong to their plan and are measured with it.
+struct GrantedIndex {
+  explicit GrantedIndex(QueryMemoryGrant::LocalBatchCache reservation)
+      : charge(std::move(reservation)) {}
+  QueryMemoryGrant::LocalBatchCache charge;
+  CompiledInConstantSet set;
+};
+
 std::shared_ptr<const CompiledInConstantSet> CompileIntegerKeys(
-    std::shared_ptr<CompiledInConstantSet> out,
-    std::span<const int64_t> int_vals) {
-  const auto [mn_it, mx_it] = std::ranges::minmax_element(int_vals);
-  const int64_t mn = *mn_it;
-  const int64_t mx = *mx_it;
+    size_t size, ValueType domain, size_t count, int64_t mn, int64_t mx,
+    const auto& read, QueryMemoryGrant* grant) {
+  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+  const bool dense = span < kMaxDenseBitsetBits &&
+                     span <= uint64_t{count} * kMaxBitsetSparsityFactor;
+  if (!dense && grant && grant->SpillRequested()) return {};
+  const size_t slots =
+      dense ? (span >> 6U) + 1U : std::bit_ceil(std::max(size_t{8}, count * 2));
+  const size_t width =
+      dense ? sizeof(uint64_t) : sizeof(int64_t) + sizeof(uint8_t);
+  std::shared_ptr<CompiledInConstantSet> out;
+  // Reject impossible allocations before vector::assign, also on 32-bit
+  // platforms where a sparse hash can exceed vector::max_size().
+  constexpr size_t overhead = sizeof(GrantedIndex) + 64;
+  if (slots > (static_cast<size_t>(PTRDIFF_MAX) - overhead) / width) return {};
+  if (grant) {
+    // Include control block and allocator overhead, with no batch refill.
+    QueryMemoryGrant::LocalBatchCache charge(grant, 0);
+    if (!charge.Reserve(overhead + slots * width)) return {};
+    auto owner = std::make_shared<GrantedIndex>(std::move(charge));
+    out = std::shared_ptr<CompiledInConstantSet>(owner, &owner->set);
+  } else {
+    out = std::make_shared<CompiledInConstantSet>();
+  }
   out->min_val = mn;
   out->max_val = mx;
-  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  if (span <= kMaxDenseBitsetSpan &&
-      span <= int_vals.size() * kMaxBitsetSparsityFactor) {
+  out->domain_type = domain;
+  out->compiled_list_size = size;
+  out->has_null = count != size;
+  if (dense) {
     out->kind = CompiledInConstantSet::Kind::kIntBitset;
-    out->bitset.assign((span >> 6U) + 1U, 0ULL);
-    for (const int64_t v : int_vals) {
+    out->bitset.assign(slots, 0);
+  } else {
+    out->kind = CompiledInConstantSet::Kind::kIntHash;
+    out->hash_mask = slots - 1;
+    out->hash_keys.assign(slots, 0);
+    out->hash_occupied.assign(slots, 0);
+  }
+  // Do not retain an index if an allocator grew the initially empty vectors
+  // beyond the capacity charged above.
+  if (grant &&
+      (out->bitset.capacity() > slots || out->hash_keys.capacity() > slots ||
+       out->hash_occupied.capacity() > slots))
+    return {};
+  for (size_t i = 0; i < size; ++i) {
+    const auto& value = *read(i);
+    if (value.IsNull()) continue;
+    const int64_t v = value.value.int_value;
+    if (dense) {
       const uint64_t off = static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
       out->bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
+    } else {
+      size_t idx = static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) &
+                   out->hash_mask;
+      while (out->hash_occupied[idx] != 0 && out->hash_keys[idx] != v)
+        idx = (idx + 1U) & out->hash_mask;
+      out->hash_keys[idx] = v;
+      out->hash_occupied[idx] = 1;
     }
-    return out;
   }
-  out->kind = CompiledInConstantSet::Kind::kIntHash;
-  size_t cap = 8;
-  while (cap < int_vals.size() * 2U && cap < (size_t{1} << 29U)) {
-    cap <<= 1U;
-  }
-  out->hash_keys.assign(cap, 0);
-  out->hash_occupied.assign(cap, 0);
-  out->hash_mask = cap - 1U;
-  for (const int64_t v : int_vals) {
-    size_t idx =
-        static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) & out->hash_mask;
-    while (out->hash_occupied[idx] != 0 && out->hash_keys[idx] != v) {
-      idx = (idx + 1U) & out->hash_mask;
+  return out;
+}
+
+// Validate and size a borrowed list, then populate only its chosen layout.
+std::shared_ptr<const CompiledInConstantSet> CompileSet(
+    size_t size, const auto& read, ValueType domain, QueryMemoryGrant* grant) {
+  if (size < kFastInMinListSize || size > (size_t{1} << 28U)) return {};
+  size_t count = 0;
+  int64_t mn = std::numeric_limits<int64_t>::max();
+  int64_t mx = std::numeric_limits<int64_t>::min();
+  for (size_t i = 0; i < size; ++i) {
+    const Value* val = read(i);
+    if (!val) return {};
+    if (val->IsNull()) continue;
+    if (domain == ValueType::kNull) domain = val->type;
+    if (val->type != domain || !IsFastInCandidate(*val)) return {};
+    ++count;
+    if (domain != ValueType::kVarChar) {
+      mn = std::min(mn, val->value.int_value);
+      mx = std::max(mx, val->value.int_value);
     }
-    out->hash_keys[idx] = v;
-    out->hash_occupied[idx] = 1;
+  }
+  if (!count) return {};
+  if (domain != ValueType::kVarChar)
+    return CompileIntegerKeys(size, domain, count, mn, mx, read, grant);
+  auto out = std::make_shared<CompiledInConstantSet>();
+  out->kind = CompiledInConstantSet::Kind::kStringHash;
+  out->domain_type = domain;
+  out->has_null = count != size;
+  out->compiled_list_size = size;
+  out->string_set.reserve(count);
+  for (size_t i = 0; i < size; ++i) {
+    const auto& val = *read(i);
+    if (!val.IsNull()) out->string_set.emplace(val.value.varchar_value);
   }
   return out;
 }
 
 std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
     const std::vector<Expression>& list) {
-  auto out = std::make_shared<CompiledInConstantSet>();
-  if (list.size() < kFastInMinListSize) {
-    return out;
-  }
-  bool has_null = false;
-  ValueType domain = ValueType::kNull;
-  std::vector<int64_t> int_vals;
-  std::vector<std::string_view> str_vals;
-  for (const Expression& item : list) {
-    if (!item) {
-      return {};
-    }
-    const ExpressionBase& node_ref = *item;
-    if (typeid(node_ref) != typeid(ConstantValue)) {
-      return {};
-    }
-    const Value& val = item->AsConstantValue().GetValue();
-    if (val.IsNull()) {
-      has_null = true;
-      continue;
-    }
-    if (!IsFastInCandidate(val)) {
-      return {};
-    }
-    if (domain == ValueType::kNull) {
-      domain = val.type;
-      if (domain == ValueType::kVarChar) {
-        str_vals.reserve(list.size());
-      } else {
-        int_vals.reserve(list.size());
-      }
-    } else if (val.type != domain) {
-      return {};
-    }
-    if (domain == ValueType::kVarChar) {
-      str_vals.emplace_back(val.value.varchar_value);
-    } else {
-      int_vals.push_back(val.value.int_value);
-    }
-  }
-  if (domain == ValueType::kNull) {
-    return {};
-  }
-  out->domain_type = domain;
-  out->has_null = has_null;
-  out->compiled_list_size = list.size();
-  if (domain == ValueType::kVarChar) {
-    out->kind = CompiledInConstantSet::Kind::kStringHash;
-    out->string_set.reserve(str_vals.size());
-    for (const std::string_view sv : str_vals) {
-      out->string_set.emplace(sv);
-    }
-    return out;
-  }
-  return CompileIntegerKeys(std::move(out), int_vals);
+  if (list.size() < kFastInMinListSize)
+    return std::make_shared<CompiledInConstantSet>();
+  return CompileSet(
+      list.size(),
+      [&](size_t i) -> const Value* {
+        const auto& item = list[i];
+        if (!item) return nullptr;
+        const ExpressionBase& node = *item;
+        if (typeid(node) != typeid(ConstantValue)) return nullptr;
+        return &item->AsConstantValue().GetValue();
+      },
+      ValueType::kNull, nullptr);
 }
 
 template <typename... Extra>
@@ -230,22 +259,16 @@ StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
 }  // namespace
 
 std::shared_ptr<const CompiledInConstantSet>
-CompiledInConstantSet::CompileIntegers(std::span<const Value> values) {
-  if (values.size() < kFastInMinListSize || values.size() > (size_t{1} << 28U))
+CompiledInConstantSet::CompileIntegers(std::span<const Value> values,
+                                       QueryMemoryGrant* grant) {
+  try {
+    return CompileSet(
+        values.size(), [&](size_t i) { return &values[i]; }, ValueType::kInt64,
+        grant);
+  } catch (const std::bad_alloc&) {
+    // Optional index only. Do not poison the cache or discard the subquery.
     return {};
-  std::vector<int64_t> keys;
-  keys.reserve(values.size());
-  for (const Value& v : values) {
-    if (v.IsNull()) continue;
-    if (v.type != ValueType::kInt64 || !IsFastInCandidate(v)) return {};
-    keys.push_back(v.value.int_value);
   }
-  if (keys.empty()) return {};
-  auto out = std::make_shared<CompiledInConstantSet>();
-  out->domain_type = ValueType::kInt64;
-  out->compiled_list_size = values.size();
-  out->has_null = keys.size() != values.size();
-  return CompileIntegerKeys(std::move(out), keys);
 }
 
 int8_t CompiledInConstantSet::ProbeInt64(int64_t v) const noexcept {

@@ -160,6 +160,13 @@ subquery again. A NULL candidate makes a miss unknown, including
 under NOT IN. Unsupported domains and insufficient grant space retain the
 ordinary comparison loop.
 
+Index construction first scans borrowed values to determine the key range
+and non-NULL count. It reserves the selected layout and ownership overhead
+against the query grant before filling it directly in a second pass. The
+last reader releases the reservation. While spill is requested, a dense
+bitmap with at most 64 KiB of payload may still use available grant space.
+Sparse hash construction is skipped under that pressure.
+
 **Bytecode is the authoritative description of what a batch kernel may assume**
 about an expression (column slots, constants, operators, result type).
 
