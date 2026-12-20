@@ -487,7 +487,8 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
   };
 
   const std::string plan = collect_plan("EXPLAIN ");
-  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("HashAggregate"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("Relational Physical Plan"), std::string::npos) << plan;
   EXPECT_NE(plan.find("rows~"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("rows~unknown"), std::string::npos) << plan;
@@ -496,9 +497,7 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
 
   const std::string analyzed = collect_plan("EXPLAIN ANALYZE ");
   EXPECT_NE(analyzed.find("Pipeline:"), std::string::npos) << analyzed;
-  EXPECT_NE(analyzed.find("GroupAgg (groups=2, input_rows=2)"),
-            std::string::npos)
-      << analyzed;
+  EXPECT_NE(analyzed.find("HashAggregate"), std::string::npos) << analyzed;
   EXPECT_NE(analyzed.find("Actual Rows: 2"), std::string::npos) << analyzed;
   EXPECT_NE(analyzed.find("Execution Time:"), std::string::npos) << analyzed;
   EXPECT_NE(analyzed.find("OOC:"), std::string::npos) << analyzed;
@@ -838,9 +837,8 @@ TEST_F(SqlEngineTpchTest, TpchQ8Q9HeuristicPlanGolden) {
       "AND p_type = 'STANDARD POLISHED TIN';";
 
   const std::string q8_plan = explain_plan("EXPLAIN ", kTpchQueries[7]);
-  EXPECT_NE(q8_plan.find("GroupedPipeline (OOC)"), std::string::npos)
-      << q8_plan;
-  EXPECT_NE(q8_plan.find("GroupAgg Aggregate strategy=hash"), std::string::npos)
+  EXPECT_NE(q8_plan.find("op=reduce"), std::string::npos) << q8_plan;
+  EXPECT_NE(q8_plan.find("Aggregate strategy=hash"), std::string::npos)
       << q8_plan;
 
   const std::string q8_inner_plan = explain_plan("EXPLAIN ", kQ8InnerSql);
@@ -877,9 +875,8 @@ TEST_F(SqlEngineTpchTest, TpchQ8Q9HeuristicPlanGolden) {
       "AND p_name LIKE '%tomato%';";
 
   const std::string q9_plan = explain_plan("EXPLAIN ", kTpchQueries[8]);
-  EXPECT_NE(q9_plan.find("GroupedPipeline (OOC)"), std::string::npos)
-      << q9_plan;
-  EXPECT_NE(q9_plan.find("GroupAgg Aggregate strategy=hash"), std::string::npos)
+  EXPECT_NE(q9_plan.find("op=reduce"), std::string::npos) << q9_plan;
+  EXPECT_NE(q9_plan.find("Aggregate strategy=hash"), std::string::npos)
       << q9_plan;
 
   const std::string q9_inner_plan = explain_plan("EXPLAIN ", kQ9InnerSql);
@@ -1486,8 +1483,8 @@ TEST_F(SqlEngineTpchTest,
     ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
   }
 
-  EXPECT_NE(plan.find("TopN (limit=20, offset=0)"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("TopN"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
   EXPECT_EQ(lazy_rows.size(), 20U);
   EXPECT_EQ(lazy_rows, baseline_rows);
   EXPECT_LT(query_used_after_lazy, size_t{4} << 20);

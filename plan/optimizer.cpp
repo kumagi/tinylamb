@@ -1195,6 +1195,7 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
   }
   const auto opp = [](const Expr& a, const Expr& b, UO o1, UO o2) {
     return ((IsUn(a, o1) && IsUn(b, o2)) || (IsUn(a, o2) && IsUn(b, o1))) &&
+           SafeNoThrow(UnOf(a).Child()) &&
            SamePrintedExpression(UnOf(a).Child(), UnOf(b).Child());
   };
   const auto in_subset = [&sc](const InExpression& sub_in,
@@ -1231,7 +1232,7 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
       const auto ri = li ? ExtractIn(conjs[j]) : nullopt;
       if (opp(conjs[i], conjs[j], UO::kIsTrue, UO::kIsFalse) ||
           opp(conjs[i], conjs[j], UO::kIsNull, UO::kIsNotNull) ||
-          (ri && li->second != ri->second &&
+          (ri && li->second != ri->second && SafeNoThrow(li->first->child_) &&
            SamePrintedExpression(li->first->child_, ri->first->child_) &&
            in_subset(li->second ? *ri->first : *li->first,
                      li->second ? *li->first : *ri->first))) {
@@ -1955,72 +1956,275 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& query,
   return Optimize(query, ctx, OptimizerOptions::Default());
 }
 
+namespace {
+bool IsSupportedGroupingAgg(const AggregateExpression& a) {
+  const AT t = a.GetType();
+  return !a.Distinct() && !a.NeedsGroupContext() && !a.WhereFilter() &&
+         a.InnerGroupBy().empty() &&
+         (t == AT::kCount || t == AT::kSum || t == AT::kMin || t == AT::kMax ||
+          t == AT::kAvg);
+}
+
+bool SupportsGroupingOutputExpr(const Expr& e, bool* saw_agg) {
+  if (!e || HasQuery(e) || rd::TreeContainsWindowCall(e)) {
+    return false;
+  }
+  if (e->Type() == TT::kAggregateExp) {
+    if (!IsSupportedGroupingAgg(e->AsAggregateExpression())) {
+      return false;
+    }
+    if (saw_agg != nullptr) {
+      *saw_agg = true;
+    }
+    return true;
+  }
+  for (const Expr& ch : ExpressionChildren(e)) {
+    if (!SupportsGroupingOutputExpr(ch, saw_agg)) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
 bool Optimizer::SupportsGrouping(const Exprs& keys, const Nameds& outputs) {
-  return !keys.empty() && !outputs.empty() && rg::all_of(keys, IsCol) &&
-         rg::all_of(outputs, [](const Named& o) {
-           if (!o.expression || o.expression->Type() != TT::kAggregateExp) {
-             return IsCol(o.expression);
-           }
-           const auto& a = o.expression->AsAggregateExpression();
-           const AT t = a.GetType();
-           return !a.Distinct() && !a.NeedsGroupContext() && !a.WhereFilter() &&
-                  a.InnerGroupBy().empty() &&
-                  (t == AT::kCount || t == AT::kSum || t == AT::kMin ||
-                   t == AT::kMax || t == AT::kAvg);
-         });
+  if (outputs.empty()) {
+    return false;
+  }
+  for (const Expr& k : keys) {
+    if (!k || HasQuery(k) || rd::TreeContainsWindowCall(k) ||
+        rd::ContainsAggregate(k)) {
+      return false;
+    }
+  }
+  bool saw_agg = false;
+  for (const Named& o : outputs) {
+    if (!SupportsGroupingOutputExpr(o.expression, &saw_agg)) {
+      return false;
+    }
+  }
+  // Global (keyless) aggregation requires at least one aggregate expression.
+  return !keys.empty() || saw_agg;
 }
 
 StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
                                            const Plan& input, const Exprs& keys,
                                            const Nameds& outputs,
                                            TransactionContext& ctx,
-                                           const OptimizerOptions& options) {
-  if (!SupportsGrouping(keys, outputs) || HasQuery(core.where_)) {
+                                           const OptimizerOptions& options,
+                                           const Expression& having,
+                                           const GroupingTailSpec& tail) {
+  const Expression eff_having = tail.having ? tail.having : having;
+  if (!SupportsGrouping(keys, outputs) || HasQuery(core.where_) ||
+      HasQuery(eff_having)) {
     return Status::kNotImplemented;
   }
-  const Schema& in_sc = input->GetSchema();
-  Exprs res_keys;
-  std::unordered_map<int, Str> key_names;
-  StrSet names;
-  for (const Expr& key : keys) {
-    const int off = in_sc.Offset(ColOf(key));
-    if (off < 0) {
-      return Status::kNotImplemented;
-    }
-    if (key_names.contains(off)) {
-      continue;
-    }
-    const Col& cn = in_sc.GetColumn(static_cast<size_t>(off)).Name();
-    if (!names.insert(cn.name).second) {
-      return Status::kNotImplemented;
-    }
-    key_names.emplace(off, cn.name);
-    res_keys.push_back(ColumnValueExp(cn));
+  if (tail.distinct && (!tail.order_expressions.empty() ||
+                        tail.limit_count != 0 || tail.limit_offset != 0)) {
+    return Status::kNotImplemented;
   }
-  Nameds aggs, proj;
-  for (const Named& o : outputs) {
-    if (IsCol(o.expression)) {
-      const auto it = key_names.find(in_sc.Offset(ColOf(o.expression)));
-      if (it == key_names.end()) {
+  if (!tail.order_expressions.empty() &&
+      tail.order_expressions.size() != tail.order_ascending.size()) {
+    return Status::kNotImplemented;
+  }
+  Schema computed_sc;
+  const Schema* in_sc_ptr = nullptr;
+  if (input != nullptr) {
+    in_sc_ptr = &input->GetSchema();
+  } else {
+    for (const Str& rel : core.from_) {
+      if (const auto dit = core.derived_plans_.find(rel);
+          dit != core.derived_plans_.end() && dit->second != nullptr) {
+        computed_sc = computed_sc + BuildRelSchema(dit->second->GetSchema(),
+                                                   rel, true, &core);
+        continue;
+      }
+      if (const auto cit = core.lifted_ctes_.cells.find(rel);
+          cit != core.lifted_ctes_.cells.end() && cit->second != nullptr) {
+        computed_sc =
+            computed_sc + BuildRelSchema(cit->second->schema, rel, true, &core);
+        continue;
+      }
+      if (const auto rit = core.lifted_ctes_.recursive.find(rel);
+          rit != core.lifted_ctes_.recursive.end()) {
+        computed_sc = computed_sc + BuildRelSchema(rit->second.output_schema,
+                                                   rel, true, &core);
+        continue;
+      }
+      auto tbl_or = ctx.GetTable(PhysName(core.aliases_, rel));
+      if (!tbl_or.HasValue()) {
         return Status::kNotImplemented;
       }
-      proj.emplace_back(o.name, ColumnValueExp(it->second));
-      continue;
+      computed_sc = computed_sc + BuildRelSchema(tbl_or.Value()->GetSchema(),
+                                                 rel, true, &core);
     }
-    const AT at = o.expression->AsAggregateExpression().GetType();
-    if (rg::any_of(o.expression->TouchedColumns(), [&](const Col& c) {
+    in_sc_ptr = &computed_sc;
+  }
+  const Schema& in_sc = *in_sc_ptr;
+  Exprs res_keys;
+  std::unordered_map<int, Str> key_names;
+  std::unordered_map<Str, Str> key_text_to_name;
+  StrSet names;
+  for (const Expr& key : keys) {
+    if (IsCol(key)) {
+      const int off = in_sc.Offset(ColOf(key));
+      if (off < 0) {
+        return Status::kNotImplemented;
+      }
+      if (key_names.contains(off)) {
+        continue;
+      }
+      const Col& cn = in_sc.GetColumn(static_cast<size_t>(off)).Name();
+      if (!names.insert(cn.name).second) {
+        return Status::kNotImplemented;
+      }
+      key_names.emplace(off, cn.name);
+      key_text_to_name.emplace(ExprText(key), cn.name);
+      res_keys.push_back(ColumnValueExp(cn));
+    } else {
+      if (rg::any_of(key->TouchedColumns(),
+                     [&](const Col& c) { return in_sc.Offset(c) < 0; })) {
+        return Status::kNotImplemented;
+      }
+      const Str ktext = ExprText(key);
+      if (key_text_to_name.contains(ktext)) {
+        continue;
+      }
+      const Str synthetic = "group_key_" + std::to_string(res_keys.size());
+      if (!names.insert(synthetic).second) {
+        return Status::kNotImplemented;
+      }
+      key_text_to_name.emplace(ktext, synthetic);
+      res_keys.push_back(key);
+    }
+  }
+  Nameds aggs, proj;
+  std::unordered_map<Str, Str> agg_text_to_name;
+  auto register_agg = [&](const Expr& agg_expr) -> Opt<Str> {
+    if (!agg_expr || agg_expr->Type() != TT::kAggregateExp) {
+      return nullopt;
+    }
+    const auto& a = agg_expr->AsAggregateExpression();
+    const AT at = a.GetType();
+    if (!IsSupportedGroupingAgg(a)) {
+      return nullopt;
+    }
+    if (rg::any_of(agg_expr->TouchedColumns(), [&](const Col& c) {
           return (at != AT::kCount || c.name != "*") && in_sc.Offset(c) < 0;
         })) {
-      return Status::kNotImplemented;
+      return nullopt;
+    }
+    const Str text = ExprText(agg_expr);
+    if (const auto it = agg_text_to_name.find(text);
+        it != agg_text_to_name.end()) {
+      return it->second;
     }
     Str name = "$group_aggregate_" + std::to_string(aggs.size());
     while (!names.insert(name).second) {
       name += "_";
     }
-    aggs.emplace_back(name, o.expression);
-    proj.emplace_back(o.name, ColumnValueExp(name));
+    aggs.emplace_back(name, agg_expr);
+    agg_text_to_name.emplace(text, name);
+    return name;
+  };
+  auto bind_post_agg = [&](const Expr& root_expr, bool* ok) -> Expr {
+    auto walk = [&](auto& self, const Expr& e) -> Expr {
+      if (!e || !*ok) {
+        return e;
+      }
+      if (HasQuery(e) || rd::TreeContainsWindowCall(e)) {
+        *ok = false;
+        return e;
+      }
+      if (const auto kit = key_text_to_name.find(ExprText(e));
+          kit != key_text_to_name.end()) {
+        return ColumnValueExp(kit->second);
+      }
+      if (e->Type() == TT::kAggregateExp) {
+        Opt<Str> aname = register_agg(e);
+        if (!aname) {
+          *ok = false;
+          return e;
+        }
+        return ColumnValueExp(*aname);
+      }
+      if (IsCol(e)) {
+        const auto it = key_names.find(in_sc.Offset(ColOf(e)));
+        if (it == key_names.end()) {
+          *ok = false;
+          return e;
+        }
+        return ColumnValueExp(it->second);
+      }
+      Exprs ch = ExpressionChildren(e);
+      bool changed_ch = false;
+      for (Expr& c : ch) {
+        Expr nc = self(self, c);
+        if (nc != c) {
+          c = std::move(nc);
+          changed_ch = true;
+        }
+      }
+      return changed_ch ? WithExpressionChildren(e, std::move(ch)) : e;
+    };
+    return walk(walk, root_expr);
+  };
+  for (const Named& o : outputs) {
+    bool out_ok = true;
+    Expr bound = bind_post_agg(o.expression, &out_ok);
+    if (!out_ok || !bound) {
+      return Status::kNotImplemented;
+    }
+    proj.emplace_back(o.name, std::move(bound));
+  }
+  Expr rw_having;
+  if (eff_having) {
+    bool having_ok = true;
+    rw_having = bind_post_agg(eff_having, &having_ok);
+    if (!having_ok) {
+      return Status::kNotImplemented;
+    }
+  }
+  Exprs rw_order;
+  if (!tail.order_expressions.empty()) {
+    rw_order.reserve(tail.order_expressions.size());
+    for (const Expr& ord : tail.order_expressions) {
+      if (!ord || HasQuery(ord) || rd::TreeContainsWindowCall(ord)) {
+        return Status::kNotImplemented;
+      }
+      Expr bound_ord;
+      if (IsCol(ord) && ColOf(ord).schema.empty()) {
+        int alias_match = -1;
+        size_t alias_hits = 0;
+        for (size_t i = 0; i < outputs.size(); ++i) {
+          if (!outputs[i].name.empty() &&
+              IdentifierEquals(outputs[i].name, ColOf(ord).name)) {
+            alias_match = static_cast<int>(i);
+            ++alias_hits;
+          }
+        }
+        if (alias_hits == 1 &&
+            (in_sc.Offset(ColOf(ord)) < 0 ||
+             !key_names.contains(in_sc.Offset(ColOf(ord))))) {
+          bound_ord = proj[static_cast<size_t>(alias_match)].expression;
+        }
+      }
+      if (!bound_ord) {
+        bool ord_ok = true;
+        bound_ord = bind_post_agg(ord, &ord_ok);
+        if (!ord_ok || !bound_ord) {
+          return Status::kNotImplemented;
+        }
+      }
+      rw_order.push_back(std::move(bound_ord));
+    }
   }
   if (aggs.empty()) {
+    if (input == nullptr || rw_having || !rw_order.empty() ||
+        tail.limit_count != 0 || tail.limit_offset != 0 ||
+        !rg::all_of(res_keys, IsCol)) {
+      return Status::kNotImplemented;
+    }
     Nameds key_outs;
     for (const Expr& k : res_keys) {
       key_outs.emplace_back(ColOf(k).name, k);
@@ -2034,8 +2238,19 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   QueryData grouped = core;
   grouped.select_ = std::move(aggs);
   grouped.grouping_keys_ = std::move(res_keys);
+  grouped.having_ = std::move(rw_having);
+  if (!rw_order.empty()) {
+    grouped.order_expressions_ = std::move(rw_order);
+    grouped.order_ascending_ = tail.order_ascending;
+    grouped.order_nulls_first_ = tail.order_nulls_first;
+  }
+  grouped.limit_count_ = tail.limit_count;
+  grouped.limit_offset_ = tail.limit_offset;
   ASSIGN_OR_RETURN(Plan, agg_plan, Optimize(grouped, ctx, options));
   WrapPlan(agg_plan, std::make_shared<ProjectionPlan>(agg_plan, proj));
+  if (tail.distinct) {
+    WrapPlan(agg_plan, std::make_shared<DistinctPlan>(agg_plan));
+  }
   return agg_plan;
 }
 
@@ -2528,8 +2743,32 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
   std::unordered_map<Str, Schema> schemas;
+  std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
   for (const auto& [rel, tbl] : rctx.tables) {
-    schemas.emplace(rel, tbl->GetSchema());
+    const Schema& tsc = tbl->GetSchema();
+    schemas.emplace(rel, tsc);
+    std::vector<std::vector<Str>> ukeys;
+    for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
+      const Index& idx = tbl->GetIndex(ii);
+      if (!idx.IsUnique()) {
+        continue;
+      }
+      std::vector<Str> cols;
+      bool all_not_null = !idx.sc_.key_.empty();
+      for (slot_t s : idx.sc_.key_) {
+        if (s >= tsc.ColumnCount() || !tsc.GetColumn(s).IsNotNull()) {
+          all_not_null = false;
+          break;
+        }
+        cols.push_back(tsc.GetColumn(s).Name().name);
+      }
+      if (all_not_null && !cols.empty()) {
+        ukeys.push_back(std::move(cols));
+      }
+    }
+    if (!ukeys.empty()) {
+      unique_keys.emplace(rel, std::move(ukeys));
+    }
   }
   for (const auto& [rel, der] : q.derived_plans_) {
     if (der != nullptr && der->NodeKind() == PlanKind::kRelationRename &&
@@ -2538,6 +2777,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
   memo.SetTableSchemas(schemas);
+  if (!unique_keys.empty()) {
+    memo.SetTableUniqueKeys(std::move(unique_keys));
+  }
 
   if (!q.samples_.empty()) {
     root = BuildSampleRoot(memo, q, outer_ons, join_tree_ons, is_outer);
@@ -2545,14 +2787,218 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     MarkProvenOneToOneJoins(q, ctx, memo, opts.allow_snapshot_proof_scans);
   }
 
+  Strs root_rels = q.from_;
   const auto wrap = [&](const Str& tag, LE e) {
-    root = WrapUnary(memo, q.from_, tag, root, std::move(e));
+    root = WrapUnary(memo, root_rels, tag, root, std::move(e));
   };
   if (need_root_sel) {
     wrap("selection", {.operation = Op::kSelection, .predicate = eff_pred});
   }
-  const bool defer_post_where = !decorrs.empty();
-  if (!defer_post_where) {
+  bool any_decorr_snapshot_proof = false;
+  if (!decorrs.empty()) {
+    const auto dec_depth = [](size_t* p) { --(*p); };
+    std::unique_ptr<size_t, decltype(dec_depth)> depth_guard(
+        &(++tls_decorrelation_depth), dec_depth);
+    struct PreparedDecorr {
+      DecorrSpec spec;
+      Plan plan;
+      Str sub_rel;
+      std::unordered_map<Str, Col> inner_col_map;
+    };
+    std::vector<PreparedDecorr> prepared;
+    prepared.reserve(decorrs.size());
+    for (size_t di = 0; di < decorrs.size(); ++di) {
+      DecorrSpec& spec = decorrs[di];
+      const Str sub_rel = "$sub_" + std::to_string(di);
+      const bool needs_rename = rg::any_of(spec.from, [&](const Str& sr) {
+        return rg::find(root_rels, sr) != root_rels.end();
+      });
+      QueryData iq;
+      iq.from_ = spec.from;
+      iq.aliases_ = spec.aliases;
+      iq.where_ = And(spec.inner_conjs);
+      Cols seen;
+      std::unordered_map<Str, Col> inner_col_map;
+      const auto add_inner_col = [&](const Col& col) {
+        if (rg::find(seen, col) == seen.end()) {
+          const Str alias =
+              "$s" + std::to_string(di) + "_" + std::to_string(seen.size());
+          seen.push_back(col);
+          if (!needs_rename || spec.inner_having != nullptr) {
+            iq.select_.emplace_back(col);
+          } else {
+            iq.select_.emplace_back(alias, ColumnValueExp(col));
+            inner_col_map.emplace(col.ToString(), Col(sub_rel, alias));
+          }
+        }
+      };
+      for (const Expr& ik : spec.inner_keys) {
+        add_inner_col(ColOf(ik));
+      }
+      for (const Col& col : spec.extra_inner_cols) {
+        add_inner_col(col);
+      }
+      if (spec.inner_having != nullptr) {
+        const auto add_delim_cols = [&](const Expr& e) {
+          if (!e) {
+            return;
+          }
+          for (const Col& col : e->TouchedColumns()) {
+            add_inner_col(col);
+          }
+        };
+        for (const Expr& g : spec.inner_group_by) {
+          add_delim_cols(g);
+        }
+        add_delim_cols(spec.inner_having);
+      }
+      ASSIGN_OR_RETURN(Plan, ip, Optimize(iq, ctx, opts));
+      if (spec.inner_having != nullptr) {
+        Nameds delim_aggs;
+        std::function<Expr(const Expr&)> lift_aggs =
+            [&](const Expr& e) -> Expr {
+          if (!e) {
+            return e;
+          }
+          if (e->Type() == TT::kAggregateExp) {
+            const Str alias =
+                "__delim_agg_" + std::to_string(delim_aggs.size());
+            delim_aggs.emplace_back(alias, e);
+            return ColumnValueExp(alias);
+          }
+          auto kids = ExpressionChildren(e);
+          if (kids.empty()) {
+            return e;
+          }
+          bool lchanged = false;
+          for (Expr& k : kids) {
+            Expr nk = lift_aggs(k);
+            if (nk != k) {
+              lchanged = true;
+              k = std::move(nk);
+            }
+          }
+          return lchanged ? WithExpressionChildren(e, std::move(kids)) : e;
+        };
+        Expr rewritten_having = lift_aggs(spec.inner_having);
+        AggregatePayload payload;
+        std::vector<Str> added_keys;
+        const auto add_group_key = [&](const Expr& k) {
+          const Str printed = k->ToString();
+          if (rg::find(added_keys, printed) == added_keys.end()) {
+            added_keys.push_back(printed);
+            const Str kname =
+                IsCol(k) ? ColOf(k).name
+                         : ("__delim_k_" + std::to_string(added_keys.size()));
+            payload.group_keys.emplace_back(kname, k);
+            if (needs_rename && IsCol(k)) {
+              inner_col_map.emplace(ColOf(k).ToString(), Col(sub_rel, kname));
+            }
+          }
+        };
+        for (const Expr& ik : spec.inner_keys) {
+          add_group_key(ik);
+        }
+        for (const Expr& ig : spec.inner_group_by) {
+          add_group_key(ig);
+        }
+        payload.aggregates = std::move(delim_aggs);
+        payload.having = std::move(rewritten_having);
+        payload.estimated_groups = std::max(1.0, ip->EmitRowCount() * 0.5);
+        if (opts.operator_memory_budget_bytes > 0) {
+          payload.memory.memory_budget_bytes =
+              opts.operator_memory_budget_bytes;
+        }
+        ip = std::make_shared<HashAggregatePlan>(std::move(ip),
+                                                 std::move(payload));
+      }
+      if (ip != nullptr && ip->DependsOnSnapshotProof()) {
+        any_decorr_snapshot_proof = true;
+      }
+      if (needs_rename) {
+        ip = std::make_shared<RelationRenamePlan>(std::move(ip), sub_rel,
+                                                  sub_rel);
+      }
+      prepared.push_back(PreparedDecorr{
+          .spec = std::move(spec),
+          .plan = std::move(ip),
+          .sub_rel = sub_rel,
+          .inner_col_map = std::move(inner_col_map),
+      });
+    }
+    rg::stable_sort(prepared, [](const auto& a, const auto& b) {
+      return a.plan->EmitRowCount() < b.plan->EmitRowCount();
+    });
+    const auto rewrite_inner_cols =
+        [](const Expr& e, const std::unordered_map<Str, Col>& cmap) -> Expr {
+      auto walk = [&](auto& self, const Expr& cur) -> Expr {
+        if (!cur) {
+          return cur;
+        }
+        if (IsCol(cur)) {
+          if (const auto it = cmap.find(ColOf(cur).ToString());
+              it != cmap.end()) {
+            return ColumnValueExp(it->second);
+          }
+          return cur;
+        }
+        auto kids = ExpressionChildren(cur);
+        bool rchanged = false;
+        for (Expr& k : kids) {
+          Expr nk = self(self, k);
+          if (nk != k) {
+            k = std::move(nk);
+            rchanged = true;
+          }
+        }
+        return rchanged ? WithExpressionChildren(cur, std::move(kids)) : cur;
+      };
+      return walk(walk, e);
+    };
+    for (size_t pi = 0; pi < prepared.size(); ++pi) {
+      auto& item = prepared[pi];
+      if (!memo.RegisterAuxRelation(item.sub_rel)) {
+        return Status::kNotImplemented;
+      }
+      const cascades::GroupId sub_g = memo.EnsureDerivedGroup(
+          {item.sub_rel}, "decorr_sub:" + std::to_string(pi));
+      memo.AddExpression(
+          sub_g, LE{.operation = Op::kDerivedPlan, .derived_plan = item.plan});
+      Exprs join_preds;
+      Cols corr_cols;
+      for (size_t ki = 0;
+           ki < item.spec.outer_keys.size() && ki < item.spec.inner_keys.size();
+           ++ki) {
+        corr_cols.push_back(ColOf(item.spec.outer_keys[ki]));
+        const Expr ik =
+            rewrite_inner_cols(item.spec.inner_keys[ki], item.inner_col_map);
+        join_preds.push_back(
+            BinaryExpressionExp(item.spec.outer_keys[ki], BO::kEquals, ik));
+      }
+      for (const Expr& rc : item.spec.residual_conjs) {
+        join_preds.push_back(rewrite_inner_cols(rc, item.inner_col_map));
+      }
+      root_rels.push_back(item.sub_rel);
+      const cascades::GroupId apply_g = memo.EnsureDerivedGroup(
+          root_rels, "decorr_apply:" + std::to_string(pi));
+      const uint8_t apply_jt =
+          item.spec.kind == SemiJoinKind()
+              ? uint8_t{4}
+              : (item.spec.kind == NullAwareAntiJoinKind()
+                     ? static_cast<uint8_t>(NullAwareAntiJoinKind())
+                     : uint8_t{5});
+      memo.AddExpression(
+          apply_g, LE{.operation = Op::kApply,
+                      .children = {root, sub_g},
+                      .predicate = join_preds.empty()
+                                       ? std::optional<Expr>(std::nullopt)
+                                       : std::optional<Expr>(And(join_preds)),
+                      .join_type = apply_jt,
+                      .correlated_columns = std::move(corr_cols)});
+      root = apply_g;
+    }
+  }
+  {
     if (has_win) {
       Strs pord;
       std::unordered_map<Str, Nameds> tgts;
@@ -2582,13 +3028,13 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
     }
     wrap(has_agg ? "aggregation" : "projection",
-         has_agg
-             ? LE{.operation = Op::kAggregation,
-                  .predicate = q.having_ ? std::optional<Expression>(q.having_)
-                                         : std::nullopt,
-                  .target_list = proj_items,
-                  .grouping_sets = q.grouping_keys_}
-             : LE{.operation = Op::kProjection, .target_list = proj_items});
+         has_agg ? LE{.operation = Op::kAggregation,
+                      .target_list = proj_items,
+                      .grouping_sets = q.grouping_keys_}
+                 : LE{.operation = Op::kProjection, .target_list = proj_items});
+    if (has_agg && q.having_) {
+      wrap("having", {.operation = Op::kSelection, .predicate = q.having_});
+    }
     if (q.distinct_ && !hid_semi) {
       wrap("distinct", {.operation = Op::kDistinct});
     }
@@ -2616,12 +3062,46 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
+  if (q.join_tree_ != nullptr) {
+    std::vector<cascades::ConflictRule> conflicts;
+    auto collect_conflicts =
+        [&](auto& self, const QueryData::JoinTreeNode& node) -> uint64_t {
+      if (node.left == nullptr && node.right == nullptr) {
+        return node.from_index < q.from_.size()
+                   ? memo.RelationMask({q.from_[node.from_index]})
+                   : uint64_t{0};
+      }
+      const uint64_t lm = node.left ? self(self, *node.left) : 0;
+      const uint64_t rm = node.right ? self(self, *node.right) : 0;
+      if (lm != 0 && rm != 0) {
+        // TES/SES conflict rules for non-inner joins:
+        // LEFT OUTER (0): right side depends on left side.
+        // RIGHT OUTER (1): left side depends on right side.
+        // FULL OUTER (2): both sides mutually depend on each other.
+        if (node.join_kind == 0) {
+          conflicts.push_back(cascades::ConflictRule{.from = rm, .to = lm});
+        } else if (node.join_kind == 1) {
+          conflicts.push_back(cascades::ConflictRule{.from = lm, .to = rm});
+        } else if (node.join_kind == 2) {
+          conflicts.push_back(cascades::ConflictRule{.from = rm, .to = lm});
+          conflicts.push_back(cascades::ConflictRule{.from = lm, .to = rm});
+        }
+      }
+      return lm | rm;
+    };
+    (void)collect_conflicts(collect_conflicts, *q.join_tree_);
+    if (!conflicts.empty()) {
+      memo.SetConflictRules(std::move(conflicts));
+    }
+  }
+
   cascades::PhysicalProperties props;
   props.require_row_position = q.require_row_position_;
   props.wait_for_write_intent = q.wait_for_write_intent_;
   props.access_method = opts.access_method;
-  if (decorrs.empty() && valid_ord) {
+  if (valid_ord) {
     Cols ordering;
+    std::vector<Str> sort_collations;
     for (const Expr& ord : q.order_expressions_) {
       const ExpressionBase* key = CollationOfExpression(ord) != Collation::kNone
                                       ? plan_detail::UnwrapCollateKey(ord)
@@ -2630,13 +3110,17 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         break;
       }
       ordering.push_back(key->AsColumnValue().GetColumnName());
+      sort_collations.emplace_back(
+          CollationName(CollationOfOrdering({ord}, in_sc)));
     }
     if (ordering.size() == q.order_expressions_.size()) {
       props.ordering = std::move(ordering);
       props.sort_ascending = q.order_ascending_;
       props.sort_nulls_first = q.order_nulls_first_;
+      props.sort_collations = std::move(sort_collations);
       props.collation =
           Str(CollationName(CollationOfOrdering(q.order_expressions_, in_sc)));
+      props.ordering_required = (q.limit_count_ == 0 && !hid_ord);
     }
   }
   if (q.limit_count_ != 0) {
@@ -2688,12 +3172,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       info.applied_rules += (i > 0 ? "," : "") + names[i];
     }
     best->plan->SetExplainInfo(std::move(info));
-    if (search.GetMemo().HasSnapshotProof()) {
+    if (search.GetMemo().HasSnapshotProof() || any_decorr_snapshot_proof) {
       best->plan->MarkDependsOnSnapshotProof();
     }
   }
 
-  if (!defer_post_where && !has_agg) {
+  if (!has_agg) {
     const Schema& act = best->plan->GetSchema();
     bool same = proj_items.size() == act.ColumnCount();
     for (size_t i = 0; same && i < proj_items.size(); ++i) {
@@ -2720,204 +3204,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
-  const auto dec_depth = [](size_t* p) { --(*p); };
-  std::unique_ptr<size_t, decltype(dec_depth)> depth_guard(
-      decorrs.empty() ? nullptr : &(++tls_decorrelation_depth), dec_depth);
-  std::vector<std::pair<DecorrSpec, Plan>> prepared;
-  for (DecorrSpec& spec : decorrs) {
-    QueryData iq;
-    iq.from_ = spec.from;
-    iq.aliases_ = spec.aliases;
-    iq.where_ = And(spec.inner_conjs);
-    Cols seen;
-    for (const Expr& ik : spec.inner_keys) {
-      if (const Col& col = ColOf(ik); rg::find(seen, col) == seen.end()) {
-        seen.push_back(col);
-        iq.select_.emplace_back(col);
-      }
-    }
-    for (const Col& col : spec.extra_inner_cols) {
-      if (rg::find(seen, col) == seen.end()) {
-        seen.push_back(col);
-        iq.select_.emplace_back(col);
-      }
-    }
-    if (spec.inner_having != nullptr) {
-      const auto add_delim_cols = [&](const Expr& e) {
-        if (!e) {
-          return;
-        }
-        for (const Col& col : e->TouchedColumns()) {
-          if (rg::find(seen, col) == seen.end()) {
-            seen.push_back(col);
-            iq.select_.emplace_back(col);
-          }
-        }
-      };
-      for (const Expr& g : spec.inner_group_by) {
-        add_delim_cols(g);
-      }
-      add_delim_cols(spec.inner_having);
-    }
-    ASSIGN_OR_RETURN(Plan, ip, Optimize(iq, ctx, opts));
-    if (spec.inner_having != nullptr) {
-      // Neumann-Kemper DelimJoin: group inner rows by (corr_keys...,
-      // inner_group_by...) and apply HAVING before Semi/AntiJoin.
-      Nameds delim_aggs;
-      std::function<Expr(const Expr&)> lift_aggs = [&](const Expr& e) -> Expr {
-        if (!e) {
-          return e;
-        }
-        if (e->Type() == TT::kAggregateExp) {
-          const Str alias = "__delim_agg_" + std::to_string(delim_aggs.size());
-          delim_aggs.emplace_back(alias, e);
-          return ColumnValueExp(alias);
-        }
-        auto kids = ExpressionChildren(e);
-        if (kids.empty()) {
-          return e;
-        }
-        bool changed = false;
-        for (Expr& k : kids) {
-          Expr nk = lift_aggs(k);
-          if (nk != k) {
-            changed = true;
-            k = std::move(nk);
-          }
-        }
-        return changed ? WithExpressionChildren(e, std::move(kids)) : e;
-      };
-      Expr rewritten_having = lift_aggs(spec.inner_having);
-      AggregatePayload payload;
-      std::vector<Str> added_keys;
-      const auto add_group_key = [&](const Expr& k) {
-        const Str printed = k->ToString();
-        if (rg::find(added_keys, printed) == added_keys.end()) {
-          added_keys.push_back(printed);
-          payload.group_keys.emplace_back(IsCol(k) ? ColOf(k).name : Str{}, k);
-        }
-      };
-      for (const Expr& ik : spec.inner_keys) {
-        add_group_key(ik);
-      }
-      for (const Expr& ig : spec.inner_group_by) {
-        add_group_key(ig);
-      }
-      payload.aggregates = std::move(delim_aggs);
-      payload.having = std::move(rewritten_having);
-      payload.estimated_groups = std::max(1.0, ip->EmitRowCount() * 0.5);
-      if (opts.operator_memory_budget_bytes > 0) {
-        payload.memory.memory_budget_bytes = opts.operator_memory_budget_bytes;
-      }
-      ip = std::make_shared<HashAggregatePlan>(std::move(ip),
-                                               std::move(payload));
-    }
-    prepared.emplace_back(std::move(spec), std::move(ip));
-  }
-  rg::stable_sort(prepared, [](const auto& a, const auto& b) {
-    return a.second->EmitRowCount() < b.second->EmitRowCount();
-  });
-  const auto to_cols = [](const Exprs& es) {
-    Cols cols;
-    rg::transform(es, std::back_inserter(cols), ColOf);
-    return cols;
-  };
-  for (auto& [spec, ip] : prepared) {
-    auto joined =
-        std::make_shared<ProductPlan>(best->plan, to_cols(spec.outer_keys), ip,
-                                      to_cols(spec.inner_keys), spec.kind);
-    if (!spec.residual_conjs.empty()) {
-      joined->SetJoinNotes({}, And(spec.residual_conjs));
-    }
-    if (SemiReductionProfitable(joined->Left(), joined->LeftKeys(),
-                                joined->Right(), joined->RightKeys())) {
-      joined->PreferSemiReduction();
-    }
-    WrapPlan(best->plan, std::move(joined));
-    if (ip != nullptr && ip->DependsOnSnapshotProof()) {
-      best->plan->MarkDependsOnSnapshotProof();
-    }
-  }
-
-  if (defer_post_where) {
-    if (has_win) {
-      Strs pord;
-      std::unordered_map<Str, Nameds> tgts;
-      for (const ExtractedWindow& s : win_specs) {
-        if (s.call->Type() != TT::kWindowFunctionExp) {
-          return Status::kNotImplemented;
-        }
-        const auto& call = s.call->AsWindowFunctionCallExpression();
-        Str sig = std::to_string(call.partition_by.size()) + ":";
-        for (const Expr& k : call.partition_by) {
-          sig += LenTag(ExprText(k));
-        }
-        if (!tgts.contains(sig)) {
-          pord.push_back(sig);
-        }
-        tgts[sig].emplace_back(s.output.name, s.call);
-      }
-      for (const Str& sig : pord) {
-        const auto pol = WindowPolicyForRows(
-            static_cast<double>(best->plan->EmitRowCount()));
-        WrapPlan(best->plan, std::make_shared<WindowPlan>(
-                                 best->plan, std::move(tgts[sig]), pol));
-      }
-    }
-    if (win_qual) {
-      WrapPlan(best->plan, std::make_shared<SelectionPlan>(
-                               best->plan, win_qual, best->plan->GetStats()));
-    }
-    if (has_agg) {
-      AggregatePayload pl;
-      for (const Expr& gk : q.grouping_keys_) {
-        pl.group_keys.emplace_back(IsCol(gk) ? ColOf(gk).name : Str{}, gk);
-      }
-      pl.aggregates = proj_items;
-      pl.estimated_groups =
-          q.grouping_keys_.empty()
-              ? 1.0
-              : std::max(1.0, best->plan->EmitRowCount() * 0.5);
-      if (opts.operator_memory_budget_bytes > 0) {
-        pl.memory.memory_budget_bytes = opts.operator_memory_budget_bytes;
-      }
-      WrapPlan(best->plan,
-               std::make_shared<HashAggregatePlan>(best->plan, std::move(pl)));
-    } else {
-      WrapPlan(best->plan,
-               std::make_shared<ProjectionPlan>(best->plan, proj_items));
-    }
-    if (q.distinct_) {
-      WrapPlan(best->plan, std::make_shared<DistinctPlan>(best->plan));
-    }
-  }
-
-  const bool def_sort = !decorrs.empty() && valid_ord;
-  const auto wrap_sort = [&](const Nameds& items) {
-    const Exprs es = NormalizeOrdering(eff_order, items);
-    const Schema& ssc = best->plan->GetSchema();
-    std::vector<SortKey> keys;
-    keys.reserve(es.size());
-    for (size_t i = 0; i < es.size(); ++i) {
-      keys.push_back(
-          {es[i], q.order_ascending_[i],
-           i < q.order_nulls_first_.size() ? q.order_nulls_first_[i] : nullopt,
-           CollationOfExpression(es[i], ssc)});
-    }
-    SortMemoryPolicy mem;
-    if (opts.operator_memory_budget_bytes > 0) {
-      mem.memory_budget_bytes = opts.operator_memory_budget_bytes;
-    }
-    mem.estimated_row_bytes =
-        cascades::EffectiveEstimatedRowBytes(rctx, ssc, kSortEstimatedRowBytes);
-    WrapPlan(
-        best->plan,
-        MakeSortPlan(best->plan, std::move(keys),
-                     static_cast<double>(best->plan->EmitRowCount()), mem));
-  };
-  if (def_sort && (has_agg || hid_ord)) {
-    wrap_sort(proj_items);
-  }
   if (!has_agg && hid_ord) {
     // Trim positionally so already-evaluated SELECT expressions do not rerun.
     const Schema& csc = best->plan->GetSchema();
@@ -2927,9 +3213,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                         ColumnValueExp(csc.GetColumn(i).Name()));
     }
     WrapPlan(best->plan, std::make_shared<ProjectionPlan>(best->plan, trim));
-  }
-  if (def_sort && !has_agg && !hid_ord) {
-    wrap_sort(exp_sel);
   }
 
   if (opts.dump_memo) {

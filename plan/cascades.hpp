@@ -103,6 +103,7 @@ struct LogicalExpression {
   std::string sample_weight_alias{};
   size_t depth_limit{0};
   std::optional<RecursiveDepthSpec> depth_spec{};
+  std::vector<ColumnName> correlated_columns{};
 
   [[nodiscard]] const std::vector<Row>& ValuesRows() const {
     return shared_values ? *shared_values : values;
@@ -185,6 +186,21 @@ struct ConjunctInfo {
   std::vector<std::string> relations;
 };
 
+// DPhyp (Moerkotte & Neumann 2008) hyperedge and conflict-rule (TES/SES)
+// primitives for connected subgraph-complement pair enumeration.
+struct HyperEdge {
+  uint64_t left{0};
+  uint64_t right{0};
+  [[nodiscard]] uint64_t Full() const noexcept { return left | right; }
+};
+
+struct ConflictRule {
+  // If a join's combined subset intersects `from`, then `to` must be completely
+  // contained within that join's combined subset (Moerkotte-Neumann CD-C).
+  uint64_t from{0};
+  uint64_t to{0};
+};
+
 class Memo {
  public:
   static constexpr size_t kDefaultExpressionCap = 4096;
@@ -207,6 +223,7 @@ class Memo {
   [[nodiscard]] StatusOr<GroupId> TryEnsureGroup(
       std::vector<std::string> relations);
   GroupId EnsureGroup(std::vector<std::string> relations);
+  bool RegisterAuxRelation(const std::string& name);
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
   [[nodiscard]] StatusOr<bool> TryAddExpression(GroupId group,
@@ -271,15 +288,30 @@ class Memo {
 
   std::vector<GroupId> DrainTouchedGroups();
   [[nodiscard]] bool Degraded() const { return degraded_; }
+  void MarkJoinEnumerationDegraded() { join_enumeration_degraded_ = true; }
+  [[nodiscard]] bool JoinEnumerationDegraded() const {
+    return join_enumeration_degraded_;
+  }
   [[nodiscard]] size_t Revision() const { return revision_; }
 
   void SetTableSchemas(std::unordered_map<std::string, Schema> schemas) {
     table_schemas_ = std::move(schemas);
     RefreshLogicalProperties();
   }
+  void SetTableUniqueKeys(
+      std::unordered_map<std::string, std::vector<std::vector<std::string>>>
+          unique_keys) {
+    table_unique_keys_ = std::move(unique_keys);
+    RefreshLogicalProperties();
+  }
   [[nodiscard]] const std::unordered_map<std::string, Schema>& GetTableSchemas()
       const {
     return table_schemas_;
+  }
+  [[nodiscard]] const std::unordered_map<std::string,
+                                         std::vector<std::vector<std::string>>>&
+  GetTableUniqueKeys() const {
+    return table_unique_keys_;
   }
   void SetRelationRows(std::unordered_map<std::string, double> rows) {
     relation_rows_ = std::move(rows);
@@ -289,6 +321,15 @@ class Memo {
     return found == relation_rows_.end() ? 1.0 : found->second;
   }
 
+  [[nodiscard]] const std::vector<uint64_t>& ConjunctMasks() const {
+    return conjunct_masks_;
+  }
+  void SetConflictRules(std::vector<ConflictRule> rules) {
+    conflict_rules_ = std::move(rules);
+  }
+  [[nodiscard]] const std::vector<ConflictRule>& ConflictRules() const {
+    return conflict_rules_;
+  }
   void Dump(std::ostream& out) const;
   [[nodiscard]] Expression ScanFilterFor(const Group& group) const;
   [[nodiscard]] Expression JoinConditionFor(const Group& left,
@@ -307,8 +348,11 @@ class Memo {
   std::vector<Expression> conjuncts_;
   std::vector<uint64_t> conjunct_masks_;
   std::vector<uint8_t> conjunct_root_only_;
+  std::vector<ConflictRule> conflict_rules_;
   std::vector<GroupId> touched_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
+  std::unordered_map<std::string, std::vector<std::vector<std::string>>>
+      table_unique_keys_;
   std::unordered_set<std::string> proven_one_to_one_;
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
@@ -317,6 +361,7 @@ class Memo {
   const size_t expression_cap_;
   size_t revision_{0};
   bool degraded_{false};
+  bool join_enumeration_degraded_{false};
 };
 
 using Bindings = std::unordered_map<std::string, GroupId>;
@@ -338,6 +383,10 @@ class Pattern {
   [[nodiscard]] bool Match(const Memo& memo, GroupId group,
                            const LogicalExpression& expression,
                            Bindings* bindings) const;
+  [[nodiscard]] std::vector<Bindings> MatchAll(
+      const Memo& memo, GroupId group, const LogicalExpression& expression,
+      size_t max_bindings = 64) const;
+  [[nodiscard]] bool HasNestedOp() const;
   [[nodiscard]] std::optional<LogicalOperator> RootOperation() const {
     return operation_;
   }
@@ -618,13 +667,9 @@ struct MemoryBudget {
              : default_bytes;
 }
 
-[[nodiscard]] inline size_t EffectiveEstimatedRowBytes(
-    const RuleContext& context, const Schema& schema,
-    size_t default_row_bytes = 64) {
-  return context.operator_memory_budget_bytes > 0
-             ? EstimateSchemaRowBytes(schema, default_row_bytes)
-             : default_row_bytes;
-}
+[[nodiscard]] size_t EffectiveEstimatedRowBytes(const RuleContext& context,
+                                                const Schema& schema,
+                                                size_t default_row_bytes = 64);
 
 [[nodiscard]] inline MemoryBudget EffectiveMemoryBudget(
     const RuleContext& context, const Schema& schema, size_t default_bytes,
@@ -815,6 +860,15 @@ class SearchEngine {
   size_t pruned_branches_{0};
   size_t rule_failure_count_{0};
 };
+
+// Enumerate connected (S1, S2) bipartitions of `full = (1ULL << n) - 1` (for
+// 2 <= n <= 63) connected by at least one hyperedge and satisfying all
+// conflict rules. Invokes `on_pair(s1, s2)` up to `max_pairs`; returns false
+// if truncated by `max_pairs`.
+bool EnumerateHypergraphPairs(
+    size_t n, const std::vector<HyperEdge>& edges,
+    const std::vector<ConflictRule>& conflict_rules, size_t max_pairs,
+    const std::function<bool(uint64_t, uint64_t)>& on_pair);
 
 bool IsStrictOnRelations(const Expression& expr,
                          const std::vector<std::string>& relations);

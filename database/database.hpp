@@ -156,11 +156,17 @@ class Database final : public CatalogReader {
   // 3B statistics freshness tracking & coalesced Auto-ANALYZE.
   void RecordTableDmlCommitted(std::string_view table_name,
                                uint64_t mutated_rows);
+  void RecordTableDmlOnCommit(TransactionContext& ctx,
+                              std::string_view table_name,
+                              uint64_t mutated_rows);
   [[nodiscard]] bool TableNeedsAutoAnalyze(std::string_view table_name) const;
   [[nodiscard]] uint64_t TablePendingMutations(
       std::string_view table_name) const;
+  [[nodiscard]] std::string TableLastAutoAnalyzeError(
+      std::string_view table_name) const;
   Status RunAutoAnalyzeTable(std::string_view table_name);
   size_t RunPendingAutoAnalyze(size_t max_tables = 4);
+  size_t MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables = 1);
 
   StatusOr<bool> TableExists(TransactionContext& ctx,
                              std::string_view name) override;
@@ -363,6 +369,7 @@ class Database final : public CatalogReader {
     int64_t last_analyzed_ms{0};
     int64_t next_retry_ms{0};
     uint32_t consecutive_failures{0};
+    std::string last_failure_reason;
     bool needs_auto_analyze{false};
     bool in_flight{false};
   };
@@ -372,6 +379,7 @@ class Database final : public CatalogReader {
 
   mutable std::mutex stats_freshness_mu_;
   std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
+  std::atomic<bool> auto_analyze_running_{false};
 
   std::unique_ptr<PageStorage> storage_;
 

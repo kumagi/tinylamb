@@ -48,7 +48,6 @@ enum class HighOp : uint8_t {
   kScan,
   kIndexScan,
   kIndexOnlyScan,
-  kIndexSkipScan,
   kBitmapScan,
   kMultiIndexCoveringScan,
   kMinMaxIndex,

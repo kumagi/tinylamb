@@ -830,8 +830,6 @@ const char* OpName(HighOp op) {
       return "indexscan";
     case HighOp::kIndexOnlyScan:
       return "indexonlyscan";
-    case HighOp::kIndexSkipScan:
-      return "indexskipscan";
     case HighOp::kBitmapScan:
       return "bitmapscan";
     case HighOp::kMultiIndexCoveringScan:

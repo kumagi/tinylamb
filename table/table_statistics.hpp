@@ -59,7 +59,8 @@ class ColumnStats {
       std::vector<ValueFrequency> lowest_values,
       std::vector<ValueFrequency> highest_values,
       std::vector<ValueFrequency> most_common_values, double correlation,
-      double degree_l2_norm = 0.0, double degree_linf_norm = 0.0);
+      double degree_l2_norm = 0.0, double degree_linf_norm = 0.0,
+      double avg_width_bytes = 0.0, uint8_t collation = 0);
 
   [[nodiscard]] ValueType Type() const { return type_; }
   [[nodiscard]] size_t Count() const { return non_null_count_; }
@@ -104,6 +105,8 @@ class ColumnStats {
   // LpBound (SIGMOD 2025) degree norms.
   [[nodiscard]] double DegreeL2Norm() const;
   [[nodiscard]] double DegreeLinfNorm() const;
+  [[nodiscard]] double AvgWidthBytes() const { return avg_width_bytes_; }
+  [[nodiscard]] uint8_t CollationId() const { return collation_; }
   [[nodiscard]] double EstimateRange(const std::optional<Value>& lower,
                                      bool lower_inclusive,
                                      const std::optional<Value>& upper,
@@ -132,7 +135,8 @@ class ColumnStats {
   // the TableStatistics vector decode knows the record version.
   void DecodeFixedFields(Decoder& decoder);
   void DecodeTail(Decoder& decoder, bool has_correlation, bool has_vector_stats,
-                  bool vector_has_presence_flag, bool has_degree_norms);
+                  bool vector_has_presence_flag, bool has_degree_norms,
+                  bool has_width_and_collation = false);
 
   ValueType type_{ValueType::kNull};
   size_t non_null_count_{0};
@@ -145,6 +149,8 @@ class ColumnStats {
   double correlation_{1.0};
   double degree_l2_norm_{0.0};
   double degree_linf_norm_{0.0};
+  double avg_width_bytes_{0.0};
+  uint8_t collation_{0};
   std::optional<VectorColumnStatistics> vector_stats_;
 };
 
@@ -184,6 +190,12 @@ class TableStatistics {
   // Table::LayoutGeneration() at ANALYZE time (0 = unmeasured / invalidated).
   // Derived statistics must clear this field.
   [[nodiscard]] uint64_t LayoutGeneration() const { return layout_generation_; }
+  [[nodiscard]] int64_t AnalyzedAtMs() const { return analyzed_at_ms_; }
+  [[nodiscard]] uint64_t ModificationCount() const {
+    return modification_count_;
+  }
+  void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
+  void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
 
   [[nodiscard]] double EstimateCount(int column_index, const Value& from,
                                      const Value& to) const;
@@ -220,6 +232,8 @@ class TableStatistics {
   std::shared_ptr<std::vector<ColumnStats>> stats_ =
       std::make_shared<std::vector<ColumnStats>>();
   uint64_t layout_generation_{0};
+  int64_t analyzed_at_ms_{0};
+  uint64_t modification_count_{0};
 };
 
 // Incremental row-at-a-time statistics builder using the same collector and
@@ -240,6 +254,8 @@ class StreamingStatsCollector {
   void AddDouble(slot_t col, double val);
   void AddVarChar(slot_t col, std::string_view val);
   [[nodiscard]] uint64_t RowCount() const noexcept;
+  [[nodiscard]] bool BudgetExceeded() const noexcept;
+  [[nodiscard]] bool HasVectorColumns() const noexcept;
   [[nodiscard]] std::vector<ColumnStats> FinishStats() const;
   [[nodiscard]] std::string FinishEncoded() const;
 

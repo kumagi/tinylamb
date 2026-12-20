@@ -40,6 +40,7 @@ struct PlanExplainInfo {
   std::optional<size_t> pruned_branches{};
   std::optional<size_t> consumed_steps{};
   std::optional<size_t> step_budget{};
+  std::optional<size_t> query_complexity_score{};
   std::string truncation_reason{};
 };
 
@@ -48,7 +49,6 @@ enum class PlanKind : uint8_t {
   kFullScan,
   kIndexScan,
   kIndexOnlyScan,
-  kIndexSkipScan,
   kBitmapScan,
   kMultiIndexCoveringScan,
   kMinMaxIndex,

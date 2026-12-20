@@ -43,9 +43,7 @@ class TopNPlan final : public PlanBase {
   }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     if (!stats_.has_value()) {
-      const size_t target =
-          with_ties_ ? child_->GetStats().Rows() : EmitRowCount();
-      stats_ = child_->GetStats().ScaleToRows(target);
+      stats_ = child_->GetStats().ScaleToRows(EmitRowCount());
     }
     return *stats_;
   }

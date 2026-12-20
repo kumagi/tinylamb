@@ -1207,7 +1207,7 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
   ASSIGN_OR_RETURN(Plan, plan,
                    OptimizeDmlSource(ctx, tname, std::move(where),
                                      std::move(select), wait, err));
-  if (cache_ok) {
+  if (cache_ok && !plan->SearchIncomplete()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
     if (db->SchemaEpoch() == epoch) {
       *cached = RememberSpecializedPlan(fp, epoch, params, kind, plan, table,

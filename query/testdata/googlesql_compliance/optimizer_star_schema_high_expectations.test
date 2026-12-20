@@ -90,7 +90,7 @@ ARRAY<STRUCT<sale_id INT64>>[{1001}, {1003}]
 # Future: FactScan columns=customer_id,revenue
 [mode=explain]
 [plan_contains=HashJoin]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [name=fact_preaggregates_before_many_to_one_dimensions]
 SELECT c.tier, SUM(f.revenue) AS total
 FROM opt_fact_sales f JOIN opt_dim_customer c
@@ -106,7 +106,7 @@ ARRAY<STRUCT<tier STRING, total INT64>>[
 # Future: Join after Aggregate
 [mode=explain]
 [plan_contains=HashJoin]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [name=group_by_dimension_attribute_uses_key_preaggregation]
 SELECT c.region_id, SUM(f.qty) AS qty
 FROM opt_fact_sales f JOIN opt_dim_customer c
@@ -204,7 +204,7 @@ ARRAY<STRUCT<n INT64, total INT64>>[{4, 390}]
 
 # Future: AggregatePushdown through UnionAll
 [mode=explain]
-[plan_contains=GroupAgg]
+[plan_contains=op=reduce]
 [name=partitionwise_aggregate_combines_partial_results]
 SELECT customer_id, SUM(revenue) AS total
 FROM (

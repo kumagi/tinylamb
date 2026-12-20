@@ -5667,7 +5667,9 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     ctx.states[c].dict.Finalize(&pc.dicts[c], &pc.dict_kinds[c]);
     pc.col_synopses[c] = ctx.states[c].synopsis.Finish(pc.total_rows);
   }
-  pc.serialized_column_stats = ctx.stats.FinishEncoded();
+  if (!ctx.stats.BudgetExceeded() && !ctx.stats.HasVectorColumns()) {
+    pc.serialized_column_stats = ctx.stats.FinishEncoded();
+  }
   return pc;
 }
 

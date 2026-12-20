@@ -238,7 +238,7 @@
 | `inner_join_not_null_inference` | draft |
 | `regexp_prefix_extraction` | draft |
 | `deterministic_function_cse` | draft |
-| `boolean_filter_pullup` | draft |
+| `boolean_filter_pullup` | retired (`factor_or_common_and` へ統合) |
 | `distribute_or_over_and_budgeted` | draft |
 
 ### 現行登録の確認

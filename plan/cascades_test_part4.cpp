@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <string_view>
 
+#include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -3441,6 +3442,110 @@ TEST(CascadesTest, UniqueNotNullAndRequiredOrderingEnforcerAndLimitOverrideBB) {
     EXPECT_GT(best->cost, 10.0);
     EXPECT_GT(engine.QueryComplexityScore(), 0U);
   }
+
+  // 3. Composite NOT NULL UNIQUE key registered via SetTableUniqueKeys.
+  {
+    Memo memo;
+    Column c1("a", ValueType::kInt64);
+    Column c2("b", ValueType::kInt64);
+    c1.SetNotNull(true);
+    c2.SetNotNull(true);
+    memo.SetTableSchemas({{"cu", Schema("cu", {c1, c2})}});
+    memo.SetTableUniqueKeys({{"cu", {{"a", "b"}}}});
+    const GroupId g = memo.Build({"cu"}, {});
+    memo.DeriveLogicalProperties(g);
+    const auto& lp = memo.Get(g).logical_properties;
+    EXPECT_FALSE(lp.IsUniqueOn({"cu.a"}));
+    EXPECT_TRUE(lp.IsUniqueOn({"cu.a", "cu.b"}));
+  }
+
+  // 4. Limit(Sort -> TopN) child_cost_override under Branch-and-Bound must
+  //    match exhaustive optimal cost even when Sort alone exceeds best_score.
+  {
+    Schema sc("t", {Column("k", ValueType::kInt64)});
+    Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    Memo memo;
+    const GroupId g_scan = memo.Build({"t"}, {});
+    const GroupId g_sort = memo.EnsureDerivedGroup({"t"}, "sort_bb");
+    memo.AddExpression(g_sort,
+                       LogicalExpression{
+                           .operation = LogicalOperator::kSort,
+                           .children = {g_scan},
+                           .target_list = {NamedExpression(
+                               "k", ColumnValueExp(ColumnName("t", "k")))},
+                           .sort_ascending = {true},
+                       });
+    const GroupId g_lim = memo.EnsureDerivedGroup({"t"}, "lim_bb");
+    // Alternative 0: cheap dummy limit with cost 50.
+    memo.AddExpression(g_lim, LogicalExpression{
+                                  .operation = LogicalOperator::kScan,
+                                  .table = "t",
+                              });
+    // Alternative 1: Limit(Sort(Scan)) where Scan=10, Sort=80 (total 90 > 50),
+    // but TopN override drops Sort cost and pays Scan(10) + TopN(15) = 25.
+    memo.AddExpression(g_lim, LogicalExpression{
+                                  .operation = LogicalOperator::kLimit,
+                                  .children = {g_sort},
+                                  .limit_count = 5,
+                              });
+    auto impl = [&](GroupId g, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      if (g == g_lim && e.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 50.0, .estimated_rows = 5.0}};
+      }
+      if (e.operation == LogicalOperator::kScan) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 10.0, .estimated_rows = 100.0}};
+      }
+      if (e.operation == LogicalOperator::kSort) {
+        return {PlanAlternative{
+            .plan = leaf, .local_cost = 80.0, .estimated_rows = 100.0}};
+      }
+      if (e.operation == LogicalOperator::kLimit) {
+        return {PlanAlternative{.plan = leaf,
+                                .local_cost = 15.0,
+                                .estimated_rows = 5.0,
+                                .child_cost_override = kids[0].children_cost}};
+      }
+      return {};
+    };
+    const RuleSet empty_rules;
+    SearchEngine exhaust(memo, empty_rules);
+    exhaust.SetBranchAndBoundForTest(false);
+    auto best_ex = exhaust.Optimize(g_lim, PhysicalProperties{}, impl, {});
+    SearchEngine bb(memo, empty_rules);
+    bb.SetBranchAndBoundForTest(true);
+    auto best_bb = bb.Optimize(g_lim, PhysicalProperties{}, impl, {});
+    ASSERT_TRUE(best_ex.has_value());
+    ASSERT_TRUE(best_bb.has_value());
+    EXPECT_DOUBLE_EQ(best_ex->cost, 25.0);
+    EXPECT_DOUBLE_EQ(best_bb->cost, 25.0);
+  }
+
+  // 5. Pattern::MatchAll enumerates multiple grandchild bindings instead of
+  //    stopping at the first matching child expression.
+  {
+    Memo memo;
+    (void)memo.Build({"a", "b", "c"}, {});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gab = memo.EnsureGroup({"a", "b"});
+    memo.AddExpression(gab, memo.NewJoin(ga, gb));
+    memo.AddExpression(gab, memo.NewJoin(gb, ga));
+    const GroupId gabc = memo.EnsureGroup({"a", "b", "c"});
+    memo.AddExpression(gabc, memo.NewJoin(gab, gc));
+
+    const Pattern pat =
+        dsl::Join(dsl::Join(dsl::Any("x"), dsl::Any("y")), dsl::Any("z"));
+    const auto all =
+        pat.MatchAll(memo, gabc, memo.Get(gabc).expressions.back());
+    ASSERT_EQ(all.size(), 2U);
+    EXPECT_NE(all[0].at("x"), all[1].at("x"));
+  }
 }
 
 TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
@@ -3497,6 +3602,389 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
     return e.operation == LogicalOperator::kJoin ||
            e.operation == LogicalOperator::kCrossJoin;
   }));
+
+  // Phase 10.2: correlated Selection beneath kApply is pulled up by
+  // apply_pushdown_selection and then decorrelated into kSemiJoin.
+  {
+    Memo m2;
+    (void)m2.Build({"a", "b"}, {});
+    const GroupId g_a = m2.EnsureGroup({"a"});
+    const GroupId g_b = m2.EnsureGroup({"b"});
+    const Expression local_pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "v")), BinaryOperation::kGreaterThan,
+        ConstantValueExp(Value(int64_t{10})));
+    const Expression both_pred =
+        BinaryExpressionExp(pred, BinaryOperation::kAnd, local_pred);
+    const GroupId g_sel = m2.EnsureDerivedGroup({"b"}, "corr_sel_inner");
+    m2.AddExpression(g_sel, LogicalExpression{
+                                .operation = LogicalOperator::kSelection,
+                                .children = {g_b},
+                                .predicate = both_pred,
+                            });
+    const GroupId g_app = m2.EnsureDerivedGroup({"a", "b"}, "corr_semi_apply");
+    LogicalExpression app_le;
+    app_le.operation = LogicalOperator::kApply;
+    app_le.join_type = 4;  // Semi
+    app_le.children = {g_a, g_sel};
+    app_le.correlated_columns = {ColumnName("a", "k")};
+    m2.AddExpression(g_app, app_le);
+
+    LogicalExpression app_no_corr = app_le;
+    app_no_corr.correlated_columns.clear();
+    EXPECT_NE(app_le.Fingerprint(), app_no_corr.Fingerprint());
+
+    RuleSet rules;
+    for (const auto& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "apply_pushdown_selection" ||
+          r.Name() == "apply_decorrelate_to_join") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine eng2(m2, rules);
+    eng2.Explore(g_app);
+    const auto& out_exprs = eng2.GetMemo().Get(g_app).expressions;
+    EXPECT_TRUE(std::ranges::any_of(out_exprs, [](const LogicalExpression& e) {
+      return e.operation == LogicalOperator::kSemiJoin && e.predicate &&
+             *e.predicate;
+    }));
+  }
+}
+
+TEST(CascadesTest, FixedStepBudgetBoundaryAndRuleOrderReversalAndF2Oracle) {
+  // 1. Fixed step budget boundary: just-before vs just-after cutoff both
+  //    produce legal plans with valid costs.
+  {
+    Schema sa("a", {Column("k", ValueType::kInt64)});
+    Schema sb("b", {Column("k", ValueType::kInt64)});
+    Plan pa = std::make_shared<ValuesPlan>(sa, std::vector<Row>{});
+    Plan pb = std::make_shared<ValuesPlan>(sb, std::vector<Row>{});
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    auto run_with_budget = [&](size_t budget) {
+      Memo memo;
+      memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+      const GroupId root =
+          memo.Build({"a", "b"}, {ConjunctInfo{eq, {"a", "b"}}});
+      SearchEngine eng(memo, RuleSet::Default());
+      eng.SetStepBudget(budget);
+      auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                      const std::vector<BestPlan>& kids,
+                      const PhysicalProperties&,
+                      const RuleContext&) -> std::vector<PlanAlternative> {
+        if (e.operation == LogicalOperator::kScan) {
+          return {PlanAlternative{.plan = e.table == "a" ? pa : pb,
+                                  .local_cost = 5.0,
+                                  .estimated_rows = 10.0}};
+        }
+        if (e.operation == LogicalOperator::kJoin && kids.size() == 2) {
+          return {PlanAlternative{.plan = kids[0].plan,
+                                  .local_cost = 10.0,
+                                  .estimated_rows = 10.0}};
+        }
+        return {};
+      };
+      return eng.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+    };
+    const auto tight = run_with_budget(1);
+    const auto full = run_with_budget(1024);
+    ASSERT_TRUE(tight.has_value());
+    ASSERT_TRUE(full.has_value());
+    EXPECT_DOUBLE_EQ(tight->cost, full->cost);
+  }
+
+  // 2. Rule-order reversal: reversing Default() rules must not mix a tagged
+  //    outer-join child group into base inner-join enumeration.
+  {
+    Memo m1, m2;
+    (void)m1.Build({"a", "b", "c"}, {});
+    (void)m2.Build({"a", "b", "c"}, {});
+    const GroupId o1 = m1.EnsureDerivedGroup({"a", "b"}, "outer_branch");
+    m1.AddExpression(
+        o1, LogicalExpression{
+                .operation = LogicalOperator::kOuterJoin,
+                .children = {m1.EnsureGroup({"a"}), m1.EnsureGroup({"b"})},
+                .join_type = 0,
+            });
+    const GroupId r1 = m1.EnsureDerivedGroup({"a", "b", "c"}, "top_branch");
+    m1.AddExpression(r1, LogicalExpression{
+                             .operation = LogicalOperator::kJoin,
+                             .children = {o1, m1.EnsureGroup({"c"})},
+                         });
+    const GroupId o2 = m2.EnsureDerivedGroup({"a", "b"}, "outer_branch");
+    m2.AddExpression(
+        o2, LogicalExpression{
+                .operation = LogicalOperator::kOuterJoin,
+                .children = {m2.EnsureGroup({"a"}), m2.EnsureGroup({"b"})},
+                .join_type = 0,
+            });
+    const GroupId r2 = m2.EnsureDerivedGroup({"a", "b", "c"}, "top_branch");
+    m2.AddExpression(r2, LogicalExpression{
+                             .operation = LogicalOperator::kJoin,
+                             .children = {o2, m2.EnsureGroup({"c"})},
+                         });
+    RuleSet rev;
+    const auto& def_rules = RuleSet::Default().Rules();
+    for (auto it = def_rules.rbegin(); it != def_rules.rend(); ++it) {
+      rev.Add(*it);
+    }
+    SearchEngine e1(m1, RuleSet::Default());
+    e1.Explore(r1);
+    SearchEngine e2(m2, rev);
+    e2.Explore(r2);
+    EXPECT_FALSE(e1.GetMemo().JoinEnumerationClaimed(r1));
+    EXPECT_FALSE(e2.GetMemo().JoinEnumerationClaimed(r2));
+  }
+
+  // 3. F2 all-permutations oracle for a pure 3-way ternary hyperedge.
+  {
+    const Expression ternary = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),
+                            BinaryOperation::kAdd,
+                            ColumnValueExp(ColumnName("b", "k"))),
+        BinaryOperation::kEquals, ColumnValueExp(ColumnName("c", "k")));
+    Memo memo;
+    const GroupId root =
+        memo.Build({"a", "b", "c"}, {ConjunctInfo{ternary, {"a", "b", "c"}}});
+    SearchEngine eng(memo, RuleSet::Default());
+    eng.Explore(root);
+    EXPECT_FALSE(eng.GetMemo().HasBinarySpanningGraph());
+    // All 3 bipartitions {a}|{b,c}, {b}|{a,c}, {c}|{a,b} must be present.
+    std::unordered_set<GroupId> left_children;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if ((e.operation == LogicalOperator::kJoin ||
+           e.operation == LogicalOperator::kCrossJoin) &&
+          e.children.size() == 2) {
+        left_children.insert(e.children[0]);
+      }
+    }
+    EXPECT_GE(left_children.size(), 3U);
+  }
+}
+
+TEST(CascadesTest, Phase102GeneralDependentJoinUnnestingRulesAndMarkSingle) {
+  const Expression corr_eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+
+  // 1. ApplyPushdownProjection + ApplyPushdownSelection +
+  // ApplyDecorrelateToJoin
+  //    emitting JoinKind::kMark (join_type == 7) for Semi/Mark subqueries.
+  {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId gsel = memo.EnsureDerivedGroup({"r"}, "sel_corr");
+    memo.AddExpression(gsel, LogicalExpression{
+                                 .operation = LogicalOperator::kSelection,
+                                 .children = {gr},
+                                 .predicate = corr_eq,
+                             });
+    const GroupId gproj = memo.EnsureDerivedGroup({"r"}, "proj_r");
+    memo.AddExpression(
+        gproj, LogicalExpression{
+                   .operation = LogicalOperator::kProjection,
+                   .children = {gsel},
+                   .target_list = {{"k", ColumnValueExp(ColumnName("r", "k"))}},
+               });
+    const GroupId root = memo.EnsureDerivedGroup({"l", "r"}, "mark_apply");
+    memo.AddExpression(root,
+                       LogicalExpression{
+                           .operation = LogicalOperator::kApply,
+                           .children = {gl, gproj},
+                           .join_type = static_cast<uint8_t>(JoinKind::kMark),
+                       });
+    SearchEngine eng(memo, RuleSet::Default());
+    eng.Explore(root);
+    bool found_mark_join = false;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if (e.operation == LogicalOperator::kJoin &&
+          e.join_type == static_cast<uint8_t>(JoinKind::kMark)) {
+        found_mark_join = true;
+      }
+    }
+    EXPECT_TRUE(found_mark_join);
+  }
+
+  // 2. ApplyPushdownAggregation: SUM(v) under LEFT Apply decorrelates into
+  //    OuterJoin(L, Agg({r.k}, SUM, R)), whereas keyless COUNT(*) under LEFT
+  //    Apply is preserved (refused) so empty-input COUNT=0 is never lost.
+  {
+    auto run_agg_apply = [&](AggregationType at) {
+      Memo memo;
+      (void)memo.Build({"l", "r"});
+      const GroupId gl = memo.EnsureGroup({"l"});
+      const GroupId gr = memo.EnsureGroup({"r"});
+      const GroupId gsel = memo.EnsureDerivedGroup({"r"}, "sel_corr");
+      memo.AddExpression(gsel, LogicalExpression{
+                                   .operation = LogicalOperator::kSelection,
+                                   .children = {gr},
+                                   .predicate = corr_eq,
+                               });
+      const GroupId gagg = memo.EnsureDerivedGroup({"r"}, "agg_r");
+      memo.AddExpression(
+          gagg,
+          LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gsel},
+              .target_list = {{"a0",
+                               AggregateExpressionExp(
+                                   at, ColumnValueExp(ColumnName("r", "v")))}},
+          });
+      const GroupId root =
+          memo.EnsureDerivedGroup({"l", "r"}, "left_agg_apply");
+      memo.AddExpression(root, LogicalExpression{
+                                   .operation = LogicalOperator::kApply,
+                                   .children = {gl, gagg},
+                                   .join_type = 1,  // LEFT
+                               });
+      SearchEngine eng(memo, RuleSet::Default());
+      eng.Explore(root);
+      bool found_outer = false;
+      for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+        if (e.operation == LogicalOperator::kOuterJoin) {
+          found_outer = true;
+        }
+      }
+      return found_outer;
+    };
+    EXPECT_TRUE(run_agg_apply(AggregationType::kSum));
+    EXPECT_FALSE(run_agg_apply(AggregationType::kCount));
+  }
+
+  // 3. ApplyPushdownJoin + ApplyPushdownUnion + ApplyMagicSets.
+  {
+    Memo memo;
+    (void)memo.Build({"l", "r", "s"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId gs = memo.EnsureGroup({"s"});
+    const GroupId gsel = memo.EnsureDerivedGroup({"r"}, "sel_corr");
+    memo.AddExpression(gsel, LogicalExpression{
+                                 .operation = LogicalOperator::kSelection,
+                                 .children = {gr},
+                                 .predicate = corr_eq,
+                             });
+    const GroupId gj = memo.EnsureDerivedGroup({"r", "s"}, "inner_join");
+    memo.AddExpression(gj, LogicalExpression{
+                               .operation = LogicalOperator::kJoin,
+                               .children = {gsel, gs},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("r", "k")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("s", "k"))),
+                           });
+    const GroupId root = memo.EnsureDerivedGroup({"l", "r", "s"}, "apply_j");
+    memo.AddExpression(root, LogicalExpression{
+                                 .operation = LogicalOperator::kApply,
+                                 .children = {gl, gj},
+                                 .join_type = 0,
+                                 .correlated_columns = {ColumnName("l", "k")},
+                             });
+    SearchEngine eng(memo, RuleSet::Default());
+    eng.Explore(root);
+    bool found_pushed_join = false;
+    bool found_magic_join = false;
+    for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+      if (e.operation == LogicalOperator::kJoin && e.children.size() == 2) {
+        if (eng.GetMemo()
+                .Get(e.children[0])
+                .tag.starts_with("apply_push_join:")) {
+          found_pushed_join = true;
+        }
+        if (eng.GetMemo().Get(e.children[1]).tag.starts_with("magic_apply:")) {
+          found_magic_join = true;
+        }
+      }
+    }
+    EXPECT_TRUE(found_pushed_join);
+    EXPECT_TRUE(found_magic_join);
+  }
+}
+
+TEST(CascadesTest, DPhypConflictRulesAndEagerAggSumOverLeftOuterJoin) {
+  // 1. DPhyp hypergraph + conflict rule (TES/SES): 3-relation chain a - b - c
+  //    with conflict rule {b} -> {a} (e.g. a LEFT JOIN b) forbids splitting {b,
+  //    c} away from {a}.
+  {
+    const std::vector<HyperEdge> edges = {
+        HyperEdge{.left = 0b001, .right = 0b010},
+        HyperEdge{.left = 0b010, .right = 0b100},
+    };
+    const std::vector<ConflictRule> rules = {
+        ConflictRule{.from = 0b010, .to = 0b001},
+    };
+    std::vector<std::pair<uint64_t, uint64_t>> pairs;
+    const bool complete = EnumerateHypergraphPairs(
+        3, edges, rules, 64, [&](uint64_t s1, uint64_t s2) {
+          pairs.emplace_back(s1, s2);
+          return true;
+        });
+    EXPECT_TRUE(complete);
+    // Only ({a,b}, {c}) = (0b011, 0b100) satisfies {b}->{a}; ({a}, {b,c}) is
+    // forbidden because s2={b,c} intersects {b} without containing {a}.
+    ASSERT_EQ(pairs.size(), 1U);
+    EXPECT_EQ(pairs[0].first, 0b011U);
+    EXPECT_EQ(pairs[0].second, 0b100U);
+  }
+
+  // 2. EagerAggOverJoin: SUM(INT64) pushed onto preserved left side of LEFT
+  //    OUTER JOIN when right join key is unique, and refused when not unique.
+  {
+    auto run_eager_sum = [&](bool right_unique) {
+      Memo memo;
+      (void)memo.Build({"fact", "dim"});
+      memo.SetTableSchemas(
+          {{"fact", Schema("fact", {Column("g", ValueType::kInt64),
+                                    Column("fk", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)})},
+           {"dim", Schema("dim", {Column("pk", ValueType::kInt64)})}});
+      if (right_unique) {
+        memo.SetTableUniqueKeys({{"dim", {{"pk"}}}});
+      }
+      const GroupId gf = memo.EnsureGroup({"fact"});
+      const GroupId gd = memo.EnsureGroup({"dim"});
+      const GroupId gj = memo.EnsureDerivedGroup({"fact", "dim"}, "loj");
+      memo.AddExpression(gj, LogicalExpression{
+                                 .operation = LogicalOperator::kOuterJoin,
+                                 .children = {gf, gd},
+                                 .predicate = BinaryExpressionExp(
+                                     ColumnValueExp(ColumnName("fact", "fk")),
+                                     BinaryOperation::kEquals,
+                                     ColumnValueExp(ColumnName("dim", "pk"))),
+                                 .join_type = 0,  // LEFT
+                             });
+      const GroupId root = memo.EnsureDerivedGroup({"fact", "dim"}, "agg_top");
+      memo.AddExpression(
+          root,
+          LogicalExpression{
+              .operation = LogicalOperator::kAggregation,
+              .children = {gj},
+              .target_list = {{"g", ColumnValueExp(ColumnName("fact", "g"))},
+                              {"s",
+                               AggregateExpressionExp(
+                                   AggregationType::kSum,
+                                   ColumnValueExp(ColumnName("fact", "v")))}},
+              .grouping_sets = {ColumnValueExp(ColumnName("fact", "g"))},
+          });
+      SearchEngine eng(memo, RuleSet::Default());
+      eng.Explore(root);
+      bool found_eager = false;
+      for (const LogicalExpression& e : eng.GetMemo().Get(root).expressions) {
+        if (e.operation == LogicalOperator::kAggregation &&
+            e.children.size() == 1 &&
+            eng.GetMemo()
+                .Get(e.children[0])
+                .tag.starts_with("eager_agg_join:")) {
+          found_eager = true;
+        }
+      }
+      return found_eager;
+    };
+    EXPECT_TRUE(run_eager_sum(true));
+    EXPECT_FALSE(run_eager_sum(false));
+  }
 }
 
 }  // namespace tinylamb::cascades

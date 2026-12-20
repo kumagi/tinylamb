@@ -2431,11 +2431,14 @@ std::string PipelineExecutor::ExplainPipeline() const {
   for (const std::string& line : stage_descriptions_) {
     oss << line << "\n";
   }
-  oss << "Pipeline: stages=" << stage_descriptions_.size()
-      << " dop=" << m.effective_dop << " granted=" << m.granted_bytes
-      << "B op_budget=" << m.operator_budget_bytes
-      << "B grant_wait_ms=" << m.grant_wait_ms
-      << " llvm_stages=" << m.native_stages
+  oss << "Pipeline: stages=" << stage_descriptions_.size();
+  if (m.effective_dop > 0 || m.granted_bytes > 0 ||
+      m.operator_budget_bytes > 0) {
+    oss << " dop=" << m.effective_dop << " granted=" << m.granted_bytes
+        << "B op_budget=" << m.operator_budget_bytes
+        << "B grant_wait_ms=" << m.grant_wait_ms;
+  }
+  oss << " llvm_stages=" << m.native_stages
       << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
       << " lamb_dict_jit_batches=" << m.lamb_dict_jit_batches
       << " lamb_rle_jit_batches=" << m.lamb_rle_jit_batches

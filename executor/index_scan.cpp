@@ -719,11 +719,3 @@ void IndexScan::Dump(std::ostream& o, int /*indent*/) const {
 }
 
 }  // namespace tinylamb
-namespace tinylamb {
-
-void IndexSkipScanExecutor::Dump(std::ostream& o, int indent) const {
-  o << "IndexSkipScan\n" << std::string(static_cast<size_t>(indent) + 2, ' ');
-  inner_->Dump(o, indent + 2);
-}
-
-}  // namespace tinylamb

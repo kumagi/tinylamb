@@ -890,7 +890,8 @@ TEST_F(OptimizerTest, NotExistsBecomesAntiJoin) {
   const Plan& plan = plan_or.Value();
   std::ostringstream logical;
   logical << *plan;
-  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+  EXPECT_TRUE(logical.str().find("Anti Join") != std::string::npos ||
+              logical.str().find("MergeAntiJoin") != std::string::npos)
       << logical.str();
   EXPECT_EQ(logical.str().find("Null-aware Anti Join"), std::string::npos)
       << logical.str();
@@ -920,7 +921,8 @@ TEST_F(OptimizerTest, NotExistsChecksResidualBeforeRejectingProbe) {
   logical << *plan;
   Executor executor = plan->EmitExecutor(context);
 
-  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+  EXPECT_TRUE(logical.str().find("Anti Join") != std::string::npos ||
+              logical.str().find("MergeAntiJoin") != std::string::npos)
       << logical.str();
   // All keys match, but d4 = 16 only excludes c1 in [0, 16).
   EXPECT_EQ(CountRows(executor), 84);
@@ -1042,7 +1044,8 @@ TEST_F(OptimizerTest, NotInWithNotNullKeysBecomesAntiJoin) {
   const Plan& plan = plan_or.Value();
   std::ostringstream logical;
   logical << *plan;
-  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+  EXPECT_TRUE(logical.str().find("Anti Join") != std::string::npos ||
+              logical.str().find("MergeAntiJoin") != std::string::npos)
       << logical.str();
   EXPECT_EQ(logical.str().find("Null-aware Anti Join"), std::string::npos)
       << logical.str();
@@ -2698,8 +2701,16 @@ TEST_F(OptimizerTest, P0Section2FingerprintInListDoubleOrderAndTryBuild64) {
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
-  // 3. 64-table query returns clean Status error via TryBuild instead of UB.
+  // 3. 63-table TryBuild succeeds; 64-table query returns clean Status error.
   {
+    std::vector<std::string> rels63;
+    rels63.reserve(63);
+    for (int i = 0; i < 63; ++i) {
+      rels63.push_back("r" + std::to_string(i));
+    }
+    cascades::Memo m63;
+    EXPECT_TRUE(m63.TryBuild(rels63).HasValue());
+
     QueryData big;
     for (int i = 0; i < 64; ++i) {
       const std::string alias = "t" + std::to_string(i);
@@ -2712,6 +2723,63 @@ TEST_F(OptimizerTest, P0Section2FingerprintInListDoubleOrderAndTryBuild64) {
     ASSERT_SUCCESS(big.Rewrite(ctx));
     const auto res = Optimizer::Optimize(big, ctx);
     EXPECT_FALSE(res.HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // 4. Fingerprint separates TextDomain, IsInterval, and LIMIT WITH TIES.
+  {
+    Column td_plain("s", ValueType::kVarChar);
+    Column td_ts("s", ValueType::kVarChar);
+    td_ts.SetTextDomain(TextDomain::kTimestamp);
+    cascades::LogicalExpression e_plain;
+    e_plain.operation = cascades::LogicalOperator::kValues;
+    e_plain.output_schema = Schema("s", {td_plain});
+    cascades::LogicalExpression e_ts = e_plain;
+    e_ts.output_schema = Schema("s", {td_ts});
+    EXPECT_NE(e_plain.Fingerprint(), e_ts.Fingerprint());
+
+    Column iv_plain("s", ValueType::kVarChar);
+    Column iv_col("s", ValueType::kVarChar);
+    iv_col.SetInterval(true);
+    cascades::LogicalExpression e_iv = e_plain;
+    e_iv.output_schema = Schema("s", {iv_col});
+    EXPECT_NE(e_plain.Fingerprint(), e_iv.Fingerprint());
+
+    cascades::LogicalExpression lim_plain;
+    lim_plain.operation = cascades::LogicalOperator::kLimit;
+    lim_plain.limit_count = 5;
+    lim_plain.with_ties = false;
+    cascades::LogicalExpression lim_ties = lim_plain;
+    lim_ties.with_ties = true;
+    EXPECT_NE(lim_plain.Fingerprint(), lim_ties.Fingerprint());
+  }
+
+  // 5. SimplifyFilter must NOT fold throwing (1/0) IN/NOT IN to FALSE.
+  {
+    TransactionContext writer = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(writer,
+                         Schema("P02Throw", {Column("k", ValueType::kInt64)})));
+    ASSERT_TRUE(tbl.Insert(writer.txn_, Row({Value(int64_t{0})})).HasValue());
+    ASSERT_SUCCESS(writer.PreCommit());
+
+    const Expression col = ColumnValueExp(ColumnName("P02Throw", "k"));
+    const Expression div0 = BinaryExpressionExp(
+        ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide, col);
+    const Expression in1 =
+        InExpressionExp(div0, {ConstantValueExp(Value(int64_t{1}))});
+    const Expression not_in1 = UnaryExpressionExp(in1, UnaryOperation::kNot);
+    QueryData q{{"P02Throw"},
+                BinaryExpressionExp(in1, BinaryOperation::kAnd, not_in1),
+                {NamedExpression("k", col)}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    EXPECT_FALSE(exec->Next(&row, nullptr));
+    EXPECT_NE(exec->GetStatus(), Status::kSuccess);
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 }

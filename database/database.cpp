@@ -836,11 +836,14 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
                    BPlusTree::Open(ctx.txn_, kDefaultFunctionRoot));
   database->functions_ = functions;
   std::vector<std::string> orphaned_temp_tables;
+  std::vector<std::string> persisted_tables;
   {
     BPlusTreeIterator iter = database->catalog_.Begin(ctx.txn_);
     for (; iter.IsValid(); ++iter) {
       if (IsTempTablePhysicalName(iter.Key())) {
         orphaned_temp_tables.push_back(iter.Key());
+      } else {
+        persisted_tables.push_back(iter.Key());
       }
     }
     RETURN_IF_FAIL(iter.GetStatus());
@@ -871,6 +874,26 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     RETURN_IF_FAIL(cleanup_ctx.PreCommit());
   }
   RETURN_IF_FAIL(database->ReconcileVersionMismatchedTlcsOnOpen());
+  if (!persisted_tables.empty()) {
+    TransactionContext stats_ctx = database->BeginReadOnlyContext();
+    std::scoped_lock lock(database->stats_freshness_mu_);
+    for (const std::string& tname : persisted_tables) {
+      auto st_or = database->GetStatistics(stats_ctx, tname);
+      if (!st_or.HasValue()) {
+        continue;
+      }
+      const TableStatistics& st = st_or.Value();
+      auto& entry = database->stats_freshness_[tname];
+      entry.analyzed_rows = st.Rows();
+      entry.committed_mutations = st.ModificationCount();
+      entry.last_analyzed_ms = st.AnalyzedAtMs();
+      entry.layout_generation = st.LayoutGeneration();
+      const uint64_t threshold = std::max<uint64_t>(256, st.Rows() / 5);
+      if (st.AnalyzedAtMs() == 0 || st.ModificationCount() >= threshold) {
+        entry.needs_auto_analyze = true;
+      }
+    }
+  }
   database_files::RegisterCreated(dbname);
   return database;
 }
@@ -1840,6 +1863,10 @@ Status Database::DropTable(TransactionContext& ctx,
           incarnation->SetBackingTLCSStoreRaw(nullptr);
           incarnation->SetLSTableStoreRaw(nullptr);
           incarnation->SetProjectedLSTableStoreRaw(nullptr);
+          {
+            std::scoped_lock f_lock(stats_freshness_mu_);
+            stats_freshness_.erase(canonical);
+          }
           const auto swallow = [](auto&& fn) noexcept {
             bool ok = true;
             try {
@@ -2281,6 +2308,20 @@ Status Database::RenameTable(TransactionContext& ctx,
           if (storage_ != nullptr && !vsplit_cols.empty()) {
             RemoveVsplitFiles(storage_->DBName() + ".vsplit." + canonical + ".",
                               vsplit_cols);
+          }
+        }));
+  }
+  if (target != canonical) {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, canonical, target](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            return;
+          }
+          std::scoped_lock f_lock(stats_freshness_mu_);
+          if (auto it = stats_freshness_.find(canonical);
+              it != stats_freshness_.end()) {
+            stats_freshness_[target] = std::move(it->second);
+            stats_freshness_.erase(it);
           }
         }));
   }
@@ -3061,6 +3102,7 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
   entry.last_analyzed_ms = now_ms;
   entry.next_retry_ms = 0;
   entry.consecutive_failures = 0;
+  entry.last_failure_reason.clear();
   entry.needs_auto_analyze = false;
   ++entry.analyze_generation;
 }
@@ -3079,16 +3121,53 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   }
 }
 
+void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
+                                      std::string_view table_name,
+                                      uint64_t mutated_rows) {
+  if (mutated_rows == 0 || table_name.empty()) {
+    return;
+  }
+  std::string name(table_name);
+  ctx.txn_.AddFinishHook(MakeFinishHook(
+      [this, name = std::move(name), mutated_rows](TransactionStatus status) {
+        if (status == TransactionStatus::kCommitted) {
+          RecordTableDmlCommitted(name, mutated_rows);
+        }
+      }));
+}
+
 bool Database::TableNeedsAutoAnalyze(std::string_view table_name) const {
+  constexpr int64_t kAutoAnalyzeStaleAgeMs = 60000;
+  const int64_t now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(std::string(table_name));
-  return it != stats_freshness_.end() && it->second.needs_auto_analyze;
+  if (it == stats_freshness_.end()) {
+    return false;
+  }
+  if (it->second.needs_auto_analyze) {
+    return true;
+  }
+  // Age-based staleness applies ONLY when uncommitted-to-stats mutations exist.
+  return it->second.committed_mutations > 0 &&
+         it->second.last_analyzed_ms > 0 &&
+         (now_ms - it->second.last_analyzed_ms) >= kAutoAnalyzeStaleAgeMs;
 }
 
 uint64_t Database::TablePendingMutations(std::string_view table_name) const {
   std::scoped_lock lock(stats_freshness_mu_);
   const auto it = stats_freshness_.find(std::string(table_name));
   return it != stats_freshness_.end() ? it->second.committed_mutations : 0;
+}
+
+std::string Database::TableLastAutoAnalyzeError(
+    std::string_view table_name) const {
+  std::scoped_lock lock(stats_freshness_mu_);
+  const auto it = stats_freshness_.find(std::string(table_name));
+  return it != stats_freshness_.end() ? it->second.last_failure_reason
+                                      : std::string{};
 }
 
 Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
@@ -3134,22 +3213,26 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
   const uint64_t captured_layout = tbl.LayoutGeneration();
   const Schema captured_schema = tbl.GetSchema();
   TableStatistics stats(captured_schema);
-  const Status collect_st = stats.Update(scan_ctx.txn_, tbl);
-  if (!collect_st.ok()) {
+  const auto record_failure = [&](std::string reason) {
     std::scoped_lock lock(stats_freshness_mu_);
     if (auto it = stats_freshness_.find(key); it != stats_freshness_.end()) {
       ++it->second.consecutive_failures;
+      it->second.last_failure_reason = std::move(reason);
       const int64_t backoff =
           std::min<int64_t>(60000, int64_t{250} << std::min<uint32_t>(
                                        it->second.consecutive_failures, 8));
       it->second.next_retry_ms = now_ms + backoff;
     }
+  };
+  const Status collect_st = stats.Update(scan_ctx.txn_, tbl);
+  if (!collect_st.ok()) {
+    record_failure("collect:" +
+                   std::to_string(static_cast<int>(collect_st.GetCode())));
     return collect_st;
   }
 
-  // Re-verify table identity, schema, layout generation, and analyze_generation
-  // before publishing so stale async results never overwrite manual ANALYZE or
-  // a dropped+recreated table.
+  // Re-verify table identity, full schema (names, types, collations), layout
+  // generation, and analyze_generation before publishing.
   {
     std::scoped_lock lock(stats_freshness_mu_);
     auto it = stats_freshness_.find(key);
@@ -3160,44 +3243,82 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
   }
   TransactionContext pub_ctx = BeginContext();
   auto latest_or = GetTable(pub_ctx, table_name);
+  auto schemas_match = [](const Schema& a, const Schema& b) {
+    if (a.ColumnCount() != b.ColumnCount()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.ColumnCount(); ++i) {
+      const Column& ca = a.GetColumn(i);
+      const Column& cb = b.GetColumn(i);
+      if (ca.Name().name != cb.Name().name || ca.Type() != cb.Type() ||
+          ca.GetCollation() != cb.GetCollation()) {
+        return false;
+      }
+    }
+    return true;
+  };
   if (!latest_or.HasValue() ||
       latest_or.Value().FirstPageId() != captured_pid ||
       latest_or.Value().LayoutGeneration() != captured_layout ||
-      latest_or.Value().GetSchema().ColumnCount() !=
-          captured_schema.ColumnCount()) {
+      !schemas_match(latest_or.Value().GetSchema(), captured_schema)) {
     (void)pub_ctx.txn_.Abort();
+    record_failure("publish:schema_or_identity_changed");
     return Status::kConflicts;
   }
+  // Capture mutations that committed while scanning BEFORE PreCommit runs
+  // MarkTableStatsPublished (which resets committed_mutations to 0).
+  uint64_t during_scan = 0;
+  {
+    std::scoped_lock lock(stats_freshness_mu_);
+    if (auto it = stats_freshness_.find(key); it != stats_freshness_.end()) {
+      during_scan = it->second.committed_mutations > snapshot_mutations
+                        ? it->second.committed_mutations - snapshot_mutations
+                        : 0;
+    }
+  }
+  stats.SetModificationCount(during_scan);
   const Status upd_st = UpdateStatistics(pub_ctx, table_name, stats);
   if (!upd_st.ok()) {
     (void)pub_ctx.txn_.Abort();
+    record_failure("publish_update:" +
+                   std::to_string(static_cast<int>(upd_st.GetCode())));
     return upd_st;
   }
   const Status commit_st = pub_ctx.PreCommit();
   if (!commit_st.ok()) {
+    record_failure("publish_commit:" +
+                   std::to_string(static_cast<int>(commit_st.GetCode())));
     return commit_st;
   }
   // Retain mutations committed while collection was in flight and re-check
   // freshness.
   std::scoped_lock lock(stats_freshness_mu_);
   if (auto it = stats_freshness_.find(key); it != stats_freshness_.end()) {
-    const uint64_t during_scan =
-        it->second.committed_mutations > snapshot_mutations
-            ? it->second.committed_mutations - snapshot_mutations
-            : 0;
-    it->second.committed_mutations = during_scan;
+    it->second.committed_mutations += during_scan;
     const uint64_t threshold =
         std::max<uint64_t>(256, it->second.analyzed_rows / 5);
-    it->second.needs_auto_analyze = (during_scan >= threshold);
+    it->second.needs_auto_analyze =
+        (it->second.committed_mutations >= threshold);
   }
   return Status::kSuccess;
 }
 
 size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
+  constexpr int64_t kAutoAnalyzeStaleAgeMs = 60000;
+  const int64_t now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
   std::vector<std::string> pending;
   {
     std::scoped_lock lock(stats_freshness_mu_);
-    for (const auto& [name, st] : stats_freshness_) {
+    for (auto& [name, st] : stats_freshness_) {
+      const bool age_stale =
+          st.committed_mutations > 0 && st.last_analyzed_ms > 0 &&
+          (now_ms - st.last_analyzed_ms) >= kAutoAnalyzeStaleAgeMs;
+      if (age_stale) {
+        st.needs_auto_analyze = true;
+      }
       if (st.needs_auto_analyze && !st.in_flight) {
         pending.push_back(name);
         if (pending.size() >= max_tables) {
@@ -3206,13 +3327,49 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
       }
     }
   }
-  size_t ran = 0;
-  for (const std::string& name : pending) {
-    if (RunAutoAnalyzeTable(name).ok()) {
-      ++ran;
-    }
+  if (pending.empty()) {
+    return 0;
   }
-  return ran;
+  if (pending.size() == 1 || TransactionStats().active_transactions > 0) {
+    size_t ran = 0;
+    for (const std::string& name : pending) {
+      if (RunAutoAnalyzeTable(name).ok()) {
+        ++ran;
+      }
+    }
+    return ran;
+  }
+  std::atomic<size_t> ran{0};
+  (void)RunParallelTasks(pending.size(), [&](size_t idx) {
+    if (RunAutoAnalyzeTable(pending[idx]).ok()) {
+      ran.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  return ran.load(std::memory_order_relaxed);
+}
+
+size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
+  if (storage_ == nullptr || storage_->pm_ == nullptr || max_tables == 0) {
+    return 0;
+  }
+  // Throttle when foreground transactions are active or memory is tight.
+  if (TransactionStats().active_transactions > 1) {
+    return 0;
+  }
+  const size_t rss_hard = ProcessMemoryBudget::Global().RssHardLimit();
+  if (rss_hard > 0 &&
+      ProcessMemoryBudget::Global().TotalUsed() * 10 >= rss_hard * 8) {
+    return 0;
+  }
+  bool expected = false;
+  if (!auto_analyze_running_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel)) {
+    return 0;
+  }
+  ScopeExit release([this] {
+    auto_analyze_running_.store(false, std::memory_order_release);
+  });
+  return RunPendingAutoAnalyze(max_tables);
 }
 
 Database::~Database() {

@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/join_kind.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -336,6 +337,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   TVec pre_tgts, fin_tgts;
   size_t pidx = 0;
+  bool has_sum = false;
   for (const NE& t : expr.target_list) {
     if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
       fin_tgts.push_back(t);
@@ -345,14 +347,16 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     const auto& a = t.expression->AsAggregateExpression();
-    // Partial SUM can overflow on unmatched keys.
     if (a.Distinct() || !SimpleAgg(a) ||
         (a.GetType() != AT::kCount && a.GetType() != AT::kMin &&
-         a.GetType() != AT::kMax) ||
+         a.GetType() != AT::kMax && a.GetType() != AT::kSum) ||
         (a.Child() && !IsCol(a.Child()) &&
          !SafePlannerExpression(m, a.Child())) ||
         !CollectSchemas(t.expression, &req, /*allow_star=*/true)) {
       return;
+    }
+    if (a.GetType() == AT::kSum) {
+      has_sum = true;
     }
     Str synth = "$pre_agg_" + IntegerToString(pidx++);
     pre_tgts.emplace_back(synth, CloneAggregate(a, false));
@@ -373,6 +377,26 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     if (Tagged(m, sid, "eager_pre_agg:") || !AllIn(req, sr)) {
       return;
     }
+    const bool is_left_outer =
+        (j.operation == Op::kOuterJoin && j.join_type == 0);
+    if (is_left_outer) {
+      // Only push onto the preserved left side (side == 0) when the right side
+      // is unique on the join keys (so every left row survives with exact
+      // multiplicity 1, making COUNT/MIN/MAX/SUM including INT64 100% exact).
+      if (side != 0) {
+        return;
+      }
+      StrSet right_keys;
+      for (const auto& p : eqs) {
+        right_keys.insert(p.second.ToString());
+      }
+      if (!m.Get(oid).logical_properties.IsUniqueOn(right_keys)) {
+        return;
+      }
+    } else if (has_sum) {
+      // Partial SUM on an inner join could overflow on unmatched keys.
+      return;
+    }
     StrSet seen, kstrs;
     std::vector<Col> pkeys;
     std::vector<Expr> pgrp, nn;
@@ -391,7 +415,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const auto& lp = m.Get(sid).logical_properties;
     auto add_eq = [&](const auto& p) {
       const Col& col = side == 0 ? p.first : p.second;
-      if (!lp.IsNotNull(col.ToString())) {
+      if (!is_left_outer && !lp.IsNotNull(col.ToString())) {
         nn.push_back(UnaryExpressionExp(ColumnValueExp(col),
                                         UnaryOperation::kIsNotNull));
       }
@@ -414,13 +438,26 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                   .target_list = pre_tgts,
                   .grouping_sets = std::move(pgrp)},
                  {in_id, sid}, true);
-    b.Emit(WithChild(
-        expr,
-        DeriveSideJoin(b, m.Get(in_id).relations, "eager_agg_join:", side,
-                       pre_agg, oid, j.predicate, {in_id}),
-        fin_tgts));
+    if (is_left_outer) {
+      const GId outer_j =
+          b.Derive(m.Get(in_id).relations,
+                   "eager_agg_join:" + GroupIdsTag({pre_agg, oid}) +
+                       (*j.predicate)->ToString(),
+                   {.operation = Op::kOuterJoin,
+                    .children = {pre_agg, oid},
+                    .predicate = j.predicate,
+                    .join_type = 0},
+                   {in_id}, false);
+      b.Emit(WithChild(expr, outer_j, fin_tgts));
+    } else {
+      b.Emit(WithChild(
+          expr,
+          DeriveSideJoin(b, m.Get(in_id).relations, "eager_agg_join:", side,
+                         pre_agg, oid, j.predicate, {in_id}),
+          fin_tgts));
+    }
   };
-  ForEachOp<true>(m, in_id, Op::kJoin, 2, [&](const LE& j) {
+  auto visit_join = [&](const LE& j) {
     if (!SafePlannerExpression(m, *j.predicate)) {
       return;
     }
@@ -444,7 +481,9 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       try_side(j, 0, lv, lr, eqs);
       try_side(j, 1, rv, rr, eqs);
     }
-  });
+  };
+  ForEachOp<true>(m, in_id, Op::kJoin, 2, visit_join);
+  ForEachOp<true>(m, in_id, Op::kOuterJoin, 2, visit_join);
 }
 
 bool HasDisjointUnionTag(const std::vector<Col>& gkeys, const StrVec& ucols,
@@ -879,17 +918,434 @@ void ApplyDecorrelateToJoin(const Bindings& bd, Memo& m, GId g,
     }
   }
   Op target_op = expr.predicate && *expr.predicate ? Op::kJoin : Op::kCrossJoin;
+  uint8_t target_join_type = 0;
   if (expr.join_type == 1) {
     target_op = Op::kOuterJoin;
+    target_join_type = 0;  // LEFT OUTER
   } else if (expr.join_type == 4) {
     target_op = Op::kSemiJoin;
   } else if (expr.join_type == 5) {
     target_op = Op::kAntiJoin;
+  } else if (expr.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti)) {
+    target_op = Op::kAntiJoin;
+    target_join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+  } else if (expr.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
+             expr.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
+    target_op = Op::kJoin;
+    target_join_type = expr.join_type;
   }
   LE out = expr;
   out.operation = target_op;
+  out.join_type = target_join_type;
   out.children = {outer, inner};
+  out.correlated_columns.clear();
   m.AddExpression(g, std::move(out));
+}
+
+// Helper: test whether an expression or any expression in a Memo group
+// references any relation in `outer_set`.
+bool ExprRefsOuter(const Expr& e, const StrSet& outer_set) {
+  if (!e) {
+    return false;
+  }
+  for (const Col& c : e->TouchedColumns()) {
+    if (!c.schema.empty() && outer_set.contains(c.schema)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GroupRefsOuter(const Memo& m, GId gid, const StrSet& outer_set,
+                    std::unordered_set<GId>& visited) {
+  if (!visited.insert(gid).second) {
+    return false;
+  }
+  const auto& grp = m.Get(gid);
+  if (grp.filter && ExprRefsOuter(grp.filter, outer_set)) {
+    return true;
+  }
+  for (const LE& e : grp.expressions) {
+    if (e.predicate && ExprRefsOuter(*e.predicate, outer_set)) {
+      return true;
+    }
+    for (const NE& t : e.target_list) {
+      if (ExprRefsOuter(t.expression, outer_set)) {
+        return true;
+      }
+    }
+    for (const Expr& k : e.grouping_sets) {
+      if (ExprRefsOuter(k, outer_set)) {
+        return true;
+      }
+    }
+    for (GId ch : e.children) {
+      if (GroupRefsOuter(m, ch, outer_set, visited)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Phase 10.2: pull correlated conjuncts out of an inner Selection beneath
+// kApply into the Apply join predicate, shrinking correlated_columns so
+// ApplyDecorrelateToJoin can turn it into a regular
+// Join/Outer/Semi/Anti/Mark/Single.
+void ApplyPushdownSelection(const Bindings& bd, Memo& m, GId g,
+                            const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr) {
+    return;
+  }
+  // Safe for Inner (0), LeftOuter (1), Semi (4), Anti (5), Mark (7), Single
+  // (8).
+  if (expr.join_type != 0 && expr.join_type != 1 && expr.join_type != 4 &&
+      expr.join_type != 5 &&
+      expr.join_type != static_cast<uint8_t>(JoinKind::kMark) &&
+      expr.join_type != static_cast<uint8_t>(JoinKind::kSingle)) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  StrSet outer_set(outer_rels.begin(), outer_rels.end());
+  for (const LE& ie : m.Get(inner).expressions) {
+    if (ie.operation != Op::kSelection || ie.children.size() != 1 ||
+        !ie.predicate || !*ie.predicate) {
+      continue;
+    }
+    std::vector<Expr> corr, local;
+    for (const Expr& cj : SplitConjuncts(*ie.predicate)) {
+      (ExprRefsOuter(cj, outer_set) ? corr : local).push_back(cj);
+    }
+    if (corr.empty()) {
+      continue;
+    }
+    GId new_inner = ie.children[0];
+    if (!local.empty()) {
+      const Expr local_pred = CombineConjuncts(local);
+      new_inner = m.EnsureDerivedGroup(
+          m.Get(ie.children[0]).relations,
+          "apply_local_sel:" + std::to_string(ie.children[0]) + ":" +
+              local_pred->ToString());
+      m.AddExpression(new_inner, LE{.operation = Op::kSelection,
+                                    .children = {ie.children[0]},
+                                    .predicate = local_pred});
+    }
+    std::vector<Expr> combined;
+    if (expr.predicate && *expr.predicate) {
+      combined.push_back(*expr.predicate);
+    }
+    combined.insert(combined.end(), corr.begin(), corr.end());
+    LE out = expr;
+    out.children = {outer, new_inner};
+    out.predicate = CombineConjuncts(combined);
+    out.correlated_columns.clear();
+    m.AddExpression(g, std::move(out));
+  }
+}
+
+// Phase 10.2: push Apply past an inner Projection when the projection does not
+// reference outer relations (for Semi/Anti/Mark, drop the unused projection).
+void ApplyPushdownProjection(const Bindings& bd, Memo& m, GId g,
+                             const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr) {
+    return;
+  }
+  // Safe for Semi (4), Anti (5), Mark (7) when predicate does not depend on
+  // projected outputs.
+  if (expr.join_type != 4 && expr.join_type != 5 &&
+      expr.join_type != static_cast<uint8_t>(JoinKind::kMark)) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  StrSet outer_set(outer_rels.begin(), outer_rels.end());
+  for (const LE& ie : m.Get(inner).expressions) {
+    if (ie.operation != Op::kProjection || ie.children.size() != 1) {
+      continue;
+    }
+    if (expr.predicate && *expr.predicate) {
+      continue;
+    }
+    bool proj_refs_outer = false;
+    for (const NE& t : ie.target_list) {
+      if (ExprRefsOuter(t.expression, outer_set)) {
+        proj_refs_outer = true;
+        break;
+      }
+    }
+    if (proj_refs_outer) {
+      continue;
+    }
+    LE out = expr;
+    out.children = {outer, ie.children[0]};
+    m.AddExpression(g, std::move(out));
+  }
+}
+
+// Phase 10.2: Neumann & Kemper Join pushdown:
+// Apply(L, Join(R1, R2, p)) -> Join(Apply(L, R1), R2, p) when R2 is
+// uncorrelated (and symmetric when R1 is uncorrelated).
+void ApplyPushdownJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr ||
+      expr.join_type != 0 || (expr.predicate && *expr.predicate)) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  StrSet outer_set(outer_rels.begin(), outer_rels.end());
+  for (const LE& ie : m.Get(inner).expressions) {
+    if (ie.operation != Op::kJoin || ie.children.size() != 2) {
+      continue;
+    }
+    if (ie.predicate && ExprRefsOuter(*ie.predicate, outer_set)) {
+      continue;
+    }
+    std::unordered_set<GId> v0, v1;
+    const bool r0_corr = GroupRefsOuter(m, ie.children[0], outer_set, v0);
+    const bool r1_corr = GroupRefsOuter(m, ie.children[1], outer_set, v1);
+    if (r0_corr == r1_corr) {
+      continue;
+    }
+    const GId corr_ch = r0_corr ? ie.children[0] : ie.children[1];
+    const GId free_ch = r0_corr ? ie.children[1] : ie.children[0];
+    std::vector<Str> merged_rels = outer_rels;
+    const auto& corr_rels = m.Get(corr_ch).relations;
+    merged_rels.insert(merged_rels.end(), corr_rels.begin(), corr_rels.end());
+    const GId pushed = m.EnsureDerivedGroup(
+        merged_rels, "apply_push_join:" + std::to_string(outer) + ":" +
+                         std::to_string(corr_ch));
+    LE pushed_apply = expr;
+    pushed_apply.children = {outer, corr_ch};
+    m.AddExpression(pushed, std::move(pushed_apply));
+    LE top_join = ie;
+    top_join.children = r0_corr ? std::vector<GId>{pushed, free_ch}
+                                : std::vector<GId>{free_ch, pushed};
+    m.AddExpression(g, std::move(top_join));
+  }
+}
+
+// Phase 10.2: Neumann & Kemper Aggregation pushdown:
+// Apply(L, Agg(G, aggs, Selection(corr_eq AND local, R)))
+//   -> Join/OuterJoin(L, Agg(G U {R.k}, aggs, local(R)), L.k = R.k)
+// Preserves empty-input COUNT vs SUM semantics: keyless LEFT/SINGLE Apply with
+// COUNT is refused so empty groups never lose COUNT=0.
+void ApplyPushdownAggregation(const Bindings& bd, Memo& m, GId g,
+                              const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr) {
+    return;
+  }
+  const bool is_inner = expr.join_type == 0;
+  const bool is_left = expr.join_type == 1;
+  const bool is_single =
+      expr.join_type == static_cast<uint8_t>(JoinKind::kSingle);
+  if (!is_inner && !is_left && !is_single) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  StrSet outer_set(outer_rels.begin(), outer_rels.end());
+  for (const LE& agg : m.Get(inner).expressions) {
+    if (agg.operation != Op::kAggregation || agg.children.size() != 1) {
+      continue;
+    }
+    if (agg.predicate && ExprRefsOuter(*agg.predicate, outer_set)) {
+      continue;
+    }
+    bool agg_refs_outer = false;
+    bool has_count_agg = false;
+    for (const Expr& gk : agg.grouping_sets) {
+      if (ExprRefsOuter(gk, outer_set)) {
+        agg_refs_outer = true;
+        break;
+      }
+    }
+    for (const NE& t : agg.target_list) {
+      if (ExprRefsOuter(t.expression, outer_set)) {
+        agg_refs_outer = true;
+        break;
+      }
+      if (t.expression && t.expression->Type() == Tag::kAggregateExp &&
+          t.expression->AsAggregateExpression().GetType() == AT::kCount) {
+        has_count_agg = true;
+      }
+    }
+    if (agg_refs_outer) {
+      continue;
+    }
+    // Empty-input COUNT(*) returns 0 (not NULL), so keyless LEFT/SINGLE Apply
+    // cannot be directly replaced by a plain LeftOuterJoin without COALESCE.
+    if (agg.grouping_sets.empty() && (is_left || is_single) && has_count_agg) {
+      continue;
+    }
+    const GId agg_in = agg.children[0];
+    for (const LE& sel : m.Get(agg_in).expressions) {
+      if (sel.operation != Op::kSelection || sel.children.size() != 1 ||
+          !sel.predicate || !*sel.predicate) {
+        continue;
+      }
+      std::vector<Expr> corr_eqs, local_preds, inner_keys;
+      bool all_corr_are_simple_eq = true;
+      for (const Expr& cj : SplitConjuncts(*sel.predicate)) {
+        if (!ExprRefsOuter(cj, outer_set)) {
+          local_preds.push_back(cj);
+          continue;
+        }
+        if (cj->Type() != Tag::kBinaryExp ||
+            cj->AsBinaryExpression().Op() != BO::kEquals) {
+          all_corr_are_simple_eq = false;
+          break;
+        }
+        const auto& be = cj->AsBinaryExpression();
+        const bool l_out = ExprRefsOuter(be.Left(), outer_set);
+        const bool r_out = ExprRefsOuter(be.Right(), outer_set);
+        if (l_out == r_out) {
+          all_corr_are_simple_eq = false;
+          break;
+        }
+        const Expr& inner_side = l_out ? be.Right() : be.Left();
+        if (!IsCol(inner_side)) {
+          all_corr_are_simple_eq = false;
+          break;
+        }
+        corr_eqs.push_back(cj);
+        inner_keys.push_back(inner_side);
+      }
+      if (!all_corr_are_simple_eq || corr_eqs.empty()) {
+        continue;
+      }
+      GId new_agg_in = sel.children[0];
+      if (!local_preds.empty()) {
+        const Expr local_p = CombineConjuncts(local_preds);
+        new_agg_in = m.EnsureDerivedGroup(
+            m.Get(sel.children[0]).relations,
+            "apply_agg_local:" + std::to_string(sel.children[0]) + ":" +
+                local_p->ToString());
+        m.AddExpression(new_agg_in, LE{.operation = Op::kSelection,
+                                       .children = {sel.children[0]},
+                                       .predicate = local_p});
+      }
+      LE new_agg = agg;
+      new_agg.children = {new_agg_in};
+      for (const Expr& ik : inner_keys) {
+        const Str ik_str = ik->ToString();
+        bool exists = false;
+        for (const Expr& gke : new_agg.grouping_sets) {
+          if (gke && gke->ToString() == ik_str) {
+            exists = true;
+            break;
+          }
+        }
+        if (!exists) {
+          new_agg.grouping_sets.push_back(ik);
+        }
+      }
+      const GId new_agg_g = m.EnsureDerivedGroup(
+          m.Get(inner).relations,
+          "apply_decorr_agg:" + std::to_string(new_agg_in) + ":" +
+              CombineConjuncts(corr_eqs)->ToString());
+      m.AddExpression(new_agg_g, std::move(new_agg));
+
+      std::vector<Expr> join_preds = std::move(corr_eqs);
+      if (expr.predicate && *expr.predicate) {
+        join_preds.push_back(*expr.predicate);
+      }
+      LE out;
+      out.operation = is_inner ? Op::kJoin : Op::kOuterJoin;
+      out.join_type = 0;  // INNER or LEFT OUTER
+      out.children = {outer, new_agg_g};
+      out.predicate = CombineConjuncts(join_preds);
+      m.AddExpression(g, std::move(out));
+    }
+  }
+}
+
+// Phase 10.2: push Inner Apply through UnionAll:
+// Apply(L, UnionAll(R1, R2)) -> UnionAll(Apply(L, R1), Apply(L, R2)).
+void ApplyPushdownUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr ||
+      expr.join_type != 0) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  for (const LE& ie : m.Get(inner).expressions) {
+    if (ie.operation != Op::kUnionAll || ie.children.size() < 2) {
+      continue;
+    }
+    std::vector<GId> branch_applies;
+    branch_applies.reserve(ie.children.size());
+    for (GId br : ie.children) {
+      std::vector<Str> rels = outer_rels;
+      const auto& br_rels = m.Get(br).relations;
+      rels.insert(rels.end(), br_rels.begin(), br_rels.end());
+      const GId bg = m.EnsureDerivedGroup(
+          rels, "apply_push_union:" + std::to_string(outer) + ":" +
+                    std::to_string(br));
+      LE ba = expr;
+      ba.children = {outer, br};
+      m.AddExpression(bg, std::move(ba));
+      branch_applies.push_back(bg);
+    }
+    m.AddExpression(g, LE{.operation = Op::kUnionAll,
+                          .children = std::move(branch_applies)});
+  }
+}
+
+// Phase 10.2: cost-based Magic Sets candidate for kApply with explicit
+// correlated_columns: deduplicate the outer correlation keys into a domain D =
+// Distinct(Projection(corr_cols, outer)), run Apply(D, inner), and rejoin with
+// outer on IS NOT DISTINCT FROM. Cascades compares its cost against direct
+// decorrelation / nested-loop Apply.
+void ApplyMagicSets(const Bindings& bd, Memo& m, GId g, const LE& expr) {
+  const GId outer = bd.at("outer");
+  const GId inner = bd.at("inner");
+  if (outer == g || inner == g || expr.derived_plan != nullptr ||
+      expr.join_type != 0 || expr.correlated_columns.empty() ||
+      (expr.predicate && *expr.predicate)) {
+    return;
+  }
+  if (m.Get(outer).tag.starts_with("magic_dom:")) {
+    return;
+  }
+  const auto& outer_rels = m.Get(outer).relations;
+  std::vector<NE> proj_cols;
+  std::vector<Expr> rejoin_eqs;
+  Str sig;
+  for (const Col& c : expr.correlated_columns) {
+    if (!c.schema.empty() &&
+        std::ranges::find(outer_rels, c.schema) == outer_rels.end()) {
+      return;
+    }
+    proj_cols.emplace_back(c.name, ColumnValueExp(c));
+    rejoin_eqs.push_back(BinaryExpressionExp(
+        ColumnValueExp(c), BO::kIsNotDistinctFrom, ColumnValueExp(c)));
+    sig += c.schema + "." + c.name + ",";
+  }
+  const GId proj_g = m.EnsureDerivedGroup(
+      outer_rels, "magic_proj:" + std::to_string(outer) + ":" + sig);
+  m.AddExpression(proj_g, LE{.operation = Op::kProjection,
+                             .children = {outer},
+                             .target_list = std::move(proj_cols)});
+  const GId dom_g = m.EnsureDerivedGroup(
+      outer_rels, "magic_dom:" + std::to_string(outer) + ":" + sig);
+  m.AddExpression(dom_g, LE{.operation = Op::kDistinct, .children = {proj_g}});
+
+  const GId magic_apply_g = m.EnsureDerivedGroup(
+      m.Get(inner).relations,
+      "magic_apply:" + std::to_string(dom_g) + ":" + std::to_string(inner));
+  m.AddExpression(magic_apply_g, LE{.operation = Op::kSemiJoin,
+                                    .children = {inner, dom_g},
+                                    .predicate = expr.predicate});
+
+  m.AddExpression(g, LE{.operation = Op::kJoin,
+                        .children = {outer, magic_apply_g},
+                        .predicate = CombineConjuncts(rejoin_eqs)});
 }
 
 }  // namespace
@@ -910,6 +1366,19 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("outer_to_anti_join_through_inner_join", Selection(in), &OuterToAntiThru);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
   add("eager_distinct_fact_keys_before_join", Distinct(in), &EagerDistFactKeys);
+  add("apply_pushdown_selection",
+      Apply(Any("outer"), Selection(Any(), "inner")), &ApplyPushdownSelection);
+  add("apply_pushdown_projection",
+      Apply(Any("outer"), Projection(Any(), "inner")),
+      &ApplyPushdownProjection);
+  add("apply_pushdown_join", Apply(Any("outer"), Join(Any(), Any(), "inner")),
+      &ApplyPushdownJoin);
+  add("apply_pushdown_aggregation",
+      Apply(Any("outer"), Aggregation(Any(), "inner")),
+      &ApplyPushdownAggregation);
+  add("apply_pushdown_union", Apply(Any("outer"), UnionAll("inner")),
+      &ApplyPushdownUnion);
+  add("apply_magic_sets", Apply(Any("outer"), Any("inner")), &ApplyMagicSets);
   add("apply_decorrelate_to_join", Apply(Any("outer"), Any("inner")),
       &ApplyDecorrelateToJoin);
 }

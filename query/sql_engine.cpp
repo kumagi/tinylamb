@@ -2222,8 +2222,44 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  return from_size >= 1 && !s.GroupBy().empty() && !s.Having() &&
-         !s.Qualify() && s.OrderBy().empty() && !s.HasLimit() && !s.Distinct();
+  if (from_size < 1 || s.GroupBy().empty() || s.Qualify() ||
+      s.HasDistinctOn() || s.WithTies()) {
+    return false;
+  }
+  // Constant-only GROUP BY (e.g. GROUP BY () / GROUPING SETS (())) has
+  // grand-total empty-input semantics handled by the grouping-sets path.
+  if (rg::any_of(s.GroupBy(), [](const Expr& k) {
+        return !k || k->TouchedColumns().empty();
+      })) {
+    return false;
+  }
+  if (s.HasLimit() && s.Limit() == 0) {
+    return false;
+  }
+  if (s.Distinct() &&
+      (!s.OrderBy().empty() || s.HasLimit() || s.Offset() != 0)) {
+    return false;
+  }
+  return true;
+}
+
+GroupingTailSpec BuildGroupingTailSpec(const SelStmt& s) {
+  GroupingTailSpec tail;
+  tail.having = s.Having();
+  tail.distinct = s.Distinct();
+  if (s.HasLimit()) {
+    tail.limit_count = s.Limit();
+  }
+  tail.limit_offset = s.Offset();
+  tail.order_expressions.reserve(s.OrderBy().size());
+  tail.order_ascending.reserve(s.OrderBy().size());
+  tail.order_nulls_first.reserve(s.OrderBy().size());
+  for (const auto& term : s.OrderBy()) {
+    tail.order_expressions.push_back(term.expression);
+    tail.order_ascending.push_back(term.ascending);
+    tail.order_nulls_first.push_back(term.nulls_first);
+  }
+  return tail;
 }
 
 Status RewriteQueryData(QueryData* q, TxnCtx& ctx, string* last_error) {
@@ -3331,8 +3367,75 @@ Expr CloneColumnValuesForDisplay(const Expr& expr) {
 
 }  // namespace
 
+namespace {
+class DmlFreshnessTrackerExecutor final : public ExecutorBase {
+ public:
+  DmlFreshnessTrackerExecutor(Executor inner, Database* db, TxnCtx* ctx,
+                              string table_name)
+      : inner_(std::move(inner)),
+        db_(db),
+        ctx_(ctx),
+        table_name_(std::move(table_name)) {}
+
+  size_t NextBatch(DataChunk* dst,
+                   size_t max_rows = kDefaultVectorSize) override {
+    const size_t n = inner_->NextBatch(dst, max_rows);
+    if (n > 0) {
+      if (batches_seen_ == 0 && n == 1 && dst != nullptr &&
+          dst->ColumnCount() == 1) {
+        const Value v = dst->ColumnAt(0).ValueAt(0);
+        if (v.type == ValueType::kInt64) {
+          mutated_rows_ += v.value.int_value > 0
+                               ? static_cast<uint64_t>(v.value.int_value)
+                               : 0;
+        } else {
+          mutated_rows_ += n;
+        }
+      } else {
+        mutated_rows_ += n;
+      }
+      ++batches_seen_;
+    } else if (!recorded_ && inner_->ok() && mutated_rows_ > 0 &&
+               db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
+      recorded_ = true;
+      db_->RecordTableDmlOnCommit(*ctx_, table_name_, mutated_rows_);
+    }
+    return n;
+  }
+
+  void Dump(std::ostream& o, int indent) const override {
+    inner_->Dump(o, indent);
+  }
+  void Explain(std::ostream& o, int indent) const override {
+    inner_->Explain(o, indent);
+  }
+  [[nodiscard]] Status GetStatus() const override {
+    return inner_->GetStatus();
+  }
+
+ private:
+  Executor inner_;
+  Database* db_{nullptr};
+  TxnCtx* ctx_{nullptr};
+  string table_name_;
+  uint64_t mutated_rows_{0};
+  size_t batches_seen_{0};
+  bool recorded_{false};
+};
+}  // namespace
+
 StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
-  return PrepareImpl(ctx, sql, /*begin_timer=*/true);
+  auto res = PrepareImpl(ctx, sql, /*begin_timer=*/true);
+  if (res.HasValue() && database_ != nullptr && !last_dml_table_.empty() &&
+      last_statement_type_.has_value() &&
+      (*last_statement_type_ == StatementType::kInsert ||
+       *last_statement_type_ == StatementType::kUpdate ||
+       *last_statement_type_ == StatementType::kDelete ||
+       *last_statement_type_ == StatementType::kMerge)) {
+    return Executor(make_shared<DmlFreshnessTrackerExecutor>(
+        std::move(res.Value()), database_, &ctx, last_dml_table_));
+  }
+  return res;
 }
 
 StatusOr<Executor> SqlEngine::PrepareParameterized(
@@ -4231,10 +4334,121 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       root_plan = make_shared<TopNPlan>(std::move(root_plan),
                                         ToTopNKeys(sort_keys), ties_limit,
                                         select.Offset(), /*with_ties=*/true);
+    } else if (!ordered_concat) {
+      // Phase 10.1c: optimize set-op + ORDER BY / LIMIT through Cascades Memo
+      // so MergeAppend vs downstream Sort/TopN are cost-compared directly.
+      bool memo_ok = false;
+      if (const auto* sop =
+              dynamic_cast<const SetOperationPlan*>(root_plan.get());
+          sop != nullptr && sop->Operation() == SetOperationKind::kUnionAll &&
+          (!select.HasLimit() || select.Limit() > 0)) {
+        const Schema& sc = sop->GetSchema();
+        vector<CN> req_cols;
+        vector<bool> req_asc;
+        vector<optional<bool>> req_nf;
+        vector<string> req_colls;
+        bool cols_ok = true;
+        for (const KeySpec& ks : sort_keys) {
+          if (!ks.expression || ks.expression->Type() != TT::kColumnValue) {
+            cols_ok = false;
+            break;
+          }
+          const CN& cn = ks.expression->AsColumnValue().GetColumnName();
+          if (sc.Offset(cn) < 0) {
+            cols_ok = false;
+            break;
+          }
+          req_cols.push_back(cn);
+          req_asc.push_back(ks.ascending);
+          req_nf.push_back(ks.nulls_first);
+          req_colls.emplace_back(CollationName(
+              CollationOfExpression(ks.expression) != Collation::kNone
+                  ? CollationOfExpression(ks.expression)
+                  : CollationOfOrdering({ks.expression}, sc)));
+        }
+        if (cols_ok && !req_cols.empty()) {
+          namespace cas = cascades;
+          cas::Memo memo;
+          vector<cas::GroupId> kid_groups;
+          vector<string> all_rels;
+          for (size_t ci = 0; ci < sop->Children().size(); ++ci) {
+            const string rel = "$setop_" + to_string(ci);
+            all_rels.push_back(rel);
+            const cas::GroupId g = memo.EnsureGroup({rel});
+            memo.AddExpression(
+                g, cas::LogicalExpression{
+                       .operation = cas::LogicalOperator::kDerivedPlan,
+                       .derived_plan = sop->Children()[ci],
+                   });
+            kid_groups.push_back(g);
+          }
+          const cas::GroupId u_group =
+              memo.EnsureDerivedGroup(all_rels, "setop_union_all");
+          memo.AddExpression(u_group,
+                             cas::LogicalExpression{
+                                 .operation = cas::LogicalOperator::kUnionAll,
+                                 .children = std::move(kid_groups),
+                             });
+          const bool use_topn = select.HasLimit() && select.Limit() != 0;
+          vector<NamedExpr> ord_targets;
+          ord_targets.reserve(sort_keys.size());
+          for (const KeySpec& ks : sort_keys) {
+            ord_targets.emplace_back("", ks.expression);
+          }
+          cas::LogicalExpression ord_le{
+              .operation = use_topn ? cas::LogicalOperator::kTopN
+                                    : cas::LogicalOperator::kSort,
+              .children = {u_group},
+              .target_list = std::move(ord_targets),
+              .sort_ascending = req_asc,
+              .sort_nulls_first = req_nf,
+              .limit_count = use_topn ? select.Limit() : 0,
+              .limit_offset = use_topn ? select.Offset() : 0,
+          };
+          cas::GroupId top_group = memo.EnsureDerivedGroup(
+              all_rels, use_topn ? "setop_topn" : "setop_sort");
+          memo.AddExpression(top_group, std::move(ord_le));
+          if (!use_topn && select.Offset() != 0) {
+            cas::GroupId lim_group =
+                memo.EnsureDerivedGroup(all_rels, "setop_limit");
+            memo.AddExpression(lim_group,
+                               cas::LogicalExpression{
+                                   .operation = cas::LogicalOperator::kLimit,
+                                   .children = {top_group},
+                                   .limit_count = 0,
+                                   .limit_offset = select.Offset(),
+                               });
+            top_group = lim_group;
+          }
+          cas::PhysicalProperties req;
+          req.ordering = std::move(req_cols);
+          req.sort_ascending = std::move(req_asc);
+          req.sort_nulls_first = std::move(req_nf);
+          req.sort_collations = std::move(req_colls);
+          if (select.HasLimit() && select.Limit() != 0) {
+            constexpr size_t kMax = std::numeric_limits<size_t>::max();
+            req.limit_hint = select.Offset() > kMax - select.Limit()
+                                 ? kMax
+                                 : select.Offset() + select.Limit();
+          }
+          cas::RuleContext rctx;
+          rctx.transaction = &ctx;
+          cas::SearchEngine eng(memo, cas::RuleSet::Default());
+          if (auto best = eng.Optimize(top_group, req,
+                                       DefaultImplementationRules(), rctx);
+              best && best->plan) {
+            root_plan = std::move(best->plan);
+            memo_ok = true;
+          }
+        }
+      }
+      if (!memo_ok) {
+        opts.post_sort_keys = std::move(sort_keys);
+        apply_limit();
+      }
     } else {
       // A disjoint leading key and ordered inputs prove the concatenated
       // order. A normal slice can stop before opening the remaining inputs.
-      if (!ordered_concat) opts.post_sort_keys = std::move(sort_keys);
       apply_limit();
     }
   } else if (select.WithTies()) {
@@ -4543,7 +4757,6 @@ bool PlanTreeHasSort(const Plan& plan) {  // NOLINT(misc-no-recursion)
       return PlanTreeHasSort(dynamic_cast<const DistinctPlan&>(*plan).Child());
     case PlanKind::kIndexScan:
     case PlanKind::kIndexOnlyScan:
-    case PlanKind::kIndexSkipScan:
     case PlanKind::kFullScan:
     case PlanKind::kValues:
     case PlanKind::kEmpty:
@@ -5329,6 +5542,29 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                            &result_column_types_, &result_columns_);
   };
   if (derived_plan_out != nullptr) {
+    if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
+        select.WithQueries().empty()) {
+      const GroupingTailSpec tail = BuildGroupingTailSpec(select);
+      if (auto grouped = Optimizer::OptimizeGrouping(
+              core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
+              core_opt_options, select.Having(), tail);
+          grouped.HasValue() && grouped.Value() != nullptr) {
+        *derived_plan_out = grouped.Value();
+        const Schema& gsc = (*derived_plan_out)->GetSchema();
+        result_columns_.clear();
+        result_columns_.reserve(gsc.ColumnCount());
+        for (slot_t i = 0; i < gsc.ColumnCount(); ++i) {
+          Column col = gsc.GetColumn(i);
+          if (i < result_column_names_.size() &&
+              !result_column_names_[i].empty()) {
+            col.Name() = CN("", result_column_names_[i]);
+          }
+          result_columns_.push_back(std::move(col));
+        }
+        result_column_types_ = SchemaColumnTypes(Schema("", result_columns_));
+        return Executor{};
+      }
+    }
     const StatusOr<Plan>& core_plan_or = optimize_core_once();
     if (!core_plan_or.HasValue() || !core_plan_or.Value()) {
       return Status::kNotImplemented;
@@ -5418,20 +5654,18 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     remember_group(plan);
     return exec;
   };
-  // Phase 10.1a: for multi-table grouped queries matching the unified Memo
-  // shape, plan joins and aggregation together in one Cascades Memo before
-  // falling back to grouped_pipeline_lowering.
-  if (core.from_.size() >= 2 &&
-      IsSimpleGroupedMemoShape(select, core.from_.size()) &&
+  // Phase 10.1a/10.1b: plan single-table and multi-table grouped queries
+  // (including global aggregates, expression keys, HAVING, ORDER BY,
+  // LIMIT/OFFSET, DISTINCT, and TABLESAMPLE) directly in ONE Cascades Memo
+  // without double optimizing the core first.
+  if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
       select.WithQueries().empty()) {
-    if (const StatusOr<Plan>& memo_core = optimize_core_once();
-        memo_core.HasValue()) {
-      auto grouped = Optimizer::OptimizeGrouping(
-          core, memo_core.Value(), select.GroupBy(), select.SelectList(), ctx,
-          core_opt_options);
-      if (grouped.HasValue()) {
-        return lower_memo_group(grouped.Value());
-      }
+    const GroupingTailSpec tail = BuildGroupingTailSpec(select);
+    auto grouped = Optimizer::OptimizeGrouping(
+        core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
+        core_opt_options, select.Having(), tail);
+    if (grouped.HasValue()) {
+      return lower_memo_group(grouped.Value());
     }
   }
   bool tried_grouped_pipeline = false;
@@ -5457,9 +5691,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   Plan core_plan = core_plan_or.Value();
   if (IsSimpleGroupedMemoShape(select, core.from_.size())) {
-    auto grouped =
-        Optimizer::OptimizeGrouping(core, core_plan, select.GroupBy(),
-                                    select.SelectList(), ctx, core_opt_options);
+    const GroupingTailSpec tail = BuildGroupingTailSpec(select);
+    auto grouped = Optimizer::OptimizeGrouping(
+        core, core_plan, select.GroupBy(), select.SelectList(), ctx,
+        core_opt_options, select.Having(), tail);
     if (!grouped.HasValue()) {
       WarnOnUnexpectedOptimizerFailure(grouped.GetStatus(),
                                        "Optimizer::OptimizeGrouping");
@@ -5502,7 +5737,13 @@ bool StaticallyConstantArray(const Expr& e) {
 
 // Mirrors UnnestValueToRelation for constant-folded arrays; empty otherwise.
 Schema InferUnnestOutputSchema(const SelSrc& source, TxnCtx& ctx) {
+  constexpr size_t kMaxStaticUnnestInferElements = 4096;
   if (!source.unnest || !StaticallyConstantArray(source.unnest)) {
+    return {"", {}};
+  }
+  if (source.unnest->Type() == TT::kArrayExp &&
+      ExpressionChildren(source.unnest).size() >
+          kMaxStaticUnnestInferElements) {
     return {"", {}};
   }
   auto evaluated =
@@ -5510,11 +5751,27 @@ Schema InferUnnestOutputSchema(const SelSrc& source, TxnCtx& ctx) {
   if (!evaluated.HasValue() || !evaluated.Value().IsArray()) {
     return {"", {}};
   }
+  const auto& elems = evaluated.Value().ArrayElements();
+  if (elems.size() > kMaxStaticUnnestInferElements) {
+    return {"", {}};
+  }
+  Value sample_arr = evaluated.Value();
+  if (elems.size() > 1) {
+    Value chosen = elems.front();
+    for (const Value& elem : elems) {
+      if (!elem.IsNull()) {
+        chosen = elem;
+        break;
+      }
+    }
+    sample_arr = Value::Array({std::move(chosen)},
+                              evaluated.Value().ArrayElementSqlType());
+  }
   const string rel_name = source.alias.empty() ? "unnest" : source.alias;
   SelSrc shape;
   shape.alias = rel_name;
   shape.offset_alias = source.offset_alias;
-  const auto rel = rd::UnnestValueToRelation(shape, evaluated.Value());
+  const auto rel = rd::UnnestValueToRelation(shape, sample_arr);
   vector<Column> cols;
   cols.reserve(rel.schema.ColumnCount());
   for (size_t i = 0; i < rel.schema.ColumnCount(); ++i) {
@@ -5552,7 +5809,8 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
   vector<string> current_relations;
   if (!table_relations.empty()) {
     current_relations = table_relations;
-    current_group = memo.Build(table_relations);
+    ASSIGN_OR_RETURN(cas::GroupId, built_group, memo.TryBuild(table_relations));
+    current_group = built_group;
     for (const string& rel : table_relations) {
       const auto ait = table_aliases.find(rel);
       const string& phys = ait == table_aliases.end() ? rel : ait->second;
@@ -8784,200 +9042,243 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       plan_cache_exact_only_ = true;
     }
   }
-  if (rg::any_of(sel.Sources(),
-                 [](const SelSrc& s) { return !s.using_columns.empty(); }) &&
-      rg::none_of(sel.Sources(), [](const SelSrc& s) {
-        return s.unnest || s.is_lateral || s.from_nested_join;
-      })) {
+  auto has_any_using = [](auto& self, const vector<SelSrc>& list) -> bool {
+    return rg::any_of(list, [&](const SelSrc& s) {
+      return !s.using_columns.empty() ||
+             (!s.nested_sources.empty() && self(self, s.nested_sources));
+    });
+  };
+  auto has_unnest_or_lateral = [](auto& self,
+                                  const vector<SelSrc>& list) -> bool {
+    return rg::any_of(list, [&](const SelSrc& s) {
+      return s.unnest || s.is_lateral ||
+             (!s.nested_sources.empty() && self(self, s.nested_sources));
+    });
+  };
+  if (has_any_using(has_any_using, sel.Sources()) &&
+      !has_unnest_or_lateral(has_unnest_or_lateral, sel.Sources())) {
     vector<SelSrc> srcs = sel.Sources();
-    vector<shared_ptr<Table>> holders(srcs.size());
-    vector<const Schema*> schemas(srcs.size(), nullptr);
-    bool all_resolved = true;
-    for (size_t i = 0; i < srcs.size(); ++i) {
-      schemas[i] = ResolveSourceSchema(srcs[i], ctx, &lifted, &derived_plans,
-                                       &holders[i]);
-      if (schemas[i] == nullptr) {
-        all_resolved = false;
-        break;
+    vector<shared_ptr<Table>> holders;
+    const auto find_col_in_schema = [](const Schema& sc,
+                                       const string& name) -> optional<string> {
+      for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+        if (EqCi(sc.GetColumn(c).Name().name, name)) {
+          return sc.GetColumn(c).Name().name;
+        }
       }
-    }
-    if (all_resolved) {
-      const auto find_col_in_schema =
-          [](const Schema& sc, const string& name) -> optional<string> {
-        for (size_t c = 0; c < sc.ColumnCount(); ++c) {
-          if (EqCi(sc.GetColumn(c).Name().name, name)) {
-            return sc.GetColumn(c).Name().name;
+      return nullopt;
+    };
+    struct UsingSubtree {
+      unordered_map<string, Expr> coalesced;
+      vector<pair<string, Expr>> order;
+      vector<pair<string, const Schema*>> leaves;
+      unordered_set<string> ambiguous;
+    };
+    auto resolve_using_list = [&](auto& self, vector<SelSrc>& list,
+                                  UsingSubtree* out) -> bool {
+      vector<UsingSubtree> parts(list.size());
+      for (size_t i = 0; i < list.size(); ++i) {
+        if (!list[i].nested_sources.empty()) {
+          if (!self(self, list[i].nested_sources, &parts[i])) {
+            return false;
+          }
+        } else {
+          holders.emplace_back();
+          const Schema* sc = ResolveSourceSchema(
+              list[i], ctx, &lifted, &derived_plans, &holders.back());
+          if (sc == nullptr) {
+            return false;
+          }
+          parts[i].leaves.emplace_back(SourceEffectiveName(list[i]), sc);
+        }
+      }
+      unordered_map<string, Expr> coalesced = parts[0].coalesced;
+      vector<pair<string, Expr>> order = parts[0].order;
+      unordered_map<string, unordered_set<size_t>> key_sources;
+      for (const auto& [k, _] : parts[0].coalesced) {
+        key_sources[k].insert(0);
+      }
+      auto find_in_part = [&](const UsingSubtree& p,
+                              const string& ucol) -> Expr {
+        const string key = AsciiToLower(ucol);
+        if (auto it = p.coalesced.find(key); it != p.coalesced.end()) {
+          return it->second;
+        }
+        for (const auto& [rel, sc] : p.leaves) {
+          if (auto exact = find_col_in_schema(*sc, ucol)) {
+            return ColumnValueExp(CN(rel, *exact));
           }
         }
-        return nullopt;
+        return nullptr;
       };
-      // Map lowercase USING column name -> current coalesced expression.
-      unordered_map<string, Expr> using_coalesced;
-      unordered_map<string, unordered_set<size_t>> using_key_sources;
-      vector<pair<string, Expr>> using_order;
-      bool using_ok = true;
-      for (size_t i = 1; i < srcs.size() && using_ok; ++i) {
-        if (srcs[i].using_columns.empty()) {
+      for (size_t i = 1; i < list.size(); ++i) {
+        if (list[i].using_columns.empty()) {
+          for (const auto& [k, ex] : parts[i].coalesced) {
+            if (!coalesced.contains(k)) {
+              coalesced.emplace(k, ex);
+              key_sources[k].insert(i);
+            }
+          }
           continue;
         }
-        const string r_rel = SourceEffectiveName(srcs[i]);
         Expr new_cond;
-        for (const string& ucol : srcs[i].using_columns) {
+        for (const string& ucol : list[i].using_columns) {
           const string key = AsciiToLower(ucol);
-          auto r_exact = find_col_in_schema(*schemas[i], ucol);
-          if (!r_exact) {
-            using_ok = false;
-            break;
+          Expr rhs = find_in_part(parts[i], ucol);
+          if (!rhs) {
+            return false;
           }
           Expr lhs;
-          if (auto it = using_coalesced.find(key);
-              it != using_coalesced.end()) {
+          if (auto it = coalesced.find(key); it != coalesced.end()) {
             lhs = it->second;
           } else {
             for (size_t j = 0; j < i; ++j) {
-              if (auto l_exact = find_col_in_schema(*schemas[j], ucol)) {
-                lhs =
-                    ColumnValueExp(CN(SourceEffectiveName(srcs[j]), *l_exact));
-                using_key_sources[key].insert(j);
+              lhs = find_in_part(parts[j], ucol);
+              if (lhs) {
+                key_sources[key].insert(j);
                 break;
               }
             }
           }
           if (!lhs) {
-            using_ok = false;
-            break;
+            return false;
           }
-          using_key_sources[key].insert(i);
-          Expr rhs = ColumnValueExp(CN(r_rel, *r_exact));
+          key_sources[key].insert(i);
           Expr eq = BinaryExpressionExp(lhs, BO::kEquals, rhs);
           new_cond = new_cond ? BinaryExpressionExp(std::move(new_cond),
                                                     BO::kAnd, std::move(eq))
                               : std::move(eq);
-          Expr coalesced;
-          if (srcs[i].join_type == JT::kRight) {
-            coalesced = rhs;
-          } else if (srcs[i].join_type == JT::kFull) {
-            coalesced = FunctionCallExp("COALESCE", {lhs, rhs});
+          Expr merged;
+          if (list[i].join_type == JT::kRight) {
+            merged = rhs;
+          } else if (list[i].join_type == JT::kFull) {
+            merged = FunctionCallExp("COALESCE", {lhs, rhs});
           } else {
-            coalesced = lhs;
+            merged = lhs;
           }
-          if (!using_coalesced.contains(key)) {
-            using_order.emplace_back(ucol, coalesced);
+          if (!coalesced.contains(key)) {
+            order.emplace_back(ucol, merged);
           } else {
-            for (auto& [nm, ex] : using_order) {
+            for (auto& [nm, ex] : order) {
               if (EqCi(nm, ucol)) {
-                ex = coalesced;
+                ex = merged;
                 break;
               }
             }
           }
-          using_coalesced[key] = std::move(coalesced);
+          coalesced[key] = std::move(merged);
         }
-        if (using_ok) {
-          srcs[i].join_condition = std::move(new_cond);
-          srcs[i].using_columns.clear();
+        list[i].join_condition = std::move(new_cond);
+        list[i].using_columns.clear();
+      }
+      out->coalesced = std::move(coalesced);
+      out->order = std::move(order);
+      for (const auto& [k, coalesced_srcs] : key_sources) {
+        for (size_t s_idx = 0; s_idx < parts.size(); ++s_idx) {
+          if (coalesced_srcs.contains(s_idx)) {
+            continue;
+          }
+          if (find_in_part(parts[s_idx], k) != nullptr) {
+            out->ambiguous.insert(k);
+            break;
+          }
         }
       }
-      if (using_ok && !using_coalesced.empty()) {
-        unordered_set<string> ambiguous_using_keys;
-        for (const auto& [key, coalesced_srcs] : using_key_sources) {
-          for (size_t s_idx = 0; s_idx < srcs.size(); ++s_idx) {
-            if (coalesced_srcs.contains(s_idx) || schemas[s_idx] == nullptr) {
-              continue;
-            }
-            if (find_col_in_schema(*schemas[s_idx], key).has_value()) {
-              ambiguous_using_keys.insert(key);
-              break;
-            }
-          }
-        }
-        auto rw_using = [&](auto&& self, const Expr& e) -> Expr {
-          if (!e) {
-            return e;
-          }
-          if (e->Type() == TT::kColumnValue) {
-            const CN& cn = e->AsColumnValue().GetColumnName();
-            if (cn.schema.empty()) {
-              const string lk = AsciiToLower(cn.name);
-              if (!ambiguous_using_keys.contains(lk)) {
-                if (auto it = using_coalesced.find(lk);
-                    it != using_coalesced.end()) {
-                  return it->second;
-                }
-              }
-            }
-            return e;
-          }
-          if (e->Type() == TT::kAggregateExp) {
-            return RebuildAggregateAttributes(
-                e, [&](const Expr& c) { return self(self, c); }, nullptr);
-          }
-          if (e->Type() == TT::kQueryExp) {
-            return e;
-          }
-          vector<Expr> ch = ExpressionChildren(e);
-          bool any = false;
-          for (Expr& c : ch) {
-            Expr nc = self(self, c);
-            if (nc != c) {
-              c = std::move(nc);
-              any = true;
-            }
-          }
-          return any ? WithExpressionChildren(e, std::move(ch)) : e;
-        };
-        vector<NamedExpr> new_sel;
-        for (const NamedExpr& item : sel.SelectList()) {
-          if (item.expression &&
-              IsStarColumn(UnwrapValueTableStar(item.expression)) &&
-              item.expression->Type() == TT::kColumnValue &&
-              item.expression->AsColumnValue().GetColumnName().schema.empty() &&
-              !item.star_modifiers) {
-            for (const auto& [nm, ex] : using_order) {
-              new_sel.emplace_back(nm, ex);
-            }
-            for (size_t i = 0; i < srcs.size(); ++i) {
-              const string rel = SourceEffectiveName(srcs[i]);
-              for (size_t c = 0; c < schemas[i]->ColumnCount(); ++c) {
-                const string& cname = schemas[i]->GetColumn(c).Name().name;
-                if (using_coalesced.contains(AsciiToLower(cname))) {
-                  continue;
-                }
-                new_sel.emplace_back(cname, ColumnValueExp(CN(rel, cname)));
-              }
-            }
-          } else {
-            NamedExpr copy = item;
-            if (copy.name.empty() && copy.expression &&
-                copy.expression->Type() == TT::kColumnValue &&
-                copy.expression->AsColumnValue()
-                    .GetColumnName()
-                    .schema.empty() &&
-                using_coalesced.contains(AsciiToLower(
-                    copy.expression->AsColumnValue().GetColumnName().name))) {
-              copy.name = copy.expression->AsColumnValue().GetColumnName().name;
-            }
-            copy.expression = rw_using(rw_using, copy.expression);
-            new_sel.push_back(std::move(copy));
-          }
-        }
-        sel.SetSelectList(std::move(new_sel));
-        sel.SetWhereClause(rw_using(rw_using, sel.WhereClause()));
-        sel.SetHaving(rw_using(rw_using, sel.Having()));
-        sel.SetQualify(rw_using(rw_using, sel.Qualify()));
-        vector<Expr> gb = sel.GroupBy();
-        for (Expr& g : gb) {
-          g = rw_using(rw_using, g);
-        }
-        sel.SetGroupBy(std::move(gb));
-        auto ob = sel.OrderBy();
-        for (auto& t : ob) {
-          t.expression = rw_using(rw_using, t.expression);
-        }
-        sel.SetOrderBy(std::move(ob));
-        sel.SetSources(std::move(srcs));
-        clear_plan_cache_candidate();
+      for (auto& p : parts) {
+        out->ambiguous.insert(p.ambiguous.begin(), p.ambiguous.end());
+        out->leaves.insert(out->leaves.end(), p.leaves.begin(), p.leaves.end());
       }
+      return true;
+    };
+    UsingSubtree resolved;
+    if (resolve_using_list(resolve_using_list, srcs, &resolved) &&
+        !resolved.coalesced.empty()) {
+      const auto& using_coalesced = resolved.coalesced;
+      const auto& using_order = resolved.order;
+      const auto& ambiguous_using_keys = resolved.ambiguous;
+      auto rw_using = [&](auto&& self, const Expr& e) -> Expr {
+        if (!e) {
+          return e;
+        }
+        if (e->Type() == TT::kColumnValue) {
+          const CN& cn = e->AsColumnValue().GetColumnName();
+          if (cn.schema.empty()) {
+            const string lk = AsciiToLower(cn.name);
+            if (!ambiguous_using_keys.contains(lk)) {
+              if (auto it = using_coalesced.find(lk);
+                  it != using_coalesced.end()) {
+                return it->second;
+              }
+            }
+          }
+          return e;
+        }
+        if (e->Type() == TT::kAggregateExp) {
+          return RebuildAggregateAttributes(
+              e, [&](const Expr& c) { return self(self, c); }, nullptr);
+        }
+        if (e->Type() == TT::kQueryExp) {
+          return e;
+        }
+        vector<Expr> ch = ExpressionChildren(e);
+        bool any = false;
+        for (Expr& c : ch) {
+          Expr nc = self(self, c);
+          if (nc != c) {
+            c = std::move(nc);
+            any = true;
+          }
+        }
+        return any ? WithExpressionChildren(e, std::move(ch)) : e;
+      };
+      vector<NamedExpr> new_sel;
+      for (const NamedExpr& item : sel.SelectList()) {
+        if (item.expression &&
+            IsStarColumn(UnwrapValueTableStar(item.expression)) &&
+            item.expression->Type() == TT::kColumnValue &&
+            item.expression->AsColumnValue().GetColumnName().schema.empty() &&
+            !item.star_modifiers) {
+          for (const auto& [nm, ex] : using_order) {
+            new_sel.emplace_back(nm, ex);
+          }
+          for (const auto& [rel, sc] : resolved.leaves) {
+            for (size_t c = 0; c < sc->ColumnCount(); ++c) {
+              const string& cname = sc->GetColumn(c).Name().name;
+              if (using_coalesced.contains(AsciiToLower(cname))) {
+                continue;
+              }
+              new_sel.emplace_back(cname, ColumnValueExp(CN(rel, cname)));
+            }
+          }
+        } else {
+          NamedExpr copy = item;
+          if (copy.name.empty() && copy.expression &&
+              copy.expression->Type() == TT::kColumnValue &&
+              copy.expression->AsColumnValue().GetColumnName().schema.empty() &&
+              using_coalesced.contains(AsciiToLower(
+                  copy.expression->AsColumnValue().GetColumnName().name))) {
+            copy.name = copy.expression->AsColumnValue().GetColumnName().name;
+          }
+          copy.expression = rw_using(rw_using, copy.expression);
+          new_sel.push_back(std::move(copy));
+        }
+      }
+      sel.SetSelectList(std::move(new_sel));
+      sel.SetWhereClause(rw_using(rw_using, sel.WhereClause()));
+      sel.SetHaving(rw_using(rw_using, sel.Having()));
+      sel.SetQualify(rw_using(rw_using, sel.Qualify()));
+      vector<Expr> gb = sel.GroupBy();
+      for (Expr& g : gb) {
+        g = rw_using(rw_using, g);
+      }
+      sel.SetGroupBy(std::move(gb));
+      auto ob = sel.OrderBy();
+      for (auto& t : ob) {
+        t.expression = rw_using(rw_using, t.expression);
+      }
+      sel.SetOrderBy(std::move(ob));
+      sel.SetSources(std::move(srcs));
+      clear_plan_cache_candidate();
     }
   }
   const bool outer_bridge_slice_eff = [&] {

@@ -4418,6 +4418,8 @@ class PostgresServer::Impl {
       SqlCpuGuard sql_affinity;
       UdfScope udf_scope(c.id);
       PlanScope plan_cache_scope(c.plan_cache.get());
+      PlanCacheStats().pgwire_probe_executions.fetch_add(
+          1, std::memory_order_relaxed);
       std::unique_ptr<TxCtx> owned_txn;
       TxCtx* ctx = c.transaction.get();
       if (ctx == nullptr && include_ext_implicit) {

@@ -2759,6 +2759,145 @@ TEST_F(SelectRewritesTest, TableSamplePreservesGroupByAndHaving) {
   ASSERT_EQ(ties_rows.size(), 2U);
   EXPECT_EQ(ties_rows[0], Value(int64_t{1}));
   EXPECT_EQ(ties_rows[1], Value(int64_t{1}));
+
+  const auto distinct_on_rows = run_vals(
+      "SELECT DISTINCT ON (k) k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "ORDER BY k");
+  ASSERT_EQ(distinct_on_rows.size(), 2U);
+  EXPECT_EQ(distinct_on_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(distinct_on_rows[1], Value(int64_t{2}));
+}
+
+TEST_F(SelectRewritesTest, P0RemainingE2ERegressions) {
+  for (const char* sql : {
+           "CREATE TABLE r7e_dim (id INT64 PRIMARY KEY);",
+           "CREATE TABLE r7e_other (id INT64 PRIMARY KEY);",
+           "CREATE TABLE r7e_fact (id INT64 NOT NULL REFERENCES r7e_dim(id));",
+           "INSERT INTO r7e_dim VALUES (1);",
+           "INSERT INTO r7e_fact VALUES (1);",
+           "CREATE TABLE r7e_emp (id INT64 PRIMARY KEY, "
+           "mgr INT64 NOT NULL REFERENCES r7e_emp(id));",
+           "INSERT INTO r7e_emp VALUES (1, 1), (2, 1);",
+           "CREATE TABLE f2e_a (k INT64);",
+           "CREATE TABLE f2e_b (k INT64);",
+           "CREATE TABLE f2e_c (k INT64);",
+           "INSERT INTO f2e_a VALUES (1), (2);",
+           "INSERT INTO f2e_b VALUES (1), (3);",
+           "INSERT INTO f2e_c VALUES (2), (5);",
+           "CREATE TABLE u1_a (k INT64);",
+           "CREATE TABLE u1_b (k INT64);",
+           "CREATE TABLE u1_c (k INT64);",
+           "INSERT INTO u1_a VALUES (1), (2);",
+           "INSERT INTO u1_b VALUES (1);",
+           "INSERT INTO u1_c VALUES (1);",
+           "CREATE TABLE mc_t (ci STRING COLLATE 'und:ci', bin STRING);",
+           "CREATE INDEX idx_mc_t ON mc_t (ci, bin);",
+           "INSERT INTO mc_t VALUES ('a', 'B'), ('A', 'a'), ('b', 'A');",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  auto run_i64 = [&](const char* sql) {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto r = engine_->Execute(ro, sql);
+    EXPECT_TRUE(r.HasValue()) << sql << ": " << engine_->LastError();
+    std::vector<int64_t> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(row[0].value.int_value);
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+
+  // R7 SQL E2E: aliased empty table must not be eliminated via FK to dim.
+  EXPECT_TRUE(run_i64("SELECT r7e_fact.id FROM r7e_fact "
+                      "JOIN r7e_other AS r7e_dim ON r7e_fact.id = r7e_dim.id")
+                  .empty());
+  EXPECT_EQ(run_i64("SELECT r7e_fact.id FROM r7e_fact "
+                    "JOIN r7e_dim AS d ON r7e_fact.id = d.id"),
+            (std::vector<int64_t>{1}));
+  // Self-join FK positive and negative (with extra predicate on parent).
+  EXPECT_EQ(run_i64("SELECT e.id FROM r7e_emp e "
+                    "JOIN r7e_emp m ON e.mgr = m.id ORDER BY e.id"),
+            (std::vector<int64_t>{1, 2}));
+  EXPECT_TRUE(run_i64("SELECT e.id FROM r7e_emp e "
+                      "JOIN r7e_emp m ON e.mgr = m.id WHERE m.id = 99")
+                  .empty());
+
+  // Pure 3-way ternary predicate graph (no binary edges).
+  EXPECT_EQ(run_i64("SELECT f2e_a.k FROM f2e_a, f2e_b, f2e_c "
+                    "WHERE f2e_a.k + f2e_b.k = f2e_c.k ORDER BY f2e_a.k"),
+            (std::vector<int64_t>{1, 2}));
+
+  // R1 with USING on parenthesized right-hand inner join.
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto r = engine_->Execute(
+        ro,
+        "SELECT u1_a.k, u1_b.k, u1_c.k "
+        "FROM u1_a LEFT JOIN (u1_b JOIN u1_c USING (k)) USING (k) "
+        "ORDER BY u1_a.k");
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<std::tuple<int64_t, bool, bool>> rows;
+    Row row;
+    while (r.Value().Next(&row)) {
+      rows.emplace_back(row[0].value.int_value, row[1].IsNull(),
+                        row[2].IsNull());
+      row = Row();
+    }
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0], std::make_tuple(1, false, false));
+    EXPECT_EQ(rows[1], std::make_tuple(2, true, true));
+  }
+
+  // R8 plan cache hit-kind verification: value-dependent UNION ALL must not
+  // replay a compiled plan across different literal values.
+  {
+    const auto q1 = run_i64(
+        "SELECT k FROM u1_a WHERE k = 1 UNION ALL SELECT k FROM u1_a WHERE k = "
+        "2");
+    const uint64_t replays_before =
+        PlanCacheStats().replays.load(std::memory_order_relaxed);
+    const auto q2 = run_i64(
+        "SELECT k FROM u1_a WHERE k = 1 UNION ALL SELECT k FROM u1_a WHERE k = "
+        "1");
+    const uint64_t replays_after =
+        PlanCacheStats().replays.load(std::memory_order_relaxed);
+    EXPECT_EQ(q1.size(), 2U);
+    EXPECT_EQ(q2, (std::vector<int64_t>{1, 1}));
+    EXPECT_EQ(replays_after, replays_before);
+  }
+
+  // Mixed collation per-key ordering (ci + binary).
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto r = engine_->Execute(
+        ro, "SELECT ci, bin FROM mc_t ORDER BY ci ASC, bin ASC");
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<std::pair<std::string, std::string>> got;
+    Row row;
+    while (r.Value().Next(&row)) {
+      got.emplace_back(row[0].value.varchar_value, row[1].value.varchar_value);
+      row = Row();
+    }
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(got.size(), 3U);
+    // 'a' and 'A' tie under und:ci; binary tie-breaker puts 'B' (0x42) before
+    // 'a' (0x61).
+    EXPECT_EQ(got[0], (std::pair<std::string, std::string>{"a", "B"}));
+    EXPECT_EQ(got[1], (std::pair<std::string, std::string>{"A", "a"}));
+    EXPECT_EQ(got[2], (std::pair<std::string, std::string>{"b", "A"}));
+  }
 }
 
 TEST_F(SelectRewritesTest, StaleIndexLookupRangeAndPostAnalyzeNanOrdering) {
@@ -2863,6 +3002,74 @@ TEST_F(SelectRewritesTest, MultiTableGroupedSelectPlansInUnifiedMemo) {
   ASSERT_EQ(got.size(), 2U);
   EXPECT_EQ(got[1], (std::pair<int64_t, int64_t>{2, 30}));
   EXPECT_EQ(got[2], (std::pair<int64_t, int64_t>{1, 30}));
+}
+
+TEST_F(SelectRewritesTest, SingleMemoGlobalAggExprKeysHavingOrderLimit) {
+  for (const char* sql : {
+           "CREATE TABLE sm10 (k INT64, v INT64);",
+           "CREATE TABLE sm10_empty (k INT64, v INT64);",
+           "INSERT INTO sm10 VALUES (1, 10), (1, 20), (2, 5), (3, 40), (4, "
+           "50);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  auto run_all = [&](const std::string& sql) {
+    auto r = engine_->Execute(ro, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Row> rows;
+    if (!r.HasValue()) {
+      return rows;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      rows.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return rows;
+  };
+  auto explain_text = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& row : run_all("EXPLAIN " + sql)) {
+      out.append(row[0].AsStringView());
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  // 1. Global aggregate on non-empty and empty tables in ONE Memo.
+  const auto g_nonempty = run_all("SELECT COUNT(*), SUM(v) FROM sm10");
+  ASSERT_EQ(g_nonempty.size(), 1U);
+  EXPECT_EQ(g_nonempty[0][0].AsInt64(), 5);
+  EXPECT_EQ(g_nonempty[0][1].AsInt64(), 125);
+
+  const auto g_empty = run_all("SELECT COUNT(*), SUM(v) FROM sm10_empty");
+  ASSERT_EQ(g_empty.size(), 1U);
+  EXPECT_EQ(g_empty[0][0].AsInt64(), 0);
+  EXPECT_TRUE(g_empty[0][1].IsNull());
+
+  // 2. Expression group key + compound output + HAVING + ORDER BY + LIMIT +
+  // OFFSET all inside ONE Cascades Memo (no GroupedPipeline fallback).
+  const std::string q_expr =
+      "SELECT k + 1 AS kp, SUM(v) + 10 AS sv FROM sm10 "
+      "GROUP BY k + 1 HAVING SUM(v) >= 10 ORDER BY sv DESC LIMIT 2 OFFSET 1";
+  const std::string plan = explain_text(q_expr);
+  EXPECT_EQ(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("op=reduce"), std::string::npos) << plan;
+  const auto rows = run_all(q_expr);
+  ASSERT_EQ(rows.size(), 2U);
+  // Groups with SUM(v) >= 10: (k+1=5, sv=60), (k+1=4, sv=50), (k+1=2, sv=40).
+  // LIMIT 2 OFFSET 1 -> (4, 50), (2, 40).
+  EXPECT_EQ(rows[0][0].AsInt64(), 4);
+  EXPECT_EQ(rows[0][1].AsInt64(), 50);
+  EXPECT_EQ(rows[1][0].AsInt64(), 2);
+  EXPECT_EQ(rows[1][1].AsInt64(), 40);
 }
 
 }  // namespace

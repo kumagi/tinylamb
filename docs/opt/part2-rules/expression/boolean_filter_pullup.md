@@ -1,9 +1,8 @@
-# boolean_filter_pullup
+# boolean_filter_pullup (retired -> `factor_or_common_and`)
 
-- 状態: draft   /   執筆基準リビジョン: `3880673` (2026-09-12)
+- 状態: retired (統合済み: `factor_or_common_and` へ一本化)
 - 定義位置: `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` 内
-  `built.Add(ExpressionRule("boolean_filter_pullup", ...))`
-  (本体は同ファイルの `FactorCommonAndImpl`)
+  `a1("factor_or_common_and", lr(BO::kOr), R_FactorAnd)`（旧名 `boolean_filter_pullup` は重複のため撤去済み）
 
 ## 概要
 

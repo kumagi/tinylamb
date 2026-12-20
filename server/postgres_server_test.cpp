@@ -32,6 +32,7 @@
 #include "executor/executor_base.hpp"
 #include "expression/statement.hpp"
 #include "gtest/gtest.h"
+#include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
 #include "server/postgres_protocol.hpp"
 #include "type/row.hpp"
@@ -7479,6 +7480,142 @@ TEST(PostgresServerTest, CancelRequestAbortsStreamingCrossJoinPromptly) {
     server.RequestStop();
     worker.join();
     EXPECT_EQ(run_result, 0) << run_error;
+  }
+  Database::Create(path).MoveValue()->DeleteAll();
+}
+
+TEST(PostgresServerTest, PgWireR8UnionAllBindAndDescribeProbeComparison) {
+  const std::string path = "postgres_server_r8_probe_test-" + RandomString();
+  {
+    PostgresServerOptions options;
+    options.port = 0;
+    PostgresServer server(path, options);
+    std::string error;
+    ASSERT_TRUE(server.Listen(&error)) << error;
+    std::jthread worker([&] { server.Run(&error); });
+    StopGuard stop_guard{&server};
+
+    const int client = ConnectClient(server.BoundPort());
+    ASSERT_GE(client, 0);
+
+    ASSERT_TRUE(SendAll(
+        client,
+        QueryMessage("CREATE TABLE r8pg (k INT64, s VARCHAR COLLATE 'und:ci');"
+                     "INSERT INTO r8pg VALUES (1, 'Alpha'), (2, 'Beta');")));
+    const std::string setup_reply = ReadUntilReady(client);
+    ASSERT_EQ(ErrorPayloads(setup_reply), "") << setup_reply;
+
+    auto frame = [](char tag, const std::string& body) {
+      std::string out;
+      out.push_back(tag);
+      pgwire::AppendUint32(&out, static_cast<uint32_t>(4 + body.size()));
+      out.append(body);
+      return out;
+    };
+    auto count_data_rows = [](const std::string& bytes) {
+      size_t data_rows = 0;
+      size_t pos = 0;
+      while (pos + 5 <= bytes.size()) {
+        const char tag = bytes[pos];
+        const StatusOr<uint32_t> len = pgwire::ReadUint32(bytes, pos + 1);
+        if (!len.HasValue() || len.Value() < 4 ||
+            pos + 1 + len.Value() > bytes.size()) {
+          break;
+        }
+        if (tag == 'D') {
+          ++data_rows;
+        }
+        pos += 1 + len.Value();
+      }
+      return data_rows;
+    };
+    auto exec_union_bind = [&](const std::string& stmt_name,
+                               const std::string& sql, const std::string& p1,
+                               const std::string& p2, bool do_parse) {
+      std::string msgs;
+      if (do_parse) {
+        std::string parse_body = stmt_name;
+        parse_body.push_back('\0');
+        parse_body.append(sql);
+        parse_body.push_back('\0');
+        pgwire::AppendUint16(&parse_body, 0);
+
+        std::string desc_body;
+        desc_body.push_back('S');
+        desc_body.append(stmt_name);
+        desc_body.push_back('\0');
+
+        msgs += frame('P', parse_body) + frame('D', desc_body);
+      }
+
+      std::string bind_body;
+      bind_body.push_back('\0');
+      bind_body.append(stmt_name);
+      bind_body.push_back('\0');
+      pgwire::AppendUint16(&bind_body, 0);
+      pgwire::AppendUint16(&bind_body, 2);
+      pgwire::AppendUint32(&bind_body, static_cast<uint32_t>(p1.size()));
+      bind_body.append(p1);
+      pgwire::AppendUint32(&bind_body, static_cast<uint32_t>(p2.size()));
+      bind_body.append(p2);
+      pgwire::AppendUint16(&bind_body, 0);
+
+      std::string exec_body;
+      exec_body.push_back('\0');
+      pgwire::AppendUint32(&exec_body, 0);
+
+      msgs += frame('B', bind_body) + frame('E', exec_body) + frame('S', "");
+      EXPECT_TRUE(SendAll(client, msgs));
+      return ReadUntilReady(client);
+    };
+
+    const std::string kIntUnionSql =
+        "SELECT k FROM r8pg WHERE k = $1 UNION ALL "
+        "SELECT k FROM r8pg WHERE k = $2";
+    const std::string kCiUnionSql =
+        "SELECT s FROM r8pg WHERE s = $1 UNION ALL "
+        "SELECT s FROM r8pg WHERE s = $2";
+
+    const uint64_t probes_before =
+        PlanCacheStats().pgwire_probe_executions.load(
+            std::memory_order_relaxed);
+    // R8: distinct literals (1, 2) then identical literals (1, 1) via Bind.
+    const std::string r1 =
+        exec_union_bind("s_r8_fwd", kIntUnionSql, "1", "2", true);
+    const std::string r2 =
+        exec_union_bind("s_r8_fwd", kIntUnionSql, "1", "1", false);
+    // Reverse order: identical (2, 2) then distinct (1, 2).
+    const std::string r3 =
+        exec_union_bind("s_r8_rev", kIntUnionSql, "2", "2", true);
+    const std::string r4 =
+        exec_union_bind("s_r8_rev", kIntUnionSql, "1", "2", false);
+    // und:ci collation: distinct ('alpha', 'BETA') then case-folded identical.
+    const std::string r5 =
+        exec_union_bind("s_r8_ci", kCiUnionSql, "alpha", "BETA", true);
+    const std::string r6 =
+        exec_union_bind("s_r8_ci", kCiUnionSql, "ALPHA", "alpha", false);
+    const uint64_t probes_after = PlanCacheStats().pgwire_probe_executions.load(
+        std::memory_order_relaxed);
+
+    EXPECT_EQ(ErrorPayloads(r1), "") << r1;
+    EXPECT_EQ(ErrorPayloads(r2), "") << r2;
+    EXPECT_EQ(ErrorPayloads(r3), "") << r3;
+    EXPECT_EQ(ErrorPayloads(r4), "") << r4;
+    EXPECT_EQ(ErrorPayloads(r5), "") << r5;
+    EXPECT_EQ(ErrorPayloads(r6), "") << r6;
+    EXPECT_GT(probes_after, probes_before);
+    EXPECT_EQ(count_data_rows(r1), 2U);
+    EXPECT_EQ(count_data_rows(r2), 2U);
+    EXPECT_EQ(count_data_rows(r3), 2U);
+    EXPECT_EQ(count_data_rows(r4), 2U);
+    EXPECT_EQ(count_data_rows(r5), 2U);
+    EXPECT_EQ(count_data_rows(r6), 2U);
+    EXPECT_NE(r1.find('T'), std::string::npos);
+    EXPECT_NE(r5.find('T'), std::string::npos);
+
+    close(client);
+    server.RequestStop();
+    worker.join();
   }
   Database::Create(path).MoveValue()->DeleteAll();
 }
