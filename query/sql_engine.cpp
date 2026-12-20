@@ -5542,6 +5542,29 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                            &result_column_types_, &result_columns_);
   };
   if (derived_plan_out != nullptr) {
+    if (IsSimpleGroupedMemoShape(select, core.from_.size()) &&
+        select.WithQueries().empty()) {
+      const GroupingTailSpec tail = BuildGroupingTailSpec(select);
+      if (auto grouped = Optimizer::OptimizeGrouping(
+              core, Plan{}, select.GroupBy(), select.SelectList(), ctx,
+              core_opt_options, select.Having(), tail);
+          grouped.HasValue() && grouped.Value() != nullptr) {
+        *derived_plan_out = grouped.Value();
+        const Schema& gsc = (*derived_plan_out)->GetSchema();
+        result_columns_.clear();
+        result_columns_.reserve(gsc.ColumnCount());
+        for (slot_t i = 0; i < gsc.ColumnCount(); ++i) {
+          Column col = gsc.GetColumn(i);
+          if (i < result_column_names_.size() &&
+              !result_column_names_[i].empty()) {
+            col.Name() = CN("", result_column_names_[i]);
+          }
+          result_columns_.push_back(std::move(col));
+        }
+        result_column_types_ = SchemaColumnTypes(Schema("", result_columns_));
+        return Executor{};
+      }
+    }
     const StatusOr<Plan>& core_plan_or = optimize_core_once();
     if (!core_plan_or.HasValue() || !core_plan_or.Value()) {
       return Status::kNotImplemented;

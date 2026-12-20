@@ -143,7 +143,7 @@ $(x \land y) \lor x$ を $x$ へ縮退させる場合、部分式 $y$ の評価�
 
 ## 関連 Rule との相互作用
 
-- `boolean_filter_pullup`: 本 Rule と同一の内部実装 `FactorCommonAndImpl` を共有する別名 Rule です。
+- `boolean_filter_pullup`: 本 Rule に統合・撤去された旧別名 Rule です。
 - `absorption_and` / `absorption_or`: 吸収則を直接処理するルール群であり、本 Rule における残余空の境界条件と同一の縮退を行います。
 - `and_idempotent` / `or_idempotent`: 括り出し後に隣接した同一連言項の統合を担います。
 
