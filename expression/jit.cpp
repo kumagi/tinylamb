@@ -1986,6 +1986,13 @@ static std::string_view StageTextView(const void* data, bool literal) noexcept {
                  : static_cast<const StringSlice*>(data)->View();
 }
 
+// Conditional arms must agree on the representation of the selected value.
+// A frame-relative literal cannot be exposed as a column descriptor.
+extern "C" const StringSlice* TinylambLiteralSlice(LambStageArena* arena,
+                                                   const void* data) noexcept {
+  return arena->BorrowLiteral(StageTextView(data, true));
+}
+
 // The arena keeps the failure status and owns descriptors and payloads.
 extern "C" const StringSlice* TinylambConcat(LambStageArena* arena,
                                              uint32_t flags, const void* lhs,
@@ -2329,13 +2336,37 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           if (LambScalar::SliceInput(inst.type)) {
             auto* offset = u.LoadAt(u.i64, literals, u.I64(inst.lhs));
             value = {Gep(u, u.i64, literals, offset), BFalse(u)};
+            if (program.MaterializeLiteral(
+                    values.size(),
+                    parents.empty() ? 0 : parents[values.size()])) {
+              auto* active = call_active(value.is_null, failed);
+              auto* slice = u.IfElse(
+                  active, "literal_slice",
+                  [&]() -> Val* {
+                    auto* sig =
+                        llvm::FunctionType::get(u.ptr, {u.ptr, u.ptr}, false);
+                    auto* callee = u.b.CreateIntToPtr(
+                        u.I64(
+                            reinterpret_cast<uintptr_t>(&TinylambLiteralSlice)),
+                        u.ptr);
+                    return u.b.CreateCall(sig, callee,
+                                          {fn->getArg(6), value.bits});
+                  },
+                  [&] { return llvm::Constant::getNullValue(u.ptr); });
+              auto* absent = u.b.CreateIsNull(slice);
+              runtime_failure = u.Or(runtime_failure, u.And(active, absent));
+              value = {slice, absent};
+            }
             break;
           }
           value = {u.LoadAt(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
                    inst.type == ValueType::kDouble};
           break;
         case kNull:
-          value = {u.I64(0), BTrue(u), inst.type == ValueType::kDouble};
+          value = {LambScalar::SliceInput(inst.type)
+                       ? llvm::Constant::getNullValue(u.ptr)
+                       : u.I64(0),
+                   BTrue(u), inst.type == ValueType::kDouble};
           break;
         case kCast:
         case kSafeCast: {

@@ -51,6 +51,24 @@ class LambStageArena {
     status_ = StatusCode::kSuccess;
   }
 
+  // The bound frame outlives publication. Only the descriptor, never a
+  // second copy of a long literal, belongs to this invocation.
+  [[nodiscard]] const StringSlice* BorrowLiteral(
+      std::string_view text) noexcept {
+    if (status_ != StatusCode::kSuccess) return nullptr;
+    if (text.size() > UINT32_MAX) {
+      status_ = StatusCode::kTooBigData;
+      return nullptr;
+    }
+    auto* slice = AllocateSlice(0);
+    if (!slice) return nullptr;
+    return std::construct_at(
+        slice, text.size() <= StringSlice::kInlineLimit
+                   ? StringSlice::MakeInline(text)
+                   : StringSlice::MakePointer(
+                         text.data(), static_cast<uint32_t>(text.size())));
+  }
+
   [[nodiscard]] const StringSlice* Concat(std::string_view lhs,
                                           std::string_view rhs) noexcept {
     if (status_ != StatusCode::kSuccess) return nullptr;
@@ -69,24 +87,28 @@ class LambStageArena {
   }
 
  private:
-  template <typename Fill>
-  const StringSlice* MakeSlice(size_t length, Fill fill) noexcept {
-    if (status_ != StatusCode::kSuccess) return nullptr;
+  StringSlice* AllocateSlice(size_t payload) noexcept {
     constexpr size_t overhead = sizeof(StringSlice) + alignof(StringSlice) - 1;
-    if (length > SIZE_MAX - overhead) {
+    if (payload > SIZE_MAX - overhead) {
       status_ = StatusCode::kTooBigData;
       return nullptr;
     }
-    const bool small = length <= StringSlice::kInlineLimit;
-    const size_t bytes = overhead + (small ? 0 : length);
-    auto* raw = Allocate(bytes);
-    if (!raw) return nullptr;
-    void* base = raw;
-    size_t available = bytes;
-    auto* slice = static_cast<StringSlice*>(
+    size_t available = overhead + payload;
+    void* base = Allocate(available);
+    if (!base) return nullptr;
+    return static_cast<StringSlice*>(
         std::align(alignof(StringSlice), sizeof(StringSlice), base, available));
+  }
+
+  template <typename Fill>
+  const StringSlice* MakeSlice(size_t length, Fill fill) noexcept {
+    if (status_ != StatusCode::kSuccess) return nullptr;
+    const bool small = length <= StringSlice::kInlineLimit;
+    auto* slice = AllocateSlice(small ? 0 : length);
+    if (!slice) return nullptr;
     char local[StringSlice::kInlineLimit];
-    char* out = small ? local : static_cast<char*>(base) + sizeof(StringSlice);
+    char* out =
+        small ? local : reinterpret_cast<char*>(slice) + sizeof(StringSlice);
     fill(out);
     return std::construct_at(
         slice,

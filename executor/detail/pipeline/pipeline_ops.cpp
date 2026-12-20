@@ -4243,6 +4243,13 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   const auto& code = stage.program.code;
   const auto& literals = bound.literals;
   using enum LambScalar::Kind;
+  // Pair evaluation has no batch arena. Keep any selected temporaries
+  // charged until the lane has finished consuming them.
+  std::optional<LambStageArena> local;
+  auto storage = [&]() -> LambStageArena& {
+    if (!arena) arena = &local.emplace();
+    return *arena;
+  };
   // A failure in a fallback belongs to the enclosing handler, never
   // the handler whose primary expression has already failed.
   auto handler_for = [&](size_t id) -> uint32_t {
@@ -4255,7 +4262,16 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
     return 0;
   };
   auto finish_branch = [&](size_t parent, size_t child) {
-    values[parent] = code[parent].type == ValueType::kDouble
+    // A verified control-flow program is a tree, so a selected arm has
+    // no other consumers. Borrow input slices until the actual merge.
+    if (LambScalar::SliceInput(code[parent].type)) {
+      values[parent] = code[child].kind == kInput
+                           ? load(stage.inputs[code[child].lhs]).Read()
+                           : std::move(values[child]);
+      return;
+    }
+    values[parent] = code[parent].kind != kNullIfError &&
+                             code[parent].type == ValueType::kDouble
                          ? PromoteBranchToDouble(values[child])
                          : values[child];
   };
@@ -4269,7 +4285,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         values[id] = Value(0);
         break;
       case kNullIfError:
-        values[id] = values[inst.lhs];
+        finish_branch(id, inst.lhs);
         break;
       case kIfError:
       case kSelect:
@@ -4282,10 +4298,23 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         if (LambScalar::SliceInput(inst.type)) break;
         values[id] = load(stage.inputs[inst.lhs]).Read();
         break;
-      case kLiteral:
-        if (LambScalar::SliceInput(inst.type)) break;
-        values[id] = inst.LiteralValue(literals[inst.lhs]);
+      case kLiteral: {
+        if (!LambScalar::SliceInput(inst.type)) {
+          values[id] = inst.LiteralValue(literals[inst.lhs]);
+          break;
+        }
+        if (!stage.program.MaterializeLiteral(
+                id, parents.empty() ? 0 : parents[id]))
+          break;
+        const auto text =
+            LambScalar::LiteralText(literals.data() + literals[inst.lhs]);
+        const auto* slice = storage().BorrowLiteral(text);
+        if (!slice) return storage().GetStatus();
+        values[id] = inst.type == ValueType::kBytes
+                         ? Value::Bytes(slice->View())
+                         : Value(std::string(slice->View()));
         break;
+      }
       case kCast:
       case kSafeCast:
       case kCallBuiltin:
@@ -4312,9 +4341,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             auto text_cell = [&](uint32_t i) {
               const auto& src = code[i];
               if (src.kind == kInput) return load(stage.inputs[src.lhs]);
-              if (src.kind == kCallBuiltin)
-                return ScalarCell{.value = &values[i]};
-              return ScalarCell{};
+              if (src.kind == kLiteral) return ScalarCell{};
+              return ScalarCell{.value = &values[i]};
             };
             const auto left = text_cell(inst.lhs);
             if (inst.kind == kUnary)
@@ -4348,24 +4376,20 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               const auto rhs = binary && !repeat ? view(right, inst.rhs)
                                                  : std::string_view{};
               if (inst.builtin == ScalarFunctionId::kConcat || repeat) {
-                // A pair evaluator has no batch arena. Its temporary is
-                // consumed before the next pair is evaluated.
-                std::optional<LambStageArena> local;
-                auto& storage = arena ? *arena : local.emplace();
                 const StringSlice* slice;
                 if (repeat) {
                   ASSIGN_OR_RETURN(
                       RepeatedText, text,
                       RepeatedText::Prepare(lhs, right.value->value.int_value));
-                  slice = storage.Repeat(text);
+                  slice = storage().Repeat(text);
                 } else {
                   if (rhs.empty() && (left.column || left.value))
                     return left.Read();
                   if (lhs.empty() && (right.column || right.value))
                     return right.Read();
-                  slice = storage.Concat(lhs, rhs);
+                  slice = storage().Concat(lhs, rhs);
                 }
-                if (!slice) return storage.GetStatus();
+                if (!slice) return storage().GetStatus();
                 return source == ValueType::kBytes
                            ? Value::Bytes(slice->View())
                            : Value(std::string(slice->View()));
@@ -4434,7 +4458,13 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         if (active) break;
         values[parent] = Value(branch.op == BinaryOperation::kOr);
       } else {
-        if (branch.kind == kCoalesce && values[id].IsNull()) break;
+        if (branch.kind == kCoalesce) {
+          const bool missing =
+              code[id].kind == kInput && LambScalar::SliceInput(code[id].type)
+                  ? load(stage.inputs[code[id].lhs]).Missing()
+                  : values[id].IsNull();
+          if (missing) break;
+        }
         finish_branch(parent, id);
       }
       id = parent;

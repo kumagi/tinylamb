@@ -134,9 +134,27 @@ struct LambScalar {
     }
     return parents;
   }
+  // A literal's frame-relative bytes need a slice descriptor only when
+  // merging with another slice. Other consumers read the frame directly.
+  [[nodiscard]] bool MaterializeLiteral(size_t id,
+                                        size_t parent) const noexcept {
+    if (!parent || code[id].kind != Kind::kLiteral ||
+        !SliceInput(code[id].type))
+      return false;
+    const auto kind = code[parent].kind;
+    return kind == Kind::kSelect || kind == Kind::kCoalesce ||
+           kind == Kind::kIfError || kind == Kind::kNullIfError;
+  }
   [[nodiscard]] bool NeedsArena() const noexcept {
-    for (const auto& inst : code)
-      if (inst.kind == Kind::kCallBuiltin && SliceInput(inst.type)) return true;
+    for (size_t i = 0; i < code.size(); ++i) {
+      const auto& inst = code[i];
+      if (!SliceInput(inst.type)) continue;
+      if (inst.kind == Kind::kCallBuiltin) return true;
+      if (i && (MaterializeLiteral(i - 1, i) ||
+                (inst.lhs < i && MaterializeLiteral(inst.lhs, i)) ||
+                (inst.rhs < i && MaterializeLiteral(inst.rhs, i))))
+        return true;
+    }
     return false;
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
@@ -300,6 +318,7 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BranchResult(
       ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
+    if (lhs == rhs && SliceInput(lhs)) return lhs;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
@@ -361,8 +380,7 @@ struct LambScalar {
         case Kind::kNullIfError:
           if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
               inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
-              (code[inst.lhs].type == ValueType::kDate ||
-               SliceInput(code[inst.lhs].type)) ||
+              code[inst.lhs].type == ValueType::kDate ||
               inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
                                                         : code[inst.lhs].type))
             return false;
@@ -414,7 +432,7 @@ struct LambScalar {
         case Kind::kNull:
           if (inst.lhs || inst.rhs || inst.op != BinaryOperation{} ||
               (inst.type != ValueType::kInt64 &&
-               inst.type != ValueType::kDouble))
+               inst.type != ValueType::kDouble && !SliceInput(inst.type)))
             return false;
           break;
         case Kind::kIfError:

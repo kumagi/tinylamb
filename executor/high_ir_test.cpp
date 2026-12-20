@@ -1279,6 +1279,112 @@ TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
       LambProjectionStage::Match(0, FunctionCallExp("repeat", {s, s}), schema));
 }
 
+TEST(HighProgramTest, SliceBranchesPreserveLiteralsNullsAndLazyErrors) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),
+            Column("n", ValueType::kInt64)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b"),
+             n = ColumnValueExp("t.n");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto positive =
+      BinaryExpressionExp(n, BinaryOperation::kGreaterThan, zero);
+  const auto negative =
+      BinaryExpressionExp(n, BinaryOperation::kLessThan, zero);
+  const auto missing = ConstantValueExp(Value());
+  DataChunk input(schema);
+  for (auto count : {Value(-1), Value(0), Value(9), Value()})
+    input.Append(Row({Value("é"), Value::Bytes(std::string("x\0", 2)), count}));
+  input.Append(Row({Value(), Value(), Value(2)}));
+  input.Append(Row({Value(""), Value::Bytes(""), Value(-1)}));
+  const std::vector<uint32_t> all{2, 5, 0, 4, 1, 3, 2, 0};
+  const auto payload = std::string(64, 'z') + std::string("\0!", 2);
+
+  for (bool bytes : {false, true}) {
+    SCOPED_TRACE(bytes ? "BYTES" : "STRING");
+    const auto column = bytes ? b : s;
+    const auto literal = ConstantValueExp(bytes ? Value::Bytes(payload)
+                                                : Value(std::string(payload)));
+    const auto small = ConstantValueExp(bytes ? Value::Bytes("x") : Value("x"));
+    const auto repeat = FunctionCallExp("repeat", {column, n});
+    const auto pick = FunctionCallExp("if", {positive, repeat, literal});
+    const auto recover = FunctionCallExp("iferror", {repeat, literal});
+    const auto nullable = FunctionCallExp("nulliferror", {repeat});
+    const auto chain =
+        FunctionCallExp("coalesce", {missing, nullable, column, literal});
+
+    CheckBuiltinStage(schema, input, pick, all, {});
+    CheckBuiltinStage(schema, input, FunctionCallExp("ifnull", {column, small}),
+                      all, {});
+    CheckBuiltinStage(
+        schema, input,
+        CaseExpressionExp({{negative, column}, {positive, repeat}}, nullptr),
+        all, {});
+    CheckBuiltinStage(schema, input,
+                      FunctionCallExp("ifnull", {column, repeat}), all, {});
+    CheckBuiltinStage(schema, input, recover, all, {});
+    CheckBuiltinStage(schema, input, nullable, all, {});
+    CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {repeat}), all,
+                      {});
+    CheckBuiltinStage(schema, input, chain, all, {});
+    CheckBuiltinStage(
+        schema, input,
+        FunctionCallExp("length", {FunctionCallExp("concat", {chain, pick})}),
+        all, {});
+    CheckBuiltinStage(schema, input,
+                      FunctionCallExp("if", {negative, repeat, missing}),
+                      {1, 2, 3, 4}, {0, 5});
+  }
+
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("if", {positive, s, b}), schema));
+}
+
+TEST(HighProgramTest, SliceBranchChargesOnlySelectedLiteralDescriptor) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  const Value fallback(std::string(8192, 'x'));
+  auto expr = FunctionCallExp(
+      "iferror",
+      {FunctionCallExp("ifnull", {s, ConstantValueExp(fallback)}), s});
+  DataChunk input(schema);
+  input.Append(Row({Value("input")}));
+  input.Append(Row({Value()}));
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  ASSERT_TRUE(item->program.NeedsArena());
+  bound.stage = *item;
+
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    for (size_t budget : {1024U, 4096U}) {
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(budget, budget));
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics, &grant);
+      for (uint32_t row : {0U, 1U}) {
+        input.SetSelection(std::array<uint32_t, 1>{row});
+        bool attempted = false;
+        auto result = bound.Evaluate(input, schema, &attempted);
+
+        EXPECT_EQ(attempted, native);
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+        if (row && budget < StringArena::kDefaultSlabBytes) {
+          EXPECT_EQ(result.GetStatus(), Status::kMemoryLimitExceeded);
+        } else {
+          ASSERT_SUCCESS(result.GetStatus());
+          EXPECT_EQ(result.Value().ValueAt(0), row ? fallback : Value("input"));
+        }
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, ConcatBorrowsExistingSliceUnderTightGrant) {
   const Schema schema("t", {Column("s", ValueType::kVarChar)});
   const auto s = ColumnValueExp("t.s"), empty = ConstantValueExp(Value(""));

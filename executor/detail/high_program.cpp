@@ -172,7 +172,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             call->FuncId() == F::kNulliferror) {
           const auto type = code.back().type;
           if (args.size() != 1 || LambScalar::Predicate(code.back()) ||
-              (type != ValueType::kInt64 && type != ValueType::kDouble))
+              (type != ValueType::kInt64 && type != ValueType::kDouble &&
+               !LambScalar::SliceInput(type)))
             return false;
           const bool test = call->FuncId() == F::kIserror;
           code.push_back({test ? kIsError : kNullIfError,
