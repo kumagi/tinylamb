@@ -6,6 +6,8 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ce_feedback.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
@@ -22,6 +24,8 @@
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/stats/extended_stats.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/table_statistics.hpp"
 
 namespace tinylamb::cascades {
@@ -4076,6 +4080,61 @@ TEST(CascadesTest, CteDagDecidesMaterializeVsInlineByCost) {
       .output_rows = 10.0,
   };
   EXPECT_FALSE(DecideCteMaterialization(single_ref).materialize);
+}
+
+TEST(CascadesTest, ExtendedStatsAndMultiWayLpBoundAndFactorJoin) {
+  // Exact FD (degree=1.0) eliminates double-counting; independent (degree=0.0)
+  // multiplies selectivities.
+  EXPECT_DOUBLE_EQ(stats::ExtendedStats::CombineWithDependency(0.1, 0.2, 1.0),
+                   0.1);
+  EXPECT_DOUBLE_EQ(stats::ExtendedStats::CombineWithDependency(0.1, 0.2, 0.0),
+                   0.02);
+  EXPECT_DOUBLE_EQ(
+      stats::ExtendedStats::EstimateCs2JoinMatches(50.0, 0.1, 0.2, 10000.0),
+      500.0);
+
+  // Exact LpBound: binary join bounded by Cauchy-Schwarz L2*L2 when tighter
+  // than L1*Linf; unexact norms must return nullopt.
+  const std::vector<stats::JoinKeyNorms> exact_2 = {
+      {.l1 = 100.0, .l2 = 20.0, .linf = 10.0, .exact_upper = true},
+      {.l1 = 100.0, .l2 = 20.0, .linf = 10.0, .exact_upper = true},
+  };
+  const auto bound2 = stats::ComputeExactLpUpperBound(exact_2);
+  ASSERT_TRUE(bound2.has_value());
+  EXPECT_DOUBLE_EQ(*bound2, 400.0);
+
+  const std::vector<stats::JoinKeyNorms> sampled_2 = {
+      {.l1 = 100.0, .l2 = 20.0, .linf = 10.0, .exact_upper = false},
+      {.l1 = 100.0, .l2 = 20.0, .linf = 10.0, .exact_upper = true},
+  };
+  EXPECT_FALSE(stats::ComputeExactLpUpperBound(sampled_2).has_value());
+
+  const std::vector<stats::FactorJoinBin> bins = {
+      {.key_ndv = 10.0, .left_mass = 100.0, .right_mass = 50.0},
+      {.key_ndv = 5.0, .left_mass = 20.0, .right_mass = 10.0},
+  };
+  EXPECT_DOUBLE_EQ(stats::EstimateFactorJoin(bins), 540.0);
+}
+
+TEST(CascadesTest, CeFeedbackCacheScopesByLayoutGenerationAndBoundsLru) {
+  feedback::CeFeedbackCache cache(/*max_entries=*/2);
+  cache.Record({.plan_signature = 1, .layout_generation = 10}, 100.0, 500.0);
+  cache.Record({.plan_signature = 1, .layout_generation = 10}, 100.0, 700.0);
+  const auto obs = cache.Lookup({.plan_signature = 1, .layout_generation = 10});
+  ASSERT_TRUE(obs.has_value());
+  EXPECT_DOUBLE_EQ(obs->observed_rows, 600.0);
+  EXPECT_EQ(obs->sample_count, 2U);
+
+  // LayoutGeneration change invalidates automatically.
+  EXPECT_FALSE(
+      cache.Lookup({.plan_signature = 1, .layout_generation = 11}).has_value());
+
+  // Bounded LRU evicts oldest entry.
+  cache.Record({.plan_signature = 2, .layout_generation = 10}, 50.0, 60.0);
+  cache.Record({.plan_signature = 3, .layout_generation = 10}, 50.0, 70.0);
+  EXPECT_EQ(cache.Size(), 2U);
+  EXPECT_FALSE(
+      cache.Lookup({.plan_signature = 1, .layout_generation = 10}).has_value());
 }
 
 }  // namespace tinylamb::cascades
