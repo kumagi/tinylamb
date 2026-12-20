@@ -550,6 +550,8 @@ StatusOr<Row> PackAggTableGroup(
   return Row(std::move(packed));
 }
 
+constexpr size_t kSumStorageBytes = sizeof(ExactF64Sum) + 2 * sizeof(void*);
+
 // Reserve inline state for the group. Wider exponent ranges carry an
 // additional memory charge for as long as they remain resident.
 size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
@@ -563,7 +565,7 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
     const auto op = aggs[i]->GetType();
     if (op == AT::kAvg ||
         (op == AT::kSum && (types.empty() || types[i] != VT::kInt64)))
-      bytes += sizeof(ExactF64Sum) + 2 * sizeof(void*);
+      bytes += kSumStorageBytes;
   }
   return bytes;
 }
@@ -4312,6 +4314,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   total_input_rows_ = 0;
   lamb_agg_batches_ = lamb_agg_jit_attempts_ = 0;
   group_agg_jit_batches_ = fused_child_batches_ = 0;
+  compact_merge_width_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   filtered_input_rows_ = 0;
   input_filter_selected_.clear();
@@ -6466,6 +6469,27 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         adopt_worker(active_indices[0], all_compact);
         workers_.clear();
       } else if (all_compact) {
+        // Only the largest table can become a writable serial destination.
+        // All other tables are now read-only, including on a spill fallback.
+        // Return their unused promotion slots, keeping every live exact sum
+        // (and its separate wide-state charge) until its table is retired.
+        for (const size_t wi : active_indices) {
+          if (wi == active_indices[largest_pos]) continue;
+          auto& donor = *workers_[wi];
+          const auto& src = *donor.compact_;
+          const size_t per_group = SumStorage(
+              aggregates_, src.agg_expected_types, src.layout.updates);
+          if (!per_group || src.Size() > donor.mem_bytes_ / per_group) continue;
+          const size_t reserved = src.Size() * per_group;
+          if (src.sums.size() >= reserved / kSumStorageBytes) continue;
+          const size_t unused = reserved - src.sums.size() * kSumStorageBytes;
+          donor.ReleaseMemBytes(unused);
+          if (donor.grant_cache_) {
+            donor.grant_cache_->Release(unused);
+            donor.grant_cache_->FlushUnusedCache();
+          }
+          total_partial_bytes -= unused;
+        }
         // A worker owns one stable permutation. The final slice holds
         // range-disjoint groups, which never enter a merge partition.
         struct RadixGroups {
@@ -6767,6 +6791,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         };
         ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
         if (admitted) {
+          compact_merge_width_ = static_cast<uint8_t>(merge_width);
           std::vector<std::vector<DataChunk>> disjoint_out_chunks;
           std::vector<size_t> disjoint_group_counts;
           if (used_range_disjoint) {
@@ -7711,6 +7736,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
       out << " [jit_agg_child_batches=" << child_jit_batches_ << "]";
     if (key_jit_batches_)
       out << " [jit_group_key_batches=" << key_jit_batches_ << "]";
+    if (compact_merge_width_)
+      out << " [compact_merge_width="
+          << static_cast<unsigned>(compact_merge_width_) << "]";
     if (group_agg_jit_batches_)
       out << " [jit_group_agg=" << group_agg_jit_batches_ << "]";
     out << "\n"

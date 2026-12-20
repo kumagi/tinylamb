@@ -582,6 +582,7 @@ class OocGroupAggSink final : public PipelineSink {
   bool all_combinable_{false};
   bool compact_capable_{false};
   bool compact_active_{false};
+  uint8_t compact_merge_width_{};
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
   std::vector<size_t> shared_distinct_agg_indices_;
