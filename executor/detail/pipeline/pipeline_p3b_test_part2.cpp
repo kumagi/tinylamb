@@ -1535,6 +1535,163 @@ TEST(PipelineP3bTest, SlidingIntegerAvgAfterEvictionAndExclusion) {
   }
 }
 
+TEST(PipelineP3bTest, SpilledIntegerWindowsEvictAcrossWideFrames) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("integer_frames_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema input(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema output =
+      input + Schema("w", {Column("total", ValueType::kInt64),
+                           Column("mean", ValueType::kDouble)});
+  const Value pad(std::string(384, 'w'));
+  const std::array<Value, 4> cycle{Value(INT64_MAX), Value(INT64_MIN), Value(1),
+                                   Value()};
+  // Every four rows cancel exactly. Removing INT64_MIN must widen before
+  // negation. A full 129-row frame cannot fit in the grant even without keys.
+  const std::array<int64_t, 4> prefix{0, INT64_MAX, -1, 0};
+  const auto present = [](size_t n) { return n - n / 4; };
+  const auto v = ColumnValueExp("v");
+  const std::vector<WindowOrderTerm> order{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = std::nullopt}};
+  const TestKnobsGuard budget(32ULL << 10, true);
+  enum class Frame { kRows, kPeers, kSuffix };
+  for (const auto frame : {Frame::kRows, Frame::kPeers, Frame::kSuffix}) {
+    SCOPED_TRACE(static_cast<int>(frame));
+    const bool peers = frame == Frame::kPeers;
+    const bool suffix = frame == Frame::kSuffix;
+    const auto unit = peers ? WindowFrameUnit::kRange : WindowFrameUnit::kRows;
+    const WindowFrameBound start{
+        .type = suffix ? WindowFrameBoundType::kOffsetFollowing
+                       : WindowFrameBoundType::kOffsetPreceding,
+        .offset = ConstantValueExp(Value(suffix  ? 1
+                                         : peers ? 64
+                                                 : 128))};
+    const WindowFrameBound end{
+        .type = suffix ? WindowFrameBoundType::kUnboundedFollowing
+                       : WindowFrameBoundType::kCurrentRow,
+        .offset = nullptr};
+    const std::vector<NamedExpression> outputs{
+        {"total", MakeWindowCall("SUM", {v}, order, unit, start, end, true)},
+        {"mean", MakeWindowCall("AVG", {v}, order, unit, start, end, true)}};
+    std::vector<Row> rows;
+    for (int64_t i = 0; i < 384; ++i)
+      rows.emplace_back(Row({Value(peers ? i / 2 : i), cycle[i % 4], pad}));
+    auto sink =
+        std::make_shared<OocWindowSink>(input, output, outputs, true, true);
+    Status status;
+
+    const auto actual =
+        ExecuteSink(output, rows, sink, &status, nullptr, &reader);
+
+    ASSERT_EQ(status, Status::kSuccess);
+    EXPECT_TRUE(sink->Spilled());
+    ASSERT_EQ(actual.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      SCOPED_TRACE(i);
+      const size_t hi = suffix ? rows.size() : peers ? (i / 2 + 1) * 2 : i + 1;
+      const size_t width = peers ? 130 : 129;
+      const size_t lo = suffix ? i + 1 : hi - std::min(hi, width);
+      const size_t count = present(hi) - present(lo);
+      if (!count) {
+        EXPECT_TRUE(actual[i][3].IsNull());
+        EXPECT_TRUE(actual[i][4].IsNull());
+        continue;
+      }
+      const auto total = prefix[hi % 4] - prefix[lo % 4];
+      EXPECT_EQ(actual[i][3], Value(total));
+      ASSERT_EQ(actual[i][4].type, ValueType::kDouble);
+      EXPECT_EQ(actual[i][4].AsDouble(),
+                static_cast<double>(static_cast<long double>(total) / count));
+    }
+  }
+}
+
+TEST(PipelineP3bTest, SpilledIntegerWindowChecksLateMixedValuesBeforeEviction) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("mixed_frames_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema input(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema output =
+      input + Schema("w", {Column("mean", ValueType::kDouble)});
+  const Value pad(std::string(384, 'w'));
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 384; ++i)
+    rows.emplace_back(
+        Row({Value(i), i == 350 ? Value(-1).WithUnsigned() : Value(2), pad}));
+  const std::vector<NamedExpression> outputs{
+      {"mean", MakeWindowCall("AVG", {ColumnValueExp("v")},
+                              {{.expression = ColumnValueExp("k"),
+                                .ascending = true,
+                                .nulls_first = std::nullopt}},
+                              WindowFrameUnit::kRows,
+                              {.type = WindowFrameBoundType::kOffsetPreceding,
+                               .offset = ConstantValueExp(Value(1))},
+                              {.type = WindowFrameBoundType::kCurrentRow,
+                               .offset = nullptr},
+                              true)}};
+  const TestKnobsGuard budget(32ULL << 10, true);
+  auto sink =
+      std::make_shared<OocWindowSink>(input, output, outputs, true, true);
+  Status status;
+
+  const auto actual =
+      ExecuteSink(output, rows, sink, &status, nullptr, &reader);
+
+  ASSERT_EQ(status, Status::kSuccess);
+  EXPECT_TRUE(sink->Spilled());
+  ASSERT_EQ(actual.size(), rows.size());
+  EXPECT_TRUE(actual[350][1].IsUnsigned());
+  for (size_t i = 0; i < actual.size(); ++i)
+    EXPECT_EQ(actual[i][3], Value(i == 350 || i == 351 ? 0x1p63 : 2.0)) << i;
+}
+
+TEST(PipelineP3bTest, SpilledIntegerSuffixSumChecksOverflowAfterRemoval) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("suffix_overflow_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  const Schema input(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("pad", ValueType::kVarChar)});
+  const Schema output =
+      input + Schema("w", {Column("total", ValueType::kInt64)});
+  const Value pad(std::string(384, 'w'));
+  std::vector<Row> rows;
+  for (int64_t i = 0; i < 384; ++i) {
+    // The initial sum fits. The second suffix no longer includes -1.
+    const Value v = i == 0   ? Value(-1)
+                    : i == 1 ? Value(INT64_MAX)
+                    : i == 2 ? Value(1)
+                             : Value();
+    rows.emplace_back(Row({Value(i), v, pad}));
+  }
+  const std::vector<NamedExpression> outputs{
+      {"total",
+       MakeWindowCall(
+           "SUM", {ColumnValueExp("v")},
+           {{.expression = ColumnValueExp("k"),
+             .ascending = true,
+             .nulls_first = std::nullopt}},
+           WindowFrameUnit::kRows,
+           {.type = WindowFrameBoundType::kCurrentRow, .offset = nullptr},
+           {.type = WindowFrameBoundType::kUnboundedFollowing,
+            .offset = nullptr},
+           true)}};
+  const TestKnobsGuard budget(32ULL << 10, true);
+  auto sink =
+      std::make_shared<OocWindowSink>(input, output, outputs, true, true);
+  Status status;
+
+  ExecuteSink(output, rows, sink, &status, nullptr, &reader);
+
+  EXPECT_TRUE(sink->Spilled());
+  EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
+}
+
 TEST(PipelineP3bTest, SpilledWindowKeepsEmptyAndClampedRowsFrames) {
   const std::string prefix = "p3b_window_rows_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,

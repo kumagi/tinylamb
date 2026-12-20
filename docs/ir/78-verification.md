@@ -49,7 +49,8 @@
 | 定理 | 実装と照合する条件 |
 |---|---|
 | `run_valid`、`merge_valid`、`fits`、`merge_bits` | 入力の重みが非負で、併合後の件数も上限内にあること。部分和は拡幅して加算する。[通常集約](../../executor/detail/aggregate_accumulator.cpp) の AVG は件数 0 で NULL を返す。[compact 集約](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) の `SlotAverage` は呼出側で空の群を分離する。JIT、退避からの復元を含む全更新箇所の件数上限は別に監査する。 |
-| `evict_bits` | [TryComputeSlidingFrame](../../executor/detail/window_eval.cpp) は区画長を INT64_MAX 以下に制限し、符号付き整数を確認する。重なる ROWS フレームで古い行を一度だけ除き、NULL は無視する。残りが有効な部分集合なら Int128 の減算は INT64_MIN でも正確。非連続なら作り直す。[退避窓](../../executor/detail/pipeline/ooc_window_sink.cpp) の SUM・AVG は逆更新を使わず再計算する。 |
+| `evict_bits` | [TryComputeSlidingFrame](../../executor/detail/window_eval.cpp) は区画長を INT64_MAX 以下に制限し、符号付き整数を確認する。重なる ROWS フレームで古い行を一度だけ除き、NULL は無視する。残りが有効な部分集合なら Int128 の減算は INT64_MIN でも正確。非連続なら作り直す。[退避窓](../../executor/detail/pipeline/ooc_window_sink.cpp) の SUM・AVG でも符号付き整数の区画を確認してから除去する。 |
+| `prefix_valid`、`evict_prefix_bits` | [WideIntegerAggregate](../../lean/TinylambOpt/Execution/WideIntegerAggregate.lean) は残る部分の状態が有効で、除去する非 NULL 行と合わせた件数が 2^63 未満なら、各中間状態が有効であり、64 ビットの各値を符号拡張して順に引くと残りの総和と件数に戻ることを示す。窓の境界、NULL の選別、読み取り位置の一致は前提。[退避の試験](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) で同順位、INT64_MIN、空の窓と除去後の SUM のオーバーフローを検査する。 |
 | `initial_scale`、`ratio`、`finalize` | [FinalizeInt128Avg](../../executor/detail/expression_eval.cpp) には正の件数を渡す。分子 0 は直接 0.0 を返す。非ゼロでは絶対値に対して商と余りから丸め、最後に符号を戻す。 |
 
 `3faed917` 後の Lean 検査は定理 14,862、命題定義 1,274。`evict_bits` は除いた行の所属を前提とするため、フレーム端の計算は C++ の回帰試験でも検査する。

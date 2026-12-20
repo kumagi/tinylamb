@@ -1405,20 +1405,6 @@ class StreamingWindowAggState {
            fn == "STDDEV";
   }
 
-  [[nodiscard]] static bool SupportsInvertibleSubtract(
-      const WindowFunctionCallExpression& window) {
-    if (window.distinct) {
-      return false;
-    }
-    const std::string& fn = window.function;
-    // SUM/AVG recompute each sliding or suffix frame because subtracting
-    // departing doubles cannot restore low bits lost during addition. The
-    // other aggregates below can remove a row through their counters.
-    return fn == "COUNT" || fn == "COUNTIF" || fn == "BIT_XOR" ||
-           fn == "BIT_AND" || fn == "BIT_OR" || fn == "LOGICAL_AND" ||
-           fn == "LOGICAL_OR";
-  }
-
   Status InitNthConstant() {
     if (fn_ == "NTH_VALUE") {
       if (window_.args.size() < 2) {
@@ -1547,6 +1533,15 @@ class StreamingWindowAggState {
       return Status::kSuccess;
     }
     --s_.non_null_count;
+    if (fn_ == "SUM" || fn_ == "AVG") {
+      // Only a sealed partition checked by CanSubtract reaches this case.
+      // Widen before subtracting so that INT64_MIN never needs negation.
+      if (s_.any_double || s_.any_numeric || s_.sum_is_uint64 ||
+          v.type != VT::kInt64 || v.IsUnsigned() || v.IsInterval())
+        return Status::kCorrupt;
+      s_.int_sum -= static_cast<platform::Int128>(v.value.int_value);
+      return Status::kSuccess;
+    }
     ASSIGN_OR_RETURN(bool, handled, TryApplyInvertible(v, /*delta=*/-1));
     if (handled) {
       return Status::kSuccess;
@@ -2642,6 +2637,10 @@ class SkewCallStream {
       prefix_collection_agg_.reset();
     }
 
+    if (no_excl && !call_.distinct) {
+      ASSIGN_OR_RETURN(bool, invertible, CanSubtract());
+      can_subtract_ = invertible;
+    }
     if (call_.has_frame && call_.frame_end.type == WFB::kUnboundedFollowing &&
         no_excl) {
       ASSIGN_OR_RETURN(bool, handled_suffix, InitSuffixMode());
@@ -3039,9 +3038,54 @@ class SkewCallStream {
     return false;
   }
 
+  // Subtracting a DOUBLE cannot recover rounded bits, and unsigned SUM
+  // checks overflow on each addition. Prove the actual argument domain on
+  // this immutable segment before publishing a result. A schema alone does
+  // not rule out mixed cells. Never pre-evaluate computed or filtered inputs.
+  StatusOr<bool> CanSubtract() const {
+    const auto& fn = call_.function;
+    if (fn != "SUM" && fn != "AVG")
+      return fn == "COUNT" || fn == "COUNTIF" || fn == "BIT_XOR" ||
+             fn == "BIT_AND" || fn == "BIT_OR" || fn == "LOGICAL_AND" ||
+             fn == "LOGICAL_OR";
+    if (call_.where_filter || call_.args.size() != 1 || !call_.args[0] ||
+        call_.args[0]->Type() != TypeTag::kColumnValue ||
+        total_rows_ > static_cast<uint64_t>(INT64_MAX))
+      return false;
+    const auto& name = call_.args[0]->AsColumnValue().GetColumnName();
+    const int slot = input_schema_.Offset(name);
+    if (slot < 0 || name.name == "*") return false;
+    const auto& column = input_schema_.GetColumn(static_cast<size_t>(slot));
+    if (column.Type() != VT::kInt64 || column.IsUnsigned() ||
+        column.IsInterval() || column.IsBool())
+      return false;
+
+    SegmentRowReader scan(store_, seg_id_, ReaderBufBytes());
+    RETURN_IF_FAIL(scan.Open());
+    Row row;
+    for (uint64_t i = 0; i < total_rows_; ++i) {
+      if ((i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
+      ASSIGN_OR_RETURN(bool, got, scan.Next(&row));
+      if (!got) return Status::kCorrupt;
+      const auto value =
+          EvalWindowExpr(call_.args[0], row, input_schema_, txn_);
+      if (!value.HasValue()) {
+        // Lookup errors belong to the first frame that demands this row.
+        const auto code = value.GetStatus().GetCode();
+        if (code == SC::kInvalidArgument || code == SC::kNotExists)
+          return false;
+        return value.GetStatus();
+      }
+      const auto& v = value.Value();
+      if (!v.IsNull() &&
+          (v.type != VT::kInt64 || v.IsUnsigned() || v.IsInterval()))
+        return false;
+    }
+    return true;
+  }
+
   StatusOr<bool> InitSuffixMode() {
-    if (call_.frame_unit == WFU::kRows &&
-        StreamingWindowAggState::SupportsInvertibleSubtract(call_)) {
+    if (call_.frame_unit == WFU::kRows && can_subtract_) {
       ASSIGN_OR_RETURN(int64_t, start_delta,
                        ParseRowsDelta(call_.frame_start, /*is_start=*/true));
       if (call_.frame_start.type == WFB::kUnboundedPreceding) {
@@ -3058,6 +3102,7 @@ class SkewCallStream {
                           : 0;
       Row r;
       for (uint64_t idx = 0; idx < skip_rows; ++idx) {
+        if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
         ASSIGN_OR_RETURN(bool, got_scan, scan.Next(&r));
         if (!got_scan) {
           break;
@@ -3068,7 +3113,8 @@ class SkewCallStream {
         }
         ++lo_pos_;
       }
-      while (true) {
+      for (uint64_t idx = skip_rows;; ++idx) {
+        if ((idx & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
         ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
         if (!got) {
           break;
@@ -3279,8 +3325,7 @@ class SkewCallStream {
       mode_ = Mode::kDynamicNthRange;
       return true;
     }
-    if (call_.exclusion == WFE::kNone && !call_.distinct &&
-        StreamingWindowAggState::SupportsInvertibleSubtract(call_)) {
+    if (can_subtract_) {
       prefix_agg_ =
           std::make_unique<StreamingWindowAggState>(call_, input_schema_, txn_);
       RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
@@ -3598,6 +3643,7 @@ class SkewCallStream {
       ++lo_pos_;
     }
     while (hi_pos_ < target_hi_excl) {
+      if ((hi_pos_ & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
       Row r;
       ASSIGN_OR_RETURN(bool, rok, peer_reader_->Next(&r));
       if (!rok) {
@@ -3854,6 +3900,7 @@ class SkewCallStream {
   std::optional<QueryMemoryGrant::LocalBatchCache> deque_grant_cache_;
 
   Mode mode_{Mode::kConstantValue};
+  bool can_subtract_{false};
   Value const_val_;
   uint64_t k_{0};
 

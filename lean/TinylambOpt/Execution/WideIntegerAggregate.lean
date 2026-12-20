@@ -72,6 +72,51 @@ theorem evict_bits (whole removed : BitVec 128) (n : Int) (rest : State)
   · apply Int.bmod_eq_of_le <;> omega
   · omega
 
+/-- Partition the non-NULL rows into the still-live overlap and the ordered
+prefix to be removed. The length bound includes the overlap. -/
+def withPrefix (rest : State) (xs : List (BitVec 64)) : State :=
+  xs.foldr (fun x acc => merge acc (run x.toInt 1)) rest
+
+/-- Every intermediate frame left by the low cursor fits the same envelope. -/
+theorem prefix_valid (rest : State) (xs : List (BitVec 64))
+    (valid : Valid rest) (bound : rest.count + xs.length < 2^63) :
+    Valid (withPrefix rest xs) ∧ (withPrefix rest xs).count = rest.count + xs.length := by
+  induction xs with
+  | nil => simp [withPrefix, valid]
+  | cons x xs ih =>
+    simp only [List.length_cons, Int.natCast_add, Int.natCast_one] at bound ⊢
+    obtain ⟨h, count⟩ := ih (by omega)
+    have hx := x.le_toInt
+    have hy := x.toInt_lt
+    have one := run_valid x.toInt 1 (by omega) (by decide)
+    change Valid (merge (withPrefix rest xs) (run x.toInt 1)) ∧
+      (withPrefix rest xs).count + 1 = _
+    exact ⟨merge_valid _ _ h one (by simp only [run]; omega), by omega⟩
+
+/-- The low cursor in a spilled window can evict an entire peer group, or
+the departing prefix of a suffix frame, in its physical order. The argument
+list excludes NULLs. Each signed input is widened before subtraction. -/
+theorem evict_prefix_bits (rest : State) (xs : List (BitVec 64))
+    (whole : BitVec 128) (n : Int) (valid : Valid rest)
+    (bound : rest.count + xs.length < 2^63)
+    (frame : (⟨whole.toInt, n⟩ : State) = withPrefix rest xs) :
+    (xs.foldl (fun acc x => acc - x.signExtend 128) whole).toInt = rest.total ∧
+      n - xs.length = rest.count := by
+  induction xs generalizing whole n with
+  | nil => simp [withPrefix] at frame; subst rest; simp
+  | cons x xs ih =>
+    simp only [List.length_cons, Int.natCast_add, Int.natCast_one] at bound ⊢
+    have shorter : rest.count + xs.length < 2^63 := by omega
+    have prefixOK := (prefix_valid rest xs valid shorter).1
+    have member : (⟨whole.toInt, n⟩ : State) =
+        merge (withPrefix rest xs) (run (x.signExtend 128).toInt 1) := by
+      rw [BitVec.toInt_signExtend_of_le (by decide)]
+      exact frame
+    obtain ⟨sum, count⟩ := evict_bits _ _ _ _ prefixOK member
+    have step := ih (whole - x.signExtend 128) (n - 1) shorter
+      (by rw [sum, count])
+    exact ⟨step.1, by omega⟩
+
 /-- Grouping into partial aggregates preserves the complete state. -/
 theorem merge_assoc (a b c : State) :
     merge (merge a b) c = merge a (merge b c) := by
