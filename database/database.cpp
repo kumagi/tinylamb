@@ -890,7 +890,11 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       entry.layout_generation = st.LayoutGeneration();
       const uint64_t threshold = std::max<uint64_t>(256, st.Rows() / 5);
       if (st.AnalyzedAtMs() == 0 || st.ModificationCount() >= threshold) {
-        entry.needs_auto_analyze = true;
+        if (!entry.needs_auto_analyze) {
+          entry.needs_auto_analyze = true;
+          database->pending_auto_analyze_hint_.fetch_add(
+              1, std::memory_order_relaxed);
+        }
       }
     }
   }
@@ -3080,6 +3084,29 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
                                    std::string_view schema_name) {
   ASSIGN_OR_RETURN(Table, tbl,
                    GetTableWithNotFoundMsg(*this, ctx, schema_name));
+  const std::string canonical(tbl.GetSchema().Name());
+  if (ctx.txn_.WriteSetEmpty()) {
+    std::unique_lock lock(stats_freshness_mu_);
+    auto it = stats_freshness_.find(canonical);
+    if (it != stats_freshness_.end() && it->second.in_flight) {
+      const uint64_t gen_before = it->second.analyze_generation;
+      stats_freshness_cv_.wait(lock, [&] {
+        const auto cur = stats_freshness_.find(canonical);
+        return cur == stats_freshness_.end() || !cur->second.in_flight;
+      });
+      const auto after = stats_freshness_.find(canonical);
+      if (after != stats_freshness_.end() &&
+          after->second.analyze_generation > gen_before &&
+          after->second.committed_mutations == 0 &&
+          after->second.last_failure_reason.empty()) {
+        ctx.EraseCachedRelation(canonical);
+        if (schema_name != canonical) {
+          ctx.EraseCachedRelation(schema_name);
+        }
+        return Status::kSuccess;
+      }
+    }
+  }
   TableStatistics stats(tbl.GetSchema());
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl));
   return UpdateStatistics(ctx, schema_name, stats);
@@ -3103,8 +3130,15 @@ void Database::MarkTableStatsPublished(std::string_view canonical_name,
   entry.next_retry_ms = 0;
   entry.consecutive_failures = 0;
   entry.last_failure_reason.clear();
+  const bool was_pending = entry.needs_auto_analyze;
   entry.needs_auto_analyze = false;
   ++entry.analyze_generation;
+  if (was_pending) {
+    uint64_t prev = pending_auto_analyze_hint_.load(std::memory_order_relaxed);
+    while (prev > 0 && !pending_auto_analyze_hint_.compare_exchange_weak(
+                           prev, prev - 1, std::memory_order_relaxed)) {
+    }
+  }
 }
 
 void Database::RecordTableDmlCommitted(std::string_view table_name,
@@ -3117,7 +3151,10 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   entry.committed_mutations += mutated_rows;
   const uint64_t threshold = std::max<uint64_t>(256, entry.analyzed_rows / 5);
   if (entry.committed_mutations >= threshold) {
-    entry.needs_auto_analyze = true;
+    if (!entry.needs_auto_analyze) {
+      entry.needs_auto_analyze = true;
+      pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -3194,10 +3231,13 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     snapshot_mutations = it->second.committed_mutations;
   }
   ScopeExit clear_inflight([&] {
-    std::scoped_lock lock(stats_freshness_mu_);
-    if (auto it = stats_freshness_.find(key); it != stats_freshness_.end()) {
-      it->second.in_flight = false;
+    {
+      std::scoped_lock lock(stats_freshness_mu_);
+      if (auto it = stats_freshness_.find(key); it != stats_freshness_.end()) {
+        it->second.in_flight = false;
+      }
     }
+    stats_freshness_cv_.notify_all();
   });
 
   // Collect outside AutoCompactTableForAnalyze (never recurse into compaction).
@@ -3297,8 +3337,18 @@ Status Database::RunAutoAnalyzeTable(std::string_view table_name) {
     it->second.committed_mutations += during_scan;
     const uint64_t threshold =
         std::max<uint64_t>(256, it->second.analyzed_rows / 5);
-    it->second.needs_auto_analyze =
-        (it->second.committed_mutations >= threshold);
+    const bool was_pending = it->second.needs_auto_analyze;
+    const bool now_pending = (it->second.committed_mutations >= threshold);
+    it->second.needs_auto_analyze = now_pending;
+    if (!was_pending && now_pending) {
+      pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+    } else if (was_pending && !now_pending) {
+      uint64_t prev =
+          pending_auto_analyze_hint_.load(std::memory_order_relaxed);
+      while (prev > 0 && !pending_auto_analyze_hint_.compare_exchange_weak(
+                             prev, prev - 1, std::memory_order_relaxed)) {
+      }
+    }
   }
   return Status::kSuccess;
 }
@@ -3350,6 +3400,9 @@ size_t Database::RunPendingAutoAnalyze(size_t max_tables) {
 
 size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
   if (storage_ == nullptr || storage_->pm_ == nullptr || max_tables == 0) {
+    return 0;
+  }
+  if (pending_auto_analyze_hint_.load(std::memory_order_relaxed) == 0) {
     return 0;
   }
   // Throttle when foreground transactions are active or memory is tight.
@@ -4207,7 +4260,12 @@ StatusOr<lsn_t> Database::WriteCheckpoint(bool allow_auto_compaction) {
                                     CompactStats::kCallerWillRefresh)) {
               // Layout changes require a refresh even without new DML.
               std::scoped_lock lock(stats_freshness_mu_);
-              stats_freshness_[name].needs_auto_analyze = true;
+              auto& f = stats_freshness_[name];
+              if (!f.needs_auto_analyze) {
+                f.needs_auto_analyze = true;
+                pending_auto_analyze_hint_.fetch_add(1,
+                                                     std::memory_order_relaxed);
+              }
             }
             continue;
           }

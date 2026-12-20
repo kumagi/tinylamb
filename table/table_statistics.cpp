@@ -2366,6 +2366,14 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
   return columns;
 }
 
+namespace {
+std::atomic<uint64_t> g_stats_full_scan_count{0};
+}  // namespace
+
+uint64_t TableStatistics::FullScanCountForTesting() noexcept {
+  return g_stats_full_scan_count.load(std::memory_order_relaxed);
+}
+
 Status TableStatistics::Update(Transaction& txn, const Table& target) {
   const Schema& schema = target.GetSchema();
   const uint64_t generation = target.LayoutGeneration();
@@ -2406,6 +2414,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
                           tlcs_file->TotalRows())) {
     return Status::kSuccess;
   }
+
+  g_stats_full_scan_count.fetch_add(1, std::memory_order_relaxed);
 
   constexpr size_t kMaxVectorSampleRows = 4096;
   constexpr size_t kMaxVectorSampleTotalBytes = 4ULL * 1024 * 1024;
