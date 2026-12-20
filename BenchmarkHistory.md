@@ -6,6 +6,37 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambIR scalar and set-operation stages at SF1
+
+Compared 52829143 with 10636ec5 on Thunder, Release with LLVM, CPUs 0–7.
+The native TPC-H driver alternated the builds in ABBA order. Each process
+ran all 22 queries once to warm up and three times for timing. Each query
+contributes the median of its six warm samples excluding preparation.
+Every result matched the other build. Both builds reported zero spill.
+Ratios divide new execution time by old. Drop best removes the smallest
+query ratio from the geometric mean.
+
+| Threads | Old ms | New ms | Geo | Median | p90 | Wins | Drop best | Peak RSS KiB old → new |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3889.2 | 4106.7 | 1.033 | 1.053 | 1.098 | 4/22 | 1.041 | 1452472 → 1480600 |
+| 8 | 762.2 | 763.0 | 0.981 | 1.004 | 1.098 | 10/22 | 0.988 | 1448728 → 1447352 |
+
+First passes including preparation averaged 5924 → 5899 ms at 1T and
+2279 → 2374 ms at 8T. All four TPC-H sum and geometric mean checks passed
+the 10% bench gate. The six-query SQL session lane had sum ratios of 1.01
+at 1T and 1.29 at 8T, with scan_filter_agg at 2.00 at 8T. Host load and
+concurrent testing varied. The 1T TPC-H slowdown and the session regression
+need isolated follow-up. This run does not establish a speedup.
+
+A separate eight-thread ADBC comparison of 52829143 with 526c4591
+(before LIKE support) alternated builds per query with the same method
+as the following entry. All 164 cases matched DuckDB. TPC-DS Q75 went
+from 636 to 465 ms and Q87 from 206 to 200 ms. Both plans completed one
+set operation instead of two. TPC-DS total time rose from 11.013 to
+11.086 s. ClickBench moved from 1.442 to 1.436 s and TPC-H from 1.034 to
+1.013 s. The newer build beat DuckDB in 27/99, 17/43 and 5/22 cases
+respectively.
+
 ## 2026-12-20 — SF1 follow-up through 52829143
 
 A 16-thread rerun of all 12 suites validated all 213 cases on each build.
