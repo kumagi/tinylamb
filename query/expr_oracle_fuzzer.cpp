@@ -21,6 +21,7 @@
 #include "common/platform/random.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -111,18 +112,19 @@ ReferenceOutcome RunReference(const Expression& expr) {
   return outcome;
 }
 
-std::string DescribeReference(const ReferenceOutcome& outcome) {
-  if (outcome.threw) {
-    return "THROW(" + outcome.error + ")";
-  }
+std::string DescribeCell(const auto& outcome) {
+  if (outcome.threw) return "THROW(" + outcome.error + ")";
   return FormatSimplifyValue(outcome.value);
 }
 
-std::string DescribeEngine(const EngineOutcome& outcome) {
-  if (outcome.threw) {
-    return "THROW(" + outcome.error + ")";
-  }
-  return FormatSimplifyValue(outcome.value);
+// INT64 and DOUBLE can have identical printed values. Keep the v1 trace
+// stable while making the mismatch report distinguish their SQL types.
+std::string ReportCell(const auto& outcome) {
+  auto description = DescribeCell(outcome);
+  if (!outcome.threw)
+    description +=
+        " [" + std::string(ValueTypeToString(outcome.value.type)) + "]";
+  return description;
 }
 
 constexpr const char* kTestHeader = "-- tinylamb-expr-oracle-test v1";
@@ -145,7 +147,7 @@ std::string RunExprOracleIteration(std::mt19937& rng, bool verbose,
   // Oracle (a): rewrite equivalence on the tree itself.
   const std::string rewrite_report = CheckSimplifyEquivalence(generated.expr);
   const ReferenceOutcome reference = RunReference(generated.expr);
-  t.reference = DescribeReference(reference);
+  t.reference = DescribeCell(reference);
 
   std::string report;
   if (!rewrite_report.empty()) {
@@ -178,8 +180,8 @@ std::string RunExprOracleIteration(std::mt19937& rng, bool verbose,
     return report;
   }
   t.actual =
-      (t.actual.empty() ? DescribeEngine(engine)
-                        : t.actual + " | engine=" + DescribeEngine(engine));
+      (t.actual.empty() ? DescribeCell(engine)
+                        : t.actual + " | engine=" + DescribeCell(engine));
 
   const bool engine_agrees =
       (reference.threw && engine.threw) ||
@@ -191,8 +193,8 @@ std::string RunExprOracleIteration(std::mt19937& rng, bool verbose,
                                   : t.failure + " + engine mismatch";
     report += "[EXPR-ENGINE MISMATCH]\n  sql: " + t.sql +
               "\n  sexpr: " + t.sexpr +
-              "\n  reference(AST): " + DescribeReference(reference) +
-              "\n  actual(engine): " + DescribeEngine(engine) + "\n";
+              "\n  reference(AST): " + ReportCell(reference) +
+              "\n  actual(engine): " + ReportCell(engine) + "\n";
   }
 
   // Oracle (c): RelationalExecutor (`force_relational = true`) over a 1-row
@@ -241,7 +243,7 @@ std::string RunExprOracleIteration(std::mt19937& rng, bool verbose,
             report +=
                 "[EXPR-RELATIONAL-ENGINE PREPARE MISMATCH]\n  sql: " + rel_sql +
                 "\n  sexpr: " + t.sexpr +
-                "\n  reference(AST): " + DescribeReference(reference) +
+                "\n  reference(AST): " + ReportCell(reference) +
                 "\n  actual(relational): rejected: " + rel_engine.error + "\n";
           }
         } else {
@@ -252,14 +254,14 @@ std::string RunExprOracleIteration(std::mt19937& rng, bool verbose,
                (reference.value.IsNull() ||
                 reference.value.type == rel_engine.value.type));
           if (!rel_agrees) {
-            t.actual += " | rel_engine=" + DescribeEngine(rel_engine);
+            t.actual += " | rel_engine=" + DescribeCell(rel_engine);
             t.failure = t.failure.empty()
                             ? "relational engine mismatch vs AST reference"
                             : t.failure + " + relational engine mismatch";
             report += "[EXPR-RELATIONAL-ENGINE MISMATCH]\n  sql: " + rel_sql +
                       "\n  sexpr: " + t.sexpr +
-                      "\n  reference(AST): " + DescribeReference(reference) +
-                      "\n  actual(relational): " + DescribeEngine(rel_engine) +
+                      "\n  reference(AST): " + ReportCell(reference) +
+                      "\n  actual(relational): " + ReportCell(rel_engine) +
                       "\n";
           }
         }

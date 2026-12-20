@@ -18,6 +18,28 @@
 namespace tinylamb {
 namespace {
 
+TEST(ExprSimplifyOracle, DeadBitwiseNotDoesNotPromoteSiblingNull) {
+  const auto no = ConstantValueExp(Value(false));
+  const auto yes = ConstantValueExp(Value(true));
+  const auto missing = ConstantValueExp(Value());
+  const auto one = ConstantValueExp(Value(1));
+  const auto fp = ConstantValueExp(Value(2.5));
+  const auto make = [&](UnaryOperation op) {
+    return CaseExpressionExp({{no, missing}, {yes, one}},
+                             UnaryExpressionExp(fp, op));
+  };
+
+  const auto bitwise = make(UnaryOperation::kBitwiseNot);
+  const auto minus = make(UnaryOperation::kMinus);
+
+  EXPECT_NE(ToSimplifySql(bitwise).find("CAST(NULL AS INT64)"),
+            std::string::npos);
+  EXPECT_NE(ToSimplifySExpr(bitwise).find("(n int)"), std::string::npos);
+  EXPECT_NE(ToSimplifySql(minus).find("CAST(NULL AS FLOAT64)"),
+            std::string::npos);
+  EXPECT_NE(ToSimplifySExpr(minus).find("(n float)"), std::string::npos);
+}
+
 TEST(ExprSimplifyOracle,
      SerializesIncompleteStringCallsWithoutIndexingMissingArguments) {
   const auto length = FunctionCallExp("length", {});

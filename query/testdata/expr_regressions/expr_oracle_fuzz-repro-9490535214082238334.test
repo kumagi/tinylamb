@@ -1,0 +1,10 @@
+-- tinylamb-expr-oracle-test v1
+-- seed: 9490535214082238334
+-- sql: SELECT (CASE WHEN FALSE THEN CAST(NULL AS INT64) WHEN TRUE THEN -1 ELSE (~(CASE WHEN FALSE THEN (4.3 * CAST(NULL AS FLOAT64)) ELSE (0.0 * (-9223372036854775807 - 1)) END)) END);
+-- sexpr: (case ((b false) (n int)) ((b true) (i -1)) (bitnot (case ((b false) (mul (f 4.3) (n int))) (mul (f 0) (i -9223372036854775808)))))
+-- reference: -1
+-- actual: -1 | rel_engine=-1
+-- engine_ran: true
+-- extended_ops: true
+-- failure: engine mismatch vs AST reference + relational engine mismatch
+-- cross-check: printf '%s' '(case ((b false) (n int)) ((b true) (i -1)) (bitnot (case ((b false) (mul (f 4.3) (n int))) (mul (f 0) (i -9223372036854775808)))))' | python3 scripts/expr_oracle.py

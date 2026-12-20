@@ -868,10 +868,12 @@ GenType InferType(const Expression& expr) {
     }
     case TypeTag::kUnaryExp: {
       const auto& u = expr->AsUnaryExpression();
-      return (u.Op() == UnaryOperation::kMinus ||
-              u.Op() == UnaryOperation::kBitwiseNot)
-                 ? InferType(u.Child())
-                 : GenType::kBool;
+      // Bitwise NOT can only yield integers. A dead arm may contain
+      // an invalid floating operand. Propagating its type would cast a
+      // sibling NULL to FLOAT64 and change the enclosing CASE result.
+      if (u.Op() == UnaryOperation::kBitwiseNot) return GenType::kInt;
+      return u.Op() == UnaryOperation::kMinus ? InferType(u.Child())
+                                              : GenType::kBool;
     }
     case TypeTag::kCaseExp: {
       const auto& c = expr->AsCaseExpression();
