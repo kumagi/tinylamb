@@ -1853,31 +1853,42 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                     (rows * std::log2(std::max(2.0, rows))) +
                     EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sb);
                 if (props.ordering_required) {
-                  std::vector<SortKey> enforcer_keys;
-                  enforcer_keys.reserve(req_ord.size());
-                  const Collation fb_coll = CollationFromName(props.collation);
-                  for (size_t ki = 0; ki < req_ord.size(); ++ki) {
-                    const bool asc_k = ki < req_asc.size() ? req_asc[ki] : true;
-                    const std::optional<bool> nf_k =
-                        ki < props.sort_nulls_first.size()
-                            ? props.sort_nulls_first[ki]
-                            : std::nullopt;
-                    const Collation ck =
-                        ki < props.sort_collations.size()
-                            ? CollationFromName(props.sort_collations[ki])
-                            : fb_coll;
-                    enforcer_keys.push_back(
-                        SortKey{req_ord[ki], asc_k, nf_k, ck});
+                  const Schema& psc = alt.plan->GetSchema();
+                  const bool all_resolvable =
+                      rg::all_of(req_ord, [&](const Expr& oe) {
+                        return oe && oe->Type() == TT::kColumnValue &&
+                               psc.Offset(
+                                   oe->AsColumnValue().GetColumnName()) >= 0;
+                      });
+                  if (all_resolvable) {
+                    std::vector<SortKey> enforcer_keys;
+                    enforcer_keys.reserve(req_ord.size());
+                    const Collation fb_coll =
+                        CollationFromName(props.collation);
+                    for (size_t ki = 0; ki < req_ord.size(); ++ki) {
+                      const bool asc_k =
+                          ki < req_asc.size() ? req_asc[ki] : true;
+                      const std::optional<bool> nf_k =
+                          ki < props.sort_nulls_first.size()
+                              ? props.sort_nulls_first[ki]
+                              : std::nullopt;
+                      const Collation ck =
+                          ki < props.sort_collations.size()
+                              ? CollationFromName(props.sort_collations[ki])
+                              : fb_coll;
+                      enforcer_keys.push_back(
+                          SortKey{req_ord[ki], asc_k, nf_k, ck});
+                    }
+                    SortMemoryPolicy mp;
+                    mp.memory_budget_bytes = EffectiveOperatorMemoryBudgetBytes(
+                        ctx, size_t{64} << 20);
+                    mp.estimated_row_bytes = EffectiveEstimatedRowBytes(
+                        ctx, alt.plan->GetSchema(), 64);
+                    alt.plan = MakeSortPlan(std::move(alt.plan),
+                                            std::move(enforcer_keys), rows, mp);
+                    alt.local_cost += sort_cost;
+                    cost += sort_cost;
                   }
-                  SortMemoryPolicy mp;
-                  mp.memory_budget_bytes =
-                      EffectiveOperatorMemoryBudgetBytes(ctx, size_t{64} << 20);
-                  mp.estimated_row_bytes = EffectiveEstimatedRowBytes(
-                      ctx, alt.plan->GetSchema(), 64);
-                  alt.plan = MakeSortPlan(std::move(alt.plan),
-                                          std::move(enforcer_keys), rows, mp);
-                  alt.local_cost += sort_cost;
-                  cost += sort_cost;
                 }
                 score += sort_cost;
               }

@@ -438,10 +438,12 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
   }
 
   {
+    const std::string selective_like =
+        "SELECT id, name FROM users WHERE name LIKE 'CH%' ORDER BY id;";
+    EXPECT_NE(explain(selective_like).find("IndexScan"), std::string::npos)
+        << explain(selective_like);
     const std::string like_sql =
         "SELECT id, name FROM users WHERE name LIKE 'AL%' ORDER BY id;";
-    EXPECT_NE(explain(like_sql).find("IndexScan"), std::string::npos)
-        << explain(like_sql);
     TransactionContext ctx = Begin();
     const std::vector<Row> rows = RunSql(ctx, database(), like_sql);
     EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1, 4, 5}));

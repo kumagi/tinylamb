@@ -916,14 +916,11 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         Plan p = BuildIndexScan(tbl, idx, st, {}, {}, asc, scan_pred, fb_sel,
                                 req, full_ord, req.limit_hint);
         const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
-        const bool count_only_unfiltered =
-            !filter && req.ordering.empty() &&
-            (!ctx.scan_projections.contains(rel) ||
-             ctx.scan_projections.at(rel).empty());
-        const double cov_factor =
-            count_only_unfiltered ? 1.25 : kCoveringIndexCostFactor;
-        const double cost =
-            ToD(st.Rows()) * (cov ? cov_factor : kIndexHeapFetchCost);
+        double cost = ToD(st.Rows()) *
+                      (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
+        if (cov && !ks.empty()) {
+          cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
+        }
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
       }
     }

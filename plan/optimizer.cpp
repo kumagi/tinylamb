@@ -2712,13 +2712,13 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
     }
     wrap(has_agg ? "aggregation" : "projection",
-         has_agg
-             ? LE{.operation = Op::kAggregation,
-                  .predicate = q.having_ ? std::optional<Expression>(q.having_)
-                                         : std::nullopt,
-                  .target_list = proj_items,
-                  .grouping_sets = q.grouping_keys_}
-             : LE{.operation = Op::kProjection, .target_list = proj_items});
+         has_agg ? LE{.operation = Op::kAggregation,
+                      .target_list = proj_items,
+                      .grouping_sets = q.grouping_keys_}
+                 : LE{.operation = Op::kProjection, .target_list = proj_items});
+    if (has_agg && q.having_) {
+      wrap("having", {.operation = Op::kSelection, .predicate = q.having_});
+    }
     if (q.distinct_ && !hid_semi) {
       wrap("distinct", {.operation = Op::kDistinct});
     }
@@ -2771,7 +2771,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       props.sort_collations = std::move(sort_collations);
       props.collation =
           Str(CollationName(CollationOfOrdering(q.order_expressions_, in_sc)));
-      props.ordering_required = q.limit_count_ == 0;
+      props.ordering_required = false;
     }
   }
   if (q.limit_count_ != 0) {
