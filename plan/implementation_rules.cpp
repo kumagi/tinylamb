@@ -2003,8 +2003,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   const Expr residual = CombineOrNull(jres);
   const bool is_outer = kind == JK::kLeftOuter || kind == JK::kRightOuter ||
                         kind == JK::kFullOuter;
+  const bool allows_res = is_outer || kind == JK::kSemi || kind == JK::kAnti ||
+                          kind == JK::kNullAwareAnti || kind == JK::kMark ||
+                          kind == JK::kSingle;
   if (kind != JK::kInner && residual &&
-      (!allow_outer_res || !is_outer || HasQuery(residual))) {
+      (!allow_outer_res || !allows_res || HasQuery(residual))) {
     return {};
   }
   const double lr = left.estimated_rows, rr = right.estimated_rows;
@@ -2116,10 +2119,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
         }
       }
-      if ((kind == JK::kSemi || kind == JK::kAnti) && !any_ns &&
-          left.group != c::kInvalidGroup &&
-          KeysMatchAnnotation(memo.Get(left.group).semi_reduction_probe_keys,
-                              eq.lcols, false) &&
+      if ((kind == JK::kSemi || kind == JK::kAnti ||
+           kind == JK::kNullAwareAnti) &&
+          !any_ns &&
           SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols)) {
         const double kept = SemiReductionKeptRows(
             lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
@@ -3397,8 +3399,12 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     };
     const auto addj = [&](const char* n, Pat p, auto fn) {
       add(n, std::move(p), [fn](const RA& a) -> Alts {
-        return (a.ch.size() == 2 && !a.req.require_row_position) ? fn(a)
-                                                                 : Alts{};
+        const bool allow_row_pos =
+            a.le.operation == LO::kSemiJoin || a.le.operation == LO::kAntiJoin;
+        return (a.ch.size() == 2 &&
+                (!a.req.require_row_position || allow_row_pos))
+                   ? fn(a)
+                   : Alts{};
       });
     };
     const auto is_mark_or_single = [](const LE& le) {
@@ -3417,7 +3423,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     };
     const auto mj = [&](const char* n, Pat p, JK k) {
       addj(n, std::move(p), [k, is_mark_or_single](const RA& a) {
-        if (is_mark_or_single(a.le)) {
+        if (is_mark_or_single(a.le) || a.req.require_row_position) {
           return Alts{};
         }
         return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k);
@@ -3582,17 +3588,22 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                     a.ch[0], a.ch[1], a.ctx, false, false,
                                     true);
     });
-    ja("semi_hash_join", d::SemiJoin(), true, false, JK::kSemi);
+    addj("semi_hash_join", d::SemiJoin(), [](const RA& a) {
+      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                              a.ch[1], a.ctx, true, false, false, JK::kSemi,
+                              true);
+    });
     addj("anti_hash_join", d::AntiJoin(), [](const RA& a) {
       const JK k = a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
                        ? JK::kNullAwareAnti
                        : JK::kAnti;
       return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                              a.ch[1], a.ctx, true, false, false, k);
+                              a.ch[1], a.ctx, true, false, false, k, true);
     });
     mj("semi_merge_join", d::SemiJoin(), JK::kSemi);
     addj("anti_merge_join", d::AntiJoin(), [](const RA& a) {
-      if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
+      if (a.req.require_row_position ||
+          a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
         return Alts{};
       }
       return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx,

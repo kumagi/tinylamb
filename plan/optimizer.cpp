@@ -2810,6 +2810,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     for (size_t di = 0; di < decorrs.size(); ++di) {
       DecorrSpec& spec = decorrs[di];
       const Str sub_rel = "$sub_" + std::to_string(di);
+      const bool needs_rename = rg::any_of(spec.from, [&](const Str& sr) {
+        return rg::find(root_rels, sr) != root_rels.end();
+      });
       QueryData iq;
       iq.from_ = spec.from;
       iq.aliases_ = spec.aliases;
@@ -2821,7 +2824,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           const Str alias =
               "$s" + std::to_string(di) + "_" + std::to_string(seen.size());
           seen.push_back(col);
-          if (spec.inner_having != nullptr) {
+          if (!needs_rename || spec.inner_having != nullptr) {
             iq.select_.emplace_back(col);
           } else {
             iq.select_.emplace_back(alias, ColumnValueExp(col));
@@ -2888,7 +2891,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                 IsCol(k) ? ColOf(k).name
                          : ("__delim_k_" + std::to_string(added_keys.size()));
             payload.group_keys.emplace_back(kname, k);
-            if (IsCol(k)) {
+            if (needs_rename && IsCol(k)) {
               inner_col_map.emplace(ColOf(k).ToString(), Col(sub_rel, kname));
             }
           }
@@ -2912,8 +2915,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       if (ip != nullptr && ip->DependsOnSnapshotProof()) {
         any_decorr_snapshot_proof = true;
       }
-      ip =
-          std::make_shared<RelationRenamePlan>(std::move(ip), sub_rel, sub_rel);
+      if (needs_rename) {
+        ip = std::make_shared<RelationRenamePlan>(std::move(ip), sub_rel,
+                                                  sub_rel);
+      }
       prepared.push_back(PreparedDecorr{
           .spec = std::move(spec),
           .plan = std::move(ip),

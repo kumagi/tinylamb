@@ -1652,8 +1652,16 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
       (op == LO::kRecursiveCte && e.children.empty())) {
     return {};
   }
-  if (OneOf(op, LO::kRecursiveCte, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin,
-            LO::kSemiJoin, LO::kAntiJoin, LO::kApply)) {
+  if (OneOf(op, LO::kSemiJoin, LO::kAntiJoin, LO::kApply)) {
+    if (e.children.size() == 1) {
+      return unbounded();
+    }
+    PP left_req;
+    left_req.require_row_position = req.require_row_position;
+    left_req.wait_for_write_intent = req.wait_for_write_intent;
+    return {std::move(left_req), PP{}};
+  }
+  if (OneOf(op, LO::kRecursiveCte, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin)) {
     return e.children.size() == 1 ? unbounded() : std::vector<PP>(2);
   }
   if (op == LO::kAggregation) {
