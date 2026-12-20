@@ -4308,7 +4308,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           break;
         const auto text =
             LambScalar::LiteralText(literals.data() + literals[inst.lhs]);
-        const auto* slice = storage().BorrowLiteral(text);
+        const auto* slice = storage().Borrow(text);
         if (!slice) return storage().GetStatus();
         values[id] = inst.type == ValueType::kBytes
                          ? Value::Bytes(slice->View())
@@ -4350,10 +4350,20 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                            (inst.unary == UnaryOperation::kIsNull));
             const bool binary = inst.kind == kBinary || inst.rhs != 0;
             const bool repeat = inst.builtin == ScalarFunctionId::kRepeat;
-            const auto right = repeat   ? ScalarCell{.value = &values[inst.rhs]}
+            const bool substring = LambScalar::IsSubstring(inst.builtin);
+            const bool integer_arg = repeat || substring;
+            const auto right = integer_arg
+                                   ? ScalarCell{.value = &values[inst.rhs]}
                                : binary ? text_cell(inst.rhs)
                                         : ScalarCell{};
-            if (left.Missing() || right.Missing()) return Value();
+            const auto* length = inst.has_third ? &values[id - 1] : nullptr;
+            if (left.Missing() || right.Missing() ||
+                (length && length->IsNull()))
+              return Value();
+            auto signed_integer = [](const Value& value) {
+              return value.type == ValueType::kInt64 && !value.IsUnsigned() &&
+                     !value.IsInterval();
+            };
             auto view = [&](const ScalarCell& cell, uint32_t i) {
               if (cell.value)
                 return std::string_view(cell.value->value.varchar_value);
@@ -4362,10 +4372,10 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                              literals[code[i].lhs]);
             };
             if (left.PlainText(source) &&
-                (!binary || (repeat ? right.value->type == ValueType::kInt64 &&
-                                          !right.value->IsUnsigned() &&
-                                          !right.value->IsInterval()
-                                    : right.PlainText(code[inst.rhs].type)))) {
+                (!length || signed_integer(*length)) &&
+                (!binary ||
+                 (integer_arg ? signed_integer(*right.value)
+                              : right.PlainText(code[inst.rhs].type)))) {
               const auto lhs = view(left, inst.lhs);
               if (LambScalar::IsCast(inst.kind)) {
                 auto parsed = TryCastNumericText(lhs, inst.type);
@@ -4373,15 +4383,26 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                   return Value();
                 return parsed;
               }
-              const auto rhs = binary && !repeat ? view(right, inst.rhs)
-                                                 : std::string_view{};
-              if (inst.builtin == ScalarFunctionId::kConcat || repeat) {
+              const auto rhs = binary && !integer_arg ? view(right, inst.rhs)
+                                                      : std::string_view{};
+              if (inst.builtin == ScalarFunctionId::kConcat || integer_arg) {
                 const StringSlice* slice;
                 if (repeat) {
                   ASSIGN_OR_RETURN(
                       RepeatedText, text,
                       RepeatedText::Prepare(lhs, right.value->value.int_value));
                   slice = storage().Repeat(text);
+                } else if (substring) {
+                  ASSIGN_OR_RETURN(
+                      std::string_view, part,
+                      SubstringView(
+                          lhs, source == ValueType::kBytes,
+                          inst.builtin == ScalarFunctionId::kByteSubstr,
+                          right.value->value.int_value,
+                          length
+                              ? std::optional<int64_t>(length->value.int_value)
+                              : std::nullopt));
+                  slice = storage().Borrow(part);
                 } else {
                   if (rhs.empty() && (left.column || left.value))
                     return left.Read();
@@ -4410,6 +4431,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (inst.kind == kCallBuiltin) {
               std::vector<Value> args{read(left, inst.lhs)};
               if (binary) args.push_back(read(right, inst.rhs));
+              if (length) args.push_back(*length);
               return ExecuteFunction(
                   std::string(ScalarFunctionName(inst.builtin)), args);
             }

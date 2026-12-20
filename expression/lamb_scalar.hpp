@@ -52,14 +52,15 @@ struct LambScalar {
                    BinaryOperation binary = {},
                    ValueType result = ValueType::kInt64,
                    UnaryOperation operation = {},
-                   ScalarFunctionId function = {})
+                   ScalarFunctionId function = {}, bool third = false)
         : kind(tag),
           op(binary),
           type(result),
           unary(operation),
           lhs(left),
           rhs(right),
-          builtin(function) {}
+          builtin(function),
+          has_third(third) {}
     Kind kind;
     BinaryOperation op{};
     ValueType type{ValueType::kInt64};
@@ -67,6 +68,8 @@ struct LambScalar {
     uint32_t lhs;
     uint32_t rhs{};
     ScalarFunctionId builtin{};
+    // Ternary calls end with the third operand, as kSelect does.
+    bool has_third{};
     bool operator==(const Inst&) const = default;
     [[nodiscard]] Value LiteralValue(int64_t bits) const {
       if (type == ValueType::kDate) return Value::DateFromDays(bits);
@@ -130,7 +133,7 @@ struct LambScalar {
           node.kind == kIfError || node.kind == kSelect ||
           node.kind == kCoalesce)
         parents[node.rhs] = id;
-      if (node.kind == kSelect) parents[id - 1] = id;
+      if (node.kind == kSelect || node.has_third) parents[id - 1] = id;
     }
     return parents;
   }
@@ -195,9 +198,23 @@ struct LambScalar {
     if (id == kExtractDay) return 2;
     return {};
   }
+  [[nodiscard]] static bool IsSubstring(ScalarFunctionId id) noexcept {
+    using enum ScalarFunctionId;
+    return id == kSubstr || id == kSubstring || id == kByteSubstr;
+  }
   [[nodiscard]] static std::optional<ValueType> BuiltinResult(
       ScalarFunctionId builtin, ValueType input,
-      std::optional<ValueType> second = {}) noexcept {
+      std::optional<ValueType> second = {},
+      std::optional<ValueType> third = {}) noexcept {
+    if (IsSubstring(builtin)) {
+      if (!SliceInput(input) || second != ValueType::kInt64 ||
+          (third && *third != ValueType::kInt64) ||
+          (builtin == ScalarFunctionId::kByteSubstr &&
+           input != ValueType::kBytes))
+        return {};
+      return input;
+    }
+    if (third) return {};
     if (!second && input == ValueType::kDate && DatePart(builtin))
       return ValueType::kInt64;
     if (SliceInput(input)) {
@@ -368,7 +385,7 @@ struct LambScalar {
       if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
         return false;
       if (inst.kind != Kind::kCallBuiltin &&
-          inst.builtin != ScalarFunctionId::kUnknown)
+          (inst.has_third || inst.builtin != ScalarFunctionId::kUnknown))
         return false;
       // Outside a control-flow tree a boolean can only feed another
       // boolean operation or a null test, never an arithmetic operand.
@@ -398,17 +415,23 @@ struct LambScalar {
           if (inst.lhs >= id || inst.op != BinaryOperation{} ||
               Predicate(code[inst.lhs]))
             return false;
-          std::optional<ValueType> second;
+          std::optional<ValueType> second, third;
+          if (inst.has_third) {
+            if (!inst.rhs || inst.rhs >= id - 1 || Predicate(code[id - 1]) ||
+                (tree && first(id - 1) != inst.rhs + 1))
+              return false;
+            third = code[id - 1].type;
+          }
           if (inst.rhs) {
             if (inst.rhs <= inst.lhs || inst.rhs >= id ||
                 Predicate(code[inst.rhs]) ||
-                (tree &&
-                 (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)))
+                (tree && ((!inst.has_third && inst.rhs != id - 1) ||
+                          first(inst.rhs) != inst.lhs + 1)))
               return false;
             second = code[inst.rhs].type;
           } else if (tree && inst.lhs != id - 1)
             return false;
-          if (BuiltinResult(inst.builtin, code[inst.lhs].type, second) !=
+          if (BuiltinResult(inst.builtin, code[inst.lhs].type, second, third) !=
               inst.type)
             return false;
           break;

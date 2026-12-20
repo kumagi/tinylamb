@@ -740,9 +740,11 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     if (!program) return;
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
-      if (inst.kind == LambScalar::Kind::kCallBuiltin)
+      if (inst.kind == LambScalar::Kind::kCallBuiltin) {
+        key.push_back(static_cast<char>(inst.has_third));
         key.append(reinterpret_cast<const char*>(&inst.builtin),
                    sizeof(inst.builtin));
+      }
       key.push_back(static_cast<char>(inst.unary));
       key.push_back(static_cast<char>(inst.op));
       key.push_back(static_cast<char>(inst.type));
@@ -1990,7 +1992,7 @@ static std::string_view StageTextView(const void* data, bool literal) noexcept {
 // A frame-relative literal cannot be exposed as a column descriptor.
 extern "C" const StringSlice* TinylambLiteralSlice(LambStageArena* arena,
                                                    const void* data) noexcept {
-  return arena->BorrowLiteral(StageTextView(data, true));
+  return arena->Borrow(StageTextView(data, true));
 }
 
 // The arena keeps the failure status and owns descriptors and payloads.
@@ -2010,14 +2012,28 @@ extern "C" void TinylambFinishLane(LambStageArena* arena) noexcept {
   arena->FinishLane();
 }
 
-// A bad count is a SQL error. An arena failure must survive IFERROR.
-extern "C" uint64_t TinylambRepeat(LambStageArena* arena, uint32_t literal,
-                                   const void* data, int64_t count,
-                                   uint64_t* bits) noexcept {
+// REPEAT and substring functions take text followed by signed integers.
+// A bad count or length is a SQL error. Arena failures survive IFERROR.
+extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
+                                       uint32_t operation, uint32_t flags,
+                                       const void* data, int64_t arg,
+                                       int64_t length,
+                                       uint64_t* bits) noexcept {
   try {
-    auto text = RepeatedText::Prepare(StageTextView(data, literal), count);
-    if (!text.HasValue()) return 1;
-    const auto* slice = arena->Repeat(text.Value());
+    const auto id = static_cast<ScalarFunctionId>(operation);
+    const auto input = StageTextView(data, flags & 1);
+    const StringSlice* slice;
+    if (id == ScalarFunctionId::kRepeat) {
+      auto text = RepeatedText::Prepare(input, arg);
+      if (!text.HasValue()) return 1;
+      slice = arena->Repeat(text.Value());
+    } else {
+      auto part = SubstringView(
+          input, flags & 4, id == ScalarFunctionId::kByteSubstr, arg,
+          flags & 8 ? optional<int64_t>(length) : std::nullopt);
+      if (!part.HasValue()) return 1;
+      slice = arena->Borrow(part.Value());
+    }
     if (!slice) return 2;
     *bits = std::bit_cast<uint64_t>(slice);
     return 0;
@@ -2285,6 +2301,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           continue;
         }
         active = u.And(active, u.Not(left.failed));
+        if (parent.has_third && parent.rhs != i)
+          active = u.And(active, u.Not(values[parent.rhs].failed));
         auto* missing = left.value.is_null;
         if (parent.kind == kCoalesce) {
           active = u.And(active, missing);
@@ -2444,6 +2462,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
           }
+          if (inst.has_third) {
+            missing_arg = u.Or(missing_arg, values.back().value.is_null);
+            child_failed = u.Or(child_failed, values.back().failed);
+          }
           if (inst.builtin == ScalarFunctionId::kDiv ||
               inst.builtin == ScalarFunctionId::kMod) {
             // SQL / produces DOUBLE. Only the signed DIV builtin selects
@@ -2473,19 +2495,26 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
                 (inst.rhs && program.code[inst.rhs].kind == kLiteral ? 2 : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
-            if (inst.builtin == ScalarFunctionId::kRepeat) {
+            if (inst.builtin == ScalarFunctionId::kRepeat ||
+                LambScalar::IsSubstring(inst.builtin)) {
               auto* code = u.IfElse(
-                  active, "repeat",
+                  active, "text_result",
                   [&]() -> Val* {
                     auto* sig = llvm::FunctionType::get(
-                        u.i64, {u.ptr, u.i32, u.ptr, u.i64, u.ptr}, false);
+                        u.i64,
+                        {u.ptr, u.i32, u.i32, u.ptr, u.i64, u.i64, u.ptr},
+                        false);
                     auto* callee = u.b.CreateIntToPtr(
-                        u.I64(reinterpret_cast<uintptr_t>(&TinylambRepeat)),
+                        u.I64(reinterpret_cast<uintptr_t>(&TinylambTextResult)),
                         u.ptr);
                     return u.b.CreateCall(
                         sig, callee,
-                        {fn->getArg(6), u.I32(flags & 1), arg.value.bits,
-                         values[inst.rhs].value.bits, call_result});
+                        {fn->getArg(6),
+                         u.I32(static_cast<uint32_t>(inst.builtin)),
+                         u.I32(flags | (inst.has_third ? 8 : 0)),
+                         arg.value.bits, values[inst.rhs].value.bits,
+                         inst.has_third ? values.back().value.bits : u.I64(0),
+                         call_result});
                   },
                   [&] { return u.I64(3); });
               runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));

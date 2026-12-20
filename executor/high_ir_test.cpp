@@ -1279,6 +1279,135 @@ TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
       LambProjectionStage::Match(0, FunctionCallExp("repeat", {s, s}), schema));
 }
 
+TEST(HighProgramTest, TernaryCallValidatesLastOperandAndKeysItsArity) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("p", ValueType::kInt64),
+            Column("n", ValueType::kInt64)});
+  const auto slice = FunctionCallExp(
+      "substr",
+      {ColumnValueExp("t.s"), ColumnValueExp("t.p"), ColumnValueExp("t.n")});
+  auto item = LambProjectionStage::Match(0, slice, schema);
+  ASSERT_TRUE(item);
+  const auto& program = item->program;
+  ASSERT_TRUE(program.code.back().has_third);
+  auto invalid = program;
+  invalid.code.back().rhs = 2;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = program;
+  invalid.code[1].has_third = true;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = program;
+  invalid.code.back().builtin = ScalarFunctionId::kRepeat;
+  EXPECT_FALSE(invalid.Valid());
+
+  // Without short circuit, an unused input in the DAG is legal. Only the
+  // arity bit distinguishes these two otherwise identical kernel keys.
+  DataChunk input(schema);
+  input.Append(Row({Value("abcd"), Value(2), Value(1)}));
+  for (bool third : {true, false}) {
+    LambProjectionStage::Bound bound{};
+    bound.stage = *item;
+    bound.stage.program.code.back().has_third = third;
+    ASSERT_TRUE(bound.stage.program.Valid());
+    if (JitInt64Kernels::Available()) {
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                          bound.Evaluate(input, schema, &attempted));
+
+    EXPECT_EQ(attempted, JitInt64Kernels::Available());
+    EXPECT_EQ(out.ValueAt(0), Value(third ? "b" : "bcd"));
+  }
+}
+
+TEST(HighProgramTest, SubstringStagesRespectUnitsErrorsAndLazyArguments) {
+  using Op = BinaryOperation;
+  using enum ScalarFunctionId;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),
+            Column("p", ValueType::kInt64), Column("n", ValueType::kInt64)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b"),
+             p = ColumnValueExp("t.p"), n = ColumnValueExp("t.n");
+  const auto zero = ConstantValueExp(Value(0)),
+             one = ConstantValueExp(Value(1));
+  DataChunk input(schema);
+  const auto text =
+      std::string("aé🍎") + std::string("\0z", 2) + std::string(48, 'x');
+  auto append = [&](Value pos, Value len) {
+    input.Append(Row({Value(std::string(text)), Value::Bytes(text), pos, len}));
+  };
+  append(Value(2), Value(2));
+  append(Value(-51), Value(4));
+  append(Value(0), Value(0));
+  append(Value(INT64_MIN), Value(INT64_MAX));
+  append(Value(INT64_MAX), Value(1));
+  append(Value(1), Value(-1));
+  append(Value(), Value(-1));
+  append(Value(3), Value());
+  input.Append(Row({Value(), Value(), Value(1), Value(-1)}));
+  input.Append(Row({Value(""), Value::Bytes(""), Value(1), Value(3)}));
+  const std::vector<uint32_t> all{4, 7, 2, 0, 6, 8, 3, 1, 5, 9, 0};
+  const std::vector<uint32_t> good{7, 2, 0, 6, 8, 3, 1, 4, 9};
+  const auto negative = BinaryExpressionExp(n, Op::kLessThan, zero);
+  const auto start = BinaryExpressionExp(p, Op::kAdd, one);
+  const auto second =
+      BinaryExpressionExp(p, Op::kEquals, ConstantValueExp(Value(2)));
+  const auto count = BinaryExpressionExp(n, Op::kSubtract, one);
+
+  for (const auto& [name, id] :
+       {std::pair{"substr", kSubstr}, std::pair{"substring", kSubstring},
+        std::pair{"byte_substr", kByteSubstr}}) {
+    SCOPED_TRACE(name);
+    for (bool bytes : {false, true}) {
+      if (!bytes && id == kByteSubstr) continue;
+      SCOPED_TRACE(bytes ? "BYTES" : "STRING");
+      const auto column = bytes ? b : s;
+      const auto type = bytes ? ValueType::kBytes : ValueType::kVarChar;
+      const auto literal = ConstantValueExp(bytes ? Value::Bytes(text)
+                                                  : Value(std::string(text)));
+      const auto slice = FunctionCallExp(name, {column, p, n});
+      const auto strict = BinaryExpressionExp(
+          FunctionCallExp("length", {slice}), Op::kGreaterThanEquals, zero);
+      const auto nested = FunctionCallExp(name, {literal, start, count});
+      CheckBuiltinStage(schema, input,
+                        FunctionCallExp("if", {second, nested, column}), all,
+                        {});
+
+      CheckBuiltinStage(schema, input, FunctionCallExp(name, {column, p}), all,
+                        {}, id, type);
+      CheckBuiltinStage(schema, input, strict, good, {5});
+      CheckBuiltinStage(schema, input,
+                        FunctionCallExp("iferror", {slice, literal}), all, {});
+      CheckBuiltinStage(schema, input,
+                        FunctionCallExp("if", {negative, column, slice}), all,
+                        {});
+      CheckBuiltinStage(schema, input, FunctionCallExp("nulliferror", {nested}),
+                        all, {});
+      CheckBuiltinStage(
+          schema, input,
+          FunctionCallExp(
+              "iferror",
+              {FunctionCallExp("concat", {nested, column}), literal}),
+          all, {});
+    }
+
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, FunctionCallExp(name, {p, n}), schema));
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, FunctionCallExp(name, {b, s}), schema));
+    EXPECT_FALSE(LambProjectionStage::Match(0, FunctionCallExp(name, {b, p, s}),
+                                            schema));
+    EXPECT_FALSE(
+        LambProjectionStage::Match(0, FunctionCallExp(name, {b}), schema));
+    EXPECT_FALSE(LambProjectionStage::Match(
+        0, FunctionCallExp(name, {b, p, n, p}), schema));
+  }
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("byte_substr", {s, p}), schema));
+}
+
 TEST(HighProgramTest, SliceBranchesPreserveLiteralsNullsAndLazyErrors) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),

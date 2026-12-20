@@ -51,10 +51,9 @@ class LambStageArena {
     status_ = StatusCode::kSuccess;
   }
 
-  // The bound frame outlives publication. Only the descriptor, never a
-  // second copy of a long literal, belongs to this invocation.
-  [[nodiscard]] const StringSlice* BorrowLiteral(
-      std::string_view text) noexcept {
+  // The caller keeps the backing frame, input column or temporary alive
+  // through the last read. Only the descriptor needs new storage.
+  [[nodiscard]] const StringSlice* Borrow(std::string_view text) noexcept {
     if (status_ != StatusCode::kSuccess) return nullptr;
     if (text.size() > UINT32_MAX) {
       status_ = StatusCode::kTooBigData;

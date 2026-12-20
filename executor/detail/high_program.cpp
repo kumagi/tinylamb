@@ -164,7 +164,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const bool if_error = call && call->FuncId() == F::kIferror;
       if (call && !coalesce && !if_error && call->FuncId() != F::kIf) {
         const auto& args = call->Args();
-        if (args.empty() || args.size() > 2 || !self(self, args.front()) ||
+        if (args.empty() || args.size() > 3 || !self(self, args.front()) ||
             code.size() >= UINT32_MAX)
           return false;
         const auto child = static_cast<uint32_t>(code.size() - 1);
@@ -185,19 +185,31 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         }
         if (boolean(code[child])) return false;
         uint32_t rhs = 0;
-        std::optional<ValueType> second;
-        if (args.size() == 2) {
+        std::optional<ValueType> second, third;
+        if (args.size() >= 2) {
           if (!self(self, args[1]) || code.size() >= UINT32_MAX ||
               boolean(code.back()))
             return false;
           rhs = static_cast<uint32_t>(code.size() - 1);
           second = code[rhs].type;
         }
-        const auto type =
-            LambScalar::BuiltinResult(call->FuncId(), code[child].type, second);
+        if (args.size() == 3) {
+          if (!self(self, args[2]) || code.size() >= UINT32_MAX ||
+              boolean(code.back()))
+            return false;
+          third = code.back().type;
+        }
+        const auto type = LambScalar::BuiltinResult(
+            call->FuncId(), code[child].type, second, third);
         if (!type) return false;
-        code.push_back(
-            {kCallBuiltin, child, rhs, {}, *type, {}, call->FuncId()});
+        code.push_back({kCallBuiltin,
+                        child,
+                        rhs,
+                        {},
+                        *type,
+                        {},
+                        call->FuncId(),
+                        third.has_value()});
         return true;
       }
       // Fold multi-arm expressions from the right, keeping source evaluation
