@@ -44,13 +44,6 @@ using AT = AggregationType;
 using SC = StatusCode;
 using AggAcc = relational_detail::AggregateAccumulator;
 
-[[nodiscard]] bool IsCountStarGroupAgg(const AggregateExpression& aggregate) {
-  return aggregate.GetType() == AT::kCount &&
-         (!aggregate.Child() ||
-          (aggregate.Child()->Type() == TypeTag::kColumnValue &&
-           aggregate.Child()->AsColumnValue().GetColumnName().name == "*"));
-}
-
 Status MergeAccumulatorDirect(AggAcc* dst, const AggAcc& src,
                               const AggAcc::Shape& shape,
                               std::string* fallback_blob) {
@@ -428,17 +421,6 @@ void AccumulateFloating(const AggregateInputView& col, size_t n, bool has_nulls,
   state->count += valid;
 }
 
-bool IsCompactAggType(AT type) {
-  return type == AT::kCount || type == AT::kSum || type == AT::kAvg ||
-         type == AT::kMin || type == AT::kMax;
-}
-
-bool IsSimpleAggExpr(const AggregateExpression* agg) {
-  return !agg->Distinct() && !agg->HasWhereFilter() &&
-         !agg->NeedsGroupContext() && !agg->HasInnerGroupBy() &&
-         agg->InnerOrderBy().empty();
-}
-
 std::optional<slot_t> ResolveColumnSlot(const Expression& expr,
                                         const Schema& schema) {
   if (!expr || expr->Type() != TypeTag::kColumnValue) {
@@ -744,7 +726,7 @@ StatusOr<bool> TryBulkAccumulateColumn(
   if (state->IsDone()) {
     return true;
   }
-  if (!IsSimpleAggExpr(agg)) {
+  if (!LambAggregateTraits::Simple(*agg)) {
     return false;
   }
   const AggregationType agg_type = agg->GetType();
@@ -752,7 +734,7 @@ StatusOr<bool> TryBulkAccumulateColumn(
   if (active_n == 0) {
     return true;
   }
-  if (IsCountStarGroupAgg(*agg)) {
+  if (LambAggregateTraits::CountStar(*agg)) {
     state->count += static_cast<int64_t>(active_n);
     return true;
   }
@@ -929,14 +911,15 @@ StatusOr<bool> TryBulkAccumulateColumn(
 StatusOr<bool> TryBulkAccumulateUngroupedColumn(
     const AggregateExpression* agg, AggAcc* state, const DataChunk& input,
     const Schema& input_schema, std::span<const uint32_t> selected = {}) {
-  if (agg == nullptr || state == nullptr || !IsSimpleAggExpr(agg)) {
+  if (agg == nullptr || state == nullptr ||
+      !LambAggregateTraits::Simple(*agg)) {
     return false;
   }
   const size_t n = input.Size();
   if (state->IsDone() || (selected.empty() ? n : selected.size()) == 0) {
     return true;
   }
-  if (IsCountStarGroupAgg(*agg)) {
+  if (LambAggregateTraits::CountStar(*agg)) {
     state->count +=
         static_cast<int64_t>(selected.empty() ? n : selected.size());
     return true;
@@ -2251,7 +2234,7 @@ Status PipelineGroupTable::AccumulateExcludingMask(
       }
     }
     relational_detail::AggregateInput input;
-    if (IsCountStarGroupAgg(*aggregate)) {
+    if (LambAggregateTraits::CountStar(*aggregate)) {
       input.value = Value(1);
     } else if (aggregate->Child()) {
       ASSIGN_OR_RETURN(Value, value,
@@ -2364,7 +2347,7 @@ void OocGroupAggSink::BindReduction(
   for (const auto& item : children) {
     const size_t i = item.output;
     if (i >= aggregates_.size() || stages->outputs[i] != SIZE_MAX ||
-        !aggregates_[i] || !IsSimpleAggExpr(aggregates_[i]))
+        !aggregates_[i] || !LambAggregateTraits::Simple(*aggregates_[i]))
       continue;
     // Rebind literals per execution. Physical slot numbers may differ after
     // pruning, so compare programs in the retained logical input domain.
@@ -4076,8 +4059,8 @@ void OocGroupAggSink::BindAggregateInputs() {
   agg_direct_slots_.resize(aggregates_.size());
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const auto* agg = aggregates_[ai];
-    if (!agg || !IsSimpleAggExpr(agg)) continue;
-    if (IsCountStarGroupAgg(*agg)) {
+    if (!agg || !LambAggregateTraits::Simple(*agg)) continue;
+    if (LambAggregateTraits::CountStar(*agg)) {
       agg_direct_slots_[ai].is_count_star = true;
       continue;
     }
@@ -4093,7 +4076,8 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
     return;
   BindAggregateInputs();
   for (const auto* agg : aggregates_) {
-    if (!agg || !IsSimpleAggExpr(agg) || !IsCompactAggType(agg->GetType()))
+    if (!agg || !LambAggregateTraits::Simple(*agg) ||
+        !LambAggregateTraits::CompactKind(agg->GetType()))
       return;
   }
   if (!compact_layout_) BuildLayout();
@@ -4240,12 +4224,13 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg == nullptr) {
       continue;
     }
-    if (!IsSimpleAggExpr(agg)) {
+    if (!LambAggregateTraits::Simple(*agg)) {
       all_aggregates_direct_ = false;
       compact_capable_ = false;
       continue;
     }
-    if (!IsCompactAggType(agg->GetType())) compact_capable_ = false;
+    if (!LambAggregateTraits::CompactKind(agg->GetType()))
+      compact_capable_ = false;
     if (agg_direct_slots_[ai].is_count_star || agg_direct_slots_[ai].child_slot)
       continue;
     all_aggregates_direct_ = false;
@@ -5719,7 +5704,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
         if (!handled &&
             (ChildStage(a) ||
              (!input.HasSelection() && agg_child_programs_[a])) &&
-            IsSimpleAggExpr(aggregates_[a])) {
+            LambAggregateTraits::Simple(*aggregates_[a])) {
           ColumnVector scratch;
           auto eval_or = EvaluateChild(ctx, a, input, children, scratch);
           if (!eval_or.HasValue() && ChildStage(a)) {
@@ -7525,7 +7510,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           std::ranges::all_of(aggregates_, [](const AggregateExpression* agg) {
             if (!agg) return true;
             const AT type = agg->GetType();
-            return IsSimpleAggExpr(agg) && !agg->SecondaryArg() &&
+            return LambAggregateTraits::Simple(*agg) && !agg->SecondaryArg() &&
                    agg->TrailingArgs().empty() && !agg->HavingCondition() &&
                    (type == AT::kCount || type == AT::kAvg ||
                     type == AT::kSum || type == AT::kVarPop ||

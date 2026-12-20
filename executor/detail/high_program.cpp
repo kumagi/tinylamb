@@ -394,17 +394,48 @@ bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
   return item != 0 && item == stage.items.size();
 }
 
-bool SimpleAggregate(const AggregateExpression& agg) {
-  return !agg.Distinct() && !agg.HasWhereFilter() && !agg.NeedsGroupContext() &&
-         !agg.HasInnerGroupBy() && agg.InnerOrderBy().empty();
-}
-
 std::optional<LambProjectionStage::Item> MatchAggregateChild(
     size_t ordinal, const AggregateExpression& agg, const Schema& input) {
-  if (!SimpleAggregate(agg)) return {};
+  if (!LambAggregateTraits::Simple(agg)) return {};
   return LambProjectionStage::Match(ordinal, agg.Child(), input);
 }
 }  // namespace
+
+bool LambAggregateTraits::CountStar(const AggregateExpression& agg) {
+  return agg.GetType() == AggregationType::kCount &&
+         (!agg.Child() ||
+          (agg.Child()->Type() == TypeTag::kColumnValue &&
+           agg.Child()->AsColumnValue().GetColumnName().name == "*"));
+}
+
+LambAggregateTraits LambAggregateTraits::Analyze(const AggregateExpression& agg,
+                                                 const Schema& input,
+                                                 std::optional<size_t> column) {
+  using A = AggregationType;
+  LambAggregateTraits out;
+  const auto kind = agg.GetType();
+  const auto* direct = column && *column < input.ColumnCount()
+                           ? &input.GetColumn(*column)
+                           : nullptr;
+  const bool floating = direct && direct->Type() == ValueType::kDouble;
+  // COUNT and floating AVG can overflow their signed count at merge.
+  out.needs_count_bound = kind == A::kCount || (kind == A::kAvg && floating);
+  if (!Simple(agg)) return out;
+  const bool extreme = kind == A::kMin || kind == A::kMax;
+  out.group_elision = extreme || out.needs_count_bound;
+  if (direct && CompactKind(kind)) {
+    out.exact_input = floating && (kind == A::kSum || kind == A::kAvg);
+    out.shared_transition = out.exact_input ? A::kSum : kind;
+  }
+  if (kind == A::kAvg) return out;
+  if (!direct && !CountStar(agg))
+    out.use = Use::kEvaluatedRuns;
+  else if (extreme || kind == A::kCount ||
+           (kind == A::kSum && direct && direct->Type() == ValueType::kInt64 &&
+            !direct->IsUnsigned() && !direct->IsBool()))
+    out.use = Use::kRuns;
+  return out;
+}
 
 LambEvaluation LambEvaluation::Scalar(const Expression& expr,
                                       const Schema& input) {
@@ -492,27 +523,15 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
           break;
         }
         const auto& agg = t.aggregate->AsAggregateExpression();
-        const auto kind = agg.GetType();
-        using A = AggregationType;
-        const auto column =
-            high_detail::ResolveColumnExprOffset(input, agg.Child());
-        const bool floating_avg =
-            kind == A::kAvg && column && *column < input.ColumnCount() &&
-            input.GetColumn(*column).Type() == ValueType::kDouble;
-        if (!SimpleAggregate(agg) || (kind != A::kMin && kind != A::kMax &&
-                                      kind != A::kCount && !floating_avg)) {
+        const auto traits = LambAggregateTraits::Analyze(
+            agg, input,
+            high_detail::ResolveColumnExprOffset(input, agg.Child()));
+        if (!traits.group_elision) {
           result.unknown = true;
           result.may_raise = true;
         }
-        // COUNT and floating AVG accumulate a signed count. A statistical
-        // row estimate is insufficient to exclude a merge overflow.
-        if (kind == A::kCount || floating_avg) result.needs_count_bound = true;
-        if (kind == A::kCount &&
-            (!agg.Child() ||
-             (agg.Child()->Type() == TypeTag::kColumnValue &&
-              agg.Child()->AsColumnValue().GetColumnName().name == "*")))
-          continue;
-        include(agg.Child());
+        result.needs_count_bound |= traits.needs_count_bound;
+        if (!LambAggregateTraits::CountStar(agg)) include(agg.Child());
       }
       break;
     }
@@ -1464,42 +1483,15 @@ void StateBindings::Define(const AggregateExpression* agg, const Schema& schema,
   const size_t output = states.size();
   size_t state = updates.size();
   exact_input.push_back(false);
-  using A = AggregationType;
-  using Use = HighMultiplicity::Use;
-  const bool simple = agg && SimpleAggregate(*agg);
-  const bool direct = column && *column < schema.ColumnCount();
-  if (!simple || agg->GetType() == A::kAvg) {
-    use = Use::kOrdered;
-  } else if (use != Use::kOrdered) {
-    // A computed key or earlier operand may already require evaluation.
-    // Later transitions can still require preserving every row in order.
-    const auto kind = agg->GetType();
-    const bool star =
-        kind == A::kCount &&
-        (!agg->Child() ||
-         (agg->Child()->Type() == TypeTag::kColumnValue &&
-          agg->Child()->AsColumnValue().GetColumnName().name == "*"));
-    if (!direct && !star)
-      use = Use::kEvaluatedRuns;
-    else if (kind == A::kSum) {
-      const auto& col = schema.GetColumn(*column);
-      if (col.Type() != ValueType::kInt64 || col.IsUnsigned() || col.IsBool())
-        use = Use::kOrdered;
-    } else if (kind != A::kCount && kind != A::kMin && kind != A::kMax)
-      use = Use::kOrdered;
-  }
-  if (simple && direct) {
-    auto kind = agg->GetType();
-    const bool exact = schema.GetColumn(*column).Type() == ValueType::kDouble &&
-                       (kind == A::kAvg || kind == A::kSum);
-    if (exact) kind = A::kSum;
-    if (kind == A::kSum || kind == A::kAvg || kind == A::kCount ||
-        kind == A::kMin || kind == A::kMax) {
-      const auto [it, inserted] =
-          keys_.try_emplace(std::pair{*column, kind}, state);
-      state = it->second;
-      if (!inserted && exact) exact_input[updates[state]] = true;
-    }
+  const auto traits = agg ? LambAggregateTraits::Analyze(*agg, schema, column)
+                          : LambAggregateTraits{};
+  // The strictest use wins, including requirements from computed group keys.
+  use = std::min(use, traits.use);
+  if (traits.shared_transition) {
+    const auto [it, inserted] =
+        keys_.try_emplace(std::pair{*column, *traits.shared_transition}, state);
+    state = it->second;
+    if (!inserted && traits.exact_input) exact_input[updates[state]] = true;
   }
   if (state == updates.size()) updates.push_back(output);
   states.push_back(state);

@@ -6082,6 +6082,57 @@ TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   ASSERT_SUCCESS(exec.GetStatus());
 }
 
+TEST(HighProgramTest, AggregateTraitsSeparateSharingFromGroupElision) {
+  using A = AggregationType;
+  using Use = HighMultiplicity::Use;
+  const Schema input(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+
+  for (size_t slot : {0U, 1U}) {
+    const auto value = ColumnValueExp(slot ? "t.d" : "t.i");
+    const AggregateExpression sum(A::kSum, value);
+    const AggregateExpression avg(A::kAvg, value);
+    StateBindings bindings;
+
+    bindings.Define(&sum, input, slot);
+    bindings.Define(&avg, input, slot);
+    const auto sum_traits = LambAggregateTraits::Analyze(sum, input, slot);
+    const auto avg_traits = LambAggregateTraits::Analyze(avg, input, slot);
+
+    EXPECT_EQ(bindings.updates.size(), slot ? 1U : 2U);
+    EXPECT_EQ(bindings.exact_input.front(), slot == 1);
+    EXPECT_EQ(bindings.use, Use::kOrdered);
+    EXPECT_EQ(sum_traits.use, slot ? Use::kOrdered : Use::kRuns);
+    EXPECT_FALSE(sum_traits.group_elision);
+    EXPECT_EQ(avg_traits.group_elision, slot == 1);
+    EXPECT_EQ(avg_traits.needs_count_bound, slot == 1);
+  }
+}
+
+TEST(HighProgramTest, AggregateModifiersBlockSimpleTransitions) {
+  const auto value = ColumnValueExp("t.i");
+  const Schema schema("t", {Column("i", ValueType::kInt64)});
+  const auto check = [&](const AggregateExpression& agg) {
+    const auto traits = LambAggregateTraits::Analyze(agg, schema, 0);
+    EXPECT_FALSE(LambAggregateTraits::Simple(agg));
+    EXPECT_FALSE(traits.shared_transition);
+    EXPECT_FALSE(traits.group_elision);
+    EXPECT_EQ(traits.use, HighMultiplicity::Use::kOrdered);
+  };
+  AggregateExpression filtered(AggregationType::kMin, value);
+  AggregateExpression grouped(AggregationType::kMin, value);
+  AggregateExpression limited(AggregationType::kMin, value);
+
+  filtered.SetWhereFilter(ConstantValueExp(Value(true)));
+  grouped.SetInnerGroupBy({value});
+  limited.SetInnerLimit(1);
+
+  check(AggregateExpression(AggregationType::kMin, value, true));
+  check(filtered);
+  check(grouped);
+  check(limited);
+}
+
 TEST(HighProgramTest, ComputedKeysCannotRelaxOrderedAggregateInputs) {
   using Use = HighMultiplicity::Use;
   const auto input = std::make_shared<ValuesPlan>(

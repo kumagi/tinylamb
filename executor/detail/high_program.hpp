@@ -226,6 +226,30 @@ struct LambStage {
   std::variant<LambFilterStage, Project, Reduce> attrs;
 };
 
+// Aggregate capabilities depend on both the modifiers and the bound input.
+// Compact storage does not imply that a group may be discarded or that
+// weighted input may replace ordered evaluation.
+struct LambAggregateTraits {
+  using Use = HighMultiplicity::Use;
+  Use use{Use::kOrdered};
+  std::optional<AggregationType> shared_transition;
+  bool exact_input{}, group_elision{}, needs_count_bound{};
+
+  [[nodiscard]] static bool Simple(const AggregateExpression& agg) {
+    return !agg.Distinct() && !agg.HasWhereFilter() &&
+           !agg.NeedsGroupContext() && !agg.HasInnerGroupBy();
+  }
+  [[nodiscard]] static bool CompactKind(AggregationType kind) {
+    using A = AggregationType;
+    return kind == A::kCount || kind == A::kSum || kind == A::kAvg ||
+           kind == A::kMin || kind == A::kMax;
+  }
+  [[nodiscard]] static bool CountStar(const AggregateExpression& agg);
+  [[nodiscard]] static LambAggregateTraits Analyze(
+      const AggregateExpression& agg, const Schema& input,
+      std::optional<size_t> column);
+};
+
 // Transition identity is independent of finalization (e.g. SUM and AVG
 // over the same DOUBLE share the exact sum and its non-null count).
 struct StateBindings {
