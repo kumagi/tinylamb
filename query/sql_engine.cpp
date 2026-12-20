@@ -5368,7 +5368,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return core_plan_or.GetStatus();
   }
   Plan core_plan = core_plan_or.Value();
-  if (IsSimpleGroupedMemoShape(select, core.from_.size())) {
+  if (core.samples_.empty() &&
+      IsSimpleGroupedMemoShape(select, core.from_.size())) {
     auto grouped =
         Optimizer::OptimizeGrouping(core, core_plan, select.GroupBy(),
                                     select.SelectList(), ctx, core_opt_options);
@@ -9175,12 +9176,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
     }
-    const bool remaining_table_sample = rg::any_of(
-        sel.Sources(), [](const SelSrc& s) { return s.sample.has_value(); });
-    if (!remaining_table_sample && has_grouping && !simple_count_star &&
-        !has_windows && sel.WithQueries().empty() &&
-        sources_effectively_plain && outer_bridge_slice_eff &&
-        !has_star_modifiers) {
+    if (has_grouping && !simple_count_star && !has_windows &&
+        sel.WithQueries().empty() && sources_effectively_plain &&
+        outer_bridge_slice_eff && !has_star_modifiers) {
       if (rg::none_of(sel.Sources(), [](const SelSrc& s) {
             return IsOuterJoinType(s.join_type);
           })) {
@@ -9257,6 +9255,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       last_error_ = StrOf(unnest_exec.GetStatus());
       return unnest_exec.GetStatus();
     }
+  }
+  if (!sel.GroupBy().empty() || sel.Having() != nullptr || sel.IsGroupAll() ||
+      sel.IsGroupByAll()) {
+    return FailCode(
+        &last_error_, Status::kNotImplemented,
+        "GROUP BY / HAVING clause is not supported on this query shape");
   }
   const bool multi_relation = sel.Sources().size() > 1;
   const bool has_aggregate =

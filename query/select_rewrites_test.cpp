@@ -2692,5 +2692,50 @@ TEST_F(SelectRewritesTest,
   }
 }
 
+TEST_F(SelectRewritesTest, TableSamplePreservesGroupByAndHaving) {
+  for (const char* sql : {
+           "CREATE TABLE p05_a (k INT64);",
+           "INSERT INTO p05_a VALUES (1), (2), (1);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  auto run_vals = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError();
+    std::vector<Value> out;
+    if (!r.HasValue()) {
+      return out;
+    }
+    Row row;
+    while (r.Value().Next(&row)) {
+      out.push_back(row[0]);
+      row = Row();
+    }
+    EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  // R6: GROUP BY + HAVING over TABLESAMPLE.
+  const auto having_rows = run_vals(
+      "SELECT k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "GROUP BY k HAVING COUNT(*) > 1");
+  ASSERT_EQ(having_rows.size(), 1U);
+  EXPECT_EQ(having_rows[0], Value(int64_t{1}));
+
+  // R6 without HAVING: duplicates must still be grouped.
+  const auto grouped_rows = run_vals(
+      "SELECT k FROM p05_a TABLESAMPLE SYSTEM (100 PERCENT) "
+      "GROUP BY k ORDER BY k");
+  ASSERT_EQ(grouped_rows.size(), 2U);
+  EXPECT_EQ(grouped_rows[0], Value(int64_t{1}));
+  EXPECT_EQ(grouped_rows[1], Value(int64_t{2}));
+}
+
 }  // namespace
 }  // namespace tinylamb
