@@ -1211,7 +1211,8 @@ TEST_P(GoogleSqlComplianceFileTest, RunsFile) {
                            << test_case.raw_result;
 
       if (!test_case.plan_contains.empty() ||
-          !test_case.plan_not_contains.empty()) {
+          !test_case.plan_not_contains.empty() ||
+          !test_case.plan_nodes.empty() || !test_case.plan_no_nodes.empty()) {
         Status explain_status = Status::kSuccess;
         std::string explain_error;
         const std::string prefix = test_case.mode == "explain_analyze"
@@ -1228,13 +1229,26 @@ TEST_P(GoogleSqlComplianceFileTest, RunsFile) {
           continue;
         }
         std::string plan;
+        std::unordered_set<std::string> parsed_nodes;
         for (const Row& explain_row : explain_rows) {
           if (!explain_row.values_.empty()) {
+            const std::string_view line = explain_row[0].AsStringView();
             if (!plan.empty()) {
               plan.push_back('\n');
             }
             // Match the EXPLAIN text itself, including quoted SQL literals.
-            plan += explain_row[0].AsStringView();
+            plan += line;
+            size_t pos = line.find_first_not_of(" \t");
+            if (pos != std::string_view::npos) {
+              const std::string_view trimmed = line.substr(pos);
+              size_t end = trimmed.find_first_of(" \t:([");
+              const std::string_view op_tok = end == std::string_view::npos
+                                                  ? trimmed
+                                                  : trimmed.substr(0, end);
+              if (!op_tok.empty()) {
+                parsed_nodes.emplace(op_tok);
+              }
+            }
           }
         }
         for (const std::string& fragment : test_case.plan_contains) {
@@ -1247,6 +1261,18 @@ TEST_P(GoogleSqlComplianceFileTest, RunsFile) {
           EXPECT_EQ(plan.find(fragment), std::string::npos)
               << GetParam() << " / " << test_case.name
               << " unexpected plan fragment: " << fragment << "\n"
+              << plan;
+        }
+        for (const std::string& node : test_case.plan_nodes) {
+          EXPECT_TRUE(parsed_nodes.contains(node))
+              << GetParam() << " / " << test_case.name
+              << " missing structural plan node: " << node << "\n"
+              << plan;
+        }
+        for (const std::string& node : test_case.plan_no_nodes) {
+          EXPECT_FALSE(parsed_nodes.contains(node))
+              << GetParam() << " / " << test_case.name
+              << " unexpected structural plan node: " << node << "\n"
               << plan;
         }
       }
