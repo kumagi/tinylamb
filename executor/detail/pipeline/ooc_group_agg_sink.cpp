@@ -2322,6 +2322,7 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
 struct OocGroupAggSink::ChildStages {
   bool fused{};
   std::vector<Child> unique;
+  std::optional<Child> dag;
   std::vector<size_t> keys;
   std::vector<size_t> outputs;
   std::optional<JitInt64Kernels> kernel;
@@ -2395,11 +2396,19 @@ void OocGroupAggSink::BindReduction(
     ++count;
   }
   if (!count && !shared) return;
+  stages->fused = count > 1;
+  if (stages->unique.size() > 1) {
+    std::vector<const Child*> roots;
+    for (const auto& child : stages->unique) roots.push_back(&child);
+    stages->dag = LambProjectionStage::Merge(roots);
+  }
   if (count && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     std::vector<const LambScalar*> programs;
-    for (const auto& child : stages->unique)
-      programs.push_back(&child.stage.program);
-    stages->fused = count > 1;
+    if (stages->dag)
+      programs.push_back(&stages->dag->stage.program);
+    else
+      for (const auto& child : stages->unique)
+        programs.push_back(&child.stage.program);
     stages->kernel = JitInt64Kernels::CompileStage(programs);
   }
   child_stages_ = std::move(stages);
@@ -2431,16 +2440,26 @@ struct OocGroupAggSink::ChildBatch {
                               n * (sizeof(int64_t) + sizeof(uint8_t)) +
                               ((n + 63) / 64) * sizeof(uint64_t);
     if (width > SIZE_MAX / per_output) return Status::kSuccess;
-    size_t slots = 0;
-    for (const auto& child : stages.unique) {
-      if (child.stage.inputs.size() > SIZE_MAX - slots) return Status::kSuccess;
-      slots += child.stage.inputs.size();
+    const Child* dag = stages.dag ? &*stages.dag : nullptr;
+    size_t slots = dag ? dag->stage.inputs.size() : 0;
+    if (!dag) {
+      for (const auto& child : stages.unique) {
+        if (child.stage.inputs.size() > SIZE_MAX - slots)
+          return Status::kSuccess;
+        slots += child.stage.inputs.size();
+      }
     }
-    if (slots > (SIZE_MAX - width * per_output) / sizeof(LambScalar::Input))
+    size_t bytes = width * per_output;
+    if (slots > (SIZE_MAX - bytes) / sizeof(LambScalar::Input))
       return Status::kSuccess;
+    bytes += slots * sizeof(LambScalar::Input);
+    if (dag && !stages.kernel) {
+      const auto defs = dag->stage.program.code.size();
+      if (defs > (SIZE_MAX - bytes) / sizeof(Value)) return Status::kSuccess;
+      bytes += defs * sizeof(Value);
+    }
     QueryMemoryGrant::LocalBatchCache local(&ctx->grant, 0);
-    if (!local.Reserve(width * per_output + slots * sizeof(LambScalar::Input)))
-      return Status::kSuccess;
+    if (!local.Reserve(bytes)) return Status::kSuccess;
     return RunAllocSafe([&]() -> Status {
       auto bits = std::make_unique_for_overwrite<int64_t[]>(width * n);
       auto mask = std::make_unique_for_overwrite<uint8_t[]>(width * n);
@@ -2448,20 +2467,33 @@ struct OocGroupAggSink::ChildBatch {
       std::vector<LambScalar::Output> outputs;
       views.reserve(slots);
       outputs.reserve(width);
-      for (const auto& child : stages.unique) {
-        if (!arena && child.stage.program.NeedsArena())
-          arena.emplace(&ctx->grant);
-        const size_t begin = views.size(), offset = outputs.size() * n;
-        if (!BindStageInputs(input, child.stage, views))
-          return Status::kSuccess;
+      for (size_t i = 0; i < width; ++i) {
+        // A multi-root DAG consumes one input and literal frame, but
+        // retains one independent value/null pair per result.
+        const Child* child = !dag ? &stages.unique[i] : i == 0 ? dag : nullptr;
+        const size_t begin = views.size();
+        if (child) {
+          if (!arena && child->stage.program.NeedsArena())
+            arena.emplace(&ctx->grant);
+          if (!BindStageInputs(input, child->stage, views))
+            return Status::kSuccess;
+        }
         outputs.push_back(
-            {child.stage.inputs.empty() ? nullptr : views.data() + begin,
-             child.literals.data(), bits.get() + offset, mask.get() + offset});
+            {begin == views.size() ? nullptr : views.data() + begin,
+             child ? child->literals.data() : nullptr, bits.get() + i * n,
+             mask.get() + i * n});
       }
-      attempted = true;
-      auto count = stages.kernel->RunStage(
-          outputs, input.HasSelection() ? input.Selection().data() : nullptr, n,
-          nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
+      size_t count = 0;
+      if (stages.kernel) {
+        attempted = true;
+        count = stages.kernel->RunStage(
+            outputs, input.HasSelection() ? input.Selection().data() : nullptr,
+            n, nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
+      } else if (dag) {
+        const auto status = InterpretNumericRoots(input, *dag, outputs);
+        if (BatchExpression::MustAbort(status)) return status;
+        if (status.ok()) count = n;
+      }
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       if (arena) RETURN_IF_FAIL(arena->GetStatus());
       if (count != n) arena.reset();
@@ -2492,7 +2524,7 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
     PipelineContext* ctx, size_t i, const DataChunk& input, ChildBatch& batch,
     ColumnVector& scratch) {
   if (const auto* stage = ChildStage(i)) {
-    if (child_stages_->kernel && !batch.prepared) {
+    if ((child_stages_->kernel || child_stages_->dag) && !batch.prepared) {
       RETURN_IF_FAIL(batch.Prepare(ctx, input, input_schema_, *child_stages_));
       fused_child_batches_ += child_stages_->fused && batch.values != nullptr;
     }
@@ -7844,6 +7876,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
           << " lamb_agg_jit_attempts=" << lamb_agg_jit_attempts_ << "]";
     if (shared_key_reads_)
       out << " [lamb_agg_key_reads=" << shared_key_reads_ << "]";
+    if (child_stages_ && child_stages_->dag)
+      out << " [lamb_agg_dag_defs="
+          << child_stages_->dag->stage.program.code.size() << "]";
     if (fused_child_batches_)
       out << " [lamb_agg_fused_batches=" << fused_child_batches_
           << " outputs=" << child_stages_->unique.size() << "]";

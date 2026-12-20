@@ -5313,7 +5313,9 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
       "o", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
             Column("n", ValueType::kInt64)});
   const auto add = [](int64_t delta) {
-    return BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
+    const auto twice = BinaryExpressionExp(
+        ColumnValueExp("t.x"), BinaryOperation::kAdd, ColumnValueExp("t.x"));
+    return BinaryExpressionExp(twice, BinaryOperation::kAdd,
                                ConstantValueExp(Value(delta)));
   };
   const std::vector<Expression> aggs{
@@ -5328,13 +5330,10 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
     stages.push_back(*item);
   }
   DataChunk input(schema);
-  input.Append(Row({Value(INT64_MAX - 1)}));
+  input.Append(Row({Value(INT64_MAX / 2)}));
   input.Append(Row({Value(3)}));
   input.Append(Row({Value(5)}));
   input.Append(Row({Value()}));
-  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
-                   !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
-
   for (bool full : {false, true}) {
     ASSIGN_OR_ASSERT_FAIL(
         QueryMemoryGrant, grant,
@@ -5364,13 +5363,20 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
 
     ASSERT_TRUE(got);
     ASSERT_EQ(result.Size(), 1U);
-    EXPECT_EQ(result.RowAt(0), Row({Value(20), Value(24), Value(4)}));
-    EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), jit && !full ? 2U : 0U);
+    EXPECT_EQ(result.RowAt(0), Row({Value(36), Value(40), Value(4)}));
+    // The two roots share x and x+x, but not their literal slots.
+    const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
+                     !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+    EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), jit && !full ? 6U : 0U);
+    EXPECT_EQ(ctx.lamb_agg_fused_batches.load(),
+              BytecodeEnabled() && !full ? 2U : 0U);
     std::ostringstream explain;
     sink.DumpExplain(explain, 0);
+    EXPECT_EQ(explain.str().find("lamb_agg_dag_defs=6") != std::string::npos,
+              BytecodeEnabled());
     EXPECT_EQ(explain.str().find("lamb_agg_fused_batches=2 outputs=2") !=
                   std::string::npos,
-              jit && !full);
+              BytecodeEnabled() && !full);
   }
 
   // The second child overflows on physical row zero. A sink filter must

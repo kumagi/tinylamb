@@ -4588,6 +4588,26 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   return Status::kSuccess;
 }
 
+void StoreNumericRoots(const LambScalar& program, std::span<const Value> values,
+                       std::span<const LambScalar::Output>& results,
+                       size_t count) {
+  auto store = [&](size_t root) {
+    const auto& result = results.front();
+    results = results.subspan(1);
+    const auto& value = values[root];
+    result.nulls[count] = value.IsNull();
+    result.values[count] =
+        value.IsNull() ? 0
+        : value.type == ValueType::kDouble
+            ? std::bit_cast<int64_t>(value.value.double_value)
+            : value.value.int_value;
+  };
+  if (program.outputs.empty())
+    store(program.code.size() - 1);
+  else
+    for (auto id : program.outputs) store(id);
+}
+
 // Only a successful whole batch can be published. The caller replays SQL
 // failures in operator and output order, without counting a speculative row.
 StatusOr<size_t> InterpretPassingRows(
@@ -4612,26 +4632,13 @@ StatusOr<size_t> InterpretPassingRows(
     RETURN_IF_FAIL(EvaluateStageLane(filter, predicate, {}, load));
     if (predicate.back().IsNull() || !predicate.back().Truthy()) continue;
     logical[count] = static_cast<uint32_t>(lane);
-    size_t output = 0;
+    auto remaining = results;
     for (size_t i = 0; i < maps.size(); ++i) {
       const auto& program = maps[i]->stage.program;
       RETURN_IF_FAIL(EvaluateStageLane(*maps[i], values, controls[i], load,
                                        nullptr, program.code.size(), predicate,
                                        links.sources[i]));
-      auto store = [&](size_t root) {
-        const auto& result = results[output++];
-        const auto& value = values[root];
-        result.nulls[count] = value.IsNull();
-        result.values[count] =
-            value.IsNull() ? 0
-            : value.type == ValueType::kDouble
-                ? std::bit_cast<int64_t>(value.value.double_value)
-                : value.value.int_value;
-      };
-      if (program.outputs.empty())
-        store(program.code.size() - 1);
-      else
-        for (auto id : program.outputs) store(id);
+      StoreNumericRoots(program, values, remaining, count);
     }
     ++count;
   }
@@ -4681,6 +4688,19 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
 }
 
 }  // namespace
+
+Status InterpretNumericRoots(const DataChunk& input,
+                             const LambProjectionStage::Bound& dag,
+                             std::span<const LambScalar::Output> results) {
+  const auto& program = dag.stage.program;
+  if (results.empty() || program.outputs.size() != results.size())
+    return Status::kCorrupt;
+  return InterpretStageRows(
+      dag, input, nullptr, [&](size_t lane, std::span<const Value> values) {
+        auto remaining = results;
+        StoreNumericRoots(program, values, remaining, lane);
+      });
+}
 
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                                const Schema& schema,
