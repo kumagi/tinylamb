@@ -90,15 +90,33 @@ void ForEachQuery(Fn&& fn) noexcept {
 // counters on the executing thread and publish before changing its scope.
 thread_local uint64_t pending_rows = 0;
 thread_local uint64_t pending_decode_bytes = 0;
+struct TlcsReads {
+  uint64_t requested{};
+  uint64_t transferred{};
+  uint64_t calls{};
+  uint64_t mapped{};
+};
+thread_local TlcsReads pending_tlcs;
 
 void FlushMovement() noexcept {
-  if (!pending_rows && !pending_decode_bytes) return;
+  if (!pending_rows && !pending_decode_bytes && !pending_tlcs.requested &&
+      !pending_tlcs.calls)
+    return;
   ForEachQuery([](OocQueryMetrics& m) {
     if (pending_rows) m.row_conversions.fetch_add(pending_rows, kRlx);
     if (pending_decode_bytes)
       m.decoded_bytes.fetch_add(pending_decode_bytes, kRlx);
+    if (pending_tlcs.requested)
+      m.tlcs_requested_bytes.fetch_add(pending_tlcs.requested, kRlx);
+    if (pending_tlcs.calls) {
+      m.tlcs_pread_bytes.fetch_add(pending_tlcs.transferred, kRlx);
+      m.tlcs_pread_calls.fetch_add(pending_tlcs.calls, kRlx);
+    }
+    if (pending_tlcs.mapped)
+      m.tlcs_mapped_bytes.fetch_add(pending_tlcs.mapped, kRlx);
   });
   pending_rows = pending_decode_bytes = 0;
+  pending_tlcs = {};
 }
 
 template <typename Fn>
@@ -218,6 +236,10 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
           .copied_bytes = copied_bytes.load(kAcq),
           .materialized_bytes = materialized_bytes.load(kAcq),
           .decoded_bytes = decoded_bytes.load(kAcq),
+          .tlcs_requested_bytes = tlcs_requested_bytes.load(kAcq),
+          .tlcs_pread_bytes = tlcs_pread_bytes.load(kAcq),
+          .tlcs_pread_calls = tlcs_pread_calls.load(kAcq),
+          .tlcs_mapped_bytes = tlcs_mapped_bytes.load(kAcq),
           .row_conversions = row_conversions.load(kAcq),
           .serial_work_ns = serial_work_ns.load(kAcq),
           .barrier_wait_ns = barrier_wait_ns.load(kAcq),
@@ -244,6 +266,17 @@ void OocQueryScope::RecordCompaction(size_t rows, size_t bytes) noexcept {
 
 void OocQueryScope::RecordDecode(size_t bytes) noexcept {
   if (tl_ooc_query_scope) pending_decode_bytes += bytes;
+}
+
+void OocQueryScope::RecordTlcsRead(size_t requested, size_t transferred,
+                                   bool mapped) noexcept {
+  if (!tl_ooc_query_scope) return;
+  pending_tlcs.requested += requested;
+  if (mapped) pending_tlcs.mapped += requested;
+  if (transferred) {
+    pending_tlcs.transferred += transferred;
+    ++pending_tlcs.calls;
+  }
 }
 
 void OocQueryScope::RecordCopy(size_t bytes, bool materialized) noexcept {

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -34,6 +35,7 @@
 #include "common/platform/endian.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/serdes.hpp"
@@ -1276,59 +1278,85 @@ struct StreamReader {
   uint64_t fsize{0};
   bool record_raw_read{false};
   std::vector<uint8_t>* scratch{nullptr};
-  uint64_t slab_off{0};
-  std::vector<uint8_t> slab{};
+  struct Span {
+    uint64_t off, end;
+    size_t buffer_offset;
+  };
+  struct ReadWindows {
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant;
+    ProcessMemoryCharge charge;
+    std::unique_ptr<Span[]> spans;
+    std::unique_ptr<uint8_t[]> data;
+    size_t count{};
 
-  // Lean proofs:
-  //   lean/TinylambOpt/QuotientFusion.lean (direct_projection_read)
-  //   lean/TinylambOpt/ResearchProofs/StorageExecution/GatherPlansA.lean
-  //     (Contiguous.LeastCost, Sector.LeastCost)
-  void TryPrefetchWindow(const BlkDir& blk, std::span<const slot_t> cols,
-                         std::span<const uint8_t> skip_data_cols = {}) {
-    if (mmap != nullptr && mmap->IsValid()) {
-      return;
+    bool Reserve(size_t bytes) {
+      return grant ? grant->Reserve(bytes) : charge.TryAdd(bytes);
     }
-    constexpr uint64_t kMaxGap = 64ULL << 10, kMaxWindow = 2ULL << 20;
-    struct Span {
-      uint64_t off, end;
-    };
-    std::vector<Span> sp;
-    auto push = [&](uint64_t o, uint64_t s) {
-      if (s > 0 && InWindow(o, s, fsize)) {
-        sp.push_back({o, o + s});
+  };
+  std::optional<ReadWindows> windows;
+
+  // A distant stream or an oversized payload must not prevent independent
+  // nearby columns sharing a read. See GatherPlansA.lean
+  // (Contiguous.LeastCost).
+  Status TryPrefetchWindows(const BlkDir& blk, std::span<const slot_t> cols,
+                            std::span<const size_t> misses,
+                            const auto& lengths_only) {
+    constexpr size_t kMaxGap = 64U << 10, kMaxBuffer = 2U << 20;
+    if (misses.empty() || misses.size() > kMaxBuffer / (3 * sizeof(Span)))
+      return Status::kSuccess;
+    ReadWindows plan;
+    for (auto* scope = OocQueryScope::CurrentScope(); scope;
+         scope = scope->PrevScope()) {
+      if (auto* grant = scope->Grant(); grant && !grant->Unlimited()) {
+        plan.grant.emplace(grant, 0);
+        break;
       }
+    }
+    const size_t capacity = 3 * misses.size();
+    if (!plan.Reserve(capacity * sizeof(Span))) return Status::kSuccess;
+    plan.spans.reset(new (std::nothrow) Span[capacity]);
+    if (!plan.spans) return Status::kSuccess;
+    size_t n = 0;
+    auto push = [&](uint64_t o, uint64_t sz) {
+      if (sz && sz <= kMaxBuffer && InWindow(o, sz, fsize))
+        plan.spans[n++] = {o, o + sz, 0};
     };
-    for (size_t i = 0; i < cols.size(); ++i) {
+    for (size_t i : misses) {
       const auto& m = blk.columns[cols[i]];
       push(m.nulls_offset, m.nulls_size);
-      if (i >= skip_data_cols.size() || skip_data_cols[i] == 0) {
+      if (!lengths_only(i)) {
         push(m.data_offset, m.data_size);
         push(m.aux_offset, m.aux_size);
       }
     }
-    if (sp.empty()) {
-      return;
-    }
+    std::span<Span> sp(plan.spans.get(), n);
     std::ranges::sort(sp, {}, &Span::off);
-    const uint64_t lo = sp.front().off;
-    uint64_t hi = sp.front().end;
-    for (size_t i = 1; i < sp.size(); ++i) {
-      if ((sp[i].off > hi && sp[i].off - hi > kMaxGap) ||
-          sp[i].end - lo > kMaxWindow) {
-        return;
+    size_t bytes = 0;
+    for (size_t i = 0; i < n;) {
+      const size_t first = i;
+      Span window = sp[i++];
+      while (i < n && sp[i].end - window.off <= kMaxBuffer - bytes &&
+             (sp[i].off <= window.end || sp[i].off - window.end <= kMaxGap)) {
+        window.end = std::max(window.end, sp[i++].end);
       }
-      hi = std::max(hi, sp[i].end);
+      if (i == first + 1 || window.end - window.off > kMaxBuffer - bytes)
+        continue;
+      window.buffer_offset = bytes;
+      bytes += window.end - window.off;
+      sp[plan.count++] = window;
     }
-    const uint64_t len = hi - lo;
-    if (len == 0 || len > kMaxWindow) {
-      return;
+    if (!bytes || !plan.Reserve(bytes)) return Status::kSuccess;
+    plan.data.reset(new (std::nothrow) uint8_t[bytes]);
+    if (!plan.data) return Status::kSuccess;
+    for (const auto& range : sp.first(plan.count)) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      const size_t len = range.end - range.off;
+      RETURN_IF_FAIL(PreadAllFd(fd, plan.data.get() + range.buffer_offset, len,
+                                range.off));
+      OocQueryScope::RecordTlcsRead(0, len, false);
     }
-    slab.resize(len);
-    if (PreadAllFd(fd, slab.data(), len, lo).ok()) {
-      slab_off = lo;
-    } else {
-      slab.clear();
-    }
+    windows.emplace(std::move(plan));
+    return Status::kSuccess;
   }
 
   Status Read(uint64_t off, uint64_t sz, slot_t col, std::vector<uint8_t>* alt,
@@ -1345,12 +1373,21 @@ struct StreamReader {
       RETURN_IF_FAIL(
           Require(InWindow(off, sz, mmap->Size()), "tlcs mmap out of range"));
       *out = {mmap->Data() + off, static_cast<size_t>(sz)};
+      if (record_raw_read) OocQueryScope::RecordTlcsRead(sz, 0, true);
       return Status::kSuccess;
     }
-    if (!slab.empty() && off >= slab_off &&
-        InWindow(off - slab_off, sz, slab.size())) {
-      *out = {slab.data() + (off - slab_off), static_cast<size_t>(sz)};
-      return Status::kSuccess;
+    if (windows) {
+      const std::span<const Span> ranges(windows->spans.get(), windows->count);
+      auto next = std::ranges::upper_bound(ranges, off, {}, &Span::off);
+      if (next != ranges.begin()) {
+        const auto& range = *std::prev(next);
+        if (InWindow(off - range.off, sz, range.end - range.off)) {
+          *out = {windows->data.get() + range.buffer_offset + (off - range.off),
+                  static_cast<size_t>(sz)};
+          if (record_raw_read) OocQueryScope::RecordTlcsRead(sz, 0, false);
+          return Status::kSuccess;
+        }
+      }
     }
     std::vector<uint8_t>* buf = alt != nullptr ? alt : scratch;
     if (sz > buf->max_size()) {
@@ -1358,6 +1395,7 @@ struct StreamReader {
     }
     buf->resize(static_cast<size_t>(sz));
     RETURN_IF_FAIL(PreadAllFd(fd, buf->data(), static_cast<size_t>(sz), off));
+    if (record_raw_read) OocQueryScope::RecordTlcsRead(sz, sz, false);
     *out = *buf;
     return Status::kSuccess;
   }
@@ -3784,15 +3822,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ") ==
           nullptr &&
       misses.size() > 1) {
-    std::vector<slot_t> miss_cids;
-    std::vector<uint8_t> miss_skip;
-    miss_cids.reserve(misses.size());
-    miss_skip.reserve(misses.size());
-    for (size_t idx : misses) {
-      miss_cids.push_back(column_ids[idx]);
-      miss_skip.push_back(is_len_only(idx) ? uint8_t{1} : uint8_t{0});
-    }
-    sr.TryPrefetchWindow(blk, miss_cids, miss_skip);
+    RETURN_IF_FAIL(sr.TryPrefetchWindows(blk, column_ids, misses, is_len_only));
   }
 
   for (size_t idx : misses) {

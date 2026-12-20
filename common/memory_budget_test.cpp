@@ -14,6 +14,7 @@
 #endif
 
 #include "common/incarnation.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/spill/spill_store.hpp"
 #include "gtest/gtest.h"
@@ -321,6 +322,50 @@ TEST(MemoryBudgetTest, FaultInjectionAndQueryTelemetryScope) {
 
   b.ResetTestKnobs();
   b.ResetForTest(0);
+}
+
+TEST(MemoryBudgetTest, TlcsReadCountsTransfersAndViewsInTheirOwnStage) {
+  OocQueryMetrics query, scan, mapped;
+  OocQueryScope::RecordTlcsRead(7, 7, false);
+
+  {
+    OocQueryScope outer(&query);
+    {
+      OocQueryScope stage(&scan);
+      OocQueryScope::RecordTlcsRead(0, 4096, false);
+      const auto prefetched = scan.Snapshot();
+      EXPECT_EQ(prefetched.tlcs_requested_bytes, 0U);
+      EXPECT_EQ(prefetched.tlcs_pread_calls, 1U);
+      EXPECT_EQ(prefetched.tlcs_pread_bytes, 4096U);
+      ASSERT_TRUE(RunParallelTasks(4, [&](size_t) {
+                    OocQueryScope worker(&query);
+                    OocQueryScope::RecordTlcsRead(256, 0, false);
+                  }).ok());
+      OocQueryScope::RecordTlcsRead(100, 63, false);
+      OocQueryScope::RecordTlcsRead(0, 0, false);
+    }
+    {
+      OocQueryScope stage(&mapped);
+      OocQueryScope::RecordTlcsRead(512, 0, true);
+    }
+  }
+  OocQueryScope::RecordTlcsRead(10, 0, true);
+
+  const auto read = scan.Snapshot();
+  EXPECT_EQ(read.tlcs_requested_bytes, 1124U);
+  EXPECT_EQ(read.tlcs_pread_bytes, 4159U);
+  EXPECT_EQ(read.tlcs_pread_calls, 2U);
+  EXPECT_EQ(read.tlcs_mapped_bytes, 0U);
+  const auto view = mapped.Snapshot();
+  EXPECT_EQ(view.tlcs_requested_bytes, 512U);
+  EXPECT_EQ(view.tlcs_mapped_bytes, 512U);
+  EXPECT_EQ(view.tlcs_pread_bytes, 0U);
+  EXPECT_EQ(view.tlcs_pread_calls, 0U);
+  const auto all = query.Snapshot();
+  EXPECT_EQ(all.tlcs_requested_bytes, 1636U);
+  EXPECT_EQ(all.tlcs_pread_bytes, 4159U);
+  EXPECT_EQ(all.tlcs_pread_calls, 2U);
+  EXPECT_EQ(all.tlcs_mapped_bytes, 512U);
 }
 
 TEST(MemoryBudgetTest, OverReleaseClampsToPoolWithoutCorruptingTotalUsed) {

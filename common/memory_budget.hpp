@@ -52,6 +52,10 @@ struct OocTelemetrySnapshot {
   uint64_t copied_bytes{0};
   uint64_t materialized_bytes{0};
   uint64_t decoded_bytes{0};
+  uint64_t tlcs_requested_bytes{0};
+  uint64_t tlcs_pread_bytes{0};
+  uint64_t tlcs_pread_calls{0};
+  uint64_t tlcs_mapped_bytes{0};
   uint64_t row_conversions{0};
   uint64_t serial_work_ns{0};
   uint64_t barrier_wait_ns{0};
@@ -72,6 +76,10 @@ struct OocQueryMetrics {
   std::atomic<uint64_t> copied_bytes{0};
   std::atomic<uint64_t> materialized_bytes{0};
   std::atomic<uint64_t> decoded_bytes{0};
+  std::atomic<uint64_t> tlcs_requested_bytes{0};
+  std::atomic<uint64_t> tlcs_pread_bytes{0};
+  std::atomic<uint64_t> tlcs_pread_calls{0};
+  std::atomic<uint64_t> tlcs_mapped_bytes{0};
   std::atomic<uint64_t> row_conversions{0};
   std::atomic<uint64_t> serial_work_ns{0};
   std::atomic<uint64_t> barrier_wait_ns{0};
@@ -111,6 +119,11 @@ class OocQueryScope {
   // Materialization is the subset of copies that resolves a row map.
   static void RecordCopy(size_t bytes, bool materialized) noexcept;
   static void RecordDecode(size_t bytes) noexcept;
+  // Logical bytes consumed from TLCS and bytes returned by one pread.
+  // Prefetch transfers without consuming. Slab and mmap views consume
+  // without a transfer. Neither measures physical device traffic.
+  static void RecordTlcsRead(size_t requested, size_t transferred,
+                             bool mapped) noexcept;
   // Records columnar-to-Row conversions (e.g. DataChunk::RowAt).
   static void RecordRowConversion(size_t rows = 1) noexcept;
   // Records time spent in defined serial Combine/Finalize/index-build sections.

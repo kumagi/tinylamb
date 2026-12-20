@@ -186,6 +186,90 @@ TEST(TlcsFileTest, MultiBlockResidentCompactionZoneMapsAndProjection) {
   db->DeleteAll();
 }
 
+TEST(TlcsFileTest, PagedProjectionCoalescesSeparateSpansWithinGrant) {
+  ScopedEnvVar paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+  ScopedEnvVar adaptive("TINYLAMB_DISABLE_ADAPTIVE_TLCS_READ", nullptr);
+  ScopedEnvVar uncompressed("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+  ScopedEnvVar automatic("TINYLAMB_FORCE_SCHEME", nullptr);
+  const Schema schema(
+      "wide", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("gap", ValueType::kInt64), Column("c", ValueType::kInt64),
+               Column("d", ValueType::kInt64)});
+  // Five full-width 80 KiB streams. The unrequested middle stream exceeds
+  // the 64 KiB gap limit, leaving two disjoint pairs even in a single block.
+  constexpr size_t kRows = 10240;
+  auto cell = [](size_t row, size_t col) {
+    return std::bit_cast<int64_t>(SplitMix64(row * 5 + col));
+  };
+  auto db = Database::Create("tlcs_spans_" + RandomString()).MoveValue();
+  {
+    auto ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, schema));
+    for (size_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(
+          table
+              .Insert(ctx.txn_, Row({Value(cell(i, 0)), Value(cell(i, 1)),
+                                     Value(cell(i, 2)), Value(cell(i, 3)),
+                                     Value(cell(i, 4))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "wide"));
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(ctx, "wide"));
+    const auto tlcs = table.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    ASSERT_TRUE(tlcs->IsPaged());
+    ASSERT_FALSE(tlcs->HasResidentMmapForTest());
+    // Request out of file order. Bypass decoded column cache on every pass.
+    constexpr std::array<slot_t, 4> projection{4, 0, 3, 1};
+    constexpr size_t bytes = kRows * sizeof(int64_t) * projection.size();
+    QueryMemoryCoordinator coordinator;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(2U << 20, bytes));
+
+    for (bool full : {false, true, false}) {
+      SCOPED_TRACE(full);
+      QueryMemoryGrant::LocalBatchCache held(&grant, 0);
+      if (full) {
+        ASSERT_TRUE(held.Reserve(grant.GrantedBytes()));
+      }
+      const size_t before = grant.UsedBytes();
+      OocQueryMetrics metrics;
+      TlcsFile::DecodedBlock block;
+
+      {
+        OocQueryScope scope(&metrics, &grant);
+        ASSERT_SUCCESS(tlcs->DecodeBlockColumns(
+            0, projection, schema, &block, /*materialize_dict_ints=*/false));
+      }
+
+      const auto io = metrics.Snapshot();
+      EXPECT_EQ(io.tlcs_requested_bytes, bytes);
+      EXPECT_EQ(io.tlcs_pread_bytes, bytes);
+      EXPECT_EQ(io.tlcs_pread_calls, full ? 4U : 2U);
+      EXPECT_EQ(io.tlcs_mapped_bytes, 0U);
+      EXPECT_EQ(grant.UsedBytes(), before);
+      ASSERT_EQ(block.row_count, kRows);
+      ASSERT_EQ(block.column_ids.size(), projection.size());
+      for (size_t c = 0; c < projection.size(); ++c) {
+        ASSERT_EQ(block.column_ids[c], projection[c]);
+        const auto& values = block.Column(c).int_cells;
+        ASSERT_EQ(values.size(), kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+          ASSERT_EQ(values[i], cell(i, projection[c]))
+              << "row " << i << " column " << c;
+        }
+      }
+    }
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 TEST(TlcsFileTest, ForcedPagedModeCheckpointReopenAndMvccMutations) {
   ScopedEnvVar force_paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
   const std::string prefix = "tlcs_paged_" + RandomString();

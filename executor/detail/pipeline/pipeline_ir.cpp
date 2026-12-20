@@ -2350,6 +2350,11 @@ static void ExplainCompaction(std::ostream& out,
   if (m.materialized_bytes)
     out << " materialized_bytes=" << m.materialized_bytes << "B";
   if (m.decoded_bytes) out << " decoded_bytes=" << m.decoded_bytes << "B";
+  if (m.tlcs_requested_bytes || m.tlcs_pread_bytes)
+    out << " tlcs_requested_bytes=" << m.tlcs_requested_bytes
+        << "B tlcs_pread_bytes=" << m.tlcs_pread_bytes
+        << "B tlcs_pread_calls=" << m.tlcs_pread_calls
+        << " tlcs_mapped_bytes=" << m.tlcs_mapped_bytes << "B";
   if (m.copied_bytes > 0) {
     out << " copied_bytes=" << m.copied_bytes << "B";
   }
@@ -2372,12 +2377,18 @@ void PipelineExecutor::ExplainStageMovement(std::ostream& out) const {
   for (size_t i = 0; i < stages_.size(); ++i) {
     const auto m = stage_metrics_[i].Snapshot();
     if (!(m.spill_bytes || m.row_conversions || m.decoded_bytes ||
-          m.copied_bytes || m.spill_repartition_bytes ||
-          m.max_partition_depth || m.reclaim_calls))
+          m.tlcs_requested_bytes || m.tlcs_pread_bytes || m.copied_bytes ||
+          m.spill_repartition_bytes || m.max_partition_depth ||
+          m.reclaim_calls))
       continue;
     out << " stage_io[" << i << "]{";
     if (m.row_conversions) out << " rows=" << m.row_conversions;
     if (m.decoded_bytes) out << " decoded=" << m.decoded_bytes;
+    if (m.tlcs_requested_bytes || m.tlcs_pread_bytes)
+      out << " tlcs_requested=" << m.tlcs_requested_bytes
+          << " tlcs_pread=" << m.tlcs_pread_bytes
+          << " tlcs_reads=" << m.tlcs_pread_calls
+          << " tlcs_mapped=" << m.tlcs_mapped_bytes;
     if (m.copied_bytes) out << " copied=" << m.copied_bytes;
     if (m.spill_bytes) out << " spill=" << m.spill_bytes;
     if (m.spill_repartition_bytes)
