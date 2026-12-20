@@ -53,7 +53,7 @@ struct RptSolvedEdge {
 
 struct RptGraphSolveOptions {
   // Cap estimated rows for a standalone (non-piggyback) Forward pre-scan.
-  size_t max_standalone_src_rows{262144};
+  size_t max_standalone_src_rows{2097152};
   // Minimum estimated dst/src row ratio required for an unselective source to
   // trigger a Forward pre-scan.
   size_t min_reduction_ratio{2};
@@ -62,7 +62,7 @@ struct RptGraphSolveOptions {
   // Enable Backward pass (top-down from LargestRoot to child nodes).
   bool enable_backward{true};
   // Cap estimated rows of a Backward transfer source scan.
-  size_t max_backward_src_rows{262144};
+  size_t max_backward_src_rows{2097152};
   // Minimum estimated rows of a Backward transfer destination node.
   size_t min_backward_dst_rows{1024};
 };

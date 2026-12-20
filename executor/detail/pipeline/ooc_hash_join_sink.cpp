@@ -5046,13 +5046,13 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
       FreeContainer(col.str_keys);
       return false;
     }
-    std::string folded = FoldCaseForCollation(sv);
-    if (!col.str_keys.contains(folded)) {
-      if (!ReserveWorkerBytes(&w, folded.capacity() + 48)) {
+    std::string key_str(sv);
+    if (!col.str_keys.contains(key_str)) {
+      if (!ReserveWorkerBytes(&w, key_str.capacity() + 48)) {
         SpillWorkerExactSets(&w);
         return false;
       }
-      col.str_keys.insert(std::move(folded));
+      col.str_keys.insert(std::move(key_str));
     }
     return true;
   };
