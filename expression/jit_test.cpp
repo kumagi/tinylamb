@@ -302,6 +302,103 @@ TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {
   }
 }
 
+TEST(JitTest, PassingRowsLinkPhysicalDefinitionsAndRecheckBindings) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const LambScalar filter{{{kInput, 0},
+                           {kInput, 1},
+                           {kBinary, 0, 1, Op::kMultiply},
+                           {kLiteral, 0},
+                           {kBinary, 2, 3, Op::kGreaterThan}}};
+  const LambScalar project{{{kInput, 0},
+                            {kBinary, 0, 0, Op::kMultiply},
+                            {kLiteral, 0},
+                            {kBinary, 1, 2, Op::kAdd}},
+                           {1, 3}};
+  const LambScalar* programs[] = {&project};
+  const size_t predicate[] = {5, 5}, same[] = {5}, other[] = {8};
+  const std::span<const size_t> columns[] = {predicate, same};
+  const std::span<const size_t> separate[] = {predicate, other};
+  const auto links = filter.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0], (std::vector<uint32_t>{1, 3, 0, 0}));
+  const auto disjoint = filter.LinkPassingRows(programs, separate);
+  ASSERT_TRUE(disjoint);
+  EXPECT_EQ(disjoint->sources[0], (std::vector<uint32_t>{0, 0, 0, 0}));
+  EXPECT_FALSE(filter.LinkPassingRows(programs, std::span(columns).first(1)));
+  const std::span<const size_t> wrong[] = {same, same};
+  EXPECT_FALSE(filter.LinkPassingRows(programs, wrong));
+  if (!JitInt64Kernels::Available()) return;
+  auto shared = JitInt64Kernels::CompileStage(programs, &filter, columns);
+  auto independent = JitInt64Kernels::CompileStage(programs, &filter, separate);
+  ASSERT_TRUE(shared);
+  ASSERT_TRUE(independent);
+  const int64_t data[] = {2, 3, INT64_MAX}, other_data[] = {INT64_MAX, 4, 1};
+  const uint64_t missing = 4;
+  LambScalar::Input inputs[] = {{data, &missing}, {data, &missing}};
+  LambScalar::Input view = inputs[0];
+  int64_t threshold = 5, add = 42;
+  int64_t values[2][4]{};
+  uint8_t nulls[2][4]{};
+  const LambScalar::Output outputs[] = {
+      {&view, &add, values[0], nulls[0]},
+      {nullptr, nullptr, values[1], nulls[1]}};
+  const uint32_t selection[] = {1, 0, 2, 1};
+  uint32_t rows[4]{};
+  auto run = [&](const auto& kernel) {
+    return kernel->RunStage(outputs, selection, 4, inputs, &threshold, rows);
+  };
+
+  ASSERT_EQ(run(shared), 2U);
+  EXPECT_EQ(rows[0], 0U);
+  EXPECT_EQ(rows[1], 3U);
+  EXPECT_EQ(values[0][0], 9);
+  EXPECT_EQ(values[1][1], 51);
+  view.nulls = nullptr;
+  EXPECT_EQ(run(shared), UINT64_MAX);
+  view = {other_data, &missing};
+  EXPECT_EQ(run(shared), UINT64_MAX);
+  ASSERT_EQ(run(independent), 2U);
+  EXPECT_EQ(values[1][0], 58);
+  inputs[1] = view;
+  EXPECT_EQ(run(shared), UINT64_MAX);
+  inputs[0] = inputs[1] = view = {data, &missing};
+  add = -1;
+  threshold = 3;
+  ASSERT_EQ(run(shared), 3U);
+  EXPECT_EQ(values[1][1], 3);
+}
+
+TEST(JitTest, RecoveredFilterErrorsCannotSupplyProjectionValues) {
+  using enum LambScalar::Kind;
+  const LambScalar project{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kMinus}}};
+  auto filter = project;
+  filter.code.emplace_back(kIsError, 1);
+  const LambScalar* programs[] = {&project};
+  const size_t col[] = {7};
+  const std::span<const size_t> columns[] = {col, col};
+  const auto links = filter.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  EXPECT_EQ(links->sources[0], (std::vector<uint32_t>{1, 0}));
+  if (!JitInt64Kernels::Available()) return;
+  auto kernel = JitInt64Kernels::CompileStage(programs, &filter, columns);
+  ASSERT_TRUE(kernel);
+  const int64_t input[] = {1, INT64_MIN};
+  const LambScalar::Input view{input, nullptr};
+  int64_t values[2]{};
+  uint8_t nulls[2]{};
+  uint32_t rows[2]{};
+
+  EXPECT_EQ(kernel->RunStage(&view, nullptr, nullptr, 1, values, nulls, &view,
+                             nullptr, rows),
+            0U);
+  EXPECT_EQ(kernel->RunStage(&view, nullptr, nullptr, 2, values, nulls, &view,
+                             nullptr, rows),
+            UINT64_MAX);
+}
+
 TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

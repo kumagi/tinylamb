@@ -379,4 +379,71 @@ theorem shared_replay (err : Nat → Nat → Option E) (passed remaining : List 
 
 end ProjectionReplay
 
+/-! ## LN-08. Passing filter definitions and their use in projections.
+
+Unroll a linked DAG root to its dependency tree. A leaf names a physical
+column, never a query literal. The operation label includes the type, arity
+and function (including the cast mode). V includes SQL NULL. -/
+namespace PassingRows
+
+inductive Expr (Op : Type) where
+  | input (column : Nat)
+  | unary (op : Op) (child : Expr Op)
+  | binary (op : Op) (left right : Expr Op)
+
+variable {Op V E R : Type}
+
+def eval (read : Nat → V) (one : Op → V → Except E V)
+    (two : Op → V → V → Except E V) : Expr Op → Except E V
+  | .input col => .ok (read col)
+  | .unary op child => (eval read one two child).bind (one op)
+  | .binary op left right => (eval read one two left).bind fun l =>
+    (eval read one two right).bind (two op l)
+
+def aliases (a b : Nat → V) : Expr Op → Prop
+  | .input col => a col = b col
+  | .unary _ child => aliases a b child
+  | .binary _ left right => aliases a b left ∧ aliases a b right
+
+theorem linked (a b : Nat → V) (one : Op → V → Except E V)
+    (two : Op → V → V → Except E V) (expr : Expr Op)
+    (same : aliases a b expr) : eval a one two expr = eval b one two expr := by
+  induction expr with
+  | input col => exact congrArg Except.ok same
+  | unary op child ih => simp only [eval, ih same]
+  | binary op left right ihl ihr =>
+    rw [aliases] at same
+    simp only [eval, ihl same.1, ihr same.2]
+
+/-- Rejected or failed lanes never demand the projection. -/
+def project (keep : Except E Bool) (value : Except E V)
+    (emit : V → Except E R) : Except E (Option R) :=
+  keep.bind fun accepted =>
+    if accepted then value.bind fun v => (emit v).map some else .ok none
+
+/-- Code generation may take the filter's SSA value without repeating the
+checked operation only when filter success guarantees its validity. -/
+theorem reuse (a b : Nat → V) (one : Op → V → Except E V)
+    (two : Op → V → V → Except E V) (expr : Expr Op)
+    (same : aliases a b expr) (keep : Except E Bool) (v : V)
+    (dominates : keep = .ok true → eval a one two expr = .ok v)
+    (emit : V → Except E R) :
+    project keep (.ok v) emit = project keep (eval b one two expr) emit := by
+  cases keep with
+  | error => rfl
+  | ok accepted =>
+    cases accepted with
+    | false => rfl
+    | true => rw [← linked a b one two expr same, dominates rfl]
+
+/-- ISERROR can accept a failing computation. Reusing its placeholder as
+a successful value would erase the projection's observable error. -/
+theorem caught_failure :
+    project (.ok true : Except Nat Bool) (.error 7 : Except Nat Nat) Except.ok =
+      .error 7 ∧
+    project (.ok true : Except Nat Bool) (.ok 0 : Except Nat Nat) Except.ok =
+      .ok (some 0) := ⟨rfl, rfl⟩
+
+end PassingRows
+
 end TinylambOpt.FirstErrorBallot

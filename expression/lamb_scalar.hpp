@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <compare>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -80,7 +83,7 @@ struct LambScalar {
     // Ternary calls end with the third operand, as kSelect does.
     // A shared second operand can have ID zero or precede the first.
     uint8_t arity{};
-    bool operator==(const Inst&) const = default;
+    auto operator<=>(const Inst&) const = default;
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
       if (kind == Kind::kLiteral || kind == Kind::kInSet)
@@ -505,6 +508,73 @@ struct LambScalar {
       result.query |= inst.Binding() == BindingScope::kQuery;
     }
     return result;
+  }
+  // Columns are physical ordinals in one input batch, filter first. Link
+  // only definitions that must have succeeded on every passing lane.
+  struct Dominance {
+    struct Alias {
+      size_t frame;
+      uint32_t slot, filter_slot;
+    };
+    // Zero means evaluate locally. Otherwise one plus a filter definition ID.
+    std::vector<std::vector<uint32_t>> sources;
+    std::vector<Alias> aliases;
+  };
+  using Columns = std::span<const std::span<const size_t>>;
+  [[nodiscard]] std::optional<Dominance> LinkPassingRows(
+      std::span<const LambScalar* const> projections, Columns columns) const {
+    if (columns.size() != projections.size() + 1 || !Valid() ||
+        !IsPredicate() || !outputs.empty())
+      return {};
+    Dominance links;
+    std::map<std::pair<Inst, size_t>, uint32_t> defs;
+    const bool eager = !HasShortCircuit();
+    for (size_t frame = 0; frame < columns.size(); ++frame) {
+      const auto* program = frame ? projections[frame - 1] : this;
+      if (!program || (frame && !program->Valid())) return {};
+      std::vector<uint32_t> ids(program->code.size());
+      size_t slots = 0;
+      for (uint32_t id = 0; id < ids.size(); ++id) {
+        auto inst = program->code[id];
+        using enum Kind;
+        size_t column = 0;
+        if (inst.kind == kInput) {
+          if (slots == columns[frame].size()) return {};
+          column = columns[frame][slots++];
+          inst.lhs = 0;
+        }
+        if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDouble)
+          continue;
+        if (inst.kind != kInput) {
+          if (!eager) continue;
+          const bool binary = inst.kind == kBinary && !Predicate(inst);
+          const bool call = inst.kind == kCallBuiltin && inst.arity <= 2;
+          if (!binary && !call && !EagerNumericUnary(inst)) continue;
+          if (!ids[inst.lhs]) continue;
+          inst.lhs = ids[inst.lhs] - 1;
+          if (binary || (call && inst.arity == 2)) {
+            if (!ids[inst.rhs]) continue;
+            inst.rhs = ids[inst.rhs] - 1;
+          }
+        }
+        const auto key = std::pair{inst, column};
+        if (!frame) {
+          auto [it, fresh] = defs.try_emplace(key, id + 1);
+          ids[id] = it->second;
+          if (fresh) continue;
+        } else {
+          auto it = defs.find(key);
+          if (it == defs.end()) continue;
+          ids[id] = it->second;
+        }
+        if (inst.kind == kInput)
+          links.aliases.push_back(
+              {frame, program->code[id].lhs, code[ids[id] - 1].lhs});
+      }
+      if (slots != columns[frame].size()) return {};
+      if (frame) links.sources.push_back(std::move(ids));
+    }
+    return links;
   }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;

@@ -4921,17 +4921,21 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   // Workers share the standalone kernel. An adjacent filter owns its
   // fused binding and may be paired with a different projection on replay.
   auto compile = [&] {
-    if (projection.dag)
-      return JitInt64Kernels::CompileStage(
-          projection.dag->stage.program,
-          stage ? &stage->stage.program : nullptr);
     std::vector<const LambScalar*> programs;
-    programs.reserve(maps);
-    for (const auto& binding : projection.outputs)
-      if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
-        programs.push_back(&item->stage.program);
+    std::vector<std::span<const size_t>> columns;
+    if (stage) columns.emplace_back(stage->stage.inputs);
+    auto append = [&](const LambProjectionStage::Item& item) {
+      programs.push_back(&item.program);
+      if (stage) columns.emplace_back(item.inputs);
+    };
+    if (projection.dag)
+      append(projection.dag->stage);
+    else
+      for (const auto& binding : projection.outputs)
+        if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
+          append(item->stage);
     return JitInt64Kernels::CompileStage(
-        programs, stage ? &stage->stage.program : nullptr);
+        programs, stage ? &stage->stage.program : nullptr, columns);
   };
   if (filter) {
     if (filter->fused_project_.lock() != compiled_) {

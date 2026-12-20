@@ -629,6 +629,58 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
   EXPECT_FALSE(graph.Valid());
 }
 
+TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
+  if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
+      JitDefaultThresholdRows() > 1000000)
+    GTEST_SKIP();
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto multiply = [] {
+    return BinaryExpressionExp(ColumnValueExp("t.a"), kMultiply,
+                               ColumnValueExp("t.b"));
+  };
+  auto predicate =
+      BinaryExpressionExp(multiply(), kGreaterThan, ConstantValueExp(Value(0)));
+  std::vector<NamedExpression> outputs{
+      {"product", multiply()},
+      {"next",
+       BinaryExpressionExp(multiply(), kAdd, ConstantValueExp(Value(1)))}};
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(2), Value(3)})});
+  auto filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 1U);
+  ASSERT_EQ(stage->items[0].program.outputs.size(), 2U);
+  FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
+                  FilterOp::Estimate{*stage->filter_origin, 4, 2});
+  ProjectOp project(outputs, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk warm(schema), input(schema), out;
+  bool exhausted = false;
+  for (size_t i = 0; i < kDefaultVectorSize; ++i)
+    warm.Append(Row({Value(2), Value(3)}));
+  for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+    ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+  input.Append(Row({Value(), Value(8)}));
+  input.Append(Row({Value(-3), Value(-4)}));
+  input.Append(Row({Value(0), Value(8)}));
+  input.SetSelection(std::array<uint32_t, 4>{1, 0, 2, 1});
+
+  ASSIGN_OR_ASSERT_FAIL(bool, ran,
+                        select.TrySelectProject(&ctx, input, project, &out));
+
+  ASSERT_TRUE(ran);
+  ASSERT_EQ(out.Size(), 2U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(12), Value(13)}));
+  EXPECT_EQ(out.RowAt(1), out.RowAt(0));
+  EXPECT_EQ(select.FusedJitBatches(), 1U);
+}
+
 TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
   const Schema schema(

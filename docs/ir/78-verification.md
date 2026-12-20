@@ -87,6 +87,12 @@
 
 `fresh_row` と `share_columns` は同一行内と出力間で重複する定義 ID を初出だけ残しても、最初の SQL エラーが変わらないことを示す。`shared_replay` で共有後の命令列で最初に失敗した行からの列順再実行と、共有前の全行評価が同じエラーを返すことを示した。同じ ID の計算は各論理行で同じ成功・失敗を返すと仮定する。C++ のキーから ID を割り当てる処理、値の同一性、マスク、SAFE の意味、揮発性、外部状態、致命的失敗はこの定理では検証していない。
 
+### LN-08 の先行検証　通過行での定義共有
+
+[PassingRows](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `linked` は、物理列を葉に持つ同じ演算木で、参照する全列の値が一致すれば、決定的な単項・二項演算の値とエラーが一致することを示す。`reuse` は通過時にその計算が成功していると仮定し、通過行での置換が射影の結果を保つことを示す。`caught_failure` は ISERROR が通過させた失敗の仮値を使う反例。C++ の対応表生成、各演算の実装とポインタの寿命は定理の対象外。
+
+`JitTest.PassingRowsLinkPhysicalDefinitionsAndRecheckBindings` で同一列の二乗と独立した列の二乗を比較した。選択あり・なしの両ループを含む生成 IR で `llvm.smul.with.overflow` の呼出箇所は、最適化前・後とも独立列で 4、共有時に 2。`RecoveredFilterErrorsCannotSupplyProjectionValues` は回復した演算を再利用しないことを検査する。
+
 ### W0 で固定する数値回帰
 
 - `M = INT64_MAX` とする。`[M, 1, -1]` の SUM は M になる。64 bit で失った値を後から拡幅する実装を拒否する。

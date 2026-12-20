@@ -128,7 +128,7 @@ class JitInt64Kernels {
       const LambScalar& program, const LambScalar* filter = nullptr);
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
-      const LambScalar* filter = nullptr);
+      const LambScalar* filter = nullptr, LambScalar::Columns columns = {});
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.

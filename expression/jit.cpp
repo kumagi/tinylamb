@@ -472,7 +472,9 @@ struct JitInt64Kernels::Impl {
   static OptK Compile(span<const LambScalar* const> programs,
                       const LambScalar* filter,
                       span<const JitPackedLayout> layouts,
-                      span<const uint8_t> input_columns);
+                      span<const uint8_t> input_columns,
+                      LambScalar::Columns columns = {});
+  vector<LambScalar::Dominance::Alias> aliases;
   StageFn stage{};
   PackedFn packed_selection{};
   array<JitPackedLayout, kMaxJitCols> layouts{};
@@ -649,7 +651,8 @@ class CodegenBuilder {
   }
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
-                 span<const uint8_t> input_columns);
+                 span<const uint8_t> input_columns,
+                 const LambScalar::Dominance& links);
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -700,8 +703,9 @@ OptK JitInt64Kernels::CompileStage(const LambScalar& program,
   return CompileStage(programs, filter);
 }
 OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
-                                   const LambScalar* filter) {
-  return Impl::Compile(programs, filter, {}, {});
+                                   const LambScalar* filter,
+                                   LambScalar::Columns columns) {
+  return Impl::Compile(programs, filter, {}, {}, columns);
 }
 OptK JitInt64Kernels::CompilePackedSelection(
     const LambScalar& predicate, span<const JitPackedLayout> layouts,
@@ -736,14 +740,15 @@ OptK JitInt64Kernels::CompilePackedSelection(
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
                                     const LambScalar*,
                                     span<const JitPackedLayout>,
-                                    span<const uint8_t>) {
+                                    span<const uint8_t>, LambScalar::Columns) {
   return std::nullopt;
 }
 #else
 OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                                     const LambScalar* filter,
                                     span<const JitPackedLayout> layouts,
-                                    span<const uint8_t> input_columns) {
+                                    span<const uint8_t> input_columns,
+                                    LambScalar::Columns columns) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
@@ -783,6 +788,9 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
       key.append(reinterpret_cast<const char*>(&inst.rhs), sizeof(inst.rhs));
     }
   };
+  const size_t program_count = programs.size();
+  key.append(reinterpret_cast<const char*>(&program_count),
+             sizeof(program_count));
   append(filter);
   for (auto col : input_columns) key.push_back(static_cast<char>(col));
   for (const auto* program : programs) {
@@ -791,6 +799,26 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
       return std::nullopt;
     needs_arena |= program->NeedsArena();
     append(program);
+  }
+  LambScalar::Dominance links;
+  if (!columns.empty()) {
+    if (!filter || programs.empty()) return std::nullopt;
+    auto result = filter->LinkPassingRows(programs, columns);
+    if (!result) return std::nullopt;
+    links = std::move(*result);
+  }
+  // Encode links, never column addresses. The column IDs may change while
+  // the same equality constraints still hold on a rebound batch.
+  key.push_back(static_cast<char>(!columns.empty()));
+  for (const auto& source : links.sources)
+    for (auto id : source)
+      key.append(reinterpret_cast<const char*>(&id), sizeof(id));
+  for (const auto& alias : links.aliases) {
+    key.append(reinterpret_cast<const char*>(&alias.frame),
+               sizeof(alias.frame));
+    key.append(reinterpret_cast<const char*>(&alias.slot), sizeof(alias.slot));
+    key.append(reinterpret_cast<const char*>(&alias.filter_slot),
+               sizeof(alias.filter_slot));
   }
   // Packed predicates do not receive the stage arena.
   if (needs_arena && !layouts.empty()) return std::nullopt;
@@ -801,8 +829,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         const auto t0 = Clock::now();
         constexpr auto sym = "tinylamb_scalar_stage";
         IrUnit unit(sym);
-        CodegenBuilder(unit).EmitStage(programs, filter, layouts,
-                                       input_columns);
+        CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
+                                       links);
         auto jit = unit.Compile(sym);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
@@ -818,6 +846,11 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         impl->jit = std::move(jit);
         impl->needs_arena = needs_arena;
         if (filter) impl->filter_bindings = filter->RequiredBindings();
+        impl->aliases = std::move(links.aliases);
+        if (!impl->aliases.empty() &&
+            !impl->output_charge.TryAdd(impl->aliases.capacity() *
+                                        sizeof(LambScalar::Dominance::Alias)))
+          return nullptr;
         impl->output_bindings.resize(StageOutputCount(programs));
         if (!impl->output_charge.TryAdd(impl->output_bindings.capacity() *
                                         sizeof(LambScalar::Bindings)))
@@ -912,6 +945,13 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
         !impl_->output_bindings[i].Accepts(outputs[i].inputs,
                                            outputs[i].literals))
       return UINT64_MAX;
+  for (const auto& alias : impl_->aliases) {
+    const auto& source = filter_inputs[alias.filter_slot];
+    const auto& dest = (alias.frame ? outputs[alias.frame - 1].inputs
+                                    : filter_inputs)[alias.slot];
+    if (source.values != dest.values || source.nulls != dest.nulls)
+      return UINT64_MAX;
+  }
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
                       filter_literals, logical_rows, arena);
 }
@@ -2461,7 +2501,8 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                span<const JitPackedLayout> layouts,
-                               span<const uint8_t> input_columns) {
+                               span<const uint8_t> input_columns,
+                               const LambScalar::Dominance& links) {
   const bool packed = !layouts.empty();
   auto* fn =
       packed
@@ -2569,14 +2610,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     columns[i] = {field(u.ptr, 0), field(u.ptr, 1), field(u.ptr, 2),
                   field(u.i64, 3), field(u.i64, 4), field(u.i64, 5)};
   }
+  struct Checked {
+    SsaLane value;
+    Val* failed;
+  };
   auto evaluate = [&](const LambScalar& program, Val* inputs, Val* literals,
                       span<Val* const> invariants, Val* physical,
                       const SsaLane* decoded = nullptr,
-                      Val* invalid_code = nullptr) {
-    struct Checked {
-      SsaLane value;
-      Val* failed;
-    };
+                      Val* invalid_code = nullptr,
+                      span<const Checked> passing = {},
+                      span<const uint32_t> sources = {}) {
     // Numeric DAGs can contain unused checked instructions. They run
     // eagerly in the interpreter, including their error checks.
     Val* eager_error = BFalse(u);
@@ -2622,6 +2665,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     };
     for (const auto& inst : program.code) {
       using enum LambScalar::Kind;
+      if (!sources.empty() && sources[values.size()]) {
+        values.push_back(passing[sources[values.size()] - 1]);
+        continue;
+      }
       SsaLane value;
       Val* failed = BFalse(u);
       switch (inst.kind) {
@@ -3117,12 +3164,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32),
                   fn->getArg(packed ? 3 : 5), cursor[0]);
       };
+      vector<Checked> passing;
       auto project = [&] {
         for (size_t i = 0; i < programs.size(); ++i) {
           const auto& out = bindings[i];
           const auto& program = *programs[i];
-          const auto values = evaluate(program, out.inputs, out.literals,
-                                       out.invariants, physical);
+          const auto values = evaluate(
+              program, out.inputs, out.literals, out.invariants, physical,
+              nullptr, nullptr, passing,
+              links.sources.empty() ? span<const uint32_t>{}
+                                    : span<const uint32_t>{links.sources[i]});
           auto store = [&](size_t id, const Binding& dest) {
             auto result = values[id].value;
             if (LambScalar::SliceInput(program.code[id].type))
@@ -3163,11 +3214,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           decoded[i] = {u.Add(col.base, code), missing};
         }
       }
-      auto test = evaluate(*filter, packed ? nullptr : fn->getArg(3),
-                           filter_literals, filter_invariants, physical,
-                           packed ? decoded.data() : nullptr, invalid_code)
-                      .back()
-                      .value;
+      passing = evaluate(*filter, packed ? nullptr : fn->getArg(3),
+                         filter_literals, filter_invariants, physical,
+                         packed ? decoded.data() : nullptr, invalid_code);
+      auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {
         // Rejected lanes overwrite only the unpublished tail.
