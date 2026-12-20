@@ -714,6 +714,78 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
   }
 }
 
+TEST(HighProgramTest, NullableXorEvaluatesBothOperandsOnActiveLanes) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  auto positive = [](Expression e) {
+    return BinaryExpressionExp(e, kGreaterThan, ConstantValueExp(Value(0)));
+  };
+  const auto a = ColumnValueExp("t.a");
+  const auto quotient = BinaryExpressionExp(ConstantValueExp(Value(1)), kDivide,
+                                            ColumnValueExp("t.d"));
+  const auto exclusive =
+      BinaryExpressionExp(positive(a), kXor, positive(quotient));
+  const auto guard =
+      BinaryExpressionExp(a, kEquals, ConstantValueExp(Value(99)));
+  const auto guarded = BinaryExpressionExp(guard, kOr, exclusive);
+  DataChunk rows(schema);
+  const std::array<Value, 3> inputs{Value(-1), Value(1), Value()};
+  for (const auto& lhs : inputs)
+    for (const auto& rhs : inputs) rows.Append(Row({lhs, rhs}));
+
+  for (const auto& predicate : {exclusive, guarded}) {
+    LambProjectionStage::Bound bound{};
+    auto stage = LambFilterStage::Match(predicate, schema, &bound.literals);
+    ASSERT_TRUE(stage);
+    bound.stage = *stage->predicate;
+    ASSERT_TRUE(bound.stage.program.IsPredicate());
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                            bound.Evaluate(rows, schema, &attempted));
+
+      EXPECT_EQ(attempted, jit);
+      for (size_t i = 0; i < rows.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              predicate->TryEvaluate(rows.RowAt(i), schema));
+        const Value actual = flags.ValueAt(i);
+        ASSERT_EQ(actual.IsNull(), i / 3 == 2 || i % 3 == 2) << i;
+        ASSERT_EQ(actual.IsNull(), expected.IsNull()) << i;
+        if (!actual.IsNull()) {
+          EXPECT_EQ(actual.Truthy(), i / 3 != i % 3) << i;
+          EXPECT_EQ(actual, expected) << i;
+        }
+      }
+      // Neither FALSE, TRUE nor NULL can suppress XOR's right operand.
+      for (const auto& lhs : inputs) {
+        DataChunk bad(schema);
+        bad.Append(Row({lhs, Value(0)}));
+        const auto ast = predicate->TryEvaluate(bad.RowAt(0), schema);
+        const auto result = bound.Evaluate(bad, schema, &attempted);
+
+        ASSERT_EQ(ast.GetStatus().GetCode(), StatusCode::kIsInfinity);
+        EXPECT_EQ(result.GetStatus().GetCode(), ast.GetStatus().GetCode());
+        EXPECT_EQ(attempted, jit);
+      }
+      if (predicate == guarded) {
+        DataChunk skipped(schema);
+        skipped.Append(Row({Value(99), Value(0)}));
+        ASSIGN_OR_ASSERT_FAIL(ColumnVector, pass,
+                              bound.Evaluate(skipped, schema, &attempted));
+
+        EXPECT_TRUE(pass.ValueAt(0).Truthy());
+        EXPECT_EQ(attempted, jit);
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, SkippedLogicalParentCanShortCircuitItsParent) {
   using enum BinaryOperation;
   const Schema schema("t", {Column("a", ValueType::kInt64)});

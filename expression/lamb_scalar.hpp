@@ -82,6 +82,10 @@ struct LambScalar {
   [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
     return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
   }
+  // XOR consumes two predicates but never guards its right operand.
+  [[nodiscard]] static bool TakesPredicates(BinaryOperation op) noexcept {
+    return IsLogical(op) || op == BinaryOperation::kXor;
+  }
   [[nodiscard]] static bool IsDistinct(BinaryOperation op) noexcept {
     return op == BinaryOperation::kIsDistinctFrom ||
            op == BinaryOperation::kIsNotDistinctFrom;
@@ -104,7 +108,7 @@ struct LambScalar {
              inst.unary != UnaryOperation::kBitwiseNot;
     return inst.kind == Kind::kBinary &&
            (IsComparisonPredicate(inst.op) || IsLike(inst.op) ||
-            IsLogical(inst.op));
+            TakesPredicates(inst.op));
   }
   [[nodiscard]] static bool HandlesError(Kind kind) noexcept {
     return kind == Kind::kIfError || kind == Kind::kIsError ||
@@ -163,13 +167,17 @@ struct LambScalar {
     }
     return false;
   }
-  [[nodiscard]] bool HasShortCircuit() const noexcept {
+  [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
     for (const auto& inst : code)
       if (HandlesError(inst.kind) || inst.kind == Kind::kNullIf ||
           inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
-          (inst.kind == Kind::kBinary && IsLogical(inst.op)))
+          (inst.kind == Kind::kBinary &&
+           (include_xor ? TakesPredicates(inst.op) : IsLogical(inst.op))))
         return true;
     return false;
+  }
+  [[nodiscard]] bool HasShortCircuit() const noexcept {
+    return NeedsPostorder(false);
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
@@ -372,7 +380,7 @@ struct LambScalar {
       return kInt64;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
-    if (IsLogical(op) || op == BinaryOperation::kModulo ||
+    if (TakesPredicates(op) || op == BinaryOperation::kModulo ||
         op == BinaryOperation::kShiftLeft ||
         op == BinaryOperation::kShiftRight) {
       if (lhs != kInt64 || rhs != kInt64) return {};
@@ -391,9 +399,9 @@ struct LambScalar {
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
-    // A short circuit skips a whole right subtree. Require contiguous
-    // postorder for these trees only. Numeric DAGs may still share operands.
-    const bool tree = HasShortCircuit();
+    // A predicate may precede a complete right subtree, even for eager
+    // XOR. Numeric DAGs may still share operands.
+    const bool tree = NeedsPostorder(true);
     auto first = [&](uint32_t node) {
       while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
              code[node].kind == Kind::kUnary ||
@@ -520,8 +528,8 @@ struct LambScalar {
           [[fallthrough]];
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
-              Predicate(code[inst.lhs]) != IsLogical(inst.op) ||
-              Predicate(code[inst.rhs]) != IsLogical(inst.op) ||
+              Predicate(code[inst.lhs]) != TakesPredicates(inst.op) ||
+              Predicate(code[inst.rhs]) != TakesPredicates(inst.op) ||
               (tree &&
                (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)) ||
               BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=
