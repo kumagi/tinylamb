@@ -1804,11 +1804,19 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         // filter covers its own instruction, never a later residual.
         if (!ptss->HasRowFilter()) {
           auto conjuncts = SplitConjuncts(ins.predicate);
-          auto filter =
-              relational_detail::CompileScanFilter(conjuncts, out->schema);
-          auto programs =
-              relational_detail::CompileWorkerFilter(filter, out->schema);
-          if (programs.complete) {
+          // A scalar stage covers the whole filter, including residuals that
+          // the bytecode compiler cannot represent. Keep fixed comparisons
+          // and peeks in both cases. SetRowFilter binds the scan's real slots
+          // and literal values separately for each activation.
+          const bool scalar =
+              LambFilterStage::Match(ins.predicate, out->schema).has_value();
+          auto filter = relational_detail::CompileScanFilter(
+              conjuncts, out->schema, nullptr, /*compile_residual=*/!scalar);
+          relational_detail::WorkerScanFilterPrograms programs;
+          if (!scalar)
+            programs =
+                relational_detail::CompileWorkerFilter(filter, out->schema);
+          if (scalar || programs.complete) {
             ConfigureState(
                 *graph,
                 std::static_pointer_cast<ParallelTableScanSource>(out->source),

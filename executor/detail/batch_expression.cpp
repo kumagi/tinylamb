@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/batch_expression.hpp"
+#include "executor/detail/batch_expression.hpp"
 
 namespace tinylamb {
 
@@ -25,13 +25,24 @@ BatchExpression::BatchExpression(const Expression& expression,
   using Context = BytecodeCompiler::Context;
   if (auto bc = BytecodeCompiler::Compile(
           expression, schema, predicate_ ? Context::kFilter : Context::kValue))
-    code_.emplace<BytecodeProgram>(std::move(*bc));
+    code_ = std::make_shared<const BytecodeProgram>(std::move(*bc));
+}
+
+BatchExpression BatchExpression::CloneForWorker() const {
+  // Share immutable bytecode. Each worker owns its promotion and JIT handles.
+  BatchExpression copy(predicate_);
+  if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
+    copy.code_.emplace<LambProjectionStage::Bound>(
+        stage->stage, stage->literals, std::nullopt);
+  else if (auto* bc = std::get_if<Bytecode>(&code_))
+    copy.code_ = *bc;
+  return copy;
 }
 
 ValueType BatchExpression::ResultType() const {
   if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
     return stage->stage.program.code.back().type;
-  if (auto* bc = std::get_if<BytecodeProgram>(&code_)) return bc->ResultType();
+  if (auto* bc = std::get_if<Bytecode>(&code_)) return (*bc)->ResultType();
   return ValueType::kNull;
 }
 
@@ -42,7 +53,7 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
                                                  size_t& jit_batches) {
   if (Empty()) return Status::kInvalidArgument;
   auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
-  auto* bytecode = std::get_if<BytecodeProgram>(&code_);
+  const auto* bytecode = stage ? nullptr : std::get<Bytecode>(code_).get();
   rows_seen_ += input.Size();
   if (!attempted_ &&
       (rows_seen_ >= threshold ||

@@ -206,11 +206,20 @@ void OocQueryMetrics::RecordOperatorPeakBytes(size_t bytes) noexcept {
   }
 }
 
-void OocQueryMetrics::RecordSpillBytes(size_t bytes) noexcept {
+void OocQueryMetrics::RecordSpillBytes(size_t bytes,
+                                       uint64_t write_ns) noexcept {
   spill_ops.fetch_add(1, kRlx);
   if (bytes > 0) {
     spill_bytes.fetch_add(bytes, kRlx);
   }
+  if (write_ns) spill_write_ns.fetch_add(write_ns, kRlx);
+}
+
+void OocQueryMetrics::RecordSpillRead(size_t bytes, uint64_t read_ns) noexcept {
+  if (!bytes) return;
+  spill_read_ops.fetch_add(1, kRlx);
+  spill_read_bytes.fetch_add(bytes, kRlx);
+  spill_read_ns.fetch_add(read_ns, kRlx);
 }
 
 void OocQueryMetrics::RecordPartitionDepth(uint32_t depth) noexcept {
@@ -247,6 +256,10 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
           .op_peak_bytes = op_peak_bytes.load(kAcq),
           .spill_bytes = spill_bytes.load(kAcq),
           .spill_ops = spill_ops.load(kAcq),
+          .spill_read_bytes = spill_read_bytes.load(kAcq),
+          .spill_read_ops = spill_read_ops.load(kAcq),
+          .spill_read_ns = spill_read_ns.load(kAcq),
+          .spill_write_ns = spill_write_ns.load(kAcq),
           .max_partition_depth = max_partition_depth.load(kAcq),
           .skew_fallbacks = skew_fallbacks.load(kAcq),
           .reclaim_calls = reclaim_calls.load(kAcq),
@@ -543,8 +556,15 @@ void ProcessMemoryBudget::RecordOperatorPeakBytes(size_t bytes) noexcept {
   NotifyTelemetry(telemetry_,
                   [bytes](auto& m) { m.RecordOperatorPeakBytes(bytes); });
 }
-void ProcessMemoryBudget::RecordSpillBytes(size_t bytes) noexcept {
-  NotifyTelemetry(telemetry_, [bytes](auto& m) { m.RecordSpillBytes(bytes); });
+void ProcessMemoryBudget::RecordSpillBytes(size_t bytes,
+                                           uint64_t write_ns) noexcept {
+  NotifyTelemetry(telemetry_,
+                  [&](auto& m) { m.RecordSpillBytes(bytes, write_ns); });
+}
+void ProcessMemoryBudget::RecordSpillRead(size_t bytes,
+                                          uint64_t read_ns) noexcept {
+  NotifyTelemetry(telemetry_,
+                  [&](auto& m) { m.RecordSpillRead(bytes, read_ns); });
 }
 void ProcessMemoryBudget::RecordPartitionDepth(uint32_t depth) noexcept {
   NotifyTelemetry(telemetry_,

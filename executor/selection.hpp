@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-#include "executor/batch_expression.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor_base.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -27,12 +27,17 @@ class Selection : public ExecutorBase {
  public:
   Selection(Expression exp, Schema schema, Executor src,
             size_t jit_threshold_rows = JitDefaultThresholdRows());
+  // Retain the binding but start fresh counters, scratch and promotion state.
+  Selection(const Selection& prototype, Executor src);
   Selection(const Selection&) = delete;
   Selection(Selection&&) = delete;
   Selection& operator=(const Selection&) = delete;
   Selection& operator=(Selection&&) = delete;
   ~Selection() override = default;
 
+  // Logical indices, borrowed until this worker evaluates its next batch.
+  [[nodiscard]] StatusOr<std::span<const uint32_t>> SelectRows(
+      const DataChunk& input);
   // For an owned dense batch, retain payloads and bind matching rows only.
   Status SelectInPlace(DataChunk* input);
   void AppendSelected(const DataChunk& input, DataChunk* destination);
@@ -49,17 +54,11 @@ class Selection : public ExecutorBase {
                          const Expression& predicate, size_t rows_seen,
                          size_t rows_selected, size_t skipped_batches,
                          size_t jit_batches);
-  void RecordEvaluated(size_t seen, size_t selected) noexcept {
-    rows_seen_ += seen;
-    rows_selected_ += selected;
-  }
   [[nodiscard]] size_t SkippedBatches() const { return skipped_batches_; }
   [[nodiscard]] size_t JitBatches() const { return jit_batches_; }
   [[nodiscard]] size_t SimdBatches() const { return simd_batches_; }
 
  private:
-  template <typename Emit>
-  void SelectRows(const DataChunk& input, Emit&& gather_matching);
   void AppendSelectedImpl(const DataChunk& input,
                           std::span<const size_t> projected_cols,
                           bool use_projection, DataChunk* destination);

@@ -32,6 +32,7 @@ CORE_SUITES = {"tpch": 22, "tpcds": 99, "clickbench": 43}
 BI_SUITES = ("costbench", "pbench", "iceberg", "public_bi")
 SUITES = (*CORE_SUITES, *analytics.ALL_FAMILIES, *BI_SUITES)
 DEFAULT_MEMORY_MIB = 24 * 1024
+NO_REFERENCE = "DuckDB reference unavailable"
 
 
 def ports(count):
@@ -373,7 +374,7 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
                         record.setdefault("validation_error", mismatch)
                 if first is None:
                     if name != "duckdb" and query not in answers:
-                        record["validation_error"] = "DuckDB reference unavailable"
+                        record["validation_error"] = NO_REFERENCE
                     first = answer
                     if name == "duckdb":
                         answers[query] = answer
@@ -384,11 +385,10 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
             except Exception as exc:
                 record["error"] = f"{type(exc).__name__}: {exc}"
                 record["failed_trial"] = i
-                if diagnostics:
-                    record["timed_out"] = isinstance(exc, TimeoutError)
-                    # ADBC cancellation can wrap the driver error in TimeoutError.
-                    state = getattr(exc, "sqlstate", None) or getattr(exc.__cause__, "sqlstate", None)
-                    record["sqlstate"] = state if isinstance(state, str) else None
+                record["timed_out"] = isinstance(exc, TimeoutError)
+                # ADBC cancellation can wrap the driver error in TimeoutError.
+                state = getattr(exc, "sqlstate", None) or getattr(exc.__cause__, "sqlstate", None)
+                record["sqlstate"] = state if isinstance(state, str) else None
                 record["failed_elapsed_ms"] = (time.monotonic() - start) * 1000
                 break
             log_trial(output, suite, scale, name, "sample", query=query, trial=i,
@@ -527,14 +527,32 @@ def write_group(output, suite, scale, records, sizes=None, engines=ENGINES):
     if not measures or len(observed) != len(records) or observed != expected:
         raise ValueError(f"{suite} has missing or duplicate engine measurements")
     medians = {name: {} for name in engines}
+    excluded = []
     for record in records:
         if not record["transport"].startswith("adbc-"):
             raise RuntimeError(f"{record['engine']} used {record['transport']} in {suite}")
-        if "error" not in record and "validation_error" not in record:
-            key = record["query"], record.get("mode")
+        key = record["query"], record.get("mode")
+        reasons = []
+        if "error" in record:
+            reasons.append("timeout" if record.get("timed_out") else "execution_error")
+        # An earlier trial may have failed validation before a later error.
+        if "validation_error" in record:
+            reasons.append("reference_unavailable" if record["validation_error"] == NO_REFERENCE
+                           else "validation_error")
+        if not reasons:
             value = record["median_ms"]
             if value is not None and math.isfinite(value) and value > 0:
                 medians[record["engine"]][key] = value
+                continue
+            reasons.append("invalid_median")
+        # Keep SQL, driver messages, answer differences and samples out of the manifest.
+        item = dict(engine=record["engine"], query=key[0], mode=key[1], reasons=reasons)
+        if "failed_trial" in record:
+            item["failed_trial"] = record["failed_trial"]
+        state = record.get("sqlstate")
+        if isinstance(state, str) and re.fullmatch("[A-Z0-9]{5}", state):
+            item["sqlstate"] = state
+        excluded.append(item)
     common = set.intersection(*(set(m) for m in medians.values()))
     all_keys = sorted(measures, key=lambda item: (str(item[0]), "" if item[1] is None else str(item[1])))
     per_engine_ms = {
@@ -556,7 +574,7 @@ def write_group(output, suite, scale, records, sizes=None, engines=ENGINES):
     }
     complete = bool(measures) and len(common) == len(measures)
     summary = dict(suite=suite, scale=scale, measured=len(measures), common=len(common),
-                   complete=complete,
+                   complete=complete, excluded=excluded,
                    totals_seconds={name: math.fsum(m[q] for q in common) / 1000 if common else None
                                    for name, m in medians.items()},
                    complete_totals_seconds={

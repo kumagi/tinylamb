@@ -632,25 +632,6 @@ void DeduplicateDistinctValues(vector<Value>& values,
   }
 }
 
-string InferWindowColumnSqlType(const Column& col) {
-  switch (col.Type()) {
-    case VT::kInt64:
-      return col.IsUnsigned() ? "UINT64" : "INT64";
-    case VT::kDouble:
-      return "FLOAT64";
-    case VT::kVarChar:
-      if (col.IsInterval()) {
-        return "INTERVAL";
-      }
-      return col.GetTextDomain() == TextDomain::kTimestamp ? "TIMESTAMP"
-                                                           : "STRING";
-    case VT::kDate:
-      return "DATE";
-    default:
-      return string(ElementSqlTypeName(col.Type()));
-  }
-}
-
 Status NumericAddValue(Numeric128& acc, const Value& value) {
   const Numeric128 input_num =
       value.type == VT::kNumeric
@@ -1649,17 +1630,11 @@ StatusOr<Value> WindowRuntime::AggregateOverFrame(
     if (fv.empty()) {
       return Value();
     }
-    string elem_type = FirstNonNullSqlType(fv, "");
-    if (elem_type.empty() && !window.args.empty() && window.args[0]) {
-      if (window.args[0]->Type() == TypeTag::kCastExp) {
-        elem_type = window.args[0]->AsCastExpression().TargetTypeName();
-      } else {
-        static const Schema kEmpty;
-        elem_type = InferWindowColumnSqlType(ProjectionExpressionColumn(
-            "", window.args[0], schema != nullptr ? *schema : kEmpty));
-      }
-    }
-    return Value::Array(std::move(fv), elem_type.empty() ? "INT64" : elem_type);
+    static const Schema kEmpty;
+    auto elem_type = ArrayAggElementSqlType(
+        window.args.empty() ? Expression{} : window.args[0],
+        schema != nullptr ? *schema : kEmpty, fv);
+    return Value::Array(std::move(fv), std::move(elem_type));
   }
   if (fn == "LOGICAL_AND" || fn == "LOGICAL_OR") {
     const bool ok = fn == "LOGICAL_AND" ? R::all_of(non_null, Truthy)

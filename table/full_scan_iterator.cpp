@@ -2528,16 +2528,25 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
     };
 
     auto* selection = batch->selection;
-    const auto* key = selection && (count == 0 || selection->applied) && all &&
-                              selection->rows && selection->select
-                          ? ResolveLSTableColumn(bi, selection->column)
-                          : nullptr;
+    std::array<const LSTableColumnBlock*, TypedColumnSelection::kMaxColumns>
+        keys{};
+    size_t resolved = 0;
+    if (selection && (count == 0 || selection->applied) && all &&
+        selection->rows && selection->select &&
+        selection->columns.size() <= keys.size()) {
+      for (auto slot : selection->columns) {
+        auto* key = ResolveLSTableColumn(bi, slot);
+        if (!key) break;
+        keys[resolved++] = key;
+      }
+    }
     if (!status_.ok()) return stop_decode(0, true);
-    if (key) {
+    if (resolved && resolved == selection->columns.size()) {
       auto& rows = *selection->rows;
       rows.clear();
       size_t consumed = take;
-      auto selected = selection->select(*key, r0, consumed, &rows);
+      auto selected = selection->select(std::span(keys).first(resolved), r0,
+                                        consumed, &rows);
       if (!selected.HasValue()) {
         status_ = selected.GetStatus();
         return stop_decode(0, true);

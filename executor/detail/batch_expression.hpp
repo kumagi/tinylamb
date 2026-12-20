@@ -1,7 +1,8 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_EXECUTOR_BATCH_EXPRESSION_HPP
-#define TINYLAMB_EXECUTOR_BATCH_EXPRESSION_HPP
+#ifndef TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP
 
+#include <memory>
 #include <optional>
 #include <variant>
 
@@ -17,6 +18,7 @@ class BatchExpression {
  public:
   BatchExpression(const Expression& expression, const Schema& schema,
                   std::optional<size_t> output = std::nullopt);
+  [[nodiscard]] BatchExpression CloneForWorker() const;
   [[nodiscard]] bool Empty() const {
     return std::holds_alternative<std::monostate>(code_);
   }
@@ -28,8 +30,9 @@ class BatchExpression {
                                                 size_t& jit_batches);
 
  private:
-  std::variant<std::monostate, LambProjectionStage::Bound, BytecodeProgram>
-      code_;
+  explicit BatchExpression(bool predicate) : predicate_(predicate) {}
+  using Bytecode = std::shared_ptr<const BytecodeProgram>;
+  std::variant<std::monostate, LambProjectionStage::Bound, Bytecode> code_;
   std::optional<JitBranchlessProgram> branchless_;
   size_t rows_seen_{};
   bool attempted_{};
@@ -37,4 +40,4 @@ class BatchExpression {
 };
 
 }  // namespace tinylamb
-#endif  // TINYLAMB_EXECUTOR_BATCH_EXPRESSION_HPP
+#endif  // TINYLAMB_EXECUTOR_DETAIL_BATCH_EXPRESSION_HPP

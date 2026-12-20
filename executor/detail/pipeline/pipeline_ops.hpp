@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -355,10 +356,10 @@ class ParallelTableScanSource final : public PipelineSource {
                                               uint32_t r0, size_t count,
                                               const uint32_t* rel_sel,
                                               DataChunk* dst) const;
-  [[nodiscard]] std::optional<slot_t> CompressedFilterColumn() const;
-  [[nodiscard]] StatusOr<bool> TryFilterPackedColumn(
-      PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
-      size_t& take, std::vector<uint32_t>* out_sel) const;
+  [[nodiscard]] std::span<const slot_t> CompressedFilterColumns() const;
+  [[nodiscard]] StatusOr<bool> TryFilterPackedColumns(
+      PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
+      uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const;
   [[nodiscard]] bool TryFilterLSTableBlockSimple(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const;
@@ -412,24 +413,27 @@ class ParallelTableScanSource final : public PipelineSource {
   std::vector<Expression> row_filter_conjuncts_;
   struct ScanPredicate {
     ScanPredicate(const LambProjectionStage::Item& item,
-                  std::vector<int64_t> literals)
-        : cold{item, std::move(literals), {}} {}
+                  std::vector<int64_t> literals,
+                  const ParallelTableScanSource& scan);
     const LambProjectionStage::Bound& ForBatch(size_t rows) const;
     LambProjectionStage::Bound cold;
     size_t threshold{JitDefaultThresholdRows()};
     mutable std::atomic<size_t> eligible_rows{};
     mutable std::once_flag promote;
     mutable std::optional<LambProjectionStage::Bound> hot;
-    // One kernel per physical width for a single referenced column, including
-    // repeated operands. No cross-product of column representations.
+    // Input ordinals are independent of projected and physical column slots.
+    std::array<slot_t, kMaxPackedColumns> slots{};
+    size_t slot_count{};
+    std::vector<uint8_t> input_columns;
+    // Only specialize observed layouts, with a fixed budget per predicate.
     struct PackedBinding {
-      std::atomic<uint16_t> tag{};
+      std::atomic<uint32_t> tag{};
       std::atomic<size_t> rows{};
       std::once_flag promote;
       std::optional<JitInt64Kernels> kernel;
     };
     mutable std::array<PackedBinding, 4> compressed;
-    const JitInt64Kernels* BindPacked(JitPackedLayout layout,
+    const JitInt64Kernels* BindPacked(std::span<const JitPackedLayout> layouts,
                                       size_t rows) const;
   };
   std::variant<std::monostate, ScanPredicate, BytecodeProgram>
@@ -573,6 +577,7 @@ class FilterOp final : public PipelineOperator {
   void DumpExplain(std::ostream& out, int indent) const override;
 
  private:
+  friend class ProjectOp;
   struct SharedCompiledFilter {
     std::optional<LambProjectionStage::Bound> stage;
     // The prototype and all its workers belong to one graph activation.
@@ -585,20 +590,15 @@ class FilterOp final : public PipelineOperator {
     bool always_true{false};
     bool always_false{false};
     bool has_query{false};
-    std::optional<BytecodeProgram> bytecode;
-    std::vector<uint16_t> referenced_cols;
+    mutable std::atomic<size_t> skipped_batches{}, fallback_jit_batches{};
   };
-
-  enum class QuickEval { kFallback, kStage, kBytecode, kEmpty, kAllPass };
 
   FilterOp(Expression predicate, Schema input_schema,
            std::shared_ptr<const SharedCompiledFilter> compiled);
-  void RecordBatch(size_t input, size_t output) const;
-  Status TrySelect(PipelineContext* ctx, DataChunk* chunk, bool* handled);
-  Status FilterBatch(PipelineContext* ctx, const DataChunk& input,
-                     DataChunk* output, bool* passed_through);
-  Selection* EnsureSelection();
-  QuickEval ClassifyBatch(size_t n, size_t col_count);
+  void RecordBatch(size_t input, size_t output);
+  StatusOr<std::span<const uint32_t>> SelectBatch(PipelineContext* ctx,
+                                                  const DataChunk& input,
+                                                  bool* all_pass);
   Status EvaluateSelection(PipelineContext* ctx, const DataChunk& input);
   bool promoted_{};
   bool worker_{};
@@ -609,26 +609,11 @@ class FilterOp final : public PipelineOperator {
   Kernel predicate_code_;
   std::optional<JitInt64Kernels> fused_;
   std::weak_ptr<const void> fused_project_;
-  bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
-                      bool* all_pass);
-  bool BuildSelectedColumnViews(const DataChunk& chunk,
-                                std::span<const uint32_t> sel);
-  void CollectSinkSelection(const BytecodeColumnSink& sink,
-                            std::span<const uint32_t> sel, size_t n);
-  void CommitSelectionResult(DataChunk* chunk, bool* handled);
 
   Expression predicate_;
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledFilter> compiled_;
   std::unique_ptr<Selection> selection_;
-  std::vector<BytecodeColumnView> sel_col_views_;
-  std::vector<std::vector<uint8_t>> sel_null_bufs_;
-  std::vector<std::vector<std::string_view>> sel_sv_bufs_;
-  std::vector<uint8_t> sel_sink_nulls_;
-  std::vector<int64_t> sel_sink_ints_;
-  std::vector<double> sel_sink_doubles_;
-  std::vector<std::string_view> sel_sink_strings_;
-  std::vector<Value> sel_sink_fallback_;
   std::vector<uint32_t> selection_vector_;
   size_t all_pass_batches_{0};
   size_t empty_batches_{0};
@@ -687,6 +672,9 @@ class ProjectOp final : public PipelineOperator {
         std::variant<size_t, LambProjectionStage::Bound, ScalarFallback>;
     std::vector<Output> outputs;
     size_t bound_count{};
+    bool wide{};
+    mutable std::once_flag compile_wide;
+    mutable std::optional<JitInt64Kernels> wide_kernel;
     std::optional<LambOrigin> filter_origin;
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
@@ -695,6 +683,9 @@ class ProjectOp final : public PipelineOperator {
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::shared_ptr<const SharedCompiledProject> compiled);
   Projection* EnsureProjection();
+  StatusOr<bool> TryRunStage(PipelineContext* ctx, const DataChunk& input,
+                             DataChunk* output, DataChunk* owned,
+                             FilterOp* filter);
   Status EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                          DataChunk* output, DataChunk* owned);
   Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,

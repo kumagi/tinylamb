@@ -36,6 +36,7 @@
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -215,6 +216,7 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       if (fault == Fault::kPull && id == 1 && batch == 33)
         return Status::kIOError;
       OocQueryScope::RecordDecode(stage + 1);
+      ProcessMemoryBudget::Global().RecordSpillRead(2, 3);
       out->Append(Row({Value(Token(id, batch))}));
       return true;
     }
@@ -292,6 +294,10 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
       constexpr size_t batches = 34 + 51 + 68;
       EXPECT_EQ(exec.Metrics().ooc.decoded_bytes, batches * 6);
       const auto report = exec.ExplainPipeline();
+      EXPECT_NE(report.find("spill_read_bytes=" + std::to_string(6 * batches) +
+                            "B spill_read_ops=" + std::to_string(3 * batches) +
+                            " spill_read_ns=" + std::to_string(9 * batches)),
+                std::string::npos);
       EXPECT_EQ(report.find("stage_time[3]"), std::string::npos);
       for (const auto& stage : stages) {
         const auto timing = report.find(
@@ -305,6 +311,11 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
                         std::to_string(batches * (stage->stage + 1)) + " "),
             std::string::npos)
             << report;
+        EXPECT_NE(report.find(" read=" + std::to_string(2 * batches) +
+                                  " reads=" + std::to_string(batches) +
+                                  " read_ns=" + std::to_string(3 * batches),
+                              timing),
+                  std::string::npos);
         EXPECT_EQ(stage->opens.load(), 1U);
         EXPECT_EQ(stage->inits.load(), 1U);
         EXPECT_EQ(stage->combines.load(), 1U);
@@ -1044,6 +1055,80 @@ TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
     EXPECT_EQ(spilled, input.Size());
     EXPECT_EQ(ctx.grant.UsedBytes(), held);
     ctx.grant.ReleaseConsumed(held);
+  }
+}
+
+TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const Schema left("l", {Column("lk", ValueType::kVarChar),
+                          Column("payload", ValueType::kInt64),
+                          Column("lv", ValueType::kInt64)});
+  const Schema right("r", {Column("rk", ValueType::kVarChar),
+                           Column("rv", ValueType::kInt64)});
+  DataChunk build(right), probe(left);
+  for (auto v : {Value(4), Value(), Value(-1), Value(9)})
+    build.Append(Row({Value("a"), v}));
+  probe.Append(Row({Value("a"), Value(7), Value(2)}));
+  probe.Append(Row({Value("a"), Value(8), Value()}));
+  probe.Append(Row({Value("a"), Value(9), Value(3)}));
+  probe.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  auto rv = ColumnValueExp("rv");
+  auto safe = BinaryExpressionExp(rv, kGreaterThan, ConstantValueExp(Value(0)));
+  auto matches = BinaryExpressionExp(FunctionCallExp("sqrt", {rv}), kEquals,
+                                     ColumnValueExp("lv"));
+  for (bool exhaust : {false, true}) {
+    for (bool guarded : {false, true}) {
+      SCOPED_TRACE(testing::Message() << exhaust << "/" << guarded);
+      const auto predicate = guarded ? BinaryExpressionExp(safe, kAnd, matches)
+                                     : BinaryExpressionExp(matches, kAnd, safe);
+      OocHashJoinSpec spec;
+      spec.left_cols = spec.right_cols = {0};
+      spec.left_schema = left;
+      spec.right_schema = right;
+      auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+      ASSERT_TRUE(join->TryBindTupleResidual(predicate, left + right));
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(1U << 20, 1U << 20));
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      OocHashBuildSink sink(join);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_SUCCESS(sink.Consume(&ctx, 0, build));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+      ASSERT_TRUE(join->tuple_index_ready);
+      auto input =
+          std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{probe});
+      OocAdaptiveHashProbeSource source(join, input, {}, "Probe");
+      ASSERT_TRUE(source.BindOutputColumns({1}, 5));
+      ASSERT_SUCCESS(source.Open(&ctx));
+      const size_t held =
+          exhaust ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+      ASSERT_TRUE(ctx.grant.TryConsume(held));
+      const auto before = ctx.grant.UsedBytes();
+
+      DataChunk out;
+      auto next = source.NextBatch(&ctx, &out, 4);
+
+      EXPECT_EQ(ctx.grant.UsedBytes(), before);
+      EXPECT_EQ(ctx.lamb_select_jit_batches.load() > 0,
+                !exhaust && JitInt64Kernels::Available());
+      if (!guarded) {
+        EXPECT_EQ(next.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+        EXPECT_TRUE(out.Empty());
+      } else {
+        std::vector<int64_t> payload;
+        while (next.HasValue() && next.Value()) {
+          for (size_t i = 0; i < out.Size(); ++i)
+            payload.push_back(out.RowAt(i)[0].AsInt64());
+          next = source.NextBatch(&ctx, &out, 4);
+        }
+        ASSERT_SUCCESS(next.GetStatus());
+        EXPECT_EQ(payload, (std::vector<int64_t>{9, 7, 9}));
+      }
+      ctx.grant.ReleaseConsumed(held);
+    }
   }
 }
 
@@ -2358,6 +2443,51 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
+  const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scan_ssa_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  auto writer = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+  for (const auto& value : {Value(0), Value(), Value(4), Value(9)})
+    ASSERT_SUCCESS(table.Insert(writer.txn_, Row({value})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+  auto reader = db->BeginReadOnlyContext();
+  const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
+  const auto scan = std::make_shared<FullScanPlan>(table, stats);
+  for (bool force_ast : {false, true}) {
+    const ScopedEnvVar ast("TINYLAMB_DISABLE_BYTECODE",
+                           force_ast ? "1" : nullptr);
+    for (int limit : {1, 2}) {
+      const auto predicate = BinaryExpressionExp(
+          FunctionCallExp("sqrt", {ColumnValueExp("k")}),
+          BinaryOperation::kGreaterThan, ConstantValueExp(Value(limit)));
+      auto plan = std::make_shared<SelectionPlan>(scan, predicate, stats);
+
+      ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                            PipelineLowering::Lower(plan, reader));
+      ASSERT_FALSE(graph.stages.empty());
+      const auto* source = dynamic_cast<const ParallelTableScanSource*>(
+          graph.stages.back().source.get());
+      ASSERT_NE(source, nullptr);
+      EXPECT_EQ(source->HasRowFilter(), !force_ast);
+      PipelineExecutor exec(&reader, std::move(graph));
+      const auto rows = DrainExecutor(&exec);
+
+      ASSERT_SUCCESS(exec.GetStatus());
+      ASSERT_EQ(rows.size(), limit == 1 ? 2U : 1U);
+      int64_t sum = 0;
+      for (const Row& row : rows) sum += row[0].AsInt64();
+      EXPECT_EQ(sum, limit == 1 ? 13 : 9);
+    }
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 TEST(PipelineP3aTest,
      WorkerScanPromotesNumericFiltersAndReplaysConjunctErrors) {
   if (!BytecodeEnabled()) GTEST_SKIP();
@@ -2378,11 +2508,17 @@ TEST(PipelineP3aTest,
   auto reader = db->BeginReadOnlyContext();
   PipelineContext ctx(&reader, QueryMemoryGrant{});
   ParallelTableScanSource scan(&table, schema);
-  auto install = [&](std::vector<Expression> clauses) {
+  auto install = [&](std::vector<Expression> clauses, bool scalar = true) {
     ASSERT_EQ(scan.Reset(&ctx), Status::kSuccess);
-    auto filter = relational_detail::CompileScanFilter(clauses, schema);
-    auto programs = relational_detail::CompileWorkerFilter(filter, schema);
-    ASSERT_TRUE(programs.complete);
+    auto filter =
+        relational_detail::CompileScanFilter(clauses, schema, nullptr, !scalar);
+    relational_detail::WorkerScanFilterPrograms programs;
+    if (scalar) {
+      EXPECT_FALSE(filter.residual_bytecode);
+    } else {
+      programs = relational_detail::CompileWorkerFilter(filter, schema);
+      ASSERT_TRUE(programs.complete);
+    }
     scan.SetRowFilter(std::move(clauses), std::move(filter),
                       std::move(programs));
     ASSERT_EQ(scan.Open(&ctx), Status::kSuccess);
@@ -2425,6 +2561,9 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(ctx.lamb_select_jit_batches.load(), before + (jit && !reverse));
   }
 
+  // Warming the bytecode variant must not override the metadata-only binding.
+  ASSERT_TRUE(relational_detail::CompileScanFilter({positive}, schema)
+                  .residual_bytecode);
   install({positive});
   const auto failure = scan.NextBatch(&ctx, &batch, kDefaultVectorSize);
   EXPECT_EQ(failure.GetStatus().GetCode(), StatusCode::kIsInfinity);
@@ -2432,7 +2571,8 @@ TEST(PipelineP3aTest,
 
   // A replacement outside LambScalar must not reuse the promoted binding.
   install({BinaryExpressionExp(BinaryExpressionExp(k, kModulo, number(2)),
-                               kEquals, number(0))});
+                               kEquals, number(0))},
+          false);
   const auto before = ctx.lamb_select_jit_batches.load();
   ASSIGN_OR_ASSERT_FAIL(bool, got,
                         scan.NextBatch(&ctx, &batch, kDefaultVectorSize));
@@ -2469,8 +2609,9 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
         return Value(i % 4 == 0 ? hi : lo);
       };
       // Exercise unsigned offsets above the sign bit of each packed width.
-      const Row row({key(6, 6), key(5, 250), key(-9000, 50000),
-                     key(-1000000000, 1800000000),
+      // The two predicate columns have different NULL maps and run ends.
+      const Row row({key(6, 6), i % 11 ? Value(i % 3 ? 5 : 250) : Value(),
+                     key(-9000, 50000), key(-1000000000, 1800000000),
                      i % 13 ? Value(i) : Value()});
       ASSERT_SUCCESS(table.Insert(writer.txn_, row).GetStatus());
     }
@@ -2495,8 +2636,15 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
   ASSERT_EQ(store->is_block_lazy, lazy);
   ASSERT_FALSE(store->blocks.empty());
   constexpr std::array<uint8_t, 4> widths{0, 1, 2, 4};
-  for (slot_t col = 0; col < widths.size(); ++col) {
-    if (lazy && col != 2) continue;
+  struct Case {
+    slot_t col;
+    size_t keys;
+  };
+  for (const auto [col, keys] : {Case{0, 1}, Case{1, 1}, Case{2, 1}, Case{3, 1},
+                                 Case{2, 2}, Case{2, 3}}) {
+    if ((lazy && col != 2) || (keys == 3 && std::string_view(scheme) != "for"))
+      continue;
+    SCOPED_TRACE(keys);
     SCOPED_TRACE(static_cast<int>(widths[col]));
     const auto& packed = store->blocks.front().columns[col];
     if (std::string_view(scheme) == "for") {
@@ -2509,19 +2657,30 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
       ASSERT_TRUE(FindPaxPackedView(packed.pax_native_bytes, 0));
     }
     ASSERT_TRUE(packed.has_null);
-    const Schema projected("t", {schema.GetColumn(col), schema.GetColumn(4)});
+    std::vector<slot_t> slots;
+    if (keys == 3) slots.push_back(0);
+    if (keys >= 2) slots.push_back(1);
+    slots.push_back(col);
+    slots.push_back(4);
+    std::vector<Column> fields;
+    for (auto slot : slots) fields.push_back(schema.GetColumn(slot));
+    const Schema projected("t", std::move(fields));
     const auto k = ColumnValueExp("k" + std::to_string(widths[col]));
     using enum BinaryOperation;
-    std::vector<Expression> clauses{
-        BinaryExpressionExp(BinaryExpressionExp(k, kAdd, k), kGreaterThan,
-                            ConstantValueExp(Value(10)))};
-    auto filter = relational_detail::CompileScanFilter(clauses, projected);
-    auto programs = relational_detail::CompileWorkerFilter(filter, projected);
+    // Resolve the first operand from the second projected slot and reuse it
+    // after the other key. A third distinct operand must use ordinary SSA.
+    Expression sum = k;
+    if (keys >= 2) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k1"));
+    if (keys == 3) sum = BinaryExpressionExp(sum, kAdd, ColumnValueExp("k0"));
+    const auto predicate =
+        BinaryExpressionExp(BinaryExpressionExp(sum, kAdd, k), kGreaterThan,
+                            ConstantValueExp(Value(keys == 1 ? 10 : 100010)));
+    std::vector<Expression> clauses{predicate};
+    auto filter = relational_detail::CompileScanFilter(
+        clauses, projected, nullptr, /*compile_residual=*/false);
     PipelineContext ctx(&reader, QueryMemoryGrant{});
-    ParallelTableScanSource scan(&table, projected,
-                                 std::vector<slot_t>{col, 4});
-    scan.SetRowFilter(std::move(clauses), std::move(filter),
-                      std::move(programs));
+    ParallelTableScanSource scan(&table, projected, slots);
+    scan.SetRowFilter(std::move(clauses), std::move(filter), {});
 
     std::vector<std::pair<RowPosition, Row>> expected, actual;
     ASSERT_SUCCESS(scan.Open(&ctx));
@@ -2537,13 +2696,18 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false) {
     auto it = table.BeginFullScan(reader.txn_);
     for (; it.IsValid(); ++it) {
       const Row row = *it;
-      if (!row[col].IsNull() && row[col].AsInt64() + row[col].AsInt64() > 10)
-        expected.emplace_back(it.Position(), Row({row[col], row[4]}));
+      ASSIGN_OR_ASSERT_FAIL(Value, keep, predicate->TryEvaluate(row, schema));
+      if (!keep.IsNull() && keep.Truthy()) {
+        std::vector<Value> projected_values;
+        for (auto slot : slots) projected_values.push_back(row[slot]);
+        expected.emplace_back(it.Position(), Row(std::move(projected_values)));
+      }
     }
     ASSERT_SUCCESS(it.GetStatus());
     ASSERT_FALSE(expected.empty());
     EXPECT_EQ(actual, expected);
-    const bool use_jit = BytecodeEnabled() && JitInt64Kernels::Available();
+    const bool use_jit = keys <= kMaxPackedColumns && BytecodeEnabled() &&
+                         JitInt64Kernels::Available();
     const bool dictionary = std::string_view(scheme) == "narrowdict" ||
                             std::string_view(scheme) == "DICT" ||
                             std::string_view(scheme) == "OPDICT";

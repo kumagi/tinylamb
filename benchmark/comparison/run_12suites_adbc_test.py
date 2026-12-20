@@ -100,6 +100,7 @@ class StrictAdbcTest(unittest.TestCase):
             self.assertEqual(plot_12suites_adbc.ratios(point, "s"), "TL / DuckDB  1.00×")
             self.assertEqual(fixture.tiny, root / "tpch/1/native/tinylamb")
             self.assertEqual(summary["complete_totals_seconds"], dict.fromkeys(engines, 0.002))
+            self.assertEqual(summary["excluded"], [])
             with self.assertRaises(ValueError):
                 runner.write_group(root, "tpch", 1.0, records[:1], engines=engines)
 
@@ -117,6 +118,42 @@ class StrictAdbcTest(unittest.TestCase):
             self.assertEqual(summary["totals_seconds"], dict.fromkeys(runner.ENGINES, 0.01))
             persisted = json.loads((output / "tpch-sf0_1.json").read_text())
             self.assertEqual(persisted["records"], records)
+
+    def test_manifest_explains_exclusions_without_driver_or_result_text(self):
+        engines = ("duckdb", "tinylamb")
+        records = [dict(engine=name, query=q, mode=mode, transport=f"adbc-{name}",
+                        sql="private SQL", samples_ms=[10], median_ms=10)
+                   for name in engines for q in ("q1", "q2", "q3")
+                   for mode in ("SELECT", "EXPLAIN")]
+        records[0].update(error="private driver error", failed_trial=0, sqlstate="private")
+        records[6].update(validation_error="DuckDB reference unavailable")
+        records[7].update(validation_error="private row", error="private timeout",
+                          failed_trial=2, timed_out=True, sqlstate="57014")
+        for record, value in zip(records[8:11], (None, 0, float("inf"))):
+            record["median_ms"] = value
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            group = runner.write_group(output, "pbench", None, records, engines=engines)
+            runner.write_json(output / "summary.json", dict(groups=[group]))
+            manifest = (output / "summary.json").read_text()
+            saved, = json.loads(manifest)["groups"]
+            self.assertEqual(saved, json.loads((output / "pbench.json").read_text())["summary"])
+
+        self.assertNotIn("private", manifest)
+        self.assertNotIn("samples_ms", manifest)
+        self.assertEqual(saved["common"], 1)
+        self.assertFalse(saved["complete"])
+        self.assertEqual(saved["totals_seconds"], dict.fromkeys(engines, 0.01))
+        self.assertEqual(saved["excluded"], [
+            dict(engine="duckdb", query="q1", mode="SELECT", reasons=["execution_error"],
+                 failed_trial=0),
+            dict(engine="tinylamb", query="q1", mode="SELECT", reasons=["reference_unavailable"]),
+            dict(engine="tinylamb", query="q1", mode="EXPLAIN", reasons=["timeout", "validation_error"],
+                 failed_trial=2, sqlstate="57014"),
+            *[dict(engine="tinylamb", query=q, mode=mode, reasons=["invalid_median"])
+              for q, mode in (("q2", "SELECT"), ("q2", "EXPLAIN"), ("q3", "SELECT"))],
+        ])
 
     def test_report_rejects_native_transport(self):
         records = [dict(engine=engine, query="q1", transport="adbc", median_ms=10)
@@ -228,6 +265,7 @@ class TrialLogTest(unittest.TestCase):
             self.assertEqual(records[1]["failed_trial"], 2)
             self.assertEqual(records[1]["samples_ms"], [2.0])
             self.assertNotIn("median_ms", records[1])
+            self.assertTrue(records[1]["timed_out"])
             self.assertIn("TimeoutError", records[1]["error"])
 
     def test_interruption_leaves_active_trial_outside_completed_group(self):

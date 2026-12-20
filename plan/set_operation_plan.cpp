@@ -91,12 +91,21 @@ Schema SetOperationPlan::GenerateSchema() const {
         first_col.Type() == ValueType::kInt64 && !first_col.IsUnsigned();
     bool any_interval = first_col.IsInterval();
     TextDomain text_domain = first_col.GetTextDomain();
+    CivilKind civil = first_col.GetCivilKind();
     for (size_t child = 1; child < children_.size(); ++child) {
       const Schema& schema = children_[child]->GetSchema();
       // Width mismatch is validated at execution time; keep first child's
       // width.
       if (schema.ColumnCount() == first.ColumnCount()) {
         const Column& cc = schema.GetColumn(column);
+        // Untyped NULL contributes no domain. Once two typed arms
+        // disagree, a later arm cannot restore a civil declaration.
+        if (type == ValueType::kNull) {
+          civil = cc.GetCivilKind();
+        } else if (cc.Type() != ValueType::kNull &&
+                   civil != cc.GetCivilKind()) {
+          civil = CivilKind::kNone;
+        }
         type = CommonSetValueType(type, cc.Type());
         if (collation == 0) {
           collation = cc.GetCollation();
@@ -125,6 +134,7 @@ Schema SetOperationPlan::GenerateSchema() const {
         if (text_domain != TextDomain::kUnspecified) {
           out_col.SetTextDomain(text_domain);
         }
+        out_col.SetCivilKind(civil);
       }
     }
     columns.push_back(std::move(out_col));

@@ -9,6 +9,7 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
+#include "expression/function_registry.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -35,15 +36,36 @@ struct LambScalar {
     kNull,
     kSelect,
     kCoalesce,
-    kUnary
+    kUnary,
+    kCallBuiltin,
+    kIfError,
+    kIsError,
+    kNullIfError,
+    kCast,
+    kSafeCast
   };
   struct Inst {
+    // Keep the four byte-sized tags together so a full registry ID fits
+    // without expanding each instruction. Operand order stays unchanged.
+    constexpr Inst(Kind tag = {}, uint32_t left = {}, uint32_t right = {},
+                   BinaryOperation binary = {},
+                   ValueType result = ValueType::kInt64,
+                   UnaryOperation operation = {},
+                   ScalarFunctionId function = {})
+        : kind(tag),
+          op(binary),
+          type(result),
+          unary(operation),
+          lhs(left),
+          rhs(right),
+          builtin(function) {}
     Kind kind;
-    uint32_t lhs;
-    uint32_t rhs{};
     BinaryOperation op{};
     ValueType type{ValueType::kInt64};
     UnaryOperation unary{};
+    uint32_t lhs;
+    uint32_t rhs{};
+    ScalarFunctionId builtin{};
     bool operator==(const Inst&) const = default;
     [[nodiscard]] Value LiteralValue(int64_t bits) const {
       if (type == ValueType::kDate) return Value::DateFromDays(bits);
@@ -62,21 +84,104 @@ struct LambScalar {
     return IsComparison(op) || IsDistinct(op);
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
+    if (inst.kind == Kind::kIsError) return true;
     if (inst.kind == Kind::kUnary)
       return inst.unary != UnaryOperation::kMinus &&
              inst.unary != UnaryOperation::kBitwiseNot;
     return inst.kind == Kind::kBinary &&
            (IsComparisonPredicate(inst.op) || IsLogical(inst.op));
   }
+  [[nodiscard]] static bool HandlesError(Kind kind) noexcept {
+    return kind == Kind::kIfError || kind == Kind::kIsError ||
+           kind == Kind::kNullIfError;
+  }
+  // SAFE_CAST handles only a conversion failure, never a child error.
+  [[nodiscard]] static bool IsCast(Kind kind) noexcept {
+    return kind == Kind::kCast || kind == Kind::kSafeCast;
+  }
+  [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
+    using enum ValueType;
+    return (from == kInt64 && to == kDouble) ||
+           (from == kDouble && to == kInt64);
+  }
+  // A verified control-flow program is a postorder tree. Index zero
+  // cannot be a parent. Numeric DAGs without control flow need no map.
+  [[nodiscard]] std::vector<uint32_t> ControlParents() const {
+    using enum Kind;
+    if (!HasShortCircuit()) return {};
+    std::vector<uint32_t> parents(code.size());
+    for (uint32_t id = 0; id < code.size(); ++id) {
+      const auto& node = code[id];
+      if (node.kind == kInput || node.kind == kLiteral || node.kind == kNull)
+        continue;
+      parents[node.lhs] = id;
+      if ((node.kind == kCallBuiltin && node.rhs) || node.kind == kBinary ||
+          node.kind == kIfError || node.kind == kSelect ||
+          node.kind == kCoalesce)
+        parents[node.rhs] = id;
+      if (node.kind == kSelect) parents[id - 1] = id;
+    }
+    return parents;
+  }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     for (const auto& inst : code)
-      if (inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
+      if (HandlesError(inst.kind) || inst.kind == Kind::kSelect ||
+          inst.kind == Kind::kCoalesce ||
           (inst.kind == Kind::kBinary && IsLogical(inst.op)))
         return true;
     return false;
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  [[nodiscard]] static std::optional<ValueType> BuiltinResult(
+      ScalarFunctionId builtin, ValueType input,
+      std::optional<ValueType> second = {}) noexcept {
+    if (input != ValueType::kInt64 && input != ValueType::kDouble) return {};
+    using enum ScalarFunctionId;
+    if (second) {
+      if (*second != ValueType::kInt64 && *second != ValueType::kDouble)
+        return {};
+      switch (builtin) {
+        case kPow:
+        case kPower:
+        case kLog:
+        case kAtan2:
+        case kSafeDivide:
+        case kIeeeDivide:
+          return ValueType::kDouble;
+        default:
+          return {};
+      }
+    }
+    switch (builtin) {
+      case kLog:
+      case kLog10:
+      case kCbrt:
+      case kExp:
+      case kCos:
+      case kSin:
+      case kTan:
+      case kAtan:
+      case kRadians:
+      case kDegrees:
+      case kCosh:
+      case kSinh:
+      case kTanh:
+      case kCsc:
+      case kSec:
+      case kCot:
+      case kSech:
+      case kCsch:
+      case kCoth:
+      case kSqrt:
+      case kLn:
+      case kAcos:
+      case kAsin:
+        return ValueType::kDouble;
+      default:
+        return {};
+    }
+  }
   [[nodiscard]] static std::optional<ValueType> UnaryResult(
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
@@ -99,6 +204,13 @@ struct LambScalar {
         return {};
     }
     return {};
+  }
+  [[nodiscard]] static std::optional<ValueType> BranchResult(
+      ValueType lhs, ValueType rhs) noexcept {
+    using enum ValueType;
+    if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
+      return {};
+    return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
   }
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
       BinaryOperation op, ValueType lhs, ValueType rhs) noexcept {
@@ -128,7 +240,9 @@ struct LambScalar {
     // postorder for these trees only. Numeric DAGs may still share operands.
     const bool tree = HasShortCircuit();
     auto first = [&](uint32_t node) {
-      while (code[node].kind == Kind::kUnary ||
+      while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
+             code[node].kind == Kind::kUnary ||
+             code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
              code[node].kind == Kind::kCoalesce)
@@ -138,12 +252,52 @@ struct LambScalar {
     for (const auto& inst : code) {
       if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
         return false;
+      if (inst.kind != Kind::kCallBuiltin &&
+          inst.builtin != ScalarFunctionId::kUnknown)
+        return false;
       // Outside a control-flow tree a boolean can only feed another
       // boolean operation or a null test, never an arithmetic operand.
       if (!tree && id + 1 != code.size() && Predicate(inst) &&
           (code[id + 1].kind != Kind::kUnary || code[id + 1].lhs != id))
         return false;
       switch (inst.kind) {
+        case Kind::kIsError:
+        case Kind::kNullIfError:
+          if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
+              inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
+              code[inst.lhs].type == ValueType::kDate ||
+              inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
+                                                        : code[inst.lhs].type))
+            return false;
+          break;
+        case Kind::kCast:
+        case Kind::kSafeCast:
+          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
+              (tree && inst.lhs != id - 1) || Predicate(code[inst.lhs]) ||
+              !CanCast(code[inst.lhs].type, inst.type))
+            return false;
+          break;
+        case Kind::kCallBuiltin: {
+          // The right argument follows the left subtree, so ordinal zero
+          // unambiguously denotes a single-argument call.
+          if (inst.lhs >= id || inst.op != BinaryOperation{} ||
+              Predicate(code[inst.lhs]))
+            return false;
+          std::optional<ValueType> second;
+          if (inst.rhs) {
+            if (inst.rhs <= inst.lhs || inst.rhs >= id ||
+                Predicate(code[inst.rhs]) ||
+                (tree &&
+                 (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)))
+              return false;
+            second = code[inst.rhs].type;
+          } else if (tree && inst.lhs != id - 1)
+            return false;
+          if (BuiltinResult(inst.builtin, code[inst.lhs].type, second) !=
+              inst.type)
+            return false;
+          break;
+        }
         case Kind::kUnary:
           if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
               (tree && inst.lhs != id - 1) ||
@@ -166,6 +320,7 @@ struct LambScalar {
                inst.type != ValueType::kDouble))
             return false;
           break;
+        case Kind::kIfError:
         case Kind::kSelect:
         case Kind::kCoalesce: {
           // Check all edges before following them. The trailing operand
@@ -177,9 +332,8 @@ struct LambScalar {
               (select ? first(id - 1) != inst.rhs + 1 : inst.rhs != id - 1))
             return false;
           const auto& arm = code[select ? inst.rhs : inst.lhs];
-          if (inst.type == ValueType::kDate || arm.type != inst.type ||
-              code[id - 1].type != inst.type || Predicate(arm) ||
-              Predicate(code[id - 1]))
+          if (Predicate(arm) || Predicate(code[id - 1]) ||
+              BranchResult(arm.type, code[id - 1].type) != inst.type)
             return false;
           break;
         }
@@ -199,7 +353,9 @@ struct LambScalar {
       ++id;
     }
     return inputs != 0 &&
-           (code.back().kind == Kind::kUnary ||
+           (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
+            code.back().kind == Kind::kUnary ||
+            code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||
             code.back().kind == Kind::kCoalesce) &&

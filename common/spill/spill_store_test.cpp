@@ -281,6 +281,42 @@ TEST(SpillStoreTest, WriterRejectsNullBufferWithNonzeroLength) {
   EXPECT_EQ(actual, value);
 }
 
+TEST(SpillStoreTest, TelemetryCountsBufferFlushAndRefillOnlyOnce) {
+  TempDirGuard dir("spill_store_telemetry");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  SpillSegmentWriter writer(&store, 16);
+  const std::array<uint8_t, 6> payload{1, 2, 3, 4, 5, 6};
+  std::array<uint8_t, 6> out{};
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
+
+  ASSERT_EQ(writer.Write(payload.data(), payload.size()), Status::kSuccess);
+  EXPECT_EQ(metrics.Snapshot().spill_ops, 0U);
+  auto id = writer.Finish();
+  ASSERT_TRUE(id.HasValue());
+  SpillSegmentReader reader(&store, id.Value(), 4);
+  ASSERT_EQ(reader.ReadExact(out.data(), 1), Status::kSuccess);
+  const auto first = metrics.Snapshot();
+  ASSERT_EQ(reader.ReadExact(out.data() + 1, 3), Status::kSuccess);
+  const auto hit = metrics.Snapshot();
+  ASSERT_EQ(reader.ReadExact(out.data() + 4, 2), Status::kSuccess);
+  ASSERT_EQ(store.Read(id.Value(), 0, nullptr, 0), Status::kSuccess);
+  ASSERT_EQ(store.Append(id.Value(), nullptr, 0), Status::kSuccess);
+
+  EXPECT_EQ(out, payload);
+  EXPECT_EQ(first.spill_read_bytes, 4U);
+  EXPECT_EQ(first.spill_read_ops, 1U);
+  EXPECT_EQ(hit.spill_read_bytes, first.spill_read_bytes);
+  EXPECT_EQ(hit.spill_read_ops, first.spill_read_ops);
+  EXPECT_EQ(hit.spill_read_ns, first.spill_read_ns);
+  const auto total = metrics.Snapshot();
+  EXPECT_EQ(total.spill_ops, 1U);
+  EXPECT_EQ(total.spill_bytes, payload.size());
+  EXPECT_EQ(total.spill_write_ns, first.spill_write_ns);
+  EXPECT_EQ(total.spill_read_bytes, payload.size());
+  EXPECT_EQ(total.spill_read_ops, 2U);
+}
+
 TEST(SpillStoreTest, InjectedIoFailureRollsBackWithoutLeakingBlocks) {
   TempDirGuard dir("spill_store_fault");
   SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
@@ -329,8 +365,14 @@ TEST(SpillStoreTest, InjectedIoFailureRollsBackWithoutLeakingBlocks) {
       mem.SetTestSpillIoFailCountdown(2);
       std::vector<uint8_t> multi_run(SpillStore::kMaxCoalesceBytes + 4096,
                                      0x22);
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics);
       const Status st = writer.Write(multi_run.data(), multi_run.size());
       EXPECT_EQ(st.GetCode(), StatusCode::kIOError);
+      const auto failed = metrics.Snapshot();
+      EXPECT_EQ(failed.spill_ops, 0U);
+      EXPECT_EQ(failed.spill_bytes, 0U);
+      EXPECT_EQ(failed.spill_write_ns, 0U);
       const uint64_t expected_extent =
           (1ULL + SpillStore::kMaxCoalesceBlocks) * SpillStore::kBlockSize;
       EXPECT_EQ(single_store.Stats().physical_file_bytes, expected_extent);
@@ -860,10 +902,16 @@ TEST(SpillStoreTest, RefillFailureInvalidatesBufferBeforeSubsequentSeek) {
 
   auto& budget = ProcessMemoryBudget::Global();
   budget.SetTestSpillIoFailCountdown(1);
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
   std::vector<uint8_t> tail(808);
   const Status refill_st = reader.ReadExact(tail.data(), tail.size());
   budget.SetTestSpillIoFailCountdown(0);
   ASSERT_EQ(refill_st.GetCode(), StatusCode::kIOError);
+  const auto failed = metrics.Snapshot();
+  EXPECT_EQ(failed.spill_read_ops, 0U);
+  EXPECT_EQ(failed.spill_read_bytes, 0U);
+  EXPECT_EQ(failed.spill_read_ns, 0U);
   ASSERT_EQ(reader.Seek(8000), Status::kSuccess);
   std::vector<uint8_t> after_seek(1000);
   const Status read_st = reader.ReadExact(after_seek.data(), after_seek.size());
@@ -974,6 +1022,8 @@ TEST(SpillStoreTest, CoalescedMultiBlockIoAndExtentReuseMinimizeSyscalls) {
   ASSERT_TRUE(seg_or.HasValue());
   const uint64_t writes_before = store.PhysicalWriteOps();
   const uint64_t advises_before = store.AdviseDontNeedCalls();
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
   ASSERT_EQ(store.Append(seg_or.Value(), payload.data(), payload.size()),
             Status::kSuccess);
   EXPECT_EQ(store.PhysicalWriteOps() - writes_before, 2U);
@@ -987,6 +1037,11 @@ TEST(SpillStoreTest, CoalescedMultiBlockIoAndExtentReuseMinimizeSyscalls) {
             Status::kSuccess);
   EXPECT_EQ(store.PhysicalReadOps() - reads_before, 2U);
   EXPECT_EQ(read_back, payload);
+  const auto io = metrics.Snapshot();
+  EXPECT_EQ(io.spill_read_ops, 1U);
+  EXPECT_EQ(io.spill_read_bytes, payload.size());
+  EXPECT_EQ(io.spill_ops, 1U);
+  EXPECT_EQ(io.spill_bytes, payload.size());
 
   // Drop the 32-block segment (while sentinel stays live so free_extents holds
   // a single contiguous 32-block extent) and verify a 1 MiB (16-block)

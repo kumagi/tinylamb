@@ -242,6 +242,37 @@ TEST(SetOperationPlanExtraTest, SchemaCoercionAndErrors) {
   EXPECT_NO_THROW(SetOperationPlan({}, SetOperationKind::kUnion));
 }
 
+TEST(SetOperationPlanExtraTest, CivilDomainNeedsAgreementOfAllTypedArms) {
+  auto arm = [](Column col) -> Plan {
+    return std::make_shared<ValuesPlan>(Schema("t", {std::move(col)}),
+                                        std::vector<Row>{});
+  };
+  Column time("tm", ValueType::kVarChar), datetime("dt", ValueType::kVarChar);
+  time.SetCivilKind(CivilKind::kTime);
+  datetime.SetCivilKind(CivilKind::kDatetime);
+  const auto tm = arm(time), dt = arm(datetime);
+  const auto null = arm(Column("first", ValueType::kNull));
+  const auto text = arm(Column("txt", ValueType::kVarChar));
+
+  for (auto op : {SetOperationKind::kUnion, SetOperationKind::kUnionAll,
+                  SetOperationKind::kIntersect, SetOperationKind::kExcept}) {
+    const SetOperationPlan leading_null({null, tm, tm}, op);
+    const SetOperationPlan inner_null({dt, null, dt}, op);
+    const SetOperationPlan civil_conflict({dt, tm, dt}, op);
+    const SetOperationPlan mixed_text({text, tm}, op);
+
+    const auto& first = leading_null.GetSchema().GetColumn(0);
+    EXPECT_EQ(first.Name().name, "first");
+    EXPECT_EQ(first.RuntimeSqlTypeName(), "TIME");
+    EXPECT_EQ(inner_null.GetSchema().GetColumn(0).RuntimeSqlTypeName(),
+              "DATETIME");
+    EXPECT_EQ(civil_conflict.GetSchema().GetColumn(0).RuntimeSqlTypeName(),
+              "STRING");
+    EXPECT_EQ(mixed_text.GetSchema().GetColumn(0).RuntimeSqlTypeName(),
+              "STRING");
+  }
+}
+
 TEST(SetOperationPlanExtraTest, RowCountsOrderingAndDump) {
   Plan left = MakeValuesChild(/*rows=*/2);
   Plan right = MakeValuesChild(/*rows=*/3);

@@ -10,7 +10,6 @@
 #include <ostream>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -193,6 +192,20 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
   }
 }
 
+Selection::Selection(const Selection& prototype, Executor src)
+    : exp_(prototype.exp_),
+      conjuncts_(prototype.conjuncts_),
+      schema_(prototype.schema_),
+      src_(std::move(src)),
+      program_(prototype.program_.CloneForWorker()),
+      simd_filter_(prototype.simd_filter_),
+      jit_threshold_rows_(prototype.jit_threshold_rows_),
+      jit_early_promotion_rows_(prototype.jit_early_promotion_rows_) {
+  conjunct_plans_.reserve(prototype.conjunct_plans_.size());
+  for (const auto& plan : prototype.conjunct_plans_)
+    conjunct_plans_.push_back(plan.CloneForWorker());
+}
+
 size_t Selection::NextBatch(DataChunk* destination, size_t max_rows) {
   destination->Reset(schema_, max_rows);
   while (destination->Size() < max_rows) {
@@ -235,44 +248,45 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
                                    std::span<const size_t> projected_cols,
                                    bool use_projection,
                                    DataChunk* destination) {
-  SelectRows(input, [&](const uint32_t* indices, size_t count) {
-    const size_t n_dst =
-        use_projection
-            ? std::min(destination->ColumnCount(), projected_cols.size())
-            : std::min(destination->ColumnCount(), input.ColumnCount());
-    for (size_t dst_c = 0; dst_c < n_dst; ++dst_c) {
-      const size_t src_c = use_projection ? projected_cols[dst_c] : dst_c;
-      if (src_c < input.ColumnCount() &&
-          input.ColumnAt(src_c).IsHeterogeneous()) {
-        destination->ColumnAt(dst_c).SetAllowHeterogeneous(true);
-      }
+  auto rows = SelectRows(input);
+  if (!rows.HasValue()) {
+    FailWith(rows.GetStatus());
+    return;
+  }
+  if (rows.Value().empty()) return;
+  const size_t n_dst =
+      std::min(destination->ColumnCount(),
+               use_projection ? projected_cols.size() : input.ColumnCount());
+  for (size_t dst_c = 0; dst_c < n_dst; ++dst_c) {
+    const size_t src_c = use_projection ? projected_cols[dst_c] : dst_c;
+    if (src_c < input.ColumnCount() &&
+        input.ColumnAt(src_c).IsHeterogeneous()) {
+      destination->ColumnAt(dst_c).SetAllowHeterogeneous(true);
     }
-    rows_selected_ += count;
-    if (use_projection) {
-      destination->AppendGatherProjected(input, indices, count, projected_cols);
-    } else {
-      destination->AppendGather(input, indices, count);
-    }
-  });
+  }
+  auto indices = rows.Value();
+  if (use_projection)
+    destination->AppendGatherProjected(input, indices.data(), indices.size(),
+                                       projected_cols);
+  else
+    destination->AppendGather(input, indices.data(), indices.size());
 }
 
 Status Selection::SelectInPlace(DataChunk* input) {
   assert(!input->HasSelection());
-  std::span<const uint32_t> rows;
-  SelectRows(*input, [&](const uint32_t* indices, size_t count) {
-    rows = {indices, count};
-  });
+  auto rows = SelectRows(*input);
+  if (!rows.HasValue()) FailWith(rows.GetStatus());
   RETURN_IF_FAIL(GetStatus());
-  rows_selected_ += rows.size();
-  if (rows.size() != input->Size()) input->SetSelection(rows);
+  if (rows.Value().size() != input->Size()) input->SetSelection(rows.Value());
   return Status::kSuccess;
 }
 
-template <typename Emit>
-void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
+StatusOr<std::span<const uint32_t>> Selection::SelectRows(
+    const DataChunk& input) {
+  if (input.Size() > UINT32_MAX) return Status::kInvalidArgument;
   if (!BatchMayMatch(exp_, schema_, input)) {
     ++skipped_batches_;
-    return;
+    return std::span<const uint32_t>{};
   }
   std::optional<ColumnVector> predicates;
   rows_seen_ += input.Size();
@@ -396,11 +410,9 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
       }
       ++simd_batches_;
       mask.ToSelectionVector(&simd_selection_vector_);
-      if (!simd_selection_vector_.Empty()) {
-        gather_matching(simd_selection_vector_.Data(),
-                        simd_selection_vector_.Size());
-      }
-      return;
+      rows_selected_ += simd_selection_vector_.Size();
+      return std::span<const uint32_t>(simd_selection_vector_.Data(),
+                                       simd_selection_vector_.Size());
     }
   }
   auto evaluate = [&](BatchExpression& program) {
@@ -412,14 +424,13 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
     if (batch.HasValue()) {
       predicates.emplace(batch.MoveValue());
     } else if (batch.GetStatus() == Status::kQueryCanceled) {
-      FailWith(batch.GetStatus());
-      return;
+      return batch.GetStatus();
     }
     // A false sibling can suppress an arithmetic error. Replay failed
     // batches with the tolerant row evaluator.
   }
   auto eval_per_row = [&](const std::vector<Expression>& exprs,
-                          bool filter_existing) {
+                          bool filter_existing) -> Status {
     auto* target = filter_existing ? &scratch_indices_ : &selection_vector_;
     target->clear();
     const size_t n = filter_existing ? selection_vector_.size() : input.Size();
@@ -430,10 +441,7 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
           exprs, [&](const Expression& conjunct) {
             return conjunct->TryEvaluate(input.RowAt(idx), schema_);
           });
-      if (!pass.HasValue()) {
-        FailWith(pass.GetStatus());
-        return false;
-      }
+      if (!pass.HasValue()) return pass.GetStatus();
       if (pass.Value()) {
         target->push_back(idx);
       }
@@ -441,14 +449,16 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
     if (filter_existing) {
       selection_vector_.swap(scratch_indices_);
     }
-    return true;
+    return Status::kSuccess;
   };
   auto filter_bool_col = [&](const ColumnVector& col,
                              std::vector<uint32_t>* out,
                              const std::vector<uint32_t>* candidates) {
     out->clear();
     const size_t n = candidates != nullptr ? candidates->size() : input.Size();
-    const bool is_int = col.Type() == ValueType::kInt64;
+    const bool is_int = col.Type() == ValueType::kInt64 &&
+                        !col.IsHeterogeneous() &&
+                        col.IntegerData().size() == input.Size();
     const auto* bits = is_int ? col.IntegerData().data() : nullptr;
     for (size_t k = 0; k < n; ++k) {
       const uint32_t idx =
@@ -483,8 +493,7 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
       auto batch = evaluate(program);
       if (!batch.HasValue()) {
         if (batch.GetStatus() == Status::kQueryCanceled) {
-          FailWith(batch.GetStatus());
-          return;
+          return batch.GetStatus();
         }
         per_row.push_back(conjuncts_[c]);
         continue;
@@ -492,23 +501,15 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
       filter_bool_col(batch.Value(), &scratch_indices_, &selection_vector_);
       selection_vector_.swap(scratch_indices_);
     }
-    if (!per_row.empty() && !selection_vector_.empty() &&
-        !eval_per_row(per_row, true)) {
-      return;
-    }
-    if (!selection_vector_.empty()) {
-      gather_matching(selection_vector_.data(), selection_vector_.size());
-    }
-    return;
-  }
-  if (predicates) {
+    if (!per_row.empty() && !selection_vector_.empty())
+      RETURN_IF_FAIL(eval_per_row(per_row, true));
+  } else if (predicates) {
     filter_bool_col(*predicates, &selection_vector_, nullptr);
-  } else if (!eval_per_row(conjuncts_, false)) {
-    return;
+  } else {
+    RETURN_IF_FAIL(eval_per_row(conjuncts_, false));
   }
-  if (!selection_vector_.empty()) {
-    gather_matching(selection_vector_.data(), selection_vector_.size());
-  }
+  rows_selected_ += selection_vector_.size();
+  return std::span<const uint32_t>(selection_vector_);
 }
 
 void Selection::DumpHeader(std::ostream& o, int indent,

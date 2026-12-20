@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -12,6 +13,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
+#include "common/string_util.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -20,6 +22,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
@@ -52,12 +55,23 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     std::vector<int64_t>* bound) {
   if (!expression || (expression->Type() != TypeTag::kUnaryExp &&
                       expression->Type() != TypeTag::kBinaryExp &&
+                      expression->Type() != TypeTag::kCastExp &&
                       expression->Type() != TypeTag::kCaseExp &&
                       expression->Type() != TypeTag::kFunctionCallExp))
     return {};
   Item item{output};
   auto& code = item.program.code;
   std::vector<int64_t> literals;
+  auto boolean = [&](const LambScalar::Inst& value) {
+    return LambScalar::Predicate(value) ||
+           (value.kind == LambScalar::Kind::kInput &&
+            schema.GetColumn(item.inputs[value.lhs]).IsBool());
+  };
+  auto null_literal = [](const Expression& e) {
+    return e && e->Type() == TypeTag::kConstantValue &&
+           !dynamic_cast<const ParameterSlot*>(e.get()) &&
+           e->AsConstantValue().GetValue().IsNull();
+  };
   // Emit in SQL evaluation order. In particular, a NULL sibling cannot
   // suppress an earlier overflowing intermediate.
   auto emit = [&](auto&& self, const Expression& expr) -> bool {
@@ -88,6 +102,27 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
+    } else if (expr->Type() == TypeTag::kCastExp) {
+      using enum LambScalar::Kind;
+      const auto& cast = expr->AsCastExpression();
+      // TargetValueType alone also covers BOOL, narrow and unsigned
+      // integer widths, and casts that round through FLOAT32.
+      const auto target = AsciiToUpper(cast.TargetTypeName());
+      if (target != "INT64" && target != "DOUBLE" && target != "FLOAT64")
+        return false;
+      const auto type = cast.TargetValueType();
+      if (null_literal(cast.Child())) {
+        code.push_back({kNull, 0, 0, {}, type});
+        return true;
+      }
+      if (!self(self, cast.Child()) || code.size() >= UINT32_MAX ||
+          boolean(code.back()) || !LambScalar::CanCast(code.back().type, type))
+        return false;
+      code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,
+                      static_cast<uint32_t>(code.size() - 1),
+                      0,
+                      {},
+                      type});
     } else if (expr->Type() == TypeTag::kUnaryExp) {
       const auto& unary = expr->AsUnaryExpression();
       if (!self(self, unary.Child())) return false;
@@ -108,22 +143,64 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                              : nullptr;
       const bool coalesce = call && (call->FuncId() == F::kCoalesce ||
                                      call->FuncId() == F::kIfnull);
-      if (call && !coalesce && call->FuncId() != F::kIf) return false;
+      const bool if_error = call && call->FuncId() == F::kIferror;
+      if (call && !coalesce && !if_error && call->FuncId() != F::kIf) {
+        const auto& args = call->Args();
+        if (args.empty() || args.size() > 2 || !self(self, args.front()) ||
+            code.size() >= UINT32_MAX)
+          return false;
+        const auto child = static_cast<uint32_t>(code.size() - 1);
+        if (call->FuncId() == F::kIserror ||
+            call->FuncId() == F::kNulliferror) {
+          const auto type = code.back().type;
+          if (args.size() != 1 || LambScalar::Predicate(code.back()) ||
+              (type != ValueType::kInt64 && type != ValueType::kDouble))
+            return false;
+          const bool test = call->FuncId() == F::kIserror;
+          code.push_back({test ? kIsError : kNullIfError,
+                          child,
+                          0,
+                          {},
+                          test ? ValueType::kInt64 : type});
+          return true;
+        }
+        if (boolean(code[child])) return false;
+        uint32_t rhs = 0;
+        std::optional<ValueType> second;
+        if (args.size() == 2) {
+          if (!self(self, args[1]) || code.size() >= UINT32_MAX ||
+              boolean(code.back()))
+            return false;
+          rhs = static_cast<uint32_t>(code.size() - 1);
+          second = code[rhs].type;
+        }
+        const auto type =
+            LambScalar::BuiltinResult(call->FuncId(), code[child].type, second);
+        if (!type) return false;
+        code.push_back(
+            {kCallBuiltin, child, rhs, {}, *type, {}, call->FuncId()});
+        return true;
+      }
       // Fold multi-arm expressions from the right, keeping source evaluation
       // order without recursively constructing an auxiliary expression tree.
       const auto start = code.size();
       ValueType type = ValueType::kNull;
+      bool mixed = false;
       auto arm = [&](const Expression& e) {
         if (code.size() >= UINT32_MAX) return false;
-        if (!e || (e->Type() == TypeTag::kConstantValue &&
-                   !dynamic_cast<const ParameterSlot*>(e.get()) &&
-                   e->AsConstantValue().GetValue().IsNull())) {
+        if (!e || null_literal(e)) {
           code.push_back({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
         if (!self(self, e)) return false;
-        if (type == ValueType::kNull) type = code.back().type;
-        return code.back().type == type;
+        const auto& value = code.back();
+        if (boolean(value)) return false;
+        if (type == ValueType::kNull) type = value.type;
+        mixed |= type != value.type;
+        const auto common = LambScalar::BranchResult(type, value.type);
+        if (!common) return false;
+        type = *common;
+        return true;
       };
       auto last = [&] { return static_cast<uint32_t>(code.size() - 1); };
       std::vector<LambScalar::Inst> merges;
@@ -145,27 +222,46 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         const auto& args = call->Args();
         if (std::ranges::any_of(args, [](const auto& a) { return !a; }))
           return false;
-        if (coalesce) {
+        if (coalesce || if_error) {
+          // IFERROR shares the two-arm layout with IFNULL.
           if (args.size() < 2 ||
-              (call->FuncId() == F::kIfnull && args.size() != 2))
+              (call->FuncId() != F::kCoalesce && args.size() != 2))
             return false;
           for (size_t i = 0; i + 1 < args.size(); ++i) {
             if (!arm(args[i])) return false;
-            merges.push_back({kCoalesce, last()});
+            merges.push_back({if_error ? kIfError : kCoalesce, last()});
           }
         } else if (args.size() != 3 || !when(args[0], args[1]))
           return false;
-        if (!arm(args.back()) ||
-            (coalesce && !call->CoalesceType(schema).HasValue()))
-          return false;
+        if (!arm(args.back())) return false;
       }
       if (type == ValueType::kNull || merges.size() > UINT32_MAX - code.size())
         return false;
+      // The evaluator bases promotion on the resolved AST, including
+      // unchosen arms. Decline ambiguous bindings before emitting a cast.
+      if (coalesce) {
+        const auto common = call->CoalesceType(schema);
+        if (!common.HasValue() || (mixed && common.Value() != TypeTag::kDouble))
+          return false;
+      } else if (mixed) {
+        try {
+          if (expr->ResultType(schema).GetType() != TypeTag::kDouble)
+            return false;
+        } catch (const std::runtime_error&) {
+          return false;
+        }
+      }
       for (size_t i = start; i < code.size(); ++i)
         if (code[i].type == ValueType::kNull) code[i].type = type;
       for (auto it = merges.rbegin(); it != merges.rend(); ++it) {
-        it->type = type;
-        if (coalesce) it->rhs = last();
+        // A right-folded suffix can still be all INT64. Promote only at
+        // the join with a DOUBLE arm, after checked integer evaluation.
+        const auto arm_id = it->kind == kSelect ? it->rhs : it->lhs;
+        const auto result =
+            LambScalar::BranchResult(code[arm_id].type, code.back().type);
+        if (!result) return false;
+        it->type = *result;
+        if (coalesce || if_error) it->rhs = last();
         code.push_back(*it);
       }
     } else {

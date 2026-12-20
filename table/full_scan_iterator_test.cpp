@@ -25,6 +25,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -1048,6 +1049,41 @@ TEST_F(FullScanIteratorTest,
   ASSERT_SUCCESS(fresh.PreCommit());
 }
 
+TEST_F(FullScanIteratorTest, LSTablePreservesCivilDomainsOnNullColumns) {
+  Column dt("dt", ValueType::kVarChar), tm("tm", ValueType::kVarChar),
+      ts("ts", ValueType::kVarChar), txt("txt", ValueType::kVarChar);
+  dt.SetCivilKind(CivilKind::kDatetime);
+  tm.SetCivilKind(CivilKind::kTime);
+  ts.SetTextDomain(TextDomain::kTimestamp);
+  txt.SetTextDomain(TextDomain::kString);
+  const Schema schema("CivilCache", {dt, tm, ts, txt});
+  {
+    auto setup = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(setup, "CivilCache"));
+    ASSERT_SUCCESS(table
+                       .Insert(setup.txn_, Row({Value(), Value(), Value(),
+                                                Value("12:34:56")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "CivilCache"));
+
+  const auto store = BuildLSTableStore(reader.txn_, table);
+
+  ASSERT_NE(store, nullptr);
+  ASSERT_TRUE(store->lstable_schema);
+  const auto& cached = *store->lstable_schema;
+  ASSERT_EQ(cached.ColumnCount(), schema.ColumnCount() + 1);
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const auto& column = cached.GetColumn(i + 1);
+    EXPECT_EQ(column.RuntimeSqlTypeName(),
+              schema.GetColumn(i).RuntimeSqlTypeName());
+    EXPECT_EQ(column.GetTextDomain(), schema.GetColumn(i).GetTextDomain());
+  }
+}
+
 TEST_F(FullScanIteratorTest, StringDictionaryKeepsModestEstimatedSavings) {
   // Choose cardinality so encoded_bytes falls in (0.8 * source_bytes,
   // source_bytes) across STL string layouts (libc++ 24, libstdc++ 32, MSVC 48).
@@ -1995,13 +2031,18 @@ TEST_F(FullScanIteratorTest, TypedSelectionStopsBeforeUnfilteredRows) {
   ASSERT_NE(store, nullptr);
   ASSERT_EQ(store->blocks.size(), 1U);
   const auto& block = store->blocks.front();
-  auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0});
+  auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0, 2});
   std::vector<uint32_t> rows, starts;
+  const slot_t columns[] = {2, 0};
   TypedColumnSelection selection{
-      .column = 0,
+      .columns = columns,
       .rows = &rows,
-      .select = [&](const LSTableColumnBlock&, uint32_t start, size_t& take,
+      .select = [&](std::span<const LSTableColumnBlock* const> keys,
+                    uint32_t start, size_t& take,
                     std::vector<uint32_t>* out) -> StatusOr<bool> {
+        EXPECT_EQ(keys.size(), 2U);
+        EXPECT_EQ(keys.front()->type, ValueType::kDouble);
+        EXPECT_EQ(keys.back()->type, ValueType::kInt64);
         starts.push_back(start);
         take = 2;
         out->push_back(1);
@@ -2017,14 +2058,15 @@ TEST_F(FullScanIteratorTest, TypedSelectionStopsBeforeUnfilteredRows) {
   ASSERT_EQ(batch.positions.size(), 2U);
   for (uint32_t i = 0; i < 2; ++i) {
     const uint32_t r = 2 * i + 1;
-    EXPECT_EQ(batch.cells[i], r);
+    EXPECT_EQ(batch.cells[i * batch.stride], r);
     EXPECT_EQ(batch.positions[i], RowPosition(block.page_id, block.SlotAt(r)));
   }
 
   ASSERT_EQ(scan.DecodeNextTypedBatch(&batch, 6), 4U);
   EXPECT_FALSE(selection.applied);
   EXPECT_EQ(starts, (std::vector<uint32_t>{0, 2, 4, 4}));
-  for (uint32_t i = 0; i < 4; ++i) EXPECT_EQ(batch.cells[i], 4 + i);
+  for (uint32_t i = 0; i < 4; ++i)
+    EXPECT_EQ(batch.cells[i * batch.stride], 4 + i);
   EXPECT_FALSE(scan.IsValid());
   EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
 }
@@ -2041,10 +2083,12 @@ TEST_F(FullScanIteratorTest,
                    Status status = Status::kSuccess) {
     auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0});
     std::vector<uint32_t> rows;
+    const slot_t columns[] = {0};
     TypedColumnSelection selection{
-        .column = 0,
+        .columns = columns,
         .rows = &rows,
-        .select = [&](const LSTableColumnBlock&, uint32_t, size_t& take,
+        .select = [&](std::span<const LSTableColumnBlock* const>, uint32_t,
+                      size_t& take,
                       std::vector<uint32_t>* out) -> StatusOr<bool> {
           if (!status.ok()) return status;
           take = consumed;

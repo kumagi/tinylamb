@@ -324,6 +324,49 @@ TEST(MemoryBudgetTest, FaultInjectionAndQueryTelemetryScope) {
   b.ResetForTest(0);
 }
 
+TEST(MemoryBudgetTest, SpillIoSumsWorkersWithoutCountingRepeatedScopes) {
+  auto& budget = ProcessMemoryBudget::Global();
+  OocQueryMetrics query, build, probe;
+  const auto before = budget.TelemetrySnapshot();
+
+  {
+    OocQueryScope outer(&query);
+    {
+      OocQueryScope stage(&build);
+      ASSERT_TRUE(RunParallelTasks(4, [&](size_t) {
+                    OocQueryScope worker(&query);
+                    budget.RecordSpillBytes(64, 17);
+                  }).ok());
+    }
+    {
+      OocQueryScope stage(&probe);
+      budget.RecordSpillRead(32, 19);
+      budget.RecordSpillRead(96, 23);
+    }
+  }
+
+  const auto writes = build.Snapshot();
+  EXPECT_EQ(writes.spill_ops, 4U);
+  EXPECT_EQ(writes.spill_bytes, 256U);
+  EXPECT_EQ(writes.spill_write_ns, 68U);
+  EXPECT_EQ(writes.spill_read_ops, 0U);
+  const auto reads = probe.Snapshot();
+  EXPECT_EQ(reads.spill_ops, 0U);
+  EXPECT_EQ(reads.spill_read_ops, 2U);
+  EXPECT_EQ(reads.spill_read_bytes, 128U);
+  EXPECT_EQ(reads.spill_read_ns, 42U);
+  const auto total = query.Snapshot();
+  EXPECT_EQ(total.spill_ops, writes.spill_ops);
+  EXPECT_EQ(total.spill_bytes, writes.spill_bytes);
+  EXPECT_EQ(total.spill_write_ns, writes.spill_write_ns);
+  EXPECT_EQ(total.spill_read_ops, reads.spill_read_ops);
+  EXPECT_EQ(total.spill_read_bytes, reads.spill_read_bytes);
+  EXPECT_EQ(total.spill_read_ns, reads.spill_read_ns);
+  const auto after = budget.TelemetrySnapshot();
+  EXPECT_EQ(after.spill_write_ns - before.spill_write_ns, total.spill_write_ns);
+  EXPECT_EQ(after.spill_read_ns - before.spill_read_ns, total.spill_read_ns);
+}
+
 TEST(MemoryBudgetTest, TlcsReadCountsTransfersAndViewsInTheirOwnStage) {
   OocQueryMetrics query, scan, mapped;
   OocQueryScope::RecordTlcsRead(7, 7, false);

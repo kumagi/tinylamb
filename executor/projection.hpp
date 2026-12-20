@@ -8,7 +8,7 @@
 #include <span>
 #include <vector>
 
-#include "executor/batch_expression.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"

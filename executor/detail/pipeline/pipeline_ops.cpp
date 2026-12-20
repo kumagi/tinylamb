@@ -21,8 +21,10 @@
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -1733,6 +1735,32 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
   return true;
 }
 
+ParallelTableScanSource::ScanPredicate::ScanPredicate(
+    const LambProjectionStage::Item& item, std::vector<int64_t> literals,
+    const ParallelTableScanSource& scan)
+    : cold{item, std::move(literals), {}} {
+  static_assert(kMaxPackedColumns <= TypedColumnSelection::kMaxColumns);
+  if (!JitInt64Kernels::Available()) return;
+  input_columns.reserve(item.inputs.size());
+  size_t count = 0;
+  for (const auto& inst : item.program.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.type != ValueType::kInt64) return;
+    const auto column = item.inputs[inst.lhs];
+    if (column >= scan.OutputColumnCount()) return;
+    const auto slot = scan.TableColumnSlot(column);
+    if (slot >= scan.table_->GetSchema().ColumnCount()) return;
+    size_t index = 0;
+    while (index < count && slots[index] != slot) ++index;
+    if (index == count) {
+      if (count == slots.size()) return;
+      slots[count++] = slot;
+    }
+    input_columns.push_back(static_cast<uint8_t>(index));
+  }
+  slot_count = count;
+}
+
 const LambProjectionStage::Bound&
 ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
   if (!JitInt64Kernels::Available()) return cold;
@@ -1751,12 +1779,15 @@ ParallelTableScanSource::ScanPredicate::ForBatch(size_t rows) const {
 }
 
 const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
-    JitPackedLayout layout, size_t rows) const {
+    std::span<const JitPackedLayout> layouts, size_t rows) const {
   if (!JitInt64Kernels::Available()) return nullptr;
   // Each slot is claimed once. Limit specialization even if neighboring
   // subregions use different bit widths. call_once publishes the kernel.
-  const auto tag = static_cast<uint16_t>(
-      1 + layout.bits + 128 * layout.msb_first + 256 * layout.dictionary);
+  static_assert(9 * kMaxPackedColumns < 32);
+  uint32_t tag = 1;
+  for (const auto& layout : layouts)
+    tag = (tag << 9) | layout.bits | (uint32_t{layout.msb_first} << 7) |
+          (uint32_t{layout.dictionary} << 8);
   for (auto& binding : compressed) {
     auto seen = binding.tag.load(std::memory_order_relaxed);
     if (seen == 0 && binding.tag.compare_exchange_strong(
@@ -1769,8 +1800,8 @@ const JitInt64Kernels* ParallelTableScanSource::ScanPredicate::BindPacked(
       if (before < threshold && rows < threshold - before) return nullptr;
     }
     std::call_once(binding.promote, [&] {
-      binding.kernel =
-          JitInt64Kernels::CompilePackedSelection(cold.stage.program, layout);
+      binding.kernel = JitInt64Kernels::CompilePackedSelection(
+          cold.stage.program, layouts, input_columns);
     });
     return binding.kernel ? &*binding.kernel : nullptr;
   }
@@ -1806,16 +1837,19 @@ void ParallelTableScanSource::SetRowFilter(
       if (auto stage =
               LambFilterStage::Match(combined, output_schema_, &literals)) {
         row_filter_batch_.emplace<ScanPredicate>(*stage->predicate,
-                                                 std::move(literals));
-      } else if (auto bytecode = BytecodeCompiler::Compile(
-                     combined, output_schema_,
-                     BytecodeCompiler::Context::kFilter)) {
-        row_filter_batch_.emplace<BytecodeProgram>(std::move(*bytecode));
+                                                 std::move(literals), *this);
+      } else if (programs.complete) {
+        if (auto bytecode = BytecodeCompiler::Compile(
+                combined, output_schema_, BytecodeCompiler::Context::kFilter))
+          row_filter_batch_.emplace<BytecodeProgram>(std::move(*bytecode));
       }
     }
   }
   row_filter_ = std::make_unique<relational_detail::CompiledScanFilter>(
       std::move(filter));
+  // With no worker programs MatchScanFilterWorker still checks fixed
+  // comparisons and returns "defer" for each unresolved residual. This
+  // preserves tolerant row replay on layout mismatch or scalar failure.
   row_filter_programs_ =
       std::make_unique<relational_detail::WorkerScanFilterPrograms>(
           std::move(programs));
@@ -2694,33 +2728,28 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
                                       dst);
 }
 
-std::optional<slot_t> ParallelTableScanSource::CompressedFilterColumn() const {
+std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
+    const {
   const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || HasRuntimeFilters() || !JitInt64Kernels::Available())
-    return std::nullopt;
-  const auto& inputs = predicate->cold.stage.inputs;
-  if (inputs.empty() || !std::ranges::all_of(inputs, [&](size_t col) {
-        return col == inputs.front();
-      }))
-    return std::nullopt;
-  return TableColumnSlot(inputs.front());
+  if (!predicate || !predicate->slot_count || HasRuntimeFilters()) return {};
+  return std::span(predicate->slots).first(predicate->slot_count);
 }
 
-StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
-    PipelineContext* ctx, const LSTableColumnBlock& cb, uint32_t r0,
-    size_t& take, std::vector<uint32_t>* out_sel) const {
-  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || !take || cb.type != ValueType::kInt64 || cb.is_unsigned ||
-      take > UINT32_MAX - r0 || (cb.has_null && cb.Nulls().size() < r0 + take))
-    return false;
+namespace {
+std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
+                                            uint32_t r0, size_t take) {
+  if (cb.type != ValueType::kInt64 || cb.is_unsigned ||
+      (cb.has_null && cb.Nulls().size() < r0 + take))
+    return std::nullopt;
   PaxPackedView view{};
   if (!cb.pax_native_bytes.empty()) {
     const auto sub = FindPaxPackedView(cb.pax_native_bytes, r0);
-    if (!sub) return false;
+    if (!sub) return std::nullopt;
     view = *sub;
   } else if (cb.dict && cb.dict->active && !cb.dict_codes.empty()) {
     const auto entries = cb.dict->IntEntries();
-    if (entries.empty() || cb.dict_codes.size() < r0 + take) return false;
+    if (entries.empty() || cb.dict_codes.size() < r0 + take)
+      return std::nullopt;
     view = {cb.dict_codes,
             0,
             static_cast<uint32_t>(r0 + take),
@@ -2735,7 +2764,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
                            cb.min_int != cb.for_base)) ||
         (cb.for_width != 0 && cb.for_width != 1 && cb.for_width != 2 &&
          cb.for_width != 4))
-      return false;
+      return std::nullopt;
     view = {cb.for_bytes,
             0,
             static_cast<uint32_t>(r0 + take),
@@ -2743,65 +2772,98 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumn(
             static_cast<uint8_t>(8 * cb.for_width),
             false};
   }
-  const auto offset = r0 - view.start_row;
-  if (offset >= view.row_count) return false;
-  const auto n = std::min<size_t>(take, view.row_count - offset);
-  const auto* kernel = predicate->BindPacked(
-      {view.bits, view.msb_first, !view.dictionary.empty()}, n);
+  return view;
+}
+}  // namespace
+
+StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
+    PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
+    uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const {
+  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
+  if (!predicate || !take || take > UINT32_MAX - r0 || columns.empty() ||
+      columns.size() != predicate->slot_count)
+    return false;
+  std::array<PaxPackedView, kMaxPackedColumns> views{};
+  std::array<JitPackedLayout, kMaxPackedColumns> layouts{};
+  std::array<JitPackedInput, kMaxPackedColumns> inputs{};
+  std::array<uint32_t, kMaxPackedColumns> run_end{};
+  bool has_runs = false, has_dict = false, has_for = false;
+  size_t n = take;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& cb = *columns[i];
+    auto sub = ScanPackedView(cb, r0, take);
+    if (!sub) return false;
+    auto& view = views[i];
+    view = *sub;
+    const auto offset = r0 - view.start_row;
+    if (offset >= view.row_count) return false;
+    n = std::min<size_t>(n, view.row_count - offset);
+    const bool dict = !view.dictionary.empty();
+    layouts[i] = {view.bits, view.msb_first, dict};
+    inputs[i] = {view.deltas, offset,
+                 cb.has_null ? cb.Nulls().data() + r0 : nullptr, view.base,
+                 view.dictionary};
+    if (!view.runs.empty())
+      has_runs = true;
+    else if (dict)
+      has_dict = true;
+    else
+      has_for = true;
+  }
+  const auto* kernel =
+      predicate->BindPacked(std::span(layouts).first(columns.size()), n);
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
   out_sel->resize(n);
-  const uint8_t* nulls = cb.has_null ? cb.Nulls().data() + r0 : nullptr;
-  const auto* literals = predicate->cold.literals.data();
-  const bool rle = !view.runs.empty();
+  // A run is a constant (width zero). Each cursor advances independently
+  // in its own subregion; split at the earliest run end across all keys.
   size_t count = 0;
-  if (!rle) {
-    count =
-        kernel->RunPackedSelection(view.deltas, offset, nulls, view.base, n,
-                                   literals, out_sel->data(), view.dictionary);
-  } else {
-    // A run is a constant input. Clip both ends to this slice, keeping
-    // nulls and the output positions relative to the original batch.
-    size_t skip = offset;
-    for (size_t done = 0; done < n;) {
-      int64_t value;
-      uint32_t length;
-      if (!view.NextRun(&value, &length) || !length) {
-        count = n + 1;
-        break;
+  for (size_t done = 0; done < n;) {
+    size_t part = n - done;
+    for (size_t i = 0; i < columns.size(); ++i) {
+      auto& input = inputs[i];
+      if (run_end[i] || !views[i].runs.empty()) {
+        while (run_end[i] <= input.first_row) {
+          uint32_t length;
+          if (!views[i].NextRun(&input.base, &length) || !length ||
+              length > views[i].row_count - run_end[i]) {
+            out_sel->clear();
+            return false;
+          }
+          run_end[i] += length;
+        }
+        part = std::min<size_t>(part, run_end[i] - input.first_row);
       }
-      if (skip >= length) {
-        skip -= length;
-        continue;
-      }
-      const auto part = std::min(n - done, length - skip);
-      skip = 0;
-      const auto kept = kernel->RunPackedSelection(
-          {}, 0, nulls ? nulls + done : nullptr, value, part, literals,
-          out_sel->data() + count);
-      if (kept > part) {
-        count = n + 1;
-        break;
-      }
+    }
+    const auto kept = kernel->RunPackedSelection(
+        std::span(inputs).first(columns.size()), part,
+        predicate->cold.literals.data(), out_sel->data() + count);
+    if (kept > part) {
+      // Replay the entire slice. Neither the input cursor nor any prefix
+      // of the logical selection has been published.
+      out_sel->clear();
+      return false;
+    }
+    if (done)
       for (size_t k = 0; k < kept; ++k)
         (*out_sel)[count + k] += static_cast<uint32_t>(done);
-      count += kept;
-      done += part;
-    }
+    count += kept;
+    done += part;
+    if (done != n)
+      for (auto& input : std::span(inputs).first(columns.size())) {
+        input.first_row += static_cast<uint32_t>(part);
+        if (input.nulls) input.nulls += part;
+      }
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  if (count > n) {
-    // Nothing has been emitted or advanced. Replay with the ordinary
-    // evaluator so that overflow and short-circuit semantics are preserved.
-    out_sel->clear();
-    return false;
-  }
   take = n;
   out_sel->resize(count);
-  auto& counter = rle                       ? ctx->lamb_rle_jit_batches
-                  : view.dictionary.empty() ? ctx->lamb_for_jit_batches
-                                            : ctx->lamb_dict_jit_batches;
-  counter.fetch_add(1, std::memory_order_relaxed);
+  if (has_runs)
+    ctx->lamb_rle_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  if (has_dict)
+    ctx->lamb_dict_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  if (has_for)
+    ctx->lamb_for_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -3517,11 +3579,14 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
                                               direct_take, &w.filter_sel);
     if (!direct) {
       direct_take = std::min(direct_take, remaining);
-      if (const auto col = CompressedFilterColumn()) {
-        ASSIGN_OR_RETURN(
-            bool, compressed,
-            TryFilterPackedColumn(ctx, blk.columns[*col], w.lstable_row_cursor,
-                                  direct_take, &w.filter_sel));
+      if (const auto cols = CompressedFilterColumns(); !cols.empty()) {
+        std::array<const LSTableColumnBlock*, kMaxPackedColumns> keys{};
+        for (size_t i = 0; i < cols.size(); ++i)
+          keys[i] = &blk.columns[cols[i]];
+        ASSIGN_OR_RETURN(bool, compressed,
+                         TryFilterPackedColumns(
+                             ctx, std::span(keys).first(cols.size()),
+                             w.lstable_row_cursor, direct_take, &w.filter_sel));
         direct = compressed;
       }
     }
@@ -3741,14 +3806,14 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
       }
       w.typed_chunk.Reset();
       TypedColumnSelection selection;
-      if (const auto col = CompressedFilterColumn()) {
-        selection.column = *col;
+      selection.columns = CompressedFilterColumns();
+      if (!selection.columns.empty()) {
         selection.rows = &w.filter_sel;
-        selection.select = [this, ctx](const LSTableColumnBlock& cb,
-                                       uint32_t r0, size_t& n,
-                                       std::vector<uint32_t>* rows) {
-          return TryFilterPackedColumn(ctx, cb, r0, n, rows);
-        };
+        selection.select =
+            [this, ctx](std::span<const LSTableColumnBlock* const> keys,
+                        uint32_t r0, size_t& n, std::vector<uint32_t>* rows) {
+              return TryFilterPackedColumns(ctx, keys, r0, n, rows);
+            };
         w.typed_batch.selection = &selection;
       }
       const auto decoded = FillTypedBatch(
@@ -3942,26 +4007,12 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
       compiled->stage.emplace(*stage->predicate, std::move(literals),
                               std::nullopt);
       compiled->threshold = JitDefaultThresholdRows();
-    } else {
-      compiled->bytecode = BytecodeCompiler::Compile(
-          predicate_, input_schema_, BytecodeCompiler::Context::kFilter);
-    }
-    if (compiled->bytecode.has_value()) {
-      std::vector<uint8_t> seen(input_schema_.ColumnCount(), 0);
-      for (const BytecodeInstruction& inst :
-           compiled->bytecode->Instructions()) {
-        if (inst.opcode == BytecodeOp::kLoadColumn &&
-            inst.operand < seen.size() && seen[inst.operand] == 0) {
-          seen[inst.operand] = 1;
-          compiled->referenced_cols.push_back(inst.operand);
-        }
-      }
     }
   }
   // Pass-through operators may carry compressed multiplicities.
   if (!compiled->always_true) compiled->estimate = estimate;
   compiled_ = std::move(compiled);
-  if (!compiled_->stage)
+  if (!compiled_->stage && !compiled_->always_true && !compiled_->always_false)
     selection_ =
         std::make_unique<Selection>(predicate_, input_schema_, nullptr);
 }
@@ -3974,16 +4025,11 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
       compiled_(std::move(compiled)) {}
 
 std::unique_ptr<PipelineOperator> FilterOp::CloneForWorker() const {
-  return std::unique_ptr<FilterOp>(
+  auto worker = std::unique_ptr<FilterOp>(
       new FilterOp(predicate_, input_schema_, compiled_));
-}
-
-Selection* FilterOp::EnsureSelection() {
-  if (selection_ == nullptr) {
-    selection_ =
-        std::make_unique<Selection>(predicate_, input_schema_, nullptr);
-  }
-  return selection_.get();
+  if (selection_)
+    worker->selection_ = std::make_unique<Selection>(*selection_, nullptr);
+  return worker;
 }
 
 // Bound only for this call. A selection change can invalidate rows.indices
@@ -4061,22 +4107,19 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto& code = stage.program.code;
   ColumnVector col(code.back().type, input.Size());
   std::vector<Value> values(code.size());
-  // In a verified postorder tree each child ends at one instruction.
-  // Record only edges that can skip the following subtree. Zero cannot
-  // be a parent instruction.
   using enum LambScalar::Kind;
-  std::vector<uint32_t> control_parent;
-  if (stage.program.HasShortCircuit()) {
-    control_parent.resize(code.size());
-    for (size_t id = 0; id < code.size(); ++id) {
-      const auto& inst = code[id];
-      if (inst.kind == kSelect || inst.kind == kCoalesce ||
-          (inst.kind == kBinary && LambScalar::IsLogical(inst.op)))
-        control_parent[inst.lhs] = static_cast<uint32_t>(id);
-      if (inst.kind == kSelect)
-        control_parent[inst.rhs] = static_cast<uint32_t>(id);
+  const auto parents = stage.program.ControlParents();
+  // A failure in a fallback belongs to the enclosing handler, never
+  // the handler whose primary expression has already failed.
+  auto handler_for = [&](size_t id) -> uint32_t {
+    while (!parents.empty() && parents[id]) {
+      const auto parent = parents[id];
+      if (LambScalar::HandlesError(code[parent].kind) && code[parent].lhs == id)
+        return parent;
+      id = parent;
     }
-  }
+    return 0;
+  };
   auto finish_branch = [&](size_t parent, size_t child) {
     values[parent] = code[parent].type == ValueType::kDouble
                          ? PromoteBranchToDouble(values[child])
@@ -4091,6 +4134,13 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kNull:
           values[id] = Value();
           break;
+        case kIsError:
+          values[id] = Value(0);
+          break;
+        case kNullIfError:
+          values[id] = values[inst.lhs];
+          break;
+        case kIfError:
         case kSelect:
         case kCoalesce:
           // Only the final arm falls through to the parent instruction.
@@ -4103,24 +4153,51 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         case kLiteral:
           values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
-        case kUnary: {
-          ASSIGN_OR_RETURN(Value, result,
-                           TryEvaluateUnary(inst.unary, values[inst.lhs]));
-          values[id] = std::move(result);
-          break;
-        }
+        case kCast:
+        case kSafeCast:
+        case kCallBuiltin:
+        case kUnary:
         case kBinary: {
-          ASSIGN_OR_RETURN(
-              Value, result,
-              TryEvaluateBinary(inst.op, values[inst.lhs], values[inst.rhs]));
-          values[id] = std::move(result);
+          auto result = [&]() -> StatusOr<Value> {
+            const auto& arg = values[inst.lhs];
+            if (inst.kind == kCast || inst.kind == kSafeCast)
+              return TryCastValue(
+                  arg, inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64",
+                  inst.type, inst.kind == kSafeCast);
+            if (inst.kind == kCallBuiltin) {
+              if (!inst.rhs) return ExecuteMathBuiltin(inst.builtin, {&arg, 1});
+              const Value args[] = {arg, values[inst.rhs]};
+              return ExecuteMathBuiltin(inst.builtin, args);
+            }
+            if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
+            return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
+          }();
+          if (result.HasValue()) {
+            values[id] = result.MoveValue();
+            break;
+          }
+          const auto handler = handler_for(id);
+          if (!handler) return result.GetStatus();
+          if (code[handler].kind == kIfError) {
+            // Continue at the first instruction of the fallback.
+            id = code[handler].lhs;
+            continue;
+          }
+          id = handler;
+          values[id] = code[id].kind == kIsError ? Value(1) : Value();
           break;
         }
       }
       // A completed branch may itself decide an enclosing branch.
-      while (!control_parent.empty() && control_parent[id]) {
-        const auto parent = control_parent[id];
+      while (!parents.empty() && parents[id]) {
+        const auto parent = parents[id];
         const auto& branch = code[parent];
+        if (branch.kind != kSelect &&
+            (id != branch.lhs ||
+             (branch.kind != kIfError && branch.kind != kCoalesce &&
+              !(branch.kind == kBinary && LambScalar::IsLogical(branch.op)))))
+          break;
+        if (branch.kind == kSelect && id == parent - 1) break;
         if (branch.kind == kSelect && id == branch.lhs) {
           // The loop increment enters THEN, or ELSE after skipping THEN.
           if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
@@ -4174,15 +4251,39 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
     if (before < compiled_->threshold && n < compiled_->threshold - before)
       return false;
   }
-  if (!input.HasNamedLayout(input_schema_)) return false;
-  const auto& stage = *compiled_->stage;
-  const auto& projection = *project.compiled_;
+  ASSIGN_OR_RETURN(bool, ran,
+                   project.TryRunStage(ctx, input, output, nullptr, this));
+  if (!ran) return false;
+  const size_t count = output->Size();
+  if (!promoted_) {
+    compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
+    promoted_ = true;
+  }
+  RecordBatch(n, count);
+  compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
+  if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
+                                      const DataChunk& input, DataChunk* output,
+                                      DataChunk* owned, FilterOp* filter) {
+  const size_t n = input.Size();
+  if (!n || n > kDefaultVectorSize || input.PhysicalSize() > UINT32_MAX ||
+      !input.HasNamedLayout(input_schema_))
+    return false;
+  const auto check = [&]() {
+    return ctx ? ctx->CheckCancelled()
+               : Transaction::CheckThreadStatementTimeout();
+  };
+  const auto* stage = filter ? &*filter->compiled_->stage : nullptr;
+  const auto& projection = *compiled_;
   const auto maps = projection.bound_count;
   struct Scratch {
     std::array<int64_t, kDefaultVectorSize> values;
     std::array<uint8_t, kDefaultVectorSize> nulls;
   };
-  size_t slots = 0;
+  size_t slots = stage ? stage->stage.inputs.size() : 0;
   for (const auto& binding : projection.outputs) {
     if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {
       if (item->stage.inputs.size() > SIZE_MAX - slots) return false;
@@ -4206,7 +4307,10 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
       return false;
   }
   std::vector<LambScalar::Input> predicates, views;
-  if (!BindStageInputs(input, stage.stage, predicates)) return false;
+  if (stage) {
+    slots -= stage->stage.inputs.size();
+    if (!BindStageInputs(input, stage->stage, predicates)) return false;
+  }
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
       std::ranges::any_of(input.Selection(), [&](uint32_t i) {
@@ -4220,44 +4324,72 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   results.reserve(maps);
   views.reserve(
       slots);  // Output descriptors borrow slices until RunStage returns.
-  const bool compile = fused_project_.lock() != project.compiled_;
-  std::vector<const LambScalar*> programs;
-  if (compile) programs.reserve(maps);
   for (const auto& binding : projection.outputs) {
     const auto* item = std::get_if<LambProjectionStage::Bound>(&binding);
     if (!item) continue;
     const auto base = views.size();
     if (!BindStageInputs(input, item->stage, views)) return false;
-    if (compile) programs.push_back(&item->stage.program);
     auto& scratch = results.empty() ? first : extra[results.size() - 1];
     results.push_back({views.data() + base, item->literals.data(),
                        scratch.values.data(), scratch.nulls.data()});
   }
-  if (compile) {
-    fused_ = JitInt64Kernels::CompileStage(programs, &stage.stage.program);
-    fused_project_ = project.compiled_;
-    RETURN_IF_FAIL(check());
+  // Workers share the standalone kernel. An adjacent filter owns its
+  // fused binding and may be paired with a different projection on replay.
+  auto compile = [&] {
+    std::vector<const LambScalar*> programs;
+    programs.reserve(maps);
+    for (const auto& binding : projection.outputs)
+      if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
+        programs.push_back(&item->stage.program);
+    return JitInt64Kernels::CompileStage(
+        programs, stage ? &stage->stage.program : nullptr);
+  };
+  if (filter) {
+    if (filter->fused_project_.lock() != compiled_) {
+      filter->fused_ = compile();
+      filter->fused_project_ = compiled_;
+    }
+  } else {
+    std::call_once(projection.compile_wide,
+                   [&] { projection.wide_kernel = compile(); });
   }
-  if (!fused_) return false;
+  const auto& kernel = filter ? filter->fused_ : projection.wide_kernel;
+  if (!kernel) return false;
+  RETURN_IF_FAIL(check());
   std::array<uint32_t, kDefaultVectorSize> logical, physical;
-  const auto count = fused_->RunStage(
+  const auto count = kernel->RunStage(
       results, input.HasSelection() ? input.Selection().data() : nullptr, n,
-      predicates.data(), stage.literals.data(), logical.data());
+      predicates.data(), stage ? stage->literals.data() : nullptr,
+      stage ? logical.data() : nullptr);
+  if (!filter && ctx)
+    ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
   for (size_t i = 0; i < count; ++i) {
+    if (!filter) logical[i] = static_cast<uint32_t>(i);
     if (logical[i] >= n) return Status::kInvalidArgument;
     physical[i] = static_cast<uint32_t>(input.MapRowIndex(logical[i]));
   }
 
-  // Gather even last-use references. Publication must leave the original
-  // batch available to replay every output on failure.
+  // Last-use transfers are possible only for unfiltered owned input.
+  // Keep every input available until all fallible checks have succeeded.
   std::vector<ColumnVector> cols;
   cols.reserve(projection.outputs.size());
   size_t index = 0;
+  auto next = projection.transfers.begin();
   for (const auto& binding : projection.outputs) {
+    if (owned && next != projection.transfers.end() &&
+        next->first == cols.size()) {
+      cols.emplace_back();
+      ++next;
+      continue;
+    }
     if (const auto* slot = std::get_if<size_t>(&binding)) {
       const auto& src = input.ColumnAt(*slot);
+      if (!filter && !input.HasSelection()) {
+        cols.push_back(src);
+        continue;
+      }
       auto& dst = cols.emplace_back(src.Type(), count);
       dst.SetAllowHeterogeneous(src.AllowHeterogeneous() ||
                                 src.IsHeterogeneous());
@@ -4276,17 +4408,10 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
     if (pos != RowPosition{}) batch.SetPositionAt(i, pos);
   }
   RETURN_IF_FAIL(check());
+  if (owned)
+    for (auto [dst, src] : projection.transfers)
+      batch.ColumnAt(dst) = std::move(owned->ColumnAt(src));
   *output = std::move(batch);
-  if (!promoted_) {
-    compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
-    promoted_ = true;
-  }
-  if (selection_) selection_->RecordEvaluated(n, count);
-  if (!count) ++empty_batches_;
-  if (count == n) ++all_pass_batches_;
-  RecordBatch(n, count);
-  compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
-  if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -4340,185 +4465,44 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
-bool FilterOp::EvalUnselected(PipelineContext*, const DataChunk& input,
-                              bool* empty, bool* all_pass) {
-  const size_t n = input.Size();
-  if (!compiled_->bytecode) return false;
-  auto batch = compiled_->bytecode->TryEvaluateBatch(input);
-  if (!batch.HasValue()) return false;
-  AppendTruthyIndices(batch.Value(), n, &selection_vector_);
-  if (selection_ != nullptr) {
-    selection_->RecordEvaluated(n, selection_vector_.size());
+// Both consumers take logical positions. Only SetSelection needs to compose
+// them with a previous selection, and only after all lanes have succeeded.
+StatusOr<std::span<const uint32_t>> FilterOp::SelectBatch(
+    PipelineContext* ctx, const DataChunk& input, bool* all_pass) {
+  *all_pass = false;
+  std::span<const uint32_t> rows;
+  if (input.Empty() || compiled_->always_false) return rows;
+  const bool matching = input.ColumnCount() == input_schema_.ColumnCount();
+  if (matching && compiled_->always_true) {
+    *all_pass = true;
+    return rows;
   }
-  *empty = selection_vector_.empty();
-  *all_pass = (selection_vector_.size() == n);
-  if (*empty) {
-    ++empty_batches_;
-  } else if (*all_pass) {
-    ++all_pass_batches_;
+  if (matching && compiled_->stage) {
+    RETURN_IF_FAIL(EvaluateSelection(ctx, input));
+    rows = selection_vector_;
+  } else {
+    if (!selection_)
+      selection_ =
+          std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+    const auto skipped = selection_->SkippedBatches();
+    const auto jit = selection_->JitBatches();
+    ASSIGN_OR_RETURN(std::span<const uint32_t>, selected,
+                     selection_->SelectRows(input));
+    rows = selected;
+    if (selection_->SkippedBatches() != skipped)
+      compiled_->skipped_batches.fetch_add(1, std::memory_order_relaxed);
+    if (selection_->JitBatches() != jit)
+      compiled_->fallback_jit_batches.fetch_add(selection_->JitBatches() - jit,
+                                                std::memory_order_relaxed);
   }
-  return true;
+  *all_pass = matching && rows.size() == input.Size();
+  return rows;
 }
 
-void FilterOp::CommitSelectionResult(DataChunk* chunk, bool* handled) {
-  const size_t n = chunk->Size();
-  if (selection_ != nullptr) {
-    selection_->RecordEvaluated(n, selection_vector_.size());
-  }
-  *handled = true;
-  if (selection_vector_.empty()) {
-    ++empty_batches_;
-    chunk->SliceInPlace(0, 0);
-    return;
-  }
-  if (selection_vector_.size() == n) {
-    ++all_pass_batches_;
-    return;
-  }
-  chunk->SetSelection(selection_vector_);
-}
-
-FilterOp::QuickEval FilterOp::ClassifyBatch(size_t n, size_t col_count) {
-  const bool matching_width = (col_count == input_schema_.ColumnCount());
-  if (compiled_->always_false) {
-    ++empty_batches_;
-    if (selection_ != nullptr) {
-      selection_->RecordEvaluated(n, 0);
-    }
-    return QuickEval::kEmpty;
-  }
-  if (compiled_->always_true && matching_width) {
-    ++all_pass_batches_;
-    if (selection_ != nullptr) {
-      selection_->RecordEvaluated(n, n);
-    }
-    return QuickEval::kAllPass;
-  }
-  if (compiled_->stage && matching_width) return QuickEval::kStage;
-  return (compiled_->bytecode && matching_width) ? QuickEval::kBytecode
-                                                 : QuickEval::kFallback;
-}
-
-bool FilterOp::BuildSelectedColumnViews(const DataChunk& chunk,
-                                        std::span<const uint32_t> sel) {
-  const size_t phys_n = chunk.PhysicalSize();
-  const size_t ncols = chunk.ColumnCount();
-  if (sel_col_views_.size() < ncols) {
-    sel_col_views_.resize(ncols);
-    sel_null_bufs_.resize(ncols);
-    sel_sv_bufs_.resize(ncols);
-  }
-  for (uint16_t c : compiled_->referenced_cols) {
-    if (c >= ncols) {
-      return false;
-    }
-    const ColumnVector& col = chunk.ColumnAt(c);
-    if (col.IsHeterogeneous() || col.Size() != phys_n ||
-        (col.Type() == ValueType::kVarChar &&
-         (col.HasMixedCollation() ||
-          col.ColumnCollation() != Collation::kNone))) {
-      return false;
-    }
-    BytecodeColumnView view{};
-    view.type = col.Type();
-    view.is_unsigned = col.IsUnsigned();
-    view.is_uniform = true;
-    if (col.Type() == ValueType::kNull) {
-      view.has_null = true;
-      view.encoding = BytecodeColumnView::Encoding::kConstant;
-      view.const_is_null = true;
-      sel_col_views_[c] = view;
-      continue;
-    }
-    if (HasAnyNullWord(col.NullBitmap())) {
-      auto& nbuf = sel_null_bufs_[c];
-      if (nbuf.size() < phys_n) {
-        nbuf.resize(phys_n, 0);
-      }
-      bool any_sel_null = false;
-      for (uint32_t r : sel) {
-        const uint8_t is_n = col.IsNull(r) ? 1U : 0U;
-        nbuf[r] = is_n;
-        any_sel_null |= (is_n != 0U);
-      }
-      if (any_sel_null) {
-        view.has_null = true;
-        view.nulls = nbuf.data();
-      }
-    }
-    switch (col.Type()) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        if (col.IntegerData().size() < phys_n) {
-          return false;
-        }
-        view.ints = col.IntegerData().data();
-        break;
-      case ValueType::kDouble:
-        if (col.DoubleData().size() < phys_n) {
-          return false;
-        }
-        view.doubles = col.DoubleData().data();
-        break;
-      case ValueType::kVarChar: {
-        if (col.Size() < phys_n) {
-          return false;
-        }
-        auto& svbuf = sel_sv_bufs_[c];
-        if (svbuf.size() < phys_n) {
-          svbuf.resize(phys_n);
-        }
-        for (uint32_t r : sel) {
-          svbuf[r] = col.StringViewAt(r);
-        }
-        view.strings = svbuf.data();
-        break;
-      }
-      default:
-        return false;
-    }
-    sel_col_views_[c] = view;
-  }
-  return true;
-}
-
-void FilterOp::CollectSinkSelection(const BytecodeColumnSink& sink,
-                                    std::span<const uint32_t> sel, size_t n) {
-  selection_vector_.clear();
-  selection_vector_.reserve(n);
-  const bool check_null = sink.has_null && sel_sink_nulls_.size() >= n;
-  auto valid = [&](size_t i) noexcept {
-    return !check_null || sel_sink_nulls_[i] == 0;
-  };
-  if (!sink.is_uniform) {
-    for (size_t i = 0; i < n; ++i) {
-      if (i < sel_sink_fallback_.size() && sel_sink_fallback_[i].Truthy()) {
-        selection_vector_.push_back(sel[i]);
-      }
-    }
-  } else if (sink.type == ValueType::kInt64) {
-    for (size_t i = 0; i < n; ++i) {
-      if (valid(i) && sel_sink_ints_[i] != 0) {
-        selection_vector_.push_back(sel[i]);
-      }
-    }
-  } else if (sink.type == ValueType::kDouble) {
-    for (size_t i = 0; i < n; ++i) {
-      if (valid(i) && sel_sink_doubles_[i] != 0.0) {
-        selection_vector_.push_back(sel[i]);
-      }
-    }
-  } else if (sink.type != ValueType::kNull) {
-    for (size_t i = 0; i < n; ++i) {
-      if (valid(i)) {
-        selection_vector_.push_back(sel[i]);
-      }
-    }
-  }
-}
-
-void FilterOp::RecordBatch(size_t input, size_t output) const {
-  if ((!compiled_->estimate && !compiled_->stage) || !input) return;
+void FilterOp::RecordBatch(size_t input, size_t output) {
+  if (!input) return;
+  if (!output) ++empty_batches_;
+  if (output == input) ++all_pass_batches_;
   compiled_->input_rows.fetch_add(input, std::memory_order_relaxed);
   compiled_->output_rows.fetch_add(output, std::memory_order_relaxed);
 }
@@ -4537,88 +4521,32 @@ std::optional<FilterOp::Observation> FilterOp::ObservedRows() const {
 
 Status FilterOp::ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
                                          bool* /*exhausted*/, bool* handled) {
-  const auto input = chunk->Size();
-  RETURN_IF_FAIL(TrySelect(ctx, chunk, handled));
-  if (*handled) RecordBatch(input, chunk->Size());
-  return Status::kSuccess;
-}
-
-Status FilterOp::TrySelect(PipelineContext* ctx, DataChunk* chunk,
-                           bool* handled) {
   *handled = false;
-  if (chunk->Empty()) {
-    *handled = true;
+  if (!chunk->Empty() && !compiled_->always_false &&
+      chunk->ColumnCount() != input_schema_.ColumnCount())
     return Status::kSuccess;
-  }
   const size_t n = chunk->Size();
-  switch (ClassifyBatch(n, chunk->ColumnCount())) {
-    case QuickEval::kEmpty:
+  bool all_pass = false;
+  ASSIGN_OR_RETURN(std::span<const uint32_t>, rows,
+                   SelectBatch(ctx, *chunk, &all_pass));
+  if (!all_pass && n) {
+    if (rows.empty()) {
       chunk->SliceInPlace(0, 0);
-      *handled = true;
-      return Status::kSuccess;
-    case QuickEval::kAllPass:
-      *handled = true;
-      return Status::kSuccess;
-    case QuickEval::kFallback:
-      return Status::kSuccess;
-    case QuickEval::kStage:
-      RETURN_IF_FAIL(EvaluateSelection(ctx, *chunk));
-      // SetSelection replaces the physical index list. Gather below, in
-      // contrast, consumes logical positions within the current selection.
-      if (chunk->HasSelection())
-        for (auto& row : selection_vector_) row = chunk->Selection()[row];
-      CommitSelectionResult(chunk, handled);
-      return Status::kSuccess;
-    case QuickEval::kBytecode:
-      break;
-  }
-  if (!chunk->HasSelection()) {
-    bool empty = false;
-    bool all_pass = false;
-    if (!EvalUnselected(ctx, *chunk, &empty, &all_pass)) {
-      return Status::kSuccess;
-    }
-    *handled = true;
-    if (empty) {
-      chunk->SliceInPlace(0, 0);
-    } else if (!all_pass) {
+    } else if (chunk->HasSelection()) {
+      const auto previous = chunk->Selection();
+      // Verified stages already own their logical row buffer. For the
+      // Selection adapter, keep the borrowed indices read-only.
+      if (rows.data() != selection_vector_.data())
+        selection_vector_.resize(rows.size());
+      for (size_t i = 0; i < rows.size(); ++i)
+        selection_vector_[i] = previous[rows[i]];
       chunk->SetSelection(selection_vector_);
+    } else {
+      chunk->SetSelection(rows);
     }
-    return Status::kSuccess;
   }
-  const std::optional<BytecodeProgram>& bytecode = compiled_->bytecode;
-  if (!bytecode.has_value() || !bytecode->FastInterpretable()) {
-    return Status::kSuccess;
-  }
-  const BytecodeProgram& bc = *bytecode;
-  const std::span<const uint32_t> sel = chunk->Selection();
-  if (!BuildSelectedColumnViews(*chunk, sel)) {
-    return Status::kSuccess;
-  }
-  sel_sink_nulls_.clear();
-  sel_sink_ints_.clear();
-  sel_sink_doubles_.clear();
-  sel_sink_strings_.clear();
-  sel_sink_fallback_.clear();
-  BytecodeColumnSink sink;
-  sink.nulls = &sel_sink_nulls_;
-  sink.ints = &sel_sink_ints_;
-  sink.doubles = &sel_sink_doubles_;
-  sink.strings = &sel_sink_strings_;
-  sink.fallback = &sel_sink_fallback_;
-  Status eval_err = Status::kSuccess;
-  const auto st = bc.TryEvaluateColumnarBatch(
-      std::span<const BytecodeColumnView>(sel_col_views_.data(),
-                                          chunk->ColumnCount()),
-      sel.data(), n, &sink, &eval_err);
-  if (st == BytecodeProgram::FastEval::kError) {
-    return eval_err;
-  }
-  if (st != BytecodeProgram::FastEval::kDone) {
-    return Status::kSuccess;
-  }
-  CollectSinkSelection(sink, sel, n);
-  CommitSelectionResult(chunk, handled);
+  *handled = true;
+  RecordBatch(n, chunk->Size());
   return Status::kSuccess;
 }
 
@@ -4636,91 +4564,30 @@ Status FilterOp::Process(PipelineContext* ctx, const DataChunk& input,
 Status FilterOp::ProcessPassThrough(PipelineContext* ctx,
                                     const DataChunk& input, DataChunk* output,
                                     bool* /*exhausted*/, bool* passed_through) {
-  RETURN_IF_FAIL(FilterBatch(ctx, input, output, passed_through));
+  output->Reset();
+  ASSIGN_OR_RETURN(std::span<const uint32_t>, rows,
+                   SelectBatch(ctx, input, passed_through));
+  if (!*passed_through && !rows.empty()) {
+    output->Reset(input_schema_, rows.size());
+    for (size_t c = 0; c < output->ColumnCount() && c < input.ColumnCount();
+         ++c)
+      if (input.ColumnAt(c).IsHeterogeneous())
+        output->ColumnAt(c).SetAllowHeterogeneous(true);
+    output->AppendGather(input, rows.data(), rows.size());
+  }
   RecordBatch(input.Size(), *passed_through ? input.Size() : output->Size());
   return Status::kSuccess;
 }
 
-Status FilterOp::FilterBatch(PipelineContext* ctx, const DataChunk& input,
-                             DataChunk* output, bool* passed_through) {
-  *passed_through = false;
-  output->Reset();
-  if (input.Empty()) {
-    return Status::kSuccess;
-  }
-  const size_t n = input.Size();
-  const QuickEval mode = ClassifyBatch(n, input.ColumnCount());
-  if (mode == QuickEval::kEmpty) {
-    return Status::kSuccess;
-  }
-  if (mode == QuickEval::kAllPass) {
-    *passed_through = true;
-    return Status::kSuccess;
-  }
-  if (mode == QuickEval::kBytecode || mode == QuickEval::kStage) {
-    bool empty = false;
-    bool all_pass = false;
-    bool evaluated = true;
-    if (mode == QuickEval::kStage) {
-      RETURN_IF_FAIL(EvaluateSelection(ctx, input));
-      if (selection_) selection_->RecordEvaluated(n, selection_vector_.size());
-      empty = selection_vector_.empty();
-      all_pass = selection_vector_.size() == n;
-      if (empty)
-        ++empty_batches_;
-      else if (all_pass)
-        ++all_pass_batches_;
-    } else
-      evaluated = EvalUnselected(ctx, input, &empty, &all_pass);
-    if (evaluated) {
-      if (empty) {
-        return Status::kSuccess;
-      }
-      if (all_pass) {
-        *passed_through = true;
-        return Status::kSuccess;
-      }
-      output->Reset(input_schema_, selection_vector_.size());
-      for (size_t c = 0; c < output->ColumnCount() && c < input.ColumnCount();
-           ++c) {
-        if (input.ColumnAt(c).IsHeterogeneous()) {
-          output->ColumnAt(c).SetAllowHeterogeneous(true);
-        }
-      }
-      output->AppendGather(input, selection_vector_.data(),
-                           selection_vector_.size());
-      return Status::kSuccess;
-    }
-  }
-  output->Reset(input_schema_, n);
-  Selection* sel = EnsureSelection();
-  sel->AppendSelected(input, output);
-  if (sel->GetStatus() != Status::kSuccess) {
-    return sel->GetStatus();
-  }
-  if (output->Empty()) {
-    ++empty_batches_;
-  } else if (output->Size() == n) {
-    ++all_pass_batches_;
-  }
-  return Status::kSuccess;
-}
-
 void FilterOp::DumpExplain(std::ostream& out, int indent) const {
-  if (compiled_->stage) {
-    Selection::DumpHeader(
-        out, indent, true, predicate_,
-        compiled_->input_rows.load(std::memory_order_relaxed),
-        compiled_->output_rows.load(std::memory_order_relaxed), 0,
-        DirectJitBatches() + FusedJitBatches());
-    out << "\n";
-  } else if (selection_ != nullptr) {
-    selection_->DumpHeader(out, indent, /*leading_indent=*/true);
-    out << "\n";
-  } else {
-    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << Describe() << "\n";
-  }
+  Selection::DumpHeader(
+      out, indent, true, predicate_,
+      compiled_->input_rows.load(std::memory_order_relaxed),
+      compiled_->output_rows.load(std::memory_order_relaxed),
+      compiled_->skipped_batches.load(std::memory_order_relaxed),
+      DirectJitBatches() + FusedJitBatches() +
+          compiled_->fallback_jit_batches.load(std::memory_order_relaxed));
+  out << "\n";
   if (auto facts = ObservedRows()) {
     const auto& e = facts->estimate;
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
@@ -4814,8 +4681,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           if (LambProjectionStage::Match(i, expr, input_schema_, &literals) ==
               item) {
             outputs.emplace_back(LambProjectionStage::Bound{
-                item, std::move(literals),
-                JitInt64Kernels::CompileStage(item.program)});
+                item, std::move(literals), std::nullopt});
             ++compiled->bound_count;
             continue;
           }
@@ -4829,6 +4695,14 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         outputs.emplace_back(SharedCompiledProject::ScalarFallback{
             std::move(*bc), std::move(kernel)});
       }
+      // A complete multi-output map has a single kernel. Its checked
+      // failure replays in output order using the ordinary SSA evaluator.
+      compiled->wide = compiled->bound_count > 1 &&
+                       compiled->bound_count + direct == outputs.size();
+      if (!compiled->wide)
+        for (auto& output : outputs)
+          if (auto* map = std::get_if<LambProjectionStage::Bound>(&output))
+            map->kernel = JitInt64Kernels::CompileStage(map->stage.program);
       // A stale descriptor or any bytecode fallback invalidates the pair.
       if (stage && compiled->bound_count == stage->items.size() &&
           compiled->bound_count + direct == outputs.size() &&
@@ -4950,6 +4824,11 @@ Status ProjectOp::ProcessOwned(PipelineContext* ctx, DataChunk* input,
 Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                                   DataChunk* output, DataChunk* owned) {
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  if (compiled_->wide) {
+    ASSIGN_OR_RETURN(bool, ran,
+                     TryRunStage(ctx, input, output, owned, nullptr));
+    if (ran) return Status::kSuccess;
+  }
   std::vector<ColumnVector> cols;
   cols.reserve(compiled_->outputs.size());
   if (input.HasSelection() &&

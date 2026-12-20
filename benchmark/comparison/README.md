@@ -82,7 +82,13 @@ Lakeserve のテーブル作成用 Parquet を格納できる領域に出力先�
 TPC-H、TPC-DS、ClickBench は DB ごとにプロセスを分けて順番に測定する。
 計測結果は都度新規に取得する。CostBench の読み取り・INSERT・集計更新も ADBC を使う。
 各スイートの JSON にサンプル、接続経路、SQL、実行・照合エラーを保存し、
-`summary.json` の合計は4 DB で照合を通過した項目を対象にする。
+`summary.json` の合計は選択した全 DB で照合を通過し、有効な計時値が得られた項目を対象にする。
+各グループの `excluded` には集計条件を満たさなかった DB・問・モードごとに
+`reasons` を記録する。`execution_error` は実行エラー、`timeout` はクライアントのタイムアウト、
+`validation_error` は結果照合エラー、`reference_unavailable` は DuckDB の参照結果なし、
+`invalid_median` は正の有限な中央値なしを示す。先の試行で照合に失敗し、後の試行が
+タイムアウトした場合は両方を記録する。取得できた場合は `failed_trial` と `sqlstate` も残す。
+旧形式の確定済みグループを再開時に読み込んだ場合、`excluded` は追加されない。
 途中で止まった実行は同じ引数と出力先に `--resume` を追加して続けられる。
 TPC-H、TPC-DS、ClickBench と分析系スイートの `timed_reads` は、各グループと同名の
 `.jsonl` に試行の開始と各問の結果を追記する。`trial=0` はウォームアップで、中央値から除く。
