@@ -121,6 +121,17 @@ class FullScanIteratorTest : public ::testing::Test {
     db_ = Database::Create(prefix_).MoveValue();
   }
 
+  void InsertSelectionRows() {
+    auto writer = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(writer, "SampleTable"));
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(writer.txn_, Row({Value(i), Value("v"), Value(1.0)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
   void TearDown() override { db_->DeleteAll(); }
 
   std::string prefix_;
@@ -1974,6 +1985,91 @@ TEST(FullScanIteratorTypedBatchTest,
   EXPECT_EQ(typed_rows, 16U);
 
   db->DeleteAll();
+}
+
+TEST_F(FullScanIteratorTest, TypedSelectionStopsBeforeUnfilteredRows) {
+  ASSERT_NO_FATAL_FAILURE(InsertSelectionRows());
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "SampleTable"));
+  const auto store = BuildLSTableStore(reader.txn_, table);
+  ASSERT_NE(store, nullptr);
+  ASSERT_EQ(store->blocks.size(), 1U);
+  const auto& block = store->blocks.front();
+  auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0});
+  std::vector<uint32_t> rows, starts;
+  TypedColumnSelection selection{
+      .column = 0,
+      .rows = &rows,
+      .select = [&](const LSTableColumnBlock&, uint32_t start, size_t& take,
+                    std::vector<uint32_t>* out) -> StatusOr<bool> {
+        starts.push_back(start);
+        take = 2;
+        out->push_back(1);
+        return start < 4;
+      }};
+  TypedCellBatch batch;
+  batch.capture_positions = true;
+  batch.selection = &selection;
+
+  ASSERT_EQ(scan.DecodeNextTypedBatch(&batch, 6), 2U);
+  EXPECT_TRUE(selection.applied);
+  EXPECT_EQ(starts, (std::vector<uint32_t>{0, 2, 4}));
+  ASSERT_EQ(batch.positions.size(), 2U);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const uint32_t r = 2 * i + 1;
+    EXPECT_EQ(batch.cells[i], r);
+    EXPECT_EQ(batch.positions[i], RowPosition(block.page_id, block.SlotAt(r)));
+  }
+
+  ASSERT_EQ(scan.DecodeNextTypedBatch(&batch, 6), 4U);
+  EXPECT_FALSE(selection.applied);
+  EXPECT_EQ(starts, (std::vector<uint32_t>{0, 2, 4, 4}));
+  for (uint32_t i = 0; i < 4; ++i) EXPECT_EQ(batch.cells[i], 4 + i);
+  EXPECT_FALSE(scan.IsValid());
+  EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+}
+
+TEST_F(FullScanIteratorTest,
+       TypedSelectionRejectsInvalidSlicesAndPropagatesStatus) {
+  ASSERT_NO_FATAL_FAILURE(InsertSelectionRows());
+  auto reader = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(reader, "SampleTable"));
+  const auto store = BuildLSTableStore(reader.txn_, table);
+  ASSERT_NE(store, nullptr);
+
+  auto check = [&](size_t consumed, std::vector<uint32_t> offsets,
+                   Status status = Status::kSuccess) {
+    auto scan = table.BeginFullScan(reader.txn_, std::vector<slot_t>{0});
+    std::vector<uint32_t> rows;
+    TypedColumnSelection selection{
+        .column = 0,
+        .rows = &rows,
+        .select = [&](const LSTableColumnBlock&, uint32_t, size_t& take,
+                      std::vector<uint32_t>* out) -> StatusOr<bool> {
+          if (!status.ok()) return status;
+          take = consumed;
+          *out = offsets;
+          return true;
+        }};
+    TypedCellBatch batch;
+    batch.selection = &selection;
+
+    EXPECT_EQ(scan.DecodeNextTypedBatch(&batch, 4), 0U);
+    EXPECT_EQ(batch.rows, 0U);
+    EXPECT_FALSE(scan.IsValid());
+    EXPECT_EQ(scan.GetStatus(),
+              status.ok() ? Status::kInvalidArgument : status);
+    if (!status.ok()) {
+      EXPECT_EQ(scan.GetStatus().GetMessage(), status.GetMessage());
+    }
+  };
+
+  check(0, {});
+  check(5, {});
+  check(2, {2});
+  check(3, {1, 1});
+  check(3, {2, 0});
+  check(4, {}, StatusError(StatusCode::kCorrupt, "selection failed"));
 }
 
 TEST_F(FullScanIteratorTest, LSTableTypedBatchPollsStatementTimeout) {
