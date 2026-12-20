@@ -3217,8 +3217,8 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         for (const uint32_t r : *out_sel) {
           if ((nulls == nullptr || nulls[r] == 0U) &&
               (rnulls == nullptr || rnulls[r] == 0U) &&
-              relational_detail::ComparePositional(p.op, cb.IntValueAt(r0 + r),
-                                                   rcb.IntValueAt(r0 + r))) {
+              relational_detail::ComparePositional(p.op, cb.IntAt(r0 + r),
+                                                   rcb.IntAt(r0 + r))) {
             (*out_sel)[out_n++] = r;
           }
         }

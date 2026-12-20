@@ -1835,6 +1835,18 @@ bool TryGatherNumericSpan(const Meta& m, uint32_t n, U8Span d, U32Span sel,
   return false;
 }
 
+constexpr bool kIsLittleEndian = (std::endian::native == std::endian::little);
+
+// Byte deltas borrow the pinned mapping. Width zero carries the value in
+// the directory and is independent of byte order.
+bool PreserveFor(const Meta& m, bool mapped) {
+  return m.type == ValueType::kInt64 && !m.is_unsigned &&
+         m.encoding == Enc::kFor &&
+         (m.for_width == 0 ||
+          (mapped && kIsLittleEndian &&
+           (m.for_width == 1 || m.for_width == 2 || m.for_width == 4)));
+}
+
 Status DecodeFullColumnCore(const StreamReader& reader,
                             const FullDecodeOpts& opt,
                             std::vector<uint8_t>* alt_null,
@@ -1900,7 +1912,6 @@ Status DecodeFullColumnCore(const StreamReader& reader,
         reader.Read(m.aux_offset, m.aux_size, opt.col_id, alt_aux, &a_span));
   }
 
-  constexpr bool kLe = (std::endian::native == std::endian::little);
   auto store_codes = [&](U8Span s) {
     uint8_t* dst = nullptr;
     if (opt.lazy != nullptr) {
@@ -1931,7 +1942,7 @@ Status DecodeFullColumnCore(const StreamReader& reader,
       }
     }
     if (opt.dc != nullptr && opt.zero_copy_64 && opt.ext_ints == nullptr &&
-        mmap_ok && kLe &&
+        mmap_ok && kIsLittleEndian &&
         (m.encoding == Enc::kRawDouble ||
          (m.encoding == Enc::kFor && m.for_width == 8)) &&
         d_span.size() == size_t{n} * 8 &&
@@ -1939,8 +1950,7 @@ Status DecodeFullColumnCore(const StreamReader& reader,
       opt.dc->int_cells = {reinterpret_cast<const int64_t*>(d_span.data()), n};
       return Status::kSuccess;
     }
-    if (opt.dc != nullptr && !opt.need_int_vec && m.encoding == Enc::kFor &&
-        (m.for_width == 0 || (mmap_ok && kLe && m.for_width <= 4))) {
+    if (opt.dc != nullptr && !opt.need_int_vec && PreserveFor(m, mmap_ok)) {
       opt.dc->for_width = m.for_width;
       opt.dc->for_base = m.for_base;
       if (m.for_width > 0) {
@@ -1992,8 +2002,8 @@ Status DecodeFullColumnCore(const StreamReader& reader,
     return DecodeNumericToDst(m, n, d_span, opt.dict, dst);
   }
 
-  if (opt.dc != nullptr && mmap_ok && kLe && m.encoding == Enc::kVarChar &&
-      a_span.size() == uint64_t{n} * 4 &&
+  if (opt.dc != nullptr && mmap_ok && kIsLittleEndian &&
+      m.encoding == Enc::kVarChar && a_span.size() == uint64_t{n} * 4 &&
       reinterpret_cast<uintptr_t>(a_span.data()) % alignof(uint32_t) == 0) {
     opt.dc->varchar_bytes_view = d_span;
     opt.dc->varchar_ends_view = {
@@ -4225,8 +4235,6 @@ Status TlcsFile::ForEachBlockRowByPid(
 
 namespace {
 
-constexpr bool kIsLittleEndian = (std::endian::native == std::endian::little);
-
 void FillMetaToColumnBlock(const Meta& m, LSTableColumnBlock* dc,
                            const LSTableColumnDictionary* dict) {
   dc->type = m.type;
@@ -4337,16 +4345,6 @@ Status FlushDirGroup(BufferedSeqWriter& w, std::vector<page_id_t>& pids,
   return Status::kSuccess;
 }
 
-// Byte deltas borrow the pinned mapping. Width zero carries the value in
-// the directory and is independent of byte order.
-bool PreserveFor(const Meta& m, bool mapped) {
-  return m.type == ValueType::kInt64 && !m.is_unsigned &&
-         m.encoding == Enc::kFor &&
-         (m.for_width == 0 ||
-          (mapped && kIsLittleEndian &&
-           (m.for_width == 1 || m.for_width == 2 || m.for_width == 4)));
-}
-
 struct BlockStorageLayout {
   bool is_64{false}, compact_numeric{false}, mapped_varchar{false};
   uint64_t null_heap{0}, vc_heap{0}, mapped{0};
@@ -4369,12 +4367,9 @@ BlockStorageLayout InspectBlockLayout(const Meta& m, uint32_t rc, bool um,
         um && kIsLittleEndian && m.data_offset % 8 == 0 &&
         (m.encoding == Enc::kRawDouble ||
          (m.encoding == Enc::kFor && m.for_width == 8 && m.for_base == 0));
-    r.compact_numeric =
-        m.encoding == Enc::kConstNull ||
-        (m.encoding == Enc::kFor &&
-         (m.for_width == 0 || (um && kIsLittleEndian && m.for_width <= 4))) ||
-        (m.encoding == Enc::kNarrowDict && dict_act) ||
-        (um && m.encoding == Enc::kPaxNativeNumeric) || r.is_64;
+    r.compact_numeric = m.encoding == Enc::kConstNull || PreserveFor(m, um) ||
+                        (m.encoding == Enc::kNarrowDict && dict_act) ||
+                        (um && m.encoding == Enc::kPaxNativeNumeric) || r.is_64;
     if (r.compact_numeric && um && m.encoding != Enc::kNarrowDict) {
       r.mapped += m.data_size;
     }

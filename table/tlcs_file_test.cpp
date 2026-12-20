@@ -2339,6 +2339,109 @@ TEST(TlcsFileTest,
   reopened->DeleteAll();
 }
 
+TEST(TlcsFileTest, SignedForCachesKeepMappedDeltasAndConstants) {
+  ScopedEnvVar force("TINYLAMB_FORCE_SCHEME", "FOR");
+  const std::string prefix = "tlcs_for_views_" + RandomString();
+  Column u("u", ValueType::kInt64);
+  u.SetUnsigned(true);
+  Schema schema(
+      "for_views",
+      {Column("constant", ValueType::kInt64),
+       Column("small", ValueType::kInt64), Column("medium", ValueType::kInt64),
+       Column("large", ValueType::kInt64), Column("wide", ValueType::kInt64),
+       Column("missing", ValueType::kInt64), u});
+  constexpr size_t kRows = 257;
+  const auto expected = [](int64_t i) {
+    return Row({i % 7 == 0 ? Value() : Value(int64_t{-42}),
+                Value(i % 256 - 200), Value(INT64_MIN + (i * 7 % 257) * 2),
+                i % 11 == 0 ? Value() : Value(INT64_MAX - (256 - i) * 65537),
+                Value(i == 0 ? INT64_MIN : INT64_MAX), Value(),
+                Value(i).WithUnsigned()});
+  };
+  auto db = Database::Create(prefix).MoveValue();
+  page_id_t pid = 0;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    pid = tbl.FirstPageId();
+    for (size_t i = 0; i < kRows; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, expected(i)).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "for_views"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->EmulateCrash();
+  db.reset();
+
+  const std::string path = prefix + ".db.tlcs." + std::to_string(pid);
+  const std::vector<slot_t> cols{0, 1, 2, 3, 4, 5, 6};
+  constexpr std::array<uint8_t, 7> widths{0, 1, 2, 4, 8, 0, 2};
+  for (const char* limit : {"67108864", "0"}) {
+    SCOPED_TRACE(limit);
+    ScopedEnvVar env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", limit);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    const auto gen = tlcs->LayoutGeneration();
+    auto entries = tlcs->BuildColumnCacheEntries(schema, gen, cols,
+                                                 LSTableStore::kBuildByteLimit);
+    auto lazy = tlcs->BuildLazyColumnCacheEntries(schema, gen, cols);
+    auto projected = tlcs->BuildProjectedResidentStore(
+        schema, &cols, LSTableStore::kBuildByteLimit);
+    ASSERT_NE(projected, nullptr);
+    ASSERT_EQ(projected->blocks.size(), 1U);
+    ASSERT_EQ(entries.size(), cols.size());
+    ASSERT_EQ(lazy.size(), cols.size());
+    std::array<std::unique_ptr<LSTableLazyDecodedBlock>, widths.size()> decoded;
+    for (slot_t c : cols) {
+      ASSERT_NE(entries[c], nullptr);
+      ASSERT_NE(lazy[c], nullptr);
+      ASSERT_TRUE(
+          tlcs->DecodeSingleColumnBlockForCache(0, c, *lazy[c], &decoded[c]));
+    }
+    lazy.clear();
+    tlcs.reset();
+
+    EXPECT_FALSE(entries[1]->is_unique_nonnull);
+    EXPECT_TRUE(entries[2]->is_unique_nonnull);
+    for (slot_t c : cols) {
+      SCOPED_TRACE(c);
+      const bool packed =
+          widths[c] == 0 || (c != 6 && widths[c] < 8 && limit[0] != '0' &&
+                             std::endian::native == std::endian::little);
+      EXPECT_EQ(entries[c]->IntegerColumnSpan().size(), packed ? 0U : kRows);
+      EXPECT_EQ(projected->IntegerColumn(c).size(), packed ? 0U : kRows);
+      const auto check = [&](const LSTableColumnBlock& block) {
+        ASSERT_EQ(block.int_cells.size(), packed ? 0U : kRows);
+        ASSERT_EQ(block.for_bytes.size(), packed ? kRows * widths[c] : 0U);
+        if (packed) {
+          EXPECT_EQ(block.for_width, widths[c]);
+          EXPECT_EQ(block.dict, nullptr);
+        }
+        std::array<int64_t, kRows - 3> slice{};
+        block.MaterializeIntSlice(3, slice.size(), slice.data());
+        for (size_t i = 0; i < kRows; ++i) {
+          const auto want = expected(i)[c];
+          ASSERT_EQ(block.IsNull(i), want.IsNull()) << i;
+          if (!want.IsNull()) {
+            EXPECT_EQ(block.IntAt(i), want.value.int_value) << i;
+            if (i >= 3) {
+              EXPECT_EQ(slice[i - 3], want.value.int_value) << i;
+            }
+          }
+        }
+      };
+      check(entries[c]->blocks.at(0));
+      check(decoded[c]->block);
+      check(projected->blocks[0].columns[c]);
+    }
+  }
+  Database::Create(prefix).MoveValue()->DeleteAll();
+}
+
 TEST(TlcsFileTest,
      BuildColumnCacheEntriesMaterializesIntVecForRawDoubleWithMmap) {
   const std::string prefix = "tlcs_rawdbl_intvec_" + RandomString();
@@ -2376,10 +2479,10 @@ TEST(TlcsFileTest,
   ASSERT_EQ(entries.size(), 2U);
   ASSERT_NE(entries[0], nullptr);
   ASSERT_NE(entries[1], nullptr);
-  EXPECT_EQ(entries[0]->integer_column.size(), static_cast<size_t>(kRows));
+  ASSERT_EQ(entries[0]->blocks.size(), 1U);
   EXPECT_EQ(entries[1]->integer_column.size(), static_cast<size_t>(kRows));
   for (int64_t i = 0; i < kRows; ++i) {
-    EXPECT_EQ(entries[0]->integer_column[static_cast<size_t>(i)], i);
+    EXPECT_EQ(entries[0]->blocks[0].IntAt(static_cast<size_t>(i)), i);
     double got = 0.0;
     const int64_t bits = entries[1]->integer_column[static_cast<size_t>(i)];
     std::memcpy(&got, &bits, sizeof(got));
@@ -2608,14 +2711,17 @@ TEST(TlcsFileTest, DenseGetOrBuildUpgradesLazyCachedColumnsAndReusesBlocks) {
         /*allow_block_lazy=*/false);
     ASSERT_NE(dense_store, nullptr);
     EXPECT_FALSE(dense_store->is_block_lazy);
-    EXPECT_EQ(dense_store->IntegerColumn(0).size(), static_cast<size_t>(kRows));
+    ASSERT_FALSE(dense_store->blocks.empty());
+    const bool raw = dense_store->blocks.front().columns[0].HasRawIntCells();
+    EXPECT_EQ(dense_store->IntegerColumn(0).size(),
+              raw ? static_cast<size_t>(kRows) : 0U);
     EXPECT_EQ(dense_store->IntegerColumn(1).size(), static_cast<size_t>(kRows));
 
     size_t row_base = 0;
     for (const auto& blk : dense_store->blocks) {
       for (uint32_t r = 0; r < blk.row_count; r += 137) {
         const auto g = static_cast<int64_t>(row_base + r);
-        EXPECT_EQ(blk.columns[0].int_cells[r], g);
+        EXPECT_EQ(blk.columns[0].IntAt(r), g);
         if (g % 11 == 0) {
           EXPECT_TRUE(blk.columns[1].IsNull(r));
         } else {

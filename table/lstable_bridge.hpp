@@ -291,29 +291,6 @@ struct LSTableColumnBlock {
                             : 0;
   }
 
-  [[nodiscard]] int64_t IntValueAt(size_t row) const noexcept {
-    if (!int_cells.empty()) {
-      return int_cells[row];
-    }
-    const auto base_u = static_cast<uint64_t>(for_base);
-    if (for_width == 0) {
-      return for_base;
-    }
-    if (for_width == 1) {
-      return static_cast<int64_t>(base_u + for_bytes[row]);
-    }
-    if (for_width == 2) {
-      uint16_t off = 0;
-      std::memcpy(&off, for_bytes.data() + (row * sizeof(uint16_t)),
-                  sizeof(uint16_t));
-      return static_cast<int64_t>(base_u + off);
-    }
-    uint32_t off = 0;
-    std::memcpy(&off, for_bytes.data() + (row * sizeof(uint32_t)),
-                sizeof(uint32_t));
-    return static_cast<int64_t>(base_u + off);
-  }
-
   void MaterializeIntSlice(size_t r0, size_t count,
                            int64_t* __restrict dst) const noexcept {
     if (!int_cells.empty()) {
