@@ -181,6 +181,7 @@ struct QueryData {
   // plan reports EnforcesLimit (D6).
   size_t limit_count_{0};
   size_t limit_offset_{0};
+  bool with_ties_{false};
   // Bare name of the ambiguous column that made Rewrite fail with
   // kAmbiguousQuery (empty when several names collide or nothing matched).
   std::string ambiguous_column_;

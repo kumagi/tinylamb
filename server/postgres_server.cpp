@@ -8087,6 +8087,10 @@ class PostgresServer::Impl {
     if (wake) {
       waker_.Wake();
     }
+    if (mark_quiescent && !stopping_.load(kMoAcq) && database_ != nullptr &&
+        database_->HasPendingAutoAnalyze()) {
+      (void)database_->MaybeTriggerAutoAnalyzeIfIdle(1);
+    }
   }
 
   void PublishFromDurabilityWorker(WorkComp& comp) {

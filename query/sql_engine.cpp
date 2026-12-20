@@ -2223,7 +2223,11 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
   if (from_size < 1 || s.GroupBy().empty() || s.Qualify() ||
-      s.HasDistinctOn() || s.WithTies()) {
+      s.HasDistinctOn()) {
+    return false;
+  }
+  if (s.WithTies() &&
+      (!s.HasLimit() || s.Limit() == 0 || s.OrderBy().empty())) {
     return false;
   }
   // Constant-only GROUP BY (e.g. GROUP BY () / GROUPING SETS (())) has
@@ -2251,6 +2255,7 @@ GroupingTailSpec BuildGroupingTailSpec(const SelStmt& s) {
     tail.limit_count = s.Limit();
   }
   tail.limit_offset = s.Offset();
+  tail.with_ties = s.WithTies();
   tail.order_expressions.reserve(s.OrderBy().size());
   tail.order_ascending.reserve(s.OrderBy().size());
   tail.order_nulls_first.reserve(s.OrderBy().size());

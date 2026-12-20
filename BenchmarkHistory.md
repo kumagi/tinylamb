@@ -59,33 +59,34 @@ exposed the projected TopN error, now covered by seed 1109 reduced to
 a single table. Twelve watchdog cases completed with an extended
 per-operation deadline during individual replay.
 
-## 2026-12-20 — Cascades production wiring (`LO::kApply`, `ordering_required`, DPhyp `ConflictRule`, calibrated heap-fetch cost, idle Auto-ANALYZE)
+## 2026-12-20 — Cascades completion (`LO::kApply`, `ordering_required`, DPhyp `ConflictRule`, `GroupJoin`, R7 occurrence IDs, `WITH TIES` Single-Memo, production Auto-ANALYZE)
 
-Branch `opt/cascade-complete` completes production wiring for
-`LO::kApply` decorrelation (removing `defer_post_where`), production
-`PhysicalProperties::ordering_required = true`, DPhyp `ConflictRule`
-extraction and projection in `EnumerateJoinGroup`, single-Memo grouped derived
-table optimization, TLSTATS v6 `AvgWidthBytes`-calibrated heap-fetch costing,
-and out-of-checkpoint idle Auto-ANALYZE (`Database::MaybeTriggerAutoAnalyzeIfIdle`).
+Branch `opt/cascade-complete` (rebased onto `master` `435861d5`, verified at `f7a502dd`)
+completes production wiring for `LO::kApply` decorrelation (removing `defer_post_where`),
+production `PhysicalProperties::ordering_required = true`, DPhyp `ConflictRule`
+extraction and projection in `EnumerateJoinGroup`, `WITH TIES` & grouped derived table
+Single-Memo routing, R7 table-occurrence ID indexing & occurrence-qualified
+`DeriveLogicalProperties`, `GroupJoin` (`group_join_over_unique_key`), PK functional-dependency
+and exponential-backoff multi-column selectivity, TLSTATS v6 `AvgWidthBytes`-calibrated
+heap-fetch costing, production idle Auto-ANALYZE (`SqlEngine::Execute` -> `MaybeTriggerAutoAnalyzeIfIdle`)
+with in-flight `RefreshStatistics` sharing and full-compaction zero-extra-scan verification,
+and structural `[plan_node]` / `[plan_no_node]` compliance assertions.
 
 Verification:
 - All 6 lints (`check_layering.py`, `check_ooc_invariants.py --strict-stale`,
   `check_perf_antipatterns.py --strict-stale`, `check_code_budget.py --strict-stale`,
   `check_docs_links.py`, `check_tlaplus.py`): exit 0.
-- Full non-scale CTest (`ctest --test-dir build --output-on-failure -LE scale -j32`):
-  6,832 / 6,832 passed (0 failures, 2 standard skipped tests, 83.30 s).
-- `roadmap_bench.py run --lane sql_micro --threads 1,4 --quick` (20,000 rows,
-  `RelWithDebInfo`, 0 row-count diffs):
-
-| Case | 1T ms | 4T ms |
-|---|---:|---:|
-| `scan_filter_agg` | 33.1 | 46.3 |
-| `groupby_low_card` | 48.2 | 61.5 |
-| `groupby_high_card_topk` | 48.5 | 46.1 |
-| `groupby_high_card_full` | 59.9 | 54.9 |
-| `join_star_4way` | 95.7 | 93.7 |
-| `sort_window_topk` | 41.9 | 36.9 |
-| **Geomean** | **51.4** | **54.1** |
+- ASan + UBSan + LeakSanitizer (`CascadesTest`, `OptimizerTest`, `SelectRewritesTest`,
+  `DatabaseExtraTest`): 573 / 573 passed (0 UB, 0 leaks, 51.21 s).
+- Differential & SQL Oracle / OOC / PlanMemo Fuzzers: 167 / 167 passed (27.40 s).
+- `roadmap_bench.py run --lane sql_session,sql_micro,ooc_sql --threads 1,4 --quick`
+  (`RelWithDebInfo`, 0 row-count diffs):
+  - Warm SQL session (50,000 rows): **1.88 ms (1T) -> 1.28 ms (4T)** (**1.47x** speedup),
+    Peak RSS **104.2 / 108.9 MiB** (`scan_filter_agg` 0.97/0.68, `groupby_low_card` 0.98/0.46,
+    `groupby_high_card_topk` 3.46/3.18, `groupby_high_card_full` 4.67/2.94,
+    `join_star_4way` 4.50/3.40, `sort_window_topk` 0.64/0.44).
+  - SQL micro-suite (20,000 rows): geomean **56.0 ms (1T) / 65.0 ms (4T)**.
+  - OOC SQL lane (512M / 1G): 3/3 OK, geomean **74.8 / 72.2 ms**, Peak RSS **99.2 / 100.8 MiB**, 0 spill bytes.
 
 ## 2026-12-20 — SF1 across twelve suites after the aggregate and LambIR changes
 

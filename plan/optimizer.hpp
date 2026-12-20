@@ -49,6 +49,7 @@ struct GroupingTailSpec {
   std::vector<std::optional<bool>> order_nulls_first{};
   size_t limit_count{0};
   size_t limit_offset{0};
+  bool with_ties{false};
   bool distinct{false};
 };
 

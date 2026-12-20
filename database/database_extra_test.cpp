@@ -3854,4 +3854,63 @@ TEST_F(DatabaseExtraTest, AutoAnalyzeIdleTriggerAndReopenReevaluation) {
   }
 }
 
+TEST_F(DatabaseExtraTest, FullCompactionZeroExtraScanAndPartialTailGuard) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    Schema sc("compact_zero_scan",
+              {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 17)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "compact_zero_scan"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const uint64_t scans_before = TableStatistics::FullScanCountForTesting();
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "compact_zero_scan"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const uint64_t scans_after = TableStatistics::FullScanCountForTesting();
+
+  EXPECT_EQ(scans_after, scans_before);
+  {
+    TransactionContext ctx = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ctx, "compact_zero_scan"));
+    EXPECT_EQ(st.Rows(), 400U);
+  }
+
+  // Insert post-compaction tail rows: RefreshStatistics must not reuse stale
+  // inline stats from the earlier compaction generation alone.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "compact_zero_scan"));
+    for (int64_t i = 400; i < 450; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 17)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "compact_zero_scan"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ctx, "compact_zero_scan"));
+    EXPECT_EQ(st.Rows(), 450U);
+  }
+}
+
 }  // namespace tinylamb

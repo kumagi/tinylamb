@@ -37,6 +37,10 @@ struct GoogleSqlComplianceCase {
   std::string mode;
   std::vector<std::string> plan_contains;
   std::vector<std::string> plan_not_contains;
+  // Structural EXPLAIN node assertions: match parsed operator headers per line
+  // rather than raw substring search across literals/predicates.
+  std::vector<std::string> plan_nodes;
+  std::vector<std::string> plan_no_nodes;
   std::vector<std::pair<std::string, std::string>> parameters;
   // [parameters=...] items that matched neither "<expr> AS <name>" nor
   // "<expr> <name>"; the runner fails the case rather than running SQL with

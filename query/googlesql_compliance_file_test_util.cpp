@@ -281,6 +281,14 @@ bool ConsumeOptionLine(std::string_view line, GoogleSqlComplianceCase* out,
     out->plan_not_contains.push_back(value);
     return true;
   }
+  if (key == "plan_node") {
+    out->plan_nodes.push_back(Trim(value));
+    return true;
+  }
+  if (key == "plan_no_node") {
+    out->plan_no_nodes.push_back(Trim(value));
+    return true;
+  }
   if (key == "parameters" || key == "parameter") {
     ReserveGeometric(out->unparseable_parameters,
                      static_cast<size_t>(std::ranges::count(value, ',') + 1));
@@ -631,7 +639,9 @@ std::string ReadLogicalOptionLine(std::istringstream* stream,
   const std::string trimmed_first = Trim(first_line);
   const std::string lower_first = ToLower(trimmed_first);
   if ((lower_first.starts_with("[plan_contains=") ||
-       lower_first.starts_with("[plan_not_contains=")) &&
+       lower_first.starts_with("[plan_not_contains=") ||
+       lower_first.starts_with("[plan_node=") ||
+       lower_first.starts_with("[plan_no_node=")) &&
       trimmed_first.ends_with(']')) {
     return first_line;
   }

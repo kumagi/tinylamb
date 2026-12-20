@@ -4,6 +4,7 @@
 #define TINYLAMB_DATABASE_HPP
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
@@ -167,6 +168,9 @@ class Database final : public CatalogReader {
   Status RunAutoAnalyzeTable(std::string_view table_name);
   size_t RunPendingAutoAnalyze(size_t max_tables = 4);
   size_t MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables = 1);
+  [[nodiscard]] bool HasPendingAutoAnalyze() const noexcept {
+    return pending_auto_analyze_hint_.load(std::memory_order_relaxed) > 0;
+  }
 
   StatusOr<bool> TableExists(TransactionContext& ctx,
                              std::string_view name) override;
@@ -378,7 +382,9 @@ class Database final : public CatalogReader {
                                uint64_t rows);
 
   mutable std::mutex stats_freshness_mu_;
+  std::condition_variable stats_freshness_cv_;
   std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
+  std::atomic<uint64_t> pending_auto_analyze_hint_{0};
   std::atomic<bool> auto_analyze_running_{false};
 
   std::unique_ptr<PageStorage> storage_;

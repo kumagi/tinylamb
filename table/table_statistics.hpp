@@ -196,6 +196,7 @@ class TableStatistics {
   }
   void SetAnalyzedAtMs(int64_t ms) { analyzed_at_ms_ = ms; }
   void SetModificationCount(uint64_t mods) { modification_count_ = mods; }
+  [[nodiscard]] static uint64_t FullScanCountForTesting() noexcept;
 
   [[nodiscard]] double EstimateCount(int column_index, const Value& from,
                                      const Value& to) const;
