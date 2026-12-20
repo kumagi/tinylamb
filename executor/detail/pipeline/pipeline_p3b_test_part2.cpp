@@ -820,6 +820,38 @@ TEST(PipelineP3bTest, DistinctPresenceTagsSurviveManySourcesAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, SetProbeResizesAndCoercesMixedNumericBatches) {
+  const Schema schema("t", {Column("id", ValueType::kInt64),
+                            Column("value", ValueType::kDouble)});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  OocSetOpCoordinator coord(SetOperationKind::kIntersectAll, schema,
+                            {schema, schema});
+  DataChunk left;
+  DataChunk right;
+  for (int i = 0; i < 1024; ++i) {
+    left.Append(Row({Value(i), Value(i ? static_cast<double>(i) : -0.0)}));
+    right.Append(Row({Value(1023 - i), Value(1023 - i)}));
+  }
+
+  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 0, left), Status::kSuccess);
+  ASSERT_EQ(coord.ConsumeFromSource(&ctx, 1, right), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        coord.Finalize(&ctx));
+  ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+
+  size_t seen = 0;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &out, 33));
+    if (!got) break;
+    for (size_t i = 0; i < out.Size(); ++i) {
+      ASSERT_LT(seen, left.Size());
+      EXPECT_EQ(out.RowAt(i), left.RowAt(seen++));
+    }
+  }
+  EXPECT_EQ(seen, left.Size());
+}
+
 TEST(PipelineP3bTest, SetCountsPreserveAllInputsThroughSpill) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   DataChunk input;

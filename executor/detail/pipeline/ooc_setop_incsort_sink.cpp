@@ -477,12 +477,18 @@ struct SetOpGroupTable {
     return pos;
   }
 
+  struct Probe {
+    uint64_t hash;
+    size_t vacant = 0;
+  };
+
   template <typename Matches>
-  bool Accumulate(uint64_t hash, size_t src_idx, Matches matches) {
+  bool Accumulate(Probe& probe, size_t src_idx, Matches matches) {
     if (slots.empty()) return false;
     const size_t mask = slots.size() - 1;
-    for (size_t pos = Bucket(hash, mask); slots[pos] != kEmpty;
-         pos = (pos + 1) & mask) {
+    const uint64_t hash = probe.hash;
+    size_t pos = Bucket(hash, mask);
+    for (; slots[pos] != kEmpty; pos = (pos + 1) & mask) {
       const uint32_t idx = slots[pos];
       if (hashes[idx] == hash &&
           ((hash & SetRowPrefixHash::kExact) || matches(entries[idx].row))) {
@@ -490,15 +496,17 @@ struct SetOpGroupTable {
         return true;
       }
     }
+    probe.vacant = pos;
     return false;
   }
 
   // Grant denial leaves the row intact for the spill transition.
   StatusOr<bool> AddRow(Row&& row, size_t src_idx, size_t budget,
                         OptCache& opt_cache, size_t* charged,
-                        std::optional<uint64_t> probed = std::nullopt) {
-    const uint64_t hash = probed ? *probed : hasher.GroupKey(row);
-    if (!probed && Accumulate(hash, src_idx, [&](const Row& stored) {
+                        std::optional<Probe> probed = std::nullopt) {
+    Probe probe = probed ? *probed : Probe{hasher.GroupKey(row)};
+    const uint64_t hash = probe.hash;
+    if (!probed && Accumulate(probe, src_idx, [&](const Row& stored) {
           return SameSetRow(stored, row, width, hasher.ci);
         }))
       return true;
@@ -546,7 +554,9 @@ struct SetOpGroupTable {
           hashes.push_back(hash);
           entry.row = std::move(row);
           entries.push_back(std::move(entry));
-          slots[FindEmpty(slots, hash)] = new_idx;
+          // Only a rehash invalidates the vacant slot from the lookup.
+          slots[new_cap == cur_cap ? probe.vacant : FindEmpty(slots, hash)] =
+              new_idx;
         },
         [&]() {
           hashes.resize(std::min<size_t>(hashes.size(), new_idx));
@@ -1170,9 +1180,9 @@ void OocMergeAppendSource::DumpExplain(std::ostream& out, int indent) const {
 struct OocSetOpCoordinator::ResidentGroups : SetOpGroupTable {
   using SetOpGroupTable::SetOpGroupTable;
 
-  bool AccumulateIntegers(uint64_t hash, size_t src_idx,
+  bool AccumulateIntegers(Probe& probe, size_t src_idx,
                           std::span<const UnifiedVectorFormat> keys, size_t r) {
-    return Accumulate(hash, src_idx, [&](const Row& stored) {
+    return Accumulate(probe, src_idx, [&](const Row& stored) {
       for (size_t c = 0; c < keys.size(); ++c) {
         const auto& key = keys[c];
         const auto& v = stored[c];
@@ -1309,46 +1319,51 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   // ordinary coercion and partition transition below.
   QueryMemoryGrant::LocalBatchCache view_charge(&ctx->grant, 0);
   std::vector<UnifiedVectorFormat> keys;
-  if (!spilled_ && !force_spill && cols && common_types_.size() == cols &&
-      std::ranges::all_of(common_types_,
-                          [](ValueType t) {
-                            return t == ValueType::kInt64 ||
-                                   t == ValueType::kDate;
-                          }) &&
+  // Homogeneous resolved numeric columns cannot widen or change collation
+  // within the batch. Validate their layout once, including the miss path.
+  bool resolved = common_types_.size() == cols;
+  bool integers = true;
+  for (size_t c = 0; resolved && c < cols; ++c) {
+    const auto& column = input.ColumnAt(c);
+    const auto type = column.Type();
+    const bool integral = type == ValueType::kInt64 || type == ValueType::kDate;
+    resolved = !column.IsHeterogeneous() && type == common_types_[c] &&
+               (integral || type == ValueType::kDouble);
+    integers &= integral;
+  }
+  if (!spilled_ && !force_spill && cols && resolved && integers &&
       view_charge.Reserve(cols * sizeof(UnifiedVectorFormat))) {
     RETURN_IF_FAIL(RunAllocSafe([&] { keys.reserve(cols); }));
     for (size_t c = 0; c < cols; ++c) {
       const auto& col = input.ColumnAt(c);
-      if (col.IsHeterogeneous() || col.Type() != common_types_[c]) {
-        keys.clear();
-        break;
-      }
       keys.push_back(col.ToUnifiedFormat(&input));
     }
   }
   for (size_t r = 0; r < input.Size(); ++r) {
-    std::optional<uint64_t> probed;
+    std::optional<SetOpGroupTable::Probe> probed;
     if (!spilled_ && groups_ && !keys.empty()) {
-      probed = SetRowPrefixHash::HashIntegers(keys, r);
+      probed.emplace(SetRowPrefixHash::HashIntegers(keys, r));
       if (groups_->AccumulateIntegers(*probed, source_idx, keys, r)) continue;
     }
     Row row = input.RowAt(r);
     bool widened = false;
-    for (size_t c = 0; c < cols; ++c) {
-      if (row[c].IsNull()) {
-        continue;
+    if (!resolved) {
+      for (size_t c = 0; c < cols; ++c) {
+        if (row[c].IsNull()) {
+          continue;
+        }
+        if (row[c].IsCaseInsensitive()) {
+          widened |= !col_has_ci_[c];
+          col_has_ci_[c] = true;
+        }
+        const ValueType prev = common_types_[c];
+        ASSIGN_OR_RETURN(ValueType, unified,
+                         CommonSetValueType(prev, row[c].type));
+        widened |= prev != ValueType::kNull && prev != unified;
+        common_types_[c] = unified;
       }
-      if (row[c].IsCaseInsensitive()) {
-        widened |= !col_has_ci_[c];
-        col_has_ci_[c] = true;
-      }
-      const ValueType prev = common_types_[c];
-      ASSIGN_OR_RETURN(ValueType, unified,
-                       CommonSetValueType(prev, row[c].type));
-      widened |= prev != ValueType::kNull && prev != unified;
-      common_types_[c] = unified;
+      RETURN_IF_FAIL(CoerceValuesToTypes(row.values_, common_types_));
     }
-    RETURN_IF_FAIL(CoerceValuesToTypes(row.values_, common_types_));
     // Existing hashes cannot be probed under widened keys. Reuse the same
     // coercion and partitioning contract as a grant-driven transition.
     if (spilled_) {
