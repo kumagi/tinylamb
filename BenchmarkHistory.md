@@ -6,6 +6,32 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Bound LIKE patterns and LEFT / RIGHT stages
+
+Native TPC-H SF1, `46b0dfce` → `1f1ef75a`, CPUs 0–7. ABBA and BAAB with
+one cold and three warm rounds per process. Totals sum 22 medians of 12
+warm `ms - prepare_ms` samples including collection. Ratios are candidate /
+baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2090.7 → 2087.7 | 0.996 | 0.998 | 1.004 | 16 | 0.997 | 1483244 → 1483248 |
+| 8 | 343.4 → 344.7 | 1.005 | 1.003 | 1.030 | 6 | 1.008 | 1443040 → 1441112 |
+
+Both gates passed, zero reported spill and no ordered row differences at
+1e-8 floating tolerance. Scaling went from 6.09× to 6.06×. Q11 at 8T
+took 1.99 → 2.13 ms. Compact six-case SQL session geomeans were 1.00×
+in both orders at 1T and 0.99× / 1.00× at 8T.
+
+Two focused ABBA comparisons on SF1 lineitem.l_comment checked the result
+of every query and excluded the first call in each process.
+
+* COUNTIF of LIKE 'the%', NOT LIKE 'unusual%' and LIKE 'the', through
+  `3ea593ea` only, took 2227.04 → 2112.45 ms at 1T and 591.24 → 563.58 ms
+  at 8T (12 warm samples per build, concurrent validation load).
+* Summing LENGTH of LEFT(..., 5) and RIGHT(..., 4) took 2351.59 → 312.17 ms
+  and 427.63 → 54.03 ms, respectively (six warm samples per build).
+
 ## 2026-12-21 — Shared row evaluation for index and parallel scan filters
 
 Native TPC-H SF1, `cd4b5be2` → `46b0dfce`, CPUs 0–7. ABBA and BAAB with
