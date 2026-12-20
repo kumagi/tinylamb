@@ -202,7 +202,7 @@ transaction. Plans with incomplete search, parameter slots, measured order or
 snapshot-dependent proofs are ineligible. Projection wrappers propagate
 search and snapshot flags from the selected plan.
 
-Flat SELECT has one exception for incomplete search. If rule exploration
+Flat and grouped SELECT share one exception for incomplete search. If rule exploration
 exhausts its step budget (`step_budget_exhausted`) and yields a costed plan,
 the session may reuse it in its existing LRU for identical SQL text only.
 Other search cutoffs remain ineligible.

@@ -4294,6 +4294,26 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
 
 namespace {
 
+enum class SearchReuse { kComplete, kExact, kNever };
+
+SearchReuse SearchReuseFor(const Plan& plan, string_view source_sql) {
+  if (!plan) return SearchReuse::kNever;
+  // The rule-step cap limits exploration, not the legality of the selected
+  // physical implementation. Preserve its status through wrappers that
+  // copy ExplainInfo. Unknown or physical search cutoffs remain ineligible.
+  const auto& search = plan->ExplainInfo();
+  const bool incomplete =
+      plan->SearchIncomplete() || !search.truncation_reason.empty();
+  const bool bounded = incomplete && !source_sql.empty() &&
+                       search.truncation_reason == "step_budget_exhausted" &&
+                       search.step_budget.value_or(0) != 0 &&
+                       search.consumed_steps == search.step_budget &&
+                       search.cumulative_cost.has_value();
+  if (!incomplete) return SearchReuse::kComplete;
+  return bounded && !plan->DependsOnSnapshotProof() ? SearchReuse::kExact
+                                                    : SearchReuse::kNever;
+}
+
 // Fingerprint of the grouped FROM+WHERE core, excluding the projection.
 // Empty means "do not share" (lifted CTE rows are data, not a plan key).
 string GroupingCoreFingerprint(const QueryData& core) {
@@ -5329,6 +5349,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     return Executor{};
   }
   const auto remember_group = [&](const Plan& plan) {
+    const auto reuse = SearchReuseFor(plan, plan_cache_source_sql_);
     const auto has_post_core_subquery = [&](const SelStmt& s) {
       return rg::any_of(s.SelectList(),
                         [](const NamedExpr& item) {
@@ -5347,11 +5368,13 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         core.lifted_ctes_.recursive.empty() && !select.ForUpdate() &&
         (select.WithQueries().empty() || !has_post_core_subquery(select)) &&
         plan != nullptr && !capture_pipeline_explain_ &&
-        !plan->SearchIncomplete() &&
-        plan->ExplainInfo().truncation_reason.empty() &&
-        !plan->OrderIsMeasured() && !plan->DependsOnClusteredOrder() &&
-        !plan->ContainsParameterSlots() && prepared_group) {
+        reuse != SearchReuse::kNever && !plan->OrderIsMeasured() &&
+        !plan->DependsOnClusteredOrder() && !plan->ContainsParameterSlots() &&
+        prepared_group) {
       auto shape = make_shared<CompiledPlan::SelectShape>();
+      if (reuse == SearchReuse::kExact) {
+        shape->bounded_search_sql = plan_cache_source_sql_;
+      }
       shape->column_names = result_column_names_;
       shape->column_types = result_column_types_;
       shape->columns = result_columns_;
@@ -5368,10 +5391,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         return IsImmutableReadExpr(item.expression);
       };
       compiled->immutable_exact_read =
-          compiled->parameters.empty() && IsStrictFlat(select) &&
-          select.Sources().size() == 1 && !select.Sources()[0].query &&
-          !select.Sources()[0].sample && !select.Sources()[0].unnest &&
-          !select.Sources()[0].join_condition &&
+          reuse == SearchReuse::kComplete && compiled->parameters.empty() &&
+          IsStrictFlat(select) && select.Sources().size() == 1 &&
+          !select.Sources()[0].query && !select.Sources()[0].sample &&
+          !select.Sources()[0].unnest && !select.Sources()[0].join_condition &&
           IsImmutableReadExpr(select.WhereClause()) &&
           rg::all_of(select.GroupBy(), IsImmutableReadExpr) &&
           rg::all_of(select.SelectList(), safe_item) &&
@@ -5391,6 +5414,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
             plan, ctx, capture_pipeline_explain_, MakeSubqueryExecutor(),
             &result_column_types_, &result_columns_, {},
             plan_cache_fingerprint_.empty() ? nullptr : &prepared_group));
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     remember_group(plan);
     return exec;
   };
@@ -5419,6 +5443,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
           Executor, grouped_exec,
           try_build_grouped_pipeline(statement, pipe_core.Value(), Plan{}));
       if (grouped_exec) {
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
         remember_group(pipe_core.Value());
         return grouped_exec;
       }
@@ -9949,23 +9974,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         sort_expressions[i], static_cast<bool>(sort_ascending[i]),
         sel.OrderBy()[i].nulls_first));
   }
-  // The rule-step cap limits exploration, not the legality of the selected
-  // physical implementation. Preserve its status through wrappers that
-  // copy ExplainInfo. Unknown or physical search cutoffs remain ineligible.
-  const auto& search = plan->ExplainInfo();
-  const bool incomplete =
-      plan->SearchIncomplete() || !search.truncation_reason.empty();
-  const bool bounded = incomplete && !plan_cache_source_sql_.empty() &&
-                       search.truncation_reason == "step_budget_exhausted" &&
-                       search.step_budget.value_or(0) != 0 &&
-                       search.consumed_steps == search.step_budget &&
-                       search.cumulative_cost.has_value();
-  const bool exact_only_select_cache = incomplete || plan_cache_exact_only_ ||
+  const auto reuse = SearchReuseFor(plan, plan_cache_source_sql_);
+  const bool bounded = reuse == SearchReuse::kExact;
+  const bool exact_only_select_cache = bounded || plan_cache_exact_only_ ||
                                        multi_relation ||
                                        !query.derived_plans_.empty();
   const bool can_cache_select_plan =
       !derived_plan_out && !plan_cache_fingerprint_.empty() &&
-      (!incomplete || bounded) && !plan->OrderIsMeasured() &&
+      reuse != SearchReuse::kNever && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof() &&
       inherited_shared_ctes_.empty() && query.lifted_ctes_.cells.empty() &&
       query.lifted_ctes_.recursive.empty() &&

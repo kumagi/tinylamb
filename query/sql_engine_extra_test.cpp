@@ -129,6 +129,32 @@ class SqlEngineExtraTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
+TEST_F(SqlEngineExtraTest, GroupedBudgetedSearchUsesSessionOnly) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  PreparedPlanSessionCache cache;
+  ScopedPreparedPlanSession scope(&cache);
+  const std::string sql =
+      "SELECT a.k, COUNT(*) FROM t a JOIN t b ON a.k=b.k "
+      "JOIN t c ON a.k=c.k JOIN t d ON a.k=d.k JOIN t e ON a.k=e.k "
+      "JOIN t f ON a.k=f.k "
+      "WHERE a.k <= 1 GROUP BY a.k";
+  const auto key = ExtractSqlTemplate(sql).fingerprint;
+  const std::vector<Row> rows = {Row({Value(1), Value(1)})};
+
+  ExpectQuery(sql, rows);
+  auto cached =
+      FindThreadCompiledPlan(key, database_.get(), database_->SchemaEpoch());
+  ASSERT_TRUE(cached && cached->select_shape);
+  EXPECT_EQ(cached->kind, CompiledPlan::Kind::kGroupedSelect);
+  EXPECT_EQ(cached->select_shape->bounded_search_sql, sql);
+  EXPECT_FALSE(cached->immutable_exact_read);
+
+  const auto before = PlanCacheStats().replays.load();
+  ExpectQuery(sql, rows);
+  EXPECT_EQ(PlanCacheStats().replays.load(), before + 1);
+}
+
 TEST_F(SqlEngineExtraTest, BudgetedSearchReplaysOnlyTheSameSessionStatement) {
   ASSERT_SUCCESS(context_->PreCommit());
   *context_ = database_->BeginContext();
