@@ -2,6 +2,7 @@
 """Align cumulative server counters to the interior of each timed trial."""
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -44,6 +45,40 @@ def window_metrics(points, start, duration):
                                      if p['oldest_snapshot_ts'] else 0 for p in inside))
 
 
+def add_htap_comparisons(records):
+    """Match three windows from one run, never across trials or client counts."""
+    settings = ('trial', 'rows', 'seconds', 'warmup', 'trial_seed', 'fresh_trials')
+    windows = {}
+    for record in records:
+        if any(record.get(key) is None for key in settings):
+            continue
+        key = tuple(record[key] for key in settings)
+        window = windows.setdefault(key, {})
+        case = record['workload'], record['clients']
+        # Ambiguous trials are not independent baselines.
+        window[case] = None if case in window else record
+
+    def writer_p99(r):
+        return ((r.get('role_latency') or {}).get('transaction') or {}).get('p99_ms')
+
+    for mixed in records:
+        if mixed['workload'] != 'htap' or mixed['clients'] <= 1:
+            continue
+        mixed['writer_p99_ratio'] = mixed['reader_tps_retention'] = None
+        window = windows.get(tuple(mixed.get(k) for k in settings), {})
+        writer = window.get(('read_write', mixed['clients'] - 1))
+        reader = window.get(('htap', 1))
+        if (window.get(('htap', mixed['clients'])) is not mixed or
+                not all(r and r['valid'] for r in (reader, writer, mixed))):
+            continue
+        latency, baseline = writer_p99(mixed), writer_p99(writer)
+        rate, solo = mixed['roles'].get('reader'), reader['roles'].get('reader')
+        if all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+               for v in (latency, baseline, rate, solo)):
+            mixed['writer_p99_ratio'] = latency / baseline
+            mixed['reader_tps_retention'] = rate / solo
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('directory', type=Path)
@@ -66,7 +101,14 @@ def main():
         if r['kind'] != 'oltp' or r['engine'] != 'tinylamb':
             continue
         entry = {k:r[k] for k in ('workload','clients','trial','seconds','tps','p50_ms','p95_ms','p99_ms','valid','errors')}
-        entry['metrics'] = window_metrics(points, r['measure_start_monotonic'], r['seconds'])
+        for key in ('rows', 'warmup', 'trial_seed', 'fresh_trials'):
+            if key in r:
+                entry[key] = r[key]
+        if r['workload'] == 'htap':
+            entry['reader_progress'] = next((w.get('reader_progress') for w in
+                                             (r.get('workers') or []) if w.get('role') == 'reader'), None)
+        start = r.get('measure_start_monotonic')
+        entry['metrics'] = window_metrics(points, start, r['seconds']) if start is not None else None
         # role_tps is HTAP-specific: older/foreign runs may omit it for plain
         # OLTP workloads, and no role means no crossing counters either.
         roles = r.get('role_tps', {})
@@ -83,6 +125,7 @@ def main():
             for role in roles
         }
         records.append(entry)
+    add_htap_comparisons(records)
     (a.directory / 'trial-metrics.json').write_text(json.dumps(records, indent=2))
     print(json.dumps(records, indent=2))
 

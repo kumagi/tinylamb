@@ -649,10 +649,16 @@ def validate_read_result(name, result, statements, account_rows, sales_rows, rol
         raise ResultMismatch("malformed result: " + str(error)) from error
 
 
-def trial_is_valid(collected, clients, invariant, failure):
-    return (not failure and len(collected) == clients and invariant and
-            all("fatal" not in w and not w.get("validation_failures", 0)
-                for w in collected))
+def trial_is_valid(collected, clients, invariant, failure, workload=None):
+    if failure or len(collected) != clients or not invariant or any(
+            "fatal" in w or w.get("validation_failures", 0) for w in collected):
+        return False
+    if workload == "htap":
+        # A successful warmup or completion after the deadline is not progress
+        # inside the measured window. SQL conflicts remain separately counted.
+        successful = {w.get("role") for w in collected if w.get("completed", 0) > 0}
+        return "reader" in successful and (clients == 1 or "transaction" in successful)
+    return True
 
 
 def oltp_child(engine, ports, name, worker, clients, account_rows, sales_rows, seed,
@@ -677,6 +683,7 @@ def oltp_child(engine, ports, name, worker, clients, account_rows, sales_rows, s
         all_success = measured = attempted = delta_total = measured_errors = warmup_errors = crossing = 0
         sequence = validation_failures = 0
         role = "reader" if name == "htap" and worker == clients - 1 else "transaction"
+        first_finish, last_finish, longest_gap = None, measure_start, 0.0
         while time.perf_counter() < end:
             sequence += 1
             statements, delta = ((["SELECT a.bucket, SUM(a.balance) FROM sales s JOIN accounts a ON s.account_id = a.id GROUP BY a.bucket ORDER BY a.bucket"], 0)
@@ -695,6 +702,11 @@ def oltp_child(engine, ports, name, worker, clients, account_rows, sales_rows, s
                 if begin >= measure_start and finish <= end:
                     measured += 1
                     samples.append((finish - begin) * 1000)
+                    if role == "reader":
+                        if first_finish is None:
+                            first_finish = finish
+                        longest_gap = max(longest_gap, finish - last_finish)
+                        last_finish = finish
                 elif finish > measure_start:
                     crossing += 1
                     boundary_samples.append({"begin": begin, "finish": finish,
@@ -711,12 +723,20 @@ def oltp_child(engine, ports, name, worker, clients, account_rows, sales_rows, s
                     client.execute("ROLLBACK")
                 except Exception:
                     break
+        progress = {}
+        if role == "reader":
+            progress["reader_progress"] = {
+                "completed": measured,
+                "first_ms": (first_finish - measure_start) * 1000 if measured else None,
+                "last_ms": (last_finish - measure_start) * 1000 if measured else None,
+                "max_gap_ms": max(longest_gap, end - last_finish) * 1000,
+            }
         output.put({"worker": worker, "role": role, "samples": samples, "completed": measured,
                     "all_success": all_success, "attempted": attempted, "errors": measured_errors,
                     "warmup_errors": warmup_errors,
                     "validation_failures": validation_failures,
                     "error_examples": errors, "delta": delta_total, "crossing": crossing,
-                    "boundary_samples": boundary_samples})
+                    "boundary_samples": boundary_samples, **progress})
     except Exception as error:
         ready.put(False)
         output.put({"fatal": str(error), "worker": worker})
@@ -743,8 +763,9 @@ def run_oltp(stack, args, output, rows):
                     client.execute("DELETE FROM churn")
                     ready, results = ctx.Queue(), ctx.Queue()
                     start = ctx.Value("d", 0)
+                    trial_seed = args.seed + trial * 1000
                     workers = [ctx.Process(target=oltp_child, args=(engine, stack.ports, name, i,
-                               clients, account_rows, rows, args.seed + trial * 1000, args.timeout, args.warmup,
+                               clients, account_rows, rows, trial_seed, args.timeout, args.warmup,
                                args.seconds, start, ready, results)) for i in range(clients)]
                     for worker in workers:
                         worker.start()
@@ -781,13 +802,15 @@ def run_oltp(stack, args, output, rows):
                     completed = sum(w.get("completed", 0) for w in collected)
                     errors = sum(w.get("errors", 0) for w in collected)
                     warmup_errors = sum(w.get("warmup_errors", 0) for w in collected)
-                    valid = trial_is_valid(collected, clients, invariant, failure)
+                    valid = trial_is_valid(collected, clients, invariant, failure, name)
                     roles = {}
                     for role in {w.get("role") for w in collected} - {None}:
                         roles[role] = sum(w["completed"] for w in collected if w.get("role") == role) / args.seconds
                     record = {"kind": "oltp", "engine": engine, "rows": rows, "workload": name,
                               "clients": clients, "trial": trial, "seconds": args.seconds, "completed": completed,
                               "measure_start_monotonic": start.value + args.warmup,
+                              "warmup": args.warmup, "trial_seed": trial_seed,
+                              "fresh_trials": getattr(args, "fresh_trials", False),
                               "tps": completed / args.seconds, "errors": errors, "valid": valid,
                               "warmup_errors": warmup_errors,
                               "validation_failures": sum(w.get("validation_failures", 0) for w in collected),

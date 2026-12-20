@@ -456,6 +456,37 @@ HTAPの1接続は分析reader単独、4/16接続はreader 1＋writer 3/15。
 `measure_start_monotonic`と`seconds`でサーバの`TINYLAMB_METRICS.time_ns`に対応付けられる。
 `nonkey_read`はLIMITで返るID列とbalanceもfixtureから検証する。
 
+### HTAP の単独負荷と混載を同じ条件で比較する
+
+下記は writer 3 接続の単独負荷、reader 1 接続の単独負荷、両方を同時に動かす混載の
+3 条件を測る。出力先は新しいディレクトリ名を指定する。TinyLamb の計時に絞っても
+PostgreSQL と MySQL の起動・初期化は必要になる。
+
+```bash
+OUT=/var/tmp/htap-compare
+python benchmark/comparison/run.py --output "$OUT" --server build-ir/tinylamb_server \
+  --sizes 1000000 --skip-olap --tpch-scale 0 --oltp-engines tinylamb \
+  --oltp-workloads read_write htap --clients 1 3 4 \
+  --oltp-cases read_write:3 htap:1 htap:4 \
+  --warmup 10 --seconds 60 --trials 5 --fresh-trials --server-metrics
+python benchmark/comparison/trial_metrics.py "$OUT"
+```
+
+`results.jsonl` の reader の `workers[].reader_progress` は、測定窓内に開始して
+完了した成功件数 `completed` と、窓の開始から最初・最後の成功までの時間
+`first_ms`・`last_ms` を記録する。`max_gap_ms` は成功の完了間隔の最大値で、
+窓の開始から最初の完了、最後の完了から窓の終了までを含む。成功ゼロなら
+両時刻は `null`、最大間隔は窓の全長。HTAP では reader に窓内成功がない場合と、
+混載で writer 全体の窓内成功がゼロの場合も `valid=false` とする。
+
+`trial-metrics.json` の混載行で、`writer_p99_ratio` は writer の
+`role_latency.transaction.p99_ms` を同数の writer だけで同じ送金を行う
+`read_write` の値で割る。`reader_tps_retention` は `role_tps.reader` を
+`htap:1` の値で割る。どちらも 1 が単独時と同値。同じ実行の試行番号・行数・
+計測秒数・ウォームアップ秒数・試行 seed・再初期化条件が揃い、3 条件に各 1 件の
+有効な測定と正の有限な比較値がある場合だけ算出する。欠測・重複時は `null`。
+旧ログの `valid` は再判定せず、不明な完了間隔や倍率は補わない。
+
 `gap_followup.py --history fresh` は表をDROP／CREATEしてfixtureを再ロードする。
 サーバプロセス、WAL履歴、OSキャッシュは維持する。`continued`は表を再作成せず、
 各試行前に残高とchurnだけをリセットする。プロセスやWALを毎回初期化する試験とは区別する。
