@@ -334,6 +334,12 @@ TEST(PipelineP3aTest, LogicalSlotsResumeAcrossStagesBeforeOnePublication) {
   }
 }
 
+// A zero limit also disables mapped scans in subsequent tests.
+void RestoreProcessBudget() noexcept {
+  ProcessMemoryBudget::Global().ApplyConfigForTest(
+      ProcessMemoryBudget::ComputeConfigFromEnv(), true);
+}
+
 TEST(PipelineP3aTest, ReclaimReturnsSlackBeforeEvictingWorkerState) {
   struct Sink final : PipelineSink {
     Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
@@ -353,7 +359,7 @@ TEST(PipelineP3aTest, ReclaimReturnsSlackBeforeEvictingWorkerState) {
   } sink;
   auto& budget = ProcessMemoryBudget::Global();
   budget.ResetForTest(4U << 20, 0, 0, false);
-  const ScopeExit reset([&]() noexcept { budget.ResetForTest(0); });
+  const ScopeExit reset(RestoreProcessBudget);
   QueryMemoryCoordinator coordinator(&budget);
   constexpr size_t amount = 2U << 20;
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
@@ -1516,6 +1522,7 @@ TEST(PipelineP3aTest, SinklessQueryTakesZeroGrantAndRunsWhenPoolExhausted) {
 
   auto& budget = ProcessMemoryBudget::Global();
   budget.ResetForTest(size_t{4} << 20);
+  const ScopeExit reset(RestoreProcessBudget);
   const size_t query_ceiling =
       budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
   ASSERT_GT(query_ceiling, 0U);
@@ -1542,7 +1549,6 @@ TEST(PipelineP3aTest, SinklessQueryTakesZeroGrantAndRunsWhenPoolExhausted) {
   EXPECT_EQ(total_rows, 16U);
 
   budget.Release(MemoryPoolKind::kQuery, query_ceiling);
-  budget.ResetForTest(0);
 }
 
 TEST(PipelineP3aTest, ParallelBlockingSinksMatchSerialInMemoryAndSpill) {
