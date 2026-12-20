@@ -7298,6 +7298,45 @@ TEST(HighProgramTest, SharedProducerUnionsDemandsWithoutWideningEitherEdge) {
             HighProgram::Mask({0, 0, 1}));
 }
 
+TEST(HighProgramTest, SharedReadersUnionColumnObservations) {
+  auto source = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("s", ValueType::kVarChar),
+                   Column("dead", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value("abc"), Value(1)})});
+  const auto s = ColumnValueExp("t.s");
+  auto project = [&](std::string name, Expression expr) {
+    return std::make_shared<ProjectionPlan>(
+        source, std::vector<NamedExpression>{{name, expr}});
+  };
+  auto lengths = project("len", FunctionCallExp("byte_length", {s}));
+  auto missing =
+      project("missing", UnaryExpressionExp(s, UnaryOperation::kIsNull));
+  auto values = project("value", s);
+  auto pair = std::make_shared<ProductPlan>(lengths, missing, JoinKind::kInner);
+  auto high =
+      ImportHigh(std::make_shared<ProductPlan>(pair, values, JoinKind::kInner));
+  ASSERT_SUCCESS(high.GetStatus());
+
+  using D = LambColumnDemand;
+  const auto* producer = FindInstruction(high, source.get());
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(producer->live,
+            (std::vector<uint8_t>{D::kValue | D::kByteLength | D::kNull, 0}));
+  EXPECT_EQ(D::Count(producer->live), 1U);
+  for (const auto& [plan, demand] : std::vector<std::pair<Plan, uint8_t>>{
+           {lengths, D::kNull | D::kByteLength},
+           {missing, D::kNull},
+           {values, D::kValue}}) {
+    const auto* reader = FindInstruction(high, plan.get());
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->inputs.size(), 1U);
+    EXPECT_EQ(reader->inputs.front().required,
+              (std::vector<uint8_t>{demand, 0}));
+  }
+  EXPECT_NE(high.Explain().find("+null+bytes"), std::string::npos);
+  ASSERT_SUCCESS(VerifyLamb(high.Instructions(), high.Output()));
+}
+
 TEST(HighProgramTest, RejectsPrematureTransferOnSharedInput) {
   auto source = Input("a");
   auto join = std::make_shared<ProductPlan>(source, source, JoinKind::kInner);

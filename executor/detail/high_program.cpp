@@ -389,7 +389,7 @@ bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
     }
     auto slot =
         high_detail::ResolveColumnExprOffset(input, map.columns[i].expression);
-    if (!slot || *slot >= required.size() || required[*slot] != 1) return false;
+    if (!slot || *slot >= required.size() || !required[*slot]) return false;
   }
   return item != 0 && item == stage.items.size();
 }
@@ -958,7 +958,9 @@ const char* OpName(HighOp op) {
   }
   return "invalid";
 }
-void All(Mask& mask) { std::ranges::fill(mask, uint8_t{1}); }
+void All(Mask& mask) {
+  for (auto& col : mask) col |= LambColumnDemand::kValue;
+}
 
 bool Opaque(const Expression& e, bool bound) {
   return e &&
@@ -969,12 +971,13 @@ bool Opaque(const Expression& e, bool bound) {
           }));
 }
 
-void Require(Mask& mask, const Schema& schema, const ColumnName& name) {
+void Require(Mask& mask, const Schema& schema, const ColumnName& name,
+             uint8_t demand) {
   const int offset = schema.Offset(name);
   if (offset < 0 || std::cmp_greater_equal(offset, mask.size())) {
     All(mask);
   } else {
-    mask[static_cast<size_t>(offset)] = 1;
+    mask[static_cast<size_t>(offset)] |= demand;
   }
 }
 
@@ -984,6 +987,29 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
   if (Opaque(e, !node.regions.empty())) {
     All(mask);
     return;
+  }
+  // Only direct operands have these observations. A computed argument
+  // can need the entire value and must retain its original error behavior.
+  uint8_t demand = LambColumnDemand::kValue;
+  auto direct = [](const Expression& arg) {
+    return arg && arg->Type() == TypeTag::kColumnValue;
+  };
+  if (e->Type() == TypeTag::kUnaryExp) {
+    const auto& op = e->AsUnaryExpression();
+    if ((op.Op() == UnaryOperation::kIsNull ||
+         op.Op() == UnaryOperation::kIsNotNull) &&
+        direct(op.Child()))
+      demand = LambColumnDemand::kNull;
+  } else if (e->Type() == TypeTag::kFunctionCallExp) {
+    const auto& call = e->AsFunctionCallExpression();
+    if ((call.FuncId() == ScalarFunctionId::kByteLength ||
+         call.FuncId() == ScalarFunctionId::kOctetLength) &&
+        call.Args().size() == 1 && direct(call.Args()[0])) {
+      const auto slot =
+          schema.Offset(call.Args()[0]->AsColumnValue().GetColumnName());
+      if (slot >= 0 && LambScalar::SliceInput(schema.GetColumn(slot).Type()))
+        demand = LambColumnDemand::kByteLength | LambColumnDemand::kNull;
+    }
   }
   // COUNT(*) consumes the row domain, not a column called "*". Keep
   // dependencies of modifiers (FILTER, inner ORDER BY, etc.) and captures.
@@ -996,7 +1022,7 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
       aggregate->Child()->Type() == TypeTag::kColumnValue &&
       aggregate->Child()->AsColumnValue().GetColumnName().name == "*";
   for (const auto& col : e->TouchedColumns()) {
-    if (!star || col.name != "*") Require(mask, schema, col);
+    if (!star || col.name != "*") Require(mask, schema, col, demand);
   }
   for (const auto& r : node.regions) {
     for (auto slot : r.captures) {
@@ -1004,7 +1030,7 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
         All(mask);
         return;
       }
-      mask[slot] = 1;
+      mask[slot] |= LambColumnDemand::kValue;
     }
   }
 }
@@ -1270,7 +1296,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       const auto& input = code[n.Stage()->domain.producer].schema;
       const auto& required = n.inputs.front().required;
       auto reads = [&](size_t column) {
-        return column < required.size() && required[column] == 1;
+        return column < required.size() && required[column] != 0;
       };
       if (auto filter = n.FilterStage()) {
         if (n.op != HighOp::kFilter || n.predicate_enforced ||
@@ -1468,7 +1494,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
     for (const auto& edge : n.inputs) {
       for (size_t col = 0; col < edge.required.size(); ++col) {
         auto& used = seen[offsets[edge.producer] + col];
-        if (edge.required[col] > 1 ||
+        if ((edge.required[col] & ~LambColumnDemand::kKnown) != 0 ||
             edge.last_use[col] != (edge.required[col] && !used))
           return InvalidInstruction(i, n.op, "invalid last column use");
         used |= edge.required[col];
@@ -2520,7 +2546,7 @@ void HighProgram::AnalyzeLiveness() {
   // producer is visited, including uses on different branches of the DAG.
   for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it) {
     Propagate(*it);
-    passes_.live_slots += static_cast<size_t>(std::ranges::count(it->live, 1));
+    passes_.live_slots += LambColumnDemand::Count(it->live);
     for (auto& edge : it->inputs) {
       auto& live = nodes_[edge.producer].live;
       edge.last_use.resize(live.size());
@@ -2580,7 +2606,7 @@ void HighProgram::Propagate(LambOp& node) {
         read_all(cols);
       } else {
         for (size_t i = 0; i < cols.size(); ++i)
-          if (node.live[i]) in[node.projection[i]] = 1;
+          in[node.projection[i]] |= node.live[i];
       }
       return;
     }
@@ -2657,7 +2683,8 @@ void HighProgram::Propagate(LambOp& node) {
       std::copy_n(node.live.begin() + static_cast<ptrdiff_t>(in.size()),
                   right.size(), right.begin());
       for (auto& edge : node.inputs)
-        for (auto key : edge.keys) edge.required[key] = 1;
+        for (auto key : edge.keys)
+          edge.required[key] |= LambColumnDemand::kValue;
       return;
     }
     case HighOp::kFilter:
@@ -2673,7 +2700,7 @@ void HighProgram::Propagate(LambOp& node) {
       for (auto terms : {node.OrderKeys(), node.SuffixKeys()})
         for (const auto& term : terms) {
           if (term.column_slot)
-            in[*term.column_slot] = 1;
+            in[*term.column_slot] |= LambColumnDemand::kValue;
           else
             Read(in, schema, term.expression, node);
         }
@@ -2740,7 +2767,7 @@ std::string HighProgram::Explain() const {
   std::ostringstream out;
   for (size_t i = 0; i < nodes_.size(); ++i) {
     const auto& n = nodes_[i];
-    out << "HighIR %" << i << " live=" << std::ranges::count(n.live, 1) << "/"
+    out << "HighIR %" << i << " live=" << LambColumnDemand::Count(n.live) << "/"
         << n.live.size();
     for (const auto& e : n.inputs) {
       out << " %" << e.producer << "[";
@@ -2749,6 +2776,12 @@ std::string HighProgram::Explain() const {
         if (e.required[j]) {
           if (!first) out << ",";
           out << j;
+          const auto demand = e.required[j];
+          if (demand & LambColumnDemand::kNull) out << "+null";
+          if (demand & LambColumnDemand::kByteLength) out << "+bytes";
+          if ((demand & LambColumnDemand::kValue) &&
+              demand != LambColumnDemand::kValue)
+            out << "+value";
           if (e.last_use[j]) out << '!';
           first = false;
         }

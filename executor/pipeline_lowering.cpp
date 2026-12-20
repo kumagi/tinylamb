@@ -430,7 +430,7 @@ Status LowerCtx::Input(LoweredStream* stream, vector<size_t>* layout,
   if (edge >= consumer->inputs.size())
     return Err(SC::kInvalidArgument, "missing High IR operand");
   const auto& input = consumer->inputs[edge];
-  const auto count = static_cast<size_t>(rg::count(input.required, uint8_t{1}));
+  const auto count = LambColumnDemand::Count(input.required);
   if (layout) layout->clear();
   const bool narrow = layout && count && count != input.required.size();
   RETURN_IF_FAIL(Emit(input.producer, stream, narrow ? layout : nullptr));
@@ -1007,7 +1007,7 @@ Status LowerCtx::BindInputColumns(const HighInput& input, LoweredStream& stream,
                                   vector<size_t>& layout,
                                   bool binds_columns) const {
   const auto& required = input.required;
-  const size_t count = rg::count(required, uint8_t{1});
+  const size_t count = LambColumnDemand::Count(required);
   const size_t width = stream.schema.ColumnCount();
   if ((!layout.empty() && layout.size() != width) ||
       (layout.empty() && width != required.size()))

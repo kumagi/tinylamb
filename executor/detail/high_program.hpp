@@ -267,6 +267,17 @@ struct StateBindings {
   std::map<std::pair<size_t, AggregationType>, size_t> keys_;
 };
 
+// Per-slot observations, joined by union across all users. Every nonempty
+// set still requires a physical column until a producer can supply a narrower
+// representation. Last use is a property of the slot, not of individual bits.
+struct LambColumnDemand {
+  enum : uint8_t { kValue = 1, kNull = 2, kByteLength = 4 };
+  static constexpr uint8_t kKnown = kValue | kNull | kByteLength;
+  [[nodiscard]] static size_t Count(std::span<const uint8_t> columns) {
+    return columns.size() - static_cast<size_t>(std::ranges::count(columns, 0));
+  }
+};
+
 struct HighInput {
   size_t producer;
   [[nodiscard]] HighRows Rows() const { return {producer}; }
