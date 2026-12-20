@@ -258,7 +258,14 @@ size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
                : std::max(kind == kLeftOuter ? left_rows : right_rows, m);
   }
   if (kind == kAnti || kind == kNullAwareAnti) {
-    return left_rows;
+    if (!match_rows.has_value()) {
+      return left_rows;
+    }
+    // Separate expected output from the upper bound (left_rows): unmatched
+    // rows are left_rows - min(left_rows, expected_matched), clamped to [0,
+    // left_rows].
+    const size_t matched = std::min(left_rows, *match_rows);
+    return left_rows - matched;
   }
   return kind == kFullOuter
              ? SatAdd(m, SatAdd(left_rows - std::min(left_rows, m),
