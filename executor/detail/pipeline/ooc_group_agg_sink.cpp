@@ -30,6 +30,7 @@
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/lamb_stage_arena.hpp"
 #include "expression/rewrite.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -2473,6 +2474,7 @@ void OocGroupAggSink::BindReduction(
 // otherwise replay each original child at its transition in SQL order.
 struct OocGroupAggSink::ChildBatch {
   QueryMemoryGrant::LocalBatchCache charge;
+  std::optional<LambStageArena> arena;
   std::unique_ptr<int64_t[]> values;
   std::unique_ptr<uint8_t[]> nulls;
   bool prepared{}, attempted{};
@@ -2510,6 +2512,8 @@ struct OocGroupAggSink::ChildBatch {
       views.reserve(slots);
       outputs.reserve(width);
       for (const auto& child : stages.unique) {
+        if (!arena && child.stage.program.NeedsArena())
+          arena.emplace(&ctx->grant);
         const size_t begin = views.size(), offset = outputs.size() * n;
         if (!BindStageInputs(input, child.stage, views))
           return Status::kSuccess;
@@ -2519,9 +2523,11 @@ struct OocGroupAggSink::ChildBatch {
       }
       attempted = true;
       auto count = stages.kernel->RunStage(
-          outputs, input.HasSelection() ? input.Selection().data() : nullptr,
-          n);
+          outputs, input.HasSelection() ? input.Selection().data() : nullptr, n,
+          nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
       RETURN_IF_FAIL(CheckOocCancel(ctx));
+      if (arena) RETURN_IF_FAIL(arena->GetStatus());
+      if (count != n) arena.reset();
       if (count == n) {
         charge = std::move(local);
         values = std::move(bits);
@@ -7061,7 +7067,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               if (grant_cache_) grant_cache_->Release(freed - gross);
             } else {
               const auto delta = gross - freed;
-              if (WillAddExceed(SaturatingAddBytes(mem_bytes_, pending_bytes), delta, budget_bytes_) ||
+              if (WillAddExceed(SaturatingAddBytes(mem_bytes_, pending_bytes),
+                                delta, budget_bytes_) ||
                   (grant_cache_ && !grant_cache_->Reserve(delta)))
                 return false;
               ChargeMemBytes(delta);

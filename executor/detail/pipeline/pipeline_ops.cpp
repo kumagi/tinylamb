@@ -26,6 +26,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/lamb_stage_arena.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -2601,6 +2602,8 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
       auto flags =
           predicate->ForBatch(n).Evaluate(chunk, output_schema_, &attempted);
       RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (!flags.HasValue() && BatchExpression::MustAbort(flags.GetStatus()))
+        return flags.GetStatus();
       if (flags.HasValue()) {
         if (attempted)
           ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
@@ -4186,7 +4189,19 @@ bool BindStageInputs(const DataChunk& input,
 ColumnVector StageResult(ValueType type, const int64_t* bits,
                          const uint8_t* nulls, size_t count) {
   ColumnVector result(type, count);
-  if (type == ValueType::kDouble) {
+  if (LambScalar::SliceInput(type)) {
+    // The arena is invocation-local. Copy the live prefix into the result
+    // column before releasing its descriptors, including for wide maps.
+    for (size_t i = 0; i < count; ++i) {
+      if (nulls[i]) {
+        result.Append(Value());
+        continue;
+      }
+      const auto text = std::bit_cast<const StringSlice*>(bits[i])->View();
+      result.Append(type == ValueType::kBytes ? Value::Bytes(text)
+                                              : Value(std::string(text)));
+    }
+  } else if (type == ValueType::kDouble) {
     std::array<double, kDefaultVectorSize> values;
     for (size_t i = 0; i < count; ++i)
       values[i] = std::bit_cast<double>(bits[i]);
@@ -4222,7 +4237,8 @@ struct ScalarCell {
 // same instruction order, nullable control flow and error handlers.
 Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          std::span<Value> values,
-                         std::span<const uint32_t> parents, auto&& load) {
+                         std::span<const uint32_t> parents, auto&& load,
+                         LambStageArena* arena = nullptr) {
   const auto& stage = bound.stage;
   const auto& code = stage.program.code;
   const auto& literals = bound.literals;
@@ -4296,6 +4312,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             auto text_cell = [&](uint32_t i) {
               const auto& src = code[i];
               if (src.kind == kInput) return load(stage.inputs[src.lhs]);
+              if (src.kind == kCallBuiltin)
+                return ScalarCell{.value = &values[i]};
               return ScalarCell{};
             };
             const auto left = text_cell(inst.lhs);
@@ -4323,6 +4341,17 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               }
               const auto rhs =
                   binary ? view(right, inst.rhs) : std::string_view{};
+              if (inst.builtin == ScalarFunctionId::kConcat) {
+                // A pair evaluator has no batch arena. Its temporary is
+                // consumed before the next pair is evaluated.
+                std::optional<LambStageArena> local;
+                auto& storage = arena ? *arena : local.emplace();
+                auto* slice = storage.Concat(lhs, rhs);
+                if (!slice) return storage.GetStatus();
+                return source == ValueType::kBytes
+                           ? Value::Bytes(slice->View())
+                           : Value(std::string(slice->View()));
+              }
               if (inst.kind == kCallBuiltin)
                 return ExecuteSliceBuiltin(
                     inst.builtin, source == ValueType::kBytes, lhs, rhs);
@@ -4352,6 +4381,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           values[id] = result.MoveValue();
           break;
         }
+        if (BatchExpression::MustAbort(result.GetStatus()))
+          return result.GetStatus();
         const auto handler = handler_for(id);
         if (!handler) return result.GetStatus();
         if (code[handler].kind == kIfError) {
@@ -4470,6 +4501,8 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
        })))
     return Status::kInvalidArgument;
   const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
+  std::optional<LambStageArena> arena;
+  if (stage.program.NeedsArena()) arena.emplace();
   std::vector<LambScalar::Input> views;
   if (kernel && input.Size() <= kDefaultVectorSize &&
       (require_names ? input.HasNamedLayout(schema)
@@ -4477,13 +4510,16 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
       BindStageInputs(input, stage, views)) {
     std::array<int64_t, kDefaultVectorSize> scratch;
     std::array<uint8_t, kDefaultVectorSize> nulls;
-    auto count = kernel->RunStage(views.data(), literals.data(), rows,
-                                  input.Size(), scratch.data(), nulls.data());
+    auto count = kernel->RunStage(
+        views.data(), literals.data(), rows, input.Size(), scratch.data(),
+        nulls.data(), nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
     *attempted = true;
+    if (arena) RETURN_IF_FAIL(arena->GetStatus());
     if (count == input.Size()) {
       return StageResult(stage.program.code.back().type, scratch.data(),
                          nulls.data(), count);
     }
+    if (arena) arena->Reset();
   }
   ColumnVector col(stage.program.code.back().type, input.Size());
   std::vector<Value> values(stage.program.code.size());
@@ -4492,9 +4528,12 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     if (lane % kDefaultVectorSize == 0)
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     const auto physical = rows ? rows[lane] : lane;
-    RETURN_IF_FAIL(EvaluateStageLane(*this, values, parents, [&](size_t slot) {
-      return ScalarCell{&input.ColumnAt(slot), physical};
-    }));
+    RETURN_IF_FAIL(EvaluateStageLane(
+        *this, values, parents,
+        [&](size_t slot) {
+          return ScalarCell{&input.ColumnAt(slot), physical};
+        },
+        arena ? &*arena : nullptr));
     col.Append(values.back());
   }
   return col;
@@ -4563,11 +4602,13 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     std::array<int64_t, kDefaultVectorSize> values;
     std::array<uint8_t, kDefaultVectorSize> nulls;
   };
+  bool needs_arena = stage && stage->stage.program.NeedsArena();
   size_t slots = stage ? stage->stage.inputs.size() : 0;
   for (const auto& binding : projection.outputs) {
     if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {
       if (item->stage.inputs.size() > SIZE_MAX - slots) return false;
       slots += item->stage.inputs.size();
+      needs_arena |= item->stage.program.NeedsArena();
     } else if (input.ColumnAt(std::get<size_t>(binding)).Size() !=
                input.PhysicalSize()) {
       return false;
@@ -4637,10 +4678,18 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   if (!kernel) return false;
   RETURN_IF_FAIL(check());
   std::array<uint32_t, kDefaultVectorSize> logical, physical;
+  std::optional<LambStageArena> arena;
+  if (needs_arena) {
+    if (ctx)
+      arena.emplace(&ctx->grant);
+    else
+      arena.emplace();
+  }
   const auto count = kernel->RunStage(
       results, input.HasSelection() ? input.Selection().data() : nullptr, n,
       predicates.data(), stage ? stage->literals.data() : nullptr,
-      stage ? logical.data() : nullptr);
+      stage ? logical.data() : nullptr, arena ? &*arena : nullptr);
+  if (arena) RETURN_IF_FAIL(arena->GetStatus());
   if (!filter && ctx)
     ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
   RETURN_IF_FAIL(check());
@@ -4722,10 +4771,18 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
     }
     if (predicate_code_.code) {
       selection_vector_.resize(n);
+      std::optional<LambStageArena> arena;
+      if (filter.stage.program.NeedsArena()) {
+        if (ctx)
+          arena.emplace(&ctx->grant);
+        else
+          arena.emplace();
+      }
       auto count = predicate_code_.code->RunSelection(
           views.data(), filter.literals.data(),
           input.HasSelection() ? input.Selection().data() : nullptr, n,
-          selection_vector_.data());
+          selection_vector_.data(), arena ? &*arena : nullptr);
+      if (arena) RETURN_IF_FAIL(arena->GetStatus());
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
       if (count <= n) {
         selection_vector_.resize(count);
@@ -4744,7 +4801,7 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
     // WHERE can suppress an earlier arithmetic error with a rejecting
     // sibling. Reuse Selection's tolerant conjunct replay, keeping the
     // incoming selection untouched until the entire batch succeeds.
-    if (flags.GetStatus() == Status::kQueryCanceled ||
+    if (BatchExpression::MustAbort(flags.GetStatus()) ||
         filter.stage.program.code.back().op != BinaryOperation::kAnd)
       return flags.GetStatus();
     if (!selection_)

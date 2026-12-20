@@ -42,6 +42,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
+#include "expression/lamb_stage_arena.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -447,7 +448,7 @@ struct JitInt64Kernels::Impl {
 #endif
   using StageFn = uint64_t (*)(const LambScalar::Output*, const uint32_t*,
                                uint64_t, const LambScalar::Input*,
-                               const int64_t*, uint32_t*);
+                               const int64_t*, uint32_t*, LambStageArena*);
   struct PackedColumn {
     const uint8_t *codes, *nulls, *entries;
     int64_t base;
@@ -464,6 +465,7 @@ struct JitInt64Kernels::Impl {
   array<JitPackedLayout, kMaxJitCols> layouts{};
   size_t column_count{};
   bool needs_literals{};
+  bool needs_arena{};
   size_t output_count{};
   bool filtered{};
   double compile_ms{0};
@@ -721,6 +723,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
       (filter && (!filter->Valid() || !filter->IsPredicate())))
     return std::nullopt;
   string key;
+  bool needs_arena = filter && filter->NeedsArena();
   // A constant FOR input (width zero) still uses the compressed ABI.
   key.push_back(static_cast<char>(layouts.size()));
   for (const auto& layout : layouts) {
@@ -751,8 +754,11 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
   for (auto col : input_columns) key.push_back(static_cast<char>(col));
   for (const auto* program : programs) {
     if (!program || !program->Valid()) return std::nullopt;
+    needs_arena |= program->NeedsArena();
     append(program);
   }
+  // Packed predicates do not receive the stage arena.
+  if (needs_arena && !layouts.empty()) return std::nullopt;
   return Impl::Wrap(Int64KernelsCache().GetOrCompile(
       key,
       [&]() -> KernelImplPtr {
@@ -777,6 +783,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
           if (!impl->stage) return nullptr;
         }
         impl->jit = std::move(jit);
+        impl->needs_arena = needs_arena;
         impl->output_count = programs.size();
         impl->filtered = filter != nullptr;
         impl->compile_ms = ElapsedMs(t0);
@@ -819,12 +826,12 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const int64_t* literals,
                                        const uint32_t* selection,
-                                       uint64_t count,
-                                       uint32_t* logical_rows) const noexcept {
+                                       uint64_t count, uint32_t* logical_rows,
+                                       LambStageArena* arena) const noexcept {
   CHECK_MSG(impl_ && impl_->stage && !impl_->output_count,
             "not a selection kernel");
   return RunStage(span<const LambScalar::Output>{}, selection, count, inputs,
-                  literals, logical_rows);
+                  literals, logical_rows, arena);
 }
 
 uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
@@ -833,11 +840,12 @@ uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
                                    int64_t* output, uint8_t* output_nulls,
                                    const LambScalar::Input* filter_inputs,
                                    const int64_t* filter_literals,
-                                   uint32_t* logical_rows) const noexcept {
+                                   uint32_t* logical_rows,
+                                   LambStageArena* arena) const noexcept {
   const LambScalar::Output outputs[] = {
       {inputs, literals, output, output_nulls}};
   return RunStage(outputs, selection, count, filter_inputs, filter_literals,
-                  logical_rows);
+                  logical_rows, arena);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -845,13 +853,14 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                    const uint32_t* selection, uint64_t count,
                                    const LambScalar::Input* filter_inputs,
                                    const int64_t* filter_literals,
-                                   uint32_t* logical_rows) const noexcept {
+                                   uint32_t* logical_rows,
+                                   LambStageArena* arena) const noexcept {
   CHECK_MSG(impl_ && impl_->stage, "not a scalar stage kernel");
-  if (outputs.size() != impl_->output_count ||
+  if (outputs.size() != impl_->output_count || (impl_->needs_arena && !arena) ||
       (impl_->filtered && (count > UINT32_MAX || (count && !logical_rows))))
     return UINT64_MAX;
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
-                      filter_literals, logical_rows);
+                      filter_literals, logical_rows, arena);
 }
 
 double JitInt64Kernels::CompileMilliseconds() const {
@@ -1977,6 +1986,14 @@ static std::string_view StageTextView(const void* data, bool literal) noexcept {
                  : static_cast<const StringSlice*>(data)->View();
 }
 
+// The arena keeps the failure status and owns descriptors and payloads.
+extern "C" const StringSlice* TinylambConcat(LambStageArena* arena,
+                                             uint32_t flags, const void* lhs,
+                                             const void* rhs) noexcept {
+  return arena->Concat(StageTextView(lhs, flags & 1),
+                       StageTextView(rhs, flags & 2));
+}
+
 // Bits 0 and 1 of literal_mask distinguish frame-relative text from
 // borrowed column slices. 0/1 are results, 2 requests ordered replay,
 // and 3 is a SQL error that the enclosing expression may handle.
@@ -2144,13 +2161,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                span<const JitPackedLayout> layouts,
                                span<const uint8_t> input_columns) {
   const bool packed = !layouts.empty();
-  auto* fn = packed
-                 ? u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
-                              "tinylamb_scalar_stage", LFn::ExternalLinkage,
-                              {3}, {0, 1})
-                 : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
-                              "tinylamb_scalar_stage", LFn::ExternalLinkage,
-                              {5}, {0, 1, 3, 4});
+  auto* fn =
+      packed
+          ? u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr},
+                       "tinylamb_scalar_stage", LFn::ExternalLinkage, {3},
+                       {0, 1})
+          : u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
+                       "tinylamb_scalar_stage", LFn::ExternalLinkage, {5},
+                       {0, 1, 3, 4});
   u.Entry(fn);
   auto has_call = [](const LambScalar* program) {
     return program &&
@@ -2223,6 +2241,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       using enum LambScalar::Kind;
       auto* active =
           u.Not(u.Or(missing_arg, masked ? child_failed : eager_error));
+      active = u.And(active, u.Not(runtime_failure));
       if (invalid_code) active = u.And(active, u.Not(invalid_code));
       for (size_t i = values.size(); !parents.empty() && parents[i];
            i = parents[i]) {
@@ -2398,6 +2417,29 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
                 (inst.rhs && program.code[inst.rhs].kind == kLiteral ? 2 : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
+            if (inst.builtin == ScalarFunctionId::kConcat) {
+              auto* slice = u.IfElse(
+                  active, "concat",
+                  [&]() -> Val* {
+                    auto* sig = llvm::FunctionType::get(
+                        u.ptr, {u.ptr, u.i32, u.ptr, u.ptr}, false);
+                    auto* callee = u.b.CreateIntToPtr(
+                        u.I64(reinterpret_cast<uintptr_t>(&TinylambConcat)),
+                        u.ptr);
+                    return u.b.CreateCall(
+                        sig, callee,
+                        {fn->getArg(6), u.I32(flags), arg.value.bits,
+                         values[inst.rhs].value.bits});
+                  },
+                  [&] { return llvm::Constant::getNullValue(u.ptr); });
+              // No payload exists on skipped lanes. A missing active result
+              // rejects the entire batch even under a SQL error handler.
+              auto* absent = u.b.CreateIsNull(slice);
+              runtime_failure = u.Or(runtime_failure, u.And(active, absent));
+              value = {slice, absent};
+              failed = child_failed;
+              break;
+            }
             auto* result = u.IfElse(
                 active, "slice_builtin",
                 [&]() -> Val* {
@@ -2501,7 +2543,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& rhs = values[inst.rhs].value;
           if (program.code[inst.lhs].type == ValueType::kVarChar) {
             auto* missing = u.Or(lhs.is_null, rhs.is_null);
-            auto* active = call_active(missing, BFalse(u));
+            auto* child_failed =
+                u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
+            auto* active = call_active(missing, child_failed);
             const unsigned mask =
                 (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
                 (program.code[inst.rhs].kind == kLiteral ? 2 : 0);
@@ -2519,7 +2563,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 },
                 [&] { return u.I64(0); });
             runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
-            failed = u.Eq(result, u.I64(3));
+            failed = u.Or(child_failed, u.Eq(result, u.I64(3)));
             if (!masked) eager_error = u.Or(eager_error, failed);
             value = {u.And(result, u.I64(1)), missing};
             break;
@@ -2576,6 +2620,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& out = bindings[i];
           auto result =
               evaluate(*programs[i], out.inputs, out.literals, physical);
+          if (LambScalar::SliceInput(programs[i]->code.back().type))
+            result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
           u.StoreAt(u.i64, result.bits, out.values, cursor[0]);
           u.StoreAt(u.i8, u.Z8(result.is_null), out.nulls, cursor[0]);
         }

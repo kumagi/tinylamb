@@ -1,0 +1,102 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_EXPRESSION_LAMB_STAGE_ARENA_HPP
+#define TINYLAMB_EXPRESSION_LAMB_STAGE_ARENA_HPP
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string_view>
+
+#include "common/constants.hpp"
+#include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
+#include "expression/data_chunk.hpp"
+
+namespace tinylamb {
+
+// One invocation owns the descriptors and their payloads through publication.
+// Allocation failures stay sticky until the entire private batch is discarded.
+class LambStageArena {
+ public:
+  LambStageArena() : LambStageArena(CurrentGrant()) {}
+  explicit LambStageArena(QueryMemoryGrant* grant)
+      : use_grant_(grant && !grant->Unlimited()),
+        charge_(use_grant_ ? grant : nullptr, 0) {}
+  LambStageArena(const LambStageArena&) = delete;
+  LambStageArena& operator=(const LambStageArena&) = delete;
+  ~LambStageArena() { Reset(); }
+
+  [[nodiscard]] Status GetStatus() const { return status_; }
+  void Reset() noexcept {
+    slabs_.Clear();
+    charge_.ReleaseAll();
+    if (reserved_) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kQuery, reserved_);
+      reserved_ = 0;
+    }
+    status_ = StatusCode::kSuccess;
+  }
+
+  [[nodiscard]] const StringSlice* Concat(std::string_view lhs,
+                                          std::string_view rhs) noexcept {
+    if (status_ != StatusCode::kSuccess) return nullptr;
+    constexpr size_t overhead = sizeof(StringSlice) + alignof(StringSlice) - 1;
+    constexpr size_t limit = std::min<size_t>(UINT32_MAX, SIZE_MAX - overhead);
+    if (lhs.size() > limit || rhs.size() > limit - lhs.size()) {
+      status_ = StatusCode::kTooBigData;
+      return nullptr;
+    }
+    const size_t length = lhs.size() + rhs.size();
+    const bool small = length <= StringSlice::kInlineLimit;
+    const size_t bytes = overhead + (small ? 0 : length);
+    auto* raw = Allocate(bytes);
+    if (!raw) return nullptr;
+    void* base = raw;
+    size_t available = bytes;
+    auto* slice = static_cast<StringSlice*>(
+        std::align(alignof(StringSlice), sizeof(StringSlice), base, available));
+    char local[StringSlice::kInlineLimit];
+    char* out = small ? local : static_cast<char*>(base) + sizeof(StringSlice);
+    if (!lhs.empty()) std::memcpy(out, lhs.data(), lhs.size());
+    if (!rhs.empty()) std::memcpy(out + lhs.size(), rhs.data(), rhs.size());
+    return std::construct_at(
+        slice,
+        small ? StringSlice::MakeInline({out, length})
+              : StringSlice::MakePointer(out, static_cast<uint32_t>(length)));
+  }
+
+ private:
+  static QueryMemoryGrant* CurrentGrant() noexcept {
+    auto* scope = OocQueryScope::CurrentScope();
+    return scope ? scope->Grant() : nullptr;
+  }
+
+  char* Allocate(size_t bytes) noexcept {
+    const size_t growth = slabs_.Cursor().Consume(bytes);
+    try {
+      if (growth) {
+        if (use_grant_ ? !charge_.Reserve(growth)
+                       : !ProcessMemoryBudget::Global().TryReserve(growth)) {
+          status_ = StatusCode::kMemoryLimitExceeded;
+          return nullptr;
+        }
+        if (!use_grant_) reserved_ += growth;
+      }
+      return slabs_.Allocate(bytes);
+    } catch (...) {
+      // Retain the charge until Reset, just like earlier successful slabs.
+      status_ = StatusCode::kMemoryLimitExceeded;
+      return nullptr;
+    }
+  }
+
+  bool use_grant_;
+  QueryMemoryGrant::LocalBatchCache charge_;
+  size_t reserved_{};
+  StringArena slabs_;
+  StatusCode status_{StatusCode::kSuccess};
+};
+}  // namespace tinylamb
+#endif  // TINYLAMB_EXPRESSION_LAMB_STAGE_ARENA_HPP

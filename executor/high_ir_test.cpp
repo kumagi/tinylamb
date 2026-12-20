@@ -11,6 +11,7 @@
 
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
@@ -31,6 +32,7 @@
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
@@ -1160,6 +1162,143 @@ TEST(HighProgramTest, SliceBuiltinsPreserveArgumentKindsMasksAndErrors) {
       0, FunctionCallExp("ends_with", {s, b}), schema));
   EXPECT_FALSE(
       LambProjectionStage::Match(0, FunctionCallExp("unicode", {b}), schema));
+}
+
+TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("r", ValueType::kVarChar),
+            Column("b", ValueType::kBytes)});
+  const auto s = ColumnValueExp("t.s"), r = ColumnValueExp("t.r"),
+             b = ColumnValueExp("t.b");
+  const std::string embedded("a\0z", 3);
+  const auto pair = FunctionCallExp("concat", {s, r});
+  const auto text = FunctionCallExp(
+      "concat", {ConstantValueExp(Value(std::string(embedded))), pair});
+  const auto bytes =
+      FunctionCallExp("concat", {b, ConstantValueExp(Value::Bytes(embedded))});
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value("a"), Value::Bytes("")}));
+  input.Append(Row({Value("b"), Value(), Value()}));
+  input.Append(
+      Row({Value(""), Value(""), Value::Bytes(std::string("\xff\0", 2))}));
+  input.Append(
+      Row({Value("é"), Value(std::string(embedded)), Value::Bytes(embedded)}));
+  input.Append(Row({Value(std::string(8901, 'x')), Value("suffix"),
+                    Value::Bytes(std::string(5120, 'y'))}));
+  input.SetSelection(std::array<uint32_t, 7>{3, 4, 2, 0, 4, 1, 3});
+
+  for (const auto& expr : {pair, text, bytes, FunctionCallExp("length", {text}),
+                           FunctionCallExp("length", {bytes}),
+                           FunctionCallExp("ascii", {bytes})}) {
+    SCOPED_TRACE(expr->ToString());
+    LambProjectionStage::Bound bound{};
+    auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    bound.stage = *item;
+    for (bool native : {false, true}) {
+      if (native) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(item->program);
+        ASSERT_TRUE(bound.kernel);
+        std::vector<LambScalar::Input> views;
+        ASSERT_TRUE(BindStageInputs(input, *item, views));
+        std::vector<int64_t> bits(input.Size());
+        std::vector<uint8_t> nulls(input.Size());
+        LambStageArena arena;
+        ASSERT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
+                                         input.Selection().data(), input.Size(),
+                                         bits.data(), nulls.data(), nullptr,
+                                         nullptr, nullptr, &arena),
+                  input.Size());
+        ASSERT_SUCCESS(arena.GetStatus());
+      }
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, output,
+                            bound.Evaluate(input, schema, &attempted));
+
+      EXPECT_EQ(attempted, native);
+      ASSERT_EQ(output.Size(), input.Size());
+      for (size_t lane = 0; lane < input.Size(); ++lane) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              expr->TryEvaluate(input.RowAt(lane), schema));
+        const auto result = output.ValueAt(lane);
+        EXPECT_EQ(result.type, expected.type);
+        EXPECT_EQ(result, expected) << lane;
+      }
+    }
+  }
+  EXPECT_FALSE(
+      LambProjectionStage::Match(0, FunctionCallExp("concat", {s, b}), schema));
+}
+
+TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64)});
+  const auto s = ColumnValueExp("t.s"), i = ColumnValueExp("t.i");
+  const auto zero = ConstantValueExp(Value(0));
+  const auto length =
+      FunctionCallExp("length", {FunctionCallExp("concat", {s, s})});
+  const auto test = BinaryExpressionExp(i, BinaryOperation::kGreaterThan, zero);
+  const auto expr = FunctionCallExp(
+      "iferror", {FunctionCallExp("if", {test, length, zero}), zero});
+  DataChunk input(schema);
+  input.Append(Row({Value(std::string(8192, 'a')), Value(0)}));
+  input.Append(Row({Value(), Value(1)}));
+  input.Append(Row({Value(std::string(8192, 'b')), Value(1)}));
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  bound.stage = *item;
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(1024, 1024));
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics, &grant);
+
+  for (bool native : {false, true}) {
+    if (native) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    for (bool active : {false, true}) {
+      input.SetSelection(std::array<uint32_t, 3>{0, 1, active ? 2U : 0U});
+      if (native) {
+        std::vector<LambScalar::Input> views;
+        ASSERT_TRUE(BindStageInputs(input, *item, views));
+        std::array<int64_t, 3> bits;
+        std::array<uint8_t, 3> nulls;
+        LambStageArena arena(&grant);
+        auto count = bound.kernel->RunStage(
+            views.data(), bound.literals.data(), input.Selection().data(),
+            input.Size(), bits.data(), nulls.data(), nullptr, nullptr, nullptr,
+            &arena);
+
+        EXPECT_EQ(count, active ? UINT64_MAX : input.Size());
+        if (active) {
+          EXPECT_EQ(arena.GetStatus().GetCode(),
+                    StatusCode::kMemoryLimitExceeded);
+        } else {
+          ASSERT_SUCCESS(arena.GetStatus());
+        }
+      }
+      bool attempted = false;
+      auto result = bound.Evaluate(input, schema, &attempted);
+
+      EXPECT_EQ(attempted, native);
+      EXPECT_EQ(grant.UsedBytes(), 0U);
+      if (active) {
+        EXPECT_EQ(result.GetStatus().GetCode(),
+                  StatusCode::kMemoryLimitExceeded);
+      } else {
+        ASSERT_SUCCESS(result.GetStatus());
+        ASSERT_EQ(result.Value().Size(), input.Size());
+        EXPECT_EQ(result.Value().ValueAt(0), Value(0));
+        EXPECT_TRUE(result.Value().ValueAt(1).IsNull());
+        EXPECT_EQ(result.Value().ValueAt(2), Value(0));
+      }
+    }
+  }
 }
 
 TEST(HighProgramTest, UnaryNumericStagesMatchAstAcrossSignedAndFloatingEdges) {

@@ -134,6 +134,11 @@ struct LambScalar {
     }
     return parents;
   }
+  [[nodiscard]] bool NeedsArena() const noexcept {
+    for (const auto& inst : code)
+      if (inst.builtin == ScalarFunctionId::kConcat) return true;
+    return false;
+  }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
     for (const auto& inst : code)
       if (HandlesError(inst.kind) || inst.kind == Kind::kSelect ||
@@ -185,6 +190,7 @@ struct LambScalar {
             (builtin == kByteStrpos && input == ValueType::kBytes))
           return ValueType::kInt64;
         if (input != *second) return {};
+        if (builtin == kConcat) return input;
         if (builtin == kStartsWith || builtin == kEndsWith ||
             (input == ValueType::kVarChar &&
              (builtin == kContainsSubstr || builtin == kInstr)))

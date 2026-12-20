@@ -115,29 +115,28 @@ class StringArena {
                                          slabs_[active_slab_].size() - offset_};
   }
   const char* Store(std::string_view sv) {
-    const size_t n = sv.size();
-    if (n == 0) {
-      return "";
-    }
+    if (sv.empty()) return "";
+    char* dst = Allocate(sv.size());
+    std::memcpy(dst, sv.data(), sv.size());
+    return dst;
+  }
+  // Reserve contiguous uninitialized output for callers that write directly.
+  [[nodiscard]] char* Allocate(size_t n) {
+    if (!n) return nullptr;
     if (active_slab_ < slabs_.size() &&
         slabs_[active_slab_].size() - offset_ >= n) {
       char* dst = slabs_[active_slab_].data() + offset_;
-      std::memcpy(dst, sv.data(), n);
       offset_ += n;
       return dst;
     }
     if (active_slab_ + 1 < slabs_.size() &&
         slabs_[active_slab_ + 1].size() >= n) {
       ++active_slab_;
-      offset_ = n;
-      std::memcpy(slabs_[active_slab_].data(), sv.data(), n);
-      return slabs_[active_slab_].data();
+    } else {
+      slabs_.emplace_back(Cursor().Consume(n));
+      active_slab_ = slabs_.size() - 1;
     }
-    const size_t slab_bytes = Cursor().Consume(n);
-    slabs_.emplace_back(slab_bytes);
-    active_slab_ = slabs_.size() - 1;
     offset_ = n;
-    std::memcpy(slabs_[active_slab_].data(), sv.data(), n);
     return slabs_[active_slab_].data();
   }
   void Reset() noexcept {

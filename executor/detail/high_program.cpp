@@ -2585,9 +2585,12 @@ std::string HighProgram::Explain() const {
       floating |= std::ranges::any_of(item.program.code, [](const auto& inst) {
         return inst.type == ValueType::kDouble;
       });
+      const auto result = item.program.code.back().type;
       out << (predicate ? " select_" : " project_")
-          << (item.program.code.back().type == ValueType::kDouble ? "f64"
-                                                                  : "i64")
+          << (result == ValueType::kDouble    ? "f64"
+              : result == ValueType::kVarChar ? "string"
+              : result == ValueType::kBytes   ? "bytes"
+                                              : "i64")
           << "=%" << i << "." << item.output + 1
           << " column=" << item.inputs.front()
           << " instructions=" << item.program.code.size();

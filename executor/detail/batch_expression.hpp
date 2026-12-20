@@ -17,6 +17,12 @@ namespace tinylamb {
 // denotes a predicate. Callers own AST replay and conjunct error suppression.
 class BatchExpression {
  public:
+  // Tolerant conjunct replay suppresses SQL errors only.
+  [[nodiscard]] static bool MustAbort(const Status& status) {
+    return status == Status::kQueryCanceled ||
+           status == Status::kMemoryLimitExceeded ||
+           status == Status::kTooBigData;
+  }
   // Bind once against the physical ordinals. Stage formation and promotion
   // are caller decisions, independent of the choice of scalar evaluator.
   struct Bytecode {

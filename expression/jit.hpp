@@ -22,6 +22,7 @@ namespace tinylamb {
 
 class BytecodeProgram;
 class ColumnVector;
+class LambStageArena;
 class ExactF64Sum;
 class DataChunk;
 class Schema;
@@ -126,14 +127,17 @@ class JitInt64Kernels {
   // Bind one Output per compiled projection in program order.
   // All entry points require valid input/literal bindings and selection
   // indices. DOUBLE literals and outputs use bit_cast<int64_t> storage.
+  // Stages that allocate slices require a fresh arena. Non-NULL slice
+  // outputs are StringSlice pointers encoded in the output words. Consume
+  // or copy their contents before resetting or destroying that arena.
   // Inputs may alias. Output buffers are disjoint and hold count
   // elements. A filter writes the input logical ordinals of true lanes
   // (count <= UINT32_MAX), preserving order and multiplicity. Return the
   // output count or UINT64_MAX on error, discarding all output for replay.
-  [[nodiscard]] uint64_t RunSelection(const LambScalar::Input* inputs,
-                                      const int64_t* literals,
-                                      const uint32_t* selection, uint64_t count,
-                                      uint32_t* logical_rows) const noexcept;
+  [[nodiscard]] uint64_t RunSelection(
+      const LambScalar::Input* inputs, const int64_t* literals,
+      const uint32_t* selection, uint64_t count, uint32_t* logical_rows,
+      LambStageArena* arena = nullptr) const noexcept;
   // Codes start at row zero of the packed region, even for a slice.
   // The optional byte null map and returned ordinals are slice-relative.
   // Dictionary mode ignores base and takes unaligned INT64 entries
@@ -146,12 +150,14 @@ class JitInt64Kernels {
       const uint32_t* selection, uint64_t count, int64_t* output,
       uint8_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
-      uint32_t* logical_rows = nullptr) const noexcept;
+      uint32_t* logical_rows = nullptr,
+      LambStageArena* arena = nullptr) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       std::span<const LambScalar::Output> outputs, const uint32_t* selection,
       uint64_t count, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
-      uint32_t* logical_rows = nullptr) const noexcept;
+      uint32_t* logical_rows = nullptr,
+      LambStageArena* arena = nullptr) const noexcept;
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;

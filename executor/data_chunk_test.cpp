@@ -9,12 +9,15 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "common/query_grant.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/selection.hpp"
@@ -22,6 +25,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/lamb_stage_arena.hpp"
 #include "expression/selection_vector.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/zone_map.hpp"
@@ -33,6 +37,58 @@
 #include "type/value.hpp"
 
 namespace tinylamb {
+
+TEST(DataChunkTest, StageArenaPreservesBorrowedSlicesAcrossSlabGrowth) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  auto grant = coordinator.AcquireGrant(3 * StringArena::kDefaultSlabBytes);
+  ASSERT_TRUE(grant.HasValue());
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics, &grant.Value());
+  const std::string text(5000, 'a');
+
+  {
+    LambStageArena arena;
+    const auto* empty = arena.Concat({}, {});
+    const auto* small = arena.Concat("abcd", std::string_view("ef\0hijkl", 8));
+    ASSERT_NE(small, nullptr);
+    const auto* large = arena.Concat(small->View(), text);
+    ASSERT_NE(large, nullptr);
+    const auto* nested = arena.Concat("!", large->View().substr(0, 12));
+
+    ASSERT_NE(empty, nullptr);
+    EXPECT_TRUE(empty->View().empty());
+    EXPECT_TRUE(small->IsInlined());
+    EXPECT_EQ(small->View(), std::string_view("abcdef\0hijkl", 12));
+    EXPECT_EQ(large->View(), std::string(small->View()) + text);
+    ASSERT_NE(nested, nullptr);
+    EXPECT_EQ(nested->View(), std::string_view("!abcdef\0hijkl", 13));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(nested) % alignof(StringSlice), 0U);
+    EXPECT_EQ(grant.Value().UsedBytes(), 3 * StringArena::kDefaultSlabBytes);
+  }
+  EXPECT_EQ(grant.Value().UsedBytes(), 0U);
+}
+
+TEST(DataChunkTest, StageArenaDenialIsStickyUntilReplay) {
+  QueryMemoryCoordinator coordinator(nullptr);
+  auto grant = coordinator.AcquireGrant(StringArena::kDefaultSlabBytes);
+  ASSERT_TRUE(grant.HasValue());
+  LambStageArena arena(&grant.Value());
+  const auto* first = arena.Concat("before", " denial");
+  ASSERT_NE(first, nullptr);
+
+  const auto* denied =
+      arena.Concat(std::string(StringArena::kDefaultSlabBytes, 'x'), {});
+
+  EXPECT_EQ(denied, nullptr);
+  EXPECT_EQ(arena.GetStatus(), Status::kMemoryLimitExceeded);
+  EXPECT_EQ(first->View(), "before denial");
+  EXPECT_EQ(arena.Concat("x", {}), nullptr);
+  EXPECT_EQ(grant.Value().UsedBytes(), StringArena::kDefaultSlabBytes);
+  arena.Reset();
+  EXPECT_EQ(grant.Value().UsedBytes(), 0U);
+  EXPECT_EQ(arena.GetStatus(), Status::kSuccess);
+  EXPECT_NE(arena.Concat("after", " reset"), nullptr);
+}
 
 TEST(DataChunkTest, CompactionCountsOnlyWrittenSelections) {
   OocQueryMetrics metrics;

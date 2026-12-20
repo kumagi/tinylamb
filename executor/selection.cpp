@@ -423,7 +423,7 @@ StatusOr<std::span<const uint32_t>> Selection::SelectRows(
     auto batch = evaluate(program_);
     if (batch.HasValue()) {
       predicates.emplace(batch.MoveValue());
-    } else if (batch.GetStatus() == Status::kQueryCanceled) {
+    } else if (BatchExpression::MustAbort(batch.GetStatus())) {
       return batch.GetStatus();
     }
     // A false sibling can suppress an arithmetic error. Replay failed
@@ -492,7 +492,7 @@ StatusOr<std::span<const uint32_t>> Selection::SelectRows(
       }
       auto batch = evaluate(program);
       if (!batch.HasValue()) {
-        if (batch.GetStatus() == Status::kQueryCanceled) {
+        if (BatchExpression::MustAbort(batch.GetStatus())) {
           return batch.GetStatus();
         }
         per_row.push_back(conjuncts_[c]);
