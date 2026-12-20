@@ -487,6 +487,14 @@ class SpillableStoreSource final : public PipelineSource {
   std::string label_;
 };
 
+// Call-scoped LambIR numeric bindings shared by projection and reduction.
+// Reserve the combined input count before taking pointers into views.
+bool BindStageInputs(const DataChunk& input,
+                     const LambProjectionStage::Item& stage,
+                     std::vector<LambScalar::Input>& views);
+ColumnVector StageResult(ValueType type, const int64_t* bits,
+                         const uint8_t* nulls, size_t count);
+
 class ProjectOp;
 
 // Reuses tinylamb's battle-tested SIMD/JIT/Bytecode/CSE Selection evaluator on

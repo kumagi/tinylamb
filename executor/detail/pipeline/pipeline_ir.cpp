@@ -343,6 +343,10 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.lamb_agg_batches = lamb_agg_batches.load(std::memory_order_relaxed);
   m.lamb_agg_jit_attempts =
       lamb_agg_jit_attempts.load(std::memory_order_relaxed);
+  m.lamb_agg_fused_batches =
+      lamb_agg_fused_batches.load(std::memory_order_relaxed);
+  m.lamb_group_jit_batches =
+      lamb_group_jit_batches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   // A published input may have received a higher local admission.
   m.permitted_dop = std::max(permitted_dop, effective_dop);
@@ -2423,6 +2427,8 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
       << " lamb_agg_batches=" << m.lamb_agg_batches
       << " lamb_agg_jit_attempts=" << m.lamb_agg_jit_attempts
+      << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
+      << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(oss, m.ooc);
@@ -2519,6 +2525,8 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
          << " lamb_agg_batches=" << m.lamb_agg_batches
          << " lamb_agg_jit_attempts=" << m.lamb_agg_jit_attempts
+         << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
+         << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(output, m.ooc);

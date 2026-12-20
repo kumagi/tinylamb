@@ -522,10 +522,11 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
+  struct ChildBatch;
   [[nodiscard]] Status TryConsumeCompactChunk(
       PipelineContext* ctx, const DataChunk& input, size_t active_rows,
       bool use_selection, bool always_spill, bool* handled,
-      std::span<const uint32_t> weights = {});
+      ChildBatch& children, std::span<const uint32_t> weights = {});
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -559,12 +560,14 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::optional<JitBranchlessProgram>> group_key_jit_;
   void BindAggregateInputs();
   using Child = LambProjectionStage::Bound;
-  std::vector<std::shared_ptr<const Child>> child_stages_;
-  const Child* ChildStage(size_t i) const {
-    return child_stages_.empty() ? nullptr : child_stages_[i].get();
-  }
-  StatusOr<ColumnVector> EvaluateChild(size_t i, const DataChunk& input);
-  uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{};
+  struct ChildStages;
+  std::shared_ptr<const ChildStages> child_stages_;
+  const Child* ChildStage(size_t i) const;
+  StatusOr<ColumnVector> EvaluateChild(PipelineContext* ctx, size_t i,
+                                       const DataChunk& input,
+                                       ChildBatch& batch);
+  uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{},
+      fused_child_batches_{};
   size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;

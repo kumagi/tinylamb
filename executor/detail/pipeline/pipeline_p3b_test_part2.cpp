@@ -38,6 +38,7 @@
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -4886,6 +4887,95 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
     }
 
     reopened->DeleteAll();
+  }
+}
+
+TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const Schema output(
+      "o", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("n", ValueType::kInt64)});
+  const auto add = [](int64_t delta) {
+    return BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
+                               ConstantValueExp(Value(delta)));
+  };
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, add(1)),
+      AggregateExpressionExp(AggregationType::kSum, add(2)),
+      AggregateExpressionExp(AggregationType::kCount, add(1))};
+  std::vector<LambProjectionStage::Item> stages;
+  for (size_t i = 0; i < aggs.size(); ++i) {
+    auto item = LambProjectionStage::Match(
+        i, aggs[i]->AsAggregateExpression().Child(), schema);
+    ASSERT_TRUE(item);
+    stages.push_back(*item);
+  }
+  DataChunk input(schema);
+  input.Append(Row({Value(INT64_MAX - 1)}));
+  input.Append(Row({Value(3)}));
+  input.Append(Row({Value(5)}));
+  input.Append(Row({Value()}));
+  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
+                   !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+
+  for (bool full : {false, true}) {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(1 << 20, 0));
+    PipelineContext ctx(nullptr, std::move(grant));
+    OocGroupAggSink sink(schema, {}, aggs, output);
+    sink.BindReduction({0}, {0}, nullptr, stages);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    const size_t hold =
+        full ? ctx.grant.GrantedBytes() - ctx.grant.UsedBytes() : 0;
+    ASSERT_TRUE(ctx.grant.TryConsume(hold));
+    const auto used = ctx.grant.UsedBytes();
+
+    input.SetSelection(std::array<uint32_t, 4>{2, 1, 3, 2});
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    EXPECT_EQ(ctx.grant.UsedBytes(), used);
+    input.SetSelection(std::array<uint32_t, 1>{1});
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ctx.grant.ReleaseConsumed(hold);
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(result.Size(), 1U);
+    EXPECT_EQ(result.RowAt(0), Row({Value(20), Value(24), Value(4)}));
+    EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), jit && !full ? 2U : 0U);
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    EXPECT_EQ(explain.str().find("lamb_agg_fused_batches=2 outputs=2") !=
+                  std::string::npos,
+              jit && !full);
+  }
+
+  // The second child overflows on physical row zero. A sink filter must
+  // suppress the error; without the filter the checked failure must replay.
+  for (bool filtered : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(schema, {}, aggs, output);
+    sink.BindReduction({0}, {0}, nullptr, stages);
+    if (filtered)
+      sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("t.x"),
+                                              BinaryOperation::kLessThan,
+                                              ConstantValueExp(Value(10))));
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    input.SetSelection(std::array<uint32_t, 2>{1, 0});
+
+    const auto status = sink.Consume(&ctx, 0, input);
+
+    EXPECT_EQ(status.GetCode(),
+              filtered ? StatusCode::kSuccess : StatusCode::kIsInfinity);
+    if (filtered) {
+      EXPECT_EQ(sink.FilteredInputRows(), 1U);
+    }
   }
 }
 

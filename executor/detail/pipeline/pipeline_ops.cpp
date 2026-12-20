@@ -3954,9 +3954,9 @@ Selection* FilterOp::EnsureSelection() {
 // Bound only for this call. A selection change can invalidate rows.indices
 // even when the column's generation did not change. Check the format before
 // IntegerData(), which would expand a constant and hide a guard failure.
-static bool BindStageInputs(const DataChunk& input,
-                            const LambProjectionStage::Item& stage,
-                            std::vector<LambScalar::Input>& views) {
+bool BindStageInputs(const DataChunk& input,
+                     const LambProjectionStage::Item& stage,
+                     std::vector<LambScalar::Input>& views) {
   views.reserve(stage.inputs.size());
   const size_t rows = input.PhysicalSize();
   for (const auto& inst : stage.program.code) {
@@ -3981,8 +3981,8 @@ static bool BindStageInputs(const DataChunk& input,
 
 // The ABI stores one word per lane. Convert the live prefix without
 // aliasing floating storage through an integer pointer.
-static ColumnVector StageResult(ValueType type, const int64_t* bits,
-                                const uint8_t* nulls, size_t count) {
+ColumnVector StageResult(ValueType type, const int64_t* bits,
+                         const uint8_t* nulls, size_t count) {
   ColumnVector result(type, count);
   if (type == ValueType::kDouble) {
     std::array<double, kDefaultVectorSize> values;
