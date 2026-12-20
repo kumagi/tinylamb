@@ -6,6 +6,32 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Borrow numeric SSA results in aggregate transitions
+
+Native TPC-H SF1, `434b4340` → `1d424708`, CPUs 0–7. ABBA and BAAB,
+one cold and three warm rounds per process. Totals sum 22 medians of 12
+warm `ms - prepare_ms` samples per query including result collection.
+Ratios are candidate / baseline. Drop-1 excludes the largest speedup.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2198.3 → 2177.6 | 0.990 | 0.990 | 1.000 | 19 | 0.993 | 1483544 → 1483344 |
+| 8 | 449.6 → 428.9 | 0.958 | 0.978 | 1.033 | 17 | 0.963 | 1438764 → 1438340 |
+
+Both orders passed the aggregate gate. Ordered results agreed at 1e-8
+floating tolerance, with zero reported spill. Scaling was 4.89× → 5.08×.
+Q3 at 1T took 73.94 → 75.09 ms. Q19 at 8T took 8.92 → 9.27 ms.
+The compact six-case SQL session geomeans were 1.04 / 1.02 at 1T and
+1.12 / 0.99 at 8T. Background CPU load dropped substantially during
+this work, so compare within pairs only. OOC fuzzing ran on CPUs 22–23.
+
+COUNT and SUM of `NULLIF(l_linenumber, 1)` returned (4501215, 16507100)
+in every run. ABBA, one cold and six warm runs per process, gave warm
+medians of 45.90 → 18.66 ms at 1T and 9.02 → 3.54 ms at 8T. An earlier
+pair under heavier load measured 64.47 → 26.36 and 12.33 → 4.72 ms.
+The 4T profile showed 5861 fused batches in both versions. Each transition
+now borrows the same values and packed NULL mask for the shared argument.
+
 ## 2026-12-20 — NULLIF in LambIR after the Phase 10.1 merge
 
 Native TPC-H SF1 on CPUs 0–7, `105e0281` → `d84f8e2e`. Both builds
