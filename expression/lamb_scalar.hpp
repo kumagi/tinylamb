@@ -499,7 +499,7 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BranchResult(
       ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
-    if (lhs == rhs && SliceInput(lhs)) return lhs;
+    if (lhs == rhs && (lhs == kDate || SliceInput(lhs))) return lhs;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
@@ -658,7 +658,6 @@ struct LambScalar {
         case Kind::kNullIfError:
           if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
               inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
-              code[inst.lhs].type == ValueType::kDate ||
               inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
                                                         : code[inst.lhs].type))
             return false;
@@ -716,18 +715,15 @@ struct LambScalar {
               UnaryResult(inst.unary, code[inst.lhs].type) != inst.type)
             return false;
           break;
+        case Kind::kNull:
+          if (inst.lhs) return false;
+          [[fallthrough]];
         case Kind::kInput:
         case Kind::kLiteral:
           if ((inst.type != ValueType::kInt64 &&
                inst.type != ValueType::kDouble &&
                inst.type != ValueType::kDate && !SliceInput(inst.type)) ||
               inst.rhs != 0 || inst.op != BinaryOperation{})
-            return false;
-          break;
-        case Kind::kNull:
-          if (inst.lhs || inst.rhs || inst.op != BinaryOperation{} ||
-              (inst.type != ValueType::kInt64 &&
-               inst.type != ValueType::kDouble && !SliceInput(inst.type)))
             return false;
           break;
         case Kind::kIfError:

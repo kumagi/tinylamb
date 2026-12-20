@@ -1197,7 +1197,7 @@ TEST(JitTest, LogicalStageRequiresIndependentContiguousOperands) {
   EXPECT_FALSE(program.Valid());
 }
 
-TEST(JitTest, DateLeavesOnlyFeedComparisonsAndNullTests) {
+TEST(JitTest, DateBranchesRequireMatchingTypes) {
   using enum LambScalar::Kind;
   using ValueType::kDate, ValueType::kDouble, ValueType::kInt64;
   using Op = BinaryOperation;
@@ -1208,6 +1208,8 @@ TEST(JitTest, DateLeavesOnlyFeedComparisonsAndNullTests) {
   EXPECT_EQ(literal.LiteralValue(INT64_MAX).DateDays(), kDateMaxDays);
 
   for (auto other : {kDouble, kInt64}) {
+    EXPECT_FALSE(LambScalar::BranchResult(other, kDate));
+    EXPECT_FALSE(LambScalar::BranchResult(kDate, other));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kLessThan, other, kDate));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, other));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, kDate, other));
@@ -1223,11 +1225,12 @@ TEST(JitTest, DateLeavesOnlyFeedComparisonsAndNullTests) {
   for (const auto& invalid :
        {LambScalar{{date}},
         LambScalar{{date, literal, {kBinary, 0, 1, Op::kEquals, kDate}}},
-        LambScalar{{date, literal, {kCoalesce, 0, 1, {}, kDate}}},
+        LambScalar{
+            {date, {kNull, 0, 0, {}, kInt64}, {kCoalesce, 0, 1, {}, kDate}}},
         LambScalar{{date,
                     {kUnary, 0, 0, {}, kInt64, U::kIsNull},
                     {kInput, 1, 0, {}, kDate},
-                    literal,
+                    {kLiteral, 0, 0, {}, kDouble},
                     {kSelect, 1, 2, {}, kDate}}}}) {
     EXPECT_FALSE(invalid.Valid());
     EXPECT_FALSE(JitInt64Kernels::CompileStage(invalid));

@@ -1705,6 +1705,38 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
   EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
 }
 
+TEST(HighProgramTest, DateBranchesKeepDaysAndRecoverOnlySelectedErrors) {
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("i", ValueType::kInt64)});
+  const auto day = ColumnValueExp("t.d"), n = ColumnValueExp("t.i");
+  const auto epoch = ConstantValueExp(Value::DateFromDays(0));
+  const auto missing = ConstantValueExp(Value());
+  const auto positive = BinaryExpressionExp(n, BinaryOperation::kGreaterThan,
+                                            ConstantValueExp(Value(0)));
+  const auto negative = BinaryExpressionExp(
+      UnaryExpressionExp(n, UnaryOperation::kMinus),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(0)));
+  const auto checked = FunctionCallExp("if", {negative, day, epoch});
+  DataChunk input(schema);
+  input.Append(Row({Value::DateFromDays(kDateMinDays), Value(INT64_MIN)}));
+  input.Append(Row({Value::DateFromDays(kDateMaxDays), Value(-1)}));
+  input.Append(Row({Value(), Value(1)}));
+  input.Append(Row({Value::DateFromDays(-1), Value()}));
+  const std::vector<uint32_t> all{1, 2, 3, 0, 1};
+
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("if", {positive, day, n}), schema));
+  CheckBuiltinStage(schema, input, checked, {1, 2, 3}, {0});
+  for (const auto& expr : {CaseExpressionExp({{positive, day}}, nullptr),
+                           FunctionCallExp("if", {positive, epoch, day}),
+                           FunctionCallExp("coalesce", {missing, day, checked}),
+                           FunctionCallExp("ifnull", {day, epoch}),
+                           FunctionCallExp("iferror", {checked, day}),
+                           FunctionCallExp("nulliferror", {checked}),
+                           FunctionCallExp("iserror", {checked})})
+    CheckBuiltinStage(schema, input, expr, all, {});
+}
+
 TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
   ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
   const Schema schema(
