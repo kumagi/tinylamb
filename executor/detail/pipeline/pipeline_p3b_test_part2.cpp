@@ -10496,6 +10496,68 @@ TEST(PipelineP3bTest, HashBuildMultiWorkerEmptyBuildMergeDoesNotCrash) {
   EXPECT_EQ(setup.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, RankHeapKeepsNullAndDenseIdsWhenKeysBecomeSparse) {
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema output(
+      "w", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("rk", ValueType::kInt64)});
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "ROW_NUMBER";
+  call->partition_by = {ColumnValueExp("p")};
+  call->order_by = {WindowOrderTerm{.expression = ColumnValueExp("v"),
+                                    .ascending = false,
+                                    .nulls_first = false}};
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("heap_ids_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+  PipelineContext ctx(&ro, QueryMemoryGrant(), 1);
+  OocWindowSink sink(schema, output, {{"rk", call}}, false, true, 16U << 20);
+  ASSERT_TRUE(sink.TryEnableRankingLimit(0, 1));
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  auto key = [](int64_t i) {
+    if (i == -1) return Value();
+    if (i == 4096) return Value(INT64_MIN);
+    if (i == 4097) return Value(INT64_MAX);
+    return Value(i);
+  };
+
+  for (int pass : {0, 1}) {
+    DataChunk input(schema);
+    for (int64_t i = -1; i <= 4097; ++i) {
+      input.Append(Row({key(i), Value(i + pass)}));
+      if (input.Size() == 512 || i == 4097) {
+        ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+        input.Reset(schema, 512);
+      }
+    }
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+
+  ASSERT_SUCCESS(src->Open(&ctx));
+  DataChunk batch;
+  std::vector<bool> seen(4099);
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextBatch(&ctx, &batch, 256));
+    if (!got) break;
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      const Row row = batch.RowAt(r);
+      const int64_t v = row[1].AsInt64();
+      ASSERT_GE(v, 0);
+      ASSERT_LT(v, 4099);
+      EXPECT_FALSE(seen[v]);
+      seen[v] = true;
+      EXPECT_EQ(row[0], key(v - 1));
+      EXPECT_EQ(row[2], Value(1));
+    }
+  }
+  EXPECT_EQ(std::ranges::count(seen, true), 4099);
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 TEST(PipelineP3bTest, RankLimitKeepsBoundaryPeersAcrossWorkersAndSpill) {
   const Schema schema(
       "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});

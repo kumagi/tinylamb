@@ -23,7 +23,7 @@
 
 #include "common/constants.hpp"
 #include "common/container_util.hpp"
-#include "common/hash.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -5668,7 +5668,11 @@ void PackRowSliceToDataChunk(const Schema& output_schema, std::span<Row> slice,
 
 struct OocWindowSink::RankingTopKState {
   static constexpr uint64_t kDensePartSpan = 4096;
-  static constexpr uint32_t kEmptyPart = std::numeric_limits<uint32_t>::max();
+  // Dense mode starts with at most the NULL heap and assigns one ID per
+  // in-range key. Only this bounded directory may narrow a heap position.
+  using DenseId = uint16_t;
+  static constexpr DenseId kEmptyPart = std::numeric_limits<DenseId>::max();
+  static_assert(kDensePartSpan < kEmptyPart);
 
   enum class FastKey0Kind : uint8_t {
     kNone = 0,
@@ -5689,72 +5693,6 @@ struct OocWindowSink::RankingTopKState {
   struct PartHeap {
     std::vector<Entry> rows;
   };
-  struct FlatInt64PartMap {
-    struct Entry {
-      int64_t key{0};
-      uint32_t part_idx{kEmptyPart};
-    };
-
-    [[nodiscard]] static uint64_t Mix(int64_t k) noexcept {
-      return SplitMix64Finalizer(static_cast<uint64_t>(k));
-    }
-
-    void Clear() noexcept {
-      std::vector<Entry>().swap(table);
-      count = 0;
-    }
-
-    void Reserve(size_t expected) {
-      size_t cap = 16;
-      const size_t target = ((expected * 10) / 7) + 8;
-      while (cap < target) {
-        cap <<= 1;
-      }
-      if (cap > table.size()) {
-        Rehash(cap);
-      }
-    }
-
-    void Rehash(size_t new_cap) {
-      std::vector<Entry> next(new_cap);
-      const size_t mask = new_cap - 1;
-      for (const Entry& e : table) {
-        if (e.part_idx == kEmptyPart) {
-          continue;
-        }
-        size_t idx = static_cast<size_t>(Mix(e.key)) & mask;
-        while (next[idx].part_idx != kEmptyPart) {
-          idx = (idx + 1) & mask;
-        }
-        next[idx] = e;
-      }
-      table.swap(next);
-    }
-
-    [[nodiscard]] uint32_t FindOrInsert(int64_t key, uint32_t new_idx,
-                                        bool* inserted) {
-      if ((count + 1) * 10 >= table.size() * 7) {
-        Rehash(table.empty() ? 16 : table.size() * 2);
-      }
-      const size_t mask = table.size() - 1;
-      size_t idx = static_cast<size_t>(Mix(key)) & mask;
-      while (table[idx].part_idx != kEmptyPart) {
-        if (table[idx].key == key) {
-          *inserted = false;
-          return table[idx].part_idx;
-        }
-        idx = (idx + 1) & mask;
-      }
-      table[idx] = Entry{.key = key, .part_idx = new_idx};
-      ++count;
-      *inserted = true;
-      return new_idx;
-    }
-
-    std::vector<Entry> table;
-    size_t count{0};
-  };
-
   size_t limit{0};
   bool with_ties{false};
   size_t input_width{0};
@@ -5769,8 +5707,8 @@ struct OocWindowSink::RankingTopKState {
   PartHeap global_heap;
   bool dense_part_active{false};
   int64_t dense_part_base{0};
-  std::vector<uint32_t> dense_part_gids;
-  FlatInt64PartMap flat_int_part_map;
+  std::vector<DenseId> dense_part_gids;
+  FlatHashMap<int64_t, size_t> flat_int_part_map;
   std::optional<size_t> null_part_idx;
   relational_detail::GroupKeyMap generic_part_map;
   std::vector<PartHeap> part_heaps;
@@ -5970,7 +5908,8 @@ struct OocWindowSink::RankingTopKState {
   }
 
   PartHeap* LookupOrCreateIntPart(int64_t kv, bool allow_dense) {
-    if (allow_dense && !dense_part_active && flat_int_part_map.count == 0) {
+    if (allow_dense && !dense_part_active && part_heaps.size() <= 1 &&
+        flat_int_part_map.empty()) {
       if (kv >= 0 && std::cmp_less(kv, kDensePartSpan)) {
         dense_part_base = 0;
       } else {
@@ -5987,40 +5926,26 @@ struct OocWindowSink::RankingTopKState {
         const uint64_t off =
             static_cast<uint64_t>(kv) - static_cast<uint64_t>(dense_part_base);
         if (off < kDensePartSpan) {
-          uint32_t& slot = dense_part_gids[static_cast<size_t>(off)];
-          if (slot == kEmptyPart) {
-            slot = static_cast<uint32_t>(part_heaps.size());
-            part_heaps.emplace_back();
-            if (limit > 0) {
-              part_heaps.back().rows.reserve(std::min<size_t>(limit, 16));
-            }
-          }
+          auto& slot = dense_part_gids[static_cast<size_t>(off)];
+          if (slot == kEmptyPart)
+            slot = static_cast<DenseId>(AllocatePartHeap());
           return &part_heaps[slot];
         }
       }
-      flat_int_part_map.Reserve(part_heaps.size() + 1);
-      bool dummy_inserted = false;
+      flat_int_part_map.reserve(part_heaps.size() + 1);
       for (size_t i = 0; i < dense_part_gids.size(); ++i) {
         if (dense_part_gids[i] != kEmptyPart) {
-          (void)flat_int_part_map.FindOrInsert(
-              dense_part_base + static_cast<int64_t>(i), dense_part_gids[i],
-              &dummy_inserted);
+          flat_int_part_map.try_emplace(
+              dense_part_base + static_cast<int64_t>(i), dense_part_gids[i]);
         }
       }
-      std::vector<uint32_t>().swap(dense_part_gids);
+      std::vector<DenseId>().swap(dense_part_gids);
       dense_part_active = false;
       dense_part_base = 0;
     }
-    bool inserted = false;
-    const uint32_t p_idx = flat_int_part_map.FindOrInsert(
-        kv, static_cast<uint32_t>(part_heaps.size()), &inserted);
-    if (inserted) {
-      part_heaps.emplace_back();
-      if (limit > 0) {
-        part_heaps.back().rows.reserve(std::min<size_t>(limit, 16));
-      }
-    }
-    return &part_heaps[p_idx];
+    auto [it, inserted] = flat_int_part_map.try_emplace(kv, part_heaps.size());
+    if (inserted) AllocatePartHeap();
+    return &part_heaps[it->second];
   }
 
   PartHeap* ResolvePartForRow(const Row& row, bool allow_dense_part) {
@@ -6063,19 +5988,16 @@ struct OocWindowSink::RankingTopKState {
           generic_part_map.emplace(Row({std::move(v)}), dense_part_gids[i]);
         }
       }
-      std::vector<uint32_t>().swap(dense_part_gids);
+      std::vector<DenseId>().swap(dense_part_gids);
       dense_part_active = false;
       dense_part_base = 0;
     }
-    for (const auto& e : flat_int_part_map.table) {
-      if (e.part_idx == kEmptyPart) {
-        continue;
-      }
-      Value v = (int_part_type == VT::kDate) ? Value::DateFromDays(e.key)
-                                             : Value(e.key);
-      generic_part_map.emplace(Row({std::move(v)}), e.part_idx);
+    for (const auto& [key, id] : flat_int_part_map) {
+      Value v =
+          (int_part_type == VT::kDate) ? Value::DateFromDays(key) : Value(key);
+      generic_part_map.emplace(Row({std::move(v)}), id);
     }
-    flat_int_part_map.Clear();
+    flat_int_part_map = {};
     if (null_part_idx.has_value()) {
       generic_part_map.emplace(Row({Value()}), *null_part_idx);
       null_part_idx.reset();
