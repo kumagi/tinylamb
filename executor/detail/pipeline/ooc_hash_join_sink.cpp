@@ -813,8 +813,7 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc, size_t mem_bytes,
 bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
                         const DataChunk& /*out_chunk*/) noexcept {
   if (!jc.tuple_index_ready || !jc.build_tuples.has_value() ||
-      jc.build_tuple_ptrs.empty() ||
-      !ooc::TupleRowLayout::CanRepresent(probe_chunk)) {
+      jc.build_tuple_ptrs.empty()) {
     return false;
   }
   const auto& bl = jc.build_tuples->Layout();
@@ -825,6 +824,11 @@ bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
       return false;
     }
     const ColumnVector& pcol = probe_chunk.ColumnAt(pc);
+    // Only keys are compared with the tuple encoding. Gather preserves
+    // the original probe payload, including per-lane collations.
+    if (pcol.IsHeterogeneous() || pcol.HasMixedCollation() ||
+        pcol.ColumnCollation() != Collation::kNone)
+      return false;
     if (pcol.Type() != ValueType::kNull &&
         (pcol.Type() != bl.TypeAt(bc) ||
          pcol.IsUnsigned() != bl.IsUnsignedAt(bc))) {

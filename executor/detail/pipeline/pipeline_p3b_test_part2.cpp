@@ -9811,6 +9811,56 @@ TEST(PipelineP3bTest, NumericJoinKeysPreserveExactScaleAcrossSpill) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3bTest, TupleProbePreservesCollatedPayloadAndSelection) {
+  const Schema build_schema(
+      "b", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema probe_schema(
+      "p", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("v", ValueType::kVarChar)});
+  for (auto kind : {JoinKind::kInner, JoinKind::kAnti}) {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.build_left = false;
+    spec.right_schema = build_schema;
+    spec.left_schema = probe_schema;
+    spec.left_cols = spec.right_cols = {0, 1};
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink build(jc);
+    DataChunk rows(build_schema), keys(probe_schema);
+    rows.Append(Row({Value(1), Value(2)}));
+    keys.Append(Row({Value(1), Value(2), Value("match").WithCollation(2)}));
+    keys.Append(Row({Value(1), Value(3), Value("miss").WithCollation(2)}));
+    keys.Append(Row({Value(0), Value(0), Value("unselected")}));
+    keys.SetSelection(std::array<uint32_t, 4>{1, 0, 0, 1});
+    auto input =
+        std::make_shared<ChunkVectorSource>(std::vector<DataChunk>{keys});
+    OocAdaptiveHashProbeSource source(jc, input, {});
+
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    ASSERT_SUCCESS(build.Consume(&ctx, 0, rows));
+    ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+    ASSERT_TRUE(jc->tuple_index_ready);
+    ASSERT_TRUE(jc->build_rows.empty());
+    ASSERT_SUCCESS(source.Open(&ctx));
+    DataChunk out;
+    size_t seen = 0;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &out, 1));
+      if (!more) break;
+      ASSERT_EQ(out.Size(), 1U);
+      const auto row = out.RowAt(0);
+      EXPECT_EQ(row[2].Collation(), 2U);
+      EXPECT_EQ(
+          row[2],
+          Value(kind == JoinKind::kInner ? "match" : "miss").WithCollation(2));
+      ++seen;
+    }
+
+    EXPECT_EQ(seen, 2U);
+  }
+}
+
 TEST(PipelineP3bTest, TupleResidualFiltersPairsBeforeProjectionAndAfterSpill) {
   const Schema left(
       "l", {Column("lk", ValueType::kVarChar), Column("lv", ValueType::kInt64),
