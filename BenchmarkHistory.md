@@ -6,6 +6,35 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Flat and compressed keys in one scan predicate
+
+Native TPC-H SF1 on CPUs 0–7, `eba6aa13` → `4d7d44b5`. ABBA then BAAB,
+one cold and three warm rounds per process. Totals sum 22 medians of
+12 warm `ms - prepare_ms` samples per query, including result collection.
+Ratios are new/old. Drop-1 removes the best speedup. An overlapping
+measurement was discarded and repeated after the fuzzers exited.
+
+| Threads | Total ms | Geo | Median | p90 | Wins /22 | Drop-1 | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3440.8 → 3407.4 | 0.990 | 0.990 | 1.006 | 15 | 0.991 | 1482288 → 1482160 |
+| 8 | 651.8 → 665.1 | 1.021 | 1.015 | 1.224 | 8 | 1.033 | 1441428 → 1445460 |
+
+Ordered rows agreed (1e-8 floating tolerance), zero reported spill.
+Scaling was 5.28× → 5.12×. Both aggregate gates passed. At 8T Q17,
+Q6 and Q14 took 1.29×, 1.29× and 1.22× as long. Isolated Q6 medians
+over 160 warm runs per build in both orders were 15.07 → 16.09 ms.
+Q6 recorded zero packed batches in both builds. The cause is unresolved.
+Six compact 250k-row SQL sessions (15 repeats, two warmups) had geomean
+ratios of 0.98/1.02 at 1T and 1.20/0.93 at 8T in opposite orders.
+
+A separate million-row forced-FOR fixture used INT64 x =
+((7919*n) mod 1000000 - 500000) * 100000000 and y = (17*n) mod 32768
+for n = 0..999999. COUNT(*) and SUM(y) where x + y > 0 returned
+(500000, 8189454096), independently verified. The full-width x and
+two-byte y used 1094 packed batches in one warm 1T profile, up from
+zero. ABBA medians over 40 warm executions were 23.91 → 11.31 ms at
+1T and 4.03 → 1.86 ms at 8T. This gain is specific to mixed inputs.
+
 ## 2026-12-20 — Bounded packed loads in the LambIR LLVM decoder
 
 Compared `533b1ba1` with `1026232b` on CPUs 0–7, native TPC-H SF1. ABBA and BAAB
