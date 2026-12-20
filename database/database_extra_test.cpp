@@ -3649,4 +3649,53 @@ TEST_F(DatabaseExtraTest, AutoCompactPersistsStubsAcrossSubsequentDmlAndCrash) {
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
+TEST_F(DatabaseExtraTest,
+       TlcsCompactionPublishesInlineStatsAndAutoAnalyzeTracksFreshness) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db_->CreateTable(ctx,
+                         Schema("stats3b", {Column("id", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 300; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i % 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Compact with refresh_statistics=false: 3B must still publish inline TLCS
+  // statistics collected during WriteTlcsTempFile with zero extra scan.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, "stats3b", true, false));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db_->GetStatistics(ro, "stats3b"));
+    EXPECT_EQ(st.Rows(), 300U);
+    EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+    EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Unchanged table must not run Auto-ANALYZE.
+  EXPECT_EQ(db_->RunPendingAutoAnalyze(), 0U);
+
+  // Record DML mutations exceeding threshold (max(256, 300/5)=256) without
+  // netting updates/deletes; RunPendingAutoAnalyze refreshes and clears flag.
+  db_->RecordTableDmlCommitted("stats3b", 150);
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+  db_->RecordTableDmlCommitted("stats3b", 150);
+  EXPECT_TRUE(db_->TableNeedsAutoAnalyze("stats3b"));
+  EXPECT_EQ(db_->TablePendingMutations("stats3b"), 300U);
+
+  EXPECT_EQ(db_->RunPendingAutoAnalyze(), 1U);
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("stats3b"));
+  EXPECT_EQ(db_->TablePendingMutations("stats3b"), 0U);
+}
+
 }  // namespace tinylamb
