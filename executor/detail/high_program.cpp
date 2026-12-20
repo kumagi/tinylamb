@@ -1578,11 +1578,16 @@ HighProgram::HighProgram(std::vector<LambOp> instructions) {
 void HighProgram::RunLambPipeline(LambEditor&& edit) {
   status_ = edit.GetStatus();
   if (Valid() && !edit.nodes_.empty()) {
-    if (!edit.analyses_.filters) edit.analyses_.filters = edit.AnalyzeFilters();
-    auto facts = std::move(*edit.analyses_.filters);
-    passes_.rewritten_filters = facts.redundant.size();
-    status_ = edit.RemoveRedundantFilters(std::move(facts));
-    if (Valid()) edit.BoundPrivateSorts();
+    // R3 consumes guaranteed predicates forward. R7 propagates demand
+    // backward, stopping at every filter even when it can be elided.
+    // Neither changes the other's evidence. Each reaches closure in one
+    // traversal of the verified DAG, on the same input revision.
+    LambEditor::ShrinkPlan plan{edit.Revision(), {}, {}};
+    edit.AnalyzeFilters(plan);
+    edit.AnalyzeSortDemand(plan);
+    passes_.rewritten_filters = plan.redundant.size();
+    passes_.bounded_sorts = plan.sorts.size();
+    status_ = edit.ApplyShrink(std::move(plan));
     passes_.revision = edit.Revision();
     if (Valid()) {
       (void)edit.Cardinalities();
@@ -1799,8 +1804,7 @@ Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
-LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
-  FilterFacts facts{revision_, {}};
+void LambEditor::AnalyzeFilters(ShrinkPlan& plan) const {
   using PredMap = std::unordered_map<std::string, Expression>;
   std::vector<PredMap> guaranteed(nodes_.size());
 
@@ -1853,7 +1857,7 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
           kept.push_back(c);
         }
         if (dropped_any && !n.predicate_enforced) {
-          facts.redundant.push_back(
+          plan.redundant.push_back(
               {i, kept.empty() ? nullptr : CombineConjuncts(std::move(kept))});
         }
         break;
@@ -1933,25 +1937,48 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
       if (Users(source).back() == Use{i, j}) PredMap{}.swap(guaranteed[source]);
     }
   }
-  return facts;
 }
 
-Status LambEditor::RemoveRedundantFilters(FilterFacts facts) {
-  if (facts.revision != revision_) return Status::kInvalidArgument;
-  if (facts.redundant.empty()) return Status::kSuccess;
-  // All substitutions preserve the same outgoing facts. Commit the batch
-  // together so no analysis from the old revision is consulted mid-edit.
-  // A later selection may depend on statistics that already counted one
-  // of the removed predicates. Equal row counts alone do not prove freshness.
-  std::vector<bool> stale(nodes_.size());
-  for (auto& change : facts.redundant) {
+Status LambEditor::ApplyShrink(ShrinkPlan plan) {
+  if (plan.revision != revision_) return Status::kInvalidArgument;
+  if (plan.redundant.empty() && plan.sorts.empty()) return Status::kSuccess;
+  // Validate the complete batch before the first write. Each filter loses
+  // at least one conjunct. Each sort gains a finite or stricter limit.
+  for (const auto& change : plan.redundant) {
+    const auto& node = nodes_[change.id];
+    if (node.op != HighOp::kFilter || !node.predicate ||
+        node.predicate_enforced)
+      return Status::kInvalidArgument;
+  }
+  for (const auto& change : plan.sorts) {
+    const auto& node = nodes_[change.id];
+    if ((!node.Ordering() && !node.TopN()) || change.limit == SIZE_MAX ||
+        (node.TopN() &&
+         (node.TopN()->with_ties || node.TopN()->limit <= change.limit)))
+      return Status::kInvalidArgument;
+  }
+  std::vector<bool> stale(plan.redundant.empty() ? 0 : nodes_.size());
+  for (const auto& change : plan.sorts) {
+    auto& node = nodes_[change.id];
+    if (auto* top = std::get_if<LambTopN>(&node.attrs)) {
+      top->demand = LambTopN::Demand{top->limit};
+      top->limit = change.limit;
+    } else {
+      auto& order = *node.Ordering();
+      node.attrs = LambTopN{std::move(order.keys), change.limit, order.offset,
+                            false, LambTopN::Demand{}};
+      node.op = HighOp::kTopN;
+    }
+  }
+  // A later selection's statistics may include a removed predicate.
+  for (auto& change : plan.redundant) {
     auto& node = nodes_[change.id];
     node.predicate = std::move(change.predicate);
     node.predicate_enforced = !node.predicate;
     node.reduced_filter = true;
     for (auto use : Users(change.id)) stale[use.user] = true;
   }
-  for (size_t i = 0; i < nodes_.size(); ++i) {
+  for (size_t i = 0; i < stale.size(); ++i) {
     if (!stale[i]) continue;
     filter_inputs_.erase(i);
     for (auto use : Users(i)) stale[use.user] = true;
@@ -1976,14 +2003,13 @@ bool TotalMap(const LambOp& map, const Schema& source) {
 }
 }  // namespace
 
-void LambEditor::BoundPrivateSorts() {
+void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) const {
   using namespace high_detail;
   // Keep each slice at its original position. Its demand counts the prefix
   // needed from its input, before the slice discards its own offset.
   std::vector<size_t> demand;
-  bool changed = false;
   for (size_t i = nodes_.size(); i-- > 0;) {
-    auto& node = nodes_[i];
+    const auto& node = nodes_[i];
     if (node.inputs.size() != 1 || node.shared_cte || !node.regions.empty())
       continue;
     const size_t src = node.inputs.front().producer;
@@ -2001,8 +2027,6 @@ void LambEditor::BoundPrivateSorts() {
         continue;
       if (auto* top = std::get_if<LambTopN>(&node.attrs)) {
         if (top->with_ties || top->limit <= need) continue;
-        top->demand = LambTopN::Demand{top->limit};
-        top->limit = need;
       } else {
         // Bounded sorts append a sequence column after payload and computed
         // keys. Leave room even if every key requires a separate slot.
@@ -2010,12 +2034,8 @@ void LambEditor::BoundPrivateSorts() {
                           node.OrderKeys().size()) >
             std::numeric_limits<slot_t>::max())
           continue;
-        auto& order = *node.Ordering();
-        node.attrs = LambTopN{std::move(order.keys), need, order.offset, false,
-                              LambTopN::Demand{}};
-        node.op = HighOp::kTopN;
       }
-      changed = true;
+      plan.sorts.push_back({i, need});
       continue;
     } else if (node.op != HighOp::kAlias &&
                !(node.op == HighOp::kMap &&
@@ -2026,7 +2046,6 @@ void LambEditor::BoundPrivateSorts() {
     if (demand.empty()) demand.resize(nodes_.size(), kMaxSizeT);
     demand[src] = need;
   }
-  if (changed) Changed();
 }
 
 void LambEditor::Changed() {
@@ -2710,6 +2729,7 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   }
   passes_.uses += body.passes_.uses;
   passes_.rewritten_filters += body.passes_.rewritten_filters;
+  passes_.bounded_sorts += body.passes_.bounded_sorts;
   passes_.live_slots += body.passes_.live_slots;
   nodes_[caller].regions.push_back(std::move(region));
   return Status::kSuccess;
@@ -2867,6 +2887,7 @@ std::string HighProgram::Explain() const {
     out << "LambIR revision=" << passes_.revision << " uses=" << passes_.uses
         << " filter_facts redundant_filter(rewritten="
         << passes_.rewritten_filters
+        << ") bounded_sort(rewritten=" << passes_.bounded_sorts
         << ") liveness(live_slots=" << passes_.live_slots << ")\n";
   return out.str();
 }

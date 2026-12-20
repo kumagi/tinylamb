@@ -5530,6 +5530,34 @@ TEST(HighProgramTest, SortDemandPreservesBothOffsetsAcrossSpill) {
   }
 }
 
+TEST(HighProgramTest, ForwardAndBackwardShrinksCommitOneRevision) {
+  HighProgram::Tail nodes(5);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    nodes[i].schema = Input("t")->GetSchema();
+    if (i) nodes[i].inputs = {{i - 1, {}, {}}};
+  }
+  nodes[0].op = HighOp::kDelta;
+  nodes[0].label = "input";
+  nodes[1].op = nodes[2].op = HighOp::kFilter;
+  nodes[1].predicate = nodes[2].predicate =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  nodes[3].op = HighOp::kOrder;
+  nodes[3].attrs = LambOrdering{{{{}, true, false, Collation::kBinary, 0}}, 0};
+  nodes[4].op = HighOp::kSlice;
+  nodes[4].attrs = LambSlice{3, 1};
+
+  const HighProgram high(std::move(nodes));
+
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_TRUE(high.Instructions()[2].predicate_enforced);
+  ASSERT_TRUE(high.Instructions()[3].TopN());
+  EXPECT_EQ(high.Instructions()[3].TopN()->limit, 4U);
+  EXPECT_NE(high.Explain().find("LambIR revision=1 "), std::string::npos);
+  EXPECT_NE(high.Explain().find("bounded_sort(rewritten=1)"),
+            std::string::npos);
+}
+
 TEST(HighProgramTest, SortDemandCrossesPrivateOrdinalMapsAndComposesOffsets) {
   HighProgram::Tail nodes(5);
   for (size_t i = 0; i < nodes.size(); ++i) {

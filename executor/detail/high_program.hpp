@@ -681,7 +681,8 @@ class HighProgram {
   HighProgram() = default;
   void RunLambPipeline(LambEditor&& edit);
   struct PassStats {
-    size_t revision{}, rewritten_filters{}, uses{}, live_slots{};
+    size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
+        live_slots{};
   } passes_;
   void BindInstructions();
   void AnalyzeLiveness();
@@ -724,20 +725,23 @@ class LambEditor {
     size_t id;
     Expression predicate;
   };
-  struct FilterFacts {
+  struct SortEdit {
+    size_t id, limit;
+  };
+  struct ShrinkPlan {
     size_t revision;
     std::vector<FilterEdit> redundant;
+    std::vector<SortEdit> sorts;
   };
   // Each editor owns one region. Results never survive a successful edit
   // or escape to a different activation through a global cache.
   struct LambAnalyses {
-    std::optional<FilterFacts> filters;
     std::optional<std::vector<LambCardinality>> cardinality;
   } analyses_;
   void Changed();
-  void BoundPrivateSorts();
-  [[nodiscard]] FilterFacts AnalyzeFilters() const;
-  [[nodiscard]] Status RemoveRedundantFilters(FilterFacts facts);
+  void AnalyzeSortDemand(ShrinkPlan& plan) const;
+  void AnalyzeFilters(ShrinkPlan& plan) const;
+  [[nodiscard]] Status ApplyShrink(ShrinkPlan plan);
   HighProgram::Tail nodes_;
   FilterInputs filter_inputs_;
   LambBinding binding_;
