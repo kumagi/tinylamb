@@ -590,20 +590,15 @@ class FilterOp final : public PipelineOperator {
     bool always_true{false};
     bool always_false{false};
     bool has_query{false};
-    std::optional<BytecodeProgram> bytecode;
-    std::vector<uint16_t> referenced_cols;
+    mutable std::atomic<size_t> skipped_batches{}, fallback_jit_batches{};
   };
-
-  enum class QuickEval { kFallback, kStage, kBytecode, kEmpty, kAllPass };
 
   FilterOp(Expression predicate, Schema input_schema,
            std::shared_ptr<const SharedCompiledFilter> compiled);
-  void RecordBatch(size_t input, size_t output) const;
-  Status TrySelect(PipelineContext* ctx, DataChunk* chunk, bool* handled);
-  Status FilterBatch(PipelineContext* ctx, const DataChunk& input,
-                     DataChunk* output, bool* passed_through);
-  Selection* EnsureSelection();
-  QuickEval ClassifyBatch(size_t n, size_t col_count);
+  void RecordBatch(size_t input, size_t output);
+  StatusOr<std::span<const uint32_t>> SelectBatch(PipelineContext* ctx,
+                                                  const DataChunk& input,
+                                                  bool* all_pass);
   Status EvaluateSelection(PipelineContext* ctx, const DataChunk& input);
   bool promoted_{};
   bool worker_{};
@@ -614,26 +609,11 @@ class FilterOp final : public PipelineOperator {
   Kernel predicate_code_;
   std::optional<JitInt64Kernels> fused_;
   std::weak_ptr<const void> fused_project_;
-  bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
-                      bool* all_pass);
-  bool BuildSelectedColumnViews(const DataChunk& chunk,
-                                std::span<const uint32_t> sel);
-  void CollectSinkSelection(const BytecodeColumnSink& sink,
-                            std::span<const uint32_t> sel, size_t n);
-  void CommitSelectionResult(DataChunk* chunk, bool* handled);
 
   Expression predicate_;
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledFilter> compiled_;
   std::unique_ptr<Selection> selection_;
-  std::vector<BytecodeColumnView> sel_col_views_;
-  std::vector<std::vector<uint8_t>> sel_null_bufs_;
-  std::vector<std::vector<std::string_view>> sel_sv_bufs_;
-  std::vector<uint8_t> sel_sink_nulls_;
-  std::vector<int64_t> sel_sink_ints_;
-  std::vector<double> sel_sink_doubles_;
-  std::vector<std::string_view> sel_sink_strings_;
-  std::vector<Value> sel_sink_fallback_;
   std::vector<uint32_t> selection_vector_;
   size_t all_pass_batches_{0};
   size_t empty_batches_{0};

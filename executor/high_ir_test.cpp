@@ -1405,6 +1405,67 @@ TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
   EXPECT_EQ(op.ObservedRows()->input, prior->input);
 }
 
+TEST(HighProgramTest,
+     MixedFilterReplaysTolerantlyBeforeCommittingSelectedRows) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  const auto positive =
+      BinaryExpressionExp(BinaryExpressionExp(ConstantValueExp(Value(12)),
+                                              kDivide, ColumnValueExp("t.x")),
+                          kGreaterThan, ConstantValueExp(Value(0)));
+  const auto keep = BinaryExpressionExp(ColumnValueExp("t.s"), kEquals,
+                                        ConstantValueExp(Value("keep")));
+  const auto predicate = BinaryExpressionExp(positive, kAnd, keep);
+  ASSERT_FALSE(LambFilterStage::Match(predicate, schema));
+  FilterOp root(predicate, schema, {}, FilterOp::Estimate{{1, 7}, 100, 50});
+  auto worker = root.CloneForWorker();
+  DataChunk input(schema), output;
+  input.Append(Row({Value(0), Value("drop")}));
+  input.Append(Row({Value(-1), Value("keep")}));
+  input.Append(Row({Value(2), Value("keep")}), RowPosition(8, 2));
+  input.Append(Row({Value(0), Value()}));
+  input.Append(Row({Value(0), Value("keep")}));
+  input.Append(Row({Value(4), Value("keep")}), RowPosition(8, 5));
+  // A rejecting sibling suppresses division by zero on rows 0 and 3.
+  input.SetSelection(std::array<uint32_t, 7>{5, 1, 2, 0, 5, 3, 2});
+  bool handled = false, exhausted = false;
+
+  ASSERT_SUCCESS(root.Process(nullptr, input, &output, &exhausted));
+  ASSERT_SUCCESS(
+      worker->ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled));
+
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(input.Size(), 4U);
+  ASSERT_EQ(output.Size(), input.Size());
+  for (size_t i = 0; i < input.Size(); ++i) {
+    EXPECT_EQ(input.MapRowIndex(i), i % 2 ? 2U : 5U);
+    EXPECT_EQ(output.RowAt(i), input.RowAt(i));
+    EXPECT_EQ(output.PositionAt(i), input.PositionAt(i));
+  }
+  input.SetSelection(std::array<uint32_t, 3>{2, 4, 0});
+  const auto error = positive->TryEvaluate(input.RowAt(1), schema);
+  ASSERT_FALSE(error.HasValue());
+  EXPECT_EQ(
+      worker->ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled),
+      error.GetStatus());
+  EXPECT_FALSE(handled);
+  ASSERT_EQ(input.Size(), 3U);
+  EXPECT_EQ(input.MapRowIndex(1), 4U);
+  EXPECT_EQ(root.Process(nullptr, input, &output, &exhausted),
+            error.GetStatus());
+  EXPECT_TRUE(output.Empty());
+  const auto observed = root.ObservedRows();
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(observed->input, 14U);
+  EXPECT_EQ(observed->output, 8U);
+  std::ostringstream explain;
+  root.DumpExplain(explain, 0);
+  EXPECT_NE(
+      explain.str().find("SelectionStats rows_evaluated=14 rows_selected=8"),
+      std::string::npos);
+}
+
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});
