@@ -3607,27 +3607,33 @@ Status OocHashBuildSink::SpillHybridPartitionZero(PipelineContext* ctx) {
   if (!hybrid_p0_active_) {
     return Status::kSuccess;
   }
+  // Hybrid intake retains every bucket-zero row. The live writer is
+  // therefore empty until this transfer commits, including on a retry.
+  if (bucket_row_counts_.empty() || bucket_row_counts_[0] != 0)
+    return StatusError(Sc::kCorrupt, "hybrid bucket zero already spilled");
+  if (!jc.build_rows.empty()) {
+    const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
+    const size_t fanout = bucket_writers_.size();
+    const size_t wbuf = SerialWriterBuf(jc, budget, fanout);
+    BatchCache staging(&ctx->grant, wbuf);
+    GraceBucketSet pending;
+    pending.Init(&ctx->spill_store, 1, wbuf, budget);
+    pending.batch_cap = GraceWriteBatchBytesFor(budget, fanout);
+    for (size_t i = 0; i < jc.build_rows.size(); ++i) {
+      RETURN_IF_FAIL(PollCancel(ctx, i));
+      const Row& row = jc.build_rows[i];
+      RETURN_IF_FAIL(pending.Append(&staging, 0, Row(row),
+                                    jc.build_positions[i], RowMemBytes(row)));
+    }
+    RETURN_IF_FAIL(pending.Ref().Flush(0, &staging));
+    RETURN_IF_FAIL(pending.writers[0]->Flush());
+    bucket_writers_[0] = std::move(pending.writers[0]);
+    bucket_row_counts_[0] = pending.row_counts[0];
+    bucket_est_bytes_[0] = pending.est_bytes[0];
+    jc.total_build_bytes += pending.est_bytes[0];
+  }
   hybrid_p0_active_ = false;
   ReleaseCache(jc.resident_grant_cache.get());
-  if (jc.build_rows.empty()) {
-    mem_bytes_ = 0;
-    return Status::kSuccess;
-  }
-  const size_t budget = ActiveBudget(jc, ctx, budget_bytes_);
-  const size_t bcap = GraceWriteBatchBytesFor(budget, bucket_writers_.size());
-  const size_t tcap = GraceTotalStagingCapFor(budget);
-  const GraceBucketRef gb{&bucket_writers_,     &bucket_chunks_,
-                          &bucket_batch_bytes_, &bucket_row_counts_,
-                          &bucket_est_bytes_,   &bucket_total_batch_bytes_,
-                          &codec_scratch_};
-  for (size_t i = 0; i < jc.build_rows.size(); ++i) {
-    RETURN_IF_FAIL(PollCancel(ctx, i));
-    const size_t rb = RowMemBytes(jc.build_rows[i]);
-    jc.total_build_bytes += rb;
-    RETURN_IF_FAIL(gb.Append(spill_grant_cache_.get(), 0,
-                             std::move(jc.build_rows[i]), jc.build_positions[i],
-                             rb, bcap, tcap));
-  }
   ReleaseRows(jc.build_rows, jc.build_positions);
   mem_bytes_ = 0;
   return Status::kSuccess;

@@ -9287,9 +9287,11 @@ TEST(PipelineP3bTest,
   const Schema right(
       "p", {Column("pk", ValueType::kInt64), Column("pt", ValueType::kInt64)});
   for (bool composite : {false, true}) {
-    for (bool spill : {false, true}) {
+    enum class Mode { kResident, kHybrid, kRetryEviction };
+    for (auto mode : {Mode::kResident, Mode::kHybrid, Mode::kRetryEviction}) {
       SCOPED_TRACE(composite);
-      SCOPED_TRACE(spill);
+      SCOPED_TRACE(static_cast<int>(mode));
+      const bool spill = mode != Mode::kResident;
       ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
                             QueryMemoryCoordinator::Global().AcquireGrant(
                                 size_t{8} << 20, size_t{2} << 20));
@@ -9327,13 +9329,28 @@ TEST(PipelineP3bTest,
         ASSERT_SUCCESS(build.Consume(&ctx, 0, middle));
         ASSERT_SUCCESS(build.Consume(&ctx, 0, last));
       }
+      if (mode == Mode::kRetryEviction) {
+        ASSERT_FALSE(join->build_rows.empty());
+        const auto retained = join->build_rows;
+        const auto bytes = join->total_build_bytes;
+        auto& budget = ProcessMemoryBudget::Global();
+        budget.SetTestSpillIoFailCountdown(1);
+        const auto failed = build.OnSpillRequested(&ctx, 0);
+        budget.SetTestSpillIoFailCountdown(0);
+
+        ASSERT_EQ(failed.GetCode(), StatusCode::kIOError);
+        EXPECT_EQ(join->build_rows, retained);
+        EXPECT_EQ(join->total_build_bytes, bytes);
+        ASSERT_SUCCESS(build.OnSpillRequested(&ctx, 0));
+        EXPECT_TRUE(join->build_rows.empty());
+      }
       ASSERT_SUCCESS(build.Combine(&ctx));
       ASSERT_TRUE(build.Finalize(&ctx).HasValue());
 
       EXPECT_EQ(join->build_total_rows,
                 first.Size() + middle.Size() + last.Size());
       EXPECT_EQ(join->spilled, spill);
-      EXPECT_EQ(join->hybrid_p0_resident, spill);
+      EXPECT_EQ(join->hybrid_p0_resident, mode == Mode::kHybrid);
       if (!spill) {
         EXPECT_EQ(metrics.Snapshot().row_conversions, 0U);
         EXPECT_TRUE(join->build_rows.empty());
