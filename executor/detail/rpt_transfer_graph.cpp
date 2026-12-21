@@ -186,16 +186,31 @@ RptGraphSolveResult SolveRptTransferGraph(
         if (emitted_in_comp >= options.max_edges_per_component) {
           break;
         }
-        const bool pruned_outside_u =
-            src_node.has_selective_pred || bwd_pruned[p] ||
-            fwd_pruning_children[p] >= 2 ||
+        const bool external_pruning =
+            bwd_pruned[p] || fwd_pruning_children[p] >= 2 ||
             (fwd_pruning_children[p] == 1 && sole_fwd_child[p] != u);
+        const bool pruned_outside_u =
+            src_node.has_selective_pred || external_pruning;
         if (!pruned_outside_u) {
           continue;
         }
         const auto& dst_node = nodes[u];
         if (!dst_node.eligible_dst ||
             dst_node.est_rows < options.min_backward_dst_rows) {
+          continue;
+        }
+        // Skip a standalone backward pre-scan from a larger (or equal) node p
+        // into a leaf child u whose forward edge u -> p is already attached to
+        // the join build (native dynamic filter or piggyback) when p receives
+        // no pruning from outside (p, u). Emitting p -> u would also promote
+        // u -> p to a standalone pre-scan in step 5, scanning both tables
+        // twice only to filter a smaller leaf with a larger key set.
+        const bool u_fwd_build_attached =
+            covered_fwd_candidate[u].has_value() ||
+            (fwd_edge_for_child[u].has_value() &&
+             fwd_edge_for_child[u]->piggyback);
+        if (!external_pruning && children[u].empty() && u_fwd_build_attached &&
+            src_node.est_rows >= dst_node.est_rows) {
           continue;
         }
         const size_t ge_idx = parent_edge[u];

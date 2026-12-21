@@ -22,6 +22,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/rpt_transfer_graph.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
@@ -692,6 +693,86 @@ TEST(DetailDirectCoverageTest, ParallelSumInt64FinalRangeIsOrderIndependent) {
 
     ASSERT_SUCCESS(ro.PreCommit());
   }
+}
+
+TEST(RptTransferGraphTest, SkipsBackwardIntoBuildAttachedLeafWithoutExternal) {
+  const std::vector<RptGraphNode> two_nodes = {
+      {.est_rows = 20000, .has_selective_pred = true},
+      {.est_rows = 1200, .has_selective_pred = true},
+  };
+  RptGraphEdge covered_edge{
+      .u = 0,
+      .v = 1,
+      .u_slots = {0},
+      .v_slots = {0},
+      .key_types = {ValueType::kInt64},
+      .can_piggyback_v_to_u = true,
+      .covered_by_existing_df_v_to_u = true,
+  };
+  RptGraphEdge piggy_edge = covered_edge;
+  piggy_edge.covered_by_existing_df_v_to_u = false;
+
+  const auto covered = SolveRptTransferGraph(two_nodes, {covered_edge});
+  const auto piggy = SolveRptTransferGraph(two_nodes, {piggy_edge});
+
+  EXPECT_EQ(covered.forward_edges, 0U);
+  EXPECT_EQ(covered.backward_edges, 0U);
+  EXPECT_EQ(piggy.backward_edges, 0U);
+  ASSERT_EQ(piggy.forward_edges, 1U);
+  EXPECT_TRUE(piggy.edges[0].piggyback);
+}
+
+TEST(RptTransferGraphTest, KeepsBackwardForStarChainAndSmallerSource) {
+  // Star: d2 (50, selective) -> fact (20000, selective) -> d1 (2000,
+  // build-attached). External pruning from d2 keeps fact -> d1.
+  const std::vector<RptGraphNode> star_nodes = {
+      {.est_rows = 20000, .has_selective_pred = true},
+      {.est_rows = 2000, .has_selective_pred = false},
+      {.est_rows = 50, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> star_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true,
+       .covered_by_existing_df_v_to_u = true},
+      {.u = 0,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true},
+  };
+  // Smaller parent p (2000, selective) -> larger leaf u (5000, selective)
+  // under an unselective root (100000).
+  const std::vector<RptGraphNode> smaller_src_nodes = {
+      {.est_rows = 100000, .has_selective_pred = false},
+      {.est_rows = 2000, .has_selective_pred = true},
+      {.est_rows = 5000, .has_selective_pred = true},
+  };
+  const std::vector<RptGraphEdge> smaller_src_edges = {
+      {.u = 0,
+       .v = 1,
+       .u_slots = {0},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64}},
+      {.u = 1,
+       .v = 2,
+       .u_slots = {1},
+       .v_slots = {0},
+       .key_types = {ValueType::kInt64},
+       .can_piggyback_v_to_u = true,
+       .covered_by_existing_df_v_to_u = true},
+  };
+
+  const auto star = SolveRptTransferGraph(star_nodes, star_edges);
+  const auto smaller_src =
+      SolveRptTransferGraph(smaller_src_nodes, smaller_src_edges);
+
+  EXPECT_EQ(star.backward_edges, 1U);
+  EXPECT_EQ(smaller_src.backward_edges, 1U);
 }
 
 }  // namespace
