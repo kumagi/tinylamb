@@ -226,7 +226,7 @@ class ColumnStats {
   std::vector<ValueFrequency> highest_values_;
   std::vector<ValueFrequency> most_common_values_;
   double dist_scale_{1.0};
-  double correlation_{1.0};
+  double correlation_{0.0};
   double degree_l2_norm_{0.0};
   double degree_linf_norm_{0.0};
   double avg_width_bytes_{0.0};

@@ -49,6 +49,7 @@
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -65,8 +66,11 @@ constexpr uint64_t kTlcsStatsNormsMagic = 0x544C4E4F524D5332ULL;
 constexpr uint64_t kStatisticsVersion = 7;
 constexpr size_t kMaxSublimeSketchBytes = size_t{36} * 1024;
 constexpr uint64_t kMaxStatisticsColumns = 4096;
-constexpr size_t kStoredStringPrefixLength = 32;
-constexpr size_t kStatSampleSize = kHistogramBucketCount * 256;
+constexpr size_t kStoredStringPrefixLength = 64;
+constexpr size_t kMaxOrderTrackBytes = 256;
+constexpr size_t kMaxCompactCompositeBytes = 128;
+constexpr size_t kStatSampleSize = 16384;
+constexpr uint64_t kStatsRngSeed = 0x544C53544D455438ULL;
 
 template <typename T>
 constexpr double Dbl(T v) noexcept {
@@ -119,18 +123,102 @@ uint64_t HashFoldedVarChar(std::string_view sv) {
   return SplitMix64Finalizer(U64(HashFoldedForCollation(sv)));
 }
 
-uint64_t HashFullValue(const Value& value) {
-  if (value.type == ValueType::kVarChar && !value.IsInterval()) {
-    return !value.IsJson() && CollationOf(value) == Collation::kCaseInsensitive
-               ? HashFoldedVarChar(value.value.varchar_value)
-               : HashBytes64(value.value.varchar_value);
+// Deterministic, canonical-distinct 64-bit hash used by persisted HLL sketches
+// and FD detection. Folds -0.0 == +0.0 and all NaN payloads, distinguishes
+// INT64 from UINT64, normalizes NUMERIC scales, and folds und:ci VARCHAR.
+// NOLINTNEXTLINE(misc-no-recursion)
+uint64_t HashFullValue(const Value& value,
+                       Collation override_coll = Collation::kNone) {
+  switch (value.type) {
+    case ValueType::kNull:
+      return SplitMix64Finalizer(0x9e3779b97f4a7c15ULL);
+    case ValueType::kInt64: {
+      const uint64_t tag =
+          value.IsUnsigned() ? 0x5549363400000001ULL : 0x494E363400000001ULL;
+      return SplitMix64Finalizer(
+          HashCombine64(tag, SplitMix64Finalizer(U64(value.value.int_value))));
+    }
+    case ValueType::kDate:
+      return SplitMix64Finalizer(
+          HashCombine64(0x4441544500000001ULL,
+                        SplitMix64Finalizer(U64(value.value.int_value))));
+    case ValueType::kDouble: {
+      const double d = value.value.double_value;
+      uint64_t bits = 0;
+      if (std::isnan(d)) {
+        bits = 0x7ff8000000000000ULL;
+      } else if (d == 0.0) {
+        bits = 0;
+      } else {
+        bits = std::bit_cast<uint64_t>(d);
+      }
+      return SplitMix64Finalizer(
+          HashCombine64(0x4636340000000001ULL, SplitMix64Finalizer(bits)));
+    }
+    case ValueType::kNumeric:
+      return SplitMix64Finalizer(HashCombine64(
+          0x4E554D3132380001ULL, value.value.numeric_value.Hash()));
+    case ValueType::kVarChar: {
+      if (value.IsInterval()) {
+        if (const auto iv = IntervalValue::TryParse(value.value.varchar_value);
+            iv.HasValue()) {
+          uint64_t h = 0x494E545600000001ULL;
+          h = HashCombine64(h, SplitMix64Finalizer(U64(iv.Value().months)));
+          h = HashCombine64(h, SplitMix64Finalizer(U64(iv.Value().days)));
+          h = HashCombine64(h, SplitMix64Finalizer(U64(iv.Value().nanos)));
+          return SplitMix64Finalizer(h);
+        }
+        return SplitMix64Finalizer(HashCombine64(
+            0x494E545600000002ULL, HashBytes64(value.value.varchar_value)));
+      }
+      if (value.IsJson()) {
+        return SplitMix64Finalizer(HashCombine64(
+            0x4A534F4E00000001ULL, HashBytes64(value.value.varchar_value)));
+      }
+      const bool ci = override_coll == Collation::kCaseInsensitive ||
+                      CollationOf(value) == Collation::kCaseInsensitive;
+      return ci ? HashFoldedVarChar(value.value.varchar_value)
+                : HashBytes64(value.value.varchar_value);
+    }
+    case ValueType::kBytes: {
+      const uint64_t h = HashBytes64(value.value.varchar_value);
+      return value.IsVector() ? SplitMix64Finalizer(h ^ 0x564543544f525631ULL)
+                              : h;
+    }
+    case ValueType::kArray: {
+      uint64_t h = HashCombine64(0x4152525900000001ULL,
+                                 HashBytes64(value.ArrayElementSqlType()));
+      h = HashCombine64(h, U64(value.ArrayElements().size()));
+      for (const Value& elem : value.ArrayElements()) {
+        h = HashCombine64(h, HashFullValue(elem));
+      }
+      return SplitMix64Finalizer(h);
+    }
+    case ValueType::kStruct: {
+      uint64_t h = HashCombine64(0x5354524300000001ULL,
+                                 U64(value.StructFields().size()));
+      for (const auto& [_, field] : value.StructFields()) {
+        h = HashCombine64(h, HashFullValue(field));
+      }
+      return SplitMix64Finalizer(h);
+    }
   }
-  if (value.type == ValueType::kBytes) {
-    const uint64_t h = HashBytes64(value.value.varchar_value);
-    return value.IsVector() ? SplitMix64Finalizer(h ^ 0x564543544f525631ULL)
-                            : h;
+  return SplitMix64Finalizer(0);
+}
+
+uint64_t ValueWidthBytes(const Value& value) {
+  switch (value.type) {
+    case ValueType::kVarChar:
+    case ValueType::kBytes:
+      return value.value.varchar_value.size();
+    case ValueType::kNumeric:
+      return 16;
+    case ValueType::kArray:
+    case ValueType::kStruct:
+      return value.Size();
+    default:
+      return sizeof(int64_t);
   }
-  return SplitMix64Finalizer(std::hash<Value>{}(value));
 }
 
 using stats::HllSketch;
@@ -178,26 +266,92 @@ void MergeUniformReservoir(std::vector<T>* dst, size_t n1, std::vector<T>* src,
       std::make_move_iterator(src->begin() + static_cast<std::ptrdiff_t>(k2)));
 }
 
-Value CompactValue(const Value& value) {
-  if ((value.type != ValueType::kVarChar && value.type != ValueType::kBytes) ||
-      value.value.varchar_value.size() <= kStoredStringPrefixLength) {
-    return value;
+struct CompactResult {
+  Value value;
+  bool truncated{false};
+  bool omitted{false};
+};
+
+CompactResult CompactValueWithInfo(
+    const Value& value, size_t max_bytes = kStoredStringPrefixLength) {
+  if (value.IsVector()) {
+    // VECTOR payloads are summarized by VectorColumnStatistics, never
+    // truncated or retained in scalar reservoirs/boundaries/MCVs.
+    return CompactResult{.value = Value{}, .truncated = true, .omitted = true};
   }
-  const size_t safe_len = value.type == ValueType::kVarChar
-                              ? Utf8SafePrefixLength(value.value.varchar_value,
-                                                     kStoredStringPrefixLength)
-                              : kStoredStringPrefixLength;
+  if (value.type == ValueType::kArray || value.type == ValueType::kStruct) {
+    if (value.Size() > kMaxCompactCompositeBytes) {
+      return CompactResult{
+          .value = Value{}, .truncated = true, .omitted = true};
+    }
+    return CompactResult{.value = value, .truncated = false, .omitted = false};
+  }
+  if (value.type != ValueType::kVarChar && value.type != ValueType::kBytes) {
+    return CompactResult{.value = value, .truncated = false, .omitted = false};
+  }
+  if (value.IsInterval() || value.value.varchar_value.size() <= max_bytes) {
+    return CompactResult{.value = value, .truncated = false, .omitted = false};
+  }
+  const size_t safe_len =
+      value.type == ValueType::kVarChar
+          ? Utf8SafePrefixLength(value.value.varchar_value, max_bytes)
+          : max_bytes;
   const std::string_view prefix = value.value.varchar_value.substr(0, safe_len);
   Value out = value.type == ValueType::kVarChar ? Value(std::string(prefix))
                                                 : Value::Bytes(prefix);
-  return out.WithCollation(value.Collation());
+  // Value::Collation() carries the full per-Value tag (binary, und:ci, JSON).
+  return CompactResult{.value = out.WithCollation(value.Collation()),
+                       .truncated = true,
+                       .omitted = false};
 }
 
-void CompactFrequencies(std::vector<ValueFrequency>* frequencies) {
-  for (ValueFrequency& f : *frequencies) {
-    f.value = CompactValue(f.value);
-  }
+Value CompactValue(const Value& value) {
+  CompactResult res = CompactValueWithInfo(value);
+  return res.omitted ? value : std::move(res.value);
 }
+
+bool CompactFrequencies(std::vector<ValueFrequency>* frequencies) {
+  bool any_truncated = false;
+  for (ValueFrequency& f : *frequencies) {
+    CompactResult res = CompactValueWithInfo(f.value);
+    if (!res.omitted) {
+      f.value = std::move(res.value);
+    }
+    if (res.truncated) {
+      f.truncated = true;
+    }
+    any_truncated = any_truncated || f.truncated;
+  }
+  return any_truncated;
+}
+
+bool IsPrefixOrderAmbiguous(const Value& a, bool a_trunc, const Value& b,
+                            bool b_trunc, bool case_insensitive) {
+  if (!a_trunc && !b_trunc) {
+    return false;
+  }
+  if ((a.type == ValueType::kVarChar || a.type == ValueType::kBytes) &&
+      a.type == b.type && !a.IsInterval() && !b.IsInterval()) {
+    const std::string_view sa = a.value.varchar_value;
+    const std::string_view sb = b.value.varchar_value;
+    const size_t m = std::min(sa.size(), sb.size());
+    if (!((sa.size() == m && a_trunc) || (sb.size() == m && b_trunc))) {
+      return false;
+    }
+    if (a.type == ValueType::kVarChar) {
+      return CompareVarCharForOrderBy(sa.substr(0, m), sb.substr(0, m),
+                                      case_insensitive) == 0;
+    }
+    return sa.substr(0, m) == sb.substr(0, m);
+  }
+  return true;
+}
+
+struct SampleItem {
+  Value value;
+  uint64_t pos{0};
+  bool truncated{false};
+};
 
 struct CollectedColumn {
   size_t non_null_count{0};
@@ -207,12 +361,15 @@ struct CollectedColumn {
   std::vector<ValueFrequency> lowest;
   std::vector<ValueFrequency> highest;
   std::vector<ValueFrequency> most_common;
-  double correlation{1.0};
+  double correlation{0.0};
   double degree_l2_norm{0.0};
   double degree_linf_norm{0.0};
   double avg_width_bytes{0.0};
   uint8_t collation{0};
   bool norms_exact_upper{false};
+  bool is_non_decreasing{false};
+  bool has_truncated_values{false};
+  std::shared_ptr<const HllSketch> hll;
 };
 
 bool SameValue(const Value& left, const Value& right) {
@@ -235,13 +392,18 @@ size_t ScaleCount(size_t count, double multiplier) {
 class ColumnCollector {
  public:
   explicit ColumnCollector(ValueType type, uint64_t seed_salt = 0,
-                           uint8_t collation = 0)
-      : rng_(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ seed_salt),
+                           uint8_t collation = 0, bool is_vector = false,
+                           size_t sample_cap = kStatSampleSize,
+                           bool allow_sketch = true)
+      : sample_cap_(std::max<size_t>(1, sample_cap)),
+        rng_(kStatsRngSeed ^ 0x9E3779B97F4A7C15ULL ^ seed_salt),
         type_(type),
         collation_(type == ValueType::kVarChar
                        ? static_cast<uint8_t>(CollationOf(collation))
                        : uint8_t{0}),
+        is_vector_(is_vector),
         sketch_disabled_(
+            !allow_sketch ||
             platform::EnvTruthy("TINYLAMB_DISABLE_SUBLIME_SKETCH")) {}
 
   void AddNull() { ++null_count_; }
@@ -252,56 +414,82 @@ class ColumnCollector {
       return;
     }
     CHECK_MSG(value.type == type_, "column statistics type mismatch");
+    const uint64_t pos = U64(non_null_count_);
     ++non_null_count_;
-    total_width_bytes_ +=
-        (value.type == ValueType::kVarChar || value.type == ValueType::kBytes)
-            ? value.value.varchar_value.size()
-            : sizeof(int64_t);
-    const bool folded =
-        IsCaseInsensitiveVarChar() && !value.IsInterval() && !value.IsJson();
-    const uint64_t h = folded ? HashFoldedVarChar(value.value.varchar_value)
-                              : HashFullValue(value);
+    total_width_bytes_ += ValueWidthBytes(value);
+    const Collation coll = IsCaseInsensitiveVarChar()
+                               ? Collation::kCaseInsensitive
+                               : Collation::kNone;
+    const uint64_t h = HashFullValue(value, coll);
     hll_.AddHash(h);
-    TrackOrderStep([&](Value* d) { *d = value; },
-                   [&]() { return CompareValue(prev_, value) <= 0; });
-    Value compacted;
-    const bool oversized =
-        (value.type == ValueType::kVarChar ||
-         value.type == ValueType::kBytes) &&
-        value.value.varchar_value.size() > kStoredStringPrefixLength;
-    if (oversized) {
-      any_truncated_ = true;
-      compacted = CompactValue(value);
+    if (is_vector_ || value.IsVector()) {
+      is_vector_ = true;
+      order_ambiguous_ = true;
+      any_omitted_ = true;
+      return;
     }
-    RecordTracked(oversized ? compacted : value);
+    if ((value.type == ValueType::kArray || value.type == ValueType::kStruct) &&
+        value.Size() > kMaxOrderTrackBytes) {
+      order_ambiguous_ = true;
+      has_prev_ = false;
+      prev_truncated_ = false;
+    } else {
+      const bool need_order_compact =
+          (value.type == ValueType::kVarChar ||
+           value.type == ValueType::kBytes) &&
+          !value.IsInterval() &&
+          value.value.varchar_value.size() > kMaxOrderTrackBytes;
+      if (need_order_compact) {
+        CompactResult ord = CompactValueWithInfo(value, kMaxOrderTrackBytes);
+        TrackOrderValue(ord.value, ord.truncated);
+      } else {
+        TrackOrderValue(value, false);
+      }
+    }
+    CompactResult cr = CompactValueWithInfo(value, kStoredStringPrefixLength);
+    if (cr.truncated) {
+      any_truncated_ = true;
+    }
+    if (cr.omitted) {
+      any_omitted_ = true;
+      return;
+    }
+    RecordTracked(cr.value, cr.truncated, pos);
   }
 
   void AddVarChar(std::string_view val) {
     if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
       LOG(FATAL) << "column statistics type mismatch";
     }
+    const uint64_t pos = U64(non_null_count_);
     ++non_null_count_;
     total_width_bytes_ += val.size();
     const uint64_t h =
         IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val) : HashBytes64(val);
     hll_.AddHash(h);
-    TrackOrderStep(
-        [&](Value* d) { AssignVarCharValue(d, val); },
-        [&]() {
-          return (prev_.type == ValueType::kVarChar && !prev_.IsInterval())
-                     ? CompareVarCharForOrderBy(prev_.value.varchar_value, val,
-                                                IsCaseInsensitiveVarChar()) <= 0
-                     : CompareValue(prev_, MakeVarCharValue(val)) <= 0;
-        });
+    if (is_vector_) {
+      order_ambiguous_ = true;
+      any_omitted_ = true;
+      return;
+    }
+    const bool ord_trunc = val.size() > kMaxOrderTrackBytes;
+    const std::string_view ord_sv =
+        ord_trunc
+            ? val.substr(0, type_ == ValueType::kVarChar
+                                ? Utf8SafePrefixLength(val, kMaxOrderTrackBytes)
+                                : kMaxOrderTrackBytes)
+            : val;
+    TrackOrderVarChar(ord_sv, ord_trunc);
     std::string_view prefix = val;
-    if (val.size() > kStoredStringPrefixLength) {
+    const bool truncated = val.size() > kStoredStringPrefixLength;
+    if (truncated) {
       any_truncated_ = true;
       prefix = val.substr(
           0, type_ == ValueType::kVarChar
                  ? Utf8SafePrefixLength(val, kStoredStringPrefixLength)
                  : kStoredStringPrefixLength);
     }
-    RecordTracked(MakeVarCharValue(prefix));
+    RecordTracked(MakeVarCharValue(prefix), truncated, pos);
   }
 
   // Merge `other` (strictly following `*this` in scan/physical order).
@@ -313,33 +501,61 @@ class ColumnCollector {
     if (non_null_count_ == 0) {
       other.null_count_ = null_count_;
       other.rng_ = rng_;
+      other.is_vector_ = is_vector_ || other.is_vector_;
+      other.sketch_disabled_ = sketch_disabled_ || other.sketch_disabled_;
+      other.order_ambiguous_ = order_ambiguous_ || other.order_ambiguous_;
+      other.any_truncated_ = any_truncated_ || other.any_truncated_;
+      other.any_omitted_ = any_omitted_ || other.any_omitted_;
       *this = std::move(other);
       return;
     }
     const size_t n1 = non_null_count_, n2 = other.non_null_count_;
+    const size_t t1 = tracked_count_, t2 = other.tracked_count_;
     non_null_count_ = n1 + n2;
+    tracked_count_ = t1 + t2;
     total_width_bytes_ += other.total_width_bytes_;
+    is_vector_ = is_vector_ || other.is_vector_;
     any_truncated_ = any_truncated_ || other.any_truncated_;
+    any_omitted_ = any_omitted_ || other.any_omitted_;
+    order_ambiguous_ = order_ambiguous_ || other.order_ambiguous_;
     hll_.Merge(other.hll_);
     if (other.has_first_) {
-      ++total_pairs_;
-      if (CompareValue(prev_, other.first_) <= 0) {
-        ++ordered_pairs_;
+      if (!has_first_) {
+        first_ = std::move(other.first_);
+        first_truncated_ = other.first_truncated_;
+        has_first_ = true;
+      } else if (has_prev_) {
+        ++total_pairs_;
+        if (IsPrefixOrderAmbiguous(prev_, prev_truncated_, other.first_,
+                                   other.first_truncated_,
+                                   IsCaseInsensitiveVarChar())) {
+          order_ambiguous_ = true;
+        } else if (CompareValue(prev_, other.first_) <= 0) {
+          ++ordered_pairs_;
+        }
+      } else {
+        order_ambiguous_ = true;
       }
       ordered_pairs_ += other.ordered_pairs_;
       total_pairs_ += other.total_pairs_;
       prev_ = std::move(other.prev_);
+      prev_truncated_ = other.prev_truncated_;
+      has_prev_ = other.has_prev_;
+    } else if (other.non_null_count_ > 0) {
+      order_ambiguous_ = true;
+      has_prev_ = false;
+      prev_truncated_ = false;
     }
     for (const ValueFrequency& vf : other.lowest_) {
-      UpdateBoundary<true>(vf.value, vf.count);
+      UpdateBoundary<true>(vf.value, vf.count, vf.truncated);
     }
     for (const ValueFrequency& vf : other.highest_) {
-      UpdateBoundary<false>(vf.value, vf.count);
+      UpdateBoundary<false>(vf.value, vf.count, vf.truncated);
     }
     if (type_ == ValueType::kInt64) {
       if (sketch_disabled_ || other.sketch_disabled_) {
         DisableSketch();
-      } else if (non_null_count_ > kStatSampleSize) {
+      } else if (non_null_count_ > sample_cap_) {
         EnsureSketch();
         if (!sketch_disabled_) {
           if (other.sketch_) {
@@ -357,59 +573,111 @@ class ColumnCollector {
         }
       }
     }
-    MergeUniformReservoir(&sample_, n1, &other.sample_, n2, kStatSampleSize,
-                          &rng_);
+    for (SampleItem& item : other.sample_) {
+      item.pos += U64(n1);
+    }
+    MergeUniformReservoir(&sample_, t1, &other.sample_, t2, sample_cap_, &rng_);
+    RecomputeSampleHeapBytes();
   }
 
-  [[nodiscard]] CollectedColumn Finish() const {
+  [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept {
+    return sizeof(*this) + (sample_.capacity() * sizeof(SampleItem)) +
+           sample_heap_bytes_ + hll_.MemoryBytes() +
+           (sketch_.has_value() ? sketch_->MemoryBytes() : 0);
+  }
+
+  [[nodiscard]] CollectedColumn Finish(bool block_sampled = false,
+                                       double block_scale = 1.0) const {
     CollectedColumn result;
-    result.null_count = null_count_;
-    result.non_null_count = non_null_count_;
+    const double pop_scale =
+        (block_sampled && block_scale > 1.0) ? block_scale : 1.0;
+    result.null_count =
+        pop_scale > 1.0 ? ScaleCount(null_count_, pop_scale) : null_count_;
+    result.non_null_count = pop_scale > 1.0
+                                ? ScaleCount(non_null_count_, pop_scale)
+                                : non_null_count_;
     result.collation = collation_;
+    result.has_truncated_values = any_truncated_;
     result.avg_width_bytes =
         non_null_count_ > 0 ? Dbl(total_width_bytes_) / Dbl(non_null_count_)
                             : 0.0;
-    if (total_pairs_ > 0) {
-      result.correlation =
-          std::clamp(Dbl(ordered_pairs_) / Dbl(total_pairs_), 0.0, 1.0);
+    result.is_non_decreasing = !block_sampled && !order_ambiguous_ &&
+                               !is_vector_ && (ordered_pairs_ == total_pairs_);
+    if (!block_sampled && !is_vector_ && type_ != ValueType::kNull &&
+        non_null_count_ > 0 && !hll_.Empty()) {
+      result.hll = std::make_shared<HllSketch>(hll_);
     }
-    std::vector<Value> sorted(sample_);
-    std::ranges::sort(sorted, [this](const Value& l, const Value& r) {
-      return CompareValue(l, r) < 0;
+    std::vector<SampleItem> sorted(sample_);
+    std::ranges::sort(sorted, [this](const SampleItem& l, const SampleItem& r) {
+      const int cmp = CompareValue(l.value, r.value);
+      return cmp != 0 ? cmp < 0 : l.pos < r.pos;
     });
+    result.correlation = ComputeRankCorrelation(sorted);
     std::vector<ValueFrequency> values;
     values.reserve(sorted.size());
-    for (const Value& value : sorted) {
-      if (!values.empty() && ValuesEqual(values.back().value, value)) {
+    for (const SampleItem& item : sorted) {
+      if (!values.empty() && ValuesEqual(values.back().value, item.value)) {
         ++values.back().count;
+        values.back().truncated = values.back().truncated || item.truncated;
       } else {
-        values.push_back(ValueFrequency{.value = value, .count = 1});
+        values.push_back(ValueFrequency{
+            .value = item.value, .count = 1, .truncated = item.truncated});
       }
     }
     result.distinct_count = values.size();
     std::vector<size_t> raw_counts;
     raw_counts.reserve(values.size());
+    size_t singletons = 0;
     for (const ValueFrequency& vf : values) {
       raw_counts.push_back(vf.count);
+      if (vf.count == 1) {
+        ++singletons;
+      }
     }
-    const double scale = non_null_count_ > kStatSampleSize
-                             ? Dbl(non_null_count_) / Dbl(sorted.size())
+    const bool is_sampled =
+        block_sampled || any_omitted_ || non_null_count_ > sample_cap_;
+    const double scale = (!sorted.empty() && (is_sampled || pop_scale > 1.0))
+                             ? Dbl(result.non_null_count) / Dbl(sorted.size())
                              : 1.0;
-    if (non_null_count_ > kStatSampleSize) {
+    if (scale != 1.0) {
       for (ValueFrequency& f : values) {
         f.count = ScaleCount(f.count, scale);
       }
     }
-    if (non_null_count_ > kStatSampleSize || any_truncated_) {
+    if (result.non_null_count == 0) {
+      result.distinct_count = 0;
+    } else if (block_sampled) {
+      // Charikar et al. GEE estimator for block-sampled NDV.
+      const size_t observed = std::max(values.size(), hll_.Estimate());
+      const double gee =
+          Dbl(observed) +
+          (std::sqrt(pop_scale) - 1.0) * Dbl(std::min(singletons, observed));
+      const size_t est = std::isfinite(gee) && gee > 0.0
+                             ? static_cast<size_t>(std::llround(gee))
+                             : observed;
       result.distinct_count =
-          std::clamp(hll_.Estimate(), std::min(values.size(), non_null_count_),
-                     non_null_count_);
+          std::clamp(est, std::min(observed, result.non_null_count),
+                     result.non_null_count);
+    } else if (non_null_count_ > sample_cap_ || any_truncated_ ||
+               any_omitted_) {
+      result.distinct_count = std::clamp(
+          hll_.Estimate(), std::min(values.size(), result.non_null_count),
+          result.non_null_count);
     }
     result.lowest.assign(lowest_.begin(), lowest_.end());
     result.highest.assign(highest_.rbegin(), highest_.rend());
+    if (pop_scale > 1.0) {
+      for (ValueFrequency& f : result.lowest) {
+        f.count = ScaleCount(f.count, pop_scale);
+      }
+      for (ValueFrequency& f : result.highest) {
+        f.count = ScaleCount(f.count, pop_scale);
+      }
+    }
     result.most_common = values;
     std::vector<bool> refined(result.most_common.size(), false);
-    if (!sketch_disabled_ && (sketch_ || !extra_sketches_.empty())) {
+    if (!block_sampled && !sketch_disabled_ &&
+        (sketch_ || !extra_sketches_.empty())) {
       for (size_t i = 0; i < result.most_common.size(); ++i) {
         auto& vf = result.most_common[i];
         if (vf.count < non_null_count_ / 256 || raw_counts[i] < 2) {
@@ -424,7 +692,8 @@ class ColumnCollector {
         refined[i] = true;
       }
     }
-    ComputeNorms(&result, raw_counts, refined, sorted.size(), scale);
+    ComputeNorms(&result, raw_counts, refined, sorted.size(), scale,
+                 block_sampled);
     {
       std::vector<ValueFrequency> filtered_mcv;
       filtered_mcv.reserve(result.most_common.size());
@@ -444,7 +713,9 @@ class ColumnCollector {
       result.most_common.resize(kMostCommonValueCount);
     }
     for (auto* f : {&result.lowest, &result.highest, &result.most_common}) {
-      CompactFrequencies(f);
+      if (CompactFrequencies(f)) {
+        result.has_truncated_values = true;
+      }
     }
     if (values.empty()) {
       return result;
@@ -513,11 +784,57 @@ class ColumnCollector {
   }
 
  private:
+  [[nodiscard]] double ComputeRankCorrelation(
+      const std::vector<SampleItem>& sorted) const {
+    const size_t s = sorted.size();
+    if (s == 0) {
+      return 0.0;
+    }
+    if (s == 1) {
+      return 1.0;
+    }
+    long double sum_pos = 0.0L;
+    for (const SampleItem& item : sorted) {
+      sum_pos += static_cast<long double>(item.pos);
+    }
+    const long double mean_pos = sum_pos / static_cast<long double>(s);
+    const long double mean_rank = 0.5L * static_cast<long double>(s - 1);
+    long double cov = 0.0L;
+    long double var_pos = 0.0L;
+    long double var_rank = 0.0L;
+    for (size_t i = 0; i < s;) {
+      size_t j = i + 1;
+      while (j < s && ValuesEqual(sorted[i].value, sorted[j].value)) {
+        ++j;
+      }
+      const long double avg_rank = 0.5L * static_cast<long double>(i + j - 1);
+      const long double dr = avg_rank - mean_rank;
+      for (size_t k = i; k < j; ++k) {
+        const long double dp =
+            static_cast<long double>(sorted[k].pos) - mean_pos;
+        cov += dp * dr;
+        var_pos += dp * dp;
+        var_rank += dr * dr;
+      }
+      i = j;
+    }
+    if (var_rank <= 0.0L || var_pos <= 0.0L) {
+      return 1.0;
+    }
+    const long double denom = std::sqrt(var_pos * var_rank);
+    if (!(denom > 0.0L) || !std::isfinite(denom)) {
+      return 0.0;
+    }
+    const auto r = static_cast<double>(cov / denom);
+    return std::isfinite(r) ? std::clamp(r, -1.0, 1.0) : 0.0;
+  }
+
   void ComputeNorms(CollectedColumn* result,
                     const std::vector<size_t>& raw_counts,
                     const std::vector<bool>& refined, size_t sample_sz,
-                    double scale) const {
-    if (non_null_count_ <= kStatSampleSize) {
+                    double scale, bool block_sampled) const {
+    if (!block_sampled && !any_omitted_ && !is_vector_ &&
+        non_null_count_ <= sample_cap_) {
       double sum_sq = 0.0, max_deg = 0.0;
       for (const ValueFrequency& vf : result->most_common) {
         const double c = Dbl(vf.count);
@@ -526,13 +843,16 @@ class ColumnCollector {
       }
       result->degree_l2_norm = std::sqrt(sum_sq);
       result->degree_linf_norm = max_deg;
+      // Merging distinct strings sharing a truncated prefix only increases
+      // max(c) and sum(c^2), so this remains a sound upper bound as long as
+      // no non-null row was omitted from sample_.
       result->norms_exact_upper = true;
       return;
     }
-    if (result->most_common.empty()) {
+    if (result->most_common.empty() || result->non_null_count == 0) {
       return;
     }
-    const double n = Dbl(non_null_count_), s = Dbl(sample_sz);
+    const double n = Dbl(result->non_null_count), s = Dbl(sample_sz);
     const double pair_scale =
         (s > 1.0 && n > 1.0) ? ((n * (n - 1.0)) / (s * (s - 1.0))) : 0.0;
     const double avg_deg =
@@ -540,7 +860,8 @@ class ColumnCollector {
             ? std::clamp(n / Dbl(result->distinct_count), 1.0, n)
             : 1.0;
     double max_deg =
-        (result->distinct_count * 20 >= non_null_count_ * 19) ? 1.0 : avg_deg;
+        (result->distinct_count * 20 >= result->non_null_count * 19) ? 1.0
+                                                                     : avg_deg;
     double sum_sq = 0.0;
     for (size_t i = 0; i < result->most_common.size(); ++i) {
       if (refined[i]) {
@@ -581,26 +902,74 @@ class ColumnCollector {
                                       : SameValue(left, right);
   }
 
-  void RecordTracked(const Value& tracked) {
-    UpdateBoundary<true>(tracked, 1);
-    UpdateBoundary<false>(tracked, 1);
-    Sample(tracked);
+  void RecordTracked(const Value& tracked, bool truncated, uint64_t pos) {
+    ++tracked_count_;
+    UpdateBoundary<true>(tracked, 1, truncated);
+    UpdateBoundary<false>(tracked, 1, truncated);
+    Sample(tracked, truncated, pos);
   }
 
-  template <typename AssignFn, typename LessEqFn>
-  void TrackOrderStep(AssignFn&& assign, LessEqFn&& leq_prev) {
+  void TrackOrderValue(const Value& bounded, bool truncated) {
     // CompareForOrderBy puts NaN before non-NaN to match ORDER BY elision.
     if (!has_first_) {
-      assign(&first_);
+      first_ = bounded;
+      first_truncated_ = truncated;
       has_first_ = true;
     }
     if (has_prev_) {
       ++total_pairs_;
-      if (leq_prev()) {
+      if (IsPrefixOrderAmbiguous(prev_, prev_truncated_, bounded, truncated,
+                                 IsCaseInsensitiveVarChar())) {
+        order_ambiguous_ = true;
+      } else if (CompareValue(prev_, bounded) <= 0) {
         ++ordered_pairs_;
       }
     }
-    assign(&prev_);
+    prev_ = bounded;
+    prev_truncated_ = truncated;
+    has_prev_ = true;
+  }
+
+  void TrackOrderVarChar(std::string_view bounded, bool truncated) {
+    if (!has_first_) {
+      AssignVarCharValue(&first_, bounded);
+      first_truncated_ = truncated;
+      has_first_ = true;
+    }
+    if (has_prev_) {
+      ++total_pairs_;
+      const bool ci = IsCaseInsensitiveVarChar();
+      if (prev_truncated_ || truncated) {
+        const std::string_view ps = prev_.value.varchar_value;
+        const size_t m = std::min(ps.size(), bounded.size());
+        const bool shorter_trunc = (ps.size() == m && prev_truncated_) ||
+                                   (bounded.size() == m && truncated);
+        const bool prefix_eq =
+            shorter_trunc &&
+            (type_ == ValueType::kVarChar
+                 ? CompareVarCharForOrderBy(ps.substr(0, m),
+                                            bounded.substr(0, m), ci) == 0
+                 : ps.substr(0, m) == bounded.substr(0, m));
+        if (prefix_eq) {
+          order_ambiguous_ = true;
+        } else if (type_ == ValueType::kVarChar && !prev_.IsInterval()) {
+          if (CompareVarCharForOrderBy(ps, bounded, ci) <= 0) {
+            ++ordered_pairs_;
+          }
+        } else if (CompareValue(prev_, MakeVarCharValue(bounded)) <= 0) {
+          ++ordered_pairs_;
+        }
+      } else if (prev_.type == ValueType::kVarChar && !prev_.IsInterval()) {
+        if (CompareVarCharForOrderBy(prev_.value.varchar_value, bounded, ci) <=
+            0) {
+          ++ordered_pairs_;
+        }
+      } else if (CompareValue(prev_, MakeVarCharValue(bounded)) <= 0) {
+        ++ordered_pairs_;
+      }
+    }
+    AssignVarCharValue(&prev_, bounded);
+    prev_truncated_ = truncated;
     has_prev_ = true;
   }
 
@@ -649,17 +1018,35 @@ class ColumnCollector {
     }
   }
 
-  void FeedSketchFromSample(const std::vector<Value>& values) {
-    for (const Value& v : values) {
+  void FeedSketchFromSample(const std::vector<SampleItem>& items) {
+    for (const SampleItem& item : items) {
       if (sketch_disabled_) {
         return;
       }
-      UpdateSketchKey(U64(v.value.int_value));
+      UpdateSketchKey(U64(item.value.value.int_value));
     }
   }
 
+  static size_t ValueHeapBytes(const Value& v) noexcept {
+    if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
+      return v.value.varchar_value.size() + 32;
+    }
+    if (v.type == ValueType::kArray || v.type == ValueType::kStruct) {
+      return v.owned_data.RetainedHeapBytes();
+    }
+    return 0;
+  }
+
+  void RecomputeSampleHeapBytes() noexcept {
+    size_t total = 0;
+    for (const SampleItem& item : sample_) {
+      total += ValueHeapBytes(item.value);
+    }
+    sample_heap_bytes_ = total;
+  }
+
   template <bool Lowest>
-  void UpdateBoundary(const Value& value, size_t count) {
+  void UpdateBoundary(const Value& value, size_t count, bool truncated) {
     auto& buf = Lowest ? lowest_ : highest_;
     if (buf.size() == kBoundaryValueCount &&
         (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
@@ -673,13 +1060,15 @@ class ColumnCollector {
     for (size_t i = 0; i < buf.size(); ++i) {
       if (ValuesEqual(buf[i].value, value)) {
         buf[i].count += count;
+        buf[i].truncated = buf[i].truncated || truncated;
         return;
       }
       const bool before = Lowest ? (CompareValue(value, buf[i].value) < 0)
                                  : (CompareValue(buf[i].value, value) < 0);
       if (before) {
         buf.insert(buf.begin() + static_cast<std::ptrdiff_t>(i),
-                   ValueFrequency{.value = value, .count = count});
+                   ValueFrequency{
+                       .value = value, .count = count, .truncated = truncated});
         if (buf.size() > kBoundaryValueCount) {
           buf.pop_back();
         }
@@ -687,42 +1076,54 @@ class ColumnCollector {
       }
     }
     if (buf.size() < kBoundaryValueCount) {
-      buf.push_back(ValueFrequency{.value = value, .count = count});
+      buf.push_back(ValueFrequency{
+          .value = value, .count = count, .truncated = truncated});
     }
   }
 
-  void Sample(const Value& value) {
+  void Sample(const Value& value, bool truncated, uint64_t pos) {
     if (type_ == ValueType::kInt64 && !sketch_disabled_ &&
-        non_null_count_ > kStatSampleSize) {
+        non_null_count_ > sample_cap_) {
       EnsureSketch();
       if (!sketch_disabled_ && sketch_) {
         UpdateSketchKey(U64(value.value.int_value));
       }
     }
-    if (sample_.size() < kStatSampleSize) {
+    if (sample_.size() < sample_cap_) {
       if (sample_.size() == sample_.capacity()) {
-        // Grow geometrically up to kStatSampleSize instead of eagerly reserving
-        // 16,384 Values (512 KiB) per column per worker on the first row.
-        const size_t next_cap = std::min(
-            kStatSampleSize, std::max<size_t>(64, sample_.capacity() * 2));
+        // Grow geometrically up to sample_cap_ instead of eagerly reserving
+        // 16,384 entries per column per worker on the first row.
+        const size_t next_cap =
+            std::min(sample_cap_, std::max<size_t>(64, sample_.capacity() * 2));
         sample_.reserve(next_cap);
       }
-      sample_.push_back(value);
+      sample_heap_bytes_ += ValueHeapBytes(value);
+      sample_.push_back(
+          SampleItem{.value = value, .pos = pos, .truncated = truncated});
       return;
     }
     const auto slot =
-        platform::UniformInt<uint64_t>(rng_, 0, non_null_count_ - 1);
-    if (slot < kStatSampleSize) {
-      sample_[slot] = value;
+        platform::UniformInt<uint64_t>(rng_, 0, tracked_count_ - 1);
+    if (slot < sample_cap_) {
+      const size_t old_b = ValueHeapBytes(sample_[slot].value);
+      const size_t new_b = ValueHeapBytes(value);
+      sample_heap_bytes_ =
+          (sample_heap_bytes_ >= old_b ? sample_heap_bytes_ - old_b : 0) +
+          new_b;
+      sample_[slot] =
+          SampleItem{.value = value, .pos = pos, .truncated = truncated};
     }
   }
 
   size_t null_count_{0};
   size_t non_null_count_{0};
+  size_t tracked_count_{0};
+  size_t sample_cap_{kStatSampleSize};
+  size_t sample_heap_bytes_{0};
   uint64_t total_width_bytes_{0};
   size_t ordered_pairs_{0};
   size_t total_pairs_{0};
-  std::vector<Value> sample_;
+  std::vector<SampleItem> sample_;
   std::vector<SublimeSketch> extra_sketches_;
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
@@ -731,10 +1132,15 @@ class ColumnCollector {
   Value prev_;
   std::optional<SublimeSketch> sketch_;
   std::mt19937_64 rng_{// NOLINT(cert-msc32-c,cert-msc51-cpp)
-                       kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL};
+                       kStatsRngSeed ^ 0x9E3779B97F4A7C15ULL};
   ValueType type_;
   uint8_t collation_{0};
+  bool is_vector_{false};
   bool any_truncated_{false};
+  bool any_omitted_{false};
+  bool order_ambiguous_{false};
+  bool first_truncated_{false};
+  bool prev_truncated_{false};
   bool sketch_disabled_{false};
   bool has_first_{false};
   bool has_prev_{false};
@@ -2079,7 +2485,7 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
 
 double ColumnStats::ClusteringStrength() const {
   return std::isfinite(correlation_)
-             ? std::clamp(std::abs((2.0 * correlation_) - 1.0), 0.0, 1.0)
+             ? std::clamp(std::abs(correlation_), 0.0, 1.0)
              : 0.0;
 }
 
@@ -2616,11 +3022,22 @@ ColumnStats ColumnStats::FromRawParts(
   stats.hll_ = std::move(hll);
   for (auto* v : {&stats.lowest_values_, &stats.highest_values_,
                   &stats.most_common_values_}) {
-    CompactFrequencies(v);
+    if (CompactFrequencies(v)) {
+      stats.has_truncated_values_ = true;
+    }
   }
   for (HistogramBucket& b : stats.histogram_) {
-    b.lower = CompactValue(b.lower);
-    b.upper = CompactValue(b.upper);
+    CompactResult lo = CompactValueWithInfo(b.lower);
+    if (!lo.omitted) {
+      b.lower = std::move(lo.value);
+    }
+    CompactResult hi = CompactValueWithInfo(b.upper);
+    if (!hi.omitted) {
+      b.upper = std::move(hi.value);
+    }
+    if (lo.truncated || hi.truncated) {
+      stats.has_truncated_values_ = true;
+    }
   }
   return stats;
 }
@@ -2815,7 +3232,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     workers[w].vector_reservoirs.resize(col_count);
     for (size_t i = 0; i < col_count; ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
-      workers[w].collectors.emplace_back(col.Type(), salt, col.GetCollation());
+      workers[w].collectors.emplace_back(col.Type(), salt, col.GetCollation(),
+                                         is_vector_col[i]);
       if (is_vector_col[i]) {
         workers[w].vector_reservoirs[i] =
             std::make_unique<VectorReservoir>(salt);
@@ -2904,8 +3322,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         c.distinct_count, std::move(c.histogram), std::move(c.lowest),
         std::move(c.highest), std::move(c.most_common), c.correlation,
         c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation,
-        c.norms_exact_upper, /*is_measured=*/true,
-        /*is_non_decreasing=*/c.correlation >= 1.0);
+        c.norms_exact_upper, /*is_measured=*/true, c.is_non_decreasing,
+        c.distinct_count, std::move(c.hll), c.has_truncated_values);
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -3718,7 +4136,8 @@ struct StreamingStatsCollector::Impl {
       if (col.IsVector()) {
         has_vector_columns = true;
       }
-      collectors.emplace_back(col.Type(), 0, col.GetCollation());
+      collectors.emplace_back(col.Type(), 0, col.GetCollation(),
+                              col.IsVector());
     }
   }
   void CheckBudget() {
@@ -3822,9 +4241,9 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
         impl_->types[i], c.non_null_count, c.null_count, c.distinct_count,
         std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
         std::move(c.most_common), c.correlation, c.degree_l2_norm,
-        c.degree_linf_norm, c.avg_width_bytes, c.collation,
-        /*norms_exact_upper=*/false, /*is_measured=*/true,
-        /*is_non_decreasing=*/c.correlation >= 1.0);
+        c.degree_linf_norm, c.avg_width_bytes, c.collation, c.norms_exact_upper,
+        /*is_measured=*/true, c.is_non_decreasing, c.distinct_count,
+        std::move(c.hll), c.has_truncated_values);
     out.push_back(std::move(cs));
   }
   return out;
