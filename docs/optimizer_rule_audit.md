@@ -116,7 +116,7 @@ volatile 関数の定数畳み込み禁止とゼロ除算の扱いは実際の�
   scan のコピーは filter を伴います。skip_scan_distinct は射影後の列 0 の統計を使い、
   DISTINCT の子にも無制約 index-only scan を候補として渡します。
 - grouped executor の EXPLAIN に実際の入力行数と出力 group 数を表示します。
-- 既定の grouped SQL は `TryLowerGroupedStatementToPipeline`（条件成立時）および `Optimizer::OptimizeGrouping`（単純 GROUP BY の Memo 計画）または `GroupByPlan` を用いて実行します（旧手書き `OptimizeRelational` / `RelationalPlan` は撤去済み）。`TINYLAMB_GROUPED_ROUTE=cascades` 指定時も Cascades 経路へ入り、単一表・列キー・直接 COUNT/SUM/AVG/MIN/MAX の単純 GROUP BY は `Optimizer::OptimizeGrouping` により走査と集約を同じ Memo で計画します（別名と SELECT 順は最終 Projection で復元、group key を SELECT しない場合も全キーで重複除去してから出力射影）。aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは既存の grouped finish を使います。また OOC 制約（メモリ上限縮小・always-spill・`TINYLAMB_GROUPED_ROUTE=cascades`）下では `TryLowerGroupedStatementToPipeline` を試行します。
+- 既定の grouped SQL は `TryLowerGroupedStatementToPipeline`（条件成立時）および `Optimizer::OptimizeGrouping`（単純 GROUP BY の Memo 計画）または `GroupByPlan` を用いて実行します（旧手書き `OptimizeRelational` / `RelationalPlan` は撤去済み）。単一表・列キー・直接 COUNT/SUM/AVG/MIN/MAX の単純 GROUP BY は `Optimizer::OptimizeGrouping` により走査と集約を同じ Memo で計画します（別名と SELECT 順は最終 Projection で復元、group key を SELECT しない場合も全キーで重複除去してから出力射影）。aggregate modifier、HAVING、ORDER/LIMIT、複雑な式などは既存の grouped finish を使います。また OOC 制約（メモリ上限縮小・always-spill）下でも `TryLowerGroupedStatementToPipeline` を試行します（旧 `TINYLAMB_GROUPED_ROUTE` 環境変数は `e2-query-wire` `2914318d` で撤去済み）。
 - 通常の二子 join、window、scalar aggregate と、それらの派生形状は
   引き続き Memo 上で扱います（SQL の set operation はまず `MergeCompatibleUnionBranches` で
   同表 UNION 枝の 1 スキャン統合を試行し、残る set operation のうち `WithQueries()` が空・

@@ -16,7 +16,8 @@ non-decode SIMD JIT**, covering:
 2. **Which exact sub-operations** still execute without full decode (e.g.,
    `kHuffDict` O(d) `freq[d]` aggregate, `kTemplate` T1 numeric-segment JIT,
    `kDStream` greedy-canonical code `memcmp`, `kFrontCode` sorted restart
-   bisect, and checkpoint-bounded C++ decode → existing `JitBranchlessProgram`
+   bisect, and checkpoint-bounded C++ decode → current tile/stage JIT
+   (`LambScalar` / `StageProgram`, replacing retired `JitBranchlessProgram`)
    handoff):
 
 `14:kGorilla`, `15:kFsst`, `17:kDdRice`, `18:kChimp`, `21:kFrontCode`,
@@ -76,7 +77,7 @@ def T4_Fsst_NonCanonicalEncodingBlocksCodeEquality.Goal : Prop :=
 /-- **Goal (`T4_DdRice_UnaryQuotientVariableWidthHandoff`)**:
     In `kDdRice`, unary quotient length `q + 1` varies per row (`0 ≤ q ≤ 65535`),
     blocking fixed-stride SIMD; checkpoint-bounded C++ decode into a 64-row register
-    tile followed by `JitBranchlessProgram` preserves exact 3VL semantics. -/
+    tile followed by tile/stage JIT (formerly `JitBranchlessProgram`) preserves exact 3VL semantics. -/
 def T4_DdRice_UnaryQuotientVariableWidthHandoff.Goal : Prop :=
   ∃ (k q1 q2 : Nat),
     k = 2 ∧ q1 = 0 ∧ q2 = 5 ∧ (q1 + 1 + k) ≠ (q2 + 1 + k)
@@ -117,7 +118,7 @@ def T4_FrontCode_SortedBisectSalvageAndUnsortedFallback.Goal : Prop :=
 /-- **Goal (`T4_AnsFor_SequentialStateMachineCheckpointHandoff`)**:
     rANS state transition `x_{i+1} = (x_i / M) * f + (x_i % M - cdf)` is strictly
     serial within a 64-row block, but 64-row checkpoints `(state, pos)` allow parallel
-    block C++ decode straight into 64-row `JitBranchlessProgram` tiles. -/
+    block C++ decode straight into 64-row tile/stage JIT tiles (formerly `JitBranchlessProgram`). -/
 def T4_AnsFor_SequentialStateMachineCheckpointHandoff.Goal : Prop :=
   ∀ (prec f cdf x : Nat),
     let M := 2 ^ prec

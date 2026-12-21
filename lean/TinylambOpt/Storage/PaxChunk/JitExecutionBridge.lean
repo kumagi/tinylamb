@@ -14,7 +14,8 @@ columns:
 2. **`JitInt64Kernels`** (`Filter` + operand flip, `MaskedSum`, `SumChecked` /
    `CanUseUncheckedSum`, `FilterProjectSum` + `CanUseFilterProjectSum`,
    `FilterHashProbe` 64-bit `(blockEnd, pendingMask)` cursor).
-3. **`JitBranchlessProgram`** (`ProveOverflowFree` ZoneMap → `nsw` SIMD upgrade,
+3. **Overflow-Free / Filter / FirstMatch Contracts** (formerly `JitBranchlessProgram`; now lowered through `LambScalar` / `StageProgram`):
+   (`ProveOverflowFree` ZoneMap → `nsw` SIMD upgrade,
    `Filter` / `Evaluate` error-flag fallback contract, `FilterFirstMatch`
    earliest-match-before-fault contract).
 4. **`JitDenseSplitRadixAgg`** (1-PK dense-split 2-phase radix grouped aggregation
@@ -213,14 +214,14 @@ def JitInt64_FilterHashProbeCursorPartitionExact.Goal : Prop :=
     ((List.range rc).filter (fun i => eff.getLsbD i)).length = maskPopcount eff
 
 -- ============================================================================
--- Section 3: JitBranchlessProgram (ZoneMap → nsw, Filter, FilterFirstMatch)
+-- Section 3: Overflow-Free / Filter / FilterFirstMatch (formerly JitBranchlessProgram)
 -- ============================================================================
 
 /-- **Goal (`JitBranchless_ZoneMapIntervalAddSubSound`)**:
     If `a ∈ [loA, hiA]` and `b ∈ [loB, hiB]` and the 2-endpoint interval bounds
     `[loA + loB, hiA + hiB]` (resp. `[loA - hiB, hiA - loB]`) lie inside
     `[INT64_MIN, INT64_MAX]`, then upgrading checked add/sub to LLVM `nsw` SIMD
-    never overflows (`JitBranchlessProgram::ProveOverflowFree`). -/
+    never overflows (interval proof contract; formerly `JitBranchlessProgram::ProveOverflowFree`). -/
 def JitBranchless_ZoneMapIntervalAddSubSound.Goal : Prop :=
   ∀ (loA hiA loB hiB a b : Int),
     loA ≤ a ∧ a ≤ hiA →
@@ -241,7 +242,7 @@ def JitBranchless_ZoneMapIntervalMulFourCornersSound.Goal : Prop :=
     inInt64Range (a * b)
 
 /-- **Goal (`JitBranchless_FilterOkFlagMatchesSequential`)**:
-    When `JitBranchlessProgram::Filter` returns `true` (`noReachableFault = true`),
+    When branchless/stage tile filter returns `true` (`noReachableFault = true`),
     every output keep byte `outKeep[i]` equals `1` iff the row evaluates to SQL
     `TRUE` (and `0` for `FALSE` or `NULL`), matching scalar `BytecodeProgram`
     evaluation on every row `i < count`. -/
@@ -253,7 +254,7 @@ def JitBranchless_FilterOkFlagMatchesSequential.Goal : Prop :=
       (keepByte i != 0) = (evalRow i).inWhere
 
 /-- **Goal (`JitBranchless_FilterFirstMatchEarliestBeforeFault`)**:
-    In `JitBranchlessProgram::FilterFirstMatch`, if `matchMask` has its earliest
+    In short-circuit `FilterFirstMatch` (formerly `JitBranchlessProgram::FilterFirstMatch`), if `matchMask` has its earliest
     set bit at `m < count` and `faultMask` has no set bit at any index `j ≤ m`,
     returning `(true, m)` matches sequential short-circuit `LIMIT 1` / `EXISTS`
     even if a later row `j > m` would have raised a divide-by-zero or overflow fault. -/
