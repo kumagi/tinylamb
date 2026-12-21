@@ -356,6 +356,7 @@ class Memo {
   [[nodiscard]] bool InducedSubgraphConnected(uint64_t within) const;
   bool ClaimJoinEnumeration(GroupId group);
   [[nodiscard]] bool JoinEnumerationClaimed(GroupId group) const {
+    group = FindGroup(group);
     return group < join_enumerated_.size() && join_enumerated_[group] != 0;
   }
   [[nodiscard]] bool JoinGraphConnected() const;
@@ -446,9 +447,10 @@ class Memo {
   // (SES/TES + edge-local RelConflictRules). Uses
   // ExpressionRejectsNullsOnRelations when `rejects_null` is empty.
   [[nodiscard]] std::optional<std::vector<join_order::CdcEdge>>
-  GenerateCdcForRoot(
-      GroupId root, const std::vector<std::string>& scope_rels = {},
-      const join_order::NullRejectPredicate& rejects_null = {}) const;
+  GenerateCdcForRoot(GroupId root,
+                     const std::vector<std::string>& scope_rels = {},
+                     const join_order::NullRejectPredicate& rejects_null = {},
+                     std::vector<Expression>* out_preds = nullptr) const;
   // Builds a RelHyperGraph from real Memo::RelationRows, multi-relation
   // conjuncts, PK/UNIQUE edge selectivity estimates, EC deduplication, and
   // optional edge-local CD-C conflict rules.
@@ -546,6 +548,7 @@ class Memo {
   [[nodiscard]] static std::string GroupKey(
       const std::vector<std::string>& relations);
 
+  std::unordered_set<GroupId> logical_prop_in_progress_;
   std::deque<Group> groups_;
   std::vector<GroupId> group_parent_;
   std::vector<std::vector<GroupId>> use_list_;

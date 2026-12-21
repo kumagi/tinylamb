@@ -2789,4 +2789,262 @@ TEST(CascadesTest, MemoCdcEmitsNonTautologicalEdgeLocalConflictRules) {
   EXPECT_TRUE(res.root->right->rels.Test(2));
 }
 
+TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
+  // 1. Unbounded kLimit (limit_count=0, limit_offset=0) is NOT empty.
+  {
+    Memo m;
+    const Schema sa("a", {Column("x", ValueType::kInt64)});
+    m.SetTableSchemas({{"a", sa}});
+    const GroupId ga = m.Build({"a"});
+    const GroupId gl = m.EnsureDerivedGroup({"a"}, "unbounded_limit");
+    ASSERT_TRUE(m.TryAddExpression(
+                     gl, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                           .children = {ga},
+                                           .limit_count = 0,
+                                           .limit_offset = 0})
+                    .HasValue());
+    EXPECT_FALSE(m.Get(gl).logical_properties.is_empty);
+    EXPECT_FALSE(m.Get(gl).logical_properties.max_1_row);
+    EXPECT_FALSE(m.Get(gl).logical_properties.IsUniqueOn({"a.x"}));
+  }
+
+  // 2. Two-group property cycle (A <-> B) does not stack-overflow, and
+  // invalidation propagates through merged-away GroupIds.
+  {
+    Memo m;
+    const GroupId ga = m.Build({"a"});
+    const GroupId cyc_a = m.EnsureDerivedGroup({"a"}, "cyc_a");
+    const GroupId cyc_b = m.EnsureDerivedGroup({"a"}, "cyc_b");
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             cyc_a,
+             LogicalExpression{.operation = LogicalOperator::kRecursiveCte,
+                               .children = {cyc_b}})
+            .HasValue());
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             cyc_b,
+             LogicalExpression{.operation = LogicalOperator::kRecursiveCte,
+                               .children = {cyc_a}})
+            .HasValue());
+    m.Get(cyc_a).logical_properties_stale = true;
+    m.Get(cyc_b).logical_properties_stale = true;
+    m.EnsureLogicalProperties(cyc_a);
+    EXPECT_FALSE(m.Get(cyc_a).logical_properties_stale);
+
+    const GroupId d1 = m.EnsureDerivedGroup({"a"}, "inv_d1");
+    const GroupId d2 = m.EnsureDerivedGroup({"a"}, "inv_d2");
+    const GroupId parent = m.EnsureDerivedGroup({"a"}, "inv_parent");
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             d1, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {ga},
+                                   .predicate = EqExp("a.x", Value(1))})
+            .HasValue());
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             d2, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {ga},
+                                   .predicate = EqExp("a.x", Value(2))})
+            .HasValue());
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             parent, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                       .children = {d2},
+                                       .predicate = EqExp("a.y", Value(3))})
+            .HasValue());
+    m.EnsureLogicalProperties(parent);
+    const GroupId merged = m.MergeGroups(d1, d2);
+    EXPECT_EQ(merged, m.FindGroup(d2));
+    EXPECT_TRUE(m.ClaimJoinEnumeration(d2));
+    EXPECT_TRUE(m.JoinEnumerationClaimed(d1));
+  }
+
+  // 3. ConjunctsWithin(RelBitSet) works for relation indices >= 64.
+  {
+    std::vector<std::string> rels;
+    rels.reserve(70);
+    for (size_t i = 0; i < 70; ++i) {
+      rels.push_back("h" + std::to_string(i));
+    }
+    const Expression eq68 =
+        BinaryExpressionExp(ColumnValueExp("h68.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("h69.k"));
+    Memo m;
+    ASSERT_TRUE(m.TryBuild(rels, {{eq68, {"h68", "h69"}}}).HasValue());
+    const plan_ir::RelBitSet b68_69 = m.RelBits({"h68", "h69"});
+    EXPECT_EQ(m.ConjunctsWithin(b68_69).size(), 1U);
+    EXPECT_TRUE(m.ConjunctsWithin(uint64_t{0}).empty());
+  }
+
+  // 4. ValidateSubsetSchemaCompatible fails closed on missing ref, empty
+  // output_schema, NumericScale mismatch, and unregistered ColumnName mismatch.
+  {
+    Memo m;
+    Column s2("n", ValueType::kNumeric);
+    s2.SetNumericParameters(10, 2);
+    Column s4("n", ValueType::kNumeric);
+    s4.SetNumericParameters(10, 4);
+    const Schema sa("a", {s2});
+    const Schema sb("b", {s4});
+    m.SetTableSchemas({{"a", sa}, {"b", sb}});
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId no_ref = m.EnsureDerivedGroup({"a", "b"}, "no_ref");
+    EXPECT_FALSE(
+        m.TryAddExpression(
+             no_ref,
+             LogicalExpression{
+                 .operation = LogicalOperator::kProjection,
+                 .children = {ga},
+                 .target_list = {NamedExpression("n", ColumnValueExp("a.n"))},
+                 .output_schema = sa})
+            .HasValue());
+    const GroupId with_ref = m.EnsureDerivedGroup({"a", "b"}, "with_ref");
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             with_ref, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {ga, gb},
+                                         .output_schema = sa})
+            .HasValue());
+    EXPECT_FALSE(
+        m.TryAddExpression(
+             with_ref,
+             LogicalExpression{
+                 .operation = LogicalOperator::kProjection,
+                 .children = {ga},
+                 .target_list = {NamedExpression("n", ColumnValueExp("a.n"))}})
+            .HasValue());
+    EXPECT_FALSE(
+        m.TryAddExpression(
+             with_ref,
+             LogicalExpression{
+                 .operation = LogicalOperator::kProjection,
+                 .children = {gb},
+                 .target_list = {NamedExpression("n", ColumnValueExp("b.n"))},
+                 .output_schema = sb})
+            .HasValue());
+    const Schema sx("a", {Column("unreg_x", ValueType::kInt64)});
+    const Schema sy("a", {Column("unreg_y", ValueType::kInt64)});
+    const GroupId u_ref = m.EnsureDerivedGroup({"a", "b"}, "unreg_ref");
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             u_ref, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                      .children = {ga, gb},
+                                      .output_schema = sx})
+            .HasValue());
+    EXPECT_FALSE(
+        m.TryAddExpression(
+             u_ref,
+             LogicalExpression{.operation = LogicalOperator::kProjection,
+                               .children = {ga},
+                               .target_list = {NamedExpression(
+                                   "unreg_y", ColumnValueExp("a.unreg_y"))},
+                               .output_schema = sy})
+            .HasValue());
+  }
+
+  // 5. push_typed_ec merges all overlapping compatible classes transitively.
+  {
+    Memo m;
+    const Schema sa(
+        "a",
+        {Column("c1", ValueType::kInt64), Column("c2", ValueType::kInt64),
+         Column("c3", ValueType::kInt64), Column("c4", ValueType::kInt64)});
+    m.SetTableSchemas({{"a", sa}});
+    const GroupId ga = m.Build({"a"});
+    const GroupId sel = m.EnsureDerivedGroup({"a"}, "ec_trans");
+    const Expression p = CombineConjuncts(
+        {BinaryExpressionExp(ColumnValueExp("a.c1"), BinaryOperation::kEquals,
+                             ColumnValueExp("a.c2")),
+         BinaryExpressionExp(ColumnValueExp("a.c3"), BinaryOperation::kEquals,
+                             ColumnValueExp("a.c4")),
+         BinaryExpressionExp(ColumnValueExp("a.c2"), BinaryOperation::kEquals,
+                             ColumnValueExp("a.c3"))});
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {ga},
+                                    .predicate = p})
+            .HasValue());
+    const auto& tecs = m.Get(sel).logical_properties.typed_equivalence_classes;
+    ASSERT_EQ(tecs.size(), 1U);
+    EXPECT_EQ(tecs[0].columns.size(), 4U);
+  }
+
+  // 7 & 8. MergeGroups merges dg.filter into kg.filter and triggers congruence
+  // closure when moving dg's expression collides with a 3rd group g3.
+  {
+    Memo m;
+    const GroupId ga = m.Build({"a"});
+    const GroupId kg = m.EnsureDerivedGroup({"a"}, "mg_ctx");
+    const GroupId dg = m.EnsureDerivedGroup({"a"}, "mg_ctx_d");
+    const GroupId g3 = m.EnsureDerivedGroup({"a"}, "mg_ctx_3");
+    const GroupId g4 = m.EnsureDerivedGroup({"a"}, "mg_ctx_4");
+    m.Get(g3).tag = "mg_ctx";
+    m.Get(g4).tag = "mg_ctx";
+    const Expression nn =
+        UnaryExpressionExp(ColumnValueExp("a.k"), UnaryOperation::kIsNotNull);
+    ASSERT_TRUE(m.MergeScanFilter(dg, nn));
+    ASSERT_TRUE(m.MergeScanFilter(g3, nn));
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             kg, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {ga},
+                                   .predicate = EqExp("a.x", Value(10))})
+            .HasValue());
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             dg, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {ga},
+                                   .predicate = EqExp("a.y", Value(20))})
+            .HasValue());
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             g3, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {ga},
+                                   .predicate = EqExp("a.y", Value(20))})
+            .HasValue());
+    ASSERT_TRUE(
+        m.TryAddExpression(
+             g4, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {ga},
+                                   .predicate = EqExp("a.y", Value(20))})
+            .HasValue());
+    const GroupId merged = m.MergeGroups(kg, dg);
+    EXPECT_TRUE(m.Get(merged).logical_properties.IsNotNull("a.k"));
+    EXPECT_EQ(m.FindGroup(g3), merged);
+    EXPECT_NE(m.FindGroup(g4), merged);
+  }
+
+  // 9. Fingerprint distinguishes NestedColumns in output_schema.
+  {
+    Column arr_i("c", ValueType::kArray);
+    ASSERT_EQ(arr_i.SetNestedColumns({Column("", ValueType::kInt64)}),
+              Status::kSuccess);
+    Column arr_s("c", ValueType::kArray);
+    ASSERT_EQ(arr_s.SetNestedColumns({Column("", ValueType::kVarChar)}),
+              Status::kSuccess);
+    LogicalExpression e_i{.operation = LogicalOperator::kValues,
+                          .output_schema = Schema("t", {arr_i})};
+    LogicalExpression e_s{.operation = LogicalOperator::kValues,
+                          .output_schema = Schema("t", {arr_s})};
+    EXPECT_NE(e_i.Fingerprint(), e_s.Fingerprint());
+  }
+
+  // 11. max_memo_exprs hit in TryEnsureGroup returns error (no empty group).
+  {
+    Memo m;
+    m.SetTotalExpressionCap(2);
+    const auto res = m.TryBuild({"a", "b"});
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_TRUE(m.LimitReached());
+  }
+
+  // 12. JoinKind::kNullAwareAnti code is 3 (distinct from kAnti / 1).
+  EXPECT_EQ(static_cast<uint8_t>(JoinKind::kNullAwareAnti), uint8_t{3});
+}
+
 }  // namespace tinylamb::cascades

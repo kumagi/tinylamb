@@ -516,7 +516,11 @@ void Memo::InvalidateLogicalPropertyDependents(GroupId g) {
   }
   std::vector<GroupId> pending;
   for (;;) {
-    for (GroupId dep : groups_[g].logical_property_dependents) {
+    for (GroupId raw_dep : groups_[g].logical_property_dependents) {
+      if (raw_dep >= groups_.size()) {
+        continue;
+      }
+      const GroupId dep = FindGroupCompress(raw_dep);
       if (dep < groups_.size() && !groups_[dep].logical_properties_stale) {
         groups_[dep].logical_properties_stale = true;
         pending.push_back(dep);
@@ -580,6 +584,35 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     return;
   }
   group = FindGroupCompress(group);
+  if (logical_prop_in_progress_.contains(group)) {
+    return;
+  }
+  struct InProgressGuard {
+    std::unordered_set<GroupId>& set;
+    GroupId id;
+    ~InProgressGuard() { set.erase(id); }
+  };
+  logical_prop_in_progress_.insert(group);
+  InProgressGuard guard{logical_prop_in_progress_, group};
+  // Resolve stale children BEFORE clearing `logical_properties_stale` or
+  // starting derivation (skipping any child already on the active stack so
+  // cycles never overflow).
+  std::vector<GroupId> stale_children;
+  for (const LE& e : groups_[group].expressions) {
+    for (GroupId raw_ch : e.children) {
+      if (raw_ch >= groups_.size()) {
+        continue;
+      }
+      const GroupId ch = FindGroupCompress(raw_ch);
+      if (ch != group && !logical_prop_in_progress_.contains(ch) &&
+          groups_[ch].logical_properties_stale && !Has(stale_children, ch)) {
+        stale_children.push_back(ch);
+      }
+    }
+  }
+  for (GroupId ch : stale_children) {
+    EnsureLogicalProperties(ch);
+  }
   Group& grp = groups_[group];
   LogicalProperties& props = grp.logical_properties;
   const auto& prev_cnt = grp.logical_properties_expression_count;
@@ -588,6 +621,9 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   if (!rebuild && prev_cnt == grp.expressions.size()) {
     return;
   }
+  // Clear stale flag before deriving so any re-entrant invalidation flips it
+  // back to true instead of being overwritten at exit.
+  grp.logical_properties_stale = false;
   const LogicalProperties prev_props = props;
   StrSet seen_ec, seen_ck, seen_nck, seen_fd;
   if (rebuild) {
@@ -672,44 +708,49 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         }
       }
     }
+    rg::sort(fd.determinant_ids);
+    rg::sort(fd.dependent_ids);
     props.functional_dependencies.push_back(std::move(fd));
   };
   const auto push_typed_ec = [&](const TypedEquivalenceClass& incoming) {
     if (incoming.columns.size() < 2) {
       return;
     }
+    // Check all overlapping classes first (fail closed if ANY overlap has
+    // mismatched type/signedness/collation/scale), then merge all compatible
+    // overlapping classes in one pass to preserve transitivity.
+    std::vector<TypedEquivalenceClass> kept;
+    kept.reserve(props.typed_equivalence_classes.size() + 1);
+    TypedEquivalenceClass merged = incoming;
     for (auto& ex : props.typed_equivalence_classes) {
       const bool overlaps = rg::any_of(
-          incoming.columns,
+          merged.columns,
           [&](const std::string& col) { return Has(ex.columns, col); });
       if (!overlaps) {
+        kept.push_back(std::move(ex));
         continue;
       }
-      if (ex.type != incoming.type || ex.is_unsigned != incoming.is_unsigned ||
-          ex.collation != incoming.collation ||
-          ex.numeric_scale != incoming.numeric_scale ||
-          ex.observed_float_zero_unsafe ||
-          incoming.observed_float_zero_unsafe) {
+      if (ex.type != merged.type || ex.is_unsigned != merged.is_unsigned ||
+          ex.collation != merged.collation ||
+          ex.numeric_scale != merged.numeric_scale ||
+          ex.observed_float_zero_unsafe || merged.observed_float_zero_unsafe) {
         return;
       }
-      for (const std::string& c : incoming.columns) {
-        if (!Has(ex.columns, c)) {
-          ex.columns.push_back(c);
+      for (const std::string& c : ex.columns) {
+        if (!Has(merged.columns, c)) {
+          merged.columns.push_back(c);
         }
       }
-      for (plan_ir::ColumnId id : incoming.column_ids) {
-        if (!Has(ex.column_ids, id)) {
-          ex.column_ids.push_back(id);
+      for (plan_ir::ColumnId id : ex.column_ids) {
+        if (!Has(merged.column_ids, id)) {
+          merged.column_ids.push_back(id);
         }
       }
-      rg::sort(ex.columns);
-      rg::sort(ex.column_ids);
-      return;
     }
-    TypedEquivalenceClass copy = incoming;
-    rg::sort(copy.columns);
-    rg::sort(copy.column_ids);
-    props.typed_equivalence_classes.push_back(std::move(copy));
+    rg::sort(merged.columns);
+    rg::sort(merged.column_ids);
+    kept.push_back(std::move(merged));
+    props.typed_equivalence_classes = std::move(kept);
   };
   const auto push_ec = [&](StrSet s) {
     if (s.size() < 2) {
@@ -833,7 +874,8 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             const Column* meta = resolve_col_meta(col);
             if (meta != nullptr && (meta->Type() != cv.type ||
                                     meta->IsUnsigned() != cv.IsUnsigned() ||
-                                    meta->GetCollation() != cv.Collation())) {
+                                    meta->GetCollation() != cv.Collation() ||
+                                    meta->GetCollation() != 0)) {
               return;
             }
             if (meta == nullptr && !table_schemas_.empty()) {
@@ -842,7 +884,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             const bool is_neg_zero =
                 cv.type == VT::kDouble && (cv.value.double_value == 0.0 ||
                                            std::isnan(cv.value.double_value));
-            if (is_neg_zero) {
+            if (is_neg_zero || cv.Collation() != 0) {
               return;
             }
             mark_constant(col.ToString(), rule_detail::ExpressionIdentity(ve));
@@ -865,12 +907,6 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   for (size_t idx = first; idx < grp.expressions.size(); ++idx) {
     const LE& e = grp.expressions[idx];
     const LO op = e.operation;
-    for (GroupId ch : e.children) {
-      if (ch < groups_.size() && ch != group &&
-          groups_[ch].logical_properties_stale) {
-        EnsureLogicalProperties(ch);
-      }
-    }
     if (op == LO::kScan) {
       const auto it = table_schemas_.find(e.table);
       const Schema* sc = e.output_schema.ColumnCount() != 0 ? &e.output_schema
@@ -940,13 +976,20 @@ void Memo::DeriveLogicalProperties(GroupId group) {
           if (t.expression && t.expression->Type() == TT::kConstantValue &&
               !ContainsParameterSlot(t.expression) &&
               !t.expression->AsConstantValue().GetValue().IsNull()) {
-            const std::string out =
-                i < e.output_schema.ColumnCount()
-                    ? e.output_schema.GetColumn(i).Name().ToString()
-                    : t.name;
-            if (!out.empty()) {
-              mark_constant(out, rule_detail::ExpressionIdentity(t.expression));
-              mark_not_null(out);
+            const Value& cv = t.expression->AsConstantValue().GetValue();
+            const bool unsafe_double =
+                cv.type == VT::kDouble && (cv.value.double_value == 0.0 ||
+                                           std::isnan(cv.value.double_value));
+            if (!unsafe_double && cv.Collation() == 0) {
+              const std::string out =
+                  i < e.output_schema.ColumnCount()
+                      ? e.output_schema.GetColumn(i).Name().ToString()
+                      : t.name;
+              if (!out.empty()) {
+                mark_constant(out,
+                              rule_detail::ExpressionIdentity(t.expression));
+                mark_not_null(out);
+              }
             }
           }
           continue;
@@ -1011,14 +1054,17 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     } else if (op == LO::kAggregation) {
       if (e.grouping_sets.empty() && e.partition_by.empty()) {
         props.max_1_row = true;
-        props.min_1_row = true;
-        props.is_empty = false;
+        if (!rule_detail::HasPred(e)) {
+          props.min_1_row = true;
+        }
       } else if (!e.grouping_sets.empty() &&
                  rg::all_of(e.grouping_sets, IsCol)) {
         if (!e.children.empty() && e.children[0] < groups_.size()) {
           const auto& cp = groups_[e.children[0]].logical_properties;
           props.is_empty |= cp.is_empty;
-          props.min_1_row |= cp.min_1_row;
+          if (!rule_detail::HasPred(e)) {
+            props.min_1_row |= cp.min_1_row;
+          }
           props.free_variables.insert(cp.free_variables.begin(),
                                       cp.free_variables.end());
         }
@@ -1077,12 +1123,11 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     } else if (op == LO::kDummyScan) {
       props.max_1_row = true;
       props.min_1_row = true;
-      props.is_empty = false;
     } else if (op == LO::kValues) {
       const size_t nrows = e.ValuesRows().size();
-      props.max_1_row = nrows <= 1;
-      props.min_1_row = nrows >= 1;
-      props.is_empty = (nrows == 0);
+      props.max_1_row |= nrows <= 1;
+      props.min_1_row |= nrows >= 1;
+      props.is_empty |= (nrows == 0);
     } else if (op == LO::kUnnest) {
       // Unnest can multiply or drop rows; preserve only free_variables.
       if (!e.children.empty() && e.children[0] < groups_.size()) {
@@ -1208,11 +1253,6 @@ void Memo::DeriveLogicalProperties(GroupId group) {
                      LO::kWindow, LO::kSample)) {
       props.max_1_row |= OneOf(op, LO::kLimit, LO::kTopN) &&
                          e.limit_count == 1 && !e.with_ties;
-      if (OneOf(op, LO::kLimit, LO::kTopN) && e.limit_count == 0 &&
-          e.limit_offset == 0 && op == LO::kLimit) {
-        props.is_empty = true;
-        props.max_1_row = true;
-      }
       if (!e.children.empty() && e.children[0] < groups_.size()) {
         const auto& cp = groups_[e.children[0]].logical_properties;
         copy_cks(cp);
@@ -1224,6 +1264,12 @@ void Memo::DeriveLogicalProperties(GroupId group) {
         if (OneOf(op, LO::kSort, LO::kDistinct, LO::kWindow)) {
           props.min_1_row |= cp.min_1_row;
         }
+      }
+      if (OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && e.children.size() > 1 &&
+          e.children[1] < groups_.size()) {
+        const auto& rp = groups_[e.children[1]].logical_properties;
+        props.free_variables.insert(rp.free_variables.begin(),
+                                    rp.free_variables.end());
       }
       if (op == LO::kSelection && e.predicate) {
         apply_filter(*e.predicate);
@@ -1307,7 +1353,8 @@ void Memo::DeriveLogicalProperties(GroupId group) {
             }
             const Column* rc = FindCol(table_schemas_, rcol.schema, rcol.name);
             return !rc || (rc->Type() == cv.type &&
-                           rc->IsUnsigned() == cv.IsUnsigned());
+                           rc->IsUnsigned() == cv.IsUnsigned() &&
+                           rc->GetCollation() == 0);
           }
           return IsCol(other) && !ColOf(other).schema.empty() &&
                  Has(lr, ColOf(other).schema) &&
@@ -1338,7 +1385,6 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     }
   }
   grp.logical_properties_expression_count = grp.expressions.size();
-  grp.logical_properties_stale = false;
   if (!(props == prev_props)) {
     props.version = prev_props.version + 1;
     InvalidateLogicalPropertyDependents(group);
@@ -1943,13 +1989,20 @@ void SearchEngine::Explore(GroupId root) {
       }
     }
     ++pops;
-    const GroupId g = queue.front();
+    const GroupId raw_g = queue.front();
     queue.pop_front();
-    queued.erase(g);
+    queued.erase(raw_g);
+    const GroupId g = memo_.FindGroup(raw_g);
     std::unordered_set<GroupId> dirty;
-    if (auto it = dirty_children_.find(g); it != dirty_children_.end()) {
+    if (auto it = dirty_children_.find(raw_g); it != dirty_children_.end()) {
       dirty = std::move(it->second);
       dirty_children_.erase(it);
+    }
+    if (g != raw_g) {
+      if (auto it = dirty_children_.find(g); it != dirty_children_.end()) {
+        dirty.insert(it->second.begin(), it->second.end());
+        dirty_children_.erase(it);
+      }
     }
     ExploreGroup(g, enqueue, dirty.empty() ? nullptr : &dirty);
     for (GroupId inv : memo_.DrainInvalidatedGroups()) {
@@ -1959,7 +2012,12 @@ void SearchEngine::Explore(GroupId root) {
       if (inv < group_card_.size()) {
         group_card_[inv].reset();
       }
-      next_expression_[memo_.FindGroup(inv)] = 0;
+      const GroupId cinv = memo_.FindGroup(inv);
+      if (cinv != inv) {
+        next_expression_.erase(inv);
+        dirty_children_.erase(inv);
+      }
+      next_expression_[cinv] = 0;
     }
     for (GroupId t : memo_.DrainTouchedGroups()) {
       const GroupId ct = memo_.FindGroup(t);
@@ -1999,6 +2057,7 @@ void SearchEngine::Explore(GroupId root) {
 void SearchEngine::ExploreGroup(GroupId g,
                                 const std::function<void(GroupId)>& enqueue,
                                 const std::unordered_set<GroupId>* dirty) {
+  g = memo_.FindGroup(g);
   const auto& all = rules_->Rules();
   const auto apply = [&](const LE& e) -> bool {
     const bool claimed =
@@ -2503,7 +2562,7 @@ std::optional<double> LookupExternalCardinalityOverride(
   }
   if (has_join) {
     if (const auto hit = lookup(
-            LO::kJoin, format_preds(memo.ConjunctsWithin(mg.relation_mask)))) {
+            LO::kJoin, format_preds(memo.ConjunctsWithin(mg.rel_bits)))) {
       return hit;
     }
   }
@@ -3128,6 +3187,8 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
       if (info.fallback_reason.empty()) {
         if (memo_.JoinEnumerationDegraded()) {
           info.fallback_reason = "join_enumeration_degraded";
+        } else if (memo_.LimitReached()) {
+          info.fallback_reason = "memo_limit_reached";
         } else if (memo_.Degraded()) {
           info.fallback_reason = "memo_degraded";
         }

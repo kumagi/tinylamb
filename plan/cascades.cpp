@@ -1264,9 +1264,7 @@ std::string LogicalExpression::Fingerprint() const {
     }
   }
   if (output_schema.ColumnCount() > 0) {
-    out << "#sc:" << output_schema.ColumnCount() << ':';
-    for (size_t i = 0; i < output_schema.ColumnCount(); ++i) {
-      const auto& col = output_schema.GetColumn(i);
+    auto append_col = [&](auto&& self, const Column& col) -> void {
       out.Str(col.Name().ToString())
           << ':' << static_cast<int>(col.Type()) << ':'
           << static_cast<int>(col.GetConstraint().ctype) << ':'
@@ -1277,7 +1275,24 @@ std::string LogicalExpression::Fingerprint() const {
           << static_cast<int>(col.NumericScale()) << ':' << col.IsVector()
           << ':' << col.VectorDimension() << ':' << col.MaxLength() << ':'
           << col.IsBool() << ':'
-          << static_cast<int>(col.GetDeclaredNumericKind()) << ';';
+          << static_cast<int>(col.GetDeclaredNumericKind());
+      const auto def = col.DefaultValue();
+      out << ':' << def.has_value();
+      if (def.has_value()) {
+        out << ':';
+        out.Val(*def);
+      }
+      const auto& nested = col.NestedColumns();
+      out << ":n=" << nested.size() << '[';
+      for (const Column& ch : nested) {
+        self(self, ch);
+      }
+      out << "];";
+    };
+    (out << "#sc:").Str(output_schema.Name())
+        << ':' << output_schema.ColumnCount() << ':';
+    for (size_t i = 0; i < output_schema.ColumnCount(); ++i) {
+      append_col(append_col, output_schema.GetColumn(i));
     }
   }
   if (!correlated_columns.empty()) {
@@ -1437,7 +1452,8 @@ std::optional<plan_ir::ColumnId> Memo::ResolveColumnId(
 
 bool Memo::ValidateSubsetSchemaCompatible(const Group& tgt,
                                           const LE& expr) const {
-  // Find an established schema on `tgt` (if any prior expression fixed one).
+  // Fail closed unless an established output schema exists on `tgt` and `expr`
+  // provides an explicit, fully compatible output_schema.
   const Schema* ref = nullptr;
   for (const LE& existing : tgt.expressions) {
     if (existing.output_schema.ColumnCount() > 0) {
@@ -1445,32 +1461,47 @@ bool Memo::ValidateSubsetSchemaCompatible(const Group& tgt,
       break;
     }
   }
-  if (ref == nullptr) {
-    return true;
+  if (ref == nullptr || expr.output_schema.ColumnCount() == 0 ||
+      expr.output_schema.ColumnCount() != ref->ColumnCount()) {
+    return false;
   }
-  if (expr.output_schema.ColumnCount() > 0) {
-    if (expr.output_schema.ColumnCount() != ref->ColumnCount()) {
+  auto cols_compatible = [&](auto&& self, const Column& a,
+                             const Column& b) -> bool {
+    if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
+        a.GetCollation() != b.GetCollation() ||
+        a.NumericScale() != b.NumericScale() || a.IsVector() != b.IsVector() ||
+        a.VectorDimension() != b.VectorDimension()) {
       return false;
     }
-    for (size_t i = 0; i < ref->ColumnCount(); ++i) {
-      const Column& a = ref->GetColumn(i);
-      const Column& b = expr.output_schema.GetColumn(i);
-      if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
-          a.GetCollation() != b.GetCollation()) {
-        return false;
-      }
-      const auto ida = ResolveColumnId(a.Name(), &tgt.relations);
-      const auto idb = ResolveColumnId(b.Name(), &tgt.relations);
-      if (ida.has_value() && idb.has_value() && *ida != *idb) {
+    const auto& na = a.NestedColumns();
+    const auto& nb = b.NestedColumns();
+    if (na.size() != nb.size()) {
+      return false;
+    }
+    for (size_t k = 0; k < na.size(); ++k) {
+      if (!self(self, na[k], nb[k])) {
         return false;
       }
     }
     return true;
+  };
+  for (size_t i = 0; i < ref->ColumnCount(); ++i) {
+    const Column& a = ref->GetColumn(i);
+    const Column& b = expr.output_schema.GetColumn(i);
+    if (!cols_compatible(cols_compatible, a, b)) {
+      return false;
+    }
+    const auto ida = ResolveColumnId(a.Name(), &tgt.relations);
+    const auto idb = ResolveColumnId(b.Name(), &tgt.relations);
+    if (ida.has_value() && idb.has_value()) {
+      if (*ida != *idb) {
+        return false;
+      }
+    } else if (a.Name() != b.Name()) {
+      return false;
+    }
   }
-  if (!expr.target_list.empty()) {
-    return expr.target_list.size() == ref->ColumnCount();
-  }
-  return false;
+  return true;
 }
 
 StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
@@ -1812,6 +1843,10 @@ bool Memo::InducedSubgraphConnected(uint64_t within) const {
       join_order::detail::Mask64ToRelBitSet(within));
 }
 bool Memo::ClaimJoinEnumeration(GroupId g) {
+  if (g >= groups_.size()) {
+    return false;
+  }
+  g = FindGroupCompress(g);
   if (join_enumerated_.size() < groups_.size()) {
     join_enumerated_.resize(groups_.size());
   }
@@ -1917,6 +1952,7 @@ Memo::ExprKey Memo::MakeCongruenceKey(const Group& group,
   AppendLen(k, group.filter ? ExpressionIdentity(group.filter) : std::string());
   k.push_back(group.sample_barrier ? '1' : '0');
   k.push_back(group.branch_local ? '1' : '0');
+  k.push_back(group.preserves_base_cardinality ? '1' : '0');
   k.push_back('|');
   k.append(fp);
   return ExprKey{.hash = Fnv1a64(k), .key = std::move(k)};
@@ -2027,43 +2063,58 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
     group_parent_[drop] = keep;
     Group& kg = groups_[keep];
     Group& dg = groups_[drop];
-    // Preserve conservative flags if merged groups carried them.
-    kg.sample_barrier |= dg.sample_barrier;
-    kg.branch_local |= dg.branch_local;
-    // Meet proven LogicalProperties monotonically.
-    auto& kp = kg.logical_properties;
-    const auto& dp = dg.logical_properties;
-    kp.max_1_row |= dp.max_1_row;
-    kp.min_1_row |= dp.min_1_row;
-    kp.is_empty |= dp.is_empty;
-    kp.not_null_columns.insert(dp.not_null_columns.begin(),
-                               dp.not_null_columns.end());
-    kp.not_null_column_ids.insert(dp.not_null_column_ids.begin(),
-                                  dp.not_null_column_ids.end());
-    kp.constant_columns.insert(dp.constant_columns.begin(),
-                               dp.constant_columns.end());
-    kp.constant_column_ids.insert(dp.constant_column_ids.begin(),
-                                  dp.constant_column_ids.end());
-    for (const auto& [ck, cv] : dp.constant_value_keys) {
-      kp.constant_value_keys.try_emplace(ck, cv);
-    }
-    for (const auto& k : dp.candidate_keys) {
-      if (!Has(kp.candidate_keys, k)) {
-        kp.candidate_keys.push_back(k);
+    // Erase `kg`'s old global_congruence_ keys before updating flags/filter
+    // so no stale context keys survive in the congruence table.
+    const bool new_sample = kg.sample_barrier || dg.sample_barrier;
+    const bool new_branch = kg.branch_local || dg.branch_local;
+    const bool new_preserves =
+        kg.preserves_base_cardinality && dg.preserves_base_cardinality;
+    Expr merged_filter = kg.filter;
+    bool filter_changed = false;
+    if (dg.filter) {
+      const Expr next = CanonicalizeConjuncts(
+          kg.filter ? BinaryExpressionExp(kg.filter, BO::kAnd, dg.filter)
+                    : dg.filter);
+      if (!SameExpr(kg.filter, next)) {
+        merged_filter = next;
+        filter_changed = true;
       }
     }
-    for (const auto& k : dp.nullable_candidate_keys) {
-      if (!Has(kp.nullable_candidate_keys, k)) {
-        kp.nullable_candidate_keys.push_back(k);
+    const bool ctx_changed =
+        (new_sample != kg.sample_barrier) || (new_branch != kg.branch_local) ||
+        (new_preserves != kg.preserves_base_cardinality) || filter_changed;
+    if (ctx_changed) {
+      for (const LE& ke : kg.expressions) {
+        const ExprKey old_ck =
+            MakeCongruenceKey(kg, CanonicalExprFingerprint(ke));
+        if (auto it = global_congruence_.find(old_ck);
+            it != global_congruence_.end() && FindGroup(it->second) == keep) {
+          global_congruence_.erase(it);
+        }
       }
-    }
-    for (const auto& fd : dp.functional_dependencies) {
-      if (!Has(kp.functional_dependencies, fd)) {
-        kp.functional_dependencies.push_back(fd);
+      kg.sample_barrier = new_sample;
+      kg.branch_local = new_branch;
+      kg.preserves_base_cardinality = new_preserves;
+      if (filter_changed) {
+        kg.filter = std::move(merged_filter);
+        ++kg.filter_version;
+      }
+      for (const LE& ke : kg.expressions) {
+        const ExprKey new_ck =
+            MakeCongruenceKey(kg, CanonicalExprFingerprint(ke));
+        auto [cit, ins] = global_congruence_.emplace(new_ck, keep);
+        if (!ins) {
+          const GroupId other = FindGroupCompress(cit->second);
+          cit->second = other;
+          if (other != keep && other < groups_.size()) {
+            pending.emplace_back(other, keep);
+          }
+        }
       }
     }
     // Move drop's expressions into keep, canonicalizing children and removing
-    // self-loops (`child == keep`).
+    // self-loops (`child == keep`). Always erase `dg`'s old congruence key
+    // instead of rewriting it under `dg`'s old tag/filter/flags.
     std::vector<LE> moved;
     moved.swap(dg.expressions.expressions_);
     for (LE& oe : moved) {
@@ -2073,7 +2124,7 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       if (auto it = global_congruence_.find(ock);
           it != global_congruence_.end() &&
           (FindGroup(it->second) == drop || FindGroup(it->second) == keep)) {
-        it->second = keep;
+        global_congruence_.erase(it);
       }
       bool self_loop = false;
       for (GroupId& ch : oe.children) {
@@ -2102,7 +2153,11 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       const ExprKey ck = MakeCongruenceKey(kg, fp);
       auto [cit, ins] = global_congruence_.emplace(ck, keep);
       if (!ins) {
-        cit->second = keep;
+        const GroupId other = FindGroupCompress(cit->second);
+        cit->second = other;
+        if (other != keep && other < groups_.size()) {
+          pending.emplace_back(other, keep);
+        }
       }
       kg.expressions.PushBack(std::move(oe));
     }
@@ -2154,9 +2209,10 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return FindGroupCompress(it->second);
   }
-  if (!CheckMemoLimits(/*adding_group=*/true)) {
+  if (!CheckMemoLimits(/*adding_group=*/true) ||
+      !CheckMemoLimits(/*adding_group=*/false)) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "memo group limit or deadline exceeded");
+                       "memo limit or deadline exceeded");
   }
   ASSIGN_OR_RETURN(plan_ir::RelBitSet, bits, TryRelBits(rels));
   const uint64_t compat_mask = ToCompatMask64(bits);
@@ -2169,16 +2225,24 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
                           .relation_mask = compat_mask});
   if (rels.size() == 1) {
     groups_.back().filter = ScanFilterFor(groups_.back());
-    RETURN_IF_FAIL(
-        TryAddExpression(id, LE{.operation = LO::kScan, .table = rels.front()})
-            .GetStatus());
+    ASSIGN_OR_RETURN(bool, added,
+                     TryAddExpression(id, LE{.operation = LO::kScan,
+                                             .table = rels.front()}));
+    if (!added && (limit_reached_ || degraded_)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "memo expression limit or deadline exceeded");
+    }
     return FindGroupCompress(id);
   }
   auto [l, r] =
       ChooseSplit(*this, rels, rels.size() > kMaxJoinEnumerationRelations);
   ASSIGN_OR_RETURN(GroupId, lg, TryEnsureGroup(std::move(l)));
   ASSIGN_OR_RETURN(GroupId, rg_, TryEnsureGroup(std::move(r)));
-  RETURN_IF_FAIL(TryAddExpression(id, NewJoin(lg, rg_)).GetStatus());
+  ASSIGN_OR_RETURN(bool, added, TryAddExpression(id, NewJoin(lg, rg_)));
+  if (!added && (limit_reached_ || degraded_)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "memo expression limit or deadline exceeded");
+  }
   return FindGroupCompress(id);
 }
 GroupId Memo::EnsureGroup(StrVec relations) {
@@ -2541,7 +2605,8 @@ double EstimateEdgeSelectivity(const Memo& m, const Expr& pred, double lhs_rows,
 
 std::optional<std::vector<join_order::CdcEdge>> Memo::GenerateCdcForRoot(
     GroupId root, const StrVec& scope_rels,
-    const join_order::NullRejectPredicate& rejects_null) const {
+    const join_order::NullRejectPredicate& rejects_null,
+    std::vector<Expr>* out_preds) const {
   if (root >= groups_.size()) {
     return std::nullopt;
   }
@@ -2646,7 +2711,11 @@ std::optional<std::vector<join_order::CdcEdge>> Memo::GenerateCdcForRoot(
              ExpressionRejectsNullsOnRelations(preds[pred_id], nulled_names);
     };
   }
-  return join_order::GenerateCdc(*cdc_root, effective_reject);
+  auto res = join_order::GenerateCdc(*cdc_root, effective_reject);
+  if (res.has_value() && out_preds != nullptr) {
+    *out_preds = std::move(preds);
+  }
+  return res;
 }
 
 join_order::RelHyperGraph Memo::BuildRelHyperGraph(
@@ -2713,7 +2782,10 @@ join_order::RelHyperGraph Memo::BuildRelHyperGraph(
     plan_ir::RelBitSet right = loc.Difference(left);
     double lrows = hg.base_rows[first];
     double rrows = 1.0;
-    right.ForEachBit([&](size_t b) { rrows *= hg.base_rows[b]; });
+    right.ForEachBit([&](size_t b) {
+      const double next = rrows * hg.base_rows[b];
+      rrows = std::isfinite(next) ? next : std::numeric_limits<double>::max();
+    });
     join_order::RelHyperEdge he;
     he.left = std::move(left);
     he.right = std::move(right);
@@ -2865,10 +2937,31 @@ bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
 
 void EmitJoinTreeIterative(
     Memo& m, GroupId root_group, const StrVec& rels,
-    const std::shared_ptr<join_order::RelDpJoinNode>& root_node) {
+    const std::shared_ptr<join_order::RelDpJoinNode>& root_node,
+    const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
+    const std::vector<Expr>* cdc_preds = nullptr) {
   if (!root_node || !root_node->left || !root_node->right) {
     return;
   }
+  auto resolve_non_inner_pred = [&](const plan_ir::RelBitSet& lhs,
+                                    const plan_ir::RelBitSet& rhs,
+                                    JoinKind kind) -> Expr {
+    if (cdc_edges == nullptr || cdc_preds == nullptr) {
+      return {};
+    }
+    std::vector<Expr> matched;
+    for (const join_order::CdcEdge& ce : *cdc_edges) {
+      if (ce.kind != kind || ce.pred_id >= cdc_preds->size() ||
+          !(*cdc_preds)[ce.pred_id]) {
+        continue;
+      }
+      if (ce.left.IsSubsetOf(lhs) && ce.right.IsSubsetOf(rhs)) {
+        matched.push_back((*cdc_preds)[ce.pred_id]);
+      }
+    }
+    return matched.empty() ? Expr{}
+                           : CanonicalizeConjuncts(CombineConjuncts(matched));
+  };
   struct Frame {
     std::shared_ptr<join_order::RelDpJoinNode> node;
     GroupId target{kInvalidGroup};
@@ -2901,24 +2994,38 @@ void EmitJoinTreeIterative(
       m.AddExpression(f.target, m.NewJoin(lg, rg_));
       m.AddExpression(f.target, m.NewJoin(rg_, lg));
     } else if (f.node->kind == JoinKind::kLeftOuter) {
-      const Expr on = m.JoinConditionFor(m.Get(lg), m.Get(rg_));
+      const Expr on = resolve_non_inner_pred(f.node->left->rels,
+                                             f.node->right->rels, f.node->kind);
       m.AddExpression(f.target, Memo::NewOuterJoin(lg, rg_, on, 0));
     } else if (f.node->kind == JoinKind::kRightOuter) {
-      const Expr on = m.JoinConditionFor(m.Get(lg), m.Get(rg_));
+      const Expr on = resolve_non_inner_pred(f.node->left->rels,
+                                             f.node->right->rels, f.node->kind);
       m.AddExpression(f.target, Memo::NewOuterJoin(lg, rg_, on, 1));
     } else if (f.node->kind == JoinKind::kFullOuter) {
-      const Expr on = m.JoinConditionFor(m.Get(lg), m.Get(rg_));
+      const Expr on = resolve_non_inner_pred(f.node->left->rels,
+                                             f.node->right->rels, f.node->kind);
       m.AddExpression(f.target, Memo::NewOuterJoin(lg, rg_, on, 2));
       m.AddExpression(f.target, Memo::NewOuterJoin(rg_, lg, on, 2));
     } else if (f.node->kind == JoinKind::kSemi) {
-      const Expr on = m.JoinConditionFor(m.Get(lg), m.Get(rg_));
+      const Expr on = resolve_non_inner_pred(f.node->left->rels,
+                                             f.node->right->rels, f.node->kind);
       m.AddExpression(f.target, MakeBin(LO::kSemiJoin, lg, rg_, on));
     } else if (f.node->kind == JoinKind::kAnti ||
                f.node->kind == JoinKind::kNullAwareAnti) {
-      const Expr on = m.JoinConditionFor(m.Get(lg), m.Get(rg_));
+      const Expr on = resolve_non_inner_pred(f.node->left->rels,
+                                             f.node->right->rels, f.node->kind);
+      const uint8_t anti_jt =
+          f.node->kind == JoinKind::kAnti
+              ? uint8_t{0}
+              : static_cast<uint8_t>(JoinKind::kNullAwareAnti);
       m.AddExpression(f.target,
-                      MakeBin(LO::kAntiJoin, lg, rg_, on, {}, {},
-                              f.node->kind == JoinKind::kAnti ? 0 : 1));
+                      MakeBin(LO::kAntiJoin, lg, rg_, on, {}, {}, anti_jt));
+    } else if (f.node->kind == JoinKind::kMark ||
+               f.node->kind == JoinKind::kSingle) {
+      const Expr on = resolve_non_inner_pred(f.node->left->rels,
+                                             f.node->right->rels, f.node->kind);
+      m.AddExpression(f.target, MakeBin(LO::kJoin, lg, rg_, on, {}, {},
+                                        static_cast<uint8_t>(f.node->kind)));
     }
     if (f.node->right->left && f.node->right->right) {
       stack.push_back(Frame{.node = f.node->right, .target = rg_});
@@ -3026,7 +3133,8 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     return;
   }
 
-  const auto cdc_edges = m.GenerateCdcForRoot(g, rels);
+  std::vector<Expr> cdc_preds;
+  const auto cdc_edges = m.GenerateCdcForRoot(g, rels, {}, &cdc_preds);
   const bool has_non_inner_or_rules =
       cdc_edges.has_value() &&
       rg::any_of(*cdc_edges, [](const join_order::CdcEdge& ce) {
@@ -3096,7 +3204,8 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   if (res.truncated || res.deadline_exceeded) {
     m.MarkJoinEnumerationDegraded();
   }
-  EmitJoinTreeIterative(m, g, rels, res.root);
+  EmitJoinTreeIterative(m, g, rels, res.root, active_cdc,
+                        active_cdc != nullptr ? &cdc_preds : nullptr);
   commute();
 }
 
