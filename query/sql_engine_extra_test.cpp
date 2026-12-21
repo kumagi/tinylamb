@@ -4764,10 +4764,11 @@ TEST_F(SqlEngineExtraTest,
   // 1. Unfiltered stale kScan (10 -> 500).
   (void)check_feedback("SELECT id FROM corr_stale", 500U, true);
 
-  // 2. Filtered kScan: correlated hit (~1 -> 100) and correlated zero (~1 ->
-  // 0).
+  // 2. Filtered kScan: correlated hit (FORMAT is outside IsSafeForSampleEval,
+  // so stats-v8 cannot collapse it to exact 100 before feedback) and correlated
+  // zero (>0 -> 0).
   const std::string scan_hit_sql =
-      "SELECT id FROM corr_a WHERE a = 7 AND b = 7";
+      "SELECT id FROM corr_a WHERE a = 7 AND FORMAT('%d', b) = '7'";
   const ExplainMetrics scan_hit_before =
       check_feedback(scan_hit_sql, 100U, true);
   const std::string scan_analyze =
