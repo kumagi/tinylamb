@@ -1580,13 +1580,23 @@ TEST_F(SelectRewritesTest, WindowHaloAndOuterFetchTiesSqlParity) {
                     "ORDER BY l.score DESC LIMIT 3")}) {
     auto fast = run_with_env("TINYLAMB_DISABLE_OUTER_FETCH_TIES", false, sql);
     auto ref = run_with_env("TINYLAMB_DISABLE_OUTER_FETCH_TIES", true, sql);
-    if (sql.find("l.id ASC") == std::string::npos) {
-      auto row_less = [](const Row& a, const Row& b) {
-        return a.ToString() < b.ToString();
-      };
-      std::ranges::sort(fast, row_less);
-      std::ranges::sort(ref, row_less);
+    // oft_r.id is non-unique and r.tag is not in ORDER BY, so tie order among
+    // rows sharing (l.score, l.id) depends on join algorithm (HashJoin reverses
+    // equal-key chains; MergeJoin keeps scan order). Assert exact ORDER BY key
+    // sequence plus multiset row equality.
+    ASSERT_EQ(fast.size(), ref.size()) << sql;
+    if (sql.find("l.id ASC") != std::string::npos) {
+      for (size_t i = 0; i < fast.size(); ++i) {
+        EXPECT_EQ(Row({fast[i][0], fast[i][1]}).ToString(),
+                  Row({ref[i][0], ref[i][1]}).ToString())
+            << sql << " row=" << i;
+      }
     }
+    auto row_less = [](const Row& a, const Row& b) {
+      return a.ToString() < b.ToString();
+    };
+    std::ranges::sort(fast, row_less);
+    std::ranges::sort(ref, row_less);
     EXPECT_EQ(fast, ref) << sql;
   }
 }
