@@ -13440,6 +13440,40 @@ TEST(PipelineP3bTest, NativeTemporalWindowInMemoryAndForcedSpill) {
     EXPECT_EQ(actual[0][1], Value(int64_t{1}));
     EXPECT_EQ(actual[1][1], Value(int64_t{2}));
     EXPECT_EQ(actual[2][1], Value(int64_t{1}));
+
+    // Negative INTERVAL offsets (months, days, nanos) must fail closed across
+    // native kInterval, IntervalExpression, and legacy kVarChar literals.
+    const std::vector<Expression> bad_offsets{
+        ConstantValueExp(Value::Interval({-1, 0, 0})),
+        ConstantValueExp(Value::Interval({0, -1, 0})),
+        ConstantValueExp(Value::Interval({0, 0, -1})),
+        std::make_shared<IntervalExpression>(-2, "day"),
+        ConstantValueExp(Value(IntervalValue{0, -1, 0}.ToString())),
+    };
+    for (size_t i = 0; i < bad_offsets.size(); ++i) {
+      SCOPED_TRACE(i);
+      auto bad = std::make_shared<WindowFunctionCallExpression>();
+      bad->function = "COUNT";
+      bad->args = {ColumnValueExp("*")};
+      bad->order_by = {WindowOrderTerm{.expression = ColumnValueExp("d"),
+                                       .ascending = true}};
+      bad->has_frame = true;
+      bad->frame_unit = WindowFrameUnit::kRange;
+      bad->frame_start =
+          WindowFrameBound{.type = WindowFrameBoundType::kOffsetPreceding,
+                           .offset = bad_offsets[i]};
+      bad->frame_end = WindowFrameBound{
+          .type = WindowFrameBoundType::kCurrentRow, .offset = nullptr};
+      auto bad_sink = std::make_shared<OocWindowSink>(
+          d_in, d_out, std::vector<NamedExpression>{{"cnt", bad}}, false, true,
+          64ULL << 10);
+      Status bad_st;
+      (void)ExecuteSink(d_out, {Row({Value::DateFromDays(10)})}, bad_sink,
+                        &bad_st, nullptr, &ro);
+      EXPECT_EQ(bad_st.GetCode(), StatusCode::kInvalidArgument);
+      EXPECT_NE(bad_st.GetMessage().find("non-negative"), std::string::npos)
+          << bad_st.GetMessage();
+    }
   }
   ASSERT_SUCCESS(ro.Abort());
 }

@@ -790,10 +790,20 @@ StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
   if (!bound.offset) {
     return StatusError(SC::kInvalidArgument, "RANGE offset must be numeric");
   }
-  if (bound.offset->Type() == TypeTag::kIntervalExp) {
+  auto make_interval =
+      [&](const IntervalValue& iv) -> StatusOr<RangeBoundSpec> {
+    if (iv.months < 0 || iv.days < 0 || iv.nanos < 0) {
+      return StatusError(SC::kInvalidArgument,
+                         "Window frame interval offset for PRECEDING or "
+                         "FOLLOWING must be non-negative");
+    }
     spec.is_interval = true;
-    spec.interval = bound.offset->AsIntervalExpression().GetIntervalValue();
+    spec.interval = iv;
     return spec;
+  };
+  if (bound.offset->Type() == TypeTag::kIntervalExp) {
+    return make_interval(
+        bound.offset->AsIntervalExpression().GetIntervalValue());
   }
   if (bound.offset->Type() != TypeTag::kConstantValue &&
       !IsStaticScalarExpr(bound.offset)) {
@@ -802,17 +812,13 @@ StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
   }
   ASSIGN_OR_RETURN(Value, off_val, EvalStaticWindowExpr(bound.offset, txn));
   if (off_val.type == VT::kInterval) {
-    spec.is_interval = true;
-    spec.interval = off_val.AsInterval();
-    return spec;
+    return make_interval(off_val.AsInterval());
   }
   if (off_val.type == VT::kVarChar) {
     if (StatusOr<IntervalValue> interval =
             IntervalValue::TryParse(off_val.value.varchar_value);
         interval.HasValue()) {
-      spec.is_interval = true;
-      spec.interval = interval.MoveValue();
-      return spec;
+      return make_interval(interval.Value());
     }
   }
   RETURN_IF_FAIL(
