@@ -183,6 +183,10 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `0b75f5d9` 条件式とフィルタの真偽判定 | 7,004 | 58 | 1,883 | 13 |
 | `23482ac3` 動的 IN | 7,006 | 48 | 1,115 | 14 |
 | `b95ebcdd` 区間木の同順位と EXCLUDE | 7,007 | 47 | 1,301 | 11 |
+| `5c6df189` NULL の比較と NULLIF | 7,008 | 43 | 1,047 | 11 |
+| `fc78f652` AND・OR の真偽値検査 | 7,010 | 90 | 3,294 | 8 |
+
+LLVM 有効・無効で NULL 束縛を含む HighProgram は各 225 件成功。真偽値検査後は LLVM 有効で HighProgram・BatchExpression・JIT の計 362 件、無効で HighProgram・BatchExpression の計 229 件が成功した。
 
 LLVM 有効・無効で動的 IN を含む HighProgram は各 224 件、EXCLUDE を含む窓の試験は各 16 件成功。除外後の各行の寄与回数を [LN-14](78-verification.md) に追加し、Lean の 16,265 宣言を監査した。
 
