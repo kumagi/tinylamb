@@ -4497,4 +4497,34 @@ TEST_F(OptimizerTest, OptionalLimitCountPreservesZeroVsUnbounded) {
   }
 }
 
+TEST_F(OptimizerTest, AliasedDistinctOrderByResolvesRootOrderingRequirement) {
+  QueryData q{
+      {"Sc1"},
+      nullptr,
+      {NamedExpression("__in_k", ColumnValueExp(ColumnName("Sc1", "c1")))}};
+  q.distinct_ = true;
+  q.order_expressions_ = {ColumnValueExp(ColumnName("Sc1", "c1"))};
+  q.order_ascending_ = {true};
+  q.order_nulls_first_ = {std::nullopt};
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  ASSERT_EQ(plan->GetSchema().ColumnCount(), 1U);
+  EXPECT_EQ(plan->GetSchema().GetColumn(0).Name().name, "__in_k");
+  EXPECT_TRUE(
+      plan->IsOrderedBy({ColumnValueExp(ColumnName("", "__in_k"))}, {true}));
+
+  Executor ex = plan->EmitExecutor(ctx);
+  Row row;
+  std::vector<int64_t> values;
+  while (ex->Next(&row, nullptr)) {
+    values.push_back(row[0].value.int_value);
+  }
+  EXPECT_FALSE(values.empty());
+  EXPECT_TRUE(std::is_sorted(values.begin(), values.end()));
+  EXPECT_EQ(std::adjacent_find(values.begin(), values.end()), values.end());
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

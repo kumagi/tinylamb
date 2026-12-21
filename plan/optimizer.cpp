@@ -5250,12 +5250,24 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   props.wait_for_write_intent = q.wait_for_write_intent_;
   props.access_method = opts.access_method;
   if (valid_ord) {
+    // Match kSort/kTopN's normalized output names (e.g. SELECT key AS __in_k
+    // ORDER BY key) so root ordering_required and the Sort enforcer resolve
+    // against the root output schema instead of a renamed source column.
+    const Exprs norm_order =
+        has_agg ? Exprs{} : NormalizeOrdering(eff_order, proj_items);
+    const Exprs& prop_order =
+        (!has_agg && norm_order.size() == q.order_expressions_.size())
+            ? norm_order
+            : q.order_expressions_;
     Cols ordering;
     std::vector<Str> sort_collations;
-    for (const Expr& ord : q.order_expressions_) {
-      const ExpressionBase* key = CollationOfExpression(ord) != Collation::kNone
-                                      ? plan_detail::UnwrapCollateKey(ord)
-                                      : ord.get();
+    for (size_t oi = 0; oi < q.order_expressions_.size(); ++oi) {
+      const Expr& ord = q.order_expressions_[oi];
+      const Expr& prop_ord = prop_order[oi];
+      const ExpressionBase* key =
+          CollationOfExpression(prop_ord) != Collation::kNone
+              ? plan_detail::UnwrapCollateKey(prop_ord)
+              : prop_ord.get();
       if (key == nullptr || key->Type() != TT::kColumnValue) {
         break;
       }
