@@ -63,8 +63,11 @@ and removed).
   `SublimeSketch` collection).
 - `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `pax_chunk/`, `fuzz/` —
   native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
-  under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 3` persistent
-  columnar files with `DirGroupMeta` directory groups, mmap `MmapReadContext`
+  under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 4` persistent
+  columnar files (`kTlcsMagic = "TLCS0001"` unchanged; supports 8B `kTime` in
+  integer-like paths and 8B/12B SoA `kTimestamp`/`kDatetime` under
+  `kFor`/`kZstdNumeric`, while `kInterval` stays on heap via
+  `kNotImplemented`) with `DirGroupMeta` directory groups, mmap `MmapReadContext`
   / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
   defaulting `allow_zero_copy_cache = true` — callers should read via
   `.Column(i)` rather than direct `.columns[i]`; `PaxChunk::Scheme` 11 core

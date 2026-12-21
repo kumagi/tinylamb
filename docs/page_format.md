@@ -33,13 +33,13 @@ temporary file + `fsync` + `rename` with the following layout:
 
 | Section | Fields | Purpose |
 |---------|--------|---------|
-| Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 5), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appends the out-of-line blob store directory string before the trailing CRC32C; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
+| Header | In order: `magic` (8 bytes, `TLSMCKP1`), `version` (u32, 6), `replay_start_lsn` (u64), `max_committed_txn_id` (u64), `has_blocks_flag` (u32), `target_blocks_gen` (u64), `has_lsm_flag` (u32), `target_lsm_gen` (u64) | Snapshot identity, WAL replay anchor, transaction-ID high-water mark, and presence/generation of the blocks and LSM sidecar files (v5 appended the out-of-line blob store directory string before the trailing CRC32C; v6 bumps for native `TIMESTAMP`/`DATETIME`/`TIME`/`INTERVAL` `ValueType`s and retires the `DecodeLegacyTable` catalog fallback per ADR-0011; `<db>.blob.<segment_id>` stores 16 KiB-target chunk frames with native-endian magic `0x46424C54` / `"TLBF"` v1, native-endian header fields, and per-frame CRC32C) |
 | Pages | `max_pid`, `free_range_count` followed by coalesced `[lo, hi]` free ID ranges, then `[chunk_count > 0 ... 0]` streaming page batches encoding `kDiskBackedSlotTag` (referencing `<dbname>.blocks` for gen 0 or `<dbname>.blocks.<gen>` for `gen > 0` via `{disk_offset (u64), disk_length (u32)}`), `kColumnarStubSlotTag`, or inline row-page state | Committed state of all live and evicted `RowPage` blocks bounded by chunk batching without holding a full-DB snapshot vector in RAM |
 | Trees | `num_trees` followed by per-tree `(tree_id, storage_mode)` switching between one compacted `<dbname>.lsm` (gen 0) / `<dbname>.lsm.<gen>` (`gen > 0`) disk run (`kLsmTreeStorageDisk = 1`: `entry_count`, `blk_count`, `LsmRunBlockMeta[]`) and inline entries (`kLsmTreeStorageInline = 0`: `nentries`, `(lsn, key, val)[]`) | Compacted committed state of all LSM-Tree indexes and catalog trees (incremental checkpointing tracks per-tree dirty state since the previous checkpoint and skips re-merging unmodified disk runs) |
 | Footer | `crc32c` | Whole-payload standard CRC-32C (`Crc32C`: initial and final XOR `0xffffffff`) |
 
 The header is 52 bytes; integers are written in native byte order. Older
-versions are rejected with `Status::kCorrupt`. In v5 blob segments
+versions are rejected with `Status::kCorrupt`. In v5+ blob segments
 (`<db>.blob.<segment_id>`), all frame header fields (`magic` `0x46424C54` /
 `"TLBF"`, `chunk_no`, `payload_length`), the trailing frame `crc32c`, and the
 embedded blob directory integers likewise use host/native endianness
@@ -95,14 +95,17 @@ and then starts WAL replay at `scan_start = std::max(anchor_lsn, log_start)`.
 `crc_data` と `crc_footer`（計 8 バイト）を `footer_size` の直前に付与していた（英語原文: historical PAX chunks wrote `format_version = 2` by default, appending `crc_data` and `crc_footer`）。
 これらは `Crc32cOf`（初期値 `0xffffffff`、**最終 XOR なし**の生の Castagnoli レジスタ値、標準 CRC-32C のビット反転）を使っていた。スナップショット側の `Crc32C` 規約とは異なる点に注意（`TINYLAMB_NO_CRC` 設定時は `format_version = 1`）。`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` が生のレジスタ規約を固定している。
 
-## TLCS v3 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
+## TLCS v4 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
 
-`<db>.db.tlcs.<first_pid>` uses magic `TLCS0001` and `kFormatVersion = 3`. The
+`<db>.db.tlcs.<first_pid>` uses magic `TLCS0001` and `kFormatVersion = 4`. The
 trailing `0001` in the magic is a historical label; the authoritative format
-version is the `version` field in the header. `TlcsFile::Open` accepts v3 and
-rejects older versions, including v2, per ADR 0011:
+version is the `version` field in the header. `TlcsFile::Open` accepts v4 and
+rejects older versions, including v3 and v2, per ADR 0011 (a version-mismatched
+`.tlcs` file is never deleted when the table's page chain contains
+`RowPage::IsColumnarStub()` pages or cannot be scanned completely; it fails
+closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
 
-- **Fixed 72-byte Header (offset `0`)**: magic (`8B`), `version = 3`,
+- **Fixed 72-byte Header (offset `0`)**: magic (`8B`), `version = 4`,
   `flags = 0`, `layout_generation`, `first_pid`, `total_rows`, `block_count`,
   `column_count`, `meta_dir_offset`, `meta_dir_length`, `meta_dir_crc32c`,
   and `hdr_crc32c`.
@@ -116,9 +119,23 @@ rejects older versions, including v2, per ADR 0011:
   legacy/fallback writer tags `kRawDouble` (3), `kVarChar` (4),
   `kTemporalText` (5), `kVarCharFrontDict` (6), `kBitPackedFor` (7),
   `kXorDouble` (8), `kVarCharPhraseTable` (9), `kZstdVarChar` (10), and
-  `kZstdNumeric` (11); plus `kConstNull` (0), which the writer never emits
-  (all-NULL INT64/DATE blocks use `kFor` with `for_width = 0`) and is retained
-  as a default `ColumnMeta` sentinel and v3 reader-compatible tag. Each batch
+  `kZstdNumeric` (11); plus `kConstNull` (0) for empty blocks and all-NULL
+  non-integer blocks including `TIMESTAMP`/`DATETIME` (all-NULL
+  `INT64`/`DATE`/`TIME` blocks use `kFor` with `for_width = 0`).
+  Native `kTime` (8-byte `int64_t` nanoseconds in `[0, 86'400'000'000'000)`)
+  uses the integer-like encodings (no new `PaxChunk::Scheme`) and validates
+  every non-NULL decoded value on read (`kCorrupt` on out-of-range). Native
+  `kTimestamp` and `kDatetime` encode non-empty blocks as a structure-of-arrays
+  (SoA) stream of `n` little-endian `int64_t` `seconds` followed by `n`
+  little-endian `uint32_t` `nanos` when any non-NULL row has `nanos != 0`
+  (`sub = 12`, else `sub = 8` omitting the nanos plane; `0` in NULL slots),
+  stored either raw under `kFor` (`for_width = sub`, `for_base = 0`) or
+  compressed under `kZstdNumeric` (inner tag `kFor`, `sub` in `{8, 12}`);
+  dictionaries are rejected for `kTimestamp`/`kDatetime`, and decoders validate
+  `TimestampValue::IsValid()` and zero `reserved` on every row. Native
+  `kInterval` (like `kNumeric`, `kArray`, `kStruct`, and `VECTOR`) is not
+  compacted to TLCS and returns `Status::kNotImplemented` (heap `RowPage`
+  storage). `kTemporalText` (5) remains for `STRING` columns. Each batch
   is followed by an aligned `DirGroup` containing
   `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
@@ -130,12 +147,10 @@ rejects older versions, including v2, per ADR 0011:
   `last_pid`, `min_pid`, `max_pid`, `pids_monotonic`), and serialized column
   statistics, allowing large tables to open with `O(N / 128)` directory index
   metadata in RAM and fault `DirGroup` slices through a bounded LRU cache.
-- **Column Synopsis Trailer (v3, at the end of the compact meta directory)**:
+- **Column Synopsis Trailer (at the end of the compact meta directory)**:
   for each column, `has_null`, `is_monotonic`, `is_unique_nonnull`,
   `is_identity_1_to_n` (one byte each, 0/1) followed by `min_int` and `max_int`
-  (`int64_t` each). The reader gates this trailer on the header version
-  (`version >= 3`), but `Open` currently accepts only v3, so every readable
-  file carries it.
+  (`int64_t` each). Every v4 file carries this trailer.
 
 For narrow TLCS dictionaries, every non-NULL row must reference an existing
 entry. The NULL bitmap permits a sentinel code on a NULL row. PAX Dict and
@@ -212,9 +227,9 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   omitted). Each chunk is `<= 256 KiB`
   and total sample bytes are `<= 1 MiB` across at most 8 chunks.
 - **Embedded `.tlcs` directory stats (`TLCSST08`, `0x544C435353543038`)**:
-  self-versioned inside `serialized_column_stats` (`TlcsFile::kFormatVersion`
-  stays `3` until the `U3` bump; `DecodeTlcsStats` returns `std::nullopt` on
-  mismatch so `TableStatistics::Update` falls back to scanning): `magic`
+  self-versioned inside `serialized_column_stats` (`DecodeTlcsStats` returns
+  `std::nullopt` on mismatch so `TableStatistics::Update` falls back to
+  scanning): `magic`
   (`u64`), `flags` (`u8`: bit 0 `is_measured`, bit 1 `has_fds`, bit 2
   `has_sample`), `column_count` (`u32`), `column_count` × `TLSTCOL8`, optional
   `{fd_len: u32, TLSTFD08 bytes}`, and optional `{sample_chunks: u16 (1..8),

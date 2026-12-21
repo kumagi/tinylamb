@@ -19,8 +19,13 @@ waiting on an outer one.
     `database/database.cpp`, serializing `.vsplit` split-vector file
     publication per database during `WriteCheckpoint`),
     `TransactionContext::cache_mutex_` (per-context table/index/stats cache
-    guard in `database/transaction_context.hpp`), and
-    `Database::stats_freshness_mu_` (with `stats_freshness_cv_`, in
+    guard in `database/transaction_context.hpp`),
+    `Database::shared_stats_cache_mu_` (in `database/database.hpp`, guarding the
+    byte-bounded `shared_stats_cache_lru_` / `shared_stats_cache_index_` /
+    `shared_stats_cache_bytes_` LRU; strict leaf lock held only for in-memory
+    lookup/splice/insert/evict/clear, never across `statistics_` reads,
+    `stats_freshness_mu_`, or any catalog, page, index, or transaction lock),
+    and `Database::stats_freshness_mu_` (with `stats_freshness_cv_`, in
     `database/database.hpp`, guarding `stats_freshness_` and
     `next_auto_analyze_token_`): leaf locks with respect to
     `CheckpointManager::checkpoint_mu_`, `catalog_mu_`,
