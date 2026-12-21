@@ -10,6 +10,7 @@
 #include "common/set_operation.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -578,7 +579,8 @@ Expr SubUnmatchedAggs(const Expr& e) {
   }
   const auto& b = Bin(rb);
   const BO op = b.Op();
-  if (!IsComparison(op) || !IsConst(b.Left()) || !IsConst(b.Right())) {
+  if (!IsComparison(op) || !IsNonParamConstant(b.Left()) ||
+      !IsNonParamConstant(b.Right())) {
     return rb;
   }
   const Value &lv = Val(b.Left()), &rv = Val(b.Right());
@@ -586,10 +588,34 @@ Expr SubUnmatchedAggs(const Expr& e) {
       lv.type != VT::kInt64) {
     return rb;
   }
-  int64_t l = lv.value.int_value, r = rv.value.int_value;
+  const bool lu = lv.IsUnsigned(), ru = rv.IsUnsigned();
+  int cmp = 0;
+  if (lu && ru) {
+    const auto l = static_cast<uint64_t>(lv.value.int_value);
+    const auto r = static_cast<uint64_t>(rv.value.int_value);
+    cmp = l < r ? -1 : (l > r ? 1 : 0);
+  } else if (lu) {
+    const auto l = static_cast<uint64_t>(lv.value.int_value);
+    const int64_t r = rv.value.int_value;
+    cmp = r < 0 ? 1
+                : (l < static_cast<uint64_t>(r)
+                       ? -1
+                       : (l > static_cast<uint64_t>(r) ? 1 : 0));
+  } else if (ru) {
+    const int64_t l = lv.value.int_value;
+    const auto r = static_cast<uint64_t>(rv.value.int_value);
+    cmp = l < 0 ? -1
+                : (static_cast<uint64_t>(l) < r
+                       ? -1
+                       : (static_cast<uint64_t>(l) > r ? 1 : 0));
+  } else {
+    const int64_t l = lv.value.int_value, r = rv.value.int_value;
+    cmp = l < r ? -1 : (l > r ? 1 : 0);
+  }
   return ConstantValueExp(Value(
-      l == r ? In(op, BO::kEquals, BO::kLessThanEquals, BO::kGreaterThanEquals)
-      : l < r
+      cmp == 0
+          ? In(op, BO::kEquals, BO::kLessThanEquals, BO::kGreaterThanEquals)
+      : cmp < 0
           ? In(op, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals)
           : In(op, BO::kNotEquals, BO::kGreaterThan, BO::kGreaterThanEquals)));
 }
@@ -656,9 +682,12 @@ bool HavingRejectsNullsOnPaddedSide(const Stmt& st, const vector<Rel>* rels,
   }
   const StrSet synth{"__unmatched_having__"};
   return rg::any_of(SplitConjuncts(nh), [&](const Expr& conj) {
+    if (ContainsParameterSlot(conj)) {
+      return false;
+    }
     Expr p = SubUnmatchedAggs(conj);
-    return p && (IsConst(p) ? (Val(p).IsNull() || !Val(p).Truthy())
-                            : CheckNullPolarity(p, synth, true));
+    return p && (IsNonParamConstant(p) ? (Val(p).IsNull() || !Val(p).Truthy())
+                                       : CheckNullPolarity(p, synth, true));
   });
 }
 
@@ -1976,29 +2005,68 @@ void CollectOrDisjuncts(const Expr& e, ExprVec* out) {
   out->push_back(e);
 }
 
-bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
+bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& ctes, Txn& ctx,
                                      size_t* seq, StrSet* used) {
-  if (st == nullptr || !st->WhereClause() || st->Sources().empty()) {
+  if (st == nullptr || !st->WhereClause() || st->Sources().empty() ||
+      st->ForUpdate()) {
     return false;
   }
+  // Appending a derived source would leak `__or_exists_k` into bare `SELECT *`.
+  if (rg::any_of(st->SelectList(), [](const NE& item) {
+        return IsStarColumn(item.expression) &&
+               Col(item.expression).schema.empty();
+      })) {
+    return false;
+  }
+  const auto is_cte = [&](SV name) {
+    return rg::any_of(ctes, [&](const Str& cn) { return IdEq(cn, name); });
+  };
+  struct BoundRel {
+    Str eff_lower;
+    Str eff_name;
+    std::shared_ptr<Table> table;
+  };
+  vector<BoundRel> outer_rels;
+  StrSet outer_seen;
+  bool outer_all_resolved = true;
   for (const Src& s : st->Sources()) {
-    if (s.join_type != JoinType::kCross && s.join_type != JoinType::kInner) {
+    if ((s.join_type != JoinType::kCross && s.join_type != JoinType::kInner) ||
+        s.from_nested_join || !s.using_columns.empty()) {
       return false;
     }
-  }
-  StrSet outer_names;
-  vector<std::shared_ptr<Table>> outer_tables;
-  for (const Src& s : st->Sources()) {
-    if (!s.table.empty()) {
-      outer_names.insert(AsciiToLower(s.table));
+    // Only the exposed (effective) name is in scope when a source is aliased.
+    const Str eff = SourceEffectiveName(s);
+    const Str eff_lo = AsciiToLower(eff);
+    if (eff_lo.empty() || !outer_seen.insert(eff_lo).second) {
+      return false;
+    }
+    std::shared_ptr<Table> tbl;
+    if (!s.table.empty() && !s.query && !s.unnest && !is_cte(s.table)) {
       if (auto t = ctx.GetTable(s.table); t.HasValue() && t.Value()) {
-        outer_tables.push_back(t.MoveValue());
+        tbl = t.MoveValue();
       }
     }
-    if (!s.alias.empty()) {
-      outer_names.insert(AsciiToLower(s.alias));
+    if (tbl == nullptr) {
+      outer_all_resolved = false;
     }
+    outer_rels.push_back(BoundRel{eff_lo, eff, std::move(tbl)});
   }
+  const auto key_compatible = [](const Column& a, const Column& b) {
+    if (a.Type() != b.Type() || a.IsUnsigned() != b.IsUnsigned() ||
+        a.IsBool() != b.IsBool() || a.IsInterval() || b.IsInterval() ||
+        a.IsVector() || b.IsVector() ||
+        a.GetTextDomain() != b.GetTextDomain() ||
+        a.GetCollation() != b.GetCollation()) {
+      return false;
+    }
+    if (a.Type() == VT::kVarChar &&
+        (static_cast<Collation>(a.GetCollation()) != Collation::kNone ||
+         a.GetTextDomain() == TextDomain::kTimestamp)) {
+      return false;
+    }
+    return In(a.Type(), VT::kInt64, VT::kDouble, VT::kNumeric, VT::kDate,
+              VT::kVarChar, VT::kBytes);
+  };
 
   ExprVec conjs = SplitConjuncts(st->WhereClause());
   ExprVec new_conjs;
@@ -2035,10 +2103,12 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
       }
       const Stmt& sub = *qe.Query();
       if (!sub.WithQueries().empty() || !sub.UnionAll().empty() ||
-          sub.Having() || sub.Qualify() || sub.Offset() != 0 ||
-          (sub.HasLimit() && sub.Limit() <= 0) || sub.Sources().empty() ||
-          !sub.WhereClause() ||
+          sub.GetSetOperationTree() != nullptr || sub.Having() ||
+          sub.Qualify() || sub.IsGroupAll() || sub.IsGroupByAll() ||
+          sub.Offset() != 0 || (sub.HasLimit() && sub.Limit() <= 0) ||
+          sub.Sources().empty() || !sub.WhereClause() ||
           relational_detail::ContainsQuery(sub.WhereClause()) ||
+          rd::StatementContainsVolatileFunction(sub) ||
           (sub.GroupBy().empty() &&
            rg::any_of(sub.SelectList(), [](const NE& item) {
              return item.expression && rd::ContainsAggregate(item.expression);
@@ -2046,11 +2116,13 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
         all_ok = false;
         break;
       }
-      StrSet inner_names;
-      vector<std::shared_ptr<Table>> inner_tables;
+      vector<BoundRel> inner_rels;
+      StrSet inner_seen;
       ExprVec sub_conjs = SplitConjuncts(sub.WhereClause());
       for (const Src& isrc : sub.Sources()) {
         if (isrc.table.empty() || isrc.query || isrc.unnest || isrc.sample ||
+            isrc.is_lateral || isrc.from_nested_join ||
+            !isrc.using_columns.empty() || is_cte(isrc.table) ||
             (isrc.join_type != JoinType::kCross &&
              isrc.join_type != JoinType::kInner) ||
             (isrc.join_condition &&
@@ -2058,16 +2130,21 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
           all_ok = false;
           break;
         }
-        inner_names.insert(AsciiToLower(isrc.table));
-        if (!isrc.alias.empty()) {
-          inner_names.insert(AsciiToLower(isrc.alias));
-        }
-        if (auto t = ctx.GetTable(isrc.table); t.HasValue() && t.Value()) {
-          inner_tables.push_back(t.MoveValue());
-        } else {
+        // Track only the effective (aliased) name so self-joins like
+        // `FROM t WHERE EXISTS (SELECT 1 FROM t AS t2 WHERE t2.k = t.k)` do
+        // not mask the outer `t`.
+        const Str eff = SourceEffectiveName(isrc);
+        const Str eff_lo = AsciiToLower(eff);
+        if (eff_lo.empty() || !inner_seen.insert(eff_lo).second) {
           all_ok = false;
           break;
         }
+        auto t = ctx.GetTable(isrc.table);
+        if (!t.HasValue() || !t.Value()) {
+          all_ok = false;
+          break;
+        }
+        inner_rels.push_back(BoundRel{eff_lo, eff, t.MoveValue()});
         if (isrc.join_condition) {
           for (Expr& jc : SplitConjuncts(isrc.join_condition)) {
             sub_conjs.push_back(std::move(jc));
@@ -2077,26 +2154,96 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
       if (!all_ok) {
         break;
       }
-      auto is_outer_col = [&](const ColumnName& c) {
+      enum class ColScope : uint8_t { kUnknown, kInner, kOuter };
+      struct ResolvedCol {
+        ColScope scope{ColScope::kUnknown};
+        const Column* def{nullptr};
+        ColumnName name{};
+      };
+      const auto resolve_in =
+          [](const vector<BoundRel>& rels, const ColumnName& c,
+             bool* matched_qual) -> std::pair<const BoundRel*, const Column*> {
+        *matched_qual = false;
         if (!c.schema.empty()) {
           const Str lo = AsciiToLower(c.schema);
-          return outer_names.contains(lo) && !inner_names.contains(lo);
-        }
-        if (c.name.empty() || c.name == "*") {
-          return false;
-        }
-        for (const auto& t : inner_tables) {
-          if (t->GetSchema().Offset(ColumnName("", c.name)) >= 0) {
-            return false;
+          for (const BoundRel& r : rels) {
+            if (r.eff_lower != lo) {
+              continue;
+            }
+            *matched_qual = true;
+            if (r.table == nullptr) {
+              return {nullptr, nullptr};
+            }
+            const int off = r.table->GetSchema().Offset(ColumnName("", c.name));
+            if (off < 0) {
+              return {nullptr, nullptr};
+            }
+            return {&r,
+                    &r.table->GetSchema().GetColumn(static_cast<size_t>(off))};
           }
+          return {nullptr, nullptr};
         }
-        for (const auto& t : outer_tables) {
-          if (t->GetSchema().Offset(ColumnName("", c.name)) >= 0) {
-            return true;
+        const BoundRel* hit_rel = nullptr;
+        const Column* hit_col = nullptr;
+        for (const BoundRel& r : rels) {
+          if (r.table == nullptr) {
+            continue;
           }
+          const int off = r.table->GetSchema().Offset(ColumnName("", c.name));
+          if (off < 0) {
+            continue;
+          }
+          if (hit_rel != nullptr) {
+            *matched_qual = true;  // Ambiguous bare column.
+            return {nullptr, nullptr};
+          }
+          hit_rel = &r;
+          hit_col = &r.table->GetSchema().GetColumn(static_cast<size_t>(off));
         }
-        return false;
+        return {hit_rel, hit_col};
       };
+      const auto resolve_col = [&](const ColumnName& c) -> ResolvedCol {
+        if (c.name.empty() || c.name == "*") {
+          return {};
+        }
+        bool in_qual = false;
+        if (auto [ir, ic] = resolve_in(inner_rels, c, &in_qual);
+            ic != nullptr) {
+          return {ColScope::kInner, ic,
+                  ColumnName(ir->eff_name, ic->Name().name)};
+        }
+        if (in_qual) {
+          return {};
+        }
+        if (c.schema.empty() && !outer_all_resolved) {
+          return {};
+        }
+        bool out_qual = false;
+        if (auto [or_, oc] = resolve_in(outer_rels, c, &out_qual);
+            oc != nullptr) {
+          return {ColScope::kOuter, oc,
+                  ColumnName(or_->eff_name, oc->Name().name)};
+        }
+        return {};
+      };
+      for (const Expr& gk : sub.GroupBy()) {
+        if (!gk || rd::ContainsQuery(gk)) {
+          all_ok = false;
+          break;
+        }
+        for (const ColumnName& c : gk->TouchedColumns()) {
+          if (resolve_col(c).scope != ColScope::kInner) {
+            all_ok = false;
+            break;
+          }
+        }
+        if (!all_ok) {
+          break;
+        }
+      }
+      if (!all_ok) {
+        break;
+      }
 
       BranchInfo bi;
       bi.sub = &sub;
@@ -2105,10 +2252,17 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
       for (const Expr& sc : sub_conjs) {
         bool touches_outer = false;
         for (const ColumnName& c : sc->TouchedColumns()) {
-          if (is_outer_col(c)) {
-            touches_outer = true;
+          const ColScope scope = resolve_col(c).scope;
+          if (scope == ColScope::kUnknown) {
+            all_ok = false;
             break;
           }
+          if (scope == ColScope::kOuter) {
+            touches_outer = true;
+          }
+        }
+        if (!all_ok) {
+          break;
         }
         if (!touches_outer) {
           bi.inner_conjs.push_back(sc);
@@ -2126,15 +2280,19 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
           all_ok = false;
           break;
         }
-        const ColumnName& lc = bin.Left()->AsColumnValue().GetColumnName();
-        const ColumnName& rc = bin.Right()->AsColumnValue().GetColumnName();
-        const bool l_out = is_outer_col(lc);
-        const bool r_out = is_outer_col(rc);
-        if (l_out == r_out) {
+        const ResolvedCol lr =
+            resolve_col(bin.Left()->AsColumnValue().GetColumnName());
+        const ResolvedCol rr =
+            resolve_col(bin.Right()->AsColumnValue().GetColumnName());
+        const bool l_out = lr.scope == ColScope::kOuter;
+        const bool r_out = rr.scope == ColScope::kOuter;
+        if (lr.scope == ColScope::kUnknown || rr.scope == ColScope::kUnknown ||
+            l_out == r_out || lr.def == nullptr || rr.def == nullptr ||
+            !key_compatible(*lr.def, *rr.def)) {
           all_ok = false;
           break;
         }
-        branch_outer = l_out ? lc : rc;
+        branch_outer = l_out ? lr.name : rr.name;
         bi.inner_key = l_out ? bin.Right() : bin.Left();
       }
       if (!all_ok || corr_count != 1 || !branch_outer.has_value() ||
@@ -2167,7 +2325,15 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
     auto make_branch = [&](const BranchInfo& bi) -> StmtPtr {
       auto br = std::make_shared<Stmt>();
       br->SetDistinct(true);
-      br->SetSources(bi.sub->Sources());
+      // All inner join_condition conjuncts were already extracted into
+      // `sub_conjs` (with the correlated equality removed); clear them on the
+      // cloned sources so no dangling outer reference remains.
+      vector<Src> br_srcs = bi.sub->Sources();
+      for (Src& bs : br_srcs) {
+        bs.join_condition = nullptr;
+        bs.join_type = JoinType::kCross;
+      }
+      br->SetSources(std::move(br_srcs));
       br->SetSelectList({NamedExpression(key_col_name, bi.inner_key)});
       ExprVec w = bi.inner_conjs;
       w.push_back(UnaryExpressionExp(bi.inner_key, UnaryOperation::kIsNotNull));

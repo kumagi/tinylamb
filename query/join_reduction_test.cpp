@@ -3,20 +3,28 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "common/random_string.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
 
 namespace tinylamb {
 
@@ -252,6 +260,141 @@ TEST(JoinReductionTest, PullsInnerJoinBeforeLeftJoinWhenIndependent) {
   // Reorder requires catalog tables to resolve columns; confirm empty context
   // leaves the AST intact without crashing.
   EXPECT_EQ(statement->Sources().size(), 3U);
+}
+
+TEST(JoinReductionTest, HavingCountUnsignedAndParamSlotDoNotDemoteLeftJoin) {
+  auto umax_stmt = ParseSelect(
+      "SELECT c.customer_id, COUNT(o.order_id) "
+      "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
+      "GROUP BY c.customer_id HAVING COUNT(o.order_id) < 1");
+  ASSERT_NE(umax_stmt, nullptr);
+  Value umax(static_cast<int64_t>(-1));
+  umax.SetUnsigned();
+  umax_stmt->SetHaving(BinaryExpressionExp(
+      AggregateExpressionExp(AggregationType::kCount,
+                             ColumnValueExp(ColumnName("o", "order_id"))),
+      BinaryOperation::kLessThan, ConstantValueExp(umax)));
+
+  EXPECT_FALSE(ReduceOuterJoins(umax_stmt.get()));
+  EXPECT_EQ(umax_stmt->Sources()[1].join_type, JoinType::kLeft);
+
+  auto param_stmt = ParseSelect(
+      "SELECT c.customer_id, COUNT(o.order_id) "
+      "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
+      "GROUP BY c.customer_id HAVING COUNT(o.order_id) > 0");
+  ASSERT_NE(param_stmt, nullptr);
+  param_stmt->SetHaving(BinaryExpressionExp(
+      AggregateExpressionExp(AggregationType::kCount,
+                             ColumnValueExp(ColumnName("o", "order_id"))),
+      BinaryOperation::kGreaterThan,
+      std::make_shared<ParameterSlot>(0, Value(int64_t{0}))));
+
+  EXPECT_FALSE(ReduceOuterJoins(param_stmt.get()));
+  EXPECT_EQ(param_stmt->Sources()[1].join_type, JoinType::kLeft);
+}
+
+TEST(JoinReductionTest, DecorrelateDisjunctiveExistsSoundnessGuards) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  auto db = Database::Create("jr-disj-exists-" + RandomString()).MoveValue();
+  {
+    auto ctx = db->BeginContext();
+    SqlEngine eng(*db);
+    auto exec = [&](const std::string& sql) {
+      auto r = eng.Execute(ctx, sql);
+      EXPECT_TRUE(r.HasValue()) << eng.LastError() << " for " << sql;
+      if (!r.HasValue()) return std::vector<Row>{};
+      auto qr = r.MoveValue();
+      auto rows = qr.Collect();
+      EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+      return rows;
+    };
+    exec("CREATE TABLE t (id INT64, tag INT64)");
+    exec("CREATE TABLE a (k INT64, x INT64)");
+    exec("CREATE TABLE b (k INT64, y INT64)");
+    exec("CREATE TABLE d (k FLOAT64)");
+    exec("CREATE TABLE s_ci (k STRING COLLATE 'und:ci')");
+    exec("CREATE TABLE s_bin (k STRING)");
+    exec("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+    exec("INSERT INTO a VALUES (1, 1), (2, 2)");
+    exec("INSERT INTO b VALUES (2, 9), (3, 9)");
+    exec("INSERT INTO d VALUES (9007199254740992.0)");
+    exec("INSERT INTO a VALUES (9007199254740992, 5), (9007199254740993, 5)");
+    exec("INSERT INTO s_ci VALUES ('a')");
+    exec("INSERT INTO s_bin VALUES ('a'), ('A')");
+
+    // 1. Bare SELECT * must not leak __or_exists_k.
+    auto star_stmt = ParseSelect(
+        "SELECT * FROM t WHERE "
+        "EXISTS (SELECT 1 FROM a WHERE a.k = t.id AND a.x = 1) OR "
+        "EXISTS (SELECT 1 FROM b WHERE b.k = t.id AND b.y = 9)");
+    ASSERT_NE(star_stmt, nullptr);
+    EXPECT_FALSE(
+        DecorrelateDisjunctiveExistsToDerivedJoin(star_stmt.get(), ctx));
+    const auto star_rows = exec(
+        "SELECT * FROM t WHERE "
+        "EXISTS (SELECT 1 FROM a WHERE a.k = t.id AND a.x = 1) OR "
+        "EXISTS (SELECT 1 FROM b WHERE b.k = t.id AND b.y = 9) "
+        "ORDER BY t.id");
+    ASSERT_EQ(star_rows.size(), 3U);
+    EXPECT_EQ(star_rows[0].Count(), 2U);
+
+    // 2. Correlated condition in inner JOIN ... ON must not remain dangling.
+    const std::string on_sql =
+        "SELECT t.id FROM t WHERE "
+        "EXISTS (SELECT 1 FROM a JOIN b ON a.k = b.k AND a.k = t.id "
+        "        WHERE a.x = 2) OR "
+        "EXISTS (SELECT 1 FROM b WHERE b.k = t.id AND b.y = 9) "
+        "ORDER BY t.id";
+    auto on_stmt = ParseSelect(on_sql);
+    ASSERT_NE(on_stmt, nullptr);
+    EXPECT_TRUE(DecorrelateDisjunctiveExistsToDerivedJoin(on_stmt.get(), ctx));
+    const auto on_rows = exec(on_sql);
+    ASSERT_EQ(on_rows.size(), 2U);
+    EXPECT_EQ(on_rows[0][0], Value(int64_t{2}));
+    EXPECT_EQ(on_rows[1][0], Value(int64_t{3}));
+
+    // 3. Self-join with alias must distinguish inner `t2` from outer `t`.
+    const std::string self_sql =
+        "SELECT t.id FROM t WHERE "
+        "EXISTS (SELECT 1 FROM t AS t2 WHERE t2.id = t.id AND t2.tag = 10) OR "
+        "EXISTS (SELECT 1 FROM t AS t3 WHERE t3.id = t.id AND t3.tag = 30) "
+        "ORDER BY t.id";
+    auto self_stmt = ParseSelect(self_sql);
+    ASSERT_NE(self_stmt, nullptr);
+    EXPECT_TRUE(
+        DecorrelateDisjunctiveExistsToDerivedJoin(self_stmt.get(), ctx));
+    const auto self_rows = exec(self_sql);
+    ASSERT_EQ(self_rows.size(), 2U);
+    EXPECT_EQ(self_rows[0][0], Value(int64_t{1}));
+    EXPECT_EQ(self_rows[1][0], Value(int64_t{3}));
+
+    // 4. Type mismatch (FLOAT64 vs INT64 around 2^53) and collation mismatch
+    // (und:ci vs binary) must not duplicate outer rows.
+    auto dbl_stmt = ParseSelect(
+        "SELECT d.k FROM d WHERE "
+        "EXISTS (SELECT 1 FROM a WHERE a.k = d.k AND a.x = 5) OR "
+        "EXISTS (SELECT 1 FROM b WHERE b.k = d.k)");
+    ASSERT_NE(dbl_stmt, nullptr);
+    EXPECT_FALSE(
+        DecorrelateDisjunctiveExistsToDerivedJoin(dbl_stmt.get(), ctx));
+
+    auto ci_stmt = ParseSelect(
+        "SELECT s_ci.k FROM s_ci WHERE "
+        "EXISTS (SELECT 1 FROM s_bin WHERE s_bin.k = s_ci.k) OR "
+        "EXISTS (SELECT 1 FROM s_bin AS s2 WHERE s2.k = s_ci.k)");
+    ASSERT_NE(ci_stmt, nullptr);
+    EXPECT_FALSE(DecorrelateDisjunctiveExistsToDerivedJoin(ci_stmt.get(), ctx));
+    const auto ci_rows = exec(
+        "SELECT s_ci.k FROM s_ci WHERE "
+        "EXISTS (SELECT 1 FROM s_bin WHERE s_bin.k = s_ci.k) OR "
+        "EXISTS (SELECT 1 FROM s_bin AS s2 WHERE s2.k = s_ci.k)");
+    EXPECT_EQ(ci_rows.size(), 1U);
+
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  db->DeleteAll();
 }
 
 }  // namespace
