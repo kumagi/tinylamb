@@ -14,6 +14,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1123,14 +1124,95 @@ bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
 }  // namespace
 
 bool ExpressionCannotThrowForPlanner(const E& expr) { return NoThrow(expr); }
+
+void ExpressionBindings::Truncate(size_t new_size) noexcept {
+  if (new_size >= size_) {
+    return;
+  }
+  const size_t inline_end = std::min(size_, kInlineCapacity);
+  for (size_t i = new_size; i < inline_end; ++i) {
+    inline_[i].value.reset();
+    inline_[i].key.clear();
+  }
+  if (size_ > kInlineCapacity) {
+    overflow_.resize(new_size > kInlineCapacity ? new_size - kInlineCapacity
+                                                : 0);
+  }
+  size_ = new_size;
+}
+
+const Expression* ExpressionBindings::Find(SV key) const noexcept {
+  for (size_t i = 0; i < size_; ++i) {
+    const Entry& entry = EntryAt(i);
+    if (entry.key == key) {
+      return &entry.value;
+    }
+  }
+  return nullptr;
+}
+
+const Expression& ExpressionBindings::at(SV key) const {
+  if (const Expression* hit = Find(key); hit != nullptr) {
+    return *hit;
+  }
+  throw std::out_of_range("ExpressionBindings::at: missing capture");
+}
+
+std::pair<const Expression*, bool> ExpressionBindings::TryInsert(
+    SV key, const Expression& value) {
+  if (const Expression* hit = Find(key); hit != nullptr) {
+    return {hit, false};
+  }
+  if (size_ < kInlineCapacity) {
+    Entry& dst = inline_[size_++];
+    dst.key.assign(key);
+    dst.value = value;
+    return {&dst.value, true};
+  }
+  Entry& dst = overflow_.emplace_back(Entry{std::string(key), value});
+  ++size_;
+  return {&dst.value, true};
+}
+
+namespace {
+constexpr uint64_t TypeBit(TypeTag t) noexcept {
+  const auto idx = static_cast<size_t>(t);
+  return idx < 64 ? (uint64_t{1} << idx) : 0;
+}
+constexpr uint32_t BinOpBit(BinaryOperation op) noexcept {
+  const auto idx = static_cast<size_t>(op);
+  return idx < 32 ? (uint32_t{1} << idx) : 0;
+}
+constexpr uint32_t UnOpBit(UnaryOperation op) noexcept {
+  const auto idx = static_cast<size_t>(op);
+  return idx < 16 ? (uint32_t{1} << idx) : 0;
+}
+}  // namespace
+
 ExpressionPattern ExpressionPattern::Any(std::string capture) {
   ExpressionPattern p;
+  p.has_captures_ = !capture.empty();
   p.capture_ = std::move(capture);
   return p;
 }
 ExpressionPattern ExpressionPattern::Type(TypeTag type, std::string capture) {
   ExpressionPattern p;
   p.type_ = type;
+  p.type_mask_ = TypeBit(type);
+  p.has_captures_ = !capture.empty();
+  p.capture_ = std::move(capture);
+  return p;
+}
+ExpressionPattern ExpressionPattern::AnyOfTypes(
+    std::initializer_list<TypeTag> types, std::string capture) {
+  ExpressionPattern p;
+  for (const TypeTag t : types) {
+    p.type_mask_ |= TypeBit(t);
+  }
+  if (types.size() == 1) {
+    p.type_ = *types.begin();
+  }
+  p.has_captures_ = !capture.empty();
   p.capture_ = std::move(capture);
   return p;
 }
@@ -1139,7 +1221,13 @@ ExpressionPattern ExpressionPattern::Binary(
     ExpressionPattern right, std::string capture) {
   ExpressionPattern p;
   p.type_ = TT::kBinaryExp;
+  p.type_mask_ = TypeBit(TT::kBinaryExp);
   p.binary_operation_ = operation;
+  if (operation.has_value()) {
+    p.binary_op_mask_ = BinOpBit(*operation);
+  }
+  p.has_captures_ =
+      !capture.empty() || left.has_captures_ || right.has_captures_;
   p.children_.push_back(std::move(left));
   p.children_.push_back(std::move(right));
   p.capture_ = std::move(capture);
@@ -1150,45 +1238,98 @@ ExpressionPattern ExpressionPattern::Unary(
     std::string capture) {
   ExpressionPattern p;
   p.type_ = TT::kUnaryExp;
+  p.type_mask_ = TypeBit(TT::kUnaryExp);
   p.unary_operation_ = operation;
+  if (operation.has_value()) {
+    p.unary_op_mask_ = UnOpBit(*operation);
+  }
+  p.has_captures_ = !capture.empty() || child.has_captures_;
   p.children_.push_back(std::move(child));
   p.capture_ = std::move(capture);
   return p;
 }
+ExpressionPattern& ExpressionPattern::WithBinaryOps(
+    std::initializer_list<BinaryOperation> ops) noexcept {
+  uint32_t mask = 0;
+  for (const BinaryOperation op : ops) {
+    mask |= BinOpBit(op);
+  }
+  binary_op_mask_ = mask;
+  binary_operation_ = ops.size() == 1
+                          ? std::optional<BinaryOperation>(*ops.begin())
+                          : std::nullopt;
+  return *this;
+}
+ExpressionPattern& ExpressionPattern::WithUnaryOps(
+    std::initializer_list<UnaryOperation> ops) noexcept {
+  uint32_t mask = 0;
+  for (const UnaryOperation op : ops) {
+    mask |= UnOpBit(op);
+  }
+  unary_op_mask_ = mask;
+  unary_operation_ = ops.size() == 1
+                         ? std::optional<UnaryOperation>(*ops.begin())
+                         : std::nullopt;
+  return *this;
+}
 bool ExpressionPattern::Match(  // NOLINT(misc-no-recursion)
     const E& expr, ExpressionBindings* bindings) const {
-  if (!expr || (type_ && expr->Type() != *type_) ||
-      (binary_operation_ && AsBin(expr).Op() != *binary_operation_) ||
-      (unary_operation_ && AsUn(expr).Op() != *unary_operation_)) {
+  if (!expr) {
     return false;
   }
-  const auto bind = [&](EB& dst) {
-    if (capture_.empty()) {
+  const TT et = expr->Type();
+  if (type_ && et != *type_) {
+    return false;
+  }
+  if (type_mask_ != 0 && (type_mask_ & TypeBit(et)) == 0) {
+    return false;
+  }
+  if (et == TT::kBinaryExp) {
+    const BO op = AsBin(expr).Op();
+    if ((binary_operation_ && op != *binary_operation_) ||
+        (binary_op_mask_ != 0 && (binary_op_mask_ & BinOpBit(op)) == 0)) {
+      return false;
+    }
+  } else if (et == TT::kUnaryExp) {
+    const UO op = AsUn(expr).Op();
+    if ((unary_operation_ && op != *unary_operation_) ||
+        (unary_op_mask_ != 0 && (unary_op_mask_ & UnOpBit(op)) == 0)) {
+      return false;
+    }
+  }
+  const auto bind = [&]() {
+    if (bindings == nullptr || capture_.empty()) {
       return true;
     }
-    const auto [it, inserted] = dst.emplace(capture_, expr);
-    return inserted || Same(it->second, expr);
+    const auto [existing, inserted] = bindings->TryInsert(capture_, expr);
+    return inserted || Same(*existing, expr);
   };
   if (children_.empty()) {
-    return bind(*bindings);
+    return bind();
   }
   if (KidCount(expr) != children_.size()) {
     return false;
   }
-  EB local = *bindings;
-  if (!bind(local)) {
+  const size_t saved = bindings != nullptr ? bindings->size() : 0;
+  if (!bind()) {
     return false;
   }
   size_t idx = 0;
   if (!EachKid(expr, [&](const E& ch) {
-        return children_[idx++].Match(ch, &local);
+        return children_[idx++].Match(ch, bindings);
       })) {
+    if (bindings != nullptr) {
+      bindings->Truncate(saved);
+    }
     return false;
   }
-  *bindings = std::move(local);
   return true;
 }
 Expression ExpressionRule::Apply(const E& expr) const {
+  if (!pattern_.HasCaptures()) {
+    static const ExpressionBindings kEmpty;
+    return pattern_.Match(expr, nullptr) ? rewrite_(expr, kEmpty) : nullptr;
+  }
   ExpressionBindings bindings;
   return pattern_.Match(expr, &bindings) ? rewrite_(expr, bindings) : nullptr;
 }
@@ -1196,18 +1337,45 @@ void ExpressionRuleSet::RebuildIndex() {
   for (auto& bucket : by_type_) {
     bucket.clear();
   }
+  for (auto& bucket : by_binary_op_) {
+    bucket.clear();
+  }
+  for (auto& bucket : by_unary_op_) {
+    bucket.clear();
+  }
   all_indices_.clear();
   all_indices_.reserve(rules_.size());
+  const uint64_t bin_bit = TypeBit(TT::kBinaryExp);
+  const uint64_t un_bit = TypeBit(TT::kUnaryExp);
   for (size_t i = 0; i < rules_.size(); ++i) {
     all_indices_.push_back(i);
-    if (const auto rt = rules_[i].RootType(); rt.has_value()) {
-      const auto idx = static_cast<size_t>(*rt);
-      if (idx < kTypeBuckets) {
-        by_type_[idx].push_back(i);
-      }
-    } else {
+    const uint64_t tmask = rules_[i].RootTypeMask();
+    const bool matches_any_type = tmask == 0 && !rules_[i].RootType();
+    if (matches_any_type) {
       for (auto& bucket : by_type_) {
         bucket.push_back(i);
+      }
+    } else if (tmask != 0) {
+      for (size_t b = 0; b < kTypeBuckets; ++b) {
+        if ((tmask & (uint64_t{1} << b)) != 0) {
+          by_type_[b].push_back(i);
+        }
+      }
+    }
+    if (matches_any_type || (tmask & bin_bit) != 0) {
+      const uint32_t omask = rules_[i].RootBinaryOpMask();
+      for (size_t b = 0; b < kBinaryOpBuckets; ++b) {
+        if (omask == 0 || (omask & (uint32_t{1} << b)) != 0) {
+          by_binary_op_[b].push_back(i);
+        }
+      }
+    }
+    if (matches_any_type || (tmask & un_bit) != 0) {
+      const uint32_t omask = rules_[i].RootUnaryOpMask();
+      for (size_t b = 0; b < kUnaryOpBuckets; ++b) {
+        if (omask == 0 || (omask & (uint32_t{1} << b)) != 0) {
+          by_unary_op_[b].push_back(i);
+        }
       }
     }
   }
@@ -1217,6 +1385,26 @@ const std::vector<size_t>& ExpressionRuleSet::CandidateIndices(
     TypeTag type) const noexcept {
   const auto idx = static_cast<size_t>(type);
   return idx < kTypeBuckets ? by_type_[idx] : all_indices_;
+}
+
+const std::vector<size_t>& ExpressionRuleSet::CandidateIndices(
+    const Expression& expression) const noexcept {
+  if (!expression) {
+    return all_indices_;
+  }
+  const TT type = expression->Type();
+  if (type == TT::kBinaryExp) {
+    const auto op = static_cast<size_t>(AsBin(expression).Op());
+    if (op < kBinaryOpBuckets) {
+      return by_binary_op_[op];
+    }
+  } else if (type == TT::kUnaryExp) {
+    const auto op = static_cast<size_t>(AsUn(expression).Op());
+    if (op < kUnaryOpBuckets) {
+      return by_unary_op_[op];
+    }
+  }
+  return CandidateIndices(type);
 }
 
 ExpressionRuleSet ExpressionRuleSet::FilterValueContext() const {
@@ -2787,16 +2975,6 @@ E R_DetCse(const E& expr) {
       }
     }
   }
-  if (HasType(expr, TT::kCaseExp)) {
-    const auto& c = AsCase(expr);
-    return (HasType(c.else_clause_, TT::kFunctionCallExp) &&
-            !c.when_clauses_.empty() &&
-            GetFunctionVolatility(AsFn(c.else_clause_).FuncName()) ==
-                Volatility::kImmutable &&
-            CaseMatchesElse(c))
-               ? c.else_clause_
-               : E{};
-  }
   return {};
 }
 E R_CanonBool(const E& expr) {
@@ -3066,6 +3244,16 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     const auto ab = [&](const char* c = "") {
       return AnyBinary(Any("left"), Any("right"), c);
     };
+    const auto bops = [](std::initializer_list<BO> ops) {
+      ExpressionPattern p = Is(TT::kBinaryExp);
+      p.WithBinaryOps(ops);
+      return p;
+    };
+    const auto bops_lr = [](std::initializer_list<BO> ops) {
+      ExpressionPattern p = AnyBinary(Any("left"), Any("right"));
+      p.WithBinaryOps(ops);
+      return p;
+    };
     const auto lr = [](BO op) { return Binary(op, Any("left"), Any("right")); };
     const auto ic = [](const char* k) { return Is(TT::kConstantValue, k); };
     const auto lc = [&](BO op, const char* k) {
@@ -3101,13 +3289,18 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                : Binary(o, Any("x"), std::move(in)),
            R_Absorb);
     };
-    a1("fold_binary", AnyBinary(ic("left"), ic("right")), R_FoldClosed);
-    a1("fold_unary", AnyUnary(ic("child")), R_FoldClosed);
+    a1("fold_binary", AnyBinary(Is(TT::kConstantValue), Is(TT::kConstantValue)),
+       R_FoldClosed);
+    a1("fold_unary", AnyUnary(Is(TT::kConstantValue)), R_FoldClosed);
     a1("fold_in", in0(), R_FoldIn);
     a1("fold_function", fn(), R_FoldFn);
     a1("singleton_in", in0(), R_SingIn);
-    add("canonicalize_comparison", ab(), R_CanonCmp);
-    add("boolean_identity", ab(), R_BoolId);
+    add("canonicalize_comparison",
+        bops_lr({BO::kEquals, BO::kNotEquals, BO::kLessThan,
+                 BO::kLessThanEquals, BO::kGreaterThan,
+                 BO::kGreaterThanEquals}),
+        R_CanonCmp);
+    add("boolean_identity", bops_lr({BO::kAnd, BO::kOr}), R_BoolId);
     ab_f("double_negation", u2(UO::kNot), R_DblNot);
     ab_f("de_morgan", n_(ab("binary")), R_DeMorgan);
     a1("simplify_case", Is(TT::kCaseExp), R_SimpCase);
@@ -3145,42 +3338,68 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     ab_f("reassociate_subtract_add_constants", re(true, false),
          Re_<true, false>);
     a1("collapse_nested_identical_cast", Is(TT::kCastExp), ColCast<false>);
-    a1("factor_or_common_and", lr(BO::kOr), R_FactorAnd);
+    a1("factor_or_common_and", bops({BO::kOr}), R_FactorAnd);
     ab_f("reassociate_add_subtract_constants", re(false, true),
          Re_<false, true>);
     a1("nullif_to_case", fn(), R_NullifCase);
-    add("contradiction_from_null_eq", ab(), R_NullEq);
+    add("contradiction_from_null_eq", bops_lr({BO::kEquals, BO::kNotEquals}),
+        R_NullEq);
     a1("greatest_least_fold", fn(), R_FlatFn<true>);
     a1("in_single_null", in0(), R_InNull);
     ab_f("not_in_null_semantics", n_(Is(TT::kInExp, "in")), R_NotInNull);
     a1("concat_flatten", fn(), R_FlatFn<false>);
     a1("array_flatten_optimization", fn(), R_ArrFlat);
     ab_f("xor_to_or_and_not", lr(BO::kXor), R_XorExp);
-    add("boolean_eq_true_false_three_valued", ab(), R_BoolEq);
+    add("boolean_eq_true_false_three_valued", bops_lr({BO::kEquals}), R_BoolEq);
     a1("coalesce_and_nullif_simplification", fn(), R_CoalNullif);
     a1("datetime_and_string_fold_extent", fn(), R_StrFold);
     a1("empty_in_list", in0(), R_EmptyIn);
     a1("json_path_constant_fold", fn(), R_JsonPath);
     a1("json_family_constant_fold", fn(), R_JsonFam);
     a1("numeric_widening_cast", Is(TT::kCastExp), ColCast<true>);
-    a1("or_of_ranges_to_in", lr(BO::kOr), R_OrToIn);
-    a1("prune_in_with_compare", lr(BO::kAnd), R_PruneInWithCompare);
-    a1("interval_normalize", Any(), R_IvNorm);
-    a1("predicate_pushdown_case", Any(), R_PushCase);
-    a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true,
+    a1("or_of_ranges_to_in", bops({BO::kOr}), R_OrToIn);
+    a1("prune_in_with_compare", bops({BO::kAnd}), R_PruneInWithCompare);
+    {
+      ExpressionPattern p =
+          ExpressionPattern::AnyOfTypes({TT::kBinaryExp, TT::kFunctionCallExp});
+      p.WithBinaryOps({BO::kAdd, BO::kSubtract, BO::kMultiply});
+      a1("interval_normalize", std::move(p), R_IvNorm);
+    }
+    {
+      ExpressionPattern p = ExpressionPattern::AnyOfTypes(
+          {TT::kUnaryExp, TT::kBinaryExp, TT::kInExp, TT::kCastExp});
+      p.WithBinaryOps({BO::kEquals, BO::kNotEquals, BO::kLessThan,
+                       BO::kLessThanEquals, BO::kGreaterThan,
+                       BO::kGreaterThanEquals, BO::kIsDistinctFrom,
+                       BO::kIsNotDistinctFrom, BO::kLike, BO::kNotLike});
+      p.WithUnaryOps({UO::kIsNull, UO::kIsNotNull});
+      a1("predicate_pushdown_case", std::move(p), R_PushCase);
+    }
+    a1("inner_join_not_null_inference", bops({BO::kAnd}), R_InnerJoinNN, true,
        true);
-    a1("like_match_all_to_is_not_null", lc(BO::kLike, "pattern"),
-       R_LikeMatchAll, true, true);
-    a1("is_distinct_from_simplify", ab(), R_IsDistinctSimplify);
+    a1("like_match_all_to_is_not_null",
+       Binary(BO::kLike, Any(), Is(TT::kConstantValue)), R_LikeMatchAll, true,
+       true);
+    a1("is_distinct_from_simplify",
+       bops({BO::kIsDistinctFrom, BO::kIsNotDistinctFrom}),
+       R_IsDistinctSimplify);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
-    a1("left_or_substr_prefix_to_like", ab(), R_LeftOrSubstrPrefixToLike);
-    a1("extract_year_to_date_range", ab(), R_ExtractYearToDateRange);
-    a1("date_trunc_to_date_range", ab(), R_DateTruncToDateRange);
-    a1("deterministic_function_cse", Any(), R_DetCse);
+    a1("left_or_substr_prefix_to_like", bops({BO::kEquals}),
+       R_LeftOrSubstrPrefixToLike);
+    a1("extract_year_to_date_range",
+       bops({BO::kEquals, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
+             BO::kGreaterThanEquals}),
+       R_ExtractYearToDateRange);
+    a1("date_trunc_to_date_range",
+       bops({BO::kEquals, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
+             BO::kGreaterThanEquals}),
+       R_DateTruncToDateRange);
+    a1("deterministic_function_cse", fn(), R_DetCse);
     a1("abs_of_abs", fn(), R_AbsAbs);
-    a1("canonicalize_boolean", ab(), R_CanonBool);
-    a1("distribute_or_over_and_budgeted", lr(BO::kOr), R_DistOrAnd);
+    a1("canonicalize_boolean", bops({BO::kEquals, BO::kNotEquals}),
+       R_CanonBool);
+    a1("distribute_or_over_and_budgeted", bops({BO::kOr}), R_DistOrAnd);
     a1("pow_identities", fn(), R_PowId);
     return built;
   }();
@@ -3241,7 +3460,7 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
     return current;
   }
   const auto& rules_vec = rules_->Rules();
-  for (const size_t idx : rules_->CandidateIndices(current->Type())) {
+  for (const size_t idx : rules_->CandidateIndices(current)) {
     const ExpressionRule& rule = rules_vec[idx];
     if (rule.root_only() && depth != 0) {
       continue;

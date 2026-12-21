@@ -5140,4 +5140,64 @@ TEST(ExpressionRewriteTest, NativeTemporalRulesAndIntervalFolding) {
   EXPECT_EQ(rw.Rewrite(push_ts_case)->Type(), TypeTag::kBinaryExp);
 }
 
+TEST(ExpressionRewriteTest, RuleSetOpSubIndexAndZeroAllocBindings) {
+  using namespace expression_dsl;
+  const ExpressionRuleSet& rules = ExpressionRuleSet::Default();
+  const Expression col = ColumnValueExp("a");
+  const Expression one = ConstantValueExp(Value(int64_t{1}));
+  const Expression add = BinaryExpressionExp(col, BinaryOperation::kAdd, one);
+  const Expression mod =
+      BinaryExpressionExp(col, BinaryOperation::kModulo, one);
+  const Expression neg = UnaryExpressionExp(col, UnaryOperation::kMinus);
+
+  EXPECT_TRUE(rules.CandidateIndices(TypeTag::kColumnValue).empty());
+  EXPECT_TRUE(rules.CandidateIndices(TypeTag::kConstantValue).empty());
+  EXPECT_TRUE(rules.CandidateIndices(TypeTag::kIntervalExp).empty());
+  EXPECT_TRUE(rules.CandidateIndices(TypeTag::kAggregateExp).empty());
+  EXPECT_LT(rules.CandidateIndices(add).size(),
+            rules.CandidateIndices(TypeTag::kBinaryExp).size());
+  EXPECT_EQ(rules.CandidateIndices(mod).size(), 1U);
+  EXPECT_LT(rules.CandidateIndices(neg).size(),
+            rules.CandidateIndices(TypeTag::kUnaryExp).size());
+  for (const ExpressionRule& r : rules.Rules()) {
+    EXPECT_NE(r.RootTypeMask(), 0U) << r.Name();
+  }
+
+  ExpressionBindings bindings;
+  ASSERT_TRUE(Any("keep").Match(col, &bindings));
+  const ExpressionPattern fail_pat = Binary(
+      BinaryOperation::kAdd, Any("l"), Is(TypeTag::kColumnValue, "r"), "root");
+  EXPECT_FALSE(fail_pat.Match(add, &bindings));
+  EXPECT_EQ(bindings.size(), 1U);
+  EXPECT_TRUE(bindings.contains("keep"));
+  EXPECT_FALSE(bindings.contains("root"));
+  EXPECT_FALSE(bindings.contains("l"));
+  EXPECT_EQ(bindings.at("keep").get(), col.get());
+  EXPECT_THROW(static_cast<void>(bindings.at("missing")), std::out_of_range);
+
+  // Temporary pattern with capture and nullptr bindings path.
+  EXPECT_TRUE(Is(TypeTag::kConstantValue, "tmp_cap").Match(one, &bindings));
+  EXPECT_EQ(bindings.at("tmp_cap").get(), one.get());
+  EXPECT_TRUE(Binary(BinaryOperation::kAdd, Any(), Is(TypeTag::kConstantValue))
+                  .Match(add, nullptr));
+  EXPECT_FALSE(Binary(BinaryOperation::kAdd, Any(), Is(TypeTag::kConstantValue))
+                   .HasCaptures());
+
+  // Overflow past kInlineCapacity and rollback back into inline storage.
+  bindings.clear();
+  for (size_t i = 0; i < ExpressionBindings::kInlineCapacity + 4; ++i) {
+    const auto [ptr, inserted] =
+        bindings.TryInsert("k" + std::to_string(i), i % 2 == 0 ? col : one);
+    ASSERT_TRUE(inserted);
+    EXPECT_EQ(ptr->get(), (i % 2 == 0 ? col : one).get());
+  }
+  EXPECT_EQ(bindings.size(), ExpressionBindings::kInlineCapacity + 4);
+  EXPECT_EQ(bindings.at("k11").get(), one.get());
+  bindings.Truncate(2);
+  EXPECT_EQ(bindings.size(), 2U);
+  EXPECT_FALSE(bindings.contains("k2"));
+  EXPECT_FALSE(bindings.contains("k11"));
+  EXPECT_TRUE(bindings.contains("k1"));
+}
+
 }  // namespace tinylamb

@@ -3,20 +3,58 @@
 #define TINYLAMB_EXPRESSION_REWRITE_HPP
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "expression/expression.hpp"
 
 namespace tinylamb {
 
-using ExpressionBindings = std::unordered_map<std::string, Expression>;
+// Small-buffer capture map for ExpressionPattern::Match. Keeps up to 8
+// captures inline with SSO-backed keys (zero heap allocations for typical
+// rules and safe when matched against a temporary ExpressionPattern) and
+// supports O(1) rollback via Truncate() instead of copying on recursion.
+class ExpressionBindings {
+ public:
+  static constexpr size_t kInlineCapacity = 8;
+
+  [[nodiscard]] size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+  void clear() noexcept { Truncate(0); }
+  void Truncate(size_t new_size) noexcept;
+  [[nodiscard]] const Expression* Find(std::string_view key) const noexcept;
+  [[nodiscard]] bool contains(std::string_view key) const noexcept {
+    return Find(key) != nullptr;
+  }
+  [[nodiscard]] const Expression& at(std::string_view key) const;
+  std::pair<const Expression*, bool> TryInsert(std::string_view key,
+                                               const Expression& value);
+
+ private:
+  struct Entry {
+    std::string key;
+    Expression value;
+  };
+  [[nodiscard]] const Entry& EntryAt(size_t i) const noexcept {
+    return i < kInlineCapacity ? inline_[i] : overflow_[i - kInlineCapacity];
+  }
+  [[nodiscard]] Entry& EntryAt(size_t i) noexcept {
+    return i < kInlineCapacity ? inline_[i] : overflow_[i - kInlineCapacity];
+  }
+
+  std::array<Entry, kInlineCapacity> inline_{};
+  std::vector<Entry> overflow_;
+  size_t size_ = 0;
+};
 
 // A small C++ pattern DSL used by scalar rewrite rules. Patterns are immutable
 // values, so a rule has no dependency on the rewriter or on other rules.
@@ -24,6 +62,8 @@ class ExpressionPattern {
  public:
   static ExpressionPattern Any(std::string capture = {});
   static ExpressionPattern Type(TypeTag type, std::string capture = {});
+  static ExpressionPattern AnyOfTypes(std::initializer_list<TypeTag> types,
+                                      std::string capture = {});
   static ExpressionPattern Binary(std::optional<BinaryOperation> operation,
                                   ExpressionPattern left,
                                   ExpressionPattern right,
@@ -32,18 +72,39 @@ class ExpressionPattern {
                                  ExpressionPattern child,
                                  std::string capture = {});
 
+  // Restricts matching (and ExpressionRuleSet sub-indexing) when the root node
+  // is kBinaryExp / kUnaryExp.
+  ExpressionPattern& WithBinaryOps(
+      std::initializer_list<BinaryOperation> ops) noexcept;
+  ExpressionPattern& WithUnaryOps(
+      std::initializer_list<UnaryOperation> ops) noexcept;
+
+  // `bindings` may be nullptr to skip recording captures.
   [[nodiscard]] bool Match(const Expression& expression,
                            ExpressionBindings* bindings) const;
   [[nodiscard]] std::optional<TypeTag> RootType() const noexcept {
     return type_;
   }
+  // Bitmask over TypeTag / BinaryOperation / UnaryOperation (0 = unrestricted).
+  [[nodiscard]] uint64_t RootTypeMask() const noexcept { return type_mask_; }
+  [[nodiscard]] uint32_t RootBinaryOpMask() const noexcept {
+    return binary_op_mask_;
+  }
+  [[nodiscard]] uint32_t RootUnaryOpMask() const noexcept {
+    return unary_op_mask_;
+  }
+  [[nodiscard]] bool HasCaptures() const noexcept { return has_captures_; }
 
  private:
   std::optional<TypeTag> type_;
+  uint64_t type_mask_ = 0;
   std::optional<BinaryOperation> binary_operation_;
+  uint32_t binary_op_mask_ = 0;
   std::optional<UnaryOperation> unary_operation_;
+  uint32_t unary_op_mask_ = 0;
   std::vector<ExpressionPattern> children_;
   std::string capture_;
+  bool has_captures_ = false;
 };
 
 namespace expression_dsl {
@@ -105,6 +166,15 @@ class ExpressionRule {
   [[nodiscard]] std::optional<TypeTag> RootType() const noexcept {
     return pattern_.RootType();
   }
+  [[nodiscard]] uint64_t RootTypeMask() const noexcept {
+    return pattern_.RootTypeMask();
+  }
+  [[nodiscard]] uint32_t RootBinaryOpMask() const noexcept {
+    return pattern_.RootBinaryOpMask();
+  }
+  [[nodiscard]] uint32_t RootUnaryOpMask() const noexcept {
+    return pattern_.RootUnaryOpMask();
+  }
   [[nodiscard]] Expression Apply(const Expression& expression) const;
 
  private:
@@ -125,6 +195,8 @@ class ExpressionRuleSet {
   }
   [[nodiscard]] const std::vector<size_t>& CandidateIndices(
       TypeTag type) const noexcept;
+  [[nodiscard]] const std::vector<size_t>& CandidateIndices(
+      const Expression& expression) const noexcept;
   [[nodiscard]] ExpressionRuleSet FilterValueContext() const;
 
   static const ExpressionRuleSet& Default();
@@ -132,10 +204,17 @@ class ExpressionRuleSet {
 
  private:
   static constexpr size_t kTypeBuckets = 64;
+  static constexpr size_t kBinaryOpBuckets = 32;
+  static constexpr size_t kUnaryOpBuckets = 16;
+  static_assert(static_cast<size_t>(BinaryOperation::kXor) < kBinaryOpBuckets);
+  static_assert(static_cast<size_t>(UnaryOperation::kBitwiseNot) <
+                kUnaryOpBuckets);
   void RebuildIndex();
 
   std::vector<ExpressionRule> rules_;
   std::array<std::vector<size_t>, kTypeBuckets> by_type_{};
+  std::array<std::vector<size_t>, kBinaryOpBuckets> by_binary_op_{};
+  std::array<std::vector<size_t>, kUnaryOpBuckets> by_unary_op_{};
   std::vector<size_t> all_indices_;
 };
 
