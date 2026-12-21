@@ -6189,4 +6189,214 @@ TEST(CascadesTest, LpBoundAndUniquenessCapGuardCollationCoarsening) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, GroupCardinalityUnifiesSemiBandJoinOrderAndScan) {
+  const Schema sa(
+      "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sc(
+      "c", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  auto ta = std::make_shared<Table>(sa, 1);
+  auto tb = std::make_shared<Table>(sb, 2);
+  auto tc = std::make_shared<Table>(sc, 3);
+  auto sta = std::make_shared<TableStatistics>(sa);
+  sta->Assign(200,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 100, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 50, {}, {},
+                                         {}, {}, 0.0)},
+              0, true);
+  auto stb = std::make_shared<TableStatistics>(sb);
+  stb->Assign(1000,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 7, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 200, {},
+                                         {}, {}, {}, 0.0)},
+              0, true);
+  auto stc = std::make_shared<TableStatistics>(sc);
+  stc->Assign(500,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 500, 0, 30, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 500, 0, 100, {}, {},
+                                         {}, {}, 0.0)},
+              0, true);
+  const RuleSet empty_rules;
+
+  // 1. HashSemi vs MergeSemi.
+  const auto run_semi = [&](std::string_view drop_rule) {
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId sg = memo.EnsureDerivedGroup({"a", "b"}, "semi");
+    memo.AddExpression(
+        sg, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                              .children = {ga, gb},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("a", "k")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("b", "k")))});
+    ImplementationRuleSet ir = DefaultImplementationRules();
+    EXPECT_TRUE(ir.Remove(drop_rule));
+    (void)ir.Remove("batch_nested_loop_semi");
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {"b", tb}};
+    ctx.statistics = {{"a", sta}, {"b", stb}};
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(sg, PhysicalProperties{}, ir, ctx);
+  };
+  const auto hash_semi = run_semi("semi_merge_join");
+  const auto merge_semi = run_semi("semi_hash_join");
+
+  // 2. BandJoin vs CrossJoin+Sel (nested_loop_join) vs batch_nested_loop.
+  const auto run_band = [&](std::initializer_list<std::string_view> drops) {
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId bg = memo.EnsureDerivedGroup({"a", "b"}, "band");
+    memo.AddExpression(
+        bg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {ga, gb},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("a", "x")),
+                                  BinaryOperation::kLessThan,
+                                  ColumnValueExp(ColumnName("b", "x")))});
+    ImplementationRuleSet ir = DefaultImplementationRules();
+    for (const std::string_view d : drops) {
+      EXPECT_TRUE(ir.Remove(d));
+    }
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {"b", tb}};
+    ctx.statistics = {{"a", sta}, {"b", stb}};
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(bg, PhysicalProperties{}, ir, ctx);
+  };
+  const auto band_only = run_band({"nested_loop_join", "batch_nested_loop"});
+  const auto nl_only = run_band({"band_join", "batch_nested_loop"});
+  const auto bnl_only = run_band({"band_join", "nested_loop_join"});
+
+  // 3. (A ⋈ B) ⋈ C vs A ⋈ (B ⋈ C) in opposite insertion orders and with
+  //    every alternative in the same group forced to observe one group_rows.
+  const auto run_assoc = [&](bool left_deep_first,
+                             std::vector<double>* seen_group_rows) {
+    Memo memo;
+    (void)memo.Build({"a", "b", "c"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gab = memo.EnsureDerivedGroup({"a", "b"}, "ab");
+    const GroupId gbc = memo.EnsureDerivedGroup({"b", "c"}, "bc");
+    const Expression eq_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    const Expression eq_bc = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("b", "x")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("c", "x")));
+    memo.AddExpression(gab, {.operation = LogicalOperator::kJoin,
+                             .children = {ga, gb},
+                             .predicate = eq_ab});
+    memo.AddExpression(gbc, {.operation = LogicalOperator::kJoin,
+                             .children = {gb, gc},
+                             .predicate = eq_bc});
+    const GroupId root = memo.EnsureDerivedGroup({"a", "b", "c"}, "abc");
+    const LogicalExpression left_deep{.operation = LogicalOperator::kJoin,
+                                      .children = {gab, gc},
+                                      .predicate = eq_bc};
+    const LogicalExpression right_deep{.operation = LogicalOperator::kJoin,
+                                       .children = {ga, gbc},
+                                       .predicate = eq_ab};
+    if (left_deep_first) {
+      memo.AddExpression(root, left_deep);
+      memo.AddExpression(root, right_deep);
+    } else {
+      memo.AddExpression(root, right_deep);
+      memo.AddExpression(root, left_deep);
+    }
+    const ImplementationRuleSet& ir = DefaultImplementationRules();
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {"b", tb}, {"c", tc}};
+    ctx.statistics = {{"a", sta}, {"b", stb}, {"c", stc}};
+    ctx.implementation_rules = &ir;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(
+        root, PhysicalProperties{},
+        [&](GroupId g, const Memo& m, const LogicalExpression& e,
+            const std::vector<BestPlan>& kids, const PhysicalProperties& req,
+            const RuleContext& rctx) {
+          if (g == root && rctx.group_rows.has_value()) {
+            seen_group_rows->push_back(*rctx.group_rows);
+          }
+          std::vector<PlanAlternative> alts;
+          for (const size_t ridx : ir.IndicesFor(e.operation)) {
+            auto gen = ir.Rules()[ridx].Apply(m, g, e, kids, req, rctx);
+            for (auto& a : gen) {
+              // Force the two runs to pick opposite associativity winners.
+              if (g == root && left_deep_first && e.children[0] == gab) {
+                a.local_cost = 0.0;
+              } else if (g == root && !left_deep_first && e.children[0] == ga) {
+                a.local_cost = 0.0;
+              }
+              alts.push_back(std::move(a));
+            }
+          }
+          return alts;
+        },
+        ctx);
+  };
+  std::vector<double> seen_ld, seen_rd;
+  const auto assoc_ld = run_assoc(true, &seen_ld);
+  const auto assoc_rd = run_assoc(false, &seen_rd);
+
+  // 4. filter_version invalidation & oracle precedence.
+  Memo fm;
+  const GroupId fg = fm.Build({"a"});
+  RuleContext fctx;
+  fctx.tables = {{"a", ta}};
+  fctx.statistics = {{"a", sta}};
+  SearchEngine fsearch(std::move(fm), empty_rules);
+  const auto before_filt = fsearch.Optimize(fg, PhysicalProperties{},
+                                            DefaultImplementationRules(), fctx);
+  const auto cached_before = fsearch.CachedGroupCardinalityForTest(fg);
+  ASSERT_TRUE(fsearch.GetMemo().MergeScanFilter(
+      fg, BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),
+                              BinaryOperation::kEquals,
+                              ConstantValueExp(Value(int64_t{1})))));
+  const auto cached_stale = fsearch.CachedGroupCardinalityForTest(fg);
+  const auto after_filt = fsearch.Optimize(fg, PhysicalProperties{},
+                                           DefaultImplementationRules(), fctx);
+  fctx.cardinality_oracle = [](const std::vector<std::string>&) {
+    return std::optional<double>(77.0);
+  };
+  const auto with_oracle = fsearch.Optimize(fg, PhysicalProperties{},
+                                            DefaultImplementationRules(), fctx);
+  const auto cached_oracle = fsearch.CachedGroupCardinalityForTest(fg);
+
+  ASSERT_TRUE(hash_semi && merge_semi);
+  EXPECT_DOUBLE_EQ(hash_semi->estimated_rows, merge_semi->estimated_rows);
+  ASSERT_TRUE(band_only && nl_only && bnl_only);
+  EXPECT_DOUBLE_EQ(band_only->estimated_rows, nl_only->estimated_rows);
+  EXPECT_DOUBLE_EQ(band_only->estimated_rows, bnl_only->estimated_rows);
+  ASSERT_TRUE(assoc_ld && assoc_rd);
+  EXPECT_DOUBLE_EQ(assoc_ld->estimated_rows, assoc_rd->estimated_rows);
+  ASSERT_GE(seen_ld.size(), 2U);
+  for (const double r : seen_ld) {
+    EXPECT_DOUBLE_EQ(r, assoc_ld->estimated_rows);
+  }
+  for (const double r : seen_rd) {
+    EXPECT_DOUBLE_EQ(r, assoc_rd->estimated_rows);
+  }
+  ASSERT_TRUE(before_filt && cached_before && after_filt && with_oracle &&
+              cached_oracle);
+  EXPECT_DOUBLE_EQ(before_filt->estimated_rows, 200.0);
+  EXPECT_EQ(cached_before->filter_version, 0U);
+  EXPECT_FALSE(cached_stale.has_value());
+  EXPECT_LT(after_filt->estimated_rows, 200.0);
+  EXPECT_DOUBLE_EQ(with_oracle->estimated_rows, 77.0);
+  EXPECT_TRUE(cached_oracle->overridden);
+}
+
 }  // namespace tinylamb::cascades

@@ -520,8 +520,10 @@ Plan BuildIndexScan(const Table& tbl, const Index& idx, const TS& st, Vals beg,
       req.require_row_position, req.wait_for_write_intent, limit_hint);
 }
 
+// Adjusts partial-scan local_cost only; never mutates the Group's logical
+// estimated_rows.
 void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
-                    double* cost, double* est_rows) {
+                    double* cost) {
   if (req.limit_hint == kNoLimit || ctx.query == nullptr) {
     return;
   }
@@ -537,7 +539,6 @@ void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
     if (!req.require_row_position && CanShortCircuitUnorderedLimit(q, req)) {
       *cost =
           std::min(*cost, 16.0 + ((rows / std::max(fsel, 1e-6)) * heap_mult));
-      *est_rows = std::min(*est_rows, rows);
     }
     return;
   }
@@ -554,7 +555,6 @@ void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
   if (plan->IsOrderedBy(ord_exprs, ord_asc, ord_nf) &&
       c::SatisfiesOrderingCollation(plan, req) && !plan->OrderIsMeasured()) {
     *cost = std::min(*cost, (rows / std::max(fsel, 1e-6)) * heap_mult);
-    *est_rows = std::min(*est_rows, rows);
   }
 }
 
@@ -863,8 +863,9 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
            tbl.IndexCount() > 0)
               ? 2.0
               : 1.0;
-  double rows = ctx.cardinality_override.value_or(ToD(fs->GetStats().Rows()));
-  ApplyLimitHint(fs, req, ctx, fsel, &cost, &rows);
+  const double rows = ctx.cardinality_override.value_or(
+      ctx.group_rows.value_or(ToD(fs->GetStats().Rows())));
+  ApplyLimitHint(fs, req, ctx, fsel, &cost);
   return MkAlt(std::move(fs), cost, rows);
 }
 
@@ -911,7 +912,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     return RenameToRelation(std::move(p), rel, phys);
   };
   const auto push = [&](Plan p, double cost, double rows) {
-    ApplyLimitHint(p, req, ctx, fsel, &cost, &rows);
+    ApplyLimitHint(p, req, ctx, fsel, &cost);
     out.push_back(MkAlt(std::move(p), cost, rows));
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
@@ -3633,7 +3634,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
             ? (lr * 0.5) + (cands * 0.5)
             : 12.0 + lr +
                   (cands * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
-    ApplyLimitHint(late, req, ctx, 1.0, &cost, &est);
+    ApplyLimitHint(late, req, ctx, 1.0, &cost);
     alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
   }
   return alts;
@@ -3672,9 +3673,11 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                          nullptr, bin_ord, ctx, &cost);
   const size_t out = ctx.cardinality_override.has_value()
                          ? RowEstimate(*ctx.cardinality_override)
-                         : EstimateJoinOutput(kind, left, right, {}, *cond,
-                                              nullptr, &ctx, memo)
-                               .out_rows;
+                         : (ctx.group_rows.has_value()
+                                ? RowEstimate(*ctx.group_rows)
+                                : EstimateJoinOutput(kind, left, right, {},
+                                                     *cond, nullptr, &ctx, memo)
+                                      .out_rows);
   cost = (cost + ToD(out)) * ((lo && ro) ? 0.8 : 1.0);
   return One(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
                                        Cols{rc}, kind, cmp, *cond, out),
@@ -4311,8 +4314,8 @@ Alts ImplSelection(const RuleArgs& a) {
   if (s.get() == ch.plan.get()) {
     return One(ch.plan, 0, ch.estimated_rows);
   }
-  const double out =
-      a.ctx.cardinality_override.value_or(ToD(s->EmitRowCount()));
+  const double out = a.ctx.cardinality_override.value_or(
+      a.ctx.group_rows.value_or(ToD(s->EmitRowCount())));
   return One(std::move(s), ch.estimated_rows, out);
 }
 Alts ImplProjection(const RuleArgs& a) {
@@ -4845,7 +4848,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
             gf && !IsConstTrue(gf) && !relational_detail::ContainsQuery(gf)) {
           const TableStatistics stats = dp->GetStats();
           dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
-          emit = std::max(1.0, emit * 0.25);
+          emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
         }
       }
       if (a.ctx.cardinality_override.has_value()) {
@@ -5065,6 +5068,154 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     return built;
   }();
   return rules;
+}
+
+std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
+    const cascades::Memo& memo, cascades::GroupId group,
+    const cascades::LogicalExpression& expr,
+    const cascades::RuleContext& context) {
+  if (group >= memo.GroupCount()) {
+    return std::nullopt;
+  }
+  const c::Group& grp = memo.Get(group);
+  switch (expr.operation) {
+    case LO::kValues:
+      return c::GroupCardinality{.rows = ToD(expr.ValuesRows().size()),
+                                 .filter_version = grp.filter_version,
+                                 .overridden = false};
+    case LO::kDummyScan:
+      return c::GroupCardinality{.rows = 1.0,
+                                 .filter_version = grp.filter_version,
+                                 .overridden = false};
+    case LO::kDerivedPlan: {
+      const Plan& dp = expr.derived_plan;
+      if (!dp) {
+        return std::nullopt;
+      }
+      double emit = ToD(dp->EmitRowCount());
+      const bool is_shared_cte =
+          dp->NodeKind() == PlanKind::kRelationRename &&
+          static_cast<const RelationRenamePlan*>(dp.get())->IsSharedCte();
+      if (is_shared_cte && grp.filter && !IsConstTrue(grp.filter) &&
+          !relational_detail::ContainsQuery(grp.filter)) {
+        emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
+      }
+      return c::GroupCardinality{.rows = emit,
+                                 .filter_version = grp.filter_version,
+                                 .overridden = false};
+    }
+    case LO::kScan: {
+      if (grp.sample_barrier) {
+        return std::nullopt;
+      }
+      const std::string rel = ResolveScanRelation(grp, expr.table, context);
+      if (rel.empty()) {
+        return std::nullopt;
+      }
+      const Table& tbl = *context.tables.at(rel);
+      const TS& st = *context.statistics.at(rel);
+      const Schema& sc = tbl.GetSchema();
+      Expr raw_f = RewriteQualifiers(grp.filter, rel, sc.Name());
+      const Expr filter = IsConstTrue(raw_f) ? nullptr : std::move(raw_f);
+      if (filter && IsConstFalseOrNull(filter)) {
+        return c::GroupCardinality{.rows = 0.0,
+                                   .filter_version = grp.filter_version,
+                                   .overridden = false};
+      }
+      const double rows =
+          filter ? ToD(st.Filter(sc, filter).Rows()) : ToD(st.Rows());
+      return c::GroupCardinality{.rows = rows,
+                                 .filter_version = grp.filter_version,
+                                 .overridden = false};
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<cascades::GroupCardinality> EstimateLogicalJoinCardinality(
+    const cascades::Memo& memo, cascades::GroupId group,
+    const cascades::LogicalExpression& expr,
+    const std::vector<cascades::BestPlan>& children,
+    const cascades::RuleContext& context) {
+  if (group >= memo.GroupCount() || children.size() != 2 || !children[0].plan ||
+      !children[1].plan) {
+    return std::nullopt;
+  }
+  JK kind = JK::kInner;
+  Expr pred = expr.predicate.value_or(nullptr);
+  switch (expr.operation) {
+    case LO::kCrossJoin:
+      kind = JK::kInner;
+      pred = nullptr;
+      break;
+    case LO::kJoin:
+      kind = expr.join_type == static_cast<uint8_t>(JK::kMark)
+                 ? JK::kMark
+                 : (expr.join_type == static_cast<uint8_t>(JK::kSingle)
+                        ? JK::kSingle
+                        : JK::kInner);
+      break;
+    case LO::kOuterJoin:
+      kind = expr.join_type == 1
+                 ? JK::kRightOuter
+                 : (expr.join_type == 2 ? JK::kFullOuter : JK::kLeftOuter);
+      break;
+    case LO::kSemiJoin:
+      kind = JK::kSemi;
+      break;
+    case LO::kAntiJoin:
+      kind = expr.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
+                 ? JK::kNullAwareAnti
+                 : JK::kAnti;
+      break;
+    default:
+      return std::nullopt;
+  }
+  const BP& left = children[0];
+  const BP& right = children[1];
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  const EquiSplit eq =
+      SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+  const auto is_redundant_nn = [&](const Expr& conj) {
+    if (!conj || conj->Type() != TT::kUnaryExp) {
+      return false;
+    }
+    const auto& u = conj->AsUnaryExpression();
+    if (u.Op() != UnaryOperation::kIsNotNull || !u.Child() ||
+        u.Child()->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const CN& col = u.Child()->AsColumnValue().GetColumnName();
+    const int loff = lsc.Offset(col);
+    const int roff = rsc.Offset(col);
+    for (size_t i = 0; i < eq.lcols.size() && i < eq.rcols.size(); ++i) {
+      if (i < eq.null_safe.size() && eq.null_safe[i]) {
+        continue;
+      }
+      if ((loff >= 0 && lsc.Offset(eq.lcols[i]) == loff) ||
+          (roff >= 0 && rsc.Offset(eq.rcols[i]) == roff)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  Exprs card_res;
+  card_res.reserve(eq.residuals.size());
+  for (const Expr& conj : eq.residuals) {
+    if (!is_redundant_nn(conj) &&
+        !IsRedundantEquiJoinConj(left.plan, lsc, conj) &&
+        !IsRedundantEquiJoinConj(right.plan, rsc, conj)) {
+      card_res.push_back(conj);
+    }
+  }
+  const JoinCardEstimate jce =
+      EstimateJoinOutput(kind, left, right, eq.pairs, CombineOrNull(card_res),
+                         &eq.null_safe, &context, &memo);
+  return c::GroupCardinality{.rows = ToD(jce.out_rows),
+                             .filter_version = memo.Get(group).filter_version,
+                             .overridden = false};
 }
 
 }  // namespace tinylamb

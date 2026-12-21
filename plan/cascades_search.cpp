@@ -41,6 +41,7 @@
 #include "expression/unary_expression.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/implementation_rules.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "plan/sort_plan.hpp"
 #include "table/table.hpp"
@@ -1408,6 +1409,8 @@ void AttachPlanExplainInfo(PlanAlternative& alt, const PP& req,
 
 void SearchEngine::Explore(GroupId root) {
   best_.clear();
+  group_card_.clear();
+  group_card_revision_ = memo_.Revision();
   optimizing_.clear();
   next_expression_.clear();
   dirty_children_.clear();
@@ -1892,13 +1895,332 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
   return {};
 }
 
+namespace {
+
+bool IsCardTargetOp(const LE& e, const Group& mg) noexcept {
+  return OneOf(e.operation, LO::kScan, LO::kJoin, LO::kOuterJoin,
+               LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin,
+               LO::kDerivedPlan) ||
+         (e.operation == LO::kSelection && mg.tag != "having" &&
+          mg.tag != "qualify");
+}
+
+double ClampLogicalRows(double rows, const Group& mg,
+                        bool overridden) noexcept {
+  if (std::isnan(rows) || rows < 0.0) {
+    return 0.0;
+  }
+  if (!overridden && mg.logical_properties.max_1_row) {
+    return std::min(rows, 1.0);
+  }
+  return rows;
+}
+
+std::optional<double> LookupExternalCardinalityOverride(
+    const Memo& memo, const Group& mg, const RuleContext& ctx) {
+  if (ctx.cardinality_oracle) {
+    if (rg::any_of(mg.expressions,
+                   [&](const LE& e) { return IsCardTargetOp(e, mg); })) {
+      if (const auto ov = ctx.cardinality_oracle(mg.relations);
+          ov && std::isfinite(*ov) && *ov >= 0.0) {
+        return *ov;
+      }
+    }
+    return std::nullopt;
+  }
+  if (ctx.ce_feedback == nullptr || mg.sample_barrier || mg.relations.empty()) {
+    return std::nullopt;
+  }
+  const bool base_card = mg.HasBaseCardinality();
+  bool has_scan = false, has_join = false;
+  std::vector<const LE*> sels;
+  for (const LE& e : mg.expressions) {
+    if (e.operation == LO::kScan && base_card && mg.relations.size() == 1) {
+      has_scan = true;
+    } else if (e.operation == LO::kJoin && base_card && e.join_type == 0) {
+      has_join = true;
+    } else if (e.operation == LO::kSelection && mg.tag != "having" &&
+               mg.tag != "qualify") {
+      sels.push_back(&e);
+    }
+  }
+  if (!has_scan && !has_join && sels.empty()) {
+    return std::nullopt;
+  }
+  std::vector<std::pair<std::string, uint64_t>> rel_gens;
+  rel_gens.reserve(mg.relations.size());
+  for (const std::string& rel : mg.relations) {
+    const auto tit = ctx.tables.find(rel);
+    if (tit == ctx.tables.end() || tit->second == nullptr) {
+      return std::nullopt;
+    }
+    const std::string_view phys = tit->second->GetSchema().Name();
+    std::string canon =
+        IdentifierEquals(rel, phys) ? rel : (rel + "=" + std::string(phys));
+    rel_gens.emplace_back(std::move(canon), tit->second->LayoutGeneration());
+  }
+  rg::sort(rel_gens, {}, &std::pair<std::string, uint64_t>::first);
+  const auto [uf, ul] =
+      rg::unique(rel_gens, {}, &std::pair<std::string, uint64_t>::first);
+  rel_gens.erase(uf, ul);
+  std::vector<std::string> canon_rels;
+  canon_rels.reserve(rel_gens.size());
+  uint64_t layout_hash = 0;
+  for (const auto& [cr, gen] : rel_gens) {
+    canon_rels.push_back(cr);
+    layout_hash = feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
+  }
+  const auto format_preds = [](const std::vector<Expr>& preds) {
+    std::vector<std::string> conj_texts;
+    for (const Expr& p : preds) {
+      if (!p) {
+        continue;
+      }
+      for (const Expr& c : SplitConjuncts(p)) {
+        if (!c) {
+          continue;
+        }
+        if (c->Type() == TT::kConstantValue && !ContainsParameterSlot(c)) {
+          const Value& v = c->AsConstantValue().GetValue();
+          if (!v.IsNull() && v.Truthy()) {
+            continue;
+          }
+        }
+        conj_texts.push_back(c->ToString());
+      }
+    }
+    rg::sort(conj_texts);
+    const auto [cf, cl] = rg::unique(conj_texts);
+    conj_texts.erase(cf, cl);
+    std::string pred_text;
+    for (size_t ci = 0; ci < conj_texts.size(); ++ci) {
+      if (ci > 0) {
+        pred_text.push_back('\x1f');
+      }
+      pred_text.append(conj_texts[ci]);
+    }
+    return pred_text;
+  };
+  const auto lookup =
+      [&](LO op, const std::string& pred_text) -> std::optional<double> {
+    const uint64_t sig = feedback::MakePlanFeedbackSignature(
+        static_cast<uint8_t>(op), canon_rels, pred_text);
+    if (const auto obs =
+            ctx.ce_feedback->Lookup(feedback::FeedbackKey{sig, layout_hash});
+        obs.has_value() && std::isfinite(obs->observed_rows) &&
+        obs->observed_rows >= 0.0) {
+      return obs->observed_rows;
+    }
+    return std::nullopt;
+  };
+  if (has_scan) {
+    if (const auto hit = lookup(LO::kScan, format_preds({mg.filter}))) {
+      return hit;
+    }
+  }
+  if (has_join) {
+    if (const auto hit = lookup(
+            LO::kJoin, format_preds(memo.ConjunctsWithin(mg.relation_mask)))) {
+      return hit;
+    }
+  }
+  if (!sels.empty()) {
+    std::vector<std::string> sel_keys;
+    sel_keys.reserve(sels.size());
+    for (const LE* se : sels) {
+      std::vector<Expr> ps;
+      if (se->predicate.has_value()) {
+        ps.push_back(*se->predicate);
+      }
+      sel_keys.push_back(format_preds(ps));
+    }
+    rg::sort(sel_keys);
+    const auto [sf, sl] = rg::unique(sel_keys);
+    sel_keys.erase(sf, sl);
+    for (const std::string& sk : sel_keys) {
+      if (const auto hit = lookup(LO::kSelection, sk)) {
+        return hit;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// GroupId-independent canonical expression rank so GroupCardinality is
+// deterministic regardless of rule exploration or insertion order (e.g.
+// (A ⋈ B) ⋈ C vs A ⋈ (B ⋈ C)).
+int CanonicalExprRank(const LE& e) noexcept {
+  switch (e.operation) {
+    case LO::kEmpty:
+      return 0;
+    case LO::kValues:
+    case LO::kDummyScan:
+      return 1;
+    case LO::kScan:
+      return 2;
+    case LO::kDerivedPlan:
+      return 3;
+    case LO::kJoin:
+    case LO::kOuterJoin:
+    case LO::kSemiJoin:
+    case LO::kAntiJoin:
+      return (e.predicate && *e.predicate) ? 4 : 6;
+    case LO::kSelection:
+      return 5;
+    case LO::kCrossJoin:
+      return 6;
+    default:
+      return 7;
+  }
+}
+
+int CountMeasuredPredicateCols(const LE& e, const RuleContext& ctx) {
+  if (!e.predicate || !*e.predicate || ctx.statistics.empty()) {
+    return 0;
+  }
+  int count = 0;
+  for (const Col& col : (*e.predicate)->TouchedColumns()) {
+    if (col.schema.empty()) {
+      continue;
+    }
+    const auto tit = ctx.tables.find(col.schema);
+    const auto sit = ctx.statistics.find(col.schema);
+    if (tit == ctx.tables.end() || !tit->second ||
+        sit == ctx.statistics.end() || !sit->second) {
+      continue;
+    }
+    const int off = tit->second->GetSchema().Offset(Col("", col.name));
+    if (off >= 0 && static_cast<size_t>(off) < sit->second->Columns() &&
+        sit->second->Column(static_cast<size_t>(off)).IsMeasured()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::string CanonicalExprShapeKey(const Memo& memo, const LE& e) {
+  std::string key;
+  for (const GroupId cid : e.children) {
+    if (cid < memo.GroupCount()) {
+      const Group& cg = memo.Get(cid);
+      for (size_t i = 0; i < cg.relations.size(); ++i) {
+        if (i > 0) {
+          key.push_back(',');
+        }
+        key.append(cg.relations[i]);
+      }
+      key.push_back('#');
+      key.append(cg.tag);
+    }
+    key.push_back(';');
+  }
+  key.append(IntegerToString(static_cast<unsigned>(e.operation)));
+  key.push_back(':');
+  key.append(IntegerToString(e.join_type));
+  if (e.predicate && *e.predicate) {
+    std::vector<std::string> parts;
+    for (const Expr& c : SplitConjuncts(*e.predicate)) {
+      if (c) {
+        parts.push_back(c->ToString());
+      }
+    }
+    rg::sort(parts);
+    for (const std::string& p : parts) {
+      key.push_back('\x1f');
+      key.append(p);
+    }
+  }
+  return key;
+}
+
+size_t PickCanonicalExprIndex(const Memo& memo, GroupId g, const Group& mg,
+                              const RuleContext& ctx) {
+  if (mg.expressions.size() <= 1) {
+    return 0;
+  }
+  size_t best_idx = 0;
+  bool have_best = false;
+  int best_rank = 99;
+  int best_neg_meas = 0;
+  size_t best_left_rels = 0;
+  std::string best_shape;
+  for (size_t i = 0; i < mg.expressions.size(); ++i) {
+    const LE& e = mg.expressions[i];
+    if (rg::find(e.children, g) != e.children.end()) {
+      continue;
+    }
+    const int rank = CanonicalExprRank(e);
+    if (have_best && rank > best_rank) {
+      continue;
+    }
+    const int neg_meas = rank == 4 ? -CountMeasuredPredicateCols(e, ctx) : 0;
+    if (have_best && rank == best_rank && neg_meas > best_neg_meas) {
+      continue;
+    }
+    // Prefer left-deep join trees (still GroupId-independent) to align with
+    // Memo::Build's initial shape and keep branch-and-bound bounds tight.
+    const size_t left_rels =
+        (e.children.size() == 2 && e.children[0] < memo.GroupCount())
+            ? memo.Get(e.children[0]).relations.size()
+            : 0;
+    if (have_best && rank == best_rank && neg_meas == best_neg_meas &&
+        left_rels < best_left_rels) {
+      continue;
+    }
+    std::string shape = CanonicalExprShapeKey(memo, e);
+    if (!have_best || rank < best_rank || neg_meas < best_neg_meas ||
+        left_rels > best_left_rels || shape < best_shape) {
+      have_best = true;
+      best_idx = i;
+      best_rank = rank;
+      best_neg_meas = neg_meas;
+      best_left_rels = left_rels;
+      best_shape = std::move(shape);
+    }
+  }
+  return best_idx;
+}
+
+}  // namespace
+
+std::optional<GroupCardinality> SearchEngine::LookupCachedGroupCardinality(
+    GroupId group) const {
+  if (group_card_revision_ != memo_.Revision() || group >= memo_.GroupCount() ||
+      group >= group_card_.size() || !group_card_[group].has_value()) {
+    return std::nullopt;
+  }
+  if (group_card_[group]->filter_version != memo_.Get(group).filter_version) {
+    return std::nullopt;
+  }
+  return group_card_[group];
+}
+
+void SearchEngine::StoreGroupCardinality(GroupId group, GroupCardinality card) {
+  if (group >= memo_.GroupCount()) {
+    return;
+  }
+  if (group_card_revision_ != memo_.Revision()) {
+    group_card_.clear();
+    group_card_revision_ = memo_.Revision();
+  }
+  if (group_card_.size() < memo_.GroupCount()) {
+    group_card_.resize(memo_.GroupCount());
+  }
+  group_card_[group] = card;
+}
+
 std::optional<BestPlan> SearchEngine::OptimizeGroup(
     GroupId g, const PP& properties, const Implement& impl,
     const RuleContext& context) {
   optimize_steps_ = pruned_branches_ = 0;
   optimize_limit_reached_ = false;
+  if (group_card_revision_ != memo_.Revision()) {
+    group_card_.clear();
+    group_card_revision_ = memo_.Revision();
+  }
+  RuleContext mutable_ctx = context;
   bool cycle = false, pruned = false;
-  return OptimizeGroupImpl(g, properties, impl, context,
+  return OptimizeGroupImpl(g, properties, impl, mutable_ctx,
                            std::numeric_limits<double>::infinity(), true,
                            &cycle, &pruned);
 }
@@ -1906,10 +2228,10 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
 std::optional<BestPlan>
 SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
     GroupId g, const PP& properties, const Implement& impl,
-    const RuleContext& context, double upper_bound, bool is_root,
-    bool* hit_cycle, bool* pruned) {
+    RuleContext& context, double upper_bound, bool is_root, bool* hit_cycle,
+    bool* pruned) {
   const PP& props = properties;
-  const RuleContext& ctx = context;
+  RuleContext& ctx = context;
   const double ub = upper_bound;
   constexpr double kInf = std::numeric_limits<double>::infinity();
   const std::string key = IntegerToString(g) + '/' + props.Key();
@@ -1971,7 +2293,57 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
   double best_score = kInf;
   memo_.EnsureLogicalProperties(g);
   const Group& mg = memo_.Get(g);
-  for (size_t idx = 0; idx < mg.expressions.size(); ++idx) {
+  // Resolve Group-level cardinality once per (GroupId, filter_version) BEFORE
+  // costing physical alternatives: kEmpty -> oracle/ce_feedback -> canonical
+  // logical estimate -> max_1_row clamp.
+  std::optional<GroupCardinality> gc = LookupCachedGroupCardinality(g);
+  if (!gc && mg.preserves_base_cardinality && !mg.tag.empty() &&
+      !mg.sample_barrier && !mg.branch_local && !mg.relations.empty()) {
+    const GroupId base_g = memo_.FindGroup(mg.relations);
+    if (base_g != kInvalidGroup && base_g != g) {
+      const Group& bg = memo_.Get(base_g);
+      const bool same_filter =
+          mg.relations.size() > 1 ||
+          (static_cast<bool>(mg.filter) == static_cast<bool>(bg.filter) &&
+           (!mg.filter || mg.filter->ToString() == bg.filter->ToString()));
+      if (same_filter) {
+        if (auto bgc = LookupCachedGroupCardinality(base_g)) {
+          bgc->filter_version = mg.filter_version;
+          gc = *bgc;
+          StoreGroupCardinality(g, *gc);
+        }
+      }
+    }
+  }
+  if (!gc && rg::any_of(mg.expressions, [](const LE& e) {
+        return e.operation == LO::kEmpty;
+      })) {
+    gc = GroupCardinality{
+        .rows = 0.0, .filter_version = mg.filter_version, .overridden = false};
+    StoreGroupCardinality(g, *gc);
+  }
+  if (!gc) {
+    if (const auto ov = LookupExternalCardinalityOverride(memo_, mg, ctx)) {
+      gc = GroupCardinality{
+          .rows = *ov, .filter_version = mg.filter_version, .overridden = true};
+      StoreGroupCardinality(g, *gc);
+    }
+  }
+  const size_t canon_idx = (!gc && mg.expressions.size() > 1)
+                               ? PickCanonicalExprIndex(memo_, g, mg, ctx)
+                               : 0;
+  if (!gc && ctx.implementation_rules != nullptr && !mg.expressions.empty()) {
+    if (auto leaf_gc = ::tinylamb::EstimateLogicalLeafCardinality(
+            memo_, g, mg.expressions[canon_idx], ctx)) {
+      leaf_gc->rows = ClampLogicalRows(leaf_gc->rows, mg, false);
+      gc = *leaf_gc;
+      StoreGroupCardinality(g, *gc);
+    }
+  }
+  const size_t first_idx = gc.has_value() ? 0 : canon_idx;
+  for (size_t pos = 0; pos < mg.expressions.size(); ++pos) {
+    const size_t idx =
+        (pos == 0) ? first_idx : (pos <= first_idx ? pos - 1 : pos);
     const LE& e = mg.expressions[idx];
     auto base = RequiredChildProperties(e, props);
     if (base.size() != e.children.size()) {
@@ -2032,119 +2404,50 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
         any_pruned = true;
         continue;
       }
-      // Resolve cardinality_oracle / CeFeedbackCache BEFORE invoking
-      // implementation rules so local_cost reflects the overridden cardinality.
-      std::optional<double> card_override;
-      const bool is_card_target_op =
-          OneOf(e.operation, LO::kScan, LO::kJoin, LO::kOuterJoin,
-                LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin,
-                LO::kDerivedPlan) ||
-          (e.operation == LO::kSelection && mg.tag != "having" &&
-           mg.tag != "qualify");
-      if (ctx.cardinality_oracle && is_card_target_op) {
-        if (const auto ov = ctx.cardinality_oracle(mg.relations);
-            ov && std::isfinite(*ov) && *ov >= 0.0) {
-          card_override = *ov;
+      if (!gc && ctx.implementation_rules != nullptr) {
+        std::optional<GroupCardinality> est_gc =
+            ::tinylamb::EstimateLogicalJoinCardinality(memo_, g, e, kids, ctx);
+        if (!est_gc && kids.size() == 1 &&
+            OneOf(e.operation, LO::kProjection, LO::kSort, LO::kWindow)) {
+          est_gc = GroupCardinality{.rows = kids[0].estimated_rows,
+                                    .filter_version = mg.filter_version,
+                                    .overridden = false};
+        } else if (!est_gc && e.operation == LO::kUnionAll && !kids.empty()) {
+          double sum = 0.0;
+          for (const BestPlan& kp : kids) {
+            sum += std::isfinite(kp.estimated_rows)
+                       ? std::max(0.0, kp.estimated_rows)
+                       : kp.estimated_rows;
+          }
+          est_gc = GroupCardinality{.rows = sum,
+                                    .filter_version = mg.filter_version,
+                                    .overridden = false};
         }
-      } else if (ctx.ce_feedback != nullptr && !mg.sample_barrier &&
-                 !mg.relations.empty()) {
-        const bool base_card = mg.HasBaseCardinality();
-        const bool fb_scan =
-            e.operation == LO::kScan && base_card && mg.relations.size() == 1;
-        const bool fb_join =
-            e.operation == LO::kJoin && base_card && e.join_type == 0;
-        const bool fb_sel = e.operation == LO::kSelection &&
-                            mg.tag != "having" && mg.tag != "qualify";
-        if (fb_scan || fb_join || fb_sel) {
-          std::vector<std::pair<std::string, uint64_t>> rel_gens;
-          rel_gens.reserve(mg.relations.size());
-          bool all_tables_known = true;
-          for (const std::string& rel : mg.relations) {
-            const auto tit = ctx.tables.find(rel);
-            if (tit == ctx.tables.end() || tit->second == nullptr) {
-              all_tables_known = false;
-              break;
-            }
-            const std::string_view phys = tit->second->GetSchema().Name();
-            std::string canon = IdentifierEquals(rel, phys)
-                                    ? rel
-                                    : (rel + "=" + std::string(phys));
-            rel_gens.emplace_back(std::move(canon),
-                                  tit->second->LayoutGeneration());
-          }
-          if (all_tables_known) {
-            rg::sort(rel_gens, {}, &std::pair<std::string, uint64_t>::first);
-            const auto [uf, ul] = rg::unique(
-                rel_gens, {}, &std::pair<std::string, uint64_t>::first);
-            rel_gens.erase(uf, ul);
-            std::vector<std::string> canon_rels;
-            canon_rels.reserve(rel_gens.size());
-            uint64_t layout_hash = 0;
-            for (const auto& [cr, gen] : rel_gens) {
-              canon_rels.push_back(cr);
-              layout_hash =
-                  feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
-            }
-            std::vector<std::string> conj_texts;
-            const auto add_pred = [&](const Expr& p) {
-              if (!p) {
-                return;
-              }
-              for (const Expr& c : SplitConjuncts(p)) {
-                if (!c) {
-                  continue;
-                }
-                if (c->Type() == TT::kConstantValue &&
-                    !ContainsParameterSlot(c)) {
-                  const Value& v = c->AsConstantValue().GetValue();
-                  if (!v.IsNull() && v.Truthy()) {
-                    continue;
-                  }
-                }
-                conj_texts.push_back(c->ToString());
-              }
-            };
-            if (fb_scan) {
-              add_pred(mg.filter);
-            } else if (fb_join) {
-              for (const Expr& c : memo_.ConjunctsWithin(mg.relation_mask)) {
-                add_pred(c);
-              }
-            } else if (e.predicate.has_value()) {
-              add_pred(*e.predicate);
-            }
-            rg::sort(conj_texts);
-            const auto [cf, cl] = rg::unique(conj_texts);
-            conj_texts.erase(cf, cl);
-            std::string pred_text;
-            for (size_t ci = 0; ci < conj_texts.size(); ++ci) {
-              if (ci > 0) {
-                pred_text.push_back('\x1f');
-              }
-              pred_text.append(conj_texts[ci]);
-            }
-            const uint64_t sig = feedback::MakePlanFeedbackSignature(
-                static_cast<uint8_t>(e.operation), canon_rels, pred_text);
-            if (const auto obs = ctx.ce_feedback->Lookup(
-                    feedback::FeedbackKey{sig, layout_hash});
-                obs.has_value() && std::isfinite(obs->observed_rows) &&
-                obs->observed_rows >= 0.0) {
-              card_override = obs->observed_rows;
-            }
-          }
+        if (est_gc && std::isfinite(est_gc->rows)) {
+          est_gc->rows = ClampLogicalRows(est_gc->rows, mg, false);
+          gc = *est_gc;
+          StoreGroupCardinality(g, *gc);
         }
       }
-      std::optional<RuleContext> overridden_ctx;
+      const std::optional<double> card_override =
+          (gc && gc->overridden && IsCardTargetOp(e, mg))
+              ? std::optional<double>(gc->rows)
+              : std::nullopt;
+      const std::optional<double> grp_rows =
+          gc ? std::optional<double>(gc->rows) : std::nullopt;
+      struct
+          ScopedCardCtx {  // NOLINT(cppcoreguidelines-special-member-functions)
+        RuleContext& rc;
+        std::optional<double> prev_ov;
+        std::optional<double> prev_gr;
+        ~ScopedCardCtx() {
+          rc.cardinality_override = prev_ov;
+          rc.group_rows = prev_gr;
+        }
+      } scoped_ctx{ctx, ctx.cardinality_override, ctx.group_rows};
+      ctx.cardinality_override = card_override;
+      ctx.group_rows = grp_rows;
       const RuleContext* impl_ctx = &ctx;
-      if (card_override.has_value()) {
-        overridden_ctx = ctx;
-        overridden_ctx->cardinality_override = card_override;
-        impl_ctx = &*overridden_ctx;
-      } else if (ctx.cardinality_override.has_value()) {
-        overridden_ctx = ctx;
-        overridden_ctx->cardinality_override.reset();
-        impl_ctx = &*overridden_ctx;
-      }
       RunGuarded(
           "implementation for", static_cast<unsigned>(e.operation),
           &rule_failure_count_, [&] {
@@ -2153,13 +2456,25 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               if (!alt.plan || !std::isfinite(alt.local_cost)) {
                 continue;
               }
-              if (card_override.has_value() && !is_empty &&
-                  alt.plan->NodeKind() != PlanKind::kEmpty) {
-                const bool limit_capped = props.limit_hint != kMaxSize &&
-                                          alt.estimated_rows < *card_override;
-                if (!limit_capped) {
-                  alt.estimated_rows = *card_override;
+              if (is_empty || alt.plan->NodeKind() == PlanKind::kEmpty) {
+                alt.estimated_rows = 0.0;
+                if (!gc || !gc->overridden) {
+                  gc = GroupCardinality{.rows = 0.0,
+                                        .filter_version = mg.filter_version,
+                                        .overridden = false};
+                  StoreGroupCardinality(g, *gc);
                 }
+              } else if (gc.has_value()) {
+                alt.estimated_rows = gc->rows;
+              } else if (std::isfinite(alt.estimated_rows) &&
+                         alt.estimated_rows >= 0.0) {
+                const double clamped =
+                    ClampLogicalRows(alt.estimated_rows, mg, false);
+                gc = GroupCardinality{.rows = clamped,
+                                      .filter_version = mg.filter_version,
+                                      .overridden = false};
+                StoreGroupCardinality(g, *gc);
+                alt.estimated_rows = clamped;
               }
               const double acc = alt.child_cost_override.value_or(ccost);
               double cost = acc + alt.local_cost;

@@ -1610,6 +1610,14 @@ std::vector<GroupId> Memo::DrainTouchedGroups() {
   std::swap(out, touched_groups_);
   return out;
 }
+GroupId Memo::FindGroup(const StrVec& relations) const {
+  const StrVec rels = NormalizeRels(relations);
+  if (rels.empty()) {
+    return kInvalidGroup;
+  }
+  const auto it = groups_by_key_.find(GroupKey(rels));
+  return it != groups_by_key_.end() ? it->second : kInvalidGroup;
+}
 StatusOr<GroupId> Memo::TryEnsureGroup(
     StrVec relations) {  // NOLINT(misc-no-recursion)
   const StrVec rels = NormalizeRels(std::move(relations));

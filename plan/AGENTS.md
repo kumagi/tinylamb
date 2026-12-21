@@ -21,8 +21,9 @@ Wave 10, resolving V4 layering debt).
 - `full_scan_plan.{hpp,cpp}` — `FullScanPlan` plus the **clustered index
   order** claim: `ClusteredOrderColumn(table, stats)` returns the single column
   whose stored ascending order a plain scan can *prove* (unique single-column
-  key + NOT NULL + ANALYZE correlation 1.0 + an unchanged
-  `Table::LayoutGeneration()` + no in-place rewrite in this process), and
+  key + NOT NULL + measured `ColumnStats::IsNonDecreasing()` + an unchanged
+  `Table::LayoutGeneration()` + no in-place rewrite in this process;
+  `Correlation()` is I/O locality only), and
   `AnyResolvedTableHasClusteredOrder(ctx)` lets the query engine keep such a
   statement out of the compiled-plan cache (the claim is revocable, so a plan
   that folded a LIMIT or an incremental sort on it must not outlive the
@@ -97,6 +98,23 @@ Wave 10, resolving V4 layering debt).
   `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
   `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
   `Limit(Sort->TopN)` to price local work without double-counting child costs.
+  `SearchEngine` caches one canonical `GroupCardinality` per
+  `(GroupId, filter_version)` (invalidated on `Memo::Revision()` / `Explore()`):
+  `kEmpty` (`0`) → `cardinality_oracle` → `ce_feedback` (gated by
+  `Group::HasBaseCardinality()`) → `GroupId`-independent canonical logical
+  estimate (`EstimateLogicalLeafCardinality` / `EstimateLogicalJoinCardinality`)
+  → `max_1_row` clamp, exposed via `RuleContext::group_rows` and applied to
+  every alternative's `estimated_rows` and sort-enforcer penalty
+  (`ApplyLimitHint` adjusts `local_cost` only).
+- `output_statistics.hpp` — shared `plan_detail::{ProjectedStats, GroupedStats,
+  JoinedStats}` (defined in `projection_plan.cpp`, `aggregation_plan.cpp`,
+  `product_plan.cpp`). `JoinedStats` is shared by `ProductPlan`,
+  `MergeJoinPlan`, `BandJoinPlan`, and `LateMaterializationJoinPlan` (equi-key
+  NDV clamp, `[min, max]` intersection, non-null-safe NULL clearing, outer-join
+  unmatched NULL padding, layout-proof clearing). `LpBound` in
+  `implementation_rules.cpp` accepts only unfiltered base-table counts from a
+  fresh `LayoutGeneration()` (`!RowsRewrittenInPlace()`) with
+  `NormsExactUpper()` or proven single-key uniqueness.
 - `product_plan.{hpp,cpp}` — `ProductPlan::HasExplicitBuildSide()` and
   `ProductPlan::BuildLeft()` (weighted by estimated row bytes via
   `ColumnStats::AvgWidthBytes()`) are the single source of truth for HashJoin

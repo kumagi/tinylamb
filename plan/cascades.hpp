@@ -232,6 +232,10 @@ class Memo {
   [[nodiscard]] StatusOr<GroupId> TryEnsureGroup(
       std::vector<std::string> relations);
   GroupId EnsureGroup(std::vector<std::string> relations);
+  // Returns the untagged base group for `relations`, or kInvalidGroup if
+  // absent.
+  [[nodiscard]] GroupId FindGroup(
+      const std::vector<std::string>& relations) const;
   bool RegisterAuxRelation(const std::string& name);
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
@@ -625,6 +629,15 @@ class RuleSet {
 
 class ImplementationRuleSet;
 
+// Canonical logical output cardinality cached once per (GroupId,
+// filter_version) inside SearchEngine so every physical alternative, sort
+// enforcer, and parent group sees one consistent row count.
+struct GroupCardinality {
+  double rows{0.0};
+  uint64_t filter_version{0};
+  bool overridden{false};  // From cardinality_oracle or ce_feedback.
+};
+
 struct RuleContext {
   TransactionContext* transaction{nullptr};
   const QueryData* query{nullptr};
@@ -642,6 +655,11 @@ struct RuleContext {
   // cardinality_oracle or ce_feedback BEFORE invoking implementation rules so
   // local_cost reflects the overridden cardinality.
   std::optional<double> cardinality_override{};
+  // Canonical logical output cardinality of the current Memo Group (resolved
+  // once per (GroupId, filter_version) before costing alternatives). Distinct
+  // from cardinality_override so it never distorts scan access-row costing or
+  // non-inner join match_rows.
+  std::optional<double> group_rows{};
 
   static const RuleContext& Empty();
 };
@@ -830,6 +848,10 @@ class SearchEngine {
   [[nodiscard]] size_t PrunedBranches() const { return pruned_branches_; }
   [[nodiscard]] size_t OptimizeSteps() const { return optimize_steps_; }
   [[nodiscard]] size_t RuleFailureCount() const { return rule_failure_count_; }
+  [[nodiscard]] std::optional<GroupCardinality> CachedGroupCardinalityForTest(
+      GroupId group) const {
+    return LookupCachedGroupCardinality(group);
+  }
   [[nodiscard]] std::optional<BestPlan> Optimize(
       GroupId root, const PhysicalProperties& properties,
       const Implement& implement, const RuleContext& context);
@@ -865,14 +887,19 @@ class SearchEngine {
       const Implement& implement, const RuleContext& context);
   [[nodiscard]] std::optional<BestPlan> OptimizeGroupImpl(
       GroupId group, const PhysicalProperties& properties,
-      const Implement& implement, const RuleContext& context,
-      double upper_bound, bool is_root, bool* hit_cycle, bool* pruned);
+      const Implement& implement, RuleContext& context, double upper_bound,
+      bool is_root, bool* hit_cycle, bool* pruned);
+  [[nodiscard]] std::optional<GroupCardinality> LookupCachedGroupCardinality(
+      GroupId group) const;
+  void StoreGroupCardinality(GroupId group, GroupCardinality card);
 
   Memo memo_;
   const RuleSet* rules_;
   std::unordered_map<GroupId, size_t> next_expression_;
   std::unordered_map<GroupId, std::unordered_set<GroupId>> dirty_children_;
   std::unordered_map<std::string, MemoizedBest> best_;
+  std::vector<std::optional<GroupCardinality>> group_card_;
+  size_t group_card_revision_{0};
   std::unordered_set<std::string> applied_rules_;
   std::unordered_set<std::string> optimizing_;
   std::unordered_map<std::string, size_t> rule_attempt_counts_;
