@@ -902,10 +902,9 @@ namespace plan_cache_detail {
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 15> kToggles = {{
+  static constexpr std::array<Entry, 14> kToggles = {{
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
       {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
-      {"TINYLAMB_DISABLE_OUTER_OR_BRANCHES", 11, M::kStarts1},
       {"TINYLAMB_DISABLE_OUTER_FETCH_TIES", 12, M::kOn},
       {"TINYLAMB_DISABLE_PACKED_ORDER_KEY", 21, M::kOn},
       {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kOn},

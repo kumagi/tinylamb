@@ -83,7 +83,6 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_DISTINCT_ON_TOP1` | Disable the ordered-winner fast path for `DISTINCT ON`; enabled when the value starts with `1`. |
 | `TINYLAMB_DISABLE_FAST_LIKE` | Disable the literal-pattern LIKE fast path when the value starts with `1`; re-read by the explicit runtime reload helper. |
 | `TINYLAMB_DISABLE_FAST_REGEX` | Disable the fast regex search path when the value starts with `1`; re-read by the explicit runtime reload helper. |
-| `TINYLAMB_DISABLE_OUTER_OR_BRANCHES` | Disable outer-join OR-branch expansion when the value starts with `1`. |
 | `TINYLAMB_DISABLE_QUALIFY_PUSHDOWN` | Disable partition-only QUALIFY-to-WHERE pushdown; enabled when the value is nonempty and does not start with `0`. |
 | `TINYLAMB_DISABLE_OUTER_FETCH_TIES` | Disable streaming `FETCH ... WITH TIES` when set to a nonempty value not starting with `0`; unset, empty, or `0`-prefixed values keep the streaming path enabled. |
 | `TINYLAMB_DISABLE_WINDOW_HALO` | Disable bounded window halo planner rule (`RuleWindowHaloTopN` in `plan/cascades.cpp`) when set to a nonempty value not starting with `0` (the executor halo fast path in `executor/detail/window_eval.cpp` was retired in Wave 9c). |
