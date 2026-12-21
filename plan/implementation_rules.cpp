@@ -2869,10 +2869,46 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
   return *delta_out < 0.0;
 }
 
-bool KeysMatchAnnotation(const Cols& ann, const Cols& keys, bool non_empty) {
-  return (!non_empty || !ann.empty()) && ann.size() == keys.size() &&
-         rg::all_of(keys,
-                    [&](const CN& k) { return rg::find(ann, k) != ann.end(); });
+bool CanAcceptDynamicFilterProbe(const Memo& memo, const BP& probe) {
+  if (!probe.plan ||
+      (probe.group != c::kInvalidGroup && probe.group < memo.GroupCount() &&
+       memo.Get(probe.group).sample_barrier)) {
+    return false;
+  }
+  if (FilterProbeKind(probe.plan) != FilterProbe::kOther) {
+    return true;
+  }
+  const PlanBase* cur = probe.plan.get();
+  while (cur != nullptr) {
+    switch (cur->NodeKind()) {
+      case PlanKind::kRelationRename: {
+        const auto* rn = static_cast<const RelationRenamePlan*>(cur);
+        if (rn->IsSharedCte()) {
+          return false;
+        }
+        cur = rn->GetSource().get();
+        break;
+      }
+      case PlanKind::kProjection:
+        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        break;
+      case PlanKind::kSelection:
+        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        break;
+      case PlanKind::kFullScan:
+      case PlanKind::kIndexScan:
+      case PlanKind::kIndexOnlyScan:
+        return true;
+      case PlanKind::kProduct: {
+        const auto* prod = static_cast<const ProductPlan*>(cur);
+        return prod->Kind() == JK::kInner ||
+               (prod->Kind() == JK::kSemi && !prod->BuildLeft());
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
 }
 
 bool CollectDirectBaseScanFiltersImpl(const Memo& memo, GroupId gid,
@@ -3434,17 +3470,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           cost = std::max(0.0, cost + delta + flip_delta);
           return true;
         };
-        const bool r_ann =
-            (right.group != c::kInvalidGroup &&
-             KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
-                                 eq.rcols, true)) ||
-            FilterProbeKind(right.plan) != FilterProbe::kOther;
-        if (!(df_can_build_left && r_ann &&
+        if (!(df_can_build_left && CanAcceptDynamicFilterProbe(memo, right) &&
               try_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols,
                      rr)) &&
             df_can_build_right && !r_hyb &&
-            (left.plan->NodeKind() == PlanKind::kProduct ||
-             FilterProbeKind(left.plan) != FilterProbe::kOther)) {
+            CanAcceptDynamicFilterProbe(memo, left)) {
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
         }
       }
