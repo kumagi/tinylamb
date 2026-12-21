@@ -68,6 +68,11 @@
 #include <llvm/Analysis/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <llvm/IR/IntrinsicsX86.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <llvm/IR/IntrinsicsAArch64.h>
+#endif
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -2610,6 +2615,125 @@ Val* EmitBytesComparison(IrUnit& u, BO op, SliceViewIr left,
                      u.b.CreateICmp(spred, cmp, zero)));
 }
 
+// E5: unrolled fixed-length equality compare against a <= 16B constant.
+Val* EmitFixedLenBytesEq(IrUnit& u, SliceViewIr var, std::string_view imm,
+                         bool negate) {
+  auto* fn = u.b.GetInsertBlock()->getParent();
+  auto* eq_bb = u.BB(fn, "flcmp.eq");
+  auto* miss_bb = u.BB(fn, "flcmp.miss");
+  auto* done_bb = u.BB(fn, "flcmp.done");
+  CBr(u, u.Eq(var.length, u.I64(imm.size())), eq_bb, miss_bb);
+  SetIP(u, eq_bb);
+  size_t off = 0;
+  Val* ok = BTrue(u);
+  while (off + 8 <= imm.size()) {
+    uint64_t expected = 0;
+    std::memcpy(&expected, imm.data() + off, 8);
+    Val* got = u.Load(u.i64, Gep(u, u.i8, var.data, u.I64(off)), 1);
+    ok = u.And(ok, u.Eq(got, u.I64(expected)));
+    off += 8;
+  }
+  if (off + 4 <= imm.size()) {
+    uint32_t expected = 0;
+    std::memcpy(&expected, imm.data() + off, 4);
+    Val* got = u.Load(u.i32, Gep(u, u.i8, var.data, u.I64(off)), 1);
+    ok = u.And(ok, u.Eq(got, u.I32(expected)));
+    off += 4;
+  }
+  if (off + 2 <= imm.size()) {
+    uint16_t expected = 0;
+    std::memcpy(&expected, imm.data() + off, 2);
+    Val* got = u.Load(u.i16, Gep(u, u.i8, var.data, u.I64(off)), 1);
+    ok = u.And(ok, u.Eq(got, llvm::ConstantInt::get(u.i16, expected)));
+    off += 2;
+  }
+  if (off < imm.size()) {
+    const auto expected = static_cast<uint8_t>(imm[off]);
+    Val* got = u.LoadAt(u.i8, var.data, u.I64(off));
+    ok = u.And(ok, u.Eq(got, I8(u, expected)));
+  }
+  Val* hit_val = u.Z64(ok);
+  Br(u, done_bb);
+  SetIP(u, miss_bb);
+  Br(u, done_bb);
+  SetIP(u, done_bb);
+  Val* same = u.Phi2(u.i64, hit_val, eq_bb, u.I64(0), miss_bb);
+  return negate ? u.Xor(same, u.I64(1)) : same;
+}
+
+// E7a: constant <= 16-slot LUT for pure simple CASE on INT64 key. Uses
+// SSSE3/AVX2 pshufb or NEON tbl1 for byte values (portable fallback otherwise),
+// keeping ELSE/NULL slots separate and returning ELSE when key is NULL.
+SsaLane EmitCaseLut(IrUnit& u, const CaseLutHint& h, const SsaLane& key) {
+  auto* fn = u.b.GetInsertBlock()->getParent();
+  Val* rel = u.Sub(key.bits, u.I64(U64(h.base)));
+  Val* in_rng = u.And(u.Not(key.is_null),
+                      u.Ult(rel, u.I64(static_cast<uint64_t>(h.span))));
+  Val* idx = u.Sel(in_rng, rel, u.I64(0));
+  Val* lut_val = nullptr;
+  if (h.all_byte_values) {
+    array<uint8_t, 16> bytes{};
+    for (uint8_t s = 0; s < 16; ++s) {
+      bytes[s] = static_cast<uint8_t>(h.values[s] & 0xFF);
+    }
+    Val* picked = nullptr;
+    const auto feats = jit_detail::TryGetHostTargetFeaturesLE();
+#if defined(__x86_64__) || defined(_M_X64)
+    if (feats && (feats->find("+ssse3") != std::string_view::npos ||
+                  feats->find("+avx2") != std::string_view::npos)) {
+      auto* vec_ty = llvm::FixedVectorType::get(u.i8, 16);
+      Val* tbl = llvm::ConstantDataVector::get(*u.ctx, bytes);
+      Val* shuf_idx =
+          u.b.CreateInsertElement(llvm::Constant::getNullValue(vec_ty),
+                                  u.b.CreateTrunc(idx, u.i8), u.I64(0));
+      Val* res_vec = u.b.CreateCall(
+          u.Intrinsic(Intr::x86_ssse3_pshuf_b_128, {}), {tbl, shuf_idx});
+      picked = u.b.CreateExtractElement(res_vec, u.I64(0));
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (feats && feats->find("+neon") != std::string_view::npos) {
+      auto* vec_ty = llvm::FixedVectorType::get(u.i8, 16);
+      Val* tbl = llvm::ConstantDataVector::get(*u.ctx, bytes);
+      Val* shuf_idx =
+          u.b.CreateInsertElement(llvm::Constant::getNullValue(vec_ty),
+                                  u.b.CreateTrunc(idx, u.i8), u.I64(0));
+      Val* res_vec = u.b.CreateCall(
+          u.Intrinsic(Intr::aarch64_neon_tbl1, {vec_ty}), {tbl, shuf_idx});
+      picked = u.b.CreateExtractElement(res_vec, u.I64(0));
+    }
+#else
+    (void)feats;
+#endif
+    if (!picked) {
+      auto* init = llvm::ConstantDataArray::get(*u.ctx, bytes);
+      auto* gv = new llvm::GlobalVariable(
+          *fn->getParent(), init->getType(), /*isConstant=*/true,
+          llvm::GlobalValue::PrivateLinkage, init, "lamb.case.lut8");
+      gv->setAlignment(llvm::Align(16));
+      gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      picked = u.LoadAt(u.i8, gv, idx);
+    }
+    lut_val = u.Z64(picked);
+  } else {
+    array<uint64_t, 17> table{};
+    for (uint8_t s = 0; s < 16; ++s) table[s] = U64(h.values[s]);
+    table[16] = U64(h.else_val);
+    auto* init = llvm::ConstantDataArray::get(*u.ctx, table);
+    auto* gv = new llvm::GlobalVariable(
+        *fn->getParent(), init->getType(), /*isConstant=*/true,
+        llvm::GlobalValue::PrivateLinkage, init, "lamb.case.lut64");
+    gv->setAlignment(llvm::Align(alignof(int64_t)));
+    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    Val* safe_idx = u.Sel(in_rng, rel, u.I64(16));
+    lut_val = u.LoadAt(u.i64, gv, safe_idx);
+  }
+  Val* final_bits = u.Sel(in_rng, lut_val, u.I64(U64(h.else_val)));
+  Val* slot_null =
+      u.Ne(u.And(u.LShr(u.I64(h.null_mask), idx), u.I64(1)), u.I64(0));
+  Val* final_null = u.Sel(in_rng, slot_null, u.b.getInt1(h.else_is_null));
+  return {final_bits, final_null, false};
+}
+
 // Direct unsigned lexicographic comparison of two 16B zero-padded StringSlice
 // descriptors (8B-aligned, active non-NULL lanes only).
 Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot) {
@@ -3696,6 +3820,23 @@ void CodegenBuilder::EmitStage(
     }
     return nullptr;
   };
+  auto find_const_spec = [](const StageOptResult* opt, size_t id,
+                            ConstSpecializeHint::Kind kind) noexcept
+      -> const ConstSpecializeHint* {
+    if (!opt) return nullptr;
+    for (const auto& h : opt->const_spec_hints) {
+      if (h.inst_id == id && h.kind == kind) return &h;
+    }
+    return nullptr;
+  };
+  auto find_case_lut = [](const StageOptResult* opt,
+                          size_t id) noexcept -> const CaseLutHint* {
+    if (!opt) return nullptr;
+    for (const auto& h : opt->case_lut_hints) {
+      if (h.root_select_id == id) return &h;
+    }
+    return nullptr;
+  };
   auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
                       Val* literals, const DerivedMap& derived,
                       span<Val* const> num_lit_slots, Val* physical,
@@ -4210,6 +4351,22 @@ void CodegenBuilder::EmitStage(
               break;
             }
           }
+          if (inst.arity == 2 &&
+              (inst.builtin == ScalarFunctionId::kInternalShiftLeft ||
+               inst.builtin == ScalarFunctionId::kInternalShiftRight)) {
+            if (const auto* sh = find_const_spec(
+                    opt, id, ConstSpecializeHint::Kind::kShiftWidth)) {
+              Val* amt = u.I64(sh->param);
+              Val* shifted =
+                  inst.builtin == ScalarFunctionId::kInternalShiftLeft
+                      ? u.Shl(arg.value.bits, amt)
+                      : u.LShr(arg.value.bits, amt);
+              value = SsaLane{shifted, u.Or(arg.value.is_null,
+                                            values[arg1_id].value.is_null)};
+              failed = child_failed;
+              break;
+            }
+          }
           if (auto direct = EmitNumericBuiltin(
                   u, inst.builtin, arg.value,
                   inst.arity >= 2 ? &values[arg1_id].value : nullptr,
@@ -4469,6 +4626,13 @@ void CodegenBuilder::EmitStage(
         case kIfError:
         case kSelect:
         case kCoalesce: {
+          if (inst.kind == kSelect) {
+            if (const CaseLutHint* lut = find_case_lut(opt, id)) {
+              value = EmitCaseLut(u, *lut, values[lut->key_id].value);
+              failed = values[lut->key_id].failed;
+              break;
+            }
+          }
           const auto& lhs = values[inst.lhs];
           const bool select = inst.kind == kSelect;
           const bool recover = inst.kind == kIfError;
@@ -4535,6 +4699,13 @@ void CodegenBuilder::EmitStage(
                 active, "compare_text",
                 [&]() -> Val* {
                   if (direct_slice_cmp) {
+                    if (find_const_spec(
+                            opt, id, ConstSpecializeHint::Kind::kFixedLenCmp)) {
+                      return EmitFixedLenBytesEq(
+                          u, EmitSliceView(u, lhs.bits, mask & 1),
+                          program.ImmText(program.code[inst.rhs]),
+                          compare == BO::kNotEquals);
+                    }
                     Val* cmp_lhs = lhs.bits;
                     Val* cmp_rhs = rhs.bits;
                     unsigned cmp_mask = mask;
@@ -4599,6 +4770,17 @@ void CodegenBuilder::EmitStage(
                                                u.Eq(result, u.I64(1)))
                              : SsaLane{u.And(result, u.I64(1)), missing};
             break;
+          }
+          if (inst.op == BO::kShiftLeft || inst.op == BO::kShiftRight) {
+            if (const auto* sh = find_const_spec(
+                    opt, id, ConstSpecializeHint::Kind::kShiftWidth)) {
+              Val* amt = u.I64(sh->param);
+              Val* shifted = inst.op == BO::kShiftLeft ? u.Shl(lhs.bits, amt)
+                                                       : u.LShr(lhs.bits, amt);
+              value = SsaLane{shifted, u.Or(lhs.is_null, rhs.is_null)};
+              failed = u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
+              break;
+            }
           }
           if (inst.op == BO::kModulo) {
             Val* replay = BFalse(u);

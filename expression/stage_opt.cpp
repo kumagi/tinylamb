@@ -8,9 +8,11 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -483,6 +485,15 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
   result.facts.resize(n);
   std::vector<FactStrength> range_strength(n, FactStrength::kProven);
 
+  auto add_const_spec = [&](uint32_t inst_id, ConstSpecializeHint::Kind kind,
+                            uint64_t param) {
+    if (result.const_spec_hints.size() >= options.max_const_specialize_hints)
+      return;
+    result.const_spec_hints.push_back(
+        ConstSpecializeHint{inst_id, kind, param});
+    ++result.stats.const_spec_hints;
+  };
+
   // Forward pass: E1 bool_canonical, E2a-b interval & ZoneMap guard
   // propagation, E3 (val, null, err) dataflow, E4 narrowing / InRange / pow2.
   for (size_t i = 0; i < n; ++i) {
@@ -721,6 +732,14 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
               meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
           f.error_state =
               meta[i].HasFatal() ? ErrorState::kMayFatal : child_err;
+          if ((inst.op == BinaryOperation::kEquals ||
+               inst.op == BinaryOperation::kNotEquals) &&
+              LambScalar::SliceInput(li.type) &&
+              LambScalar::SliceInput(ri.type) && ri.kind == Kind::kImm &&
+              ri.rhs <= 16) {
+            add_const_spec(static_cast<uint32_t>(i),
+                           ConstSpecializeHint::Kind::kFixedLenCmp, ri.rhs);
+          }
         } else if (LambScalar::IsLogical(inst.op)) {
           f.bool_canonical = FactStrength::kProven;
           if (lf.null_state == NullState::kNotNull &&
@@ -826,8 +845,25 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                    (inst.op == BinaryOperation::kAdd ||
                     inst.op == BinaryOperation::kSubtract ||
                     inst.op == BinaryOperation::kMultiply ||
-                    inst.op == BinaryOperation::kModulo)) {
+                    inst.op == BinaryOperation::kModulo ||
+                    inst.op == BinaryOperation::kShiftLeft ||
+                    inst.op == BinaryOperation::kShiftRight)) {
           f.null_state = strict_null();
+          if (inst.op == BinaryOperation::kShiftLeft ||
+              inst.op == BinaryOperation::kShiftRight) {
+            if (auto rv = Int64ImmValue(program, inst.rhs);
+                rv && *rv >= 0 && *rv < 64) {
+              f.unchecked = FactStrength::kProven;
+              f.error_state = child_err;
+              add_const_spec(static_cast<uint32_t>(i),
+                             ConstSpecializeHint::Kind::kShiftWidth,
+                             static_cast<uint64_t>(*rv));
+            } else {
+              f.error_state =
+                  JoinErrorState(child_err, ErrorState::kMaySqlError);
+            }
+            break;
+          }
           CheckedIntRange checked;
           if (inst.op == BinaryOperation::kAdd) {
             checked = IntRange::Add(lf.int_range, rf.int_range);
@@ -858,8 +894,14 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                   f.pow2_shift = PositivePow2Shift(*lv);
               }
             } else if (inst.op == BinaryOperation::kModulo) {
-              if (auto rv = Int64ImmValue(program, inst.rhs))
+              if (auto rv = Int64ImmValue(program, inst.rhs)) {
                 f.pow2_shift = PositivePow2Shift(*rv);
+                if (f.pow2_shift != ScalarInstFacts::kNoPow2Shift) {
+                  add_const_spec(static_cast<uint32_t>(i),
+                                 ConstSpecializeHint::Kind::kPow2Divisor,
+                                 f.pow2_shift);
+                }
+              }
             }
           }
         } else if (inst.type == ValueType::kDouble &&
@@ -979,8 +1021,29 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           } else {
             f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
           }
-          if (auto rv = Int64ImmValue(program, inst.rhs))
+          if (auto rv = Int64ImmValue(program, inst.rhs)) {
             f.pow2_shift = PositivePow2Shift(*rv);
+            if (f.pow2_shift != ScalarInstFacts::kNoPow2Shift) {
+              add_const_spec(static_cast<uint32_t>(i),
+                             ConstSpecializeHint::Kind::kPow2Divisor,
+                             f.pow2_shift);
+            }
+          }
+          break;
+        }
+        if ((inst.builtin == kInternalShiftLeft ||
+             inst.builtin == kInternalShiftRight) &&
+            inst.arity == 2 && inst.type == ValueType::kInt64) {
+          if (auto rv = Int64ImmValue(program, inst.rhs);
+              rv && *rv >= 0 && *rv < 64) {
+            f.unchecked = FactStrength::kProven;
+            f.error_state = child_err;
+            add_const_spec(static_cast<uint32_t>(i),
+                           ConstSpecializeHint::Kind::kShiftWidth,
+                           static_cast<uint64_t>(*rv));
+          } else {
+            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
+          }
           break;
         }
         if (meta[i].HasFatal()) {
@@ -1320,6 +1383,162 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     }
   }
 
+  // E7a: detect pure simple CASE chains on non-predicate INT64 keys with
+  // 2..16 branches spanning <= 16 integer values. Skip inner chain links so
+  // only the root kSelect receives a CaseLutHint.
+  auto parse_case_eq = [&](uint32_t cmp_id, uint32_t* key_out,
+                           int64_t* imm_out) noexcept -> bool {
+    const Inst& ci = program.code[cmp_id];
+    if (ci.kind != Kind::kBinary || ci.op != BinaryOperation::kEquals)
+      return false;
+    const Inst& li = program.code[ci.lhs];
+    const Inst& ri = program.code[ci.rhs];
+    if (li.type != ValueType::kInt64 || ri.type != ValueType::kInt64 ||
+        LambScalar::Predicate(li) || LambScalar::Predicate(ri))
+      return false;
+    if (ri.kind == Kind::kImm && li.kind != Kind::kImm) {
+      *key_out = ci.lhs;
+      *imm_out = program.imm_words[ri.lhs];
+      return true;
+    }
+    if (li.kind == Kind::kImm && ri.kind != Kind::kImm) {
+      *key_out = ci.rhs;
+      *imm_out = program.imm_words[li.lhs];
+      return true;
+    }
+    return false;
+  };
+  auto parse_pure_int_leaf = [&](uint32_t leaf_id, int64_t* val_out,
+                                 bool* null_out) noexcept -> bool {
+    const Inst& li = program.code[leaf_id];
+    if (li.type != ValueType::kInt64 || LambScalar::Predicate(li)) return false;
+    if (li.kind == Kind::kNull) {
+      *val_out = 0;
+      *null_out = true;
+      return true;
+    }
+    if (li.kind == Kind::kImm) {
+      *val_out = program.imm_words[li.lhs];
+      *null_out = false;
+      return true;
+    }
+    return false;
+  };
+  std::unordered_set<uint32_t> inner_case_links;
+  for (size_t i = n; i-- > 0;) {
+    if (!meta[i].IsLive()) continue;
+    const Inst& root = program.code[i];
+    if (root.kind != Kind::kSelect || root.type != ValueType::kInt64 ||
+        LambScalar::Predicate(root) ||
+        inner_case_links.contains(static_cast<uint32_t>(i)))
+      continue;
+    struct CaseArm {
+      int64_t key{};
+      int64_t val{};
+      bool is_null{};
+    };
+    std::array<CaseArm, 16> arms{};
+    size_t arm_count = 0;
+    uint32_t key_id = UINT32_MAX;
+    uint32_t cur = static_cast<uint32_t>(i);
+    int64_t else_val = 0;
+    bool else_is_null = false;
+    bool ok = true;
+    int64_t min_k = 0;
+    int64_t max_k = 0;
+    while (true) {
+      if (arm_count >= 16) {
+        ok = false;
+        break;
+      }
+      const Inst& si = program.code[cur];
+      if (si.kind != Kind::kSelect || si.type != ValueType::kInt64 ||
+          LambScalar::Predicate(si)) {
+        ok = false;
+        break;
+      }
+      uint32_t this_key = 0;
+      int64_t k_val = 0;
+      int64_t then_val = 0;
+      bool then_null = false;
+      if (!parse_case_eq(si.lhs, &this_key, &k_val) ||
+          !parse_pure_int_leaf(program.SelectThen(cur), &then_val,
+                               &then_null)) {
+        ok = false;
+        break;
+      }
+      if (arm_count == 0) {
+        key_id = this_key;
+        min_k = max_k = k_val;
+      } else {
+        if (this_key != key_id) {
+          ok = false;
+          break;
+        }
+        min_k = std::min(min_k, k_val);
+        max_k = std::max(max_k, k_val);
+        if (static_cast<platform::UInt128>(max_k) -
+                static_cast<platform::UInt128>(min_k) >=
+            16U) {
+          ok = false;
+          break;
+        }
+      }
+      arms[arm_count++] = CaseArm{k_val, then_val, then_null};
+      const uint32_t el = program.SelectElse(cur);
+      if (parse_pure_int_leaf(el, &else_val, &else_is_null)) {
+        break;
+      }
+      if (program.code[el].kind == Kind::kSelect) {
+        inner_case_links.insert(el);
+        cur = el;
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    if (!ok || arm_count < 2) continue;
+    // Key must dominate all arms (already guaranteed by SSA order) and
+    // must not introduce extra masked evaluation differences.
+    if (program.MaskOf(key_id) != program.MaskOf(i)) continue;
+    CaseLutHint hint;
+    hint.root_select_id = static_cast<uint32_t>(i);
+    hint.key_id = key_id;
+    hint.base = min_k;
+    hint.span = static_cast<uint8_t>(static_cast<uint64_t>(max_k) -
+                                     static_cast<uint64_t>(min_k) + 1U);
+    hint.else_val = else_val;
+    hint.else_is_null = else_is_null;
+    hint.values.fill(else_val);
+    hint.null_mask = 0;
+    uint16_t seen = 0;
+    for (size_t a = 0; a < arm_count; ++a) {
+      const auto slot = static_cast<uint8_t>(
+          static_cast<uint64_t>(arms[a].key) - static_cast<uint64_t>(min_k));
+      const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << slot);
+      if ((seen & bit) != 0) continue;  // First match wins.
+      seen |= bit;
+      hint.values[slot] = arms[a].val;
+      if (arms[a].is_null) {
+        hint.null_mask |= bit;
+      }
+    }
+    if (else_is_null) {
+      for (uint8_t s = 0; s < hint.span; ++s) {
+        const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << s);
+        if ((seen & bit) == 0) hint.null_mask |= bit;
+      }
+    }
+    bool all_byte = else_is_null || (else_val >= 0 && else_val <= 255);
+    for (uint8_t s = 0; s < hint.span && all_byte; ++s) {
+      if ((hint.null_mask & (uint16_t{1} << s)) != 0) continue;
+      all_byte = hint.values[s] >= 0 && hint.values[s] <= 255;
+    }
+    hint.all_byte_values = all_byte;
+    result.case_lut_hints.push_back(hint);
+    ++result.stats.case_luts_detected;
+  }
+
   bool all_ok = true;
   for (size_t i = 0; i < n; ++i) {
     if (!meta[i].IsLive()) continue;
@@ -1370,6 +1589,178 @@ bool ProveOverflowFree(const LambScalar& program,
   opts.regime = regime;
   opts.enable_rewrite = false;
   return AnalyzeLambScalar(program, opts, guards).all_unchecked;
+}
+
+std::optional<AffineAggFactor> TryFactorAffineSum(
+    const LambScalar& program, const StageInputGuards& guards) {
+  if (!program.Valid() || !program.outputs.empty()) return std::nullopt;
+  const uint32_t root = static_cast<uint32_t>(program.code.size() - 1);
+  if (program.code[root].type != ValueType::kInt64 ||
+      LambScalar::Predicate(program.code[root]))
+    return std::nullopt;
+
+  auto match_mul = [&](uint32_t id, uint32_t* x_id, int64_t* a_out) -> bool {
+    const Inst& inst = program.code[id];
+    if (inst.kind != Kind::kBinary || inst.op != BinaryOperation::kMultiply ||
+        inst.type != ValueType::kInt64)
+      return false;
+    const Inst& li = program.code[inst.lhs];
+    const Inst& ri = program.code[inst.rhs];
+    if (li.type != ValueType::kInt64 || ri.type != ValueType::kInt64 ||
+        LambScalar::Predicate(li) || LambScalar::Predicate(ri))
+      return false;
+    if (li.kind == Kind::kInput && ri.kind == Kind::kImm) {
+      *x_id = inst.lhs;
+      *a_out = program.imm_words[ri.lhs];
+      return true;
+    }
+    if (li.kind == Kind::kImm && ri.kind == Kind::kInput) {
+      *x_id = inst.rhs;
+      *a_out = program.imm_words[li.lhs];
+      return true;
+    }
+    return false;
+  };
+
+  uint32_t x_id = 0;
+  int64_t a = 1;
+  int64_t c = 0;
+  std::optional<uint32_t> mul_id;
+  std::optional<uint32_t> add_id;
+  const Inst& ri = program.code[root];
+  if (match_mul(root, &x_id, &a)) {
+    mul_id = root;
+  } else if (ri.kind == Kind::kBinary &&
+             (ri.op == BinaryOperation::kAdd ||
+              ri.op == BinaryOperation::kSubtract)) {
+    add_id = root;
+    const bool is_sub = ri.op == BinaryOperation::kSubtract;
+    uint32_t term_id = 0;
+    if (auto rc = Int64ImmValue(program, ri.rhs)) {
+      if (is_sub && *rc == std::numeric_limits<int64_t>::min())
+        return std::nullopt;
+      c = is_sub ? -*rc : *rc;
+      term_id = ri.lhs;
+    } else if (!is_sub) {
+      if (auto lc = Int64ImmValue(program, ri.lhs)) {
+        c = *lc;
+        term_id = ri.rhs;
+      } else {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
+    if (program.code[term_id].kind == Kind::kInput &&
+        program.code[term_id].type == ValueType::kInt64 &&
+        !LambScalar::Predicate(program.code[term_id])) {
+      x_id = term_id;
+    } else if (match_mul(term_id, &x_id, &a)) {
+      mul_id = term_id;
+    } else {
+      return std::nullopt;
+    }
+  } else {
+    return std::nullopt;
+  }
+
+  const StageOptResult analysis = AnalyzeLambScalar(program, {}, guards);
+  FactStrength proof = FactStrength::kProven;
+  if (mul_id.has_value()) {
+    proof = MeetFactStrength(proof, analysis.facts[*mul_id].unchecked);
+  }
+  if (add_id.has_value()) {
+    proof = MeetFactStrength(proof, analysis.facts[*add_id].unchecked);
+  }
+  if (proof == FactStrength::kNone) return std::nullopt;
+  return AffineAggFactor{
+      .x_input_slot = program.code[x_id].lhs,
+      .scale_a = a,
+      .offset_c = c,
+      .proof_strength = proof,
+  };
+}
+
+StatusOr<std::optional<int64_t>> FinalizeAffineSum(
+    const AffineAggFactor& factor, platform::Int128 sum_x, uint64_t count_x) {
+  if (count_x == 0) return std::optional<int64_t>{std::nullopt};
+  platform::Int128 scaled = 0;
+  platform::Int128 bias = 0;
+  platform::Int128 total = 0;
+  if (__builtin_mul_overflow(static_cast<platform::Int128>(factor.scale_a),
+                             sum_x, &scaled) ||
+      __builtin_mul_overflow(static_cast<platform::Int128>(factor.offset_c),
+                             static_cast<platform::Int128>(count_x), &bias) ||
+      __builtin_add_overflow(scaled, bias, &total)) {
+    return StatusError(StatusCode::kRuntimeError, "SUM overflow");
+  }
+  if (total <
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::min()) ||
+      total >
+          static_cast<platform::Int128>(std::numeric_limits<int64_t>::max())) {
+    return StatusError(StatusCode::kRuntimeError, "SUM overflow");
+  }
+  return std::optional<int64_t>{static_cast<int64_t>(total)};
+}
+
+std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
+    const LambScalar& program) {
+  if (!program.Valid() || !program.outputs.empty()) return std::nullopt;
+  const uint32_t root = static_cast<uint32_t>(program.code.size() - 1);
+  const Inst& inst = program.code[root];
+  if (LambScalar::Predicate(inst)) {
+    return ConditionalAggMask{
+        .pred_id = root,
+        .value_id = 0,
+        .has_value_expr = false,
+        .is_count_one = true,
+        .zero_on_false = true,
+    };
+  }
+  if (inst.kind != Kind::kSelect) return std::nullopt;
+  const uint32_t pred_id = inst.lhs;
+  if (!LambScalar::Predicate(program.code[pred_id])) return std::nullopt;
+  const uint32_t then_id = program.SelectThen(root);
+  const uint32_t else_id = program.SelectElse(root);
+  const Inst& else_inst = program.code[else_id];
+  bool zero_on_false = false;
+  if (else_inst.kind == Kind::kNull) {
+    zero_on_false = false;
+  } else if (else_inst.kind == Kind::kImm &&
+             else_inst.type == ValueType::kInt64 &&
+             program.imm_words[else_inst.lhs] == 0) {
+    zero_on_false = true;
+  } else {
+    return std::nullopt;
+  }
+  const Inst& then_inst = program.code[then_id];
+  if (then_inst.kind == Kind::kImm && then_inst.type == ValueType::kInt64 &&
+      program.imm_words[then_inst.lhs] == 1) {
+    return ConditionalAggMask{
+        .pred_id = pred_id,
+        .value_id = then_id,
+        .has_value_expr = false,
+        .is_count_one = true,
+        .zero_on_false = zero_on_false,
+    };
+  }
+  return ConditionalAggMask{
+      .pred_id = pred_id,
+      .value_id = then_id,
+      .has_value_expr = true,
+      .is_count_one = false,
+      .zero_on_false = zero_on_false,
+  };
+}
+
+std::optional<int64_t> CombineConditionalAggResult(
+    const ConditionalAggMask& mask, uint64_t group_rows, uint64_t matched_rows,
+    int64_t agg_val) noexcept {
+  if (group_rows == 0) return std::nullopt;
+  if (matched_rows == 0) {
+    return mask.zero_on_false ? std::optional<int64_t>{0} : std::nullopt;
+  }
+  return agg_val;
 }
 
 uint32_t ComputeCacheAwareTileRows(const TileSizingOptions& options) noexcept {

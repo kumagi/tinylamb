@@ -1082,5 +1082,215 @@ TEST(StageOptTest, KCallTileValidationExplainAndCut4Boundary) {
   EXPECT_FALSE(bad_unknown.Valid());
 }
 
+TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
+  const LambScalar shift_ok{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kShiftLeft}},
+      {},
+      {},
+      {},
+      {3},
+  };
+  const auto ok_res = AnalyzeLambScalar(shift_ok);
+  ASSERT_EQ(ok_res.const_spec_hints.size(), 1U);
+  EXPECT_EQ(ok_res.const_spec_hints[0].kind,
+            ConstSpecializeHint::Kind::kShiftWidth);
+  EXPECT_EQ(ok_res.const_spec_hints[0].param, 3U);
+
+  const LambScalar shift_oob{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kShiftRight}},
+      {},
+      {},
+      {},
+      {64},
+  };
+  EXPECT_TRUE(AnalyzeLambScalar(shift_oob).const_spec_hints.empty());
+
+  // Budget cap limits emitted hints.
+  const LambScalar multi{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 1, Op::kShiftLeft},
+       {Kind::kBinary, 3, 2, Op::kModulo}},
+      {},
+      {},
+      {},
+      {2, 8},
+  };
+  StageOptOptions capped;
+  capped.max_const_specialize_hints = 1;
+  EXPECT_EQ(AnalyzeLambScalar(multi, capped).const_spec_hints.size(), 1U);
+  EXPECT_EQ(AnalyzeLambScalar(multi).const_spec_hints.size(), 2U);
+}
+
+TEST(StageOptTest, E7aCaseLutHintValidation) {
+  // CASE x WHEN 10 THEN 42 WHEN 10 THEN 77 WHEN 12 THEN NULL ELSE 99 END
+  const LambScalar prog{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},  // 10
+       {Kind::kImm, 1},  // 12
+       {Kind::kImm, 2},  // 42
+       {Kind::kImm, 3},  // 77
+       {Kind::kNull, 0},
+       {Kind::kImm, 4},  // 99
+       {Kind::kBinary, 0, 1, Op::kEquals},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 8, 0},   // id 9: when 12 then NULL else 99
+       {Kind::kSelect, 7, 2},   // id 10: when 10 then 77 else id9
+       {Kind::kSelect, 7, 4}},  // id 11: when 10 then 42 else id10
+      {},
+      {},
+      {5, 6, 4, 9, 3, 10},
+      {10, 12, 42, 77, 99},
+  };
+  ASSERT_TRUE(prog.Valid());
+  const auto res = AnalyzeLambScalar(prog);
+  ASSERT_EQ(res.case_lut_hints.size(), 1U);
+  const auto& h = res.case_lut_hints[0];
+  EXPECT_EQ(h.root_select_id, 11U);
+  EXPECT_EQ(h.key_id, 0U);
+  EXPECT_EQ(h.base, 10);
+  EXPECT_EQ(h.span, 3U);
+  EXPECT_EQ(h.values[0], 42);  // first match wins over 77
+  EXPECT_EQ(h.values[1], 99);  // gap gets ELSE
+  EXPECT_EQ(h.null_mask, 0b100U);
+  EXPECT_EQ(h.else_val, 99);
+  EXPECT_FALSE(h.else_is_null);
+  EXPECT_TRUE(h.all_byte_values);
+
+  // Span >= 17 must be rejected.
+  const LambScalar wide_span{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kImm, 2},
+       {Kind::kImm, 3},
+       {Kind::kBinary, 0, 1, Op::kEquals},
+       {Kind::kBinary, 0, 2, Op::kEquals},
+       {Kind::kSelect, 6, 0},
+       {Kind::kSelect, 5, 2}},
+      {},
+      {},
+      {3, 4, 3, 7},
+      {0, 16, 1, 2},
+  };
+  ASSERT_TRUE(wide_span.Valid());
+  EXPECT_TRUE(AnalyzeLambScalar(wide_span).case_lut_hints.empty());
+}
+
+TEST(StageOptTest, E7bAffineAggFactorAndFinalize) {
+  const LambScalar expr{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 1, Op::kMultiply},
+       {Kind::kBinary, 3, 2, Op::kAdd}},
+      {},
+      {},
+      {},
+      {3, 5},
+  };
+  ASSERT_TRUE(expr.Valid());
+  // Unguarded INT64 multiply/add may overflow -> refused.
+  EXPECT_FALSE(TryFactorAffineSum(expr).has_value());
+
+  ZoneMap zm;
+  zm.AddIntRange(-100, 100, 10);
+  const Guard<const ZoneMap*> zms[] = {Guard<const ZoneMap*>(&zm)};
+  const StageInputGuards guards{.zone_maps = zms};
+  const auto factor = TryFactorAffineSum(expr, guards);
+  ASSERT_TRUE(factor.has_value());
+  EXPECT_EQ(factor->x_input_slot, 0U);
+  EXPECT_EQ(factor->scale_a, 3);
+  EXPECT_EQ(factor->offset_c, 5);
+  EXPECT_EQ(factor->proof_strength, FactStrength::kGuarded);
+
+  const auto empty = FinalizeAffineSum(*factor, 0, 0);
+  ASSERT_TRUE(empty.HasValue());
+  EXPECT_FALSE(empty.Value().has_value());
+
+  const auto ok = FinalizeAffineSum(*factor, 10, 4);
+  ASSERT_TRUE(ok.HasValue());
+  EXPECT_EQ(ok.Value(), 50);
+
+  const auto ovf =
+      FinalizeAffineSum(*factor, static_cast<platform::Int128>(INT64_MAX), 1);
+  EXPECT_FALSE(ovf.HasValue());
+
+  // DOUBLE must be refused.
+  const LambScalar dbl_expr{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kImm, 0, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kMultiply, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(2.0)},
+  };
+  ASSERT_TRUE(dbl_expr.Valid());
+  EXPECT_FALSE(TryFactorAffineSum(dbl_expr, guards).has_value());
+}
+
+TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
+  const LambScalar else_zero{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {},
+      {1, 2},
+      {0},
+  };
+  ASSERT_TRUE(else_zero.Valid());
+  const auto m_zero = TryExtractConditionalAggMask(else_zero);
+  ASSERT_TRUE(m_zero.has_value());
+  EXPECT_TRUE(m_zero->zero_on_false);
+  EXPECT_TRUE(m_zero->has_value_expr);
+  EXPECT_FALSE(CombineConditionalAggResult(*m_zero, 0, 0, 0).has_value());
+  EXPECT_EQ(CombineConditionalAggResult(*m_zero, 5, 0, 99), 0);
+  EXPECT_EQ(CombineConditionalAggResult(*m_zero, 5, 2, 17), 17);
+
+  const LambScalar filter_null{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {1, 3},
+      {0},
+  };
+  ASSERT_TRUE(filter_null.Valid());
+  const auto m_null = TryExtractConditionalAggMask(filter_null);
+  ASSERT_TRUE(m_null.has_value());
+  EXPECT_FALSE(m_null->zero_on_false);
+  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 0, 0, 0).has_value());
+  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 5, 0, 99).has_value());
+  EXPECT_EQ(CombineConditionalAggResult(*m_null, 5, 2, 17), 17);
+
+  const LambScalar countif{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(countif.Valid());
+  const auto m_ci = TryExtractConditionalAggMask(countif);
+  ASSERT_TRUE(m_ci.has_value());
+  EXPECT_TRUE(m_ci->is_count_one);
+  EXPECT_TRUE(m_ci->zero_on_false);
+}
+
 }  // namespace
 }  // namespace tinylamb

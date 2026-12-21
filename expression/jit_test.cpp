@@ -11144,4 +11144,130 @@ TEST(JitTest, M4CallTileOrcIrActiveMaskAndFatal) {
   }
 }
 
+TEST(JitTest, E5E7aShiftFixedCmpAndCaseLutParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  IrDumpCapture dump;
+
+  // E5: constant shift width in [0, 63].
+  {
+    const LambScalar shl{
+        {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BO::kShiftLeft}},
+        {},
+        {},
+        {},
+        {3}};
+    ASSERT_TRUE(shl.Valid());
+    auto k = JitInt64Kernels::CompileStage(shl);
+    ASSERT_TRUE(k);
+    const int64_t xs[3] = {1, -5, 0};
+    const uint64_t nm = 0b100U;
+    const LambScalar::Input in{xs, &nm};
+    int64_t out[3] = {};
+    uint64_t out_n = 0;
+    ASSERT_EQ(k->RunStage(&in, nullptr, nullptr, 3, out, &out_n), 3U);
+    EXPECT_EQ(out[0], 8);
+    EXPECT_EQ(out[1], static_cast<int64_t>(static_cast<uint64_t>(-5) << 3U));
+    EXPECT_EQ(out_n, 0b100U);
+  }
+
+  // E5: fixed-length <= 16B immediate equality avoids memcmp.
+  {
+    const int64_t packed = [] {
+      int64_t w = 0;
+      std::memcpy(&w, "abc", 3);
+      return w;
+    }();
+    const LambScalar eq{{{kInput, 0, 0, {}, ValueType::kBytes},
+                         {kImm, 0, 3, {}, ValueType::kBytes},
+                         {kBinary, 0, 1, BO::kEquals, ValueType::kInt64}},
+                        {},
+                        {},
+                        {},
+                        {packed}};
+    ASSERT_TRUE(eq.Valid());
+    auto k = JitInt64Kernels::CompileStage(eq);
+    ASSERT_TRUE(k);
+    const StringSlice vals[4] = {
+        StringSlice::MakeInline(""), StringSlice::MakeInline("abc"),
+        StringSlice::MakeInline("abx"), StringSlice::MakeInline("abcd")};
+    const uint64_t nm = 0;
+    const LambScalar::Input in{vals, &nm};
+    int64_t out[4] = {};
+    uint64_t out_n = 0;
+    ASSERT_EQ(k->RunStage(&in, nullptr, nullptr, 4, out, &out_n), 4U);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(out[1], 1);
+    EXPECT_EQ(out[2], 0);
+    EXPECT_EQ(out[3], 0);
+    EXPECT_EQ(out_n, 0U);
+  }
+
+  // E7a: byte-valued & wide-valued CASE LUTs (NULL key returns ELSE, NOT NULL).
+  {
+    const LambScalar lut8{{{kInput, 0},
+                           {kImm, 0},  // 10
+                           {kImm, 1},  // 12
+                           {kImm, 2},  // 42
+                           {kNull, 0},
+                           {kImm, 3},  // 99
+                           {kBinary, 0, 1, BO::kEquals},
+                           {kBinary, 0, 2, BO::kEquals},
+                           {kSelect, 7, 0},
+                           {kSelect, 6, 2}},
+                          {},
+                          {},
+                          {4, 5, 3, 8},
+                          {10, 12, 42, 99}};
+    ASSERT_TRUE(lut8.Valid());
+    auto k8 = JitInt64Kernels::CompileStage(lut8);
+    ASSERT_TRUE(k8);
+    const int64_t xs[5] = {10, 11, 12, 999, 0};
+    const uint64_t nm = 0b10000U;  // row 4 is NULL -> ELSE (99)
+    const LambScalar::Input in{xs, &nm};
+    int64_t out[5] = {};
+    uint64_t out_n = 0;
+    ASSERT_EQ(k8->RunStage(&in, nullptr, nullptr, 5, out, &out_n), 5U);
+    EXPECT_EQ(out[0], 42);
+    EXPECT_EQ(out[1], 99);
+    EXPECT_EQ(out[3], 99);
+    EXPECT_EQ(out[4], 99);
+    EXPECT_EQ(out_n, 0b00100U);
+
+    const LambScalar lut64{
+        {{kInput, 0},
+         {kImm, 0},  // 100
+         {kImm, 1},  // 101
+         {kImm, 2},  // 1000000000000
+         {kImm, 3},  // -500000000000
+         {kImm, 4},  // 777777777777
+         {kBinary, 0, 1, BO::kEquals},
+         {kBinary, 0, 2, BO::kEquals},
+         {kSelect, 7, 0},
+         {kSelect, 6, 2}},
+        {},
+        {},
+        {4, 5, 3, 8},
+        {100, 101, 1000000000000LL, -500000000000LL, 777777777777LL}};
+    ASSERT_TRUE(lut64.Valid());
+    auto k64 = JitInt64Kernels::CompileStage(lut64);
+    ASSERT_TRUE(k64);
+    const int64_t xs64[3] = {100, 101, 105};
+    const LambScalar::Input in64{xs64, nullptr};
+    int64_t out64[3] = {};
+    uint64_t out64_n = 0;
+    ASSERT_EQ(k64->RunStage(&in64, nullptr, nullptr, 3, out64, &out64_n), 3U);
+    EXPECT_EQ(out64[0], 1000000000000LL);
+    EXPECT_EQ(out64[1], -500000000000LL);
+    EXPECT_EQ(out64[2], 777777777777LL);
+    EXPECT_EQ(out64_n, 0U);
+  }
+
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+    ExpectCommonIrInvariants(pre, "e5_e7a.pre");
+  }
+}
+
 }  // namespace tinylamb

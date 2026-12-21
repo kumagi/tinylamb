@@ -8,6 +8,8 @@
 #include <span>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
+#include "common/status_or.hpp"
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_scalar.hpp"
 #include "expression/stage_program.hpp"
@@ -31,6 +33,8 @@ struct StageOptOptions {
   std::span<const size_t> input_columns{};
   // When false, runs analysis only and leaves `LambScalar` untouched.
   bool enable_rewrite{true};
+  // E5 / M8 cap on selective constant specialization hints per stage.
+  size_t max_const_specialize_hints{8};
 };
 
 // Optional static/runtime guards indexed by `kInput` slot ordinal (`inst.lhs`).
@@ -50,6 +54,57 @@ struct InRangeHint {
   uint32_t lo_id{};
   uint32_t hi_id{};
   bool operator==(const InRangeHint&) const = default;
+};
+
+// E5 selective constant specialization hint (bounded by M8 budget cap).
+struct ConstSpecializeHint {
+  enum class Kind : uint8_t {
+    kShiftWidth = 0,   // param = shift width in [0, 63]
+    kPow2Divisor = 1,  // param = shift k in [1, 62] (divisor == 2^k)
+    kFixedLenCmp = 2,  // param = byte length in [0, 16]
+  };
+  uint32_t inst_id{};
+  Kind kind{Kind::kShiftWidth};
+  uint64_t param{};
+  bool operator==(const ConstSpecializeHint&) const = default;
+};
+
+// E7a pure simple CASE chain on an INT64 key lowered to a constant <= 16-slot
+// LUT (with distinct ELSE/NULL slots and zero exceptions on unselected arms).
+struct CaseLutHint {
+  uint32_t root_select_id{};
+  uint32_t key_id{};
+  int64_t base{};
+  uint8_t span{};  // 1..16
+  std::array<int64_t, 16> values{};
+  uint16_t null_mask{};
+  int64_t else_val{};
+  bool else_is_null{};
+  bool all_byte_values{};
+  bool operator==(const CaseLutHint&) const = default;
+};
+
+// E7b proven-non-overflowing affine integer aggregate factor:
+// SUM(scale_a * x + offset_c) -> scale_a * SUM(x) + offset_c * COUNT(x).
+struct AffineAggFactor {
+  uint32_t x_input_slot{};
+  int64_t scale_a{1};
+  int64_t offset_c{0};
+  FactStrength proof_strength{FactStrength::kNone};
+  bool operator==(const AffineAggFactor&) const = default;
+};
+
+// K9 unified conditional aggregate mask descriptor:
+// zero_on_false == true  for ELSE 0 / COUNTIF (non-empty all-false group -> 0)
+// zero_on_false == false for FILTER / ELSE NULL (all-false group -> NULL).
+// Empty groups (group_rows == 0) always yield NULL.
+struct ConditionalAggMask {
+  uint32_t pred_id{};
+  uint32_t value_id{};
+  bool has_value_expr{false};
+  bool is_count_one{false};
+  bool zero_on_false{false};
+  bool operator==(const ConditionalAggMask&) const = default;
 };
 
 // Per-instruction G2/G4 facts (1:1 with `LambScalar::code`) computed without
@@ -101,6 +156,8 @@ struct StageOptStats {
   size_t date_clamps_redundant{};
   size_t errors_suppressed{};
   size_t in_range_detected{};
+  size_t const_spec_hints{};
+  size_t case_luts_detected{};
   size_t narrowed_ints{};
   size_t pow2_hints{};
   size_t gvn_eliminated{};
@@ -110,6 +167,8 @@ struct StageOptStats {
 struct StageOptResult {
   std::vector<ScalarInstFacts> facts;
   std::vector<InRangeHint> in_range_hints;
+  std::vector<ConstSpecializeHint> const_spec_hints;
+  std::vector<CaseLutHint> case_lut_hints;
   StageOptStats stats;
   // True iff every live instruction has no fatal risk and every live
   // instruction that may raise a SQL error (or DATE out-of-range error) is
@@ -144,6 +203,27 @@ struct StageOptResult {
 [[nodiscard]] bool ProveOverflowFree(const LambScalar& program,
                                      const StageInputGuards& guards = {},
                                      ErrorRegime regime = ErrorRegime::kStrict);
+
+// E7b: matches pure INT64 `a*x+c` (never DOUBLE) when every arithmetic step is
+// proven/ZoneMap-guarded overflow-free.
+[[nodiscard]] std::optional<AffineAggFactor> TryFactorAffineSum(
+    const LambScalar& program, const StageInputGuards& guards = {});
+
+// E7b: evaluates `scale_a * sum_x + offset_c * count_x` in Int128 with one
+// final INT64 range check. Empty group (`count_x == 0`) returns std::nullopt.
+[[nodiscard]] StatusOr<std::optional<int64_t>> FinalizeAffineSum(
+    const AffineAggFactor& factor, platform::Int128 sum_x, uint64_t count_x);
+
+// K9: matches `CASE WHEN p THEN x ELSE 0/NULL END`, `COUNT(CASE WHEN p THEN 1
+// END)`, and bare predicate `COUNTIF(p)`.
+[[nodiscard]] std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
+    const LambScalar& program);
+
+// K9: finalizes a conditional aggregate result (`group_rows == 0` -> NULL;
+// `matched_rows == 0` -> 0 iff `zero_on_false`, else NULL).
+[[nodiscard]] std::optional<int64_t> CombineConditionalAggResult(
+    const ConditionalAggMask& mask, uint64_t group_rows, uint64_t matched_rows,
+    int64_t agg_val) noexcept;
 
 // L5a cache-aware tile-sizing parameters. Returns a 64-row multiple in
 // [64, 4096], clamped to <= 1024 (`kDefaultVectorSize` and
