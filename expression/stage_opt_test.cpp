@@ -1080,6 +1080,62 @@ TEST(StageOptTest, KCallTileValidationExplainAndCut4Boundary) {
     }
   }
   EXPECT_FALSE(bad_unknown.Valid());
+
+  // scalar_id > UINT16_MAX must not wrap to a valid ScalarFunctionId.
+  StageProgram bad_trunc = sp;
+  for (auto& op : bad_trunc.ops) {
+    if (op.kind == StageProgram::OpKind::kCallTile) {
+      op.scalar_id = 0x10000U + static_cast<uint32_t>(ScalarFunctionId::kUpper);
+    }
+  }
+  EXPECT_FALSE(bad_trunc.Valid());
+
+  // Multi-builtin projection keeps [kProject, kCallTile_1, kCallTile_2] in one
+  // region, and non-inline builtin filter keeps [kCallTile, kFilter] together.
+  const LambScalar filter_upper{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1},
+       {Kind::kImm, 0, 0, {}, VT::kVarChar},
+       {Kind::kBinary, 1, 2, Op::kEquals}},
+  };
+  const LambScalar proj_two_builtins{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kLower,
+        1}},
+      {1, 2},
+  };
+  const LambScalar* projs_two[] = {&proj_two_builtins};
+  StageProgram sp_multi = StageProgram::Build(&filter_upper, projs_two, cols);
+  ASSERT_TRUE(sp_multi.Valid());
+  const LambScalar* frames_multi[] = {&filter_upper, &proj_two_builtins};
+  PlanStageRegions(sp_multi, frames_multi);
+  ASSERT_EQ(sp_multi.regions.size(), 2U);
+  EXPECT_EQ(sp_multi.regions[1].entry_cut, Cut::kExternalOrBarrier);
+  EXPECT_EQ(sp_multi.ops[sp_multi.regions[1].op_begin].kind,
+            StageProgram::OpKind::kProject);
+  EXPECT_EQ(sp_multi.ops[sp_multi.regions[0].op_end - 1].kind,
+            StageProgram::OpKind::kFilter);
 }
 
 TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
@@ -1109,22 +1165,31 @@ TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
   };
   EXPECT_TRUE(AnalyzeLambScalar(shift_oob).const_spec_hints.empty());
 
-  // Budget cap limits emitted hints.
+  // Budget cap limits emitted hints (two kShiftWidth hints; kPow2Divisor is
+  // not emitted since try_div_mod_magic already handles signed pow2 div/mod).
   const LambScalar multi{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},
        {Kind::kImm, 1},
        {Kind::kBinary, 0, 1, Op::kShiftLeft},
-       {Kind::kBinary, 3, 2, Op::kModulo}},
+       {Kind::kBinary, 3, 2, Op::kShiftRight}},
       {},
       {},
       {},
-      {2, 8},
+      {2, 3},
   };
   StageOptOptions capped;
   capped.max_const_specialize_hints = 1;
   EXPECT_EQ(AnalyzeLambScalar(multi, capped).const_spec_hints.size(), 1U);
   EXPECT_EQ(AnalyzeLambScalar(multi).const_spec_hints.size(), 2U);
+  const LambScalar pow2_mod{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kModulo}},
+      {},
+      {},
+      {},
+      {8},
+  };
+  EXPECT_TRUE(AnalyzeLambScalar(pow2_mod).const_spec_hints.empty());
 }
 
 TEST(StageOptTest, E7aCaseLutHintValidation) {
@@ -1251,9 +1316,13 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
   const auto m_zero = TryExtractConditionalAggMask(else_zero);
   ASSERT_TRUE(m_zero.has_value());
   EXPECT_TRUE(m_zero->zero_on_false);
+  EXPECT_FALSE(m_zero->empty_is_zero);
   EXPECT_TRUE(m_zero->has_value_expr);
-  EXPECT_FALSE(CombineConditionalAggResult(*m_zero, 0, 0, 0).has_value());
-  EXPECT_EQ(CombineConditionalAggResult(*m_zero, 5, 0, 99), 0);
+  EXPECT_FALSE(CombineConditionalAggResult(*m_zero, 0, 0, std::nullopt));
+  EXPECT_EQ(CombineConditionalAggResult(*m_zero, 5, 0, std::nullopt), 0);
+  // {(p=TRUE, x=NULL)} -> NULL; {(p=TRUE, x=NULL), (p=FALSE, x=5)} -> 0.
+  EXPECT_FALSE(CombineConditionalAggResult(*m_zero, 1, 1, std::nullopt));
+  EXPECT_EQ(CombineConditionalAggResult(*m_zero, 2, 1, std::nullopt), 0);
   EXPECT_EQ(CombineConditionalAggResult(*m_zero, 5, 2, 17), 17);
 
   const LambScalar filter_null{
@@ -1272,9 +1341,84 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
   const auto m_null = TryExtractConditionalAggMask(filter_null);
   ASSERT_TRUE(m_null.has_value());
   EXPECT_FALSE(m_null->zero_on_false);
-  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 0, 0, 0).has_value());
-  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 5, 0, 99).has_value());
+  EXPECT_FALSE(m_null->empty_is_zero);
+  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 0, 0, std::nullopt));
+  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 5, 0, std::nullopt));
+  EXPECT_FALSE(CombineConditionalAggResult(*m_null, 1, 1, std::nullopt));
   EXPECT_EQ(CombineConditionalAggResult(*m_null, 5, 2, 17), 17);
+
+  // COUNT(CASE WHEN p THEN 1 END) and COUNTIF(p) return 0 on empty/all-false.
+  const LambScalar count_case_one{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kNull, 0},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {2, 3},
+      {0, 1},
+  };
+  ASSERT_TRUE(count_case_one.Valid());
+  const auto m_cc1 =
+      TryExtractConditionalAggMask(count_case_one, /*is_count_agg=*/true);
+  ASSERT_TRUE(m_cc1.has_value());
+  EXPECT_TRUE(m_cc1->is_count_one);
+  EXPECT_TRUE(m_cc1->zero_on_false);
+  EXPECT_TRUE(m_cc1->empty_is_zero);
+  EXPECT_EQ(CombineConditionalAggResult(*m_cc1, 0, 0, std::nullopt), 0);
+  EXPECT_EQ(CombineConditionalAggResult(*m_cc1, 5, 0, std::nullopt), 0);
+  EXPECT_EQ(CombineConditionalAggResult(*m_cc1, 5, 2, 2), 2);
+
+  // COUNT(CASE WHEN p THEN 1 ELSE 0 END) counts 0s -> rejected.
+  const LambScalar count_case_one_zero{
+      {{Kind::kInput, 0},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 1, Op::kGreaterThan},
+       {Kind::kSelect, 3, 0}},
+      {},
+      {},
+      {2, 1},
+      {0, 1},
+  };
+  ASSERT_TRUE(count_case_one_zero.Valid());
+  EXPECT_FALSE(
+      TryExtractConditionalAggMask(count_case_one_zero, /*is_count_agg=*/true)
+          .has_value());
+
+  // Non-INT64 and potentially-erroring THEN branches are rejected.
+  const LambScalar varchar_then{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1, 0, {}, VT::kVarChar},
+       {Kind::kImm, 0},
+       {Kind::kNull, 0, 0, {}, VT::kVarChar},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kSelect, 4, 0, {}, VT::kVarChar}},
+      {},
+      {},
+      {1, 3},
+      {0},
+  };
+  ASSERT_TRUE(varchar_then.Valid());
+  EXPECT_FALSE(TryExtractConditionalAggMask(varchar_then).has_value());
+
+  const LambScalar div_then{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kBinary, 0, 2, Op::kGreaterThan},
+       {Kind::kBinary, 3, 1, Op::kModulo},
+       {Kind::kSelect, 4, 0}},
+      {},
+      {},
+      {5, 2},
+      {0, 1},
+  };
+  ASSERT_TRUE(div_then.Valid());
+  EXPECT_FALSE(TryExtractConditionalAggMask(div_then).has_value());
 
   const LambScalar countif{
       {{Kind::kInput, 0},
@@ -1290,6 +1434,9 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
   ASSERT_TRUE(m_ci.has_value());
   EXPECT_TRUE(m_ci->is_count_one);
   EXPECT_TRUE(m_ci->zero_on_false);
+  EXPECT_TRUE(m_ci->empty_is_zero);
+  EXPECT_EQ(CombineConditionalAggResult(*m_ci, 0, 0, std::nullopt), 0);
+  EXPECT_EQ(CombineConditionalAggResult(*m_ci, 3, 0, std::nullopt), 0);
 }
 
 TEST(StageOptTest, S1ThroughS5SchedulingHeuristicsAndSoundness) {

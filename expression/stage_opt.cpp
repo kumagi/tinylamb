@@ -896,11 +896,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             } else if (inst.op == BinaryOperation::kModulo) {
               if (auto rv = Int64ImmValue(program, inst.rhs)) {
                 f.pow2_shift = PositivePow2Shift(*rv);
-                if (f.pow2_shift != ScalarInstFacts::kNoPow2Shift) {
-                  add_const_spec(static_cast<uint32_t>(i),
-                                 ConstSpecializeHint::Kind::kPow2Divisor,
-                                 f.pow2_shift);
-                }
               }
             }
           }
@@ -1023,11 +1018,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           if (auto rv = Int64ImmValue(program, inst.rhs)) {
             f.pow2_shift = PositivePow2Shift(*rv);
-            if (f.pow2_shift != ScalarInstFacts::kNoPow2Shift) {
-              add_const_spec(static_cast<uint32_t>(i),
-                             ConstSpecializeHint::Kind::kPow2Divisor,
-                             f.pow2_shift);
-            }
           }
           break;
         }
@@ -1704,7 +1694,7 @@ StatusOr<std::optional<int64_t>> FinalizeAffineSum(
 }
 
 std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
-    const LambScalar& program) {
+    const LambScalar& program, bool is_count_agg) {
   if (!program.Valid() || !program.outputs.empty()) return std::nullopt;
   const uint32_t root = static_cast<uint32_t>(program.code.size() - 1);
   const Inst& inst = program.code[root];
@@ -1715,6 +1705,7 @@ std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
         .has_value_expr = false,
         .is_count_one = true,
         .zero_on_false = true,
+        .empty_is_zero = true,
     };
   }
   if (inst.kind != Kind::kSelect) return std::nullopt;
@@ -1723,44 +1714,73 @@ std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
   const uint32_t then_id = program.SelectThen(root);
   const uint32_t else_id = program.SelectElse(root);
   const Inst& else_inst = program.code[else_id];
-  bool zero_on_false = false;
+  bool else_is_zero = false;
   if (else_inst.kind == Kind::kNull) {
-    zero_on_false = false;
+    else_is_zero = false;
   } else if (else_inst.kind == Kind::kImm &&
              else_inst.type == ValueType::kInt64 &&
              program.imm_words[else_inst.lhs] == 0) {
-    zero_on_false = true;
+    else_is_zero = true;
   } else {
     return std::nullopt;
   }
   const Inst& then_inst = program.code[then_id];
   if (then_inst.kind == Kind::kImm && then_inst.type == ValueType::kInt64 &&
       program.imm_words[then_inst.lhs] == 1) {
+    if (is_count_agg) {
+      // COUNT(CASE WHEN p THEN 1 ELSE 0 END) counts 0s too.
+      if (else_is_zero) return std::nullopt;
+      return ConditionalAggMask{
+          .pred_id = pred_id,
+          .value_id = then_id,
+          .has_value_expr = false,
+          .is_count_one = true,
+          .zero_on_false = true,
+          .empty_is_zero = true,
+      };
+    }
     return ConditionalAggMask{
         .pred_id = pred_id,
         .value_id = then_id,
         .has_value_expr = false,
         .is_count_one = true,
-        .zero_on_false = zero_on_false,
+        .zero_on_false = else_is_zero,
+        .empty_is_zero = false,
     };
+  }
+  if (is_count_agg) return std::nullopt;
+  if (then_inst.type != ValueType::kInt64 || LambScalar::Predicate(then_inst)) {
+    return std::nullopt;
+  }
+  const StageOptResult analysis = AnalyzeLambScalar(program);
+  if (then_id >= analysis.facts.size() ||
+      analysis.facts[then_id].error_state != ErrorState::kNever) {
+    return std::nullopt;
   }
   return ConditionalAggMask{
       .pred_id = pred_id,
       .value_id = then_id,
       .has_value_expr = true,
       .is_count_one = false,
-      .zero_on_false = zero_on_false,
+      .zero_on_false = else_is_zero,
+      .empty_is_zero = false,
   };
 }
 
 std::optional<int64_t> CombineConditionalAggResult(
     const ConditionalAggMask& mask, uint64_t group_rows, uint64_t matched_rows,
-    int64_t agg_val) noexcept {
-  if (group_rows == 0) return std::nullopt;
+    std::optional<int64_t> agg_val) noexcept {
+  if (group_rows == 0) {
+    return mask.empty_is_zero ? std::optional<int64_t>{0} : std::nullopt;
+  }
   if (matched_rows == 0) {
     return mask.zero_on_false ? std::optional<int64_t>{0} : std::nullopt;
   }
-  return agg_val;
+  if (agg_val.has_value()) return agg_val;
+  if (mask.zero_on_false && matched_rows < group_rows) {
+    return std::optional<int64_t>{0};
+  }
+  return std::nullopt;
 }
 
 uint32_t ComputeCacheAwareTileRows(const TileSizingOptions& options) noexcept {
@@ -1929,6 +1949,8 @@ void PlanStageRegions(StageProgram& stage,
   bool reg_has_compute = false;
   bool reg_may_error = false;
   bool reg_uses_k5b = false;
+  bool reg_seen_filter_or_project = false;
+  bool reg_in_external_project = false;
   bool prev_was_filter = false;
   size_t reg_state_bytes = 0;
   size_t prev_filter_cols = 0;
@@ -2004,14 +2026,19 @@ void PlanStageRegions(StageProgram& stage,
         cut = kExpand;
       }
       // Cut 4: external/arena call or irreversible sink after a may-error op,
-      // or a non-sinkable barrier crossing into a projection. Keep a kProject
-      // grouped with the immediately-following kCallTile emitted for that same
-      // projection frame so we don't split a single external frame in two.
-      const bool same_external_project_call =
-          op.kind == StageProgram::OpKind::kCallTile && i > 0 &&
-          stage.ops[i - 1].kind == StageProgram::OpKind::kProject &&
-          costs[i - 1].external;
-      if (cut == kNone && reg_may_error && !same_external_project_call &&
+      // or a non-sinkable barrier crossing into a projection. Keep each frame's
+      // kCallTile ops grouped with their owning op: `[kCallTile..., kFilter]`
+      // before any filter/project, and `[kProject, kCallTile...]` after an
+      // external projection.
+      const bool same_filter_call_tile =
+          !reg_seen_filter_or_project &&
+          (op.kind == StageProgram::OpKind::kCallTile ||
+           op.kind == StageProgram::OpKind::kFilter);
+      const bool same_project_call_tile =
+          op.kind == StageProgram::OpKind::kCallTile && reg_in_external_project;
+      const bool same_frame_call_tile =
+          same_filter_call_tile || same_project_call_tile;
+      if (cut == kNone && reg_may_error && !same_frame_call_tile &&
           (c.external ||
            (!can_sink_stage && op.kind == StageProgram::OpKind::kProject))) {
         cut = kExternalOrBarrier;
@@ -2035,6 +2062,8 @@ void PlanStageRegions(StageProgram& stage,
         reg_has_compute = false;
         reg_may_error = false;
         reg_uses_k5b = false;
+        reg_seen_filter_or_project = false;
+        reg_in_external_project = false;
         prev_was_filter = false;
         reg_state_bytes = 0;
         prev_filter_cols = 0;
@@ -2054,6 +2083,13 @@ void PlanStageRegions(StageProgram& stage,
       reg_icache += c.icache_bytes;
       prev_was_filter = op.kind == StageProgram::OpKind::kFilter;
       if (prev_was_filter) prev_filter_cols = c.input_cols;
+      if (op.kind == StageProgram::OpKind::kFilter) {
+        reg_seen_filter_or_project = true;
+        reg_in_external_project = false;
+      } else if (op.kind == StageProgram::OpKind::kProject) {
+        reg_seen_filter_or_project = true;
+        reg_in_external_project = c.external;
+      }
     }
   }
   flush_region(static_cast<uint32_t>(n));
@@ -2167,6 +2203,7 @@ void CollectAndConjuncts(const LambScalar& program,
     return false;
   if (inst.kind == Kind::kBinary &&
       (LambScalar::SliceInput(program.code[inst.lhs].type) ||
+       LambScalar::SliceInput(program.code[inst.rhs].type) ||
        program.code[inst.lhs].type == ValueType::kNumeric ||
        program.code[inst.rhs].type == ValueType::kNumeric))
     return false;

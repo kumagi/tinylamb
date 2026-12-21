@@ -60,8 +60,7 @@ struct InRangeHint {
 struct ConstSpecializeHint {
   enum class Kind : uint8_t {
     kShiftWidth = 0,   // param = shift width in [0, 63]
-    kPow2Divisor = 1,  // param = shift k in [1, 62] (divisor == 2^k)
-    kFixedLenCmp = 2,  // param = byte length in [0, 16]
+    kFixedLenCmp = 1,  // param = byte length in [0, 16]
   };
   uint32_t inst_id{};
   Kind kind{Kind::kShiftWidth};
@@ -95,15 +94,17 @@ struct AffineAggFactor {
 };
 
 // K9 unified conditional aggregate mask descriptor:
-// zero_on_false == true  for ELSE 0 / COUNTIF (non-empty all-false group -> 0)
-// zero_on_false == false for FILTER / ELSE NULL (all-false group -> NULL).
-// Empty groups (group_rows == 0) always yield NULL.
+// zero_on_false == true  for ELSE 0 / COUNT / COUNTIF (all-false group -> 0)
+// zero_on_false == false for FILTER / SUM ELSE NULL (all-false group -> NULL).
+// empty_is_zero == true  for COUNT / COUNTIF (group_rows == 0 -> 0); false for
+// SUM (group_rows == 0 -> NULL).
 struct ConditionalAggMask {
   uint32_t pred_id{};
   uint32_t value_id{};
   bool has_value_expr{false};
   bool is_count_one{false};
   bool zero_on_false{false};
+  bool empty_is_zero{false};
   bool operator==(const ConditionalAggMask&) const = default;
 };
 
@@ -214,16 +215,21 @@ struct StageOptResult {
 [[nodiscard]] StatusOr<std::optional<int64_t>> FinalizeAffineSum(
     const AffineAggFactor& factor, platform::Int128 sum_x, uint64_t count_x);
 
-// K9: matches `CASE WHEN p THEN x ELSE 0/NULL END`, `COUNT(CASE WHEN p THEN 1
-// END)`, and bare predicate `COUNTIF(p)`.
+// K9: matches INT64 error-free `CASE WHEN p THEN x ELSE 0/NULL END`
+// (`is_count_agg == false`), `COUNT(CASE WHEN p THEN 1 END)` (`is_count_agg ==
+// true`), and bare predicate `COUNTIF(p)`. Rejects `COUNT(CASE WHEN p THEN 1
+// ELSE 0 END)` (which counts 0s in SQL) and non-INT64 or potentially-erroring
+// `then` branches.
 [[nodiscard]] std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
-    const LambScalar& program);
+    const LambScalar& program, bool is_count_agg = false);
 
-// K9: finalizes a conditional aggregate result (`group_rows == 0` -> NULL;
-// `matched_rows == 0` -> 0 iff `zero_on_false`, else NULL).
+// K9: finalizes a conditional aggregate result (`group_rows == 0` -> 0 iff
+// `empty_is_zero`, else NULL; `matched_rows == 0` -> 0 iff `zero_on_false`,
+// else NULL; when `agg_val` is NULL for a nullable value expr, returns 0 iff
+// `zero_on_false && matched_rows < group_rows`, else NULL).
 [[nodiscard]] std::optional<int64_t> CombineConditionalAggResult(
     const ConditionalAggMask& mask, uint64_t group_rows, uint64_t matched_rows,
-    int64_t agg_val) noexcept;
+    std::optional<int64_t> agg_val) noexcept;
 
 // L5a cache-aware tile-sizing parameters. Returns a 64-row multiple in
 // [64, 4096], clamped to <= 1024 (`kDefaultVectorSize` and
