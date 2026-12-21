@@ -1006,9 +1006,9 @@ TEST_F(AggregateShapeTest, TheRuleOffersBothGroupedShapesAndTheKeylessStream) {
       std::dynamic_pointer_cast<SortAggregatePlan>(alternatives[1].plan);
   ASSERT_NE(sort, nullptr);
   EXPECT_EQ(sort->GroupKeys().size(), 1U);
-  // The sort runs materialize an order, so they cost more than the hash table
-  // unless the estimate says the table has to spill.
-  EXPECT_GT(alternatives[1].local_cost, alternatives[0].local_cost);
+  // The empty leaf has no output groups to sort after the hash pass.
+  EXPECT_DOUBLE_EQ(alternatives[0].estimated_rows, 0.0);
+  EXPECT_DOUBLE_EQ(alternatives[1].local_cost, alternatives[0].local_cost);
   // Both report the estimated group count the parent costs against.
   EXPECT_EQ(alternatives[0].estimated_rows, alternatives[1].estimated_rows);
   EXPECT_EQ(alternatives[0].plan->EmitRowCount(),
@@ -1254,10 +1254,11 @@ TEST_F(AggregateShapeTest,
   const double wide_sort_spill = cascades::EstimateMemorySpillCost(
       cascades::OperatorCostKind::kSort, 20000000.0, budget);
   EXPECT_GT(wide_sort_spill, 0.0);
-  // Adding a downstream Sort enforcer (plus its spill) on top of HashAggregate
-  // costs more than SortAggregate alone, so ordered requests prefer sort.
-  EXPECT_LT(wide[1].local_cost,
-            wide[0].local_cost + sort_in_mem_cost + wide_sort_spill);
+  // SortAggregate first builds the same group table, then pays comparison,
+  // output and spill costs for sorting its groups.
+  EXPECT_DOUBLE_EQ(wide[1].local_cost, wide[0].local_cost + sort_in_mem_cost +
+                                           wide[0].estimated_rows +
+                                           wide_sort_spill);
   EXPECT_EQ(AggregateGroupCapacity(),
             kAggregateDefaultMemoryBudgetBytes / kAggregateEstimatedRowBytes);
 }
