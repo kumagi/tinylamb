@@ -139,7 +139,7 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 
 ### [LowControlRefinement](../../lean/TinylambOpt/JitSimd/LowControlRefinement.lean)
 
-- `TraceGoal` は廃止した LowControl の分岐と有限ステップの観測を扱う。現在の [JitBatchKernel](../../expression/jit_batch.hpp) の直接生成にはこの証明を適用していない。フレームの再束縛、選択分岐、空出力、エラー停止は [JitTest](../../expression/jit_test.cpp) の `BatchSelectionBranchesAndRebindsFrames` と `BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError` で検査する。
+- `TraceGoal` は廃止した LowControl の分岐と有限ステップの観測を扱う。現在の [JitBatchKernel](../../expression/jit_batch.hpp) の C++ 直接実行（Tier C0）にはこの証明を適用していない。フレームの再束縛、選択分岐、空出力、エラー停止は [JitTest](../../expression/jit_test.cpp) の `BatchSelectionBranchesAndRebindsFrames` と `BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError` で検査する。
 
 ### [EmittedIrValidation](../../lean/TinylambOpt/JitSimd/EmittedIrValidation.lean)
 
