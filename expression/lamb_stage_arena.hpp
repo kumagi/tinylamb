@@ -115,7 +115,7 @@ class LambStageArena {
   }
 
   template <typename Fill>
-  const StringSlice* MakeSlice(size_t length, Fill fill) noexcept {
+  const StringSlice* MakeSlice(size_t length, Fill fill) {
     if (status_ != StatusCode::kSuccess) return nullptr;
     const bool small = length <= StringSlice::kInlineLimit;
     if (length > UINT32_MAX) {
@@ -128,6 +128,7 @@ class LambStageArena {
     char* out =
         small ? local : reinterpret_cast<char*>(slice) + sizeof(StringSlice);
     fill(out);
+    if (status_ != StatusCode::kSuccess) return nullptr;
     return std::construct_at(
         slice,
         small ? StringSlice::MakeInline({out, length})

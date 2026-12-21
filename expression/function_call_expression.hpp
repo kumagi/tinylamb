@@ -20,6 +20,10 @@ namespace tinylamb {
 
 class EvaluationContext;
 
+// Return the complete mapped length. An empty destination measures the
+// result before the stage arena reserves its payload.
+[[nodiscard]] size_t WriteUnicodeCase(std::string_view value, bool upper,
+                                      std::span<char> destination);
 std::string UnicodeUpper(std::string_view value);
 std::string UnicodeLower(std::string_view value);
 std::string UnicodeCaseFold(std::string_view value);

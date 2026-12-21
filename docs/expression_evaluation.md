@@ -77,6 +77,11 @@ binds the index once per batch and probes only active, non-NULL values.
 A miss returns NULL if the list contains NULL. Missing or disabled indexes
 force replay. Cached code holds neither set contents nor their addresses.
 
+`UPPER` and `LOWER` preserve their input type. STRING uses whole-string
+Unicode case mapping. BYTES maps ASCII letters and preserves all other bytes,
+including embedded NULs. Stage evaluation measures the mapped length before
+allocating the output in the query arena.
+
 `REPEAT` preserves the STRING or BYTES type of its first argument.
 `CONCAT` over BYTES resolves to BYTES, including when a surrounding
 `COALESCE` checks the types of its arms before evaluation. Mixing BYTES

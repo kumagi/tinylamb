@@ -473,8 +473,9 @@ struct LambScalar {
         return {};
       if (!second && TextEncoding::Encodes(builtin)) return ValueType::kVarChar;
       if (!second && TextEncoding::Decodes(builtin)) return ValueType::kBytes;
-      if (!second && (builtin == kReverse ||
-                      (builtin == kByteReverse && input == ValueType::kBytes)))
+      if (!second &&
+          (builtin == kUpper || builtin == kLower || builtin == kReverse ||
+           (builtin == kByteReverse && input == ValueType::kBytes)))
         return input;
       if (IsTrim(builtin) && (!second || *second == input)) return input;
       if (second) {

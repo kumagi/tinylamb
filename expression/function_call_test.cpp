@@ -3010,6 +3010,29 @@ TEST(FunctionCallTest, DecodersKeepPaddingAndOddHexSemantics) {
       "FROM_BASE64: invalid character after padding");
 }
 
+TEST(FunctionCallTest, UpperAndLowerPreserveBytesAndStringTypes) {
+  const Schema schema;
+  const auto bytes = ConstantValueExp(Value::Bytes(std::string("a\0B\xff", 4)));
+  const auto text = ConstantValueExp(Value("aB"));
+  for (const auto* name : {"upper", "lower"}) {
+    SCOPED_TRACE(name);
+    const bool upper = std::string_view(name) == "upper";
+    const auto binary = FunctionCallExp(name, {bytes});
+    const auto unicode = FunctionCallExp(name, {text});
+
+    ASSIGN_OR_ASSERT_FAIL(Value, b, binary->TryEvaluate(Row{}, schema));
+    ASSIGN_OR_ASSERT_FAIL(Value, s, unicode->TryEvaluate(Row{}, schema));
+
+    EXPECT_EQ(binary->ResultType(schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(binary->ResultType(schema, schema).GetType(), TypeTag::kBytes);
+    EXPECT_EQ(b.type, ValueType::kBytes);
+    EXPECT_EQ(b, Value::Bytes(std::string(upper ? "A\0B\xff" : "a\0b\xff", 4)));
+    EXPECT_EQ(unicode->ResultType(schema).GetType(), TypeTag::kVarChar);
+    EXPECT_EQ(unicode->ResultType(schema, schema).GetType(), TypeTag::kVarChar);
+    EXPECT_EQ(s, Value(upper ? "AB" : "ab"));
+  }
+}
+
 TEST(FunctionCallTest, ReverseAndTrimKeepByteResults) {
   const Schema schema;
   const auto bytes = ConstantValueExp(Value::Bytes(std::string("a\0b", 3)));

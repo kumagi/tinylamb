@@ -3620,46 +3620,80 @@ TEST(HighProgramTest, EncodingStagesChangeResultTypeAndReplayDecodeFailures) {
   }
 }
 
+TEST(HighProgramTest, CaseMappingUsesUnicodeForStringsAndAsciiForBytes) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b");
+  DataChunk input(schema);
+  input.Append(Row({Value(), Value()}));
+  for (const auto& text : std::vector<std::string>{
+           "", "Straße", "İıK", "ΟΣ ΟΣΑ", std::string("A\0z", 3), "Z\xffq\xc3",
+           std::string(5120, 'q') + "İß"})
+    input.Append(Row({Value(std::string(text)), Value::Bytes(text)}));
+  const std::vector<uint32_t> order{6, 3, 0, 2, 7, 4, 5, 1, 2, 3};
+
+  for (const auto& column : {s, b}) {
+    const auto type = column == s ? ValueType::kVarChar : ValueType::kBytes;
+    const auto upper = FunctionCallExp("upper", {column});
+    const auto lower = FunctionCallExp("lower", {column});
+    CheckBuiltinStage(schema, input, upper, order, {}, ScalarFunctionId::kUpper,
+                      type);
+    CheckBuiltinStage(schema, input, lower, order, {}, ScalarFunctionId::kLower,
+                      type);
+    const auto nested = FunctionCallExp("lower", {upper});
+    const auto fallback = ConstantValueExp(
+        type == ValueType::kBytes ? Value::Bytes("NULL") : Value("NULL"));
+    CheckBuiltinStage(schema, input,
+                      FunctionCallExp("ifnull", {nested, fallback}), order, {});
+  }
+}
+
 TEST(HighProgramTest,
      EncodingChargesOnlyDemandedResultsAndCannotCatchGrantFailure) {
   const Schema schema(
-      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),
+            Column("text", ValueType::kVarChar)});
   DataChunk input(schema);
   for (const auto& v : {Value("skip"), Value()})
-    input.Append(Row({v, Value::Bytes(std::string(8192, 'a'))}));
+    input.Append(Row({v, Value::Bytes(std::string(8192, 'a')),
+                      Value(std::string(8192, 'x') + "Y")}));
   const auto s = ColumnValueExp("t.s");
-  const auto encode = FunctionCallExp("to_hex", {ColumnValueExp("t.b")});
-  const auto expr =
-      FunctionCallExp("iferror", {FunctionCallExp("ifnull", {s, encode}), s});
-  LambProjectionStage::Bound bound{};
-  const auto item =
-      LambProjectionStage::Match(0, expr, schema, &bound.literals);
-  ASSERT_TRUE(item);
-  bound.stage = *item;
+  const auto text = ColumnValueExp("t.text");
+  for (const auto& encode :
+       {FunctionCallExp("to_hex", {ColumnValueExp("t.b")}),
+        FunctionCallExp("upper", {text}), FunctionCallExp("lower", {text})}) {
+    const auto expr =
+        FunctionCallExp("iferror", {FunctionCallExp("ifnull", {s, encode}), s});
+    LambProjectionStage::Bound bound{};
+    const auto item =
+        LambProjectionStage::Match(0, expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    bound.stage = *item;
 
-  for (bool jit : {false, true}) {
-    if (jit) {
-      if (!JitInt64Kernels::Available()) break;
-      bound.kernel = JitInt64Kernels::CompileStage(item->program);
-      ASSERT_TRUE(bound.kernel);
-    }
-    ASSIGN_OR_ASSERT_FAIL(
-        QueryMemoryGrant, grant,
-        QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096));
-    OocQueryMetrics metrics;
-    OocQueryScope scope(&metrics, &grant);
-    for (uint32_t row : {0U, 1U, 0U}) {
-      input.SetSelection(std::array<uint32_t, 1>{row});
-      bool attempted = false;
-      auto result = bound.Evaluate(input, schema, &attempted);
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(item->program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      ASSIGN_OR_ASSERT_FAIL(
+          QueryMemoryGrant, grant,
+          QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096));
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics, &grant);
+      for (uint32_t row : {0U, 1U, 0U}) {
+        input.SetSelection(std::array<uint32_t, 1>{row});
+        bool attempted = false;
+        auto result = bound.Evaluate(input, schema, &attempted);
 
-      EXPECT_EQ(attempted, jit);
-      EXPECT_EQ(grant.UsedBytes(), 0U);
-      if (row) {
-        EXPECT_EQ(result.GetStatus(), Status::kMemoryLimitExceeded);
-      } else {
-        ASSERT_SUCCESS(result.GetStatus());
-        EXPECT_EQ(result.Value().ValueAt(0), Value("skip"));
+        EXPECT_EQ(attempted, jit);
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+        if (row) {
+          EXPECT_EQ(result.GetStatus(), Status::kMemoryLimitExceeded);
+        } else {
+          ASSERT_SUCCESS(result.GetStatus());
+          EXPECT_EQ(result.Value().ValueAt(0), Value("skip"));
+        }
       }
     }
   }

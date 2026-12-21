@@ -90,6 +90,17 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   } else if (TextEncoding::Encodes(id) || TextEncoding::Decodes(id)) {
     ASSIGN_OR_RETURN(TextEncoding, text, TextEncoding::Prepare(id, input));
     result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
+  } else if (id == ScalarFunctionId::kUpper || id == ScalarFunctionId::kLower) {
+    const bool upper = id == ScalarFunctionId::kUpper;
+    const size_t size =
+        bytes ? input.size() : WriteUnicodeCase(input, upper, {});
+    result = MakeSlice(size, [&](char* dst) {
+      if (bytes) {
+        for (char c : input) *dst++ = upper ? AsciiToUpper(c) : AsciiToLower(c);
+      } else if (WriteUnicodeCase(input, upper, {dst, size}) != size) {
+        RecordFailure(StatusCode::kCorrupt);
+      }
+    });
   } else if (id == ScalarFunctionId::kReverse ||
              id == ScalarFunctionId::kByteReverse) {
     if (!bytes && id == ScalarFunctionId::kByteReverse) return Status::kCorrupt;

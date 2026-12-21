@@ -1537,18 +1537,18 @@ bool IsDefaultInitcapDelimiter(uint32_t cp) {
   const auto u = static_cast<UChar32>(cp);
   return u_isUWhiteSpace(u) != 0 || u_isspace(u) != 0 || u_ispunct(u) != 0;
 }
-enum class UnicodeCaseMode { kUpper, kLower, kInitcap };
-string ConvertUnicodeCase(SV value, UnicodeCaseMode mode, SV delimiters,
-                          bool has_delimiters) {
+enum class UnicodeCaseMode { kUpper, kLower, kInitcap, kFold };
+void ConvertUnicodeCase(SV value, UnicodeCaseMode mode, SV delimiters,
+                        bool has_delimiters, icu::ByteSink& sink) {
   const auto delim_cps =
       has_delimiters ? CodePointsOf(delimiters) : vector<uint32_t>{};
   string result;
-  result.reserve(value.size());
+
   bool new_word = true;
   for (size_t off = 0; off < value.size();) {
     const auto d = DecodeUtf8(value, off);
     if (!d) {
-      result.push_back(value[off++]);
+      sink.Append(value.data() + off++, 1);
       new_word = true;
       continue;
     }
@@ -1565,9 +1565,10 @@ string ConvertUnicodeCase(SV value, UnicodeCaseMode mode, SV delimiters,
       AppendUtf8(&result, UnicodeCaseCodePoint(
                               d->code_point, mode == UnicodeCaseMode::kUpper));
     }
+    sink.Append(result.data(), static_cast<int32_t>(result.size()));
+    result.clear();
     off += d->length;
   }
-  return result;
 }
 size_t ZeroPadStart(const string& text) {
   const size_t i = (!text.empty() && In(text[0], '-', '+', ' ')) ? 1 : 0;
@@ -5181,35 +5182,58 @@ ValOr EvaluateTemporalIntervalFunction(const FunctionCallExpression& call,
 }
 
 namespace {
-template <typename Fn>
-string RunIcuCaseMap(SV v, UnicodeCaseMode fb, Fn&& fn) {
-  RET_IF(v.empty(), {});
-  RET_IF(v.size() > ToSz(kI32Max), ConvertUnicodeCase(v, fb, {}, false));
+bool TryIcuCaseMap(SV v, UnicodeCaseMode mode, icu::ByteSink& sink) {
+  if (v.empty()) return true;
+  if (v.size() > ToSz(kI32Max)) return false;
+  UErrorCode err = U_ZERO_ERROR;
+  const icu::StringPiece input(v.data(), static_cast<int32_t>(v.size()));
+  if (mode == UnicodeCaseMode::kUpper)
+    icu::CaseMap::utf8ToUpper("", 0, input, sink, nullptr, err);
+  else if (mode == UnicodeCaseMode::kLower)
+    icu::CaseMap::utf8ToLower("", 0, input, sink, nullptr, err);
+  else
+    icu::CaseMap::utf8Fold(0, input, sink, nullptr, err);
+  return U_SUCCESS(err);
+}
+string RunIcuCaseMap(SV v, UnicodeCaseMode mode) {
   string out;
   out.reserve(v.size());
   icu::StringByteSink<string> sink(&out);
-  UErrorCode err = U_ZERO_ERROR;
-  fn(icu::StringPiece(v.data(), static_cast<int32_t>(v.size())), sink, err);
-  return U_FAILURE(err) != 0 ? ConvertUnicodeCase(v, fb, {}, false) : out;
+  if (!TryIcuCaseMap(v, mode, sink)) {
+    out.clear();
+    ConvertUnicodeCase(v, mode, {}, false, sink);
+  }
+  return out;
 }
 }  // namespace
-string UnicodeUpper(SV v) {
-  return RunIcuCaseMap(v, UnicodeCaseMode::kUpper,
-                       [](auto s, auto& sink, auto& e) {
-                         icu::CaseMap::utf8ToUpper("", 0, s, sink, nullptr, e);
-                       });
+
+size_t WriteUnicodeCase(SV v, bool upper, std::span<char> destination) {
+  // ICU can expand a code point or decide its case from adjacent input.
+  // Use the same whole-string mapping for sizing and writing.
+  struct Buffer final : icu::ByteSink {
+    explicit Buffer(std::span<char> dst) : output(dst) {}
+    void Append(const char* data, int32_t n) override {
+      if (n <= 0) return;
+      const size_t bytes = ToSz(n);
+      if (size <= output.size() && bytes <= output.size() - size)
+        std::memcpy(output.data() + size, data, bytes);
+      size += bytes;
+    }
+    std::span<char> output;
+    size_t size{};
+  } sink(destination);
+  const auto mode = upper ? UnicodeCaseMode::kUpper : UnicodeCaseMode::kLower;
+  if (!TryIcuCaseMap(v, mode, sink)) {
+    sink.size = 0;
+    ConvertUnicodeCase(v, mode, {}, false, sink);
+  }
+  return sink.size;
 }
-string UnicodeLower(SV v) {
-  return RunIcuCaseMap(v, UnicodeCaseMode::kLower,
-                       [](auto s, auto& sink, auto& e) {
-                         icu::CaseMap::utf8ToLower("", 0, s, sink, nullptr, e);
-                       });
-}
+
+string UnicodeUpper(SV v) { return RunIcuCaseMap(v, UnicodeCaseMode::kUpper); }
+string UnicodeLower(SV v) { return RunIcuCaseMap(v, UnicodeCaseMode::kLower); }
 string UnicodeCaseFold(SV v) {
-  return RunIcuCaseMap(v, UnicodeCaseMode::kLower,
-                       [](auto s, auto& sink, auto& e) {
-                         icu::CaseMap::utf8Fold(0, s, sink, nullptr, e);
-                       });
+  return RunIcuCaseMap(v, UnicodeCaseMode::kFold);
 }
 bool UnicodeContainsCombiningDiacritical(SV value) {
   for (size_t off = 0; off < value.size();) {
@@ -5225,8 +5249,12 @@ bool UnicodeContainsCombiningDiacritical(SV value) {
   return false;
 }
 string UnicodeInitcap(SV value, SV delimiters, bool has_delimiters) {
-  return ConvertUnicodeCase(value, UnicodeCaseMode::kInitcap, delimiters,
-                            has_delimiters);
+  string out;
+  out.reserve(value.size());
+  icu::StringByteSink<string> sink(&out);
+  ConvertUnicodeCase(value, UnicodeCaseMode::kInitcap, delimiters,
+                     has_delimiters, sink);
+  return out;
 }
 string FormatFloatingForPrintf(double value, char specifier, int precision,
                                bool alternate_form) {
@@ -5820,7 +5848,7 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
   // ADD_MONTHS preserves a trailing time component on string inputs.
   RET_IF(id == SF::kAddMonths && first_t().GetType() == TT::kDate, {TT::kDate});
   if (In(id, SF::kReverse, SF::kRepeat, SF::kSubstr, SF::kSubstring, SF::kLeft,
-         SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim))
+         SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim, SF::kUpper, SF::kLower))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;
