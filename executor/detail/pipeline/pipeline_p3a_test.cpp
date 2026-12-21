@@ -4667,6 +4667,252 @@ TEST(PipelineP3aTest,
   run_stream(/*tight_budget=*/true, /*with_selection=*/true);
 }
 
+TEST(PipelineP3aTest, CompactGroupAggAdaptivePreAggBypassAndResample) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_r12_bypass_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  // 1. High-NDV partitioned stream enters R12 bypass (flushing existing HT
+  //    partial states cleanly), then switches to repeated hot keys across
+  //    periodic re-sampling interval (16 tiles) to re-enable pre-agg.
+  {
+    const Schema in_schema(
+        "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("d", ValueType::kDouble)});
+    const Schema out_schema(
+        "g", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+              Column("sum_v", ValueType::kInt64),
+              Column("min_d", ValueType::kDouble),
+              Column("avg_d", ValueType::kDouble)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+        AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("d")),
+        AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("d")),
+    };
+    OpBudgetOverrideGuard guard(8ULL << 10);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              256ULL << 10, 256ULL << 10));
+    std::unordered_map<int64_t,
+                       std::tuple<int64_t, int64_t, int64_t, double, double>>
+        expected;
+    int64_t null_cnt = 0;
+    int64_t null_sum = 0;
+    std::vector<Row> rows;
+    PipelineContext pctx(&ro, std::move(grant), 1);
+    {
+      auto sink = std::make_shared<OocGroupAggSink>(
+          in_schema, std::vector<Expression>{ColumnValueExp("k")}, aggs,
+          out_schema, "R12BypassPhaseChange");
+      ASSERT_SUCCESS(sink->Init(&pctx, 1));
+
+      for (int64_t t = 0; t < 24; ++t) {
+        const size_t n = 128;
+        DataChunk chunk(in_schema, n);
+        for (size_t i = 0; i < n; ++i) {
+          const bool null_key = (t == 5 && i == 3) || (t == 20 && i == 7);
+          const int64_t k = (t < 10) ? ((t * 1000) + static_cast<int64_t>(i))
+                                     : static_cast<int64_t>(i % 4);
+          const int64_t v = (t * 13) + static_cast<int64_t>(i) + 1;
+          const bool null_d = (i % 19 == 0);
+          const double d =
+              null_d ? 0.0 : static_cast<double>((i % 11) + (t % 3));
+          chunk.Append(Row({null_key ? Value() : Value(k), Value(v),
+                            null_d ? Value() : Value(d)}));
+          if (null_key) {
+            null_cnt += 1;
+            null_sum += v;
+          } else {
+            auto& acc = expected[k];
+            std::get<0>(acc) += 1;
+            std::get<1>(acc) += v;
+            if (!null_d) {
+              const int64_t d_cnt = std::get<2>(acc);
+              std::get<3>(acc) =
+                  (d_cnt == 0) ? d : std::min(std::get<3>(acc), d);
+              std::get<4>(acc) += d;
+              std::get<2>(acc) = d_cnt + 1;
+            }
+          }
+        }
+        ASSERT_SUCCESS(sink->Consume(&pctx, 0, chunk));
+      }
+      ASSERT_SUCCESS(sink->Combine(&pctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            sink->Finalize(&pctx));
+      ASSERT_SUCCESS(out_src->Open(&pctx));
+      DataChunk out_chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              out_src->NextBatch(&pctx, &out_chunk, 64));
+        if (!more) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          rows.push_back(out_chunk.RowAt(r));
+        }
+        out_chunk.Reset();
+      }
+    }
+
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+    ASSERT_EQ(rows.size(), expected.size() + 1U);
+    bool seen_null = false;
+    for (const Row& r : rows) {
+      if (r[0].IsNull()) {
+        seen_null = true;
+        EXPECT_EQ(r[1].AsInt64(), null_cnt);
+        EXPECT_EQ(r[2].AsInt64(), null_sum);
+      } else {
+        const auto it = expected.find(r[0].AsInt64());
+        ASSERT_NE(it, expected.end());
+        EXPECT_EQ(r[1].AsInt64(), std::get<0>(it->second));
+        EXPECT_EQ(r[2].AsInt64(), std::get<1>(it->second));
+        const int64_t d_cnt = std::get<2>(it->second);
+        if (d_cnt == 0) {
+          EXPECT_TRUE(r[3].IsNull());
+          EXPECT_TRUE(r[4].IsNull());
+        } else {
+          EXPECT_DOUBLE_EQ(r[3].AsDouble(), std::get<3>(it->second));
+          EXPECT_NEAR(r[4].AsDouble(),
+                      std::get<4>(it->second) / static_cast<double>(d_cnt),
+                      1e-9);
+        }
+      }
+    }
+    EXPECT_TRUE(seen_null);
+  }
+
+  // 2. VarChar (inline + arena) + DOUBLE (-0.0 / NaN) + SUM(INT64) overflow
+  //    preserved across bypass flush and Finalize.
+  {
+    const Schema in_schema("ts", {Column("s", ValueType::kVarChar),
+                                  Column("d", ValueType::kDouble),
+                                  Column("v", ValueType::kInt64)});
+    const Schema out_schema("gs", {Column("s", ValueType::kVarChar),
+                                   Column("d", ValueType::kDouble),
+                                   Column("sum_v", ValueType::kInt64),
+                                   Column("max_d", ValueType::kDouble)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+        AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("d")),
+    };
+    OpBudgetOverrideGuard guard(8ULL << 10);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              256ULL << 10, 256ULL << 10));
+    std::map<std::pair<std::string, int64_t>, std::pair<int64_t, double>>
+        expected;
+    PipelineContext pctx(&ro, std::move(grant), 1);
+    std::vector<Row> rows;
+    {
+      auto sink = std::make_shared<OocGroupAggSink>(
+          in_schema,
+          std::vector<Expression>{ColumnValueExp("s"), ColumnValueExp("d")},
+          aggs, out_schema, "R12VarCharDouble");
+      ASSERT_SUCCESS(sink->Init(&pctx, 1));
+      for (int64_t t = 0; t < 4; ++t) {
+        DataChunk chunk(in_schema, 128);
+        for (int64_t i = 0; i < 128; ++i) {
+          const std::string s =
+              (i % 2 == 0 ? "k_" : "arena_key_") + std::to_string(t * 1000 + i);
+          const double d = (i % 7 == 0)
+                               ? std::numeric_limits<double>::quiet_NaN()
+                               : ((i % 5 == 0) ? -0.0 : 0.0);
+          const int64_t v = t * 10 + i + 1;
+          chunk.Append(Row({Value(std::string(s)), Value(d), Value(v)}));
+          const int64_t dkey = std::isnan(d) ? 1 : 0;
+          auto& e = expected[{s, dkey}];
+          e.first += v;
+          e.second = d;
+        }
+        ASSERT_SUCCESS(sink->Consume(&pctx, 0, chunk));
+      }
+      ASSERT_SUCCESS(sink->Combine(&pctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            sink->Finalize(&pctx));
+      ASSERT_SUCCESS(out_src->Open(&pctx));
+      DataChunk out_chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              out_src->NextBatch(&pctx, &out_chunk, 64));
+        if (!more) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          rows.push_back(out_chunk.RowAt(r));
+        }
+        out_chunk.Reset();
+      }
+    }
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+    ASSERT_EQ(rows.size(), expected.size());
+    for (const Row& r : rows) {
+      const std::string s(r[0].AsStringView());
+      const int64_t dkey = std::isnan(r[1].AsDouble()) ? 1 : 0;
+      const auto it = expected.find({s, dkey});
+      ASSERT_NE(it, expected.end());
+      EXPECT_EQ(r[2].AsInt64(), it->second.first);
+      if (dkey == 1) {
+        EXPECT_TRUE(std::isnan(r[3].AsDouble()));
+      } else {
+        EXPECT_DOUBLE_EQ(r[3].AsDouble(), 0.0);
+      }
+    }
+  }
+
+  // 3. Overflow across bypass boundary still surfaces kIsInfinity.
+  {
+    const Schema in_schema(
+        "te", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema out_schema("ge", {Column("k", ValueType::kInt64),
+                                   Column("sum_v", ValueType::kInt64)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+    };
+    OpBudgetOverrideGuard guard(8ULL << 10);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              256ULL << 10, 256ULL << 10));
+    PipelineContext pctx(&ro, std::move(grant), 1);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in_schema, std::vector<Expression>{ColumnValueExp("k")}, aggs,
+        out_schema, "R12Overflow");
+    ASSERT_SUCCESS(sink->Init(&pctx, 1));
+    DataChunk c1(in_schema, 128);
+    for (int64_t i = 0; i < 128; ++i) {
+      c1.Append(Row({Value(i), Value(i == 0 ? INT64_MAX : int64_t{1})}));
+    }
+    ASSERT_SUCCESS(sink->Consume(&pctx, 0, c1));
+    DataChunk c2(in_schema, 128);
+    for (int64_t i = 0; i < 128; ++i) {
+      c2.Append(
+          Row({Value(i == 0 ? int64_t{0} : 1000 + i), Value(int64_t{10})}));
+    }
+    Status st = sink->Consume(&pctx, 0, c2);
+    if (st.ok()) {
+      st = sink->Combine(&pctx);
+    }
+    if (st.ok()) {
+      auto fin = sink->Finalize(&pctx);
+      if (fin.HasValue()) {
+        st = fin.Value()->Open(&pctx);
+        DataChunk tmp;
+        while (st.ok()) {
+          auto more = fin.Value()->NextBatch(&pctx, &tmp, 64);
+          if (!more.HasValue()) {
+            st = more.GetStatus();
+            break;
+          }
+          if (!more.Value()) break;
+          tmp.Reset();
+        }
+      } else {
+        st = fin.GetStatus();
+      }
+    }
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity);
+  }
+}
+
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;

@@ -3506,6 +3506,8 @@ struct OocGroupAggSink::CompactState {
   static constexpr size_t kBucketEntryBytes = sizeof(BucketEntry);
   static constexpr uint32_t kMissSplitBackoffTiles = 16;
   static constexpr size_t kMissSplitMinProbeRows = 64;
+  static constexpr uint32_t kPreAggBypassSampleInterval = 16;
+  static constexpr size_t kPreAggBypassMinProbeRows = 64;
   static constexpr uint8_t kKindMask = 0x07U;
   static constexpr uint8_t kKindEmpty = 0U;
   static constexpr uint8_t kKindInt64 = 1U;
@@ -4410,6 +4412,96 @@ struct OocGroupAggSink::CompactState {
     return Row(std::move(packed));
   }
 
+  StatusOr<Row> PackSingleRowPartial(
+      const int64_t* kvals, const std::string_view* kstrs, uint16_t null_mask,
+      const std::vector<const AggregateExpression*>& aggs,
+      const std::vector<CompactAggInputView>& agg_views, RowMapping rows,
+      size_t idx, std::string* blob) const {
+    std::vector<Value> packed;
+    packed.reserve(ng + layout.updates.size());
+    std::array<char, 8> inline_buf{};
+    for (size_t k = 0; k < ng; ++k) {
+      if ((null_mask & (1U << k)) != 0U) {
+        packed.emplace_back();
+      } else if (key_types[k] == VT::kVarChar) {
+        if (IsInlineString(kvals[k])) {
+          packed.emplace_back(
+              std::string(UnpackInlineString(kvals[k], &inline_buf)));
+        } else {
+          packed.emplace_back(std::string(kstrs[k]));
+        }
+      } else if (key_types[k] == VT::kDouble) {
+        packed.emplace_back(std::bit_cast<double>(kvals[k]));
+      } else {
+        packed.push_back(BoxIntLikeValue(key_types[k], kvals[k]));
+      }
+    }
+    std::optional<ExactF64Sum> exact_tmp;
+    for (size_t a : layout.updates) {
+      const AggregateExpression* agg = aggs[a];
+      if (agg == nullptr) {
+        packed.emplace_back();
+        continue;
+      }
+      const CompactAggInputView& av = agg_views[a];
+      const size_t r = av.RowAt(rows, idx);
+      CompactAggSlot slot{};
+      uint8_t meta = kKindEmpty;
+      const bool is_null = av.all_null || (av.has_nulls && av.IsNull(r));
+      if (!is_null) {
+        switch (av.agg_type) {
+          case AT::kCount:
+            slot.count = 1;
+            break;
+          case AT::kSum:
+          case AT::kAvg:
+            if (av.i64 != nullptr) {
+              slot.SetIntTotal(static_cast<platform::Int128>(av.i64[r]));
+              meta = kKindInt64;
+              slot.count = 1;
+            } else {
+              const double val = av.DoubleAt(r);
+              if (std::isfinite(val)) {
+                slot.f64 = val;
+                meta = kKindDouble;
+              } else {
+                exact_tmp.emplace();
+                exact_tmp->Add(val);
+                slot.exact = &*exact_tmp;
+                meta = kKindExact;
+              }
+              slot.count = 1;
+            }
+            break;
+          case AT::kMin:
+          case AT::kMax:
+            if (av.i64 != nullptr) {
+              slot.value = av.i64[r];
+              meta = IntExtremeKind(av.col_type);
+              slot.count = 1;
+            } else {
+              const double val = av.DoubleAt(r);
+              if (std::isnan(val)) {
+                meta = kKindNan;
+              } else {
+                slot.f64 = val;
+                meta = kKindDouble;
+              }
+              slot.count = 1;
+            }
+            break;
+          default:
+            return StatusError(SC::kInvalidArgument,
+                               "unsupported compact partial serialization");
+        }
+      }
+      blob->clear();
+      RETURN_IF_FAIL(SerializeSlotPartial(agg, slot, meta, blob));
+      packed.emplace_back(std::move(*blob));
+    }
+    return Row(std::move(packed));
+  }
+
   [[nodiscard]] StatusOr<Row> BuildFinishedRow(
       size_t g, const std::vector<const AggregateExpression*>& aggs) const {
     std::vector<Value> vals;
@@ -4994,6 +5086,7 @@ struct OocGroupAggSink::CompactState {
   std::vector<uint8_t> slot_meta;
   std::vector<BucketEntry> buckets;
   uint32_t miss_split_skip_tiles{0};
+  uint32_t preagg_bypass_tiles_left{0};
   std::string str_arena;
   std::vector<ValueType> key_types;
   std::vector<ValueType> agg_expected_types;
@@ -6164,6 +6257,121 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   }
 
+  std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
+  std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
+  const bool use_varchar_keys = compact_->has_varchar_key;
+  auto load_key = [&](size_t phys_r, uint16_t* null_mask_out,
+                      size_t* extra_str_bytes_out) {
+    uint16_t null_mask = 0;
+    size_t extra_str_bytes = 0;
+    if (!use_varchar_keys) {
+      if (ng == 1) {
+        const bool is_null = key_all_null[0] ||
+                             (key_has_nulls[0] && key_cols[0]->IsNull(phys_r));
+        if (is_null) {
+          null_mask = 1U;
+          kvals[0] = 0;
+        } else if (key_dbl_ptrs[0] != nullptr) {
+          kvals[0] =
+              CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[0][phys_r]);
+        } else {
+          kvals[0] = key_ptrs[0][phys_r];
+        }
+      } else {
+        for (size_t k = 0; k < ng; ++k) {
+          const bool is_null = key_all_null[k] || (key_has_nulls[k] &&
+                                                   key_cols[k]->IsNull(phys_r));
+          if (is_null) {
+            null_mask |= static_cast<uint16_t>(1U << k);
+            kvals[k] = 0;
+          } else if (key_dbl_ptrs[k] != nullptr) {
+            kvals[k] =
+                CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
+          } else {
+            kvals[k] = key_ptrs[k][phys_r];
+          }
+        }
+      }
+    } else {
+      for (size_t k = 0; k < ng; ++k) {
+        const bool is_null = key_all_null[k] ||
+                             (key_has_nulls[k] && key_cols[k]->IsNull(phys_r));
+        if (is_null) {
+          null_mask |= static_cast<uint16_t>(1U << k);
+          kvals[k] = 0;
+        } else if (key_dict_codes[k] != nullptr) {
+          const uint8_t code = key_dict_codes[k][phys_r];
+          if (key_dict_all_inline[k]) {
+            kvals[k] = key_dict_packed[k][code];
+          } else {
+            const auto& entries = *key_dict_entries[k];
+            const std::string_view sv = code < entries.size()
+                                            ? std::string_view(entries[code])
+                                            : std::string_view{};
+            if (sv.size() <= CompactState::kMaxInlineStrLen) {
+              kvals[k] = key_dict_packed[k][code];
+            } else {
+              kvals[k] = 0;
+              kstrs[k] = sv;
+              extra_str_bytes += sv.size();
+            }
+          }
+        } else if (key_str_ptrs[k] != nullptr) {
+          const std::string_view sv = key_str_ptrs[k][phys_r].View();
+          if (sv.size() <= CompactState::kMaxInlineStrLen) {
+            kvals[k] = CompactState::PackInlineString(sv);
+          } else {
+            kvals[k] = 0;
+            kstrs[k] = sv;
+            extra_str_bytes += sv.size();
+          }
+        } else if (key_dbl_ptrs[k] != nullptr) {
+          kvals[k] =
+              CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
+        } else {
+          kvals[k] = key_ptrs[k][phys_r];
+        }
+      }
+    }
+    *null_mask_out = null_mask;
+    *extra_str_bytes_out = extra_str_bytes;
+  };
+
+  // R12 (AdaptivePreAggBypass): in 2-stage partitioned mode, when prior
+  // tile(s) showed <12.5% HT hit rate (high NDV), bypass the local HT and
+  // stream single-row partial states directly into the same partitioner_.
+  // Re-sample every kPreAggBypassSampleInterval tiles so returning hot-key
+  // skew re-enables pre-aggregation.
+  const bool can_bypass_preagg = partition_.Partitioned() &&
+                                 partitioner_ != nullptr && ng > 0 &&
+                                 multiplicities.empty();
+  if (can_bypass_preagg && compact_->preagg_bypass_tiles_left > 0) {
+    if (!compact_->Empty()) {
+      RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+      restore_latched_types();
+    }
+    --compact_->preagg_bypass_tiles_left;
+    std::string blob;
+    for (size_t idx = 0; idx < active_rows; ++idx) {
+      if ((idx & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+      }
+      uint16_t null_mask = 0;
+      size_t extra_str_bytes = 0;
+      load_key(rows[idx], &null_mask, &extra_str_bytes);
+      ASSIGN_OR_RETURN(Row, packed,
+                       compact_->PackSingleRowPartial(
+                           kvals.data(), kstrs.data(), null_mask, aggregates_,
+                           compact_agg_views_, rows, idx, &blob));
+      RETURN_IF_FAIL(partitioner_->AddRow(std::move(packed)));
+    }
+    if (ng == 1) {
+      int64_fast_key_rows_ += active_rows;
+    }
+    *handled = true;
+    return Status::kSuccess;
+  }
+
   if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
       chunk_key_types[0] != VT::kVarChar && chunk_key_types[0] != VT::kDouble &&
       compact_->Empty() && compact_->buckets.empty() &&
@@ -6594,9 +6802,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     return Status::kSuccess;
   };
-  std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
-  std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
-  const bool use_varchar_keys = compact_->has_varchar_key;
   int64_t last_i64_key = 0;
   uint8_t last_i64_null = 0;
   uint32_t last_i64_gid = CompactState::kEmptyBucket;
@@ -6621,85 +6826,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
     }
   }
-  auto load_key = [&](size_t phys_r, uint16_t* null_mask_out,
-                      size_t* extra_str_bytes_out) {
-    uint16_t null_mask = 0;
-    size_t extra_str_bytes = 0;
-    if (!use_varchar_keys) {
-      if (ng == 1) {
-        const bool is_null = key_all_null[0] ||
-                             (key_has_nulls[0] && key_cols[0]->IsNull(phys_r));
-        if (is_null) {
-          null_mask = 1U;
-          kvals[0] = 0;
-        } else if (key_dbl_ptrs[0] != nullptr) {
-          kvals[0] =
-              CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[0][phys_r]);
-        } else {
-          kvals[0] = key_ptrs[0][phys_r];
-        }
-      } else {
-        for (size_t k = 0; k < ng; ++k) {
-          const bool is_null = key_all_null[k] || (key_has_nulls[k] &&
-                                                   key_cols[k]->IsNull(phys_r));
-          if (is_null) {
-            null_mask |= static_cast<uint16_t>(1U << k);
-            kvals[k] = 0;
-          } else if (key_dbl_ptrs[k] != nullptr) {
-            kvals[k] =
-                CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
-          } else {
-            kvals[k] = key_ptrs[k][phys_r];
-          }
-        }
-      }
-    } else {
-      for (size_t k = 0; k < ng; ++k) {
-        const bool is_null = key_all_null[k] ||
-                             (key_has_nulls[k] && key_cols[k]->IsNull(phys_r));
-        if (is_null) {
-          null_mask |= static_cast<uint16_t>(1U << k);
-          kvals[k] = 0;
-        } else if (key_dict_codes[k] != nullptr) {
-          const uint8_t code = key_dict_codes[k][phys_r];
-          if (key_dict_all_inline[k]) {
-            kvals[k] = key_dict_packed[k][code];
-          } else {
-            const auto& entries = *key_dict_entries[k];
-            const std::string_view sv = code < entries.size()
-                                            ? std::string_view(entries[code])
-                                            : std::string_view{};
-            if (sv.size() <= CompactState::kMaxInlineStrLen) {
-              kvals[k] = key_dict_packed[k][code];
-            } else {
-              kvals[k] = 0;
-              kstrs[k] = sv;
-              extra_str_bytes += sv.size();
-            }
-          }
-        } else if (key_str_ptrs[k] != nullptr) {
-          const std::string_view sv = key_str_ptrs[k][phys_r].View();
-          if (sv.size() <= CompactState::kMaxInlineStrLen) {
-            kvals[k] = CompactState::PackInlineString(sv);
-          } else {
-            kvals[k] = 0;
-            kstrs[k] = sv;
-            extra_str_bytes += sv.size();
-          }
-        } else if (key_dbl_ptrs[k] != nullptr) {
-          kvals[k] =
-              CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
-        } else {
-          kvals[k] = key_ptrs[k][phys_r];
-        }
-      }
-    }
-    *null_mask_out = null_mask;
-    *extra_str_bytes_out = extra_str_bytes;
-  };
   auto insert_missing_key = [&](size_t idx, uint16_t null_mask,
-                                size_t extra_str_bytes,
-                                bool* flushed_out) -> Status {
+                                size_t extra_str_bytes, bool* flushed_out,
+                                bool* inserted_out = nullptr) -> Status {
     current_row_idx = idx;
     uint32_t gid = CompactState::kEmptyBucket;
     bool grant_exhausted = false;
@@ -6791,6 +6920,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (flushed_out != nullptr) {
       *flushed_out = flushed_this_row;
     }
+    if (inserted_out != nullptr) {
+      *inserted_out = inserted_new_group;
+    }
     return Status::kSuccess;
   };
   auto ensure_miss_buf = [&]() -> bool {
@@ -6829,7 +6961,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // exhibits >25% misses, adaptively run single-pass with prefetch for
   // kMissSplitBackoffTiles tiles so high-NDV streams avoid double load/probe.
   size_t tile_start = 0;
+  size_t tile_probed = 0;
+  size_t tile_misses = 0;
   while (tile_start < active_rows) {
+    tile_probed = active_rows - tile_start;
+    tile_misses = 0;
     bool use_two_phase = false;
     if (compact_->miss_split_skip_tiles > 0) {
       --compact_->miss_split_skip_tiles;
@@ -6910,9 +7046,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       if (compact_miss_buf_.empty()) {
         break;
       }
-      const size_t probed = active_rows - tile_start;
-      if (probed >= CompactState::kMissSplitMinProbeRows &&
-          compact_miss_buf_.size() * 4 > probed) {
+      tile_misses = compact_miss_buf_.size();
+      if (tile_probed >= CompactState::kMissSplitMinProbeRows &&
+          tile_misses * 4 > tile_probed) {
         compact_->miss_split_skip_tiles = CompactState::kMissSplitBackoffTiles;
       }
       has_last_i64_key = false;
@@ -6980,14 +7116,27 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                                  bmask],
               0, 1);
         }
-        RETURN_IF_FAIL(
-            insert_missing_key(idx, null_mask, extra_str_bytes, nullptr));
+        bool inserted_new = false;
+        RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
+                                          nullptr, &inserted_new));
+        if (inserted_new) {
+          ++tile_misses;
+        }
       }
       break;
     }
   }
   if (agg_batch_start < active_rows) {
     RETURN_IF_FAIL(apply_aggregates(agg_batch_start, active_rows));
+  }
+  if (partition_.Partitioned() && partitioner_ != nullptr && ng > 0 &&
+      multiplicities.empty() &&
+      tile_probed >= CompactState::kPreAggBypassMinProbeRows &&
+      tile_misses * 8 > tile_probed * 7) {
+    RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+    restore_latched_types();
+    compact_->preagg_bypass_tiles_left =
+        CompactState::kPreAggBypassSampleInterval;
   }
   if (ng == 1) {
     int64_fast_key_rows_ += active_rows;
