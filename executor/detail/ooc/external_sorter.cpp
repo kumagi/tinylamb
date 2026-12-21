@@ -62,13 +62,18 @@ enum class KeyPreviewKind : uint8_t {
   kVarCharBinary = 5,
   kVarCharCi = 6,
   kVarCharFolded = 7,
+  kTime = 8,
+  kTimestamp = 9,
+  kDatetime = 10,
+  kInterval = 11,
 };
 
 [[nodiscard]] constexpr bool PreviewKindIsExactScalar(
     KeyPreviewKind kind) noexcept {
   return kind == KeyPreviewKind::kSignedInt ||
          kind == KeyPreviewKind::kUnsignedInt ||
-         kind == KeyPreviewKind::kDate || kind == KeyPreviewKind::kDouble;
+         kind == KeyPreviewKind::kDate || kind == KeyPreviewKind::kTime ||
+         kind == KeyPreviewKind::kDouble;
 }
 
 Status WriteTaggedDataChunkFrame(SpillSegmentWriter* writer,
@@ -230,12 +235,29 @@ Status CheckStoreAlive(SpillStore* store,
         return KeyPreviewKind::kUnsignedInt;
       }
       [[fallthrough]];
-    case ValueType::kDate: {
+    case ValueType::kDate:
+    case ValueType::kTime: {
       const uint64_t u =
           static_cast<uint64_t>(v.value.int_value) ^ (uint64_t{1} << 63);
       *preview_out = asc ? u : ~u;
-      return v.type == ValueType::kDate ? KeyPreviewKind::kDate
-                                        : KeyPreviewKind::kSignedInt;
+      if (v.type == ValueType::kDate) return KeyPreviewKind::kDate;
+      if (v.type == ValueType::kTime) return KeyPreviewKind::kTime;
+      return KeyPreviewKind::kSignedInt;
+    }
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const uint64_t u =
+          static_cast<uint64_t>(v.value.timestamp_value.seconds) ^
+          (uint64_t{1} << 63);
+      *preview_out = asc ? u : ~u;
+      return v.type == ValueType::kTimestamp ? KeyPreviewKind::kTimestamp
+                                             : KeyPreviewKind::kDatetime;
+    }
+    case ValueType::kInterval: {
+      const uint64_t u =
+          static_cast<uint64_t>(v.AsInterval().months) ^ (uint64_t{1} << 63);
+      *preview_out = asc ? u : ~u;
+      return KeyPreviewKind::kInterval;
     }
     case ValueType::kDouble:
       *preview_out = EncodeDoublePreview(v.value.double_value, asc);
@@ -614,8 +636,8 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
         if (v.IsNull()) {
           continue;
         }
-        if (v.IsInterval() || v.IsVector() || v.IsJson() ||
-            v.Collation() != 0 ||
+        if ((v.type == ValueType::kVarChar && v.IsInterval()) || v.IsVector() ||
+            v.IsJson() || v.Collation() != 0 ||
             !ooc::TupleRowLayout::IsSupportedType(v.type) || v.IsNumeric() ||
             v.type == ValueType::kBytes) {
           radix_ok = false;
@@ -647,11 +669,22 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
           key_width += 1;
         } else if (ktypes[k] == ValueType::kVarChar) {
           key_width += 1 + kStrPrefix;
+        } else if (ktypes[k] == ValueType::kTimestamp ||
+                   ktypes[k] == ValueType::kDatetime) {
+          key_width += 1 + kTimestampSerializedSize;
+        } else if (ktypes[k] == ValueType::kInterval) {
+          key_width += 1 + kIntervalSerializedSize;
         } else {
           key_width += 1 + 8;
         }
       }
       std::vector<uint8_t> norm(n * key_width, 0);
+      auto write_be32 = [](uint8_t* dst, uint32_t u) noexcept {
+        for (int b = 3; b >= 0; --b) {
+          dst[b] = static_cast<uint8_t>(u & 0xffU);
+          u >>= 8;
+        }
+      };
       auto write_be64 = [](uint8_t* dst, uint64_t u) noexcept {
         for (int b = 7; b >= 0; --b) {
           dst[b] = static_cast<uint8_t>(u & 0xffU);
@@ -670,11 +703,12 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
           if (ktypes[k] == ValueType::kNull) {
             continue;
           }
-          if (ktypes[k] == ValueType::kInt64 || ktypes[k] == ValueType::kDate) {
+          if (ktypes[k] == ValueType::kInt64 || ktypes[k] == ValueType::kDate ||
+              ktypes[k] == ValueType::kTime) {
             uint64_t u = 0;
             if (!is_null) {
               const int64_t v = rows[i][col].value.int_value;
-              u = (kuns[k] != 0)
+              u = (ktypes[k] == ValueType::kInt64 && kuns[k] != 0)
                       ? static_cast<uint64_t>(v)
                       : (static_cast<uint64_t>(v) ^ (uint64_t{1} << 63));
               if (!asc) {
@@ -683,6 +717,39 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
             }
             write_be64(dst, u);
             dst += 8;
+          } else if (ktypes[k] == ValueType::kTimestamp ||
+                     ktypes[k] == ValueType::kDatetime) {
+            uint64_t sec = 0;
+            uint32_t ns = 0;
+            if (!is_null) {
+              const TimestampValue ts = rows[i][col].value.timestamp_value;
+              sec = static_cast<uint64_t>(ts.seconds) ^ (uint64_t{1} << 63);
+              ns = static_cast<uint32_t>(ts.nanos);
+              if (!asc) {
+                sec = ~sec;
+                ns = ~ns;
+              }
+            }
+            write_be64(dst, sec);
+            write_be32(dst + 8, ns);
+            dst += kTimestampSerializedSize;
+          } else if (ktypes[k] == ValueType::kInterval) {
+            uint64_t m = 0, d = 0, ns = 0;
+            if (!is_null) {
+              const IntervalValue& iv = rows[i][col].AsInterval();
+              m = static_cast<uint64_t>(iv.months) ^ (uint64_t{1} << 63);
+              d = static_cast<uint64_t>(iv.days) ^ (uint64_t{1} << 63);
+              ns = static_cast<uint64_t>(iv.nanos) ^ (uint64_t{1} << 63);
+              if (!asc) {
+                m = ~m;
+                d = ~d;
+                ns = ~ns;
+              }
+            }
+            write_be64(dst, m);
+            write_be64(dst + 8, d);
+            write_be64(dst + 16, ns);
+            dst += kIntervalSerializedSize;
           } else if (ktypes[k] == ValueType::kDouble) {
             uint64_t u = 0;
             if (!is_null) {
@@ -947,6 +1014,10 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
     const Value& rhs = heap_root[col_idx];
     if (col.IsHeterogeneous() || col.Type() != rhs.type ||
         (col.Type() != ValueType::kInt64 && col.Type() != ValueType::kDate &&
+         col.Type() != ValueType::kTime &&
+         col.Type() != ValueType::kTimestamp &&
+         col.Type() != ValueType::kDatetime &&
+         col.Type() != ValueType::kInterval &&
          col.Type() != ValueType::kDouble)) {
       return false;
     }

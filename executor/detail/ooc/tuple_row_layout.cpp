@@ -24,10 +24,39 @@ inline size_t AlignUp8(size_t n) noexcept { return (n + 7U) & ~size_t{7}; }
 
 // These slots are process-local. Spill still goes through the chunk codec.
 static_assert(std::is_trivially_copyable_v<Numeric128>);
+static_assert(sizeof(TimestampValue) == 16 &&
+              std::is_trivially_copyable_v<TimestampValue>);
+static_assert(sizeof(IntervalValue) == 24 &&
+              std::is_trivially_copyable_v<IntervalValue>);
 Numeric128 ReadNumeric(const uint8_t* slot) noexcept {
   Numeric128 n;
   std::memcpy(&n, slot, sizeof(n));
   return n;
+}
+
+TimestampValue ReadTimestamp(const uint8_t* slot) noexcept {
+  TimestampValue ts;
+  std::memcpy(&ts, slot, sizeof(ts));
+  ts.reserved = 0;
+  return ts;
+}
+
+IntervalValue ReadInterval(const uint8_t* slot) noexcept {
+  IntervalValue iv;
+  std::memcpy(&iv, slot, sizeof(iv));
+  return iv;
+}
+
+uint64_t HashTimestamp(TimestampValue ts) noexcept {
+  return HashCombine64(
+      SplitMix64(static_cast<uint64_t>(ts.seconds)),
+      SplitMix64(static_cast<uint64_t>(static_cast<uint32_t>(ts.nanos))));
+}
+
+uint64_t HashInterval(const IntervalValue& iv) noexcept {
+  uint64_t h = SplitMix64(static_cast<uint64_t>(iv.months));
+  h = HashCombine64(h, SplitMix64(static_cast<uint64_t>(iv.days)));
+  return HashCombine64(h, SplitMix64(static_cast<uint64_t>(iv.nanos)));
 }
 
 Numeric128 ReadNumericSlot(const uint8_t* slot, DecimalLayout layout,
@@ -64,6 +93,13 @@ inline uint64_t DoubleToSortableU64(double d) noexcept {
   const uint64_t mask =
       (static_cast<int64_t>(bits) < 0) ? ~uint64_t{0} : (uint64_t{1} << 63);
   return bits ^ mask;
+}
+
+inline void WriteBe32(uint8_t* dst, uint32_t v) noexcept {
+  for (int i = 3; i >= 0; --i) {
+    dst[i] = static_cast<uint8_t>(v & 0xffU);
+    v >>= 8;
+  }
 }
 
 inline void WriteBe64(uint8_t* dst, uint64_t v) noexcept {
@@ -166,8 +202,16 @@ bool TupleRowLayout::Initialize(std::span<const ValueType> types,
     switch (types[i]) {
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
       case ValueType::kDouble:
         off += 8;
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        off += sizeof(TimestampValue);
+        break;
+      case ValueType::kInterval:
+        off += sizeof(IntervalValue);
         break;
       case ValueType::kNumeric:
         if (decimal_layouts_[i] == DecimalLayout::kDec64) {
@@ -420,7 +464,8 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
           break;
         }
         case ValueType::kInt64:
-        case ValueType::kDate: {
+        case ValueType::kDate:
+        case ValueType::kTime: {
           for (size_t i = 0; i < take; ++i) {
             const size_t lr = done + i;
             uint8_t* row = base + i * w;
@@ -429,6 +474,35 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
             } else {
               const int64_t v = uvf.IntAt(lr);
               std::memcpy(row + off, &v, sizeof(int64_t));
+            }
+          }
+          break;
+        }
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime: {
+          for (size_t i = 0; i < take; ++i) {
+            const size_t lr = done + i;
+            uint8_t* row = base + i * w;
+            if (has_nulls && uvf.IsNull(lr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              TimestampValue v = uvf.TimestampAt(lr);
+              v.reserved = 0;
+              std::memcpy(row + off, &v, sizeof(TimestampValue));
+            }
+          }
+          break;
+        }
+        case ValueType::kInterval: {
+          const auto& nested = col.NestedData();
+          for (size_t i = 0; i < take; ++i) {
+            const size_t lr = done + i;
+            uint8_t* row = base + i * w;
+            if (has_nulls && uvf.IsNull(lr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const IntervalValue& iv = nested[uvf.RowIndex(lr)].AsInterval();
+              std::memcpy(row + off, &iv, sizeof(IntervalValue));
             }
           }
           break;
@@ -611,7 +685,8 @@ void TupleDataCollection::GatherRowsToChunk(
         break;
       }
       case ValueType::kInt64:
-      case ValueType::kDate: {
+      case ValueType::kDate:
+      case ValueType::kTime: {
         std::vector<int64_t> vals(n);
         for (size_t i = 0; i < n; ++i) {
           if (!any_null || nulls[i] == 0) {
@@ -620,6 +695,25 @@ void TupleDataCollection::GatherRowsToChunk(
         }
         col.AppendIntBatch(vt, layout_.IsUnsignedAt(c), vals.data(), null_ptr,
                            n);
+        break;
+      }
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime: {
+        std::vector<TimestampValue> vals(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (!any_null || nulls[i] == 0) {
+            vals[i] = ReadTimestamp(row_ptrs[i] + off);
+          }
+        }
+        col.AppendTimestampBatch(vt, vals.data(), null_ptr, n);
+        break;
+      }
+      case ValueType::kInterval: {
+        for (size_t i = 0; i < n; ++i) {
+          col.Append((any_null && nulls[i] != 0)
+                         ? Value{}
+                         : Value::Interval(ReadInterval(row_ptrs[i] + off)));
+        }
         break;
       }
       case ValueType::kDouble: {
@@ -697,10 +791,23 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
       case ValueType::kNull:
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
         hash_column([&](size_t i) {
           return SplitMix64(static_cast<uint64_t>(view.IntAt(i)));
         });
         break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        hash_column(
+            [&](size_t i) { return HashTimestamp(view.TimestampAt(i)); });
+        break;
+      case ValueType::kInterval: {
+        const auto& nested = chunk.ColumnAt(key_cols[ki]).NestedData();
+        hash_column([&](size_t i) {
+          return HashInterval(nested[view.RowIndex(i)].AsInterval());
+        });
+        break;
+      }
       case ValueType::kDouble:
         hash_column([&](size_t i) {
           return SplitMix64(CanonicalDoubleBits(view.DoubleAt(i)));
@@ -737,8 +844,16 @@ bool TupleRowLayout::IdenticalKeys(
       }
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
       case ValueType::kDouble:
         if (std::memcmp(a + off, b + off, sizeof(uint64_t))) return false;
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        if (ReadTimestamp(a + off) != ReadTimestamp(b + off)) return false;
+        break;
+      case ValueType::kInterval:
+        if (ReadInterval(a + off) != ReadInterval(b + off)) return false;
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes: {
@@ -800,10 +915,29 @@ bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
         break;
       }
       case ValueType::kInt64:
-      case ValueType::kDate: {
+      case ValueType::kDate:
+      case ValueType::kTime: {
+        if (pcol.Type() != vt) return false;
         int64_t bv = 0;
         std::memcpy(&bv, build_row + off, sizeof(int64_t));
         if (bv != pcol.IntegerData()[pr]) {
+          return false;
+        }
+        break;
+      }
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime: {
+        if (pcol.Type() != vt) return false;
+        if (ReadTimestamp(build_row + off) != pcol.TimestampAt(pr)) {
+          return false;
+        }
+        break;
+      }
+      case ValueType::kInterval: {
+        if (pcol.Type() != vt) return false;
+        const size_t pidx = pcol.IsConstant() ? 0 : pr;
+        if (ReadInterval(build_row + off) !=
+            pcol.NestedData()[pidx].AsInterval()) {
           return false;
         }
         break;
@@ -854,8 +988,16 @@ size_t ComputeNormalizedKeyWidth(const TupleRowLayout& layout,
     switch (layout.TypeAt(k.col_idx)) {
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
       case ValueType::kDouble:
         width += 1 + 8;  // 1B null tag + 8B big-endian payload
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        width += 1 + kTimestampSerializedSize;  // 1B null + 8B sec + 4B nanos
+        break;
+      case ValueType::kInterval:
+        width += 1 + kIntervalSerializedSize;  // 1B null + 3x8B fields
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
@@ -889,12 +1031,13 @@ void EncodeNormalizedSortKeys(const TupleRowLayout& layout,
       const size_t off = layout.OffsetAt(k.col_idx);
       switch (vt) {
         case ValueType::kInt64:
-        case ValueType::kDate: {
+        case ValueType::kDate:
+        case ValueType::kTime: {
           uint64_t u = 0;
           if (!is_null) {
             int64_t v = 0;
             std::memcpy(&v, row + off, sizeof(int64_t));
-            u = layout.IsUnsignedAt(k.col_idx)
+            u = (vt == ValueType::kInt64 && layout.IsUnsignedAt(k.col_idx))
                     ? static_cast<uint64_t>(v)
                     : (static_cast<uint64_t>(v) ^ (uint64_t{1} << 63));
             if (!k.ascending) {
@@ -903,6 +1046,43 @@ void EncodeNormalizedSortKeys(const TupleRowLayout& layout,
           }
           WriteBe64(dst, u);
           dst += 8;
+          break;
+        }
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime: {
+          uint64_t sec = 0;
+          uint32_t ns = 0;
+          if (!is_null) {
+            const TimestampValue ts = ReadTimestamp(row + off);
+            sec = static_cast<uint64_t>(ts.seconds) ^ (uint64_t{1} << 63);
+            ns = static_cast<uint32_t>(ts.nanos);
+            if (!k.ascending) {
+              sec = ~sec;
+              ns = ~ns;
+            }
+          }
+          WriteBe64(dst, sec);
+          WriteBe32(dst + 8, ns);
+          dst += kTimestampSerializedSize;
+          break;
+        }
+        case ValueType::kInterval: {
+          uint64_t m = 0, d = 0, ns = 0;
+          if (!is_null) {
+            const IntervalValue iv = ReadInterval(row + off);
+            m = static_cast<uint64_t>(iv.months) ^ (uint64_t{1} << 63);
+            d = static_cast<uint64_t>(iv.days) ^ (uint64_t{1} << 63);
+            ns = static_cast<uint64_t>(iv.nanos) ^ (uint64_t{1} << 63);
+            if (!k.ascending) {
+              m = ~m;
+              d = ~d;
+              ns = ~ns;
+            }
+          }
+          WriteBe64(dst, m);
+          WriteBe64(dst + 8, d);
+          WriteBe64(dst + 16, ns);
+          dst += kIntervalSerializedSize;
           break;
         }
         case ValueType::kDouble: {

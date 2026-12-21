@@ -21,8 +21,11 @@ namespace tinylamb::ooc {
 // Layout of each row (8-byte aligned):
 //   [0, validity_bytes) : NULL bitmask (1 bit per column, 1 == NULL)
 //   [offsets[c], ...)   : column c fixed slot:
-//                           kInt64 / kDate   -> 8B int64_t
+//                           kInt64 / kDate / kTime -> 8B int64_t
 //                           kDouble          -> 8B double
+//                           kTimestamp / kDatetime -> 16B TimestampValue
+//                                               (reserved == 0)
+//                           kInterval        -> 24B IntervalValue
 //                           kNumeric         -> 8B int64_t (kDec64, p <= 18),
 //                                               16B Decimal128Bits (kDec128,
 //                                               19 <= p <= 38), or 24B native
@@ -36,6 +39,8 @@ class TupleRowLayout {
 
   static bool IsSupportedType(ValueType t) noexcept {
     return t == ValueType::kInt64 || t == ValueType::kDate ||
+           t == ValueType::kTime || t == ValueType::kTimestamp ||
+           t == ValueType::kDatetime || t == ValueType::kInterval ||
            t == ValueType::kDouble || t == ValueType::kVarChar ||
            t == ValueType::kBytes || t == ValueType::kNumeric ||
            t == ValueType::kNull;

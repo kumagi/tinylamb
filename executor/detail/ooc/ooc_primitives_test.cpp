@@ -3709,5 +3709,253 @@ TEST(ChunkCodecTest, NativeTemporalRoundTripEncodingsAndValidation) {
       make_single_col_frame(static_cast<uint8_t>(kMaxValueType) + 1U, 0, ""));
 }
 
+TEST(TupleRowLayoutTest, NativeTemporalLayoutHashEqualGatherAndRadixSort) {
+  const Schema schema(
+      "t",
+      {Column("tm", ValueType::kTime), Column("ts", ValueType::kTimestamp),
+       Column("dt", ValueType::kDatetime), Column("iv", ValueType::kInterval)});
+  ASSERT_TRUE(ooc::TupleRowLayout::CanRepresent(schema));
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema, /*keep_positions=*/true));
+  EXPECT_EQ(layout.ValidityBytes(), 8U);
+  EXPECT_EQ(layout.OffsetAt(0), 8U);
+  EXPECT_EQ(layout.OffsetAt(1), 16U);
+  EXPECT_EQ(layout.OffsetAt(2), 32U);
+  EXPECT_EQ(layout.OffsetAt(3), 48U);
+  EXPECT_EQ(layout.RowWidth() % 8U, 0U);
+  EXPECT_FALSE(layout.HasVarLen());
+
+  const std::vector<Row> rows = {
+      Row({Value::TimeFromNanos(kTimeMaxNanos),
+           Value::Timestamp({-1, 999'999'999, 0}), Value::Datetime({0, 1, 0}),
+           Value::Interval({0, 0, 1})}),
+      Row({Value(), Value(), Value(), Value()}),
+      Row({Value::TimeFromNanos(0), Value::Timestamp({-1, 0, 0}),
+           Value::Datetime({-1, 999'999'999, 0}),
+           Value::Interval({-1, 100, 999})}),
+      Row({Value::TimeFromNanos(500), Value::Timestamp({-2, 999'999'999, 0}),
+           Value::Datetime({0, 0, 0}), Value::Interval({0, -1, 0})}),
+      Row({Value::TimeFromNanos(500), Value::Timestamp({0, 0, 0}),
+           Value::Datetime({kTimestampMaxSeconds, 999'999'999, 0}),
+           Value::Interval({0, 0, -1})}),
+      Row({Value::TimeFromNanos(kTimeMaxNanos),
+           Value::Timestamp({-1, 999'999'999, 0}), Value::Datetime({0, 1, 0}),
+           Value::Interval({0, 0, 1})}),
+  };
+
+  DataChunk src(schema, rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    src.Append(rows[i], RowPosition(7, static_cast<slot_t>(i)));
+  }
+  ASSERT_TRUE(ooc::TupleRowLayout::CanRepresent(src));
+
+  ooc::TupleDataCollection col(layout);
+  ASSERT_TRUE(col.AppendChunk(src));
+  EXPECT_EQ(col.RowCount(), rows.size());
+
+  std::vector<ColumnVector> ccols;
+  ccols.emplace_back(ValueType::kTime, 0);
+  ccols[0].SetConstant(rows[0][0], 2);
+  ccols.emplace_back(ValueType::kTimestamp, 0);
+  ccols[1].SetConstant(rows[0][1], 2);
+  ccols.emplace_back(ValueType::kDatetime, 0);
+  ccols[2].SetConstant(rows[0][2], 2);
+  ccols.emplace_back(ValueType::kInterval, 0);
+  ccols[3].SetConstant(rows[0][3], 2);
+  DataChunk const_chunk;
+  const_chunk.AdoptColumns(std::move(ccols), 2);
+  ooc::TupleDataCollection other(layout);
+  ASSERT_TRUE(other.AppendChunk(const_chunk));
+  col.AdoptFrom(std::move(other));
+  ASSERT_EQ(col.RowCount(), rows.size() + 2);
+
+  std::vector<const uint8_t*> ptrs;
+  col.BuildRowIndex(&ptrs);
+  std::vector<const uint8_t*> gather_ptrs = ptrs;
+  gather_ptrs.push_back(nullptr);
+  DataChunk gathered;
+  col.GatherRowsToChunk(gather_ptrs, &gathered);
+  ASSERT_EQ(gathered.Size(), rows.size() + 3);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(gathered.RowAt(i), rows[i]);
+    EXPECT_EQ(gathered.PositionAt(i), RowPosition(7, static_cast<slot_t>(i)));
+  }
+  EXPECT_EQ(gathered.RowAt(rows.size()), rows[0]);
+  EXPECT_EQ(gathered.RowAt(rows.size() + 1), rows[0]);
+  EXPECT_EQ(gathered.RowAt(rows.size() + 2),
+            Row({Value(), Value(), Value(), Value()}));
+  for (size_t i = 0; i < gathered.Size(); ++i) {
+    if (!gathered.ColumnAt(1).IsNull(i)) {
+      EXPECT_EQ(gathered.ColumnAt(1).TimestampAt(i).reserved, 0U);
+    }
+    if (!gathered.ColumnAt(2).IsNull(i)) {
+      EXPECT_EQ(gathered.ColumnAt(2).TimestampAt(i).reserved, 0U);
+    }
+  }
+
+  const std::array<size_t, 4> all_keys{0, 1, 2, 3};
+  std::vector<uint64_t> hashes(src.Size(), 0);
+  std::vector<uint8_t> has_null(src.Size(), 0);
+  ooc::HashTupleKeys(src, all_keys, hashes.data(), has_null.data());
+  EXPECT_EQ(hashes[0], hashes[5]);
+  EXPECT_EQ(has_null[0], 0U);
+  EXPECT_EQ(has_null[1], 1U);
+  std::array<uint64_t, 2> const_hashes{};
+  ooc::HashTupleKeys(const_chunk, all_keys, const_hashes.data());
+  EXPECT_EQ(const_hashes[0], hashes[0]);
+  EXPECT_EQ(const_hashes[1], hashes[0]);
+
+  EXPECT_TRUE(layout.IdenticalKeys(ptrs[0], ptrs[5], all_keys));
+  EXPECT_TRUE(layout.IdenticalKeys(ptrs[0], ptrs[6], all_keys));
+  EXPECT_FALSE(layout.IdenticalKeys(ptrs[0], ptrs[2], all_keys));
+  EXPECT_FALSE(layout.IdenticalKeys(ptrs[1], ptrs[1], all_keys));
+
+  EXPECT_TRUE(
+      ooc::TupleRowKeysEqual(layout, ptrs[0], src, 5, all_keys, all_keys));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, ptrs[0], const_chunk, 1, all_keys,
+                                     all_keys));
+  EXPECT_FALSE(
+      ooc::TupleRowKeysEqual(layout, ptrs[0], src, 2, all_keys, all_keys));
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(layout, ptrs[1], src, 1, all_keys,
+                                      all_keys, /*null_safe=*/false));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, ptrs[1], src, 1, all_keys,
+                                     all_keys, /*null_safe=*/true));
+  const std::array<size_t, 1> ts_col{1}, dt_col{2};
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(layout, ptrs[0], src, 2, ts_col, dt_col));
+
+  const std::array<size_t, 4> expected_widths{9, 13, 13, 25};
+  const std::span<const uint8_t* const> base_ptrs(ptrs.data(), rows.size());
+  for (size_t c = 0; c < 4; ++c) {
+    for (bool asc : {true, false}) {
+      for (bool nf : {true, false}) {
+        const ooc::RadixSortKeySpec spec{
+            .col_idx = c, .ascending = asc, .nulls_first = nf};
+        const size_t kw = ooc::ComputeNormalizedKeyWidth(layout, {&spec, 1});
+        ASSERT_EQ(kw, expected_widths[c]);
+        std::vector<uint8_t> norm(rows.size() * kw);
+        ooc::EncodeNormalizedSortKeys(layout, base_ptrs, {&spec, 1}, kw,
+                                      norm.data());
+        std::vector<uint32_t> order;
+        ooc::RadixSortRowIndices(norm.data(), rows.size(), kw, &order);
+        const SortKeyOrder ref(asc, nf);
+        for (size_t i = 1; i < order.size(); ++i) {
+          EXPECT_LE(ref.Compare(rows[order[i - 1]][c], rows[order[i]][c]), 0)
+              << "col=" << c << " asc=" << asc << " nf=" << nf << " i=" << i;
+        }
+      }
+    }
+  }
+}
+
+TEST(ExternalSorterTest, NativeTemporalRadixAndForcedSpillSort) {
+  TempDirGuard dir("ooc_sorter_temporal");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+
+  const Schema schema(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("id", ValueType::kInt64)});
+  constexpr size_t kRows = 320;
+  std::vector<Row> input;
+  input.reserve(kRows);
+  DataChunk chunk(schema, kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const auto k = static_cast<int64_t>((i * 73) % kRows);
+    const Value ts =
+        (i % 19 == 0)
+            ? Value()
+            : Value::Timestamp(
+                  {(k % 5) - 2,
+                   static_cast<int32_t>((k * 1234567) % kNanosPerSecond), 0});
+    const Value dt =
+        (i % 23 == 0)
+            ? Value()
+            : Value::Datetime(
+                  {(k % 7) - 3,
+                   static_cast<int32_t>((k * 7654321) % kNanosPerSecond), 0});
+    const Value tm = (i % 17 == 0)
+                         ? Value()
+                         : Value::TimeFromNanos((k * 269'000'000'000LL) %
+                                                (kTimeMaxNanos + 1));
+    const Value iv =
+        (i % 29 == 0)
+            ? Value()
+            : Value::Interval({(k % 5) - 2, (k % 11) - 5, (k % 13) - 6});
+    Row row({ts, dt, tm, iv, Value(static_cast<int64_t>(i))});
+    chunk.Append(row);
+    input.push_back(std::move(row));
+  }
+
+  for (slot_t col = 0; col < 4; ++col) {
+    for (bool asc : {true, false}) {
+      std::vector<Row> expected = input;
+      const SortKeyOrder o0(asc, !asc);
+      const SortKeyOrder o1(true, true);
+      std::stable_sort(expected.begin(), expected.end(),
+                       [&](const Row& a, const Row& b) {
+                         if (const int c = o0.Compare(a[col], b[col]); c != 0)
+                           return c < 0;
+                         return o1.Compare(a[4], b[4]) < 0;
+                       });
+      for (bool spill : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "col=" << col << " asc=" << asc << " spill=" << spill);
+        ExternalSorter::Options opts;
+        opts.spill_store = &store;
+        opts.memory_budget_bytes = spill ? 16384 : (size_t{4} << 20);
+        opts.force_spill = spill;
+        opts.keys = {
+            OocSortKey{
+                .column_index = col, .ascending = asc, .nulls_first = !asc},
+            OocSortKey{.column_index = 4, .ascending = true},
+        };
+        ExternalSorter sorter(opts);
+        for (const Row& r : input) {
+          ASSERT_SUCCESS(sorter.AddRow(r));
+        }
+        ASSERT_SUCCESS(sorter.Finish());
+        if (spill) {
+          EXPECT_TRUE(sorter.Spilled());
+        }
+        std::vector<Row> actual;
+        Row r;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&r));
+          if (!has) break;
+          actual.push_back(std::move(r));
+        }
+        EXPECT_EQ(actual, expected);
+      }
+
+      // Top-N via AddChunk exercises the chunk-level heap-root skip check.
+      ExternalSorter::Options topn_opts;
+      topn_opts.spill_store = &store;
+      topn_opts.memory_budget_bytes = size_t{4} << 20;
+      topn_opts.limit = 15;
+      topn_opts.keys = {
+          OocSortKey{
+              .column_index = col, .ascending = asc, .nulls_first = !asc},
+          OocSortKey{.column_index = 4, .ascending = true},
+      };
+      ExternalSorter topn(topn_opts);
+      ASSERT_SUCCESS(topn.AddChunk(chunk));
+      ASSERT_SUCCESS(topn.Finish());
+      std::vector<Row> top_actual;
+      Row r;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, has, topn.NextRow(&r));
+        if (!has) break;
+        top_actual.push_back(std::move(r));
+      }
+      EXPECT_EQ(top_actual,
+                std::vector<Row>(expected.begin(), expected.begin() + 15));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
