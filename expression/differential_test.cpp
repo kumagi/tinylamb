@@ -460,6 +460,67 @@ std::vector<InCell> BuildInCells() {
   return cells;
 }
 
+// Keep the stage mandatory for migrated families. A VM fallback would
+// otherwise conceal a lost binding, especially in non-LLVM builds.
+void CheckScalarStage(const Expression& expr, const Schema& schema,
+                      const std::vector<Row>& rows) {
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  ASSERT_TRUE(item);
+  bound.stage = std::move(*item);
+  if (bound.stage.program.IsPredicate()) {
+    LambLiteralFrame literals;
+    auto filter = LambFilterStage::Match(expr, schema, &literals);
+    ASSERT_TRUE(filter && filter->predicate);
+    EXPECT_EQ(*filter->predicate, bound.stage);
+    EXPECT_EQ(literals, bound.literals);
+  }
+  DataChunk input(schema);
+  for (const auto& row : rows) input.Append(row);
+  std::vector<uint32_t> selected;
+  std::vector<uint32_t> failing;
+  for (size_t i = rows.size(); i-- > 0;) {
+    auto value = expr->TryEvaluate(rows[i], schema);
+    (value.HasValue() ? selected : failing).push_back(i);
+  }
+  if (!selected.empty()) selected.push_back(selected.front());
+
+  for (bool jit : {false, true}) {
+    if (jit && !JitInt64Kernels::Available()) continue;
+    SCOPED_TRACE(jit ? "LLVM" : "LambScalar");
+    if (jit) {
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+    if (!selected.empty()) {
+      input.SetSelection(selected);
+      auto actual = bound.Evaluate(input, schema, &attempted);
+      ASSERT_TRUE(actual.HasValue()) << actual.GetStatus();
+      EXPECT_EQ(attempted, jit);
+      ASSERT_EQ(actual.Value().Size(), selected.size());
+      for (size_t i = 0; i < selected.size(); ++i) {
+        auto expected = expr->TryEvaluate(rows[selected[i]], schema);
+        ASSERT_TRUE(expected.HasValue());
+        EXPECT_TRUE(SameValue(actual.Value().ValueAt(i), expected.Value()))
+            << DescribeRow(schema, rows[selected[i]]);
+      }
+    }
+    for (auto row : failing) {
+      auto order = selected;
+      order.push_back(row);
+      order.push_back(failing.front());
+      input.SetSelection(order);
+      auto expected = expr->TryEvaluate(rows[row], schema);
+      auto actual = bound.Evaluate(input, schema, &attempted);
+      EXPECT_EQ(attempted, jit);
+      EXPECT_EQ(actual.GetStatus(), expected.GetStatus());
+      EXPECT_EQ(actual.GetStatus().GetMessage(),
+                expected.GetStatus().GetMessage());
+    }
+  }
+}
+
 }  // namespace
 
 TEST(DifferentialTest, BoundShiftsMatchAstWithSelectionAndCheckedReplay) {
@@ -545,6 +606,8 @@ TEST(DifferentialTest, Evaluate_ArithmeticMatrix_MatchesAcrossPaths) {
   for (const auto& [op_name, op] : operations) {
     Expression int_expr =
         BinaryExpressionExp(ColumnValueExp("i"), op, ColumnValueExp("j"));
+    SCOPED_TRACE(op_name);
+    CheckScalarStage(int_expr, IntSchema(), int_rows);
     auto int_program = BytecodeCompiler::Compile(int_expr, IntSchema());
     for (size_t r = 0; r < int_rows.size(); ++r) {
       tally.Compare("int64/" + op_name + "/row" + std::to_string(r),
@@ -555,6 +618,9 @@ TEST(DifferentialTest, Evaluate_ArithmeticMatrix_MatchesAcrossPaths) {
     }
     Expression double_expr =
         BinaryExpressionExp(ColumnValueExp("x"), op, ColumnValueExp("y"));
+    if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
+        op == BinaryOperation::kMultiply || op == BinaryOperation::kDivide)
+      CheckScalarStage(double_expr, DoubleSchema(), double_rows);
     auto double_program =
         BytecodeCompiler::Compile(double_expr, DoubleSchema());
     for (size_t r = 0; r < double_rows.size(); ++r) {
@@ -643,45 +709,24 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
              {"bytecode",
               EvaluateBytecode(program, *family.schema, family.rows[r])}});
       }
-      if (LambScalar::IsDistinct(op) &&
-          family.schema->GetColumn(0).Type() != ValueType::kVarChar) {
-        SCOPED_TRACE(std::string(family.type) + "/" + op_name);
-        auto stage = LambFilterStage::Match(predicate, *family.schema);
-        ASSERT_TRUE(stage && stage->predicate);
+      SCOPED_TRACE(std::string(family.type) + "/" + op_name);
+      CheckScalarStage(predicate, *family.schema, family.rows);
+      if (JitInt64Kernels::Available() && LambScalar::IsDistinct(op) &&
+          family.schema->GetColumn(0).Type() == ValueType::kDouble) {
+        ASSERT_TRUE(program);
+        auto jit =
+            JitBranchlessProgram::CompileForChunk(*program, *family.schema);
+        ASSERT_TRUE(jit);
         DataChunk input(*family.schema);
         for (const auto& row : family.rows) input.Append(row);
-        LambProjectionStage::Bound bound{*stage->predicate, {}, {}};
-
-        auto check = [&](const ColumnVector& result) {
-          ASSERT_EQ(result.Size(), family.rows.size());
-          for (size_t r = 0; r < family.rows.size(); ++r) {
-            auto expected =
-                predicate->TryEvaluate(family.rows[r], *family.schema);
-            ASSERT_TRUE(expected.HasValue());
-            auto value = result.ValueAt(r);
-            ASSERT_FALSE(value.IsNull());
-            EXPECT_EQ(value.Truthy(), expected.Value().Truthy()) << r;
-          }
-        };
-        for (bool compile : {false, true}) {
-          if (compile)
-            bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
-          bool attempted = false;
-          auto actual = bound.Evaluate(input, *family.schema, &attempted);
-
-          ASSERT_TRUE(actual.HasValue());
-          EXPECT_EQ(attempted, compile && JitInt64Kernels::Available());
-          check(actual.Value());
-        }
-        if (JitInt64Kernels::Available() &&
-            family.schema->GetColumn(0).Type() == ValueType::kDouble) {
-          ASSERT_TRUE(program);
-          auto jit =
-              JitBranchlessProgram::CompileForChunk(*program, *family.schema);
-          ASSERT_TRUE(jit);
-          ColumnVector result;
-          ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &result));
-          check(result);
+        ColumnVector result;
+        ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &result));
+        ASSERT_EQ(result.Size(), family.rows.size());
+        for (size_t r = 0; r < family.rows.size(); ++r) {
+          auto expected =
+              predicate->TryEvaluate(family.rows[r], *family.schema);
+          ASSERT_TRUE(expected.HasValue());
+          EXPECT_TRUE(SameValue(result.ValueAt(r), expected.Value())) << r;
         }
       }
       // NOT-wrapped predicates pin the not_comparison rewrite end to end:
@@ -693,6 +738,7 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
       const Expression negated =
           UnaryExpressionExp(predicate, UnaryOperation::kNot);
 
+      CheckScalarStage(negated, *family.schema, family.rows);
       auto negated_program = BytecodeCompiler::Compile(negated, *family.schema);
       for (size_t r = 0; r < family.rows.size(); ++r) {
         tally.Compare(
@@ -725,6 +771,7 @@ TEST(DifferentialTest, Evaluate_LogicalThreeValuedLogic_MatchesAcrossPaths) {
   DifferentialTally tally;
   for (const auto& [op_name, op] : operations) {
     Expression expr = BinaryExpressionExp(GtZero("i"), op, GtZero("j"));
+    CheckScalarStage(expr, IntSchema(), rows);
     auto program = BytecodeCompiler::Compile(expr, IntSchema());
     for (size_t r = 0; r < rows.size(); ++r) {
       tally.Compare(
@@ -1003,6 +1050,8 @@ TEST(DifferentialTest, Evaluate_CaseAndIn_MatchesAcrossPaths) {
   };
   DifferentialTally tally;
   for (const CaseCell& cell : BuildCaseCells()) {
+    SCOPED_TRACE(cell.name);
+    CheckScalarStage(cell.expression, schema, rows);
     auto program = BytecodeCompiler::Compile(cell.expression, schema);
     for (size_t r = 0; r < rows.size(); ++r) {
       tally.Compare(cell.name + "/row" + std::to_string(r),
@@ -1014,6 +1063,8 @@ TEST(DifferentialTest, Evaluate_CaseAndIn_MatchesAcrossPaths) {
   }
   tally.Summarize("case");
   for (const InCell& cell : BuildInCells()) {
+    SCOPED_TRACE(cell.name);
+    CheckScalarStage(cell.expression, schema, rows);
     auto program = BytecodeCompiler::Compile(cell.expression, schema);
     for (size_t r = 0; r < rows.size(); ++r) {
       tally.Compare(cell.name + "/row" + std::to_string(r),
