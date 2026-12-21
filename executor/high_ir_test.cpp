@@ -8671,6 +8671,53 @@ TEST(HighProgramTest, OnlyAcceptedIntegerBoundsCanEliminateLaterFilters) {
   }
 }
 
+TEST(HighProgramTest, BoundFollowsOnlyDirectMapOutputsAndGroupKeys) {
+  const Plan source = Input("t");
+  const auto key = ColumnValueExp("t.k");
+  using enum BinaryOperation;
+  const auto one = ConstantValueExp(Value(1));
+  const auto select = [](Plan input, Expression predicate) -> Plan {
+    return std::make_shared<SelectionPlan>(input, predicate, input->GetStats());
+  };
+  const Plan positive =
+      select(source, BinaryExpressionExp(key, kGreaterThan, one));
+  const Plan map = std::make_shared<ProjectionPlan>(
+      positive, std::vector<NamedExpression>{
+                    {"copy", ColumnValueExp("t.s")},
+                    {"direct", key},
+                    {"changed", BinaryExpressionExp(key, kSubtract, one)}});
+  auto weaker = [&](const char* name) {
+    return BinaryExpressionExp(ColumnValueExp(name), kGreaterThanEquals, one);
+  };
+  for (auto name : {"copy", "direct", "changed"}) {
+    const auto high = ImportHigh(select(map, weaker(name)));
+    ASSERT_SUCCESS(high.GetStatus());
+    EXPECT_EQ(high.Instructions().back().predicate_enforced,
+              std::string_view(name) == "direct")
+        << name;
+  }
+
+  const Plan groups = std::make_shared<HashAggregatePlan>(
+      map, AggregatePayload{.group_keys = {{"g", ColumnValueExp("direct")}}});
+  const auto high = ImportHigh(select(groups, weaker("g")));
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_TRUE(high.Instructions().back().predicate_enforced);
+
+  const auto error = BinaryExpressionExp(
+      BinaryExpressionExp(key, kDivide, ConstantValueExp(Value(0))), kEquals,
+      one);
+  const auto impossible = BinaryExpressionExp(key, kLessThan, one);
+  const auto guarded = ImportHigh(
+      select(positive, BinaryExpressionExp(error, kAnd, impossible)));
+  ASSERT_SUCCESS(guarded.GetStatus());
+  EXPECT_FALSE(guarded.Instructions().back().reduced_filter);
+  const auto siblings = ImportHigh(select(
+      source, BinaryExpressionExp(BinaryExpressionExp(key, kGreaterThan, one),
+                                  kAnd, impossible)));
+  ASSERT_SUCCESS(siblings.GetStatus());
+  EXPECT_FALSE(siblings.Instructions().back().reduced_filter);
+}
+
 TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
   const auto key =
       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,

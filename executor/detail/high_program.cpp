@@ -2350,6 +2350,35 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         }
         break;
       }
+      case HighOp::kMap:
+      case HighOp::kReduce: {
+        if (n.inputs.size() != 1) break;
+        const auto src = n.inputs.front().producer;
+        const auto& ranges = guaranteed[src].ranges;
+        if (ranges.empty()) break;
+        const auto& input = nodes_[src].schema;
+        // Use logical expressions: projection still belongs to the
+        // previous binding here. A global aggregate has no direct keys.
+        const auto reduce = n.op == HighOp::kReduce ? n.ReduceSpec() : nullptr;
+        if (n.op == HighOp::kReduce &&
+            (!reduce || reduce->case_insensitive ||
+             reduce->groups.size() + reduce->outputs.size() !=
+                 n.schema.ColumnCount()))
+          break;
+        const auto& keys = reduce ? reduce->groups : n.columns;
+        for (size_t output = 0; output < keys.size(); ++output) {
+          auto slot = high_detail::ResolveColumnExprOffset(
+              input, keys[output].expression);
+          if (!slot || output >= n.schema.ColumnCount()) continue;
+          const auto& col = n.schema.GetColumn(output);
+          if (col.Type() != ValueType::kInt64 || col.IsBool() ||
+              col.IsUnsigned())
+            continue;
+          if (auto prior = ranges.find(*slot); prior != ranges.end())
+            cur.ranges.emplace(output, prior->second);
+        }
+        break;
+      }
       case HighOp::kJoin:
       case HighOp::kMergeJoin:
       case HighOp::kBandJoin:

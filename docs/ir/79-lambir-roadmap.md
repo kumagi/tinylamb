@@ -74,7 +74,7 @@
 
 **最初の検証例**は TPC-H Q20 相当の集約越しのフィルタ転送。`SUM(l_quantity)` は DOUBLE。除外される群も含めて、入力の有限性、積算の安全性、確定処理を含む全評価の省略可能性を証明する。行数上限には保証された境界を使う。推定だけなら変換を見送る。入力行数と群数の前後差を実測し、SQL 名による分岐は設けない。
 
-**W1.2 の R3**。[整数の範囲条件](73-execution-contract.md) から後続フィルタの含意と矛盾を判定する。入力変更時は削減前の述語から再解析する。[証明と機械整数の検査範囲](78-verification.md) を参照。走査の制約、射影と集約キーを越える伝播は残る。
+**W1.2 の R3**。[整数の範囲条件](73-execution-contract.md) から後続フィルタの含意と矛盾を判定する。入力変更時は削減前の述語から再解析する。[証明と機械整数の検査範囲](78-verification.md) を参照。[BoundFollowsOnlyDirectMapOutputsAndGroupKeys](../../executor/high_ir_test.cpp) で射影と集約キーを通過する直接列と計算列を区別し、エラーを隠す簡約と同一 AND 内の循環した根拠を拒否する。走査の制約と一般の式の値域は残る。
 
 **W1.2 の R4**。最大 1 行の入力で ORDER BY、TopN、DISTINCT を省く。[上限と入力消費の条件](73-execution-contract.md) を編集後に再検査し、[Lean の恒等性](78-verification.md) と [SingletonBlockersForwardRowsAndLoseTheirCompletion](../../executor/high_ir_test.cpp) で空、1 行、再束縛、完了通知を検査する。一般の空枝の簡約、外部結合の NULL 補完と JIT 費用の抑制は残る。
 
