@@ -3098,9 +3098,12 @@ void OocGroupAggSink::BuildLayout() {
 
 struct OocGroupAggSink::CompactState {
   static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
+  static constexpr uint64_t kMinDenseSpan = 256;
   static constexpr uint64_t kMaxDenseSpan = 16384;
   static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan, 1));  // NULL
-  static constexpr size_t kDenseTableBytes = kMaxDenseSpan * sizeof(uint32_t);
+  static constexpr size_t kDenseSlotBytes = sizeof(uint32_t);
+  static constexpr size_t kBucketEntryBytes =
+      sizeof(uint32_t) + sizeof(uint16_t);
   static constexpr uint8_t kKindMask = 0x07U;
   static constexpr uint8_t kKindEmpty = 0U;
   static constexpr uint8_t kKindInt64 = 1U;
@@ -3234,6 +3237,7 @@ struct OocGroupAggSink::CompactState {
     num_groups = 0;
     dense_active = false;
     dense_base = 0;
+    dense_span = 0;
     dense_null_gid = kEmptyBucket;
     has_varchar_key = false;
     std::vector<uint32_t>().swap(dense_gids);
@@ -3245,26 +3249,48 @@ struct OocGroupAggSink::CompactState {
     std::ranges::fill(initialized_sums, 0);
     std::vector<uint8_t>().swap(slot_meta);
     std::vector<uint32_t>().swap(buckets);
+    std::vector<uint16_t>().swap(bucket_salts);
     std::string().swap(str_arena);
     std::fill(key_types.begin(), key_types.end(), VT::kNull);
     std::fill(agg_expected_types.begin(), agg_expected_types.end(), VT::kNull);
   }
 
-  bool TryActivateDense(int64_t first_valid_key) {
-    if (ng != 1 || num_groups != 0 || dense_active || !buckets.empty()) {
+  [[nodiscard]] static size_t ChooseDenseSpan(size_t budget_bytes,
+                                              size_t used_bytes, bool shared,
+                                              size_t shared_total,
+                                              size_t shared_limit) noexcept {
+    size_t span = kMaxDenseSpan;
+    while (span >= kMinDenseSpan) {
+      const size_t bytes = span * kDenseSlotBytes;
+      const bool local_ok =
+          budget_bytes == 0 || !WillAddExceed(used_bytes, bytes, budget_bytes);
+      const bool shared_ok = !shared || shared_limit == 0 ||
+                             !WillAddExceed(shared_total, bytes, shared_limit);
+      if (local_ok && shared_ok) {
+        return span;
+      }
+      span >>= 1;
+    }
+    return 0;
+  }
+
+  bool TryActivateDense(int64_t first_valid_key, size_t span = kMaxDenseSpan) {
+    if (ng != 1 || num_groups != 0 || dense_active || !buckets.empty() ||
+        span < kMinDenseSpan || span > kMaxDenseSpan) {
       return false;
     }
-    if (first_valid_key >= 0 && std::cmp_less(first_valid_key, kMaxDenseSpan)) {
+    if (first_valid_key >= 0 && std::cmp_less(first_valid_key, span)) {
       dense_base = 0;
     } else {
-      constexpr auto kQuarter = static_cast<int64_t>(kMaxDenseSpan / 4);
+      const auto kQuarter = static_cast<int64_t>(span / 4);
       if (first_valid_key >= std::numeric_limits<int64_t>::min() + kQuarter) {
         dense_base = first_valid_key - kQuarter;
       } else {
         dense_base = first_valid_key;
       }
     }
-    dense_gids.assign(kMaxDenseSpan, kEmptyBucket);
+    dense_gids.assign(span, kEmptyBucket);
+    dense_span = span;
     dense_null_gid = kEmptyBucket;
     dense_active = true;
     return true;
@@ -3279,7 +3305,7 @@ struct OocGroupAggSink::CompactState {
     if (key >= dense_base) {
       const uint64_t off =
           static_cast<uint64_t>(key) - static_cast<uint64_t>(dense_base);
-      if (off < kMaxDenseSpan) {
+      if (off < dense_span) {
         *in_domain = true;
         return dense_gids[static_cast<size_t>(off)];
       }
@@ -3309,9 +3335,10 @@ struct OocGroupAggSink::CompactState {
     if (!dense_active) {
       return 0;
     }
-    const size_t freed = dense_gids.size() * sizeof(uint32_t);
+    const size_t freed = dense_gids.size() * kDenseSlotBytes;
     dense_active = false;
     dense_base = 0;
+    dense_span = 0;
     dense_null_gid = kEmptyBucket;
     std::vector<uint32_t>().swap(dense_gids);
     ReserveGroups(num_groups + extra_reserve);
@@ -3395,17 +3422,25 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
+  [[nodiscard]] static constexpr uint16_t HashSalt(uint64_t hash) noexcept {
+    return static_cast<uint16_t>(hash >> 48);
+  }
+
   void Rehash(size_t new_cap) {
     std::vector<uint32_t> next(new_cap, kEmptyBucket);
+    std::vector<uint16_t> next_salts(new_cap, 0);
     const size_t mask = new_cap - 1;
     for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
-      size_t idx = static_cast<size_t>(key_hashes[gid]) & mask;
+      const uint64_t h = key_hashes[gid];
+      size_t idx = static_cast<size_t>(h) & mask;
       while (next[idx] != kEmptyBucket) {
         idx = (idx + 1) & mask;
       }
       next[idx] = gid;
+      next_salts[idx] = HashSalt(h);
     }
     buckets.swap(next);
+    bucket_salts.swap(next_salts);
   }
 
   [[nodiscard]] size_t ProbeBucketIndex(
@@ -3416,9 +3451,10 @@ struct OocGroupAggSink::CompactState {
                           kvals, key_hashes.data(), key_nulls.data(),
                           null_mask);
     const size_t mask = buckets.size() - 1;
+    const uint16_t salt = HashSalt(hash);
     size_t idx = static_cast<size_t>(hash) & mask;
     while (buckets[idx] != kEmptyBucket &&
-           (key_hashes[buckets[idx]] != hash ||
+           (bucket_salts[idx] != salt || key_hashes[buckets[idx]] != hash ||
             !KeysMatch(buckets[idx], kvals, null_mask, strs))) {
       idx = (idx + 1) & mask;
     }
@@ -3446,7 +3482,7 @@ struct OocGroupAggSink::CompactState {
       return 0;
     }
     const size_t next_cap = buckets.empty() ? 16 : buckets.size() * 2;
-    return (next_cap - buckets.size()) * sizeof(uint32_t);
+    return (next_cap - buckets.size()) * kBucketEntryBytes;
   }
 
   [[nodiscard]] bool KeysMatch(
@@ -3525,6 +3561,7 @@ struct OocGroupAggSink::CompactState {
     slots.resize(num_groups * layout.updates.size());
     slot_meta.resize(num_groups * layout.updates.size(), kKindEmpty);
     buckets[idx] = gid;
+    bucket_salts[idx] = HashSalt(hash);
     return gid;
   }
 
@@ -3898,11 +3935,12 @@ struct OocGroupAggSink::CompactState {
     if (dst == kEmptyBucket) {
       const bool demote = dense_active && !in_domain;
       size_t growth =
-          demote ? HashCapacityForGroups(num_groups + 1) * sizeof(uint32_t)
+          demote ? HashCapacityForGroups(num_groups + 1) * kBucketEntryBytes
                  : NextRehashDeltaBytes();
       if (strings)
         for (size_t c = 0; c < ng; ++c) growth += strings[c].size();
-      if (!reserve(growth, demote ? kDenseTableBytes : 0)) return false;
+      const size_t released = dense_gids.size() * kDenseSlotBytes;
+      if (!reserve(growth, demote ? released : 0)) return false;
       if (in_domain) {
         dst = DenseInsertInDomain(key[0], mask);
       } else {
@@ -4557,6 +4595,7 @@ struct OocGroupAggSink::CompactState {
   bool dense_active{false};
   bool has_varchar_key{false};
   int64_t dense_base{0};
+  size_t dense_span{0};
   uint32_t dense_null_gid{kEmptyBucket};
   std::vector<uint32_t> dense_gids;
   std::vector<int64_t> keys;
@@ -4565,6 +4604,7 @@ struct OocGroupAggSink::CompactState {
   std::vector<CompactAggSlot> slots;
   std::vector<uint8_t> slot_meta;
   std::vector<uint32_t> buckets;
+  std::vector<uint16_t> bucket_salts;
   std::string str_arena;
   std::vector<ValueType> key_types;
   std::vector<ValueType> agg_expected_types;
@@ -4778,8 +4818,8 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
   constexpr auto max = std::numeric_limits<size_t>::max();
   if (local > max / bytes || local > max / 16) return max;
   const size_t resident = SaturatingAddBytes(
-      local * bytes,
-      CompactState::HashCapacityForGroups(local) * sizeof(uint32_t));
+      local * bytes, CompactState::HashCapacityForGroups(local) *
+                         CompactState::kBucketEntryBytes);
   const size_t total = SaturatingAddBytes(
       resident, QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes);
   return workers > max / total ? max : workers * total;
@@ -5730,24 +5770,21 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     }
     if (first_valid_key.has_value()) {
-      bool dense_budget_ok =
-          (budget_bytes_ == 0 ||
-           !WillAddExceed(mem_bytes_, CompactState::kDenseTableBytes,
-                          budget_bytes_));
-      if (dense_budget_ok && partition_.Shared() && partition_.Limit() > 0) {
-        const size_t total_shared = partition_.TotalWith(mem_bytes_);
-        dense_budget_ok = !WillAddExceed(
-            total_shared, CompactState::kDenseTableBytes, partition_.Limit());
-      }
-      if (dense_budget_ok &&
-          (!grant_cache_.has_value() ||
-           grant_cache_->Reserve(CompactState::kDenseTableBytes))) {
-        if (compact_->TryActivateDense(*first_valid_key)) {
-          ChargeMemBytes(CompactState::kDenseTableBytes);
-          ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
-        } else if (grant_cache_.has_value()) {
-          grant_cache_->Release(CompactState::kDenseTableBytes);
+      size_t span = CompactState::ChooseDenseSpan(
+          budget_bytes_, mem_bytes_, partition_.Shared(),
+          partition_.TotalWith(mem_bytes_), partition_.Limit());
+      while (span >= CompactState::kMinDenseSpan) {
+        const size_t dense_bytes = span * CompactState::kDenseSlotBytes;
+        if (!grant_cache_.has_value() || grant_cache_->Reserve(dense_bytes)) {
+          if (compact_->TryActivateDense(*first_valid_key, span)) {
+            ChargeMemBytes(dense_bytes);
+            ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          } else if (grant_cache_.has_value()) {
+            grant_cache_->Release(dense_bytes);
+          }
+          break;
         }
+        span >>= 1;
       }
     }
   }
@@ -6283,9 +6320,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         } else {
           const size_t hash_bytes =
               CompactState::HashCapacityForGroups(compact_->num_groups + 1) *
-              sizeof(uint32_t);
+              CompactState::kBucketEntryBytes;
           const size_t dense_bytes =
-              compact_->dense_gids.size() * sizeof(uint32_t);
+              compact_->dense_gids.size() * CompactState::kDenseSlotBytes;
           const size_t gross_add = SaturatingAddBytes(group_cost, hash_bytes);
           const size_t net_add =
               gross_add > dense_bytes ? (gross_add - dense_bytes) : 0;
@@ -7582,7 +7619,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             if (!groups[p]) continue;
             if (groups[p] > SIZE_MAX / 16) return false;
             costs[p] += Wide{CompactState::HashCapacityForGroups(groups[p])} *
-                        sizeof(uint32_t);
+                        CompactState::kBucketEntryBytes;
             if (use_topk_hint && groups[p] > topk_hint_->keep_count)
               costs[p] += Wide{topk_hint_->keep_count} * sizeof(uint32_t);
           }

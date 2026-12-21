@@ -3996,6 +3996,142 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesDoubleKeysNanNegZeroAndNull) {
   EXPECT_TRUE(saw_zero && saw_nan && saw_null && saw_pos);
 }
 
+TEST(PipelineP3aTest, CompactGroupAggAdaptiveDenseSpanAndSaltedHashDemotion) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_k2_dense_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "g", {Column("k", ValueType::kInt64), Column("sum_v", ValueType::kInt64),
+            Column("cnt", ValueType::kInt64)});
+  const auto sum_expr =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+  const auto cnt_expr =
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));
+
+  {
+    OpBudgetOverrideGuard guard(12ULL << 10);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              12ULL << 10, 12ULL << 10));
+    std::unordered_map<int64_t, std::pair<int64_t, int64_t>> expected;
+    int64_t expected_null_sum = 0;
+    int64_t expected_null_cnt = 0;
+    std::vector<Row> result;
+    {
+      PipelineContext pctx(&ro, std::move(grant), 1);
+      {
+        auto sink = std::make_shared<OocGroupAggSink>(
+            in_schema, std::vector<Expression>{ColumnValueExp("k")},
+            std::vector<Expression>{sum_expr, cnt_expr}, out_schema, "K2Dense");
+        ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+
+        DataChunk dense_chunk(in_schema, 128);
+        for (int64_t i = 0; i < 64; ++i) {
+          const int64_t k = 100 + i;
+          dense_chunk.Append(Row({Value(k), Value(i + 1)}));
+          expected[k].first += i + 1;
+          expected[k].second += 1;
+        }
+        ASSERT_EQ(sink->Consume(&pctx, 0, dense_chunk), Status::kSuccess);
+
+        DataChunk demote_chunk(in_schema, 256);
+        demote_chunk.Append(Row({Value(int64_t{500000}), Value(int64_t{42})}));
+        expected[500000].first += 42;
+        expected[500000].second += 1;
+        demote_chunk.Append(Row({Value(), Value(int64_t{9})}));
+        expected_null_sum += 9;
+        expected_null_cnt += 1;
+        for (int64_t i = 0; i < 160; ++i) {
+          const int64_t k = 100 + (i % 96);
+          const int64_t v = i * 3 + 1;
+          demote_chunk.Append(Row({Value(k), Value(v)}));
+          expected[k].first += v;
+          expected[k].second += 1;
+        }
+        ASSERT_EQ(sink->Consume(&pctx, 0, demote_chunk), Status::kSuccess);
+        ASSERT_EQ(sink->Combine(&pctx), Status::kSuccess);
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                              sink->Finalize(&pctx));
+        ASSERT_EQ(out_src->Open(&pctx), Status::kSuccess);
+        DataChunk out_chunk;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                out_src->NextBatch(&pctx, &out_chunk, 64));
+          if (!more) break;
+          for (size_t r = 0; r < out_chunk.Size(); ++r) {
+            result.push_back(out_chunk.RowAt(r));
+          }
+          out_chunk.Reset();
+        }
+      }
+
+      EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+    }
+    ASSERT_EQ(result.size(), expected.size() + 1U);
+    bool seen_null = false;
+    for (const Row& r : result) {
+      if (r[0].IsNull()) {
+        seen_null = true;
+        EXPECT_EQ(r[1].AsInt64(), expected_null_sum);
+        EXPECT_EQ(r[2].AsInt64(), expected_null_cnt);
+      } else {
+        const auto it = expected.find(r[0].AsInt64());
+        ASSERT_NE(it, expected.end());
+        EXPECT_EQ(r[1].AsInt64(), it->second.first);
+        EXPECT_EQ(r[2].AsInt64(), it->second.second);
+      }
+    }
+    EXPECT_TRUE(seen_null);
+  }
+
+  // Multi-key VarChar path exercises C++ 16-bit bucket_salts probing + rehash.
+  const Schema str_in_schema(
+      "ts", {Column("s", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const Schema str_out_schema("gs", {Column("s", ValueType::kVarChar),
+                                     Column("sum_v", ValueType::kInt64)});
+  std::unordered_map<std::string, int64_t> expected_str;
+  auto sink = std::make_shared<OocGroupAggSink>(
+      str_in_schema, std::vector<Expression>{ColumnValueExp("s")},
+      std::vector<Expression>{sum_expr}, str_out_schema, "K2SaltedStr");
+  PipelineContext pctx(&ro, QueryMemoryGrant(), 1);
+  ASSERT_EQ(sink->Init(&pctx, 1), Status::kSuccess);
+  DataChunk str_chunk(str_in_schema, 512);
+  for (int i = 0; i < 400; ++i) {
+    const std::string key =
+        (i % 2 == 0 ? "short_" : "long_arena_key_") + std::to_string(i % 120);
+    const int64_t val = i + 1;
+    str_chunk.Append(Row({Value(std::string(key)), Value(val)}));
+    expected_str[key] += val;
+  }
+  ASSERT_EQ(sink->Consume(&pctx, 0, str_chunk), Status::kSuccess);
+  ASSERT_EQ(sink->Combine(&pctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, str_out,
+                        sink->Finalize(&pctx));
+  ASSERT_EQ(str_out->Open(&pctx), Status::kSuccess);
+  DataChunk out_chunk;
+  std::vector<Row> str_rows;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more,
+                          str_out->NextBatch(&pctx, &out_chunk, 64));
+    if (!more) break;
+    for (size_t r = 0; r < out_chunk.Size(); ++r) {
+      str_rows.push_back(out_chunk.RowAt(r));
+    }
+    out_chunk.Reset();
+  }
+
+  ASSERT_EQ(str_rows.size(), expected_str.size());
+  for (const Row& r : str_rows) {
+    const auto it = expected_str.find(std::string(r[0].AsStringView()));
+    ASSERT_NE(it, expected_str.end());
+    EXPECT_EQ(r[1].AsInt64(), it->second);
+  }
+}
+
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;
