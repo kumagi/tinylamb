@@ -1971,4 +1971,31 @@ TEST_F(TableStatisticsTest, RowSampleHandlesCorrelatedAndAndContainsLike) {
   EXPECT_NEAR(stats.EstimateSelectivity(sc, sub_like), 0.25, 0.02);
 }
 
+TEST_F(TableStatisticsTest,
+       ExtendedStatsFunctionalDependencyPreventsDoubleCount) {
+  const Schema sc("geo", {Column("zip", ValueType::kInt64),
+                          Column("state", ValueType::kInt64)});
+  StreamingStatsCollector collector(sc);
+  for (int i = 0; i < 1000; ++i) {
+    const int64_t zip = i % 100;
+    const int64_t state = zip / 10;  // Exact FD: zip -> state (degree = 1.0)
+    collector.AddRow(Row({Value(zip), Value(state)}));
+  }
+  TableStatistics stats(sc);
+  stats.Assign(1000, collector.FinishStats());
+  stats.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+      .determinant_cols = {0}, .dependent_col = 1, .degree = 1.0}});
+
+  // Without FD: 0.01 * 0.10 = 0.001. With FD zip -> state: 0.01.
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("geo", "zip")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{42}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("geo", "state")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{4}))));
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, pred), 0.01, 0.002);
+}
+
 }  // namespace tinylamb

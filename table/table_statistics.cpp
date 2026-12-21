@@ -1433,8 +1433,8 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
   std::string_view pk_schema;
   bool single_table_schema = true;
   std::string_view first_schema;
-  std::vector<double> non_pk_sels;
-  non_pk_sels.reserve(col_groups.size());
+  std::vector<std::pair<size_t, double>> non_pk_col_sels;
+  non_pk_col_sels.reserve(col_groups.size());
   for (const auto& [col, atoms] : col_groups) {
     const double s = EstimateColumnConjuncts(table, schema, col, atoms);
     if (s == 0.0) {
@@ -1458,7 +1458,7 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
       pk_schema = c.Name().schema;
       pk_eq_sel = std::min(pk_eq_sel, s);
     } else {
-      non_pk_sels.push_back(s);
+      non_pk_col_sels.emplace_back(static_cast<size_t>(col), s);
     }
   }
   if (has_pk_eq && single_table_schema && pk_schema == first_schema) {
@@ -1467,6 +1467,46 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     // must not cascade into sub-row underestimation when non-contradictory.
     total = pk_eq_sel;
   } else {
+    // Phase 6A: combine functionally dependent columns using ExtendedStats
+    // before multiplying remaining independent selectivities.
+    std::vector<bool> absorbed(non_pk_col_sels.size(), false);
+    if (single_table_schema && table.FunctionalDeps() != nullptr &&
+        !table.FunctionalDeps()->empty() && non_pk_col_sels.size() >= 2) {
+      for (const auto& fd : *table.FunctionalDeps()) {
+        if (fd.determinant_cols.size() != 1 || fd.degree <= 0.0) {
+          continue;
+        }
+        const size_t det_c = fd.determinant_cols[0];
+        const size_t dep_c = fd.dependent_col;
+        size_t det_idx = non_pk_col_sels.size();
+        size_t dep_idx = non_pk_col_sels.size();
+        for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
+          if (absorbed[i]) {
+            continue;
+          }
+          if (non_pk_col_sels[i].first == det_c) {
+            det_idx = i;
+          } else if (non_pk_col_sels[i].first == dep_c) {
+            dep_idx = i;
+          }
+        }
+        if (det_idx < non_pk_col_sels.size() &&
+            dep_idx < non_pk_col_sels.size() && det_idx != dep_idx) {
+          non_pk_col_sels[det_idx].second =
+              stats::ExtendedStats::CombineWithDependency(
+                  non_pk_col_sels[det_idx].second,
+                  non_pk_col_sels[dep_idx].second, fd.degree);
+          absorbed[dep_idx] = true;
+        }
+      }
+    }
+    std::vector<double> non_pk_sels;
+    non_pk_sels.reserve(non_pk_col_sels.size() + 1);
+    for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
+      if (!absorbed[i]) {
+        non_pk_sels.push_back(non_pk_col_sels[i].second);
+      }
+    }
     if (has_pk_eq) {
       non_pk_sels.push_back(pk_eq_sel);
     }
@@ -2900,6 +2940,63 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
                     ? nullptr
                     : std::make_shared<std::vector<Row>>(
                           std::move(workers[0].row_sample));
+  functional_deps_.reset();
+  // Phase 6A: auto-detect strong single-column functional dependencies
+  // (degree >= 0.90) from the collected row sample.
+  if (row_sample_ != nullptr && row_sample_->size() >= 32 && col_count >= 2 &&
+      col_count <= 32) {
+    std::vector<stats::FunctionalDependencyStat> detected;
+    for (size_t a = 0; a < col_count; ++a) {
+      const size_t ndv_a = (*stats_)[a].Distinct();
+      if (ndv_a < 2 || ndv_a > 256) {
+        continue;
+      }
+      for (size_t b = 0; b < col_count; ++b) {
+        if (a == b) {
+          continue;
+        }
+        const size_t ndv_b = (*stats_)[b].Distinct();
+        if (ndv_b < 2 || ndv_b > ndv_a) {
+          continue;
+        }
+        std::unordered_map<std::string, std::unordered_map<std::string, size_t>>
+            counts;
+        size_t valid_rows = 0;
+        for (const Row& r : *row_sample_) {
+          if (a >= r.Count() || b >= r.Count() || r[a].IsNull() ||
+              r[b].IsNull()) {
+            continue;
+          }
+          ++valid_rows;
+          ++counts[r[a].AsString()][r[b].AsString()];
+        }
+        if (valid_rows < 32 || counts.size() < 2) {
+          continue;
+        }
+        size_t consistent = 0;
+        for (const auto& [_, b_map] : counts) {
+          size_t max_c = 0;
+          for (const auto& [__, c] : b_map) {
+            max_c = std::max(max_c, c);
+          }
+          consistent += max_c;
+        }
+        const double degree = Dbl(consistent) / Dbl(valid_rows);
+        if (degree >= 0.90) {
+          detected.push_back(stats::FunctionalDependencyStat{
+              .determinant_cols = {a},
+              .dependent_col = b,
+              .degree = degree,
+          });
+        }
+      }
+    }
+    if (!detected.empty()) {
+      functional_deps_ =
+          std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+              std::move(detected));
+    }
+  }
   layout_generation_ = stable ? generation : 0;
   analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
@@ -3200,6 +3297,7 @@ void TableStatistics::Concat(const TableStatistics& rhs) {
   auto& cols = MutableColumns();
   cols.insert(cols.end(), rhs.stats_->begin(), rhs.stats_->end());
   row_sample_.reset();
+  functional_deps_.reset();
   layout_generation_ = 0;
 }
 

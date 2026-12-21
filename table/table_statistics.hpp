@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "expression/expression.hpp"
+#include "table/stats/extended_stats.hpp"
 #include "table/vector_statistics.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -206,6 +207,16 @@ class TableStatistics {
   void SetRowSampleForTesting(std::vector<Row> sample) {
     row_sample_ = std::make_shared<std::vector<Row>>(std::move(sample));
   }
+  [[nodiscard]] const std::vector<stats::FunctionalDependencyStat>*
+  FunctionalDeps() const noexcept {
+    return functional_deps_ ? functional_deps_.get() : nullptr;
+  }
+  void SetFunctionalDepsForTesting(
+      std::vector<stats::FunctionalDependencyStat> fds) {
+    functional_deps_ =
+        std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+            std::move(fds));
+  }
   [[nodiscard]] static uint64_t FullScanCountForTesting() noexcept;
 
   [[nodiscard]] double EstimateCount(int column_index, const Value& from,
@@ -243,6 +254,8 @@ class TableStatistics {
   std::shared_ptr<std::vector<ColumnStats>> stats_ =
       std::make_shared<std::vector<ColumnStats>>();
   std::shared_ptr<std::vector<Row>> row_sample_;
+  std::shared_ptr<std::vector<stats::FunctionalDependencyStat>>
+      functional_deps_;
   uint64_t layout_generation_{0};
   int64_t analyzed_at_ms_{0};
   uint64_t modification_count_{0};
