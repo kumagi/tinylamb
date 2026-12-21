@@ -1280,6 +1280,9 @@ std::string LogicalExpression::Fingerprint() const {
   if (!grouping_sets.empty()) {
     evec("#gs:", grouping_sets);
   }
+  if (operation == LO::kWindow && ranking_limit.has_value()) {
+    out << "#rl:" << *ranking_limit;
+  }
   if (!unnest_alias.empty()) {
     out << "#u:" << unnest_alias;
   }

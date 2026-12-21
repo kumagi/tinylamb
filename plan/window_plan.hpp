@@ -57,7 +57,8 @@ class WindowPlan final : public PlanBase {
       : WindowPlan(std::move(child), std::move(window_outputs),
                    WindowMemoryPolicy{}) {}
   WindowPlan(Plan child, std::vector<NamedExpression> window_outputs,
-             WindowMemoryPolicy memory);
+             WindowMemoryPolicy memory,
+             std::optional<size_t> ranking_limit = std::nullopt);
 
   WindowPlan(const WindowPlan&) = delete;
   WindowPlan(WindowPlan&&) = delete;
@@ -114,6 +115,9 @@ class WindowPlan final : public PlanBase {
     return window_outputs_;
   }
   [[nodiscard]] const WindowMemoryPolicy& Memory() const { return memory_; }
+  [[nodiscard]] std::optional<size_t> RankingLimit() const {
+    return ranking_limit_;
+  }
   [[nodiscard]] bool SpillCapable() const {
     return memory_.memory_budget_bytes != 0 && CallsShareOnePartitionKey();
   }
@@ -127,6 +131,7 @@ class WindowPlan final : public PlanBase {
   Schema schema_;
   TableStatistics stats_;
   WindowMemoryPolicy memory_;
+  std::optional<size_t> ranking_limit_{std::nullopt};
 };
 
 }  // namespace tinylamb

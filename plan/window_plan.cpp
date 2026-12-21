@@ -147,13 +147,15 @@ TableStatistics BuildWindowStats(const Plan& child, const Schema& schema,
 }  // namespace
 
 WindowPlan::WindowPlan(Plan child, std::vector<NamedExpression> window_outputs,
-                       WindowMemoryPolicy memory)
+                       WindowMemoryPolicy memory,
+                       std::optional<size_t> ranking_limit)
     : child_(std::move(child)),
       window_outputs_(std::move(window_outputs)),
       schema_(BuildWindowSchema(child_ ? child_->GetSchema() : Schema(),
                                 window_outputs_)),
       stats_(BuildWindowStats(child_, schema_, window_outputs_)),
-      memory_(memory) {}
+      memory_(memory),
+      ranking_limit_(ranking_limit) {}
 
 bool WindowPlan::CallsShareOnePartitionKey() const {
   if (window_outputs_.empty()) {
@@ -238,6 +240,9 @@ std::string WindowPlan::ToString() const {
     output << window_outputs_[i].name;
   }
   output << "]";
+  if (ranking_limit_.has_value()) {
+    output << " (ranking_limit=" << *ranking_limit_ << ")";
+  }
   return output.str();
 }
 

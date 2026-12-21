@@ -18,7 +18,7 @@
 namespace tinylamb {
 
 size_t TopNPlan::EmitRowCount() const {
-  if (limit_ == 0) {
+  if (limit_.has_value() && *limit_ == 0) {
     return 0;
   }
   const size_t input = child_->EmitRowCount();
@@ -26,7 +26,8 @@ size_t TopNPlan::EmitRowCount() const {
     return 0;
   }
   const size_t remaining = input - offset_;
-  return with_ties_ ? remaining : std::min(remaining, limit_);
+  return (!limit_.has_value() || with_ties_) ? remaining
+                                             : std::min(remaining, *limit_);
 }
 
 bool TopNPlan::IsOrderedBy(const std::vector<Expression>& expressions,
@@ -53,7 +54,8 @@ void TopNPlan::Dump(std::ostream& output, int indent) const {
 }
 
 std::string TopNPlan::ToString() const {
-  return "TopN (limit=" + std::to_string(limit_) +
+  return "TopN (limit=" +
+         (limit_.has_value() ? std::to_string(*limit_) : "unlimited") +
          ", offset=" + std::to_string(offset_) +
          (with_ties_ ? ", with ties" : "") + ") [" +
          plan_detail::FormatOrderKeys(keys_) + "]";

@@ -5303,8 +5303,39 @@ Alts ImplWindow(const RuleArgs& a) {
   const double spill = pol.memory_budget_bytes > 0
                            ? SpillCost(c::OperatorCostKind::kSort, rows, pol)
                            : 0.0;
-  return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol),
-             SortCmpCost(rows) + spill, rows);
+  double cmp_cost = SortCmpCost(rows);
+  if (a.le.ranking_limit.has_value()) {
+    if (*a.le.ranking_limit == 0) {
+      cmp_cost = 0.0;
+    } else {
+      double partitions = 1.0;
+      const auto& p0 =
+          a.le.target_list[0].expression->AsWindowFunctionCallExpression();
+      if (!p0.partition_by.empty()) {
+        const bool same_part = rg::all_of(a.le.target_list, [&](const NE&
+                                                                    item) {
+          const auto& p =
+              item.expression->AsWindowFunctionCallExpression().partition_by;
+          return rg::equal(
+              p, p0.partition_by, {},
+              [](const Expr& e) { return e ? e->ToString() : std::string(); },
+              [](const Expr& e) { return e ? e->ToString() : std::string(); });
+        });
+        if (same_part) {
+          partitions =
+              std::max(1.0, std::min(rows, EstimateDistinctRows(
+                                               a.ch[0].plan, p0.partition_by)));
+        }
+      }
+      const double per_part = std::max(1.0, rows / partitions);
+      const double heap_cap =
+          std::max(2.0, std::min(per_part, ToD(*a.le.ranking_limit)));
+      cmp_cost = rows * std::log2(heap_cap);
+    }
+  }
+  return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
+                                     a.le.ranking_limit),
+             cmp_cost + spill, rows);
 }
 Alts ImplDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();

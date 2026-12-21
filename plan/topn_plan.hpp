@@ -22,8 +22,8 @@ struct TopNKey {
 
 class TopNPlan final : public PlanBase {
  public:
-  TopNPlan(Plan child, std::vector<TopNKey> keys, size_t limit, size_t offset,
-           bool with_ties = false, size_t prior_offset = 0)
+  TopNPlan(Plan child, std::vector<TopNKey> keys, std::optional<size_t> limit,
+           size_t offset, bool with_ties = false, size_t prior_offset = 0)
       : child_(std::move(child)),
         keys_(std::move(keys)),
         limit_(limit),
@@ -32,6 +32,12 @@ class TopNPlan final : public PlanBase {
         prior_offset_(prior_offset),
         stats_(child_ ? child_->GetStats().ScaleToRows(EmitRowCount())
                       : TableStatistics(Schema("", {}))) {}
+  // On TopNPlan, size_t{0} represents explicit LIMIT 0 (not unlimited).
+  TopNPlan(Plan child, std::vector<TopNKey> keys, size_t limit, size_t offset,
+           bool with_ties = false, size_t prior_offset = 0)
+      : TopNPlan(std::move(child), std::move(keys),
+                 std::optional<size_t>(limit), offset, with_ties,
+                 prior_offset) {}
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kTopN;
@@ -60,12 +66,17 @@ class TopNPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
-  [[nodiscard]] bool EnforcesLimit(size_t limit, size_t offset) const override {
+  [[nodiscard]] bool EnforcesLimit(std::optional<size_t> limit,
+                                   size_t offset) const {
     return !with_ties_ && limit == limit_ && offset >= prior_offset_ &&
            offset - prior_offset_ == offset_;
   }
+  [[nodiscard]] bool EnforcesLimit(size_t limit, size_t offset) const override {
+    return EnforcesLimit(std::optional<size_t>(limit), offset);
+  }
   [[nodiscard]] bool EnforcesDistinct() const override {
-    return (!with_ties_ && limit_ <= 1) || child_->EnforcesDistinct();
+    return (!with_ties_ && limit_.has_value() && *limit_ <= 1) ||
+           child_->EnforcesDistinct();
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] bool DependsOnClusteredOrder() const override {
@@ -78,7 +89,8 @@ class TopNPlan final : public PlanBase {
                                     : Collation::kNone;
   }
   [[nodiscard]] const std::vector<TopNKey>& Keys() const { return keys_; }
-  [[nodiscard]] size_t Limit() const { return limit_; }
+  [[nodiscard]] size_t Limit() const { return limit_.value_or(0); }
+  [[nodiscard]] std::optional<size_t> LimitOpt() const { return limit_; }
   [[nodiscard]] size_t Offset() const { return offset_; }
   [[nodiscard]] bool WithTies() const { return with_ties_; }
   [[nodiscard]] size_t PriorOffset() const { return prior_offset_; }
@@ -88,7 +100,7 @@ class TopNPlan final : public PlanBase {
  private:
   Plan child_;
   std::vector<TopNKey> keys_;
-  size_t limit_{0};
+  std::optional<size_t> limit_{std::nullopt};
   size_t offset_{0};
   bool with_ties_{false};
   size_t prior_offset_{0};

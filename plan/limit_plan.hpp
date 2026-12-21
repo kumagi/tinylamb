@@ -12,7 +12,7 @@ namespace tinylamb {
 
 class LimitPlan final : public PlanBase {
  public:
-  LimitPlan(Plan src, size_t limit_count, size_t limit_offset,
+  LimitPlan(Plan src, std::optional<size_t> limit_count, size_t limit_offset,
             size_t prior_offset = 0)
       : src_(std::move(src)),
         limit_count_(limit_count),
@@ -20,6 +20,15 @@ class LimitPlan final : public PlanBase {
         prior_offset_(prior_offset),
         stats_(src_ ? src_->GetStats().ScaleToRows(EmitRowCount())
                     : TableStatistics(Schema("", {}))) {}
+  // Legacy compatibility constructor: size_t{0} denotes unbounded
+  // (offset-only). Use the std::optional<size_t> overload to represent explicit
+  // LIMIT 0.
+  LimitPlan(Plan src, size_t limit_count, size_t limit_offset,
+            size_t prior_offset = 0)
+      : LimitPlan(std::move(src),
+                  limit_count == 0 ? std::nullopt
+                                   : std::optional<size_t>(limit_count),
+                  limit_offset, prior_offset) {}
   LimitPlan(const LimitPlan&) = delete;
   LimitPlan(LimitPlan&&) = delete;
   LimitPlan& operator=(const LimitPlan&) = delete;
@@ -72,16 +81,28 @@ class LimitPlan final : public PlanBase {
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
     return src_->OrderCollationAt(key_index);
   }
-  [[nodiscard]] bool EnforcesLimit(size_t limit_count,
-                                   size_t limit_offset) const override {
+  [[nodiscard]] bool EnforcesLimit(std::optional<size_t> limit_count,
+                                   size_t limit_offset) const {
     return limit_count == limit_count_ && limit_offset >= prior_offset_ &&
            limit_offset - prior_offset_ == limit_offset_;
   }
+  [[nodiscard]] bool EnforcesLimit(size_t limit_count,
+                                   size_t limit_offset) const override {
+    return EnforcesLimit(
+        limit_count == 0 ? std::nullopt : std::optional<size_t>(limit_count),
+        limit_offset);
+  }
   [[nodiscard]] bool EnforcesDistinct() const override {
-    return limit_count_ == 1 || (src_ != nullptr && src_->EnforcesDistinct());
+    return (limit_count_.has_value() && *limit_count_ <= 1) ||
+           (src_ != nullptr && src_->EnforcesDistinct());
   }
   [[nodiscard]] const Plan& Src() const { return src_; }
-  [[nodiscard]] size_t LimitCount() const { return limit_count_; }
+  // Legacy accessor: returns 0 for unbounded (std::nullopt). Prefer
+  // LimitCountOpt() to distinguish explicit LIMIT 0 from unlimited.
+  [[nodiscard]] size_t LimitCount() const { return limit_count_.value_or(0); }
+  [[nodiscard]] std::optional<size_t> LimitCountOpt() const {
+    return limit_count_;
+  }
   [[nodiscard]] size_t LimitOffset() const { return limit_offset_; }
   [[nodiscard]] size_t PriorOffset() const { return prior_offset_; }
   void Dump(std::ostream& o, int indent) const override;
@@ -89,7 +110,7 @@ class LimitPlan final : public PlanBase {
 
  private:
   Plan src_;
-  size_t limit_count_;
+  std::optional<size_t> limit_count_{std::nullopt};
   size_t limit_offset_;
   size_t prior_offset_{0};
   TableStatistics stats_;
