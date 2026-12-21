@@ -1234,8 +1234,7 @@ bool InlineSingleUseCtes(Stmt* outer) {
     for (const auto& name : names) {
       const auto it = outer->WithQueries().find(name);
       if (it == outer->WithQueries().end() || !it->second ||
-          !it->second->WithQueries().empty() ||
-          name.starts_with("__tpcds_pivcte_") || counts[name] != 1) {
+          !it->second->WithQueries().empty() || counts[name] != 1) {
         continue;
       }
       std::unordered_map<Str, size_t> self_counts;
@@ -1385,8 +1384,7 @@ bool InlineSingleUseGroupedCtes(Stmt* outer, Txn& context) {
       auto it = outer->WithQueries().find(src.table);
       if (it == outer->WithQueries().end() || counts[src.table] != 1 ||
           outer->IsRecursiveWith(src.table) || src.query ||
-          !IsPlainDerivedSlot(src) ||
-          src.table.starts_with("__tpcds_pivcte_")) {
+          !IsPlainDerivedSlot(src)) {
         continue;
       }
       const auto& body = *it->second;
@@ -1727,8 +1725,7 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
 
   vector<Str> candidates;
   for (const auto& [n, b] : outer->WithQueries()) {
-    if (!outer->IsRecursiveWith(n) && b && !b->UnionAll().empty() &&
-        !n.starts_with("__tpcds_pivcte_")) {
+    if (!outer->IsRecursiveWith(n) && b && !b->UnionAll().empty()) {
       candidates.push_back(n);
     }
   }
