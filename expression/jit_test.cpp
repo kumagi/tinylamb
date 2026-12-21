@@ -2262,9 +2262,21 @@ TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
   };
   const std::array inputs{K::Input::kPassThrough, K::Input::kSelection,
                           K::Input::kDense};
+#ifdef TINYLAMB_HAS_LLVM
+  const uint64_t compiles_before =
+      jit_detail::SharedOrcJitEngine::Global().TotalCompilesForTest();
+#endif
+  const size_t cached_before =
+      jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
   K compiled(inputs, false, true);
 
-  EXPECT_EQ(compiled.Native(), JitInt64Kernels::Available());
+  EXPECT_FALSE(compiled.Native());
+  EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(),
+            cached_before);
+#ifdef TINYLAMB_HAS_LLVM
+  EXPECT_EQ(jit_detail::SharedOrcJitEngine::Global().TotalCompilesForTest(),
+            compiles_before);
+#endif
   for (int32_t decision : {-2, -1, 0, 1}) {
     Frame frame{decision};
     compiled.Run(&frame, calls);
@@ -2346,7 +2358,7 @@ TEST(JitTest, FilterProjectCommitsOrFallsBackIndependentlyPerBatch) {
 
   kernel.Run(&frame, calls);
 
-  EXPECT_EQ(kernel.Native(), JitInt64Kernels::Available());
+  EXPECT_FALSE(kernel.Native());
   const Event pair{K::kTryPair, 1}, select{K::kSelect, 1},
       filter{K::kTransform, 1}, project{K::kTransform, 2},
       next{K::kTransform, 3}, publish{K::kPublish, 1};
@@ -2374,7 +2386,7 @@ TEST(JitTest, FilterProjectCommitsOrFallsBackIndependentlyPerBatch) {
 
   overlapping.Run(&retry, calls);
 
-  EXPECT_EQ(overlapping.Native(), JitInt64Kernels::Available());
+  EXPECT_FALSE(overlapping.Native());
   const Event first{K::kSelect, 0}, second{K::kSelect, 2},
       before_pass{K::kSelect, 3}, last{K::kSelect, 5};
   const std::vector<Event> valid_only{
@@ -2407,7 +2419,7 @@ TEST(JitTest, BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError) {
   code.Run(&many, calls);
   code.Run(&error, calls);
 
-  EXPECT_EQ(code.Native(), JitInt64Kernels::Available());
+  EXPECT_FALSE(code.Native());
   EXPECT_EQ(many.remaining, 0);
   EXPECT_EQ(many.published, 1024);
   EXPECT_EQ(error.published, 0);
@@ -4638,7 +4650,6 @@ TEST(JitTest, CodeReclaimExcludesLazyMetadataFromReleasedBytes) {
 
 TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  using K = JitBatchKernel;
   auto& cache = jit_detail::JitCacheRegistry::Global();
   auto& budget = ProcessMemoryBudget::Global();
   const auto saved = budget.ColumnarPoolLimit();
@@ -4646,11 +4657,13 @@ TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
   cache.Reclaim(SIZE_MAX);
   const auto baseline = budget.ColumnarUsed();
   {
-    K active({}, false, true);
-    ASSERT_TRUE(active.Native());
+    auto active = JitInt64Kernels::CompileStage(AffineStage());
+    ASSERT_TRUE(active.has_value());
     const auto pinned = budget.ColumnarUsed();
     ASSERT_GT(pinned, baseline);
-    ASSERT_TRUE(K({}, false, false).Native());
+    ASSERT_TRUE(
+        JitInt64Kernels::CompileStage(PredicateStage(BinaryOperation::kEquals))
+            .has_value());
     const auto both = budget.ColumnarUsed();
     ASSERT_GT(both, pinned);
     budget.SetColumnarPoolLimitForTest(both);
@@ -4662,44 +4675,38 @@ TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
     EXPECT_EQ(cache.TotalCachedBytes(), pinned - baseline);
     cache.Reclaim(SIZE_MAX);
     EXPECT_EQ(budget.ColumnarUsed(), pinned);
-    K::Calls calls{};
-    calls[K::kPublish] = [](void* out, uint32_t dense) noexcept {
-      *static_cast<uint32_t*>(out) = dense;
-      return 1;
-    };
-    uint32_t result = 0;
-    active.Run(&result, calls);
-    EXPECT_EQ(result, 1U);
+    const int64_t in_val = 5;
+    const LambScalar::Input in{&in_val, nullptr};
+    const int64_t lits[] = {3, 2};
+    int64_t out_val = 0;
+    uint8_t out_null = 1;
+    ASSERT_EQ(active->RunStage(&in, lits, nullptr, 1, &out_val, &out_null), 1U);
+    EXPECT_EQ(out_null, 0U);
+    EXPECT_EQ(out_val, 17);
   }
   EXPECT_EQ(budget.ColumnarUsed(), baseline);
 }
 
 TEST(JitTest, TightPoolReusesResidentCodeAndDefersColdCompilation) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& cache = jit_detail::JitCacheRegistry::Global();
   auto& budget = ProcessMemoryBudget::Global();
   const auto saved = budget.ColumnarPoolLimit();
   const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
-  using K = JitBatchKernel;
-  K::Calls calls{};
-  calls[K::kPublish] = [](void* p, uint32_t dense) noexcept {
-    *static_cast<uint32_t*>(p) = dense;
-    return 1;
-  };
-  const std::vector<K::Input> cached(134, K::Input::kPassThrough);
-  const std::vector<K::Input> fresh(135, K::Input::kPassThrough);
-  ASSERT_TRUE(K(cached, false, true).Native());
+  cache.Reclaim(SIZE_MAX);
+  const auto cached = PredicateStage(BinaryOperation::kLessThan);
+  const auto fresh = PredicateStage(BinaryOperation::kGreaterThan);
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(cached).has_value());
 
   budget.SetColumnarPoolLimitForTest(
       jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes - 1);
-  K hit(cached, false, true), miss(fresh, false, true);
-  uint32_t value = 0;
-  miss.Run(&value, calls);
+  auto hit = JitInt64Kernels::CompileStage(cached);
+  auto miss = JitInt64Kernels::CompileStage(fresh);
   budget.SetColumnarPoolLimitForTest(saved);
 
-  EXPECT_TRUE(hit.Native());
-  EXPECT_FALSE(miss.Native());
-  EXPECT_EQ(value, 1U);
-  EXPECT_TRUE(K(fresh, false, true).Native());
+  EXPECT_TRUE(hit.has_value());
+  EXPECT_FALSE(miss.has_value());
+  EXPECT_TRUE(JitInt64Kernels::CompileStage(fresh).has_value());
 }
 
 TEST(JitTest, RejectedVariantFallsBackUntilRebound) {

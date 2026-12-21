@@ -4,14 +4,13 @@
 
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
 namespace tinylamb {
 
-// The stage fixes each operator's input contract. Only callbacks and the
-// active frame cross the native ABI. Neither is part of the compiled code.
+// Thin per-stage batch control loop (Tier C0). Executes directly in C++ rather
+// than invoking LLVM codegen or occupying JIT code-cache budget.
 class JitBatchKernel {
  public:
   enum class Input : uint8_t {
@@ -37,13 +36,9 @@ class JitBatchKernel {
 
   JitBatchKernel(std::span<const Input> inputs, bool pull, bool dense);
   void Run(void* frame, const Calls& calls) const noexcept;
-  [[nodiscard]] bool Native() const noexcept { return entry_ != nullptr; }
+  [[nodiscard]] bool Native() const noexcept { return false; }
 
  private:
-  struct Module;
-  using Entry = void (*)(void*, const Call*);
-  std::shared_ptr<const Module> module_;
-  Entry entry_{};
   std::vector<Input> inputs_;
   bool pull_, dense_;
 };

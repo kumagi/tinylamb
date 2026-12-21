@@ -658,85 +658,6 @@ class CodegenBuilder {
   optional<pair<SsaLane, Val*>> EmitScalar(const ValidatedProgram& spec,
                                            span<const SsaLane> cols,
                                            bool checked, span<Val* const> pool);
-  void EmitBatch(std::span<const JitBatchKernel::Input> inputs, bool pull,
-                 bool dense) {
-    using K = JitBatchKernel;
-    auto* fn = u.CreateFn(u.void_ty, {u.ptr, u.ptr}, "tinylamb_batch");
-    auto* sig = llvm::FunctionType::get(u.i32, {u.ptr, u.i32}, false);
-    auto* entry = u.BB(fn, "entry");
-    auto* begin = u.BB(fn, "batch");
-    auto* publish = u.BB(fn, "publish");
-    auto* done = u.BB(fn, "return");
-    SetIP(u, entry);
-    u.b.CreateBr(begin);
-    SetIP(u, begin);
-    auto call = [&](K::Callback which, uint32_t slot) {
-      auto* ptr = u.b.CreateGEP(u.ptr, fn->getArg(1), u.I64(which));
-      return u.b.CreateCall(sig, u.b.CreateLoad(u.ptr, ptr),
-                            {fn->getArg(0), u.b.getInt32(slot)});
-    };
-    auto require = [&](K::Callback which, uint32_t slot) {
-      auto* next = u.BB(fn, "next");
-      CBr(u, u.b.CreateICmpSGT(call(which, slot), u.b.getInt32(0)), next, done);
-      SetIP(u, next);
-    };
-    auto branch_zero = [&](K::Callback which, uint32_t slot,
-                           llvm::BasicBlock* zero) {
-      auto* result = call(which, slot);
-      auto* check = u.BB(fn, "check");
-      auto* next = u.BB(fn, "next");
-      CBr(u, u.b.CreateICmpSLT(result, u.b.getInt32(0)), done, check);
-      SetIP(u, check);
-      CBr(u, u.b.CreateICmpEQ(result, u.b.getInt32(0)), zero, next);
-      SetIP(u, next);
-    };
-    if (pull) {
-      require(K::kBegin, 0);
-      require(K::kPull, 0);
-    }
-    auto apply = [&](uint32_t i) {
-      llvm::BasicBlock* handled = nullptr;
-      if (inputs[i] == K::Input::kSelection ||
-          inputs[i] == K::Input::kFilterProject) {
-        handled = u.BB(fn, "handled");
-        branch_zero(K::kSelect, i, handled);
-      }
-      require(K::kTransform, i);
-      if (handled) {
-        u.b.CreateBr(handled);
-        SetIP(u, handled);
-      }
-    };
-    for (uint32_t i = 0; i < inputs.size(); ++i) {
-      if (inputs[i] == K::Input::kPassThrough) continue;
-      branch_zero(K::kNonEmpty, 0, publish);
-      if (IsPair(inputs, i)) {
-        auto* committed = u.BB(fn, "pair.committed");
-        branch_zero(K::kTryPair, i, committed);
-        apply(i);
-        branch_zero(K::kNonEmpty, 0, publish);
-        apply(++i);
-        u.b.CreateBr(committed);
-        SetIP(u, committed);
-      } else {
-        apply(i);
-      }
-    }
-    u.b.CreateBr(publish);
-    SetIP(u, publish);
-    auto* result = call(K::kPublish, dense);
-    if (pull) {
-      auto* yield = u.BB(fn, "yield");
-      CBr(u, u.b.CreateICmpSLT(result, u.b.getInt32(0)), done, yield);
-      SetIP(u, yield);
-      CBr(u, u.b.CreateICmpEQ(call(K::kYield, 0), u.b.getInt32(0)), begin,
-          done);
-    } else {
-      u.b.CreateBr(done);
-    }
-    SetIP(u, done);
-    RetV(u);
-  }
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
                  span<const uint8_t> input_columns,
@@ -5828,43 +5749,11 @@ size_t JitDefaultThresholdRows() noexcept {
 size_t JitEarlyPromotionRows() noexcept {
   return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", 16'384);
 }
-struct JitBatchKernel::Module {
-#ifdef TINYLAMB_HAS_LLVM
-  std::shared_ptr<const jit_detail::CompiledModuleHandle> code;
-#endif
-  Entry fn{};
-};
-
 JitBatchKernel::JitBatchKernel(std::span<const Input> inputs, bool pull,
                                bool dense)
-    : pull_(pull), dense_(dense) {
-#ifdef TINYLAMB_HAS_LLVM
-  using Handle = std::shared_ptr<const Module>;
-  static auto* const cache =
-      new jit_detail::SingleflightJitCache<std::string, Handle>(256, 8U << 20);
-  std::string key;
-  key.reserve(2 + inputs.size());
-  key.push_back(static_cast<char>(pull));
-  key.push_back(static_cast<char>(dense));
-  for (auto input : inputs) key.push_back(static_cast<char>(input));
-  module_ = cache->GetOrCompile(
-      key,
-      [&]() -> Handle {
-        jit_detail::IrUnit u("tinylamb_batch");
-        CodegenBuilder(u).EmitBatch(inputs, pull, dense);
-        auto code = u.Compile("tinylamb_batch");
-        auto entry = code ? code->Lookup<Entry>("tinylamb_batch") : nullptr;
-        if (!entry) return nullptr;
-        return std::make_shared<Module>(Module{std::move(code), entry});
-      },
-      [](const Handle& m) { return m->code->ChargedBytes(); });
-  if (module_) entry_ = module_->fn;
-#endif
-  if (!entry_) inputs_.assign(inputs.begin(), inputs.end());
-}
+    : inputs_(inputs.begin(), inputs.end()), pull_(pull), dense_(dense) {}
 
 void JitBatchKernel::Run(void* frame, const Calls& calls) const noexcept {
-  if (entry_) return entry_(frame, calls.data());
   do {
     if (pull_ && (calls[kBegin](frame, 0) <= 0 || calls[kPull](frame, 0) <= 0))
       return;
