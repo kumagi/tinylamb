@@ -874,8 +874,10 @@ using Op = BytecodeOp;
 using Agg = JitStageAggKind;
 using OptK = optional<JitInt64Kernels>;
 using Clock = std::chrono::steady_clock;
+#ifdef TINYLAMB_HAS_LLVM
 constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
 constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+#endif
 constexpr int64_t kDummyDictZero = 0;
 template <typename T>
 constexpr uint64_t U64(T v) noexcept {
