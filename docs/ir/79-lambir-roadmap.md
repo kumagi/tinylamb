@@ -48,6 +48,8 @@
 
 **W0.1 の回帰修正済み**。分割走査設定は `42d9e617`、順序要求は `0954df07`。LLVM 有効の非 scale CTest は 6,902 件中 3 件スキップ、失敗 0 件。
 
+**統合後の意味検査**。`431c6408` と `43c6cba5` で Cascades v2 を取り込んだ。スキーマなしの簡約で、ゼロ除算を含む同一式の IS DISTINCT FROM と IS NOT DISTINCT FROM がそれぞれ 0 と 1 に化ける反例を [DistinctSelfComparisonKeepsOperandErrors](../../expression/rewrite_test.cpp) に固定した。`db913121` で両辺が同じ対応型の列と確認できる場合に限定した。LLVM 有効・無効で式書き換えと差分試験各 156 件を実施し、無効時の 2 件スキップを除き成功。
+
 | 項目 | 実装・検証記録 | 残る確認 |
 |---|---|---|
 | W0.2 | `b33f69fc` で共通の整数 AVG 確定処理を導入。相殺、同距離の丸め、明示 CAST、DISTINCT、2 worker の部分和、退避した窓、JIT のバッチ境界を検査。`c4321939` で退避後の移動窓と EXCLUDE CURRENT ROW を追加。`3faed917` で通常の ROWS 窓の INT64_MIN 逆更新を検証 | [78](78-verification.md) の LN-14 と C++ の対応、全呼出元の前提 |
@@ -336,6 +338,8 @@ LLVM 有効・無効で退避窓を含む PipelineP3b は各 178 件、真偽判
 **W3.3 の退避窓**。単一巨大区画の SUM・AVG で、[符号付き整数を確認した列](73-execution-contract.md) を既存の移動窓と末尾までの窓の増減処理に接続した。[LN-14](78-verification.md) と退避試験で複数行の除去と最終変換を検査する。検査のために対象区画を一度走査する。型の混在、計算式、DISTINCT、FILTER、EXCLUDE は従来の評価を使う。退避した巨大区画の MIN・MAX は、符号付き INT64 と DATE の直接列に対して [退避先の区間木](73-execution-contract.md) でフレーム全行の保持を省く。EXCLUDE の区間分割を通常窓と共有し、[全 12 通りの比較](78-verification.md) で検査する。計算式、他の型、FILTER と DISTINCT を伴う場合の拡張は残る。
 
 `f6557fa5` では ROWS・RANGE の試験を含む LLVM 有効の非 scale 全体 7,052 件中 3 件スキップ、失敗なし。GROUPS 追加後の PipelineP3b は LLVM 有効・無効とも 182 件成功。SQL・式・退避のオラクルは 119・3,978・15 回完走した。
+
+`72de1c07` の EXCLUDE 追加時は、最後の予約変更前に LLVM 有効の非 scale 全体 7,052 件中 3 件スキップ、失敗なし。SQL・式・退避のオラクルは 102・3,400・10 回。予約変更後の関連試験は LLVM 有効 220 件、無効 198 件成功。統合後の `dd2a5853` で Plan・HighProgram・PipelineP3a は LLVM 有効・無効とも 425 件成功。左ビルドの [分割と一致記録の証明](78-verification.md) は、各分割の全探索完了を仮定する。
 
 ### Wave 4　LLVM 生成、圧縮列とメモリ階層（P3b、P4d、P5a〜P5d、P6）
 
