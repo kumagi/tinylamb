@@ -93,10 +93,10 @@ ARRAY<STRUCT<order_id INT64, line_id INT64>>[
 ]
 ==
 
-# Pure inequality joins lower to O(N log N + M + K) BandJoin instead of
-# NestedLoopJoin.
+# On this tiny 4x3 inequality join, NestedLoopJoin beats BandJoin once
+# EnsureOrderedInput prices blocking sort materialization on both inputs.
 [mode=explain]
-[plan_contains=BandJoin]
+[plan_contains=NestedLoopJoin]
 [plan_not_contains=HashJoin]
 [name=pure_inequality_join_uses_nested_loop]
 SELECT c.customer_id, r.region_id
@@ -167,10 +167,10 @@ ORDER BY c.customer_id
 ARRAY<STRUCT<customer_id INT64>>[{1}, {2}, {3}, {4}]
 ==
 
-# With opt_customers already ordered by PK IndexOnlyScan, MergeSemiJoin avoids
-# both hash build and a final sort for ORDER BY c.customer_id.
+# On this 4x3 semi-join with unsorted opt_orders, SemiHashJoin (8.5) plus a
+# 2-row final BufferedSort (0.5) beats sorting opt_orders for MergeSemiJoin.
 [mode=explain]
-[plan_contains=MergeSemiJoin]
+[plan_contains=SemiHashJoin]
 [plan_not_contains=Subquery]
 [name=exists_decorrelates_to_semi_join]
 SELECT c.customer_id
