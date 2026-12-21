@@ -617,14 +617,19 @@ bool SafeExtendedScanConjunct(const Memo& memo, const Expression& expr) {
 }
 
 void CopyChildGroupAlternatives(Memo& memo, GroupId dest, GroupId src) {
+  if (src == dest || src >= memo.GroupCount() || dest >= memo.GroupCount()) {
+    return;
+  }
   const Group& sg = memo.Get(src);
   bool merged = !sg.filter;
-  if (src != dest && sg.filter && memo.Get(dest).relations.size() == 1) {
+  if (sg.filter && memo.Get(dest).relations.size() == 1) {
     InheritBranchLocal(memo, dest, src);
     merged = memo.MergeScanFilter(dest, sg.filter);
   }
-  for (const LE& c : sg.expressions) {
-    if ((c.operation != Op::kScan || merged) && !Has(c.children, dest)) {
+  const std::vector<LE> cands = sg.expressions;
+  for (const LE& c : cands) {
+    if ((!OneOf(c.operation, Op::kScan, Op::kDerivedPlan) || merged) &&
+        !Has(c.children, dest)) {
       memo.AddExpression(dest, c);
     }
   }

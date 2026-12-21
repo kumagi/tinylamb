@@ -160,6 +160,7 @@ struct LogicalProperties {
   [[nodiscard]] bool IsNotNull(const std::string& column) const;
   [[nodiscard]] bool AreEqual(const std::string& col_a,
                               const std::string& col_b) const;
+  bool operator==(const LogicalProperties&) const = default;
 };
 
 struct Group {
@@ -336,6 +337,7 @@ class Memo {
   [[nodiscard]] Expression JoinConditionFor(const Group& left,
                                             const Group& right) const;
   void DeriveLogicalProperties(GroupId group);
+  void EnsureLogicalProperties(GroupId group);
 
  private:
   void RefreshLogicalProperties();
@@ -346,6 +348,7 @@ class Memo {
   std::deque<Group> groups_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
+  uint64_t aux_relation_mask_{0};
   std::vector<Expression> conjuncts_;
   std::vector<uint64_t> conjunct_masks_;
   std::vector<uint8_t> conjunct_root_only_;

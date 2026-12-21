@@ -472,6 +472,47 @@ void Memo::InvalidateLogicalPropertyDependents(GroupId g) {
   }
 }
 
+void Memo::EnsureLogicalProperties(GroupId root) {
+  if (root >= groups_.size() || !groups_[root].logical_properties_stale) {
+    return;
+  }
+  std::unordered_map<GroupId, uint8_t> state;
+  std::vector<std::pair<GroupId, bool>> st{{root, false}};
+  while (!st.empty()) {
+    const auto [g, queued] = st.back();
+    if (g >= groups_.size() || !groups_[g].logical_properties_stale) {
+      st.pop_back();
+      continue;
+    }
+    uint8_t& s = state[g];
+    if (s == 2) {
+      st.pop_back();
+      continue;
+    }
+    if (queued) {
+      DeriveLogicalProperties(g);
+      s = 2;
+      st.pop_back();
+      continue;
+    }
+    if (s == 1) {
+      st.pop_back();
+      continue;
+    }
+    s = 1;
+    st.back().second = true;
+    const auto& ex = groups_[g].expressions;
+    for (const LE& e : ex) {
+      for (GroupId c : e.children) {
+        if (c < groups_.size() && groups_[c].logical_properties_stale &&
+            !state.contains(c)) {
+          st.emplace_back(c, false);
+        }
+      }
+    }
+  }
+}
+
 void Memo::DeriveLogicalProperties(GroupId group) {
   if (group >= groups_.size()) {
     return;
@@ -484,6 +525,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   if (!rebuild && prev_cnt == grp.expressions.size()) {
     return;
   }
+  const LogicalProperties prev_props = props;
   StrSet seen_ec, seen_ck;
   if (rebuild) {
     props = LogicalProperties{};
@@ -826,7 +868,9 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   }
   grp.logical_properties_expression_count = grp.expressions.size();
   grp.logical_properties_stale = false;
-  InvalidateLogicalPropertyDependents(group);
+  if (!(props == prev_props)) {
+    InvalidateLogicalPropertyDependents(group);
+  }
 }
 
 Pattern Pattern::Any(std::string capture) {
@@ -1013,15 +1057,32 @@ bool Rule::Apply(Memo& m, GroupId g, const LE& e) const {
     if (all_bindings.empty()) {
       return false;
     }
+    // Snapshot e: transform_ may append to g.expressions and reallocate.
+    const LE expr_copy = e;
+    m.EnsureLogicalProperties(g);
+    for (GroupId c : expr_copy.children) {
+      m.EnsureLogicalProperties(c);
+    }
     for (const Bindings& b : all_bindings) {
-      transform_(b, m, g, e);
+      for (const auto& [_, cid] : b) {
+        m.EnsureLogicalProperties(cid);
+      }
+      transform_(b, m, g, expr_copy);
     }
   } else {
     Bindings b;
     if (!pattern_.Match(m, g, e, &b)) {
       return false;
     }
-    transform_(b, m, g, e);
+    const LE expr_copy = e;
+    m.EnsureLogicalProperties(g);
+    for (GroupId c : expr_copy.children) {
+      m.EnsureLogicalProperties(c);
+    }
+    for (const auto& [_, cid] : b) {
+      m.EnsureLogicalProperties(cid);
+    }
+    transform_(b, m, g, expr_copy);
   }
   return m.GroupCount() != g0 || m.ExpressionCount(g) != e0 ||
          m.Revision() != r0;
@@ -1111,11 +1172,16 @@ double EstimateEquijoinSelectivity(
   if (key_selectivities.empty()) {
     return 1.0;
   }
-  std::vector<double> ord = key_selectivities;
+  std::vector<double> ord;
+  ord.reserve(key_selectivities.size());
+  for (double s : key_selectivities) {
+    // Sanitize NaN/Inf before sorting to preserve strict weak ordering.
+    ord.push_back(std::isnan(s) ? 1.0 : std::clamp(s, 0.0, 1.0));
+  }
   rg::sort(ord);
   double sel = 1.0, w = 1.0;
   for (double s : ord) {
-    sel *= std::pow(std::clamp(s, 0.0, 1.0), w);
+    sel *= std::pow(s, w);
     w *= 0.5;
   }
   return std::clamp(sel, 0.0, 1.0);
@@ -1899,6 +1965,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
   std::optional<PlanAlternative> best_alt;
   bool any_cycle = false, any_pruned = false;
   double best_score = kInf;
+  memo_.EnsureLogicalProperties(g);
   const Group& mg = memo_.Get(g);
   for (size_t idx = 0; idx < mg.expressions.size(); ++idx) {
     const LE& e = mg.expressions[idx];

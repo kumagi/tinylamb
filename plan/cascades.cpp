@@ -1419,7 +1419,10 @@ bool Memo::JoinGraphConnected() const {
   uint64_t all = 0;
   for (const auto& [rel, idx] : relation_index_) {
     (void)rel;
-    all |= uint64_t{1} << idx;
+    const uint64_t bit = uint64_t{1} << idx;
+    if ((aux_relation_mask_ & bit) == 0) {
+      all |= bit;
+    }
   }
   return all != 0 && InducedSubgraphConnected(all);
 }
@@ -1427,7 +1430,10 @@ bool Memo::HasBinarySpanningGraph() const {
   uint64_t all = 0;
   for (const auto& [rel, idx] : relation_index_) {
     (void)rel;
-    all |= uint64_t{1} << idx;
+    const uint64_t bit = uint64_t{1} << idx;
+    if ((aux_relation_mask_ & bit) == 0) {
+      all |= bit;
+    }
   }
   if (all == 0 || std::popcount(all) <= 1) {
     return all != 0;
@@ -1542,7 +1548,9 @@ bool Memo::RegisterAuxRelation(const std::string& name) {
   if (relation_index_.size() >= 63) {
     return false;
   }
-  relation_index_.emplace(name, relation_index_.size());
+  const size_t idx = relation_index_.size();
+  relation_index_.emplace(name, idx);
+  aux_relation_mask_ |= uint64_t{1} << idx;
   return true;
 }
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
@@ -1604,7 +1612,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   } else if (OneOf(op, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin, LO::kApply,
                    LO::kRecursiveCte)) {
     const bool rcte = op == LO::kRecursiveCte;
-    if (kids.size() == 1) {
+    const bool allow_unary = rcte || op == LO::kApply;
+    if (kids.size() == 1 && allow_unary) {
       if (!rcte && kids[0] == tgt.id) {
         return bad("logical operator references its own group");
       }
@@ -1615,11 +1624,16 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     } else if (!(rcte && kids.empty())) {
       if (kids.size() != 2) {
         return bad(rcte ? "recursive cte must have at most two child groups"
-                        : "apply must have one or two child groups");
+                   : op == LO::kApply
+                       ? "apply must have one or two child groups"
+                       : "join must have two child groups");
       }
       if (!valid(kids[0]) || !valid(kids[1])) {
         return bad(rcte ? "recursive cte child group out of range"
                         : "apply child group out of range");
+      }
+      if (!rcte && (kids[0] == group || kids[1] == group)) {
+        return bad("logical operator references its own group");
       }
       if (!ChildrenPartitionGroup(groups_[kids[0]], groups_[kids[1]], tgt) &&
           (!rcte || tgt.tag.empty())) {
@@ -1633,6 +1647,9 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     }
     if (!valid(kids[0]) || !valid(kids[1])) {
       return bad("semi/anti join child group out of range");
+    }
+    if (kids[0] == group || kids[1] == group) {
+      return bad("logical operator references its own group");
     }
     const Group& l = groups_[kids[0]];
     const Group& r = groups_[kids[1]];
@@ -1654,6 +1671,9 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     for (GroupId c : kids) {
       if (!valid(c)) {
         return bad("set operation child group out of range");
+      }
+      if (c == group) {
+        return bad("logical operator references its own group");
       }
       exact = exact && HasExactMask(groups_[c]);
       cm |= groups_[c].relation_mask;
@@ -2624,7 +2644,8 @@ void RuleSemiLeftRotate(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   const char* pfx =
       kOuterOp == LO::kJoin ? "semi_inner_reorder_rt:" : "semi_comm_rt:";
   const Bld bld{m, g};
-  for (const LE& semi : m.Get(in_id).expressions) {
+  const std::vector<LE> semi_cands = m.Get(in_id).expressions;
+  for (const LE& semi : semi_cands) {
     if (semi.operation != LO::kSemiJoin || semi.children.size() != 2 ||
         (kCheckSafe && semi.predicate && *semi.predicate &&
          !SafeToReduceEvaluationCount(*semi.predicate))) {
@@ -2680,7 +2701,8 @@ void RulePushFilterPastSetop(const Bindings& b, Memo& m, GroupId g,
   };
   const auto touched = (*e.predicate)->TouchedColumns();
   const Bld bld{m, g};
-  for (const LE& setop : m.Get(b.at("input")).expressions) {
+  const std::vector<LE> setop_cands = m.Get(b.at("input")).expressions;
+  for (const LE& setop : setop_cands) {
     if (!IsSetOp(setop.operation)) {
       continue;
     }
@@ -2781,7 +2803,8 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
     return;
   }
   const Bld bld{m, g};
-  for (const LE& j : in.expressions) {
+  const std::vector<LE> join_cands = in.expressions;
+  for (const LE& j : join_cands) {
     if (j.operation != LO::kJoin || j.children.size() != 2 ||
         m.Get(j.children[0]).tag.starts_with("join-project-left:") ||
         m.Get(j.children[1]).tag.starts_with("join-project-right:")) {
@@ -2917,7 +2940,8 @@ void RulePushSelThroughAgg(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   if (!e.predicate || !*e.predicate) {
     return;
   }
-  for (const LE& agg : m.Get(b.at("agg")).expressions) {
+  const std::vector<LE> agg_cands = m.Get(b.at("agg")).expressions;
+  for (const LE& agg : agg_cands) {
     if (agg.operation != LO::kAggregation || agg.children.empty() ||
         agg.grouping_sets.empty() ||
         m.Get(agg.children[0]).tag.starts_with("sel-below-agg:")) {
@@ -2965,7 +2989,8 @@ void RuleMergeLimits(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   if (e.prior_limit_offset != 0 || e.with_ties) {
     return;
   }
-  for (const LE& in : m.Get(b.at("inner")).expressions) {
+  const std::vector<LE> lim_cands = m.Get(b.at("inner")).expressions;
+  for (const LE& in : lim_cands) {
     size_t off = 0;
     if (in.operation != LO::kLimit || in.children.empty() ||
         in.children[0] == g || in.prior_limit_offset != 0 || in.with_ties ||
@@ -3004,7 +3029,8 @@ void RuleSortMerge(const Bindings& b, Memo& m, GroupId g, const LE& outer) {
     }
     return true;
   };
-  for (const LE& in : m.Get(b.at("inner")).expressions) {
+  const std::vector<LE> lim_cands = m.Get(b.at("inner")).expressions;
+  for (const LE& in : lim_cands) {
     if (in.operation != LO::kSort || in.children.size() != 1 ||
         in.children[0] == g ||
         in.target_list.size() != in.sort_ascending.size()) {
@@ -3028,12 +3054,11 @@ void RuleSetopEmptyIdentity(const Bindings& /*b*/, Memo& m, GroupId g,
     return;
   }
   const auto single = [&](GroupId c) {
+    if (c == g) {
+      return;
+    }
     if (OneOf(e.operation, LO::kUnionAll, LO::kExceptAll)) {
-      for (const LE& alt : m.Get(c).expressions) {
-        if (!Has(alt.children, g)) {
-          m.AddExpression(g, alt);
-        }
-      }
+      CopyChildGroupAlternatives(m, g, c);
     } else {
       m.AddExpression(g, MakeUnary(LO::kDistinct, c));
     }
@@ -3126,7 +3151,8 @@ void RulePushFilterThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
 
 void RuleDistinctOverGroupBy(const Bindings& b, Memo& m, GroupId g,
                              const LE& /*e*/) {
-  for (const LE& agg : m.Get(b.at("agg")).expressions) {
+  const std::vector<LE> agg_cands = m.Get(b.at("agg")).expressions;
+  for (const LE& agg : agg_cands) {
     const auto& keys =
         agg.grouping_sets.empty() ? agg.partition_by : agg.grouping_sets;
     if (agg.operation != LO::kAggregation || Has(agg.children, g) ||
@@ -3161,7 +3187,8 @@ void RulePushProjThroughAgg(const Bindings& b, Memo& m, GroupId g,
                   [](const NE& t) { return IsCol(t.expression); })) {
     return;
   }
-  for (const LE& agg : m.Get(aid).expressions) {
+  const std::vector<LE> agg_cands = m.Get(aid).expressions;
+  for (const LE& agg : agg_cands) {
     if (agg.operation != LO::kAggregation || agg.children.empty() ||
         OneOf(agg.children[0], aid, g) ||
         m.Get(agg.children[0]).tag.starts_with("proj_below_agg:")) {
@@ -3207,7 +3234,7 @@ void RulePushProjThroughAgg(const Bindings& b, Memo& m, GroupId g,
     const GroupId na = m.EnsureDerivedGroup(rels, tag + "|agg");
     InheritBranchLocal(m, pb, g);
     InheritBranchLocal(m, na, g);
-    if (!OneOf(pb, ac, g) && !OneOf(na, aid, g)) {
+    if (!OneOf(pb, ac, aid, g) && !OneOf(na, aid, g)) {
       m.AddExpression(pb, MakeProj(ac, std::move(below)));
       m.AddExpression(na, LE{.operation = LO::kAggregation,
                              .children = {pb},
@@ -3273,7 +3300,8 @@ void RuleElimSortUnderAgg(const Bindings& b, Memo& m, GroupId g, const LE& e) {
       })) {
     return;
   }
-  for (const LE& in : m.Get(b.at("inner")).expressions) {
+  const std::vector<LE> lim_cands = m.Get(b.at("inner")).expressions;
+  for (const LE& in : lim_cands) {
     if (in.operation == LO::kSort && !in.children.empty() &&
         in.children[0] != g) {
       m.AddExpression(g, LE{.operation = LO::kAggregation,
