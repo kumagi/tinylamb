@@ -340,11 +340,25 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
           ? NotComparisonFreeRules()
           : ExpressionRuleSet::Default());
   rewriter.set_schema(&schema);
-  StatusOr<Expr> folded_or = rewriter.TryRewrite(predicate);
+  StatusOr<Expr> folded_or =
+      rewriter.TryRewrite(predicate, RewriteContext::kPredicate);
   if (!folded_or.HasValue()) {
     return std::nullopt;
   }
   Expr folded = folded_or.MoveValue();
+  // A predicate-only SARGable rule (e.g. LIKE prefix envelope) can expand a
+  // single binary comparison into a conjunction that SimpleComparePredicate
+  // cannot hold; retry in kValue so folding still runs while keeping the single
+  // comparison intact (upstream optimizer splits conjunctions before scanning).
+  if (folded && folded->Type() == TT::kBinaryExp &&
+      folded->AsBinaryExpression().Op() == BO::kAnd &&
+      predicate->AsBinaryExpression().Op() != BO::kAnd) {
+    folded_or = rewriter.TryRewrite(predicate, RewriteContext::kValue);
+    if (!folded_or.HasValue()) {
+      return std::nullopt;
+    }
+    folded = folded_or.MoveValue();
+  }
   if (!folded || folded->Type() != TT::kBinaryExp) {
     return std::nullopt;
   }

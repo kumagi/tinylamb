@@ -347,27 +347,9 @@ bool TypesComparable(const Expression& left, const Expression& right,
   return l == r || (IsNumericTag(l) && IsNumericTag(r));
 }
 
-const ExpressionRuleSet& BytecodeMirrorValueRules() {
-  static const ExpressionRuleSet rules = [] {
-    ExpressionRuleSet r = ExpressionRuleSet::Default();
-    r.Remove("inner_join_not_null_inference");
-    for (const char* name :
-         {"boolean_identity", "double_negation", "de_morgan",
-          "xor_boolean_identity", "xor_to_or_and_not", "and_idempotent",
-          "or_idempotent", "absorption_and", "absorption_or",
-          "absorption_and_reversed", "absorption_or_reversed",
-          "factor_or_common_and", "identity_add_zero", "identity_subtract_zero",
-          "identity_multiply_one", "identity_divide_one"}) {
-      r.Remove(name);
-    }
-    return r;
-  }();
-  return rules;
-}
-
 Expression RewriteForBytecodeOracle(const Expression& exp,
                                     const Schema& schema) {
-  ExpressionRewriter rewriter(BytecodeMirrorValueRules());
+  ExpressionRewriter rewriter(ExpressionRuleSet::DefaultValueContext());
   rewriter.set_schema(&schema);
   StatusOr<Expression> folded_or = rewriter.TryRewrite(exp);
   if (!folded_or.HasValue() || !folded_or.Value()) {
