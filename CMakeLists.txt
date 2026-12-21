@@ -694,6 +694,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/selection_plan.cpp
         plan/product_plan.cpp
         plan/optimizer.cpp
+        plan/normalize/decorrelate.cpp
         plan/normalize/logical_tree.cpp
         plan/normalize/rbo_passes.cpp
         plan/cascades.cpp
@@ -1561,6 +1562,7 @@ add_simple_test(executor/multi_index_covering_scan_test.cpp)
 
 add_simple_test(executor/late_materialization_join_test.cpp)
 add_simple_test(plan/cascades_rules_coverage_test.cpp)
+add_simple_test(plan/normalize/decorrelate_test.cpp)
 add_simple_test(type/interval_test.cpp)
 add_simple_test(transaction/transaction_coverage_test.cpp)
 add_simple_test(expression/expr_extra_test.cpp)
