@@ -2208,7 +2208,8 @@ bool BranchesProvablyDisjoint(const std::vector<Exprs>& l_branches,
         }
         const Collation coll =
             CollationOf(sc.GetColumn(ToSz(oa)).GetCollation());
-        if (CompareUnderCollation(va, vb, coll) != 0) {
+        if (va.Collation() == 0 && vb.Collation() == 0 &&
+            CompareUnderCollation(va, vb, coll) != 0) {
           return true;
         }
       }
