@@ -16529,5 +16529,37 @@ TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
     EXPECT_EQ(nulls, std::vector<bool>(2, false));
   }
 }
+
+TEST(HighProgramTest, RebindProjectionDoesNotCopyStaleFusedStageProgram) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  auto source = std::make_shared<FullScanPlan>(nullptr, schema);
+  const auto key = ColumnValueExp("t.k");
+  const auto zero = ConstantValueExp(Value(int64_t{0}));
+  auto filter = std::make_shared<SelectionPlan>(
+      source, BinaryExpressionExp(key, BinaryOperation::kGreaterThan, zero),
+      source->GetStats());
+  std::vector<NamedExpression> columns{
+      {"a", BinaryExpressionExp(key, BinaryOperation::kSubtract, zero)},
+      {"s", ColumnValueExp("t.s")},
+      {"b", BinaryExpressionExp(key, BinaryOperation::kMultiply, key)}};
+
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& map_op = high.Instructions().back();
+  const auto stage = map_op.ProjectionStage();
+  ASSERT_TRUE(stage && stage->HasFusedFilter());
+
+  auto same = map_op.RebindProjection(columns, schema);
+  ASSERT_TRUE(same);
+  EXPECT_TRUE(same->HasFusedFilter());
+
+  std::vector<NamedExpression> narrowed{columns[0], columns[1]};
+  auto rebound = map_op.RebindProjection(narrowed, schema);
+  ASSERT_TRUE(rebound);
+  EXPECT_FALSE(rebound->HasFusedFilter());
+  EXPECT_EQ(rebound->items.size(), 1U);
+  EXPECT_EQ(rebound->stage_program.output_slots.size(), 1U);
+}
 }  // namespace
 }  // namespace tinylamb

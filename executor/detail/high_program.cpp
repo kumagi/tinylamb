@@ -4552,7 +4552,14 @@ LambStage::Project LambOp::RebindProjection(
   if (!stage || retained.empty()) return stage;
   auto bound = MatchProjection(retained, input);
   if (bound.items.empty()) return {};
-  if (stage->HasFusedFilter()) bound.stage_program = stage->stage_program;
+  if (stage->HasFusedFilter()) {
+    if (bound.items == stage->items &&
+        bound.result_slots == stage->result_slots) {
+      bound.stage_program = stage->stage_program;
+    } else {
+      bound.stage_program = bound.BuildStageProgram();
+    }
+  }
   return std::make_shared<LambProjectionStage>(std::move(bound));
 }
 
