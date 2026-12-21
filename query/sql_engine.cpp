@@ -3428,16 +3428,23 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
     if (n > 0) {
       // Standard non-RETURNING DML emits a single 2-column summary row
       // ("<Op> Rows", int64_count). RETURNING emits the actual affected rows.
+      bool is_summary_row = false;
       if (batches_seen_ == 0 && n == 1 && dst != nullptr &&
           dst->ColumnCount() == 2 &&
           dst->ColumnAt(0).Type() == ValueType::kVarChar &&
           dst->ColumnAt(1).Type() == ValueType::kInt64) {
-        const Value v = dst->ColumnAt(1).ValueAt(0);
-        if (!v.IsNull() && v.type == ValueType::kInt64 &&
-            v.value.int_value > 0) {
-          mutated_rows_ += static_cast<uint64_t>(v.value.int_value);
+        const Value label = dst->ColumnAt(0).ValueAt(0);
+        if (!label.IsNull() && label.type == ValueType::kVarChar &&
+            label.AsStringView().ends_with(" Rows")) {
+          is_summary_row = true;
+          const Value v = dst->ColumnAt(1).ValueAt(0);
+          if (!v.IsNull() && v.type == ValueType::kInt64 &&
+              v.value.int_value > 0) {
+            mutated_rows_ += static_cast<uint64_t>(v.value.int_value);
+          }
         }
-      } else {
+      }
+      if (!is_summary_row) {
         mutated_rows_ += n;
       }
       ++batches_seen_;
@@ -3479,7 +3486,8 @@ StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
-        std::move(res.Value()), database_, &ctx, last_dml_table_));
+        std::move(res.Value()), database_, &ctx,
+        AsciiToLower(last_dml_table_)));
   }
   return res;
 }
@@ -3487,6 +3495,19 @@ StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
 StatusOr<Executor> SqlEngine::PrepareParameterized(
     TxnCtx& ctx, string_view sql_with_dollar_params,
     const vector<Value>& parameters) {
+  auto wrap_dml = [&](StatusOr<Executor> res) -> StatusOr<Executor> {
+    if (res.HasValue() && database_ != nullptr && !last_dml_table_.empty() &&
+        last_statement_type_.has_value() &&
+        (*last_statement_type_ == StatementType::kInsert ||
+         *last_statement_type_ == StatementType::kUpdate ||
+         *last_statement_type_ == StatementType::kDelete ||
+         *last_statement_type_ == StatementType::kMerge)) {
+      return Executor(make_shared<DmlFreshnessTrackerExecutor>(
+          std::move(res.Value()), database_, &ctx,
+          AsciiToLower(last_dml_table_)));
+    }
+    return res;
+  };
   ResetPrepareMeta(last_error_, last_dml_table_, last_parse_input_offset_,
                    last_parse_failure_retryable_, last_statement_type_,
                    last_query_is_literal_constant_, result_column_names_,
@@ -3505,7 +3526,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                       .templatable = true},
         .bind_parsed_literals = rebind};
     on_ready();
-    return PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg);
+    return wrap_dml(PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg));
   };
   const string types_sig = ParamTypesSignature(parameters);
   auto& spec_cache = ThreadParameterizedSpecCache();
@@ -3523,7 +3544,8 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
     expanded.templatable = false;
   }
   if (!expanded.templatable) {
-    return PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true);
+    return wrap_dml(
+        PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true));
   }
   AppendTemplateFingerprintSuffixes(
       expanded.parse_sql, true, for_update_wait_mode_, &expanded.fingerprint);
