@@ -280,6 +280,28 @@ uint64_t HashFullValue(const Value& value,
       return SplitMix64Finalizer(
           HashCombine64(0x4441544500000001ULL,
                         SplitMix64Finalizer(U64(value.value.int_value))));
+    case ValueType::kTime:
+      return SplitMix64Finalizer(
+          HashCombine64(0x54494D4500000001ULL,
+                        SplitMix64Finalizer(U64(value.value.int_value))));
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const uint64_t tag = value.type == ValueType::kTimestamp
+                               ? 0x5453545000000001ULL
+                               : 0x4454494D00000001ULL;
+      const TimestampValue ts = value.value.timestamp_value;
+      uint64_t h = HashCombine64(tag, SplitMix64Finalizer(U64(ts.seconds)));
+      h = HashCombine64(h, SplitMix64Finalizer(U64(ts.nanos)));
+      return SplitMix64Finalizer(h);
+    }
+    case ValueType::kInterval: {
+      const IntervalValue& iv = value.AsInterval();
+      uint64_t h = 0x494E545600000001ULL;
+      h = HashCombine64(h, SplitMix64Finalizer(U64(iv.months)));
+      h = HashCombine64(h, SplitMix64Finalizer(U64(iv.days)));
+      h = HashCombine64(h, SplitMix64Finalizer(U64(iv.nanos)));
+      return SplitMix64Finalizer(h);
+    }
     case ValueType::kDouble: {
       const double d = value.value.double_value;
       uint64_t bits = 0;
@@ -350,7 +372,11 @@ uint64_t ValueWidthBytes(const Value& value) {
     case ValueType::kBytes:
       return value.value.varchar_value.size();
     case ValueType::kNumeric:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
       return 16;
+    case ValueType::kInterval:
+      return sizeof(IntervalValue);
     case ValueType::kArray:
     case ValueType::kStruct:
       return value.Size();
@@ -1398,7 +1424,8 @@ class ColumnCollector {
     if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
       return v.value.varchar_value.size() + 32;
     }
-    if (v.type == ValueType::kArray || v.type == ValueType::kStruct) {
+    if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
+        v.type == ValueType::kInterval) {
       return v.owned_data.RetainedHeapBytes();
     }
     return 0;
@@ -1417,7 +1444,11 @@ class ColumnCollector {
     auto& buf = Lowest ? lowest_ : highest_;
     if (buf.size() == kBoundaryValueCount &&
         (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
-         value.type == ValueType::kDate || value.type == ValueType::kNumeric)) {
+         value.type == ValueType::kDate || value.type == ValueType::kNumeric ||
+         value.type == ValueType::kTime ||
+         value.type == ValueType::kTimestamp ||
+         value.type == ValueType::kDatetime ||
+         value.type == ValueType::kInterval)) {
       const bool outside = Lowest ? (CompareValue(buf.back().value, value) < 0)
                                   : (CompareValue(value, buf.back().value) < 0);
       if (outside) {
@@ -1547,7 +1578,22 @@ long double Position(const Value& value, uint8_t collation = 0,
                  ? static_cast<long double>(U64(value.value.int_value))
                  : static_cast<long double>(value.value.int_value);
     case ValueType::kDate:
+    case ValueType::kTime:
       return static_cast<long double>(value.value.int_value);
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const TimestampValue ts = value.value.timestamp_value;
+      return (static_cast<long double>(ts.seconds) * 1e9L) +
+             static_cast<long double>(ts.nanos);
+    }
+    case ValueType::kInterval: {
+      const IntervalValue& iv = value.AsInterval();
+      constexpr long double kDayNs = 86400.0L * 1e9L;
+      constexpr long double kMonthNs = 30.0L * kDayNs;
+      return (static_cast<long double>(iv.months) * kMonthNs) +
+             (static_cast<long double>(iv.days) * kDayNs) +
+             static_cast<long double>(iv.nanos);
+    }
     case ValueType::kDouble: {
       const double d = value.value.double_value;
       if (std::isnan(d)) {
@@ -1581,6 +1627,127 @@ long double Position(const Value& value, uint8_t collation = 0,
   }
 }
 
+bool ParseAsciiUint(std::string_view sv, size_t* pos, size_t min_digits,
+                    size_t max_digits, int64_t* out) noexcept {
+  const size_t start = *pos;
+  int64_t val = 0;
+  while (*pos < sv.size() && (*pos - start) < max_digits) {
+    const char ch = sv[*pos];
+    if (ch < '0' || ch > '9') {
+      break;
+    }
+    val = (val * 10) + (ch - '0');
+    ++(*pos);
+  }
+  if (*pos - start < min_digits) {
+    return false;
+  }
+  *out = val;
+  return true;
+}
+
+bool TryParseIsoTimePrefix(std::string_view sv, int64_t* nanos_out,
+                           size_t* consumed_out) noexcept {
+  size_t pos = 0;
+  int64_t hh = 0, mm = 0, ss = 0;
+  if (!ParseAsciiUint(sv, &pos, 1, 2, &hh) || pos >= sv.size() ||
+      sv[pos++] != ':' || !ParseAsciiUint(sv, &pos, 1, 2, &mm) ||
+      pos >= sv.size() || sv[pos++] != ':' ||
+      !ParseAsciiUint(sv, &pos, 1, 2, &ss) || hh > 23 || mm > 59 || ss > 59) {
+    return false;
+  }
+  int64_t frac = 0;
+  if (pos < sv.size() && sv[pos] == '.') {
+    ++pos;
+    size_t digits = 0;
+    while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
+      if (digits < 9) {
+        frac = (frac * 10) + (sv[pos] - '0');
+      }
+      ++digits;
+      ++pos;
+    }
+    if (digits == 0) {
+      return false;
+    }
+    while (digits < 9) {
+      frac *= 10;
+      ++digits;
+    }
+  }
+  const int64_t total =
+      (((hh * 3600) + (mm * 60) + ss) * int64_t{kNanosPerSecond}) + frac;
+  if (!IsValidTimeNanos(total)) {
+    return false;
+  }
+  *nanos_out = total;
+  *consumed_out = pos;
+  return true;
+}
+
+std::optional<TimestampValue> TryParseIsoTimestamp(std::string_view sv,
+                                                   bool allow_tz) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+    sv.remove_suffix(1);
+  }
+  const size_t sep = sv.find_first_of(" Tt");
+  const std::string_view date_part =
+      sep == std::string_view::npos ? sv : sv.substr(0, sep);
+  const auto days = TryParseDateDays(date_part);
+  if (!days.HasValue()) {
+    return std::nullopt;
+  }
+  int64_t sec = days.Value() * kSecondsPerDay;
+  int64_t nanos = 0;
+  if (sep != std::string_view::npos) {
+    const std::string_view rest = sv.substr(sep + 1);
+    int64_t time_ns = 0;
+    size_t used = 0;
+    if (!TryParseIsoTimePrefix(rest, &time_ns, &used)) {
+      return std::nullopt;
+    }
+    sec += time_ns / kNanosPerSecond;
+    nanos = time_ns % kNanosPerSecond;
+    std::string_view tz = rest.substr(used);
+    while (!tz.empty() && tz.front() == ' ') {
+      tz.remove_prefix(1);
+    }
+    if (!tz.empty()) {
+      if (!allow_tz) {
+        return std::nullopt;
+      }
+      if (tz == "Z" || tz == "z" || tz == "UTC" || tz == "utc") {
+        // UTC offset 0.
+      } else if (tz.front() == '+' || tz.front() == '-') {
+        const int64_t sign = tz.front() == '+' ? 1 : -1;
+        size_t p = 1;
+        int64_t tzh = 0, tzm = 0;
+        if (!ParseAsciiUint(tz, &p, 1, 2, &tzh) || tzh > 23) {
+          return std::nullopt;
+        }
+        if (p < tz.size()) {
+          if (tz[p] == ':') {
+            ++p;
+          }
+          if (!ParseAsciiUint(tz, &p, 2, 2, &tzm) || tzm > 59 ||
+              p != tz.size()) {
+            return std::nullopt;
+          }
+        }
+        sec -= sign * ((tzh * 3600) + (tzm * 60));
+      } else {
+        return std::nullopt;
+      }
+    }
+  }
+  const auto ts = TryMakeTimestamp(sec, nanos);
+  return ts.HasValue() ? std::optional<TimestampValue>(ts.Value())
+                       : std::nullopt;
+}
+
 std::optional<Value> CoerceValue(const Value& value, ValueType type) {
   if (value.IsNull()) {
     return std::nullopt;
@@ -1608,6 +1775,48 @@ std::optional<Value> CoerceValue(const Value& value, ValueType type) {
     if (auto days = TryParseDateDays(value.value.varchar_value);
         days.HasValue()) {
       return Value::DateFromDays(days.Value());
+    }
+    return std::nullopt;
+  }
+  if (type == ValueType::kTime && value.type == ValueType::kVarChar) {
+    std::string_view sv = value.value.varchar_value;
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+      sv.remove_suffix(1);
+    }
+    int64_t ns = 0;
+    size_t used = 0;
+    if (TryParseIsoTimePrefix(sv, &ns, &used) && used == sv.size()) {
+      return Value::TimeFromNanos(ns);
+    }
+    return std::nullopt;
+  }
+  if ((type == ValueType::kTimestamp || type == ValueType::kDatetime) &&
+      value.type == ValueType::kVarChar) {
+    if (auto ts = TryParseIsoTimestamp(value.value.varchar_value,
+                                       type == ValueType::kTimestamp);
+        ts.has_value()) {
+      return type == ValueType::kTimestamp ? Value::Timestamp(*ts)
+                                           : Value::Datetime(*ts);
+    }
+    return std::nullopt;
+  }
+  if (type == ValueType::kDatetime && value.type == ValueType::kDate) {
+    const int64_t days = value.value.int_value;
+    if (days >= kDateMinDays && days <= kDateMaxDays) {
+      if (auto dt = Value::TryDatetime(days * kSecondsPerDay, 0);
+          dt.HasValue()) {
+        return dt.MoveValue();
+      }
+    }
+    return std::nullopt;
+  }
+  if (type == ValueType::kInterval && value.type == ValueType::kVarChar) {
+    if (auto iv = IntervalValue::TryParse(value.value.varchar_value);
+        iv.HasValue()) {
+      return Value::Interval(iv.Value());
     }
     return std::nullopt;
   }
@@ -3399,7 +3608,8 @@ size_t EstimateValueExtraBytes(const Value& v) noexcept {
   if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
     return v.value.varchar_value.size() + 32;
   }
-  if (v.type == ValueType::kArray || v.type == ValueType::kStruct) {
+  if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
+      v.type == ValueType::kInterval) {
     return v.owned_data.RetainedHeapBytes();
   }
   return 0;
@@ -4719,7 +4929,8 @@ size_t EstimateRowMemoryBytes(const Row& row) noexcept {
   for (const Value& v : row.values_) {
     if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
       total += v.value.varchar_value.size() + 32;
-    } else if (v.type == ValueType::kArray || v.type == ValueType::kStruct) {
+    } else if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
+               v.type == ValueType::kInterval) {
       total += v.owned_data.RetainedHeapBytes();
     }
   }
@@ -6961,7 +7172,8 @@ struct StreamingStatsCollector::Impl {
         has_vector_columns = true;
         is_vector_col[i] = true;
       }
-      is_interval_col[i] = col.IsInterval();
+      is_interval_col[i] =
+          col.Type() == ValueType::kVarChar && col.IsInterval();
       collectors.emplace_back(col.Type(), 0, col.GetCollation(),
                               col.IsVector());
     }
@@ -7141,6 +7353,23 @@ void StreamingStatsCollector::AddDouble(slot_t col, double val) {
     }
     impl_->collectors[col].Add(v);
   }
+}
+
+void StreamingStatsCollector::AddTimestamp(slot_t col, TimestampValue val) {
+  if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
+    return;
+  }
+  val.reserved = 0;
+  if (!val.IsValid()) {
+    return;
+  }
+  const Value v = impl_->types[col] == ValueType::kDatetime
+                      ? Value::Datetime(val)
+                      : Value::Timestamp(val);
+  if (impl_->pending_sample_active) {
+    impl_->pending_sample_cells[col] = v;
+  }
+  impl_->collectors[col].Add(v);
 }
 
 void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {

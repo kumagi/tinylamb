@@ -432,7 +432,8 @@ bool SameIndexKey(const Index& index, const Row& left, const Row& right) {
       return false;
     }
     bool eq = false;
-    if (a.type == ValueType::kArray || a.IsInterval() || b.IsInterval()) {
+    if (a.type == ValueType::kArray ||
+        (a.type == ValueType::kVarChar && (a.IsInterval() || b.IsInterval()))) {
       eq = a.EncodeMemcomparableFormat() == b.EncodeMemcomparableFormat();
     } else if (a.type == ValueType::kDouble) {
       eq = a.value.double_value == b.value.double_value ||
@@ -1855,8 +1856,21 @@ Status Table::CheckRowConstraints(const Row& row) const {
           !IsValidUtf8Text(v.value.varchar_value)) {
         return InvArg("invalid UTF-8 string for column " + col.Name().name);
       }
+    } else if (col.Type() == ValueType::kTimestamp ||
+               col.Type() == ValueType::kDatetime) {
+      if (v.type != col.Type() || !v.value.timestamp_value.IsValid()) {
+        return InvArg("invalid temporal value for column " + col.Name().name);
+      }
+    } else if (col.Type() == ValueType::kTime) {
+      if (v.type != ValueType::kTime || !IsValidTimeNanos(v.value.int_value)) {
+        return InvArg("invalid TIME value for column " + col.Name().name);
+      }
     }
-    if (col.IsInterval() != v.IsInterval()) {
+    const bool col_is_interval =
+        col.Type() == ValueType::kInterval || col.IsInterval();
+    if (col_is_interval != v.IsInterval() ||
+        (col.Type() == ValueType::kInterval) !=
+            (v.type == ValueType::kInterval)) {
       return InvArg("INTERVAL assignment requires an explicit matching type");
     }
     if (!col.IntegerValueFits(v)) {

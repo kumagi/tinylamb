@@ -469,6 +469,7 @@ class StreamingStatsCollector {
   void AddNull(slot_t col);
   void AddInt(slot_t col, int64_t val, bool is_unsigned = false);
   void AddDouble(slot_t col, double val);
+  void AddTimestamp(slot_t col, TimestampValue val);
   void AddVarChar(slot_t col, std::string_view val);
   [[nodiscard]] uint64_t RowCount() const noexcept;
   [[nodiscard]] bool BudgetExceeded() const noexcept;

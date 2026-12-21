@@ -64,7 +64,12 @@ std::string IndexSchema::GenerateKey(const Row& row) const {
   for (const auto k : key_) {
     const Value& value = k < row.values_.size() ? row[k] : kNullValue;
     size_t bytes = value.IsNull() ? 1 : 9;
-    if (value.type == ValueType::kVarChar) {
+    if (value.type == ValueType::kTimestamp ||
+        value.type == ValueType::kDatetime) {
+      bytes = 1 + kTimestampSerializedSize;
+    } else if (value.type == ValueType::kInterval) {
+      bytes = 1 + kIntervalSerializedSize;
+    } else if (value.type == ValueType::kVarChar) {
       if (value.IsInterval()) {
         bytes = 25;
       } else {

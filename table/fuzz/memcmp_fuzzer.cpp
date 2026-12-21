@@ -54,6 +54,7 @@
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -297,7 +298,8 @@ int CompareIndexRows(const Row& a, const Row& b) {
 void AppendSortExecutableValue(const Value& v, std::string* out) {
   switch (v.type) {
     case ValueType::kInt64:
-    case ValueType::kDate: {
+    case ValueType::kDate:
+    case ValueType::kTime: {
       out->push_back(static_cast<char>(v.type));
       const uint64_t be = htobe64(static_cast<uint64_t>(v.value.int_value));
       std::array<char, 8> buf{};
@@ -306,6 +308,31 @@ void AppendSortExecutableValue(const Value& v, std::string* out) {
         buf[0] ^= static_cast<char>(0x80);
       }
       out->append(buf.data(), buf.size());
+      break;
+    }
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      out->push_back(static_cast<char>(v.type));
+      const TimestampValue ts = v.value.timestamp_value;
+      const uint64_t sec_be =
+          htobe64(static_cast<uint64_t>(ts.seconds) ^ (uint64_t{1} << 63));
+      const uint32_t ns_be = htobe32(static_cast<uint32_t>(ts.nanos));
+      std::array<char, 12> buf{};
+      std::memcpy(buf.data(), &sec_be, sizeof(sec_be));
+      std::memcpy(buf.data() + sizeof(sec_be), &ns_be, sizeof(ns_be));
+      out->append(buf.data(), buf.size());
+      break;
+    }
+    case ValueType::kInterval: {
+      out->push_back(static_cast<char>(v.type));
+      const IntervalValue& iv = v.AsInterval();
+      for (const int64_t part : {iv.months, iv.days, iv.nanos}) {
+        const uint64_t be =
+            htobe64(static_cast<uint64_t>(part) ^ (uint64_t{1} << 63));
+        std::array<char, 8> buf{};
+        std::memcpy(buf.data(), &be, buf.size());
+        out->append(buf.data(), buf.size());
+      }
       break;
     }
     case ValueType::kVarChar:
@@ -354,10 +381,6 @@ void AppendSortExecutableValue(const Value& v, std::string* out) {
       Fail("SortEncode", "Unexpected NULL in AppendSortExecutableValue");
     case ValueType::kStruct:
     case ValueType::kNumeric:
-    case ValueType::kTimestamp:
-    case ValueType::kDatetime:
-    case ValueType::kTime:
-    case ValueType::kInterval:
       Fail("SortEncode", "Type outside the reference encoder's input domain");
   }
 }
