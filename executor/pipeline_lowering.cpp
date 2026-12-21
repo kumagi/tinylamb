@@ -51,6 +51,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
+#include "expression/unary_expression.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -591,6 +592,28 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   Executor exec_;
 };
 
+bool MarkColumnIsNullAware(const LambOp& ins) noexcept {
+  return ins.Join() && ins.Join()->kind == JK::kMark &&
+         ins.schema.ColumnCount() > 0 &&
+         !ins.schema.GetColumn(ins.schema.ColumnCount() - 1).IsNotNull();
+}
+
+// Mirrors ooc_hash_join_sink.cpp ValidateMarkSingleSpec so unsupported 3VL
+// mark key shapes fall back to OocLazyCrossJoinSource instead of failing.
+bool CanHashMarkNullAware(const OocHashJoinSpec& spec) noexcept {
+  if (!spec.mark_null_aware) return true;
+  if (spec.kind != JK::kMark) return false;
+  const size_t keys = spec.left_cols.size();
+  const auto safe = [&](size_t i) {
+    return i < spec.key_null_safe.size() && spec.key_null_safe[i];
+  };
+  bool all_safe = keys > 0;
+  for (size_t i = 0; i < keys; ++i) all_safe = all_safe && safe(i);
+  const bool single_plain_key =
+      keys == 1 && !safe(0) && !spec.residual_predicate;
+  return all_safe || single_plain_key;
+}
+
 OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
                                       const Schema& right,
                                       vector<slot_t> left_slots,
@@ -604,6 +627,7 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
   spec.kind = prod.kind;
   spec.repeat = ins.Repeat();
   spec.key_null_safe = prod.null_safe;
+  spec.mark_null_aware = MarkColumnIsNullAware(ins);
   spec.semi_reduction = prod.semi_reduction;
   if (spec.semi_reduction) {
     spec.semi_reduction_max_domain_keys =
@@ -622,6 +646,10 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
   spec.build_left = prod.build_left;
+  if (spec.kind == JK::kMark || spec.kind == JK::kSingle) {
+    spec.build_left = false;
+    spec.dynamic_filter = false;
+  }
   spec.estimated_probe_rows =
       std::max<size_t>(1, spec.build_left ? prod.right_rows : prod.left_rows);
   return spec;
@@ -779,11 +807,13 @@ shared_ptr<OocCrossJoinContext> MakeCrossJoinContext(
     PipelineGraph* graph, JoinKind kind, const Schema& left_schema,
     const Schema& right_schema, const Schema& output_schema,
     Expression residual, bool prefer_bnl, const SrcPtr& right_src,
-    const OpVec& right_ops) {
-  auto create = [kind, left_schema, right_schema, output_schema, prefer_bnl](
-                    Expression residual, SrcPtr right_src, OpVec right_ops) {
+    const OpVec& right_ops, bool mark_null_aware = false) {
+  auto create = [kind, left_schema, right_schema, output_schema, prefer_bnl,
+                 mark_null_aware](Expression residual, SrcPtr right_src,
+                                  OpVec right_ops) {
     auto ctx = make_shared<OocCrossJoinContext>();
     ctx->kind = kind;
+    ctx->mark_null_aware = mark_null_aware;
     ctx->left_width = left_schema.ColumnCount();
     ctx->right_width = right_schema.ColumnCount();
     ctx->left_schema = left_schema;
@@ -2177,10 +2207,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
     };
     const auto& prod = ins.Join();
-    if (ins.HasHashBuild()) {
-      OocHashJoinSpec spec =
-          BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
-                                ins.inputs[0].keys, ins.inputs[1].keys);
+    auto emit_hash_join = [&](OocHashJoinSpec spec) -> Status {
       const bool build_left = spec.build_left;
       const bool left_only = prod->OutputsLeftOnly();
       const bool use_semi = spec.semi_reduction && left_only;
@@ -2310,6 +2337,35 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           merge_side(build_stream.scan_origin, build_left ? 0 : lw);
       }
       return Status::kSuccess;
+    };
+    const bool mark_null_aware = MarkColumnIsNullAware(ins);
+    bool fallback_mark_cross = false;
+    if (ins.HasHashBuild()) {
+      OocHashJoinSpec spec =
+          BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
+                                ins.inputs[0].keys, ins.inputs[1].keys);
+      if (CanHashMarkNullAware(spec)) {
+        return emit_hash_join(std::move(spec));
+      }
+      fallback_mark_cross = true;
+    } else if (ins.inputs.size() == 2 && !prod->lookup.has_value() &&
+               (prod->kind == JK::kSingle || prod->kind == JK::kMark) &&
+               !prod->left_keys.empty() &&
+               prod->left_keys.size() == prod->right_keys.size()) {
+      // Lift keyed kMark/kSingle off Cross/BNL forcing by routing right-built
+      // to OocHashJoin whenever keys resolve and 3VL mark constraints hold.
+      vector<slot_t> lkeys;
+      vector<slot_t> rkeys;
+      if (ResolveKeyOffsets(input_schema(), prod->left_keys, &lkeys) &&
+          ResolveKeyOffsets(input_schema(1), prod->right_keys, &rkeys)) {
+        OocHashJoinSpec spec =
+            BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
+                                  std::move(lkeys), std::move(rkeys));
+        if (CanHashMarkNullAware(spec)) {
+          return emit_hash_join(std::move(spec));
+        }
+        fallback_mark_cross = true;
+      }
     }
     const bool empty_key_cross =
         ins.inputs.size() == 2 && !prod->lookup.has_value() &&
@@ -2318,11 +2374,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         ins.inputs.size() == 2 && !prod->lookup.has_value() &&
         (ins.Join()->kind == JK::kSingle || ins.Join()->kind == JK::kMark) &&
         !prod->left_keys.empty() && !prod->right_keys.empty();
-    if (empty_key_cross || keyed_single_or_mark) {
-      if (ins.Join()->kind == JK::kNullAwareAnti && empty_key_cross) {
-        return Err(SC::kInvalidArgument,
-                   "Cross/BNL join does not support NullAwareAnti");
-      }
+    if (empty_key_cross || keyed_single_or_mark || fallback_mark_cross) {
       vector<size_t> left_layout, right_layout;
       const bool compact = output_slots && empty_key_cross &&
                            (ins.Join()->kind == JK::kInner ||
@@ -2340,13 +2392,16 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       const auto output_schema =
           compact ? SelectSchema(ins.schema, *output_slots) : ins.schema;
       Expression residual = ins.predicate;
-      if (keyed_single_or_mark) {
+      if (keyed_single_or_mark || fallback_mark_cross) {
         for (size_t i = 0; i < prod->left_keys.size(); ++i) {
           const bool ns = i < prod->null_safe.size() && prod->null_safe[i];
-          const Expression eq =
+          Expression eq =
               BinaryExpressionExp(ColumnValueExp(prod->left_keys[i]),
                                   ns ? BO::kIsNotDistinctFrom : BO::kEquals,
                                   ColumnValueExp(prod->right_keys[i]));
+          if (mark_null_aware && ns) {
+            eq = UnaryExpressionExp(std::move(eq), UnaryOperation::kIsTrue);
+          }
           residual =
               residual ? BinaryExpressionExp(eq, BO::kAnd, residual) : eq;
         }
@@ -2356,7 +2411,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       auto cross_ctx = MakeCrossJoinContext(
           graph, ins.Join()->kind, left_stream.schema, right_stream.schema,
           output_schema, std::move(residual), prefer_bnl, right_stream.source,
-          right_stream.operators);
+          right_stream.operators, mark_null_aware);
       if (ins.Join()->kind == JK::kRightOuter ||
           ins.Join()->kind == JK::kFullOuter) {
         auto build_sink = MakeState<OocCrossJoinBuildSink>(graph, cross_ctx);

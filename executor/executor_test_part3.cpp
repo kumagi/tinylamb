@@ -16,8 +16,13 @@
 
 #include <cstdlib>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "executor/executor_test.hpp"
+#include "executor/pipeline_lowering.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 
 namespace tinylamb {
 TEST_F(ExecutorTest, RelationalCorrelatedExistsKeepsSpilledRows) {
@@ -565,6 +570,242 @@ TEST_F(ExecutorTest, ProjectionCseHandlesSingleOccurrenceExpression) {
     ++count;
   }
   EXPECT_EQ(count, 10U);
+}
+
+TEST_F(ExecutorTest, PipelineLoweringKeyedMarkThreeValuedCorrelatedAndSpill) {
+  const Schema lsc(
+      "l", {Column("c", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("c", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  auto left = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{
+               Row({Value(int64_t{1}), Value(int64_t{10})}),
+               Row({Value(int64_t{1}), Value(int64_t{99})}),
+               Row({Value(int64_t{2}), Value(int64_t{99})}),
+               Row({Value(int64_t{3}), Value(int64_t{10})}),
+               Row({Value(int64_t{1}), Value()}),
+               Row({Value(int64_t{2}), Value()}),
+               Row({Value(int64_t{3}), Value()}),
+           });
+  auto right = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{
+               Row({Value(int64_t{1}), Value(int64_t{10})}),
+               Row({Value(int64_t{1}), Value()}),
+               Row({Value(int64_t{2}), Value(int64_t{20})}),
+           });
+  auto prod = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("l", "c")}, right,
+      std::vector<ColumnName>{ColumnName("r", "c")}, HashJoinMode::kInMemory,
+      JoinKind::kMark);
+  prod->SetMarkMetadata(ColumnName("l", "in_flag"), true);
+  prod->SetJoinNotes({true},
+                     BinaryExpressionExp(ColumnValueExp(ColumnName("l", "x")),
+                                         BinaryOperation::kEquals,
+                                         ColumnValueExp(ColumnName("r", "y"))));
+
+  for (const bool force_spill : {false, true}) {
+    SCOPED_TRACE(force_spill);
+    TransactionContext ctx = rs_->BeginContext();
+    auto& mb = ProcessMemoryBudget::Global();
+    mb.SetTestAlwaysSpill(force_spill);
+    auto exec_or = PipelineLowering::LowerToExecutor(prod, ctx);
+    if (!exec_or.HasValue()) {
+      mb.SetTestAlwaysSpill(false);
+      FAIL() << ToString(exec_or.GetStatus());
+    }
+    std::ostringstream explain;
+    exec_or.Value()->Dump(explain, 0);
+    EXPECT_NE(explain.str().find("HashJoin"), std::string::npos)
+        << explain.str();
+
+    const auto rows = Drain(*exec_or.Value());
+    mb.SetTestAlwaysSpill(false);
+    ASSERT_EQ(rows.size(), 7U);
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> got;
+    for (const Row& r : rows) {
+      got.emplace_back(r[0].value.int_value,
+                       r[1].IsNull() ? -1 : r[1].value.int_value,
+                       r[2].IsNull() ? -1 : r[2].value.int_value);
+    }
+    std::ranges::sort(got);
+    EXPECT_EQ(got, (std::vector<std::tuple<int64_t, int64_t, int64_t>>{
+                       {1, -1, -1},
+                       {1, 10, 1},
+                       {1, 99, -1},
+                       {2, -1, -1},
+                       {2, 99, 0},
+                       {3, -1, 0},
+                       {3, 10, 0},
+                   }));
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+}
+
+TEST_F(ExecutorTest, PipelineLoweringKeyedMarkSinglePlainAndEmptyBuild) {
+  const Schema lsc("l", {Column("x", ValueType::kInt64)});
+  const Schema rsc("r", {Column("y", ValueType::kInt64)});
+  auto left = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                            Row({Value()})});
+  auto right_empty = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  auto prod_empty = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("l", "x")}, right_empty,
+      std::vector<ColumnName>{ColumnName("r", "y")}, HashJoinMode::kInMemory,
+      JoinKind::kMark);
+  prod_empty->SetMarkMetadata(ColumnName("l", "in_flag"), true);
+
+  TransactionContext ctx = rs_->BeginContext();
+  auto exec_empty = PipelineLowering::LowerToExecutor(prod_empty, ctx);
+  ASSERT_SUCCESS(exec_empty.GetStatus());
+  const auto empty_rows = Drain(*exec_empty.Value());
+  ASSERT_EQ(empty_rows.size(), 3U);
+  for (const Row& r : empty_rows) {
+    ASSERT_FALSE(r[1].IsNull());
+    EXPECT_EQ(r[1], Value(int64_t{0}));
+  }
+
+  auto right_null = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value()})});
+  auto prod_null = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("l", "x")}, right_null,
+      std::vector<ColumnName>{ColumnName("r", "y")}, HashJoinMode::kInMemory,
+      JoinKind::kMark);
+  prod_null->SetMarkMetadata(ColumnName("l", "in_flag"), true);
+  auto exec_null = PipelineLowering::LowerToExecutor(prod_null, ctx);
+  ASSERT_SUCCESS(exec_null.GetStatus());
+  const auto null_rows = Drain(*exec_null.Value());
+  ASSERT_EQ(null_rows.size(), 3U);
+  std::vector<std::pair<int64_t, int64_t>> got;
+  for (const Row& r : null_rows) {
+    got.emplace_back(r[0].IsNull() ? -1 : r[0].value.int_value,
+                     r[1].IsNull() ? -1 : r[1].value.int_value);
+  }
+  std::ranges::sort(got);
+  EXPECT_EQ(got, (std::vector<std::pair<int64_t, int64_t>>{
+                     {-1, -1}, {1, 1}, {2, -1}}));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ExecutorTest, PipelineLoweringKeyedSingleJoinZeroOneAndTwoMatches) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto left_ok = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                            Row({Value()})});
+  auto right = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                            Row({Value(int64_t{3}), Value(int64_t{30})}),
+                            Row({Value(int64_t{3}), Value(int64_t{31})})});
+  auto prod_ok = std::make_shared<ProductPlan>(
+      left_ok, std::vector<ColumnName>{ColumnName("l", "k")}, right,
+      std::vector<ColumnName>{ColumnName("r", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kSingle);
+
+  TransactionContext ctx = rs_->BeginContext();
+  auto exec_ok = PipelineLowering::LowerToExecutor(prod_ok, ctx);
+  ASSERT_SUCCESS(exec_ok.GetStatus());
+  std::ostringstream explain;
+  exec_ok.Value()->Dump(explain, 0);
+  EXPECT_NE(explain.str().find("HashJoin"), std::string::npos) << explain.str();
+  const auto rows = Drain(*exec_ok.Value());
+  ASSERT_EQ(rows.size(), 3U);
+  std::vector<std::tuple<int64_t, int64_t, int64_t>> got;
+  for (const Row& r : rows) {
+    got.emplace_back(r[0].IsNull() ? -1 : r[0].value.int_value,
+                     r[1].IsNull() ? -1 : r[1].value.int_value,
+                     r[2].IsNull() ? -1 : r[2].value.int_value);
+  }
+  std::ranges::sort(got);
+  EXPECT_EQ(got, (std::vector<std::tuple<int64_t, int64_t, int64_t>>{
+                     {-1, -1, -1}, {1, 1, 10}, {2, -1, -1}}));
+
+  auto left_dup = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{Row({Value(int64_t{3})})});
+  auto prod_dup = std::make_shared<ProductPlan>(
+      left_dup, std::vector<ColumnName>{ColumnName("l", "k")}, right,
+      std::vector<ColumnName>{ColumnName("r", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kSingle);
+  auto exec_dup = PipelineLowering::LowerToExecutor(prod_dup, ctx);
+  ASSERT_SUCCESS(exec_dup.GetStatus());
+  Row sink;
+  while (exec_dup.Value()->Next(&sink, nullptr)) {
+  }
+  EXPECT_NE(exec_dup.Value()->GetStatus(), Status::kSuccess);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ExecutorTest, PipelineLoweringEmptyKeyNullAwareAntiUsesLazyCross) {
+  const Schema lsc("l", {Column("x", ValueType::kInt64)});
+  const Schema rsc("r", {Column("y", ValueType::kInt64)});
+  auto left = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                            Row({Value()})});
+  auto right_empty = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  auto right_vals = std::make_shared<ValuesPlan>(
+      rsc,
+      std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{3})})});
+  auto right_null = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{Row({Value(int64_t{1})}), Row({Value()})});
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "x")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "y")));
+
+  auto run = [&](const Plan& rplan) {
+    auto prod = std::make_shared<ProductPlan>(
+        left, std::vector<ColumnName>{}, rplan, std::vector<ColumnName>{},
+        HashJoinMode::kInMemory, JoinKind::kNullAwareAnti);
+    prod->SetJoinNotes({}, pred);
+    TransactionContext ctx = rs_->BeginContext();
+    auto exec_or = PipelineLowering::LowerToExecutor(prod, ctx);
+    EXPECT_EQ(exec_or.GetStatus(), Status::kSuccess);
+    const auto rows =
+        exec_or.HasValue() ? Drain(*exec_or.Value()) : std::vector<Row>{};
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+    return rows;
+  };
+
+  EXPECT_EQ(run(right_empty).size(), 3U);
+  const auto kept = run(right_vals);
+  ASSERT_EQ(kept.size(), 1U);
+  EXPECT_EQ(kept[0][0], Value(int64_t{2}));
+  EXPECT_TRUE(run(right_null).empty());
+}
+
+TEST_F(ExecutorTest, PipelineLoweringMixedMarkNullAwareFallsBackToLazyCross) {
+  const Schema lsc(
+      "l", {Column("c", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("c", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  auto left = std::make_shared<ValuesPlan>(
+      lsc, std::vector<Row>{
+               Row({Value(int64_t{1}), Value(int64_t{10})}),
+               Row({Value(int64_t{1}), Value(int64_t{99})}),
+               Row({Value(int64_t{2}), Value(int64_t{99})}),
+           });
+  auto right = std::make_shared<ValuesPlan>(
+      rsc, std::vector<Row>{
+               Row({Value(int64_t{1}), Value(int64_t{10})}),
+               Row({Value(int64_t{1}), Value()}),
+               Row({Value(int64_t{2}), Value(int64_t{20})}),
+           });
+  auto prod = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("l", "c"), ColumnName("l", "x")},
+      right,
+      std::vector<ColumnName>{ColumnName("r", "c"), ColumnName("r", "y")},
+      HashJoinMode::kInMemory, JoinKind::kMark);
+  prod->SetMarkMetadata(ColumnName("l", "in_flag"), true);
+  prod->SetJoinNotes({true, false}, nullptr);
+
+  TransactionContext ctx = rs_->BeginContext();
+  auto exec_or = PipelineLowering::LowerToExecutor(prod, ctx);
+  ASSERT_SUCCESS(exec_or.GetStatus());
+  const auto rows = Drain(*exec_or.Value());
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][2], Value(int64_t{1}));
+  EXPECT_TRUE(rows[1][2].IsNull());
+  EXPECT_EQ(rows[2][2], Value(int64_t{0}));
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb
