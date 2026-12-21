@@ -6525,7 +6525,7 @@ TEST(CascadesTest, GroupCardinalityUnifiesSemiBandJoinOrderAndScan) {
                                   ColumnValueExp(ColumnName("b", "k")))});
     ImplementationRuleSet ir = DefaultImplementationRules();
     EXPECT_TRUE(ir.Remove(drop_rule));
-    (void)ir.Remove("batch_nested_loop_semi");
+    (void)ir.Remove("semi_nested_loop");
     RuleContext ctx;
     ctx.tables = {{"a", ta}, {"b", tb}};
     ctx.statistics = {{"a", sta}, {"b", stb}};
@@ -6560,9 +6560,8 @@ TEST(CascadesTest, GroupCardinalityUnifiesSemiBandJoinOrderAndScan) {
     SearchEngine search(std::move(memo), empty_rules);
     return search.Optimize(bg, PhysicalProperties{}, ir, ctx);
   };
-  const auto band_only = run_band({"nested_loop_join", "batch_nested_loop"});
-  const auto nl_only = run_band({"band_join", "batch_nested_loop"});
-  const auto bnl_only = run_band({"band_join", "nested_loop_join"});
+  const auto band_only = run_band({"nested_loop_join"});
+  const auto nl_only = run_band({"band_join"});
 
   // 3. (A ⋈ B) ⋈ C vs A ⋈ (B ⋈ C) in opposite insertion orders and with
   //    every alternative in the same group forced to observe one group_rows.
@@ -6663,9 +6662,8 @@ TEST(CascadesTest, GroupCardinalityUnifiesSemiBandJoinOrderAndScan) {
 
   ASSERT_TRUE(hash_semi && merge_semi);
   EXPECT_DOUBLE_EQ(hash_semi->estimated_rows, merge_semi->estimated_rows);
-  ASSERT_TRUE(band_only && nl_only && bnl_only);
+  ASSERT_TRUE(band_only && nl_only);
   EXPECT_DOUBLE_EQ(band_only->estimated_rows, nl_only->estimated_rows);
-  EXPECT_DOUBLE_EQ(band_only->estimated_rows, bnl_only->estimated_rows);
   ASSERT_TRUE(assoc_ld && assoc_rd);
   EXPECT_DOUBLE_EQ(assoc_ld->estimated_rows, assoc_rd->estimated_rows);
   ASSERT_GE(seen_ld.size(), 2U);

@@ -718,12 +718,11 @@ TEST_F(OptimizerTest, BatchNestedLoopExecutesNonEquiInnerJoin) {
         {NamedExpression("c1"), NamedExpression("d1")}};
   };
   {
-    // Act: disable the tuple nested loop so the blocked executor must win.
+    // Act: disable band_join so the unified nested_loop_join (blocked) wins.
     QueryData q = query();
     TransactionContext context = rs_->BeginContext();
     ASSERT_SUCCESS(q.Rewrite(context));
     OptimizerOptions options = OptimizerOptions::Default();
-    options.disabled_implementation_rules.insert("nested_loop_join");
     options.disabled_implementation_rules.insert("band_join");
     const auto plan_or = Optimizer::Optimize(q, context, options);
     ASSERT_EQ(plan_or.GetStatus(), Status::kSuccess);
@@ -770,14 +769,13 @@ TEST_F(OptimizerTest, BatchNestedLoopExecutesNonEquiInnerJoin) {
 }
 
 TEST_F(OptimizerTest, BatchNestedLoopGateKeepsEquiJoins) {
-  // Arrange: with hash/merge/index/tuple-loop all disabled, an equi join
-  // must fail to plan (the batch gate refuses equi pairs) while a non-equi
-  // join still plans through the blocked executor.
+  // Arrange: with hash/merge/index/band all disabled, an equi join must fail
+  // to plan (nested_loop_join refuses equi pairs) while a non-equi join still
+  // plans through the blocked executor.
   OptimizerOptions options = OptimizerOptions::Default();
   options.disabled_implementation_rules.insert("hash_join");
   options.disabled_implementation_rules.insert("merge_join");
   options.disabled_implementation_rules.insert("index_join");
-  options.disabled_implementation_rules.insert("nested_loop_join");
   options.disabled_implementation_rules.insert("band_join");
   {
     QueryData query{

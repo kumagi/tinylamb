@@ -1867,12 +1867,12 @@ TEST_F(OptimizerTest, DynamicFilterMarkerEngagesOnAProbeHeavyShape) {
     return std::nullopt;
   };
 
-  // children[1] is the annotated probe, so the build is children[0]: the small
-  // relation when the first shape is used, the large one otherwise.
+  // Dynamic-filter probe eligibility is symmetric: whichever side is small
+  // becomes the build side and filters the larger scan probe.
   EXPECT_EQ(marker_for(/*left_rows=*/5.0, /*right_rows=*/40000.0),
             std::optional<bool>(true));
   EXPECT_EQ(marker_for(/*left_rows=*/40000.0, /*right_rows=*/5.0),
-            std::nullopt);
+            std::optional<bool>(false));
   // Same orientation, both sides the same size: no shape is profitable enough.
   EXPECT_EQ(marker_for(/*left_rows=*/100.0, /*right_rows=*/200.0),
             std::nullopt);
@@ -2161,7 +2161,7 @@ TEST_F(OptimizerTest, OuterJoinRuleAddsMergeJoinAlternative) {
 
   const cascades::ImplementationRule* rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "outer_hash_join") {
+    if (candidate.Name() == "outer_merge_join") {
       rule = &candidate;
       break;
     }
@@ -2831,45 +2831,22 @@ TEST_F(OptimizerTest, DynamicFilterHonorsActualBuildSideMemoryBudget) {
   const auto probe_spills = apply_with_budget(size_t{64} << 10);
   const auto build_spills = apply_with_budget(size_t{256});
 
-  const cascades::PlanAlternative* fit_in_memory = nullptr;
-  const cascades::PlanAlternative* fit_hybrid = nullptr;
-  for (const auto& alt : probe_spills) {
-    const auto* product = dynamic_cast<const ProductPlan*>(alt.plan.get());
-    ASSERT_NE(product, nullptr);
-    if (product->GetHashJoinMode() == HashJoinMode::kInMemory) {
-      fit_in_memory = &alt;
-    } else if (product->GetHashJoinMode() == HashJoinMode::kHybrid) {
-      fit_hybrid = &alt;
-    }
-  }
-  ASSERT_NE(fit_in_memory, nullptr);
-  ASSERT_NE(fit_hybrid, nullptr);
+  ASSERT_EQ(probe_spills.size(), 1U);
   const auto* fit_product =
-      dynamic_cast<const ProductPlan*>(fit_in_memory->plan.get());
+      dynamic_cast<const ProductPlan*>(probe_spills.front().plan.get());
   ASSERT_NE(fit_product, nullptr);
+  EXPECT_EQ(fit_product->GetHashJoinMode(), HashJoinMode::kInMemory);
   EXPECT_TRUE(fit_product->PrefersDynamicFilter());
   EXPECT_TRUE(fit_product->DynamicFilterBuildsLeft());
-  EXPECT_LT(fit_in_memory->local_cost, 5.0 + 40000.0);
-  EXPECT_LT(fit_in_memory->local_cost, fit_hybrid->local_cost);
+  EXPECT_LT(probe_spills.front().local_cost, 5.0 + 40000.0);
 
-  const cascades::PlanAlternative* spill_in_memory = nullptr;
-  const cascades::PlanAlternative* spill_hybrid = nullptr;
-  for (const auto& alt : build_spills) {
-    const auto* product = dynamic_cast<const ProductPlan*>(alt.plan.get());
-    ASSERT_NE(product, nullptr);
-    if (product->GetHashJoinMode() == HashJoinMode::kInMemory) {
-      spill_in_memory = &alt;
-    } else if (product->GetHashJoinMode() == HashJoinMode::kHybrid) {
-      spill_hybrid = &alt;
-    }
-  }
-  ASSERT_NE(spill_in_memory, nullptr);
-  ASSERT_NE(spill_hybrid, nullptr);
+  ASSERT_EQ(build_spills.size(), 1U);
   const auto* spill_product =
-      dynamic_cast<const ProductPlan*>(spill_in_memory->plan.get());
+      dynamic_cast<const ProductPlan*>(build_spills.front().plan.get());
   ASSERT_NE(spill_product, nullptr);
+  EXPECT_EQ(spill_product->GetHashJoinMode(), HashJoinMode::kHybrid);
   EXPECT_FALSE(spill_product->PrefersDynamicFilter());
-  EXPECT_GT(spill_in_memory->local_cost, spill_hybrid->local_cost);
+  EXPECT_GT(build_spills.front().local_cost, 5.0 + 40000.0);
   ASSERT_SUCCESS(context.PreCommit());
 }
 
