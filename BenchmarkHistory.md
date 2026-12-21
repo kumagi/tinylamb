@@ -74,6 +74,22 @@ Four of the six 8T wins had disjoint sample ranges. Q19 and Q7 accounted
 for the two largest gaps at both thread counts. The shared host and
 overlapping fuzz runs limit comparisons across revisions.
 
+### LambIR BOOL conversion and worker binding checks
+
+At `8aea85dd` the same native TPC-H SF1 protocol matched 22 nonempty
+answers on both runs with DuckDB 1.5.5. Both runs used the LLVM binary
+with SHA-256 prefix `5eea2ad13312`. Selection JIT batches totaled
+15,291 / 15,241, projection JIT batches 99 / 99 and spill bytes 0 / 0.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2956.57 | 2960.61 | 1579.23 | 1/22 | 2.022 | 1.794 | 3.414 | 2.177 |
+| 8 | 521.35 | 525.53 | 368.00 | 5/22 | 1.407 | 1.403 | 2.812 | 1.497 |
+
+The 8T median winner changed on Q13. TinyLamb measured 26.947 ms and
+DuckDB 26.896 ms with overlapping sample ranges. The number of 8T wins
+with disjoint sample ranges remained four. Shared-host timing is indicative.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
