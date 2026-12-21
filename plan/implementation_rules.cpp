@@ -46,6 +46,7 @@
 #include "merge_join_plan.hpp"
 #include "minmax_index_plan.hpp"
 #include "multi_index_covering_scan_plan.hpp"
+#include "plan/cascades_rules_internal.hpp"
 #include "plan/derived_input_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/query_data.hpp"
@@ -1962,6 +1963,469 @@ double CrossTableResidualSelectivity(const BP& left, const BP& right,
   return 0.25;
 }
 
+double CrossTableResidualSelectivity(const BP& left, const BP& right,
+                                     const Expr& conj, int depth);
+
+struct AppliedFilter {
+  Expr expr;
+  const TS* pre_stats{nullptr};
+  const Schema* pre_schema{nullptr};
+};
+
+void CollectAppliedFilterConjuncts(
+    const Plan& plan, std::vector<AppliedFilter>* out,
+    int depth = 0) {  // NOLINT(misc-no-recursion)
+  if (!plan || depth > 32) {
+    return;
+  }
+  switch (plan->NodeKind()) {
+    case PlanKind::kSelection: {
+      const auto& sel = static_cast<const SelectionPlan&>(*plan);
+      if (sel.Predicate()) {
+        const TS* pre_stats = sel.Src() ? &sel.Src()->GetStats() : nullptr;
+        const Schema* pre_schema =
+            sel.Src() ? &sel.Src()->GetSchema() : nullptr;
+        for (const Expr& c : SplitConjuncts(sel.Predicate())) {
+          if (c) {
+            out->push_back(AppliedFilter{
+                .expr = c, .pre_stats = pre_stats, .pre_schema = pre_schema});
+          }
+        }
+      }
+      CollectAppliedFilterConjuncts(sel.Src(), out, depth + 1);
+      return;
+    }
+    case PlanKind::kIndexScan: {
+      const auto& idx = static_cast<const IndexScanPlan&>(*plan);
+      if (idx.ScanPredicate()) {
+        for (const Expr& c : SplitConjuncts(idx.ScanPredicate())) {
+          if (c) {
+            out->push_back(AppliedFilter{.expr = c});
+          }
+        }
+      }
+      return;
+    }
+    case PlanKind::kIndexOnlyScan: {
+      const auto& idx = static_cast<const IndexOnlyScanPlan&>(*plan);
+      if (idx.ScanPredicate()) {
+        for (const Expr& c : SplitConjuncts(idx.ScanPredicate())) {
+          if (c) {
+            out->push_back(AppliedFilter{.expr = c});
+          }
+        }
+      }
+      return;
+    }
+    case PlanKind::kProjection: {
+      const auto& proj = static_cast<const ProjectionPlan&>(*plan);
+      CollectAppliedFilterConjuncts(proj.GetSource(), out, depth + 1);
+      return;
+    }
+    case PlanKind::kProduct: {
+      const auto& p = static_cast<const ProductPlan&>(*plan);
+      const JK k = p.Kind();
+      if (k == JK::kInner || k == JK::kSemi || k == JK::kAnti ||
+          k == JK::kNullAwareAnti || k == JK::kLeftOuter) {
+        CollectAppliedFilterConjuncts(p.Left(), out, depth + 1);
+      }
+      if (k == JK::kInner || k == JK::kRightOuter) {
+        CollectAppliedFilterConjuncts(p.Right(), out, depth + 1);
+      }
+      return;
+    }
+    case PlanKind::kMergeJoin: {
+      const auto& m = static_cast<const MergeJoinPlan&>(*plan);
+      const JK k = m.Kind();
+      if (k == JK::kInner || k == JK::kSemi || k == JK::kAnti ||
+          k == JK::kNullAwareAnti || k == JK::kLeftOuter) {
+        CollectAppliedFilterConjuncts(m.Left(), out, depth + 1);
+      }
+      if (k == JK::kInner || k == JK::kRightOuter) {
+        CollectAppliedFilterConjuncts(m.Right(), out, depth + 1);
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+bool MatchColConstEq(const Expr& e, const Schema& sc, int* col_off,
+                     Value* val) {
+  if (!e || e->Type() != TT::kBinaryExp ||
+      e->AsBinaryExpression().Op() != BO::kEquals) {
+    return false;
+  }
+  const auto& b = e->AsBinaryExpression();
+  const auto extract = [&](const Expr& c_expr, const Expr& v_expr) {
+    if (!c_expr || c_expr->Type() != TT::kColumnValue || !v_expr ||
+        v_expr->Type() != TT::kConstantValue || ContainsParameterSlot(v_expr)) {
+      return false;
+    }
+    const int off = sc.Offset(c_expr->AsColumnValue().GetColumnName());
+    if (off < 0) {
+      return false;
+    }
+    const Value& v = v_expr->AsConstantValue().GetValue();
+    if (v.IsNull()) {
+      return false;
+    }
+    *col_off = off;
+    *val = v;
+    return true;
+  };
+  return extract(b.Left(), b.Right()) || extract(b.Right(), b.Left());
+}
+
+bool ExtractOrEqValues(const Expr& e, const Schema& sc, int* col_off_out,
+                       std::unordered_set<std::string>* vals_out) {
+  int col_off = -1;
+  vals_out->clear();
+  for (const Expr& d : relational_detail::SplitDisjuncts(e)) {
+    int cur = -1;
+    Value v;
+    if (!MatchColConstEq(d, sc, &cur, &v) || (col_off >= 0 && cur != col_off)) {
+      return false;
+    }
+    col_off = cur;
+    vals_out->insert(
+        cascades::rule_detail::ExpressionIdentity(ConstantValueExp(v)));
+  }
+  if (col_off < 0 || vals_out->empty()) {
+    return false;
+  }
+  *col_off_out = col_off;
+  return true;
+}
+
+bool ExtractFilterEqOrInValues(const Expr& f, const Schema& sc, int col_off,
+                               std::unordered_set<std::string>* vals_out) {
+  vals_out->clear();
+  if (!f) {
+    return false;
+  }
+  if (f->Type() == TT::kInExp) {
+    const auto& in = f->AsInExpression();
+    if (!in.child_ || in.child_->Type() != TT::kColumnValue ||
+        sc.Offset(in.child_->AsColumnValue().GetColumnName()) != col_off ||
+        in.list_.empty()) {
+      return false;
+    }
+    for (const Expr& item : in.list_) {
+      if (!item || item->Type() != TT::kConstantValue ||
+          ContainsParameterSlot(item)) {
+        return false;
+      }
+      const Value& v = item->AsConstantValue().GetValue();
+      if (!v.IsNull()) {
+        vals_out->insert(cascades::rule_detail::ExpressionIdentity(item));
+      }
+    }
+    return !vals_out->empty();
+  }
+  int cur = -1;
+  if (!ExtractOrEqValues(f, sc, &cur, vals_out) || cur != col_off) {
+    vals_out->clear();
+    return false;
+  }
+  return true;
+}
+
+std::string DisjunctSetSig(const Expr& e) {
+  std::vector<std::string> parts;
+  for (const Expr& d : relational_detail::SplitDisjuncts(e)) {
+    if (d) {
+      parts.push_back(cascades::rule_detail::ExpressionIdentity(d));
+    }
+  }
+  rg::sort(parts);
+  parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+  std::string sig;
+  for (const std::string& p : parts) {
+    sig += IntegerToString(p.size()) + ':' + p + ';';
+  }
+  return sig;
+}
+
+const AppliedFilter* FindImplyingFilterForOrEnv(
+    const std::vector<AppliedFilter>& filters, const Expr& env,
+    const Schema& sc) {
+  if (!env || filters.empty()) {
+    return nullptr;
+  }
+  const std::string env_sig = DisjunctSetSig(env);
+  int col_off = -1;
+  std::unordered_set<std::string> env_vals;
+  const bool is_eq_or = ExtractOrEqValues(env, sc, &col_off, &env_vals);
+  const AppliedFilter* fallback = nullptr;
+  for (const AppliedFilter& af : filters) {
+    if (!af.expr) {
+      continue;
+    }
+    bool matches = (DisjunctSetSig(af.expr) == env_sig);
+    if (!matches && is_eq_or) {
+      std::unordered_set<std::string> f_vals;
+      matches = ExtractFilterEqOrInValues(af.expr, sc, col_off, &f_vals) &&
+                rg::all_of(f_vals, [&](const std::string& v) {
+                  return env_vals.contains(v);
+                });
+    }
+    if (!matches) {
+      continue;
+    }
+    if (af.pre_stats != nullptr && af.pre_schema != nullptr) {
+      return &af;
+    }
+    if (fallback == nullptr) {
+      fallback = &af;
+    }
+  }
+  return fallback;
+}
+
+bool BranchesProvablyDisjoint(const std::vector<Exprs>& l_branches,
+                              const std::vector<Exprs>& r_branches,
+                              const Schema& lsc, const Schema& rsc) {
+  const auto collect_eqs = [](const Exprs& terms, const Schema& sc) {
+    std::vector<std::pair<int, Value>> eqs;
+    for (const Expr& t : terms) {
+      int off = -1;
+      Value v;
+      if (MatchColConstEq(t, sc, &off, &v)) {
+        eqs.emplace_back(off, std::move(v));
+      }
+    }
+    return eqs;
+  };
+  const auto conflict = [](const std::vector<std::pair<int, Value>>& a,
+                           const std::vector<std::pair<int, Value>>& b,
+                           const Schema& sc) {
+    for (const auto& [oa, va] : a) {
+      for (const auto& [ob, vb] : b) {
+        if (oa != ob || va.type != vb.type) {
+          continue;
+        }
+        const Collation coll =
+            CollationOf(sc.GetColumn(ToSz(oa)).GetCollation());
+        if (CompareUnderCollation(va, vb, coll) != 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const size_t n = l_branches.size();
+  std::vector<std::vector<std::pair<int, Value>>> leqs(n), reqs(n);
+  for (size_t i = 0; i < n; ++i) {
+    leqs[i] = collect_eqs(l_branches[i], lsc);
+    reqs[i] = collect_eqs(r_branches[i], rsc);
+  }
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      if (!conflict(leqs[i], leqs[j], lsc) &&
+          !conflict(reqs[i], reqs[j], rsc)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::optional<double> EstimateDiscountedOrResidual(const BP& left,
+                                                   const BP& right,
+                                                   const Expr& conj) {
+  if (!conj || conj->Type() != TT::kBinaryExp ||
+      conj->AsBinaryExpression().Op() != BO::kOr) {
+    return std::nullopt;
+  }
+  const Exprs branches = relational_detail::SplitDisjuncts(conj);
+  if (branches.size() < 2 || branches.size() > 64) {
+    return std::nullopt;
+  }
+  std::vector<Exprs> l_terms(branches.size());
+  std::vector<Exprs> r_terms(branches.size());
+  std::vector<Exprs> c_terms(branches.size());
+  for (size_t i = 0; i < branches.size(); ++i) {
+    for (const Expr& t : SplitConjuncts(branches[i])) {
+      bool tl = false, tr = false;
+      if (!ClassifyJoinExprSides(left, right, t, &tl, &tr)) {
+        return std::nullopt;
+      }
+      if (tl && !tr) {
+        l_terms[i].push_back(t);
+      } else if (!tl && tr) {
+        r_terms[i].push_back(t);
+      } else if (tl && tr) {
+        c_terms[i].push_back(t);
+      }
+    }
+  }
+  const auto build_env = [](const std::vector<Exprs>& side_terms) -> Expr {
+    Exprs disjs;
+    disjs.reserve(side_terms.size());
+    for (const Exprs& ts : side_terms) {
+      if (ts.empty()) {
+        return nullptr;
+      }
+      disjs.push_back(CombineConjuncts(ts));
+    }
+    Expr out = disjs.front();
+    for (size_t i = 1; i < disjs.size(); ++i) {
+      out = BinaryExpressionExp(std::move(out), BO::kOr, disjs[i]);
+    }
+    return out;
+  };
+  const Expr env_l = build_env(l_terms);
+  const Expr env_r = build_env(r_terms);
+  if (!env_l && !env_r) {
+    return std::nullopt;
+  }
+  std::vector<AppliedFilter> l_filters, r_filters;
+  if (env_l) {
+    CollectAppliedFilterConjuncts(left.plan, &l_filters);
+  }
+  if (env_r) {
+    CollectAppliedFilterConjuncts(right.plan, &r_filters);
+  }
+  const AppliedFilter* l_impl =
+      FindImplyingFilterForOrEnv(l_filters, env_l, left.plan->GetSchema());
+  const AppliedFilter* r_impl =
+      FindImplyingFilterForOrEnv(r_filters, env_r, right.plan->GetSchema());
+  const auto all_cols_in = [](const Expr& e, const Schema& sc) {
+    return e && rg::all_of(e->TouchedColumns(),
+                           [&](const CN& col) { return sc.Offset(col) >= 0; });
+  };
+  const auto usable_without_prestats = [&](const AppliedFilter* af,
+                                           const std::vector<Exprs>& terms,
+                                           const Schema& sc) {
+    if (!af) {
+      return false;
+    }
+    if (af->pre_stats != nullptr && af->pre_schema != nullptr &&
+        all_cols_in(af->expr, *af->pre_schema)) {
+      return true;
+    }
+    for (const Exprs& ts : terms) {
+      if (ts.empty()) {
+        continue;
+      }
+      int b_off = -1;
+      Value b_val;
+      std::unordered_set<std::string> f_vals;
+      if (ts.size() != 1 || !MatchColConstEq(ts[0], sc, &b_off, &b_val) ||
+          IsCi(sc.GetColumn(ToSz(b_off))) ||
+          !ExtractFilterEqOrInValues(af->expr, sc, b_off, &f_vals)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (l_impl &&
+      !usable_without_prestats(l_impl, l_terms, left.plan->GetSchema())) {
+    l_impl = nullptr;
+  }
+  if (r_impl &&
+      !usable_without_prestats(r_impl, r_terms, right.plan->GetSchema())) {
+    r_impl = nullptr;
+  }
+  if (!l_impl && !r_impl) {
+    return std::nullopt;
+  }
+  // Evaluate conditional branch probabilities P(branch | impl_f) on the
+  // pre-filter stats where impl_f was applied, never on post-filter stats.
+  // For exact eq-OR envelopes, sum disjunct selectivities directly to avoid
+  // 1 - (1 - s) cancellation turning 0.5 into 0.5 + 2e-16 before ceil().
+  const auto pre_denom = [&](const AppliedFilter* af, const Schema& sc) {
+    if (!af || !af->pre_stats || !af->pre_schema) {
+      return 1.0;
+    }
+    int col_off = -1;
+    std::unordered_set<std::string> env_vals;
+    if (af->expr && af->expr->Type() == TT::kBinaryExp &&
+        af->expr->AsBinaryExpression().Op() == BO::kOr &&
+        ExtractOrEqValues(af->expr, sc, &col_off, &env_vals) &&
+        !IsCi(sc.GetColumn(ToSz(col_off))) &&
+        all_cols_in(af->expr, *af->pre_schema)) {
+      double total = 0.0;
+      std::unordered_set<std::string> added;
+      for (const Expr& d : relational_detail::SplitDisjuncts(af->expr)) {
+        int cur = -1;
+        Value v;
+        if (MatchColConstEq(d, sc, &cur, &v) &&
+            added
+                .insert(cascades::rule_detail::ExpressionIdentity(
+                    ConstantValueExp(v)))
+                .second) {
+          total += Selectivity(*af->pre_stats, *af->pre_schema, d);
+        }
+      }
+      if (total > 0.0) {
+        return std::min(1.0, total);
+      }
+    }
+    return Selectivity(*af->pre_stats, *af->pre_schema, af->expr);
+  };
+  const double denom_l = pre_denom(l_impl, left.plan->GetSchema());
+  const double denom_r = pre_denom(r_impl, right.plan->GetSchema());
+  if (denom_l <= 0.0 || !std::isfinite(denom_l) || denom_r <= 0.0 ||
+      !std::isfinite(denom_r)) {
+    return std::nullopt;
+  }
+  const auto side_prob = [&](const BP& side, const Exprs& ts,
+                             const AppliedFilter* impl_f,
+                             double denom) -> double {
+    if (ts.empty()) {
+      return 1.0;
+    }
+    const Expr b_expr = CombineConjuncts(ts);
+    const Schema& sc = side.plan->GetSchema();
+    if (!impl_f) {
+      return std::clamp(Selectivity(side.plan->GetStats(), sc, b_expr), 0.0,
+                        1.0);
+    }
+    // If the side filter is a strict subset of an eq-OR envelope (e.g. col=a
+    // while OR has col=a, col=b), zero branches not matching the filter.
+    std::unordered_set<std::string> f_vals;
+    int b_off = -1;
+    Value b_val;
+    if (ts.size() == 1 && MatchColConstEq(ts[0], sc, &b_off, &b_val) &&
+        !IsCi(sc.GetColumn(ToSz(b_off))) &&
+        ExtractFilterEqOrInValues(impl_f->expr, sc, b_off, &f_vals)) {
+      if (!f_vals.contains(cascades::rule_detail::ExpressionIdentity(
+              ConstantValueExp(b_val)))) {
+        return 0.0;
+      }
+      if (!impl_f->pre_stats || !impl_f->pre_schema) {
+        return std::clamp(1.0 / static_cast<double>(f_vals.size()), 0.0, 1.0);
+      }
+    }
+    if (impl_f->pre_stats && impl_f->pre_schema &&
+        all_cols_in(b_expr, *impl_f->pre_schema)) {
+      const double raw =
+          Selectivity(*impl_f->pre_stats, *impl_f->pre_schema, b_expr);
+      return std::clamp(raw / denom, 0.0, 1.0);
+    }
+    return std::clamp(Selectivity(side.plan->GetStats(), sc, b_expr), 0.0, 1.0);
+  };
+  const bool disjoint = BranchesProvablyDisjoint(
+      l_terms, r_terms, left.plan->GetSchema(), right.plan->GetSchema());
+  double sum = 0.0;
+  double miss = 1.0;
+  for (size_t i = 0; i < branches.size(); ++i) {
+    const double pl = side_prob(left, l_terms[i], l_impl, denom_l);
+    const double pr = side_prob(right, r_terms[i], r_impl, denom_r);
+    double pc = 1.0;
+    for (const Expr& ct : c_terms[i]) {
+      pc *= CrossTableResidualSelectivity(left, right, ct, 1);
+    }
+    const double p = std::clamp(pl * pr * pc, 0.0, 1.0);
+    sum += p;
+    miss *= (1.0 - p);
+  }
+  return std::clamp(disjoint ? sum : (1.0 - miss), 0.0, 1.0);
+}
+
 double EstimateResidualSelectivity(const BP& left, const BP& right,
                                    const Expr& residual) {
   if (!residual) {
@@ -2009,6 +2473,11 @@ double EstimateResidualSelectivity(const BP& left, const BP& right,
           continue;
         }
       }
+    }
+    if (const auto disc = EstimateDiscountedOrResidual(left, right, conj);
+        disc.has_value()) {
+      fac *= *disc;
+      continue;
     }
     fac *= CrossTableResidualSelectivity(left, right, conj);
   }

@@ -850,5 +850,85 @@ TEST_F(ImplementationRulesTest, ScanAndIndexJoinEarlyExitsOnUnindexedInputs) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(ImplementationRulesTest, OrResidualDiscountsAlreadyAppliedEnvelopes) {
+  TransactionContext w = db_->BeginContext();
+  const Schema s1("n1", {Column("n_nationkey", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("n_name", ValueType::kVarChar)});
+  const Schema s2("n2", {Column("n_nationkey", ValueType::kInt64,
+                                Constraint(Constraint::kPrimaryKey)),
+                         Column("n_name", ValueType::kVarChar)});
+  ASSIGN_OR_ASSERT_FAIL(Table, t1_w, db_->CreateTable(w, s1));
+  ASSIGN_OR_ASSERT_FAIL(Table, t2_w, db_->CreateTable(w, s2));
+  for (int64_t i = 0; i < 25; ++i) {
+    ASSERT_SUCCESS(
+        t1_w.Insert(w.txn_, Row({Value(i), Value("N" + std::to_string(i))}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        t2_w.Insert(w.txn_, Row({Value(i), Value("N" + std::to_string(i))}))
+            .GetStatus());
+  }
+  ASSERT_SUCCESS(db_->RefreshStatistics(w, "n1"));
+  ASSERT_SUCCESS(db_->RefreshStatistics(w, "n2"));
+  ASSERT_SUCCESS(w.PreCommit());
+
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tn1, ctx.GetTable("n1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tn2, ctx.GetTable("n2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st1,
+                        ctx.GetStats("n1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st2,
+                        ctx.GetStats("n2"));
+  auto n1_scan = std::make_shared<FullScanPlan>(*tn1, *st1);
+  auto n2_scan = std::make_shared<FullScanPlan>(*tn2, *st2);
+  const auto eq_str = [](const char* rel, const char* col, const char* val) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(rel, col)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(std::string(val))));
+  };
+  const Expression env1 =
+      BinaryExpressionExp(eq_str("n1", "n_name", "N0"), BinaryOperation::kOr,
+                          eq_str("n1", "n_name", "N1"));
+  const Expression env2 =
+      BinaryExpressionExp(eq_str("n2", "n_name", "N0"), BinaryOperation::kOr,
+                          eq_str("n2", "n_name", "N1"));
+  const Expression or_res = BinaryExpressionExp(
+      BinaryExpressionExp(eq_str("n1", "n_name", "N0"), BinaryOperation::kAnd,
+                          eq_str("n2", "n_name", "N1")),
+      BinaryOperation::kOr,
+      BinaryExpressionExp(eq_str("n1", "n_name", "N1"), BinaryOperation::kAnd,
+                          eq_str("n2", "n_name", "N0")));
+  auto n1_sel = std::make_shared<SelectionPlan>(n1_scan, env1, *st1);
+  auto n2_sel = std::make_shared<SelectionPlan>(n2_scan, env2, *st2);
+
+  Memo memo;
+  (void)memo.Build({"n1", "n2"});
+  memo.SetTableSchemas({{"n1", s1}, {"n2", s2}});
+  const GroupId g1 = memo.EnsureGroup({"n1"});
+  const GroupId g2 = memo.EnsureGroup({"n2"});
+  const GroupId gr = memo.EnsureDerivedGroup({"n1", "n2"}, "q7_or_res");
+  memo.AddExpression(
+      gr, {.operation = LogicalOperator::kCrossJoin, .children = {g1, g2}});
+  const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                             .children = {g1, g2},
+                             .predicate = or_res};
+  const std::vector<BestPlan> kids_filtered{
+      BestPlan{.plan = n1_sel,
+               .estimated_rows = static_cast<double>(n1_sel->EmitRowCount()),
+               .group = g1},
+      BestPlan{.plan = n2_sel,
+               .estimated_rows = static_cast<double>(n2_sel->EmitRowCount()),
+               .group = g2}};
+  const RuleContext rctx;
+  const auto est_filtered =
+      EstimateLogicalJoinCardinality(memo, gr, le, kids_filtered, rctx);
+  ASSERT_TRUE(est_filtered.has_value());
+  // With both 2/25 envelopes already applied, n1_sel x n2_sel has ~4 rows and
+  // the disjoint 2-branch OR selects half of them (~2 rows, never ~0.16).
+  EXPECT_GE(est_filtered->rows, 1.5);
+  EXPECT_LE(est_filtered->rows, 2.5);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
