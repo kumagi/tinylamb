@@ -3486,6 +3486,16 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
 
   fast.Set("1");
   EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
+
+  // Collated VARCHAR probe columns must fail closed out of kInSet.
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_schema("t", {ci_col});
+  const auto ci_in = InExpressionExp(
+      ColumnValueExp("t.s"), {ConstantValueExp(Value(std::string("a"))),
+                              ConstantValueExp(Value(std::string("b")))});
+  fast.Set("0");
+  EXPECT_FALSE(LambProjectionStage::Match(0, ci_in, ci_schema));
 }
 
 TEST(HighProgramTest,

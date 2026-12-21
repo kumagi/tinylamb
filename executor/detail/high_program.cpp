@@ -388,6 +388,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (code.size() >= UINT32_MAX - 1) return false;
       uint32_t probe = static_cast<uint32_t>(code.size() - 1);
       const auto domain = code.back().type;
+      if (collated(code.back())) return false;
       if (set && set->ValidForSize(in.List().size()) &&
           domain == set->domain_type &&
           !LambScalar::IsLiteralLeaf(code.back().kind)) {
@@ -399,7 +400,6 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         literals.push_back(std::bit_cast<int64_t>(&in));
         return true;
       }
-      if (collated(code.back())) return false;
       const auto original = probe;
       if (in.List().empty()) {
         push({kEmptyIn, probe});
