@@ -3245,13 +3245,15 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   std::array<PaxPackedView, kMaxJitCols> views{};
   std::array<JitPackedLayout, kMaxJitCols> layouts{};
   std::array<JitPackedInput, kMaxJitCols> inputs{};
+  std::array<CodecDesc, kMaxJitCols> codec_descs{};
   std::array<uint32_t, kMaxJitCols> run_end{};
   bool has_runs = false, has_dict = false, has_for = false;
   size_t n = take;
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& cb = *columns[i];
-    if (cb.type != table_->GetSchema().GetColumn(predicate->slots[i]).Type())
-      return false;
+    const Column& col_schema =
+        table_->GetSchema().GetColumn(predicate->slots[i]);
+    if (cb.type != col_schema.Type()) return false;
     auto sub = ScanPackedView(cb, r0, take);
     if (!sub) return false;
     auto& view = views[i];
@@ -3265,16 +3267,39 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     inputs[i] = {view.deltas, offset,
                  cb.has_null ? cb.Nulls().data() + r0 : nullptr, view.base,
                  view.dictionary};
-    if (!view.runs.empty())
+    PaxChunk::Scheme scheme = PaxChunk::Scheme::kPlain;
+    if (!view.runs.empty()) {
       has_runs = true;
-    else if (dict)
+      scheme = PaxChunk::Scheme::kRle;
+    } else if (dict) {
       has_dict = true;
-    else if (!floating &&
-             (!cb.HasRawIntCells() || !cb.pax_native_bytes.empty()))
+      scheme = PaxChunk::Scheme::kDict;
+    } else if (!floating &&
+               (!cb.HasRawIntCells() || !cb.pax_native_bytes.empty())) {
       has_for = true;
+      scheme =
+          view.bits == 0 ? PaxChunk::Scheme::kConst : PaxChunk::Scheme::kForBp;
+    }
+    const uint8_t width_bits = view.bits == 0 ? 64 : view.bits;
+    codec_descs[i] = BindPaxCodecDesc(
+        scheme, cb.type, BlockVisibility::kBitmask, col_schema.IsUnsigned(),
+        cb.has_null, width_bits, col_schema.GetCollation(), /*dict_id=*/0,
+        /*dict_gen=*/0,
+        dict ? static_cast<uint32_t>(view.dictionary.size() / 8) : 0U,
+        view.base);
   }
   // Leave purely flat predicates to the flat stage and its promotion budget.
   if (!has_runs && !has_dict && !has_for) return false;
+  const CodecStagePlan codec_plan =
+      PlanCodecStage(predicate->cold.stage.program,
+                     std::span(codec_descs).first(columns.size()));
+  if (!codec_plan.boundary_ok) return false;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    if (codec_descs[i].canonical_repr == CanonicalRepr::kFlat) continue;
+    const uint8_t req_coll =
+        table_->GetSchema().GetColumn(predicate->slots[i]).GetCollation();
+    if (!CanPushCodecPredicate(codec_descs[i], req_coll).can_push) return false;
+  }
   const auto* kernel =
       predicate->BindPacked(std::span(layouts).first(columns.size()), n);
   if (!kernel) return false;
@@ -3302,7 +3327,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     }
     bool all_const_cols = has_runs;
     for (size_t i = 0; i < columns.size() && all_const_cols; ++i) {
-      all_const_cols = views[i].bits == 0;
+      all_const_cols = codec_plan.pred_plans[i].run_level || views[i].bits == 0;
     }
     if (all_const_cols && part > 1) {
       size_t sub_done = 0;
