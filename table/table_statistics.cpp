@@ -4853,15 +4853,6 @@ std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
   }
 }
 
-std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
-    std::string_view encoded, size_t column_count) {
-  auto bundle = DecodeTlcsStats(encoded, column_count);
-  if (!bundle.has_value()) {
-    return std::nullopt;
-  }
-  return std::move(bundle->columns);
-}
-
 namespace {
 std::atomic<uint64_t> g_stats_full_scan_count{0};
 

@@ -2194,10 +2194,9 @@ TEST_F(TableStatisticsTest,
 
   EXPECT_TRUE(weak_tlcs.expired());
   EXPECT_EQ(resident->serialized_column_stats, expected_stats);
-  const auto decoded =
-      DecodeTlcsColumnStats(resident->serialized_column_stats, 3);
+  const auto decoded = DecodeTlcsStats(resident->serialized_column_stats, 3);
   ASSERT_TRUE(decoded.has_value());
-  EXPECT_EQ(decoded->size(), 3U);
+  EXPECT_EQ(decoded->columns.size(), 3U);
 }
 
 }  // namespace tinylamb

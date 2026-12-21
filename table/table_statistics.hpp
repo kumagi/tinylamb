@@ -256,8 +256,6 @@ class ColumnStats {
 
   friend Encoder& operator<<(Encoder& encoder, const ColumnStats& stats);
   friend Decoder& operator>>(Decoder& decoder, ColumnStats& stats);
-  friend std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
-      std::string_view encoded, size_t column_count);
   friend std::optional<TlcsStatsBundle> DecodeTlcsStats(
       std::string_view encoded, size_t column_count);
   friend std::ostream& operator<<(std::ostream& out, const ColumnStats& stats);
@@ -507,11 +505,6 @@ DecodeFunctionalDepsV8(std::string_view encoded, size_t column_count);
 [[nodiscard]] StatusOr<std::string> EncodeTlcsStats(
     const TlcsStatsBundle& bundle);
 [[nodiscard]] std::optional<TlcsStatsBundle> DecodeTlcsStats(
-    std::string_view encoded, size_t column_count);
-
-// Compatibility wrapper returning only the per-column stats from
-// DecodeTlcsStats (retained until all callers migrate to DecodeTlcsStats).
-[[nodiscard]] std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
     std::string_view encoded, size_t column_count);
 
 }  // namespace tinylamb
