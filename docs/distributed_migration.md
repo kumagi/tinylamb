@@ -57,7 +57,7 @@ WAL 互換性により新バイナリの単一ノードモードへはいつで�
 
 ## 2. 互換性とバージョニングポリシー
 
-- **WAL レコード**: 現行の `LogRecord` は version 9（`LogType` 20 列挙子、`kLsmPutBatch` / `kValueChunk` / `kValueSeal` を含む）のみを受け入れ、v8 以前のレコードは拒否する。
+- **WAL レコード**: 現行の `LogRecord` は version 10（`LogType` 20 列挙子、`kLsmPutBatch` / `kValueChunk` / `kValueSeal` およびネイティブ日時型 `ValueType` 9〜12 を含む）のみを受け入れ、v9 以前のレコードは拒否する。
   magic/version/長さ/CRC は native-endian を含むため、異種 endian 間の配送形式
   としてそのまま使えない。以下の compat / epoch モードは未実装の提案であり、
   新レコード種の導入には新バージョンと移行・ダウングレード方針が必要になる。
