@@ -31,6 +31,7 @@
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
@@ -38,6 +39,11 @@
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/IR/Intrinsics.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <llvm/IR/IntrinsicsX86.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <llvm/IR/IntrinsicsAArch64.h>
+#endif
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
@@ -916,6 +922,44 @@ struct IrUnit {
       b.SetInsertPoint(done_bb);
     }
     return out;
+  }
+  // Emits a 16-byte SIMD table lookup (SSSE3/AVX2 pshufb or NEON tbl1) for
+  // idx in [0, 15], returning nullptr when unsupported on the host/target.
+  [[nodiscard]] llvm::Value* TryEmitSimdByteLut16(
+      const std::array<uint8_t, 16>& bytes, llvm::Value* idx,
+      std::string_view target_features) {
+    auto* vec_ty = llvm::FixedVectorType::get(i8, 16);
+#if defined(__x86_64__) || defined(_M_X64)
+    const bool has_ssse3 =
+        target_features.find("+ssse3") != std::string_view::npos ||
+        (target_features.find("+avx2") != std::string_view::npos &&
+         target_features.find("-ssse3") == std::string_view::npos);
+    if (has_ssse3) {
+      auto* tbl = llvm::ConstantDataVector::get(*ctx, bytes);
+      auto* shuf_idx = b.CreateInsertElement(
+          llvm::Constant::getNullValue(vec_ty), b.CreateTrunc(idx, i8), I64(0));
+      auto* res_vec =
+          b.CreateCall(Intrinsic(llvm::Intrinsic::x86_ssse3_pshuf_b_128, {}),
+                       {tbl, shuf_idx});
+      return b.CreateExtractElement(res_vec, I64(0));
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (target_features.find("+neon") != std::string_view::npos) {
+      auto* tbl = llvm::ConstantDataVector::get(*ctx, bytes);
+      auto* shuf_idx = b.CreateInsertElement(
+          llvm::Constant::getNullValue(vec_ty), b.CreateTrunc(idx, i8), I64(0));
+      auto* res_vec =
+          b.CreateCall(Intrinsic(llvm::Intrinsic::aarch64_neon_tbl1, {vec_ty}),
+                       {tbl, shuf_idx});
+      return b.CreateExtractElement(res_vec, I64(0));
+    }
+#else
+    (void)bytes;
+    (void)idx;
+    (void)target_features;
+    (void)vec_ty;
+#endif
+    return nullptr;
   }
   std::shared_ptr<const CompiledModuleHandle> Compile(
       std::string_view dump_tag = {},

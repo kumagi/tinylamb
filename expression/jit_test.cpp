@@ -11391,8 +11391,9 @@ TEST(JitTest, E9InSetPhysicalLowerAllTiersAnd3VL) {
   };
 
   run_str_in({cs(""), cs("a"), cs("12345678"), cn()},
-             {"", "a", "ab", "12345678", "123456789", "x"}, 0b100000U,
-             CompiledInPhysicalView::kInlineSmallStr);
+             {"", "a", "ab", "12345678", "123456789", "1234567890123456",
+              std::string(64, 'z'), "x"},
+             0b10000000U, CompiledInPhysicalView::kInlineSmallStr);
   run_str_in({cs("a"), cs("b"), cs("c"), cs("d"), cs("e"), cn()},
              {"a", "e", "z", "long_value_12345"}, 0U,
              CompiledInPhysicalView::kFallback);
@@ -11400,6 +11401,10 @@ TEST(JitTest, E9InSetPhysicalLowerAllTiersAnd3VL) {
   for (const auto& pre :
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "e9_inset.pre");
+  }
+  for (const auto& opt : dump.ReadMatching("tinylamb_scalar_stage-", ".ll")) {
+    if (opt.find("tinylamb_scalar_stage") != std::string::npos)
+      ExpectCommonIrInvariants(opt, "e9_inset.opt");
   }
 }
 
@@ -11515,9 +11520,56 @@ TEST(JitTest, E10DecimalScaleAlgebraInlineAndScaleParity) {
   EXPECT_EQ(ogot->RawLo(), oexp.Value().RawLo());
   EXPECT_EQ(ogot->Scale(), oexp.Value().Scale());
 
+  // E10 regression: IS DISTINCT FROM fallback when |lsc - rsc| > 18.
+  {
+    const LambScalar expr_idf{
+        {{kInput, 0, 0, {}, ValueType::kNumeric},
+         {kInput, 1, 0, {}, ValueType::kNumeric},
+         {kBinary, 0, 1, BO::kIsDistinctFrom, ValueType::kInt64}}};
+    ASSERT_TRUE(expr_idf.Valid());
+    auto k_idf = JitInt64Kernels::CompileStage(expr_idf);
+    ASSERT_TRUE(k_idf);
+    const Value lhs_v[3] = {Value::Numeric(Numeric128::FromRaw(0, 1, 0)),
+                            Value::Numeric(Numeric128::FromRaw(0, 2, 0)),
+                            Value()};
+    const Value rhs_v[3] = {
+        Value::Numeric(Numeric128::FromRaw(0, 1, 20)),   // 1 vs 1e-20
+        Value::Numeric(Numeric128::FromRaw(0, 2, 20)),   // 2 vs 2e-20
+        Value::Numeric(Numeric128::FromRaw(0, 1, 20))};  // NULL vs 1e-20
+    const uint64_t null_l = 0b100U;
+    const LambScalar::Input idf_ins[2] = {{lhs_v, &null_l}, {rhs_v, nullptr}};
+    int64_t idf_out[3] = {};
+    uint64_t idf_n = 0;
+    LambStageArena idf_arena;
+    ASSERT_EQ(k_idf->RunStage(idf_ins, nullptr, nullptr, 3, idf_out, &idf_n,
+                              nullptr, nullptr, nullptr, &idf_arena),
+              3U);
+    EXPECT_EQ(idf_n, 0U);
+    EXPECT_EQ(idf_out[0], 1);
+    EXPECT_EQ(idf_out[1], 1);
+    EXPECT_EQ(idf_out[2], 1);
+
+    // Equal value with |lsc - rsc| > 18 (0 vs 0.000...0 with scale 20).
+    const Value eq_l[1] = {Value::Numeric(Numeric128::FromRaw(0, 0, 0))};
+    const Value eq_r[1] = {Value::Numeric(Numeric128::FromRaw(0, 0, 20))};
+    const LambScalar::Input eq_ins[2] = {{eq_l, nullptr}, {eq_r, nullptr}};
+    int64_t eq_out[1] = {-1};
+    uint64_t eq_n = 1;
+    LambStageArena eq_arena;
+    ASSERT_EQ(k_idf->RunStage(eq_ins, nullptr, nullptr, 1, eq_out, &eq_n,
+                              nullptr, nullptr, nullptr, &eq_arena),
+              1U);
+    EXPECT_EQ(eq_n, 0U);
+    EXPECT_EQ(eq_out[0], 0);
+  }
+
   for (const auto& pre :
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "e10_decimal.pre");
+  }
+  for (const auto& opt : dump.ReadMatching("tinylamb_scalar_stage-", ".ll")) {
+    if (opt.find("tinylamb_scalar_stage") != std::string::npos)
+      ExpectCommonIrInvariants(opt, "e10_decimal.opt");
   }
 }
 
@@ -11575,6 +11627,94 @@ TEST(JitTest, E11E12E13LikeDecomposeConcat3AndMultiExtractFuse) {
             << "pat=" << pat << " input=" << inputs[i];
       }
     }
+    // Invalid-UTF-8 continuation-byte suffix must fall back to UTF-8 LIKE.
+    {
+      const std::string utf8_in = "\xC3\xA9";  // "é"
+      const std::string utf8_pat = "%\xA9";
+      const StringSlice sl = StringSlice::MakeInline(utf8_in);
+      const LambScalar::Input utf8_input{&sl, nullptr};
+      auto frame = make_text_frame(utf8_pat);
+      ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, frame));
+      int64_t uout = -1;
+      uint64_t un = 0;
+      ASSERT_EQ(k->RunStage(&utf8_input, frame.data(), nullptr, 1, &uout, &un),
+                1U);
+      EXPECT_EQ(un, 0U);
+      EXPECT_EQ(uout, EscapedLikeMatchUtf8(utf8_in, utf8_pat) ? 1 : 0);
+    }
+  }
+
+  // E11 regression: NOT LIKE prefilter must not double-negate or flip err tags.
+  {
+    const LambScalar nlike_prog{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, BO::kNotLike}}};
+    ASSERT_TRUE(nlike_prog.Valid());
+    auto k = JitInt64Kernels::CompileStage(nlike_prog);
+    ASSERT_TRUE(k);
+    const std::vector<std::string> inputs = {"foo_bar_baz_1234567890",
+                                             "a__mid__b", "nope"};
+    std::vector<StringSlice> slices;
+    for (const auto& s : inputs) {
+      slices.push_back(s.size() <= StringSlice::kInlineLimit
+                           ? StringSlice::MakeInline(s)
+                           : StringSlice::MakePointer(
+                                 s.data(), static_cast<uint32_t>(s.size())));
+    }
+    const LambScalar::Input in{slices.data(), nullptr};
+    for (std::string_view pat : {"%bar_baz%", "a%mid%b"}) {
+      auto frame = make_text_frame(pat);
+      ASSERT_TRUE(PopulateLambDerivedFrame(nlike_prog, frame));
+      std::vector<int64_t> out(inputs.size(), -1);
+      uint64_t out_n = 0;
+      ASSERT_EQ(k->RunStage(&in, frame.data(), nullptr, inputs.size(),
+                            out.data(), &out_n),
+                inputs.size());
+      EXPECT_EQ(out_n, 0U);
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        EXPECT_EQ(out[i], EscapedLikeMatchUtf8(inputs[i], pat) ? 0 : 1)
+            << "pat=" << pat << " input=" << inputs[i];
+      }
+    }
+    // Trailing unescaped backslash must still report a SQL error (replay).
+    auto bad_frame = make_text_frame("abc\\");
+    ASSERT_TRUE(PopulateLambDerivedFrame(nlike_prog, bad_frame));
+    int64_t bad_out = -1;
+    uint64_t bad_n = 0;
+    EXPECT_EQ(k->RunStage(&in, bad_frame.data(), nullptr, 1, &bad_out, &bad_n),
+              UINT64_MAX);
+  }
+
+  // E11 regression: REGEXP_CONTAINS {m,n} literal extraction & invalid regex.
+  {
+    const LambScalar rx_prog{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kInput, 1, 0, {}, VT::kVarChar},
+         {kCallBuiltin, 0, 1, {}, VT::kInt64, {}, SF::kRegexpContains, 2}}};
+    ASSERT_TRUE(rx_prog.Valid());
+    auto k = JitInt64Kernels::CompileStage(rx_prog);
+    ASSERT_TRUE(k);
+    const StringSlice hay = StringSlice::MakePointer("abbbbbbbbbbbbcd", 15);
+    const StringSlice pat_ok = StringSlice::MakeInline("ab{10,20}cd");
+    const LambScalar::Input ok_ins[2] = {{&hay, nullptr}, {&pat_ok, nullptr}};
+    int64_t out = -1;
+    uint64_t out_n = 0;
+    ASSERT_EQ(k->RunStage(ok_ins, nullptr, nullptr, 1, &out, &out_n), 1U);
+    EXPECT_EQ(out_n, 0U);
+    EXPECT_EQ(out, 1);
+
+    for (std::string_view bad_pat : {"a{5,2}", "*abc", "a**"}) {
+      const StringSlice pat_bad = StringSlice::MakeInline(bad_pat);
+      const LambScalar::Input bad_ins[2] = {{&hay, nullptr},
+                                            {&pat_bad, nullptr}};
+      int64_t bout = -1;
+      uint64_t bn = 0;
+      EXPECT_EQ(k->RunStage(bad_ins, nullptr, nullptr, 1, &bout, &bn),
+                UINT64_MAX)
+          << "bad_pat=" << bad_pat;
+    }
   }
 
   // E12: CONCAT(CONCAT(a, b), c) fuses into TinylambConcat3 (1 alloc).
@@ -11606,6 +11746,67 @@ TEST(JitTest, E11E12E13LikeDecomposeConcat3AndMultiExtractFuse) {
     EXPECT_EQ(std::bit_cast<const StringSlice*>(out[0])->View(), "abcdef");
     EXPECT_EQ(std::bit_cast<const StringSlice*>(out[1])->View(),
               "hello wide world!");
+  }
+
+  // E12 regression: 4-way left-deep CONCAT compiles and runs without
+  // null-deref.
+  {
+    const LambScalar c4{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kInput, 1, 0, {}, VT::kVarChar},
+         {kInput, 2, 0, {}, VT::kVarChar},
+         {kInput, 3, 0, {}, VT::kVarChar},
+         {kCallBuiltin, 0, 1, {}, VT::kVarChar, {}, SF::kConcat, 2},
+         {kCallBuiltin, 4, 2, {}, VT::kVarChar, {}, SF::kConcat, 2},
+         {kCallBuiltin, 5, 3, {}, VT::kVarChar, {}, SF::kConcat, 2}}};
+    ASSERT_TRUE(c4.Valid());
+    auto k = JitInt64Kernels::CompileStage(c4);
+    ASSERT_TRUE(k);
+    const StringSlice a = StringSlice::MakeInline("aa");
+    const StringSlice b = StringSlice::MakeInline("bb");
+    const StringSlice c = StringSlice::MakeInline("cc");
+    const StringSlice d = StringSlice::MakeInline("dd");
+    const LambScalar::Input ins[4] = {
+        {&a, nullptr}, {&b, nullptr}, {&c, nullptr}, {&d, nullptr}};
+    int64_t out = 0;
+    uint64_t out_n = 0;
+    LambStageArena arena;
+    ASSERT_EQ(k->RunStage(ins, nullptr, nullptr, 1, &out, &out_n, nullptr,
+                          nullptr, nullptr, &arena),
+              1U);
+    EXPECT_EQ(out_n, 0U);
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(out)->View(), "aabbccdd");
+  }
+
+  // E12 regression: kSliceHeader8 mixed with comparison, CONCAT, and root out.
+  {
+    const LambScalar mixed_hdr{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         LambScalar::Inst::MakeDerived(DK::kSliceHeader8, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, BO::kEquals, VT::kInt64},
+         {kCallBuiltin, 1, 0, {}, VT::kVarChar, {}, SF::kConcat, 2}},
+        {1, 3, 4}};
+    ASSERT_TRUE(mixed_hdr.Valid());
+    auto k = JitInt64Kernels::CompileStage(mixed_hdr);
+    ASSERT_TRUE(k);
+    auto frame = make_text_frame("hello");
+    ASSERT_TRUE(PopulateLambDerivedFrame(mixed_hdr, frame));
+    const StringSlice col = StringSlice::MakeInline("world");
+    const LambScalar::Input in{&col, nullptr};
+    int64_t o0[1]{}, o1[1]{}, o2[1]{};
+    uint64_t n0 = 0, n1 = 0, n2 = 0;
+    const LambScalar::Output outs[3] = {
+        {&in, frame.data(), o0, &n0},
+        {nullptr, nullptr, o1, &n1},
+        {nullptr, nullptr, o2, &n2},
+    };
+    LambStageArena arena;
+    ASSERT_EQ(k->RunStage(outs, nullptr, 1, nullptr, nullptr, nullptr, &arena),
+              1U);
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(o0[0])->View(), "hello");
+    EXPECT_EQ(o1[0], 0);
+    EXPECT_EQ(std::bit_cast<const StringSlice*>(o2[0])->View(), "helloworld");
   }
 
   // E13: multi-EXTRACT on same DATE shares a single civil_from_days block.
@@ -11646,6 +11847,10 @@ TEST(JitTest, E11E12E13LikeDecomposeConcat3AndMultiExtractFuse) {
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "e11_e12_e13.pre");
     if (pre.find("@TinylambConcat3(") != std::string::npos) saw_concat3 = true;
+  }
+  for (const auto& opt : dump.ReadMatching("tinylamb_scalar_stage-", ".ll")) {
+    if (opt.find("tinylamb_scalar_stage") != std::string::npos)
+      ExpectCommonIrInvariants(opt, "e11_e12_e13.opt");
   }
   EXPECT_TRUE(saw_concat3);
 }
