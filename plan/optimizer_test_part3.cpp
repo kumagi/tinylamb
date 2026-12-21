@@ -3448,6 +3448,46 @@ TEST_F(OptimizerTest,
   const Plan u3 = u3_or.MoveValue();
   EXPECT_EQ(collect_first(u3), (std::vector<int64_t>{10, 15, 25}));
 
+  // Zero-row (unanalyzed) unordered branches must prefer bounded TopN over
+  // two full BufferedSorts under MergeAppend.
+  Plan empty_a = std::make_shared<ValuesPlan>(sa, std::vector<Row>{});
+  Plan empty_b = std::make_shared<ValuesPlan>(sb, std::vector<Row>{});
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, u_zero,
+      Optimizer::OptimizeUnionAllOrdering(
+          {empty_a, empty_b}, {ColumnValueExp(ColumnName("", "x"))}, {true},
+          {std::nullopt}, {""}, 2, 0, false, ctx));
+  std::ostringstream u_zero_dump;
+  u_zero->Dump(u_zero_dump, 0);
+  EXPECT_NE(u_zero_dump.str().find("TopN (limit=2"), std::string::npos)
+      << u_zero_dump.str();
+  EXPECT_EQ(u_zero_dump.str().find("BufferedSort"), std::string::npos)
+      << u_zero_dump.str();
+
+  // Larger unordered branches with qualified/swapped schemas push TopN(2) into
+  // each branch and merge via MergeAppend without redundant BufferedSorts.
+  std::vector<Row> rows_a, rows_b;
+  for (int64_t i = 0; i < 50; ++i) {
+    rows_a.push_back(Row({Value(100 - (i * 2)), Value(i)}));
+    rows_b.push_back(Row({Value(101 - (i * 2)), Value(i)}));
+  }
+  Plan big_a = std::make_shared<ValuesPlan>(sa, std::move(rows_a));
+  Plan big_b = std::make_shared<ValuesPlan>(sb, std::move(rows_b));
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, u_big,
+      Optimizer::OptimizeUnionAllOrdering(
+          {big_a, big_b}, {ColumnValueExp(ColumnName("", "x"))}, {true},
+          {std::nullopt}, {""}, 2, 0, false, ctx));
+  std::ostringstream u_big_dump;
+  u_big->Dump(u_big_dump, 0);
+  EXPECT_NE(u_big_dump.str().find("MergeAppend"), std::string::npos)
+      << u_big_dump.str();
+  EXPECT_NE(u_big_dump.str().find("TopN (limit=2"), std::string::npos)
+      << u_big_dump.str();
+  EXPECT_EQ(u_big_dump.str().find("BufferedSort"), std::string::npos)
+      << u_big_dump.str();
+  EXPECT_EQ(collect_first(u_big), (std::vector<int64_t>{2, 3}));
+
   // Mismatched branch collation declines cleanly so caller keeps post-sort.
   Column ci_col("s", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));

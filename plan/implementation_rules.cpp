@@ -2781,6 +2781,11 @@ bool TryBuildIncrementalSort(const Plan& child,
   return false;
 }
 
+// Keep a tiny positive startup cost so an un-elided sort barrier never ties
+// an already-ordered child or bounded TopN (local_cost == 0) when estimated
+// rows are 0.
+constexpr double kSortStartupCost = 1e-3;
+
 Alts ImplementSortStrategy(SortStrategy target, const LE& le, const BPs& ch,
                            const PP& req, const RC& ctx) {
   const auto prep = PrepareSortShape(le, req, ch);
@@ -2792,9 +2797,6 @@ Alts ImplementSortStrategy(SortStrategy target, const LE& le, const BPs& ch,
   if (SortStrategyForRows(prep->rows, m) != target) {
     return {};
   }
-  // Keep a tiny positive startup cost so an un-elided sort barrier never ties
-  // an already-ordered child (local_cost == 0) when estimated rows are 0.
-  constexpr double kSortStartupCost = 1e-3;
   const double cost =
       std::max(kSortStartupCost,
                buf ? SortCmpCost(prep->rows) : SortSpillCost(prep->rows, m));
@@ -3452,6 +3454,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     if (can_merge) {
       const Schema& csc = p->GetSchema();
       Exprs cexprs = oexprs;
+      Exprs qexprs = oexprs;
+      bool has_qexprs = true;
       std::vector<SortKey> ckeys = okeys;
       for (size_t i = 0; i < key_slots.size(); ++i) {
         const int slot = key_slots[i];
@@ -3459,25 +3463,38 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
           can_merge = false;
           break;
         }
+        const CN& ccol = csc.GetColumn(static_cast<size_t>(slot)).Name();
+        const bool ccol_matches_slot = csc.Offset(ccol) == slot;
+        if (ccol_matches_slot) {
+          qexprs[i] = ColumnValueExp(ccol);
+        } else {
+          has_qexprs = false;
+        }
         if (csc.Offset(a.req.ordering[i]) != slot) {
-          const CN& ccol = csc.GetColumn(static_cast<size_t>(slot)).Name();
-          if (csc.Offset(ccol) != slot) {
+          if (!ccol_matches_slot) {
             can_merge = false;
             break;
           }
-          cexprs[i] = ColumnValueExp(ccol);
+          cexprs[i] = qexprs[i];
           ckeys[i].expression = cexprs[i];
         }
       }
-      if (can_merge && (!c::SatisfiesOrderingCollation(p, a.req) ||
-                        !p->IsOrderedBy(cexprs, asc, a.req.sort_nulls_first))) {
+      // Match either the requested (possibly unqualified) key or the branch
+      // schema's exact slot column name (e.g. TopN pushed by
+      // topn_push_through_union_all carries qualified branch column names).
+      const bool child_ordered =
+          can_merge && c::SatisfiesOrderingCollation(p, a.req) &&
+          (p->IsOrderedBy(cexprs, asc, a.req.sort_nulls_first) ||
+           (has_qexprs && p->IsOrderedBy(qexprs, asc, a.req.sort_nulls_first)));
+      if (can_merge && !child_ordered) {
         const c::MemoryBudget smem = c::EffectiveMemoryBudget(
             a.ctx, p->GetSchema(), size_t{64} << 20, 64);
         p = MakeSortPlan(std::move(p), std::move(ckeys), ch.estimated_rows);
         merge_sort_cost +=
-            SortCmpCost(ch.estimated_rows) + ch.estimated_rows +
-            c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
-                                       ch.estimated_rows, smem);
+            std::max(kSortStartupCost,
+                     SortCmpCost(ch.estimated_rows) + ch.estimated_rows +
+                         c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
+                                                    ch.estimated_rows, smem));
         any_child_sorted = true;
       }
     }
