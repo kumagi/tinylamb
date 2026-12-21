@@ -318,7 +318,8 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
   using enum LambScalar::Kind;
   constexpr std::array types{ValueType::kInt64,   ValueType::kDouble,
                              ValueType::kVarChar, ValueType::kBytes,
-                             ValueType::kDate,    ValueType::kNumeric};
+                             ValueType::kDate,    ValueType::kTime,
+                             ValueType::kNumeric};
   size_t functions = 0, signatures = 0;
   for (size_t i = 1; i < detail::kScalarFunctionIdTableSize; ++i) {
     const auto id = static_cast<ScalarFunctionId>(i);
@@ -8284,6 +8285,357 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   EXPECT_EQ(cnt_slot[0].count, 2);
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
+}
+
+TEST(JitTest, U3NativeTimeTypingAndUnsupportedTemporalsFailClosed) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using UO = UnaryOperation;
+  using VT = ValueType;
+
+  EXPECT_TRUE(LambScalar::FixedWidth(VT::kTime));
+  EXPECT_TRUE(LambScalar::ScalarType(VT::kTime));
+  EXPECT_EQ(LambScalar::FixedValue(VT::kTime, 0), Value::TimeFromNanos(0));
+  constexpr int64_t kSampleNanos = 45'296'789'012'345LL;
+  EXPECT_EQ(LambScalar::FixedValue(VT::kTime, kSampleNanos),
+            Value::TimeFromNanos(kSampleNanos));
+  const LambScalar::Inst time_lit{kLiteral, 0, 0, {}, VT::kTime};
+  EXPECT_EQ(time_lit.LiteralValue(kTimeMaxNanos),
+            Value::TimeFromNanos(kTimeMaxNanos));
+
+  EXPECT_EQ(LambScalar::UnaryResult(UO::kIsNull, VT::kTime), VT::kInt64);
+  EXPECT_EQ(LambScalar::UnaryResult(UO::kIsNotNull, VT::kTime), VT::kInt64);
+  for (const auto uo : {UO::kMinus, UO::kBitwiseNot, UO::kNot, UO::kIsTrue,
+                        UO::kIsNotTrue, UO::kIsFalse, UO::kIsNotFalse}) {
+    EXPECT_FALSE(LambScalar::UnaryResult(uo, VT::kTime));
+  }
+  EXPECT_EQ(LambScalar::BranchResult(VT::kTime, VT::kTime), VT::kTime);
+  for (const auto op :
+       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+        Op::kGreaterThan, Op::kGreaterThanEquals, Op::kIsDistinctFrom,
+        Op::kIsNotDistinctFrom}) {
+    EXPECT_EQ(LambScalar::BinaryResult(op, VT::kTime, VT::kTime), VT::kInt64);
+  }
+  for (const auto op :
+       {Op::kAdd, Op::kSubtract, Op::kMultiply, Op::kDivide, Op::kModulo}) {
+    EXPECT_FALSE(LambScalar::BinaryResult(op, VT::kTime, VT::kTime));
+  }
+  for (const auto other : {VT::kInt64, VT::kDouble, VT::kDate, VT::kVarChar,
+                           VT::kBytes, VT::kNumeric}) {
+    EXPECT_FALSE(LambScalar::BranchResult(VT::kTime, other));
+    EXPECT_FALSE(LambScalar::BranchResult(other, VT::kTime));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, VT::kTime, other));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kLessThan, other, VT::kTime));
+    EXPECT_FALSE(
+        LambScalar::BinaryResult(Op::kIsDistinctFrom, VT::kTime, other));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, VT::kTime, other));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, other, VT::kTime));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kSubtract, VT::kTime, other));
+    EXPECT_FALSE(LambScalar::CanCast(VT::kTime, other, false, false));
+    EXPECT_FALSE(LambScalar::CanCast(other, VT::kTime, false, false));
+  }
+  EXPECT_FALSE(LambScalar::CanCast(VT::kTime, VT::kInt64, true, false));
+  const LambScalar bad_in{{{kInput, 0, 0, {}, VT::kTime}, {kInSet, 0, 0}}};
+  EXPECT_FALSE(bad_in.Valid());
+  const LambScalar bad_add{{{kInput, 0, 0, {}, VT::kTime},
+                            {kInput, 1, 0, {}, VT::kInt64},
+                            {kBinary, 0, 1, Op::kAdd, VT::kTime}}};
+  EXPECT_FALSE(bad_add.Valid());
+  const LambScalar bad_neg{{{kInput, 0, 0, {}, VT::kTime},
+                            {kUnary, 0, 0, {}, VT::kTime, UO::kMinus}}};
+  EXPECT_FALSE(bad_neg.Valid());
+  const LambScalar bad_eq_date{{{kInput, 0, 0, {}, VT::kTime},
+                                {kInput, 1, 0, {}, VT::kDate},
+                                {kBinary, 0, 1, Op::kEquals, VT::kInt64}}};
+  EXPECT_FALSE(bad_eq_date.Valid());
+
+  for (const auto vt : {VT::kTimestamp, VT::kDatetime, VT::kInterval}) {
+    SCOPED_TRACE(ValueTypeToString(vt));
+    EXPECT_FALSE(LambScalar::FixedWidth(vt));
+    EXPECT_FALSE(LambScalar::ScalarType(vt));
+    EXPECT_FALSE(LambScalar::UnaryResult(UO::kIsNull, vt));
+    EXPECT_FALSE(LambScalar::BranchResult(vt, vt));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, vt, vt));
+    for (const auto kind : {kInput, kLiteral, kNull}) {
+      const LambScalar leaf{{{kind, 0, 0, {}, vt}}};
+      EXPECT_FALSE(leaf.Valid());
+      EXPECT_FALSE(JitInt64Kernels::CompileStage(leaf));
+    }
+    const LambScalar pred{
+        {{kInput, 0, 0, {}, vt}, {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull}}};
+    EXPECT_FALSE(pred.Valid());
+    EXPECT_FALSE(JitInt64Kernels::CompileSelection(pred));
+    const Schema schema("t", {Column("c", vt)});
+    EXPECT_FALSE(JitBranchlessProgram::TryCompile(ColumnValueExp("c"), schema));
+  }
+  const Schema time_schema("t", {Column("c", VT::kTime)});
+  EXPECT_FALSE(
+      JitBranchlessProgram::TryCompile(ColumnValueExp("c"), time_schema));
+}
+
+TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using UO = UnaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  constexpr std::array<int64_t, 7> kLhs{
+      0, 1, 3'600'000'000'000LL, kTimeMaxNanos - 1, kTimeMaxNanos, 0, 42};
+  constexpr std::array<int64_t, 7> kRhs{
+      0, 0, 3'600'000'000'001LL, kTimeMaxNanos, kTimeMaxNanos, 0, 42};
+  constexpr uint64_t kLhsNulls = (1ULL << 5) | (1ULL << 6);
+  constexpr uint64_t kRhsNulls = (1ULL << 1) | (1ULL << 5);
+  const LambScalar::Input pair_in[] = {{kLhs.data(), &kLhsNulls},
+                                       {kRhs.data(), &kRhsNulls}};
+  constexpr int64_t kCutoff = 3'600'000'000'000LL;
+  const auto eval_cmp = [](Op op, int64_t a, bool an, int64_t b,
+                           bool bn) -> std::pair<int64_t, uint8_t> {
+    if (op == Op::kIsDistinctFrom || op == Op::kIsNotDistinctFrom) {
+      const bool same = (an && bn) || (!an && !bn && a == b);
+      return {(op == Op::kIsDistinctFrom ? !same : same) ? 1 : 0, 0};
+    }
+    if (an || bn) return {0, 1};
+    bool r = false;
+    switch (op) {
+      case Op::kEquals:
+        r = a == b;
+        break;
+      case Op::kNotEquals:
+        r = a != b;
+        break;
+      case Op::kLessThan:
+        r = a < b;
+        break;
+      case Op::kLessThanEquals:
+        r = a <= b;
+        break;
+      case Op::kGreaterThan:
+        r = a > b;
+        break;
+      case Op::kGreaterThanEquals:
+        r = a >= b;
+        break;
+      default:
+        break;
+    }
+    return {r ? 1 : 0, 0};
+  };
+
+  for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    const ScopedTier force(tier);
+    for (const auto op :
+         {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+          Op::kGreaterThan, Op::kGreaterThanEquals, Op::kIsDistinctFrom,
+          Op::kIsNotDistinctFrom}) {
+      SCOPED_TRACE(static_cast<int>(op));
+      const LambScalar cc{{{kInput, 0, 0, {}, VT::kTime},
+                           {kInput, 1, 0, {}, VT::kTime},
+                           {kBinary, 0, 1, op, VT::kInt64}}};
+      const LambScalar cl{{{kInput, 0, 0, {}, VT::kTime},
+                           {kLiteral, 0, 0, {}, VT::kTime},
+                           {kBinary, 0, 1, op, VT::kInt64}}};
+      ASSERT_TRUE(cc.Valid());
+      ASSERT_TRUE(cl.Valid());
+      auto kcc = JitInt64Kernels::CompileStage(cc);
+      auto kcl = JitInt64Kernels::CompileStage(cl);
+      ASSERT_TRUE(kcc);
+      ASSERT_TRUE(kcl);
+      std::array<int64_t, 7> out{};
+      std::array<uint8_t, 7> nulls{};
+      ASSERT_EQ(
+          kcc->RunStage(pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+          7U);
+      for (size_t i = 0; i < 7; ++i) {
+        const auto [ev, en] = eval_cmp(op, kLhs[i], (kLhsNulls >> i) & 1U,
+                                       kRhs[i], (kRhsNulls >> i) & 1U);
+        EXPECT_EQ(nulls[i], en) << i;
+        if (!en) EXPECT_EQ(out[i], ev) << i;
+      }
+      ASSERT_EQ(kcl->RunStage(pair_in, &kCutoff, nullptr, 7, out.data(),
+                              nulls.data()),
+                7U);
+      for (size_t i = 0; i < 7; ++i) {
+        const auto [ev, en] =
+            eval_cmp(op, kLhs[i], (kLhsNulls >> i) & 1U, kCutoff, false);
+        EXPECT_EQ(nulls[i], en) << i;
+        if (!en) EXPECT_EQ(out[i], ev) << i;
+      }
+    }
+
+    const LambScalar is_null{{{kInput, 0, 0, {}, VT::kTime},
+                              {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull}}};
+    const LambScalar is_not_null{
+        {{kInput, 0, 0, {}, VT::kTime},
+         {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull}}};
+    const LambScalar coalesce{{{kInput, 0, 0, {}, VT::kTime},
+                               {kInput, 1, 0, {}, VT::kTime},
+                               {kCoalesce, 0, 1, {}, VT::kTime}}};
+    const LambScalar nullif{{{kInput, 0, 0, {}, VT::kTime},
+                             {kInput, 1, 0, {}, VT::kTime},
+                             {kNullIf, 0, 1, Op::kEquals, VT::kTime}}};
+    const LambScalar select_p{{{kInput, 0, 0, {}, VT::kTime},
+                               {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull},
+                               {kInput, 1, 0, {}, VT::kTime},
+                               {kLiteral, 0, 0, {}, VT::kTime},
+                               {kSelect, 1, 2, {}, VT::kTime}}};
+    const LambScalar empty_in{{{kInput, 0, 0, {}, VT::kTime}, {kEmptyIn, 0}}};
+    const LambScalar nullif_err{
+        {{kInput, 0, 0, {}, VT::kTime}, {kNullIfError, 0, 0, {}, VT::kTime}}};
+    for (const auto* p : {&is_null, &is_not_null, &coalesce, &nullif, &select_p,
+                          &empty_in, &nullif_err}) {
+      ASSERT_TRUE(p->Valid());
+      EXPECT_FALSE(p->NeedsArena());
+      EXPECT_FALSE(p->BorrowsOutput());
+    }
+    std::array<int64_t, 7> out{};
+    std::array<uint8_t, 7> nulls{};
+    ASSERT_EQ(JitInt64Kernels::CompileStage(is_null)->RunStage(
+                  pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+              7U);
+    for (size_t i = 0; i < 7; ++i) {
+      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ(out[i], static_cast<int64_t>((kLhsNulls >> i) & 1U));
+    }
+    ASSERT_EQ(
+        JitInt64Kernels::CompileStage(is_not_null)
+            ->RunStage(pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+        7U);
+    for (size_t i = 0; i < 7; ++i) {
+      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ(out[i], static_cast<int64_t>(1U - ((kLhsNulls >> i) & 1U)));
+    }
+    ASSERT_EQ(JitInt64Kernels::CompileStage(coalesce)->RunStage(
+                  pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+              7U);
+    for (size_t i = 0; i < 7; ++i) {
+      const bool ln = (kLhsNulls >> i) & 1U;
+      const bool rn = (kRhsNulls >> i) & 1U;
+      EXPECT_EQ(nulls[i], (ln && rn) ? 1U : 0U);
+      if (!ln)
+        EXPECT_EQ(out[i], kLhs[i]);
+      else if (!rn)
+        EXPECT_EQ(out[i], kRhs[i]);
+    }
+    ASSERT_EQ(JitInt64Kernels::CompileStage(nullif)->RunStage(
+                  pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+              7U);
+    for (size_t i = 0; i < 7; ++i) {
+      const bool ln = (kLhsNulls >> i) & 1U;
+      const bool rn = (kRhsNulls >> i) & 1U;
+      const bool en = ln || (!rn && kLhs[i] == kRhs[i]);
+      EXPECT_EQ(nulls[i], en ? 1U : 0U);
+      if (!en) EXPECT_EQ(out[i], kLhs[i]);
+    }
+    ASSERT_EQ(JitInt64Kernels::CompileStage(select_p)->RunStage(
+                  pair_in, &kCutoff, nullptr, 7, out.data(), nulls.data()),
+              7U);
+    for (size_t i = 0; i < 7; ++i) {
+      const bool ln = (kLhsNulls >> i) & 1U;
+      const bool rn = (kRhsNulls >> i) & 1U;
+      EXPECT_EQ(nulls[i], (!ln && rn) ? 1U : 0U);
+      if (ln)
+        EXPECT_EQ(out[i], kCutoff);
+      else if (!rn)
+        EXPECT_EQ(out[i], kRhs[i]);
+    }
+    ASSERT_EQ(JitInt64Kernels::CompileStage(empty_in)->RunStage(
+                  pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+              7U);
+    for (size_t i = 0; i < 7; ++i) {
+      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ(out[i], 0);
+    }
+    ASSERT_EQ(
+        JitInt64Kernels::CompileStage(nullif_err)
+            ->RunStage(pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
+        7U);
+    for (size_t i = 0; i < 7; ++i) {
+      const bool ln = (kLhsNulls >> i) & 1U;
+      EXPECT_EQ(nulls[i], ln ? 1U : 0U);
+      if (!ln) EXPECT_EQ(out[i], kLhs[i]);
+    }
+
+    const LambScalar filter{
+        {{kInput, 0, 0, {}, VT::kTime},
+         {kLiteral, 0, 0, {}, VT::kTime},
+         {kBinary, 0, 1, Op::kGreaterThanEquals, VT::kInt64}}};
+    const LambScalar proj{{{kInput, 0, 0, {}, VT::kTime},
+                           {kLiteral, 0, 0, {}, VT::kTime},
+                           {kCoalesce, 0, 1, {}, VT::kTime}}};
+    const LambScalar* projs[] = {&proj};
+    const size_t f_cols[] = {0};
+    const size_t p_cols[] = {0};
+    const std::span<const size_t> col_map[] = {f_cols, p_cols};
+    auto sel_k = JitInt64Kernels::CompileSelection(filter);
+    auto fused_k = JitInt64Kernels::CompileStage(projs, &filter, col_map);
+    ASSERT_TRUE(sel_k);
+    ASSERT_TRUE(fused_k);
+
+    for (const size_t n :
+         {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65},
+          size_t{1023}, size_t{1024}, size_t{1025}}) {
+      std::vector<int64_t> vals(n);
+      std::vector<uint64_t> bm((n + 63) / 64, 0);
+      std::vector<uint32_t> rev_sel(n);
+      for (size_t i = 0; i < n; ++i) {
+        vals[i] = (i % 3 == 0) ? 0 : (i % 3 == 1) ? kCutoff : kTimeMaxNanos;
+        if (i % 11 == 5) bm[i >> 6] |= 1ULL << (i & 63);
+        rev_sel[i] = static_cast<uint32_t>(n - 1 - i);
+      }
+      const LambScalar::Input in{vals.data(), bm.empty() ? nullptr : bm.data()};
+      std::vector<uint32_t> kept_sel(n), kept_fused(n);
+      std::vector<int64_t> out_v(n);
+      std::vector<uint8_t> out_n(n);
+      const int64_t fallback = 0;
+      for (const bool use_sel : {false, true}) {
+        const uint32_t* s = (use_sel && n > 0) ? rev_sel.data() : nullptr;
+        const uint64_t cs =
+            sel_k->RunSelection(&in, &kCutoff, s, n, kept_sel.data());
+        const uint64_t cf =
+            fused_k->RunStage(&in, &fallback, s, n, out_v.data(), out_n.data(),
+                              &in, &kCutoff, kept_fused.data());
+        std::vector<uint32_t> expected;
+        for (size_t i = 0; i < n; ++i) {
+          const size_t phys = s ? s[i] : i;
+          const bool is_n = (bm[phys >> 6] >> (phys & 63)) & 1U;
+          if (!is_n && vals[phys] >= kCutoff) {
+            expected.push_back(static_cast<uint32_t>(i));
+          }
+        }
+        ASSERT_EQ(cs, expected.size()) << n << " sel=" << use_sel;
+        ASSERT_EQ(cf, expected.size()) << n << " sel=" << use_sel;
+        for (size_t j = 0; j < expected.size(); ++j) {
+          EXPECT_EQ(kept_sel[j], expected[j]);
+          EXPECT_EQ(kept_fused[j], expected[j]);
+          EXPECT_EQ(out_n[j], 0U);
+          const size_t phys = s ? s[expected[j]] : expected[j];
+          EXPECT_EQ(out_v[j], vals[phys]);
+        }
+      }
+    }
+  }
+
+  const ScopedTier force_d(Tier::kTierD);
+  const LambScalar id_prog{{{kInput, 0, 0, {}, VT::kTime}}};
+  auto id_k = JitInt64Kernels::CompileStage(id_prog);
+  ASSERT_TRUE(id_k);
+  std::array<int64_t, 8> buf{10, 20, 30, 40, 0, 0, 0, 0};
+  std::array<uint8_t, 4> out_n{};
+  const LambScalar::Input in{buf.data(), nullptr};
+  const uint64_t before = jit_detail::TotalJitOverlapViolationsForTest();
+  EXPECT_EQ(
+      id_k->RunStage(&in, nullptr, nullptr, 4, buf.data() + 4, out_n.data()),
+      4U);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(), before);
+  EXPECT_EQ(buf[7], 40);
+  EXPECT_EQ(
+      id_k->RunStage(&in, nullptr, nullptr, 4, buf.data() + 3, out_n.data()),
+      UINT64_MAX);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(), before + 1);
 }
 
 }  // namespace tinylamb

@@ -107,13 +107,16 @@ struct LambScalar {
   };
   [[nodiscard]] static bool FixedWidth(ValueType type) noexcept {
     return type == ValueType::kInt64 || type == ValueType::kDouble ||
-           type == ValueType::kDate;
+           type == ValueType::kDate || type == ValueType::kTime;
   }
+  // kTimestamp/kDatetime (16B TimestampValue) and kInterval (24B IntervalValue)
+  // stay excluded (fail-closed) until the B.3 multi-word stage/output ABI.
   [[nodiscard]] static bool ScalarType(ValueType type) noexcept {
     return FixedWidth(type) || type == ValueType::kNumeric || SliceInput(type);
   }
   [[nodiscard]] static Value FixedValue(ValueType type, int64_t bits) {
     if (type == ValueType::kDate) return Value::DateFromDays(bits);
+    if (type == ValueType::kTime) return Value::TimeFromNanos(bits);
     if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
     return Value(bits);
   }
@@ -684,8 +687,8 @@ struct LambScalar {
       UnaryOperation op, ValueType type) noexcept {
     using enum UnaryOperation;
     if (type == ValueType::kNumeric && op == kMinus) return type;
-    if ((type == ValueType::kDate || type == ValueType::kNumeric ||
-         SliceInput(type)) &&
+    if ((type == ValueType::kDate || type == ValueType::kTime ||
+         type == ValueType::kNumeric || SliceInput(type)) &&
         (op == kIsNull || op == kIsNotNull))
       return ValueType::kInt64;
     if (type != ValueType::kInt64 && type != ValueType::kDouble) return {};
@@ -709,7 +712,8 @@ struct LambScalar {
   [[nodiscard]] static std::optional<ValueType> BranchResult(
       ValueType lhs, ValueType rhs) noexcept {
     using enum ValueType;
-    if (lhs == rhs && (lhs == kDate || lhs == kNumeric || SliceInput(lhs)))
+    if (lhs == rhs &&
+        (lhs == kDate || lhs == kTime || lhs == kNumeric || SliceInput(lhs)))
       return lhs;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
@@ -733,6 +737,8 @@ struct LambScalar {
       return kInt64;
     if (lhs == kDate && rhs == kDate &&
         (IsComparisonPredicate(op) || op == BinaryOperation::kSubtract))
+      return kInt64;
+    if (lhs == kTime && rhs == kTime && IsComparisonPredicate(op))
       return kInt64;
     if ((lhs == kDate && rhs == kInt64 &&
          (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) ||

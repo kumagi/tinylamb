@@ -1965,6 +1965,14 @@ ValueType StaticValueTypeOf(const Expression& expr, const Schema& schema) {
         return ValueType::kBytes;
       case TypeTag::kDate:
         return ValueType::kDate;
+      case TypeTag::kTimestamp:
+        return ValueType::kTimestamp;
+      case TypeTag::kDatetime:
+        return ValueType::kDatetime;
+      case TypeTag::kTime:
+        return ValueType::kTime;
+      case TypeTag::kInterval:
+        return ValueType::kInterval;
       case TypeTag::kArray:
         return ValueType::kArray;
       default:

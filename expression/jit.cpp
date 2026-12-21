@@ -3049,6 +3049,8 @@ JitWordResult FixedResult(ValueType expected, LambStageArena* arena,
       return {std::bit_cast<uint64_t>(value.value.double_value), 0};
     if (expected == ValueType::kDate)
       return {std::bit_cast<uint64_t>(value.DateDays()), 0};
+    if (expected == ValueType::kTime)
+      return {std::bit_cast<uint64_t>(value.AsTimeNanos()), 0};
     if (expected == ValueType::kInt64)
       return {std::bit_cast<uint64_t>(value.value.int_value), 0};
     return reject(StatusCode::kCorrupt);
