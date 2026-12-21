@@ -50,6 +50,8 @@
 
 **統合後の意味検査**。`431c6408` と `43c6cba5` で Cascades v2 を取り込んだ。スキーマなしの簡約で、ゼロ除算を含む同一式の IS DISTINCT FROM と IS NOT DISTINCT FROM がそれぞれ 0 と 1 に化ける反例を [DistinctSelfComparisonKeepsOperandErrors](../../expression/rewrite_test.cpp) に固定した。`db913121` で両辺が同じ対応型の列と確認できる場合に限定した。LLVM 有効・無効で式書き換えと差分試験各 156 件を実施し、無効時の 2 件スキップを除き成功。
 
+**統合検証**。`636283c3` と同じ実装で LLVM 有効の非 scale 全体 7,050 件中 7,047 件成功、3 件スキップ。SQL・式・退避オラクルは 31・718・5 回完走した。統計形式 v7 で再構築した [TPC-H SF1](../../BenchmarkHistory.md) は 1T・8T とも DuckDB と 22 問一致し、選択・射影の JIT 実行を確認した。共有ホストでの結果のため、W0.4 の無負荷時の比較は残る。
+
 | 項目 | 実装・検証記録 | 残る確認 |
 |---|---|---|
 | W0.2 | `b33f69fc` で共通の整数 AVG 確定処理を導入。相殺、同距離の丸め、明示 CAST、DISTINCT、2 worker の部分和、退避した窓、JIT のバッチ境界を検査。`c4321939` で退避後の移動窓と EXCLUDE CURRENT ROW を追加。`3faed917` で通常の ROWS 窓の INT64_MIN 逆更新を検証 | [78](78-verification.md) の LN-14 と C++ の対応、全呼出元の前提 |

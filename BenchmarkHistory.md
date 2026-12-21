@@ -6,6 +6,27 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — Cascades v2 integration and LambIR existence joins
+
+Thunder, native TPC-H SF1 at `636283c3`, LLVM binary SHA-256 prefix
+`009801a3b14b`, DuckDB 1.5.5. Rebuilt the fixture with `--load-compact`
+from the same DBGEN files because the previous catalog statistics format
+was rejected after the v7 change. Both runs passed all 22 result comparisons.
+Used CPUs 0–7, two warmups and seven measured repetitions per query with
+`benchmark/comparison/tpch.py --profile`.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3552.77 | 3558.73 | 2282.49 | 1/22 | 1.997 | 1.765 | 4.436 | 2.188 |
+| 8 | 941.17 | 947.95 | 554.06 | 5/22 | 1.649 | 1.671 | 3.714 | 1.744 |
+
+Times sum per-query medians. Exec subtracts TinyLamb preparation per sample.
+Ratios and wins include preparation for both engines. Q19 and Q7 had the
+largest absolute losses at both thread counts. Concurrent OOC fuzzing and
+the fixture rebuild preclude attributing timing differences to the merge.
+At 1T / 8T the profiles recorded 15,291 / 15,224 selection JIT batches,
+99 / 99 projection JIT batches and zero spill bytes.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
