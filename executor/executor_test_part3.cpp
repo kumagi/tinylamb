@@ -307,16 +307,21 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
 }
 
 TEST_F(ExecutorTest, RelationalExplainWithClauseCteScan) {
-  // The two references must read one producer in the enclosing program.
+  // Cost-based CTE materialization (d3b8d914) cleanly inlines a 2-use 1-row
+  // constant CTE into both join inputs rather than materializing it.
   const std::string plan = RelationalExplain(
       *rs_,
       "WITH w AS (SELECT 1 AS x) SELECT * FROM w AS a JOIN w AS b ON "
       "a.x = b.x;");
   EXPECT_EQ(plan.find("CteOrMissingScan"), std::string::npos) << plan;
-  const auto first = plan.find("SharedCteScan");
-  ASSERT_NE(first, std::string::npos) << plan;
-  EXPECT_NE(plan.find("SharedCteScan", first + 1), std::string::npos) << plan;
-  EXPECT_EQ(plan.find("ValuesExecutor"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("SharedCteScan"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Rename: a"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Rename: b"), std::string::npos) << plan;
+  const auto first_values = plan.find("ValuesExecutor");
+  ASSERT_NE(first_values, std::string::npos) << plan;
+  EXPECT_NE(plan.find("ValuesExecutor", first_values + 1), std::string::npos)
+      << plan;
 }
 
 TEST_F(ExecutorTest, RelationalExplainNestedLoopUnknownRows) {
