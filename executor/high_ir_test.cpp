@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
 #include "common/memory_budget.hpp"
@@ -35,6 +36,7 @@
 #include "expression/function_registry.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/jit_runtime.hpp"
+#include "expression/lamb_facts.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
@@ -13828,6 +13830,1239 @@ TEST(HighProgramTest, BindStageInputsBoolCheckUsesZoneMapAndNullBitmap) {
   vals[129] = -1;  // Negative payload is also invalid for BOOL.
   views.clear();
   EXPECT_FALSE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+}
+
+TEST(HighProgramTest, LambFactsEpistemicWrappersAndLattices) {
+  static_assert(!std::is_default_constructible_v<Proven<size_t>>);
+  static_assert(!std::is_default_constructible_v<Guard<size_t>>);
+  static_assert(!std::is_default_constructible_v<Estimate<size_t>>);
+  static_assert(!std::is_convertible_v<size_t, Proven<size_t>>);
+  static_assert(!std::is_convertible_v<size_t, Guard<size_t>>);
+  static_assert(!std::is_convertible_v<size_t, Estimate<size_t>>);
+  static_assert(!std::is_convertible_v<Proven<size_t>, size_t>);
+  static_assert(!std::is_convertible_v<Guard<size_t>, Proven<size_t>>);
+  static_assert(!std::is_convertible_v<Estimate<size_t>, Proven<size_t>>);
+  static_assert(!std::is_convertible_v<Proven<size_t>, Guard<size_t>>);
+  static_assert(!std::is_convertible_v<Estimate<size_t>, Guard<size_t>>);
+  static_assert(!std::is_convertible_v<Proven<size_t>, Estimate<size_t>>);
+  static_assert(!std::is_convertible_v<Guard<size_t>, Estimate<size_t>>);
+  static_assert(!std::is_constructible_v<Proven<size_t>, Estimate<size_t>>);
+  static_assert(!std::is_constructible_v<Proven<size_t>, Guard<size_t>>);
+
+  using T = FreqScopeTag;
+  const std::array<FreqScope, 12> scopes{
+      FreqScope{T::kStatic},
+      FreqScope{T::kQuery},
+      FreqScope{T::kBlock},
+      FreqScope{T::kSubRegion},
+      FreqScope::Dict(1, 10),
+      FreqScope::Dict(1, 11),
+      FreqScope::Dict(2, 10),
+      FreqScope::Dict(uint64_t{1} << 40, uint64_t{1} << 41),
+      FreqScope{T::kRun},
+      FreqScope{T::kTile},
+      FreqScope{T::kWord64},
+      FreqScope{T::kRow},
+  };
+
+  EXPECT_EQ(Proven<size_t>(0).value, 0U);
+  EXPECT_EQ(Guard<int>(7), Guard<int>(7));
+  EXPECT_NE(Estimate<size_t>(3), Estimate<size_t>(4));
+  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope::Dict(1, 10)),
+            FreqScope::Dict(1, 10));
+  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope::Dict(1, 11)),
+            FreqScope{T::kTile});
+  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope::Dict(2, 10)),
+            FreqScope{T::kTile});
+  EXPECT_EQ(FreqScope::Join(FreqScope::Dict(1, 10), FreqScope{T::kRun}),
+            FreqScope{T::kTile});
+  EXPECT_EQ(FreqScope::Dict(1, 10) <=> FreqScope{T::kRun},
+            std::partial_ordering::unordered);
+  EXPECT_EQ(FreqScope::Dict(1, 10) <=> FreqScope::Dict(1, 11),
+            std::partial_ordering::unordered);
+  EXPECT_LT(FreqScope{T::kSubRegion}, FreqScope::Dict(1, 10));
+  EXPECT_LT(FreqScope{T::kSubRegion}, FreqScope{T::kRun});
+  EXPECT_LT(FreqScope::Dict(1, 10), FreqScope{T::kTile});
+  EXPECT_LT(FreqScope{T::kTile}, FreqScope{T::kWord64});
+  EXPECT_LT(FreqScope{T::kWord64}, FreqScope{T::kRow});
+  const FreqScope noisy_query{T::kQuery, 99, 123};
+  EXPECT_EQ(noisy_query, FreqScope{T::kQuery});
+  EXPECT_EQ(FreqScope::Join(noisy_query, FreqScope{T::kStatic}).dict_id, 0U);
+  for (const auto& a : scopes) {
+    EXPECT_EQ(FreqScope::Join(a, a), a);
+    for (const auto& b : scopes) {
+      const auto ab = FreqScope::Join(a, b);
+      EXPECT_EQ(ab, FreqScope::Join(b, a));
+      EXPECT_EQ(a <= b, ab == b);
+      EXPECT_TRUE(a <= ab && b <= ab);
+      for (const auto& c : scopes) {
+        EXPECT_EQ(FreqScope::Join(ab, c),
+                  FreqScope::Join(a, FreqScope::Join(b, c)));
+      }
+    }
+  }
+
+  EffectFlags drop_only;
+  drop_only.can_drop = true;
+  EXPECT_EQ(EffectFlags{}, EffectFlags::Conservative());
+  EXPECT_EQ(EffectFlags::Pure().Meet(drop_only), drop_only);
+  EXPECT_EQ(EffectFlags::Pure().Meet(EffectFlags::Conservative()),
+            EffectFlags::Conservative());
+  EXPECT_EQ((LambEvaluation{}).ToEffectFlags(), EffectFlags::Pure());
+  EXPECT_EQ((LambEvaluation{.may_raise = true}).ToEffectFlags(),
+            EffectFlags::Conservative());
+  EXPECT_EQ((LambEvaluation{.volatile_call = true}).ToEffectFlags(),
+            EffectFlags::Conservative());
+  EXPECT_EQ((LambEvaluation{.unknown = true}).ToEffectFlags(),
+            EffectFlags::Conservative());
+  const LambEvaluation group_count{.scope = LambEvaluation::Scope::kWholeGroup,
+                                   .needs_count_bound = true};
+  EXPECT_EQ(group_count.ToEffectFlags(LambEvaluation::Scope::kRow, 10),
+            EffectFlags::Conservative());
+  EXPECT_EQ(group_count.ToEffectFlags(LambEvaluation::Scope::kWholeGroup),
+            EffectFlags::Conservative());
+  EXPECT_EQ(group_count.ToEffectFlags(LambEvaluation::Scope::kWholeGroup,
+                                      static_cast<uint64_t>(INT64_MAX) + 1),
+            EffectFlags::Conservative());
+  EXPECT_EQ(group_count.ToEffectFlags(LambEvaluation::Scope::kWholeGroup, 10),
+            drop_only);
+
+  const ReprFacts repr;
+  EXPECT_EQ(repr.alias_set, ReprFacts::kUnknownAliasSet);
+  EXPECT_EQ(repr.alignment, 1U);
+  EXPECT_EQ(repr.tail_padding_bytes, 0U);
+  EXPECT_FALSE(repr.slice_zero_padded);
+  EXPECT_NE(DomainKind::kBase, DomainKind::kGroup);
+  EXPECT_NE(ErrorRegime::kStrict, ErrorRegime::kSuppressed);
+
+  LambCardinality card;
+  card.rows = 0;
+  EXPECT_FALSE(card.ProvenUpperBound().has_value());
+  EXPECT_EQ(card.EstimatedRows(), Estimate<size_t>(0));
+  card.upper_bound = 5;
+  EXPECT_EQ(card.ProvenUpperBound(), Proven<size_t>(5));
+}
+
+TEST(HighProgramTest, LambEditorInsertOnEdgeEraseAndStableIds) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("editor_ins_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const auto base = ImportHigh(Input("t"));
+  const Schema schema = base.Instructions().front().schema;
+  HighProgram::Tail code(2);
+  code[0] = base.Instructions().front();
+  code[1].op = HighOp::kSlice;
+  code[1].schema = schema;
+  code[1].attrs = LambSlice{10, 0};
+  code[1].inputs = {{0, {}, {}}};
+  LambEditor edit(std::move(code));
+  ASSERT_SUCCESS(edit.GetStatus());
+  const LambOrigin orig0 = edit.Node(0).origin;
+  const LambOrigin orig1 = edit.Node(1).origin;
+
+  LambOp bad_dead;
+  bad_dead.op = HighOp::kSlice;
+  bad_dead.schema = schema;
+  bad_dead.attrs = LambSlice{1, 0};
+  bad_dead.inputs = {{99, {}, {}}};
+  EXPECT_FALSE(edit.Insert(bad_dead).HasValue());
+
+  LambOp bad_result = bad_dead;
+  bad_result.inputs = {{0, {}, {}, {}, 1}};
+  EXPECT_FALSE(edit.Insert(bad_result).HasValue());
+
+  LambOp bad_cmd;
+  bad_cmd.op = HighOp::kCommand;
+  bad_cmd.attrs = HighCommand{StatementType::kSelect};
+  EXPECT_FALSE(edit.Insert(bad_cmd).HasValue());
+
+  LambOp bad_region;
+  bad_region.op = HighOp::kEmpty;
+  bad_region.schema = schema;
+  bad_region.regions.push_back(HighRegion{});
+  EXPECT_FALSE(edit.Insert(bad_region).HasValue());
+  EXPECT_EQ(edit.Revision(), 0U);
+  EXPECT_EQ(edit.ArenaSize(), 2U);
+
+  LambOp wrong_schema;
+  wrong_schema.op = HighOp::kFilter;
+  wrong_schema.schema = Schema("other", {Column("k", ValueType::kInt64)});
+  EXPECT_FALSE(edit.InsertOnEdge({1, 0}, wrong_schema).HasValue());
+
+  LambOp non_unary;
+  non_unary.op = HighOp::kEmpty;
+  non_unary.schema = schema;
+  EXPECT_FALSE(edit.InsertOnEdge({1, 0}, non_unary).HasValue());
+
+  LambOp wrong_in;
+  wrong_in.op = HighOp::kFilter;
+  wrong_in.schema = schema;
+  wrong_in.inputs = {{1, {}, {}}};
+  EXPECT_FALSE(edit.InsertOnEdge({1, 0}, wrong_in).HasValue());
+  wrong_in.inputs = {{0, {}, {}}, {0, {}, {}}};
+  EXPECT_FALSE(edit.InsertOnEdge({1, 0}, wrong_in).HasValue());
+  EXPECT_EQ(edit.Revision(), 0U);
+  ASSERT_EQ(edit.Users(0).size(), 1U);
+  EXPECT_EQ(edit.Users(0).front(), (LambEditor::Use{1, 0}));
+
+  LambOp filter;
+  filter.op = HighOp::kFilter;
+  filter.schema = schema;
+  filter.predicate =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5})));
+  ASSIGN_OR_ASSERT_FAIL(LambEditor::NodeId, fid,
+                        edit.InsertOnEdge({1, 0}, std::move(filter)));
+  EXPECT_EQ(fid, 2U);
+  EXPECT_EQ(edit.Revision(), 1U);
+  EXPECT_EQ(edit.Node(0).origin, orig0);
+  EXPECT_EQ(edit.Node(1).origin, orig1);
+  EXPECT_EQ(edit.Node(fid).origin, (LambOrigin{0, 2}));
+  EXPECT_EQ(edit.Node(1).inputs[0].producer, fid);
+  EXPECT_EQ(edit.Root(), 1U);
+
+  LambOp extra;
+  extra.op = HighOp::kSlice;
+  extra.schema = schema;
+  extra.attrs = LambSlice{1, 0};
+  extra.inputs = {{0, {}, {}}};
+  ASSIGN_OR_ASSERT_FAIL(LambEditor::NodeId, eid, edit.Insert(std::move(extra)));
+  EXPECT_EQ(eid, 3U);
+  EXPECT_EQ(edit.Users(0).size(), 2U);
+
+  EXPECT_FALSE(edit.Erase(edit.Root()).ok());
+  EXPECT_FALSE(edit.Erase(0).ok());
+  EXPECT_FALSE(edit.Erase(fid).ok());
+  EXPECT_FALSE(edit.Erase(99).ok());
+  ASSERT_SUCCESS(edit.Erase(eid));
+  EXPECT_FALSE(edit.IsAlive(eid));
+  EXPECT_FALSE(edit.Erase(eid).ok());
+  EXPECT_EQ(edit.Users(0).size(), 1U);
+  EXPECT_EQ(edit.Users(0).front(), (LambEditor::Use{fid, 0}));
+  EXPECT_TRUE(edit.IsDemandStale(0));
+  EXPECT_TRUE(edit.IsAlive(fid));
+
+  HighQuery query{std::move(edit).Finish(), {}, {}};
+  ASSERT_SUCCESS(query.program.GetStatus());
+  ASSERT_EQ(query.program.Instructions().size(), 3U);
+  EXPECT_EQ(query.program.Instructions()[0].op, HighOp::kValues);
+  EXPECT_EQ(query.program.Instructions()[1].op, HighOp::kFilter);
+  EXPECT_EQ(query.program.Instructions()[2].op, HighOp::kSlice);
+  EXPECT_EQ(query.program.Output().producer, 2U);
+  EXPECT_EQ(query.program.Instructions()[1].origin, (LambOrigin{0, 2}));
+
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+  PipelineExecutor exec(&ctx, std::move(graph));
+  DataChunk batch;
+  size_t rows = 0;
+  while (exec.NextBatch(&batch)) rows += batch.Size();
+  ASSERT_SUCCESS(exec.GetStatus());
+  EXPECT_EQ(rows, 2U);
+}
+
+TEST(HighProgramTest, LambEditorReplaceAllUsesWithAndCycleChecks) {
+  const auto base = ImportHigh(Input("t"));
+  const Schema schema = base.Instructions().front().schema;
+  HighProgram::Tail code(3);
+  code[0] = base.Instructions().front();
+  code[1].op = HighOp::kSlice;
+  code[1].schema = schema;
+  code[1].attrs = LambSlice{2, 0};
+  code[1].inputs = {{0, {}, {}}};
+  code[2].op = HighOp::kSet;
+  code[2].schema = schema;
+  code[2].attrs = LambSet{{}, SetOperationKind::kUnionAll};
+  code[2].inputs = {{1, {}, {}}, {1, {}, {}}};
+  LambEditor edit(std::move(code));
+  ASSERT_SUCCESS(edit.GetStatus());
+
+  ASSERT_SUCCESS(edit.ReplaceAllUsesWith(1, 1));
+  EXPECT_EQ(edit.Revision(), 0U);
+  EXPECT_FALSE(edit.ReplaceAllUsesWith(0, 1).ok());
+  EXPECT_FALSE(edit.ReplaceAllUsesWith(0, 2).ok());
+  EXPECT_FALSE(edit.ReplaceAllUsesWith(1, 2).ok());
+  EXPECT_EQ(edit.Revision(), 0U);
+  EXPECT_EQ(edit.Users(1).size(), 2U);
+
+  LambOp wrong;
+  wrong.op = HighOp::kEmpty;
+  wrong.schema = Schema("w", {Column("k", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(LambEditor::NodeId, wid, edit.Insert(std::move(wrong)));
+  const size_t rev_before = edit.Revision();
+  EXPECT_FALSE(edit.ReplaceAllUsesWith(1, wid).ok());
+  EXPECT_EQ(edit.Revision(), rev_before);
+  EXPECT_EQ(edit.Users(1).size(), 2U);
+
+  LambOp one_row;
+  one_row.op = HighOp::kValues;
+  one_row.schema = schema;
+  one_row.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+      Row({Value(int64_t{9}), Value(int64_t{8}), Value(int64_t{7})})});
+  ASSIGN_OR_ASSERT_FAIL(LambEditor::NodeId, rid,
+                        edit.Insert(std::move(one_row)));
+  EXPECT_GT(rid, 2U);
+
+  ASSERT_SUCCESS(edit.ReplaceAllUsesWith(1, rid));
+  EXPECT_TRUE(edit.Users(1).empty());
+  EXPECT_EQ(edit.Users(rid).size(), 2U);
+  EXPECT_EQ(edit.Cardinalities()[2].rows, 2U);
+
+  ASSERT_SUCCESS(edit.ReplaceOperand({1, 0}, rid));
+  EXPECT_EQ(edit.Node(1).inputs[0].producer, rid);
+  EXPECT_FALSE(edit.ReplaceOperand({1, 0}, 1).ok());
+
+  ASSERT_SUCCESS(edit.ReplaceAllUsesWith(2, rid));
+  EXPECT_EQ(edit.Root(), rid);
+  const HighProgram finished = std::move(edit).Finish();
+  ASSERT_SUCCESS(finished.GetStatus());
+  ASSERT_EQ(finished.Instructions().size(), 1U);
+  EXPECT_EQ(finished.Instructions()[0].op, HighOp::kValues);
+  EXPECT_EQ(finished.Cardinality(0).rows, 1U);
+}
+
+TEST(HighProgramTest, LambEditorNarrowSchemaRemapsSlotsAndRollsBackAtomically) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("editor_narrow_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+            Column("x", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("k", ValueType::kInt64), Column("xp", ValueType::kInt64)});
+  const auto build_chain = [&] {
+    HighProgram::Tail code(4);
+    code[0].op = HighOp::kValues;
+    code[0].schema = schema;
+    code[0].attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(int64_t{100}), Value(int64_t{5})}),
+        Row({Value(int64_t{2}), Value(int64_t{200}), Value(int64_t{3})}),
+        Row({Value(int64_t{3}), Value(int64_t{300}), Value(int64_t{5})}),
+    });
+    code[0].provided_order = {{0, true, true, Collation::kNone},
+                              {1, true, true, Collation::kNone},
+                              {2, false, false, Collation::kNone}};
+    code[1].op = HighOp::kOrder;
+    code[1].schema = schema;
+    code[1].inputs = {{0, {}, {}}};
+    code[1].attrs =
+        LambOrdering{{{ColumnValueExp("t.x"), true, true, Collation::kNone, 2},
+                      {ColumnValueExp("t.k"), true, true, Collation::kNone, 0}},
+                     0};
+    code[2].op = HighOp::kDistinct;
+    code[2].schema = schema;
+    code[2].inputs = {{1, {}, {}}};
+    code[2].attrs = LambDistinct{LambDistinct::Slots{2}, false};
+    code[3].op = HighOp::kMap;
+    code[3].schema = out_schema;
+    code[3].inputs = {{2, {}, {}}};
+    code[3].columns = {
+        NamedExpression("k", ColumnValueExp("t.k")),
+        NamedExpression("xp", BinaryExpressionExp(
+                                  ColumnValueExp("t.x"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1})))),
+    };
+    const HighProgram bound(std::move(code));
+    EXPECT_TRUE(bound.Valid());
+    const auto ins = bound.Instructions();
+    return HighProgram::Tail(ins.begin(), ins.end());
+  };
+
+  const std::array<size_t, 2> keep_kx{0, 2};
+  const std::array<size_t, 3> keep_id{0, 1, 2};
+  const std::array<size_t, 2> keep_dup{0, 0};
+  const std::array<size_t, 2> keep_oob{0, 3};
+  const std::array<size_t, 2> keep_ks{0, 1};
+
+  LambEditor edit(build_chain());
+  ASSERT_SUCCESS(edit.GetStatus());
+  ASSERT_TRUE(edit.Node(3).ProjectionStage());
+  EXPECT_EQ(edit.Node(3).ProjectionStage()->items.front().inputs,
+            (std::vector<size_t>{2}));
+
+  ASSERT_SUCCESS(edit.NarrowSchema(0, keep_id));
+  EXPECT_FALSE(edit.NarrowSchema(0, keep_dup).ok());
+  EXPECT_FALSE(edit.NarrowSchema(0, keep_oob).ok());
+  EXPECT_FALSE(edit.NarrowSchema(0, keep_ks).ok());
+  EXPECT_FALSE(edit.NarrowSchema(0, keep_kx,
+                                 [&](size_t user, std::span<const size_t>) {
+                                   return edit.NarrowSchema(
+                                       user, keep_kx,
+                                       [&](size_t, std::span<const size_t>) {
+                                         return Status::kInvalidArgument;
+                                       });
+                                 })
+                   .ok());
+  // Even if rewrite_user swallows an inner NarrowSchema failure after partial
+  // mutation of `user`, the outermost call must still fail and roll back.
+  EXPECT_FALSE(edit.NarrowSchema(0, keep_kx,
+                                 [&](size_t user, std::span<const size_t>) {
+                                   (void)edit.NarrowSchema(
+                                       user, keep_kx,
+                                       [&](size_t, std::span<const size_t>) {
+                                         return Status::kInvalidArgument;
+                                       });
+                                   return Status::kSuccess;
+                                 })
+                   .ok());
+  EXPECT_FALSE(edit.NarrowSchema(0, keep_kx,
+                                 [&](size_t, std::span<const size_t>) {
+                                   LambOp leaf;
+                                   leaf.op = HighOp::kEmpty;
+                                   leaf.schema = schema;
+                                   return edit.Insert(leaf).GetStatus();
+                                 })
+                   .ok());
+  EXPECT_EQ(edit.Revision(), 0U);
+  EXPECT_EQ(edit.Node(0).schema.ColumnCount(), 3U);
+  EXPECT_EQ(edit.Node(0).Values()->front().Count(), 3U);
+  EXPECT_EQ(edit.Node(0).provided_order.size(), 3U);
+  EXPECT_EQ(edit.Node(1).schema.ColumnCount(), 3U);
+  EXPECT_EQ(edit.Node(1).OrderKeys().front().column_slot, 2U);
+  EXPECT_EQ(edit.Node(2).Distinct()->KeySlots(), (LambDistinct::Slots{2}));
+  EXPECT_TRUE(edit.Node(3).ProjectionStage());
+
+  ASSERT_SUCCESS(edit.NarrowSchema(
+      0, keep_kx, [&](size_t u1, std::span<const size_t> map1) {
+        EXPECT_EQ(map1[0], 0U);
+        EXPECT_EQ(map1[1], LambEditor::kInvalidSlot);
+        EXPECT_EQ(map1[2], 1U);
+        return edit.NarrowSchema(u1, keep_kx,
+                                 [&](size_t u2, std::span<const size_t>) {
+                                   return edit.NarrowSchema(u2, keep_kx);
+                                 });
+      }));
+  EXPECT_EQ(edit.Revision(), 1U);
+  EXPECT_EQ(edit.Node(0).schema.ColumnCount(), 2U);
+  EXPECT_EQ(edit.Node(0).Values()->front().Count(), 2U);
+  ASSERT_EQ(edit.Node(0).provided_order.size(), 1U);
+  EXPECT_EQ(edit.Node(0).provided_order[0].slot, 0U);
+  EXPECT_EQ(edit.Node(1).OrderKeys().front().column_slot, 1U);
+  EXPECT_EQ(edit.Node(1).OrderKeys()[1].column_slot, 0U);
+  EXPECT_EQ(edit.Node(2).Distinct()->KeySlots(), (LambDistinct::Slots{1}));
+  EXPECT_EQ(edit.Node(3).Stage(), nullptr);
+  EXPECT_TRUE(edit.IsDemandStale(0));
+
+  HighQuery query{std::move(edit).Finish(), {}, {}};
+  ASSERT_SUCCESS(query.program.GetStatus());
+  ASSERT_TRUE(query.program.Instructions()[3].ProjectionStage());
+  EXPECT_EQ(
+      query.program.Instructions()[3].ProjectionStage()->items.front().inputs,
+      (std::vector<size_t>{1}));
+
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+  PipelineExecutor exec(&ctx, std::move(graph));
+  DataChunk batch;
+  std::vector<Row> rows;
+  while (exec.NextBatch(&batch))
+    for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+  ASSERT_SUCCESS(exec.GetStatus());
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{2}), Value(int64_t{4})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{1}), Value(int64_t{6})}));
+
+  // Self-join HighInput::keys, LambMinMax::value_slot, kAlias VerifyShape
+  // rollback, and kWindow ranking_limit->slot remap.
+  {
+    HighProgram::Tail sj(2);
+    sj[0].op = HighOp::kValues;
+    sj[0].schema = schema;
+    sj[0].attrs = std::make_shared<const std::vector<Row>>();
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("t", "x")};
+    hj->right_keys = {ColumnName("t", "x")};
+    sj[1].op = HighOp::kJoin;
+    sj[1].schema = schema + schema;
+    sj[1].attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    sj[1].inputs = {{0, {}, {}, {2}}, {0, {}, {}, {2}}};
+    LambEditor sj_edit(std::move(sj));
+    size_t calls = 0;
+    const std::array<size_t, 4> keep_join{0, 2, 3, 5};
+    ASSERT_SUCCESS(sj_edit.NarrowSchema(
+        0, keep_kx, [&](size_t u, std::span<const size_t>) {
+          ++calls;
+          return sj_edit.NarrowSchema(u, keep_join);
+        }));
+    EXPECT_EQ(calls, 1U);
+    EXPECT_EQ(sj_edit.Node(1).inputs[0].keys, (std::vector<slot_t>{1}));
+    EXPECT_EQ(sj_edit.Node(1).inputs[1].keys, (std::vector<slot_t>{1}));
+    ASSERT_SUCCESS(std::move(sj_edit).Finish().GetStatus());
+  }
+  {
+    HighProgram::Tail mm(2);
+    mm[0].op = HighOp::kValues;
+    mm[0].schema = schema;
+    mm[0].attrs = std::make_shared<const std::vector<Row>>();
+    mm[1].op = HighOp::kMinMaxIndex;
+    mm[1].schema = Schema("", {Column("x", ValueType::kInt64)});
+    mm[1].attrs = LambMinMax{2};
+    mm[1].inputs = {{0, {}, {}}};
+    LambEditor mm_edit(std::move(mm));
+    ASSERT_SUCCESS(mm_edit.NarrowSchema(0, keep_kx));
+    EXPECT_EQ(std::get<LambMinMax>(mm_edit.Node(1).attrs).value_slot, 1U);
+  }
+  {
+    HighProgram::Tail al(2);
+    al[0].op = HighOp::kValues;
+    al[0].schema = schema;
+    al[0].attrs = std::make_shared<const std::vector<Row>>();
+    al[1].op = HighOp::kAlias;
+    al[1].schema = schema;
+    al[1].attrs = std::make_shared<const HighSource>();
+    al[1].inputs = {{0, {}, {}}};
+    LambEditor al_edit(std::move(al));
+    EXPECT_FALSE(al_edit.NarrowSchema(0, keep_kx).ok());
+    EXPECT_EQ(al_edit.Revision(), 0U);
+    EXPECT_EQ(al_edit.Node(0).schema.ColumnCount(), 3U);
+  }
+  {
+    auto r1 = std::make_shared<WindowFunctionCallExpression>();
+    r1->function = "ROW_NUMBER";
+    r1->order_by.push_back({.expression = ColumnValueExp("t.k")});
+    auto r2 = std::make_shared<WindowFunctionCallExpression>();
+    r2->function = "RANK";
+    r2->order_by.push_back({.expression = ColumnValueExp("t.x")});
+    auto spec = std::make_shared<LambWindow::Spec>();
+    spec->outputs = {NamedExpression("rn", r1), NamedExpression("rk", r2)};
+    HighProgram::Tail win(2);
+    win[0].op = HighOp::kValues;
+    win[0].schema = schema;
+    win[0].attrs = std::make_shared<const std::vector<Row>>();
+    win[1].op = HighOp::kWindow;
+    win[1].schema = schema + Schema("w", {Column("rn", ValueType::kInt64),
+                                          Column("rk", ValueType::kInt64)});
+    win[1].inputs = {{0, {}, {}}};
+    win[1].attrs = LambWindow{spec, HighRankingLimit{1, 5}, false, false};
+    LambEditor w_edit(std::move(win));
+    ASSERT_SUCCESS(w_edit.GetStatus());
+    const std::array<size_t, 4> drop_ranked{0, 1, 2, 3};
+    EXPECT_FALSE(w_edit.NarrowSchema(1, drop_ranked).ok());
+    EXPECT_EQ(w_edit.Node(1).Window()->ranking_limit->slot, 1U);
+    const std::array<size_t, 4> keep_ranked{0, 1, 2, 4};
+    ASSERT_SUCCESS(w_edit.NarrowSchema(1, keep_ranked));
+    ASSERT_EQ(w_edit.Node(1).Window()->spec->outputs.size(), 1U);
+    EXPECT_EQ(w_edit.Node(1).Window()->ranking_limit->slot, 0U);
+
+    HighProgram::Tail win_ovf(2);
+    win_ovf[0].op = HighOp::kValues;
+    win_ovf[0].schema = schema;
+    win_ovf[0].attrs = std::make_shared<const std::vector<Row>>();
+    win_ovf[1].op = HighOp::kWindow;
+    win_ovf[1].schema = schema + Schema("w", {Column("rn", ValueType::kInt64),
+                                              Column("rk", ValueType::kInt64)});
+    win_ovf[1].inputs = {{0, {}, {}}};
+    win_ovf[1].attrs =
+        LambWindow{spec, HighRankingLimit{SIZE_MAX, 5}, false, false};
+    LambEditor ovf_edit(std::move(win_ovf));
+    EXPECT_FALSE(ovf_edit.NarrowSchema(1, keep_ranked).ok());
+    EXPECT_EQ(ovf_edit.Revision(), 0U);
+  }
+  // Unprojected kScan populates scan->projection; reordered/empty/mismatched,
+  // select-bearing, non-kScan scan ops, and kReduce fail closed.
+  {
+    const Table table(schema, 1);
+    auto make_scan_op = [&](HighOp op, const Schema& scan_schema,
+                            bool with_select = false) {
+      auto hs = std::make_shared<HighScan>();
+      hs->table = &table;
+      hs->schema = scan_schema;
+      if (with_select) {
+        hs->select.emplace_back("k", ColumnValueExp("t.k"));
+      }
+      LambOp n;
+      n.op = op;
+      n.schema = schema;
+      n.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+      return n;
+    };
+    const std::array<size_t, 2> reordered{2, 0};
+    LambEditor s_edit({make_scan_op(HighOp::kScan, schema)});
+    ASSERT_SUCCESS(s_edit.GetStatus());
+    EXPECT_FALSE(s_edit.NarrowSchema(0, reordered).ok());
+    EXPECT_FALSE(s_edit.NarrowSchema(0, std::span<const size_t>{}).ok());
+    EXPECT_EQ(s_edit.Revision(), 0U);
+    EXPECT_FALSE(s_edit.Node(0).Scan()->projection.has_value());
+    ASSERT_SUCCESS(s_edit.NarrowSchema(0, keep_kx));
+    ASSERT_TRUE(s_edit.Node(0).Scan()->projection.has_value());
+    EXPECT_EQ(*s_edit.Node(0).Scan()->projection, (std::vector<slot_t>{0, 2}));
+    const std::array<size_t, 1> keep_second{1};
+    ASSERT_SUCCESS(s_edit.NarrowSchema(0, keep_second));
+    EXPECT_EQ(*s_edit.Node(0).Scan()->projection, (std::vector<slot_t>{2}));
+
+    LambEditor mismatch_edit({make_scan_op(
+        HighOp::kScan, Schema("t", {Column("k", ValueType::kInt64)}))});
+    EXPECT_FALSE(mismatch_edit.NarrowSchema(0, keep_kx).ok());
+    LambEditor select_edit({make_scan_op(HighOp::kScan, schema, true)});
+    EXPECT_FALSE(select_edit.NarrowSchema(0, keep_kx).ok());
+    LambEditor bitmap_edit({make_scan_op(HighOp::kBitmapScan, schema)});
+    EXPECT_FALSE(bitmap_edit.NarrowSchema(0, keep_kx).ok());
+    EXPECT_EQ(bitmap_edit.Revision(), 0U);
+
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->groups.emplace_back("k", ColumnValueExp("t.k"));
+    rspec->outputs.emplace_back("c", std::make_shared<AggregateExpression>(
+                                         AggregationType::kCount, nullptr));
+    HighProgram::Tail red(2);
+    red[0].op = HighOp::kValues;
+    red[0].schema = schema;
+    red[0].attrs = std::make_shared<const std::vector<Row>>();
+    red[1].op = HighOp::kReduce;
+    red[1].schema = Schema(
+        "g", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64)});
+    red[1].inputs = {{0, {}, {}}};
+    red[1].attrs = std::shared_ptr<const LambReduceSpec>(rspec);
+    LambEditor r_edit(std::move(red));
+    const std::array<size_t, 1> keep_first{0};
+    EXPECT_FALSE(r_edit.NarrowSchema(1, keep_first).ok());
+    EXPECT_EQ(r_edit.Revision(), 0U);
+    EXPECT_EQ(r_edit.Node(1).schema.ColumnCount(), 2U);
+    EXPECT_EQ(r_edit.Node(1).ReduceSpec(), rspec);
+  }
+}
+
+TEST(HighProgramTest, LambEditorCompactAndIncrementalTopoBackwardInvalidation) {
+  const Schema schema = Input("t")->GetSchema();
+  const Table table(schema, 1);
+  auto hs = std::make_shared<HighScan>();
+  hs->table = &table;
+  hs->schema = schema;
+
+  HighProgram::Tail code(4);
+  code[0].op = HighOp::kEmpty;  // Unreachable sibling.
+  code[0].schema = schema;
+  code[1].op = HighOp::kScan;
+  code[1].schema = schema;
+  code[1].attrs = std::shared_ptr<const HighScan>(hs);
+  code[1].provided_order = {{0, true, true, Collation::kNone}};
+  code[2].op = HighOp::kFilter;
+  code[2].schema = schema;
+  code[2].inputs = {{1, {}, {}}};
+  code[2].predicate =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  code[2].provided_order = {{0, true, true, Collation::kNone}};
+  code[2].bound_effects = {};
+  code[3].op = HighOp::kSlice;
+  code[3].schema = schema;
+  code[3].inputs = {{2, {}, {}}};
+  code[3].attrs = LambSlice{2, 0};
+
+  LambEditor edit(std::move(code));
+  ASSERT_SUCCESS(edit.GetStatus());
+  ASSERT_EQ(edit.Cardinalities()[2].snapshot_source, HighRows{1});
+
+  // Insert a duplicate filter on edge (1 -> 2) at out-of-order NodeId 4, and
+  // confirm forward/backward invalidation and R3/R7 handle out-of-order IDs.
+  LambOp dup_filter;
+  dup_filter.op = HighOp::kFilter;
+  dup_filter.schema = schema;
+  dup_filter.predicate = edit.Node(2).predicate;
+  ASSIGN_OR_ASSERT_FAIL(LambEditor::NodeId, df,
+                        edit.InsertOnEdge({2, 0}, std::move(dup_filter)));
+  EXPECT_EQ(df, 4U);
+  EXPECT_TRUE(edit.Node(2).provided_order.empty());
+  EXPECT_EQ(edit.Node(1).provided_order.size(), 1U);
+  EXPECT_TRUE(edit.Node(2).bound_effects.unknown);
+  EXPECT_TRUE(edit.IsDemandStale(df));
+  EXPECT_TRUE(edit.IsDemandStale(1));
+  EXPECT_FALSE(edit.IsDemandStale(0));
+  EXPECT_EQ(edit.Cardinalities()[2].snapshot_source, HighRows{1});
+
+  const size_t rev_before_compact = edit.Revision();
+  ASSERT_SUCCESS(edit.Compact());
+  EXPECT_EQ(edit.Revision(), rev_before_compact);
+  ASSERT_EQ(edit.ArenaSize(), 4U);
+  EXPECT_EQ(edit.Root(), 3U);
+  EXPECT_EQ(edit.Node(0).op, HighOp::kScan);
+  EXPECT_EQ(edit.Node(1).op, HighOp::kFilter);
+  EXPECT_EQ(edit.Node(1).origin, (LambOrigin{0, 4}));
+  EXPECT_EQ(edit.Node(2).op, HighOp::kFilter);
+  EXPECT_EQ(edit.Node(2).origin, (LambOrigin{0, 2}));
+  EXPECT_EQ(edit.Node(3).op, HighOp::kSlice);
+  EXPECT_EQ(edit.Cardinalities()[0].snapshot_source, HighRows{0});
+  EXPECT_EQ(edit.Cardinalities()[2].snapshot_source, HighRows{0});
+
+  const HighProgram prog = std::move(edit).Finish();
+  ASSERT_SUCCESS(prog.GetStatus());
+  EXPECT_TRUE(prog.Instructions()[2].predicate_enforced);
+
+  // Out-of-order producer (NodeId 3 -> NodeId 1 -> NodeId 2) updates
+  // Cardinalities() in topological order without prior Compact().
+  HighProgram::Tail ooo(3);
+  ooo[0] = ImportHigh(Input("t")).Instructions().front();
+  ooo[1].op = HighOp::kSlice;
+  ooo[1].schema = schema;
+  ooo[1].inputs = {{0, {}, {}}};
+  ooo[1].attrs = LambSlice{2, 0};
+  ooo[2].op = HighOp::kSlice;
+  ooo[2].schema = schema;
+  ooo[2].inputs = {{1, {}, {}}};
+  ooo[2].attrs = LambSlice{10, 0};
+  LambEditor ooo_edit(std::move(ooo));
+  ASSERT_EQ(ooo_edit.Cardinalities()[2].rows, 2U);
+  LambOp single;
+  single.op = HighOp::kValues;
+  single.schema = schema;
+  single.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+      Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})})});
+  ASSIGN_OR_ASSERT_FAIL(LambEditor::NodeId, sid,
+                        ooo_edit.Insert(std::move(single)));
+  ASSERT_SUCCESS(ooo_edit.ReplaceOperand({1, 0}, sid));
+  EXPECT_EQ(ooo_edit.Cardinalities()[1].rows, 1U);
+  EXPECT_EQ(ooo_edit.Cardinalities()[2].rows, 1U);
+  EXPECT_TRUE(ooo_edit.IsDemandStale(0));
+  EXPECT_TRUE(ooo_edit.IsDemandStale(sid));
+
+  // R3 also sees out-of-order NodeIds when Finish() runs before Compact().
+  HighProgram::Tail r3_ooo(2);
+  r3_ooo[0] = ImportHigh(Input("t")).Instructions().front();
+  r3_ooo[1].op = HighOp::kFilter;
+  r3_ooo[1].schema = schema;
+  r3_ooo[1].inputs = {{0, {}, {}}};
+  r3_ooo[1].predicate =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  LambEditor r3_edit(std::move(r3_ooo));
+  LambOp earlier;
+  earlier.op = HighOp::kFilter;
+  earlier.schema = schema;
+  earlier.predicate = r3_edit.Node(1).predicate;
+  ASSERT_TRUE(r3_edit.InsertOnEdge({1, 0}, std::move(earlier)).HasValue());
+  const HighProgram r3_prog = std::move(r3_edit).Finish();
+  ASSERT_SUCCESS(r3_prog.GetStatus());
+  ASSERT_EQ(r3_prog.Instructions().size(), 3U);
+  EXPECT_FALSE(r3_prog.Instructions()[1].predicate_enforced);
+  EXPECT_TRUE(r3_prog.Instructions()[2].predicate_enforced);
+}
+
+TEST(HighProgramTest, R1EliminatesOnlyTrueIdentityMaps) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r1_idmap_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const LambOp leaf = ImportHigh(Input("t")).Instructions().front();
+  const Schema schema = leaf.schema;
+  auto make_id_map = [&](size_t src) {
+    LambOp m;
+    m.op = HighOp::kMap;
+    m.schema = schema;
+    m.inputs = {{src, {}, {}}};
+    m.columns = {NamedExpression("k", ColumnValueExp("t.k")),
+                 NamedExpression("s", ColumnValueExp("t.s")),
+                 NamedExpression("x", ColumnValueExp("t.x"))};
+    return m;
+  };
+
+  // Root and chained mid-DAG identity maps are removed, letting R3 eliminate
+  // a duplicate filter across them while preserving downstream planned_rows.
+  {
+    const HighProgram root_id({leaf, make_id_map(0)});
+    ASSERT_SUCCESS(root_id.GetStatus());
+    ASSERT_EQ(root_id.Instructions().size(), 1U);
+    EXPECT_EQ(root_id.Instructions()[0].op, HighOp::kValues);
+    EXPECT_NE(root_id.Explain().find("identity_map(removed=1)"),
+              std::string::npos);
+  }
+  {
+    const Expression pred =
+        BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    LambOp f1;
+    f1.op = HighOp::kFilter;
+    f1.schema = schema;
+    f1.inputs = {{0, {}, {}}};
+    f1.predicate = pred;
+    f1.planned_rows = 2;
+    LambOp f2 = f1;
+    f2.inputs = {{3, {}, {}}};
+    f2.planned_rows = 2;
+    HighQuery query{
+        HighProgram({leaf, f1, make_id_map(1), make_id_map(2), f2}), {}, {}};
+    ASSERT_SUCCESS(query.program.GetStatus());
+    ASSERT_EQ(query.program.Instructions().size(), 3U);
+    EXPECT_TRUE(query.program.Instructions()[2].predicate_enforced);
+    EXPECT_EQ(query.program.Cardinality(2).rows, 2U);
+    EXPECT_NE(query.program.Explain().find("identity_map(removed=2)"),
+              std::string::npos);
+
+    PipelineGraph graph;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    size_t rows = 0;
+    while (exec.NextBatch(&batch)) rows += batch.Size();
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(rows, 2U);
+
+    LambOp other_filter = f1;
+    other_filter.inputs = {{2, {}, {}}};
+    other_filter.predicate =
+        BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{2})));
+    other_filter.planned_rows = 1;
+    const HighProgram preserved({leaf, f1, make_id_map(1), other_filter});
+    ASSERT_SUCCESS(preserved.GetStatus());
+    ASSERT_EQ(preserved.Instructions().size(), 3U);
+    EXPECT_EQ(preserved.Cardinality(2).rows, 1U);
+  }
+
+  // Non-identity variations must all be preserved.
+  const auto kept = [&](LambOp m) {
+    const HighProgram p({leaf, std::move(m)});
+    EXPECT_TRUE(p.Valid()) << p.GetStatus().GetMessage();
+    return p.Instructions().size() == 2U &&
+           p.Instructions()[1].op == HighOp::kMap;
+  };
+  {
+    auto m = make_id_map(0);
+    m.columns[0].name = "renamed";
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    m.schema = schema.WithName("u");
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    std::swap(m.columns[0], m.columns[1]);
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    m.columns[1] = NamedExpression("s", ColumnValueExp("t.k"));
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    m.columns[0].expression =
+        BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kAdd,
+                            ConstantValueExp(Value(int64_t{0})));
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    m.schema = Schema("t", {schema.GetColumn(0).WithNotNull(true),
+                            schema.GetColumn(1), schema.GetColumn(2)});
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    Column ucol = schema.GetColumn(0);
+    ucol.SetUnsigned(true);
+    m.schema = Schema("t", {ucol, schema.GetColumn(1), schema.GetColumn(2)});
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    m.shared_cte = 7;
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    m.columns[0].star_modifiers = std::make_shared<StarModifiers>();
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    auto m = make_id_map(0);
+    auto stage = std::make_shared<LambProjectionStage>();
+    stage->masked_call = BinaryOperation::kAnd;
+    m.attrs = LambStage{HighRows{0}, std::move(stage)};
+    EXPECT_TRUE(kept(std::move(m)));
+  }
+  {
+    Column ci("v", ValueType::kVarChar);
+    ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    LambOp s_leaf;
+    s_leaf.op = HighOp::kValues;
+    s_leaf.schema = Schema("t", {Column("v", ValueType::kVarChar)});
+    s_leaf.attrs = std::make_shared<const std::vector<Row>>();
+    LambOp m;
+    m.op = HighOp::kMap;
+    m.schema = Schema("t", {ci});
+    m.inputs = {{0, {}, {}}};
+    m.columns = {NamedExpression("v", ColumnValueExp("t.v"))};
+    const HighProgram p({s_leaf, m});
+    ASSERT_SUCCESS(p.GetStatus());
+    EXPECT_EQ(p.Instructions().size(), 2U);
+  }
+}
+
+TEST(HighProgramTest, R4aFoldsProvenEmptyBranchesAndPreservesSemantics) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r4a_empty_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const LambOp a_rows = ImportHigh(Input("a")).Instructions().front();
+  const LambOp b_rows = ImportHigh(Input("b")).Instructions().front();
+  const Schema a_sc = a_rows.schema;
+  const Schema b_sc = b_rows.schema;
+  const auto make_empty = [](const Schema& sc) {
+    LambOp e;
+    e.op = HighOp::kEmpty;
+    e.schema = sc;
+    return e;
+  };
+  const auto stmt = [](HighProgram::Tail code) {
+    return LambEditor(std::move(code), {}, LambBinding::kStatement).Finish();
+  };
+  const auto run_rows = [&](HighProgram prog) {
+    HighQuery query{std::move(prog), {}, {}};
+    PipelineGraph graph;
+    EXPECT_TRUE(PipelineLowering::LowerHigh(query, ctx, &graph).ok());
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> out;
+    while (exec.NextBatch(&batch))
+      for (size_t i = 0; i < batch.Size(); ++i) out.push_back(batch.RowAt(i));
+    EXPECT_TRUE(exec.GetStatus().ok()) << exec.GetStatus().GetMessage();
+    return out;
+  };
+  const auto is_single_empty = [](const HighProgram& p) {
+    return p.Valid() && p.Instructions().size() == 1U &&
+           p.Instructions()[0].op == HighOp::kEmpty;
+  };
+  const auto expect_not_folded = [](const HighProgram& p) {
+    EXPECT_TRUE(p.Valid()) << p.GetStatus().GetMessage();
+    EXPECT_FALSE(p.Instructions().empty());
+    if (!p.Instructions().empty()) {
+      EXPECT_NE(p.Instructions().back().op, HighOp::kEmpty);
+    }
+  };
+
+  // kEmpty alone is idempotent.
+  {
+    const HighProgram p = stmt({make_empty(a_sc)});
+    ASSERT_TRUE(is_single_empty(p));
+    EXPECT_NE(p.Explain().find("LambIR revision=0 "), std::string::npos);
+    EXPECT_EQ(p.Explain().find("empty_fold"), std::string::npos);
+  }
+
+  // Unary ops and grouped kReduce over proven-empty fold to kEmpty; kReusable
+  // keeps logical operators for subsequent edits.
+  {
+    LambOp f;
+    f.op = HighOp::kFilter;
+    f.schema = a_sc;
+    f.inputs = {{0, {}, {}}};
+    f.predicate =
+        BinaryExpressionExp(ColumnValueExp("a.k"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    const HighProgram reusable = LambEditor({make_empty(a_sc), f}).Finish();
+    ASSERT_SUCCESS(reusable.GetStatus());
+    EXPECT_EQ(reusable.Instructions().size(), 2U);
+
+    const HighProgram folded = stmt({make_empty(a_sc), f});
+    EXPECT_TRUE(is_single_empty(folded));
+    EXPECT_NE(folded.Explain().find("empty_fold(rewritten=1)"),
+              std::string::npos);
+
+    LambOp m;
+    m.op = HighOp::kMap;
+    m.schema = Schema("o", {Column("v", ValueType::kInt64)});
+    m.inputs = {{0, {}, {}}};
+    m.columns = {NamedExpression(
+        "v", BinaryExpressionExp(ColumnValueExp("a.x"), BinaryOperation::kAdd,
+                                 ConstantValueExp(Value(int64_t{1}))))};
+    EXPECT_TRUE(is_single_empty(stmt({make_empty(a_sc), m})));
+
+    LambOp ord;
+    ord.op = HighOp::kOrder;
+    ord.schema = a_sc;
+    ord.inputs = {{0, {}, {}}};
+    ord.attrs = LambOrdering{
+        {{ColumnValueExp("a.k"), true, true, Collation::kNone}}, 0};
+    EXPECT_TRUE(is_single_empty(stmt({make_empty(a_sc), ord})));
+
+    LambOp dist;
+    dist.op = HighOp::kDistinct;
+    dist.schema = a_sc;
+    dist.inputs = {{0, {}, {}}};
+    dist.attrs = LambDistinct{};
+    EXPECT_TRUE(is_single_empty(stmt({make_empty(a_sc), dist})));
+
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "ROW_NUMBER";
+    call->order_by.push_back({.expression = ColumnValueExp("a.x")});
+    auto wspec = std::make_shared<LambWindow::Spec>();
+    wspec->outputs.emplace_back("rn", call);
+    LambOp win;
+    win.op = HighOp::kWindow;
+    win.schema = a_sc + Schema("w", {Column("rn", ValueType::kInt64)});
+    win.inputs = {{0, {}, {}}};
+    win.attrs = LambWindow{wspec, std::nullopt, false, false};
+    EXPECT_TRUE(is_single_empty(stmt({make_empty(a_sc), win})));
+
+    LambOp unnest;
+    unnest.op = HighOp::kUnnest;
+    unnest.schema = a_sc;
+    unnest.inputs = {{0, {}, {}}};
+    unnest.attrs = std::make_shared<const HighSource>();
+    EXPECT_TRUE(is_single_empty(stmt({make_empty(a_sc), unnest})));
+
+    auto gspec = std::make_shared<LambReduceSpec>();
+    gspec->groups.emplace_back("k", ColumnValueExp("a.k"));
+    gspec->outputs.emplace_back("c", std::make_shared<AggregateExpression>(
+                                         AggregationType::kCount, nullptr));
+    LambOp grouped;
+    grouped.op = HighOp::kReduce;
+    grouped.schema = Schema(
+        "g", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64)});
+    grouped.inputs = {{0, {}, {}}};
+    grouped.attrs = std::shared_ptr<const LambReduceSpec>(std::move(gspec));
+    EXPECT_TRUE(is_single_empty(stmt({make_empty(a_sc), grouped})));
+
+    // LIMIT 0 over pure non-empty input and R3 contradiction fold to kEmpty.
+    LambOp lim0;
+    lim0.op = HighOp::kSlice;
+    lim0.schema = a_sc;
+    lim0.inputs = {{0, {}, {}}};
+    lim0.attrs = LambSlice{0, 0};
+    EXPECT_TRUE(is_single_empty(stmt({a_rows, lim0})));
+
+    LambOp pos = f;
+    pos.predicate =
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{0})),
+                            BinaryOperation::kLessThan, ColumnValueExp("a.k"));
+    LambOp lt1 = f;
+    lt1.inputs = {{1, {}, {}}};
+    lt1.predicate =
+        BinaryExpressionExp(ColumnValueExp("a.k"), BinaryOperation::kLessThan,
+                            ConstantValueExp(Value(int64_t{1})));
+    EXPECT_TRUE(is_single_empty(stmt({a_rows, pos, lt1})));
+
+    // Ungrouped global aggregate over empty MUST NOT fold (returns 1 row).
+    auto sspec = std::make_shared<LambReduceSpec>();
+    sspec->outputs.emplace_back("c", std::make_shared<AggregateExpression>(
+                                         AggregationType::kCount, nullptr));
+    sspec->outputs.emplace_back(
+        "s",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("a.x")));
+    LambOp global;
+    global.op = HighOp::kReduce;
+    global.schema = Schema(
+        "", {Column("c", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    global.inputs = {{1, {}, {}}};
+    global.attrs = std::shared_ptr<const LambReduceSpec>(std::move(sspec));
+    HighProgram gp = stmt({make_empty(a_sc), f, global});
+    ASSERT_SUCCESS(gp.GetStatus());
+    ASSERT_EQ(gp.Instructions().size(), 2U);
+    EXPECT_EQ(gp.Instructions()[0].op, HighOp::kEmpty);
+    EXPECT_EQ(gp.Instructions()[1].op, HighOp::kReduce);
+    const auto rows = run_rows(std::move(gp));
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{0}), Value()}));
+  }
+
+  // Join kinds across (empty, non-empty), (non-empty, empty), (empty, empty).
+  for (const JoinKind kind :
+       {JoinKind::kInner, JoinKind::kSemi, JoinKind::kAnti,
+        JoinKind::kNullAwareAnti, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+        JoinKind::kFullOuter, JoinKind::kMark, JoinKind::kSingle}) {
+    for (const bool le : {false, true}) {
+      for (const bool re : {false, true}) {
+        if (!le && !re) continue;
+        SCOPED_TRACE(static_cast<int>(kind) * 10 + (le ? 2 : 0) + (re ? 1 : 0));
+        auto hj = std::make_shared<HighJoin>();
+        hj->kind = kind;
+        hj->left_keys = {ColumnName("a", "k")};
+        hj->right_keys = {ColumnName("b", "k")};
+        LambOp join;
+        join.op = HighOp::kJoin;
+        join.inputs = {{0, {}, {}}, {1, {}, {}}};
+        if (hj->OutputsLeftOnly()) {
+          join.schema = a_sc;
+        } else if (kind == JoinKind::kMark) {
+          Column mk("__mark", ValueType::kInt64);
+          mk.SetBool(true);
+          join.schema = a_sc + Schema("", {mk});
+        } else {
+          join.schema = a_sc + b_sc;
+        }
+        join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+
+        HighProgram p = stmt({le ? make_empty(a_sc) : a_rows,
+                              re ? make_empty(b_sc) : b_rows, join});
+        const bool expect_empty =
+            (kind == JoinKind::kInner || kind == JoinKind::kSemi) ? (le || re)
+            : kind == JoinKind::kRightOuter                       ? re
+            : kind == JoinKind::kFullOuter                        ? (le && re)
+                                                                  : le;
+        ASSERT_SUCCESS(p.GetStatus());
+        EXPECT_EQ(is_single_empty(p), expect_empty);
+        if (kind != JoinKind::kMark && kind != JoinKind::kSingle) {
+          const auto rows = run_rows(std::move(p));
+          EXPECT_EQ(rows.size(), expect_empty ? 0U : 3U);
+          if (!expect_empty && (kind == JoinKind::kLeftOuter ||
+                                (kind == JoinKind::kFullOuter && re))) {
+            EXPECT_TRUE(rows[0][3].IsNull() && rows[0][4].IsNull() &&
+                        rows[0][5].IsNull());
+          }
+          if (!expect_empty && (kind == JoinKind::kRightOuter ||
+                                (kind == JoinKind::kFullOuter && le))) {
+            EXPECT_TRUE(rows[0][0].IsNull() && rows[0][1].IsNull() &&
+                        rows[0][2].IsNull());
+          }
+        }
+      }
+    }
+  }
+
+  // Set operations across empty/non-empty combinations.
+  for (const SetOperationKind op :
+       {SetOperationKind::kUnion, SetOperationKind::kUnionAll,
+        SetOperationKind::kIntersect, SetOperationKind::kIntersectAll,
+        SetOperationKind::kExcept, SetOperationKind::kExceptAll}) {
+    for (const bool le : {false, true}) {
+      for (const bool re : {false, true}) {
+        if (!le && !re) continue;
+        LambOp set;
+        set.op = HighOp::kSet;
+        set.schema = a_sc;
+        set.attrs = LambSet{{}, op};
+        set.inputs = {{0, {}, {}}, {1, {}, {}}};
+        const HighProgram p = stmt({le ? make_empty(a_sc) : a_rows,
+                                    re ? make_empty(a_sc) : a_rows, set});
+        const bool expect_empty = (op == SetOperationKind::kUnion ||
+                                   op == SetOperationKind::kUnionAll)
+                                      ? (le && re)
+                                  : (op == SetOperationKind::kIntersect ||
+                                     op == SetOperationKind::kIntersectAll)
+                                      ? (le || re)
+                                      : le;
+        ASSERT_SUCCESS(p.GetStatus());
+        EXPECT_EQ(is_single_empty(p), expect_empty);
+      }
+    }
+  }
+
+  // G4 and soundness guards: never drop error-bearing, volatile, lock_rows,
+  // ParameterSlot, shared_cte, kDelta, or unbound-subquery subtrees, and never
+  // fold on stats-estimated planned_rows == 0 without a proven upper_bound.
+  {
+    const Expression div0 =
+        BinaryExpressionExp(ColumnValueExp("a.x"), BinaryOperation::kDivide,
+                            ConstantValueExp(Value(int64_t{0})));
+    LambOp err_map;
+    err_map.op = HighOp::kMap;
+    err_map.schema = b_sc;
+    err_map.inputs = {{0, {}, {}}};
+    err_map.columns = {NamedExpression("k", ColumnValueExp("a.k")),
+                       NamedExpression("s", ColumnValueExp("a.s")),
+                       NamedExpression("x", div0)};
+
+    LambOp lim0;
+    lim0.op = HighOp::kSlice;
+    lim0.schema = b_sc;
+    lim0.inputs = {{1, {}, {}}};
+    lim0.attrs = LambSlice{0, 0};
+    expect_not_folded(stmt({a_rows, err_map, lim0}));
+
+    LambOp after_lim0;
+    after_lim0.op = HighOp::kFilter;
+    after_lim0.schema = b_sc;
+    after_lim0.inputs = {{2, {}, {}}};
+    after_lim0.predicate = ConstantValueExp(Value(true));
+    expect_not_folded(stmt({a_rows, err_map, lim0, after_lim0}));
+
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("a", "k")};
+    hj->right_keys = {ColumnName("b", "k")};
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = a_sc + b_sc;
+    join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    join.inputs = {{2, {}, {}}, {1, {}, {}}};
+    expect_not_folded(stmt({a_rows, err_map, make_empty(a_sc), join}));
+
+    // Symmetric: error-bearing non-empty left/probe with empty right/build.
+    auto hj_rev = std::make_shared<HighJoin>();
+    hj_rev->kind = JoinKind::kInner;
+    hj_rev->left_keys = {ColumnName("b", "k")};
+    hj_rev->right_keys = {ColumnName("a", "k")};
+    LambOp join_rev;
+    join_rev.op = HighOp::kJoin;
+    join_rev.schema = b_sc + a_sc;
+    join_rev.attrs = std::shared_ptr<const HighJoin>(std::move(hj_rev));
+    join_rev.inputs = {{1, {}, {}}, {2, {}, {}}};
+    expect_not_folded(stmt({a_rows, err_map, make_empty(a_sc), join_rev}));
+
+    LambOp inter;
+    inter.op = HighOp::kSet;
+    inter.schema = b_sc;
+    inter.attrs = LambSet{{}, SetOperationKind::kIntersect};
+    inter.inputs = {{2, {}, {}}, {1, {}, {}}};
+    expect_not_folded(stmt({a_rows, err_map, make_empty(b_sc), inter}));
+
+    LambOp vol_map = err_map;
+    vol_map.columns[2] = NamedExpression("x", FunctionCallExp("rand", {}));
+    expect_not_folded(stmt({a_rows, vol_map, lim0}));
+
+    LambOp top_err;
+    top_err.op = HighOp::kTopN;
+    top_err.schema = a_sc;
+    top_err.inputs = {{0, {}, {}}};
+    top_err.attrs =
+        LambTopN{{{div0, true, true, Collation::kNone}}, 0, 0, false};
+    expect_not_folded(stmt({a_rows, top_err}));
+
+    LambOp param_filter;
+    param_filter.op = HighOp::kFilter;
+    param_filter.schema = a_sc;
+    param_filter.inputs = {{0, {}, {}}};
+    param_filter.predicate = BinaryExpressionExp(
+        ColumnValueExp("a.k"), BinaryOperation::kEquals,
+        std::make_shared<ParameterSlot>(0, Value(int64_t{1})));
+    LambOp lim0_a = lim0;
+    lim0_a.schema = a_sc;
+    expect_not_folded(stmt({a_rows, param_filter, lim0_a}));
+
+    LambOp shared = a_rows;
+    shared.shared_cte = 3;
+    lim0_a.inputs = {{0, {}, {}}};
+    expect_not_folded(stmt({shared, lim0_a}));
+
+    LambOp delta;
+    delta.op = HighOp::kDelta;
+    delta.label = "rec";
+    delta.schema = a_sc;
+    expect_not_folded(stmt({delta, lim0_a}));
+
+    LambOp subq_map;
+    subq_map.op = HighOp::kMap;
+    subq_map.schema = Schema("", {Column("v", ValueType::kInt64)});
+    subq_map.inputs = {{0, {}, {}}};
+    subq_map.columns = {NamedExpression(
+        "v", QueryExpressionExp(std::make_shared<SelectStatement>()))};
+    expect_not_folded(stmt({make_empty(a_sc), subq_map}));
+
+    const Table table(a_sc, 1);
+    auto locked = std::make_shared<HighScan>();
+    locked->table = &table;
+    locked->schema = a_sc;
+    locked->lock_rows = true;
+    LambOp lock_scan;
+    lock_scan.op = HighOp::kScan;
+    lock_scan.schema = a_sc;
+    lock_scan.attrs = std::shared_ptr<const HighScan>(std::move(locked));
+    expect_not_folded(stmt({lock_scan, lim0_a}));
+
+    auto plain = std::make_shared<HighScan>();
+    plain->table = &table;
+    plain->schema = a_sc;
+    LambOp est_zero_scan;
+    est_zero_scan.op = HighOp::kScan;
+    est_zero_scan.schema = a_sc;
+    est_zero_scan.planned_rows = 0;
+    est_zero_scan.attrs = std::shared_ptr<const HighScan>(std::move(plain));
+    expect_not_folded(stmt({est_zero_scan}));
+    EXPECT_TRUE(is_single_empty(stmt({est_zero_scan, lim0_a})));
+  }
 }
 }  // namespace
 }  // namespace tinylamb

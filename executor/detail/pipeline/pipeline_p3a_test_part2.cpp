@@ -1448,7 +1448,8 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
     return out;
   };
 
-  auto verify_plan = [&](const Plan& plan, bool expect_aggregate) {
+  auto verify_plan = [&](const Plan& plan, bool expect_aggregate,
+                         bool expect_empty_result = false) {
     PipelineLoweringOptions explain_opts;
     explain_opts.capture_explain = true;
     auto exec_or = PipelineLowering::LowerToExecutor(plan, txn, explain_opts);
@@ -1460,6 +1461,10 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
     if (expect_aggregate) {
       EXPECT_NE(explain_out.str().find("Aggregate strategy="),
                 std::string::npos)
+          << explain_out.str();
+    }
+    if (expect_empty_result) {
+      EXPECT_NE(explain_out.str().find("EmptyResult"), std::string::npos)
           << explain_out.str();
     }
 
@@ -1603,6 +1608,9 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
                        "cnt", AggregateExpressionExp(AggregationType::kCount,
                                                      ColumnValueExp("lv")))},
                });
+        const bool join_empty = j.get() == j_empty_probe.get() ||
+                                kind == JoinKind::kInner ||
+                                kind == JoinKind::kSemi;
         verify_plan(scalar, expect_aggregate);
         auto grouped = std::make_shared<HashAggregatePlan>(
             j,
@@ -1612,7 +1620,10 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
                     "cnt", AggregateExpressionExp(AggregationType::kCount,
                                                   ColumnValueExp("lv")))},
             });
-        verify_plan(grouped, expect_aggregate);
+        // R4a folds grouped aggregates over proven-empty joins to EmptyResult;
+        // scalar aggregates still emit 1 row, and LEFT/ANTI keep non-empty L.
+        verify_plan(grouped, expect_aggregate && !join_empty,
+                    /*expect_empty_result=*/join_empty);
       }
     }
   }

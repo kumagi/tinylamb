@@ -2792,6 +2792,383 @@ Status LambEditor::Compact() {
   return Status::kSuccess;
 }
 
+namespace {
+bool HasOpaqueExpr(const LambOp& n) {
+  const auto opaque = [](const Expression& e) {
+    return Opaque(e, /*bound=*/false);
+  };
+  const auto opaque_named = [&](const NamedExpression& item) {
+    return opaque(item.expression);
+  };
+  if (opaque(n.predicate)) return true;
+  if (std::ranges::any_of(n.columns, opaque_named)) return true;
+  for (auto terms : {n.OrderKeys(), n.SuffixKeys()}) {
+    for (const auto& term : terms)
+      if (opaque(term.expression)) return true;
+  }
+  if (const auto* d = n.Distinct();
+      d && std::ranges::any_of(d->Readers(), opaque))
+    return true;
+  if (const auto* w = n.Window();
+      w && w->spec && std::ranges::any_of(w->spec->outputs, opaque_named))
+    return true;
+  if (const auto spec = n.ReduceSpec();
+      spec && (opaque(spec->having) ||
+               std::ranges::any_of(spec->groups, opaque_named) ||
+               std::ranges::any_of(spec->outputs, opaque_named)))
+    return true;
+  if (const auto& scan = n.Scan();
+      scan &&
+      (opaque(scan->where) || std::ranges::any_of(scan->select, opaque_named)))
+    return true;
+  if (const auto& source = n.Source(); source && source->sample) {
+    const auto& s = *source->sample;
+    if (opaque(s.size) || (s.repeatable_seed && opaque(*s.repeatable_seed)) ||
+        std::ranges::any_of(s.partition_by, opaque))
+      return true;
+  }
+  return false;
+}
+
+bool IsIdentityMap(const LambOp& n, const LambOp& src) {
+  if (n.op != HighOp::kMap || n.inputs.size() != 1 || n.shared_cte ||
+      !n.regions.empty() || n.predicate) {
+    return false;
+  }
+  if (const auto stage = n.ProjectionStage(); stage && stage->masked_call)
+    return false;
+  const size_t width = n.schema.ColumnCount();
+  if (width == 0 || n.columns.size() != width || !(n.schema == src.schema))
+    return false;
+  for (size_t i = 0; i < width; ++i) {
+    const auto& col = n.columns[i];
+    if (col.star_modifiers || !col.expression ||
+        col.expression->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const auto& src_col = src.schema.GetColumn(i);
+    if (n.schema.GetColumn(i).Scale() != src_col.Scale()) return false;
+    if (!col.name.empty() && col.name != src_col.Name().name) return false;
+    const auto& ref = col.expression->AsColumnValue().GetColumnName();
+    if (ref.schema == "__tinylamb_param") return false;
+    const auto slot = high_detail::ResolveColumnOffset(src.schema, ref);
+    if (!slot || *slot != i) return false;
+  }
+  return true;
+}
+
+bool JoinKeysResolve(const LambOp& n, std::span<const LambOp> code) {
+  if (!HasJoinKeys(n)) return true;
+  std::vector<slot_t> slots;
+  return high_detail::ResolveKeyOffsets(code[n.inputs[0].producer].schema,
+                                        n.Join()->left_keys, &slots) &&
+         high_detail::ResolveKeyOffsets(code[n.inputs[1].producer].schema,
+                                        n.Join()->right_keys, &slots);
+}
+
+bool SameSetBranchDomain(const Schema& in, const Schema& out) {
+  if (in.ColumnCount() != out.ColumnCount()) return false;
+  for (size_t c = 0; c < in.ColumnCount(); ++c) {
+    if (!high_detail::SameSetDomain(in.GetColumn(c), out.GetColumn(c)))
+      return false;
+  }
+  return true;
+}
+
+EffectFlags OrderKeysEffects(std::span<const HighOrderKey> terms,
+                             const Schema& schema) {
+  EffectFlags flags = EffectFlags::Pure();
+  for (const auto& term : terms) {
+    if (!term.expression) {
+      if (!term.column_slot) return EffectFlags::Conservative();
+      continue;
+    }
+    flags = flags.Meet(LambEvaluation::Scalar(term.expression, schema)
+                           .ToEffectFlags(LambEvaluation::Scope::kRow));
+  }
+  return flags;
+}
+
+// Conservative G4 effects of `n` itself when executed on a possibly non-empty
+// input. Callers verify shared_cte, regions, ParameterSlots, and opaque
+// subqueries/lambdas separately.
+EffectFlags NodeOwnEffects(const LambOp& n, std::span<const LambOp> code) {
+  using Scope = LambEvaluation::Scope;
+  switch (n.op) {
+    case HighOp::kEmpty:
+    case HighOp::kDummyScan:
+    case HighOp::kValues:
+      return EffectFlags::Pure();
+    case HighOp::kScan:
+    case HighOp::kIndexScan:
+    case HighOp::kIndexOnlyScan: {
+      const auto& scan = n.Scan();
+      if (!scan || scan->lock_rows) return EffectFlags::Conservative();
+      const Schema& sc = scan->schema.ColumnCount() ? scan->schema : n.schema;
+      return n.Evaluation(sc).ToEffectFlags(Scope::kRow);
+    }
+    case HighOp::kAlias:
+    case HighOp::kMap:
+      if (n.inputs.size() != 1) return EffectFlags::Conservative();
+      return n.Evaluation(code[n.inputs[0].producer].schema)
+          .ToEffectFlags(Scope::kRow);
+    case HighOp::kFilter: {
+      if (n.inputs.size() != 1) return EffectFlags::Conservative();
+      const Schema& in = code[n.inputs[0].producer].schema;
+      EffectFlags flags = n.Evaluation(in).ToEffectFlags(Scope::kRow);
+      if (n.reduced_filter && n.reduced_filter->original) {
+        flags =
+            flags.Meet(LambEvaluation::Scalar(n.reduced_filter->original, in)
+                           .ToEffectFlags(Scope::kRow));
+      }
+      return flags;
+    }
+    case HighOp::kSlice:
+      return n.inputs.size() == 1 ? EffectFlags::Pure()
+                                  : EffectFlags::Conservative();
+    case HighOp::kOrder:
+    case HighOp::kIncrementalSort:
+    case HighOp::kTopN: {
+      if (n.inputs.size() != 1) return EffectFlags::Conservative();
+      const Schema& in = code[n.inputs[0].producer].schema;
+      return OrderKeysEffects(n.OrderKeys(), in)
+          .Meet(OrderKeysEffects(n.SuffixKeys(), in));
+    }
+    case HighOp::kDistinct:
+    case HighOp::kUniqueAdjacent: {
+      const auto* d = n.Distinct();
+      if (n.inputs.size() != 1 || !d) return EffectFlags::Conservative();
+      const Schema& in = code[n.inputs[0].producer].schema;
+      EffectFlags flags = EffectFlags::Pure();
+      for (const auto& e : d->Readers()) {
+        flags = flags.Meet(
+            LambEvaluation::Scalar(e, in).ToEffectFlags(Scope::kRow));
+      }
+      return flags;
+    }
+    case HighOp::kJoin:
+    case HighOp::kMergeJoin:
+    case HighOp::kBandJoin: {
+      // kSingle may raise a cardinality error when multiple right rows match.
+      if (n.inputs.size() != 2 || !n.Join() ||
+          n.Join()->kind == JoinKind::kSingle || !JoinKeysResolve(n, code)) {
+        return EffectFlags::Conservative();
+      }
+      if (!n.predicate) return EffectFlags::Pure();
+      const Schema joined =
+          code[n.inputs[0].producer].schema + code[n.inputs[1].producer].schema;
+      return LambEvaluation::Scalar(n.predicate, joined)
+          .ToEffectFlags(Scope::kRow);
+    }
+    case HighOp::kSet: {
+      if (n.inputs.empty() || !n.Set()) return EffectFlags::Conservative();
+      for (const auto& edge : n.inputs) {
+        if (!SameSetBranchDomain(code[edge.producer].schema, n.schema))
+          return EffectFlags::Conservative();
+      }
+      return OrderKeysEffects(n.OrderKeys(), n.schema);
+    }
+    default:
+      return EffectFlags::Conservative();
+  }
+}
+}  // namespace
+
+Status LambEditor::EraseDeadSubtree(NodeId start) {
+  std::vector<NodeId> work{start};
+  while (!work.empty()) {
+    const NodeId id = work.back();
+    work.pop_back();
+    if (!IsAlive(id) || id == root_ || !users_[id].empty()) continue;
+    std::vector<NodeId> preds;
+    preds.reserve(nodes_[id].inputs.size());
+    for (const auto& edge : nodes_[id].inputs) preds.push_back(edge.producer);
+    if (!Erase(id).ok()) continue;
+    for (NodeId pred : preds) work.push_back(pred);
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<size_t> LambEditor::EliminateIdentityMaps() {
+  RETURN_IF_FAIL(status_);
+  if (nodes_.empty() || !IsAlive(root_)) return size_t{0};
+  const auto topo = TopoOrder();
+  size_t removed = 0;
+  for (const NodeId i : topo) {
+    if (!IsAlive(i)) continue;
+    if (i != root_ && users_[i].empty()) continue;
+    const auto& n = nodes_[i];
+    if (n.op != HighOp::kMap || n.inputs.size() != 1) continue;
+    const NodeId src = n.inputs[0].producer;
+    if (!IsAlive(src) || !IsIdentityMap(n, nodes_[src])) continue;
+    RETURN_IF_FAIL(
+        ReplaceAllUsesWithImpl(i, src, /*preserve_distribution=*/true));
+    RETURN_IF_FAIL(Erase(i));
+    ++removed;
+  }
+  return removed;
+}
+
+StatusOr<size_t> LambEditor::FoldEmptyBranches() {
+  RETURN_IF_FAIL(status_);
+  if (nodes_.empty() || !IsAlive(root_)) return size_t{0};
+  const auto cards = Cardinalities();
+  std::vector<uint8_t> was_proven_empty(nodes_.size(), 0);
+  bool any_candidate = false;
+  for (NodeId i = 0; i < nodes_.size(); ++i) {
+    if (!IsAlive(i)) continue;
+    const auto upper = cards[i].ProvenUpperBound();
+    if (upper && upper->value == 0) {
+      was_proven_empty[i] = 1;
+      if (nodes_[i].op != HighOp::kEmpty && nodes_[i].op != HighOp::kValues)
+        any_candidate = true;
+    }
+  }
+  if (!any_candidate) return size_t{0};
+
+  const auto topo = TopoOrder();
+  std::vector<uint8_t> can_drop(nodes_.size(), 0);
+  // is_empty[x] == 1 implies x is proven 0-row AND its subtree is discardable.
+  std::vector<uint8_t> is_empty(nodes_.size(), 0);
+  size_t folded = 0;
+  for (const NodeId i : topo) {
+    if (!IsAlive(i)) continue;
+    const auto& n = nodes_[i];
+    if (n.shared_cte || !n.regions.empty() || n.ContainsParameterSlots() ||
+        HasOpaqueExpr(n)) {
+      continue;
+    }
+    if (n.op == HighOp::kEmpty) {
+      can_drop[i] = 1;
+      is_empty[i] = 1;
+      continue;
+    }
+    if (n.op == HighOp::kValues) {
+      can_drop[i] = 1;
+      is_empty[i] = (n.Values() && n.Values()->empty()) ? 1 : 0;
+      continue;
+    }
+    const bool all_inputs_droppable = std::ranges::all_of(
+        n.inputs,
+        [&](const HighInput& edge) { return can_drop[edge.producer] != 0; });
+    if (!all_inputs_droppable) continue;
+
+    bool fold = false;
+    if (was_proven_empty[i] && (i == root_ || !users_[i].empty())) {
+      switch (n.op) {
+        case HighOp::kAlias:
+        case HighOp::kFilter:
+        case HighOp::kMap:
+        case HighOp::kSlice:
+        case HighOp::kOrder:
+        case HighOp::kIncrementalSort:
+        case HighOp::kTopN:
+        case HighOp::kDistinct:
+        case HighOp::kUniqueAdjacent:
+          if (n.inputs.size() == 1) {
+            fold = is_empty[n.inputs[0].producer] != 0 ||
+                   NodeOwnEffects(n, nodes_).can_drop;
+          }
+          break;
+        case HighOp::kWindow:
+        case HighOp::kUnnest:
+          fold = n.inputs.size() == 1 && is_empty[n.inputs[0].producer] != 0;
+          break;
+        case HighOp::kReduce: {
+          // An ungrouped global aggregate returns 1 row on empty input.
+          const auto spec = n.ReduceSpec();
+          fold = n.inputs.size() == 1 && is_empty[n.inputs[0].producer] != 0 &&
+                 spec && !spec->groups.empty() &&
+                 std::ranges::all_of(spec->outputs, [](const auto& col) {
+                   return col.expression != nullptr;
+                 });
+          break;
+        }
+        case HighOp::kJoin:
+        case HighOp::kMergeJoin:
+        case HighOp::kBandJoin: {
+          if (n.inputs.size() != 2 || !n.Join() || !JoinKeysResolve(n, nodes_))
+            break;
+          const bool le = is_empty[n.inputs[0].producer] != 0;
+          const bool re = is_empty[n.inputs[1].producer] != 0;
+          switch (n.Join()->kind) {
+            case JoinKind::kInner:
+            case JoinKind::kSemi:
+              fold = le || re;
+              break;
+            case JoinKind::kLeftOuter:
+            case JoinKind::kAnti:
+            case JoinKind::kNullAwareAnti:
+            case JoinKind::kMark:
+            case JoinKind::kSingle:
+              fold = le;
+              break;
+            case JoinKind::kRightOuter:
+              fold = re;
+              break;
+            case JoinKind::kFullOuter:
+              fold = le && re;
+              break;
+          }
+          break;
+        }
+        case HighOp::kSet: {
+          const auto* set = n.Set();
+          if (!set || n.inputs.empty()) break;
+          const bool coercions_safe =
+              std::ranges::all_of(n.inputs, [&](const HighInput& edge) {
+                return is_empty[edge.producer] != 0 ||
+                       SameSetBranchDomain(nodes_[edge.producer].schema,
+                                           n.schema);
+              });
+          if (!coercions_safe) break;
+          switch (set->operation) {
+            case SetOperationKind::kUnion:
+            case SetOperationKind::kUnionAll:
+              fold = std::ranges::all_of(n.inputs, [&](const HighInput& edge) {
+                return is_empty[edge.producer] != 0;
+              });
+              break;
+            case SetOperationKind::kIntersect:
+            case SetOperationKind::kIntersectAll:
+              fold = std::ranges::any_of(n.inputs, [&](const HighInput& edge) {
+                return is_empty[edge.producer] != 0;
+              });
+              break;
+            case SetOperationKind::kExcept:
+            case SetOperationKind::kExceptAll:
+              fold = is_empty[n.inputs.front().producer] != 0;
+              break;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    if (fold) {
+      LambOp empty;
+      empty.op = HighOp::kEmpty;
+      empty.schema = n.schema;
+      empty.label = "Empty";
+      // Insert may reallocate nodes_; do not read `n` past this point.
+      ASSIGN_OR_RETURN(NodeId, empty_id, Insert(std::move(empty)));
+      RETURN_IF_FAIL(ReplaceAllUsesWith(i, empty_id));
+      RETURN_IF_FAIL(EraseDeadSubtree(i));
+      can_drop.resize(nodes_.size(), 0);
+      is_empty.resize(nodes_.size(), 0);
+      can_drop[empty_id] = 1;
+      is_empty[empty_id] = 1;
+      ++folded;
+      continue;
+    }
+
+    if (NodeOwnEffects(n, nodes_).can_drop) can_drop[i] = 1;
+  }
+  return folded;
+}
+
 HighProgram LambEditor::Finish() && {
   HighProgram result;
   result.RunLambPipeline(std::move(*this));
@@ -2805,6 +3182,14 @@ HighProgram::HighProgram(std::vector<LambOp> instructions) {
 void HighProgram::RunLambPipeline(LambEditor&& edit) {
   status_ = edit.GetStatus();
   if (Valid() && !edit.nodes_.empty()) {
+    // R1 (minimal): drop pure identity kMap nodes before R3/R7 so guaranteed
+    // predicates and sort demand flow directly across them.
+    if (auto removed = edit.EliminateIdentityMaps(); removed.HasValue())
+      passes_.removed_identity_maps = removed.Value();
+    else
+      status_ = removed.GetStatus();
+  }
+  if (Valid() && !edit.nodes_.empty()) {
     // R3 consumes guaranteed predicates forward. R7 propagates demand
     // backward through the residual predicates of that same revision.
     // A bounded sort preserves every guarantee of the unbounded sort,
@@ -2815,6 +3200,14 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
     passes_.rewritten_filters = plan.redundant.size();
     passes_.bounded_sorts = plan.sorts.size();
     status_ = edit.ApplyShrink(std::move(plan));
+    // R4a (minimal): fold proven-empty branches on statement-bound programs.
+    // Reusable imports preserve logical operators for subsequent edits.
+    if (Valid() && edit.binding_ == LambBinding::kStatement) {
+      if (auto folded = edit.FoldEmptyBranches(); folded.HasValue())
+        passes_.folded_empty = folded.Value();
+      else
+        status_ = folded.GetStatus();
+    }
     passes_.revision = edit.Revision();
     if (Valid() && edit.needs_compact_) status_ = edit.Compact();
     if (Valid()) {
@@ -4520,6 +4913,8 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   passes_.rewritten_filters += body.passes_.rewritten_filters;
   passes_.bounded_sorts += body.passes_.bounded_sorts;
   passes_.live_slots += body.passes_.live_slots;
+  passes_.removed_identity_maps += body.passes_.removed_identity_maps;
+  passes_.folded_empty += body.passes_.folded_empty;
   nodes_[caller].regions.push_back(std::move(region));
   return Status::kSuccess;
 }
@@ -4728,13 +5123,19 @@ std::string HighProgram::Explain() const {
     }
     out << "\n";
   }
-  if (!nodes_.empty())
+  if (!nodes_.empty()) {
     out << "LambIR revision=" << passes_.revision << " uses=" << passes_.uses
         << " filter_facts redundant_filter(rewritten="
         << passes_.rewritten_filters
         << ") bounded_sort(rewritten=" << passes_.bounded_sorts
         << ") liveness(live_slots=" << passes_.live_slots
-        << ") rows_reanalyzed=" << passes_.reanalyzed << "\n";
+        << ") rows_reanalyzed=" << passes_.reanalyzed;
+    if (passes_.removed_identity_maps)
+      out << " identity_map(removed=" << passes_.removed_identity_maps << ")";
+    if (passes_.folded_empty)
+      out << " empty_fold(rewritten=" << passes_.folded_empty << ")";
+    out << "\n";
+  }
   return out.str();
 }
 }  // namespace tinylamb

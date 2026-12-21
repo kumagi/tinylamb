@@ -391,8 +391,10 @@ struct LambCardinality {
   [[nodiscard]] size_t RequestedDop(size_t minimum = size_t{64} << 10) const;
 };
 
-// Only a fresh, single-statement import may specialize parameter values.
-// Region bodies and standalone imports may be replayed with different slots.
+// Only a fresh, single-statement import may specialize parameter values or
+// apply destructive binding-local folds (R4a empty-branch folding, which still
+// skips ParameterSlots so retained plans stay rebind-safe). Region bodies and
+// standalone imports keep logical operators for replay and future edits.
 enum class LambBinding { kReusable, kStatement };
 class LambEditor;
 struct LambDistinct {
@@ -765,7 +767,7 @@ class HighProgram {
   void RunLambPipeline(LambEditor&& edit);
   struct PassStats {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
-        live_slots{}, reanalyzed{};
+        live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{};
   } passes_;
   void BindInstructions();
   void AnalyzeLiveness();
@@ -889,6 +891,9 @@ class LambEditor {
   [[nodiscard]] StatusOr<NodeId> AppendValidated(LambOp op);
   [[nodiscard]] Status ReplaceAllUsesWithImpl(NodeId from, NodeId to,
                                               bool preserve_distribution);
+  [[nodiscard]] Status EraseDeadSubtree(NodeId start);
+  [[nodiscard]] StatusOr<size_t> EliminateIdentityMaps();
+  [[nodiscard]] StatusOr<size_t> FoldEmptyBranches();
   void Changed(std::vector<uint8_t> changed);
   void AnalyzeSortDemand(ShrinkPlan& plan);
   void AnalyzeFilters(ShrinkPlan& plan);
