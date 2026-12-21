@@ -72,6 +72,8 @@
 #include "table/tlcs_file.hpp"
 #include "table/tlcs_import.hpp"
 #include "type/collation.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
@@ -4198,10 +4200,11 @@ void WriteTlcsLe64(uint8_t* dst, uint64_t value) {
 }
 
 std::vector<char> WriteVersionMismatchedTlcsHeader(const std::string& path,
-                                                   page_id_t first_pid) {
+                                                   page_id_t first_pid,
+                                                   uint32_t version = 1U) {
   std::array<uint8_t, 72> hdr{};
   std::memcpy(hdr.data(), "TLCS0001", 8);
-  WriteTlcsLe32(hdr.data() + 8, 1U);  // Incompatible format version.
+  WriteTlcsLe32(hdr.data() + 8, version);  // Incompatible format version.
   WriteTlcsLe64(hdr.data() + 24, first_pid);
   WriteTlcsLe32(hdr.data() + 68, Crc32C(hdr.data(), 68));
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -4211,6 +4214,25 @@ std::vector<char> WriteVersionMismatchedTlcsHeader(const std::string& path,
   return std::vector<char>(
       reinterpret_cast<const char*>(hdr.data()),
       reinterpret_cast<const char*>(hdr.data()) + hdr.size());
+}
+
+std::vector<char> PatchTlcsHeaderVersion(const std::string& path,
+                                         uint32_t version) {
+  std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+  EXPECT_TRUE(f.is_open());
+  std::array<uint8_t, 72> hdr{};
+  f.read(reinterpret_cast<char*>(hdr.data()),
+         static_cast<std::streamsize>(hdr.size()));
+  EXPECT_TRUE(f.good());
+  WriteTlcsLe32(hdr.data() + 8, version);
+  WriteTlcsLe32(hdr.data() + 68, Crc32C(hdr.data(), 68));
+  f.seekp(0);
+  f.write(reinterpret_cast<const char*>(hdr.data()),
+          static_cast<std::streamsize>(hdr.size()));
+  f.flush();
+  EXPECT_TRUE(f.good());
+  f.close();
+  return ReadBinaryFile(path);
 }
 
 void RemoveStandaloneDbFiles(const std::string& prefix) {
@@ -5002,6 +5024,409 @@ TEST_F(DatabaseExtraTest,
                         reopened->GetStatistics(ro, "mods_t"));
   EXPECT_EQ(st.ModificationCount(), 17U);
   ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     V3ToV4StubWithoutBackupFailsClosedAndPreservesFile) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  const std::string prefix = "tlcs_v3v4_stub_nobak_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)})));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::vector<char> expected_v3 = PatchTlcsHeaderVersion(tlcs_path, 3U);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  auto reopened = Database::Create(prefix);
+
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected_v3);
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     V3ToV4StubWithMatchingV4BackupRestoresAndReadsAllRows) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  const std::string prefix = "tlcs_v3v4_stub_bak_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(ctx,
+                        Schema("t", {Column("id", ValueType::kInt64),
+                                     Column("label", ValueType::kVarChar)})));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value("r_" + std::to_string(i))}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::string bak_path = tlcs_path + ".bak.v4restore";
+  std::filesystem::copy_file(tlcs_path, bak_path);
+  static_cast<void>(PatchTlcsHeaderVersion(tlcs_path, 3U));
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix));
+
+  EXPECT_FALSE(TlcsFile::IsVersionMismatch(tlcs_path));
+  TransactionContext ro = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(ro, "t"));
+  ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+  EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 4U);
+  Iterator it = tbl.BeginFullScan(ro.txn_);
+  int64_t count = 0;
+  for (; it.IsValid(); ++it, ++count) {
+    EXPECT_EQ((*it)[0].AsInt64(), count);
+    EXPECT_EQ((*it)[1].AsStringView(), "r_" + std::to_string(count));
+  }
+  ASSERT_SUCCESS(it.GetStatus());
+  EXPECT_EQ(count, 64);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(DatabaseTlcsStubSafetyTest, V3ToV4HeapOnlyRebuildsAsV4AndReadsAllRows) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  const std::string prefix = "tlcs_v3v4_heap_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(ctx,
+                        Schema("t", {Column("id", ValueType::kInt64),
+                                     Column("label", ValueType::kVarChar)})));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value("h_" + std::to_string(i))}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  static_cast<void>(WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 3U));
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix));
+
+  EXPECT_FALSE(TlcsFile::IsVersionMismatch(tlcs_path));
+  ASSERT_TRUE(std::filesystem::exists(tlcs_path));
+  TransactionContext ro = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(ro, "t"));
+  ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+  EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 4U);
+  Iterator it = tbl.BeginFullScan(ro.txn_);
+  int64_t count = 0;
+  for (; it.IsValid(); ++it, ++count) {
+    EXPECT_EQ((*it)[0].AsInt64(), count);
+    EXPECT_EQ((*it)[1].AsStringView(), "h_" + std::to_string(count));
+  }
+  ASSERT_SUCCESS(it.GetStatus());
+  EXPECT_EQ(count, 64);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     V3ToV4IncompleteChainScanFailsClosedAndPreservesFile) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  {
+    const std::string prefix = "tlcs_v3v4_dangling_" + RandomString(12);
+    const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+    page_id_t first_pid = 0;
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(prefix));
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          db->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)})));
+      first_pid = tbl.FirstPageId();
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).HasValue());
+      ASSIGN_OR_ASSERT_FAIL(PageRef, first_page,
+                            ctx.txn_.GetPageManager()->GetPage(first_pid));
+      ASSERT_SUCCESS(first_page->SetNextPage(ctx.txn_, page_id_t{999999}));
+      first_page.PageUnlock();
+      ASSERT_SUCCESS(ctx.PreCommit());
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+    const std::string tlcs_path =
+        prefix + ".db.tlcs." + std::to_string(first_pid);
+    const std::vector<char> expected =
+        WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 3U);
+    ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+    auto reopened = Database::Create(prefix);
+
+    ASSERT_FALSE(reopened.HasValue());
+    EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+    EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+    EXPECT_EQ(ReadBinaryFile(tlcs_path), expected);
+  }
+  {
+    const std::string prefix = "tlcs_v3v4_cycle_" + RandomString(12);
+    const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+    page_id_t first_pid = 0;
+    page_id_t second_pid = 0;
+    {
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(prefix));
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          db->CreateTable(ctx,
+                          Schema("t", {Column("id", ValueType::kInt64),
+                                       Column("pad", ValueType::kVarChar)})));
+      first_pid = tbl.FirstPageId();
+      const std::string pad(1500, 'c');
+      for (int64_t i = 0; i < 40 && second_pid == 0; ++i) {
+        ASSIGN_OR_ASSERT_FAIL(
+            RowPosition, pos,
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(pad))})));
+        if (pos.page_id != first_pid) {
+          second_pid = pos.page_id;
+        }
+      }
+      ASSERT_NE(second_pid, 0U);
+      ASSIGN_OR_ASSERT_FAIL(PageRef, second_page,
+                            ctx.txn_.GetPageManager()->GetPage(second_pid));
+      ASSERT_SUCCESS(second_page->SetNextPage(ctx.txn_, first_pid));
+      second_page.PageUnlock();
+      ASSERT_SUCCESS(ctx.PreCommit());
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+    const std::string tlcs_path =
+        prefix + ".db.tlcs." + std::to_string(first_pid);
+    const std::vector<char> expected =
+        WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 3U);
+    ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+    auto reopened = Database::Create(prefix);
+
+    ASSERT_FALSE(reopened.HasValue());
+    EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+    EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+    EXPECT_EQ(ReadBinaryFile(tlcs_path), expected);
+  }
+}
+
+TEST_F(DatabaseExtraTest,
+       NativeTemporalTableIndexesConstraintsAndIntervalTlcsFallback) {
+  const Schema schema(
+      "nat_temp",
+      {Column("id", ValueType::kInt64), Column("tm", ValueType::kTime),
+       Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("iv", ValueType::kInterval)});
+  Column legacy_iv_col("liv", ValueType::kVarChar);
+  legacy_iv_col.SetInterval(true);
+  const Schema legacy_schema("leg_iv", {std::move(legacy_iv_col)});
+
+  const Value tm0 = Value::TimeFromNanos(0);
+  const Value tm1 =
+      Value::TimeFromNanos((int64_t{45'045} * kNanosPerSecond) + 123);
+  const Value tm2 = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value ts0 = Value::Timestamp(TimestampValue{-86'400, 500, 0});
+  const Value ts1 = Value::Timestamp(TimestampValue{0, 0, 0});
+  const Value ts2 =
+      Value::Timestamp(TimestampValue{1'700'000'000, 999'999'999, 0});
+  const Value dt0 = Value::Datetime(TimestampValue{-1, 999'999'999, 0});
+  const Value dt1 = Value::Datetime(TimestampValue{86'400, 0, 0});
+  const Value dt2 = Value::Datetime(TimestampValue{1'700'000'000, 42, 0});
+  const Value iv0 =
+      Value::Interval(IntervalValue{.months = -2, .days = 0, .nanos = 0});
+  const Value iv1 =
+      Value::Interval(IntervalValue{.months = 0, .days = 3, .nanos = 500});
+  const Value iv2 =
+      Value::Interval(IntervalValue{.months = 1, .days = 0, .nanos = 0});
+
+  RowPosition pos1{};
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(ctx, schema).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(ctx, legacy_schema).GetStatus());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "nat_temp",
+        IndexSchema("idx_tm", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "nat_temp",
+        IndexSchema("idx_ts", {2}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "nat_temp",
+        IndexSchema("idx_dt", {3}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "nat_temp",
+        IndexSchema("idx_iv", {4}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "nat_temp"));
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{0}), tm0, ts0, dt0, iv0}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p1,
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), tm1, ts1, dt1, iv1})));
+    pos1 = p1;
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{2}), tm2, ts2, dt2, iv2}))
+            .GetStatus());
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{3}), Value(),
+                                             Value(), Value(), Value()}))
+                       .GetStatus());
+
+    // Constraint validation: native/legacy INTERVAL mismatch and invalid
+    // values.
+    const Value legacy_iv = Value(std::string("0-0 3 0:0:0")).WithInterval();
+    EXPECT_FALSE(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), tm0, ts0, dt0, legacy_iv}))
+            .HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, ltbl, db_->GetTable(ctx, "leg_iv"));
+    EXPECT_FALSE(ltbl.Insert(ctx.txn_, Row({iv1})).HasValue());
+    EXPECT_TRUE(ltbl.Insert(ctx.txn_, Row({legacy_iv})).HasValue());
+
+    Value bad_tm_neg = Value::TimeFromNanos(0);
+    bad_tm_neg.value.int_value = -1;
+    Value bad_tm_hi = Value::TimeFromNanos(0);
+    bad_tm_hi.value.int_value = kTimeMaxNanos + 1;
+    Value bad_ts_ns = Value::Timestamp(TimestampValue{0, 0, 0});
+    bad_ts_ns.value.timestamp_value.nanos = 1'000'000'000;
+    Value bad_ts_sec = Value::Timestamp(TimestampValue{0, 0, 0});
+    bad_ts_sec.value.timestamp_value.seconds = kTimestampMaxSeconds + 1;
+    Value bad_dt_sec = Value::Datetime(TimestampValue{0, 0, 0});
+    bad_dt_sec.value.timestamp_value.seconds = kTimestampMinSeconds - 1;
+    EXPECT_FALSE(tbl.Insert(ctx.txn_,
+                            Row({Value(int64_t{9}), bad_tm_neg, ts0, dt0, iv0}))
+                     .HasValue());
+    EXPECT_FALSE(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), bad_tm_hi, ts0, dt0, iv0}))
+            .HasValue());
+    EXPECT_FALSE(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), tm0, bad_ts_ns, dt0, iv0}))
+            .HasValue());
+    EXPECT_FALSE(tbl.Insert(ctx.txn_,
+                            Row({Value(int64_t{9}), tm0, bad_ts_sec, dt0, iv0}))
+                     .HasValue());
+    EXPECT_FALSE(tbl.Insert(ctx.txn_,
+                            Row({Value(int64_t{9}), tm0, ts0, bad_dt_sec, iv0}))
+                     .HasValue());
+    EXPECT_FALSE(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), tm0, dt0, dt0, iv0}))
+            .HasValue());
+    EXPECT_FALSE(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{9}), tm0, ts0, ts0, iv0}))
+            .HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto scan_ids = [&](size_t idx_pos, const Value& lo, const Value& hi,
+                      slot_t col, ValueType expected_type) {
+    std::vector<int64_t> ids;
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    auto tbl_or = db_->GetTable(ro, "nat_temp");
+    EXPECT_TRUE(tbl_or.HasValue());
+    Table tbl = tbl_or.MoveValue();
+    Iterator it = tbl.BeginIndexScan(ro.txn_, tbl.GetIndex(idx_pos), lo, hi);
+    for (; it.IsValid(); ++it) {
+      EXPECT_EQ((*it)[col].type, expected_type);
+      ids.push_back((*it)[0].AsInt64());
+    }
+    EXPECT_EQ(it.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+    return ids;
+  };
+
+  EXPECT_EQ(scan_ids(0, tm0, tm2, 1, ValueType::kTime),
+            (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_EQ(scan_ids(1, ts0, ts2, 2, ValueType::kTimestamp),
+            (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_EQ(scan_ids(2, dt0, dt2, 3, ValueType::kDatetime),
+            (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_EQ(scan_ids(3, iv0, iv2, 4, ValueType::kInterval),
+            (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_EQ(scan_ids(3, iv1, iv1, 4, ValueType::kInterval),
+            (std::vector<int64_t>{1}));
+
+  // Update row 1: change tm/ts/dt while keeping iv1 identical (SameIndexKey).
+  const Value tm1_new = Value::TimeFromNanos(1'000);
+  const Value ts1_new = Value::Timestamp(TimestampValue{500, 777, 0});
+  const Value dt1_new = Value::Datetime(TimestampValue{500, 888, 0});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "nat_temp"));
+    ASSERT_SUCCESS(
+        tbl.Update(ctx.txn_, pos1,
+                   Row({Value(int64_t{1}), tm1_new, ts1_new, dt1_new, iv1}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  EXPECT_TRUE(scan_ids(0, tm1, tm1, 1, ValueType::kTime).empty());
+  EXPECT_EQ(scan_ids(0, tm1_new, tm1_new, 1, ValueType::kTime),
+            (std::vector<int64_t>{1}));
+  EXPECT_EQ(scan_ids(1, ts1_new, ts1_new, 2, ValueType::kTimestamp),
+            (std::vector<int64_t>{1}));
+  EXPECT_EQ(scan_ids(2, dt1_new, dt1_new, 3, ValueType::kDatetime),
+            (std::vector<int64_t>{1}));
+  EXPECT_EQ(scan_ids(3, iv1, iv1, 4, ValueType::kInterval),
+            (std::vector<int64_t>{1}));
+
+  // kInterval stays on the heap path (kNotImplemented), leaving rows intact.
+  {
+    TransactionContext comp = db_->BeginContext();
+    EXPECT_EQ(db_->CompactTableToTlcs(comp, "nat_temp"),
+              Status::kNotImplemented);
+    comp.Abort();
+  }
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "nat_temp"));
+    EXPECT_EQ(tbl.GetBackingTlcsStore(), nullptr);
+    size_t rows = 0;
+    Iterator it = tbl.BeginFullScan(ro.txn_);
+    for (; it.IsValid(); ++it) {
+      ++rows;
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    EXPECT_EQ(rows, 4U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
 }
 
 }  // namespace tinylamb

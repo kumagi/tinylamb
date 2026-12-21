@@ -35,6 +35,8 @@
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -1678,6 +1680,224 @@ TEST(StatsV8PropagationTest,
   ColumnStats nan_mul = k_cs;
   nan_mul *= nan;
   EXPECT_EQ(nan_mul.NonNullCount(), 0U);
+}
+
+TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
+  Column legacy_iv_col("liv", ValueType::kVarChar);
+  legacy_iv_col.SetInterval(true);
+  const Schema schema(
+      "nt",
+      {Column("tm", ValueType::kTime), Column("ts", ValueType::kTimestamp),
+       Column("dt", ValueType::kDatetime), Column("iv", ValueType::kInterval),
+       std::move(legacy_iv_col)});
+
+  const int64_t base_sec =
+      Value::Date("2020-01-01").value.int_value * kSecondsPerDay;
+  const int64_t exact_time_ns =
+      (int64_t{(12 * 3600) + (30 * 60) + 45} * kNanosPerSecond) + 123'456'789LL;
+  constexpr int64_t kRows = 200;
+
+  const std::string prefix = "stats_v8_native_temp_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t tm_ns =
+          i == 100 ? exact_time_ns : i * 400 * kNanosPerSecond;
+      const TimestampValue tv{base_sec + ((i - 50) * 3600),
+                              static_cast<int32_t>(i == 50 || i == 41 ? 0 : i),
+                              0};
+      const IntervalValue iv{.months = i / 30, .days = i % 30, .nanos = i * 10};
+      const Value liv = Value(iv.ToString()).WithInterval();
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_,
+                     Row({Value::TimeFromNanos(tm_ns), Value::Timestamp(tv),
+                          Value::Datetime(tv), Value::Interval(iv), liv}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext stx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(stx, "nt"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  TableStatistics stats(schema);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, loaded, db->GetStatistics(ro, "nt"));
+    stats = std::move(loaded);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+
+  ASSERT_TRUE(stats.IsMeasured());
+  EXPECT_DOUBLE_EQ(stats.Column(0).AvgWidthBytes(), 8.0);
+  EXPECT_DOUBLE_EQ(stats.Column(1).AvgWidthBytes(), 16.0);
+  EXPECT_DOUBLE_EQ(stats.Column(2).AvgWidthBytes(), 16.0);
+  EXPECT_DOUBLE_EQ(stats.Column(3).AvgWidthBytes(), 24.0);
+
+  for (size_t c = 0; c < 5; ++c) {
+    ASSERT_NE(stats.Column(c).Hll(), nullptr);
+    EXPECT_NEAR(static_cast<double>(stats.Column(c).Distinct()),
+                static_cast<double>(kRows), 25.0);
+  }
+  EXPECT_NE(*stats.Column(1).Hll(), *stats.Column(2).Hll());
+  EXPECT_EQ(*stats.Column(3).Hll(), *stats.Column(4).Hll());
+
+  // CoerceValue ISO strings, DATE -> DATETIME, VARCHAR -> INTERVAL, and named
+  // timezone falling back to CoercedBound::Kind::kUnknown (> 0, never 0).
+  EXPECT_GT(stats.EstimateSelectivity(
+                schema, Eq("tm", Value(std::string("12:30:45.123456789")))),
+            0.0);
+  const double ts_lt_jst = stats.EstimateSelectivity(
+      schema, Cmp("ts", BinaryOperation::kLessThan,
+                  Value(std::string("2020-01-01 00:00:00+09:00"))));
+  const double ts_lt_utc = stats.EstimateSelectivity(
+      schema, Cmp("ts", BinaryOperation::kLessThan,
+                  Value(std::string("2020-01-01T00:00:00Z"))));
+  EXPECT_NEAR(ts_lt_jst, 41.0 / 200.0, 0.05);
+  EXPECT_NEAR(ts_lt_utc, 50.0 / 200.0, 0.05);
+  EXPECT_LT(ts_lt_jst, ts_lt_utc);
+
+  const double dt_lt_str = stats.EstimateSelectivity(
+      schema, Cmp("dt", BinaryOperation::kLessThan,
+                  Value(std::string("2020-01-01T00:00:00"))));
+  const double dt_lt_date = stats.EstimateSelectivity(
+      schema, Cmp("dt", BinaryOperation::kLessThan, Value::Date("2020-01-01")));
+  EXPECT_NEAR(dt_lt_str, 50.0 / 200.0, 0.05);
+  EXPECT_NEAR(dt_lt_date, dt_lt_str, 1e-9);
+
+  const IntervalValue mid_iv{.months = 3, .days = 10, .nanos = 0};
+  const double iv_lt = stats.EstimateSelectivity(
+      schema, Cmp("iv", BinaryOperation::kLessThan, Value(mid_iv.ToString())));
+  EXPECT_NEAR(iv_lt, 0.5, 0.1);
+
+  const double named_tz_sel = stats.EstimateSelectivity(
+      schema,
+      Eq("ts", Value(std::string("2020-01-01 00:00:00 America/New_York"))));
+  EXPECT_GT(named_tz_sel, 0.0);
+
+  // Position() linear interpolation inside a single wide bucket.
+  const ColumnStats tm_bucket = ColumnStats::FromRawParts(
+      ValueType::kTime, 1000, 0, 1000,
+      {HistogramBucket{Value::TimeFromNanos(0), Value::TimeFromNanos(1000),
+                       1000, 1000, 1}},
+      {ValueFrequency{Value::TimeFromNanos(0), 1}},
+      {ValueFrequency{Value::TimeFromNanos(1000), 1}}, {}, 0.0);
+  EXPECT_NEAR(tm_bucket.EstimateRange(std::nullopt, true,
+                                      Value::TimeFromNanos(250), false),
+              250.0, 15.0);
+
+  const ColumnStats ts_subsec = ColumnStats::FromRawParts(
+      ValueType::kTimestamp, 1000, 0, 1000,
+      {HistogramBucket{Value::Timestamp(TimestampValue{10, 0, 0}),
+                       Value::Timestamp(TimestampValue{10, 800'000'000, 0}),
+                       1000, 1000, 1}},
+      {ValueFrequency{Value::Timestamp(TimestampValue{10, 0, 0}), 1}},
+      {ValueFrequency{Value::Timestamp(TimestampValue{10, 800'000'000, 0}), 1}},
+      {}, 0.0);
+  EXPECT_NEAR(ts_subsec.EstimateRange(
+                  std::nullopt, true,
+                  Value::Timestamp(TimestampValue{10, 200'000'000, 0}), false),
+              250.0, 15.0);
+
+  const ColumnStats iv_bucket = ColumnStats::FromRawParts(
+      ValueType::kInterval, 1000, 0, 1000,
+      {HistogramBucket{
+          Value::Interval(IntervalValue{.months = 0, .days = 0, .nanos = 0}),
+          Value::Interval(IntervalValue{.months = 0, .days = 100, .nanos = 0}),
+          1000, 1000, 1}},
+      {ValueFrequency{
+          Value::Interval(IntervalValue{.months = 0, .days = 0, .nanos = 0}),
+          1}},
+      {ValueFrequency{
+          Value::Interval(IntervalValue{.months = 0, .days = 100, .nanos = 0}),
+          1}},
+      {}, 0.0);
+  EXPECT_NEAR(iv_bucket.EstimateRange(std::nullopt, true,
+                                      Value::Interval(IntervalValue{
+                                          .months = 0, .days = 40, .nanos = 0}),
+                                      false),
+              400.0, 20.0);
+
+  // TLSTCOL8, TLSTSMP8, and TLCSST08 round-trip for all 4 native types.
+  std::vector<ColumnStats> native_cols;
+  for (size_t c = 0; c < 4; ++c) {
+    std::string buf;
+    Encoder enc(buf);
+    enc << stats.Column(c);
+    std::istringstream iss(buf);
+    Decoder dec(iss);
+    ColumnStats round_tripped;
+    dec >> round_tripped;
+    ASSERT_FALSE(dec.Failed());
+    EXPECT_EQ(round_tripped, stats.Column(c));
+    native_cols.push_back(std::move(round_tripped));
+  }
+
+  RowSampleData sample;
+  sample.rows = {
+      Row({Value::TimeFromNanos(exact_time_ns),
+           Value::Timestamp(TimestampValue{-10, 5, 0}),
+           Value::Datetime(TimestampValue{base_sec, 999'999'999, 0}),
+           Value::Interval(mid_iv)}),
+      Row({Value(), Value(), Value(), Value()}),
+  };
+  const std::vector<ValueType> native_types = {
+      ValueType::kTime, ValueType::kTimestamp, ValueType::kDatetime,
+      ValueType::kInterval};
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, chunks,
+                        EncodeRowSampleChunksV8(sample, 4));
+  ASSERT_EQ(chunks.size(), 1U);
+  RowSampleData decoded_sample;
+  ASSERT_SUCCESS(
+      DecodeRowSampleChunkV8(chunks[0], 4, native_types, &decoded_sample));
+  EXPECT_EQ(decoded_sample, sample);
+
+  TlcsStatsBundle bundle;
+  bundle.columns = native_cols;
+  bundle.row_sample = std::make_shared<RowSampleData>(sample);
+  bundle.is_measured = true;
+  ASSIGN_OR_ASSERT_FAIL(std::string, tlcs_blob, EncodeTlcsStats(bundle));
+  const auto decoded_bundle = DecodeTlcsStats(tlcs_blob, 4);
+  ASSERT_TRUE(decoded_bundle.has_value());
+  EXPECT_EQ(decoded_bundle->columns, native_cols);
+  ASSERT_NE(decoded_bundle->row_sample, nullptr);
+  EXPECT_EQ(*decoded_bundle->row_sample, sample);
+
+  // StreamingStatsCollector::AddTimestamp (and AddInt for kTime).
+  const Schema stream_sc("ss", {Column("tm", ValueType::kTime),
+                                Column("ts", ValueType::kTimestamp),
+                                Column("dt", ValueType::kDatetime)});
+  StreamingStatsCollector collector(stream_sc);
+  for (int64_t i = 0; i < 10; ++i) {
+    collector.BeginRow();
+    if (i == 0) {
+      collector.AddNull(0);
+      collector.AddNull(1);
+      collector.AddNull(2);
+    } else {
+      collector.AddInt(0, i * kNanosPerSecond);
+      collector.AddTimestamp(1, TimestampValue{base_sec + i, 123, 0});
+      collector.AddTimestamp(2, TimestampValue{base_sec - i, 456, 0});
+    }
+    collector.EndRow();
+  }
+  const std::string stream_enc = collector.FinishEncoded();
+  const auto stream_dec = DecodeTlcsStats(stream_enc, 3);
+  ASSERT_TRUE(stream_dec.has_value());
+  ASSERT_EQ(stream_dec->columns.size(), 3U);
+  for (size_t c = 0; c < 3; ++c) {
+    EXPECT_EQ(stream_dec->columns[c].NonNullCount(), 9U);
+    EXPECT_EQ(stream_dec->columns[c].NullCount(), 1U);
+    EXPECT_EQ(stream_dec->columns[c].Distinct(), 9U);
+  }
+  EXPECT_EQ(stream_dec->columns[0].Type(), ValueType::kTime);
+  EXPECT_EQ(stream_dec->columns[1].Type(), ValueType::kTimestamp);
+  EXPECT_EQ(stream_dec->columns[2].Type(), ValueType::kDatetime);
 }
 
 }  // namespace tinylamb

@@ -55,6 +55,7 @@
 #include "table/table_statistics.hpp"
 #include "table/tlcs_compression.hpp"
 #include "type/column.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -2187,7 +2188,7 @@ TEST(TlcsFileTest, TlcsV3PersistsColumnSynopsesAndLoadsInO1) {
       prefix + ".db.tlcs." + std::to_string(first_pid);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                         TlcsFile::Open(tlcs_path, schema));
-  EXPECT_EQ(tlcs->FormatVersion(), 3U);
+  EXPECT_EQ(tlcs->FormatVersion(), TlcsFile::kFormatVersion);
 
   const std::vector<slot_t> cols = {0, 1, 2};
   auto entries = tlcs->BuildColumnCacheEntries(
@@ -5865,6 +5866,448 @@ TEST(TlcsFileTest, ZstdNumericPreservesNonZeroForBaseWithNulls) {
   }
 
   std::unique_ptr<Database> cleanup_db = Database::Create(prefix).MoveValue();
+  cleanup_db->DeleteAll();
+}
+
+TEST(TlcsFileTest, TlcsV4NativeTemporalRoundTripAndModes) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  const Schema schema("v4_temp", {Column("id", ValueType::kInt64),
+                                  Column("tm", ValueType::kTime),
+                                  Column("ts_sec", ValueType::kTimestamp),
+                                  Column("ts_ns", ValueType::kTimestamp),
+                                  Column("dt", ValueType::kDatetime),
+                                  Column("ts_null", ValueType::kTimestamp)});
+  constexpr int64_t kRows = 128;
+  auto make_row = [](int64_t i) -> Row {
+    Value tm;
+    if (i % 11 != 5) {
+      const int64_t ns = i == 0 ? 0
+                         : i == 1
+                             ? kTimeMaxNanos
+                             : (i * 600'000'000'000LL) % (kTimeMaxNanos + 1);
+      tm = Value::TimeFromNanos(ns);
+    }
+    Value ts_sec;
+    if (i % 13 != 7) {
+      ts_sec = Value::Timestamp(TimestampValue{(i - 32) * 86'400LL, 0, 0});
+    }
+    Value ts_ns;
+    if (i % 9 != 4) {
+      const int32_t ns =
+          i == 0   ? 999'999'999
+          : i == 2 ? 0
+                   : static_cast<int32_t>((i * 1'234'567) % kNanosPerSecond);
+      ts_ns = Value::Timestamp(TimestampValue{(i - 50) * 3'600LL, ns, 0});
+    }
+    Value dt;
+    if (i % 7 != 3) {
+      const int32_t ns =
+          static_cast<int32_t>((i * 9'876'543) % kNanosPerSecond);
+      dt = Value::Datetime(TimestampValue{(i - 10) * 60LL, ns, 0});
+    }
+    return Row({Value(i), std::move(tm), std::move(ts_sec), std::move(ts_ns),
+                std::move(dt), Value()});
+  };
+  std::vector<Row> expected;
+  expected.reserve(kRows);
+  for (int64_t i = 0; i < kRows; ++i) {
+    expected.push_back(make_row(i));
+  }
+
+  auto check_row = [&](const Row& got, const Row& exp) {
+    ASSERT_EQ(got.values_.size(), 6U);
+    EXPECT_EQ(got[0], exp[0]);
+    EXPECT_EQ(got[1].IsNull(), exp[1].IsNull());
+    if (!exp[1].IsNull()) {
+      EXPECT_EQ(got[1].type, ValueType::kTime);
+      EXPECT_EQ(got[1].AsTimeNanos(), exp[1].AsTimeNanos());
+    }
+    for (slot_t c : {slot_t{2}, slot_t{3}, slot_t{4}}) {
+      EXPECT_EQ(got[c].IsNull(), exp[c].IsNull());
+      if (!exp[c].IsNull()) {
+        EXPECT_EQ(got[c].type, exp[c].type);
+        const TimestampValue g =
+            c == 4 ? got[c].AsDatetime() : got[c].AsTimestamp();
+        const TimestampValue e =
+            c == 4 ? exp[c].AsDatetime() : exp[c].AsTimestamp();
+        EXPECT_EQ(g, e);
+        EXPECT_EQ(g.reserved, 0U);
+      }
+    }
+    EXPECT_TRUE(got[5].IsNull());
+  };
+
+  struct Mode {
+    const char* name;
+    const char* force_scheme;
+    const char* disable_comp;
+  };
+  const std::array<Mode, 3> modes = {{
+      {"raw_for", "FOR", "1"},
+      {"zstd", "zstdnumeric", nullptr},
+      {"auto", nullptr, nullptr},
+  }};
+
+  for (const Mode& mode : modes) {
+    SCOPED_TRACE(mode.name);
+    const std::string prefix =
+        std::string("tlcs_v4_temp_") + mode.name + "_" + RandomString();
+    page_id_t first_pid = 0;
+    {
+      ScopedEnvVar force_env("TINYLAMB_FORCE_SCHEME", mode.force_scheme);
+      ScopedEnvVar comp_env("TINYLAMB_DISABLE_TLCS_COMPRESSION",
+                            mode.disable_comp);
+      ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                            Database::Create(prefix));
+      {
+        TransactionContext ctx = db->BeginContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+        first_pid = tbl.FirstPageId();
+        for (const Row& r : expected) {
+          ASSERT_SUCCESS(tbl.Insert(ctx.txn_, r).GetStatus());
+        }
+        ASSERT_SUCCESS(ctx.PreCommit());
+      }
+
+      if (std::string_view(mode.name) == "raw_for") {
+        // In-memory heap LSTableStore (full + projection skipping ts_ns) and
+        // DecodeNextTypedBatch with a runtime filter on kTime.
+        TransactionContext ro = db->BeginReadOnlyContext();
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "v4_temp"));
+        const std::vector<slot_t> proj = {0, 1, 2, 4};
+        auto proj_store = GetOrBuildLSTableStore(ro.txn_, tbl, true, &proj);
+        ASSERT_NE(proj_store, nullptr);
+        EXPECT_EQ(proj_store->total_rows, static_cast<uint64_t>(kRows));
+        size_t seen = 0;
+        for (const LSTablePageBlock& pb : proj_store->blocks) {
+          for (uint32_t r = 0; r < pb.row_count; ++r, ++seen) {
+            const Row& exp = expected[seen];
+            EXPECT_EQ(pb.columns[0].IntAt(r), exp[0].AsInt64());
+            EXPECT_EQ(pb.columns[2].IsNull(r), exp[2].IsNull());
+            if (!exp[2].IsNull()) {
+              const TimestampValue tv = pb.columns[2].TimestampAt(r);
+              EXPECT_EQ(tv, exp[2].AsTimestamp());
+              EXPECT_EQ(tv.reserved, 0U);
+            }
+            EXPECT_EQ(pb.columns[4].IsNull(r), exp[4].IsNull());
+            if (!exp[4].IsNull()) {
+              const TimestampValue tv = pb.columns[4].TimestampAt(r);
+              EXPECT_EQ(tv, exp[4].AsDatetime());
+              EXPECT_EQ(tv.reserved, 0U);
+            }
+          }
+        }
+        EXPECT_EQ(seen, static_cast<size_t>(kRows));
+
+        std::vector<std::unique_ptr<RuntimeFilter>> rf_parts;
+        rf_parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
+            std::vector<int64_t>{0, kTimeMaxNanos}, true));
+        RuntimeFilterGroup rf(std::move(rf_parts), nullptr);
+        TableScanOptions opt;
+        opt.projection = std::vector<slot_t>{0, 1};
+        Iterator it = tbl.BeginFullScan(ro.txn_, opt);
+        // kTime runtime filters are safely declined until Row::TryPeekInteger
+        // accepts kTime (B.2c), so no non-NULL rows may be dropped.
+        it.SetRuntimeFilter(&rf, 1, ValueType::kTime);
+        it.AddExtraRuntimeFilter(&rf, 1, ValueType::kTime);
+        TypedCellBatch batch;
+        batch.Configure(2, {ValueType::kInt64, ValueType::kTime},
+                        {false, false});
+        size_t typed_seen = 0;
+        while (const size_t n = it.DecodeNextTypedBatch(&batch, 32)) {
+          for (size_t i = 0; i < n; ++i, ++typed_seen) {
+            const Row& exp = expected[typed_seen];
+            EXPECT_EQ(batch.cells[i * 2], exp[0].AsInt64());
+            const bool is_null =
+                batch.any_null && batch.nulls[(i * 2) + 1] != 0;
+            EXPECT_EQ(is_null, exp[1].IsNull());
+            if (!exp[1].IsNull()) {
+              EXPECT_EQ(batch.cells[(i * 2) + 1], exp[1].AsTimeNanos());
+            }
+          }
+        }
+        ASSERT_SUCCESS(it.GetStatus());
+        EXPECT_EQ(typed_seen, static_cast<size_t>(kRows));
+        ASSERT_SUCCESS(ro.PreCommit());
+      }
+
+      {
+        TransactionContext comp = db->BeginContext();
+        ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "v4_temp"));
+        ASSERT_SUCCESS(comp.PreCommit());
+      }
+      {
+        TransactionContext stx = db->BeginContext();
+        ASSERT_SUCCESS(db->RefreshStatistics(stx, "v4_temp"));
+        ASSERT_SUCCESS(stx.PreCommit());
+      }
+      ASSERT_SUCCESS(
+          db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    }
+
+    const std::string tlcs_path =
+        prefix + ".db.tlcs." + std::to_string(first_pid);
+    {
+      std::ifstream in(tlcs_path, std::ios::binary);
+      std::array<char, 12> hdr{};
+      in.read(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      ASSERT_TRUE(in.good());
+      EXPECT_EQ(std::string_view(hdr.data(), 8), "TLCS0001");
+      uint32_t ver = 0;
+      std::memcpy(&ver, hdr.data() + 8, sizeof(ver));
+      EXPECT_EQ(ver, 4U);
+    }
+
+    for (const char* mmap_limit : {static_cast<const char*>(nullptr), "0"}) {
+      SCOPED_TRACE(mmap_limit == nullptr ? "mmap" : "no_mmap");
+      ScopedEnvVar mmap_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", mmap_limit);
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                            TlcsFile::Open(tlcs_path, schema));
+      EXPECT_EQ(tlcs->FormatVersion(), 4U);
+      ASSERT_GE(tlcs->BlockCount(), 1U);
+      EXPECT_FALSE(tlcs->SerializedColumnStats().empty());
+
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg0,
+                            tlcs->GetDirGroup(0));
+      const auto& b0_cols = dg0->blocks[0].columns;
+      EXPECT_EQ(b0_cols[5].encoding, TlcsColumnEncoding::kConstNull);
+      EXPECT_FALSE(b0_cols[2].has_min_max);
+      EXPECT_FALSE(b0_cols[3].has_min_max);
+      EXPECT_FALSE(b0_cols[4].has_min_max);
+      if (std::string_view(mode.name) == "raw_for") {
+        EXPECT_EQ(b0_cols[1].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0_cols[2].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0_cols[2].for_width, 8U);
+        EXPECT_EQ(b0_cols[3].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0_cols[3].for_width, 12U);
+        EXPECT_EQ(b0_cols[4].encoding, TlcsColumnEncoding::kFor);
+        EXPECT_EQ(b0_cols[4].for_width, 12U);
+      } else if (std::string_view(mode.name) == "zstd") {
+        EXPECT_EQ(b0_cols[2].encoding, TlcsColumnEncoding::kZstdNumeric);
+        EXPECT_EQ(b0_cols[3].encoding, TlcsColumnEncoding::kZstdNumeric);
+        EXPECT_EQ(b0_cols[4].encoding, TlcsColumnEncoding::kZstdNumeric);
+      }
+
+      const std::vector<slot_t> all_cols = {0, 1, 2, 3, 4, 5};
+      auto lazy_entries = tlcs->BuildLazyColumnCacheEntries(
+          schema, tlcs->LayoutGeneration(), all_cols);
+      ASSERT_EQ(lazy_entries.size(), all_cols.size());
+      auto resident = tlcs->BuildProjectedResidentStore(
+          schema, nullptr, LSTableStore::kBuildByteLimit);
+      ASSERT_NE(resident, nullptr);
+      EXPECT_EQ(resident->total_rows, static_cast<uint64_t>(kRows));
+
+      size_t row_cursor = 0;
+      for (uint32_t bi = 0; bi < tlcs->BlockCount(); ++bi) {
+        TlcsFile::DecodedBlock blk;
+        ASSERT_SUCCESS(tlcs->DecodeBlockColumns(bi, all_cols, schema, &blk));
+        std::unique_ptr<LSTableLazyDecodedBlock> lazy_ts;
+        ASSERT_NE(lazy_entries[3], nullptr);
+        ASSERT_TRUE(tlcs->DecodeSingleColumnBlockForCache(
+            bi, 3, *lazy_entries[3], &lazy_ts));
+        ASSERT_NE(lazy_ts, nullptr);
+        for (uint32_t r = 0; r < blk.row_count; ++r, ++row_cursor) {
+          const Row& exp = expected[row_cursor];
+          EXPECT_EQ(blk.Column(1).IsNull(r), exp[1].IsNull());
+          if (!exp[1].IsNull()) {
+            EXPECT_EQ(blk.Column(1).IntAt(r), exp[1].AsTimeNanos());
+          }
+          for (slot_t c : {slot_t{2}, slot_t{3}, slot_t{4}}) {
+            EXPECT_EQ(blk.Column(c).IsNull(r), exp[c].IsNull());
+            if (!exp[c].IsNull()) {
+              const TimestampValue tv = blk.Column(c).TimestampAt(r);
+              const TimestampValue ev =
+                  c == 4 ? exp[c].AsDatetime() : exp[c].AsTimestamp();
+              EXPECT_EQ(tv, ev);
+              EXPECT_EQ(tv.reserved, 0U);
+              const TimestampValue rv =
+                  resident->blocks[bi].columns[c].TimestampAt(r);
+              EXPECT_EQ(rv, ev);
+              EXPECT_EQ(rv.reserved, 0U);
+            }
+          }
+          EXPECT_EQ(lazy_ts->block.IsNull(r), exp[3].IsNull());
+          if (!exp[3].IsNull()) {
+            const TimestampValue lv = lazy_ts->block.TimestampAt(r);
+            EXPECT_EQ(lv, exp[3].AsTimestamp());
+            EXPECT_EQ(lv.reserved, 0U);
+          }
+          EXPECT_TRUE(blk.Column(5).IsNull(r));
+
+          Row pt;
+          ASSERT_SUCCESS(tlcs->DecodeSingleRowByBlockIndex(bi, r, schema, &pt));
+          check_row(pt, exp);
+        }
+      }
+      EXPECT_EQ(row_cursor, static_cast<size_t>(kRows));
+    }
+
+    // Reopen: verify FullScanIterator, persisted TLCSST08 stats, and stub
+    // hydration on UPDATE/DELETE.
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    RowPosition pos0{};
+    RowPosition pos1{};
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "v4_temp"));
+      Iterator it = tbl.BeginFullScan(ro.txn_);
+      size_t idx = 0;
+      for (; it.IsValid(); ++it, ++idx) {
+        if (idx == 0) {
+          pos0 = it.Position();
+        } else if (idx == 1) {
+          pos1 = it.Position();
+        }
+        check_row(*it, expected[idx]);
+      }
+      ASSERT_SUCCESS(it.GetStatus());
+      EXPECT_EQ(idx, static_cast<size_t>(kRows));
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "v4_temp"));
+      EXPECT_TRUE(st.IsMeasured());
+      EXPECT_EQ(st.Rows(), static_cast<size_t>(kRows));
+      EXPECT_EQ(st.Column(1).Type(), ValueType::kTime);
+      EXPECT_EQ(st.Column(2).Type(), ValueType::kTimestamp);
+      EXPECT_EQ(st.Column(4).Type(), ValueType::kDatetime);
+      EXPECT_EQ(st.Column(5).NonNullCount(), 0U);
+      EXPECT_EQ(st.Column(5).NullCount(), static_cast<size_t>(kRows));
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    const Row updated0({Value(int64_t{0}), Value::TimeFromNanos(777),
+                        Value::Timestamp(TimestampValue{42, 0, 0}),
+                        Value::Timestamp(TimestampValue{-42, 123'456, 0}),
+                        Value::Datetime(TimestampValue{100, 999, 0}), Value()});
+    {
+      TransactionContext wx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(wx, "v4_temp"));
+      ASSERT_SUCCESS(tbl.Update(wx.txn_, pos0, updated0).GetStatus());
+      ASSERT_SUCCESS(tbl.Delete(wx.txn_, pos1));
+      ASSERT_SUCCESS(wx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "v4_temp"));
+      const std::vector<Row> after = ScanAllRows(ro.txn_, tbl);
+      ASSERT_EQ(after.size(), static_cast<size_t>(kRows - 1));
+      bool saw0 = false;
+      bool saw1 = false;
+      for (const Row& r : after) {
+        if (r[0].AsInt64() == 0) {
+          saw0 = true;
+          check_row(r, updated0);
+        } else if (r[0].AsInt64() == 1) {
+          saw1 = true;
+        }
+      }
+      EXPECT_TRUE(saw0);
+      EXPECT_FALSE(saw1);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
+TEST(TlcsFileTest, TlcsV4CorruptNativeTemporalFailsClosed) {
+  const Schema schema("v4_corrupt", {Column("id", ValueType::kInt64),
+                                     Column("tm", ValueType::kTime),
+                                     Column("ts", ValueType::kTimestamp)});
+  const std::string prefix = "tlcs_v4_corrupt_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    ScopedEnvVar force_for("TINYLAMB_FORCE_SCHEME", "FOR");
+    ScopedEnvVar no_comp("TINYLAMB_DISABLE_TLCS_COMPRESSION", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    first_pid = tbl.FirstPageId();
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_,
+                   Row({Value(int64_t{0}), Value::TimeFromNanos(0),
+                        Value::Timestamp(TimestampValue{100, 123, 0})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(ctx.txn_,
+                   Row({Value(int64_t{1}), Value::TimeFromNanos(kTimeMaxNanos),
+                        Value::Timestamp(TimestampValue{200, 456, 0})}))
+            .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "v4_corrupt"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  const std::string src_path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  uint64_t tm_off = 0;
+  uint64_t ts_off = 0;
+  uint32_t row_count = 0;
+  {
+    ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(src_path, schema));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
+                          tlcs->GetDirGroup(0));
+    const auto& blk = dg->blocks[0];
+    row_count = blk.row_count;
+    ASSERT_EQ(row_count, 2U);
+    ASSERT_EQ(blk.columns[1].encoding, TlcsColumnEncoding::kFor);
+    ASSERT_EQ(blk.columns[1].for_width, 8U);
+    ASSERT_EQ(blk.columns[1].for_base, 0);
+    ASSERT_EQ(blk.columns[2].encoding, TlcsColumnEncoding::kFor);
+    ASSERT_EQ(blk.columns[2].for_width, 12U);
+    tm_off = blk.columns[1].data_offset;
+    ts_off = blk.columns[2].data_offset;
+  }
+
+  auto assert_corrupt = [&](const char* tag, uint64_t offset,
+                            std::span<const uint8_t> bytes, slot_t col) {
+    SCOPED_TRACE(tag);
+    const std::string copy_path = src_path + "." + tag;
+    std::filesystem::copy_file(
+        src_path, copy_path, std::filesystem::copy_options::overwrite_existing);
+    const ScopeExit rm([&] {
+      std::error_code ec;
+      std::filesystem::remove(copy_path, ec);
+    });
+    {
+      std::fstream f(copy_path,
+                     std::ios::in | std::ios::out | std::ios::binary);
+      ASSERT_TRUE(f.is_open());
+      f.seekp(static_cast<std::streamoff>(offset));
+      f.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(f.good());
+    }
+    ScopedEnvVar no_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(copy_path, schema));
+    const std::array<slot_t, 1> cols = {col};
+    TlcsFile::DecodedBlock blk;
+    EXPECT_EQ(tlcs->DecodeBlockColumns(0, cols, schema, &blk),
+              Status::kCorrupt);
+    Row row;
+    EXPECT_EQ(tlcs->DecodeSingleRowByBlockIndex(0, 0, schema, &row),
+              Status::kCorrupt);
+  };
+
+  std::array<uint8_t, 8> bad_tm{};
+  WriteLe64(bad_tm.data(), static_cast<uint64_t>(kTimeMaxNanos + 1));
+  assert_corrupt("bad_tm", tm_off, bad_tm, 1);
+
+  std::array<uint8_t, 4> bad_ns{};
+  WriteLe32(bad_ns.data(), 1'000'000'000U);
+  assert_corrupt("bad_ns", ts_off + (uint64_t{row_count} * 8U), bad_ns, 2);
+
+  std::array<uint8_t, 8> bad_sec{};
+  WriteLe64(bad_sec.data(), static_cast<uint64_t>(kTimestampMaxSeconds + 1));
+  assert_corrupt("bad_sec", ts_off, bad_sec, 2);
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, cleanup_db,
+                        Database::Create(prefix));
   cleanup_db->DeleteAll();
 }
 
