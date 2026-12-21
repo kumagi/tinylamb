@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -17,12 +18,24 @@
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/pipeline_lowering.hpp"
+#include "expression/aggregate_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/named_expression.hpp"
+#include "expression/statement.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "query/grouped_pipeline_lowering.hpp"
 #include "query/sql_engine.hpp"
+#include "table/table_statistics.hpp"
+#include "type/column.hpp"
 #include "type/row.hpp"
+#include "type/schema.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -675,6 +688,124 @@ TEST_F(PipelineP3aSqlTest, PipelineLoweringScalesDopAndClampsUnderAlwaysSpill) {
   }
   EXPECT_EQ(parse_dop(sort_spill), 1U) << sort_spill;
   EXPECT_EQ(parse_dop(grouped_spill), 1U) << grouped_spill;
+}
+
+TEST(GroupedLoweringScalarGrantTest, MatchesBoundedScalarAggregate) {
+  auto db_or = Database::Create("grouped_scalar_grant_" + RandomString());
+  ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
+  std::unique_ptr<Database> db = db_or.MoveValue();
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_EQ(db->CreateTable(w, schema).GetStatus(), Status::kSuccess);
+    ASSERT_EQ(w.PreCommit(), Status::kSuccess);
+  }
+  auto ro = db->BeginReadOnlyContext();
+  auto tbl_or = db->GetTable(ro, "t");
+  ASSERT_TRUE(tbl_or.HasValue()) << tbl_or.GetStatus();
+  const TableStatistics ts = TableStatistics(schema).ScaleToRows(17000);
+  const Plan scan = std::make_shared<FullScanPlan>(tbl_or.Value(), ts);
+
+  auto lower_one = [&](Expression agg_expr, bool grouped,
+                       std::optional<HighQuery>* retained) {
+    std::vector<NamedExpression> items;
+    if (grouped) {
+      items.emplace_back("k", ColumnValueExp("t.k"));
+    }
+    items.emplace_back("a", std::move(agg_expr));
+    SelectStatement select(std::move(items), {"t"}, Expression{});
+    if (grouped) {
+      select.SetGroupBy({ColumnValueExp("t.k")});
+    }
+    return TryLowerGroupedStatementToPipeline(select, scan, ro, {}, {}, false,
+                                              {}, retained);
+  };
+
+  struct Case {
+    const char* name;
+    Expression expr;
+    bool grouped{false};
+  };
+  const std::vector<Case> bounded = {
+      {"sum",
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.v"))},
+      {"count_star",
+       AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"))},
+      {"min",
+       AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("t.v"))},
+      {"any_value", AggregateExpressionExp(AggregationType::kAnyValue,
+                                           ColumnValueExp("t.k"))},
+  };
+  for (const Case& tc : bounded) {
+    SCOPED_TRACE(tc.name);
+    std::optional<HighQuery> retained;
+
+    auto res = lower_one(tc.expr, tc.grouped, &retained);
+
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+    ASSERT_TRUE(res.Value().has_value());
+    const PipelineGraph& graph = *res.Value();
+    ASSERT_EQ(graph.stages.size(), 2U);
+    EXPECT_EQ(graph.estimated_grant_bytes, 0U);
+    EXPECT_EQ(graph.min_grant_bytes, 0U);
+    ASSERT_TRUE(retained.has_value());
+    EXPECT_TRUE(retained->memory.scalar_stream);
+    PipelineGraph replay;
+    replay.SetAutoDop(retained->memory);
+    ASSERT_EQ(PipelineLowering::LowerHigh(*retained, ro, &replay),
+              Status::kSuccess);
+    EXPECT_EQ(replay.estimated_grant_bytes, 0U);
+    EXPECT_EQ(replay.min_grant_bytes, 0U);
+  }
+
+  auto inner_gb = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp("t.v"), false);
+  inner_gb->SetInnerGroupBy({ColumnValueExp("t.k")});
+  const std::vector<Case> unbounded = {
+      {"array_agg", AggregateExpressionExp(AggregationType::kArrayAgg,
+                                           ColumnValueExp("t.v"))},
+      {"string_agg_1arg", AggregateExpressionExp(AggregationType::kStringAgg,
+                                                 ColumnValueExp("t.s"))},
+      {"mode",
+       AggregateExpressionExp(AggregationType::kMode, ColumnValueExp("t.k"))},
+      {"approx_count_distinct",
+       AggregateExpressionExp(AggregationType::kApproxCountDistinct,
+                              ColumnValueExp("t.k"))},
+      {"hll_init", AggregateExpressionExp(AggregationType::kHllInit,
+                                          ColumnValueExp("t.k"))},
+      {"count_distinct",
+       std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                             ColumnValueExp("t.v"), true)},
+      {"inner_group_by", inner_gb},
+      {"grouped_sum",
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.v")),
+       true},
+  };
+  for (const Case& tc : unbounded) {
+    SCOPED_TRACE(tc.name);
+    std::optional<HighQuery> retained;
+
+    auto res = lower_one(tc.expr, tc.grouped, &retained);
+
+    ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+    ASSERT_TRUE(res.Value().has_value());
+    const PipelineGraph& graph = *res.Value();
+    EXPECT_GT(graph.estimated_grant_bytes, 0U);
+    EXPECT_GT(graph.min_grant_bytes, 0U);
+    if (retained.has_value()) {
+      EXPECT_FALSE(retained->memory.scalar_stream);
+      PipelineGraph replay;
+      replay.SetAutoDop(retained->memory);
+      ASSERT_EQ(PipelineLowering::LowerHigh(*retained, ro, &replay),
+                Status::kSuccess);
+      EXPECT_GT(replay.estimated_grant_bytes, 0U);
+      EXPECT_GT(replay.min_grant_bytes, 0U);
+    }
+  }
+  ASSERT_EQ(ro.Abort(), Status::kSuccess);
 }
 
 }  // namespace

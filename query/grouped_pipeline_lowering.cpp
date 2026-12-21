@@ -1243,14 +1243,13 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
   };
 }
 
-bool RetainsGroupValues(const PreparedGroupedPlan& prep) {
-  return std::ranges::any_of(prep.agg_exprs, [](const Expr& e) {
-    if (!e || e->Type() != TypeTag::kAggregateExp) {
-      return false;
-    }
-    const auto& ae = e->AsAggregateExpression();
-    return ae.Distinct() || ae.NeedsGroupContext();
-  });
+bool RetainsGroupValues(const PreparedGroupedPlan& prep,
+                        const Schema& input_schema) {
+  // Share OocGroupAggSink's exact O(1)-state contract so plain collection,
+  // sketch, and inner-GROUP-BY aggregates (e.g. ARRAY_AGG, 1-arg STRING_AGG,
+  // MODE, APPROX_COUNT_DISTINCT) keep their pre-reserved query grant.
+  return !OocGroupAggSink(input_schema, {}, prep.agg_exprs, Schema(), {})
+              .IsBoundedScalarAggregate();
 }
 HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
                                           const Plan& core_plan) {
@@ -1510,7 +1509,8 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     graph.plan_explain_producer = std::move(explain_text_producer);
   }
   const bool scalar = prep->group_keys.empty();
-  const bool has_distinct_or_collection = RetainsGroupValues(*prep);
+  const bool has_distinct_or_collection =
+      scalar && RetainsGroupValues(*prep, core_schema);
   const size_t cols = core_schema.ColumnCount();
   const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
   auto query = PipelineLowering::Bind(
@@ -1519,7 +1519,8 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   query.memory.minimum = min_grant;
   graph.SetAutoDop(query.memory);
   query.memory.force_blocking = true;
-  query.memory.scalar_stream = scalar && !has_distinct_or_collection;
+  query.memory.scalar_stream =
+      scalar && !has_distinct_or_collection && query.memory.working_set == 0;
   RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
   if (prepared && query.CanRetain()) prepared->emplace(std::move(query));
   return optional<PipelineGraph>(std::move(graph));
