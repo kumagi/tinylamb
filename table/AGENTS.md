@@ -65,9 +65,14 @@ and removed).
   native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
   under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 4` persistent
   columnar files (`kTlcsMagic = "TLCS0001"` unchanged; supports 8B `kTime` in
-  integer-like paths and 8B/12B SoA `kTimestamp`/`kDatetime` under
-  `kFor`/`kZstdNumeric`, while `kInterval` stays on heap via
-  `kNotImplemented`) with `DirGroupMeta` directory groups, mmap `MmapReadContext`
+  integer-like paths, 8B/12B SoA `kTimestamp`/`kDatetime` under
+  `kFor`/`kZstdNumeric`, and uniform-scale `NUMERIC(p, s)` with `s <= 9` as
+  8B `Decimal64` [`p <= 18`, `kFor`/`kBitPackedFor`/`kPaxNativeNumeric`/
+  `kZstdNumeric`] and 8B/16B SoA `Decimal128` [`19 <= p <= 38` incl. bare
+  `NUMERIC(38, 9)`, `kFor`/`kZstdNumeric`], while `BIGNUMERIC`/mixed-scale
+  `NUMERIC` and `kInterval` stay on heap via `kNotImplemented`;
+  `serialized_column_stats_` is shared via `std::shared_ptr<const std::string>`
+  with a single `kColumnar` charge) with `DirGroupMeta` directory groups, mmap `MmapReadContext`
   / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
   defaulting `allow_zero_copy_cache = true` — callers should read via
   `.Column(i)` rather than direct `.columns[i]`; `PaxChunk::Scheme` 11 core

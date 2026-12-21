@@ -132,15 +132,32 @@ closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
   stored either raw under `kFor` (`for_width = sub`, `for_base = 0`) or
   compressed under `kZstdNumeric` (inner tag `kFor`, `sub` in `{8, 12}`);
   dictionaries are rejected for `kTimestamp`/`kDatetime`, and decoders validate
-  `TimestampValue::IsValid()` and zero `reserved` on every row. Native
-  `kInterval` (like `kNumeric`, `kArray`, `kStruct`, and `VECTOR`) is not
+  `TimestampValue::IsValid()` and zero `reserved` on every row. Uniform-scale
+  `NUMERIC(p, s)` (`DeclaredNumericKind::kNumeric`, `1 <= p <= 38`,
+  `0 <= s <= min(9, p)`; bare `NUMERIC` maps to `(38, 9)`) is also stored in
+  TLCS v4 with no new `PaxChunk::Scheme` or encoding tag (dictionaries are
+  rejected, `has_min_max = false`, and all-NULL blocks use `kConstNull`):
+  `p <= 18` (`Decimal64`) stores signed `int64_t` unscaled values via
+  `kFor`/`kBitPackedFor`/`kPaxNativeNumeric`/`kZstdNumeric` and validates
+  `|unscaled| < 10^18` on read (`kCorrupt`); `19 <= p <= 38` (`Decimal128`)
+  stores an SoA stream of `n` little-endian `uint64_t` `lo` words (`sub = 8`,
+  sign-extended from `int64_t` when all non-NULL rows fit in signed 64-bit)
+  followed by `n` little-endian `int64_t` `hi` words when any non-NULL row
+  exceeds signed 64-bit (`sub = 16`; `0` in NULL slots), raw under `kFor`
+  (`for_width = sub`, `for_base = 0`) or compressed under `kZstdNumeric`
+  (inner tag `kFor`, `sub` in `{8, 16}`), validating `|unscaled| < 10^38` on
+  read (`kCorrupt`). `BIGNUMERIC`, `scale > 9`, mixed-scale rows, and
+  out-of-range `Decimal64` rows stay on heap (`Status::kNotImplemented`).
+  Native `kInterval` (like `kArray`, `kStruct`, and `VECTOR`) is not
   compacted to TLCS and returns `Status::kNotImplemented` (heap `RowPage`
   storage). `kTemporalText` (5) remains for `STRING` columns. Each batch
   is followed by an aligned `DirGroup` containing
   `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
   `has_any_null`, per-column `ColumnMeta`).
-- **Compact Meta Directory (at `meta_dir_offset`)**: stores column types,
+- **Compact Meta Directory (at `meta_dir_offset`)**: stores column types
+  (`(type: u8, is_unsigned: u8)` per column, followed by
+  `(precision: u8, scale: u8)` with `is_unsigned == 0` when `type == kNumeric`),
   small dictionaries (`<= 254` entries), `dir_group_size (= 128)`,
   `group_count`, fixed-size `DirGroupMeta` summaries (`group_offset`,
   `block_count`, `pid_crc32c`, `body_size`, `body_crc32c`, `first_pid`,
