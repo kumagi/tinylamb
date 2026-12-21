@@ -60,6 +60,12 @@
 
 `3faed917` 後の Lean 検査は定理 14,862、命題定義 1,274。`evict_bits` は除いた行の所属を前提とするため、フレーム端の計算は C++ の回帰試験でも検査する。
 
+### W3.3 の退避した区間木
+
+[SpilledExtrema.query_extrema](../../lean/TinylambOpt/Execution/SlidingWindowRetraction.lean) は、不変な NULL 許容整数列の半開区間を両端と 64 要素単位の内部に分け、親の要約を使った再帰的な照会が直接走査と一致することを示す。[mergeExt_assoc・mergeExt_comm・mergeExt_empty](../../lean/TinylambOpt/Execution/DictionarySlicesAndExtrema.lean) で、右端を先に読む順序と未使用スロットを NULL で埋める処理を正当化する。DATE は整数の日数として扱う。区間が列内に収まり、オフセットを表現でき、読み取りが成功することが前提。フレームの決定、バイト配置、I/O 障害は証明の対象外。
+
+[SpilledWindowExtremaAcrossWideFrames](../../executor/detail/pipeline/pipeline_p3b_test.cpp) は 96 KiB の予算で 4,099 行を扱う。ROWS と RANGE の版は変更前にフレーム幅で `kMemoryLimitExceeded` となった。変更後は GROUPS も含め、同順位、空・全 NULL、重複する極値、INT64 の両端と DATE、64 ブロックの境界、出力順を各行の直接走査と照合する。
+
 ## 3. Lean の証明義務
 
 各行の対象はモデル内で示す性質と、実装で照合すべき境界条件を併記したもの。

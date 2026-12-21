@@ -319,6 +319,10 @@ RANGE・GROUPS の COUNT、符号付き整数 SUM・AVG、整数・日付の MIN
 
 [退避した巨大区画](../../executor/detail/pipeline/ooc_window_sink.cpp) の SUM・AVG では、DISTINCT・FILTER・EXCLUDE がなく、符号付き INT64 の単独列を読む場合、出力前に `CanSubtract` が確定したセグメントを順に検査する。区画行数は INT64_MAX 以下、各実値は符号付き INT64 または NULL とする。型が混在する場合と列解決が確定できない場合は従来のフレーム評価を使う。検査中の取消・読み取り失敗は呼び出し元へ返す。
 
+同じ区画の移動窓で、MIN・MAX の引数が符号付き INT64 または DATE の直接列なら、`CheckWindowColumn` が実値の型を検査しながら [SpilledExtrema](../../executor/detail/pipeline/ooc_window_sink.cpp) を構築する。DISTINCT、FILTER、EXCLUDE、集約内部の ORDER BY と LIMIT は対象外。型の混在や引数解決の失敗では木を破棄して元のフレーム評価に戻す。構築・読み取り中の取消、退避領域の不足、I/O 失敗は呼び出し元へ返す。
+
+木は一時的な SpillStore セグメントに葉から順に追記する。各ブロックは 64 個の整数または日数と有効ビットを持つ。親の各要素は直下の 1 ブロックで NULL を除いた極値とする。空・全 NULL は無効ビットで表す。検索では既存の ROWS・RANGE・GROUPS の境界を半開区間に直し、両端の不完全なブロックだけを読み、残りを上位の区間へ移す。各段の開始位置は直前の段のブロック数から計算する。木の入力・出力各 1 ブロックと管理情報を演算子の枠に予約し、行全体や区画長に比例する索引を保持しない。区画の処理終了と失敗時にセグメントを破棄し、予約を返す。
+
 適格な ROWS の末尾までの窓では最初の総和から先頭の行を順に引く。移動する ROWS・RANGE・GROUPS では既存の二つの読み取り位置を使い、重なる部分だけを残して末尾を足す。重なりがなければ状態を初期化する。非 NULL 件数と Int128 の分子を保持し、除去する値は減算前に拡幅する。空または全 NULL の結果は NULL。SUM の範囲検査と AVG の丸めは各出力の確定時に行う。
 
 [WindowPlan](../../plan/window_plan.cpp) は順位・行番号・件数と NTILE の出力型を INT64、PERCENT_RANK と CUME_DIST を DOUBLE として下流に渡す。DOUBLE 列を直接参照する SUM・MIN・MAX・AVG、および INT64 列を直接参照する AVG の出力型は DOUBLE とする。引数や実行時の値によって型が変わる出力は動的な型決定を維持する。

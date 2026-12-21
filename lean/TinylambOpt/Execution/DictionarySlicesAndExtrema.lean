@@ -585,12 +585,29 @@ theorem sound_PairwiseExtrema :
   · exact hs.2.2
 
 /-- Merging per-list extrema computes the extrema of the concatenation. -/
-private theorem extrema_append (xs ys : List (Option Int)) :
+theorem extrema_append (xs ys : List (Option Int)) :
     extrema (xs ++ ys) = mergeExt (extrema xs) (extrema ys) := by
   unfold extrema mergeExt
   dsimp only
   rw [List.filterMap_append, maxAppend, minAppend]
   rfl
+
+/-- Block summaries compose independently of the grouping of rows. -/
+theorem mergeExt_assoc (a b c : Ext) :
+    mergeExt (mergeExt a b) c = mergeExt a (mergeExt b c) :=
+  Prod.ext (mmax_assoc a.1 b.1 c.1) (mmin_assoc a.2 b.2 c.2)
+
+/-- A window may visit the trailing partial block before the middle. -/
+theorem mergeExt_comm (a b : Ext) : mergeExt a b = mergeExt b a := by
+  apply Prod.ext
+  · change mmax a.1 b.1 = mmax b.1 a.1
+    cases a.1 <;> cases b.1 <;> simp [mmax, Int.max_comm]
+  · change mmin a.2 b.2 = mmin b.2 a.2
+    cases a.2 <;> cases b.2 <;> simp [mmin, Int.min_comm]
+
+/-- Empty ranges, all-NULL blocks and invalid padding contribute nothing. -/
+theorem mergeExt_empty (a : Ext) : mergeExt a (none, none) = a :=
+  Prod.ext (mmax_right_none a.1) (mmin_right_none a.2)
 
 theorem sound_DominatedColumn :
     TinylambOpt.ResearchGoals.AnalyticalOperators.DictionarySlicesAndExtrema.DominatedColumn.Goal := by

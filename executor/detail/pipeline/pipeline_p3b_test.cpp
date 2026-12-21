@@ -656,6 +656,103 @@ TEST(PipelineP3bTest, OocWindowSkewSlidingAggregatesStayIncremental) {
   EXPECT_EQ(Status::kSuccess, txn.txn_.Abort());
 }
 
+TEST(PipelineP3bTest, SpilledWindowExtremaAcrossWideFrames) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("wide_extrema_" + RandomString()));
+  auto reader = db->BeginReadOnlyContext();
+  constexpr size_t n = 4099;
+  const TestKnobsGuard budget(96ULL << 10);
+  const auto v = ColumnValueExp("v");
+  const std::vector<WindowOrderTerm> order{{.expression = ColumnValueExp("k"),
+                                            .ascending = true,
+                                            .nulls_first = std::nullopt}};
+  for (auto unit : {WindowFrameUnit::kRows, WindowFrameUnit::kRange,
+                    WindowFrameUnit::kGroups}) {
+    SCOPED_TRACE(static_cast<int>(unit));
+    const bool peers = unit != WindowFrameUnit::kRows;
+    // A 4096-row interior visits the parent of 64 complete leaf blocks.
+    const int preceding = unit == WindowFrameUnit::kGroups ? 2048
+                          : peers                          ? 769
+                                                           : 1541;
+    const auto type = peers ? ValueType::kDate : ValueType::kInt64;
+    const Schema input("w",
+                       {Column("k", ValueType::kInt64), Column("v", type)});
+    const Schema output =
+        input + Schema("out", {Column("low", type), Column("high", type)});
+    const WindowFrameBound start{.type = WindowFrameBoundType::kOffsetPreceding,
+                                 .offset = ConstantValueExp(Value(preceding))};
+    const WindowFrameBound end{
+        .type = peers ? WindowFrameBoundType::kOffsetFollowing
+                      : WindowFrameBoundType::kOffsetPreceding,
+        .offset = ConstantValueExp(Value(3))};
+    const std::vector<NamedExpression> outputs{
+        {"low", MakeWindowCall("MIN", {v}, order, unit, start, end, true)},
+        {"high", MakeWindowCall("MAX", {v}, order, unit, start, end, true)}};
+    auto typed = [peers](int64_t x) {
+      return peers ? Value::DateFromDays(x) : Value(x);
+    };
+    // One partition. Duplicate extrema cross a block boundary, and the
+    // NULL run covers full ROWS and RANGE frames. The last peer is alone.
+    std::vector<std::optional<int64_t>> values(n);
+    for (size_t i = 0; i < n; ++i) {
+      if ((i < 1600 || i >= 3200) && i % 17 != 0)
+        values[i] = static_cast<int64_t>(i / 3) - 700;
+    }
+    values[63] = values[64] = peers ? -3000 : INT64_MIN;
+    values[127] = values[128] = peers ? 3000 : INT64_MAX;
+    values.back() = peers ? -4000 : INT64_MIN;
+    std::vector<Row> rows;
+    rows.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      const auto key = static_cast<int64_t>(peers ? i / 2 : i);
+      rows.emplace_back(
+          Row({Value(key), values[i] ? typed(*values[i]) : Value()}));
+    }
+    // Exercise both the final streaming reader and input-order restoration.
+    std::reverse(rows.begin(), rows.end());
+    auto sink = std::make_shared<OocWindowSink>(input, output, outputs,
+                                                /*preserve_input_order=*/peers,
+                                                /*spill_capable_plan=*/true);
+    Status status;
+    PipelineExecutionMetrics metrics;
+
+    const auto actual =
+        ExecuteSink(output, std::move(rows), sink, &status, &metrics, &reader);
+
+    ASSERT_EQ(status, Status::kSuccess) << status.GetMessage();
+    ASSERT_EQ(actual.size(), n);
+    EXPECT_TRUE(sink->Spilled());
+    EXPECT_LT(sink->PeakResidentRows(), n);
+    EXPECT_GT(metrics.ooc.spill_bytes, 0U);
+    for (size_t i = 0; i < n; ++i) {
+      SCOPED_TRACE(i);
+      // Compute the clipped half-open frame independently of the scanners.
+      const size_t pos = peers ? i / 2 : i;
+      const size_t lo =
+          (peers ? 2 : 1) * (pos - std::min<size_t>(pos, preceding));
+      const size_t hi =
+          peers ? std::min(n, 2 * (pos + 4)) : i - std::min<size_t>(i, 2);
+      std::optional<int64_t> low, high;
+      for (size_t j = lo; j < hi; ++j) {
+        if (!values[j]) continue;
+        if (!low || *values[j] < *low) low = values[j];
+        if (!high || *values[j] > *high) high = values[j];
+      }
+      const auto& row = actual[peers ? n - i - 1 : i];
+      ASSERT_EQ(row[0], Value(static_cast<int64_t>(pos)));
+      if (!low) {
+        ASSERT_TRUE(row[2].IsNull());
+        ASSERT_TRUE(row[3].IsNull());
+        continue;
+      }
+      ASSERT_EQ(row[2].type, type);
+      ASSERT_EQ(row[3].type, type);
+      ASSERT_EQ(row[2], typed(*low));
+      ASSERT_EQ(row[3], typed(*high));
+    }
+  }
+}
+
 TEST(PipelineP3bTest, SpillTransitionRetryKeepsResidentRows) {
   TestKnobsGuard knobs(4ULL << 20);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});

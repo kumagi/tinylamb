@@ -2497,6 +2497,124 @@ class CollectionWindowAggState {
       distinct_entries_;
 };
 
+// Flat 64-way segment tree over one immutable spilled column. Each level
+// follows its children in the same segment. Two fixed blocks suffice for
+// both construction and queries, independent of frame width.
+class SpilledExtrema {
+ public:
+  SpilledExtrema(SpillStore* store, bool minimum, VT type)
+      : store_(store), minimum_(minimum), type_(type) {}
+  SpilledExtrema(const SpilledExtrema&) = delete;
+  SpilledExtrema& operator=(const SpilledExtrema&) = delete;
+  ~SpilledExtrema() {
+    if (id_ != kInvalidSpillSegmentId) store_->DropSegment(id_);
+  }
+
+  Status Add(const Value& v) {
+    if (id_ == kInvalidSpillSegmentId) {
+      ASSIGN_OR_RETURN(SpillSegmentId, id, store_->AllocateSegment());
+      id_ = id;
+    }
+    return Push(v.IsNull() ? std::nullopt : std::optional(v.value.int_value));
+  }
+
+  Status Finish(uint64_t count) {
+    RETURN_IF_FAIL(Flush());
+    uint64_t start = 0;
+    for (uint64_t blocks = Blocks(count); blocks > 1; blocks = Blocks(blocks)) {
+      for (uint64_t i = 0; i < blocks; ++i) {
+        if ((i & 63U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
+        std::optional<int64_t> summary;
+        RETURN_IF_FAIL(Fold(start + i, 0, 64, summary));
+        RETURN_IF_FAIL(Push(summary));
+      }
+      RETURN_IF_FAIL(Flush());
+      start += blocks;
+    }
+    rows_ = count;
+    return Status::kSuccess;
+  }
+
+  StatusOr<Value> Query(uint64_t lo, uint64_t hi) {
+    if (hi > rows_ || lo > hi) return Status::kCorrupt;
+    uint64_t start = 0, width = rows_;
+    std::optional<int64_t> result;
+    // Fold partial edges here and whole blocks at the parent level.
+    while (lo < hi) {
+      if (lo % 64) {
+        const uint64_t end = std::min(hi, lo + 64 - lo % 64);
+        RETURN_IF_FAIL(
+            Fold(start + lo / 64, lo % 64, 1 + (end - 1) % 64, result));
+        lo = end;
+      }
+      if (lo == hi) break;
+      if (hi % 64) {
+        RETURN_IF_FAIL(Fold(start + hi / 64, 0, hi % 64, result));
+        hi -= hi % 64;
+      }
+      if (lo == hi) break;
+      if (width <= 64) {
+        RETURN_IF_FAIL(Fold(start, 0, 64, result));
+        break;
+      }
+      width = Blocks(width);
+      start += width;
+      lo /= 64;
+      hi /= 64;
+    }
+    if (!result) return Value();
+    return type_ == VT::kDate ? Value::DateFromDays(*result) : Value(*result);
+  }
+
+ private:
+  struct Block {
+    uint64_t valid{};
+    std::array<int64_t, 64> words{};
+  };
+  static uint64_t Blocks(uint64_t n) { return n / 64 + (n % 64 != 0); }
+  Status Push(std::optional<int64_t> value) {
+    if (value) {
+      pending_.valid |= uint64_t{1} << filled_;
+      pending_.words[filled_] = *value;
+    }
+    if (++filled_ == 64) return Flush();
+    return Status::kSuccess;
+  }
+  Status Flush() {
+    if (filled_) {
+      RETURN_IF_FAIL(store_->Append(id_, &pending_, sizeof(Block)));
+      pending_ = {};
+      filled_ = 0;
+    }
+    return Status::kSuccess;
+  }
+  Status Fold(uint64_t block, size_t lo, size_t hi,
+              std::optional<int64_t>& result) {
+    if (block > (UINT64_MAX - sizeof(Block)) / sizeof(Block))
+      return Status::kTooBigData;
+    if (cached_ != block) {
+      cached_ = UINT64_MAX;
+      RETURN_IF_FAIL(
+          store_->Read(id_, block * sizeof(Block), &input_, sizeof(Block)));
+      cached_ = block;
+    }
+    for (size_t i = lo; i < hi; ++i) {
+      if (!(input_.valid & (uint64_t{1} << i))) continue;
+      const auto v = input_.words[i];
+      if (!result || (minimum_ ? v < *result : v > *result)) result = v;
+    }
+    return Status::kSuccess;
+  }
+
+  SpillStore* store_;
+  bool minimum_;
+  VT type_;
+  SpillSegmentId id_{kInvalidSpillSegmentId};
+  uint64_t rows_{}, cached_{UINT64_MAX};
+  size_t filled_{};
+  Block pending_, input_;
+};
+
 // Streaming evaluation over ONE single spilled, already-sorted partition
 // segment `seg_id` of `total_rows` rows. Evaluates one
 // `WindowFunctionCallExpression` in O(B) RAM without ever materializing the
@@ -2526,6 +2644,7 @@ class SkewCallStream {
   SkewCallStream& operator=(SkewCallStream&&) = delete;
 
   ~SkewCallStream() {
+    extrema_.reset();
     minmax_.reset();
     ClearSliceRows();
     window_deque_.clear();
@@ -3042,12 +3161,16 @@ class SkewCallStream {
   // checks overflow on each addition. Prove the actual argument domain on
   // this immutable segment before publishing a result. A schema alone does
   // not rule out mixed cells. Never pre-evaluate computed or filtered inputs.
-  StatusOr<bool> CanSubtract() const {
+  StatusOr<bool> CanSubtract() {
     const auto& fn = call_.function;
     if (fn != "SUM" && fn != "AVG")
       return fn == "COUNT" || fn == "COUNTIF" || fn == "BIT_XOR" ||
              fn == "BIT_AND" || fn == "BIT_OR" || fn == "LOGICAL_AND" ||
              fn == "LOGICAL_OR";
+    return CheckWindowColumn(false);
+  }
+
+  StatusOr<bool> CheckWindowColumn(bool extrema) {
     if (call_.where_filter || call_.args.size() != 1 || !call_.args[0] ||
         call_.args[0]->Type() != TypeTag::kColumnValue ||
         total_rows_ > static_cast<uint64_t>(INT64_MAX))
@@ -3056,10 +3179,21 @@ class SkewCallStream {
     const int slot = input_schema_.Offset(name);
     if (slot < 0 || name.name == "*") return false;
     const auto& column = input_schema_.GetColumn(static_cast<size_t>(slot));
-    if (column.Type() != VT::kInt64 || column.IsUnsigned() ||
-        column.IsInterval() || column.IsBool())
+    const auto type = column.Type();
+    if ((type != VT::kInt64 && !(extrema && type == VT::kDate)) ||
+        column.IsUnsigned() || column.IsInterval() || column.IsBool())
       return false;
 
+    std::unique_ptr<SpilledExtrema> tree;
+    if (extrema) {
+      if (!deque_tracker_.Reserve(sizeof(SpilledExtrema)).ok()) return false;
+      tree.reset(new (std::nothrow)
+                     SpilledExtrema(store_, call_.function == "MIN", type));
+      if (!tree) return Status::kMemoryLimitExceeded;
+    }
+    const ScopeExit release([&] {
+      if (tree) deque_tracker_.Release(sizeof(SpilledExtrema));
+    });
     SegmentRowReader scan(store_, seg_id_, ReaderBufBytes());
     RETURN_IF_FAIL(scan.Open());
     Row row;
@@ -3077,9 +3211,13 @@ class SkewCallStream {
         return value.GetStatus();
       }
       const auto& v = value.Value();
-      if (!v.IsNull() &&
-          (v.type != VT::kInt64 || v.IsUnsigned() || v.IsInterval()))
+      if (!v.IsNull() && (v.type != type || v.IsUnsigned() || v.IsInterval()))
         return false;
+      if (tree) RETURN_IF_FAIL(tree->Add(v));
+    }
+    if (tree) {
+      RETURN_IF_FAIL(tree->Finish(total_rows_));
+      extrema_ = std::move(tree);
     }
     return true;
   }
@@ -3340,11 +3478,17 @@ class SkewCallStream {
         StreamingWindowAggState::SupportsStreaming(call_) ||
         call_.frame_start.type != WFB::kUnboundedPreceding ||
         call_.frame_end.type != WFB::kUnboundedFollowing) {
+      mode_ = is_range ? Mode::kSlidingDequeRange : Mode::kSlidingDequeRows;
+      if ((call_.function == "MIN" || call_.function == "MAX") &&
+          call_.exclusion == WFE::kNone && !call_.distinct &&
+          !call_.inner_limit && call_.inner_order_by.empty()) {
+        ASSIGN_OR_RETURN(bool, indexed, CheckWindowColumn(true));
+        if (indexed) return true;
+      }
       RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
       deque_lo_ = 0;
       deque_hi_loaded_ = 0;
       ClearSliceRows();
-      mode_ = is_range ? Mode::kSlidingDequeRange : Mode::kSlidingDequeRows;
       return true;
     }
     return false;
@@ -3660,6 +3804,16 @@ class SkewCallStream {
   Status StepSlidingDeque(bool empty_frame, uint64_t target_lo,
                           uint64_t target_hi, uint64_t eff_lo, uint64_t eff_hi,
                           Value* val_out) {
+    if (extrema_) {
+      if (empty_frame) {
+        *val_out = Value();
+      } else {
+        ASSIGN_OR_RETURN(Value, value,
+                         extrema_->Query(target_lo, target_hi + 1));
+        *val_out = std::move(value);
+      }
+      return Status::kSuccess;
+    }
     const bool direct_streaming =
         call_.exclusion == WFE::kNone && !call_.distinct &&
         StreamingWindowAggState::SupportsStreaming(call_) &&
@@ -3977,6 +4131,7 @@ class SkewCallStream {
   // O(1)-amortized sliding accumulators for the deque modes: a monotone
   // MIN/MAX queue, and a lazily-resolved NTH_VALUE static target for the
   // direct positional evaluation path.
+  std::unique_ptr<SpilledExtrema> extrema_;
   std::optional<SlidingMinMax> minmax_;
   uint64_t minmax_hi_pushed_{0};
   std::optional<size_t> positional_nth_;
