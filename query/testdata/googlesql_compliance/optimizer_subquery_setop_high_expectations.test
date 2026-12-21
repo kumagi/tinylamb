@@ -265,9 +265,10 @@ SELECT n, kind FROM numbers_view WHERE n = 3
 ARRAY<STRUCT<n INT64, kind STRING>>[{3, "odd"}]
 ==
 
-# The join is in the CTE producer. Its consumer applies the outer predicate.
+# Single-use CTE joined_cte is inlined; consumer applies the outer predicate.
 [mode=explain]
-[plan_contains=SharedCteScan]
+[plan_not_contains=SharedCteScan]
+[plan_contains=LookupJoin]
 [plan_not_contains=ValuesExecutor]
 [plan_contains=(joined_cte.n = 2)]
 [plan_not_contains=CteOrMissingScan]
