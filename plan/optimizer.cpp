@@ -3851,16 +3851,30 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       return Status::kNotImplemented;
     }
     all_rels.push_back(rel);
-    // D.1/D.2 hook: OptimizeUnionAllOrdering accepts pre-built physical Plans
-    // from query/sql_engine.cpp; migrating setop_leaf off kDerivedPlan awaits
-    // passing raw LogicalTree subtrees across that signature.
-    kid_nodes.push_back(normalize::MakeLogicalNode(
-        cascades::LogicalExpression{
-            .operation = cascades::LogicalOperator::kDerivedPlan,
-            .derived_plan = children[ci],
-            .output_schema = csc,
-        },
-        {}, {rel}, "setop_leaf:" + std::to_string(ci)));
+    // Lift ValuesPlan leaves off kDerivedPlan so RBO passes (e.g.
+    // values_fold_into_union) can inspect them directly. Pre-built physical
+    // Plans (notably HighProgramPlan from sql_engine.cpp's HighOp::kAlias
+    // branch normalization) remain behind kDerivedPlan until BuildSelectPlan
+    // exposes raw LogicalTree subtrees.
+    const std::string tag = "setop_leaf:" + std::to_string(ci);
+    if (children[ci]->NodeKind() == PlanKind::kValues) {
+      const auto& vp = static_cast<const ValuesPlan&>(*children[ci]);
+      kid_nodes.push_back(normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kValues,
+              .shared_values = vp.SharedRows(),
+              .output_schema = csc,
+          },
+          {}, {rel}, tag));
+    } else {
+      kid_nodes.push_back(normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kDerivedPlan,
+              .derived_plan = children[ci],
+              .output_schema = csc,
+          },
+          {}, {rel}, tag));
+    }
   }
   auto top_node = normalize::MakeLogicalNode(
       cascades::LogicalExpression{

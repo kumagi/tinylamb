@@ -3517,6 +3517,25 @@ TEST_F(OptimizerTest,
       5, 0, false, ctx);
   EXPECT_EQ(mismatch.GetStatus(), Status::kNotImplemented);
 
+  // Single-row ValuesPlan branches lift to kValues so values_fold_into_union
+  // collapses them into one Values scan instead of a UnionAll/MergeAppend.
+  Plan one_a = std::make_shared<ValuesPlan>(
+      sa, std::vector<Row>{Row({Value(int64_t{20}), Value(int64_t{1})})});
+  Plan one_b = std::make_shared<ValuesPlan>(
+      sa, std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{2})})});
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, u_fold,
+      Optimizer::OptimizeUnionAllOrdering(
+          {one_a, one_b}, {ColumnValueExp(ColumnName("", "x"))}, {true},
+          {std::nullopt}, {""}, 0, 0, false, ctx));
+  std::ostringstream u_fold_dump;
+  u_fold->Dump(u_fold_dump, 0);
+  EXPECT_EQ(u_fold_dump.str().find("UnionAll"), std::string::npos)
+      << u_fold_dump.str();
+  EXPECT_EQ(u_fold_dump.str().find("MergeAppend"), std::string::npos)
+      << u_fold_dump.str();
+  EXPECT_EQ(collect_first(u_fold), (std::vector<int64_t>{10, 20}));
+
   // OptimizeGrouping: duplicate unqualified key names (n1.n_name, n2.n_name),
   // global agg on empty input, and ANY_VALUE preserving und:ci + IsUnsigned.
   {
