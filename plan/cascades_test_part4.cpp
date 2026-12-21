@@ -29,6 +29,7 @@
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/lp_bound.hpp"
 #include "table/table_statistics.hpp"
+#include "type/constraint.hpp"
 
 namespace tinylamb::cascades {
 
@@ -5427,6 +5428,530 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
 
   ASSERT_SUCCESS(ctx.Abort());
   db->DeleteAll();
+}
+
+TEST(CascadesTest, JoinCeUnmeasuredEquiKeysUseBoundedSelectivity) {
+  const Schema sa("a", {Column("k", ValueType::kInt64)});
+  const Schema sb("b", {Column("k", ValueType::kInt64)});
+  const Schema su("u", {Column("k", ValueType::kInt64,
+                               Constraint(Constraint::kPrimaryKey))});
+  auto ta = std::make_shared<Table>(sa, 1);
+  auto tb = std::make_shared<Table>(sb, 2);
+  auto tu = std::make_shared<Table>(su, 3);
+  auto unmeas_a = std::make_shared<TableStatistics>(sa);
+  unmeas_a->Assign(1000, {ColumnStats(ValueType::kInt64)}, 0, false);
+  auto unmeas_b = std::make_shared<TableStatistics>(sb);
+  unmeas_b->Assign(500, {ColumnStats(ValueType::kInt64)}, 0, false);
+  auto unmeas_u = std::make_shared<TableStatistics>(su);
+  unmeas_u->Assign(500, {ColumnStats(ValueType::kInt64)}, 0, false);
+  auto meas_b = std::make_shared<TableStatistics>(sb);
+  meas_b->Assign(500,
+                 {ColumnStats::FromRawParts(ValueType::kInt64, 500, 0, 250, {},
+                                            {}, {}, {}, 0.0)},
+                 0, true);
+
+  const auto run_join = [&](const std::string& rname, const Schema& rsc,
+                            const std::shared_ptr<Table>& rt,
+                            const std::shared_ptr<TableStatistics>& rst) {
+    Memo memo;
+    (void)memo.Build({"a", rname});
+    memo.SetTableSchemas({{"a", sa}, {rname, rsc}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gr = memo.EnsureGroup({rname});
+    const GroupId jg = memo.EnsureDerivedGroup({"a", rname}, "j");
+    memo.AddExpression(
+        jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                              .children = {ga, gr},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("a", "k")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName(rname, "k")))});
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {rname, rt}};
+    ctx.statistics = {{"a", unmeas_a}, {rname, rst}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(jg, PhysicalProperties{},
+                           DefaultImplementationRules(), ctx);
+  };
+
+  const auto both_unmeas = run_join("b", sb, tb, unmeas_b);
+  const auto one_meas = run_join("b", sb, tb, meas_b);
+  const auto uniq_unmeas = run_join("u", su, tu, unmeas_u);
+
+  ASSERT_TRUE(both_unmeas.has_value());
+  ASSERT_TRUE(one_meas.has_value());
+  ASSERT_TRUE(uniq_unmeas.has_value());
+  EXPECT_DOUBLE_EQ(both_unmeas->estimated_rows, 5000.0);
+  EXPECT_DOUBLE_EQ(one_meas->estimated_rows, 2000.0);
+  EXPECT_DOUBLE_EQ(uniq_unmeas->estimated_rows, 500.0);
+}
+
+TEST(CascadesTest, JoinCePkFkUsesBaseDomainNdvAndCompositeDropsFakeFloor) {
+  const Schema dim_sc("dim", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey))});
+  const Schema fact_sc(
+      "fact",
+      {Column("dim_id", ValueType::kInt64,
+              Constraint(Constraint::kForeign,
+                         Value(FormatForeignKeyReference("dim", {"id"}))))});
+  auto dim_tbl = std::make_shared<Table>(dim_sc, 1);
+  auto fact_tbl = std::make_shared<Table>(fact_sc, 2);
+  auto dim_st = std::make_shared<TableStatistics>(dim_sc);
+  dim_st->Assign(
+      10,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true, false,
+                                 /*base_domain_ndv=*/1000)},
+      0, true);
+  auto fact_st = std::make_shared<TableStatistics>(fact_sc);
+  fact_st->Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 95, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true, false,
+                                 /*base_domain_ndv=*/1000)},
+      0, true);
+  Memo memo;
+  (void)memo.Build({"fact", "dim"});
+  memo.SetTableSchemas({{"fact", fact_sc}, {"dim", dim_sc}});
+  const GroupId gf = memo.EnsureGroup({"fact"});
+  const GroupId gd = memo.EnsureGroup({"dim"});
+  const GroupId jg = memo.EnsureDerivedGroup({"fact", "dim"}, "pkfk");
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gf, gd},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("fact", "dim_id")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("dim", "id")))});
+  RuleContext ctx;
+  ctx.tables = {{"fact", fact_tbl}, {"dim", dim_tbl}};
+  ctx.statistics = {{"fact", fact_st}, {"dim", dim_st}};
+  const RuleSet empty_rules;
+  SearchEngine search(std::move(memo), empty_rules);
+
+  const auto pkfk = search.Optimize(jg, PhysicalProperties{},
+                                    DefaultImplementationRules(), ctx);
+
+  ASSERT_TRUE(pkfk.has_value());
+  EXPECT_DOUBLE_EQ(pkfk->estimated_rows, 1.0);
+
+  const auto run_pkfk_bounds = [&](int64_t lo, int64_t hi) {
+    auto ds = std::make_shared<TableStatistics>(dim_sc);
+    ds->Assign(
+        1,
+        {ColumnStats::FromRawParts(
+            ValueType::kInt64, 1, 0, 1, {},
+            {ValueFrequency{.value = Value(lo), .count = 1}},
+            {ValueFrequency{.value = Value(hi), .count = 1}}, {}, 0.0, 0.0, 0.0,
+            8.0, 0, false, true, false, /*base_domain_ndv=*/1000)},
+        0, true);
+    auto fs = std::make_shared<TableStatistics>(fact_sc);
+    fs->Assign(
+        100,
+        {ColumnStats::FromRawParts(
+            ValueType::kInt64, 100, 0, 1, {},
+            {ValueFrequency{.value = Value(lo), .count = 1}},
+            {ValueFrequency{.value = Value(hi), .count = 1}}, {}, 0.0, 0.0, 0.0,
+            8.0, 0, false, true, false, /*base_domain_ndv=*/1000)},
+        0, true);
+    Memo pm;
+    (void)pm.Build({"fact", "dim"});
+    pm.SetTableSchemas({{"fact", fact_sc}, {"dim", dim_sc}});
+    const GroupId pg = pm.EnsureDerivedGroup({"fact", "dim"}, "pkfk_b");
+    pm.AddExpression(
+        pg, LogicalExpression{
+                .operation = LogicalOperator::kJoin,
+                .children = {pm.EnsureGroup({"fact"}), pm.EnsureGroup({"dim"})},
+                .predicate = BinaryExpressionExp(
+                    ColumnValueExp(ColumnName("fact", "dim_id")),
+                    BinaryOperation::kEquals,
+                    ColumnValueExp(ColumnName("dim", "id")))});
+    RuleContext pctx;
+    pctx.tables = {{"fact", fact_tbl}, {"dim", dim_tbl}};
+    pctx.statistics = {{"fact", fs}, {"dim", ds}};
+    SearchEngine ps(std::move(pm), empty_rules);
+    return ps.Optimize(pg, PhysicalProperties{}, DefaultImplementationRules(),
+                       pctx);
+  };
+  const auto unpinned = run_pkfk_bounds(1, 100);
+  const auto pinned = run_pkfk_bounds(5, 5);
+  ASSERT_TRUE(unpinned && pinned);
+  EXPECT_DOUBLE_EQ(unpinned->estimated_rows, 1.0);
+  EXPECT_DOUBLE_EQ(pinned->estimated_rows, 100.0);
+
+  const Schema sa(
+      "a", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  auto ta = std::make_shared<Table>(sa, 3);
+  auto tb = std::make_shared<Table>(sb, 4);
+  auto sta = std::make_shared<TableStatistics>(sa);
+  auto stb = std::make_shared<TableStatistics>(sb);
+  sta->Assign(100,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                         {}, {}, 0.0)},
+              0, true);
+  stb->Assign(100,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                         {}, {}, 0.0)},
+              0, true);
+  Memo cm;
+  (void)cm.Build({"a", "b"});
+  cm.SetTableSchemas({{"a", sa}, {"b", sb}});
+  const GroupId ga = cm.EnsureGroup({"a"});
+  const GroupId gb = cm.EnsureGroup({"b"});
+  const GroupId cg = cm.EnsureDerivedGroup({"a", "b"}, "nonuniq_comp");
+  cm.AddExpression(
+      cg, LogicalExpression{
+              .operation = LogicalOperator::kJoin,
+              .children = {ga, gb},
+              .predicate = BinaryExpressionExp(
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k1")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("b", "k1"))),
+                  BinaryOperation::kAnd,
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k2")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("b", "k2"))))});
+  RuleContext cctx;
+  cctx.tables = {{"a", ta}, {"b", tb}};
+  cctx.statistics = {{"a", sta}, {"b", stb}};
+  SearchEngine csearch(std::move(cm), empty_rules);
+
+  const auto comp = csearch.Optimize(cg, PhysicalProperties{},
+                                     DefaultImplementationRules(), cctx);
+
+  ASSERT_TRUE(comp.has_value());
+  EXPECT_LT(comp->estimated_rows, 50.0);
+}
+
+TEST(CascadesTest, JoinCeCompositeUniqueUsesUnfilteredBaseStatsAndCapsRows) {
+  const std::string prefix = "cascades_comp_base_" + RandomString();
+  auto db = Database::Create(prefix).MoveValue();
+  const Schema sa(
+      "a", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("f", ValueType::kInt64)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(tx, sb));
+    for (int i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(tb.Insert(tx.txn_, Row({Value(int64_t{i % 20}),
+                                             Value(int64_t{i / 20}),
+                                             Value(int64_t{i < 10 ? 1 : 0})}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db->CreateIndex(tx, "b", IndexSchema("ub_k1k2", {0, 1}, {})));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "b"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, tx.GetTable("b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stb,
+                          tx.GetStats("b"));
+    auto ta = std::make_shared<Table>(sa, 99);
+    auto sta = std::make_shared<TableStatistics>(sa);
+    sta->Assign(200,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 20, {},
+                                           {}, {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 20, {},
+                                           {}, {}, {}, 0.0)},
+                0, true);
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId sb_g = memo.EnsureDerivedGroup({"b"}, "filt_b");
+    memo.AddExpression(
+        sb_g, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {gb},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("b", "f")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{1})))});
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k1")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("b", "k1"))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k2")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("b", "k2"))));
+    const GroupId j_filt = memo.EnsureDerivedGroup({"a", "b"}, "jf");
+    memo.AddExpression(j_filt,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {ga, sb_g},
+                                         .predicate = pred});
+    const GroupId j_full = memo.EnsureDerivedGroup({"a", "b"}, "ju");
+    memo.AddExpression(j_full,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {ga, gb},
+                                         .predicate = pred});
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {"b", tb}};
+    ctx.statistics = {{"a", sta}, {"b", stb}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+
+    const auto filt_best = search.Optimize(j_filt, PhysicalProperties{},
+                                           DefaultImplementationRules(), ctx);
+    const auto full_best = search.Optimize(j_full, PhysicalProperties{},
+                                           DefaultImplementationRules(), ctx);
+
+    ASSERT_TRUE(filt_best.has_value());
+    ASSERT_TRUE(full_best.has_value());
+    // Filtered b has ~10 rows; base b has 400 rows (1/400, NOT 1/10 = 0.1).
+    EXPECT_LT(filt_best->estimated_rows, 100.0);
+    // Unfiltered join is capped by |a| = 200 because b(k1, k2) is UNIQUE.
+    EXPECT_LE(full_best->estimated_rows, 200.0);
+    ASSERT_SUCCESS(tx.Abort());
+  }
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, JoinCeDeduplicatesTransitiveEquivalenceClassKeys) {
+  const Schema sa("a", {Column("x", ValueType::kInt64)});
+  const Schema sb("b", {Column("x", ValueType::kInt64)});
+  const Schema sc("c", {Column("x", ValueType::kInt64)});
+  auto ta = std::make_shared<Table>(sa, 1);
+  auto tb = std::make_shared<Table>(sb, 2);
+  auto tc = std::make_shared<Table>(sc, 3);
+  const auto mk_st = [](const Schema& s) {
+    auto st = std::make_shared<TableStatistics>(s);
+    st->Assign(1000,
+               {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 100, {},
+                                          {}, {}, {}, 0.0)},
+               0, true);
+    return st;
+  };
+  const auto run = [&](bool add_redundant_eq) {
+    Memo memo;
+    (void)memo.Build({"a", "b", "c"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gab = memo.EnsureDerivedGroup({"a", "b"}, "ab");
+    memo.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb},
+                               .predicate = BinaryExpressionExp(
+                                   ColumnValueExp(ColumnName("a", "x")),
+                                   BinaryOperation::kEquals,
+                                   ColumnValueExp(ColumnName("b", "x")))});
+    Expression pred = BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                                          BinaryOperation::kEquals,
+                                          ColumnValueExp(ColumnName("c", "x")));
+    if (add_redundant_eq) {
+      pred = BinaryExpressionExp(
+          pred, BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp(ColumnName("b", "x")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "x"))));
+    }
+    const GroupId gabc = memo.EnsureDerivedGroup({"a", "b", "c"}, "abc");
+    memo.AddExpression(gabc,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {gab, gc},
+                                         .predicate = pred});
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {"b", tb}, {"c", tc}};
+    ctx.statistics = {{"a", mk_st(sa)}, {"b", mk_st(sb)}, {"c", mk_st(sc)}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(gabc, PhysicalProperties{},
+                           DefaultImplementationRules(), ctx);
+  };
+
+  const auto single = run(false);
+  const auto cyclic = run(true);
+
+  ASSERT_TRUE(single.has_value());
+  ASSERT_TRUE(cyclic.has_value());
+  EXPECT_DOUBLE_EQ(cyclic->estimated_rows, single->estimated_rows);
+}
+
+TEST(CascadesTest, JoinCeDomainSemiAntiOuterMarkSingleAndResiduals) {
+  const Schema sa(
+      "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k", ValueType::kInt64), Column("lo", ValueType::kInt64),
+            Column("hi", ValueType::kInt64)});
+  auto ta = std::make_shared<Table>(sa, 1);
+  auto tb = std::make_shared<Table>(sb, 2);
+  auto sta = std::make_shared<TableStatistics>(sa);
+  sta->Assign(100,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                         {}, {}, 0.0)},
+              0, true);
+  // 1000 right rows concentrated on only 5 distinct keys (200 dupes each).
+  auto stb = std::make_shared<TableStatistics>(sb);
+  stb->Assign(1000,
+              {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 5, {}, {},
+                                         {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 100, {},
+                                         {}, {}, {}, 0.0),
+               ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 100, {},
+                                         {}, {}, {}, 0.0)},
+              0, true);
+  const auto run_op = [&](LogicalOperator op, uint8_t jt,
+                          const Expression& pred,
+                          const std::shared_ptr<TableStatistics>& ls,
+                          const std::shared_ptr<TableStatistics>& rs) {
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId jg = memo.EnsureDerivedGroup({"a", "b"}, "op");
+    memo.AddExpression(jg, LogicalExpression{.operation = op,
+                                             .children = {ga, gb},
+                                             .predicate = pred,
+                                             .join_type = jt});
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {"b", tb}};
+    ctx.statistics = {{"a", ls}, {"b", rs}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(jg, PhysicalProperties{},
+                           DefaultImplementationRules(), ctx);
+  };
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k")));
+  const Expression lt = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "x")), BinaryOperation::kLessThan,
+      ColumnValueExp(ColumnName("b", "lo")));
+  const Expression ne = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "x")), BinaryOperation::kNotEquals,
+      ColumnValueExp(ColumnName("b", "lo")));
+  const Expression between = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                          BinaryOperation::kGreaterThanEquals,
+                          ColumnValueExp(ColumnName("b", "lo"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                          BinaryOperation::kLessThanEquals,
+                          ColumnValueExp(ColumnName("b", "hi"))));
+
+  // Skewed MCV semi-join: 900 rows of key 1 (absent in b), 100 rows of key 999
+  // (1000 copies in b).
+  auto skew_a = std::make_shared<TableStatistics>(sa);
+  skew_a->Assign(
+      1000,
+      {ColumnStats::FromRawParts(
+           ValueType::kInt64, 1000, 0, 2, {}, {}, {},
+           {ValueFrequency{.value = Value(int64_t{1}), .count = 900},
+            ValueFrequency{.value = Value(int64_t{999}), .count = 100}},
+           0.0),
+       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 10, {}, {}, {}, {},
+                                 0.0)},
+      0, true);
+  auto skew_b = std::make_shared<TableStatistics>(sb);
+  skew_b->Assign(
+      1000,
+      {ColumnStats::FromRawParts(
+           ValueType::kInt64, 1000, 0, 1, {}, {}, {},
+           {ValueFrequency{.value = Value(int64_t{999}), .count = 1000}}, 0.0),
+       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 10, {}, {}, {}, {},
+                                 0.0),
+       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 10, {}, {}, {}, {},
+                                 0.0)},
+      0, true);
+
+  const auto semi = run_op(LogicalOperator::kSemiJoin, 0, eq, sta, stb);
+  const auto anti = run_op(LogicalOperator::kAntiJoin, 0, eq, sta, stb);
+  const auto left_j = run_op(LogicalOperator::kOuterJoin, 0, eq, sta, stb);
+  const auto right_j = run_op(LogicalOperator::kOuterJoin, 1, eq, sta, stb);
+  const auto full_j = run_op(LogicalOperator::kOuterJoin, 2, eq, sta, stb);
+  const auto mark_j =
+      run_op(LogicalOperator::kJoin, static_cast<uint8_t>(JoinKind::kMark), eq,
+             sta, stb);
+  const auto single_j =
+      run_op(LogicalOperator::kJoin, static_cast<uint8_t>(JoinKind::kSingle),
+             eq, sta, stb);
+  const auto skew_semi =
+      run_op(LogicalOperator::kSemiJoin, 0, eq, skew_a, skew_b);
+  const auto res_lt = run_op(LogicalOperator::kJoin, 0, lt, sta, stb);
+  const auto res_ne = run_op(LogicalOperator::kJoin, 0, ne, sta, stb);
+  const auto res_bw = run_op(LogicalOperator::kJoin, 0, between, sta, stb);
+
+  ASSERT_TRUE(semi && anti && left_j && right_j && full_j && mark_j &&
+              single_j && skew_semi && res_lt && res_ne && res_bw);
+  EXPECT_DOUBLE_EQ(semi->estimated_rows, 5.0);
+  EXPECT_DOUBLE_EQ(anti->estimated_rows, 95.0);
+  EXPECT_DOUBLE_EQ(left_j->estimated_rows, 1095.0);
+  EXPECT_DOUBLE_EQ(right_j->estimated_rows, 1000.0);
+  EXPECT_DOUBLE_EQ(full_j->estimated_rows, 1095.0);
+  EXPECT_DOUBLE_EQ(mark_j->estimated_rows, 100.0);
+  EXPECT_DOUBLE_EQ(single_j->estimated_rows, 100.0);
+  EXPECT_DOUBLE_EQ(skew_semi->estimated_rows, 100.0);
+  EXPECT_DOUBLE_EQ(res_lt->estimated_rows, 33334.0);
+  EXPECT_DOUBLE_EQ(res_ne->estimated_rows, 90000.0);
+  EXPECT_DOUBLE_EQ(res_bw->estimated_rows, 10000.0);
+
+  auto stb_null = std::make_shared<TableStatistics>(sb);
+  stb_null->Assign(
+      10,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 9, 1, 5, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {}, {},
+                                 0.0),
+       ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {}, {},
+                                 0.0)},
+      0, true);
+  auto stb_unmeas_null = std::make_shared<TableStatistics>(sb);
+  stb_unmeas_null->Assign(
+      10,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 9, 1, 5, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, false),
+       ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {}, {},
+                                 0.0),
+       ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {}, {},
+                                 0.0)},
+      0, false);
+  auto stb_empty_null = std::make_shared<TableStatistics>(sb);
+  stb_empty_null->Assign(
+      0,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 0, 1, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true),
+       ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)},
+      0, true);
+  const auto naa_jt = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+  const Expression eq_and_lt =
+      BinaryExpressionExp(eq, BinaryOperation::kAnd, lt);
+  const Expression ns_eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kIsNotDistinctFrom,
+      ColumnValueExp(ColumnName("b", "k")));
+  const auto naa_plain =
+      run_op(LogicalOperator::kAntiJoin, naa_jt, eq, sta, stb_null);
+  const auto naa_res =
+      run_op(LogicalOperator::kAntiJoin, naa_jt, eq_and_lt, sta, stb_null);
+  const auto naa_ns =
+      run_op(LogicalOperator::kAntiJoin, naa_jt, ns_eq, sta, stb_null);
+  const auto naa_unmeas =
+      run_op(LogicalOperator::kAntiJoin, naa_jt, eq, sta, stb_unmeas_null);
+  const auto naa_empty =
+      run_op(LogicalOperator::kAntiJoin, naa_jt, eq, sta, stb_empty_null);
+  ASSERT_TRUE(naa_plain && naa_res && naa_ns && naa_unmeas && naa_empty);
+  EXPECT_DOUBLE_EQ(naa_plain->estimated_rows, 0.0);
+  EXPECT_GT(naa_res->estimated_rows, 0.0);
+  EXPECT_GT(naa_res->plan->EmitRowCount(), 0U);
+  EXPECT_GT(naa_ns->estimated_rows, 0.0);
+  EXPECT_GT(naa_unmeas->estimated_rows, 0.0);
+  EXPECT_DOUBLE_EQ(naa_empty->estimated_rows, 100.0);
+  EXPECT_EQ(naa_empty->plan->EmitRowCount(), 100U);
 }
 
 }  // namespace tinylamb::cascades

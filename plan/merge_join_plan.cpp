@@ -33,7 +33,11 @@ Plan RequireChild(Plan child) {
 MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
                              Plan right, std::vector<ColumnName> right_keys,
                              JoinKind kind, Expression residual,
-                             std::optional<size_t> estimated_rows)
+                             std::optional<size_t> estimated_rows,
+                             std::optional<size_t> left_matched_rows,
+                             std::optional<size_t> right_matched_rows,
+                             bool left_unique_on_keys,
+                             bool right_unique_on_keys)
     : left_(RequireChild(std::move(left))),
       right_(RequireChild(std::move(right))),
       left_keys_(std::move(left_keys)),
@@ -48,14 +52,30 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
         const size_t lr = left_->EmitRowCount();
         const size_t rr = right_->EmitRowCount();
         const size_t m = estimated_rows.value_or(plan_detail::SatMul(lr, rr));
-        const size_t out_rows =
-            EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
-        plan_detail::JoinedStatsOptions opts;
+        size_t out_rows =
+            EstimatedJoinRowCount(kind_, lr, rr, estimated_rows,
+                                  left_matched_rows, right_matched_rows);
+        if (IsNullAwareAntiJoinKind(kind_) && right_keys_.size() == 1 &&
+            rr > 0 && !residual_) {
+          const int roff = right_->GetSchema().Offset(right_keys_[0]);
+          const TableStatistics& rst = right_->GetStats();
+          if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+              rst.Column(static_cast<size_t>(roff)).IsMeasured() &&
+              rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
+            out_rows = 0;
+          }
+        }
+        plan_detail::JoinedStatsOptions opts{
+            .left_unique_on_keys = left_unique_on_keys,
+            .right_unique_on_keys = right_unique_on_keys,
+        };
         if (IsLeftOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
-          opts.unmatched_left = lr - std::min(lr, m);
+          opts.unmatched_left =
+              lr - std::min(lr, left_matched_rows.value_or(m));
         }
         if (IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
-          opts.unmatched_right = rr - std::min(rr, m);
+          opts.unmatched_right =
+              rr - std::min(rr, right_matched_rows.value_or(m));
         }
         return plan_detail::JoinedStats(left_->GetStats(), left_->GetSchema(),
                                         right_->GetStats(), right_->GetSchema(),

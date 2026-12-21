@@ -17,7 +17,11 @@ class MergeJoinPlan final : public PlanBase {
   MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys, Plan right,
                 std::vector<ColumnName> right_keys, JoinKind kind = JoinKind{},
                 Expression residual = Expression(),
-                std::optional<size_t> estimated_rows = std::nullopt);
+                std::optional<size_t> estimated_rows = std::nullopt,
+                std::optional<size_t> left_matched_rows = std::nullopt,
+                std::optional<size_t> right_matched_rows = std::nullopt,
+                bool left_unique_on_keys = false,
+                bool right_unique_on_keys = false);
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kMergeJoin;

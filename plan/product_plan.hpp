@@ -98,6 +98,14 @@ class ProductPlan final : public PlanBase {
     return right_cols_;
   }
   void SetJoinNotes(std::vector<bool> key_null_safe, Expression residual_note);
+  // Updates output row count and outer-join null-padding / uniqueness metadata
+  // using domain-based cardinality estimates (rebuilding stats_ via
+  // plan_detail::JoinedStats while preserving key_null_safe_).
+  void ApplyJoinCardinality(size_t out_rows,
+                            std::optional<size_t> unmatched_left,
+                            std::optional<size_t> unmatched_right,
+                            bool left_unique_on_keys,
+                            bool right_unique_on_keys);
   [[nodiscard]] const std::vector<bool>& KeyNullSafe() const {
     return key_null_safe_;
   }
@@ -168,7 +176,9 @@ class ProductPlan final : public PlanBase {
 
 [[nodiscard]] size_t EstimatedJoinRowCount(
     JoinKind kind, size_t left_rows, size_t right_rows,
-    std::optional<size_t> match_rows = std::nullopt);
+    std::optional<size_t> match_rows = std::nullopt,
+    std::optional<size_t> left_matched_rows = std::nullopt,
+    std::optional<size_t> right_matched_rows = std::nullopt);
 
 [[nodiscard]] double JoinKeyDomainEstimate(const Plan& plan,
                                            const ColumnName& column);

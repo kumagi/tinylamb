@@ -549,9 +549,57 @@ void ProductPlan::SetJoinNotes(std::vector<bool> key_null_safe,
   }
 }
 
+void ProductPlan::ApplyJoinCardinality(size_t out_rows,
+                                       std::optional<size_t> unmatched_left,
+                                       std::optional<size_t> unmatched_right,
+                                       bool left_unique_on_keys,
+                                       bool right_unique_on_keys) {
+  unmatched_left_ = unmatched_left;
+  unmatched_right_ = unmatched_right;
+  left_unique_on_keys_ = left_unique_on_keys;
+  right_unique_on_keys_ = right_unique_on_keys;
+  if (left_src_ == nullptr) {
+    return;
+  }
+  const bool first_ns = !key_null_safe_.empty() && key_null_safe_[0];
+  if (kind_ == JoinKind::kNullAwareAnti && right_src_ != nullptr &&
+      right_cols_.size() == 1 && right_src_->EmitRowCount() > 0 && !first_ns &&
+      !residual_note_) {
+    const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
+    const TableStatistics& rst = right_src_->GetStats();
+    if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+        rst.Column(static_cast<size_t>(roff)).IsMeasured() &&
+        rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
+      out_rows = 0;
+    }
+  }
+  const plan_detail::JoinedStatsOptions opts{
+      .key_null_safe = key_null_safe_.empty() ? nullptr : &key_null_safe_,
+      .unmatched_left = unmatched_left_,
+      .unmatched_right = unmatched_right_,
+      .left_unique_on_keys = left_unique_on_keys_,
+      .right_unique_on_keys = right_unique_on_keys_,
+  };
+  if (right_src_ != nullptr) {
+    stats_ = plan_detail::JoinedStats(
+        left_src_->GetStats(), left_src_->GetSchema(), right_src_->GetStats(),
+        right_src_->GetSchema(), kind_, out_rows, left_cols_, right_cols_,
+        opts);
+  } else if (right_tbl_ != nullptr && right_ts_ != nullptr) {
+    stats_ =
+        plan_detail::JoinedStats(left_src_->GetStats(), left_src_->GetSchema(),
+                                 *right_ts_, right_tbl_->GetSchema(), kind_,
+                                 out_rows, left_cols_, right_cols_, opts);
+  }
+}
+
 size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
-                             OptSize match_rows) {
+                             OptSize match_rows, OptSize left_matched_rows,
+                             OptSize right_matched_rows) {
   using enum JoinKind;
+  if (kind == kMark || kind == kSingle) {
+    return left_rows;
+  }
   const size_t m = match_rows.value_or(SatMul(left_rows, right_rows));
   auto expected_left_matched = [&](size_t pairs) -> size_t {
     if (left_rows == 0 || pairs == 0) {
@@ -565,24 +613,44 @@ size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
     return std::clamp<size_t>(est, 1, left_rows);
   };
   if (kind == kSemi) {
+    if (left_matched_rows.has_value()) {
+      return std::min(left_rows, *left_matched_rows);
+    }
     return match_rows.has_value() ? expected_left_matched(*match_rows)
                                   : std::min(left_rows, m);
   }
-  if (kind == kLeftOuter || kind == kRightOuter) {
-    return std::max(kind == kLeftOuter ? left_rows : right_rows, m);
+  if (kind == kLeftOuter) {
+    if (left_matched_rows.has_value()) {
+      const size_t ul = left_rows - std::min(left_rows, *left_matched_rows);
+      return std::max(left_rows, SatAdd(m, ul));
+    }
+    return std::max(left_rows, m);
+  }
+  if (kind == kRightOuter) {
+    if (right_matched_rows.has_value()) {
+      const size_t ur = right_rows - std::min(right_rows, *right_matched_rows);
+      return std::max(right_rows, SatAdd(m, ur));
+    }
+    return std::max(right_rows, m);
   }
   if (kind == kAnti || kind == kNullAwareAnti) {
+    if (left_matched_rows.has_value()) {
+      return left_rows - std::min(left_rows, *left_matched_rows);
+    }
     if (!match_rows.has_value()) {
       return left_rows;
     }
-    // Use Poisson at-least-one-match probability so duplicates on the right
-    // side do not collapse anti-join estimates to 0.
+    // Fallback when callers supply only raw pair counts (no domain stats).
     return left_rows - expected_left_matched(*match_rows);
   }
-  return kind == kFullOuter
-             ? SatAdd(m, SatAdd(left_rows - std::min(left_rows, m),
-                                right_rows - std::min(right_rows, m)))
-             : m;
+  if (kind == kFullOuter) {
+    const size_t ul =
+        left_rows - std::min(left_rows, left_matched_rows.value_or(m));
+    const size_t ur =
+        right_rows - std::min(right_rows, right_matched_rows.value_or(m));
+    return SatAdd(m, SatAdd(ul, ur));
+  }
+  return m;
 }
 
 ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
@@ -766,7 +834,8 @@ ProductPlan::ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
                          ? left_src_->GetSchema()
                          : left_src_->GetSchema() + right_src_->GetSchema()),
       stats_([&]() {
-        if (IsOuter(kind) || IsSemiOrAnti(kind) || estimated_rows.has_value()) {
+        if (IsOuter(kind) || IsSemiOrAnti(kind) || kind == JoinKind::kMark ||
+            kind == JoinKind::kSingle || estimated_rows.has_value()) {
           const size_t lr = left_src_->EmitRowCount();
           const size_t rr = right_src_->EmitRowCount();
           std::tie(unmatched_left_, unmatched_right_) =

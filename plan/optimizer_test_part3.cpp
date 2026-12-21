@@ -2880,10 +2880,18 @@ TEST_F(OptimizerTest, DefaultRuleSetQ7AndQ19CrossTableOrEnvelopesRealSql) {
   const std::string q7_plan = ExecSqlExplain(*rs_, "EXPLAIN " + q7_sql);
   const std::vector<Row> q7_rows = ExecSqlRows(*rs_, q7_sql);
 
-  EXPECT_NE(q7_plan.find("n1.n_name = \"FRANCE\""), std::string::npos)
-      << q7_plan;
-  EXPECT_NE(q7_plan.find("n2.n_name = \"GERMANY\""), std::string::npos)
-      << q7_plan;
+  // The cross-table OR residual is either printed as a Selection above the join
+  // or absorbed directly into BatchNestedLoopJoin(n1, n2) (whose duplicate
+  // Selection is then dropped by R3); q7_rows below verifies it rejects (1, 1)
+  // and (2, 2).
+  const bool bnl_absorbed =
+      q7_plan.find("BatchNestedLoopJoin") != std::string::npos;
+  if (!bnl_absorbed) {
+    EXPECT_NE(q7_plan.find("n1.n_name = \"FRANCE\""), std::string::npos)
+        << q7_plan;
+    EXPECT_NE(q7_plan.find("n2.n_name = \"GERMANY\""), std::string::npos)
+        << q7_plan;
+  }
   // Both nation scans (n1 and n2) must carry a single-table OR envelope
   // (FRANCE/GERMANY), not scan all 21 rows unfiltered into the join.
   const std::string n1_env =

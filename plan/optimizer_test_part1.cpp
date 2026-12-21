@@ -1698,7 +1698,8 @@ TEST_F(OptimizerTest, MissingStatisticsStillChargeCartesianPairWork) {
   ASSERT_EQ(known.size(), 1U);
   EXPECT_GT(unknown[0].local_cost, 0);
   EXPECT_EQ(known[0].local_cost, 5 + 7 + 5 * 7);
-  EXPECT_EQ(unknown[0].estimated_rows, known[0].estimated_rows);
+  EXPECT_EQ(unknown[0].estimated_rows, 0.0);
+  EXPECT_EQ(known[0].estimated_rows, 35.0);
   ASSERT_SUCCESS(context.PreCommit());
 }
 

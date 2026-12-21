@@ -61,6 +61,7 @@
 #include "table/stats/lp_bound.hpp"
 #include "table/tlcs_file.hpp"
 #include "topn_plan.hpp"
+#include "type/constraint.hpp"
 #include "unnest_plan.hpp"
 #include "values_plan.hpp"
 #include "window_plan.hpp"
@@ -1271,32 +1272,388 @@ Plan UnwrapUnaryChild(const Plan& cur, bool* filtered = nullptr) {
   return hit ? out : nullptr;
 }
 
-double FindCompositeUniqueBaseRows(const Plan& root, const ColPairs& eqs,
-                                   bool take_left) {
-  for (Plan cur = root; cur != nullptr; cur = UnwrapUnaryChild(cur)) {
-    const Table* tbl = cur->ScanSource();
-    if (tbl == nullptr) {
+bool IsBaseScanKind(PlanKind k) noexcept {
+  return k == PlanKind::kFullScan || k == PlanKind::kIndexScan ||
+         k == PlanKind::kIndexOnlyScan || k == PlanKind::kBitmapScan ||
+         k == PlanKind::kMultiIndexCoveringScan;
+}
+
+const TS* LookupBaseTableStats(const RC* ctx, const Table* tbl,
+                               const Memo* memo, GroupId group) {
+  if (ctx == nullptr || tbl == nullptr) {
+    return nullptr;
+  }
+  if (memo != nullptr && group != c::kInvalidGroup &&
+      group < memo->GroupCount()) {
+    const auto& rels = memo->Get(group).relations;
+    if (rels.size() == 1) {
+      const auto tit = ctx->tables.find(rels.front());
+      const auto sit = ctx->statistics.find(rels.front());
+      if (tit != ctx->tables.end() && tit->second.get() == tbl &&
+          sit != ctx->statistics.end() && sit->second != nullptr) {
+        return sit->second.get();
+      }
+    }
+  }
+  for (const auto& [rel, tptr] : ctx->tables) {
+    if (tptr.get() == tbl) {
+      const auto sit = ctx->statistics.find(rel);
+      if (sit != ctx->statistics.end() && sit->second != nullptr) {
+        return sit->second.get();
+      }
+    }
+  }
+  for (const auto& [rel, tptr] : ctx->tables) {
+    if (tptr != nullptr &&
+        IdentifierEquals(tptr->GetSchema().Name(), tbl->GetSchema().Name()) &&
+        tptr->FirstPageId() == tbl->FirstPageId()) {
+      const auto sit = ctx->statistics.find(rel);
+      if (sit != ctx->statistics.end() && sit->second != nullptr) {
+        return sit->second.get();
+      }
+    }
+  }
+  return nullptr;
+}
+
+// Traces `col` through non-expanding unary wrappers (including column-only
+// projections and relation renames) back to a physical slot on a base scan.
+int TraceColumnToBaseSlot(const Plan& root, const CN& col,
+                          const Table** out_tbl = nullptr,
+                          const PlanBase** out_leaf = nullptr) {
+  CN cur_col = col;
+  for (Plan cur = root; cur != nullptr;) {
+    const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kProjection) {
+      const auto& proj = static_cast<const ProjectionPlan&>(*cur);
+      const int off = ResolveResidualCol(cur->GetSchema(), cur_col);
+      if (off < 0 || ToSz(off) >= proj.Columns().size()) {
+        return -1;
+      }
+      const Expr& e = proj.Columns()[ToSz(off)].expression;
+      if (!e || e->Type() != TT::kColumnValue) {
+        return -1;
+      }
+      cur_col = e->AsColumnValue().GetColumnName();
+      cur = proj.GetSource();
       continue;
     }
-    const Schema& phys = tbl->GetSchema();
-    std::set<slot_t> slots;
-    for (const auto& pr : eqs) {
-      const int off =
-          ResolveResidualCol(phys, take_left ? pr.first : pr.second);
+    if (k == PlanKind::kRelationRename) {
+      const auto& ren = static_cast<const RelationRenamePlan&>(*cur);
+      const Plan& src = ren.GetSource();
+      const int off = ResolveResidualCol(cur->GetSchema(), cur_col);
+      if (!src || off < 0 || ToSz(off) >= src->GetSchema().ColumnCount()) {
+        return -1;
+      }
+      cur_col = src->GetSchema().GetColumn(ToSz(off)).Name();
+      cur = src;
+      continue;
+    }
+    if (IsBaseScanKind(k)) {
+      const Table* tbl = cur->ScanSource();
+      if (tbl == nullptr) {
+        return -1;
+      }
+      if (out_tbl != nullptr) {
+        *out_tbl = tbl;
+      }
+      if (out_leaf != nullptr) {
+        *out_leaf = cur.get();
+      }
+      return ResolveResidualCol(tbl->GetSchema(), cur_col);
+    }
+    cur = UnwrapUnaryChild(cur);
+  }
+  return -1;
+}
+
+// True when `root` deduplicates to at most one row per value of `col`
+// (including at most one NULL row) via a single-key GROUP BY or DISTINCT.
+bool IsSingleKeyDedupColumn(const Plan& root, const CN& col) {
+  CN cur_col = col;
+  for (Plan cur = root; cur != nullptr;) {
+    const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kAggregation) {
+      const auto& agg = static_cast<const AggregationPlan&>(*cur);
+      if (agg.GroupKeys().size() != 1) {
+        return false;
+      }
+      return ResolveResidualCol(agg.GetSchema(), cur_col) == 0;
+    }
+    if (k == PlanKind::kDistinct) {
+      const auto& d = static_cast<const DistinctPlan&>(*cur);
+      const int off = ResolveResidualCol(d.GetSchema(), cur_col);
       if (off >= 0) {
-        slots.insert(ToSlot(off));
+        if (d.DistinctOn().empty() && d.GetSchema().ColumnCount() == 1) {
+          return true;
+        }
+        if (d.DistinctOn().size() == 1 && d.DistinctOn()[0] &&
+            d.DistinctOn()[0]->Type() == TT::kColumnValue &&
+            ResolveResidualCol(
+                d.GetSchema(),
+                d.DistinctOn()[0]->AsColumnValue().GetColumnName()) == off) {
+          return true;
+        }
+      }
+      cur = d.Child();
+      continue;
+    }
+    if (k == PlanKind::kSortDistinct) {
+      if (cur->GetSchema().ColumnCount() == 1 &&
+          ResolveResidualCol(cur->GetSchema(), cur_col) == 0) {
+        return true;
+      }
+      cur = static_cast<const SortDistinctPlan&>(*cur).Child();
+      continue;
+    }
+    if (k == PlanKind::kProjection) {
+      const auto& proj = static_cast<const ProjectionPlan&>(*cur);
+      const int off = ResolveResidualCol(cur->GetSchema(), cur_col);
+      if (off < 0 || ToSz(off) >= proj.Columns().size()) {
+        return false;
+      }
+      const Expr& e = proj.Columns()[ToSz(off)].expression;
+      if (!e || e->Type() != TT::kColumnValue) {
+        return false;
+      }
+      cur_col = e->AsColumnValue().GetColumnName();
+      cur = proj.GetSource();
+      continue;
+    }
+    if (k == PlanKind::kRelationRename) {
+      const auto& ren = static_cast<const RelationRenamePlan&>(*cur);
+      const Plan& src = ren.GetSource();
+      const int off = ResolveResidualCol(cur->GetSchema(), cur_col);
+      if (!src || off < 0 || ToSz(off) >= src->GetSchema().ColumnCount()) {
+        return false;
+      }
+      cur_col = src->GetSchema().GetColumn(ToSz(off)).Name();
+      cur = src;
+      continue;
+    }
+    if (IsBaseScanKind(k)) {
+      return false;
+    }
+    cur = UnwrapUnaryChild(cur);
+  }
+  return false;
+}
+
+bool IsSideUniqueOnKeys(const BP& side, const Cols& keys,
+                        const Bools* null_safe, const Memo* memo) {
+  if (!side.plan || keys.empty()) {
+    return false;
+  }
+  const auto is_ns = [&](size_t k) {
+    return null_safe != nullptr && k < null_safe->size() && (*null_safe)[k];
+  };
+  const Schema& sc = side.plan->GetSchema();
+  const c::LogicalProperties* lp =
+      (memo != nullptr && side.group != c::kInvalidGroup &&
+       side.group < memo->GroupCount())
+          ? &memo->Get(side.group).logical_properties
+          : nullptr;
+  if (lp != nullptr && lp->max_1_row) {
+    return true;
+  }
+  // Single-key GROUP BY / DISTINCT collapses NULLs to one row, so it is unique
+  // even under IS NOT DISTINCT FROM.
+  if (rg::any_of(keys, [&](const CN& k) {
+        return IsSingleKeyDedupColumn(side.plan, k);
+      })) {
+    return true;
+  }
+  if (lp != nullptr) {
+    StrSet key_set;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const int off = sc.Offset(keys[k]);
+      const bool col_nn =
+          (off >= 0 && sc.GetColumn(ToSz(off)).IsNotNull()) ||
+          lp->IsNotNull(keys[k].ToString()) ||
+          (off >= 0 &&
+           lp->IsNotNull(sc.GetColumn(ToSz(off)).Name().ToString()));
+      // SQL UNIQUE allows multiple NULLs; exclude nullable null-safe keys.
+      if (is_ns(k) && !col_nn) {
+        continue;
+      }
+      key_set.insert(keys[k].ToString());
+      if (off >= 0) {
+        key_set.insert(sc.GetColumn(ToSz(off)).Name().ToString());
       }
     }
-    for (size_t i = 0; i < tbl->IndexCount(); ++i) {
-      const Index& idx = tbl->GetIndex(i);
-      const double rows = ToD(cur->GetStats().Rows());
-      if (rows > 0.0 && idx.IsUnique() && idx.sc_.key_.size() >= 2 &&
+    if (!key_set.empty() && lp->IsUniqueOn(key_set)) {
+      return true;
+    }
+  }
+  const Table* base_tbl = nullptr;
+  std::set<slot_t> slots;
+  for (size_t k = 0; k < keys.size(); ++k) {
+    const Table* tbl = nullptr;
+    const int slot = TraceColumnToBaseSlot(side.plan, keys[k], &tbl);
+    if (slot < 0 || tbl == nullptr ||
+        (base_tbl != nullptr && tbl != base_tbl)) {
+      continue;
+    }
+    base_tbl = tbl;
+    const Column& pcol = tbl->GetSchema().GetColumn(ToSz(slot));
+    const bool not_null = pcol.IsNotNull() ||
+                          pcol.GetConstraint().ctype == Constraint::kPrimaryKey;
+    if (is_ns(k) && !not_null) {
+      continue;
+    }
+    if (pcol.GetConstraint().IsUnique()) {
+      return true;
+    }
+    slots.insert(ToSlot(slot));
+  }
+  if (base_tbl != nullptr && !slots.empty()) {
+    for (size_t i = 0; i < base_tbl->IndexCount(); ++i) {
+      const Index& idx = base_tbl->GetIndex(i);
+      if (idx.IsUnique() && !idx.sc_.key_.empty() &&
           rg::all_of(idx.sc_.key_,
                      [&](slot_t s) { return slots.contains(s); })) {
-        return rows;
+        return true;
       }
     }
+  }
+  return false;
+}
+
+// True when joining `side_key` against `peer_key` resolves to a coarser
+// collation than `side_key`'s own uniqueness domain (e.g. non-CI VARCHAR
+// UNIQUE joined with und:ci VARCHAR folds 'a' and 'A' together).
+bool PeerCoarsensKeyCollation(const Schema& side_sc, const CN& side_key,
+                              const Schema& peer_sc, const CN& peer_key) {
+  const Column* sc = FindCol(side_sc, side_key);
+  const Column* pc = FindCol(peer_sc, peer_key);
+  if (sc == nullptr || pc == nullptr || sc->Type() != VT::kVarChar ||
+      pc->Type() != VT::kVarChar) {
+    return false;
+  }
+  return CollationOf(sc->GetCollation()) != Collation::kCaseInsensitive &&
+         CollationOf(pc->GetCollation()) == Collation::kCaseInsensitive;
+}
+
+bool IsJoinSideUniqueOnEquiKeys(const BP& side, const BP& peer,
+                                const ColPairs& eqs, bool side_is_left,
+                                const Bools* null_safe, const Memo* memo) {
+  if (!side.plan || !peer.plan || eqs.empty()) {
+    return false;
+  }
+  if (memo != nullptr && side.group != c::kInvalidGroup &&
+      side.group < memo->GroupCount() &&
+      memo->Get(side.group).logical_properties.max_1_row) {
+    return true;
+  }
+  const Schema& ssc = side.plan->GetSchema();
+  const Schema& psc = peer.plan->GetSchema();
+  Cols keys;
+  Bools ns;
+  keys.reserve(eqs.size());
+  if (null_safe != nullptr) {
+    ns.reserve(eqs.size());
+  }
+  for (size_t k = 0; k < eqs.size(); ++k) {
+    const CN& sk = side_is_left ? eqs[k].first : eqs[k].second;
+    const CN& pk = side_is_left ? eqs[k].second : eqs[k].first;
+    if (PeerCoarsensKeyCollation(ssc, sk, psc, pk)) {
+      continue;
+    }
+    keys.push_back(sk);
+    if (null_safe != nullptr) {
+      ns.push_back(k < null_safe->size() && (*null_safe)[k]);
+    }
+  }
+  return IsSideUniqueOnKeys(side, keys, null_safe != nullptr ? &ns : nullptr,
+                            memo);
+}
+
+bool IsForeignKeyTo(const BP& fk_side, const CN& fk_col, const BP& pk_side,
+                    const CN& pk_col, const Memo* memo) {
+  if (!fk_side.plan || !pk_side.plan) {
+    return false;
+  }
+  const Column* fc = FindCol(fk_side.plan->GetSchema(), fk_col);
+  Constraint fcon = fc != nullptr ? fc->GetConstraint() : Constraint{};
+  if (fcon.ctype != Constraint::kForeign) {
+    const Table* fk_tbl = nullptr;
+    const int fk_slot = TraceColumnToBaseSlot(fk_side.plan, fk_col, &fk_tbl);
+    if (fk_slot >= 0 && fk_tbl != nullptr) {
+      fcon = fk_tbl->GetSchema().GetColumn(ToSz(fk_slot)).GetConstraint();
+    }
+  }
+  if (fcon.ctype != Constraint::kForeign) {
+    return false;
+  }
+  std::string ref_tbl;
+  std::vector<std::string> ref_cols;
+  if (!ParseForeignKeyReference(fcon, &ref_tbl, &ref_cols) || ref_tbl.empty()) {
+    return false;
+  }
+  if (!IsSideUniqueOnKeys(pk_side, {pk_col}, nullptr, memo)) {
+    return false;
+  }
+  const Table* pk_tbl = nullptr;
+  const int pk_slot = TraceColumnToBaseSlot(pk_side.plan, pk_col, &pk_tbl);
+  if (pk_tbl != nullptr && pk_slot >= 0) {
+    if (!IdentifierEquals(pk_tbl->GetSchema().Name(), ref_tbl)) {
+      return false;
+    }
+    if (!ref_cols.empty()) {
+      return ref_cols.size() == 1 &&
+             IdentifierEquals(
+                 pk_tbl->GetSchema().GetColumn(ToSz(pk_slot)).Name().name,
+                 ref_cols.front());
+    }
+    return true;
+  }
+  if (!IdentifierEquals(pk_col.schema, ref_tbl)) {
+    return false;
+  }
+  return ref_cols.empty() ||
+         (ref_cols.size() == 1 && IdentifierEquals(pk_col.name, ref_cols[0]));
+}
+
+double FindCompositeUniqueBaseRows(const BP& side, const ColPairs& eqs,
+                                   bool take_left, const RC* ctx,
+                                   const Memo* memo) {
+  if (!side.plan) {
     return 0.0;
+  }
+  const Table* base_tbl = nullptr;
+  const PlanBase* leaf = nullptr;
+  std::set<slot_t> slots;
+  for (const auto& pr : eqs) {
+    const Table* tbl = nullptr;
+    const PlanBase* lf = nullptr;
+    const int off = TraceColumnToBaseSlot(
+        side.plan, take_left ? pr.first : pr.second, &tbl, &lf);
+    if (off >= 0 && tbl != nullptr &&
+        (base_tbl == nullptr || tbl == base_tbl)) {
+      base_tbl = tbl;
+      leaf = lf;
+      slots.insert(ToSlot(off));
+    }
+  }
+  if (base_tbl == nullptr || slots.size() < 2) {
+    return 0.0;
+  }
+  // Always read unfiltered base-table stats (never post-Selection/IndexScan).
+  const TS* base_st = LookupBaseTableStats(ctx, base_tbl, memo, side.group);
+  if (base_st == nullptr && leaf != nullptr &&
+      leaf->NodeKind() == PlanKind::kFullScan) {
+    base_st = &leaf->GetStats();
+  }
+  if (base_st == nullptr || base_st->Rows() == 0) {
+    return 0.0;
+  }
+  const double rows = ToD(base_st->Rows());
+  for (size_t i = 0; i < base_tbl->IndexCount(); ++i) {
+    const Index& idx = base_tbl->GetIndex(i);
+    if (idx.IsUnique() && idx.sc_.key_.size() >= 2 &&
+        rg::all_of(idx.sc_.key_, [&](slot_t s) { return slots.contains(s); })) {
+      return rows;
+    }
   }
   return 0.0;
 }
@@ -1379,25 +1736,330 @@ bool EnvFlagEnabled(const char* name) noexcept {
   return platform::EnvTruthy(name);
 }
 
+bool SameSideEc(const BP& side, const CN& a, const CN& b, const Memo* memo) {
+  const Schema& sc = side.plan->GetSchema();
+  const int oa = sc.Offset(a);
+  const int ob = sc.Offset(b);
+  if (oa >= 0 && oa == ob) {
+    return true;
+  }
+  if (memo != nullptr && side.group != c::kInvalidGroup &&
+      side.group < memo->GroupCount()) {
+    return memo->Get(side.group)
+        .logical_properties.AreEqual(a.ToString(), b.ToString());
+  }
+  return a == b;
+}
+
+// Classifies which join side(s) `expr` touches, matching qualified names
+// strictly first so `a.x = 5` is not misclassified as cross-table when the
+// right side also has a column named `x`.
+bool ClassifyJoinExprSides(const BP& left, const BP& right, const Expr& expr,
+                           bool* touches_left, bool* touches_right) {
+  *touches_left = false;
+  *touches_right = false;
+  for (const CN& col : expr->TouchedColumns()) {
+    int lo = left.plan->GetSchema().Offset(col);
+    int ro = right.plan->GetSchema().Offset(col);
+    if (lo < 0 && ro < 0 && !col.schema.empty()) {
+      lo = left.plan->GetSchema().Offset(CN("", col.name));
+      ro = right.plan->GetSchema().Offset(CN("", col.name));
+    }
+    if (lo < 0 && ro < 0) {
+      return false;
+    }
+    *touches_left = *touches_left || lo >= 0;
+    *touches_right = *touches_right || ro >= 0;
+  }
+  return true;
+}
+
+double CrossTableResidualSelectivity(const BP& left, const BP& right,
+                                     const Expr& conj, int depth = 0) {
+  if (!conj || depth > 16) {
+    return 0.25;
+  }
+  if (conj->Type() == TT::kConstantValue && !ContainsParameterSlot(conj)) {
+    const Value& v = conj->AsConstantValue().GetValue();
+    return (!v.IsNull() && v.Truthy()) ? 1.0 : 0.0;
+  }
+  if (depth > 0) {
+    bool tl = false, tr = false;
+    if (ClassifyJoinExprSides(left, right, conj, &tl, &tr) && (tl != tr)) {
+      const BP& side = tr ? right : left;
+      return Selectivity(side.plan->GetStats(), side.plan->GetSchema(), conj);
+    }
+  }
+  if (conj->Type() == TT::kBinaryExp) {
+    const auto& b = conj->AsBinaryExpression();
+    switch (b.Op()) {
+      case BO::kLessThan:
+      case BO::kLessThanEquals:
+      case BO::kGreaterThan:
+      case BO::kGreaterThanEquals:
+        return 1.0 / 3.0;
+      case BO::kNotEquals:
+      case BO::kIsDistinctFrom:
+      case BO::kNotLike:
+        return 0.9;
+      case BO::kEquals:
+      case BO::kIsNotDistinctFrom:
+      case BO::kLike:
+        return 0.1;
+      case BO::kAnd:
+        return CrossTableResidualSelectivity(left, right, b.Left(), depth + 1) *
+               CrossTableResidualSelectivity(left, right, b.Right(), depth + 1);
+      case BO::kOr: {
+        const double sl =
+            CrossTableResidualSelectivity(left, right, b.Left(), depth + 1);
+        const double sr =
+            CrossTableResidualSelectivity(left, right, b.Right(), depth + 1);
+        return 1.0 - ((1.0 - sl) * (1.0 - sr));
+      }
+      default:
+        return 0.25;
+    }
+  }
+  if (conj->Type() == TT::kUnaryExp) {
+    const auto& u = conj->AsUnaryExpression();
+    switch (u.Op()) {
+      case UnaryOperation::kNot:
+        return 1.0 -
+               CrossTableResidualSelectivity(left, right, u.Child(), depth + 1);
+      case UnaryOperation::kIsNull:
+        return 0.05;
+      case UnaryOperation::kIsNotNull:
+        return 0.95;
+      default:
+        return 0.25;
+    }
+  }
+  return 0.25;
+}
+
+double EstimateResidualSelectivity(const BP& left, const BP& right,
+                                   const Expr& residual) {
+  if (!residual) {
+    return 1.0;
+  }
+  double fac = 1.0;
+  struct RangeConj {
+    std::string lower_expr;
+    std::string upper_expr;
+    bool paired{false};
+  };
+  std::vector<RangeConj> cross_ranges;
+  for (const Expr& conj : SplitConjuncts(residual)) {
+    if (!conj) {
+      continue;
+    }
+    if (IsConstFalseOrNull(conj)) {
+      return 0.0;
+    }
+    if (IsConstTrue(conj)) {
+      continue;
+    }
+    bool tl = false, tr = false;
+    if (!ClassifyJoinExprSides(left, right, conj, &tl, &tr)) {
+      continue;
+    }
+    if (!tl || !tr) {
+      const BP& side = tr ? right : left;
+      fac *= Selectivity(side.plan->GetStats(), side.plan->GetSchema(), conj);
+      continue;
+    }
+    // Collect cross-table inequalities to recognize lowered BETWEEN
+    // (x >= lo AND x <= hi) as 0.1 rather than (1/3) * (1/3).
+    if (conj->Type() == TT::kBinaryExp) {
+      const auto& b = conj->AsBinaryExpression();
+      if (b.Left() && b.Right()) {
+        if (b.Op() == BO::kLessThan || b.Op() == BO::kLessThanEquals) {
+          cross_ranges.push_back(
+              {b.Left()->ToString(), b.Right()->ToString(), false});
+          continue;
+        }
+        if (b.Op() == BO::kGreaterThan || b.Op() == BO::kGreaterThanEquals) {
+          cross_ranges.push_back(
+              {b.Right()->ToString(), b.Left()->ToString(), false});
+          continue;
+        }
+      }
+    }
+    fac *= CrossTableResidualSelectivity(left, right, conj);
+  }
+  for (size_t i = 0; i < cross_ranges.size(); ++i) {
+    if (cross_ranges[i].paired) {
+      continue;
+    }
+    bool matched_between = false;
+    for (size_t j = i + 1; j < cross_ranges.size(); ++j) {
+      if (cross_ranges[j].paired) {
+        continue;
+      }
+      if (cross_ranges[i].upper_expr == cross_ranges[j].lower_expr ||
+          cross_ranges[i].lower_expr == cross_ranges[j].upper_expr) {
+        cross_ranges[i].paired = true;
+        cross_ranges[j].paired = true;
+        matched_between = true;
+        break;
+      }
+    }
+    fac *= matched_between ? 0.1 : (1.0 / 3.0);
+  }
+  return std::clamp(fac, 0.0, 1.0);
+}
+
+size_t RoundRowEstimate(double r) noexcept {
+  if (std::isnan(r) || r <= 0.0) {
+    return 0;
+  }
+  const double rounded = std::floor(r + 0.5);
+  return (!std::isfinite(rounded) || rounded >= ToD(kNoLimit)) ? kNoLimit
+                                                               : ToSz(rounded);
+}
+
 double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
                        const Expr& residual = nullptr,
-                       const Bools* null_safe = nullptr) {
+                       const Bools* null_safe = nullptr,
+                       const RC* ctx = nullptr, const Memo* memo = nullptr) {
   const auto is_ns = [&](size_t k) {
     return null_safe != nullptr && k < null_safe->size() && (*null_safe)[k];
   };
-  std::vector<double> sels;
+  struct KeySel {
+    size_t idx{0};
+    double sel{1.0};
+    int quality{0};
+  };
+  std::vector<KeySel> kept;
+  kept.reserve(eqs.size());
   for (size_t k = 0; k < eqs.size(); ++k) {
     const auto* l = FindColStats(left.plan, eqs[k].first);
     const auto* r = FindColStats(right.plan, eqs[k].second);
-    if (l == nullptr || r == nullptr) {
-      continue;
+    const double lt =
+        l != nullptr ? ToD(l->NonNullCount()) + ToD(l->NullCount()) : 0.0;
+    const double rt =
+        r != nullptr ? ToD(r->NonNullCount()) + ToD(r->NullCount()) : 0.0;
+    const bool lm = l != nullptr && l->IsMeasured() && lt > 0.0;
+    const bool rm = r != nullptr && r->IsMeasured() && rt > 0.0;
+    const bool ns = is_ns(k);
+    double ksel = 1.0;
+    int quality = 0;
+    if (lm && rm) {
+      quality = 2;
+      const double pop = lt * rt;
+      ksel = std::clamp(l->EstimateJoinMatches(*r, ns) / pop, 0.0, 1.0);
+      // PK-FK join with filtered dimension/fact: |L'| * |R'| / D using the
+      // unfiltered base_domain_ndv_ on the referenced PK/UNIQUE side.
+      const bool l_fk_r =
+          IsForeignKeyTo(left, eqs[k].first, right, eqs[k].second, memo);
+      const bool r_fk_l = !l_fk_r && IsForeignKeyTo(right, eqs[k].second, left,
+                                                    eqs[k].first, memo);
+      if (l_fk_r || r_fk_l) {
+        const ColumnStats* pk_cs = l_fk_r ? r : l;
+        const ColumnStats* fk_cs = l_fk_r ? l : r;
+        // Skip the 1/D scaling when both sides are already pinned to the exact
+        // same single key value (e.g. `dim.id = 5` propagated to `fact.dim_id
+        // = 5` by infer_join_predicates), avoiding a D-fold underestimate.
+        const bool same_pinned_key = [&]() {
+          if (pk_cs->Distinct() != 1 || fk_cs->Distinct() != 1 ||
+              pk_cs->Type() != fk_cs->Type() || pk_cs->Type() == VT::kNull ||
+              pk_cs->Type() == VT::kArray || pk_cs->Type() == VT::kStruct ||
+              pk_cs->CollationId() != fk_cs->CollationId() ||
+              pk_cs->LowestValues().size() != 1 ||
+              pk_cs->HighestValues().size() != 1 ||
+              fk_cs->LowestValues().size() != 1 ||
+              fk_cs->HighestValues().size() != 1 ||
+              pk_cs->LowestValues()[0].truncated ||
+              fk_cs->LowestValues()[0].truncated ||
+              pk_cs->HighestValues()[0].truncated ||
+              fk_cs->HighestValues()[0].truncated) {
+            return false;
+          }
+          const Value& pk_lo = pk_cs->LowestValues()[0].value;
+          const Value& pk_hi = pk_cs->HighestValues()[0].value;
+          const Value& fk_lo = fk_cs->LowestValues()[0].value;
+          const Value& fk_hi = fk_cs->HighestValues()[0].value;
+          if (pk_lo.IsNull() || (pk_lo.type == VT::kDouble &&
+                                 std::isnan(pk_lo.value.double_value))) {
+            return false;
+          }
+          const Collation coll = CollationOf(pk_cs->CollationId());
+          return CompareUnderCollation(pk_lo, pk_hi, coll) == 0 &&
+                 CompareUnderCollation(pk_lo, fk_lo, coll) == 0 &&
+                 CompareUnderCollation(pk_hi, fk_hi, coll) == 0;
+        }();
+        if (pk_cs->BaseDomainNdv() > 0 && !same_pinned_key) {
+          const double dom = ToD(std::max(
+              {pk_cs->BaseDomainNdv(), pk_cs->Distinct(), fk_cs->Distinct()}));
+          const double nn_sel =
+              ((ToD(l->NonNullCount()) / lt) * (ToD(r->NonNullCount()) / rt)) /
+              std::max(1.0, dom);
+          const double null_sel =
+              ns ? (ToD(l->NullCount()) / lt) * (ToD(r->NullCount()) / rt)
+                 : 0.0;
+          ksel = std::min(ksel, std::clamp(nn_sel + null_sel, 0.0, 1.0));
+        }
+      }
+    } else if (lm != rm) {
+      quality = 1;
+      const ColumnStats* known = lm ? l : r;
+      const double known_tot = lm ? lt : rt;
+      const double known_ndv = ToD(known->Distinct());
+      if (known->NonNullCount() == 0) {
+        ksel = ns ? 0.1 : 0.0;
+      } else if (known_ndv > 0.0) {
+        const double nn_frac = ToD(known->NonNullCount()) / known_tot;
+        ksel =
+            ns ? (1.0 / std::max(1.0, known_ndv +
+                                          (known->NullCount() > 0 ? 1.0 : 0.0)))
+               : (nn_frac / std::max(1.0, known_ndv));
+      } else {
+        const double side_rows =
+            lm ? left.estimated_rows : right.estimated_rows;
+        ksel =
+            std::isfinite(side_rows) ? (1.0 / std::max(1.0, side_rows)) : 0.1;
+      }
+    } else {
+      quality = 0;
+      const double max_lr = std::max(left.estimated_rows, right.estimated_rows);
+      const Bools ns1{ns};
+      const ColPairs eq1{eqs[k]};
+      if (!std::isfinite(max_lr) || max_lr <= 0.0) {
+        ksel = 0.1;
+      } else if (IsJoinSideUniqueOnEquiKeys(left, right, eq1, true, &ns1,
+                                            memo) ||
+                 IsJoinSideUniqueOnEquiKeys(right, left, eq1, false, &ns1,
+                                            memo)) {
+        ksel = 1.0 / std::max(1.0, max_lr);
+      } else {
+        ksel = 1.0 / std::max(10.0, std::min(max_lr, 100.0));
+      }
     }
-    const double pop = ToD(l->NonNullCount() + l->NullCount()) *
-                       ToD(r->NonNullCount() + r->NullCount());
-    if (pop > 0.0) {
-      sels.push_back(
-          std::clamp(l->EstimateJoinMatches(*r, is_ns(k)) / pop, 0.0, 1.0));
+    ksel = std::clamp(ksel, 0.0, 1.0);
+    // Deduplicate transitive/cyclic equi-join predicates whose endpoints fall
+    // in the same left and right equivalence classes (keep better-measured,
+    // then tighter selectivity).
+    bool merged = false;
+    for (KeySel& prev : kept) {
+      if (is_ns(prev.idx) == ns &&
+          SameSideEc(left, eqs[prev.idx].first, eqs[k].first, memo) &&
+          SameSideEc(right, eqs[prev.idx].second, eqs[k].second, memo)) {
+        if (quality > prev.quality ||
+            (quality == prev.quality && ksel < prev.sel)) {
+          prev = KeySel{.idx = k, .sel = ksel, .quality = quality};
+        }
+        merged = true;
+        break;
+      }
     }
+    if (!merged) {
+      kept.push_back(KeySel{.idx = k, .sel = ksel, .quality = quality});
+    }
+  }
+  std::vector<double> sels;
+  sels.reserve(kept.size());
+  for (const KeySel& ks : kept) {
+    sels.push_back(ks.sel);
   }
   const double cross = left.estimated_rows * right.estimated_rows;
   double est = cross;
@@ -1405,18 +2067,21 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
     double sel = c::EstimateEquijoinSelectivity(sels);
     if (sels.size() >= 2) {
       const double ub =
-          std::max(FindCompositeUniqueBaseRows(left.plan, eqs, true),
-                   FindCompositeUniqueBaseRows(right.plan, eqs, false));
-      const double max_side =
-          std::max(left.estimated_rows, right.estimated_rows);
-      const double eff_ub = (ub > 0.0 && max_side > 0.0)
-                                ? std::min(ub, max_side)
-                                : (ub > 0.0 ? ub : max_side);
-      if (eff_ub > 0.0) {
-        sel = std::max(sel, std::min(*rg::min_element(sels), 1.0 / eff_ub));
+          std::max(FindCompositeUniqueBaseRows(left, eqs, true, ctx, memo),
+                   FindCompositeUniqueBaseRows(right, eqs, false, ctx, memo));
+      if (ub > 0.0) {
+        sel = std::max(sel, std::min(*rg::min_element(sels), 1.0 / ub));
       }
     }
-    est = std::min(cross, cross * sel);
+    est = sel == 0.0 ? 0.0 : std::min(cross, cross * sel);
+  }
+  if (!eqs.empty()) {
+    if (IsJoinSideUniqueOnEquiKeys(right, left, eqs, false, null_safe, memo)) {
+      est = std::min(est, left.estimated_rows);
+    }
+    if (IsJoinSideUniqueOnEquiKeys(left, right, eqs, true, null_safe, memo)) {
+      est = std::min(est, right.estimated_rows);
+    }
   }
   // LpBound / CorrBound: cap with sound per-key Holder upper bounds.
   if (!EnvFlagEnabled("TINYLAMB_DISABLE_LPBOUND") && !eqs.empty()) {
@@ -1469,37 +2134,261 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
     };
     std::string keys;
     for (size_t k = 0; k < eqs.size(); ++k) {
+      const auto it =
+          rg::find_if(kept, [&](const KeySel& ks) { return ks.idx == k; });
       keys += " [" + fmt(left.plan, eqs[k].first) + "=" +
               fmt(right.plan, eqs[k].second) + " sel=" +
-              (k < sels.size() ? std::to_string(sels[k]) : "dropped") + "]";
+              (it != kept.end() ? std::to_string(it->sel) : "dropped") + "]";
     }
     LOG(INFO) << "join-card l_rows=" << left.estimated_rows
               << " r_rows=" << right.estimated_rows << " est=" << est << keys;
   }
-  if (!residual) {
-    return est;
+  const double fac = EstimateResidualSelectivity(left, right, residual);
+  return fac == 0.0 ? 0.0 : est * fac;
+}
+
+// Domain-based semi-join cardinality: MCV exact hits (respecting DistScale()
+// and skipping truncated/NaN values) plus residual NDV containment over
+// max(ndv_l, ndv_r, base_domain_ndv), plus L_null for null-safe keys.
+std::optional<double> EstimateSemiJoinRows(const BP& left, const BP& right,
+                                           const ColPairs& eqs,
+                                           const Bools* null_safe,
+                                           double residual_fac,
+                                           double inner_est, const Memo* memo) {
+  const double lr = left.estimated_rows;
+  const double rr = right.estimated_rows;
+  if (std::isnan(lr) || lr <= 0.0 || std::isnan(rr) || rr <= 0.0) {
+    return 0.0;
   }
-  double fac = 1.0;
-  for (const Expr& conj : SplitConjuncts(residual)) {
-    if (!conj) {
-      return est;
+  if (!std::isfinite(lr) || eqs.empty()) {
+    return std::nullopt;
+  }
+  const auto is_ns = [&](size_t k) {
+    return null_safe != nullptr && k < null_safe->size() && (*null_safe)[k];
+  };
+  const auto is_nan = [](const Value& v) {
+    return v.type == VT::kDouble && std::isnan(v.value.double_value);
+  };
+  std::vector<size_t> kept_idx;
+  std::vector<double> probs;
+  for (size_t k = 0; k < eqs.size(); ++k) {
+    const ColumnStats* l = FindColStats(left.plan, eqs[k].first);
+    const ColumnStats* r = FindColStats(right.plan, eqs[k].second);
+    if (l == nullptr || r == nullptr || !l->IsMeasured() || !r->IsMeasured()) {
+      continue;
     }
-    bool tl = false, tr = false;
-    for (const CN& col : conj->TouchedColumns()) {
-      const int lo = ResolveResidualCol(left.plan->GetSchema(), col);
-      const int ro = ResolveResidualCol(right.plan->GetSchema(), col);
-      if (lo < 0 && ro < 0) {
-        return est;
+    const double lt = ToD(l->NonNullCount()) + ToD(l->NullCount());
+    const double rt = ToD(r->NonNullCount()) + ToD(r->NullCount());
+    if (lt <= 0.0 || rt <= 0.0) {
+      continue;
+    }
+    const double l_nn = ToD(l->NonNullCount());
+    const double r_nn = ToD(r->NonNullCount());
+    const double l_null = ToD(l->NullCount());
+    const double r_null = ToD(r->NullCount());
+    double matched_l = 0.0;
+    if (l_nn > 0.0 && r_nn > 0.0) {
+      const Column* lc = FindCol(left.plan->GetSchema(), eqs[k].first);
+      const Column* rc = FindCol(right.plan->GetSchema(), eqs[k].second);
+      const bool same_dom =
+          l->Type() == r->Type() && l->Type() != VT::kNull &&
+          l->Type() != VT::kArray && l->Type() != VT::kStruct &&
+          l->CollationId() == r->CollationId() &&
+          (l->Type() != VT::kInt64 || lc == nullptr || rc == nullptr ||
+           lc->IsUnsigned() == rc->IsUnsigned());
+      const double base_dom =
+          ToD(std::max(l->BaseDomainNdv(), r->BaseDomainNdv()));
+      if (same_dom && !l->MostCommonValues().empty()) {
+        const Collation coll = CollationOf(l->CollationId());
+        const double l_scale = l->DistScale();
+        const double r_scale = r->DistScale();
+        double r_mcv_mass = 0.0;
+        double r_mcv_ndv = 0.0;
+        bool r_any_trunc = false;
+        for (const ValueFrequency& rvf : r->MostCommonValues()) {
+          r_any_trunc = r_any_trunc || rvf.truncated;
+          const double r_cnt = std::max(0.0, ToD(rvf.count) * r_scale);
+          r_mcv_mass += r_cnt;
+          if (!rvf.truncated && !rvf.value.IsNull() && !is_nan(rvf.value)) {
+            r_mcv_ndv += std::min(1.0, r_cnt);
+          }
+        }
+        const bool r_all_in_mcv = !r_any_trunc && r->Histogram().empty() &&
+                                  r_mcv_ndv >= ToD(r->Distinct()) - 1e-6 &&
+                                  r_mcv_mass >= r_nn - 1e-6;
+        const double ndv_r_non_mcv =
+            std::max(0.0, ToD(r->Distinct()) - r_mcv_ndv);
+        const double non_mcv_denom =
+            std::max({ToD(l->Distinct()), ndv_r_non_mcv, base_dom});
+        double l_mcv_mass = 0.0;
+        double l_mcv_hit = 0.0;
+        double l_mcv_ndv = 0.0;
+        double r_mcv_hit_ndv = 0.0;
+        for (const ValueFrequency& vf : l->MostCommonValues()) {
+          if (vf.truncated || vf.value.IsNull() || is_nan(vf.value)) {
+            continue;
+          }
+          const double cnt = std::min(std::max(0.0, l_nn - l_mcv_mass),
+                                      ToD(vf.count) * l_scale);
+          if (cnt <= 0.0) {
+            continue;
+          }
+          l_mcv_mass += cnt;
+          l_mcv_ndv += std::min(1.0, cnt);
+          bool in_r_mcv = false;
+          double r_hit_p = 0.0;
+          for (const ValueFrequency& rvf : r->MostCommonValues()) {
+            if (rvf.truncated || rvf.value.IsNull() || is_nan(rvf.value)) {
+              continue;
+            }
+            const double r_cnt = ToD(rvf.count) * r_scale;
+            if (r_cnt > 0.0 &&
+                CompareUnderCollation(vf.value, rvf.value, coll) == 0) {
+              in_r_mcv = true;
+              r_hit_p = std::min(1.0, r_cnt);
+              break;
+            }
+          }
+          if (in_r_mcv) {
+            l_mcv_hit += cnt * r_hit_p;
+            r_mcv_hit_ndv += r_hit_p;
+          } else if (!r_all_in_mcv && ndv_r_non_mcv > 0.0 &&
+                     non_mcv_denom > 0.0) {
+            // EstimateEqual returns expected multiplicity assuming presence
+            // (not P(v in R)); gate on > 0 for range exclusion and weight by
+            // residual domain containment.
+            const double r_eq = r->EstimateEqual(vf.value);
+            if (std::isfinite(r_eq) && r_eq > 0.0) {
+              const double p_present =
+                  std::min({1.0, r_eq, ndv_r_non_mcv / non_mcv_denom});
+              l_mcv_hit += cnt * p_present;
+            }
+          }
+        }
+        const double l_nn_rem = std::max(0.0, l_nn - l_mcv_mass);
+        const double ndv_l_rem = std::max(0.0, ToD(l->Distinct()) - l_mcv_ndv);
+        const double ndv_r_rem =
+            std::max(0.0, ToD(r->Distinct()) - r_mcv_hit_ndv);
+        const double base_rem = std::max(0.0, base_dom - l_mcv_ndv);
+        const double denom = std::max({ndv_l_rem, ndv_r_rem, base_rem});
+        matched_l += l_mcv_hit;
+        if (l_nn_rem > 0.0 && ndv_r_rem > 0.0 && denom > 0.0) {
+          matched_l += l_nn_rem * std::min(1.0, ndv_r_rem / denom);
+        }
+      } else {
+        const double ndv_l = ToD(l->Distinct());
+        const double ndv_r = ToD(r->Distinct());
+        const double denom = std::max({ndv_l, ndv_r, base_dom});
+        if (ndv_r > 0.0 && denom > 0.0) {
+          matched_l += l_nn * std::min(1.0, ndv_r / denom);
+        }
       }
-      tl = tl || lo >= 0;
-      tr = tr || ro >= 0;
     }
-    if (!tl || !tr) {
-      const BP& side = tr ? right : left;
-      fac *= Selectivity(side.plan->GetStats(), side.plan->GetSchema(), conj);
+    if (is_ns(k) && l_null > 0.0 && r_null > 0.0) {
+      matched_l += l_null;
+    }
+    const double pk = std::clamp(matched_l / lt, 0.0, 1.0);
+    bool merged = false;
+    for (size_t j = 0; j < kept_idx.size(); ++j) {
+      if (is_ns(kept_idx[j]) == is_ns(k) &&
+          SameSideEc(left, eqs[kept_idx[j]].first, eqs[k].first, memo) &&
+          SameSideEc(right, eqs[kept_idx[j]].second, eqs[k].second, memo)) {
+        probs[j] = std::min(probs[j], pk);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      kept_idx.push_back(k);
+      probs.push_back(pk);
     }
   }
-  return est * fac;
+  if (probs.empty()) {
+    return std::nullopt;
+  }
+  double semi = lr * c::EstimateEquijoinSelectivity(probs) *
+                std::clamp(residual_fac, 0.0, 1.0);
+  if (std::isfinite(inner_est)) {
+    semi = std::min(semi, std::max(0.0, inner_est));
+  }
+  return std::clamp(semi, 0.0, lr);
+}
+
+struct JoinCardEstimate {
+  double inner_equi_only{0.0};
+  double inner_full{0.0};
+  double residual_fac{1.0};
+  std::optional<size_t> left_matched{};
+  std::optional<size_t> right_matched{};
+  std::optional<size_t> unmatched_left{};
+  std::optional<size_t> unmatched_right{};
+  bool left_unique{false};
+  bool right_unique{false};
+  size_t out_rows{0};
+};
+
+JoinCardEstimate EstimateJoinOutput(JK kind, const BP& left, const BP& right,
+                                    const ColPairs& eqs, const Expr& residual,
+                                    const Bools* null_safe, const RC* ctx,
+                                    const Memo* memo) {
+  JoinCardEstimate res;
+  res.inner_equi_only =
+      JoinCardinality(left, right, eqs, nullptr, null_safe, ctx, memo);
+  res.residual_fac = EstimateResidualSelectivity(left, right, residual);
+  res.inner_full =
+      res.residual_fac == 0.0 ? 0.0 : res.inner_equi_only * res.residual_fac;
+  if (!eqs.empty()) {
+    res.left_unique =
+        IsJoinSideUniqueOnEquiKeys(left, right, eqs, true, null_safe, memo);
+    res.right_unique =
+        IsJoinSideUniqueOnEquiKeys(right, left, eqs, false, null_safe, memo);
+  }
+  const size_t lr_sz = RowEstimate(left.estimated_rows);
+  const size_t rr_sz = RowEstimate(right.estimated_rows);
+  const size_t m_sz = RowEstimate(res.inner_full);
+  if (kind == JK::kSemi || kind == JK::kAnti || kind == JK::kNullAwareAnti ||
+      kind == JK::kLeftOuter || kind == JK::kFullOuter) {
+    if (const auto ls =
+            EstimateSemiJoinRows(left, right, eqs, null_safe, res.residual_fac,
+                                 res.inner_full, memo);
+        ls.has_value()) {
+      res.left_matched = std::min(lr_sz, RoundRowEstimate(*ls));
+    }
+  }
+  if (kind == JK::kRightOuter || kind == JK::kFullOuter) {
+    ColPairs swapped;
+    swapped.reserve(eqs.size());
+    for (const auto& [lk, rk] : eqs) {
+      swapped.emplace_back(rk, lk);
+    }
+    if (const auto rs =
+            EstimateSemiJoinRows(right, left, swapped, null_safe,
+                                 res.residual_fac, res.inner_full, memo);
+        rs.has_value()) {
+      res.right_matched = std::min(rr_sz, RoundRowEstimate(*rs));
+    }
+  }
+  const bool first_ns =
+      null_safe != nullptr && !null_safe->empty() && (*null_safe)[0];
+  if (kind == JK::kNullAwareAnti && eqs.size() == 1 && rr_sz > 0 && !first_ns &&
+      !residual) {
+    if (const ColumnStats* rcs = FindColStats(right.plan, eqs[0].second);
+        rcs != nullptr && rcs->IsMeasured() && rcs->NullCount() > 0) {
+      res.out_rows = 0;
+      return res;
+    }
+  }
+  res.out_rows = EstimatedJoinRowCount(kind, lr_sz, rr_sz, m_sz,
+                                       res.left_matched, res.right_matched);
+  if (kind == JK::kLeftOuter || kind == JK::kFullOuter) {
+    res.unmatched_left =
+        lr_sz - std::min(lr_sz, res.left_matched.value_or(m_sz));
+  }
+  if (kind == JK::kRightOuter || kind == JK::kFullOuter) {
+    res.unmatched_right =
+        rr_sz - std::min(rr_sz, res.right_matched.value_or(m_sz));
+  }
+  return res;
 }
 
 bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
@@ -2239,18 +3128,44 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     return {};
   }
   const double lr = left.estimated_rows, rr = right.estimated_rows;
+  const auto keep_card_conj = [&](const Expr& conj) {
+    return !is_redundant_equi_not_null(conj) &&
+           !IsRedundantEquiJoinConj(left.plan, lsc, conj) &&
+           !IsRedundantEquiJoinConj(right.plan, rsc, conj);
+  };
   Exprs card_res;
   card_res.reserve(eq.residuals.size());
   for (const Expr& conj : eq.residuals) {
-    if (is_redundant_equi_not_null(conj) ||
-        IsRedundantEquiJoinConj(left.plan, lsc, conj) ||
-        IsRedundantEquiJoinConj(right.plan, rsc, conj)) {
-      continue;
+    if (keep_card_conj(conj)) {
+      card_res.push_back(conj);
     }
-    card_res.push_back(conj);
   }
-  const double raw_equi_est = JoinCardinality(
-      left, right, eq.pairs, CombineOrNull(card_res), &eq.null_safe);
+  const JoinCardEstimate jce =
+      EstimateJoinOutput(kind, left, right, eq.pairs, CombineOrNull(card_res),
+                         &eq.null_safe, &ctx, &memo);
+  const bool wrap_inner_res =
+      residual && kind == JK::kInner && !ContainsVolatileCall(residual);
+  // When WrapSel wraps `residual` above an inner ProductPlan, pass the
+  // pre-residual (equi + pushed single-side) estimate into ProductPlan so
+  // SelectionPlan::stats_ does not double-count `residual`.
+  double pre_wrap_est = jce.inner_full;
+  if (wrap_inner_res) {
+    Exprs pushed_res;
+    pushed_res.reserve(lpushed.size() + rpushed.size());
+    for (const Expr& conj : lpushed) {
+      if (keep_card_conj(conj)) {
+        pushed_res.push_back(conj);
+      }
+    }
+    for (const Expr& conj : rpushed) {
+      if (keep_card_conj(conj)) {
+        pushed_res.push_back(conj);
+      }
+    }
+    const double pfac =
+        EstimateResidualSelectivity(left, right, CombineOrNull(pushed_res));
+    pre_wrap_est = pfac == 0.0 ? 0.0 : jce.inner_equi_only * pfac;
+  }
   // ProductPlan interprets equi_rows as matching pairs (not output rows) for
   // non-inner joins (e.g. kAnti computes left - matched), so only substitute
   // an output-row cardinality_override into equi_est for kInner.
@@ -2258,26 +3173,32 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       (kind == JK::kInner && ctx.cardinality_override.has_value())
           ? (residual == nullptr
                  ? *ctx.cardinality_override
-                 : std::max(raw_equi_est, *ctx.cardinality_override))
-          : raw_equi_est;
+                 : std::max(pre_wrap_est, *ctx.cardinality_override))
+          : pre_wrap_est;
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
   const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
 
   Alts out;
   if (cross) {
+    const JoinCardEstimate cje =
+        EstimateJoinOutput(kind, left, right, {}, pred, nullptr, &ctx, &memo);
     auto pp = (kind == JK::kInner)
                   ? make_shared<ProductPlan>(left.plan, right.plan)
                   : make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
                                              Cols{}, HashJoinMode::kInMemory,
                                              kind, std::nullopt);
-    Plan p = pp;
     if (pred) {
       pp->SetJoinNotes({}, pred);
-      if (kind == JK::kInner && !ContainsVolatileCall(pred)) {
-        p = WrapSel(std::move(p), pred);
-      }
     }
-    const double rows = ToD(p->EmitRowCount());
+    if (kind != JK::kInner || (pred && ContainsVolatileCall(pred))) {
+      pp->ApplyJoinCardinality(cje.out_rows, cje.unmatched_left,
+                               cje.unmatched_right, false, false);
+    }
+    Plan p = pp;
+    if (pred && kind == JK::kInner && !ContainsVolatileCall(pred)) {
+      p = WrapSel(std::move(p), pred);
+    }
+    const double rows = ToD(cje.out_rows);
     // A zero estimate can mean missing statistics. Do not price a
     // Cartesian product as free against a keyed join in the same group.
     // Keep the floor local to work costing so the output estimate and
@@ -2333,6 +3254,16 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           bl ? ShouldUseHybridHashJoinForPlan(rr, rchild->GetSchema(), ctx)
              : pref_h;
       pp->SetJoinNotes(eq.null_safe, residual);
+      if (kind == JK::kInner) {
+        if (jce.left_unique || jce.right_unique) {
+          pp->ApplyJoinCardinality(*equi_rows, std::nullopt, std::nullopt,
+                                   jce.left_unique, jce.right_unique);
+        }
+      } else {
+        pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                                 jce.unmatched_right, jce.left_unique,
+                                 jce.right_unique);
+      }
       const bool df_can_build_left =
           kind == JK::kInner || kind == JK::kLeftOuter;
       const bool df_can_build_right =
@@ -2392,11 +3323,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         pp->PreferSemiReduction();
         cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
       }
-      Plan p =
-          (residual && kind == JK::kInner && !ContainsVolatileCall(residual))
-              ? WrapSel(std::move(pp), residual)
-              : Plan(std::move(pp));
-      const double est = ToD(p->EmitRowCount());
+      Plan p = wrap_inner_res ? WrapSel(std::move(pp), residual)
+                              : Plan(std::move(pp));
+      const double est =
+          (kind == JK::kInner && ctx.cardinality_override.has_value())
+              ? *ctx.cardinality_override
+              : ToD(jce.out_rows);
       if (JoinCardinalityDebug()) {
         std::ostringstream ld, rd;
         lchild->Dump(ld, 0);
@@ -2413,6 +3345,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                             mode, kind, equi_rows);
         rpp->PreferBuildLeft();
         rpp->SetJoinNotes(eq.null_safe, residual);
+        rpp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                                  jce.unmatched_right, jce.left_unique,
+                                  jce.right_unique);
         c::MemoryBudget lbudget;
         (void)ShouldUseHybridHashJoinForPlan(lr, lchild->GetSchema(), ctx,
                                              &lbudget);
@@ -2466,6 +3401,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   }
   ColPairs eqs;
   Cols lcols, prcols;
+  Exprs cond_residuals;
   for (const Expr& conj : SplitConjuncts(*cond)) {
     if (IsBin(conj) &&
         conj->AsBinaryExpression().Op() == BO::kIsNotDistinctFrom) {
@@ -2475,6 +3411,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     BO op = BO::kEquals;
     if (!ExtractSpanningBin(conj, lsc, rsc, &lc, &rc, &op, false) ||
         op != BO::kEquals) {
+      cond_residuals.push_back(conj);
       continue;
     }
     if (!SamePhysicalJoinType(lsc, lc, rsc, rc)) {
@@ -2529,8 +3466,10 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
                     })) {
       continue;
     }
-    double est = ctx.cardinality_override.value_or(
-        JoinCardinality(left, right, eqs, eff));
+    // Pass only non-equi conjuncts of *cond (not eqs or the right group's
+    // already-accounted filter `inf`) to avoid double-counting selectivity.
+    double est = ctx.cardinality_override.value_or(JoinCardinality(
+        left, right, eqs, CombineOrNull(cond_residuals), nullptr, &ctx, &memo));
     const bool uniq = idx.StoresSingleValue() &&
                       probe->right_columns.size() == idx.sc_.key_.size();
     const bool has_stats = rst->Rows() > 0;
@@ -2555,8 +3494,10 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
         (inf && right.estimated_rows > 0.0)
             ? std::max(1.0, ToD(rst->Rows()) / right.estimated_rows)
             : 1.0;
-    const double cands =
-        std::max(est, JoinCardinality(left, right, probe_eqs) * probe_scale);
+    const double cands = std::max(
+        est,
+        JoinCardinality(left, right, probe_eqs, nullptr, nullptr, &ctx, &memo) *
+            probe_scale);
     Plan late = make_shared<LateMaterializationJoinPlan>(
         left.plan, probe->left_columns, *rtbl, idx, probe->right_columns, *rst,
         eff, decl, rproj, uniq, RowEstimate(est));
@@ -2576,7 +3517,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
 }
 
 Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
-                         JK kind, const RC& ctx) {
+                         JK kind, const RC& ctx, const Memo* memo = nullptr) {
   if (!cond || !*cond) {
     return {};
   }
@@ -2606,13 +3547,11 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   const bool ro =
       EnsureOrderedInput(&rp, right.estimated_rows, {ColumnValueExp(rc)},
                          nullptr, bin_ord, ctx, &cost);
-  const size_t out =
-      ctx.cardinality_override.has_value()
-          ? RowEstimate(*ctx.cardinality_override)
-          : EstimatedJoinRowCount(
-                kind, RowEstimate(left.estimated_rows),
-                RowEstimate(right.estimated_rows),
-                RowEstimate(left.estimated_rows * right.estimated_rows * 0.5));
+  const size_t out = ctx.cardinality_override.has_value()
+                         ? RowEstimate(*ctx.cardinality_override)
+                         : EstimateJoinOutput(kind, left, right, {}, *cond,
+                                              nullptr, &ctx, memo)
+                               .out_rows;
   cost = (cost + ToD(out)) * ((lo && ro) ? 0.8 : 1.0);
   return One(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
                                        Cols{rc}, kind, cmp, *cond, out),
@@ -2620,7 +3559,8 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
 }
 
 Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
-                          const RC& ctx, JK kind = JK::kInner) {
+                          const RC& ctx, JK kind = JK::kInner,
+                          const Memo* memo = nullptr) {
   const Expr pred = cond.value_or(nullptr);
   if (AnySpanningBin(pred, left.plan, right.plan,
                      [](const Schema&, const CN&, const Schema&, const CN&,
@@ -2663,25 +3603,29 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
       std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
     cost *= 0.8;
   }
-  double est =
-      JoinCardinality(left, right, eq.pairs,
-                      kind == JK::kInner ? CombineOrNull(eq.residuals) : mres);
-  if (kind == JK::kSemi || kind == JK::kAnti) {
-    est = std::isfinite(est) ? std::min(est, left.estimated_rows)
-                             : left.estimated_rows;
-  }
-  Plan m = make_shared<MergeJoinPlan>(std::move(lp), eq.lcols, std::move(rp),
-                                      eq.rcols, kind, std::move(mres),
-                                      RowEstimate(est));
-  if (!eq.residuals.empty()) {
+  const Expr card_res = kind == JK::kInner ? CombineOrNull(eq.residuals) : mres;
+  const JoinCardEstimate jce = EstimateJoinOutput(
+      kind, left, right, eq.pairs, card_res, nullptr, &ctx, memo);
+  const bool wrap_inner_res = kind == JK::kInner && !eq.residuals.empty();
+  const size_t plan_match =
+      RowEstimate(wrap_inner_res ? jce.inner_equi_only : jce.inner_full);
+  Plan m = make_shared<MergeJoinPlan>(
+      std::move(lp), eq.lcols, std::move(rp), eq.rcols, kind, std::move(mres),
+      plan_match, jce.left_matched, jce.right_matched, jce.left_unique,
+      jce.right_unique);
+  if (wrap_inner_res) {
     m = WrapSel(std::move(m), CombineConjuncts(eq.residuals));
   }
-  const double out = ToD(m->EmitRowCount());
+  const double out =
+      (kind == JK::kInner && ctx.cardinality_override.has_value())
+          ? *ctx.cardinality_override
+          : ToD(jce.out_rows);
   return One(std::move(m), cost, out);
 }
 
 Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
-                        std::optional<JK> kind, bool wrap_sel) {
+                        std::optional<JK> kind, bool wrap_sel,
+                        const RC* ctx = nullptr, const Memo* memo = nullptr) {
   if (!cond || !*cond) {
     return {};
   }
@@ -2695,6 +3639,9 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
     return {};
   }
   const double lr = left.estimated_rows, rr = right.estimated_rows;
+  const JK eff_kind = kind.value_or(JK::kInner);
+  const JoinCardEstimate jce =
+      EstimateJoinOutput(eff_kind, left, right, {}, pred, nullptr, ctx, memo);
   auto pp =
       !kind ? make_shared<ProductPlan>(left.plan, right.plan)
             : ((IsSemiJoinKind(*kind) || IsAntiJoinKind(*kind) ||
@@ -2703,14 +3650,17 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
                                               Cols{}, HashJoinMode::kInMemory,
                                               *kind)
                    : make_shared<ProductPlan>(left.plan, right.plan, *kind,
-                                              RowEstimate(lr * rr)));
+                                              RowEstimate(jce.inner_full)));
   pp->SetJoinNotes({}, pred);
+  if (!wrap_sel || ContainsVolatileCall(pred)) {
+    pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                             jce.unmatched_right, false, false);
+  }
   pp->PreferBatchNestedLoop();
   Plan p = (wrap_sel && !ContainsVolatileCall(pred))
                ? WrapSel(std::move(pp), pred)
                : Plan(std::move(pp));
-  const double out = ToD(p->EmitRowCount());
-  return One(std::move(p), (lr * rr * 0.8) + lr + rr, out);
+  return One(std::move(p), (lr * rr * 0.8) + lr + rr, ToD(jce.out_rows));
 }
 
 struct SortShapeInput {
@@ -3740,7 +4690,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         if (is_mark_or_single(a.le) || a.req.require_row_position) {
           return Alts{};
         }
-        return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k);
+        return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k,
+                                    &a.m);
       });
     };
     const auto bnl = [&](const char* n, Pat p, std::optional<JK> k, bool wrap) {
@@ -3748,7 +4699,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         if (is_mark_or_single(a.le)) {
           return Alts{};
         }
-        return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], k, wrap);
+        return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], k, wrap,
+                                  &a.ctx, &a.m);
       });
     };
     add("dummy_scan", d::DummyScan(), [](const RA& a) -> Alts {
@@ -3876,7 +4828,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return Alts{};
       }
       return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], JK::kInner,
-                                 a.ctx);
+                                 a.ctx, &a.m);
     });
     addj("outer_hash_join", d::OuterJoin(), [](const RA& a) {
       const JK k = a.le.join_type == 1 ? JK::kRightOuter
@@ -3885,8 +4837,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       auto alts =
           JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
                            a.ch[1], a.ctx, true, false, false, k, true);
-      auto mg =
-          MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k);
+      auto mg = MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k,
+                                     &a.m);
       alts.insert(alts.end(), std::make_move_iterator(mg.begin()),
                   std::make_move_iterator(mg.end()));
       return alts;
@@ -3917,7 +4869,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return Alts{};
       }
       return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx,
-                                  JK::kAnti);
+                                  JK::kAnti, &a.m);
     });
     ja("index_join", d::Join(), false, true, JK::kInner);
     addj("late_materialization_join", d::Join(),
@@ -3956,11 +4908,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return {};
       }
       const double prod = a.ch[0].estimated_rows * a.ch[1].estimated_rows;
-      auto pp = make_shared<ProductPlan>(a.ch[0].plan, a.ch[1].plan,
-                                         JK::kLeftOuter, RowEstimate(prod));
+      const JoinCardEstimate jce = EstimateJoinOutput(
+          JK::kLeftOuter, a.ch[0], a.ch[1], {}, pred, nullptr, &a.ctx, &a.m);
+      auto pp =
+          make_shared<ProductPlan>(a.ch[0].plan, a.ch[1].plan, JK::kLeftOuter,
+                                   RowEstimate(jce.inner_full));
       pp->SetJoinNotes({}, pred);
-      const double est = ToD(pp->EmitRowCount());
-      return One(std::move(pp), prod, est);
+      pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                               jce.unmatched_right, false, false);
+      return One(std::move(pp), prod, ToD(jce.out_rows));
     });
     bnl("batch_nested_loop", d::Join(), std::nullopt, true);
     bnl("batch_nested_loop_semi", d::SemiJoin(), JK::kSemi, false);
@@ -3971,7 +4927,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return {};
       }
       return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], JK::kAnti,
-                                false);
+                                false, &a.ctx, &a.m);
     });
     addj("batch_nested_loop_outer", d::OuterJoin(), [](const RA& a) -> Alts {
       const auto jt = a.le.join_type;
@@ -3981,7 +4937,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       }
       return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
                                 jt == 1 ? JK::kRightOuter : JK::kFullOuter,
-                                false);
+                                false, &a.ctx, &a.m);
     });
     return built;
   }();
