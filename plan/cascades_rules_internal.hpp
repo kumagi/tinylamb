@@ -215,6 +215,30 @@ void InheritBranchLocal(Memo& memo, GroupId derived, GroupId source);
 bool ContainsAggregate(const Expression& expression);
 bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
                                 const ColumnName& right);
+// Fail-closed equivalence-class compatibility: both columns must resolve in
+// `memo`'s registered schemas to the exact same non-composite scalar type,
+// signedness, domain, and collation (prevents INT64=DOUBLE=INT64 and mixed
+// binary/und:ci transitivity).
+inline bool ColumnsProvenSameEcType(const Memo& memo, const ColumnName& left,
+                                    const ColumnName& right) {
+  const Column* lc = LookupMemoCol(memo, left);
+  const Column* rc = LookupMemoCol(memo, right);
+  if (lc == nullptr || rc == nullptr ||
+      OneOf(lc->Type(), ValueType::kNull, ValueType::kArray,
+            ValueType::kStruct)) {
+    return false;
+  }
+  return !ColumnsProvenDifferentType(memo, left, right);
+}
+// Matches a single-column transferable predicate (ordered comparison, constant
+// IN list, constant LIKE, or IS NOT NULL) and invokes `emit(col, is_eq, mk)`
+// where `mk(target_col)` rebuilds the predicate on `target_col`. Skips
+// predicates containing ParameterSlots.
+void ForEachTransferableFilter(
+    const Expression& conjunct, bool norm_eq_left,
+    const std::function<
+        void(const ColumnName&, bool,
+             const std::function<Expression(const ColumnName&)>&)>& emit);
 bool ColumnHasNonBinaryCollation(const Memo& memo, const ColumnName& col);
 bool RelationHasNonBinaryCollation(const Memo& memo,
                                    const std::string& relation);

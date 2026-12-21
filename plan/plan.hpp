@@ -143,6 +143,19 @@ class PlanBase {
     static_cast<void>(ascending);
     return false;
   }
+  // Records an original ORDER BY proven equivalent to this plan's delivered
+  // ordering (e.g. after Stage 1a order_by_normalize drops redundant keys).
+  // Does not alter OrderIsMeasured() or DependsOnClusteredOrder().
+  void SetProvenOrder(std::vector<Expression> expressions,
+                      std::vector<bool> ascending,
+                      std::vector<std::optional<bool>> nulls_first);
+  void CopyProvenOrderFrom(const PlanBase& other);
+  // True when IsOrderedBy(...) holds directly or the requested ordering is a
+  // collation-matching prefix of the recorded proven ORDER BY.
+  [[nodiscard]] bool SatisfiesOrder(
+      const std::vector<Expression>& expressions,
+      const std::vector<bool>& ascending,
+      const std::vector<std::optional<bool>>& nulls_first) const;
   // Collation this plan's delivered ordering was produced under (kNone =
   // binary).
   [[nodiscard]] virtual Collation OrderCollation() const {
@@ -227,7 +240,14 @@ class PlanBase {
   }
 
  private:
+  struct ProvenOrder {
+    std::vector<Expression> expressions{};
+    std::vector<bool> ascending{};
+    std::vector<std::optional<bool>> nulls_first{};
+  };
+
   PlanExplainInfo explain_info_{};
+  std::unique_ptr<ProvenOrder> proven_order_{};
   bool depends_on_snapshot_proof_{false};
   bool search_incomplete_{false};
 };

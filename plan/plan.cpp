@@ -10,11 +10,66 @@
 #include <utility>
 #include <vector>
 
+#include "expression/collation.hpp"
 #include "expression/function_call_expression.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
+
+void PlanBase::SetProvenOrder(std::vector<Expression> expressions,
+                              std::vector<bool> ascending,
+                              std::vector<std::optional<bool>> nulls_first) {
+  if (expressions.empty() || expressions.size() != ascending.size()) {
+    proven_order_.reset();
+    return;
+  }
+  proven_order_ = std::make_unique<ProvenOrder>(
+      ProvenOrder{.expressions = std::move(expressions),
+                  .ascending = std::move(ascending),
+                  .nulls_first = std::move(nulls_first)});
+}
+
+void PlanBase::CopyProvenOrderFrom(const PlanBase& other) {
+  if (other.proven_order_ != nullptr) {
+    proven_order_ = std::make_unique<ProvenOrder>(*other.proven_order_);
+  }
+}
+
+bool PlanBase::SatisfiesOrder(
+    const std::vector<Expression>& expressions,
+    const std::vector<bool>& ascending,
+    const std::vector<std::optional<bool>>& nulls_first) const {
+  if (IsOrderedBy(expressions, ascending, nulls_first)) {
+    return true;
+  }
+  if (proven_order_ == nullptr ||
+      expressions.size() > proven_order_->expressions.size() ||
+      ascending.size() != expressions.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < expressions.size(); ++i) {
+    const Expression& pe = proven_order_->expressions[i];
+    const Expression& re = expressions[i];
+    if (!pe || !re || proven_order_->ascending[i] != ascending[i]) {
+      return false;
+    }
+    const std::optional<bool> pnf = i < proven_order_->nulls_first.size()
+                                        ? proven_order_->nulls_first[i]
+                                        : std::nullopt;
+    const std::optional<bool> rnf =
+        i < nulls_first.size() ? nulls_first[i] : std::nullopt;
+    if (pnf.value_or(ascending[i]) != rnf.value_or(ascending[i])) {
+      return false;
+    }
+    if (CollationOfExpression(pe) != CollationOfExpression(re) ||
+        plan_detail::UnwrapCollateKey(pe)->ToString() !=
+            plan_detail::UnwrapCollateKey(re)->ToString()) {
+      return false;
+    }
+  }
+  return true;
+}
 
 void PlanBase::Explain(std::ostream& o, int indent) const {
   const PlanExplainInfo& info = ExplainInfo();

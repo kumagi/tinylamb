@@ -16,6 +16,7 @@
 
 #include <limits>
 
+#include "expression/collation.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -3330,7 +3331,7 @@ TEST_F(OptimizerTest, UnusedJoinEliminationRespectsHavingAndFilterValueCtx) {
   opts.expression_rules = ExpressionRuleSet::Default();
   // Remove an unrelated rule so Optimizer takes the custom FilterValueContext()
   // branch rather than the DefaultValueContextRules() equality fast path.
-  ASSERT_TRUE(opts.expression_rules.Remove("not_like"));
+  ASSERT_TRUE(opts.expression_rules.Remove("canonicalize_comparison"));
   ASSIGN_OR_ASSERT_FAIL(Plan, lplan, Optimizer::Optimize(lq, rctx, opts));
   Executor lexec = lplan->EmitExecutor(rctx);
   Row lrow;
@@ -3892,6 +3893,426 @@ TEST_F(OptimizerTest, NativeTemporalDomainGuardsSelfComparisonsAndMinMaxIndex) {
     EXPECT_EQ(mm->GetSchema().GetColumn(0).Type(), vt);
   }
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, Stage1aOuterJoinReduceAndOnPushdown) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ta,
+        rs_->CreateTable(w, Schema("OjA", {Column("id", ValueType::kInt64),
+                                           Column("x", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tb,
+        rs_->CreateTable(w, Schema("OjB", {Column("id", ValueType::kInt64),
+                                           Column("y", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tc,
+        rs_->CreateTable(w, Schema("OjC", {Column("id", ValueType::kInt64),
+                                           Column("z", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        ta.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        ta.Insert(w.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tb.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{5})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tb.Insert(w.txn_, Row({Value(int64_t{3}), Value(int64_t{5})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tc.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{7})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tc.Insert(w.txn_, Row({Value(int64_t{4}), Value(int64_t{7})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const auto dump = [](const Plan& p) {
+    std::ostringstream oss;
+    p->Dump(oss, 0);
+    return oss.str();
+  };
+  const auto run_rows = [](const Plan& p, TransactionContext& ctx) {
+    Executor ex = p->EmitExecutor(ctx);
+    std::vector<Row> rows;
+    Row r;
+    while (ex->Next(&r, nullptr)) {
+      rows.push_back(r);
+    }
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+    return rows;
+  };
+  const auto col = [](const char* s, const char* n) {
+    return ColumnValueExp(ColumnName(s, n));
+  };
+  const auto eq = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BinaryOperation::kEquals,
+                               std::move(r));
+  };
+  const auto lit = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const auto has_full_outer = [&](const Plan& root) {
+    return dump(root).find("Full Outer") != std::string::npos;
+  };
+  const auto scan_has_filter = [&](const Plan& root, std::string_view tbl,
+                                   std::string_view needle) {
+    std::istringstream iss(dump(root));
+    std::string prev, line;
+    const std::string scan_tok = "FullScan: " + std::string(tbl) + "(";
+    while (std::getline(iss, line)) {
+      if (line.find(scan_tok) != std::string::npos &&
+          prev.find("Select:") != std::string::npos &&
+          prev.find(needle) != std::string::npos) {
+        return true;
+      }
+      prev = line;
+    }
+    return false;
+  };
+
+  TransactionContext ctx = rs_->BeginContext();
+  // FULL -> LEFT when WHERE rejects L=NULL (and preserves unmatched L row 2).
+  QueryData full_to_left{{"OjA", "OjB"},
+                         eq(col("OjA", "x"), lit(20)),
+                         {NamedExpression("aid", col("OjA", "id")),
+                          NamedExpression("bid", col("OjB", "id"))}};
+  full_to_left.outer_joins_.push_back(
+      {1, 2, eq(col("OjA", "id"), col("OjB", "id"))});
+  ASSIGN_OR_ASSERT_FAIL(Plan, fl_plan, Optimizer::Optimize(full_to_left, ctx));
+  EXPECT_FALSE(has_full_outer(fl_plan)) << dump(fl_plan);
+  EXPECT_NE(fl_plan->ExplainInfo().applied_rules.find("rbo:outer_join_reduce"),
+            std::string::npos);
+  const auto fl_rows = run_rows(fl_plan, ctx);
+  ASSERT_EQ(fl_rows.size(), 1U);
+  EXPECT_EQ(fl_rows[0][0], Value(int64_t{2}));
+  EXPECT_TRUE(fl_rows[0][1].IsNull());
+
+  // FULL -> RIGHT when WHERE rejects R=NULL (preserves unmatched R row 3).
+  QueryData full_to_right{{"OjA", "OjB"},
+                          eq(col("OjB", "id"), lit(3)),
+                          {NamedExpression("aid", col("OjA", "id")),
+                           NamedExpression("bid", col("OjB", "id"))}};
+  full_to_right.outer_joins_.push_back(
+      {1, 2, eq(col("OjA", "id"), col("OjB", "id"))});
+  ASSIGN_OR_ASSERT_FAIL(Plan, fr_plan, Optimizer::Optimize(full_to_right, ctx));
+  EXPECT_FALSE(has_full_outer(fr_plan)) << dump(fr_plan);
+  const auto fr_rows = run_rows(fr_plan, ctx);
+  ASSERT_EQ(fr_rows.size(), 1U);
+  EXPECT_TRUE(fr_rows[0][0].IsNull());
+  EXPECT_EQ(fr_rows[0][1], Value(int64_t{3}));
+
+  // Chained: A LEFT JOIN (B FULL JOIN C) ON a.id = b.id -> inner B LEFT JOIN C.
+  QueryData chained{{"OjA", "OjB", "OjC"},
+                    nullptr,
+                    {NamedExpression("aid", col("OjA", "id")),
+                     NamedExpression("bid", col("OjB", "id")),
+                     NamedExpression("cid", col("OjC", "id"))}};
+  auto leaf = [](size_t idx) {
+    return std::make_shared<QueryData::JoinTreeNode>(QueryData::JoinTreeNode{
+        .from_index = idx, .left = nullptr, .right = nullptr});
+  };
+  auto bc = std::make_shared<QueryData::JoinTreeNode>(QueryData::JoinTreeNode{
+      .join_kind = 2,
+      .on_condition = eq(col("OjB", "id"), col("OjC", "id")),
+      .left = leaf(1),
+      .right = leaf(2)});
+  chained.join_tree_ =
+      std::make_shared<QueryData::JoinTreeNode>(QueryData::JoinTreeNode{
+          .join_kind = 0,
+          .on_condition = eq(col("OjA", "id"), col("OjB", "id")),
+          .left = leaf(0),
+          .right = bc});
+  ASSIGN_OR_ASSERT_FAIL(Plan, ch_plan, Optimizer::Optimize(chained, ctx));
+  EXPECT_FALSE(has_full_outer(ch_plan)) << dump(ch_plan);
+  EXPECT_EQ(bc->join_kind, 2U);  // Input join_tree_ must not be mutated.
+  EXPECT_EQ(run_rows(ch_plan, ctx).size(), 2U);
+
+  // 3-table LEFT chain ON pushdown: pushes R-only (b.y=5, c.z=7), NEVER pushes
+  // L-only (a.x=10) or potentially-throwing (10 / b.y = 2) into scans.
+  QueryData chain3{{"OjA", "OjB", "OjC"},
+                   nullptr,
+                   {NamedExpression("aid", col("OjA", "id")),
+                    NamedExpression("bid", col("OjB", "id")),
+                    NamedExpression("cid", col("OjC", "id"))}};
+  chain3.outer_joins_.push_back(
+      {1, 0,
+       BinaryExpressionExp(
+           BinaryExpressionExp(eq(col("OjA", "id"), col("OjB", "id")),
+                               BinaryOperation::kAnd,
+                               eq(col("OjA", "x"), lit(10))),
+           BinaryOperation::kAnd, eq(col("OjB", "y"), lit(5)))});
+  chain3.outer_joins_.push_back(
+      {2, 0,
+       BinaryExpressionExp(eq(col("OjB", "id"), col("OjC", "id")),
+                           BinaryOperation::kAnd,
+                           eq(col("OjC", "z"), lit(7)))});
+  ASSIGN_OR_ASSERT_FAIL(Plan, c3_plan, Optimizer::Optimize(chain3, ctx));
+  EXPECT_FALSE(scan_has_filter(c3_plan, "OjA", "OjA.x = 10")) << dump(c3_plan);
+  EXPECT_TRUE(scan_has_filter(c3_plan, "OjB", "OjB.y = 5")) << dump(c3_plan);
+  EXPECT_TRUE(scan_has_filter(c3_plan, "OjC", "OjC.z = 7")) << dump(c3_plan);
+  EXPECT_NE(
+      c3_plan->ExplainInfo().applied_rules.find("rbo:outer_join_on_pushdown"),
+      std::string::npos);
+  EXPECT_EQ(run_rows(c3_plan, ctx).size(), 2U);
+
+  // Throwing ON predicate must not be pushed into R (could throw on empty L).
+  QueryData throw_on{{"OjA", "OjB"},
+                     eq(col("OjA", "x"), lit(999)),
+                     {NamedExpression("aid", col("OjA", "id"))}};
+  throw_on.outer_joins_.push_back(
+      {1, 0,
+       BinaryExpressionExp(
+           eq(col("OjA", "id"), col("OjB", "id")), BinaryOperation::kAnd,
+           eq(BinaryExpressionExp(lit(10), BinaryOperation::kDivide,
+                                  col("OjB", "y")),
+              lit(2)))});
+  ASSIGN_OR_ASSERT_FAIL(Plan, th_plan, Optimizer::Optimize(throw_on, ctx));
+  EXPECT_FALSE(scan_has_filter(th_plan, "OjB", "/")) << dump(th_plan);
+
+  // FULL ON must not push to either side.
+  QueryData full_on{{"OjA", "OjB"},
+                    nullptr,
+                    {NamedExpression("aid", col("OjA", "id")),
+                     NamedExpression("bid", col("OjB", "id"))}};
+  full_on.outer_joins_.push_back(
+      {1, 2,
+       BinaryExpressionExp(
+           BinaryExpressionExp(eq(col("OjA", "id"), col("OjB", "id")),
+                               BinaryOperation::kAnd,
+                               eq(col("OjA", "x"), lit(10))),
+           BinaryOperation::kAnd, eq(col("OjB", "y"), lit(5)))});
+  ASSIGN_OR_ASSERT_FAIL(Plan, fo_plan, Optimizer::Optimize(full_on, ctx));
+  EXPECT_FALSE(scan_has_filter(fo_plan, "OjA", "OjA.x = 10")) << dump(fo_plan);
+  EXPECT_FALSE(scan_has_filter(fo_plan, "OjB", "OjB.y = 5")) << dump(fo_plan);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, Stage1aOrderBySelfJoinAndFailClosedEc) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tp,
+        rs_->CreateTable(
+            w, Schema("ObP", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("u", ValueType::kInt64,
+                                     Constraint(Constraint::kUnique)),
+                              Column("b", ValueType::kInt64),
+                              Column("s", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tc,
+        rs_->CreateTable(w, Schema("ObC", {Column("pid", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, td,
+        rs_->CreateTable(w, Schema("ObD", {Column("d", ValueType::kDouble)})));
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    ASSIGN_OR_ASSERT_FAIL(Table, tci,
+                          rs_->CreateTable(w, Schema("ObCi", {ci_col})));
+    ASSERT_SUCCESS(tp.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{10}),
+                                          Value(int64_t{5}), Value("a")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(tp.Insert(w.txn_, Row({Value(int64_t{2}), Value(),
+                                          Value(int64_t{3}), Value("A")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(tp.Insert(w.txn_, Row({Value(int64_t{3}), Value(),
+                                          Value(int64_t{1}), Value("b")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        tc.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{9})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tc.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{2})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        td.Insert(w.txn_, Row({Value(9007199254740992.0)})).GetStatus());
+    ASSERT_SUCCESS(tci.Insert(w.txn_, Row({Value("a")})).GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  const auto dump = [](const Plan& p) {
+    std::ostringstream oss;
+    p->Dump(oss, 0);
+    return oss.str();
+  };
+  const auto col = [](const char* s, const char* n) {
+    return ColumnValueExp(ColumnName(s, n));
+  };
+  const auto eq = [](Expression l, Expression r) {
+    return BinaryExpressionExp(std::move(l), BinaryOperation::kEquals,
+                               std::move(r));
+  };
+  const auto lit = [](int64_t v) { return ConstantValueExp(Value(v)); };
+
+  TransactionContext ctx = rs_->BeginContext();
+  // PK prefix drops trailing safe key `b` and records SatisfiesOrder.
+  QueryData pk_q{{"ObP"},
+                 nullptr,
+                 {NamedExpression("id", col("ObP", "id")),
+                  NamedExpression("b", col("ObP", "b"))}};
+  pk_q.order_expressions_ = {col("ObP", "id"), col("ObP", "b")};
+  pk_q.order_ascending_ = {true, false};
+  ASSIGN_OR_ASSERT_FAIL(Plan, pk_plan, Optimizer::Optimize(pk_q, ctx));
+  EXPECT_NE(pk_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+            std::string::npos);
+  EXPECT_TRUE(pk_plan->SatisfiesOrder(pk_q.order_expressions_,
+                                      pk_q.order_ascending_, {}));
+  EXPECT_FALSE(
+      pk_plan->SatisfiesOrder(pk_q.order_expressions_, {true, true}, {}));
+
+  // Throwing / volatile trailing key after PK must be kept.
+  QueryData div_q = pk_q;
+  div_q.order_expressions_ = {
+      col("ObP", "id"),
+      BinaryExpressionExp(lit(1), BinaryOperation::kDivide, col("ObP", "b"))};
+  ASSIGN_OR_ASSERT_FAIL(Plan, div_plan, Optimizer::Optimize(div_q, ctx));
+  EXPECT_EQ(
+      div_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+      std::string::npos)
+      << dump(div_plan);
+
+  // Nullable UNIQUE without NOT NULL proof must keep trailing tie-breaker.
+  QueryData uq_q{{"ObP"},
+                 nullptr,
+                 {NamedExpression("u", col("ObP", "u")),
+                  NamedExpression("b", col("ObP", "b"))}};
+  uq_q.order_expressions_ = {col("ObP", "u"), col("ObP", "b")};
+  uq_q.order_ascending_ = {true, true};
+  ASSIGN_OR_ASSERT_FAIL(Plan, uq_plan, Optimizer::Optimize(uq_q, ctx));
+  EXPECT_EQ(uq_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+            std::string::npos)
+      << dump(uq_plan);
+
+  // Nullable UNIQUE WITH WHERE u IS NOT NULL drops trailing tie-breaker.
+  QueryData uq_nn_q = uq_q;
+  uq_nn_q.where_ =
+      UnaryExpressionExp(col("ObP", "u"), UnaryOperation::kIsNotNull);
+  ASSIGN_OR_ASSERT_FAIL(Plan, uq_nn_plan, Optimizer::Optimize(uq_nn_q, ctx));
+  EXPECT_NE(
+      uq_nn_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+      std::string::npos);
+
+  // ORDER BY s COLLATE 'und:ci', s must keep the binary tie-breaker!
+  QueryData ci_q{{"ObP"}, nullptr, {NamedExpression("s", col("ObP", "s"))}};
+  ci_q.order_expressions_ = {ApplyCollationSpec(col("ObP", "s"), "und:ci"),
+                             col("ObP", "s")};
+  ci_q.order_ascending_ = {true, true};
+  ASSIGN_OR_ASSERT_FAIL(Plan, ci_plan, Optimizer::Optimize(ci_q, ctx));
+  EXPECT_EQ(ci_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+            std::string::npos)
+      << dump(ci_plan);
+
+  // 1:N join: ObP.id is PK of ObP, NOT of ObP JOIN ObC -> keep ObC.v.
+  QueryData one_to_n{{"ObP", "ObC"},
+                     eq(col("ObP", "id"), col("ObC", "pid")),
+                     {NamedExpression("id", col("ObP", "id")),
+                      NamedExpression("v", col("ObC", "v"))}};
+  one_to_n.order_expressions_ = {col("ObP", "id"), col("ObC", "v")};
+  one_to_n.order_ascending_ = {true, true};
+  ASSIGN_OR_ASSERT_FAIL(Plan, otn_plan, Optimizer::Optimize(one_to_n, ctx));
+  EXPECT_EQ(
+      otn_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+      std::string::npos)
+      << dump(otn_plan);
+
+  // WITH TIES on constant-only ORDER BY keeps the key (does not drop to empty).
+  QueryData ties_q{{"ObP"}, nullptr, {NamedExpression("id", col("ObP", "id"))}};
+  ties_q.order_expressions_ = {lit(1)};
+  ties_q.order_ascending_ = {true};
+  ties_q.limit_count_ = 1;
+  ties_q.with_ties_ = true;
+  ASSIGN_OR_ASSERT_FAIL(Plan, ties_plan, Optimizer::Optimize(ties_q, ctx));
+  EXPECT_EQ(
+      ties_plan->ExplainInfo().applied_rules.find("rbo:order_by_normalize"),
+      std::string::npos);
+
+  // Physical-table self-join elimination on nullable UNIQUE preserves
+  // `IS NOT NULL` and `t2.b` schema name.
+  QueryData sj_q{{"t1", "t2"},
+                 eq(col("t1", "u"), col("t2", "u")),
+                 {NamedExpression("", col("t1", "id")),
+                  NamedExpression("", col("t2", "b"))}};
+  sj_q.aliases_ = {{"t1", "ObP"}, {"t2", "ObP"}};
+  ASSIGN_OR_ASSERT_FAIL(Plan, sj_plan, Optimizer::Optimize(sj_q, ctx));
+  EXPECT_NE(sj_plan->ExplainInfo().applied_rules.find("rbo:unused_join_elim"),
+            std::string::npos)
+      << dump(sj_plan);
+  EXPECT_EQ(dump(sj_plan).find("Join"), std::string::npos) << dump(sj_plan);
+  EXPECT_EQ(sj_plan->GetSchema().GetColumn(1).Name(), ColumnName("t2", "b"));
+  {
+    Executor ex = sj_plan->EmitExecutor(ctx);
+    Row r;
+    ASSERT_TRUE(ex->Next(&r, nullptr));
+    EXPECT_EQ(r[0], Value(int64_t{1}));
+    EXPECT_EQ(r[1], Value(int64_t{5}));
+    EXPECT_FALSE(ex->Next(&r, nullptr));
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+  }
+
+  // Fail-closed EC: INT64 = DOUBLE = INT64 and binary = und:ci must not merge.
+  QueryData ec_dbl{
+      {"ObP", "ObD", "ObC"},
+      BinaryExpressionExp(
+          BinaryExpressionExp(eq(col("ObP", "b"), col("ObD", "d")),
+                              BinaryOperation::kAnd,
+                              eq(col("ObD", "d"), col("ObC", "v"))),
+          BinaryOperation::kAnd, eq(col("ObP", "b"), lit(9007199254740993LL))),
+      {NamedExpression("b", col("ObP", "b"))}};
+  ASSIGN_OR_ASSERT_FAIL(Plan, ec_dbl_plan, Optimizer::Optimize(ec_dbl, ctx));
+  EXPECT_EQ(ec_dbl_plan->ExplainInfo().applied_rules.find(
+                "rbo:equivalence_class_propagate"),
+            std::string::npos);
+
+  QueryData ec_ci{
+      {"ObP", "ObCi"},
+      BinaryExpressionExp(
+          eq(col("ObP", "s"), col("ObCi", "s")), BinaryOperation::kAnd,
+          eq(col("ObP", "s"), ConstantValueExp(Value(std::string("A"))))),
+      {NamedExpression("s", col("ObP", "s"))}};
+  ASSIGN_OR_ASSERT_FAIL(Plan, ec_ci_plan, Optimizer::Optimize(ec_ci, ctx));
+  EXPECT_EQ(ec_ci_plan->ExplainInfo().applied_rules.find(
+                "rbo:equivalence_class_propagate"),
+            std::string::npos);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, Stage1aEcKeepsSelfEqualityAheadOfThrowingConjunct) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ti,
+        rs_->CreateTable(w,
+                         Schema("EcSelfI", {Column("x", ValueType::kInt64),
+                                            Column("y", ValueType::kInt64),
+                                            Column("z", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, td,
+        rs_->CreateTable(w,
+                         Schema("EcSelfD", {Column("x", ValueType::kDouble),
+                                            Column("y", ValueType::kDouble),
+                                            Column("z", ValueType::kInt64)})));
+    ASSERT_SUCCESS(ti.Insert(w.txn_, Row({Value(), Value(), Value(int64_t{0})}))
+                       .GetStatus());
+    ASSERT_SUCCESS(ti.Insert(w.txn_, Row({Value(int64_t{3}), Value(int64_t{3}),
+                                          Value(int64_t{1})}))
+                       .GetStatus());
+    const double nan_v = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_SUCCESS(
+        td.Insert(w.txn_, Row({Value(nan_v), Value(nan_v), Value(int64_t{0})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  const std::vector<Row> i_rows = ExecSqlRows(
+      *rs_, "SELECT x FROM EcSelfI WHERE x = x AND (1 / z) = 1 AND x = y");
+  const std::vector<Row> d_rows = ExecSqlRows(
+      *rs_, "SELECT x FROM EcSelfD WHERE x = x AND (1 / z) = 1 AND x = y");
+
+  ASSERT_EQ(i_rows.size(), 1U);
+  EXPECT_EQ(i_rows[0][0], Value(int64_t{3}));
+  EXPECT_TRUE(d_rows.empty());
 }
 
 }  // namespace tinylamb

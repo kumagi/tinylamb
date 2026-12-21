@@ -1176,6 +1176,18 @@ bool ColumnsProvenDifferentType(const Memo& m, const Col& l, const Col& r) {
           lc->IsUnsigned() != rc->IsUnsigned() ||
           lc->IsVector() != rc->IsVector());
 }
+void ForEachTransferableFilter(
+    const Expr& conjunct, bool norm_eq_left,
+    const std::function<void(const Col&, bool,
+                             const std::function<Expr(const Col&)>&)>& emit) {
+  if (!conjunct || ContainsParameterSlot(conjunct)) {
+    return;
+  }
+  MatchTransferableFilter(conjunct, norm_eq_left,
+                          [&](const Col& col, bool is_eq, const auto& mk) {
+                            emit(col, is_eq, mk);
+                          });
+}
 bool ColumnHasNonBinaryCollation(const Memo& m, const Col& col) {
   const Column* c = LookupMemoCol(m, col);
   return c != nullptr && c->GetCollation() != 0;
