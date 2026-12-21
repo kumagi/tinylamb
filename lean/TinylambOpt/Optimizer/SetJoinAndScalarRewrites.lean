@@ -1125,6 +1125,32 @@ theorem project_build_keys {L R P K : Type} (probe : List L) (build : List R)
       (fun r => compareKeys l (original r)))) := by
   simp [List.map_map, Function.comp_def, preserved]
 
+/-- Each left build row starts unmatched. A batch can only set its flag. -/
+private theorem match_flag {R : Type} (hit : R → Bool) (batches : List (List R))
+    (seen : Bool) :
+    batches.foldl (fun flag batch => flag || batch.any hit) seen =
+      (seen || batches.flatten.any hit) := by
+  induction batches generalizing seen with
+  | nil => simp
+  | cons head tail ih =>
+    simp only [List.foldl_cons, ih, List.flatten_cons, List.any_append, Bool.or_assoc]
+
+/-- A left build may be split into skew slices and drained in any slice order.
+Every slice must see the complete probe multiset before draining. Only SQL TRUE
+sets a flag. Keeping set flags gives SEMI, keeping clear flags gives ANTI.
+The comparison is pure and total, excluding effectful or failing residuals. -/
+theorem drain_existence_slices {L R : Type} (left : List L) (right : List R)
+    (slices : List (List L)) (batches : List (List R))
+    (build : slices.flatten.Perm left) (probe : batches.flatten.Perm right)
+    (compareKeys : L → R → Option Bool) (wantMatched : Bool) :
+    ((slices.map fun slice => slice.filter fun l =>
+      (batches.foldl (fun flag batch =>
+        flag || batch.any (fun r => compareKeys l r == some true)) false) == wantMatched).flatten).Perm
+    (left.filter fun l => right.any (fun r => compareKeys l r == some true) == wantMatched) := by
+  rw [← List.filter_flatten]
+  simp only [match_flag, Bool.false_or, probe.any_eq]
+  exact build.filter _
+
 end RowBounds
 
 end TinylambOpt
