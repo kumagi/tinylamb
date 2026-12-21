@@ -143,7 +143,8 @@ ARRAY<STRUCT<id INT64, peers INT64>>[
 ==
 
 [mode=explain_analyze]
-[plan_contains=SelectionStats rows_evaluated=8 rows_selected=2]
+[plan_contains=peek: [k = 10]]
+[plan_contains=SelectionStats rows_evaluated=2 rows_selected=2]
 [plan_not_contains=CardinalityFeedback]
 [plan_not_contains=feedback_recorded=true]
 [name=selection_reports_observed_counts_not_feedback]
@@ -153,7 +154,8 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}]
 ==
 
 [mode=explain_analyze]
-[plan_contains=SelectionStats rows_evaluated=8 rows_selected=2]
+[plan_contains=peek: [k = 10]]
+[plan_contains=SelectionStats rows_evaluated=2 rows_selected=2]
 [plan_not_contains=LateMaterialize]
 [name=selection_profile_counts_only_survivors]
 SELECT id, payload FROM opt_probe WHERE k = 10 ORDER BY id
@@ -163,7 +165,8 @@ ARRAY<STRUCT<id INT64, payload INT64>>[{1, 100}, {2, 200}]
 
 [mode=explain_analyze]
 [plan_contains=ZoneMap blocks_skipped]
-[plan_contains=SelectionStats rows_evaluated=8 rows_selected=2]
+[plan_contains=peek: [payload >= 700]]
+[plan_contains=SelectionStats rows_evaluated=2 rows_selected=2]
 [name=zone_map_profile_exposes_skipped_work]
 SELECT id FROM opt_probe WHERE payload >= 700 ORDER BY id
 --

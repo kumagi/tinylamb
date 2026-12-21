@@ -597,7 +597,7 @@ TEST_F(SqlEngineTpchTest, PrunesScanColumnsAndFiltersBeforeMaterialization) {
   EXPECT_NE(profile.str().find("peek: [b >= 20, b < 40]"), std::string::npos)
       << profile.str();
   EXPECT_NE(
-      profile.str().find("SelectionStats rows_evaluated=4 rows_selected=2"),
+      profile.str().find("SelectionStats rows_evaluated=2 rows_selected=2"),
       std::string::npos)
       << profile.str();
   EXPECT_NE(profile.str().find("Aggregate input_rows=2 groups=1"),

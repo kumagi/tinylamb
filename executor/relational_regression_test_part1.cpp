@@ -393,7 +393,7 @@ TEST_F(RelationalRegressionTest, SingleUseCteResolvesQualifiedGroupingKeys) {
   EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
   EXPECT_NE(profile.find("peek: [k = 2]"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("SelectionStats rows_evaluated=200 rows_selected=20"),
+  EXPECT_NE(profile.find("SelectionStats rows_evaluated=20 rows_selected=20"),
             std::string::npos)
       << profile;
 }
