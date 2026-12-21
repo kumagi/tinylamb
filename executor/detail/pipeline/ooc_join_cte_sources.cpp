@@ -612,7 +612,13 @@ bool IdenticalValue(const Value& a, const Value& b) {
   switch (a.type) {
     case ValueType::kInt64:
     case ValueType::kDate:
+    case ValueType::kTime:
       return a.value.int_value == b.value.int_value;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      return a.value.timestamp_value == b.value.timestamp_value;
+    case ValueType::kInterval:
+      return a.AsInterval() == b.AsInterval();
     case ValueType::kDouble:
       return std::bit_cast<uint64_t>(a.value.double_value) ==
              std::bit_cast<uint64_t>(b.value.double_value);

@@ -125,7 +125,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     if (code.size() >= UINT32_MAX) return false;
     const auto root = static_cast<uint32_t>(code.size() - 1);
     const auto type = code.back().type;
-    if (type == ValueType::kDate || LambScalar::SliceInput(type)) {
+    if (type == ValueType::kDate || type == ValueType::kTime ||
+        LambScalar::SliceInput(type)) {
       code.push_back(
           {kUnary, root, 0, {}, ValueType::kInt64, UnaryOperation::kIsNotNull});
       return true;

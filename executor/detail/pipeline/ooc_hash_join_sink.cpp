@@ -162,7 +162,14 @@ bool IsExistenceJoin(JoinKind k) noexcept {
   return k == JoinKind::kSemi || k == JoinKind::kAnti ||
          k == JoinKind::kNullAwareAnti;
 }
-bool IsIntOrDate(Vt t) noexcept { return t == Vt::kInt64 || t == Vt::kDate; }
+bool IsIntOrDate(Vt t) noexcept {
+  return t == Vt::kInt64 || t == Vt::kDate || t == Vt::kTime;
+}
+Value BoxIntLike(Vt t, int64_t v) {
+  if (t == Vt::kDate) return Value::DateFromDays(v);
+  if (t == Vt::kTime) return Value::TimeFromNanos(v);
+  return Value(v);
+}
 bool IsDirectIntCol(const ColumnVector& cv, Vt t, size_t n) noexcept {
   return cv.Type() == t && !cv.IsUnsigned() && !cv.IsHeterogeneous() &&
          cv.IntegerData().size() >= n;
@@ -2395,8 +2402,7 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept {
     return false;
   }
   const Column& kc = bschema.GetColumn(bcols[0]);
-  if ((kc.Type() != ValueType::kInt64 && kc.Type() != ValueType::kDate) ||
-      kc.IsUnsigned()) {
+  if (!IsIntOrDate(kc.Type()) || kc.IsUnsigned()) {
     return false;
   }
   const bool build_only_outer =
@@ -2532,7 +2538,7 @@ std::optional<Value> FilterKey(const JoinCtx& jc, size_t i, slot_t col) {
   if (IsIntOrDate(type)) {
     int64_t v;
     std::memcpy(&v, cell, sizeof(v));
-    return type == Vt::kDate ? Value::DateFromDays(v) : Value(v);
+    return BoxIntLike(type, v);
   }
   if (type == Vt::kVarChar) {
     StringSlice slice;
@@ -2781,8 +2787,7 @@ Status TryBuildColumnarBuildChunk(const Ctx* ctx, JoinCtx& jc,
   bool all_fixed_width = true;
   for (size_t i = 0; i < ncols; ++i) {
     const ValueType vt = bschema.GetColumn(i).Type();
-    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
-        vt != ValueType::kDouble) {
+    if (!IsIntOrDate(vt) && vt != ValueType::kDouble) {
       all_fixed_width = false;
       break;
     }
@@ -3493,7 +3498,7 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
       // All-NULL batch contributes no keys to runtime filter or domain.
       return Status::kSuccess;
     } else if (!pcol.IsHeterogeneous() && !pcol.IsUnsigned() &&
-               (pt == Vt::kInt64 || pt == Vt::kDate) &&
+               IsIntOrDate(pt) &&
                pcol.IntegerData().size() >= input.PhysicalSize()) {
       direct_int_key = true;
       direct_int_type = pt;
@@ -3535,9 +3540,7 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
         continue;
       }
       key_scratch_.clear();
-      const Value v = direct_int_type == Vt::kDate
-                          ? Value::DateFromDays(direct_keys[pr])
-                          : Value(direct_keys[pr]);
+      const Value v = BoxIntLike(direct_int_type, direct_keys[pr]);
       AppendJoinComparableValue(v, &key_scratch_, false);
       key_hash = HashBytesKey(key_scratch_);
     } else {
@@ -3967,8 +3970,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
   if (semi_filter && bcols.size() == 1 && bcols[0] < input.ColumnCount() &&
       !jc.any_null_safe) {
     const ColumnVector& bc = input.ColumnAt(bcols[0]);
-    if (!bc.IsHeterogeneous() && !bc.IsUnsigned() &&
-        (bc.Type() == Vt::kInt64 || bc.Type() == Vt::kDate) &&
+    if (!bc.IsHeterogeneous() && !bc.IsUnsigned() && IsIntOrDate(bc.Type()) &&
         bc.IntegerData().size() >= bc.Size()) {
       semi_rf_keys = bc.IntegerData().data();
       semi_rf_nulls = &bc.NullBitmap();
@@ -3998,9 +4000,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
         jc.semi_reduction_probe_keys == 0 || (semi_rf && semi_rf->Reject(key)))
       return false;
     w->key_scratch.clear();
-    const Value kv = input.ColumnAt(bcols[0]).Type() == Vt::kDate
-                         ? Value::DateFromDays(key)
-                         : Value(key);
+    const Value kv = BoxIntLike(input.ColumnAt(bcols[0]).Type(), key);
     AppendJoinComparableValue(kv, &w->key_scratch, false);
     return claim(jc.semi_probe_domain->Find(HashBytesKey(w->key_scratch), 0,
                                             w->key_scratch));

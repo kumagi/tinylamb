@@ -47,7 +47,8 @@ using SC = StatusCode;
 
 bool IsSameIntType(VT lt, bool lu, VT rt, bool ru) noexcept {
   return (lt == ValueType::kInt64 && rt == ValueType::kInt64 && lu == ru) ||
-         (lt == ValueType::kDate && rt == ValueType::kDate);
+         (lt == ValueType::kDate && rt == ValueType::kDate) ||
+         (lt == ValueType::kTime && rt == ValueType::kTime);
 }
 
 bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2,
@@ -69,8 +70,14 @@ bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2,
     if (n1) {
       continue;
     }
-    if (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate) {
+    if (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
+        col.Type() == ValueType::kTime) {
       if (col.IntegerData()[r1] != col.IntegerData()[r2]) {
+        return false;
+      }
+    } else if (col.Type() == ValueType::kTimestamp ||
+               col.Type() == ValueType::kDatetime) {
+      if (col.TimestampAt(r1) != col.TimestampAt(r2)) {
         return false;
       }
     } else if (col.Type() == ValueType::kVarChar && !col.HasMixedCollation() &&
@@ -106,6 +113,14 @@ bool RowEqualsChunkRow(const Row& prev, const DataChunk& chunk, size_t r,
       if (IsSameIntType(col.Type(), col.IsUnsigned(), pv.type,
                         pv.IsUnsigned())) {
         if (col.IntegerData()[r] != pv.value.int_value) {
+          return false;
+        }
+        continue;
+      }
+      if ((col.Type() == ValueType::kTimestamp ||
+           col.Type() == ValueType::kDatetime) &&
+          col.Type() == pv.type) {
+        if (col.TimestampAt(r) != pv.value.timestamp_value) {
           return false;
         }
         continue;
@@ -970,7 +985,7 @@ bool IsSupportedIntMembership(
     return false;
   }
   return (col_type == ValueType::kInt64 && !col_unsigned) ||
-         col_type == ValueType::kDate;
+         col_type == ValueType::kDate || col_type == ValueType::kTime;
 }
 
 template <typename IsNullFn>
@@ -1033,7 +1048,8 @@ bool IsSupportedIntScalar(ValueType col_type, bool col_unsigned,
                           const Value& c) noexcept {
   return (col_type == ValueType::kInt64 && !col_unsigned &&
           c.type == ValueType::kInt64 && !c.IsUnsigned()) ||
-         (col_type == ValueType::kDate && c.type == ValueType::kDate);
+         (col_type == ValueType::kDate && c.type == ValueType::kDate) ||
+         (col_type == ValueType::kTime && c.type == ValueType::kTime);
 }
 
 bool TryFilterTypedChunkSimple(
@@ -1829,7 +1845,8 @@ bool ParallelTableScanSource::AttachRuntimeFilter(
                                 group);
     return true;
   }
-  if ((declared != ValueType::kInt64 && declared != ValueType::kDate) ||
+  if ((declared != ValueType::kInt64 && declared != ValueType::kDate &&
+       declared != ValueType::kTime) ||
       (type != ValueType::kNull && declared != type) ||
       runtime_filters_.size() >= 8) {
     return false;
@@ -1864,6 +1881,7 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
     const Column& cdef = schema.GetColumn(tcol);
     if (cdef.IsUnsigned() ||
         (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
+         cdef.Type() != ValueType::kTime &&
          cdef.Type() != ValueType::kVarChar) ||
         (types[i] != ValueType::kNull && types[i] != cdef.Type())) {
       return false;
@@ -4543,7 +4561,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
               break;
             }
             const Value& v = row[oc];
-            if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+            if (v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
+                v.type == ValueType::kTime) {
               AppendTupleKeyInt64(&w.tuple_buf, v.value.int_value);
             } else if (v.type == ValueType::kVarChar) {
               AppendTupleKeyString(&w.tuple_buf, v.value.varchar_value,
@@ -4792,7 +4811,10 @@ bool BindStageInputs(const DataChunk& input,
       if (col.DoubleData().size() != rows) return false;
       views.push_back({view.doubles, view.null_bitmap});
     } else {
-      if (col.IntegerData().size() != rows) return false;
+      if ((inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
+           inst.type != ValueType::kTime) ||
+          col.IntegerData().size() != rows)
+        return false;
       // An untrusted BOOL payload must retain its original value. Let the
       // scalar evaluator apply the consuming operation's checks in order.
       if (inst.predicate_result) {
@@ -5046,10 +5068,15 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (inst.type == ValueType::kNumeric)
               return EvaluateLambNumeric(inst, input, Value());
             return TryCastValue(input,
-                                inst.predicate_result            ? "BOOL"
-                                : inst.type == ValueType::kDate  ? "DATE"
-                                : inst.type == ValueType::kInt64 ? "INT64"
-                                                                 : "FLOAT64",
+                                inst.predicate_result           ? "BOOL"
+                                : inst.type == ValueType::kDate ? "DATE"
+                                : inst.type == ValueType::kTime ? "TIME"
+                                : inst.type == ValueType::kTimestamp
+                                    ? "TIMESTAMP"
+                                : inst.type == ValueType::kDatetime ? "DATETIME"
+                                : inst.type == ValueType::kInterval ? "INTERVAL"
+                                : inst.type == ValueType::kInt64    ? "INT64"
+                                                                    : "FLOAT64",
                                 inst.type, inst.kind == kSafeCast);
           };
           if (LambScalar::IsCast(inst.kind) && !LambScalar::SliceInput(source))

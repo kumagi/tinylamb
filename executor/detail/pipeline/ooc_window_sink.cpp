@@ -801,6 +801,11 @@ StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
                        "RANGE offset must be constant numeric");
   }
   ASSIGN_OR_RETURN(Value, off_val, EvalStaticWindowExpr(bound.offset, txn));
+  if (off_val.type == VT::kInterval) {
+    spec.is_interval = true;
+    spec.interval = off_val.AsInterval();
+    return spec;
+  }
   if (off_val.type == VT::kVarChar) {
     if (StatusOr<IntervalValue> interval =
             IntervalValue::TryParse(off_val.value.varchar_value);
@@ -2543,7 +2548,9 @@ class SpilledExtrema {
              lo, stop, first, after, row, exclusion))
       RETURN_IF_FAIL(FoldRange(begin, end, result));
     if (!result) return Value();
-    return type_ == VT::kDate ? Value::DateFromDays(*result) : Value(*result);
+    if (type_ == VT::kDate) return Value::DateFromDays(*result);
+    if (type_ == VT::kTime) return Value::TimeFromNanos(*result);
+    return Value(*result);
   }
 
  private:
@@ -3188,7 +3195,8 @@ class SkewCallStream {
     if (slot < 0 || name.name == "*") return false;
     const auto& column = input_schema_.GetColumn(static_cast<size_t>(slot));
     const auto type = column.Type();
-    if ((type != VT::kInt64 && !(extrema && type == VT::kDate)) ||
+    if ((type != VT::kInt64 &&
+         !(extrema && (type == VT::kDate || type == VT::kTime))) ||
         column.IsUnsigned() || column.IsInterval() || column.IsBool())
       return false;
 
@@ -5935,6 +5943,7 @@ struct OocWindowSink::RankingTopKState {
     kInt64 = 2,
     kDate = 3,
     kDouble = 4,
+    kTime = 5,
   };
 
   struct Entry {
@@ -5984,6 +5993,9 @@ struct OocWindowSink::RankingTopKState {
     } else if (kv.type == VT::kDate) {
       e->fast_kind = FastKey0Kind::kDate;
       e->fast_i64 = kv.value.int_value;
+    } else if (kv.type == VT::kTime) {
+      e->fast_kind = FastKey0Kind::kTime;
+      e->fast_i64 = kv.value.int_value;
     } else if (kv.type == VT::kDouble) {
       e->fast_kind = FastKey0Kind::kDouble;
       e->fast_f64 = kv.value.double_value;
@@ -6007,7 +6019,8 @@ struct OocWindowSink::RankingTopKState {
           start_t = 1;
         } else if (a.fast_kind == b.fast_kind &&
                    (a.fast_kind == FastKey0Kind::kInt64 ||
-                    a.fast_kind == FastKey0Kind::kDate)) {
+                    a.fast_kind == FastKey0Kind::kDate ||
+                    a.fast_kind == FastKey0Kind::kTime)) {
           if (a.fast_i64 != b.fast_i64) {
             const bool lt = a.fast_i64 < b.fast_i64;
             return order_specs[0].Ascending() ? lt : !lt;
@@ -6213,7 +6226,7 @@ struct OocWindowSink::RankingTopKState {
         return LookupOrCreateNullPart();
       }
       if (((pv.type == VT::kInt64 && !pv.IsUnsigned()) ||
-           pv.type == VT::kDate) &&
+           pv.type == VT::kDate || pv.type == VT::kTime) &&
           (int_part_type == VT::kNull || int_part_type == pv.type)) {
         if (int_part_type == VT::kNull) {
           int_part_type = pv.type;
@@ -6234,13 +6247,16 @@ struct OocWindowSink::RankingTopKState {
     if (!single_int_part) {
       return;
     }
+    auto box_part = [this](int64_t kv) {
+      if (int_part_type == VT::kDate) return Value::DateFromDays(kv);
+      if (int_part_type == VT::kTime) return Value::TimeFromNanos(kv);
+      return Value(kv);
+    };
     if (dense_part_active) {
       for (size_t i = 0; i < dense_part_gids.size(); ++i) {
         if (dense_part_gids[i] != kEmptyPart) {
           const int64_t kv = dense_part_base + static_cast<int64_t>(i);
-          Value v = (int_part_type == VT::kDate) ? Value::DateFromDays(kv)
-                                                 : Value(kv);
-          generic_part_map.emplace(Row({std::move(v)}), dense_part_gids[i]);
+          generic_part_map.emplace(Row({box_part(kv)}), dense_part_gids[i]);
         }
       }
       std::vector<DenseId>().swap(dense_part_gids);
@@ -6248,9 +6264,7 @@ struct OocWindowSink::RankingTopKState {
       dense_part_base = 0;
     }
     for (const auto& [key, id] : flat_int_part_map) {
-      Value v =
-          (int_part_type == VT::kDate) ? Value::DateFromDays(key) : Value(key);
-      generic_part_map.emplace(Row({std::move(v)}), id);
+      generic_part_map.emplace(Row({box_part(key)}), id);
     }
     flat_int_part_map = {};
     if (null_part_idx.has_value()) {
@@ -6789,8 +6803,8 @@ Status OocWindowSink::ConsumeRankingTopKState(
     } else {
       const ColumnVector& col = input.ColumnAt(pslot);
       const ValueType vt = col.Type();
-      const bool int_like =
-          ((vt == VT::kInt64 && !col.IsUnsigned()) || vt == VT::kDate);
+      const bool int_like = ((vt == VT::kInt64 && !col.IsUnsigned()) ||
+                             vt == VT::kDate || vt == VT::kTime);
       const bool usable_col =
           !col.IsHeterogeneous() && col.Size() == input.PhysicalSize();
       if (usable_col && vt == VT::kNull) {
@@ -6863,7 +6877,9 @@ Status OocWindowSink::ConsumeRankingTopKState(
       if ((col.Type() == VT::kInt64 && !col.IsUnsigned() &&
            rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kInt64) ||
           (col.Type() == VT::kDate &&
-           rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kDate)) {
+           rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kDate) ||
+          (col.Type() == VT::kTime &&
+           rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kTime)) {
         return cmp_i64(col.IntegerData()[phys_r], rhs_entry.fast_i64);
       }
       if (col.Type() == VT::kDouble &&
@@ -6877,7 +6893,8 @@ Status OocWindowSink::ConsumeRankingTopKState(
     }
     if ((col.Type() == VT::kInt64 && !col.IsUnsigned() &&
          rhs.type == VT::kInt64 && !rhs.IsUnsigned()) ||
-        (col.Type() == VT::kDate && rhs.type == VT::kDate)) {
+        (col.Type() == VT::kDate && rhs.type == VT::kDate) ||
+        (col.Type() == VT::kTime && rhs.type == VT::kTime)) {
       return cmp_i64(col.IntegerData()[phys_r], rhs.value.int_value);
     }
     if (col.Type() == VT::kDouble && rhs.type == VT::kDouble) {
@@ -7205,6 +7222,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       }
       any_varchar_key = true;
     } else if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+               vt != ValueType::kTime && vt != ValueType::kTimestamp &&
+               vt != ValueType::kDatetime && vt != ValueType::kInterval &&
                vt != ValueType::kDouble) {
       return false;
     }
@@ -7363,7 +7382,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return std::shared_ptr<PipelineSource>{};
           }
         } else if (fn == "MIN") {
-          if ((avt == ValueType::kInt64 || avt == ValueType::kDate) &&
+          if ((avt == ValueType::kInt64 || avt == ValueType::kDate ||
+               avt == ValueType::kTime) &&
               call.out_type == avt) {
             call.kind = TupleWinKind::kMinInt;
           } else if (avt == ValueType::kDouble &&
@@ -7373,7 +7393,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return std::shared_ptr<PipelineSource>{};
           }
         } else if (fn == "MAX") {
-          if ((avt == ValueType::kInt64 || avt == ValueType::kDate) &&
+          if ((avt == ValueType::kInt64 || avt == ValueType::kDate ||
+               avt == ValueType::kTime) &&
               call.out_type == avt) {
             call.kind = TupleWinKind::kMaxInt;
           } else if (avt == ValueType::kDouble &&
@@ -8424,7 +8445,8 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
     for (size_t c = 0; c < cols; ++c) {
       const ColumnVector& cv = input.ColumnAt(c);
       if (cv.IsHeterogeneous() || cv.Type() == VT::kArray ||
-          cv.Type() == VT::kStruct || cv.Type() == VT::kNumeric) {
+          cv.Type() == VT::kStruct || cv.Type() == VT::kNumeric ||
+          cv.Type() == VT::kInterval) {
         for (size_t r = 0; r < n; ++r) {
           if (!cv.IsNull(r)) {
             const size_t vb = EstimateValueMemoryBytes(cv.ValueAt(r));

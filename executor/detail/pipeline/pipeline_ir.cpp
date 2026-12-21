@@ -1256,7 +1256,9 @@ class PipelineEvaluationContext final : public EvaluationContext {
       if (result.column_count != 1 || result.values.size() != 1) return;
       const auto type = result.values.front().type;
       if (type == ValueType::kNull || type == ValueType::kInt64 ||
-          type == ValueType::kDouble || type == ValueType::kDate)
+          type == ValueType::kDouble || type == ValueType::kDate ||
+          type == ValueType::kTime || type == ValueType::kTimestamp ||
+          type == ValueType::kDatetime || type == ValueType::kInterval)
         slot.result = result;
     });
     if (first) return std::move(*first);
@@ -1282,6 +1284,9 @@ class PipelineEvaluationContext final : public EvaluationContext {
           out.element_type_hint = "STRING";
         } else if (t == ValueType::kDate) {
           out.element_type_hint = "DATE";
+        } else if (t == ValueType::kTimestamp || t == ValueType::kDatetime ||
+                   t == ValueType::kTime || t == ValueType::kInterval) {
+          out.element_type_hint = std::string(ElementSqlTypeName(t));
         }
       }
     };
@@ -2874,8 +2879,8 @@ bool TryPackTypedColumn(ColumnVector& dst, ZoneMap* zm, std::span<Row> slice,
                         size_t col, int64_t* ibuf, double* dbuf,
                         uint8_t* nbuf) {
   const ValueType t = dst.Type();
-  const bool is_int =
-      (t == ValueType::kInt64 && !dst.IsUnsigned()) || t == ValueType::kDate;
+  const bool is_int = (t == ValueType::kInt64 && !dst.IsUnsigned()) ||
+                      t == ValueType::kDate || t == ValueType::kTime;
   if (!is_int && t != ValueType::kDouble) {
     return false;
   }

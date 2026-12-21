@@ -1602,7 +1602,8 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
       const ColumnVector& cv = input.ColumnAt(kcol);
       const ValueType vt = cv.Type();
       if (!cv.IsHeterogeneous() && !cv.IsUnsigned() &&
-          (vt == ValueType::kInt64 || vt == ValueType::kDate) &&
+          (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+           vt == ValueType::kTime) &&
           cv.IntegerData().size() >= input.PhysicalSize()) {
         if (w.int_seen_type == ValueType::kNull) {
           w.int_seen_type = vt;

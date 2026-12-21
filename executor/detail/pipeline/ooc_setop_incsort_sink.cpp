@@ -319,7 +319,8 @@ struct SetRowPrefixHash {
   uint64_t GroupKey(const Row& row) const {
     const auto packed = Pack(cols, [&](size_t i) -> int64_t {
       const auto& v = row[i];
-      return v.type == ValueType::kInt64 || v.type == ValueType::kDate
+      return v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
+                     v.type == ValueType::kTime
                  ? v.value.int_value
                  : -1;
     });
@@ -344,7 +345,8 @@ struct SetRowPrefixHash {
     uint64_t seed = cols;
     for (size_t i = 0; i < cols && i < row.Count(); ++i) {
       const Value& v = row[i];
-      if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+      if (v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
+          v.type == ValueType::kTime) {
         seed = HashCombine64(seed, Integer(v.value.int_value));
         continue;
       }
@@ -1326,9 +1328,14 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   for (size_t c = 0; resolved && c < cols; ++c) {
     const auto& column = input.ColumnAt(c);
     const auto type = column.Type();
-    const bool integral = type == ValueType::kInt64 || type == ValueType::kDate;
+    const bool integral = type == ValueType::kInt64 ||
+                          type == ValueType::kDate || type == ValueType::kTime;
+    const bool fixed_uncollated = integral || type == ValueType::kDouble ||
+                                  type == ValueType::kTimestamp ||
+                                  type == ValueType::kDatetime ||
+                                  type == ValueType::kInterval;
     resolved = !column.IsHeterogeneous() && type == common_types_[c] &&
-               (integral || type == ValueType::kDouble);
+               fixed_uncollated;
     integers &= integral;
   }
   if (!spilled_ && !force_spill && cols && resolved && integers &&

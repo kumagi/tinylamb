@@ -547,6 +547,16 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
          SumStorage(aggs);
 }
 
+[[nodiscard]] bool IsIntLikeType(ValueType t) noexcept {
+  return t == VT::kInt64 || t == VT::kDate || t == VT::kTime;
+}
+
+[[nodiscard]] Value BoxIntLikeValue(ValueType t, int64_t v) {
+  if (t == VT::kDate) return Value::DateFromDays(v);
+  if (t == VT::kTime) return Value::TimeFromNanos(v);
+  return Value(v);
+}
+
 [[nodiscard]] bool ColumnMatchesIntOrNull(const ColumnVector& col,
                                           ValueType target) noexcept {
   return (col.Type() == target &&
@@ -851,7 +861,7 @@ StatusOr<bool> TryBulkAccumulateColumn(
     case AT::kMin:
     case AT::kMax: {
       const bool is_min = (agg_type == AT::kMin);
-      if (col.col_type == VT::kInt64 || col.col_type == VT::kDate) {
+      if (IsIntLikeType(col.col_type)) {
         if (!col.i64) {
           return false;
         }
@@ -865,13 +875,11 @@ StatusOr<bool> TryBulkAccumulateColumn(
               }));
           return true;
         }
-        const bool is_date = (col.col_type == VT::kDate);
+        const ValueType col_type = col.col_type;
         RETURN_IF_FAIL(AccumulateExtremeInt<int64_t>(
             col, n, has_nulls, selected, is_min, state,
             [data](size_t i) { return data[i]; },
-            [is_date](int64_t v) {
-              return is_date ? Value::DateFromDays(v) : Value(v);
-            }));
+            [col_type](int64_t v) { return BoxIntLikeValue(col_type, v); }));
         return true;
       }
       if (col.col_type == VT::kDouble) {
@@ -2387,8 +2395,7 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
   AggregateInputView view{column.Type(), column.Size(), column.NullBitmap()};
   view.is_unsigned = column.IsUnsigned();
   view.heterogeneous = column.IsHeterogeneous();
-  if ((view.col_type == VT::kInt64 || view.col_type == VT::kDate) &&
-      column.IntegerData().size() >= view.size)
+  if (IsIntLikeType(view.col_type) && column.IntegerData().size() >= view.size)
     view.i64 = column.IntegerData().data();
   if (view.col_type == VT::kDouble && column.DoubleData().size() >= view.size)
     view.f64 = column.DoubleData().data();
@@ -2740,7 +2747,7 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
         view.f64 = data;
       else if (view.col_type == VT::kNumeric)
         view.numeric_words = data;
-      else if (view.col_type == VT::kInt64 || view.col_type == VT::kDate)
+      else if (IsIntLikeType(view.col_type))
         view.i64 = data;
       return view;
     }
@@ -2781,6 +2788,16 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint8_t kKindDouble = 3U;
   static constexpr uint8_t kKindNan = 4U;
   static constexpr uint8_t kKindExact = 5U;
+  static constexpr uint8_t kKindTime = 6U;
+
+  [[nodiscard]] static constexpr uint8_t IntExtremeKind(ValueType t) noexcept {
+    if (t == VT::kDate) return kKindDate;
+    if (t == VT::kTime) return kKindTime;
+    return kKindInt64;
+  }
+  [[nodiscard]] static constexpr bool IsIntLikeKind(uint8_t kind) noexcept {
+    return kind == kKindInt64 || kind == kKindDate || kind == kKindTime;
+  }
   // Pointers in slots borrow stable addresses until the partition resets.
   std::deque<ExactF64Sum> sums;
 
@@ -2831,8 +2848,10 @@ struct OocGroupAggSink::CompactState {
       row_bytes += 1;  // validity
       if (type == VT::kVarChar || type == VT::kBytes)
         row_bytes += sizeof(std::string) + CompactState::kMaxInlineStrLen;
-      else if (type == VT::kInt64 || type == VT::kDate || type == VT::kDouble)
+      else if (IsIntLikeType(type) || type == VT::kDouble)
         row_bytes += sizeof(int64_t);
+      else if (type == VT::kTimestamp || type == VT::kDatetime)
+        row_bytes += sizeof(TimestampValue);
       else
         row_bytes += sizeof(Value);
     }
@@ -3234,7 +3253,7 @@ struct OocGroupAggSink::CompactState {
     if (key_types[k] == VT::kDouble) {
       return Value(std::bit_cast<double>(raw));
     }
-    return key_types[k] == VT::kDate ? Value::DateFromDays(raw) : Value(raw);
+    return BoxIntLikeValue(key_types[k], raw);
   }
 
   static StatusOr<Value> FinishSlotValue(const AggregateExpression* agg,
@@ -3277,6 +3296,9 @@ struct OocGroupAggSink::CompactState {
         }
         if (kind == kKindDate) {
           return Value::DateFromDays(slot.value);
+        }
+        if (kind == kKindTime) {
+          return Value::TimeFromNanos(slot.value);
         }
         if (kind == kKindInt64) {
           return Value(slot.value);
@@ -3418,7 +3440,7 @@ struct OocGroupAggSink::CompactState {
           dst->count += src.count;
           return Status::kSuccess;
         }
-        if ((dk == kKindInt64 || dk == kKindDate) && dk == sk) {
+        if (IsIntLikeKind(dk) && dk == sk) {
           if (is_min ? (src.value < dst->value) : (src.value > dst->value)) {
             dst->value = src.value;
           }
@@ -3813,6 +3835,7 @@ struct OocGroupAggSink::CompactState {
             const bool is_sum = (agg->GetType() == AT::kSum);
             bool seen_int = false;
             bool seen_date = false;
+            bool seen_time = false;
             bool seen_dbl = false;
             for (size_t i = 0; i < count; ++i) {
               const size_t idx = Offset(gids[base + i], a);
@@ -3842,6 +3865,9 @@ struct OocGroupAggSink::CompactState {
               } else if (!is_sum && kind == kKindDate) {
                 seen_date = true;
                 int_buf[i] = s.value;
+              } else if (!is_sum && kind == kKindTime) {
+                seen_time = true;
+                int_buf[i] = s.value;
               } else {
                 const auto value = SlotAsDouble(s, kind);
                 if (is_sum && kind == kKindExact && !s.exact->InfiniteInput() &&
@@ -3853,15 +3879,17 @@ struct OocGroupAggSink::CompactState {
                 dbl_buf[i] = value;
               }
             }
-            const int modes = static_cast<int>(seen_int) +
-                              static_cast<int>(seen_date) +
-                              static_cast<int>(seen_dbl);
+            const int modes =
+                static_cast<int>(seen_int) + static_cast<int>(seen_date) +
+                static_cast<int>(seen_time) + static_cast<int>(seen_dbl);
             if (modes == 0) {
               dst.AppendNullBatch(count, zm);
-            } else if (modes == 1 && (seen_int || seen_date)) {
-              RETURN_IF_FAIL(EmitIntBatchOrRows(
-                  dst, seen_int ? VT::kInt64 : VT::kDate, int_buf.data(),
-                  null_buf.data(), count, zm, append_finished_rows));
+            } else if (modes == 1 && (seen_int || seen_date || seen_time)) {
+              const ValueType out_vt =
+                  seen_int ? VT::kInt64 : (seen_date ? VT::kDate : VT::kTime);
+              RETURN_IF_FAIL(EmitIntBatchOrRows(dst, out_vt, int_buf.data(),
+                                                null_buf.data(), count, zm,
+                                                append_finished_rows));
             } else if (modes == 1 && seen_dbl &&
                        (dst.Type() == VT::kDouble || dst.Type() == VT::kNull)) {
               dst.AppendDoubleBatch(dbl_buf.data(), null_buf.data(), count, zm);
@@ -4051,7 +4079,7 @@ struct OocGroupAggSink::CompactState {
             }
             break;
           }
-          if ((ka == kKindInt64 || ka == kKindDate) && ka == kb) {
+          if (IsIntLikeKind(ka) && ka == kb) {
             if (const int c = cmp_i64(sa.value, sb.value, tk.ascending);
                 c != 0) {
               return c;
@@ -4762,11 +4790,9 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   ResetInt64KeyIndex();
   const size_t ng = compact_->ng;
   const size_t na = compact_->na;
-  const bool restore_int64_index = all_combinable_ && ng == 1 &&
-                                   group_key_slots_[0].has_value() &&
-                                   !compact_->has_varchar_key &&
-                                   (compact_->key_types[0] == VT::kInt64 ||
-                                    compact_->key_types[0] == VT::kDate);
+  const bool restore_int64_index =
+      all_combinable_ && ng == 1 && group_key_slots_[0].has_value() &&
+      !compact_->has_varchar_key && IsIntLikeType(compact_->key_types[0]);
   int64_key_index_active_ = restore_int64_index;
   if (restore_int64_index) {
     int64_key_type_ = compact_->key_types[0];
@@ -4822,6 +4848,8 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
           dst->saw_nan_ = (kind == CompactState::kKindNan);
           if (kind == CompactState::kKindDate) {
             dst->extreme = Value::DateFromDays(slot.value);
+          } else if (kind == CompactState::kKindTime) {
+            dst->extreme = Value::TimeFromNanos(slot.value);
           } else if (kind == CompactState::kKindInt64) {
             dst->extreme = Value(slot.value);
           } else if (kind == CompactState::kKindDouble) {
@@ -5042,7 +5070,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     const ColumnVector& col = *col_ptr;
     const ValueType col_type = col.Type();
-    const bool is_int_like = (col_type == VT::kInt64 || col_type == VT::kDate);
+    const bool is_int_like = IsIntLikeType(col_type);
     const bool is_double_key =
         (col_type == VT::kDouble && col.DoubleData().size() >= phys_n);
     const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
@@ -5176,7 +5204,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const bool is_min_max = (v.agg_type == AT::kMin || v.agg_type == AT::kMax);
     if (is_sum_avg || is_min_max) {
       const bool int_ok =
-          ctype == VT::kInt64 || (is_min_max && ctype == VT::kDate);
+          ctype == VT::kInt64 ||
+          (is_min_max && (ctype == VT::kDate || ctype == VT::kTime));
       if (!(int_ok && v.i64) && !(ctype == VT::kDouble && v.f64))
         return demote();
       if (compact_->agg_expected_types[a] != VT::kNull &&
@@ -5334,9 +5363,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             const bool is_min = (av.agg_type == AT::kMin);
             if (av.i64 != nullptr) {
               const int64_t val = av.i64[r];
-              const uint8_t kind = (av.col_type == VT::kDate)
-                                       ? CompactState::kKindDate
-                                       : CompactState::kKindInt64;
+              const uint8_t kind = CompactState::IntExtremeKind(av.col_type);
               if ((meta & CompactState::kKindMask) ==
                   CompactState::kKindEmpty) {
                 meta = kind;
@@ -5431,12 +5458,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         } else if (av.agg_type == AT::kMin || av.agg_type == AT::kMax) {
           const bool is_min = (av.agg_type == AT::kMin);
           if (av.i64 != nullptr) {
-            specs[a] = {.kind = is_min ? JitStageAggKind::kMinInt64
-                                       : JitStageAggKind::kMaxInt64,
-                        .meta_kind_byte = av.col_type == VT::kDate
-                                              ? CompactState::kKindDate
-                                              : CompactState::kKindInt64,
-                        .nullable = av.has_nulls};
+            specs[a] = {
+                .kind = is_min ? JitStageAggKind::kMinInt64
+                               : JitStageAggKind::kMaxInt64,
+                .meta_kind_byte = CompactState::IntExtremeKind(av.col_type),
+                .nullable = av.has_nulls};
             col_vals[a] = av.i64;
           } else if (av.f64 != nullptr) {
             specs[a] = {.kind = is_min ? JitStageAggKind::kMinDouble
@@ -6148,8 +6174,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
       if (key_slot < input.ColumnCount()) {
         const ColumnVector& key_col = input.ColumnAt(key_slot);
         const ValueType col_type = key_col.Type();
-        const bool col_is_int_like =
-            (col_type == VT::kInt64 || col_type == VT::kDate);
+        const bool col_is_int_like = IsIntLikeType(col_type);
         const bool col_unsigned =
             (col_type == VT::kInt64 && key_col.IsUnsigned());
         const bool type_compatible =
@@ -6280,10 +6305,8 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             if (existing_gid != FlatInt64GroupMap::kEmpty) {
               gid = existing_gid;
             } else {
-              Value kv = (col_type == VT::kDate)
-                             ? Value::DateFromDays(raw_key)
-                             : (col_unsigned ? Value(raw_key).WithUnsigned()
-                                             : Value(raw_key));
+              Value kv = col_unsigned ? Value(raw_key).WithUnsigned()
+                                      : BoxIntLikeValue(col_type, raw_key);
               RETURN_IF_FAIL(insert_int64_group(std::move(kv), true, raw_key));
             }
           }
@@ -6844,10 +6867,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               group_keys_.size() == 1 && total_partial_groups >= 4096 &&
               !workers_[active_indices[0]]->compact_->has_varchar_key &&
               !workers_[active_indices[0]]->compact_->key_types.empty() &&
-              (workers_[active_indices[0]]->compact_->key_types[0] ==
-                   ValueType::kInt64 ||
-               workers_[active_indices[0]]->compact_->key_types[0] ==
-                   ValueType::kDate);
+              IsIntLikeType(
+                  workers_[active_indices[0]]->compact_->key_types[0]);
           if (can_check_range_disjoint) {
             constexpr size_t kRangeBits = kRangeWords * 64;
             std::vector<int64_t> w_min(num_active,
@@ -7365,8 +7386,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           for (const size_t wi : active_indices) {
             const OocGroupAggSink* w = workers_[wi].get();
             if (!w->int64_key_index_active_ ||
-                (w->int64_key_type_ != VT::kInt64 &&
-                 w->int64_key_type_ != VT::kDate)) {
+                !IsIntLikeType(w->int64_key_type_)) {
               single_int64_homog = false;
               break;
             }

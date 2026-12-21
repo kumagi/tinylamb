@@ -13042,5 +13042,407 @@ TEST(PipelineP3bTest, BoundedScalarAggregateSkipsPreReservedGrant) {
   ASSERT_SUCCESS(ro.Abort());
 }
 
+TEST(PipelineP3bTest, NativeTemporalHashJoinInMemoryAndForcedSpill) {
+  const Schema l_schema(
+      "l",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("lid", ValueType::kInt64)});
+  const Schema r_schema(
+      "r",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("rid", ValueType::kInt64)});
+  const auto make_row = [](int64_t id, int kind) {
+    if (kind < 0) return Row({Value(), Value(), Value(), Value(), Value(id)});
+    const TimestampValue ts{kind == 0 ? -1 : (kind == 1 ? -1 : 100),
+                            kind == 0 ? 0 : (kind == 1 ? 999'999'999 : 7), 0};
+    const TimestampValue dt{kind == 0 ? -2 : (kind == 1 ? -2 : 200),
+                            kind == 0 ? 5 : (kind == 1 ? 6 : 0), 0};
+    const int64_t tm = kind == 0 ? 0 : (kind == 1 ? kTimeMaxNanos : 42'000);
+    const IntervalValue iv{kind == 2 ? 1 : -1, kind == 0 ? 0 : 1,
+                           kind == 1 ? -99 : 0};
+    return Row({Value::Timestamp(ts), Value::Datetime(dt),
+                Value::TimeFromNanos(tm), Value::Interval(iv), Value(id)});
+  };
+  const std::vector<Row> left = {make_row(1, 0), make_row(2, 1),
+                                 make_row(3, -1), make_row(4, 2)};
+  const std::vector<Row> right = {make_row(10, 1), make_row(20, 0),
+                                  make_row(30, -1), make_row(40, 0)};
+
+  const auto run_join = [&](std::vector<slot_t> keys, JoinKind kind,
+                            bool null_safe, bool spill) {
+    TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+    OocHashJoinSpec spec;
+    spec.left_cols = keys;
+    spec.right_cols = keys;
+    spec.left_schema = l_schema;
+    spec.right_schema = r_schema;
+    spec.kind = kind;
+    spec.key_null_safe.assign(keys.size(), null_safe);
+    spec.build_left = false;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build = std::make_shared<OocHashBuildSink>(jctx, "Build");
+    PipelineGraph g;
+    g.output_schema = l_schema + r_schema;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Build",
+        .source = std::make_shared<RowVectorSource>(right),
+        .operators = {},
+        .sink = std::move(build),
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Probe",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            jctx, std::make_shared<RowVectorSource>(left),
+            std::vector<std::shared_ptr<PipelineOperator>>{}, "Probe"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    PipelineExecutor exec(nullptr, std::move(g));
+    std::vector<Row> out = DrainExecutor(&exec);
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess)
+        << exec.GetStatus().GetMessage();
+    if (spill) EXPECT_TRUE(jctx->spilled);
+    std::vector<std::pair<int64_t, int64_t>> pairs;
+    for (const Row& r : out) {
+      pairs.emplace_back(r[4].value.int_value,
+                         r[9].IsNull() ? -1 : r[9].value.int_value);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    return pairs;
+  };
+
+  using Pairs = std::vector<std::pair<int64_t, int64_t>>;
+  const Pairs expected_inner{{1, 20}, {1, 40}, {2, 10}};
+  const Pairs expected_left{{1, 20}, {1, 40}, {2, 10}, {3, -1}, {4, -1}};
+  const Pairs expected_null_safe{{1, 20}, {1, 40}, {2, 10}, {3, 30}};
+  for (bool spill : {false, true}) {
+    for (slot_t k = 0; k < 4; ++k) {
+      SCOPED_TRACE(::testing::Message() << "key=" << k << " spill=" << spill);
+      EXPECT_EQ(run_join({k}, JoinKind::kInner, false, spill), expected_inner);
+      EXPECT_EQ(run_join({k}, JoinKind::kLeftOuter, false, spill),
+                expected_left);
+      EXPECT_EQ(run_join({k}, JoinKind::kInner, true, spill),
+                expected_null_safe);
+    }
+    EXPECT_EQ(run_join({0, 1, 2, 3}, JoinKind::kInner, false, spill),
+              expected_inner);
+  }
+}
+
+TEST(PipelineP3bTest, NativeTemporalGroupAggSortDistinctSetOpInMemoryAndSpill) {
+  const Schema schema(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)});
+  const Value ts0 = Value::Timestamp({-1, 0, 0});
+  const Value ts1 = Value::Timestamp({-1, 500, 0});
+  const Value dt0 = Value::Datetime({0, 0, 0});
+  const Value dt1 = Value::Datetime({10, 1, 0});
+  const Value tm0 = Value::TimeFromNanos(100);
+  const Value tm1 = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value iv0 = Value::Interval({-1, 2, -3});
+  const Value iv1 = Value::Interval({-1, 2, 4});
+
+  const std::vector<Row> rows = {
+      Row({ts1, dt1, tm1, iv1}), Row({ts0, dt0, tm0, iv0}),
+      Row({ts1, dt1, tm1, iv1}), Row({Value(), Value(), Value(), Value()}),
+      Row({ts0, dt0, tm0, iv0}), Row({Value(), Value(), Value(), Value()}),
+  };
+  const auto sort_rows = [](std::vector<Row>& v) {
+    std::sort(v.begin(), v.end(), [](const Row& a, const Row& b) {
+      for (size_t c = 0; c < a.Count(); ++c) {
+        if (const int cmp = CompareForOrderBy(a[c], b[c]); cmp != 0)
+          return cmp < 0;
+      }
+      return false;
+    });
+  };
+
+  // Compact kTime GROUP BY + COUNT/MIN/MAX (2-worker Combine + forced spill).
+  const Schema tm_in(
+      "t", {Column("k", ValueType::kTime), Column("v", ValueType::kTime)});
+  const Schema tm_out(
+      "g", {Column("k", ValueType::kTime), Column("c", ValueType::kInt64),
+            Column("mn", ValueType::kTime), Column("mx", ValueType::kTime)});
+  for (bool spill : {false, true}) {
+    TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(
+        tm_in, {ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kCount,
+                                   ColumnValueExp("*")),
+            AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v"))},
+        tm_out);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    DataChunk c0(tm_in), c1(tm_in);
+    c0.Append(Row({tm0, Value::TimeFromNanos(500)}));
+    c0.Append(Row({tm0, Value::TimeFromNanos(100)}));
+    c0.Append(Row({Value(), Value()}));
+    c1.Append(Row({tm0, tm1}));
+    c1.Append(Row({tm1, Value::TimeFromNanos(0)}));
+    c1.Append(Row({Value(), Value::TimeFromNanos(7)}));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, c0));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 1, c1));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<Row> actual;
+    DataChunk batch;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, src->NextBatch(&ctx, &batch, 64));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r)
+        actual.push_back(batch.RowAt(r));
+      batch.Reset();
+    }
+    sort_rows(actual);
+    const std::vector<Row> expected = {
+        Row({Value(), Value(int64_t{2}), Value::TimeFromNanos(7),
+             Value::TimeFromNanos(7)}),
+        Row({tm0, Value(int64_t{3}), Value::TimeFromNanos(100), tm1}),
+        Row({tm1, Value(int64_t{1}), Value::TimeFromNanos(0),
+             Value::TimeFromNanos(0)}),
+    };
+    EXPECT_EQ(actual, expected) << "spill=" << spill;
+  }
+
+  // 4-type GROUP BY + COUNT(*), Sort, Distinct, and SetOp (in-mem & spill).
+  const Schema g_out(
+      "g",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("c", ValueType::kInt64)});
+  const std::vector<Row> other_rows = {
+      Row({ts0, dt0, tm0, iv0}),
+      Row({ts1, dt0, tm0, iv1}),
+  };
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "spill=" << spill);
+    TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+
+    Status st;
+    auto agg = std::make_shared<OocGroupAggSink>(
+        schema,
+        std::vector<Expression>{ColumnValueExp("ts"), ColumnValueExp("dt"),
+                                ColumnValueExp("tm"), ColumnValueExp("iv")},
+        std::vector<Expression>{AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("*"))},
+        g_out);
+    auto agg_rows = ExecuteSink(g_out, rows, agg, &st);
+    ASSERT_SUCCESS(st);
+    sort_rows(agg_rows);
+    EXPECT_EQ(agg_rows,
+              (std::vector<Row>{
+                  Row({Value(), Value(), Value(), Value(), Value(int64_t{2})}),
+                  Row({ts0, dt0, tm0, iv0, Value(int64_t{2})}),
+                  Row({ts1, dt1, tm1, iv1, Value(int64_t{2})}),
+              }));
+
+    auto sort_sink = std::make_shared<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{{.expression = ColumnValueExp("ts"),
+                                           .ascending = true,
+                                           .nulls_first = true,
+                                           .column_slot = 0}},
+        schema);
+    auto sorted = ExecuteSink(schema, rows, sort_sink, &st);
+    ASSERT_SUCCESS(st);
+    ASSERT_EQ(sorted.size(), 6U);
+    EXPECT_TRUE(sorted[0][0].IsNull());
+    EXPECT_EQ(sorted[2][0], ts0);
+    EXPECT_EQ(sorted[4][0], ts1);
+
+    auto dist = std::make_shared<OocDistinctSink>(schema);
+    auto dist_rows = ExecuteSink(schema, rows, dist, &st);
+    ASSERT_SUCCESS(st);
+    sort_rows(dist_rows);
+    EXPECT_EQ(dist_rows.size(), 3U);
+
+    // 1-col kTime DISTINCT exercises int_seen prefilter.
+    const Schema one_tm("t", {Column("tm", ValueType::kTime)});
+    auto tm_dist = std::make_shared<OocDistinctSink>(one_tm);
+    auto tm_dist_rows = ExecuteSink(
+        one_tm,
+        {Row({tm0}), Row({tm1}), Row({tm0}), Row({Value()}), Row({Value()})},
+        tm_dist, &st);
+    ASSERT_SUCCESS(st);
+    EXPECT_EQ(tm_dist_rows.size(), 3U);
+
+    auto run_setop = [&](SetOperationKind op, const Schema& sc,
+                         const std::vector<Row>& a, const std::vector<Row>& b) {
+      auto coord = std::make_shared<OocSetOpCoordinator>(
+          op, sc, std::vector<Schema>{sc, sc});
+      auto binding = std::make_shared<DeferredPipelineSource>("SetOut");
+      PipelineGraph g;
+      g.output_schema = sc;
+      g.stages.push_back(PipelineStage{
+          .id = 0,
+          .name = "L",
+          .source = std::make_shared<RowVectorSource>(a),
+          .operators = {},
+          .sink = std::make_shared<OocSetOpInputSink>(coord, 0, false, nullptr),
+          .output_binding = nullptr});
+      g.stages.push_back(PipelineStage{
+          .id = 1,
+          .name = "R",
+          .source = std::make_shared<RowVectorSource>(b),
+          .operators = {},
+          .sink = std::make_shared<OocSetOpInputSink>(coord, 1, true, nullptr),
+          .output_binding = binding});
+      g.stages.push_back(PipelineStage{.id = 2,
+                                       .name = "Root",
+                                       .source = binding,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+      PipelineExecutor exec(nullptr, std::move(g));
+      auto out = DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus(), Status::kSuccess)
+          << exec.GetStatus().GetMessage();
+      sort_rows(out);
+      return out;
+    };
+    EXPECT_EQ(
+        run_setop(SetOperationKind::kUnion, schema, rows, other_rows).size(),
+        4U);
+    EXPECT_EQ(run_setop(SetOperationKind::kIntersect, schema, rows, other_rows),
+              (std::vector<Row>{Row({ts0, dt0, tm0, iv0})}));
+    EXPECT_EQ(
+        run_setop(SetOperationKind::kExcept, schema, rows, other_rows).size(),
+        2U);
+    EXPECT_EQ(run_setop(SetOperationKind::kIntersect, one_tm,
+                        {Row({tm0}), Row({tm1}), Row({Value()})},
+                        {Row({tm1}), Row({Value()})}),
+              (std::vector<Row>{Row({Value()}), Row({tm1})}));
+  }
+}
+
+TEST(PipelineP3bTest, NativeTemporalWindowInMemoryAndForcedSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_temporal_win_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+  const Schema in_schema(
+      "t",
+      {Column("id", ValueType::kInt64), Column("iv", ValueType::kInterval),
+       Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime)});
+  const Schema out_schema(
+      "w",
+      {Column("id", ValueType::kInt64), Column("iv", ValueType::kInterval),
+       Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("rn", ValueType::kInt64),
+       Column("mn", ValueType::kTime), Column("mx", ValueType::kTime)});
+  const Value p0 = Value::Interval({0, 1, 0});
+  const Value p1 = Value::Interval({0, 1, 1});
+  const std::vector<Row> input = {
+      Row({Value(int64_t{1}), p0, Value::Timestamp({-1, 500, 0}),
+           Value::Datetime({0, 0, 0}), Value::TimeFromNanos(300)}),
+      Row({Value(int64_t{2}), p0, Value::Timestamp({-1, 100, 0}),
+           Value::Datetime({0, 0, 0}), Value::TimeFromNanos(900)}),
+      Row({Value(int64_t{3}), p0, Value::Timestamp({-1, 500, 0}),
+           Value::Datetime({0, 9, 0}), Value::TimeFromNanos(100)}),
+      Row({Value(int64_t{4}), p1, Value::Timestamp({0, 0, 0}),
+           Value::Datetime({0, 0, 0}), Value::TimeFromNanos(kTimeMaxNanos)}),
+  };
+
+  auto make_call = [](const char* fn, std::vector<Expression> args) {
+    auto c = std::make_shared<WindowFunctionCallExpression>();
+    c->function = fn;
+    c->args = std::move(args);
+    c->partition_by = {ColumnValueExp("iv")};
+    c->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("ts"), .ascending = true},
+        WindowOrderTerm{.expression = ColumnValueExp("dt"), .ascending = false},
+    };
+    return c;
+  };
+  const std::vector<NamedExpression> outputs = {
+      {"rn", make_call("ROW_NUMBER", {})},
+      {"mn", make_call("MIN", {ColumnValueExp("tm")})},
+      {"mx", make_call("MAX", {ColumnValueExp("tm")})},
+  };
+
+  std::vector<Row> in_mem;
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "spill=" << spill);
+    TestKnobsGuard knobs(spill ? (64ULL << 10) : 0, spill);
+    auto sink = std::make_shared<OocWindowSink>(
+        in_schema, out_schema, outputs, /*preserve_input_order=*/false,
+        /*spill_capable_plan=*/true, spill ? (64ULL << 10) : 0);
+    Status st;
+    auto actual = ExecuteSink(out_schema, input, sink, &st, nullptr, &ro);
+    ASSERT_SUCCESS(st);
+    if (spill) EXPECT_TRUE(sink->Spilled());
+    std::sort(actual.begin(), actual.end(), [](const Row& a, const Row& b) {
+      return a[0].value.int_value < b[0].value.int_value;
+    });
+    ASSERT_EQ(actual.size(), 4U);
+    // Partition p0 order: id=2 (ts=-1.100, tm=900), id=3 (ts=-1.500, dt=.9,
+    // tm=100), id=1 (ts=-1.500, dt=.0, tm=300).
+    EXPECT_EQ(actual[1][5], Value(int64_t{1}));
+    EXPECT_EQ(actual[1][6], Value::TimeFromNanos(900));
+    EXPECT_EQ(actual[2][5], Value(int64_t{2}));
+    EXPECT_EQ(actual[2][6], Value::TimeFromNanos(100));
+    EXPECT_EQ(actual[0][5], Value(int64_t{3}));
+    EXPECT_EQ(actual[0][6], Value::TimeFromNanos(100));
+    EXPECT_EQ(actual[0][7], Value::TimeFromNanos(900));
+    EXPECT_EQ(actual[3][5], Value(int64_t{1}));
+    EXPECT_EQ(actual[3][7], Value::TimeFromNanos(kTimeMaxNanos));
+    if (!spill) {
+      in_mem = actual;
+    } else {
+      EXPECT_EQ(actual, in_mem);
+    }
+  }
+
+  // Spilled RANGE frame with a native kInterval constant offset.
+  {
+    TestKnobsGuard knobs(64ULL << 10, /*always_spill=*/true);
+    const Schema d_in("d", {Column("d", ValueType::kDate)});
+    const Schema d_out("dw", {Column("d", ValueType::kDate),
+                              Column("cnt", ValueType::kInt64)});
+    auto cnt = std::make_shared<WindowFunctionCallExpression>();
+    cnt->function = "COUNT";
+    cnt->args = {ColumnValueExp("*")};
+    cnt->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("d"), .ascending = true}};
+    cnt->has_frame = true;
+    cnt->frame_unit = WindowFrameUnit::kRange;
+    cnt->frame_start = WindowFrameBound{
+        .type = WindowFrameBoundType::kOffsetPreceding,
+        .offset = ConstantValueExp(Value::Interval({0, 2, 0}))};
+    cnt->frame_end = WindowFrameBound{.type = WindowFrameBoundType::kCurrentRow,
+                                      .offset = nullptr};
+    auto sink = std::make_shared<OocWindowSink>(
+        d_in, d_out, std::vector<NamedExpression>{{"cnt", cnt}}, false, true,
+        64ULL << 10);
+    Status st;
+    auto actual = ExecuteSink(
+        d_out,
+        {Row({Value::DateFromDays(10)}), Row({Value::DateFromDays(11)}),
+         Row({Value::DateFromDays(15)})},
+        sink, &st, nullptr, &ro);
+    ASSERT_SUCCESS(st);
+    EXPECT_TRUE(sink->Spilled());
+    std::sort(actual.begin(), actual.end(), [](const Row& a, const Row& b) {
+      return a[0].DateDays() < b[0].DateDays();
+    });
+    ASSERT_EQ(actual.size(), 3U);
+    EXPECT_EQ(actual[0][1], Value(int64_t{1}));
+    EXPECT_EQ(actual[1][1], Value(int64_t{2}));
+    EXPECT_EQ(actual[2][1], Value(int64_t{1}));
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
