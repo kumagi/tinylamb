@@ -27,6 +27,18 @@ the fixture rebuild preclude attributing timing differences to the merge.
 At 1T / 8T the profiles recorded 15,291 / 15,224 selection JIT batches,
 99 / 99 projection JIT batches and zero spill bytes.
 
+### Rebased planner follow-up
+
+Repeated the same protocol and fixture at `64485261` (binary SHA-256 prefix
+`f933767f15e1`). All 22 results matched at each thread count. Selection JIT
+batches were 15,291 / 15,227 and projection JIT batches were 99 / 99, with
+zero spill bytes. The shared-host timing caveat still applies.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3647.15 | 3653.11 | 2117.37 | 1/22 | 1.972 | 1.677 | 3.696 | 2.133 |
+| 8 | 761.58 | 767.00 | 476.81 | 5/22 | 1.605 | 1.673 | 4.027 | 1.701 |
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
