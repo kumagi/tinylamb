@@ -5,12 +5,20 @@ JIT are fast paths only — never introduce divergent behavior.
 `differential_test.cpp` pins parity over operators × NULL combinations ×
 edge cases (div-by-zero, `INT64_MIN/-1`, overflow, type mismatch).
 
-Value-context nuance: `bytecode.cpp` deliberately drops 18 rules in `MakeValueRules`
-(`inner_join_not_null_inference` plus 17 boolean-identity / truthiness /
-neutral-constant rules, including `de_morgan` and `xor_to_or_and_not`) from the bytecode rewrite set. Those rules are sound only in predicate context; applying
-them to a value-producing expression would return a normalized boolean where
-the AST returns the original value. Excluding them is what keeps bytecode
-values identical to AST values — it is not a divergence from the reference.
+Value-context nuance: `ExpressionRewriter::TryRewrite` / `Rewrite` take
+`RewriteContext` (`kValue` default, or `kPredicate` where only `TRUE` vs
+`{FALSE, NULL}` is observed). `predicate_only` rules (boolean-identity /
+truthiness collapses, `inner_join_not_null_inference`,
+`like_match_all_to_is_not_null`, and predicate-only SARGable rules) only fire
+in `kPredicate`; polarity tracking preserves `kPredicate` across `OR` children,
+`AND` right child (and `AND` left child only when the right child is a
+non-throwing boolean so `NULL -> FALSE` cannot mask an RHS error), searched
+`CASE` `WHEN` conditions, and `Aggregate`/`Window` `WHERE` filters, and resets
+to `kValue` under `NOT`, `IS [NOT] NULL/TRUE/FALSE`, `XOR`, comparisons, `CASE`
+`THEN`/`ELSE`, and all other nodes. `bytecode.cpp` shares
+`ExpressionRuleSet::DefaultValueContext()` / `FilterValueContext()` directly
+(the manual `MakeValueRules` removal list is retired), keeping bytecode values
+identical to AST values.
 
 ## Key files
 

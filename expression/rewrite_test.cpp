@@ -309,20 +309,24 @@ TEST(ExpressionRewriteTest, BooleanIdentity) {
   Expression x = ColumnValueExp("x");
   EXPECT_EQ(rewriter
                 .Rewrite(BinaryExpressionExp(x, BinaryOperation::kAnd,
-                                             ConstantValueExp(Value(true))))
+                                             ConstantValueExp(Value(true))),
+                         RewriteContext::kPredicate)
                 ->Type(),
             TypeTag::kColumnValue);
   Expression rewritten_or = rewriter.Rewrite(
-      BinaryExpressionExp(x, BinaryOperation::kOr, ConstantValueExp(Value(1))));
+      BinaryExpressionExp(x, BinaryOperation::kOr, ConstantValueExp(Value(1))),
+      RewriteContext::kPredicate);
   ASSERT_EQ(rewritten_or->Type(), TypeTag::kConstantValue);
   EXPECT_EQ(rewritten_or->AsConstantValue().GetValue(), Value(true));
-  Expression rewritten_and = rewriter.Rewrite(BinaryExpressionExp(
-      x, BinaryOperation::kAnd, ConstantValueExp(Value(0))));
+  Expression rewritten_and = rewriter.Rewrite(
+      BinaryExpressionExp(x, BinaryOperation::kAnd, ConstantValueExp(Value(0))),
+      RewriteContext::kPredicate);
   ASSERT_EQ(rewritten_and->Type(), TypeTag::kConstantValue);
   EXPECT_EQ(rewritten_and->AsConstantValue().GetValue(), Value(false));
   EXPECT_EQ(rewriter
                 .Rewrite(BinaryExpressionExp(x, BinaryOperation::kOr,
-                                             ConstantValueExp(Value(false))))
+                                             ConstantValueExp(Value(false))),
+                         RewriteContext::kPredicate)
                 ->Type(),
             TypeTag::kColumnValue);
 }
@@ -445,11 +449,12 @@ TEST(ExpressionRewriteTest, DoubleNegationAndDeMorgan) {
   Expression y = ColumnValueExp("y");
   Expression double_not = UnaryExpressionExp(
       UnaryExpressionExp(x, UnaryOperation::kNot), UnaryOperation::kNot);
-  EXPECT_EQ(rewriter.Rewrite(double_not)->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(rewriter.Rewrite(double_not, RewriteContext::kPredicate)->Type(),
+            TypeTag::kColumnValue);
 
   Expression not_and = UnaryExpressionExp(
       BinaryExpressionExp(x, BinaryOperation::kAnd, y), UnaryOperation::kNot);
-  Expression rewritten = rewriter.Rewrite(not_and);
+  Expression rewritten = rewriter.Rewrite(not_and, RewriteContext::kPredicate);
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kOr);
   EXPECT_EQ(rewritten->AsBinaryExpression().Left()->Type(), TypeTag::kUnaryExp);
@@ -653,7 +658,7 @@ TEST(ExpressionRewriteTest, NotPushdownRewritesComparisons) {
   auto rewrite = [&schema](const Expression& expression) {
     ExpressionRewriter rewriter(ExpressionRuleSet::Default());
     rewriter.set_schema(&schema);
-    return rewriter.Rewrite(expression);
+    return rewriter.Rewrite(expression, RewriteContext::kPredicate);
   };
   Expression x = ColumnValueExp("x");
   Expression y = ColumnValueExp("y");
@@ -750,7 +755,7 @@ TEST(ExpressionRewriteTest, XorBooleanIdentity) {
   rewriter.set_schema(&schema);
 
   auto rewrite = [&](const Expression& expression) {
-    return rewriter.Rewrite(expression);
+    return rewriter.Rewrite(expression, RewriteContext::kPredicate);
   };
   Expression x = ColumnValueExp("x");
 
@@ -777,7 +782,8 @@ TEST(ExpressionRewriteTest, XorBooleanIdentityRefusesNonBooleanSurvivor) {
   // constant-only XOR is folded first — so use a non-constant arithmetic
   // expression (StaticallyNonBoolean via its operator) on both sides.
   auto rewrite = [](const Expression& expression) {
-    return ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+    return ExpressionRewriter(ExpressionRuleSet::Default())
+        .Rewrite(expression, RewriteContext::kPredicate);
   };
   Expression x = ColumnValueExp("x");
   Expression y = ColumnValueExp("y");
@@ -808,7 +814,7 @@ TEST(ExpressionRewriteTest, IdempotenceAndAbsorption) {
   auto rewrite = [&](const Expression& expression) {
     ExpressionRewriter rewriter(ExpressionRuleSet::Default());
     rewriter.set_schema(&bool_schema);
-    return rewriter.Rewrite(expression);
+    return rewriter.Rewrite(expression, RewriteContext::kPredicate);
   };
   Expression x = ColumnValueExp("x");
   Expression y = ColumnValueExp("y");
@@ -1798,8 +1804,8 @@ TEST(ExpressionRewriteTest, FactorCommonAndFromOr) {
   Expression expression = BinaryExpressionExp(
       BinaryExpressionExp(x, BinaryOperation::kAnd, y), BinaryOperation::kOr,
       BinaryExpressionExp(x, BinaryOperation::kAnd, z));
-  Expression rewritten =
-      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Expression rewritten = ExpressionRewriter(ExpressionRuleSet::Default())
+                             .Rewrite(expression, RewriteContext::kPredicate);
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kAnd);
 }
@@ -1811,8 +1817,8 @@ TEST(ExpressionRewriteTest, FactoringPreservesInvalidBooleanOperand) {
       BinaryExpressionExp(invalid, BinaryOperation::kAnd, yes),
       BinaryOperation::kOr, yes);
 
-  const auto result =
-      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(original);
+  const auto result = ExpressionRewriter(ExpressionRuleSet::Default())
+                          .Rewrite(original, RewriteContext::kPredicate);
 
   EXPECT_FALSE(result->TryEvaluate(Row{}, Schema{}).HasValue());
 }
@@ -2334,7 +2340,7 @@ TEST(ExpressionRewriteTest, InnerJoinNotNullInference) {
       BinaryOperation::kAnd,
       BinaryExpressionExp(a, BinaryOperation::kGreaterThan,
                           ConstantValueExp(Value(int64_t{10}))));
-  Expression rewritten = rewriter.Rewrite(eq);
+  Expression rewritten = rewriter.Rewrite(eq, RewriteContext::kPredicate);
   std::vector<Expression> conjuncts = SplitConjuncts(rewritten);
   EXPECT_GE(conjuncts.size(), 4);
 
@@ -2370,8 +2376,8 @@ TEST(ExpressionRewriteTest, InnerJoinNotNullInferenceRefusesVolatileOperands) {
       BinaryOperation::kAnd,
       BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kGreaterThan,
                           ConstantValueExp(Value(int64_t{10}))));
-  Expression rewritten =
-      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(expression);
+  Expression rewritten = ExpressionRewriter(ExpressionRuleSet::Default())
+                             .Rewrite(expression, RewriteContext::kPredicate);
   for (const Expression& conjunct : SplitConjuncts(rewritten)) {
     EXPECT_FALSE(conjunct->Type() == TypeTag::kUnaryExp &&
                  conjunct->AsUnaryExpression().Op() ==
@@ -2399,8 +2405,8 @@ TEST(ExpressionRewriteTest, NotNullInferenceIdempotentAndRootScoped) {
       BinaryExpressionExp(k, BinaryOperation::kGreaterThan,
                           ConstantValueExp(Value(int64_t{5}))));
 
-  Expression once = rewriter.Rewrite(input);
-  Expression twice = rewriter.Rewrite(once);
+  Expression once = rewriter.Rewrite(input, RewriteContext::kPredicate);
+  Expression twice = rewriter.Rewrite(once, RewriteContext::kPredicate);
   EXPECT_EQ(once->ToString(), twice->ToString());
 
   int not_null_count = 0;
@@ -2828,18 +2834,22 @@ TEST(ExpressionRewriteTest, BooleanFilterPullup) {
             Column("c", ValueType::kInt64)});
   ExpressionRewriter typed_rewriter(ExpressionRuleSet::Default());
   typed_rewriter.set_schema(&int_schema);
-  Expression rewritten = typed_rewriter.Rewrite(disj);
+  Expression rewritten =
+      typed_rewriter.Rewrite(disj, RewriteContext::kPredicate);
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kAnd);
   // Without a schema, a = 1 cannot be proven non-throwing (fail-closed).
-  EXPECT_EQ(rewriter.Rewrite(disj)->AsBinaryExpression().Op(),
+  EXPECT_EQ(rewriter.Rewrite(disj, RewriteContext::kPredicate)
+                ->AsBinaryExpression()
+                .Op(),
             BinaryOperation::kOr);
 
   // Absorption: (a = 1 AND b = 2) OR (a = 1) -> a = 1
   Expression absorb = BinaryExpressionExp(
       BinaryExpressionExp(a_eq_1, BinaryOperation::kAnd, b_eq_2),
       BinaryOperation::kOr, a_eq_1);
-  Expression rewritten_absorb = rewriter.Rewrite(absorb);
+  Expression rewritten_absorb =
+      rewriter.Rewrite(absorb, RewriteContext::kPredicate);
   ASSERT_EQ(rewritten_absorb->Type(), TypeTag::kBinaryExp);
   // The discarded b comparison can raise for an untyped STRING column.
   const Schema mixed(
@@ -3347,8 +3357,10 @@ TEST(ExpressionRewriteTest, CanonicalizeBooleanComplementsFalseComparison) {
 
   const Expression or_expr = BinaryExpressionExp(
       ColumnValueExp("a"), BinaryOperation::kOr, ColumnValueExp("b"));
-  const Expression rewritten = rewriter.Rewrite(BinaryExpressionExp(
-      or_expr, BinaryOperation::kEquals, ConstantValueExp(Value(0))));
+  const Expression rewritten =
+      rewriter.Rewrite(BinaryExpressionExp(or_expr, BinaryOperation::kEquals,
+                                           ConstantValueExp(Value(0))),
+                       RewriteContext::kPredicate);
   // = FALSE complements (NOT (a OR b)), and De Morgan then pushes the NOT
   // to (NOT a) AND (NOT b). Either shape proves the comparison folded.
   ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
@@ -4305,7 +4317,8 @@ TEST(ExpressionRewriteTest, SchemaBoundMatchingUsesAsciiCaseFolding) {
   ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   rewriter.set_schema(&schema);
 
-  const Expression rewritten = rewriter.Rewrite(expr);
+  const Expression rewritten =
+      rewriter.Rewrite(expr, RewriteContext::kPredicate);
 
   ASSERT_EQ(rewritten->Type(), TypeTag::kConstantValue);
   EXPECT_EQ(rewritten->AsConstantValue().GetValue(), Value(false));
@@ -4353,18 +4366,25 @@ TEST(ExpressionRewriteTest, StaticallyNonBooleanRejectsNonBoolInt64Columns) {
   const Expression b = ColumnValueExp("b");
 
   const Expression i_and_i =
-      rewriter.Rewrite(BinaryExpressionExp(i, BinaryOperation::kAnd, i));
-  const Expression not_not_i = rewriter.Rewrite(UnaryExpressionExp(
-      UnaryExpressionExp(i, UnaryOperation::kNot), UnaryOperation::kNot));
-  const Expression i_and_true = rewriter.Rewrite(BinaryExpressionExp(
-      i, BinaryOperation::kAnd, ConstantValueExp(Value(1))));
-  const Expression i_xor_false = rewriter.Rewrite(BinaryExpressionExp(
-      i, BinaryOperation::kXor, ConstantValueExp(Value(0))));
+      rewriter.Rewrite(BinaryExpressionExp(i, BinaryOperation::kAnd, i),
+                       RewriteContext::kPredicate);
+  const Expression not_not_i = rewriter.Rewrite(
+      UnaryExpressionExp(UnaryExpressionExp(i, UnaryOperation::kNot),
+                         UnaryOperation::kNot),
+      RewriteContext::kPredicate);
+  const Expression i_and_true = rewriter.Rewrite(
+      BinaryExpressionExp(i, BinaryOperation::kAnd, ConstantValueExp(Value(1))),
+      RewriteContext::kPredicate);
+  const Expression i_xor_false = rewriter.Rewrite(
+      BinaryExpressionExp(i, BinaryOperation::kXor, ConstantValueExp(Value(0))),
+      RewriteContext::kPredicate);
   const Expression coal = FunctionCallExp("coalesce", {i, i});
   const Expression coal_and_coal =
-      rewriter.Rewrite(BinaryExpressionExp(coal, BinaryOperation::kAnd, coal));
+      rewriter.Rewrite(BinaryExpressionExp(coal, BinaryOperation::kAnd, coal),
+                       RewriteContext::kPredicate);
   const Expression b_and_b =
-      rewriter.Rewrite(BinaryExpressionExp(b, BinaryOperation::kAnd, b));
+      rewriter.Rewrite(BinaryExpressionExp(b, BinaryOperation::kAnd, b),
+                       RewriteContext::kPredicate);
 
   EXPECT_EQ(i_and_i->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(not_not_i->Type(), TypeTag::kUnaryExp);
@@ -4467,7 +4487,8 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   const Expression like_all = BinaryExpressionExp(
       ColumnValueExp(ColumnName("t", "s")), BinaryOperation::kLike,
       ConstantValueExp(Value(std::string("%"))));
-  const Expression pred_rw = rewriter.Rewrite(like_all);
+  const Expression pred_rw =
+      rewriter.Rewrite(like_all, RewriteContext::kPredicate);
   ASSERT_EQ(pred_rw->Type(), TypeTag::kUnaryExp);
   EXPECT_EQ(pred_rw->AsUnaryExpression().Op(), UnaryOperation::kIsNotNull);
 
@@ -5198,6 +5219,135 @@ TEST(ExpressionRewriteTest, RuleSetOpSubIndexAndZeroAllocBindings) {
   EXPECT_FALSE(bindings.contains("k2"));
   EXPECT_FALSE(bindings.contains("k11"));
   EXPECT_TRUE(bindings.contains("k1"));
+}
+
+TEST(ExpressionRewriteTest, RewriteContextPolarityTracking) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kInt64),
+            Column("x", ValueType::kInt64)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression like_all =
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
+                          ConstantValueExp(Value("%")));
+  const Expression b_eq_1 =
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  const Expression div_eq = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide, ColumnValueExp("x")),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+
+  // Default kValue preserves 3VL NULL on LIKE '%'.
+  EXPECT_EQ(rw.Rewrite(like_all)->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rw.Rewrite(like_all, RewriteContext::kPredicate)->Type(),
+            TypeTag::kUnaryExp);
+
+  // Nested inside AND (safe RHS) and OR in kPredicate -> fires.
+  const Expression and_safe =
+      rw.Rewrite(BinaryExpressionExp(like_all, BinaryOperation::kAnd, b_eq_1),
+                 RewriteContext::kPredicate);
+  ASSERT_EQ(and_safe->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(and_safe->AsBinaryExpression().Left()->Type(), TypeTag::kUnaryExp);
+  const Expression or_safe =
+      rw.Rewrite(BinaryExpressionExp(like_all, BinaryOperation::kOr, div_eq),
+                 RewriteContext::kPredicate);
+  ASSERT_EQ(or_safe->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(or_safe->AsBinaryExpression().Left()->Type(), TypeTag::kUnaryExp);
+
+  // Left of AND with throwing RHS stays kValue (NULL AND 1/0 must still throw).
+  const Expression and_throw =
+      BinaryExpressionExp(like_all, BinaryOperation::kAnd, div_eq);
+  const Expression and_throw_rw =
+      rw.Rewrite(and_throw, RewriteContext::kPredicate);
+  ASSERT_EQ(and_throw_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(and_throw_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kBinaryExp);
+  const Row null_zero({Value(), Value(int64_t{1}), Value(int64_t{0})});
+  EXPECT_FALSE(and_throw->TryEvaluate(null_zero, schema).HasValue());
+  EXPECT_FALSE(and_throw_rw->TryEvaluate(null_zero, schema).HasValue());
+
+  // Right of AND keeps kPredicate even if LHS can throw.
+  const Expression and_rhs =
+      rw.Rewrite(BinaryExpressionExp(div_eq, BinaryOperation::kAnd, like_all),
+                 RewriteContext::kPredicate);
+  EXPECT_EQ(and_rhs->AsBinaryExpression().Right()->Type(), TypeTag::kUnaryExp);
+
+  // NOT, IS NULL, IS TRUE, XOR, comparison, and CASE THEN/ELSE reset to kValue.
+  const Expression not_like =
+      rw.Rewrite(UnaryExpressionExp(like_all, UnaryOperation::kNot),
+                 RewriteContext::kPredicate);
+  const auto not_like_null = not_like->TryEvaluate(null_zero, schema);
+  ASSERT_TRUE(not_like_null.HasValue());
+  EXPECT_TRUE(not_like_null.Value().IsNull());
+
+  const Expression is_null =
+      rw.Rewrite(UnaryExpressionExp(like_all, UnaryOperation::kIsNull),
+                 RewriteContext::kPredicate);
+  ASSERT_EQ(is_null->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(is_null->AsUnaryExpression().Child()->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(is_null->TryEvaluate(null_zero, schema).Value(), Value(true));
+
+  const Expression is_true =
+      rw.Rewrite(UnaryExpressionExp(like_all, UnaryOperation::kIsTrue),
+                 RewriteContext::kPredicate);
+  EXPECT_EQ(is_true->AsUnaryExpression().Child()->Type(), TypeTag::kBinaryExp);
+
+  const Expression xor_expr =
+      rw.Rewrite(BinaryExpressionExp(like_all, BinaryOperation::kXor, b_eq_1),
+                 RewriteContext::kPredicate);
+  EXPECT_TRUE(xor_expr->TryEvaluate(null_zero, schema).Value().IsNull());
+
+  const Expression cmp_expr = rw.Rewrite(
+      BinaryExpressionExp(like_all, BinaryOperation::kEquals, b_eq_1),
+      RewriteContext::kPredicate);
+  EXPECT_EQ(cmp_expr->AsBinaryExpression().Left()->Type(), TypeTag::kBinaryExp);
+
+  // CASE WHEN is kPredicate; THEN and ELSE are kValue.
+  const Expression case_expr =
+      rw.Rewrite(CaseExpressionExp({{like_all, like_all}}, like_all),
+                 RewriteContext::kValue);
+  ASSERT_EQ(case_expr->Type(), TypeTag::kBinaryExp);
+  const Expression case_diff =
+      rw.Rewrite(CaseExpressionExp({{like_all, like_all}},
+                                   ConstantValueExp(Value(int64_t{0}))),
+                 RewriteContext::kValue);
+  ASSERT_EQ(case_diff->Type(), TypeTag::kCaseExp);
+  EXPECT_EQ(case_diff->AsCaseExpression().when_clauses_[0].first->Type(),
+            TypeTag::kUnaryExp);
+  EXPECT_EQ(case_diff->AsCaseExpression().when_clauses_[0].second->Type(),
+            TypeTag::kBinaryExp);
+
+  // Aggregate WHERE filter is kPredicate; HAVING MAX/MIN expression is kValue.
+  auto agg = std::make_shared<AggregateExpression>(AggregationType::kStringAgg,
+                                                   ColumnValueExp("s"), false);
+  agg->SetSecondaryArg(ConstantValueExp(Value(",")));
+  agg->SetWhereFilter(like_all);
+  agg->SetHaving(AggregateHavingModifier::kMax, like_all);
+  const Expression agg_rw = rw.Rewrite(agg, RewriteContext::kValue);
+  ASSERT_EQ(agg_rw->Type(), TypeTag::kAggregateExp);
+  EXPECT_EQ(agg_rw->AsAggregateExpression().WhereFilter()->Type(),
+            TypeTag::kUnaryExp);
+  EXPECT_EQ(agg_rw->AsAggregateExpression().HavingCondition()->Type(),
+            TypeTag::kBinaryExp);
+
+  // Window where_filter is kPredicate; args stay kValue.
+  auto win = std::make_shared<WindowFunctionCallExpression>();
+  win->function = "count";
+  win->args = {like_all};
+  win->where_filter = like_all;
+  const Expression win_rw = rw.Rewrite(win, RewriteContext::kValue);
+  ASSERT_EQ(win_rw->Type(), TypeTag::kWindowFunctionExp);
+  EXPECT_EQ(win_rw->AsWindowFunctionCallExpression().args[0]->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(win_rw->AsWindowFunctionCallExpression().where_filter->Type(),
+            TypeTag::kUnaryExp);
+
+  // DefaultValueContext excludes all predicate_only rules.
+  for (const ExpressionRule& r :
+       ExpressionRuleSet::DefaultValueContext().Rules()) {
+    EXPECT_FALSE(r.predicate_only()) << r.Name();
+  }
 }
 
 }  // namespace tinylamb

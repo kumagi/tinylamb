@@ -223,6 +223,12 @@ bool ContainsNotOfOrderedDoubleComparison(const Expression& expression,
                                           const Schema& schema);
 const ExpressionRuleSet& NotComparisonFreeRules();
 
+// Controls whether predicate-only (TRUE-vs-{FALSE,NULL}) rules may fire.
+enum class RewriteContext : uint8_t {
+  kValue,      // SELECT / ORDER BY / GROUP BY / args: exact type & 3VL.
+  kPredicate,  // WHERE / ON / HAVING / CASE WHEN / FILTER: only TRUE observed.
+};
+
 class ExpressionRewriter {
  public:
   explicit ExpressionRewriter(const ExpressionRuleSet& rules)
@@ -232,16 +238,21 @@ class ExpressionRewriter {
   void set_schema(const Schema* schema) { schema_ = schema; }
 
   // Core rewriting with StatusOr propagation. Rewrite/RewriteOnce are the
-  // throwing wrappers.
+  // throwing wrappers. Defaults to kValue; filter callers pass kPredicate.
   [[nodiscard]] StatusOr<Expression> TryRewrite(
-      const Expression& expression) const;
+      const Expression& expression,
+      RewriteContext context = RewriteContext::kValue) const;
   [[nodiscard]] StatusOr<Expression> TryRewriteOnce(
-      const Expression& expression, size_t depth) const;
-  [[nodiscard]] Expression Rewrite(const Expression& expression) const;
+      const Expression& expression, size_t depth,
+      RewriteContext context = RewriteContext::kValue) const;
+  [[nodiscard]] Expression Rewrite(
+      const Expression& expression,
+      RewriteContext context = RewriteContext::kValue) const;
 
  private:
   [[nodiscard]] Expression RewriteOnce(const Expression& expression,
-                                       size_t depth) const;
+                                       size_t depth,
+                                       RewriteContext context) const;
   const ExpressionRuleSet* rules_;
   size_t pass_limit_ = 0;
   const Schema* schema_ = nullptr;

@@ -1059,15 +1059,21 @@ bool HasUnsigned(const E& expr, const Schema& schema) {  // NOLINT
   }
 }
 bool MayUnsigned(const E& e) { return HasUnsigned(e, CurS()); }
+bool SideCanBeDouble(const E& side, const Schema& schema);
 E KeepNumId(const E& input, const E& identity, BO op) {
   if (!IsNum(input) || MayUnsigned(input)) {
     return {};
   }
   const bool add = op == BO::kAdd;
-  return AsI64C(identity)         ? ((add && !NotDbl(input)) ? E{} : input)
-         : IsI64(input)           ? CastExp(input, "FLOAT64")
-         : (!add && IsDbl(input)) ? input
-                                  : E{};
+  if (AsI64C(identity)) {
+    // Reject `x + 0` when `x` may be DOUBLE (-0.0 + 0.0 == +0.0).
+    return (add && (!NotDbl(input) || SideCanBeDouble(input, CurS()))) ? E{}
+                                                                       : input;
+  }
+  if (IsI64(input) && !SideCanBeDouble(input, CurS())) {
+    return CastExp(input, "FLOAT64");
+  }
+  return (!add && IsDbl(input)) ? input : E{};
 }
 bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
   if (!expr) {
@@ -3238,8 +3244,10 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
           pred_only);
     };
     const auto ab_f = [&](const char* n, ExpressionPattern p,
-                          E (*fn)(const EB&)) {
-      add(n, std::move(p), [fn](const E&, const EB& b) { return fn(b); });
+                          E (*fn)(const EB&), bool pred_only = false) {
+      add(
+          n, std::move(p), [fn](const E&, const EB& b) { return fn(b); }, false,
+          pred_only);
     };
     const auto ab = [&](const char* c = "") {
       return AnyBinary(Any("left"), Any("right"), c);
@@ -3287,7 +3295,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
       ab_f(nm,
            rev ? Binary(o, std::move(in), Any("x"))
                : Binary(o, Any("x"), std::move(in)),
-           R_Absorb);
+           R_Absorb, true);
     };
     a1("fold_binary", AnyBinary(Is(TT::kConstantValue), Is(TT::kConstantValue)),
        R_FoldClosed);
@@ -3300,18 +3308,19 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
                  BO::kLessThanEquals, BO::kGreaterThan,
                  BO::kGreaterThanEquals}),
         R_CanonCmp);
-    add("boolean_identity", bops_lr({BO::kAnd, BO::kOr}), R_BoolId);
-    ab_f("double_negation", u2(UO::kNot), R_DblNot);
-    ab_f("de_morgan", n_(ab("binary")), R_DeMorgan);
+    add("boolean_identity", bops_lr({BO::kAnd, BO::kOr}), R_BoolId, false,
+        true);
+    ab_f("double_negation", u2(UO::kNot), R_DblNot, true);
+    ab_f("de_morgan", n_(ab("binary")), R_DeMorgan, true);
     a1("simplify_case", Is(TT::kCaseExp), R_SimpCase);
     ab_f("not_comparison", n_(ab("binary")), R_NotCmp);
     ab_f("not_like", n_(lr(BO::kLike)), NotBin<BO::kNotLike>);
     ab_f("not_not_like", n_(lr(BO::kNotLike)), NotBin<BO::kLike>);
     ab_f("not_is_null", n_(un(UO::kIsNull)), NotUn<UO::kIsNotNull>);
     ab_f("not_is_not_null", n_(un(UO::kIsNotNull)), NotUn<UO::kIsNull>);
-    ab_f("xor_boolean_identity", lr(BO::kXor), R_XorId);
-    ab_f("and_idempotent", Binary(BO::kAnd, Any("x"), Any("x")), R_Idemp);
-    ab_f("or_idempotent", Binary(BO::kOr, Any("x"), Any("x")), R_Idemp);
+    ab_f("xor_boolean_identity", lr(BO::kXor), R_XorId, true);
+    ab_f("and_idempotent", Binary(BO::kAnd, Any("x"), Any("x")), R_Idemp, true);
+    ab_f("or_idempotent", Binary(BO::kOr, Any("x"), Any("x")), R_Idemp, true);
     absorb("absorption_and", BO::kAnd, BO::kOr, false);
     absorb("absorption_and_reversed", BO::kAnd, BO::kOr, true);
     absorb("absorption_or", BO::kOr, BO::kAnd, false);
@@ -3338,7 +3347,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     ab_f("reassociate_subtract_add_constants", re(true, false),
          Re_<true, false>);
     a1("collapse_nested_identical_cast", Is(TT::kCastExp), ColCast<false>);
-    a1("factor_or_common_and", bops({BO::kOr}), R_FactorAnd);
+    a1("factor_or_common_and", bops({BO::kOr}), R_FactorAnd, false, true);
     ab_f("reassociate_add_subtract_constants", re(false, true),
          Re_<false, true>);
     a1("nullif_to_case", fn(), R_NullifCase);
@@ -3349,7 +3358,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     ab_f("not_in_null_semantics", n_(Is(TT::kInExp, "in")), R_NotInNull);
     a1("concat_flatten", fn(), R_FlatFn<false>);
     a1("array_flatten_optimization", fn(), R_ArrFlat);
-    ab_f("xor_to_or_and_not", lr(BO::kXor), R_XorExp);
+    ab_f("xor_to_or_and_not", lr(BO::kXor), R_XorExp, true);
     add("boolean_eq_true_false_three_valued", bops_lr({BO::kEquals}), R_BoolEq);
     a1("coalesce_and_nullif_simplification", fn(), R_CoalNullif);
     a1("datetime_and_string_fold_extent", fn(), R_StrFold);
@@ -3378,7 +3387,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("inner_join_not_null_inference", bops({BO::kAnd}), R_InnerJoinNN, true,
        true);
     a1("like_match_all_to_is_not_null",
-       Binary(BO::kLike, Any(), Is(TT::kConstantValue)), R_LikeMatchAll, true,
+       Binary(BO::kLike, Any(), Is(TT::kConstantValue)), R_LikeMatchAll, false,
        true);
     a1("is_distinct_from_simplify",
        bops({BO::kIsDistinctFrom, BO::kIsNotDistinctFrom}),
@@ -3406,12 +3415,69 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
   return rules;
 }
 
-StatusOr<Expression> ExpressionRewriter::TryRewrite(const E& expression) const {
+namespace {
+RewriteContext ChildRewriteContext(const E& parent, size_t child_idx,
+                                   RewriteContext parent_ctx) {
+  switch (parent->Type()) {
+    case TT::kBinaryExp: {
+      if (parent_ctx != RewriteContext::kPredicate) {
+        return RewriteContext::kValue;
+      }
+      const auto& bin = AsBin(parent);
+      if (bin.Op() == BO::kOr) {
+        return RewriteContext::kPredicate;
+      }
+      if (bin.Op() == BO::kAnd) {
+        // Collapsing NULL -> FALSE on the left of AND could short-circuit away
+        // a throwing or non-boolean RHS (NULL AND err == err, FALSE AND err ==
+        // FALSE), so only propagate kPredicate left when RHS cannot throw.
+        return (child_idx == 1 || SafeBooleanOperand(bin.Right()))
+                   ? RewriteContext::kPredicate
+                   : RewriteContext::kValue;
+      }
+      return RewriteContext::kValue;
+    }
+    case TT::kCaseExp: {
+      const size_t when_end = AsCase(parent).when_clauses_.size() * 2;
+      return (child_idx < when_end && (child_idx % 2) == 0)
+                 ? RewriteContext::kPredicate
+                 : RewriteContext::kValue;
+    }
+    case TT::kAggregateExp: {
+      const auto& a = AsAgg(parent);
+      if (!a.HasWhereFilter()) {
+        return RewriteContext::kValue;
+      }
+      size_t where_idx = 1U + (a.SecondaryArg() ? 1U : 0U);
+      for (const E& e : a.TrailingArgs()) {
+        if (e) {
+          ++where_idx;
+        }
+      }
+      return child_idx == where_idx ? RewriteContext::kPredicate
+                                    : RewriteContext::kValue;
+    }
+    case TT::kWindowFunctionExp: {
+      const auto& w = AsWin(parent);
+      return (w.where_filter && child_idx == w.args.size())
+                 ? RewriteContext::kPredicate
+                 : RewriteContext::kValue;
+    }
+    default:
+      // NOT, IS [NOT] NULL/TRUE/FALSE, comparisons, XOR, IN, CAST, function
+      // arguments, and all other nodes reset to kValue.
+      return RewriteContext::kValue;
+  }
+}
+}  // namespace
+
+StatusOr<Expression> ExpressionRewriter::TryRewrite(
+    const E& expression, RewriteContext context) const {
   const ScopedActiveRewriteSchema schema_scope(schema_);
   Expression current = expression;
   const size_t pass_limit = pass_limit_ == 0 ? 32 : pass_limit_;
   for (size_t pass = 0; pass < pass_limit; ++pass) {
-    ASSIGN_OR_RETURN(Expression, next, TryRewriteOnce(current, 0));
+    ASSIGN_OR_RETURN(Expression, next, TryRewriteOnce(current, 0, context));
     if (Same(current, next)) {
       return next;
     }
@@ -3427,16 +3493,19 @@ StatusOr<Expression> ExpressionRewriter::TryRewrite(const E& expression) const {
   }
   return current;
 }
-Expression ExpressionRewriter::Rewrite(const E& expression) const {
-  return ExcShimUnwrap(TryRewrite(expression), "ExpressionRewriter::Rewrite");
+Expression ExpressionRewriter::Rewrite(const E& expression,
+                                       RewriteContext context) const {
+  return ExcShimUnwrap(TryRewrite(expression, context),
+                       "ExpressionRewriter::Rewrite");
 }
-Expression ExpressionRewriter::RewriteOnce(const E& expression,
-                                           size_t depth) const {
-  return ExcShimUnwrap(TryRewriteOnce(expression, depth),
+Expression ExpressionRewriter::RewriteOnce(const E& expression, size_t depth,
+                                           RewriteContext context) const {
+  return ExcShimUnwrap(TryRewriteOnce(expression, depth, context),
                        "ExpressionRewriter::RewriteOnce");
 }
 StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
-    const E& expression, size_t depth) const {  // NOLINT
+    const E& expression, size_t depth,
+    RewriteContext context) const {  // NOLINT
   if (!expression) {
     return Expression{nullptr};
   }
@@ -3444,8 +3513,11 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
     return StatusError(StatusCode::kInvalidArgument, "expression too deep");
   }
   Status err = Status::kSuccess;
+  size_t child_idx = 0;
   std::optional<E> mapped = MapKids(expression, [&](const E& ch) {
-    auto r = TryRewriteOnce(ch, depth + 1);
+    const RewriteContext child_ctx =
+        ChildRewriteContext(expression, child_idx++, context);
+    auto r = TryRewriteOnce(ch, depth + 1, child_ctx);
     if (!r.HasValue()) {
       err = r.GetStatus();
       return std::optional<E>{};
@@ -3463,6 +3535,9 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
   for (const size_t idx : rules_->CandidateIndices(current)) {
     const ExpressionRule& rule = rules_vec[idx];
     if (rule.root_only() && depth != 0) {
+      continue;
+    }
+    if (rule.predicate_only() && context != RewriteContext::kPredicate) {
       continue;
     }
     if (E replacement = rule.Apply(current)) {

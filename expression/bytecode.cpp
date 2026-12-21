@@ -110,31 +110,13 @@ VT NodeValueType(const Expression& expr, const Schema& schema) {
   return ValueTypeFor(expr->ResultType(schema));
 }
 
-ExpressionRuleSet MakeValueRules(const ExpressionRuleSet& base_rules) {
-  ExpressionRuleSet rules = base_rules.FilterValueContext();
-  // Keep truthiness collapses and neutral-constant identities disabled in value
-  // context to preserve AST bool normalization and mixed INT64<->DOUBLE types.
-  for (const char* name :
-       {"boolean_identity", "double_negation", "de_morgan",
-        "xor_boolean_identity", "xor_to_or_and_not", "and_idempotent",
-        "or_idempotent", "absorption_and", "absorption_or",
-        "absorption_and_reversed", "absorption_or_reversed",
-        "factor_or_common_and", "identity_add_zero", "identity_subtract_zero",
-        "identity_multiply_one", "identity_divide_one"}) {
-    rules.Remove(name);
-  }
-  return rules;
-}
-
 const ExpressionRuleSet& DefaultValueRules() {
-  static const ExpressionRuleSet rules =
-      MakeValueRules(ExpressionRuleSet::Default());
-  return rules;
+  return ExpressionRuleSet::DefaultValueContext();
 }
 
 const ExpressionRuleSet& NotComparisonValueRules() {
   static const ExpressionRuleSet rules =
-      MakeValueRules(NotComparisonFreeRules());
+      NotComparisonFreeRules().FilterValueContext();
   return rules;
 }
 
