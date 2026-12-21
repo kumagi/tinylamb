@@ -1,6 +1,6 @@
 # 79. LambIR 実装ロードマップ
 
-**現在地は Wave 1 の共有解析と書き換え基盤。** Wave 0 の整数 AVG を統合し、形式検証ゲートと LLVM IR 採取を先行して整備した。速度比較・調整は実装の後に回す。W0.4 の測定項目を残し、独立に進められる実装と正しさの検証を優先する。
+**現在地は統合 Wave A（Step 0）完了（`56b4afab`）・Wave B（Step 1: IR/型基盤 `U3`＋統計 v8/CE）進行中。** 2026-12-21 の Wave A 静穏時ペア A/B と LLVM 23.1.6 IR 実測（§2.1）を受け、[77](77-optimization-rules.md) を 48 規則から 86 原子規則へ改訂し、W2.2 の残余 152 組込み関数の個別移植を一時停止して Step 0–2（IR 品質・脱 postorder・融合/明示 SIMD）を前倒しした（§3.1）。Wave A で検出された 3 件の実性能課題（OR 包絡押し下げの走査フィルタ退行、TPC-DS `q4`/`q11`/`q74` 温間 `plan_ms`、式 JIT ベンチの `O3→O2` トレードオフ）は後続で原因修正中。なお `koguma` はオフラインかつ DuckDB 未導入のため、W0.4 の無負荷 DuckDB 12 スイート比較は引き続き別ホスト残課題（§5）として未完のまま分離する。
 
 実装順と進捗はこの文書で管理する。[73](73-execution-contract.md) は現行の実行契約、[74](74-lambir.md) は全体設計と P 番号別の受入条件、[75](75-distributed.md) は分散設計、[76](76-lambir-proposal.md) は単機 OOC・HTAP の提案記録。[77](77-optimization-rules.md) に適用条件、[78](78-verification.md) に検証方法を置く。旧四段階の順序は以下の六つの Wave に置き換える。
 
@@ -24,6 +24,83 @@
 
 [74 §10](74-lambir.md) の P0a〜P6 の進捗を引き継ぐ。既存の入力検証・編集、順序伝播、状態公開、圧縮入力、ステージ JIT は再利用する。JIT ステージ数から式の完全対応は判定できない。`batch_expression.cpp` のコンパイル、述語・リテラルを含む通常実行の残存経路を W2 で追う。
 
+### 2.1 Wave A（Step 0）実測記録（2026-12-21、`539194fc0` → `56b4afab`）
+
+オフラインホスト `koguma`（48C Intel Xeon @ 2.60 GHz、JIT `target-cpu="icelake-server"`、117.91 GiB RAM）で、同一ツールチェーン（`RelWithDebInfo`、Ninja、`clang-23` 23.1.6、`LLVM 23.1.6`、`ld.bfd`、`TINYLAMB_ALLOCATOR=system`、`TINYLAMB_ENABLE_PAX_AVX2=ON`）により `539194fc0` と `56b4afab`（87 コミット）を静穏時にペア比較した。詳細ログは [BenchmarkHistory.md](../../BenchmarkHistory.md) の 2026-12-21 Wave A 記録と対になる。
+
+#### 正しさ・静的ゲート
+
+- **7 静的 lint（`56b4afab`）**: 7/7 終了コード 0 — `scripts/check_layering.py`（13/13）、`scripts/check_ooc_invariants.py --strict-stale`（10 箇所 / 6 エントリ）、`scripts/check_perf_antipatterns.py --strict-stale`（20 / 11）、`scripts/check_code_budget.py --strict-stale`（凍結 1 ファイル、17/17 行）、`scripts/check_docs_links.py`（322 ファイル、破損 0）、`scripts/check_lean_refs.py`（70 件、エラー 0）、`scripts/check_tlaplus.py`（16 モジュール、92 構成）。`scripts/` 配下の単体試験（`ac5be378`）は 117/117 成功。
+- **LLVM 有効 非 scale CTest（`56b4afab`、`-LE scale -j32`、9 個の `TINYLAMB_*_REGRESSION_DIR` 未設定）**: **7,129 件中 7,128 件成功、1 件スキップ（`SqlSessionFuzzer.RepeatSeedForNondeterministicBugs`）、失敗 0 件**（351.12 秒、`scale` 3 件除外、リプレイ 133/133 成功）。
+- **オフラインプローブ（`56b4afab`）**: OR 同値性 7/7、`EXPLAIN PIPELINE` 12/12（＋`sql_session` 6/6）、`CeFeedbackCache` 10/10（DML 後失効含む）、TPC-DS 94/94（ベース比の行数差 0、ステージ差分 27/94、`ac5be378` 比 0/94）、`scan_filter_agg` の `granted=0B`（`ac5be378` は `262,144 B`）、Cascades `step budget exhausted` 警告 13 → 8。
+- **LLVM 無効ビルド（`ac5be378`、`-DTINYLAMB_ENABLE_LLVM_JIT=OFF`）**: 関連 9/9 テストバイナリ成功（1,014 件成功、100 件スキップ、失敗 0 件）。
+- **オラクル・ファザー**:
+  - `ooc_fuzz.py`（`ac5be378`、8 並列、`TINYLAMB_MAX_THREADS=4`、5 分）: 終了コード 0、検出 0（97 セッション / 320 秒、29,486 文、13,794 検査、差分クエリ 2,718 件 / 4,277 バリアント、`pure_pipeline_queries` 456/456、退避 392 件、`spill_bytes = 2,078,953,491 B`、疑似クラッシュ 196 / 再オープン 148）。
+  - `sql_oracle_fuzzer_libfuzzer`（`ac5be378`、180 秒、UBSan+bounds、seed `20261221`）: 終了コード 0、13 回 / 192 秒、検出 0。
+  - `expr_oracle_fuzzer_libfuzzer`（`ac5be378`、180 秒、UBSan+bounds、seed `20261221`）: 終了コード 0、453 回 / 185 秒、検出 0。
+  - `rule_fuzzer`（`56b4afab`、120 秒、4 スレッド、`TINYLAMB_MAX_THREADS=2`、seed `20261221`）: 終了コード 0、123 秒、227 反復、失敗 0。
+
+#### LLVM 23.1.6 JIT IR 構造比較（`539194fc0` vs `ac5be378`）
+
+`TINYLAMB_JIT_DUMP_DIR` で `jit_test`＋`tinylamb_expression_jit_benchmark`＋`sql_session` から採取した（`539194fc0` は `default<O3>` で 825 組、`ac5be378` は `default<O2>` で 879 組）。`ac5be378..56b4afab` は `expression/` の JIT 実装を変更しておらず、`jit_test` バイナリはバイト同一（SHA-256 先頭 `2172d1a6ad51`）。`nocapture` 行は LLVM ≤20 の `nocapture` と LLVM 21+ の `captures(none)` の合算。
+
+| モジュール種別 | 指標 | `539194fc0`（`.pre.ll` / `.ll`） | `ac5be378`（`.pre.ll` / `.ll`） | 変化・根拠となる規則 |
+|---|---|---:|---:|---|
+| `tinylamb_batch` | files | 21 / 21 | **0 / 0** | `M5` Tier C0（LLVM 生成・8 MiB キャッシュ撤去） |
+| `tinylamb_scalar_stage` | files | 682 / 682 | 760 / 760 | `jit_test` 754 + `sql_session` 5 + `jit_bench` 1 |
+| 〃 | `inttoptr`（うち `call`） | 780 (606) / 606 (606) | **0 (0) / 0 (0)** | `M2` + `M6`（ORC `absoluteSymbols`・レジスタ返却） |
+| 〃 | `noalias` | 682 / 692 | **2,933 / 2,856** | `M2`（内側関数展開・出力 `noalias`） |
+| 〃 | `readonly` | 2,434 / 2,434 | **6,163 / 6,158** | `M2`（入力 `readonly`・記述子外出し） |
+| 〃 | `nocapture` / `captures(none)` | 0 / 2,877 | **8,929 / 8,903** | `M2`（版差は `expression/jit_runtime.hpp` に隔離） |
+| 〃 | `!prof` | 0 / 22 | **1,304 / 827** | `M7`（LLVM 23 は `.ll` に合成するため `.pre.ll` で検査） |
+| 〃 | `VectorType` / `vec_files`（合算） | 0 (0) / 910 (**8/682 = 1.2%**) | 0 (0) / **43,984 (199/760 = 26.2%)** | `M2` + `S6`（内訳: `jit_test` 8/676 → 197/754 = 26.1%［`ovf` 2/68→30/69、`noovf` 6/608→167/685］、`sql_session` 0/5 → 2/5［5/5 合法・3/5 コスト見送り］、`jit_bench` 0/1 → 0/1） |
+| 〃 | `with.overflow`（`sdiv..urem`） | 466 (189) / 501 (169) | 468 (191) / 859 (329) | **残課題** → Step 2 `E2a–b`・`C8`+`E4` |
+| 〃 | `fast_math_flags` | 0 / 0 | **0 / 0** | 厳密 FP 契約を維持 |
+| `tinylamb_group_agg` | files | 18 / 18 | 17 / 17 | `jit_test` 13 + `sql_session` 4 |
+| 〃 | `inttoptr`（うち `call`） | 14 (7) / 14 (7) | **0 (0) / 0 (0)** | `M2`（全体 `inttoptr` は 794 / 620 → 0 / 0） |
+| 〃 | `noalias` / `readonly` / `captures(none)`（`.pre.ll`） | 0 / 54 / 0 | **67 / 172 / 246** | `M2` |
+| 〃 | `!prof`（`.pre.ll`） / `vec_files`（`.ll`） | 0 / 0 | **31 / 0 (0/17)** | **残課題** → Step 2 `L9`+`K5a–b`+`M1` |
+| `tinylamb_probe` | files | 12 / 12 | 10 / 10 | 未使用 `PackedBucket` 削除 |
+| 〃 | `noalias` / `readonly` / `captures(none)`（`.pre.ll`） | 0 / 0 / 0 | **16 / 74 / 90** | `M2` |
+| 〃 | `llvm.prefetch` / `!prof`（`.pre.ll`） | 0 / 0 | **20 / 32** | `L7`（Group Prefetch、4/4 `tinylamb_probe_batch`）+ `M7` |
+| `tinylamb_branchless_bc` | `vec_files`（`.ll`） | 87/92 (94.6%) | 87/92 (94.6%) | 参考: LLVM 19.1.7 では `ovf` 0/32、LLVM 23.1.6 では 32/32。Step 2 で吸収後撤去 |
+
+`opt-23` の remarks（`scalar_stage` 代表抽出: `539194fc0` は `default<O3>`・20/682、`ac5be378` は `default<O2>`・20/760）では `vectorized loop` が 1× → 13×（`4x4`×8、`4x1`×5）へ増えた一方、`ac5be378` の未ベクトル化の主因は `call instruction cannot be vectorized`（16×）、`Control flow cannot be substituted for a select`（12×）、`Cannot vectorize early exit loop with complex writes to memory`（12×）、`instruction cannot be vectorized`（12×）、`loop control flow is not understood`（10×）であり、Step 1（`U3`・脱 postorder）と Step 2（`M1`・`L1–L4`・`L9`・`K5b`）を前倒しする根拠となる。
+
+#### 静穏時ペア A/B（`scripts/roadmap_bench.py`、`cand / base`、`< 1.000x` が高速）
+
+全レーン完走、**行数・ダイジェスト差分 0 件**。
+
+| レーン | 合計 ms（base → cand、比） | Geo | Med | p90 | 勝数 | Drop-1 geo | Peak RSS MiB |
+|---|---|---:|---:|---:|---:|---:|---|
+| `sql_session@1T`（500k） | 176.36 → 169.62（`0.962x`） | `0.977x` | `0.996x` | `1.022x` | 3/6 | `0.993x` | 169.7 → 170.0 |
+| `sql_session@8T`（500k） | 37.53 → 35.38（`0.943x`） | `0.960x` | `0.977x` | `1.065x` | 3/6 | `0.986x` | 202.0 → 205.0 |
+| `sql_micro@1T`（100k） | 1495.44 → 1419.15（`0.949x`） | `0.946x` | `0.937x` | `1.044x` | 5/6 | `0.958x` | — |
+| `sql_micro@8T`（100k） | 1415.83 → 1408.79（`0.995x`） | `0.992x` | `0.980x` | `1.063x` | 5/6 | `0.998x` | — |
+| `ooc_sql@512M`（100k, 8T） | 726.72 → 722.02（`0.994x`） | `0.988x` | `0.980x` | `1.056x` | 2/3 | `1.017x` | 129.0 → 128.4 |
+| `ooc_sql@1G`（初回 5 回） | 726.33 → 891.32（`1.227x`） | `1.162x` | `0.984x` | `1.639x` | 2/3 | `1.270x` | 128.2 → 129.8 |
+| `ooc_sql@1G`（再計測 7 回） | 731.68 → 705.72（`0.965x`） | `0.960x` | `0.945x` | `1.019x` | 2/3 | — | 128.7 → 129.7 |
+| `ooc_spill@32M/8M`（500k） | 3976.80 → 3954.79（`0.995x`） | `0.996x` | `0.994x` | `1.006x` | 3/5 | `0.998x` | 195.5 → 200.7 |
+| `ooc_spill@64M/8M`（500k） | 3965.56 → 3929.14（`0.991x`） | `0.993x` | `0.991x` | `1.020x` | 4/5 | `0.998x` | 197.9 → 199.9 |
+| `tpcds@1T` exec（best/4） | 982.20 → 1037.90（`1.057x`） | `0.991x` | `0.974x` | `1.059x` | 53/94 | `0.998x` | 392.5 → 392.1 |
+| `tpcds@1T` warm-med exec | 997.31 → 1051.60（`1.054x`） | `0.980x` | `0.965x` | `1.063x` | 63/94 | `0.987x` | — |
+| `tpcds@8T` exec（best/4） | 814.20 → 781.20（`0.960x`） | `0.982x` | `0.978x` | `1.071x` | 51/94 | `0.986x` | 453.8 → 427.2 |
+| `tpcds@8T` warm-med exec | 837.64 → 801.18（`0.957x`） | `0.989x` | `0.966x` | `1.069x` | 59/94 | `0.994x` | — |
+
+- **1T→8T スケーリング（`sql_session`）**: geo `5.21x → 5.30x`（効率 `65.1% → 66.3%`）、合計 `4.70x → 4.79x`。
+- **退避量・メモリ監査**: `ooc_spill` は `32M/8M` で `368,410,367 → 368,407,242 B`、`64M/8M` で `368,296,307 → 368,406,026 B`（ともに `1.00x`）。`ooc_measure`（`after_query`）は `total_peak` が両予算とも `54.28 → 43.98 MiB`、未追跡 RSS は `512M` `126.37 → 126.13 MiB`、`1G` `126.31 → 127.70 MiB`。
+- **TPC-DS total / plan（best/4）**: total は 1T `2954.0 → 3176.2 ms`（`1.075x`、geo `1.050x`）、8T `2819.6 → 2951.3 ms`（`1.047x`、geo `1.038x`）。`plan_ms` は 1T `1971.6 → 2139.0 ms`（`1.085x`、geo `1.209x`）、8T `2004.9 → 2169.8 ms`（`1.082x`、geo `1.205x`）。
+- **`scripts/bench_gate.py`（閾値 10%、初回計測）**: 集計は `rc=1`（11/12 合格、geo `0.9988x`、med `0.9893x`；唯一の不合格 `ooc_sql_1g_geomean_ms` は `join_star_4way` の二峰性ノイズで、7 回再計測では `274.39 → 279.53 ms` = `1.019x`、geo `0.960x` で解消）。クエリ別は `rc=1`（216/228 合格、geo `0.9869x`、med `0.9824x`；12 件不合格: `ooc_sql_1g_join_star_4way`、`tpcds_1t_exec_{q13,q27,q48,q84,q85,q86}`、`tpcds_8t_exec_{q13,q42,q48,q84,q93}`）。
+- **オフライン OR 結合プローブ（`--scale 10`、200k `lineitem` / 20k `part`、全 4 問ダイジェスト一致）**: `q7_tpch` は 1T `11.27 → 4.09 ms`（`0.363x`、2.75 倍高速；`plan_ms` `89.60 → 45.14`）、8T `5.97 → 2.37 ms`（`0.397x`、2.52 倍高速；`plan_ms` `98.50 → 44.70`）と改善した一方、`q19` 系は下記 1 の通り退行した。
+
+#### 検出された 3 件の実性能課題（未解消・後続修正へ引継ぎ）
+
+1. **OR 包絡押し下げによる走査フィルタ `exec_ms` 退行**:
+   - オフラインプローブで `q19_tpch` が 1T `15.96 → 54.57 ms`（`3.42x`）・8T `5.93 → 27.62 ms`（`4.66x`）、`q19_std_no_outer_eq` が 1T `15.71 → 54.51 ms`（`3.47x`）・8T `5.64 → 27.51 ms`（`4.88x`）、`or_join_mixed_ranges` が 1T `35.69 → 40.71 ms`（`1.14x`）・8T `10.50 → 19.29 ms`（`1.84x`）。結合行数は削減された（`build` `20,000 → 975`、`probe` `26,666 → 1,176`、`granted` `23.0 → 1.4 MB`、`lamb_select_jit_batches` `0 → 532`）が、押し下げた選言 `worker-filter` を RPT 構築と `HashBuildLeft` の両方で二重評価し、1 モーセルの `part`（20k 行）が 1T で `10.90 + 10.84 ms`（約 540 ns/行）かかり 8T でも直列化している。
+   - TPC-DS（ともに `lamb_select_jit_batches=0`）でも `q13` が 1T `5.2 → 45.0 ms`（`8.65x`）・8T `2.4 → 8.0 ms`（`3.33x`）、`q48` が 1T `4.7 → 47.5 ms`（`10.11x`）・8T `2.3 → 8.2 ms`（`3.57x`）と退行した（初回 `plan_ms` は `q13` `502.9 → 340.0 ms`、`q48` `400.2 → 241.2 ms` に短縮）。`q13`・`q48` を除く `tpcds` `exec_ms` 合計は 1T `972.3 → 945.4 ms`（`0.972x`）、8T `809.5 → 765.0 ms`（`0.945x`）。小幅な 10% 超の退行として `q84`（1T `2.6→3.4`、8T `2.7→3.3`）、`q86`（1T `6.0→6.8`）、`q85`（1T `4.5→5.0`）、`q27`（1T `1.8→2.0`）、`q93`（8T `1.1→1.7`）、`q42`（8T `0.5→0.6`）も残る（主な改善は 1T `q23a` `23.0→11.8`、8T `q78` `30.5→19.9`）。
+2. **TPC-DS `q4` / `q11` / `q74` の温間 `plan_ms` 退行（および `q18`）**: `year_total` `UNION ALL` CTE を持つ 3 問が 2〜4 回目でサブミリ秒のキャッシュ計画に当たらなくなり、1T で `q4` `0.8 → 127.2 ms`（`159x`）、`q11` `0.5 → 26.0 ms`（`52x`）、`q74` `0.5 → 27.1 ms`（`54x`）、8T でも `129.1` / `27.0` / `28.2 ms` へ増加した（8T `exec_ms` は 3 問とも改善）。`q18` も `483.9 → 644.2 ms`（`+160.3 ms`、`q72` の `303.5 → 144.7 ms` とほぼ相殺）。`q4`/`q11`/`q74` を除く `plan_ms` 合計は 1T `1969.8 → 1958.7 ms`（`0.994x`）、8T `2003.1 → 1985.5 ms`（`0.991x`）。
+3. **`tinylamb_expression_jit_benchmark` の `O3 → O2` トレードオフ**（CPU 0 固定、3 回交互実行の中央値）: `compile_ms` は 100k `23.87 → 13.85 ms`（`-42.0%`）・1M `23.84 → 13.78 ms`（`-42.2%`）へ短縮した一方、`warm_filter_ms` は 100k `0.2733 → 0.3044 ms`（`+11.4%`）・1M `2.7706 → 3.0313 ms`（`+9.4%`）増加した。`O3→O2` 起因か生成 IR の余分な負荷かを切り分け、一般経路で対処する。
+
 ## 3. 六つの Wave
 
 次表は規則の主な導入先と検証の対応を示す。規則の接頭辞 L はループなどの規則を表し、実行時の再計画レベル L0・L1a とは区別する。複数の Wave にまたがる条件は、最初に利用する変更で検証する。
@@ -36,6 +113,31 @@
 | 3 | R9〜R10、K1〜K7 | LN-02、05、11、14、TL-01・05・07 |
 | 4 | C1・C3〜C6、L1〜L7、M1〜M5 | LN-09〜13、15〜17、TL-05・07 |
 | 5 | R8、L8、R10 の並列適用 | LN-18、TL-00〜04・07。分散移行時に TL-06 |
+
+*(上表の `R4, R6, R7, R8, E2, E7, K1, K5, L5, L8` は [77 §4.0](77-optimization-rules.md) で分割・永久予約された旧親 ID を指す。)*
+
+### 3.1 優先順の再編（2026-12-21: 旧 `W0–W5` ↔ `Step 0–4` / 統合 `Wave A–E`）
+
+[77](77-optimization-rules.md) の 86 原子規則化と §2.1 の IR 実測に基づき、**W2.2 の残余 152 組込み関数の個別移植を一時停止し、Step 0–2（IR 品質・脱 postorder・融合/明示 SIMD）を前倒しする**。旧 `W0–W5` の作業 ID と検証履歴は維持しつつ、実行順は下表の統合 `Wave A–E`（`Step 0–4`）で管理する。
+
+| 統合 Wave / Step | 主な旧 Wave | 対象規則（[77](77-optimization-rules.md)・86 原子規則） | 主な置換・削除対象 | 状態 |
+|---|---|---|---|---|
+| **Wave A / Step 0**（即効の足枷解除＋Cascades P0） | W0.4、W4.1 先行 | `M2, M6, S6, M7, L7`(GP), `M4`(8 B 比較), `M5`(C0/`O2`), `M8`(一部), `R4b`, `L8a`(一部), `R5`(6 演算子) | `inttoptr` 呼出 13 箇所、共有 `call_result` `alloca`、`JitBatchKernel` LLVM 生成、未使用 `PackedBucket`、毎バッチ `make_unique`、`ZigZagJoin`、`SortAggregatePlan` | 完了（`56b4afab`、§2.1 の 3 課題は後続修正中） |
+| **Wave B / Step 1**（IR/型基盤＋Stats v8/CE） | W1.1–1.2、W2.1、W4.1 | `U3`, `E8`, `C8`(一部), `M5`(Tier A/B/D), `G1–G6`, `R1`/`R4a`(最小接続) | `NeedsPostorder`/`kInProbe`/`third_operands`、`PlainStringComparable`/`LooksLikeTimestampText`、`TinylambNumericLeaf` 毎行確保、`TLSTATS v7` | 進行中 |
+| **Wave C / Step 2**（垂直融合・明示 SIMD＋RBO/CBO 分離） | W2.1、W4.1、W4.3 | `E1, E2a–b, E3, E4, E6, L1–L4, L5a–b, L6, L9, L10, L13, K5a–b, M1, M3` | 旧 `JitBranchlessProgram`、`FilterOp::TrySelectProject` 1 ペア特例、`StageResult` 二重コピー、`uint8_t` NULL 再パック | 次段 |
+| **Wave D / Step 3**（結合/集約/文字列＋単一 Memo/非相関化） | W2.2–2.3、W3.1–3.3 | `R11, R6a–b, K1a–b, K2–K4, K7–K11, L11, L7`(AMAC), `S1–S5, E5, E7a–b, E9–E13, M4`(タイル ABI) | 固定 24 B `JitGroupAggSlot`、単一行 `JitProbe` 呼出、`BytecodeProgram`（W2.3 条件達成後） | 予定 |
+| **Wave E / Step 4**（圧縮/OOC/並列/共有＋Memo 刷新/DPhyp） | W1.3、W4.2、W5.1–5.3 | `C1–C7, R2, R3`(拡張), `R7a–d, R8a–d, R9, R10, R12, K6, L8b, L12, L14` | `RunPackedSelection` RLE 行ループ、重複 `Try*` ヒント、不要 `Row` フォールバック | 予定 |
+
+**再編に伴う確定仕様（A3・A4・A6・A7）**:
+
+- **A3（W2.2 個別移植の一時停止と汎用タイル ABI）**: `LambScalar` の postorder 制約と旧 ABI を残したまま残余 152 ID を個別移植する手戻りを避ける。残余 152 ID は Step 3（Wave D）で汎用タイル ABI `call_builtin`（`M4`）に一括収容してステージ分断を解消し、ホットな関数のみプロファイル根拠付きで順次インライン化する。
+- **A4（`U3` 独立型化と D1/D2・ADR-0011）**: `TIMESTAMP`/`DATETIME`/`TIME`/`INTERVAL` を `VARCHAR` から分離し（`ValueType`: `kTimestamp=9, kDatetime=10, kTime=11, kInterval=12`、memcomparable 接頭辞 `12/13/14`、`Interval` は既存 `7` 維持）、`VARCHAR`（`Collation::kNone`・非 JSON）比較の直接 IR 化を解禁する。
+  - **D1（9 桁 ns 必須）**: 既存の `kExtractNanosecond`・12 桁 ps → 9 桁 ns 切捨て契約のため 8 B µs へ縮小しない。`kTimestamp`/`kDatetime` は 16 B `{int64_t seconds, int32_t nanos}`（`nanos ∈ [0, 999'999'999]`、非負正規化、`ValueStorage` 16 B union 収容）、`kTime` は 8 B `int64_t` ns（`[0, 86'400'000'000'000)`）。PGWire binary（OID `1114/1184/1083`）は境界で `÷ 1000`（µs）、text（`format=0`）は 9 桁 ns を保持する。
+  - **D2（24 B `IntervalValue` 維持）**: `INT64_MAX`/`INT64_MIN` 日・月および広域 `YEAR` 契約のため 16 B へ縮小せず、24 B `IntervalValue` を `OwnedValuePayload`（`Kind::kInterval = 3`）で保持して `sizeof(Value) <= 32` を維持する。
+  - **`StringSlice`・`Decimal64/128`**: `StringSlice` は全構築点のゼロ埋め監査後に 2×`u64` 比較を解禁する。`ValueType::kNumeric` は単一論理タグのまま、`ColumnVector` 物理格納に `kDec64`（`p ≤ 18`、8 B）/ `kDec128`（`19 ≤ p ≤ 38`、16 B）を追加する（混在スケール・`BIGNUMERIC` は一般格納へ戻す）。
+  - **ADR-0011 版上げ**: `<db>.db` v5→v6、WAL v9→v10、TLCS v3→v4（`kTlcsMagic="TLCS0001"` は版不一致検知のため不変）、統計 `TLSTMET7`→`TLSTMET8` のみ更新し、`TLBK`/`TUPO`/`TLR2`/`TLRB` は据え置く。`RowPage::IsColumnarStub()` を含む表やチェーン走査未完時は、版不一致 `.tlcs` を削除せず `kCorrupt` で fail-closed とする（一致する `.bak.*` のみ復元）。
+- **A6（数値集約の優先順）**: `K5b`（`DOUBLE` / `ExactF64Sum` 3-limb SIMD レジスタ窓、ビット厳密）を Step 2（Wave C）で先行し、`E10`（`Decimal64/128` スケール代数）を Step 3（Wave D）に置く（`Decimal64/128` の物理格納・直接ロードのみ Step 1 で先行）。`ExactF64Sum`/`TwoSum` に対する `fast`/`reassoc`/`contract` は禁止する。
+- **A7（セッション内 `CeFeedbackCache`）**: 同一セッション（`SqlEngine` と計画用子 `SqlEngine`）内の有界 LRU に `kComplete` 観測のみを保持し、次回計画時の `local_cost` 計算前に反映する（[74 §4.12](74-lambir.md)）。共有カタログ `TableStatistics`・キャッシュ済み `LambProgram`・別起動 `ExecutionFrame` への書戻しは禁止する。
 
 ### Wave 0　意味の統一、検証と計測（P0a〜P1a、P3a、P5a）
 
@@ -63,7 +165,7 @@
 | ID | 依存と作業 | 完了条件・置換対象 |
 |---|---|---|
 | W1.1 | W0.3。既存の編集・検証に G1 頻度、G2 値域、G3 物理特性と要求、G4 効果とエラー、G5 表現と別名、G6 演算特性を接続 | 共有入力の要求は集合で合流し、全順序の最大値で潰さない。編集後の部分再解析と全再解析が一致。重複した局所判定を撤去 |
-| W1.2 | W1.1。U1〜U3 は上流で扱う。LambIR では正規化、縮小の不動点、予算付き展開、再検証を分離し、[77](77-optimization-rules.md) の 48 規則を各 Wave の利用者と一緒に接続 | 規則別に採否と失効を追跡。循環、共有枝の片側編集、未知、拒否で元の有効な計画を保持。移した lowering の判定を削除。結合順探索は Cascades に残す |
+| W1.2 | W1.1。U1〜U3 は上流で扱う。LambIR では正規化、縮小の不動点、予算付き展開、再検証を分離し、[77](77-optimization-rules.md) の 86 原子規則（旧 48 規則から改訂）を各 Wave の利用者と一緒に接続 | 規則別に採否と失効を追跡。循環、共有枝の片側編集、未知、拒否で元の有効な計画を保持。移した lowering の判定を削除。結合順探索は Cascades に残す |
 | W1.3 | W0.4 と W1.2。列需要、順序を利用する DISTINCT、重複度、完全な runtime filter の転送、集約前の削減を優先 | 外部結合・空・NULL・未完の区画・退避で誤棄却ゼロ。不要な payload と再ハッシュを削減。削除する側のエラーと副作用も保存 |
 
 **W1.1 の進捗**。G1 は `226b1ad9` で直接の入力とクエリスロットを区別し、フィルタと各出力の束縛を JIT 呼出前に確認する。W2.1 の [InstMeta](../../expression/lamb_scalar.hpp) で値と制御の依存を含む Static / Query / Row を伝播する。[短絡と回復の検査](../../expression/jit_test.cpp) を追加した。より細かい実行単位の識別と、エラーや副作用を伴う式の移動可能性の判定は残る。G3・G4 は `4ae86e15` で行数上限の由来を命令に結び、RPT と lowering で束縛済みの評価条件を共有する。G6 は `7b0609ee` で集約の状態共有、重み、グループ省略を別々に判定する。`fe95c4e7` で共有列への値・NULL・バイト長の要求を集合和で伝播し、物理列数と最終利用は列ごとに判定する。列参照のない集約は行の存在、単純な COUNT(列) は NULL の有無を要求する。[CountSeparatesRowNullAndValueDemand](../../executor/high_ir_test.cpp) で DISTINCT と計算式の値要求も検査する。辞書コードとハッシュの要求、物理表現と別名、全演算の特性は引き続き必要。
@@ -74,7 +176,7 @@
 
 G2 の二入力結合では、両側の上限から [内部・外部結合の最大行数](73-execution-contract.md) を求める。片側の空が証明された場合は、保存側の正確な件数と走査元を引き継げる。[Lean と実行試験](78-verification.md) で NULL 拡張、入力が空の場合と固定幅の境界を分けて確認した。
 
-**W1.2 の進捗**。`f102db1c` で R3 の重複述語と R7 のソート上限を同一版で前後から解析し、検査後に一度だけ版を更新する。R3 の判定で残余条件が空になる場合は、同じ版の R7 がそのフィルタを越えて行数要求を伝える。全出力の評価を省略できる射影も、R3 と同じ束縛・効果の検査で通過する。上限を縮めても残る行に対する R3 の根拠は変わらない。再編集では削減前の述語を復元し、付け替えた入力で再証明できた場合だけ削減と上限の伝播を行う。R3 の重複述語と R7 のソート上限について、命令ごとの採否と停止理由を EXPLAIN に表示する。一般の規則間の不動点、展開予算、他の規則への記録の拡大、版をまたぐ失効履歴は未完了。
+**W1.2 の進捗**。`f102db1c` で R3 の重複述語と R7（現 R7b。以下の履歴記録中の R7 も同様）のソート上限を同一版で前後から解析し、検査後に一度だけ版を更新する。R3 の判定で残余条件が空になる場合は、同じ版の R7 がそのフィルタを越えて行数要求を伝える。全出力の評価を省略できる射影も、R3 と同じ束縛・効果の検査で通過する。上限を縮めても残る行に対する R3 の根拠は変わらない。再編集では削減前の述語を復元し、付け替えた入力で再証明できた場合だけ削減と上限の伝播を行う。R3 の重複述語と R7 のソート上限について、命令ごとの採否と停止理由を EXPLAIN に表示する。一般の規則間の不動点、展開予算、他の規則への記録の拡大、版をまたぐ失効履歴は未完了。
 
 R7 は DAG 内で同じソート出力を読むすべての利用者から有限の要求が届くと、各枝の OFFSET を含めた最大の要求で上限を決める。連結順の UNION ALL は列要求と同じ検査で各入力へ同じ上限を渡す。共有 CTE は引き続き境界とする。全件を読む辺が追加された場合の復元と、最小値では結果を失う反例を [78](78-verification.md) で検査する。
 
@@ -86,7 +188,7 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W1.1 の G2・G3**。集合演算の [範囲の合流](73-execution-contract.md) と列要求、実行時フィルタの転送で型の一致を同じ規則で検査する。[SetBoundsRespectAllBranchesAndOperandOrder](../../executor/high_ir_test.cpp) は 6 演算で共有入力、未知の枝、左右の非対称性、異なる整数幅を確認する。
 
-**W1.2 の R4**。最大 1 行の入力で ORDER BY、TopN、DISTINCT を省く。[上限と入力消費の条件](73-execution-contract.md) を編集後に再検査し、[Lean の恒等性](78-verification.md) と [SingletonBlockersForwardRowsAndLoseTheirCompletion](../../executor/high_ir_test.cpp) で空、1 行、再束縛、完了通知を検査する。一般の空枝の簡約、外部結合の NULL 補完と JIT 費用の抑制は残る。
+**W1.2 の R4（現 R4a）**。最大 1 行の入力で ORDER BY、TopN、DISTINCT を省く。[上限と入力消費の条件](73-execution-contract.md) を編集後に再検査し、[Lean の恒等性](78-verification.md) と [SingletonBlockersForwardRowsAndLoseTheirCompletion](../../executor/high_ir_test.cpp) で空、1 行、再束縛、完了通知を検査する。一般の空枝の簡約、外部結合の NULL 補完と JIT 費用の抑制は残る。
 
 **W1.3 の列要求**。G3 の要求と R7 の式を省略できる条件を混合射影でも共有する。不要な安全な式を削除し、失敗し得る式と評価順を保持する。[実行契約](73-execution-contract.md) と [Lean の前提と反例](78-verification.md) を参照。固定幅の境界と領域を含む混合射影は全列を保持する。
 
@@ -116,6 +218,8 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 | W2.1 | W1.1。既存の 16 B `LambScalar::Inst` を核に、付加情報を `InstMeta` に分離。選択・投影・キー・状態更新を複数出力 DAG に束縛 | 通常実行と CodegenBuilder が同じ命令を読む。マスクと評価順を保つ範囲でロード共有、CSE、ループ不変式の移動。出力別の重複評価を撤去 |
 | W2.2 | W2.1。短絡、相関呼出し、SAFE、可変長、時刻・期間、数値型、複合型を移行。全組込みを棚卸しし、安全なものからインライン化 | 非選択行を評価せず最初のエラーが一致。未インラインの関数は同じ命令から共通 ABI を呼ぶ。ベンチ外も差分試験し、重複 JIT と型判定を削除 |
 | W2.3 | W2.2。全呼出元、非 LLVM ビルド、短命クエリ、キャッシュ再利用を確認 | AST オラクルとの全式差分と通常実行の非退行が揃ってから BytecodeProgram、VM、専用キャッシュとビルド参照を撤去。AST は維持 |
+
+> **W2.2 個別移植の一時停止（2026-12-21、A3）**: [78](78-verification.md) の全 286 ID（`kUnknown` 除く）のうち、`kCallBuiltin` 127 ID（325 シグネチャ）＋専用命令 7 ID は移行済み。残り **152 ID**（内部/proto 19・配列/位置/ベクトル 20・JSON/緩い変換 25・時刻/日付/期間 48・正規表現 3・文脈/乱数/エラー 5・文字列/変換/その他 32）の個別移植は一時停止し、Step 0–2 を先行する。残余 152 ID は Step 3（Wave D）で汎用タイル ABI `call_builtin`（`M4`）に一括収容する。W2.3 の `BytecodeProgram` 撤去条件（AST 全式差分・LLVM 無効構成・短命クエリ・全呼出元確認）は変更しない。
 
 **W2.1 の制御情報**。通常評価と LLVM で `InstMeta` の短絡条件・回復範囲を共有。EXPLAIN は値と制御の依存を含む Static / Query / Row の件数とメタデータ量を表示する。Block / SubRegion / Tile の識別、異なるマスク間の共有と一般の不変式の移動は未完。
 
@@ -371,7 +475,7 @@ LLVM 有効・無効で退避窓を含む PipelineP3b は各 178 件、真偽判
 
 **W3.1 の状態共有**。同じ符号付き INT64 列の単純な SUM と AVG を compact 集約の一つの更新に束縛した。出力順に依存せず、SUM の範囲検査と AVG の一度の丸めは個別に行う。[LN-14](78-verification.md) で部分状態の共有条件を確認した。compact の部分状態は更新単位で一度だけ直列化する。[SpillMergesSharedAndDemotedPartialLayouts](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で通常集約へ移行した後の退避行との混在を検査する。全ワーカーが compact 形式を保った場合は復元先でも共有する。[SharedStateRestoresAcrossSkewSortRuns](../../executor/detail/pipeline/pipeline_p3a_test.cpp) で偏ったキーの外部ソートと共有状態数を確認する。汎用形式との混在時は出力ごとに復元する。行変換の撤去は残っている。
 
-**W3.2 の構築と公開**。左ビルドの SEMI・ANTI は [残余条件と半結合削減](../../plan/plan_test.cpp) があるときに候補から外す。外部結合と共通の一致記録を索引と一括予約し、[索引だけが収まる予算](../../executor/detail/pipeline/pipeline_p3a_test.cpp) でも全行を退避し、予約を返却することを検査する。
+**W3.2 の構築と公開**。左ビルドの SEMI・ANTI は [残余条件と半結合削減](../../plan/plan_test.cpp) があるときに候補から外す。外部結合と共通の一致記録を索引と一括予約し、[索引だけが収まる予算](../../executor/detail/pipeline/pipeline_p3a_test.cpp) でも全行を退避し、予約を返却することを検査する。（Wave A で `baba3d67` により `RightSemi`/`RightAnti` の順序処理を修正し、`83ea9a8a` により未使用の `semi_reduction_probe_keys` を削除した。）
 
 **W3.3 の区間木**。通常の区画では符号付き整数 AVG の RANGE・GROUPS を ROWS と同じ集約状態に接続した。[同順位と境界の試験](../../executor/window_coeval_test.cpp) で昇順・降順、NULL の順序キー、区間木の予約可否を照合する。[最小値の除去と相殺](../../executor/executor_extra_test.cpp) は 3 種類のフレームで共通の期待値を使う。明示した窓の EXCLUDE は同じ区間木で処理し、[部分的な同順位と窓外の現在行](../../executor/window_coeval_test.cpp) を行ごとの判定と照合する。
 
@@ -384,6 +488,8 @@ LLVM 有効・無効で退避窓を含む PipelineP3b は各 178 件、真偽判
 **W3 の独立した退避検査**。`dd2a5853` の実行器を使って 4 並列で 30 分間実行し、1,094 セッション、356,495 検査。障害注入の sweep で 4 件が時間切れになり、検査プロセスは終了コード 1。元入力の seed 76228・76270・76645・76884 は同じバイナリで `--op-timeout 2400` を指定して個別に再実行し、全件成功した。通常の制限時間での完走は未確認。後続のプランナー変更後に実行した短時間の退避オラクルとは区別する。
 
 ### Wave 4　LLVM 生成、圧縮列とメモリ階層（P3b、P4d、P5a〜P5d、P6）
+
+*(§3.1 の再編により、W4.1 の一部と W4.3 は Wave A–C / Step 0–2 へ前倒しし、W4.2 は Wave E / Step 4 で実施する。)*
 
 | ID | 依存と作業 | 完了条件・置換対象 |
 |---|---|---|
@@ -401,7 +507,7 @@ LLVM 有効・無効で退避窓を含む PipelineP3b は各 178 件、真偽判
 | W5.2 | W1.3、W3、W4.2。N 枝共有走査、完了依存の起動、混載時の I/O 枠を統合 | 遅い読者・途中離脱・別 snapshot で正しさを確認し重複走査と不要な全体バリアを撤去。更新 p99、分析最低処理量、鮮度、同時実行数の合格値は試験前に固定 |
 | W5.3 | W0.4 の L0 観測と W5.1。JIT は安全点で実測・停止理由を返し、実行器が残作業と切替費用を比較 | [74 §4.12–13、§10.1](74-lambir.md) の再開条件を満たす場合だけ L1a を解凍。公開済み接頭辞を固定し、未着手の後続だけ再最適化。失敗時は元の後続を継続。不要な再構築を避ける |
 
-L1a の実装は完了の必須条件から外す。L1b・L2 は凍結を維持し、結合方向は固定する。非同期 I/O は発行待ち、直接 I/O はキャッシュ競合が残った場合に評価する。単機の検収後、[75 の D0〜D5](75-distributed.md) で射影列の転送、圧縮交換、封印単位の一度限りの採用を別に測る。更新差分の S3 配信は読み取り専用設計の範囲外。
+L1a の実装は完了の必須条件から外す。L1b・L2 は凍結を維持し、結合方向は固定する。なお同一セッション内の `kComplete` 観測を次回計画の費用推定に用いる有界 `CeFeedbackCache` は Wave A で正式採用した（A7、[74 §4.12](74-lambir.md)）。非同期 I/O は発行待ち、直接 I/O はキャッシュ競合が残った場合に評価する。単機の検収後、[75 の D0〜D5](75-distributed.md) で射影列の転送、圧縮交換、封印単位の一度限りの採用を別に測る。更新差分の S3 配信は読み取り専用設計の範囲外。
 
 ## 4. 大改造の終了条件とコード量（Q9=C）
 
@@ -410,3 +516,13 @@ L1a の実装は完了の必須条件から外す。L1b・L2 は凍結を維持�
 大改造終了時に VM、重複 JIT、専用キャッシュ、行・列変換、lowering の二重判定、集約状態の重複を再点検する。削除済みの LowProgram などは再計上しない。**ここで総量判定を再開し、250K〜300K 行の目標に収めて完了**とする。計数方法の変更や整形による圧縮は行わない。
 
 最終記録には各規則の適用・拒否例、証明と検査結果、非 LLVM と JIT の差分、低予算・混載、TPC-H 全問と 12 スイートの個別成績、未達項目を残す。実装の完了と DuckDB への全問勝利は別々に報告する。
+
+## 5. 別ホスト（Thunder 等）向け未実行検証（A10）
+
+`koguma` は外部ネットワーク（`github.com:443`）非接続かつ一部ツール未導入のため、以下の検証は Thunder 等の実行可能ホストで別途実施する（未完として明確に分離する）。
+
+- **DuckDB 12 スイート比較（W0.4）**: 無負荷環境での SF=1 / SF=10 / SF=100 比較、および `tpch-dbgen` を使う実 TPC-H SF=1 / SF=10 のペア計測。
+- **LLVM 版互換**: LLVM 19 / 21 でのビルド・IR 構造検査・差分試験。
+- **Lean 4（`v4.36.0`）**: `lake build CheckProofs` の実行、`lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean`（`R7 → R7b`）および `lean/TinylambOpt/Execution/DistinctOnTop1.lean`（`R4 → R4a`）の docstring 同期（定理名は不変）、ならびに新規規則（`R11`・`K9`・`K5b` 等）の証明。
+- **TLA+ / TLC**: `tla2tools.jar` によるモデル検査（公開順序・SWC・`R10` 解放・並行状態変更時）。
+- **RE2 / AArch64**: RE2 有効ビルドでの正規表現試験、および AArch64/NEON 実機での SIMD 対称性検証。
