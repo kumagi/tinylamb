@@ -49,13 +49,18 @@ bool ChildOrderSurvivesSpill(const Plan& child) {
 std::vector<ValueFrequency> UnitCounts(const std::vector<ValueFrequency>& src,
                                        size_t max_entries,
                                        double dist_scale = 1.0,
-                                       bool filter_scaled = false) {
+                                       bool filter_scaled = false,
+                                       bool keep_tail = false) {
   if (max_entries == 0 || src.empty()) {
     return {};
   }
+  const size_t start = (keep_tail && !filter_scaled && src.size() > max_entries)
+                           ? (src.size() - max_entries)
+                           : 0;
   std::vector<ValueFrequency> out;
-  out.reserve(std::min(src.size(), max_entries));
-  for (const ValueFrequency& vf : src) {
+  out.reserve(std::min(src.size() - start, max_entries));
+  for (size_t i = start; i < src.size(); ++i) {
+    const ValueFrequency& vf = src[i];
     if (filter_scaled && !(static_cast<double>(vf.count) * dist_scale >= 1.0)) {
       continue;
     }
@@ -147,7 +152,8 @@ TableStatistics EstimateDistinctPlanStats(const Plan& child,
       ColumnStats c = ColumnStats::FromRawParts(
           orig.Type(), nn, null_cnt, nn, {},
           UnitCounts(orig.LowestValues(), nn),
-          UnitCounts(orig.HighestValues(), nn),
+          UnitCounts(orig.HighestValues(), nn, 1.0, /*filter_scaled=*/false,
+                     /*keep_tail=*/true),
           UnitCounts(orig.MostCommonValues(), nn, orig.DistScale(),
                      /*filter_scaled=*/true),
           0.0, l2, linf, orig.AvgWidthBytes(), orig.CollationId(),

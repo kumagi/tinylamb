@@ -1476,14 +1476,24 @@ TEST(PlanExtraTest, DistinctPlanDoesNotYaoShrinkKeyNdv) {
   for (int64_t v = 1; v <= 10; ++v) {
     many_mcvs.push_back(ValueFrequency{.value = Value(v), .count = 2});
   }
+  std::vector<ValueFrequency> many_hi;
+  for (int64_t v = 96; v <= 100; ++v) {
+    many_hi.push_back(ValueFrequency{.value = Value(v), .count = 2});
+  }
   TableStatistics capped_st(sc1);
-  capped_st.Assign(5,
-                   {ColumnStats::FromRawParts(ValueType::kInt64, 5, 0, 3, {},
-                                              {}, {}, std::move(many_mcvs), 0.0,
-                                              0.0, 0.0, 8.0, 0, false, true)},
-                   0, true);
+  capped_st.Assign(
+      5,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 5, 0, 3, {}, {},
+                                 std::move(many_hi), std::move(many_mcvs), 0.0,
+                                 0.0, 0.0, 8.0, 0, false, true)},
+      0, true);
   const DistinctPlan d_cap(std::make_shared<FullScanPlan>(tbl1, capped_st));
   ASSERT_EQ(d_cap.GetStats().Column(0).NonNullCount(), 3U);
+  ASSERT_EQ(d_cap.GetStats().Column(0).HighestValues().size(), 3U);
+  EXPECT_EQ(d_cap.GetStats().Column(0).HighestValues().front().value,
+            Value(int64_t{98}));
+  EXPECT_EQ(d_cap.GetStats().Column(0).HighestValues().back().value,
+            Value(int64_t{100}));
   ASSERT_EQ(d_cap.GetStats().Column(0).MostCommonValues().size(), 3U);
   EXPECT_EQ(d_cap.GetStats().Column(0).MostCommonValues()[0].value,
             Value(int64_t{1}));
