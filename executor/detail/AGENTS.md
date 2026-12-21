@@ -43,7 +43,8 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   the list at runtime and repeats the cycle check as a backstop for hand-built
   statements.
 - `window_eval.*`, `window_eval_internal.hpp`, `explain_format.*` — window
-  evaluation, EXPLAIN rendering. Run `window_spill_test` for window spill
+  evaluation, EXPLAIN rendering. Run `window_coeval_test` and the
+  `OocWindowSink` forced-spill cases in `pipeline_p3b_test` for window spill
   changes.
 - `work_table_index.{hpp,cpp}` — `WorkTableIndex`, the hash index over a
   recursive CTE's working table. `ExecuteRecursiveCte` used to answer "did an

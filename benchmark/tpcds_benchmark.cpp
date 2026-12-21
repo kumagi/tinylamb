@@ -596,12 +596,9 @@ int main(int argc, char** argv) {
       const size_t adaptive_hash_switches = CountOccurrences(
           best.plan, "AdaptiveJoin initial=NestedLoop final=HashJoin");
       const bool nested_loop = nested_loop_joins > adaptive_hash_switches;
-      const bool correlated =
-          MetricValue(best.plan, "correlated_index_builds=") > 0;
       std::cout << " route=" << route << " cross_join=" << cross_join
                 << " nested_loop=" << nested_loop
-                << " adaptive_hash=" << adaptive_hash_switches
-                << " correlated=" << correlated;
+                << " adaptive_hash=" << adaptive_hash_switches;
     }
     std::cout << '\n';
   }
