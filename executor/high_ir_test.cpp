@@ -7557,7 +7557,9 @@ TEST(HighProgramTest,
   std::vector<Row> probes(1024, Row({Value(1), Value(-2)}));
   probes.emplace_back(Row({Value(1), Value()}));
   probes.emplace_back(Row({Value(2), Value(3)}));
-  probes.emplace_back(Row({Value(3), Value(5)}));
+  // Keep the duplicate keys on the build side under byte-based costing.
+  // Unmatched probes leave both the logical and representative counts intact.
+  probes.insert(probes.end(), 1024, Row({Value(3), Value(5)}));
   probes.emplace_back(Row({Value(), Value(7)}));
   std::vector<Row> builds(2049, Row({Value(1)}));
   builds.emplace_back(Row({Value(2)}));
@@ -7571,6 +7573,7 @@ TEST(HighProgramTest,
       std::make_shared<ValuesPlan>(
           Schema("b", {Column("k", ValueType::kInt64)}), std::move(builds)),
       std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  ASSERT_FALSE(join->BuildLeft());
   using A = AggregationType;
   const int64_t logical = 1025 * 2049 + 1;
   for (bool count_only : {false, true}) {
