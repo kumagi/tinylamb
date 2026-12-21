@@ -4431,12 +4431,14 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
                    0.1, 1.0);
     const double reread_cost =
         est * payload_ratio * CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
+    // When !selective_point_probe, cands * CalibratedHeapFetchCost already
+    // prices a full heap fetch for every candidate row; only the index-only
+    // selective_point_probe branch needs reread_cost for surviving payloads.
     double cost =
         selective_point_probe
             ? (lr * 0.5) + (cands * 0.5) + reread_cost
             : 12.0 + lr +
-                  (cands * CalibratedHeapFetchCost(ctx, rtbl->GetSchema())) +
-                  reread_cost;
+                  (cands * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
     ApplyLimitHint(late, req, ctx, 1.0, &cost);
     alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
   }
