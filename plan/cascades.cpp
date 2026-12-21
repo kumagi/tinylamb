@@ -4967,7 +4967,12 @@ bool EnumerateHypergraphPairs(
                                 ? kMaxVisitedNodes
                                 : std::max<size_t>(4096, max_pairs * 16);
   const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  const std::atomic<bool>* const cancel_flag = ThreadStatementCancelFlag();
   const auto deadline_expired = [&]() -> bool {
+    if (cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_relaxed)) {
+      return true;
+    }
     if (deadline_ns <= 0) {
       return false;
     }
@@ -4979,6 +4984,56 @@ bool EnumerateHypergraphPairs(
   };
   if (deadline_expired()) {
     return false;
+  }
+
+  // Exact O(n) enumeration for connected acyclic binary graphs (trees: chains,
+  // stars, snowflakes): every connected bipartition (S1, S2) of a tree removes
+  // a unique tree edge, avoiding 2^deg(hub) subset enumeration on large stars.
+  if (hyper_edges.empty()) {
+    size_t deg_sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+      deg_sum += static_cast<size_t>(std::popcount(bin_adj[i]));
+    }
+    if (deg_sum == 2 * (n - 1)) {
+      std::array<size_t, 64> order{};
+      std::array<size_t, 64> parent{};
+      std::array<uint64_t, 64> subtree{};
+      uint64_t seen = uint64_t{1};
+      size_t qlen = 1;
+      order[0] = 0;
+      parent[0] = 0;
+      for (size_t qi = 0; qi < qlen; ++qi) {
+        const size_t u = order[qi];
+        for (uint64_t nb = bin_adj[u] & ~seen; nb != 0; nb &= nb - 1) {
+          const size_t v = static_cast<size_t>(std::countr_zero(nb));
+          seen |= uint64_t{1} << v;
+          parent[v] = u;
+          order[qlen++] = v;
+        }
+      }
+      if (seen == full) {
+        for (size_t i = n; i > 0; --i) {
+          const size_t v = order[i - 1];
+          subtree[v] |= uint64_t{1} << v;
+          if (v != 0) {
+            subtree[parent[v]] |= subtree[v];
+          }
+        }
+        size_t emitted = 0;
+        for (size_t i = 1; i < n; ++i) {
+          const uint64_t s2 = subtree[order[i]];
+          const uint64_t s1 = full & ~s2;
+          if (!satisfies_conflicts(s1, s2)) {
+            continue;
+          }
+          if (emitted >= max_pairs || !on_pair(s1, s2)) {
+            return false;
+          }
+          ++emitted;
+        }
+        return true;
+      }
+    }
   }
 
   size_t emitted = 0;
