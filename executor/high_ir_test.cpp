@@ -13147,8 +13147,12 @@ TEST(HighProgramTest, InputStagePromotionStaysLocalAndReadsSelectedRows) {
       EXPECT_EQ(result.ValueAt(i), input.RowAt(i)[0]);
   };
 
+  // Evict the process-wide JIT cache before each binding so R4b cache-hit
+  // promotion does not mask the cold per-worker warmup assertions.
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   check(binding, 0);
   check(binding, promoted);
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   auto worker = binding.CloneForWorker();
   check(worker, promoted);
   check(worker, 2 * promoted);

@@ -46,6 +46,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
@@ -260,6 +261,9 @@ TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {
 
   size_t expected_jit = 0;
   for (size_t worker : {0U, 1U}) {
+    // Evict cached kernels between workers so R4b cache-hit promotion does not
+    // mask the cold per-worker warmup check.
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
     DataChunk out;
     for (size_t i = 1; i <= batches; ++i) {
       ASSIGN_OR_ASSERT_FAIL(
