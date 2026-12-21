@@ -217,7 +217,7 @@ TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   const uint32_t selection[] = {7, 1, 7};
   int64_t args[] = {5, 2};
   int64_t out[3]{};
-  uint8_t nulls[3]{};
+  uint64_t nulls[1]{};
   uint32_t logical[3]{};
   const LambScalar::Output outputs[] = {{nullptr, args, out, nulls}};
 
@@ -228,7 +228,7 @@ TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
   for (uint32_t i = 0; i < 3; ++i) {
     EXPECT_EQ(logical[i], i);
     EXPECT_EQ(out[i], 7);
-    EXPECT_EQ(nulls[i], 0);
+    EXPECT_EQ((nulls[0] >> i) & 1U, 0U);
   }
   args[0] = 1;
   EXPECT_EQ(kernel->RunStage(outputs, selection, 3, nullptr, args, logical),
@@ -261,7 +261,7 @@ TEST(JitTest, SparseCheckedDefinitionsRetainAllFailureBits) {
   const LambScalar::Input input{data, nullptr};
   int64_t literals[] = {INT64_MIN, 2};
   int64_t a[2]{}, b[2]{};
-  uint8_t na[2]{}, nb[2]{};
+  uint64_t na[1]{}, nb[1]{};
   const LambScalar::Output outputs[] = {{&input, literals, a, na},
                                         {nullptr, nullptr, b, nb}};
   auto run = [&] {
@@ -305,7 +305,7 @@ TEST(JitTest, CheckedInvariantOverflowRequiresAPassingRow) {
   const LambScalar::Input inputs[] = {{values, nullptr}};
   int64_t cutoff = 9;
   int64_t a[2] = {-1, -1}, b[2] = {-1, -1};
-  uint8_t na[2]{}, nb[2]{};
+  uint64_t na[1]{}, nb[1]{};
   const LambScalar::Output outputs[] = {{inputs, literals, a, na},
                                         {nullptr, nullptr, b, nb}};
   uint32_t logical[2]{};
@@ -404,7 +404,7 @@ TEST(JitTest, NumericArenaFailureCannotBeCaughtByIsError) {
   uint64_t missing = 1;
   const LambScalar::Input input{&cell, &missing};
   int64_t bits{};
-  uint8_t nulls{};
+  uint64_t nulls{};
   auto run = [&] {
     return kernel->RunStage(&input, nullptr, nullptr, 1, &bits, &nulls, nullptr,
                             nullptr, nullptr, &arena);
@@ -436,7 +436,7 @@ TEST(JitTest, TypedNullRootsCannotHideUnreachableCheckedWork) {
   const int64_t input[] = {4, INT64_MAX};
   LambScalar::Input view{input, nullptr};
   int64_t values[2][2]{};
-  uint8_t nulls[2][2]{};
+  uint64_t nulls[2][1]{};
   const LambScalar::Output outputs[] = {
       {&view, nullptr, values[0], nulls[0]},
       {nullptr, nullptr, values[1], nulls[1]}};
@@ -444,7 +444,7 @@ TEST(JitTest, TypedNullRootsCannotHideUnreachableCheckedWork) {
   EXPECT_EQ(kernel->RunStage(outputs, nullptr, 0), 0U);
   ASSERT_EQ(kernel->RunStage(outputs, nullptr, 1), 1U);
   EXPECT_EQ(values[0][0], 8);
-  EXPECT_TRUE(nulls[1][0]);
+  EXPECT_TRUE((nulls[1][0] & 1U) != 0);
   EXPECT_EQ(kernel->RunStage(outputs, nullptr, 2), UINT64_MAX);
 }
 
@@ -481,7 +481,7 @@ TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndRetainsPublishedResults) {
   auto kernel = JitInt64Kernels::CompileStage(graph);
   ASSERT_TRUE(kernel);
   int64_t values[2]{};
-  uint8_t nulls[2]{};
+  uint64_t nulls[2]{};
   int64_t frame[4]{};
   const LambScalar::Output outputs[] = {
       {nullptr, frame, &values[0], &nulls[0]},
@@ -519,7 +519,7 @@ TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {
   const uint64_t missing = 2;
   const LambScalar::Input inputs[] = {{first, &missing}, {second, nullptr}};
   int64_t values[2][2]{};
-  uint8_t nulls[2][2]{};
+  uint64_t nulls[2][1]{};
   const LambScalar::Output outputs[] = {
       {inputs, nullptr, values[0], nulls[0]},
       {nullptr, nullptr, values[1], nulls[1]}};
@@ -533,8 +533,8 @@ TEST(JitTest, SharedBuiltinCacheDistinguishesZeroOperandFromAbsentArgument) {
     ASSERT_EQ(kernel->RunStage(outputs, nullptr, 2), 2U);
 
     EXPECT_EQ(values[1][0], arity == 1 ? 4 : 9);
-    EXPECT_FALSE(nulls[1][0]);
-    EXPECT_EQ(nulls[1][1], arity == 2);
+    EXPECT_FALSE((nulls[1][0] & 1U) != 0);
+    EXPECT_EQ(((nulls[1][0] >> 1U) & 1U) != 0, arity == 2);
     if (arity == 1) EXPECT_EQ(values[1][1], 3);
   }
 }
@@ -560,7 +560,7 @@ TEST(JitTest, PassingRowsShareComparisonsButKeepOperandOrder) {
   const uint64_t missing = 2;
   LambScalar::Input inputs[] = {{a, &missing}, {b, nullptr}};
   int64_t values[2][4]{};
-  uint8_t nulls[2][4]{};
+  uint64_t nulls[2][1]{};
   const LambScalar::Output outputs[] = {
       {inputs, nullptr, values[0], nulls[0]},
       {nullptr, nullptr, values[1], nulls[1]}};
@@ -574,8 +574,8 @@ TEST(JitTest, PassingRowsShareComparisonsButKeepOperandOrder) {
   for (size_t i : {0U, 1U}) {
     EXPECT_EQ(values[0][i], 0);
     EXPECT_EQ(values[1][i], 1);
-    EXPECT_FALSE(nulls[0][i]);
-    EXPECT_FALSE(nulls[1][i]);
+    EXPECT_FALSE((nulls[0][0] >> i) & 1U);
+    EXPECT_FALSE((nulls[1][0] >> i) & 1U);
   }
 }
 
@@ -616,7 +616,7 @@ TEST(JitTest, PassingRowsLinkPhysicalDefinitionsAndRecheckBindings) {
   LambScalar::Input view = inputs[0];
   int64_t threshold = 5, add = 42;
   int64_t values[2][4]{};
-  uint8_t nulls[2][4]{};
+  uint64_t nulls[2][1]{};
   const LambScalar::Output outputs[] = {
       {&view, &add, values[0], nulls[0]},
       {nullptr, nullptr, values[1], nulls[1]}};
@@ -665,7 +665,7 @@ TEST(JitTest, RecoveredFilterErrorsCannotSupplyProjectionValues) {
   const int64_t input[] = {1, INT64_MIN};
   const LambScalar::Input view{input, nullptr};
   int64_t values[2]{};
-  uint8_t nulls[2]{};
+  uint64_t nulls[1]{};
   uint32_t rows[2]{};
 
   EXPECT_EQ(kernel->RunStage(&view, nullptr, nullptr, 1, values, nulls, &view,
@@ -704,7 +704,7 @@ TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {
   const uint32_t selected[] = {0, 1, 2, 1};
   uint32_t rows[4]{};
   int64_t output[3][4]{};
-  uint8_t nulls[3][4]{};
+  uint64_t nulls[3][1]{};
   LambScalar::Output descriptors[] = {{&input, &literal, output[0], nulls[0]},
                                       {nullptr, nullptr, output[1], nulls[1]},
                                       {nullptr, nullptr, output[2], nulls[2]}};
@@ -716,7 +716,8 @@ TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {
     ASSERT_EQ(run(k ? second : first), 3U);
     for (size_t i = 0; i < 3; ++i) {
       EXPECT_EQ(rows[i], i + 1);
-      for (const auto& bitmap : nulls) EXPECT_EQ(bitmap[i], i == 1);
+      for (const auto& bitmap : nulls)
+        EXPECT_EQ(((bitmap[0] >> i) & 1U) != 0, i == 1);
       if (i != 1) {
         EXPECT_EQ(output[k][i], 7);
         EXPECT_EQ(std::bit_cast<double>(output[1 - k][i]), 3.5);
@@ -754,7 +755,7 @@ TEST(JitTest, RejectsMissingBindingsBeforeEnteringFusedStage) {
   const int64_t x = 3, zero = 0, one = 1;
   const LambScalar::Input input{&x, nullptr};
   int64_t a = -1, b = -1;
-  uint8_t na{}, nb{};
+  uint64_t na{}, nb{};
   uint32_t row{};
   LambScalar::Output outputs[] = {{&input, nullptr, &a, &na},
                                   {&input, nullptr, &b, &nb}};
@@ -806,7 +807,7 @@ TEST(JitTest, UnaryStageCacheDistinguishesOperationsWithSameShape) {
   const int64_t x = 7;
   const LambScalar::Input column{&x, nullptr};
   int64_t out{};
-  uint8_t missing{};
+  uint64_t missing{};
 
   ASSERT_EQ(invert->RunStage(&column, nullptr, nullptr, 1, &out, &missing), 1U);
   EXPECT_EQ(out, -8);
@@ -842,13 +843,13 @@ TEST(JitTest, StrictLogicalInputsRejectOnlyActiveInvalidWords) {
     const uint64_t missing = (1ULL << 2) | (1ULL << 4);
     const LambScalar::Input inputs[] = {{lhs, &missing}, {rhs, nullptr}};
     int64_t result[2]{};
-    uint8_t nulls[2]{};
+    uint64_t nulls[1]{};
     const uint32_t order[] = {0, 4};
 
     ASSERT_EQ(stage->RunStage(inputs, nullptr, order, 2, result, nulls), 2U);
     EXPECT_EQ(result[0], stop);
-    EXPECT_EQ(nulls[0], 0);
-    EXPECT_NE(nulls[1], 0);
+    EXPECT_EQ(nulls[0] & 1U, 0U);
+    EXPECT_NE((nulls[0] >> 1U) & 1U, 0U);
     for (uint32_t row : {1U, 2U, 3U})
       EXPECT_EQ(stage->RunStage(inputs, nullptr, &row, 1, result, nulls),
                 UINT64_MAX);
@@ -882,7 +883,7 @@ TEST(JitTest, UnaryStageMasksOnlySkippedCaseAndBooleanBranches) {
   uint64_t nulls = 0;
   const LambScalar::Input inputs[] = {{guard, &nulls}, {x, nullptr}};
   int64_t out[3]{};
-  uint8_t missing[3]{};
+  uint64_t missing[1]{};
   const uint32_t order[] = {1, 3, 0};
   uint32_t logical[3]{};
 
@@ -927,7 +928,7 @@ TEST(JitTest, MultiOutputStageCompactsMixedTypesAndRejectsPartialResults) {
   const uint32_t selection[] = {2, 3, 0, 1, 4, 2};
   uint32_t rows[6]{};
   int64_t integers[6]{}, bits[6]{};
-  uint8_t int_nulls[6]{}, div_nulls[6]{};
+  uint64_t int_nulls[1]{}, div_nulls[1]{};
   const LambScalar::Output outputs[] = {{&number, params, integers, int_nulls},
                                         {div_inputs, nullptr, bits, div_nulls}};
   auto run = [&] {
@@ -938,8 +939,8 @@ TEST(JitTest, MultiOutputStageCompactsMixedTypesAndRejectsPartialResults) {
   for (size_t i = 0; i < 4; ++i) {
     EXPECT_EQ(rows[i], (std::array{0U, 2U, 4U, 5U})[i]);
     EXPECT_EQ(integers[i], (std::array{25, 15, 21, 25})[i]);
-    EXPECT_EQ(int_nulls[i], 0);
-    EXPECT_EQ(div_nulls[i], i == 2);
+    EXPECT_EQ((int_nulls[0] >> i) & 1U, 0U);
+    EXPECT_EQ(((div_nulls[0] >> i) & 1U) != 0, i == 2);
     if (i != 2) {
       EXPECT_EQ(std::bit_cast<double>(bits[i]), i == 1 ? 3.5 : 4.0);
     }
@@ -971,7 +972,7 @@ TEST(JitTest, MultiOutputStageCacheSeparatesShapeAndRebindsEachColumn) {
   const int64_t x = 10, a = 2, b = 3;
   const LambScalar::Input input{&x, nullptr};
   int64_t first{}, second{};
-  uint8_t n1{}, n2{};
+  uint64_t n1{}, n2{};
   LambScalar::Output outputs[] = {{&input, &a, &first, &n1},
                                   {&input, &b, &second, &n2}};
   const LambScalar* programs[] = {&add, &sub};
@@ -1033,7 +1034,7 @@ TEST(JitTest, ConditionalAndCoalesceStagesMatchLazyAstBranches) {
   const int64_t literals[] = {0, 1};
   const uint32_t order[] = {2, 0, 3, 1, 0, 4, 5};
   int64_t output[std::size(order)]{};
-  uint8_t nulls[std::size(order)]{};
+  uint64_t nulls[1]{};
 
   ASSERT_EQ(kernel->RunStage(inputs, literals, order, 5, output, nulls), 5U);
   for (uint32_t lane = 0; lane < std::size(order); ++lane) {
@@ -1045,7 +1046,7 @@ TEST(JitTest, ConditionalAndCoalesceStagesMatchLazyAstBranches) {
       auto expected = ast->TryEvaluate(row, schema);
       if (lane < 5) {
         ASSERT_TRUE(expected.HasValue());
-        EXPECT_EQ(nulls[lane], 0U);
+        EXPECT_EQ((nulls[0] >> lane) & 1U, 0U);
         EXPECT_EQ(Value(output[lane]), expected.Value());
       } else {
         ASSERT_FALSE(expected.HasValue());
@@ -1083,13 +1084,10 @@ TEST(JitTest, DoubleSelectMasksOnlyUnchosenErrorsAndPreservesBits) {
   const LambScalar::Input inputs[] = {{p, &null_p}, {x, &null_x}, {y, nullptr}};
   const int64_t literals[] = {0, 1};
   int64_t output[5]{};
-  uint8_t nulls[5]{};
+  uint64_t nulls[1]{};
 
   ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 4, output, nulls), 4U);
-  EXPECT_EQ(nulls[0], 1U);
-  EXPECT_EQ(nulls[1], 1U);
-  EXPECT_EQ(nulls[2], 0U);
-  EXPECT_EQ(nulls[3], 0U);
+  EXPECT_EQ(nulls[0] & 0xFU, 0b0011U);
   EXPECT_EQ(output[2], std::bit_cast<int64_t>(-0.));
   EXPECT_EQ(output[3], std::bit_cast<int64_t>(0.5));
   EXPECT_EQ(kernel->RunStage(inputs, literals, nullptr, 5, output, nulls),
@@ -1134,16 +1132,16 @@ TEST(JitTest, NumericCastChecksOperandTypeAndSeparatesSafeCacheEntries) {
   const LambScalar::Input input{values, &missing};
   const uint32_t order[] = {3, 2, 1, 0, 4};
   int64_t out[5]{};
-  uint8_t nulls[5]{};
+  uint64_t nulls[1]{};
 
   ASSERT_EQ(cast->RunStage(&input, nullptr, order, 4, out, nulls), 4U);
   EXPECT_EQ(out[0], INT64_MIN);
-  EXPECT_EQ(nulls[1], 1U);
+  EXPECT_EQ((nulls[0] >> 1U) & 1U, 1U);
   EXPECT_EQ(out[2], -2);
   EXPECT_EQ(out[3], 2);
   EXPECT_EQ(cast->RunStage(&input, nullptr, order, 5, out, nulls), UINT64_MAX);
   ASSERT_EQ(try_cast->RunStage(&input, nullptr, order, 5, out, nulls), 5U);
-  EXPECT_EQ(nulls[4], 1U);
+  EXPECT_EQ((nulls[0] >> 4U) & 1U, 1U);
 }
 
 TEST(JitTest, MixedBranchPromotesCheckedIntegersOnlyAtTheJoin) {
@@ -1175,15 +1173,15 @@ TEST(JitTest, MixedBranchPromotesCheckedIntegersOnlyAtTheJoin) {
   const LambScalar::Input input{x, &missing};
   const int64_t literals[] = {1, std::bit_cast<int64_t>(-0.0)};
   int64_t out[4]{};
-  uint8_t nulls[4]{};
+  uint64_t nulls[1]{};
 
   ASSERT_EQ(kernel->RunStage(&input, literals, nullptr, 4, out, nulls), 4U);
 
   EXPECT_EQ(out[0], std::bit_cast<int64_t>(static_cast<double>(large + 1)));
   EXPECT_EQ(out[1], literals[1]);
   EXPECT_EQ(out[2], std::bit_cast<int64_t>(-2.0));
-  EXPECT_EQ(nulls[0] | nulls[1] | nulls[2], 0);
-  EXPECT_EQ(nulls[3], 1U);
+  EXPECT_EQ(nulls[0] & 0b0111U, 0U);
+  EXPECT_EQ((nulls[0] >> 3U) & 1U, 1U);
 }
 
 TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
@@ -1207,7 +1205,7 @@ TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
       {x, nullptr}, {y, nullptr}, {y, nullptr}, {x, nullptr}};
   const int64_t literal = 7;
   int64_t out[2]{};
-  uint8_t nulls[2]{};
+  uint64_t nulls[1]{};
   program.num_frame_slots = 1;
   for (auto kind : {kNull, kFrameSlot}) {
     program.code[5].kind = kind;
@@ -1216,7 +1214,7 @@ TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
     const auto* literals = kind == kNull ? nullptr : &literal;
 
     ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 1, out, nulls), 1U);
-    EXPECT_EQ(nulls[0], kind == kNull);
+    EXPECT_EQ((nulls[0] & 1U) != 0, kind == kNull);
     if (kind == kFrameSlot) {
       EXPECT_EQ(out[0], literal);
     }
@@ -1237,7 +1235,7 @@ TEST(JitTest, LogicalStagesMatchThreeValuedTruthTablesAndSelectionOrder) {
   const uint32_t order[] = {8, 2, 4, 3, 7, 6, 5, 1, 0, 4};
   constexpr auto count = std::size(order);
   int64_t values[count]{};
-  uint8_t missing[count]{};
+  uint64_t missing[1]{};
   uint32_t rows[count]{};
   for (auto op : {Op::kAnd, Op::kOr}) {
     LambScalar predicate{{{kInput, 0},
@@ -1262,8 +1260,9 @@ TEST(JitTest, LogicalStagesMatchThreeValuedTruthTablesAndSelectionOrder) {
           TryEvaluateBinary(op, physical >= 6 ? Value() : Value(x[physical]),
                             physical % 3 == 2 ? Value() : Value(y[physical]));
       ASSERT_TRUE(result.HasValue());
-      ASSERT_EQ(missing[lane], result.Value().IsNull());
-      if (missing[lane]) continue;
+      const bool is_null = ((missing[0] >> lane) & 1U) != 0;
+      ASSERT_EQ(is_null, result.Value().IsNull());
+      if (is_null) continue;
       EXPECT_EQ(values[lane], result.Value().Truthy());
       if (result.Value().Truthy()) expected.push_back(lane);
     }
@@ -1322,7 +1321,7 @@ TEST(JitTest, LogicalStageMasksOnlyInactiveRightSubtreeErrors) {
     for (uint32_t i = 0; i < std::size(x); ++i) {
       SCOPED_TRACE(i);
       int64_t out = 0;
-      uint8_t missing = 99;
+      uint64_t missing = 99;
       uint32_t row = 99;
       const auto result = ast->TryEvaluate(
           Row({i >= 6 ? Value() : Value(x[i]),
@@ -1332,8 +1331,8 @@ TEST(JitTest, LogicalStageMasksOnlyInactiveRightSubtreeErrors) {
 
       ASSERT_EQ(n, result.HasValue() ? 1U : UINT64_MAX);
       if (result.HasValue()) {
-        ASSERT_EQ(missing, result.Value().IsNull());
-        if (!missing) {
+        ASSERT_EQ((missing & 1U) != 0, result.Value().IsNull());
+        if ((missing & 1U) == 0) {
           EXPECT_EQ(out, result.Value().Truthy());
         }
       }
@@ -1480,7 +1479,7 @@ TEST(JitTest, DateComparisonsAndNullTestsMatchAstOnSelectedRows) {
     auto select = JitInt64Kernels::CompileSelection(program);
     ASSERT_TRUE(project && select);
     int64_t out[n];
-    uint8_t missing[n];
+    uint64_t missing[1]{};
     uint32_t rows[n];
 
     ASSERT_EQ(project->RunStage(inputs, literal, order, n, out, missing), n);
@@ -1499,7 +1498,7 @@ TEST(JitTest, DateComparisonsAndNullTestsMatchAstOnSelectedRows) {
       auto result = root.kind == kUnary ? TryEvaluateUnary(root.unary, lhs)
                                         : TryEvaluateBinary(root.op, lhs, rhs);
       ASSERT_TRUE(result.HasValue());
-      EXPECT_EQ(missing[lane], result.Value().IsNull());
+      EXPECT_EQ(((missing[0] >> lane) & 1U) != 0, result.Value().IsNull());
       if (result.Value().IsNull()) continue;
       EXPECT_EQ(out[lane], result.Value().Truthy());
       if (result.Value().Truthy()) {
@@ -1550,7 +1549,7 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
   const uint32_t selection[] = {1, 6, 2, 3, 4, 0, 5, 1};
   constexpr auto count = std::size(selection);
   int64_t output[count]{};
-  uint8_t missing[count]{};
+  uint64_t missing[1]{};
   uint32_t rows[count]{};
   auto input = [&](ValueType type) -> LambScalar::Input {
     if (type == kDouble) return {doubles, &nulls};
@@ -1585,8 +1584,9 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
         };
         auto result = TryEvaluateBinary(op, cell(lhs), cell(rhs));
         ASSERT_TRUE(result.HasValue());
-        ASSERT_EQ(missing[lane], result.Value().IsNull());
-        if (missing[lane]) continue;
+        const bool is_null = ((missing[0] >> lane) & 1U) != 0;
+        ASSERT_EQ(is_null, result.Value().IsNull());
+        if (is_null) continue;
         ASSERT_EQ(result.Value().type, type);
         if (type == kDouble) {
           const auto d = result.Value().value.double_value;
@@ -1639,7 +1639,7 @@ TEST(JitTest, StageShiftsAreLogicalAndMaskInvalidLanes) {
     ASSERT_TRUE(kernel);
     ASSERT_TRUE(fused);
     int64_t result[n]{};
-    uint8_t nulls[n]{};
+    uint64_t nulls[1]{};
     uint32_t rows[n]{};
     const int64_t zero = 0;
 
@@ -1651,8 +1651,8 @@ TEST(JitTest, StageShiftsAreLogicalAndMaskInvalidLanes) {
     EXPECT_EQ(result[2], 0);
     EXPECT_EQ(result[3], INT64_MIN);
     EXPECT_EQ(result[4], 0);
-    EXPECT_TRUE(nulls[5]);
-    EXPECT_TRUE(nulls[6]);
+    EXPECT_TRUE((nulls[0] >> 5U) & 1U);
+    EXPECT_TRUE((nulls[0] >> 6U) & 1U);
     EXPECT_EQ(result[7], result[0]);
     EXPECT_EQ(kernel->RunStage(inputs, nullptr, selection, n, result, nulls),
               UINT64_MAX);
@@ -1666,9 +1666,9 @@ TEST(JitTest, StageShiftsAreLogicalAndMaskInvalidLanes) {
     auto safe = JitInt64Kernels::CompileStage(stage);
     ASSERT_TRUE(safe);
     ASSERT_EQ(safe->RunStage(inputs, nullptr, selection, n, result, nulls), n);
-    EXPECT_TRUE(nulls[8]);
-    EXPECT_TRUE(nulls[9]);
-    EXPECT_FALSE(nulls[2]);
+    EXPECT_TRUE((nulls[0] >> 8U) & 1U);
+    EXPECT_TRUE((nulls[0] >> 9U) & 1U);
+    EXPECT_FALSE((nulls[0] >> 2U) & 1U);
   }
 }
 
@@ -1710,7 +1710,7 @@ TEST(JitTest, StageDivisionPromotesAllNumericPairsAndMatchesAst) {
             i == 3 ? Value() : (rhs == kDouble ? Value(y[i]) : Value(right[i]));
         auto result = TryEvaluateBinary(op, a, b);
         int64_t output = 0;
-        uint8_t missing = 99;
+        uint64_t missing = 99;
         const auto n =
             kernel->RunStage(inputs, nullptr, &i, 1, &output, &missing);
 
@@ -1720,8 +1720,9 @@ TEST(JitTest, StageDivisionPromotesAllNumericPairsAndMatchesAst) {
           continue;
         }
         ASSERT_EQ(n, 1U);
-        ASSERT_EQ(missing, result.Value().IsNull());
-        if (missing) continue;
+        const bool is_null = (missing & 1U) != 0;
+        ASSERT_EQ(is_null, result.Value().IsNull());
+        if (is_null) continue;
         ASSERT_EQ(result.Value().type, kDouble);
         const auto expected = result.Value().value.double_value;
         if (std::isnan(expected)) {
@@ -1754,7 +1755,7 @@ TEST(JitTest, StageDivisionHonorsSelectionAndFusedFilter) {
   const int64_t zero = 0, one = 1;
   uint32_t rows[5]{};
   int64_t output[5]{};
-  uint8_t missing[5]{};
+  uint64_t missing[1]{};
 
   ASSERT_EQ(fused->RunStage(inputs, nullptr, order, 5, output, missing,
                             inputs + 1, &zero, rows),
@@ -1788,7 +1789,7 @@ TEST(JitTest, NumericStagePreservesRoundingAndMaskedOverflow) {
   int64_t literals[] = {std::bit_cast<int64_t>(1. - 0x1p-27),
                         std::bit_cast<int64_t>(-1.)};
   int64_t out[3]{};
-  uint8_t missing[3]{};
+  uint64_t missing[1]{};
   uint32_t rows[3]{};
 
   // Fusing the multiply and add would produce -2^-54 instead of +0.
@@ -1805,7 +1806,7 @@ TEST(JitTest, NumericStagePreservesRoundingAndMaskedOverflow) {
   const uint64_t nulls = 2;
   input.nulls = &nulls;
   ASSERT_EQ(kernel->RunStage(&input, literals, nullptr, 3, out, missing), 3U);
-  EXPECT_EQ(missing[1], 1);
+  EXPECT_EQ((missing[0] >> 1U) & 1U, 1U);
   EXPECT_EQ(std::bit_cast<double>(out[2]),
             std::numeric_limits<double>::infinity());
 }
@@ -1838,7 +1839,7 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
   const uint32_t selection[] = {3, 1, 2, 0, 3, 4};
   const int64_t delta = 1;
   int64_t output[6]{};
-  uint8_t missing[6]{};
+  uint64_t missing[1]{};
   uint32_t rows[6]{};
   for (auto op : {Op::kEquals, Op::kNotEquals, Op::kLessThan,
                   Op::kLessThanEquals, Op::kGreaterThan, Op::kGreaterThanEquals,
@@ -1861,8 +1862,9 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
       auto result = TryEvaluateBinary(op, Value(x[i] + delta),
                                       i == 2 ? Value() : Value(y[i]));
       ASSERT_TRUE(result.HasValue());
-      ASSERT_EQ(missing[lane], result.Value().IsNull());
-      if (missing[lane]) continue;
+      const bool is_null = ((missing[0] >> lane) & 1U) != 0;
+      ASSERT_EQ(is_null, result.Value().IsNull());
+      if (is_null) continue;
       EXPECT_EQ(output[lane], result.Value().Truthy());
       if (output[lane]) expected[n++] = lane;
     }
@@ -1874,7 +1876,7 @@ TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
     for (size_t i = 0; i < n; ++i) {
       EXPECT_EQ(rows[i], expected[i]);
       EXPECT_EQ(output[i], x[selection[expected[i]]] * 3 + 1);
-      EXPECT_EQ(missing[i], 0);
+      EXPECT_EQ((missing[0] >> i) & 1U, 0U);
     }
     // The last row overflows before its NULL right operand is compared.
     EXPECT_EQ(select->RunSelection(inputs, &delta, selection, 6, rows),
@@ -1909,7 +1911,7 @@ TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   LambScalar::Input inputs[] = {{a, nullptr}, {b, &null_b}};
   const int64_t literals[] = {1};
   int64_t out[3]{};
-  uint8_t nulls[3]{};
+  uint64_t nulls[1]{};
 
   EXPECT_EQ(kernel->RunStage(inputs, literals, nullptr, 2, out, nulls),
             UINT64_MAX);
@@ -1917,9 +1919,7 @@ TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 3, out, nulls), 3U);
 
   EXPECT_EQ(out[0], 7);
-  EXPECT_EQ(nulls[0], 0);
-  EXPECT_EQ(nulls[1], 1);
-  EXPECT_EQ(nulls[2], 1);
+  EXPECT_EQ(nulls[0] & 0b0111U, 0b0110U);
 }
 
 TEST(JitTest, ScalarDagRejectsDeadErroringOrFatalInstructions) {
@@ -1961,14 +1961,14 @@ TEST(JitTest, ScalarStageCacheSeparatesOperandsAndOpcodes) {
     auto kernel = JitInt64Kernels::CompileStage(program);
     ASSERT_TRUE(kernel);
     int64_t out[3]{};
-    uint8_t nulls[3]{99, 99, 99};
+    uint64_t nulls[1]{99};
 
     const auto n = kernel->RunStage(inputs, nullptr, selected, 3, out, nulls);
 
     ASSERT_EQ(n, 3U);
     EXPECT_EQ(out[0], expected);
     EXPECT_EQ(out[2], expected);
-    for (auto bit : nulls) EXPECT_EQ(bit, 0);
+    EXPECT_EQ(nulls[0] & 0b0111U, 0U);
   }
 }
 
@@ -1991,9 +1991,9 @@ TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
   const uint64_t value_nulls[] = {0, 1};
   const uint32_t selected[] = {65, 63, 0, 64, 1, 65, 66};
   std::array<int64_t, 7> output{};
-  std::array<uint8_t, 7> missing{};
+  std::array<uint64_t, 1> missing{};
   std::array<uint32_t, 7> logical{};
-  missing.fill(99);
+  missing.fill(UINT64_C(0x5555555555555555));
   logical.fill(99);
   auto run = [&](uint64_t n, int64_t factor, int64_t offset) {
     const LambScalar::Input input{values.data(), value_nulls};
@@ -2007,7 +2007,7 @@ TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
   EXPECT_EQ(run(0, 2, 1), 0U);
   ASSERT_EQ(run(6, 2, 1), 4U);
 
-  EXPECT_EQ(missing, (std::array<uint8_t, 7>{0, 0, 1, 0, 99, 99, 99}));
+  EXPECT_EQ(missing[0] & 0xFU, 0b0100U);
   EXPECT_EQ(logical, (std::array<uint32_t, 7>{0, 2, 3, 5, 99, 99, 99}));
   EXPECT_EQ(output[0], 7);
   EXPECT_EQ(output[1], -7);
@@ -2023,13 +2023,13 @@ TEST(JitTest, ScalarStageAcceptsAliasedInputsAndReboundConstants) {
   ASSERT_TRUE(kernel);
   std::array<int64_t, 1024> input{}, output{};
   std::iota(input.begin(), input.end(), -512);
-  std::array<uint8_t, 1024> missing{};
+  std::array<uint64_t, 16> missing{};
   std::array<uint32_t, 1024> logical{};
   const std::array<uint64_t, 16> bitmap{1ULL << 63, 1};
 
   for (auto n : {1U, 63U, 64U, 65U, 1023U, 1024U}) {
     for (unsigned mask = 0; mask < 4; ++mask) {
-      missing.fill(99);
+      missing.fill(UINT64_C(0xAAAAAAAAAAAAAAAA));
       const int64_t literal = 511 - mask;
       const LambScalar::Input column{input.data(),
                                      mask & 2 ? bitmap.data() : nullptr};
@@ -2045,9 +2045,10 @@ TEST(JitTest, ScalarStageAcceptsAliasedInputsAndReboundConstants) {
         const bool bit = i == 63 || i == 64;
         if (input[i] > literal || ((mask & 1) && bit)) continue;
         EXPECT_EQ(logical[expected], i);
-        EXPECT_EQ(missing[expected], (mask & 2) && bit);
-        if (!missing[expected])
-          EXPECT_EQ(output[expected], input[i] * -2 + mask);
+        const bool is_null =
+            ((missing[expected >> 6] >> (expected & 63U)) & 1U) != 0;
+        EXPECT_EQ(is_null, (mask & 2) && bit);
+        if (!is_null) EXPECT_EQ(output[expected], input[i] * -2 + mask);
         ++expected;
       }
       EXPECT_EQ(count, expected);
@@ -2068,7 +2069,7 @@ TEST(JitTest, ProjectionMasksPhysicalNullsAndUnselectedOverflow) {
   const uint64_t bitmap[] = {1ULL << 63, 1};
   std::vector<uint32_t> rows{65, 63, 0, 64, 65, 66};
   std::vector<int64_t> output(7, 99);
-  std::vector<uint8_t> missing(7, 99);
+  std::vector<uint64_t> missing(1, 0);
   const LambScalar::Input column{input.data(), bitmap};
   int64_t literals[] = {2, 1};
   auto run = [&](size_t count) {
@@ -2077,7 +2078,7 @@ TEST(JitTest, ProjectionMasksPhysicalNullsAndUnselectedOverflow) {
   };
 
   ASSERT_EQ(run(5), 5);
-  EXPECT_EQ(missing, (std::vector<uint8_t>{0, 1, 0, 1, 0, 99, 99}));
+  EXPECT_EQ(missing[0], 0b01010U);
   EXPECT_EQ(output[0], -7);
   EXPECT_EQ(output[2], 7);
   EXPECT_EQ(output[4], -7);
@@ -2636,7 +2637,7 @@ TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
   std::vector<uint32_t> selected(input.size());
   std::vector<int64_t> projected(input.size());
   const int64_t literals[] = {3, 7};
-  std::vector<uint8_t> missing(input.size());
+  std::vector<uint64_t> missing((input.size() + 63U) / 64U);
 
   const auto count = filter->RunSelection(&column, &threshold, nullptr,
                                           input.size(), selected.data());
@@ -2651,7 +2652,7 @@ TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
       ASSERT_LT(seen, count);
       EXPECT_EQ(selected[seen++], index);
     }
-    EXPECT_FALSE(missing[index]);
+    EXPECT_FALSE((missing[index >> 6] >> (index & 63U)) & 1U);
     EXPECT_EQ(projected[index], (input[index] * 3) + 7);
   }
   EXPECT_EQ(seen, count);
@@ -2673,9 +2674,10 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
   }
 
   for (size_t count : {0U, 1U, 7U, 8U, 15U, 16U, 31U, 32U, 63U, 65U, 1023U}) {
+    const size_t words = (count + 63U) / 64U;
     std::vector<int64_t> input(count + 2, 0), output(count + 2, 12345);
     std::vector<int64_t> selected(count + 2, 123);
-    std::vector<uint8_t> filter_nulls(count + 2, 123);
+    std::vector<uint64_t> filter_nulls(words + 2, 0x123456789ABCDEF0ULL);
     for (int64_t generation : {0, 7}) {
       for (size_t i = 1; i <= count; ++i) {
         input[i] = static_cast<int64_t>(i) - 500 + generation;
@@ -2683,24 +2685,24 @@ TEST(JitTest, OptimizedKernelsHandleUnalignedTailsAndChangedInputs) {
 
       const LambScalar::Input column{input.data() + 1, nullptr};
       const int64_t literals[] = {-3, 5};
-      std::vector<uint8_t> missing(count + 2, 123);
+      std::vector<uint64_t> missing(words + 2, 0x123456789ABCDEF0ULL);
 
       ASSERT_EQ(filter->RunStage(&column, &generation, nullptr, count,
                                  selected.data() + 1, filter_nulls.data() + 1),
                 count);
-      EXPECT_EQ(filter_nulls.front(), 123);
-      EXPECT_EQ(filter_nulls.back(), 123);
+      EXPECT_EQ(filter_nulls.front(), 0x123456789ABCDEF0ULL);
+      EXPECT_EQ(filter_nulls.back(), 0x123456789ABCDEF0ULL);
       ASSERT_EQ(projection->RunStage(&column, literals, nullptr, count,
                                      output.data() + 1, missing.data() + 1),
                 count);
-      EXPECT_EQ(missing.front(), 123);
-      EXPECT_EQ(missing.back(), 123);
+      EXPECT_EQ(missing.front(), 0x123456789ABCDEF0ULL);
+      EXPECT_EQ(missing.back(), 0x123456789ABCDEF0ULL);
 
-      for (size_t i = 1; i <= count; ++i) {
-        EXPECT_FALSE(filter_nulls[i]);
-        EXPECT_FALSE(missing[i]);
-        EXPECT_EQ(selected[i], input[i] > generation);
-        EXPECT_EQ(output[i], (input[i] * -3) + 5);
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_FALSE((filter_nulls[1 + (i >> 6)] >> (i & 63U)) & 1U);
+        EXPECT_FALSE((missing[1 + (i >> 6)] >> (i & 63U)) & 1U);
+        EXPECT_EQ(selected[i + 1], input[i + 1] > generation);
+        EXPECT_EQ(output[i + 1], (input[i + 1] * -3) + 5);
       }
       EXPECT_EQ(selected.front(), 123);
       EXPECT_EQ(selected.back(), 123);
@@ -2728,7 +2730,7 @@ TEST(JitTest, OptimizedCheckedKernelsPreserveIntermediateOverflow) {
     input[2] = -1;
 
     const LambScalar::Input column{input.data(), nullptr};
-    std::vector<uint8_t> missing(count);
+    std::vector<uint64_t> missing((count + 63U) / 64U);
     int64_t literals[] = {2, 0};
     EXPECT_EQ(projection->RunStage(&column, literals, nullptr, count,
                                    output.data(), missing.data()),
@@ -2781,7 +2783,7 @@ TEST(JitTest, CompileStage_ForEveryComparisonOperator_MatchesScalarReference) {
     auto kernel = JitInt64Kernels::CompileStage(PredicateStage(op));
     ASSERT_TRUE(kernel);
     std::vector<int64_t> selected(input.size());
-    std::vector<uint8_t> nulls(input.size());
+    std::vector<uint64_t> nulls((input.size() + 63U) / 64U);
     const LambScalar::Input column{input.data(), nullptr};
 
     ASSERT_EQ(kernel->RunStage(&column, &constant, nullptr, input.size(),
@@ -2789,7 +2791,7 @@ TEST(JitTest, CompileStage_ForEveryComparisonOperator_MatchesScalarReference) {
               input.size());
 
     for (size_t index = 0; index < input.size(); ++index) {
-      EXPECT_FALSE(nulls[index]);
+      EXPECT_FALSE((nulls[index >> 6] >> (index & 63U)) & 1U);
       EXPECT_EQ(selected[index], scalar_match(op, input[index])) << index;
     }
   }
@@ -2853,7 +2855,7 @@ TEST(JitTest, JitKernelRejectsWrongAccessorAndOutputArity) {
   const int64_t literals[] = {1, 1};
   uint32_t selected[3]{};
   int64_t output[3]{};
-  uint8_t missing[3]{};
+  uint64_t missing[1]{};
 
   EXPECT_DEATH(static_cast<void>(projection->RunSelection(
                    &column, literals, nullptr, 3, selected)),
@@ -4179,7 +4181,7 @@ TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
   auto add = JitInt64Kernels::CompileStage(AffineStage(), &condition);
   ASSERT_TRUE(add);
   std::array<int64_t, 4> out{};
-  std::array<uint8_t, 4> nulls{};
+  std::array<uint64_t, 1> nulls{};
   auto run = [&](int64_t literal) {
     const LambScalar::Input column{xs.data(), nullptr};
     const int64_t literals[] = {1, INT64_MAX};
@@ -4644,7 +4646,7 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   ASSERT_TRUE(kernel);
   const std::array<int64_t, 4> values{0, 5, 1, 9};
   std::array<int64_t, 4> output{};
-  std::array<uint8_t, 4> nulls{};
+  std::array<uint64_t, 1> nulls{};
   std::array<uint32_t, 4> indices{};
 
   const LambScalar::Input input{values.data(), nullptr};
@@ -4731,7 +4733,7 @@ TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
     const LambScalar::Input in{&in_val, nullptr};
     const int64_t lits[] = {3, 2};
     int64_t out_val = 0;
-    uint8_t out_null = 1;
+    uint64_t out_null = 1;
     ASSERT_EQ(active->RunStage(&in, lits, nullptr, 1, &out_val, &out_null), 1U);
     EXPECT_EQ(out_null, 0U);
     EXPECT_EQ(out_val, 17);
@@ -6357,13 +6359,20 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
 
     const auto header = inner_pre.substr(0, inner_pre.find('\n'));
     EXPECT_NE(header.find("define internal "), std::string::npos) << header;
-    size_t ro_count = 0, out_count = 0;
+    size_t ro_count = 0, out_count = 0, rmw_null_count = 0;
     for (const auto& param : ExtractIrParams(header)) {
       if (param.find("ptr") == std::string::npos) continue;
       if (param.find("writeonly") != std::string::npos) {
         EXPECT_NE(param.find("noalias"), std::string::npos) << param;
         EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
         ++out_count;
+      } else if (param.find("noalias") != std::string::npos) {
+        // Output uint64_t null bitmap uses RMW for non-word-aligned offsets
+        // (L13), so it must be noalias + align 8 without writeonly/readonly.
+        EXPECT_EQ(param.find("readonly"), std::string::npos) << param;
+        EXPECT_NE(param.find("align 8"), std::string::npos) << param;
+        EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
+        ++rmw_null_count;
       } else {
         EXPECT_NE(param.find("readonly"), std::string::npos) << param;
         EXPECT_EQ(param.find("noalias"), std::string::npos) << param;
@@ -6373,6 +6382,7 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
     }
     EXPECT_GE(ro_count, 2U) << header;
     EXPECT_GE(out_count, 1U) << header;
+    EXPECT_EQ(rmw_null_count, (i == 0 || i == 1 || i == 3) ? 1U : 0U) << header;
 
     const auto pre_stats = AnalyzeNaturalLoops(inner_pre);
     EXPECT_GE(pre_stats.loop_count, 1U) << "stage.pre." << i;
@@ -6432,21 +6442,23 @@ TEST(JitTest, Step0WideStageUsesAliasScopeMetadataAndMatchesResults) {
   const std::array<uint64_t, 2> in_nulls{1ULL << 63, 1ULL};
   const LambScalar::Input shared_in{in_vals.data(), in_nulls.data()};
   std::vector<std::array<int64_t, 2>> lits(kOutputs);
+  const size_t out_words = (kRows + 63U) / 64U;
   std::vector<int64_t> out_vals(kOutputs * kRows, 0);
-  std::vector<uint8_t> out_nulls(kOutputs * kRows, 9);
+  std::vector<uint64_t> out_nulls(kOutputs * out_words, 9);
   std::vector<LambScalar::Output> outs;
   outs.reserve(kOutputs);
   for (size_t o = 0; o < kOutputs; ++o) {
     lits[o] = {static_cast<int64_t>(o + 1), static_cast<int64_t>(o * 10)};
     outs.push_back({&shared_in, lits[o].data(), out_vals.data() + o * kRows,
-                    out_nulls.data() + o * kRows});
+                    out_nulls.data() + o * out_words});
   }
 
   ASSERT_EQ(kernel->RunStage(outs, nullptr, kRows), kRows);
   for (size_t o = 0; o < kOutputs; ++o) {
     for (size_t r = 0; r < kRows; ++r) {
       const bool is_null = (r == 63 || r == 64);
-      EXPECT_EQ(out_nulls[o * kRows + r], is_null ? 1U : 0U);
+      EXPECT_EQ(((out_nulls[o * out_words + (r >> 6)] >> (r & 63U)) & 1U) != 0,
+                is_null);
       if (!is_null) {
         EXPECT_EQ(out_vals[o * kRows + r],
                   in_vals[r] * lits[o][0] + lits[o][1]);
@@ -6765,7 +6777,7 @@ TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
     const LambScalar::Input in_zero[] = {{a.data(), na.data()},
                                          {b_with_zero.data(), nb.data()}};
     std::vector<int64_t> out(std::max<size_t>(n, 1));
-    std::vector<uint8_t> out_null(std::max<size_t>(n, 1));
+    std::vector<uint64_t> out_null(std::max<size_t>((n + 63U) / 64U, 1));
 
     ASSERT_EQ(k_div->RunStage(in_ok, nullptr, nullptr, n, out.data(),
                               out_null.data()),
@@ -6776,7 +6788,8 @@ TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
       const Row row({an ? Value() : Value(a[i]), bn ? Value() : Value(b[i])});
       const auto expected = ast_div->TryEvaluate(row, schema);
       ASSERT_TRUE(expected.HasValue()) << "n=" << n << " i=" << i;
-      ASSERT_EQ(out_null[i] != 0, expected.Value().IsNull());
+      ASSERT_EQ(((out_null[i >> 6] >> (i & 63)) & 1U) != 0,
+                expected.Value().IsNull());
       if (!expected.Value().IsNull()) {
         const double got = std::bit_cast<double>(out[i]);
         const double want = expected.Value().AsDouble();
@@ -6799,7 +6812,7 @@ TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
           {an ? Value() : Value(a[i]), bn ? Value() : Value(b_with_zero[i])});
       const auto expected = ast_dist->TryEvaluate(row, schema);
       ASSERT_TRUE(expected.HasValue());
-      EXPECT_EQ(out_null[i], 0U);
+      EXPECT_EQ((out_null[i >> 6] >> (i & 63)) & 1U, 0U);
       EXPECT_EQ(out[i], expected.Value().Truthy() ? 1 : 0);
     }
 
@@ -6810,7 +6823,7 @@ TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
       const bool an = (na[i >> 6] >> (i & 63)) & 1U;
       const bool bn = (nb[i >> 6] >> (i & 63)) & 1U;
       if (!an && !bn && b_with_zero[i] == 0.0) {
-        EXPECT_EQ(out_null[i], 1U);
+        EXPECT_EQ((out_null[i >> 6] >> (i & 63)) & 1U, 1U);
       }
     }
     ASSERT_EQ(k_iferr->RunStage(in_zero, &fallback_lit, nullptr, n, out.data(),
@@ -6820,7 +6833,7 @@ TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
       const bool an = (na[i >> 6] >> (i & 63)) & 1U;
       const bool bn = (nb[i >> 6] >> (i & 63)) & 1U;
       if (!an && !bn && b_with_zero[i] == 0.0) {
-        EXPECT_EQ(out_null[i], 0U);
+        EXPECT_EQ((out_null[i >> 6] >> (i & 63)) & 1U, 0U);
         EXPECT_EQ(std::bit_cast<double>(out[i]), -42.0);
       }
     }
@@ -6872,7 +6885,7 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
   const uint64_t null_first = 1ULL;
   const uint64_t null_second = 2ULL;
   int64_t out0[2]{}, out1[2]{};
-  uint8_t n0[2]{}, n1[2]{};
+  uint64_t n0[1]{}, n1[1]{};
 
   {
     LambStageArena arena(&tiny_grant);
@@ -6922,7 +6935,7 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
   LambStageArena reuse_arena(&slab_grant);
   const LambScalar::Input many_in{many.data(), many_nulls.data()};
   std::vector<int64_t> lens(kRows, -1);
-  std::vector<uint8_t> len_nulls(kRows, 9);
+  std::vector<uint64_t> len_nulls((kRows + 63U) / 64U, 9);
 
   ASSERT_EQ(upper_only->RunStage(&many_in, nullptr, nullptr, kRows, lens.data(),
                                  len_nulls.data(), nullptr, nullptr, nullptr,
@@ -6931,9 +6944,9 @@ TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
   ASSERT_SUCCESS(reuse_arena.GetStatus());
   for (size_t i = 0; i < kRows; ++i) {
     if (i % 3 == 0) {
-      EXPECT_EQ(len_nulls[i], 1U);
+      EXPECT_EQ((len_nulls[i >> 6] >> (i & 63)) & 1U, 1U);
     } else {
-      EXPECT_EQ(len_nulls[i], 0U);
+      EXPECT_EQ((len_nulls[i >> 6] >> (i & 63)) & 1U, 0U);
       const int64_t want =
           (i == 2 || i == 5 || i == 8 || i == 1024) ? 5000 : 64;
       EXPECT_EQ(lens[i], want) << i;
@@ -7747,14 +7760,16 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
         .codes = codes, .first_row = 0, .nulls = na_b.data(), .base = 0};
 
     std::array<std::vector<int64_t>, 3> safe_v, iferr_v;
-    std::array<std::vector<uint8_t>, 3> safe_n, iferr_n;
+    std::array<std::vector<uint64_t>, 3> safe_n, iferr_n;
     std::array<std::vector<uint32_t>, 3> packed_rows;
     std::array<uint64_t, 3> packed_cnt{};
     for (size_t t = 0; t < kTiers.size(); ++t) {
       SCOPED_TRACE("n=" + std::to_string(n) + " tier=" + std::to_string(t));
       const auto& b = bundles[t];
+      const size_t nwords = (cap + 63U) / 64U;
       std::vector<int64_t> out(cap);
-      std::vector<uint8_t> out_n(cap);
+      std::vector<uint64_t> out_n(nwords);
+      std::vector<uint8_t> bc_n(cap);
       std::vector<uint32_t> lrows(cap);
 
       ASSERT_EQ(
@@ -7765,7 +7780,8 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
                        nb_b[i] ? Value() : Value(ib[i])});
         const auto want = ast_i->TryEvaluate(row, i_schema);
         ASSERT_TRUE(want.HasValue());
-        ASSERT_EQ(out_n[i] != 0, want.Value().IsNull());
+        ASSERT_EQ(((out_n[i >> 6] >> (i & 63U)) & 1U) != 0,
+                  want.Value().IsNull());
         if (!want.Value().IsNull()) EXPECT_EQ(out[i], want.Value().AsInt64());
       }
 
@@ -7775,7 +7791,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
                 n);
       for (size_t i = 0; i < n; ++i) {
         const size_t r = rev_sel[i];
-        ASSERT_EQ(out_n[i] != 0, na_b[r] != 0);
+        ASSERT_EQ(((out_n[i >> 6] >> (i & 63U)) & 1U) != 0, na_b[r] != 0);
         if (!na_b[r]) EXPECT_EQ(out[i], ia[r] * 4);
       }
 
@@ -7788,18 +7804,18 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
         if (na_b[i] || ia[i] <= pred_lit) continue;
         ASSERT_LT(expect_kept, kept);
         EXPECT_EQ(lrows[expect_kept], i);
-        EXPECT_EQ(out_n[expect_kept] != 0, nb_b[i] != 0);
+        EXPECT_EQ(((out_n[expect_kept >> 6] >> (expect_kept & 63U)) & 1U) != 0,
+                  nb_b[i] != 0);
         if (!nb_b[i]) EXPECT_EQ(out[expect_kept], ia[i] * 3 + ib[i]);
         ++expect_kept;
       }
       EXPECT_EQ(kept, expect_kept);
 
       bool any_null = false;
-      ASSERT_TRUE(
-          b.bc->Evaluate(bc_in, n, out.data(), out_n.data(), &any_null));
+      ASSERT_TRUE(b.bc->Evaluate(bc_in, n, out.data(), bc_n.data(), &any_null));
       for (size_t i = 0; i < n; ++i) {
         const bool is_n = na_b[i] || nb_b[i];
-        EXPECT_EQ(out_n[i] != 0, is_n);
+        EXPECT_EQ(bc_n[i] != 0, is_n);
         if (!is_n) EXPECT_EQ(out[i], ia[i] * 3 + ib[i]);
       }
 
@@ -7811,7 +7827,8 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
                        nb_b[i] ? Value() : Value(db[i])});
         const auto want = ast_div->TryEvaluate(row, d_schema);
         ASSERT_TRUE(want.HasValue());
-        ASSERT_EQ(out_n[i] != 0, want.Value().IsNull());
+        ASSERT_EQ(((out_n[i >> 6] >> (i & 63U)) & 1U) != 0,
+                  want.Value().IsNull());
         if (!want.Value().IsNull()) {
           const double got = std::bit_cast<double>(out[i]);
           const double exp = want.Value().AsDouble();
@@ -7832,17 +7849,17 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
                        nb_b[i] ? Value() : Value(db_zero[i])});
         const auto want = ast_dist->TryEvaluate(row, d_schema);
         ASSERT_TRUE(want.HasValue());
-        EXPECT_EQ(out_n[i], 0U);
+        EXPECT_EQ((out_n[i >> 6] >> (i & 63U)) & 1U, 0U);
         EXPECT_EQ(out[i], want.Value().Truthy() ? 1 : 0);
       }
 
       safe_v[t].assign(cap, 0);
-      safe_n[t].assign(cap, 0);
+      safe_n[t].assign(nwords, 0);
       ASSERT_EQ(b.k_safe->RunStage(d_zero, nullptr, nullptr, n,
                                    safe_v[t].data(), safe_n[t].data()),
                 n);
       iferr_v[t].assign(cap, 0);
-      iferr_n[t].assign(cap, 0);
+      iferr_n[t].assign(nwords, 0);
       ASSERT_EQ(b.k_iferr->RunStage(d_zero, &fallback_lit, nullptr, n,
                                     iferr_v[t].data(), iferr_n[t].data()),
                 n);
@@ -7879,7 +7896,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
       EXPECT_EQ(safe_n[t], safe_n[1]);
       EXPECT_EQ(iferr_n[t], iferr_n[1]);
       for (size_t i = 0; i < n; ++i) {
-        if (!safe_n[1][i]) {
+        if (((safe_n[1][i >> 6] >> (i & 63U)) & 1U) == 0) {
           const double g = std::bit_cast<double>(safe_v[t][i]);
           const double w = std::bit_cast<double>(safe_v[1][i]);
           if (std::isnan(w)) {
@@ -7888,7 +7905,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
             EXPECT_EQ(safe_v[t][i], safe_v[1][i]);
           }
         }
-        if (!iferr_n[1][i]) {
+        if (((iferr_n[1][i >> 6] >> (i & 63U)) & 1U) == 0) {
           const double g = std::bit_cast<double>(iferr_v[t][i]);
           const double w = std::bit_cast<double>(iferr_v[1][i]);
           if (std::isnan(w)) {
@@ -8029,7 +8046,7 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   std::array<uint64_t, 4> in_nulls{0, 0, 0, 0};
   std::array<int64_t, 4> lits{2, 5, 0, 0};
   std::array<int64_t, 4> out_v{77, 77, 77, 77};
-  std::array<uint8_t, 4> out_n{9, 9, 9, 9};
+  std::array<uint64_t, 1> out_n{9};
   std::array<uint32_t, 4> sel{0, 1, 2, 3};
   std::array<uint32_t, 4> lrows{8, 8, 8, 8};
   const LambScalar::Input in{buf.data(), in_nulls.data()};
@@ -8060,7 +8077,7 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
   expect_violation(
       [&] {
         EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4, out_v.data(),
-                                    reinterpret_cast<uint8_t*>(out_v.data())),
+                                    reinterpret_cast<uint64_t*>(out_v.data())),
                   UINT64_MAX);
       },
       "stage out_nulls==out_vals");
@@ -8075,7 +8092,7 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
       [&] {
         EXPECT_EQ(
             k_stage->RunStage(&in, lits.data(), sel.data(), 4, out_v.data(),
-                              reinterpret_cast<uint8_t*>(sel.data())),
+                              reinterpret_cast<uint64_t*>(sel.data())),
             UINT64_MAX);
       },
       "stage out_nulls==selection");
@@ -8087,7 +8104,7 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
                   UINT64_MAX);
       },
       "stage out overlaps selected span");
-  std::array<uint8_t, 4> out_n2{9, 9, 9, 9};
+  std::array<uint64_t, 1> out_n2{9};
   const LambScalar::Output dup_outs[] = {
       {&in, lits.data(), buf.data() + 4, out_n.data()},
       {&in, lits.data(), buf.data() + 5, out_n2.data()}};
@@ -8171,11 +8188,12 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
 
   // JitBranchlessProgram::{Evaluate, Filter}.
   const JitColumnInput bc_col{.values = buf.data()};
+  std::array<uint8_t, 4> bc_n{9, 9, 9, 9};
   bool any_null = false;
   expect_violation(
       [&] {
         EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, buf.data(),
-                                       out_n.data(), &any_null));
+                                       bc_n.data(), &any_null));
       },
       "bc out==in");
   expect_violation(
@@ -8191,8 +8209,8 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
                                      reinterpret_cast<uint8_t*>(buf.data())));
       },
       "bc keep==in");
-  EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, nullptr,
-                                 out_n.data(), &any_null));
+  EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, nullptr, bc_n.data(),
+                                 &any_null));
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
             expected_violations);
 
@@ -8509,14 +8527,14 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
       ASSERT_TRUE(kcc);
       ASSERT_TRUE(kcl);
       std::array<int64_t, 7> out{};
-      std::array<uint8_t, 7> nulls{};
+      std::array<uint64_t, 1> nulls{};
       ASSERT_EQ(
           kcc->RunStage(pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
           7U);
       for (size_t i = 0; i < 7; ++i) {
         const auto [ev, en] = eval_cmp(op, kLhs[i], (kLhsNulls >> i) & 1U,
                                        kRhs[i], (kRhsNulls >> i) & 1U);
-        EXPECT_EQ(nulls[i], en) << i;
+        EXPECT_EQ((nulls[0] >> i) & 1U, en) << i;
         if (!en) EXPECT_EQ(out[i], ev) << i;
       }
       ASSERT_EQ(kcl->RunStage(pair_in, &kCutoff, nullptr, 7, out.data(),
@@ -8525,7 +8543,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
       for (size_t i = 0; i < 7; ++i) {
         const auto [ev, en] =
             eval_cmp(op, kLhs[i], (kLhsNulls >> i) & 1U, kCutoff, false);
-        EXPECT_EQ(nulls[i], en) << i;
+        EXPECT_EQ((nulls[0] >> i) & 1U, en) << i;
         if (!en) EXPECT_EQ(out[i], ev) << i;
       }
     }
@@ -8559,12 +8577,12 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
       EXPECT_FALSE(p->BorrowsOutput());
     }
     std::array<int64_t, 7> out{};
-    std::array<uint8_t, 7> nulls{};
+    std::array<uint64_t, 1> nulls{};
     ASSERT_EQ(JitInt64Kernels::CompileStage(is_null)->RunStage(
                   pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
               7U);
     for (size_t i = 0; i < 7; ++i) {
-      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, 0U);
       EXPECT_EQ(out[i], static_cast<int64_t>((kLhsNulls >> i) & 1U));
     }
     ASSERT_EQ(
@@ -8572,7 +8590,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
             ->RunStage(pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
         7U);
     for (size_t i = 0; i < 7; ++i) {
-      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, 0U);
       EXPECT_EQ(out[i], static_cast<int64_t>(1U - ((kLhsNulls >> i) & 1U)));
     }
     ASSERT_EQ(JitInt64Kernels::CompileStage(coalesce)->RunStage(
@@ -8581,7 +8599,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
     for (size_t i = 0; i < 7; ++i) {
       const bool ln = (kLhsNulls >> i) & 1U;
       const bool rn = (kRhsNulls >> i) & 1U;
-      EXPECT_EQ(nulls[i], (ln && rn) ? 1U : 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, (ln && rn) ? 1U : 0U);
       if (!ln)
         EXPECT_EQ(out[i], kLhs[i]);
       else if (!rn)
@@ -8594,7 +8612,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
       const bool ln = (kLhsNulls >> i) & 1U;
       const bool rn = (kRhsNulls >> i) & 1U;
       const bool en = ln || (!rn && kLhs[i] == kRhs[i]);
-      EXPECT_EQ(nulls[i], en ? 1U : 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, en ? 1U : 0U);
       if (!en) EXPECT_EQ(out[i], kLhs[i]);
     }
     ASSERT_EQ(JitInt64Kernels::CompileStage(select_p)->RunStage(
@@ -8603,7 +8621,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
     for (size_t i = 0; i < 7; ++i) {
       const bool ln = (kLhsNulls >> i) & 1U;
       const bool rn = (kRhsNulls >> i) & 1U;
-      EXPECT_EQ(nulls[i], (!ln && rn) ? 1U : 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, (!ln && rn) ? 1U : 0U);
       if (ln)
         EXPECT_EQ(out[i], kCutoff);
       else if (!rn)
@@ -8613,7 +8631,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
                   pair_in, nullptr, nullptr, 7, out.data(), nulls.data()),
               7U);
     for (size_t i = 0; i < 7; ++i) {
-      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, 0U);
       EXPECT_EQ(out[i], 0);
     }
     ASSERT_EQ(
@@ -8622,7 +8640,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
         7U);
     for (size_t i = 0; i < 7; ++i) {
       const bool ln = (kLhsNulls >> i) & 1U;
-      EXPECT_EQ(nulls[i], ln ? 1U : 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, ln ? 1U : 0U);
       if (!ln) EXPECT_EQ(out[i], kLhs[i]);
     }
 
@@ -8656,7 +8674,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
       const LambScalar::Input in{vals.data(), bm.empty() ? nullptr : bm.data()};
       std::vector<uint32_t> kept_sel(n), kept_fused(n);
       std::vector<int64_t> out_v(n);
-      std::vector<uint8_t> out_n(n);
+      std::vector<uint64_t> out_n((n + 63U) / 64U);
       const int64_t fallback = 0;
       for (const bool use_sel : {false, true}) {
         const uint32_t* s = (use_sel && n > 0) ? rev_sel.data() : nullptr;
@@ -8678,7 +8696,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
         for (size_t j = 0; j < expected.size(); ++j) {
           EXPECT_EQ(kept_sel[j], expected[j]);
           EXPECT_EQ(kept_fused[j], expected[j]);
-          EXPECT_EQ(out_n[j], 0U);
+          EXPECT_EQ((out_n[j >> 6] >> (j & 63U)) & 1U, 0U);
           const size_t phys = s ? s[expected[j]] : expected[j];
           EXPECT_EQ(out_v[j], vals[phys]);
         }
@@ -8691,7 +8709,7 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
   auto id_k = JitInt64Kernels::CompileStage(id_prog);
   ASSERT_TRUE(id_k);
   std::array<int64_t, 8> buf{10, 20, 30, 40, 0, 0, 0, 0};
-  std::array<uint8_t, 4> out_n{};
+  std::array<uint64_t, 1> out_n{};
   const LambScalar::Input in{buf.data(), nullptr};
   const uint64_t before = jit_detail::TotalJitOverlapViolationsForTest();
   EXPECT_EQ(
@@ -8784,7 +8802,7 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
   const Decimal128Bits one = Decimal128Bits::FromInt64(1);
   const LambScalar::Input in128{&one, nullptr};
   int64_t out_v{};
-  uint8_t out_n{};
+  uint64_t out_n{};
   EXPECT_EQ(k_pass128->RunStage(&in128, nullptr, nullptr, 1, &out_v, &out_n,
                                 nullptr, nullptr, nullptr, &arena),
             UINT64_MAX);
@@ -8903,7 +8921,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
            {static_cast<const uint32_t*>(nullptr), sel.data()}) {
         LambStageArena a1, a2;
         std::array<int64_t, 6> vp{}, vb{};
-        std::array<uint8_t, 6> np{}, nb{};
+        std::array<uint64_t, 1> np{}, nb{};
         ASSERT_EQ(k_cmp64->RunStage(&in_p, lit.data(), s, 6, vp.data(),
                                     np.data(), nullptr, nullptr, nullptr, &a1),
                   6U);
@@ -8913,7 +8931,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
             6U);
         EXPECT_EQ(np, nb);
         for (size_t i = 0; i < 6; ++i)
-          if (!np[i]) EXPECT_EQ(vp[i], vb[i]) << i;
+          if (((np[0] >> i) & 1U) == 0) EXPECT_EQ(vp[i], vb[i]) << i;
 
         a1.Reset();
         a2.Reset();
@@ -8926,7 +8944,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
             6U);
         EXPECT_EQ(np, nb);
         for (size_t i = 0; i < 6; ++i)
-          if (!np[i]) EXPECT_EQ(vp[i], vb[i]) << i;
+          if (((np[0] >> i) & 1U) == 0) EXPECT_EQ(vp[i], vb[i]) << i;
       }
     }
 
@@ -8950,7 +8968,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
       const LambScalar::Input in_b{boxed128.data(), &d128_nulls};
       LambStageArena a1, a2;
       std::array<int64_t, 6> vp{}, vb{};
-      std::array<uint8_t, 6> np{}, nb{};
+      std::array<uint64_t, 1> np{}, nb{};
       ASSERT_EQ(k_cmp128->RunStage(&in_p, lit.data(), sel.data(), 6, vp.data(),
                                    np.data(), nullptr, nullptr, nullptr, &a1),
                 6U);
@@ -8960,14 +8978,14 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
           6U);
       EXPECT_EQ(np, nb);
       for (size_t i = 0; i < 6; ++i)
-        if (!np[i]) EXPECT_EQ(vp[i], vb[i]) << i;
+        if (((np[0] >> i) & 1U) == 0) EXPECT_EQ(vp[i], vb[i]) << i;
 
       a1.Reset();
       ASSERT_EQ(k_pass128->RunStage(&in_p, lit.data(), nullptr, 6, vp.data(),
                                     np.data(), nullptr, nullptr, nullptr, &a1),
                 6U);
       for (size_t i = 0; i < 6; ++i) {
-        ASSERT_EQ(np[i], 0U);
+        ASSERT_EQ((np[0] >> i) & 1U, 0U);
         const auto& got = *std::bit_cast<const Numeric128*>(vp[i]);
         const auto exp =
             ((d128_nulls >> i) & 1U) ? fallback : d128_vals[i].ToNumeric(scale);
@@ -8994,14 +9012,13 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
     const LambScalar::Input m_in[] = {
         {m64.data(), nullptr}, {m128.data(), nullptr}, {mnone.data(), nullptr}};
     std::array<int64_t, 2> mv{};
-    std::array<uint8_t, 2> mn{};
+    std::array<uint64_t, 1> mn{};
     LambStageArena ma;
     ASSERT_EQ(k_mix->RunStage(m_in, nullptr, nullptr, 2, mv.data(), mn.data(),
                               nullptr, nullptr, nullptr, &ma),
               2U);
-    EXPECT_EQ(mn[0], 0U);
+    EXPECT_EQ(mn[0] & 0x3U, 0U);
     EXPECT_EQ(mv[0], 1);
-    EXPECT_EQ(mn[1], 0U);
     EXPECT_EQ(mv[1], 0);
 
     // Escaping outputs across 0, 1, 63, 64, 65 rows (no stack overwrite).
@@ -9035,7 +9052,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
       const LambScalar::Input in{rows.data(), bm.empty() ? nullptr : bm.data()};
       const LambScalar::Input in2[] = {in, in};
       std::vector<int64_t> ov(n);
-      std::vector<uint8_t> on(n);
+      std::vector<uint64_t> on((n + 63U) / 64U);
       std::vector<uint32_t> kept(n);
       LambStageArena arena;
 
@@ -9045,7 +9062,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
           n);
       for (size_t i = 0; i < n; ++i) {
         const bool is_n = ((bm[i >> 6] >> (i & 63)) & 1U) || rows[i] == 1000;
-        ASSERT_EQ(on[i], is_n ? 1U : 0U) << i;
+        ASSERT_EQ((on[i >> 6] >> (i & 63U)) & 1U, is_n ? 1U : 0U) << i;
         if (!is_n) {
           const auto& got = *std::bit_cast<const Numeric128*>(ov[i]);
           EXPECT_EQ(got, Numeric128::FromRaw(rows[i] < 0 ? -1 : 0,
@@ -9060,7 +9077,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
                                  on.data(), nullptr, nullptr, nullptr, &arena),
                 n);
       for (size_t i = 0; i < n; ++i) {
-        ASSERT_EQ(on[i], 0U);
+        ASSERT_EQ((on[i >> 6] >> (i & 63U)) & 1U, 0U);
         const bool is_n = (bm[i >> 6] >> (i & 63)) & 1U;
         const auto& got = *std::bit_cast<const Numeric128*>(ov[i]);
         const auto exp =
@@ -9080,7 +9097,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
         if (!is_n && rows[i] > 1000) {
           ASSERT_LT(idx, cnt);
           EXPECT_EQ(kept[idx], i);
-          ASSERT_EQ(on[idx], 0U);
+          ASSERT_EQ((on[idx >> 6] >> (idx & 63U)) & 1U, 0U);
           const auto& got = *std::bit_cast<const Numeric128*>(ov[idx]);
           EXPECT_EQ(got,
                     Numeric128::FromRaw(0, static_cast<uint64_t>(rows[i]), 2))
@@ -9105,12 +9122,12 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
     const LambScalar::Input win{wv.data(), nullptr};
     const auto wlit = make_lit(Numeric128::FromRaw(0, 200, 2));
     std::vector<int64_t> out_v(kWide * 2);
-    std::vector<uint8_t> out_n(kWide * 2);
+    std::vector<uint64_t> out_n(kWide);
     std::vector<LambScalar::Output> outs;
     outs.reserve(kWide);
     for (size_t o = 0; o < kWide; ++o) {
       outs.push_back(
-          {&win, wlit.data(), out_v.data() + o * 2, out_n.data() + o * 2});
+          {&win, wlit.data(), out_v.data() + o * 2, out_n.data() + o});
     }
     LambStageArena wa;
     ASSERT_EQ(
@@ -9185,7 +9202,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
   ASSERT_TRUE(d_128);
   ASSERT_TRUE(d_none);
   alignas(32) std::array<int64_t, 24> raw{};
-  std::array<uint8_t, 4> out_n{};
+  std::array<uint64_t, 1> out_n{};
   const uint64_t all_null = 0xFULL;
   const LambScalar::Input in_raw{raw.data(), &all_null};
   LambStageArena da;
@@ -9453,7 +9470,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
     SCOPED_TRACE(static_cast<int>(tier));
     const ScopedTier force(tier);
     std::vector<int64_t> out(total);
-    std::vector<uint8_t> nulls(total);
+    std::vector<uint64_t> nulls((total + 63U) / 64U);
     for (const auto vt : {VT::kVarChar, VT::kBytes}) {
       SCOPED_TRACE(ValueTypeToString(vt));
       for (const auto op : kOps) {
@@ -9472,7 +9489,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
           const std::string_view lv = ln ? std::string_view{} : lhs_s[r].View();
           const std::string_view rv = rn ? std::string_view{} : rhs_s[r].View();
           const auto [ev, en] = eval_op(op, lv, ln, rv, rn);
-          ASSERT_EQ(nulls[r], en) << r;
+          ASSERT_EQ((nulls[r >> 6] >> (r & 63U)) & 1U, en) << r;
           if (!en) ASSERT_EQ(out[r], ev) << r;
         }
       }
@@ -9515,7 +9532,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
       ASSERT_TRUE(kcl);
       ASSERT_TRUE(klc);
       std::vector<int64_t> sv(m + 1);
-      std::vector<uint8_t> sn(m + 1);
+      std::vector<uint64_t> sn((m + 64U) / 64U);
       for (const size_t li : lit_indices) {
         const auto frame = make_text_lit(corpus[li]);
         ASSERT_EQ(kcl->RunStage(&single_in, frame.data(), nullptr, m + 1,
@@ -9526,7 +9543,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
           const auto [ev, en] =
               eval_op(op, in_n ? std::string_view{} : corpus[i], in_n,
                       corpus[li], false);
-          ASSERT_EQ(sn[i], en) << i << " lit=" << li;
+          ASSERT_EQ((sn[i >> 6] >> (i & 63U)) & 1U, en) << i << " lit=" << li;
           if (!en) ASSERT_EQ(sv[i], ev) << i << " lit=" << li;
         }
         ASSERT_EQ(klc->RunStage(&single_in, frame.data(), nullptr, m + 1,
@@ -9537,7 +9554,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
           const auto [ev, en] =
               eval_op(op, corpus[li], false,
                       in_n ? std::string_view{} : corpus[i], in_n);
-          ASSERT_EQ(sn[i], en) << i << " lit=" << li;
+          ASSERT_EQ((sn[i >> 6] >> (i & 63U)) & 1U, en) << i << " lit=" << li;
           if (!en) ASSERT_EQ(sv[i], ev) << i << " lit=" << li;
         }
       }
@@ -9575,7 +9592,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
         for (size_t i = 0; i < n; ++i) {
           const size_t p = s ? s[i] : i;
           const bool same = lhs_s[p].View() == rhs_s[p].View();
-          ASSERT_EQ(nulls[i], same ? 1U : 0U);
+          ASSERT_EQ((nulls[i >> 6] >> (i & 63U)) & 1U, same ? 1U : 0U);
           if (!same) {
             EXPECT_EQ(std::bit_cast<const StringSlice*>(out[i])->View(),
                       lhs_s[p].View());
@@ -9588,7 +9605,7 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
                               nulls.data()),
               m + 1);
     for (size_t i = 0; i <= m; ++i) {
-      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ((nulls[i >> 6] >> (i & 63U)) & 1U, 0U);
       EXPECT_EQ(out[i], i == m ? 1 : 0);
     }
 
@@ -9605,11 +9622,9 @@ TEST(JitTest, U3VarCharDirectSliceCompareByteOrderParityAndLike) {
     ASSERT_EQ(k_up->RunStage(u_in, nullptr, nullptr, 3, out.data(),
                              nulls.data(), nullptr, nullptr, nullptr, &arena),
               3U);
-    EXPECT_EQ(nulls[0], 0U);
+    EXPECT_EQ(nulls[0] & 0b0111U, 0b0100U);
     EXPECT_EQ(out[0], 1);
-    EXPECT_EQ(nulls[1], 0U);
     EXPECT_EQ(out[1], 1);
-    EXPECT_EQ(nulls[2], 1U);
 
     // LIKE continues to work, including trailing unescaped backslash errors.
     const LambScalar like_p{{{kInput, 0, 0, {}, VT::kVarChar},
@@ -9743,7 +9758,7 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
   const std::array<int64_t, 3> c0{1, 2, 3};
   const std::array<int64_t, 3> c2{10, 20, 30};
   std::array<int64_t, 3> out{};
-  std::array<uint8_t, 3> nulls{};
+  std::array<uint64_t, 1> nulls{};
   const std::array<int64_t, 4> lits{5, 999999, 3, 888888};
   // Unused slot 1 intentionally points at `out` to verify Tier D skips it.
   const LambScalar::Input ins[] = {
@@ -9757,7 +9772,7 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
         k->RunStage(ins, lits.data(), nullptr, 3, out.data(), nulls.data()),
         3U);
     for (size_t i = 0; i < 3; ++i) {
-      EXPECT_EQ(nulls[i], 0U);
+      EXPECT_EQ((nulls[0] >> i) & 1U, 0U);
       EXPECT_EQ(out[i], c2[i] * 3 + (c0[i] + 5) - c2[i]);
     }
   }
@@ -9806,7 +9821,7 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
   const LambScalar::Input dins[] = {{nullptr, nullptr}, {&dv, nullptr}};
   LambStageArena arena;
   int64_t dov{};
-  uint8_t don{};
+  uint64_t don{};
   ASSERT_EQ(dk->RunStage(dins, nullptr, nullptr, 1, &dov, &don, nullptr,
                          nullptr, nullptr, &arena),
             1U);
@@ -10026,12 +10041,11 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       const LambScalar::Input ins[] = {{c, nullptr}, {y, &yn}};
       const int64_t lits[] = {10, 20, 30, 0};
       int64_t out[3]{};
-      uint8_t nulls[3]{};
+      uint64_t nulls[1]{};
       ASSERT_EQ(tk->RunStage(ins, lits, nullptr, 2, out, nulls), 2U);
       EXPECT_EQ(std::bit_cast<double>(out[0]), 10.0);
       EXPECT_EQ(std::bit_cast<double>(out[1]), 7.0);
-      EXPECT_EQ(nulls[0], 0U);
-      EXPECT_EQ(nulls[1], 0U);
+      EXPECT_EQ(nulls[0] & 0b0011U, 0U);
       const uint32_t r2 = 2;
       EXPECT_EQ(tk->RunStage(ins, lits, &r2, 1, out, nulls), UINT64_MAX);
     }
@@ -10044,7 +10058,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       const LambScalar::Input in{xs, nullptr};
       const int64_t lits[] = {1, 5, 9};
       int64_t out[3]{};
-      uint8_t nulls[3]{};
+      uint64_t nulls[1]{};
       ASSERT_EQ(ok->RunStage(&in, lits, nullptr, 3, out, nulls), 3U);
       EXPECT_EQ(out[0], 1);
       EXPECT_EQ(out[1], 1);
@@ -10068,7 +10082,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       const int64_t lits[] = {3, 2};  // len=3 (id 0), pos=2 (id 1)
       LambStageArena arena;
       int64_t out{};
-      uint8_t null_out{};
+      uint64_t null_out{};
       ASSERT_EQ(sk->RunStage(&in, lits, nullptr, 1, &out, &null_out, nullptr,
                              nullptr, nullptr, &arena),
                 1U);
@@ -10086,7 +10100,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       const LambScalar::Input ins[] = {{xs, nullptr}, {ys, &yn}};
       const int64_t lit = 100;
       int64_t ov[4][2]{};
-      uint8_t on[4][2]{};
+      uint64_t on[4][1]{};
       const LambScalar::Output outs[] = {{ins, &lit, ov[0], on[0]},
                                          {ins, &lit, ov[1], on[1]},
                                          {ins, &lit, ov[2], on[2]},
@@ -10114,7 +10128,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       ASSERT_TRUE(k);
       LambStageArena arena(&grant);
       int64_t out{};
-      uint8_t null_out{};
+      uint64_t null_out{};
       const uint64_t rc = k->RunStage(ins, lits, nullptr, 1, &out, &null_out,
                                       nullptr, nullptr, nullptr, &arena);
       if (expect_ok) {
@@ -10246,7 +10260,7 @@ TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
       const LambScalar::Input ins[] = {{&zero, nullptr}, {&s, nullptr}};
       const int64_t ten = 10;
       int64_t ov[2]{};
-      uint8_t on[2]{};
+      uint64_t on[2]{};
       const LambScalar::Output outs[] = {{ins, &ten, &ov[0], &on[0]},
                                          {ins, &ten, &ov[1], &on[1]}};
       EXPECT_EQ(
@@ -10413,7 +10427,7 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
     const int64_t xs[] = {0, 5};
     const LambScalar::Input xin{xs, nullptr};
     int64_t ov[4][2]{};
-    uint8_t on[4][2]{};
+    uint64_t on[4][1]{};
     const LambScalar::Output outs[] = {{&xin, nullptr, ov[0], on[0]},
                                        {nullptr, nullptr, ov[1], on[1]},
                                        {nullptr, nullptr, ov[2], on[2]},
@@ -10429,7 +10443,7 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
     ASSERT_TRUE(kn);
     LambStageArena arena;
     int64_t nv{};
-    uint8_t nn{};
+    uint64_t nn{};
     ASSERT_EQ(kn->RunStage(nullptr, nullptr, nullptr, 1, &nv, &nn, nullptr,
                            nullptr, nullptr, &arena),
               1U);
@@ -10440,7 +10454,7 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
     auto ks = JitInt64Kernels::CompileStage(imm_str_out);
     ASSERT_TRUE(ks);
     int64_t sv{};
-    uint8_t sn{};
+    uint64_t sn{};
     ASSERT_EQ(ks->RunStage(nullptr, nullptr, nullptr, 1, &sv, &sn, nullptr,
                            nullptr, nullptr, &arena),
               1U);
@@ -10456,7 +10470,7 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
         StringSlice::MakeInline("")};
     const LambScalar::Input sin{slices, nullptr};
     int64_t cv[2]{};
-    uint8_t cn[2]{};
+    uint64_t cn[1]{};
     ASSERT_EQ(kc->RunStage(&sin, nullptr, nullptr, 2, cv, cn), 2U);
     EXPECT_EQ(cv[0], 1);
     EXPECT_EQ(cv[1], 0);
@@ -10736,7 +10750,7 @@ TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
     const LambScalar::Input h_in{&hay, nullptr};
     const LambScalar::Input h_null{&hay, &bit0};
     int64_t out[3]{};
-    uint8_t nulls[3]{};
+    uint64_t nulls[1]{};
     EXPECT_EQ(
         kl->RunStage(&h_in, bad_like_frame.data(), nullptr, 0, out, nulls), 0U);
     ASSERT_EQ(
@@ -11008,7 +11022,7 @@ TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
     const int64_t one = 1;
     const LambScalar::Input in{xs, nullptr};
     int64_t out[2]{};
-    uint8_t nulls[2]{};
+    uint64_t nulls[1]{};
     ASSERT_EQ(k_lane->RunStage(&in, &one, nullptr, 1, out, nulls), 1U);
     EXPECT_EQ(out[0], 2);
     EXPECT_EQ(k_lane->RunStage(&in, &one, nullptr, 2, out, nulls), UINT64_MAX);
@@ -11224,7 +11238,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
       const uint64_t null_mask = 1ULL;
       const LambScalar::Input null_in{&bad_x, &null_mask};
       int64_t nout = 0;
-      uint8_t nflag = 0;
+      uint64_t nflag = 0;
       ASSERT_EQ(kernel->RunStage(&null_in, frame, nullptr, 1, &nout, &nflag),
                 1U);
       EXPECT_EQ(nflag, 1U);
@@ -11232,7 +11246,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
       for (int64_t x : xs) {
         const LambScalar::Input in{&x, nullptr};
         int64_t out = 0;
-        uint8_t nf = 0;
+        uint64_t nf = 0;
         const uint64_t got =
             kernel->RunStage(&in, frame, nullptr, 1, &out, &nf);
         const bool expect_err = (d == 0) || (d == -1 && x == INT64_MIN);
@@ -11278,14 +11292,14 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
       const uint64_t null_mask = 1ULL;
       const LambScalar::Input null_in{&bad_x, &null_mask};
       int64_t nout = 0;
-      uint8_t nflag = 0;
+      uint64_t nflag = 0;
       ASSERT_EQ(kernel->RunStage(&null_in, nullptr, nullptr, 1, &nout, &nflag),
                 1U);
       EXPECT_EQ(nflag, 1U);
       for (int64_t x : xs) {
         const LambScalar::Input in{&x, nullptr};
         int64_t out = 0;
-        uint8_t nf = 0;
+        uint64_t nf = 0;
         const uint64_t got =
             kernel->RunStage(&in, nullptr, nullptr, 1, &out, &nf);
         if (d == 0 || (d == -1 && x == INT64_MIN)) {
@@ -11323,19 +11337,19 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     const uint64_t nmask = uint64_t{1} << 2U;
     const LambScalar::Input in{in_vals, &nmask};
     int64_t out[3]{};
-    uint8_t nf[3]{};
+    uint64_t nf[1]{};
     int64_t frame_zero[3] = {0, 0, 0};
     ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame_zero));
     ASSERT_EQ(kernel->RunStage(&in, frame_zero, nullptr, 3, out, nf), 3U);
     EXPECT_EQ(out[0], -77);
     EXPECT_EQ(out[1], -77);
-    EXPECT_EQ(nf[2], 1U);
+    EXPECT_EQ(nf[0], 0b100U);
     int64_t frame_neg1[3] = {-1, 0, 0};
     ASSERT_TRUE(PopulateLambDerivedFrame(prog, frame_neg1));
     ASSERT_EQ(kernel->RunStage(&in, frame_neg1, nullptr, 3, out, nf), 3U);
     EXPECT_EQ(out[0], -10);
     EXPECT_EQ(out[1], -77);
-    EXPECT_EQ(nf[2], 1U);
+    EXPECT_EQ(nf[0], 0b100U);
   }
 
   // InRange: (x >= lo) AND (x <= hi) via unsigned (u64)(x - lo) <= (u64)(hi -
@@ -11374,14 +11388,14 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     const uint64_t nmask = uint64_t{1} << 5U;
     const LambScalar::Input in{vals, &nmask};
     int64_t out[6]{};
-    uint8_t nf[6]{};
+    uint64_t nf[1]{};
     ASSERT_EQ(kernel->RunStage(&in, nullptr, nullptr, 6, out, nf), 6U);
     EXPECT_EQ(out[0], 0);
     EXPECT_EQ(out[1], 1);
     EXPECT_EQ(out[2], 1);
     EXPECT_EQ(out[3], 1);
     EXPECT_EQ(out[4], 0);
-    EXPECT_EQ(nf[5], 1U);
+    EXPECT_EQ(nf[0], 0b100000U);
   }
   {
     // Frame-slot bounds including inverted lo > hi and full INT64_MIN..MAX.
@@ -11405,13 +11419,13 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
              {10, 5}, {INT64_MIN, INT64_MAX}, {-1, 0}, {5, 5}}) {
       const int64_t lits[2] = {lo, hi};
       int64_t out[6]{};
-      uint8_t nf[6]{};
+      uint64_t nf[1]{};
       ASSERT_EQ(kernel->RunStage(&in, lits, nullptr, 6, out, nf), 6U);
       for (int i = 0; i < 5; ++i) {
-        EXPECT_EQ(nf[i], 0U);
+        EXPECT_EQ((nf[0] >> i) & 1U, 0U);
         EXPECT_EQ(out[i], (vals[i] >= lo && vals[i] <= hi) ? 1 : 0);
       }
-      EXPECT_EQ(nf[5], 1U);
+      EXPECT_EQ((nf[0] >> 5U) & 1U, 1U);
     }
   }
   {
@@ -11438,14 +11452,14 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     const uint64_t nmask = uint64_t{1} << 5U;
     const LambScalar::Input in{vals, &nmask};
     int64_t out[6]{};
-    uint8_t nf[6]{};
+    uint64_t nf[1]{};
     ASSERT_EQ(kernel->RunStage(&in, nullptr, nullptr, 6, out, nf), 6U);
     const int64_t want[] = {0, 1, 1, 1, 1};
     for (int i = 0; i < 5; ++i) {
-      EXPECT_EQ(nf[i], 0U);
+      EXPECT_EQ((nf[0] >> i) & 1U, 0U);
       EXPECT_EQ(out[i], want[i]) << "i=" << i;
     }
-    EXPECT_EQ(nf[5], 1U);
+    EXPECT_EQ((nf[0] >> 5U) & 1U, 1U);
   }
 
   // SQRT and IEEE_DIVIDE lower directly with zero fast/reassoc/contract.
@@ -11472,7 +11486,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     const uint64_t nmask = uint64_t{1} << 5U;
     const LambScalar::Input in{in_vals, &nmask};
     double out[6]{};
-    uint8_t nf[6]{};
+    uint64_t nf[1]{};
     ASSERT_EQ(kernel->RunStage(&in, nullptr, nullptr, 6,
                                reinterpret_cast<int64_t*>(out), nf),
               6U);
@@ -11481,11 +11495,11 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     EXPECT_EQ(out[2], 2.0);
     EXPECT_TRUE(std::isinf(out[3]) && out[3] > 0);
     EXPECT_TRUE(std::isnan(out[4]));
-    EXPECT_EQ(nf[5], 1U);
+    EXPECT_EQ(nf[0], 0b100000U);
     for (double bad : {-1.0, -pinf}) {
       const LambScalar::Input bin{&bad, nullptr};
       double bout = 0;
-      uint8_t bnf = 0;
+      uint64_t bnf = 0;
       EXPECT_EQ(kernel->RunStage(&bin, nullptr, nullptr, 1,
                                  reinterpret_cast<int64_t*>(&bout), &bnf),
                 UINT64_MAX);
@@ -11509,13 +11523,13 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     const uint64_t em = uint64_t{1} << 2U;
     const LambScalar::Input ein{ev, &em};
     double eout[3]{};
-    uint8_t enf[3]{};
+    uint64_t enf[1]{};
     ASSERT_EQ(ek->RunStage(&ein, nullptr, nullptr, 3,
                            reinterpret_cast<int64_t*>(eout), enf),
               3U);
     EXPECT_EQ(eout[0], -9.0);
     EXPECT_EQ(eout[1], 2.0);
-    EXPECT_EQ(enf[2], 1U);
+    EXPECT_EQ(enf[0], 0b100U);
   }
   {
     LambScalar idiv;
@@ -11541,7 +11555,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     const uint64_t nmask = uint64_t{1} << 5U;
     const LambScalar::Input ins[] = {{ls, nullptr}, {rs, &nmask}};
     double out[6]{};
-    uint8_t nf[6]{};
+    uint64_t nf[1]{};
     ASSERT_EQ(kernel->RunStage(ins, nullptr, nullptr, 6,
                                reinterpret_cast<int64_t*>(out), nf),
               6U);
@@ -11550,7 +11564,7 @@ TEST(JitTest, C1E4DivMagicInRangeAndMathIntrinsics) {
     EXPECT_TRUE(std::isinf(out[2]) && out[2] < 0);
     EXPECT_TRUE(std::isnan(out[3]));
     EXPECT_TRUE(std::isinf(out[4]) && out[4] > 0);
-    EXPECT_EQ(nf[5], 1U);
+    EXPECT_EQ(nf[0], 0b100000U);
   }
 }
 
@@ -11608,7 +11622,7 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
     // selected.
     for (size_t count : {size_t{1}, size_t{63}, size_t{64}, size_t{65}}) {
       std::vector<int64_t> d0(count), d1(count), out(count, 0);
-      std::vector<uint8_t> nf(count, 9);
+      std::vector<uint64_t> nf((count + 63U) / 64U, 9);
       for (size_t i = 0; i < count; ++i) {
         d0[i] = static_cast<int64_t>(i * 10) - 50;
         d1[i] = static_cast<int64_t>(i * 3);
@@ -11623,7 +11637,7 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
                                  nf.data()),
                 count);
       for (size_t i = 0; i < count; ++i) {
-        EXPECT_EQ(nf[i], 0U);
+        EXPECT_EQ((nf[i >> 6] >> (i & 63U)) & 1U, 0U);
         EXPECT_EQ(out[i], d0[i] - d1[i]);
       }
 
@@ -11632,8 +11646,9 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
       ASSERT_EQ(kernel->RunStage(in_zero, nullptr, nullptr, count, out.data(),
                                  nf.data()),
                 count);
-      for (size_t i = 0; i + 1 < count; ++i) EXPECT_EQ(nf[i], 0U);
-      EXPECT_EQ(nf[count - 1U], 1U);
+      for (size_t i = 0; i + 1 < count; ++i)
+        EXPECT_EQ((nf[i >> 6] >> (i & 63U)) & 1U, 0U);
+      EXPECT_EQ((nf[(count - 1U) >> 6] >> ((count - 1U) & 63U)) & 1U, 1U);
 
       // Selected (general) path.
       std::vector<uint32_t> sel(count);
@@ -11642,9 +11657,9 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
       ASSERT_EQ(kernel->RunStage(in_zero, nullptr, sel.data(), count,
                                  out.data(), nf.data()),
                 count);
-      EXPECT_EQ(nf[0], 1U);
+      EXPECT_EQ(nf[0] & 1U, 1U);
       for (size_t i = 1; i < count; ++i) {
-        EXPECT_EQ(nf[i], 0U);
+        EXPECT_EQ((nf[i >> 6] >> (i & 63U)) & 1U, 0U);
         EXPECT_EQ(out[i], d0[sel[i]] - d1[sel[i]]);
       }
     }
@@ -11708,7 +11723,7 @@ TEST(JitTest, C1M3PoisonSafeMetadataAndL4LoopVersioning) {
     const int64_t a = 1, b = INT64_MAX;
     const LambScalar::Input ins[] = {{&a, nullptr}, {&b, nullptr}};
     int64_t out = 0;
-    uint8_t nf = 0;
+    uint64_t nf = 0;
     ASSERT_EQ(kernel->RunStage(ins, nullptr, nullptr, 1, &out, &nf), 1U);
     EXPECT_EQ(nf, 1U);
   }
@@ -12393,7 +12408,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
   {
     const std::vector<int64_t> flt_col(64, -1);
     int64_t out[64]{};
-    uint8_t nf[64]{};
+    uint64_t nf[1]{};
     uint32_t rows[64]{};
     const LambScalar::Input fin{flt_col.data(), nullptr};
     const LambScalar::Input pin{nullptr, nullptr};
@@ -12403,6 +12418,36 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
 
     EXPECT_EQ(kernel->RunStage(outputs, nullptr, 64, &fin, nullptr, rows), 0U);
   }
+  {
+    // Also exercise unaligned all-pass SIMD block straddling a 64-bit word
+    // boundary (block 0 emits 60 rows via l10.mix, block 1 emits 64 via
+    // l10.all at cursor=60, straddling words 0 and 1) and verify trailing bits
+    // are zeroed even when the output bitmap starts filled with all-1s.
+    const std::vector<int64_t> flt_col(128, 1);
+    std::vector<int64_t> pcol(128);
+    std::vector<uint64_t> f_nulls(2, 0);
+    std::vector<uint64_t> p_nulls(2, 0);
+    std::vector<int64_t> out(128, 0);
+    std::vector<uint64_t> nf(2, ~uint64_t{0});
+    std::vector<uint32_t> rows(128, 0);
+    auto fc = flt_col;
+    for (size_t i = 60; i < 64; ++i) fc[i] = -1;
+    for (size_t i = 0; i < 128; ++i) pcol[i] = static_cast<int64_t>(i);
+    p_nulls[0] = uint64_t{1} << 5;
+    p_nulls[1] = (uint64_t{1} << 0) | (uint64_t{1} << 7);  // out idx 60 & 67
+    const LambScalar::Input fin{fc.data(), f_nulls.data()};
+    const LambScalar::Input pin{pcol.data(), p_nulls.data()};
+    const LambScalar::Output outputs[] = {
+        {&pin, nullptr, out.data(), nf.data()}};
+    ASSERT_EQ(
+        kernel->RunStage(outputs, nullptr, 128, &fin, nullptr, rows.data()),
+        124U);
+    EXPECT_EQ(nf[0], (uint64_t{1} << 5) | (uint64_t{1} << 60));
+    EXPECT_EQ(nf[1], uint64_t{1} << 3);
+    EXPECT_EQ(rows[60], 64U);
+    EXPECT_EQ(rows[123], 127U);
+    EXPECT_EQ(out[123], 137);
+  }
 
   // Mixed pass counts (0, 1, 8, 9, 63, 64) and lengths across 64-row blocks.
   for (size_t n : {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65},
@@ -12411,7 +12456,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
          {size_t{0}, size_t{1}, size_t{8}, size_t{9}, size_t{63}, size_t{64}}) {
       const size_t cap = std::max<size_t>(n, 1);
       std::vector<int64_t> fc(cap, -1), pc(cap, 0), out(cap, 0);
-      std::vector<uint8_t> nf(cap, 9);
+      std::vector<uint64_t> nf((cap + 63U) / 64U, 9);
       std::vector<uint32_t> rows(cap, 0);
       size_t expected = 0;
       for (size_t i = 0; i < n; ++i) {
@@ -12436,7 +12481,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
           ASSERT_LT(k, expected);
           EXPECT_EQ(rows[k], static_cast<uint32_t>(i));
           EXPECT_EQ(out[k], pc[i] + 10);
-          EXPECT_EQ(nf[k], 0U);
+          EXPECT_EQ((nf[k >> 6] >> (k & 63U)) & 1U, 0U);
           ++k;
         }
       }
@@ -12467,7 +12512,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
       ASSERT_TRUE(dk) << "rof=" << rof;
       std::vector<int64_t> xs(64, 17);
       std::vector<int64_t> out(64, 0);
-      std::vector<uint8_t> nf(64, 0);
+      std::vector<uint64_t> nf(1, 0);
       const LambScalar::Input in{xs.data(), nullptr};
       int64_t lits[3] = {
           3, 0,
@@ -12506,14 +12551,13 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     std::vector<int64_t> iv(64, 5);
     iv[0] = 0;
     std::vector<int64_t> io(64, -1);
-    std::vector<uint8_t> inf(64, 9);
+    std::vector<uint64_t> inf(1, 9);
     const LambScalar::Input iin{iv.data(), nullptr};
     ASSERT_EQ(ki->RunStage(&iin, nullptr, nullptr, 64, io.data(), inf.data()),
               64U);
     EXPECT_EQ(io[0], 0);
     EXPECT_EQ(io[1], 1);
     EXPECT_EQ(inf[0], 0U);
-    EXPECT_EQ(inf[1], 0U);
 
     std::vector<double> dv(64, 0.2);
     dv[0] = 0.0;
@@ -12522,7 +12566,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     dv[3] = std::numeric_limits<double>::quiet_NaN();
     dv[4] = 1e30;
     std::vector<int64_t> d_out(64, -1);
-    std::vector<uint8_t> dnf(64, 9);
+    std::vector<uint64_t> dnf(1, 9);
     const LambScalar::Input din{dv.data(), nullptr};
     ASSERT_EQ(
         kd->RunStage(&din, nullptr, nullptr, 64, d_out.data(), dnf.data()),
@@ -12533,7 +12577,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     EXPECT_EQ(d_out[3], 1);
     EXPECT_EQ(d_out[4], 1);
     EXPECT_EQ(d_out[5], 1);
-    EXPECT_EQ(dnf[3], 0U);
+    EXPECT_EQ(dnf[0], 0U);
   }
 
   // SAFE_CAST(1 / 0 AS DOUBLE) must propagate child SQL error through eval_vec.
@@ -12551,7 +12595,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     auto ks = JitInt64Kernels::CompileStage(sc_err, nullptr, {}, &sp);
     ASSERT_TRUE(ks);
     std::vector<int64_t> num(64, 1), den(64, 1), out(64, 0);
-    std::vector<uint8_t> nf(64, 0);
+    std::vector<uint64_t> nf(1, 0);
     den[3] = 0;
     const LambScalar::Input ins[] = {{num.data(), nullptr},
                                      {den.data(), nullptr}};
@@ -12582,7 +12626,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     auto kc = JitInt64Kernels::CompileStage(ps, &f_col, cols, {}, &sp);
     ASSERT_TRUE(kc);
     std::vector<int64_t> xs(64), out(64, 0);
-    std::vector<uint8_t> nf(64, 9);
+    std::vector<uint64_t> nf(1, 9);
     std::vector<uint32_t> rows(64, 0);
     for (size_t i = 0; i < 64; ++i) xs[i] = static_cast<int64_t>(i) - 10;
     const LambScalar::Input in{xs.data(), nullptr};
@@ -12593,7 +12637,7 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     for (uint64_t k = 0; k < m; ++k) {
       EXPECT_EQ(rows[k], static_cast<uint32_t>(k + 11));
       EXPECT_EQ(out[k], static_cast<int64_t>(k + 1 + 7));
-      EXPECT_EQ(nf[k], 0U);
+      EXPECT_EQ((nf[0] >> k) & 1U, 0U);
     }
   }
 }
@@ -12649,7 +12693,7 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     const int64_t a_ok = 40, b_ok = 55;
     const LambScalar::Input in_ok[] = {{&a_ok, nullptr}, {&b_ok, nullptr}};
     int64_t out = 0;
-    uint8_t nf = 1;
+    uint64_t nf = 1;
     ASSERT_EQ(guarded_k->RunStage(in_ok, nullptr, nullptr, 1, &out, &nf), 1U);
     EXPECT_EQ(out, 95);
     EXPECT_EQ(nf, 0U);
@@ -12745,7 +12789,8 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     for (const auto& bounds : std::vector<std::array<int64_t, 2>>{
              {0, 10}, {10, 0}, {INT64_MIN, INT64_MAX}}) {
       std::vector<int64_t> out_a(xs.size(), 0), out_d(xs.size(), 0);
-      std::vector<uint8_t> nf_a(xs.size(), 9), nf_d(xs.size(), 9);
+      std::vector<uint64_t> nf_a((xs.size() + 63U) / 64U, 9),
+          nf_d((xs.size() + 63U) / 64U, 9);
       ASSERT_EQ(k_a->RunStage(&in, bounds.data(), nullptr, xs.size(),
                               out_a.data(), nf_a.data()),
                 xs.size());
@@ -12754,8 +12799,11 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
                 xs.size());
       for (size_t i = 0; i < xs.size(); ++i) {
         const bool is_null = (i % base_xs.size()) == 3;
-        EXPECT_EQ(nf_a[i], is_null ? 1U : 0U) << "i=" << i;
-        EXPECT_EQ(nf_d[i], nf_a[i]) << "i=" << i;
+        EXPECT_EQ((nf_a[i >> 6] >> (i & 63U)) & 1U, is_null ? 1U : 0U)
+            << "i=" << i;
+        EXPECT_EQ((nf_d[i >> 6] >> (i & 63U)) & 1U,
+                  (nf_a[i >> 6] >> (i & 63U)) & 1U)
+            << "i=" << i;
         if (!is_null) {
           const int64_t exp = (bounds[0] <= bounds[1] && xs[i] >= bounds[0] &&
                                xs[i] <= bounds[1])
@@ -12800,14 +12848,15 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
       ASSERT_TRUE(ka);
       ASSERT_TRUE(kd);
       std::vector<int64_t> oa(n, 0), od(n, 0);
-      std::vector<uint8_t> na(n, 9), nd(n, 9);
+      std::vector<uint64_t> na((n + 63U) / 64U, 9), nd((n + 63U) / 64U, 9);
       ASSERT_EQ(ka->RunStage(ins, nullptr, nullptr, n, oa.data(), na.data()),
                 n);
       ASSERT_EQ(kd->RunStage(ins, nullptr, nullptr, n, od.data(), nd.data()),
                 n);
       EXPECT_EQ(na, nd);
       for (size_t i = 0; i < n; ++i) {
-        if (!na[i]) EXPECT_EQ(oa[i], od[i]) << "i=" << i;
+        if (((na[i >> 6] >> (i & 63U)) & 1U) == 0)
+          EXPECT_EQ(oa[i], od[i]) << "i=" << i;
       }
     };
     std::vector<double> ds(71);

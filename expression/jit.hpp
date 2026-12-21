@@ -202,7 +202,7 @@ class JitInt64Kernels {
   [[nodiscard]] uint64_t RunStage(
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,
-      uint8_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
+      uint64_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
       uint32_t* logical_rows = nullptr,
       LambStageArena* arena = nullptr) const noexcept;

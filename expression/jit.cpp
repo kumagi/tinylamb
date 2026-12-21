@@ -1037,9 +1037,10 @@ bool CheckStageDisjoint(span<const LambScalar::Output> outputs,
                         const uint32_t* logical_rows,
                         const LambStageArena* arena) noexcept {
   size_t val_bytes = 0, null_bytes = 0, sel_bytes = 0;
+  const uint64_t null_words = (count + 63U) / 64U;
   if ((!outputs.empty() &&
        (!CheckedMulBytes(count, sizeof(int64_t), &val_bytes) ||
-        !CheckedMulBytes(count, sizeof(uint8_t), &null_bytes))) ||
+        !CheckedMulBytes(null_words, sizeof(uint64_t), &null_bytes))) ||
       ((filtered || selection != nullptr) &&
        !CheckedMulBytes(count, sizeof(uint32_t), &sel_bytes))) {
     return FailOverlap();
@@ -2099,7 +2100,7 @@ uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
 uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
                                    const int64_t* literals,
                                    const uint32_t* selection, uint64_t count,
-                                   int64_t* output, uint8_t* output_nulls,
+                                   int64_t* output, uint64_t* output_nulls,
                                    const LambScalar::Input* filter_inputs,
                                    const int64_t* filter_literals,
                                    uint32_t* logical_rows,
@@ -4368,7 +4369,10 @@ void CodegenBuilder::EmitStage(
       add_program_args(*programs[i], b.cols, &b.literals);
     inner_args.Add(&b.values, true, false, true, true, sizeof(int64_t),
                    alignof(int64_t));
-    inner_args.Add(&b.nulls, true, false, true, true, sizeof(uint8_t), 1);
+    // Bit-packed uint64_t* null bitmap uses RMW for non-multiple-of-64 lanes,
+    // so it must NOT be marked writeonly.
+    inner_args.Add(&b.nulls, true, false, false, true, sizeof(uint64_t),
+                   alignof(uint64_t));
   }
 
   LFn* fn = outer;
@@ -5782,6 +5786,24 @@ void CodegenBuilder::EmitStage(
       }
     }
   }
+  auto store_null_bit = [&](Val* is_null, Val* base, Val* idx,
+                            llvm::MDNode* scope, llvm::MDNode* noalias) {
+    Val* wi = u.LShr(idx, u.I64(6));
+    Val* bo = u.And(idx, u.I64(63));
+    Val* bit = u.Shl(u.I64(1), bo);
+    Val* p = u.b.CreateInBoundsGEP(u.i64, base, wi);
+    Val* cur = u.IfElse(
+        u.Eq(bo, u.I64(0)), "nb.z", [&]() -> Val* { return u.I64(0); },
+        [&]() -> Val* {
+          auto* ld = u.Load(u.i64, p);
+          TagAlias(ld, scope, noalias);
+          return ld;
+        });
+    Val* next = u.Sel(is_null, u.Or(cur, bit), u.And(cur, u.Not(bit)));
+    auto* st = u.b.CreateStore(next, p);
+    st->setAlignment(llvm::Align(alignof(uint64_t)));
+    TagAlias(st, scope, noalias);
+  };
   auto emit_loop = [&](Val* optional_rows, bool assume_nonnull,
                        const std::string& loop_tag) {
     const bool is_dense = optional_rows == nullptr;
@@ -5851,9 +5873,8 @@ void CodegenBuilder::EmitStage(
               TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor, 0,
                                  /*inbounds=*/true),
                        dest.val_scope, dest.val_noalias);
-              TagAlias(u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor,
-                                 0, /*inbounds=*/true),
-                       dest.null_scope, dest.null_noalias);
+              store_null_bit(result.is_null, dest.nulls, cursor,
+                             dest.null_scope, dest.null_noalias);
             };
             if (program.outputs.empty())
               store(values.size() - 1, out);
@@ -6042,7 +6063,6 @@ void CodegenBuilder::EmitStage(
     Ty* v64 = llvm::FixedVectorType::get(u.i64, W);
     Ty* vf64 = llvm::FixedVectorType::get(u.b.getDoubleTy(), W);
     Ty* v1 = llvm::FixedVectorType::get(u.i1, W);
-    Ty* v8 = llvm::FixedVectorType::get(u.i8, W);
     Ty* v128 = llvm::FixedVectorType::get(u.i128, W);
     Ty* mask_int_ty = u.b.getIntNTy(W);
     auto splat64 = [&](Val* s) { return u.b.CreateVectorSplat(W, s); };
@@ -6104,10 +6124,37 @@ void CodegenBuilder::EmitStage(
       auto* st = u.b.CreateStore(vec, p);
       st->setAlignment(llvm::Align(alignof(int64_t)));
     };
-    auto store_vec_null = [&](Val* vnull, Val* base, Val* idx) {
-      Val* p = u.b.CreateInBoundsGEP(u.i8, base, idx);
-      auto* st = u.b.CreateStore(u.b.CreateZExt(vnull, v8), p);
-      st->setAlignment(llvm::Align(1));
+    auto store_vec_null = [&](Val* vnull, Val* base, Val* idx,
+                              llvm::MDNode* scope, llvm::MDNode* noalias) {
+      Val* bits_w =
+          u.b.CreateZExt(u.b.CreateBitCast(vnull, mask_int_ty), u.i64);
+      Val* wi = u.LShr(idx, u.I64(6));
+      Val* bo = u.And(idx, u.I64(63));
+      Val* mask_w = u.I64((uint64_t{1} << W) - 1U);
+      Val* p_lo = u.b.CreateInBoundsGEP(u.i64, base, wi);
+      Val* cur_lo = u.IfElse(
+          u.Eq(bo, u.I64(0)), "vn.z", [&]() -> Val* { return u.I64(0); },
+          [&]() -> Val* {
+            auto* ld = u.Load(u.i64, p_lo);
+            TagAlias(ld, scope, noalias);
+            return ld;
+          });
+      Val* next_lo =
+          u.Or(u.And(cur_lo, u.Not(u.Shl(mask_w, bo))), u.Shl(bits_w, bo));
+      auto* st_lo = u.b.CreateStore(next_lo, p_lo);
+      st_lo->setAlignment(llvm::Align(alignof(uint64_t)));
+      TagAlias(st_lo, scope, noalias);
+      BB* hi_bb = u.BB(fn, "vn.hi");
+      BB* dn_bb = u.BB(fn, "vn.dn");
+      CBr(u, u.b.CreateICmpUGT(bo, u.I64(64U - W)), hi_bb, dn_bb);
+      SetIP(u, hi_bb);
+      Val* rem = u.Sub(u.I64(64), bo);
+      Val* p_hi = u.b.CreateInBoundsGEP(u.i64, base, u.Add(wi, u.I64(1)));
+      auto* st_hi = u.b.CreateStore(u.LShr(bits_w, rem), p_hi);
+      st_hi->setAlignment(llvm::Align(alignof(uint64_t)));
+      TagAlias(st_hi, scope, noalias);
+      Br(u, dn_bb);
+      SetIP(u, dn_bb);
     };
     auto store_vec_rows = [&](Val* cursor, Val* lane_base) {
       llvm::SmallVector<llvm::Constant*, 8> idx_elems;
@@ -6791,9 +6838,8 @@ void CodegenBuilder::EmitStage(
           TagAlias(u.StoreAt(u.i64, res.bits, dest.values, cur_pos, 0,
                              /*inbounds=*/true),
                    dest.val_scope, dest.val_noalias);
-          TagAlias(u.StoreAt(u.i8, u.Z8(res.is_null), dest.nulls, cur_pos, 0,
-                             /*inbounds=*/true),
-                   dest.null_scope, dest.null_noalias);
+          store_null_bit(res.is_null, dest.nulls, cur_pos, dest.null_scope,
+                         dest.null_noalias);
         };
         if (program.outputs.empty())
           st_one(values.size() - 1, out);
@@ -7289,7 +7335,8 @@ void CodegenBuilder::EmitStage(
                     auto sv = [&](size_t id, const Binding& dest) {
                       store_vec_i64(vals[id].value.bits, dest.values, cur_base);
                       store_vec_null(vals[id].value.is_null, dest.nulls,
-                                     cur_base);
+                                     cur_base, dest.null_scope,
+                                     dest.null_noalias);
                     };
                     if (prog.outputs.empty())
                       sv(vals.size() - 1, out);
@@ -7343,7 +7390,8 @@ void CodegenBuilder::EmitStage(
                       store_vec_i64(vals[id].value.bits, dest.values,
                                     lane_base);
                       store_vec_null(vals[id].value.is_null, dest.nulls,
-                                     lane_base);
+                                     lane_base, dest.null_scope,
+                                     dest.null_noalias);
                     };
                     if (prog.outputs.empty())
                       sv(vals.size() - 1, out);

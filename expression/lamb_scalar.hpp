@@ -59,7 +59,9 @@ struct LambScalar {
     const Input* inputs;
     const int64_t* literals;
     int64_t* values;
-    uint8_t* nulls;
+    // Bit-packed null bitmap: (count + 63) / 64 uint64_t words (bit r&63 in
+    // word r>>6 is 1 iff row r is NULL; unused trailing bits cleared to 0).
+    uint64_t* nulls;
   };
   // kSelect consumes condition (lhs), THEN (extra_operands[rhs]), and
   // ELSE (extra_operands[rhs + 1]). kCoalesce returns lhs unless it is NULL,

@@ -557,7 +557,7 @@ Status InterpretNumericRoots(const DataChunk& input,
                              std::span<const LambScalar::Output> results,
                              LambStageArena* arena = nullptr);
 ColumnVector StageResult(ValueType type, const int64_t* bits,
-                         const uint8_t* nulls, size_t count);
+                         const uint64_t* nulls, size_t count);
 
 class ProjectOp;
 

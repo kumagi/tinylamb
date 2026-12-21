@@ -2793,7 +2793,6 @@ struct OocGroupAggSink::ChildBatch {
   std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> grant_token;
   std::optional<LambStageArena> arena;
   std::unique_ptr<int64_t[]> values_buf;
-  std::unique_ptr<uint8_t[]> mask_buf;
   std::unique_ptr<uint64_t[]> nulls_buf;
   size_t values_cap{0};
   size_t nulls_cap{0};
@@ -2810,7 +2809,6 @@ struct OocGroupAggSink::ChildBatch {
   void ReleaseStorage() noexcept {
     arena.reset();
     values_buf.reset();
-    mask_buf.reset();
     nulls_buf.reset();
     values_cap = 0;
     nulls_cap = 0;
@@ -2890,7 +2888,7 @@ struct OocGroupAggSink::ChildBatch {
     const size_t target_nulls = std::max(nulls_cap, need_nulls);
     const size_t target_slots = std::max(views.capacity(), slots);
     const size_t target_outs = std::max(outputs.capacity(), width);
-    constexpr size_t kValStride = sizeof(int64_t) + sizeof(uint8_t);
+    constexpr size_t kValStride = sizeof(int64_t);
     if (target_vals > SIZE_MAX / kValStride) return Status::kSuccess;
     size_t target_bytes = target_vals * kValStride;
     if (target_nulls > (SIZE_MAX - target_bytes) / sizeof(uint64_t))
@@ -2927,7 +2925,6 @@ struct OocGroupAggSink::ChildBatch {
         [&]() -> Status {
           if (need_vals > values_cap) {
             values_buf = std::make_unique_for_overwrite<int64_t[]>(need_vals);
-            mask_buf = std::make_unique_for_overwrite<uint8_t[]>(need_vals);
             values_cap = need_vals;
           }
           if (need_nulls > nulls_cap) {
@@ -2967,7 +2964,7 @@ struct OocGroupAggSink::ChildBatch {
             outputs.push_back(
                 {begin == views.size() ? nullptr : views.data() + begin,
                  child ? child->literals.data() : nullptr,
-                 values_buf.get() + i * n, mask_buf.get() + i * n});
+                 values_buf.get() + i * n, nulls_buf.get() + i * words});
           }
           const JitInt64Kernels* active_kernel = nullptr;
           if (stages.kernel) {
@@ -3033,17 +3030,11 @@ struct OocGroupAggSink::ChildBatch {
             arena.reset();
             return Status::kSuccess;
           }
-          // Pack once per distinct output, before exposing any lane to a
-          // transition. High bits in the last word must never cross outputs.
-          for (size_t i = 0; i < width; ++i) {
-            for (size_t w = 0; w < words; ++w) {
-              const size_t len = std::min<size_t>(64, n - w * 64);
-              const auto* src = mask_buf.get() + i * n + w * 64;
-              uint64_t word = 0;
-              for (size_t j = 0; j < len; ++j)
-                word |= uint64_t(src[j] != 0) << j;
-              nulls_buf[i * words + w] = word;
-            }
+          // Ensure unused trailing bits in the last bitmap word stay zero.
+          if (const size_t tail = n & 63U; tail != 0) {
+            const uint64_t valid_mask = (uint64_t{1} << tail) - 1U;
+            for (size_t i = 0; i < width; ++i)
+              nulls_buf[i * words + words - 1] &= valid_mask;
           }
           ready = true;
           return Status::kSuccess;

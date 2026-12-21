@@ -775,7 +775,7 @@ TEST(BytecodeTest,
     auto jit = JitInt64Kernels::CompileStage(stage);
     ASSERT_EQ(jit.has_value(), JitInt64Kernels::Available());
     std::vector<int64_t> values(chunk.Size());
-    std::vector<uint8_t> nulls(chunk.Size());
+    std::vector<uint64_t> nulls((chunk.Size() + 63U) / 64U);
     if (jit) {
       const auto& col = chunk.ColumnAt(0);
       const LambScalar::Input input{col.IntegerData().data(),
@@ -790,7 +790,8 @@ TEST(BytecodeTest,
       const Value bytecode = bytecode_out.ValueAt(row);
       EXPECT_EQ(ast, bytecode) << row << ' ' << static_cast<int>(op);
       if (jit) {
-        EXPECT_EQ(nulls[row], ast.IsNull()) << row;
+        EXPECT_EQ(((nulls[row >> 6] >> (row & 63U)) & 1U) != 0, ast.IsNull())
+            << row;
         if (!ast.IsNull()) {
           EXPECT_EQ(values[row], ast.value.int_value)
               << row << ' ' << static_cast<int>(op);

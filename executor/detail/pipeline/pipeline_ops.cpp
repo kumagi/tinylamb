@@ -4899,24 +4899,21 @@ namespace {
          type == ValueType::kTime || type == ValueType::kDouble;
 }
 
-// Packs LambScalar's byte-per-lane null flags into ColumnVector's bit-packed
-// null_bitmap (localized here until C.2b flips LambScalar::Output::nulls).
-[[nodiscard]] bool PackNullsU8ToU64(const uint8_t* nulls, size_t count,
-                                    uint64_t* dst) noexcept {
-  if (count == 0 || nulls == nullptr) return false;
+// Masks trailing bits above `count` in the last word of `dst` and reports
+// whether any bit in `[0, count)` is set.
+[[nodiscard]] bool FinalizeNullBitmap(uint64_t* dst, size_t count) noexcept {
+  if (count == 0 || dst == nullptr) return false;
+  const size_t words = (count + 63U) / 64U;
+  if (const size_t tail = count & 63U; tail != 0)
+    dst[words - 1] &= (uint64_t{1} << tail) - 1U;
   uint64_t any = 0;
-  const size_t words = ((count - 1) / 64) + 1;
-  for (size_t w = 0; w < words; ++w) {
-    const size_t base = w * 64;
-    const size_t len = std::min<size_t>(64, count - base);
-    uint64_t word = 0;
-    for (size_t j = 0; j < len; ++j) {
-      word |= uint64_t{nulls[base + j] != 0} << j;
-    }
-    dst[w] = word;
-    any |= word;
-  }
+  for (size_t w = 0; w < words; ++w) any |= dst[w];
   return any != 0;
+}
+
+[[nodiscard]] inline bool NullBitAt(const uint64_t* nulls,
+                                    size_t row) noexcept {
+  return (nulls[row >> 6] & (uint64_t{1} << (row & 63U))) != 0;
 }
 
 [[nodiscard]] std::optional<Estimate<double>> FilterSelectivityEstimate(
@@ -4952,7 +4949,8 @@ namespace {
 // The ABI stores one word per lane. Write directly into the destination
 // ColumnVector without boxing STRING/BYTES or double-copying DOUBLE.
 ColumnVector StageResult(ValueType type, const int64_t* bits,
-                         const uint8_t* nulls, size_t count) {
+                         const uint64_t* nulls, size_t count) {
+  const size_t words = (count + 63U) / 64U;
   if (LambScalar::SliceInput(type)) {
     // The stage arena is invocation-local. Copy out-of-line slices directly
     // into the column's owned StringArena (inline <=12B stays zero-alloc).
@@ -4961,12 +4959,12 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
     const ScopeExit abort_dw([&]() noexcept { result.AbortDirectWrite(); });
     auto* dst = static_cast<StringSlice*>(dw.data);
     bool has_nulls = false;
+    if (count > 0) {
+      std::memcpy(dw.null_bitmap, nulls, words * sizeof(uint64_t));
+      has_nulls = FinalizeNullBitmap(dw.null_bitmap, count);
+    }
     for (size_t i = 0; i < count; ++i) {
-      if (nulls[i]) {
-        dw.null_bitmap[i >> 6] |= uint64_t{1} << (i & 63U);
-        has_nulls = true;
-        continue;
-      }
+      if (NullBitAt(dw.null_bitmap, i)) continue;
       dst[i] =
           dw.StoreSlice(std::bit_cast<const StringSlice*>(bits[i])->View());
     }
@@ -4978,9 +4976,10 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
     // Read only live pointers and preserve the exact coefficient and scale.
     ColumnVector result(type, count);
     for (size_t i = 0; i < count; ++i)
-      result.Append(nulls[i] ? Value()
-                             : Value::Numeric(
-                                   *std::bit_cast<const Numeric128*>(bits[i])));
+      result.Append(
+          NullBitAt(nulls, i)
+              ? Value()
+              : Value::Numeric(*std::bit_cast<const Numeric128*>(bits[i])));
     return result;
   }
   if (SupportsDirectStageWrite(type)) {
@@ -4988,15 +4987,18 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
     ColumnVector result;
     auto dw = result.BeginDirectWrite(type, count);
     const ScopeExit abort_dw([&]() noexcept { result.AbortDirectWrite(); });
+    bool has_nulls = false;
     if (count > 0) {
       std::memcpy(dw.data, bits, count * sizeof(int64_t));
+      std::memcpy(dw.null_bitmap, nulls, words * sizeof(uint64_t));
+      has_nulls = FinalizeNullBitmap(dw.null_bitmap, count);
     }
-    const bool has_nulls = PackNullsU8ToU64(nulls, count, dw.null_bitmap);
     result.CommitDirectWrite(count, has_nulls);
     return result;
   }
   ColumnVector result(type, count);
-  result.AppendIntBatch(type, false, bits, nulls, count);
+  for (size_t i = 0; i < count; ++i)
+    result.Append(NullBitAt(nulls, i) ? Value() : Value(bits[i]));
   return result;
 }
 
@@ -5546,7 +5548,14 @@ Status StoreStageRoots(const LambScalar& program, std::span<const Value> values,
     const auto& result = results.front();
     results = results.subspan(1);
     const auto& value = values[root];
-    result.nulls[count] = value.IsNull();
+    uint64_t& word = result.nulls[count >> 6];
+    const uint64_t bit = uint64_t{1} << (count & 63U);
+    if ((count & 63U) == 0)
+      word = value.IsNull() ? bit : 0;
+    else if (value.IsNull())
+      word |= bit;
+    else
+      word &= ~bit;
     if (value.IsNull()) {
       result.values[count] = 0;
     } else if (LambScalar::SliceInput(value.type)) {
@@ -5921,7 +5930,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
     }
     if (active) {
       std::array<int64_t, kDefaultVectorSize> scratch;
-      std::array<uint8_t, kDefaultVectorSize> nulls;
+      std::array<uint64_t, (kDefaultVectorSize + 63U) / 64U> nulls{};
       auto count = active->RunStage(
           views.data(), literals.data(), rows, input.Size(), scratch.data(),
           nulls.data(), nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
@@ -5994,7 +6003,7 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
 struct ProjectOp::StageScratch {
   struct Lane {
     std::array<int64_t, kDefaultVectorSize> values;
-    std::array<uint8_t, kDefaultVectorSize> nulls;
+    std::array<uint64_t, (kDefaultVectorSize + 63U) / 64U> nulls;
   };
   QueryMemoryGrant::LocalBatchCache charge;
   std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> grant_token;
@@ -6487,6 +6496,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
             direct_cols[direct_idx].BeginDirectWrite(type, n);
         results[direct_idx].values =
             reinterpret_cast<int64_t*>(direct_writes[direct_idx].data);
+        results[direct_idx].nulls = direct_writes[direct_idx].null_bitmap;
         is_direct[direct_idx] = 1;
       }
       ++direct_idx;
@@ -6509,8 +6519,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   }
   for (size_t mi = 0; mi < direct_cols.size(); ++mi) {
     if (!is_direct[mi]) continue;
-    const bool has_nulls = PackNullsU8ToU64(results[mi].nulls, count,
-                                            direct_writes[mi].null_bitmap);
+    const bool has_nulls =
+        FinalizeNullBitmap(direct_writes[mi].null_bitmap, count);
     direct_cols[mi].CommitDirectWrite(count, has_nulls);
   }
 

@@ -451,7 +451,7 @@ TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
   auto kernel = JitInt64Kernels::CompileStage(program);
   ASSERT_TRUE(kernel);
   int64_t words[] = {1, 2}, left[3]{}, right[3]{};
-  uint8_t nl[3]{}, nr[3]{};
+  uint64_t nl[1]{}, nr[1]{};
   const LambScalar::Output out[] = {{nullptr, words, left, nl},
                                     {nullptr, words, right, nr}};
   for (int64_t n : {1, 4}) {
@@ -460,7 +460,7 @@ TEST(HighProgramTest, FixedLiteralOutputsRebindIndependentlyWithoutRowInputs) {
     for (size_t i = 0; i < 3; ++i) {
       EXPECT_EQ(left[i], n);
       EXPECT_EQ(right[i], 2);
-      EXPECT_FALSE(nl[i] || nr[i]);
+      EXPECT_FALSE((((nl[0] | nr[0]) >> i) & 1U) != 0);
     }
   }
 }
@@ -745,7 +745,7 @@ TEST(HighProgramTest, EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs) {
   std::vector<LambScalar::Input> views;
   ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
   std::array<std::array<int64_t, 5>, 3> bits{};
-  std::array<std::array<uint8_t, 5>, 3> nulls{};
+  std::array<std::array<uint64_t, 1>, 3> nulls{};
   std::array<LambScalar::Output, 3> results{};
   for (size_t i = 0; i < results.size(); ++i)
     results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
@@ -841,7 +841,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
         dag == &*first ? std::array<int64_t, 2>{-9, 22}
                        : std::array<int64_t, 2>{9, -13};
     std::array<std::array<int64_t, 2>, 2> values{};
-    std::array<std::array<uint8_t, 2>, 2> nulls{};
+    std::array<std::array<uint64_t, 1>, 2> nulls{};
     std::array<LambScalar::Output, 2> results{};
     for (size_t i = 0; i < 2; ++i)
       results[i] = {nullptr, dag->literals.data(), values[i].data(),
@@ -867,7 +867,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
     ASSERT_SUCCESS(arena.GetStatus());
     for (size_t i = 0; i < 2; ++i) {
       EXPECT_EQ(values[i], (std::array<int64_t, 2>{expected[i], expected[i]}));
-      EXPECT_EQ(nulls[i], (std::array<uint8_t, 2>{0, 0}));
+      EXPECT_EQ(nulls[i], (std::array<uint64_t, 1>{0}));
     }
   }
 }
@@ -2250,7 +2250,7 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
       if (!HasPackedDecimal(decimals)) decimals.clear();
       ASSERT_EQ(decimals, bound.kernel_decimals);
       std::vector<int64_t> bits(input.Size());
-      std::vector<uint8_t> nulls(input.Size());
+      std::vector<uint64_t> nulls((input.Size() + 63U) / 64U);
       LambStageArena arena;
       EXPECT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
                                        input.Selection().data(), input.Size(),
@@ -3419,7 +3419,7 @@ TEST(HighProgramTest, NestedRecoveryAndTernaryCallsUseDominatingMasks) {
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1));
   LambStageArena arena(&grant);
   int64_t result{};
-  uint8_t missing{};
+  uint64_t missing{};
 
   ASSERT_EQ(
       kernel->RunStage(views.data(), bound.literals.data(), nullptr, 1, &result,
@@ -3782,7 +3782,7 @@ TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
     std::vector<LambScalar::Input> views;
     ASSERT_TRUE(BindStageInputs(input, item, views));
     std::array<std::array<int64_t, selection.size()>, 4> bits{};
-    std::array<std::array<uint8_t, selection.size()>, 4> nulls{};
+    std::array<std::array<uint64_t, (selection.size() + 63U) / 64U>, 4> nulls{};
     std::array<LambScalar::Output, 4> results{};
     for (size_t i = 0; i < results.size(); ++i)
       results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
@@ -3846,7 +3846,7 @@ TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
   std::vector<LambScalar::Input> views;
   ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
   std::array<std::array<int64_t, 3>, 6> bits{};
-  std::array<std::array<uint8_t, 3>, 6> nulls{};
+  std::array<std::array<uint64_t, 1>, 6> nulls{};
   std::array<LambScalar::Output, 6> results{};
   for (size_t i = 0; i < results.size(); ++i)
     results[i] = {views.data(), dag->literals.data(), bits[i].data(),
@@ -3864,7 +3864,7 @@ TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
     EXPECT_EQ(bits[2][1], 2);
     EXPECT_EQ(bits[5][0], 1);
     EXPECT_EQ(bits[5][1], 0);
-    EXPECT_TRUE(nulls[5][2]);
+    EXPECT_TRUE(((nulls[5][0] >> 2U) & 1U) != 0);
     for (size_t i = 0; i < input.Size(); ++i) {
       EXPECT_EQ(column(3).ValueAt(i), Value(std::string(text)));
       EXPECT_EQ(bits[4][i], static_cast<int64_t>(text.size()));
@@ -3966,7 +3966,7 @@ TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
   std::vector<LambScalar::Input> views;
   ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
   std::array<std::array<int64_t, 4>, 4> values{};
-  std::array<std::array<uint8_t, 4>, 4> nulls{};
+  std::array<std::array<uint64_t, 1>, 4> nulls{};
   std::array<LambScalar::Output, 4> results{};
   for (size_t i = 0; i < results.size(); ++i)
     results[i] = {views.data(), nullptr, values[i].data(), nulls[i].data()};
@@ -3974,7 +3974,7 @@ TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
   EXPECT_EQ(values[0][0], Value::Date("1969-11-29").DateDays());
   EXPECT_EQ(values[0][1], Value::Date("2024-02-29").DateDays());
   EXPECT_EQ(values[0], values[1]);
-  EXPECT_EQ(nulls[0], (std::array<uint8_t, 4>{0, 0, 1, 0}));
+  EXPECT_EQ(nulls[0], (std::array<uint64_t, 1>{4U}));
   if (JitInt64Kernels::Available()) {
     auto kernel = JitInt64Kernels::CompileStage(graph);
     ASSERT_TRUE(kernel);
@@ -3986,7 +3986,8 @@ TEST(HighProgramTest, SharedDateDefinitionsKeepDayAndNumericResultsDistinct) {
     EXPECT_EQ(nulls, missing);
     for (size_t i = 0; i < results.size(); ++i)
       for (size_t row = 0; row < input.Size(); ++row)
-        if (!nulls[i][row]) EXPECT_EQ(values[i][row], interpreted[i][row]);
+        if (((nulls[i][row >> 6] >> (row & 63U)) & 1U) == 0)
+          EXPECT_EQ(values[i][row], interpreted[i][row]);
   }
   ProjectOp project(outputs, schema, {}, stage);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
@@ -4548,13 +4549,13 @@ TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
   std::vector<LambScalar::Input> views;
   ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
   std::array<std::array<int64_t, 5>, 4> bits{};
-  std::array<std::array<uint8_t, 5>, 4> nulls{};
+  std::array<std::array<uint64_t, 1>, 4> nulls{};
   std::array<LambScalar::Output, 4> results{};
   for (size_t i = 0; i < results.size(); ++i)
     results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
   auto check = [&] {
-    EXPECT_EQ(nulls[0], (std::array<uint8_t, 5>{0, 1, 1, 0, 0}));
-    EXPECT_EQ(nulls[2], (std::array<uint8_t, 5>{0, 1, 0, 1, 0}));
+    EXPECT_EQ(nulls[0], (std::array<uint64_t, 1>{6U}));
+    EXPECT_EQ(nulls[2], (std::array<uint64_t, 1>{10U}));
     EXPECT_EQ(bits[1], (std::array<int64_t, 5>{0, 1, 1, 0, 0}));
     EXPECT_EQ(bits[2][2], 7);
     for (size_t root : {0U, 3U}) {
@@ -4599,7 +4600,7 @@ TEST(HighProgramTest, SharedNullIfEvaluatesCheckedRightForMissingLeft) {
   std::vector<LambScalar::Input> views;
   ASSERT_TRUE(BindStageInputs(input, dag.stage, views));
   int64_t bits[2]{};
-  uint8_t nulls[2]{};
+  uint64_t nulls[2]{};
   const LambScalar::Output results[] = {
       {views.data(), nullptr, bits, nulls},
       {nullptr, nullptr, bits + 1, nulls + 1}};
@@ -4718,7 +4719,7 @@ TEST(HighProgramTest, TextComparisonsBindRelocatableLiteralsAndMaskNulls) {
         std::vector<LambScalar::Input> views;
         ASSERT_TRUE(BindStageInputs(input, *stage, views));
         std::vector<int64_t> bits(input.Size());
-        std::vector<uint8_t> nulls(input.Size());
+        std::vector<uint64_t> nulls((input.Size() + 63U) / 64U);
         ASSERT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
                                          selected.data(), input.Size(),
                                          bits.data(), nulls.data()),
@@ -4851,7 +4852,7 @@ TEST(HighProgramTest, LikeKernelRebindsExactPrefixAndEscapedPatterns) {
       std::vector<LambScalar::Input> views;
       ASSERT_TRUE(BindStageInputs(selected, *stage, views));
       std::vector<int64_t> bits(all.size());
-      std::vector<uint8_t> nulls(all.size());
+      std::vector<uint64_t> nulls((all.size() + 63U) / 64U);
       for (const auto& pattern : std::vector<std::string>{
                key, key + "%", "", "%", "あいうえ", "あいうえ%", nul, nul + "%",
                R"(あ\%)", "_%", "bad\\", key}) {
@@ -4873,7 +4874,10 @@ TEST(HighProgramTest, LikeKernelRebindsExactPrefixAndEscapedPatterns) {
         for (size_t i = 0; i < all.size(); ++i) {
           ASSIGN_OR_ASSERT_FAIL(Value, ast,
                                 expr->TryEvaluate(selected.RowAt(i), schema));
-          EXPECT_EQ(nulls[i] ? Value() : Value(bits[i]), ast) << i;
+          EXPECT_EQ(((nulls[i >> 6] >> (i & 63U)) & 1U) != 0 ? Value()
+                                                             : Value(bits[i]),
+                    ast)
+              << i;
         }
       }
     }
@@ -5100,7 +5104,7 @@ TEST(HighProgramTest, ConcatStagesOwnOutputsAndFeedSliceConsumers) {
         std::vector<LambScalar::Input> views;
         ASSERT_TRUE(BindStageInputs(input, *item, views));
         std::vector<int64_t> bits(input.Size());
-        std::vector<uint8_t> nulls(input.Size());
+        std::vector<uint64_t> nulls((input.Size() + 63U) / 64U);
         LambStageArena arena;
         ASSERT_EQ(bound.kernel->RunStage(views.data(), bound.literals.data(),
                                          input.Selection().data(), input.Size(),
@@ -5490,7 +5494,8 @@ TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
       SCOPED_TRACE(native);
       LambStageArena arena;
       std::array<std::array<int64_t, selection.size()>, 4> bits{};
-      std::array<std::array<uint8_t, selection.size()>, 4> nulls{};
+      std::array<std::array<uint64_t, (selection.size() + 63U) / 64U>, 4>
+          nulls{};
       std::array<LambScalar::Output, 4> results{};
       for (size_t j = 0; j < results.size(); ++j)
         results[j] = {views.data(), dag->literals.data(), bits[j].data(),
@@ -5637,7 +5642,8 @@ TEST(HighProgramTest, SharedSubstringUsesTheThirdOperandAcrossRebindings) {
       std::vector<LambScalar::Input> views;
       ASSERT_TRUE(BindStageInputs(input, item, views));
       std::array<std::array<int64_t, selection.size()>, 6> bits{};
-      std::array<std::array<uint8_t, selection.size()>, 6> nulls{};
+      std::array<std::array<uint64_t, (selection.size() + 63U) / 64U>, 6>
+          nulls{};
       std::array<LambScalar::Output, 6> results{};
       for (size_t j = 0; j < results.size(); ++j)
         results[j] = {views.data(), nullptr, bits[j].data(), nulls[j].data()};
@@ -6143,7 +6149,7 @@ TEST(HighProgramTest, ConcatArenaChargesOnlyLiveLanesAndBypassesSqlHandlers) {
         std::vector<LambScalar::Input> views;
         ASSERT_TRUE(BindStageInputs(input, *item, views));
         std::array<int64_t, 3> bits;
-        std::array<uint8_t, 3> nulls;
+        std::array<uint64_t, 1> nulls;
         LambStageArena arena(&grant);
         auto count = bound.kernel->RunStage(
             views.data(), bound.literals.data(), input.Selection().data(),
@@ -15849,7 +15855,7 @@ TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
   std::vector<LambScalar::Input> views;
   ASSERT_TRUE(BindStageInputs(chunk, dag->stage, views));
   int64_t ov[4][2]{};
-  uint8_t on[4][2]{};
+  uint64_t on[4][1]{};
   const LambScalar::Output outs[] = {
       {views.data(), dag->literals.data(), ov[0], on[0]},
       {nullptr, nullptr, ov[1], on[1]},
@@ -16050,7 +16056,7 @@ TEST(HighProgramTest, B3MergeDoesNotWidenNestedMaskToRootMask) {
         std::vector<LambScalar::Input> views;
         ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
         int64_t ov[2][1]{};
-        uint8_t on[2][1]{};
+        uint64_t on[2][1]{};
         const LambScalar::Output outs[] = {
             {views.data(), dag->literals.data(), ov[0], on[0]},
             {nullptr, nullptr, ov[1], on[1]}};
@@ -16161,7 +16167,7 @@ TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
       ASSERT_TRUE(BindStageInputs(one, b_orig.stage, v_orig));
       ASSERT_TRUE(BindStageInputs(one, b_opt.stage, v_opt));
       int64_t ov0[2][1]{}, ov1[2][1]{};
-      uint8_t on0[2][1]{}, on1[2][1]{};
+      uint64_t on0[2][1]{}, on1[2][1]{};
       const LambScalar::Output outs0[] = {
           {v_orig.data(), nullptr, ov0[0], on0[0]},
           {nullptr, nullptr, ov0[1], on0[1]}};
@@ -16183,7 +16189,7 @@ TEST(HighProgramTest, C1StageOptE6ExecutionParityInterpreterAndJit) {
         const auto k1 = JitInt64Kernels::CompileStage(opt);
         ASSERT_TRUE(k0 && k1);
         int64_t jv0[2][1]{}, jv1[2][1]{};
-        uint8_t jn0[2][1]{}, jn1[2][1]{};
+        uint64_t jn0[2][1]{}, jn1[2][1]{};
         const LambScalar::Output jouts0[] = {
             {v_orig.data(), nullptr, jv0[0], jn0[0]},
             {nullptr, nullptr, jv0[1], jn0[1]}};
@@ -16317,14 +16323,14 @@ TEST(HighProgramTest, StageResultDirectWriteOwnsSlicesAndZerosTrailingNulls) {
   constexpr size_t kRows = 65;
   std::vector<int64_t> int_bits(kRows);
   std::vector<int64_t> dbl_bits(kRows);
-  std::vector<uint8_t> nulls(kRows, 0);
+  std::vector<uint64_t> nulls((kRows + 63U) / 64U, 0);
   for (size_t i = 0; i < kRows; ++i) {
     int_bits[i] = static_cast<int64_t>(i * 3) - 20;
     const double d = i == 1   ? -0.0
                      : i == 2 ? std::numeric_limits<double>::quiet_NaN()
                               : static_cast<double>(i) * 0.25;
     dbl_bits[i] = std::bit_cast<int64_t>(d);
-    if (i == 0 || i == 63 || i == 64) nulls[i] = 1;
+    if (i == 0 || i == 63 || i == 64) nulls[i >> 6] |= uint64_t{1} << (i & 63U);
   }
   const ColumnVector ints =
       StageResult(ValueType::kInt64, int_bits.data(), nulls.data(), kRows);
@@ -16343,7 +16349,7 @@ TEST(HighProgramTest, StageResultDirectWriteOwnsSlicesAndZerosTrailingNulls) {
   EXPECT_TRUE(std::isnan(dbls.DoubleData()[2]));
 
   // All non-null drops the bitmap completely.
-  std::vector<uint8_t> no_nulls(kRows, 0);
+  std::vector<uint64_t> no_nulls((kRows + 63U) / 64U, 0);
   const ColumnVector dense =
       StageResult(ValueType::kInt64, int_bits.data(), no_nulls.data(), kRows);
   EXPECT_TRUE(dense.NullBitmap().empty());

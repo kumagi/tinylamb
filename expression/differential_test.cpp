@@ -1429,7 +1429,7 @@ TEST(DifferentialTest, UnaryStagesMatchAstValuesNullsAndErrors) {
             type == kInt64 ? static_cast<const void*>(&integer) : &real,
             &missing};
         int64_t bits = 0;
-        uint8_t null = 2;
+        uint64_t null = 2;
         uint32_t logical = UINT32_MAX;
 
         const auto count =
@@ -1554,7 +1554,7 @@ TEST(DifferentialTest,
     int64_t jit_out = 0;
     const LambScalar::Input column{&sample, nullptr};
     const int64_t literals[] = {kMultiplier, kAddend};
-    uint8_t missing = 1;
+    uint64_t missing = 1;
     ASSERT_EQ(jit->RunStage(&column, literals, nullptr, 1, &jit_out, &missing),
               1);
     EXPECT_EQ(missing, 0);
@@ -1754,7 +1754,7 @@ TEST(DifferentialTest, CheckedJitKernels_OverflowMatchesAstThrow) {
   const Schema schema("projection", {Column("i", ValueType::kInt64)});
   const LambScalar::Input column{&input, nullptr};
   int64_t output = 0;
-  uint8_t missing = 0;
+  uint64_t missing = 0;
 
   EXPECT_FALSE(expr->TryEvaluate(Row({Value(input)}), schema).HasValue());
   EXPECT_EQ(proj->RunStage(&column, &factor, nullptr, 1, &output, &missing),
