@@ -1046,6 +1046,7 @@ class LambEditor {
   [[nodiscard]] Status EraseDeadSubtree(NodeId start);
   [[nodiscard]] StatusOr<size_t> EliminateIdentityMaps();
   [[nodiscard]] StatusOr<size_t> FoldEmptyBranches();
+  [[nodiscard]] StatusOr<size_t> ElideConstantColumns();
   [[nodiscard]] StatusOr<size_t> ApplyDisjunctiveBranchMasks();
   void Changed(std::vector<uint8_t> changed);
   void AnalyzeSortDemand(ShrinkPlan& plan);

@@ -16902,5 +16902,110 @@ TEST(HighProgramTest, R3ExtBoundsNullnessLengthAndLeftToRightAnd) {
                  keep_err.Instructions()[1].reduced_filter->contradiction);
   }
 }
+
+TEST(HighProgramTest, R2ElidesExactConstantsAndPreservesOuterAndSpecialTypes) {
+  const Schema schema("t", {Column(ColumnName("t", "i"), ValueType::kInt64),
+                            Column(ColumnName("t", "d"), ValueType::kDate),
+                            Column(ColumnName("t", "tm"), ValueType::kTime),
+                            Column(ColumnName("t", "f"), ValueType::kDouble),
+                            Column(ColumnName("t", "s"), ValueType::kVarChar)});
+  const std::vector<Row> rows{
+      Row({Value(int64_t{7}), Value::DateFromDays(10), Value::TimeFromNanos(5),
+           Value(-0.0), Value("Abc")}),
+      Row({Value(int64_t{8}), Value::DateFromDays(10), Value::TimeFromNanos(5),
+           Value(1.0), Value("xyz")}),
+  };
+  auto eq = [](const char* col, Value v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(std::move(v)));
+  };
+  auto make_stmt = [&](Expression pred,
+                       LambBinding binding = LambBinding::kStatement) {
+    HighProgram::Tail code;
+    LambOp src;
+    src.op = HighOp::kValues;
+    src.schema = schema;
+    src.attrs = std::make_shared<const std::vector<Row>>(rows);
+    code.push_back(std::move(src));
+    LambOp flt;
+    flt.op = HighOp::kFilter;
+    flt.schema = schema;
+    flt.predicate = std::move(pred);
+    flt.inputs = {{0, {}, {}}};
+    code.push_back(std::move(flt));
+    LambOp map;
+    map.op = HighOp::kMap;
+    map.schema = Schema(
+        "out",
+        {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+         Column("d", ValueType::kDate), Column("tm", ValueType::kTime),
+         Column("f", ValueType::kDouble), Column("s", ValueType::kVarChar)});
+    map.columns = {
+        {"a", ColumnValueExp("t.i")},
+        {"b", BinaryExpressionExp(ColumnValueExp("t.i"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(int64_t{1})))},
+        {"d", ColumnValueExp("t.d")},
+        {"tm", ColumnValueExp("t.tm")},
+        {"f", ColumnValueExp("t.f")},
+        {"s", ColumnValueExp("t.s")}};
+    map.inputs = {{1, {}, {}}};
+    code.push_back(std::move(map));
+    return LambEditor(std::move(code), {}, binding).Finish();
+  };
+
+  auto pred = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(eq("t.i", Value(int64_t{7})),
+                              BinaryOperation::kAnd,
+                              eq("t.d", Value::DateFromDays(10))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(eq("t.tm", Value::TimeFromNanos(5)),
+                              BinaryOperation::kAnd, eq("t.f", Value(0.0)))),
+      BinaryOperation::kAnd, eq("t.s", Value("Abc")));
+  auto prog = make_stmt(pred);
+  ASSERT_SUCCESS(prog.GetStatus());
+  const auto& map_op = prog.Instructions()[2];
+  ASSERT_EQ(map_op.columns[0].expression->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(map_op.columns[0].expression->AsConstantValue().GetValue(),
+            Value(int64_t{7}));
+  ASSERT_EQ(map_op.columns[2].expression->Type(), TypeTag::kConstantValue);
+  ASSERT_EQ(map_op.columns[3].expression->Type(), TypeTag::kConstantValue);
+  // DOUBLE (-0.0/+0.0) and VARCHAR (collation case) must stay column reads.
+  EXPECT_EQ(map_op.columns[4].expression->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(map_op.columns[5].expression->Type(), TypeTag::kColumnValue);
+  // Upstream t.i/t.d/t.tm are no longer required by the kMap edge.
+  EXPECT_EQ(map_op.inputs[0].required[0], 0U);
+  EXPECT_EQ(map_op.inputs[0].required[1], 0U);
+  EXPECT_EQ(map_op.inputs[0].required[2], 0U);
+  EXPECT_NE(map_op.inputs[0].required[3], 0U);
+  EXPECT_NE(map_op.inputs[0].required[4], 0U);
+
+  // Reusable imports are preserved untouched.
+  auto reusable = make_stmt(pred, LambBinding::kReusable);
+  ASSERT_SUCCESS(reusable.GetStatus());
+  EXPECT_EQ(reusable.Instructions()[2].columns[0].expression->Type(),
+            TypeTag::kColumnValue);
+
+  // Execute rewritten statement program and verify exact output row.
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_r2_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  HighQuery query{std::move(prog), {}, {}};
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+  PipelineExecutor exec(&ctx, std::move(graph));
+  DataChunk batch;
+  std::vector<Row> out;
+  while (exec.NextBatch(&batch)) {
+    for (size_t r = 0; r < batch.Size(); ++r) out.push_back(batch.RowAt(r));
+  }
+  ASSERT_SUCCESS(exec.GetStatus());
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0], Value(int64_t{7}));
+  EXPECT_EQ(out[0][1], Value(int64_t{8}));
+  EXPECT_EQ(out[0][2], Value::DateFromDays(10));
+  EXPECT_EQ(out[0][3], Value::TimeFromNanos(5));
+  EXPECT_TRUE(std::signbit(out[0][4].value.double_value));
+}
 }  // namespace
 }  // namespace tinylamb

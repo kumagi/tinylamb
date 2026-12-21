@@ -4195,6 +4195,11 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
       else
         status_ = folded.GetStatus();
       if (Valid()) {
+        if (auto elided = edit.ElideConstantColumns(); !elided.HasValue()) {
+          status_ = elided.GetStatus();
+        }
+      }
+      if (Valid()) {
         if (auto masked = edit.ApplyDisjunctiveBranchMasks();
             !masked.HasValue()) {
           status_ = masked.GetStatus();
@@ -5385,6 +5390,267 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
     }
   }
   std::ranges::sort(plan.redundant, {}, &FilterEdit::id);
+}
+
+namespace {
+bool IsElidableConstType(const Column& col, const Value& v) {
+  if (v.IsNull()) return false;
+  const ValueType t = col.Type();
+  if (t != v.type || col.IsUnsigned() != v.IsUnsigned()) return false;
+  return (t == ValueType::kInt64 && !col.IsBool()) || t == ValueType::kDate ||
+         t == ValueType::kTime;
+}
+
+Expression ReplaceConstCols(  // NOLINT(misc-no-recursion)
+    const Expression& expr, const Schema& schema,
+    const std::unordered_map<size_t, Value>& consts, bool* changed) {
+  if (!expr) return expr;
+  if (expr->Type() == TypeTag::kQueryExp ||
+      expr->Type() == TypeTag::kAggregateExp ||
+      expr->Type() == TypeTag::kWindowFunctionExp ||
+      expr->Type() == TypeTag::kLambdaExp) {
+    return expr;
+  }
+  if (expr->Type() == TypeTag::kColumnValue) {
+    const auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
+    if (!slot || *slot >= schema.ColumnCount()) return expr;
+    auto it = consts.find(*slot);
+    if (it == consts.end() ||
+        !IsElidableConstType(schema.GetColumn(*slot), it->second))
+      return expr;
+    *changed = true;
+    return ConstantValueExp(it->second);
+  }
+  auto kids = ExpressionChildren(expr);
+  if (kids.empty()) return expr;
+  bool any = false;
+  for (Expression& kid : kids) {
+    bool child_changed = false;
+    kid = ReplaceConstCols(kid, schema, consts, &child_changed);
+    any |= child_changed;
+  }
+  if (!any) return expr;
+  *changed = true;
+  return WithExpressionChildren(expr, std::move(kids));
+}
+
+void RecordExactColConsts(const Expression& pred, const Schema& schema,
+                          std::unordered_map<size_t, Value>& out) {
+  if (!pred) return;
+  for (const Expression& c : SplitConjuncts(pred)) {
+    if (!c || ContainsParameterSlot(c) || !ReusableSlotExpr(c, schema))
+      continue;
+    if (c->Type() != TypeTag::kBinaryExp) continue;
+    const auto& bin = c->AsBinaryExpression();
+    if (bin.Op() != BinaryOperation::kEquals) continue;
+    const bool reversed =
+        bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
+    const auto& col_e = reversed ? bin.Right() : bin.Left();
+    const auto& lit_e = reversed ? bin.Left() : bin.Right();
+    if (!col_e || col_e->Type() != TypeTag::kColumnValue || !lit_e ||
+        lit_e->Type() != TypeTag::kConstantValue)
+      continue;
+    const auto slot = high_detail::ResolveColumnExprOffset(schema, col_e);
+    if (!slot || *slot >= schema.ColumnCount()) continue;
+    const Value& v = lit_e->AsConstantValue().GetValue();
+    if (!IsElidableConstType(schema.GetColumn(*slot), v)) continue;
+    out.try_emplace(*slot, v);
+  }
+}
+}  // namespace
+
+// R2 (ConstAndEquivColElide): propagate exact non-NULL INT64/DATE/TIME
+// equality constants (excluding DOUBLE -0.0/+0.0, NUMERIC scale, and collated
+// VARCHAR) into strictly downstream pure kMap expressions so liveness drops
+// the redundant upstream column from transport/HT/decode.
+StatusOr<size_t> LambEditor::ElideConstantColumns() {
+  RETURN_IF_FAIL(status_);
+  if (nodes_.empty() || !IsAlive(root_)) return size_t{0};
+  const auto topo = TopoOrder();
+  std::vector<std::unordered_map<size_t, Value>> consts(nodes_.size());
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+  size_t rewritten = 0;
+
+  for (const NodeId i : topo) {
+    if (!IsAlive(i)) continue;
+    auto& n = nodes_[i];
+    auto& cur = consts[i];
+    switch (n.op) {
+      case HighOp::kIndexScan:
+      case HighOp::kIndexOnlyScan: {
+        const auto& scan = n.Scan();
+        if (!scan || !scan->where || scan->lock_rows || scan->projection ||
+            !scan->select.empty() || scan->schema != n.schema)
+          break;
+        RecordExactColConsts(scan->where, n.schema, cur);
+        break;
+      }
+      case HighOp::kFilter: {
+        if (n.inputs.empty()) break;
+        const size_t src = n.inputs[0].producer;
+        if (nodes_[src].schema.ColumnCount() == n.schema.ColumnCount())
+          cur = consts[src];
+        if (n.predicate) RecordExactColConsts(n.predicate, n.schema, cur);
+        break;
+      }
+      case HighOp::kMap: {
+        if (n.inputs.size() != 1 || n.columns.empty()) break;
+        const size_t src = n.inputs[0].producer;
+        const auto& src_consts = consts[src];
+        const Schema& src_schema = nodes_[src].schema;
+        if (!n.shared_cte && n.regions.empty() && !src_consts.empty()) {
+          bool map_changed = false;
+          for (auto& col : n.columns) {
+            if (!col.expression || ContainsParameterSlot(col.expression) ||
+                ContainsVolatileCall(col.expression))
+              continue;
+            bool col_changed = false;
+            Expression next = ReplaceConstCols(col.expression, src_schema,
+                                               src_consts, &col_changed);
+            if (col_changed) {
+              col.expression = std::move(next);
+              map_changed = true;
+            }
+          }
+          if (map_changed) {
+            ClearStage(n);
+            changed[i] |= Impact::kForward;
+            ++rewritten;
+          }
+        }
+        for (size_t out_c = 0;
+             out_c < n.columns.size() && out_c < n.schema.ColumnCount();
+             ++out_c) {
+          const auto& expr = n.columns[out_c].expression;
+          if (!expr || ContainsParameterSlot(expr)) continue;
+          if (expr->Type() == TypeTag::kConstantValue) {
+            const Value& v = expr->AsConstantValue().GetValue();
+            if (IsElidableConstType(n.schema.GetColumn(out_c), v))
+              cur.try_emplace(out_c, v);
+          } else if (expr->Type() == TypeTag::kColumnValue) {
+            const auto slot =
+                high_detail::ResolveColumnExprOffset(src_schema, expr);
+            if (slot) {
+              if (auto it = src_consts.find(*slot);
+                  it != src_consts.end() &&
+                  IsElidableConstType(n.schema.GetColumn(out_c), it->second))
+                cur.try_emplace(out_c, it->second);
+            }
+          }
+        }
+        break;
+      }
+      case HighOp::kReduce: {
+        if (n.inputs.size() != 1) break;
+        const auto reduce = n.ReduceSpec();
+        if (!reduce || reduce->case_insensitive ||
+            reduce->groups.size() + reduce->outputs.size() !=
+                n.schema.ColumnCount())
+          break;
+        const size_t src = n.inputs[0].producer;
+        const auto& src_consts = consts[src];
+        if (src_consts.empty()) break;
+        const Schema& src_schema = nodes_[src].schema;
+        for (size_t out_c = 0; out_c < reduce->groups.size(); ++out_c) {
+          const auto slot = high_detail::ResolveColumnExprOffset(
+              src_schema, reduce->groups[out_c].expression);
+          if (!slot) continue;
+          if (auto it = src_consts.find(*slot);
+              it != src_consts.end() &&
+              IsElidableConstType(n.schema.GetColumn(out_c), it->second))
+            cur.try_emplace(out_c, it->second);
+        }
+        break;
+      }
+      case HighOp::kSet: {
+        if (n.inputs.empty()) break;
+        using enum SetOperationKind;
+        const auto kind = n.Set()->operation;
+        for (size_t slot = 0; slot < n.schema.ColumnCount(); ++slot) {
+          const Column& out_col = n.schema.GetColumn(slot);
+          std::optional<Value> merged;
+          bool ok = true;
+          for (const auto& edge : n.inputs) {
+            const auto& input = nodes_[edge.producer].schema;
+            if (slot >= input.ColumnCount() ||
+                !high_detail::SameSetDomain(input.GetColumn(slot), out_col)) {
+              ok = false;
+              break;
+            }
+            if (merged && (kind == kExcept || kind == kExceptAll)) continue;
+            const auto& src_c = consts[edge.producer];
+            auto it = src_c.find(slot);
+            if (it == src_c.end() ||
+                !IsElidableConstType(out_col, it->second)) {
+              if (kind == kIntersect || kind == kIntersectAll) continue;
+              ok = false;
+              break;
+            }
+            if (!merged) {
+              merged = it->second;
+            } else if (merged->type != it->second.type ||
+                       merged->IsUnsigned() != it->second.IsUnsigned() ||
+                       merged->value.int_value != it->second.value.int_value) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok && merged) cur.emplace(slot, *merged);
+        }
+        break;
+      }
+      case HighOp::kJoin:
+      case HighOp::kMergeJoin:
+      case HighOp::kBandJoin:
+      case HighOp::kLateMaterializationJoin: {
+        if (n.inputs.size() != 2 || !n.Join()) break;
+        const size_t lsrc = n.inputs[0].producer;
+        const size_t rsrc = n.inputs[1].producer;
+        const size_t lwidth = nodes_[lsrc].schema.ColumnCount();
+        const size_t rwidth = nodes_[rsrc].schema.ColumnCount();
+        if (n.Join()->OutputsLeftOnly()) {
+          if (n.schema.ColumnCount() == lwidth) cur = consts[lsrc];
+          break;
+        }
+        if (n.Join()->kind == JoinKind::kMark) {
+          if (n.schema.ColumnCount() == lwidth + 1) cur = consts[lsrc];
+          break;
+        }
+        if (n.schema.ColumnCount() != lwidth + rwidth) break;
+        if (n.Join()->kind == JoinKind::kInner ||
+            n.Join()->kind == JoinKind::kLeftOuter ||
+            n.Join()->kind == JoinKind::kSingle) {
+          cur = consts[lsrc];
+        }
+        if (n.Join()->kind == JoinKind::kInner ||
+            n.Join()->kind == JoinKind::kRightOuter) {
+          for (const auto& [slot, v] : consts[rsrc])
+            cur.try_emplace(slot + lwidth, v);
+        }
+        if (n.predicate && n.Join()->kind == JoinKind::kInner) {
+          RecordExactColConsts(n.predicate, n.schema, cur);
+        }
+        break;
+      }
+      case HighOp::kAlias:
+      case HighOp::kSlice:
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort:
+      case HighOp::kTopN:
+      case HighOp::kDistinct:
+      case HighOp::kUniqueAdjacent: {
+        if (!n.inputs.empty() &&
+            nodes_[n.inputs[0].producer].schema.ColumnCount() ==
+                n.schema.ColumnCount())
+          cur = consts[n.inputs[0].producer];
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (rewritten > 0) Changed(std::move(changed));
+  return rewritten;
 }
 
 Status LambEditor::ApplyShrink(ShrinkPlan plan) {
