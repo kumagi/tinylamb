@@ -3203,6 +3203,121 @@ void HighProgram::AnalyzeOrder() {
         n.Window()->partition_ordered = CoversPartition(n, input);
         if (n.Window()->ordered) order = keys;
         break;
+      case HighOp::kMergeJoin:
+      case HighOp::kBandJoin: {
+        // Both OocMergeJoinSource and OocBandJoinSource are serial and emit
+        // all matches (and unmatched left rows) for each left row in exact
+        // left arrival order, including when the right run/cache spills.
+        // RIGHT/FULL outer joins interleave or append NULL-padded left rows,
+        // breaking left order.
+        const auto& join = n.Join();
+        if (!join || n.shared_cte || input.shared_cte) break;
+        const JoinKind kind = join->kind;
+        if (kind != JoinKind::kInner && kind != JoinKind::kLeftOuter &&
+            kind != JoinKind::kSemi && kind != JoinKind::kAnti) {
+          break;
+        }
+        for (const auto& key : keys) {
+          if (key.slot >= input.schema.ColumnCount() ||
+              key.slot >= n.schema.ColumnCount()) {
+            break;
+          }
+          order.push_back(key);
+        }
+        break;
+      }
+      case HighOp::kLateMaterializationJoin: {
+        // Only kRowId unconditionally runs the serial, left-order-preserving
+        // LateMaterializationJoin. Equi-key/unique-winner modes can fall back
+        // at lowering or Open() time (stale index / lock miss) to
+        // OocAdaptiveHashProbeSource, which reorders under spill/parallelism.
+        const auto& join = n.Join();
+        if (!join || n.shared_cte || input.shared_cte ||
+            join->identity != LateMaterializationIdentity::kRowId) {
+          break;
+        }
+        for (const auto& key : keys) {
+          if (key.slot >= input.schema.ColumnCount() ||
+              key.slot >= n.schema.ColumnCount()) {
+            break;
+          }
+          order.push_back(key);
+        }
+        break;
+      }
+      case HighOp::kZigZagJoin:
+        // Stale-index fallback lowers to OocLazyCrossJoinSource (parallel
+        // pull capable), so order cannot be guaranteed statically; scheduled
+        // for removal in Wave A.2.
+        break;
+      case HighOp::kReduce: {
+        const auto spec = n.ReduceSpec();
+        if (!spec || !spec->ordered || spec->groups.empty() || n.shared_cte ||
+            spec->groups.size() > n.schema.ColumnCount()) {
+          break;
+        }
+        // Non-streaming ordered reductions unconditionally append OocSortSink
+        // (ASC, NULLS FIRST, output-column collation) on slots 0..groups-1.
+        // Streaming reductions may use OocStreamGroupAggSource (emitting in
+        // input order) or fall back to that same OocSortSink, so propagate
+        // only the prefix proven by the input with matching ASC/NULLS FIRST
+        // and collation (also guarding against producer rebinding).
+        for (size_t i = 0; i < spec->groups.size(); ++i) {
+          const Collation col_collation =
+              CollationOf(n.schema.GetColumn(i).GetCollation());
+          if (spec->stream_aggregate) {
+            if (input.shared_cte || i >= keys.size()) break;
+            const auto& expr = spec->groups[i].expression;
+            const auto slot =
+                high_detail::ResolveColumnExprOffset(input.schema, expr);
+            const auto& have = keys[i];
+            if (!slot || have.slot != *slot || !have.ascending ||
+                !have.nulls_first.value_or(true) ||
+                have.collation != col_collation ||
+                CollationOf(input.schema.GetColumn(*slot).GetCollation()) !=
+                    col_collation ||
+                (CollationOfExpression(expr) == Collation::kCaseInsensitive &&
+                 col_collation != Collation::kCaseInsensitive)) {
+              break;
+            }
+          }
+          order.push_back({i, true, true, col_collation});
+        }
+        break;
+      }
+      case HighOp::kSet: {
+        // Only UNION ALL with OrderKeys lowers to serial OocMergeAppendSource.
+        // Its min-heap preserves a leading key prefix only when every branch
+        // is already ordered by that prefix without order-changing coercion.
+        const auto* set = n.Set();
+        if (!set || set->operation != SetOperationKind::kUnionAll ||
+            set->keys.empty() || n.shared_cte) {
+          break;
+        }
+        const auto terms = n.OrderKeys();
+        for (size_t i = 0; i < terms.size(); ++i) {
+          const auto& term = terms[i];
+          if (!term.column_slot ||
+              *term.column_slot >= n.schema.ColumnCount()) {
+            break;
+          }
+          const size_t slot = *term.column_slot;
+          const Column& dst = n.schema.GetColumn(slot);
+          const auto prefix = terms.first(i + 1);
+          const bool all_ordered =
+              std::ranges::all_of(n.inputs, [&](const HighInput& edge) {
+                const auto& child = nodes_[edge.producer];
+                return !child.shared_cte && slot < child.schema.ColumnCount() &&
+                       high_detail::SameSetDomain(child.schema.GetColumn(slot),
+                                                  dst) &&
+                       ProvidesPrefix(child, prefix);
+              });
+          if (!all_ordered) break;
+          order.push_back(
+              {slot, term.ascending, term.nulls_first, term.collation});
+        }
+        break;
+      }
       default:
         break;
     }

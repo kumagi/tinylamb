@@ -13216,5 +13216,450 @@ TEST(HighProgramTest, SnapshotSourceRelocatesWithBoundRegion) {
   EXPECT_FALSE(query.program.Cardinality(3).upper_bound);
   ASSERT_SUCCESS(ctx.Abort());
 }
+
+TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
+  const Schema l_schema(
+      "l", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema r_schema(
+      "r", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema lr_schema = l_schema + r_schema;
+  auto make_values = [](const Schema& sc, std::vector<Row> rows) {
+    LambOp op;
+    op.op = HighOp::kValues;
+    op.schema = sc;
+    op.attrs = std::make_shared<const std::vector<Row>>(std::move(rows));
+    return op;
+  };
+  auto make_order = [](size_t producer, const Schema& sc,
+                       std::vector<HighOrderKey> keys) {
+    LambOp op;
+    op.op = HighOp::kOrder;
+    op.schema = sc;
+    op.inputs.push_back(HighInput{producer, {}, {}});
+    op.attrs = LambOrdering{std::move(keys)};
+    return op;
+  };
+  auto make_inc_sort = [](size_t producer, const Schema& sc,
+                          HighOrderKey prefix, HighOrderKey suffix) {
+    LambOp op;
+    op.op = HighOp::kIncrementalSort;
+    op.schema = sc;
+    op.inputs.push_back(HighInput{producer, {}, {}});
+    op.attrs = LambIncrementalSort{{std::move(prefix)}, {std::move(suffix)}};
+    return op;
+  };
+  const HighOrderKey lk_asc{ColumnValueExp("l.k"), true, true,
+                            Collation::kNone};
+  const HighOrderKey lx_desc{ColumnValueExp("l.x"), false, false,
+                             Collation::kNone};
+  const HighOrderKey rk_asc{ColumnValueExp("r.k"), true, true,
+                            Collation::kNone};
+
+  // MergeJoin and BandJoin preserve left order for INNER/LEFT/SEMI/ANTI, and
+  // drop it for RIGHT/FULL outer joins (which emit NULL-padded left rows).
+  for (const HighOp join_op : {HighOp::kMergeJoin, HighOp::kBandJoin}) {
+    for (const JoinKind kind :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSemi,
+          JoinKind::kAnti, JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+      SCOPED_TRACE(static_cast<int>(join_op) * 100 + static_cast<int>(kind));
+      const bool left_only = kind == JoinKind::kSemi || kind == JoinKind::kAnti;
+      const bool expect_ordered =
+          kind != JoinKind::kRightOuter && kind != JoinKind::kFullOuter;
+      const Schema out_sc = left_only ? l_schema : lr_schema;
+      auto hj = std::make_shared<HighJoin>();
+      hj->kind = kind;
+      hj->left_keys = {ColumnName("l", "k")};
+      hj->right_keys = {ColumnName("r", "k")};
+      hj->comparison = BinaryOperation::kLessThan;
+      LambOp join;
+      join.op = join_op;
+      join.schema = out_sc;
+      join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+      join.inputs = {HighInput{1, {}, {}}, HighInput{3, {}, {}}};
+
+      HighProgram::Tail nodes{
+          make_values(l_schema, {}),
+          make_order(0, l_schema, {lk_asc, lx_desc}),
+          make_values(r_schema, {}),
+          make_order(2, r_schema, {rk_asc}),
+          std::move(join),
+          make_inc_sort(4, out_sc, lk_asc,
+                        {ColumnValueExp("l.x"), true, true, Collation::kNone}),
+      };
+      const HighProgram prog = LambEditor(std::move(nodes)).Finish();
+
+      ASSERT_SUCCESS(prog.GetStatus());
+      const auto& code = prog.Instructions();
+      if (expect_ordered) {
+        ASSERT_EQ(code[4].provided_order.size(), 2U);
+        EXPECT_EQ(code[4].provided_order[0].slot, 0U);
+        EXPECT_TRUE(code[4].provided_order[0].ascending);
+        EXPECT_EQ(code[4].provided_order[1].slot, 1U);
+        EXPECT_FALSE(code[4].provided_order[1].ascending);
+        EXPECT_EQ(code[5].op, HighOp::kIncrementalSort);
+      } else {
+        EXPECT_TRUE(code[4].provided_order.empty());
+        EXPECT_EQ(code[5].op, HighOp::kOrder);
+      }
+    }
+  }
+
+  // ZigZagJoin stays unordered because its stale-index fallback uses
+  // OocLazyCrossJoinSource (parallel-pull capable).
+  {
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("r", "k")};
+    hj->comparison = BinaryOperation::kEquals;
+    LambOp zz;
+    zz.op = HighOp::kZigZagJoin;
+    zz.schema = lr_schema;
+    zz.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    zz.inputs = {HighInput{1, {}, {}}, HighInput{3, {}, {}}};
+    HighProgram::Tail nodes{
+        make_values(l_schema, {}),
+        make_order(0, l_schema, {lk_asc}),
+        make_values(r_schema, {}),
+        make_order(2, r_schema, {rk_asc}),
+        std::move(zz),
+    };
+    const HighProgram prog = LambEditor(std::move(nodes)).Finish();
+
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_TRUE(prog.Instructions()[4].provided_order.empty());
+  }
+
+  // LateMaterializationJoin preserves left order ONLY for kRowId; kEquiKey and
+  // kUniqueWinner can fall back to OocAdaptiveHashProbeSource on stale index.
+  {
+    const Schema rid_schema(
+        "l", {Column("k", ValueType::kInt64), Column("pg", ValueType::kInt64),
+              Column("sl", ValueType::kInt64)});
+    const Table rtable(r_schema, 1);
+    for (const auto ident : {LateMaterializationIdentity::kRowId,
+                             LateMaterializationIdentity::kEquiKey,
+                             LateMaterializationIdentity::kUniqueWinner}) {
+      auto hj = std::make_shared<HighJoin>();
+      hj->kind = JoinKind::kInner;
+      hj->identity = ident;
+      hj->table = &rtable;
+      hj->row_id =
+          LateMaterializationRowIdBinding{.page_column = 1, .slot_column = 2};
+      if (ident != LateMaterializationIdentity::kRowId) {
+        hj->left_keys = {ColumnName("l", "k")};
+        hj->right_keys = {ColumnName("r", "k")};
+      }
+      LambOp lm;
+      lm.op = HighOp::kLateMaterializationJoin;
+      lm.schema = rid_schema + r_schema;
+      lm.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+      lm.inputs = {HighInput{1, {}, {}}};
+      HighProgram::Tail nodes{
+          make_values(rid_schema, {}),
+          make_order(0, rid_schema, {lk_asc}),
+          std::move(lm),
+      };
+      const HighProgram prog = LambEditor(std::move(nodes)).Finish();
+
+      ASSERT_SUCCESS(prog.GetStatus());
+      if (ident == LateMaterializationIdentity::kRowId) {
+        ASSERT_EQ(prog.Instructions()[2].provided_order.size(), 1U);
+        EXPECT_EQ(prog.Instructions()[2].provided_order[0].slot, 0U);
+      } else {
+        EXPECT_TRUE(prog.Instructions()[2].provided_order.empty());
+      }
+    }
+  }
+
+  // kReduce: ordered=false drops order; ordered=true non-stream guarantees
+  // ASC NULLS FIRST on group keys; stream_aggregate requires matching proven
+  // input order (and drops it on rebind to an unordered or DESC producer).
+  {
+    const Schema agg_schema(
+        "g", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64)});
+    auto make_reduce = [&](size_t producer, bool ordered, bool stream) {
+      auto spec = std::make_shared<LambReduceSpec>();
+      spec->groups.emplace_back("k", ColumnValueExp("l.k"));
+      spec->outputs.emplace_back("c", std::make_shared<AggregateExpression>(
+                                          AggregationType::kCount, nullptr));
+      spec->ordered = ordered;
+      spec->stream_aggregate = stream;
+      LambOp red;
+      red.op = HighOp::kReduce;
+      red.schema = agg_schema;
+      red.attrs = std::shared_ptr<const LambReduceSpec>(std::move(spec));
+      red.inputs = {HighInput{producer, {}, {}}};
+      return red;
+    };
+    const HighProgram hash_prog = LambEditor({make_values(l_schema, {}),
+                                              make_order(0, l_schema, {lk_asc}),
+                                              make_reduce(1, false, false)})
+                                      .Finish();
+    ASSERT_SUCCESS(hash_prog.GetStatus());
+    EXPECT_TRUE(hash_prog.Instructions()[2].provided_order.empty());
+
+    const HighProgram sorted_prog =
+        LambEditor({make_values(l_schema, {}), make_reduce(0, true, false)})
+            .Finish();
+    ASSERT_SUCCESS(sorted_prog.GetStatus());
+    ASSERT_EQ(sorted_prog.Instructions()[1].provided_order.size(), 1U);
+    EXPECT_EQ(sorted_prog.Instructions()[1].provided_order[0].slot, 0U);
+    EXPECT_TRUE(sorted_prog.Instructions()[1].provided_order[0].ascending);
+    EXPECT_EQ(sorted_prog.Instructions()[1].provided_order[0].nulls_first,
+              true);
+
+    const HighProgram stream_prog =
+        LambEditor(
+            {make_values(l_schema, {}), make_order(0, l_schema, {lk_asc}),
+             make_reduce(1, true, true),
+             make_inc_sort(
+                 2, agg_schema,
+                 {ColumnValueExp("g.k"), true, true, Collation::kNone},
+                 {ColumnValueExp("g.c"), false, false, Collation::kNone})})
+            .Finish();
+    ASSERT_SUCCESS(stream_prog.GetStatus());
+    ASSERT_EQ(stream_prog.Instructions()[2].provided_order.size(), 1U);
+    EXPECT_EQ(stream_prog.Instructions()[3].op, HighOp::kIncrementalSort);
+
+    // Rebinding stream_aggregate to the unordered Values drops order and
+    // demotes the downstream IncrementalSort back to a full Sort.
+    const auto scode = stream_prog.Instructions();
+    LambEditor edit(HighProgram::Tail(scode.begin(), scode.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+    const HighProgram rebound = std::move(edit).Finish();
+    ASSERT_SUCCESS(rebound.GetStatus());
+    EXPECT_TRUE(rebound.Instructions()[2].provided_order.empty());
+    EXPECT_EQ(rebound.Instructions()[3].op, HighOp::kOrder);
+
+    // DESC input does not satisfy stream_aggregate's ASC NULLS FIRST contract.
+    const HighProgram desc_stream =
+        LambEditor({make_values(l_schema, {}),
+                    make_order(0, l_schema,
+                               {{ColumnValueExp("l.k"), false, false,
+                                 Collation::kNone}}),
+                    make_reduce(1, true, true)})
+            .Finish();
+    ASSERT_SUCCESS(desc_stream.GetStatus());
+    EXPECT_TRUE(desc_stream.Instructions()[2].provided_order.empty());
+
+    // Collation mismatch (input sorted binary, output group key und:ci).
+    Column ci_col("s", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema s_in("l", {Column("s", ValueType::kVarChar)});
+    const Schema s_out("g", {ci_col});
+    auto ci_spec = std::make_shared<LambReduceSpec>();
+    ci_spec->groups.emplace_back("s", ColumnValueExp("l.s"));
+    ci_spec->ordered = true;
+    ci_spec->stream_aggregate = true;
+    LambOp ci_red;
+    ci_red.op = HighOp::kReduce;
+    ci_red.schema = s_out;
+    ci_red.attrs = std::shared_ptr<const LambReduceSpec>(std::move(ci_spec));
+    ci_red.inputs = {HighInput{1, {}, {}}};
+    const HighProgram ci_prog =
+        LambEditor({make_values(s_in, {}),
+                    make_order(0, s_in,
+                               {{ColumnValueExp("l.s"), true, true,
+                                 Collation::kNone}}),
+                    std::move(ci_red)})
+            .Finish();
+    ASSERT_SUCCESS(ci_prog.GetStatus());
+    EXPECT_TRUE(ci_prog.Instructions()[2].provided_order.empty());
+  }
+
+  // kSet (MergeAppend): preserves order only for kUnionAll when every branch
+  // provides the matching order prefix and same column domain.
+  {
+    const HighOrderKey k_desc_nf{ColumnValueExp("l.k"), false, true,
+                                 Collation::kNone};
+    auto make_set = [&](SetOperationKind kind, const Schema& sc,
+                        std::vector<HighOrderKey> keys, size_t a, size_t b) {
+      LambOp set;
+      set.op = HighOp::kSet;
+      set.schema = sc;
+      set.attrs = LambSet{std::move(keys), kind};
+      set.inputs = {HighInput{a, {}, {}}, HighInput{b, {}, {}}};
+      return set;
+    };
+    const HighProgram merged =
+        LambEditor(
+            {make_values(l_schema, {}), make_order(0, l_schema, {k_desc_nf}),
+             make_values(l_schema, {}), make_order(2, l_schema, {k_desc_nf}),
+             make_set(SetOperationKind::kUnionAll, l_schema, {k_desc_nf}, 1, 3),
+             make_inc_sort(
+                 4, l_schema, k_desc_nf,
+                 {ColumnValueExp("l.x"), true, true, Collation::kNone})})
+            .Finish();
+    ASSERT_SUCCESS(merged.GetStatus());
+    ASSERT_EQ(merged.Instructions()[4].provided_order.size(), 1U);
+    EXPECT_FALSE(merged.Instructions()[4].provided_order[0].ascending);
+    EXPECT_EQ(merged.Instructions()[4].provided_order[0].nulls_first, true);
+    EXPECT_EQ(merged.Instructions()[5].op, HighOp::kIncrementalSort);
+
+    // One unsorted branch (via rebind) drops MergeAppend order.
+    const auto mcode = merged.Instructions();
+    LambEditor edit(HighProgram::Tail(mcode.begin(), mcode.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({4, 1}, 2));
+    const HighProgram unsorted_branch = std::move(edit).Finish();
+    ASSERT_SUCCESS(unsorted_branch.GetStatus());
+    EXPECT_TRUE(unsorted_branch.Instructions()[4].provided_order.empty());
+    EXPECT_EQ(unsorted_branch.Instructions()[5].op, HighOp::kOrder);
+
+    // UNION DISTINCT (non-kUnionAll) and plain UNION ALL (no keys) drop order.
+    const HighProgram union_distinct =
+        LambEditor(
+            {make_values(l_schema, {}), make_order(0, l_schema, {k_desc_nf}),
+             make_values(l_schema, {}), make_order(2, l_schema, {k_desc_nf}),
+             make_set(SetOperationKind::kUnion, l_schema, {k_desc_nf}, 1, 3)})
+            .Finish();
+    ASSERT_SUCCESS(union_distinct.GetStatus());
+    EXPECT_TRUE(union_distinct.Instructions()[4].provided_order.empty());
+
+    // Domain coercion (INT64 -> DOUBLE) drops order so secondary keys cannot
+    // be silently inverted by precision loss.
+    const Schema d_schema(
+        "l", {Column("k", ValueType::kDouble), Column("x", ValueType::kInt64)});
+    const HighProgram coerced =
+        LambEditor(
+            {make_values(l_schema, {}), make_order(0, l_schema, {lk_asc}),
+             make_values(d_schema, {}), make_order(2, d_schema, {lk_asc}),
+             make_set(SetOperationKind::kUnionAll, d_schema, {lk_asc}, 1, 3)})
+            .Finish();
+    ASSERT_SUCCESS(coerced.GetStatus());
+    EXPECT_TRUE(coerced.Instructions()[4].provided_order.empty());
+  }
+}
+
+TEST(HighProgramTest, MergeAndBandJoinOrderHoldsUnderForcedSpillAndRebind) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("join_order_" + RandomString()));
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit cleanup([&] {
+    budget.SetTestAlwaysSpill(false);
+    db->DeleteAll();
+  });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema l_schema(
+      "l", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema r_schema(
+      "r", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema lr_schema = l_schema + r_schema;
+  const std::vector<Row> l_rows{
+      Row({Value(int64_t{2}), Value(int64_t{10})}),
+      Row({Value(), Value(int64_t{99})}),
+      Row({Value(int64_t{1}), Value(int64_t{30})}),
+      Row({Value(int64_t{1}), Value(int64_t{20})}),
+  };
+  const std::vector<Row> r_rows{
+      Row({Value(int64_t{1}), Value(int64_t{100})}),
+      Row({Value(int64_t{1}), Value(int64_t{200})}),
+      Row({Value(int64_t{3}), Value(int64_t{300})}),
+  };
+  const HighOrderKey lk_asc{ColumnValueExp("l.k"), true, true,
+                            Collation::kNone};
+  const HighOrderKey rk_asc{ColumnValueExp("r.k"), true, true,
+                            Collation::kNone};
+  const HighOrderKey ry_desc{ColumnValueExp("r.y"), false, false,
+                             Collation::kNone};
+  auto run_prog = [&](const HighProgram& prog) {
+    HighQuery query{prog, {}, {}};
+    PipelineGraph graph;
+    EXPECT_EQ(PipelineLowering::LowerHigh(query, ctx, &graph),
+              Status::kSuccess);
+    PipelineExecutor exec(&ctx, std::move(graph));
+    std::vector<Row> out;
+    DataChunk batch;
+    while (exec.NextBatch(&batch)) {
+      for (size_t i = 0; i < batch.Size(); ++i) out.push_back(batch.RowAt(i));
+    }
+    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    return out;
+  };
+
+  for (const bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    budget.SetTestAlwaysSpill(spill);
+    LambOp lv, lo, rv, ro, mj, inc, dist;
+    lv.op = HighOp::kValues;
+    lv.schema = l_schema;
+    lv.attrs = std::make_shared<const std::vector<Row>>(l_rows);
+    lo.op = HighOp::kOrder;
+    lo.schema = l_schema;
+    lo.inputs = {HighInput{0, {}, {}}};
+    lo.attrs = LambOrdering{{lk_asc}};
+    rv.op = HighOp::kValues;
+    rv.schema = r_schema;
+    rv.attrs = std::make_shared<const std::vector<Row>>(r_rows);
+    ro.op = HighOp::kOrder;
+    ro.schema = r_schema;
+    ro.inputs = {HighInput{2, {}, {}}};
+    ro.attrs = LambOrdering{{rk_asc}};
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kLeftOuter;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("r", "k")};
+    mj.op = HighOp::kMergeJoin;
+    mj.schema = lr_schema;
+    mj.inputs = {HighInput{1, {}, {}}, HighInput{3, {}, {}}};
+    mj.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    inc.op = HighOp::kIncrementalSort;
+    inc.schema = lr_schema;
+    inc.inputs = {HighInput{4, {}, {}}};
+    inc.attrs = LambIncrementalSort{{lk_asc}, {ry_desc}};
+    dist.op = HighOp::kDistinct;
+    dist.schema = lr_schema;
+    dist.inputs = {HighInput{5, {}, {}}};
+    dist.attrs.emplace<LambDistinct>().keys = LambDistinct::Slots{0};
+
+    const HighProgram prog =
+        LambEditor({lv, lo, rv, ro, mj, inc, dist}).Finish();
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_EQ(prog.Instructions()[5].op, HighOp::kIncrementalSort);
+    EXPECT_EQ(prog.Instructions()[6].op, HighOp::kUniqueAdjacent);
+
+    const auto rows = run_prog(prog);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_TRUE(rows[0][0].IsNull());
+    EXPECT_EQ(rows[1][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[1][3], Value(int64_t{200}));
+    EXPECT_EQ(rows[2][0], Value(int64_t{2}));
+    EXPECT_TRUE(rows[2][3].IsNull());
+
+    // Rebinding MergeJoin's left input to unordered Values drops the order and
+    // restores a full Sort.
+    const auto code = prog.Instructions();
+    LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({4, 0}, 0));
+    const HighProgram rebound = std::move(edit).Finish();
+    ASSERT_SUCCESS(rebound.GetStatus());
+    EXPECT_TRUE(rebound.Instructions()[4].provided_order.empty());
+    EXPECT_EQ(rebound.Instructions()[5].op, HighOp::kOrder);
+
+    // BandJoin LEFT OUTER (l.k < r.k) with IncrementalSort on (l.k, r.y DESC).
+    auto bhj = std::make_shared<HighJoin>();
+    bhj->kind = JoinKind::kLeftOuter;
+    bhj->left_keys = {ColumnName("l", "k")};
+    bhj->right_keys = {ColumnName("r", "k")};
+    bhj->comparison = BinaryOperation::kLessThan;
+    LambOp bj;
+    bj.op = HighOp::kBandJoin;
+    bj.schema = lr_schema;
+    bj.inputs = {HighInput{1, {}, {}}, HighInput{3, {}, {}}};
+    bj.attrs = std::shared_ptr<const HighJoin>(std::move(bhj));
+    const HighProgram bprog = LambEditor({lv, lo, rv, ro, bj, inc}).Finish();
+    ASSERT_SUCCESS(bprog.GetStatus());
+    EXPECT_EQ(bprog.Instructions()[5].op, HighOp::kIncrementalSort);
+    const auto brows = run_prog(bprog);
+    ASSERT_EQ(brows.size(), 4U);
+    EXPECT_TRUE(brows[0][0].IsNull());
+    EXPECT_EQ(brows[1][0], Value(int64_t{1}));
+    EXPECT_EQ(brows[1][3], Value(int64_t{300}));
+    EXPECT_EQ(brows[2][0], Value(int64_t{1}));
+    EXPECT_EQ(brows[3][0], Value(int64_t{2}));
+    EXPECT_EQ(brows[3][3], Value(int64_t{300}));
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+}
 }  // namespace
 }  // namespace tinylamb
