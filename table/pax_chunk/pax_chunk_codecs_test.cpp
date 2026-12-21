@@ -551,17 +551,16 @@ TEST(PaxChunkCodecsTest, C3PredPushdownRleForBpDictAlpAndFsstEmpty) {
     dbits[i] = std::bit_cast<uint64_t>(dvals[i]);
   }
   const auto a_enc = EncAlpF64(dbits);
-  if (a_enc.scheme == Scheme::kAlp) {
-    uint32_t exc = 0;
-    ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(
-        a_enc.buf.data(), a_enc.buf.size(), static_cast<uint32_t>(dvals.size()),
-        PaxPredOp::kEq, 0.0, &match, &exc));
-    EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 0, 0}));
-    ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(
-        a_enc.buf.data(), a_enc.buf.size(), static_cast<uint32_t>(dvals.size()),
-        PaxPredOp::kNe, 1.5, &match, &exc));
-    EXPECT_EQ(match, (std::vector<uint8_t>{0, 1, 1, 1, 0, 1}));
-  }
+  ASSERT_EQ(a_enc.scheme, Scheme::kAlp);
+  uint32_t exc = 0;
+  ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(a_enc.buf.data(), a_enc.buf.size(),
+                                            static_cast<uint32_t>(dvals.size()),
+                                            PaxPredOp::kEq, 0.0, &match, &exc));
+  EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 0, 0}));
+  ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(a_enc.buf.data(), a_enc.buf.size(),
+                                            static_cast<uint32_t>(dvals.size()),
+                                            PaxPredOp::kNe, 1.5, &match, &exc));
+  EXPECT_EQ(match, (std::vector<uint8_t>{0, 1, 1, 1, 0, 1}));
 
   // C3: kFsst empty-only check rejects non-FSST schemes and finds empty rows.
   std::vector<uint8_t> empty_flags;
@@ -660,6 +659,10 @@ TEST(PaxChunkCodecsTest, C4DictFunctor16C5AllVisibleAndC7Remap) {
   ASSERT_TRUE(BuildPaxDictCodeRemap(src, dst, true, &remap, &injective));
   EXPECT_FALSE(injective);
   EXPECT_EQ(remap, (std::vector<uint32_t>{0U, 0U, kPaxDictCodeMiss}));
+  // Duplicate/folded colliding dst_entries must fail closed (return false).
+  const std::string_view dup_dst[] = {"a", "A"};
+  EXPECT_FALSE(BuildPaxDictCodeRemap(src, dup_dst, true, &remap, &injective));
+  EXPECT_FALSE(injective);
 }
 
 TEST(PaxChunkCodecsTest, ForcePlainZeroIsPresenceConsistentAcrossEncode) {

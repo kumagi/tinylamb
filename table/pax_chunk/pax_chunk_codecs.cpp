@@ -717,7 +717,12 @@ bool BuildPaxDictCodeRemap(std::span<const std::string_view> src_entries,
   std::unordered_map<std::string, uint32_t> dst_map;
   dst_map.reserve(dst_entries.size());
   for (size_t j = 0; j < dst_entries.size(); ++j) {
-    dst_map.emplace(fold_key(dst_entries[j]), static_cast<uint32_t>(j));
+    if (!dst_map.emplace(fold_key(dst_entries[j]), static_cast<uint32_t>(j))
+             .second) {
+      // Duplicate/colliding dst_entries cannot be represented by a 1:1 remap.
+      *injective_out = false;
+      return false;
+    }
   }
   std::unordered_map<uint32_t, uint8_t> seen_dst;
   seen_dst.reserve(src_entries.size());
