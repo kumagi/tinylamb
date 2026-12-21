@@ -12324,6 +12324,23 @@ TEST(JitTest, C2Q6FusedSumDoubleIrAndK5bParity) {
                                              &ok_dst, nullptr, nullptr),
               two_tiles.size());
     EXPECT_EQ(bits(ok_dst.Round()), bits(two_tiles.size() * 1.5));
+
+    // Wide OOM during dst->Merge(local) must leave dst value and flags intact
+    // (local holds inline 1e100 + kNan with zero Wide allocation).
+    ExactF64Sum merge_dst;
+    merge_dst.Add(1.0);
+    const std::string before_merge = serialize_sum(merge_dst);
+    const std::array<double, 2> far_nan{
+        1e100, std::numeric_limits<double>::quiet_NaN()};
+    const LambScalar::Input far_in{far_nan.data(), nullptr};
+    ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
+
+    EXPECT_EQ(fused_plain->RunFusedSumDouble(&far_in, nullptr, far_nan.size(),
+                                             &merge_dst, nullptr, nullptr, 31),
+              UINT64_MAX);
+    EXPECT_EQ(bits(merge_dst.Round()), bits(1.0));
+    EXPECT_EQ(serialize_sum(merge_dst), before_merge);
+    blocker.ReleaseAll();
   }
 }
 
@@ -12460,6 +12477,123 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
           dk->RunStage(&in, lits, nullptr, xs.size(), out.data(), nf.data()),
           UINT64_MAX)
           << "rof=" << rof;
+    }
+  }
+
+  // CAST(... AS BOOL) through eval_vec (64-row SIMD block).
+  {
+    LambScalar::Inst int_to_bool(kCast, 0, 0, {}, ValueType::kInt64);
+    int_to_bool.predicate_result = true;
+    const LambScalar cast_i2b(
+        {{kInput, 0, 0, {}, ValueType::kInt64}, int_to_bool});
+    LambScalar::Inst dbl_to_bool(kCast, 0, 0, {}, ValueType::kInt64);
+    dbl_to_bool.predicate_result = true;
+    const LambScalar cast_d2b(
+        {{kInput, 0, 0, {}, ValueType::kDouble}, dbl_to_bool});
+    ASSERT_TRUE(cast_i2b.Valid());
+    ASSERT_TRUE(cast_d2b.Valid());
+    const LambScalar* pi[] = {&cast_i2b};
+    const LambScalar* pd[] = {&cast_d2b};
+    StageProgram spi = StageProgram::Build(nullptr, pi);
+    StageProgram spd = StageProgram::Build(nullptr, pd);
+    PlanStageRegions(spi);
+    PlanStageRegions(spd);
+    auto ki = JitInt64Kernels::CompileStage(cast_i2b, nullptr, {}, &spi);
+    auto kd = JitInt64Kernels::CompileStage(cast_d2b, nullptr, {}, &spd);
+    ASSERT_TRUE(ki);
+    ASSERT_TRUE(kd);
+
+    std::vector<int64_t> iv(64, 5);
+    iv[0] = 0;
+    std::vector<int64_t> io(64, -1);
+    std::vector<uint8_t> inf(64, 9);
+    const LambScalar::Input iin{iv.data(), nullptr};
+    ASSERT_EQ(ki->RunStage(&iin, nullptr, nullptr, 64, io.data(), inf.data()),
+              64U);
+    EXPECT_EQ(io[0], 0);
+    EXPECT_EQ(io[1], 1);
+    EXPECT_EQ(inf[0], 0U);
+    EXPECT_EQ(inf[1], 0U);
+
+    std::vector<double> dv(64, 0.2);
+    dv[0] = 0.0;
+    dv[1] = -0.0;
+    dv[2] = 2.0;
+    dv[3] = std::numeric_limits<double>::quiet_NaN();
+    dv[4] = 1e30;
+    std::vector<int64_t> d_out(64, -1);
+    std::vector<uint8_t> dnf(64, 9);
+    const LambScalar::Input din{dv.data(), nullptr};
+    ASSERT_EQ(
+        kd->RunStage(&din, nullptr, nullptr, 64, d_out.data(), dnf.data()),
+        64U);
+    EXPECT_EQ(d_out[0], 0);
+    EXPECT_EQ(d_out[1], 0);
+    EXPECT_EQ(d_out[2], 1);
+    EXPECT_EQ(d_out[3], 1);
+    EXPECT_EQ(d_out[4], 1);
+    EXPECT_EQ(d_out[5], 1);
+    EXPECT_EQ(dnf[3], 0U);
+  }
+
+  // SAFE_CAST(1 / 0 AS DOUBLE) must propagate child SQL error through eval_vec.
+  {
+    const LambScalar sc_err(
+        {{kInput, 0, 0, {}, ValueType::kInt64},
+         {kInput, 1, 0, {}, ValueType::kInt64},
+         LambScalar::Inst(kCallBuiltin, 0, 1, {}, ValueType::kInt64, {},
+                          ScalarFunctionId::kDiv, 2),
+         {kSafeCast, 2, 0, {}, ValueType::kDouble}});
+    ASSERT_TRUE(sc_err.Valid());
+    const LambScalar* sp_arr[] = {&sc_err};
+    StageProgram sp = StageProgram::Build(nullptr, sp_arr);
+    PlanStageRegions(sp);
+    auto ks = JitInt64Kernels::CompileStage(sc_err, nullptr, {}, &sp);
+    ASSERT_TRUE(ks);
+    std::vector<int64_t> num(64, 1), den(64, 1), out(64, 0);
+    std::vector<uint8_t> nf(64, 0);
+    den[3] = 0;
+    const LambScalar::Input ins[] = {{num.data(), nullptr},
+                                     {den.data(), nullptr}};
+    EXPECT_EQ(ks->RunStage(ins, nullptr, nullptr, 64, out.data(), nf.data()),
+              UINT64_MAX);
+  }
+
+  // rof_planned = true with !columns.empty() (links.sources) must fall back
+  // cleanly off explicit SIMD without throwing std::out_of_range or crashing.
+  {
+    const LambScalar f_col({{kInput, 0, 0, {}, ValueType::kInt64},
+                            {kImm, 0, 0, {}, ValueType::kInt64},
+                            {kBinary, 0, 1, kGreaterThan, ValueType::kInt64}},
+                           {}, {}, {}, {0});
+    const LambScalar p_col({{kInput, 0, 0, {}, ValueType::kInt64},
+                            {kImm, 0, 0, {}, ValueType::kInt64},
+                            {kBinary, 0, 1, kAdd, ValueType::kInt64}},
+                           {}, {}, {}, {7});
+    ASSERT_TRUE(f_col.Valid());
+    ASSERT_TRUE(p_col.Valid());
+    const LambScalar* ps[] = {&p_col};
+    const size_t f_cols[] = {0};
+    const size_t p_cols[] = {0};
+    const std::span<const size_t> cols[] = {f_cols, p_cols};
+    StageProgram sp = StageProgram::Build(&f_col, ps);
+    PlanStageRegions(sp);
+    ASSERT_TRUE(sp.rof_planned);
+    auto kc = JitInt64Kernels::CompileStage(ps, &f_col, cols, {}, &sp);
+    ASSERT_TRUE(kc);
+    std::vector<int64_t> xs(64), out(64, 0);
+    std::vector<uint8_t> nf(64, 9);
+    std::vector<uint32_t> rows(64, 0);
+    for (size_t i = 0; i < 64; ++i) xs[i] = static_cast<int64_t>(i) - 10;
+    const LambScalar::Input in{xs.data(), nullptr};
+    const LambScalar::Output outs[] = {{&in, nullptr, out.data(), nf.data()}};
+    const uint64_t m =
+        kc->RunStage(outs, nullptr, 64, &in, nullptr, rows.data());
+    ASSERT_EQ(m, 53U);
+    for (uint64_t k = 0; k < m; ++k) {
+      EXPECT_EQ(rows[k], static_cast<uint32_t>(k + 11));
+      EXPECT_EQ(out[k], static_cast<int64_t>(k + 1 + 7));
+      EXPECT_EQ(nf[k], 0U);
     }
   }
 }

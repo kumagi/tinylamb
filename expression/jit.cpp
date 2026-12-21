@@ -1777,7 +1777,8 @@ OptK JitInt64Kernels::Impl::Compile(
     stage_ir = &owned_stage;
   }
   const bool want_simd = (fused_sum_double || stage_ir->rof_planned) &&
-                         layouts.empty() && stage_ir->CanSinkErrors() &&
+                         layouts.empty() && columns.empty() &&
+                         stage_ir->CanSinkErrors() &&
                          CanEmitSimdStage(programs, filter);
   const auto tier = jit_detail::ResolveJitCompileTier(
       want_simd ? jit_detail::JitCompileTier::kTierA
@@ -2146,6 +2147,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                       filter_literals, logical_rows, arena);
 }
 
+TINYLAMB_JIT_CALL_BOUNDARY
 uint64_t JitInt64Kernels::RunFusedSumDouble(
     const LambScalar::Input* inputs, const int64_t* literals, uint64_t count,
     ExactF64Sum* dst, const LambScalar::Input* filter_inputs,
@@ -6335,7 +6337,16 @@ void CodegenBuilder::EmitStage(
           case kSafeCast: {
             const auto& src = program.code[inst.lhs];
             const auto& arg = vals[inst.lhs];
-            failed = inst.kind == kSafeCast ? vi1(false) : arg.failed;
+            failed = arg.failed;
+            if (inst.predicate_result) {
+              // NaN is true. Both signs of floating zero are false.
+              Val* nonzero =
+                  arg.value.is_double
+                      ? u.b.CreateFCmpUNE(to_vf64(arg.value), vf(0.0))
+                      : u.b.CreateICmpNE(arg.value.bits, vi64(0));
+              value = {u.b.CreateZExt(nonzero, v64), arg.value.is_null, false};
+              break;
+            }
             if (src.type == inst.type) {
               value = arg.value;
               break;
