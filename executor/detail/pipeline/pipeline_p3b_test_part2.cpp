@@ -14586,6 +14586,11 @@ TEST(PipelineP3bTest, SharedSnapshotScanBoundsQueueFallsBackAndDetaches) {
                                                        &ctx.grant);
     auto r0 = hub->CreateReader(0);
     auto r1 = hub->CreateReader(1);
+    EXPECT_TRUE(r0->CanReset());
+    std::ostringstream exp;
+    r0->DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("SharedSnapshotScan"), std::string::npos);
+    EXPECT_NE(exp.str().find("MultiChunk"), std::string::npos);
     ASSERT_SUCCESS(r0->Open(&ctx));
     ASSERT_SUCCESS(r1->Open(&ctx));
     std::vector<int64_t> v0, v1;
@@ -14614,32 +14619,42 @@ TEST(PipelineP3bTest, SharedSnapshotScanBoundsQueueFallsBackAndDetaches) {
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
 
-  // 2. Bounded queue backpressure evicts lagging reader to solo-scan fallback.
+  // 2. Interleaved eviction with solo_factory while r0 is still active.
   {
     auto up = std::make_shared<MultiChunkSource>(schema, 6, 32);
     auto hub = std::make_shared<SharedSnapshotScanHub>(
-        up, 2, /*max_queue_bytes=*/64, &ctx.grant);
+        up, 2, /*max_queue_bytes=*/64, &ctx.grant,
+        [&]() -> std::shared_ptr<PipelineSource> {
+          return std::make_shared<MultiChunkSource>(schema, 6, 32);
+        });
     auto r0 = hub->CreateReader(0);
     auto r1 = hub->CreateReader(1);
     ASSERT_SUCCESS(r0->Open(&ctx));
     std::vector<int64_t> v0, v1;
-    DataChunk out;
-    while (true) {
-      ASSIGN_OR_ASSERT_FAIL(bool, h, r0->NextBatch(&ctx, &out, 64));
-      if (!h) break;
-      for (size_t i = 0; i < out.Size(); ++i)
-        v0.push_back(out.RowAt(i)[0].AsInt64());
-    }
-    r0.reset();
+    DataChunk o0, o1;
+    ASSIGN_OR_ASSERT_FAIL(bool, h0_first, r0->NextBatch(&ctx, &o0, 64));
+    ASSERT_TRUE(h0_first);
+    for (size_t i = 0; i < o0.Size(); ++i)
+      v0.push_back(o0.RowAt(i)[0].AsInt64());
     EXPECT_EQ(hub->SoloFallbackCount(), 1U);
     EXPECT_EQ(hub->QueuedBytes(), 0U);
     ASSERT_SUCCESS(r1->Open(&ctx));
-    while (true) {
-      ASSIGN_OR_ASSERT_FAIL(bool, h, r1->NextBatch(&ctx, &out, 64));
-      if (!h) break;
-      for (size_t i = 0; i < out.Size(); ++i)
-        v1.push_back(out.RowAt(i)[0].AsInt64());
+    bool d0 = false, d1 = false;
+    while (!d0 || !d1) {
+      if (!d0) {
+        ASSIGN_OR_ASSERT_FAIL(bool, h, r0->NextBatch(&ctx, &o0, 64));
+        if (!h) d0 = true;
+        for (size_t i = 0; i < o0.Size(); ++i)
+          v0.push_back(o0.RowAt(i)[0].AsInt64());
+      }
+      if (!d1) {
+        ASSIGN_OR_ASSERT_FAIL(bool, h, r1->NextBatch(&ctx, &o1, 64));
+        if (!h) d1 = true;
+        for (size_t i = 0; i < o1.Size(); ++i)
+          v1.push_back(o1.RowAt(i)[0].AsInt64());
+      }
     }
+    r0.reset();
     r1.reset();
     EXPECT_EQ(v0.size(), 192U);
     EXPECT_EQ(v0, v1);
@@ -14647,7 +14662,52 @@ TEST(PipelineP3bTest, SharedSnapshotScanBoundsQueueFallsBackAndDetaches) {
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
 
-  // 3. Early detach (LIMIT) frees queued chunks without disrupting peer.
+  // 3. Concurrent eviction without solo_factory waits on cv_ until peer
+  //    finishes.
+  {
+    auto up = std::make_shared<MultiChunkSource>(schema, 6, 32);
+    auto hub = std::make_shared<SharedSnapshotScanHub>(
+        up, 2, /*max_queue_bytes=*/64, &ctx.grant);
+    auto r0 = hub->CreateReader(0);
+    auto r1 = hub->CreateReader(1);
+    std::vector<int64_t> v0, v1;
+    std::atomic<bool> r0_evicted{false};
+    ASSERT_SUCCESS(RunParallelTasks(2, [&](size_t tid) {
+      if (tid == 0) {
+        ASSERT_SUCCESS(r0->Open(&ctx));
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, h, r0->NextBatch(&ctx, &out, 64));
+          if (!h) break;
+          r0_evicted.store(true, std::memory_order_release);
+          for (size_t i = 0; i < out.Size(); ++i)
+            v0.push_back(out.RowAt(i)[0].AsInt64());
+        }
+        r0.reset();
+      } else {
+        while (!r0_evicted.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        ASSERT_SUCCESS(r1->Open(&ctx));
+        DataChunk out;
+        while (true) {
+          ASSIGN_OR_ASSERT_FAIL(bool, h, r1->NextBatch(&ctx, &out, 64));
+          if (!h) break;
+          for (size_t i = 0; i < out.Size(); ++i)
+            v1.push_back(out.RowAt(i)[0].AsInt64());
+        }
+        r1.reset();
+      }
+    }));
+    EXPECT_EQ(hub->SoloFallbackCount(), 1U);
+    EXPECT_EQ(hub->QueuedBytes(), 0U);
+    EXPECT_EQ(v0.size(), 192U);
+    EXPECT_EQ(v0, v1);
+    hub.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 4. Early detach (LIMIT) frees queued chunks without disrupting peer.
   {
     auto up = std::make_shared<MultiChunkSource>(schema, 4, 8);
     auto hub = std::make_shared<SharedSnapshotScanHub>(up, 2, size_t{256} << 10,
@@ -14669,6 +14729,52 @@ TEST(PipelineP3bTest, SharedSnapshotScanBoundsQueueFallsBackAndDetaches) {
     }
     r1.reset();
     EXPECT_EQ(v1.size(), 32U);
+    EXPECT_EQ(hub->QueuedBytes(), 0U);
+    hub.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 5. Non-resettable upstream without solo_factory records sticky error and
+  //    reports CanReset() == false.
+  {
+    class OneShotSource final : public PipelineSource {
+     public:
+      explicit OneShotSource(Schema s) : schema_(std::move(s)) {}
+      bool CanReset() const noexcept override { return false; }
+      Status Open(PipelineContext*) override {
+        done_ = false;
+        return Status::kSuccess;
+      }
+      StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+                               size_t) override {
+        out->Reset();
+        if (done_) return false;
+        done_ = true;
+        out->Initialize(schema_, 32);
+        for (int64_t i = 0; i < 32; ++i) out->Append(Row({Value(i)}));
+        return true;
+      }
+      std::string Describe() const override { return "OneShot"; }
+
+     private:
+      Schema schema_;
+      bool done_{false};
+    };
+    auto up = std::make_shared<OneShotSource>(schema);
+    auto hub = std::make_shared<SharedSnapshotScanHub>(
+        up, 2, /*max_queue_bytes=*/64, &ctx.grant);
+    auto r0 = hub->CreateReader(0);
+    auto r1 = hub->CreateReader(1);
+    EXPECT_FALSE(r0->CanReset());
+    ASSERT_SUCCESS(r0->Open(&ctx));
+    ASSERT_SUCCESS(r1->Open(&ctx));
+    DataChunk out;
+    EXPECT_EQ(r0->NextBatch(&ctx, &out, 64).GetStatus().GetCode(),
+              StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(r1->NextBatch(&ctx, &out, 64).GetStatus().GetCode(),
+              StatusCode::kMemoryLimitExceeded);
+    r0.reset();
+    r1.reset();
     EXPECT_EQ(hub->QueuedBytes(), 0U);
     hub.reset();
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);

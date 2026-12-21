@@ -739,6 +739,8 @@ class SharedSnapshotScanHub final
   ~SharedSnapshotScanHub();
 
   [[nodiscard]] std::shared_ptr<PipelineSource> CreateReader(size_t reader_id);
+  [[nodiscard]] bool CanReset() const noexcept;
+  void DumpUpstreamExplain(std::ostream& out, int indent) const;
   [[nodiscard]] size_t QueuedBytes() const noexcept;
   [[nodiscard]] size_t SoloFallbackCount() const noexcept;
   [[nodiscard]] size_t UpstreamPullCount() const noexcept;

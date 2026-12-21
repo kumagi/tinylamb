@@ -2286,31 +2286,64 @@ Status PipelineExecutor::Initialize() {
   // R8d: Share any duplicate top-level PipelineSource across sibling stages
   // via a bounded QueryMemoryGrant-billed SharedSnapshotScanHub with solo-scan
   // fallback so concurrent/sequential readers never race or buffer unboundedly.
+  // Skip sources that are runtime-filter targets (to prevent one stage's join
+  // filter from dropping rows needed by another stage), parallel-pull sources,
+  // non-resettable sources, or self-managing sources.
   {
-    std::map<PipelineSource*, std::vector<size_t>> shared_sources;
-    for (size_t i = 0; i < stages_.size(); ++i) {
-      auto* src = stages_[i].source.get();
-      if (src == nullptr || dynamic_cast<OocSharedCteSource*>(src) != nullptr ||
-          dynamic_cast<DeferredPipelineSource*>(src) != nullptr ||
-          dynamic_cast<OocAdaptiveHashProbeSource*>(src) != nullptr) {
-        continue;
+    bool has_transfer_filter_sink = false;
+    std::unordered_set<const PipelineSource*> rf_targets;
+    for (const auto& st : stages_) {
+      if (dynamic_cast<const OocTransferFilterBuildSink*>(st.sink.get()) !=
+          nullptr) {
+        has_transfer_filter_sink = true;
       }
-      shared_sources[src].push_back(i);
+      if (const auto* hb = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
+          hb != nullptr && hb->State() != nullptr) {
+        const auto& sp = hb->State()->spec;
+        if (sp.runtime_filter_probe_target != nullptr) {
+          rf_targets.insert(sp.runtime_filter_probe_target.get());
+        }
+        if (sp.semi_build_rf_target != nullptr) {
+          rf_targets.insert(sp.semi_build_rf_target.get());
+        }
+        for (const auto& b : sp.runtime_filter_bindings) {
+          if (b.probe_target != nullptr) {
+            rf_targets.insert(b.probe_target.get());
+          }
+        }
+      }
     }
-    for (const auto& [raw_src, stage_ids] : shared_sources) {
-      if (stage_ids.size() < 2) continue;
-      constexpr size_t kMaxSharedScanQueueBytes = size_t{256} << 10;
-      const size_t op_budget = ctx_->OperatorBudgetBytes();
-      const size_t max_queue_bytes =
-          op_budget > 0
-              ? std::min(kMaxSharedScanQueueBytes,
-                         std::max<size_t>(size_t{4} << 10, op_budget / 4))
-              : kMaxSharedScanQueueBytes;
-      auto hub = std::make_shared<SharedSnapshotScanHub>(
-          stages_[stage_ids[0]].source, stage_ids.size(), max_queue_bytes,
-          &ctx_->grant);
-      for (size_t r = 0; r < stage_ids.size(); ++r) {
-        stages_[stage_ids[r]].source = hub->CreateReader(r);
+    if (!has_transfer_filter_sink) {
+      std::map<PipelineSource*, std::vector<size_t>> shared_sources;
+      for (size_t i = 0; i < stages_.size(); ++i) {
+        auto* src = stages_[i].source.get();
+        if (src == nullptr || rf_targets.contains(src) ||
+            src->HasRuntimeFilterDependency() ||
+            (stages_[i].layout != nullptr &&
+             !stages_[i].layout->publications.empty()) ||
+            src->SupportsParallelPull() || !src->CanReset() ||
+            dynamic_cast<OocSharedCteSource*>(src) != nullptr ||
+            dynamic_cast<DeferredPipelineSource*>(src) != nullptr ||
+            dynamic_cast<OocAdaptiveHashProbeSource*>(src) != nullptr) {
+          continue;
+        }
+        shared_sources[src].push_back(i);
+      }
+      for (const auto& [raw_src, stage_ids] : shared_sources) {
+        if (stage_ids.size() < 2) continue;
+        constexpr size_t kMaxSharedScanQueueBytes = size_t{256} << 10;
+        const size_t op_budget = ctx_->OperatorBudgetBytes();
+        const size_t max_queue_bytes =
+            op_budget > 0
+                ? std::min(kMaxSharedScanQueueBytes,
+                           std::max<size_t>(size_t{4} << 10, op_budget / 4))
+                : kMaxSharedScanQueueBytes;
+        auto hub = std::make_shared<SharedSnapshotScanHub>(
+            stages_[stage_ids[0]].source, stage_ids.size(), max_queue_bytes,
+            &ctx_->grant);
+        for (size_t r = 0; r < stage_ids.size(); ++r) {
+          stages_[stage_ids[r]].source = hub->CreateReader(r);
+        }
       }
     }
   }
@@ -3147,7 +3180,16 @@ class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
     }
   }
 
-  [[nodiscard]] bool CanReset() const noexcept override { return true; }
+  [[nodiscard]] bool CanReset() const noexcept override {
+    return hub_ != nullptr && hub_->CanReset();
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "SharedSnapshotScan\n";
+    if (hub_ != nullptr) {
+      hub_->DumpUpstreamExplain(out, indent + 2);
+    }
+  }
   Status Open(PipelineContext* ctx) override {
     leftover_.Reset();
     leftover_off_ = 0;
@@ -3223,6 +3265,18 @@ SharedSnapshotScanHub::~SharedSnapshotScanHub() {
 std::shared_ptr<PipelineSource> SharedSnapshotScanHub::CreateReader(
     size_t reader_id) {
   return std::make_shared<ReaderSource>(shared_from_this(), reader_id);
+}
+
+bool SharedSnapshotScanHub::CanReset() const noexcept {
+  return solo_factory_ != nullptr ||
+         (upstream_ != nullptr && upstream_->CanReset());
+}
+
+void SharedSnapshotScanHub::DumpUpstreamExplain(std::ostream& out,
+                                                int indent) const {
+  if (upstream_ != nullptr) {
+    upstream_->DumpExplain(out, indent);
+  }
 }
 
 size_t SharedSnapshotScanHub::QueuedBytes() const noexcept {
@@ -3341,9 +3395,14 @@ Status SharedSnapshotScanHub::ActivateSoloLocked(
       return StatusError(StatusCode::kRuntimeError,
                          "SharedSnapshotScan solo factory returned null");
     }
-  } else if (upstream_ != nullptr && upstream_->CanReset() &&
-             ActiveSharedCountLocked() == 0 && !pulling_ &&
-             !upstream_solo_busy_) {
+  } else if (upstream_ != nullptr && upstream_->CanReset()) {
+    while (ActiveSharedCountLocked() > 0 || pulling_ || upstream_solo_busy_) {
+      const Status cancel_st = CheckOocCancel(ctx);
+      if (!cancel_st.ok()) {
+        return cancel_st;
+      }
+      cv_.wait_for(lock, std::chrono::milliseconds(5));
+    }
     upstream_solo_busy_ = true;
     uses_upstream = true;
     std::shared_ptr<PipelineSource> up = upstream_;
@@ -3352,13 +3411,15 @@ Status SharedSnapshotScanHub::ActivateSoloLocked(
     lock.lock();
     if (!st.ok()) {
       upstream_solo_busy_ = false;
+      cv_.notify_all();
       return st;
     }
     solo = std::move(up);
   } else {
     return StatusError(
         StatusCode::kMemoryLimitExceeded,
-        "SharedSnapshotScan solo fallback unavailable while upstream is busy");
+        "SharedSnapshotScan solo fallback unavailable for non-resettable "
+        "upstream");
   }
   r.solo_pending = false;
   r.solo_active = true;
@@ -3499,8 +3560,15 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
         return true;
       }
       if (!EvictLaggingReaderLocked(reader_id, chunk_seq)) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "SharedSnapshotScan queue exceeded memory grant");
+        const Status err =
+            StatusError(StatusCode::kMemoryLimitExceeded,
+                        "SharedSnapshotScan queue exceeded memory grant");
+        upstream_status_ = err;
+        upstream_in_use_ = false;
+        readers_[reader_id].detached = true;
+        TrimQueueLocked();
+        cv_.notify_all();
+        return err;
       }
     }
     // No other active shared reader needs buffering: hand chunk straight out.
