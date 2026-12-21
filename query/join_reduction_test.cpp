@@ -3,7 +3,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -392,6 +394,169 @@ TEST(JoinReductionTest, DecorrelateDisjunctiveExistsSoundnessGuards) {
         "EXISTS (SELECT 1 FROM s_bin AS s2 WHERE s2.k = s_ci.k)");
     EXPECT_EQ(ci_rows.size(), 1U);
 
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  db->DeleteAll();
+}
+
+TEST(JoinReductionTest, FullJoinDemotesToLeftRightOrInnerBySide) {
+  const char* base =
+      "SELECT c.customer_id FROM customers c FULL JOIN orders o "
+      "ON c.customer_id = o.customer_id WHERE ";
+  struct Case {
+    const char* where;
+    JoinType expected;
+  };
+  for (const Case& tc :
+       {Case{"c.name = 'x'", JoinType::kLeft},
+        Case{"o.amount >= 60", JoinType::kRight},
+        Case{"c.name = 'x' AND o.amount >= 60", JoinType::kInner},
+        Case{"c.name = 'x' OR o.amount >= 60", JoinType::kFull}}) {
+    SCOPED_TRACE(tc.where);
+    const auto statement = ParseSelect(std::string(base) + tc.where);
+    ASSERT_NE(statement, nullptr);
+
+    const bool changed = ReduceOuterJoins(statement.get());
+
+    EXPECT_EQ(changed, tc.expected != JoinType::kFull);
+    EXPECT_EQ(statement->Sources()[1].join_type, tc.expected);
+  }
+}
+
+TEST(JoinReductionTest, NestedJoinGroupCascadesNullRejection) {
+  struct Case {
+    const char* sql;
+    JoinType outer, inner;
+  };
+  const std::vector<Case> cases = {
+      // LEFT ON a.k = b.k discards group rows with NULL b: FULL -> LEFT.
+      {"SELECT a.k FROM a LEFT JOIN (b FULL JOIN c ON b.k = c.k) "
+       "ON a.k = b.k",
+       JoinType::kLeft, JoinType::kLeft},
+      // WHERE on c demotes the outer LEFT, then WHERE and ON reach the group.
+      {"SELECT a.k FROM a LEFT JOIN (b FULL JOIN c ON b.k = c.k) "
+       "ON a.k = b.k WHERE c.x = 1",
+       JoinType::kInner, JoinType::kInner},
+      // A preserved RIGHT group sees WHERE but never its own ON.
+      {"SELECT a.k FROM a RIGHT JOIN (b FULL JOIN c ON b.k = c.k) "
+       "ON a.k = b.k WHERE c.x = 1",
+       JoinType::kRight, JoinType::kRight},
+      {"SELECT a.k FROM a RIGHT JOIN (b FULL JOIN c ON b.k = c.k) "
+       "ON a.k = b.k",
+       JoinType::kRight, JoinType::kFull},
+      // FULL passes nothing into the group.
+      {"SELECT a.k FROM a FULL JOIN (b FULL JOIN c ON b.k = c.k) "
+       "ON a.k = b.k",
+       JoinType::kFull, JoinType::kFull},
+  };
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.sql);
+    const auto statement = ParseSelect(tc.sql);
+    ASSERT_NE(statement, nullptr);
+    ASSERT_EQ(statement->Sources().size(), 2U);
+    ASSERT_EQ(statement->Sources()[1].nested_sources.size(), 2U);
+    const JoinType outer_before = statement->Sources()[1].join_type;
+
+    const bool changed = ReduceOuterJoins(statement.get());
+
+    const auto& group = statement->Sources()[1];
+    EXPECT_EQ(group.join_type, tc.outer);
+    EXPECT_EQ(group.nested_sources[1].join_type, tc.inner);
+    EXPECT_EQ(changed, tc.outer != outer_before || tc.inner != JoinType::kFull);
+  }
+}
+
+TEST(JoinReductionTest, OuterJoinDemotionPreservesSqlResults) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "skipped";
+  }
+  auto db = Database::Create("jr-outer-demote-" + RandomString()).MoveValue();
+  {
+    auto ctx = db->BeginContext();
+    SqlEngine eng(*db);
+    auto exec = [&](const std::string& sql) {
+      auto r = eng.Execute(ctx, sql);
+      EXPECT_TRUE(r.HasValue()) << eng.LastError() << " for " << sql;
+      if (!r.HasValue()) return std::vector<Row>{};
+      auto qr = r.MoveValue();
+      auto rows = qr.Collect();
+      EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+      return rows;
+    };
+    exec("CREATE TABLE ja (k INT64, x INT64)");
+    exec("CREATE TABLE jb (k INT64, y INT64)");
+    exec("CREATE TABLE jc (k INT64, z INT64)");
+    exec("INSERT INTO ja VALUES (1, 10), (2, 20), (3, NULL), (NULL, 40)");
+    exec("INSERT INTO jb VALUES (2, 200), (3, 300), (4, NULL), (NULL, 500)");
+    exec("INSERT INTO jc VALUES (3, 3000), (4, 4000), (5, 5000)");
+    auto sorted = [](std::vector<Row> rows) {
+      std::sort(rows.begin(), rows.end(), [](const Row& l, const Row& r) {
+        return l.ToString() < r.ToString();
+      });
+      return rows;
+    };
+    // Expected rows come from a baseline whose ON clauses are wrapped in CASE
+    // (opaque to null-rejection analysis, so nothing is demoted or cascaded)
+    // with each WHERE applied here under SQL three-valued logic.
+    // Columns: ja.k, ja.x, jb.k, jb.y, jc.k, jc.z.
+    const auto gt5 = [](const Value& v) {
+      return !v.IsNull() && v.value.int_value > 5;
+    };
+    struct Filter {
+      std::string sql;
+      std::function<bool(const Row&)> keep;
+      bool needs_c;
+    };
+    const std::vector<Filter> filters = {
+        {"", [](const Row&) { return true; }, false},
+        {"ja.x > 5", [&](const Row& r) { return gt5(r[1]); }, false},
+        {"jb.y > 5", [&](const Row& r) { return gt5(r[3]); }, false},
+        {"ja.x > 5 AND jb.y > 5",
+         [&](const Row& r) { return gt5(r[1]) && gt5(r[3]); }, false},
+        {"jc.z > 5", [&](const Row& r) { return gt5(r[5]); }, true},
+    };
+    const auto on = [](const char* l, const char* r, bool opaque) {
+      const std::string eq = std::string(l) + " = " + r;
+      return opaque ? " ON CASE WHEN " + eq + " THEN TRUE ELSE FALSE END"
+                    : " ON " + eq;
+    };
+    const std::vector<std::function<std::string(bool)>> froms = {
+        [&](bool o) { return "ja FULL JOIN jb" + on("ja.k", "jb.k", o); },
+        [&](bool o) {
+          return "ja FULL JOIN jb" + on("ja.k", "jb.k", o) + " FULL JOIN jc" +
+                 on("jb.k", "jc.k", o);
+        },
+        [&](bool o) {
+          return "ja LEFT JOIN (jb FULL JOIN jc" + on("jb.k", "jc.k", o) + ")" +
+                 on("ja.k", "jb.k", o);
+        },
+        [&](bool o) {
+          return "ja RIGHT JOIN (jb FULL JOIN jc" + on("jb.k", "jc.k", o) +
+                 ")" + on("ja.k", "jb.k", o);
+        },
+    };
+    for (const auto& from : froms) {
+      const std::string plain = from(false), opaque = from(true);
+      const bool has_c = plain.find("jc") != std::string::npos;
+      const std::string sel =
+          has_c ? "SELECT ja.k, ja.x, jb.k, jb.y, jc.k, jc.z FROM "
+                : "SELECT ja.k, ja.x, jb.k, jb.y FROM ";
+      const auto baseline = exec(sel + opaque);
+      ASSERT_FALSE(baseline.empty()) << opaque;
+      for (const Filter& f : filters) {
+        if (f.needs_c && !has_c) continue;
+        const std::string where = f.sql.empty() ? "" : " WHERE " + f.sql;
+        SCOPED_TRACE(plain + where);
+        std::vector<Row> expected;
+        for (const Row& r : baseline) {
+          if (f.keep(r)) expected.push_back(r);
+        }
+
+        const auto actual = exec(sel + plain + where);
+
+        EXPECT_EQ(sorted(actual), sorted(expected));
+      }
+    }
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
   db->DeleteAll();

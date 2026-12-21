@@ -1705,6 +1705,93 @@ bool FactorAndEnvelopeOne(Stmt* st, const StrSet& ctes, Txn& ctx) {
   }
   return ch;
 }
+
+// Outer join kind after null-rejection above the join. `rej_left` /
+// `rej_right` report that every row whose preserved-left / right relations
+// are all NULL is discarded. FULL drops only the unmatched rows of the side
+// whose padding is rejected: rej(L) removes R-only rows (-> LEFT), rej(R)
+// removes L-only rows (-> RIGHT).
+template <typename RejL, typename RejR>
+JT ReducedOuterJoinType(JT jt, RejL&& rej_left, RejR&& rej_right) {
+  switch (jt) {
+    case JT::kLeft:
+      return rej_right() ? JT::kInner : jt;
+    case JT::kRight:
+      return rej_left() ? JT::kInner : jt;
+    case JT::kFull: {
+      const bool l = rej_left(), r = rej_right();
+      return l && r ? JT::kInner : l ? JT::kLeft : r ? JT::kRight : jt;
+    }
+    default:
+      return jt;
+  }
+}
+
+bool IsNestedJoinGroup(const Src& s) {
+  return s.from_nested_join && !s.nested_sources.empty() && !s.query &&
+         !s.unnest;
+}
+
+// NOLINTNEXTLINE(misc-no-recursion)
+void CollectSourceNames(const Src& s, StrSet* out) {
+  if (!s.nested_sources.empty()) {
+    for (const Src& n : s.nested_sources) {
+      CollectSourceNames(n, out);
+    }
+  } else if (Str n = SourceEffectiveName(s); !n.empty()) {
+    out->insert(std::move(n));
+  }
+}
+
+// Predicates that discard a nested join group's rows when the group sits at
+// join kind `jt` (after reduction) under `above`: inner joins keep both the
+// enclosing filters and ON, a null-supplying LEFT side only sees its ON, a
+// preserved RIGHT side only sees the enclosing filters, FULL sees neither.
+ExprVec NestedGroupFilters(JT jt, const ExprVec& above, const Expr& on) {
+  ExprVec out;
+  if (IsInner(jt) || jt == JT::kRight) {
+    out = above;
+  }
+  if ((IsInner(jt) || jt == JT::kLeft) && on && !ContainsQueryExpression(on)) {
+    out.push_back(on);
+  }
+  return out;
+}
+
+// Reduces outer joins inside a parenthesized join group using only filters
+// that are known to discard the group's NULL-padded rows, then cascades into
+// deeper groups.
+bool ReduceNestedJoinList(  // NOLINT(misc-no-recursion)
+    vector<Src>* srcs, const ExprVec& above) {
+  auto rej = [&](const StrSet& q) {
+    return !q.empty() && rg::any_of(above, [&](const Expr& e) {
+      return CheckNullPolarity(e, q, true);
+    });
+  };
+  StrSet prefix;
+  bool ch = false;
+  for (size_t i = 0; i < srcs->size(); ++i) {
+    Src& s = (*srcs)[i];
+    StrSet right;
+    CollectSourceNames(s, &right);
+    const bool reducible =
+        IsNestedJoinGroup(s) || (!s.query && !s.unnest && !s.from_nested_join);
+    if (i > 0 && reducible) {
+      const JT jt = ReducedOuterJoinType(
+          s.join_type, [&] { return rej(prefix); }, [&] { return rej(right); });
+      ch |= jt != s.join_type;
+      s.join_type = jt;
+    }
+    if (IsNestedJoinGroup(s)) {
+      ch |= ReduceNestedJoinList(
+          &s.nested_sources,
+          NestedGroupFilters(i == 0 ? JT::kInner : s.join_type, above,
+                             s.join_condition));
+    }
+    prefix.insert(right.begin(), right.end());
+  }
+  return ch;
+}
 }  // namespace
 
 bool ReduceOuterJoins(Stmt* st, Txn* ctx) {
@@ -1715,10 +1802,13 @@ bool ReduceOuterJoins(Stmt* st, Txn* ctx) {
   bool has_w = usable(st->WhereClause()), has_h = usable(st->Having());
   auto is_outer = [](const Src& s) {
     return (s.join_type == JT::kLeft || IsRF(s.join_type)) && !s.query &&
-           !s.unnest && !s.from_nested_join;
+           !s.unnest && (!s.from_nested_join || IsNestedJoinGroup(s));
   };
-  if ((!has_w && !has_h) ||
-      !rg::any_of(st->Sources() | std::views::drop(1), is_outer)) {
+  auto has_group = [](const Src& s) { return IsNestedJoinGroup(s); };
+  const bool any_group = rg::any_of(st->Sources(), has_group);
+  if ((!has_w && !has_h && !any_group) ||
+      (!any_group &&
+       !rg::any_of(st->Sources() | std::views::drop(1), is_outer))) {
     return false;
   }
   auto srcs = st->Sources();
@@ -1745,29 +1835,33 @@ bool ReduceOuterJoins(Stmt* st, Txn* ctx) {
     }
   }
   auto rej = [&](const StrSet& q) {
-    return (has_w && CheckNullPolarity(qw, q, true)) ||
-           (has_h && HavingRejectsNullsOnPaddedSide(*st, rp, q));
+    return !q.empty() &&
+           ((has_w && CheckNullPolarity(qw, q, true)) ||
+            (has_h && HavingRejectsNullsOnPaddedSide(*st, rp, q)));
   };
+  const ExprVec where_filters = has_w ? ExprVec{qw} : ExprVec{};
   StrSet prefix;
-  if (Str n0 = SourceEffectiveName(srcs[0]); !n0.empty()) {
-    prefix.insert(std::move(n0));
-  }
+  CollectSourceNames(srcs[0], &prefix);
   bool ch = false;
+  if (IsNestedJoinGroup(srcs[0])) {
+    ch |= ReduceNestedJoinList(&srcs[0].nested_sources, where_filters);
+  }
   for (size_t i = 1; i < srcs.size(); ++i) {
     Src& s = srcs[i];
-    Str rn = SourceEffectiveName(s);
+    StrSet right;
+    CollectSourceNames(s, &right);
     if (is_outer(s)) {
-      StrSet right = rn.empty() ? StrSet{} : StrSet{rn};
-      if (s.join_type == JT::kLeft    ? rej(right)
-          : s.join_type == JT::kRight ? rej(prefix)
-                                      : (rej(prefix) && rej(right))) {
-        s.join_type = JT::kInner;
-        ch = true;
-      }
+      const JT jt = ReducedOuterJoinType(
+          s.join_type, [&] { return rej(prefix); }, [&] { return rej(right); });
+      ch |= jt != s.join_type;
+      s.join_type = jt;
     }
-    if (!rn.empty()) {
-      prefix.insert(std::move(rn));
+    if (IsNestedJoinGroup(s)) {
+      ch |= ReduceNestedJoinList(
+          &s.nested_sources,
+          NestedGroupFilters(s.join_type, where_filters, s.join_condition));
     }
+    prefix.insert(right.begin(), right.end());
   }
   if (ch) {
     st->SetSources(std::move(srcs));
