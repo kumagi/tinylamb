@@ -2778,9 +2778,17 @@ struct StageInputArgs {
 inline bool IsByteAlignedWidth(uint8_t w) noexcept {
   return w == 8 || w == 16 || w == 32 || w == 64;
 }
+// Minimum contiguous bytes starting at byte_pos required to unpack any w-bit
+// code without clamping (9 for widths {59, 61, 62, 63} that can span 9 bytes).
+inline uint8_t BitUnpackSafeBytes(uint8_t w) noexcept {
+  return (unsigned{w} + 8U - std::gcd(8U, unsigned{w}) > 64U) ? 9U : 8U;
+}
 // Unpacks an unsigned code without reading past the final required byte.
+// When `bounds_checked` is false, the caller guarantees
+// `byte_pos + BitUnpackSafeBytes(w) <= total_bytes` (peeled safe body, L5b).
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
-                       uint8_t w, bool msb_first = false) {
+                       uint8_t w, bool msb_first = false,
+                       bool bounds_checked = true) {
   if (w == 0) {
     return u.I64(0);
   }
@@ -2793,33 +2801,49 @@ Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
   }
   Val* bp = u.Mul(idx, u.I64(w));
   Val *byte_pos = u.LShr(bp, u.I64(3)), *bit_off = u.And(bp, u.I64(7));
-  // A w-bit code always occupies at least ceil(w/8) bytes. Load exactly
-  // that prefix, even at the end of an unpadded region. Integer widths such
-  // as i24 have a three-byte store size, so use byte addressing and align 1.
-  const unsigned bytes = (w + 7U) / 8U;
-  auto* addr = u.b.CreateGEP(u.i8, packed, byte_pos);
-  Val* word = u.Load(u.b.getIntNTy(bytes * 8), addr, 1);
-  if (bytes < 8) word = u.Z64(word);
   constexpr bool native_msb = std::endian::native == std::endian::big;
-  if (msb_first != native_msb)
-    word = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {word});
-  if (native_msb && bytes < 8) {
-    auto* pad = u.I64(64 - bytes * 8);
-    word = msb_first ? u.Shl(word, pad) : u.LShr(word, pad);
-  }
-
-  // Possible starting offsets are multiples of gcd(w, 8). Only the
-  // optional final byte needs clamping. When absent its bits shift out.
+  Val* word = nullptr;
   Val* carry = nullptr;
-  if (w + 8U - std::gcd(8U, unsigned(w)) > bytes * 8) {
-    auto* next = u.Add(byte_pos, u.I64(bytes));
-    auto* tail =
-        u.Z64(u.LoadAt(u.i8, packed, u.Sel(u.Ult(next, total), next, last)));
-    if (bytes < 8) {
+  if (!bounds_checked) {
+    word = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, packed, byte_pos), 1);
+    if (msb_first != native_msb) {
       word =
-          u.Or(word, u.Shl(tail, u.I64((msb_first ? 7 - bytes : bytes) * 8)));
-    } else {
+          u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {word});
+    }
+    if (BitUnpackSafeBytes(w) > 8U) {
+      Val* tail = u.Z64(u.LoadAt(u.i8, packed, u.Add(byte_pos, u.I64(8)), 1,
+                                 /*inbounds=*/true));
       carry = msb_first ? u.Shl(tail, u.I64(56)) : tail;
+    }
+  } else {
+    // A w-bit code always occupies at least ceil(w/8) bytes. Load exactly
+    // that prefix, even at the end of an unpadded region. Integer widths such
+    // as i24 have a three-byte store size, so use byte addressing and align 1.
+    const unsigned bytes = (w + 7U) / 8U;
+    auto* addr = u.b.CreateGEP(u.i8, packed, byte_pos);
+    word = u.Load(u.b.getIntNTy(bytes * 8), addr, 1);
+    if (bytes < 8) word = u.Z64(word);
+    if (msb_first != native_msb) {
+      word =
+          u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {word});
+    }
+    if (native_msb && bytes < 8) {
+      auto* pad = u.I64(64 - bytes * 8);
+      word = msb_first ? u.Shl(word, pad) : u.LShr(word, pad);
+    }
+
+    // Possible starting offsets are multiples of gcd(w, 8). Only the
+    // optional final byte needs clamping. When absent its bits shift out.
+    if (w + 8U - std::gcd(8U, unsigned(w)) > bytes * 8) {
+      auto* next = u.Add(byte_pos, u.I64(bytes));
+      auto* tail =
+          u.Z64(u.LoadAt(u.i8, packed, u.Sel(u.Ult(next, total), next, last)));
+      if (bytes < 8) {
+        word =
+            u.Or(word, u.Shl(tail, u.I64((msb_first ? 7 - bytes : bytes) * 8)));
+      } else {
+        carry = msb_first ? u.Shl(tail, u.I64(56)) : tail;
+      }
     }
   }
   if (msb_first) {
@@ -5045,165 +5069,227 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                      std::ranges::none_of(
                          programs, [](auto* p) { return p->BorrowsOutput(); });
   const bool sink_errors = stage_ir.CanSinkErrors();
+  array<Val*, kMaxJitCols> packed_last{};
+  size_t unaligned_packed_count = 0;
+  size_t single_unaligned_col = 0;
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    if (layouts[i].bits > 0) {
+      packed_last[i] = u.Sub(columns[i].bytes, u.I64(1));
+      if (!IsByteAlignedWidth(layouts[i].bits)) {
+        single_unaligned_col = i;
+        ++unaligned_packed_count;
+      }
+    }
+  }
   auto emit_loop = [&](Val* optional_rows) {
     vector<Val*> inits;
     if (filter) inits.push_back(u.I64(0));
     if (sink_errors) inits.push_back(BFalse(u));
-    auto body = [&](Val* lane, const auto& state) -> vector<Val*> {
-      Val* cursor = filter ? static_cast<Val*>(state[0]) : lane;
-      Val* err_acc =
-          sink_errors ? static_cast<Val*>(state[filter ? 1 : 0]) : nullptr;
-      Val* physical = PhysicalRow(optional_rows, lane, in_scope_md, all_out_md);
-      Val* lane_dirty = BFalse(u);
-      auto finish_lane = [&](Val* dirty) {
-        // Rewind only when an arena-allocating helper actually ran on this
-        // lane (LambStageArena owns private multi-slab storage + grant release,
-        // so the rewind itself stays in TinylambFinishLane).
-        if (!reuse || dirty == BFalse(u)) return;
-        auto* rewind = u.BB(fn, "arena.rewind");
-        auto* cont = u.BB(fn, "arena.done");
-        CBr(u, dirty, rewind, cont);
-        SetIP(u, rewind);
-        auto* callee = u.DeclareHelper("TinylambFinishLane", u.void_ty, {u.ptr},
-                                       llvm::MemoryEffects::unknown(), {}, {0});
-        u.b.CreateCall(callee, {arena_val});
-        Br(u, cont);
-        SetIP(u, cont);
-      };
-      auto record = [&] {
-        u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
-                  cursor);
-      };
-      vector<Checked> passing;
-      auto project = [&](Val** dirty_io, Val** err_io) {
-        for (size_t i = 0; i < programs.size(); ++i) {
-          const auto& out = bindings[i];
-          const auto& program = *programs[i];
-          const auto values = evaluate(
-              program, out.cols, out.literals, out.derived, out.num_lit_slots,
-              physical, precomputed[i], {}, nullptr, nullptr, passing,
-              links.sources.empty() ? span<const uint32_t>{}
-                                    : span<const uint32_t>{links.sources[i]},
-              dirty_io, err_io);
-          auto store = [&](size_t id, const Binding& dest) {
-            auto result = values[id].value;
-            if (LambScalar::SliceInput(program.code[id].type)) {
-              result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
-            } else if (values[id].stack_numeric) {
-              // Lane-local stack slots are overwritten on the next row and die
-              // when RunStage returns; copy live escaping values to the arena.
-              auto* live = u.Not(result.is_null);
-              auto* stored = u.IfElse(
-                  live, "numeric_out",
-                  [&]() -> Val* { return call_store_numeric(result.bits); },
-                  [&] { return null_ptr; });
-              auto* ok = u.BB(fn, "numeric_out.ok");
-              CBr(u, u.And(live, u.b.CreateIsNull(stored)), overflow, ok,
-                  u.UnlikelyWeights());
-              SetIP(u, ok);
-              result.bits = u.b.CreatePtrToInt(stored, u.i64);
-            }
-            TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor),
-                     dest.val_scope, dest.val_noalias);
-            TagAlias(u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor),
-                     dest.null_scope, dest.null_noalias);
-          };
-          if (program.outputs.empty())
-            store(values.size() - 1, out);
-          else
-            for (size_t j = 0; j < program.outputs.size(); ++j)
-              store(program.outputs[j], bindings[j]);
+    auto make_body = [&](bool bounds_checked) {
+      return [&, bounds_checked](Val* lane, const auto& state) -> vector<Val*> {
+        Val* cursor = filter ? static_cast<Val*>(state[0]) : lane;
+        Val* err_acc =
+            sink_errors ? static_cast<Val*>(state[filter ? 1 : 0]) : nullptr;
+        Val* physical =
+            PhysicalRow(optional_rows, lane, in_scope_md, all_out_md);
+        Val* lane_dirty = BFalse(u);
+        auto finish_lane = [&](Val* dirty) {
+          // Rewind only when an arena-allocating helper actually ran on this
+          // lane (LambStageArena owns private multi-slab storage + grant
+          // release, so the rewind itself stays in TinylambFinishLane).
+          if (!reuse || dirty == BFalse(u)) return;
+          auto* rewind = u.BB(fn, "arena.rewind");
+          auto* cont = u.BB(fn, "arena.done");
+          CBr(u, dirty, rewind, cont);
+          SetIP(u, rewind);
+          auto* callee =
+              u.DeclareHelper("TinylambFinishLane", u.void_ty, {u.ptr},
+                              llvm::MemoryEffects::unknown(), {}, {0});
+          u.b.CreateCall(callee, {arena_val});
+          Br(u, cont);
+          SetIP(u, cont);
+        };
+        auto record = [&] {
+          u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
+                    cursor);
+        };
+        vector<Checked> passing;
+        auto project = [&](Val** dirty_io, Val** err_io) {
+          for (size_t i = 0; i < programs.size(); ++i) {
+            const auto& out = bindings[i];
+            const auto& program = *programs[i];
+            const auto values = evaluate(
+                program, out.cols, out.literals, out.derived, out.num_lit_slots,
+                physical, precomputed[i], {}, nullptr, nullptr, passing,
+                links.sources.empty() ? span<const uint32_t>{}
+                                      : span<const uint32_t>{links.sources[i]},
+                dirty_io, err_io);
+            auto store = [&](size_t id, const Binding& dest) {
+              auto result = values[id].value;
+              if (LambScalar::SliceInput(program.code[id].type)) {
+                result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
+              } else if (values[id].stack_numeric) {
+                // Lane-local stack slots are overwritten on the next row and
+                // die when RunStage returns; copy live escaping values to the
+                // arena.
+                auto* live = u.Not(result.is_null);
+                auto* stored = u.IfElse(
+                    live, "numeric_out",
+                    [&]() -> Val* { return call_store_numeric(result.bits); },
+                    [&] { return null_ptr; });
+                auto* ok = u.BB(fn, "numeric_out.ok");
+                CBr(u, u.And(live, u.b.CreateIsNull(stored)), overflow, ok,
+                    u.UnlikelyWeights());
+                SetIP(u, ok);
+                result.bits = u.b.CreatePtrToInt(stored, u.i64);
+              }
+              TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor),
+                       dest.val_scope, dest.val_noalias);
+              TagAlias(
+                  u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor),
+                  dest.null_scope, dest.null_noalias);
+            };
+            if (program.outputs.empty())
+              store(values.size() - 1, out);
+            else
+              for (size_t j = 0; j < program.outputs.size(); ++j)
+                store(program.outputs[j], bindings[j]);
+          }
+          if (filter) record();
+          return filter ? u.Add(cursor, u.I64(1)) : cursor;
+        };
+        if (!filter) {
+          Val* lane_err = BFalse(u);
+          (void)project(reuse ? &lane_dirty : nullptr,
+                        sink_errors ? &lane_err : nullptr);
+          finish_lane(lane_dirty);
+          if (sink_errors) return {u.Or(err_acc, lane_err)};
+          return {};
         }
-        if (filter) record();
-        return filter ? u.Add(cursor, u.I64(1)) : cursor;
-      };
-      if (!filter) {
-        Val* lane_err = BFalse(u);
-        (void)project(reuse ? &lane_dirty : nullptr,
-                      sink_errors ? &lane_err : nullptr);
-        finish_lane(lane_dirty);
-        if (sink_errors) return {u.Or(err_acc, lane_err)};
-        return {};
-      }
-      array<SsaLane, kMaxJitCols> decoded;
-      Val* invalid_code = nullptr;
-      // Reconstruct each physical column once, including repeated references.
-      for (size_t i = 0; i < layouts.size(); ++i) {
-        const auto& col = columns[i];
-        const auto& layout = layouts[i];
-        Val* code =
-            layout.bits == 0
-                ? u.I64(0)
-                : EmitBitUnpackCode(u, col.codes, u.Add(col.first, lane),
-                                    col.bytes, u.Sub(col.bytes, u.I64(1)),
-                                    layout.bits, layout.msb_first);
-        auto* missing = u.IfElse(
-            u.b.CreateIsNull(col.nulls), "nulls", [&] { return BFalse(u); },
-            [&] { return u.Ne(u.LoadAt(u.i8, col.nulls, lane), I8(u, 0)); });
-        if (layout.dictionary) {
-          if (!invalid_code) invalid_code = BFalse(u);
-          decoded[i] =
-              EmitDictionaryLookup(u, col.entries, col.base, code, missing,
-                                   layout.msb_first, &invalid_code);
-        } else if (layout.raw_double) {
-          decoded[i] = {code, missing, true};
-        } else {
-          decoded[i] = {u.Add(col.base, code), missing};
+        array<SsaLane, kMaxJitCols> decoded;
+        Val* invalid_code = nullptr;
+        // Reconstruct each physical column once, including repeated references.
+        for (size_t i = 0; i < layouts.size(); ++i) {
+          const auto& col = columns[i];
+          const auto& layout = layouts[i];
+          Val* code = layout.bits == 0
+                          ? u.I64(0)
+                          : EmitBitUnpackCode(
+                                u, col.codes, u.Add(col.first, lane),
+                                bounds_checked ? col.bytes : nullptr,
+                                bounds_checked ? packed_last[i] : nullptr,
+                                layout.bits, layout.msb_first, bounds_checked);
+          auto* missing = u.IfElse(
+              u.b.CreateIsNull(col.nulls), "nulls", [&] { return BFalse(u); },
+              [&] { return u.Ne(u.LoadAt(u.i8, col.nulls, lane), I8(u, 0)); });
+          if (layout.dictionary) {
+            if (!invalid_code) invalid_code = BFalse(u);
+            decoded[i] =
+                EmitDictionaryLookup(u, col.entries, col.base, code, missing,
+                                     layout.msb_first, &invalid_code);
+          } else if (layout.raw_double) {
+            decoded[i] = {code, missing, true};
+          } else {
+            decoded[i] = {u.Add(col.base, code), missing};
+          }
         }
-      }
-      Val* filter_err = BFalse(u);
-      passing = evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                         filter_num_lit_slots, physical, filter_cache, {},
-                         packed ? decoded.data() : nullptr, invalid_code, {},
-                         {}, reuse ? &lane_dirty : nullptr,
-                         sink_errors ? &filter_err : nullptr);
-      auto test = passing.back().value;
-      auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
-      if (programs.empty()) {
-        // Rejected lanes overwrite only the unpublished tail.
-        record();
-        finish_lane(lane_dirty);
-        auto* next_cursor = u.Add(cursor, u.Z64(keep));
-        if (sink_errors) return {next_cursor, u.Or(err_acc, filter_err)};
+        Val* filter_err = BFalse(u);
+        passing = evaluate(*filter, filter_cols, filter_literals,
+                           filter_derived, filter_num_lit_slots, physical,
+                           filter_cache, {}, packed ? decoded.data() : nullptr,
+                           invalid_code, {}, {}, reuse ? &lane_dirty : nullptr,
+                           sink_errors ? &filter_err : nullptr);
+        auto test = passing.back().value;
+        auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
+        if (programs.empty()) {
+          // Rejected lanes overwrite only the unpublished tail.
+          record();
+          finish_lane(lane_dirty);
+          auto* next_cursor = u.Add(cursor, u.Z64(keep));
+          if (sink_errors) return {next_cursor, u.Or(err_acc, filter_err)};
+          return {next_cursor};
+        }
+        // Projection errors are only observable on passing lanes.
+        if (sink_errors) keep = u.And(u.Not(filter_err), keep);
+        auto* keep_bb = u.BB(fn, "keep.t");
+        auto* skip_bb = u.BB(fn, "keep.f");
+        auto* merge_bb = u.BB(fn, "keep.m");
+        CBr(u, keep, keep_bb, skip_bb);
+        SetIP(u, keep_bb);
+        Val* proj_dirty = lane_dirty;
+        Val* proj_err = BFalse(u);
+        auto* kept_cursor = project(reuse ? &proj_dirty : nullptr,
+                                    sink_errors ? &proj_err : nullptr);
+        auto* keep_end = u.b.GetInsertBlock();
+        Br(u, merge_bb);
+        SetIP(u, skip_bb);
+        Br(u, merge_bb);
+        SetIP(u, merge_bb);
+        auto* next_cursor =
+            u.Phi2(u.i64, kept_cursor, keep_end, cursor, skip_bb);
+        Val* merged_err = nullptr;
+        if (sink_errors) {
+          Val* taken_err =
+              proj_err == BFalse(u)
+                  ? BFalse(u)
+                  : u.Phi2(u.i1, proj_err, keep_end, BFalse(u), skip_bb);
+          merged_err = u.Or(err_acc, u.Or(filter_err, taken_err));
+        }
+        if (reuse) {
+          Val* merged_dirty =
+              proj_dirty == lane_dirty
+                  ? lane_dirty
+                  : u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb);
+          finish_lane(merged_dirty);
+        }
+        if (sink_errors) return {next_cursor, merged_err};
         return {next_cursor};
-      }
-      // Projection errors are only observable on passing lanes.
-      if (sink_errors) keep = u.And(u.Not(filter_err), keep);
-      auto* keep_bb = u.BB(fn, "keep.t");
-      auto* skip_bb = u.BB(fn, "keep.f");
-      auto* merge_bb = u.BB(fn, "keep.m");
-      CBr(u, keep, keep_bb, skip_bb);
-      SetIP(u, keep_bb);
-      Val* proj_dirty = lane_dirty;
-      Val* proj_err = BFalse(u);
-      auto* kept_cursor = project(reuse ? &proj_dirty : nullptr,
-                                  sink_errors ? &proj_err : nullptr);
-      auto* keep_end = u.b.GetInsertBlock();
-      Br(u, merge_bb);
-      SetIP(u, skip_bb);
-      Br(u, merge_bb);
-      SetIP(u, merge_bb);
-      auto* next_cursor = u.Phi2(u.i64, kept_cursor, keep_end, cursor, skip_bb);
-      Val* merged_err = nullptr;
-      if (sink_errors) {
-        Val* taken_err =
-            proj_err == BFalse(u)
-                ? BFalse(u)
-                : u.Phi2(u.i1, proj_err, keep_end, BFalse(u), skip_bb);
-        merged_err = u.Or(err_acc, u.Or(filter_err, taken_err));
-      }
-      if (reuse) {
-        Val* merged_dirty =
-            proj_dirty == lane_dirty
-                ? lane_dirty
-                : u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb);
-        finish_lane(merged_dirty);
-      }
-      if (sink_errors) return {next_cursor, merged_err};
-      return {next_cursor};
+      };
     };
-    auto end = u.ForLoop(fn, u.I64(0), count_arg, u.I64(1), inits, nullptr,
-                         "scalar_stage", body);
+    vector<Val*> end;
+    if (packed && unaligned_packed_count > 0) {
+      // L5b BoundaryPeelAndStripMine: split [0, count) into an optional
+      // byte-alignment head, a safe word-level body where every column has
+      // byte_pos + BitUnpackSafeBytes(w) <= bytes (no ult clamp, no i24/i40
+      // loads), and a strictly clamped tail.
+      Val* safe_end = count_arg;
+      for (size_t i = 0; i < layouts.size(); ++i) {
+        const uint8_t w = layouts[i].bits;
+        if (w == 0 || IsByteAlignedWidth(w)) continue;
+        const uint64_t sb = BitUnpackSafeBytes(w);
+        const auto& col = columns[i];
+        Val* has_room = u.Ule(u.I64(sb), col.bytes);
+        Val* slack = u.Sel(has_room, u.Sub(col.bytes, u.I64(sb)), u.I64(0));
+        Val* max_bits = u.Add(u.Shl(slack, u.I64(3)), u.I64(7));
+        Val* max_idx = u.b.CreateUDiv(max_bits, u.I64(w));
+        Val* can_start = u.And(has_room, u.Ule(col.first, max_idx));
+        Val* col_safe = u.Sel(
+            can_start, u.Add(u.Sub(max_idx, col.first), u.I64(1)), u.I64(0));
+        safe_end = u.Sel(u.Ult(col_safe, safe_end), col_safe, safe_end);
+      }
+      Val* head_end = u.I64(0);
+      Val* body_end = safe_end;
+      vector<Val*> cur = inits;
+      if (unaligned_packed_count == 1) {
+        const uint64_t step =
+            8U / std::gcd(8U, unsigned{layouts[single_unaligned_col].bits});
+        Val* rem = u.And(columns[single_unaligned_col].first, u.I64(step - 1U));
+        Val* need =
+            u.Sel(u.Eq(rem, u.I64(0)), u.I64(0), u.Sub(u.I64(step), rem));
+        head_end = u.Sel(u.Ult(need, safe_end), need, safe_end);
+        body_end = u.Add(head_end,
+                         u.And(u.Sub(safe_end, head_end), u.I64(~(step - 1U))));
+        cur = u.ForLoop(fn, u.I64(0), head_end, u.I64(1), cur, nullptr,
+                        "packed.head", make_body(/*bounds_checked=*/true));
+      }
+      cur = u.ForLoop(fn, head_end, body_end, u.I64(1), cur, nullptr,
+                      "packed.body", make_body(/*bounds_checked=*/false));
+      end = u.ForLoop(fn, body_end, count_arg, u.I64(1), cur, nullptr,
+                      "packed.tail", make_body(/*bounds_checked=*/true));
+    } else {
+      end = u.ForLoop(fn, u.I64(0), count_arg, u.I64(1), inits, nullptr,
+                      "scalar_stage", make_body(/*bounds_checked=*/true));
+    }
     Val* out_count = filter ? end[0] : count_arg;
     if (sink_errors) {
       Val* end_err = end[filter ? 1 : 0];

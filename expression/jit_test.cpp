@@ -11043,4 +11043,130 @@ TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
   }
 }
 
+TEST(JitTest, C1BitUnpackPeelAndNineByteBoundaries) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using enum BinaryOperation;
+  const LambScalar pred(
+      {{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, kGreaterThanEquals}});
+  const uint8_t col_map[] = {0};
+
+  auto pack_codes = [](const std::vector<uint64_t>& vals, uint8_t w,
+                       bool msb_first) {
+    const size_t nbytes = (vals.size() * w + 7U) / 8U;
+    std::vector<uint8_t> buf(nbytes, 0);
+    for (size_t i = 0; i < vals.size(); ++i) {
+      const uint64_t v = vals[i];
+      for (uint8_t b = 0; b < w; ++b) {
+        const size_t bit_idx = i * w + b;
+        const bool one = msb_first ? (((v >> (w - 1U - b)) & 1U) != 0)
+                                   : (((v >> b) & 1U) != 0);
+        if (one) {
+          buf[bit_idx / 8U] |= static_cast<uint8_t>(
+              1U << (msb_first ? (7U - (bit_idx % 8U)) : (bit_idx % 8U)));
+        }
+      }
+    }
+    return buf;
+  };
+
+  for (uint8_t w : {uint8_t{1}, uint8_t{3}, uint8_t{5}, uint8_t{7}, uint8_t{13},
+                    uint8_t{24}, uint8_t{57}, uint8_t{58}, uint8_t{59},
+                    uint8_t{60}, uint8_t{61}, uint8_t{62}, uint8_t{63}}) {
+    const uint64_t mask = (uint64_t{1} << w) - 1U;
+    for (bool msb : {false, true}) {
+      const JitPackedLayout layout{w, msb, false, false};
+      IrDumpCapture dump;
+      auto kernel = JitInt64Kernels::CompilePackedSelection(
+          pred, std::span(&layout, 1), col_map);
+      ASSERT_TRUE(kernel) << "w=" << int(w) << " msb=" << msb;
+
+      const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+      ASSERT_EQ(pres.size(), 1U);
+      ExpectCommonIrInvariants(pres[0], "peel.pre");
+      bool saw_body = false;
+      for (const auto& blk : ParseIrBlocks(pres[0])) {
+        if (blk.label == "packed.body.b") {
+          saw_body = true;
+          EXPECT_EQ(blk.body.find("icmp ult"), std::string::npos)
+              << "w=" << int(w) << "\n"
+              << blk.body;
+          EXPECT_EQ(blk.body.find("load i24"), std::string::npos);
+          EXPECT_EQ(blk.body.find("load i40"), std::string::npos);
+          EXPECT_EQ(blk.body.find("load i56"), std::string::npos);
+          EXPECT_NE(blk.body.find("load i64"), std::string::npos)
+              << "w=" << int(w) << "\n"
+              << blk.body;
+        }
+      }
+      EXPECT_TRUE(saw_body) << "w=" << int(w);
+
+      for (size_t first : {size_t{0}, size_t{1}, size_t{3}, size_t{7}}) {
+        for (size_t count : {size_t{0}, size_t{1}, size_t{7}, size_t{8},
+                             size_t{63}, size_t{64}, size_t{65}}) {
+          const size_t total = first + count;
+          std::vector<uint64_t> vals(total);
+          for (size_t i = 0; i < total; ++i) {
+            const uint64_t raw =
+                (i == 0) ? 0U
+                : (i == total - 1)
+                    ? mask
+                    : ((uint64_t{i} * 0x9e3779b97f4a7c15ULL) ^ (mask >> 1U));
+            vals[i] = raw & mask;
+          }
+          const auto packed = pack_codes(vals, w, msb);
+          const int64_t base = -100000;
+          const int64_t thresh = base + static_cast<int64_t>(mask / 2U);
+          const JitPackedInput col{
+              packed, static_cast<uint32_t>(first), nullptr, base, {}};
+          std::vector<uint32_t> out(std::max<size_t>(count, 1), 0xdeadbeefU);
+          const uint64_t n = kernel->RunPackedSelection(
+              std::span(&col, 1), count, &thresh, out.data());
+          std::vector<uint32_t> expected;
+          for (size_t i = 0; i < count; ++i) {
+            const int64_t decoded = static_cast<int64_t>(
+                static_cast<uint64_t>(base) + vals[first + i]);
+            if (decoded >= thresh) expected.push_back(static_cast<uint32_t>(i));
+          }
+          ASSERT_EQ(n, expected.size())
+              << "w=" << int(w) << " msb=" << msb << " first=" << first
+              << " count=" << count;
+          for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(out[i], expected[i]);
+          }
+        }
+      }
+    }
+  }
+
+  const LambScalar pred2(
+      {{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, kLessThan}});
+  const JitPackedLayout layouts2[] = {{5, false, false, false},
+                                      {63, true, false, false}};
+  const uint8_t map2[] = {0, 1};
+  auto k2 = JitInt64Kernels::CompilePackedSelection(pred2, layouts2, map2);
+  ASSERT_TRUE(k2);
+  for (size_t count : {size_t{1}, size_t{7}, size_t{8}, size_t{65}}) {
+    std::vector<uint64_t> v0(count + 3), v1(count + 5);
+    for (size_t i = 0; i < v0.size(); ++i) v0[i] = i % 31U;
+    for (size_t i = 0; i < v1.size(); ++i)
+      v1[i] = (i & 1U) ? (uint64_t{i} * 3U) : 100U;
+    const auto p0 = pack_codes(v0, 5, false);
+    const auto p1 = pack_codes(v1, 63, true);
+    const JitPackedInput cols[] = {{p0, 3, nullptr, 0, {}},
+                                   {p1, 5, nullptr, 0, {}}};
+    std::vector<uint32_t> out(count, 0);
+    const uint64_t n = k2->RunPackedSelection(cols, count, nullptr, out.data());
+    std::vector<uint32_t> expected;
+    for (size_t i = 0; i < count; ++i) {
+      if (static_cast<int64_t>(v0[i + 3]) < static_cast<int64_t>(v1[i + 5]))
+        expected.push_back(static_cast<uint32_t>(i));
+    }
+    ASSERT_EQ(n, expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(out[i], expected[i]);
+    }
+  }
+}
+
 }  // namespace tinylamb
