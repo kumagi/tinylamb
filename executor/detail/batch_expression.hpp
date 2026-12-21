@@ -87,6 +87,7 @@ class BatchExpression {
   Binding code_;
   size_t rows_seen_{};
   bool attempted_{};
+  bool cache_checked_{};
   bool predicate_;
 };
 

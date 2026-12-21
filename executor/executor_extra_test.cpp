@@ -58,6 +58,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
@@ -201,8 +202,10 @@ TEST(BatchExpressionTest, LogicalColumnsCheckOnlyDemandedBooleanOperands) {
   const Schema schema(
       "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const auto a = ColumnValueExp("a"), b = ColumnValueExp("b");
+  const ScopedEnvVar clear_disable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
   for (auto op : {BinaryOperation::kAnd, BinaryOperation::kOr}) {
     SCOPED_TRACE(op == BinaryOperation::kAnd ? "AND" : "OR");
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
     const auto logical = BinaryExpressionExp(a, op, b);
     const auto branch = FunctionCallExp(
         "IF",
@@ -275,13 +278,23 @@ TEST(BatchExpressionTest, LogicalColumnsCheckOnlyDemandedBooleanOperands) {
       const auto result = worker.Evaluate(input, schema, 2 * safe.size(),
                                           2 * safe.size(), local);
       ASSERT_TRUE(result.HasValue());
-      EXPECT_EQ(local, JitInt64Kernels::Available() ? pass : 0U);
+      EXPECT_EQ(local, JitInt64Kernels::Available() ? pass + 1 : 0U);
+    }
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    auto cold_worker = filter.CloneForWorker();
+    size_t cold_local = 0;
+    for (size_t pass = 0; pass < 2; ++pass) {
+      const auto result = cold_worker.Evaluate(input, schema, 2 * safe.size(),
+                                               2 * safe.size(), cold_local);
+      ASSERT_TRUE(result.HasValue());
+      EXPECT_EQ(cold_local, JitInt64Kernels::Available() ? pass : 0U);
     }
   }
 }
 
 TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
   if (!BytecodeEnabled()) GTEST_SKIP();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const Schema schema("s", {Column("x", ValueType::kInt64)});
   const auto expr =
       BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
@@ -304,6 +317,98 @@ TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
     EXPECT_EQ(values.ValueAt(2), Value(0));
   }
   EXPECT_EQ(compiled, JitInt64Kernels::Available() ? 1U : 0U);
+}
+
+TEST(BatchExpressionTest, CacheHitSkipsWarmupUnlessStageJitDisabled) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const ScopedEnvVar clear_disable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+  const Schema schema("s", {Column("x", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(7))),
+      BinaryOperation::kAdd, ConstantValueExp(Value(11)));
+  DataChunk input(schema);
+  input.Append(Row({Value(1)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(-5)}));
+  const auto expect_values = [](const ColumnVector& values) {
+    ASSERT_EQ(values.Size(), 3U);
+    EXPECT_EQ(values.ValueAt(0), Value(18));
+    EXPECT_TRUE(values.IsNull(1));
+    EXPECT_EQ(values.ValueAt(2), Value(-24));
+  };
+  const auto dump_dir = std::filesystem::temp_directory_path() /
+                        ("tinylamb_batch_expr_r4b_" + RandomString());
+  const ScopeExit cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove_all(dump_dir, ec);
+  });
+  const auto count_dumps = [&]() -> size_t {
+    std::error_code ec;
+    if (!std::filesystem::exists(dump_dir, ec)) return 0;
+    size_t n = 0;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(dump_dir, ec)) {
+      (void)entry;
+      ++n;
+    }
+    return n;
+  };
+  const bool jit_available = JitInt64Kernels::Available();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  BatchExpression cold(expr, schema, 0);
+  ASSERT_TRUE(cold.UsesStage());
+  size_t cold_jit = 0;
+  ASSIGN_OR_ASSERT_FAIL(ColumnVector, cold_out,
+                        cold.Evaluate(input, schema, 100, 100, cold_jit));
+  size_t promote_jit = 0;
+  ASSIGN_OR_ASSERT_FAIL(ColumnVector, promote_out,
+                        cold.Evaluate(input, schema, 1, 1, promote_jit));
+
+  EXPECT_EQ(cold_jit, 0U);
+  expect_values(cold_out);
+  EXPECT_EQ(promote_jit, jit_available ? 1U : 0U);
+  expect_values(promote_out);
+
+  size_t warm_jit = 0;
+  size_t warm_dumps = 0;
+  {
+    const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR",
+                                dump_dir.string().c_str());
+    BatchExpression warm(expr, schema, 0);
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, warm_out,
+                          warm.Evaluate(input, schema, 100, 100, warm_jit));
+    warm_dumps = count_dumps();
+    expect_values(warm_out);
+  }
+  BatchExpression max_threshold(expr, schema, 0);
+  size_t max_jit = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      ColumnVector, max_out,
+      max_threshold.Evaluate(input, schema, SIZE_MAX, SIZE_MAX, max_jit));
+  size_t disabled_jit = 0;
+  {
+    const ScopedEnvVar disable_env("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    BatchExpression disabled(expr, schema, 0);
+    ASSIGN_OR_ASSERT_FAIL(
+        ColumnVector, disabled_out,
+        disabled.Evaluate(input, schema, 100, 100, disabled_jit));
+    expect_values(disabled_out);
+  }
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  BatchExpression evicted(expr, schema, 0);
+  size_t evicted_jit = 0;
+  ASSIGN_OR_ASSERT_FAIL(ColumnVector, evicted_out,
+                        evicted.Evaluate(input, schema, 100, 100, evicted_jit));
+
+  EXPECT_EQ(warm_jit, jit_available ? 1U : 0U);
+  EXPECT_EQ(warm_dumps, 0U);
+  EXPECT_EQ(max_jit, 0U);
+  expect_values(max_out);
+  EXPECT_EQ(disabled_jit, 0U);
+  EXPECT_EQ(evicted_jit, 0U);
+  expect_values(evicted_out);
 }
 
 TEST(BatchExpressionTest, CaseCoercesRuntimeIntegerBeforeArithmetic) {
@@ -361,6 +466,7 @@ TEST(BatchExpressionTest, CaseCoercesRuntimeIntegerBeforeArithmetic) {
 }
 
 TEST(SelectionExecutorTest, NumericStagePromotesAcrossSelectedBatches) {
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const Schema schema("s", {Column("v", ValueType::kInt64),
                             Column("limit", ValueType::kDouble)});
   const auto predicate = BinaryExpressionExp(
@@ -1103,7 +1209,8 @@ TEST(ProjectionAuditTest, SharedStagesPreserveSelectedRowsAndErrors) {
   input.Append(Row({Value()}), RowPosition(4, 2));
   input.Append(Row({Value(-2)}), RowPosition(4, 3));
   const uint32_t selected[] = {3, 1, 2, 1};
-  for (const auto threshold : {size_t{1}, size_t{100}}) {
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  for (const auto threshold : {size_t{100}, size_t{1}}) {
     input.SetSelection(selected);
     Projection projection(
         {NamedExpression("a", plus), NamedExpression("b", minus)}, schema,

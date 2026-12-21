@@ -1,6 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/detail/batch_expression.hpp"
 
+#include <cstdint>
+
+#include "common/platform/process.hpp"
+
 namespace tinylamb {
 
 BatchExpression::BatchExpression(const Expression& expression,
@@ -71,14 +75,24 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
   auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
   auto* bytecode = std::get_if<Bytecode>(&code_);
   rows_seen_ += input.Size();
-  if (!attempted_ &&
-      (rows_seen_ >= threshold ||
-       (rows_seen_ >= early_threshold && input.Size() >= kDefaultVectorSize))) {
-    attempted_ = true;
-    if (stage) {
-      stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
-    } else if (bytecode->program->ResultType() == ValueType::kInt64) {
-      bytecode->Promote(schema);
+  if (!attempted_) {
+    if (rows_seen_ >= threshold ||
+        (rows_seen_ >= early_threshold && input.Size() >= kDefaultVectorSize)) {
+      attempted_ = true;
+      if (stage) {
+        stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
+      } else if (bytecode->program->ResultType() == ValueType::kInt64) {
+        bytecode->Promote(schema);
+      }
+    } else if (stage && !input.Empty() && threshold != SIZE_MAX &&
+               !cache_checked_) {
+      cache_checked_ = true;
+      if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+        if (auto cached = JitInt64Kernels::LookupStage(stage->stage.program)) {
+          stage->kernel = std::move(cached);
+          attempted_ = true;
+        }
+      }
     }
   }
   if (stage) {
