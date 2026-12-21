@@ -443,6 +443,9 @@ class SharedOrcJitEngine {
   [[nodiscard]] const llvm::DataLayout& HostDataLayout() const noexcept {
     return data_layout_;
   }
+  [[nodiscard]] std::string_view TargetFeatures() const noexcept {
+    return features_;
+  }
   [[nodiscard]] std::shared_ptr<const CompiledModuleHandle> CompileModule(
       std::unique_ptr<llvm::Module> module,
       std::unique_ptr<llvm::LLVMContext> context,
@@ -476,6 +479,15 @@ class SharedOrcJitEngine {
                          kJitCompileTierCount> compiles_by_tier_{};
   alignas(64) std::atomic<uint64_t> total_removals_{0};
 };
+
+// Target-natural explicit SIMD lane width for 64-bit elements (M1): always a
+// power-of-2 divisor of 64 (AVX-512 -> 8, AVX2 -> 4, NEON/fallback -> 2).
+[[nodiscard]] inline unsigned SimdLaneWidth64(
+    llvm::StringRef features) noexcept {
+  if (features.contains("+avx512f")) return 8U;
+  if (features.contains("+avx2")) return 4U;
+  return 2U;
+}
 
 inline llvm::Function* IntrinsicDecl(llvm::Module* module,
                                      llvm::Intrinsic::ID id,
