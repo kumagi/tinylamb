@@ -199,6 +199,9 @@ STRING と BYTES の定数も既存のスライス結果の規約で出力する
 | `2b2b46ec` XOR と `775dd616` 型なし NULL の算術 | 7,016 | 99 | 3,408 | 18 |
 | `e0f9bec9` NUMERIC 中間値の共有 | 7,019 | 102 | 3,729 | 14 |
 | `8af5acd3` NUMERIC の出力と集約 | 7,023 | 75 | 2,333 | 10 |
+| `757f1a6f` STRING・BYTES の共有 | 7,025 | 91 | 3,152 | 12 |
+
+`757f1a6f` の対象試験は LLVM 有効で 649 件成功、無効で 556 件成功・93 件スキップ。全体の 7,025 件中 3 件はスキップ。表のファザーは LIKE の右辺の表現判定を修正する前にビルドした。最終版は共有したリテラルを LIKE の右辺にも使う試験を含む。
 
 `8af5acd3` では対象試験が LLVM 有効で 647 件成功、無効で 554 件成功・93 件スキップ。両構成で PipelineP3b 181 件を含む。全体の 7,023 件中 3 件はスキップ。`DecimalReductionSurvivesPlanImportAndBinding` は物理 HashAggregatePlan から LambIR を経て PipelineExecutor に渡し、2^53 を超える小数付きの和を NUMERIC の SUM と整数変換後の COUNT で共有する。入力式 2 本、共有バッチ 1、JIT 試行は有効時 2・無効時 0 を確認した。
 
