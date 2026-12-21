@@ -210,6 +210,10 @@ class Database final : public CatalogReader {
     std::scoped_lock lock(test_hook_mu_);
     before_drop_table_destroy_hook_for_test_ = std::move(hook);
   }
+  void SetBeforeAutoAnalyzePublishHookForTest(std::function<void()> hook) {
+    std::scoped_lock lock(test_hook_mu_);
+    before_auto_analyze_publish_hook_for_test_ = std::move(hook);
+  }
 
   Status CompactTableToTlcs(TransactionContext& ctx,
                             std::string_view schema_name,
@@ -359,6 +363,7 @@ class Database final : public CatalogReader {
   mutable std::mutex test_hook_mu_;
   std::function<void()> before_create_index_catalog_commit_hook_for_test_;
   std::function<void()> before_drop_table_destroy_hook_for_test_;
+  std::function<void()> before_auto_analyze_publish_hook_for_test_;
 
   bool TryAutoCompactTable(TransactionContext& ctx,
                            std::string_view schema_name,
@@ -370,10 +375,14 @@ class Database final : public CatalogReader {
     uint64_t committed_mutations{0};
     uint64_t analyze_generation{0};
     uint64_t layout_generation{0};
-    int64_t last_analyzed_ms{0};
+    // Monotonic (steady_clock) timestamp in ms; may be negative after reopen
+    // when persisted wall-clock age exceeds current host uptime.
+    int64_t last_analyzed_steady_ms{0};
     int64_t next_retry_ms{0};
+    uint64_t in_flight_token{0};
     uint32_t consecutive_failures{0};
     std::string last_failure_reason;
+    bool has_last_analyzed{false};
     bool needs_auto_analyze{false};
     bool in_flight{false};
   };
@@ -384,6 +393,7 @@ class Database final : public CatalogReader {
   mutable std::mutex stats_freshness_mu_;
   std::condition_variable stats_freshness_cv_;
   std::unordered_map<std::string, TableStatsFreshness> stats_freshness_;
+  uint64_t next_auto_analyze_token_{0};
   std::atomic<uint64_t> pending_auto_analyze_hint_{0};
   std::atomic<bool> auto_analyze_running_{false};
 

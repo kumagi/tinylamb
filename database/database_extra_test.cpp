@@ -3916,4 +3916,260 @@ TEST_F(DatabaseExtraTest, FullCompactionZeroExtraScanAndPartialTailGuard) {
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       RenameTableDuringAutoAnalyzeDoesNotDeadlockRefreshStatistics) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    Schema sc("aa_old", {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db_->RecordTableDmlCommitted("aa_old", 300);
+  ASSERT_TRUE(db_->TableNeedsAutoAnalyze("aa_old"));
+
+  struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> armed{true};
+    bool entered{false};
+    bool released{false};
+    bool timed_out{false};
+  };
+  auto gate = std::make_shared<Gate>();
+  const UnwindGuard cleanup_hook(
+      [db = db_.get()] { db->SetBeforeAutoAnalyzePublishHookForTest({}); });
+  db_->SetBeforeAutoAnalyzePublishHookForTest([gate] {
+    if (!gate->armed.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    std::unique_lock lk(gate->mu);
+    gate->entered = true;
+    gate->cv.notify_all();
+    gate->timed_out = !gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                         [gate] { return gate->released; });
+  });
+
+  Status aa_status = Status::kUnknown;
+  std::thread worker([&] { aa_status = db_->RunAutoAnalyzeTable("aa_old"); });
+  const UnwindGuard release_and_join([&] {
+    {
+      std::scoped_lock lk(gate->mu);
+      gate->released = true;
+      gate->cv.notify_all();
+    }
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  {
+    std::unique_lock lk(gate->mu);
+    ASSERT_TRUE(gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                  [gate] { return gate->entered; }));
+  }
+  {
+    TransactionContext ren_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(ren_ctx, "aa_old", "aa_new"));
+    ASSERT_SUCCESS(ren_ctx.PreCommit());
+  }
+  {
+    TransactionContext ref_ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(ref_ctx, "aa_new"));
+    ASSERT_SUCCESS(ref_ctx.PreCommit());
+  }
+  {
+    std::scoped_lock lk(gate->mu);
+    gate->released = true;
+    gate->cv.notify_all();
+  }
+  worker.join();
+
+  EXPECT_FALSE(gate->timed_out);
+  EXPECT_TRUE(aa_status.ok());
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("aa_old"));
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("aa_new"));
+  TransactionContext after_ctx = db_->BeginContext();
+  ASSERT_SUCCESS(db_->RefreshStatistics(after_ctx, "aa_new"));
+  ASSERT_SUCCESS(after_ctx.PreCommit());
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db_->GetStatistics(ro, "aa_new"));
+  EXPECT_EQ(st.Rows(), 10U);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest,
+       RenameTableRoundTripDuringAutoAnalyzeRejectsStaleRun) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    Schema sc("aba_t", {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 5; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db_->RecordTableDmlCommitted("aba_t", 300);
+
+  struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> armed{true};
+    bool entered{false};
+    bool released{false};
+    bool timed_out{false};
+  };
+  auto gate = std::make_shared<Gate>();
+  const UnwindGuard cleanup_hook(
+      [db = db_.get()] { db->SetBeforeAutoAnalyzePublishHookForTest({}); });
+  db_->SetBeforeAutoAnalyzePublishHookForTest([gate] {
+    if (!gate->armed.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    std::unique_lock lk(gate->mu);
+    gate->entered = true;
+    gate->cv.notify_all();
+    gate->timed_out = !gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                         [gate] { return gate->released; });
+  });
+
+  Status aa_status = Status::kUnknown;
+  std::thread worker([&] { aa_status = db_->RunAutoAnalyzeTable("aba_t"); });
+  const UnwindGuard release_and_join([&] {
+    {
+      std::scoped_lock lk(gate->mu);
+      gate->released = true;
+      gate->cv.notify_all();
+    }
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  {
+    std::unique_lock lk(gate->mu);
+    ASSERT_TRUE(gate->cv.wait_for(lk, std::chrono::seconds(10),
+                                  [gate] { return gate->entered; }));
+  }
+  {
+    TransactionContext r1 = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(r1, "aba_t", "aba_tmp"));
+    ASSERT_SUCCESS(r1.PreCommit());
+    TransactionContext r2 = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(r2, "aba_tmp", "aba_t"));
+    ASSERT_SUCCESS(r2.PreCommit());
+  }
+  {
+    std::scoped_lock lk(gate->mu);
+    gate->released = true;
+    gate->cv.notify_all();
+  }
+  worker.join();
+
+  EXPECT_FALSE(gate->timed_out);
+  EXPECT_TRUE(aa_status.ok());
+  EXPECT_EQ(db_->TablePendingMutations("aba_t"), 300U);
+  EXPECT_TRUE(db_->TableNeedsAutoAnalyze("aba_t"));
+  ASSERT_SUCCESS(db_->RunAutoAnalyzeTable("aba_t"));
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("aba_t"));
+  EXPECT_EQ(db_->TablePendingMutations("aba_t"), 0U);
+}
+
+TEST_F(DatabaseExtraTest, StatsFreshnessKeysAreCaseInsensitive) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    Schema sc("MixedCaseT", {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db_->RecordTableDmlCommitted("mixedcaset", 150);
+  db_->RecordTableDmlCommitted("MIXEDCASET", 150);
+
+  EXPECT_EQ(db_->TablePendingMutations("MixedCaseT"), 300U);
+  EXPECT_EQ(db_->TablePendingMutations("mixedcaset"), 300U);
+  EXPECT_TRUE(db_->TableNeedsAutoAnalyze("MIXEDCASET"));
+
+  ASSERT_SUCCESS(db_->RunAutoAnalyzeTable("mIxEdCaSeT"));
+
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("MixedCaseT"));
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("mixedcaset"));
+  EXPECT_EQ(db_->TablePendingMutations("MIXEDCASET"), 0U);
+
+  db_->RecordTableDmlCommitted("MIXEDCASET", 300);
+  {
+    TransactionContext ren = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RenameTable(ren, "mixedcaset", "RenamedMix"));
+    ASSERT_SUCCESS(ren.PreCommit());
+  }
+
+  EXPECT_EQ(db_->TablePendingMutations("MixedCaseT"), 0U);
+  EXPECT_EQ(db_->TablePendingMutations("renamedmix"), 300U);
+  EXPECT_TRUE(db_->TableNeedsAutoAnalyze("RENAMEDMIX"));
+
+  {
+    TransactionContext drop = db_->BeginContext();
+    ASSERT_SUCCESS(db_->DropTable(drop, "RENAMEDMIX"));
+    ASSERT_SUCCESS(drop.PreCommit());
+  }
+
+  EXPECT_EQ(db_->TablePendingMutations("RenamedMix"), 0U);
+  EXPECT_FALSE(db_->TableNeedsAutoAnalyze("renamedmix"));
+}
+
+TEST_F(DatabaseExtraTest,
+       ReopenConvertsPersistedAnalyzedAtWallClockToMonotonicDomain) {
+  const std::string path = "auto_analyze_clock_" + RandomString();
+  const int64_t wall_now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  {
+    auto db_or = Database::Create(path);
+    ASSERT_SUCCESS(db_or.GetStatus());
+    auto db = db_or.MoveValue();
+    auto make_table = [&](const std::string& name, int64_t analyzed_at_ms,
+                          uint64_t mods) {
+      TransactionContext ctx = db->BeginContext();
+      Schema sc(name, {Column("k", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{42})})).GetStatus());
+      TableStatistics ts(sc);
+      ASSERT_SUCCESS(ts.Update(ctx.txn_, tbl));
+      ts.SetAnalyzedAtMs(analyzed_at_ms);
+      ts.SetModificationCount(mods);
+      ASSERT_SUCCESS(db->UpdateStatistics(ctx, name, ts));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    };
+    make_table("StaleMutated", wall_now_ms - 120000, 1);
+    make_table("StaleClean", wall_now_ms - 120000, 0);
+    make_table("FreshMutated", wall_now_ms, 1);
+    make_table("FutureSkew", wall_now_ms + 3600000, 1);
+  }
+
+  auto reopened_or = Database::Create(path);
+  ASSERT_SUCCESS(reopened_or.GetStatus());
+  auto reopened = reopened_or.MoveValue();
+  const bool stale_mutated = reopened->TableNeedsAutoAnalyze("stalemutated");
+  const bool stale_clean_before = reopened->TableNeedsAutoAnalyze("StaleClean");
+  reopened->RecordTableDmlCommitted("STALECLEAN", 1);
+  const bool stale_clean_after = reopened->TableNeedsAutoAnalyze("staleclean");
+  const bool fresh_mutated = reopened->TableNeedsAutoAnalyze("FreshMutated");
+  const bool future_skew = reopened->TableNeedsAutoAnalyze("FutureSkew");
+
+  EXPECT_TRUE(stale_mutated);
+  EXPECT_FALSE(stale_clean_before);
+  EXPECT_TRUE(stale_clean_after);
+  EXPECT_FALSE(fresh_mutated);
+  EXPECT_FALSE(future_skew);
+  EXPECT_EQ(reopened->RunPendingAutoAnalyze(4), 2U);
+  EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("StaleMutated"));
+  EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("StaleClean"));
+  reopened->DeleteAll();
+}
+
 }  // namespace tinylamb
