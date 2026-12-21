@@ -511,6 +511,8 @@ struct LambScalar {
       case kDiv:
       case kMod:
       case kBitCount:
+      case kSqrt:
+      case kIeeeDivide:
         return true;
       case kRound:
       case kTrunc:
@@ -597,6 +599,7 @@ struct LambScalar {
           case kIsInf:
           case kIsNan:
           case kBitCount:
+          case kIeeeDivide:
           case kInternalBitAnd:
           case kInternalBitOr:
           case kInternalBitXor:

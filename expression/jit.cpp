@@ -1646,7 +1646,7 @@ OptK JitInt64Kernels::Impl::Compile(
     return std::nullopt;
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-  constexpr uint8_t kStageAbiVersion = 5;
+  constexpr uint8_t kStageAbiVersion = 6;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -3748,6 +3748,28 @@ optional<SsaLane> EmitNumericBuiltin(IrUnit& u, ScalarFunctionId id,
       return SsaLane{
           u.b.CreateCall(u.Intrinsic(Intr::ctpop, {u.i64}), {arg.bits}),
           arg.is_null};
+    case kSqrt: {
+      if (right) return {};
+      auto* x = EmitLaneToF64(u, arg);
+      auto* z = llvm::ConstantFP::get(x->getType(), 0.0);
+      auto* neg = u.b.CreateFCmpOLT(x, z);
+      *failed = u.And(u.Not(arg.is_null), neg);
+      // llvm.sqrt returns poison for strictly negative operands (< -0.0);
+      // -0.0 and NaN are preserved (-0.0 is not < 0.0).
+      auto* safe_x = u.Sel(u.Or(arg.is_null, neg), z, x);
+      auto* res =
+          u.b.CreateCall(u.Intrinsic(Intr::sqrt, {x->getType()}), {safe_x});
+      return SsaLane{u.b.CreateBitCast(res, u.i64), arg.is_null, true};
+    }
+    case kIeeeDivide: {
+      if (!right) return {};
+      auto* lhs = EmitLaneToF64(u, arg);
+      auto* rhs = EmitLaneToF64(u, *right);
+      // IEEE_DIVIDE follows IEEE-754 directly without raising on 0 or overflow.
+      auto* res = u.b.CreateFDiv(lhs, rhs);
+      return SsaLane{u.b.CreateBitCast(res, u.i64),
+                     u.Or(arg.is_null, right->is_null), true};
+    }
     default:
       return {};
   }
@@ -3871,7 +3893,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   };
   struct DerivedBinding {
     Val* w0{};  // kLikeDesc: len; kInSetDesc: set ptr; kSliceHeader8: slot ptr
-    Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag
+    Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag; kDivMagicI64: flags
+    // Unpacked prologue invariants for kDivMagicI64 (E4).
+    Val *mul128{}, *shift{}, *is_zero{}, *is_add{}, *is_sub{}, *is_pos1{},
+        *is_neg1{};
   };
   using DerivedMap = std::unordered_map<uint64_t, DerivedBinding>;
   struct InputBinding {
@@ -4172,6 +4197,24 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         Br(u, join_bb);
         SetIP(u, join_bb);
         out.emplace(key, DerivedBinding{slot, nullptr});
+      } else if (dk == DK::kDivMagicI64) {
+        Val* w0 = load_in(u.i64, literals, u.I64(off));
+        Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
+        DerivedBinding db;
+        db.w0 = w0;
+        db.w1 = w1;
+        db.mul128 = u.b.CreateSExt(w0, u.i128);
+        db.shift = u.And(w1, u.I64(LambScalar::kDivMagicShiftMask));
+        db.is_zero = u.Eq(u.And(w1, u.I64(LambScalar::kDivMagicErrMask)),
+                          u.I64(uint64_t{LambScalar::kDerivedErrSql}
+                                << LambScalar::kDivMagicErrShift));
+        db.is_add = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicAdd)), u.I64(0));
+        db.is_sub = u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicSub)), u.I64(0));
+        db.is_pos1 =
+            u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicPosOne)), u.I64(0));
+        db.is_neg1 =
+            u.Ne(u.And(w1, u.I64(LambScalar::kDivMagicNegOne)), u.I64(0));
+        out.emplace(key, db);
       } else {
         Ty* w0_ty = dk == DK::kInSetDesc ? u.ptr : u.i64;
         Val* w0 = load_in(w0_ty, literals, u.I64(off));
@@ -4206,6 +4249,74 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     // `uncaught_error` prevents a later arena/helper call from shadowing an
     // earlier uncaught SQL error (any op in a pure eager DAG, or an already
     // completed output root in a multi-root DAG).
+    auto try_div_mod_magic = [&](bool is_mod, uint32_t lhs_id, uint32_t rhs_id,
+                                 const SsaLane& lv, const SsaLane& rv,
+                                 Val** err_out) -> optional<SsaLane> {
+      using enum LambScalar::Kind;
+      using DK = LambScalar::DerivedKind;
+      const auto& li = program.code[lhs_id];
+      const auto& ri = program.code[rhs_id];
+      if (li.type != ValueType::kInt64 || ri.type != ValueType::kInt64)
+        return std::nullopt;
+      Val* en = u.Or(lv.is_null, rv.is_null);
+      Val* nn = u.Not(en);
+      if (ri.kind == kImm) {
+        const int64_t d = program.imm_words[ri.lhs];
+        if (d == 0) {
+          *err_out = nn;
+          return SsaLane{u.I64(0), en};
+        }
+        if (d == 1) {
+          *err_out = BFalse(u);
+          return SsaLane{is_mod ? u.I64(0) : lv.bits, en};
+        }
+        if (d == -1) {
+          *err_out = u.And(nn, u.Eq(lv.bits, u.I64(U64(kI64Min))));
+          return SsaLane{is_mod ? u.I64(0) : u.b.CreateNeg(lv.bits), en};
+        }
+        const SignedDivMagicI64 magic = ComputeSignedDivMagicI64(d);
+        const uint64_t s =
+            magic.shift_and_flags & LambScalar::kDivMagicShiftMask;
+        *err_out = BFalse(u);
+        if (magic.shift_and_flags & LambScalar::kDivMagicPow2) {
+          Val* sign = u.b.CreateAShr(lv.bits, u.I64(s));
+          Val* adj = u.LShr(sign, u.I64(63U - s));
+          Val* q = u.b.CreateAShr(u.Add(lv.bits, adj), u.I64(s + 1U));
+          return SsaLane{is_mod ? u.Sub(lv.bits, u.Shl(q, u.I64(s + 1U))) : q,
+                         en};
+        }
+        Val* prod =
+            u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128),
+                          llvm::ConstantInt::getSigned(u.i128, magic.mul));
+        Val* q = u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
+        if (magic.shift_and_flags & LambScalar::kDivMagicAdd)
+          q = u.Add(q, lv.bits);
+        if (magic.shift_and_flags & LambScalar::kDivMagicSub)
+          q = u.Sub(q, lv.bits);
+        if (s > 0) q = u.b.CreateAShr(q, u.I64(s));
+        q = u.Add(q, u.LShr(q, u.I64(63)));
+        return SsaLane{is_mod ? u.Sub(lv.bits, u.Mul(q, u.I64(U64(d)))) : q,
+                       en};
+      }
+      if (ri.kind == kFrameSlot) {
+        const auto it =
+            derived.find(LambScalar::DerivedUseKey(DK::kDivMagicI64, ri.lhs));
+        if (it == derived.end()) return std::nullopt;
+        const auto& dm = it->second;
+        Val* prod = u.b.CreateMul(u.b.CreateSExt(lv.bits, u.i128), dm.mul128);
+        Val* q = u.b.CreateTrunc(u.b.CreateLShr(prod, 64), u.i64);
+        q = u.Sel(dm.is_add, u.Add(q, lv.bits), q);
+        q = u.Sel(dm.is_sub, u.Sub(q, lv.bits), q);
+        q = u.b.CreateAShr(q, dm.shift);
+        q = u.Add(q, u.LShr(q, u.I64(63)));
+        q = u.Sel(dm.is_pos1, lv.bits, q);
+        q = u.Sel(dm.is_neg1, u.b.CreateNeg(lv.bits), q);
+        Val* neg1_ovf = u.And(dm.is_neg1, u.Eq(lv.bits, u.I64(U64(kI64Min))));
+        *err_out = u.And(nn, u.Or(dm.is_zero, neg1_ovf));
+        return SsaLane{is_mod ? u.Sub(lv.bits, u.Mul(q, rv.bits)) : q, en};
+      }
+      return std::nullopt;
+    };
     const bool has_sc = program.HasShortCircuit();
     Val* uncaught_error = BFalse(u);
     const auto meta =
@@ -4613,6 +4724,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               missing_arg = u.Or(missing_arg, third->value.is_null);
             child_failed = u.Or(child_failed, third->failed);
           }
+          if (inst.arity == 2 && (inst.builtin == ScalarFunctionId::kDiv ||
+                                  inst.builtin == ScalarFunctionId::kMod)) {
+            if (auto magic_res = try_div_mod_magic(
+                    inst.builtin == ScalarFunctionId::kMod, inst.lhs, arg1_id,
+                    arg.value, values[arg1_id].value, &failed)) {
+              value = *magic_res;
+              failed = u.Or(child_failed, failed);
+              break;
+            }
+          }
           if (auto direct = EmitNumericBuiltin(
                   u, inst.builtin, arg.value,
                   inst.arity >= 2 ? &values[arg1_id].value : nullptr,
@@ -4988,6 +5109,71 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                                u.Eq(result, u.I64(1)))
                              : SsaLane{u.And(result, u.I64(1)), missing};
             break;
+          }
+          if (inst.op == BO::kModulo) {
+            if (auto magic_res = try_div_mod_magic(
+                    /*is_mod=*/true, inst.lhs, inst.rhs, lhs, rhs, &failed)) {
+              value = *magic_res;
+              failed = u.Or(failed, u.Or(values[inst.lhs].failed,
+                                         values[inst.rhs].failed));
+              break;
+            }
+          }
+          if (inst.op == BO::kAnd) {
+            auto parse_bound = [&](uint32_t cmp_id, uint32_t* x_id,
+                                   uint32_t* lit_id, bool* is_lo) -> bool {
+              const auto& ci = program.code[cmp_id];
+              if (ci.kind != kBinary || (ci.op != BO::kGreaterThanEquals &&
+                                         ci.op != BO::kLessThanEquals))
+                return false;
+              const auto& cl = program.code[ci.lhs];
+              const auto& cr = program.code[ci.rhs];
+              if (cl.type != cr.type ||
+                  (cl.type != ValueType::kInt64 &&
+                   cl.type != ValueType::kDate) ||
+                  LambScalar::Predicate(cl) || LambScalar::Predicate(cr))
+                return false;
+              if (LambScalar::IsLiteralLeaf(cr.kind)) {
+                *x_id = ci.lhs;
+                *lit_id = ci.rhs;
+                *is_lo = ci.op == BO::kGreaterThanEquals;
+                return true;
+              }
+              if (LambScalar::IsLiteralLeaf(cl.kind)) {
+                *x_id = ci.rhs;
+                *lit_id = ci.lhs;
+                *is_lo = ci.op == BO::kLessThanEquals;
+                return true;
+              }
+              return false;
+            };
+            uint32_t x1 = 0, l1 = 0, x2 = 0, l2 = 0;
+            bool lo1 = false, lo2 = false;
+            // InstMayError(x1) is intentionally shallow: for x1 == x2 both
+            // comparisons share values[x1].failed (and bounds are non-throwing
+            // literal leaves), so keeping values[inst.lhs].failed preserves
+            // operand errors.
+            if (parse_bound(inst.lhs, &x1, &l1, &lo1) &&
+                parse_bound(inst.rhs, &x2, &l2, &lo2) && lo1 != lo2 &&
+                !program.InstMayError(x1) &&
+                (x1 == x2 || (program.code[x1].kind == kInput &&
+                              program.code[x2].kind == kInput &&
+                              program.code[x1].lhs == program.code[x2].lhs &&
+                              program.code[x1].type == program.code[x2].type &&
+                              !program.code[x1].predicate_result &&
+                              !program.code[x2].predicate_result))) {
+              const auto& xv = values[x1].value;
+              const auto& lov = values[lo1 ? l1 : l2].value;
+              const auto& hiv = values[lo1 ? l2 : l1].value;
+              // (u64)(x - lo) <= (u64)(hi - lo) gated on signed lo <= hi; NULL
+              // x stays NULL (NULL AND NULL == NULL in 3VL).
+              Val* ordered = u.b.CreateICmpSLE(lov.bits, hiv.bits);
+              Val* span = u.Sub(hiv.bits, lov.bits);
+              Val* in_rng = u.And(ordered, u.InRangeU(xv.bits, lov.bits, span));
+              value = SsaLane{u.Z64(in_rng), xv.is_null};
+              failed = values[inst.lhs].failed;
+              break;
+            }
           }
           const bool floating =
               inst.type == ValueType::kDouble || lhs.is_double || rhs.is_double;
