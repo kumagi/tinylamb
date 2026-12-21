@@ -337,7 +337,6 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
            "dept STRING COLLATE 'und:ci', "
            "name STRING COLLATE 'und:ci');");
     RunSql(ctx, database(), "CREATE UNIQUE INDEX idx_email ON users (email);");
-    RunSql(ctx, database(), "CREATE INDEX idx_name ON users (name);");
     RunSql(ctx, database(),
            "CREATE INDEX idx_dept_name ON users (dept, name);");
     RunSql(ctx, database(),
@@ -365,6 +364,29 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     }
     return plan;
   };
+
+  // Composite CI index lookup.
+  {
+    const std::string comp_sql =
+        "SELECT id, dept, name FROM users "
+        "WHERE dept = 'eng' AND name = 'alice' ORDER BY id;";
+    EXPECT_NE(explain(comp_sql).find("IndexScan"), std::string::npos)
+        << explain(comp_sql);
+    TransactionContext ctx = Begin();
+    const std::vector<Row> rows = RunSql(ctx, database(), comp_sql);
+    EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1, 4}));
+    EXPECT_EQ(TextColumn(rows, 1), (std::vector<std::string>{"Eng", "eng"}));
+    EXPECT_EQ(TextColumn(rows, 2),
+              (std::vector<std::string>{"Alice", "ALICE"}));
+  }
+
+  // Offer the competing single-column index only after the composite lookup
+  // so a bitmap intersection cannot replace the access path under test.
+  {
+    TransactionContext ctx = Begin();
+    RunSql(ctx, database(), "CREATE INDEX idx_name ON users (name);");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
 
   // Case-insensitive UNIQUE constraint rejects differing-case duplicate.
   {
@@ -460,21 +482,6 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     TransactionContext ctx = Begin();
     EXPECT_EQ(IntColumn(RunSql(ctx, database(), or_sql), 0),
               (std::vector<int64_t>{2, 3}));
-  }
-
-  // Composite CI index lookup.
-  {
-    const std::string comp_sql =
-        "SELECT id, dept, name FROM users "
-        "WHERE dept = 'eng' AND name = 'alice' ORDER BY id;";
-    EXPECT_NE(explain(comp_sql).find("IndexScan"), std::string::npos)
-        << explain(comp_sql);
-    TransactionContext ctx = Begin();
-    const std::vector<Row> rows = RunSql(ctx, database(), comp_sql);
-    EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1, 4}));
-    EXPECT_EQ(TextColumn(rows, 1), (std::vector<std::string>{"Eng", "eng"}));
-    EXPECT_EQ(TextColumn(rows, 2),
-              (std::vector<std::string>{"Alice", "ALICE"}));
   }
 
   // Contradiction check must NOT fold `name = 'alice' AND name = 'ALICE'` to
