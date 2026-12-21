@@ -832,7 +832,7 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     }
   }
   auto peeks = relational_detail::BuildIntegerPeeks(pf, nullptr, sc);
-  const bool keep_clust = !peeks.empty() && !req.ordering.empty() &&
+  const bool keep_clust = !req.ordering.empty() &&
                           ClusteredOrderColumn(tbl, st) != kNoClusteredColumn;
   const bool filter_has_query = filter && HasQuery(filter);
   bool narrow = ScanProjectionEnabled() && !req.require_row_position &&
