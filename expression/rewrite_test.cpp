@@ -6671,4 +6671,28 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   }
 }
 
+TEST(ExpressionRewriteTest, DatePlusIntervalLiteralIsPlannerPushdownSafe) {
+  const Schema schema("date_dim", {Column("d_date", ValueType::kDate)});
+  const Expression base_date =
+      CastExpressionExp(ConstantValueExp(Value(std::string("2000-08-26"))),
+                        "DATE", /*return_null_on_error=*/false);
+  const Expression upper = BinaryExpressionExp(
+      base_date, BinaryOperation::kAdd,
+      ConstantValueExp(
+          Value::Interval(IntervalValue{.months = 0, .days = 30})));
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp(ColumnName("date_dim", "d_date")),
+                          BinaryOperation::kLessThanEquals, upper);
+
+  const ScopedActiveRewriteSchema scope(&schema);
+  EXPECT_TRUE(ExpressionCannotThrowForPlanner(pred));
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Expression folded = rw.Rewrite(pred, RewriteContext::kPredicate);
+  ASSERT_EQ(folded->Type(), TypeTag::kBinaryExp);
+  const Expression& rhs = folded->AsBinaryExpression().Right();
+  ASSERT_EQ(rhs->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(rhs->AsConstantValue().GetValue(), Value::Date("2000-09-25"));
+}
+
 }  // namespace tinylamb
