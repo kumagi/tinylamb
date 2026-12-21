@@ -3309,6 +3309,48 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         part = std::min<size_t>(part, run_end[i] - input.first_row);
       }
     }
+    bool all_const_cols = has_runs;
+    for (size_t i = 0; i < columns.size() && all_const_cols; ++i) {
+      all_const_cols = views[i].bits == 0;
+    }
+    if (all_const_cols && part > 1) {
+      size_t sub_done = 0;
+      while (sub_done < part) {
+        size_t sub = part - sub_done;
+        for (size_t i = 0; i < columns.size(); ++i) {
+          const uint8_t* nulls = inputs[i].nulls;
+          if (!nulls) continue;
+          const uint8_t n0 = nulls[0];
+          for (size_t k = 1; k < sub; ++k) {
+            if (nulls[k] != n0) {
+              sub = k;
+              break;
+            }
+          }
+        }
+        uint32_t one_kept = 0;
+        const auto kept = kernel->RunPackedSelection(
+            std::span(inputs).first(columns.size()), 1,
+            predicate->cold.literals.data(), &one_kept);
+        if (kept > 1) {
+          out_sel->clear();
+          return false;
+        }
+        if (kept == 1) {
+          for (size_t k = 0; k < sub; ++k) {
+            (*out_sel)[count + k] = static_cast<uint32_t>(done + sub_done + k);
+          }
+          count += sub;
+        }
+        sub_done += sub;
+        for (auto& input : std::span(inputs).first(columns.size())) {
+          input.first_row += static_cast<uint32_t>(sub);
+          if (input.nulls) input.nulls += sub;
+        }
+      }
+      done += part;
+      continue;
+    }
     const auto kept = kernel->RunPackedSelection(
         std::span(inputs).first(columns.size()), part,
         predicate->cold.literals.data(), out_sel->data() + count);
