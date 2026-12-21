@@ -531,6 +531,30 @@ theorem skipped_right :
     checkedOr .pass (.fail .overflow) = .pass ∧
     needsRight (negate .pass) = false := ⟨rfl, rfl⟩
 
+/-- kCheckBool keeps only the low bit as the speculative payload. Even
+when a word is invalid, eager rechecking of that payload in the parent
+cannot raise a second, unmasked error. The child retains the failure.
+The diagnostic is opaque and comes from ordered replay. -/
+theorem strict_word (word : BitVec 64) (missing : Bool) (bad : ErrKind) :
+    word.toNat % 2 ≤ 1 ∧
+    (if !missing && decide (1 < word.toNat) then LeftResult.fail bad
+     else if missing then .unknown
+     else if word.toNat % 2 = 0 then .reject else .pass) =
+    (if missing then .unknown else if word.toNat = 0 then .reject
+     else if word.toNat = 1 then .pass else .fail bad) := by
+  constructor
+  · omega
+  · cases missing <;> simp <;> (repeat' first | rfl | omega | split)
+
+/-- The active right-child error bit contributes only if the left
+succeeded and did not decide the result. NULL keeps the right child live.
+The same equation covers errors raised inside either operand. -/
+theorem strict_failure_mask (l r : LeftResult) (isOr : Bool) :
+    leftFailure (if isOr then checkedOr l r else checkedAnd l r) =
+      (leftFailure l).or (if needsRight (if isOr then negate l else l)
+        then leftFailure r else none) := by
+  cases isOr <;> cases l <;> cases r <;> rfl
+
 end Demand
 
 /-! The speculative interpreter publishes only complete batches. Here E
