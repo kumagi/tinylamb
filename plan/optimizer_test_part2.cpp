@@ -1849,57 +1849,6 @@ TEST_F(OptimizerTest,
 }
 
 TEST_F(OptimizerTest, BytesColumnSelfPredicateAndCutConnectedHyperedge) {
-  Column bytes_col("b", ValueType::kBytes);
-  Column vec_col("vec", ValueType::kBytes);
-  vec_col.SetVectorDimension(4);
-  cascades::Memo bytes_memo;
-  bytes_memo.SetTableSchemas({{"T", Schema("T", {bytes_col, vec_col})}});
-  const cascades::GroupId scan = bytes_memo.Build({"T"});
-  const cascades::GroupId sel_bytes =
-      bytes_memo.EnsureDerivedGroup({"T"}, "sel_bytes");
-  const cascades::GroupId sel_vec =
-      bytes_memo.EnsureDerivedGroup({"T"}, "sel_vec");
-  ASSERT_TRUE(bytes_memo.AddExpression(
-      sel_bytes,
-      cascades::LogicalExpression{
-          .operation = cascades::LogicalOperator::kSelection,
-          .children = {scan},
-          .predicate = BinaryExpressionExp(
-              ColumnValueExp(ColumnName("T", "b")), BinaryOperation::kEquals,
-              ColumnValueExp(ColumnName("T", "b")))}));
-  ASSERT_TRUE(bytes_memo.AddExpression(
-      sel_vec,
-      cascades::LogicalExpression{
-          .operation = cascades::LogicalOperator::kSelection,
-          .children = {scan},
-          .predicate = BinaryExpressionExp(
-              ColumnValueExp(ColumnName("T", "vec")), BinaryOperation::kEquals,
-              ColumnValueExp(ColumnName("T", "vec")))}));
-  cascades::SearchEngine search(std::move(bytes_memo),
-                                cascades::RuleSet::Default());
-
-  search.Explore(sel_bytes);
-  search.Explore(sel_vec);
-
-  bool rewrote_bytes = false;
-  for (const auto& expr : search.GetMemo().Get(sel_bytes).expressions) {
-    if (expr.predicate && (*expr.predicate)->Type() == TypeTag::kUnaryExp &&
-        (*expr.predicate)->AsUnaryExpression().Op() ==
-            UnaryOperation::kIsNotNull) {
-      rewrote_bytes = true;
-    }
-  }
-  bool rewrote_vec = false;
-  for (const auto& expr : search.GetMemo().Get(sel_vec).expressions) {
-    if (expr.predicate && (*expr.predicate)->Type() == TypeTag::kUnaryExp &&
-        (*expr.predicate)->AsUnaryExpression().Op() ==
-            UnaryOperation::kIsNotNull) {
-      rewrote_vec = true;
-    }
-  }
-  EXPECT_TRUE(rewrote_bytes);
-  EXPECT_FALSE(rewrote_vec);
-
   cascades::Memo hyper_memo;
   const Expression three_rel = BinaryExpressionExp(
       BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),

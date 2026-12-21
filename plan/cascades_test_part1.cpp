@@ -2190,7 +2190,7 @@ TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   EXPECT_FALSE(rules.Contains("push_semi_join_through_inner_join"));
   EXPECT_TRUE(rules.Contains("push_limit_through_left_join"));
   EXPECT_TRUE(rules.Contains("merge_adjacent_windows"));
-  EXPECT_TRUE(rules.Contains("push_not_through_expression"));
+  EXPECT_FALSE(rules.Contains("push_not_through_expression"));
 }
 
 TEST(CascadesTest, FalseSelectionAddsEmptyLogicalAlternative) {

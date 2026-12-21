@@ -107,44 +107,6 @@ TEST(CascadesTest, InListToSemiJoin) {
   EXPECT_TRUE(found_semi);
 }
 
-TEST(CascadesTest, FunctionalDependencyFilterReduction) {
-  Memo memo;
-  const GroupId scan = memo.Build({"t1"});
-  const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_fd");
-
-  const Expression eq =
-      BinaryExpressionExp(ColumnValueExp("t1.age"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value(int64_t{10})));
-  const Expression lte = BinaryExpressionExp(
-      ColumnValueExp("t1.age"), BinaryOperation::kLessThanEquals,
-      ConstantValueExp(Value(int64_t{20})));
-
-  const Expression joint = BinaryExpressionExp(eq, BinaryOperation::kAnd, lte);
-
-  memo.AddExpression(sel_group,
-                     LogicalExpression{.operation = LogicalOperator::kSelection,
-                                       .children = {scan},
-                                       .predicate = joint});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
-
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
-  bool found_reduced = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
-        *expr.predicate) {
-      const std::string pred_str = (*expr.predicate)->ToString();
-      if (pred_str.find("<=") == std::string::npos &&
-          pred_str.find('=') != std::string::npos) {
-        found_reduced = true;
-        break;
-      }
-    }
-  }
-  EXPECT_TRUE(found_reduced);
-}
-
 TEST(CascadesTest, InListToSemiJoinSupportsLargeInExpAndScanFilter) {
   const Schema sc(
       "t1", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
@@ -502,48 +464,6 @@ TEST(CascadesTest, PkUniqueDistinctElimination) {
     }
   }
   EXPECT_TRUE(found_eliminated);
-}
-
-TEST(CascadesTest, NotNullIsNotNullElimination) {
-  Memo memo;
-  (void)memo.Build({"t1"});
-  const GroupId scan = memo.EnsureGroup({"t1"});
-  // SQL publishes the catalog separately; its Scan has no output_schema.
-  memo.SetTableSchemas(
-      {{"t1", Schema("t1", {Column("id", ValueType::kInt64,
-                                   Constraint(Constraint::kNotNull)),
-                            Column("name", ValueType::kVarChar)})}});
-
-  const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_is_not_null");
-  memo.AddExpression(
-      sel_group, LogicalExpression{
-                     .operation = LogicalOperator::kSelection,
-                     .children = {scan},
-                     .predicate = UnaryExpressionExp(
-                         ColumnValueExp("t1.id"), UnaryOperation::kIsNotNull)});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_group);
-  EXPECT_TRUE(
-      search.AppliedRuleNames().contains("not_null_is_not_null_elimination"));
-
-  const auto& exprs = search.GetMemo().Get(sel_group).expressions;
-  bool found_true_or_scan = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
-        *expr.predicate) {
-      if ((*expr.predicate)->Type() == TypeTag::kConstantValue &&
-          (*expr.predicate)->AsConstantValue().GetValue().Truthy()) {
-        found_true_or_scan = true;
-        break;
-      }
-    }
-    if (expr.operation == LogicalOperator::kScan) {
-      found_true_or_scan = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found_true_or_scan);
 }
 
 TEST(CascadesTest, AuditUnknownRelationConjunctRemainsResidual) {
@@ -2565,36 +2485,6 @@ TEST(CascadesTest, AggregateUnionTransposeRefusesInt64Sum) {
       EXPECT_FALSE(search.GetMemo()
                        .Get(expr.children[0])
                        .tag.starts_with("union_all_pushed_aggs:"));
-    }
-  }
-}
-
-TEST(CascadesTest, CastPushdownOnComparisonSkipsCollatedColumn) {
-  Column ci_s("s", ValueType::kVarChar);
-  ci_s.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  Memo memo;
-  (void)memo.Build({"t"});
-  memo.SetTableSchemas({{"t", Schema("t", {ci_s})}});
-  const GroupId scan_g = memo.EnsureGroup({"t"});
-  const GroupId sel_g = memo.EnsureDerivedGroup({"t"}, "sel_cast_ci");
-  const Expression cast_eq = BinaryExpressionExp(
-      CastExpressionExp(ColumnValueExp(ColumnName("t", "s")), "STRING",
-                        /*return_null_on_error=*/false),
-      BinaryOperation::kEquals, ConstantValueExp(Value(std::string("abc"))));
-  memo.AddExpression(sel_g,
-                     LogicalExpression{.operation = LogicalOperator::kSelection,
-                                       .children = {scan_g},
-                                       .predicate = cast_eq});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(sel_g);
-
-  for (const LogicalExpression& expr :
-       search.GetMemo().Get(sel_g).expressions) {
-    if (expr.operation == LogicalOperator::kSelection && expr.predicate &&
-        *expr.predicate) {
-      EXPECT_NE((*expr.predicate)->ToString().find("CAST"), std::string::npos)
-          << (*expr.predicate)->ToString();
     }
   }
 }
@@ -4983,31 +4873,6 @@ TEST(CascadesTest,
         << false_and_div0->ToString();
   }
 
-  // CastPushOnCmp must not drop CAST(INT64 AS FLOAT64/INT64) against
-  // DOUBLE(2^53) (lossy / mismatched literal type).
-  for (const char* target_type : {"FLOAT64", "INT64"}) {
-    Memo m;
-    const GroupId s = m.Build({"t"});
-    m.SetTableSchemas({{"t", Schema("t", {Column("i", ValueType::kInt64)})}});
-    const GroupId sel = m.EnsureDerivedGroup({"t"}, "sel");
-    const Expression pred = BinaryExpressionExp(
-        CastExpressionExp(ColumnValueExp(ColumnName("t", "i")), target_type,
-                          false),
-        BinaryOperation::kEquals, ConstantValueExp(Value(9007199254740992.0)));
-    m.AddExpression(sel,
-                    LogicalExpression{.operation = LogicalOperator::kSelection,
-                                      .children = {s},
-                                      .predicate = pred});
-    SearchEngine eng(std::move(m), RuleSet::Default());
-    eng.Explore(sel);
-    for (const auto& e : eng.GetMemo().Get(sel).expressions) {
-      if (e.operation == LogicalOperator::kSelection && e.predicate) {
-        EXPECT_NE((*e.predicate)->ToString().find("CAST"), std::string::npos)
-            << target_type << ": " << (*e.predicate)->ToString();
-      }
-    }
-  }
-
   // RecTermPredPush rejects UINT64_MAX bound (negative as signed int64_t).
   {
     Memo m;
@@ -6532,14 +6397,13 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
   const RuleSet defaults = RuleSet::Default();
   struct Case {
     const char* col;
-    const char* sql_type;
     Value lo;
     Value hi;
   };
-  const std::vector<Case> cases{{"ts", "TIMESTAMP", ts_a, ts_b},
-                                {"dt", "DATETIME", dt_a, dt_b},
-                                {"tm", "TIME", tm_a, tm_b},
-                                {"iv", "INTERVAL", iv_a, iv_b}};
+  const std::vector<Case> cases{{"ts", ts_a, ts_b},
+                                {"dt", dt_a, dt_b},
+                                {"tm", tm_a, tm_b},
+                                {"iv", iv_a, iv_b}};
   for (const Case& tc : cases) {
     const Expression col = ColumnValueExp(ColumnName("t", tc.col));
     // Note: CanonicalizeConjuncts contradiction folding also waits on
@@ -6554,55 +6418,6 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
                             ConstantValueExp(tc.hi)));
     EXPECT_NE(rule_detail::CanonicalizeConjuncts(ok)->Type(),
               TypeTag::kConstantValue)
-        << tc.col;
-
-    Memo cm;
-    (void)cm.Build({"t"});
-    cm.SetTableSchemas({{"t", sc}});
-    const GroupId gt = cm.EnsureGroup({"t"});
-    const GroupId cg = cm.EnsureDerivedGroup({"t"}, "cast_sel");
-    cm.AddExpression(
-        cg, LogicalExpression{
-                .operation = LogicalOperator::kSelection,
-                .children = {gt},
-                .predicate = BinaryExpressionExp(
-                    CastExpressionExp(col, tc.sql_type),
-                    BinaryOperation::kEquals, ConstantValueExp(tc.lo))});
-    SearchEngine cse(std::move(cm), defaults);
-    cse.Explore(cg);
-    const std::string want_id =
-        rule_detail::ExpressionIdentity(BinaryExpressionExp(
-            col, BinaryOperation::kEquals, ConstantValueExp(tc.lo)));
-    EXPECT_TRUE(std::ranges::any_of(
-        cse.GetMemo().Get(cg).expressions,
-        [&](const LogicalExpression& e) {
-          return e.operation == LogicalOperator::kSelection && e.predicate &&
-                 *e.predicate &&
-                 rule_detail::ExpressionIdentity(*e.predicate) == want_id;
-        }))
-        << tc.col;
-
-    Memo rfm;
-    (void)rfm.Build({"t"});
-    rfm.SetTableSchemas({{"t", sc}});
-    const GroupId rgt = rfm.EnsureGroup({"t"});
-    const GroupId rg = rfm.EnsureDerivedGroup({"t"}, "self_sel");
-    rfm.AddExpression(
-        rg, LogicalExpression{.operation = LogicalOperator::kSelection,
-                              .children = {rgt},
-                              .predicate = BinaryExpressionExp(
-                                  col, BinaryOperation::kEquals, col)});
-    SearchEngine rse(std::move(rfm), defaults);
-    rse.Explore(rg);
-    const std::string nn_id = rule_detail::ExpressionIdentity(
-        UnaryExpressionExp(col, UnaryOperation::kIsNotNull));
-    EXPECT_TRUE(std::ranges::any_of(
-        rse.GetMemo().Get(rg).expressions,
-        [&](const LogicalExpression& e) {
-          return e.operation == LogicalOperator::kSelection && e.predicate &&
-                 *e.predicate &&
-                 rule_detail::ExpressionIdentity(*e.predicate) == nn_id;
-        }))
         << tc.col;
   }
 
