@@ -492,46 +492,91 @@ TEST_F(TpcdsQueryTest, LimitedQueriesUseBoundedFinishPath) {
 }
 
 TEST_F(TpcdsQueryTest, Q13OrBranchesInferAllEquijoins) {
-  // Route-agnostic: the Cascades memo tree prints "Product: Hash Join", the
-  // relational heuristic tree prints "HashJoin type=".  The guarded property
-  // is the same — every OR branch's equijoin is inferred as a hash-join key,
-  // so the plan carries no cross product and reduces every OR branch to hash
-  // joins (5 hash joins when store is scanned, or 4 when sound PK-FK join
-  // elimination drops unreferenced store into a dense ss_store_sk range).
+  // Every OR branch's equijoin is inferred as a hash-join key, so the plan
+  // carries no cross product or nested-loop join and reduces every OR branch
+  // to hash joins (5 hash joins when store is scanned, or 4 when sound PK-FK
+  // join elimination drops unreferenced store into a dense ss_store_sk range).
   const auto* const found = std::ranges::find_if(
       tpcds::kQueries,
       [](const tpcds::TpcdsQuery& query) { return query.name == "q13"; });
   ASSERT_NE(found, tpcds::kQueries.end());
+
   const std::string plan = ExplainSql("EXPLAIN " + std::string(found->sql));
+
   EXPECT_EQ(plan.find("Cross Join"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("CrossJoin"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+  const bool store_scanned =
+      plan.find("FullScan: store ") != std::string::npos ||
+      plan.find("FullScan: store(") != std::string::npos ||
+      plan.find("ParallelScan: store ") != std::string::npos ||
+      plan.find("IndexScan: store ") != std::string::npos ||
+      plan.find("IndexOnlyScan: store ") != std::string::npos;
   const bool store_eliminated =
-      plan.find("FullScan: store(") == std::string::npos &&
-      plan.find("ss_store_sk >=") != std::string::npos;
-  // The Cascades shape must reduce every OR branch to hash joins.  The
-  // relational route (TINYLAMB_GROUPED_ROUTE=relational) prints a heuristic
-  // tree whose nested-loop fallbacks are a known degradation for q13 and is
-  // not held to the hash-join count here.
-  if (plan.find("(heuristic estimate; selected route)") == std::string::npos) {
-    size_t hash_joins = 0;
-    size_t position = 0;
-    while ((position = plan.find("Product: Hash Join", position)) !=
-           std::string::npos) {
-      ++hash_joins;
-      position += std::string_view("Product: Hash Join").size();
+      !store_scanned && plan.find("ss_store_sk >=") != std::string::npos;
+  const size_t expected_joins = store_eliminated ? 4U : 5U;
+  auto count_substr = [](std::string_view text, std::string_view needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string_view::npos) {
+      ++count;
+      pos += needle.size();
     }
-    EXPECT_GE(hash_joins, store_eliminated ? 4U : 5U) << plan;
-  }
-  for (const std::string_view key :
-       {"d_date_sk", "ss_hdemo_sk", "cd_demo_sk", "ss_addr_sk"}) {
-    EXPECT_NE(plan.find(key), std::string::npos) << key << "\n" << plan;
+    return count;
+  };
+  EXPECT_EQ(count_substr(plan, "PartitionedHashJoin"), expected_joins) << plan;
+
+  const size_t nodes_pos = plan.find("\nPlan nodes:");
+  ASSERT_NE(nodes_pos, std::string::npos) << plan;
+  const std::string_view nodes_section =
+      std::string_view(plan).substr(nodes_pos);
+  EXPECT_EQ(count_substr(nodes_section, "HashJoin "), expected_joins) << plan;
+  EXPECT_EQ(count_substr(nodes_section, "join_keys=["), expected_joins) << plan;
+  auto has_hash_equijoin = [&](std::string_view lhs, std::string_view rhs) {
+    const std::string fwd =
+        "join_keys=[" + std::string(lhs) + "=" + std::string(rhs) + "]";
+    const std::string rev =
+        "join_keys=[" + std::string(rhs) + "=" + std::string(lhs) + "]";
+    size_t line_start = 0;
+    while (line_start < nodes_section.size()) {
+      const size_t nl = nodes_section.find('\n', line_start);
+      const std::string_view line = nodes_section.substr(
+          line_start, nl == std::string_view::npos ? std::string_view::npos
+                                                   : nl - line_start);
+      if (line.find("HashJoin ") != std::string_view::npos &&
+          (line.find(fwd) != std::string_view::npos ||
+           line.find(rev) != std::string_view::npos)) {
+        return true;
+      }
+      if (nl == std::string_view::npos) {
+        break;
+      }
+      line_start = nl + 1;
+    }
+    return false;
+  };
+  EXPECT_TRUE(
+      has_hash_equijoin("store_sales.ss_sold_date_sk", "date_dim.d_date_sk"))
+      << plan;
+  EXPECT_TRUE(has_hash_equijoin("store_sales.ss_cdemo_sk",
+                                "customer_demographics.cd_demo_sk"))
+      << plan;
+  EXPECT_TRUE(has_hash_equijoin("store_sales.ss_hdemo_sk",
+                                "household_demographics.hd_demo_sk"))
+      << plan;
+  EXPECT_TRUE(has_hash_equijoin("store_sales.ss_addr_sk",
+                                "customer_address.ca_address_sk"))
+      << plan;
+  if (!store_eliminated) {
+    EXPECT_TRUE(
+        has_hash_equijoin("store_sales.ss_store_sk", "store.s_store_sk"))
+        << plan;
+    EXPECT_TRUE(store_scanned) << plan;
   }
   for (const std::string_view table :
        {"store_sales", "customer_demographics", "household_demographics",
         "customer_address", "date_dim"}) {
     EXPECT_NE(plan.find(table), std::string::npos) << table << "\n" << plan;
-  }
-  if (!store_eliminated) {
-    EXPECT_NE(plan.find("store"), std::string::npos) << "store\n" << plan;
   }
 }
 
