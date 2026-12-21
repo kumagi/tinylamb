@@ -11955,6 +11955,149 @@ TEST(HighProgramTest, SharedBlockingStateChargedOnceAcrossConsumers) {
   EXPECT_EQ(one.memory.stream, one.memory.working_set);
 }
 
+TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("join_floor_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema l_sc("l", {Column("k", ValueType::kInt64)});
+  const Schema r_sc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, rt, db->CreateTable(w, r_sc));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_TRUE(rt.Insert(w.txn_, Row({Value(i), Value(i)})).HasValue());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl, db->GetTable(ro, "r"));
+  const uint64_t fresh_gen = rtbl.LayoutGeneration();
+  ASSERT_NE(fresh_gen, 0U);
+
+  const auto make_scan = [&](size_t stats_rows, uint64_t gen,
+                             size_t planned_rows) {
+    auto hs = std::make_shared<HighScan>();
+    hs->table = &rtbl;
+    hs->schema = r_sc;
+    hs->stats_rows = stats_rows;
+    hs->generation = gen;
+    LambOp op;
+    op.op = HighOp::kScan;
+    op.schema = r_sc;
+    op.planned_rows = planned_rows;
+    op.access_rows = stats_rows;
+    op.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+    return op;
+  };
+  const auto make_join = [&](size_t left, size_t right, const Schema& r_schema,
+                             size_t planned_rows = 0) {
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("r", "k")};
+    LambOp op;
+    op.op = HighOp::kJoin;
+    op.schema = l_sc + r_schema;
+    op.planned_rows = planned_rows;
+    op.inputs = {{left, {}, {}}, {right, {}, {}}};
+    op.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    return op;
+  };
+  LambOp probe;
+  probe.op = HighOp::kValues;
+  probe.schema = l_sc;
+  probe.attrs = std::make_shared<const std::vector<Row>>(
+      std::vector<Row>{Row({Value(int64_t{1})})});
+
+  LambOp filter;
+  filter.op = HighOp::kFilter;
+  filter.schema = r_sc;
+  filter.inputs = {{1, {}, {}}};
+  filter.predicate =
+      BinaryExpressionExp(ColumnValueExp("r.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  filter.planned_rows = 3;
+
+  constexpr size_t kMinJoinFloor = size_t{4} << 20;
+  constexpr size_t kFloor = size_t{64} << 20;
+
+  // Freshly measured small filter and join builds stay at the 4 MiB per-join
+  // floor (not 64 MiB * 4/16), and proven-empty builds request 0.
+  LambOp empty_r;
+  empty_r.op = HighOp::kEmpty;
+  empty_r.schema = r_sc;
+  const HighProgram empty_build({probe, empty_r, make_join(0, 1, r_sc)});
+  ASSERT_SUCCESS(empty_build.GetStatus());
+  EXPECT_EQ(empty_build.Instructions().back().working_set_bytes, 0U);
+
+  const HighProgram fresh_filter(
+      {probe, make_scan(100, fresh_gen, 100), filter, make_join(0, 2, r_sc)});
+  ASSERT_SUCCESS(fresh_filter.GetStatus());
+  EXPECT_EQ(fresh_filter.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
+
+  const HighProgram fresh_join_build({probe, make_scan(100, fresh_gen, 100),
+                                      filter,
+                                      make_join(0, 2, r_sc, /*planned_rows=*/3),
+                                      make_join(0, 3, l_sc + r_sc)});
+  ASSERT_SUCCESS(fresh_join_build.GetStatus());
+  EXPECT_EQ(fresh_join_build.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
+
+  // Exact small VALUES and LIMIT <= 16 over an unmeasured scan stay at 4 MiB.
+  LambOp exact_r;
+  exact_r.op = HighOp::kValues;
+  exact_r.schema = r_sc;
+  exact_r.attrs = std::make_shared<const std::vector<Row>>(
+      std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})})});
+  const HighProgram exact_build({probe, exact_r, make_join(0, 1, r_sc)});
+  ASSERT_SUCCESS(exact_build.GetStatus());
+  EXPECT_EQ(exact_build.Instructions().back().working_set_bytes, kMinJoinFloor);
+
+  LambOp lim5;
+  lim5.op = HighOp::kSlice;
+  lim5.schema = r_sc;
+  lim5.inputs = {{1, {}, {}}};
+  lim5.attrs = LambSlice{5, 0};
+  const HighProgram bounded_build(
+      {probe, make_scan(0, 0, 0), lim5, make_join(0, 2, r_sc)});
+  ASSERT_SUCCESS(bounded_build.GetStatus());
+  EXPECT_EQ(bounded_build.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
+
+  // Absent stats, stale generation, unknown generation (0), and heuristic-only
+  // operators (kDelta/kUnnest) still receive the 64 MiB unknown-card floor.
+  const HighProgram absent_stats(
+      {probe, make_scan(0, 0, 0), filter, make_join(0, 2, r_sc)});
+  ASSERT_SUCCESS(absent_stats.GetStatus());
+  EXPECT_EQ(absent_stats.Instructions().back().working_set_bytes, kFloor * 4);
+
+  const HighProgram stale_filter({probe, make_scan(100, fresh_gen + 1, 100),
+                                  filter, make_join(0, 2, r_sc)});
+  ASSERT_SUCCESS(stale_filter.GetStatus());
+  EXPECT_EQ(stale_filter.Instructions().back().working_set_bytes, kFloor * 4);
+
+  const HighProgram stale_scan(
+      {probe, make_scan(5, fresh_gen + 1, 5), make_join(0, 1, r_sc)});
+  ASSERT_SUCCESS(stale_scan.GetStatus());
+  EXPECT_EQ(stale_scan.Instructions().back().working_set_bytes, kFloor * 4);
+
+  const HighProgram zero_gen(
+      {probe, make_scan(100, 0, 100), filter, make_join(0, 2, r_sc)});
+  ASSERT_SUCCESS(zero_gen.GetStatus());
+  EXPECT_EQ(zero_gen.Instructions().back().working_set_bytes, kFloor * 4);
+
+  LambOp unnest;
+  unnest.op = HighOp::kUnnest;
+  unnest.schema = r_sc;
+  unnest.planned_rows = 10;
+  unnest.attrs = std::make_shared<const HighSource>();
+  const HighProgram unnest_build({probe, unnest, make_join(0, 1, r_sc)});
+  ASSERT_SUCCESS(unnest_build.GetStatus());
+  EXPECT_EQ(unnest_build.Instructions().back().working_set_bytes, kFloor * 4);
+}
+
 TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {
   auto sorted = std::make_shared<SortPlan>(
       Input("t"), std::vector<SortKey>{{.expression = ColumnValueExp("t.k"),

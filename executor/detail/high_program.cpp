@@ -38,6 +38,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/table.hpp"
 #include "type/row_block_codec.hpp"
 namespace tinylamb {
 std::optional<LambFilterStage> LambFilterStage::Match(
@@ -1125,6 +1126,51 @@ size_t HighQuery::EstimatedBytes() const noexcept {
 
 namespace {
 using Mask = HighProgram::Mask;
+// True when a small (<= 16) join build estimate may come from unknown,
+// unmeasured, or stale scan statistics, or from a fixed-multiplier operator
+// (recursive CTE, UNNEST, APPLY, DELTA), rather than a fresh measurement.
+bool HasUnreliableBuildCardinality(const HighProgram& high, size_t root) {
+  using Basis = LambCardinality::Basis;
+  const auto code = high.Instructions();
+  std::vector<uint8_t> visited(code.size(), 0);
+  std::vector<size_t> stack{root};
+  visited[root] = 1;
+  while (!stack.empty()) {
+    const size_t cur = stack.back();
+    stack.pop_back();
+    const auto& c = high.Cardinality(cur);
+    if (c.basis == Basis::kExact || (c.upper_bound && *c.upper_bound <= 16))
+      continue;
+    if (c.basis == Basis::kUnknown || !c.rows) return true;
+    const auto& op = code[cur];
+    switch (op.op) {
+      case HighOp::kDelta:
+      case HighOp::kRecursiveCte:
+      case HighOp::kApply:
+      case HighOp::kUnnest:
+        return true;
+      case HighOp::kScan: {
+        const auto& scan = op.Scan();
+        if (!scan || !scan->table || scan->stats_rows == 0 ||
+            scan->generation == 0 ||
+            scan->generation != scan->table->LayoutGeneration()) {
+          return true;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    for (const auto& edge : op.inputs) {
+      if (!visited[edge.producer]) {
+        visited[edge.producer] = 1;
+        stack.push_back(edge.producer);
+      }
+    }
+  }
+  return false;
+}
+
 // Every producer owns its blocking state once. Per-input buffers (e.g.
 // INTERSECT's two inputs) are charged to the consuming instruction.
 size_t WorkingSet(const HighProgram& high, size_t id) {
@@ -1186,12 +1232,23 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       const size_t side =
           equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
-      size_t est = floor(side, bytes(side, equi ? 32 : 0));
-      if (code[side].op != HighOp::kScan && build.rows.value_or(0) <= 16 &&
-          !build.KnownEmpty())
+      const size_t extra = equi ? 32 : 0;
+      size_t est = floor(side, bytes(side, extra));
+      if (build.upper_bound && *build.upper_bound <= 16) {
+        est = EstimateRowSetMemoryBytes(*build.upper_bound,
+                                        code[side].schema.ColumnCount(), extra);
+      } else if (!build.KnownEmpty() && build.rows.value_or(0) <= 16 &&
+                 HasUnreliableBuildCardinality(high, side)) {
         est = std::max(est, kUnknownCardinalityGrantFloor);
+      }
       // The hash sink spills at half its budget. A join input may expand.
-      return SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+      const size_t total =
+          SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+      // Each resident hash build holds an ActiveConsumerGuard (dividing the
+      // query grant across concurrent consumers) and needs >= 2 MiB of
+      // OperatorBudgetBytes() for the fast build index; match kReduce's 4 MiB
+      // minimum floor on non-empty builds instead of 64 MiB * 4/16.
+      return build.KnownEmpty() ? total : std::max(total, size_t{4} << 20);
     }
     case HighOp::kReduce: {
       const auto& spec = *n.ReduceSpec();
