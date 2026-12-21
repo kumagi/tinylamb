@@ -1267,7 +1267,10 @@ static bool OffersEagerAggregation(AggregationType aggregate,
 
 TEST(CascadesTest, EagerAggregationOverJoinPushesTwoStagePreAgg) {
   EXPECT_TRUE(OffersEagerAggregation(AggregationType::kMax, "sales.region"));
-  EXPECT_FALSE(OffersEagerAggregation(AggregationType::kMax, "dept.region"));
+  // Cross-table GROUP BY on `dept.region` with aggregates strictly on `sales`
+  // pre-aggregates `sales` on `sales.dept_id` and re-aggregates on
+  // `dept.region`.
+  EXPECT_TRUE(OffersEagerAggregation(AggregationType::kMax, "dept.region"));
 }
 
 TEST(CascadesTest, EagerAggregationSkipsSumEvenWithUniqueJoinPartner) {

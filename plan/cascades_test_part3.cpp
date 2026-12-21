@@ -3467,4 +3467,344 @@ TEST(CascadesTest, UniqueSemiToInnerDeclinesMismatchedCollation) {
   EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
 }
 
+TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
+  auto unsigned_col = [](const char* n) {
+    Column c(n, ValueType::kInt64);
+    c.SetUnsigned(true);
+    return c;
+  };
+  auto make_memo = [&](std::vector<Expression> group_keys,
+                       std::vector<NamedExpression> targets) {
+    Memo memo;
+    (void)memo.Build({"l", "r"});
+    memo.SetTableSchemas(
+        {{"l", Schema("l", {Column("k", ValueType::kInt64),
+                            Column("g", ValueType::kVarChar)})},
+         {"r",
+          Schema("r", {Column("k", ValueType::kInt64),
+                       Column("rg", ValueType::kVarChar),
+                       Column("v", ValueType::kInt64),
+                       Column("d", ValueType::kDouble),
+                       Column("n", ValueType::kNumeric), unsigned_col("u")})}});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId oj = memo.EnsureDerivedGroup({"l", "r"}, "oj");
+    memo.AddExpression(
+        oj, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                              .children = {gl, gr},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("l", "k")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("r", "k"))),
+                              .join_type = 0});
+    const GroupId root = memo.EnsureDerivedGroup({"l", "r"}, "agg");
+    memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kAggregation,
+                                .children = {oj},
+                                .target_list = std::move(targets),
+                                .grouping_sets = std::move(group_keys)});
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(root);
+    return std::pair{std::move(search), root};
+  };
+
+  // Strict COUNT(r.v) wraps final_agg in Projection(COALESCE($pre_agg_0, 0)),
+  // while cross-table GROUP BY (l.g, r.rg) keeps r.rg in pre_keys only.
+  {
+    auto [search, root] = make_memo(
+        {ColumnValueExp(ColumnName("l", "g")),
+         ColumnValueExp(ColumnName("r", "rg"))},
+        {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
+         NamedExpression("rg", ColumnValueExp(ColumnName("r", "rg"))),
+         NamedExpression("c", AggregateExpressionExp(
+                                  AggregationType::kCount,
+                                  ColumnValueExp(ColumnName("r", "v"))))});
+    const Memo& m = search.GetMemo();
+    bool saw_coalesce_proj = false;
+    bool saw_rg_in_pre_keys = false;
+    bool saw_lg_in_pre_keys = false;
+    for (const LogicalExpression& e : m.Get(root).expressions) {
+      if (e.operation != LogicalOperator::kProjection ||
+          e.children.size() != 1) {
+        continue;
+      }
+      const Group& fg = m.Get(e.children[0]);
+      if (!fg.tag.starts_with("eager_final_agg:")) {
+        continue;
+      }
+      for (const NamedExpression& t : e.target_list) {
+        if (t.name == "c" && t.expression &&
+            t.expression->ToString().find("coalesce") != std::string::npos &&
+            t.expression->ToString().find(", 0)") != std::string::npos) {
+          saw_coalesce_proj = true;
+        }
+      }
+      for (const LogicalExpression& fe : fg.expressions) {
+        if (fe.operation != LogicalOperator::kAggregation ||
+            fe.children.size() != 1) {
+          continue;
+        }
+        const Group& og = m.Get(fe.children[0]);
+        for (const LogicalExpression& oe : og.expressions) {
+          if (oe.operation != LogicalOperator::kOuterJoin ||
+              oe.children.size() != 2) {
+            continue;
+          }
+          const Group& pg = m.Get(oe.children[1]);
+          if (!pg.tag.starts_with("eager_pre_agg:")) {
+            continue;
+          }
+          for (const LogicalExpression& pe : pg.expressions) {
+            for (const Expression& gk : pe.grouping_sets) {
+              if (gk->ToString() == "r.rg") {
+                saw_rg_in_pre_keys = true;
+              }
+              if (gk->ToString() == "l.g") {
+                saw_lg_in_pre_keys = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_coalesce_proj);
+    EXPECT_TRUE(saw_rg_in_pre_keys);
+    EXPECT_FALSE(saw_lg_in_pre_keys);
+  }
+
+  // COUNT(*) and COUNT(1) emit SUM(COALESCE($pre_agg_i, 1)) with no outer
+  // Projection and never coalesce NULL to 0.
+  {
+    auto [search, root] = make_memo(
+        {ColumnValueExp(ColumnName("l", "g"))},
+        {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
+         NamedExpression(
+             "cs", AggregateExpressionExp(AggregationType::kCount, nullptr)),
+         NamedExpression("c1",
+                         AggregateExpressionExp(AggregationType::kCount,
+                                                ConstantValueExp(Value(1))))});
+    const Memo& m = search.GetMemo();
+    bool saw_sum_coalesce_1 = false;
+    for (const LogicalExpression& e : m.Get(root).expressions) {
+      if (e.operation != LogicalOperator::kAggregation ||
+          e.children.size() != 1 ||
+          !m.Get(e.children[0]).tag.starts_with("eager_agg_left_join:")) {
+        continue;
+      }
+      size_t count_ones = 0;
+      for (const NamedExpression& t : e.target_list) {
+        if ((t.name == "cs" || t.name == "c1") && t.expression &&
+            t.expression->Type() == TypeTag::kAggregateExp &&
+            t.expression->AsAggregateExpression().GetType() ==
+                AggregationType::kSum &&
+            t.expression->AsAggregateExpression().Child() &&
+            t.expression->AsAggregateExpression().Child()->ToString().find(
+                "coalesce") != std::string::npos &&
+            t.expression->AsAggregateExpression().Child()->ToString().find(
+                ", 1)") != std::string::npos) {
+          ++count_ones;
+        }
+      }
+      saw_sum_coalesce_1 = (count_ones == 2);
+    }
+    EXPECT_TRUE(saw_sum_coalesce_1);
+  }
+
+  // Non-strict COUNT(COALESCE(r.v, 1)) fails closed on LEFT OUTER right side.
+  {
+    auto [search, root] = make_memo(
+        {ColumnValueExp(ColumnName("l", "g"))},
+        {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
+         NamedExpression(
+             "c", AggregateExpressionExp(
+                      AggregationType::kCount,
+                      FunctionCallExp("coalesce",
+                                      {ColumnValueExp(ColumnName("r", "v")),
+                                       ConstantValueExp(Value(1))})))});
+    EXPECT_FALSE(
+        search.AppliedRuleNames().contains("eager_aggregation_over_join") &&
+        std::ranges::any_of(
+            search.GetMemo().Get(root).expressions,
+            [&](const LogicalExpression& e) {
+              return e.children.size() == 1 &&
+                     (search.GetMemo()
+                          .Get(e.children[0])
+                          .tag.starts_with("eager_agg_left_join:") ||
+                      search.GetMemo()
+                          .Get(e.children[0])
+                          .tag.starts_with("eager_final_agg:"));
+            }));
+  }
+
+  // SUM(INT64/UINT64/DOUBLE/NUMERIC) and AVG(INT64/DOUBLE) fail closed until
+  // executor/plan expose Int128 / ExactF64Sum / unsigned kSum partial states.
+  for (const auto& [at, col] :
+       std::vector<std::pair<AggregationType, const char*>>{
+           {AggregationType::kSum, "v"},
+           {AggregationType::kSum, "u"},
+           {AggregationType::kSum, "d"},
+           {AggregationType::kSum, "n"},
+           {AggregationType::kAvg, "v"},
+           {AggregationType::kAvg, "d"}}) {
+    auto [search, root] = make_memo(
+        {ColumnValueExp(ColumnName("l", "g"))},
+        {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
+         NamedExpression("m", AggregateExpressionExp(
+                                  at, ColumnValueExp(ColumnName("r", col))))});
+    const Memo& m = search.GetMemo();
+    const bool pushed = std::ranges::any_of(
+        m.Get(root).expressions, [&](const LogicalExpression& e) {
+          return e.children.size() == 1 &&
+                 (m.Get(e.children[0])
+                      .tag.starts_with("eager_agg_left_join:") ||
+                  m.Get(e.children[0]).tag.starts_with("eager_final_agg:"));
+        });
+    EXPECT_FALSE(pushed) << col;
+  }
+}
+
+TEST(CascadesTest, EagerAggInnerAndLeftPreservedFailClosedForSumAndAvg) {
+  auto unsigned_col = [](const char* n) {
+    Column c(n, ValueType::kInt64);
+    c.SetUnsigned(true);
+    return c;
+  };
+  auto has_eager = [&](AggregationType at, const char* col_name,
+                       bool left_outer_unique_right) {
+    Memo memo;
+    (void)memo.Build({"sales", "dept"});
+    memo.SetTableSchemas(
+        {{"sales",
+          Schema("sales", {Column("dept_id", ValueType::kInt64),
+                           Column("region", ValueType::kVarChar),
+                           Column("vi", ValueType::kInt64), unsigned_col("vu"),
+                           Column("vd", ValueType::kDouble),
+                           Column("vn", ValueType::kNumeric)})},
+         {"dept", Schema("dept", {Column("id", ValueType::kInt64,
+                                         Constraint(Constraint::kPrimaryKey)),
+                                  Column("region", ValueType::kVarChar)})}});
+    const GroupId gs = memo.EnsureGroup({"sales"});
+    const GroupId gd = memo.EnsureGroup({"dept"});
+    const GroupId jg = memo.EnsureDerivedGroup({"sales", "dept"}, "j");
+    memo.AddExpression(
+        jg,
+        LogicalExpression{.operation = left_outer_unique_right
+                                           ? LogicalOperator::kOuterJoin
+                                           : LogicalOperator::kJoin,
+                          .children = {gs, gd},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("sales", "dept_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("dept", "id"))),
+                          .join_type = 0});
+    const GroupId root = memo.EnsureDerivedGroup({"sales", "dept"}, "agg");
+    memo.AddExpression(
+        root, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {jg},
+                  .target_list = {
+                      NamedExpression("region", ColumnValueExp("sales.region")),
+                      NamedExpression("m", AggregateExpressionExp(
+                                               at, ColumnValueExp(ColumnName(
+                                                       "sales", col_name))))},
+                  .grouping_sets = {ColumnValueExp("sales.region")}});
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.Explore(root);
+    const Memo& m = search.GetMemo();
+    return std::ranges::any_of(
+        m.Get(root).expressions, [&](const LogicalExpression& e) {
+          return e.children.size() == 1 &&
+                 (m.Get(e.children[0]).tag.starts_with("eager_agg_join:") ||
+                  m.Get(e.children[0]).tag.starts_with("eager_agg_left_join:"));
+        });
+  };
+
+  for (bool lo : {false, true}) {
+    EXPECT_FALSE(has_eager(AggregationType::kSum, "vi", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kSum, "vu", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kSum, "vd", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kSum, "vn", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vi", lo));
+    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vd", lo));
+  }
+}
+
+TEST(CascadesTest, EagerAggInnerJoinCrossTableGroupByWithNonUniquePartner) {
+  Memo memo;
+  (void)memo.Build({"l", "r"});
+  // Neither side declares a PK/UNIQUE key (M:N join).
+  memo.SetTableSchemas(
+      {{"l", Schema("l", {Column("k", ValueType::kInt64),
+                          Column("lg", ValueType::kVarChar),
+                          Column("v", ValueType::kInt64)})},
+       {"r", Schema("r", {Column("k", ValueType::kInt64),
+                          Column("rg", ValueType::kVarChar)})}});
+  const GroupId gl = memo.EnsureGroup({"l"});
+  const GroupId gr = memo.EnsureGroup({"r"});
+  const GroupId jg = memo.EnsureDerivedGroup({"l", "r"}, "j");
+  memo.AddExpression(
+      jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                            .children = {gl, gr},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("l", "k")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("r", "k")))});
+  const GroupId root = memo.EnsureDerivedGroup({"l", "r"}, "agg");
+  memo.AddExpression(
+      root,
+      LogicalExpression{
+          .operation = LogicalOperator::kAggregation,
+          .children = {jg},
+          .target_list = {
+              NamedExpression("lg", ColumnValueExp(ColumnName("l", "lg"))),
+              NamedExpression("rg", ColumnValueExp(ColumnName("r", "rg"))),
+              NamedExpression("mx", AggregateExpressionExp(
+                                        AggregationType::kMax,
+                                        ColumnValueExp(ColumnName("l", "v")))),
+              NamedExpression("n", AggregateExpressionExp(
+                                       AggregationType::kCount, nullptr))},
+          .grouping_sets = {ColumnValueExp(ColumnName("l", "lg")),
+                            ColumnValueExp(ColumnName("r", "rg"))}});
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(root);
+
+  const Memo& m = search.GetMemo();
+  bool found_two_stage = false;
+  bool pre_has_lg = false;
+  bool pre_has_k = false;
+  bool pre_has_rg = false;
+  for (const LogicalExpression& e : m.Get(root).expressions) {
+    if (e.operation != LogicalOperator::kAggregation ||
+        e.children.size() != 1 ||
+        !m.Get(e.children[0]).tag.starts_with("eager_agg_join:")) {
+      continue;
+    }
+    for (const LogicalExpression& j : m.Get(e.children[0]).expressions) {
+      if (j.operation != LogicalOperator::kJoin || j.children.size() != 2) {
+        continue;
+      }
+      const Group& pg = m.Get(j.children[0]);
+      if (!pg.tag.starts_with("eager_pre_agg:")) {
+        continue;
+      }
+      found_two_stage = true;
+      for (const LogicalExpression& pe : pg.expressions) {
+        for (const Expression& gk : pe.grouping_sets) {
+          if (gk->ToString() == "l.lg") {
+            pre_has_lg = true;
+          } else if (gk->ToString() == "l.k") {
+            pre_has_k = true;
+          } else if (gk->ToString() == "r.rg") {
+            pre_has_rg = true;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(found_two_stage);
+  EXPECT_TRUE(pre_has_lg);
+  EXPECT_TRUE(pre_has_k);
+  EXPECT_FALSE(pre_has_rg);
+}
+
 }  // namespace tinylamb::cascades

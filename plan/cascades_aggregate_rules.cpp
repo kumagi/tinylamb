@@ -19,6 +19,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
@@ -167,23 +168,32 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       expr.grouping_sets.empty() ? expr.partition_by : expr.grouping_sets;
   if (expr.target_list.empty() || HasPred(expr) || oexprs.empty() ||
       in_id == g || Tagged(m, g, "eager_pre_agg:") ||
-      Tagged(m, in_id, "eager_agg_join:")) {
+      Tagged(m, in_id, "eager_agg_join:") ||
+      Tagged(m, in_id, "eager_agg_left_join:")) {
     return;
   }
   std::vector<Col> okeys;
-  StrSet req, key_reqs, agg_reqs;
+  StrSet agg_reqs;
   for (const Expr& k : oexprs) {
     if (!IsCol(k) || ColOf(k).schema.empty() || ColOf(k).name.empty() ||
         ColOf(k).name == "*") {
       return;
     }
     okeys.push_back(ColOf(k));
-    req.insert(ColOf(k).schema);
-    key_reqs.insert(ColOf(k).schema);
   }
+  struct AggItem {
+    Str out_name;
+    Str synth;
+    AT type{AT::kCount};
+    std::string array_elem_type;
+    std::optional<Col> strict_count_col;
+    bool nonnull_row_count{false};
+  };
   TVec pre_tgts, fin_tgts;
+  std::vector<AggItem> agg_items;
   size_t pidx = 0;
-  bool all_min_max = true;
+  bool right_outer_aggs_ok = true;
+  bool needs_ro_coalesce_proj = false;
   for (const NE& t : expr.target_list) {
     if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
       fin_tgts.push_back(t);
@@ -193,25 +203,47 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     const auto& a = t.expression->AsAggregateExpression();
+    // Fail closed on SUM/AVG until executor/plan expose non-overflowing,
+    // non-rounding partial-state representations:
+    // - INT64 SUM calls FinalizeInt64Sum at pre-agg end (needs Int128 partial).
+    // - UINT64 SUM loses IsUnsigned() in AggregationPlan::GenerateSchema().
+    // - DOUBLE SUM/AVG calls SumAsDouble (rounds/errors; no ExactF64Sum
+    //   partial state or ExactF64Sum::AddScaled).
+    // - NUMERIC SUM/AVG checks Numeric128::Add overflow per row/merge.
+    // - AVG lacks single-division (sum, count) finalization.
+    // - GroupJoin (K11) needs LogicalOperator::kGroupJoin in cascades.hpp /
+    //   implementation_rules.cpp / executor/.
     if (a.Distinct() || !SimpleAgg(a) ||
         (a.GetType() != AT::kCount && a.GetType() != AT::kMin &&
          a.GetType() != AT::kMax) ||
         (a.Child() && !IsCol(a.Child()) &&
          !SafePlannerExpression(m, a.Child())) ||
-        !CollectSchemas(t.expression, &req, /*allow_star=*/true) ||
         !CollectSchemas(t.expression, &agg_reqs, /*allow_star=*/true)) {
       return;
     }
-    if (a.GetType() != AT::kMin && a.GetType() != AT::kMax) {
-      all_min_max = false;
+    AggItem item{.out_name = t.name,
+                 .synth = "$pre_agg_" + IntegerToString(pidx++),
+                 .type = a.GetType(),
+                 .array_elem_type = a.ArrayElementSqlType(),
+                 .strict_count_col = std::nullopt,
+                 .nonnull_row_count = false};
+    if (a.GetType() == AT::kCount) {
+      if (!a.Child() || (IsConst(a.Child()) && !ValOf(a.Child()).IsNull())) {
+        item.nonnull_row_count = true;
+      } else if (IsCol(a.Child()) && !ColOf(a.Child()).schema.empty()) {
+        item.strict_count_col = ColOf(a.Child());
+        needs_ro_coalesce_proj = true;
+      } else {
+        right_outer_aggs_ok = false;
+      }
     }
-    Str synth = "$pre_agg_" + IntegerToString(pidx++);
-    pre_tgts.emplace_back(synth, CloneAggregate(a, false));
+    pre_tgts.emplace_back(item.synth, CloneAggregate(a, false));
     auto fa = std::make_shared<AggregateExpression>(
         a.GetType() == AT::kCount ? AT::kSum : a.GetType(),
-        ColumnValueExp(Col("", synth)), false);
-    fa->SetArrayElementSqlType(a.ArrayElementSqlType());
+        ColumnValueExp(Col("", item.synth)), false);
+    fa->SetArrayElementSqlType(item.array_elem_type);
     fin_tgts.emplace_back(t.name, std::move(fa));
+    agg_items.push_back(std::move(item));
   }
   if (pidx == 0) {
     return;
@@ -219,22 +251,25 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const Bld b{m, g};
   const Str pre_fp = TargetListFingerprint(pre_tgts);
   auto try_side = [&](const LE& j, int side, const StrVec& sv, const StrSet& sr,
-                      const StrSet& or_,
                       const std::vector<std::pair<Col, Col>>& eqs) {
     const GId sid = j.children[side], oid = j.children[1 - side];
     const bool is_left_outer =
         (j.operation == Op::kOuterJoin && j.join_type == 0);
-    const bool right_side_left_outer_minmax =
-        is_left_outer && side == 1 && all_min_max && !agg_reqs.empty() &&
-        AllIn(key_reqs, or_) && AllIn(agg_reqs, sr);
-    if (Tagged(m, sid, "eager_pre_agg:") ||
-        (!right_side_left_outer_minmax && !AllIn(req, sr))) {
+    const bool right_side_left_outer =
+        is_left_outer && side == 1 && right_outer_aggs_ok &&
+        AllIn(agg_reqs, sr) && rg::all_of(agg_items, [&](const AggItem& item) {
+          return item.type != AT::kCount || item.nonnull_row_count ||
+                 (item.strict_count_col.has_value() &&
+                  sr.contains(item.strict_count_col->schema));
+        });
+    if (Tagged(m, sid, "eager_pre_agg:") || !AllIn(agg_reqs, sr) ||
+        (is_left_outer && side == 1 && !right_side_left_outer)) {
       return;
     }
-    if (is_left_outer && !right_side_left_outer_minmax) {
+    if (is_left_outer && !right_side_left_outer) {
       // Only push onto the preserved left side (side == 0) when the right side
       // is unique on the join keys (so every left row survives with exact
-      // multiplicity 1, making COUNT/MIN/MAX/SUM including INT64 100% exact).
+      // multiplicity 1).
       if (side != 0) {
         return;
       }
@@ -264,15 +299,22 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const auto& lp = m.Get(sid).logical_properties;
     auto add_eq = [&](const auto& p) {
       const Col& col = side == 0 ? p.first : p.second;
-      if ((!is_left_outer || right_side_left_outer_minmax) &&
+      if ((!is_left_outer || right_side_left_outer) &&
           !lp.IsNotNull(col.ToString())) {
         nn.push_back(UnaryExpressionExp(ColumnValueExp(col),
                                         UnaryOperation::kIsNotNull));
       }
       return add_key(col);
     };
-    if ((!right_side_left_outer_minmax && !rg::all_of(okeys, add_key)) ||
-        !rg::all_of(eqs, add_eq) ||
+    // Include only `okeys ∩ sr` so cross-table GROUP BY keys on `or_` stay
+    // above the join while `sr` grouping keys survive through `pre_agg`.
+    auto add_okey = [&](const Col& c) {
+      if (!sr.contains(c.schema)) {
+        return true;
+      }
+      return add_key(c);
+    };
+    if (!rg::all_of(okeys, add_okey) || !rg::all_of(eqs, add_eq) ||
         rg::any_of(lp.candidate_keys, [&](const auto& ck) {
           return !ck.empty() && AllIn(ck, kstrs);
         })) {
@@ -290,8 +332,8 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                   .grouping_sets = std::move(pgrp)},
                  {in_id, sid}, true);
     if (is_left_outer) {
-      const GId jl = right_side_left_outer_minmax ? oid : pre_agg;
-      const GId jr = right_side_left_outer_minmax ? pre_agg : oid;
+      const GId jl = right_side_left_outer ? oid : pre_agg;
+      const GId jr = right_side_left_outer ? pre_agg : oid;
       const GId outer_j =
           b.Derive(m.Get(in_id).relations,
                    "eager_agg_left_join:" + GroupIdsTag({jl, jr}) +
@@ -301,7 +343,58 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                     .predicate = j.predicate,
                     .join_type = 0},
                    {in_id}, true);
-      b.Emit(WithChild(expr, outer_j, fin_tgts));
+      if (right_side_left_outer &&
+          (needs_ro_coalesce_proj ||
+           rg::any_of(agg_items, &AggItem::nonnull_row_count))) {
+        TVec ro_fin_tgts, ro_proj_tgts;
+        size_t aidx = 0;
+        for (const NE& t : expr.target_list) {
+          if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
+            ro_fin_tgts.push_back(t);
+            ro_proj_tgts.push_back(t);
+            continue;
+          }
+          const AggItem& item = agg_items[aidx++];
+          const Str fin_name =
+              needs_ro_coalesce_proj ? item.synth : item.out_name;
+          Expr fin_arg = ColumnValueExp(Col("", item.synth));
+          if (item.nonnull_row_count) {
+            // Unmatched left rows still emit 1 row in LEFT OUTER JOIN.
+            fin_arg = FunctionCallExp(
+                "coalesce", {std::move(fin_arg), ConstantValueExp(Value(1))});
+          }
+          auto fa = std::make_shared<AggregateExpression>(
+              item.type == AT::kCount ? AT::kSum : item.type,
+              std::move(fin_arg), false);
+          fa->SetArrayElementSqlType(item.array_elem_type);
+          ro_fin_tgts.emplace_back(fin_name, std::move(fa));
+          if (needs_ro_coalesce_proj) {
+            Expr proj_expr = ColumnValueExp(Col("", fin_name));
+            if (item.strict_count_col.has_value()) {
+              // Unmatched groups have SUM(NULL) == NULL; SQL COUNT(col) is 0.
+              proj_expr = FunctionCallExp(
+                  "coalesce",
+                  {std::move(proj_expr), ConstantValueExp(Value(0))});
+            }
+            ro_proj_tgts.emplace_back(item.out_name, std::move(proj_expr));
+          }
+        }
+        if (needs_ro_coalesce_proj) {
+          LE fin_agg = WithChild(expr, outer_j, std::move(ro_fin_tgts));
+          fin_agg.output_schema = Schema{};
+          const GId fin_gid =
+              b.Derive(m.Get(in_id).relations,
+                       "eager_final_agg:" + GroupIdsTag({outer_j}) +
+                           TargetListFingerprint(fin_agg.target_list),
+                       std::move(fin_agg), {in_id}, true);
+          b.Emit(MakeLE(Op::kProjection, {fin_gid}, {}, std::move(ro_proj_tgts),
+                        expr.output_schema));
+        } else {
+          b.Emit(WithChild(expr, outer_j, std::move(ro_fin_tgts)));
+        }
+      } else {
+        b.Emit(WithChild(expr, outer_j, fin_tgts));
+      }
     } else {
       b.Emit(WithChild(
           expr,
@@ -331,8 +424,8 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       eqs.emplace_back(l2r ? lc : rc, l2r ? rc : lc);
     }
     if (!eqs.empty()) {
-      try_side(j, 0, lv, lr, rr, eqs);
-      try_side(j, 1, rv, rr, lr, eqs);
+      try_side(j, 0, lv, lr, eqs);
+      try_side(j, 1, rv, rr, eqs);
     }
   };
   ForEachOp<true>(m, in_id, Op::kJoin, 2, visit_join);
