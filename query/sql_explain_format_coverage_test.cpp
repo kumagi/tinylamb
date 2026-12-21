@@ -7,7 +7,9 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,9 +18,12 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/constant_executor.hpp"
 #include "executor/executor_base.hpp"
+#include "plan/values_plan.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_engine_internal.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -263,6 +268,51 @@ TEST_F(SqlExplainFormatCoverageTest,
   EXPECT_NE(json_plan.find("\"search_incomplete\":"), std::string::npos)
       << json_plan;
   EXPECT_NE(json_plan.find("\"build_side\":"), std::string::npos) << json_plan;
+}
+
+TEST(SqlExplainEstimatedRowsTest,
+     PrefersFinitePlanExplainInfoAndFallsBackCleanly) {
+  auto render_est = [](std::optional<double> est) {
+    Plan plan = std::make_shared<DummyScanPlan>();
+    plan->SetExplainInfo({.rule_name = "dummy",
+                          .local_cost = 1.0,
+                          .cumulative_cost = 1.0,
+                          .estimated_rows = est});
+    auto exec =
+        WithPlanExplain(std::make_shared<ConstantExecutor>(Row{}), plan);
+    std::ostringstream out;
+    exec->Explain(out, 0);
+    return out.str();
+  };
+
+  const std::string rounded = render_est(42.6);
+  const std::string negative = render_est(-3.0);
+  const std::string nan_val =
+      render_est(std::numeric_limits<double>::quiet_NaN());
+  const std::string inf_val =
+      render_est(std::numeric_limits<double>::infinity());
+  const std::string huge = render_est(1e30);
+  const std::string unset = render_est(std::nullopt);
+
+  EXPECT_NE(rounded.find("Estimated rows: rows~43"), std::string::npos)
+      << rounded;
+  EXPECT_NE(rounded.find("DummyScan est_rows=43"), std::string::npos)
+      << rounded;
+  EXPECT_NE(negative.find("Estimated rows: rows~0"), std::string::npos)
+      << negative;
+  EXPECT_NE(negative.find("DummyScan est_rows=0"), std::string::npos)
+      << negative;
+  EXPECT_NE(nan_val.find("Estimated rows: rows~1"), std::string::npos)
+      << nan_val;
+  EXPECT_NE(inf_val.find("Estimated rows: rows~1"), std::string::npos)
+      << inf_val;
+  EXPECT_NE(unset.find("Estimated rows: rows~1"), std::string::npos) << unset;
+  const std::string max_str =
+      std::to_string(std::numeric_limits<size_t>::max());
+  EXPECT_NE(huge.find("Estimated rows: rows~" + max_str), std::string::npos)
+      << huge;
+  EXPECT_NE(huge.find("DummyScan est_rows=" + max_str), std::string::npos)
+      << huge;
 }
 
 }  // namespace tinylamb

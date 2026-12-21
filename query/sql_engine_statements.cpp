@@ -776,6 +776,27 @@ vector<const PlanBase*> CollectPlanExplainChildren(const PlanBase& p) {
       return out;
   }
 }
+size_t ExplainEstimatedRows(const PlanBase& p) {
+  // GroupByPlan and WrapPlan-created EmptyPlan copy their child's
+  // PlanExplainInfo outside Cascades, so keep their own EmitRowCount().
+  if (p.NodeKind() != PlanKind::kGroupBy && p.NodeKind() != PlanKind::kEmpty) {
+    const auto& est = p.ExplainInfo().estimated_rows;
+    if (est.has_value() && std::isfinite(*est)) {
+      if (*est <= 0.0) {
+        return 0;
+      }
+      // 2^digits is exact in IEEE-754 double; comparing strictly below avoids
+      // UB when converting values that round up to SIZE_MAX + 1.
+      const double limit = std::ldexp(1.0, std::numeric_limits<size_t>::digits);
+      const double rounded = std::round(*est);
+      if (rounded >= limit) {
+        return std::numeric_limits<size_t>::max();
+      }
+      return static_cast<size_t>(rounded);
+    }
+  }
+  return p.EmitRowCount();
+}
 vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
                                           bool root_rows_exact) {
   constexpr size_t kMaxDepth = 64;
@@ -800,7 +821,7 @@ vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
     PlanNodeExplain entry;
     entry.depth = f.depth;
     entry.label = Str(PlanNodeExplainLabel(p));
-    entry.est_rows = p.EmitRowCount();
+    entry.est_rows = ExplainEstimatedRows(p);
     entry.local_cost = pi.local_cost;
     entry.cumulative_cost = pi.cumulative_cost;
     if (kind == PlanKind::kProduct) {
@@ -2207,7 +2228,7 @@ Executor WithPlanExplain(Executor executor, Plan plan, vector<VT>* output_types,
       !info.cumulative_cost.has_value() && !plan->SearchIncomplete()) {
     return executor;
   }
-  const size_t rows = plan->EmitRowCount();
+  const size_t rows = ExplainEstimatedRows(*plan);
   const bool search_incomplete = plan->SearchIncomplete();
   vector<PlanNodeExplain> nodes =
       SnapshotPlanNodes(plan.get(), root_rows_exact);

@@ -10764,7 +10764,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         !exec_plan->EnforcesLimit(sel.Limit(), sel.Offset()));
   auto wrap_select_explain = [&](Executor ex) {
     if (exec_plan != plan) {
-      exec_plan->SetExplainInfo(plan->ExplainInfo());
+      PlanExplainInfo info = plan->ExplainInfo();
+      // exec_plan (e.g. SkipScanDistinctPlan) changes cardinality relative to
+      // the underlying scan plan; keep exec_plan->EmitRowCount() in EXPLAIN.
+      info.estimated_rows.reset();
+      exec_plan->SetExplainInfo(std::move(info));
       if (plan->SearchIncomplete()) {
         exec_plan->MarkSearchIncomplete();
       }
