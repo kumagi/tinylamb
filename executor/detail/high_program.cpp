@@ -6243,14 +6243,14 @@ std::string HighProgram::Explain() const {
                           : " filter_redundant R3=removed");
     else if (n.op == HighOp::kFilter && n.predicate && !n.predicate_enforced)
       out << (n.unproven_conjunct ? " R3=unproven" : " R3=no_duplicate");
-    if (const auto* top = n.TopN(); top && top->demand) out << " R7=bounded";
+    if (const auto* top = n.TopN(); top && top->demand) out << " R7b=bounded";
     if (n.prefix_stop != LambOp::PrefixStop::kNone) {
       static constexpr const char* reasons[] = {
           "",         "shared",   "region",     "zero",
           "overflow", "no_keys",  "ties",       "already_bounded",
           "width",    "residual", "unsafe_map", "barrier"};
       const auto reason = static_cast<size_t>(n.prefix_stop);
-      out << " R7=stop("
+      out << " R7b=stop("
           << (reason < std::size(reasons) ? reasons[reason] : "unknown") << ")";
     }
     out << " rows_est=";

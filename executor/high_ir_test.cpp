@@ -10029,7 +10029,7 @@ TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
     const auto code = bound.Instructions();
     ASSERT_TRUE(code[3].reduced_filter);
     ASSERT_EQ(bool(code[2].TopN()), !partial);
-    EXPECT_NE(bound.Explain().find(partial ? "R3=partial R7=stop(residual)"
+    EXPECT_NE(bound.Explain().find(partial ? "R3=partial R7b=stop(residual)"
                                            : "R3=removed"),
               std::string::npos);
 
@@ -10044,9 +10044,9 @@ TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
     EXPECT_FALSE(filter.reduced_filter);
     EXPECT_TRUE(revised.Instructions()[2].Ordering());
     EXPECT_FALSE(revised.Cardinality(2).upper_bound);
-    EXPECT_NE(revised.Explain().find("R3=no_duplicate R7=stop(residual)"),
+    EXPECT_NE(revised.Explain().find("R3=no_duplicate R7b=stop(residual)"),
               std::string::npos);
-    EXPECT_EQ(revised.Explain().find("R7=bounded"), std::string::npos);
+    EXPECT_EQ(revised.Explain().find("R7b=bounded"), std::string::npos);
     EXPECT_EQ(revised.Explain().find("R3=removed"), std::string::npos);
 
     HighProgram::Tail replaced(code.begin(), code.end());
@@ -10169,7 +10169,7 @@ TEST(HighProgramTest, SortDemandRequiresDiscardableBoundMapExpressions) {
     ASSERT_TRUE(sort && sort->TopN());
     EXPECT_EQ(sort->TopN()->limit, bounded ? 6U : 100U) << high.Explain();
     EXPECT_EQ(sort->TopN()->offset, 3U);
-    EXPECT_EQ(high.Explain().find("R7=stop(unsafe_map)") == std::string::npos,
+    EXPECT_EQ(high.Explain().find("R7b=stop(unsafe_map)") == std::string::npos,
               bounded);
     const auto* projection = FindInstruction(high, map.get());
     ASSERT_TRUE(projection);
@@ -10204,7 +10204,7 @@ TEST(HighProgramTest, SortDemandStopsAtUnsafeConsumersAndTies) {
     ASSERT_SUCCESS(program.GetStatus());
     ASSERT_TRUE(program.Instructions()[1].TopN());
     EXPECT_EQ(program.Instructions()[1].TopN()->limit, 100U);
-    EXPECT_NE(program.Explain().find("R7=stop(" + reason + ")"),
+    EXPECT_NE(program.Explain().find("R7b=stop(" + reason + ")"),
               std::string::npos)
         << program.Explain();
   };
@@ -10271,14 +10271,14 @@ TEST(HighProgramTest, SharedSortNeedsEveryReadersPrefixAndRestoresOnEdit) {
     ASSERT_TRUE(nodes[1].TopN()) << bounded.Explain();
     EXPECT_EQ(nodes[1].TopN()->limit, 3U);
     EXPECT_EQ(bounded.Cardinality(4).upper_bound, 2U);
-    EXPECT_EQ(bounded.Explain().find("R7=stop(shared)"), std::string::npos);
+    EXPECT_EQ(bounded.Explain().find("R7b=stop(shared)"), std::string::npos);
 
     LambEditor edit(HighProgram::Tail(nodes.begin(), nodes.end()));
     ASSERT_SUCCESS(edit.ReplaceOperand({4, 1}, 1));
     const auto restored = std::move(edit).Finish();
     ASSERT_SUCCESS(restored.GetStatus());
     EXPECT_TRUE(restored.Instructions()[1].Ordering());
-    EXPECT_NE(restored.Explain().find("R7=stop(shared)"), std::string::npos);
+    EXPECT_NE(restored.Explain().find("R7b=stop(shared)"), std::string::npos);
     EXPECT_EQ(restored.Cardinality(4).upper_bound, 4U);
   }
 }
@@ -10322,7 +10322,7 @@ TEST(HighProgramTest, ConcatSortDemandKeepsOffsetsAndRejectsOtherSets) {
 
   auto check = [](const HighProgram& other) {
     ASSERT_SUCCESS(other.GetStatus());
-    EXPECT_NE(other.Explain().find("R7=stop(barrier)"), std::string::npos);
+    EXPECT_NE(other.Explain().find("R7b=stop(barrier)"), std::string::npos);
     EXPECT_EQ(other.Cardinality(other.Output().producer).upper_bound, 2U);
   };
   check(ImportHigh(plan(SetOperationKind::kUnion)));
