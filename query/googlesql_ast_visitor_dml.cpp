@@ -1774,20 +1774,9 @@ Status ExpandStoredGroupingSetsOne(
   if (!stmt->UnionAll().empty() || stmt->GetSetOperationTree() != nullptr) {
     // Keep enclosing set operations (INTERSECT/EXCEPT/UNION) outside the
     // expanded grouping-set UNION ALL instead of appending branches after them.
-    const auto orig_union = stmt->UnionAll();
-    const auto orig_kinds = stmt->SetOperationKinds();
-    const auto orig_matches = stmt->Matches();
-    const auto orig_tree = stmt->GetSetOperationTree();
-    const bool orig_union_distinct = stmt->UnionDistinct();
-    const bool orig_union_by_name = stmt->UnionByName();
-    const bool orig_explicit_matches = stmt->HasExplicitMatches();
-    const auto orig_order = stmt->OrderBy();
-    const bool orig_has_limit = stmt->HasLimit();
-    const size_t orig_limit = stmt->Limit();
-    const size_t orig_offset = stmt->Offset();
-    const bool orig_with_ties = stmt->WithTies();
     auto head = std::make_shared<SelectStatement>(*stmt);
     head->ClearUnionAll();
+    head->SetSetOperationTree(nullptr);
     head->ClearUnionDistinct();
     head->SetExplicitMatches(false);
     head->SetOrderBy({});
@@ -1795,34 +1784,53 @@ Status ExpandStoredGroupingSetsOne(
     head->SetOffset(0);
     head->SetWithTies(false);
     RETURN_IF_FAIL(ExpandStoredGroupingSetsOne(head.get()));
-    stmt->ClearGroupingSets();
-    stmt->SetSelectList(
+
+    // Build a fresh wrapper so no stale head fields (qualify_, distinct_,
+    // distinct_on_, group_by_ordinals_, from_clause_, aliases_, as_struct_)
+    // leak onto the enclosing set-operation carrier.
+    SelectStatement wrapper;
+    wrapper.SetSelectList(
         {NamedExpression("*", ColumnValueExp(ColumnName("*")))});
-    stmt->SetSources(
-        {SelectSource("", "__tinylamb_gset_head", std::move(head))});
-    stmt->SetWhereClause(nullptr);
-    stmt->SetGroupBy({});
-    stmt->SetGroupAll(false);
-    stmt->SetGroupByAll(false);
-    stmt->SetHaving(nullptr);
-    stmt->SetOrderBy(orig_order);
-    stmt->SetLimit(orig_has_limit ? std::optional<size_t>(orig_limit)
-                                  : std::nullopt);
-    stmt->SetOffset(orig_offset);
-    stmt->SetWithTies(orig_with_ties);
-    stmt->ClearUnionAll();
-    stmt->ClearUnionDistinct();
-    if (orig_union_distinct) {
-      stmt->MarkUnionDistinct(orig_union_by_name);
+    wrapper.SetSources({SelectSource("", "__tinylamb_gset_head", head)});
+    for (const string& wn : stmt->WithQueryOrder()) {
+      const auto it = stmt->WithQueries().find(wn);
+      if (it == stmt->WithQueries().end() || !it->second) {
+        continue;
+      }
+      if (stmt->IsRecursiveWith(wn)) {
+        wrapper.AddRecursiveWithQuery(wn, it->second);
+        if (const auto* spec = stmt->RecursiveDepthOf(wn)) {
+          wrapper.SetRecursiveDepth(wn, *spec);
+        }
+      } else {
+        wrapper.AddWithQuery(wn, it->second);
+      }
     }
-    stmt->SetExplicitMatches(orig_explicit_matches);
+    wrapper.SetOrderBy(stmt->OrderBy());
+    wrapper.SetLimit(stmt->HasLimit() ? std::optional<size_t>(stmt->Limit())
+                                      : std::nullopt);
+    wrapper.SetOffset(stmt->Offset());
+    wrapper.SetWithTies(stmt->WithTies());
+    if (stmt->UnionDistinct()) {
+      wrapper.MarkUnionDistinct(stmt->UnionByName());
+    }
+    wrapper.SetExplicitMatches(stmt->HasExplicitMatches());
+    const auto& orig_union = stmt->UnionAll();
+    const auto& orig_kinds = stmt->SetOperationKinds();
+    const auto& orig_matches = stmt->Matches();
     for (size_t i = 0; i < orig_union.size(); ++i) {
-      stmt->AddSetOperation(
+      wrapper.AddSetOperation(
           i < orig_kinds.size() ? orig_kinds[i] : SetOperationKind::kUnionAll,
           orig_union[i],
           i < orig_matches.size() ? orig_matches[i] : SetOperationMatch{});
     }
-    stmt->SetSetOperationTree(orig_tree);
+    if (const auto& orig_tree = stmt->GetSetOperationTree()) {
+      auto new_tree = std::make_shared<SetOperationTree>(*orig_tree);
+      new_tree->first = head;
+      new_tree->grouped = true;
+      wrapper.SetSetOperationTree(std::move(new_tree));
+    }
+    *stmt = std::move(wrapper);
     return Status::kSuccess;
   }
   const ExprVec keys = stmt->GroupingSetKeys();

@@ -687,6 +687,12 @@ TEST_F(SqlGroupingSetsTest, GroupingSetsWithSetOperationsPreservePrecedence) {
   ASSERT_EQ(inter.size(), 1U);
   EXPECT_EQ(inter[0][0], Value(int64_t{1}));
 
+  const auto inter_rhs =
+      Run("SELECT 1 INTERSECT DISTINCT "
+          "SELECT a FROM g GROUP BY GROUPING SETS ((a), ())");
+  ASSERT_EQ(inter_rhs.size(), 1U);
+  EXPECT_EQ(inter_rhs[0][0], Value(int64_t{1}));
+
   const auto exc =
       Run("SELECT a FROM g GROUP BY GROUPING SETS ((a), ()) "
           "EXCEPT DISTINCT SELECT 1 ORDER BY a NULLS LAST");
