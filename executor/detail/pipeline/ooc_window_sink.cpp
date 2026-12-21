@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -2559,7 +2560,14 @@ class SpilledExtrema {
       ASSIGN_OR_RETURN(SpillSegmentId, id, store_->AllocateSegment());
       id_ = id;
     }
-    return Push(v.IsNull() ? std::nullopt : std::optional(v.value.int_value));
+    if (v.IsNull()) {
+      return Push(false, false, 0);
+    }
+    if (type_ == VT::kDouble) {
+      return Push(true, std::isnan(v.value.double_value),
+                  std::bit_cast<int64_t>(v.value.double_value));
+    }
+    return Push(true, false, v.value.int_value);
   }
 
   Status Finish(uint64_t count) {
@@ -2568,9 +2576,9 @@ class SpilledExtrema {
     for (uint64_t blocks = Blocks(count); blocks > 1; blocks = Blocks(blocks)) {
       for (uint64_t i = 0; i < blocks; ++i) {
         if ((i & 63U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
-        std::optional<int64_t> summary;
+        ExtremaResult summary;
         RETURN_IF_FAIL(Fold(start + i, 0, 64, summary));
-        RETURN_IF_FAIL(Push(summary));
+        RETURN_IF_FAIL(Push(summary.has, summary.is_nan, summary.word));
       }
       RETURN_IF_FAIL(Flush());
       start += blocks;
@@ -2582,20 +2590,68 @@ class SpilledExtrema {
   StatusOr<Value> Query(uint64_t lo, uint64_t stop, uint64_t first,
                         uint64_t after, uint64_t row, WFE exclusion) {
     if (stop > rows_ || lo > stop) return Status::kCorrupt;
-    std::optional<int64_t> result;
+    ExtremaResult result;
     for (auto [begin, end] : relational_detail::WindowFramePieces(
              lo, stop, first, after, row, exclusion))
       RETURN_IF_FAIL(FoldRange(begin, end, result));
-    if (!result) return Value();
-    if (type_ == VT::kDate) return Value::DateFromDays(*result);
-    if (type_ == VT::kTime) return Value::TimeFromNanos(*result);
-    return Value(*result);
+    if (!result.has) return Value();
+    if (type_ == VT::kDouble) return Value(std::bit_cast<double>(result.word));
+    if (type_ == VT::kDate) return Value::DateFromDays(result.word);
+    if (type_ == VT::kTime) return Value::TimeFromNanos(result.word);
+    return Value(result.word);
   }
 
  private:
-  Status FoldRange(uint64_t lo, uint64_t hi, std::optional<int64_t>& result) {
+  struct ExtremaResult {
+    bool has{false};
+    bool is_nan{false};
+    int64_t word{0};
+  };
+  struct Block {
+    uint64_t valid{};
+    uint64_t is_nan{};
+    std::array<int64_t, 64> words{};
+  };
+  struct RightEdge {
+    uint64_t block{};
+    size_t hi{};
+  };
+
+  void MergeWord(bool val_is_nan, int64_t val_word,
+                 ExtremaResult* dst) const noexcept {
+    if (val_is_nan) {
+      dst->has = true;
+      dst->is_nan = true;
+      dst->word = val_word;
+      return;
+    }
+    if (dst->is_nan) {
+      return;
+    }
+    if (!dst->has) {
+      dst->has = true;
+      dst->word = val_word;
+      return;
+    }
+    bool take = false;
+    if (type_ == VT::kDouble) {
+      const double v = std::bit_cast<double>(val_word);
+      const double cur = std::bit_cast<double>(dst->word);
+      take = minimum_ ? (v < cur) : (v > cur);
+    } else {
+      take = minimum_ ? (val_word < dst->word) : (val_word > dst->word);
+    }
+    if (take) {
+      dst->word = val_word;
+    }
+  }
+
+  Status FoldRange(uint64_t lo, uint64_t hi, ExtremaResult& result) {
     uint64_t start = 0, width = rows_;
-    // Fold partial edges here and whole blocks at the parent level.
+    std::array<RightEdge, 16> right_edges{};
+    size_t right_count = 0;
+    // Fold left partial edges, then the top block, then right edges in
+    // ascending order so DOUBLE -0.0/+0.0 and NaN match left-to-right scan.
     while (lo < hi) {
       if (lo % 64) {
         const uint64_t end = std::min(hi, lo + 64 - lo % 64);
@@ -2605,7 +2661,8 @@ class SpilledExtrema {
       }
       if (lo == hi) break;
       if (hi % 64) {
-        RETURN_IF_FAIL(Fold(start + hi / 64, 0, hi % 64, result));
+        if (right_count >= right_edges.size()) return Status::kCorrupt;
+        right_edges[right_count++] = RightEdge{start + hi / 64, hi % 64};
         hi -= hi % 64;
       }
       if (lo == hi) break;
@@ -2618,18 +2675,19 @@ class SpilledExtrema {
       lo /= 64;
       hi /= 64;
     }
+    for (size_t i = right_count; i-- > 0;) {
+      RETURN_IF_FAIL(Fold(right_edges[i].block, 0, right_edges[i].hi, result));
+    }
     return Status::kSuccess;
   }
 
-  struct Block {
-    uint64_t valid{};
-    std::array<int64_t, 64> words{};
-  };
   static uint64_t Blocks(uint64_t n) { return n / 64 + (n % 64 != 0); }
-  Status Push(std::optional<int64_t> value) {
-    if (value) {
-      pending_.valid |= uint64_t{1} << filled_;
-      pending_.words[filled_] = *value;
+  Status Push(bool valid, bool is_nan, int64_t word) {
+    if (valid) {
+      const uint64_t bit = uint64_t{1} << filled_;
+      pending_.valid |= bit;
+      if (is_nan) pending_.is_nan |= bit;
+      pending_.words[filled_] = word;
     }
     if (++filled_ == 64) return Flush();
     return Status::kSuccess;
@@ -2642,8 +2700,7 @@ class SpilledExtrema {
     }
     return Status::kSuccess;
   }
-  Status Fold(uint64_t block, size_t lo, size_t hi,
-              std::optional<int64_t>& result) {
+  Status Fold(uint64_t block, size_t lo, size_t hi, ExtremaResult& result) {
     if (block > (UINT64_MAX - sizeof(Block)) / sizeof(Block))
       return Status::kTooBigData;
     if (cached_ != block) {
@@ -2653,9 +2710,9 @@ class SpilledExtrema {
       cached_ = block;
     }
     for (size_t i = lo; i < hi; ++i) {
-      if (!(input_.valid & (uint64_t{1} << i))) continue;
-      const auto v = input_.words[i];
-      if (!result || (minimum_ ? v < *result : v > *result)) result = v;
+      const uint64_t bit = uint64_t{1} << i;
+      if (!(input_.valid & bit)) continue;
+      MergeWord((input_.is_nan & bit) != 0, input_.words[i], &result);
     }
     return Status::kSuccess;
   }
@@ -2668,6 +2725,76 @@ class SpilledExtrema {
   size_t filled_{};
   Block pending_, input_;
 };
+
+// G6-trait kernel selection for spilled window evaluation. ExactF64Sum
+// (DOUBLE SUM/AVG) never sets `can_subtract` without special-value counts,
+// and EXCLUDE frames avoid invertible subtraction completely.
+enum class SpilledWindowKernel : uint8_t {
+  kConstantWhole,
+  kConstantCollection,
+  kApproxQuantiles,
+  kPrefixCumulative,
+  kSuffixInvertible,
+  kSuffixCollection,
+  kDynamicNthRows,
+  kSlidingRows,
+  kRangeOrGroups,
+  kUnsupported,
+};
+
+struct WindowKernelTraits {
+  bool is_whole_partition{false};
+  bool is_prefix{false};
+  bool is_suffix{false};
+  bool has_frame{false};
+  WFU frame_unit{WFU::kDefault};
+  bool exclusion_none{true};
+  bool distinct{false};
+  bool dynamic_nth{false};
+  bool streaming_supported{false};
+  bool collection_agg{false};
+  bool is_approx_quantiles{false};
+  bool can_subtract{false};
+  bool frame_always_empty{false};
+};
+
+SpilledWindowKernel SelectSpilledWindowKernel(const WindowKernelTraits& t) {
+  if (t.is_whole_partition && t.exclusion_none && !t.distinct &&
+      t.streaming_supported && !t.dynamic_nth) {
+    return SpilledWindowKernel::kConstantWhole;
+  }
+  if (t.is_whole_partition && t.exclusion_none && t.collection_agg) {
+    return SpilledWindowKernel::kConstantCollection;
+  }
+  if (t.is_whole_partition && t.exclusion_none && t.is_approx_quantiles) {
+    return SpilledWindowKernel::kApproxQuantiles;
+  }
+  if (t.is_prefix && t.exclusion_none &&
+      ((!t.distinct && t.streaming_supported && !t.dynamic_nth) ||
+       t.collection_agg)) {
+    return SpilledWindowKernel::kPrefixCumulative;
+  }
+  if (t.is_suffix && t.exclusion_none) {
+    if (t.frame_unit == WFU::kRows && t.can_subtract) {
+      return SpilledWindowKernel::kSuffixInvertible;
+    }
+    if (t.collection_agg) {
+      return SpilledWindowKernel::kSuffixCollection;
+    }
+  }
+  if (t.dynamic_nth && ((!t.has_frame && t.is_whole_partition) ||
+                        (t.has_frame && t.frame_unit == WFU::kRows))) {
+    return SpilledWindowKernel::kDynamicNthRows;
+  }
+  if (t.has_frame && t.frame_unit == WFU::kRows && !t.frame_always_empty) {
+    return SpilledWindowKernel::kSlidingRows;
+  }
+  if (!t.has_frame || t.frame_unit == WFU::kRange ||
+      t.frame_unit == WFU::kGroups) {
+    return SpilledWindowKernel::kRangeOrGroups;
+  }
+  return SpilledWindowKernel::kUnsupported;
+}
 
 // Streaming evaluation over ONE single spilled, already-sorted partition
 // segment `seg_id` of `total_rows` rows. Evaluates one
@@ -2799,7 +2926,16 @@ class SkewCallStream {
         !call_.distinct && StreamingWindowAggState::SupportsStreaming(call_) &&
         !dynamic_nth;
     const bool use_collection_prefix = IsCollectionWindowAgg(call_);
-    if ((is_default_range_prefix || is_explicit_unbounded_start) && no_excl &&
+    const bool is_prefix =
+        is_default_range_prefix || is_explicit_unbounded_start;
+    const bool is_suffix =
+        call_.has_frame && call_.frame_end.type == WFB::kUnboundedFollowing;
+    const bool frame_always_empty =
+        call_.has_frame &&
+        (call_.frame_start.type == WFB::kUnboundedFollowing ||
+         call_.frame_end.type == WFB::kUnboundedPreceding);
+
+    if (is_prefix && no_excl &&
         (use_streaming_prefix || use_collection_prefix)) {
       ASSIGN_OR_RETURN(
           bool, handled_prefix,
@@ -2815,22 +2951,37 @@ class SkewCallStream {
       ASSIGN_OR_RETURN(bool, invertible, CanSubtract());
       can_subtract_ = invertible;
     }
-    if (call_.has_frame && call_.frame_end.type == WFB::kUnboundedFollowing &&
-        no_excl) {
+    WindowKernelTraits traits{
+        .is_whole_partition = is_whole_partition,
+        .is_prefix = false,  // already attempted above
+        .is_suffix = is_suffix,
+        .has_frame = call_.has_frame,
+        .frame_unit = call_.frame_unit,
+        .exclusion_none = no_excl,
+        .distinct = call_.distinct,
+        .dynamic_nth = dynamic_nth,
+        .streaming_supported =
+            StreamingWindowAggState::SupportsStreaming(call_),
+        .collection_agg = use_collection_prefix,
+        .is_approx_quantiles = (fn == "APPROX_QUANTILES"),
+        .can_subtract = can_subtract_,
+        .frame_always_empty = frame_always_empty,
+    };
+    const SpilledWindowKernel kernel = SelectSpilledWindowKernel(traits);
+    if (kernel == SpilledWindowKernel::kSuffixInvertible ||
+        kernel == SpilledWindowKernel::kSuffixCollection) {
       ASSIGN_OR_RETURN(bool, handled_suffix, InitSuffixMode());
       if (handled_suffix) {
         return Status::kSuccess;
       }
     }
 
-    if (dynamic_nth && ((!call_.has_frame && is_whole_partition) ||
-                        (call_.has_frame && call_.frame_unit == WFU::kRows))) {
+    if (kernel == SpilledWindowKernel::kDynamicNthRows) {
       if (is_whole_partition) {
         sliding_start_delta_ = std::numeric_limits<int64_t>::min() / 2;
         sliding_end_delta_ = std::numeric_limits<int64_t>::max() / 2;
       } else {
-        if (call_.frame_start.type == WFB::kUnboundedFollowing ||
-            call_.frame_end.type == WFB::kUnboundedPreceding) {
+        if (frame_always_empty) {
           return SetConstant(Value());
         }
         ASSIGN_OR_RETURN(int64_t, sd, ParseRowsDelta(call_.frame_start, true));
@@ -2844,9 +2995,7 @@ class SkewCallStream {
       return Status::kSuccess;
     }
 
-    if (call_.has_frame && call_.frame_unit == WFU::kRows &&
-        call_.frame_start.type != WFB::kUnboundedFollowing &&
-        call_.frame_end.type != WFB::kUnboundedPreceding) {
+    if (kernel == SpilledWindowKernel::kSlidingRows) {
       ASSIGN_OR_RETURN(int64_t, sd, ParseRowsDelta(call_.frame_start, true));
       ASSIGN_OR_RETURN(int64_t, ed, ParseRowsDelta(call_.frame_end, false));
       sliding_start_delta_ = sd;
@@ -2860,8 +3009,9 @@ class SkewCallStream {
       }
     }
 
-    if (!call_.has_frame || call_.frame_unit == WFU::kRange ||
-        call_.frame_unit == WFU::kGroups) {
+    if (kernel == SpilledWindowKernel::kRangeOrGroups ||
+        (!call_.has_frame || call_.frame_unit == WFU::kRange ||
+         call_.frame_unit == WFU::kGroups)) {
       ASSIGN_OR_RETURN(bool, ok, InitRangeOrGroupsMode(dynamic_nth));
       if (ok) {
         return Status::kSuccess;
@@ -3235,7 +3385,8 @@ class SkewCallStream {
     const auto& column = input_schema_.GetColumn(static_cast<size_t>(slot));
     const auto type = column.Type();
     if ((type != VT::kInt64 &&
-         !(extrema && (type == VT::kDate || type == VT::kTime))) ||
+         !(extrema &&
+           (type == VT::kDate || type == VT::kTime || type == VT::kDouble))) ||
         column.IsUnsigned() || column.IsBool())
       return false;
 
@@ -7891,18 +8042,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         }
 
         // Accumulator state for COUNT/SUM/AVG/MIN/MAX.
-        int64_t cnt = 0;
-        platform::Int128 sum_i = 0;
-        ExactF64Sum sum_d;
-        int64_t ext_i = 0;
-        double ext_d = 0.0;
-        bool has_val = false;
-        auto step_row = [&](size_t pos) -> bool {
+        struct CallAgg {
+          int64_t cnt{0};
+          platform::Int128 sum_i{0};
+          ExactF64Sum sum_d;
+          int64_t ext_i{0};
+          double ext_d{0.0};
+          bool has_val{false};
+          bool has_nan{false};
+        };
+        CallAgg acc;
+        auto step_row = [&](size_t pos) -> StatusOr<bool> {
           switch (call.kind) {
             case TupleWinKind::kCountCol: {
               const uint8_t* rp = row_ptrs[order[pos]];
               if (!ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
-                ++cnt;
+                ++acc.cnt;
               }
               return true;
             }
@@ -7910,9 +8065,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             case TupleWinKind::kAvgInt: {
               int64_t v = 0;
               if (read_int(pos, &v)) {
-                sum_i += v;
-                ++cnt;
-                has_val = true;
+                acc.sum_i += v;
+                ++acc.cnt;
+                acc.has_val = true;
               }
               return true;
             }
@@ -7920,18 +8075,21 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             case TupleWinKind::kAvgDouble: {
               double v = 0.0;
               if (read_dbl(pos, &v)) {
-                sum_d.Add(v);
-                ++cnt;
-                has_val = true;
+                if (!ExactF64Sum::TryAddBits(&acc.sum_d,
+                                             std::bit_cast<uint64_t>(v), 1)) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                ++acc.cnt;
+                acc.has_val = true;
               }
               return true;
             }
             case TupleWinKind::kMinInt: {
               int64_t v = 0;
               if (read_int(pos, &v)) {
-                if (!has_val || v < ext_i) {
-                  ext_i = v;
-                  has_val = true;
+                if (!acc.has_val || v < acc.ext_i) {
+                  acc.ext_i = v;
+                  acc.has_val = true;
                 }
               }
               return true;
@@ -7939,9 +8097,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             case TupleWinKind::kMaxInt: {
               int64_t v = 0;
               if (read_int(pos, &v)) {
-                if (!has_val || v > ext_i) {
-                  ext_i = v;
-                  has_val = true;
+                if (!acc.has_val || v > acc.ext_i) {
+                  acc.ext_i = v;
+                  acc.has_val = true;
                 }
               }
               return true;
@@ -7950,11 +8108,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               double v = 0.0;
               if (read_dbl(pos, &v)) {
                 if (std::isnan(v)) {
+                  acc.has_nan = true;
                   return false;
                 }
-                if (!has_val || v < ext_d) {
-                  ext_d = v;
-                  has_val = true;
+                if (!acc.has_val || v < acc.ext_d) {
+                  acc.ext_d = v;
+                  acc.has_val = true;
                 }
               }
               return true;
@@ -7963,11 +8122,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               double v = 0.0;
               if (read_dbl(pos, &v)) {
                 if (std::isnan(v)) {
+                  acc.has_nan = true;
                   return false;
                 }
-                if (!has_val || v > ext_d) {
-                  ext_d = v;
-                  has_val = true;
+                if (!acc.has_val || v > acc.ext_d) {
+                  acc.ext_d = v;
+                  acc.has_val = true;
                 }
               }
               return true;
@@ -7980,38 +8140,38 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           switch (call.kind) {
             case TupleWinKind::kCountCol:
               for (size_t j = lo; j < hi; ++j) {
-                ob.ints[order[j]] = cnt;
+                ob.ints[order[j]] = acc.cnt;
                 ob.nulls[order[j]] = 0;
               }
               return true;
             case TupleWinKind::kSumInt:
-              if (!has_val) {
+              if (!acc.has_val) {
                 return true;
               }
-              if (sum_i < std::numeric_limits<int64_t>::min() ||
-                  sum_i > std::numeric_limits<int64_t>::max()) {
+              if (acc.sum_i < std::numeric_limits<int64_t>::min() ||
+                  acc.sum_i > std::numeric_limits<int64_t>::max()) {
                 return false;
               }
               for (size_t j = lo; j < hi; ++j) {
-                ob.ints[order[j]] = static_cast<int64_t>(sum_i);
+                ob.ints[order[j]] = static_cast<int64_t>(acc.sum_i);
                 ob.nulls[order[j]] = 0;
               }
               return true;
             case TupleWinKind::kSumDouble:
-              if (!has_val) {
+              if (!acc.has_val) {
                 return true;
               }
               for (size_t j = lo; j < hi; ++j) {
-                ob.dbls[order[j]] = sum_d.Round();
+                ob.dbls[order[j]] = acc.sum_d.Round();
                 ob.nulls[order[j]] = 0;
               }
               return true;
             case TupleWinKind::kAvgInt: {
-              if (cnt == 0) {
+              if (acc.cnt == 0) {
                 return true;
               }
               const double avg =
-                  relational_detail::FinalizeInt128Avg(sum_i, cnt);
+                  relational_detail::FinalizeInt128Avg(acc.sum_i, acc.cnt);
               for (size_t j = lo; j < hi; ++j) {
                 ob.dbls[order[j]] = avg;
                 ob.nulls[order[j]] = 0;
@@ -8019,31 +8179,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             case TupleWinKind::kAvgDouble:
-              if (cnt == 0) {
+              if (acc.cnt == 0) {
                 return true;
               }
               for (size_t j = lo; j < hi; ++j) {
-                ob.dbls[order[j]] = sum_d.Round() / static_cast<double>(cnt);
+                ob.dbls[order[j]] =
+                    acc.sum_d.Round() / static_cast<double>(acc.cnt);
                 ob.nulls[order[j]] = 0;
               }
               return true;
             case TupleWinKind::kMinInt:
             case TupleWinKind::kMaxInt:
-              if (!has_val) {
+              if (!acc.has_val) {
                 return true;
               }
               for (size_t j = lo; j < hi; ++j) {
-                ob.ints[order[j]] = ext_i;
+                ob.ints[order[j]] = acc.ext_i;
                 ob.nulls[order[j]] = 0;
               }
               return true;
             case TupleWinKind::kMinDouble:
             case TupleWinKind::kMaxDouble:
-              if (!has_val) {
+              if (!acc.has_val) {
                 return true;
               }
               for (size_t j = lo; j < hi; ++j) {
-                ob.dbls[order[j]] = ext_d;
+                ob.dbls[order[j]] = acc.ext_d;
                 ob.nulls[order[j]] = 0;
               }
               return true;
@@ -8054,7 +8215,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
         if (call.frame == TupleFrameKind::kWholePartition) {
           for (size_t i = p_start; i < p_end; ++i) {
-            if (!step_row(i)) {
+            ASSIGN_OR_RETURN(bool, ok, step_row(i));
+            if (!ok) {
               return false;
             }
           }
@@ -8063,7 +8225,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           }
         } else if (call.frame == TupleFrameKind::kRowsUnboundedToCurrent) {
           for (size_t i = p_start; i < p_end; ++i) {
-            if (!step_row(i) || !emit_range(i, i + 1)) {
+            ASSIGN_OR_RETURN(bool, ok, step_row(i));
+            if (!ok || !emit_range(i, i + 1)) {
               return false;
             }
           }
@@ -8075,7 +8238,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               ++peer_end;
             }
             for (size_t j = pos; j < peer_end; ++j) {
-              if (!step_row(j)) {
+              ASSIGN_OR_RETURN(bool, ok, step_row(j));
+              if (!ok) {
                 return false;
               }
             }
@@ -8092,16 +8256,470 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     return true;
   };
   uint64_t part_count = 0;
-  const size_t workers = (!single || split)
-                             ? ParallelWorkerCount(std::min(
-                                   ctx->permitted_dop,
-                                   std::max<size_t>(1, n / kDefaultVectorSize)))
-                             : 1;
+  const size_t workers = ParallelWorkerCount(std::min(
+      ctx->permitted_dop, std::max<size_t>(1, n / kDefaultVectorSize)));
+  auto run_single_huge_parallel = [&]() -> StatusOr<bool> {
+    struct CallAgg {
+      int64_t cnt{0};
+      platform::Int128 sum_i{0};
+      ExactF64Sum sum_d;
+      int64_t ext_i{0};
+      double ext_d{0.0};
+      bool has_val{false};
+      bool has_nan{false};
+    };
+    struct ChunkRange {
+      size_t start{0};
+      size_t end{0};
+      size_t peer_groups{0};
+      size_t preceding_rows{0};
+      size_t preceding_groups{0};
+      StatusOr<bool> result{false};
+      std::vector<CallAgg> summary;
+      std::vector<CallAgg> prefix;
+    };
+    auto step_agg = [&](const TupleWinCall& call, size_t col_off, size_t pos,
+                        CallAgg* acc) -> StatusOr<bool> {
+      const uint8_t* rp = row_ptrs[order[pos]];
+      if (ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
+        return true;
+      }
+      switch (call.kind) {
+        case TupleWinKind::kCountCol:
+          ++acc->cnt;
+          return true;
+        case TupleWinKind::kSumInt:
+        case TupleWinKind::kAvgInt: {
+          int64_t v = 0;
+          std::memcpy(&v, rp + col_off, sizeof(int64_t));
+          acc->sum_i += v;
+          ++acc->cnt;
+          acc->has_val = true;
+          return true;
+        }
+        case TupleWinKind::kSumDouble:
+        case TupleWinKind::kAvgDouble: {
+          double v = 0.0;
+          std::memcpy(&v, rp + col_off, sizeof(double));
+          if (!ExactF64Sum::TryAddBits(&acc->sum_d, std::bit_cast<uint64_t>(v),
+                                       1)) {
+            return Status::kMemoryLimitExceeded;
+          }
+          ++acc->cnt;
+          acc->has_val = true;
+          return true;
+        }
+        case TupleWinKind::kMinInt:
+        case TupleWinKind::kMaxInt: {
+          int64_t v = 0;
+          std::memcpy(&v, rp + col_off, sizeof(int64_t));
+          if (!acc->has_val ||
+              (call.kind == TupleWinKind::kMinInt ? (v < acc->ext_i)
+                                                  : (v > acc->ext_i))) {
+            acc->ext_i = v;
+            acc->has_val = true;
+          }
+          return true;
+        }
+        case TupleWinKind::kMinDouble:
+        case TupleWinKind::kMaxDouble: {
+          double v = 0.0;
+          std::memcpy(&v, rp + col_off, sizeof(double));
+          if (std::isnan(v)) {
+            acc->has_nan = true;
+            return false;
+          }
+          if (!acc->has_val ||
+              (call.kind == TupleWinKind::kMinDouble ? (v < acc->ext_d)
+                                                     : (v > acc->ext_d))) {
+            acc->ext_d = v;
+            acc->has_val = true;
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    };
+    auto merge_agg = [](TupleWinKind kind, CallAgg* dst,
+                        const CallAgg& src) -> Status {
+      switch (kind) {
+        case TupleWinKind::kCountCol:
+          dst->cnt += src.cnt;
+          return Status::kSuccess;
+        case TupleWinKind::kSumInt:
+        case TupleWinKind::kAvgInt:
+          dst->sum_i += src.sum_i;
+          dst->cnt += src.cnt;
+          dst->has_val |= src.has_val;
+          return Status::kSuccess;
+        case TupleWinKind::kSumDouble:
+        case TupleWinKind::kAvgDouble:
+          try {
+            dst->sum_d.Merge(src.sum_d);
+          } catch (const std::bad_alloc&) {
+            return Status::kMemoryLimitExceeded;
+          }
+          dst->cnt += src.cnt;
+          dst->has_val |= src.has_val;
+          return Status::kSuccess;
+        case TupleWinKind::kMinInt:
+        case TupleWinKind::kMaxInt:
+          if (src.has_val &&
+              (!dst->has_val ||
+               (kind == TupleWinKind::kMinInt ? (src.ext_i < dst->ext_i)
+                                              : (src.ext_i > dst->ext_i)))) {
+            dst->ext_i = src.ext_i;
+            dst->has_val = true;
+          }
+          return Status::kSuccess;
+        case TupleWinKind::kMinDouble:
+        case TupleWinKind::kMaxDouble:
+          if (src.has_nan) {
+            dst->has_nan = true;
+          }
+          if (src.has_val &&
+              (!dst->has_val ||
+               (kind == TupleWinKind::kMinDouble ? (src.ext_d < dst->ext_d)
+                                                 : (src.ext_d > dst->ext_d)))) {
+            dst->ext_d = src.ext_d;
+            dst->has_val = true;
+          }
+          return Status::kSuccess;
+        default:
+          return Status::kSuccess;
+      }
+    };
+    auto emit_agg = [&](const TupleWinCall& call, OutBuffer& ob,
+                        const CallAgg& acc, size_t lo,
+                        size_t hi) noexcept -> bool {
+      switch (call.kind) {
+        case TupleWinKind::kCountCol:
+          for (size_t j = lo; j < hi; ++j) {
+            ob.ints[order[j]] = acc.cnt;
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        case TupleWinKind::kSumInt:
+          if (!acc.has_val) {
+            return true;
+          }
+          if (acc.sum_i < std::numeric_limits<int64_t>::min() ||
+              acc.sum_i > std::numeric_limits<int64_t>::max()) {
+            return false;
+          }
+          for (size_t j = lo; j < hi; ++j) {
+            ob.ints[order[j]] = static_cast<int64_t>(acc.sum_i);
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        case TupleWinKind::kSumDouble:
+          if (!acc.has_val) {
+            return true;
+          }
+          for (size_t j = lo; j < hi; ++j) {
+            ob.dbls[order[j]] = acc.sum_d.Round();
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        case TupleWinKind::kAvgInt: {
+          if (acc.cnt == 0) {
+            return true;
+          }
+          const double avg =
+              relational_detail::FinalizeInt128Avg(acc.sum_i, acc.cnt);
+          for (size_t j = lo; j < hi; ++j) {
+            ob.dbls[order[j]] = avg;
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        }
+        case TupleWinKind::kAvgDouble:
+          if (acc.cnt == 0) {
+            return true;
+          }
+          for (size_t j = lo; j < hi; ++j) {
+            ob.dbls[order[j]] =
+                acc.sum_d.Round() / static_cast<double>(acc.cnt);
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        case TupleWinKind::kMinInt:
+        case TupleWinKind::kMaxInt:
+          if (!acc.has_val) {
+            return true;
+          }
+          for (size_t j = lo; j < hi; ++j) {
+            ob.ints[order[j]] = acc.ext_i;
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        case TupleWinKind::kMinDouble:
+        case TupleWinKind::kMaxDouble:
+          if (!acc.has_val) {
+            return true;
+          }
+          for (size_t j = lo; j < hi; ++j) {
+            ob.dbls[order[j]] = acc.ext_d;
+            ob.nulls[order[j]] = 0;
+          }
+          return true;
+        default:
+          return false;
+      }
+    };
+    auto is_ordinal_call = [](const TupleWinCall& c) noexcept {
+      return c.kind == TupleWinKind::kRowNumber ||
+             c.kind == TupleWinKind::kRank ||
+             c.kind == TupleWinKind::kDenseRank ||
+             c.kind == TupleWinKind::kCountStar;
+    };
+
+    const bool needs_peer_alignment =
+        std::ranges::any_of(calls, [](const auto& c) {
+          return c.frame == TupleFrameKind::kRangeUnboundedToCurrent ||
+                 c.kind == TupleWinKind::kRank ||
+                 c.kind == TupleWinKind::kDenseRank;
+        });
+    std::vector<ChunkRange> chunks;
+    chunks.reserve(workers);
+    size_t prev_end = 0;
+    for (size_t i = 0; i < workers && prev_end < n; ++i) {
+      size_t target = (i + 1 == workers) ? n
+                                         : (n / workers) * (i + 1) +
+                                               std::min(i + 1, n % workers);
+      if (target <= prev_end) {
+        continue;
+      }
+      if (needs_peer_alignment) {
+        while (target < n && same_peer(target - 1, target)) {
+          if ((target & 4095U) == 0) {
+            RETURN_IF_FAIL(ctx->CheckCancelled());
+          }
+          ++target;
+        }
+      }
+      ChunkRange chunk;
+      chunk.start = prev_end;
+      chunk.end = target;
+      chunks.push_back(std::move(chunk));
+      prev_end = target;
+    }
+    const size_t nchunks = chunks.size();
+    const size_t per_chunk =
+        sizeof(ChunkRange) + 2 * calls.size() * sizeof(CallAgg);
+    const bool has_budget =
+        nchunks > 1 && nchunks <= SIZE_MAX / per_chunk &&
+        !WillAddExceed(buffered_bytes_,
+                       scratch_bytes + result_bytes + nchunks * per_chunk,
+                       budget_bytes_) &&
+        scratch.Reserve(nchunks * per_chunk);
+    if (!has_budget) {
+      Range range;
+      ASSIGN_OR_RETURN(bool, ok, evaluate(0, n, range));
+      part_count = range.count;
+      return ok;
+    }
+    const ScopeExit release_summary(
+        [&]() noexcept { scratch.Release(nchunks * per_chunk); });
+
+    for (auto& ch : chunks) {
+      ch.summary.resize(calls.size());
+      ch.prefix.resize(calls.size());
+    }
+
+    // Phase 1: summarize each peer-aligned chunk in parallel.
+    RETURN_IF_FAIL(RunParallelTasks(nchunks, [&](size_t ci) {
+      ChunkRange& ch = chunks[ci];
+      ch.result = [&]() -> StatusOr<bool> {
+        if (needs_peer_alignment) {
+          for (size_t pos = ch.start; pos < ch.end; ++pos) {
+            if ((pos & 4095U) == 0) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+            }
+            if (pos == ch.start || !same_peer(pos - 1, pos)) {
+              ++ch.peer_groups;
+            }
+          }
+        }
+        for (size_t wi = 0; wi < calls.size(); ++wi) {
+          const TupleWinCall& call = calls[wi];
+          if (is_ordinal_call(call)) {
+            continue;
+          }
+          const size_t col_off = call.arg_col < in_layout.ColumnCount()
+                                     ? in_layout.OffsetAt(call.arg_col)
+                                     : 0;
+          CallAgg& acc = ch.summary[wi];
+          for (size_t pos = ch.start; pos < ch.end; ++pos) {
+            if ((pos & 4095U) == 0) {
+              RETURN_IF_FAIL(ctx->CheckCancelled());
+            }
+            ASSIGN_OR_RETURN(bool, ok, step_agg(call, col_off, pos, &acc));
+            if (!ok) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }();
+    }));
+    bool supported = true;
+    for (const auto& ch : chunks) {
+      if (!ch.result.HasValue()) {
+        return ch.result.GetStatus();
+      }
+      supported &= ch.result.Value();
+    }
+    if (!supported) {
+      return false;
+    }
+
+    // Phase 2: sequential exclusive prefix scan and whole-partition total.
+    std::vector<CallAgg> total_summary(calls.size());
+    size_t running_rows = 0;
+    size_t running_groups = 0;
+    for (size_t ci = 0; ci < nchunks; ++ci) {
+      ChunkRange& ch = chunks[ci];
+      ch.preceding_rows = running_rows;
+      ch.preceding_groups = running_groups;
+      for (size_t wi = 0; wi < calls.size(); ++wi) {
+        if (is_ordinal_call(calls[wi])) {
+          continue;
+        }
+        try {
+          ch.prefix[wi] = total_summary[wi];
+        } catch (const std::bad_alloc&) {
+          return Status::kMemoryLimitExceeded;
+        }
+        RETURN_IF_FAIL(
+            merge_agg(calls[wi].kind, &total_summary[wi], ch.summary[wi]));
+      }
+      running_rows += ch.end - ch.start;
+      running_groups += ch.peer_groups;
+    }
+    for (size_t wi = 0; wi < calls.size(); ++wi) {
+      if (calls[wi].frame == TupleFrameKind::kWholePartition &&
+          calls[wi].kind == TupleWinKind::kSumInt &&
+          total_summary[wi].has_val &&
+          (total_summary[wi].sum_i < std::numeric_limits<int64_t>::min() ||
+           total_summary[wi].sum_i > std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+    }
+
+    // Phase 3: evaluate each chunk in parallel into disjoint output slots.
+    RETURN_IF_FAIL(RunParallelTasks(nchunks, [&](size_t ci) {
+      ChunkRange& ch = chunks[ci];
+      ch.result = [&]() -> StatusOr<bool> {
+        for (size_t wi = 0; wi < calls.size(); ++wi) {
+          const TupleWinCall& call = calls[wi];
+          OutBuffer& ob = out_bufs[wi];
+          if (call.kind == TupleWinKind::kRowNumber ||
+              (call.kind == TupleWinKind::kCountStar &&
+               call.frame != TupleFrameKind::kRangeUnboundedToCurrent)) {
+            const bool whole = call.frame == TupleFrameKind::kWholePartition;
+            for (size_t pos = ch.start; pos < ch.end; ++pos) {
+              if ((pos & 4095U) == 0) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+              }
+              ob.ints[order[pos]] = static_cast<int64_t>(whole ? n : pos + 1);
+              ob.nulls[order[pos]] = 0;
+            }
+            continue;
+          }
+          if (call.kind == TupleWinKind::kRank ||
+              call.kind == TupleWinKind::kDenseRank ||
+              call.kind == TupleWinKind::kCountStar) {
+            size_t dense = ch.preceding_groups;
+            size_t pos = ch.start;
+            while (pos < ch.end) {
+              ++dense;
+              size_t peer_end = pos + 1;
+              while (peer_end < ch.end && same_peer(pos, peer_end)) {
+                if ((peer_end & 4095U) == 0) {
+                  RETURN_IF_FAIL(ctx->CheckCancelled());
+                }
+                ++peer_end;
+              }
+              const size_t value = call.kind == TupleWinKind::kRank ? pos + 1
+                                   : call.kind == TupleWinKind::kDenseRank
+                                       ? dense
+                                       : peer_end;
+              for (size_t j = pos; j < peer_end; ++j) {
+                if ((j & 4095U) == 0) {
+                  RETURN_IF_FAIL(ctx->CheckCancelled());
+                }
+                ob.ints[order[j]] = static_cast<int64_t>(value);
+                ob.nulls[order[j]] = 0;
+              }
+              pos = peer_end;
+            }
+            continue;
+          }
+          if (call.frame == TupleFrameKind::kWholePartition) {
+            if (!emit_agg(call, ob, total_summary[wi], ch.start, ch.end)) {
+              return false;
+            }
+            continue;
+          }
+          const size_t col_off = call.arg_col < in_layout.ColumnCount()
+                                     ? in_layout.OffsetAt(call.arg_col)
+                                     : 0;
+          CallAgg acc = std::move(ch.prefix[wi]);
+          if (call.frame == TupleFrameKind::kRowsUnboundedToCurrent) {
+            for (size_t pos = ch.start; pos < ch.end; ++pos) {
+              if ((pos & 4095U) == 0) {
+                RETURN_IF_FAIL(ctx->CheckCancelled());
+              }
+              ASSIGN_OR_RETURN(bool, ok, step_agg(call, col_off, pos, &acc));
+              if (!ok || !emit_agg(call, ob, acc, pos, pos + 1)) {
+                return false;
+              }
+            }
+          } else {
+            size_t pos = ch.start;
+            while (pos < ch.end) {
+              size_t peer_end = pos + 1;
+              while (peer_end < ch.end && same_peer(pos, peer_end)) {
+                if ((peer_end & 4095U) == 0) {
+                  RETURN_IF_FAIL(ctx->CheckCancelled());
+                }
+                ++peer_end;
+              }
+              for (size_t j = pos; j < peer_end; ++j) {
+                ASSIGN_OR_RETURN(bool, ok, step_agg(call, col_off, j, &acc));
+                if (!ok) {
+                  return false;
+                }
+              }
+              if (!emit_agg(call, ob, acc, pos, peer_end)) {
+                return false;
+              }
+              pos = peer_end;
+            }
+          }
+        }
+        return true;
+      }();
+    }));
+    for (const auto& ch : chunks) {
+      if (!ch.result.HasValue()) {
+        return ch.result.GetStatus();
+      }
+      supported &= ch.result.Value();
+    }
+    part_count = 1;
+    return supported;
+  };
   if (workers <= 1) {
     Range range;
     ASSIGN_OR_RETURN(bool, ok, evaluate(0, n, range));
     if (!ok) return std::shared_ptr<PipelineSource>{};
     part_count = range.count;
+  } else if (single && !split) {
+    ASSIGN_OR_RETURN(bool, ok, run_single_huge_parallel());
+    if (!ok) return std::shared_ptr<PipelineSource>{};
   } else {
     // Reuse the radix sort's now-dead temporary index reservation.
     static_assert(sizeof(Range) <= kDefaultVectorSize * sizeof(uint32_t));
