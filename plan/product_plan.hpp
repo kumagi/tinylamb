@@ -88,6 +88,7 @@ class ProductPlan final : public PlanBase {
            (right_src_ != nullptr && right_src_->DependsOnClusteredOrder());
   }
   [[nodiscard]] HashJoinMode GetHashJoinMode() const { return hash_mode_; }
+  void SetHashJoinMode(HashJoinMode mode) noexcept { hash_mode_ = mode; }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
   [[nodiscard]] const Plan& Left() const { return left_src_; }
   [[nodiscard]] const Plan& Right() const { return right_src_; }

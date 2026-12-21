@@ -3402,20 +3402,21 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                  (b->Type() == VT::kInt64 || b->Type() == VT::kDate ||
                   b->Type() == VT::kVarChar);
         });
-    for (const HashJoinMode mode :
-         {HashJoinMode::kInMemory, HashJoinMode::kHybrid}) {
-      auto pp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
-                                         mode, kind, equi_rows);
-      const bool bl = pp->BuildLeft();
-      const double br = bl ? lr : rr, pr = bl ? rr : lr;
-      const Schema& bsc = bl ? lchild->GetSchema() : rchild->GetSchema();
-      double cost = pr + (br * (br > pr * 4.0 ? 2.0 : 1.0));
-      if (kind == JK::kInner) {
-        cost += (br > pr ? (br - pr) * 0.5 : 0.0) +
-                ((bl && !pp->HasExplicitBuildSide()) ? 1e-6 : 0.0);
-      }
-      c::MemoryBudget budget;
-      const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
+    auto pp =
+        make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
+                                 HashJoinMode::kInMemory, kind, equi_rows);
+    const bool bl = pp->BuildLeft();
+    const double br = bl ? lr : rr, pr = bl ? rr : lr;
+    const Schema& bsc = bl ? lchild->GetSchema() : rchild->GetSchema();
+    double cost = pr + (br * (br > pr * 4.0 ? 2.0 : 1.0));
+    if (kind == JK::kInner) {
+      cost += (br > pr ? (br - pr) * 0.5 : 0.0) +
+              ((bl && !pp->HasExplicitBuildSide()) ? 1e-6 : 0.0);
+    }
+    c::MemoryBudget budget;
+    const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
+    double hover = 0.0;
+    if (pref_h) {
       double hspill = c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
                                                  br, budget);
       if (hspill > 0.0 && br > 0.0 && std::isfinite(br)) {
@@ -3423,110 +3424,118 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         hspill += pr * std::clamp(1.0 - (cap / br), 0.0, 1.0) *
                   budget.io_spill_cost_multiplier;
       }
-      const double hover = hspill + (br * 0.05);
-      cost += mode == HashJoinMode::kHybrid
-                  ? hover
-                  : (pref_h ? std::max(br * 3.0, hover + br) : 0.0);
+      hover = hspill + (br * 0.05);
+    }
+    pp->SetJoinNotes(eq.null_safe, residual);
+    if (kind == JK::kInner) {
+      if (jce.left_unique || jce.right_unique) {
+        pp->ApplyJoinCardinality(*equi_rows, std::nullopt, std::nullopt,
+                                 jce.left_unique, jce.right_unique);
+      }
+    } else {
+      pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                               jce.unmatched_right, jce.left_unique,
+                               jce.right_unique);
+    }
+    const bool df_can_build_left = kind == JK::kInner || kind == JK::kLeftOuter;
+    const bool df_can_build_right =
+        kind == JK::kInner || kind == JK::kSemi || kind == JK::kRightOuter;
+    // A dynamic filter needs an in-memory build (DynamicFilterIsProfitable
+    // rejects hybrid builds), so it may flip a spilling build to the other,
+    // fitting side; the HashJoinMode follows the final build side.
+    bool df_flipped = false;
+    if ((df_can_build_left || df_can_build_right) && !any_ns && df_key_ok) {
+      const bool l_hyb =
+          bl ? pref_h
+             : ShouldUseHybridHashJoinForPlan(lr, lchild->GetSchema(), ctx);
       const bool r_hyb =
           bl ? ShouldUseHybridHashJoinForPlan(rr, rchild->GetSchema(), ctx)
              : pref_h;
-      pp->SetJoinNotes(eq.null_safe, residual);
-      if (kind == JK::kInner) {
-        if (jce.left_unique || jce.right_unique) {
-          pp->ApplyJoinCardinality(*equi_rows, std::nullopt, std::nullopt,
-                                   jce.left_unique, jce.right_unique);
+      const auto try_df = [&](bool build_l, const Plan& bp, const Cols& bc,
+                              double b_r, const Plan& qp, const Cols& qc,
+                              double q_r) {
+        double delta = 0.0;
+        if (!DynamicFilterIsProfitable(bp, bc, b_r, qp, qc, q_r, ctx, &delta)) {
+          return false;
         }
-      } else {
-        pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
-                                 jce.unmatched_right, jce.left_unique,
-                                 jce.right_unique);
-      }
-      const bool df_can_build_left =
-          kind == JK::kInner || kind == JK::kLeftOuter;
-      const bool df_can_build_right =
-          kind == JK::kInner || kind == JK::kSemi || kind == JK::kRightOuter;
-      if ((df_can_build_left || df_can_build_right) &&
-          mode == HashJoinMode::kInMemory && !any_ns && df_key_ok) {
-        const auto try_df = [&](bool build_l, const Plan& bp, const Cols& bc,
-                                double b_r, const Plan& qp, const Cols& qc,
-                                double q_r) {
-          double delta = 0.0;
-          if (!DynamicFilterIsProfitable(bp, bc, b_r, qp, qc, q_r, ctx,
-                                         &delta)) {
-            return false;
-          }
-          pp->PreferDynamicFilter(build_l);
-          double flip_delta = 0.0;
-          if (build_l != bl) {
-            // Recompute build-side memory & spill penalty when DF flips build.
-            const c::MemoryBudget new_b = c::EffectiveMemoryBudget(
-                ctx, bp->GetSchema(), size_t{256} << 20, 64);
-            const double new_spill = c::EstimateMemorySpillCost(
-                c::OperatorCostKind::kHashJoin, b_r, new_b);
-            const double old_spill = c::EstimateMemorySpillCost(
-                c::OperatorCostKind::kHashJoin, br, budget);
-            flip_delta = ((b_r - br) * 0.5) + (new_spill - old_spill);
-          }
-          cost = std::max(0.0, cost + delta + flip_delta);
-          return true;
-        };
-        if (!(df_can_build_left && CanAcceptDynamicFilterProbe(memo, right) &&
-              try_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols,
-                     rr)) &&
-            df_can_build_right && !r_hyb &&
-            CanAcceptDynamicFilterProbe(memo, left)) {
-          try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
+        pp->PreferDynamicFilter(build_l);
+        double flip_delta = 0.0;
+        if (build_l != bl) {
+          // Recompute build-side memory & spill penalty when DF flips build.
+          const c::MemoryBudget new_b = c::EffectiveMemoryBudget(
+              ctx, bp->GetSchema(), size_t{256} << 20, 64);
+          const double new_spill = c::EstimateMemorySpillCost(
+              c::OperatorCostKind::kHashJoin, b_r, new_b);
+          const double old_spill = c::EstimateMemorySpillCost(
+              c::OperatorCostKind::kHashJoin, br, budget);
+          flip_delta = ((b_r - br) * 0.5) + (new_spill - old_spill);
+          df_flipped = true;
         }
+        cost = std::max(0.0, cost + delta + flip_delta);
+        return true;
+      };
+      if (!(df_can_build_left && !l_hyb &&
+            CanAcceptDynamicFilterProbe(memo, right) &&
+            try_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols, rr)) &&
+          df_can_build_right && !r_hyb &&
+          CanAcceptDynamicFilterProbe(memo, left)) {
+        try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
       }
-      // Check left-build (RightSemi/RightAnti) eligibility BEFORE enabling
-      // PreferSemiReduction() on `pp`, since CanBuildLeftForExistence()
-      // rejects plans that already carry semi_reduction_.
-      const bool offer_left_build = mode == HashJoinMode::kHybrid && !any_ns &&
-                                    lr * 4.0 < rr && rr >= 256.0 &&
-                                    pp->CanBuildLeftForExistence();
-      if ((kind == JK::kSemi || kind == JK::kAnti ||
-           kind == JK::kNullAwareAnti) &&
-          !any_ns &&
-          SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols)) {
-        const double kept = SemiReductionKeptRows(
-            lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
-            JoinKeyDomainEstimate(right.plan, eq.rcols));
-        pp->PreferSemiReduction();
-        cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
-      }
-      Plan p = wrap_inner_res ? WrapSel(std::move(pp), residual)
-                              : Plan(std::move(pp));
-      const double est =
-          (kind == JK::kInner && ctx.cardinality_override.has_value())
-              ? *ctx.cardinality_override
-              : ToD(jce.out_rows);
-      if (JoinCardinalityDebug()) {
-        std::ostringstream ld, rd;
-        lchild->Dump(ld, 0);
-        rchild->Dump(rd, 0);
-        LOG(INFO) << "join-alt kind=" << static_cast<int>(kind)
-                  << " mode=" << static_cast<int>(mode) << " l_rows=" << lr
-                  << " r_rows=" << rr << " local_cost=" << cost
-                  << " est=" << est << " left=[" << ld.str() << "] right=["
-                  << rd.str() << "]";
-      }
-      out.push_back(MkAlt(std::move(p), cost, est));
-      if (offer_left_build) {
-        auto rpp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
-                                            mode, kind, equi_rows);
-        rpp->PreferBuildLeft();
-        rpp->SetJoinNotes(eq.null_safe, residual);
-        rpp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
-                                  jce.unmatched_right, jce.left_unique,
-                                  jce.right_unique);
-        c::MemoryBudget lbudget;
-        (void)ShouldUseHybridHashJoinForPlan(lr, lchild->GetSchema(), ctx,
-                                             &lbudget);
-        const double lspill = c::EstimateMemorySpillCost(
-            c::OperatorCostKind::kHashJoin, lr, lbudget);
-        const double lcost = rr + lr * 1.5 + lspill;
-        out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
-      }
+    }
+    const HashJoinMode mode = (pref_h && !df_flipped) ? HashJoinMode::kHybrid
+                                                      : HashJoinMode::kInMemory;
+    pp->SetHashJoinMode(mode);
+    if (mode == HashJoinMode::kHybrid) {
+      cost += hover;
+    }
+    // Check left-build (RightSemi/RightAnti) eligibility BEFORE enabling
+    // PreferSemiReduction() on `pp`, since CanBuildLeftForExistence()
+    // rejects plans that already carry semi_reduction_.
+    const bool offer_left_build = !any_ns && lr * 4.0 < rr && rr >= 256.0 &&
+                                  pp->CanBuildLeftForExistence();
+    if ((kind == JK::kSemi || kind == JK::kAnti ||
+         kind == JK::kNullAwareAnti) &&
+        !any_ns &&
+        SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols)) {
+      const double kept = SemiReductionKeptRows(
+          lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
+          JoinKeyDomainEstimate(right.plan, eq.rcols));
+      pp->PreferSemiReduction();
+      cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
+    }
+    Plan p =
+        wrap_inner_res ? WrapSel(std::move(pp), residual) : Plan(std::move(pp));
+    const double est =
+        (kind == JK::kInner && ctx.cardinality_override.has_value())
+            ? *ctx.cardinality_override
+            : ToD(jce.out_rows);
+    if (JoinCardinalityDebug()) {
+      std::ostringstream ld, rd;
+      lchild->Dump(ld, 0);
+      rchild->Dump(rd, 0);
+      LOG(INFO) << "join-alt kind=" << static_cast<int>(kind)
+                << " mode=" << static_cast<int>(mode) << " l_rows=" << lr
+                << " r_rows=" << rr << " local_cost=" << cost << " est=" << est
+                << " left=[" << ld.str() << "] right=[" << rd.str() << "]";
+    }
+    out.push_back(MkAlt(std::move(p), cost, est));
+    if (offer_left_build) {
+      c::MemoryBudget lbudget;
+      const bool l_hyb = ShouldUseHybridHashJoinForPlan(lr, lchild->GetSchema(),
+                                                        ctx, &lbudget);
+      auto rpp = make_shared<ProductPlan>(
+          lchild, eq.lcols, rchild, eq.rcols,
+          l_hyb ? HashJoinMode::kHybrid : HashJoinMode::kInMemory, kind,
+          equi_rows);
+      rpp->PreferBuildLeft();
+      rpp->SetJoinNotes(eq.null_safe, residual);
+      rpp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
+                                jce.unmatched_right, jce.left_unique,
+                                jce.right_unique);
+      const double lspill = c::EstimateMemorySpillCost(
+          c::OperatorCostKind::kHashJoin, lr, lbudget);
+      const double lcost = rr + lr * 1.5 + lspill;
+      out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
     }
   }
   if (index && !any_ns && IsDirectBaseScanGroup(memo, rgrp, true)) {
