@@ -144,6 +144,7 @@ constexpr size_t kClientStreamChunkBytes = 256U << 10;
 constexpr size_t kClientTxBufferFloorBytes = 512U << 10;
 constexpr size_t kMaxStreamBytesPerWriteTurn = 1U << 20;
 constexpr int kIdleSweepIntervalMs = 1000;
+constexpr auto kIdleAutoAnalyzeAgeProbeInterval = std::chrono::seconds(5);
 constexpr size_t kMaxPreAuthInputBytes = 10000 + 4;
 constexpr size_t kMaxQueuedOutputBytes = 4U << 20;
 constexpr std::string_view kPgServerVersion = "16.0-tinylamb";
@@ -1716,6 +1717,9 @@ class PostgresServer::Impl {
         }
       }
       SweepIdleClients();
+      if (count == 0) {
+        MaybeScheduleIdleAutoAnalyze();
+      }
       if (listener_shed_due_to_fd_pressure_) {
         if (const auto now = std::chrono::steady_clock::now();
             now >= listener_retry_at) {
@@ -2097,6 +2101,7 @@ class PostgresServer::Impl {
     kExtendedBatch,
     kPumpStream,
     kSessionCleanup,
+    kAutoAnalyze,
   };
 
   struct ReadTask {
@@ -2925,6 +2930,70 @@ class PostgresServer::Impl {
             client, "terminating connection due to idle timeout", "57P05");
         CloseClient(fd);
       }
+    }
+  }
+
+  void RunIdleAutoAnalyze() {
+    try {
+      static_cast<void>(database_->MaybeTriggerAutoAnalyzeIfIdle(1));
+    } catch (...) {
+      LOG(WARN) << "idle auto-analyze failed: "
+                << StatusFromCurrentException("unknown").GetMessage();
+    }
+  }
+
+  // Invoked only after an idle poller_.Wait timeout (never on a foreground
+  // query path). Dispatches onto the existing worker pool when enabled so
+  // scanning a table does not block accept/I/O/cancel on the event loop;
+  // counting it in pending_ preserves DDL quiescence (55006).
+  void MaybeScheduleIdleAutoAnalyze() {
+    if (stopping_.load(kMoAcq) || !database_ || pending_.load(kMoAcq) != 0 ||
+        ddl_sessions_.load(kMoAcq) != 0) {
+      return;
+    }
+    const bool any_busy_client =
+        std::ranges::any_of(clients_, [&](const auto& entry) {
+          const Client& c = entry.second;
+          return c.in_flight || c.tx_st != 'I' || c.ext_txn != nullptr ||
+                 HasOpenImplicitStreamTransaction(c);
+        });
+    if (any_busy_client ||
+        database_->TransactionStats().active_transactions != 0) {
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const bool has_pending = database_->HasPendingAutoAnalyze();
+    // Run immediately on the first idle timeout when pending work is hinted
+    // (throttled to kIdleSweepIntervalMs so a short authentication_timeout or
+    // retry backoff cannot spin). Otherwise probe periodically so age-based
+    // staleness inside MaybeTriggerAutoAnalyzeIfIdle is not masked when the
+    // pending hint is zero.
+    if (last_auto_analyze_check_ == std::chrono::steady_clock::time_point{}) {
+      last_auto_analyze_check_ = now;
+      if (!has_pending) {
+        return;
+      }
+    } else {
+      const auto min_interval =
+          has_pending ? std::chrono::milliseconds(kIdleSweepIntervalMs)
+                      : std::chrono::duration_cast<std::chrono::milliseconds>(
+                            kIdleAutoAnalyzeAgeProbeInterval);
+      if (now - last_auto_analyze_check_ < min_interval) {
+        return;
+      }
+      last_auto_analyze_check_ = now;
+    }
+    if (read_workers_.empty()) {
+      RunIdleAutoAnalyze();
+      return;
+    }
+    ReadTask task;
+    task.kind = TaskKind::kAutoAnalyze;
+    try {
+      EnqueueSqlTask(std::move(task));
+    } catch (...) {
+      LOG(WARN) << "failed to schedule idle auto-analyze: "
+                << StatusFromCurrentException("unknown").GetMessage();
     }
   }
 
@@ -7250,7 +7319,8 @@ class PostgresServer::Impl {
       }
       const size_t count = read_workers_.size();
       if (count == 0) {
-        const bool is_cleanup = task.kind == TaskKind::kSessionCleanup;
+        const bool is_background = task.kind == TaskKind::kSessionCleanup ||
+                                   task.kind == TaskKind::kAutoAnalyze;
         const bool is_ext = task.kind == TaskKind::kExtendedBatch;
         const bool ext_sync = is_ext && !task.extended_frames.empty() &&
                               task.extended_frames.back().type == 'S';
@@ -7258,7 +7328,7 @@ class PostgresServer::Impl {
             !is_ext ? (!task.pump_stream || task.pump_stream->emit_rfq)
                     : ext_sync;
         CleanupOrphanedTask(task);
-        if (!is_cleanup) {
+        if (!is_background) {
           if (auto stray = clients_.find(task.client_fd);
               stray != clients_.end() && stray->second.id == task.client_id) {
             Client& sc = stray->second;
@@ -7771,6 +7841,15 @@ class PostgresServer::Impl {
       if (!DequeueWorkerTask(worker, &task)) {
         return;
       }
+      if (task.kind == TaskKind::kAutoAnalyze) {
+        if (!stopping_.load(kMoAcq) && ddl_sessions_.load(kMoAcq) == 0 &&
+            database_->TransactionStats().active_transactions == 0) {
+          RunIdleAutoAnalyze();
+        }
+        pending_.fetch_sub(1, kMoAcqRel);
+        own.running.store(false, kMoRel);
+        continue;
+      }
       if (task.kind == TaskKind::kSessionCleanup) {
         if (task.session) {
           try {
@@ -8042,7 +8121,8 @@ class PostgresServer::Impl {
   }
 
   static bool IsQuiescentCompletion(const WorkComp& comp) {
-    if (comp.kind == TaskKind::kSessionCleanup || comp.cur_stream ||
+    if (comp.kind == TaskKind::kSessionCleanup ||
+        comp.kind == TaskKind::kAutoAnalyze || comp.cur_stream ||
         !comp.p_portals.empty() || comp.dur.client_txn || comp.p_cli_txn ||
         comp.p_ext_txn) {
       return false;
@@ -9056,6 +9136,7 @@ class PostgresServer::Impl {
   alignas(64) std::atomic<uint64_t> durability_batches_{0};
   std::chrono::steady_clock::time_point last_metrics_{};
   std::chrono::steady_clock::time_point last_idle_sweep_{};
+  std::chrono::steady_clock::time_point last_auto_analyze_check_{};
   std::chrono::steady_clock::time_point last_fd_pressure_warn_{};
   uint64_t fd_pressure_sheds_since_warn_{0};
   std::unordered_map<std::string, AuthThrottleState> auth_throttle_by_peer_;

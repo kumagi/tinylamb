@@ -8203,4 +8203,126 @@ TEST(PostgresServerExtraTest,
   }
 }
 
+TEST(PostgresServerExtraTest, IdlePollTriggersAutoAnalyzeOnlyWhenQuiescent) {
+  auto has_error_frame = [](std::string_view wire) {
+    size_t cursor = 0;
+    while (cursor + 5 <= wire.size()) {
+      const uint32_t length =
+          (static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 1]))
+           << 24) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 2]))
+           << 16) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 3])) << 8) |
+          static_cast<uint32_t>(static_cast<uint8_t>(wire[cursor + 4]));
+      if (length < 4 || cursor + 1 + length > wire.size()) {
+        return false;
+      }
+      if (wire[cursor] == 'E') {
+        return true;
+      }
+      cursor += 1 + length;
+    }
+    return false;
+  };
+  constexpr int kRows = 300;  // Exceeds the 256-row auto-analyze threshold.
+  std::string insert_sql = "INSERT INTO t_aa VALUES ";
+  for (int i = 0; i < kRows; ++i) {
+    if (i > 0) {
+      insert_sql.push_back(',');
+    }
+    insert_sql += "(" + std::to_string(i) + "," + std::to_string(i % 7) + ")";
+  }
+  insert_sql.push_back(';');
+
+  for (const size_t workers : {size_t{2}, size_t{0}}) {
+    SCOPED_TRACE(workers);
+    const std::string path = "postgres_server_auto_analyze_" +
+                             std::to_string(workers) + "-" + RandomString();
+    {
+      PostgresServerOptions options;
+      options.port = 0;
+      options.read_worker_threads = workers;
+      PostgresServer server(path, options);
+      std::string listen_error;
+      ASSERT_TRUE(server.Listen(&listen_error)) << listen_error;
+      std::string run_error;
+      std::jthread server_thread([&] { (void)server.Run(&run_error); });
+      StopGuard guard(&server);
+
+      const int fd_hold = ConnectClient(server.BoundPort());
+      ASSERT_GE(fd_hold, 0);
+      FdGuard hold_guard(fd_hold);
+      const int fd = ConnectClient(server.BoundPort());
+      ASSERT_GE(fd, 0);
+      FdGuard fd_guard(fd);
+
+      ASSERT_TRUE(
+          SendAll(fd, QueryMessage("CREATE TABLE t_aa (id INT64, v INT64);")));
+      const std::string ddl_reply = ReadUntilReady(fd);
+      ASSERT_FALSE(has_error_frame(ddl_reply)) << ddl_reply;
+
+      // Hold an active transaction before inserting so there is no idle window
+      // between the INSERT commit and the quiescence check.
+      ASSERT_TRUE(
+          SendAll(fd_hold, QueryMessage("BEGIN; SELECT COUNT(*) FROM t_aa;")));
+      const std::string begin_reply = ReadUntilReady(fd_hold);
+      ASSERT_FALSE(has_error_frame(begin_reply)) << begin_reply;
+      ASSERT_EQ(ReadyForQueryStatus(begin_reply), 'T');
+
+      ASSERT_TRUE(SendAll(fd, QueryMessage(insert_sql)));
+      const std::string ins_reply = ReadUntilReady(fd);
+      ASSERT_FALSE(has_error_frame(ins_reply)) << ins_reply;
+      ASSERT_EQ(ReadyForQueryStatus(ins_reply), 'I');
+
+      // Wait past kIdleSweepIntervalMs (1s) while fd_hold stays in-transaction.
+      std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+      ASSERT_TRUE(SendAll(fd, QueryMessage("EXPLAIN SELECT * FROM t_aa;")));
+      const std::string explain_busy = ReadUntilReady(fd);
+      ASSERT_FALSE(has_error_frame(explain_busy)) << explain_busy;
+      EXPECT_EQ(explain_busy.find("est_rows=300"), std::string::npos)
+          << explain_busy;
+
+      ASSERT_TRUE(SendAll(fd_hold, QueryMessage("COMMIT;")));
+      const std::string commit_reply = ReadUntilReady(fd_hold);
+      ASSERT_FALSE(has_error_frame(commit_reply)) << commit_reply;
+      ASSERT_EQ(ReadyForQueryStatus(commit_reply), 'I');
+
+      // Sleep longer than kIdleSweepIntervalMs (1s) per attempt so poller_.Wait
+      // actually hits its idle timeout rather than waking on our probe query.
+      bool saw_analyzed = false;
+      std::string last_explain;
+      for (int attempt = 0; attempt < 8; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+        ASSERT_TRUE(SendAll(fd, QueryMessage("EXPLAIN SELECT * FROM t_aa;")));
+        last_explain = ReadUntilReady(fd);
+        ASSERT_FALSE(has_error_frame(last_explain)) << last_explain;
+        if (last_explain.find("est_rows=300") != std::string::npos) {
+          saw_analyzed = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(saw_analyzed) << last_explain;
+
+      ASSERT_TRUE(SendAll(fd, QueryMessage("SELECT COUNT(*) FROM t_aa;")));
+      const std::string cnt_reply = ReadUntilReady(fd);
+      ASSERT_FALSE(has_error_frame(cnt_reply)) << cnt_reply;
+      EXPECT_NE(cnt_reply.find(pgwire::DataRow(Row({Value(int64_t{kRows})}))),
+                std::string::npos);
+    }
+
+    auto reopened = Database::Create(path);
+    ASSERT_TRUE(reopened.HasValue()) << reopened.GetStatus();
+    auto db = reopened.MoveValue();
+    {
+      auto ro = db->BeginReadOnlyContext();
+      auto stats = ro.GetStats("t_aa");
+      ASSERT_TRUE(stats.HasValue()) << stats.GetStatus();
+      EXPECT_EQ(stats.Value()->Rows(), static_cast<size_t>(kRows));
+      EXPECT_FALSE(db->TableNeedsAutoAnalyze("t_aa"));
+      (void)ro.Abort();
+    }
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb
