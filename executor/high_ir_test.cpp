@@ -15207,5 +15207,57 @@ TEST(HighProgramTest, R4aFoldsProvenEmptyBranchesAndPreservesSemantics) {
     EXPECT_TRUE(is_single_empty(stmt({est_zero_scan, lim0_a})));
   }
 }
+
+TEST(HighProgramTest, ReduceWorkingSetMatchesBoundedScalarAggregate) {
+  const Schema in_sc(
+      "t", {Column("v", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  LambOp values;
+  values.op = HighOp::kValues;
+  values.schema = in_sc;
+  values.attrs = std::make_shared<const std::vector<Row>>(
+      std::vector<Row>{Row({Value(int64_t{1}), Value("a")}),
+                       Row({Value(int64_t{2}), Value("b")})});
+
+  const auto working_set = [&](Expression agg_expr, ValueType out_type) {
+    auto spec = std::make_shared<LambReduceSpec>();
+    spec->outputs.emplace_back("out", std::move(agg_expr));
+    LambOp reduce;
+    reduce.op = HighOp::kReduce;
+    reduce.schema = Schema("g", {Column("out", out_type)});
+    reduce.inputs = {{0, {}, {}}};
+    reduce.attrs = std::move(spec);
+    const HighProgram prog({values, reduce});
+    EXPECT_TRUE(prog.GetStatus().ok()) << prog.GetStatus().GetMessage();
+    return prog.Instructions().back().working_set_bytes;
+  };
+
+  EXPECT_EQ(working_set(AggregateExpressionExp(AggregationType::kCount,
+                                               ColumnValueExp("*")),
+                        ValueType::kInt64),
+            0U);
+  EXPECT_EQ(working_set(AggregateExpressionExp(AggregationType::kSum,
+                                               ColumnValueExp("t.v")),
+                        ValueType::kInt64),
+            0U);
+  EXPECT_EQ(working_set(AggregateExpressionExp(AggregationType::kAnyValue,
+                                               ColumnValueExp("t.v")),
+                        ValueType::kInt64),
+            0U);
+
+  constexpr size_t kMinFloor = size_t{4} << 20;
+  EXPECT_GE(working_set(std::make_shared<AggregateExpression>(
+                            AggregationType::kCount, ColumnValueExp("t.v"),
+                            /*distinct=*/true),
+                        ValueType::kInt64),
+            kMinFloor);
+  EXPECT_GE(working_set(AggregateExpressionExp(AggregationType::kArrayAgg,
+                                               ColumnValueExp("t.v")),
+                        ValueType::kArray),
+            kMinFloor);
+  EXPECT_GE(working_set(AggregateExpressionExp(AggregationType::kStringAgg,
+                                               ColumnValueExp("t.s")),
+                        ValueType::kVarChar),
+            kMinFloor);
+}
 }  // namespace
 }  // namespace tinylamb

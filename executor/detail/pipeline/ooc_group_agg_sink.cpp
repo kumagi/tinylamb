@@ -4286,15 +4286,29 @@ bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
   return st.ok() && ok;
 }
 
+bool OocGroupAggSink::IsBoundedAggregate(const AggregateExpression& agg,
+                                         const Schema& input_schema) noexcept {
+  if (agg.Distinct() || agg.HasInnerGroupBy()) {
+    return false;
+  }
+  bool ok = false;
+  const Status st = RunExceptionSafe([&]() -> Status {
+    const auto shape = AggAcc::AnalyzeShape(&agg, &input_schema);
+    AggAcc probe(&agg, shape);
+    ok = probe.CanSerializePartial();
+    return Status::kSuccess;
+  });
+  return st.ok() && ok;
+}
+
 bool OocGroupAggSink::IsBoundedScalarAggregate() const noexcept {
   if (!group_keys_.empty()) {
     return false;
   }
-  const bool has_distinct = std::ranges::any_of(
-      aggregates_, [](const AggregateExpression* agg) noexcept {
-        return agg != nullptr && agg->Distinct();
+  return std::ranges::all_of(
+      aggregates_, [this](const AggregateExpression* agg) noexcept {
+        return agg == nullptr || IsBoundedAggregate(*agg, input_schema_);
       });
-  return !has_distinct && SupportsParallelConsume();
 }
 
 void OocGroupAggSink::SetHavingPredicate(Expression predicate) {

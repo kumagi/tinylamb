@@ -1253,13 +1253,14 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
     }
     case HighOp::kReduce: {
       const auto& spec = *n.ReduceSpec();
+      const Schema& in_schema = code[src].schema;
       const bool retain =
-          std::ranges::any_of(spec.outputs, [](const auto& col) {
+          std::ranges::any_of(spec.outputs, [&](const auto& col) {
             if (!col.expression ||
                 col.expression->Type() != TypeTag::kAggregateExp)
               return false;
-            const auto& agg = col.expression->AsAggregateExpression();
-            return agg.Distinct() || agg.NeedsGroupContext();
+            return !OocGroupAggSink::IsBoundedAggregate(
+                col.expression->AsAggregateExpression(), in_schema);
           });
       if (spec.groups.empty() && !retain) return 0;
       const size_t width = n.schema.ColumnCount();
