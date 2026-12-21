@@ -64,7 +64,8 @@ class LambStageArena {
   }
 
   // Arguments are validated by LambScalar and evaluated only on demand.
-  // A missing cutset differs from a supplied empty string.
+  // A missing cutset differs from a supplied empty string. A successful
+  // null pointer denotes SQL NULL. An empty string has a real descriptor.
   [[nodiscard]] StatusOr<const StringSlice*> TextResult(
       ScalarFunctionId id, bool bytes, std::string_view input,
       std::optional<std::string_view> second, int64_t arg,

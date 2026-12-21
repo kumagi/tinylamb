@@ -518,6 +518,10 @@ ABI の戻り値は 0 が成功、1 が SQL エラー、2 が実行失敗。呼�
 
 割当不足は `kMemoryLimitExceeded`、単一値が記述子の表現範囲を超えた場合は `kTooBigData` とする。両者は SQL のエラー処理式で抑制できない。カーネルの失敗時には未公開のバッチを破棄し、アリーナの状態を確認する。通常評価で再実行する場合には先にスラブと課金を解放する。アリーナを渡せない圧縮入力のカーネルではこの式を受け付けず、展開後に同じ SSA を使う。
 
+正規表現の照合・抽出・位置検索は [AST と同じ評価器](../../expression/function_call_expression.cpp) を呼ぶ。REGEXP_CONTAINS は STRING、REGEXP_MATCH・REGEXP_INSTR・REGEXP_EXTRACT・REGEXP_SUBSTR は入力とパターンが同じ STRING または BYTES を受け付ける。BYTE_REGEXP_MATCH・BYTE_REGEXP_INSTR・BYTE_REGEXP_EXTRACT は BYTES 同士に限る。抽出と位置検索では省略可能な第 3 引数に INT64 の開始位置を渡せる。位置は 1 始まりで、STRING は文字、BYTES はバイトで数える。
+
+抽出した範囲は入力を借用し、[LambStageArena](../../expression/lamb_stage_arena.hpp) が記述子を保持する。一致がない場合と捕捉グループが不参加の場合は成功した NULL を返す。空の一致には長さ 0 の記述子を返す。[LLVM の可変長結果](../../expression/jit.cpp) は NULL を状態 3、回復可能な SQL エラーを状態 1、実行を中止する失敗を状態 2 として区別する。
+
 文字列・バイト列を読むステージは、入力列の `StringSlice` を呼び出しの間だけ借用する。リテラルは実行時フレーム内の相対位置とバイト長で参照し、埋め込み NUL も保持する。非選択枝と NULL 行の内容には触れない。STRING の文字数は通常評価と同じ規則で UTF-8 継続バイトを数え、バイト長から引く。BYTES とバイト長関数は格納長を使う。LLVM は文字数、`ASCII`、`STARTS_WITH`、`ENDS_WITH` を直接生成する。文字数と接頭辞・接尾辞の比較では完全な 8 バイト単位を非整列で読み、端数は 1 バイトずつ読む。
 
 照合指定のない STRING の `LIKE` と `NOT LIKE` では、右辺がリテラルなら、ステージを呼ぶたびに現在のフレームのパターンを行ループの外で分類する。エスケープのない完全一致と末尾の `%` だけを持つ前方一致は、長さの検査と接頭辞比較を直接生成する。ほかのパターンと列の右辺は通常の比較関数で処理する。パターンの不正は分類時には報告せず、評価対象の行でのみ SQL エラーにする。

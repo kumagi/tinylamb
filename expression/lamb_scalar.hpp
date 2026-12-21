@@ -143,7 +143,9 @@ struct LambScalar {
     if (inst.kind == Kind::kCallBuiltin) {
       using enum ScalarFunctionId;
       return inst.builtin == kStartsWith || inst.builtin == kEndsWith ||
-             inst.builtin == kContainsSubstr;
+             inst.builtin == kContainsSubstr ||
+             inst.builtin == kRegexpContains || inst.builtin == kRegexpMatch ||
+             inst.builtin == kByteRegexpMatch;
     }
     if (inst.kind == Kind::kUnary)
       return inst.unary != UnaryOperation::kMinus &&
@@ -480,6 +482,21 @@ struct LambScalar {
       if (!third && second == ValueType::kVarChar &&
           (builtin == kDateTrunc || builtin == kLastDay || builtin == kNextDay))
         return ValueType::kDate;
+    }
+    if (SliceInput(input) && second == input) {
+      using enum ScalarFunctionId;
+      const bool bytes = input == ValueType::kBytes;
+      if (!third &&
+          ((builtin == kRegexpContains && !bytes) || builtin == kRegexpMatch ||
+           (bytes && builtin == kByteRegexpMatch)))
+        return ValueType::kInt64;
+      if (!third || *third == ValueType::kInt64) {
+        if (builtin == kRegexpInstr || (bytes && builtin == kByteRegexpInstr))
+          return ValueType::kInt64;
+        if (builtin == kRegexpExtract || builtin == kRegexpSubstr ||
+            (bytes && builtin == kByteRegexpExtract))
+          return input;
+      }
     }
     if ((builtin == ScalarFunctionId::kLpad ||
          builtin == ScalarFunctionId::kRpad) &&

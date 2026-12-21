@@ -2221,6 +2221,57 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   }
 }
 
+TEST(HighProgramTest, RegexBuiltinsRespectMasksNullsAndRecovery) {
+  using enum ScalarFunctionId;
+  for (const bool bytes : {false, true}) {
+    SCOPED_TRACE(bytes ? "BYTES" : "STRING");
+    const auto type = bytes ? ValueType::kBytes : ValueType::kVarChar;
+    const Schema schema("t", {Column("s", type), Column("p", type),
+                              Column("r", ValueType::kInt64)});
+    const auto s = ColumnValueExp("t.s"), p = ColumnValueExp("t.p"),
+               r = ColumnValueExp("t.r");
+    const auto text = [bytes](std::string_view value) {
+      return bytes ? Value::Bytes(value) : Value(std::string(value));
+    };
+    DataChunk input(schema);
+    input.Append(Row({text("é42a9"), text("([0-9]+)"), Value(2)}));
+    input.Append(Row({text("abc"), text("["), Value(1)}));
+    input.Append(Row({text("no digits"), text("[0-9]+"), Value(1)}));
+    input.Append(Row({Value(), text("["), Value(1)}));
+    input.Append(Row({text("abc"), Value(), Value(1)}));
+    input.Append(Row({text("abc"), text("a(b)c"), Value()}));
+    input.Append(Row({text("abc"), text("a(z)?bc"), Value(0)}));
+    input.Append(Row({text(std::string_view("a\0b", 3)), text("b"), Value(1)}));
+
+    input.Append(Row({text("abc"), text("a()bc"), Value(1)}));
+    input.Append(Row(
+        {text("a-long-string-for-borrowed-output"), text("(.+)"), Value(3)}));
+
+    for (auto id : {kRegexpContains, kRegexpMatch, kByteRegexpMatch,
+                    kRegexpInstr, kByteRegexpInstr, kRegexpExtract,
+                    kByteRegexpExtract, kRegexpSubstr}) {
+      if (bytes && id == kRegexpContains) continue;
+      if (!bytes && (id == kByteRegexpMatch || id == kByteRegexpInstr ||
+                     id == kByteRegexpExtract))
+        continue;
+      const std::string name(ScalarFunctionName(id));
+      SCOPED_TRACE(name);
+      const bool slice = id == kRegexpExtract || id == kByteRegexpExtract ||
+                         id == kRegexpSubstr;
+      const auto result = slice ? type : ValueType::kInt64;
+      const auto expr = FunctionCallExp(name, {s, p});
+
+      CheckBuiltinStage(schema, input, expr, {7, 0, 2, 3, 4, 5, 6, 0, 8, 9},
+                        {1}, id, result);
+      CheckBuiltinStage(schema, input, FunctionCallExp("nulliferror", {expr}),
+                        {1, 0, 6, 2, 1, 5, 7, 8, 9}, {});
+      if (slice || id == kRegexpInstr || id == kByteRegexpInstr)
+        CheckBuiltinStage(schema, input, FunctionCallExp(name, {s, p, r}),
+                          {7, 0, 2, 3, 4, 5, 0, 8, 9}, {1, 6}, id, result);
+    }
+  }
+}
+
 TEST(HighProgramTest, CalendarUnitsPreserveNullDefaultsAndErrors) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   using enum ValueType;

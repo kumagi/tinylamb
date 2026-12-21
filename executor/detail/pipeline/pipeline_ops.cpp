@@ -4582,13 +4582,15 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                : std::nullopt,
                         text_third ? std::optional{view(replacement, third)}
                                    : std::nullopt));
+                if (!slice) return Value();
                 return inst.type == ValueType::kBytes
                            ? Value::Bytes(slice->View())
                            : Value(std::string(slice->View()));
               }
               if (inst.kind == kCallBuiltin)
                 return ExecuteSliceBuiltin(
-                    inst.builtin, source == ValueType::kBytes, lhs, rhs);
+                    inst.builtin, source == ValueType::kBytes, lhs, rhs,
+                    length ? length->value.int_value : 1);
               // With both inputs present, text distinctness is inequality.
               auto op = inst.op;
               if (distinct)

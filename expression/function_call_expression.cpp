@@ -1880,7 +1880,7 @@ Status CheckRegexArgs(const Vals& arg_values, size_t count, SV upper_label,
   return Status::kSuccess;
 }
 template <typename Fn>
-ValOr RunRegexChecked(SV pat, Fn&& fn) {
+auto RunRegexChecked(SV pat, Fn&& fn) -> decltype(fn()) {
   try {
     return fn();
   } catch (const std::bad_alloc&) {
@@ -1890,9 +1890,9 @@ ValOr RunRegexChecked(SV pat, Fn&& fn) {
     return ErrArg("invalid regular expression: " + string(pat));
   }
 }
-template <typename Fn>
-ValOr WithCachedRegex(SV pat, bool bmode, Fn&& fn) {
-  return RunRegexChecked(pat, [&]() -> ValOr {
+template <typename T = Value, typename Fn>
+StatusOr<T> WithCachedRegex(SV pat, bool bmode, Fn&& fn) {
+  return RunRegexChecked(pat, [&]() -> StatusOr<T> {
     optional<regex> uncached;
     LET(const regex*, re, GetCachedRegex(pat, bmode, &uncached));
     return fn(*re);
@@ -3075,6 +3075,13 @@ ValOr EvalRegexpExtractGroups(const Vals& av) {
   });
 }
 
+ValOr RegexPosition(SV input, bool bytes, SV pattern, int64_t position = 1,
+                    int64_t occurrence = 1, int64_t return_position = 0) {
+  LET(int64_t, pos,
+      CheckedRegexPosition(input, pattern, position, occurrence,
+                           return_position, bytes));
+  return Value(pos);
+}
 ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
                                 bool* handled) {
   *handled = true;
@@ -3365,28 +3372,20 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   if (id == SF::kRegexpContains) {
     PREP(2, "REGEXP_CONTAINS");
     string sb, pb;
-    LET(bool, found, CheckedRegexContains(RawV(av[0], sb), RawV(av[1], pb)));
-    return Value(found);
+    return ExecuteSliceBuiltin(id, false, RawV(av[0], sb), RawV(av[1], pb));
   }
   if (In(id, SF::kRegexpMatch, SF::kByteRegexpMatch)) {
     PREP(2, "REGEXP_MATCH");
     const bool bfn = id == SF::kByteRegexpMatch;
     TRY(CheckRegexArgs(av, 2, "REGEXP_MATCH", bfn));
-    const SV s = Sv(av[0]);
-    return WithCachedRegex(
-        Sv(av[1]), bfn || IsByt(av[0]), [&](const regex& re) {
-          return Value(std::regex_match(s.data(), s.data() + s.size(), re));
-        });
+    return ExecuteSliceBuiltin(id, bfn || IsByt(av[0]), Sv(av[0]), Sv(av[1]));
   }
   if (In(id, SF::kRegexpInstr, SF::kByteRegexpInstr)) {
     PREPR(2, 5, "REGEXP_INSTR");
     const bool bfn = id == SF::kByteRegexpInstr;
     TRY(CheckRegexArgs(av, 2, "REGEXP_INSTR", bfn));
-    LET(int64_t, m,
-        CheckedRegexPosition(Raw(av[0]), Raw(av[1]), ArgI64(av, 2, 1),
-                             ArgI64(av, 3, 1), ArgI64(av, 4, 0),
-                             bfn || IsByt(av[0])));
-    return Value(m);
+    return RegexPosition(Sv(av[0]), bfn || IsByt(av[0]), Sv(av[1]),
+                         ArgI64(av, 2, 1), ArgI64(av, 3, 1), ArgI64(av, 4, 0));
   }
   if (In(id, SF::kRegexpExtractAll, SF::kByteRegexpExtractAll)) {
     PREP(2, "REGEXP_EXTRACT_ALL");
@@ -3413,25 +3412,13 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     PREPR(2, 4, "REGEXP_EXTRACT");
     const bool bfn = id == SF::kByteRegexpExtract;
     TRY(CheckRegexArgs(av, 2, "REGEXP_EXTRACT", bfn));
-    const SV s = Sv(av[0]);
-    const int64_t pos_a = ArgI64(av, 2, 1), occ_a = ArgI64(av, 3, 1);
-    FAIL_IF(pos_a <= 0 || occ_a <= 0,
-            "REGEXP_EXTRACT position and occurrence must be positive");
-    const bool bmode = bfn || IsByt(av[0]);
-    const auto bstart = Utf8ByteStart1Based(s, pos_a, bmode);
-    NULL_IF(!bstart);
-    return WithCachedRegex(Sv(av[1]), bmode, [&](const regex& re) -> ValOr {
-      TRY(CheckSingleRegexGroup(re, "REGEXP_EXTRACT"));
-      int64_t cur = 1;
-      for (std::cregex_iterator it(s.data() + *bstart, s.data() + s.size(), re),
-           end;
-           it != end; ++it, ++cur) {
-        if (cur == occ_a) {
-          NULL_IF(it->size() > 1 && !(*it)[1].matched);
-          return MakeTextVal(it->size() > 1 ? it->str(1) : it->str(0), bmode);
-        }
-      }
-      return Value();
+    const bool bytes = bfn || IsByt(av[0]);
+    LET(optional<SV>, part,
+        RegexExtractView(Sv(av[0]), bytes, Sv(av[1]), ArgI64(av, 2, 1),
+                         ArgI64(av, 3, 1)));
+    NULL_IF(!part);
+    return RunRegexChecked(Sv(av[1]), [&]() -> ValOr {
+      return MakeTextVal(string(*part), bytes);
     });
   }
   RET_IF(id == SF::kRegexpExtractGroups, EvalRegexpExtractGroups(av));
@@ -5064,7 +5051,44 @@ StatusOr<SV> SubstringView(SV text, bool bytes, SF id, int64_t start,
   return text.substr(std::min(pos, text.size()), count);
 }
 
-ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle) {
+StatusOr<optional<SV>> RegexExtractView(SV input, bool bytes, SV pattern,
+                                        int64_t position, int64_t occurrence) {
+  FAIL_IF(position <= 0 || occurrence <= 0,
+          "REGEXP_EXTRACT position and occurrence must be positive");
+  const auto start = Utf8ByteStart1Based(input, position, bytes);
+  if (!start) return optional<SV>{};
+  if (input.empty()) input = "";
+  return WithCachedRegex<optional<SV>>(
+      pattern, bytes, [&](const regex& re) -> StatusOr<optional<SV>> {
+        TRY(CheckSingleRegexGroup(re, "REGEXP_EXTRACT"));
+        std::cregex_iterator it(input.data() + *start,
+                                input.data() + input.size(), re),
+            end;
+        while (it != end && occurrence > 1) {
+          ++it;
+          --occurrence;
+        }
+        if (it == end) return optional<SV>{};
+        const auto& group = (*it)[it->size() > 1 ? 1 : 0];
+        if (!group.matched) return optional<SV>{};
+        return optional<SV>{SV(group.first, ToSz(group.length()))};
+      });
+}
+
+ValOr ExecuteSliceBuiltin(SF id, bool is_b, SV hay, SV needle,
+                          int64_t position) {
+  if (id == SF::kRegexpContains) {
+    LET(bool, found, CheckedRegexContains(hay, needle));
+    return Value(found);
+  }
+  if (In(id, SF::kRegexpMatch, SF::kByteRegexpMatch)) {
+    if (hay.empty()) hay = "";
+    return WithCachedRegex(needle, is_b, [&](const regex& re) {
+      return Value(std::regex_match(hay.data(), hay.data() + hay.size(), re));
+    });
+  }
+  if (In(id, SF::kRegexpInstr, SF::kByteRegexpInstr))
+    return RegexPosition(hay, is_b, needle, position);
   if (In(id, SF::kLength, SF::kCharLength, SF::kCharacterLength,
          SF::kOctetLength, SF::kByteLength))
     return Value((is_b || In(id, SF::kOctetLength, SF::kByteLength))
@@ -5890,9 +5914,10 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
   RET_IF(In(id, SF::kAddMonths, SF::kDateTrunc) &&
              first_t().GetType() == TT::kDate,
          {TT::kDate});
-  if (In(id, SF::kReverse, SF::kRepeat, SF::kReplace, SF::kLpad, SF::kRpad,
-         SF::kSubstr, SF::kSubstring, SF::kLeft, SF::kRight, SF::kTrim,
-         SF::kLtrim, SF::kRtrim, SF::kUpper, SF::kLower))
+  if (In(id, SF::kRegexpExtract, SF::kRegexpSubstr, SF::kReverse, SF::kRepeat,
+         SF::kReplace, SF::kLpad, SF::kRpad, SF::kSubstr, SF::kSubstring,
+         SF::kLeft, SF::kRight, SF::kTrim, SF::kLtrim, SF::kRtrim, SF::kUpper,
+         SF::kLower))
     return {first_t().GetType() == TT::kBytes ? TT::kBytes : TT::kVarChar};
   if (id == SF::kConcat) {
     bool bytes = false;

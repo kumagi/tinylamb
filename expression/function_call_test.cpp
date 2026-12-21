@@ -2310,6 +2310,30 @@ TEST(FunctionCallTest, ReplaceUsesFirstArgumentTypeForMixedTextAndBytes) {
   }
 }
 
+TEST(FunctionCallTest, RegexExtractionPreservesInputDomainAndEmptyMatches) {
+  const Schema schema;
+  for (bool bytes : {false, true}) {
+    auto text = [bytes](std::string_view s) {
+      return ConstantValueExp(bytes ? Value::Bytes(s) : Value(std::string(s)));
+    };
+    for (auto name :
+         {"regexp_extract", "regexp_substr", "byte_regexp_extract"}) {
+      if (!bytes && std::string_view(name) == "byte_regexp_extract") continue;
+      const auto call = FunctionCallExp(name, {text("abc"), text("a()bc")});
+      const auto absent = FunctionCallExp(name, {text("abc"), text("a(z)?bc")});
+
+      ASSIGN_OR_ASSERT_FAIL(Value, result, call->TryEvaluate(Row{}, schema));
+      ASSIGN_OR_ASSERT_FAIL(Value, missing, absent->TryEvaluate(Row{}, schema));
+
+      const auto type = bytes ? TypeTag::kBytes : TypeTag::kVarChar;
+      EXPECT_EQ(call->ResultType(schema).GetType(), type);
+      EXPECT_EQ(call->ResultType(schema, schema).GetType(), type);
+      EXPECT_EQ(result, bytes ? Value::Bytes("") : Value(""));
+      EXPECT_TRUE(missing.IsNull());
+    }
+  }
+}
+
 TEST(FunctionCallTest, ReplaceRejectsOversizedExpansionBeforeAllocation) {
   const std::string block(65536, 'a');
 

@@ -506,6 +506,39 @@ TEST_F(SqlFunctionCoverageTest, SplitBranches) {
   ExpectError("SELECT SPLIT_SUBSTR('a', '-', 1, 2, 3)");
 }
 
+TEST_F(SqlFunctionCoverageTest, RegexColumnOutputsRebindPatternAndPosition) {
+  auto run = [&](const std::string& sql) {
+    return RunSql(engine_.get(), context_.get(), sql);
+  };
+  run("CREATE TABLE rx(id INT64, s STRING, b BYTES)");
+  run("INSERT INTO rx VALUES (1, 'ab12cd34', b'ab12cd34'), "
+      "(2, 'no digits', b'no digits'), (3, NULL, NULL)");
+  auto query = [&](const std::string& pattern, int position) {
+    const auto args = "'" + pattern + "', " + std::to_string(position) + ")";
+    return run("SELECT id, REGEXP_EXTRACT(s, " + args +
+               ", REGEXP_EXTRACT(b, b" + args + ", REGEXP_INSTR(s, " + args +
+               " FROM rx ORDER BY id");
+  };
+
+  const auto first = query("[0-9]+", 1);
+  const auto next = query("[0-9]+", 5);
+  const auto letters = query("[a-z]+", 1);
+
+  ASSERT_EQ(first.size(), 3U);
+  ASSERT_EQ(next.size(), 3U);
+  ASSERT_EQ(letters.size(), 3U);
+  EXPECT_EQ(first[0],
+            Row({Value(1), Value("12"), Value::Bytes("12"), Value(3)}));
+  EXPECT_EQ(first[1], Row({Value(2), Value(), Value(), Value(0)}));
+  EXPECT_EQ(first[2], Row({Value(3), Value(), Value(), Value()}));
+  EXPECT_EQ(next[0],
+            Row({Value(1), Value("34"), Value::Bytes("34"), Value(7)}));
+  EXPECT_EQ(letters[0],
+            Row({Value(1), Value("ab"), Value::Bytes("ab"), Value(1)}));
+  EXPECT_EQ(letters[1],
+            Row({Value(2), Value("no"), Value::Bytes("no"), Value(1)}));
+}
+
 TEST_F(SqlFunctionCoverageTest, RegexpFamilyBranches) {
   ExpectRow("SELECT REGEXP_CONTAINS('abc', 'b'), REGEXP_CONTAINS('abc', '^b')",
             Row({Value(true), Value(false)}));

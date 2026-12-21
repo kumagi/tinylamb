@@ -122,6 +122,15 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   } else if (id == ScalarFunctionId::kRepeat) {
     ASSIGN_OR_RETURN(RepeatedText, text, RepeatedText::Prepare(input, arg));
     result = MakeSlice(text.Size(), [&](char* dst) { text.WriteTo(dst); });
+  } else if ((id == ScalarFunctionId::kRegexpExtract ||
+              id == ScalarFunctionId::kByteRegexpExtract ||
+              id == ScalarFunctionId::kRegexpSubstr) &&
+             second) {
+    ASSIGN_OR_RETURN(
+        std::optional<std::string_view>, match,
+        RegexExtractView(input, bytes, *second, length.value_or(1)));
+    if (!match) return static_cast<const StringSlice*>(nullptr);
+    result = Borrow(*match);
   } else if (LambScalar::IsTrim(id)) {
     ASSIGN_OR_RETURN(std::string_view, part,
                      TrimView(input, bytes, id, second));
@@ -2229,6 +2238,7 @@ extern "C" uint64_t TinylambTextResult(LambStageArena* arena,
       arena->RecordFailure(status.GetCode());
       return 2;
     }
+    if (!result.Value()) return 3;
     *bits = std::bit_cast<uint64_t>(result.Value());
     return 0;
   } catch (const std::bad_alloc&) {
@@ -2511,8 +2521,10 @@ extern "C" uint64_t TinylambFixedBuiltin(uint32_t tag, uint32_t signature,
                            tag & (1u << (16 + i)));
     };
     if (LambScalar::SliceInput(first))
-      return ExecuteSliceBuiltin(id, first == ValueType::kBytes, view(lhs, 0),
-                                 rhs ? view(rhs, 1) : std::string_view{});
+      return ExecuteSliceBuiltin(
+          id, first == ValueType::kBytes, view(lhs, 0),
+          rhs ? view(rhs, 1) : std::string_view{},
+          last == ValueType::kInt64 ? std::bit_cast<int64_t>(third) : 1);
     auto read = [&](ValueType type, uint64_t word, unsigned i) {
       if (type == ValueType::kNull) return Value();
       if (!LambScalar::SliceInput(type))

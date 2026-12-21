@@ -288,9 +288,9 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [関数レジストリ](../../expression/function_registry.hpp) の `kUnknown` を除く 286 ID を一度ずつ分類する。固定名は先頭の登録名、動的な EXTRACT は列挙名を使う。別名は二重に数えない。
 
-[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE、NUMERIC の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 117 ID、302 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
+[EveryDeclaredBuiltinSignatureFormsAStage](../../expression/jit_test.cpp) は INT64、DOUBLE、VARCHAR、BYTES、DATE、NUMERIC の 1〜3 引数を順序付きで列挙する。[BuiltinResult](../../expression/lamb_scalar.hpp) が受け付けた 125 ID、322 シグネチャで入力命令と呼出命令を検証し、LLVM 有効時にコンパイルした。下表の括弧は引数型の組合せ数を表す。専用命令の 7 ID は [Match](../../executor/detail/high_program.cpp) の分岐を別に集計した。
 
-残り 162 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
+残り 154 ID はこの二経路の対象外。別の評価器での対応、SQL からの到達性、すべての型・照合・引数数での対応、インライン化、実行結果の一致はこの集計から判断できない。移行時には各関数で AST 差分、未選択行、エラー、再束縛、可変長結果の寿命を検査する。
 
 [CalendarUnitsPreserveNullDefaultsAndErrors と CalendarThirdArgumentRebindsWithoutRecompilation](../../executor/high_ir_test.cpp) は DATE と可変長引数を混ぜた呼出しで、単位の NULL、無効な指定、非選択行、曜日の列読み、同一カーネルでの再束縛を確認する。
 
@@ -311,6 +311,8 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [ExplicitNumericCastLeavesPredicateDomain](../../executor/high_ir_test.cpp) は比較結果と BOOL 列を INT64・FLOAT64・NUMERIC に変換し、算術への接続、非選択行、NULL、子のオーバーフローを通常評価と LLVM で検査する。[BooleanCastsPreserveUnknownAndFirstFailure](../../expression/differential_test.cpp) は文字列からの BOOL 変換と数値変換を重ね、内側と外側で SAFE_CAST の位置を交換する。
 
+[RegexBuiltinsRespectMasksNullsAndRecovery](../../executor/high_ir_test.cpp) は動的なパターンと開始位置で、非選択行、無効な式、UTF-8、埋め込み NUL、空の一致と不参加、長い借用結果を確認する。[RegexStagesRespectNullsGuardsAndRecovery](../../expression/differential_test.cpp) では選択・射影、ワーカー、短絡、エラー回復を比較する。
+
 [TextBoolCastsKeepPredicateAndMaskInvalidRows と NumericBoolCastsKeepUnknownAndOperandFailures](../../executor/high_ir_test.cpp) は同一入力からの BOOL と INT64 の変換、埋め込み NUL、NaN、負のゼロ、NUMERIC、静的 NULL、変換前の失敗を検査する。[BooleanCastsPreserveUnknownAndFirstFailure](../../expression/differential_test.cpp) は AND・OR、IFERROR、COALESCE で評価順と最初のエラー文を照合する。
 
 [DateOffsetsCheckRangeBeforePublishingDays](../../executor/high_ir_test.cpp) は日付の格納上限・下限を 1 日越える加減算、整数の両端、NULL、IFERROR と ISERROR を検査する。[DateArithmeticComposesWithCastsAndCheckedReplay](../../expression/differential_test.cpp) では日付の差、比較、CAST と組み合わせ、再実行時に最初の失敗の種別とメッセージが AST に一致することを要求する。
@@ -323,11 +325,12 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProgramTest](../../executor/high_ir_test.cpp) は AST と通常評価・LLVM の係数の上位、下位、小数桁、NULL とエラーを比較する。選択行の順序、リテラル再束縛、分岐、変換、オーバーフローも対象とする。`NumericOperandsKeepEveryDigitAndScale` では NUMERIC 同士と INT64 との両方向の `NULLIF`、右辺のゼロ除算も検査する。[NumericArenaFailureCannotBeCaughtByIsError](../../expression/jit_test.cpp) は NULL 行の読み飛ばしとメモリ不足の伝播を検査する。
 
-### kCallBuiltin（117 ID）
+### kCallBuiltin（125 ID）
 
 `__bit_and` (1), `__bit_or` (1), `__bit_xor` (1), `__shift_left` (1), `__shift_right` (1), `abs` (3),
 `acos` (2), `add_months` (1), `ascii` (2), `asin` (2), `atan2` (4), `atan` (2),
 `bit_count` (1), `byte_left` (1), `byte_length` (2), `byte_reverse` (1), `byte_right` (1), `byte_strpos` (2),
+`byte_regexp_extract` (2), `byte_regexp_instr` (2), `byte_regexp_match` (1),
 `byte_substr` (2), `cbrt` (2), `ceil` (3), `ceiling` (3), `char_length` (2), `character_length` (2),
 `concat` (2), `contains_substr` (1), `cos` (2), `cosh` (2), `cot` (2), `coth` (2),
 `csc` (2), `csch` (2), `date_diff` (1), `date_from_unix_date` (1), `date_trunc` (1), `degrees` (2), `div` (4), `ends_with` (2),
@@ -337,7 +340,8 @@ NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProg
 `from_base32` (2), `from_base64` (2), `from_hex` (2), `greatest` (10), `ieee_divide` (4), `instr` (1),
 `is_inf` (3), `is_nan` (3), `last_day` (2), `least` (10), `left` (2), `length` (2),
 `ln` (2), `log10` (2), `log` (6), `lower` (2), `lpad` (6), `ltrim` (4), `mod` (4), `months_between` (1), `next_day` (1),
-`octet_length` (2), `pow` (4), `power` (4), `radians` (2), `repeat` (2), `replace` (8), `reverse` (2),
+`octet_length` (2), `pow` (4), `power` (4), `radians` (2), `regexp_contains` (1), `regexp_extract` (4),
+`regexp_instr` (4), `regexp_match` (2), `regexp_substr` (4), `repeat` (2), `replace` (8), `reverse` (2),
 `right` (2), `round` (6), `rpad` (6), `rtrim` (4), `safe_add` (9), `safe_convert_bytes_to_string` (1), `safe_divide` (9),
 `safe_multiply` (9), `safe_negate` (3), `safe_subtract` (9), `sec` (2), `sech` (2), `sign` (3),
 `sin` (2), `sinh` (2), `sqrt` (2), `starts_with` (2), `strpos` (4), `substr` (4),
@@ -379,11 +383,9 @@ NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProg
 `timestamp_add`, `timestamp_bucket`, `timestamp_diff`, `timestamp_sub`, `timestamp_trunc`, `unix_micros`,
 `unix_millis`, `unix_seconds`, `week`
 
-### 正規表現（13 ID）
+### 正規表現（5 ID）
 
-`byte_regexp_extract`, `byte_regexp_extract_all`, `byte_regexp_instr`, `byte_regexp_match`, `byte_regexp_replace`, `regexp_contains`,
-`regexp_extract`, `regexp_extract_all`, `regexp_extract_groups`, `regexp_instr`, `regexp_match`, `regexp_replace`,
-`regexp_substr`
+`byte_regexp_extract_all`, `byte_regexp_replace`, `regexp_extract_all`, `regexp_extract_groups`, `regexp_replace`
 
 ### 文脈・乱数・明示的エラー（5 ID）
 

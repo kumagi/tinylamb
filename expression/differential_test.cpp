@@ -1045,6 +1045,49 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
   tally.Summarize("like");
 }
 
+TEST(DifferentialTest, RegexStagesRespectNullsGuardsAndRecovery) {
+  using enum BinaryOperation;
+  const auto s = ColumnValueExp("s"), pattern = ColumnValueExp("t");
+  const auto skip = ConstantValueExp(TextValue("skip"));
+  const auto position = ConstantValueExp(Value(2));
+  const auto extracted =
+      FunctionCallExp("regexp_extract", {s, pattern, position});
+  const std::vector<Row> rows{Row({TextValue("a12b"), TextValue("([0-9]+)")}),
+                              Row({TextValue("猫42"), TextValue("[0-9]+")}),
+                              Row({TextValue("x"), TextValue("(a)?x")}),
+                              Row({TextValue("ab"), TextValue("(a)(b)")}),
+                              Row({TextValue("none"), TextValue("^z")}),
+                              Row({TextValue(""), TextValue("^$")}),
+                              Row({TextValue("skip"), TextValue("[")}),
+                              Row({TextValue("fail"), TextValue("(")}),
+                              Row({Value(), TextValue("[")}),
+                              Row({TextValue("a"), Value()}),
+                              Row({Value(), Value()})};
+
+  for (const auto* name : {"regexp_contains", "regexp_match"}) {
+    SCOPED_TRACE(name);
+    const auto test = FunctionCallExp(name, {s, pattern});
+    CheckScalarStage(test, StringSchema(), rows);
+    CheckScalarStage(BinaryExpressionExp(
+                         BinaryExpressionExp(s, kNotEquals, skip), kAnd, test),
+                     StringSchema(), rows);
+    CheckScalarStage(
+        BinaryExpressionExp(BinaryExpressionExp(s, kEquals, skip), kOr, test),
+        StringSchema(), rows);
+  }
+  for (const auto& expr :
+       {FunctionCallExp("regexp_instr", {s, pattern}),
+        FunctionCallExp("regexp_extract", {s, pattern}),
+        FunctionCallExp("regexp_substr", {s, pattern}), extracted,
+        FunctionCallExp("regexp_instr", {s, pattern, position})}) {
+    SCOPED_TRACE(expr->ToString());
+    CheckScalarStage(expr, StringSchema(), rows);
+    CheckScalarStage(FunctionCallExp("iserror", {expr}), StringSchema(), rows);
+  }
+  CheckScalarStage(FunctionCallExp("iferror", {extracted, s}), StringSchema(),
+                   rows);
+}
+
 TEST(DifferentialTest, Evaluate_StringConcatenation_MatchesAcrossPaths) {
   const std::vector<Row> rows{
       Row({TextValue("foo"), TextValue("bar")}),

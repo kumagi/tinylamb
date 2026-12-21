@@ -46,7 +46,14 @@ class FunctionCallExpression;
 [[nodiscard]] StatusOr<Value> ExecuteSliceBuiltin(ScalarFunctionId id,
                                                   bool bytes,
                                                   std::string_view input,
-                                                  std::string_view second = {});
+                                                  std::string_view second = {},
+                                                  int64_t position = 1);
+
+// The matched group borrows input. An absent group is SQL NULL, distinct
+// from a group that matched an empty string.
+[[nodiscard]] StatusOr<std::optional<std::string_view>> RegexExtractView(
+    std::string_view input, bool bytes, std::string_view pattern,
+    int64_t position = 1, int64_t occurrence = 1);
 
 // The result borrows input. An omitted cutset selects whitespace, whereas
 // an explicitly empty cutset preserves the entire input.
