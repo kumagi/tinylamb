@@ -40,11 +40,28 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
+#include "index/index.hpp"
+#include "plan/aggregation_plan.hpp"
+#include "plan/band_join_plan.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/incremental_sort_plan.hpp"
+#include "plan/index_only_scan_plan.hpp"
+#include "plan/index_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
+#include "plan/merge_join_plan.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/search/order_fsm.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/set_operation_plan.hpp"
+#include "plan/skip_scan_distinct_plan.hpp"
+#include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
+#include "plan/window_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
@@ -286,7 +303,24 @@ std::string SummaryCollation(const std::vector<std::string>& per_key) {
   return any_ci ? std::string(CollationName(Collation::kCaseInsensitive))
                 : std::string{};
 }
-std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
+constexpr size_t kMaxOrderCands = 8;
+
+void TrimOrderProps(PP& p, size_t n) {
+  p.ordering.resize(n);
+  if (p.sort_ascending.size() > n) {
+    p.sort_ascending.resize(n);
+  }
+  if (p.sort_nulls_first.size() > n) {
+    p.sort_nulls_first.resize(n);
+  }
+  if (p.sort_collations.size() > n) {
+    p.sort_collations.resize(n);
+  }
+  p.collation = SummaryCollation(p.sort_collations);
+}
+
+std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
+                                                 const LE& e,
                                                  std::vector<PP> base,
                                                  const RuleContext& ctx,
                                                  const PP& props) {
@@ -296,9 +330,8 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
   if (ctx.distribution && e.operation == LO::kJoin && base.size() == 2) {
     return DistributedJoinRequirements(m, e, props, *ctx.distribution);
   }
-  const bool is_topn1 = e.operation == LO::kTopN && base.size() == 1;
-  const auto fill_coll = [&](PP& p) {
-    auto inferred = MemoColsCollations(m, e.children[0], p.ordering);
+  const auto fill_coll = [&](GroupId cg, PP& p) {
+    auto inferred = MemoColsCollations(m, cg, p.ordering);
     if (p.sort_collations.size() < inferred.size()) {
       p.sort_collations.resize(inferred.size());
     }
@@ -309,35 +342,49 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
     }
     p.collation = SummaryCollation(p.sort_collations);
   };
+  const auto make_soft_ord =
+      [&](GroupId cg, const std::vector<Col>& cols, std::vector<bool> asc,
+          std::vector<std::optional<bool>> nf, std::vector<std::string> colls,
+          const PP& tmpl) {
+        PP p = tmpl;
+        p.ordering = cols;
+        p.sort_ascending = std::move(asc);
+        p.sort_nulls_first = std::move(nf);
+        p.sort_collations = std::move(colls);
+        p.ordering_required = false;
+        fill_coll(cg, p);
+        return p;
+      };
+  const bool is_topn1 = e.operation == LO::kTopN && base.size() == 1;
   if (is_topn1 && !base[0].ordering.empty()) {
-    fill_coll(base[0]);
+    fill_coll(e.children[0], base[0]);
   }
   std::vector<std::vector<PP>> sets{base};
+  const auto add_cand = [&](std::vector<PP> cand) {
+    if (sets.size() < kMaxOrderCands && !Has(sets, cand)) {
+      sets.push_back(std::move(cand));
+    }
+  };
   if (is_topn1) {
+    // Always offer unordered input so TopN compares OocTopNSink heap against
+    // an ordered child (e.g. IndexScan + Limit).
+    PP unord = base[0];
+    ClearOrdering(unord);
+    add_cand({std::move(unord)});
     for (size_t pfx = base[0].ordering.size(); pfx > 1;) {
       auto part = base;
-      part[0].ordering.resize(--pfx);
-      if (!part[0].sort_ascending.empty()) {
-        part[0].sort_ascending.resize(pfx);
-      }
-      if (!part[0].sort_nulls_first.empty()) {
-        part[0].sort_nulls_first.resize(pfx);
-      }
-      if (!part[0].sort_collations.empty()) {
-        part[0].sort_collations.resize(pfx);
-      }
-      part[0].collation = SummaryCollation(part[0].sort_collations);
-      sets.push_back(std::move(part));
+      TrimOrderProps(part[0], --pfx);
+      add_cand(std::move(part));
     }
   }
   if (e.children.size() == 1 &&
       OneOf(e.operation, LO::kAggregation, LO::kSort)) {
-    auto ord = base;
-    ord[0].ordering.clear();
-    ord[0].sort_collations.clear();
     const bool is_sort = e.operation == LO::kSort;
     const auto& ak = e.grouping_sets.empty() ? e.partition_by : e.grouping_sets;
     const size_t n = is_sort ? e.target_list.size() : ak.size();
+    std::vector<Col> cols;
+    std::vector<std::string> colls;
+    bool all_cols = (n > 0);
     for (size_t k = 0; k < n; ++k) {
       const Expr& key = is_sort ? e.target_list[k].expression : ak[k];
       const Collation kc = CollationOfExpression(key);
@@ -345,26 +392,556 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, const LE& e,
                                     ? plan_detail::UnwrapCollateKey(key)
                                     : key.get();
       if (!u || u->Type() != TT::kColumnValue) {
-        ord[0].ordering.clear();
-        ord[0].sort_collations.clear();
+        all_cols = false;
         break;
       }
-      ord[0].ordering.push_back(u->AsColumnValue().GetColumnName());
-      ord[0].sort_collations.emplace_back(CollationName(kc));
+      cols.push_back(u->AsColumnValue().GetColumnName());
+      colls.emplace_back(CollationName(kc));
     }
-    if (!ord[0].ordering.empty()) {
-      ord[0].sort_ascending =
-          is_sort ? e.sort_ascending : std::vector<bool>(n, true);
-      ord[0].sort_nulls_first = is_sort
-                                    ? e.sort_nulls_first
-                                    : std::vector<std::optional<bool>>(n, true);
-      fill_coll(ord[0]);
-      if (!Has(sets, ord)) {
-        sets.push_back(std::move(ord));
+    if (all_cols) {
+      auto asc = is_sort ? e.sort_ascending : std::vector<bool>(n, true);
+      auto nf = is_sort ? e.sort_nulls_first
+                        : std::vector<std::optional<bool>>(n, true);
+      PP full = make_soft_ord(e.children[0], cols, asc, nf, colls, base[0]);
+      add_cand({full});
+      if (is_sort && cols.size() >= 2) {
+        // Strict non-empty prefixes enable IncrementalSort over indexed inputs.
+        for (size_t pfx = cols.size() - 1; pfx >= 1; --pfx) {
+          PP part = full;
+          TrimOrderProps(part, pfx);
+          add_cand({std::move(part)});
+        }
+      } else if (!is_sort && !props.ordering.empty() && cols.size() >= 2) {
+        // StreamAgg may group in parent-required key permutation if it covers
+        // the exact same group-key set.
+        std::vector<Col> perm;
+        std::vector<std::string> pcolls;
+        for (const Col& req_c : props.ordering) {
+          const auto it = rg::find(cols, req_c);
+          if (it == cols.end()) {
+            perm.clear();
+            break;
+          }
+          perm.push_back(*it);
+          pcolls.push_back(colls[static_cast<size_t>(it - cols.begin())]);
+        }
+        if (perm.size() == cols.size()) {
+          add_cand({make_soft_ord(
+              e.children[0], std::move(perm),
+              std::vector<bool>(cols.size(), true),
+              std::vector<std::optional<bool>>(cols.size(), true),
+              std::move(pcolls), base[0])});
+        }
       }
     }
+  } else if (e.children.size() == 1 && e.operation == LO::kDistinct) {
+    if (!props.ordering.empty()) {
+      add_cand({make_soft_ord(e.children[0], props.ordering,
+                              props.sort_ascending, props.sort_nulls_first,
+                              props.sort_collations, base[0])});
+    }
+    if (!e.target_list.empty()) {
+      std::vector<Col> dcols;
+      std::vector<std::string> dcolls;
+      for (const NE& ne : e.target_list) {
+        if (!IsCol(ne.expression)) {
+          dcols.clear();
+          break;
+        }
+        dcols.push_back(ColOf(ne.expression));
+        dcolls.emplace_back(
+            CollationName(CollationOfExpression(ne.expression)));
+      }
+      if (!dcols.empty()) {
+        add_cand({make_soft_ord(
+            e.children[0], dcols, std::vector<bool>(dcols.size(), true),
+            std::vector<std::optional<bool>>(dcols.size(), true), dcolls,
+            base[0])});
+      }
+    }
+  } else if (e.children.size() == 1 && e.operation == LO::kWindow &&
+             !e.target_list.empty() && e.target_list[0].expression &&
+             e.target_list[0].expression->Type() == TT::kWindowFunctionExp) {
+    const auto& wf =
+        e.target_list[0].expression->AsWindowFunctionCallExpression();
+    std::vector<Col> wcols;
+    std::vector<bool> wasc;
+    std::vector<std::optional<bool>> wnf;
+    std::vector<std::string> wcolls;
+    bool ok = true;
+    for (const Expr& pe : wf.partition_by) {
+      const Collation kc = CollationOfExpression(pe);
+      const ExpressionBase* u =
+          kc != Collation::kNone ? plan_detail::UnwrapCollateKey(pe) : pe.get();
+      if (!u || u->Type() != TT::kColumnValue) {
+        ok = false;
+        break;
+      }
+      wcols.push_back(u->AsColumnValue().GetColumnName());
+      wasc.push_back(true);
+      wnf.push_back(true);
+      wcolls.emplace_back(CollationName(kc));
+    }
+    if (ok) {
+      for (const WindowOrderTerm& term : wf.order_by) {
+        const Expr& oe = term.expression;
+        const Collation kc = CollationOfExpression(oe);
+        const ExpressionBase* u = kc != Collation::kNone
+                                      ? plan_detail::UnwrapCollateKey(oe)
+                                      : oe.get();
+        if (!u || u->Type() != TT::kColumnValue) {
+          break;
+        }
+        wcols.push_back(u->AsColumnValue().GetColumnName());
+        wasc.push_back(term.ascending);
+        wnf.push_back(term.nulls_first);
+        wcolls.emplace_back(CollationName(kc));
+      }
+      if (!wcols.empty()) {
+        add_cand(
+            {make_soft_ord(e.children[0], std::move(wcols), std::move(wasc),
+                           std::move(wnf), std::move(wcolls), base[0])});
+      }
+    }
+  } else if (e.children.size() == 2 &&
+             OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
+                   LO::kAntiJoin) &&
+             base.size() == 2) {
+    // Preserve probe-side order for IndexJoin / Left-preserving joins.
+    if (!props.ordering.empty()) {
+      std::vector<PP> left_ord = base;
+      left_ord[0] =
+          make_soft_ord(e.children[0], props.ordering, props.sort_ascending,
+                        props.sort_nulls_first, props.sort_collations, base[0]);
+      add_cand(std::move(left_ord));
+    }
+    // Equi-join / band-join key interesting orders for MergeJoin / BandJoin.
+    if (e.predicate && *e.predicate && e.children[0] < m.GroupCount() &&
+        e.children[1] < m.GroupCount()) {
+      const auto& lrels = m.Get(e.children[0]).relations;
+      const auto& rrels = m.Get(e.children[1]).relations;
+      std::vector<Col> lkeys, rkeys;
+      std::vector<std::string> kcolls;
+      for (const Expr& conj : SplitConjuncts(*e.predicate)) {
+        if (!conj || conj->Type() != TT::kBinaryExp) {
+          continue;
+        }
+        const auto& b = conj->AsBinaryExpression();
+        if (!OneOf(b.Op(), BinaryOperation::kEquals, BinaryOperation::kLessThan,
+                   BinaryOperation::kLessThanEquals,
+                   BinaryOperation::kGreaterThan,
+                   BinaryOperation::kGreaterThanEquals) ||
+            !IsCol(b.Left()) || !IsCol(b.Right())) {
+          continue;
+        }
+        const Col& c1 = ColOf(b.Left());
+        const Col& c2 = ColOf(b.Right());
+        if (Has(lrels, c1.schema) && Has(rrels, c2.schema)) {
+          lkeys.push_back(c1);
+          rkeys.push_back(c2);
+          kcolls.emplace_back(CollationName(CollationOfExpression(b.Left())));
+        } else if (Has(rrels, c1.schema) && Has(lrels, c2.schema)) {
+          lkeys.push_back(c2);
+          rkeys.push_back(c1);
+          kcolls.emplace_back(CollationName(CollationOfExpression(b.Right())));
+        }
+      }
+      if (!lkeys.empty()) {
+        for (const bool asc : {true, false}) {
+          std::vector<PP> mj = base;
+          mj[0] = make_soft_ord(
+              e.children[0], lkeys, std::vector<bool>(lkeys.size(), asc),
+              std::vector<std::optional<bool>>(lkeys.size(), asc), kcolls,
+              base[0]);
+          mj[1] = make_soft_ord(
+              e.children[1], rkeys, std::vector<bool>(rkeys.size(), asc),
+              std::vector<std::optional<bool>>(rkeys.size(), asc), kcolls,
+              base[1]);
+          add_cand(std::move(mj));
+        }
+        // EC-aligned parent order on join keys when group has typed ECs.
+        if (!props.ordering.empty() && grp_id < m.GroupCount() &&
+            !m.Get(grp_id)
+                 .logical_properties.typed_equivalence_classes.empty()) {
+          const auto& tecs =
+              m.Get(grp_id).logical_properties.typed_equivalence_classes;
+          const bool aligned = rg::any_of(tecs, [&](const auto& tec) {
+            return Has(tec.columns, props.ordering.front().ToString()) &&
+                   (Has(tec.columns, lkeys.front().ToString()) ||
+                    Has(tec.columns, rkeys.front().ToString()));
+          });
+          if (aligned) {
+            std::vector<PP> mj = base;
+            mj[0] = make_soft_ord(e.children[0], lkeys, props.sort_ascending,
+                                  props.sort_nulls_first, kcolls, base[0]);
+            mj[1] = make_soft_ord(e.children[1], rkeys, props.sort_ascending,
+                                  props.sort_nulls_first, kcolls, base[1]);
+            add_cand(std::move(mj));
+          }
+        }
+      }
+    }
+  } else if (OneOf(e.operation, LO::kUnionAll, LO::kUnion, LO::kIntersect,
+                   LO::kIntersectAll, LO::kExcept, LO::kExceptAll) &&
+             !props.ordering.empty() && base.size() == e.children.size()) {
+    std::vector<PP> setop = base;
+    for (size_t i = 0; i < setop.size(); ++i) {
+      setop[i] =
+          make_soft_ord(e.children[i], props.ordering, props.sort_ascending,
+                        props.sort_nulls_first, props.sort_collations, base[i]);
+    }
+    add_cand(std::move(setop));
   }
   return sets;
+}
+
+bool ExtractProvidedOrderingImpl(const Memo& memo, const Group& grp,
+                                 const PlanBase& plan,
+                                 std::vector<ColumnOrderKeySpec>* out) {
+  auto resolve_expr_key = [&](const Expr& expr, bool asc,
+                              std::optional<bool> nf, Collation coll) -> bool {
+    const ExpressionBase* u = coll != Collation::kNone
+                                  ? plan_detail::UnwrapCollateKey(expr)
+                                  : expr.get();
+    if (!u || u->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const auto cid = memo.ResolveColumnId(u->AsColumnValue().GetColumnName(),
+                                          &grp.relations);
+    if (!cid.has_value()) {
+      return false;
+    }
+    out->push_back(ColumnOrderKeySpec{*cid, asc, nf, coll});
+    return true;
+  };
+  auto extract_sort_keys = [&](const std::vector<SortKey>& keys) {
+    for (const SortKey& k : keys) {
+      if (!resolve_expr_key(k.expression, k.ascending, k.nulls_first,
+                            k.collation)) {
+        break;
+      }
+    }
+    return !out->empty();
+  };
+  switch (plan.NodeKind()) {
+    case PlanKind::kSort:
+      return extract_sort_keys(static_cast<const SortPlan&>(plan).Keys());
+    case PlanKind::kIncrementalSort: {
+      const auto& is = static_cast<const IncrementalSortPlan&>(plan);
+      if (!extract_sort_keys(is.PrefixKeys())) {
+        return false;
+      }
+      if (out->size() == is.PrefixKeys().size()) {
+        extract_sort_keys(is.SuffixKeys());
+      }
+      return true;
+    }
+    case PlanKind::kTopN: {
+      const auto& tn = static_cast<const TopNPlan&>(plan);
+      for (const TopNKey& k : tn.Keys()) {
+        if (!resolve_expr_key(k.expression, k.ascending, k.nulls_first,
+                              k.collation)) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    case PlanKind::kSetOperation:
+      return extract_sort_keys(
+          static_cast<const SetOperationPlan&>(plan).OrderKeys());
+    case PlanKind::kAggregation: {
+      const auto& agg = static_cast<const AggregationPlan&>(plan);
+      if (agg.Strategy() != AggregationStrategy::kStream) {
+        return false;
+      }
+      const auto& gks = agg.GroupKeys();
+      for (size_t i = 0; i < gks.size(); ++i) {
+        if (!resolve_expr_key(gks[i].expression, true, true,
+                              agg.OrderCollationAt(i))) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    case PlanKind::kMergeJoin: {
+      const auto& mj = static_cast<const MergeJoinPlan&>(plan);
+      if (IsRightOuterJoinKind(mj.Kind()) || IsFullOuterJoinKind(mj.Kind()) ||
+          !mj.Left()) {
+        return false;
+      }
+      return ExtractProvidedOrderingImpl(memo, grp, *mj.Left(), out);
+    }
+    case PlanKind::kBandJoin: {
+      const auto& bj = static_cast<const BandJoinPlan&>(plan);
+      if (IsLeftOuterJoinKind(bj.Kind()) || IsRightOuterJoinKind(bj.Kind()) ||
+          IsFullOuterJoinKind(bj.Kind()) || bj.Kind() == JoinKind::kSingle ||
+          bj.LeftKeys().empty() || !bj.Left()) {
+        return false;
+      }
+      std::vector<ColumnOrderKeySpec> left_ord;
+      if (!ExtractProvidedOrderingImpl(memo, grp, *bj.Left(), &left_ord) ||
+          left_ord.empty()) {
+        return false;
+      }
+      const auto lcid =
+          memo.ResolveColumnId(bj.LeftKeys().front(), &grp.relations);
+      if (!lcid.has_value() || left_ord[0].column != *lcid ||
+          !left_ord[0].ascending) {
+        return false;
+      }
+      out->push_back(left_ord[0]);
+      return true;
+    }
+    case PlanKind::kFullScan: {
+      const auto& fs = static_cast<const FullScanPlan&>(plan);
+      if (!fs.ReportsClusteredOrder()) {
+        return false;
+      }
+      const slot_t col_slot = fs.ClusteredColumn();
+      const Schema& tsc = fs.ScanSource()->GetSchema();
+      if (col_slot >= tsc.ColumnCount()) {
+        return false;
+      }
+      const Col cname = tsc.GetColumn(col_slot).Name();
+      auto cid = memo.ResolveColumnId(cname, &grp.relations);
+      if (!cid.has_value() && grp.relations.size() == 1) {
+        cid = memo.ResolveColumnId(Col(grp.relations.front(), cname.name),
+                                   &grp.relations);
+      }
+      if (!cid.has_value()) {
+        return false;
+      }
+      out->push_back(ColumnOrderKeySpec{*cid, true, true, Collation::kNone});
+      return true;
+    }
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan: {
+      const Table* tbl = plan.ScanSource();
+      if (tbl == nullptr) {
+        return false;
+      }
+      const Index& idx =
+          plan.NodeKind() == PlanKind::kIndexScan
+              ? static_cast<const IndexScanPlan&>(plan).GetIndex()
+              : static_cast<const IndexOnlyScanPlan&>(plan).GetIndex();
+      const bool asc =
+          plan.NodeKind() == PlanKind::kIndexScan
+              ? static_cast<const IndexScanPlan&>(plan).IsAscending()
+              : static_cast<const IndexOnlyScanPlan&>(plan).IsAscending();
+      const Schema& tsc = tbl->GetSchema();
+      std::vector<Expr> pexprs;
+      std::vector<bool> pasc;
+      std::vector<std::optional<bool>> pnf;
+      for (size_t i = 0; i < idx.sc_.key_.size(); ++i) {
+        const slot_t slot = idx.sc_.key_[i];
+        if (slot >= tsc.ColumnCount()) {
+          break;
+        }
+        const Col cname = tsc.GetColumn(slot).Name();
+        pexprs.push_back(ColumnValueExp(cname));
+        pasc.push_back(asc);
+        pnf.push_back(asc);
+        if (!plan.IsOrderedBy(pexprs, pasc, pnf)) {
+          break;
+        }
+        auto cid = memo.ResolveColumnId(cname, &grp.relations);
+        if (!cid.has_value() && grp.relations.size() == 1) {
+          cid = memo.ResolveColumnId(Col(grp.relations.front(), cname.name),
+                                     &grp.relations);
+        }
+        if (!cid.has_value()) {
+          break;
+        }
+        out->push_back(
+            ColumnOrderKeySpec{*cid, asc, asc, plan.OrderCollationAt(i)});
+      }
+      return !out->empty();
+    }
+    case PlanKind::kSkipScanDistinct: {
+      const auto& ss = static_cast<const SkipScanDistinctPlan&>(plan);
+      if (ss.SelectItems().empty() || !IsCol(ss.SelectItems()[0].expression)) {
+        return false;
+      }
+      return resolve_expr_key(
+          ss.SelectItems()[0].expression, ss.IsAscending(), ss.IsAscending(),
+          CollationOfExpression(ss.SelectItems()[0].expression,
+                                ss.GetSchema()));
+    }
+    case PlanKind::kSelection: {
+      const auto& s = static_cast<const SelectionPlan&>(plan);
+      return s.Src() && ExtractProvidedOrderingImpl(memo, grp, *s.Src(), out);
+    }
+    case PlanKind::kLimit: {
+      const auto& l = static_cast<const LimitPlan&>(plan);
+      return l.Src() && ExtractProvidedOrderingImpl(memo, grp, *l.Src(), out);
+    }
+    case PlanKind::kSortDistinct: {
+      const auto& sd = static_cast<const SortDistinctPlan&>(plan);
+      return sd.Child() &&
+             ExtractProvidedOrderingImpl(memo, grp, *sd.Child(), out);
+    }
+    case PlanKind::kWindow: {
+      const auto& w = static_cast<const WindowPlan&>(plan);
+      return !w.SpillCapable() && w.GetSource() &&
+             ExtractProvidedOrderingImpl(memo, grp, *w.GetSource(), out);
+    }
+    case PlanKind::kRelationRename: {
+      const auto& rr = static_cast<const RelationRenamePlan&>(plan);
+      return rr.GetSource() &&
+             ExtractProvidedOrderingImpl(memo, grp, *rr.GetSource(), out);
+    }
+    case PlanKind::kProjection: {
+      const auto& pr = static_cast<const ProjectionPlan&>(plan);
+      if (!pr.GetSource()) {
+        return false;
+      }
+      std::vector<ColumnOrderKeySpec> child_ord;
+      if (!ExtractProvidedOrderingImpl(memo, grp, *pr.GetSource(),
+                                       &child_ord)) {
+        return false;
+      }
+      const auto& cols = pr.Columns();
+      const Schema& psc = pr.GetSchema();
+      for (const ColumnOrderKeySpec& ck : child_ord) {
+        bool mapped = false;
+        for (size_t i = 0; i < cols.size(); ++i) {
+          if (!IsCol(cols[i].expression)) {
+            continue;
+          }
+          const auto src_id =
+              memo.ResolveColumnId(ColOf(cols[i].expression), &grp.relations);
+          if (!src_id.has_value() || *src_id != ck.column) {
+            continue;
+          }
+          const Col out_col = i < psc.ColumnCount() ? psc.GetColumn(i).Name()
+                                                    : Col("", cols[i].name);
+          if (const auto out_id =
+                  memo.ResolveColumnId(out_col, &grp.relations)) {
+            out->push_back(ColumnOrderKeySpec{*out_id, ck.ascending,
+                                              ck.nulls_first, ck.collation});
+            mapped = true;
+            break;
+          }
+        }
+        if (!mapped) {
+          out->push_back(ck);
+        }
+      }
+      return !out->empty();
+    }
+    default:
+      return false;
+  }
+}
+
+bool OrderSatisfiedByPlan(const Memo& memo, const Group& grp, const Plan& plan,
+                          const PP& props, const std::vector<Expr>& req_ord,
+                          const std::vector<bool>& req_asc) {
+  if (!plan) {
+    return false;
+  }
+  if (plan->NodeKind() == PlanKind::kEmpty) {
+    return true;
+  }
+  if (plan->IsOrderedBy(req_ord, req_asc, props.sort_nulls_first) &&
+      SatisfiesOrderingCollation(plan, props)) {
+    return true;
+  }
+  const LogicalProperties& lp = grp.logical_properties;
+  std::vector<ColumnOrderKeySpec> req_specs;
+  req_specs.reserve(props.ordering.size());
+  const Collation fb_coll = CollationFromName(props.collation);
+  for (size_t i = 0; i < props.ordering.size(); ++i) {
+    const auto cid = memo.ResolveColumnId(props.ordering[i], &grp.relations);
+    if (!cid.has_value()) {
+      return false;
+    }
+    const bool asc_k = i < req_asc.size() ? req_asc[i] : true;
+    const std::optional<bool> nf_k = i < props.sort_nulls_first.size()
+                                         ? props.sort_nulls_first[i]
+                                         : std::nullopt;
+    const Collation coll_k = i < props.sort_collations.size()
+                                 ? CollationFromName(props.sort_collations[i])
+                                 : fb_coll;
+    req_specs.push_back(ColumnOrderKeySpec{*cid, asc_k, nf_k, coll_k});
+  }
+  std::vector<ColumnOrderKeySpec> prov_specs;
+  (void)ExtractProvidedOrderingImpl(memo, grp, *plan, &prov_specs);
+  ColumnOrderingEquivalenceSet oeq;
+  for (plan_ir::ColumnId cid : lp.constant_column_ids) {
+    oeq.AddConstant(cid, Collation::kBinary);
+  }
+  for (const TypedEquivalenceClass& tec : lp.typed_equivalence_classes) {
+    if (tec.column_ids.size() < 2) {
+      continue;
+    }
+    const Collation tc = static_cast<Collation>(tec.collation);
+    for (size_t i = 1; i < tec.column_ids.size(); ++i) {
+      oeq.AddEquivalence(tec.column_ids[0], tec.column_ids[i], tc);
+    }
+  }
+  for (const FunctionalDependency& fd : lp.functional_dependencies) {
+    if (fd.determinant_ids.empty() || fd.dependent_ids.empty() ||
+        fd.determinant_ids.size() != fd.determinant.size() ||
+        fd.dependent_ids.size() != fd.dependent.size()) {
+      continue;
+    }
+    Collation fc = Collation::kBinary;
+    for (const std::string& d : fd.determinant) {
+      const auto dot = d.find('.');
+      const Column* col = nullptr;
+      if (dot != std::string::npos) {
+        col = FindCol(memo.GetTableSchemas(), d.substr(0, dot),
+                      d.substr(dot + 1));
+      } else {
+        for (const std::string& r : grp.relations) {
+          col = FindCol(memo.GetTableSchemas(), r, d);
+          if (col != nullptr) {
+            break;
+          }
+        }
+      }
+      if (col != nullptr &&
+          col->GetCollation() ==
+              static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+        fc = Collation::kCaseInsensitive;
+        break;
+      }
+    }
+    oeq.AddFunctionalDep(ColumnFunctionalDep{
+        .determinant = fd.determinant_ids,
+        .dependent = fd.dependent_ids,
+        .collation = fc,
+    });
+  }
+  return oeq.Satisfies(prov_specs, req_specs, lp.not_null_column_ids);
+}
+
+std::vector<SortKey> BuildEnforcerKeys(const std::vector<Expr>& req_ord,
+                                       const std::vector<bool>& req_asc,
+                                       const PP& props) {
+  std::vector<SortKey> enforcer_keys;
+  enforcer_keys.reserve(req_ord.size());
+  const Collation fb_coll = CollationFromName(props.collation);
+  for (size_t ki = 0; ki < req_ord.size(); ++ki) {
+    const bool asc_k = ki < req_asc.size() ? req_asc[ki] : true;
+    const std::optional<bool> nf_k = ki < props.sort_nulls_first.size()
+                                         ? props.sort_nulls_first[ki]
+                                         : std::nullopt;
+    const Collation ck = ki < props.sort_collations.size()
+                             ? CollationFromName(props.sort_collations[ki])
+                             : fb_coll;
+    enforcer_keys.push_back(SortKey{req_ord[ki], asc_k, nf_k, ck});
+  }
+  return enforcer_keys;
+}
+
+bool AllSortKeysResolvable(const Schema& psc,
+                           const std::vector<Expr>& req_ord) {
+  return rg::all_of(req_ord, [&](const Expr& oe) {
+    return oe && oe->Type() == TT::kColumnValue &&
+           psc.Offset(oe->AsColumnValue().GetColumnName()) >= 0;
+  });
 }
 template <typename LabelT, typename Fn>
 bool RunGuarded(const char* kind, const LabelT& label, size_t* fails, Fn&& fn) {
@@ -2899,7 +3476,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
     const bool is_join = OneOf(e.operation, LO::kJoin, LO::kOuterJoin,
                                LO::kSemiJoin, LO::kAntiJoin);
     for (const auto& cp :
-         CandidateChildProps(memo_, e, std::move(base), ctx, props)) {
+         CandidateChildProps(memo_, g, e, std::move(base), ctx, props)) {
       std::vector<BestPlan> kids;
       kids.reserve(e.children.size());
       double ccost = 0;
@@ -3025,62 +3602,16 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               const double acc = alt.child_cost_override.value_or(ccost);
               double cost = acc + alt.local_cost;
               double score = cost;
-              bool order_satisfied =
-                  !need_ord || (alt.plan->IsOrderedBy(req_ord, req_asc,
-                                                      props.sort_nulls_first) &&
-                                SatisfiesOrderingCollation(alt.plan, props));
-              if (!order_satisfied && need_ord &&
-                  !memo_.Get(g)
-                       .logical_properties.equivalence_classes.empty() &&
-                  SatisfiesOrderingCollation(alt.plan, props)) {
-                // Phase 3E: check whether required ordering is satisfied via
-                // Memo equivalence classes (e.g. a.id = b.id ORDER BY b.id).
-                OrderingEquivalenceSet fsm;
-                for (const auto& ec :
-                     memo_.Get(g).logical_properties.equivalence_classes) {
-                  if (ec.size() < 2) continue;
-                  const std::string& first = *ec.begin();
-                  for (const std::string& col : ec) {
-                    if (col != first) fsm.AddEquivalence(first, col);
-                  }
-                }
-                std::vector<Expr> mapped_ord = req_ord;
-                bool any_mapped = false;
-                for (size_t ki = 0; ki < mapped_ord.size(); ++ki) {
-                  if (!mapped_ord[ki] ||
-                      mapped_ord[ki]->Type() != TT::kColumnValue) {
-                    continue;
-                  }
-                  const std::string col_str = mapped_ord[ki]
-                                                  ->AsColumnValue()
-                                                  .GetColumnName()
-                                                  .ToString();
-                  for (const auto& ec :
-                       memo_.Get(g).logical_properties.equivalence_classes) {
-                    if (!ec.contains(col_str)) continue;
-                    for (const std::string& alt_col : ec) {
-                      if (alt_col == col_str) continue;
-                      const size_t dot = alt_col.find('.');
-                      ColumnName cn = dot == std::string::npos
-                                          ? ColumnName("", alt_col)
-                                          : ColumnName(alt_col.substr(0, dot),
-                                                       alt_col.substr(dot + 1));
-                      if (alt.plan->GetSchema().Offset(cn) >= 0) {
-                        mapped_ord[ki] = ColumnValueExp(std::move(cn));
-                        any_mapped = true;
-                        break;
-                      }
-                    }
-                    break;
-                  }
-                }
-                if (any_mapped &&
-                    alt.plan->IsOrderedBy(mapped_ord, req_asc,
-                                          props.sort_nulls_first)) {
-                  order_satisfied = true;
-                }
-              }
+              const bool order_satisfied =
+                  !need_ord || OrderSatisfiedByPlan(memo_, mg, alt.plan, props,
+                                                    req_ord, req_asc);
               if (need_ord && !order_satisfied) {
+                if (props.ordering_required) {
+                  // True Cascades Sort Enforcer is emitted once below over
+                  // best_[g, unordered] (or matching prefix ->
+                  // IncrementalSort).
+                  continue;
+                }
                 const double rows = std::isfinite(alt.estimated_rows)
                                         ? std::max(0.0, alt.estimated_rows)
                                         : 0.0;
@@ -3089,44 +3620,6 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                 const double sort_cost =
                     (rows * std::log2(std::max(2.0, rows))) +
                     EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sb);
-                if (props.ordering_required) {
-                  const Schema& psc = alt.plan->GetSchema();
-                  const bool all_resolvable =
-                      rg::all_of(req_ord, [&](const Expr& oe) {
-                        return oe && oe->Type() == TT::kColumnValue &&
-                               psc.Offset(
-                                   oe->AsColumnValue().GetColumnName()) >= 0;
-                      });
-                  if (all_resolvable) {
-                    std::vector<SortKey> enforcer_keys;
-                    enforcer_keys.reserve(req_ord.size());
-                    const Collation fb_coll =
-                        CollationFromName(props.collation);
-                    for (size_t ki = 0; ki < req_ord.size(); ++ki) {
-                      const bool asc_k =
-                          ki < req_asc.size() ? req_asc[ki] : true;
-                      const std::optional<bool> nf_k =
-                          ki < props.sort_nulls_first.size()
-                              ? props.sort_nulls_first[ki]
-                              : std::nullopt;
-                      const Collation ck =
-                          ki < props.sort_collations.size()
-                              ? CollationFromName(props.sort_collations[ki])
-                              : fb_coll;
-                      enforcer_keys.push_back(
-                          SortKey{req_ord[ki], asc_k, nf_k, ck});
-                    }
-                    SortMemoryPolicy mp;
-                    mp.memory_budget_bytes = EffectiveOperatorMemoryBudgetBytes(
-                        ctx, size_t{64} << 20);
-                    mp.estimated_row_bytes = EffectiveEstimatedRowBytes(
-                        ctx, alt.plan->GetSchema(), 64);
-                    alt.plan = MakeSortPlan(std::move(alt.plan),
-                                            std::move(enforcer_keys), rows, mp);
-                    alt.local_cost += sort_cost;
-                    cost += sort_cost;
-                  }
-                }
                 score += sort_cost;
               }
               if (!std::isfinite(cost) || !std::isfinite(score)) {
@@ -3141,24 +3634,27 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               if (!best || score < best_score ||
                   (score == best_score && is_empty)) {
                 best_score = score;
+                PlanExplainInfo node_info = alt.plan->ExplainInfo();
+                node_info.rule_name =
+                    alt.rule_name.empty() ? "implementation" : alt.rule_name;
+                node_info.physical_operator = PhysOpName(alt.plan);
+                node_info.required_properties = FormatProps(props);
+                node_info.local_cost = alt.local_cost;
+                node_info.cumulative_cost = cost;
+                node_info.estimated_rows = alt.estimated_rows;
                 best = BestPlan{.plan = alt.plan,
                                 .cost = cost,
                                 .estimated_rows = alt.estimated_rows,
                                 .children_cost = acc,
                                 .group = g,
-                                .expression_index = idx};
-                if (alt.plan != nullptr && !is_root) {
-                  // Do not clobber cached ExplainInfo on a shared pass-through
-                  // child PlanBase (e.g. elided Sort or identity Projection).
+                                .expression_index = idx,
+                                .explain_info = node_info};
+                if (!is_root) {
                   const bool is_passthrough =
                       rg::any_of(kids, [&](const BestPlan& kp) {
                         return kp.plan.get() == alt.plan.get();
                       });
                   if (!is_passthrough) {
-                    PlanExplainInfo node_info = alt.plan->ExplainInfo();
-                    node_info.local_cost = alt.local_cost;
-                    node_info.cumulative_cost = cost;
-                    node_info.estimated_rows = alt.estimated_rows;
                     alt.plan->SetExplainInfo(std::move(node_info));
                   }
                 }
@@ -3168,6 +3664,151 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               }
             }
           });
+    }
+  }
+  // True Cascades Sort Enforcer: emit Sort / IncrementalSort ONCE over
+  // best_[g, unordered] (or cached strict-prefix winner), failing closed when
+  // any required sort key cannot be resolved on the child's schema.
+  if (need_ord && props.ordering_required) {
+    auto consider_enforcer = [&](const BestPlan& base_bp, size_t prefix_len) {
+      if (!base_bp.plan) {
+        return;
+      }
+      if (base_bp.plan->NodeKind() == PlanKind::kEmpty ||
+          OrderSatisfiedByPlan(memo_, mg, base_bp.plan, props, req_ord,
+                               req_asc)) {
+        if (!best || base_bp.cost < best_score) {
+          best_score = base_bp.cost;
+          best = BestPlan{.plan = base_bp.plan,
+                          .cost = base_bp.cost,
+                          .estimated_rows = base_bp.estimated_rows,
+                          .children_cost = base_bp.children_cost,
+                          .group = g,
+                          .expression_index = base_bp.expression_index,
+                          .explain_info = base_bp.explain_info};
+          if (is_root) {
+            best_alt = PlanAlternative{.plan = base_bp.plan,
+                                       .local_cost = 0.0,
+                                       .estimated_rows = base_bp.estimated_rows,
+                                       .rule_name = "order_enforcer_elided"};
+          }
+        }
+        return;
+      }
+      if (!AllSortKeysResolvable(base_bp.plan->GetSchema(), req_ord)) {
+        return;
+      }
+      const double rows = std::isfinite(base_bp.estimated_rows)
+                              ? std::max(0.0, base_bp.estimated_rows)
+                              : 0.0;
+      const MemoryBudget sb = EffectiveMemoryBudget(
+          ctx, base_bp.plan->GetSchema(), size_t{64} << 20, 64);
+      std::vector<SortKey> enforcer_keys =
+          BuildEnforcerKeys(req_ord, req_asc, props);
+      Plan wrapped;
+      double sort_cost = 0.0;
+      const char* rule_name = "sort_enforcer";
+      if (prefix_len > 0 && prefix_len < enforcer_keys.size()) {
+        std::vector<SortKey> pfx_keys(
+            enforcer_keys.begin(),
+            enforcer_keys.begin() + static_cast<std::ptrdiff_t>(prefix_len));
+        std::vector<SortKey> sfx_keys(
+            enforcer_keys.begin() + static_cast<std::ptrdiff_t>(prefix_len),
+            enforcer_keys.end());
+        const double group_est = std::max(
+            1.0, rows / std::pow(10.0, static_cast<double>(prefix_len)));
+        sort_cost = rows * std::log2(std::max(2.0, group_est));
+        wrapped = std::make_shared<IncrementalSortPlan>(
+            base_bp.plan, std::move(pfx_keys), std::move(sfx_keys));
+        rule_name = "incremental_sort_enforcer";
+      } else {
+        sort_cost = (rows * std::log2(std::max(2.0, rows))) +
+                    EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sb);
+        SortMemoryPolicy mp;
+        mp.memory_budget_bytes =
+            EffectiveOperatorMemoryBudgetBytes(ctx, size_t{64} << 20);
+        mp.estimated_row_bytes =
+            EffectiveEstimatedRowBytes(ctx, base_bp.plan->GetSchema(), 64);
+        wrapped =
+            MakeSortPlan(base_bp.plan, std::move(enforcer_keys), rows, mp);
+      }
+      const double total_cost = base_bp.cost + sort_cost;
+      if (!std::isfinite(total_cost)) {
+        return;
+      }
+      if (branch_and_bound_active_ && std::isfinite(ub) && total_cost >= ub) {
+        ++pruned_branches_;
+        any_pruned = true;
+        return;
+      }
+      if (!best || total_cost < best_score) {
+        best_score = total_cost;
+        PlanExplainInfo einfo{
+            .rule_name = rule_name,
+            .physical_operator = PhysOpName(wrapped),
+            .required_properties = FormatProps(props),
+            .provided_properties = FormatProps(props),
+            .local_cost = sort_cost,
+            .cumulative_cost = total_cost,
+            .estimated_rows = base_bp.estimated_rows,
+        };
+        if (!is_root) {
+          wrapped->SetExplainInfo(einfo);
+        }
+        best = BestPlan{.plan = wrapped,
+                        .cost = total_cost,
+                        .estimated_rows = base_bp.estimated_rows,
+                        .children_cost = base_bp.cost,
+                        .group = g,
+                        .expression_index = base_bp.expression_index,
+                        .explain_info = std::move(einfo)};
+        if (is_root) {
+          best_alt = PlanAlternative{.plan = std::move(wrapped),
+                                     .local_cost = sort_cost,
+                                     .estimated_rows = base_bp.estimated_rows,
+                                     .rule_name = rule_name};
+        }
+      }
+    };
+    PP unord_props = props;
+    ClearOrdering(unord_props);
+    bool en_cycle = false, en_pruned = false;
+    if (auto unord_best = OptimizeGroupImpl(g, unord_props, impl, ctx, kInf,
+                                            false, &en_cycle, &en_pruned)) {
+      size_t pfx_len = 0;
+      if (req_ord.size() >= 2 && unord_best->plan) {
+        for (size_t k = req_ord.size() - 1; k >= 1; --k) {
+          PP pfx_props = props;
+          TrimOrderProps(pfx_props, k);
+          std::vector<Expr> pe(
+              req_ord.begin(),
+              req_ord.begin() + static_cast<std::ptrdiff_t>(k));
+          std::vector<bool> pa(
+              req_asc.begin(),
+              req_asc.begin() + static_cast<std::ptrdiff_t>(k));
+          if (OrderSatisfiedByPlan(memo_, mg, unord_best->plan, pfx_props, pe,
+                                   pa)) {
+            pfx_len = k;
+            break;
+          }
+        }
+      }
+      consider_enforcer(*unord_best, pfx_len);
+    }
+    any_cycle |= en_cycle;
+    any_pruned |= en_pruned;
+    // Also consider already-memoized strict-prefix winners for IncrementalSort.
+    if (req_ord.size() >= 2) {
+      for (size_t k = req_ord.size() - 1; k >= 1; --k) {
+        PP pfx_props = props;
+        TrimOrderProps(pfx_props, k);
+        pfx_props.ordering_required = false;
+        const std::string pkey = IntegerToString(g) + '/' + pfx_props.Key();
+        if (const auto pit = best_.find(pkey);
+            pit != best_.end() && pit->second.exact && pit->second.best) {
+          consider_enforcer(*pit->second.best, k);
+        }
+      }
     }
   }
   if (is_root && best_alt) {
