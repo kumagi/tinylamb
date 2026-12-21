@@ -103,7 +103,7 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W1.3 の順序伝播**。R5 と集約への TopN 要求が、混合射影の直接参照を同じ規則でたどる。計算列があっても順序の接頭辞を保持し、[DISTINCT ON の実行試験](../../executor/high_ir_test.cpp) で先頭行の選択と後続行のエラーを検査する。[projected_run_head](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) でキーが連続する入力について、直前行との比較と最初の出現の同値性を示した。
 
-**W1.3 の列需要**。右ビルドの SEMI・ANTI・NULL 対応 ANTI は条件を満たせば右の比較キーだけを要求する。[ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout](../../executor/high_ir_test.cpp) でルートと射影下、複合キー、重複、NULL、空のビルド、残余述語による抑止を検査する。[project_build_keys](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) はキーの再束縛が正しければ三値の比較列全体が保たれることを示す。
+**W1.3 の列需要**。SEMI・ANTI と右ビルドの NULL 対応 ANTI は条件を満たせば右の比較キーだけを要求する。[左ビルドの試験](../../executor/high_ir_test.cpp) は右のキーの前に不要列を置き、左の重複行と NULL、異なる左右の列数、1 行ずつの再開と退避を検査する。[ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout](../../executor/high_ir_test.cpp) でルートと射影下、複合キー、重複、NULL、空のビルド、残余述語による抑止を検査する。[project_build_keys](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) はキーの再束縛が正しければ三値の比較列全体が保たれることを示す。
 
 ### Wave 2　複数出力 SSA と式の一本化（P3c、P4a、P5a・P5d・P5e）
 

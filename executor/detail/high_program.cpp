@@ -3443,15 +3443,15 @@ void HighProgram::Propagate(LambOp& node) {
     }
     case HighOp::kJoin: {
       if (node.HasHashBuild() && node.Join()->OutputsLeftOnly()) {
-        const auto& build = node.inputs[1];
-        if (node.Join()->build_left || node.predicate ||
-            !node.regions.empty() || node.live.size() != in.size() ||
-            node.inputs.front().keys.size() != build.keys.size())
+        const auto& right = node.inputs[1];
+        if (node.predicate || !node.regions.empty() ||
+            node.live.size() != in.size() ||
+            node.inputs.front().keys.size() != right.keys.size())
           break;
-        // The probe retains its positional ABI. The build contributes
-        // existence (including NULL evidence), never a payload column.
+        // The left input retains its positional ABI regardless of build
+        // direction. The right contributes only existence and NULL evidence.
         All(in);
-        for (auto key : build.keys)
+        for (auto key : right.keys)
           node.inputs[1].required[key] |= LambColumnDemand::kValue;
         return;
       }

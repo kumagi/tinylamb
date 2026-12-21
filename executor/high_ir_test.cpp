@@ -9912,6 +9912,75 @@ TEST(HighProgramTest, ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout) {
       3U);
 }
 
+TEST(HighProgramTest, LeftBuildExistenceJoinRetainsEveryLeftRowAcrossSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("left_existence_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  const std::vector<Row> rows{Row({Value(1), Value("first"), Value(7)}),
+                              Row({Value(2), Value("second"), Value(8)}),
+                              Row({Value(3), Value("third"), Value(7)}),
+                              Row({Value(4), Value("fourth"), Value()}),
+                              Row({Value(5), Value("fifth"), Value(8)})};
+  const auto left = std::make_shared<ValuesPlan>(
+      Schema("a", {Column("id", ValueType::kInt64),
+                   Column("payload", ValueType::kVarChar),
+                   Column("k", ValueType::kInt64)}),
+      rows);
+  const auto right = std::make_shared<ValuesPlan>(
+      Schema("b", {Column("unused", ValueType::kInt64),
+                   Column("k", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(8), Value(7)}), Row({Value(8), Value()}),
+                       Row({Value(9), Value(7)})});
+  auto& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore([&] { budget.SetTestAlwaysSpill(false); });
+  for (auto kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    auto join = std::make_shared<ProductPlan>(
+        left, std::vector<ColumnName>{ColumnName("a.k")}, right,
+        std::vector<ColumnName>{ColumnName("b.k")}, kind);
+    join->PreferBuildLeft();
+    const auto high = ImportHigh(join);
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto& root = high.Instructions().back();
+    ASSERT_TRUE(root.HasHashBuild());
+    ASSERT_TRUE(root.Join()->build_left);
+    EXPECT_EQ(LambColumnDemand::Count(root.inputs[0].required), 3U);
+    EXPECT_EQ(root.inputs[1].required,
+              (std::vector<uint8_t>{0, LambColumnDemand::kValue}));
+    const auto expected = kind == JoinKind::kSemi
+                              ? std::vector<Row>{rows[0], rows[2]}
+                              : std::vector<Row>{rows[1], rows[3], rows[4]};
+    for (bool spill : {false, true}) {
+      SCOPED_TRACE(spill);
+      budget.SetTestAlwaysSpill(spill);
+      ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                            PipelineLowering::Lower(join, tx));
+      ASSERT_SUCCESS(graph.Verify());
+      ASSERT_FALSE(graph.stages.empty());
+      auto sink = std::dynamic_pointer_cast<OocHashBuildSink>(
+          graph.stages.front().sink);
+      ASSERT_TRUE(sink);
+      ASSERT_TRUE(sink->State()->spec.build_left);
+
+      PipelineExecutor exec(&tx, std::move(graph));
+      std::vector<Row> actual;
+      DataChunk batch;
+      while (exec.NextBatch(&batch, 1)) {
+        ASSERT_EQ(batch.ColumnCount(), 3U);
+        for (size_t i = 0; i < batch.Size(); ++i)
+          actual.push_back(batch.RowAt(i));
+      }
+
+      ASSERT_SUCCESS(exec.GetStatus());
+      if (spill) EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
+      std::ranges::sort(actual, {},
+                        [](const Row& row) { return row[0].value.int_value; });
+      EXPECT_EQ(actual, expected);
+    }
+  }
+}
+
 TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
   auto plan = std::make_shared<ProductPlan>(
       Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
