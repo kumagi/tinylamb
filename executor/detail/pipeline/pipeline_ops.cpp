@@ -2595,34 +2595,16 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
           candidates.positions.size() * kLikeCandidateShare > approx_rows) {
         candidates.over_budget = true;
       }
-      if (!candidates.over_budget) {
-        search_rows_.reserve(candidates.positions.size());
-        search_positions_.reserve(candidates.positions.size());
-        for (const RowPosition& pos : candidates.positions) {
-          StatusOr<Row> read = table_->Read(ctx->txn->txn_, pos);
-          if (!read.HasValue()) {
-            if (read.GetStatus() == Status::kNotExists) {
-              continue;
-            }
-            return read.GetStatus();
-          }
-          Row full = read.MoveValue();
-          if (projection_.has_value()) {
-            std::vector<Value> projected;
-            projected.reserve(projection_->size());
-            for (const slot_t col : *projection_) {
-              if (col >= full.Count()) {
-                return StatusError(StatusCode::kCorrupt,
-                                   "search index projection out of bounds");
-              }
-              projected.push_back(std::move(full.values_[col]));
-            }
-            search_rows_.emplace_back(std::move(projected));
-          } else {
-            search_rows_.push_back(std::move(full));
-          }
-          search_positions_.push_back(pos);
+      if (!candidates.over_budget && !ctx->grant.Unlimited()) {
+        const size_t granted = ctx->grant.GrantedBytes();
+        const size_t used = ctx->grant.UsedBytes();
+        const size_t avail = granted > used ? granted - used : 0;
+        if (candidates.positions.size() > avail / sizeof(RowPosition)) {
+          candidates.over_budget = true;
         }
+      }
+      if (!candidates.over_budget) {
+        search_positions_ = std::move(candidates.positions);
         used_search_index_ = true;
         active_workers_ = std::max<size_t>(1, worker_count);
         workers_.clear();
@@ -2683,6 +2665,10 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   rejected_by_membership_ = false;
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
+  used_search_index_ = false;
+  search_rows_.clear();
+  search_positions_.clear();
+  search_cursor_ = 0;
   next_lstable_block_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
   morsel_status_ = Status::kSuccess;
@@ -4467,21 +4453,53 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(
     return false;
   }
   if (used_search_index_) {
-    if (worker_id != 0 || search_cursor_ >= search_rows_.size()) {
-      w.eof = true;
-      return false;
-    }
+    const size_t total = search_positions_.size();
+    const size_t take = std::min<size_t>(max_rows, 256);
     out->Reset(output_schema_);
-    while (search_cursor_ < search_rows_.size() && out->Size() < max_rows) {
-      out->Append(search_rows_[search_cursor_],
-                  capture_positions_ ? search_positions_[search_cursor_]
-                                     : RowPosition());
-      ++search_cursor_;
+    while (out->Size() == 0) {
+      const size_t begin =
+          next_lstable_block_.fetch_add(take, std::memory_order_relaxed);
+      if (begin >= total) {
+        w.eof = true;
+        return false;
+      }
+      const size_t end = std::min(begin + take, total);
+      for (size_t i = begin; i < end; ++i) {
+        if (i == begin || ((i - begin) & 63U) == 0) {
+          RETURN_IF_FAIL(ctx->CheckCancelled());
+        }
+        const RowPosition& pos = search_positions_[i];
+        StatusOr<Row> read = table_->Read(ctx->txn->txn_, pos);
+        if (!read.HasValue()) {
+          if (read.GetStatus() == Status::kNotExists) {
+            continue;
+          }
+          return read.GetStatus();
+        }
+        Row full = read.MoveValue();
+        if (projection_.has_value()) {
+          std::vector<Value> projected;
+          projected.reserve(projection_->size());
+          for (const slot_t col : *projection_) {
+            if (col >= full.Count()) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "search index projection out of bounds");
+            }
+            projected.push_back(std::move(full.values_[col]));
+          }
+          out->Append(Row(std::move(projected)),
+                      capture_positions_ ? pos : RowPosition());
+        } else {
+          out->Append(std::move(full),
+                      capture_positions_ ? pos : RowPosition());
+        }
+      }
+      if (end >= total) {
+        w.eof = true;
+        return out->Size() > 0;
+      }
     }
-    if (search_cursor_ >= search_rows_.size()) {
-      w.eof = true;
-    }
-    return out->Size() > 0;
+    return true;
   }
   if (lstable_fast_path_ && lstable_store_ != nullptr &&
       !w.lstable_mvcc_fallback) {
