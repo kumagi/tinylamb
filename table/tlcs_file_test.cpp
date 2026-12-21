@@ -6001,35 +6001,53 @@ TEST(TlcsFileTest, TlcsV4NativeTemporalRoundTripAndModes) {
         }
         EXPECT_EQ(seen, static_cast<size_t>(kRows));
 
+        TableScanOptions opt;
+        opt.projection = std::vector<slot_t>{0, 1};
+        TypedCellBatch batch;
+        batch.Configure(2, {ValueType::kInt64, ValueType::kTime},
+                        {false, false});
+        {
+          Iterator it = tbl.BeginFullScan(ro.txn_, opt);
+          size_t typed_seen = 0;
+          while (const size_t n = it.DecodeNextTypedBatch(&batch, 32)) {
+            for (size_t i = 0; i < n; ++i, ++typed_seen) {
+              const Row& exp = expected[typed_seen];
+              EXPECT_EQ(batch.cells[i * 2], exp[0].AsInt64());
+              const bool is_null =
+                  batch.any_null && batch.nulls[(i * 2) + 1] != 0;
+              EXPECT_EQ(is_null, exp[1].IsNull());
+              if (!exp[1].IsNull()) {
+                EXPECT_EQ(batch.cells[(i * 2) + 1], exp[1].AsTimeNanos());
+              }
+            }
+          }
+          ASSERT_SUCCESS(it.GetStatus());
+          EXPECT_EQ(typed_seen, static_cast<size_t>(kRows));
+        }
         std::vector<std::unique_ptr<RuntimeFilter>> rf_parts;
         rf_parts.push_back(std::make_unique<ExactSetRuntimeFilter>(
             std::vector<int64_t>{0, kTimeMaxNanos}, true));
         RuntimeFilterGroup rf(std::move(rf_parts), nullptr);
-        TableScanOptions opt;
-        opt.projection = std::vector<slot_t>{0, 1};
-        Iterator it = tbl.BeginFullScan(ro.txn_, opt);
-        // kTime runtime filters are safely declined until Row::TryPeekInteger
-        // accepts kTime (B.2c), so no non-NULL rows may be dropped.
-        it.SetRuntimeFilter(&rf, 1, ValueType::kTime);
-        it.AddExtraRuntimeFilter(&rf, 1, ValueType::kTime);
-        TypedCellBatch batch;
-        batch.Configure(2, {ValueType::kInt64, ValueType::kTime},
-                        {false, false});
-        size_t typed_seen = 0;
-        while (const size_t n = it.DecodeNextTypedBatch(&batch, 32)) {
-          for (size_t i = 0; i < n; ++i, ++typed_seen) {
-            const Row& exp = expected[typed_seen];
-            EXPECT_EQ(batch.cells[i * 2], exp[0].AsInt64());
-            const bool is_null =
-                batch.any_null && batch.nulls[(i * 2) + 1] != 0;
-            EXPECT_EQ(is_null, exp[1].IsNull());
-            if (!exp[1].IsNull()) {
-              EXPECT_EQ(batch.cells[(i * 2) + 1], exp[1].AsTimeNanos());
+        for (const bool use_extra : {false, true}) {
+          Iterator it = tbl.BeginFullScan(ro.txn_, opt);
+          if (use_extra) {
+            it.AddExtraRuntimeFilter(&rf, 1, ValueType::kTime);
+          } else {
+            it.SetRuntimeFilter(&rf, 1, ValueType::kTime);
+          }
+          std::vector<std::pair<int64_t, int64_t>> matched;
+          while (const size_t n = it.DecodeNextTypedBatch(&batch, 32)) {
+            for (size_t i = 0; i < n; ++i) {
+              matched.emplace_back(batch.cells[i * 2],
+                                   batch.cells[(i * 2) + 1]);
             }
           }
+          ASSERT_SUCCESS(it.GetStatus());
+          ASSERT_EQ(matched.size(), 2U);
+          EXPECT_EQ(matched[0], (std::pair<int64_t, int64_t>{0, 0}));
+          EXPECT_EQ(matched[1],
+                    (std::pair<int64_t, int64_t>{1, kTimeMaxNanos}));
         }
-        ASSERT_SUCCESS(it.GetStatus());
-        EXPECT_EQ(typed_seen, static_cast<size_t>(kRows));
         ASSERT_SUCCESS(ro.PreCommit());
       }
 

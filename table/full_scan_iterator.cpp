@@ -1534,10 +1534,8 @@ const RuntimeFilterGroup* FullScanIterator::AcceptsColumn(
     return nullptr;
   }
   const ValueType declared = schema.GetColumn(*column).Type();
-  // Keep kTime gated until Row::TryPeekInteger (type/row.cpp) accepts kTime;
-  // otherwise ResolvePeekedInt / PassesExtraRuntimeFilters treat nullopt as
-  // NULL and drop non-NULL rows on RowPage scans.
-  if ((declared != ValueType::kInt64 && declared != ValueType::kDate) ||
+  if ((declared != ValueType::kInt64 && declared != ValueType::kDate &&
+       declared != ValueType::kTime) ||
       (declared != type && !group->RejectsAll())) {
     return nullptr;
   }
