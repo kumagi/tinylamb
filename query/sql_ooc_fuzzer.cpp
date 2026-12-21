@@ -973,10 +973,14 @@ class OocSession {
   // `take` >= 0 stops reading after that many rows and drops the cursor
   // mid-stream (the early-close path of every spilling operator).
   SqlOutcome RunSql(TransactionContext& ctx, const std::string& sql,
-                    int64_t take = -1) {
+                    int64_t take = -1, bool bypass_caches = false) {
     SqlOutcome out;
     Bump(&OocStats::statements);
     SqlEngine engine(*db_);
+    if (bypass_caches) {
+      engine.SetBypassPlanCache(true);
+      engine.SetBypassTemplateCache(true);
+    }
     StatusOr<QueryResult> result = engine.Execute(ctx, sql);
     if (!result.HasValue()) {
       out.status = result.GetStatus();
@@ -2401,14 +2405,6 @@ class OocSession {
            ParseI64(std::string_view(tok).substr(key.size() + 1), out);
   }
 
-  // The compiled-plan and template caches key on the SQL text and know
-  // nothing about the memory knobs; a trailing comment gives every execution
-  // its own fingerprint so each variant is really planned under its knobs.
-  std::string Tagged(const std::string& sql, int64_t variant) const {
-    return sql + " /*ooc:" + std::to_string(query_serial_) + ":" +
-           std::to_string(variant) + "*/";
-  }
-
   static std::string CompareVariant(const std::vector<std::string>& ref,
                                     std::vector<std::string> got, bool ordered,
                                     int64_t take) {
@@ -2503,11 +2499,13 @@ class OocSession {
       ~Restore() { self->SetKnobs(knobs); }
     } restore(this, session);
     Bump(&OocStats::diff_queries);
-    ++query_serial_;
 
     const Knobs relaxed{};
     SetKnobs(relaxed);
-    SqlOutcome ref = RunSql(ctx, Tagged(sql, 0));
+    // Bypass plan/template caches via SqlEngine flags rather than appending a
+    // unique trailing comment, which would defeat ParseCache and fork/exec
+    // execute_query --mode=parse on every variant and sweep point.
+    SqlOutcome ref = RunSql(ctx, sql, /*take=*/-1, /*bypass_caches=*/true);
     if (!ref.ok) {
       DropPending();
       const StatusCode code = ref.status.GetCode();
@@ -2553,7 +2551,7 @@ class OocSession {
         ArmPending();
       }
       const bool injected = injecting_;
-      SqlOutcome got = RunSql(ctx, Tagged(sql, i + 1), this_take);
+      SqlOutcome got = RunSql(ctx, sql, this_take, /*bypass_caches=*/true);
       if (i == 0) {
         DisarmAndDetect();
       }
@@ -2603,7 +2601,8 @@ class OocSession {
   // its pipeline line tells which operators the fuzzer really reached.
   std::string ExplainCheck(TransactionContext& ctx, const std::string& sql,
                            size_t expected_rows) {
-    SqlOutcome o = RunSql(ctx, "EXPLAIN ANALYZE " + Tagged(sql, 99));
+    SqlOutcome o =
+        RunSql(ctx, "EXPLAIN ANALYZE " + sql, -1, /*bypass_caches=*/true);
     if (!o.ok) {
       const StatusCode code = o.status.GetCode();
       if (code == StatusCode::kMemoryLimitExceeded ||
@@ -2936,7 +2935,6 @@ class OocSession {
   bool injecting_{false};
   bool last_fired_{false};
   bool read_failed_{false};
-  uint64_t query_serial_{0};
   int fd_baseline_{0};
   std::mutex evict_mu_;
   PageManager* evict_pm_{nullptr};

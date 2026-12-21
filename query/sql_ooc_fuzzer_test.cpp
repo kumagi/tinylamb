@@ -23,6 +23,7 @@
 #include "common/random_string.hpp"
 #include "gtest/gtest.h"
 #include "ooc_regression_files.hpp"
+#include "query/plan_cache.hpp"
 #include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_ooc_fuzzer_query_gen.hpp"
 
@@ -609,6 +610,40 @@ TEST(SqlOocFuzzer, HandWrittenTraceHolds) {
   EXPECT_GT(stats.evicted_pages, 0U);
   EXPECT_GT(stats.diff_variants, 0);
   EXPECT_GT(stats.sweep_points, 0);
+}
+
+TEST(SqlOocFuzzer, SweepQueryBypassesPlanAndTemplateCachesViaFlags) {
+  OocTrace trace;
+  trace.profile = {.pool_bytes = 1048576,
+                   .columnar_bytes = 65536,
+                   .op_memory_bytes = 65536,
+                   .always_spill = true,
+                   .temp_limit_bytes = 0,
+                   .force_relational = true};
+  trace.ops = {
+      "create t0 46 252 137",
+      "ins_bulk t0 1 617 122",
+      "commit",
+      "sweep mem 64 :: q ord=0 heavy=0 take=11 nv=3 vs=170591679 ex=0 snap=0 "
+      ":: SELECT DISTINCT SUBSTR(pad, 1, 2) AS c1, SUBSTR(pad, 1, 15) AS c2 "
+      "FROM t0",
+  };
+  const uint64_t plan_hits_before =
+      PlanCacheStats().hits.load(std::memory_order_relaxed);
+  const uint64_t template_hits_before =
+      PlanCacheStats().template_hits.load(std::memory_order_relaxed);
+
+  OocStats stats;
+  const std::string report = ReplayOocTrace(trace, Verbose(), &stats);
+
+  EXPECT_EQ(report, "");
+  EXPECT_EQ(stats.sweeps, 1);
+  EXPECT_EQ(stats.sweep_points, 64);
+  EXPECT_EQ(stats.sweep_fired, 64);
+  EXPECT_EQ(PlanCacheStats().hits.load(std::memory_order_relaxed),
+            plan_hits_before);
+  EXPECT_EQ(PlanCacheStats().template_hits.load(std::memory_order_relaxed),
+            template_hits_before);
 }
 
 // Every committed regression file must keep holding.
