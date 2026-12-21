@@ -4052,6 +4052,31 @@ TEST(CascadesTest, DpHypFindsOptimalJoinOrderAndRespectsConflictRules) {
   ASSERT_NE(big_res.root, nullptr);
   EXPECT_EQ(big_res.root->rels, (1ULL << 18) - 1);
   EXPECT_TRUE(big_res.truncated);
+
+  // Phase 5A: 100-table synthetic join graph solved by LinDP without 63-table
+  // bitmask cap.
+  join_order::LargeJoinGraph huge;
+  huge.num_relations = 100;
+  huge.base_rows.assign(100, 100.0);
+  for (size_t i = 0; i + 1 < 100; ++i) {
+    huge.edges.push_back({.left = i, .right = i + 1, .selectivity = 0.05});
+  }
+  const auto huge_root = join_order::SolveLargeJoinGraph(huge);
+  ASSERT_NE(huge_root, nullptr);
+  size_t leaf_count = 0;
+  std::function<void(const std::shared_ptr<join_order::LinDpNode>&)> count_fn =
+      [&](const std::shared_ptr<join_order::LinDpNode>& n) {
+        if (!n) return;
+        if (n->rel_idx >= 0) {
+          ++leaf_count;
+          return;
+        }
+        count_fn(n->left);
+        count_fn(n->right);
+      };
+  count_fn(huge_root);
+  EXPECT_EQ(leaf_count, 100U);
+  EXPECT_TRUE(std::isfinite(huge_root->cost));
 }
 
 TEST(CascadesTest, CteDagDecidesMaterializeVsInlineByCost) {

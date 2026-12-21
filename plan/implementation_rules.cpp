@@ -528,17 +528,32 @@ void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
   const QueryData& q = *ctx.query;
   const double rows = ToD(req.limit_hint);
   const double fsel = std::isfinite(sel) ? std::clamp(sel, 0.0, 1.0) : 0.01;
-  if (q.order_expressions_.empty()) {
+  const double heap_mult =
+      (plan->NodeKind() == PlanKind::kIndexScan &&
+       plan->ScanSource() != nullptr)
+          ? CalibratedHeapFetchCost(ctx, plan->ScanSource()->GetSchema())
+          : 1.0;
+  if (req.ordering.empty() && q.order_expressions_.empty()) {
     if (!req.require_row_position && CanShortCircuitUnorderedLimit(q, req)) {
-      *cost = std::min(*cost, 16.0 + (rows / std::max(fsel, 1e-6)));
+      *cost =
+          std::min(*cost, 16.0 + ((rows / std::max(fsel, 1e-6)) * heap_mult));
       *est_rows = std::min(*est_rows, rows);
     }
     return;
   }
-  if (plan->IsOrderedBy(q.order_expressions_, q.order_ascending_,
-                        q.order_nulls_first_) &&
+  const Exprs ord_exprs = !req.ordering.empty() ? ToColumnExprs(req.ordering)
+                                                : q.order_expressions_;
+  const Bools ord_asc =
+      (!req.ordering.empty() &&
+       req.sort_ascending.size() == req.ordering.size())
+          ? req.sort_ascending
+          : (!req.ordering.empty() ? Bools(req.ordering.size(), true)
+                                   : q.order_ascending_);
+  const auto& ord_nf =
+      !req.ordering.empty() ? req.sort_nulls_first : q.order_nulls_first_;
+  if (plan->IsOrderedBy(ord_exprs, ord_asc, ord_nf) &&
       c::SatisfiesOrderingCollation(plan, req) && !plan->OrderIsMeasured()) {
-    *cost = std::min(*cost, rows / std::max(fsel, 1e-6));
+    *cost = std::min(*cost, (rows / std::max(fsel, 1e-6)) * heap_mult);
     *est_rows = std::min(*est_rows, rows);
   }
 }
@@ -3141,8 +3156,9 @@ Alts ImplAggregation(const RuleArgs& a) {
                 : ch.plan;
   const double hcost =
       rows + SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
-  const double scost = SortCmpCost(rows) + rows +
-                       SpillCost(c::OperatorCostKind::kSort, rows, pl.memory);
+  // SortAggregatePlan executes as HashAgg(N) followed by Sort(G).
+  const double scost = hcost + SortCmpCost(orows) + orows +
+                       SpillCost(c::OperatorCostKind::kSort, orows, pl.memory);
   Alts alts{
       MkAlt(make_shared<HashAggregatePlan>(in, pl), hcost + carg, orows),
       MkAlt(make_shared<SortAggregatePlan>(in, pl), scost + carg, orows),
