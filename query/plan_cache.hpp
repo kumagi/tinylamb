@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -518,6 +519,48 @@ namespace plan_cache_detail {
         in.IsInterval() != fill.IsInterval() ||
         in.Collation() != fill.Collation()) {
       Bump(PlanCacheStats().parameter_mismatches);
+      return false;
+    }
+  }
+  return true;
+}
+
+// Exact-only replay must not rely on Value::operator== alone because it
+// equates cross-type numerics (INT64/DOUBLE/NUMERIC), signed/unsigned ints,
+// -0.0/+0.0, distinct NUMERIC scales, and VARCHARs with differing collation or
+// JSON tags.
+[[nodiscard]] inline bool ExactParametersMatch(const std::vector<Value>& fill,
+                                               const std::vector<Value>& in) {
+  if (fill.size() != in.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < fill.size(); ++i) {
+    const Value& a = fill[i];
+    const Value& b = in[i];
+    if (a.type != b.type || a.IsUnsigned() != b.IsUnsigned() ||
+        a.IsInterval() != b.IsInterval() || a.IsJson() != b.IsJson() ||
+        a.IsVector() != b.IsVector() || a.Collation() != b.Collation()) {
+      return false;
+    }
+    if (a.type == ValueType::kDouble) {
+      const double da = a.value.double_value;
+      const double db = b.value.double_value;
+      if (std::isnan(da) || std::isnan(db)) {
+        if (!(std::isnan(da) && std::isnan(db))) {
+          return false;
+        }
+        continue;
+      }
+      if (da != db || std::signbit(da) != std::signbit(db)) {
+        return false;
+      }
+      continue;
+    }
+    if (a.type == ValueType::kNumeric &&
+        a.value.numeric_value.Scale() != b.value.numeric_value.Scale()) {
+      return false;
+    }
+    if (a != b) {
       return false;
     }
   }

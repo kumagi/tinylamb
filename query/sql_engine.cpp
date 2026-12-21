@@ -7084,7 +7084,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     (void)InlineSingleUseGroupedCtes(&sel, ctx);
     (void)InlineSingleUseCtes(&sel);
     if (SpecializeDiscriminatedUnionAllCtes(&sel, &ctx)) {
-      clear_plan_cache_candidate();
+      plan_cache_exact_only_ = true;
     }
     features = ComputeStatementFeatures(sel);
   }
@@ -11115,7 +11115,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
       }
     }
   } else if (compiled->kind != CompiledPlan::Kind::kInsert &&
-             compiled->parameters != parameters) {
+             !plan_cache_detail::ExactParametersMatch(compiled->parameters,
+                                                      parameters)) {
     Bump(PlanCacheStats().parameter_mismatches);
     return nullopt;
   }

@@ -3340,26 +3340,92 @@ TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
   EXPECT_FALSE(
       SpecializeDiscriminatedUnionAllCtes(collate_stmt.get(), ctx_.get()));
 
-  // 5. Repeating with a different discriminator literal must not replay the
-  // cached specialized branch.
+  // 5. Repeating with the same discriminator literal replays the exact-only
+  // cached plan; repeating with a different discriminator literal (or via
+  // PrepareParameterized) must miss and never replay the wrong branch.
   ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
   ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
-  const auto ra = exec(
+  const std::string sql_a =
       "WITH u AS ("
       "  SELECT k, v, 'a' AS kind FROM sp_i "
       "  UNION ALL "
       "  SELECT k, v, 'b' AS kind FROM sp_i2"
-      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'a' AND u1.k = 1");
-  const auto rb = exec(
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'a' AND u1.k = 1";
+  const std::string sql_b =
       "WITH u AS ("
       "  SELECT k, v, 'a' AS kind FROM sp_i "
       "  UNION ALL "
       "  SELECT k, v, 'b' AS kind FROM sp_i2"
-      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'b' AND u1.k = 1");
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'b' AND u1.k = 1";
+  const auto ra = exec(sql_a);
   ASSERT_EQ(ra.size(), 1U);
   EXPECT_EQ(ra[0][0], Value(int64_t{10}));
+  const uint64_t replays_before =
+      PlanCacheStats().replays.load(std::memory_order_relaxed);
+  const auto ra_again = exec(sql_a);
+  ASSERT_EQ(ra_again.size(), 1U);
+  EXPECT_EQ(ra_again[0][0], Value(int64_t{10}));
+  EXPECT_GT(PlanCacheStats().replays.load(std::memory_order_relaxed),
+            replays_before);
+  const auto rb = exec(sql_b);
   ASSERT_EQ(rb.size(), 1U);
   EXPECT_EQ(rb[0][0], Value(int64_t{30}));
+
+  const std::string sql_param =
+      "WITH u AS ("
+      "  SELECT k, v, 'a' AS kind FROM sp_i "
+      "  UNION ALL "
+      "  SELECT k, v, 'b' AS kind FROM sp_i2"
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = $1 AND u1.k = 1";
+  auto exec_param = [&](const Value& disc) {
+    auto p = engine_->PrepareParameterized(*ctx_, sql_param, {disc});
+    EXPECT_TRUE(p.HasValue()) << engine_->LastError();
+    if (!p.HasValue()) return std::vector<Row>{};
+    auto ex = p.MoveValue();
+    std::vector<Row> out;
+    Row row;
+    while (ex->Next(&row)) out.push_back(row);
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+    return out;
+  };
+  const auto pa = exec_param(Value(std::string("a")));
+  const auto pb = exec_param(Value(std::string("b")));
+  ASSERT_EQ(pa.size(), 1U);
+  EXPECT_EQ(pa[0][0], Value(int64_t{10}));
+  ASSERT_EQ(pb.size(), 1U);
+  EXPECT_EQ(pb[0][0], Value(int64_t{30}));
+
+  // 6. Exact-only parameter matching must distinguish type and metadata tags
+  // that Value::operator== folds together.
+  using plan_cache_detail::ExactParametersMatch;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(ExactParametersMatch({Value(int64_t{1})}, {Value(int64_t{1})}));
+  EXPECT_FALSE(ExactParametersMatch({Value(int64_t{1})}, {Value(1.0)}));
+  EXPECT_FALSE(ExactParametersMatch({Value(int64_t{1})},
+                                    {Value(int64_t{1}).WithUnsigned()}));
+  EXPECT_FALSE(ExactParametersMatch({Value(0.0)}, {Value(-0.0)}));
+  EXPECT_TRUE(ExactParametersMatch({Value(-0.0)}, {Value(-0.0)}));
+  EXPECT_TRUE(ExactParametersMatch({Value(qnan)}, {Value(-qnan)}));
+  EXPECT_FALSE(ExactParametersMatch({Value(qnan)}, {Value(0.0)}));
+  EXPECT_FALSE(
+      ExactParametersMatch({Value::Numeric(Numeric128::FromRaw(0, 10, 1))},
+                           {Value::Numeric(Numeric128::FromRaw(0, 100, 2))}));
+  EXPECT_TRUE(
+      ExactParametersMatch({Value::Numeric(Numeric128::FromRaw(0, 10, 1))},
+                           {Value::Numeric(Numeric128::FromRaw(0, 10, 1))}));
+  EXPECT_FALSE(ExactParametersMatch(
+      {Value(int64_t{1})}, {Value::Numeric(Numeric128::FromRaw(0, 1, 0))}));
+  EXPECT_FALSE(ExactParametersMatch(
+      {Value(std::string("a"))}, {Value(std::string("a")).WithCollation(2)}));
+  EXPECT_FALSE(ExactParametersMatch({Value(std::string("{}"))},
+                                    {Value(std::string("{}")).WithJson()}));
+  EXPECT_FALSE(
+      ExactParametersMatch({Value(std::string("0-0 0 0:0:1"))},
+                           {Value(std::string("0-0 0 0:0:1")).WithInterval()}));
+  const std::string vec_bytes(4, '\0');
+  EXPECT_FALSE(ExactParametersMatch({Value::Bytes(vec_bytes)},
+                                    {Value::VectorFromPayload(vec_bytes)}));
+  EXPECT_FALSE(ExactParametersMatch({Value(int64_t{1})}, {}));
 }
 
 TEST_F(SelectRewritesTest,
