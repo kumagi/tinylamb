@@ -1155,5 +1155,39 @@ TEST_F(RptTransferPassTest,
   EXPECT_TRUE(excluded.edges.empty());
 }
 
+TEST_F(RptTransferPassTest, ExcludesNativeTemporalKeys) {
+  auto ctx = database_->BeginContext();
+  const std::vector<Column> cols{
+      Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+      Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)};
+  ASSIGN_OR_ASSERT_FAIL(Table, lhs_tbl,
+                        database_->CreateTable(ctx, Schema("TempL", cols)));
+  ASSIGN_OR_ASSERT_FAIL(Table, rhs_tbl,
+                        database_->CreateTable(ctx, Schema("TempR", cols)));
+  ASSERT_SUCCESS(ctx.PreCommit());
+  Plan lhs_plan = std::make_shared<FullScanPlan>(
+      lhs_tbl, MakeStats(lhs_tbl.GetSchema(), 5000));
+  Plan rhs_plan = std::make_shared<FullScanPlan>(
+      rhs_tbl, MakeStats(rhs_tbl.GetSchema(), 50));
+  Plan rhs_filtered =
+      std::make_shared<SelectionPlan>(rhs_plan, ConstantValueExp(Value(true)),
+                                      MakeStats(rhs_tbl.GetSchema(), 10));
+  Plan join = std::make_shared<ProductPlan>(
+      lhs_plan,
+      std::vector<ColumnName>{
+          ColumnName("TempL", "ts"), ColumnName("TempL", "dt"),
+          ColumnName("TempL", "tm"), ColumnName("TempL", "iv")},
+      rhs_filtered,
+      std::vector<ColumnName>{
+          ColumnName("TempR", "ts"), ColumnName("TempR", "dt"),
+          ColumnName("TempR", "tm"), ColumnName("TempR", "iv")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+
+  const RptTransferPlan plan = ExtractRptForwardPlan(ImportHigh(join));
+
+  EXPECT_EQ(plan.components_analyzed, 0U);
+  EXPECT_TRUE(plan.edges.empty());
+}
+
 }  // namespace
 }  // namespace tinylamb

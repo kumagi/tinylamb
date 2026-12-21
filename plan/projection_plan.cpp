@@ -32,6 +32,10 @@ ValueType StaticResultValueType(const Expression& expr, const Schema& sc) {
                                         {TT::kVarChar, VT::kVarChar},
                                         {TT::kBytes, VT::kBytes},
                                         {TT::kDate, VT::kDate},
+                                        {TT::kTimestamp, VT::kTimestamp},
+                                        {TT::kDatetime, VT::kDatetime},
+                                        {TT::kTime, VT::kTime},
+                                        {TT::kInterval, VT::kInterval},
                                         {TT::kArray, VT::kArray}});
   try {
     if (expr && expr->Type() == TT::kFunctionCallExp) {
@@ -189,20 +193,23 @@ Schema ProjectionPlan::CalcSchema() const {
       out = orig.GetColumn(static_cast<size_t>(off)).Projected(out.Name());
     } else if (e) {
       out.SetType(StaticResultValueType(e, orig));
-      if (e->Type() == TypeTag::kConstantValue) {
-        out.SetTextDomain(e->AsConstantValue().GetTextDomain());
-        out.SetCivilKind(e->AsConstantValue().GetCivilKind());
-      } else if (e->Type() == TypeTag::kCastExp) {
-        std::string target = e->AsCastExpression().TargetTypeName();
-        for (char& ch : target) {
-          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        }
-        if (target == "STRING" || target == "VARCHAR" || target == "TEXT") {
-          out.SetTextDomain(TextDomain::kString);
-        } else if (target == "TIMESTAMP") {
-          out.SetTextDomain(TextDomain::kTimestamp);
-        } else {
-          out.SetCivilKind(CivilKindForSqlType(target));
+      if (out.Type() == ValueType::kVarChar) {
+        if (e->Type() == TypeTag::kConstantValue) {
+          out.SetTextDomain(e->AsConstantValue().GetTextDomain());
+          out.SetCivilKind(e->AsConstantValue().GetCivilKind());
+        } else if (e->Type() == TypeTag::kCastExp) {
+          std::string target = e->AsCastExpression().TargetTypeName();
+          for (char& ch : target) {
+            ch =
+                static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+          }
+          if (target == "STRING" || target == "VARCHAR" || target == "TEXT") {
+            out.SetTextDomain(TextDomain::kString);
+          } else if (target == "TIMESTAMP") {
+            out.SetTextDomain(TextDomain::kTimestamp);
+          } else {
+            out.SetCivilKind(CivilKindForSqlType(target));
+          }
         }
       }
     }

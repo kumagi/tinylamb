@@ -40,7 +40,7 @@ struct JoinComponent {
 };
 
 bool IsTransferableKeyType(const Column& col) noexcept {
-  if (col.IsInterval()) {
+  if (col.Type() == ValueType::kInterval || col.IsInterval()) {
     return false;
   }
   if (col.Type() == ValueType::kVarChar) {

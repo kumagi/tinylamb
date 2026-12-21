@@ -946,10 +946,16 @@ bool ProductPlan::BuildLeft() const noexcept {
         case ValueType::kInt64:
         case ValueType::kDouble:
         case ValueType::kDate:
+        case ValueType::kTime:
           bytes = SatAdd(bytes, size_t{8});
+          break;
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime:
+          bytes = SatAdd(bytes, size_t{16});
           break;
         case ValueType::kVarChar:
         case ValueType::kBytes:
+        case ValueType::kInterval:
           bytes = SatAdd(bytes, size_t{24});
           break;
         default:

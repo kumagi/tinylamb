@@ -68,6 +68,8 @@
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -1780,6 +1782,169 @@ TEST(PlanExtraTest, WindowUnnestApplyAndValuesPropagateStats) {
   EXPECT_TRUE(apply.GetStats().Column(3).IsMeasured());
   EXPECT_FALSE(apply.GetStats().Column(0).NormsExactUpper());
   EXPECT_EQ(apply_mark.GetStats().Rows(), 3U);
+}
+
+TEST(PlanExtraTest, NativeTemporalTypesAcrossPlanNodesAndBounds) {
+  const Schema sc(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)});
+  const Value ts1 = Value::Timestamp(
+      TimestampValue{.seconds = -10, .nanos = 5, .reserved = 0});
+  const Value ts2 = Value::Timestamp(
+      TimestampValue{.seconds = 100, .nanos = 250, .reserved = 0});
+  const Value dt1 =
+      Value::Datetime(TimestampValue{.seconds = 0, .nanos = 1, .reserved = 0});
+  const Value dt2 = Value::Datetime(
+      TimestampValue{.seconds = 86400, .nanos = 999, .reserved = 0});
+  const Value tm1 = Value::TimeFromNanos(1'000);
+  const Value tm2 = Value::TimeFromNanos(3'600'000'000'000LL);
+  const Value iv1 =
+      Value::Interval(IntervalValue{.months = 0, .days = 1, .nanos = 0});
+  const Value iv2 =
+      Value::Interval(IntervalValue{.months = 1, .days = 0, .nanos = 500});
+  const Plan empty_vals = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  const Plan vals = std::make_shared<ValuesPlan>(
+      sc, std::vector<Row>{Row({ts1, dt1, tm1, iv1}), Row({ts2, dt2, tm2, iv2}),
+                           Row({Value(), Value(), Value(), Value()})});
+  const std::vector<ValueType> expected_types{
+      ValueType::kTimestamp, ValueType::kDatetime, ValueType::kTime,
+      ValueType::kInterval};
+  const std::vector<std::string> expected_sql{"TIMESTAMP", "DATETIME", "TIME",
+                                              "INTERVAL"};
+  const std::vector<std::string> names{"ts", "dt", "tm", "iv"};
+  const std::vector<Value> lo_vals{ts1, dt1, tm1, iv1};
+  const std::vector<Value> hi_vals{ts2, dt2, tm2, iv2};
+
+  const ProjectionPlan const_proj(
+      vals, {NamedExpression("c_ts", ConstantValueExp(ts1)),
+             NamedExpression("c_dt", ConstantValueExp(dt1)),
+             NamedExpression("c_tm", ConstantValueExp(tm1)),
+             NamedExpression("c_iv", ConstantValueExp(iv1))});
+  AggregatePayload agg_payload;
+  for (size_t i = 0; i < 4; ++i) {
+    agg_payload.group_keys.emplace_back("k_" + names[i],
+                                        ConstantValueExp(lo_vals[i]));
+    agg_payload.aggregates.emplace_back(
+        "mn_" + names[i],
+        AggregateExpressionExp(AggregationType::kMin,
+                               ColumnValueExp(ColumnName("t", names[i]))));
+    agg_payload.aggregates.emplace_back(
+        "av_" + names[i],
+        AggregateExpressionExp(AggregationType::kAnyValue,
+                               ColumnValueExp(ColumnName("t", names[i]))));
+  }
+  const HashAggregatePlan agg(vals, std::move(agg_payload));
+  const auto mk_win = [](std::string fn, Expression arg) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = std::move(fn);
+    w->args = {std::move(arg)};
+    return Expression(std::move(w));
+  };
+  const WindowPlan win(
+      vals,
+      {NamedExpression("w_ts",
+                       mk_win("MIN", ColumnValueExp(ColumnName("t", "ts")))),
+       NamedExpression("w_dt",
+                       mk_win("MAX", ColumnValueExp(ColumnName("t", "dt")))),
+       NamedExpression("w_tm",
+                       mk_win("LAG", ColumnValueExp(ColumnName("t", "tm")))),
+       NamedExpression("w_iv",
+                       mk_win("LEAD", ColumnValueExp(ColumnName("t", "iv"))))});
+
+  EXPECT_TRUE(empty_vals->GetStats().IsMeasured());
+  EXPECT_TRUE(vals->GetStats().IsMeasured());
+  for (size_t i = 0; i < 4; ++i) {
+    const ColumnStats& cs = vals->GetStats().Column(i);
+    EXPECT_EQ(cs.Type(), expected_types[i]);
+    EXPECT_EQ(cs.NonNullCount(), 2U);
+    EXPECT_EQ(cs.NullCount(), 1U);
+    ASSERT_FALSE(cs.LowestValues().empty());
+    ASSERT_FALSE(cs.HighestValues().empty());
+    EXPECT_EQ(cs.LowestValues().front().value, lo_vals[i]);
+    EXPECT_EQ(cs.HighestValues().back().value, hi_vals[i]);
+
+    const Column& pc = const_proj.GetSchema().GetColumn(i);
+    EXPECT_EQ(pc.Type(), expected_types[i]);
+    EXPECT_EQ(pc.GetTextDomain(), TextDomain::kUnspecified);
+    EXPECT_EQ(pc.GetCivilKind(), CivilKind::kNone);
+    EXPECT_FALSE(pc.IsInterval());
+
+    EXPECT_EQ(agg.GetSchema().GetColumn(i).Type(), expected_types[i]);
+    EXPECT_EQ(agg.GetSchema().GetColumn(4 + (2 * i)).Type(), expected_types[i]);
+    EXPECT_EQ(agg.GetSchema().GetColumn(5 + (2 * i)).Type(), expected_types[i]);
+    EXPECT_EQ(win.GetStats().Column(4 + i).Type(), expected_types[i]);
+
+    const MinMaxIndexPlan mm(
+        vals,
+        NamedExpression("m", AggregateExpressionExp(
+                                 AggregationType::kMax,
+                                 ColumnValueExp(ColumnName("t", names[i])))),
+        i, true);
+    EXPECT_EQ(mm.GetSchema().GetColumn(0).Type(), expected_types[i]);
+
+    const Plan null_arm = std::make_shared<ValuesPlan>(
+        Schema("n", {Column("x", ValueType::kNull)}), std::vector<Row>{});
+    const Plan lo_arm = std::make_shared<ValuesPlan>(
+        Schema("a", {Column("x", expected_types[i])}),
+        std::vector<Row>{Row({lo_vals[i]})});
+    const Plan hi_arm = std::make_shared<ValuesPlan>(
+        Schema("b", {Column("x", expected_types[i])}),
+        std::vector<Row>{Row({hi_vals[i]})});
+    const SetOperationPlan u({null_arm, lo_arm, hi_arm},
+                             SetOperationKind::kUnionAll);
+    EXPECT_EQ(u.GetSchema().GetColumn(0).Type(), expected_types[i]);
+    EXPECT_EQ(u.GetSchema().GetColumn(0).RuntimeSqlTypeName(), expected_sql[i]);
+    const SetOperationPlan u2({lo_arm, hi_arm}, SetOperationKind::kUnionAll);
+    ASSERT_FALSE(u2.GetStats().Column(0).LowestValues().empty());
+    ASSERT_FALSE(u2.GetStats().Column(0).HighestValues().empty());
+    EXPECT_EQ(u2.GetStats().Column(0).LowestValues().front().value, lo_vals[i]);
+    EXPECT_EQ(u2.GetStats().Column(0).HighestValues().front().value,
+              hi_vals[i]);
+
+    const auto min_nn = plan_detail::MinNonNull(sc.GetColumn(i));
+    ASSERT_TRUE(min_nn.has_value());
+    EXPECT_EQ(min_nn->type, expected_types[i]);
+    EXPECT_LT(min_nn->EncodeMemcomparableFormat(),
+              lo_vals[i].EncodeMemcomparableFormat());
+    EXPECT_EQ(plan_detail::BoundForCol(sc.GetColumn(i), lo_vals[i]),
+              lo_vals[i]);
+    EXPECT_FALSE(
+        plan_detail::BoundForCol(sc.GetColumn(i), Value("x")).has_value());
+    const auto is_null_ranges = plan_detail::ExtractFilterBounds(
+        UnaryExpressionExp(ColumnValueExp(ColumnName("t", names[i])),
+                           UnaryOperation::kIsNull),
+        sc);
+    const auto rit = is_null_ranges.find(static_cast<slot_t>(i));
+    ASSERT_NE(rit, is_null_ranges.end());
+    EXPECT_EQ(rit->second.max, min_nn);
+  }
+
+  const auto make_unmeasured_side = [](const std::string& name, ValueType vt,
+                                       page_id_t pid) {
+    const Schema s(name, {Column("k", ValueType::kInt64), Column("p", vt)});
+    auto tbl = std::make_shared<Table>(s, pid);
+    TableStatistics st(s);
+    st.Assign(100, {ColumnStats(ValueType::kInt64), ColumnStats(vt)}, 0, false);
+    return std::pair{tbl, std::make_shared<FullScanPlan>(*tbl, st)};
+  };
+  const auto [t_tm, p_tm] = make_unmeasured_side("tm_t", ValueType::kTime, 20);
+  const auto [t_ts, p_ts] =
+      make_unmeasured_side("ts_t", ValueType::kTimestamp, 21);
+  const auto [t_iv, p_iv] =
+      make_unmeasured_side("iv_t", ValueType::kInterval, 22);
+  const ProductPlan tm_vs_ts(p_tm, {ColumnName("tm_t", "k")}, p_ts,
+                             {ColumnName("ts_t", "k")}, JoinKind::kInner,
+                             size_t{100});
+  const ProductPlan ts_vs_iv(p_ts, {ColumnName("ts_t", "k")}, p_iv,
+                             {ColumnName("iv_t", "k")}, JoinKind::kInner,
+                             size_t{100});
+  const ProductPlan iv_vs_tm(p_iv, {ColumnName("iv_t", "k")}, p_tm,
+                             {ColumnName("tm_t", "k")}, JoinKind::kInner,
+                             size_t{100});
+  EXPECT_TRUE(tm_vs_ts.BuildLeft());
+  EXPECT_TRUE(ts_vs_iv.BuildLeft());
+  EXPECT_FALSE(iv_vs_tm.BuildLeft());
 }
 
 }  // namespace tinylamb

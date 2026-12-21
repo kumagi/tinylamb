@@ -49,6 +49,18 @@ MinMaxIndexPlan::MinMaxIndexPlan(Plan child, NamedExpression aggregate,
               case TypeTag::kDate:
                 value_type = ValueType::kDate;
                 break;
+              case TypeTag::kTimestamp:
+                value_type = ValueType::kTimestamp;
+                break;
+              case TypeTag::kDatetime:
+                value_type = ValueType::kDatetime;
+                break;
+              case TypeTag::kTime:
+                value_type = ValueType::kTime;
+                break;
+              case TypeTag::kInterval:
+                value_type = ValueType::kInterval;
+                break;
               case TypeTag::kArray:
                 value_type = ValueType::kArray;
                 break;

@@ -18,6 +18,8 @@
 #include "expression/unary_expression.hpp"
 #include "index/index.hpp"
 #include "table/table.hpp"
+#include "type/date.hpp"
+#include "type/interval.hpp"
 
 namespace tinylamb {
 namespace {
@@ -345,14 +347,35 @@ std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
 
 std::optional<Value> MinNonNull(const Column& c) {
   constexpr auto kMin = std::numeric_limits<int64_t>::min();
-  const VT t = c.Type();
-  return t == VT::kInt64
-             ? (c.IsUnsigned() ? Value(int64_t{0}).WithUnsigned() : Value(kMin))
-         : t == VT::kDate    ? Value::DateFromDays(kMin)
-         : t == VT::kVarChar ? Value(std::string())
-         : t == VT::kBytes   ? Value::Bytes(std::string())
-         : t == VT::kDouble  ? Value(-std::numeric_limits<double>::infinity())
-                             : std::optional<Value>{};
+  switch (c.Type()) {
+    case VT::kInt64:
+      return c.IsUnsigned() ? Value(int64_t{0}).WithUnsigned() : Value(kMin);
+    case VT::kDate:
+      return Value::DateFromDays(kMin);
+    case VT::kTimestamp:
+      return Value::Timestamp(TimestampValue{
+          .seconds = kTimestampMinSeconds, .nanos = 0, .reserved = 0});
+    case VT::kDatetime:
+      return Value::Datetime(TimestampValue{
+          .seconds = kTimestampMinSeconds, .nanos = 0, .reserved = 0});
+    case VT::kTime:
+      return Value::TimeFromNanos(kTimeMinNanos);
+    case VT::kInterval:
+      return Value::Interval(
+          IntervalValue{.months = kMin, .days = kMin, .nanos = kMin});
+    case VT::kVarChar:
+      return Value(std::string());
+    case VT::kBytes:
+      return Value::Bytes(std::string());
+    case VT::kDouble:
+      return Value(-std::numeric_limits<double>::infinity());
+    case VT::kNull:
+    case VT::kArray:
+    case VT::kStruct:
+    case VT::kNumeric:
+      return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,

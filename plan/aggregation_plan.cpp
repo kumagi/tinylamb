@@ -34,6 +34,10 @@ ValueType ExprValueType(const Expression& expr, const Schema& input,
       {TypeTag::kVarChar, ValueType::kVarChar},
       {TypeTag::kBytes, ValueType::kBytes},
       {TypeTag::kDate, ValueType::kDate},
+      {TypeTag::kTimestamp, ValueType::kTimestamp},
+      {TypeTag::kDatetime, ValueType::kDatetime},
+      {TypeTag::kTime, ValueType::kTime},
+      {TypeTag::kInterval, ValueType::kInterval},
       {TypeTag::kArray, ValueType::kArray},
   });
   try {
