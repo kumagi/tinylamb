@@ -290,8 +290,12 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return true;
       }
       if (!numeric || !self(self, cast.Child()) || code.size() >= UINT32_MAX ||
-          boolean(code.back()) || !LambScalar::CanCast(code.back().type, type))
+          boolean(code.back()))
         return false;
+      // Only the full-width targets above preserve the operand verbatim.
+      // NUMERIC may still round or overflow at the requested precision.
+      if (type == code.back().type && type != ValueType::kNumeric) return true;
+      if (!LambScalar::CanCast(code.back().type, type)) return false;
       code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,
                       static_cast<uint32_t>(code.size() - 1),
                       params,

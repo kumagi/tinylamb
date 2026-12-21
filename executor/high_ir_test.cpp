@@ -2179,6 +2179,43 @@ TEST(HighProgramTest, ConditionalNumericPromotionRetainsIntegerScale) {
   }
 }
 
+TEST(HighProgramTest, FullWidthIdentityCastsKeepTheOperandAndItsErrors) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const auto i = ColumnValueExp("t.i"), d = ColumnValueExp("t.d");
+  DataChunk input(schema);
+  input.Append(Row({Value(INT64_MIN), Value(-0.0)}));
+  input.Append(Row({Value(), Value()}));
+  input.Append(
+      Row({Value(INT64_MAX), Value(std::numeric_limits<double>::infinity())}));
+  input.Append(Row(
+      {Value(int64_t{1}), Value(std::numeric_limits<double>::quiet_NaN())}));
+
+  for (bool safe : {false, true}) {
+    for (const auto* target : {"INT64", "DOUBLE", "FLOAT64"}) {
+      const auto child = std::string_view(target) == "INT64" ? i : d;
+      const auto cast = CastExpressionExp(child, target, safe);
+      const auto item = LambProjectionStage::Match(0, cast, schema);
+      ASSERT_TRUE(item);
+      ASSERT_EQ(item->program.code.size(), 1U);
+      EXPECT_EQ(item->program.code.front().kind, LambScalar::Kind::kInput);
+      CheckBuiltinStage(
+          schema, input,
+          BinaryExpressionExp(cast, BinaryOperation::kEquals, child),
+          {3, 1, 0, 2, 0}, {});
+    }
+    const auto sum = BinaryExpressionExp(i, BinaryOperation::kAdd, i);
+    CheckBuiltinStage(schema, input,
+                      BinaryExpressionExp(CastExpressionExp(sum, "INT64", safe),
+                                          BinaryOperation::kEquals, i),
+                      {1, 3}, {0, 2});
+  }
+  for (const auto& cast :
+       {CastExpressionExp(i, "INT32"), CastExpressionExp(i, "UINT64"),
+        CastExpressionExp(d, "FLOAT32")})
+    EXPECT_FALSE(LambProjectionStage::Match(0, cast, schema));
+}
+
 TEST(HighProgramTest, NumericCastsDistinguishConversionAndOperandErrors) {
   const Schema schema(
       "t", {Column("a", ValueType::kNumeric), Column("x", ValueType::kDouble)});
