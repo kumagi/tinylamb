@@ -2,12 +2,22 @@
 #ifndef TINYLAMB_PLAN_IR_COLUMN_ID_HPP
 #define TINYLAMB_PLAN_IR_COLUMN_ID_HPP
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include "common/string_util.hpp"
+#include "type/column_name.hpp"
 
 namespace tinylamb::plan_ir {
 
@@ -60,7 +70,11 @@ class RelBitSet {
       return;
     }
     if (idx / 64 < extra_.size()) {
-      extra_[idx / 64] &= ~(uint64_t{1} << (idx % 64));
+      const size_t wi = idx / 64;
+      extra_[wi] &= ~(uint64_t{1} << (idx % 64));
+      if (wi + 1 == extra_.size() && extra_[wi] == 0) {
+        ShrinkIfInline();
+      }
     }
   }
 
@@ -100,6 +114,12 @@ class RelBitSet {
     return true;
   }
 
+  [[nodiscard]] bool Intersects(const RelBitSet& other) const noexcept {
+    return !Disjoint(other);
+  }
+
+  [[nodiscard]] bool IsInline() const noexcept { return extra_.empty(); }
+
   [[nodiscard]] bool IsSubsetOf(const RelBitSet& sup) const noexcept {
     if (extra_.empty() && sup.extra_.empty()) {
       return (inline_ & ~sup.inline_) == 0;
@@ -118,8 +138,19 @@ class RelBitSet {
       return res;
     }
     const size_t n = std::max(WordCount(), other.WordCount());
-    res.extra_.resize(n, 0);
-    for (size_t i = 0; i < n; ++i) {
+    size_t last_nonzero = 0;
+    for (size_t i = n; i > 0; --i) {
+      if ((WordAt(i - 1) | other.WordAt(i - 1)) != 0) {
+        last_nonzero = i;
+        break;
+      }
+    }
+    if (last_nonzero <= 1) {
+      res.inline_ = last_nonzero == 0 ? 0 : (WordAt(0) | other.WordAt(0));
+      return res;
+    }
+    res.extra_.resize(last_nonzero, 0);
+    for (size_t i = 0; i < last_nonzero; ++i) {
       res.extra_[i] = WordAt(i) | other.WordAt(i);
     }
     return res;
@@ -132,11 +163,146 @@ class RelBitSet {
       return res;
     }
     const size_t n = std::min(WordCount(), other.WordCount());
-    res.extra_.resize(n, 0);
-    for (size_t i = 0; i < n; ++i) {
+    size_t last_nonzero = 0;
+    for (size_t i = n; i > 0; --i) {
+      if ((WordAt(i - 1) & other.WordAt(i - 1)) != 0) {
+        last_nonzero = i;
+        break;
+      }
+    }
+    if (last_nonzero <= 1) {
+      res.inline_ = last_nonzero == 0 ? 0 : (WordAt(0) & other.WordAt(0));
+      return res;
+    }
+    res.extra_.resize(last_nonzero, 0);
+    for (size_t i = 0; i < last_nonzero; ++i) {
       res.extra_[i] = WordAt(i) & other.WordAt(i);
     }
     return res;
+  }
+
+  [[nodiscard]] RelBitSet Difference(const RelBitSet& other) const {
+    RelBitSet res;
+    if (extra_.empty()) {
+      res.inline_ = inline_ & ~other.WordAt(0);
+      return res;
+    }
+    size_t last_nonzero = 0;
+    for (size_t i = extra_.size(); i > 0; --i) {
+      if ((extra_[i - 1] & ~other.WordAt(i - 1)) != 0) {
+        last_nonzero = i;
+        break;
+      }
+    }
+    if (last_nonzero <= 1) {
+      res.inline_ = last_nonzero == 0 ? 0 : (extra_[0] & ~other.WordAt(0));
+      return res;
+    }
+    res.extra_.resize(last_nonzero, 0);
+    for (size_t i = 0; i < last_nonzero; ++i) {
+      res.extra_[i] = extra_[i] & ~other.WordAt(i);
+    }
+    return res;
+  }
+
+  RelBitSet& AndNot(const RelBitSet& other) noexcept {
+    if (extra_.empty()) {
+      inline_ &= ~other.WordAt(0);
+      return *this;
+    }
+    const size_t n = std::min(extra_.size(), other.WordCount());
+    for (size_t i = 0; i < n; ++i) {
+      extra_[i] &= ~other.WordAt(i);
+    }
+    ShrinkIfInline();
+    return *this;
+  }
+
+  [[nodiscard]] std::optional<size_t> MinBit() const noexcept {
+    if (extra_.empty()) {
+      return inline_ == 0 ? std::nullopt
+                          : std::optional<size_t>(std::countr_zero(inline_));
+    }
+    for (size_t i = 0; i < extra_.size(); ++i) {
+      if (extra_[i] != 0) {
+        return (i * 64U) + static_cast<size_t>(std::countr_zero(extra_[i]));
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<size_t> MaxBit() const noexcept {
+    if (extra_.empty()) {
+      return inline_ == 0
+                 ? std::nullopt
+                 : std::optional<size_t>(63U - std::countl_zero(inline_));
+    }
+    for (size_t i = extra_.size(); i > 0; --i) {
+      const uint64_t w = extra_[i - 1];
+      if (w != 0) {
+        return ((i - 1) * 64U) + static_cast<size_t>(63 - std::countl_zero(w));
+      }
+    }
+    return std::nullopt;
+  }
+
+  template <typename Fn>
+  void ForEachBit(Fn&& fn) const {
+    if (extra_.empty()) {
+      uint64_t w = inline_;
+      while (w != 0) {
+        const auto b = static_cast<size_t>(std::countr_zero(w));
+        w &= (w - 1);
+        fn(b);
+      }
+      return;
+    }
+    for (size_t i = 0; i < extra_.size(); ++i) {
+      uint64_t w = extra_[i];
+      const size_t base = i * 64U;
+      while (w != 0) {
+        const auto b = static_cast<size_t>(std::countr_zero(w));
+        w &= (w - 1);
+        fn(base + b);
+      }
+    }
+  }
+
+  // Clears all bits strictly below `bit`, leaving bits >= `bit` intact
+  // (used for DPhyp B_v exclusion masks without shifting by >= 64).
+  RelBitSet& ClearBelow(size_t bit) noexcept {
+    if (bit == 0) {
+      return *this;
+    }
+    if (extra_.empty()) {
+      inline_ = bit >= 64 ? 0 : (inline_ & (~uint64_t{0} << bit));
+      return *this;
+    }
+    const size_t full = bit / 64U;
+    const size_t rem = bit % 64U;
+    const size_t clear_words = std::min(full, extra_.size());
+    for (size_t i = 0; i < clear_words; ++i) {
+      extra_[i] = 0;
+    }
+    if (full < extra_.size() && rem != 0) {
+      extra_[full] &= (~uint64_t{0} << rem);
+    }
+    ShrinkIfInline();
+    return *this;
+  }
+
+  // Releases heap storage when all set bits fit in the inline 64-bit word.
+  void ShrinkIfInline() noexcept {
+    if (extra_.empty()) {
+      return;
+    }
+    while (!extra_.empty() && extra_.back() == 0) {
+      extra_.pop_back();
+    }
+    if (extra_.size() <= 1) {
+      inline_ = extra_.empty() ? 0 : extra_[0];
+      std::vector<uint64_t>().swap(extra_);
+    }
   }
 
   [[nodiscard]] bool operator==(const RelBitSet& other) const noexcept {
@@ -185,6 +351,197 @@ class RelBitSet {
 
   uint64_t inline_{0};
   std::vector<uint64_t> extra_;
+};
+
+// Memo-scoped registry assigning dense, unambiguous TableOccId / ColumnId
+// handles (preserving distinct occurrences for self-joins and avoiding
+// dotted-alias collisions via length-prefixed canonical lookup keys).
+class ColumnRegistry {
+ public:
+  struct TableOccInfo {
+    TableOccId id{};
+    std::string relation_name{};
+    std::string alias{};
+  };
+
+  struct ColumnInfo {
+    ColumnId id{};
+    TableOccId table_occ{};
+    std::string qualifier{};
+    std::string name{};
+
+    [[nodiscard]] ColumnName ToColumnName() const {
+      return ColumnName(qualifier, name);
+    }
+  };
+
+  TableOccId RegisterTable(std::string relation_name, std::string alias = {}) {
+    if (tables_.size() >= std::numeric_limits<uint32_t>::max()) {
+      throw std::overflow_error("ColumnRegistry table occurrence overflow");
+    }
+    if (alias.empty()) {
+      alias = relation_name;
+    }
+    const TableOccId id{static_cast<uint32_t>(tables_.size())};
+    const std::string key = AsciiToLower(alias);
+    auto [it, inserted] = alias_to_table_.emplace(key, id);
+    if (!inserted) {
+      it->second = TableOccId::Invalid();  // Mark duplicate alias ambiguous.
+    }
+    tables_.push_back(
+        TableOccInfo{id, std::move(relation_name), std::move(alias)});
+    return id;
+  }
+
+  // Registers a column on a specific table occurrence (deduplicating identical
+  // case-folded names on the same occurrence). For synthetic columns not backed
+  // by a table occurrence, call RegisterSynthetic().
+  ColumnId RegisterColumn(TableOccId table_occ, std::string name,
+                          std::string qualifier = {}) {
+    if (!table_occ.Valid() || table_occ.value >= tables_.size()) {
+      throw std::out_of_range("ColumnRegistry invalid TableOccId");
+    }
+    const std::string low_name = AsciiToLower(name);
+    const std::string occ_key = MakeOccColKey(table_occ, low_name);
+    if (auto it = occ_col_to_id_.find(occ_key); it != occ_col_to_id_.end()) {
+      return it->second;
+    }
+    if (qualifier.empty()) {
+      qualifier = tables_[table_occ.value].alias;
+    }
+    const ColumnId id =
+        AppendColumn(table_occ, std::move(qualifier), std::move(name));
+    occ_col_to_id_.emplace(occ_key, id);
+    return id;
+  }
+
+  // Always allocates a fresh ColumnId for a computed/synthetic column
+  // (e.g. $pre_agg_*, $sub_*).
+  ColumnId RegisterSynthetic(std::string name, std::string qualifier = {}) {
+    return AppendColumn(TableOccId::Invalid(), std::move(qualifier),
+                        std::move(name));
+  }
+
+  [[nodiscard]] const TableOccInfo* LookupTable(TableOccId id) const noexcept {
+    return id.Valid() && id.value < tables_.size() ? &tables_[id.value]
+                                                   : nullptr;
+  }
+
+  [[nodiscard]] const ColumnInfo* LookupColumn(ColumnId id) const noexcept {
+    return id.Valid() && id.value < columns_.size() ? &columns_[id.value]
+                                                    : nullptr;
+  }
+
+  [[nodiscard]] ColumnName ToColumnName(ColumnId id) const {
+    const ColumnInfo* info = LookupColumn(id);
+    return info != nullptr ? info->ToColumnName() : ColumnName{};
+  }
+
+  // Returns nullopt if the alias is unknown or ambiguous across occurrences.
+  [[nodiscard]] std::optional<TableOccId> FindTableByAlias(
+      std::string_view alias) const {
+    const auto it = alias_to_table_.find(AsciiToLower(alias));
+    if (it == alias_to_table_.end() || !it->second.Valid()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  [[nodiscard]] std::optional<ColumnId> FindColumn(
+      TableOccId table_occ, std::string_view name) const {
+    if (!table_occ.Valid()) {
+      return std::nullopt;
+    }
+    const auto it =
+        occ_col_to_id_.find(MakeOccColKey(table_occ, AsciiToLower(name)));
+    return it == occ_col_to_id_.end() ? std::nullopt
+                                      : std::optional<ColumnId>(it->second);
+  }
+
+  // Qualified lookup when !qualifier.empty(), otherwise unqualified lookup.
+  // Returns nullopt when absent or ambiguous (fail-closed).
+  [[nodiscard]] std::optional<ColumnId> FindColumn(
+      std::string_view qualifier, std::string_view name) const {
+    const std::string low_name = AsciiToLower(name);
+    if (!qualifier.empty()) {
+      const auto it = qual_col_to_id_.find(
+          MakeQualColKey(AsciiToLower(qualifier), low_name));
+      return (it == qual_col_to_id_.end() || !it->second.Valid())
+                 ? std::nullopt
+                 : std::optional<ColumnId>(it->second);
+    }
+    const auto it = bare_col_to_id_.find(low_name);
+    return (it == bare_col_to_id_.end() || !it->second.Valid())
+               ? std::nullopt
+               : std::optional<ColumnId>(it->second);
+  }
+
+  [[nodiscard]] std::optional<ColumnId> FindColumn(const ColumnName& cn) const {
+    return FindColumn(cn.schema, cn.name);
+  }
+
+  [[nodiscard]] size_t TableCount() const noexcept { return tables_.size(); }
+  [[nodiscard]] size_t ColumnCount() const noexcept { return columns_.size(); }
+
+  void Clear() noexcept {
+    tables_.clear();
+    columns_.clear();
+    alias_to_table_.clear();
+    occ_col_to_id_.clear();
+    qual_col_to_id_.clear();
+    bare_col_to_id_.clear();
+  }
+
+ private:
+  static std::string MakeOccColKey(TableOccId occ, std::string_view low_name) {
+    std::string k = std::to_string(occ.value);
+    k.push_back(':');
+    k.append(low_name);
+    return k;
+  }
+
+  static std::string MakeQualColKey(std::string_view low_qual,
+                                    std::string_view low_name) {
+    std::string k = std::to_string(low_qual.size());
+    k.push_back(':');
+    k.append(low_qual);
+    k.append(low_name);
+    return k;
+  }
+
+  static void InsertOrMarkAmbiguous(
+      std::unordered_map<std::string, ColumnId>& map, const std::string& key,
+      ColumnId id) {
+    auto [it, inserted] = map.emplace(key, id);
+    if (!inserted && it->second != id) {
+      it->second = ColumnId::Invalid();
+    }
+  }
+
+  ColumnId AppendColumn(TableOccId table_occ, std::string qualifier,
+                        std::string name) {
+    if (columns_.size() >= std::numeric_limits<uint32_t>::max()) {
+      throw std::overflow_error("ColumnRegistry column id overflow");
+    }
+    const ColumnId id{static_cast<uint32_t>(columns_.size())};
+    const std::string low_name = AsciiToLower(name);
+    if (!qualifier.empty()) {
+      InsertOrMarkAmbiguous(qual_col_to_id_,
+                            MakeQualColKey(AsciiToLower(qualifier), low_name),
+                            id);
+    }
+    InsertOrMarkAmbiguous(bare_col_to_id_, low_name, id);
+    columns_.push_back(
+        ColumnInfo{id, table_occ, std::move(qualifier), std::move(name)});
+    return id;
+  }
+
+  std::vector<TableOccInfo> tables_;
+  std::vector<ColumnInfo> columns_;
+  std::unordered_map<std::string, TableOccId> alias_to_table_;
+  std::unordered_map<std::string, ColumnId> occ_col_to_id_;
+  std::unordered_map<std::string, ColumnId> qual_col_to_id_;
+  std::unordered_map<std::string, ColumnId> bare_col_to_id_;
 };
 
 }  // namespace tinylamb::plan_ir
