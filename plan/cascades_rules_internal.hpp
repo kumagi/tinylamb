@@ -212,6 +212,12 @@ Expression CanonicalizeConjuncts(const Expression& predicate);
 bool SelectionMayStrengthenSharedScans(const Memo& memo,
                                        GroupId selection_group);
 void InheritBranchLocal(Memo& memo, GroupId derived, GroupId source);
+// Attaches `predicate` (combined with `input`'s existing scan filter) directly
+// to a CBO-created derived group `derived` and copies `kScan` expressions from
+// `input` when safe (single-relation, no sample_barrier, no subquery). Avoids
+// re-running push_selection_into_scan across the Memo.
+bool AttachDerivedScanFilter(Memo& memo, GroupId derived, GroupId input,
+                             const Expression& predicate);
 bool ContainsAggregate(const Expression& expression);
 bool ColumnsProvenDifferentType(const Memo& memo, const ColumnName& left,
                                 const ColumnName& right);

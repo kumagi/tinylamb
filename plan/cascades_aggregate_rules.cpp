@@ -524,76 +524,190 @@ bool HasDisjointUnionTag(const std::vector<Col>& gkeys, const StrVec& ucols,
   });
 }
 
-void DisjointUnionAggBypass(const Bindings& bd, Memo& m, GId g,
-                            const LE& expr) {
+bool TryDisjointUnionAggBypass(const Bld& b, Memo& m, const LE& expr,
+                               const std::vector<Col>& gkeys, const LE& u) {
+  if (gkeys.empty() || u.children.size() < 2) {
+    return false;
+  }
+  const auto ucols = UnionOutputColumnNames(m, u);
+  if (!ucols) {
+    return false;
+  }
+  std::vector<TVec> btgts;
+  for (GId cid : u.children) {
+    const auto& ex = m.Get(cid).expressions;
+    const auto it = rg::find_if(ex, [&](const LE& x) {
+      return x.operation == Op::kProjection &&
+             x.target_list.size() == ucols->size();
+    });
+    if (it == ex.end() || !rg::all_of(it->target_list, [](const NE& t) {
+          return t.expression && IsPureImmutableExpr(t.expression);
+        })) {
+      return false;
+    }
+    btgts.push_back(it->target_list);
+  }
+  if (!HasDisjointUnionTag(gkeys, *ucols, btgts)) {
+    return false;
+  }
+  std::vector<GId> pushed;
+  const Str fp = expr.Fingerprint();
+  for (size_t i = 0; i < u.children.size(); ++i) {
+    const GId bid = u.children[i];
+    // Remap against the branch's projected output columns (not btgts[i]'s
+    // underlying expressions) because the pushed aggregation sits above bid.
+    const auto bouts = BranchOutputColumns(m, m.Get(bid));
+    if (!bouts || bouts->size() != ucols->size()) {
+      return false;
+    }
+    auto remap = [&](Expr& slot) {
+      auto r =
+          RemapUnionExprToBranch(slot, *ucols, *bouts, true, &expr.target_list);
+      if (!r) {
+        return false;
+      }
+      slot = std::move(*r);
+      return true;
+    };
+    LE be = WithChild(expr, bid);
+    if (!rg::all_of(be.grouping_sets, remap) ||
+        !rg::all_of(be.target_list, remap, &NE::expression) ||
+        (HasPred(be) && !remap(*be.predicate))) {
+      return false;
+    }
+    const GId bagg = b.Derive(m.Get(bid).relations,
+                              "disjoint_union_agg_branch_" + std::to_string(i) +
+                                  ":" + std::to_string(bid) + ":" + fp,
+                              std::move(be), {bid}, true);
+    if (bagg == kInvalidGroup) {
+      return false;
+    }
+    pushed.push_back(bagg);
+  }
+  b.Emit(MakeLE(Op::kUnionAll, std::move(pushed), {}, expr.target_list,
+                expr.output_schema));
+  return true;
+}
+
+// Unified aggregate_union_transpose: omits the outer re-aggregation when a
+// grouping key carries pairwise-disjoint constant branch tags; otherwise emits
+// two-phase partial/final aggregation for non-distinct COUNT/MIN/MAX.
+void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
-  const auto gkeys = ColKeys(expr.grouping_sets);
-  if (gkeys.empty() || expr.target_list.empty() || in_id == g ||
+  if (in_id == g || expr.target_list.empty() ||
       Tagged(m, in_id, "union_all_pushed_aggs:") ||
       Tagged(m, in_id, "disjoint_union_agg_branch_")) {
     return;
   }
+  const auto gkeys = ColKeys(expr.grouping_sets);
   const Bld b{m, g};
-  ForEachOp(m, in_id, Op::kUnionAll, 0, [&](const LE& u) {
-    const auto ucols =
-        u.children.size() >= 2 ? UnionOutputColumnNames(m, u) : std::nullopt;
-    if (!ucols) {
-      return;
+
+  // Precompute two-phase partial/final target lists when eligible.
+  bool two_phase_ok = rg::all_of(expr.grouping_sets, IsCol);
+  TVec base_bt, put, ft;
+  if (two_phase_ok) {
+    StrSet used_lower, seen_agg;
+    for (const Col& k : gkeys) {
+      used_lower.insert(AsciiToLower(k.name));
     }
-    std::vector<TVec> btgts;
-    for (GId cid : u.children) {
-      const auto& ex = m.Get(cid).expressions;
-      const auto it = rg::find_if(ex, [&](const LE& x) {
-        return x.operation == Op::kProjection &&
-               x.target_list.size() == ucols->size();
-      });
-      if (it == ex.end() || !rg::all_of(it->target_list, [](const NE& t) {
-            return t.expression && IsPureImmutableExpr(t.expression);
-          })) {
-        return;
+    for (const NE& t : expr.target_list) {
+      if (t.expression && t.expression->Type() != Tag::kAggregateExp) {
+        used_lower.insert(AsciiToLower(t.name));
       }
-      btgts.push_back(it->target_list);
     }
-    if (!HasDisjointUnionTag(gkeys, *ucols, btgts)) {
+    const auto in_gkeys = [&](const Col& tc) {
+      return rg::any_of(gkeys, [&](const Col& gk) {
+        return tc == gk || ((tc.schema.empty() || gk.schema.empty()) &&
+                            IdentifierEquals(tc.name, gk.name));
+      });
+    };
+    bool has_agg = false;
+    for (size_t i = 0; i < expr.target_list.size(); ++i) {
+      const NE& t = expr.target_list[i];
+      if (!t.expression) {
+        two_phase_ok = false;
+        break;
+      }
+      Str pn = t.name;
+      if (t.expression->Type() == Tag::kAggregateExp) {
+        const auto& a = t.expression->AsAggregateExpression();
+        const Str lo = AsciiToLower(t.name);
+        // SUM excluded: splitting INT64 SUM can mask or introduce overflow.
+        if (t.name.empty() || !seen_agg.insert(lo).second || a.Distinct() ||
+            !SimpleAgg(a) ||
+            !OneOf(a.GetType(), AT::kCount, AT::kMin, AT::kMax)) {
+          two_phase_ok = false;
+          break;
+        }
+        if (used_lower.contains(lo)) {
+          pn = "__agg_partial_" + std::to_string(i) + "_" + t.name;
+        }
+        const AT at = a.GetType() == AT::kCount ? AT::kSum : a.GetType();
+        ft.emplace_back(t.name,
+                        AggregateExpressionExp(at, ColumnValueExp(Col(pn))));
+        has_agg = true;
+      } else {
+        if (ContainsAggregate(t.expression) ||
+            !rg::all_of(t.expression->TouchedColumns(), in_gkeys)) {
+          two_phase_ok = false;
+          break;
+        }
+        ft.push_back(t);
+      }
+      put.emplace_back(pn, ColumnValueExp(Col(pn)));
+      base_bt.emplace_back(std::move(pn), t.expression);
+    }
+    two_phase_ok = two_phase_ok && has_agg;
+  }
+  const Str tfp = two_phase_ok ? TargetListFingerprint(expr.target_list) : "";
+  ForEachOp(m, in_id, Op::kUnionAll, 0, [&](const LE& u) {
+    if (u.children.empty()) {
       return;
     }
+    if (TryDisjointUnionAggBypass(b, m, expr, gkeys, u) || !two_phase_ok) {
+      return;
+    }
+    const auto ucols = UnionOutputColumnNames(m, u);
     std::vector<GId> pushed;
-    const Str fp = expr.Fingerprint();
     for (size_t i = 0; i < u.children.size(); ++i) {
       const GId bid = u.children[i];
-      // Remap against the branch's projected output columns (not btgts[i]'s
-      // underlying expressions) because the pushed aggregation sits above bid.
-      const auto bouts = BranchOutputColumns(m, m.Get(bid));
-      if (!bouts || bouts->size() != ucols->size()) {
-        return;
-      }
-      auto remap = [&](Expr& slot) {
-        auto r = RemapUnionExprToBranch(slot, *ucols, *bouts, true,
-                                        &expr.target_list);
+      TVec bt = base_bt;
+      std::vector<Expr> bgs = expr.grouping_sets;
+      const auto bo = ucols ? BranchOutputColumns(m, m.Get(bid)) : std::nullopt;
+      auto rm = [&](Expr& s) {
+        auto r = RemapUnionExprToBranch(s, *ucols, *bo, true);
         if (!r) {
           return false;
         }
-        slot = std::move(*r);
+        s = std::move(*r);
         return true;
       };
-      LE be = WithChild(expr, bid);
-      if (!rg::all_of(be.grouping_sets, remap) ||
-          !rg::all_of(be.target_list, remap, &NE::expression) ||
-          (HasPred(be) && !remap(*be.predicate))) {
-        return;
+      if (bo && bo->size() == ucols->size() &&
+          (!rg::all_of(bt, rm, &NE::expression) || !rg::all_of(bgs, rm))) {
+        break;
       }
-      const GId bagg =
-          b.Derive(m.Get(bid).relations,
-                   "disjoint_union_agg_branch_" + std::to_string(i) + ":" +
-                       std::to_string(bid) + ":" + fp,
-                   std::move(be), {bid}, true);
-      if (bagg == kInvalidGroup) {
-        return;
+      const GId ba = b.Derive(m.Get(bid).relations,
+                              "agg_union_branch_" + std::to_string(i) + ":" +
+                                  std::to_string(bid) + ":" + tfp,
+                              {.operation = Op::kAggregation,
+                               .children = {bid},
+                               .target_list = std::move(bt),
+                               .grouping_sets = std::move(bgs)},
+                              {bid}, true);
+      if (ba != kInvalidGroup) {
+        pushed.push_back(ba);
       }
-      pushed.push_back(bagg);
     }
-    b.Emit(MakeLE(Op::kUnionAll, std::move(pushed), {}, expr.target_list,
-                  expr.output_schema));
+    if (pushed.size() != u.children.size()) {
+      return;
+    }
+    Str utag = "union_all_pushed_aggs:";
+    rg::for_each(pushed, [&](GId p) { utag += IntegerToString(p) + ','; });
+    const GId uoa = b.Derive(m.Get(g).relations, utag,
+                             MakeLE(Op::kUnionAll, std::move(pushed), {}, put),
+                             {in_id}, true);
+    LE final_agg = WithChild(expr, uoa, ft);
+    b.Emit(std::move(final_agg));
   });
 }
 
@@ -891,28 +1005,111 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   });
 }
 
-void EagerDistFactKeys(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const GId proj_id = bd.at("input");
-  if (proj_id == g) {
+// Unified eager_distinct_below_join:
+// (1) Distinct(Join/LeftJoin(p, o)) when `o` is unique on the equi-join keys;
+// (2) Distinct(Projection(InnerJoinTree)) deduplicating an unprojected
+//     single-relation leaf's join-key projection at arbitrary inner-join depth
+//     (no fixed 3-table or <=4-key cap).
+void EagerDistinctBelowJoin(const Bindings& bd, Memo& m, GId g,
+                            const LE& expr) {
+  const GId in_id = bd.at("input");
+  if (in_id == g) {
     return;
   }
   const Bld b{m, g};
-  auto try_fact = [&](const LE& proj, const StrSet& prels, GId j2_id,
-                      const LE& j2, int j2s, const LE& j1, int j1s) {
-    const GId j1_id = j2.children[j2s], d2_id = j2.children[1 - j2s];
-    const GId fid = j1.children[j1s], d1_id = j1.children[1 - j1s];
-    if (m.Get(fid).relations.size() != 1 ||
-        Tagged(m, fid, "eager_distinct_fact:")) {
+
+  // (1) Direct Distinct over single-relation INNER / LEFT join.
+  const std::vector<LE> jcands = m.Get(in_id).expressions;
+  for (const LE& j : jcands) {
+    const bool inner = j.operation == Op::kJoin && j.join_type == 0;
+    const bool left = j.operation == Op::kOuterJoin && j.join_type == 0;
+    if ((!inner && !left) || j.children.size() != 2 || !HasPred(j)) {
+      continue;
+    }
+    const GId l = j.children[0], r = j.children[1];
+    const StrVec lr = m.Get(l).relations;
+    const StrVec rr = m.Get(r).relations;
+    if (lr.size() != 1 || rr.size() != 1) {
+      continue;
+    }
+    const auto has_non_binary_col = [](const LE& pe) {
+      for (size_t i = 0; i < pe.output_schema.ColumnCount(); ++i) {
+        if (pe.output_schema.GetColumn(i).GetCollation() != 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (int s = 0; s < (inner ? 2 : 1); ++s) {
+      const GId pid = s == 0 ? l : r;
+      const GId oid = s == 0 ? r : l;
+      const Str& pr = s == 0 ? lr[0] : rr[0];
+      const Str& or_ = s == 0 ? rr[0] : lr[0];
+      if (RelationHasNonBinaryCollation(m, pr) ||
+          rg::any_of(m.Get(pid).expressions, has_non_binary_col) ||
+          HasOp(m, pid, Op::kDistinct)) {
+        continue;
+      }
+      StrSet ocols;
+      for (const Expr& c : SplitConjuncts(*j.predicate)) {
+        const auto eq = MatchColEq(c);
+        if (!eq) {
+          continue;
+        }
+        if (eq->first.schema == pr && eq->second.schema == or_) {
+          InsertColumnMatcherNames(ocols, eq->second);
+        } else if (eq->first.schema == or_ && eq->second.schema == pr) {
+          InsertColumnMatcherNames(ocols, eq->first);
+        }
+      }
+      m.EnsureLogicalProperties(oid);
+      if (ocols.empty() || !m.Get(oid).logical_properties.IsUniqueOn(ocols)) {
+        continue;
+      }
+      const GId pd =
+          b.Derive(m.Get(pid).relations,
+                   "distinct_eager:" + pr + ':' + IntegerToString(pid),
+                   MakeLE(Op::kDistinct, {pid}), {pid}, false);
+      LE pj = j;
+      pj.children =
+          s == 0 ? std::vector<GId>{pd, oid} : std::vector<GId>{oid, pd};
+      const Str jtag = "distinct_eager_join:" + pr + ":" +
+                       (*j.predicate)->ToString() + ":" +
+                       GroupIdsTag(pj.children);
+      const GId pjg =
+          b.Derive(m.Get(in_id).relations, jtag, std::move(pj), {in_id}, false);
+      b.Emit(MakeLE(Op::kDistinct, {pjg}));
+    }
+  }
+
+  // (2) Distinct(Projection(InnerJoinTree)) at arbitrary inner-join depth.
+  struct JoinStep {
+    GId jid{kInvalidGroup};
+    LE jexpr{};
+    int side{0};
+  };
+  constexpr size_t kMaxDepth = 16;
+  constexpr size_t kMaxEmitted = 16;
+  size_t emitted = 0;
+  auto emit_fact = [&](const LE& proj, const StrSet& prels,
+                       const std::vector<JoinStep>& path, GId fid) {
+    if (emitted >= kMaxEmitted || path.empty() ||
+        m.Get(fid).relations.size() != 1 ||
+        Tagged(m, fid, "eager_distinct_fact:") ||
+        HasOp(m, fid, Op::kDistinct)) {
       return;
     }
     const Str frel = m.Get(fid).relations[0];
-    if (prels.contains(frel) || Has(m.Get(d2_id).relations, frel) ||
-        Has(m.Get(d1_id).relations, frel)) {
+    if (prels.contains(frel)) {
       return;
     }
     std::vector<Col> fkeys;
-    for (const Expr* p : {&(*j1.predicate), &(*j2.predicate)}) {
-      for (const Col& c : (*p)->TouchedColumns()) {
+    for (const JoinStep& st : path) {
+      const GId sib = st.jexpr.children[static_cast<size_t>(1 - st.side)];
+      if (Has(m.Get(sib).relations, frel)) {
+        return;
+      }
+      for (const Col& c : (*st.jexpr.predicate)->TouchedColumns()) {
         if (c.schema.empty() || c.name == "*") {
           return;
         }
@@ -921,14 +1118,22 @@ void EagerDistFactKeys(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         }
       }
     }
-    if (fkeys.empty() || fkeys.size() > 4 ||
-        rg::any_of(fkeys, [&](const Col& fk) {
+    if (fkeys.empty() || rg::any_of(fkeys, [&](const Col& fk) {
           return ColumnHasNonBinaryCollation(m, fk);
         })) {
       return;
     }
+    m.EnsureLogicalProperties(fid);
+    StrSet fkey_names;
+    for (const Col& fk : fkeys) {
+      InsertColumnMatcherNames(fkey_names, fk);
+    }
+    if (m.Get(fid).logical_properties.IsUniqueOn(fkey_names)) {
+      return;
+    }
     rg::sort(fkeys, {}, &Col::name);
     TVec ftgts;
+    ftgts.reserve(fkeys.size());
     Str ftag;
     for (const Col& fk : fkeys) {
       ftgts.emplace_back(fk);
@@ -937,44 +1142,70 @@ void EagerDistFactKeys(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const GId fp = b.Derive(
         {frel}, "eager_distinct_fact_proj:" + GroupIdsTag({fid}) + ftag,
         MakeLE(Op::kProjection, {fid}, {}, std::move(ftgts)), {fid}, true);
-    const GId fd =
+    GId cur =
         b.Derive({frel}, "eager_distinct_fact:" + GroupIdsTag({fp}) + ftag,
                  MakeLE(Op::kDistinct, {fp}), {fp}, true);
-    const GId nj1 = DeriveSideJoin(b, m.Get(j1_id).relations,
-                                   "eager_distinct_post_j1:", j1s, fd, d1_id,
-                                   j1.predicate, {j1_id});
-    const GId nj2 = DeriveSideJoin(b, m.Get(j2_id).relations,
-                                   "eager_distinct_post_j2:", j2s, nj1, d2_id,
-                                   j2.predicate, {j2_id});
-    b.Emit(WithChild(expr,
-                     b.Derive(m.Get(proj_id).relations,
-                              "eager_distinct_post_proj:" + GroupIdsTag({nj2}) +
-                                  TargetListFingerprint(proj.target_list),
-                              WithChild(proj, nj2), {proj_id}, true)));
+    for (size_t k = path.size(); k-- > 0 && cur != kInvalidGroup;) {
+      const JoinStep& st = path[k];
+      const GId sib = st.jexpr.children[static_cast<size_t>(1 - st.side)];
+      cur = DeriveSideJoin(b, m.Get(st.jid).relations,
+                           "eager_distinct_post_j:", st.side, cur, sib,
+                           st.jexpr.predicate, {st.jid});
+    }
+    if (cur == kInvalidGroup) {
+      return;
+    }
+    const GId np = b.Derive(m.Get(in_id).relations,
+                            "eager_distinct_post_proj:" + GroupIdsTag({cur}) +
+                                TargetListFingerprint(proj.target_list),
+                            WithChild(proj, cur), {in_id}, true);
+    if (np != kInvalidGroup) {
+      b.Emit(WithChild(expr, np));
+      ++emitted;
+    }
   };
-  ForEachOp(m, proj_id, Op::kProjection, 1, [&](const LE& proj) {
-    const GId j2_id = proj.children[0];
+  ForEachOp(m, in_id, Op::kProjection, 1, [&](const LE& proj) {
+    const GId jroot = proj.children[0];
     StrSet prels;
     auto ok_t = [&](const Expr& e) {
       return SafeScalar(m, e) && CollectSchemas(e, &prels);
     };
     if (proj.target_list.empty() ||
-        Tagged(m, j2_id, "eager_distinct_post_j2:") ||
+        Tagged(m, jroot, "eager_distinct_post_j:") ||
         !rg::all_of(proj.target_list, ok_t, &NE::expression) || prels.empty()) {
       return;
     }
-    ForEachOp<true>(m, j2_id, Op::kJoin, 2, [&](const LE& j2) {
-      if (j2.join_type == 0 && SafeScalar(m, *j2.predicate)) {
-        for (int j2s : {0, 1}) {
-          ForEachOp<true>(m, j2.children[j2s], Op::kJoin, 2, [&](const LE& j1) {
-            if (j1.join_type == 0 && SafeScalar(m, *j1.predicate)) {
-              try_fact(proj, prels, j2_id, j2, j2s, j1, 0);
-              try_fact(proj, prels, j2_id, j2, j2s, j1, 1);
-            }
-          });
-        }
+    std::vector<JoinStep> path;
+    std::unordered_set<GId> on_path{g, in_id};
+    constexpr size_t kMaxWalkSteps = 256;
+    size_t walk_steps = 0;
+    auto walk = [&](auto& self, GId jid) -> void {
+      if (emitted >= kMaxEmitted || walk_steps >= kMaxWalkSteps ||
+          path.size() >= kMaxDepth ||
+          Tagged(m, jid, "eager_distinct_post_j:") ||
+          !on_path.insert(jid).second) {
+        return;
       }
-    });
+      ++walk_steps;
+      ForEachOp<true>(m, jid, Op::kJoin, 2, [&](const LE& j) {
+        if (emitted >= kMaxEmitted || walk_steps >= kMaxWalkSteps ||
+            j.join_type != 0 || !SafeScalar(m, *j.predicate)) {
+          return;
+        }
+        for (int s : {0, 1}) {
+          const GId ch = j.children[static_cast<size_t>(s)];
+          path.push_back(JoinStep{jid, j, s});
+          if (m.Get(ch).relations.size() == 1) {
+            emit_fact(proj, prels, path, ch);
+          } else {
+            self(self, ch);
+          }
+          path.pop_back();
+        }
+      });
+      on_path.erase(jid);
+    };
+    walk(walk, jroot);
   });
 }
 
@@ -1091,10 +1322,10 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("having_extremum_bound_pushdown", sa, &HavingExtremumPush);
   add("outer_to_inner_join_on_null_rejecting_having", sa, &OuterToInnerHaving);
   add("eager_aggregation_over_join", ai, &EagerAggOverJoin);
-  add("disjoint_union_group_by_bypass", ai, &DisjointUnionAggBypass);
+  add("aggregate_union_transpose", ai, &AggUnionTranspose);
   add("outer_to_anti_join_through_inner_join", Selection(in), &OuterToAntiThru);
   add("self_join_agg_to_window", Projection(in), &SelfJoinAggToWin);
-  add("eager_distinct_fact_keys_before_join", Distinct(in), &EagerDistFactKeys);
+  add("eager_distinct_below_join", Distinct(in), &EagerDistinctBelowJoin);
   add("apply_decorrelate_to_join", Apply(Any("outer"), Any("inner")),
       &ApplyDecorrelateToJoin);
 }

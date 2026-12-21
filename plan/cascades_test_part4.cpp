@@ -11,6 +11,7 @@
 #include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "plan/cascades_rules_internal.hpp"
@@ -144,130 +145,158 @@ TEST(CascadesTest, FunctionalDependencyFilterReduction) {
   EXPECT_TRUE(found_reduced);
 }
 
-TEST(CascadesTest, FilterAggregatePushdown) {
-  // Scalar aggregation: moving the selection into FILTER clauses preserves
-  // the result, so the rewrite must fire.
-  Memo memo;
-  (void)memo.Build({"t1"});
-  const GroupId scan = memo.EnsureGroup({"t1"});
-  const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_before_agg");
-  Expression filter_pred =
-      BinaryExpressionExp(ColumnValueExp("t1.v"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{10})));
-  memo.AddExpression(sel_group,
-                     LogicalExpression{.operation = LogicalOperator::kSelection,
-                                       .children = {scan},
-                                       .predicate = filter_pred});
+TEST(CascadesTest, InListToSemiJoinSupportsLargeInExpAndScanFilter) {
+  const Schema sc(
+      "t1", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const auto make_in = [](size_t n, bool with_null) {
+    std::vector<Expression> items;
+    items.reserve(n + (with_null ? 1U : 0U));
+    for (size_t i = 0; i < n; ++i) {
+      items.push_back(ConstantValueExp(Value(static_cast<int64_t>(i + 1))));
+    }
+    if (with_null) {
+      items.push_back(ConstantValueExp(Value()));
+    }
+    return InExpressionExp(ColumnValueExp(ColumnName("t1", "id")),
+                           std::move(items));
+  };
+  const auto has_semi = [](const Memo& m, GroupId g) {
+    return std::ranges::any_of(
+        m.Get(g).expressions, [](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kSemiJoin &&
+                 e.children.size() == 2;
+        });
+  };
 
-  const GroupId agg_group = memo.EnsureDerivedGroup({"t1"}, "agg_over_sel");
-  memo.AddExpression(
-      agg_group,
-      LogicalExpression{
-          .operation = LogicalOperator::kAggregation,
-          .children = {sel_group},
-          .target_list = {NamedExpression(
-              "sum_v", AggregateExpressionExp(AggregationType::kSum,
-                                              ColumnValueExp("t1.v"),
-                                              /*distinct=*/false))}});
+  // < 16 non-null elements on kInExp is skipped.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t1", sc}});
+    const GroupId scan = m.Build({"t1"});
+    const GroupId sel = m.EnsureDerivedGroup({"t1"}, "small_in");
+    m.AddExpression(sel,
+                    LogicalExpression{.operation = LogicalOperator::kSelection,
+                                      .children = {scan},
+                                      .predicate = make_in(15, true)});
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.Explore(sel);
+    EXPECT_FALSE(has_semi(se.GetMemo(), sel));
+  }
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
+  // >= 16 non-null elements (plus NULL) with a safe residual on kScan filter.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t1", sc}});
+    const Expression pred = BinaryExpressionExp(
+        make_in(16, true), BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "v")),
+                            BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))));
+    const GroupId scan = m.Build({"t1"}, {{pred, {"t1"}}});
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.Explore(scan);
+    EXPECT_TRUE(se.AppliedRuleNames().contains("in_list_to_semi_join"));
+    EXPECT_TRUE(has_semi(se.GetMemo(), scan));
+    bool saw_16_rows = false;
+    bool saw_residual_base = false;
+    for (const auto& e : se.GetMemo().Get(scan).expressions) {
+      if (e.operation != LogicalOperator::kSemiJoin) {
+        continue;
+      }
+      const Group& lg = se.GetMemo().Get(e.children[0]);
+      const Group& rg = se.GetMemo().Get(e.children[1]);
+      if (lg.tag.starts_with("in_list_base:") && lg.filter &&
+          lg.filter->ToString().find("t1.v") != std::string::npos) {
+        saw_residual_base = true;
+      }
+      for (const auto& ve : rg.expressions) {
+        if (ve.operation == LogicalOperator::kValues &&
+            ve.ValuesRows().size() == 16U) {
+          saw_16_rows = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_16_rows);
+    EXPECT_TRUE(saw_residual_base);
+  }
+}
 
-  const auto& exprs = search.GetMemo().Get(agg_group).expressions;
-  bool found_where_filter = false;
-  for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kAggregation &&
-        expr.children.size() == 1 && expr.children[0] == scan) {
-      for (const auto& target : expr.target_list) {
-        if (target.expression &&
-            target.expression->Type() == TypeTag::kAggregateExp) {
-          const auto& agg =
-              dynamic_cast<const AggregateExpression&>(*target.expression);
-          if (agg.WhereFilter() && agg.WhereFilter() == filter_pred) {
-            found_where_filter = true;
-            break;
-          }
+TEST(CascadesTest, EagerDistinctBelowJoinHandlesArbitraryDepthAndFiveKeys) {
+  const Schema f_sc(
+      "f", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+            Column("k3", ValueType::kInt64), Column("k4", ValueType::kInt64),
+            Column("k5", ValueType::kInt64)});
+  const Schema d1_sc(
+      "d1", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("x", ValueType::kInt64)});
+  const Schema d2_sc(
+      "d2", {Column("k3", ValueType::kInt64), Column("k4", ValueType::kInt64)});
+  const Schema d3_sc("d3", {Column("k5", ValueType::kInt64)});
+  const auto eq = [](const char* ls, const char* ln, const char* rs,
+                     const char* rn) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName(ls, ln)),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(rs, rn)));
+  };
+  Memo m;
+  m.SetTableSchemas({{"f", f_sc}, {"d1", d1_sc}, {"d2", d2_sc}, {"d3", d3_sc}});
+  (void)m.Build({"f", "d1", "d2", "d3"});
+  const GroupId gf = m.EnsureGroup({"f"});
+  const GroupId gd1 = m.EnsureGroup({"d1"});
+  const GroupId gd2 = m.EnsureGroup({"d2"});
+  const GroupId gd3 = m.EnsureGroup({"d3"});
+  const GroupId j1 = m.EnsureDerivedGroup({"f", "d1"}, "j1");
+  m.AddExpression(j1, LogicalExpression{
+                          .operation = LogicalOperator::kJoin,
+                          .children = {gf, gd1},
+                          .predicate = BinaryExpressionExp(
+                              eq("f", "k1", "d1", "k1"), BinaryOperation::kAnd,
+                              eq("f", "k2", "d1", "k2"))});
+  const GroupId j2 = m.EnsureDerivedGroup({"f", "d1", "d2"}, "j2");
+  m.AddExpression(j2, LogicalExpression{
+                          .operation = LogicalOperator::kJoin,
+                          .children = {j1, gd2},
+                          .predicate = BinaryExpressionExp(
+                              eq("f", "k3", "d2", "k3"), BinaryOperation::kAnd,
+                              eq("f", "k4", "d2", "k4"))});
+  const GroupId j3 = m.EnsureDerivedGroup({"f", "d1", "d2", "d3"}, "j3");
+  m.AddExpression(j3,
+                  LogicalExpression{.operation = LogicalOperator::kJoin,
+                                    .children = {j2, gd3},
+                                    .predicate = eq("f", "k5", "d3", "k5")});
+  const GroupId pg = m.EnsureDerivedGroup({"f", "d1", "d2", "d3"}, "proj");
+  m.AddExpression(
+      pg, LogicalExpression{.operation = LogicalOperator::kProjection,
+                            .children = {j3},
+                            .target_list = {NamedExpression(
+                                "x", ColumnValueExp(ColumnName("d1", "x")))}});
+  const GroupId dg = m.EnsureDerivedGroup({"f", "d1", "d2", "d3"}, "dist");
+  m.AddExpression(dg, LogicalExpression{.operation = LogicalOperator::kDistinct,
+                                        .children = {pg}});
+
+  RuleSet only_eager;
+  for (const Rule& r : RuleSet::Default().Rules()) {
+    if (r.Name() == "eager_distinct_below_join") {
+      only_eager.Add(r);
+    }
+  }
+  SearchEngine se(std::move(m), only_eager);
+  se.Explore(dg);
+
+  bool saw_five_key_fact = false;
+  for (GroupId gid = 0; gid < se.GetMemo().GroupCount(); ++gid) {
+    const Group& grp = se.GetMemo().Get(gid);
+    if (grp.tag.starts_with("eager_distinct_fact_proj:") &&
+        grp.relations == std::vector<std::string>{"f"}) {
+      for (const auto& e : grp.expressions) {
+        if (e.operation == LogicalOperator::kProjection &&
+            e.target_list.size() == 5U) {
+          saw_five_key_fact = true;
         }
       }
     }
   }
-  EXPECT_TRUE(found_where_filter);
-}
-
-TEST(CascadesTest, FilterAggregatePushdownRefusedForGroupedAggregation) {
-  // With GROUP BY, Aggregation(Selection(p)) -> FILTER pushdown is NOT
-  // group-membership preserving: groups whose every row fails p vanish in
-  // the original but would survive as COUNT=0 phantom groups.
-  Memo memo;
-  (void)memo.Build({"t1"});
-  const GroupId scan = memo.EnsureGroup({"t1"});
-  const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_before_agg");
-  Expression filter_pred =
-      BinaryExpressionExp(ColumnValueExp("t1.v"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{10})));
-  memo.AddExpression(sel_group,
-                     LogicalExpression{.operation = LogicalOperator::kSelection,
-                                       .children = {scan},
-                                       .predicate = filter_pred});
-
-  const GroupId agg_group = memo.EnsureDerivedGroup({"t1"}, "agg_over_sel");
-  memo.AddExpression(
-      agg_group, LogicalExpression{
-                     .operation = LogicalOperator::kAggregation,
-                     .children = {sel_group},
-                     .target_list = {NamedExpression(
-                         "sum_v", AggregateExpressionExp(AggregationType::kSum,
-                                                         ColumnValueExp("t1.v"),
-                                                         /*distinct=*/false))},
-                     .grouping_sets = {ColumnValueExp("t1.k")}});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
-
-  const auto& exprs = search.GetMemo().Get(agg_group).expressions;
-  for (const auto& expr : exprs) {
-    ASSERT_FALSE(expr.operation == LogicalOperator::kAggregation &&
-                 expr.children.size() == 1 && expr.children[0] == scan);
-  }
-}
-
-TEST(CascadesTest, FilterAggregatePushdownRefusedForVolatilePredicate) {
-  // The rewrite replicates the selection predicate into every aggregate's
-  // FILTER clause. A volatile predicate (RAND()) evaluated once per row in
-  // the Selection would be evaluated once per aggregate per row after the
-  // rewrite, changing which rows each aggregate sees. It must not fire.
-  Memo memo;
-  (void)memo.Build({"t1"});
-  const GroupId scan = memo.EnsureGroup({"t1"});
-  const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_before_agg");
-  Expression volatile_pred = BinaryExpressionExp(FunctionCallExp("rand", {}),
-                                                 BinaryOperation::kLessThan,
-                                                 ConstantValueExp(Value(0.5)));
-  memo.AddExpression(sel_group,
-                     LogicalExpression{.operation = LogicalOperator::kSelection,
-                                       .children = {scan},
-                                       .predicate = volatile_pred});
-
-  const GroupId agg_group =
-      memo.EnsureDerivedGroup({"t1"}, "agg_over_volatile");
-  memo.AddExpression(
-      agg_group,
-      LogicalExpression{
-          .operation = LogicalOperator::kAggregation,
-          .children = {sel_group},
-          .target_list = {NamedExpression(
-              "sum_v", AggregateExpressionExp(AggregationType::kSum,
-                                              ColumnValueExp("t1.v"),
-                                              /*distinct=*/false))}});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(agg_group);
-
-  const auto& exprs = search.GetMemo().Get(agg_group).expressions;
-  for (const auto& expr : exprs) {
-    ASSERT_FALSE(expr.operation == LogicalOperator::kAggregation &&
-                 expr.children.size() == 1 && expr.children[0] == scan);
-  }
+  EXPECT_TRUE(saw_five_key_fact);
 }
 
 TEST(CascadesTest, EquijoinSelectivityBackoff) {

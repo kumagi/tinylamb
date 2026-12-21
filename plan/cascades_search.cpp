@@ -1052,8 +1052,7 @@ bool Rule::Apply(Memo& m, GroupId g, const LE& e) const {
   if (!MayApply(e.operation)) {
     return false;
   }
-  const size_t g0 = m.GroupCount(), e0 = m.ExpressionCount(g),
-               r0 = m.Revision();
+  const size_t e0 = m.ExpressionCount(g), r0 = m.Revision();
   if (pattern_.HasNestedOp()) {
     const auto all_bindings = pattern_.MatchAll(m, g, e, 64);
     if (all_bindings.empty()) {
@@ -1086,8 +1085,7 @@ bool Rule::Apply(Memo& m, GroupId g, const LE& e) const {
     }
     transform_(b, m, g, expr_copy);
   }
-  return m.GroupCount() != g0 || m.ExpressionCount(g) != e0 ||
-         m.Revision() != r0;
+  return m.ExpressionCount(g) != e0 || m.Revision() != r0;
 }
 
 RuleSet& RuleSet::Add(Rule r) {

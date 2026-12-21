@@ -1163,6 +1163,31 @@ void InheritBranchLocal(Memo& m, GroupId derived, GroupId source) {
     m.Get(derived).branch_local = true;
   }
 }
+bool AttachDerivedScanFilter(Memo& m, GroupId derived, GroupId input,
+                             const Expr& predicate) {
+  if (derived == kInvalidGroup || input == kInvalidGroup || derived == input ||
+      derived >= m.GroupCount() || input >= m.GroupCount() || !predicate ||
+      m.Get(derived).relations.size() != 1 || m.Get(input).sample_barrier ||
+      m.Get(derived).sample_barrier || !HasOp(m, input, LO::kScan)) {
+    return false;
+  }
+  const auto has_query = [](auto&& self, const Expr& n) -> bool {
+    return n && (n->Type() == TT::kQueryExp ||
+                 rg::any_of(ExpressionChildren(n),
+                            [&](const Expr& c) { return self(self, c); }));
+  };
+  if (has_query(has_query, predicate)) {
+    return false;
+  }
+  const Expr in_filter = m.Get(input).filter;
+  if ((in_filter && !m.MergeScanFilter(derived, in_filter)) ||
+      !m.MergeScanFilter(derived, predicate)) {
+    return false;
+  }
+  ForEachOp(m, input, LO::kScan, 0,
+            [&](const LE& s) { m.AddExpression(derived, s); });
+  return true;
+}
 bool ContainsAggregate(const Expr& e) {
   return e && (e->Type() == TT::kAggregateExp ||
                rg::any_of(ExpressionChildren(e), ContainsAggregate));
@@ -4076,16 +4101,46 @@ void RuleInferFilterFromEq(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   }
 }
 
-void RulePushSemiThroughInner(const Bindings& b, Memo& m, GroupId g,
-                              const LE& e) {
-  if (e.operation != LO::kSemiJoin || e.children.size() != 2 || !e.predicate ||
-      !*e.predicate || !SafePlannerExpression(m, *e.predicate)) {
+void RuleSemiJoinInnerJoinReorder(const Bindings& /*b*/, Memo& m, GroupId g,
+                                  const LE& e) {
+  if (e.children.size() != 2) {
     return;
   }
-  const GroupId cid = b.at("c");
-  const StrVec cr = m.Get(cid).relations;
-  const std::vector<LE> joins = m.Get(b.at("inner_join")).expressions;
   const Bld bld{m, g};
+  if (e.operation == LO::kJoin) {
+    if (e.join_type != 0) {
+      return;
+    }
+    const GroupId in_id = e.children[0], t_id = e.children[1];
+    const std::vector<LE> semi_cands = m.Get(in_id).expressions;
+    for (const LE& semi : semi_cands) {
+      if (semi.operation != LO::kSemiJoin || semi.children.size() != 2 ||
+          (semi.predicate && *semi.predicate &&
+           !SafePlannerExpression(m, *semi.predicate))) {
+        continue;
+      }
+      const GroupId r = semi.children[0], s = semi.children[1];
+      const auto& rr = m.Get(r).relations;
+      const auto& tr = m.Get(t_id).relations;
+      if (e.predicate && *e.predicate &&
+          !TouchesOnlyTwo(*e.predicate, rr, tr)) {
+        continue;
+      }
+      const GroupId rt =
+          bld.DeriveBin(UnionRels(rr, tr), "semi_inner_join:", LO::kJoin, r,
+                        t_id, e.predicate, {r, t_id});
+      bld.Emit(MakeBin(LO::kSemiJoin, rt, s, semi.predicate, e.target_list,
+                       e.output_schema));
+    }
+    return;
+  }
+  if (e.operation != LO::kSemiJoin || !e.predicate || !*e.predicate ||
+      !SafePlannerExpression(m, *e.predicate)) {
+    return;
+  }
+  const GroupId cid = e.children[1];
+  const StrVec cr = m.Get(cid).relations;
+  const std::vector<LE> joins = m.Get(e.children[0]).expressions;
   for (const LE& je : joins) {
     if (je.operation != LO::kJoin || je.join_type != 0 ||
         je.children.size() != 2) {
@@ -4112,12 +4167,12 @@ void RulePushSemiThroughInner(const Bindings& b, Memo& m, GroupId g,
         UnionRels(scr, orels) != m.Get(g).relations) {
       continue;
     }
-    const GroupId sc = bld.Derive(
-        scr,
-        std::string(ta ? "semi_inner_push_ac:" : "semi_inner_push_bc:") +
-            GroupIdsTag({sid, cid}) + PredicateTag(e.predicate),
-        MakeBin(LO::kSemiJoin, sid, cid, e.predicate), {sid, cid},
-        /*inherit=*/true);
+    const GroupId sc =
+        bld.Derive(scr,
+                   "semi_inner_semi:" + GroupIdsTag({sid, cid}) +
+                       PredicateTag(e.predicate),
+                   MakeBin(LO::kSemiJoin, sid, cid, e.predicate), {sid, cid},
+                   /*inherit=*/true);
     bld.Emit(MakeBin(LO::kJoin, ta ? sc : oid, ta ? oid : sc, je.predicate,
                      e.target_list, e.output_schema));
   }
@@ -4938,16 +4993,14 @@ const RuleSet& RuleSet::Default() {
         RuleOuterToInner);
     add("outer_join_associativity", OuterJoin(Any("input"), Any("c")),
         RuleOuterJoinAssoc);
-    add("semi_join_inner_join_reorder", Join(Any("semi_child"), Any("t")),
-        RuleSemiLeftRotate<LO::kJoin, true>);
+    add_ops("semi_join_inner_join_reorder", Pattern::Any(),
+            RuleSemiJoinInnerJoinReorder, {LO::kJoin, LO::kSemiJoin});
     add("semi_join_commutativity", SemiJoin(Any("inner_semi"), Any("t")),
         RuleSemiLeftRotate<LO::kSemiJoin, false>);
     add("push_selection_through_window", Selection(Any("input")),
         RulePushSelThroughWindow);
     add("infer_filter_from_equivalence_class", Selection(Any("input")),
         RuleInferFilterFromEq);
-    add("push_semi_join_through_inner_join",
-        SemiJoin(Any("inner_join"), Any("c")), RulePushSemiThroughInner);
     add("push_limit_through_left_join", Limit(Any("input")),
         RulePushLimitThroughLeftJoin);
     add("window_halo_topn", TopN(Window(Any(), "window")), RuleWindowHaloTopN);

@@ -2544,7 +2544,7 @@ TEST(CascadesTest, DistinctEagerOverJoinPushesDistinctBelowJoin) {
                                        .children = {join}});
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(distinct);
-  EXPECT_TRUE(search.AppliedRuleNames().contains("distinct_eager_over_join"));
+  EXPECT_TRUE(search.AppliedRuleNames().contains("eager_distinct_below_join"));
   bool found_narrow_join = false;
   for (size_t i = 0; i < search.GetMemo().GroupCount(); ++i) {
     const Group& group = search.GetMemo().Get(i);
@@ -2591,7 +2591,7 @@ TEST(CascadesTest, DistinctEagerOverJoinSkipsNonUniqueSide) {
                                        .children = {join}});
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(distinct);
-  EXPECT_FALSE(search.AppliedRuleNames().contains("distinct_eager_over_join"));
+  EXPECT_FALSE(search.AppliedRuleNames().contains("eager_distinct_below_join"));
 }
 
 TEST(CascadesTest, UnionBranchTopNUsesProjectedKeys) {

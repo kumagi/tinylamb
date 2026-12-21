@@ -2186,7 +2186,8 @@ TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   EXPECT_TRUE(rules.Contains("eliminate_true_selection"));
   EXPECT_TRUE(rules.Contains("join_to_cross_if_no_predicate"));
   EXPECT_TRUE(rules.Contains("eliminate_false_selection"));
-  EXPECT_TRUE(rules.Contains("push_semi_join_through_inner_join"));
+  EXPECT_TRUE(rules.Contains("semi_join_inner_join_reorder"));
+  EXPECT_FALSE(rules.Contains("push_semi_join_through_inner_join"));
   EXPECT_TRUE(rules.Contains("push_limit_through_left_join"));
   EXPECT_TRUE(rules.Contains("merge_adjacent_windows"));
   EXPECT_TRUE(rules.Contains("push_not_through_expression"));

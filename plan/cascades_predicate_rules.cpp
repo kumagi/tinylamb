@@ -1389,36 +1389,120 @@ void RecTermPredPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
 }
 
-void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const GId cid = bd.at("child");
-  if (cid == g || !expr.predicate.has_value() || !*expr.predicate ||
-      ContainsParameterSlot(*expr.predicate)) {
+void InListToSemiJoin(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
+  constexpr size_t kMinInExpElements = 16;
+  constexpr size_t kMinOrElements = 3;
+  const bool is_scan = expr.operation == Op::kScan;
+  Expr raw_pred;
+  GId cid = kInvalidGroup;
+  if (is_scan) {
+    const Group& grp = m.Get(g);
+    if (grp.sample_barrier || grp.relations.size() != 1 || !grp.filter ||
+        Tagged(m, g, "in_list_base:") || Tagged(m, g, "or_union_branch:") ||
+        Tagged(m, g, "or_union_base:")) {
+      return;
+    }
+    raw_pred = grp.filter;
+  } else if (expr.operation == Op::kSelection && expr.children.size() == 1 &&
+             expr.children[0] != g && expr.predicate.has_value() &&
+             *expr.predicate) {
+    cid = expr.children[0];
+    raw_pred = *expr.predicate;
+  } else {
     return;
   }
-  std::vector<Value> vals;
-  std::optional<Col> tcol;
-  // Refuse unless every OR branch is a col=const equality on the same column.
-  auto collect = [&](auto& self, const Expr& e) -> bool {
-    if (!e || e->Type() != Tag::kBinaryExp) {
+  if (ContainsParameterSlot(raw_pred)) {
+    return;
+  }
+  const auto val_compat = [](const Value& v, const std::vector<Value>& vals) {
+    return v.Collation() == 0 &&
+           (vals.empty() ||
+            (v.type == vals[0].type && v.IsUnsigned() == vals[0].IsUnsigned()));
+  };
+  const auto extract_in = [&](const Expr& e, std::optional<Col>* col_out,
+                              std::vector<Value>* vals_out) -> bool {
+    if (!e || e->Type() != Tag::kInExp) {
       return false;
     }
-    const auto& b = e->AsBinaryExpression();
-    if (b.Op() == BO::kOr) {
-      return self(self, b.Left()) && self(self, b.Right());
-    }
-    const auto cmp = MatchColConstCmp(e, false);
-    if (!cmp || cmp->op != BO::kEquals || cmp->val.IsNull() ||
-        cmp->val.Collation() != 0 || (tcol && *tcol != cmp->col) ||
-        (!vals.empty() && (cmp->val.type != vals[0].type ||
-                           cmp->val.IsUnsigned() != vals[0].IsUnsigned()))) {
+    const auto& in = e->AsInExpression();
+    if (!IsCol(in.child_) || in.list_.size() < kMinInExpElements) {
       return false;
     }
-    tcol = cmp->col;
-    vals.push_back(cmp->val);
+    std::vector<Value> vs;
+    vs.reserve(in.list_.size());
+    for (const Expr& item : in.list_) {
+      if (!IsConst(item)) {
+        return false;
+      }
+      const Value& v = ValOf(item);
+      // In a TRUE-only filter, NULL elements in `x IN (...)` never match.
+      if (v.IsNull()) {
+        continue;
+      }
+      if (!val_compat(v, vs)) {
+        return false;
+      }
+      vs.push_back(v);
+    }
+    if (vs.size() < kMinInExpElements) {
+      return false;
+    }
+    const Col& c = ColOf(in.child_);
+    if (const Column* cm = LookupMemoCol(m, c);
+        cm != nullptr &&
+        (cm->Type() != vs[0].type || cm->IsUnsigned() != vs[0].IsUnsigned())) {
+      return false;
+    }
+    *col_out = c;
+    *vals_out = std::move(vs);
     return true;
   };
-  if (!collect(collect, *expr.predicate) || !tcol || vals.size() < 3 ||
-      MemoColIsCI(m, *tcol, expr.output_schema)) {
+  std::vector<Value> vals;
+  std::optional<Col> tcol;
+  std::vector<Expr> rest;
+  const auto conjs = SplitConjuncts(raw_pred);
+  size_t picked = conjs.size();
+  for (size_t i = 0; i < conjs.size(); ++i) {
+    if (extract_in(conjs[i], &tcol, &vals)) {
+      picked = i;
+      break;
+    }
+  }
+  if (picked < conjs.size()) {
+    for (size_t i = 0; i < conjs.size(); ++i) {
+      if (i != picked) {
+        if (!SafePlannerExpression(m, conjs[i])) {
+          return;
+        }
+        rest.push_back(conjs[i]);
+      }
+    }
+  } else if (!is_scan) {
+    // Refuse unless every OR branch is a col=const equality on the same column.
+    auto collect = [&](auto& self, const Expr& e) -> bool {
+      if (!e || e->Type() != Tag::kBinaryExp) {
+        return false;
+      }
+      const auto& b = e->AsBinaryExpression();
+      if (b.Op() == BO::kOr) {
+        return self(self, b.Left()) && self(self, b.Right());
+      }
+      const auto cmp = MatchColConstCmp(e, false);
+      if (!cmp || cmp->op != BO::kEquals || cmp->val.IsNull() ||
+          (tcol && *tcol != cmp->col) || !val_compat(cmp->val, vals)) {
+        return false;
+      }
+      tcol = cmp->col;
+      vals.push_back(cmp->val);
+      return true;
+    };
+    if (!collect(collect, raw_pred) || !tcol || vals.size() < kMinOrElements) {
+      return;
+    }
+  } else {
+    return;
+  }
+  if (!tcol || MemoColIsCI(m, *tcol, expr.output_schema)) {
     return;
   }
   const Value& v0 = vals[0];
@@ -1433,6 +1517,35 @@ void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           ':' + text + ';';
     rows.emplace_back(std::vector<Value>{v});
   }
+  GId left_id = cid;
+  const Expr rest_pred = rest.empty() ? Expr{} : Canon(rest);
+  if (is_scan) {
+    const StrVec rels = m.Get(g).relations;
+    const Str btag = "in_list_base:" + expr.table + ":" +
+                     (rest_pred ? ExpressionIdentity(rest_pred) : Str("none"));
+    const GId bg = m.EnsureDerivedGroup(rels, btag);
+    if (bg == kInvalidGroup || bg == g) {
+      return;
+    }
+    m.Get(bg).branch_local = true;
+    if (rest_pred && !m.MergeScanFilter(bg, rest_pred)) {
+      return;
+    }
+    m.AddExpression(bg, expr);
+    left_id = bg;
+  } else if (rest_pred) {
+    const StrVec rels = m.Get(cid).relations;
+    const Str btag = "in_list_base:" + IntegerToString(cid) + ":" +
+                     ExpressionIdentity(rest_pred);
+    const GId bg = m.EnsureDerivedGroup(rels, btag);
+    if (bg == kInvalidGroup || bg == g || bg == cid) {
+      return;
+    }
+    InheritBranchLocal(m, bg, g);
+    m.AddExpression(bg, MakeLE(Op::kSelection, {cid}, rest_pred));
+    (void)AttachDerivedScanFilter(m, bg, cid, rest_pred);
+    left_id = bg;
+  }
   const Str ct = "in_const_" + tcol->name;
   Column kc(tcol->name, v0.type);
   kc.SetUnsigned(v0.IsUnsigned());
@@ -1444,9 +1557,10 @@ void InListToSemiJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                          .output_schema = Schema(ct, {kc})},
                         {g});
   EmitIf(m, g,
-         MakeLE(Op::kSemiJoin, {cid, cg},
+         MakeLE(Op::kSemiJoin, {left_id, cg},
                 BinaryExpressionExp(ColumnValueExp(*tcol), BO::kEquals, rhs),
-                expr.target_list, expr.output_schema));
+                is_scan ? TVec{} : expr.target_list,
+                is_scan ? Schema{} : expr.output_schema));
 }
 
 void FdFilterReduction(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
@@ -1486,153 +1600,6 @@ void FdFilterReduction(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   if (reduced && !kept.empty()) {
     m.AddExpression(g, MakeLE(Op::kSelection, expr.children, Canon(kept),
                               expr.target_list, expr.output_schema));
-  }
-}
-
-void FiltAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const GId sid = bd.at("sel");
-  // Scalar aggregation only: GROUP BY would leave COUNT=0 phantom groups.
-  if (sid == g || expr.target_list.empty() || !expr.grouping_sets.empty() ||
-      !expr.partition_by.empty() ||
-      (HasPred(expr) && ContainsAggregate(*expr.predicate))) {
-    return;
-  }
-  const std::vector<LE> sel_cands = m.Get(sid).expressions;
-  for (const LE& sel : sel_cands) {
-    if (sel.operation != Op::kSelection || sel.children.empty() ||
-        !sel.predicate.has_value() || !*sel.predicate ||
-        OneOf(sel.children[0], g, sid) ||
-        !SafePlannerExpression(m, *sel.predicate)) {
-      continue;
-    }
-    TVec nt;
-    bool changed = false;
-    const bool ok = rg::all_of(expr.target_list, [&](const NE& t) {
-      if (!t.expression || t.expression->Type() != Tag::kAggregateExp) {
-        if (!t.expression || ContainsAggregate(t.expression) ||
-            !t.expression->TouchedColumns().empty()) {
-          return false;
-        }
-        nt.push_back(t);
-        return true;
-      }
-      const auto& orig = t.expression->AsAggregateExpression();
-      if (orig.NeedsGroupContext() || orig.HasInnerGroupBy()) {
-        return false;
-      }
-      auto copy = CloneAggregate(orig, orig.Distinct());
-      // Evaluate the pushed selection BEFORE any existing FILTER so
-      // short-circuit guards in WHERE are preserved.
-      copy->SetWhereFilter(orig.HasWhereFilter()
-                               ? BinaryExpressionExp(*sel.predicate, BO::kAnd,
-                                                     orig.WhereFilter())
-                               : *sel.predicate);
-      nt.emplace_back(t.name, std::move(copy));
-      changed = true;
-      return true;
-    });
-    if (ok && changed) {
-      m.AddExpression(g, MakeAggLike(expr, sel.children[0], std::move(nt)));
-    }
-    break;
-  }
-}
-
-void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
-  const GId in_id = bd.at("input");
-  if (in_id == g || expr.target_list.empty() ||
-      Tagged(m, in_id, "union_all_pushed_aggs:") ||
-      !rg::all_of(expr.grouping_sets, IsCol)) {
-    return;
-  }
-  std::vector<Col> gkeys;
-  StrSet used_lower, seen_agg;
-  for (const Expr& k : expr.grouping_sets) {
-    gkeys.push_back(ColOf(k));
-    used_lower.insert(AsciiToLower(gkeys.back().name));
-  }
-  for (const NE& t : expr.target_list) {
-    if (t.expression && t.expression->Type() != Tag::kAggregateExp) {
-      used_lower.insert(AsciiToLower(t.name));
-    }
-  }
-  TVec base_bt, put, ft;
-  bool has_agg = false;
-  for (size_t i = 0; i < expr.target_list.size(); ++i) {
-    const NE& t = expr.target_list[i];
-    if (!t.expression) {
-      return;
-    }
-    Str pn = t.name;
-    if (t.expression->Type() == Tag::kAggregateExp) {
-      const auto& a = t.expression->AsAggregateExpression();
-      const Str lo = AsciiToLower(t.name);
-      // SUM excluded: splitting INT64 SUM can mask or introduce overflow.
-      if (t.name.empty() || !seen_agg.insert(lo).second || a.Distinct() ||
-          !SimpleAgg(a) ||
-          !OneOf(a.GetType(), AT::kCount, AT::kMin, AT::kMax)) {
-        return;
-      }
-      if (used_lower.contains(lo)) {
-        pn = "__agg_partial_" + std::to_string(i) + "_" + t.name;
-      }
-      const AT at = a.GetType() == AT::kCount ? AT::kSum : a.GetType();
-      ft.emplace_back(t.name,
-                      AggregateExpressionExp(at, ColumnValueExp(Col(pn))));
-      has_agg = true;
-    } else {
-      if (ContainsAggregate(t.expression) ||
-          !rg::all_of(t.expression->TouchedColumns(),
-                      [&](const Col& tc) { return InColList(gkeys, tc); })) {
-        return;
-      }
-      ft.push_back(t);
-    }
-    put.emplace_back(pn, ColumnValueExp(Col(pn)));
-    base_bt.emplace_back(std::move(pn), t.expression);
-  }
-  if (!has_agg) {
-    return;
-  }
-  const Str tfp = TargetListFingerprint(expr.target_list);
-  const std::vector<LE> ucands = m.Get(in_id).expressions;
-  for (const LE& u : ucands) {
-    if (u.operation != Op::kUnionAll || u.children.empty()) {
-      continue;
-    }
-    const auto ucols = UnionOutputColumnNames(m, u);
-    std::vector<GId> pushed;
-    for (size_t i = 0; i < u.children.size(); ++i) {
-      const GId bid = u.children[i];
-      TVec bt = base_bt;
-      std::vector<Expr> bgs = expr.grouping_sets;
-      const auto bo = ucols ? BranchOutputColumns(m, m.Get(bid)) : std::nullopt;
-      auto rm = [&](Expr& s) { return RemapInPlace(*ucols, *bo, true, s); };
-      if (bo && bo->size() == ucols->size() &&
-          (!rg::all_of(bt, rm, &NE::expression) || !rg::all_of(bgs, rm))) {
-        break;
-      }
-      const GId ba = Derive(m, m.Get(bid).relations,
-                            "agg_union_branch_" + std::to_string(i) + ":" +
-                                std::to_string(bid) + ":" + tfp,
-                            {.operation = Op::kAggregation,
-                             .children = {bid},
-                             .target_list = std::move(bt),
-                             .grouping_sets = std::move(bgs)},
-                            {bid, g}, g);
-      if (ba != kInvalidGroup) {
-        pushed.push_back(ba);
-      }
-    }
-    if (pushed.size() != u.children.size()) {
-      continue;
-    }
-    Str utag = "union_all_pushed_aggs:";
-    rg::for_each(pushed, [&](GId p) { utag += IntegerToString(p) + ','; });
-    const GId uoa = Derive(m, m.Get(g).relations, utag,
-                           MakeLE(Op::kUnionAll, std::move(pushed), {}, put),
-                           {g, in_id}, g);
-    EmitIf(m, g, MakeAggLike(expr, uoa, ft));
   }
 }
 
@@ -1806,49 +1773,11 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     m.Get(bg).branch_local = true;
-    m.AddExpression(bg, MakeLE(Op::kSelection, {in_id}, std::move(bp)));
+    m.AddExpression(bg, MakeLE(Op::kSelection, {in_id}, bp));
+    (void)AttachDerivedScanFilter(m, bg, in_id, bp);
     branches.push_back(bg);
   }
   m.AddExpression(g, MakeLE(Op::kUnionAll, std::move(branches)));
-}
-
-void DistEagerOverJoin(const Bindings& bd, Memo& m, GId g, const LE& /*expr*/) {
-  const GId in_id = bd.at("input");
-  ForEachSingleRelJoinSide(
-      m, in_id, true, false,
-      [&](const LE& j, int s, GId pid, GId oid, const Str& pr, const Str& or_) {
-        const auto has_non_binary_col = [](const LE& pe) {
-          for (size_t i = 0; i < pe.output_schema.ColumnCount(); ++i) {
-            if (pe.output_schema.GetColumn(i).GetCollation() != 0) {
-              return true;
-            }
-          }
-          return false;
-        };
-        const bool coll =
-            RelationHasNonBinaryCollation(m, pr) ||
-            rg::any_of(m.Get(pid).expressions, has_non_binary_col);
-        if (coll || HasOp(m, pid, Op::kDistinct)) {
-          return;
-        }
-        StrSet ocols;
-        CollectEquiJoinCols(SplitConjuncts(*j.predicate), pr, or_, nullptr,
-                            &ocols);
-        if (ocols.empty() || !m.Get(oid).logical_properties.IsUniqueOn(ocols)) {
-          return;
-        }
-        const GId pd =
-            Derive(m, m.Get(pid).relations,
-                   "distinct_eager:" + pr + ':' + IntegerToString(pid),
-                   MakeLE(Op::kDistinct, {pid}), {pid, g});
-        LE pj = ReplaceJoinSide(j, s, pd, oid);
-        const Str jtag = "distinct_eager_join:" + pr + ":" +
-                         (*j.predicate)->ToString() + ":" +
-                         GroupIdsTag(pj.children);
-        const GId pjg =
-            Derive(m, m.Get(in_id).relations, jtag, std::move(pj), {g, in_id});
-        EmitIf(m, g, MakeLE(Op::kDistinct, {pjg}));
-      });
 }
 
 void TopNPushUnionAll(const Bindings& bd, Memo& m, GId g, const LE& expr) {
@@ -2276,10 +2205,9 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
   add("unnest_filter_pushdown", Selection(Unnest(Any(), "unnest")), &UnPush);
   add("constant_unnest_to_values", Unnest(in, "unnest"), &ConstUnnestToVals);
   add("recursive_termination_predicate_pushdown", cte, &RecTermPredPush);
-  add("in_list_to_semi_join", sc, &InListToSemiJoin);
+  built.Add(Rule("in_list_to_semi_join", Pattern::Any(), &InListToSemiJoin,
+                 {Op::kSelection, Op::kScan}));
   add("functional_dependency_filter_reduction", sc, &FdFilterReduction);
-  add("filter_aggregate_pushdown", Aggregation(Selection(in, "sel")), &FiltAgg);
-  add("aggregate_union_transpose", ai, &AggUnionTranspose);
   add("pk_unique_distinct_elimination", di, &PkUniqueDistElim);
   add("not_null_is_not_null_elimination", si, &NotNullElim);
   add("join_identity_dummy", CrossJoin(Any("left"), Any("right")), &JoinDummy);
@@ -2287,7 +2215,6 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
   add("topn_push_through_proven_one_to_one_join", TopN(in), &Push1To1<true>);
   add("limit_push_through_proven_one_to_one_join", Limit(in), &Push1To1<false>);
   add("or_to_union", si, &OrToUnion);
-  add("distinct_eager_over_join", di, &DistEagerOverJoin);
   add("topn_push_through_union_all", TopN(in), &TopNPushUnionAll);
   add("split_window", Window(in), &SplitWindow);
   add("values_fold_into_union", UnionAll(), &ValuesFoldUnion);
