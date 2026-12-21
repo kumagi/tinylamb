@@ -1,8 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <string_view>
 
+#include "common/statement_deadline.hpp"
+#include "expression/array_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "plan/cascades_test.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb::cascades {
 
@@ -2097,6 +2100,693 @@ TEST(CascadesTest,
     }
   }
   EXPECT_FALSE(found_proj);
+}
+
+TEST(CascadesTest, MemoColumnRegistryRelBitSetLiftAndInMemoJe) {
+  std::vector<std::string> rels;
+  std::vector<ConjunctInfo> conjs;
+  rels.reserve(100);
+  for (size_t i = 0; i < 100; ++i) {
+    rels.push_back("t" + std::to_string(i));
+  }
+  for (size_t i = 0; i + 1 < 100; ++i) {
+    conjs.push_back(ConjunctInfo{
+        .conjunct = BinaryExpressionExp(ColumnValueExp(rels[i] + ".k"),
+                                        BinaryOperation::kEquals,
+                                        ColumnValueExp(rels[i + 1] + ".k")),
+        .relations = {rels[i], rels[i + 1]}});
+  }
+
+  Memo memo;
+  ASSERT_TRUE(memo.TryBuild(rels, conjs).HasValue());
+  const GroupId root = memo.EnsureGroup(rels);
+
+  ASSERT_NE(root, kInvalidGroup);
+  EXPECT_EQ(memo.Get(root).rel_bits.PopCount(), 100U);
+  EXPECT_TRUE(memo.Get(root).rel_bits.Test(99));
+  EXPECT_EQ(memo.Get(root).relation_mask, 0ULL);
+  EXPECT_FALSE(memo.TryRelationMask(rels).HasValue());
+  EXPECT_TRUE(memo.JoinGraphConnected());
+  EXPECT_TRUE(memo.HasBinarySpanningGraph());
+  EXPECT_TRUE(memo.RegisterAuxRelation("$sub_extra_64"));
+  EXPECT_TRUE(memo.RegisterAuxRelation("$sub_extra_65"));
+
+  // ColumnRegistry handles self-join distinct aliases and dotted aliases.
+  const plan_ir::TableOccId occ_a = memo.Columns().TableCount() > 0
+                                        ? *memo.TableOccFor("t0")
+                                        : plan_ir::TableOccId::Invalid();
+  ASSERT_TRUE(occ_a.Valid());
+  const plan_ir::TableOccId occ_b = *memo.TableOccFor("t99");
+  EXPECT_NE(occ_a, occ_b);
+  const plan_ir::TableOccId dot_occ =
+      memo.MutableColumns().RegisterTable("tbl", "a.b");
+  const plan_ir::TableOccId plain_occ =
+      memo.MutableColumns().RegisterTable("tbl", "a");
+  const plan_ir::ColumnId dot_c =
+      memo.MutableColumns().RegisterColumn(dot_occ, "c");
+  const plan_ir::ColumnId plain_bc =
+      memo.MutableColumns().RegisterColumn(plain_occ, "b.c");
+  EXPECT_NE(dot_c, plain_bc);
+  EXPECT_EQ(memo.Columns().FindColumn("a.b", "c"), dot_c);
+  EXPECT_EQ(memo.Columns().FindColumn("a", "b.c"), plain_bc);
+
+  // In-Memo JE allows subset replacement when output schema matches, and
+  // rejects alien relations, schema mismatches, and self-loops.
+  Memo je_memo;
+  const Schema sa("a", {Column("id", ValueType::kInt64,
+                               Constraint(Constraint::kPrimaryKey))});
+  const Schema sb("b", {Column("id", ValueType::kInt64,
+                               Constraint(Constraint::kPrimaryKey))});
+  je_memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+  const GroupId ga = je_memo.Build({"a", "b"});
+  (void)ga;
+  const GroupId g_a = je_memo.EnsureGroup({"a"});
+  const GroupId g_c = je_memo.EnsureDerivedGroup({"c"}, "alien");
+  const GroupId g_ab = je_memo.EnsureDerivedGroup({"a", "b"}, "je_target");
+  ASSERT_TRUE(
+      je_memo
+          .TryAddExpression(
+              g_ab,
+              LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {g_a, je_memo.EnsureGroup({"b"})},
+                                .output_schema = sa})
+          .HasValue());
+
+  EXPECT_TRUE(
+      je_memo
+          .TryAddExpression(
+              g_ab, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                      .children = {g_a},
+                                      .target_list = {NamedExpression(
+                                          "id", ColumnValueExp("a.id"))},
+                                      .output_schema = sa})
+          .HasValue());
+  EXPECT_FALSE(
+      je_memo
+          .TryAddExpression(
+              g_ab, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                      .children = {g_a},
+                                      .target_list = {NamedExpression(
+                                          "id", ColumnValueExp("a.id"))},
+                                      .output_schema = sa + sb})
+          .HasValue());
+  EXPECT_FALSE(
+      je_memo
+          .TryAddExpression(
+              g_ab, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                      .children = {g_c},
+                                      .target_list = {NamedExpression(
+                                          "id", ColumnValueExp("c.id"))},
+                                      .output_schema = sa})
+          .HasValue());
+  EXPECT_FALSE(
+      je_memo
+          .TryAddExpression(
+              g_ab, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                      .children = {g_ab},
+                                      .predicate = EqExp("a.id", Value(1))})
+          .HasValue());
+}
+
+TEST(CascadesTest, LogicalPropertiesHardeningEcFdConstNullUniqueAndOps) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Column bin_col("s", ValueType::kVarChar);
+  const Column u_col("u", ValueType::kInt64, Constraint(Constraint::kUnique));
+  const Column pk_col("id", ValueType::kInt64,
+                      Constraint(Constraint::kPrimaryKey));
+  const Column i_col("k", ValueType::kInt64);
+  const Column d_col("k", ValueType::kDouble);
+  Column num_s2("n", ValueType::kNumeric);
+  num_s2.SetNumericParameters(10, 2);
+  Column num_s4("n", ValueType::kNumeric);
+  num_s4.SetNumericParameters(10, 4);
+
+  const Schema s_a("a", {pk_col, u_col, i_col, bin_col, num_s2});
+  const Schema s_b("b", {pk_col, u_col, d_col, ci_col, num_s4});
+
+  Memo memo;
+  memo.SetTableSchemas({{"a", s_a}, {"b", s_b}});
+  const GroupId ga = memo.Build({"a", "b"});
+  (void)ga;
+  const GroupId a_g = memo.EnsureGroup({"a"});
+  const GroupId b_g = memo.EnsureGroup({"b"});
+
+  // Nullable UNIQUE: false for DISTINCT, true for null-rejecting equi-join.
+  EXPECT_FALSE(memo.Get(b_g).logical_properties.IsUniqueOn({"b.u"}));
+  EXPECT_TRUE(memo.Get(b_g).logical_properties.IsUniqueOn({"b.u"}, true));
+
+  // Cross-type, cross-collation, and cross-scale ECs are rejected fail-closed.
+  const GroupId mixed_j = memo.EnsureDerivedGroup({"a", "b"}, "mixed_ec");
+  const Expression bad_preds = CombineConjuncts(
+      {BinaryExpressionExp(ColumnValueExp("a.k"), BinaryOperation::kEquals,
+                           ColumnValueExp("b.k")),
+       BinaryExpressionExp(ColumnValueExp("a.s"), BinaryOperation::kEquals,
+                           ColumnValueExp("b.s")),
+       BinaryExpressionExp(ColumnValueExp("a.n"), BinaryOperation::kEquals,
+                           ColumnValueExp("b.n"))});
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              mixed_j, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {a_g, b_g},
+                                         .predicate = bad_preds})
+          .HasValue());
+  const auto& mp = memo.Get(mixed_j).logical_properties;
+  EXPECT_FALSE(mp.AreEqual("a.k", "b.k"));
+  EXPECT_FALSE(mp.AreEqual("a.s", "b.s"));
+  EXPECT_FALSE(mp.AreEqual("a.n", "b.n"));
+  EXPECT_TRUE(mp.typed_equivalence_classes.empty());
+
+  // Null-rejecting equi-join on nullable UNIQUE b.u preserves a's PK.
+  const GroupId nrej_j = memo.EnsureDerivedGroup({"a", "b"}, "nrej_uniq");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      nrej_j,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kJoin,
+                          .children = {a_g, b_g},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("a.u"), BinaryOperation::kEquals,
+                              ColumnValueExp("b.u"))})
+                  .HasValue());
+  EXPECT_TRUE(memo.Get(nrej_j).logical_properties.IsUniqueOn({"a.id"}));
+
+  // Constants (excluding -0.0/NaN) and outer-join null-supplying boundary.
+  const GroupId sel_c = memo.EnsureDerivedGroup({"a"}, "const_sel");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              sel_c,
+              LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {a_g},
+                                .predicate = EqExp("a.k", Value(int64_t{42}))})
+          .HasValue());
+  EXPECT_TRUE(memo.Get(sel_c).logical_properties.IsConstant("a.k"));
+  EXPECT_TRUE(memo.Get(sel_c).logical_properties.IsNotNull("a.k"));
+
+  const GroupId sel_nz = memo.EnsureDerivedGroup({"b"}, "const_nz");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              sel_nz,
+              LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {b_g},
+                                .predicate = EqExp("b.k", Value(-0.0))})
+          .HasValue());
+  EXPECT_FALSE(memo.Get(sel_nz).logical_properties.IsConstant("b.k"));
+
+  const GroupId loj = memo.EnsureDerivedGroup({"a", "b"}, "loj_const");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      loj,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kOuterJoin,
+                          .children = {sel_c, sel_nz},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("a.id"), BinaryOperation::kEquals,
+                              ColumnValueExp("b.id")),
+                          .join_type = 0})
+                  .HasValue());
+  EXPECT_TRUE(memo.Get(loj).logical_properties.IsConstant("a.k"));
+  EXPECT_FALSE(memo.Get(loj).logical_properties.IsConstant("b.k"));
+
+  // kDummyScan, global kAggregation, kEmpty, kValues, kCrossJoin, SetOp,
+  // kApply.
+  const GroupId dummy = memo.EnsureDerivedGroup({"a"}, "dummy");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      dummy, LogicalExpression{.operation =
+                                                   LogicalOperator::kDummyScan})
+                  .HasValue());
+  EXPECT_TRUE(memo.Get(dummy).logical_properties.min_1_row);
+  EXPECT_TRUE(memo.Get(dummy).logical_properties.max_1_row);
+  EXPECT_FALSE(memo.Get(dummy).logical_properties.is_empty);
+
+  const GroupId gagg = memo.EnsureDerivedGroup({"a"}, "global_agg");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              gagg,
+              LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {a_g},
+                  .target_list = {NamedExpression(
+                      "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("a.id")))}})
+          .HasValue());
+  EXPECT_TRUE(memo.Get(gagg).logical_properties.min_1_row);
+  EXPECT_TRUE(memo.Get(gagg).logical_properties.max_1_row);
+  EXPECT_FALSE(memo.Get(gagg).logical_properties.is_empty);
+
+  const GroupId grp_agg = memo.EnsureDerivedGroup({"a"}, "grouped_agg");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              grp_agg,
+              LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {a_g},
+                  .target_list = {
+                      NamedExpression("k", ColumnValueExp("a.k")),
+                      NamedExpression("cnt", AggregateExpressionExp(
+                                                 AggregationType::kCount,
+                                                 ColumnValueExp("a.id")))},
+                  .grouping_sets = {ColumnValueExp("a.k")}})
+          .HasValue());
+  EXPECT_TRUE(
+      memo.Get(grp_agg).logical_properties.Determines({"a.k"}, {"cnt"}));
+
+  const GroupId emp = memo.EnsureDerivedGroup({"a"}, "empty_g");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              emp, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                     .children = {a_g}})
+          .HasValue());
+  EXPECT_TRUE(memo.Get(emp).logical_properties.is_empty);
+  EXPECT_FALSE(memo.Get(emp).logical_properties.min_1_row);
+
+  const GroupId xj = memo.EnsureDerivedGroup({"a", "b"}, "cross_empty");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              xj, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                    .children = {emp, b_g}})
+          .HasValue());
+  EXPECT_TRUE(memo.Get(xj).logical_properties.is_empty);
+
+  const GroupId ua = memo.EnsureDerivedGroup({"a"}, "ua_min1");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              ua, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                                    .children = {emp, dummy}})
+          .HasValue());
+  EXPECT_TRUE(memo.Get(ua).logical_properties.min_1_row);
+  EXPECT_FALSE(memo.Get(ua).logical_properties.is_empty);
+
+  const GroupId ap_semi = memo.EnsureDerivedGroup({"a", "b"}, "apply_semi");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              ap_semi, LogicalExpression{.operation = LogicalOperator::kApply,
+                                         .children = {a_g, b_g},
+                                         .join_type = 4})
+          .HasValue());
+  EXPECT_TRUE(memo.Get(ap_semi).logical_properties.IsUniqueOn({"a.id"}));
+  EXPECT_FALSE(memo.Get(ap_semi).logical_properties.min_1_row);
+
+  const GroupId ap_inner = memo.EnsureDerivedGroup({"a", "b"}, "apply_inner");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              ap_inner, LogicalExpression{.operation = LogicalOperator::kApply,
+                                          .children = {a_g, b_g},
+                                          .join_type = 0})
+          .HasValue());
+  EXPECT_FALSE(memo.Get(ap_inner).logical_properties.IsUniqueOn({"a.id"}));
+}
+
+TEST(CascadesTest, MemoMergeGroupsRemovesSelfLoopsAndClosesCongruence) {
+  Memo memo;
+  const GroupId base = memo.Build({"a"});
+  const GroupId g1 = memo.EnsureDerivedGroup({"a"}, "merge_dup");
+  const GroupId g2 = memo.EnsureDerivedGroup({"a"}, "merge_dup2");
+  const GroupId p1 = memo.EnsureDerivedGroup({"a"}, "parent_same");
+  const GroupId p2 = memo.EnsureDerivedGroup({"a"}, "parent_same2");
+
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              g1, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {base},
+                                    .predicate = EqExp("a.x", Value(1))})
+          .HasValue());
+  // This expression inside g1 references g2; merging g2 into g1 turns it into
+  // a self-loop that MergeGroups must eliminate.
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              g1, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {g2},
+                                    .predicate = EqExp("a.y", Value(2))})
+          .HasValue());
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              g2, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {base},
+                                    .predicate = UnaryExpressionExp(
+                                        ColumnValueExp("a.k"),
+                                        UnaryOperation::kIsNotNull)})
+          .HasValue());
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              g2, LogicalExpression{.operation = LogicalOperator::kEmpty,
+                                    .children = {base}})
+          .HasValue());
+  ASSERT_TRUE(memo.Get(g2).logical_properties.max_1_row);
+  ASSERT_TRUE(memo.Get(g2).logical_properties.IsNotNull("a.k"));
+  // Same parent context/tag (`parent_same`) referencing g1 and g2: initially
+  // distinct because g1 != g2, then merging g2 into g1 must trigger cascading
+  // congruence closure and merge p1 and p2 automatically.
+  memo.Get(p2).tag = "parent_same";
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              p1, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {g1},
+                                    .predicate = EqExp("a.w", Value(4))})
+          .HasValue());
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              p2, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {g2},
+                                    .predicate = EqExp("a.w", Value(4))})
+          .HasValue());
+  ASSERT_NE(memo.FindGroup(p1), memo.FindGroup(p2));
+
+  const GroupId merged = memo.MergeGroups(g1, g2);
+
+  EXPECT_EQ(merged, memo.FindGroup(g1));
+  EXPECT_EQ(memo.FindGroup(g2), merged);
+  EXPECT_TRUE(memo.IsMergedAway(g2));
+  EXPECT_EQ(memo.FindGroup(p1), memo.FindGroup(p2));
+  EXPECT_TRUE(memo.Get(merged).logical_properties.max_1_row);
+  EXPECT_TRUE(memo.Get(merged).logical_properties.IsNotNull("a.k"));
+  for (const LogicalExpression& e : memo.Get(merged).expressions) {
+    for (GroupId ch : e.children) {
+      EXPECT_NE(memo.FindGroup(ch), merged)
+          << "self-loop survived MergeGroups: " << e.Fingerprint();
+    }
+  }
+  const auto inv = memo.DrainInvalidatedGroups();
+  EXPECT_FALSE(inv.empty());
+
+  // Rewritten parent expressions must reference the canonical root `merged`.
+  for (GroupId pid : {p1, p2}) {
+    const Group& pg = memo.Get(pid);
+    ASSERT_FALSE(pg.expressions.empty());
+    EXPECT_EQ(memo.FindGroup(pg.expressions[0].children[0]), merged);
+  }
+}
+
+TEST(CascadesTest, LogicalExpressionFingerprintCompletenessAndMemoBounds) {
+  LogicalExpression sort_nulls_first{
+      .operation = LogicalOperator::kSort,
+      .children = {0},
+      .target_list = {NamedExpression("x", ColumnValueExp("t.x"))},
+      .sort_ascending = {true},
+      .sort_nulls_first = {true}};
+  LogicalExpression sort_nulls_last = sort_nulls_first;
+  sort_nulls_last.sort_nulls_first = {false};
+  LogicalExpression sort_nulls_default = sort_nulls_first;
+  sort_nulls_default.sort_nulls_first = {std::nullopt};
+  EXPECT_NE(sort_nulls_first.Fingerprint(), sort_nulls_last.Fingerprint());
+  EXPECT_NE(sort_nulls_first.Fingerprint(), sort_nulls_default.Fingerprint());
+
+  LogicalExpression topn_plain{
+      .operation = LogicalOperator::kTopN,
+      .children = {0},
+      .target_list = {NamedExpression("x", ColumnValueExp("t.x"))},
+      .sort_ascending = {true},
+      .limit_count = 5,
+      .with_ties = false};
+  LogicalExpression topn_ties = topn_plain;
+  topn_ties.with_ties = true;
+  EXPECT_NE(topn_plain.Fingerprint(), topn_ties.Fingerprint());
+
+  Value u_val(int64_t{7});
+  u_val.SetUnsigned();
+  Value s_val(int64_t{7});
+  LogicalExpression sel_u{.operation = LogicalOperator::kSelection,
+                          .children = {0},
+                          .predicate = EqExp("t.x", u_val)};
+  LogicalExpression sel_s{.operation = LogicalOperator::kSelection,
+                          .children = {0},
+                          .predicate = EqExp("t.x", s_val)};
+  EXPECT_NE(sel_u.Fingerprint(), sel_s.Fingerprint());
+
+  Value bin_v("abc");
+  Value ci_v("abc");
+  ci_v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  LogicalExpression sel_bin{.operation = LogicalOperator::kSelection,
+                            .children = {0},
+                            .predicate = EqExp("t.s", bin_v)};
+  LogicalExpression sel_ci{.operation = LogicalOperator::kSelection,
+                           .children = {0},
+                           .predicate = EqExp("t.s", ci_v)};
+  EXPECT_NE(sel_bin.Fingerprint(), sel_ci.Fingerprint());
+
+  auto agg_base = std::make_shared<AggregateExpression>(
+      AggregationType::kArrayAgg, ColumnValueExp("t.x"), /*distinct=*/false);
+  auto agg_dist = std::make_shared<AggregateExpression>(
+      AggregationType::kArrayAgg, ColumnValueExp("t.x"), /*distinct=*/true);
+  auto agg_filt = std::make_shared<AggregateExpression>(
+      AggregationType::kArrayAgg, ColumnValueExp("t.x"), /*distinct=*/false);
+  agg_filt->SetWhereFilter(EqExp("t.y", Value(1)));
+  auto agg_ord = std::make_shared<AggregateExpression>(
+      AggregationType::kArrayAgg, ColumnValueExp("t.x"), /*distinct=*/false);
+  agg_ord->SetInnerOrderBy(
+      {WindowOrderTerm{ColumnValueExp("t.z"), true, true}});
+  auto agg_arr_t = std::make_shared<AggregateExpression>(
+      AggregationType::kArrayAgg, ColumnValueExp("t.x"), /*distinct=*/false);
+  agg_arr_t->SetArrayElementSqlType("INT64");
+  const auto fp_of = [](const Expression& ex) {
+    return LogicalExpression{.operation = LogicalOperator::kAggregation,
+                             .children = {0},
+                             .target_list = {NamedExpression("a", ex)}}
+        .Fingerprint();
+  };
+  EXPECT_NE(fp_of(agg_base), fp_of(agg_dist));
+  EXPECT_NE(fp_of(agg_base), fp_of(agg_filt));
+  EXPECT_NE(fp_of(agg_base), fp_of(agg_ord));
+  EXPECT_NE(fp_of(agg_base), fp_of(agg_arr_t));
+
+  LogicalExpression arr_i{.operation = LogicalOperator::kProjection,
+                          .children = {0},
+                          .target_list = {NamedExpression(
+                              "a", std::make_shared<ArrayExpression>(
+                                       std::vector<Expression>{}, "INT64"))}};
+  LogicalExpression arr_s{.operation = LogicalOperator::kProjection,
+                          .children = {0},
+                          .target_list = {NamedExpression(
+                              "a", std::make_shared<ArrayExpression>(
+                                       std::vector<Expression>{}, "STRING"))}};
+  EXPECT_NE(arr_i.Fingerprint(), arr_s.Fingerprint());
+
+  // Memo group/expr caps and cooperative deadline mark SearchIncomplete().
+  {
+    Memo capped;
+    capped.SetGroupCap(2);
+    EXPECT_TRUE(capped.TryBuild({"a", "b", "c"}).GetStatus() !=
+                Status::kSuccess);
+    EXPECT_TRUE(capped.LimitReached());
+    EXPECT_TRUE(capped.SearchIncomplete());
+  }
+  {
+    Memo ecapped;
+    ecapped.SetTotalExpressionCap(2);
+    const GroupId g = ecapped.Build({"t"});
+    EXPECT_TRUE(ecapped.AddExpression(
+        g,
+        LogicalExpression{.operation = LogicalOperator::kSelection,
+                          .children = {ecapped.EnsureDerivedGroup({"t"}, "s1")},
+                          .predicate = EqExp("t.k", Value(1))}));
+    EXPECT_FALSE(ecapped.AddExpression(
+        g,
+        LogicalExpression{.operation = LogicalOperator::kSelection,
+                          .children = {ecapped.EnsureDerivedGroup({"t"}, "s2")},
+                          .predicate = EqExp("t.k", Value(2))}));
+    EXPECT_TRUE(ecapped.LimitReached());
+    EXPECT_TRUE(ecapped.SearchIncomplete());
+  }
+  {
+    const ScopedStatementDeadline expired(/*deadline_ns=*/1);
+    Memo dm;
+    (void)dm.Build({"t"});
+    // Trigger periodic cooperative deadline check (every 64 ops).
+    for (int i = 0; i < 80; ++i) {
+      if (dm.EnsureDerivedGroup({"t"}, "dl_" + std::to_string(i)) ==
+          kInvalidGroup) {
+        break;
+      }
+    }
+    EXPECT_TRUE(dm.LimitReached());
+    EXPECT_TRUE(dm.SearchIncomplete());
+  }
+}
+
+TEST(CascadesTest, LargeJoinOrderGraphsUseAdaptiveSolverWithoutCrossProducts) {
+  auto count_leaves_and_cross =
+      [](const std::shared_ptr<join_order::RelDpJoinNode>& root,
+         size_t* leaves_out, size_t* cross_out) {
+        std::vector<std::shared_ptr<join_order::RelDpJoinNode>> stack;
+        if (root) stack.push_back(root);
+        while (!stack.empty()) {
+          auto n = std::move(stack.back());
+          stack.pop_back();
+          if (n->rel_idx >= 0) {
+            ++(*leaves_out);
+            continue;
+          }
+          if (n->is_cross) {
+            ++(*cross_out);
+          }
+          if (n->left) stack.push_back(n->left);
+          if (n->right) stack.push_back(n->right);
+        }
+      };
+
+  for (const size_t n : {size_t{20}, size_t{50}, size_t{100}}) {
+    std::vector<std::string> rels;
+    rels.reserve(n);
+    std::unordered_map<std::string, double> row_map;
+    for (size_t i = 0; i < n; ++i) {
+      rels.push_back("r" + std::to_string(i));
+      row_map.emplace(rels.back(), 100.0 + static_cast<double>(i * 50));
+    }
+    auto make_eq = [&](size_t a, size_t b) {
+      return ConjunctInfo{
+          .conjunct = BinaryExpressionExp(ColumnValueExp(rels[a] + ".k"),
+                                          BinaryOperation::kEquals,
+                                          ColumnValueExp(rels[b] + ".k")),
+          .relations = {rels[a], rels[b]}};
+    };
+
+    // Chain, star, tree, cycle, disconnected (2 components).
+    for (int topo = 0; topo < 5; ++topo) {
+      std::vector<ConjunctInfo> conjs;
+      if (topo == 0) {
+        for (size_t i = 0; i + 1 < n; ++i) conjs.push_back(make_eq(i, i + 1));
+      } else if (topo == 1) {
+        for (size_t i = 1; i < n; ++i) conjs.push_back(make_eq(0, i));
+      } else if (topo == 2) {
+        for (size_t i = 1; i < n; ++i) conjs.push_back(make_eq((i - 1) / 2, i));
+      } else if (topo == 3) {
+        for (size_t i = 0; i + 1 < n; ++i) conjs.push_back(make_eq(i, i + 1));
+        conjs.push_back(make_eq(n - 1, 0));
+      } else {
+        const size_t mid = n / 2;
+        for (size_t i = 0; i + 1 < mid; ++i) conjs.push_back(make_eq(i, i + 1));
+        for (size_t i = mid; i + 1 < n; ++i) conjs.push_back(make_eq(i, i + 1));
+      }
+
+      Memo memo;
+      memo.SetRelationRows(row_map);
+      size_t cb_calls = 0;
+      memo.SetJoinCardinalityCallback(
+          [&](const join_order::JoinCardinalityInput& in) {
+            ++cb_calls;
+            return std::max(
+                1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+          });
+      const auto root_or = memo.TryBuild(rels, conjs);
+      ASSERT_TRUE(root_or.HasValue()) << "n=" << n << " topo=" << topo;
+
+      const auto res = memo.SolveJoinOrder(rels);
+      ASSERT_NE(res.root, nullptr) << "n=" << n << " topo=" << topo;
+      EXPECT_EQ(res.root->rels.PopCount(), n) << "n=" << n << " topo=" << topo;
+      size_t leaves = 0;
+      size_t crosses = 0;
+      count_leaves_and_cross(res.root, &leaves, &crosses);
+      EXPECT_EQ(leaves, n);
+      if (topo < 4) {
+        EXPECT_EQ(crosses, 0U) << "n=" << n << " topo=" << topo;
+      } else {
+        EXPECT_EQ(crosses, 1U) << "n=" << n << " disconnected";
+      }
+      if (n <= 64 && topo == 0 && n == 20) {
+        EXPECT_GT(cb_calls, 0U);
+      }
+      const auto hg = memo.BuildRelHyperGraph(rels);
+      EXPECT_DOUBLE_EQ(hg.base_rows[1], 150.0);
+    }
+
+    // Mixed outer / semi / anti chain solved via CD-C GOO / adaptive solver.
+    {
+      Memo mm;
+      mm.SetRelationRows(row_map);
+      ASSERT_TRUE(mm.TryBuild(rels, {}).HasValue());
+      std::vector<join_order::CdcEdge> mixed_edges;
+      mixed_edges.reserve(n - 1);
+      for (size_t i = 0; i + 1 < n; ++i) {
+        JoinKind jk = JoinKind::kInner;
+        if (i % 7 == 2) jk = JoinKind::kLeftOuter;
+        if (i % 7 == 4) jk = JoinKind::kSemi;
+        if (i % 7 == 6) jk = JoinKind::kAnti;
+        join_order::CdcEdge ce;
+        ce.pred_id = i;
+        ce.kind = jk;
+        ce.ses.Set(i);
+        ce.ses.Set(i + 1);
+        ce.tes = ce.ses;
+        ce.left = plan_ir::RelBitSet::Single(i);
+        ce.right = plan_ir::RelBitSet::Single(i + 1);
+        ce.selectivity = 0.1;
+        mixed_edges.push_back(std::move(ce));
+      }
+      const auto mres = mm.SolveJoinOrder(rels, 1000, &mixed_edges);
+      ASSERT_NE(mres.root, nullptr) << "mixed n=" << n;
+      EXPECT_EQ(mres.root->rels.PopCount(), n) << "mixed n=" << n;
+      size_t leaves = 0;
+      size_t crosses = 0;
+      count_leaves_and_cross(mres.root, &leaves, &crosses);
+      EXPECT_EQ(leaves, n);
+      EXPECT_EQ(crosses, 0U) << "mixed n=" << n;
+    }
+  }
+}
+
+TEST(CascadesTest, MemoCdcEmitsNonTautologicalEdgeLocalConflictRules) {
+  // R0 LEFT OUTER JOIN (R1 INNER JOIN R2): joining R0 with R1 before R2
+  // violates CD-C associativity; edge (R0, R1) must carry a rule requiring R2
+  // on the intermediate subset {R0, R1}.
+  Memo memo;
+  const std::vector<std::string> rels{"r0", "r1", "r2"};
+  memo.SetRelationRows({{"r0", 500.0}, {"r1", 200.0}, {"r2", 300.0}});
+  ASSERT_TRUE(memo.TryBuild(rels, {}).HasValue());
+  const GroupId g0 = memo.EnsureGroup({"r0"});
+  const GroupId g1 = memo.EnsureGroup({"r1"});
+  const GroupId g2 = memo.EnsureGroup({"r2"});
+  const GroupId g12 = memo.EnsureDerivedGroup({"r1", "r2"}, "inner_12");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      g12,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kJoin,
+                          .children = {g1, g2},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("r1.k"), BinaryOperation::kEquals,
+                              ColumnValueExp("r2.k"))})
+                  .HasValue());
+  const GroupId root = memo.EnsureDerivedGroup(rels, "outer_root");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      root,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kOuterJoin,
+                          .children = {g0, g12},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("r0.id"), BinaryOperation::kEquals,
+                              ColumnValueExp("r1.id")),
+                          .join_type = 0})
+                  .HasValue());
+
+  const auto cdc = memo.GenerateCdcForRoot(root, rels);
+  ASSERT_TRUE(cdc.has_value());
+  ASSERT_EQ(cdc->size(), 2U);
+  const auto it_outer =
+      std::ranges::find_if(*cdc, [](const join_order::CdcEdge& e) {
+        return e.kind == JoinKind::kLeftOuter;
+      });
+  ASSERT_NE(it_outer, cdc->end());
+  plan_ir::RelBitSet partial_01;
+  partial_01.Set(0);
+  partial_01.Set(1);
+  plan_ir::RelBitSet full_012;
+  full_012.Set(0);
+  full_012.Set(1);
+  full_012.Set(2);
+  // Non-tautological check: intermediate subset {r0, r1} must be rejected if
+  // rules are present, OR TES must already include r2 (blocking {r0, r1}).
+  const bool rejected_by_rule =
+      !it_outer->rules.empty() &&
+      !join_order::ConflictRulesSatisfied(partial_01, it_outer->rules);
+  const bool rejected_by_tes = it_outer->tes.Test(2);
+  EXPECT_TRUE(rejected_by_rule || rejected_by_tes);
+  EXPECT_TRUE(join_order::ConflictRulesSatisfied(full_012, it_outer->rules));
+
+  const auto res = memo.SolveJoinOrder(rels, 1000, &*cdc);
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_EQ(res.root->kind, JoinKind::kLeftOuter);
+  ASSERT_NE(res.root->left, nullptr);
+  ASSERT_NE(res.root->right, nullptr);
+  EXPECT_EQ(res.root->left->rel_idx, 0);
+  EXPECT_TRUE(res.root->right->rels.Test(1));
+  EXPECT_TRUE(res.root->right->rels.Test(2));
 }
 
 }  // namespace tinylamb::cascades

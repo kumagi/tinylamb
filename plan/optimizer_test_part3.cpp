@@ -2730,7 +2730,9 @@ TEST_F(OptimizerTest, P0Section2FingerprintInListDoubleOrderAndTryBuild64) {
     TransactionContext ctx = rs_->BeginContext();
     ASSERT_SUCCESS(big.Rewrite(ctx));
     const auto res = Optimizer::Optimize(big, ctx);
-    EXPECT_FALSE(res.HasValue());
+    EXPECT_TRUE(res.HasValue());
+    ASSERT_NE(res.Value(), nullptr);
+    EXPECT_EQ(res.Value()->GetSchema().ColumnCount(), 1U);
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 

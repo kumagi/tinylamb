@@ -1031,7 +1031,7 @@ TEST(CascadesTest, StructuralFingerprintKeepsExactScalarEncoding) {
   };
   const auto minimum = identity(Value(std::numeric_limits<int64_t>::min()));
   EXPECT_NE(minimum.find("-9223372036854775808"), std::string::npos);
-  EXPECT_NE(minimum.find("#t:v=e"), std::string::npos);
+  EXPECT_NE(minimum.find("#t:1:v=e"), std::string::npos);
   const auto maximum = identity(Value(std::numeric_limits<int64_t>::max()));
   EXPECT_NE(maximum.find("9223372036854775807"), std::string::npos);
   EXPECT_NE(minimum, maximum);
