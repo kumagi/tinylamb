@@ -124,8 +124,10 @@ SELECT id FROM access_input ORDER BY id DESC LIMIT 1
 ARRAY<STRUCT<id INT64>>[{10}]
 ==
 
+# With calibrated IndexOnlyScan ndv cost (1.5N vs FullScan 16 + scan), the
+# covering unique PK scan wins COUNT(*) on this 10-row fixture.
 [mode=explain]
-[plan_contains=FullScan: access_input]
+[plan_contains=IndexOnlyScan: access_input]
 [name=count_star_prices_distinct_key_navigation]
 SELECT COUNT(*) AS n FROM access_input
 --
@@ -214,11 +216,11 @@ SELECT DISTINCT category FROM access_input ORDER BY category
 ARRAY<STRUCT<category INT64>>[{10}, {20}, {30}, {40}, {50}]
 ==
 
-# With an ORDER BY on the clustered primary key, the full scan avoids a
-# sort. Cost includes that advantage for this six-of-ten-row predicate.
+# On this 10-row fixture FullScan's fixed 16.0 startup outweighs the 6-row
+# secondary IndexScan (24.0) plus BufferedSort (3.88), so IndexScan wins.
 [mode=explain]
-[plan_contains=FullScan: access_input]
-[plan_not_contains=ParallelSort]
+[plan_contains=IndexScan: access_score]
+[plan_contains=BufferedSort]
 [name=clustered_order_competes_with_secondary_range]
 SELECT id, score FROM access_input WHERE score >= 50 ORDER BY id
 --

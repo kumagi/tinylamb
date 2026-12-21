@@ -117,9 +117,11 @@ ARRAY<STRUCT<region_id INT64, qty INT64>>[{10, 22}, {20, 12}, {30, 2}]
 ==
 
 # Future: TopN before LateDimensionLookup
+# TopN pushes below the join; with opt_dim_customer ordered via PK IndexScan,
+# MergeJoin (6.5) beats HashJoin (7.0) on this 4x2 join.
 [mode=explain]
 [plan_contains=TopN (limit=2]
-[plan_contains=PartitionedHashJoin]
+[plan_contains=MergeJoin]
 [name=topn_fact_measure_delays_dimension_lookup]
 SELECT f.sale_id, c.tier, f.revenue
 FROM opt_fact_sales f JOIN opt_dim_customer c

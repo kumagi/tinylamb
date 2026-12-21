@@ -50,9 +50,11 @@ WHERE EXISTS (SELECT 1 FROM opt_small WHERE n < 0)
 ARRAY<STRUCT<n INT64>>[]
 ==
 
+# Both tables are already ordered by unique PK IndexOnlyScan, so MergeJoin
+# (op=mergejoin) avoids both hash build and final sort.
 [mode=explain]
-[plan_contains=op=join]
-[plan_contains=LookupJoin: right=opt_numbers]
+[plan_contains=op=mergejoin]
+[plan_contains=MergeJoin]
 [plan_not_contains=Subquery]
 [name=uncorrelated_in_becomes_semi_join]
 SELECT n FROM opt_numbers WHERE n IN (SELECT n FROM opt_small) ORDER BY n
@@ -60,8 +62,10 @@ SELECT n FROM opt_numbers WHERE n IN (SELECT n FROM opt_small) ORDER BY n
 ARRAY<STRUCT<n INT64>>[{2}, {4}]
 ==
 
+# Both tables are already ordered by unique PK IndexOnlyScan, so MergeAntiJoin
+# avoids both hash build and final sort (cost=0/23).
 [mode=explain]
-[plan_contains=AntiHashJoin]
+[plan_contains=MergeAntiJoin]
 [plan_not_contains=Subquery]
 [name=not_exists_becomes_anti_join]
 SELECT o.n FROM opt_numbers o

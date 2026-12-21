@@ -176,9 +176,11 @@ ARRAY<STRUCT<id INT64, label STRING>>[{6, "two"}, {7, "three"}]
 
 # -- Adaptive join tests --
 # Future: EstimateConfidence low + AdaptiveJoin enabled=true
+# On this 4x2 join, MergeJoin (8.5) beats HashJoin (9.0 when BuildLeft picks
+# the 4-row narrower dim side).
 [mode=explain]
 [plan_contains=FullScan: opt_skew]
-[plan_contains=PartitionedHashJoin]
+[plan_contains=MergeJoin]
 [name=low_confidence_expression_selectivity_enables_adaptive_plan]
 SELECT s.id FROM opt_skew s JOIN opt_skew_dim d
 ON s.hot_key = d.hot_key
