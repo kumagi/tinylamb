@@ -28,6 +28,8 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3a_test.hpp"
+#include "executor/detail/relation.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -36,6 +38,8 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/query_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/product_plan.hpp"
@@ -2084,6 +2088,107 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(exec.Metrics().effective_dop, 32U);
   ASSERT_EQ(out.size(), 1U);
   EXPECT_EQ(out[0][0].AsInt64(), 42);
+}
+
+TEST(PipelineP3aTest, SubqueryCacheIsGrantAccountedAndEvictsLru) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("subq_cache_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto txn = db->BeginReadOnlyContext();
+  const Schema outer_schema("t", {Column("k", ValueType::kInt64)});
+  const Schema out_schema("o", {Column("v", ValueType::kVarChar)});
+  const Schema sub_schema("s", {Column("v", ValueType::kVarChar)});
+  constexpr size_t kPayloadBytes = size_t{20} << 10;
+  const std::vector<int64_t> keys{1, 2, 1, 3, 1, 2};
+
+  auto run_with_grant = [&](size_t grant_bytes, size_t* calls_out,
+                            uint64_t* hits_out) {
+    auto stmt = std::make_shared<SelectStatement>();
+    auto binding = std::make_shared<PipelineCall>();
+    binding->root = 1;
+    binding->outer_width = 1;
+    binding->cacheable = true;
+    binding->captures.push_back({0, ColumnName("t", "k")});
+    auto calls = std::make_shared<PipelineCalls>();
+    calls->Add(stmt,
+               PipelineCalls::Entry{.binding = binding, .target = nullptr});
+
+    size_t executed = 0;
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    g.subquery_executor.calls = calls;
+    g.subquery_executor.execute = [&](TransactionContext&,
+                                      const SelectStatement&,
+                                      const relational_detail::Scope* outer)
+        -> StatusOr<relational_detail::Relation> {
+      ++executed;
+      const int64_t k = (*outer->row)[0].AsInt64();
+      relational_detail::Relation rel;
+      rel.schema = sub_schema;
+      rel.rows.push_back(
+          Row({Value(std::string(kPayloadBytes, static_cast<char>('a' + k)))}));
+      return rel;
+    };
+    std::vector<Row> input_rows;
+    input_rows.reserve(keys.size());
+    for (int64_t k : keys) input_rows.push_back(Row({Value(k)}));
+    auto proj = std::make_shared<ProjectOp>(
+        std::vector<NamedExpression>{{"v", QueryExpressionExp(stmt)}},
+        outer_schema);
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Root",
+        .source = std::make_shared<RowVectorSource>(std::move(input_rows)),
+        .operators = {std::move(proj)},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetForTest(size_t{4} << 20, 0, 0, false);
+    const ScopeExit restore([&] {
+      budget.ApplyConfigForTest(ProcessMemoryBudget::ComputeConfigFromEnv(),
+                                true);
+    });
+    QueryMemoryCoordinator coord(&budget);
+    auto grant_or = coord.AcquireGrant(grant_bytes, grant_bytes, 50);
+    ASSERT_TRUE(grant_or.HasValue()) << grant_or.GetStatus();
+    {
+      PipelineExecutor exec(&txn, std::move(g), grant_or.MoveValue());
+      const auto rows = DrainExecutor(&exec);
+      ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+      ASSERT_EQ(rows.size(), keys.size());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(rows[i][0].type, ValueType::kVarChar);
+        EXPECT_EQ(rows[i][0].value.varchar_value.size(), kPayloadBytes);
+        EXPECT_EQ(rows[i][0].value.varchar_value.front(),
+                  static_cast<char>('a' + keys[i]));
+      }
+      *hits_out = exec.Metrics().subquery_cache_hits;
+    }
+    *calls_out = executed;
+    EXPECT_EQ(budget.QueryUsed(), 0U);
+  };
+
+  // Generous grant (cap = 256 KiB): all 3 distinct 20 KiB entries fit.
+  size_t calls = 0;
+  uint64_t hits = 0;
+  run_with_grant(size_t{1} << 20, &calls, &hits);
+  EXPECT_EQ(calls, 3U);
+  EXPECT_EQ(hits, 3U);
+
+  // 48 KiB grant fits at most 2 of the 20 KiB entries. Sequence {1,2,1,3,1,2}
+  // hits 1 twice under LRU (evicting 2 on 3), whereas FIFO would only hit once.
+  run_with_grant(size_t{48} << 10, &calls, &hits);
+  EXPECT_EQ(calls, 4U);
+  EXPECT_EQ(hits, 2U);
+
+  // Tiny grant below one entry cleanly skips caching without failing.
+  run_with_grant(128, &calls, &hits);
+  EXPECT_EQ(calls, 6U);
+  EXPECT_EQ(hits, 0U);
+
+  ASSERT_SUCCESS(txn.Abort());
 }
 
 }  // namespace

@@ -5,7 +5,9 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <list>
 #include <mutex>
+#include <new>
 #include <sstream>
 
 #include "common/constants.hpp"
@@ -19,6 +21,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/evaluation_context.hpp"
@@ -1125,8 +1128,21 @@ class PipelineEvaluationContext final : public EvaluationContext {
 
   explicit PipelineEvaluationContext(PipelineContext* ctx,
                                      SharedScalar* shared = nullptr) noexcept
-      : ctx_(ctx), shared_(shared) {}
-  ~PipelineEvaluationContext() override { FlushHits(); }
+      : ctx_(ctx),
+        shared_(shared),
+        cache_charge_(ctx != nullptr ? &ctx->grant : nullptr, 0) {}
+  ~PipelineEvaluationContext() override {
+    ClearCache();
+    FlushHits();
+  }
+
+  void ClearCache() noexcept {
+    // Erase string_view keys before destroying the owning list nodes.
+    subquery_cache_.clear();
+    subquery_lru_.clear();
+    cached_bytes_ = 0;
+    cache_charge_.ReleaseAll();
+  }
 
   void FlushHits() noexcept {
     if (ctx_ != nullptr && local_cache_hits_ > 0) {
@@ -1160,26 +1176,25 @@ class PipelineEvaluationContext final : public EvaluationContext {
     auto cache_key = CacheKey(statement, outer_row, outer_schema);
     if (cache_key) {
       if (const auto it = subquery_cache_.find(*cache_key);
-          it != subquery_cache_.end() && it->second.result) {
+          it != subquery_cache_.end() && it->second->value.result) {
         RecordHit();
-        return *it->second.result;
+        SubqueryResult hit = *it->second->value.result;
+        if (ctx_->grant.SpillRequested()) {
+          ClearCache();
+        } else {
+          subquery_lru_.splice(subquery_lru_.begin(), subquery_lru_,
+                               it->second);
+        }
+        return hit;
       }
+    }
+    if (ctx_->grant.SpillRequested() && !subquery_cache_.empty()) {
+      ClearCache();
     }
     ASSIGN_OR_RETURN(SubqueryResult, out,
                      EvaluateCall(statement, outer_ptr, cache_key.has_value()));
-    if (cache_key && subquery_cache_.size() < 4096) {
-      auto [it, inserted] = subquery_cache_.try_emplace(std::move(*cache_key));
-      if (inserted) {
-        auto& entry = it->second;
-        if (out.values.size() <= 16384) {
-          entry.result = out;
-        } else {
-          // Large results can still provide a compact membership index.
-          // Other consumers must execute normally, never see an empty list.
-          entry.BuildIndex(out, ctx_->grant);
-          if (!entry.index) subquery_cache_.erase(it);
-        }
-      }
+    if (cache_key) {
+      TryCacheResult(std::move(*cache_key), out);
     }
     return out;
   }
@@ -1191,11 +1206,16 @@ class PipelineEvaluationContext final : public EvaluationContext {
         (!probe.IsNull() &&
          (probe.type != ValueType::kInt64 || probe.IsUnsigned())))
       return {};
+    if (ctx_->grant.SpillRequested()) {
+      ClearCache();
+      return {};
+    }
     auto key = CacheKey(stmt, &row, &schema);
     if (!key) return {};
     auto it = subquery_cache_.find(*key);
     if (it == subquery_cache_.end()) return {};
-    auto& entry = it->second;
+    subquery_lru_.splice(subquery_lru_.begin(), subquery_lru_, it->second);
+    auto& entry = it->second->value;
     if (!entry.attempted && entry.result)
       entry.BuildIndex(*entry.result, ctx_->grant);
     if (!entry.index) return {};
@@ -1311,9 +1331,14 @@ class PipelineEvaluationContext final : public EvaluationContext {
     return out;
   }
 
+  static constexpr size_t kMaxSubqueryCacheEntries = 4096;
+  static constexpr size_t kMaxSubqueryCacheValues = 16384;
+  static constexpr size_t kMaxSubqueryCacheBytes = size_t{16} << 20;
+
   struct CachedResult {
     std::optional<SubqueryResult> result;
     std::shared_ptr<const CompiledInConstantSet> index;
+    size_t charged_bytes{0};
     bool attempted{false};
 
     void BuildIndex(const SubqueryResult& source, QueryMemoryGrant& grant) {
@@ -1322,7 +1347,119 @@ class PipelineEvaluationContext final : public EvaluationContext {
         index = CompiledInConstantSet::CompileIntegers(source.values, &grant);
     }
   };
-  std::unordered_map<std::string, CachedResult> subquery_cache_;
+  struct CacheEntry {
+    std::string key;
+    CachedResult value;
+  };
+  using CacheList = std::list<CacheEntry>;
+
+  QueryMemoryGrant::LocalBatchCache cache_charge_;
+  size_t cached_bytes_{0};
+  // Declared before subquery_cache_ so string_view keys are destroyed first.
+  CacheList subquery_lru_;
+  std::unordered_map<std::string_view, CacheList::iterator> subquery_cache_;
+
+  [[nodiscard]] size_t MaxSubqueryCacheBytes() const noexcept {
+    if (ctx_ == nullptr || ctx_->grant.Unlimited()) {
+      return kMaxSubqueryCacheBytes;
+    }
+    const size_t granted = ctx_->grant.GrantedBytes();
+    const size_t floor = std::min<size_t>(granted, size_t{64} << 10);
+    return std::min(kMaxSubqueryCacheBytes, std::max(granted / 4, floor));
+  }
+
+  static size_t SaturatingAdd(size_t a, size_t b) noexcept {
+    return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+  }
+
+  static size_t EstimateBaseBytes(size_t key_size) noexcept {
+    return SaturatingAdd(sizeof(CacheEntry) + 64, key_size);
+  }
+
+  static size_t EstimateResultBytes(size_t base_bytes,
+                                    const SubqueryResult& out,
+                                    size_t cap) noexcept {
+    constexpr size_t kValuePad = sizeof(Value) > 32 ? sizeof(Value) - 32 : 0;
+    size_t bytes = SaturatingAdd(base_bytes, out.element_type_hint.size());
+    for (const Value& v : out.values) {
+      if (bytes > cap) return bytes;
+      bytes =
+          SaturatingAdd(bytes, SaturatingAdd(EstimateValueBytes(v), kValuePad));
+    }
+    return bytes;
+  }
+
+  void EvictOne() noexcept {
+    if (subquery_lru_.empty()) return;
+    CacheEntry& victim = subquery_lru_.back();
+    const size_t freed = victim.value.charged_bytes;
+    subquery_cache_.erase(victim.key);
+    subquery_lru_.pop_back();
+    cached_bytes_ -= std::min(cached_bytes_, freed);
+    if (freed > 0) cache_charge_.Release(freed);
+  }
+
+  [[nodiscard]] bool ReserveCacheBytes(size_t bytes, size_t cap) noexcept {
+    if (bytes > cap) return false;
+    while (!subquery_lru_.empty() &&
+           (subquery_cache_.size() >= kMaxSubqueryCacheEntries ||
+            cached_bytes_ > cap - bytes)) {
+      EvictOne();
+    }
+    while (!cache_charge_.Reserve(bytes)) {
+      if (ctx_->grant.SpillRequested()) {
+        ClearCache();
+        return false;
+      }
+      if (subquery_lru_.empty()) return false;
+      EvictOne();
+    }
+    return true;
+  }
+
+  void TryCacheResult(std::string key, const SubqueryResult& out) noexcept {
+    if (ctx_->grant.SpillRequested()) {
+      ClearCache();
+      return;
+    }
+    if (subquery_cache_.contains(key)) return;
+    const size_t cap = MaxSubqueryCacheBytes();
+    if (cap == 0) return;
+    const size_t base_bytes = EstimateBaseBytes(key.size());
+    const bool store_result = out.values.size() <= kMaxSubqueryCacheValues;
+    const size_t bytes =
+        store_result ? EstimateResultBytes(base_bytes, out, cap) : base_bytes;
+    if (!store_result &&
+        (out.column_count != 1 || InExpression::FastInDisabled())) {
+      return;
+    }
+    if (!ReserveCacheBytes(bytes, cap)) return;
+    bool pushed = false;
+    try {
+      CachedResult entry;
+      entry.charged_bytes = bytes;
+      if (store_result) {
+        entry.result = out;
+      } else {
+        // Large results can still provide a compact membership index (which
+        // accounts for its own storage against ctx_->grant). Other consumers
+        // must execute normally, never see an empty list.
+        entry.BuildIndex(out, ctx_->grant);
+        if (!entry.index) {
+          cache_charge_.Release(bytes);
+          return;
+        }
+      }
+      subquery_lru_.push_front(CacheEntry{std::move(key), std::move(entry)});
+      pushed = true;
+      auto it = subquery_lru_.begin();
+      subquery_cache_.emplace(it->key, it);
+      cached_bytes_ += bytes;
+    } catch (const std::bad_alloc&) {
+      if (pushed) subquery_lru_.pop_front();
+      cache_charge_.Release(bytes);
+    }
+  }
 
   void RecordHit() {
     if (++local_cache_hits_ >= 64) FlushHits();
@@ -1475,6 +1612,7 @@ struct StageFrame {
           frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
         return frame.status;
       task.retry_pull = true;
+      if (task.eval) task.eval->ClearCache();
       RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, std::nullopt,
                                   PipelineContext::ReclaimCause::kFailedPull));
       return true;
