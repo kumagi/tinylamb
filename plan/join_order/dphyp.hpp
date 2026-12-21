@@ -179,17 +179,28 @@ class DpHypSolver {
         }
       }
       if (!best_merged) {
-        // Disconnected component: cross join smallest pair.
-        auto merged = std::make_shared<DpJoinNode>();
-        merged->rels = trees[0]->rels | trees[1]->rels;
-        merged->kind = JoinKind::kInner;
-        merged->rows = trees[0]->rows * trees[1]->rows;
-        merged->cost =
-            trees[0]->cost + trees[1]->cost + trees[0]->rows + trees[1]->rows;
-        merged->left = trees[0];
-        merged->right = trees[1];
+        // Disconnected component: cross join smallest pair by output rows.
+        double best_prod = std::numeric_limits<double>::infinity();
         best_i = 0;
         best_j = 1;
+        for (size_t i = 0; i < trees.size(); ++i) {
+          for (size_t j = i + 1; j < trees.size(); ++j) {
+            const double prod = trees[i]->rows * trees[j]->rows;
+            if (prod < best_prod) {
+              best_prod = prod;
+              best_i = i;
+              best_j = j;
+            }
+          }
+        }
+        auto merged = std::make_shared<DpJoinNode>();
+        merged->rels = trees[best_i]->rels | trees[best_j]->rels;
+        merged->kind = JoinKind::kInner;
+        merged->rows = trees[best_i]->rows * trees[best_j]->rows;
+        merged->cost = trees[best_i]->cost + trees[best_j]->cost +
+                       trees[best_i]->rows + trees[best_j]->rows;
+        merged->left = trees[best_i];
+        merged->right = trees[best_j];
         best_merged = std::move(merged);
       }
       const size_t hi = std::max(best_i, best_j);
@@ -293,7 +304,8 @@ class DpHypSolver {
     }
     const uint64_t min_v = s1 & (~s1 + 1);
     const uint64_t x = s1 | (min_v - 1);
-    uint64_t n = graph_.Neighborhood(s1, x);
+    const uint64_t orig_n = graph_.Neighborhood(s1, x);
+    uint64_t n = orig_n;
     while (n != 0) {
       if (pairs_ >= max_pairs_) {
         truncated_ = true;
@@ -306,7 +318,10 @@ class DpHypSolver {
       if (dp_.contains(v)) {
         EmitCsgCmp(s1, v);
       }
-      EnumerateCmpRec(s1, v, x | (v - 1));
+      // Moerkotte-Neumann: exclude B_v intersected with N(S1, X), not all
+      // nodes below v (which would miss complements like ({0}, {1, 2}) in
+      // chain 0-2-1).
+      EnumerateCmpRec(s1, v, x | ((v - 1) & orig_n));
     }
   }
 
@@ -317,8 +332,9 @@ class DpHypSolver {
     }
     const uint64_t n = graph_.Neighborhood(s1, x);
     if (n == 0) return;
-    // Enumerate non-empty subsets of n.
-    for (uint64_t sub = n; sub != 0; sub = (sub - 1) & n) {
+    // Enumerate non-empty subsets of n in ascending (subset-first) order so
+    // every proper subset of s1 | sub is populated before s1 | sub.
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
       if (pairs_ >= max_pairs_) {
         truncated_ = true;
         return;
@@ -327,7 +343,7 @@ class DpHypSolver {
         EmitCsg(s1 | sub);
       }
     }
-    for (uint64_t sub = n; sub != 0; sub = (sub - 1) & n) {
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
       if (pairs_ >= max_pairs_) {
         truncated_ = true;
         return;
@@ -343,7 +359,7 @@ class DpHypSolver {
     }
     const uint64_t n = graph_.Neighborhood(s2, x);
     if (n == 0) return;
-    for (uint64_t sub = n; sub != 0; sub = (sub - 1) & n) {
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
       if (pairs_ >= max_pairs_) {
         truncated_ = true;
         return;
@@ -352,7 +368,7 @@ class DpHypSolver {
         EmitCsgCmp(s1, s2 | sub);
       }
     }
-    for (uint64_t sub = n; sub != 0; sub = (sub - 1) & n) {
+    for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
       if (pairs_ >= max_pairs_) {
         truncated_ = true;
         return;
@@ -366,6 +382,10 @@ class DpHypSolver {
     auto it1 = dp_.find(s1);
     auto it2 = dp_.find(s2);
     if (it1 == dp_.end() || it2 == dp_.end()) return;
+    // Copy node handles before inserting into dp_, which may rehash and
+    // invalidate it1/it2.
+    const std::shared_ptr<DpJoinNode> n1 = it1->second;
+    const std::shared_ptr<DpJoinNode> n2 = it2->second;
     const uint64_t merged = s1 | s2;
     auto consider = [&](const std::shared_ptr<DpJoinNode>& a,
                         const std::shared_ptr<DpJoinNode>& b) {
@@ -376,8 +396,8 @@ class DpHypSolver {
         slot = std::move(cand);
       }
     };
-    consider(it1->second, it2->second);
-    consider(it2->second, it1->second);
+    consider(n1, n2);
+    consider(n2, n1);
   }
 
   const HyperGraph& graph_;
