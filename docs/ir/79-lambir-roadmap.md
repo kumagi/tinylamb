@@ -104,6 +104,8 @@
 
 **W2.2 の可変長結果**。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
 
+**W2.2 の動的 IN**。[固定幅の左辺を一度評価](73-execution-contract.md)し、定数集合の索引を使えない列や計算式の候補を、既存の等値比較と短絡 OR に変換する。通常評価と LLVM が同じ定義を参照する。動的な文字列比較と照合順序の解決は残る。
+
 **W2.2 の DATE**。日付の分岐とエラー回復を既存の制御命令に接続した。[DateBranchesKeepDaysAndRecoverOnlySelectedErrors](../../executor/high_ir_test.cpp) は日付の上下限、型付き NULL、未選択時のエラー抑止、選択時の失敗と回復を AST に照合する。専用命令を使うため組込み ID の増減はない。
 
 **W2.2 の固定幅結果**。数値・文字列からの数値取得・数値への CAST が [共通の戻り値規約](73-execution-contract.md) を使う。位置や文字コードの結果にエラー用の負数を予約する処理を撤去した。[FixedWidthCallsSeparateNegativeWordsFromErrorsAndNulls](../../executor/high_ir_test.cpp) で負数、NULL、失敗、回復の混在を検査する。

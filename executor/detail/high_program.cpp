@@ -183,19 +183,52 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
     } else if (expr->Type() == TypeTag::kInExp) {
+      using enum LambScalar::Kind;
       const auto& in = expr->AsInExpression();
       const auto& set = in.CompiledSetPtr();
-      if (InExpression::FastInDisabled() || !set ||
-          !set->ValidForSize(in.List().size()) || !self(self, in.child_) ||
-          code.size() >= UINT32_MAX || boolean(code.back()) ||
-          code.back().type != set->domain_type ||
-          code.back().kind == LambScalar::Kind::kLiteral)
+      if (InExpression::FastInDisabled()) return false;
+      if (null_literal(in.child_))
+        code.push_back({kNull});
+      else if (!self(self, in.child_) || boolean(code.back()))
         return false;
-      code.push_back({LambScalar::Kind::kInSet,
-                      static_cast<uint32_t>(code.size() - 1),
-                      static_cast<uint32_t>(literals.size())});
-      if (bound) frame.sets.emplace_back(expr, &in);
-      literals.push_back(std::bit_cast<int64_t>(&in));
+      if (code.size() >= UINT32_MAX) return false;
+      uint32_t probe = static_cast<uint32_t>(code.size() - 1);
+      const auto domain = code.back().type;
+      if (set && set->ValidForSize(in.List().size()) &&
+          domain == set->domain_type && code.back().kind != kLiteral) {
+        code.push_back({kInSet, probe, static_cast<uint32_t>(literals.size())});
+        if (bound) frame.sets.emplace_back(expr, &in);
+        literals.push_back(std::bit_cast<int64_t>(&in));
+        return true;
+      }
+      if (LambScalar::SliceInput(domain)) return false;
+      if (in.List().empty()) {
+        code.push_back({kEmptyIn, probe});
+        return true;
+      }
+      // Reuse the checked probe and the normal OR mask. A NULL probe
+      // still demands every candidate up to the first error.
+      for (size_t i = 0; i < in.List().size(); ++i) {
+        if (code.size() > UINT32_MAX - 4) return false;
+        const auto previous = static_cast<uint32_t>(code.size() - 1);
+        if (i) {
+          code.push_back({kInProbe, probe, 0, {}, domain});
+          probe = previous + 1;
+        }
+        const auto& candidate = in.List()[i];
+        if (null_literal(candidate))
+          code.push_back({kNull, 0, 0, {}, domain});
+        else if (!self(self, candidate) || boolean(code.back()))
+          return false;
+        if (code.size() > UINT32_MAX - 2 ||
+            !LambScalar::BinaryResult(BinaryOperation::kEquals, domain,
+                                      code.back().type))
+          return false;
+        const auto rhs = static_cast<uint32_t>(code.size() - 1);
+        code.push_back({kBinary, probe, rhs, BinaryOperation::kEquals});
+        if (i)
+          code.push_back({kBinary, previous, rhs + 1, BinaryOperation::kOr});
+      }
     } else if (expr->Type() == TypeTag::kCastExp) {
       using enum LambScalar::Kind;
       const auto& cast = expr->AsCastExpression();

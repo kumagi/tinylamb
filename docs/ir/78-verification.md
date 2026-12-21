@@ -218,6 +218,8 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 - AST を基準に式の差分テストを行う。W2 で VM を撤去する際は撤去前に三者比較を記録し、撤去後も AST と JIT の比較を維持する。
   SQL では型、値、重複度、順序の指定、NULL、照合順序、エラーと確定済み範囲を比較する。
+- 動的 IN は [DynamicInStopsOnlyOnTrueAndChecksEmptyProbe と DynamicInComparesMixedNumbersAndNullableDates](../../executor/high_ir_test.cpp) で AST と照合する。先行一致・NULL 左辺・空リストでのエラーの扱い、混合数値、DATE、再束縛、重複選択を検査する。左辺の参照を同じ型の候補に差し替えた不正なプログラムは検証で拒否する。
+
 - 同じ層の単体テスト、並列 CTest、リポジトリの 6 検査を通す。最適化・実行系の変更は SQL と式の oracle、OOC fuzz を実施する。
   OOC 関連変更では別プロセスで 30 分以上実行し、再現入力を回帰テストに残す。
 - Q9 の方針により構造変更中も本番 C++ の総行数と増減を記録し、総量 250K–300K の合否判定を最終段階に置く。

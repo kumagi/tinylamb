@@ -1849,7 +1849,16 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   } else if (expr->Type() == TypeTag::kCastExp) {
     ASSERT_TRUE(LambScalar::IsCast(item->program.code.back().kind));
   } else if (expr->Type() == TypeTag::kInExp) {
-    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kInSet);
+    const auto& root = item->program.code.back();
+    using Kind = LambScalar::Kind;
+    const auto count = expr->AsInExpression().List().size();
+    if (!count) {
+      ASSERT_EQ(root.kind, Kind::kEmptyIn);
+    } else if (root.kind != Kind::kInSet) {
+      ASSERT_EQ(root.kind, Kind::kBinary);
+      ASSERT_EQ(root.op,
+                count == 1 ? BinaryOperation::kEquals : BinaryOperation::kOr);
+    }
   } else if (expr->Type() == TypeTag::kBinaryExp) {
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kBinary);
     ASSERT_EQ(item->program.code.back().op, expr->AsBinaryExpression().Op());
@@ -2359,6 +2368,7 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
   input.SetSelection(order);
   auto stage = LambProjectionStage::Match(0, predicate(false), schema);
   ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->program.code.back().kind, LambScalar::Kind::kInSet);
   LambProjectionStage::Bound bound{};
   bound.stage = *stage;
   if (JitInt64Kernels::Available()) {
@@ -2715,12 +2725,81 @@ TEST(HighProgramTest, InSetPreservesDateAndSubstringNullsAndCheckedErrors) {
   CheckBuiltinStage(
       schema, input,
       InExpressionExp(s, {ConstantValueExp(Value("éx")), missing}), all, {});
-  EXPECT_FALSE(LambProjectionStage::Match(
-      0, InExpressionExp(n, {missing, missing}), schema));
-  EXPECT_FALSE(LambProjectionStage::Match(
-      0, InExpressionExp(n, {one, one, one, n}), schema));
+  CheckBuiltinStage(schema, input, InExpressionExp(n, {missing, missing}), all,
+                    {});
+  CheckBuiltinStage(schema, input, InExpressionExp(n, {one, one, one, n}), all,
+                    {});
   EXPECT_FALSE(LambProjectionStage::Match(
       0, InExpressionExp(n, {day(1), day(2), day(3), day(4)}), schema));
+}
+
+TEST(HighProgramTest, DynamicInStopsOnlyOnTrueAndChecksEmptyProbe) {
+  const Schema schema(
+      "t", {Column("n", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const auto n = ColumnValueExp("t.n"), d = ColumnValueExp("t.d");
+  const auto one = ConstantValueExp(Value(1));
+  const auto checked = BinaryExpressionExp(ConstantValueExp(Value(10)),
+                                           BinaryOperation::kModulo, d);
+  DataChunk input(schema);
+  input.Append(Row({Value(1), Value(0)}));
+  input.Append(Row({Value(2), Value(0)}));
+  input.Append(Row({Value(), Value(0)}));
+  input.Append(Row({Value(0), Value(2)}));
+  input.Append(Row({Value(3), Value(2)}));
+  input.Append(Row({Value(), Value(2)}));
+  input.Append(Row({Value(3), Value()}));
+
+  const auto predicate = InExpressionExp(n, {one, checked});
+  CheckBuiltinStage(schema, input, predicate, {6, 3, 0, 4, 5, 0}, {1, 2});
+  CheckBuiltinStage(schema, input, InExpressionExp(n, {checked}), {3, 4, 5, 6},
+                    {0, 1, 2});
+  CheckBuiltinStage(schema, input, InExpressionExp(checked, {}), {6, 4, 3},
+                    {0, 1, 2});
+
+  LambLiteralFrame frame;
+  auto stage = LambProjectionStage::Match(0, predicate, schema, &frame);
+  ASSERT_TRUE(stage);
+  EXPECT_EQ(frame.words, (std::vector<int64_t>{1, 10}));
+  EXPECT_TRUE(frame.sets.empty());
+  LambLiteralFrame rebound;
+  const auto next = InExpressionExp(n, {ConstantValueExp(Value(2)), checked});
+  EXPECT_EQ(LambProjectionStage::Match(0, next, schema, &rebound), stage);
+  EXPECT_EQ(rebound.words, (std::vector<int64_t>{2, 10}));
+  CheckBuiltinStage(schema, input, next, {1, 5, 3}, {0, 2});
+
+  auto& program = stage->program;
+  auto alias = std::ranges::find(program.code, LambScalar::Kind::kInProbe,
+                                 &LambScalar::Inst::kind);
+  ASSERT_NE(alias, program.code.end());
+  const auto& first = program.code[program.code.back().lhs];
+  ASSERT_EQ(alias->lhs, first.lhs);
+  alias->lhs = first.rhs;  // Same type, but this is a candidate, not the probe.
+  EXPECT_FALSE(program.Valid());
+}
+
+TEST(HighProgramTest, DynamicInComparesMixedNumbersAndNullableDates) {
+  using enum ValueType;
+  const Schema schema("t", {Column("n", kInt64), Column("x", kDouble),
+                            Column("a", kNumeric), Column("d", kDate)});
+  const auto n = ColumnValueExp("t.n"), x = ColumnValueExp("t.x"),
+             a = ColumnValueExp("t.a"), d = ColumnValueExp("t.d");
+  const auto missing = ConstantValueExp(Value());
+  const auto epoch = ConstantValueExp(Value::DateFromDays(0));
+  DataChunk input(schema);
+  input.Append(
+      Row({Value(1), Value(1.5), Value::Numeric(Numeric128::FromInt64(1, 3)),
+           Value::DateFromDays(0)}));
+  input.Append(Row({Value(0), Value(-0.0), Value::Numeric(Numeric128::Zero(2)),
+                    Value::DateFromDays(-1)}));
+  input.Append(Row({Value(2), Value(1.0), Value(), Value()}));
+  input.Append(Row({Value(), Value(), Value::Numeric(Numeric128::Zero()),
+                    Value::DateFromDays(1)}));
+
+  for (const auto& expr :
+       {InExpressionExp(n, {x, missing, a}), InExpressionExp(x, {missing, n}),
+        InExpressionExp(a, {missing, n, x}),
+        InExpressionExp(d, {missing, epoch, d})})
+    CheckBuiltinStage(schema, input, expr, {2, 1, 0, 3, 1}, {});
 }
 
 TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {

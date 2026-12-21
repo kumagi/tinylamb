@@ -4378,6 +4378,12 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          : Value(std::string(slice->View()));
         break;
       }
+      case kInProbe:
+        values[id] = values[inst.lhs];
+        break;
+      case kEmptyIn:
+        values[id] = Value(false);
+        break;
       case kPromoteNumeric:
       case kCast:
       case kSafeCast:

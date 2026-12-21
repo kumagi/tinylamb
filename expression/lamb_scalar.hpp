@@ -55,7 +55,9 @@ struct LambScalar {
     kCast,
     kSafeCast,
     kPromoteNumeric,
-    kNullIf
+    kNullIf,
+    kInProbe,
+    kEmptyIn
   };
   // G1 for direct sources only. A binding describes the lifetime of the
   // external operand, not permission to move or omit the instruction.
@@ -125,7 +127,9 @@ struct LambScalar {
     return IsComparison(op) || IsDistinct(op);
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
-    if (inst.kind == Kind::kIsError || inst.kind == Kind::kInSet) return true;
+    if (inst.kind == Kind::kIsError || inst.kind == Kind::kInSet ||
+        inst.kind == Kind::kEmptyIn)
+      return true;
     if (inst.kind == Kind::kCallBuiltin) {
       using enum ScalarFunctionId;
       return inst.builtin == kStartsWith || inst.builtin == kEndsWith ||
@@ -243,7 +247,10 @@ struct LambScalar {
     const bool tree = HasShortCircuit();
     auto operands = [&](uint32_t id, auto visit) {
       const auto& op = code[id];
-      if (op.kind == kInput || op.kind == kLiteral || op.kind == kNull) return;
+      // A probe is a use of an earlier definition, not its control parent.
+      if (op.kind == kInput || op.kind == kLiteral || op.kind == kNull ||
+          op.kind == kInProbe)
+        return;
       visit(op.lhs, Mask::kAll);
       if (op.kind == kSelect) {
         visit(op.rhs, Mask::kThen);
@@ -290,6 +297,7 @@ struct LambScalar {
       auto depend = [&](uint32_t def) {
         out.scope = std::max(out.scope, meta[def].scope);
       };
+      if (code[id].kind == Kind::kInProbe) depend(code[id].lhs);
       operands(id, [&](uint32_t def, Mask) { depend(def); });
       if (out.guard) {
         depend(code[out.guard].lhs);
@@ -332,7 +340,8 @@ struct LambScalar {
   }
   [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
     for (const auto& inst : code)
-      if (HandlesError(inst.kind) ||
+      if (HandlesError(inst.kind) || inst.kind == Kind::kInProbe ||
+          inst.kind == Kind::kEmptyIn ||
           (inst.kind == Kind::kNullIf &&
            (outputs.empty() || !FixedWidth(inst.type))) ||
           inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
@@ -726,6 +735,7 @@ struct LambScalar {
   }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;
+    uint32_t pending_probes = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
     // A predicate may precede a complete right subtree, even for eager
     // XOR. Fixed-width DAGs may still share operands.
@@ -735,6 +745,7 @@ struct LambScalar {
              code[node].kind == Kind::kUnary ||
              code[node].kind == Kind::kCallBuiltin ||
              code[node].kind == Kind::kInSet ||
+             code[node].kind == Kind::kEmptyIn ||
              code[node].kind == Kind::kNullIf ||
              code[node].kind == Kind::kBinary ||
              code[node].kind == Kind::kSelect ||
@@ -792,6 +803,19 @@ struct LambScalar {
               Predicate(code[inst.lhs]) ||
               !CanCast(code[inst.lhs].type, inst.type))
             return false;
+          break;
+        case Kind::kEmptyIn:
+        case Kind::kInProbe:
+          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
+              Predicate(code[inst.lhs]) || SliceInput(code[inst.lhs].type))
+            return false;
+          if (inst.kind == Kind::kEmptyIn) {
+            if (inst.type != ValueType::kInt64 || inst.lhs != id - 1)
+              return false;
+          } else {
+            if (inst.type != code[inst.lhs].type) return false;
+            ++pending_probes;
+          }
           break;
         case Kind::kInSet: {
           // rhs indexes the execution frame rather than another definition.
@@ -880,12 +904,34 @@ struct LambScalar {
               BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=
                   (inst.kind == Kind::kNullIf ? ValueType::kInt64 : inst.type))
             return false;
+          // Each alias must be the probe of the very next equality in a
+          // left-folded OR. The previous equality necessarily ran on every
+          // lane reaching this arm, even when its result was UNKNOWN.
+          if (inst.op == BinaryOperation::kOr && pending_probes) {
+            const auto& right = code[inst.rhs];
+            if (right.kind == Kind::kBinary &&
+                right.op == BinaryOperation::kEquals &&
+                code[right.lhs].kind == Kind::kInProbe) {
+              const auto& left = code[inst.lhs];
+              if (left.kind != Kind::kBinary) return false;
+              const auto& prev =
+                  left.op == BinaryOperation::kOr ? code[left.rhs] : left;
+              if (prev.kind != Kind::kBinary ||
+                  prev.op != BinaryOperation::kEquals ||
+                  code[right.lhs].lhs != prev.lhs ||
+                  (left.op == BinaryOperation::kOr &&
+                   code[prev.lhs].kind != Kind::kInProbe))
+                return false;
+              --pending_probes;
+            }
+          }
           break;
         default:
           return false;
       }
       ++id;
     }
+    if (pending_probes) return false;
     if (!outputs.empty()) {
       // Explicit roots currently share an eager fixed-width domain. Prove
       // reachability before allowing an otherwise dead checked operation
@@ -916,6 +962,7 @@ struct LambScalar {
             code.back().kind == Kind::kUnary ||
             code.back().kind == Kind::kCallBuiltin ||
             code.back().kind == Kind::kInSet ||
+            code.back().kind == Kind::kEmptyIn ||
             code.back().kind == Kind::kNullIf ||
             code.back().kind == Kind::kBinary ||
             code.back().kind == Kind::kSelect ||

@@ -3145,6 +3145,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             eager_error = u.Or(eager_error, failed);
           break;
         }
+        case kInProbe:
+          values.push_back(values[inst.lhs]);
+          continue;
+        case kEmptyIn:
+          value = {u.I64(0), BFalse(u)};
+          failed = values[inst.lhs].failed;
+          break;
         case kInSet: {
           const auto& child = values[inst.lhs];
           auto* set = invariants.front();
