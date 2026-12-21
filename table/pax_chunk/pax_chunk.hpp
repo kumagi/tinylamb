@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "common/platform/int128_conversion.hpp"
 #include "common/value_type.hpp"
 
 namespace tinylamb {
@@ -143,6 +144,77 @@ struct PaxPackedView {
     const char* region, size_t region_len, PaxChunk::Scheme scheme,
     uint32_t param, uint32_t n, std::span<const uint32_t> row_indices,
     int64_t* dst);
+
+// Comparison operator for C3 sub-region predicate pushdown (kept in Layer 5
+// with no upward dependency on expression/).
+enum class PaxPredOp : uint8_t {
+  kEq = 0,
+  kNe = 1,
+  kLt = 2,
+  kLe = 3,
+  kGt = 4,
+  kGe = 5,
+};
+
+// C3: exact empty-string predicate pushdown for FSST (non-canonical coding:
+// only proven compressed length == 0 is evaluated without decoding).
+[[nodiscard]] bool EvalPaxSubRegionEmptyVarchar(
+    const char* region, size_t region_len, PaxChunk::Scheme scheme, uint32_t n,
+    std::vector<uint8_t>* is_empty_out);
+
+// C3: integer predicate pushdown over kConst, kRle (1x per run), kForBp
+// (overflow-free Int128 bounds short-circuit), and kDict/kOpDict (1x per entry,
+// rejects out-of-range codes).
+[[nodiscard]] bool EvalPaxSubRegionIntPred(
+    const char* region, size_t region_len, PaxChunk::Scheme scheme,
+    uint32_t param, uint32_t n, bool is_unsigned, PaxPredOp op, int64_t target,
+    std::vector<uint8_t>* match_out, uint64_t* eval_units_out = nullptr);
+
+// C3: ALP binary64 predicate pushdown (LN-15): evaluates inner scheme under
+// IEEE-754 semantics and individually re-evaluates every exception patch.
+[[nodiscard]] bool EvalPaxSubRegionAlpDoublePred(
+    const char* region, size_t region_len, uint32_t n, PaxPredOp op,
+    double target, std::vector<uint8_t>* match_out,
+    uint32_t* exc_checked_out = nullptr);
+
+// C4: fused byte-valued LUT functor over a <= 16-entry numeric dictionary
+// (AVX2 pshufb / NEON tbl1 symmetric shuffle with scalar tail). Rejects
+// out-of-range codes and surfaces entry_errors only on referenced entries.
+[[nodiscard]] bool ApplyPaxDictFunctor16(const char* region, size_t region_len,
+                                         uint32_t n,
+                                         std::span<const uint8_t> entry_values,
+                                         std::span<const uint8_t> entry_errors,
+                                         uint8_t* out_values,
+                                         uint8_t* out_errors);
+
+// C5: AllVisible sub-region summary. Never populates `has_exact_int_sum` for
+// DOUBLE/ALP (callers must preserve ExactF64Sum rounding).
+struct PaxSubRegionSummary {
+  uint64_t row_count{0};
+  bool has_int_min_max{false};
+  int64_t int_min{0};
+  int64_t int_max{0};
+  bool has_exact_int_sum{false};
+  platform::Int128 int_sum{0};
+  bool has_dbl_min_max{false};
+  bool has_nan{false};
+  double dbl_min{0.0};
+  double dbl_max{0.0};
+};
+
+[[nodiscard]] std::optional<PaxSubRegionSummary>
+SummarizePaxSubRegionAllVisible(const char* region, size_t region_len,
+                                PaxChunk::Scheme scheme, uint32_t param,
+                                uint32_t n, ValueType type, bool is_unsigned,
+                                bool all_visible, bool pred_holds_all);
+
+// C7: builds a src_code -> dst_code remap table (UINT32_MAX when unmatched).
+// Sets *injective_out to false on any many-to-one mapping (e.g. und:ci fold).
+inline constexpr uint32_t kPaxDictCodeMiss = UINT32_MAX;
+[[nodiscard]] bool BuildPaxDictCodeRemap(
+    std::span<const std::string_view> src_entries,
+    std::span<const std::string_view> dst_entries, bool case_insensitive,
+    std::vector<uint32_t>* remap_out, bool* injective_out);
 
 [[nodiscard]] std::array<uint64_t, kPaxSchemeCount>
 GetPaxNativeSchemeHistogram() noexcept;

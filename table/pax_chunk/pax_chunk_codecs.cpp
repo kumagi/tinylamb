@@ -5,10 +5,13 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <unordered_map>
 #include <utility>
 
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/pax_chunk/pax_chunk_internal.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb::pax_detail {
 
@@ -187,3 +190,546 @@ bool InnerSchemeOk(uint8_t s) {
 }
 
 }  // namespace tinylamb::pax_detail
+
+namespace tinylamb {
+using namespace pax_detail;
+
+namespace {
+
+[[nodiscard]] bool EvalIntCmp(int64_t lhs, bool is_unsigned, PaxPredOp op,
+                              int64_t rhs) noexcept {
+  if (is_unsigned) {
+    const auto a = static_cast<uint64_t>(lhs);
+    const auto b = static_cast<uint64_t>(rhs);
+    switch (op) {
+      case PaxPredOp::kEq:
+        return a == b;
+      case PaxPredOp::kNe:
+        return a != b;
+      case PaxPredOp::kLt:
+        return a < b;
+      case PaxPredOp::kLe:
+        return a <= b;
+      case PaxPredOp::kGt:
+        return a > b;
+      case PaxPredOp::kGe:
+        return a >= b;
+    }
+    return false;
+  }
+  switch (op) {
+    case PaxPredOp::kEq:
+      return lhs == rhs;
+    case PaxPredOp::kNe:
+      return lhs != rhs;
+    case PaxPredOp::kLt:
+      return lhs < rhs;
+    case PaxPredOp::kLe:
+      return lhs <= rhs;
+    case PaxPredOp::kGt:
+      return lhs > rhs;
+    case PaxPredOp::kGe:
+      return lhs >= rhs;
+  }
+  return false;
+}
+
+[[nodiscard]] bool EvalDblCmp(double lhs, PaxPredOp op, double rhs) noexcept {
+  // IEEE-754: NaN compares false for all predicates except kNe (true);
+  // -0.0 == +0.0 holds natively.
+  switch (op) {
+    case PaxPredOp::kEq:
+      return lhs == rhs;
+    case PaxPredOp::kNe:
+      return lhs != rhs;
+    case PaxPredOp::kLt:
+      return lhs < rhs;
+    case PaxPredOp::kLe:
+      return lhs <= rhs;
+    case PaxPredOp::kGt:
+      return lhs > rhs;
+    case PaxPredOp::kGe:
+      return lhs >= rhs;
+  }
+  return false;
+}
+
+[[nodiscard]] bool EvalIntRangeShortCircuit(platform::Int128 lo,
+                                            platform::Int128 hi, PaxPredOp op,
+                                            platform::Int128 target,
+                                            bool* all_match) noexcept {
+  switch (op) {
+    case PaxPredOp::kEq:
+      if (lo == hi && lo == target) {
+        *all_match = true;
+        return true;
+      }
+      if (target < lo || target > hi) {
+        *all_match = false;
+        return true;
+      }
+      return false;
+    case PaxPredOp::kNe:
+      if (target < lo || target > hi) {
+        *all_match = true;
+        return true;
+      }
+      if (lo == hi && lo == target) {
+        *all_match = false;
+        return true;
+      }
+      return false;
+    case PaxPredOp::kLt:
+      if (hi < target) {
+        *all_match = true;
+        return true;
+      }
+      if (lo >= target) {
+        *all_match = false;
+        return true;
+      }
+      return false;
+    case PaxPredOp::kLe:
+      if (hi <= target) {
+        *all_match = true;
+        return true;
+      }
+      if (lo > target) {
+        *all_match = false;
+        return true;
+      }
+      return false;
+    case PaxPredOp::kGt:
+      if (lo > target) {
+        *all_match = true;
+        return true;
+      }
+      if (hi <= target) {
+        *all_match = false;
+        return true;
+      }
+      return false;
+    case PaxPredOp::kGe:
+      if (lo >= target) {
+        *all_match = true;
+        return true;
+      }
+      if (hi < target) {
+        *all_match = false;
+        return true;
+      }
+      return false;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool EvalPaxSubRegionEmptyVarchar(const char* region, size_t region_len,
+                                  PaxChunk::Scheme scheme, uint32_t n,
+                                  std::vector<uint8_t>* is_empty_out) {
+  if (scheme != PaxChunk::Scheme::kFsst || is_empty_out == nullptr) {
+    return false;
+  }
+  if (n == 0) {
+    is_empty_out->clear();
+    return true;
+  }
+  if (region == nullptr) return false;
+  ParsedFsstRegion fsst;
+  if (!ParseFsstRegionHeader(region, region + region_len, n, 256, &fsst)) {
+    return false;
+  }
+  is_empty_out->assign(n, 0);
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+    if (!ReadFsstRowSpan(fsst.offsets, fsst.stream_len, n, i, &begin, &end)) {
+      return false;
+    }
+    (*is_empty_out)[i] = (begin == end) ? 1U : 0U;
+  }
+  return true;
+}
+
+bool EvalPaxSubRegionIntPred(const char* region, size_t region_len,
+                             PaxChunk::Scheme scheme, uint32_t param,
+                             uint32_t n, bool is_unsigned, PaxPredOp op,
+                             int64_t target, std::vector<uint8_t>* match_out,
+                             uint64_t* eval_units_out) {
+  if (match_out == nullptr) return false;
+  if (n == 0) {
+    match_out->clear();
+    if (eval_units_out != nullptr) *eval_units_out = 0;
+    return true;
+  }
+  if (region == nullptr) return false;
+  const char* const end = region + region_len;
+  match_out->assign(n, 0);
+  uint64_t eval_units = 0;
+
+  if (scheme == PaxChunk::Scheme::kConst) {
+    if (region_len < 8) return false;
+    const auto v = static_cast<int64_t>(ReadBE64(region));
+    const bool hit = EvalIntCmp(v, is_unsigned, op, target);
+    std::fill(match_out->begin(), match_out->end(), hit ? 1U : 0U);
+    if (eval_units_out != nullptr) *eval_units_out = 1;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kRle) {
+    uint32_t pos = 0;
+    if (!WalkRleRuns(
+            region, end, param, n,
+            [&](int64_t v, uint32_t p0, uint32_t p1) {
+              const uint8_t hit =
+                  EvalIntCmp(v, is_unsigned, op, target) ? 1U : 0U;
+              std::fill(match_out->begin() + p0, match_out->begin() + p1, hit);
+              ++eval_units;
+            },
+            &pos) ||
+        pos != n) {
+      return false;
+    }
+    if (eval_units_out != nullptr) *eval_units_out = eval_units;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kForBp) {
+    if (param < 1 || param > 8 ||
+        region_len < 8U + (static_cast<size_t>(n) * param)) {
+      return false;
+    }
+    const auto base = static_cast<int64_t>(ReadBE64(region));
+    const uint64_t max_delta =
+        param == 8 ? ~uint64_t{0} : ((uint64_t{1} << (8U * param)) - 1U);
+    const platform::Int128 lo =
+        is_unsigned ? static_cast<platform::Int128>(static_cast<uint64_t>(base))
+                    : static_cast<platform::Int128>(base);
+    const platform::Int128 hi = lo + static_cast<platform::Int128>(max_delta);
+    const platform::Int128 t =
+        is_unsigned
+            ? static_cast<platform::Int128>(static_cast<uint64_t>(target))
+            : static_cast<platform::Int128>(target);
+    const platform::Int128 domain_max =
+        is_unsigned ? static_cast<platform::Int128>(
+                          std::numeric_limits<uint64_t>::max())
+                    : static_cast<platform::Int128>(
+                          std::numeric_limits<int64_t>::max());
+    bool all_match = false;
+    if (hi <= domain_max &&
+        EvalIntRangeShortCircuit(lo, hi, op, t, &all_match)) {
+      std::fill(match_out->begin(), match_out->end(), all_match ? 1U : 0U);
+      if (eval_units_out != nullptr) *eval_units_out = 1;
+      return true;
+    }
+    const char* p = region + 8;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t off =
+          ReadForByteOffset(p + (static_cast<size_t>(i) * param), param,
+                            static_cast<uint64_t>(n - i) * param >= 8U);
+      const auto v = static_cast<int64_t>(static_cast<uint64_t>(base) + off);
+      (*match_out)[i] = EvalIntCmp(v, is_unsigned, op, target) ? 1U : 0U;
+    }
+    if (eval_units_out != nullptr) *eval_units_out = n;
+    return true;
+  }
+  if (scheme == PaxChunk::Scheme::kDict ||
+      scheme == PaxChunk::Scheme::kOpDict) {
+    ParsedDictHeader d;
+    if (!ParseDictHeader(region, end, n, 8, &d)) return false;
+    std::vector<uint8_t> dict_match(d.ncodes, 0);
+    for (uint16_t c = 0; c < d.ncodes; ++c) {
+      int64_t v = 0;
+      if (!d.ReadInt64(c, &v)) return false;
+      dict_match[c] = EvalIntCmp(v, is_unsigned, op, target) ? 1U : 0U;
+    }
+    WordBitReader br(d.codes, d.dict);
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t code = br.get(d.cw);
+      if (code >= d.ncodes) return false;
+      (*match_out)[i] = dict_match[static_cast<size_t>(code)];
+    }
+    if (eval_units_out != nullptr) *eval_units_out = d.ncodes;
+    return true;
+  }
+  return false;
+}
+
+bool EvalPaxSubRegionAlpDoublePred(const char* region, size_t region_len,
+                                   uint32_t n, PaxPredOp op, double target,
+                                   std::vector<uint8_t>* match_out,
+                                   uint32_t* exc_checked_out) {
+  if (match_out == nullptr) return false;
+  if (n == 0) {
+    match_out->clear();
+    if (exc_checked_out != nullptr) *exc_checked_out = 0;
+    return true;
+  }
+  if (region == nullptr) return false;
+  ParsedAlpHeader alp;
+  uint32_t iprm = 0;
+  ParsedDictHeader dict;
+  if (!ParseAlpHeader(region, region_len, n, &alp) ||
+      !ValidateAlpInner(alp, n, &iprm, &dict)) {
+    return false;
+  }
+  const double factor = AlpFactorOf(alp.exp);
+  match_out->assign(n, 0);
+  const char* const end = region + region_len;
+
+  if (alp.backend == PaxChunk::Scheme::kConst) {
+    const auto m = static_cast<int64_t>(ReadBE64(alp.inner));
+    const double v =
+        Chimp128Double(static_cast<uint64_t>(AlpDecodeMantissa(m, factor)));
+    const uint8_t hit = EvalDblCmp(v, op, target) ? 1U : 0U;
+    std::fill(match_out->begin(), match_out->end(), hit);
+  } else if (alp.backend == PaxChunk::Scheme::kRle) {
+    uint32_t pos = 0;
+    if (!WalkRleRuns(
+            alp.inner, end, iprm, n,
+            [&](int64_t m, uint32_t p0, uint32_t p1) {
+              const double v = Chimp128Double(
+                  static_cast<uint64_t>(AlpDecodeMantissa(m, factor)));
+              const uint8_t hit = EvalDblCmp(v, op, target) ? 1U : 0U;
+              std::fill(match_out->begin() + p0, match_out->begin() + p1, hit);
+            },
+            &pos) ||
+        pos != n) {
+      return false;
+    }
+  } else if (alp.backend == PaxChunk::Scheme::kDict) {
+    std::vector<uint8_t> dict_match(dict.ncodes, 0);
+    for (uint16_t c = 0; c < dict.ncodes; ++c) {
+      int64_t m = 0;
+      if (!dict.ReadInt64(c, &m)) return false;
+      const double v =
+          Chimp128Double(static_cast<uint64_t>(AlpDecodeMantissa(m, factor)));
+      dict_match[c] = EvalDblCmp(v, op, target) ? 1U : 0U;
+    }
+    WordBitReader br(dict.codes, dict.dict);
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t code = br.get(dict.cw);
+      if (code >= dict.ncodes) return false;
+      (*match_out)[i] = dict_match[static_cast<size_t>(code)];
+    }
+  } else if (alp.backend == PaxChunk::Scheme::kBitWeave) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const int64_t m = Int64AtBitWeave(alp.inner, 0, 0, i, end);
+      const double v =
+          Chimp128Double(static_cast<uint64_t>(AlpDecodeMantissa(m, factor)));
+      (*match_out)[i] = EvalDblCmp(v, op, target) ? 1U : 0U;
+    }
+  } else {
+    return false;
+  }
+
+  // LN-15: individually re-evaluate every exception patch in binary64.
+  for (uint32_t k = 0; k < alp.nexc; ++k) {
+    const char* ep = alp.exc + (static_cast<size_t>(k) * 10U);
+    const uint32_t pos = ReadBE16(ep);
+    if (pos >= n) return false;
+    const double exact_val = Chimp128Double(ReadBE64(ep + 2));
+    (*match_out)[pos] = EvalDblCmp(exact_val, op, target) ? 1U : 0U;
+  }
+  if (exc_checked_out != nullptr) *exc_checked_out = alp.nexc;
+  return true;
+}
+
+bool ApplyPaxDictFunctor16(const char* region, size_t region_len, uint32_t n,
+                           std::span<const uint8_t> entry_values,
+                           std::span<const uint8_t> entry_errors,
+                           uint8_t* out_values, uint8_t* out_errors) {
+  if (n == 0) return true;
+  if (region == nullptr || out_values == nullptr || out_errors == nullptr) {
+    return false;
+  }
+  ParsedDictHeader d;
+  if (!ParseDictHeader(region, region + region_len, n, 8, &d) ||
+      d.ncodes == 0 || d.ncodes > 16 || entry_values.size() < d.ncodes ||
+      entry_errors.size() < d.ncodes) {
+    return false;
+  }
+  std::array<uint8_t, 16> val_tbl{};
+  std::array<uint8_t, 16> err_tbl{};
+  for (uint16_t c = 0; c < d.ncodes; ++c) {
+    val_tbl[c] = entry_values[c];
+    err_tbl[c] = entry_errors[c] != 0 ? 1U : 0U;
+  }
+  std::array<uint8_t, 16> codes_buf{};
+  WordBitReader br(d.codes, d.dict);
+  uint32_t i = 0;
+  while (i < n) {
+    const uint32_t chunk = std::min<uint32_t>(16U, n - i);
+    for (uint32_t k = 0; k < chunk; ++k) {
+      const uint64_t code = br.get(d.cw);
+      if (code >= d.ncodes) return false;
+      codes_buf[k] = static_cast<uint8_t>(code);
+    }
+    if (chunk == 16U) {
+#if defined(__AVX2__)
+      const __m128i vtbl =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(val_tbl.data()));
+      const __m128i etbl =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(err_tbl.data()));
+      const __m128i idx =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes_buf.data()));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(out_values + i),
+                       _mm_shuffle_epi8(vtbl, idx));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(out_errors + i),
+                       _mm_shuffle_epi8(etbl, idx));
+      i += chunk;
+      continue;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+      const uint8x16_t vtbl = vld1q_u8(val_tbl.data());
+      const uint8x16_t etbl = vld1q_u8(err_tbl.data());
+      const uint8x16_t idx = vld1q_u8(codes_buf.data());
+      vst1q_u8(out_values + i, vqtbl1q_u8(vtbl, idx));
+      vst1q_u8(out_errors + i, vqtbl1q_u8(etbl, idx));
+      i += chunk;
+      continue;
+#endif
+    }
+    for (uint32_t k = 0; k < chunk; ++k) {
+      const uint8_t c = codes_buf[k];
+      out_values[i + k] = val_tbl[c];
+      out_errors[i + k] = err_tbl[c];
+    }
+    i += chunk;
+  }
+  return true;
+}
+
+std::optional<PaxSubRegionSummary> SummarizePaxSubRegionAllVisible(
+    const char* region, size_t region_len, PaxChunk::Scheme scheme,
+    uint32_t param, uint32_t n, ValueType type, bool is_unsigned,
+    bool all_visible, bool pred_holds_all) {
+  if (!all_visible || !pred_holds_all || n == 0 || region == nullptr) {
+    return std::nullopt;
+  }
+  const bool is_int = type == ValueType::kInt64 || type == ValueType::kDate ||
+                      type == ValueType::kTime;
+  const bool is_dbl = type == ValueType::kDouble;
+  if (!is_int && !is_dbl) return std::nullopt;
+
+  PaxSubRegionSummary out;
+  out.row_count = n;
+  const char* const end = region + region_len;
+
+  auto note_int = [&](int64_t v, uint64_t count) {
+    if (count == 0) return;
+    if (!out.has_int_min_max) {
+      out.int_min = out.int_max = v;
+      out.has_int_min_max = true;
+    } else if (is_unsigned) {
+      if (static_cast<uint64_t>(v) < static_cast<uint64_t>(out.int_min))
+        out.int_min = v;
+      if (static_cast<uint64_t>(v) > static_cast<uint64_t>(out.int_max))
+        out.int_max = v;
+    } else {
+      out.int_min = std::min(out.int_min, v);
+      out.int_max = std::max(out.int_max, v);
+    }
+    if (!is_unsigned) {
+      out.has_exact_int_sum = true;
+      out.int_sum += static_cast<platform::Int128>(v) *
+                     static_cast<platform::Int128>(count);
+    }
+  };
+  auto note_dbl = [&](double v) {
+    if (std::isnan(v)) {
+      out.has_nan = true;
+      out.has_dbl_min_max = false;
+      return;
+    }
+    if (out.has_nan) return;
+    if (!out.has_dbl_min_max) {
+      out.dbl_min = out.dbl_max = v;
+      out.has_dbl_min_max = true;
+    } else {
+      out.dbl_min = std::min(out.dbl_min, v);
+      out.dbl_max = std::max(out.dbl_max, v);
+    }
+  };
+
+  if (is_int) {
+    if (scheme == PaxChunk::Scheme::kConst) {
+      if (region_len < 8) return std::nullopt;
+      note_int(static_cast<int64_t>(ReadBE64(region)), n);
+      return out;
+    }
+    if (scheme == PaxChunk::Scheme::kRle) {
+      uint32_t pos = 0;
+      if (!WalkRleRuns(
+              region, end, param, n,
+              [&](int64_t v, uint32_t p0, uint32_t p1) {
+                note_int(v, static_cast<uint64_t>(p1 - p0));
+              },
+              &pos) ||
+          pos != n) {
+        return std::nullopt;
+      }
+      return out;
+    }
+    if (scheme == PaxChunk::Scheme::kDict ||
+        scheme == PaxChunk::Scheme::kOpDict) {
+      ParsedDictHeader d;
+      if (!ParseDictHeader(region, end, n, 8, &d)) return std::nullopt;
+      std::vector<uint64_t> freq(d.ncodes, 0);
+      WordBitReader br(d.codes, d.dict);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t code = br.get(d.cw);
+        if (code >= d.ncodes) return std::nullopt;
+        ++freq[static_cast<size_t>(code)];
+      }
+      for (uint16_t c = 0; c < d.ncodes; ++c) {
+        if (freq[c] == 0) continue;
+        int64_t v = 0;
+        if (!d.ReadInt64(c, &v)) return std::nullopt;
+        note_int(v, freq[c]);
+      }
+      return out;
+    }
+    return std::nullopt;
+  }
+
+  // DOUBLE / ALP: NEVER populate has_exact_int_sum (C5 ExactF64Sum rule).
+  std::vector<int64_t> decoded(n);
+  if (!DecodeInt64RegionFast(region, end, scheme, param, n, decoded.data())) {
+    return std::nullopt;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    note_dbl(Chimp128Double(static_cast<uint64_t>(decoded[i])));
+  }
+  out.has_exact_int_sum = false;
+  return out;
+}
+
+bool BuildPaxDictCodeRemap(std::span<const std::string_view> src_entries,
+                           std::span<const std::string_view> dst_entries,
+                           bool case_insensitive,
+                           std::vector<uint32_t>* remap_out,
+                           bool* injective_out) {
+  if (remap_out == nullptr || injective_out == nullptr) return false;
+  remap_out->assign(src_entries.size(), kPaxDictCodeMiss);
+  *injective_out = true;
+  auto fold_key = [&](std::string_view sv) -> std::string {
+    return case_insensitive ? FoldCaseForCollation(sv) : std::string(sv);
+  };
+  std::unordered_map<std::string, uint32_t> dst_map;
+  dst_map.reserve(dst_entries.size());
+  for (size_t j = 0; j < dst_entries.size(); ++j) {
+    dst_map.emplace(fold_key(dst_entries[j]), static_cast<uint32_t>(j));
+  }
+  std::unordered_map<uint32_t, uint8_t> seen_dst;
+  seen_dst.reserve(src_entries.size());
+  for (size_t i = 0; i < src_entries.size(); ++i) {
+    const auto it = dst_map.find(fold_key(src_entries[i]));
+    if (it == dst_map.end()) continue;
+    (*remap_out)[i] = it->second;
+    if (!seen_dst.emplace(it->second, 1U).second) {
+      *injective_out = false;
+    }
+  }
+  return true;
+}
+
+}  // namespace tinylamb

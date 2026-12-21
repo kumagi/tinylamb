@@ -483,6 +483,185 @@ TEST(PaxChunkCodecsTest, VarcharDictionaryRejectsUnusedCodeEvenForNullPayload) {
       DecodePaxNativeVarcharBytes(raw, nulls, 4, &bytes, &ends, false, point));
 }
 
+TEST(PaxChunkCodecsTest, C3PredPushdownRleForBpDictAlpAndFsstEmpty) {
+  using namespace pax_detail;
+
+  // C3: kConst and kRle evaluate once per const/run.
+  const auto c_enc = EncConstI64(42);
+  std::vector<uint8_t> match;
+  uint64_t units = 0;
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(c_enc.buf.data(), c_enc.buf.size(),
+                                      Scheme::kConst, 0, 8, false,
+                                      PaxPredOp::kEq, 42, &match, &units));
+  EXPECT_EQ(units, 1U);
+  EXPECT_EQ(match, (std::vector<uint8_t>(8, 1)));
+
+  const auto r_enc = EncRleI64({10, 10, 10, 20, 20, 30, 30, 30});
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(r_enc.buf.data(), r_enc.buf.size(),
+                                      Scheme::kRle, r_enc.param, 8, false,
+                                      PaxPredOp::kGe, 20, &match, &units));
+  EXPECT_EQ(units, 3U);
+  EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 1, 1, 1, 1}));
+
+  // C3: kForBp Int128 overflow-free short-circuit (wraps at INT64_MAX -> falls
+  // back to exact modular per-row check; non-wrapping range short-circuits in 1
+  // unit).
+  const auto f_wrap = EncForBA(
+      {INT64_MAX - 5, INT64_MAX - 3, INT64_MAX, INT64_MAX - 1, INT64_MAX - 2});
+  ASSERT_EQ(f_wrap.scheme, Scheme::kForBp);
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(
+      f_wrap.buf.data(), f_wrap.buf.size(), Scheme::kForBp, f_wrap.param, 5,
+      false, PaxPredOp::kGe, INT64_MAX - 10, &match, &units));
+  EXPECT_EQ(units, 5U);
+  EXPECT_EQ(match, (std::vector<uint8_t>(5, 1)));
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(
+      f_wrap.buf.data(), f_wrap.buf.size(), Scheme::kForBp, f_wrap.param, 5,
+      false, PaxPredOp::kEq, INT64_MAX - 1, &match, &units));
+  EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 0}));
+
+  const auto f_enc = EncForBA({1000, 1002, 1005, 1001, 1004});
+  ASSERT_EQ(f_enc.scheme, Scheme::kForBp);
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(f_enc.buf.data(), f_enc.buf.size(),
+                                      Scheme::kForBp, f_enc.param, 5, false,
+                                      PaxPredOp::kGe, 500, &match, &units));
+  EXPECT_EQ(units, 1U);
+  EXPECT_EQ(match, (std::vector<uint8_t>(5, 1)));
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(f_enc.buf.data(), f_enc.buf.size(),
+                                      Scheme::kForBp, f_enc.param, 5, false,
+                                      PaxPredOp::kEq, 1001, &match, &units));
+  EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 0}));
+
+  // C3: kDict / kOpDict reject out-of-range codes.
+  auto d_enc = EncDictI64({0, -1, 42, 0, 42, -1, 42, 0});
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(d_enc.buf.data(), d_enc.buf.size(),
+                                      Scheme::kDict, d_enc.param, 8, false,
+                                      PaxPredOp::kGt, 0, &match, &units));
+  EXPECT_EQ(units, 3U);
+  EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 1, 0, 1, 0, 1, 0}));
+  d_enc.buf[3] |= 3;  // code 3 >= ncodes (3)
+  EXPECT_FALSE(EvalPaxSubRegionIntPred(d_enc.buf.data(), d_enc.buf.size(),
+                                       Scheme::kDict, d_enc.param, 8, false,
+                                       PaxPredOp::kGt, 0, &match));
+
+  // C3: kAlp binary64 predicate re-evaluates exception patches (incl. NaN).
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> dvals{1.5, 2.5, nan, -0.0, 1.5, 999.25};
+  std::vector<uint64_t> dbits(dvals.size());
+  for (size_t i = 0; i < dvals.size(); ++i) {
+    dbits[i] = std::bit_cast<uint64_t>(dvals[i]);
+  }
+  const auto a_enc = EncAlpF64(dbits);
+  if (a_enc.scheme == Scheme::kAlp) {
+    uint32_t exc = 0;
+    ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(
+        a_enc.buf.data(), a_enc.buf.size(), static_cast<uint32_t>(dvals.size()),
+        PaxPredOp::kEq, 0.0, &match, &exc));
+    EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 0, 0}));
+    ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(
+        a_enc.buf.data(), a_enc.buf.size(), static_cast<uint32_t>(dvals.size()),
+        PaxPredOp::kNe, 1.5, &match, &exc));
+    EXPECT_EQ(match, (std::vector<uint8_t>{0, 1, 1, 1, 0, 1}));
+  }
+
+  // C3: kFsst empty-only check rejects non-FSST schemes and finds empty rows.
+  std::vector<uint8_t> empty_flags;
+  EXPECT_FALSE(EvalPaxSubRegionEmptyVarchar(c_enc.buf.data(), c_enc.buf.size(),
+                                            Scheme::kConst, 1, &empty_flags));
+  const std::vector<std::string> strs{
+      "", "alpha_beta_gamma_1", "", "alpha_beta_gamma_2", "alpha_beta_gamma_1"};
+  std::vector<uint8_t> vbytes;
+  std::vector<uint32_t> vends;
+  std::vector<uint8_t> vnulls(strs.size(), 0);
+  for (const auto& s : strs) {
+    vbytes.insert(vbytes.end(), s.begin(), s.end());
+    vends.push_back(static_cast<uint32_t>(vbytes.size()));
+  }
+  const auto vblk = EncodePaxNativeVarcharBlock(
+      vbytes, vends, vnulls, static_cast<uint32_t>(strs.size()));
+  for (const auto& sub : vblk.subs) {
+    if (sub.scheme == Scheme::kFsst) {
+      ASSERT_TRUE(EvalPaxSubRegionEmptyVarchar(sub.bytes.data(),
+                                               sub.bytes.size(), sub.scheme,
+                                               sub.row_count, &empty_flags));
+      ASSERT_EQ(empty_flags.size(), sub.row_count);
+      EXPECT_EQ(empty_flags[0], 1U);
+      EXPECT_EQ(empty_flags[1], 0U);
+      EXPECT_EQ(empty_flags[2], 1U);
+    }
+  }
+}
+
+TEST(PaxChunkCodecsTest, C4DictFunctor16C5AllVisibleAndC7Remap) {
+  using namespace pax_detail;
+
+  // C4: <= 16-entry dict LUT; unreferenced error entry never fires.
+  // Build a 3-entry dict where entry 2 is unreferenced and flagged as error.
+  std::vector<char> d3;
+  AppendBE16(d3, 3);
+  std::vector<uint64_t> codes(20, 0);
+  codes[1] = 1;
+  codes[17] = 1;
+  AppendPackBits(d3, codes, 2);
+  AppendI64(d3, 10);
+  AppendI64(d3, 20);
+  AppendI64(d3, 30);
+  const std::array<uint8_t, 3> ev{7, 9, 99};
+  const std::array<uint8_t, 3> ee{0, 0, 1};
+  std::array<uint8_t, 20> ov{};
+  std::array<uint8_t, 20> oe{};
+  ASSERT_TRUE(ApplyPaxDictFunctor16(d3.data(), d3.size(), 20, ev, ee, ov.data(),
+                                    oe.data()));
+  for (size_t i = 0; i < 20; ++i) {
+    EXPECT_EQ(ov[i], (i == 1 || i == 17) ? 9U : 7U);
+    EXPECT_EQ(oe[i], 0U);
+  }
+  // Out-of-range code 3 fails closed.
+  d3[2] |= static_cast<char>(0xC0U);
+  EXPECT_FALSE(ApplyPaxDictFunctor16(d3.data(), d3.size(), 20, ev, ee,
+                                     ov.data(), oe.data()));
+
+  // C5: AllVisible=false or pred_holds_all=false rejected; ALP has no int_sum.
+  const auto r_enc = EncRleI64({5, 5, 5, 10, 10});
+  EXPECT_FALSE(SummarizePaxSubRegionAllVisible(
+      r_enc.buf.data(), r_enc.buf.size(), Scheme::kRle, r_enc.param, 5,
+      ValueType::kInt64, false, false, true));
+  EXPECT_FALSE(SummarizePaxSubRegionAllVisible(
+      r_enc.buf.data(), r_enc.buf.size(), Scheme::kRle, r_enc.param, 5,
+      ValueType::kInt64, false, true, false));
+  const auto s_int = SummarizePaxSubRegionAllVisible(
+      r_enc.buf.data(), r_enc.buf.size(), Scheme::kRle, r_enc.param, 5,
+      ValueType::kInt64, false, true, true);
+  ASSERT_TRUE(s_int.has_value());
+  EXPECT_TRUE(s_int->has_exact_int_sum);
+  EXPECT_EQ(s_int->int_sum, 35);
+  EXPECT_EQ(s_int->int_min, 5);
+  EXPECT_EQ(s_int->int_max, 10);
+
+  const std::vector<uint64_t> dbl_bits{std::bit_cast<uint64_t>(0.1),
+                                       std::bit_cast<uint64_t>(0.2),
+                                       std::bit_cast<uint64_t>(0.3)};
+  const auto a_enc = EncAlpF64(dbl_bits);
+  const auto s_dbl = SummarizePaxSubRegionAllVisible(
+      a_enc.buf.data(), a_enc.buf.size(), a_enc.scheme, a_enc.param, 3,
+      ValueType::kDouble, false, true, true);
+  ASSERT_TRUE(s_dbl.has_value());
+  EXPECT_FALSE(s_dbl->has_exact_int_sum);
+  EXPECT_TRUE(s_dbl->has_dbl_min_max);
+
+  // C7: binary remap is injective; und:ci folding marks non-injective.
+  std::vector<uint32_t> remap;
+  bool injective = false;
+  const std::string_view src[] = {"A", "a", "z"};
+  const std::string_view dst[] = {"a", "b"};
+  ASSERT_TRUE(BuildPaxDictCodeRemap(src, dst, false, &remap, &injective));
+  EXPECT_TRUE(injective);
+  EXPECT_EQ(remap,
+            (std::vector<uint32_t>{kPaxDictCodeMiss, 0U, kPaxDictCodeMiss}));
+  ASSERT_TRUE(BuildPaxDictCodeRemap(src, dst, true, &remap, &injective));
+  EXPECT_FALSE(injective);
+  EXPECT_EQ(remap, (std::vector<uint32_t>{0U, 0U, kPaxDictCodeMiss}));
+}
+
 TEST(PaxChunkCodecsTest, ForcePlainZeroIsPresenceConsistentAcrossEncode) {
   ScopedEnvVar force_plain("TINYLAMB_FORCE_PLAIN", "0");
   std::vector<int64_t> vals(64, 42);
