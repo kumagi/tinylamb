@@ -44,7 +44,8 @@ bool JoinKeyUnmatchable(const Value& v) {
 
 bool UsableRangeBound(const Value& v, ValueType key_type) {
   return !v.IsNull() && !JoinKeyUnmatchable(v) && v.type == key_type &&
-         (v.type == ValueType::kDate ||
+         (v.type == ValueType::kDate || v.type == ValueType::kTime ||
+          v.type == ValueType::kTimestamp || v.type == ValueType::kDatetime ||
           (v.type == ValueType::kInt64 && !v.IsUnsigned()));
 }
 

@@ -44,6 +44,11 @@ std::string KeyString(const Value& value) {
     return "\x01NULL";
   }
   const Value canonical = relational_detail::CanonicalDistinctValue(value);
+  if (canonical.type == ValueType::kInterval) {
+    const IntervalValue& iv = canonical.AsInterval();
+    return "\x01I:" + std::to_string(iv.months) + "/" +
+           std::to_string(iv.days) + "/" + std::to_string(iv.nanos);
+  }
   if (canonical.type == ValueType::kVarChar && canonical.IsInterval()) {
     return "\x01I:" + canonical.AsString();
   }
@@ -66,6 +71,9 @@ const Index* FindFastUniqueIndex(const Table& target, const Transaction& txn,
     }
     const Column& col = target_schema.GetColumn(offset);
     return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
+           col.Type() == ValueType::kTimestamp ||
+           col.Type() == ValueType::kDatetime ||
+           col.Type() == ValueType::kTime ||
            (col.Type() == ValueType::kVarChar && !col.IsInterval() &&
             col.GetCollation() == 0);
   });
@@ -326,6 +334,18 @@ Status CoerceColumnValue(const Column& col, Value* val) {
       return StatusError(StatusCode::kInvalidArgument, std::move(msg));
     }
     *val = parsed.MoveValue();
+  } else if (!val->IsNull() && col.Type() == ValueType::kInterval &&
+             val->type == ValueType::kVarChar) {
+    StatusOr<IntervalValue> parsed =
+        IntervalValue::TryParse(val->value.varchar_value);
+    if (!parsed.HasValue()) {
+      std::string msg = "invalid INTERVAL value for column " + col.Name().name;
+      if (!parsed.GetStatus().GetMessage().empty()) {
+        msg += ": " + parsed.GetStatus().GetMessage();
+      }
+      return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+    }
+    *val = Value::Interval(parsed.MoveValue());
   }
   RETURN_IF_FAIL(col.ValidateAndCoerceValue(val));
   return !val->IsNull() && val->type != col.Type()

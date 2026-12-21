@@ -38,16 +38,20 @@
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/foreign_key.hpp"
 #include "executor/full_scan.hpp"
+#include "executor/index_only_scan.hpp"
 #include "executor/index_scan.hpp"
 #include "executor/insert.hpp"
 #include "executor/late_materialization_join.hpp"
 #include "executor/limit.hpp"
+#include "executor/lookup_join.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
 #include "executor/table_sample.hpp"
 #include "executor/unnest.hpp"
+#include "executor/update.hpp"
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -1743,6 +1747,374 @@ TEST(ExecSafetyTest, SelectionToleratesConjunctErrorsAfterFailure) {
   DataChunk err_out;
   EXPECT_EQ(tolerant_sel.NextBatch(&err_out), 1U);
   EXPECT_EQ(tolerant_sel.GetStatus(), Status::kSuccess);
+}
+
+TEST(ExecNativeTemporalTest, ConstantValuesSelectionAndProjection) {
+  const Value ts_pre = Value::Timestamp({-1, 999'999'999, 0});
+  const Value ts_zero = Value::Timestamp({0, 0, 0});
+  const Value ts_one = Value::Timestamp({0, 1, 0});
+  const Value dt_pre = Value::Datetime({-1, 0, 0});
+  const Value dt_hi = Value::Datetime({-1, 999'999'999, 0});
+  const Value tm_min = Value::TimeFromNanos(kTimeMinNanos);
+  const Value tm_mid = Value::TimeFromNanos(3'600'000'000'000LL);
+  const Value tm_max = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value iv_neg = Value::Interval({-2, 5, -123});
+  const Value iv_pos = Value::Interval({1, -3, 456});
+  const Value iv_legacy = Value("0-0 1 0:0:0").WithInterval();
+
+  const std::vector<Row> rows{
+      Row({ts_pre, dt_pre, tm_min, tm_mid, iv_neg, iv_legacy}),
+      Row({ts_zero, dt_hi, tm_mid, tm_mid, iv_pos, iv_legacy}),
+      Row({ts_one, dt_hi, tm_max, tm_min, iv_pos, iv_legacy}),
+      Row({Value(), Value(), Value(), tm_mid, Value(), Value()}),
+  };
+
+  DataChunk const_chunk;
+  ConstantExecutor const_exec(rows);
+  ASSERT_EQ(const_exec.NextBatch(&const_chunk), 4U);
+  EXPECT_EQ(const_chunk.ColumnAt(0).Type(), ValueType::kTimestamp);
+  EXPECT_EQ(const_chunk.ColumnAt(1).Type(), ValueType::kDatetime);
+  EXPECT_EQ(const_chunk.ColumnAt(2).Type(), ValueType::kTime);
+  EXPECT_EQ(const_chunk.ColumnAt(4).Type(), ValueType::kInterval);
+  EXPECT_FALSE(const_chunk.ColumnAt(4).IsHeterogeneous());
+  EXPECT_TRUE(const_chunk.RowAt(0)[4].IsInterval());
+  EXPECT_EQ(const_chunk.RowAt(0)[5].type, ValueType::kVarChar);
+  EXPECT_TRUE(const_chunk.RowAt(0)[5].IsInterval());
+
+  DataChunk val_chunk;
+  ValuesExecutor val_exec(rows);
+  ASSERT_EQ(val_exec.NextBatch(&val_chunk), 4U);
+  EXPECT_EQ(val_chunk.ColumnAt(4).Type(), ValueType::kInterval);
+  EXPECT_FALSE(val_chunk.ColumnAt(4).IsHeterogeneous());
+  EXPECT_EQ(val_chunk.RowAt(0)[5].type, ValueType::kVarChar);
+  EXPECT_TRUE(val_chunk.RowAt(0)[5].IsInterval());
+
+  Column legacy_col("iv_leg", ValueType::kVarChar);
+  legacy_col.SetInterval(true);
+  const Schema schema(
+      "nt",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("t1", ValueType::kTime), Column("t2", ValueType::kTime),
+       Column("iv", ValueType::kInterval), legacy_col});
+
+  Selection sel_time_const(
+      BinaryExpressionExp(ColumnValueExp("t1"),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(tm_mid)),
+      schema, std::make_shared<ValuesExecutor>(rows));
+  DataChunk sel_out;
+  ASSERT_EQ(sel_time_const.NextBatch(&sel_out), 2U);
+  EXPECT_EQ(sel_time_const.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(sel_out.RowAt(0)[2], tm_mid);
+  EXPECT_EQ(sel_out.RowAt(1)[2], tm_max);
+
+  Selection sel_time_col(
+      BinaryExpressionExp(ColumnValueExp("t1"), BinaryOperation::kLessThan,
+                          ColumnValueExp("t2")),
+      schema, std::make_shared<ValuesExecutor>(rows));
+  DataChunk sel_col_out;
+  ASSERT_EQ(sel_time_col.NextBatch(&sel_col_out), 1U);
+  EXPECT_EQ(sel_time_col.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(sel_col_out.RowAt(0)[2], tm_min);
+
+  Selection sel_ts(
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kLessThan,
+                          ConstantValueExp(ts_zero)),
+      schema, std::make_shared<ValuesExecutor>(rows));
+  DataChunk sel_ts_out;
+  ASSERT_EQ(sel_ts.NextBatch(&sel_ts_out), 1U);
+  EXPECT_EQ(sel_ts.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(sel_ts_out.RowAt(0)[0], ts_pre);
+
+  // Repeated subexpressions with same seconds and distinct nanos must not
+  // collide under Projection CSE; native kInterval columns stay safe.
+  const Expression eq_zero =
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kEquals,
+                          ConstantValueExp(ts_zero));
+  const Expression eq_one = BinaryExpressionExp(
+      ColumnValueExp("ts"), BinaryOperation::kEquals, ConstantValueExp(ts_one));
+  const Expression eq_tm = BinaryExpressionExp(
+      ColumnValueExp("t1"), BinaryOperation::kEquals, ConstantValueExp(tm_max));
+  const Expression eq_dt = BinaryExpressionExp(
+      ColumnValueExp("dt"), BinaryOperation::kEquals, ConstantValueExp(dt_pre));
+  const Expression eq_iv = BinaryExpressionExp(
+      ColumnValueExp("iv"), BinaryOperation::kEquals, ConstantValueExp(iv_neg));
+  Projection proj(
+      {NamedExpression("z1", eq_zero), NamedExpression("z2", eq_zero),
+       NamedExpression("o1", eq_one), NamedExpression("t1_eq", eq_tm),
+       NamedExpression("t2_eq", eq_tm), NamedExpression("d1_eq", eq_dt),
+       NamedExpression("d2_eq", eq_dt), NamedExpression("i1_eq", eq_iv),
+       NamedExpression("i2_eq", eq_iv)},
+      schema, std::make_shared<ValuesExecutor>(rows));
+  DataChunk proj_out;
+  ASSERT_EQ(proj.NextBatch(&proj_out), 4U);
+  EXPECT_EQ(proj.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(proj_out.RowAt(1)[0], Value(int64_t{1}));
+  EXPECT_EQ(proj_out.RowAt(1)[1], Value(int64_t{1}));
+  EXPECT_EQ(proj_out.RowAt(1)[2], Value(int64_t{0}));
+  EXPECT_EQ(proj_out.RowAt(2)[0], Value(int64_t{0}));
+  EXPECT_EQ(proj_out.RowAt(2)[2], Value(int64_t{1}));
+  EXPECT_EQ(proj_out.RowAt(2)[3], Value(int64_t{1}));
+  EXPECT_EQ(proj_out.RowAt(0)[5], Value(int64_t{1}));
+  EXPECT_EQ(proj_out.RowAt(0)[7], Value(int64_t{1}));
+  EXPECT_EQ(proj_out.RowAt(1)[8], Value(int64_t{0}));
+  EXPECT_TRUE(proj_out.RowAt(3)[0].IsNull());
+  EXPECT_TRUE(proj_out.RowAt(3)[7].IsNull());
+}
+
+TEST(ExecNativeTemporalTest, ForeignKeyScansLookupJoinAndDml) {
+  const Value ts0 = Value::Timestamp({-1, 0, 0});
+  const Value ts1 = Value::Timestamp({-1, 999'999'999, 0});
+  const Value ts2 = Value::Timestamp({10, 0, 0});
+  const Value dt0 = Value::Datetime({-1, 0, 0});
+  const Value dt1 = Value::Datetime({-1, 999'999'999, 0});
+  const Value tm0 = Value::TimeFromNanos(kTimeMinNanos);
+  const Value tm1 = Value::TimeFromNanos(1'000'000'000LL);
+  const Value tm2 = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value iv0 = Value::Interval({-1, 2, -3});
+  const Value iv1 = Value::Interval({0, 1, 0});
+  const Value iv_leg = Value("0-0 1 0:0:0").WithInterval();
+
+  const std::unordered_set<std::string> fk_keys{
+      ForeignKeyString(ts0),   ForeignKeyString(ts1), ForeignKeyString(dt0),
+      ForeignKeyString(dt1),   ForeignKeyString(tm0), ForeignKeyString(tm1),
+      ForeignKeyString(tm2),   ForeignKeyString(iv0), ForeignKeyString(iv1),
+      ForeignKeyString(iv_leg)};
+  EXPECT_EQ(fk_keys.size(), 10U);
+
+  const std::string db_name = "exec_nt_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const Schema t_schema(
+      "nt_tbl",
+      {Column("id", ValueType::kInt64), Column("ts", ValueType::kTimestamp),
+       Column("dt", ValueType::kDatetime), Column("tm", ValueType::kTime),
+       Column("iv", ValueType::kInterval)});
+  {
+    TransactionContext setup = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(setup, t_schema));
+    // Keep table-stored kInterval cells NULL here so this test passes
+    // standalone before B.2b-1 updates table/table.cpp's IsInterval() check.
+    ASSERT_SUCCESS(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{1}), ts0, dt0, tm0, Value()}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{2}), ts1, dt1, tm1, Value()}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(setup.txn_, Row({Value(int64_t{3}), ts2, dt1, tm2, Value()}))
+            .GetStatus());
+    ASSERT_SUCCESS(tbl.Insert(setup.txn_, Row({Value(int64_t{4}), Value(),
+                                               Value(), Value(), Value()}))
+                       .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        setup, "nt_tbl", IndexSchema("idx_ts", {1}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(
+        db->CreateIndex(setup, "nt_tbl",
+                        IndexSchema("idx_dt", {2}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        setup, "nt_tbl", IndexSchema("idx_tm", {3}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(
+        db->CreateIndex(setup, "nt_tbl",
+                        IndexSchema("idx_iv", {4}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+
+  auto drain = [](ExecutorBase& ex) {
+    std::vector<Row> out;
+    DataChunk chunk;
+    while (ex.NextBatch(&chunk) > 0) {
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        out.push_back(chunk.RowAt(i));
+      }
+      chunk.Reset();
+    }
+    return out;
+  };
+
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "nt_tbl"));
+
+  // Index-backed FK lookups for kTimestamp/kDatetime/kTime; materialized for
+  // kInterval.
+  for (const auto& [col, hit, miss] :
+       std::vector<std::tuple<size_t, Value, Value>>{
+           {1, ts1, Value::Timestamp({99, 0, 0})},
+           {2, dt0, Value::Datetime({99, 0, 0})},
+           {3, tm2, Value::TimeFromNanos(42)}}) {
+    ASSIGN_OR_ASSERT_FAIL(
+        ForeignKeyCounts, fk,
+        BuildForeignKeyLookup(tbl, ctx.txn_, col, /*allow_index_lookup=*/true));
+    EXPECT_TRUE(fk.IndexBacked());
+    ASSIGN_OR_ASSERT_FAIL(bool, has_hit, fk.Contains(hit));
+    ASSIGN_OR_ASSERT_FAIL(bool, has_miss, fk.Contains(miss));
+    ASSIGN_OR_ASSERT_FAIL(bool, has_null, fk.Contains(Value()));
+    EXPECT_TRUE(has_hit);
+    EXPECT_FALSE(has_miss);
+    EXPECT_FALSE(has_null);
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      ForeignKeyCounts, fk_iv,
+      BuildForeignKeyLookup(tbl, ctx.txn_, 4, /*allow_index_lookup=*/true));
+  EXPECT_FALSE(fk_iv.IndexBacked());
+  ASSERT_SUCCESS(fk_iv.IncrementKey(iv0));
+  ASSERT_SUCCESS(fk_iv.IncrementKey(iv1));
+  ASSIGN_OR_ASSERT_FAIL(bool, has_iv0, fk_iv.Contains(iv0));
+  ASSIGN_OR_ASSERT_FAIL(bool, has_iv_leg, fk_iv.Contains(iv_leg));
+  ASSIGN_OR_ASSERT_FAIL(bool, has_iv_miss,
+                        fk_iv.Contains(Value::Interval({9, 0, 0})));
+  EXPECT_TRUE(has_iv0);
+  EXPECT_FALSE(has_iv_leg);
+  EXPECT_FALSE(has_iv_miss);
+  ASSERT_SUCCESS(fk_iv.DecrementKey(iv0));
+  ASSIGN_OR_ASSERT_FAIL(bool, has_iv0_after, fk_iv.Contains(iv0));
+  EXPECT_FALSE(has_iv0_after);
+
+  // FullScan reads all 4 native types cleanly.
+  {
+    FullScan fs(ctx.txn_, tbl);
+    EXPECT_EQ(drain(fs).size(), 4U);
+    EXPECT_EQ(fs.GetStatus(), Status::kSuccess);
+  }
+
+  // IndexScan on kTime with residual compare (must not drop rows via
+  // TryPeekInteger) and with single-column + composite runtime filters.
+  // Scope each reader so its IndexReadGuard releases before DML below.
+  const Index& idx_ts = tbl.GetIndex(0);
+  const Index& idx_tm = tbl.GetIndex(2);
+  {
+    const Expression tm_ge = BinaryExpressionExp(
+        ColumnValueExp("tm"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(tm1));
+    IndexScan is_pred(ctx.txn_, tbl, idx_tm, tm0, tm2, true, tm_ge, t_schema);
+    const auto pred_rows = drain(is_pred);
+    EXPECT_EQ(is_pred.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(pred_rows.size(), 2U);
+    EXPECT_EQ(pred_rows[0][3], tm1);
+    EXPECT_EQ(pred_rows[1][3], tm2);
+  }
+
+  auto rf_tm = RuntimeFilterBuilder::FromKeys({tm1.value.int_value});
+  {
+    IndexScan is_rf(ctx.txn_, tbl, idx_tm, tm0, tm2, true, nullptr, t_schema);
+    ASSERT_TRUE(is_rf.AttachRuntimeFilter(rf_tm, 3, ValueType::kTime));
+    EXPECT_FALSE(is_rf.AttachRuntimeFilter(rf_tm, 3, ValueType::kInt64));
+    const auto rf_rows = drain(is_rf);
+    ASSERT_EQ(rf_rows.size(), 1U);
+    EXPECT_EQ(rf_rows[0][0], Value(int64_t{2}));
+  }
+
+  {
+    std::string comp_key;
+    AppendTupleKeyInt64(&comp_key, 3);
+    AppendTupleKeyInt64(&comp_key, tm2.value.int_value);
+    StringRuntimeFilterBuilder srf(/*case_insensitive=*/false);
+    srf.Observe(comp_key);
+    auto comp_rf = srf.Build();
+    IndexScan is_crf(ctx.txn_, tbl, idx_tm, tm0, tm2, true, nullptr, t_schema);
+    ASSERT_TRUE(is_crf.AttachCompositeRuntimeFilter(
+        comp_rf, {0, 3}, {ValueType::kInt64, ValueType::kTime},
+        {false, false}));
+    const auto crf_rows = drain(is_crf);
+    ASSERT_EQ(crf_rows.size(), 1U);
+    EXPECT_EQ(crf_rows[0][0], Value(int64_t{3}));
+  }
+
+  // IndexOnlyScan on kTime with runtime filter and on kTimestamp.
+  {
+    IndexOnlyScan ios_tm(ctx.txn_, tbl, idx_tm, tm0, tm2, true, nullptr,
+                         t_schema);
+    ASSERT_TRUE(ios_tm.AttachRuntimeFilter(rf_tm, 0, ValueType::kTime));
+    const auto ios_tm_rows = drain(ios_tm);
+    ASSERT_EQ(ios_tm_rows.size(), 1U);
+    EXPECT_EQ(ios_tm_rows[0][0], tm1);
+  }
+
+  {
+    IndexOnlyScan ios_ts(ctx.txn_, tbl, idx_ts, ts0, ts2, true, nullptr,
+                         t_schema);
+    const auto ios_ts_rows = drain(ios_ts);
+    ASSERT_EQ(ios_ts_rows.size(), 3U);
+    EXPECT_EQ(ios_ts_rows[0][0], ts0);
+    EXPECT_EQ(ios_ts_rows[1][0], ts1);
+    EXPECT_EQ(ios_ts_rows[2][0], ts2);
+  }
+
+  // LookupJoin range probe on kTimestamp (pre-1970 negative seconds).
+  {
+    auto left_ts =
+        std::make_shared<ValuesExecutor>(std::vector<Row>{Row({ts0, ts1})});
+    LookupJoin lj(ctx.txn_, left_ts, {0}, tbl, idx_ts, {1},
+                  /*range_position=*/0, BinaryOperation::kGreaterThanEquals,
+                  /*second_range_column=*/1, BinaryOperation::kLessThanEquals);
+    const auto lj_rows = drain(lj);
+    EXPECT_EQ(lj.GetStatus(), Status::kSuccess);
+    ASSERT_EQ(lj_rows.size(), 2U);
+    EXPECT_EQ(lj_rows[0][3], ts0);
+    EXPECT_EQ(lj_rows[1][3], ts1);
+  }
+
+  // Insert ON CONFLICT DO UPDATE on unique kTimestamp key (and invalid
+  // kVarChar -> kInterval coercion), plus kTimestamp PK duplicate checks on
+  // Insert and Update.
+  OnConflictConfig oc;
+  oc.action = OnConflictExecAction::kDoUpdate;
+  oc.target_offsets = {1};
+  oc.updates = {{0, ConstantValueExp(Value(int64_t{99}))},
+                {3, ConstantValueExp(Value::TimeFromNanos(77))}};
+  oc.eval_ctx = &ctx;
+  Insert ins_oc(
+      ctx.txn_, &tbl,
+      std::make_shared<ValuesExecutor>(std::vector<Row>{Row(
+          {Value(int64_t{99}), ts0, dt0, Value::TimeFromNanos(77), Value()})}),
+      InsertExecutionMode::kDefault, /*enforce_primary_key=*/false, {}, -1, {},
+      {}, oc);
+  (void)drain(ins_oc);
+  EXPECT_EQ(ins_oc.GetStatus(), Status::kSuccess);
+
+  OnConflictConfig bad_oc = oc;
+  bad_oc.updates = {{4, ConstantValueExp(Value("not-an-interval"))}};
+  Insert ins_bad(
+      ctx.txn_, &tbl,
+      std::make_shared<ValuesExecutor>(std::vector<Row>{Row(
+          {Value(int64_t{100}), ts0, dt0, Value::TimeFromNanos(78), Value()})}),
+      InsertExecutionMode::kDefault, /*enforce_primary_key=*/false, {}, -1, {},
+      {}, bad_oc);
+  (void)drain(ins_bad);
+  EXPECT_EQ(ins_bad.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(ins_bad.GetStatus().GetMessage().find(
+                "invalid INTERVAL value for column iv"),
+            std::string::npos)
+      << ins_bad.GetStatus().GetMessage();
+
+  const Schema ts_schema("ts_pk", {Column("k", ValueType::kTimestamp,
+                                          Constraint(Constraint::kPrimaryKey)),
+                                   Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, ts_tbl, db->CreateTable(ctx, ts_schema));
+  Insert ins_ts1(
+      ctx.txn_, &ts_tbl,
+      std::make_shared<ValuesExecutor>(std::vector<Row>{
+          Row({ts0, Value(int64_t{1})}), Row({ts1, Value(int64_t{2})})}),
+      InsertExecutionMode::kDefault, /*enforce_primary_key=*/true, {}, -1);
+  (void)drain(ins_ts1);
+  ASSERT_EQ(ins_ts1.GetStatus(), Status::kSuccess);
+
+  Insert ins_ts_dup(ctx.txn_, &ts_tbl,
+                    std::make_shared<ValuesExecutor>(
+                        std::vector<Row>{Row({ts0, Value(int64_t{3})})}),
+                    InsertExecutionMode::kDefault, /*enforce_primary_key=*/true,
+                    {}, -1);
+  (void)drain(ins_ts_dup);
+  EXPECT_NE(ins_ts_dup.GetStatus(), Status::kSuccess);
+
+  auto upd_src = std::make_shared<Projection>(
+      std::vector<NamedExpression>{NamedExpression("k", ConstantValueExp(ts0)),
+                                   NamedExpression("v", ColumnValueExp("v"))},
+      ts_schema, std::make_shared<FullScan>(ctx.txn_, ts_tbl));
+  Update upd_dup(ctx.txn_, &ts_tbl, std::move(upd_src), -1,
+                 /*enforce_primary_key=*/true);
+  (void)drain(upd_dup);
+  EXPECT_NE(upd_dup.GetStatus(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

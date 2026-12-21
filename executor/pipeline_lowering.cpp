@@ -280,7 +280,7 @@ void RecordSingleLeafOrigin(const LambOp& ins, SrcPtr src,
     const auto& col = out->schema.GetColumn(i);
     if (!col.IsUnsigned() &&
         (col.Type() == VT::kInt64 || col.Type() == VT::kDate ||
-         col.Type() == VT::kVarChar))
+         col.Type() == VT::kTime || col.Type() == VT::kVarChar))
       origin[i].push_back({src, i, col.Type()});
   }
 }
@@ -2149,7 +2149,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           const slot_t bslot = bcols[0];
           if (bslot < borig.size() && borig[bslot].size() == 1) {
             const auto& leaf = borig[bslot].front();
-            if (leaf.type == VT::kInt64 || leaf.type == VT::kDate) {
+            if (leaf.type == VT::kInt64 || leaf.type == VT::kDate ||
+                leaf.type == VT::kTime) {
               join_ctx->spec.semi_build_rf_target = leaf.source;
               join_ctx->spec.semi_build_rf_col = leaf.column;
               join_ctx->spec.semi_build_rf_type = leaf.type;

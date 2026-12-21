@@ -56,7 +56,8 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
         return false;
       }
       const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      if (col.IsUnsigned() || col.IsInterval()) {
+      if (col.IsUnsigned() || col.Type() == ValueType::kInterval ||
+          col.IsInterval()) {
         return false;
       }
       *encoder << static_cast<uint64_t>(offset)
@@ -80,7 +81,13 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
       switch (val.type) {
         case ValueType::kInt64:
         case ValueType::kDate:
+        case ValueType::kTime:
           *encoder << val.value.int_value;
+          return true;
+        case ValueType::kTimestamp:
+        case ValueType::kDatetime:
+          *encoder << val.value.timestamp_value.seconds
+                   << static_cast<uint32_t>(val.value.timestamp_value.nanos);
           return true;
         case ValueType::kDouble:
           *encoder << std::bit_cast<uint64_t>(val.value.double_value);

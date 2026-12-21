@@ -235,7 +235,8 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       if ((*right)->Type() == TypeTag::kConstantValue) {
         const Value& v = (*right)->AsConstantValue().GetValue();
         if (v.type == ct) {
-          if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
+          if ((ct == ValueType::kInt64 || ct == ValueType::kDate ||
+               ct == ValueType::kTime) &&
               !v.IsUnsigned() && !lm.IsUnsigned()) {
             simd_filter_.kind = SimdFilterKind::kInt64Const;
             simd_filter_.int_constant = v.value.int_value;
@@ -258,7 +259,8 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
           const auto ridx = static_cast<size_t>(roff);
           const Column& rm = schema_.GetColumn(ridx);
           simd_filter_.rhs_column = ridx;
-          if ((ct == ValueType::kInt64 || ct == ValueType::kDate) &&
+          if ((ct == ValueType::kInt64 || ct == ValueType::kDate ||
+               ct == ValueType::kTime) &&
               !lm.IsUnsigned() && !rm.IsUnsigned()) {
             simd_filter_.kind = SimdFilterKind::kInt64ColCol;
           } else if (ct == ValueType::kDouble) {

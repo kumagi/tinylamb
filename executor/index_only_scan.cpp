@@ -166,7 +166,8 @@ bool IndexOnlyScan::AttachRuntimeFilter(
         VarcharRuntimeFilterEntry{.group = group, .output_col = column});
   } else {
     if (cdef.IsUnsigned() ||
-        (declared != ValueType::kInt64 && declared != ValueType::kDate) ||
+        (declared != ValueType::kInt64 && declared != ValueType::kDate &&
+         declared != ValueType::kTime) ||
         (type != ValueType::kNull && declared != type) ||
         runtime_filters_.size() >= 8) {
       return false;

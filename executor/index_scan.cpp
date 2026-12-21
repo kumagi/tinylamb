@@ -374,7 +374,8 @@ bool IndexScan::AttachRuntimeFilter(
     varchar_runtime_filters_.push_back(
         VarcharRuntimeFilterEntry{.group = group, .output_col = column});
   } else {
-    if ((declared != ValueType::kInt64 && declared != ValueType::kDate) ||
+    if ((declared != ValueType::kInt64 && declared != ValueType::kDate &&
+         declared != ValueType::kTime) ||
         (type != ValueType::kNull && declared != type) ||
         runtime_filters_.size() >= 8) {
       return false;
@@ -413,6 +414,7 @@ bool IndexScan::AttachCompositeRuntimeFilter(
     const Column& cdef = schema_.GetColumn(*tcol_opt);
     if (cdef.IsUnsigned() ||
         (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
+         cdef.Type() != ValueType::kTime &&
          cdef.Type() != ValueType::kVarChar) ||
         (types[i] != ValueType::kNull && types[i] != cdef.Type())) {
       return false;
@@ -543,7 +545,8 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
             break;
           }
           const Value& v = dst[oc];
-          if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+          if (v.type == ValueType::kInt64 || v.type == ValueType::kDate ||
+              v.type == ValueType::kTime) {
             AppendTupleKeyInt64(&tuple_buf, v.value.int_value);
           } else if (v.type == ValueType::kVarChar) {
             AppendTupleKeyString(&tuple_buf, v.value.varchar_value,

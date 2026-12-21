@@ -63,7 +63,9 @@ TransactionManager::IndexReadGuard AcquireReadGuard(
 }  // namespace
 
 bool LateMaterializationJoin::SupportsKeyType(ValueType type) {
-  return type == ValueType::kInt64 || type == ValueType::kDate;
+  return type == ValueType::kInt64 || type == ValueType::kDate ||
+         type == ValueType::kTime || type == ValueType::kTimestamp ||
+         type == ValueType::kDatetime;
 }
 
 LateMaterializationJoin::LateMaterializationJoin(
@@ -170,7 +172,8 @@ bool LateMaterializationJoin::InitializeAndValidate() {
     const Column& icol = rschema.GetColumn(right_index_->sc_.key_[i]);
     if (!SupportsKeyType(icol.Type()) || icol.IsUnsigned()) {
       return reject(
-          "late materialization supports only signed INT64/DATE keys");
+          "late materialization supports only signed "
+          "INT64/DATE/TIME/TIMESTAMP/DATETIME keys");
     }
   }
   if (unique_winner_ &&
@@ -311,11 +314,10 @@ bool LateMaterializationJoin::LoadEquiCandidates(const Row& left_row) {
       right_iterator_.reset();
       return true;
     }
-    if ((value.type != ValueType::kInt64 && value.type != ValueType::kDate) ||
-        value.IsUnsigned()) {
-      return FailWith(StatusError(
-          StatusCode::kInvalidArgument,
-          "late materialization supports only signed INT64/DATE keys"));
+    if (!SupportsKeyType(value.type) || value.IsUnsigned()) {
+      return FailWith(StatusError(StatusCode::kInvalidArgument,
+                                  "late materialization supports only signed "
+                                  "INT64/DATE/TIME/TIMESTAMP/DATETIME keys"));
     }
   }
   right_iterator_ = std::make_unique<IndexScanIterator>(

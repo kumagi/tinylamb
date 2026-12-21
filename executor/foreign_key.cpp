@@ -182,10 +182,12 @@ const Index* FindParentLookupIndex(const Table& parent, const Transaction& txn,
     return nullptr;
   }
   const Column& col = schema.GetColumn(parent_offset);
-  const bool simple_type = col.Type() == ValueType::kInt64 ||
-                           col.Type() == ValueType::kDate ||
-                           (col.Type() == ValueType::kVarChar &&
-                            !col.IsInterval() && col.GetCollation() == 0);
+  const bool simple_type =
+      col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
+      col.Type() == ValueType::kTimestamp ||
+      col.Type() == ValueType::kDatetime || col.Type() == ValueType::kTime ||
+      (col.Type() == ValueType::kVarChar && !col.IsInterval() &&
+       col.GetCollation() == 0);
   if (!simple_type) {
     return nullptr;
   }
@@ -226,6 +228,24 @@ Status ReserveOrFail(ProcessMemoryCharge* charge, size_t bytes) {
 
 std::string ForeignKeyString(const Value& value) {
   Value canonical = relational_detail::CanonicalDistinctValue(value);
+  if (canonical.type == ValueType::kInterval) {
+    const IntervalValue& iv = canonical.AsInterval();
+    std::string encoded(1, static_cast<char>(canonical.type));
+    encoded.push_back('\x01');
+    encoded += std::to_string(iv.months) + "/" + std::to_string(iv.days) + "/" +
+               std::to_string(iv.nanos);
+    return encoded;
+  }
+  if (canonical.type == ValueType::kTimestamp ||
+      canonical.type == ValueType::kDatetime) {
+    const TimestampValue& ts = canonical.value.timestamp_value;
+    return std::string(1, static_cast<char>(canonical.type)) +
+           std::to_string(ts.seconds) + "/" + std::to_string(ts.nanos);
+  }
+  if (canonical.type == ValueType::kTime) {
+    return std::string(1, static_cast<char>(canonical.type)) +
+           std::to_string(canonical.value.int_value);
+  }
   if (canonical.type == ValueType::kVarChar) {
     std::string encoded(1, static_cast<char>(canonical.type));
     if (canonical.IsInterval()) {

@@ -31,6 +31,11 @@ std::string UpdateKeyString(const Value& value) {
     return "\x01NULL";
   }
   const Value canonical = relational_detail::CanonicalDistinctValue(value);
+  if (canonical.type == ValueType::kInterval) {
+    const IntervalValue& iv = canonical.AsInterval();
+    return "\x01I:" + std::to_string(iv.months) + "/" +
+           std::to_string(iv.days) + "/" + std::to_string(iv.nanos);
+  }
   if (canonical.type == ValueType::kVarChar && canonical.IsInterval()) {
     return "\x01I:" + canonical.AsString();
   }

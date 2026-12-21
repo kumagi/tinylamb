@@ -188,6 +188,10 @@ class LateMaterializationJoinTest : public ::testing::Test {
 TEST(LateMaterializationJoinTypeTest, OnlySignedIntegerLikeKeysAreSupported) {
   EXPECT_TRUE(LateMaterializationJoin::SupportsKeyType(ValueType::kInt64));
   EXPECT_TRUE(LateMaterializationJoin::SupportsKeyType(ValueType::kDate));
+  EXPECT_TRUE(LateMaterializationJoin::SupportsKeyType(ValueType::kTime));
+  EXPECT_TRUE(LateMaterializationJoin::SupportsKeyType(ValueType::kTimestamp));
+  EXPECT_TRUE(LateMaterializationJoin::SupportsKeyType(ValueType::kDatetime));
+  EXPECT_FALSE(LateMaterializationJoin::SupportsKeyType(ValueType::kInterval));
   EXPECT_FALSE(LateMaterializationJoin::SupportsKeyType(ValueType::kDouble));
   EXPECT_FALSE(LateMaterializationJoin::SupportsKeyType(ValueType::kVarChar));
   EXPECT_FALSE(LateMaterializationJoin::SupportsKeyType(ValueType::kArray));
@@ -431,6 +435,72 @@ TEST_F(LateMaterializationJoinTest, FactoryEmitsLateMaterializationJoin) {
       << pipeline.str();
   EXPECT_EQ(Drain(executor.get()).size(), 5U);
   EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
+}
+
+TEST(LateMaterializationJoinTypeTest, NativeTemporalEquiKeysJoin) {
+  const std::string db_name = "lmj_nt_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const struct Case {
+    const char* name;
+    ValueType type;
+    Value k0;
+    Value k1;
+    Value miss;
+  } cases[] = {
+      {"tm", ValueType::kTime, Value::TimeFromNanos(kTimeMinNanos),
+       Value::TimeFromNanos(kTimeMaxNanos), Value::TimeFromNanos(12345)},
+      {"ts", ValueType::kTimestamp, Value::Timestamp({-1, 999'999'999, 0}),
+       Value::Timestamp({0, 0, 0}), Value::Timestamp({-1, 0, 0})},
+      {"dt", ValueType::kDatetime, Value::Datetime({-1, 0, 0}),
+       Value::Datetime({-1, 999'999'999, 0}), Value::Datetime({1, 0, 0})},
+  };
+
+  for (const Case& c : cases) {
+    const std::string lname = std::string("L_") + c.name;
+    const std::string rname = std::string("R_") + c.name;
+    const Schema lsc(lname,
+                     {Column("k", c.type), Column("lv", ValueType::kInt64)});
+    const Schema rsc(rname,
+                     {Column("k", c.type), Column("rv", ValueType::kInt64)});
+    {
+      TransactionContext setup = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, lt, db->CreateTable(setup, lsc));
+      ASSIGN_OR_ASSERT_FAIL(Table, rt, db->CreateTable(setup, rsc));
+      ASSERT_SUCCESS(
+          lt.Insert(setup.txn_, Row({c.k0, Value(int64_t{1})})).GetStatus());
+      ASSERT_SUCCESS(
+          lt.Insert(setup.txn_, Row({c.miss, Value(int64_t{2})})).GetStatus());
+      ASSERT_SUCCESS(
+          lt.Insert(setup.txn_, Row({Value(), Value(int64_t{3})})).GetStatus());
+      ASSERT_SUCCESS(
+          lt.Insert(setup.txn_, Row({c.k1, Value(int64_t{4})})).GetStatus());
+      ASSERT_SUCCESS(
+          rt.Insert(setup.txn_, Row({c.k0, Value(int64_t{10})})).GetStatus());
+      ASSERT_SUCCESS(
+          rt.Insert(setup.txn_, Row({c.k1, Value(int64_t{40})})).GetStatus());
+      ASSERT_SUCCESS(db->CreateIndex(setup, rname,
+                                     IndexSchema(std::string("idx_") + c.name,
+                                                 {0}, {}, IndexMode::kUnique)));
+      ASSERT_SUCCESS(setup.txn_.PreCommit());
+    }
+
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, lt, db->GetTable(ctx, lname));
+    ASSIGN_OR_ASSERT_FAIL(Table, rt, db->GetTable(ctx, rname));
+    LateMaterializationJoin join(ctx.txn_,
+                                 std::make_shared<FullScan>(ctx.txn_, lt), {0},
+                                 rt, rt.GetIndex(0), {0}, lsc + rsc, nullptr,
+                                 /*unique_winner=*/true, {0, 1});
+    const std::vector<Row> rows = Drain(&join);
+
+    EXPECT_EQ(join.GetStatus(), Status::kSuccess) << c.name;
+    ASSERT_EQ(rows.size(), 2U) << c.name;
+    EXPECT_EQ(rows[0],
+              (Row({c.k0, Value(int64_t{1}), c.k0, Value(int64_t{10})})));
+    EXPECT_EQ(rows[1],
+              (Row({c.k1, Value(int64_t{4}), c.k1, Value(int64_t{40})})));
+  }
 }
 
 }  // namespace
