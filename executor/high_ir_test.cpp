@@ -13661,5 +13661,190 @@ TEST(HighProgramTest, MergeAndBandJoinOrderHoldsUnderForcedSpillAndRebind) {
   }
   ASSERT_SUCCESS(ctx.Abort());
 }
+
+TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Expression e0 = BinaryExpressionExp(
+      ColumnValueExp("t.x"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const Expression e1 =
+      BinaryExpressionExp(ColumnValueExp("t.y"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(2)));
+  const std::vector<NamedExpression> cols{{"a", e0}, {"b", e1}};
+  auto stage = std::make_shared<LambProjectionStage>();
+  auto i0 = LambProjectionStage::Match(0, e0, schema);
+  auto i1 = LambProjectionStage::Match(1, e1, schema);
+  ASSERT_TRUE(i0 && i1);
+  stage->items = {*i0, *i1};
+
+  DataChunk input(schema, 4);
+  for (int64_t i = 0; i < 4; ++i) input.Append(Row({Value(i), Value(i + 10)}));
+  DataChunk out;
+  bool exhausted = false;
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{4} << 20, 0, 0, false);
+  const ScopeExit restore([&] {
+    budget.ApplyConfigForTest(ProcessMemoryBudget::ComputeConfigFromEnv(),
+                              true);
+  });
+  QueryMemoryCoordinator coord(&budget);
+  constexpr size_t kGrant = size_t{2} << 20;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(kGrant, kGrant, 50));
+  PipelineContext ctx(nullptr, std::move(grant), 1);
+
+  ProjectOp op(cols, schema, {}, stage);
+  ASSERT_SUCCESS(op.Open(&ctx));
+  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  const size_t first_used = ctx.grant.UsedBytes();
+  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
+  if (jit) EXPECT_GT(first_used, 0U);
+
+  // Subsequent batches reuse the same reservation without growing UsedBytes.
+  for (int iter = 0; iter < 3; ++iter) {
+    ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+    EXPECT_EQ(ctx.grant.UsedBytes(), first_used);
+    ASSERT_EQ(out.Size(), 4U);
+    EXPECT_EQ(out.RowAt(3), Row({Value(int64_t{4}), Value(int64_t{26})}));
+  }
+
+  // Memory pressure (SpillRequested) drops the resident scratch cleanly.
+  ASSERT_GT(budget.SoftLimit(), budget.TotalUsed());
+  const size_t rest = budget.SoftLimit() - budget.TotalUsed();
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, peer,
+                        coord.AcquireGrant(rest, rest, 50));
+  Status failure;
+  ASSERT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
+                                            &failure));
+  ASSERT_TRUE(ctx.grant.SpillRequested());
+  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  EXPECT_EQ(out.RowAt(2), Row({Value(int64_t{3}), Value(int64_t{24})}));
+  peer.ReleaseGrant();
+  (void)ctx.grant.ReleaseUnusedGrantForReclaim();
+  ASSERT_FALSE(ctx.grant.SpillRequested());
+
+  // Re-acquires after pressure subsides and releases on explicit
+  // ReleaseScratch.
+  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  if (jit) EXPECT_EQ(ctx.grant.UsedBytes(), first_used);
+  op.ReleaseScratch();
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+  // Switching to a second grant releases the first grant's reservation.
+  ASSERT_SUCCESS(op.Process(&ctx, input, &out, &exhausted));
+  QueryMemoryCoordinator local_coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, other_grant,
+                        local_coord.AcquireGrant(size_t{1} << 20));
+  PipelineContext other_ctx(nullptr, std::move(other_grant), 1);
+  ASSERT_SUCCESS(op.Process(&other_ctx, input, &out, &exhausted));
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  op.ReleaseScratch();
+  EXPECT_EQ(other_ctx.grant.UsedBytes(), 0U);
+
+  // OocGroupAggSink reuses ChildBatch scratch across Consume calls and drops
+  // it on OnSpillRequested / Combine / Finalize.
+  const Schema agg_out(
+      "o", {Column("s0", ValueType::kInt64), Column("s1", ValueType::kInt64)});
+  std::vector<Expression> aggs{
+      std::make_shared<AggregateExpression>(AggregationType::kSum, e0),
+      std::make_shared<AggregateExpression>(AggregationType::kSum, e1),
+  };
+  auto bindings = std::make_shared<StateBindings>();
+  bindings->Define(&aggs[0]->AsAggregateExpression(), schema, std::nullopt);
+  bindings->Define(&aggs[1]->AsAggregateExpression(), schema, std::nullopt);
+  bindings->Seal();
+  OocGroupAggSink sink(schema, {}, std::move(aggs), agg_out, "ScratchAgg");
+  const std::array<LambProjectionStage::Item, 2> children{*i0, *i1};
+  sink.BindReduction(HighRows{0},
+                     HighMultiplicity{0, HighMultiplicity::Use::kEvaluatedRuns},
+                     std::move(bindings), children);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, agg_grant,
+                        local_coord.AcquireGrant(size_t{1} << 20));
+  PipelineContext agg_ctx(nullptr, std::move(agg_grant), 1);
+  ASSERT_SUCCESS(sink.Init(&agg_ctx, 1));
+  ASSERT_SUCCESS(sink.Consume(&agg_ctx, 0, input));
+  const size_t agg_used = agg_ctx.grant.UsedBytes();
+  ASSERT_SUCCESS(sink.Consume(&agg_ctx, 0, input));
+  EXPECT_EQ(agg_ctx.grant.UsedBytes(), agg_used);
+  ASSERT_SUCCESS(sink.OnSpillRequested(&agg_ctx));
+  const size_t after_spill = agg_ctx.grant.UsedBytes();
+  if (BytecodeEnabled()) EXPECT_LT(after_spill, agg_used);
+  ASSERT_SUCCESS(sink.Consume(&agg_ctx, 0, input));
+  const size_t after_third = agg_ctx.grant.UsedBytes();
+  if (BytecodeEnabled()) EXPECT_GT(after_third, after_spill);
+  ASSERT_SUCCESS(sink.Combine(&agg_ctx));
+  EXPECT_EQ(agg_ctx.grant.UsedBytes(), after_spill);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&agg_ctx));
+  ASSERT_SUCCESS(src->Open(&agg_ctx));
+  DataChunk res;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextBatch(&agg_ctx, &res, 8));
+  ASSERT_TRUE(got);
+  ASSERT_EQ(res.Size(), 1U);
+  // 3 batches * (sum(1..4)=10, sum(20,22,24,26)=92)
+  EXPECT_EQ(res.RowAt(0), Row({Value(int64_t{30}), Value(int64_t{276})}));
+  src.reset();
+  EXPECT_EQ(agg_ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(HighProgramTest, BindStageInputsBoolCheckUsesZoneMapAndNullBitmap) {
+  Column bcol("b", ValueType::kInt64);
+  bcol.SetBool(true);
+  const Schema schema("t", {bcol});
+  const Expression expr =
+      FunctionCallExp("nulliferror", {ColumnValueExp("t.b")});
+  auto item = LambProjectionStage::Match(0, expr, schema);
+  ASSERT_TRUE(item);
+  ASSERT_TRUE(item->program.code.front().predicate_result);
+
+  // Valid [0, 1] with populated ZoneMap and all-NULL with populated ZoneMap.
+  DataChunk valid(schema, 4);
+  valid.Append(Row({Value(int64_t{0})}));
+  valid.Append(Row({Value(int64_t{1})}));
+  valid.Append(Row({Value()}));
+  std::vector<LambScalar::Input> views;
+  EXPECT_TRUE(BindStageInputs(valid, *item, views));
+
+  DataChunk all_null(schema, 2);
+  all_null.Append(Row({Value()}));
+  all_null.Append(Row({Value()}));
+  views.clear();
+  EXPECT_TRUE(BindStageInputs(all_null, *item, views));
+
+  // Uninitialized ZoneMap (AdoptColumns(..., false)) with >64 rows, testing
+  // both all-null first word, non-null word, and invalid payload (>1 and -1).
+  auto make_adopted = [&](std::span<const int64_t> vals,
+                          std::span<const uint8_t> nulls) {
+    ColumnVector cv(ValueType::kInt64, vals.size());
+    cv.AppendIntBatch(ValueType::kInt64, false, vals.data(), nulls.data(),
+                      vals.size());
+    std::vector<ColumnVector> cols;
+    cols.push_back(std::move(cv));
+    DataChunk ch;
+    ch.AdoptColumns(std::move(cols), vals.size(), nullptr, false);
+    return ch;
+  };
+  std::vector<int64_t> vals(130, 0);
+  std::vector<uint8_t> nulls(130, 0);
+  for (size_t i = 0; i < 64; ++i) {
+    vals[i] = 42;  // Masked by NULL in word 0.
+    nulls[i] = 1;
+  }
+  vals[65] = 1;
+  vals[129] = 99;  // Masked by NULL in tail word.
+  nulls[129] = 1;
+  views.clear();
+  EXPECT_TRUE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+
+  nulls[129] = 0;  // Now live invalid payload 99.
+  views.clear();
+  EXPECT_FALSE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+
+  vals[129] = -1;  // Negative payload is also invalid for BOOL.
+  views.clear();
+  EXPECT_FALSE(BindStageInputs(make_adopted(vals, nulls), *item, views));
+}
 }  // namespace
 }  // namespace tinylamb

@@ -2481,32 +2481,95 @@ void OocGroupAggSink::BindReduction(
   child_stages_ = std::move(stages);
 }
 
-// Lives for one input chunk, including a possible compact-to-scalar demotion.
-// The kernel has no observable effects. Publish scratch only on full success,
-// otherwise replay each original child at its transition in SQL order.
+// Worker-resident scratch for fused aggregate child stages. Per-chunk state
+// (arena, borrowed descriptors, ready flag) is cleared at the end of every
+// Consume/TryConsumeWeighted call, while the grant-accounted value/null/
+// descriptor buffers stay allocated across chunks until spill/reclaim,
+// Combine, Finalize, re-Init, or destruction.
 struct OocGroupAggSink::ChildBatch {
   QueryMemoryGrant::LocalBatchCache charge;
+  std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> grant_token;
   std::optional<LambStageArena> arena;
-  std::unique_ptr<int64_t[]> values;
-  std::unique_ptr<uint64_t[]> nulls;
-  bool prepared{}, attempted{};
+  std::unique_ptr<int64_t[]> values_buf;
+  std::unique_ptr<uint8_t[]> mask_buf;
+  std::unique_ptr<uint64_t[]> nulls_buf;
+  size_t values_cap{0};
+  size_t nulls_cap{0};
+  std::vector<LambScalar::Input> views;
+  std::vector<LambScalar::Output> outputs;
+  size_t charged_bytes{0};
+  bool prepared{}, attempted{}, ready{}, in_use{};
+
+  [[nodiscard]] bool SameGrant(const QueryMemoryGrant& grant) const noexcept {
+    const auto token = grant.LifetimeToken();
+    return !grant_token.owner_before(token) && !token.owner_before(grant_token);
+  }
+
+  void ReleaseStorage() noexcept {
+    arena.reset();
+    values_buf.reset();
+    mask_buf.reset();
+    nulls_buf.reset();
+    values_cap = 0;
+    nulls_cap = 0;
+    std::vector<LambScalar::Input>().swap(views);
+    std::vector<LambScalar::Output>().swap(outputs);
+    charged_bytes = 0;
+    charge.ReleaseAll();
+    grant_token.reset();
+    ready = false;
+  }
+
+  void Release() noexcept {
+    if (in_use) return;
+    ReleaseStorage();
+    prepared = false;
+    attempted = false;
+  }
+
+  void BeginChunk() noexcept {
+    arena.reset();
+    views.clear();
+    outputs.clear();
+    prepared = false;
+    attempted = false;
+    ready = false;
+    in_use = true;
+  }
+
+  void EndChunk(PipelineContext* ctx) noexcept {
+    arena.reset();
+    views.clear();
+    outputs.clear();
+    prepared = false;
+    attempted = false;
+    ready = false;
+    in_use = false;
+    if (!ctx || ctx->grant.SpillRequested()) ReleaseStorage();
+  }
 
   Status Prepare(PipelineContext* ctx, const DataChunk& input,
                  const Schema& schema, const ChildStages& stages) {
     prepared = true;
+    attempted = false;
+    ready = false;
+    if (!ctx || ctx->grant.SpillRequested()) {
+      ReleaseStorage();
+      return Status::kSuccess;
+    }
     const auto n = input.Size(), width = stages.unique.size();
-    if (!ctx || ctx->grant.SpillRequested() || !n || n > kDefaultVectorSize ||
-        !input.HasLayout(schema) ||
+    if (!n || !width || n > kDefaultVectorSize || !input.HasLayout(schema) ||
         (input.HasSelection() &&
          std::ranges::any_of(input.Selection(), [&](uint32_t r) {
            return r >= input.PhysicalSize();
          })))
       return Status::kSuccess;
     RETURN_IF_FAIL(CheckOocCancel(ctx));
-    const size_t per_output = sizeof(LambScalar::Output) +
-                              n * (sizeof(int64_t) + sizeof(uint8_t)) +
-                              ((n + 63) / 64) * sizeof(uint64_t);
-    if (width > SIZE_MAX / per_output) return Status::kSuccess;
+    const size_t words = (n + 63) / 64;
+    if (width > SIZE_MAX / n || width > SIZE_MAX / words)
+      return Status::kSuccess;
+    const size_t need_vals = width * n;
+    const size_t need_nulls = width * words;
     const Child* dag = stages.dag ? &*stages.dag : nullptr;
     size_t slots = dag ? dag->stage.inputs.size() : 0;
     if (!dag) {
@@ -2516,75 +2579,115 @@ struct OocGroupAggSink::ChildBatch {
         slots += child.stage.inputs.size();
       }
     }
-    size_t bytes = width * per_output;
-    if (slots > (SIZE_MAX - bytes) / sizeof(LambScalar::Input))
+    if (!SameGrant(ctx->grant)) {
+      ReleaseStorage();
+      charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+      grant_token = ctx->grant.LifetimeToken();
+    }
+    const size_t target_vals = std::max(values_cap, need_vals);
+    const size_t target_nulls = std::max(nulls_cap, need_nulls);
+    const size_t target_slots = std::max(views.capacity(), slots);
+    const size_t target_outs = std::max(outputs.capacity(), width);
+    constexpr size_t kValStride = sizeof(int64_t) + sizeof(uint8_t);
+    if (target_vals > SIZE_MAX / kValStride) return Status::kSuccess;
+    size_t target_bytes = target_vals * kValStride;
+    if (target_nulls > (SIZE_MAX - target_bytes) / sizeof(uint64_t))
       return Status::kSuccess;
-    bytes += slots * sizeof(LambScalar::Input);
+    target_bytes += target_nulls * sizeof(uint64_t);
+    if (target_slots > (SIZE_MAX - target_bytes) / sizeof(LambScalar::Input))
+      return Status::kSuccess;
+    target_bytes += target_slots * sizeof(LambScalar::Input);
+    if (target_outs > (SIZE_MAX - target_bytes) / sizeof(LambScalar::Output))
+      return Status::kSuccess;
+    target_bytes += target_outs * sizeof(LambScalar::Output);
+    size_t delta = 0;
+    if (target_bytes > charged_bytes) {
+      delta = target_bytes - charged_bytes;
+      if (!charge.Reserve(delta)) return Status::kSuccess;
+    }
+    QueryMemoryGrant::LocalBatchCache interp_charge;
     if (dag && !stages.kernel) {
       const auto defs = dag->stage.program.code.size();
-      if (defs > (SIZE_MAX - bytes) / sizeof(Value)) return Status::kSuccess;
-      bytes += defs * sizeof(Value);
+      if (defs > SIZE_MAX / sizeof(Value)) {
+        if (delta > 0) charge.Release(delta);
+        return Status::kSuccess;
+      }
+      interp_charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+      if (!interp_charge.Reserve(defs * sizeof(Value))) {
+        if (delta > 0) charge.Release(delta);
+        return Status::kSuccess;
+      }
     }
-    QueryMemoryGrant::LocalBatchCache local(&ctx->grant, 0);
-    if (!local.Reserve(bytes)) return Status::kSuccess;
-    return RunAllocSafe([&]() -> Status {
-      auto bits = std::make_unique_for_overwrite<int64_t[]>(width * n);
-      auto mask = std::make_unique_for_overwrite<uint8_t[]>(width * n);
-      std::vector<LambScalar::Input> views;
-      std::vector<LambScalar::Output> outputs;
-      views.reserve(slots);
-      outputs.reserve(width);
-      for (size_t i = 0; i < width; ++i) {
-        // A multi-root DAG consumes one input and literal frame, but
-        // retains one independent value/null pair per result.
-        const Child* child = !dag ? &stages.unique[i] : i == 0 ? dag : nullptr;
-        const size_t begin = views.size();
-        if (child) {
-          if (!arena && child->stage.program.NeedsArena())
-            arena.emplace(&ctx->grant);
-          if (!BindStageInputs(input, child->stage, views))
-            return Status::kSuccess;
-        }
-        outputs.push_back(
-            {begin == views.size() ? nullptr : views.data() + begin,
-             child ? child->literals.data() : nullptr, bits.get() + i * n,
-             mask.get() + i * n});
-      }
-      size_t count = 0;
-      if (stages.kernel) {
-        attempted = true;
-        count = stages.kernel->RunStage(
-            outputs, input.HasSelection() ? input.Selection().data() : nullptr,
-            n, nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
-      } else if (dag) {
-        const auto status = InterpretNumericRoots(input, *dag, outputs,
-                                                  arena ? &*arena : nullptr);
-        if (BatchExpression::MustAbort(status)) return status;
-        if (status.ok()) count = n;
-      }
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
-      if (arena) RETURN_IF_FAIL(arena->GetStatus());
-      if (count != n) arena.reset();
-      if (count == n) {
-        // Pack once per distinct output, before exposing any lane to a
-        // transition. High bits in the last word must never cross outputs.
-        const size_t words = (n + 63) / 64;
-        auto packed = std::make_unique_for_overwrite<uint64_t[]>(width * words);
-        for (size_t i = 0; i < width; ++i) {
-          for (size_t w = 0; w < words; ++w) {
-            const size_t len = std::min<size_t>(64, n - w * 64);
-            const auto* src = mask.get() + i * n + w * 64;
-            uint64_t word = 0;
-            for (size_t j = 0; j < len; ++j) word |= uint64_t(src[j] != 0) << j;
-            packed[i * words + w] = word;
+    return RunAllocSafeWithRollback(
+        [&]() -> Status {
+          if (need_vals > values_cap) {
+            values_buf = std::make_unique_for_overwrite<int64_t[]>(need_vals);
+            mask_buf = std::make_unique_for_overwrite<uint8_t[]>(need_vals);
+            values_cap = need_vals;
           }
-        }
-        charge = std::move(local);
-        values = std::move(bits);
-        nulls = std::move(packed);
-      }
-      return Status::kSuccess;
-    });
+          if (need_nulls > nulls_cap) {
+            nulls_buf = std::make_unique_for_overwrite<uint64_t[]>(need_nulls);
+            nulls_cap = need_nulls;
+          }
+          views.clear();
+          outputs.clear();
+          views.reserve(slots);
+          outputs.reserve(width);
+          charged_bytes += delta;
+          delta = 0;
+          for (size_t i = 0; i < width; ++i) {
+            // A multi-root DAG consumes one input and literal frame, but
+            // retains one independent value/null pair per result.
+            const Child* child = !dag     ? &stages.unique[i]
+                                 : i == 0 ? dag
+                                          : nullptr;
+            const size_t begin = views.size();
+            if (child) {
+              if (!arena && child->stage.program.NeedsArena())
+                arena.emplace(&ctx->grant);
+              if (!BindStageInputs(input, child->stage, views))
+                return Status::kSuccess;
+            }
+            outputs.push_back(
+                {begin == views.size() ? nullptr : views.data() + begin,
+                 child ? child->literals.data() : nullptr,
+                 values_buf.get() + i * n, mask_buf.get() + i * n});
+          }
+          size_t count = 0;
+          if (stages.kernel) {
+            attempted = true;
+            count = stages.kernel->RunStage(
+                outputs,
+                input.HasSelection() ? input.Selection().data() : nullptr, n,
+                nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
+          } else if (dag) {
+            const auto status = InterpretNumericRoots(
+                input, *dag, outputs, arena ? &*arena : nullptr);
+            if (BatchExpression::MustAbort(status)) return status;
+            if (status.ok()) count = n;
+          }
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+          if (arena) RETURN_IF_FAIL(arena->GetStatus());
+          if (count != n) {
+            arena.reset();
+            return Status::kSuccess;
+          }
+          // Pack once per distinct output, before exposing any lane to a
+          // transition. High bits in the last word must never cross outputs.
+          for (size_t i = 0; i < width; ++i) {
+            for (size_t w = 0; w < words; ++w) {
+              const size_t len = std::min<size_t>(64, n - w * 64);
+              const auto* src = mask_buf.get() + i * n + w * 64;
+              uint64_t word = 0;
+              for (size_t j = 0; j < len; ++j)
+                word |= uint64_t(src[j] != 0) << j;
+              nulls_buf[i * words + w] = word;
+            }
+          }
+          ready = true;
+          return Status::kSuccess;
+        },
+        [&]() { ReleaseStorage(); });
   }
 };
 
@@ -2594,18 +2697,18 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
   if (const auto* stage = ChildStage(i)) {
     if ((child_stages_->kernel || child_stages_->dag) && !batch.prepared) {
       RETURN_IF_FAIL(batch.Prepare(ctx, input, input_schema_, *child_stages_));
-      fused_child_batches_ += child_stages_->fused && batch.values != nullptr;
+      fused_child_batches_ += child_stages_->fused && batch.ready;
     }
     ++lamb_agg_batches_;
     // Preserve the existing per-child counters even for shared results.
     lamb_agg_jit_attempts_ += batch.attempted;
-    if (batch.values) {
+    if (batch.ready) {
       const size_t index = child_stages_->outputs[i], n = input.Size();
       const size_t words = (n + 63) / 64;
       AggregateInputView view{stage->stage.program.code.back().type,
                               n,
-                              {batch.nulls.get() + index * words, words}};
-      const auto* data = batch.values.get() + index * n;
+                              {batch.nulls_buf.get() + index * words, words}};
+      const auto* data = batch.values_buf.get() + index * n;
       if (view.col_type == VT::kDouble)
         view.f64 = data;
       else if (view.col_type == VT::kNumeric)
@@ -4075,6 +4178,7 @@ OocGroupAggSink::OocGroupAggSink(Schema input_schema,
 
 OocGroupAggSink::~OocGroupAggSink() {
   workers_.clear();
+  child_batch_.reset();
   partitioner_.reset();
   compact_.reset();
   agg_table_.reset();
@@ -4233,6 +4337,7 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
 Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
                                          size_t budget_bytes,
                                          bool register_consumer_guard) {
+  child_batch_.reset();
   if (register_consumer_guard) {
     consumer_guard_.emplace(&ctx->grant);
   }
@@ -4491,6 +4596,7 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
     return Status::kSuccess;
   }
   if (all_combinable_) {
+    if (child_batch_) child_batch_->Release();
     if (!group_keys_.empty() && HasPendingGroups()) {
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
@@ -4525,12 +4631,14 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx,
 Status OocGroupAggSink::Combine(PipelineContext* ctx) {
   if (combined_) return Status::kSuccess;
   combined_ = true;
+  if (child_batch_) child_batch_->Release();
   bool any_spilled = false;
   std::vector<size_t> spilled_workers;
   for (size_t wi = 0; wi < workers_.size(); ++wi) {
     if (workers_[wi] == nullptr) {
       continue;
     }
+    if (workers_[wi]->child_batch_) workers_[wi]->child_batch_->Release();
     key_jit_batches_ += workers_[wi]->key_jit_batches_;
     filter_jit_batches_ += workers_[wi]->filter_jit_batches_;
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
@@ -5711,7 +5819,21 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeighted(
     if (!weight) return Status::kInvalidArgument;
     logical += weight;
   }
-  ChildBatch children;
+  ChildBatch local_children;
+  ChildBatch* active_children = &local_children;
+  if (child_stages_ && (child_stages_->kernel || child_stages_->dag)) {
+    if (!child_batch_) {
+      RETURN_IF_FAIL(RunAllocSafe([&] {
+        child_batch_ = std::make_unique<ChildBatch>();
+        return Status::kSuccess;
+      }));
+    }
+    active_children = child_batch_.get();
+  }
+  active_children->BeginChunk();
+  const ScopeExit end_children(
+      [&]() noexcept { active_children->EndChunk(ctx); });
+  ChildBatch& children = *active_children;
   bool handled = false;
   RETURN_IF_FAIL(
       TryConsumeCompactChunk(ctx, input, input.Size(), false,
@@ -5806,7 +5928,22 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   }
   const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
-  ChildBatch children;
+  ChildBatch local_children;
+  ChildBatch* active_children = &local_children;
+  if (all_combinable_ && child_stages_ &&
+      (child_stages_->kernel || child_stages_->dag)) {
+    if (!child_batch_) {
+      RETURN_IF_FAIL(RunAllocSafe([&] {
+        child_batch_ = std::make_unique<ChildBatch>();
+        return Status::kSuccess;
+      }));
+    }
+    active_children = child_batch_.get();
+  }
+  active_children->BeginChunk();
+  const ScopeExit end_children(
+      [&]() noexcept { active_children->EndChunk(ctx); });
+  ChildBatch& children = *active_children;
   if (compact_active_) {
     bool handled = false;
     RETURN_IF_FAIL(TryConsumeCompactChunk(ctx, input, active_rows,
@@ -6317,6 +6454,10 @@ OocGroupAggSink::FinalizeParallelOutRows(
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
+  child_batch_.reset();
+  for (auto& worker : workers_) {
+    if (worker) worker->child_batch_.reset();
+  }
   // Merge scalar workers through the accumulator contract. No group keys
   // exist for a hash merge. Empty input also needs the default result row.
   if (group_keys_.empty()) {

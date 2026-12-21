@@ -664,6 +664,9 @@ class ProjectOp final : public PipelineOperator {
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::span<const uint8_t> last_use = {},
             std::shared_ptr<const LambProjectionStage> stage = {});
+  ~ProjectOp() override;
+  Status Open(PipelineContext* ctx) override;
+  void ReleaseScratch() noexcept override;
   bool PreservesMultiplicity() const noexcept override {
     return compiled_->is_direct;
   }
@@ -732,11 +735,15 @@ class ProjectOp final : public PipelineOperator {
   Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,
                       bool* exhausted, bool* passed) override;
 
+  struct StageScratch;
+
   std::vector<NamedExpression> expressions_;
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledProject> compiled_;
   std::vector<uint32_t> direct_selection_;
   std::unique_ptr<Projection> projection_;
+  std::unique_ptr<StageScratch> stage_scratch_;
+  bool opened_{false};
 };
 
 class RenameOp final : public PipelineOperator {

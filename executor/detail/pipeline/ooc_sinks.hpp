@@ -549,6 +549,7 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
   struct ChildBatch;
+  std::unique_ptr<ChildBatch> child_batch_;
   [[nodiscard]] Status TryConsumeCompactChunk(
       PipelineContext* ctx, const DataChunk& input, size_t active_rows,
       bool use_selection, bool always_spill, bool* handled,

@@ -6,6 +6,7 @@
 #include <bit>
 #include <bitset>
 #include <limits>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -18,6 +19,7 @@
 #endif
 
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
@@ -4243,9 +4245,39 @@ bool BindStageInputs(const DataChunk& input,
       // An untrusted BOOL payload must retain its original value. Let the
       // scalar evaluator apply the consuming operation's checks in order.
       if (inst.predicate_result) {
-        for (size_t row = 0; row < rows; ++row)
-          if (!col.IsNull(row) && static_cast<uint64_t>(view.ints[row]) > 1)
-            return false;
+        const ZoneMap& zone = input.ZoneMapAt(stage.inputs[inst.lhs]);
+        const bool zone_proven =
+            zone.Initialized() &&
+            (zone.ValueCount() == 0 ||
+             (!view.is_unsigned && zone.Minimum() && zone.Maximum() &&
+              zone.Minimum()->type == ValueType::kInt64 &&
+              zone.Maximum()->type == ValueType::kInt64 &&
+              !zone.Minimum()->IsUnsigned() && !zone.Maximum()->IsUnsigned() &&
+              zone.Minimum()->value.int_value >= 0 &&
+              zone.Maximum()->value.int_value <= 1));
+        if (!zone_proven) {
+          uint64_t bits = 0;
+          if (view.null_bitmap == nullptr) {
+            for (size_t row = 0; row < rows; ++row)
+              bits |= static_cast<uint64_t>(view.ints[row]);
+          } else {
+            for (size_t base = 0; base < rows; base += 64) {
+              const uint64_t nulls = view.null_bitmap[base >> 6];
+              if (nulls == ~uint64_t{0}) continue;
+              const size_t len = std::min<size_t>(64, rows - base);
+              if (nulls == 0) {
+                for (size_t j = 0; j < len; ++j)
+                  bits |= static_cast<uint64_t>(view.ints[base + j]);
+              } else {
+                for (size_t j = 0; j < len; ++j)
+                  if (((nulls >> j) & 1U) == 0)
+                    bits |= static_cast<uint64_t>(view.ints[base + j]);
+              }
+              if (bits > 1) return false;
+            }
+          }
+          if (bits > 1) return false;
+        }
       }
       views.push_back({view.ints, view.null_bitmap});
     }
@@ -5042,6 +5074,94 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   return true;
 }
 
+// Worker-resident scratch owned by a single ProjectOp instance (never shared
+// across CloneForWorker). Retained across batches only while opened in a stage
+// and accounted under the active QueryMemoryGrant; released on stage end,
+// spill/reclaim, grant switch, or destruction.
+struct ProjectOp::StageScratch {
+  struct Lane {
+    std::array<int64_t, kDefaultVectorSize> values;
+    std::array<uint8_t, kDefaultVectorSize> nulls;
+  };
+  QueryMemoryGrant::LocalBatchCache charge;
+  std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor> grant_token;
+  std::unique_ptr<Lane[]> extra;
+  size_t extra_cap{0};
+  std::vector<LambScalar::Input> predicates;
+  std::vector<LambScalar::Input> views;
+  std::vector<LambScalar::Output> results;
+  size_t charged_bytes{0};
+
+  [[nodiscard]] bool SameGrant(const QueryMemoryGrant& grant) const noexcept {
+    const auto token = grant.LifetimeToken();
+    return !grant_token.owner_before(token) && !token.owner_before(grant_token);
+  }
+
+  void ClearBorrowed() noexcept {
+    predicates.clear();
+    views.clear();
+    results.clear();
+  }
+
+  void Release() noexcept {
+    extra.reset();
+    extra_cap = 0;
+    std::vector<LambScalar::Input>().swap(predicates);
+    std::vector<LambScalar::Input>().swap(views);
+    std::vector<LambScalar::Output>().swap(results);
+    charged_bytes = 0;
+    charge.ReleaseAll();
+    grant_token.reset();
+  }
+
+  [[nodiscard]] bool Ensure(QueryMemoryGrant& grant, size_t maps,
+                            size_t pred_slots, size_t view_slots,
+                            size_t min_bytes) noexcept {
+    if (!SameGrant(grant)) {
+      Release();
+      charge = QueryMemoryGrant::LocalBatchCache(&grant, 0);
+      grant_token = grant.LifetimeToken();
+    }
+    const size_t need_extra = maps > 1 ? maps - 1 : 0;
+    const size_t target_extra = std::max(extra_cap, need_extra);
+    const size_t target_preds = std::max(predicates.capacity(), pred_slots);
+    const size_t target_views = std::max(views.capacity(), view_slots);
+    const size_t target_results = std::max(results.capacity(), maps);
+    if (target_extra > SIZE_MAX / sizeof(Lane)) return false;
+    size_t target_bytes = target_extra * sizeof(Lane);
+    if (target_preds > (SIZE_MAX - target_bytes) / sizeof(LambScalar::Input))
+      return false;
+    target_bytes += target_preds * sizeof(LambScalar::Input);
+    if (target_views > (SIZE_MAX - target_bytes) / sizeof(LambScalar::Input))
+      return false;
+    target_bytes += target_views * sizeof(LambScalar::Input);
+    if (target_results > (SIZE_MAX - target_bytes) / sizeof(LambScalar::Output))
+      return false;
+    target_bytes += target_results * sizeof(LambScalar::Output);
+    target_bytes = std::max(target_bytes, min_bytes);
+    size_t reserved_delta = 0;
+    if (target_bytes > charged_bytes) {
+      reserved_delta = target_bytes - charged_bytes;
+      if (!charge.Reserve(reserved_delta)) return false;
+    }
+    try {
+      if (need_extra > extra_cap) {
+        extra = std::make_unique_for_overwrite<Lane[]>(need_extra);
+        extra_cap = need_extra;
+      }
+      predicates.reserve(pred_slots);
+      views.reserve(view_slots);
+      results.reserve(maps);
+    } catch (const std::bad_alloc&) {
+      Release();
+      return false;
+    }
+    charged_bytes += reserved_delta;
+    ClearBorrowed();
+    return true;
+  }
+};
+
 StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                       const DataChunk& input, DataChunk* output,
                                       DataChunk* owned, FilterOp* filter,
@@ -5057,12 +5177,10 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   const auto* stage = filter ? &*filter->compiled_->stage : nullptr;
   const auto& projection = *compiled_;
   const auto maps = projection.bound_count;
-  struct Scratch {
-    std::array<int64_t, kDefaultVectorSize> values;
-    std::array<uint8_t, kDefaultVectorSize> nulls;
-  };
+  using Scratch = StageScratch::Lane;
   bool needs_arena = stage && stage->stage.program.NeedsArena();
-  size_t slots = stage ? stage->stage.inputs.size() : 0;
+  const size_t pred_slots = stage ? stage->stage.inputs.size() : 0;
+  size_t slots = pred_slots;
   if (projection.dag) {
     if (projection.dag->stage.inputs.size() > SIZE_MAX - slots) return false;
     slots += projection.dag->stage.inputs.size();
@@ -5079,22 +5197,50 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     }
   }
   if (!native && (!ctx || !stage)) return false;
-  // The fixed single-result scratch fits on the stack. For wider maps
-  // reserve the full working set before allocating or invoking LLVM.
-  QueryMemoryGrant::LocalBatchCache charge;
-  if (!native || projection.outputs.size() > 1) {
+  if (ctx && ctx->grant.SpillRequested()) ReleaseScratch();
+  const size_t view_slots = slots - pred_slots;
+  // The fixed single-result scratch fits on the stack. For wider maps (or
+  // interpreted fused pairs) reserve the full working set under the grant
+  // before allocating or invoking LLVM, reusing it across batches while open.
+  const bool needs_charge = !native || projection.outputs.size() > 1;
+  bool use_resident = false;
+  auto ensure_resident = [&](size_t min_bytes) -> bool {
+    if (!stage_scratch_) {
+      try {
+        stage_scratch_ = std::make_unique<StageScratch>();
+      } catch (const std::bad_alloc&) {
+        return false;
+      }
+    }
+    return stage_scratch_->Ensure(ctx->grant, maps, pred_slots, view_slots,
+                                  min_bytes);
+  };
+  if (needs_charge) {
     constexpr size_t per_map = sizeof(Scratch) + sizeof(LambScalar::Output) +
                                sizeof(const LambScalar*);
     if (!ctx || ctx->grant.SpillRequested() || maps > SIZE_MAX / per_map ||
         slots > (SIZE_MAX - maps * per_map) / sizeof(LambScalar::Input))
       return false;
-    charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
-    if (!charge.Reserve(maps * per_map + slots * sizeof(LambScalar::Input)))
-      return false;
+    const size_t min_bytes = maps * per_map + slots * sizeof(LambScalar::Input);
+    if (!ensure_resident(min_bytes)) return false;
+    use_resident = true;
+  } else if (opened_ && ctx && !ctx->grant.SpillRequested()) {
+    use_resident = ensure_resident(0);
   }
-  std::vector<LambScalar::Input> predicates, views;
+  const ScopeExit release_scratch([&]() noexcept {
+    if (!use_resident || !stage_scratch_) return;
+    stage_scratch_->ClearBorrowed();
+    if (!opened_ || !ctx || ctx->grant.SpillRequested()) {
+      stage_scratch_->Release();
+    }
+  });
+  std::vector<LambScalar::Input> local_predicates, local_views;
+  std::vector<LambScalar::Output> local_results;
+  auto& predicates =
+      use_resident ? stage_scratch_->predicates : local_predicates;
+  auto& views = use_resident ? stage_scratch_->views : local_views;
+  auto& results = use_resident ? stage_scratch_->results : local_results;
   if (stage) {
-    slots -= stage->stage.inputs.size();
     if (!BindStageInputs(input, stage->stage, predicates)) return false;
   }
   // Repeated physical indices are distinct logical rows, in selection order.
@@ -5104,12 +5250,12 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       }))
     return false;
   Scratch first;
-  std::unique_ptr<Scratch[]> extra;
-  if (maps > 1) extra = std::make_unique_for_overwrite<Scratch[]>(maps - 1);
-  std::vector<LambScalar::Output> results;
-  results.reserve(maps);
-  views.reserve(
-      slots);  // Output descriptors borrow slices until RunStage returns.
+  Scratch* extra = use_resident ? stage_scratch_->extra.get() : nullptr;
+  if (!use_resident) {
+    results.reserve(maps);
+    views.reserve(
+        view_slots);  // Output descriptors borrow slices until RunStage ends.
+  }
   for (const auto& binding : projection.outputs) {
     if (std::holds_alternative<size_t>(binding)) continue;
     const auto* item = projection.dag
@@ -5159,13 +5305,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
           maps_to_run.push_back(item);
     // Charge the lane values, control tables, and definition links before
-    // building them. Do not retain borrowed views across batches.
+    // building them. Release them at the end of this interpreted call.
+    QueryMemoryGrant::LocalBatchCache interp_charge(&ctx->grant, 0);
     auto reserve = [&](const LambScalar& program) {
       constexpr size_t per_definition =
           sizeof(Value) + sizeof(LambScalar::InstMeta) + sizeof(uint32_t) +
           sizeof(LambScalar::Dominance::Alias);
       return program.code.size() <= SIZE_MAX / per_definition &&
-             charge.Reserve(program.code.size() * per_definition);
+             interp_charge.Reserve(program.code.size() * per_definition);
     };
     if (!reserve(stage->stage.program)) return false;
     for (auto* map : maps_to_run)
@@ -5585,6 +5732,20 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)),
       compiled_(std::move(compiled)) {}
+
+ProjectOp::~ProjectOp() = default;
+
+Status ProjectOp::Open(PipelineContext* ctx) {
+  if (stage_scratch_ && (!ctx || !stage_scratch_->SameGrant(ctx->grant))) {
+    stage_scratch_->Release();
+  }
+  opened_ = true;
+  return Status::kSuccess;
+}
+
+void ProjectOp::ReleaseScratch() noexcept {
+  if (stage_scratch_) stage_scratch_->Release();
+}
 
 std::unique_ptr<PipelineOperator> ProjectOp::CloneForWorker() const {
   return std::unique_ptr<ProjectOp>(

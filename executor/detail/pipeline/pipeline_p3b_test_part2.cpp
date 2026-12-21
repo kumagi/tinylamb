@@ -5495,8 +5495,8 @@ TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
   const auto used = ctx.grant.UsedBytes();
 
   ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
-  EXPECT_EQ(ctx.grant.UsedBytes(), used);
   ASSERT_SUCCESS(sink.Combine(&ctx));
+  EXPECT_EQ(ctx.grant.UsedBytes(), used);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                         sink.Finalize(&ctx));
   ASSERT_SUCCESS(source->Open(&ctx));
@@ -5560,8 +5560,8 @@ TEST(PipelineP3bTest,
     const auto used = ctx.grant.UsedBytes();
 
     ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
-    EXPECT_EQ(ctx.grant.UsedBytes(), used);
     ASSERT_SUCCESS(sink.Combine(&ctx));
+    EXPECT_EQ(ctx.grant.UsedBytes(), used);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ASSERT_SUCCESS(source->Open(&ctx));
@@ -5696,11 +5696,14 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
 
     input.SetSelection(std::array<uint32_t, 4>{2, 1, 3, 2});
     ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
-    EXPECT_EQ(ctx.grant.UsedBytes(), used);
+    const auto after_first = ctx.grant.UsedBytes();
+    if (full) EXPECT_EQ(after_first, used);
     input.SetSelection(std::array<uint32_t, 1>{1});
     ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    EXPECT_EQ(ctx.grant.UsedBytes(), after_first);
     ctx.grant.ReleaseConsumed(hold);
     ASSERT_SUCCESS(sink.Combine(&ctx));
+    EXPECT_EQ(ctx.grant.UsedBytes(), used - hold);
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));

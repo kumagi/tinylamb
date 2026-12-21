@@ -345,6 +345,9 @@ class PipelineOperator {
   // Called once on the stage prototype after all workers have joined and
   // the physical input reached EOF without early termination.
   virtual void OnInputDrained() noexcept {}
+  // Releases worker-resident, grant-accounted scratch buffers at stage end,
+  // stream EOF, or memory-pressure reclaim. Safe to call repeatedly.
+  virtual void ReleaseScratch() noexcept {}
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }

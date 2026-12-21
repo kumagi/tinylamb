@@ -689,6 +689,7 @@ struct BatchFrame {
       if (!batch->Empty() && ctx->grant.SpillRequested()) {
         *batch = DataChunk{};
         *scratch = DataChunk{};
+        for (const auto& op : ops) op->ReleaseScratch();
         RETURN_IF_FAIL(ctx->Reclaim(
             *sink, source_mu ? std::optional{worker} : std::nullopt));
       }
@@ -1522,6 +1523,14 @@ struct StageFrame {
   std::vector<size_t> readers;
   Status status{Status::kSuccess};
 
+  ~StageFrame() {
+    if (dop == 1 && stage != nullptr) {
+      for (const auto& op : stage->operators) {
+        if (op) op->ReleaseScratch();
+      }
+    }
+  }
+
   Status Open(const JitBatchKernel* compiled) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
     if (!stage->source || !stage->sink)
@@ -1613,6 +1622,7 @@ struct StageFrame {
         return frame.status;
       task.retry_pull = true;
       if (task.eval) task.eval->ClearCache();
+      for (const auto& op : ops) op->ReleaseScratch();
       RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, std::nullopt,
                                   PipelineContext::ReclaimCause::kFailedPull));
       return true;
@@ -1644,6 +1654,9 @@ struct StageFrame {
 
     std::vector<StageTask>().swap(tasks);
     std::vector<OpVec>().swap(chains);
+    if (dop == 1) {
+      for (const auto& op : stage->operators) op->ReleaseScratch();
+    }
     shared.reset();
     scalar_charge.ReleaseAll();
     const auto done = stage->layout->completion;
@@ -2419,6 +2432,7 @@ size_t PipelineExecutor::PullBatch(DataChunk* destination, size_t max_rows,
               if (frame.source_eof && !exhausted) {
                 for (const auto& op : root_ops_) op->OnInputDrained();
               }
+              for (const auto& op : root_ops_) op->ReleaseScratch();
               root_exhausted_ = true;
             }
             if (!root_batch_scratch_.Empty()) {
@@ -2775,12 +2789,14 @@ StatusOr<bool> PullStreamChunk(
             : src->NextBatch(ctx, &cur, max_rows));
     if (!got || cur.Empty()) {
       *stream_eof = true;
+      for (const auto& op : ops) op->ReleaseScratch();
       return false;
     }
     bool op_exhausted = false;
     RETURN_IF_FAIL(ApplyOperatorChain(ctx, ops, &cur, &scratch, &op_exhausted));
     if (op_exhausted) {
       *stream_eof = true;
+      for (const auto& op : ops) op->ReleaseScratch();
     }
     if (!cur.Empty()) {
       *out = std::move(cur);
