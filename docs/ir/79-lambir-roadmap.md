@@ -207,6 +207,8 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 STRING と BYTES の定数も既存のスライス結果の規約で出力する。[SliceLiteralResultsOutliveReboundFrames](../../executor/high_ir_test.cpp) は埋め込み NUL を含む値と空の値を同じステージに順次束縛し、フレームの解放後に両方の出力を検査する。照合順序付きの定数や JSON は対象外。
 
+**W2.3 の呼出元の検証**。移行済みの式について [差分試験](78-verification.md) で選択・射影の束縛、ワーカー複製、昇格前後のバッチ評価、行とチャンクのペア評価を検査する。未移行の関数や退避後の結合全体は別途確認する。
+
 **W2.3 の撤去前に確認する呼出元**。`2265be11` で [BatchExpression::Bind](../../executor/detail/batch_expression.cpp) は LambIR に束縛できない式に対して VM を生成できる。次の経路で VM が不要になったことを個別に確認する。
 
 | 呼出元 | 置換後も確認する動作 |

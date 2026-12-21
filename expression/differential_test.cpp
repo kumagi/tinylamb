@@ -38,6 +38,7 @@
 #include "common/platform/process.hpp"
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/batch_expression.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -461,10 +462,62 @@ std::vector<InCell> BuildInCells() {
   return cells;
 }
 
+// Exercise the same bound predicate with one row, split rows and two
+// independently selected chunks. A missing verdict would request AST replay.
+void CheckPredicateConsumers(const Expression& expr, const Schema& schema,
+                             const std::vector<Row>& rows) {
+  BatchExpression filter(expr, schema);
+  ASSERT_TRUE(filter.UsesStage());
+  auto worker = filter.CloneForWorker();
+  ASSERT_TRUE(worker.UsesStage());
+  BatchExpression::RowEvaluator eval(&worker);
+  ASSERT_GE(schema.ColumnCount(), 2U);
+  std::vector<Column> tail;
+  for (size_t i = 1; i < schema.ColumnCount(); ++i)
+    tail.push_back(schema.GetColumn(i));
+  DataChunk left(Schema("left", {schema.GetColumn(0)}));
+  DataChunk right(Schema("right", std::move(tail)));
+  std::vector<uint32_t> reversed;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    left.Append(Row({rows[i][0]}));
+    const auto& source = rows[rows.size() - 1 - i];
+    std::vector<Value> rest;
+    for (size_t j = 1; j < schema.ColumnCount(); ++j) rest.push_back(source[j]);
+    right.Append(Row(std::move(rest)));
+    reversed.push_back(static_cast<uint32_t>(rows.size() - 1 - i));
+  }
+  left.SetSelection(reversed);
+  reversed.push_back(0);
+  right.SetSelection(reversed);
+
+  for (size_t i = 0; i < rows.size(); ++i) {
+    SCOPED_TRACE(DescribeRow(schema, rows[i]));
+    const auto expected = expr->TryEvaluate(rows[i], schema);
+    auto check = [&](const StatusOr<std::optional<bool>>& actual) {
+      if (!expected.HasValue()) {
+        ASSERT_FALSE(actual.HasValue());
+        EXPECT_EQ(actual.GetStatus(), expected.GetStatus());
+        EXPECT_EQ(actual.GetStatus().GetMessage(),
+                  expected.GetStatus().GetMessage());
+        return;
+      }
+      ASSERT_TRUE(actual.HasValue()) << actual.GetStatus();
+      ASSERT_TRUE(actual.Value().has_value());
+      EXPECT_EQ(*actual.Value(), expected.Value().Truthy());
+    };
+    const auto l = rows.size() - 1 - i;
+    const auto r = i + 1 == rows.size() ? rows.size() : i;
+    check(eval.Match(rows[i]));
+    check(eval.Match(left.RowAt(l), right.RowAt(r)));
+    check(eval.Match(left, l, right, r));
+  }
+}
+
 // Keep the stage mandatory for migrated families. A VM fallback would
 // otherwise conceal a lost binding, especially in non-LLVM builds.
 void CheckScalarStage(const Expression& expr, const Schema& schema,
                       const std::vector<Row>& rows) {
+  const bool use_batch = BytecodeEnabled();
   LambProjectionStage::Bound bound{};
   auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
   ASSERT_TRUE(item);
@@ -475,6 +528,7 @@ void CheckScalarStage(const Expression& expr, const Schema& schema,
     ASSERT_TRUE(filter && filter->predicate);
     EXPECT_EQ(*filter->predicate, bound.stage);
     EXPECT_EQ(literals, bound.literals);
+    if (use_batch) CheckPredicateConsumers(expr, schema, rows);
   }
   DataChunk input(schema);
   for (const auto& row : rows) input.Append(row);
@@ -486,19 +540,38 @@ void CheckScalarStage(const Expression& expr, const Schema& schema,
   }
   if (!selected.empty()) selected.push_back(selected.front());
 
+  BatchExpression batch(expr, schema, 0);
+  if (use_batch) {
+    ASSERT_TRUE(batch.UsesStage());
+  }
   for (bool jit : {false, true}) {
     if (jit && !JitInt64Kernels::Available()) continue;
     SCOPED_TRACE(jit ? "LLVM" : "LambScalar");
-    if (jit) {
+    auto worker = batch.CloneForWorker();
+    if (use_batch) {
+      ASSERT_TRUE(worker.UsesStage());
+    }
+    if (jit && !use_batch) {
       bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
       ASSERT_TRUE(bound.kernel);
     }
-    bool attempted = false;
+    auto evaluate = [&]() {
+      if (!use_batch) {
+        bool attempted = false;
+        auto result = bound.Evaluate(input, schema, &attempted);
+        EXPECT_EQ(attempted, jit);
+        return result;
+      }
+      size_t calls = 0;
+      auto result =
+          worker.Evaluate(input, schema, jit ? 0 : SIZE_MAX, SIZE_MAX, calls);
+      EXPECT_EQ(calls, jit ? 1U : 0U);
+      return result;
+    };
     if (!selected.empty()) {
       input.SetSelection(selected);
-      auto actual = bound.Evaluate(input, schema, &attempted);
+      auto actual = evaluate();
       ASSERT_TRUE(actual.HasValue()) << actual.GetStatus();
-      EXPECT_EQ(attempted, jit);
       ASSERT_EQ(actual.Value().Size(), selected.size());
       for (size_t i = 0; i < selected.size(); ++i) {
         auto expected = expr->TryEvaluate(rows[selected[i]], schema);
@@ -513,8 +586,7 @@ void CheckScalarStage(const Expression& expr, const Schema& schema,
       order.push_back(failing.front());
       input.SetSelection(order);
       auto expected = expr->TryEvaluate(rows[row], schema);
-      auto actual = bound.Evaluate(input, schema, &attempted);
-      EXPECT_EQ(attempted, jit);
+      auto actual = evaluate();
       EXPECT_EQ(actual.GetStatus(), expected.GetStatus());
       EXPECT_EQ(actual.GetStatus().GetMessage(),
                 expected.GetStatus().GetMessage());
@@ -902,6 +974,9 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
                                           "_bc", "%",  "ab_", "a_c"};
   const std::vector<Value> values{TextValue("abc"), TextValue("abd"),
                                   TextValue(""), Value()};
+  std::vector<Row> rows;
+  for (const Value& value : values)
+    rows.push_back(Row({value, TextValue("unused")}));
   DifferentialTally tally;
   size_t cell = 0;
   for (const char* pattern : patterns) {
@@ -909,11 +984,11 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
         BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
                             ConstantValueExp(TextValue(pattern)));
     auto program = BytecodeCompiler::Compile(expr, StringSchema());
-    for (const Value& value : values) {
-      const Row row({value, TextValue("unused")});
+    CheckScalarStage(expr, StringSchema(), rows);
+    for (const Row& row : rows) {
       tally.Compare(
           "like/cell" + std::to_string(cell++),
-          "s=" + DescribeValue(value) + ",pattern=" + pattern,
+          "s=" + DescribeValue(row[0]) + ",pattern=" + pattern,
           {{"ast", EvaluateAst(expr, row, StringSchema())},
            {"bytecode", EvaluateBytecode(program, StringSchema(), row)}});
     }
@@ -924,11 +999,11 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
         BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kNotLike,
                             ConstantValueExp(TextValue(pattern)));
     auto program = BytecodeCompiler::Compile(expr, StringSchema());
-    for (const Value& value : values) {
-      const Row row({value, TextValue("unused")});
+    CheckScalarStage(expr, StringSchema(), rows);
+    for (const Row& row : rows) {
       tally.Compare(
           "not-like/cell" + std::to_string(cell++),
-          "s=" + DescribeValue(value) + ",pattern=" + pattern,
+          "s=" + DescribeValue(row[0]) + ",pattern=" + pattern,
           {{"ast", EvaluateAst(expr, row, StringSchema())},
            {"bytecode", EvaluateBytecode(program, StringSchema(), row)}});
     }
@@ -941,6 +1016,7 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
   };
   const Expression like_column = BinaryExpressionExp(
       ColumnValueExp("s"), BinaryOperation::kLike, ColumnValueExp("t"));
+  CheckScalarStage(like_column, StringSchema(), pair_rows);
   auto like_program = BytecodeCompiler::Compile(like_column, StringSchema());
   for (size_t r = 0; r < pair_rows.size(); ++r) {
     tally.Compare(
