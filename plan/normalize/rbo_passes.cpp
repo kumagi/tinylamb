@@ -109,12 +109,25 @@ class PropCache {
 enum class ConstTruth : uint8_t { kNotConst, kTrue, kFalseOrNull };
 
 ConstTruth EvalConstPred(const OptExpr& p) {
-  if (!p || !rd::IsConst(*p) || ContainsParameterSlot(*p)) {
+  if (!p || ContainsParameterSlot(*p)) {
     return ConstTruth::kNotConst;
   }
-  return (!rd::ValOf(*p).IsNull() && rd::ValOf(*p).Truthy())
-             ? ConstTruth::kTrue
-             : ConstTruth::kFalseOrNull;
+  const Expr* cur = &*p;
+  bool saw_cast = false;
+  while (*cur && (*cur)->Type() == TT::kCastExp) {
+    saw_cast = true;
+    cur = &(*cur)->AsCastExpression().Child();
+  }
+  if (!*cur || !rd::IsConst(*cur)) {
+    return ConstTruth::kNotConst;
+  }
+  const Value& v = rd::ValOf(*cur);
+  // CAST/SAFE_CAST of SQL NULL unconditionally yields NULL (never throws).
+  if (saw_cast) {
+    return v.IsNull() ? ConstTruth::kFalseOrNull : ConstTruth::kNotConst;
+  }
+  return (!v.IsNull() && v.Truthy()) ? ConstTruth::kTrue
+                                     : ConstTruth::kFalseOrNull;
 }
 
 bool HasQuery(const Expr& e) {  // NOLINT(misc-no-recursion)

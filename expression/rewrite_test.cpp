@@ -6695,4 +6695,28 @@ TEST(ExpressionRewriteTest, DatePlusIntervalLiteralIsPlannerPushdownSafe) {
   EXPECT_EQ(rhs->AsConstantValue().GetValue(), Value::Date("2000-09-25"));
 }
 
+TEST(ExpressionRewriteTest, FalseOrCastNullPreservesNullInValueContext) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const Expression cast_null = CastExpressionExp(
+      ConstantValueExp(Value()), "BOOL", /*return_null_on_error=*/false);
+  const Expression false_or_null = BinaryExpressionExp(
+      ConstantValueExp(Value(false)), BinaryOperation::kOr, cast_null);
+  const Expression not_false_or_null =
+      UnaryExpressionExp(false_or_null, UnaryOperation::kNot);
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+
+  const Expression val_rw = rw.Rewrite(false_or_null, RewriteContext::kValue);
+  const Expression not_rw =
+      rw.Rewrite(not_false_or_null, RewriteContext::kValue);
+  const Row empty_row;
+  const StatusOr<Value> val_eval = val_rw->TryEvaluate(empty_row, schema);
+  const StatusOr<Value> not_eval = not_rw->TryEvaluate(empty_row, schema);
+
+  ASSERT_TRUE(val_eval.HasValue());
+  EXPECT_TRUE(val_eval.Value().IsNull());
+  ASSERT_TRUE(not_eval.HasValue());
+  EXPECT_TRUE(not_eval.Value().IsNull());
+}
+
 }  // namespace tinylamb
