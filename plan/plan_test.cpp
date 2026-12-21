@@ -41,6 +41,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "distinct_plan.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
@@ -55,6 +56,8 @@
 #include "merge_join_plan.hpp"
 #include "page/page_manager.hpp"
 #include "plan/band_join_plan.hpp"
+#include "plan/cascades.hpp"
+#include "plan/implementation_rules.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
@@ -2691,6 +2694,114 @@ TEST_F(PlanTest, OrderIsMeasuredPropagatesThroughBandLateMatAndSetOp) {
   EXPECT_TRUE(set_ordered.OrderIsMeasured());
   EXPECT_FALSE(set_unordered.OrderIsMeasured());
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, WaveE1SearchEffectiveDopAndRowBytesAndBudgetSplit) {
+  // 1. effective_dop = 1 vs 8 flips MergeJoin (24000) vs HashJoin
+  //    (35000 at 1T vs 35000 / ParallelSpeedup(8, 0.88) at 8T).
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left_table,
+                          ctx.GetTable("Sc1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, right_table,
+                          ctx.GetTable("Sc2"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, left_stats,
+                          ctx.GetStats("Sc1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, right_stats,
+                          ctx.GetStats("Sc2"));
+    Plan left = std::make_shared<SortPlan>(
+        std::make_shared<FullScanPlan>(*left_table, *left_stats),
+        std::vector<SortKey>{
+            {ColumnValueExp(ColumnName("Sc1", "c1")), true, std::nullopt}});
+    Plan right = std::make_shared<SortPlan>(
+        std::make_shared<FullScanPlan>(*right_table, *right_stats),
+        std::vector<SortKey>{
+            {ColumnValueExp(ColumnName("Sc2", "d1")), true, std::nullopt}});
+    cascades::Memo memo;
+    const cascades::GroupId root = memo.Build({"Sc1", "Sc2"});
+    cascades::LogicalExpression logical = memo.Get(root).expressions.front();
+    logical.predicate = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("Sc2", "d1")));
+    const std::vector<cascades::BestPlan> children{
+        cascades::BestPlan{.plan = left, .estimated_rows = 10000.0},
+        cascades::BestPlan{.plan = right, .estimated_rows = 20000.0}};
+    const cascades::ImplementationRule* hash_rule = nullptr;
+    const cascades::ImplementationRule* merge_rule = nullptr;
+    for (const auto& rule : DefaultImplementationRules().Rules()) {
+      if (rule.Name() == "hash_join") {
+        hash_rule = &rule;
+      } else if (rule.Name() == "merge_join") {
+        merge_rule = &rule;
+      }
+    }
+    ASSERT_NE(hash_rule, nullptr);
+    ASSERT_NE(merge_rule, nullptr);
+    cascades::RuleContext ctx_1t;
+    ctx_1t.effective_dop = 1;
+    cascades::RuleContext ctx_8t;
+    ctx_8t.effective_dop = 8;
+    const auto hj_1t = hash_rule->Apply(memo, root, logical, children,
+                                        cascades::PhysicalProperties{}, ctx_1t);
+    const auto hj_8t = hash_rule->Apply(memo, root, logical, children,
+                                        cascades::PhysicalProperties{}, ctx_8t);
+    const auto mj_1t = merge_rule->Apply(
+        memo, root, logical, children, cascades::PhysicalProperties{}, ctx_1t);
+    ASSERT_FALSE(hj_1t.empty());
+    ASSERT_FALSE(hj_8t.empty());
+    ASSERT_FALSE(mj_1t.empty());
+    EXPECT_DOUBLE_EQ(mj_1t[0].local_cost, 24000.0);
+    EXPECT_NEAR(hj_1t[0].local_cost, 35000.0, 1e-5);
+    EXPECT_GT(hj_1t[0].local_cost, mj_1t[0].local_cost);
+    EXPECT_NEAR(hj_8t[0].local_cost,
+                35000.0 / cost_model::ParallelSpeedup(8, 0.88), 1e-6);
+    EXPECT_LT(hj_8t[0].local_cost, mj_1t[0].local_cost);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // 2. EffectiveEstimatedRowBytes avoids 16B/col double-counting and applies
+  //    U3 widths for unmeasured TIMESTAMP/DATETIME/TIME/INTERVAL columns.
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(
+            ctx, Schema("RowBytesTbl", {Column("i", ValueType::kInt64),
+                                        Column("ts", ValueType::kTimestamp),
+                                        Column("dt", ValueType::kDatetime),
+                                        Column("tm", ValueType::kTime),
+                                        Column("iv", ValueType::kInterval)})));
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{42}), Value(),
+                                             Value(), Value(), Value()}))
+                       .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "RowBytesTbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          ctx.GetTable("RowBytesTbl"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                          ctx.GetStats("RowBytesTbl"));
+    cascades::RuleContext rctx;
+    rctx.tables["RowBytesTbl"] = tbl;
+    rctx.statistics["RowBytesTbl"] = stats;
+    // 16 (header) + (8 + 8) (measured kInt64) + 16 (ts) + 16 (dt) + 8 (tm) +
+    // 24 (iv) == 96.
+    EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(rctx, tbl->GetSchema(), 64),
+              96U);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+
+  // 3. DefaultPlannerOperatorMemoryBudgetBytes splits across concurrent ops.
+  const size_t budget_1 = cascades::DefaultPlannerOperatorMemoryBudgetBytes(1);
+  const size_t budget_4 = cascades::DefaultPlannerOperatorMemoryBudgetBytes(4);
+  EXPECT_LT(budget_4, budget_1);
+  EXPECT_EQ(budget_4, budget_1 / 4);
 }
 
 }  // namespace tinylamb

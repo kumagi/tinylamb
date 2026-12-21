@@ -5,6 +5,8 @@
 #include "expression/array_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::cascades {
@@ -3120,24 +3122,36 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     const std::vector<join_order::CdcEdge> edges{
         {.pred_id = 0,
          .kind = JoinKind::kLeftOuter,
+         .ses = b0.Union(b1),
+         .tes = {},
          .left = b0,
          .right = b1,
-         .ses = b0.Union(b1)},
+         .rules = {},
+         .selectivity = 0.1},
         {.pred_id = 1,
          .kind = JoinKind::kNullAwareAnti,
+         .ses = b0.Union(b2),
+         .tes = {},
          .left = b0,
          .right = b2,
-         .ses = b0.Union(b2)},
+         .rules = {},
+         .selectivity = 0.1},
         {.pred_id = 2,
          .kind = JoinKind::kMark,
+         .ses = b0.Union(b1),
+         .tes = {},
          .left = b0,
          .right = b1,
-         .ses = b0.Union(b1)},
+         .rules = {},
+         .selectivity = 0.1},
         {.pred_id = 3,
          .kind = JoinKind::kSingle,
+         .ses = b0.Union(b2),
+         .tes = {},
          .left = b0,
          .right = b2,
-         .ses = b0.Union(b2)},
+         .rules = {},
+         .selectivity = 0.1},
     };
     auto mk_leaf = [](size_t idx) {
       auto n = std::make_shared<join_order::RelDpJoinNode>();
@@ -3190,6 +3204,301 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
                          static_cast<uint8_t>(JoinKind::kMark), on_mark));
     EXPECT_TRUE(has_expr(g_ac_single, LogicalOperator::kJoin,
                          static_cast<uint8_t>(JoinKind::kSingle), on_single));
+  }
+}
+
+TEST(CascadesTest, WaveE1SearchOrderingEnforcerLimitDopSpillAndDeepTree) {
+  const RuleSet empty_rules;
+
+  // 1. OrderingEquivalenceSet through SearchEngine: und:ci vs binary and
+  //    NULLS FIRST vs NULLS LAST on nullable vs NOT NULL columns.
+  {
+    auto run_equiv_case = [&](bool col_a_ci, bool col_b_ci, bool key_not_null,
+                              const std::string& req_col,
+                              const std::string& req_coll,
+                              const std::string& prov_col,
+                              const std::string& prov_coll,
+                              std::optional<bool> prov_nf,
+                              std::optional<bool> req_nf) {
+      Column ca("a", ValueType::kVarChar);
+      ca.SetCollation(static_cast<uint8_t>(
+          col_a_ci ? Collation::kCaseInsensitive : Collation::kBinary));
+      Column cb("b", ValueType::kVarChar);
+      cb.SetCollation(static_cast<uint8_t>(
+          col_b_ci ? Collation::kCaseInsensitive : Collation::kBinary));
+      Column ck("k", ValueType::kInt64,
+                key_not_null ? Constraint(Constraint::kNotNull) : Constraint());
+      Schema sc("t", {ca, cb, ck});
+
+      Memo memo;
+      memo.SetTableSchemas({{"t", sc}});
+      const GroupId base = memo.Build({"t"});
+      const GroupId sel = memo.EnsureDerivedGroup({"t"}, "ord_equiv_sel");
+      const Expression eq_ab =
+          BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kEquals,
+                              ColumnValueExp("t.b"));
+      EXPECT_TRUE(
+          memo.TryAddExpression(
+                  sel,
+                  LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {base},
+                                    .predicate = eq_ab})
+              .HasValue());
+
+      auto leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+      auto sorted = std::make_shared<SortPlan>(
+          leaf,
+          std::vector<SortKey>{SortKey{ColumnValueExp("t." + prov_col), true,
+                                       prov_nf, CollationFromName(prov_coll)}});
+      SearchEngine engine(memo, empty_rules);
+      PhysicalProperties req;
+      req.ordering = {ColumnName("t", req_col)};
+      req.sort_ascending = {true};
+      req.sort_nulls_first = {req_nf};
+      req.sort_collations = {req_coll};
+      req.ordering_required = true;
+      auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                      const std::vector<BestPlan>& kids,
+                      const PhysicalProperties&, const RuleContext&) {
+        std::vector<PlanAlternative> out;
+        if (e.operation == LogicalOperator::kScan) {
+          out.push_back(PlanAlternative{
+              .plan = sorted, .local_cost = 10.0, .estimated_rows = 100.0});
+        } else if (e.operation == LogicalOperator::kSelection &&
+                   !kids.empty()) {
+          out.push_back(PlanAlternative{.plan = kids[0].plan,
+                                        .local_cost = 0.0,
+                                        .estimated_rows = 100.0});
+        }
+        return out;
+      };
+      return engine.Optimize(sel, req, impl, RuleContext::Empty());
+    };
+
+    auto count_sorts = [](const Plan& p) {
+      size_t n = 0;
+      const PlanBase* cur = p.get();
+      while (const auto* s = dynamic_cast<const SortPlan*>(cur)) {
+        ++n;
+        cur = s->Child().get();
+      }
+      return n;
+    };
+
+    // und:ci equivalence satisfies und:ci requirement without re-sorting.
+    auto ci_ok = run_equiv_case(true, true, false, "a", "und:ci", "b", "und:ci",
+                                true, true);
+    ASSERT_TRUE(ci_ok.has_value());
+    EXPECT_EQ(count_sorts(ci_ok->plan), 1U);
+
+    // und:ci equivalence must NOT satisfy a binary ordering requirement.
+    auto ci_vs_bin = run_equiv_case(true, true, false, "a", "binary", "b",
+                                    "und:ci", true, true);
+    ASSERT_TRUE(ci_vs_bin.has_value());
+    EXPECT_EQ(count_sorts(ci_vs_bin->plan), 2U);
+
+    // NULLS FIRST satisfies NULLS LAST when NOT NULL, but requires Sort when
+    // nullable.
+    auto nn_ok = run_equiv_case(false, false, true, "k", "binary", "k",
+                                "binary", true, false);
+    ASSERT_TRUE(nn_ok.has_value());
+    EXPECT_EQ(count_sorts(nn_ok->plan), 1U);
+
+    auto nullable_enforced = run_equiv_case(false, false, false, "k", "binary",
+                                            "k", "binary", true, false);
+    ASSERT_TRUE(nullable_enforced.has_value());
+    EXPECT_EQ(count_sorts(nullable_enforced->plan), 2U);
+  }
+
+  // 2. Sort enforcer fails closed on unresolvable required key.
+  {
+    Schema sc("t", {Column("x", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId root = memo.Build({"t"});
+    auto leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    SearchEngine engine(memo, empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("t", "missing")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                    const std::vector<BestPlan>&, const PhysicalProperties&,
+                    const RuleContext&) {
+      return std::vector<PlanAlternative>{PlanAlternative{
+          .plan = leaf, .local_cost = 5.0, .estimated_rows = 10.0}};
+    };
+    EXPECT_FALSE(
+        engine.Optimize(root, req, impl, RuleContext::Empty()).has_value());
+  }
+
+  // 3. LIMIT (limit_hint=10, est_rows=10000) selects low-startup pipelined
+  //    plan over lower-total-cost blocking plan without false B&B pruning.
+  {
+    Schema sc("t", {Column("x", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"t", sc}});
+    const GroupId child = memo.Build({"t"});
+    const GroupId root = memo.EnsureDerivedGroup({"t"}, "limit_root");
+    auto two_rows = std::make_shared<std::vector<Row>>(
+        std::vector<Row>{Row({Value(int64_t{2})}), Row({Value(int64_t{3})})});
+    EXPECT_TRUE(
+        memo.TryAddExpression(
+                child, LogicalExpression{.operation = LogicalOperator::kValues,
+                                         .shared_values = two_rows,
+                                         .output_schema = sc})
+            .HasValue());
+    EXPECT_TRUE(
+        memo.TryAddExpression(
+                root, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                        .children = {child},
+                                        .limit_count = 10})
+            .HasValue());
+
+    auto blocking = std::make_shared<ValuesPlan>(
+        sc, std::vector<Row>{Row({Value(int64_t{1})})});
+    auto pipelined = std::make_shared<ValuesPlan>(
+        sc,
+        std::vector<Row>{Row({Value(int64_t{2})}), Row({Value(int64_t{3})})});
+    SearchEngine engine(memo, empty_rules);
+    engine.SetBranchAndBoundForTest(true);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&, const RuleContext&) {
+      std::vector<PlanAlternative> out;
+      if (e.operation == LogicalOperator::kScan) {
+        out.push_back(PlanAlternative{.plan = blocking,
+                                      .local_cost = 1000.0,
+                                      .estimated_rows = 10000.0,
+                                      .rule_name = "blocking_scan",
+                                      .startup_cost = 1000.0,
+                                      .has_startup_cost = true});
+      } else if (e.operation == LogicalOperator::kValues) {
+        out.push_back(PlanAlternative{.plan = pipelined,
+                                      .local_cost = 1500.0,
+                                      .estimated_rows = 10000.0,
+                                      .rule_name = "pipelined_scan",
+                                      .startup_cost = 10.0,
+                                      .has_startup_cost = true});
+      } else if (e.operation == LogicalOperator::kLimit && !kids.empty()) {
+        out.push_back(PlanAlternative{.plan = kids[0].plan,
+                                      .local_cost = 0.0,
+                                      .estimated_rows = 10.0,
+                                      .rule_name = "limit_pass",
+                                      .startup_cost = kids[0].startup_cost,
+                                      .has_startup_cost = true});
+      }
+      return out;
+    };
+    const auto best =
+        engine.Optimize(root, PhysicalProperties{}, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan.get(), pipelined.get());
+    EXPECT_DOUBLE_EQ(best->cost, 1500.0);
+    EXPECT_DOUBLE_EQ(best->startup_cost, 10.0);
+  }
+
+  // 4. Byte-based EstimateMemorySpillCost.
+  {
+    const MemoryBudget b64{.max_memory_bytes = 64.0 * 1024.0,
+                           .row_size_bytes = 64.0};
+    const MemoryBudget b256{.max_memory_bytes = 64.0 * 1024.0,
+                            .row_size_bytes = 256.0};
+    EXPECT_DOUBLE_EQ(
+        EstimateMemorySpillCost(OperatorCostKind::kSort, 1000, b64), 0.0);
+    const double sort_64 =
+        EstimateMemorySpillCost(OperatorCostKind::kSort, 2000, b64);
+    const double sort_256 =
+        EstimateMemorySpillCost(OperatorCostKind::kSort, 2000, b256);
+    const double hash_256 =
+        EstimateMemorySpillCost(OperatorCostKind::kHashJoin, 2000, b256);
+    EXPECT_GT(sort_64, 0.0);
+    EXPECT_GT(sort_256, sort_64);
+    EXPECT_GT(hash_256, sort_256);
+  }
+
+  // 5. Pattern::MatchAll sets truncated flag and SearchEngine reports
+  //    "pattern_match_truncated".
+  {
+    Memo memo;
+    const GroupId g_all = memo.Build({"a", "b", "c", "z"});
+    const GroupId g_a = memo.EnsureGroup({"a"});
+    const GroupId g_c = memo.EnsureGroup({"c"});
+    const GroupId g_ab = memo.EnsureGroup({"a", "b"});
+    const GroupId g_bc = memo.EnsureGroup({"b", "c"});
+    const GroupId g_z = memo.EnsureGroup({"z"});
+    const GroupId g_mid = memo.EnsureDerivedGroup({"a", "b", "c"}, "match_mid");
+    EXPECT_TRUE(
+        memo.TryAddExpression(
+                g_mid, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {g_ab, g_c}})
+            .HasValue());
+    EXPECT_TRUE(
+        memo.TryAddExpression(
+                g_mid, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {g_a, g_bc}})
+            .HasValue());
+    const LogicalExpression top{.operation = LogicalOperator::kJoin,
+                                .children = {g_mid, g_z}};
+    EXPECT_TRUE(memo.TryAddExpression(g_all, top).HasValue());
+
+    const Pattern pat =
+        Pattern::Op(LogicalOperator::kJoin,
+                    {Pattern::Op(LogicalOperator::kJoin,
+                                 {Pattern::Any("x"), Pattern::Any("y")}),
+                     Pattern::Any("z")});
+    bool truncated = false;
+    const auto matches = pat.MatchAll(memo, g_all, top, 1, &truncated);
+    EXPECT_EQ(matches.size(), 1U);
+    EXPECT_TRUE(truncated);
+    memo.MarkPatternMatchTruncated();
+    EXPECT_TRUE(memo.SearchIncomplete());
+    SearchEngine engine(memo, empty_rules);
+    EXPECT_NE(engine.TruncationReason().find("pattern_match_truncated"),
+              std::string::npos);
+  }
+
+  // 6. N = 100 deep left-deep join chain completes via explicit task stack.
+  {
+    constexpr size_t kDepth = 100;
+    std::vector<std::string> all_rels;
+    all_rels.reserve(kDepth);
+    for (size_t i = 0; i < kDepth; ++i) {
+      all_rels.push_back("t" + std::to_string(i));
+    }
+    Memo memo;
+    (void)memo.Build(all_rels);
+    GroupId cur = memo.EnsureGroup({all_rels[0]});
+    std::vector<std::string> prefix{all_rels[0]};
+    for (size_t i = 1; i < kDepth; ++i) {
+      const GroupId right = memo.EnsureGroup({all_rels[i]});
+      prefix.push_back(all_rels[i]);
+      const GroupId next =
+          memo.EnsureDerivedGroup(prefix, "deep_j" + std::to_string(i));
+      EXPECT_TRUE(
+          memo.TryAddExpression(
+                  next, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                          .children = {cur, right}})
+              .HasValue());
+      cur = next;
+    }
+    auto leaf = std::make_shared<ValuesPlan>(
+        Schema("t", {Column("x", ValueType::kInt64)}), std::vector<Row>{});
+    SearchEngine engine(memo, empty_rules);
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&, const RuleContext&) {
+      if (e.operation == LogicalOperator::kJoin && kids.size() == 2) {
+        return std::vector<PlanAlternative>{PlanAlternative{
+            .plan = leaf, .local_cost = 1.0, .estimated_rows = 1.0}};
+      }
+      return std::vector<PlanAlternative>{PlanAlternative{
+          .plan = leaf, .local_cost = 1.0, .estimated_rows = 1.0}};
+    };
+    const auto best =
+        engine.Optimize(cur, PhysicalProperties{}, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_DOUBLE_EQ(best->cost, 2.0 * static_cast<double>(kDepth) - 1.0);
   }
 }
 
