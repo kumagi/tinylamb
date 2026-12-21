@@ -280,6 +280,7 @@ int RunGen(const Args& a) {
     }
     watchdog.Tick(op);
   };
+  options.on_progress = [&](const std::string& step) { watchdog.Tick(step); };
   OocStats stats;
   OocTrace trace;
   const std::string report =
@@ -308,6 +309,7 @@ int RunReplay(const Args& a) {
   options.lenient = a.lenient;
   Watchdog watchdog(a.op_timeout);
   options.on_op = [&](const std::string& op) { watchdog.Tick(op); };
+  options.on_progress = [&](const std::string& step) { watchdog.Tick(step); };
   OocStats stats;
   const std::string report = tinylamb::ReplayOocTrace(trace, options, &stats);
   watchdog.Disarm();
@@ -326,6 +328,7 @@ int RunMinimize(const Args& a) {
   lenient.lenient = true;
   Watchdog watchdog(a.op_timeout);
   lenient.on_op = [&](const std::string& op) { watchdog.Tick(op); };
+  lenient.on_progress = [&](const std::string& step) { watchdog.Tick(step); };
   const std::string report = tinylamb::ReplayOocTrace(trace, lenient, nullptr);
   if (report.empty()) {
     watchdog.Disarm();
@@ -337,7 +340,8 @@ int RunMinimize(const Args& a) {
   // --op-timeout keeps guarding every op, not just the first reproduction.
   const OocTrace minimized = tinylamb::MinimizeOocTrace(
       trace, report, a.seconds > 0 ? a.seconds : 300, &final_report,
-      [&](const std::string& op) { watchdog.Tick(op); });
+      [&](const std::string& op) { watchdog.Tick(op); },
+      [&](const std::string& step) { watchdog.Tick(step); });
   watchdog.Disarm();
   std::string one_line = final_report;
   for (char& c : one_line) {

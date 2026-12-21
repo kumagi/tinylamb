@@ -17,9 +17,9 @@ namespace tinylamb {
 
 // Verify marker for a finding whose serialized trace replays clean. It must
 // embed the dedicated sentinel recognized by EmitFuzzFinding
-// (kFlakyVerifyMarker in flaky_marker_fuzzer_util.hpp), otherwise a non-reproducing
-// failure is persisted as a permanently green regression and aborts the fuzzer
-// worker.
+// (kFlakyVerifyMarker in flaky_marker_fuzzer_util.hpp), otherwise a
+// non-reproducing failure is persisted as a permanently green regression and
+// aborts the fuzzer worker.
 inline constexpr std::string_view kOocNonReproducingVerify =
     "note: replay of the serialized trace held (flaky / nondeterministic) "
     "[tinylamb-fuzz-replay-held-flaky]";
@@ -152,6 +152,9 @@ struct OocRunOptions {
   // a reproducible trace even when the process crashes or hangs.
   std::function<void(const OocProfile&)> on_profile{};
   std::function<void(const std::string&)> on_op{};
+  // Optional heartbeat callback invoked on each sub-step of long compound ops
+  // (e.g. every point of `sweep`) without emitting fake ops into `--trace`.
+  std::function<void(const std::string&)> on_progress{};
 };
 
 // Runs one session drawn from `data` (bytes steer the decisions; once they
@@ -181,9 +184,11 @@ std::string OocFailureSignature(std::string_view report);
 // lenient replays), keeping candidates whose replay fails with the same
 // signature as `report`.  Crashes and hangs need the out-of-process
 // minimizer (scripts/ooc_fuzz.py minimize).
-OocTrace MinimizeOocTrace(const OocTrace& trace, std::string_view report,
-                          double budget_seconds, std::string* final_report,
-                          std::function<void(const std::string&)> on_op = {});
+OocTrace MinimizeOocTrace(
+    const OocTrace& trace, std::string_view report, double budget_seconds,
+    std::string* final_report,
+    std::function<void(const std::string&)> on_op = {},
+    std::function<void(const std::string&)> on_progress = {});
 
 std::vector<std::string> OocFlavorNames();
 

@@ -727,6 +727,9 @@ class OocSession {
   }
 
   void SetLenient(bool lenient) { lenient_ = lenient; }
+  void SetOnProgress(std::function<void(const std::string&)> cb) {
+    on_progress_ = std::move(cb);
+  }
 
   static bool Ignored(std::string_view report) {
     return IgnoredSignature(report);
@@ -2744,6 +2747,9 @@ class OocSession {
     // injection counts went untested.
     for (int64_t n = 1; n <= cap;
          n = n < 256 ? n + 1 : n + std::max<int64_t>(1, n / 4)) {
+      if (on_progress_) {
+        on_progress_(label + "#" + I(n));
+      }
       (head[1] == "mem" ? pending_mem_ : pending_io_) =
           static_cast<uint64_t>(n);
       std::string r = RunOp(inner);
@@ -2928,6 +2934,7 @@ class OocSession {
   std::vector<MTable> snap_tables_;
   bool force_relational_{false};
   bool lenient_{false};
+  std::function<void(const std::string&)> on_progress_{};
   uint64_t pending_mem_{0};
   uint64_t pending_io_{0};
   uint64_t armed_mem_{0};
@@ -4245,6 +4252,7 @@ std::string RunOocSession(const uint8_t* data, size_t size, uint64_t seed,
   std::string report;
   {
     OocSession session(t.profile, options.verbose, stats);
+    session.SetOnProgress(options.on_progress);
     if (std::string r = session.Open(); !r.empty()) {
       return r == "skip" ? "" : r;
     }
@@ -4295,6 +4303,7 @@ std::string ReplayOocTrace(const OocTrace& trace, const OocRunOptions& options,
   {
     OocSession session(trace.profile, options.verbose, stats);
     session.SetLenient(options.lenient);
+    session.SetOnProgress(options.on_progress);
     if (std::string r = session.Open(); !r.empty()) {
       // A quota/disk-pressure skip is NOT "all checks held": returning ""
       // here would let a committed regression silently verify nothing. Use a
@@ -4383,7 +4392,8 @@ std::string OocFailureSignature(std::string_view report) {
 
 OocTrace MinimizeOocTrace(const OocTrace& trace, std::string_view report,
                           double budget_seconds, std::string* final_report,
-                          std::function<void(const std::string&)> on_op) {
+                          std::function<void(const std::string&)> on_op,
+                          std::function<void(const std::string&)> on_progress) {
   const std::string want = OocFailureSignature(report);
   const auto deadline =
       std::chrono::steady_clock::now() +
@@ -4394,6 +4404,7 @@ OocTrace MinimizeOocTrace(const OocTrace& trace, std::string_view report,
   lenient.lenient = true;
   lenient.skip_consistency_check = true;
   lenient.on_op = std::move(on_op);
+  lenient.on_progress = std::move(on_progress);
   auto fails = [&](const OocTrace& candidate, std::string* why) {
     const std::string r = ReplayOocTrace(candidate, lenient, nullptr);
     // A quota skip is "not run", never a reproduced failure, even though its

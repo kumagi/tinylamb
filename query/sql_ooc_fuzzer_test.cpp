@@ -673,6 +673,29 @@ std::vector<std::string> RegressionFileNames() {
 }
 }  // namespace
 
+TEST(SqlOocFuzzer, SweepReportsPerPointProgressWithoutPollutingOnOp) {
+  OocTrace trace;
+  trace.ops = {
+      "create t0 3 10 20",
+      "commit",
+      "sweep mem 4 :: ins_bulk t0 1 8 5",
+  };
+  OocRunOptions options;
+  options.verbose = Verbose();
+  std::vector<std::string> seen_ops;
+  size_t progress_calls = 0;
+  options.on_op = [&](const std::string& op) { seen_ops.push_back(op); };
+  options.on_progress = [&](const std::string&) { ++progress_calls; };
+  OocStats stats;
+
+  const std::string report = ReplayOocTrace(trace, options, &stats);
+
+  ASSERT_TRUE(report.empty()) << report;
+  EXPECT_EQ(seen_ops.size(), 3U);
+  EXPECT_EQ(progress_calls, 4U);
+  EXPECT_EQ(stats.sweep_points, 4);
+}
+
 class OocCommittedRegressionTest
     : public ::testing::TestWithParam<std::string> {};
 
