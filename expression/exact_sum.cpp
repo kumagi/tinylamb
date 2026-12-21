@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include <cfenv>
 #include <cfloat>
 #include <cmath>
@@ -205,6 +206,43 @@ uint64_t ExactF64Sum::TryAddBits(ExactF64Sum* dst, uint64_t bits,
   l[0] += static_cast<uint32_t>(static_cast<uint64_t>(signed_m) << off);
   l[1] += signed_m >> (32 - off);
   if (++dst->pending_ >= kNormalizeEvery) dst->Normalize();
+  return 1;
+}
+
+uint64_t ExactF64Sum::TryAddWindow3(ExactF64Sum* dst, int w0, int64_t l0,
+                                    int64_t l1, int64_t l2,
+                                    uint8_t flags) noexcept {
+  [[maybe_unused]] constexpr int64_t kMaxL0 =
+      static_cast<int64_t>(kWindowMaxRows) * ((int64_t{1} << 32) - 1);
+  [[maybe_unused]] constexpr int64_t kMaxL12 =
+      static_cast<int64_t>(kWindowMaxRows) * ((int64_t{1} << 52) - 1);
+  assert(dst != nullptr);
+  assert(w0 >= kMinWindowBase && w0 <= kMaxWindowBase);
+  assert((flags & static_cast<uint8_t>(~(kSeen | kNonNegativeZero))) == 0);
+  assert((flags & kNonNegativeZero) == 0 || (flags & kSeen) != 0);
+  assert(l0 >= -kMaxL0 && l0 <= kMaxL0);
+  assert(l1 >= -kMaxL12 && l1 <= kMaxL12);
+  assert(l2 >= -kMaxL12 && l2 <= kMaxL12);
+  if ((l0 | l1 | l2) == 0) {
+    dst->flags_ |= flags;
+    return 1;
+  }
+  assert((flags & (kSeen | kNonNegativeZero)) == (kSeen | kNonNegativeZero));
+  try {
+    dst->Cover(w0, w0 + 1);
+  } catch (const std::bad_alloc&) {
+    return 0;
+  }
+  // Flush up to kNormalizeEvery - 1 pending additions before adding a full
+  // tile so dest[0..2] are in [0, 2^32 - 1]; dest[i] + li plus the incoming
+  // carry (|carry0| <= 2^10, |carry1| <= 2^30) then stays well inside int64_t.
+  dst->Normalize();
+  auto* dest = dst->Parts().data() + (w0 - dst->base_);
+  dest[0] += l0;
+  dest[1] += l1;
+  dest[2] += l2;
+  dst->flags_ |= flags;
+  dst->Normalize();
   return 1;
 }
 

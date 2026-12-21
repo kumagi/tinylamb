@@ -33,10 +33,28 @@ class ExactF64Sum {
                                          double* out) noexcept;
 
   struct Layout;
+  static constexpr int kMinWindowBase = 1;
+  static constexpr int kMaxWindowBase = 61;
+  static constexpr uint32_t kWindowMaxRows = 1U << 10;
+  static constexpr uint8_t kFlagNonNegativeZero = 8;
+  static constexpr uint8_t kFlagSeen = 16;
+
   // Generated code and ordinary accumulators share one nonthrowing update.
   // A masked lane need not have a destination. Zero reports allocation failure.
   static uint64_t TryAddBits(ExactF64Sum* dst, uint64_t bits,
                              uint64_t valid) noexcept;
+  // Commits a 3-limb fixed-exponent-window tile (K5b): w0 in [1, 61] and at
+  // most kWindowMaxRows normal finite values with starting limb k in
+  // {w0, w0 + 1} (biased exponent in [w0 * 32 + 1, w0 * 32 + 64]), so
+  // |l0| <= 1024 * (2^32 - 1) and |l1|, |l2| <= 1024 * (2^52 - 1). `flags` is
+  // a subset of {kFlagSeen, kFlagNonNegativeZero}; all-zero tiles skip Cover so
+  // zero/cancelled tiles never trigger Wide allocation. Returns 1 on success
+  // and 0 on Wide allocation failure without modifying `*dst` (callers map 0
+  // to Status::kMemoryLimitExceeded, matching TryAddBits).
+  [[nodiscard]] static uint64_t TryAddWindow3(ExactF64Sum* dst, int w0,
+                                              int64_t l0, int64_t l1,
+                                              int64_t l2,
+                                              uint8_t flags) noexcept;
   void Add(double v) {
     if (!TryAddBits(this, std::bit_cast<uint64_t>(v), 1))
       throw std::bad_alloc();
@@ -66,10 +84,10 @@ class ExactF64Sum {
     kNan = 1,
     kPosInf = 2,
     kNegInf = 4,
-    kNonNegativeZero = 8,
-    kSeen = 16
+    kNonNegativeZero = kFlagNonNegativeZero,
+    kSeen = kFlagSeen
   };
-  static constexpr uint32_t kNormalizeEvery = 1U << 10;
+  static constexpr uint32_t kNormalizeEvery = kWindowMaxRows;
   struct Wide;
   // Keep a standard-layout owner. The generated code borrows the digits,
   // while allocation, moves and release stay with the C++ accumulator.
