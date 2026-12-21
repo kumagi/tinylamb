@@ -8612,6 +8612,65 @@ TEST(HighProgramTest, ForwardAndBackwardShrinksCommitOneRevision) {
             std::string::npos);
 }
 
+TEST(HighProgramTest, OnlyAcceptedIntegerBoundsCanEliminateLaterFilters) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("range_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const auto source = Input("t");
+  const auto key = ColumnValueExp("t.k");
+  using enum BinaryOperation;
+  const auto select = [](Plan input, Expression predicate) -> Plan {
+    return std::make_shared<SelectionPlan>(input, predicate, input->GetStats());
+  };
+  const auto positive = select(
+      source, BinaryExpressionExp(ConstantValueExp(Value(0)), kLessThan, key));
+  for (bool empty : {false, true}) {
+    SCOPED_TRACE(empty);
+    const auto test =
+        BinaryExpressionExp(key, empty ? kLessThan : kGreaterThanEquals,
+                            ConstantValueExp(Value(1)));
+    const auto plan = select(positive, test);
+    const auto high = ImportHigh(plan);
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto code = high.Instructions();
+    ASSERT_EQ(code.size(), 3U);
+    ASSERT_TRUE(code[2].reduced_filter);
+    EXPECT_EQ(code[2].predicate_enforced, !empty);
+    EXPECT_EQ(code[2].reduced_filter->contradiction, empty);
+    if (empty) {
+      EXPECT_EQ(high.Cardinality(2).upper_bound, 0U);
+      EXPECT_NE(high.Explain().find("R3=contradiction"), std::string::npos);
+    }
+    LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
+    ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+    const auto restored = std::move(edit).Finish();
+    ASSERT_SUCCESS(restored.GetStatus());
+    EXPECT_FALSE(restored.Instructions()[2].reduced_filter);
+    EXPECT_EQ(restored.Instructions()[2].predicate, test);
+    EXPECT_NE(restored.Cardinality(2).upper_bound, 0U);
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(plan, ctx, {}));
+    DataChunk batch;
+    EXPECT_EQ(exec->NextBatch(&batch), empty ? 0U : 2U);
+    EXPECT_EQ(exec->NextBatch(&batch), 0U);
+    ASSERT_SUCCESS(exec->GetStatus());
+  }
+  for (const auto& predicate :
+       {BinaryExpressionExp(key, kLessThan, ConstantValueExp(Value(INT64_MIN))),
+        BinaryExpressionExp(key, kGreaterThan,
+                            ConstantValueExp(Value(INT64_MAX))),
+        BinaryExpressionExp(key, kLessThan, ConstantValueExp(Value(1.0))),
+        BinaryExpressionExp(ColumnValueExp("t.x"), kLessThan,
+                            ConstantValueExp(Value(1))),
+        BinaryExpressionExp(key, kGreaterThan, ConstantValueExp(Value(1)))}) {
+    const auto high = ImportHigh(select(positive, predicate));
+    ASSERT_SUCCESS(high.GetStatus());
+    EXPECT_FALSE(high.Instructions().back().reduced_filter);
+  }
+}
+
 TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
   const auto key =
       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,

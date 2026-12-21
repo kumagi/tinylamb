@@ -1087,6 +1087,45 @@ def sqlLtConst (c : Int) : SqlVal Int → SqlBool
   | some v => if v < c then .tTrue else .tFalse
   | none   => .tNull
 
+/-- LambIR R3 may drop a weaker, pure lower bound on the same integer slot.
+The premise comes from an earlier WHERE, so NULL has already been rejected. -/
+theorem prior_gt_implies_weaker {x : SqlVal Int} {lo weaker : Int}
+    (prior : (sqlGtConst lo x).inWhere = true) (h : weaker ≤ lo) :
+    (sqlGtConst weaker x).inWhere = true := by
+  cases x with
+  | none => contradiction
+  | some v =>
+    by_cases hv : v > lo
+    · rw [sqlGtConst, ite_eq_left (show v > weaker by omega)]
+      rfl
+    · simp [sqlGtConst, hv, SqlBool.inWhere] at prior
+
+/-- LambIR R3 may turn a contradictory pure upper bound into a rejecting
+filter on successful input. The earlier stage still runs and its error survives.
+The endpoint arithmetic is mathematical and requires no machine increment. -/
+theorem prior_gt_disjoint_lt {Row E : Type} (key : Row → SqlVal Int)
+    (input : Except E (Rel Row)) {lo hi : Int} (gap : hi ≤ lo + 1)
+    (prior : ∀ rows, input = .ok rows → ∀ row ∈ rows,
+      (sqlGtConst lo (key row)).inWhere = true) :
+    input.map (select (fun row => sqlLtConst hi (key row))) =
+      input.map (fun _ => ([] : Rel Row)) := by
+  cases input with
+  | error e => rfl
+  | ok rows =>
+    have reject : ∀ row ∈ rows, (sqlLtConst hi (key row)).inWhere = false := by
+      intro row mem
+      have accepted := prior rows rfl row mem
+      cases h : key row with
+      | none => rfl
+      | some v =>
+        rw [h] at accepted
+        by_cases hv : v > lo
+        · rw [sqlLtConst, ite_eq_right (show ¬v < hi by omega)]
+          rfl
+        · simp [sqlGtConst, hv, SqlBool.inWhere] at accepted
+    exact congrArg Except.ok (List.filter_eq_nil_iff.mpr fun row mem => by
+      simp [reject row mem])
+
 private def negSqlVal : SqlVal Int → SqlVal Int
   | some v => some (-v)
   | none   => none

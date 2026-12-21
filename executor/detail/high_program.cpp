@@ -31,6 +31,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/int64_bound.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -2260,7 +2261,19 @@ Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
 }  // namespace
 
 void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
-  using PredMap = std::unordered_map<std::string, Expression>;
+  struct Interval {
+    int64_t lo = INT64_MIN, hi = INT64_MAX;
+    void Intersect(const Int64Bound& b) {
+      if (b.lower)
+        lo = std::max(lo, b.value);
+      else
+        hi = std::min(hi, b.value);
+    }
+  };
+  struct PredMap {
+    std::unordered_map<std::string, Expression> predicates;
+    std::unordered_map<size_t, Interval> ranges;
+  };
   std::vector<PredMap> guaranteed(nodes_.size());
 
   enum class Fact { kUnproven, kNew, kDuplicate };
@@ -2268,7 +2281,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
     if (!slot_expr) return Fact::kUnproven;
     auto key = ScalarExpressionCacheKey({slot_expr}, Schema{});
     if (!key) return Fact::kUnproven;
-    return dst.try_emplace(std::move(*key), slot_expr).second
+    return dst.predicates.try_emplace(std::move(*key), slot_expr).second
                ? Fact::kNew
                : Fact::kDuplicate;
   };
@@ -2293,20 +2306,45 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         std::vector<Expression> conjuncts = SplitConjuncts(n.predicate);
         std::vector<Expression> kept;
         kept.reserve(conjuncts.size());
-        bool dropped_any = false;
+        // Only rows that passed an earlier WHERE prove non-NULL. Never
+        // assume that a sibling conjunct was TRUE (NULL AND error).
+        const auto& ranges = guaranteed[src].ranges;
+        bool dropped_any = false, contradiction = false;
         for (const Expression& c : conjuncts) {
           if (!c) {
             continue;
           }
-          const auto fact = add_pred(cur, ReusableSlotExpr(c, n.schema));
+          const auto canonical = ReusableSlotExpr(c, n.schema);
+          const auto fact = add_pred(cur, canonical);
           if (fact == Fact::kUnproven) nodes_[i].unproven_conjunct = true;
           if (fact == Fact::kDuplicate && !n.predicate_enforced) {
             dropped_any = true;
             continue;
           }
+          if (fact == Fact::kNew && !n.predicate_enforced) {
+            if (auto b = ExtractInt64Bound(c);
+                b && b->type == ValueType::kInt64) {
+              const auto slot =
+                  high_detail::ResolveColumnOffset(n.schema, b->column);
+              if (slot && b->Matches(n.schema.GetColumn(*slot)) &&
+                  !n.schema.GetColumn(*slot).IsBool()) {
+                cur.ranges[*slot].Intersect(*b);
+                if (auto prior = ranges.find(*slot); prior != ranges.end()) {
+                  const auto& r = prior->second;
+                  if (b->lower ? r.lo >= b->value : r.hi <= b->value) {
+                    dropped_any = true;
+                    continue;
+                  }
+                  contradiction |= b->lower ? r.hi < b->value : r.lo > b->value;
+                }
+              }
+            }
+          }
           kept.push_back(c);
         }
-        if (dropped_any && !n.predicate_enforced) {
+        if (contradiction && ReusableSlotExpr(n.predicate, n.schema)) {
+          plan.redundant.push_back({i, ConstantValueExp(Value(false)), true});
+        } else if (dropped_any && !n.predicate_enforced) {
           plan.redundant.push_back(
               {i, kept.empty() ? nullptr : CombineConjuncts(std::move(kept))});
         }
@@ -2342,13 +2380,13 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         if (n.Join()->kind == JoinKind::kInner ||
             n.Join()->kind == JoinKind::kLeftOuter ||
             n.Join()->kind == JoinKind::kSingle) {
-          for (const auto& [k, e] : guaranteed[lsrc]) {
-            cur.emplace(k, e);
-          }
+          cur = guaranteed[lsrc];
         }
         if (n.Join()->kind == JoinKind::kInner ||
             n.Join()->kind == JoinKind::kRightOuter) {
-          for (const auto& [k, e] : guaranteed[rsrc]) {
+          for (const auto& [slot, interval] : guaranteed[rsrc].ranges)
+            cur.ranges.emplace(slot + lwidth, interval);
+          for (const auto& [k, e] : guaranteed[rsrc].predicates) {
             add_pred(cur, ShiftSlotExpr(e, lwidth));
           }
         }
@@ -2380,7 +2418,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
     // self join. Each consumer has already copied the guarantees it retains.
     for (size_t j = 0; j < n.inputs.size(); ++j) {
       const size_t source = n.inputs[j].producer;
-      if (Users(source).back() == Use{i, j}) PredMap{}.swap(guaranteed[source]);
+      if (Users(source).back() == Use{i, j}) guaranteed[source] = PredMap{};
     }
   }
 }
@@ -2389,7 +2427,7 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
   if (plan.revision != revision_) return Status::kInvalidArgument;
   if (plan.redundant.empty() && plan.sorts.empty()) return Status::kSuccess;
   // Validate the complete batch before the first write. Each filter loses
-  // at least one conjunct. Each sort gains a finite or stricter limit.
+  // a conjunct or becomes FALSE. Each sort gains a finite or stricter limit.
   for (const auto& change : plan.redundant) {
     const auto& node = nodes_[change.id];
     if (node.op != HighOp::kFilter || !node.predicate ||
@@ -2421,7 +2459,7 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
   for (auto& change : plan.redundant) {
     auto& node = nodes_[change.id];
     node.reduced_filter = std::make_shared<const LambOp::FilterReduction>(
-        node.predicate, change.predicate);
+        node.predicate, change.predicate, change.contradiction);
     node.predicate = std::move(change.predicate);
     node.predicate_enforced = !node.predicate;
     changed[change.id] = std::max(changed[change.id], Impact::kRows);
@@ -2765,7 +2803,9 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
         case HighOp::kFilter:
           out.snapshot_source = in.snapshot_source;
           out.upper_bound = in.upper_bound;
-          if (n.reduced_filter) {
+          if (n.reduced_filter && n.reduced_filter->contradiction) {
+            exact(0);
+          } else if (n.reduced_filter) {
             // A residual conjunction no longer has the original selectivity.
             // Never reuse its old coefficient for a different predicate.
             out.rows.reset();
@@ -3515,7 +3555,9 @@ std::string HighProgram::Explain() const {
     }
     const auto& estimate = cardinality_[i];
     out << " origin=" << n.origin.region << "." << n.origin.operation;
-    if (n.reduced_filter)
+    if (n.reduced_filter && n.reduced_filter->contradiction)
+      out << " R3=contradiction";
+    else if (n.reduced_filter)
       out << (n.predicate ? " filter_residual R3=partial"
                           : " filter_redundant R3=removed");
     else if (n.op == HighOp::kFilter && n.predicate && !n.predicate_enforced)

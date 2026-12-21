@@ -45,6 +45,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/int64_bound.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -690,77 +691,16 @@ void FlattenAndConjuncts(  // NOLINT(misc-no-recursion)
 bool TryExtractInt64Bound(const Expression& expr, const Schema& schema,
                           uint16_t* col_out, VT* col_type_out,
                           int64_t* bound_out, bool* is_lower_out) {
-  if (!expr || expr->Type() != TT::kBinaryExp) {
+  auto bound = ExtractInt64Bound(expr);
+  if (!bound) return false;
+  const int offset = schema.Offset(bound->column);
+  if (offset < 0 || std::cmp_greater(offset, UINT16_MAX) ||
+      !bound->Matches(schema.GetColumn(offset)))
     return false;
-  }
-  const BinaryExpression& bin = expr->AsBinaryExpression();
-  Expression col_expr, const_expr;
-  BO op = bin.Op();
-  if (bin.Left() && bin.Left()->Type() == TT::kColumnValue && bin.Right() &&
-      bin.Right()->Type() == TT::kConstantValue) {
-    col_expr = bin.Left();
-    const_expr = bin.Right();
-  } else if (bin.Left() && bin.Left()->Type() == TT::kConstantValue &&
-             bin.Right() && bin.Right()->Type() == TT::kColumnValue) {
-    col_expr = bin.Right();
-    const_expr = bin.Left();
-    if (op == BO::kLessThan) {
-      op = BO::kGreaterThan;
-    } else if (op == BO::kLessThanEquals) {
-      op = BO::kGreaterThanEquals;
-    } else if (op == BO::kGreaterThan) {
-      op = BO::kLessThan;
-    } else if (op == BO::kGreaterThanEquals) {
-      op = BO::kLessThanEquals;
-    } else {
-      return false;
-    }
-  } else {
-    return false;
-  }
-  const int offset = schema.Offset(col_expr->AsColumnValue().GetColumnName());
-  if (offset < 0 ||
-      std::cmp_greater(offset, std::numeric_limits<uint16_t>::max())) {
-    return false;
-  }
-  const Column& col = schema.GetColumn(offset);
-  if ((col.Type() != VT::kInt64 && col.Type() != VT::kDate) ||
-      col.IsUnsigned()) {
-    return false;
-  }
-  const Value& cv = const_expr->AsConstantValue().GetValue();
-  if (cv.IsNull() || cv.IsUnsigned() || cv.type != col.Type()) {
-    return false;
-  }
-  const int64_t val = cv.value.int_value;
-  int64_t closed_bound = val;
-  bool is_lower = false;
-  switch (op) {
-    case BO::kGreaterThanEquals:
-      is_lower = true;
-      break;
-    case BO::kGreaterThan:
-      if (val == std::numeric_limits<int64_t>::max()) {
-        return false;
-      }
-      closed_bound = val + 1;
-      is_lower = true;
-      break;
-    case BO::kLessThanEquals:
-      break;
-    case BO::kLessThan:
-      if (val == std::numeric_limits<int64_t>::min()) {
-        return false;
-      }
-      closed_bound = val - 1;
-      break;
-    default:
-      return false;
-  }
   *col_out = static_cast<uint16_t>(offset);
-  *col_type_out = col.Type();
-  *bound_out = closed_bound;
-  *is_lower_out = is_lower;
+  *col_type_out = bound->type;
+  *bound_out = bound->value;
+  *is_lower_out = bound->lower;
   return true;
 }
 

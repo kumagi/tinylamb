@@ -488,6 +488,7 @@ struct LambOp {
   // Revalidate R3 against the new inputs when importing a bound program.
   struct FilterReduction {
     Expression original, residual;
+    bool contradiction{};
   };
   std::shared_ptr<const FilterReduction> reduced_filter;
   std::shared_ptr<const CosineRangeFilter> vector_range;
@@ -787,6 +788,7 @@ class LambEditor {
   struct FilterEdit {
     size_t id;
     Expression predicate;
+    bool contradiction{};
   };
   struct SortEdit {
     size_t id, limit;
