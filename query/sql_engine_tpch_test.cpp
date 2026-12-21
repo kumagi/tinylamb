@@ -651,29 +651,6 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   Run(*database_, context, orders.str());
   Run(*database_, context, lineitems.str());
 
-  struct ScopedGroupedRoute {
-    ScopedGroupedRoute() {
-      const char* prev = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-      if (prev != nullptr) {
-        saved_ = prev;
-      }
-      ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "relational", 1);
-    }
-    ScopedGroupedRoute(const ScopedGroupedRoute&) = delete;
-    ScopedGroupedRoute& operator=(const ScopedGroupedRoute&) = delete;
-    ScopedGroupedRoute(ScopedGroupedRoute&&) = delete;
-    ScopedGroupedRoute& operator=(ScopedGroupedRoute&&) = delete;
-    ~ScopedGroupedRoute() {
-      if (saved_.has_value()) {
-        ::tinylamb::platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_->c_str(),
-                                     1);
-      } else {
-        ::tinylamb::platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-      }
-    }
-    std::optional<std::string> saved_;
-  } grouped_route_guard;
-
   SqlEngine engine(*database_);
   engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(

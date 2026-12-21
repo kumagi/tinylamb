@@ -1430,29 +1430,19 @@ std::string RunJoinIteration(std::mt19937& rng, bool verbose, JoinStats* stats,
            pre.GetMessage() + "\n";
   }
   ctx = db.BeginContext();
-  const char* prev_route =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  const std::string saved_route = (prev_route != nullptr) ? prev_route : "";
-  const int num_modes = large ? 3 : 4;
+  const int num_modes = large ? 2 : 3;
   for (const QueryExpect& qe : t.queries) {
     for (int mode = 0; mode < num_modes; ++mode) {
-      if (mode == 2) {
-        platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "cascades");
-      } else if (prev_route != nullptr) {
-        platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-      } else {
-        platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-      }
       std::optional<ScopedQueryMemory> low_mem;
-      if (mode == 3) {
+      if (mode == 2) {
         low_mem.emplace(512);
       }
       std::string error;
       auto got =
           RunQuery(db, ctx, qe.sql, &error, /*force_relational=*/mode == 1);
       if (!got.has_value()) {
-        // An error that appears only in the indexed / relational / cascades /
-        // spill mode is exactly what the index-independence oracle must catch;
+        // An error that appears only in the indexed / relational / spill
+        // mode is exactly what the index-independence oracle must catch;
         // silently skipping it hides the regression (and differs from replay).
         report += std::string("[JOIN-MODE ERROR] mode=") +
                   std::to_string(mode) + " " + qe.sql + "\n  " + error + "\n";
@@ -1474,14 +1464,9 @@ std::string RunJoinIteration(std::mt19937& rng, bool verbose, JoinStats* stats,
         std::sort(expected.begin(), expected.end());
       }
       if (actual != expected) {
-        if (prev_route != nullptr) {
-          platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-        } else {
-          platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-        }
-        static constexpr std::array<const char*, 4> kModeTags = {
+        static constexpr std::array<const char*, 3> kModeTags = {
             "[JOIN-INDEXED MISMATCH] ", "[JOIN-RELATIONAL MISMATCH] ",
-            "[JOIN-CASCADES MISMATCH] ", "[JOIN-SPILL MISMATCH] "};
+            "[JOIN-SPILL MISMATCH] "};
         report +=
             std::string(kModeTags[static_cast<size_t>(mode)]) + qe.sql + "\n";
         report += "  expected (" + std::to_string(expected.size()) + "):\n";
@@ -1495,11 +1480,6 @@ std::string RunJoinIteration(std::mt19937& rng, bool verbose, JoinStats* stats,
         return report;
       }
     }
-  }
-  if (prev_route != nullptr) {
-    platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-  } else {
-    platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
   }
   if (report.empty() && ctx.txn_.PreCommit() == Status::kSuccess) {
     ctx = db.BeginContext();
@@ -1668,17 +1648,8 @@ std::string ReplayJoinTrace(const JoinTrace& trace, bool verbose) {
       !rep.empty()) {
     return rep;
   }
-  const char* prev_route =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  const std::string saved_route = (prev_route != nullptr) ? prev_route : "";
-  platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "cascades");
-  std::string rep = check_queries(false, "[JOIN-CASCADES REPLAY MISMATCH]");
-  if (prev_route != nullptr) {
-    platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-  } else {
-    platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-  }
-  if (rep.empty() && trace.setup.size() > 4) {
+  std::string rep;
+  if (trace.setup.size() > 4) {
     ScopedQueryMemory low_mem(512);
     rep = check_queries(false, "[JOIN-SPILL REPLAY MISMATCH]");
   }

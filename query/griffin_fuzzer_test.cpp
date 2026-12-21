@@ -211,7 +211,7 @@ TEST(GriffinFuzzer,
   // table-qualified columns r.lk / gk.y must be rejected consistently by all
   // routes) and 9473164197374685349, 3047919724090122967, 12281152844797537137
   // (Root Cause 2B: bare non-grouped columns over LEFT JOIN + GROUP BY must
-  // not change representative row under TINYLAMB_GROUPED_ROUTE=cascades).
+  // not change representative row across routes).
   for (uint64_t seed : {
            17154338944608924769ULL,
            10946922447985395703ULL,

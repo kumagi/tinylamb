@@ -1303,7 +1303,6 @@ TEST_F(RelationalRegressionTest, RebucketLeftJoinHistMatchesCanonical) {
 
 TEST_F(RelationalRegressionTest,
        PartitionedRevenueMergesUnorderedKeysAndDeclinesDuplicates) {
-  ScopedEnvVar route("TINYLAMB_GROUPED_ROUTE", "cascades");
   auto& budget = ProcessMemoryBudget::Global();
   const bool old_spill = budget.AlwaysSpillEnabled();
   const size_t old_op = budget.OpMemoryOverrideBytes();

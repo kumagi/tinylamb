@@ -487,7 +487,6 @@ TEST_F(PipelineP3aSqlTest, SpilledDistinctKeepsTheOrderTheOptimizerRelies) {
 TEST_F(PipelineP3aSqlTest, DefaultGroupedQueryUsesOocPipelineWithoutLegacy) {
   OocKnobsResetGuard reset_knobs;
   EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
-  EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
   EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
   EnvVarGuard enable_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", "1");
   PopulateJoinAggDataset(this, /*fact_rows=*/1200, /*dim_rows=*/100);
@@ -547,7 +546,6 @@ TEST_F(PipelineP3aSqlTest,
        SingleTableGroupByPreservesFastPathAndSpillsUnderTightBudget) {
   OocKnobsResetGuard reset_knobs;
   EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
-  EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
   EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
   EnvVarGuard enable_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", nullptr);
   PopulateJoinAggDataset(this, /*fact_rows=*/2000, /*dim_rows=*/200);
@@ -598,7 +596,6 @@ TEST_F(PipelineP3aSqlTest,
        DerivedGroupedSubqueryAndScalarAggExecuteWithoutLegacySource) {
   OocKnobsResetGuard reset_knobs;
   EnvVarGuard exec_guard("TINYLAMB_EXEC_ENGINE", nullptr);
-  EnvVarGuard route_guard("TINYLAMB_GROUPED_ROUTE", nullptr);
   EnvVarGuard disable_guard("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
   EnvVarGuard enable_guard("TINYLAMB_ENABLE_GROUPED_PIPELINE", nullptr);
   PopulateJoinAggDataset(this, /*fact_rows=*/2000, /*dim_rows=*/200);

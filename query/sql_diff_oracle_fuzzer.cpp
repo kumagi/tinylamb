@@ -464,20 +464,17 @@ std::string RunMode(Database& db, TransactionContext& ctx,
   std::optional<std::vector<Row>> rows;
   if (mode == 0) {
     rows = RunRows(db, ctx, sql, false, error);
-  } else if (mode == 1) {
+  } else {
     ScopedEnv bytecode("TINYLAMB_DISABLE_BYTECODE", "1");
     ScopedEnv fuse("TINYLAMB_FUSE_SIBLING_AGG", "0");
     rows = RunRows(db, ctx, sql, true, error);
-  } else {
-    ScopedEnv route("TINYLAMB_GROUPED_ROUTE", "cascades");
-    rows = RunRows(db, ctx, sql, false, error);
   }
   if (!rows.has_value()) {
     return {};
   }
   *dump = SortedDump(*rows);
-  static constexpr std::array<const char*, 3> kNames = {"default", "relational",
-                                                        "grouped"};
+  static constexpr std::array<const char*, 2> kNames = {"default",
+                                                        "relational"};
   return kNames[static_cast<size_t>(mode)];
 }
 
@@ -486,7 +483,7 @@ std::string CheckDqp(Database& db, TransactionContext& ctx,
   for (const std::string& sql : trace.queries) {
     std::vector<std::pair<std::string, std::string>> ran;
     std::vector<std::string> errors;
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 2; ++mode) {
       std::string error;
       std::string dump;
       const std::string name = RunMode(db, ctx, sql, mode, &dump, &error);

@@ -438,10 +438,8 @@ TEST_F(TpcdsQueryTest, AllQueriesAvoidCrossProducts) {
 }
 
 TEST_F(TpcdsQueryTest, CascadesCoreQueriesAvoidCrossProducts) {
-  // Route-agnostic shape guard: whichever planner selects the core (the
-  // Cascades GroupByPlan bridge or the relational route under
-  // TINYLAMB_GROUPED_ROUTE=relational), every query here must join through
-  // hash joins — no cross products, no nested-loop fallback.
+  // Route-agnostic shape guard: every query here must join through hash joins
+  // — no cross products, no nested-loop fallback.
   constexpr std::array<std::string_view, 8> names{"q3",  "q7",  "q13", "q17",
                                                   "q26", "q42", "q52", "q55"};
   for (const std::string_view name : names) {
@@ -453,10 +451,9 @@ TEST_F(TpcdsQueryTest, CascadesCoreQueriesAvoidCrossProducts) {
     SCOPED_TRACE(name);
     EXPECT_EQ(plan.find("Cross Join"), std::string::npos) << plan;
     if (plan.find("RelationalExecutor") != std::string::npos) {
-      // TINYLAMB_GROUPED_ROUTE=relational: the runtime counters carry the
-      // join kinds.  (The relational route may fall back to nested loops on
-      // OR-branch shapes the Cascades core reduces to hash joins — q13 —
-      // so only the cross-product ban is enforced here.)
+      // Fallback path: the runtime counters carry the join kinds (may fall
+      // back to nested loops on OR-branch shapes like q13, so only the
+      // cross-product ban is enforced here).
       EXPECT_EQ(plan.find("Cross Join"), std::string::npos) << plan;
     } else {
       EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;

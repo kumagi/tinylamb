@@ -2206,7 +2206,7 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
 
   // Cross-mode / index-independence verification: re-verify every recorded
   // aggregate/window query after building secondary indexes + ANALYZE, and
-  // under the Cascades grouped route (TINYLAMB_GROUPED_ROUTE=cascades).
+  // under tight query memory (spill).
   ApplyIndexSpec(db, ctx, "CREATE INDEX idx_t_a ON t(a) INCLUDE(b);");
   ApplyIndexSpec(db, ctx, "CREATE INDEX idx_t_b ON t(b);");
   {
@@ -2226,20 +2226,10 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
            std::string(pre.GetMessage()) + "\n";
   }
   ctx = db.BeginContext();
-  const char* prev_route =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  const std::string saved_route = (prev_route != nullptr) ? prev_route : "";
-  const int num_passes = large ? 2 : 4;
+  const int num_passes = large ? 1 : 2;
   for (int pass = 0; pass < num_passes; ++pass) {
-    if (pass == 1 || pass == 3) {
-      platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "cascades");
-    } else if (prev_route != nullptr) {
-      platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-    } else {
-      platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-    }
     std::optional<ScopedQueryMemory> low_mem;
-    if (pass >= 2) {
+    if (pass == 1) {
       low_mem.emplace(512);
     }
     for (const AggQueryExpect& qe : t.queries) {
@@ -2247,34 +2237,20 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
       auto got = RunQuery(db, ctx, qe.sql, &error);
       if (!got.has_value()) {
         // The first evaluation succeeded for this query, so a failure in a
-        // re-verification pass (INDEXED/CASCADES/SPILL) is a real divergence,
+        // re-verification pass (INDEXED/SPILL) is a real divergence,
         // not an expected rejection. Report it like any other mismatch.
-        static constexpr std::array<const char*, 4> kPassTags = {
-            "[AGGREGATE-INDEXED MISMATCH] ", "[AGGREGATE-CASCADES MISMATCH] ",
-            "[AGGREGATE-SPILL MISMATCH] ",
-            "[AGGREGATE-CASCADES-SPILL MISMATCH] "};
+        static constexpr std::array<const char*, 2> kPassTags = {
+            "[AGGREGATE-INDEXED MISMATCH] ", "[AGGREGATE-SPILL MISMATCH] "};
         report = std::string(kPassTags[static_cast<size_t>(pass)]) + qe.sql +
                  "\n  re-verification query failed: " + error + "\n";
-        if (prev_route != nullptr) {
-          platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-        } else {
-          platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-        }
         return report;
       }
       const std::vector<std::string> actual = FormatRows(*got);
       std::vector<std::string> expected = qe.expected;
       std::sort(expected.begin(), expected.end());
       if (actual != expected && !RowsAlmostEqual(actual, expected)) {
-        if (prev_route != nullptr) {
-          platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-        } else {
-          platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-        }
-        static constexpr std::array<const char*, 4> kPassTags = {
-            "[AGGREGATE-INDEXED MISMATCH] ", "[AGGREGATE-CASCADES MISMATCH] ",
-            "[AGGREGATE-SPILL MISMATCH] ",
-            "[AGGREGATE-CASCADES-SPILL MISMATCH] "};
+        static constexpr std::array<const char*, 2> kPassTags = {
+            "[AGGREGATE-INDEXED MISMATCH] ", "[AGGREGATE-SPILL MISMATCH] "};
         report +=
             std::string(kPassTags[static_cast<size_t>(pass)]) + qe.sql + "\n";
         report += "  expected (" + std::to_string(expected.size()) + "):\n";
@@ -2288,11 +2264,6 @@ std::string RunAggregateIteration(std::mt19937& rng, bool verbose,
         return report;
       }
     }
-  }
-  if (prev_route != nullptr) {
-    platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-  } else {
-    platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
   }
 
   // TLCS-compacted storage cross-check: compact `t` into immutable `.tlcs`
@@ -2522,36 +2493,10 @@ std::string ReplayAggregateTrace(const AggTrace& trace, bool verbose) {
       !rep.empty()) {
     return rep;
   }
-  const char* prev_route =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  const std::string saved_route = (prev_route != nullptr) ? prev_route : "";
-  platform::SetEnv("TINYLAMB_GROUPED_ROUTE", "cascades");
-  // Restore on every exit path (including exceptions) so the override cannot
-  // leak into later fuzz iterations or tests in the same process.
-  UnwindGuard route_restore([&] {
-    if (prev_route != nullptr) {
-      platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-    } else {
-      platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-    }
-  });
-  std::string rep = check_all("[AGGREGATE-CASCADES REPLAY MISMATCH]");
-  if (rep.empty() && trace.setup.size() > 4) {
+  std::string rep;
+  if (trace.setup.size() > 4) {
     ScopedQueryMemory low_mem(512);
-    rep = check_all("[AGGREGATE-CASCADES-SPILL REPLAY MISMATCH]");
-    if (rep.empty()) {
-      if (prev_route != nullptr) {
-        platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-      } else {
-        platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
-      }
-      rep = check_all("[AGGREGATE-SPILL REPLAY MISMATCH]");
-    }
-  }
-  if (prev_route != nullptr) {
-    platform::SetEnv("TINYLAMB_GROUPED_ROUTE", saved_route.c_str());
-  } else {
-    platform::UnsetEnv("TINYLAMB_GROUPED_ROUTE");
+    rep = check_all("[AGGREGATE-SPILL REPLAY MISMATCH]");
   }
 
   // TLCS-compacted storage cross-check on replay.

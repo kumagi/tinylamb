@@ -730,10 +730,8 @@ struct RunOutcome {
 };
 
 RunOutcome RunStatement(Database& db, TransactionContext& ctx,
-                        const std::string& sql, bool force_relational = false,
-                        bool force_cascades_grouped = false) {
+                        const std::string& sql, bool force_relational = false) {
   RunOutcome outcome;
-  (void)force_cascades_grouped;
   SqlEngine engine(db);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
@@ -924,29 +922,6 @@ std::string CheckEvaluationPaths(Database& db, TransactionContext& ctx,
       }
       for (const std::string& row : rel.rows) {
         report += "  relational| " + row + "\n";
-      }
-      return report;
-    }
-
-    const RunOutcome cas =
-        RunStatement(db, ctx, sql, /*force_relational=*/false,
-                     /*force_cascades_grouped=*/true);
-    if (cas.threw) {
-      return "[GRIFFIN-THROW-CASCADES] " + sql + "\n  what: " + cas.error +
-             "\n";
-    }
-    if (cas.ran != first.ran) {
-      return "[GRIFFIN-CASCADES-PATH MISMATCH] " + sql +
-             "\n  default ran=" + (first.ran ? "true" : "false") +
-             " cascades ran=" + (cas.ran ? "true" : "false") + "\n";
-    }
-    if (cas.ran && cas.rows != first.rows) {
-      std::string report = "[GRIFFIN-CASCADES MISMATCH] " + sql + "\n";
-      for (const std::string& row : first.rows) {
-        report += "  default | " + row + "\n";
-      }
-      for (const std::string& row : cas.rows) {
-        report += "  cascades| " + row + "\n";
       }
       return report;
     }

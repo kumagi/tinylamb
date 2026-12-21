@@ -1102,9 +1102,8 @@ bool CheckIdx(Database& db, TransactionContext& ctx, const OracleTrace& t,
 // Cross-mode / cross-engine differential oracle: compares composite queries
 // across (1) unindexed relational AST fallback (TINYLAMB_DISABLE_BYTECODE=1,
 // TINYLAMB_FUSE_SIBLING_AGG=0, SetForceRelationalFallback(true)), (2) default
-// Cascades/Relational + Bytecode/JIT, (3) Cascades GROUP BY route
-// (TINYLAMB_GROUPED_ROUTE=cascades), and (4) USING lstable PAX columnar tables
-// after ANALYZE.
+// Cascades/Relational + Bytecode/JIT, and (3) USING lstable PAX columnar
+// tables after ANALYZE.
 bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
                 std::string* report, bool verbose) {
   if (t.xmode_probes.empty() || t.table.empty()) {
@@ -1205,27 +1204,6 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
       note_skip("opt", error);
     }
 
-    // Mode B: Cascades GROUP BY route (TINYLAMB_GROUPED_ROUTE=cascades).
-    {
-      ScopedEnv gr("TINYLAMB_GROUPED_ROUTE", "cascades");
-      if (auto cas_rows =
-              RunRowsMode(db, ctx, sql, /*force_relational=*/false, &error);
-          cas_rows.has_value()) {
-        const std::vector<std::string> s_cas = SerializeSorted(*cas_rows);
-        if (s_cas != s_ref) {
-          *report += "[XMODE-CASCADES MISMATCH]\n";
-          *report += "  query: " + sql + "\n";
-          *report += "  expected (" + std::to_string(s_ref.size()) + "):\n" +
-                     DumpRows(s_ref);
-          *report += "  actual (" + std::to_string(s_cas.size()) + "):\n" +
-                     DumpRows(s_cas);
-          return true;
-        }
-      } else {
-        note_skip("cascades", error);
-      }
-    }
-
     // Mode C: USING lstable PAX columnar store + ANALYZE.
     if (lst_ready) {
       const std::string lsql = substitute_lst(sql);
@@ -1244,27 +1222,6 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
         }
       } else {
         note_skip("lstable", error);
-      }
-      // Mode D: USING lstable + Cascades GROUP BY route.
-      {
-        ScopedEnv gr("TINYLAMB_GROUPED_ROUTE", "cascades");
-        if (auto lst_cas_rows =
-                RunRowsMode(db, ctx, lsql, /*force_relational=*/false, &error);
-            lst_cas_rows.has_value()) {
-          const std::vector<std::string> s_lst_cas =
-              SerializeSorted(*lst_cas_rows);
-          if (s_lst_cas != s_ref) {
-            *report += "[XMODE-LSTABLE-CASCADES MISMATCH]\n";
-            *report += "  query: " + sql + "\n";
-            *report += "  expected (" + std::to_string(s_ref.size()) + "):\n" +
-                       DumpRows(s_ref);
-            *report += "  actual (" + std::to_string(s_lst_cas.size()) +
-                       "):\n" + DumpRows(s_lst_cas);
-            return true;
-          }
-        } else {
-          note_skip("lstable-cascades", error);
-        }
       }
     }
 
@@ -1286,24 +1243,6 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
         }
       } else {
         note_skip("spill", error);
-      }
-      ScopedEnv gr("TINYLAMB_GROUPED_ROUTE", "cascades");
-      if (auto cas_spill_rows =
-              RunRowsMode(db, ctx, sql, /*force_relational=*/false, &error);
-          cas_spill_rows.has_value()) {
-        const std::vector<std::string> s_cas_spill =
-            SerializeSorted(*cas_spill_rows);
-        if (s_cas_spill != s_ref) {
-          *report += "[XMODE-CASCADES-SPILL MISMATCH]\n";
-          *report += "  query: " + sql + "\n";
-          *report += "  expected (" + std::to_string(s_ref.size()) + "):\n" +
-                     DumpRows(s_ref);
-          *report += "  actual (" + std::to_string(s_cas_spill.size()) +
-                     "):\n" + DumpRows(s_cas_spill);
-          return true;
-        }
-      } else {
-        note_skip("cascades-spill", error);
       }
     }
   }
