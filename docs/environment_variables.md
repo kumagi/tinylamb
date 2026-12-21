@@ -107,7 +107,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_DELIMITED_CAPTURE_JIT` | Use the checked regex evaluator for anchored group keys that can be lowered to a delimited capture. |
 | `TINYLAMB_DISABLE_FUSED_CAPTURE_HAVING` | Keep the ordinary two-stage aggregate for delimited capture group keys and do not collect reusable bucket proposals. |
 | `TINYLAMB_DISABLE_GROUP_HASH_JIT` | Use scalar hashing and the shared bitmap for near-unique TLCS numeric-key groups. |
-| `TINYLAMB_DISABLE_FAST_COMPOSE` | Any value, including `0` or an empty string, disables fast composition of branchless programs (`expression/jit.cpp`). |
+| `TINYLAMB_DISABLE_FAST_COMPOSE` | A truthy value (`platform::EnvTruthy`, treating `0`/`false`/`off`/`no` as false) disables fast composition of branchless programs (`expression/jit.cpp`). |
 | `TINYLAMB_DISABLE_STAGE_JIT` | A truthy value (`platform::EnvTruthy`) disables native hash probes for join and grouping, the compact aggregate update kernel, and R4b warm-cache stage JIT lookups (e.g. `executor/detail/batch_expression.cpp`). Pipeline control flow (`JitBatchKernel`) runs directly as a C++ loop (Tier C0) and is not LLVM-compiled. |
 | `TINYLAMB_DISABLE_SHARDED_DUPLICATE_SIEVE` | Keep the shared duplicate bitmap and full-key replay when the ordinal-based sharded path is eligible. |
 | `TINYLAMB_DISABLE_DATE_PART_HASH_JIT` | Use ordinary timestamp extraction and mixed-key hashing for eligible UTC group keys. |

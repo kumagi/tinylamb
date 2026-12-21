@@ -178,7 +178,7 @@ emitting checked kernels that report guarded runtime errors and fall back to
 Bytecode/AST when triggered (`executor/selection.cpp`); checked variants flag integer wraps via output
 booleans so callers raise the same overflow error as AST without C++ throws.
 Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT` and `TINYLAMB_JIT_DUMP_DIR`
-control LLVM O3 middle-end optimization and IR/object dumps (see
+control LLVM O2 middle-end optimization and IR/object dumps (see
 `docs/jit_profile.md` and `docs/environment_variables.md`). Coverage lives in
 `differential_test.cpp` (`Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths`)
 and `bytecode_test.cpp` (`D7_*`).
