@@ -266,9 +266,9 @@ relational executor; each needs its own design note):
   outer joins, and a memo-level (vs statement-level) unused-outer-side
   elimination; null-rejection analysis must still gate every remaining
   pushdown rule and commutativity restriction.
-- Subquery decorrelation into SemiJoin/AntiJoin: `in_list_to_semi_join` and
-  `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join`
-  are registered and gated (see `docs/cascades_optimizer.md`), and
+- Subquery decorrelation into SemiJoin/AntiJoin: `in_list_to_semi_join` is
+  registered and gated (semi/anti hash-join reduction is gated directly in
+  `plan/implementation_rules.cpp`; see `docs/cascades_optimizer.md`), and
   statement-level `TryDecorrelate` (`plan/optimizer.cpp`) wraps canonical
   WHERE `IN`/`EXISTS`/`NOT EXISTS` conjuncts into semi/anti `ProductPlan`
   nodes (bypassing the relational route via
@@ -316,7 +316,8 @@ before `ImportLamb`:
         and [`query/grouped_pipeline_lowering.hpp`](../query/grouped_pipeline_lowering.hpp).
       - Enable cost-based multi-table **Eager / Partial Aggregation Pushdown
         (`EagerAggOverJoin`)** across key-preserving and functional-dependency
-        joins, cost-based `SortAggregate` vs `HashAggregate` physical order
+        joins, cost-based `StreamAggregate` vs `HashAggregate` (plus the `Sort`
+        enforcer) physical order
         delivery into parent joins and window operators, and unified cost
         comparison of `groupjoin` / `HighRepeat` weight propagation via the
         shared `PhysicalFacts` and `AggregateCapabilities` contract in

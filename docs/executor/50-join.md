@@ -302,31 +302,12 @@ unsigned は拒否）を持つ区間結合を、右キーの整列済み配列�
 実装規則は `plan/band_join_plan.cpp`、実行器は `executor/detail/pipeline/ooc_join_cte_sources.cpp`（`OocBandJoinSource`；旧 `executor/band_join.cpp` は Wave 9a で廃止）、回帰は `executor/band_join_test.cpp` と `executor/detail/pipeline/pipeline_p3b_test_part2.cpp` にある。
 索引の stale read を検出した場合の fallback は factory 側で決める。
 
-## 13. `ZigZagJoin`
+## 13. `ZigZagJoin`（撤去済み）
 
-`ZigZagJoin` は、左右の入力が索引の昇順で読み取れる場合の、INNER 結合専用
-演算子である。実装規則は両側の子が `IndexScan` / `IndexOnlyScan` の実体で
-あり、結合キーがそれぞれの索引の順序キーとして先行し、署名付き `INT64` の
-単一キーであることを要求する。結合述語は `=`、`<`、`<=`、`>`、`>=` の
-いずれか一つで、`IS NOT NULL` 述語だけが追加されてよい。
-
-右側の可視行を一度だけ索引から読み、左側を索引順でストリーミングする。
-右側のメモリ上のキー列に対して左キーごとに二分探索し、候補範囲の行を
-左行の順序で返す。同じキーの重複は SQL どおり直積になり、unique 索引でも
-特別な短絡は行わない。出力は左キーの昇順を保持し、`Next` と `NextBatch`
-は同じ行順序を使う。出力位置には左側の `RowPosition` を付ける。
-
-`NULL` は候補にならず、等値・range の両方で一致しない。空入力は正常な空
-出力であり、子側のエラーと述語評価エラーは sticky status になる。入力の
-キー順、型、値域が契約外なら status error になる。処理範囲は
-`IndexOnlyScan` の可視性確認、unique/non-unique の索引値表現、left row の
-位置を保持するため、`IndexOnlyScan` を heap visibility 省略として扱わない。
-
-この実装は右側の一時行を保持するため、メモリは右側の可視行数に比例する。
-複合キー、NULL-safe equality、複数の述語、非整数、outer / semi / anti、
-`RowPosition` 必須の要求、順序付きではない子計画は lowered されない。
-索引の stale read を検出した場合は factory が述語付き `NestedLoopJoin` へ
-fallback し、削除済み・未公開の索引行をこの演算器で推測しない。
+`ZigZagJoin`（`executor/zigzag_join.*`、`plan/zigzag_join_plan.*`、物理規則
+`zigzag_join`）は撤去済みである。両側に昇順索引がある単一 `INT64` キーの
+等値・範囲結合は、`MergeJoin`・`BandJoin`・`HashJoin`・`LookupJoin`・入れ子
+ループ結合の正規経路で処理する。
 
 ## 14. `LateMaterializationJoin`
 
@@ -393,7 +374,7 @@ unique、error、batch、rowid、row position、stale index）、
 | 大きな等値結合、順序不要 | ハッシュ結合 |
 | 作業メモリに収まらない等値結合 | ハイブリッドまたは区画化ハッシュ結合 |
 | 両入力が既に同じキー順 | マージ結合 |
-| 両側に昇順索引がある単一INT64キー | ZigZag結合 |
+| 両側に昇順索引がある単一INT64キー | 専用 ZigZagJoin は撤去済み。マージ結合・BandJoin・ハッシュ結合・索引結合で処理する |
 | 大きな整列済み入力 | 並列マージ結合 |
 | 非相関化できない相関 | Apply |
 | 直近の時系列対応 | 専用 AsOfJoin は撤去済み。通常の結合・順位・絞り込みで表現する |

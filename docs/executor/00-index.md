@@ -76,7 +76,6 @@ SQL の問い合わせは、求める結果を宣言する。実行エンジン�
 | `ParallelMergeJoin` | キー範囲を分割して並列マージする | [並列マージ結合](50-join.md#9-parallelmergejoin) |
 | `ApplyExecutor` | 外側行ごとに相関内側計画を実行する | [Apply](50-join.md#10-applyexecutor) |
 | `BandJoin` | 単一キーの区間比較 (`<` `<=` `>` `>=`) を右キー二分探索で結合する | [区間結合](50-join.md#12-bandjoin) |
-| `ZigZagJoin` | 両側索引順の単一 INT64 キーで順序比較結合をする | [ZigZag結合](50-join.md#13-zigzagjoin) |
 
 ### 整列・重複除去・集合
 
@@ -96,9 +95,8 @@ SQL の問い合わせは、求める結果を宣言する。実行エンジン�
 | 演算子 | 役割 | 詳細 |
 |---|---|---|
 | `AggregationExecutor` | グループなしの集約結果を 1 行作る | [単一集約](70-aggregation.md#3-aggregationexecutor) |
-| `HashAggregateExecutor` | グループ集約をハッシュ表と必要時の再分割スピルで行う | [三方式](70-aggregation.md#10-groupedaggregate-の三方式) |
-| `SortAggregateExecutor` | 入力をキー整列して連続一群ずつ畳み込む | [三方式](70-aggregation.md#10-groupedaggregate-の三方式) |
-| `StreamAggregateExecutor` | 既整列入力を整列なしで一群ずつ畳み込む | [三方式](70-aggregation.md#10-groupedaggregate-の三方式) |
+| `HashAggregateExecutor` | グループ集約をハッシュ表と必要時の再分割スピルで行う | [二方式](70-aggregation.md#10-groupedaggregate-の二方式) |
+| `StreamAggregateExecutor` | 既整列入力を整列なしで一群ずつ畳み込む | [二方式](70-aggregation.md#10-groupedaggregate-の二方式) |
 | `ParallelAggregationExecutor` | ワーカーの部分状態を番号順に併合する | [並列集約](70-aggregation.md#4-parallelaggregationexecutor) |
 | `WindowExecutor` | パーティション、順序、フレームごとの値を付加する | [ウィンドウ](80-window-recursion-distribution.md#1-windowexecutor) |
 

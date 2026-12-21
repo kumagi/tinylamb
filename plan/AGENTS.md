@@ -60,35 +60,31 @@ Wave 10, resolving V4 layering debt).
   only, so the memo never holds one plan under two rule names. Each shape has
   its own `EmitExecutor` in `executor/relational_factory.cpp`.
   Test: `./build/sort_shape_test`.
-- `aggregation_plan.{hpp,cpp}` — one GROUP BY payload, three physical
-  algorithms. `AggregatePayload{group_keys, aggregates, having,
-  estimated_groups, memory}` is what every shape receives, and the base
-  `AggregationPlan` keeps the whole contract (payload accessors, output schema
-  = keys then aggregates, row counts, parameter slots, `EnforcesDistinct` —
-  one row per group, so the keys are unique by construction) plus its
-  historical per-strategy rendering, so `dynamic_pointer_cast<AggregationPlan>`
-  and the keyless scalar callers keep working. `AggregateMemoryPolicy` is the
-  only per-shape logical information: `AggregateGroupCapacity` turns the budget
-  into groups and `AggregateSpillPartitionCount` into partitions, which is what
-  makes the memory decision decidable from an estimate. The three shapes differ
-  in the *order they promise*: `HashAggregatePlan` promises none,
-  `SortAggregatePlan` promises the group-key order (ascending, NULLS first) as
-  a side effect of its sort, and `StreamAggregatePlan` promises it under its
-  input-order contract (`RequiresOrderedInput()`, false for a keyless payload —
-  one group is order independent). `OrderCollation` resolves over the group
-  keys, so a collated key folds the delivered order like a `SortPlan` does.
-  The `aggregation` implementation rule builds the payload from the node's
-  `grouping_sets`/`partition_by` and offers hash + sort always, and the stream
-  shape only when the child already delivers the group-key order
-  (`ChildDeliversGroupKeyOrder`). Both grouped shapes price their spill
-  symmetrically with `EstimateMemorySpillCost` (`O(N * log_F(N / M))` over
-  `AggregateMemoryBudget()`): neither pays spill while estimated groups fit
-  `AggregateGroupCapacity()`, partitioned hash stays cheaper when unordered
-  output is requested, and sort runs win when group-key order avoids a
-  downstream `Sort` enforcer. Each plan
-  type owns one half of the policy (`HashAggregatePlan::SpillPartitionCount`,
-  `SortAggregatePlan::SpillThresholdRows` / `MergeWindowRows`) and the factory
-  hands each half to its own operator.
+- `aggregation_plan.{hpp,cpp}` — one GROUP BY payload, two physical
+  algorithms (`SortAggregatePlan` / `AggregationStrategy::kSort` is retired).
+  `AggregatePayload{group_keys, aggregates, having, estimated_groups, memory}`
+  is what every shape receives, and the base `AggregationPlan` keeps the whole
+  contract (payload accessors, output schema = keys then aggregates, row counts,
+  parameter slots, `EnforcesDistinct` — one row per group, so the keys are
+  unique by construction) plus its historical per-strategy rendering, so
+  `dynamic_pointer_cast<AggregationPlan>` and the keyless scalar callers keep
+  working. `AggregateMemoryPolicy` is the only per-shape logical information:
+  `AggregateGroupCapacity` turns the budget into groups and
+  `AggregateSpillPartitionCount` into partitions, which is what makes the
+  memory decision decidable from an estimate. The two shapes differ in the
+  *order they promise*: `HashAggregatePlan` promises none (ordered consumers
+  over an unordered input get a `Sort` enforcer), and `StreamAggregatePlan`
+  promises the group-key order (ascending, NULLS first) under its input-order
+  contract (`RequiresOrderedInput()`, false for a keyless payload — one group is
+  order independent). `OrderCollation` resolves over the group keys, so a
+  collated key folds the delivered order like a `SortPlan` does. The
+  `aggregation` implementation rule builds the payload from the node's
+  `grouping_sets`/`partition_by` and offers `HashAggregatePlan` always, plus
+  `StreamAggregatePlan` when keyless or when the child already delivers the
+  group-key order (`ChildDeliversGroupKeyOrder`). `HashAggregatePlan` prices
+  its spill with `EstimateMemorySpillCost` (`O(N * log_F(N / M))` over
+  `AggregateMemoryPolicy`, zero while estimated groups fit
+  `AggregateGroupCapacity()`) and exposes `SpillPartitionCount()`.
   Test: `./build/aggregate_shape_test`.
 - `cascades.{hpp,cpp}` — `Memo/Group/LogicalExpression/Pattern/Rule/RuleSet/
   SearchEngine/PhysicalProperties/ImplementationRule/BestPlan`. Groups are
@@ -115,7 +111,7 @@ Wave 10, resolving V4 layering debt).
   Neumann–Radke `LinDP` (arbitrary $N > 63$), Neumann–Moerkotte
   `OrderingEquivalenceSet`, and cost-based `DecideCteMaterialization`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
-  `PlanBase::NodeKind()` across all 35 `PlanKind`s, guards `Interval` /
+  `PlanBase::NodeKind()` across all 33 `PlanKind`s, guards `Interval` /
   `Collation` / `TextDomain` compatibility, and uses `ProductPlan::BuildLeft()`.
 - `window_plan.{hpp,cpp}` — one kWindow node, two memory shapes.
   `WindowMemoryPolicy{memory_budget_bytes, spill_partition_count}` is the only
@@ -218,7 +214,7 @@ alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.
 
-Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 47 physical
+Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 46 physical
 registrations. Exploration retries dependent parents after a child changes.
 `OptimizeGrouping` lowers the supported single-table grouped SQL slice into the
 same scan/aggregate memo; `QueryData::grouping_keys_` carries resolved keys.

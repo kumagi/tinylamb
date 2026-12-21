@@ -7,7 +7,9 @@
 削除した演算子の enum・DSL・専用テスト・旧ルール解説も除去しています。
 既存の未コミット変更とは別に監査開始時のファイルを保存して比較しました。
 
-2026-12-12 更新: 重複した論理ルールを 2 本削除し、さらに 3 組を統合しました。現在は論理 95、物理 46、式 70 登録です。冒頭の削減数は 2026-10-02 当時の記録です。
+2026-12-12 更新: 重複した論理ルールを 2 本削除し、さらに 3 組を統合しました。当時は論理 95、物理 46、式 70 登録でした。冒頭の削減数は 2026-10-02 当時の記録です。
+
+2026-12-21 更新: write-only だった論理ルール `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join` と物理ルール `zigzag_join`（および `SortAggregatePlan`）を撤去し、`apply_decorrelate_to_join`・`mark_single_join` を一覧へ反映しました。現在は論理 94、物理 46 登録です。
 
 ## 判定と修正
 
@@ -58,6 +60,8 @@
 | `redistribute_noop` | 生成元なし。実際の分散処理をせず子をそのまま返す登録を撤去。 |
 | `single_hash_join` | 生成元なし。Single の複数行エラー契約を実装せず LEFT OUTER に代用していた。 |
 | `having_to_filter_rewrite` | SQL は HAVING を opaque grouped finish で処理し、Aggregation.predicate の生成元がない。人工 Memo 専用の登録を撤去。 |
+| `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join` | `Group::semi_reduction_probe_keys` が write-only で参照元がなかったため撤去。半結合リダクションは `semi_hash_join` / `anti_hash_join`（`plan/implementation_rules.cpp`）が `SemiReductionIsProfitable` で直接判定する。 |
+| `zigzag_join` | `ZigZagJoin` / `ZigZagJoinPlan` を撤去（決定 A8）。`merge_join`・`band_join`・`hash_join`・`index_join`・`nested_loop_join` の正規経路で処理する。 |
 | `any_value_elimination` | ANY_VALUE を持つ GROUP BY は relational 経路で、対象 payload が生成されない。実際の ANY_VALUE 評価は維持。 |
 | `count_distinct_expansion` | scalar COUNT DISTINCT の既存 accumulator に対して、同じ入力を重複除去する pass と再集約を追加するだけ。索引 skip scan 等へ接続せず、正規コストで勝てない変換を撤去。 |
 | `fk_join_elimination` | SQL の Join は target_list を持たず発火しない。人工形状での変換も FK の除去ではなく SEMI 化で、unused join と重複。 |
@@ -271,41 +275,40 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 58. `push_not_through_expression`
 59. `no_op_window_elimination`
 60. `dynamic_filter_pushdown_join`
-61. `semi_reduction_pushdown_semi_join`
-62. `semi_reduction_pushdown_anti_join`
-63. `join_predicate_transitivity`
-64. `redundant_join_predicate_elimination`
-65. `unnest_filter_pushdown`
-66. `constant_unnest_to_values`
-67. `recursive_termination_predicate_pushdown`
-68. `in_list_to_semi_join`
-69. `functional_dependency_filter_reduction`
-70. `filter_aggregate_pushdown`
-71. `aggregate_union_transpose`
-72. `pk_unique_distinct_elimination`
-73. `not_null_is_not_null_elimination`
-74. `join_identity_dummy`
-75. `count_star_rewrite_on_not_null`
-76. `topn_push_through_proven_one_to_one_join`
-77. `limit_push_through_proven_one_to_one_join`
-78. `or_to_union`
-79. `distinct_eager_over_join`
-80. `topn_push_through_union_all`
-81. `split_window`
-82. `values_fold_into_union`
-83. `cast_pushdown_on_comparison`
-84. `extract_year_sargable`
-85. `comparison_self_predicates`
-86. `push_extended_selection_through_aggregation`
-87. `distinct_idempotent_aggregate_elimination`
-88. `inner_join_to_semijoin_idempotent_aggs`
-89. `having_extremum_bound_pushdown`
-90. `outer_to_inner_join_on_null_rejecting_having`
-91. `eager_aggregation_over_join`
-92. `disjoint_union_group_by_bypass`
-93. `outer_to_anti_join_through_inner_join`
-94. `self_join_agg_to_window`
-95. `eager_distinct_fact_keys_before_join`
+61. `join_predicate_transitivity`
+62. `redundant_join_predicate_elimination`
+63. `unnest_filter_pushdown`
+64. `constant_unnest_to_values`
+65. `recursive_termination_predicate_pushdown`
+66. `in_list_to_semi_join`
+67. `functional_dependency_filter_reduction`
+68. `filter_aggregate_pushdown`
+69. `aggregate_union_transpose`
+70. `pk_unique_distinct_elimination`
+71. `not_null_is_not_null_elimination`
+72. `join_identity_dummy`
+73. `count_star_rewrite_on_not_null`
+74. `topn_push_through_proven_one_to_one_join`
+75. `limit_push_through_proven_one_to_one_join`
+76. `or_to_union`
+77. `distinct_eager_over_join`
+78. `topn_push_through_union_all`
+79. `split_window`
+80. `values_fold_into_union`
+81. `cast_pushdown_on_comparison`
+82. `extract_year_sargable`
+83. `comparison_self_predicates`
+84. `push_extended_selection_through_aggregation`
+85. `distinct_idempotent_aggregate_elimination`
+86. `inner_join_to_semijoin_idempotent_aggs`
+87. `having_extremum_bound_pushdown`
+88. `outer_to_inner_join_on_null_rejecting_having`
+89. `eager_aggregation_over_join`
+90. `disjoint_union_group_by_bypass`
+91. `outer_to_anti_join_through_inner_join`
+92. `self_join_agg_to_window`
+93. `eager_distinct_fact_keys_before_join`
+94. `apply_decorrelate_to_join`
 
 ### 物理
 
@@ -337,10 +340,10 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 26. `except`
 27. `except_all`
 28. `limit`
-29. `hash_join`
-30. `merge_join`
-31. `band_join`
-32. `zigzag_join`
+29. `mark_single_join`
+30. `hash_join`
+31. `merge_join`
+32. `band_join`
 33. `outer_hash_join`
 34. `cross_join`
 35. `semi_hash_join`

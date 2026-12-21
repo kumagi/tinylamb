@@ -51,7 +51,6 @@ Nested Loop と同等に近く、探索器が他の候補を選びます。キ�
 
 ## 関連 Rule との相互作用
 
-`zigzag_join` は帯比較を等価含む拡張でインデックス順を要求する双子です。
 `join_commutativity` が子を入れ替えた後も `MirrorRangeOperation` により
 範囲と残差検証が一致することが不変条件です (実装は
 `TryBandJoinSpec` のコメント参照)。

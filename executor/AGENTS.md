@@ -44,7 +44,7 @@ and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
   standalone Volcano headers `parallel_scan`, `parallel_index_scan`,
   `bitmap_scan`, `multi_index_covering_scan`, `minmax_index` were retired in
   Wave 9b).
-- Joins: `lookup_join`, `late_materialization_join`, `zigzag_join`,
+- Joins: `lookup_join`, `late_materialization_join`,
   `detail/hash_join_mode.hpp` (cost helper). `lookup_join` short-circuits a **point
   probe on a complete single-value unique key** (`!range_position_`,
   `Index::StoresSingleValue()`, `left_cols.size() == key.size()`): a matching
@@ -118,7 +118,7 @@ Test: `./build/executor_test` (`executor_test_part*.cpp`),
 `executor_feature_test` (`executor_feature_test_part*.cpp`),
 `relational_regression_test` (`relational_regression_test_part*.cpp`),
 `data_chunk_test`, `band_join_test`, `late_materialization_join_test`,
-`hash_semi_reduction_test`, `zigzag_join_test`,
+`hash_semi_reduction_test`,
 `multi_index_covering_scan_test`, `query_memory_test`, `spill_file_test`,
 `window_coeval_test`, `window_spill_test`, `ooc_primitives_test`,
 `pipeline_p3a_test`, `pipeline_p3b_test`, `executor_extra_test`.

@@ -109,7 +109,7 @@ graph TD
 ## 最適化効果
 
 - 大きな右テーブルに対する全列ハッシュ構築やソートベースの集合演算に代えて、コストベースで `SemiHashJoin` / `AntiHashJoin` や `SemiMergeJoin` / `AntiMergeJoin` を選択できます。
-- 下流の `semi_join_commutativity` や `semi_reduction_pushdown_*` 等の論理変換とも連鎖可能になります。
+- 下流の `semi_join_commutativity` 等の論理変換とも連鎖可能になります。
 
 ## 関連 Rule との相互作用
 

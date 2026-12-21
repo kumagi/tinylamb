@@ -79,7 +79,7 @@ Lean 証明 `lean/TinylambOpt/UnionAndJoinRewrites.lean` の `outer_join_interve
 ## 関連 Rule との相互作用
 
 - `outer_to_anti_join`: 中間に内部結合が挟まらない `Selection(LeftOuterJoin(A, B), b_col IS NULL)` の基本ケースを担当します。
-- `semi_reduction_pushdown_anti_join` / `join_enumeration`: 生成された `AntiJoin` や内側の `Join(A, C)` に対して半結合リダクションや結合順序探索が連鎖します。
+- `anti_hash_join` / `join_enumeration`: 生成された `AntiJoin` や内側の `Join(A, C)` に対して半結合リダクション（`SemiReductionIsProfitable`）や結合順序探索が連鎖します。
 
 ## 検証テスト
 

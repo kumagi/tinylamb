@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 189 ファイル（基礎編 7、第 2 部 180 [論理解説 98（現行 95 本 + 統合済み旧解説 3 本）・実装解説 46・式個別 36]、管理文書 2。2026-12-14 照合）の原稿を作成済み。現行コードの登録数は 95 論理・46 物理ルールで、全 95 本の論理ルールに個別章が存在します。
+進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177 [論理解説 96（現行 93 本 + 統合済み旧解説 3 本）・実装解説 45・式個別 36]、管理文書 2。2026-12-21 照合）の原稿を作成済み。現行コードの登録数は 94 論理・46 物理ルールです（撤去済みの `semi_reduction_pushdown_{semi,anti}_join`・`zigzag_join` の旧章を削除し、`apply_decorrelate_to_join`・`mark_single_join` は未執筆）。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -49,7 +49,7 @@
 - [limit_prefix_ordered_window](part2-rules/logical/limit_prefix_ordered_window.md)
 - [json_family_constant_fold](part2-rules/expression/json_family_constant_fold.md)
 
-### 論理 Rule(95 本)
+### 論理 Rule(94 本)
 
 | Rule 名 | 分類 | 状態 |
 |---|---|---|
@@ -126,8 +126,7 @@
 | `union_all_merge` | J 集合演算 | draft |
 | `values_fold_into_union` | J 集合演算 | draft |
 | `push_not_through_expression` | K その他 | draft |
-| `semi_reduction_pushdown_semi_join` | 現行登録 | draft |
-| `semi_reduction_pushdown_anti_join` | 現行登録 | draft |
+| `apply_decorrelate_to_join` | 現行登録 | 未執筆 |
 | `topn_push_through_proven_one_to_one_join` | 現行登録 | draft |
 | `or_to_union` | 現行登録 | draft |
 | `distinct_eager_over_join` | 現行登録 | draft |
@@ -197,7 +196,7 @@
 | `sort_incremental` | 現行登録 | draft |
 | `sort_external_merge` | 現行登録 | draft |
 | `band_join` | 現行登録 | draft |
-| `zigzag_join` | 現行登録 | draft |
+| `mark_single_join` | 現行登録 | 未執筆 |
 | `late_materialization_join` | 現行登録 | draft |
 
 ### 式書き換え Rule — 個別章(36 本、第 70 章 34 本と合わせて全 70 本)

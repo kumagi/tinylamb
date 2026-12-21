@@ -3,10 +3,9 @@
 //
 // What is under test, in the order the layers own it:
 //
-//  * plan/cascades_predicate_rules.cpp `semi_reduction_pushdown_semi_join` /
-//    `..._anti_join` record the probe side's join-key columns on a derived
-//    probe group (Group::semi_reduction_probe_keys). Purely logical: which
-//    columns may bound the build side, never how the build is shrunk.
+//  * plan/implementation_rules.cpp enables ProductPlan::PreferSemiReduction()
+//    directly in the semi/anti hash-join implementation rules when
+//    SemiReductionIsProfitable approves the probe/build shape.
 //  * The optimizer can also request reduction for decorrelated EXISTS
 //    and NOT EXISTS joins with residual predicates.
 //  * The OOC hash join filters the build by the probe key domain. It can

@@ -144,7 +144,7 @@ RelProgram は HighProgram と同じ段にある IR ではない。**HighProgram
 
 結合の向きは Cascades が指定し、LambIR が独自に反転することはない。両方向を許す物理プランの拡張案は 4.12 で扱う。LambIR はそのビルド側からどのフィルタを作れるかを証明し、効果を見積もって配置する。実行時には効きが悪ければ迂回できる。統計が外れても正しい結果を返せる候補だけを比較する。
 
-`merge_join`、`band_join`、`zigzag_join`、`index_skip_scan` など、Cascades が選んだ物理演算子を命令として保持する。結合一般に適用できる規則は `IsJoin(op)` などで対象を選び、必要な性質を個別に検査する。既存の Cascades 規則との重複は各パスの移行前に確認する。
+`merge_join`、`band_join`、`index_skip_scan` など、Cascades が選んだ物理演算子を命令として保持する。結合一般に適用できる規則は `IsJoin(op)` などで対象を選び、必要な性質を個別に検査する。既存の Cascades 規則との重複は各パスの移行前に確認する。
 
 **コストと能力定義の共有、および分散交換の遅延決定。** レイヤ順で `plan/` の下位にある `executor/detail/` に `PhysicalFacts`、`AggregateCapabilities`、データ移動のコスト係数を置き、Cascades（物理演算子・結合順・ビルド側の選択）と LambIR（`groupjoin` や `HighRepeat` 重み伝播、表現選択、並列計画）が同一の成立条件とコスト式を参照する。分散実行（[75](75-distributed.md)）では、結合順は Cascades が決めつつ、小さい側が 1 台のメモリに収まり得る結合の交換方式は `adaptive_exchange(broadcast | shuffle)` として残し、LambIR（および実測サイズを見たコーディネータ）がステージ台数 `D*` と同時に最終選択することで循環依存を防ぐ。
 

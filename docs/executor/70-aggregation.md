@@ -122,7 +122,7 @@
 
 汎用処理も JIT `SUM` も、子の停止後に状態を確認する。子が失敗した場合は失敗状態を保持して `false` を返し、部分合計を成功行として組み立てない。式評価・最終化の失敗も状態として伝播する。
 
-計画に `HashAggregate`、`SortAggregate`、`StreamAggregate` と表示されていても、グループなしの場合は同じスカラー集約器を使う。表示名だけでは、ハッシュ表の利用や入力順の利用を判断できない。
+計画に `HashAggregate`、`StreamAggregate` と表示されていても、グループなしの場合は同じスカラー集約器を使う。表示名だけでは、ハッシュ表の利用や入力順の利用を判断できない。
 
 ## 4. `ParallelAggregationExecutor`
 
@@ -160,12 +160,11 @@ SUM の状態併合は共通集約器の検査を通し、整数範囲や有限�
 
 `DictionaryBatchAggregation` というクラスは現行コードに存在しない（旧 `executor/detail/typed_stream_aggregate*.cpp` 系も Waves 7–8 で、旧 `executor/grouped_aggregate.cpp` も Wave 9a で廃止済み）。現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`）がグループ集約を実装する。
 
-## 10. `GroupedAggregate` の三方式
+## 10. `GroupedAggregate` の二方式
 
-旧 `executor/grouped_aggregate.cpp` は Wave 9a で廃止され、現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`、`executor/pipeline_lowering.cpp` から接続）が三つの論理戦略（ハッシュ集約・整列集約・ストリーム集約）とグループキー正規化規則（`NULL` は一グループ、`NaN` は一peer、-0 は +0 へ折り畳み、大文字小文字を区別しないキーは折り畳み）を担う。
+旧 `executor/grouped_aggregate.cpp` は Wave 9a で廃止され、旧 `SortAggregatePlan`（`AggregationStrategy::kSort`）も撤去された。現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`、`executor/pipeline_lowering.cpp` から接続）が二つの論理戦略（ハッシュ集約・ストリーム集約）とグループキー正規化規則（`NULL` は一グループ、`NaN` は一peer、-0 は +0 へ折り畳み、大文字小文字を区別しないキーは折り畳み）を担う。未整列入力に対してグループキー順の出力が必要な場合は、Cascades の `Sort` enforcer が `HashAggregate` の上に整列を挿入する。
 
 - **HashAggregate**（`HashAggregateExecutor`）: 一つのハッシュ表に全グループを畳み込む。出力順の保証はない。グループ表がメモリ予算（計画の `AggregateMemoryPolicy` から受ける）に達すると、それまでに読んだ入力行をキーハッシュでスピル区分に振り分け、区分ごとに再集約する。この再分割スピルにより、どのグループも必ず一つの区分に留まる。位置 fast path（列キー + `COUNT(*)` / 列引数のみ）が成立するときは、ワーカー並列の turn-taking ビルドに入る。ワーカーごとの部分表をワーカー番号順に併合するため、結果は入力の決定論的関数になる（浮動小数点の加算順もワーカー競合に依存しない）。
-- **SortAggregate**（`SortAggregateExecutor`）: 入力をグループキー順に整列し（必要なら `SortExecutor` が外部マージスピルを担う）、同値キーの連続を一回の走査で畳み込む。常駐状態は読み出し中の一群だけなので、グループ数に依存しないメモリで完了する。出力はグループキー昇順（`NULLS FIRST`）。
 - **StreamAggregate**（`StreamAggregateExecutor`）: 入力がすでにグループキー順に到着することを契約として、整列もハッシュ表も使わず一群ずつ畳み込む。`require_ordered_input` が指定された場合は、その順序を演算器自身が検証し、契約に反する入力をエラーで拒否する（黙って順序を作らない）。
 
 出力行は「グループキー列、集約結果列」の順で、`HAVING` はグループ行に対する三値述語としてこの境界で評価される。空入力に対するスカラー集約（グループキーなし）は 1 行を出すが、行を消費した後 `HAVING` がその一群を拒否した場合は補完しない。子・整列器・`HAVING` 評価のエラーは sticky status になり、部分的な結果は出さない。
@@ -181,6 +180,6 @@ SUM の状態併合は共通集約器の検査を通し、整数範囲や有限�
 - グループ集約では、すべての段階でグループキーの正規化規則を一致させる必要がある。
 - `DISTINCT`、配列、上位値、分位点、スケッチ状態のメモリ量は、入力行数よりも異なる値の数または保存する値数に強く依存する。
 - 二段集約と分散集約の中間スキーマは、通常の最終スキーマと異なる。特に `AVG` は一つの値ではなく、合計と件数の組として受け渡す。
-- [第10節](#10-groupedaggregate-の三方式)の `HashAggregate` は、メモリ予算に達した時点で入力行をキーハッシュで再分割するスピルを持つ。一方、ここで説明した二段集約の中間演算子には、一般的な外部ハッシュ集約が行う再分割スピルがない。入力規模またはグループ数の見積もりが小さすぎると、作業メモリが見積もり以上に増える。
+- [第10節](#10-groupedaggregate-の二方式)の `HashAggregate` は、メモリ予算に達した時点で入力行をキーハッシュで再分割するスピルを持つ。一方、ここで説明した二段集約の中間演算子には、一般的な外部ハッシュ集約が行う再分割スピルがない。入力規模またはグループ数の見積もりが小さすぎると、作業メモリが見積もり以上に増える。
 
 集約後の `HAVING`、最終射影、`DISTINCT`、`ORDER BY`、`LIMIT` を関係単位で完了する境界については、[GroupedFinishExecutor](80-window-recursion-distribution.md#7-groupedfinishexecutor)で扱う。

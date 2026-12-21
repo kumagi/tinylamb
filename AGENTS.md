@@ -58,7 +58,7 @@ Optimize (SELECT/WITH, 3 value-passed rule sets via OptimizerOptions):
   │        spillable_store, external_sorter, recursive_partitioner)
   │     -> Streaming batch leaves in executor/ (NextBatch(DataChunk*, 1024)):
   │        full_scan, index_scan, index_only_scan, skip_scan_distinct,
-  │        lookup_join, late_materialization_join, zigzag_join,
+  │        lookup_join, late_materialization_join,
   │        selection, projection, limit, table_sample, values, unnest,
   │        constant_executor
   │
@@ -187,7 +187,8 @@ When unsure where code belongs: **place it in the lowest valid layer.** See
    blocking/scan/join operators (`hash_join`, `merge_join`, `cross_join`,
    `apply`, `aggregation`, `sort`, `topn`, `distinct`, `window`,
    `set_operation`, `parallel_scan`, `bitmap_scan`,
-   `multi_index_covering_scan`, `pdqsort`), `fused_*.cpp`,
+   `multi_index_covering_scan`, `pdqsort`, `zigzag_join`), `SortAggregatePlan`,
+   `fused_*.cpp`,
    `typed_stream_aggregate*.cpp`, `query/*_rewrites.cpp`, the deleted
    `executor/relational_*.cpp` shards, `columnar_table`, `pax_jit`,
    `table/memtable/`, `table/sorted_run/`, the standalone `PaxChunk` file
