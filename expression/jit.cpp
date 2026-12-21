@@ -222,6 +222,7 @@ CachedEnvBool g_disable_fast_compose_env{"TINYLAMB_DISABLE_FAST_COMPOSE"};
 
 inline constexpr uint8_t kNoTierOverride = 0xFFU;
 std::atomic<uint8_t> g_test_tier_override{kNoTierOverride};
+std::atomic<uint64_t> g_overlap_violations{0};
 
 uint8_t ParseJitTierEnv(const char* raw) noexcept {
   if (raw == nullptr || raw[0] == '\0' || raw[1] != '\0') {
@@ -674,6 +675,12 @@ uint64_t TotalJitRemovalsForTest() noexcept {
   return 0;
 #endif
 }
+void RecordOverlapViolation() noexcept {
+  g_overlap_violations.fetch_add(1, std::memory_order_relaxed);
+}
+uint64_t TotalJitOverlapViolationsForTest() noexcept {
+  return g_overlap_violations.load(std::memory_order_relaxed);
+}
 }  // namespace jit_detail
 // ORC machine code lacks Clang UBSan's function-type header before entry.
 #ifdef __clang__
@@ -733,6 +740,373 @@ inline void SetOpt(T* dst, T v) noexcept {
 template <typename Fn, typename... Args>
 TINYLAMB_JIT_CALL_BOUNDARY decltype(auto) CallJit(Fn fn, Args&&... args) {
   return fn(std::forward<Args>(args)...);
+}
+using ByteSpan = pair<const void*, size_t>;
+// Overflow-safe half-open [a, a + an) vs [b, b + bn) overlap check.
+bool ByteSpansOverlap(const void* a, size_t an, const void* b,
+                      size_t bn) noexcept {
+  if (a == nullptr || b == nullptr || an == 0 || bn == 0) {
+    return false;
+  }
+  const auto a0 = reinterpret_cast<uintptr_t>(a);
+  const auto b0 = reinterpret_cast<uintptr_t>(b);
+  return a0 <= b0 ? (b0 - a0) < an : (a0 - b0) < bn;
+}
+bool ByteSpansOverlap(ByteSpan a, ByteSpan b) noexcept {
+  return ByteSpansOverlap(a.first, a.second, b.first, b.second);
+}
+bool CheckedMulBytes(uint64_t count, size_t elem_bytes, size_t* out) noexcept {
+  if (elem_bytes != 0 &&
+      count > std::numeric_limits<size_t>::max() / elem_bytes) {
+    return false;
+  }
+  *out = static_cast<size_t>(count) * elem_bytes;
+  return true;
+}
+// Builds [base + start * elem_bytes, base + (start + count) * elem_bytes) via
+// uintptr_t so out-of-range offsets never trigger pointer-arithmetic UB.
+bool MakeByteSpan(const void* base, uint64_t start, uint64_t count,
+                  size_t elem_bytes, ByteSpan* out) noexcept {
+  if (base == nullptr || count == 0 || elem_bytes == 0) {
+    *out = {nullptr, 0};
+    return true;
+  }
+  size_t off = 0, bytes = 0;
+  if (!CheckedMulBytes(start, elem_bytes, &off) ||
+      !CheckedMulBytes(count, elem_bytes, &bytes)) {
+    return false;
+  }
+  const auto addr = reinterpret_cast<uintptr_t>(base);
+  if (off > std::numeric_limits<uintptr_t>::max() - addr ||
+      bytes > std::numeric_limits<uintptr_t>::max() - (addr + off)) {
+    return false;
+  }
+  *out = {reinterpret_cast<const void*>(addr + off), bytes};
+  return true;
+}
+bool FailOverlap() noexcept {
+  jit_detail::RecordOverlapViolation();
+  return false;
+}
+// Populated only for Tier D diagnostic stage kernels (zero overhead on A/B).
+struct StageDiagFrame {
+  vector<uint8_t> input_elem_bytes;
+  uint32_t literal_slots{};
+};
+#ifdef TINYLAMB_HAS_LLVM
+StageDiagFrame BuildStageDiagFrame(const LambScalar& program) {
+  StageDiagFrame frame;
+  for (const auto& inst : program.code) {
+    if (inst.kind == LambScalar::Kind::kInput) {
+      if (inst.lhs >= frame.input_elem_bytes.size()) {
+        frame.input_elem_bytes.resize(inst.lhs + 1, 0);
+      }
+      const size_t elem = LambScalar::SliceInput(inst.type)
+                              ? sizeof(StringSlice)
+                          : inst.type == ValueType::kNumeric ? sizeof(Value)
+                                                             : sizeof(int64_t);
+      frame.input_elem_bytes[inst.lhs] = static_cast<uint8_t>(elem);
+    } else if (inst.Binding() == LambScalar::BindingScope::kQuery) {
+      const uint32_t slot =
+          inst.kind == LambScalar::Kind::kInSet ? inst.rhs : inst.lhs;
+      frame.literal_slots = std::max(frame.literal_slots, slot + 1);
+    }
+  }
+  return frame;
+}
+#endif
+// Allocation-free Tier D disjointness check for JitInt64Kernels::RunStage.
+// Inputs may alias each other; every mutable output buffer must be disjoint
+// from every other output buffer and from every accessed input range.
+bool CheckStageDisjoint(span<const LambScalar::Output> outputs,
+                        const uint32_t* selection, uint64_t count,
+                        bool filtered, const StageDiagFrame& diag_filter,
+                        span<const StageDiagFrame> diag_frames,
+                        const LambScalar::Input* filter_inputs,
+                        const int64_t* filter_literals,
+                        const uint32_t* logical_rows,
+                        const LambStageArena* arena) noexcept {
+  size_t val_bytes = 0, null_bytes = 0, sel_bytes = 0;
+  if ((!outputs.empty() &&
+       (!CheckedMulBytes(count, sizeof(int64_t), &val_bytes) ||
+        !CheckedMulBytes(count, sizeof(uint8_t), &null_bytes))) ||
+      ((filtered || selection != nullptr) &&
+       !CheckedMulBytes(count, sizeof(uint32_t), &sel_bytes))) {
+    return FailOverlap();
+  }
+  const size_t num_outs = (outputs.size() * 2) + (filtered ? 1U : 0U);
+  auto out_span = [&](size_t k) noexcept -> ByteSpan {
+    if (k == outputs.size() * 2) {
+      return {logical_rows, sel_bytes};
+    }
+    const auto& o = outputs[k / 2];
+    return (k & 1U) == 0 ? ByteSpan{o.values, val_bytes}
+                         : ByteSpan{o.nulls, null_bytes};
+  };
+  for (size_t i = 0; i < num_outs; ++i) {
+    const ByteSpan oi = out_span(i);
+    ByteSpan checked{};
+    if (!MakeByteSpan(oi.first, 0, oi.second, 1, &checked)) {
+      return FailOverlap();
+    }
+    for (size_t j = i + 1; j < num_outs; ++j) {
+      if (ByteSpansOverlap(oi, out_span(j))) {
+        return FailOverlap();
+      }
+    }
+  }
+  auto check_in = [&](ByteSpan in) noexcept -> bool {
+    for (size_t i = 0; i < num_outs; ++i) {
+      if (ByteSpansOverlap(out_span(i), in)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  ByteSpan sp{};
+  if (!MakeByteSpan(outputs.data(), 0, outputs.size(),
+                    sizeof(LambScalar::Output), &sp) ||
+      !check_in(sp) ||
+      !MakeByteSpan(selection, 0, count, sizeof(uint32_t), &sp) ||
+      !check_in(sp) ||
+      !MakeByteSpan(arena, 0, 1, sizeof(LambStageArena), &sp) ||
+      !check_in(sp)) {
+    return FailOverlap();
+  }
+  uint64_t min_row = 0, max_row = count - 1;
+  if (selection != nullptr) {
+    uint32_t lo = selection[0], hi = selection[0];
+    for (uint64_t i = 1; i < count; ++i) {
+      lo = std::min(lo, selection[i]);
+      hi = std::max(hi, selection[i]);
+    }
+    min_row = lo;
+    max_row = hi;
+  }
+  const uint64_t row_span = (max_row - min_row) + 1;
+  const uint64_t word_min = min_row >> 6;
+  const uint64_t word_span = (max_row >> 6) - word_min + 1;
+  auto check_frame = [&](const StageDiagFrame& frame,
+                         const LambScalar::Input* inputs,
+                         const int64_t* literals) noexcept -> bool {
+    if (inputs != nullptr && !frame.input_elem_bytes.empty()) {
+      if (!MakeByteSpan(inputs, 0, frame.input_elem_bytes.size(),
+                        sizeof(LambScalar::Input), &sp) ||
+          !check_in(sp)) {
+        return false;
+      }
+      for (size_t s = 0; s < frame.input_elem_bytes.size(); ++s) {
+        const size_t elem = frame.input_elem_bytes[s];
+        if (elem == 0) continue;
+        if (!MakeByteSpan(inputs[s].values, min_row, row_span, elem, &sp) ||
+            !check_in(sp) ||
+            !MakeByteSpan(inputs[s].nulls, word_min, word_span,
+                          sizeof(uint64_t), &sp) ||
+            !check_in(sp)) {
+          return false;
+        }
+      }
+    }
+    if (literals != nullptr && frame.literal_slots > 0) {
+      if (!MakeByteSpan(literals, 0, frame.literal_slots, sizeof(int64_t),
+                        &sp) ||
+          !check_in(sp)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (filtered && !check_frame(diag_filter, filter_inputs, filter_literals)) {
+    return FailOverlap();
+  }
+  for (size_t p = 0; p < diag_frames.size(); ++p) {
+    if (!check_frame(diag_frames[p], outputs[p].inputs, outputs[p].literals)) {
+      return FailOverlap();
+    }
+  }
+  return true;
+}
+bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
+                                  span<const JitPackedLayout> layouts,
+                                  uint64_t count, const int64_t* literals,
+                                  uint32_t literal_slots,
+                                  const uint32_t* logical) noexcept {
+  ByteSpan out_sp{}, sp{};
+  if (!MakeByteSpan(logical, 0, count, sizeof(uint32_t), &out_sp)) {
+    return FailOverlap();
+  }
+  if (literals != nullptr && literal_slots > 0) {
+    if (!MakeByteSpan(literals, 0, literal_slots, sizeof(int64_t), &sp) ||
+        ByteSpansOverlap(out_sp, sp)) {
+      return FailOverlap();
+    }
+  }
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& col = columns[i];
+    const auto& layout = layouts[i];
+    const uint64_t code_bytes = ((col.first_row + count) * layout.bits + 7) / 8;
+    if (!MakeByteSpan(col.codes.data(), 0, code_bytes, 1, &sp) ||
+        ByteSpansOverlap(out_sp, sp) ||
+        !MakeByteSpan(col.nulls, 0, count, sizeof(uint8_t), &sp) ||
+        ByteSpansOverlap(out_sp, sp)) {
+      return FailOverlap();
+    }
+    if (layout.dictionary && !col.dictionary.empty()) {
+      if (!MakeByteSpan(col.dictionary.data(), 0, col.dictionary.size(), 1,
+                        &sp) ||
+          ByteSpansOverlap(out_sp, sp)) {
+        return FailOverlap();
+      }
+    }
+  }
+  return true;
+}
+bool CheckProbeBatchDisjoint(const size_t* heads, size_t mask,
+                             const int64_t* keys, const int64_t* column,
+                             const uint32_t* selection, size_t base,
+                             size_t begin, size_t count,
+                             const size_t* out) noexcept {
+  if (out == nullptr) return false;
+  if (mask == std::numeric_limits<size_t>::max() ||
+      begin > std::numeric_limits<size_t>::max() - count) {
+    return FailOverlap();
+  }
+  const uint64_t buckets = uint64_t{mask} + 1;
+  ByteSpan out_sp{}, sp{};
+  if (!MakeByteSpan(out, 0, count, sizeof(size_t), &out_sp) ||
+      !MakeByteSpan(heads, 0, buckets, sizeof(size_t), &sp) ||
+      ByteSpansOverlap(out_sp, sp) ||
+      !MakeByteSpan(keys, 0, buckets, sizeof(int64_t), &sp) ||
+      ByteSpansOverlap(out_sp, sp)) {
+    return FailOverlap();
+  }
+  uint64_t min_row = begin, max_row = begin + count - 1;
+  if (selection != nullptr) {
+    if (!MakeByteSpan(selection, begin, count, sizeof(uint32_t), &sp) ||
+        ByteSpansOverlap(out_sp, sp)) {
+      return FailOverlap();
+    }
+    uint32_t lo = selection[begin], hi = selection[begin];
+    for (size_t k = 1; k < count; ++k) {
+      lo = std::min(lo, selection[begin + k]);
+      hi = std::max(hi, selection[begin + k]);
+    }
+    min_row = lo;
+    max_row = hi;
+  }
+  if (base > std::numeric_limits<uint64_t>::max() - max_row ||
+      !MakeByteSpan(column, uint64_t{base} + min_row, (max_row - min_row) + 1,
+                    sizeof(int64_t), &sp) ||
+      ByteSpansOverlap(out_sp, sp)) {
+    return FailOverlap();
+  }
+  return true;
+}
+bool CheckProbeLinkDisjoint(const size_t* heads, size_t mask,
+                            const int64_t* keys, const LowProbe::Entry* entries,
+                            size_t entry) noexcept {
+  if (mask == std::numeric_limits<size_t>::max()) {
+    return FailOverlap();
+  }
+  const uint64_t buckets = uint64_t{mask} + 1;
+  ByteSpan h_sp{}, k_sp{}, e_sp{};
+  if (!MakeByteSpan(heads, 0, buckets, sizeof(size_t), &h_sp) ||
+      !MakeByteSpan(keys, 0, buckets, sizeof(int64_t), &k_sp) ||
+      !MakeByteSpan(entries, entry, 1, sizeof(LowProbe::Entry), &e_sp) ||
+      ByteSpansOverlap(h_sp, k_sp) || ByteSpansOverlap(h_sp, e_sp) ||
+      ByteSpansOverlap(k_sp, e_sp)) {
+    return FailOverlap();
+  }
+  return true;
+}
+bool CheckGroupAggDisjoint(span<const JitGroupAggSpec> specs, bool uses_tags,
+                           const uint32_t* gids, size_t count,
+                           const int64_t* const* col_vals,
+                           const uint64_t* const* col_nulls,
+                           const JitGroupAggSlot* slots, const uint8_t* metas,
+                           const uint32_t* mapping, size_t offset,
+                           const uint32_t* multiplicities,
+                           JitGroupAggKernel::Encoding encoding) noexcept {
+  if (gids == nullptr || slots == nullptr) return false;
+  if (offset > std::numeric_limits<size_t>::max() - count) {
+    return FailOverlap();
+  }
+  uint32_t min_gid = gids[0], max_gid = gids[0];
+  uint64_t min_phys = std::numeric_limits<uint64_t>::max(), max_phys = 0;
+  size_t last_i = 0;
+  for (size_t i = 0; i < count;) {
+    last_i = i;
+    const uint32_t gid = gids[i];
+    min_gid = std::min(min_gid, gid);
+    max_gid = std::max(max_gid, gid);
+    const size_t logical = i + offset;
+    const uint64_t phys =
+        mapping != nullptr ? uint64_t{mapping[logical]} : uint64_t{logical};
+    min_phys = std::min(min_phys, phys);
+    max_phys = std::max(max_phys, phys);
+    size_t step = 1;
+    if (multiplicities != nullptr) {
+      const uint32_t w = multiplicities[i];
+      if (w == 0) break;
+      if (encoding == JitGroupAggKernel::Encoding::kExpanded) {
+        step = w;
+        if (step > count - i) break;
+      }
+    }
+    i += step;
+  }
+  const size_t agg_count = specs.size();
+  const uint64_t gid_span = (uint64_t{max_gid} - min_gid) + 1;
+  size_t slot_start = 0, slot_count = 0;
+  ByteSpan slot_sp{}, meta_sp{};
+  if (!CheckedMulBytes(min_gid, agg_count, &slot_start) ||
+      !CheckedMulBytes(gid_span, agg_count, &slot_count) ||
+      !MakeByteSpan(slots, slot_start, slot_count, sizeof(JitGroupAggSlot),
+                    &slot_sp) ||
+      (uses_tags && metas != nullptr &&
+       !MakeByteSpan(metas, slot_start, slot_count, sizeof(uint8_t),
+                     &meta_sp)) ||
+      ByteSpansOverlap(slot_sp, meta_sp)) {
+    return FailOverlap();
+  }
+  auto check_in = [&](ByteSpan in) noexcept -> bool {
+    return !ByteSpansOverlap(slot_sp, in) && !ByteSpansOverlap(meta_sp, in);
+  };
+  const uint64_t visited = uint64_t{last_i} + 1;
+  ByteSpan sp{};
+  if (!MakeByteSpan(gids, 0, visited, sizeof(uint32_t), &sp) || !check_in(sp) ||
+      !MakeByteSpan(multiplicities, 0, visited, sizeof(uint32_t), &sp) ||
+      !check_in(sp) ||
+      !MakeByteSpan(mapping, offset, visited, sizeof(uint32_t), &sp) ||
+      !check_in(sp)) {
+    return FailOverlap();
+  }
+  for (size_t a = 0; a < agg_count; ++a) {
+    const auto& spec = specs[a];
+    const uint64_t r_min = spec.logical ? uint64_t{offset} : min_phys;
+    const uint64_t r_max = spec.logical ? uint64_t{offset + last_i} : max_phys;
+    const uint64_t r_span = (r_max - r_min) + 1;
+    if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr &&
+        col_vals != nullptr) {
+      if (!MakeByteSpan(col_vals, a, 1, sizeof(const int64_t*), &sp) ||
+          !check_in(sp) ||
+          !MakeByteSpan(col_vals[a], r_min, r_span, sizeof(int64_t), &sp) ||
+          !check_in(sp)) {
+        return FailOverlap();
+      }
+    }
+    if (spec.nullable && spec.kind != Agg::kCountStar && col_nulls != nullptr) {
+      const uint64_t w_min = r_min >> 6;
+      const uint64_t w_span = (r_max >> 6) - w_min + 1;
+      if (!MakeByteSpan(col_nulls, a, 1, sizeof(const uint64_t*), &sp) ||
+          !check_in(sp) ||
+          !MakeByteSpan(col_nulls[a], w_min, w_span, sizeof(uint64_t), &sp) ||
+          !check_in(sp)) {
+        return FailOverlap();
+      }
+    }
+  }
+  return true;
 }
 }  // namespace
 void UnpackNullBitmapToBytes(span<const uint64_t> bitmap, size_t count,
@@ -795,6 +1169,8 @@ struct JitInt64Kernels::Impl {
   bool needs_arena{};
   ProcessMemoryCharge output_charge{MemoryPoolKind::kColumnar};
   vector<LambScalar::Bindings> output_bindings;
+  StageDiagFrame diag_filter;
+  vector<StageDiagFrame> diag_frames;
   bool filtered{};
   jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0};
@@ -1147,6 +1523,21 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         // All roots of a shared DAG consume the first descriptor's frame.
         for (size_t i = 0; i < programs.size(); ++i)
           impl->output_bindings[i] = programs[i]->RequiredBindings();
+        if (tier == jit_detail::JitCompileTier::kTierD) {
+          size_t diag_bytes = 0;
+          if (filter) {
+            impl->diag_filter = BuildStageDiagFrame(*filter);
+            diag_bytes += impl->diag_filter.input_elem_bytes.capacity();
+          }
+          impl->diag_frames.reserve(programs.size());
+          for (const auto* program : programs) {
+            impl->diag_frames.push_back(BuildStageDiagFrame(*program));
+            diag_bytes += impl->diag_frames.back().input_elem_bytes.capacity();
+          }
+          diag_bytes += impl->diag_frames.capacity() * sizeof(StageDiagFrame);
+          if (diag_bytes > 0 && !impl->output_charge.TryAdd(diag_bytes))
+            return nullptr;
+        }
         impl->filtered = filter != nullptr;
         impl->tier = tier;
         impl->compile_ms = ElapsedMs(t0);
@@ -1187,6 +1578,12 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
     } else if (!dictionary.empty()) {
       return UINT64_MAX;
     }
+  }
+  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+      !CheckPackedSelectionDisjoint(
+          columns, span(impl_->layouts.data(), impl_->column_count), count,
+          literals, impl_->diag_filter.literal_slots, logical)) {
+    return UINT64_MAX;
   }
   return impl_->packed_selection(args.data(), literals, count, logical);
 }
@@ -1241,6 +1638,12 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
                                     : filter_inputs)[alias.slot];
     if (source.values != dest.values || source.nulls != dest.nulls)
       return UINT64_MAX;
+  }
+  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+      !CheckStageDisjoint(outputs, selection, count, impl_->filtered,
+                          impl_->diag_filter, impl_->diag_frames, filter_inputs,
+                          filter_literals, logical_rows, arena)) {
+    return UINT64_MAX;
   }
   return impl_->stage(outputs.data(), selection, count, filter_inputs,
                       filter_literals, logical_rows, arena);
@@ -5023,20 +5426,10 @@ bool JitBranchlessProgram::ProveOverflowFree(span<const ColIn> columns) const {
 }
 
 namespace {
-using ByteSpan = pair<const void*, size_t>;
 using ColDesc = JitBranchlessProgram::Impl::CompiledColDesc;
 // Lean: VectorMemory (ForwardCopy.DisjointDistance).
 bool AnyInputHasNulls(span<const ColIn> cols) noexcept {
   return std::ranges::any_of(cols, &ColIn::has_nulls);
-}
-bool ByteSpansOverlap(const void* a, size_t an, const void* b,
-                      size_t bn) noexcept {
-  if (a == nullptr || b == nullptr || an == 0 || bn == 0) {
-    return false;
-  }
-  const auto a0 = reinterpret_cast<uintptr_t>(a),
-             b0 = reinterpret_cast<uintptr_t>(b);
-  return a0 < (b0 + bn) && b0 < (a0 + an);
 }
 bool ValidateRuntimeColumns(span<const EncSpec> encs,
                             span<const ColIn> cols) noexcept {
@@ -5147,8 +5540,15 @@ Fn PrepareBranchlessExec(const JitBranchlessProgram& prog,
     *early_empty = true;
     return nullptr;
   }
-  if (!ValidateRuntimeColumns(impl->spec.column_encodings, cols) ||
-      (!outs.empty() && !OutputsDisjoint(cols, count, outs))) {
+  if (!ValidateRuntimeColumns(impl->spec.column_encodings, cols)) {
+    return nullptr;
+  }
+  if (!outs.empty() && !OutputsDisjoint(cols, count, outs)) {
+    if (impl->tier == jit_detail::JitCompileTier::kTierD &&
+        std::ranges::all_of(
+            outs, [](const ByteSpan& s) { return s.first != nullptr; })) {
+      jit_detail::RecordOverlapViolation();
+    }
     return nullptr;
   }
   *any_nulls = AnyInputHasNulls(cols);
@@ -5163,9 +5563,16 @@ bool JitBranchlessProgram::Evaluate(span<const ColIn> columns, size_t count,
                                     int64_t* out_values, uint8_t* out_nulls,
                                     bool* out_has_any_null,
                                     bool* out_used_unchecked) const {
+  if (impl_ == nullptr) return false;
+  size_t val_bytes = 0;
+  if (!CheckedMulBytes(count, sizeof(int64_t), &val_bytes)) {
+    if (impl_->tier == jit_detail::JitCompileTier::kTierD) {
+      jit_detail::RecordOverlapViolation();
+    }
+    return false;
+  }
   const auto& spec = impl_->spec;
-  const array<ByteSpan, 2> outs{
-      {{out_values, count * sizeof(int64_t)}, {out_nulls, count}}};
+  const array<ByteSpan, 2> outs{{{out_values, val_bytes}, {out_nulls, count}}};
   bool any_nulls = false, empty = false;
   const auto fn = PrepareBranchlessExec<Impl::EvalFn>(
       *this, impl_.get(), columns, count, outs, false, &any_nulls,
@@ -5562,6 +5969,11 @@ bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
                          size_t base, size_t begin, size_t count,
                          size_t* out) const noexcept {
   if (!module_ || !module_->batch) return false;
+  if (module_->tier == jit_detail::JitCompileTier::kTierD && count > 0 &&
+      !CheckProbeBatchDisjoint(heads, mask, keys, column, selection, base,
+                               begin, count, out)) {
+    return false;
+  }
   CallJit(module_->batch, heads, U64(mask), keys, column, selection, U64(base),
           U64(begin), U64(count), out);
   return true;
@@ -5573,6 +5985,10 @@ LowProbe::InsertResult JitProbe::Link(size_t* heads, size_t mask, int64_t* keys,
                                       size_t limit) const noexcept {
   using Result = LowProbe::InsertResult;
   if (module_ && module_->link) {
+    if (module_->tier == jit_detail::JitCompileTier::kTierD &&
+        !CheckProbeLinkDisjoint(heads, mask, keys, entries, entry)) {
+      return Result::kOverflow;
+    }
     return static_cast<Result>(CallJit(module_->link, heads, U64(mask), keys,
                                        entries, U64(entry), U64(row), hash,
                                        &key, U64(limit)));
@@ -5602,6 +6018,8 @@ struct JitGroupAggKernel::Impl {
   ExecFn fn{nullptr};
   size_t agg_count{0};
   bool uses_two_sum{};
+  bool uses_tags{};
+  array<JitGroupAggSpec, 32> specs{};
   jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0.0};
 };
@@ -5989,6 +6407,13 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         out->agg_count = specs.size();
         out->uses_two_sum =
             std::ranges::any_of(specs, &JitGroupAggSpec::lazy_exact_f64);
+        out->uses_tags =
+            std::ranges::any_of(specs, [](const JitGroupAggSpec& sp) {
+              return sp.kind != Agg::kCountStar && sp.kind != Agg::kCountExpr &&
+                     (sp.meta_kind_byte != 0 ||
+                      (sp.kind == Agg::kSumDouble && sp.lazy_exact_f64));
+            });
+        std::copy(specs.begin(), specs.end(), out->specs.begin());
         out->tier = tier;
         out->compile_ms = ElapsedMs(t0);
         return out;
@@ -6014,6 +6439,13 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
   // A cached kernel can run on a different worker than the compiler.
   // Reject before the first commit so scalar replay starts at row zero.
   if (impl_->uses_two_sum && !ExactF64Sum::CanUseTwoSum()) return 0;
+  if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
+      !CheckGroupAggDisjoint(span(impl_->specs.data(), impl_->agg_count),
+                             impl_->uses_tags, gids, count, col_vals, col_nulls,
+                             slots, metas, mapping, offset, multiplicities,
+                             encoding)) {
+    return 0;
+  }
   return static_cast<size_t>(CallJit(
       impl_->fn, gids, U64(count), col_vals, col_nulls, slots, metas, mapping,
       U64(offset), multiplicities, static_cast<uint64_t>(encoding)));

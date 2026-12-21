@@ -158,6 +158,7 @@ class ScopedJitCompileTierForTest {
 [[nodiscard]] uint64_t TotalJitCompilesByTierForTest(
     JitCompileTier tier) noexcept;
 [[nodiscard]] uint64_t TotalJitRemovalsForTest() noexcept;
+[[nodiscard]] uint64_t TotalJitOverlapViolationsForTest() noexcept;
 
 // Keyed singleflight + bounded LRU cache; compile_fn and eviction dtors run
 // outside mu_, and ReclaimTryLock uses try_to_lock to avoid lock inversions.
