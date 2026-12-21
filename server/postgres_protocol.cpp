@@ -836,7 +836,10 @@ StatusOr<Value> DecodePgParamInternal(uint32_t oid, uint16_t fmt,
       return tv;
     }
     if (oid == kPgIntervalTypeOid) {
-      const auto iv = IntervalValue::TryParse(TrimSqlAscii(bytes));
+      const std::string_view trimmed = TrimSqlAscii(bytes);
+      const auto iv = trimmed.empty()
+                          ? StatusOr<IntervalValue>(Status::kInvalidArgument)
+                          : IntervalValue::TryParse(trimmed);
       if (!iv.HasValue()) {
         return InvalidArg("invalid input syntax for type interval: \"" + bytes +
                           "\"");

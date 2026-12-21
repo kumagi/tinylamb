@@ -2492,6 +2492,8 @@ TEST(PostgresProtocolTest, NativeTemporalBindParameterDecodingAndInference) {
            {kPgTimestampTypeOid, "03:04:05"},
            {kPgTimeTypeOid, "23:59:60"},
            {kPgIntervalTypeOid, "not-an-interval"},
+           {kPgIntervalTypeOid, ""},
+           {kPgIntervalTypeOid, " \t "},
        }) {
     const auto res =
         DecodeAndValidateBoundSqlParameters("SELECT $1;", {oid}, {0U}, {bad});
