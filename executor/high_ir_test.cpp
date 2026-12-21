@@ -16771,5 +16771,136 @@ TEST(HighProgramTest, R11DisjunctiveBranchMasksInnerLeftOuterAndGuards) {
     EXPECT_FALSE(has_label(non_total_prog, "DisjunctiveMaskR"));
   }
 }
+
+TEST(HighProgramTest, R3ExtBoundsNullnessLengthAndLeftToRightAnd) {
+  const Schema schema("t", {Column(ColumnName("t", "i"), ValueType::kInt64),
+                            Column(ColumnName("t", "d"), ValueType::kDate),
+                            Column(ColumnName("t", "f"), ValueType::kDouble),
+                            Column(ColumnName("t", "n"), ValueType::kNumeric),
+                            Column(ColumnName("t", "s"), ValueType::kVarChar),
+                            Column(ColumnName("t", "tm"), ValueType::kTime)});
+  auto make_prog = [&](std::vector<Expression> filters) {
+    HighProgram::Tail code;
+    LambOp src;
+    src.op = HighOp::kValues;
+    src.schema = schema;
+    src.attrs = std::make_shared<const std::vector<Row>>();
+    code.push_back(std::move(src));
+    for (auto& pred : filters) {
+      LambOp f;
+      f.op = HighOp::kFilter;
+      f.schema = schema;
+      f.predicate = std::move(pred);
+      f.inputs = {{code.size() - 1, {}, {}}};
+      code.push_back(std::move(f));
+    }
+    return HighProgram(std::move(code));
+  };
+  auto cmp = [](const char* col, BinaryOperation op, Value v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op, ConstantValueExp(v));
+  };
+  using Op = BinaryOperation;
+
+  // DATE & TIME closed bounds + IS NOT NULL implied.
+  {
+    const auto p =
+        make_prog({cmp("t.d", Op::kGreaterThanEquals, Value::DateFromDays(100)),
+                   cmp("t.d", Op::kGreaterThanEquals, Value::DateFromDays(50)),
+                   cmp("t.tm", Op::kEquals, Value::TimeFromNanos(500)),
+                   UnaryExpressionExp(ColumnValueExp("t.tm"),
+                                      UnaryOperation::kIsNotNull)});
+    ASSERT_SUCCESS(p.GetStatus());
+    EXPECT_NE(p.Explain().find("R3=removed"), std::string::npos) << p.Explain();
+    EXPECT_TRUE(p.Instructions()[2].reduced_filter);
+    EXPECT_FALSE(p.Instructions()[2].predicate);
+    EXPECT_TRUE(p.Instructions()[4].reduced_filter);
+    EXPECT_FALSE(p.Instructions()[4].predicate);
+  }
+
+  // DOUBLE finite bounds with -0.0 == +0.0 and NaN ignored.
+  {
+    const auto p = make_prog({cmp("t.f", Op::kGreaterThanEquals, Value(-0.0)),
+                              cmp("t.f", Op::kGreaterThanEquals, Value(0.0))});
+    ASSERT_SUCCESS(p.GetStatus());
+    EXPECT_TRUE(p.Instructions()[2].reduced_filter);
+    EXPECT_FALSE(p.Instructions()[2].predicate);
+
+    const auto nan_p =
+        make_prog({cmp("t.f", Op::kEquals,
+                       Value(std::numeric_limits<double>::quiet_NaN())),
+                   cmp("t.f", Op::kGreaterThan, Value(0.0))});
+    ASSERT_SUCCESS(nan_p.GetStatus());
+    EXPECT_FALSE(nan_p.Instructions()[2].reduced_filter);
+
+    const auto contra = make_prog({cmp("t.f", Op::kEquals, Value(0.0)),
+                                   cmp("t.f", Op::kGreaterThan, Value(0.0))});
+    ASSERT_SUCCESS(contra.GetStatus());
+    ASSERT_TRUE(contra.Instructions()[2].reduced_filter);
+    EXPECT_TRUE(contra.Instructions()[2].reduced_filter->contradiction);
+  }
+
+  // NUMERIC exact bounds across scales.
+  {
+    const auto p = make_prog({cmp("t.n", Op::kGreaterThan,
+                                  Value::Numeric(Numeric128::FromInt64(10))),
+                              cmp("t.n", Op::kGreaterThanEquals,
+                                  Value::Numeric(Numeric128::FromInt64(5)))});
+    ASSERT_SUCCESS(p.GetStatus());
+    EXPECT_TRUE(p.Instructions()[2].reduced_filter);
+    EXPECT_FALSE(p.Instructions()[2].predicate);
+  }
+
+  // String length bounds (byte_length vs char_length stay separate).
+  {
+    auto blen = [](const char* col) {
+      return FunctionCallExp("byte_length", {ColumnValueExp(col)});
+    };
+    auto clen = [](const char* col) {
+      return FunctionCallExp("char_length", {ColumnValueExp(col)});
+    };
+    const auto same =
+        make_prog({BinaryExpressionExp(blen("t.s"), Op::kGreaterThanEquals,
+                                       ConstantValueExp(Value(int64_t{8}))),
+                   BinaryExpressionExp(blen("t.s"), Op::kGreaterThan,
+                                       ConstantValueExp(Value(int64_t{3})))});
+    ASSERT_SUCCESS(same.GetStatus());
+    EXPECT_TRUE(same.Instructions()[2].reduced_filter);
+    EXPECT_FALSE(same.Instructions()[2].predicate);
+
+    const auto diff =
+        make_prog({BinaryExpressionExp(blen("t.s"), Op::kGreaterThanEquals,
+                                       ConstantValueExp(Value(int64_t{8}))),
+                   BinaryExpressionExp(clen("t.s"), Op::kGreaterThan,
+                                       ConstantValueExp(Value(int64_t{3})))});
+    ASSERT_SUCCESS(diff.GetStatus());
+    EXPECT_FALSE(diff.Instructions()[2].reduced_filter);
+  }
+
+  // Left-to-right within AND: drops redundant trailing conjunct; preserves
+  // prior throwing conjunct on contradiction.
+  {
+    const auto l2r = make_prog({BinaryExpressionExp(
+        cmp("t.i", Op::kGreaterThan, Value(int64_t{10})), Op::kAnd,
+        cmp("t.i", Op::kGreaterThan, Value(int64_t{5})))});
+    ASSERT_SUCCESS(l2r.GetStatus());
+    ASSERT_TRUE(l2r.Instructions()[1].reduced_filter);
+    EXPECT_FALSE(l2r.Instructions()[1].reduced_filter->contradiction);
+    EXPECT_NE(l2r.Explain().find("R3=partial"), std::string::npos)
+        << l2r.Explain();
+
+    auto throwing = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})), Op::kDivide,
+                            ColumnValueExp("t.i")),
+        Op::kEquals, ConstantValueExp(Value(int64_t{1})));
+    const auto keep_err = make_prog({BinaryExpressionExp(
+        throwing, Op::kAnd,
+        BinaryExpressionExp(cmp("t.i", Op::kGreaterThan, Value(int64_t{10})),
+                            Op::kAnd,
+                            cmp("t.i", Op::kLessThan, Value(int64_t{5}))))});
+    ASSERT_SUCCESS(keep_err.GetStatus());
+    EXPECT_FALSE(keep_err.Instructions()[1].reduced_filter &&
+                 keep_err.Instructions()[1].reduced_filter->contradiction);
+  }
+}
 }  // namespace
 }  // namespace tinylamb

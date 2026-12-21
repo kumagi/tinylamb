@@ -4596,40 +4596,398 @@ Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
 }  // namespace
 
 void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
+  using Op = BinaryOperation;
+  enum class Rel { kUnknown, kImplied, kDisjoint };
+
   struct Interval {
-    static bool Accepts(const Column& col) {
-      return col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
-             !col.IsBool();
-    }
+    ValueType type{ValueType::kInt64};
     int64_t lo = INT64_MIN, hi = INT64_MAX;
-    void Intersect(const Int64Bound& b) {
-      if (b.lower)
-        lo = std::max(lo, b.value);
+    static bool Accepts(const Column& col) {
+      const ValueType t = col.Type();
+      return (t == ValueType::kInt64 && !col.IsUnsigned() && !col.IsBool()) ||
+             t == ValueType::kDate || t == ValueType::kTime;
+    }
+    void Intersect(int64_t v, bool lower) {
+      if (lower)
+        lo = std::max(lo, v);
       else
-        hi = std::min(hi, b.value);
+        hi = std::min(hi, v);
+    }
+    Rel Check(int64_t v, bool lower) const {
+      if (lower ? lo >= v : hi <= v) return Rel::kImplied;
+      if (lower ? hi < v : lo > v) return Rel::kDisjoint;
+      return Rel::kUnknown;
     }
   };
+
+  struct ValueInterval {
+    ValueType type{ValueType::kDouble};
+    bool has_lo{false}, lo_inc{false};
+    bool has_hi{false}, hi_inc{false};
+    Value lo{}, hi{};
+    static bool Accepts(const Column& col) {
+      const ValueType t = col.Type();
+      return t == ValueType::kDouble || t == ValueType::kTimestamp ||
+             t == ValueType::kDatetime || t == ValueType::kNumeric;
+    }
+    static int Compare(const Value& a, const Value& b) {
+      if (a.type == ValueType::kNumeric) {
+        return Numeric128::Compare(a.value.numeric_value,
+                                   b.value.numeric_value);
+      }
+      if (a.type == ValueType::kDouble) {
+        if (a.value.double_value < b.value.double_value) return -1;
+        if (a.value.double_value > b.value.double_value) return 1;
+        return 0;
+      }
+      if (a.value.timestamp_value < b.value.timestamp_value) return -1;
+      if (b.value.timestamp_value < a.value.timestamp_value) return 1;
+      return 0;
+    }
+    void IntersectBound(const Value& v, bool lower, bool inc) {
+      if (lower) {
+        if (!has_lo || Compare(v, lo) > 0 ||
+            (Compare(v, lo) == 0 && !inc && lo_inc)) {
+          has_lo = true;
+          lo = v;
+          lo_inc = inc;
+        }
+      } else {
+        if (!has_hi || Compare(v, hi) < 0 ||
+            (Compare(v, hi) == 0 && !inc && hi_inc)) {
+          has_hi = true;
+          hi = v;
+          hi_inc = inc;
+        }
+      }
+    }
+    Rel CheckBound(const Value& v, bool lower, bool inc) const {
+      if (lower) {
+        if (has_lo) {
+          const int cmp = Compare(lo, v);
+          if (cmp > 0 || (cmp == 0 && (!lo_inc || inc))) return Rel::kImplied;
+        }
+        if (has_hi) {
+          const int cmp = Compare(hi, v);
+          if (cmp < 0 || (cmp == 0 && (!hi_inc || !inc))) return Rel::kDisjoint;
+        }
+      } else {
+        if (has_hi) {
+          const int cmp = Compare(hi, v);
+          if (cmp < 0 || (cmp == 0 && (!hi_inc || inc))) return Rel::kImplied;
+        }
+        if (has_lo) {
+          const int cmp = Compare(lo, v);
+          if (cmp > 0 || (cmp == 0 && (!lo_inc || !inc))) return Rel::kDisjoint;
+        }
+      }
+      return Rel::kUnknown;
+    }
+  };
+
+  struct LenKey {
+    size_t slot{};
+    uint8_t kind{};  // 0 = byte_length, 1 = char_length
+    bool operator==(const LenKey&) const = default;
+  };
+  struct LenKeyHash {
+    size_t operator()(const LenKey& k) const noexcept {
+      return (k.slot << 1) | k.kind;
+    }
+  };
+
+  auto extract_col_lit_cmp = [](const Expression& expr, ColumnName* col_out,
+                                Op* op_out, Value* val_out) -> bool {
+    if (!expr || expr->Type() != TypeTag::kBinaryExp) return false;
+    const auto& bin = expr->AsBinaryExpression();
+    const bool reversed =
+        bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
+    const auto& col = reversed ? bin.Right() : bin.Left();
+    const auto& lit = reversed ? bin.Left() : bin.Right();
+    if (!col || col->Type() != TypeTag::kColumnValue || !lit ||
+        lit->Type() != TypeTag::kConstantValue)
+      return false;
+    Op op = bin.Op();
+    if (op != Op::kGreaterThan && op != Op::kGreaterThanEquals &&
+        op != Op::kLessThan && op != Op::kLessThanEquals && op != Op::kEquals &&
+        op != Op::kNotEquals)
+      return false;
+    if (reversed) {
+      if (op == Op::kGreaterThan)
+        op = Op::kLessThan;
+      else if (op == Op::kGreaterThanEquals)
+        op = Op::kLessThanEquals;
+      else if (op == Op::kLessThan)
+        op = Op::kGreaterThan;
+      else if (op == Op::kLessThanEquals)
+        op = Op::kGreaterThanEquals;
+    }
+    Value v = lit->AsConstantValue().GetValue();
+    if (v.IsNull()) return false;
+    if (v.type == ValueType::kDouble) {
+      if (!std::isfinite(v.value.double_value)) return false;
+      // SQL treats -0.0 == +0.0.
+      if (v.value.double_value == 0.0) v = Value(0.0);
+    }
+    *col_out = col->AsColumnValue().GetColumnName();
+    *op_out = op;
+    *val_out = std::move(v);
+    return true;
+  };
+
+  auto extract_len_cmp = [](const Expression& expr, const Schema& schema,
+                            size_t* slot_out, uint8_t* kind_out, Op* op_out,
+                            int64_t* val_out) -> bool {
+    if (!expr || expr->Type() != TypeTag::kBinaryExp) return false;
+    const auto& bin = expr->AsBinaryExpression();
+    const bool reversed =
+        bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
+    const auto& fn_expr = reversed ? bin.Right() : bin.Left();
+    const auto& lit = reversed ? bin.Left() : bin.Right();
+    if (!fn_expr || fn_expr->Type() != TypeTag::kFunctionCallExp || !lit ||
+        lit->Type() != TypeTag::kConstantValue)
+      return false;
+    const auto& v = lit->AsConstantValue().GetValue();
+    if (v.IsNull() || v.IsUnsigned() || v.type != ValueType::kInt64)
+      return false;
+    const auto& call = fn_expr->AsFunctionCallExpression();
+    if (call.Args().size() != 1 || !call.Args()[0] ||
+        call.Args()[0]->Type() != TypeTag::kColumnValue)
+      return false;
+    const auto slot =
+        high_detail::ResolveColumnExprOffset(schema, call.Args()[0]);
+    if (!slot || *slot >= schema.ColumnCount()) return false;
+    const ValueType col_t = schema.GetColumn(*slot).Type();
+    if (col_t != ValueType::kVarChar && col_t != ValueType::kBytes)
+      return false;
+    const ScalarFunctionId fid = LookupScalarFunctionId(call.FuncName());
+    uint8_t kind = 0;
+    if (fid == ScalarFunctionId::kByteLength ||
+        fid == ScalarFunctionId::kOctetLength) {
+      kind = 0;
+    } else if (fid == ScalarFunctionId::kCharLength ||
+               fid == ScalarFunctionId::kCharacterLength) {
+      if (col_t != ValueType::kVarChar) return false;
+      kind = 1;
+    } else if (fid == ScalarFunctionId::kLength) {
+      kind = (col_t == ValueType::kBytes) ? 0 : 1;
+    } else {
+      return false;
+    }
+    Op op = bin.Op();
+    if (op != Op::kGreaterThan && op != Op::kGreaterThanEquals &&
+        op != Op::kLessThan && op != Op::kLessThanEquals && op != Op::kEquals &&
+        op != Op::kNotEquals)
+      return false;
+    if (reversed) {
+      if (op == Op::kGreaterThan)
+        op = Op::kLessThan;
+      else if (op == Op::kGreaterThanEquals)
+        op = Op::kLessThanEquals;
+      else if (op == Op::kLessThan)
+        op = Op::kGreaterThan;
+      else if (op == Op::kLessThanEquals)
+        op = Op::kGreaterThanEquals;
+    }
+    *slot_out = *slot;
+    *kind_out = kind;
+    *op_out = op;
+    *val_out = v.value.int_value;
+    return true;
+  };
+
   struct PredMap {
+    static Rel CombineRel(Rel a, Rel b) {
+      if (a == Rel::kDisjoint || b == Rel::kDisjoint) return Rel::kDisjoint;
+      if (a == Rel::kImplied && b == Rel::kImplied) return Rel::kImplied;
+      return Rel::kUnknown;
+    }
     std::unordered_map<std::string, Expression> predicates;
     std::unordered_map<size_t, Interval> ranges;
-    enum class Relation { kUnknown, kImplied, kDisjoint };
-    Relation Constrain(const Schema& schema, const Expression& c,
-                       const PredMap* prior = nullptr) {
-      auto b = ExtractInt64Bound(c);
-      if (!b || b->type != ValueType::kInt64) return Relation::kUnknown;
-      const auto slot = high_detail::ResolveColumnOffset(schema, b->column);
-      if (!slot || !Interval::Accepts(schema.GetColumn(*slot)))
-        return Relation::kUnknown;
-      ranges[*slot].Intersect(*b);
-      if (!prior) return Relation::kUnknown;
-      auto it = prior->ranges.find(*slot);
-      if (it == prior->ranges.end()) return Relation::kUnknown;
-      const auto& r = it->second;
-      if (b->lower ? r.lo >= b->value : r.hi <= b->value)
-        return Relation::kImplied;
-      if (b->lower ? r.hi < b->value : r.lo > b->value)
-        return Relation::kDisjoint;
-      return Relation::kUnknown;
+    std::unordered_map<size_t, ValueInterval> value_ranges;
+    // true = guaranteed NULL, false = guaranteed NOT NULL.
+    std::unordered_map<size_t, bool> nullness;
+    std::unordered_map<LenKey, Interval, LenKeyHash> len_ranges;
+
+    Rel ConstrainNullness(size_t slot, bool is_null, const PredMap* prior) {
+      Rel rel = Rel::kUnknown;
+      if (prior) {
+        if (auto it = prior->nullness.find(slot); it != prior->nullness.end())
+          rel = (it->second == is_null) ? Rel::kImplied : Rel::kDisjoint;
+      }
+      nullness.try_emplace(slot, is_null);
+      return rel;
+    }
+
+    Rel ConstrainIntOp(std::unordered_map<size_t, Interval>& map, size_t slot,
+                       ValueType type, Op op, int64_t val,
+                       const std::unordered_map<size_t, Interval>* prior_map,
+                       int64_t default_lo) {
+      auto check_one = [&](int64_t bound, bool lower) {
+        if (!prior_map) return Rel::kUnknown;
+        auto it = prior_map->find(slot);
+        if (it == prior_map->end() || it->second.type != type)
+          return Rel::kUnknown;
+        return it->second.Check(bound, lower);
+      };
+      auto& iv = map.try_emplace(slot, Interval{type, default_lo, INT64_MAX})
+                     .first->second;
+      if (iv.type != type) return Rel::kUnknown;
+      if (op == Op::kEquals) {
+        const Rel r = CombineRel(check_one(val, true), check_one(val, false));
+        iv.Intersect(val, true);
+        iv.Intersect(val, false);
+        return r;
+      }
+      if (op == Op::kNotEquals) {
+        if (!prior_map) return Rel::kUnknown;
+        auto it = prior_map->find(slot);
+        if (it == prior_map->end() || it->second.type != type)
+          return Rel::kUnknown;
+        if (it->second.lo == val && it->second.hi == val) return Rel::kDisjoint;
+        if (it->second.hi < val || it->second.lo > val) return Rel::kImplied;
+        return Rel::kUnknown;
+      }
+      const bool lower =
+          (op == Op::kGreaterThan || op == Op::kGreaterThanEquals);
+      int64_t closed = val;
+      if (op == Op::kGreaterThan || op == Op::kLessThan) {
+        if (closed == (lower ? INT64_MAX : INT64_MIN)) return Rel::kUnknown;
+        closed += lower ? 1 : -1;
+      }
+      const Rel r = check_one(closed, lower);
+      iv.Intersect(closed, lower);
+      return r;
+    }
+
+    Rel Constrain(const Schema& schema, const Expression& c,
+                  const PredMap* prior,
+                  const decltype(extract_col_lit_cmp)& col_cmp,
+                  const decltype(extract_len_cmp)& len_cmp) {
+      if (c && c->Type() == TypeTag::kUnaryExp) {
+        const auto& un = c->AsUnaryExpression();
+        if ((un.Op() == UnaryOperation::kIsNull ||
+             un.Op() == UnaryOperation::kIsNotNull) &&
+            un.Child() && un.Child()->Type() == TypeTag::kColumnValue) {
+          const auto slot =
+              high_detail::ResolveColumnExprOffset(schema, un.Child());
+          if (!slot || *slot >= schema.ColumnCount()) return Rel::kUnknown;
+          return ConstrainNullness(*slot, un.Op() == UnaryOperation::kIsNull,
+                                   prior);
+        }
+      }
+
+      size_t len_slot = 0;
+      uint8_t len_kind = 0;
+      Op len_op = Op::kEquals;
+      int64_t len_val = 0;
+      if (len_cmp(c, schema, &len_slot, &len_kind, &len_op, &len_val)) {
+        const Rel null_rel = ConstrainNullness(len_slot, false, prior);
+        if (null_rel == Rel::kDisjoint) return Rel::kDisjoint;
+        const LenKey key{len_slot, len_kind};
+        auto& iv =
+            len_ranges
+                .try_emplace(key, Interval{ValueType::kInt64, 0, INT64_MAX})
+                .first->second;
+        auto check_one = [&](int64_t bound, bool lower) {
+          if (!prior) return Rel::kUnknown;
+          auto it = prior->len_ranges.find(key);
+          if (it == prior->len_ranges.end()) return Rel::kUnknown;
+          return it->second.Check(bound, lower);
+        };
+        if (len_op == Op::kEquals) {
+          if (len_val < 0) return Rel::kDisjoint;
+          const Rel r =
+              CombineRel(check_one(len_val, true), check_one(len_val, false));
+          iv.Intersect(len_val, true);
+          iv.Intersect(len_val, false);
+          return r;
+        }
+        if (len_op == Op::kNotEquals) {
+          if (len_val < 0) return Rel::kImplied;
+          if (!prior) return Rel::kUnknown;
+          auto it = prior->len_ranges.find(key);
+          if (it == prior->len_ranges.end()) return Rel::kUnknown;
+          if (it->second.lo == len_val && it->second.hi == len_val)
+            return Rel::kDisjoint;
+          if (it->second.hi < len_val || it->second.lo > len_val)
+            return Rel::kImplied;
+          return Rel::kUnknown;
+        }
+        const bool lower =
+            (len_op == Op::kGreaterThan || len_op == Op::kGreaterThanEquals);
+        int64_t closed = len_val;
+        if (len_op == Op::kGreaterThan || len_op == Op::kLessThan) {
+          if (closed == (lower ? INT64_MAX : INT64_MIN)) return Rel::kUnknown;
+          closed += lower ? 1 : -1;
+        }
+        if (!lower && closed < 0) return Rel::kDisjoint;
+        const Rel r = check_one(closed, lower);
+        iv.Intersect(closed, lower);
+        return r;
+      }
+
+      ColumnName col_name;
+      Op op = Op::kEquals;
+      Value val;
+      if (!col_cmp(c, &col_name, &op, &val)) return Rel::kUnknown;
+      const auto slot = high_detail::ResolveColumnOffset(schema, col_name);
+      if (!slot || *slot >= schema.ColumnCount()) return Rel::kUnknown;
+      const Column& col = schema.GetColumn(*slot);
+      if (col.Type() != val.type || col.IsUnsigned() != val.IsUnsigned())
+        return Rel::kUnknown;
+
+      const Rel null_rel = ConstrainNullness(*slot, false, prior);
+      if (null_rel == Rel::kDisjoint) return Rel::kDisjoint;
+
+      if (Interval::Accepts(col)) {
+        return ConstrainIntOp(ranges, *slot, col.Type(), op,
+                              val.value.int_value,
+                              prior ? &prior->ranges : nullptr, INT64_MIN);
+      }
+      if (!ValueInterval::Accepts(col)) return Rel::kUnknown;
+      auto& iv = value_ranges.try_emplace(*slot, ValueInterval{col.Type()})
+                     .first->second;
+      if (iv.type != col.Type()) return Rel::kUnknown;
+      auto check_val = [&](bool lower, bool inc) {
+        if (!prior) return Rel::kUnknown;
+        auto it = prior->value_ranges.find(*slot);
+        if (it == prior->value_ranges.end() || it->second.type != col.Type())
+          return Rel::kUnknown;
+        return it->second.CheckBound(val, lower, inc);
+      };
+      if (op == Op::kEquals) {
+        const Rel r = CombineRel(check_val(true, true), check_val(false, true));
+        iv.IntersectBound(val, true, true);
+        iv.IntersectBound(val, false, true);
+        return r;
+      }
+      if (op == Op::kNotEquals) {
+        if (!prior) return Rel::kUnknown;
+        auto it = prior->value_ranges.find(*slot);
+        if (it == prior->value_ranges.end() || it->second.type != col.Type())
+          return Rel::kUnknown;
+        const auto& p = it->second;
+        if (p.has_lo && p.has_hi && p.lo_inc && p.hi_inc &&
+            ValueInterval::Compare(p.lo, val) == 0 &&
+            ValueInterval::Compare(p.hi, val) == 0)
+          return Rel::kDisjoint;
+        if ((p.has_hi &&
+             (ValueInterval::Compare(p.hi, val) < 0 ||
+              (ValueInterval::Compare(p.hi, val) == 0 && !p.hi_inc))) ||
+            (p.has_lo &&
+             (ValueInterval::Compare(p.lo, val) > 0 ||
+              (ValueInterval::Compare(p.lo, val) == 0 && !p.lo_inc))))
+          return Rel::kImplied;
+        return Rel::kUnknown;
+      }
+      const bool lower =
+          (op == Op::kGreaterThan || op == Op::kGreaterThanEquals);
+      const bool inc =
+          (op == Op::kGreaterThanEquals || op == Op::kLessThanEquals);
+      const Rel r = check_val(lower, inc);
+      iv.IntersectBound(val, lower, inc);
+      return r;
     }
   };
   std::vector<PredMap> guaranteed(nodes_.size());
@@ -4661,7 +5019,9 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
             !scan->select.empty() || scan->schema != n.schema)
           break;
         for (const auto& c : SplitConjuncts(scan->where)) {
-          if (ReusableSlotExpr(c, n.schema)) cur.Constrain(n.schema, c);
+          if (ReusableSlotExpr(c, n.schema))
+            cur.Constrain(n.schema, c, nullptr, extract_col_lit_cmp,
+                          extract_len_cmp);
         }
         break;
       }
@@ -4677,6 +5037,27 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
         if (!n.predicate) {
           break;
         }
+        // Strictly left-to-right within AND: only proven total/non-volatile
+        // conjuncts populate `prior` for subsequent `kImplied` drops.
+        // Contradictions (`kDisjoint`) check upstream guarantees only so
+        // sibling-AND contradictions stay intact.
+        auto safe_filter_conjunct = [&](const Expression& c) -> Expression {
+          if (auto e = ReusableSlotExpr(c, n.schema)) return e;
+          if (!c || ContainsParameterSlot(c)) return nullptr;
+          ColumnName col_name;
+          Op op = Op::kEquals;
+          Value val;
+          if (!extract_col_lit_cmp(c, &col_name, &op, &val)) return nullptr;
+          const auto slot =
+              high_detail::ResolveColumnOffset(n.schema, col_name);
+          if (!slot || *slot >= n.schema.ColumnCount()) return nullptr;
+          const Column& col = n.schema.GetColumn(*slot);
+          if (col.Type() != val.type || col.IsUnsigned() != val.IsUnsigned() ||
+              !ValueInterval::Accepts(col))
+            return nullptr;
+          return CanonicalizeSlotExpr(c, n.schema);
+        };
+        PredMap prior = guaranteed[src];
         std::vector<Expression> conjuncts = SplitConjuncts(n.predicate);
         std::vector<Expression> kept;
         kept.reserve(conjuncts.size());
@@ -4687,7 +5068,7 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
           if (!c) {
             continue;
           }
-          const auto canonical = ReusableSlotExpr(c, n.schema);
+          const auto canonical = safe_filter_conjunct(c);
           const auto fact = add_pred(cur, canonical);
           if (fact == Fact::kUnproven) nodes_[i].unproven_conjunct = true;
           if (fact == Fact::kDuplicate && !n.predicate_enforced) {
@@ -4695,16 +5076,29 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
             continue;
           }
           if (fact == Fact::kNew && !n.predicate_enforced) {
-            const auto relation = cur.Constrain(n.schema, c, &guaranteed[src]);
-            if (relation == PredMap::Relation::kImplied) {
+            const auto rel_prior = cur.Constrain(
+                n.schema, c, &prior, extract_col_lit_cmp, extract_len_cmp);
+            PredMap probe_src = guaranteed[src];
+            const auto rel_src =
+                probe_src.Constrain(n.schema, c, &guaranteed[src],
+                                    extract_col_lit_cmp, extract_len_cmp);
+            prior.Constrain(n.schema, c, nullptr, extract_col_lit_cmp,
+                            extract_len_cmp);
+            if (rel_prior == Rel::kImplied) {
               dropped_any = true;
               continue;
             }
-            contradiction |= relation == PredMap::Relation::kDisjoint;
+            contradiction |= rel_src == Rel::kDisjoint;
           }
           kept.push_back(c);
         }
-        if (contradiction && ReusableSlotExpr(n.predicate, n.schema)) {
+        bool whole_safe = ReusableSlotExpr(n.predicate, n.schema) != nullptr;
+        if (!whole_safe && contradiction) {
+          whole_safe = std::ranges::all_of(conjuncts, [&](const Expression& c) {
+            return !c || safe_filter_conjunct(c) != nullptr;
+          });
+        }
+        if (contradiction && whole_safe) {
           plan.redundant.push_back({i, ConstantValueExp(Value(false)), true});
         } else if (dropped_any && !n.predicate_enforced) {
           plan.redundant.push_back(
@@ -4716,8 +5110,10 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
       case HighOp::kReduce: {
         if (n.inputs.size() != 1) break;
         const auto src = n.inputs.front().producer;
-        const auto& ranges = guaranteed[src].ranges;
-        if (ranges.empty()) break;
+        const auto& src_map = guaranteed[src];
+        if (src_map.ranges.empty() && src_map.value_ranges.empty() &&
+            src_map.nullness.empty() && src_map.len_ranges.empty())
+          break;
         const auto& input = nodes_[src].schema;
         // Use logical expressions: projection still belongs to the
         // previous binding here. A global aggregate has no direct keys.
@@ -4733,51 +5129,175 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
               input, keys[output].expression);
           if (!slot || output >= n.schema.ColumnCount()) continue;
           const auto& col = n.schema.GetColumn(output);
-          if (!Interval::Accepts(col)) continue;
-          if (auto prior = ranges.find(*slot); prior != ranges.end())
-            cur.ranges.emplace(output, prior->second);
+          if (Interval::Accepts(col)) {
+            if (auto prior = src_map.ranges.find(*slot);
+                prior != src_map.ranges.end() &&
+                prior->second.type == col.Type())
+              cur.ranges.emplace(output, prior->second);
+          }
+          if (ValueInterval::Accepts(col)) {
+            if (auto prior = src_map.value_ranges.find(*slot);
+                prior != src_map.value_ranges.end() &&
+                prior->second.type == col.Type())
+              cur.value_ranges.emplace(output, prior->second);
+          }
+          if (auto prior = src_map.nullness.find(*slot);
+              prior != src_map.nullness.end())
+            cur.nullness.emplace(output, prior->second);
+          if (col.Type() == input.GetColumn(*slot).Type() &&
+              (col.Type() == ValueType::kVarChar ||
+               col.Type() == ValueType::kBytes)) {
+            for (uint8_t k : {uint8_t{0}, uint8_t{1}}) {
+              if (auto prior = src_map.len_ranges.find({*slot, k});
+                  prior != src_map.len_ranges.end())
+                cur.len_ranges.emplace(LenKey{output, k}, prior->second);
+            }
+          }
         }
         break;
       }
       case HighOp::kSet: {
         if (n.inputs.empty()) break;
-        // Only a non-NULL integer kept in the same domain supports a
+        // Only a non-NULL value kept in the same domain supports a
         // downstream comparison. Multiplicity changes neither bound.
         using enum SetOperationKind;
         const auto kind = n.Set()->operation;
+        auto merge_int = [&](std::optional<Interval>& merged,
+                             const Interval& r) {
+          if (!merged) {
+            merged = r;
+          } else if (kind == kUnion || kind == kUnionAll) {
+            merged->lo = std::min(merged->lo, r.lo);
+            merged->hi = std::max(merged->hi, r.hi);
+          } else {
+            merged->lo = std::max(merged->lo, r.lo);
+            merged->hi = std::min(merged->hi, r.hi);
+          }
+        };
         for (size_t slot = 0; slot < n.schema.ColumnCount(); ++slot) {
-          if (!Interval::Accepts(n.schema.GetColumn(slot))) continue;
-          std::optional<Interval> merged;
-          for (const auto& edge : n.inputs) {
-            const auto& input = nodes_[edge.producer].schema;
-            if (slot >= input.ColumnCount() ||
-                !high_detail::SameSetDomain(input.GetColumn(slot),
-                                            n.schema.GetColumn(slot))) {
-              merged.reset();
-              break;
+          const Column& out_col = n.schema.GetColumn(slot);
+          if (Interval::Accepts(out_col)) {
+            std::optional<Interval> merged;
+            for (const auto& edge : n.inputs) {
+              const auto& input = nodes_[edge.producer].schema;
+              if (slot >= input.ColumnCount() ||
+                  !high_detail::SameSetDomain(input.GetColumn(slot), out_col)) {
+                merged.reset();
+                break;
+              }
+              if (merged && (kind == kExcept || kind == kExceptAll)) continue;
+              const auto& ranges = guaranteed[edge.producer].ranges;
+              const auto fact = ranges.find(slot);
+              if (fact == ranges.end() || fact->second.type != out_col.Type()) {
+                if (kind == kIntersect || kind == kIntersectAll) continue;
+                merged.reset();
+                break;
+              }
+              merge_int(merged, fact->second);
             }
-            // EXCEPT keeps only left rows, but right inputs participate in
-            // common type inference even when their bounds are irrelevant.
-            if (merged && (kind == kExcept || kind == kExceptAll)) continue;
-            const auto& ranges = guaranteed[edge.producer].ranges;
-            const auto fact = ranges.find(slot);
-            if (fact == ranges.end()) {
-              if (kind == kIntersect || kind == kIntersectAll) continue;
-              merged.reset();
-              break;
+            if (merged) cur.ranges.emplace(slot, *merged);
+          }
+          if (ValueInterval::Accepts(out_col)) {
+            std::optional<ValueInterval> merged;
+            for (const auto& edge : n.inputs) {
+              const auto& input = nodes_[edge.producer].schema;
+              if (slot >= input.ColumnCount() ||
+                  !high_detail::SameSetDomain(input.GetColumn(slot), out_col)) {
+                merged.reset();
+                break;
+              }
+              if (merged && (kind == kExcept || kind == kExceptAll)) continue;
+              const auto& vranges = guaranteed[edge.producer].value_ranges;
+              const auto fact = vranges.find(slot);
+              if (fact == vranges.end() ||
+                  fact->second.type != out_col.Type()) {
+                if (kind == kIntersect || kind == kIntersectAll) continue;
+                merged.reset();
+                break;
+              }
+              const auto& r = fact->second;
+              if (!merged) {
+                merged = r;
+              } else if (kind == kUnion || kind == kUnionAll) {
+                if (!r.has_lo) {
+                  merged->has_lo = false;
+                } else if (merged->has_lo) {
+                  const int cmp = ValueInterval::Compare(r.lo, merged->lo);
+                  if (cmp < 0 || (cmp == 0 && r.lo_inc && !merged->lo_inc)) {
+                    merged->lo = r.lo;
+                    merged->lo_inc = r.lo_inc;
+                  }
+                }
+                if (!r.has_hi) {
+                  merged->has_hi = false;
+                } else if (merged->has_hi) {
+                  const int cmp = ValueInterval::Compare(r.hi, merged->hi);
+                  if (cmp > 0 || (cmp == 0 && r.hi_inc && !merged->hi_inc)) {
+                    merged->hi = r.hi;
+                    merged->hi_inc = r.hi_inc;
+                  }
+                }
+              } else {
+                if (r.has_lo) merged->IntersectBound(r.lo, true, r.lo_inc);
+                if (r.has_hi) merged->IntersectBound(r.hi, false, r.hi_inc);
+              }
             }
-            const auto& r = fact->second;
-            if (!merged)
-              merged = r;
-            else if (kind == kUnion || kind == kUnionAll) {
-              merged->lo = std::min(merged->lo, r.lo);
-              merged->hi = std::max(merged->hi, r.hi);
-            } else {
-              merged->lo = std::max(merged->lo, r.lo);
-              merged->hi = std::min(merged->hi, r.hi);
+            if (merged && (merged->has_lo || merged->has_hi))
+              cur.value_ranges.emplace(slot, *merged);
+          }
+          {
+            std::optional<bool> merged_null;
+            bool ok = true;
+            for (const auto& edge : n.inputs) {
+              const auto& input = nodes_[edge.producer].schema;
+              if (slot >= input.ColumnCount() ||
+                  !high_detail::SameSetDomain(input.GetColumn(slot), out_col)) {
+                ok = false;
+                break;
+              }
+              if (merged_null && (kind == kExcept || kind == kExceptAll))
+                continue;
+              const auto& nm = guaranteed[edge.producer].nullness;
+              const auto fact = nm.find(slot);
+              if (fact == nm.end()) {
+                if (kind == kIntersect || kind == kIntersectAll) continue;
+                ok = false;
+                break;
+              }
+              if (!merged_null) {
+                merged_null = fact->second;
+              } else if (*merged_null != fact->second) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok && merged_null) cur.nullness.emplace(slot, *merged_null);
+          }
+          if (out_col.Type() == ValueType::kVarChar ||
+              out_col.Type() == ValueType::kBytes) {
+            for (uint8_t lk : {uint8_t{0}, uint8_t{1}}) {
+              std::optional<Interval> merged;
+              for (const auto& edge : n.inputs) {
+                const auto& input = nodes_[edge.producer].schema;
+                if (slot >= input.ColumnCount() ||
+                    !high_detail::SameSetDomain(input.GetColumn(slot),
+                                                out_col)) {
+                  merged.reset();
+                  break;
+                }
+                if (merged && (kind == kExcept || kind == kExceptAll)) continue;
+                const auto& lr = guaranteed[edge.producer].len_ranges;
+                const auto fact = lr.find({slot, lk});
+                if (fact == lr.end()) {
+                  if (kind == kIntersect || kind == kIntersectAll) continue;
+                  merged.reset();
+                  break;
+                }
+                merge_int(merged, fact->second);
+              }
+              if (merged) cur.len_ranges.emplace(LenKey{slot, lk}, *merged);
             }
           }
-          if (merged) cur.ranges.emplace(slot, *merged);
         }
         break;
       }
@@ -4816,13 +5336,24 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
             n.Join()->kind == JoinKind::kRightOuter) {
           for (const auto& [slot, interval] : guaranteed[rsrc].ranges)
             cur.ranges.emplace(slot + lwidth, interval);
+          for (const auto& [slot, interval] : guaranteed[rsrc].value_ranges)
+            cur.value_ranges.emplace(slot + lwidth, interval);
+          for (const auto& [slot, is_null] : guaranteed[rsrc].nullness)
+            cur.nullness.emplace(slot + lwidth, is_null);
+          for (const auto& [key, interval] : guaranteed[rsrc].len_ranges)
+            cur.len_ranges.emplace(LenKey{key.slot + lwidth, key.kind},
+                                   interval);
           for (const auto& [k, e] : guaranteed[rsrc].predicates) {
             add_pred(cur, ShiftSlotExpr(e, lwidth));
           }
         }
         if (n.predicate && n.Join()->kind == JoinKind::kInner) {
           for (const Expression& c : SplitConjuncts(n.predicate)) {
-            add_pred(cur, ReusableSlotExpr(c, n.schema));
+            if (ReusableSlotExpr(c, n.schema)) {
+              add_pred(cur, ReusableSlotExpr(c, n.schema));
+              cur.Constrain(n.schema, c, nullptr, extract_col_lit_cmp,
+                            extract_len_cmp);
+            }
           }
         }
         break;
