@@ -54,6 +54,8 @@
 #include "index_scan_plan.hpp"
 #include "merge_join_plan.hpp"
 #include "page/page_manager.hpp"
+#include "plan/band_join_plan.hpp"
+#include "plan/late_materialization_join_plan.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "product_plan.hpp"
@@ -2578,6 +2580,116 @@ TEST_F(PlanTest, IndexPlansRejectUnboundedBinaryVarCharOrderForEnumBand) {
   EXPECT_EQ(fresh_out, stale_out);
 
   ASSERT_SUCCESS(read_ctx.Abort());
+}
+
+TEST_F(PlanTest, IndexOnlyScanDoubleOrderRequiresFiniteUpperBound) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(
+            ctx,
+            Schema("DblIdxTbl", {Column("d", ValueType::kDouble,
+                                        Constraint(Constraint::kNotNull))})));
+    for (const double v : {1.0, 2.5, 4.0}) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(v)})).GetStatus());
+    }
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "DblIdxTbl",
+        IndexSchema("DblIdx", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "DblIdxTbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("DblIdxTbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("DblIdxTbl"));
+  const Index& idx = tbl->GetIndex(0);
+  const ColumnName key("DblIdxTbl", "d");
+  const Expression key_expr = ColumnValueExp(key);
+
+  IndexOnlyScanPlan unbounded(*tbl, idx, *stats, {}, {}, true, nullptr, {key});
+  IndexOnlyScanPlan lower_only(*tbl, idx, *stats, {Value(0.0)}, {}, true,
+                               nullptr, {key});
+  IndexOnlyScanPlan finite_upper(*tbl, idx, *stats, {}, {Value(10.0)}, true,
+                                 nullptr, {key});
+  IndexOnlyScanPlan nan_upper(*tbl, idx, *stats, {},
+                              {Value(std::numeric_limits<double>::quiet_NaN())},
+                              true, nullptr, {key});
+
+  EXPECT_FALSE(unbounded.IsOrderedBy({key_expr}, {true}));
+  EXPECT_FALSE(lower_only.IsOrderedBy({key_expr}, {true}));
+  EXPECT_FALSE(nan_upper.IsOrderedBy({key_expr}, {true}));
+  EXPECT_TRUE(finite_upper.IsOrderedBy({key_expr}, {true}));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(PlanTest, OrderIsMeasuredPropagatesThroughBandLateMatAndSetOp) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(
+            ctx, Schema("MeasTbl", {Column("id", ValueType::kInt64,
+                                           Constraint(Constraint::kPrimaryKey)),
+                                    Column("v", ValueType::kInt64)})));
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, "MeasTbl"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("MeasTbl"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("MeasTbl"));
+  const Index& idx = tbl->GetIndex(0);
+  auto measured = std::make_shared<FullScanPlan>(*tbl, *stats);
+  auto unmeasured = std::make_shared<FullScanPlan>(*tbl, *stats);
+  unmeasured->DisableClusteredOrder();
+  ASSERT_TRUE(measured->OrderIsMeasured());
+  ASSERT_FALSE(unmeasured->OrderIsMeasured());
+  const ColumnName id_col("MeasTbl", "id");
+  const Expression id_expr = ColumnValueExp(id_col);
+  const Expression le_pred =
+      BinaryExpressionExp(id_expr, BinaryOperation::kLessThanEquals, id_expr);
+
+  BandJoinPlan band_left(measured, {id_col}, unmeasured, {id_col},
+                         JoinKind::kInner, BinaryOperation::kLessThanEquals,
+                         le_pred);
+  BandJoinPlan band_right(unmeasured, {id_col}, measured, {id_col},
+                          JoinKind::kInner, BinaryOperation::kLessThanEquals,
+                          le_pred);
+  BandJoinPlan band_none(unmeasured, {id_col}, unmeasured, {id_col},
+                         JoinKind::kInner, BinaryOperation::kLessThanEquals,
+                         le_pred);
+  LateMaterializationJoinPlan lm_meas(measured, {id_col}, *tbl, idx, {id_col},
+                                      *stats, nullptr);
+  LateMaterializationJoinPlan lm_none(unmeasured, {id_col}, *tbl, idx, {id_col},
+                                      *stats, nullptr);
+  SetOperationPlan set_ordered(
+      {unmeasured, measured}, SetOperationKind::kUnionAll,
+      {SortKey{.expression = id_expr, .ascending = true, .nulls_first = {}}});
+  SetOperationPlan set_unordered({unmeasured, measured},
+                                 SetOperationKind::kUnionAll);
+
+  EXPECT_TRUE(band_left.OrderIsMeasured());
+  EXPECT_TRUE(band_right.OrderIsMeasured());
+  EXPECT_FALSE(band_none.OrderIsMeasured());
+  EXPECT_TRUE(lm_meas.OrderIsMeasured());
+  EXPECT_FALSE(lm_none.OrderIsMeasured());
+  EXPECT_TRUE(set_ordered.OrderIsMeasured());
+  EXPECT_FALSE(set_unordered.OrderIsMeasured());
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb

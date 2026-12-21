@@ -549,4 +549,35 @@ TEST_F(FullScanClusteredOrderTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(FullScanClusteredOrderTest,
+       DisableClusteredOrderSuppressesIsOrderedByDumpAndNarrowedCopy) {
+  Analyze("Clustered");
+  auto ctx = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                        ctx.GetTable("Clustered"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                        ctx.GetStats("Clustered"));
+  const Expression id = ColumnValueExp(ColumnName("Clustered.id"));
+  FullScanPlan plan(*table, *stats);
+  ASSERT_TRUE(plan.ReportsClusteredOrder());
+  ASSERT_TRUE(plan.IsOrderedBy({id}, {true}));
+
+  plan.DisableClusteredOrder();
+  FullScanPlan narrowed(plan, std::vector<slot_t>{0});
+  std::ostringstream dump;
+  plan.Dump(dump, 0);
+  std::ostringstream narrowed_dump;
+  narrowed.Dump(narrowed_dump, 0);
+
+  EXPECT_FALSE(plan.ReportsClusteredOrder());
+  EXPECT_FALSE(plan.IsOrderedBy({id}, {true}));
+  EXPECT_FALSE(plan.IsOrderedBy({id}, {true}, {std::optional<bool>(true)}));
+  EXPECT_EQ(plan.ToString().find("clustered order"), std::string::npos);
+  EXPECT_EQ(dump.str().find("clustered order"), std::string::npos);
+  EXPECT_FALSE(narrowed.ReportsClusteredOrder());
+  EXPECT_FALSE(narrowed.IsOrderedBy({id}, {true}));
+  EXPECT_EQ(narrowed_dump.str().find("clustered order"), std::string::npos);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

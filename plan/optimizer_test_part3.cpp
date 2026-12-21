@@ -28,6 +28,7 @@
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "query/sql_engine.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -2816,6 +2817,849 @@ TEST_F(OptimizerTest, DependsOnClusteredOrderPropagatesThroughAllWrappers) {
   EXPECT_TRUE(empty->DependsOnClusteredOrder());
 
   ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+namespace {
+
+std::vector<Row> ExecSqlRows(Database& db, std::string_view sql) {
+  SqlEngine engine(db);
+  TransactionContext ctx = db.BeginContext();
+  auto res = engine.Execute(ctx, sql);
+  EXPECT_TRUE(res.HasValue()) << sql << " err=" << engine.LastError();
+  if (!res.HasValue()) {
+    (void)ctx.Abort();
+    return {};
+  }
+  QueryResult qr = res.MoveValue();
+  std::vector<Row> rows = qr.Collect();
+  EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+  EXPECT_EQ(ctx.PreCommit(), Status::kSuccess) << sql;
+  return rows;
+}
+
+std::string ExecSqlExplain(Database& db, std::string_view sql) {
+  const std::vector<Row> rows = ExecSqlRows(db, sql);
+  std::string out;
+  for (const Row& r : rows) {
+    if (r.Count() == 1 && r[0].type == ValueType::kVarChar && !r[0].IsNull()) {
+      out += r[0].value.varchar_value;
+    } else {
+      out += r.ToString();
+    }
+    out.push_back('\n');
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(OptimizerTest, DefaultRuleSetQ7AndQ19CrossTableOrEnvelopesRealSql) {
+  ExecSqlRows(*rs_,
+              "CREATE TABLE q7_nation (n_nationkey INT64, n_name STRING(MAX))");
+  ExecSqlRows(*rs_, "CREATE TABLE q7_ship (s_nk INT64, c_nk INT64, vol INT64)");
+  for (int i = 0; i < 20; ++i) {
+    const std::string name =
+        i == 1 ? "FRANCE" : (i == 2 ? "GERMANY" : "OTHER_" + std::to_string(i));
+    ExecSqlRows(*rs_, "INSERT INTO q7_nation VALUES (" + std::to_string(i) +
+                          ", '" + name + "')");
+  }
+  ExecSqlRows(*rs_, "INSERT INTO q7_nation VALUES (99, NULL)");
+  ExecSqlRows(*rs_,
+              "INSERT INTO q7_ship VALUES (1, 2, 10), (2, 1, 20), (1, 1, 30), "
+              "(2, 2, 40), (1, 3, 50), (1, 99, 60), (99, 2, 70)");
+  ExecSqlRows(*rs_, "ANALYZE q7_nation");
+  ExecSqlRows(*rs_, "ANALYZE q7_ship");
+
+  const std::string q7_sql =
+      "SELECT n1.n_name, n2.n_name, SUM(s.vol) "
+      "FROM q7_ship s, q7_nation n1, q7_nation n2 "
+      "WHERE s.s_nk = n1.n_nationkey AND s.c_nk = n2.n_nationkey "
+      "AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY') "
+      "  OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE')) "
+      "GROUP BY n1.n_name, n2.n_name ORDER BY n1.n_name, n2.n_name";
+  const std::string q7_plan = ExecSqlExplain(*rs_, "EXPLAIN " + q7_sql);
+  const std::vector<Row> q7_rows = ExecSqlRows(*rs_, q7_sql);
+
+  EXPECT_NE(q7_plan.find("n1.n_name = \"FRANCE\""), std::string::npos)
+      << q7_plan;
+  EXPECT_NE(q7_plan.find("n2.n_name = \"GERMANY\""), std::string::npos)
+      << q7_plan;
+  // Both nation scans (n1 and n2) must carry a single-table OR envelope
+  // (FRANCE/GERMANY), not scan all 21 rows unfiltered into the join.
+  const std::string n1_env =
+      "((q7_nation.n_name = \"FRANCE\") OR (q7_nation.n_name = \"GERMANY\"))";
+  const std::string n1_env_rev =
+      "((q7_nation.n_name = \"GERMANY\") OR (q7_nation.n_name = \"FRANCE\"))";
+  size_t q7_env_lines = 0;
+  {
+    std::istringstream q7_iss(q7_plan);
+    std::string line;
+    while (std::getline(q7_iss, line)) {
+      if (line.find("Selection:") != std::string::npos &&
+          (line.find(n1_env) != std::string::npos ||
+           line.find(n1_env_rev) != std::string::npos ||
+           line.find("q7_nation.n_name IN (") != std::string::npos)) {
+        ++q7_env_lines;
+      }
+    }
+  }
+  EXPECT_GE(q7_env_lines, 2U) << q7_plan;
+  ASSERT_EQ(q7_rows.size(), 2U);
+  EXPECT_EQ(q7_rows[0][0].value.varchar_value, "FRANCE");
+  EXPECT_EQ(q7_rows[0][1].value.varchar_value, "GERMANY");
+  EXPECT_EQ(q7_rows[0][2].AsInt64(), 10);
+  EXPECT_EQ(q7_rows[1][0].value.varchar_value, "GERMANY");
+  EXPECT_EQ(q7_rows[1][1].value.varchar_value, "FRANCE");
+  EXPECT_EQ(q7_rows[1][2].AsInt64(), 20);
+
+  ExecSqlRows(*rs_,
+              "CREATE TABLE q19_part (p_partkey INT64, p_brand STRING(MAX), "
+              "p_container STRING(MAX), p_size INT64)");
+  ExecSqlRows(*rs_,
+              "CREATE TABLE q19_line (l_partkey INT64, l_quantity NUMERIC, "
+              "l_shipmode STRING(MAX), l_price INT64)");
+  for (int i = 1; i <= 30; ++i) {
+    if (i == 1) {
+      ExecSqlRows(*rs_,
+                  "INSERT INTO q19_part VALUES (1, 'Brand#12', 'SM CASE', 3)");
+    } else if (i == 2) {
+      ExecSqlRows(*rs_,
+                  "INSERT INTO q19_part VALUES (2, 'Brand#23', 'MED BAG', 7)");
+    } else if (i == 3) {
+      ExecSqlRows(*rs_,
+                  "INSERT INTO q19_part VALUES (3, 'Brand#34', 'LG CASE', 12)");
+    } else {
+      ExecSqlRows(*rs_, "INSERT INTO q19_part VALUES (" + std::to_string(i) +
+                            ", 'Brand#99', 'WRAP BOX', 2)");
+    }
+  }
+  ExecSqlRows(*rs_, "INSERT INTO q19_part VALUES (31, NULL, 'SM CASE', 3)");
+  ExecSqlRows(*rs_,
+              "INSERT INTO q19_line VALUES "
+              "(1, NUMERIC '5', 'AIR', 100), "
+              "(1, NUMERIC '25', 'AIR', 999), "
+              "(2, NUMERIC '15', 'AIR REG', 200), "
+              "(3, NUMERIC '25', 'AIR', 300), "
+              "(4, NUMERIC '5', 'AIR', 888), "
+              "(31, NUMERIC '5', 'AIR', 777), "
+              "(1, NULL, 'AIR', 666)");
+  ExecSqlRows(*rs_, "ANALYZE q19_part");
+  ExecSqlRows(*rs_, "ANALYZE q19_line");
+
+  for (const bool outer_eq : {true, false}) {
+    SCOPED_TRACE(outer_eq ? "with outer eq" : "without outer eq");
+    const std::string eq_prefix =
+        outer_eq ? "p_partkey = l_partkey AND (" : "(";
+    const std::string branch_eq = outer_eq ? "" : "p_partkey = l_partkey AND ";
+    const std::string q19_sql =
+        "SELECT SUM(l_price), COUNT(*) FROM q19_line, q19_part WHERE " +
+        eq_prefix + "(" + branch_eq +
+        "p_brand = 'Brand#12' AND p_container IN ('SM CASE', 'SM BOX') "
+        "AND l_quantity >= 1 AND l_quantity <= 1 + 10 "
+        "AND p_size BETWEEN 1 AND 5 AND l_shipmode IN ('AIR', 'AIR REG')) "
+        "OR (" +
+        branch_eq +
+        "p_brand = 'Brand#23' AND p_container IN ('MED BAG', 'MED BOX') "
+        "AND l_quantity >= 10 AND l_quantity <= 10 + 10 "
+        "AND p_size BETWEEN 1 AND 10 AND l_shipmode IN ('AIR', 'AIR REG')) "
+        "OR (" +
+        branch_eq +
+        "p_brand = 'Brand#34' AND p_container IN ('LG CASE', 'LG BOX') "
+        "AND l_quantity >= 20 AND l_quantity <= 20 + 10 "
+        "AND p_size BETWEEN 1 AND 15 AND l_shipmode IN ('AIR', 'AIR REG')))";
+    const std::string q19_plan = ExecSqlExplain(*rs_, "EXPLAIN " + q19_sql);
+    const std::vector<Row> q19_rows = ExecSqlRows(*rs_, q19_sql);
+
+    EXPECT_NE(q19_plan.find("HashJoin"), std::string::npos) << q19_plan;
+    // Count Selection lines referencing Brand#12: must appear both on the
+    // pushed part scan envelope and on the cross-table join residual.
+    size_t brand_lines = 0;
+    size_t qty_lines = 0;
+    std::istringstream iss(q19_plan);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (line.find("Selection:") != std::string::npos &&
+          line.find("Brand#12") != std::string::npos &&
+          line.find("l_quantity") == std::string::npos) {
+        ++brand_lines;
+      }
+      if (line.find("Selection:") != std::string::npos &&
+          line.find("l_quantity") != std::string::npos &&
+          line.find("Brand#12") == std::string::npos) {
+        ++qty_lines;
+      }
+    }
+    EXPECT_GE(brand_lines, 1U) << q19_plan;
+    EXPECT_GE(qty_lines, 1U) << q19_plan;
+    ASSERT_EQ(q19_rows.size(), 1U);
+    EXPECT_EQ(q19_rows[0][0].AsInt64(), 600);
+    EXPECT_EQ(q19_rows[0][1].AsInt64(), 3);
+  }
+}
+
+TEST_F(OptimizerTest, CrossTableOrEnvelopeGuardsNaNVolatileThrowAndLeftJoin) {
+  ExecSqlRows(*rs_, "CREATE TABLE or_l (k INT64, x INT64, d FLOAT64)");
+  ExecSqlRows(*rs_, "CREATE TABLE or_r (k INT64, y INT64, d FLOAT64)");
+  ExecSqlRows(*rs_,
+              "INSERT INTO or_l VALUES (1, 1, 1.0), (2, 2, CAST('NaN' AS "
+              "FLOAT64)), (3, 0, 3.0)");
+  ExecSqlRows(*rs_, "INSERT INTO or_r VALUES (1, 10, 1.0), (2, 20, 2.0)");
+  ExecSqlRows(*rs_, "ANALYZE or_l");
+  ExecSqlRows(*rs_, "ANALYZE or_r");
+
+  const std::vector<Row> nan_rows = ExecSqlRows(
+      *rs_,
+      "SELECT or_l.k FROM or_l JOIN or_r ON or_l.k = or_r.k "
+      "WHERE (or_l.d > 0.0 AND or_r.y = 10) OR (or_l.d > 0.0 AND or_r.y = 20)");
+  ASSERT_EQ(nan_rows.size(), 1U);
+  EXPECT_EQ(nan_rows[0][0].AsInt64(), 1);
+
+  // LEFT JOIN must not push an OR envelope onto the null-supplying right side.
+  const std::vector<Row> lj_rows = ExecSqlRows(
+      *rs_,
+      "SELECT or_l.k, or_r.y FROM or_l LEFT JOIN or_r ON or_l.k = or_r.k "
+      "WHERE (or_l.x = 1 AND or_r.y = 10) OR (or_l.x = 0 AND or_r.y IS NULL) "
+      "ORDER BY or_l.k");
+  ASSERT_EQ(lj_rows.size(), 2U);
+  EXPECT_EQ(lj_rows[0][0].AsInt64(), 1);
+  EXPECT_EQ(lj_rows[0][1].AsInt64(), 10);
+  EXPECT_EQ(lj_rows[1][0].AsInt64(), 3);
+  EXPECT_TRUE(lj_rows[1][1].IsNull());
+
+  const std::string lj_plan = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT or_l.k FROM or_l LEFT JOIN or_r ON or_l.k = or_r.k "
+      "WHERE (or_l.x = 1 AND or_r.y = 10) OR (or_l.x = 2 AND or_r.y IS NULL)");
+  // Single-table or_r envelope containing IS NULL must not be pushed under
+  // LEFT JOIN (that would turn matched row k=2,y=20 into unmatched NULL!).
+  const std::vector<Row> lj_trap = ExecSqlRows(
+      *rs_,
+      "SELECT or_l.k FROM or_l LEFT JOIN or_r ON or_l.k = or_r.k "
+      "WHERE (or_l.x = 1 AND or_r.y = 10) OR (or_l.x = 2 AND or_r.y IS NULL)");
+  ASSERT_EQ(lj_trap.size(), 1U) << lj_plan;
+  EXPECT_EQ(lj_trap[0][0].AsInt64(), 1);
+
+  // Volatile RAND() and potentially-throwing DIV(1, x) must not extract a
+  // single-table scan envelope.
+  const std::string vol_plan = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT or_l.k FROM or_l JOIN or_r ON or_l.k = or_r.k "
+      "WHERE (or_l.x = 1 AND or_r.y = 10 AND RAND() >= 0.0) "
+      "   OR (or_l.x = 2 AND or_r.y = 20)");
+  EXPECT_EQ(vol_plan.find("((or_l.x = 1) OR (or_l.x = 2))"), std::string::npos)
+      << vol_plan;
+
+  const std::string div_plan = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT or_l.k FROM or_l JOIN or_r ON or_l.k = or_r.k "
+      "WHERE (DIV(10, or_l.x) = 10 AND or_r.y = 10) "
+      "   OR (or_l.x = 2 AND or_r.y = 20)");
+  EXPECT_EQ(div_plan.find("((or_r.y = 10) OR (or_r.y = 20))"),
+            std::string::npos)
+      << div_plan;
+}
+
+TEST_F(OptimizerTest, WindowHaloTopNFiresOnPrimaryKeyAndSkipsTiedKeyRealSql) {
+  ExecSqlRows(*rs_, "CREATE TABLE wh_u (id INT64 PRIMARY KEY, val INT64)");
+  ExecSqlRows(*rs_, "CREATE TABLE wh_dup (id INT64, val INT64)");
+  for (int i = 0; i < 40; ++i) {
+    ExecSqlRows(*rs_, "INSERT INTO wh_u VALUES (" + std::to_string(i) + ", " +
+                          std::to_string(i * 3) + ")");
+    ExecSqlRows(*rs_, "INSERT INTO wh_dup VALUES (" + std::to_string(i / 2) +
+                          ", " + std::to_string(i * 3) + ")");
+  }
+  ExecSqlRows(*rs_, "ANALYZE wh_u");
+  ExecSqlRows(*rs_, "ANALYZE wh_dup");
+
+  const std::string pk_plan = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT id, AVG(val) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING "
+      "AND 3 FOLLOWING) FROM wh_u ORDER BY id LIMIT 8 OFFSET 10");
+  const std::string dup_plan = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT id, AVG(val) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING "
+      "AND 3 FOLLOWING) FROM wh_dup ORDER BY id LIMIT 8 OFFSET 10");
+
+  EXPECT_NE(pk_plan.find("window_halo_topn"), std::string::npos) << pk_plan;
+  EXPECT_EQ(dup_plan.find("window_halo_topn"), std::string::npos) << dup_plan;
+}
+
+TEST_F(OptimizerTest, IndexJoinPreservesUnpushedSelectionAndGuardsCycles) {
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t2, ctx.GetTable("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, s1,
+                        ctx.GetStats("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, s2,
+                        ctx.GetStats("Sc2"));
+  const cascades::ImplementationRule* idx_rule = nullptr;
+  for (const auto& r : DefaultImplementationRules().Rules()) {
+    if (r.Name() == "index_join") {
+      idx_rule = &r;
+      break;
+    }
+  }
+  ASSERT_NE(idx_rule, nullptr);
+  cascades::RuleContext rc;
+  rc.transaction = &ctx;
+  rc.tables = {{"Sc1", t1}, {"Sc2", t2}};
+  rc.statistics = {{"Sc1", s1}, {"Sc2", s2}};
+
+  cascades::Memo memo;
+  (void)memo.Build({"Sc1", "Sc2"});
+  const cascades::GroupId g1 = memo.EnsureGroup({"Sc1"});
+  const cascades::GroupId g2 = memo.EnsureGroup({"Sc2"});
+  const cascades::GroupId g2_sel =
+      memo.EnsureDerivedGroup({"Sc2"}, "unpushed_sel");
+  const Expression unpushed = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2", "d3")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(std::string("d3-7"))));
+  ASSERT_TRUE(memo.AddExpression(
+      g2_sel, cascades::LogicalExpression{
+                  .operation = cascades::LogicalOperator::kSelection,
+                  .children = {g2},
+                  .predicate = unpushed}));
+  const cascades::GroupId gj = memo.EnsureDerivedGroup({"Sc1", "Sc2"}, "ij");
+  const cascades::LogicalExpression join_le{
+      .operation = cascades::LogicalOperator::kJoin,
+      .children = {g1, g2_sel},
+      .predicate = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+          ColumnValueExp(ColumnName("Sc2", "d1")))};
+  Plan p1 = std::make_shared<FullScanPlan>(*t1, *s1);
+  Plan p2 = std::make_shared<SelectionPlan>(
+      std::make_shared<FullScanPlan>(*t2, *s2), unpushed, *s2);
+  const auto alts =
+      idx_rule->Apply(memo, gj, join_le,
+                      {cascades::BestPlan{.plan = p1, .estimated_rows = 10.0},
+                       cascades::BestPlan{.plan = p2, .estimated_rows = 20.0}},
+                      cascades::PhysicalProperties{}, rc);
+
+  ASSERT_FALSE(alts.empty());
+  for (const auto& alt : alts) {
+    Executor exec = alt.plan->EmitExecutor(ctx);
+    ASSERT_EQ(exec->GetStatus(), Status::kSuccess);
+    size_t count = 0;
+    Row row;
+    while (exec->Next(&row, nullptr)) {
+      EXPECT_EQ(row[0].AsInt64() % 10, 7);
+      ++count;
+    }
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(count, 10U);
+  }
+
+  // Mutual kSelection cycle with no kScan leaf must terminate and return {}.
+  const cascades::GroupId cyc_a = memo.EnsureDerivedGroup({"Sc2"}, "cyc_a");
+  const cascades::GroupId cyc_b = memo.EnsureDerivedGroup({"Sc2"}, "cyc_b");
+  ASSERT_TRUE(memo.AddExpression(
+      cyc_a, cascades::LogicalExpression{
+                 .operation = cascades::LogicalOperator::kSelection,
+                 .children = {cyc_b},
+                 .predicate = unpushed}));
+  ASSERT_TRUE(memo.AddExpression(
+      cyc_b, cascades::LogicalExpression{
+                 .operation = cascades::LogicalOperator::kSelection,
+                 .children = {cyc_a},
+                 .predicate = unpushed}));
+  cascades::LogicalExpression cyc_join = join_le;
+  cyc_join.children = {g1, cyc_a};
+  const auto cyc_alts =
+      idx_rule->Apply(memo, gj, cyc_join,
+                      {cascades::BestPlan{.plan = p1, .estimated_rows = 10.0},
+                       cascades::BestPlan{.plan = p2, .estimated_rows = 20.0}},
+                      cascades::PhysicalProperties{}, rc);
+  EXPECT_TRUE(cyc_alts.empty());
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, RightSemiOfferedAlongsideSemiReductionAndUsesBudget) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, small,
+        rs_->CreateTable(setup,
+                         Schema("RsSmall", {Column("k", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, big,
+        rs_->CreateTable(setup,
+                         Schema("RsBig", {Column("k", ValueType::kInt64)})));
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(small.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+    }
+    for (int i = 0; i < 600; ++i) {
+      ASSERT_SUCCESS(big.Insert(setup.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  {
+    TransactionContext st = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st, "RsSmall"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st, "RsBig"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts, ctx.GetTable("RsSmall"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("RsBig"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ss,
+                        ctx.GetStats("RsSmall"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                        ctx.GetStats("RsBig"));
+  Plan ps = std::make_shared<FullScanPlan>(*ts, *ss);
+  Plan pb = std::make_shared<FullScanPlan>(*tb, *sb);
+  const cascades::ImplementationRule* semi_rule = nullptr;
+  for (const auto& r : DefaultImplementationRules().Rules()) {
+    if (r.Name() == "semi_hash_join") {
+      semi_rule = &r;
+      break;
+    }
+  }
+  ASSERT_NE(semi_rule, nullptr);
+  cascades::Memo memo;
+  (void)memo.Build({"RsSmall", "RsBig"});
+  const cascades::GroupId gs = memo.EnsureGroup({"RsSmall"});
+  const cascades::GroupId gb = memo.EnsureGroup({"RsBig"});
+  const cascades::GroupId gj =
+      memo.EnsureDerivedGroup({"RsSmall", "RsBig"}, "sj");
+  const cascades::LogicalExpression le{
+      .operation = cascades::LogicalOperator::kSemiJoin,
+      .children = {gs, gb},
+      .predicate = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("RsSmall", "k")), BinaryOperation::kEquals,
+          ColumnValueExp(ColumnName("RsBig", "k")))};
+
+  auto run_budget = [&](size_t budget) {
+    cascades::RuleContext rc;
+    rc.transaction = &ctx;
+    rc.tables = {{"RsSmall", ts}, {"RsBig", tb}};
+    rc.statistics = {{"RsSmall", ss}, {"RsBig", sb}};
+    rc.operator_memory_budget_bytes = budget;
+    return semi_rule->Apply(
+        memo, gj, le,
+        {cascades::BestPlan{.plan = ps, .estimated_rows = 1000.0},
+         cascades::BestPlan{.plan = pb, .estimated_rows = 200000.0}},
+        cascades::PhysicalProperties{}, rc);
+  };
+  const auto tight = run_budget(size_t{1024});
+  const auto roomy = run_budget(size_t{1} << 20);
+
+  auto left_build_cost = [](const std::vector<cascades::PlanAlternative>& as)
+      -> std::optional<double> {
+    for (const auto& a : as) {
+      if (const auto* pp = dynamic_cast<const ProductPlan*>(a.plan.get());
+          pp != nullptr && pp->BuildLeft()) {
+        return a.local_cost;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto tight_cost = left_build_cost(tight);
+  const auto roomy_cost = left_build_cost(roomy);
+  ASSERT_TRUE(tight_cost.has_value());
+  ASSERT_TRUE(roomy_cost.has_value());
+  EXPECT_GT(*tight_cost, *roomy_cost);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, UnusedJoinEliminationRespectsHavingAndFilterValueCtx) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim,
+        rs_->CreateTable(
+            setup, Schema("JeDim", {Column("id", ValueType::kInt64,
+                                           Constraint(Constraint::kPrimaryKey)),
+                                    Column("w", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        rs_->CreateTable(setup,
+                         Schema("JeFact", {Column("id", ValueType::kInt64),
+                                           Column("did", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        dim.Insert(setup.txn_, Row({Value(1), Value(5)})).GetStatus());
+    ASSERT_SUCCESS(
+        fact.Insert(setup.txn_, Row({Value(10), Value(1)})).GetStatus());
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+  QueryData q{
+      {"JeFact", "JeDim"},
+      nullptr,
+      {NamedExpression("id", ColumnValueExp(ColumnName("JeFact", "id")))}};
+  QueryData::OuterJoinEdge edge;
+  edge.right_index = 1;
+  edge.join_kind = 0;
+  edge.on_condition = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("JeFact", "did")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("JeDim", "id")));
+  q.outer_joins_.push_back(edge);
+  q.having_ = BinaryExpressionExp(ColumnValueExp(ColumnName("JeDim", "w")),
+                                  BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{0})));
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  std::ostringstream dump;
+  plan->Dump(dump, 0);
+  EXPECT_NE(dump.str().find("JeDim"), std::string::npos) << dump.str();
+
+  // Custom opts.expression_rules must filter out predicate-only rules in
+  // SELECT / ORDER BY so `NULL LIKE '%'` stays NULL instead of FALSE.
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, lt,
+        rs_->CreateTable(
+            w, Schema("LikeNull", {Column("s", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(lt.Insert(w.txn_, Row({Value()})).GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext rctx = rs_->BeginContext();
+  const Expression like_all = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("LikeNull", "s")), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("%"))));
+  QueryData lq{{"LikeNull"}, nullptr, {NamedExpression("m", like_all)}};
+  ASSERT_SUCCESS(lq.Rewrite(rctx));
+  OptimizerOptions opts = OptimizerOptions::Default();
+  opts.expression_rules = ExpressionRuleSet::Default();
+  // Remove an unrelated rule so Optimizer takes the custom FilterValueContext()
+  // branch rather than the DefaultValueContextRules() equality fast path.
+  ASSERT_TRUE(opts.expression_rules.Remove("not_like"));
+  ASSIGN_OR_ASSERT_FAIL(Plan, lplan, Optimizer::Optimize(lq, rctx, opts));
+  Executor lexec = lplan->EmitExecutor(rctx);
+  Row lrow;
+  ASSERT_TRUE(lexec->Next(&lrow, nullptr));
+  EXPECT_TRUE(lrow[0].IsNull()) << lrow.ToString();
+  ASSERT_SUCCESS(rctx.Abort());
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest,
+       SimplifyFilterNaNPrefixLikeUndCiEqConstAndParenthesizedInnerJoin) {
+  ExecSqlRows(*rs_, "CREATE TABLE sf_d (d FLOAT64)");
+  ExecSqlRows(*rs_,
+              "INSERT INTO sf_d VALUES (1.0), (5.0), (CAST('NaN' AS FLOAT64))");
+  const std::vector<Row> nan_res = ExecSqlRows(
+      *rs_, "SELECT d FROM sf_d WHERE d > 1.0 AND d > CAST('NaN' AS FLOAT64)");
+  EXPECT_TRUE(nan_res.empty());
+
+  ExecSqlRows(*rs_, "CREATE TABLE ci_t (s STRING(MAX) COLLATE 'und:ci')");
+  ExecSqlRows(*rs_,
+              "INSERT INTO ci_t VALUES ('@a'), ('Aa'), ('[a'), ('Za'), ('za'), "
+              "('ya'), ('{a')");
+  const std::vector<Row> at_rows =
+      ExecSqlRows(*rs_, "SELECT s FROM ci_t WHERE s LIKE '@%' ORDER BY s");
+  ASSERT_EQ(at_rows.size(), 1U);
+  EXPECT_EQ(at_rows[0][0].value.varchar_value, "@a");
+  const std::vector<Row> z_rows =
+      ExecSqlRows(*rs_, "SELECT s FROM ci_t WHERE s LIKE 'Z%' ORDER BY s");
+  EXPECT_EQ(z_rows.size(), 2U);
+
+  // PropagateEqConsts preserves cross-relation equality (no accidental cross
+  // join when both sides equal a constant).
+  const std::string eq_plan =
+      ExecSqlExplain(*rs_,
+                     "EXPLAIN SELECT Sc1.c1 FROM Sc1, Sc4 WHERE Sc1.c1 = "
+                     "Sc4.c1 AND Sc1.c1 = 2");
+  EXPECT_EQ(eq_plan.find("CrossJoin"), std::string::npos) << eq_plan;
+
+  // Parenthesized pure INNER JOIN flattens cleanly.
+  TransactionContext ctx = rs_->BeginContext();
+  QueryData jq{
+      {"Sc1", "Sc2", "Sc3"},
+      nullptr,
+      {NamedExpression("c1", ColumnValueExp(ColumnName("Sc1", "c1")))}};
+  auto n0 = std::make_shared<QueryData::JoinTreeNode>();
+  n0->from_index = 0;
+  auto n1 = std::make_shared<QueryData::JoinTreeNode>();
+  n1->from_index = 1;
+  auto n2 = std::make_shared<QueryData::JoinTreeNode>();
+  n2->from_index = 2;
+  auto rhs = std::make_shared<QueryData::JoinTreeNode>();
+  rhs->join_kind = 3;
+  rhs->left = n1;
+  rhs->right = n2;
+  rhs->on_condition = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2", "d1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("Sc3", "e1")));
+  auto root = std::make_shared<QueryData::JoinTreeNode>();
+  root->join_kind = 3;
+  root->left = n0;
+  root->right = rhs;
+  root->on_condition = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("Sc2", "d1")));
+  jq.join_tree_ = root;
+  ASSERT_SUCCESS(jq.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, jplan, Optimizer::Optimize(jq, ctx));
+  Executor jexec = jplan->EmitExecutor(ctx);
+  size_t jcnt = 0;
+  Row jrow;
+  while (jexec->Next(&jrow, nullptr)) {
+    ++jcnt;
+  }
+  EXPECT_EQ(jexec->GetStatus(), Status::kSuccess);
+  EXPECT_EQ(jcnt, 20U);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest,
+       OptimizeUnionAllOrderingGroupingDecorrelateAndImplRuleCount) {
+  EXPECT_EQ(DefaultImplementationRules().Rules().size(), 47U);
+
+  TransactionContext ctx = rs_->BeginContext();
+  // 2-way and 3-way UNION ALL with swapped/renamed branch columns +
+  // LIMIT/OFFSET.
+  const Schema sa(
+      "a", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("y", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema sc(
+      "c", {Column("p", ValueType::kInt64), Column("q", ValueType::kInt64)});
+  Plan pa = std::make_shared<ValuesPlan>(
+      sa, std::vector<Row>{Row({Value(int64_t{30}), Value(int64_t{1})}),
+                           Row({Value(int64_t{10}), Value(int64_t{2})})});
+  Plan pb = std::make_shared<ValuesPlan>(
+      sb, std::vector<Row>{Row({Value(int64_t{5}), Value(int64_t{999})}),
+                           Row({Value(int64_t{25}), Value(int64_t{0})})});
+  Plan pc = std::make_shared<ValuesPlan>(
+      sc, std::vector<Row>{Row({Value(int64_t{15}), Value(int64_t{7})})});
+  auto u2_or = Optimizer::OptimizeUnionAllOrdering(
+      {pa, pb}, {ColumnValueExp(ColumnName("", "x"))}, {true}, {std::nullopt},
+      {""}, 0, 0, false, ctx);
+  ASSERT_TRUE(u2_or.HasValue()) << u2_or.GetStatus();
+  const Plan u2 = u2_or.MoveValue();
+  auto collect_first = [&](const Plan& p) {
+    Executor ex = p->EmitExecutor(ctx);
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+    std::vector<int64_t> vals;
+    Row r;
+    while (ex->Next(&r, nullptr)) {
+      vals.push_back(r[0].AsInt64());
+    }
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+    return vals;
+  };
+  EXPECT_EQ(collect_first(u2), (std::vector<int64_t>{5, 10, 25, 30}));
+
+  auto u3_or = Optimizer::OptimizeUnionAllOrdering(
+      {pa, pb, pc}, {ColumnValueExp(ColumnName("", "x"))}, {true},
+      {std::nullopt}, {""}, 3, 1, false, ctx);
+  ASSERT_TRUE(u3_or.HasValue()) << u3_or.GetStatus();
+  const Plan u3 = u3_or.MoveValue();
+  EXPECT_EQ(collect_first(u3), (std::vector<int64_t>{10, 15, 25}));
+
+  // Mismatched branch collation declines cleanly so caller keeps post-sort.
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Plan pci =
+      std::make_shared<ValuesPlan>(Schema("ci", {ci_col}), std::vector<Row>{});
+  Plan pbin = std::make_shared<ValuesPlan>(
+      Schema("bin", {Column("s", ValueType::kVarChar)}), std::vector<Row>{});
+  const auto mismatch = Optimizer::OptimizeUnionAllOrdering(
+      {pci, pbin}, {ColumnValueExp(ColumnName("", "s"))}, {true},
+      {std::nullopt}, {std::string(CollationName(Collation::kCaseInsensitive))},
+      5, 0, false, ctx);
+  EXPECT_EQ(mismatch.GetStatus(), Status::kNotImplemented);
+
+  // OptimizeGrouping: duplicate unqualified key names (n1.n_name, n2.n_name),
+  // global agg on empty input, and ANY_VALUE preserving und:ci + IsUnsigned.
+  {
+    TransactionContext w = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tn1,
+        rs_->CreateTable(
+            w, Schema("n1", {Column("k", ValueType::kInt64),
+                             Column("n_name", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tn2,
+        rs_->CreateTable(
+            w, Schema("n2", {Column("k", ValueType::kInt64),
+                             Column("n_name", ValueType::kVarChar)})));
+    Column u_col("u", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    u_col.SetUnsigned(true);
+    Column s_col("s", ValueType::kVarChar, Constraint(Constraint::kNotNull));
+    s_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    s_col.SetDefaultValue(Value("fallback"));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tt,
+        rs_->CreateTable(
+            w, Schema("og_t", {Column("k", ValueType::kInt64), u_col, s_col})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, te,
+        rs_->CreateTable(
+            w,
+            Schema("og_empty", {Column("k", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey))})));
+    (void)te;
+    ASSERT_SUCCESS(
+        tn1.Insert(w.txn_, Row({Value(1), Value("FR")})).GetStatus());
+    ASSERT_SUCCESS(
+        tn2.Insert(w.txn_, Row({Value(1), Value("DE")})).GetStatus());
+    ASSERT_SUCCESS(
+        tt.Insert(w.txn_, Row({Value(1), Value(int64_t{7}).WithUnsigned(),
+                               Value("Ab")}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext gctx = rs_->BeginContext();
+  QueryData gcore{
+      {"n1", "n2", "og_t"},
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp(ColumnName("n1", "k")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("n2", "k"))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp(ColumnName("n1", "k")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("og_t", "k")))),
+      {}};
+  const std::vector<Expression> gkeys{
+      ColumnValueExp(ColumnName("n1", "n_name")),
+      ColumnValueExp(ColumnName("n2", "n_name"))};
+  const std::vector<NamedExpression> gouts{
+      NamedExpression("a", gkeys[0]), NamedExpression("b", gkeys[1]),
+      NamedExpression("au", AggregateExpressionExp(
+                                AggregationType::kAnyValue,
+                                ColumnValueExp(ColumnName("og_t", "u")))),
+      NamedExpression("as_", AggregateExpressionExp(
+                                 AggregationType::kAnyValue,
+                                 ColumnValueExp(ColumnName("og_t", "s"))))};
+  EXPECT_TRUE(Optimizer::SupportsGrouping(gkeys, gouts));
+  auto gplan_or =
+      Optimizer::OptimizeGrouping(gcore, nullptr, gkeys, gouts, gctx);
+  ASSERT_TRUE(gplan_or.HasValue()) << gplan_or.GetStatus();
+  const Plan gplan = gplan_or.MoveValue();
+  EXPECT_TRUE(gplan->GetSchema().GetColumn(2).IsUnsigned());
+  EXPECT_FALSE(gplan->GetSchema().GetColumn(2).IsNotNull());
+  EXPECT_EQ(gplan->GetSchema().GetColumn(2).GetConstraint().ctype,
+            Constraint().ctype);
+  EXPECT_EQ(gplan->GetSchema().GetColumn(3).GetCollation(),
+            static_cast<uint8_t>(Collation::kCaseInsensitive));
+  EXPECT_FALSE(gplan->GetSchema().GetColumn(3).IsNotNull());
+  EXPECT_FALSE(gplan->GetSchema().GetColumn(3).HasDefault());
+
+  QueryData ecore{{"og_empty"}, nullptr, {}};
+  const std::vector<NamedExpression> glob_outs{
+      NamedExpression(
+          "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                        ConstantValueExp(Value(int64_t{1})))),
+      NamedExpression("ak", AggregateExpressionExp(
+                                AggregationType::kAnyValue,
+                                ColumnValueExp(ColumnName("og_empty", "k"))))};
+  auto glob_or =
+      Optimizer::OptimizeGrouping(ecore, nullptr, {}, glob_outs, gctx);
+  ASSERT_TRUE(glob_or.HasValue()) << glob_or.GetStatus();
+  EXPECT_FALSE(glob_or.Value()->GetSchema().GetColumn(1).IsNotNull());
+  EXPECT_EQ(glob_or.Value()->GetSchema().GetColumn(1).GetConstraint().ctype,
+            Constraint().ctype);
+  {
+    Executor ex = glob_or.Value()->EmitExecutor(gctx);
+    ASSERT_EQ(ex->GetStatus(), Status::kSuccess);
+    Row r;
+    ASSERT_TRUE(ex->Next(&r, nullptr));
+    EXPECT_EQ(r[0].AsInt64(), 0);
+    EXPECT_TRUE(r[1].IsNull());
+    EXPECT_FALSE(ex->Next(&r, nullptr));
+  }
+  ASSERT_SUCCESS(gctx.Abort());
+
+  // TryDecorrelate $sub_N: push_semi_join_through_inner_join fires on
+  // a JOIN b WHERE EXISTS (SELECT 1 FROM c WHERE c.e1 = a.c1).
+  QueryData dq{
+      {"Sc1", "Sc2"},
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c1")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("Sc2", "d1"))),
+          BinaryOperation::kAnd,
+          ExistsSubquery(
+              {NamedExpression("", ConstantValueExp(Value(int64_t{1})))}, "Sc3",
+              BinaryExpressionExp(ColumnValueExp(ColumnName("Sc3", "e1")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("Sc1", "c1"))))),
+      {NamedExpression("c1", ColumnValueExp(ColumnName("Sc1", "c1")))}};
+  ASSERT_SUCCESS(dq.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, dplan, Optimizer::Optimize(dq, ctx));
+  const std::string& applied = dplan->ExplainInfo().applied_rules;
+  EXPECT_NE(applied.find("push_semi_join_through_inner_join"),
+            std::string::npos)
+      << applied;
+  EXPECT_EQ(collect_first(dplan).size(), 20U);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, MinMaxIndexSkipsUnsignedAndHavingAndScanNarrowOrder) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    Column ucol("u", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    ucol.SetUnsigned(true);
+    ASSIGN_OR_ASSERT_FAIL(Table, ut,
+                          rs_->CreateTable(w, Schema("MmUint", {ucol})));
+    ASSERT_SUCCESS(
+        ut.Insert(w.txn_, Row({Value(int64_t{1}).WithUnsigned()})).GetStatus());
+    ASSERT_SUCCESS(ut.Insert(w.txn_, Row({Value(int64_t{-1}).WithUnsigned()}))
+                       .GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    TransactionContext st = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st, "MmUint"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+  const std::string mm_plan =
+      ExecSqlExplain(*rs_, "EXPLAIN SELECT MAX(u) FROM MmUint");
+  EXPECT_EQ(mm_plan.find("MinMaxIndex"), std::string::npos) << mm_plan;
+
+  // TryNarrowScanForProjection must preserve Selection(Projection(FullScan))
+  // when the Selection reads a computed alias from the inner Projection.
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, s1,
+                        ctx.GetStats("Sc1"));
+  const cascades::ImplementationRule* proj_rule = nullptr;
+  for (const auto& r : DefaultImplementationRules().Rules()) {
+    if (r.Name() == "projection") {
+      proj_rule = &r;
+      break;
+    }
+  }
+  ASSERT_NE(proj_rule, nullptr);
+  Plan fs = std::make_shared<FullScanPlan>(*t1, *s1);
+  Plan inner_p = std::make_shared<ProjectionPlan>(
+      fs,
+      std::vector<NamedExpression>{
+          NamedExpression("k", ColumnValueExp(ColumnName("Sc1", "c1"))),
+          NamedExpression("k2", BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("Sc1", "c1")),
+                                    BinaryOperation::kAdd,
+                                    ConstantValueExp(Value(int64_t{10}))))});
+  Plan sel = std::make_shared<SelectionPlan>(
+      inner_p,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("", "k2")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{15}))),
+      *s1);
+  cascades::Memo memo;
+  const cascades::GroupId g = memo.Build({"Sc1"});
+  cascades::LogicalExpression ple{
+      .operation = cascades::LogicalOperator::kProjection,
+      .children = {g},
+      .target_list = {
+          NamedExpression("k", ColumnValueExp(ColumnName("", "k")))}};
+  cascades::RuleContext rc;
+  rc.transaction = &ctx;
+  const auto alts = proj_rule->Apply(
+      memo, g, ple, {cascades::BestPlan{.plan = sel, .estimated_rows = 1.0}},
+      cascades::PhysicalProperties{}, rc);
+  ASSERT_FALSE(alts.empty());
+  Executor ex = alts.front().plan->EmitExecutor(ctx);
+  ASSERT_EQ(ex->GetStatus(), Status::kSuccess);
+  Row r;
+  ASSERT_TRUE(ex->Next(&r, nullptr));
+  EXPECT_EQ(r[0].AsInt64(), 5);
+  EXPECT_FALSE(ex->Next(&r, nullptr));
+  EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace tinylamb

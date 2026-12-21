@@ -404,7 +404,9 @@ TEST(CascadesTest, SelfJoinEliminationReplacesJoinWithSingleScan) {
                         .predicate = BinaryExpressionExp(
                             ColumnValueExp(ColumnName("t1_1", "id")),
                             BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName("t1_2", "id")))});
+                            ColumnValueExp(ColumnName("t1_2", "id"))),
+                        .target_list = {NamedExpression(
+                            "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(join_group);
@@ -446,7 +448,9 @@ TEST(CascadesTest, SelfJoinEliminationRequiresProvenUniqueKey) {
                         .predicate = BinaryExpressionExp(
                             ColumnValueExp(ColumnName("t1_1", "id")),
                             BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName("t1_2", "id")))});
+                            ColumnValueExp(ColumnName("t1_2", "id"))),
+                        .target_list = {NamedExpression(
+                            "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(join_group);
@@ -486,7 +490,9 @@ TEST(CascadesTest, SelfJoinEliminationRejectsNullableUniqueKey) {
                         .predicate = BinaryExpressionExp(
                             ColumnValueExp(ColumnName("t1_1", "id")),
                             BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName("t1_2", "id")))});
+                            ColumnValueExp(ColumnName("t1_2", "id"))),
+                        .target_list = {NamedExpression(
+                            "id", ColumnValueExp(ColumnName("t1_1", "id")))}});
 
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(join_group);
@@ -713,7 +719,9 @@ TEST(CascadesTest, OuterToAntiJoinPreservesLeftResidualConjunct) {
   Memo memo;
   (void)memo.Build({"t1", "t2"});
   memo.SetTableSchemas(
-      {{"t2", Schema("t2", {Column("id", ValueType::kInt64,
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64),
+                            Column("x", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("id", ValueType::kInt64,
                                    Constraint(Constraint::kPrimaryKey))})}});
   const GroupId left = memo.EnsureGroup({"t1"});
   const GroupId right = memo.EnsureGroup({"t2"});

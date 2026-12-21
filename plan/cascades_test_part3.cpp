@@ -489,13 +489,15 @@ TEST(CascadesTest, SelfJoinEliminationRejectsDistinctRealTables) {
   const GroupId join_group =
       memo.EnsureDerivedGroup({"orders", "orders_1"}, "selfjoin_distinct");
   memo.AddExpression(
-      join_group,
-      LogicalExpression{.operation = LogicalOperator::kJoin,
-                        .children = {left, right},
-                        .predicate = BinaryExpressionExp(
-                            ColumnValueExp(ColumnName("orders", "id")),
-                            BinaryOperation::kEquals,
-                            ColumnValueExp(ColumnName("orders_1", "id")))});
+      join_group, LogicalExpression{
+                      .operation = LogicalOperator::kJoin,
+                      .children = {left, right},
+                      .predicate = BinaryExpressionExp(
+                          ColumnValueExp(ColumnName("orders", "id")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("orders_1", "id"))),
+                      .target_list = {NamedExpression(
+                          "id", ColumnValueExp(ColumnName("orders", "id")))}});
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.Explore(join_group);
   for (const auto& expr : search.GetMemo().Get(join_group).expressions) {
@@ -2772,6 +2774,12 @@ TEST(CascadesTest, WindowHaloTopNPushesSliceAndPreservesOffset) {
   const ScopedEnvVar env_guard("TINYLAMB_DISABLE_WINDOW_HALO", nullptr);
   Memo memo;
   const GroupId scan = memo.Build({"t"});
+  const Schema pk_schema("t",
+                         {Column(ColumnName("t", "id"), ValueType::kInt64,
+                                 Constraint(Constraint::kPrimaryKey)),
+                          Column(ColumnName("t", "val"), ValueType::kInt64),
+                          Column(ColumnName("t", "grp"), ValueType::kInt64)});
+  memo.SetTableSchemas({{"t", pk_schema}});
 
   auto make_call = []() {
     auto c = std::make_shared<WindowFunctionCallExpression>();
@@ -2841,18 +2849,27 @@ TEST(CascadesTest, WindowHaloTopNPushesSliceAndPreservesOffset) {
   }
   EXPECT_TRUE(found_outer_slice);
 
-  // Must decline on UNBOUNDED PRECEDING, non-empty PARTITION BY, or mismatched
-  // ORDER BY.
-  for (int bad_case = 0; bad_case < 3; ++bad_case) {
+  // Must decline on UNBOUNDED PRECEDING, non-empty PARTITION BY, mismatched
+  // ORDER BY, or non-unique sort keys (where ties could leak boundary halo
+  // rows).
+  for (int bad_case = 0; bad_case < 4; ++bad_case) {
     Memo bad_memo;
     const GroupId bad_scan = bad_memo.Build({"t"});
+    if (bad_case != 3) {
+      bad_memo.SetTableSchemas({{"t", pk_schema}});
+    } else {
+      bad_memo.SetTableSchemas(
+          {{"t",
+            Schema("t", {Column(ColumnName("t", "id"), ValueType::kInt64),
+                         Column(ColumnName("t", "val"), ValueType::kInt64)})}});
+    }
     auto bad_call = make_call();
     if (bad_case == 0) {
       bad_call->frame_start = WindowFrameBound{
           .type = WindowFrameBoundType::kUnboundedPreceding, .offset = nullptr};
     } else if (bad_case == 1) {
       bad_call->partition_by = {ColumnValueExp(ColumnName("t", "grp"))};
-    } else {
+    } else if (bad_case == 2) {
       bad_call->order_by[0].ascending = false;
     }
     const GroupId bad_win = bad_memo.EnsureDerivedGroup({"t"}, "bad_win");

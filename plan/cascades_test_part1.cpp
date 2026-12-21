@@ -1154,6 +1154,10 @@ TEST(CascadesTest, ScanFilterOrdersCheapConjunctsBeforeLike) {
   // comparison. Canonical order used to be plain ToString() order, which put
   // "a.x LIKE ..." (x < z) ahead of "a.z = 1" and paid the pattern match on
   // rows the comparison would have rejected.
+  const Schema schema("a", {Column(ColumnName("a", "x"), ValueType::kVarChar),
+                            Column(ColumnName("a", "z"), ValueType::kInt64),
+                            Column(ColumnName("b", "y"), ValueType::kVarChar)});
+  const ScopedActiveRewriteSchema schema_guard(&schema);
   Memo memo;
   const GroupId root = memo.Build(
       {"a", "b"},
