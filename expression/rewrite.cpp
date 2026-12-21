@@ -36,6 +36,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/function_registry.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/json_doc.hpp"
@@ -165,22 +166,71 @@ bool WordIn(SV space_padded, SV lower_word) {
 
 Volatility GetFunctionVolatility(SV func_name) {
   static constexpr size_t kMaxLowered = 64;
-  if (func_name.size() > kMaxLowered) {
-    return Volatility::kImmutable;
+  if (func_name.empty() || func_name.size() > kMaxLowered) {
+    return Volatility::kVolatile;
   }
   std::array<char, kMaxLowered> lowered{};
   for (size_t i = 0; i < func_name.size(); ++i) {
     lowered[i] = AsciiToLower(func_name[i]);
   }
   const SV name(lowered.data(), func_name.size());
-  return WordIn(" rand random uuid generate_uuid newid ", name)
-             ? Volatility::kVolatile
-         : WordIn(
-               " now current_timestamp current_date current_time "
-               "current_datetime localtimestamp localtime utc_timestamp ",
-               name)
-             ? Volatility::kStable
-             : Volatility::kImmutable;
+  if (WordIn(" rand random uuid generate_uuid gen_random_uuid newid "
+             "random_bytes error clock_timestamp timeofday setseed "
+             "nextval currval lastval ",
+             name)) {
+    return Volatility::kVolatile;
+  }
+  if (WordIn(" now current_timestamp current_date current_time "
+             "current_datetime localtimestamp localtime utc_timestamp "
+             "statement_timestamp transaction_timestamp current_user "
+             "session_user user current_schema current_database version "
+             "pg_backend_pid txid_current ",
+             name)) {
+    return Volatility::kStable;
+  }
+  const ScalarFunctionId id = LookupScalarFunctionId(name);
+  if (id != ScalarFunctionId::kUnknown) {
+    switch (id) {
+      case ScalarFunctionId::kRand:
+      case ScalarFunctionId::kGenerateUuid:
+      case ScalarFunctionId::kError:
+        return Volatility::kVolatile;
+      case ScalarFunctionId::kCurrentDate:
+      case ScalarFunctionId::kCurrentDatetime:
+      case ScalarFunctionId::kCurrentTime:
+      case ScalarFunctionId::kCurrentTimestamp:
+      case ScalarFunctionId::kCurrentUser:
+      case ScalarFunctionId::kSessionUser:
+      case ScalarFunctionId::kUser:
+        return Volatility::kStable;
+      default:
+        return Volatility::kImmutable;
+    }
+  }
+  if (json_doc::family::IsJsonFamilyFunction(name) ||
+      name.starts_with("kll_quantiles.extract_") ||
+      WordIn(" regexp_like array_flatten like ilike ", name)) {
+    return Volatility::kImmutable;
+  }
+  // Built-in window and aggregate names are also queried via
+  // WindowFunctionCallExpression::function (e.g. plan_cache.hpp).
+  if (WordIn(
+          " row_number rank dense_rank percent_rank cume_dist ntile lead lag "
+          "first_value last_value nth_value count countif sum avg min max "
+          "logical_and logical_or array_agg string_agg any_value var_samp "
+          "var_pop variance stddev_samp stddev_pop stddev covar_samp covar_pop "
+          "corr approx_quantiles bit_and bit_or bit_xor array_concat_agg "
+          "elementwise_sum elementwise_avg approx_top_count approx_top_sum "
+          "hll_count.init hll_count.merge hll_count.merge_partial "
+          "kll_quantiles.init_int64 kll_quantiles.init_uint64 "
+          "kll_quantiles.init_double kll_quantiles.merge_partial "
+          "percentile_cont percentile_disc approx_count_distinct mode "
+          "regr_slope regr_intercept regr_count regr_r2 regr_avgx regr_avgy "
+          "regr_sxx regr_syy regr_sxy ",
+          name)) {
+    return Volatility::kImmutable;
+  }
+  return Volatility::kVolatile;
 }
 
 namespace {
@@ -204,6 +254,28 @@ TT ResType(const E& expr, const Schema& schema) {
     return TT::kInvalid;
   }
 }
+// Visits every child expression slot of an AggregateExpression in the same
+// canonical order as RebuildAggregateAttributes (parameter_slot.hpp).
+template <typename Fn>
+bool EachAggSlot(const AggregateExpression& a, Fn&& fn) {
+  return fn(a.Child()) && (!a.SecondaryArg() || fn(a.SecondaryArg())) &&
+         AllOf(a.TrailingArgs(), [&fn](const E& e) { return !e || fn(e); }) &&
+         (!a.HasWhereFilter() || fn(a.WhereFilter())) &&
+         (!a.HavingCondition() || fn(a.HavingCondition())) &&
+         AllOf(a.InnerOrderBy(),
+               [&fn](const auto& t) {
+                 return !t.expression || fn(t.expression);
+               }) &&
+         AllOf(a.InnerGroupBy(), [&fn](const E& e) { return !e || fn(e); });
+}
+[[nodiscard]] size_t AggKidCount(const AggregateExpression& a) {
+  size_t n = 0;
+  EachAggSlot(a, [&n](const E&) {
+    ++n;
+    return true;
+  });
+  return n;
+}
 [[nodiscard]] size_t KidCount(const E& expr) {
   if (!expr) {
     return 0;
@@ -212,9 +284,10 @@ TT ResType(const E& expr, const Schema& schema) {
     case TT::kBinaryExp:
       return 2;
     case TT::kUnaryExp:
-    case TT::kAggregateExp:
     case TT::kCastExp:
       return 1;
+    case TT::kAggregateExp:
+      return AggKidCount(AsAgg(expr));
     case TT::kCaseExp: {
       const auto& c = AsCase(expr);
       return (c.when_clauses_.size() * 2) + (c.else_clause_ ? 1U : 0U);
@@ -250,7 +323,7 @@ bool EachKid(const E& expr, Fn&& fn) {  // NOLINT(misc-no-recursion)
     case TT::kUnaryExp:
       return fn(AsUn(expr).Child());
     case TT::kAggregateExp:
-      return fn(AsAgg(expr).Child());
+      return EachAggSlot(AsAgg(expr), fn);
     case TT::kCaseExp: {
       const auto& c = AsCase(expr);
       return AllOf(
@@ -284,17 +357,6 @@ bool EachKid(const E& expr, Fn&& fn) {  // NOLINT(misc-no-recursion)
   }
 }
 
-template <typename Fn>
-bool EachAggSlot(const AggregateExpression& a, Fn&& fn) {
-  return fn(a.Child()) && (!a.HasWhereFilter() || fn(a.WhereFilter())) &&
-         (!a.HavingCondition() || fn(a.HavingCondition())) &&
-         AllOf(a.InnerOrderBy(),
-               [&fn](const auto& t) {
-                 return !t.expression || fn(t.expression);
-               }) &&
-         (!a.SecondaryArg() || fn(a.SecondaryArg())) &&
-         AllOf(a.TrailingArgs(), fn) && AllOf(a.InnerGroupBy(), fn);
-}
 template <typename Pred>
 bool AllKids(const E& e, Pred&& p) {
   return EachKid(e, std::forward<Pred>(p));
@@ -337,18 +399,21 @@ bool HasNestedWindowCall(const E& node) {  // NOLINT(misc-no-recursion)
           AnyKid(node, HasNestedWindowCall));
 }
 
-}  // namespace
-
-bool SafeToReduceEvaluationCount(  // NOLINT(misc-no-recursion)
-    const E& expr) {
-  return expr && (ActS() == nullptr || ExpressionCannotThrowForPlanner(expr)) &&
-         !HasType(expr, TT::kQueryExp) && !HasType(expr, TT::kAggregateExp) &&
+bool IsPureScalarExpr(const E& expr) {  // NOLINT(misc-no-recursion)
+  return expr && !HasType(expr, TT::kQueryExp) &&
+         !HasType(expr, TT::kAggregateExp) &&
          !HasType(expr, TT::kWindowFunctionExp) &&
          !HasType(expr, TT::kLambdaExp) &&
          (!HasType(expr, TT::kFunctionCallExp) ||
           GetFunctionVolatility(AsFn(expr).FuncName()) ==
               Volatility::kImmutable) &&
-         AllKids(expr, SafeToReduceEvaluationCount);
+         AllKids(expr, IsPureScalarExpr);
+}
+
+}  // namespace
+
+bool SafeToReduceEvaluationCount(const E& expr) {
+  return IsPureScalarExpr(expr) && ExpressionCannotThrowForPlanner(expr);
 }
 
 bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
@@ -356,29 +421,14 @@ bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
   return expr && ((HasType(expr, TT::kFunctionCallExp) &&
                    GetFunctionVolatility(AsFn(expr).FuncName()) ==
                        Volatility::kVolatile) ||
-                  (HasType(expr, TT::kAggregateExp)
-                       ? !EachAggSlot(AsAgg(expr),
-                                      [](const E& s) {
-                                        return !ContainsVolatileCall(s);
-                                      })
+                  (HasType(expr, TT::kLambdaExp)
+                       ? ContainsVolatileCall(expr->AsLambdaExpression().Body())
                        : AnyKid(expr, ContainsVolatileCall)));
 }
 
 namespace {
 
-bool TimestampShapedConstant(SV s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
-                        s.front() == '\n' || s.front() == '\r')) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
-                        s.back() == '\n' || s.back() == '\r')) {
-    s.remove_suffix(1);
-  }
-  return s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
-         (s[10] == ' ' || s[10] == 'T' || s[10] == 't') && s[13] == ':' &&
-         s[16] == ':';
-}
+bool TimestampShapedConstant(SV s) { return LooksLikeTimestampText(s); }
 bool JsonNestingExceedsDepth(SV text, int max_depth) {
   int depth = 0;
   bool in_str = false, esc = false;
@@ -545,7 +595,10 @@ bool AsI64C(const E& expr, int64_t* out = nullptr) {
 struct SchemaBoundExprType {
   VT type{VT::kNull};
   bool is_unsigned{false}, is_interval{false}, is_boolean{false};
+  bool is_json{false};
   Collation collation{Collation::kNone};
+  TextDomain text_domain{TextDomain::kUnspecified};
+  CivilKind civil_kind{CivilKind::kNone};
   bool is_constant{false};
   Value const_val{};
 };
@@ -567,7 +620,7 @@ SB BoolSB() { return MakeSB(VT::kInt64, true); }
 SB NullBoolSB() { return MakeSB(VT::kNull, true); }
 
 bool SBComparable(const SB& a, const SB& b) {
-  if (a.is_interval || b.is_interval ||
+  if (a.is_interval || b.is_interval || a.is_json || b.is_json ||
       (a.collation != Collation::kNone && b.collation != Collation::kNone &&
        a.collation != b.collation)) {
     return false;
@@ -575,7 +628,7 @@ bool SBComparable(const SB& a, const SB& b) {
   const auto num = [](VT t) { return t == VT::kInt64 || t == VT::kDouble; };
   const auto date_str = [](const SB& d, const SB& s) {
     return d.type == VT::kDate && !d.is_unsigned && s.is_constant &&
-           s.type == VT::kVarChar &&
+           s.type == VT::kVarChar && !s.is_interval && !s.is_json &&
            TryEvaluateBinary(BO::kEquals, Value::DateFromDays(0), s.const_val)
                .HasValue();
   };
@@ -586,15 +639,18 @@ bool SBComparable(const SB& a, const SB& b) {
          (a.type == VT::kVarChar && b.type == VT::kVarChar) || date_str(a, b) ||
          date_str(b, a);
 }
-OSB ConstSB(const Value& val) {
+OSB ConstSB(const Value& val, TextDomain td = TextDomain::kUnspecified) {
   const bool n = val.IsNull();
   if (!n && !IsSBBaseType(val.type)) {
     return std::nullopt;
   }
-  SB r = MakeSB(
-      n ? VT::kNull : val.type, n || IsBoolInt64(val), !n && val.IsUnsigned(),
-      !n && val.IsInterval(),
-      (!n && val.type == VT::kVarChar) ? CollationOf(val) : Collation::kNone);
+  const bool plain_vc =
+      !n && val.type == VT::kVarChar && !val.IsInterval() && !val.IsJson();
+  SB r = MakeSB(n ? VT::kNull : val.type, n || IsBoolInt64(val),
+                !n && val.IsUnsigned(), !n && val.IsInterval(),
+                plain_vc ? CollationOf(val) : Collation::kNone);
+  r.is_json = !n && val.IsJson();
+  r.text_domain = plain_vc ? td : TextDomain::kUnspecified;
   r.is_constant = true;
   r.const_val = val;
   return r;
@@ -612,12 +668,18 @@ bool MergeSB(OSB& res, const SB& bt) {
     return true;
   }
   if (!res) {
-    res = MakeSB(bt.type, bt.is_boolean, bt.is_unsigned, bt.is_interval,
-                 bt.collation);
+    SB init = MakeSB(bt.type, bt.is_boolean, bt.is_unsigned, bt.is_interval,
+                     bt.collation);
+    init.is_json = bt.is_json;
+    init.text_domain = bt.text_domain;
+    init.civil_kind = bt.civil_kind;
+    res = std::move(init);
     return true;
   }
   if (res->type != bt.type || res->is_unsigned != bt.is_unsigned ||
-      res->is_interval != bt.is_interval || res->collation != bt.collation) {
+      res->is_interval != bt.is_interval || res->is_json != bt.is_json ||
+      res->collation != bt.collation || res->text_domain != bt.text_domain ||
+      res->civil_kind != bt.civil_kind) {
     return false;
   }
   res->is_boolean &= bt.is_boolean;
@@ -625,7 +687,8 @@ bool MergeSB(OSB& res, const SB& bt) {
 }
 
 bool IsStrSB(const SB& t) {
-  return !t.is_interval && (t.type == VT::kVarChar || t.type == VT::kNull);
+  return !t.is_interval && !t.is_json &&
+         (t.type == VT::kVarChar || t.type == VT::kNull);
 }
 bool NoCISB(const SB& t) { return t.collation != Collation::kCaseInsensitive; }
 bool ValidLikePat(const Value& p) {
@@ -701,10 +764,13 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
                : std::nullopt;
   }
   if (name == "nullif" && ats.size() == 2) {
-    return SBComparable(ats[0], ats[1])
-               ? OSB(MakeSB(ats[0].type, ats[0].is_boolean, ats[0].is_unsigned,
-                            ats[0].is_interval, ats[0].collation))
-               : std::nullopt;
+    if (!SBComparable(ats[0], ats[1])) {
+      return std::nullopt;
+    }
+    SB out = ats[0];
+    out.is_constant = false;
+    out.const_val = Value{};
+    return out;
   }
   if ((name == "substr" || name == "substring") &&
       (ats.size() == 2 || ats.size() == 3)) {
@@ -736,8 +802,7 @@ OSB ResolveFnSB(const E& expr, const FunctionCallExpression& fn,
       WordIn(" extract_year extract_month extract_day extract_quarter "
              "extract_dayofweek extract_dayofyear ",
              name)) {
-    return (ats[0].is_constant ? EvalConstSB(expr) : std::nullopt)
-        .value_or(MakeSB(VT::kInt64));
+    return ats[0].is_constant ? EvalConstSB(expr) : OSB(MakeSB(VT::kInt64));
   }
   return AllOf(ats, &SB::is_constant) ? EvalConstSB(expr) : std::nullopt;
 }
@@ -754,13 +819,22 @@ OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
   };
   switch (expr->Type()) {
     case TT::kConstantValue:
-      return HasParam(expr) ? std::nullopt : ConstSB(CVal(expr));
+      return HasParam(expr)
+                 ? std::nullopt
+                 : ConstSB(CVal(expr), expr->AsConstantValue().GetTextDomain());
     case TT::kColumnValue: {
       const Column* hit = FindUniqueCol(schema, AsCol(expr).GetColumnName());
-      return (hit != nullptr && !hit->IsInterval() &&
-              (IsSBBaseType(hit->Type()) || hit->Type() == VT::kArray))
-                 ? OSB(MakeSB(hit->Type(), false, hit->IsUnsigned()))
-                 : std::nullopt;
+      if (hit == nullptr || hit->IsInterval() ||
+          (!IsSBBaseType(hit->Type()) && hit->Type() != VT::kArray)) {
+        return std::nullopt;
+      }
+      SB r =
+          MakeSB(hit->Type(), hit->IsBool(), hit->IsUnsigned(), false,
+                 hit->Type() == VT::kVarChar ? CollationOf(hit->GetCollation())
+                                             : Collation::kNone);
+      r.text_domain = hit->GetTextDomain();
+      r.civil_kind = hit->GetCivilKind();
+      return r;
     }
     case TT::kUnaryExp: {
       const auto ct = rec(AsUn(expr).Child());
@@ -823,8 +897,29 @@ OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
                      })
                  ? EvalConstSB(expr)
                  : std::nullopt;
-    case TT::kArrayExp:
+    case TT::kArrayExp: {
+      const auto& arr = AsArr(expr);
+      OSB elem_type;
+      bool all_const = true;
+      bool same_elem_type = true;
+      for (const E& el : arr.Elements()) {
+        const auto et = rec(el);
+        if (!et) {
+          return std::nullopt;
+        }
+        all_const &= et->is_constant;
+        if (et->type == VT::kArray || !MergeSB(elem_type, *et)) {
+          same_elem_type = false;
+        }
+      }
+      if (!arr.ElementSqlType().empty() || !same_elem_type) {
+        return (all_const && !HasParam(expr) &&
+                expr->TouchedColumns().empty() && Eval0(expr).HasValue())
+                   ? OSB(MakeSB(VT::kArray))
+                   : std::nullopt;
+      }
       return MakeSB(VT::kArray);
+    }
     default:
       return std::nullopt;
   }
@@ -834,7 +929,7 @@ bool NoThrow(const E& expr) {  // NOLINT(misc-no-recursion)
   if (!expr) {
     return false;
   }
-  if (const Schema* s = NEmpS(); s != nullptr && ResolveSBType(expr, *s)) {
+  if (ResolveSBType(expr, CurS())) {
     return true;
   }
   switch (expr->Type()) {
@@ -1006,13 +1101,17 @@ bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
       return off < 0 || !s->GetColumn(static_cast<size_t>(off)).IsBool();
     }
     case TT::kConstantValue:
-      return IsConst(expr) && !CVal(expr).IsNull() &&
-             CVal(expr).type == VT::kInt64 && !IsBoolInt64(CVal(expr));
-    case TT::kBinaryExp:
-      return IsArithOrShift(AsBin(expr).Op());
-    case TT::kUnaryExp:
-      return AsUn(expr).Op() == UO::kMinus ||
-             AsUn(expr).Op() == UO::kBitwiseNot;
+      return !IsConst(expr) ||
+             (!CVal(expr).IsNull() && !IsBoolInt64(CVal(expr)));
+    case TT::kBinaryExp: {
+      const BO op = AsBin(expr).Op();
+      return !IsCmpOrDistinct(op) && !IsBoolBin(op) && op != BO::kLike &&
+             op != BO::kNotLike;
+    }
+    case TT::kUnaryExp: {
+      const UO op = AsUn(expr).Op();
+      return !IsBoolUnary(op) && op != UO::kIsNull && op != UO::kIsNotNull;
+    }
     case TT::kFunctionCallExp: {
       const auto& fn = AsFn(expr);
       const std::string& nm = fn.FuncName();
@@ -1191,13 +1290,93 @@ namespace {
 
 bool SafeDup(const E& e) { return SafeToReduceEvaluationCount(e); }
 
+// Several built-ins default to ScalarResultKind::kVarChar in the registry (or
+// are polymorphic) even though they can produce DOUBLE/NaN, ARRAY, or STRUCT.
+bool FunctionMayReturnDoubleDespiteStaticType(ScalarFunctionId id) {
+  using enum ScalarFunctionId;
+  switch (id) {
+    case kUnknown:
+    case kError:
+    case kArrayConcat:
+    case kArrayElementOffset:
+    case kArrayElementOrdinal:
+    case kArrayElementSafeOffset:
+    case kArrayElementSafeOrdinal:
+    case kArrayFirst:
+    case kArrayLast:
+    case kArrayReverse:
+    case kArraySlice:
+    case kCosineDistance:
+    case kElement:
+    case kEuclideanDistance:
+    case kGetField:
+    case kIeeeDivide:
+    case kInternalGetExtension:
+    case kInternalGetFieldSafe:
+    case kInternalPipeConcat:
+    case kInternalProtoNew:
+    case kInternalProtoSet:
+    case kInternalRowStruct:
+    case kInternalStructJson:
+    case kInternalStructSet:
+    case kInternalValueTableProto:
+    case kInternalValueTableProtoExisting:
+    case kInternalValueTableValue:
+    case kOffset:
+    case kOrdinal:
+    case kProtoEnumGuard:
+    case kProtoFieldGuard:
+    case kProtoRepeatedGuard:
+    case kSafeDivide:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool SideCanBeDouble(const E& side, const Schema& schema) {  // NOLINT
-  return side &&
-         ((HasType(side, TT::kConstantValue) &&
-           CVal(side).type == VT::kDouble) ||
-          AnyKid(side,
-                 [&](const E& ch) { return SideCanBeDouble(ch, schema); }) ||
-          ResType(side, schema) == TT::kDouble);
+  if (!side || HasParam(side)) {
+    return true;
+  }
+  switch (side->Type()) {
+    case TT::kConstantValue: {
+      const Value& v = CVal(side);
+      return !v.IsNull() && (v.type == VT::kDouble || v.type == VT::kArray ||
+                             v.type == VT::kStruct);
+    }
+    case TT::kColumnValue: {
+      const Column* c = FindUniqueCol(schema, AsCol(side).GetColumnName());
+      return c == nullptr ||
+             (c->Type() != VT::kInt64 && c->Type() != VT::kDate &&
+              c->Type() != VT::kNumeric && c->Type() != VT::kVarChar &&
+              c->Type() != VT::kBytes);
+    }
+    case TT::kQueryExp:
+    case TT::kLambdaExp:
+    case TT::kWindowFunctionExp:
+    case TT::kArrayExp:
+      return true;
+    case TT::kFunctionCallExp:
+      if (FunctionMayReturnDoubleDespiteStaticType(AsFn(side).FuncId())) {
+        return true;
+      }
+      break;
+    case TT::kBinaryExp:
+      if (AsBin(side).Op() == BO::kDivide &&
+          ResType(side, schema) != TT::kNumeric) {
+        return true;
+      }
+      break;
+    default:
+      break;
+  }
+  const TT t = ResType(side, schema);
+  if (t != TT::kBigInt && t != TT::kInteger && t != TT::kNumeric &&
+      t != TT::kDate && t != TT::kVarChar && t != TT::kBytes) {
+    return true;
+  }
+  return AnyKid(side,
+                [&](const E& ch) { return ch && SideCanBeDouble(ch, schema); });
 }
 E TypedNullCast(TT tag, E expr) {
   const char* name = (tag == TT::kBigInt || tag == TT::kInteger) ? "INT64"
@@ -1232,11 +1411,37 @@ bool IsPlainStr(const E& input) {
   if (HasType(input, TT::kConstantValue)) {
     return !HasParam(input) &&
            (CVal(input).IsNull() ||
-            (CVal(input).type == VT::kVarChar && !CVal(input).IsInterval()));
+            (CVal(input).type == VT::kVarChar && !CVal(input).IsInterval() &&
+             !CVal(input).IsJson() &&
+             input->AsConstantValue().GetTextDomain() !=
+                 TextDomain::kTimestamp));
   }
   const Schema* s = NEmpS();
   const auto r = s != nullptr ? ResolveSBType(input, *s) : OSB{};
-  return r && r->type == VT::kVarChar && !r->is_interval;
+  return r && r->type == VT::kVarChar && !r->is_interval && !r->is_json &&
+         r->text_domain != TextDomain::kTimestamp &&
+         r->civil_kind == CivilKind::kNone;
+}
+
+bool HasCaseInsensitiveCollation(const E& e) {
+  if (!e) {
+    return false;
+  }
+  if (IsConst(e) && CVal(e).IsCaseInsensitive()) {
+    return true;
+  }
+  if (const Schema* s = ActS(); s != nullptr) {
+    if (CollationOfExpression(e, *s) == Collation::kCaseInsensitive ||
+        ImplicitSchemaCollation(e.get(), *s) == Collation::kCaseInsensitive) {
+      return true;
+    }
+    if (const auto sb = ResolveSBType(e, *s);
+        sb && sb->collation == Collation::kCaseInsensitive) {
+      return true;
+    }
+    return false;
+  }
+  return CollationOfExpression(e) == Collation::kCaseInsensitive;
 }
 
 bool IsConstOrIv(const E& a) {
@@ -1383,10 +1588,15 @@ E R_SimpCase(const E& expr) {
                          ot == TT::kDouble ? "FLOAT64" : "NUMERIC")
                : E{};
   }
+  const auto same_int = [](TT a, TT b) {
+    return (a == TT::kBigInt || a == TT::kInteger) &&
+           (b == TT::kBigInt || b == TT::kInteger);
+  };
   if ((ot != TT::kDouble && st == TT::kDouble) ||
       (ot != TT::kNumeric && st == TT::kNumeric) ||
       (ot == TT::kInvalid && st != TT::kInvalid) ||
-      (ot != TT::kInvalid && st == TT::kInvalid && !null_c)) {
+      (ot != TT::kInvalid && st == TT::kInvalid && !null_c) ||
+      (ot != TT::kInvalid && !null_c && st != ot && !same_int(ot, st))) {
     return {};
   }
   return (null_c && ot != TT::kInvalid)
@@ -1450,6 +1660,9 @@ E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
   }
   const Value& p = CVal(pat_exp);
   return (!p.IsNull() && p.type == VT::kVarChar && !p.IsInterval() &&
+          !p.IsJson() &&
+          pat_exp->AsConstantValue().GetTextDomain() !=
+              TextDomain::kTimestamp &&
           !HasLikeWildcard(p.value.varchar_value) &&
           !HasLikeEscape(p.value.varchar_value) &&
           !TimestampShapedConstant(p.value.varchar_value))
@@ -1782,10 +1995,69 @@ E R_OrToIn(const E& expr) {
   return changed ? CombineDisjuncts(kept) : E{};
 }
 E R_PruneInWithCompare(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr) {
+    return {};
+  }
   const VE conjs = SplitConjuncts(expr);
   if (conjs.size() < 2) {
     return {};
   }
+  // Strictly fail-closed: only prune when the target and every literal share
+  // an exact, non-coercing domain (signed INT64, DATE, or plain byte-ordered
+  // VARCHAR). Rejects DOUBLE (2^53 rounding, NaN, -0.0), mixed INT64/DOUBLE,
+  // DATE vs VARCHAR, TIMESTAMP/civil text, JSON, INTERVAL, and und:ci.
+  const auto resolve_prune_domain = [&](const E& target) -> OSB {
+    if (!target || IsConst(target) || !SafeDup(target)) {
+      return std::nullopt;
+    }
+    const OSB sb = ResolveSBType(target, *schema);
+    if (!sb || sb->is_unsigned || sb->is_interval || sb->is_json) {
+      return std::nullopt;
+    }
+    if (sb->type == VT::kInt64 || sb->type == VT::kDate) {
+      return sb;
+    }
+    if (sb->type == VT::kVarChar && sb->text_domain != TextDomain::kTimestamp &&
+        sb->civil_kind == CivilKind::kNone &&
+        sb->collation != Collation::kCaseInsensitive &&
+        !HasCaseInsensitiveCollation(target)) {
+      return sb;
+    }
+    return std::nullopt;
+  };
+  const auto is_plain_domain_lit = [](const E& lit, const SB& dom) -> bool {
+    if (!IsConst(lit)) {
+      return false;
+    }
+    const Value& v = CVal(lit);
+    if (v.IsNull() || v.type != dom.type || v.IsUnsigned() || v.IsInterval() ||
+        v.IsJson() || v.IsCaseInsensitive()) {
+      return false;
+    }
+    if (dom.type == VT::kVarChar) {
+      const Collation vc = CollationOf(v);
+      if (vc != Collation::kNone && vc != dom.collation) {
+        return false;
+      }
+      if (lit->AsConstantValue().GetTextDomain() == TextDomain::kTimestamp) {
+        return false;
+      }
+      if (!PlainStringComparable(v.value.varchar_value) ||
+          LooksLikeTimestampText(v.value.varchar_value)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto eval_cmp = [](const Value& lhs, BO op,
+                           const Value& rhs) -> std::optional<bool> {
+    const SOV r = TryEvaluateBinary(op, lhs, rhs);
+    if (!r.HasValue() || r.Value().IsNull()) {
+      return std::nullopt;
+    }
+    return r.Value().Truthy();
+  };
   struct CmpConstraint {
     size_t conj_idx;
     E target;
@@ -1814,60 +2086,33 @@ E R_PruneInWithCompare(const E& expr) {
     } else {
       continue;
     }
-    const Value& v = CVal(*lit);
-    if (v.IsNull() || v.IsUnsigned() || v.IsCaseInsensitive() ||
-        v.IsInterval() ||
-        (v.type != VT::kInt64 && v.type != VT::kDate &&
-         v.type != VT::kVarChar)) {
+    const OSB dom = resolve_prune_domain(*tgt);
+    if (!dom || !is_plain_domain_lit(*lit, *dom)) {
       continue;
     }
-    cmps.push_back({i, *tgt, op, v});
+    cmps.push_back({i, *tgt, op, CVal(*lit)});
   }
-  auto satisfies = [](const Value& item, BO op, const Value& bound) -> bool {
-    if (item.type != bound.type || item.IsNull() || item.IsUnsigned() ||
-        item.IsCaseInsensitive() || item.IsInterval()) {
-      return true;
+  const auto plain_const_in_domain = [&](const E& e) -> OSB {
+    if (!HasType(e, TT::kInExp)) {
+      return std::nullopt;
     }
-    const int c = CompareForOrderBy(item, bound);
-    switch (op) {
-      case BO::kNotEquals:
-        return c != 0;
-      case BO::kLessThan:
-        return c < 0;
-      case BO::kLessThanEquals:
-        return c <= 0;
-      case BO::kGreaterThan:
-        return c > 0;
-      case BO::kGreaterThanEquals:
-        return c >= 0;
-      default:
-        return true;
-    }
-  };
-  auto is_plain_const_in = [&](const E& e) -> bool {
-    if (!HasType(e, TT::kInExp)) return false;
     const auto& in_exp = AsIn(e);
-    if (!in_exp.child_ || IsConst(in_exp.child_) || in_exp.list_.empty() ||
-        !SafeDup(in_exp.child_)) {
-      return false;
+    if (in_exp.list_.empty()) {
+      return std::nullopt;
     }
-    if (ActS() != nullptr && CollationOfExpression(in_exp.child_, *ActS()) ==
-                                 Collation::kCaseInsensitive) {
-      return false;
+    const OSB dom = resolve_prune_domain(in_exp.child_);
+    if (!dom || !AllOf(in_exp.list_, [&](const E& item) {
+          return is_plain_domain_lit(item, *dom);
+        })) {
+      return std::nullopt;
     }
-    for (const E& item : in_exp.list_) {
-      if (!IsConst(item) || CVal(item).IsNull() || CVal(item).IsUnsigned() ||
-          CVal(item).IsCaseInsensitive() || CVal(item).IsInterval()) {
-        return false;
-      }
-    }
-    return true;
+    return dom;
   };
   auto span_is_safe = [&](size_t a, size_t b) -> bool {
     const size_t lo = std::min(a, b);
     const size_t hi = std::max(a, b);
     for (size_t k = lo; k <= hi; ++k) {
-      if (!ExpressionCannotThrowForPlanner(conjs[k]) ||
+      if (!SafeBooleanOperand(conjs[k]) ||
           !SafeToReduceEvaluationCount(conjs[k])) {
         return false;
       }
@@ -1878,61 +2123,81 @@ E R_PruneInWithCompare(const E& expr) {
   std::vector<bool> drop(conjs.size(), false);
   bool changed = false;
   for (size_t i = 0; i < conjs.size(); ++i) {
-    if (drop[i] || !is_plain_const_in(out[i])) continue;
-    const auto& in_i = AsIn(out[i]);
-    VE cur = in_i.list_;
+    if (drop[i]) continue;
+    const OSB dom_i = plain_const_in_domain(out[i]);
+    if (!dom_i) continue;
+    const E child_i = AsIn(out[i]).child_;
+    VE cur = AsIn(out[i]).list_;
     bool merged_any = false;
     for (size_t j = i + 1; j < conjs.size(); ++j) {
-      if (drop[j] || !is_plain_const_in(out[j])) continue;
+      if (drop[j]) continue;
+      const OSB dom_j = plain_const_in_domain(out[j]);
+      if (!dom_j || dom_j->type != dom_i->type) continue;
       const auto& in_j = AsIn(out[j]);
-      if (!Same(in_i.child_, in_j.child_) || !span_is_safe(i, j)) continue;
+      if (!Same(child_i, in_j.child_) || !span_is_safe(i, j)) continue;
       VE inter;
+      bool cmp_ok = true;
       for (const E& item : cur) {
         const Value& iv = CVal(item);
-        const bool in_other = AnyOf(in_j.list_, [&](const E& o) {
-          const Value& ov = CVal(o);
-          return iv.type == ov.type && CompareForOrderBy(iv, ov) == 0;
-        });
+        bool in_other = false;
+        for (const E& o : in_j.list_) {
+          const auto eq = eval_cmp(iv, BO::kEquals, CVal(o));
+          if (!eq.has_value()) {
+            cmp_ok = false;
+            break;
+          }
+          if (*eq) {
+            in_other = true;
+            break;
+          }
+        }
+        if (!cmp_ok) {
+          break;
+        }
         if (in_other) {
           inter.push_back(item);
         }
       }
-      if (!inter.empty()) {
+      if (cmp_ok && !inter.empty()) {
         cur = std::move(inter);
         drop[j] = true;
         merged_any = true;
       }
     }
     if (merged_any) {
-      out[i] = cur.size() == 1 ? Bin(in_i.child_, BO::kEquals, cur[0])
-                               : InExp(in_i.child_, cur);
+      out[i] = cur.size() == 1 ? Bin(child_i, BO::kEquals, cur[0])
+                               : InExp(child_i, std::move(cur));
       changed = true;
     }
   }
   if (!cmps.empty()) {
     for (size_t i = 0; i < conjs.size(); ++i) {
-      if (drop[i] || !is_plain_const_in(out[i])) continue;
-      const auto& in_exp = AsIn(out[i]);
-      if (in_exp.list_.size() < 2) continue;
+      if (drop[i] || !plain_const_in_domain(out[i])) continue;
+      const E child_i = AsIn(out[i]).child_;
+      const VE list_i = AsIn(out[i]).list_;
+      if (list_i.size() < 2) continue;
       VE kept;
-      kept.reserve(in_exp.list_.size());
-      for (const E& item : in_exp.list_) {
+      kept.reserve(list_i.size());
+      for (const E& item : list_i) {
         const Value& iv = CVal(item);
         bool ok = true;
         for (const CmpConstraint& cc : cmps) {
-          if (!Same(in_exp.child_, cc.target)) continue;
-          if (span_is_safe(i, cc.conj_idx) && !satisfies(iv, cc.op, cc.bound)) {
-            ok = false;
-            break;
+          if (!Same(child_i, cc.target) || iv.type != cc.bound.type) continue;
+          if (span_is_safe(i, cc.conj_idx)) {
+            const auto sat = eval_cmp(iv, cc.op, cc.bound);
+            if (sat.has_value() && !*sat) {
+              ok = false;
+              break;
+            }
           }
         }
         if (ok) {
           kept.push_back(item);
         }
       }
-      if (!kept.empty() && kept.size() < in_exp.list_.size()) {
-        out[i] = kept.size() == 1 ? Bin(in_exp.child_, BO::kEquals, kept[0])
-                                  : InExp(in_exp.child_, kept);
+      if (!kept.empty() && kept.size() < list_i.size()) {
+        out[i] = kept.size() == 1 ? Bin(child_i, BO::kEquals, kept[0])
+                                  : InExp(child_i, std::move(kept));
         changed = true;
       }
     }
@@ -2029,6 +2294,25 @@ bool CaseSameConstType(const CaseExpression& c, bool no_param) {
     return v.IsNull() || *seen == v.type;
   });
 }
+bool CaseMayCoerceVarcharToDate(const CaseExpression& c) {
+  const Schema& s = CurS();
+  bool has_date = false;
+  bool has_varchar = false;
+  bool has_unknown = false;
+  size_t non_null = 0;
+  std::ignore = CaseAllBranches(c, [&](const E& b) {
+    if (!b || IsNullC(b)) {
+      return true;
+    }
+    ++non_null;
+    const TT t = ResType(b, s);
+    has_date |= (t == TT::kDate);
+    has_varchar |= (t == TT::kVarChar);
+    has_unknown |= (t == TT::kInvalid);
+    return true;
+  });
+  return non_null >= 2 && ((has_date && has_varchar) || has_unknown);
+}
 bool SafePushCase(const CaseExpression& c, const E& other, bool is_like) {
   const auto inv_const = [&] {
     if (is_like || !IsConst(other)) {
@@ -2044,16 +2328,42 @@ bool SafePushCase(const CaseExpression& c, const E& other, bool is_like) {
   };
   const Schema* s = NEmpS();
   if (s == nullptr) {
-    return inv_const() || CaseSameConstType(c, true);
+    return CaseSameConstType(c, true);
   }
   try {
     const TT ct = c.ResultType(*s).GetType();
-    return ct != TT::kInvalid && ct != TT::kNumeric &&
-           (ct != TT::kDouble || inv_const() ||
-            (!is_like && ResType(other, *s) == TT::kDouble) ||
-            CaseAllBranches(c, [&](const E& b) {
-              return !b || IsNullC(b) || ResType(b, *s) == TT::kDouble;
-            }));
+    if (ct == TT::kInvalid || ct == TT::kNumeric) {
+      return false;
+    }
+    if (ct == TT::kDate) {
+      return CaseAllBranches(c, [&](const E& b) {
+        return !b || IsNullC(b) || ResType(b, *s) == TT::kDate;
+      });
+    }
+    if (ct == TT::kDouble) {
+      if (CaseAllBranches(c, [&](const E& b) {
+            return !b || IsNullC(b) || ResType(b, *s) == TT::kDouble;
+          })) {
+        return true;
+      }
+      if (is_like) {
+        return false;
+      }
+      // NUMERIC compares exactly against both INT64 and DOUBLE (via
+      // CompareWithDouble), whereas CASE promotes NUMERIC branches with
+      // ToDouble() first (e.g. NUMERIC '0.1' vs 0.1). Only push when every
+      // non-null branch is INT64 or DOUBLE.
+      const bool all_int_or_dbl = CaseAllBranches(c, [&](const E& b) {
+        if (!b || IsNullC(b)) {
+          return true;
+        }
+        const TT bt = ResType(b, *s);
+        return bt == TT::kDouble || bt == TT::kBigInt || bt == TT::kInteger;
+      });
+      return all_int_or_dbl &&
+             (inv_const() || ResType(other, *s) == TT::kDouble);
+    }
+    return true;
   } catch (...) {
     return false;
   }
@@ -2062,7 +2372,8 @@ E R_PushCase(const E& expr) {
   if (HasType(expr, TT::kUnaryExp)) {
     const auto& u = AsUn(expr);
     return (HasType(u.Child(), TT::kCaseExp) &&
-            (u.Op() == UO::kIsNull || u.Op() == UO::kIsNotNull))
+            (u.Op() == UO::kIsNull || u.Op() == UO::kIsNotNull) &&
+            !CaseMayCoerceVarcharToDate(AsCase(u.Child())))
                ? CaseMapBranches(
                      AsCase(u.Child()),
                      [op = u.Op()](const E& b) { return Un(b, op); })
@@ -2106,6 +2417,7 @@ E R_PushCase(const E& expr) {
   const auto& c = AsCast(expr);
   const std::string t = AsciiToLower(c.TargetTypeName());
   return (HasType(c.Child(), TT::kCaseExp) &&
+          !CaseMayCoerceVarcharToDate(AsCase(c.Child())) &&
           (t == "double" || t == "float64" ||
            CaseSameConstType(AsCase(c.Child()), false)))
              ? CaseMapBranches(AsCase(c.Child()),
@@ -2160,11 +2472,12 @@ E R_RegexPrefix(const E& expr) {
   const Value& pat = CVal(fn.Args()[1]);
   const E& in = fn.Args()[0];
   std::string prefix, rem;
-  if (pat.type != VT::kVarChar || !IsPlainStr(in) || pat.IsCaseInsensitive() ||
-      (ActS() != nullptr
-           ? CollationOfExpression(in, *ActS())
-           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
-      (IsConst(in) && CVal(in).IsCaseInsensitive()) ||
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
+      pat.IsJson() ||
+      fn.Args()[1]->AsConstantValue().GetTextDomain() ==
+          TextDomain::kTimestamp ||
+      !IsPlainStr(in) || pat.IsCaseInsensitive() ||
+      HasCaseInsensitiveCollation(in) ||
       !ExtractRegexPrefix(pat.value.varchar_value, prefix, rem)) {
     return {};
   }
@@ -2214,8 +2527,16 @@ E R_LikeMatchAll(const E& expr) {
   }
   const Value& pat = CVal(bin.Right());
   if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
-      !IsPlainStr(bin.Left()) || IsConst(bin.Left())) {
+      pat.IsJson() || !IsPlainStr(bin.Left()) || IsConst(bin.Left())) {
     return {};
+  }
+  if (const Schema* s = NEmpS(); s != nullptr) {
+    const auto lsb = ResolveSBType(bin.Left(), *s);
+    const Collation pc = CollationOf(pat);
+    if (!lsb || (lsb->collation != Collation::kNone && pc != Collation::kNone &&
+                 lsb->collation != pc)) {
+      return {};
+    }
   }
   const std::string_view sv = pat.value.varchar_value;
   if (sv.empty() || !std::ranges::all_of(sv, [](char c) { return c == '%'; })) {
@@ -2231,12 +2552,12 @@ E R_StartsWithToLike(const E& expr) {
   }
   const Value& pat = CVal(fn.Args()[1]);
   const E& in = fn.Args()[0];
-  if (pat.IsNull() || pat.type != VT::kVarChar || !IsPlainStr(in) ||
-      pat.IsCaseInsensitive() ||
-      (ActS() != nullptr
-           ? CollationOfExpression(in, *ActS())
-           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
-      (IsConst(in) && CVal(in).IsCaseInsensitive())) {
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
+      pat.IsJson() ||
+      fn.Args()[1]->AsConstantValue().GetTextDomain() ==
+          TextDomain::kTimestamp ||
+      !IsPlainStr(in) || pat.IsCaseInsensitive() ||
+      HasCaseInsensitiveCollation(in)) {
     return {};
   }
   const std::string_view prefix = pat.value.varchar_value;
@@ -2284,12 +2605,12 @@ E R_LeftOrSubstrPrefixToLike(const E& expr) {
   }
   const Value& pat = CVal(*lit_side);
   const E& in = *in_ptr;
-  if (pat.IsNull() || pat.type != VT::kVarChar || !IsPlainStr(in) ||
-      pat.IsCaseInsensitive() ||
-      (ActS() != nullptr
-           ? CollationOfExpression(in, *ActS())
-           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
-      (IsConst(in) && CVal(in).IsCaseInsensitive())) {
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
+      pat.IsJson() ||
+      (*lit_side)->AsConstantValue().GetTextDomain() ==
+          TextDomain::kTimestamp ||
+      !IsPlainStr(in) || pat.IsCaseInsensitive() ||
+      HasCaseInsensitiveCollation(in)) {
     return {};
   }
   const std::string_view prefix = pat.value.varchar_value;
@@ -2474,10 +2795,16 @@ E R_DetCse(const E& expr) {
     const auto& a = fn.Args();
     const std::string low = AsciiToLower(fn.FuncName());
     if (GetFunctionVolatility(low) == Volatility::kImmutable && a.size() >= 2) {
-      if ((low == "coalesce" || low == "greatest" || low == "least" ||
-           (low == "ifnull" && a.size() == 2)) &&
+      const bool is_coalesce_like =
+          low == "coalesce" || (low == "ifnull" && a.size() == 2);
+      const bool is_extremum = low == "greatest" || low == "least";
+      // COALESCE/IFNULL always evaluate a[0] first and never compare values, so
+      // collapsing identical pure operands (N -> 1) preserves any error from
+      // a[0]. GREATEST/LEAST may raise on unorderable types, so require
+      // SafeDup (NoThrow).
+      if ((is_coalesce_like || is_extremum) &&
           AllOf(a, [&](const E& x) { return Same(a[0], x); }) &&
-          SafeDup(a[0])) {
+          (is_coalesce_like ? IsPureScalarExpr(a[0]) : SafeDup(a[0]))) {
         return a[0];
       }
       if (low == "nullif" && a.size() == 2 && !IsConst(a[0]) &&
@@ -2580,7 +2907,7 @@ E NestNull(const EB& b) {
 E Re(const EB& b, bool isub, bool osub) {
   const E& in = b.at("inner");
   int64_t av = 0, bv = 0;
-  if (!IsI64(in) || !AsI64C(b.at("first"), &av) ||
+  if (!IsI64(in) || MayUnsigned(in) || !AsI64C(b.at("first"), &av) ||
       !AsI64C(b.at("second"), &bv)) {
     return {};
   }
@@ -2637,7 +2964,10 @@ E R_SubZero(const EB& b) {
 E R_DivOne(const EB& b) { return (IsOne(BR(b)) && IsDbl(BL(b))) ? BL(b) : E{}; }
 E R_CombAdd(const EB& b) {
   const E& l = BL(b);
-  return (Same(l, BR(b)) && IsNum(l) && SafeDup(l) && (IsDbl(l) || AsI64C(l)))
+  // Collapsing `l + l` to `l * 2` still evaluates `l` unconditionally once, so
+  // any error raised by a pure `l` is preserved (2 -> 1, never 1 -> 0).
+  return (Same(l, BR(b)) && IsNum(l) && IsPureScalarExpr(l) &&
+          (IsDbl(l) || AsI64C(l)))
              ? Bin(l, BO::kMultiply, Lit(Value(2)))
              : E{};
 }
@@ -2978,19 +3308,49 @@ E WithKidsSpan(const E& expr, std::span<E> children, VE* owned_vec) {
       CHECK_MSG(children.size() == 1, "unary arity");
       return Un(std::move(children[0]), AsUn(expr).Op());
     case TT::kAggregateExp: {
-      CHECK_MSG(children.size() == 1, "aggregate arity");
       const auto& a = AsAgg(expr);
+      CHECK_MSG(children.size() == AggKidCount(a), "aggregate arity");
+      auto it = children.begin();
       auto r = std::make_shared<AggregateExpression>(
-          a.GetType(), std::move(children[0]), a.Distinct());
+          a.GetType(), std::move(*it++), a.Distinct());
       r->SetNullHandling(a.GetNullHandling());
-      r->SetHaving(a.Having(), a.HavingCondition());
-      r->SetInnerOrderBy(a.InnerOrderBy());
+      if (a.SecondaryArg()) {
+        r->SetSecondaryArg(std::move(*it++));
+      }
+      if (!a.TrailingArgs().empty()) {
+        VE trailing = a.TrailingArgs();
+        for (E& e : trailing) {
+          if (e) {
+            e = std::move(*it++);
+          }
+        }
+        r->SetTrailingArgs(std::move(trailing));
+      }
+      if (a.HasWhereFilter()) {
+        r->SetWhereFilter(std::move(*it++));
+      }
+      r->SetHaving(a.Having(),
+                   a.HavingCondition() ? std::move(*it++) : Expression{});
+      if (!a.InnerOrderBy().empty()) {
+        auto order = a.InnerOrderBy();
+        for (WindowOrderTerm& t : order) {
+          if (t.expression) {
+            t.expression = std::move(*it++);
+          }
+        }
+        r->SetInnerOrderBy(std::move(order));
+      }
       r->SetInnerLimit(a.InnerLimit());
-      r->SetSecondaryArg(a.SecondaryArg());
-      r->SetTrailingArgs(a.TrailingArgs());
-      r->SetWhereFilter(a.WhereFilter());
       r->SetArrayElementSqlType(a.ArrayElementSqlType());
-      r->SetInnerGroupBy(a.InnerGroupBy());
+      if (!a.InnerGroupBy().empty()) {
+        VE group_by = a.InnerGroupBy();
+        for (E& e : group_by) {
+          if (e) {
+            e = std::move(*it++);
+          }
+        }
+        r->SetInnerGroupBy(std::move(group_by));
+      }
       return r;
     }
     case TT::kCaseExp: {
@@ -3222,11 +3582,8 @@ bool ContainsNotOfOrderedDoubleComparison(const E& expr,  // NOLINT
           ord_dbl(AsUn(expr).Child())) ||
          (IsBinOp(expr, BO::kXor) &&
           (ord_dbl(AsBin(expr).Left()) || ord_dbl(AsBin(expr).Right()))) ||
-         (HasType(expr, TT::kAggregateExp)
-              ? !EachAggSlot(AsAgg(expr), [&](const E& s) { return !rec(s); })
-          : HasType(expr, TT::kLambdaExp)
-              ? rec(expr->AsLambdaExpression().Body())
-              : AnyKid(expr, rec));
+         (HasType(expr, TT::kLambdaExp) ? rec(expr->AsLambdaExpression().Body())
+                                        : AnyKid(expr, rec));
 }
 const ExpressionRuleSet& NotComparisonFreeRules() {
   static const ExpressionRuleSet rules = [] {
