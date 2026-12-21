@@ -8,7 +8,9 @@ same representative row for every group key (including `NULL` and tied
 `ORDER BY` values broken by input order) as stable-sorting the input by
 `(ORDER BY key, input position)` and taking the first row per key (`sortDedup`).
 
-C++ counterpart: `executor/detail/relational_sort_limit.cpp`.
+The ordered DISTINCT results below apply to `HighProgram::AnalyzeOrder` in
+`executor/detail/high_program.cpp` and the order-preserving sink in
+`executor/detail/pipeline/ooc_sort_distinct_sink.cpp`.
 -/
 
 namespace TinylambOpt.Execution.DistinctOnTop1
@@ -394,5 +396,37 @@ theorem projected_run_head {K : Type} (before after : Nat → K) (i : Nat)
     by_cases zero : i = 0
     · exact .inl zero
     exact .inr (first (i - 1) (by omega))
+
+/-- Ordered OOC DISTINCT restores a subsequence of its input by original row
+position. It therefore preserves any ordered key prefix. If the comparator is
+antisymmetric on canonical prefix keys, equal keys remain contiguous. Thus a
+subsequent DISTINCT ON can select the first surviving payload using only its
+predecessor, even when the first DISTINCT used a different key. The outer
+Option records a missing index, independent of SQL NULL inside a key. -/
+theorem ordered_distinct_run_head {R K : Type} (key : R → K) (le : K → K → Prop)
+    (antisymm : ∀ a b, le a b → le b a → a = b)
+    {input kept : List R} (ordered : input.Pairwise (fun a b => le (key a) (key b)))
+    (restored : kept.Sublist input) :
+    kept.Pairwise (fun a b => le (key a) (key b)) ∧
+    ∀ i, i < kept.length →
+      ((i = 0 ∨ kept[i - 1]?.map key ≠ kept[i]?.map key) ↔
+        ∀ j, j < i → kept[j]?.map key ≠ kept[i]?.map key) := by
+  have sorted := ordered.sublist restored
+  refine ⟨sorted, ?_⟩
+  intro i hi
+  let atKey := fun j : Nat => kept[j]?.map key
+  apply projected_run_head atKey atKey i (fun _ _ => rfl)
+  intro j k hjk hki same
+  rcases Nat.eq_or_lt_of_le hjk with rfl | jk
+  · exact same
+  rcases Nat.eq_or_lt_of_le hki with rfl | ki
+  · rfl
+  have hj : j < kept.length := by omega
+  have hk : k < kept.length := by omega
+  simp only [atKey, List.getElem?_eq_getElem hj, List.getElem?_eq_getElem hk,
+    List.getElem?_eq_getElem hi, Option.map_some, Option.some.injEq] at same ⊢
+  apply antisymm _ _ (sorted.rel_getElem_of_lt hk hi ki)
+  rw [← same]
+  exact sorted.rel_getElem_of_lt hj hk jk
 
 end TinylambOpt.Execution.DistinctOnTop1

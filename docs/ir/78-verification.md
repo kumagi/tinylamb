@@ -86,6 +86,12 @@
 
 [incremental_rows](../../lean/TinylambOpt/Execution/LambDomain.lean) は、依存先がすべて先行し、失効が全利用先へ伝わり、未変更の命令が同じ規則と入力情報を使うなら、再利用と再計算を混ぜた結果が全件再計算と一致することを示す。依存情報には入力から参照する統計も含める。この証明は C++ の失効範囲の実装を前提とする。[HighProgramTest](../../executor/high_ir_test.cpp) の `IncrementalRowsJoinPendingChangesAtSharedUsers` と `ForwardAndBackwardShrinksCommitOneRevision` で、複数回の付け替え、共有辺、変更拒否、R3 と R7 の同時適用について全件再計算との一致と再計算数を比較する。
 
+### R5 の順序付き DISTINCT
+
+[ordered_distinct_run_head](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) は、正規化後の接頭辞キーで入力の各行対が順序を満たし、比較関係が反対称で、出力が入力の部分列であると仮定する。出力が同じ順序を保つことと、その出力で先頭または直前と異なるキーの行だけを選べばキーごとの初出を得ることを示した。
+
+退避時の入力位置の復元は [OocDistinctSink](../../executor/detail/pipeline/ooc_sort_distinct_sink.cpp)、キーの照合と共有境界の判定は [AnalyzeOrder](../../executor/detail/high_program.cpp) の責務である。SQL の NULL・照合・比較の正規化と C++ の実装自体は定理の前提に残る。[OrderedDistinctKeepsItsPrefixAcrossSpill](../../executor/high_ir_test.cpp) は通常と強制退避の実行を検査する。Lean 全体検証は 16,277 宣言の監査、226 モジュールの静的検査とスクリプト試験 4 件を通過した。PaxChunk の未参照 Goal 100 件は別途残る。
+
 ### R3 と R7 の合成
 
 [total_map_demand](../../lean/TinylambOpt/Execution/BoundedHeapTopNMerge.lean) は決定的で全入力に値を返す射影について、ソート出力に OFFSET と LIMIT の合計を適用してから射影しても結果が変わらないことを示す。`partial_map_counterexample` は末尾の失敗を消す反例。[SortDemandRequiresDiscardableBoundMapExpressions](../../executor/high_ir_test.cpp) は比較・NULL 判定の許可と、除算・乱数・パラメータ依存の拒否を照合する。
