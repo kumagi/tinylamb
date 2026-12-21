@@ -393,6 +393,11 @@ void ColumnVector::PromoteToHeterogeneous() {
   }
   integers_.clear();
   doubles_.clear();
+  decimals128_.clear();
+  decimal_layout_ = DecimalLayout::kNone;
+  decimal_scale_ = kUnspecifiedDecimalScale;
+  decimal_fallback_ = false;
+  decimal_has_value_ = false;
   string_slices_.clear();
   string_arena_.reset();
   retained_arenas_.clear();
@@ -481,8 +486,10 @@ void ColumnVector::AppendImpl(ValRef&& value) {
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
-      case ValueType::kNumeric:
         nested_.push_back(std::forward<ValRef>(value));
+        break;
+      case ValueType::kNumeric:
+        AppendNumeric(value.AsNumeric());
         break;
       case ValueType::kNull:
         break;
@@ -570,8 +577,10 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
-    case ValueType::kNumeric:
       nested_.push_back(source.nested_[index]);
+      break;
+    case ValueType::kNumeric:
+      AppendNumeric(source.NumericAt(index));
       break;
     case ValueType::kNull:
       break;
@@ -587,7 +596,17 @@ bool ColumnVector::PrepareBatchAppend(const ColumnVector& source) {
       type_ != ValueType::kInt64 || size_ == 0 || unsigned_ == source.unsigned_;
   const bool type_compatible =
       type_ == ValueType::kNull || type_ == source.type_;
-  if (!type_compatible || !unsigned_compatible || !collation_compatible) {
+  const bool numeric_compatible =
+      type_ != ValueType::kNumeric || source.type_ != ValueType::kNumeric ||
+      (source.decimal_layout_ == DecimalLayout::kNone &&
+       !source.decimal_fallback_) ||
+      (decimal_layout_ == DecimalLayout::kNone && !decimal_fallback_) ||
+      (decimal_fallback_ && source.decimal_fallback_) ||
+      (!decimal_fallback_ && !source.decimal_fallback_ &&
+       decimal_layout_ == source.decimal_layout_ &&
+       decimal_scale_ == source.decimal_scale_);
+  if (!type_compatible || !unsigned_compatible || !collation_compatible ||
+      !numeric_compatible) {
     return false;
   }
   if (type_ == ValueType::kNull) {
@@ -793,8 +812,34 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
-    case ValueType::kNumeric:
       append_pod(nested_, source.nested_);
+      break;
+    case ValueType::kNumeric:
+      if (source.decimal_layout_ == DecimalLayout::kNone &&
+          !source.decimal_fallback_) {
+        MaterializeInferredStorage();
+      } else {
+        if (decimal_layout_ == DecimalLayout::kNone && !decimal_fallback_) {
+          decimal_layout_ = source.decimal_layout_;
+          decimal_scale_ = source.decimal_scale_;
+          decimal_fallback_ = source.decimal_fallback_;
+          if (decimal_fallback_) {
+            nested_.assign(old_size, Value{});
+          } else if (decimal_layout_ == DecimalLayout::kDec64) {
+            integers_.assign(old_size, 0);
+          } else {
+            decimals128_.assign(old_size, Decimal128Bits{});
+          }
+        }
+        if (decimal_fallback_) {
+          append_pod(nested_, source.nested_);
+        } else if (decimal_layout_ == DecimalLayout::kDec64) {
+          append_pod(integers_, source.integers_);
+        } else {
+          append_pod(decimals128_, source.decimals128_);
+        }
+        decimal_has_value_ = decimal_has_value_ || source.decimal_has_value_;
+      }
       break;
     case ValueType::kNull:
       break;
@@ -886,8 +931,10 @@ void AppendTypedBatchValues(size_t old_size, std::vector<uint64_t>& null_bitmap,
 }
 
 template <typename Fn>
-void VisitColStorage(ValueType type, bool hetero, std::vector<int64_t>& ints,
+void VisitColStorage(ValueType type, bool hetero, DecimalLayout dec_layout,
+                     bool dec_fallback, std::vector<int64_t>& ints,
                      std::vector<double>& doubles,
+                     std::vector<Decimal128Bits>& dec128,
                      std::vector<StringSlice>& strs, std::vector<Value>& nested,
                      Fn&& fn) {
   if (hetero) {
@@ -908,8 +955,16 @@ void VisitColStorage(ValueType type, bool hetero, std::vector<int64_t>& ints,
       break;
     case VT::kArray:
     case VT::kStruct:
-    case VT::kNumeric:
       fn(nested);
+      break;
+    case VT::kNumeric:
+      if (dec_layout == DecimalLayout::kDec64) {
+        fn(ints);
+      } else if (dec_layout == DecimalLayout::kDec128) {
+        fn(dec128);
+      } else if (dec_fallback) {
+        fn(nested);
+      }
       break;
     case VT::kNull:
       break;
@@ -1029,6 +1084,201 @@ void ColumnVector::AppendDoubleBatch(const double* values, const uint8_t* nulls,
   if (zone_map != nullptr) {
     zone_map->AddNulls(null_cnt);
     zone_map->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
+  }
+}
+
+void ColumnVector::WidenDecimal64To128() {
+  assert(type_ == ValueType::kNumeric && !heterogeneous_ && !is_constant_);
+  assert(decimal_layout_ == DecimalLayout::kDec64);
+  assert(integers_.size() == size_);
+  decimals128_.resize(size_);
+  for (size_t i = 0; i < size_; ++i) {
+    decimals128_[i] = Decimal128Bits::FromInt64(integers_[i]);
+  }
+  std::vector<int64_t>().swap(integers_);
+  decimal_layout_ = DecimalLayout::kDec128;
+}
+
+void ColumnVector::DemoteDecimalToNested() {
+  assert(type_ == ValueType::kNumeric && !heterogeneous_ && !is_constant_);
+  if (decimal_fallback_) {
+    return;
+  }
+  std::vector<Value> boxed;
+  boxed.reserve(size_ + 1);
+  for (size_t i = 0; i < size_; ++i) {
+    if (IsNull(i)) {
+      boxed.emplace_back();
+    } else if (decimal_layout_ == DecimalLayout::kDec64) {
+      boxed.push_back(
+          Value::Numeric(Decimal64ToNumeric(integers_[i], decimal_scale_)));
+    } else if (decimal_layout_ == DecimalLayout::kDec128) {
+      boxed.push_back(
+          Value::Numeric(decimals128_[i].ToNumeric(decimal_scale_)));
+    } else {
+      boxed.emplace_back();
+    }
+  }
+  std::vector<int64_t>().swap(integers_);
+  std::vector<Decimal128Bits>().swap(decimals128_);
+  nested_ = std::move(boxed);
+  decimal_layout_ = DecimalLayout::kNone;
+  decimal_scale_ = kUnspecifiedDecimalScale;
+  decimal_fallback_ = true;
+}
+
+void ColumnVector::AppendNumeric(const Numeric128& n) {
+  assert(type_ == ValueType::kNumeric && !heterogeneous_ && !is_constant_);
+  if (decimal_fallback_) {
+    nested_.push_back(Value::Numeric(n));
+    decimal_has_value_ = true;
+    return;
+  }
+  const uint8_t s = n.Scale();
+  if (s > Numeric128::kMaxNumericScale) {
+    DemoteDecimalToNested();
+    nested_.push_back(Value::Numeric(n));
+    decimal_has_value_ = true;
+    return;
+  }
+  if (decimal_layout_ == DecimalLayout::kNone) {
+    int64_t v64 = 0;
+    decimal_scale_ = s;
+    if (FitsDecimal64(n, &v64)) {
+      decimal_layout_ = DecimalLayout::kDec64;
+      integers_.assign(size_, 0);
+      integers_.push_back(v64);
+    } else {
+      decimal_layout_ = DecimalLayout::kDec128;
+      decimals128_.assign(size_, Decimal128Bits{});
+      decimals128_.push_back(Decimal128Bits::FromNumeric(n));
+    }
+    decimal_has_value_ = true;
+    return;
+  }
+  if (s != decimal_scale_) {
+    if (decimal_has_value_) {
+      DemoteDecimalToNested();
+      nested_.push_back(Value::Numeric(n));
+      return;
+    }
+    decimal_scale_ = s;
+  }
+  if (decimal_layout_ == DecimalLayout::kDec64) {
+    int64_t v64 = 0;
+    if (FitsDecimal64(n, &v64)) {
+      integers_.push_back(v64);
+    } else {
+      WidenDecimal64To128();
+      decimals128_.push_back(Decimal128Bits::FromNumeric(n));
+    }
+  } else {
+    decimals128_.push_back(Decimal128Bits::FromNumeric(n));
+  }
+  decimal_has_value_ = true;
+}
+
+void ColumnVector::AppendDecimal64Batch(uint8_t scale, const int64_t* values,
+                                        const uint8_t* nulls, size_t count,
+                                        ZoneMap* zone_map) {
+  if (count == 0 || values == nullptr) {
+    return;
+  }
+  CHECK_MSG(scale <= Numeric128::kMaxScale,
+            "AppendDecimal64Batch scale out of range");
+  const bool can_pack = scale <= Numeric128::kMaxNumericScale &&
+                        PrepareTypedBatch(ValueType::kNumeric, false) &&
+                        !decimal_fallback_ &&
+                        (decimal_layout_ == DecimalLayout::kNone ||
+                         (decimal_layout_ == DecimalLayout::kDec64 &&
+                          (decimal_scale_ == scale || !decimal_has_value_)));
+  if (!can_pack) {
+    AppendBoxedBatch(this, count, zone_map, [&](size_t i) {
+      if (nulls != nullptr && nulls[i] != 0) {
+        return Value();
+      }
+      assert(IsValidDecimal64Unscaled(values[i]));
+      return Value::Numeric(Decimal64ToNumeric(values[i], scale));
+    });
+    return;
+  }
+  if (decimal_layout_ == DecimalLayout::kNone) {
+    decimal_layout_ = DecimalLayout::kDec64;
+    integers_.assign(size_, 0);
+  }
+  decimal_scale_ = scale;
+  const size_t old_size = size_;
+  ResizeBitmapForAppend(count);
+  ReserveGeometric(integers_, count);
+  size_t null_cnt = 0;
+  AppendTypedBatchValues(
+      old_size, null_bitmap_, integers_, values, nulls, count, int64_t{0},
+      &null_cnt, [&](const int64_t* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+          assert(IsValidDecimal64Unscaled(p[i]));
+          if (zone_map != nullptr) {
+            zone_map->Add(Value::Numeric(Decimal64ToNumeric(p[i], scale)));
+          }
+        }
+      });
+  if (null_cnt < count) {
+    decimal_has_value_ = true;
+  }
+  if (zone_map != nullptr) {
+    zone_map->AddNulls(null_cnt);
+  }
+}
+
+void ColumnVector::AppendDecimal128Batch(uint8_t scale,
+                                         const Decimal128Bits* values,
+                                         const uint8_t* nulls, size_t count,
+                                         ZoneMap* zone_map) {
+  if (count == 0 || values == nullptr) {
+    return;
+  }
+  CHECK_MSG(scale <= Numeric128::kMaxScale,
+            "AppendDecimal128Batch scale out of range");
+  const bool can_pack = scale <= Numeric128::kMaxNumericScale &&
+                        PrepareTypedBatch(ValueType::kNumeric, false) &&
+                        !decimal_fallback_ &&
+                        (decimal_layout_ == DecimalLayout::kNone ||
+                         decimal_scale_ == scale || !decimal_has_value_);
+  if (!can_pack) {
+    AppendBoxedBatch(this, count, zone_map, [&](size_t i) {
+      if (nulls != nullptr && nulls[i] != 0) {
+        return Value();
+      }
+      assert(IsValidDecimal128Bits(values[i]));
+      return Value::Numeric(values[i].ToNumeric(scale));
+    });
+    return;
+  }
+  if (decimal_layout_ == DecimalLayout::kNone) {
+    decimal_layout_ = DecimalLayout::kDec128;
+    decimals128_.assign(size_, Decimal128Bits{});
+  } else if (decimal_layout_ == DecimalLayout::kDec64) {
+    WidenDecimal64To128();
+  }
+  decimal_scale_ = scale;
+  const size_t old_size = size_;
+  ResizeBitmapForAppend(count);
+  ReserveGeometric(decimals128_, count);
+  size_t null_cnt = 0;
+  AppendTypedBatchValues(
+      old_size, null_bitmap_, decimals128_, values, nulls, count,
+      Decimal128Bits{}, &null_cnt, [&](const Decimal128Bits* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+          assert(IsValidDecimal128Bits(p[i]));
+          if (zone_map != nullptr) {
+            zone_map->Add(Value::Numeric(p[i].ToNumeric(scale)));
+          }
+        }
+      });
+  if (null_cnt < count) {
+    decimal_has_value_ = true;
+  }
+  if (zone_map != nullptr) {
+    zone_map->AddNulls(null_cnt);
   }
 }
 
@@ -1300,9 +1550,26 @@ void ColumnVector::SetConstant(const Value& value, size_t count) {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
-    case ValueType::kNumeric:
       nested_.push_back(value);
       break;
+    case ValueType::kNumeric: {
+      const Numeric128 n = value.AsNumeric();
+      int64_t v64 = 0;
+      if (n.Scale() > Numeric128::kMaxNumericScale) {
+        decimal_fallback_ = true;
+        nested_.push_back(value);
+      } else if (FitsDecimal64(n, &v64)) {
+        decimal_layout_ = DecimalLayout::kDec64;
+        decimal_scale_ = n.Scale();
+        integers_.push_back(v64);
+      } else {
+        decimal_layout_ = DecimalLayout::kDec128;
+        decimal_scale_ = n.Scale();
+        decimals128_.push_back(Decimal128Bits::FromNumeric(n));
+      }
+      decimal_has_value_ = true;
+      break;
+    }
     case ValueType::kNull:
       const_is_null_ = true;
       break;
@@ -1330,9 +1597,16 @@ void ColumnVector::MaterializeConstant() const {
     } else if (type_ == ValueType::kVarChar || type_ == ValueType::kBytes) {
       string_slices_.assign(size_, StringSlice{});
       strings_materialized_ = false;
-    } else if (type_ == ValueType::kArray || type_ == ValueType::kStruct ||
-               type_ == ValueType::kNumeric) {
+    } else if (type_ == ValueType::kArray || type_ == ValueType::kStruct) {
       nested_.assign(size_, Value{});
+    } else if (type_ == ValueType::kNumeric) {
+      if (decimal_layout_ == DecimalLayout::kDec64) {
+        integers_.assign(size_, 0);
+      } else if (decimal_layout_ == DecimalLayout::kDec128) {
+        decimals128_.assign(size_, Decimal128Bits{});
+      } else if (decimal_fallback_) {
+        nested_.assign(size_, Value{});
+      }
     }
     return;
   }
@@ -1358,10 +1632,23 @@ void ColumnVector::MaterializeConstant() const {
       break;
     }
     case ValueType::kArray:
-    case ValueType::kStruct:
-    case ValueType::kNumeric: {
+    case ValueType::kStruct: {
       const Value v = nested_.empty() ? Value{} : nested_[0];
       nested_.assign(size_, v);
+      break;
+    }
+    case ValueType::kNumeric: {
+      if (decimal_layout_ == DecimalLayout::kDec64) {
+        const int64_t v = integers_.empty() ? 0 : integers_[0];
+        integers_.assign(size_, v);
+      } else if (decimal_layout_ == DecimalLayout::kDec128) {
+        const Decimal128Bits v =
+            decimals128_.empty() ? Decimal128Bits{} : decimals128_[0];
+        decimals128_.assign(size_, v);
+      } else {
+        const Value v = nested_.empty() ? Value{} : nested_[0];
+        nested_.assign(size_, v);
+      }
       break;
     }
     case ValueType::kNull:
@@ -1374,6 +1661,8 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
   UnifiedVectorFormat uvf;
   uvf.type = type_;
   uvf.is_unsigned = unsigned_;
+  uvf.decimal_layout = decimal_layout_;
+  uvf.decimal_scale = decimal_scale_;
   uvf.source = this;
   uvf.generation = generation_;
   if (chunk != nullptr && chunk->HasSelection()) {
@@ -1384,6 +1673,7 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
     uvf.const_is_null = const_is_null_;
     uvf.ints = integers_.data();
     uvf.doubles = doubles_.data();
+    uvf.decimals128 = decimals128_.data();
     uvf.strings = string_slices_.data();
     return uvf;
   }
@@ -1400,6 +1690,7 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
   uvf.format = VectorFormat::kFlat;
   uvf.ints = integers_.data();
   uvf.doubles = doubles_.data();
+  uvf.decimals128 = decimals128_.data();
   uvf.strings = string_slices_.data();
   return uvf;
 }
@@ -1414,9 +1705,14 @@ void ColumnVector::Reset() {
   collation_ = Collation::kNone;
   observed_collation_ = false;
   mixed_collation_ = false;
+  decimal_layout_ = DecimalLayout::kNone;
+  decimal_scale_ = kUnspecifiedDecimalScale;
+  decimal_fallback_ = false;
+  decimal_has_value_ = false;
   null_bitmap_.clear();
   integers_.clear();
   doubles_.clear();
+  decimals128_.clear();
   string_slices_.clear();
   if (string_arena_) {
     if (string_arena_.use_count() == 1) {
@@ -1436,8 +1732,9 @@ void ColumnVector::Reset() {
 
 void ColumnVector::Reserve(size_t capacity) {
   null_bitmap_.reserve((capacity + 63) / 64);
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
-                  nested_, [capacity](auto& vec) { vec.reserve(capacity); });
+  VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
+                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  [capacity](auto& vec) { vec.reserve(capacity); });
 }
 
 void ColumnVector::ReserveAdditional(size_t extra) {
@@ -1453,8 +1750,8 @@ void ColumnVector::ReserveAdditional(size_t extra) {
   if (need_words > null_bitmap_.size()) {
     ReserveGeometric(null_bitmap_, need_words - null_bitmap_.size());
   }
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
-                  nested_,
+  VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
+                  integers_, doubles_, decimals128_, string_slices_, nested_,
                   [extra](auto& vec) { ReserveGeometric(vec, extra); });
 }
 
@@ -1488,8 +1785,9 @@ void ColumnVector::AppendDefault() {
     PushRecycledEmptyString();
     return;
   }
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
-                  nested_, [](auto& vec) { vec.emplace_back(); });
+  VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
+                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  [](auto& vec) { vec.emplace_back(); });
 }
 
 void ColumnVector::MaterializeInferredStorage() {
@@ -1497,8 +1795,9 @@ void ColumnVector::MaterializeInferredStorage() {
       (type_ == ValueType::kVarChar || type_ == ValueType::kBytes)) {
     strings_materialized_ = false;
   }
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
-                  nested_, [this](auto& vec) { vec.resize(size_); });
+  VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
+                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  [this](auto& vec) { vec.resize(size_); });
 }
 
 Value ColumnVector::ValueAt(size_t index) const {
@@ -1532,8 +1831,9 @@ Value ColumnVector::ValueAt(size_t index) const {
     }
     case ValueType::kArray:
     case ValueType::kStruct:
-    case ValueType::kNumeric:
       return nested_[idx];
+    case ValueType::kNumeric:
+      return Value::Numeric(NumericAt(index));
     case ValueType::kNull:
       return {};
   }
@@ -1638,6 +1938,16 @@ void DataChunk::Initialize(const Schema& schema, size_t capacity) {
         }
       },
       capacity, /*schema_fixed=*/true, /*rebind_on_first=*/false);
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    uint8_t scale = kUnspecifiedDecimalScale;
+    const DecimalLayout dl = DeclaredDecimalLayout(schema.GetColumn(i), &scale);
+    if (dl != DecimalLayout::kNone) {
+      columns_[i].SetDecimalHint(dl, scale);
+      if (capacity > 0) {
+        columns_[i].Reserve(capacity);
+      }
+    }
+  }
 }
 
 void DataChunk::Initialize(const std::vector<ValueType>& types,

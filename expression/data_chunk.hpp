@@ -20,6 +20,7 @@
 #include "expression/zone_map.hpp"
 #include "page/row_position.hpp"
 #include "type/collation.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -205,6 +206,108 @@ enum class VectorFormat : uint8_t {
   kDict8 = 2,
 };
 
+// Physical storage layout for non-heterogeneous ValueType::kNumeric columns.
+// Logical ValueType::kNumeric stays a single tag; mixed-scale columns and
+// BIGNUMERIC values (scale > Numeric128::kMaxNumericScale) fall back to
+// ColumnVector::nested_ (kNone) to preserve exact per-row Numeric128::Scale().
+enum class DecimalLayout : uint8_t {
+  kNone = 0,
+  kDec64 = 1,   // Uniform scale <= 9, |unscaled| < 10^18 (integers_, 8B/row).
+  kDec128 = 2,  // Uniform scale <= 9, |unscaled| < 10^38 (decimals128_, 16B).
+};
+
+inline constexpr uint8_t kUnspecifiedDecimalScale = 0xFFU;
+inline constexpr uint8_t kDecimal64MaxPrecision = 18;
+inline constexpr int64_t kDecimal64MaxUnscaled = 999'999'999'999'999'999LL;
+inline constexpr int64_t kDecimal64MinUnscaled = -999'999'999'999'999'999LL;
+
+struct alignas(16) Decimal128Bits {
+  uint64_t lo{0};
+  int64_t hi{0};
+
+  [[nodiscard]] constexpr bool operator==(
+      const Decimal128Bits& o) const noexcept = default;
+
+  [[nodiscard]] static constexpr Decimal128Bits FromInt64(int64_t v) noexcept {
+    return {static_cast<uint64_t>(v), v < 0 ? int64_t{-1} : int64_t{0}};
+  }
+  [[nodiscard]] static constexpr Decimal128Bits FromNumeric(
+      const Numeric128& n) noexcept {
+    return {n.RawLo(), n.RawHi()};
+  }
+  [[nodiscard]] constexpr Numeric128 ToNumeric(uint8_t scale) const noexcept {
+    return Numeric128::FromRaw(hi, lo, scale);
+  }
+};
+static_assert(sizeof(Decimal128Bits) == 16);
+static_assert(alignof(Decimal128Bits) == 16);
+static_assert(std::is_standard_layout_v<Decimal128Bits>);
+static_assert(std::is_trivially_copyable_v<Decimal128Bits>);
+static_assert(offsetof(Decimal128Bits, lo) == 0);
+static_assert(offsetof(Decimal128Bits, hi) == 8);
+static_assert(std::has_unique_object_representations_v<Decimal128Bits>);
+
+[[nodiscard]] constexpr bool IsValidDecimal64Unscaled(int64_t v) noexcept {
+  return v >= kDecimal64MinUnscaled && v <= kDecimal64MaxUnscaled;
+}
+
+[[nodiscard]] constexpr bool IsValidDecimal128Bits(Decimal128Bits b) noexcept {
+  // Exact check for |((hi << 64) | lo)| < 10^38 without UB on INT128_MIN.
+  constexpr uint64_t kBoundHi = 0x4b3b4ca85a86c47aULL;
+  constexpr uint64_t kBoundLo = 0x098a224000000000ULL;
+  auto mag_hi = static_cast<uint64_t>(b.hi);
+  uint64_t mag_lo = b.lo;
+  if (b.hi < 0) {
+    mag_lo = ~mag_lo + 1ULL;
+    mag_hi = ~mag_hi + (mag_lo == 0 ? 1ULL : 0ULL);
+  }
+  return mag_hi < kBoundHi || (mag_hi == kBoundHi && mag_lo < kBoundLo);
+}
+
+[[nodiscard]] constexpr bool FitsDecimal64(int64_t hi, uint64_t lo,
+                                           int64_t* out = nullptr) noexcept {
+  if (hi == 0 && lo <= static_cast<uint64_t>(kDecimal64MaxUnscaled)) {
+    if (out != nullptr) *out = static_cast<int64_t>(lo);
+    return true;
+  }
+  if (hi == -1 && lo >= static_cast<uint64_t>(kDecimal64MinUnscaled)) {
+    if (out != nullptr) *out = static_cast<int64_t>(lo);
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool FitsDecimal64(const Numeric128& n,
+                                           int64_t* out = nullptr) noexcept {
+  return FitsDecimal64(n.RawHi(), n.RawLo(), out);
+}
+
+[[nodiscard]] constexpr Numeric128 Decimal64ToNumeric(int64_t v,
+                                                      uint8_t scale) noexcept {
+  return Numeric128::FromRaw(v < 0 ? int64_t{-1} : int64_t{0},
+                             static_cast<uint64_t>(v), scale);
+}
+
+// Returns the declared uniform-scale DecimalLayout for a schema Column, or
+// kNone when unspecified, non-NUMERIC, or BIGNUMERIC.
+[[nodiscard]] inline DecimalLayout DeclaredDecimalLayout(
+    const Column& col, uint8_t* scale_out = nullptr) noexcept {
+  if (col.Type() != ValueType::kNumeric ||
+      col.GetDeclaredNumericKind() != DeclaredNumericKind::kNumeric ||
+      !col.HasNumericScale()) {
+    return DecimalLayout::kNone;
+  }
+  const uint8_t p = col.NumericPrecision();
+  const uint8_t s = col.NumericScale();
+  if (p < 1 || p > Numeric128::kMaxPrecision ||
+      s > Numeric128::kMaxNumericScale || s > p) {
+    return DecimalLayout::kNone;
+  }
+  if (scale_out != nullptr) *scale_out = s;
+  return p <= kDecimal64MaxPrecision ? DecimalLayout::kDec64
+                                     : DecimalLayout::kDec128;
+}
+
 // Unified read-only view over Flat, Constant, and Dict8 ColumnVectors
 // (optionally combined with a DataChunk's SelectionVector).
 struct UnifiedVectorFormat {
@@ -212,11 +315,14 @@ struct UnifiedVectorFormat {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
   bool const_is_null{false};
+  DecimalLayout decimal_layout{DecimalLayout::kNone};
+  uint8_t decimal_scale{kUnspecifiedDecimalScale};
   RowMapping rows;
   const uint64_t* null_bitmap{nullptr};
   size_t null_words{0};
   const int64_t* ints{nullptr};
   const double* doubles{nullptr};
+  const Decimal128Bits* decimals128{nullptr};
   const StringSlice* strings{nullptr};
   const uint8_t* dict_codes{nullptr};
   const std::vector<std::string>* dict_entries{nullptr};
@@ -255,6 +361,8 @@ struct UnifiedVectorFormat {
     return doubles[RowIndex(logical_row)];
   }
 
+  [[nodiscard]] Numeric128 NumericAt(size_t logical_row) const noexcept;
+
   [[nodiscard]] std::string_view StringViewAt(
       size_t logical_row) const noexcept {
     const size_t idx = RowIndex(logical_row);
@@ -291,6 +399,12 @@ class ColumnVector {
                       ZoneMap* zone_map = nullptr);
   void AppendDoubleBatch(const double* values, const uint8_t* nulls,
                          size_t count, ZoneMap* zone_map = nullptr);
+  void AppendDecimal64Batch(uint8_t scale, const int64_t* values,
+                            const uint8_t* nulls, size_t count,
+                            ZoneMap* zone_map = nullptr);
+  void AppendDecimal128Batch(uint8_t scale, const Decimal128Bits* values,
+                             const uint8_t* nulls, size_t count,
+                             ZoneMap* zone_map = nullptr);
   void AppendStringViewBatch(const std::string_view* values,
                              const uint8_t* nulls, size_t count,
                              ZoneMap* zone_map = nullptr);
@@ -306,6 +420,7 @@ class ColumnVector {
   [[nodiscard]] size_t BufferBytes() const noexcept {
     return integers_.size() * sizeof(int64_t) +
            doubles_.size() * sizeof(double) +
+           decimals128_.size() * sizeof(Decimal128Bits) +
            string_slices_.size() * sizeof(StringSlice) + dict_codes_.size() +
            nested_.size() * sizeof(Value) +
            null_bitmap_.size() * sizeof(uint64_t);
@@ -340,6 +455,47 @@ class ColumnVector {
       MaterializeConstant();
     }
     return doubles_;
+  }
+  [[nodiscard]] const std::vector<Decimal128Bits>& Decimal128Data() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
+    return decimals128_;
+  }
+  [[nodiscard]] DecimalLayout GetDecimalLayout() const noexcept {
+    return decimal_layout_;
+  }
+  [[nodiscard]] uint8_t DecimalScale() const noexcept { return decimal_scale_; }
+  // Pre-selects a packed decimal layout on an empty kNumeric column (e.g. from
+  // a declared NUMERIC(p, s) schema column) before Reserve()/Append().
+  void SetDecimalHint(DecimalLayout layout, uint8_t scale) noexcept {
+    if (size_ != 0 || heterogeneous_ || type_ != ValueType::kNumeric) {
+      return;
+    }
+    if ((layout != DecimalLayout::kDec64 && layout != DecimalLayout::kDec128) ||
+        scale > Numeric128::kMaxNumericScale) {
+      return;
+    }
+    decimal_layout_ = layout;
+    decimal_scale_ = scale;
+    decimal_fallback_ = false;
+    decimal_has_value_ = false;
+  }
+  // Thread-safe non-mutating read of a non-NULL cell from a non-heterogeneous
+  // kNumeric column (never expands a constant vector or populates nested_).
+  [[nodiscard]] Numeric128 NumericAt(size_t index) const noexcept {
+    assert(index < size_ && "ColumnVector::NumericAt out of range");
+    assert(!IsNull(index) && "ColumnVector::NumericAt on NULL cell");
+    assert(!heterogeneous_ && type_ == ValueType::kNumeric);
+    const size_t idx = is_constant_ ? 0 : index;
+    if (decimal_layout_ == DecimalLayout::kDec64) {
+      return Decimal64ToNumeric(integers_[idx], decimal_scale_);
+    }
+    if (decimal_layout_ == DecimalLayout::kDec128) {
+      return decimals128_[idx].ToNumeric(decimal_scale_);
+    }
+    assert(idx < nested_.size() && nested_[idx].IsNumeric());
+    return nested_[idx].AsNumeric();
   }
   [[nodiscard]] const std::vector<std::string>& StringData() const {
     if (is_constant_) {
@@ -421,6 +577,11 @@ class ColumnVector {
     std::vector<uint64_t>().swap(null_bitmap_);
     std::vector<int64_t>().swap(integers_);
     std::vector<double>().swap(doubles_);
+    std::vector<Decimal128Bits>().swap(decimals128_);
+    decimal_layout_ = DecimalLayout::kNone;
+    decimal_scale_ = kUnspecifiedDecimalScale;
+    decimal_fallback_ = false;
+    decimal_has_value_ = false;
     std::vector<StringSlice>().swap(string_slices_);
     string_arena_.reset();
     std::vector<std::shared_ptr<const StringArena>>().swap(retained_arenas_);
@@ -478,6 +639,9 @@ class ColumnVector {
   void PushRecycledEmptyString();
   void RetainArenasFrom(const ColumnVector& source);
   void AppendDefault();
+  void AppendNumeric(const Numeric128& n);
+  void WidenDecimal64To128();
+  void DemoteDecimalToNested();
   void EnsureNullBit(size_t index, bool is_null);
   void MaterializeInferredStorage();
   void MaterializeDictStrings() const;
@@ -491,12 +655,17 @@ class ColumnVector {
   Collation collation_{Collation::kNone};
   bool observed_collation_{false};
   bool mixed_collation_{false};
+  DecimalLayout decimal_layout_{DecimalLayout::kNone};
+  uint8_t decimal_scale_{kUnspecifiedDecimalScale};
+  bool decimal_fallback_{false};
+  bool decimal_has_value_{false};
   size_t size_{0};
   mutable bool is_constant_{false};
   bool const_is_null_{false};
   mutable std::vector<uint64_t> null_bitmap_;
   mutable std::vector<int64_t> integers_;
   mutable std::vector<double> doubles_;
+  mutable std::vector<Decimal128Bits> decimals128_;
   mutable std::vector<StringSlice> string_slices_;
   mutable std::shared_ptr<StringArena> string_arena_;
   mutable std::vector<std::shared_ptr<const StringArena>> retained_arenas_;
@@ -511,6 +680,18 @@ class ColumnVector {
 
 inline bool UnifiedVectorFormat::IsValid() const noexcept {
   return source != nullptr && source->Generation() == generation;
+}
+
+inline Numeric128 UnifiedVectorFormat::NumericAt(
+    size_t logical_row) const noexcept {
+  const size_t idx = RowIndex(logical_row);
+  if (decimal_layout == DecimalLayout::kDec64) {
+    return Decimal64ToNumeric(ints[idx], decimal_scale);
+  }
+  if (decimal_layout == DecimalLayout::kDec128) {
+    return decimals128[idx].ToNumeric(decimal_scale);
+  }
+  return source->NumericAt(idx);
 }
 
 // A fixed-schema, column-oriented batch. Row positions travel with the batch

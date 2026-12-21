@@ -2,6 +2,7 @@
 #include "expression/data_chunk.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,6 +36,7 @@
 #include "gtest/gtest.h"
 #include "table/lstable_bridge.hpp"
 #include "type/column.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -2074,6 +2077,387 @@ TEST(DataChunkTest, StringSliceZeroPaddingAndEqualsAcrossLengths) {
   for (const StringSlice& s : dict_col.StringSlices()) {
     EXPECT_TRUE(s.IsZeroPadded());
   }
+}
+
+TEST(DataChunkTest, Decimal64And128PhysicalStorageAndBoundaries) {
+  auto expect_exact = [](const Numeric128& actual, const Numeric128& expected) {
+    EXPECT_EQ(actual.RawHi(), expected.RawHi());
+    EXPECT_EQ(actual.RawLo(), expected.RawLo());
+    EXPECT_EQ(actual.Scale(), expected.Scale());
+  };
+
+  EXPECT_TRUE(IsValidDecimal64Unscaled(0));
+  EXPECT_TRUE(IsValidDecimal64Unscaled(kDecimal64MaxUnscaled));
+  EXPECT_TRUE(IsValidDecimal64Unscaled(kDecimal64MinUnscaled));
+  EXPECT_FALSE(IsValidDecimal64Unscaled(kDecimal64MaxUnscaled + 1));
+  EXPECT_FALSE(IsValidDecimal64Unscaled(kDecimal64MinUnscaled - 1));
+  EXPECT_FALSE(IsValidDecimal64Unscaled(std::numeric_limits<int64_t>::max()));
+  EXPECT_FALSE(IsValidDecimal64Unscaled(std::numeric_limits<int64_t>::min()));
+
+  constexpr uint64_t kPow38Hi = 0x4b3b4ca85a86c47aULL;
+  constexpr uint64_t kPow38Lo = 0x098a224000000000ULL;
+  const Decimal128Bits max_d128{kPow38Lo - 1ULL,
+                                static_cast<int64_t>(kPow38Hi)};
+  const Decimal128Bits min_d128{~(kPow38Lo - 1ULL) + 1ULL,
+                                static_cast<int64_t>(~kPow38Hi)};
+  const Decimal128Bits over_pos{kPow38Lo, static_cast<int64_t>(kPow38Hi)};
+  const Decimal128Bits over_neg{~kPow38Lo + 1ULL,
+                                static_cast<int64_t>(~kPow38Hi)};
+  EXPECT_TRUE(IsValidDecimal128Bits({0, 0}));
+  EXPECT_TRUE(IsValidDecimal128Bits(max_d128));
+  EXPECT_TRUE(IsValidDecimal128Bits(min_d128));
+  EXPECT_FALSE(IsValidDecimal128Bits(over_pos));
+  EXPECT_FALSE(IsValidDecimal128Bits(over_neg));
+  EXPECT_FALSE(IsValidDecimal128Bits({0, std::numeric_limits<int64_t>::min()}));
+  EXPECT_FALSE(IsValidDecimal128Bits({std::numeric_limits<uint64_t>::max(),
+                                      std::numeric_limits<int64_t>::max()}));
+
+  const Numeric128 zero_s2 = Numeric128::Zero(2);
+  const Numeric128 max64_s2 = Decimal64ToNumeric(kDecimal64MaxUnscaled, 2);
+  const Numeric128 min64_s2 = Decimal64ToNumeric(kDecimal64MinUnscaled, 2);
+  const Numeric128 over64_s2 = Numeric128::FromRaw(
+      0, static_cast<uint64_t>(kDecimal64MaxUnscaled) + 1, 2);
+  const Numeric128 under64_s2 = Numeric128::FromRaw(
+      -1, static_cast<uint64_t>(kDecimal64MinUnscaled) - 1, 2);
+  const Numeric128 max128_s2 = max_d128.ToNumeric(2);
+  const Numeric128 min128_s2 = min_d128.ToNumeric(2);
+  const Numeric128 mixed_s1 = Decimal64ToNumeric(15, 1);
+
+  int64_t fitted = 0;
+  EXPECT_TRUE(FitsDecimal64(max64_s2, &fitted));
+  EXPECT_EQ(fitted, kDecimal64MaxUnscaled);
+  EXPECT_TRUE(FitsDecimal64(min64_s2, &fitted));
+  EXPECT_EQ(fitted, kDecimal64MinUnscaled);
+  EXPECT_FALSE(FitsDecimal64(over64_s2));
+  EXPECT_FALSE(FitsDecimal64(under64_s2));
+
+  ColumnVector col(ValueType::kNumeric, 16);
+  EXPECT_EQ(col.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(col.DecimalScale(), kUnspecifiedDecimalScale);
+  EXPECT_EQ(col.BufferBytes(), 0U);
+  EXPECT_EQ(col.NestedData().capacity(), 0U);
+
+  col.Append(Value{});
+  col.AppendNullBatch(2);
+  EXPECT_EQ(col.Size(), 3U);
+  EXPECT_EQ(col.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_TRUE(col.NestedData().empty());
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_TRUE(col.IsNull(i));
+    EXPECT_TRUE(col.ValueAt(i).IsNull());
+  }
+
+  col.Append(Value::Numeric(zero_s2));
+  col.Append(Value::Numeric(max64_s2));
+  col.Append(Value::Numeric(min64_s2));
+  EXPECT_EQ(col.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(col.DecimalScale(), 2U);
+  EXPECT_TRUE(col.NestedData().empty());
+  EXPECT_TRUE(col.Decimal128Data().empty());
+  EXPECT_EQ(col.IntegerData().size(), 6U);
+  EXPECT_EQ(col.BufferBytes(), 6U * sizeof(int64_t) + sizeof(uint64_t));
+  {
+    const UnifiedVectorFormat uvf = col.ToUnifiedFormat();
+    EXPECT_EQ(uvf.decimal_layout, DecimalLayout::kDec64);
+    EXPECT_EQ(uvf.decimal_scale, 2U);
+    ASSERT_NE(uvf.ints, nullptr);
+    EXPECT_TRUE(uvf.IsNull(0));
+    expect_exact(uvf.NumericAt(3), zero_s2);
+    expect_exact(uvf.NumericAt(4), max64_s2);
+    expect_exact(uvf.NumericAt(5), min64_s2);
+  }
+
+  col.Append(Value::Numeric(over64_s2));
+  EXPECT_EQ(col.GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(col.DecimalScale(), 2U);
+  EXPECT_EQ(col.IntegerData().capacity(), 0U);
+  EXPECT_TRUE(col.NestedData().empty());
+  EXPECT_EQ(col.Decimal128Data().size(), 7U);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(col.Decimal128Data().data()) % 16U, 0U);
+  EXPECT_EQ(col.BufferBytes(), 7U * sizeof(Decimal128Bits) + sizeof(uint64_t));
+
+  col.Append(Value::Numeric(under64_s2));
+  col.Append(Value::Numeric(min128_s2));
+  col.Append(Value::Numeric(max128_s2));
+  EXPECT_EQ(col.GetDecimalLayout(), DecimalLayout::kDec128);
+  {
+    const UnifiedVectorFormat uvf = col.ToUnifiedFormat();
+    EXPECT_EQ(uvf.decimal_layout, DecimalLayout::kDec128);
+    EXPECT_EQ(uvf.decimal_scale, 2U);
+    ASSERT_NE(uvf.decimals128, nullptr);
+    expect_exact(uvf.NumericAt(4), max64_s2);
+    expect_exact(uvf.NumericAt(5), min64_s2);
+    expect_exact(uvf.NumericAt(6), over64_s2);
+    expect_exact(uvf.NumericAt(7), under64_s2);
+    expect_exact(uvf.NumericAt(8), min128_s2);
+    expect_exact(uvf.NumericAt(9), max128_s2);
+  }
+
+  col.Append(Value::Numeric(mixed_s1));
+  EXPECT_EQ(col.Type(), ValueType::kNumeric);
+  EXPECT_FALSE(col.IsHeterogeneous());
+  EXPECT_EQ(col.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(col.DecimalScale(), kUnspecifiedDecimalScale);
+  EXPECT_EQ(col.IntegerData().capacity(), 0U);
+  EXPECT_EQ(col.Decimal128Data().capacity(), 0U);
+  EXPECT_EQ(col.NestedData().size(), 11U);
+  EXPECT_TRUE(col.IsNull(0));
+  EXPECT_TRUE(col.IsNull(2));
+  expect_exact(col.ValueAt(3).AsNumeric(), zero_s2);
+  expect_exact(col.ValueAt(4).AsNumeric(), max64_s2);
+  expect_exact(col.ValueAt(9).AsNumeric(), max128_s2);
+  expect_exact(col.ValueAt(10).AsNumeric(), mixed_s1);
+
+  ColumnVector big(ValueType::kNumeric, 4);
+  big.Append(Value{});
+  const Numeric128 s10 = Decimal64ToNumeric(123, 10);
+  const Numeric128 s38 = Decimal64ToNumeric(-7, 38);
+  big.Append(Value::Numeric(s10));
+  big.Append(Value::Numeric(s38));
+  EXPECT_EQ(big.Type(), ValueType::kNumeric);
+  EXPECT_FALSE(big.IsHeterogeneous());
+  EXPECT_EQ(big.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(big.NestedData().size(), 3U);
+  EXPECT_TRUE(big.IsNull(0));
+  expect_exact(big.NumericAt(1), s10);
+  expect_exact(big.NumericAt(2), s38);
+
+  ColumnVector big_after_d64(ValueType::kNumeric, 4);
+  big_after_d64.Append(Value::Numeric(max64_s2));
+  EXPECT_EQ(big_after_d64.GetDecimalLayout(), DecimalLayout::kDec64);
+  big_after_d64.Append(Value::Numeric(s10));
+  EXPECT_EQ(big_after_d64.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_FALSE(big_after_d64.IsHeterogeneous());
+  expect_exact(big_after_d64.NumericAt(0), max64_s2);
+  expect_exact(big_after_d64.NumericAt(1), s10);
+
+  for (const Numeric128& seed : {max64_s2, max128_s2}) {
+    ColumnVector het(ValueType::kNumeric, 4);
+    het.SetAllowHeterogeneous(true);
+    het.Append(Value::Numeric(seed));
+    het.Append(Value(int64_t{42}));
+    EXPECT_TRUE(het.IsHeterogeneous());
+    EXPECT_EQ(het.GetDecimalLayout(), DecimalLayout::kNone);
+    EXPECT_EQ(het.DecimalScale(), kUnspecifiedDecimalScale);
+    expect_exact(het.ValueAt(0).AsNumeric(), seed);
+    EXPECT_EQ(het.ValueAt(1), Value(int64_t{42}));
+  }
+
+  ColumnVector reset_col(ValueType::kNumeric, 4);
+  reset_col.Append(Value::Numeric(max128_s2));
+  EXPECT_EQ(reset_col.GetDecimalLayout(), DecimalLayout::kDec128);
+  reset_col.Reset();
+  EXPECT_EQ(reset_col.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(reset_col.DecimalScale(), kUnspecifiedDecimalScale);
+  EXPECT_EQ(reset_col.BufferBytes(), 0U);
+  ASSERT_TRUE(reset_col.RebindEmptyType(ValueType::kInt64, false));
+  EXPECT_EQ(reset_col.Decimal128Data().capacity(), 0U);
+}
+
+TEST(DataChunkTest, DecimalSchemaHintsConstantsSliceGatherAndBatchAppend) {
+  auto make_num_col = [](const char* name, DeclaredNumericKind kind, uint8_t p,
+                         uint8_t s) {
+    Column c(name, ValueType::kNumeric);
+    c.SetDeclaredNumericKind(kind);
+    c.SetNumericParameters(p, s);
+    return c;
+  };
+  const Schema schema(
+      "t", {make_num_col("d15_2", DeclaredNumericKind::kNumeric, 15, 2),
+            make_num_col("d18_9", DeclaredNumericKind::kNumeric, 18, 9),
+            make_num_col("d19_4", DeclaredNumericKind::kNumeric, 19, 4),
+            make_num_col("d38_9", DeclaredNumericKind::kNumeric, 38, 9),
+            make_num_col("bn", DeclaredNumericKind::kBigNumeric, 38, 12),
+            Column("plain", ValueType::kNumeric)});
+
+  DataChunk hinted(schema, 32);
+  EXPECT_EQ(hinted.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(hinted.ColumnAt(0).DecimalScale(), 2U);
+  EXPECT_GE(hinted.ColumnAt(0).IntegerData().capacity(), 32U);
+  EXPECT_EQ(hinted.ColumnAt(0).NestedData().capacity(), 0U);
+  EXPECT_EQ(hinted.ColumnAt(1).GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(hinted.ColumnAt(1).DecimalScale(), 9U);
+  EXPECT_EQ(hinted.ColumnAt(2).GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(hinted.ColumnAt(2).DecimalScale(), 4U);
+  EXPECT_GE(hinted.ColumnAt(2).Decimal128Data().capacity(), 32U);
+  EXPECT_EQ(hinted.ColumnAt(2).NestedData().capacity(), 0U);
+  EXPECT_EQ(hinted.ColumnAt(3).GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(hinted.ColumnAt(3).DecimalScale(), 9U);
+  EXPECT_EQ(hinted.ColumnAt(4).GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(hinted.ColumnAt(5).GetDecimalLayout(), DecimalLayout::kNone);
+
+  // Hinted column with allow_heterogeneous=false rebinds scale while all-NULL,
+  // then safely demotes to nested_ on a later mixed scale.
+  ColumnVector& c0 = hinted.ColumnAt(0);
+  c0.Append(Value{});
+  c0.Append(Value::Numeric(Decimal64ToNumeric(5, 0)));
+  EXPECT_EQ(c0.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(c0.DecimalScale(), 0U);
+  c0.Append(Value::Numeric(Decimal64ToNumeric(125, 2)));
+  EXPECT_EQ(c0.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_FALSE(c0.IsHeterogeneous());
+  EXPECT_TRUE(hinted.HasLayout(schema));
+  EXPECT_EQ(c0.NumericAt(1).Scale(), 0U);
+  EXPECT_EQ(c0.NumericAt(2).Scale(), 2U);
+
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, wide_s2,
+                        Numeric128::Parse("12345678901234567890.25", 38, 2));
+  const Numeric128 small_s2 = Decimal64ToNumeric(-425, 2);
+  const Numeric128 big_s12 = Decimal64ToNumeric(99, 12);
+
+  for (const auto& [val, want_layout, want_bytes] :
+       std::array<std::tuple<Numeric128, DecimalLayout, size_t>, 3>{
+           {{small_s2, DecimalLayout::kDec64, sizeof(int64_t)},
+            {wide_s2, DecimalLayout::kDec128, sizeof(Decimal128Bits)},
+            {big_s12, DecimalLayout::kNone, sizeof(Value)}}}) {
+    ColumnVector cv(ValueType::kNumeric, 0);
+    cv.SetConstant(Value::Numeric(val), 10);
+    EXPECT_TRUE(cv.IsConstant());
+    EXPECT_EQ(cv.GetDecimalLayout(), want_layout);
+    EXPECT_EQ(cv.BufferBytes(), want_bytes);
+    const UnifiedVectorFormat uvf = cv.ToUnifiedFormat();
+    EXPECT_EQ(uvf.format, VectorFormat::kConstant);
+    EXPECT_EQ(uvf.decimal_layout, want_layout);
+    EXPECT_EQ(uvf.NumericAt(7), val);
+    EXPECT_EQ(cv.NumericAt(9).Scale(), val.Scale());
+    EXPECT_TRUE(cv.IsConstant());
+    cv.MaterializeConstant();
+    EXPECT_FALSE(cv.IsConstant());
+    EXPECT_EQ(cv.BufferBytes(), 10U * want_bytes);
+    EXPECT_EQ(cv.ValueAt(9).AsNumeric(), val);
+    EXPECT_EQ(cv.ValueAt(9).AsNumeric().Scale(), val.Scale());
+  }
+
+  ColumnVector empty_const(ValueType::kNumeric, 0);
+  empty_const.SetConstant(Value::Numeric(small_s2), 0);
+  EXPECT_EQ(empty_const.Size(), 0U);
+  EXPECT_EQ(empty_const.Type(), ValueType::kNumeric);
+  EXPECT_EQ(empty_const.GetDecimalLayout(), DecimalLayout::kNone);
+
+  ColumnVector src64(ValueType::kNumeric, 4);
+  const int64_t raw64[] = {100, 0, -250, 999};
+  const uint8_t nulls64[] = {0, 1, 0, 0};
+  ZoneMap zm64;
+  src64.AppendDecimal64Batch(2, raw64, nulls64, 4, &zm64);
+  EXPECT_EQ(src64.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(zm64.NullCount(), 1U);
+  EXPECT_EQ(zm64.ValueCount(), 3U);
+
+  ColumnVector inferred(ValueType::kNull, 0);
+  inferred.AppendNullBatch(2);
+  inferred.AppendSlice(src64, 1, 3);
+  EXPECT_EQ(inferred.Type(), ValueType::kNumeric);
+  EXPECT_EQ(inferred.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(inferred.DecimalScale(), 2U);
+  EXPECT_TRUE(inferred.IsNull(0));
+  EXPECT_TRUE(inferred.IsNull(2));
+  EXPECT_EQ(inferred.NumericAt(3), Decimal64ToNumeric(-250, 2));
+  EXPECT_EQ(inferred.NumericAt(4), Decimal64ToNumeric(999, 2));
+
+  ColumnVector all_null_num(ValueType::kNumeric, 0);
+  all_null_num.AppendNullBatch(2);
+  inferred.AppendRange(all_null_num);
+  EXPECT_EQ(inferred.Size(), 7U);
+  EXPECT_EQ(inferred.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_TRUE(inferred.IsNull(5));
+  EXPECT_TRUE(inferred.IsNull(6));
+
+  const uint32_t sel[] = {3, kNullRowIndex, 0, 1};
+  ColumnVector gathered(ValueType::kNumeric, 4);
+  gathered.AppendGatherFrom(src64, sel, 4);
+  EXPECT_EQ(gathered.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(gathered.NumericAt(0), Decimal64ToNumeric(999, 2));
+  EXPECT_TRUE(gathered.IsNull(1));
+  EXPECT_EQ(gathered.NumericAt(2), Decimal64ToNumeric(100, 2));
+  EXPECT_TRUE(gathered.IsNull(3));
+
+  // Self-append and kDec64 -> kDec128 batch widening + mixed-scale demotion.
+  gathered.AppendSlice(gathered, 0, 2);
+  EXPECT_EQ(gathered.Size(), 6U);
+  EXPECT_EQ(gathered.NumericAt(4), Decimal64ToNumeric(999, 2));
+  EXPECT_TRUE(gathered.IsNull(5));
+
+  const Decimal128Bits raw128[] = {Decimal128Bits::FromNumeric(wide_s2), {}};
+  const uint8_t nulls128[] = {0, 1};
+  ZoneMap zm128;
+  gathered.AppendDecimal128Batch(2, raw128, nulls128, 2, &zm128);
+  EXPECT_EQ(gathered.GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(gathered.DecimalScale(), 2U);
+  EXPECT_EQ(gathered.NumericAt(6), wide_s2);
+  EXPECT_TRUE(gathered.IsNull(7));
+  EXPECT_EQ(zm128.ValueCount(), 1U);
+  EXPECT_EQ(zm128.NullCount(), 1U);
+
+  ColumnVector src_s3(ValueType::kNumeric, 2);
+  src_s3.Append(Value::Numeric(Decimal64ToNumeric(7, 3)));
+  ColumnVector mixed(ValueType::kNumeric, 4);
+  mixed.AppendSlice(src64, 0, 1);
+  mixed.AppendRange(src_s3);
+  EXPECT_EQ(mixed.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(mixed.NumericAt(0).Scale(), 2U);
+  EXPECT_EQ(mixed.NumericAt(1).Scale(), 3U);
+
+  // Concurrent read-only access on const packed ColumnVector never mutates it.
+  const ColumnVector& ro = gathered;
+  std::atomic<size_t> mismatches{0};
+  ASSERT_EQ(
+      RunParallelTasks(8,
+                       [&](size_t) {
+                         const UnifiedVectorFormat uvf = ro.ToUnifiedFormat();
+                         if (uvf.NumericAt(0) != Decimal64ToNumeric(999, 2) ||
+                             ro.NumericAt(6) != wide_s2 || !ro.IsNull(1) ||
+                             !ro.NestedData().empty()) {
+                           mismatches.fetch_add(1, std::memory_order_relaxed);
+                         }
+                       }),
+      Status::kSuccess);
+  EXPECT_EQ(mismatches.load(), 0U);
+  EXPECT_TRUE(ro.NestedData().empty());
+}
+
+TEST(DataChunkTest, JsonValuePromotesToHeterogeneousAndRejectsBindStageInputs) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("t.s"), BinaryOperation::kEquals, ColumnValueExp("t.s"));
+  const auto item = LambProjectionStage::Match(0, expr, schema);
+  ASSERT_TRUE(item.has_value());
+
+  const Value json_val = Value("{\"a\":1}").WithJson();
+  ASSERT_TRUE(json_val.IsJson());
+
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode);
+    ColumnVector col(ValueType::kVarChar, 4);
+    if (mode == 0) {
+      col.Append(json_val);
+    } else if (mode == 1) {
+      col.Append(Value("plain"));
+      col.Append(json_val);
+    } else {
+      col.SetConstant(json_val, 2);
+    }
+    EXPECT_TRUE(col.IsHeterogeneous());
+    EXPECT_TRUE(col.ValueAt(mode == 1 ? 1 : 0).IsJson());
+    EXPECT_EQ(col.ColumnCollation(), Collation::kNone);
+
+    const size_t rows = col.Size();
+    std::vector<ColumnVector> cols;
+    cols.push_back(std::move(col));
+    DataChunk chunk;
+    chunk.AdoptColumns(std::move(cols), rows);
+    std::vector<LambScalar::Input> views;
+    EXPECT_FALSE(BindStageInputs(chunk, *item, views));
+  }
+
+  ColumnVector ci_col(ValueType::kVarChar, 2);
+  ci_col.Append(Value("abc").WithCollation(
+      static_cast<uint8_t>(Collation::kCaseInsensitive)));
+  EXPECT_FALSE(ci_col.IsHeterogeneous());
+  EXPECT_EQ(ci_col.ColumnCollation(), Collation::kCaseInsensitive);
+  EXPECT_FALSE(ci_col.HasMixedCollation());
+  ci_col.Append(Value("def"));
+  EXPECT_TRUE(ci_col.IsHeterogeneous());
+  EXPECT_TRUE(ci_col.HasMixedCollation());
 }
 
 }  // namespace tinylamb
