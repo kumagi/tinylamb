@@ -2708,8 +2708,7 @@ TEST(PipelineP3bTest, DisjunctiveCrossJoinSkewSetOpAndWindowEdgeCoverage) {
 
   SqlEngine eng(*db);
 
-  // 1. Disjunctive OR join (hits
-  // OocCrossJoinProbeSource::NextDisjunctiveBatch).
+  // 1. Disjunctive OR LEFT JOIN (lowered via OocLazyCrossJoinSource).
   {
     TestKnobsGuard guard(0, false);
     TransactionContext ro = db->BeginReadOnlyContext();

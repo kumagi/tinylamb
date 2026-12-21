@@ -2039,15 +2039,11 @@ class
     bool matched{false};
     uint64_t matches{0};
   };
-  struct DisjunctiveJoinIndex;
+  void ResetProbeState(PipelineContext* ctx);
   [[nodiscard]] Status InitRightState(PipelineContext* ctx);
   Status FillNextLeftBlock(PipelineContext* ctx);
-  [[nodiscard]] StatusOr<bool> NextDisjunctiveBatch(PipelineContext* ctx,
-                                                    DataChunk* out,
-                                                    size_t max_rows);
   std::shared_ptr<OocCrossJoinContext> cross_ctx_;
   OocSetOpInputStream left_;
-  std::unique_ptr<DisjunctiveJoinIndex> disj_index_;
   bool left_eof_{false};
   DataChunk in_left_chunk_;
   size_t in_left_idx_{0};

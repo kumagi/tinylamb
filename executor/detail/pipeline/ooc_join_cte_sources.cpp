@@ -7,7 +7,6 @@
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/disjunctive_join_branches.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
@@ -2086,46 +2085,26 @@ void OocCrossJoinBuildSink::DumpExplain(std::ostream& out, int indent) const {
                   cross_ctx_->right_ops_explain_refs);
 }
 
-struct OocCrossJoinProbeSource::DisjunctiveJoinIndex {
-  std::vector<Row> right_rows;
-  std::vector<relational_detail::DisjunctiveBranchBuckets> buckets;
-  BatchCache mem_guard;
-  Row combined_scratch;
-  Row null_right;
-  bool has_cur_left{false};
-  Row cur_left_row;
-  RowPosition cur_left_pos;
-  bool cur_left_matched{false};
-  size_t branch_idx{0};
-  bool probe_initialized{false};
-  bool linear_fallback{false};
-  std::span<const uint32_t> candidates;
-  size_t cand_idx{0};
-
-  static void ResetProbeState(OocCrossJoinProbeSource& s,
-                              PipelineContext* ctx) {
-    s.disj_index_.reset();
-    s.parallel_workers_.clear();
-    s.parallel_serial_fallback_ = s.left_eof_ = s.right_cached_ =
-        s.scanning_right_ = s.right_pass_at_start_ =
-            s.flushing_left_unmatched_ = s.flushing_right_unmatched_ =
-                s.right_outer_done_ = false;
-    s.in_left_chunk_.Reset();
-    s.cur_right_chunk_.Reset();
-    s.in_left_idx_ = s.right_cache_chunk_idx_ = s.left_block_charged_bytes_ =
-        s.cur_right_row_idx_ = s.left_scan_idx_ = s.left_flush_idx_ =
-            s.spilled_right_resets_ = 0;
-    s.cur_right_global_idx_ = s.right_flush_global_idx_ = 0;
-    s.left_block_.clear();
-    ReleaseBitsetBudget(&s.right_matched_bits_, &s.right_bits_charged_bytes_,
-                        &s.grant_cache_);
-    ReleaseCacheBytes(s.grant_cache_, s.right_cache_bytes_);
-    s.right_cache_.clear();
-    ResetGrantCache(ctx, s.consumer_guard_, s.grant_cache_,
-                    ComputeOocGrantRefillBytes(
-                        std::max<size_t>(1, ctx->OperatorBudgetBytes())));
-  }
-};
+void OocCrossJoinProbeSource::ResetProbeState(PipelineContext* ctx) {
+  parallel_workers_.clear();
+  parallel_serial_fallback_ = left_eof_ = right_cached_ = scanning_right_ =
+      right_pass_at_start_ = flushing_left_unmatched_ =
+          flushing_right_unmatched_ = right_outer_done_ = false;
+  in_left_chunk_.Reset();
+  cur_right_chunk_.Reset();
+  in_left_idx_ = right_cache_chunk_idx_ = left_block_charged_bytes_ =
+      cur_right_row_idx_ = left_scan_idx_ = left_flush_idx_ =
+          spilled_right_resets_ = 0;
+  cur_right_global_idx_ = right_flush_global_idx_ = 0;
+  left_block_.clear();
+  ReleaseBitsetBudget(&right_matched_bits_, &right_bits_charged_bytes_,
+                      &grant_cache_);
+  ReleaseCacheBytes(grant_cache_, right_cache_bytes_);
+  right_cache_.clear();
+  ResetGrantCache(ctx, consumer_guard_, grant_cache_,
+                  ComputeOocGrantRefillBytes(
+                      std::max<size_t>(1, ctx->OperatorBudgetBytes())));
+}
 
 OocCrossJoinProbeSource::OocCrossJoinProbeSource(
     std::shared_ptr<OocCrossJoinContext> cross_ctx,
@@ -2194,62 +2173,8 @@ Status OocCrossJoinProbeSource::InitRightState(PipelineContext* ctx) {
 Status OocCrossJoinProbeSource::Open(PipelineContext* ctx) {
   return RunExceptionSafe(
       [&]() -> Status {
-        DisjunctiveJoinIndex::ResetProbeState(*this, ctx);
+        ResetProbeState(ctx);
         RETURN_IF_FAIL(OpenStream(ctx, left_));
-        auto& rs = *cross_ctx_->right_store;
-        if ((cross_ctx_->kind != JoinKind::kInner &&
-             cross_ctx_->kind != JoinKind::kLeftOuter) ||
-            rs.Spilled() || rs.Empty() ||
-            rs.RowCount() > std::numeric_limits<uint32_t>::max() ||
-            AlwaysSpill()) {
-          return InitRightState(ctx);
-        }
-        auto specs = relational_detail::ExtractDisjunctiveJoinBranches(
-            cross_ctx_->residual, cross_ctx_->left_schema,
-            cross_ctx_->right_schema, cross_ctx_->combined_schema);
-        if (!specs.has_value()) {
-          return InitRightState(ctx);
-        }
-        const size_t rcount = rs.RowCount();
-        const size_t est =
-            rs.InMemoryBytes() +
-            (rcount * (sizeof(Row) + specs->size() * size_t{48}));
-        BatchCache guard(&ctx->grant, 4096);
-        if (!guard.Reserve(est)) {
-          return InitRightState(ctx);
-        }
-        // Lean proof: lean/TinylambOpt/Execution/OuterOrBranches.lean
-        //   (outer_or_branches_sound)
-        auto idx = std::make_unique<DisjunctiveJoinIndex>();
-        idx->mem_guard = std::move(guard);
-        idx->null_right = NullRow(cross_ctx_->right_width);
-        idx->right_rows.reserve(rcount);
-        idx->buckets.reserve(specs->size());
-        for (auto& spec : *specs) {
-          idx->buckets.emplace_back(std::move(spec)).Reserve(rcount);
-        }
-        RETURN_IF_FAIL(rs.ResetCursor());
-        DataChunk rchunk;
-        bool build_ok = true;
-        while (build_ok) {
-          RETURN_IF_FAIL(CheckOocCancel(ctx));
-          ASSIGN_OR_RETURN(bool, got, rs.NextChunk(&rchunk));
-          if (!got) {
-            break;
-          }
-          for (size_t i = 0; i < rchunk.Size() && build_ok; ++i) {
-            const auto r_id = static_cast<uint32_t>(idx->right_rows.size());
-            idx->right_rows.push_back(rchunk.RowAt(i));
-            build_ok = std::ranges::all_of(idx->buckets, [&](auto& b) {
-              return b.AddRightRow(r_id, idx->right_rows.back());
-            });
-          }
-        }
-        RETURN_IF_FAIL(rs.ResetCursor());
-        if (build_ok) {
-          disj_index_ = std::move(idx);
-          return Status::kSuccess;
-        }
         return InitRightState(ctx);
       },
       "cross join probe source open failed unexpectedly");
@@ -2278,7 +2203,7 @@ Status OocCrossJoinProbeSource::OpenParallel(PipelineContext* ctx,
   }
   return RunExceptionSafe(
       [&]() -> Status {
-        DisjunctiveJoinIndex::ResetProbeState(*this, ctx);
+        ResetProbeState(ctx);
         RETURN_IF_FAIL(InitRightState(ctx));
         if (!right_cached_ && !cross_ctx_->right_store->Empty()) {
           parallel_serial_fallback_ = true;
@@ -2430,89 +2355,9 @@ Status OocCrossJoinProbeSource::FillNextLeftBlock(PipelineContext* ctx) {
       StatusCode::kMemoryLimitExceeded, "cross join left block is too large");
 }
 
-StatusOr<bool> OocCrossJoinProbeSource::NextDisjunctiveBatch(
-    PipelineContext* ctx, DataChunk* out, size_t max_rows) {
-  DisjunctiveJoinIndex& idx = *disj_index_;
-  out->Reset(cross_ctx_->output_schema, max_rows);
-  size_t evals = 0;
-  while (out->Size() < max_rows) {
-    RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
-    if (!idx.has_cur_left) {
-      ASSIGN_OR_RETURN(
-          bool, ok,
-          EnsureChunkRow(ctx, left_.source.get(), left_.operators,
-                         &in_left_chunk_, &in_left_idx_, &left_eof_));
-      if (!ok) {
-        disj_index_.reset();
-        break;
-      }
-      idx.cur_left_row = in_left_chunk_.RowAt(in_left_idx_);
-      idx.cur_left_pos = in_left_chunk_.PositionAt(in_left_idx_++);
-      idx.has_cur_left = true;
-      idx.cur_left_matched = idx.probe_initialized = false;
-      idx.branch_idx = 0;
-    }
-    if (idx.branch_idx >= idx.buckets.size()) {
-      if (!idx.cur_left_matched && cross_ctx_->kind == JoinKind::kLeftOuter) {
-        out->Append(idx.cur_left_row + idx.null_right, idx.cur_left_pos);
-      }
-      idx.has_cur_left = false;
-      continue;
-    }
-    if (!idx.probe_initialized) {
-      idx.cand_idx = 0;
-      idx.candidates = {};
-      idx.linear_fallback =
-          !idx.buckets[idx.branch_idx].Probe(idx.cur_left_row, &idx.candidates);
-      idx.probe_initialized = true;
-    }
-    const size_t total =
-        idx.linear_fallback ? idx.right_rows.size() : idx.candidates.size();
-    if (idx.cand_idx >= total) {
-      ++idx.branch_idx;
-      idx.probe_initialized = false;
-      continue;
-    }
-    const uint32_t r_idx = idx.linear_fallback
-                               ? static_cast<uint32_t>(idx.cand_idx)
-                               : idx.candidates[idx.cand_idx];
-    ++idx.cand_idx;
-    const Row& rr = idx.right_rows[r_idx];
-    auto& cv = idx.combined_scratch.values_;
-    cv.clear();
-    cv.reserve(idx.cur_left_row.values_.size() + rr.values_.size());
-    cv.insert(cv.end(), idx.cur_left_row.values_.begin(),
-              idx.cur_left_row.values_.end());
-    cv.insert(cv.end(), rr.values_.begin(), rr.values_.end());
-    auto eval_branch = [&](size_t b) -> StatusOr<bool> {
-      ASSIGN_OR_RETURN(Value, v,
-                       idx.buckets[b].Spec().expr->TryEvaluate(
-                           idx.combined_scratch, cross_ctx_->combined_schema));
-      return !v.IsNull() && v.Truthy();
-    };
-    ASSIGN_OR_RETURN(bool, hit, eval_branch(idx.branch_idx));
-    if (!hit) {
-      continue;
-    }
-    bool prior = false;
-    for (size_t j = 0; j < idx.branch_idx && !prior; ++j) {
-      ASSIGN_OR_RETURN(bool, p, eval_branch(j));
-      prior = p;
-    }
-    if (!prior) {
-      idx.cur_left_matched = true;
-      out->Append(idx.combined_scratch, idx.cur_left_pos);
-    }
-  }
-  return !out->Empty();
-}
-
 StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
                                                   DataChunk* out,
                                                   size_t max_rows) {
-  if (disj_index_ != nullptr) {
-    return NextDisjunctiveBatch(ctx, out, max_rows);
-  }
   const JoinKind kind = cross_ctx_->kind;
   const bool left_outer = kind == JoinKind::kLeftOuter ||
                           kind == JoinKind::kFullOuter ||
