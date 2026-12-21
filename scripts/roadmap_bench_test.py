@@ -222,6 +222,102 @@ class OutputParsersTest(unittest.TestCase):
         self.assertAlmostEqual(rows[0]["jit_ms"], 2.0)
         self.assertAlmostEqual(rows[0]["vs_raw"], 5.0)
 
+    def test_tpch_std_is_opt_in_and_parses_output(self):
+        self.assertIn("tpch_std", rb.ALL_LANES)
+        self.assertNotIn("tpch_std", rb.DEFAULT_LANES)
+
+        sample = (
+            "benchmark=tinylamb_tpch\n"
+            "variant=standard\n"
+            "load_seconds.total=2.5\n"
+            "analyze_seconds=0.4\n"
+            "TPCH_PROFILE Q19 10.0 ms rows=1 Pipeline(root)\n"
+            "  Child(scan)\n"
+            "TPCH_PROFILE Q21 40.0 ms rows=3 Pipeline(root)\n"
+            "TPCH_SLOWEST_FIRST\n"
+            "Q21 40.0 ms rows=3\n"
+            "Q19 10.0 ms rows=1\n"
+        )
+
+        parsed = rb.parse_tpch_output(sample)
+
+        self.assertEqual(parsed["variant"], "standard")
+        self.assertTrue(parsed["complete"])
+        self.assertAlmostEqual(parsed["load_seconds"], 2.5)
+        self.assertAlmostEqual(parsed["analyze_seconds"], 0.4)
+        self.assertAlmostEqual(parsed["total_s"], 0.05)
+        self.assertAlmostEqual(parsed["geomean_ms"], 20.0)
+        self.assertEqual(parsed["rows"], {"Q19": 1, "Q21": 3})
+
+    def test_tpch_std_lane_passes_flag_and_validates_runs(self):
+        ok_out = (
+            "variant=standard\n"
+            "load_seconds.total=0.1\n"
+            "TPCH_PROFILE Q19 5.0 ms rows=1\n"
+            "TPCH_SLOWEST_FIRST\n"
+        )
+        ok_res = dict(stdout=ok_out, stderr="", timed_out=False, returncode=0,
+                      wall_ms=10, peak_rss_mib=12)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(rb, "run_process_measured", return_value=ok_res) as run_mock:
+            lane = rb.run_tpch_std_lane(
+                Path("tinylamb_tpch_benchmark"), Path(tmp),
+                scale_factor=0.01, threads_list=[1], data_dir=None, dbgen=None,
+                only_query=19, timeout_s=5.0,
+            )
+
+            self.assertEqual(lane["status"], "ok")
+            cmd = run_mock.call_args.args[0]
+            self.assertIn("--standard-tpch", cmd)
+            self.assertIn("--query", cmd)
+            self.assertIn("19", cmd)
+            md = rb.format_run_markdown({"lanes": {"tpch_std": lane}})
+            self.assertIn("Standard TPC-H Scaling", md)
+
+        for stdout, timeout, code, only_q in [
+            (ok_out, True, -9, 19),
+            (ok_out, False, 1, 19),
+            (ok_out.replace("variant=standard\n", ""), False, 0, 19),
+            (ok_out.replace("TPCH_SLOWEST_FIRST\n", ""), False, 0, 19),
+            (ok_out, False, 0, None),
+        ]:
+            bad_res = dict(stdout=stdout, stderr="boom", timed_out=timeout,
+                           returncode=code, wall_ms=10, peak_rss_mib=12)
+            with self.subTest(timeout=timeout, code=code, only_q=only_q), \
+                    tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(rb, "run_process_measured", return_value=bad_res):
+                bad = rb.run_tpch_std_lane(
+                    Path("tinylamb_tpch_benchmark"), Path(tmp),
+                    scale_factor=0.01, threads_list=[1], data_dir=None, dbgen=None,
+                    only_query=only_q, timeout_s=5.0,
+                )
+                self.assertEqual(bad["status"], "validation_error")
+                self.assertFalse(bad["by_threads"]["1"]["complete"])
+
+    def test_tpch_std_compare_and_missing_binary_skip(self):
+        def report(rows, sf=1.0):
+            parsed = rb.parse_tpch_output(
+                f"variant=standard\nTPCH_PROFILE Q21 8.0 ms rows={rows}\nTPCH_SLOWEST_FIRST\n"
+            )
+            return {"lanes": {"tpch_std": {"scale_factor": sf, "by_threads": {"1": parsed}}}}
+
+        same = rb.compare_reports(report(4), report(4))
+        diff_rows = rb.compare_reports(report(4), report(5))
+        diff_sf = rb.compare_reports(report(4, 1.0), report(4, 0.01))
+
+        self.assertEqual(same["lanes"]["tpch_std"]["1"]["sum_ratio"], 1.0)
+        self.assertIn("Standard TPC-H", rb.format_compare_markdown(same))
+        self.assertIn("row counts differ", rb.format_compare_markdown(diff_rows))
+        self.assertIn("error", diff_sf["lanes"]["tpch_std"]["1"])
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(rb, "_git_info", return_value={"commit": "t", "branch": "t", "dirty": False}):
+            out = Path(tmp) / "out.json"
+            rc = rb.main(["run", "--build-dir", tmp, "--lanes", "tpch_std", "--out", str(out)])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out.read_text())
+            self.assertEqual(rep["lanes"]["tpch_std"]["status"], "skipped")
+
 
 class ComparisonAndCliTest(_StubGitInfoMixin, unittest.TestCase):
     def test_compare_timing_maps_geomean_median_winrate_and_drop_best_1(self):

@@ -48,7 +48,7 @@ DEFAULT_THREADS = (1, 4, 8, 16, 32)
 DEFAULT_OOC_BUDGETS = ("512M", "1G")
 DEFAULT_OOC_SPILL_BUDGETS = ("32M/8M", "64M/8M")
 DEFAULT_OOC_SPILL_QUICK_BUDGETS = ("8M/1M", "16M/2M")
-ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc", "jit")
+ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpch_std", "tpcc", "jit")
 DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc")
 
 _SIZE_UNITS = {
@@ -721,6 +721,59 @@ def parse_tpcds_output(stdout: str) -> dict[str, Any]:
         "exec_ms": exec_ms,
         "rows": rows,
         "errors": errors,
+    }
+
+
+def parse_tpch_output(stdout: str) -> dict[str, Any]:
+    """Parse stdout from tinylamb_tpch_benchmark."""
+    load_s = None
+    analyze_s = None
+    variant = "default"
+    has_summary = False
+    per_q: dict[str, float | None] = {}
+    rows: dict[str, int] = {}
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("variant="):
+            variant = line.split("=", 1)[1]
+            continue
+        if line.startswith("load_seconds.total="):
+            load_s = float(line.split("=", 1)[1])
+            continue
+        if line.startswith("analyze_seconds="):
+            analyze_s = float(line.split("=", 1)[1])
+            continue
+        if line == "TPCH_SLOWEST_FIRST":
+            has_summary = True
+            continue
+        m_ok = re.match(
+            r"^TPCH_PROFILE\s+(Q\d+)\s+([0-9.eE+-]+)\s+ms\s+rows=(\d+)(?:\s|$)",
+            line,
+        )
+        if m_ok:
+            q = m_ok.group(1)
+            per_q[q] = float(m_ok.group(2))
+            rows[q] = int(m_ok.group(3))
+
+    valid = [v for v in per_q.values() if v is not None and v > 0 and math.isfinite(v)]
+    total_q = len(per_q)
+    complete = has_summary and total_q > 0 and len(valid) == total_q and len(rows) == total_q
+    partial_total_s = math.fsum(valid) / 1000.0 if valid else 0.0
+    return {
+        "variant": variant,
+        "load_seconds": load_s,
+        "analyze_seconds": analyze_s,
+        "has_summary": has_summary,
+        "ok": len(valid),
+        "total_q": total_q,
+        "complete": complete,
+        "total_s": partial_total_s if complete else None,
+        "partial_total_s": partial_total_s,
+        "geomean_ms": math.exp(statistics.fmean(math.log(v) for v in valid)) if valid else None,
+        "median_ms": statistics.median(valid) if valid else None,
+        "per_q_ms": per_q,
+        "rows": rows,
     }
 
 
@@ -1968,6 +2021,90 @@ def run_tpcds_lane(
     }
 
 
+def run_tpch_std_lane(
+    tpch_bin: Path,
+    work_dir: Path,
+    *,
+    scale_factor: float,
+    threads_list: Sequence[int],
+    data_dir: Path | None,
+    dbgen: Path | None,
+    only_query: int | None,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Run opt-in standard TPC-H lane (tinylamb_tpch_benchmark --standard-tpch)."""
+    cpus = available_cpus()
+    shared_data_dir = data_dir if data_dir is not None else (work_dir / "tpch_std_data")
+    expected = {f"Q{only_query}"} if only_query is not None else {f"Q{i}" for i in range(1, 23)}
+    by_threads: dict[str, Any] = {}
+    ref_rows: dict[str, int] | None = None
+    validation_errors: list[str] = []
+
+    for t in threads_list:
+        db_path = work_dir / f"tpch_std_{t}t"
+        cmd = [
+            str(tpch_bin),
+            str(db_path),
+            "--scale-factor",
+            str(scale_factor),
+            "--data-dir",
+            str(shared_data_dir),
+            "--standard-tpch",
+            "--force",
+        ]
+        if dbgen is not None:
+            cmd.extend(["--dbgen", str(dbgen)])
+        if only_query is not None:
+            cmd.extend(["--query", str(only_query)])
+        r = run_process_measured(cmd, cpus=cpus[:t], timeout_s=timeout_s)
+        parsed = parse_tpch_output(r["stdout"])
+        parsed["threads"] = t
+        parsed["returncode"] = r["returncode"]
+        parsed["timed_out"] = r["timed_out"]
+        parsed["wall_ms"] = r["wall_ms"]
+        parsed["peak_rss_mib"] = r["peak_rss_mib"]
+        issues: list[str] = []
+        if r["timed_out"]:
+            issues.append(f"timeout after {timeout_s}s")
+        if r["returncode"]:
+            issues.append(f"exit code {r['returncode']}")
+        if parsed["variant"] != "standard":
+            issues.append(f"expected variant=standard, got {parsed['variant']!r}")
+        if not parsed["complete"]:
+            issues.append(f"incomplete output (summary={parsed['has_summary']}, ok={parsed['ok']})")
+        rows = parsed["rows"]
+        if expected != rows.keys():
+            issues.append(
+                f"missing={sorted(expected - rows.keys())} unexpected={sorted(rows.keys() - expected)}"
+            )
+        if ref_rows is not None:
+            for q in sorted(rows.keys() & ref_rows.keys()):
+                if ref_rows[q] != rows[q]:
+                    issues.append(f"{q} row count {rows[q]} != {ref_rows[q]}")
+        if issues:
+            parsed["complete"] = False
+            parsed["total_s"] = None
+            parsed["stderr_tail"] = r["stderr"][-4096:]
+            validation_errors.extend(f"{t}T {issue}" for issue in issues)
+        elif ref_rows is None:
+            ref_rows = rows
+        by_threads[str(t)] = parsed
+        for sidecar in work_dir.glob(f"tpch_std_{t}t*"):
+            if sidecar.is_dir():
+                shutil.rmtree(sidecar, ignore_errors=True)
+            else:
+                sidecar.unlink(missing_ok=True)
+
+    return {
+        "status": "ok" if not validation_errors else "validation_error",
+        "scale_factor": scale_factor,
+        "query_filter": only_query,
+        "threads": list(threads_list),
+        "by_threads": by_threads,
+        "validation_errors": validation_errors,
+    }
+
+
 def run_tpcc_lane(
     tpcc_bin: Path,
     work_dir: Path,
@@ -2282,6 +2419,22 @@ def format_run_markdown(report: Mapping[str, Any]) -> str:
             )
         lines.append("")
 
+    tpch_std = lanes.get("tpch_std")
+    if tpch_std and tpch_std.get("status") in ("ok", "validation_error"):
+        lines.append(f"## Standard TPC-H Scaling (SF={tpch_std.get('scale_factor')}, --standard-tpch)")
+        lines.append("")
+        lines.append("| Threads | OK/Total | Total (s) | Geomean (ms) | Median (ms) | Load (s) | Analyze (s) | Peak RSS (MiB) |")
+        lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for t in tpch_std.get("threads", []):
+            e = tpch_std["by_threads"][str(t)]
+            lines.append(
+                f"| {t}T | {e['ok']}/{e['total_q']} | {_fmt(e.get('total_s'), '.3f')} | "
+                f"{_fmt(e.get('geomean_ms'), '.1f')} | {_fmt(e.get('median_ms'), '.1f')} | "
+                f"{_fmt(e.get('load_seconds'), '.2f')} | {_fmt(e.get('analyze_seconds'), '.2f')} | "
+                f"{_fmt(e.get('peak_rss_mib'), '.1f')} |"
+            )
+        lines.append("")
+
     tpcc = lanes.get("tpcc")
     if tpcc and tpcc.get("status") == "ok":
         lines.append(f"## OLTP TPC-C (W={tpcc.get('warehouses')}, {tpcc.get('measure_seconds')}s)")
@@ -2405,6 +2558,28 @@ def compare_reports(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -
                 else:
                     comparisons[t] = compare_timing_maps(base["per_q_ms"], cand["per_q_ms"])
             diff["lanes"]["tpcds"] = comparisons
+
+    # 3b. tpch_std: compare per shared thread count (opt-in standard TPC-H).
+    if "tpch_std" in base_lanes and "tpch_std" in cand_lanes:
+        b_lane, c_lane = base_lanes["tpch_std"], cand_lanes["tpch_std"]
+        if b_lane.get("by_threads") and c_lane.get("by_threads"):
+            shared_t = sorted(
+                set(b_lane["by_threads"]) & set(c_lane["by_threads"]), key=int
+            )
+            comparisons = {}
+            for t in shared_t:
+                base, cand = b_lane["by_threads"][t], c_lane["by_threads"][t]
+                if any(not run.get("complete") or run.get("timed_out") or run.get("returncode")
+                       for run in (base, cand)):
+                    comparisons[t] = {"error": "incomplete standard TPC-H run"}
+                elif (
+                    base.get("rows") != cand.get("rows")
+                    or b_lane.get("scale_factor") != c_lane.get("scale_factor")
+                ):
+                    comparisons[t] = {"error": "standard TPC-H scale, queries or row counts differ"}
+                else:
+                    comparisons[t] = compare_timing_maps(base["per_q_ms"], cand["per_q_ms"])
+            diff["lanes"]["tpch_std"] = comparisons
 
     # 4. tpcc: higher TPS is better -> ratio = candidate_tps / baseline_tps.
     if "tpcc" in base_lanes and "tpcc" in cand_lanes:
@@ -2543,6 +2718,12 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
             {f"{k}T": v for k, v in lanes["tpcds"].items()},
             "Threads",
         )
+    if "tpch_std" in lanes:
+        _emit_latency_table(
+            "Standard TPC-H (--standard-tpch)",
+            {f"{k}T": v for k, v in lanes["tpch_std"].items()},
+            "Threads",
+        )
     if "tpcc" in lanes:
         lines.append("## OLTP TPC-C")
         lines.append("")
@@ -2601,6 +2782,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         warmup = args.warmup if args.warmup is not None else 1
         tpcds_scale = args.tpcds_scale if args.tpcds_scale is not None else 1
         tpcds_runs = args.tpcds_runs if args.tpcds_runs is not None else 1
+        tpch_scale = args.tpch_scale if args.tpch_scale is not None else 0.01
         tpcc_seconds = args.tpcc_seconds if args.tpcc_seconds is not None else 3
         tpcc_warmup = args.tpcc_warmup if args.tpcc_warmup is not None else 1
         default_tpcc_clients = [1, min(4, avail)]
@@ -2613,6 +2795,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         warmup = args.warmup if args.warmup is not None else 1
         tpcds_scale = args.tpcds_scale if args.tpcds_scale is not None else 1
         tpcds_runs = args.tpcds_runs if args.tpcds_runs is not None else 2
+        tpch_scale = args.tpch_scale if args.tpch_scale is not None else 1.0
         tpcc_seconds = args.tpcc_seconds if args.tpcc_seconds is not None else 8
         tpcc_warmup = args.tpcc_warmup if args.tpcc_warmup is not None else 2
         default_tpcc_clients = [1, 4, 8, 16]
@@ -2637,6 +2820,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "tinylamb": build_dir / "tinylamb",
         "tpcds_compare": build_dir / "tinylamb_tpcds_compare",
         "tpcds": build_dir / "tinylamb_tpcds_benchmark",
+        "tpch": build_dir / "tinylamb_tpch_benchmark",
         "tpcc": build_dir / "tinylamb_tpcc_benchmark",
         "ooc_measure": build_dir / "tinylamb_ooc_baseline_measure",
         "jit": build_dir / "tinylamb_expression_jit_benchmark",
@@ -2765,6 +2949,24 @@ def cmd_run(args: argparse.Namespace) -> int:
                     timeout_s=args.timeout,
                 )
 
+        if "tpch_std" in lanes_requested:
+            if not bins["tpch"].is_file():
+                msg = f"binary not found: {bins['tpch']} (build with --target tinylamb_tpch_benchmark)"
+                if args.require_all:
+                    raise FileNotFoundError(msg)
+                report["lanes"]["tpch_std"] = {"status": "skipped", "reason": msg}
+            else:
+                report["lanes"]["tpch_std"] = run_tpch_std_lane(
+                    bins["tpch"],
+                    work,
+                    scale_factor=tpch_scale,
+                    threads_list=threads_list,
+                    data_dir=args.tpch_data_dir,
+                    dbgen=args.tpch_dbgen,
+                    only_query=args.tpch_query,
+                    timeout_s=args.timeout,
+                )
+
         if "tpcc" in lanes_requested:
             if not bins["tpcc"].is_file():
                 msg = f"binary not found: {bins['tpcc']}"
@@ -2880,6 +3082,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--tpcds-scale", type=int, default=None)
     run_p.add_argument("--tpcds-runs", type=int, default=None)
     run_p.add_argument("--tpcds-queries", default=None, help="Comma-separated TPC-DS query names (e.g. q1,q3,q7)")
+    run_p.add_argument("--tpch-scale", type=float, default=None,
+                       help="Scale factor for opt-in tpch_std lane (default: 1.0, --quick: 0.01)")
+    run_p.add_argument("--tpch-data-dir", type=Path, default=None,
+                       help="Existing/shared DBGEN .tbl directory for tpch_std lane")
+    run_p.add_argument("--tpch-dbgen", type=Path, default=None,
+                       help="Override dbgen executable for tpch_std lane")
+    run_p.add_argument("--tpch-query", type=int, default=None,
+                       help="Run only a single TPC-H query (1..22) in tpch_std lane")
     run_p.add_argument("--tpcc-warehouses", type=int, default=1)
     run_p.add_argument("--tpcc-clients", default=None, help="Comma-separated TPC-C client counts")
     run_p.add_argument("--tpcc-warmup", type=int, default=None)
