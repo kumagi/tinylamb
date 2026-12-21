@@ -181,11 +181,10 @@ bool ConsumeInjectedCountdown(std::atomic<uint64_t>& countdown) noexcept {
 }
 
 template <typename Vec>
-size_t EraseEntryById(std::mutex& mu, Vec& vec, uint64_t id) {
+size_t EraseEntryByIdLocked(Vec& vec, uint64_t id) {
   if (id == 0) {
     return 0;
   }
-  std::scoped_lock lk(mu);
   return std::erase_if(vec, [id](const auto& e) { return e.id == id; });
 }
 
@@ -760,7 +759,8 @@ uint64_t ProcessMemoryBudget::RegisterReclaimHook(ReclaimStage stage,
 }
 
 void ProcessMemoryBudget::UnregisterReclaimHook(uint64_t hook_id) {
-  (void)EraseEntryById(hooks_mu_, reclaim_hooks_, hook_id);
+  std::scoped_lock lk(hooks_mu_);
+  (void)EraseEntryByIdLocked(reclaim_hooks_, hook_id);
 }
 
 uint64_t ProcessMemoryBudget::RegisterReleaseListener(
@@ -773,7 +773,10 @@ uint64_t ProcessMemoryBudget::RegisterReleaseListener(
 }
 
 void ProcessMemoryBudget::UnregisterReleaseListener(uint64_t listener_id) {
-  if (EraseEntryById(hooks_mu_, release_listeners_, listener_id) > 0) {
+  // Publish under the same lock as the mutation. Building a snapshot reads
+  // the live vector and publication must follow mutation order.
+  std::scoped_lock lk(hooks_mu_);
+  if (EraseEntryByIdLocked(release_listeners_, listener_id) > 0) {
     PublishReleaseListenerView();
   }
 }

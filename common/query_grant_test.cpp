@@ -11,6 +11,7 @@
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
+#include "common/scope_exit.hpp"
 
 namespace tinylamb {
 
@@ -147,19 +148,20 @@ TEST(QueryGrantTest, CoordinatorDestroyedWhileReleaseListenersFire) {
       (void)coord.AcquireGrant(0);
     }
   });
-  // Join on every exit path: an ASSERT failure inside the loop returns early,
-  // and destroying a joinable std::thread would std::terminate before gtest
-  // can report the failure.
-  const std::unique_ptr<std::thread, void (*)(std::thread*)> join_churn(
-      &churn, [](std::thread* t) { t->join(); });
-  QueryMemoryCoordinator keeper(&b);
+  const ScopeExit cleanup([&] {
+    stop.store(true, std::memory_order_relaxed);
+    churn.join();
+    b.ResetForTest(0);
+  });
+  // Coordinator listeners run only while an active waiter is registered.
+  ProcessMemoryBudget::ScopedReleaseWait waiter(&b);
   for (int i = 0; i < 20000; ++i) {
+    // Exercise concurrent writers as well as notifications on old views.
+    QueryMemoryCoordinator keeper(&b);
     auto grant = keeper.AcquireGrant(1024, 1024, /*wait_timeout_ms=*/5000);
     ASSERT_TRUE(grant.HasValue()) << "iteration " << i;
     grant.Value().ReleaseGrant();  // runs NotifyReleaseListeners()
   }
-  stop.store(true, std::memory_order_relaxed);
-  b.ResetForTest(0);
 }
 
 TEST(QueryGrantTest, LocalBatchCacheKeepsReservationsRepresentable) {
