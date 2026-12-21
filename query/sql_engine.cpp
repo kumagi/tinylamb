@@ -385,6 +385,198 @@ vector<pair<string, uint64_t>> SnapshotTableStatsEpochs(const Database& db,
   return out;
 }
 
+optional<double> EstimatePspPredicateSelectivity(const TableStatistics& stats,
+                                                 const Schema& sc,
+                                                 const PspPredicateInfo& pred,
+                                                 const Value& param) {
+  if (!stats.IsMeasured() || stats.Rows() == 0 || param.IsNull()) {
+    return nullopt;
+  }
+  if (param.type == VT::kDouble && !std::isfinite(param.value.double_value)) {
+    return nullopt;
+  }
+  const int off = sc.Offset(CN("", pred.column));
+  if (off < 0 || static_cast<size_t>(off) >= stats.Columns()) {
+    return nullopt;
+  }
+  const ColumnStats& cs = stats.Column(static_cast<size_t>(off));
+  if (!cs.IsMeasured()) {
+    return nullopt;
+  }
+  double est = 0.0;
+  switch (pred.op) {
+    case PspPredicateInfo::Op::kEq:
+      est = cs.EstimateEqual(param);
+      break;
+    case PspPredicateInfo::Op::kLt:
+      est = cs.EstimateRange(nullopt, false, param, false);
+      break;
+    case PspPredicateInfo::Op::kLe:
+      est = cs.EstimateRange(nullopt, false, param, true);
+      break;
+    case PspPredicateInfo::Op::kGt:
+      est = cs.EstimateRange(param, false, nullopt, false);
+      break;
+    case PspPredicateInfo::Op::kGe:
+      est = cs.EstimateRange(param, true, nullopt, false);
+      break;
+  }
+  if (!std::isfinite(est) || est < 0.0) {
+    return nullopt;
+  }
+  // Only map 0 to bucket 0 when real MCV/histogram/range stats prove it.
+  if (est == 0.0 && cs.Histogram().empty() && cs.MostCommonValues().empty() &&
+      cs.LowestValues().empty() && cs.HighestValues().empty()) {
+    return nullopt;
+  }
+  return std::clamp(est / static_cast<double>(stats.Rows()), 0.0, 1.0);
+}
+
+optional<uint8_t> ComputePspBucketKey(TxnCtx& ctx,
+                                      const vector<PspPredicateInfo>& preds,
+                                      const vector<Value>& params) {
+  if (preds.empty() || preds.size() > kMaxPspPredicates) {
+    return nullopt;
+  }
+  uint8_t packed = 0;
+  for (size_t i = 0; i < preds.size(); ++i) {
+    const PspPredicateInfo& p = preds[i];
+    if (p.param_index >= params.size()) {
+      return nullopt;
+    }
+    auto tbl_or = ctx.GetTable(p.table);
+    auto st_or = ctx.GetStats(p.table);
+    if (!tbl_or.HasValue() || !tbl_or.Value() || !st_or.HasValue() ||
+        !st_or.Value()) {
+      return nullopt;
+    }
+    const optional<double> sel = EstimatePspPredicateSelectivity(
+        *st_or.Value(), tbl_or.Value()->GetSchema(), p, params[p.param_index]);
+    if (!sel.has_value()) {
+      return nullopt;
+    }
+    packed =
+        static_cast<uint8_t>(packed | (PspSelectivityBucket(*sel) << (2U * i)));
+  }
+  return packed;
+}
+
+vector<PspPredicateInfo> ExtractPspPredicates(const QueryData& query,
+                                              TxnCtx& ctx,
+                                              const vector<Value>& params) {
+  if (!query.where_ || query.from_.empty() || params.empty()) {
+    return {};
+  }
+  struct Cand {
+    PspPredicateInfo info;
+    double sel{1.0};
+  };
+  vector<Cand> cands;
+  for (const Expr& conj : SplitConjuncts(query.where_)) {
+    if (!conj || conj->Type() != TT::kBinaryExp) {
+      continue;
+    }
+    const auto& bin = conj->AsBinaryExpression();
+    if (!bin.Left() || !bin.Right()) {
+      continue;
+    }
+    const Expr* col_e = nullptr;
+    const ParameterSlot* slot = nullptr;
+    bool flipped = false;
+    if (IsCol(bin.Left())) {
+      slot = dynamic_cast<const ParameterSlot*>(bin.Right().get());
+      if (slot != nullptr) {
+        col_e = &bin.Left();
+      }
+    } else if (IsCol(bin.Right())) {
+      slot = dynamic_cast<const ParameterSlot*>(bin.Left().get());
+      if (slot != nullptr) {
+        col_e = &bin.Right();
+        flipped = true;
+      }
+    }
+    if (col_e == nullptr || slot == nullptr || slot->Index() >= params.size()) {
+      continue;
+    }
+    optional<PspPredicateInfo::Op> op;
+    switch (bin.Op()) {
+      case BO::kEquals:
+        op = PspPredicateInfo::Op::kEq;
+        break;
+      case BO::kLessThan:
+        op = flipped ? PspPredicateInfo::Op::kGt : PspPredicateInfo::Op::kLt;
+        break;
+      case BO::kLessThanEquals:
+        op = flipped ? PspPredicateInfo::Op::kGe : PspPredicateInfo::Op::kLe;
+        break;
+      case BO::kGreaterThan:
+        op = flipped ? PspPredicateInfo::Op::kLt : PspPredicateInfo::Op::kGt;
+        break;
+      case BO::kGreaterThanEquals:
+        op = flipped ? PspPredicateInfo::Op::kLe : PspPredicateInfo::Op::kGe;
+        break;
+      default:
+        break;
+    }
+    if (!op.has_value()) {
+      continue;
+    }
+    const CN& cn = AsCol(*col_e);
+    string phys_tbl;
+    bool unique = true;
+    for (const string& rel : query.from_) {
+      const auto ait = query.aliases_.find(rel);
+      const string& phys = ait != query.aliases_.end() ? ait->second : rel;
+      if (!cn.schema.empty() && !EqCi(cn.schema, rel) &&
+          !EqCi(cn.schema, phys)) {
+        continue;
+      }
+      auto tbl_or = ctx.GetTable(phys);
+      if (!tbl_or.HasValue() || !tbl_or.Value()) {
+        continue;
+      }
+      if (tbl_or.Value()->GetSchema().Offset(CN("", cn.name)) >= 0) {
+        if (!phys_tbl.empty()) {
+          unique = false;
+          break;
+        }
+        phys_tbl = AsciiToLower(tbl_or.Value()->GetSchema().Name());
+      }
+    }
+    if (!unique || phys_tbl.empty()) {
+      continue;
+    }
+    auto tbl_or = ctx.GetTable(phys_tbl);
+    auto st_or = ctx.GetStats(phys_tbl);
+    if (!tbl_or.HasValue() || !tbl_or.Value() || !st_or.HasValue() ||
+        !st_or.Value()) {
+      continue;
+    }
+    PspPredicateInfo info{
+        .table = phys_tbl,
+        .column = cn.name,
+        .param_index = slot->Index(),
+        .op = *op,
+    };
+    const optional<double> sel = EstimatePspPredicateSelectivity(
+        *st_or.Value(), tbl_or.Value()->GetSchema(), info,
+        params[slot->Index()]);
+    if (!sel.has_value()) {
+      continue;
+    }
+    cands.push_back(Cand{.info = std::move(info), .sel = *sel});
+  }
+  rg::stable_sort(cands,
+                  [](const Cand& a, const Cand& b) { return a.sel < b.sel; });
+  vector<PspPredicateInfo> out;
+  const size_t keep = std::min(cands.size(), kMaxPspPredicates);
+  out.reserve(keep);
+  for (size_t i = 0; i < keep; ++i) {
+    out.push_back(std::move(cands[i].info));
+  }
+  return out;
+}
+
 void WarnOnUnexpectedOptimizerFailure(const Status& status,
                                       string_view optimizer) {
   if (status.GetCode() != SC::kNotImplemented) {
@@ -12142,7 +12334,44 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (!compiled->parameter_slots.empty()) {
       executor = RetainCompiledPlan(std::move(executor), compiled);
     }
-    StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
+    string store_fp = plan_cache_fingerprint_;
+    if (!dml_fold_applied_ && !exact_only_select_cache && !bounded &&
+        !compiled->parameter_slots.empty() &&
+        !plan_cache_fingerprint_.empty()) {
+      vector<PspPredicateInfo> psp_preds =
+          ExtractPspPredicates(query, ctx, plan_cache_parameters_);
+      if (const optional<uint8_t> psp_bucket =
+              ComputePspBucketKey(ctx, psp_preds, plan_cache_parameters_)) {
+        const PlanMemorySettings mem = PlanMemorySettings::Current();
+        const string meta_key = PlanCacheKeyWithSettings(
+            plan_cache_fingerprint_, compiled->opt_bits, mem);
+        auto& psp_reg = CurrentPspTemplates();
+        psp_reg.SyncIfPlansCleared(CurrentCompiledPlans());
+        PspTemplateMeta* meta = psp_reg.Find(meta_key);
+        if (meta == nullptr || meta->database != database_ ||
+            meta->catalog_instance_id != fill_catalog_id ||
+            meta->schema_epoch != fill_epoch ||
+            meta->table_stats_epochs != fill_stats_epochs) {
+          PspTemplateMeta fresh;
+          fresh.database = database_;
+          fresh.catalog_instance_id = fill_catalog_id;
+          fresh.schema_epoch = fill_epoch;
+          fresh.table_stats_epochs = fill_stats_epochs;
+          fresh.predicates = std::move(psp_preds);
+          meta = &psp_reg.Put(meta_key, std::move(fresh));
+        }
+        if (const optional<uint8_t> evicted =
+                PspTemplateRegistry::TouchVariantAndEvictOverflow(
+                    meta, *psp_bucket)) {
+          ForgetThreadCompiledPlan(
+              PlanCacheKeyWithPspBucket(plan_cache_fingerprint_, *evicted),
+              compiled->opt_bits, mem);
+        }
+        store_fp =
+            PlanCacheKeyWithPspBucket(plan_cache_fingerprint_, *psp_bucket);
+      }
+    }
+    StoreThreadCompiledPlan(store_fp, std::move(compiled));
   }
   return wrap_select_explain(std::move(executor));
 }
@@ -12154,12 +12383,47 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     return nullopt;
   }
   const uint64_t opt_bits = CurrentPlanOptToggleBits();
+  const PlanMemorySettings mem = PlanMemorySettings::Current();
+  string effective_fp = fingerprint;
+  PspTemplateMeta* psp_meta = nullptr;
+  optional<uint8_t> psp_bucket;
+  {
+    auto& psp_reg = CurrentPspTemplates();
+    psp_reg.SyncIfPlansCleared(CurrentCompiledPlans());
+    const string meta_key =
+        PlanCacheKeyWithSettings(fingerprint, opt_bits, mem);
+    psp_meta = psp_reg.Find(meta_key);
+    if (psp_meta != nullptr) {
+      const bool meta_ok =
+          database_ != nullptr && psp_meta->database == database_ &&
+          psp_meta->catalog_instance_id == database_->CatalogInstanceId() &&
+          psp_meta->schema_epoch == database_->SchemaEpoch() &&
+          rg::all_of(psp_meta->table_stats_epochs, [&](const auto& kv) {
+            return database_->TableStatsEpoch(kv.first) == kv.second;
+          });
+      if (!meta_ok) {
+        for (uint8_t b : psp_meta->variant_buckets) {
+          ForgetThreadCompiledPlan(PlanCacheKeyWithPspBucket(fingerprint, b),
+                                   opt_bits, mem);
+        }
+        psp_reg.Erase(meta_key);
+        psp_meta = nullptr;
+        Bump(PlanCacheStats().epoch_invalidations);
+      } else {
+        psp_bucket = ComputePspBucketKey(ctx, psp_meta->predicates, parameters);
+        if (!psp_bucket.has_value()) {
+          return nullopt;
+        }
+        effective_fp = PlanCacheKeyWithPspBucket(fingerprint, *psp_bucket);
+      }
+    }
+  }
   bool from_global_cache = false;
   CompiledPlanPtr compiled = FindThreadCompiledPlan(
-      fingerprint, database_, database_->SchemaEpoch(), opt_bits);
+      effective_fp, database_, database_->SchemaEpoch(), opt_bits, mem);
   if (!compiled) {
     compiled = PreparedPlanCache::Instance().Find(
-        fingerprint, database_, database_->SchemaEpoch(), opt_bits);
+        effective_fp, database_, database_->SchemaEpoch(), opt_bits, mem);
     from_global_cache = (compiled != nullptr);
   }
   if (!compiled ||
@@ -12167,9 +12431,9 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     return nullopt;
   }
   const auto evict = [&] {
-    ForgetThreadCompiledPlan(fingerprint, opt_bits);
+    ForgetThreadCompiledPlan(effective_fp, opt_bits, mem);
     if (from_global_cache) {
-      PreparedPlanCache::Instance().Erase(fingerprint, opt_bits);
+      PreparedPlanCache::Instance().Erase(effective_fp, opt_bits, mem);
     }
   };
   if (compiled->select_shape &&
@@ -12245,7 +12509,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
         return nullopt;
       }
       if (from_global_cache) {
-        RememberThreadCompiledPlan(fingerprint, compiled);
+        RememberThreadCompiledPlan(effective_fp, compiled);
         from_global_cache = false;
       }
       compiled = std::move(exec_compiled);
@@ -12265,8 +12529,35 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
     Bump(PlanCacheStats().parameter_mismatches);
     return nullopt;
   }
+  if (psp_meta != nullptr && psp_bucket.has_value() &&
+      ce_feedback_ != nullptr && compiled->select_shape &&
+      compiled->select_shape->ce_feedback.has_value()) {
+    const auto& fb_spec = *compiled->select_shape->ce_feedback;
+    if (auto fb_key = TryBuildReplayedCeFeedbackKey(fb_spec, ctx, frame,
+                                                    parameters.size())) {
+      if (const auto obs = ce_feedback_->Peek(*fb_key)) {
+        const auto lit = psp_meta->bucket_last_rows.find(*psp_bucket);
+        const double baseline = lit != psp_meta->bucket_last_rows.end()
+                                    ? lit->second
+                                    : fb_spec.estimated_rows;
+        if (ShouldSwitchPspPlan(baseline, obs->observed_rows)) {
+          psp_meta->bucket_last_rows[*psp_bucket] = obs->observed_rows;
+          evict();
+          return nullopt;
+        }
+      }
+    }
+  }
+  if (psp_meta != nullptr && psp_bucket.has_value()) {
+    if (const optional<uint8_t> evicted =
+            PspTemplateRegistry::TouchVariantAndEvictOverflow(psp_meta,
+                                                              *psp_bucket)) {
+      ForgetThreadCompiledPlan(PlanCacheKeyWithPspBucket(fingerprint, *evicted),
+                               opt_bits, mem);
+    }
+  }
   if (from_global_cache) {
-    RememberThreadCompiledPlan(fingerprint, compiled);
+    RememberThreadCompiledPlan(effective_fp, compiled);
   }
   auto finish_replay = [&](Executor exec) {
     Bump(PlanCacheStats().replays);
@@ -12348,7 +12639,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
             }
           }
           return finish_replay(make_shared<TimedSelectReuse>(
-              std::move(out_exec), fingerprint, compiled));
+              std::move(out_exec), effective_fp, compiled));
         });
       case CompiledPlan::Kind::kInsert:
         return replay(ST::kInsert, [&]() -> optional<Executor> {

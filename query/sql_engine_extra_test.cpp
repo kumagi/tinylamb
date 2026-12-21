@@ -5498,4 +5498,82 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(after_ddl.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       PspBucketsSkewedParamsAndHandlesNonFiniteOrUnmeasured) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  struct Cleanup {
+    ~Cleanup() {
+      PreparedPlanCache::Instance().Clear();
+      CurrentCompiledPlans().clear();
+      CurrentPspTemplates().Clear();
+    }
+  } cleanup;
+
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE psp_t (id INT64 PRIMARY KEY, skew INT64, d FLOAT64)");
+  std::string ins = "INSERT INTO psp_t VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) ins += ", ";
+    // skew=1 appears 1 time (0.5% -> bucket 1); skew=2 appears 199 times
+    // (99.5% -> bucket 3).
+    const int sv = (i == 0) ? 1 : 2;
+    ins += "(" + std::to_string(i) + ", " + std::to_string(sv) + ", " +
+           std::to_string(static_cast<double>(i)) + ")";
+  }
+  RunSql(engine_.get(), &setup, ins);
+  RunSql(engine_.get(), &setup, "ANALYZE psp_t");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  TransactionContext ctx = database_->BeginContext();
+  // Selective binding fills bucket 1 (0.5% < 1%).
+  const std::string q_sel = "SELECT id FROM psp_t WHERE skew = 1";
+  const std::string q_broad = "SELECT id FROM psp_t WHERE skew = 2";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_sel).size(), 1U);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 1);
+  // Broad binding computes bucket 3 (99.5% >= 10%) -> misses and fills its own
+  // independent variant instead of anchoring to skew=1's plan!
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_broad).size(), 199U);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 2);
+  // Repeating both replays independently without overwriting either bucket.
+  const uint64_t replays0 = PlanCacheStats().replays.load();
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_sel).size(), 1U);
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_broad).size(), 199U);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays0 + 2);
+  EXPECT_EQ(CurrentPspTemplates().Size(), 1U);
+
+  // Unmeasured table disables PSP (no PspTemplateMeta entry created).
+  TransactionContext unm = database_->BeginContext();
+  RunSql(engine_.get(), &unm, "CREATE TABLE psp_u (k INT64, v INT64)");
+  RunSql(engine_.get(), &unm, "INSERT INTO psp_u VALUES (1, 10), (2, 20)");
+  ASSERT_EQ(unm.PreCommit(), Status::kSuccess);
+  TransactionContext unm_read = database_->BeginContext();
+  EXPECT_EQ(RunSql(engine_.get(), &unm_read, "SELECT v FROM psp_u WHERE k = 1"),
+            std::vector<Row>({Row({Value(int64_t{10})})}));
+  EXPECT_EQ(CurrentPspTemplates().Size(), 1U);
+  ASSERT_EQ(unm_read.Abort(), Status::kSuccess);
+
+  // Non-finite DOUBLE binding bypasses PSP safely.
+  const std::string q_nan = "SELECT id FROM psp_t WHERE d = 1.0";
+  EXPECT_EQ(RunSql(engine_.get(), &ctx, q_nan).size(), 1U);
+  const uint64_t replays_before_nan = PlanCacheStats().replays.load();
+  auto nan_exec = engine_->PrepareParameterized(
+      ctx, "SELECT id FROM psp_t WHERE d = $1",
+      {Value(std::numeric_limits<double>::quiet_NaN())});
+  ASSERT_TRUE(nan_exec.HasValue()) << engine_->LastError();
+  Row nan_row;
+  EXPECT_FALSE(nan_exec.Value()->Next(&nan_row, nullptr));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_before_nan);
+
+  // Proven out-of-range (0 rows with real MCV/histogram/range) gets bucket 0.
+  const std::string q_miss = "SELECT id FROM psp_t WHERE skew = 999";
+  EXPECT_TRUE(RunSql(engine_.get(), &ctx, q_miss).empty());
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills0 + 3);
+  EXPECT_EQ(CurrentPspTemplates().Size(), 1U);
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

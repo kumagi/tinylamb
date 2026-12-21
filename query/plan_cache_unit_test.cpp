@@ -896,4 +896,36 @@ TEST(PlanCacheParameterSlotTest,
   EXPECT_FALSE(ExactParametersMatch({text_a}, {text_b}));
 }
 
+TEST(PlanCachePspTest, BucketLruCapAndHysteresis) {
+  EXPECT_EQ(PspSelectivityBucket(0.0005), 0U);
+  EXPECT_EQ(PspSelectivityBucket(0.005), 1U);
+  EXPECT_EQ(PspSelectivityBucket(0.05), 2U);
+  EXPECT_EQ(PspSelectivityBucket(0.5), 3U);
+
+  EXPECT_FALSE(ShouldSwitchPspPlan(100.0, 399.0));
+  EXPECT_TRUE(ShouldSwitchPspPlan(100.0, 400.0));
+  EXPECT_TRUE(ShouldSwitchPspPlan(400.0, 100.0));
+  EXPECT_FALSE(ShouldSwitchPspPlan(0.0, 3.0));
+  EXPECT_TRUE(ShouldSwitchPspPlan(0.0, 4.0));
+  EXPECT_FALSE(
+      ShouldSwitchPspPlan(std::numeric_limits<double>::quiet_NaN(), 10));
+
+  PspTemplateRegistry reg;
+  PspTemplateMeta meta;
+  meta.bucket_last_rows[0] = 10.0;
+  PspTemplateMeta& stored = reg.Put("fp", std::move(meta));
+  std::optional<uint8_t> evicted;
+  for (uint8_t b = 0; b < 8; ++b) {
+    evicted = PspTemplateRegistry::TouchVariantAndEvictOverflow(&stored, b);
+    EXPECT_FALSE(evicted.has_value());
+  }
+  // Touch bucket 0 so bucket 1 becomes LRU victim.
+  EXPECT_FALSE(PspTemplateRegistry::TouchVariantAndEvictOverflow(&stored, 0)
+                   .has_value());
+  evicted = PspTemplateRegistry::TouchVariantAndEvictOverflow(&stored, 8);
+  ASSERT_TRUE(evicted.has_value());
+  EXPECT_EQ(*evicted, 1U);
+  EXPECT_EQ(stored.variant_buckets.size(), 8U);
+}
+
 }  // namespace tinylamb

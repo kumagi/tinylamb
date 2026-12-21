@@ -150,6 +150,17 @@ class CeFeedbackCache {
     return it->second->obs;
   }
 
+  // Read-only lookup without mutating hit/miss counters or LRU order (used by
+  // PSP hysteresis checks in ServeFromPlanCache).
+  [[nodiscard]] std::optional<CardinalityObservation> Peek(
+      FeedbackKey key) const {
+    std::scoped_lock lock(mu_);
+    auto it = index_.find(key);
+    return it == index_.end()
+               ? std::nullopt
+               : std::optional<CardinalityObservation>(it->second->obs);
+  }
+
   // Clears cached observations whenever the observed database SchemaEpoch
   // changes. Returns true if an epoch change triggered invalidation.
   bool SyncSchemaEpoch(uint64_t epoch) {

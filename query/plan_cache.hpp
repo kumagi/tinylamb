@@ -884,16 +884,160 @@ inline thread_local plan_cache_detail::SessionPlanLruState
 inline thread_local plan_cache_detail::VolatileFingerprintLru
     thread_volatile_specialized_plans;
 
+inline constexpr size_t kMaxPspPredicates = 3;
+inline constexpr size_t kMaxPspVariantsPerTemplate = 8;
+inline constexpr double kPspHysteresisFactor = 4.0;
+
+struct PspPredicateInfo {
+  enum class Op : uint8_t { kEq, kLt, kLe, kGt, kGe };
+  std::string table;      // lowercase canonical physical table name
+  std::string column;     // column name in table schema
+  size_t param_index{0};  // index into bound parameters
+  Op op{Op::kEq};
+};
+
+struct PspTemplateMeta {
+  const Database* database{nullptr};
+  uint64_t catalog_instance_id{0};
+  uint64_t schema_epoch{0};
+  std::vector<std::pair<std::string, uint64_t>> table_stats_epochs;
+  std::vector<PspPredicateInfo> predicates;
+  // MRU-ordered active PSP buckets capped at kMaxPspVariantsPerTemplate.
+  std::vector<uint8_t> variant_buckets;
+  // Last observed row count per bucket for 4x hysteresis.
+  std::unordered_map<uint8_t, double> bucket_last_rows;
+};
+
+[[nodiscard]] inline bool ShouldSwitchPspPlan(double baseline_rows,
+                                              double observed_rows) noexcept {
+  if (!std::isfinite(baseline_rows) || !std::isfinite(observed_rows) ||
+      baseline_rows < 0.0 || observed_rows < 0.0) {
+    return false;
+  }
+  if (baseline_rows == 0.0) {
+    return observed_rows >= kPspHysteresisFactor;
+  }
+  if (observed_rows == 0.0) {
+    return baseline_rows >= kPspHysteresisFactor;
+  }
+  const double lo = std::min(baseline_rows, observed_rows);
+  const double hi = std::max(baseline_rows, observed_rows);
+  return hi >= kPspHysteresisFactor * lo;
+}
+
+class PspTemplateRegistry {
+ public:
+  void Clear() noexcept {
+    index_.clear();
+    lru_.clear();
+  }
+  void SyncIfPlansCleared(
+      const std::unordered_map<std::string, CompiledPlanPtr>& plans) noexcept {
+    if (plans.empty() && !lru_.empty()) {
+      Clear();
+    }
+  }
+  [[nodiscard]] PspTemplateMeta* Find(std::string_view key) noexcept {
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+      return nullptr;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return &it->second->meta;
+  }
+  PspTemplateMeta& Put(const std::string& key, PspTemplateMeta meta) {
+    if (const auto it = index_.find(key); it != index_.end()) {
+      it->second->meta = std::move(meta);
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return it->second->meta;
+    }
+    while (lru_.size() >= kThreadCompiledPlanCapacity) {
+      index_.erase(std::string_view(lru_.back().key));
+      lru_.pop_back();
+    }
+    lru_.push_front(Entry{.key = key, .meta = std::move(meta)});
+    try {
+      index_.emplace(std::string_view(lru_.front().key), lru_.begin());
+    } catch (...) {
+      lru_.pop_front();
+      throw;
+    }
+    return lru_.front().meta;
+  }
+  void Erase(std::string_view key) noexcept {
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+      return;
+    }
+    const auto node = it->second;
+    index_.erase(it);
+    lru_.erase(node);
+  }
+  static std::optional<uint8_t> TouchVariantAndEvictOverflow(
+      PspTemplateMeta* meta, uint8_t bucket,
+      size_t max_variants = kMaxPspVariantsPerTemplate) noexcept {
+    if (meta == nullptr || max_variants == 0) {
+      return std::nullopt;
+    }
+    auto& v = meta->variant_buckets;
+    if (const auto it = std::find(v.begin(), v.end(), bucket); it != v.end()) {
+      v.erase(it);
+      v.insert(v.begin(), bucket);
+      return std::nullopt;
+    }
+    v.insert(v.begin(), bucket);
+    if (v.size() > max_variants) {
+      const uint8_t victim = v.back();
+      v.pop_back();
+      meta->bucket_last_rows.erase(victim);
+      return victim;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] size_t Size() const noexcept { return lru_.size(); }
+
+  PspTemplateRegistry() = default;
+  PspTemplateRegistry(const PspTemplateRegistry& o) : lru_(o.lru_) {
+    Rebuild();
+  }
+  PspTemplateRegistry& operator=(const PspTemplateRegistry& o) {
+    if (this != &o) {
+      index_.clear();
+      lru_ = o.lru_;
+      Rebuild();
+    }
+    return *this;
+  }
+  PspTemplateRegistry(PspTemplateRegistry&&) noexcept = default;
+  PspTemplateRegistry& operator=(PspTemplateRegistry&&) noexcept = default;
+  ~PspTemplateRegistry() = default;
+
+ private:
+  struct Entry {
+    std::string key;
+    PspTemplateMeta meta;
+  };
+  void Rebuild() {
+    plan_cache_detail::RebuildViewIndex(
+        lru_, index_, [](const Entry& e) -> const auto& { return e.key; });
+  }
+  std::list<Entry> lru_;
+  std::unordered_map<std::string_view, std::list<Entry>::iterator> index_;
+};
+
 struct PreparedPlanSessionCache {
   std::unordered_map<std::string, CompiledPlanPtr> plans;
   plan_cache_detail::SessionPlanLruState lru_state;
   plan_cache_detail::VolatileFingerprintLru volatile_fingerprints;
+  PspTemplateRegistry psp_templates;
 
   void SetMaxBytesForTest(size_t max_bytes) noexcept {
     lru_state.max_bytes =
         max_bytes == 0 ? kSessionCompiledPlanMaxBytes : max_bytes;
   }
 };
+
+inline thread_local PspTemplateRegistry thread_psp_templates;
 
 inline thread_local PreparedPlanSessionCache* active_plan_session = nullptr;
 
@@ -924,6 +1068,10 @@ inline auto& CurrentVolatileFingerprints() {
   return active_plan_session != nullptr
              ? active_plan_session->volatile_fingerprints
              : thread_volatile_specialized_plans;
+}
+inline auto& CurrentPspTemplates() {
+  return active_plan_session != nullptr ? active_plan_session->psp_templates
+                                        : thread_psp_templates;
 }
 
 inline constexpr uint64_t kSelectReuseLatencyFloorNs = 50'000'000ULL;
