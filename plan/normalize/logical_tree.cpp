@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/relation_rename_plan.hpp"
 
 namespace tinylamb::normalize {
 namespace {
@@ -347,7 +348,12 @@ StatusOr<GId> ImportNode(
   memo.Get(dg).branch_local = node.branch_local;
   memo.Get(dg).sample_barrier = node.sample_barrier;
   bool filter_needs_wrapper = false;
-  if (node.scan_filter && rd::OneOf(op, LO::kScan, LO::kDerivedPlan)) {
+  const bool is_shared_cte_derived =
+      op == LO::kDerivedPlan && le.derived_plan &&
+      le.derived_plan->NodeKind() == PlanKind::kRelationRename &&
+      static_cast<const RelationRenamePlan*>(le.derived_plan.get())
+          ->IsSharedCte();
+  if (node.scan_filter && (op == LO::kScan || is_shared_cte_derived)) {
     if (!memo.MergeScanFilter(dg, node.scan_filter)) {
       filter_needs_wrapper = true;
     }

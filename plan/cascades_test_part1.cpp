@@ -2590,4 +2590,48 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, ImportLogicalTreeWrapsNonSharedDerivedPlanScanFilter) {
+  auto run = [](const std::string& alias, bool shared) {
+    Schema sc(alias, {Column(ColumnName(alias, "x"), ValueType::kInt64)});
+    auto values = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    auto dp = std::make_shared<RelationRenamePlan>(values, alias, alias);
+    dp->SetSharedCte(shared);
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(alias, "x")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(7)));
+    normalize::LogicalTree tree;
+    tree.root = normalize::MakeLogicalNode(
+        {.operation = LogicalOperator::kDerivedPlan, .derived_plan = dp}, {},
+        {alias});
+    tree.root->scan_filter = pred;
+
+    Memo memo;
+    (void)memo.Build({alias});
+    memo.SetTableSchemas({{alias, sc}});
+    auto imported = normalize::ImportLogicalTreeIntoMemo(tree, memo);
+    return std::tuple{std::move(memo), imported, pred};
+  };
+
+  {
+    auto [memo, imported, pred] = run("ns_cte", false);
+    ASSERT_TRUE(imported.HasValue());
+    const Group& root = memo.Get(imported.Value());
+    EXPECT_EQ(root.filter, nullptr);
+    ASSERT_EQ(root.expressions.size(), 1U);
+    EXPECT_EQ(root.expressions[0].operation, LogicalOperator::kSelection);
+    ASSERT_TRUE(root.expressions[0].predicate.has_value());
+    EXPECT_EQ((*root.expressions[0].predicate)->ToString(), pred->ToString());
+  }
+
+  {
+    auto [memo, imported, pred] = run("s_cte", true);
+    ASSERT_TRUE(imported.HasValue());
+    const Group& root = memo.Get(imported.Value());
+    ASSERT_TRUE(root.filter != nullptr);
+    EXPECT_EQ(root.filter->ToString(), pred->ToString());
+    ASSERT_EQ(root.expressions.size(), 1U);
+    EXPECT_EQ(root.expressions[0].operation, LogicalOperator::kDerivedPlan);
+  }
+}
+
 }  // namespace tinylamb::cascades
