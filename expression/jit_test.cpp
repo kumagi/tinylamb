@@ -17,11 +17,13 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,7 @@
 #endif
 
 #include "common/constants.hpp"
+#include "common/join_hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
@@ -5980,6 +5983,1082 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   expected.Add(0.1);
   expected.Add(0.2);
   EXPECT_DOUBLE_EQ(exact.Round(), expected.Round());
+}
+
+namespace {
+
+struct IrDumpCapture {
+  std::filesystem::path dir;
+  ScopedEnvVar dump_env;
+  ScopedEnvVar opt_env;
+
+  static std::filesystem::path MakeDir() {
+    auto p = std::filesystem::temp_directory_path() /
+             ("lamb-ir-step0-" + RandomString());
+    std::filesystem::create_directories(p);
+    return p;
+  }
+
+  IrDumpCapture()
+      : dir(MakeDir()),
+        dump_env("TINYLAMB_JIT_DUMP_DIR", dir.string().c_str()),
+        opt_env("TINYLAMB_JIT_DISABLE_OPT", "0") {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  }
+
+  ~IrDumpCapture() {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+
+  [[nodiscard]] std::vector<std::string> ReadMatching(
+      std::string_view tag_prefix, std::string_view suffix) const {
+    std::vector<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      if (!name.starts_with(tag_prefix) || !name.ends_with(suffix)) continue;
+      if (suffix == ".ll" && name.ends_with(".pre.ll")) continue;
+      paths.push_back(entry.path());
+    }
+    std::ranges::sort(paths);
+    std::vector<std::string> out;
+    out.reserve(paths.size());
+    for (const auto& p : paths) {
+      std::ifstream in(p);
+      out.emplace_back(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+    }
+    return out;
+  }
+};
+
+std::string ExtractIrFunction(std::string_view ir, std::string_view name) {
+  const std::string needle = "@" + std::string(name) + "(";
+  size_t pos = 0;
+  while ((pos = ir.find(needle, pos)) != std::string_view::npos) {
+    const size_t line_start = ir.rfind('\n', pos);
+    const size_t start =
+        line_start == std::string_view::npos ? 0 : line_start + 1;
+    if (ir.substr(start, pos - start).starts_with("define ")) {
+      const size_t end = ir.find("\n}", pos);
+      if (end == std::string_view::npos) return {};
+      return std::string(ir.substr(start, end + 2 - start));
+    }
+    pos += needle.size();
+  }
+  return {};
+}
+
+std::string ExtractIrDeclare(std::string_view ir, std::string_view name) {
+  const std::string needle = "@" + std::string(name) + "(";
+  size_t pos = 0;
+  while ((pos = ir.find(needle, pos)) != std::string_view::npos) {
+    const size_t line_start = ir.rfind('\n', pos);
+    const size_t start =
+        line_start == std::string_view::npos ? 0 : line_start + 1;
+    if (ir.substr(start, pos - start).starts_with("declare ")) {
+      const size_t end = ir.find('\n', pos);
+      return std::string(ir.substr(start, end == std::string_view::npos
+                                              ? ir.size() - start
+                                              : end - start));
+    }
+    pos += needle.size();
+  }
+  return {};
+}
+
+std::string ExtractAttrGroup(std::string_view ir, std::string_view decl_line) {
+  const size_t hash = decl_line.rfind('#');
+  if (hash == std::string_view::npos) return {};
+  size_t end = hash + 1;
+  while (end < decl_line.size() && decl_line[end] >= '0' &&
+         decl_line[end] <= '9')
+    ++end;
+  const std::string key =
+      "attributes " + std::string(decl_line.substr(hash, end - hash)) + " = {";
+  const size_t pos = ir.find(key);
+  if (pos == std::string_view::npos) return {};
+  const size_t close = ir.find('}', pos);
+  return close == std::string_view::npos
+             ? std::string{}
+             : std::string(ir.substr(pos, close + 1 - pos));
+}
+
+std::vector<std::string> ExtractIrParams(std::string_view header_line) {
+  const size_t lp = header_line.find('(');
+  if (lp == std::string_view::npos) return {};
+  std::vector<std::string> params;
+  int depth = 0;
+  size_t cur = lp + 1;
+  for (size_t i = lp; i < header_line.size(); ++i) {
+    const char c = header_line[i];
+    if (c == '(') {
+      ++depth;
+    } else if (c == ')') {
+      --depth;
+      if (depth == 0) {
+        if (i > cur) params.emplace_back(header_line.substr(cur, i - cur));
+        break;
+      }
+    } else if (c == ',' && depth == 1) {
+      params.emplace_back(header_line.substr(cur, i - cur));
+      cur = i + 1;
+    }
+  }
+  return params;
+}
+
+bool HasNoCaptureAttr(std::string_view param) {
+  return param.find("nocapture") != std::string_view::npos ||
+         param.find("captures(none)") != std::string_view::npos;
+}
+
+bool HasForbiddenFastMath(std::string_view ir) {
+  std::istringstream in{std::string(ir)};
+  std::string line;
+  static constexpr std::array<std::string_view, 7> kFpOps{
+      " fadd ", " fsub ", " fmul ", " fdiv ", " frem ", " fneg ", " fcmp "};
+  while (std::getline(in, line)) {
+    if (line.empty() || (line[0] != ' ' && line[0] != '\t')) continue;
+    const size_t comment = line.find(';');
+    const std::string_view code = std::string_view(line).substr(0, comment);
+    const bool is_fp = std::ranges::any_of(kFpOps, [&](std::string_view op) {
+      return code.find(op) != std::string_view::npos;
+    });
+    if (!is_fp) continue;
+    if (code.find(" fast ") != std::string_view::npos ||
+        code.find(" reassoc ") != std::string_view::npos ||
+        code.find(" contract ") != std::string_view::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct IrBlock {
+  std::string label;
+  std::string body;
+  std::vector<std::string> succs;
+};
+
+std::vector<IrBlock> ParseIrBlocks(std::string_view fn_ir) {
+  std::vector<IrBlock> blocks;
+  std::istringstream in{std::string(fn_ir)};
+  std::string line;
+  std::getline(in, line);  // Skip `define ... {`.
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '}' || line[0] == ';') continue;
+    if (line[0] != ' ' && line[0] != '\t') {
+      const size_t colon = line.find(':');
+      if (colon != std::string::npos) {
+        blocks.push_back({line.substr(0, colon), {}, {}});
+        continue;
+      }
+    }
+    if (blocks.empty()) blocks.push_back({"entry", {}, {}});
+    blocks.back().body.append(line).push_back('\n');
+    const std::string_view code =
+        std::string_view(line).substr(0, line.find(';'));
+    const size_t first = code.find_first_not_of(" \t");
+    if (first == std::string_view::npos) continue;
+    const auto trimmed = code.substr(first);
+    if (trimmed.starts_with("br ") || trimmed.starts_with("switch ")) {
+      size_t p = 0;
+      while ((p = trimmed.find("label %", p)) != std::string_view::npos) {
+        p += 7;
+        size_t e = p;
+        while (e < trimmed.size() && trimmed[e] != ',' && trimmed[e] != ' ' &&
+               trimmed[e] != ']' && trimmed[e] != '\t')
+          ++e;
+        blocks.back().succs.emplace_back(trimmed.substr(p, e - p));
+        p = e;
+      }
+    }
+  }
+  return blocks;
+}
+
+// Returns the maximum number of exiting blocks across all natural loops in
+// `fn_ir` (0 if acyclic), along with the number of loops found.
+std::pair<size_t, size_t> CountNaturalLoopExits(std::string_view fn_ir) {
+  const auto blocks = ParseIrBlocks(fn_ir);
+  const size_t n = blocks.size();
+  if (n == 0) return {0, 0};
+  std::unordered_map<std::string, size_t> idx;
+  for (size_t i = 0; i < n; ++i) idx.emplace(blocks[i].label, i);
+  std::vector<std::vector<size_t>> succ(n), pred(n);
+  for (size_t i = 0; i < n; ++i) {
+    for (const auto& s : blocks[i].succs) {
+      if (const auto it = idx.find(s); it != idx.end()) {
+        succ[i].push_back(it->second);
+        pred[it->second].push_back(i);
+      }
+    }
+  }
+  // Simple dominator check: does `h` dominate `target` from entry (0)?
+  auto dominates = [&](size_t h, size_t target) {
+    if (h == target) return true;
+    if (h == 0) return true;
+    std::vector<uint8_t> seen(n, 0);
+    std::vector<size_t> stack{0};
+    seen[0] = 1;
+    while (!stack.empty()) {
+      const size_t cur = stack.back();
+      stack.pop_back();
+      if (cur == target) return false;
+      for (size_t nx : succ[cur]) {
+        if (nx == h || seen[nx]) continue;
+        seen[nx] = 1;
+        stack.push_back(nx);
+      }
+    }
+    return true;
+  };
+  std::unordered_map<size_t, std::unordered_set<size_t>> loops;
+  for (size_t l = 0; l < n; ++l) {
+    for (size_t h : succ[l]) {
+      if (!dominates(h, l)) continue;
+      auto& body = loops[h];
+      body.insert(h);
+      std::vector<size_t> stack;
+      if (body.insert(l).second) stack.push_back(l);
+      while (!stack.empty()) {
+        const size_t cur = stack.back();
+        stack.pop_back();
+        for (size_t p : pred[cur]) {
+          if (body.insert(p).second) stack.push_back(p);
+        }
+      }
+    }
+  }
+  size_t max_exits = 0;
+  for (const auto& [h, body] : loops) {
+    size_t exiting = 0;
+    for (size_t b : body) {
+      if (std::ranges::any_of(succ[b],
+                              [&](size_t s) { return !body.contains(s); })) {
+        ++exiting;
+      }
+    }
+    max_exits = std::max(max_exits, exiting);
+  }
+  return {loops.size(), max_exits};
+}
+
+void ExpectCommonIrInvariants(std::string_view ir, std::string_view label) {
+  EXPECT_EQ(ir.find("inttoptr"), std::string_view::npos) << label;
+  EXPECT_EQ(ir.find("!invariant.load"), std::string_view::npos) << label;
+  EXPECT_FALSE(HasForbiddenFastMath(ir)) << label;
+}
+
+}  // namespace
+
+TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  IrDumpCapture dump;
+  const auto affine = AffineStage();
+  const auto pred = PredicateStage(BinaryOperation::kLessThan);
+  const LambScalar dbl_stage{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kInput, 1, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BinaryOperation::kMultiply, ValueType::kDouble},
+       {kLiteral, 0, 0, {}, ValueType::kDouble},
+       {kBinary, 2, 3, BinaryOperation::kAdd, ValueType::kDouble}}};
+  const JitPackedLayout layout{.bits = 12};
+  const uint8_t col_map[] = {0};
+
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(dbl_stage));
+  ASSERT_TRUE(JitInt64Kernels::CompileSelection(pred));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(affine, &pred));
+  ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
+      pred, std::span(&layout, 1), col_map));
+
+  const auto pre_files = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  const auto opt_files = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_EQ(pre_files.size(), 5U);
+  ASSERT_EQ(opt_files.size(), 5U);
+  size_t prof_opt_count = 0;
+  for (size_t i = 0; i < pre_files.size(); ++i) {
+    const auto& pre = pre_files[i];
+    const auto& opt = opt_files[i];
+    ExpectCommonIrInvariants(pre, "stage.pre." + std::to_string(i));
+    ExpectCommonIrInvariants(opt, "stage.ll." + std::to_string(i));
+    EXPECT_NE(pre.find("!prof"), std::string::npos) << "stage.pre." << i;
+    EXPECT_NE(pre.find("branch_weights"), std::string::npos)
+        << "stage.pre." << i;
+    if (opt.find("!prof") != std::string::npos) ++prof_opt_count;
+
+    const auto inner_pre =
+        ExtractIrFunction(pre, "tinylamb_scalar_stage_inner");
+    ASSERT_FALSE(inner_pre.empty()) << "stage.pre." << i;
+    EXPECT_EQ(inner_pre.find("load ptr"), std::string::npos)
+        << "descriptor reload in inner stage.pre." << i;
+    EXPECT_EQ(inner_pre.find("alloca i64"), std::string::npos)
+        << "stage.pre." << i;
+
+    const auto header = inner_pre.substr(0, inner_pre.find('\n'));
+    EXPECT_NE(header.find("define internal "), std::string::npos) << header;
+    size_t ro_count = 0, out_count = 0;
+    for (const auto& param : ExtractIrParams(header)) {
+      if (param.find("ptr") == std::string::npos) continue;
+      if (param.find("writeonly") != std::string::npos) {
+        EXPECT_NE(param.find("noalias"), std::string::npos) << param;
+        EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
+        ++out_count;
+      } else {
+        EXPECT_NE(param.find("readonly"), std::string::npos) << param;
+        EXPECT_EQ(param.find("noalias"), std::string::npos) << param;
+        EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
+        ++ro_count;
+      }
+    }
+    EXPECT_GE(ro_count, 2U) << header;
+    EXPECT_GE(out_count, 1U) << header;
+
+    const auto [pre_loops, pre_max_exits] = CountNaturalLoopExits(inner_pre);
+    EXPECT_GE(pre_loops, 1U) << "stage.pre." << i;
+    EXPECT_EQ(pre_max_exits, 1U) << "stage.pre." << i << "\n" << inner_pre;
+
+    const auto inner_opt =
+        ExtractIrFunction(opt, "tinylamb_scalar_stage_inner");
+    ASSERT_FALSE(inner_opt.empty()) << "stage.ll." << i;
+    EXPECT_EQ(inner_opt.find("load ptr"), std::string::npos)
+        << "descriptor reload in inner stage.ll." << i;
+    const auto [opt_loops, opt_max_exits] = CountNaturalLoopExits(inner_opt);
+    EXPECT_GE(opt_loops, 1U) << "stage.ll." << i;
+    EXPECT_EQ(opt_max_exits, 1U) << "stage.ll." << i << "\n" << inner_opt;
+  }
+  // Fallible stages (affine, dbl_stage, fused) retain !prof after O2.
+  EXPECT_GE(prof_opt_count, 3U);
+}
+
+TEST(JitTest, Step0WideStageUsesAliasScopeMetadataAndMatchesResults) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  constexpr size_t kOutputs = 16;  // 16 * 5 (2 in + lit + 2 out) + 2 = 82 > 64.
+  constexpr size_t kRows = 65;
+  IrDumpCapture dump;
+  const auto affine = AffineStage();
+  std::vector<const LambScalar*> progs(kOutputs, &affine);
+
+  auto kernel = JitInt64Kernels::CompileStage(progs);
+  ASSERT_TRUE(kernel.has_value());
+
+  const auto pre_files = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  const auto opt_files = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_EQ(pre_files.size(), 1U);
+  ASSERT_EQ(opt_files.size(), 1U);
+  ExpectCommonIrInvariants(pre_files[0], "wide.pre");
+  ExpectCommonIrInvariants(opt_files[0], "wide.ll");
+  EXPECT_TRUE(
+      ExtractIrFunction(pre_files[0], "tinylamb_scalar_stage_inner").empty());
+  EXPECT_NE(pre_files[0].find("!alias.scope"), std::string::npos);
+  EXPECT_NE(pre_files[0].find("!noalias"), std::string::npos);
+  const auto outer_pre =
+      ExtractIrFunction(pre_files[0], "tinylamb_scalar_stage");
+  for (const auto& blk : ParseIrBlocks(outer_pre)) {
+    if (blk.label == "entry") continue;
+    EXPECT_EQ(blk.body.find("load ptr"), std::string::npos) << blk.label;
+  }
+
+  std::vector<int64_t> in_vals(kRows);
+  std::iota(in_vals.begin(), in_vals.end(), -10);
+  const std::array<uint64_t, 2> in_nulls{1ULL << 63, 1ULL};
+  const LambScalar::Input shared_in{in_vals.data(), in_nulls.data()};
+  std::vector<std::array<int64_t, 2>> lits(kOutputs);
+  std::vector<int64_t> out_vals(kOutputs * kRows, 0);
+  std::vector<uint8_t> out_nulls(kOutputs * kRows, 9);
+  std::vector<LambScalar::Output> outs;
+  outs.reserve(kOutputs);
+  for (size_t o = 0; o < kOutputs; ++o) {
+    lits[o] = {static_cast<int64_t>(o + 1), static_cast<int64_t>(o * 10)};
+    outs.push_back({&shared_in, lits[o].data(), out_vals.data() + o * kRows,
+                    out_nulls.data() + o * kRows});
+  }
+
+  ASSERT_EQ(kernel->RunStage(outs, nullptr, kRows), kRows);
+  for (size_t o = 0; o < kOutputs; ++o) {
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool is_null = (r == 63 || r == 64);
+      EXPECT_EQ(out_nulls[o * kRows + r], is_null ? 1U : 0U);
+      if (!is_null) {
+        EXPECT_EQ(out_vals[o * kRows + r],
+                  in_vals[r] * lits[o][0] + lits[o][1]);
+      }
+    }
+  }
+}
+
+TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using SF = ScalarFunctionId;
+  IrDumpCapture dump;
+  const LambScalar bytes_lt{
+      {{kInput, 0, 0, {}, ValueType::kBytes},
+       {kInput, 1, 0, {}, ValueType::kBytes},
+       {kBinary, 0, 1, BinaryOperation::kLessThan, ValueType::kInt64}}};
+  const LambScalar text_like{
+      {{kInput, 0, 0, {}, ValueType::kVarChar},
+       {kLiteral, 0, 0, {}, ValueType::kVarChar},
+       {kBinary, 0, 1, BinaryOperation::kLike, ValueType::kInt64}}};
+  const LambScalar in_set{{{kInput, 0}, {kInSet, 0, 0}}};
+  const LambScalar cast_int{{{kInput, 0, 0, {}, ValueType::kVarChar},
+                             {kCast, 0, 0, {}, ValueType::kInt64}}};
+  const LambScalar len_upper{
+      {{kInput, 0, 0, {}, ValueType::kVarChar},
+       {kCallBuiltin, 0, 0, {}, ValueType::kVarChar, {}, SF::kUpper, 1},
+       {kCallBuiltin, 1, 0, {}, ValueType::kInt64, {}, SF::kLength, 1}}};
+  const LambScalar lit_coalesce{{{kInput, 0, 0, {}, ValueType::kVarChar},
+                                 {kLiteral, 0, 0, {}, ValueType::kVarChar},
+                                 {kCoalesce, 0, 1, {}, ValueType::kVarChar}}};
+  const LambScalar num_add{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kLiteral, 0, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kNumeric}}};
+  const LambScalar sqrt_dbl{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kCallBuiltin, 0, 0, {}, ValueType::kDouble, {}, SF::kSqrt, 1}}};
+
+  for (const auto* p : {&bytes_lt, &text_like, &in_set, &cast_int, &len_upper,
+                        &lit_coalesce, &num_add, &sqrt_dbl}) {
+    ASSERT_TRUE(p->Valid());
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(*p));
+  }
+
+  std::string all_pre;
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+    ExpectCommonIrInvariants(pre, "helper.pre");
+    EXPECT_EQ(pre.find("alloca i64"), std::string::npos);
+    if (pre.find("@TinylambCastScalarText(") != std::string::npos) {
+      EXPECT_EQ(pre.find("@TinylambFinishLane("), std::string::npos)
+          << "non-allocating CAST(VARCHAR AS INT64) must not call FinishLane";
+    }
+    all_pre.append(pre).push_back('\n');
+  }
+  for (const auto& opt : dump.ReadMatching("tinylamb_scalar_stage-", ".ll")) {
+    ExpectCommonIrInvariants(opt, "helper.ll");
+  }
+
+  auto check_decl = [&](std::string_view sym, std::string_view ret_substr,
+                        bool expect_memory_attr) {
+    for (const auto& pre :
+         dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+      const auto decl = ExtractIrDeclare(pre, sym);
+      if (decl.empty()) continue;
+      EXPECT_NE(decl.find(ret_substr), std::string::npos) << decl;
+      const auto attrs = ExtractAttrGroup(pre, decl);
+      EXPECT_NE(attrs.find("nounwind"), std::string::npos)
+          << sym << ": " << attrs;
+      EXPECT_NE(attrs.find("willreturn"), std::string::npos)
+          << sym << ": " << attrs;
+      if (expect_memory_attr) {
+        EXPECT_NE(attrs.find("memory("), std::string::npos)
+            << sym << ": " << attrs;
+      }
+      return decl;
+    }
+    ADD_FAILURE() << "missing declaration for @" << sym;
+    return std::string{};
+  };
+
+  check_decl("memcmp", "i32 @memcmp(", true);
+  check_decl("TinylambBindLike", "i64 @TinylambBindLike(", true);
+  check_decl("TinylambBindIn", "ptr @TinylambBindIn(", true);
+  check_decl("TinylambProbeIn", "i64 @TinylambProbeIn(", true);
+  check_decl("TinylambCompareText", "i64 @TinylambCompareText(", true);
+  check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
+             false);
+  check_decl("TinylambNumericLeaf", "ptr @TinylambNumericLeaf(", false);
+  check_decl("TinylambNumericOp", "{ i64, i64 } @TinylambNumericOp(", false);
+  check_decl("TinylambFixedBuiltin", "{ i64, i64 } @TinylambFixedBuiltin(",
+             true);
+  check_decl("TinylambFinishLane", "void @TinylambFinishLane(", false);
+
+  const auto text_decl = check_decl("TinylambTextResult",
+                                    "{ ptr, i64 } @TinylambTextResult(", false);
+  const auto text_params = ExtractIrParams(text_decl);
+  ASSERT_EQ(text_params.size(), 8U) << text_decl;
+  EXPECT_TRUE(HasNoCaptureAttr(text_params[0])) << text_decl;
+  for (size_t idx : {3U, 4U, 7U}) {
+    EXPECT_NE(text_params[idx].find("readonly"), std::string::npos)
+        << text_decl;
+    EXPECT_FALSE(HasNoCaptureAttr(text_params[idx]))
+        << "borrowed text arg " << idx
+        << " must not be nocapture: " << text_decl;
+  }
+
+  const auto lit_decl =
+      check_decl("TinylambLiteralSlice", "ptr @TinylambLiteralSlice(", false);
+  const auto lit_params = ExtractIrParams(lit_decl);
+  ASSERT_EQ(lit_params.size(), 2U) << lit_decl;
+  EXPECT_TRUE(HasNoCaptureAttr(lit_params[0])) << lit_decl;
+  EXPECT_FALSE(HasNoCaptureAttr(lit_params[1])) << lit_decl;
+  EXPECT_NE(all_pre.find("arena.rewind:"), std::string::npos);
+}
+
+TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  IrDumpCapture dump;
+  const JitGroupAggSpec int_specs[] = {
+      {.kind = JitStageAggKind::kCountExpr, .nullable = true},
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+  };
+  const JitGroupAggSpec f64_specs[] = {
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 5,
+       .nullable = true,
+       .lazy_exact_f64 = false},
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+      {.kind = JitStageAggKind::kMinDouble, .meta_kind_byte = 3},
+  };
+
+  ASSERT_TRUE(JitGroupAggKernel::Compile(int_specs));
+  ASSERT_TRUE(JitGroupAggKernel::Compile(f64_specs));
+  ASSERT_TRUE(JitProbe({LowProbe::Layout::kInline, 1}));
+  ASSERT_TRUE(JitProbe({LowProbe::Layout::kGroupId, 2}));
+  ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
+
+  const auto ga_pre = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  const auto ga_opt = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+  ASSERT_EQ(ga_pre.size(), 2U);
+  ASSERT_EQ(ga_opt.size(), 2U);
+  bool saw_int_ga = false, saw_exact_ga = false;
+  for (size_t i = 0; i < ga_pre.size(); ++i) {
+    ExpectCommonIrInvariants(ga_pre[i], "ga.pre." + std::to_string(i));
+    ExpectCommonIrInvariants(ga_opt[i], "ga.ll." + std::to_string(i));
+    EXPECT_NE(ga_pre[i].find("!prof"), std::string::npos);
+    EXPECT_NE(ga_opt[i].find("!prof"), std::string::npos);
+    const auto inner =
+        ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_inner");
+    ASSERT_FALSE(inner.empty());
+    const auto header = inner.substr(0, inner.find('\n'));
+    const auto params = ExtractIrParams(header);
+    // gids, count, slots, tags, mapping, offset, weights, packed, ...
+    ASSERT_GE(params.size(), 10U) << header;
+    EXPECT_NE(params[2].find("noalias"), std::string::npos) << header;
+    EXPECT_EQ(params[2].find("writeonly"), std::string::npos) << header;
+    EXPECT_NE(params[3].find("noalias"), std::string::npos) << header;
+    EXPECT_EQ(params[3].find("writeonly"), std::string::npos) << header;
+    for (size_t p = 8; p < params.size(); ++p) {
+      EXPECT_NE(params[p].find("readonly"), std::string::npos) << params[p];
+      EXPECT_EQ(params[p].find("noalias"), std::string::npos) << params[p];
+      EXPECT_TRUE(HasNoCaptureAttr(params[p])) << params[p];
+    }
+    if (ga_pre[i].find("@TinylambExactAddBits(") != std::string::npos) {
+      saw_exact_ga = true;
+      EXPECT_FALSE(ExtractIrDeclare(ga_pre[i], "TinylambExactAddBits").empty());
+      EXPECT_NE(ga_pre[i].find("twosum.check:"), std::string::npos);
+    } else {
+      saw_int_ga = true;
+      EXPECT_EQ(inner.find("load ptr"), std::string::npos) << inner;
+    }
+  }
+  EXPECT_TRUE(saw_int_ga);
+  EXPECT_TRUE(saw_exact_ga);
+
+  const auto pr_pre = dump.ReadMatching("tinylamb_probe-", ".pre.ll");
+  const auto pr_opt = dump.ReadMatching("tinylamb_probe-", ".ll");
+  ASSERT_EQ(pr_pre.size(), 3U);
+  ASSERT_EQ(pr_opt.size(), 3U);
+  bool saw_batch = false, saw_bytes = false;
+  for (size_t i = 0; i < pr_pre.size(); ++i) {
+    ExpectCommonIrInvariants(pr_pre[i], "probe.pre." + std::to_string(i));
+    ExpectCommonIrInvariants(pr_opt[i], "probe.ll." + std::to_string(i));
+    EXPECT_NE(pr_pre[i].find("!prof"), std::string::npos);
+    EXPECT_NE(pr_opt[i].find("!prof"), std::string::npos);
+
+    const auto probe_fn = ExtractIrFunction(pr_pre[i], "tinylamb_probe");
+    ASSERT_FALSE(probe_fn.empty());
+    const auto p_header = probe_fn.substr(0, probe_fn.find('\n'));
+    for (const auto& param : ExtractIrParams(p_header)) {
+      if (param.find("ptr") == std::string::npos) continue;
+      EXPECT_NE(param.find("readonly"), std::string::npos) << param;
+      EXPECT_EQ(param.find("noalias"), std::string::npos) << param;
+      EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
+    }
+    if (probe_fn.find("bytes.word.b:") != std::string::npos) {
+      saw_bytes = true;
+      EXPECT_NE(probe_fn.find("load i64, ptr"), std::string::npos);
+      EXPECT_NE(probe_fn.find("align 1"), std::string::npos);
+      EXPECT_NE(probe_fn.find("load i32, ptr"), std::string::npos);
+    }
+    const auto batch_pre = ExtractIrFunction(pr_pre[i], "tinylamb_probe_batch");
+    if (!batch_pre.empty()) {
+      saw_batch = true;
+      EXPECT_NE(batch_pre.find("@llvm.prefetch"), std::string::npos);
+      const auto batch_opt =
+          ExtractIrFunction(pr_opt[i], "tinylamb_probe_batch");
+      EXPECT_NE(batch_opt.find("@llvm.prefetch"), std::string::npos);
+      const auto bp =
+          ExtractIrParams(batch_pre.substr(0, batch_pre.find('\n')));
+      ASSERT_EQ(bp.size(), 9U);
+      for (size_t idx : {0U, 2U, 3U, 4U}) {
+        EXPECT_NE(bp[idx].find("readonly"), std::string::npos) << bp[idx];
+        EXPECT_EQ(bp[idx].find("noalias"), std::string::npos) << bp[idx];
+      }
+      EXPECT_NE(bp[8].find("noalias"), std::string::npos) << bp[8];
+      EXPECT_NE(bp[8].find("writeonly"), std::string::npos) << bp[8];
+
+      const auto link_pre = ExtractIrFunction(pr_pre[i], "tinylamb_link");
+      const auto lp = ExtractIrParams(link_pre.substr(0, link_pre.find('\n')));
+      ASSERT_EQ(lp.size(), 9U);
+      EXPECT_NE(lp[0].find("noalias"), std::string::npos) << lp[0];
+      EXPECT_EQ(lp[0].find("writeonly"), std::string::npos) << lp[0];
+      EXPECT_NE(lp[2].find("noalias"), std::string::npos) << lp[2];
+      EXPECT_EQ(lp[2].find("writeonly"), std::string::npos) << lp[2];
+      EXPECT_NE(lp[3].find("noalias"), std::string::npos) << lp[3];
+      EXPECT_NE(lp[3].find("writeonly"), std::string::npos) << lp[3];
+      EXPECT_NE(lp[7].find("readonly"), std::string::npos) << lp[7];
+    }
+  }
+  EXPECT_TRUE(saw_batch);
+  EXPECT_TRUE(saw_bytes);
+}
+
+TEST(JitTest, Step0StageParityAcrossBoundaryLengthsSpecialFloatsAndErrors) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble)});
+  const auto ast_div = BinaryExpressionExp(ColumnValueExp("a"), BO::kDivide,
+                                           ColumnValueExp("b"));
+  const auto ast_dist = BinaryExpressionExp(
+      ColumnValueExp("a"), BO::kIsNotDistinctFrom, ColumnValueExp("b"));
+  const LambScalar div_prog{{{kInput, 0, 0, {}, ValueType::kDouble},
+                             {kInput, 1, 0, {}, ValueType::kDouble},
+                             {kBinary, 0, 1, BO::kDivide, ValueType::kDouble}}};
+  const LambScalar dist_prog{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kInput, 1, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BO::kIsNotDistinctFrom, ValueType::kInt64}}};
+  const LambScalar safe_div_prog{{{kInput, 0, 0, {}, ValueType::kDouble},
+                                  {kInput, 1, 0, {}, ValueType::kDouble},
+                                  {kCallBuiltin,
+                                   0,
+                                   1,
+                                   {},
+                                   ValueType::kDouble,
+                                   {},
+                                   ScalarFunctionId::kSafeDivide,
+                                   2}}};
+  const LambScalar iferr_div_prog{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kInput, 1, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BO::kDivide, ValueType::kDouble},
+       {kLiteral, 0, 0, {}, ValueType::kDouble},
+       {kIfError, 2, 3, {}, ValueType::kDouble}}};
+  auto k_div = JitInt64Kernels::CompileStage(div_prog);
+  auto k_dist = JitInt64Kernels::CompileStage(dist_prog);
+  auto k_safe = JitInt64Kernels::CompileStage(safe_div_prog);
+  auto k_iferr = JitInt64Kernels::CompileStage(iferr_div_prog);
+  ASSERT_TRUE(k_div && k_dist && k_safe && k_iferr);
+
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::array<double, 8> samples{
+      0.0,  -0.0, 1.5,  -2.5,
+      qnan, inf,  -inf, std::numeric_limits<double>::min()};
+  const std::array<double, 6> nonzero{1.0, -1.0, 2.0, -0.5, qnan, inf};
+  const int64_t fallback_lit = std::bit_cast<int64_t>(-42.0);
+
+  for (size_t n : {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65},
+                   size_t{1023}, size_t{1024}, size_t{1025}}) {
+    std::vector<double> a(n), b(n), b_with_zero(n);
+    std::vector<uint64_t> na((n + 63) / 64, 0), nb((n + 63) / 64, 0);
+    for (size_t i = 0; i < n; ++i) {
+      a[i] = samples[i % samples.size()];
+      b[i] = nonzero[(i * 3) % nonzero.size()];
+      b_with_zero[i] = samples[(i + 1) % samples.size()];
+      if (i % 11 == 3) na[i >> 6] |= uint64_t{1} << (i & 63);
+      if (i % 13 == 5) nb[i >> 6] |= uint64_t{1} << (i & 63);
+    }
+    const LambScalar::Input in_ok[] = {{a.data(), na.data()},
+                                       {b.data(), nb.data()}};
+    const LambScalar::Input in_zero[] = {{a.data(), na.data()},
+                                         {b_with_zero.data(), nb.data()}};
+    std::vector<int64_t> out(std::max<size_t>(n, 1));
+    std::vector<uint8_t> out_null(std::max<size_t>(n, 1));
+
+    ASSERT_EQ(k_div->RunStage(in_ok, nullptr, nullptr, n, out.data(),
+                              out_null.data()),
+              n);
+    for (size_t i = 0; i < n; ++i) {
+      const bool an = (na[i >> 6] >> (i & 63)) & 1U;
+      const bool bn = (nb[i >> 6] >> (i & 63)) & 1U;
+      const Row row({an ? Value() : Value(a[i]), bn ? Value() : Value(b[i])});
+      const auto expected = ast_div->TryEvaluate(row, schema);
+      ASSERT_TRUE(expected.HasValue()) << "n=" << n << " i=" << i;
+      ASSERT_EQ(out_null[i] != 0, expected.Value().IsNull());
+      if (!expected.Value().IsNull()) {
+        const double got = std::bit_cast<double>(out[i]);
+        const double want = expected.Value().AsDouble();
+        if (std::isnan(want)) {
+          EXPECT_TRUE(std::isnan(got));
+        } else {
+          EXPECT_EQ(std::bit_cast<uint64_t>(got), std::bit_cast<uint64_t>(want))
+              << "n=" << n << " i=" << i;
+        }
+      }
+    }
+
+    ASSERT_EQ(k_dist->RunStage(in_zero, nullptr, nullptr, n, out.data(),
+                               out_null.data()),
+              n);
+    for (size_t i = 0; i < n; ++i) {
+      const bool an = (na[i >> 6] >> (i & 63)) & 1U;
+      const bool bn = (nb[i >> 6] >> (i & 63)) & 1U;
+      const Row row(
+          {an ? Value() : Value(a[i]), bn ? Value() : Value(b_with_zero[i])});
+      const auto expected = ast_dist->TryEvaluate(row, schema);
+      ASSERT_TRUE(expected.HasValue());
+      EXPECT_EQ(out_null[i], 0U);
+      EXPECT_EQ(out[i], expected.Value().Truthy() ? 1 : 0);
+    }
+
+    ASSERT_EQ(k_safe->RunStage(in_zero, nullptr, nullptr, n, out.data(),
+                               out_null.data()),
+              n);
+    for (size_t i = 0; i < n; ++i) {
+      const bool an = (na[i >> 6] >> (i & 63)) & 1U;
+      const bool bn = (nb[i >> 6] >> (i & 63)) & 1U;
+      if (!an && !bn && b_with_zero[i] == 0.0) {
+        EXPECT_EQ(out_null[i], 1U);
+      }
+    }
+    ASSERT_EQ(k_iferr->RunStage(in_zero, &fallback_lit, nullptr, n, out.data(),
+                                out_null.data()),
+              n);
+    for (size_t i = 0; i < n; ++i) {
+      const bool an = (na[i >> 6] >> (i & 63)) & 1U;
+      const bool bn = (nb[i >> 6] >> (i & 63)) & 1U;
+      if (!an && !bn && b_with_zero[i] == 0.0) {
+        EXPECT_EQ(out_null[i], 0U);
+        EXPECT_EQ(std::bit_cast<double>(out[i]), -42.0);
+      }
+    }
+
+    if (n > 0) {
+      for (size_t err_pos : {size_t{0}, n / 2, n - 1}) {
+        auto bad_b = b;
+        auto bad_na = na;
+        auto bad_nb = nb;
+        bad_b[err_pos] = (err_pos & 1U) ? -0.0 : 0.0;
+        bad_na[err_pos >> 6] &= ~(uint64_t{1} << (err_pos & 63));
+        bad_nb[err_pos >> 6] &= ~(uint64_t{1} << (err_pos & 63));
+        const LambScalar::Input in_bad[] = {{a.data(), bad_na.data()},
+                                            {bad_b.data(), bad_nb.data()}};
+        EXPECT_EQ(k_div->RunStage(in_bad, nullptr, nullptr, n, out.data(),
+                                  out_null.data()),
+                  UINT64_MAX)
+            << "n=" << n << " err_pos=" << err_pos;
+      }
+    }
+  }
+}
+
+TEST(JitTest, Step0ArenaStageStopsBeforeLaterOomAndRewindsDirtyLanes) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using SF = ScalarFunctionId;
+  const LambScalar div_i64{
+      {{kInput, 0},
+       {kInput, 1},
+       {kCallBuiltin, 0, 1, {}, ValueType::kInt64, {}, SF::kDiv, 2}}};
+  const LambScalar len_upper{
+      {{kInput, 0, 0, {}, ValueType::kVarChar},
+       {kCallBuiltin, 0, 0, {}, ValueType::kVarChar, {}, SF::kUpper, 1},
+       {kCallBuiltin, 1, 0, {}, ValueType::kInt64, {}, SF::kLength, 1}}};
+  const LambScalar* pair[] = {&div_i64, &len_upper};
+  auto mixed = JitInt64Kernels::CompileStage(pair);
+  auto upper_only = JitInt64Kernels::CompileStage(len_upper);
+  ASSERT_TRUE(mixed && upper_only);
+
+  QueryMemoryCoordinator coordinator(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
+                        coordinator.AcquireGrant(1));
+  const int64_t num[] = {10, 10};
+  const int64_t den_err_first[] = {0, 2};
+  const int64_t den_oom_first[] = {2, 0};
+  const StringSlice slices[] = {StringSlice::MakeInline("hello"),
+                                StringSlice::MakeInline("world")};
+  const uint64_t null_first = 1ULL;
+  const uint64_t null_second = 2ULL;
+  int64_t out0[2]{}, out1[2]{};
+  uint8_t n0[2]{}, n1[2]{};
+
+  {
+    LambStageArena arena(&tiny_grant);
+    const LambScalar::Input div_in[] = {{num, nullptr},
+                                        {den_err_first, nullptr}};
+    const LambScalar::Input str_in[] = {{slices, &null_first}};
+    const LambScalar::Output outs[] = {{div_in, nullptr, out0, n0},
+                                       {str_in, nullptr, out1, n1}};
+    EXPECT_EQ(
+        mixed->RunStage(outs, nullptr, 2, nullptr, nullptr, nullptr, &arena),
+        UINT64_MAX);
+    EXPECT_TRUE(arena.GetStatus().ok()) << arena.GetStatus();
+    EXPECT_EQ(tiny_grant.UsedBytes(), 0U);
+  }
+  {
+    LambStageArena arena(&tiny_grant);
+    const LambScalar::Input div_in[] = {{num, nullptr},
+                                        {den_oom_first, nullptr}};
+    const LambScalar::Input str_in[] = {{slices, &null_second}};
+    const LambScalar::Output outs[] = {{div_in, nullptr, out0, n0},
+                                       {str_in, nullptr, out1, n1}};
+    EXPECT_EQ(
+        mixed->RunStage(outs, nullptr, 2, nullptr, nullptr, nullptr, &arena),
+        UINT64_MAX);
+    EXPECT_EQ(arena.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+
+  constexpr size_t kRows = 1025;
+  const std::string small_text(64, 'a');
+  const std::string big_text(5000, 'b');
+  std::vector<StringSlice> many(kRows);
+  std::vector<uint64_t> many_nulls((kRows + 63) / 64, 0);
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i % 3 == 0) {
+      many_nulls[i >> 6] |= uint64_t{1} << (i & 63);
+      many[i] = StringSlice::MakeInline("");
+    } else if (i == 2 || i == 5 || i == 8 || i == 1024) {
+      many[i] = StringSlice::MakePointer(
+          big_text.data(), static_cast<uint32_t>(big_text.size()));
+    } else {
+      many[i] = StringSlice::MakePointer(
+          small_text.data(), static_cast<uint32_t>(small_text.size()));
+    }
+  }
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, slab_grant,
+                        coordinator.AcquireGrant(16384));
+  LambStageArena reuse_arena(&slab_grant);
+  const LambScalar::Input many_in{many.data(), many_nulls.data()};
+  std::vector<int64_t> lens(kRows, -1);
+  std::vector<uint8_t> len_nulls(kRows, 9);
+
+  ASSERT_EQ(upper_only->RunStage(&many_in, nullptr, nullptr, kRows, lens.data(),
+                                 len_nulls.data(), nullptr, nullptr, nullptr,
+                                 &reuse_arena),
+            kRows);
+  ASSERT_SUCCESS(reuse_arena.GetStatus());
+  for (size_t i = 0; i < kRows; ++i) {
+    if (i % 3 == 0) {
+      EXPECT_EQ(len_nulls[i], 1U);
+    } else {
+      EXPECT_EQ(len_nulls[i], 0U);
+      const int64_t want =
+          (i == 2 || i == 5 || i == 8 || i == 1024) ? 5000 : 64;
+      EXPECT_EQ(lens[i], want) << i;
+    }
+  }
+}
+
+TEST(JitTest, Step0ProbeBatchPrefetchAndWideByteCompareBoundaries) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitProbe int_probe({LowProbe::Layout::kInline, 1});
+  const JitProbe byte_probe({LowProbe::Layout::kBytes, 1});
+  ASSERT_TRUE(int_probe);
+  ASSERT_TRUE(byte_probe);
+
+  for (size_t mask : {size_t{15}, size_t{4095}}) {
+    const size_t cap = mask + 1;
+    std::vector<size_t> heads(cap, SIZE_MAX);
+    std::vector<int64_t> keys(cap, 0);
+    std::vector<LowProbe::Entry> entries(cap / 2);
+    for (size_t e = 0; e < entries.size(); ++e) {
+      const int64_t k = static_cast<int64_t>(e * 7 - 100);
+      ASSERT_NE(int_probe.Link(heads.data(), mask, keys.data(), entries.data(),
+                               e, e, MixJoinHash(static_cast<uint64_t>(k)), k),
+                LowProbe::InsertResult::kOverflow);
+    }
+    auto expected_head = [&](int64_t k) -> size_t {
+      const size_t start = MixJoinHash(static_cast<uint64_t>(k)) & mask;
+      size_t pos = start;
+      while (heads[pos] != SIZE_MAX && keys[pos] != k) {
+        pos = (pos + 1) & mask;
+        if (pos == start) return SIZE_MAX;
+      }
+      return heads[pos];
+    };
+    for (size_t count : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{9},
+                         size_t{15}, size_t{16}, size_t{17}, size_t{63},
+                         size_t{64}, size_t{65}, size_t{1025}}) {
+      constexpr size_t kBase = 2, kBegin = 3;
+      std::vector<int64_t> col(kBase + kBegin + count + 1);
+      for (size_t i = 0; i < col.size(); ++i) {
+        col[i] = (i % 2 == 0) ? static_cast<int64_t>((i % (cap / 2)) * 7 - 100)
+                              : static_cast<int64_t>(i * 7 + 3);
+      }
+      std::vector<uint32_t> sel(kBegin + count);
+      for (size_t i = 0; i < count; ++i) {
+        sel[kBegin + i] = static_cast<uint32_t>(count - 1 - i);
+      }
+      std::vector<size_t> out_dense(std::max<size_t>(count, 1), 12345);
+      std::vector<size_t> out_sel(std::max<size_t>(count, 1), 12345);
+
+      ASSERT_TRUE(int_probe.FindBatch(heads.data(), mask, keys.data(),
+                                      col.data(), nullptr, kBase, kBegin, count,
+                                      out_dense.data()));
+      ASSERT_TRUE(int_probe.FindBatch(heads.data(), mask, keys.data(),
+                                      col.data(), sel.data(), kBase, kBegin,
+                                      count, out_sel.data()));
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(out_dense[i], expected_head(col[kBase + kBegin + i]))
+            << "mask=" << mask << " count=" << count << " i=" << i;
+        EXPECT_EQ(out_sel[i], expected_head(col[kBase + sel[kBegin + i]]))
+            << "mask=" << mask << " count=" << count << " i=" << i;
+      }
+    }
+  }
+
+  // Full 4096-slot table on the prefetch path still returns SIZE_MAX on miss.
+  {
+    constexpr size_t kMask = 4095;
+    std::vector<size_t> heads(kMask + 1);
+    std::vector<int64_t> keys(kMask + 1);
+    for (size_t i = 0; i <= kMask; ++i) {
+      heads[i] = i;
+      keys[i] = static_cast<int64_t>(i);
+    }
+    std::vector<int64_t> misses(17, -999999);
+    std::vector<size_t> out(17, 0);
+    ASSERT_TRUE(int_probe.FindBatch(heads.data(), kMask, keys.data(),
+                                    misses.data(), nullptr, 0, 0, 17,
+                                    out.data()));
+    for (size_t v : out) EXPECT_EQ(v, SIZE_MAX);
+  }
+
+  // Exact-sized buffers for every wide compare_bytes length class (0, 1..3,
+  // 4..7, 8, 8k+r), including nullptr for length 0 and every single-byte flip.
+  const size_t b_heads[] = {0, SIZE_MAX};
+  const LowProbe::Slice empty_spans[] = {{0, 0}, {0, 0}};
+  EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, empty_spans, nullptr, {}), 0U);
+  EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, empty_spans, nullptr, "x"),
+            1U);
+
+  for (size_t len :
+       {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5}, size_t{6},
+        size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17},
+        size_t{31}, size_t{32}, size_t{63}, size_t{64}, size_t{65}}) {
+    std::vector<char> arena(len + 1);
+    arena[0] = '!';
+    for (size_t i = 0; i < len; ++i) {
+      arena[1 + i] = static_cast<char>((i * 37) & 0xff);
+    }
+    const LowProbe::Slice spans[] = {{1, len}, {0, 0}};
+    std::vector<char> needle(arena.begin() + 1, arena.end());
+
+    EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, spans, arena.data(),
+                                    {needle.data(), len}),
+              0U)
+        << "len=" << len;
+    EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, spans, arena.data(),
+                                    {needle.data(), len - 1}),
+              1U)
+        << "len=" << len;
+    for (size_t pos = 0; pos < len; ++pos) {
+      needle[pos] ^= 1;
+      EXPECT_EQ(byte_probe.ByteBucket(b_heads, 1, 0, spans, arena.data(),
+                                      {needle.data(), len}),
+                1U)
+          << "len=" << len << " pos=" << pos;
+      needle[pos] ^= 1;
+    }
+  }
+}
+
+TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  cache.Reclaim(SIZE_MAX);
+  const auto stage = AffineStage();
+  const auto pred = PredicateStage(BinaryOperation::kEquals);
+  const LambScalar* progs[] = {&stage};
+  const JitPackedLayout layout{.bits = 7};
+  const uint8_t col_map[] = {0};
+
+#ifdef TINYLAMB_HAS_LLVM
+  auto& engine = jit_detail::SharedOrcJitEngine::Global();
+  const uint64_t before = engine.TotalCompilesForTest();
+#endif
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupStage(progs, &pred).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupSelection(pred).has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupPackedSelection(
+                   pred, std::span(&layout, 1), col_map)
+                   .has_value());
+#ifdef TINYLAMB_HAS_LLVM
+  EXPECT_EQ(engine.TotalCompilesForTest(), before);
+#endif
+  if (!JitInt64Kernels::Available()) return;
+
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(stage).has_value());
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(progs, &pred).has_value());
+  ASSERT_TRUE(JitInt64Kernels::CompileSelection(pred).has_value());
+  ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
+                  pred, std::span(&layout, 1), col_map)
+                  .has_value());
+#ifdef TINYLAMB_HAS_LLVM
+  const uint64_t after_compile = engine.TotalCompilesForTest();
+#endif
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto saved = budget.ColumnarPoolLimit();
+  const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
+  budget.SetColumnarPoolLimitForTest(
+      jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes - 1);
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(progs, &pred).has_value());
+  EXPECT_TRUE(JitInt64Kernels::LookupSelection(pred).has_value());
+  EXPECT_TRUE(JitInt64Kernels::LookupPackedSelection(
+                  pred, std::span(&layout, 1), col_map)
+                  .has_value());
+  EXPECT_FALSE(JitInt64Kernels::LookupSelection(
+                   PredicateStage(BinaryOperation::kNotEquals))
+                   .has_value());
+  budget.SetColumnarPoolLimitForTest(saved);
+#ifdef TINYLAMB_HAS_LLVM
+  EXPECT_EQ(engine.TotalCompilesForTest(), after_compile);
+#endif
+
+  // M8: Int64KernelsCache retains > 64 distinct packed-layout kernels without
+  // evicting the earliest entry.
+  cache.Reclaim(SIZE_MAX);
+  std::vector<JitPackedLayout> layouts;
+  for (uint8_t bits = 1; bits <= 36; ++bits) {
+    layouts.push_back({.bits = bits, .msb_first = false});
+    layouts.push_back({.bits = bits, .msb_first = true});
+  }
+  ASSERT_EQ(layouts.size(), 72U);
+  for (const auto& l : layouts) {
+    ASSERT_TRUE(
+        JitInt64Kernels::CompilePackedSelection(pred, std::span(&l, 1), col_map)
+            .has_value());
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  const uint64_t after_72 = engine.TotalCompilesForTest();
+#endif
+  for (const auto& l : layouts) {
+    EXPECT_TRUE(
+        JitInt64Kernels::LookupPackedSelection(pred, std::span(&l, 1), col_map)
+            .has_value());
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  EXPECT_EQ(engine.TotalCompilesForTest(), after_72);
+#endif
+
+  cache.Reclaim(SIZE_MAX);
+  EXPECT_FALSE(JitInt64Kernels::LookupPackedSelection(
+                   pred, std::span(&layouts.front(), 1), col_map)
+                   .has_value());
 }
 
 }  // namespace tinylamb
