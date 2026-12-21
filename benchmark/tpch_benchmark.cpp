@@ -37,6 +37,7 @@
 #include "executor/executor_base.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -751,13 +752,17 @@ bool ParseRow(std::string_view line, const TableSpec& table, tinylamb::Row* row,
         break;
       }
       case FieldKind::kNumeric: {
-        double value = 0;
-        if (!ParseDouble(fields[i], &value)) {
+        tinylamb::StatusOr<tinylamb::Numeric128> numeric =
+            tinylamb::Numeric128::Parse(fields[i],
+                                        tinylamb::Numeric128::kDefaultPrecision,
+                                        tinylamb::Numeric128::kDefaultScale);
+        if (!numeric.HasValue()) {
           *error = std::string(table.name) + " invalid numeric at column " +
-                   std::to_string(i + 1);
+                   std::to_string(i + 1) + ": " +
+                   numeric.GetStatus().GetMessage();
           return false;
         }
-        values.emplace_back(value);
+        values.push_back(tinylamb::Value::Numeric(numeric.MoveValue()));
         break;
       }
       case FieldKind::kString:
