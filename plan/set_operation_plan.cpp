@@ -64,8 +64,14 @@ ValueType CommonSetValueType(ValueType left, ValueType right) {
     return ValueType::kDouble;
   }
   // Incompatible domains are rejected by SetOperationExecutor at runtime.
-  return is_pair(ValueType::kDate, ValueType::kVarChar) ? ValueType::kDate
-                                                        : left;
+  for (const ValueType tv :
+       {ValueType::kDate, ValueType::kTimestamp, ValueType::kDatetime,
+        ValueType::kTime, ValueType::kInterval}) {
+    if (is_pair(tv, ValueType::kVarChar)) {
+      return tv;
+    }
+  }
+  return left;
 }
 
 template <typename Fn>

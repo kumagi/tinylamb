@@ -30,10 +30,12 @@
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/grouped_pipeline_lowering.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
+#include "type/interval.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -806,6 +808,58 @@ TEST(GroupedLoweringScalarGrantTest, MatchesBoundedScalarAggregate) {
     }
   }
   ASSERT_EQ(ro.Abort(), Status::kSuccess);
+}
+
+TEST(SetOpTemporalCoercionSqlTest, CoercesStringArmsAndRejectsInvalid) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_setop_" + RandomString()));
+  SqlEngine engine(*db);
+  auto ctx = db->BeginContext();
+  const auto run = [&](std::string_view sql) -> StatusOr<std::vector<Row>> {
+    ASSIGN_OR_RETURN(QueryResult, res, engine.Execute(ctx, sql));
+    std::vector<Row> rows = res.Collect();
+    if (!res.GetStatus().ok()) {
+      return res.GetStatus();
+    }
+    return rows;
+  };
+
+  const auto ts =
+      run("(SELECT '2026-01-02 03:04:05+00' AS v "
+          "UNION DISTINCT SELECT TIMESTAMP '2026-01-02T03:04:05Z') "
+          "UNION ALL SELECT '2026-01-03 00:00:00+00' ORDER BY v");
+  const auto dt =
+      run("SELECT DATETIME '2026-01-02 03:04:05' AS v "
+          "UNION DISTINCT SELECT '2026-01-02T03:04:05'");
+  const auto tm =
+      run("SELECT '03:04:05' AS v UNION DISTINCT SELECT TIME '03:04:05.000'");
+  const auto iv =
+      run("SELECT INTERVAL 2 DAY AS v UNION DISTINCT SELECT '0-0 2 0:0:0'");
+  const auto bad_text = run(
+      "SELECT TIMESTAMP '2026-01-02 03:04:05+00' UNION ALL SELECT 'not-a-ts'");
+  const auto bad_json =
+      run("SELECT TIMESTAMP '2026-01-02 03:04:05+00' "
+          "UNION ALL SELECT JSON '\"2026-01-02 03:04:05+00\"'");
+
+  ASSERT_TRUE(ts.HasValue()) << ts.GetStatus();
+  EXPECT_EQ(ts.Value(),
+            (std::vector<Row>{Row({Value::Timestamp(*ParseTimestampText(
+                                  "2026-01-02 03:04:05+00"))}),
+                              Row({Value::Timestamp(*ParseTimestampText(
+                                  "2026-01-03 00:00:00+00"))})}));
+  ASSERT_TRUE(dt.HasValue()) << dt.GetStatus();
+  EXPECT_EQ(dt.Value(), (std::vector<Row>{Row({Value::Datetime(
+                            *ParseDatetimeText("2026-01-02 03:04:05"))})}));
+  ASSERT_TRUE(tm.HasValue()) << tm.GetStatus();
+  EXPECT_EQ(tm.Value(),
+            (std::vector<Row>{
+                Row({Value::TimeFromNanos(*ParseTimeText("03:04:05"))})}));
+  ASSERT_TRUE(iv.HasValue()) << iv.GetStatus();
+  EXPECT_EQ(iv.Value(),
+            (std::vector<Row>{Row({Value::Interval(IntervalValue{0, 2, 0})})}));
+  EXPECT_FALSE(bad_text.HasValue());
+  EXPECT_FALSE(bad_json.HasValue());
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
 }  // namespace

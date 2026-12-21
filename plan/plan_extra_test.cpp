@@ -238,6 +238,28 @@ TEST(SetOperationPlanExtraTest, SchemaCoercionAndErrors) {
   SetOperationPlan same({int_child, int_child}, SetOperationKind::kUnionAll);
   EXPECT_EQ(same.GetSchema().GetColumn(0).Type(), ValueType::kInt64);
 
+  // Temporal + VARCHAR coerces to the temporal type in either order without
+  // carrying a VARCHAR collation onto the temporal output column.
+  Column ci_text("a", ValueType::kVarChar);
+  ci_text.SetCollation(1);
+  Plan text_child =
+      std::make_shared<ValuesPlan>(Schema("t", {ci_text}), std::vector<Row>{});
+  for (const ValueType tv :
+       {ValueType::kDate, ValueType::kTimestamp, ValueType::kDatetime,
+        ValueType::kTime, ValueType::kInterval}) {
+    Plan temp_child = std::make_shared<ValuesPlan>(
+        Schema("t", {Column("a", tv)}), std::vector<Row>{});
+    for (const SetOperationKind kind :
+         {SetOperationKind::kUnionAll, SetOperationKind::kUnion}) {
+      const SetOperationPlan lhs({temp_child, text_child}, kind);
+      const SetOperationPlan rhs({text_child, temp_child}, kind);
+      EXPECT_EQ(lhs.GetSchema().GetColumn(0).Type(), tv);
+      EXPECT_EQ(lhs.GetSchema().GetColumn(0).GetCollation(), 0U);
+      EXPECT_EQ(rhs.GetSchema().GetColumn(0).Type(), tv);
+      EXPECT_EQ(rhs.GetSchema().GetColumn(0).GetCollation(), 0U);
+    }
+  }
+
   const Schema wide(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   Plan wide_child = std::make_shared<ValuesPlan>(

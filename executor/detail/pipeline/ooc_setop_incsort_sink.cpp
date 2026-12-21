@@ -14,6 +14,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
@@ -130,9 +131,13 @@ StatusOr<ValueType> CommonSetValueType(ValueType a, ValueType b) {
       (a == ValueType::kDouble && b == ValueType::kNumeric)) {
     return ValueType::kDouble;
   }
-  if ((a == ValueType::kDate && b == ValueType::kVarChar) ||
-      (b == ValueType::kDate && a == ValueType::kVarChar)) {
-    return ValueType::kDate;
+  for (const ValueType tv :
+       {ValueType::kDate, ValueType::kTimestamp, ValueType::kDatetime,
+        ValueType::kTime, ValueType::kInterval}) {
+    if ((a == tv && b == ValueType::kVarChar) ||
+        (b == tv && a == ValueType::kVarChar)) {
+      return tv;
+    }
   }
   if ((a == ValueType::kStruct && b == ValueType::kVarChar) ||
       (b == ValueType::kStruct && a == ValueType::kVarChar)) {
@@ -165,6 +170,12 @@ Status CoerceValuesToTypes(std::span<Value> vals, const TypeVec& types) {
     } else if (t == ValueType::kDate && v.type == ValueType::kVarChar) {
       ASSIGN_OR_RETURN(Value, d, Value::TryDate(v.value.varchar_value));
       v = std::move(d);
+    } else if ((t == ValueType::kTimestamp || t == ValueType::kDatetime ||
+                t == ValueType::kTime || t == ValueType::kInterval) &&
+               v.type == ValueType::kVarChar && !v.IsJson() &&
+               (t == ValueType::kInterval || !v.IsInterval())) {
+      ASSIGN_OR_RETURN(Value, tv, TryCastScalarText(v.value.varchar_value, t));
+      v = std::move(tv);
     } else if (t == ValueType::kStruct && v.type == ValueType::kVarChar) {
       v.type = ValueType::kStruct;
     } else if (t == ValueType::kVarChar && v.type == ValueType::kStruct) {
