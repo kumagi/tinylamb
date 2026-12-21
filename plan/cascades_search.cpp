@@ -30,6 +30,8 @@
 #include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/cost_model.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
@@ -52,6 +54,7 @@
 #include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
+#include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/search/order_fsm.hpp"
@@ -2325,14 +2328,129 @@ double EstimateMemorySpillCost(OperatorCostKind kind, double rows,
     return 0.0;
   }
   const double fan = std::clamp(b.max_memory_bytes / 65536.0, 2.0, 32.0);
-  const double spilled =
-      std::max(0.0, rows - (b.max_memory_bytes / b.row_size_bytes));
+  const double spilled_bytes = std::max(0.0, bytes - b.max_memory_bytes);
   const double passes = std::log(bytes / b.max_memory_bytes) / std::log(fan);
-  const double mult = b.io_spill_cost_multiplier *
-                      (kind == OperatorCostKind::kHashJoin ? 1.5 : 1.0);
-  const double cost = spilled * (1.0 + passes) * mult;
+  const double mult = cost_model::kDefaultWeights.spill_byte_factor *
+                      (b.io_spill_cost_multiplier / 3.5) *
+                      (kind == OperatorCostKind::kHashJoin ? 2.0 : 1.0);
+  const double cost = spilled_bytes * (1.0 + passes) * mult;
   return std::isfinite(cost) ? cost : kPen;
 }
+
+namespace {
+
+size_t EstimateColumnBytes(const Column& c) noexcept {
+  if (c.IsVector()) {
+    return std::max<size_t>(
+        32, (static_cast<size_t>(c.VectorDimension()) * sizeof(float)) + 16);
+  }
+  if (OneOf(c.Type(), VT::kNumeric, VT::kInterval)) {
+    return 24;
+  }
+  if (OneOf(c.Type(), VT::kTimestamp, VT::kDatetime)) {
+    return 16;
+  }
+  if (c.Type() == VT::kTime) {
+    return 8;
+  }
+  if (OneOf(c.Type(), VT::kVarChar, VT::kBytes)) {
+    return c.MaxLength() > 0 ? 24 + static_cast<size_t>(std::clamp<uint64_t>(
+                                        c.MaxLength() / 2, 16, 4096))
+                             : 64;
+  }
+  if (OneOf(c.Type(), VT::kArray, VT::kStruct)) {
+    return 128;
+  }
+  return 8;
+}
+
+double ScoreForLimitProps(double total_cost, double startup_cost,
+                          double est_rows, const PP& props) noexcept {
+  if (props.limit_hint == kMaxSize || props.limit_hint == 0 ||
+      !std::isfinite(est_rows) || est_rows <= 0.0) {
+    return total_cost;
+  }
+  const double lim = static_cast<double>(props.limit_hint);
+  if (lim >= est_rows) {
+    return total_cost;
+  }
+  return cost_model::PlanCost{.startup = startup_cost, .total = total_cost}
+      .ScoreForLimit(lim / est_rows);
+}
+
+double ComputeCombinedStartup(const LE& e, const PlanAlternative& alt,
+                              const std::vector<BestPlan>& kids,
+                              double total_cost) {
+  if (alt.has_startup_cost && std::isfinite(alt.startup_cost)) {
+    return std::clamp(alt.startup_cost, 0.0, total_cost);
+  }
+  if (kids.empty()) {
+    const PlanKind pk = alt.plan ? alt.plan->NodeKind() : PlanKind::kOther;
+    if (pk == PlanKind::kEmpty || pk == PlanKind::kDummyScan) {
+      return 0.0;
+    }
+    return std::min(total_cost, 16.0);
+  }
+  const PlanBase* unwrapped = alt.plan.get();
+  while (unwrapped != nullptr &&
+         (unwrapped->NodeKind() == PlanKind::kSelection ||
+          unwrapped->NodeKind() == PlanKind::kRelationRename)) {
+    unwrapped = unwrapped->NodeKind() == PlanKind::kSelection
+                    ? static_cast<const SelectionPlan*>(unwrapped)->Src().get()
+                    : static_cast<const RelationRenamePlan*>(unwrapped)
+                          ->GetSource()
+                          .get();
+  }
+  const PlanKind pk =
+      unwrapped != nullptr ? unwrapped->NodeKind() : PlanKind::kOther;
+  if (pk == PlanKind::kEmpty) {
+    return 0.0;
+  }
+  if (kids.size() == 1) {
+    if (OneOf(pk, PlanKind::kSort, PlanKind::kIncrementalSort, PlanKind::kTopN,
+              PlanKind::kWindow, PlanKind::kDistinct,
+              PlanKind::kSortDistinct) ||
+        (pk == PlanKind::kAggregation &&
+         static_cast<const AggregationPlan*>(unwrapped)->Strategy() !=
+             AggregationStrategy::kStream)) {
+      return cost_model::CombineBlocking(
+                 {.startup = kids[0].startup_cost, .total = kids[0].cost},
+                 {.startup = alt.local_cost, .total = alt.local_cost})
+          .startup;
+    }
+    return cost_model::CombinePipelined(
+               {.startup = kids[0].startup_cost, .total = kids[0].cost},
+               {.startup = 0.0, .total = alt.local_cost})
+        .startup;
+  }
+  if (kids.size() == 2 && pk == PlanKind::kProduct &&
+      !alt.child_cost_override.has_value()) {
+    const auto* prod = static_cast<const ProductPlan*>(unwrapped);
+    if (!prod->PrefersBatchNestedLoop()) {
+      const bool bl = prod->BuildLeft();
+      const BestPlan& build_bp = bl ? kids[0] : kids[1];
+      const BestPlan& probe_bp = bl ? kids[1] : kids[0];
+      return std::min(
+          total_cost,
+          cost_model::CombineBlocking(
+              {.startup = build_bp.startup_cost, .total = build_bp.cost},
+              {.startup = alt.local_cost, .total = alt.local_cost},
+              {.startup = probe_bp.startup_cost, .total = probe_bp.cost})
+              .startup);
+    }
+  }
+  if (alt.child_cost_override.has_value()) {
+    return std::min(total_cost, kids[0].startup_cost);
+  }
+  double sum_startup = 0.0;
+  for (const BestPlan& kp : kids) {
+    sum_startup += kp.startup_cost;
+  }
+  (void)e;
+  return std::min(total_cost, sum_startup);
+}
+
+}  // namespace
 
 size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
   if (schema.ColumnCount() == 0) {
@@ -2340,21 +2458,7 @@ size_t EstimateSchemaRowBytes(const Schema& schema, size_t floor_bytes) {
   }
   size_t total = 16;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    const Column& c = schema.GetColumn(i);
-    const size_t w =
-        c.IsVector()
-            ? std::max<size_t>(32, (static_cast<size_t>(c.VectorDimension()) *
-                                    sizeof(float)) +
-                                       16)
-        : OneOf(c.Type(), VT::kNumeric, VT::kInterval)   ? 24
-        : OneOf(c.Type(), VT::kTimestamp, VT::kDatetime) ? 16
-        : OneOf(c.Type(), VT::kVarChar, VT::kBytes)
-            ? (c.MaxLength() > 0
-                   ? 24 + static_cast<size_t>(
-                              std::clamp<uint64_t>(c.MaxLength() / 2, 16, 4096))
-                   : 64)
-        : OneOf(c.Type(), VT::kArray, VT::kStruct) ? 128
-                                                   : 8;
+    const size_t w = EstimateColumnBytes(schema.GetColumn(i));
     if (total > kMaxSize - w) {
       return kMaxSize;
     }
@@ -2395,7 +2499,8 @@ size_t EffectiveEstimatedRowBytes(const RuleContext& context,
         }
       }
       if (w == 0) {
-        w = EstimateSchemaRowBytes(Schema("", {c}), 8);
+        // Use per-column width without adding a 16-byte row header per column.
+        w = EstimateColumnBytes(c);
       }
       if (measured_total > kMaxSize - w) {
         return kMaxSize;
@@ -2411,7 +2516,9 @@ size_t EffectiveEstimatedRowBytes(const RuleContext& context,
              : default_row_bytes;
 }
 
-size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept {
+size_t DefaultPlannerOperatorMemoryBudgetBytes(
+    size_t concurrent_blocking_ops) noexcept {
+  const size_t ops = std::max<size_t>(1, concurrent_blocking_ops);
   const auto& pb = ProcessMemoryBudget::Global();
   const size_t ov = pb.OpMemoryOverrideBytes();
   if (pb.AlwaysSpillEnabled()) {
@@ -2421,8 +2528,11 @@ size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept {
   if (ov > 0) {
     return ov;
   }
-  const size_t nom = QueryMemoryGrant().OperatorBudgetBytes(0);
-  return nom > 0 ? nom : (size_t{64} << 20);
+  const size_t qlim = QueryMemoryBudget::Global().Limit();
+  if (qlim > 0) {
+    return std::max<size_t>(size_t{256} << 10, qlim / ops);
+  }
+  return (size_t{64} << 20) / ops;
 }
 
 const RuleContext& RuleContext::Empty() {
@@ -3523,8 +3633,11 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
         if (const auto it = best_.find(f.key); it != best_.end()) {
           const MemoizedBest& en = it->second;
           if (branch_and_bound_active_ && std::isfinite(f.ub) &&
-              (en.exact ? (en.best && en.best->cost >= f.ub)
-                        : f.ub <= en.failed_lower_bound)) {
+              (en.exact
+                   ? (en.best && ScoreForLimitProps(
+                                     en.best->cost, en.best->startup_cost,
+                                     en.best->estimated_rows, f.props) >= f.ub)
+                   : f.ub <= en.failed_lower_bound)) {
             ++pruned_branches_;
             deliver_and_pop(OptResult{.best = std::nullopt, .pruned = true});
             break;
@@ -3710,7 +3823,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
         if (f.child_idx < e.children.size()) {
           const double cur = std::min(f.ub, f.best_score);
           double cb = kInf;
-          if (branch_and_bound_active_ && !is_empty && std::isfinite(cur)) {
+          if (branch_and_bound_active_ && !is_empty && std::isfinite(cur) &&
+              f.props.limit_hint == kMaxSize) {
             if (f.ccost >= cur) {
               ++pruned_branches_;
               f.any_pruned = true;
@@ -3751,7 +3865,7 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 : ccost;
         const double pre = std::min(f.ub, f.best_score);
         if (branch_and_bound_active_ && !is_empty && std::isfinite(pre) &&
-            min_cc >= pre) {
+            f.props.limit_hint == kMaxSize && min_cc >= pre) {
           ++pruned_branches_;
           f.any_pruned = true;
           ++f.task_idx;
@@ -3834,7 +3948,10 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 }
                 const double acc = alt.child_cost_override.value_or(ccost);
                 double cost = acc + alt.local_cost;
-                double score = cost;
+                double startup_cost =
+                    ComputeCombinedStartup(e, alt, f.kids, cost);
+                double score = ScoreForLimitProps(cost, startup_cost,
+                                                  alt.estimated_rows, f.props);
                 const bool order_satisfied =
                     !f.need_ord ||
                     OrderSatisfiedByPlan(memo_, mg, alt.plan, f.props,
@@ -3847,9 +3964,13 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                                           ? std::max(0.0, alt.estimated_rows)
                                           : 0.0;
                   const MemoryBudget sb = EffectiveMemoryBudget(
-                      ctx, alt.plan->GetSchema(), size_t{64} << 20, 64);
+                      ctx, alt.plan->GetSchema(),
+                      DefaultPlannerOperatorMemoryBudgetBytes(
+                          ctx.concurrent_blocking_ops),
+                      64);
                   const double sort_cost =
-                      (rows * std::log2(std::max(2.0, rows))) +
+                      (rows * std::log2(std::max(2.0, rows)) *
+                       cost_model::kDefaultWeights.sort_compare) +
                       EstimateMemorySpillCost(OperatorCostKind::kSort, rows,
                                               sb);
                   score += sort_cost;
@@ -3880,7 +4001,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                                     .children_cost = acc,
                                     .group = f.g,
                                     .expression_index = task.expr_idx,
-                                    .explain_info = node_info};
+                                    .explain_info = node_info,
+                                    .startup_cost = startup_cost};
                   if (!f.is_root) {
                     const bool is_passthrough =
                         rg::any_of(f.kids, [&](const BestPlan& kp) {
@@ -3940,8 +4062,10 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           const double rows = std::isfinite(base_bp.estimated_rows)
                                   ? std::max(0.0, base_bp.estimated_rows)
                                   : 0.0;
+          const size_t def_mem = DefaultPlannerOperatorMemoryBudgetBytes(
+              ctx.concurrent_blocking_ops);
           const MemoryBudget sb = EffectiveMemoryBudget(
-              ctx, base_bp.plan->GetSchema(), size_t{64} << 20, 64);
+              ctx, base_bp.plan->GetSchema(), def_mem, 64);
           std::vector<SortKey> enforcer_keys =
               BuildEnforcerKeys(f.req_ord, f.req_asc, f.props);
           Plan wrapped;
@@ -3957,17 +4081,19 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 enforcer_keys.end());
             const double group_est = std::max(
                 1.0, rows / std::pow(10.0, static_cast<double>(prefix_len)));
-            sort_cost = rows * std::log2(std::max(2.0, group_est));
+            sort_cost = rows * std::log2(std::max(2.0, group_est)) *
+                        cost_model::kDefaultWeights.sort_compare;
             wrapped = std::make_shared<IncrementalSortPlan>(
                 base_bp.plan, std::move(pfx_keys), std::move(sfx_keys));
             rule_name = "incremental_sort_enforcer";
           } else {
             sort_cost =
-                (rows * std::log2(std::max(2.0, rows))) +
+                (rows * std::log2(std::max(2.0, rows)) *
+                 cost_model::kDefaultWeights.sort_compare) +
                 EstimateMemorySpillCost(OperatorCostKind::kSort, rows, sb);
             SortMemoryPolicy mp;
             mp.memory_budget_bytes =
-                EffectiveOperatorMemoryBudgetBytes(ctx, size_t{64} << 20);
+                EffectiveOperatorMemoryBudgetBytes(ctx, def_mem);
             mp.estimated_row_bytes =
                 EffectiveEstimatedRowBytes(ctx, base_bp.plan->GetSchema(), 64);
             wrapped =
@@ -4003,7 +4129,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                               .children_cost = base_bp.cost,
                               .group = f.g,
                               .expression_index = base_bp.expression_index,
-                              .explain_info = std::move(einfo)};
+                              .explain_info = std::move(einfo),
+                              .startup_cost = total_cost};
             if (f.is_root) {
               f.best_alt =
                   PlanAlternative{.plan = std::move(wrapped),

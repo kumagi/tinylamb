@@ -538,7 +538,7 @@ TEST_F(ImplementationRulesTest,
   ASSERT_NE(spill_prod, nullptr);
   EXPECT_EQ(fit_prod->GetHashJoinMode(), HashJoinMode::kInMemory);
   EXPECT_EQ(spill_prod->GetHashJoinMode(), HashJoinMode::kHybrid);
-  EXPECT_DOUBLE_EQ(fit_alts[0].local_cost, 200.0);
+  EXPECT_DOUBLE_EQ(fit_alts[0].local_cost, 250.0);
   EXPECT_GT(spill_alts[0].local_cost, fit_alts[0].local_cost);
 
   const std::vector<BestPlan> skew_children{

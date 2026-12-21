@@ -3920,7 +3920,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   cascades::RuleContext rctx;
   rctx.transaction = &ctx;
   rctx.operator_memory_budget_bytes =
-      cascades::DefaultPlannerOperatorMemoryBudgetBytes();
+      cascades::DefaultPlannerOperatorMemoryBudgetBytes(1);
   cascades::SearchEngine eng(memo, cascades::RuleSet::Default());
   auto best = eng.Optimize(top_group, req, DefaultImplementationRules(), rctx);
   if (!best || !best->plan) {
@@ -3956,10 +3956,23 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   cascades::RuleContext rctx;
   rctx.transaction = &ctx;
   rctx.query = &input_query;
+  const size_t blocking_ops = std::max<size_t>(
+      1, (input_query.from_.size() > 1 ? input_query.from_.size() - 1 : 0) +
+             (!input_query.grouping_keys_.empty() ? 1U : 0U) +
+             (!input_query.order_expressions_.empty() ? 1U : 0U) +
+             (input_query.distinct_ ? 1U : 0U));
+  rctx.query_memory_budget_bytes = opts.query_memory_budget_bytes;
+  rctx.concurrent_blocking_ops = blocking_ops;
   rctx.operator_memory_budget_bytes =
       opts.operator_memory_budget_bytes > 0
           ? opts.operator_memory_budget_bytes
-          : cascades::DefaultPlannerOperatorMemoryBudgetBytes();
+          : (opts.query_memory_budget_bytes > 0
+                 ? std::max<size_t>(
+                       size_t{256} << 10,
+                       opts.query_memory_budget_bytes / blocking_ops)
+                 : cascades::DefaultPlannerOperatorMemoryBudgetBytes(
+                       blocking_ops));
+  rctx.effective_dop = opts.effective_dop;
   rctx.cardinality_oracle = opts.cardinality_oracle;
   rctx.ce_feedback = opts.ce_feedback;
 

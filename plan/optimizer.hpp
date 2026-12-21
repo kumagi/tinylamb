@@ -32,7 +32,9 @@ struct OptimizerOptions {
   size_t search_step_budget{0};  // 0 = unlimited (still bounded by cap)
   size_t max_memo_groups{0};     // 0 = unlimited (bounded by step/deadline)
   size_t max_memo_exprs{0};      // 0 = unlimited (bounded by expression_cap)
+  size_t query_memory_budget_bytes{0};
   size_t operator_memory_budget_bytes{0};
+  size_t effective_dop{0};  // 0 = auto via ParallelWorkerCount
   bool allow_snapshot_proof_scans{true};
   // Oracle-CE hook (Phase 1B): inject true cardinalities by relation set for
   // separating CE error from cost-model / search-space error.

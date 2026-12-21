@@ -811,6 +811,9 @@ struct RuleContext {
       scan_projections;
   const ImplementationRuleSet* implementation_rules{nullptr};
   size_t operator_memory_budget_bytes{0};
+  size_t query_memory_budget_bytes{0};
+  size_t concurrent_blocking_ops{1};
+  size_t effective_dop{0};  // 0 = auto via ParallelWorkerCount
   const DistributedStage* distribution{nullptr};
   std::function<std::optional<double>(const std::vector<std::string>&)>
       cardinality_oracle;
@@ -897,7 +900,8 @@ struct MemoryBudget {
   return budget;
 }
 
-[[nodiscard]] size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept;
+[[nodiscard]] size_t DefaultPlannerOperatorMemoryBudgetBytes(
+    size_t concurrent_blocking_ops = 1) noexcept;
 
 struct PlanAlternative {
   Plan plan;
@@ -907,6 +911,8 @@ struct PlanAlternative {
   std::string rule_name{};
   PhysicalProperties required_properties{};
   PhysicalProperties provided_properties{};
+  double startup_cost{0.0};
+  bool has_startup_cost{false};
 };
 
 void AttachPlanExplainInfo(PlanAlternative& alternative,
@@ -973,6 +979,7 @@ struct BestPlan {
   GroupId group{kInvalidGroup};
   size_t expression_index{0};
   std::optional<PlanExplainInfo> explain_info{};
+  double startup_cost{0.0};
 };
 
 class SearchEngine {
