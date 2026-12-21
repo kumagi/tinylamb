@@ -2437,6 +2437,16 @@ double ColumnStats::EstimateRange(const std::optional<Value>& raw_lower,
       return (lower_inclusive && upper_inclusive) ? EstimateEqual(*cl) : 0;
     }
   }
+  if (histogram_.empty() && most_common_values_.empty() &&
+      non_null_count_ > 0) {
+    if (cl && cu) {
+      return Dbl(non_null_count_) * 0.25;
+    }
+    if (cl || cu) {
+      return Dbl(non_null_count_) / 3.0;
+    }
+    return Dbl(non_null_count_);
+  }
   const double before_upper =
       cu ? EstimateLessThan(*cu) + (upper_inclusive ? EstimateEqual(*cu) : 0.0)
          : Dbl(non_null_count_);

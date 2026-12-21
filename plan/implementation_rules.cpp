@@ -2609,7 +2609,7 @@ Alts ImplementSortStrategy(SortStrategy target, const LE& le, const BPs& ch,
 }
 
 Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
-                 double in_rows, std::optional<double> cc = {}) {
+                 double in_rows, const RC& ctx, std::optional<double> cc = {}) {
   std::vector<TopNKey> keys;
   keys.reserve(skeys.size());
   for (const SortKey& k : skeys) {
@@ -2622,7 +2622,7 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
   const double sort_width = le.with_ties ? in_rows : cap;
   double cost = in_rows * std::log2(std::max(2.0, sort_width));
   if (le.with_ties) {
-    const SortMemoryPolicy m;
+    const SortMemoryPolicy m = MakeSortMem(child->GetSchema(), ctx);
     cost = SortSpillCost(in_rows, m);
   }
   return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
@@ -3162,7 +3162,7 @@ Alts ImplTopN(const RuleArgs& a) {
         prep->rows, ToD(a.le.limit_count) + ToD(a.le.limit_offset) + gr);
     return mk_lim(std::move(sorted), read * std::log2(std::max(2.0, gr)));
   }
-  return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows);
+  return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows, a.ctx);
 }
 Alts ImplSkipScanDistinct(const RuleArgs& a) {
   const auto* proj = dynamic_cast<const ProjectionPlan*>(a.ch[0].plan.get());
@@ -3285,7 +3285,7 @@ Alts ImplLimit(const RuleArgs& a) {
   const auto sort = std::dynamic_pointer_cast<SortPlan>(ch.plan);
   if (le.limit_count != 0 && sort) {
     return MakeTopNAlt(sort->Child(), sort->Keys(), le, ch.estimated_rows,
-                       ch.children_cost);
+                       a.ctx, ch.children_cost);
   }
   if (le.with_ties && le.limit_count != 0) {
     return {};

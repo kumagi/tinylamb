@@ -38,6 +38,10 @@ class MinMaxIndexPlan final : public PlanBase {
   [[nodiscard]] size_t AccessRowCount() const override { return 1; }
   [[nodiscard]] size_t EmitRowCount() const override { return 1; }
   [[nodiscard]] const Plan& Child() const { return child_; }
+  [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
+    return child_ != nullptr ? std::vector<const PlanBase*>{child_.get()}
+                             : std::vector<const PlanBase*>{};
+  }
   [[nodiscard]] const NamedExpression& Aggregate() const { return aggregate_; }
   [[nodiscard]] bool Reverse() const { return reverse_; }
   [[nodiscard]] size_t ValueSlot() const { return value_slot_; }

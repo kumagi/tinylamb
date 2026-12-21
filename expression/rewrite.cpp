@@ -1992,6 +1992,29 @@ E R_RegexPrefix(const E& expr) {
              ? Bin(in, BO::kLike, Lit(Value(prefix + "%")))
              : E{};
 }
+E R_IsDistinctSimplify(const E& expr) {
+  const auto& bin = AsBin(expr);
+  const BO op = bin.Op();
+  if (op != BO::kIsDistinctFrom && op != BO::kIsNotDistinctFrom) {
+    return {};
+  }
+  const E& l = bin.Left();
+  const E& r = bin.Right();
+  if (!l || !r) {
+    return {};
+  }
+  const bool is_distinct = (op == BO::kIsDistinctFrom);
+  if (IsConst(r) && CVal(r).IsNull()) {
+    return Un(l, is_distinct ? UO::kIsNotNull : UO::kIsNull);
+  }
+  if (IsConst(l) && CVal(l).IsNull()) {
+    return Un(r, is_distinct ? UO::kIsNotNull : UO::kIsNull);
+  }
+  if (Same(l, r) && SafeDup(l)) {
+    return Lit(Value(int64_t{is_distinct ? 0 : 1}));
+  }
+  return {};
+}
 E R_LikeMatchAll(const E& expr) {
   const auto& bin = AsBin(expr);
   if (bin.Op() != BO::kLike || !bin.Left() || !IsConst(bin.Right())) {
@@ -2428,6 +2451,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        true);
     a1("like_match_all_to_is_not_null", lc(BO::kLike, "pattern"),
        R_LikeMatchAll, true, true);
+    a1("is_distinct_from_simplify", ab(), R_IsDistinctSimplify);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("deterministic_function_cse", Any(), R_DetCse);
