@@ -796,18 +796,51 @@ struct StageDiagFrame {
   vector<uint8_t> input_elem_bytes;
   uint32_t literal_slots{};
 };
+static_assert(static_cast<uint8_t>(DecimalLayout::kNone) == 0);
+static_assert(LambScalar::DecimalInput{}.layout == DecimalLayout::kNone);
+static_assert(LambScalar::DecimalInput{}.scale == kUnspecifiedDecimalScale);
+
+struct Numeric128Layout {
+  int64_t hi;
+  uint64_t lo;
+  uint8_t scale;
+};
+static_assert(std::is_standard_layout_v<Numeric128> &&
+              std::is_trivially_copyable_v<Numeric128> &&
+              sizeof(Numeric128) == sizeof(Numeric128Layout) &&
+              sizeof(Numeric128) == 24 && alignof(Numeric128) == 8 &&
+              offsetof(Numeric128Layout, hi) == 0 &&
+              offsetof(Numeric128Layout, lo) == 8 &&
+              offsetof(Numeric128Layout, scale) == 16);
+static_assert([] {
+  constexpr auto n =
+      Numeric128::FromRaw(0x0102030405060708LL, 0x1112131415161718ULL, 9);
+  constexpr auto r = std::bit_cast<Numeric128Layout>(n);
+  return r.hi == 0x0102030405060708LL && r.lo == 0x1112131415161718ULL &&
+         r.scale == 9;
+}());
+
 #ifdef TINYLAMB_HAS_LLVM
-StageDiagFrame BuildStageDiagFrame(const LambScalar& program) {
+StageDiagFrame BuildStageDiagFrame(
+    const LambScalar& program,
+    span<const LambScalar::DecimalInput> decimal_inputs = {}) {
   StageDiagFrame frame;
   for (const auto& inst : program.code) {
     if (inst.kind == LambScalar::Kind::kInput) {
       if (inst.lhs >= frame.input_elem_bytes.size()) {
         frame.input_elem_bytes.resize(inst.lhs + 1, 0);
       }
-      const size_t elem = LambScalar::SliceInput(inst.type)
-                              ? sizeof(StringSlice)
-                          : inst.type == ValueType::kNumeric ? sizeof(Value)
-                                                             : sizeof(int64_t);
+      size_t elem = sizeof(int64_t);
+      if (LambScalar::SliceInput(inst.type)) {
+        elem = sizeof(StringSlice);
+      } else if (inst.type == ValueType::kNumeric) {
+        const DecimalLayout dl = inst.lhs < decimal_inputs.size()
+                                     ? decimal_inputs[inst.lhs].layout
+                                     : DecimalLayout::kNone;
+        elem = dl == DecimalLayout::kDec64    ? sizeof(int64_t)
+               : dl == DecimalLayout::kDec128 ? sizeof(Decimal128Bits)
+                                              : sizeof(Value);
+      }
       frame.input_elem_bytes[inst.lhs] = static_cast<uint8_t>(elem);
     } else if (inst.Binding() == LambScalar::BindingScope::kQuery) {
       const uint32_t slot =
@@ -1162,6 +1195,7 @@ struct JitInt64Kernels::Impl {
                       span<const JitPackedLayout> layouts,
                       span<const uint8_t> input_columns,
                       LambScalar::Columns columns = {},
+                      LambScalar::DecimalInputs decimal_inputs = {},
                       bool compile_on_miss = true);
   vector<LambScalar::Dominance::Alias> aliases;
   StageFn stage{};
@@ -1268,7 +1302,8 @@ class CodegenBuilder {
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
                  span<const uint8_t> input_columns,
-                 const LambScalar::Dominance& links);
+                 const LambScalar::Dominance& links,
+                 LambScalar::DecimalInputs decimal_inputs = {});
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -1322,18 +1357,25 @@ bool JitInt64Kernels::Available() noexcept {
   return false;
 #endif
 }
-OptK JitInt64Kernels::CompileSelection(const LambScalar& filter) {
-  return CompileStage(span<const LambScalar* const>{}, &filter);
+OptK JitInt64Kernels::CompileSelection(
+    const LambScalar& filter,
+    span<const LambScalar::DecimalInput> decimal_inputs) {
+  if (decimal_inputs.empty())
+    return CompileStage(span<const LambScalar* const>{}, &filter);
+  const span<const LambScalar::DecimalInput> frames[] = {decimal_inputs};
+  return CompileStage(span<const LambScalar* const>{}, &filter, {}, frames);
 }
 OptK JitInt64Kernels::CompileStage(const LambScalar& program,
-                                   const LambScalar* filter) {
+                                   const LambScalar* filter,
+                                   LambScalar::DecimalInputs decimal_inputs) {
   const LambScalar* programs[] = {&program};
-  return CompileStage(programs, filter);
+  return CompileStage(programs, filter, {}, decimal_inputs);
 }
 OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    const LambScalar* filter,
-                                   LambScalar::Columns columns) {
-  return Impl::Compile(programs, filter, {}, {}, columns);
+                                   LambScalar::Columns columns,
+                                   LambScalar::DecimalInputs decimal_inputs) {
+  return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs);
 }
 namespace {
 bool ValidatePackedSelection(const LambScalar& predicate,
@@ -1371,18 +1413,25 @@ OptK JitInt64Kernels::CompilePackedSelection(
     return std::nullopt;
   return Impl::Compile({}, &predicate, layouts, input_columns);
 }
-OptK JitInt64Kernels::LookupSelection(const LambScalar& filter) {
-  return LookupStage(span<const LambScalar* const>{}, &filter);
+OptK JitInt64Kernels::LookupSelection(
+    const LambScalar& filter,
+    span<const LambScalar::DecimalInput> decimal_inputs) {
+  if (decimal_inputs.empty())
+    return LookupStage(span<const LambScalar* const>{}, &filter);
+  const span<const LambScalar::DecimalInput> frames[] = {decimal_inputs};
+  return LookupStage(span<const LambScalar* const>{}, &filter, {}, frames);
 }
 OptK JitInt64Kernels::LookupStage(const LambScalar& program,
-                                  const LambScalar* filter) {
+                                  const LambScalar* filter,
+                                  LambScalar::DecimalInputs decimal_inputs) {
   const LambScalar* programs[] = {&program};
-  return LookupStage(programs, filter);
+  return LookupStage(programs, filter, {}, decimal_inputs);
 }
 OptK JitInt64Kernels::LookupStage(span<const LambScalar* const> programs,
                                   const LambScalar* filter,
-                                  LambScalar::Columns columns) {
-  return Impl::Compile(programs, filter, {}, {}, columns,
+                                  LambScalar::Columns columns,
+                                  LambScalar::DecimalInputs decimal_inputs) {
+  return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
                        /*compile_on_miss=*/false);
 }
 OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
@@ -1390,7 +1439,7 @@ OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
                                             span<const uint8_t> input_columns) {
   if (!ValidatePackedSelection(predicate, layouts, input_columns))
     return std::nullopt;
-  return Impl::Compile({}, &predicate, layouts, input_columns, {},
+  return Impl::Compile({}, &predicate, layouts, input_columns, {}, {},
                        /*compile_on_miss=*/false);
 }
 #ifndef TINYLAMB_HAS_LLVM
@@ -1398,7 +1447,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
                                     const LambScalar*,
                                     span<const JitPackedLayout>,
                                     span<const uint8_t>, LambScalar::Columns,
-                                    bool) {
+                                    LambScalar::DecimalInputs, bool) {
   return std::nullopt;
 }
 #else
@@ -1407,6 +1456,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                                     span<const JitPackedLayout> layouts,
                                     span<const uint8_t> input_columns,
                                     LambScalar::Columns columns,
+                                    LambScalar::DecimalInputs decimal_inputs,
                                     bool compile_on_miss) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
@@ -1467,6 +1517,50 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     needs_arena |= program->NeedsArena();
     append(program);
   }
+  const size_t filter_offset = filter ? 1U : 0U;
+  auto frame_decimals =
+      [&](size_t frame) -> span<const LambScalar::DecimalInput> {
+    return decimal_inputs.empty() ? span<const LambScalar::DecimalInput>{}
+                                  : decimal_inputs[frame];
+  };
+  auto decimal_at = [](span<const LambScalar::DecimalInput> specs,
+                       uint32_t slot) -> LambScalar::DecimalInput {
+    return slot < specs.size() ? specs[slot] : LambScalar::DecimalInput{};
+  };
+  bool has_packed_decimal = false;
+  if (!decimal_inputs.empty()) {
+    if (!layouts.empty() ||
+        decimal_inputs.size() != filter_offset + programs.size())
+      return std::nullopt;
+    auto validate_frame = [&](const LambScalar& program,
+                              span<const LambScalar::DecimalInput> specs) {
+      if (specs.empty()) return true;
+      size_t slots = 0;
+      for (const auto& inst : program.code) {
+        if (inst.kind != LambScalar::Kind::kInput) continue;
+        if (inst.lhs >= specs.size()) return false;
+        ++slots;
+        const auto& spec = specs[inst.lhs];
+        if (spec.layout == DecimalLayout::kNone) {
+          if (spec.scale != kUnspecifiedDecimalScale) return false;
+        } else if (spec.layout == DecimalLayout::kDec64 ||
+                   spec.layout == DecimalLayout::kDec128) {
+          if (inst.type != ValueType::kNumeric ||
+              spec.scale > Numeric128::kMaxNumericScale)
+            return false;
+          has_packed_decimal = true;
+        } else {
+          return false;
+        }
+      }
+      return slots == specs.size();
+    };
+    if (filter && !validate_frame(*filter, decimal_inputs[0]))
+      return std::nullopt;
+    for (size_t i = 0; i < programs.size(); ++i)
+      if (!validate_frame(*programs[i], decimal_inputs[filter_offset + i]))
+        return std::nullopt;
+  }
   LambScalar::Dominance links;
   if (!columns.empty()) {
     if (!filter || programs.empty()) return std::nullopt;
@@ -1474,18 +1568,43 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     if (!result) return std::nullopt;
     links = std::move(*result);
   }
+  if (has_packed_decimal) {
+    for (const auto& alias : links.aliases) {
+      if (decimal_at(frame_decimals(alias.frame), alias.slot) !=
+          decimal_at(frame_decimals(0), alias.filter_slot))
+        return std::nullopt;
+    }
+  }
   // Encode links, never column addresses. The column IDs may change while
   // the same equality constraints still hold on a rebound batch.
   key.push_back(static_cast<char>(!columns.empty()));
   for (const auto& source : links.sources)
     for (auto id : source)
       key.append(reinterpret_cast<const char*>(&id), sizeof(id));
+  const size_t alias_count = links.aliases.size();
+  key.append(reinterpret_cast<const char*>(&alias_count), sizeof(alias_count));
   for (const auto& alias : links.aliases) {
     key.append(reinterpret_cast<const char*>(&alias.frame),
                sizeof(alias.frame));
     key.append(reinterpret_cast<const char*>(&alias.slot), sizeof(alias.slot));
     key.append(reinterpret_cast<const char*>(&alias.filter_slot),
                sizeof(alias.filter_slot));
+  }
+  // Canonicalize all-kNone decimal specs to the same key as an empty span.
+  key.push_back(static_cast<char>(has_packed_decimal));
+  if (has_packed_decimal) {
+    auto append_decimals = [&](const LambScalar& program,
+                               span<const LambScalar::DecimalInput> specs) {
+      for (const auto& inst : program.code) {
+        if (inst.kind != LambScalar::Kind::kInput) continue;
+        const auto spec = decimal_at(specs, inst.lhs);
+        key.push_back(static_cast<char>(spec.layout));
+        key.push_back(static_cast<char>(spec.scale));
+      }
+    };
+    if (filter) append_decimals(*filter, frame_decimals(0));
+    for (size_t i = 0; i < programs.size(); ++i)
+      append_decimals(*programs[i], frame_decimals(filter_offset + i));
   }
   // Packed predicates do not receive the stage arena.
   if (needs_arena && !layouts.empty()) return std::nullopt;
@@ -1498,7 +1617,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         constexpr auto sym = "tinylamb_scalar_stage";
         IrUnit unit(sym);
         CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
-                                       links);
+                                       links, decimal_inputs);
         auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
@@ -1529,12 +1648,13 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         if (tier == jit_detail::JitCompileTier::kTierD) {
           size_t diag_bytes = 0;
           if (filter) {
-            impl->diag_filter = BuildStageDiagFrame(*filter);
+            impl->diag_filter = BuildStageDiagFrame(*filter, frame_decimals(0));
             diag_bytes += impl->diag_filter.input_elem_bytes.capacity();
           }
           impl->diag_frames.reserve(programs.size());
-          for (const auto* program : programs) {
-            impl->diag_frames.push_back(BuildStageDiagFrame(*program));
+          for (size_t i = 0; i < programs.size(); ++i) {
+            impl->diag_frames.push_back(BuildStageDiagFrame(
+                *programs[i], frame_decimals(filter_offset + i)));
             diag_bytes += impl->diag_frames.back().input_elem_bytes.capacity();
           }
           diag_bytes += impl->diag_frames.capacity() * sizeof(StageDiagFrame);
@@ -3108,6 +3228,20 @@ extern "C" const Numeric128* TinylambNumericLeaf(LambStageArena* arena,
   return arena->StoreNumeric(cell.AsNumeric());
 }
 
+// Copies a lane-local stack Numeric128 (from a packed Decimal64/Decimal128
+// input or numeric literal) into the batch arena when it escapes as a stage
+// output. A zero word records kCorrupt (e.g. an out-of-range literal scale).
+// Takes the address as uint64_t (matching TinylambNumericOp) so emitted LLVM
+// IR contains no inttoptr.
+extern "C" const Numeric128* TinylambStoreNumeric(
+    LambStageArena* arena, uint64_t value_word) noexcept {
+  if (value_word == 0) {
+    arena->RecordFailure(StatusCode::kCorrupt);
+    return nullptr;
+  }
+  return arena->StoreNumeric(*std::bit_cast<const Numeric128*>(value_word));
+}
+
 // The compiled module can outlive its source program. Carry the operation
 // tags as constants, not a pointer into that program's instruction vector.
 extern "C" JitWordResult TinylambNumericOp(uint32_t tags, uint32_t signature,
@@ -3435,8 +3569,15 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                span<const JitPackedLayout> layouts,
                                span<const uint8_t> input_columns,
-                               const LambScalar::Dominance& links) {
+                               const LambScalar::Dominance& links,
+                               LambScalar::DecimalInputs decimal_inputs) {
   const bool packed = !layouts.empty();
+  const size_t filter_offset = filter ? 1U : 0U;
+  auto frame_decimals =
+      [&](size_t frame) -> span<const LambScalar::DecimalInput> {
+    return decimal_inputs.empty() ? span<const LambScalar::DecimalInput>{}
+                                  : decimal_inputs[frame];
+  };
   auto has_slice_literal = [](const LambScalar* program) {
     return program &&
            std::any_of(program->code.begin(), program->code.end(),
@@ -3529,10 +3670,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     Val* data{};
     Val* bitmap{};
     bool is_slice{};
+    LambScalar::DecimalInput decimal{};
+    Val* num_slot{};
   };
   // Hoist Input {values, nulls} descriptors once in the outer entry block.
   auto load_inputs = [&](const LambScalar& program, Val* inputs_ptr,
-                         span<const uint32_t> sources) {
+                         span<const uint32_t> sources,
+                         span<const LambScalar::DecimalInput> dec_specs) {
     using Input = LambScalar::Input;
     static_assert(sizeof(Input) == 2 * sizeof(void*) &&
                   offsetof(Input, nulls) == sizeof(void*));
@@ -3544,9 +3688,11 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       if (!sources.empty() && sources[id]) continue;
       if (cols[inst.lhs].data) continue;
       const auto base = uint64_t{inst.lhs} * 2;
+      const auto dec = inst.lhs < dec_specs.size() ? dec_specs[inst.lhs]
+                                                   : LambScalar::DecimalInput{};
       cols[inst.lhs] = {u.LoadAt(u.ptr, inputs_ptr, u.I64(base)),
                         u.LoadAt(u.ptr, inputs_ptr, u.I64(base + 1)),
-                        LambScalar::SliceInput(inst.type)};
+                        LambScalar::SliceInput(inst.type), dec, nullptr};
     }
     return cols;
   };
@@ -3557,9 +3703,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   Val* filter_literals = (filter && filter->RequiredBindings().query)
                              ? outer->getArg(packed ? 1 : 4)
                              : nullptr;
-  auto filter_cols = (filter && !packed)
-                         ? load_inputs(*filter, outer->getArg(3), {})
-                         : vector<InputBinding>{};
+  auto filter_cols =
+      (filter && !packed)
+          ? load_inputs(*filter, outer->getArg(3), {}, frame_decimals(0))
+          : vector<InputBinding>{};
   auto filter_invariants =
       filter ? bind_invariants(*filter, filter_literals) : vector<Val*>{};
   // Load descriptors once, outside both the dense and selected loops.
@@ -3572,6 +3719,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     vector<InputBinding> cols;
     Val *literals{}, *values{}, *nulls{};
     vector<Val*> invariants;
+    vector<Val*> num_lit_slots;
     llvm::MDNode *val_scope{}, *val_noalias{};
     llvm::MDNode *null_scope{}, *null_noalias{};
   };
@@ -3584,18 +3732,23 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     };
     // Only the first output binds operands for a multi-root graph.
     if (i >= programs.size()) {
-      bindings.push_back({{}, nullptr, field(2), field(3), {}});
+      bindings.push_back({{}, nullptr, field(2), field(3), {}, {}});
       continue;
     }
     const auto req = programs[i]->RequiredBindings();
     const span<const uint32_t> src =
         links.sources.empty() ? span<const uint32_t>{}
                               : span<const uint32_t>{links.sources[i]};
-    auto cols = req.row ? load_inputs(*programs[i], field(0), src)
+    auto cols = req.row ? load_inputs(*programs[i], field(0), src,
+                                      frame_decimals(filter_offset + i))
                         : vector<InputBinding>{};
     Val* literals = req.query ? field(1) : nullptr;
-    bindings.push_back({std::move(cols), literals, field(2), field(3),
-                        bind_invariants(*programs[i], literals)});
+    bindings.push_back({std::move(cols),
+                        literals,
+                        field(2),
+                        field(3),
+                        bind_invariants(*programs[i], literals),
+                        {}});
   }
   using Column = JitInt64Kernels::Impl::PackedColumn;
   static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
@@ -3715,6 +3868,48 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     }
   }
   Val* const arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
+  // Allocate reusable lane-local Numeric128 slots in fn's true entry block
+  // (shared by both dense and selected loops) so packed Decimal64/Decimal128
+  // inputs and numeric literals avoid per-row TinylambNumericLeaf arena calls.
+  auto* num_slot_ty = llvm::ArrayType::get(u.i8, sizeof(Numeric128));
+  auto alloc_num_slot = [&](optional<uint8_t> fixed_scale) -> Val* {
+    llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+    auto* slot = eb.CreateAlloca(num_slot_ty);
+    slot->setAlignment(llvm::Align(alignof(Numeric128)));
+    // Zero scale + 7 trailing padding bytes once so by-value copies of
+    // Numeric128 never touch uninitialized stack bytes.
+    auto* tail = eb.CreateGEP(u.i8, slot, eb.getInt64(16));
+    eb.CreateStore(eb.getInt64(0), tail);
+    if (fixed_scale) eb.CreateStore(eb.getInt8(*fixed_scale), tail);
+    return slot;
+  };
+  auto init_num_slots = [&](const LambScalar& program,
+                            vector<InputBinding>& cols,
+                            vector<Val*>& lit_slots) {
+    for (auto& col : cols) {
+      if (col.data && col.decimal.layout != DecimalLayout::kNone)
+        col.num_slot = alloc_num_slot(col.decimal.scale);
+    }
+    for (size_t id = 0; id < program.code.size(); ++id) {
+      const auto& inst = program.code[id];
+      if (inst.kind == LambScalar::Kind::kLiteral &&
+          inst.type == ValueType::kNumeric) {
+        if (lit_slots.empty()) lit_slots.resize(program.code.size());
+        lit_slots[id] = alloc_num_slot(std::nullopt);
+      }
+    }
+  };
+  vector<Val*> filter_num_lit_slots;
+  if (filter && !packed)
+    init_num_slots(*filter, filter_cols, filter_num_lit_slots);
+  for (size_t i = 0; i < programs.size(); ++i)
+    init_num_slots(*programs[i], bindings[i].cols, bindings[i].num_lit_slots);
+  auto call_store_numeric = [&](Val* word) -> Val* {
+    auto* callee =
+        u.DeclareHelper("TinylambStoreNumeric", u.ptr, {u.ptr, u.i64},
+                        llvm::MemoryEffects::unknown(), {}, {0});
+    return u.b.CreateCall(callee, {arena_val, word});
+  };
   auto load_in = [&](Ty* ty, Val* base, Val* idx) {
     auto* ld = u.LoadAt(ty, base, idx);
     TagAlias(ld, in_scope_md, all_out_md);
@@ -3722,10 +3917,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   };
   struct Checked {
     SsaLane value;
-    Val* failed;
+    Val* failed{};
+    bool stack_numeric{};
   };
   auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
-                      Val* literals, span<Val* const> invariants, Val* physical,
+                      Val* literals, span<Val* const> invariants,
+                      span<Val* const> num_lit_slots, Val* physical,
                       span<const Checked> cached, span<const uint8_t> hoist,
                       const SsaLane* decoded = nullptr,
                       Val* invalid_code = nullptr,
@@ -3821,12 +4018,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       SsaLane value;
       Val* failed = BFalse(u);
+      bool stack_numeric = false;
       auto apply_nullif = [&] {
         // Equality determines only nullability. Preserve the original lane,
         // including its type, decimal scale and signed zero.
         auto* equal = u.And(u.Not(value.is_null), u.Ne(value.bits, u.I64(0)));
         value = values[inst.lhs].value;
         value.is_null = u.Or(value.is_null, equal);
+        stack_numeric = values[inst.lhs].stack_numeric;
       };
       const bool two_args = inst.kind == kBinary || inst.kind == kNullIf ||
                             (inst.kind == kCallBuiltin && inst.arity == 2);
@@ -3880,7 +4079,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         value = {u.b.CreateExtractValue(res, 0), u.Eq(code, u.I64(3)),
                  inst.type == ValueType::kDouble};
         if (inst.kind == kNullIf) apply_nullif();
-        values.push_back({value, failed});
+        values.push_back({value, failed, stack_numeric});
         continue;
       }
       switch (inst.kind) {
@@ -3897,7 +4096,36 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 return IsNull(bitmap, physical, in_scope_md, all_out_md);
               });
           if (inst.type == ValueType::kNumeric) {
-            value = numeric_leaf(data, physical, missing, false);
+            const auto& col = cols[inst.lhs];
+            if (col.decimal.layout == DecimalLayout::kNone) {
+              value = numeric_leaf(data, physical, missing, false);
+            } else {
+              auto* active = call_active(missing, BFalse(u));
+              Val* slot = col.num_slot;
+              auto* number = u.IfElse(
+                  active, "numeric_packed",
+                  [&]() -> Val* {
+                    Val* hi = nullptr;
+                    Val* lo = nullptr;
+                    if (col.decimal.layout == DecimalLayout::kDec64) {
+                      lo = load_in(u.i64, data, physical);
+                      hi = u.b.CreateAShr(lo, u.I64(63));
+                    } else {
+                      // Decimal128Bits is {lo @0, hi @8}; Numeric128 is
+                      // {hi @0, lo @8, scale @16} (scale stored in entry).
+                      Val* base_idx = u.Shl(physical, u.I64(1));
+                      lo = load_in(u.i64, data, base_idx);
+                      hi = load_in(u.i64, data, u.Or(base_idx, u.I64(1)));
+                    }
+                    u.Store(hi, slot);
+                    u.Store(lo, Gep(u, u.i8, slot, u.I64(8)));
+                    return slot;
+                  },
+                  [&] { return null_ptr; });
+              value = {u.b.CreatePtrToInt(number, u.i64),
+                       u.b.CreateIsNull(number)};
+              stack_numeric = true;
+            }
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
@@ -3916,7 +4144,38 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
         case kLiteral:
           if (inst.type == ValueType::kNumeric) {
-            value = numeric_leaf(literals, u.I64(inst.lhs), BFalse(u), true);
+            auto* active = call_active(BFalse(u), BFalse(u));
+            Val* slot = num_lit_slots[id];
+            auto* number = u.IfElse(
+                active, "numeric_lit",
+                [&]() -> Val* {
+                  auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
+                  auto* body = Gep(u, u.i64, literals, offset);
+                  auto* hi = load_in(u.i64, body, u.I64(0));
+                  auto* lo = load_in(u.i64, body, u.I64(1));
+                  auto* sc = load_in(u.i64, body, u.I64(2));
+                  auto* bad = u.Ult(u.I64(Numeric128::kMaxScale), sc);
+                  auto* bad_bb = u.BB(fn, "numeric_lit.bad");
+                  auto* ok_bb = u.BB(fn, "numeric_lit.ok");
+                  auto* join_bb = u.BB(fn, "numeric_lit.m");
+                  CBr(u, bad, bad_bb, ok_bb, u.UnlikelyWeights());
+                  SetIP(u, bad_bb);
+                  auto* err_ptr = call_store_numeric(u.I64(0));
+                  Br(u, join_bb);
+                  SetIP(u, ok_bb);
+                  u.Store(hi, slot);
+                  u.Store(lo, Gep(u, u.i8, slot, u.I64(8)));
+                  u.Store(u.b.CreateTrunc(sc, u.i8),
+                          Gep(u, u.i8, slot, u.I64(16)));
+                  Br(u, join_bb);
+                  SetIP(u, join_bb);
+                  return u.Phi2(u.ptr, err_ptr, bad_bb, slot, ok_bb);
+                },
+                [&] { return null_ptr; });
+            auto* absent = u.b.CreateIsNull(number);
+            runtime_failure = u.Or(runtime_failure, u.And(active, absent));
+            value = {u.b.CreatePtrToInt(number, u.i64), absent};
+            stack_numeric = true;
             break;
           }
           if (LambScalar::SliceInput(inst.type)) {
@@ -4285,6 +4544,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& input = values[inst.lhs];
           value = input.value;
           value.is_null = u.Or(value.is_null, input.failed);
+          stack_numeric = input.stack_numeric;
           break;
         }
         case kIfError:
@@ -4305,6 +4565,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           };
           value = {u.Sel(take, bits(yes.value), bits(no.value)),
                    u.Sel(take, yes.value.is_null, no.value.is_null), floating};
+          stack_numeric = inst.type == ValueType::kNumeric &&
+                          (yes.stack_numeric || no.stack_numeric);
           // IFERROR alone consumes a failure in its first argument.
           failed = recover
                        ? u.And(lhs.failed, no.failed)
@@ -4410,7 +4672,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         value.bits = u.Sel(u.Slt(value.bits, lo), lo,
                            u.Sel(u.Sgt(value.bits, hi), hi, value.bits));
       }
-      values.push_back({value, failed});
+      values.push_back({value, failed, stack_numeric});
     }
     // The preheader computes facts only. A rejected row must never
     // observe an overflow in its projection.
@@ -4435,7 +4697,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   auto precompute = [&](const LambScalar& program, Val* literals) {
     const auto mask = program.InvariantMask();
     return !mask.empty()
-               ? evaluate(program, {}, literals, {}, nullptr, {}, mask)
+               ? evaluate(program, {}, literals, {}, {}, nullptr, {}, mask)
                : vector<Checked>{};
   };
   const auto filter_cache =
@@ -4486,15 +4748,30 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& out = bindings[i];
           const auto& program = *programs[i];
           const auto values = evaluate(
-              program, out.cols, out.literals, out.invariants, physical,
-              precomputed[i], {}, nullptr, nullptr, passing,
+              program, out.cols, out.literals, out.invariants,
+              out.num_lit_slots, physical, precomputed[i], {}, nullptr, nullptr,
+              passing,
               links.sources.empty() ? span<const uint32_t>{}
                                     : span<const uint32_t>{links.sources[i]},
               dirty_io, err_io);
           auto store = [&](size_t id, const Binding& dest) {
             auto result = values[id].value;
-            if (LambScalar::SliceInput(program.code[id].type))
+            if (LambScalar::SliceInput(program.code[id].type)) {
               result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
+            } else if (values[id].stack_numeric) {
+              // Lane-local stack slots are overwritten on the next row and die
+              // when RunStage returns; copy live escaping values to the arena.
+              auto* live = u.Not(result.is_null);
+              auto* stored = u.IfElse(
+                  live, "numeric_out",
+                  [&]() -> Val* { return call_store_numeric(result.bits); },
+                  [&] { return null_ptr; });
+              auto* ok = u.BB(fn, "numeric_out.ok");
+              CBr(u, u.And(live, u.b.CreateIsNull(stored)), overflow, ok,
+                  u.UnlikelyWeights());
+              SetIP(u, ok);
+              result.bits = u.b.CreatePtrToInt(stored, u.i64);
+            }
             TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor),
                      dest.val_scope, dest.val_noalias);
             TagAlias(u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor),
@@ -4545,9 +4822,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       Val* filter_err = BFalse(u);
       passing = evaluate(*filter, filter_cols, filter_literals,
-                         filter_invariants, physical, filter_cache, {},
-                         packed ? decoded.data() : nullptr, invalid_code, {},
-                         {}, reuse ? &lane_dirty : nullptr,
+                         filter_invariants, filter_num_lit_slots, physical,
+                         filter_cache, {}, packed ? decoded.data() : nullptr,
+                         invalid_code, {}, {}, reuse ? &lane_dirty : nullptr,
                          sink_errors ? &filter_err : nullptr);
       auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
@@ -6354,6 +6631,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambCompareText", &TinylambCompareText);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambNumericLeaf", &TinylambNumericLeaf);
+  add("TinylambStoreNumeric", &TinylambStoreNumeric);
   add("TinylambNumericOp", &TinylambNumericOp);
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);
   add("TinylambExactAddBits", &TinylambExactAddBits);

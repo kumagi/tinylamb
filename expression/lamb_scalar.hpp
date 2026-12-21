@@ -24,14 +24,34 @@
 
 namespace tinylamb {
 
+enum class DecimalLayout : uint8_t;
+
 // A pure, ordered scalar DAG in a LambIR stage. Instruction i
 // defines value i. Only input and literal ordinals cross the kernel ABI.
 struct LambScalar {
   struct Input {
-    const void*
-        values;  // int64_t[], double[], StringSlice[] or NUMERIC Value[].
+    // int64_t[] (INT64/DATE/TIME/kDec64), double[], StringSlice[],
+    // Decimal128Bits[] (kDec128), or NUMERIC Value[] (kNone).
+    const void* values;
     const uint64_t* nulls;
   };
+  // Optional compile-time physical layout for a kInput slot (indexed by
+  // inst.lhs). Non-kNumeric inputs and boxed/mixed-scale/BIGNUMERIC kNumeric
+  // inputs use DecimalLayout::kNone (0) with scale 0xFF
+  // (kUnspecifiedDecimalScale). Packed kDec64 (int64_t[], 8B/row) and kDec128
+  // (Decimal128Bits[], 16B/row) require uniform
+  // scale <= Numeric128::kMaxNumericScale (9).
+  struct DecimalInput {
+    DecimalLayout layout{};  // DecimalLayout::kNone (0)
+    uint8_t scale{0xFFU};    // kUnspecifiedDecimalScale
+    auto operator<=>(const DecimalInput&) const = default;
+  };
+  // One span per frame in the same order as Columns (filter first when a
+  // filter is present, then each projection program; a single multi-root DAG
+  // has one projection frame). An empty outer or inner span means all inputs
+  // in that scope use kNone; otherwise an inner span must match that frame's
+  // kInput slot count.
+  using DecimalInputs = std::span<const std::span<const DecimalInput>>;
   struct Output {
     const Input* inputs;
     const int64_t* literals;
