@@ -880,6 +880,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     return {};
   }
   const Table& tbl = *ctx.tables.at(rel);
+  if (inc_idx && !inc_fs && tbl.IndexCount() == 0) {
+    return {};
+  }
   const TS& st = *ctx.statistics.at(rel);
   const Schema& sc = tbl.GetSchema();
   const std::string_view phys = sc.Name();
@@ -3241,10 +3244,50 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       bool index, bool cross, JK kind = JK::kInner,
                       bool allow_outer_res = false) {
   const Expr pred = cond.value_or(nullptr);
+  const double lr = left.estimated_rows, rr = right.estimated_rows;
+  const auto make_cross_alt = [&]() {
+    const JoinCardEstimate cje =
+        EstimateJoinOutput(kind, left, right, {}, pred, nullptr, &ctx, &memo);
+    auto pp = (kind == JK::kInner)
+                  ? make_shared<ProductPlan>(left.plan, right.plan)
+                  : make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
+                                             Cols{}, HashJoinMode::kInMemory,
+                                             kind, std::nullopt);
+    if (pred) {
+      pp->SetJoinNotes({}, pred);
+    }
+    if (kind != JK::kInner || (pred && ContainsVolatileCall(pred))) {
+      pp->ApplyJoinCardinality(cje.out_rows, cje.unmatched_left,
+                               cje.unmatched_right, false, false);
+    }
+    Plan p = pp;
+    if (pred && kind == JK::kInner && !ContainsVolatileCall(pred)) {
+      p = WrapSel(std::move(p), pred);
+    }
+    const double rows = ToD(cje.out_rows);
+    const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
+    return MkAlt(std::move(p), pairs + lr + rr, rows);
+  };
+  if (cross && !hash && !index && kind == JK::kInner) {
+    return Alts{make_cross_alt()};
+  }
+  bool index_eligible = false;
+  if (index) {
+    const Table* rtbl = right.plan ? right.plan->ScanSource() : nullptr;
+    index_eligible = rtbl != nullptr && rtbl->IndexCount() > 0 &&
+                     IsDirectBaseScanGroup(memo, rgrp, true);
+    if (!hash && !cross && !index_eligible) {
+      return {};
+    }
+  }
   const Schema& lsc = left.plan->GetSchema();
   const Schema& rsc = right.plan->GetSchema();
   const EquiSplit eq =
       SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+  const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
+  if (!cross && (eq.equi.empty() || (!hash && any_ns))) {
+    return {};
+  }
   Exprs jres, lpushed, rpushed;
   Plan lchild = left.plan, rchild = right.plan;
   const auto is_redundant_equi_not_null = [&](const Expr& conj) {
@@ -3314,7 +3357,6 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       (!allow_outer_res || !allows_res || HasQuery(residual))) {
     return {};
   }
-  const double lr = left.estimated_rows, rr = right.estimated_rows;
   const auto keep_card_conj = [&](const Expr& conj) {
     return !is_redundant_equi_not_null(conj) &&
            !IsRedundantEquiJoinConj(left.plan, lsc, conj) &&
@@ -3363,31 +3405,10 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                  : std::max(pre_wrap_est, *ctx.cardinality_override))
           : pre_wrap_est;
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
-  const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
 
   Alts out;
   if (cross) {
-    const JoinCardEstimate cje =
-        EstimateJoinOutput(kind, left, right, {}, pred, nullptr, &ctx, &memo);
-    auto pp = (kind == JK::kInner)
-                  ? make_shared<ProductPlan>(left.plan, right.plan)
-                  : make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
-                                             Cols{}, HashJoinMode::kInMemory,
-                                             kind, std::nullopt);
-    if (pred) {
-      pp->SetJoinNotes({}, pred);
-    }
-    if (kind != JK::kInner || (pred && ContainsVolatileCall(pred))) {
-      pp->ApplyJoinCardinality(cje.out_rows, cje.unmatched_left,
-                               cje.unmatched_right, false, false);
-    }
-    Plan p = pp;
-    if (pred && kind == JK::kInner && !ContainsVolatileCall(pred)) {
-      p = WrapSel(std::move(p), pred);
-    }
-    const double rows = ToD(cje.out_rows);
-    const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
-    out.push_back(MkAlt(std::move(p), pairs + lr + rr, rows));
+    out.push_back(make_cross_alt());
   }
   if (eq.equi.empty()) {
     return out;
@@ -3538,7 +3559,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
     }
   }
-  if (index && !any_ns && IsDirectBaseScanGroup(memo, rgrp, true)) {
+  if (index_eligible && !any_ns) {
     AddIndexJoinAlts(memo, rgrp, pred, left, right, lchild, eq, lpushed,
                      rpushed, equi_est, equi_rows, ctx, &out);
   }
