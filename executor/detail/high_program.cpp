@@ -316,8 +316,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         code.push_back({kNull, 0, 0, {}, type});
         return true;
       }
-      if (!numeric || !self(self, cast.Child()) || code.size() >= UINT32_MAX ||
-          boolean(code.back()))
+      if ((!numeric && target != "DATE") || !self(self, cast.Child()) ||
+          code.size() >= UINT32_MAX || boolean(code.back()))
         return false;
       // Only the full-width targets above preserve the operand verbatim.
       // NUMERIC may still round or overflow at the requested precision.

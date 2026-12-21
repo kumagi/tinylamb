@@ -1604,21 +1604,23 @@ SOV CastToNumeric(const Value& val, NumericCastSpec spec) try {
   return StatusError(SC::kRuntimeError, e.what());
 }
 
-SOV TryCastNumericText(SV text, ValueType target, NumericCastSpec spec) try {
+SOV TryCastScalarText(SV text, ValueType target, NumericCastSpec spec) try {
   if (target == VT::kNumeric) {
     ASSIGN_OR_RETURN(Numeric128, result,
                      Numeric128::Parse(text, spec.precision, spec.scale));
     return Value::Numeric(result);
   }
+  if (target == VT::kDate) return CastCivilTime(text, "DATE");
   if (target == VT::kInt64) return ParseIntegerText(text, "INT64");
   if (target == VT::kDouble) return ParseFloatText(text, "FLOAT64");
   return Status::kInvalidArgument;
 } catch (const std::bad_alloc&) {
-  return StatusError(SC::kMemoryLimitExceeded,
-                     target == VT::kInt64 ? "out of memory during cast to INT64"
-                     : target == VT::kNumeric
-                         ? "out of memory during cast to NUMERIC"
-                         : "out of memory during cast to FLOAT64");
+  return StatusError(
+      SC::kMemoryLimitExceeded,
+      target == VT::kDate      ? "out of memory during cast to DATE"
+      : target == VT::kInt64   ? "out of memory during cast to INT64"
+      : target == VT::kNumeric ? "out of memory during cast to NUMERIC"
+                               : "out of memory during cast to FLOAT64");
 } catch (const std::exception& e) {
   return StatusError(SC::kRuntimeError, e.what());
 }

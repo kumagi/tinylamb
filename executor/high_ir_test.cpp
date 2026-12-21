@@ -2636,6 +2636,66 @@ TEST(HighProgramTest, XorValidatesRawWordsAfterBothChildrenRun) {
       0, BinaryExpressionExp(a, kXor, quotient), schema));
 }
 
+TEST(HighProgramTest, DateTextCastsRespectMasksAndChildErrors) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  const auto strict = CastExpressionExp(s, "DATE");
+  const auto safe = CastExpressionExp(s, "DATE", true);
+  const auto fallback = ConstantValueExp(Value::Date("1970-01-01"));
+  DataChunk input(schema);
+  for (auto value :
+       {Value("2024-02-29"), Value("2023-02-29"), Value(), Value("0001-01-01"),
+        Value("not a date"), Value("2000-02-29 23:59:59"),
+        Value(std::string("1970-01-01\0", 11))})
+    input.Append(Row({value}));
+  const std::vector<uint32_t> all{4, 2, 0, 6, 3, 1, 5, 0};
+
+  CheckBuiltinStage(schema, input, strict, {5, 0, 3, 2, 0}, {1, 4, 6});
+  CheckBuiltinStage(schema, input, safe, all, {});
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("iferror", {strict, fallback}), all, {});
+  CheckBuiltinStage(
+      schema, input,
+      FunctionCallExp("if", {UnaryExpressionExp(safe, UnaryOperation::kIsNull),
+                             fallback, strict}),
+      all, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(strict, "INT64", true),
+                    {5, 0, 3, 2, 0}, {1, 4, 6});
+  CheckBuiltinStage(
+      schema, input,
+      CastExpressionExp(ConstantValueExp(Value("2024-02-29 01:02:03")), "DATE"),
+      all, {});
+}
+
+TEST(HighProgramTest, DateWordCastsDistinguishCivilAndStorageBounds) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDate)});
+  const auto i = ColumnValueExp("t.i"), d = ColumnValueExp("t.d");
+  const int64_t first = Value::Date("0001-01-01").DateDays();
+  DataChunk input(schema);
+  for (int64_t days : {first, first - 1, kDateMinDays, kDateMaxDays,
+                       kDateMaxDays + 1, INT64_MAX, INT64_MIN, int64_t{0}})
+    input.Append(Row({Value(days), Value::DateFromDays(days)}));
+  input.Append(Row({Value(), Value()}));
+  const std::vector<uint32_t> all{8, 6, 3, 4, 7, 1, 2, 5, 0, 3};
+
+  CheckBuiltinStage(schema, input, CastExpressionExp(i, "DATE"),
+                    {8, 3, 0, 7, 3}, {1, 2, 4, 5, 6});
+  CheckBuiltinStage(schema, input, CastExpressionExp(i, "DATE", true), all, {});
+  const auto sum =
+      BinaryExpressionExp(i, BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  CheckBuiltinStage(schema, input, CastExpressionExp(sum, "DATE", true),
+                    {8, 3, 0, 7, 1, 2, 4, 6}, {5});
+  for (bool safe : {false, true}) {
+    CheckBuiltinStage(schema, input, CastExpressionExp(d, "INT64", safe), all,
+                      {});
+    const auto identity = CastExpressionExp(d, "DATE", safe);
+    CheckBuiltinStage(
+        schema, input,
+        BinaryExpressionExp(identity, BinaryOperation::kEquals, d), all, {});
+  }
+}
+
 TEST(HighProgramTest, FullWidthIdentityCastsKeepTheOperandAndItsErrors) {
   const Schema schema(
       "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});

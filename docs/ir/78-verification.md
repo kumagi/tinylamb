@@ -307,6 +307,8 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [Utf8RepairRequiresBytesAndPreservesEmbeddedZeros](../../executor/high_ir_test.cpp) で BYTES 限定の型検査、UTF-8 の途切れ、埋め込み NUL、NULL、選択行の重複と変換後の LENGTH を検査する。
 
+[DateTextCastsRespectMasksAndChildErrors と DateWordCastsDistinguishCivilAndStorageBounds](../../executor/high_ir_test.cpp) は日付文字列、時刻付きの定数、不正な閏日、埋め込み NUL、整数日数の両端、紀元前の DATE を AST と照合する。通常評価と LLVM で短絡、変換失敗の回復、変換前の加算オーバーフローの伝播を検査する。
+
 `NumericCastPrecisionAndScaleSurviveKernelReuse` と `NumericTextCastsRespectMasksAndRecoverConversionErrors` は精度・小数桁を変更して再実行し、丸めによる桁上がり、子の失敗、文字列の指数表記、非選択行、SAFE_CAST を検査する。`NumericCastValidatesTargetImmediate` は命令の不正な型指定を拒否する。
 
 NUMERIC の追加分は既存 5 ID の単項シグネチャである。[HighProgramTest](../../executor/high_ir_test.cpp) は AST と通常評価・LLVM の係数の上位、下位、小数桁、NULL とエラーを比較する。選択行の順序、リテラル再束縛、分岐、変換、オーバーフローも対象とする。`NumericOperandsKeepEveryDigitAndScale` では NUMERIC 同士と INT64 との両方向の `NULLIF`、右辺のゼロ除算も検査する。[NumericArenaFailureCannotBeCaughtByIsError](../../expression/jit_test.cpp) は NULL 行の読み飛ばしとメモリ不足の伝播を検査する。

@@ -178,8 +178,10 @@ struct LambScalar {
     return (from == kNumeric && (to == kInt64 || to == kDouble)) ||
            (to == kNumeric && (from == kInt64 || from == kDouble ||
                                from == kNumeric || from == kVarChar)) ||
-           (from == kVarChar && (to == kInt64 || to == kDouble)) ||
-           (from == kInt64 && to == kDouble) ||
+           (from == kVarChar &&
+            (to == kInt64 || to == kDouble || to == kDate)) ||
+           (from == kDate && to == kInt64) ||
+           (from == kInt64 && (to == kDouble || to == kDate)) ||
            (from == kDouble && to == kInt64);
   }
   // A guard tests earlier operands of an enclosing operation. The guard

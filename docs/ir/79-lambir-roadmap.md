@@ -181,6 +181,8 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W2.3 の計測経路**。[式ベンチ](../../benchmark/expression_jit_benchmark.cpp) は選択を `LambProjectionStage::Match` で束縛し、`CompileStage`、`BindStageInputs`、`RunStage` を通す。初回と再束縛の所要時間を区別する。キャッシュヒット時も `cached_compile_ms` は常駐モジュールを作成したときの時間を示す。定数の違う束縛を同時に保持し、選択位置と順序を AST と比較する。1・1,024・4,097・100,000 行で一致。VM の比較測定と未移行式の旧 JIT は残る。
 
+**W2.2 の DATE 変換**。[実行契約](73-execution-contract.md) に従い、STRING から DATE は AST と共有する日時パーサーを呼び、符号付き INT64 と DATE の相互変換は LLVM で日数を直接扱う。DATE の同一型変換は子の定義を再利用する。[境界値の差分試験](78-verification.md) で両方向の有効範囲を区別する。
+
 **W2.3 の同一型 CAST**。`9b8b446c` で符号付き INT64 と DOUBLE の同一型 CAST・SAFE_CAST を子の命令に束縛した。[FullWidthIdentityCastsKeepTheOperandAndItsErrors](../../executor/high_ir_test.cpp) で選択と重複、NULL、NaN、無限大、整数のオーバーフロー、対象外の型を検査する。
 
 **W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。

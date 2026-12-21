@@ -2413,13 +2413,13 @@ uint64_t FixedResult(ValueType expected, uint64_t* bits, LambStageArena* arena,
   }
 }
 
-extern "C" uint64_t TinylambCastNumericText(const void* data, uint32_t literal,
-                                            uint32_t target, uint64_t* bits,
-                                            LambStageArena* arena) noexcept {
+extern "C" uint64_t TinylambCastScalarText(const void* data, uint32_t literal,
+                                           uint32_t target, uint64_t* bits,
+                                           LambStageArena* arena) noexcept {
   const auto type = static_cast<ValueType>(target & 255);
   return FixedResult(type, bits, arena, [&] {
-    return TryCastNumericText(StageTextView(data, literal), type,
-                              NumericCastSpec::Decode(target >> 8));
+    return TryCastScalarText(StageTextView(data, literal), type,
+                             NumericCastSpec::Decode(target >> 8));
   });
 }
 
@@ -3010,10 +3010,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 [&]() -> Val* {
                   auto* sig = llvm::FunctionType::get(
                       u.i64, {u.ptr, u.i32, u.i32, u.ptr, u.ptr}, false);
-                  auto* callee =
-                      u.b.CreateIntToPtr(u.I64(reinterpret_cast<uintptr_t>(
-                                             &TinylambCastNumericText)),
-                                         u.ptr);
+                  auto* callee = u.b.CreateIntToPtr(
+                      u.I64(
+                          reinterpret_cast<uintptr_t>(&TinylambCastScalarText)),
+                      u.ptr);
                   return u.b.CreateCall(
                       sig, callee,
                       {arg.bits, u.I32(raw_literal(inst.lhs)),
@@ -3031,6 +3031,27 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               value.is_null = u.Or(value.is_null, invalid);
             else
               failed = u.Or(failed, invalid);
+            if (!masked) eager_error = u.Or(eager_error, failed);
+            break;
+          }
+          if (source.type == ValueType::kDate ||
+              inst.type == ValueType::kDate) {
+            // DATE stores signed epoch days. Only the integer-to-DATE
+            // direction requires a positive year (TryFormatDateDays).
+            value = arg;
+            if (inst.type == ValueType::kDate) {
+              using namespace std::chrono;
+              constexpr auto first =
+                  sys_days{year{1} / January / 1}.time_since_epoch().count();
+              auto* invalid =
+                  u.And(u.Not(arg.is_null),
+                        u.Or(u.Slt(arg.bits, u.I64(U64(first))),
+                             u.Sgt(arg.bits, u.I64(U64(kDateMaxDays)))));
+              if (inst.kind == kSafeCast)
+                value.is_null = u.Or(arg.is_null, invalid);
+              else
+                failed = u.Or(failed, invalid);
+            }
             if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
