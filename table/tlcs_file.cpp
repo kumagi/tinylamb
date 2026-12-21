@@ -99,10 +99,15 @@ constexpr bool IsByteStringType(ValueType t) noexcept {
   return t == ValueType::kVarChar || t == ValueType::kBytes;
 }
 constexpr bool IsIntLikeType(ValueType t) noexcept {
-  return t == ValueType::kInt64 || t == ValueType::kDate;
+  return t == ValueType::kInt64 || t == ValueType::kDate ||
+         t == ValueType::kTime;
+}
+constexpr bool IsTimestampType(ValueType t) noexcept {
+  return t == ValueType::kTimestamp || t == ValueType::kDatetime;
 }
 constexpr bool IsTlcsSupportedColumnType(ValueType t) noexcept {
-  return IsIntLikeType(t) || t == ValueType::kDouble || IsByteStringType(t);
+  return IsIntLikeType(t) || t == ValueType::kDouble || IsTimestampType(t) ||
+         IsByteStringType(t);
 }
 
 std::optional<uint64_t> ParseU64Env(const char* name, bool trim_tail) noexcept {
@@ -262,6 +267,11 @@ uint32_t ReadLe32(const void* p) noexcept {
   std::memcpy(&le, p, 4);
   return le32toh(le);
 }
+uint64_t ReadLe64(const void* p) noexcept {
+  uint64_t le = 0;
+  std::memcpy(&le, p, 8);
+  return le64toh(le);
+}
 
 enum class IoOp : uint8_t { kWriteSeq, kPwrite, kPread };
 
@@ -363,7 +373,7 @@ class OnlineColumnDict {
  public:
   void Init(ValueType type, bool is_unsigned) {
     type_ = type;
-    if (is_unsigned && type == ValueType::kInt64) {
+    if ((is_unsigned && type == ValueType::kInt64) || IsTimestampType(type)) {
       overflowed_ = true;
     }
   }
@@ -721,8 +731,10 @@ struct WriterColBuf {
   uint64_t umax{0};
   double min_double{kDblInf};
   double max_double{-kDblInf};
+  bool has_nonzero_nanos{false};
   std::vector<uint8_t> nulls;
   std::vector<int64_t> ints;
+  std::vector<TimestampValue> timestamps;
   std::vector<uint8_t> vbytes;
   std::vector<uint32_t> vends;
 
@@ -730,6 +742,7 @@ struct WriterColBuf {
     type = t;
     is_unsigned = u;
     has_null = has_nonnull = has_min_max = has_double_min_max = has_nan = false;
+    has_nonzero_nanos = false;
     all_single_byte = IsByteStringType(t);
     min_int = kI64Max;
     max_int = kI64Min;
@@ -739,8 +752,39 @@ struct WriterColBuf {
     max_double = -kDblInf;
     nulls.clear();
     ints.clear();
+    timestamps.clear();
     vbytes.clear();
     vends.clear();
+  }
+
+  Status AddTimestampCell(uint32_t cur_row, const Value& v, WriterColState* st,
+                          StreamingStatsCollector* stats, slot_t c) {
+    if (v.IsNull()) {
+      stats->AddNull(c);
+      if (!has_null) {
+        has_null = true;
+        nulls.assign(cur_row, uint8_t{0});
+      }
+      nulls.push_back(uint8_t{1});
+      timestamps.push_back(TimestampValue{});
+      st->synopsis.AddNull();
+      return Status::kSuccess;
+    }
+    if (v.type != type || !v.value.timestamp_value.IsValid()) {
+      return BadArg("tlcs invalid timestamp/datetime cell");
+    }
+    if (has_null) {
+      nulls.push_back(uint8_t{0});
+    }
+    has_nonnull = true;
+    TimestampValue ts = v.value.timestamp_value;
+    ts.reserved = 0;
+    if (ts.nanos != 0) {
+      has_nonzero_nanos = true;
+    }
+    timestamps.push_back(ts);
+    stats->AddTimestamp(c, ts);
+    return Status::kSuccess;
   }
 
   Status AddCell(uint32_t cur_row, bool is_null, int64_t iv,
@@ -766,6 +810,9 @@ struct WriterColBuf {
     }
     has_nonnull = true;
     if (IsIntLikeType(type)) {
+      if (type == ValueType::kTime && !IsValidTimeNanos(iv)) {
+        return BadArg("tlcs TIME value out of range");
+      }
       stats->AddInt(c, iv, is_unsigned);
       if (is_unsigned) {
         umin = std::min(umin, static_cast<uint64_t>(iv));
@@ -894,7 +941,8 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
       ForceSchemeMatchesColumnType(opts.raw_force_scheme, col.type);
   auto allow = [&](Enc e) { return !opts.forced || *opts.forced == e; };
 
-  if (!force_pax_scheme && allow(Enc::kNarrowDict) && !st.dict.Overflowed()) {
+  if (!force_pax_scheme && !IsTimestampType(col.type) &&
+      allow(Enc::kNarrowDict) && !st.dict.Overflowed()) {
     const bool ok =
         IsByteStringType(col.type)
             ? st.dict.TryEncodeBlockVarChar(col.vbytes.data(), col.vends.data(),
@@ -937,6 +985,39 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
       best_buf.swap(s2);
     }
   };
+
+  if (IsTimestampType(col.type)) {
+    // TLCS v4 SoA layout: n * LE int64 seconds, followed by n * LE uint32 nanos
+    // when any non-NULL row carries a non-zero sub-second component.
+    const uint8_t sub = col.has_nonzero_nanos ? uint8_t{12} : uint8_t{8};
+    s1.resize(size_t{n} * sub);
+    uint8_t* const sec_dst = s1.data();
+    uint8_t* const ns_dst = s1.data() + (size_t{n} * 8);
+    for (uint32_t r = 0; r < n; ++r) {
+      const bool is_null = col.has_null && col.nulls[r] != 0;
+      const uint64_t sec_le =
+          htole64(is_null ? uint64_t{0}
+                          : static_cast<uint64_t>(col.timestamps[r].seconds));
+      std::memcpy(sec_dst + (size_t{r} * 8), &sec_le, sizeof(sec_le));
+      if (sub == 12) {
+        const uint32_t ns_le =
+            htole32(is_null ? uint32_t{0}
+                            : static_cast<uint32_t>(col.timestamps[r].nanos));
+        std::memcpy(ns_dst + (size_t{r} * 4), &ns_le, sizeof(ns_le));
+      }
+    }
+    m->for_base = 0;
+    m->for_width = sub;
+    if (((!opts.disable_comp && opts.forced != Enc::kFor) ||
+         opts.forced == Enc::kZstdNumeric) &&
+        tlcs_compression::TryCompressZstdFrame(
+            s1, static_cast<uint8_t>(Enc::kFor), sub, opts.zstd_level, &s2) &&
+        (opts.forced == Enc::kZstdNumeric || s2.size() < s1.size())) {
+      m->for_width = 0;
+      return write_data(Enc::kZstdNumeric, s2.data(), s2.size());
+    }
+    return write_data(Enc::kFor, s1.data(), s1.size());
+  }
 
   if (IsIntLikeType(col.type) || col.type == ValueType::kDouble) {
     const bool is_int = IsIntLikeType(col.type);
@@ -1198,7 +1279,7 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
   }
   switch (m.encoding) {
     case Enc::kNarrowDict: {
-      if (dict == nullptr) {
+      if (IsTimestampType(t) || dict == nullptr) {
         return false;
       }
       const size_t nent = DictionaryEntryCount(t, *dict);
@@ -1211,6 +1292,10 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
       return m.data_size == rc;
     }
     case Enc::kFor:
+      if (IsTimestampType(t)) {
+        return (m.for_width == 8 || m.for_width == 12) && m.for_base == 0 &&
+               m.data_size == uint64_t{rc} * m.for_width;
+      }
       return IsIntLikeType(t) &&
              (m.for_width == 0 || m.for_width == 1 || m.for_width == 2 ||
               m.for_width == 4 || m.for_width == 8) &&
@@ -1222,6 +1307,9 @@ bool ColumnPayloadSpansValid(const Meta& m, ValueType t, uint32_t rc,
     case Enc::kXorDouble:
       return t == ValueType::kDouble && m.data_size > 0;
     case Enc::kZstdNumeric:
+      return (IsIntLikeType(t) || t == ValueType::kDouble ||
+              IsTimestampType(t)) &&
+             m.data_size > 0;
     case Enc::kPaxNativeNumeric:
       return (IsIntLikeType(t) || t == ValueType::kDouble) && m.data_size > 0;
     case Enc::kTemporalText:
@@ -1679,6 +1767,72 @@ Status DecodeNumericToDst(const Meta& m, uint32_t n, U8Span data,
   }
 }
 
+Status ValidateTimeValues(const int64_t* vals, const uint8_t* nulls,
+                          uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) {
+    if ((nulls == nullptr || nulls[i] == 0) && !IsValidTimeNanos(vals[i])) {
+      return Corrupt("tlcs TIME value out of range");
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status DecodeTimestampParts(int64_t sec, uint32_t raw_ns, TimestampValue* out) {
+  if (raw_ns >= static_cast<uint32_t>(kNanosPerSecond)) {
+    return Corrupt("tlcs timestamp nanos out of range");
+  }
+  const TimestampValue ts{
+      .seconds = sec, .nanos = static_cast<int32_t>(raw_ns), .reserved = 0};
+  if (!ts.IsValid()) {
+    return Corrupt("tlcs timestamp seconds out of range");
+  }
+  *out = ts;
+  return Status::kSuccess;
+}
+
+Status DecodeTimestampToDst(const Meta& m, uint32_t n, const uint8_t* nulls,
+                            U8Span data, TimestampValue* dst) {
+  if (m.encoding == Enc::kConstNull || n == 0) {
+    std::fill_n(dst, n, TimestampValue{});
+    return Status::kSuccess;
+  }
+  uint8_t sub = 0;
+  U8Span inner;
+  tlcs_compression::ZstdDecodedFrame frame;
+  std::vector<uint8_t> fallback;
+  if (m.encoding == Enc::kFor) {
+    RETURN_IF_FAIL(Require((m.for_width == 8 || m.for_width == 12) &&
+                               m.for_base == 0 &&
+                               data.size() == uint64_t{n} * m.for_width,
+                           "tlcs corrupt raw timestamp block"));
+    sub = m.for_width;
+    inner = data;
+  } else if (m.encoding == Enc::kZstdNumeric) {
+    uint8_t tag = 0;
+    RETURN_IF_FAIL(Require(DecompressZstdFrameForBlockDecode(
+                               data, &tag, &sub, &frame, &fallback, &inner) &&
+                               static_cast<Enc>(tag) == Enc::kFor &&
+                               (sub == 8 || sub == 12) &&
+                               inner.size() == uint64_t{n} * sub,
+                           "tlcs corrupt zstd timestamp block"));
+  } else {
+    return Corrupt("tlcs invalid timestamp encoding");
+  }
+  const uint8_t* const sec_src = inner.data();
+  const uint8_t* const ns_src = inner.data() + (size_t{n} * 8);
+  for (uint32_t r = 0; r < n; ++r) {
+    if (nulls != nullptr && nulls[r] != 0) {
+      dst[r] = TimestampValue{};
+      continue;
+    }
+    const auto sec =
+        std::bit_cast<int64_t>(ReadLe64(sec_src + (size_t{r} * 8)));
+    const uint32_t raw_ns = sub == 12 ? ReadLe32(ns_src + (size_t{r} * 4)) : 0U;
+    RETURN_IF_FAIL(DecodeTimestampParts(sec, raw_ns, &dst[r]));
+  }
+  return Status::kSuccess;
+}
+
 Status DecodeVarCharToDst(const Meta& m, uint32_t n, const uint8_t* nulls,
                           U8Span data, U8Span aux,
                           const LSTableColumnDictionary* dict, bool expand_dict,
@@ -2003,10 +2157,28 @@ Status DecodeFullColumnCore(const StreamReader& reader,
          (m.encoding == Enc::kFor && m.for_width == 8)) &&
         d_span.size() == size_t{n} * 8 &&
         reinterpret_cast<uintptr_t>(d_span.data()) % alignof(int64_t) == 0) {
-      opt.dc->int_cells = {reinterpret_cast<const int64_t*>(d_span.data()), n};
+      const auto* ptr = reinterpret_cast<const int64_t*>(d_span.data());
+      if (m.type == ValueType::kTime) {
+        RETURN_IF_FAIL(ValidateTimeValues(ptr, np, n));
+      }
+      opt.dc->int_cells = {ptr, n};
       return Status::kSuccess;
     }
     if (opt.dc != nullptr && !opt.need_int_vec && PreserveFor(m, mmap_ok)) {
+      if (m.type == ValueType::kTime) {
+        const auto bu = static_cast<uint64_t>(m.for_base);
+        for (uint32_t i = 0; i < n; ++i) {
+          if (np != nullptr && np[i] != 0) {
+            continue;
+          }
+          const int64_t v =
+              m.for_width == 0 ? m.for_base
+                               : LoadForCell(d_span.data(), m.for_width, bu, i);
+          if (!IsValidTimeNanos(v)) {
+            return Corrupt("tlcs TIME value out of range");
+          }
+        }
+      }
       opt.dc->for_width = m.for_width;
       opt.dc->for_base = m.for_base;
       if (m.for_width > 0) {
@@ -2047,7 +2219,12 @@ Status DecodeFullColumnCore(const StreamReader& reader,
       if (TryGatherNumericSpan(m, n, d_span, opt.selected_rows, gv.data())) {
         std::fill_n(dst, n, int64_t{0});
         for (size_t i = 0; i < opt.selected_rows.size(); ++i) {
-          dst[opt.selected_rows[i]] = gv[i];
+          const uint32_t r = opt.selected_rows[i];
+          if (m.type == ValueType::kTime && (np == nullptr || np[r] == 0) &&
+              !IsValidTimeNanos(gv[i])) {
+            return Corrupt("tlcs TIME value out of range");
+          }
+          dst[r] = gv[i];
         }
         if (opt.sparse_applied != nullptr) {
           *opt.sparse_applied = true;
@@ -2055,7 +2232,29 @@ Status DecodeFullColumnCore(const StreamReader& reader,
         return Status::kSuccess;
       }
     }
-    return DecodeNumericToDst(m, n, d_span, opt.dict, dst);
+    RETURN_IF_FAIL(DecodeNumericToDst(m, n, d_span, opt.dict, dst));
+    if (m.type == ValueType::kTime) {
+      RETURN_IF_FAIL(ValidateTimeValues(dst, np, n));
+    }
+    return Status::kSuccess;
+  }
+
+  if (IsTimestampType(m.type)) {
+    std::vector<TimestampValue>* ts_out =
+        opt.lazy != nullptr
+            ? &opt.lazy->owned_timestamps
+            : (opt.chunk != nullptr
+                   ? &opt.chunk->timestamp_cells
+                   : (opt.dc != nullptr ? &opt.dc->timestamps : nullptr));
+    if (ts_out == nullptr) {
+      return BadArg("tlcs decode invalid timestamp destination");
+    }
+    ts_out->resize(n);
+    RETURN_IF_FAIL(DecodeTimestampToDst(m, n, np, d_span, ts_out->data()));
+    if (opt.lazy != nullptr) {
+      opt.dc->timestamps_view = opt.lazy->owned_timestamps;
+    }
+    return Status::kSuccess;
   }
 
   if (opt.dc != nullptr && mmap_ok && kIsLittleEndian &&
@@ -2109,7 +2308,7 @@ Status DecodeFullColumnCore(const StreamReader& reader,
 }
 
 Value BuildCellValue(const Column& col, bool is_null, int64_t raw_i,
-                     std::string_view sv) {
+                     std::string_view sv, TimestampValue ts = {}) {
   if (is_null) {
     return {};
   }
@@ -2123,6 +2322,12 @@ Value BuildCellValue(const Column& col, bool is_null, int64_t raw_i,
     }
     case ValueType::kDate:
       return Value::DateFromDays(raw_i);
+    case ValueType::kTime:
+      return Value::TimeFromNanos(raw_i);
+    case ValueType::kTimestamp:
+      return Value::Timestamp(ts);
+    case ValueType::kDatetime:
+      return Value::Datetime(ts);
     case ValueType::kDouble: {
       double d = 0.0;
       std::memcpy(&d, &raw_i, sizeof(d));
@@ -2153,13 +2358,17 @@ void FillRowFromBlock(const TlcsFile::DecodedBlock& blk, uint32_t row,
   out->values_.resize(nc);
   for (slot_t c = 0; c < nc; ++c) {
     const auto& ch = blk.Column(c);
-    out->values_[c] =
-        ch.IsNull(row)
-            ? Value()
-            : BuildCellValue(schema.GetColumn(c), false,
-                             IsByteStringType(ch.type) ? 0 : ch.IntAt(row),
-                             IsByteStringType(ch.type) ? ch.VarcharAt(row)
-                                                       : std::string_view{});
+    if (ch.IsNull(row)) {
+      out->values_[c] = Value();
+    } else if (IsTimestampType(ch.type)) {
+      out->values_[c] = BuildCellValue(schema.GetColumn(c), false, 0, {},
+                                       ch.TimestampAt(row));
+    } else {
+      out->values_[c] = BuildCellValue(
+          schema.GetColumn(c), false,
+          IsByteStringType(ch.type) ? 0 : ch.IntAt(row),
+          IsByteStringType(ch.type) ? ch.VarcharAt(row) : std::string_view{});
+    }
   }
 }
 
@@ -2335,12 +2544,11 @@ struct TlcsFile::Helper {
     for (slot_t c = 0; c < f->column_count_; ++c) {
       uint8_t kind_u = 0, vt_u = 0, bw = 0, ord = 0, sb = 0;
       uint32_t nent = 0;
-      RETURN_IF_FAIL(
-          Require(ReadAll(dir, pos, &kind_u, &vt_u, &bw, &ord, &sb, &nent) &&
-                      kind_u <= 2 &&
-                      vt_u <= static_cast<uint8_t>(ValueType::kNumeric) &&
-                      bw <= 1 && ord <= 1 && sb <= 1,
-                  "tlcs invalid dict header"));
+      RETURN_IF_FAIL(Require(
+          ReadAll(dir, pos, &kind_u, &vt_u, &bw, &ord, &sb, &nent) &&
+              kind_u <= 2 && vt_u <= static_cast<uint8_t>(kMaxValueType) &&
+              bw <= 1 && ord <= 1 && sb <= 1,
+          "tlcs invalid dict header"));
       const auto kind = static_cast<TlcsDictKind>(kind_u);
       f->dict_kinds_[c] = kind;
       auto& d = f->dicts_[c];
@@ -2354,6 +2562,7 @@ struct TlcsFile::Helper {
         continue;
       }
       RETURN_IF_FAIL(Require(d.value_type == f->col_types_[c] &&
+                                 !IsTimestampType(d.value_type) &&
                                  nent <= LSTableColumnDictionary::kMaxEntries,
                              "tlcs invalid dict metadata"));
       auto read_vec = [&](auto& vec, const char* msg) -> Status {
@@ -2365,6 +2574,10 @@ struct TlcsFile::Helper {
       };
       if (IsIntLikeType(d.value_type)) {
         RETURN_IF_FAIL(read_vec(d.int_entries, "tlcs truncated int dict"));
+        if (d.value_type == ValueType::kTime) {
+          RETURN_IF_FAIL(ValidateTimeValues(d.int_entries.data(), nullptr,
+                                            static_cast<uint32_t>(nent)));
+        }
       } else if (d.value_type == ValueType::kDouble) {
         RETURN_IF_FAIL(
             read_vec(d.double_entries, "tlcs truncated double dict"));
@@ -2936,8 +3149,9 @@ void TlcsFile::SubStreamCacheBytes(size_t delta) const noexcept {
 size_t TlcsFile::EstimateDecodedChunkBytes(
     const DecodedColumnChunk& c) noexcept {
   return sizeof(DecodedColumnChunk) + c.nulls.capacity() +
-         (c.int_cells.capacity() * sizeof(int64_t)) + c.dict_codes.capacity() +
-         c.varchar_bytes.capacity() +
+         (c.int_cells.capacity() * sizeof(int64_t)) +
+         (c.timestamp_cells.capacity() * sizeof(TimestampValue)) +
+         c.dict_codes.capacity() + c.varchar_bytes.capacity() +
          (c.varchar_ends.capacity() * sizeof(uint32_t));
 }
 
@@ -3916,6 +4130,7 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       const auto& col = out->columns[idx];
       OocQueryScope::RecordDecode(
           col.nulls.size() + col.int_cells.size() * sizeof(int64_t) +
+          col.timestamp_cells.size() * sizeof(TimestampValue) +
           col.dict_codes.size() + col.varchar_bytes.size() +
           col.varchar_ends.size() * sizeof(uint32_t));
     }
@@ -3943,7 +4158,10 @@ Status TlcsFile::DecodeBlockColumnsWithOptions(
       const uint64_t decoded_bytes =
           is_bytes ? out->columns[idx].varchar_bytes.size() +
                          (out->columns[idx].varchar_ends.size() * 4)
-                   : (out->columns[idx].int_cells.size() * 8);
+          : IsTimestampType(m.type)
+              ? (out->columns[idx].timestamp_cells.size() *
+                 sizeof(TimestampValue))
+              : (out->columns[idx].int_cells.size() * 8);
       RecordTlcsBlockDecode(cid, blk.row_count, decoded_bytes);
     }
     if (cache_ok && !len_only) {
@@ -4112,8 +4330,59 @@ Status DecodeSingleRowCell(const StreamReader& sr, const Meta& m,
     RETURN_IF_FAIL(Require(
         GatherSingleNumericRow(sr, m, row_count, row_idx, c, dict, &val),
         "tlcs point decode numeric failed"));
+    if (m.type == ValueType::kTime) {
+      RETURN_IF_FAIL(Require(IsValidTimeNanos(val),
+                             "tlcs point decode TIME out of range"));
+    }
     *out_val = BuildCellValue(col, false, val, {});
     *dec_bytes = sizeof(int64_t);
+    return Status::kSuccess;
+  }
+  if (IsTimestampType(m.type)) {
+    TimestampValue ts{};
+    if (m.encoding == Enc::kFor) {
+      RETURN_IF_FAIL(
+          Require((m.for_width == 8 || m.for_width == 12) && m.for_base == 0 &&
+                      m.data_size == uint64_t{row_count} * m.for_width,
+                  "tlcs point decode corrupt timestamp meta"));
+      U8Span sp;
+      RETURN_IF_FAIL(
+          sr.Read(m.data_offset + (uint64_t{row_idx} * 8), 8, c, nullptr, &sp));
+      const auto sec = std::bit_cast<int64_t>(ReadLe64(sp.data()));
+      uint32_t raw_ns = 0;
+      if (m.for_width == 12) {
+        RETURN_IF_FAIL(sr.Read(
+            m.data_offset + (uint64_t{row_count} * 8) + (uint64_t{row_idx} * 4),
+            4, c, nullptr, &sp));
+        raw_ns = ReadLe32(sp.data());
+      }
+      RETURN_IF_FAIL(DecodeTimestampParts(sec, raw_ns, &ts));
+      *dec_bytes = m.for_width;
+    } else if (m.encoding == Enc::kZstdNumeric) {
+      U8Span ds;
+      RETURN_IF_FAIL(sr.Read(m.data_offset, m.data_size, c, nullptr, &ds));
+      uint8_t tag = 0, sub = 0;
+      tlcs_compression::ZstdDecodedFrame frame;
+      std::vector<uint8_t> fallback;
+      U8Span inner;
+      RETURN_IF_FAIL(Require(DecompressZstdFrameForBlockDecode(
+                                 ds, &tag, &sub, &frame, &fallback, &inner) &&
+                                 static_cast<Enc>(tag) == Enc::kFor &&
+                                 (sub == 8 || sub == 12) &&
+                                 inner.size() == uint64_t{row_count} * sub,
+                             "tlcs point decode corrupt zstd timestamp"));
+      const auto sec = std::bit_cast<int64_t>(
+          ReadLe64(inner.data() + (size_t{row_idx} * 8)));
+      const uint32_t raw_ns =
+          sub == 12 ? ReadLe32(inner.data() + (size_t{row_count} * 8) +
+                               (size_t{row_idx} * 4))
+                    : 0U;
+      RETURN_IF_FAIL(DecodeTimestampParts(sec, raw_ns, &ts));
+      *dec_bytes = sub;
+    } else {
+      return Corrupt("tlcs point decode invalid timestamp encoding");
+    }
+    *out_val = BuildCellValue(col, false, 0, {}, ts);
     return Status::kSuccess;
   }
   std::string tmp_s;
@@ -4433,6 +4702,8 @@ BlockStorageLayout InspectBlockLayout(const Meta& m, uint32_t rc, bool um,
     if (r.compact_numeric && um && m.encoding != Enc::kNarrowDict) {
       r.mapped += m.data_size;
     }
+  } else if (IsTimestampType(m.type)) {
+    r.vc_heap = uint64_t{rc} * sizeof(TimestampValue);
   } else if (m.encoding == Enc::kConstNull ||
              (m.encoding == Enc::kNarrowDict && dict_act)) {
     r.mapped_varchar = true;
@@ -4476,7 +4747,8 @@ Status DecodeIntoStoreBlock(const StreamReader& sr, const Meta& m, uint32_t rc,
       .ext_codes = ext_c,
   };
   RETURN_IF_FAIL(DecodeFullColumnCore(sr, o, alt_n, alt_a));
-  dc->dict = m.encoding == Enc::kFor ? nullptr : dict;
+  dc->dict =
+      (m.encoding == Enc::kFor || IsTimestampType(m.type)) ? nullptr : dict;
   if (!need_int && (m.encoding == Enc::kConstNull ||
                     (m.encoding == Enc::kFor && m.for_width == 0))) {
     dc->for_width = 0;
@@ -4987,7 +5259,8 @@ bool TlcsFile::DecodeSingleColumnBlockForCache(
   if (lazy->owned_ints != nullptr) {
     bytes += size_t{bm.row_count} * sizeof(int64_t);
   }
-  bytes += lazy->owned_varchar_bytes.size() +
+  bytes += (lazy->owned_timestamps.size() * sizeof(TimestampValue)) +
+           lazy->owned_varchar_bytes.size() +
            (lazy->owned_varchar_ends.size() * sizeof(uint32_t));
   lazy->charged_bytes = bytes;
   *out = std::move(lazy);
@@ -5385,6 +5658,11 @@ struct WriteAccum {
     stats.BeginRow();
     for (slot_t c = 0; c < cc; ++c) {
       const Value& v = row[c];
+      if (IsTimestampType(states[c].type)) {
+        RETURN_IF_FAIL(
+            cols[c].AddTimestampCell(cur_rows, v, &states[c], &stats, c));
+        continue;
+      }
       const int64_t iv = v.type == ValueType::kDouble
                              ? std::bit_cast<int64_t>(v.value.double_value)
                              : v.value.int_value;
@@ -5421,6 +5699,12 @@ Status ValidateImportBlock(const Schema& schema, const ImportBlock& ib) {
       }
     } else if (ic.words.size() != ib.rows) {
       return BadArg("tlcs invalid import word count");
+    } else if (schema.GetColumn(c).Type() == ValueType::kTime) {
+      for (uint32_t r = 0; r < ib.rows; ++r) {
+        if (!IsValidTimeNanos(ic.words[r])) {
+          return BadArg("tlcs import TIME value out of range");
+        }
+      }
     }
   }
   return Status::kSuccess;
@@ -5434,8 +5718,9 @@ Status IngestImportChunks(const TlcsImportSource& chunks, WriteAccum& ctx) {
   for (slot_t c = 0; c < cc; ++c) {
     const auto& col = ctx.pc.schema.GetColumn(c);
     const auto vt = col.Type();
-    if ((vt != ValueType::kDate && vt != ValueType::kInt64 &&
-         vt != ValueType::kDouble && vt != ValueType::kVarChar) ||
+    if ((vt != ValueType::kDate && vt != ValueType::kTime &&
+         vt != ValueType::kInt64 && vt != ValueType::kDouble &&
+         vt != ValueType::kVarChar) ||
         col.IsUnsigned() || col.IsInterval() || col.IntegerBits() != 64) {
       return BadArg("tlcs import unsupported column schema");
     }

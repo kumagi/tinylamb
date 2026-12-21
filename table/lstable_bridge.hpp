@@ -30,6 +30,7 @@
 #include "page/row_position.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -226,6 +227,7 @@ struct LSTableColumnBlock {
   std::span<const uint8_t> dict_codes;
   std::vector<uint16_t> for16_codes;
   std::span<const int64_t> int_cells;
+  std::vector<TimestampValue> timestamps;
   std::vector<uint8_t> varchar_bytes;
   std::vector<uint32_t> varchar_ends;
   std::vector<uint8_t> nulls;
@@ -238,6 +240,7 @@ struct LSTableColumnBlock {
   uint32_t min_nonzero_code{UINT32_MAX};
   std::span<const uint8_t> for_bytes{};
   std::span<const uint8_t> nulls_view{};
+  std::span<const TimestampValue> timestamps_view{};
   std::span<const uint8_t> varchar_bytes_view{};
   std::span<const uint32_t> varchar_ends_view{};
   // LSTable-native 11-scheme adaptive PAX representation for this block.
@@ -252,6 +255,15 @@ struct LSTableColumnBlock {
   // through these accessors rather than the raw vectors.
   [[nodiscard]] std::span<const uint8_t> Nulls() const noexcept {
     return !nulls_view.empty() ? nulls_view : std::span<const uint8_t>(nulls);
+  }
+  [[nodiscard]] std::span<const TimestampValue> Timestamps() const noexcept {
+    return !timestamps_view.empty()
+               ? timestamps_view
+               : std::span<const TimestampValue>(timestamps);
+  }
+  [[nodiscard]] TimestampValue TimestampAt(size_t row) const noexcept {
+    const std::span<const TimestampValue> ts = Timestamps();
+    return row < ts.size() ? ts[row] : TimestampValue{};
   }
   [[nodiscard]] std::span<const uint8_t> VarcharBytes() const noexcept {
     return !varchar_bytes_view.empty()
@@ -449,6 +461,7 @@ struct LSTableLazyDecodedBlock {
   std::unique_ptr<uint8_t[]> owned_nulls;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): runtime-sized cache payload.
   std::unique_ptr<uint8_t[]> owned_dict_codes;
+  std::vector<TimestampValue> owned_timestamps;
   std::vector<uint8_t> owned_varchar_bytes;
   std::vector<uint32_t> owned_varchar_ends;
   std::shared_ptr<const platform::MemoryMap> backing_mmap;

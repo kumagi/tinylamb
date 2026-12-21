@@ -1148,7 +1148,7 @@ bool ReadLe(Span<const u8> raw, size_t* pos, T* out) noexcept {
   return true;
 }
 bool IsNumType(ValueType t) noexcept {
-  return t == kInt64 || t == kDouble || t == kDate;
+  return t == kInt64 || t == kDouble || t == kDate || t == kTime;
 }
 bool IsStrScheme(Scheme s) noexcept {
   return s == kPlain || s == kConst || s == kDict || s == kOpDict || s == kFsst;

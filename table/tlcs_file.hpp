@@ -82,7 +82,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
                                                              << 30;  // 1 GiB
   static constexpr uint64_t kEagerResidentFileBytes = uint64_t{64}
                                                       << 20;  // 64 MiB
-  static constexpr uint32_t kFormatVersion = 3;
+  static constexpr uint32_t kFormatVersion = 4;
   static constexpr uint32_t kDirGroupSize = 128;
 
   struct ColumnSynopsis {
@@ -159,6 +159,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     bool dict_encoded{false};
     std::vector<uint8_t> nulls;
     std::vector<int64_t> int_cells;
+    std::vector<TimestampValue> timestamp_cells;
     std::vector<uint8_t> dict_codes;
     std::vector<uint8_t> varchar_bytes;
     std::vector<uint32_t> varchar_ends;
@@ -172,6 +173,11 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
 
     [[nodiscard]] int64_t IntAt(size_t row) const noexcept {
       return int_cells[row];
+    }
+
+    [[nodiscard]] TimestampValue TimestampAt(size_t row) const noexcept {
+      return row < timestamp_cells.size() ? timestamp_cells[row]
+                                          : TimestampValue{};
     }
 
     void MaterializeIntSlice(size_t r0, size_t count,

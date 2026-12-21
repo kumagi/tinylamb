@@ -55,7 +55,16 @@ constexpr bool IsByteStringType(ValueType type) noexcept {
 }
 
 constexpr bool IsIntOrDate(ValueType type) noexcept {
-  return type == ValueType::kInt64 || type == ValueType::kDate;
+  return type == ValueType::kInt64 || type == ValueType::kDate ||
+         type == ValueType::kTime;
+}
+
+constexpr bool IsTimestampType(ValueType type) noexcept {
+  return type == ValueType::kTimestamp || type == ValueType::kDatetime;
+}
+
+constexpr bool IsScalar64Type(ValueType type) noexcept {
+  return IsIntOrDate(type) || type == ValueType::kDouble;
 }
 
 template <typename T>
@@ -129,7 +138,7 @@ std::optional<Schema> ConvertToLSTableSchema(const Schema& schema) {
     const Column& c = schema.GetColumn(i);
     const ValueType vt = IsIntOrDate(c.Type()) ? ValueType::kInt64 : c.Type();
     if (vt != ValueType::kInt64 && vt != ValueType::kDouble &&
-        !IsByteStringType(vt)) {
+        !IsByteStringType(vt) && !IsTimestampType(vt)) {
       return std::nullopt;
     }
     ColumnName name(std::string(c.Name().name));
@@ -198,10 +207,13 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
             return false;
           }
         } else {
-          if (static_cast<size_t>(end - cursor) < sizeof(uint64_t)) {
+          const size_t skip = IsTimestampType(schema.GetColumn(i).Type())
+                                  ? kTimestampSerializedSize
+                                  : sizeof(uint64_t);
+          if (static_cast<size_t>(end - cursor) < skip) {
             return false;
           }
-          cursor += sizeof(uint64_t);
+          cursor += skip;
         }
       }
       continue;
@@ -217,6 +229,8 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
       if (IsByteStringType(col.type)) {
         col.varchar_ends.push_back(
             static_cast<uint32_t>(col.varchar_bytes.size()));
+      } else if (IsTimestampType(col.type)) {
+        col.timestamps.push_back(TimestampValue{});
       } else {
         integer_columns[i].push_back(0);
       }
@@ -233,7 +247,25 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
       col.varchar_bytes.insert(col.varchar_bytes.end(), sv.begin(), sv.end());
       col.varchar_ends.push_back(
           static_cast<uint32_t>(col.varchar_bytes.size()));
-    } else if (IsIntOrDate(col.type) || col.type == ValueType::kDouble) {
+    } else if (IsTimestampType(col.type)) {
+      if (static_cast<size_t>(end - cursor) < kTimestampSerializedSize) {
+        return false;
+      }
+      int64_t sec = 0;
+      uint32_t raw_ns = 0;
+      const size_t n1 = DeserializeInteger(cursor, &sec);
+      const size_t n2 = DeserializeU32(cursor + n1, &raw_ns);
+      cursor += n1 + n2;
+      if (raw_ns >= static_cast<uint32_t>(kNanosPerSecond)) {
+        return false;
+      }
+      const TimestampValue ts{
+          .seconds = sec, .nanos = static_cast<int32_t>(raw_ns), .reserved = 0};
+      if (!ts.IsValid()) {
+        return false;
+      }
+      col.timestamps.push_back(ts);
+    } else if (IsScalar64Type(col.type)) {
       if (static_cast<size_t>(end - cursor) < sizeof(uint64_t)) {
         return false;
       }
@@ -241,6 +273,9 @@ bool DecodeRowImageIntoBlock(std::string_view image, slot_t slot_id,
       std::memcpy(&bits, cursor, sizeof(bits));
       cursor += sizeof(bits);
       const auto val = static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
+      if (col.type == ValueType::kTime && !IsValidTimeNanos(val)) {
+        return false;
+      }
       integer_columns[i].push_back(val);
       if (IsIntOrDate(col.type)) {
         UpdateMinMax(&col.has_min_max, &col.min_int, &col.max_int, val);
@@ -832,7 +867,8 @@ void ExtractColumnsFromStore(
       }
       BindFor16Span(&col);
       col_bytes +=
-          col.nulls.size() + col.varchar_bytes.size() +
+          col.nulls.size() + (col.timestamps.size() * sizeof(TimestampValue)) +
+          col.varchar_bytes.size() +
           (col.varchar_ends.size() * sizeof(uint32_t)) +
           (col.for16_codes.size() * sizeof(uint16_t)) +
           (col.pax_native != nullptr ? col.pax_native->EncodedBytes() : 0);
@@ -922,7 +958,7 @@ bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
   for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
     const Column& c = schema.GetColumn(i);
     if (c.IsInterval() || c.IsVector() ||
-        (!IsIntOrDate(c.Type()) && c.Type() != ValueType::kDouble &&
+        (!IsScalar64Type(c.Type()) && !IsTimestampType(c.Type()) &&
          !IsByteStringType(c.Type()))) {
       return false;
     }
@@ -1449,7 +1485,8 @@ void PopulatePaxNativeBlocks(LSTableStore* store, slot_t col_count) {
         const LSTableColumnBlock& col = blk.columns[c];
         const auto nulls = col.Nulls();
         const bool is_str = IsByteStringType(col.type);
-        if (!is_str && col.int_cells.size() != n) {
+        if (IsTimestampType(col.type) ||
+            (!is_str && col.int_cells.size() != n)) {
           continue;
         }
         const size_t est_bytes =
@@ -1757,6 +1794,8 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
             block.columns[c].is_unsigned = schema.GetColumn(c).IsUnsigned();
             if (IsByteStringType(block.columns[c].type)) {
               block.columns[c].varchar_ends.reserve(rmax);
+            } else if (IsTimestampType(block.columns[c].type)) {
+              block.columns[c].timestamps.reserve(rmax);
             }
           }
           for (slot_t slot = 0; slot < rmax; ++slot) {
@@ -1787,8 +1826,9 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
           p_or.Value().PageUnlock();
           size_t bbytes = 0;
           for (const LSTableColumnBlock& col : block.columns.Stored()) {
-            bbytes += ((IsByteStringType(col.type) ? 0 : block.row_count) *
+            bbytes += ((IsScalar64Type(col.type) ? block.row_count : 0) *
                        sizeof(int64_t)) +
+                      (col.timestamps.size() * sizeof(TimestampValue)) +
                       col.varchar_bytes.size() +
                       (col.varchar_ends.size() * sizeof(uint32_t)) +
                       col.nulls.size();
@@ -1833,7 +1873,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         store->blocks.reserve(store->page_ids.size());
         for (slot_t c = 0; c < col_count; ++c) {
           if (store->HasColumn(c) &&
-              !IsByteStringType(schema.GetColumn(c).Type())) {
+              IsScalar64Type(schema.GetColumn(c).Type())) {
             store->integer_columns[c].reserve(total_par_rows);
           }
         }
@@ -1937,6 +1977,8 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
       block.columns[c].is_unsigned = schema.GetColumn(c).IsUnsigned();
       if (IsByteStringType(block.columns[c].type)) {
         block.columns[c].varchar_ends.reserve(row_max);
+      } else if (IsTimestampType(block.columns[c].type)) {
+        block.columns[c].timestamps.reserve(row_max);
       }
     }
 
@@ -2030,11 +2072,11 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
 
     size_t block_bytes = extra_code_bytes_this_block;
     for (const LSTableColumnBlock& col : block.columns.Stored()) {
-      block_bytes += ((IsByteStringType(col.type) ? 0 : block.row_count) *
-                      sizeof(int64_t)) +
-                     col.varchar_bytes.size() +
-                     (col.varchar_ends.size() * sizeof(uint32_t)) +
-                     col.nulls.size();
+      block_bytes +=
+          ((IsScalar64Type(col.type) ? block.row_count : 0) * sizeof(int64_t)) +
+          (col.timestamps.size() * sizeof(TimestampValue)) +
+          col.varchar_bytes.size() +
+          (col.varchar_ends.size() * sizeof(uint32_t)) + col.nulls.size();
     }
     estimated_bytes += block_bytes;
     if (store->total_rows > static_cast<uint64_t>(INT64_MAX) ||
@@ -2060,7 +2102,7 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
   size_t row_base = 0;
   for (auto& block : store->blocks) {
     for (slot_t c = 0; c < col_count; ++c) {
-      if (store->HasColumn(c) && !IsByteStringType(block.columns[c].type)) {
+      if (store->HasColumn(c) && IsScalar64Type(block.columns[c].type)) {
         const auto& cells = store->integer_columns[c];
         if (cells.size() != store->total_rows) {
           return nullptr;
@@ -2249,6 +2291,7 @@ void CopyColumnBlockView(const LSTableColumnBlock& src,
                          const LSTableColumnDictionary* dst_dict,
                          LSTableColumnBlock* dst) noexcept {
   dst->nulls.clear();
+  dst->timestamps.clear();
   dst->varchar_bytes.clear();
   dst->varchar_ends.clear();
   dst->for16_codes.clear();
@@ -2281,6 +2324,7 @@ void CopyColumnBlockView(const LSTableColumnBlock& src,
                        ? For16Bytes(src.for16_codes)
                        : src.for_bytes;
   dst->nulls_view = src.Nulls();
+  dst->timestamps_view = src.Timestamps();
   dst->varchar_bytes_view = src.VarcharBytes();
   dst->varchar_ends_view = src.VarcharEnds();
   dst->pax_native = src.pax_native;
@@ -2856,9 +2900,10 @@ std::shared_ptr<const LSTableStore> GetOrBuildLSTableStore(
       uint64_t est_missing =
           sizeof(LSTablePageBlock) * layout->block_row_counts.size();
       for (const slot_t mc : missing_cols) {
+        const ValueType mvt = schema.GetColumn(mc).Type();
         est_missing +=
             layout->total_rows *
-            (IsByteStringType(schema.GetColumn(mc).Type()) ? 16ULL : 12ULL);
+            ((IsByteStringType(mvt) || IsTimestampType(mvt)) ? 16ULL : 12ULL);
       }
       const auto& budget = ProcessMemoryBudget::Global();
       const size_t col_limit = ColumnarPoolCap();

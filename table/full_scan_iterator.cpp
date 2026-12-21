@@ -491,7 +491,7 @@ struct FullScanInternal {
       const auto* col = resolve_col(cf.columns[i]);
       if (col == nullptr || col->IsNull(row) ||
           (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
-           col->type != ValueType::kVarChar)) {
+           col->type != ValueType::kTime && col->type != ValueType::kVarChar)) {
         return false;
       }
       try {
@@ -648,7 +648,8 @@ FullScanIterator::PlannedPeek FullScanIterator::BuildPeek(slot_t column) const {
     return peek;
   }
   const ValueType type = schema.GetColumn(column).Type();
-  if (type != ValueType::kInt64 && type != ValueType::kDate) {
+  if (type != ValueType::kInt64 && type != ValueType::kDate &&
+      type != ValueType::kTime) {
     return peek;
   }
   for (slot_t i = 0; i < column; ++i) {
@@ -1124,8 +1125,8 @@ void FullScanIterator::BuildTypedDecodePlan() {
     const ValueType type = col_def.Type();
     if (keep && (col_def.IsInterval() || col_def.GetCollation() != 0 ||
                  (type != ValueType::kInt64 && type != ValueType::kDate &&
-                  type != ValueType::kDouble && type != ValueType::kVarChar &&
-                  type != ValueType::kBytes))) {
+                  type != ValueType::kTime && type != ValueType::kDouble &&
+                  type != ValueType::kVarChar && type != ValueType::kBytes))) {
       typed_keep_slots_.clear();
       typed_slot_types_.clear();
       typed_slot_unsigned_.clear();
@@ -1143,7 +1144,7 @@ void FullScanIterator::BuildTypedDecodePlan() {
       ++kept_cursor;
     }
     if (type != ValueType::kInt64 && type != ValueType::kDate &&
-        type != ValueType::kDouble) {
+        type != ValueType::kDouble && (type != ValueType::kTime || keep)) {
       variable_seen = true;
     } else if (!variable_seen) {
       typed_const_prefix_ = i + 1;
@@ -1391,7 +1392,8 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           continue;
         }
         const ValueType vt = typed_slot_types_[k];
-        if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
+        if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+            vt == ValueType::kTime) {
           batch->cells[base + k] = v.value.int_value;
         } else if (vt == ValueType::kDouble) {
           batch->cells[base + k] = std::bit_cast<int64_t>(v.value.double_value);
@@ -1464,14 +1466,17 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
           continue;
         }
         if (type == ValueType::kInt64 || type == ValueType::kDate ||
-            type == ValueType::kDouble) {
+            type == ValueType::kTime || type == ValueType::kDouble) {
           if (static_cast<size_t>(row_end - cursor) < sizeof(uint64_t)) {
             return fail_corrupt("truncated row fixed-width payload");
           }
           uint64_t bits = 0;
           std::memcpy(&bits, cursor, sizeof(bits));
-          batch->cells[base + kept_cursor] =
-              static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
+          const auto decoded = static_cast<int64_t>(TINYLAMB_BSWAP64(bits));
+          if (type == ValueType::kTime && !IsValidTimeNanos(decoded)) {
+            return fail_corrupt("corrupt TIME value in row payload");
+          }
+          batch->cells[base + kept_cursor] = decoded;
           cursor += sizeof(bits);
         } else if (type == ValueType::kVarChar || type == ValueType::kBytes) {
           std::string_view sv;
@@ -1529,6 +1534,9 @@ const RuntimeFilterGroup* FullScanIterator::AcceptsColumn(
     return nullptr;
   }
   const ValueType declared = schema.GetColumn(*column).Type();
+  // Keep kTime gated until Row::TryPeekInteger (type/row.cpp) accepts kTime;
+  // otherwise ResolvePeekedInt / PassesExtraRuntimeFilters treat nullopt as
+  // NULL and drop non-NULL rows on RowPage scans.
   if ((declared != ValueType::kInt64 && declared != ValueType::kDate) ||
       (declared != type && !group->RejectsAll())) {
     return nullptr;
@@ -1645,6 +1653,7 @@ void FullScanIterator::AddCompositeRuntimeFilter(
     const Column& cdef = schema.GetColumn(col);
     if (cdef.IsUnsigned() ||
         (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
+         cdef.Type() != ValueType::kTime &&
          cdef.Type() != ValueType::kVarChar)) {
       return;
     }
@@ -1880,7 +1889,8 @@ bool FullScanIterator::MatchColumnarRow(
       key_column_.has_value()) {
     const auto* col = resolve_col(*key_column_);
     if (col == nullptr || col->IsNull(row) ||
-        (col->type != ValueType::kInt64 && col->type != ValueType::kDate)) {
+        (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
+         col->type != ValueType::kTime)) {
       return false;
     }
     const int64_t key = col->IntAt(row);
@@ -1895,7 +1905,8 @@ bool FullScanIterator::MatchColumnarRow(
   for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
     const auto* col = resolve_col(filter.column);
     if (col == nullptr || col->IsNull(row) ||
-        (col->type != ValueType::kInt64 && col->type != ValueType::kDate) ||
+        (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
+         col->type != ValueType::kTime) ||
         filter.group->Reject(col->IntAt(row))) {
       ++filter.pending_rejected;
       return false;
@@ -1932,7 +1943,8 @@ bool FullScanIterator::MatchColumnarRow(
     for (const IntegerPeekCompare& pred : *peek_compares_) {
       const auto* col = resolve_col(pred.column);
       if (col == nullptr || col->IsNull(row) ||
-          (col->type != ValueType::kInt64 && col->type != ValueType::kDate) ||
+          (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
+           col->type != ValueType::kTime) ||
           !MatchIntegerCompare(col->IntAt(row), pred.op, pred.constant,
                                col->is_unsigned)) {
         return false;
@@ -1963,6 +1975,15 @@ void FullScanIterator::MaterializeColumnarRow(std::span<const slot_t> cols,
         break;
       case ValueType::kDate:
         current_row_.values_[k] = Value::DateFromDays(col.IntAt(row));
+        break;
+      case ValueType::kTime:
+        current_row_.values_[k] = Value::TimeFromNanos(col.IntAt(row));
+        break;
+      case ValueType::kTimestamp:
+        current_row_.values_[k] = Value::Timestamp(col.TimestampAt(row));
+        break;
+      case ValueType::kDatetime:
+        current_row_.values_[k] = Value::Datetime(col.TimestampAt(row));
         break;
       case ValueType::kDouble: {
         double d = 0.0;
@@ -2258,8 +2279,8 @@ bool FullScanIterator::LSTableBlockAllRowsMatch(
         }
         const LSTableColumnBlock& col = blk.columns[cmp.column];
         return !col.is_unsigned && !col.has_null && col.has_min_max &&
-               (col.type == ValueType::kInt64 ||
-                col.type == ValueType::kDate) &&
+               (col.type == ValueType::kInt64 || col.type == ValueType::kDate ||
+                col.type == ValueType::kTime) &&
                RangeAlwaysSatisfies(cmp.op, col.min_int, col.max_int,
                                     cmp.constant);
       });
@@ -2681,7 +2702,8 @@ bool FullScanIterator::TryEnterStubPage() {
     if (schema.GetColumn(i).IsInterval() ||
         schema.GetColumn(i).GetCollation() != 0 ||
         (type != ValueType::kInt64 && type != ValueType::kDate &&
-         type != ValueType::kDouble && type != ValueType::kVarChar)) {
+         type != ValueType::kTime && type != ValueType::kDouble &&
+         type != ValueType::kVarChar)) {
       return false;
     }
   }
@@ -2902,7 +2924,8 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     }
     const bool ok = want_varchar ? (col->type == ValueType::kVarChar)
                                  : (col->type == ValueType::kInt64 ||
-                                    col->type == ValueType::kDate);
+                                    col->type == ValueType::kDate ||
+                                    col->type == ValueType::kTime);
     return ok ? col : nullptr;
   };
   auto run_col_pred = [&](const TlcsFile::DecodedColumnChunk& col, auto&& fn) {
@@ -3056,6 +3079,7 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
           const auto* col = stub_cache_->ColumnPtr(c);
           return col != nullptr && (col->type == ValueType::kInt64 ||
                                     col->type == ValueType::kDate ||
+                                    col->type == ValueType::kTime ||
                                     col->type == ValueType::kVarChar);
         })) {
       stub_match_rows_.clear();
