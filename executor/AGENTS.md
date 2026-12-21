@@ -120,5 +120,5 @@ Test: `./build/executor_test` (`executor_test_part*.cpp`),
 `data_chunk_test`, `band_join_test`, `late_materialization_join_test`,
 `hash_semi_reduction_test`,
 `multi_index_covering_scan_test`, `query_memory_test`, `spill_file_test`,
-`window_coeval_test`, `window_spill_test`, `ooc_primitives_test`,
+`window_coeval_test`, `ooc_primitives_test`,
 `pipeline_p3a_test`, `pipeline_p3b_test`, `executor_extra_test`.
