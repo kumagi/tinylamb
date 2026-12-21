@@ -1900,4 +1900,121 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
   EXPECT_EQ(stream_dec->columns[2].Type(), ValueType::kDatetime);
 }
 
+TEST(StatsV8SelectivityTest, InListDedupKeepsFirstOccurrenceOrderAndSemantics) {
+  Column ci("ci", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc(
+      "dd", {Column("b", ValueType::kInt64), ci,
+             Column("d", ValueType::kDouble), Column("u", ValueType::kInt64)});
+  StreamingStatsCollector c(sc);
+  for (int64_t i = 0; i < 1000; ++i) {
+    c.AddRow(Row(
+        {Value(i % 200),
+         Value("k" + std::to_string(i % 50))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(static_cast<double>(i % 10) - 5.0), Value(i)}));
+  }
+  auto cols = c.FinishStats();
+  cols[3] = ColumnStats(ValueType::kInt64);  // unmeasured
+  TableStatistics ts(sc);
+  ts.Assign(1000, cols, /*layout_generation=*/1, true);
+  const auto in_list = [](std::string_view col, const std::vector<Value>& vs) {
+    std::vector<Expression> items;
+    items.reserve(vs.size());
+    for (const Value& v : vs) {
+      items.push_back(ConstantValueExp(v));
+    }
+    return InExpressionExp(ColumnValueExp(col), std::move(items));
+  };
+  const auto ints = [](std::initializer_list<int64_t> xs) {
+    std::vector<Value> out;
+    for (const int64_t x : xs) {
+      out.emplace_back(x);
+    }
+    return out;
+  };
+  std::vector<Value> big;
+  std::vector<Value> big_distinct;
+  for (int64_t r = 0; r < 100; ++r) {
+    for (int64_t k = 0; k < 40; ++k) {
+      big.emplace_back((k * 7) % 40);
+    }
+  }
+  for (int64_t k = 0; k < 40; ++k) {
+    big_distinct.emplace_back((k * 7) % 40);
+  }
+  const std::vector<Value> ci_dups = {
+      Value(std::string("k1")), Value(std::string("K1")),
+      Value(std::string("k2")), Value(std::string("K2")),
+      Value(std::string("k1"))};
+  const std::vector<Value> ci_distinct = {Value(std::string("k1")),
+                                          Value(std::string("k2"))};
+
+  const double big_sel = ts.EstimateSelectivity(sc, in_list("b", big));
+  const double big_distinct_sel =
+      ts.EstimateSelectivity(sc, in_list("b", big_distinct));
+  const double ooo_sel =
+      ts.EstimateSelectivity(sc, in_list("b", ints({7, 3, 7, 1, 3})));
+  const double ooo_distinct_sel =
+      ts.EstimateSelectivity(sc, in_list("b", ints({7, 3, 1})));
+  const double ci_sel = ts.EstimateSelectivity(sc, in_list("ci", ci_dups));
+  const double ci_distinct_sel =
+      ts.EstimateSelectivity(sc, in_list("ci", ci_distinct));
+  const double zero_sel =
+      ts.EstimateSelectivity(sc, in_list("d", {Value(0.0), Value(-0.0)}));
+  const double zero_distinct_sel =
+      ts.EstimateSelectivity(sc, in_list("d", {Value(0.0)}));
+  const double unmeasured_sel =
+      ts.EstimateSelectivity(sc, in_list("u", ints({1, 1, 2, 2, 3})));
+  const double unmeasured_distinct_sel =
+      ts.EstimateSelectivity(sc, in_list("u", ints({1, 2, 3})));
+  const TableStatistics big_filt = ts.Filter(sc, in_list("b", big));
+  const TableStatistics big_distinct_filt =
+      ts.Filter(sc, in_list("b", big_distinct));
+
+  EXPECT_DOUBLE_EQ(big_sel, big_distinct_sel);
+  EXPECT_GT(big_sel, 0.0);
+  EXPECT_DOUBLE_EQ(ooo_sel, ooo_distinct_sel);
+  EXPECT_DOUBLE_EQ(ci_sel, ci_distinct_sel);
+  EXPECT_DOUBLE_EQ(zero_sel, zero_distinct_sel);
+  EXPECT_DOUBLE_EQ(unmeasured_sel, unmeasured_distinct_sel);
+  EXPECT_EQ(big_filt.Rows(), big_distinct_filt.Rows());
+  EXPECT_EQ(big_filt.Column(0).Distinct(),
+            big_distinct_filt.Column(0).Distinct());
+  EXPECT_LE(big_filt.Column(0).Distinct(), 40U);
+}
+
+TEST(StatsV8NativeTemporalTest, CoerceRejectsMoreThanNineFractionalDigits) {
+  const Schema sc("fd", {Column("tm", ValueType::kTime),
+                         Column("ts", ValueType::kTimestamp)});
+  StreamingStatsCollector c(sc);
+  const int64_t base_sec =
+      Value::Date("2020-01-01").value.int_value * kSecondsPerDay;
+  for (int64_t i = 0; i < 1000; ++i) {
+    c.AddRow(
+        Row({Value::TimeFromNanos(i * 86 * kNanosPerSecond),
+             Value::Timestamp(TimestampValue{base_sec + (i * 3600), 0, 0})}));
+  }
+  TableStatistics ts(sc);
+  ts.Assign(1000, c.FinishStats(), /*layout_generation=*/1, true);
+  const auto lt = [&](std::string_view col, std::string text) {
+    return ts.EstimateSelectivity(
+        sc, Cmp(col, BinaryOperation::kLessThan, Value(std::move(text))));
+  };
+
+  const double tm_nine = lt("tm", "23:59:59.999999999");
+  const double tm_ten = lt("tm", "23:59:59.9999999999");
+  const double ts_nine = lt("ts", "2030-01-01 00:00:00.000000001");
+  const double ts_ten = lt("ts", "2030-01-01 00:00:00.0000000001");
+
+  // Nine digits coerce exactly (nearly every row qualifies); ten digits are
+  // rejected and fall back to the neutral unknown-bound prior.
+  EXPECT_GT(tm_nine, 0.9);
+  EXPECT_GT(tm_ten, 0.0);
+  EXPECT_LT(tm_ten, 0.5);
+  EXPECT_GT(ts_nine, 0.9);
+  EXPECT_GT(ts_ten, 0.0);
+  EXPECT_LT(ts_ten, 0.5);
+}
+
 }  // namespace tinylamb

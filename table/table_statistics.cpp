@@ -14,6 +14,7 @@
 #include <istream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -537,6 +538,52 @@ bool IsDoubleNaN(const Value& v) noexcept {
 
 bool SameValue(const Value& left, const Value& right) {
   return left.type == right.type && left == right;
+}
+
+// Indices of the first occurrence of each distinct value in `vals` (same
+// ValueType and CompareUnderCollation == 0), in original order: an
+// O(n log n) replacement for pairwise any_of/none_of IN-list dedup that keeps
+// first-occurrence order (and thus floating-point summation order).
+std::vector<size_t> FirstDistinctValueIndices(const std::vector<Value>& vals,
+                                              Collation coll) {
+  // Mirrors IsCollatableText (type/collation.cpp) so CompareUnderCollation's
+  // case-insensitive and binary branches never mix inside one sort group,
+  // keeping the comparator a strict weak ordering.
+  const auto ci_text = [coll](const Value& v) {
+    return coll == Collation::kCaseInsensitive &&
+           v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson();
+  };
+  const auto same_group = [&](const Value& a, const Value& b) {
+    return a.type == b.type && ci_text(a) == ci_text(b);
+  };
+  std::vector<size_t> order(vals.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  // stable_sort never walks out of bounds even if a comparator is inconsistent.
+  std::ranges::stable_sort(order, [&](size_t a, size_t b) {
+    const Value& x = vals[a];
+    const Value& y = vals[b];
+    if (x.type != y.type) {
+      return x.type < y.type;
+    }
+    if (const bool cx = ci_text(x), cy = ci_text(y); cx != cy) {
+      return !cx;
+    }
+    const int c = CompareUnderCollation(x, y, coll);
+    return c != 0 ? c < 0 : a < b;
+  });
+  std::vector<size_t> keep;
+  keep.reserve(order.size());
+  size_t head = 0;
+  for (size_t k = 0; k < order.size(); ++k) {
+    const size_t i = order[k];
+    if (k == 0 || !same_group(vals[head], vals[i]) ||
+        CompareUnderCollation(vals[head], vals[i], coll) != 0) {
+      keep.push_back(i);
+      head = i;
+    }
+  }
+  std::ranges::sort(keep);
+  return keep;
 }
 
 size_t SafeRoundToSize(long double x) noexcept {
@@ -1661,9 +1708,12 @@ bool TryParseIsoTimePrefix(std::string_view sv, int64_t* nanos_out,
     ++pos;
     size_t digits = 0;
     while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
-      if (digits < 9) {
-        frac = (frac * 10) + (sv[pos] - '0');
+      if (digits == 9) {
+        // Reject (rather than truncate) beyond nanosecond precision so CE
+        // never coerces a literal the executor would reject.
+        return false;
       }
+      frac = (frac * 10) + (sv[pos] - '0');
       ++digits;
       ++pos;
     }
@@ -3071,8 +3121,8 @@ double EstimatePredicate(const TableStatistics& table,
     const ColumnStats& st = table.Column(static_cast<size_t>(offset));
     const Collation coll = CollationOf(st.CollationId());
     if (st.Unmeasured()) {
-      std::vector<Value> seen;
-      double sel = 0.0;
+      std::vector<Value> cand;
+      cand.reserve(in.list_.size());
       for (const Expression& item : in.list_) {
         if (!item || item->Type() != TypeTag::kConstantValue) {
           if (is_blind_fallback != nullptr) {
@@ -3084,15 +3134,12 @@ double EstimatePredicate(const TableStatistics& table,
         if (v.IsNull() || IsDoubleNaN(v)) {
           continue;
         }
-        if (std::ranges::any_of(seen, [&](const Value& prev) {
-              return prev.type == v.type &&
-                     CompareUnderCollation(prev, v, coll) == 0;
-            })) {
-          continue;
-        }
-        seen.push_back(v);
+        cand.push_back(v);
+      }
+      double sel = 0.0;
+      for (const size_t i : FirstDistinctValueIndices(cand, coll)) {
         sel += ColumnConstantSelectivity(st, table.Rows(),
-                                         BinaryOperation::kEquals, v);
+                                         BinaryOperation::kEquals, cand[i]);
       }
       return ClampProbability(sel);
     }
@@ -3101,9 +3148,8 @@ double EstimatePredicate(const TableStatistics& table,
     }
     const bool is_unsigned =
         IsUnsignedColumn(schema, static_cast<size_t>(offset), st);
-    std::vector<Value> seen;
-    seen.reserve(std::min<size_t>(in.list_.size(), 64));
-    double total_eq = 0.0;
+    std::vector<Value> cand;
+    cand.reserve(in.list_.size());
     size_t unknown_items = 0;
     for (const Expression& item : in.list_) {
       if (!item || item->Type() != TypeTag::kConstantValue) {
@@ -3112,7 +3158,7 @@ double EstimatePredicate(const TableStatistics& table,
         }
         return 0.25;
       }
-      const CoercedBound cb =
+      CoercedBound cb =
           CoerceBound(item->AsConstantValue().GetValue(), st.Type(),
                       is_unsigned, BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
@@ -3122,16 +3168,14 @@ double EstimatePredicate(const TableStatistics& table,
       if (cb.kind != CoercedBound::Kind::kValue) {
         continue;
       }
-      if (std::ranges::any_of(seen, [&](const Value& prev) {
-            return prev.type == cb.value.type &&
-                   CompareUnderCollation(prev, cb.value, coll) == 0;
-          })) {
-        continue;
-      }
-      total_eq += st.EstimateEqual(cb.value);
-      seen.push_back(cb.value);
+      cand.push_back(std::move(cb.value));
     }
-    if (seen.empty() && unknown_items == 0) {
+    const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    double total_eq = 0.0;
+    for (const size_t i : distinct) {
+      total_eq += st.EstimateEqual(cand[i]);
+    }
+    if (distinct.empty() && unknown_items == 0) {
       return 0.0;
     }
     const double nn = Dbl(st.NonNullCount());
@@ -4915,7 +4959,7 @@ Row CompactRowForSample(const Row& row, const std::vector<bool>& is_vector_col,
   return Row(std::move(cells));
 }
 
-size_t EstimateRowMemoryBytes(const Row& row) noexcept {
+size_t EstimateSampleRowMemoryBytes(const Row& row) noexcept {
   size_t total = sizeof(Row) + (row.values_.capacity() * sizeof(Value));
   for (const Value& v : row.values_) {
     if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
@@ -5441,17 +5485,18 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           if (ws.row_sample.size() < row_sample_cap) {
             Row compacted = CompactRowForSample(row, is_vector_col,
                                                 &ws.row_sample_trunc_mask);
-            ws.row_sample_mem_bytes += EstimateRowMemoryBytes(compacted);
+            ws.row_sample_mem_bytes += EstimateSampleRowMemoryBytes(compacted);
             ws.row_sample.push_back(std::move(compacted));
           } else {
             const uint64_t slot = platform::UniformInt<uint64_t>(
                 ws.row_rng, 0, ws.row_sample_seen - 1);
             if (slot < row_sample_cap) {
               const auto idx = static_cast<size_t>(slot);
-              const size_t old_b = EstimateRowMemoryBytes(ws.row_sample[idx]);
+              const size_t old_b =
+                  EstimateSampleRowMemoryBytes(ws.row_sample[idx]);
               Row compacted = CompactRowForSample(row, is_vector_col,
                                                   &ws.row_sample_trunc_mask);
-              const size_t new_b = EstimateRowMemoryBytes(compacted);
+              const size_t new_b = EstimateSampleRowMemoryBytes(compacted);
               ws.row_sample_mem_bytes = (ws.row_sample_mem_bytes >= old_b
                                              ? ws.row_sample_mem_bytes - old_b
                                              : 0) +
@@ -5534,7 +5579,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     size_t merged_sample_bytes = 0;
     for (const Row& r : workers[0].row_sample) {
       merged_sample_bytes =
-          SatAddSize(merged_sample_bytes, EstimateRowMemoryBytes(r));
+          SatAddSize(merged_sample_bytes, EstimateSampleRowMemoryBytes(r));
     }
     workers[0].row_sample_mem_bytes = merged_sample_bytes;
     if (!workers[0].mem.SyncTo(workers[0].EstimatedMemoryBytes(),
@@ -6031,12 +6076,13 @@ void CollectDomainConstraints(const TableStatistics& table,
     const Collation coll = CollationOf(st.CollationId());
     const bool is_unsigned =
         IsUnsignedColumn(schema, static_cast<size_t>(off), st);
-    std::vector<Value> vals;
+    std::vector<Value> cand;
+    cand.reserve(in.list_.size());
     for (const Expression& item : in.list_) {
       if (!item || item->Type() != TypeTag::kConstantValue) {
         return;
       }
-      const CoercedBound cb =
+      CoercedBound cb =
           CoerceBound(item->AsConstantValue().GetValue(), st.Type(),
                       is_unsigned, BinaryOperation::kEquals);
       if (cb.kind == CoercedBound::Kind::kUnknown) {
@@ -6045,12 +6091,13 @@ void CollectDomainConstraints(const TableStatistics& table,
       if (cb.kind != CoercedBound::Kind::kValue) {
         continue;
       }
-      if (std::ranges::none_of(vals, [&](const Value& p) {
-            return p.type == cb.value.type &&
-                   CompareUnderCollation(p, cb.value, coll) == 0;
-          })) {
-        vals.push_back(cb.value);
-      }
+      cand.push_back(std::move(cb.value));
+    }
+    std::vector<Value> vals;
+    const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    vals.reserve(distinct.size());
+    for (const size_t i : distinct) {
+      vals.push_back(std::move(cand[i]));
     }
     DomainConstraint& dc = (*out)[static_cast<size_t>(off)];
     dc.has_constraint = true;
@@ -6537,7 +6584,7 @@ size_t TableStatistics::EstimatedMemoryBytes() const noexcept {
                                   row_sample_->truncated_col_mask.capacity() +
                                   (row_sample_->rows.capacity() * sizeof(Row)));
     for (const Row& r : row_sample_->rows) {
-      total = SatAddSize(total, EstimateRowMemoryBytes(r));
+      total = SatAddSize(total, EstimateSampleRowMemoryBytes(r));
     }
   }
   if (functional_deps_ != nullptr) {
@@ -7197,12 +7244,12 @@ struct StreamingStatsCollector::Impl {
     }
   }
   void StoreSampleRow(size_t slot, Row compacted) {
-    const size_t new_b = EstimateRowMemoryBytes(compacted);
+    const size_t new_b = EstimateSampleRowMemoryBytes(compacted);
     if (slot == row_sample.size()) {
       row_sample_mem_bytes += new_b;
       row_sample.push_back(std::move(compacted));
     } else if (slot < row_sample.size()) {
-      const size_t old_b = EstimateRowMemoryBytes(row_sample[slot]);
+      const size_t old_b = EstimateSampleRowMemoryBytes(row_sample[slot]);
       row_sample_mem_bytes =
           (row_sample_mem_bytes >= old_b ? row_sample_mem_bytes - old_b : 0) +
           new_b;
