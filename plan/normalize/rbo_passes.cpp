@@ -36,6 +36,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/normalize/decorrelate.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -619,90 +620,7 @@ std::optional<size_t> ValidTotalLimit(const Memo& m, const LE& e,
   return (total == 0 || bad_topn) ? std::nullopt : std::optional(total);
 }
 
-// ============================================================================
-// Pass 1: apply_decorrelate (apply_decorrelate_to_join)
-// ============================================================================
-
-bool NodeRefsOuter(const LogicalNode& node,  // NOLINT(misc-no-recursion)
-                   const StrSet& outer_set) {
-  if (node.scan_filter && ExprTouchesRels(node.scan_filter, outer_set)) {
-    return true;
-  }
-  const LE& e = node.expr;
-  if (e.predicate && ExprTouchesRels(*e.predicate, outer_set)) {
-    return true;
-  }
-  if (TargetsTouchRels(e.target_list, outer_set)) {
-    return true;
-  }
-  for (const Expr& k : e.grouping_sets) {
-    if (ExprTouchesRels(k, outer_set)) {
-      return true;
-    }
-  }
-  for (const Expr& k : e.partition_by) {
-    if (ExprTouchesRels(k, outer_set)) {
-      return true;
-    }
-  }
-  for (const Col& cc : e.correlated_columns) {
-    if (!cc.schema.empty() && outer_set.contains(cc.schema)) {
-      return true;
-    }
-  }
-  return rg::any_of(node.kids, [&](const NodePtr& k) {
-    return k != nullptr && NodeRefsOuter(*k, outer_set);
-  });
-}
-
-size_t ApplyDecorrelateRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
-  if (!node || node->expr.operation == LO::kEmpty) {
-    return 0;
-  }
-  size_t rw = 0;
-  for (auto& kid : node->kids) {
-    rw += ApplyDecorrelateRec(kid);
-  }
-  LE& e = node->expr;
-  if (e.operation != LO::kApply || node->kids.size() != 2 ||
-      e.derived_plan != nullptr) {
-    return rw;
-  }
-  const auto& outer = *node->kids[0];
-  const auto& inner = *node->kids[1];
-  if (!rd::RelsDisjoint(outer.relations, inner.relations) ||
-      rd::UnionRels(outer.relations, inner.relations) != node->relations) {
-    return rw;
-  }
-  const StrSet outer_set(outer.relations.begin(), outer.relations.end());
-  if (NodeRefsOuter(inner, outer_set)) {
-    return rw;
-  }
-  LO target_op = rd::HasPred(e) ? LO::kJoin : LO::kCrossJoin;
-  uint8_t target_jt = 0;
-  if (e.join_type == 1) {
-    target_op = LO::kOuterJoin;
-    target_jt = 0;
-  } else if (e.join_type == 4) {
-    target_op = LO::kSemiJoin;
-  } else if (e.join_type == 5) {
-    target_op = LO::kAntiJoin;
-  } else if (e.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti)) {
-    target_op = LO::kAntiJoin;
-    target_jt = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
-  } else if (e.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
-             e.join_type == static_cast<uint8_t>(JoinKind::kSingle)) {
-    target_op = LO::kJoin;
-    target_jt = e.join_type;
-  } else if (e.join_type != 0) {
-    return rw;
-  }
-  e.operation = target_op;
-  e.join_type = target_jt;
-  e.correlated_columns.clear();
-  node->is_base_group = false;
-  return rw + 1;
-}
+// Pass 1: apply_decorrelate delegates to DecorrelateTree (decorrelate.cpp).
 
 // ============================================================================
 // Pass 2: simplify_selections_and_joins (9 rules)
@@ -4319,7 +4237,7 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
     }
   };
   add("apply_decorrelate", [](LogicalTree& t) -> StatusOr<size_t> {
-    return ApplyDecorrelateRec(t.root);
+    return DecorrelateTree(t.root, &ContextMemo(t));
   });
   add("simplify_selections_and_joins",
       [sample_safe](LogicalTree& t) -> StatusOr<size_t> {

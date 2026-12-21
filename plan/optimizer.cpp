@@ -3851,6 +3851,8 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       return Status::kNotImplemented;
     }
     all_rels.push_back(rel);
+    // D.1/D.2 hook: migrate set-op child plans to LogicalTree subtrees so
+    // kDerivedPlan is restricted to shared materialized CTEs (kCteScan).
     kid_nodes.push_back(normalize::MakeLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kDerivedPlan,
@@ -4993,6 +4995,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         *search_sc = *search_sc + stripped;
         schemas.emplace(item.sub_rel, std::move(stripped));
       }
+      // D.1/D.2 hook: once d-query-single emits raw inner LogicalTrees inside
+      // kApply, apply_decorrelate handles them directly without kDerivedPlan.
       auto sub_node = normalize::MakeLogicalNode(
           LE{.operation = Op::kDerivedPlan, .derived_plan = item.plan}, {},
           {item.sub_rel}, "decorr_sub:" + std::to_string(pi));

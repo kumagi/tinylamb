@@ -3640,13 +3640,19 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
     EXPECT_NE(app_le.Fingerprint(), app_no_corr.Fingerprint());
 
     const auto norm2 = RunRbo(m2, g_app);
-    EXPECT_FALSE(RboPassFired(norm2, "apply_decorrelate"));
+    EXPECT_TRUE(RboPassFired(norm2, "apply_decorrelate"));
     const auto& out_exprs = m2.Get(norm2.root).expressions;
-    // Inner Selection references outer relation `a`: ApplyDecorrelateToJoin
-    // must NOT unsoundly drop correlation without unnesting.
-    EXPECT_FALSE(std::ranges::any_of(out_exprs, [](const LogicalExpression& e) {
-      return e.operation == LogicalOperator::kSemiJoin;
-    }));
+    // Wave D Neumann-Kemper decorrelation pulls `a.k = b.k` into the SemiJoin
+    // predicate while leaving local `b.v > 10` below it.
+    const auto semi_it =
+        std::ranges::find_if(out_exprs, [](const LogicalExpression& e) {
+          return e.operation == LogicalOperator::kSemiJoin;
+        });
+    ASSERT_NE(semi_it, out_exprs.end());
+    ASSERT_TRUE(semi_it->predicate.has_value());
+    EXPECT_NE((*semi_it->predicate)->ToString().find("a.k"), std::string::npos);
+    EXPECT_NE((*semi_it->predicate)->ToString().find("b.k"), std::string::npos);
+    EXPECT_TRUE(semi_it->correlated_columns.empty());
   }
 }
 
