@@ -36,9 +36,16 @@ values identical to AST values — it is not a divergence from the reference.
   predicated straight-line DAG lowering, fused INT64 selection and projection,
   `JitProbe`, and `JitGroupAggKernel` inner-loop fusion; `JitBatchKernel` in
   `jit_batch.hpp` runs its thin control loop directly in C++ without LLVM
-  codegen). It runs the target-aware LLVM O2 middle-end (Tier B,
-  `CodeGenOptLevel::Default`; `TINYLAMB_JIT_DISABLE_OPT=1` disables,
-  `TINYLAMB_JIT_DUMP_DIR` dumps `.pre.ll`/`.ll`/`.o` files) under
+  codegen). It runs the tiered M5 LLVM middle-end (`TINYLAMB_JIT_TIER=a|b|d`
+  overrides; `tier` is part of all 4 JIT cache keys, with pre/post
+  `verifyModule`): Tier A (`always-inline` + lean `PassBuilder` pipeline, no
+  `LoopVectorize`/`SLPVectorize`, default for single-row `JitProbe`), Tier B
+  (target-aware `O2`, `CodeGenOptLevel::Default`, default for stages/batch
+  probe/group-agg/branchless), and Tier D (diagnostic: strips optional
+  attrs/metadata/poison flags, disables loop vectorization, `mem2reg`,
+  `CodeGenOptLevel::None`, plus entry-point pointer-disjointness checks);
+  `TINYLAMB_JIT_DISABLE_OPT=1` disables opt passes and `TINYLAMB_JIT_DUMP_DIR`
+  dumps `.pre.ll`/`.ll`/`.o` files, under
   `JitCacheRegistry` budgeted singleflight caches (with non-compiling
   `JitInt64Kernels::Lookup*` cache-hit queries). Runtime helpers are registered
   via ORC `absoluteSymbols` (no `inttoptr` calls); LLVM-version attribute
