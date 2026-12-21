@@ -623,10 +623,37 @@ class LegacySource final : public PipelineSource {
 // the selection and group map are indexed by absolute logical row. Windows
 // end at every spill/reset boundary. No per-query storage or hash table.
 struct PipelineStateBatch {
-  static constexpr size_t kCapacity = 256;
+  static constexpr size_t kCapacity = kDefaultVectorSize;
+  static constexpr size_t kSamplePairs = 8;
   const uint32_t* groups;
   size_t begin, end;
   uint32_t weights[kCapacity];
+
+  // Cheaply probes up to kSamplePairs adjacent pairs with an odd stride (to
+  // avoid aliasing power-of-two run lengths). Returns true when at least half
+  // of the sampled pairs match (average run length >= 2), so non-repeated
+  // batches skip the full adjacent-equality scan and run in a single call.
+  template <class Equal>
+  [[nodiscard]] static bool HasRepeatedSample(const uint32_t* groups,
+                                              size_t begin, size_t end,
+                                              Equal equal) {
+    if (end <= begin + 1) return false;
+    const size_t pairs = end - begin - 1;
+    const size_t probes = std::min(pairs, kSamplePairs);
+    size_t step = pairs / probes;
+    if (step > 1 && (step & 1U) == 0) --step;
+    const size_t needed = (probes + 1) / 2;
+    size_t hits = 0;
+    for (size_t p = 0; p < probes; ++p) {
+      const size_t i = begin + p * step;
+      if (groups[i] == groups[i + 1] && equal(i, i + 1)) {
+        if (++hits >= needed) return true;
+      } else if (hits + (probes - 1 - p) < needed) {
+        return false;
+      }
+    }
+    return hits >= needed;
+  }
 
   template <class Equal>
   size_t BindMultiplicity(Equal equal) {

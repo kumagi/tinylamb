@@ -5348,14 +5348,16 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       return true;
     };
+    const bool fold_runs =
+        repeatable && PipelineStateBatch::HasRepeatedSample(
+                          gids, range_begin, range_end, equivalent);
     while (range_begin < range_end) {
       PipelineStateBatch batch;
       batch.groups = gids;
       batch.begin = range_begin;
-      batch.end = repeatable
-                      ? std::min(range_end, range_begin + batch.kCapacity)
-                      : range_end;
-      const size_t saved = repeatable ? batch.BindMultiplicity(equivalent) : 0;
+      batch.end = fold_runs ? std::min(range_end, range_begin + batch.kCapacity)
+                            : range_end;
+      const size_t saved = fold_runs ? batch.BindMultiplicity(equivalent) : 0;
       folded_rows_ += saved;
       while (range_begin < batch.end) {
         const auto* weights =

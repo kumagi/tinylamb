@@ -12395,5 +12395,157 @@ TEST(PipelineP3bTest, Int64HashProbePrefiltersNullAndRuntimeFilterRows) {
             1);
 }
 
+TEST(PipelineP3bTest, GroupAggSamplesMultiplicityWithoutSplittingDistinct) {
+  std::vector<uint32_t> distinct_gids(kDefaultVectorSize);
+  for (size_t i = 0; i < distinct_gids.size(); ++i) {
+    distinct_gids[i] = static_cast<uint32_t>(i);
+  }
+  size_t eq_calls = 0;
+  const auto always_eq = [&](size_t, size_t) {
+    ++eq_calls;
+    return true;
+  };
+  EXPECT_FALSE(PipelineStateBatch::HasRepeatedSample(
+      distinct_gids.data(), 0, distinct_gids.size(), always_eq));
+  EXPECT_EQ(eq_calls, 0U);
+
+  // Same group ID (e.g. global aggregation) with distinct operands stops after
+  // at most kSamplePairs probes instead of scanning all 1,024 rows.
+  std::vector<uint32_t> zero_gids(kDefaultVectorSize, 0);
+  EXPECT_FALSE(PipelineStateBatch::HasRepeatedSample(
+      zero_gids.data(), 0, zero_gids.size(), [&](size_t, size_t) {
+        ++eq_calls;
+        return false;
+      }));
+  EXPECT_LE(eq_calls, PipelineStateBatch::kSamplePairs);
+
+  // Power-of-two run lengths (2 and 8) must still be detected despite stride.
+  std::vector<uint32_t> run2(kDefaultVectorSize);
+  std::vector<uint32_t> run8(kDefaultVectorSize);
+  for (size_t i = 0; i < kDefaultVectorSize; ++i) {
+    run2[i] = static_cast<uint32_t>(i / 2);
+    run8[i] = static_cast<uint32_t>(i / 8);
+  }
+  EXPECT_TRUE(PipelineStateBatch::HasRepeatedSample(
+      run2.data(), 0, run2.size(), [](size_t, size_t) { return true; }));
+  EXPECT_TRUE(PipelineStateBatch::HasRepeatedSample(
+      run8.data(), 0, run8.size(), [](size_t, size_t) { return true; }));
+  EXPECT_FALSE(PipelineStateBatch::HasRepeatedSample(
+      zero_gids.data(), 0, 1, [](size_t, size_t) { return true; }));
+  EXPECT_TRUE(PipelineStateBatch::HasRepeatedSample(
+      zero_gids.data(), 0, 2, [](size_t, size_t) { return true; }));
+
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "o", {Column("k", ValueType::kInt64), Column("c", ValueType::kInt64),
+            Column("s", ValueType::kInt64), Column("mn", ValueType::kInt64),
+            Column("mx", ValueType::kInt64)});
+  auto run_agg = [&](const DataChunk& chunk, std::string* dump_out) {
+    std::vector<Expression> keys{ColumnValueExp(ColumnName("t", "k"))};
+    std::vector<Expression> aggs{
+        std::make_shared<AggregateExpression>(AggregationType::kCount, nullptr),
+        std::make_shared<AggregateExpression>(
+            AggregationType::kSum, ColumnValueExp(ColumnName("t", "v"))),
+        std::make_shared<AggregateExpression>(
+            AggregationType::kMin, ColumnValueExp(ColumnName("t", "v"))),
+        std::make_shared<AggregateExpression>(
+            AggregationType::kMax, ColumnValueExp(ColumnName("t", "v"))),
+    };
+    auto bindings = std::make_shared<StateBindings>();
+    bindings->Define(&aggs[0]->AsAggregateExpression(), in_schema,
+                     std::nullopt);
+    for (size_t i = 1; i < aggs.size(); ++i) {
+      bindings->Define(&aggs[i]->AsAggregateExpression(), in_schema, size_t{1});
+    }
+    bindings->Seal();
+    OocGroupAggSink sink(in_schema, std::move(keys), std::move(aggs),
+                         out_schema, "MultAgg");
+    sink.BindReduction(HighRows{0},
+                       HighMultiplicity{0, HighMultiplicity::Use::kRuns},
+                       std::move(bindings));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    EXPECT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+    EXPECT_EQ(sink.Consume(&ctx, 0, chunk), Status::kSuccess);
+    EXPECT_EQ(sink.Combine(&ctx), Status::kSuccess);
+    auto src_or = sink.Finalize(&ctx);
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    std::ostringstream oss;
+    sink.DumpExplain(oss, 0);
+    *dump_out = oss.str();
+    std::vector<Row> rows;
+    if (src_or.HasValue()) {
+      auto src = src_or.MoveValue();
+      EXPECT_EQ(src->Open(&ctx), Status::kSuccess);
+      DataChunk out;
+      while (true) {
+        auto has = src->NextBatch(&ctx, &out, kDefaultVectorSize);
+        EXPECT_TRUE(has.HasValue()) << has.GetStatus();
+        if (!has.HasValue() || !has.Value()) break;
+        for (size_t i = 0; i < out.Size(); ++i) rows.push_back(out.RowAt(i));
+      }
+    }
+    std::ranges::sort(rows, [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    return rows;
+  };
+
+  DataChunk distinct_chunk(in_schema, kDefaultVectorSize);
+  for (int64_t i = 0; i < static_cast<int64_t>(kDefaultVectorSize); ++i) {
+    distinct_chunk.Append(Row({Value(i), Value(i * 3)}));
+  }
+  std::string distinct_dump;
+  const auto distinct_rows = run_agg(distinct_chunk, &distinct_dump);
+
+  ASSERT_EQ(distinct_rows.size(), kDefaultVectorSize);
+  EXPECT_EQ(distinct_rows[0],
+            Row({Value(int64_t{0}), Value(int64_t{1}), Value(int64_t{0}),
+                 Value(int64_t{0}), Value(int64_t{0})}));
+  EXPECT_EQ(distinct_rows.back(),
+            Row({Value(int64_t{1023}), Value(int64_t{1}), Value(int64_t{3069}),
+                 Value(int64_t{3069}), Value(int64_t{3069})}));
+  EXPECT_NE(distinct_dump.find("folded_rows=0"), std::string::npos)
+      << distinct_dump;
+  if (JitInt64Kernels::Available() &&
+      distinct_dump.find("jit_group_agg=") != std::string::npos) {
+    EXPECT_NE(distinct_dump.find("[jit_group_agg=1]"), std::string::npos)
+        << distinct_dump;
+  }
+
+  // Repeated RLE-like chunk with 4 runs of 256 identical rows (including a
+  // NULL-value run) folds in a single 1,024-row window and saves 1,020 rows.
+  DataChunk rle_chunk(in_schema, kDefaultVectorSize);
+  for (int64_t i = 0; i < static_cast<int64_t>(kDefaultVectorSize); ++i) {
+    const int64_t g = i / 256;
+    const Value v = g == 2 ? Value() : Value(g * 10 + 5);
+    rle_chunk.Append(Row({Value(g), v}));
+  }
+  std::string rle_dump;
+  const auto rle_rows = run_agg(rle_chunk, &rle_dump);
+
+  ASSERT_EQ(rle_rows.size(), 4U);
+  EXPECT_EQ(rle_rows[0],
+            Row({Value(int64_t{0}), Value(int64_t{256}), Value(int64_t{1280}),
+                 Value(int64_t{5}), Value(int64_t{5})}));
+  EXPECT_EQ(rle_rows[1],
+            Row({Value(int64_t{1}), Value(int64_t{256}), Value(int64_t{3840}),
+                 Value(int64_t{15}), Value(int64_t{15})}));
+  EXPECT_EQ(rle_rows[2][0], Value(int64_t{2}));
+  EXPECT_EQ(rle_rows[2][1], Value(int64_t{256}));
+  EXPECT_TRUE(rle_rows[2][2].IsNull());
+  EXPECT_TRUE(rle_rows[2][3].IsNull());
+  EXPECT_TRUE(rle_rows[2][4].IsNull());
+  EXPECT_EQ(rle_rows[3],
+            Row({Value(int64_t{3}), Value(int64_t{256}), Value(int64_t{8960}),
+                 Value(int64_t{35}), Value(int64_t{35})}));
+  EXPECT_NE(rle_dump.find("folded_rows=1020"), std::string::npos) << rle_dump;
+  if (JitInt64Kernels::Available() &&
+      rle_dump.find("jit_group_agg=") != std::string::npos) {
+    EXPECT_NE(rle_dump.find("[jit_group_agg=1]"), std::string::npos)
+        << rle_dump;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
