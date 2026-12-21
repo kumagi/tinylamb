@@ -81,6 +81,10 @@ void UpdateZoneMapFrom(const ColumnVector& column, size_t index,
       break;
     case VT::kBytes:
     case VT::kNumeric:
+    case VT::kTimestamp:
+    case VT::kDatetime:
+    case VT::kTime:
+    case VT::kInterval:
       zone_map->Add(column.ValueAt(index));
       break;
     case VT::kArray:
@@ -115,7 +119,8 @@ void UpdateZoneMapIndexed(const ColumnVector& column, size_t count,
   if (column.IsHeterogeneous() || (t == VT::kInt64 && column.IsUnsigned()) ||
       (t == VT::kVarChar && column.ColumnCollation() != Collation::kNone) ||
       t == VT::kBytes || t == VT::kArray || t == VT::kStruct ||
-      t == VT::kNumeric) {
+      t == VT::kNumeric || t == VT::kTimestamp || t == VT::kDatetime ||
+      t == VT::kTime || t == VT::kInterval) {
     for (size_t i = 0; i < count; ++i) {
       const size_t row = index_at(i);
       if (row == kNullRowIndex) {
@@ -394,6 +399,7 @@ void ColumnVector::PromoteToHeterogeneous() {
   integers_.clear();
   doubles_.clear();
   decimals128_.clear();
+  timestamps_.clear();
   decimal_layout_ = DecimalLayout::kNone;
   decimal_scale_ = kUnspecifiedDecimalScale;
   decimal_fallback_ = false;
@@ -450,8 +456,9 @@ void ColumnVector::AppendImpl(ValRef&& value) {
   const bool mixed_text = !is_null && value.type == ValueType::kVarChar &&
                           type_ == ValueType::kVarChar && observed_collation_ &&
                           CollationOf(value) != collation_;
-  if ((value.IsInterval() || value.IsVector() || value.IsJson() ||
-       mixed_text) &&
+  const bool legacy_interval =
+      !is_null && value.type == ValueType::kVarChar && value.IsInterval();
+  if ((legacy_interval || value.IsVector() || value.IsJson() || mixed_text) &&
       !heterogeneous_) {
     PromoteToHeterogeneous();
     mixed_collation_ = mixed_text;
@@ -475,7 +482,12 @@ void ColumnVector::AppendImpl(ValRef&& value) {
     switch (type_) {
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
         integers_.push_back(value.value.int_value);
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        timestamps_.push_back(value.value.timestamp_value);
         break;
       case ValueType::kDouble:
         doubles_.push_back(value.value.double_value);
@@ -486,6 +498,7 @@ void ColumnVector::AppendImpl(ValRef&& value) {
         break;
       case ValueType::kArray:
       case ValueType::kStruct:
+      case ValueType::kInterval:
         nested_.push_back(std::forward<ValRef>(value));
         break;
       case ValueType::kNumeric:
@@ -566,7 +579,12 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
   switch (type_) {
     case ValueType::kInt64:
     case ValueType::kDate:
+    case ValueType::kTime:
       integers_.push_back(source.integers_[index]);
+      break;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      timestamps_.push_back(source.timestamps_[index]);
       break;
     case ValueType::kDouble:
       doubles_.push_back(source.doubles_[index]);
@@ -577,6 +595,7 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kInterval:
       nested_.push_back(source.nested_[index]);
       break;
     case ValueType::kNumeric:
@@ -781,7 +800,12 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
   switch (type_) {
     case ValueType::kInt64:
     case ValueType::kDate:
+    case ValueType::kTime:
       append_pod(integers_, source.integers_);
+      break;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      append_pod(timestamps_, source.timestamps_);
       break;
     case ValueType::kDouble:
       append_pod(doubles_, source.doubles_);
@@ -812,6 +836,7 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kInterval:
       append_pod(nested_, source.nested_);
       break;
     case ValueType::kNumeric:
@@ -935,6 +960,7 @@ void VisitColStorage(ValueType type, bool hetero, DecimalLayout dec_layout,
                      bool dec_fallback, std::vector<int64_t>& ints,
                      std::vector<double>& doubles,
                      std::vector<Decimal128Bits>& dec128,
+                     std::vector<TimestampValue>& timestamps,
                      std::vector<StringSlice>& strs, std::vector<Value>& nested,
                      Fn&& fn) {
   if (hetero) {
@@ -944,7 +970,12 @@ void VisitColStorage(ValueType type, bool hetero, DecimalLayout dec_layout,
   switch (type) {
     case VT::kInt64:
     case VT::kDate:
+    case VT::kTime:
       fn(ints);
+      break;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+      fn(timestamps);
       break;
     case VT::kDouble:
       fn(doubles);
@@ -955,6 +986,7 @@ void VisitColStorage(ValueType type, bool hetero, DecimalLayout dec_layout,
       break;
     case VT::kArray:
     case VT::kStruct:
+    case VT::kInterval:
       fn(nested);
       break;
     case VT::kNumeric:
@@ -998,8 +1030,8 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
     return;
   }
   if (type != ValueType::kInt64) {
-    CHECK_MSG(type == ValueType::kDate,
-              "AppendIntBatch requires INT64 or DATE");
+    CHECK_MSG(type == ValueType::kDate || type == ValueType::kTime,
+              "AppendIntBatch requires INT64, DATE, or TIME");
   }
   const bool want_unsigned = (type == ValueType::kInt64) && is_unsigned;
   if (!PrepareTypedBatch(type, want_unsigned)) {
@@ -1007,9 +1039,14 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
       if (nulls != nullptr && nulls[i] != 0) {
         return Value();
       }
-      Value v = (type == ValueType::kDate) ? Value::DateFromDays(values[i])
-                                           : Value(values[i]);
-      return (type != ValueType::kDate && want_unsigned) ? v.WithUnsigned() : v;
+      if (type == ValueType::kDate) {
+        return Value::DateFromDays(values[i]);
+      }
+      if (type == ValueType::kTime) {
+        return Value::TimeFromNanos(values[i]);
+      }
+      Value v(values[i]);
+      return want_unsigned ? v.WithUnsigned() : v;
     });
     return;
   }
@@ -1022,6 +1059,15 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
   AppendTypedBatchValues(old_size, null_bitmap_, integers_, values, nulls,
                          count, int64_t{0}, &null_cnt,
                          [&](const int64_t* p, size_t n) {
+                           if (type == ValueType::kTime) {
+                             for (size_t i = 0; i < n; ++i) {
+                               assert(IsValidTimeNanos(p[i]));
+                               if (zone_map != nullptr) {
+                                 zone_map->Add(Value::TimeFromNanos(p[i]));
+                               }
+                             }
+                             return;
+                           }
                            if (!zone_map) return;
                            if (want_unsigned) {
                              for (size_t i = 0; i < n; ++i)
@@ -1282,6 +1328,44 @@ void ColumnVector::AppendDecimal128Batch(uint8_t scale,
   }
 }
 
+void ColumnVector::AppendTimestampBatch(ValueType type,
+                                        const TimestampValue* values,
+                                        const uint8_t* nulls, size_t count,
+                                        ZoneMap* zone_map) {
+  if (count == 0 || values == nullptr) {
+    return;
+  }
+  CHECK_MSG(type == ValueType::kTimestamp || type == ValueType::kDatetime,
+            "AppendTimestampBatch requires TIMESTAMP or DATETIME");
+  const auto box = [type](TimestampValue v) {
+    return type == ValueType::kTimestamp ? Value::Timestamp(v)
+                                         : Value::Datetime(v);
+  };
+  if (!PrepareTypedBatch(type, false)) {
+    AppendBoxedBatch(this, count, zone_map, [&](size_t i) {
+      return (nulls != nullptr && nulls[i] != 0) ? Value() : box(values[i]);
+    });
+    return;
+  }
+  const size_t old_size = size_;
+  ResizeBitmapForAppend(count);
+  ReserveGeometric(timestamps_, count);
+  size_t null_cnt = 0;
+  AppendTypedBatchValues(old_size, null_bitmap_, timestamps_, values, nulls,
+                         count, TimestampValue{}, &null_cnt,
+                         [&](const TimestampValue* p, size_t n) {
+                           for (size_t i = 0; i < n; ++i) {
+                             assert(p[i].IsValid());
+                             if (zone_map != nullptr) {
+                               zone_map->Add(box(p[i]));
+                             }
+                           }
+                         });
+  if (zone_map != nullptr) {
+    zone_map->AddNulls(null_cnt);
+  }
+}
+
 void ColumnVector::AppendStringViewBatch(const std::string_view* values,
                                          const uint8_t* nulls, size_t count,
                                          ZoneMap* zone_map) {
@@ -1514,7 +1598,9 @@ void ColumnVector::SetConstant(const Value& value, size_t count) {
     unsigned_ = value.IsUnsigned();
     return;
   }
-  if (value.IsInterval() || value.IsVector() || value.IsJson()) {
+  const bool legacy_interval =
+      value.type == ValueType::kVarChar && value.IsInterval();
+  if (legacy_interval || value.IsVector() || value.IsJson()) {
     Reserve(count);
     for (size_t i = 0; i < count; ++i) {
       Append(value);
@@ -1538,6 +1624,13 @@ void ColumnVector::SetConstant(const Value& value, size_t count) {
     case ValueType::kDate:
       integers_.push_back(value.DateDays());
       break;
+    case ValueType::kTime:
+      integers_.push_back(value.AsTimeNanos());
+      break;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      timestamps_.push_back(value.value.timestamp_value);
+      break;
     case ValueType::kDouble:
       doubles_.push_back(value.value.double_value);
       break;
@@ -1550,6 +1643,7 @@ void ColumnVector::SetConstant(const Value& value, size_t count) {
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kInterval:
       nested_.push_back(value);
       break;
     case ValueType::kNumeric: {
@@ -1590,14 +1684,19 @@ void ColumnVector::MaterializeConstant() const {
     if ((size_ & 63U) != 0) {
       null_bitmap_.back() = (uint64_t{1} << (size_ & 63U)) - 1;
     }
-    if (type_ == ValueType::kInt64 || type_ == ValueType::kDate) {
+    if (type_ == ValueType::kInt64 || type_ == ValueType::kDate ||
+        type_ == ValueType::kTime) {
       integers_.assign(size_, 0);
+    } else if (type_ == ValueType::kTimestamp ||
+               type_ == ValueType::kDatetime) {
+      timestamps_.assign(size_, TimestampValue{});
     } else if (type_ == ValueType::kDouble) {
       doubles_.assign(size_, 0.0);
     } else if (type_ == ValueType::kVarChar || type_ == ValueType::kBytes) {
       string_slices_.assign(size_, StringSlice{});
       strings_materialized_ = false;
-    } else if (type_ == ValueType::kArray || type_ == ValueType::kStruct) {
+    } else if (type_ == ValueType::kArray || type_ == ValueType::kStruct ||
+               type_ == ValueType::kInterval) {
       nested_.assign(size_, Value{});
     } else if (type_ == ValueType::kNumeric) {
       if (decimal_layout_ == DecimalLayout::kDec64) {
@@ -1613,9 +1712,17 @@ void ColumnVector::MaterializeConstant() const {
   null_bitmap_.clear();
   switch (type_) {
     case ValueType::kInt64:
-    case ValueType::kDate: {
+    case ValueType::kDate:
+    case ValueType::kTime: {
       const int64_t v = integers_.empty() ? 0 : integers_[0];
       integers_.assign(size_, v);
+      break;
+    }
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const TimestampValue v =
+          timestamps_.empty() ? TimestampValue{} : timestamps_[0];
+      timestamps_.assign(size_, v);
       break;
     }
     case ValueType::kDouble: {
@@ -1632,7 +1739,8 @@ void ColumnVector::MaterializeConstant() const {
       break;
     }
     case ValueType::kArray:
-    case ValueType::kStruct: {
+    case ValueType::kStruct:
+    case ValueType::kInterval: {
       const Value v = nested_.empty() ? Value{} : nested_[0];
       nested_.assign(size_, v);
       break;
@@ -1674,6 +1782,7 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
     uvf.ints = integers_.data();
     uvf.doubles = doubles_.data();
     uvf.decimals128 = decimals128_.data();
+    uvf.timestamps = timestamps_.data();
     uvf.strings = string_slices_.data();
     return uvf;
   }
@@ -1691,6 +1800,7 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
   uvf.ints = integers_.data();
   uvf.doubles = doubles_.data();
   uvf.decimals128 = decimals128_.data();
+  uvf.timestamps = timestamps_.data();
   uvf.strings = string_slices_.data();
   return uvf;
 }
@@ -1713,6 +1823,7 @@ void ColumnVector::Reset() {
   integers_.clear();
   doubles_.clear();
   decimals128_.clear();
+  timestamps_.clear();
   string_slices_.clear();
   if (string_arena_) {
     if (string_arena_.use_count() == 1) {
@@ -1733,7 +1844,8 @@ void ColumnVector::Reset() {
 void ColumnVector::Reserve(size_t capacity) {
   null_bitmap_.reserve((capacity + 63) / 64);
   VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
-                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  integers_, doubles_, decimals128_, timestamps_,
+                  string_slices_, nested_,
                   [capacity](auto& vec) { vec.reserve(capacity); });
 }
 
@@ -1751,7 +1863,8 @@ void ColumnVector::ReserveAdditional(size_t extra) {
     ReserveGeometric(null_bitmap_, need_words - null_bitmap_.size());
   }
   VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
-                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  integers_, doubles_, decimals128_, timestamps_,
+                  string_slices_, nested_,
                   [extra](auto& vec) { ReserveGeometric(vec, extra); });
 }
 
@@ -1786,7 +1899,8 @@ void ColumnVector::AppendDefault() {
     return;
   }
   VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
-                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  integers_, doubles_, decimals128_, timestamps_,
+                  string_slices_, nested_,
                   [](auto& vec) { vec.emplace_back(); });
 }
 
@@ -1796,7 +1910,8 @@ void ColumnVector::MaterializeInferredStorage() {
     strings_materialized_ = false;
   }
   VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
-                  integers_, doubles_, decimals128_, string_slices_, nested_,
+                  integers_, doubles_, decimals128_, timestamps_,
+                  string_slices_, nested_,
                   [this](auto& vec) { vec.resize(size_); });
 }
 
@@ -1815,6 +1930,12 @@ Value ColumnVector::ValueAt(size_t index) const {
                        : Value(integers_[idx]);
     case ValueType::kDate:
       return Value::DateFromDays(integers_[idx]);
+    case ValueType::kTime:
+      return Value::TimeFromNanos(integers_[idx]);
+    case ValueType::kTimestamp:
+      return Value::Timestamp(timestamps_[idx]);
+    case ValueType::kDatetime:
+      return Value::Datetime(timestamps_[idx]);
     case ValueType::kDouble:
       return Value(doubles_[idx]);
     case ValueType::kVarChar: {
@@ -1831,6 +1952,7 @@ Value ColumnVector::ValueAt(size_t index) const {
     }
     case ValueType::kArray:
     case ValueType::kStruct:
+    case ValueType::kInterval:
       return nested_[idx];
     case ValueType::kNumeric:
       return Value::Numeric(NumericAt(index));

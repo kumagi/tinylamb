@@ -323,6 +323,7 @@ struct UnifiedVectorFormat {
   const int64_t* ints{nullptr};
   const double* doubles{nullptr};
   const Decimal128Bits* decimals128{nullptr};
+  const TimestampValue* timestamps{nullptr};
   const StringSlice* strings{nullptr};
   const uint8_t* dict_codes{nullptr};
   const std::vector<std::string>* dict_entries{nullptr};
@@ -359,6 +360,10 @@ struct UnifiedVectorFormat {
 
   [[nodiscard]] double DoubleAt(size_t logical_row) const noexcept {
     return doubles[RowIndex(logical_row)];
+  }
+
+  [[nodiscard]] TimestampValue TimestampAt(size_t logical_row) const noexcept {
+    return timestamps[RowIndex(logical_row)];
   }
 
   [[nodiscard]] Numeric128 NumericAt(size_t logical_row) const noexcept;
@@ -405,6 +410,9 @@ class ColumnVector {
   void AppendDecimal128Batch(uint8_t scale, const Decimal128Bits* values,
                              const uint8_t* nulls, size_t count,
                              ZoneMap* zone_map = nullptr);
+  void AppendTimestampBatch(ValueType type, const TimestampValue* values,
+                            const uint8_t* nulls, size_t count,
+                            ZoneMap* zone_map = nullptr);
   void AppendStringViewBatch(const std::string_view* values,
                              const uint8_t* nulls, size_t count,
                              ZoneMap* zone_map = nullptr);
@@ -421,6 +429,7 @@ class ColumnVector {
     return integers_.size() * sizeof(int64_t) +
            doubles_.size() * sizeof(double) +
            decimals128_.size() * sizeof(Decimal128Bits) +
+           timestamps_.size() * sizeof(TimestampValue) +
            string_slices_.size() * sizeof(StringSlice) + dict_codes_.size() +
            nested_.size() * sizeof(Value) +
            null_bitmap_.size() * sizeof(uint64_t);
@@ -461,6 +470,21 @@ class ColumnVector {
       MaterializeConstant();
     }
     return decimals128_;
+  }
+  [[nodiscard]] const std::vector<TimestampValue>& TimestampData() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
+    return timestamps_;
+  }
+  // Thread-safe non-mutating read of a non-NULL cell from a non-heterogeneous
+  // kTimestamp/kDatetime column (never expands a constant vector).
+  [[nodiscard]] TimestampValue TimestampAt(size_t index) const noexcept {
+    assert(index < size_ && "ColumnVector::TimestampAt out of range");
+    assert(!IsNull(index) && "ColumnVector::TimestampAt on NULL cell");
+    assert(!heterogeneous_ &&
+           (type_ == ValueType::kTimestamp || type_ == ValueType::kDatetime));
+    return timestamps_[is_constant_ ? 0 : index];
   }
   [[nodiscard]] DecimalLayout GetDecimalLayout() const noexcept {
     return decimal_layout_;
@@ -578,6 +602,7 @@ class ColumnVector {
     std::vector<int64_t>().swap(integers_);
     std::vector<double>().swap(doubles_);
     std::vector<Decimal128Bits>().swap(decimals128_);
+    std::vector<TimestampValue>().swap(timestamps_);
     decimal_layout_ = DecimalLayout::kNone;
     decimal_scale_ = kUnspecifiedDecimalScale;
     decimal_fallback_ = false;
@@ -666,6 +691,7 @@ class ColumnVector {
   mutable std::vector<int64_t> integers_;
   mutable std::vector<double> doubles_;
   mutable std::vector<Decimal128Bits> decimals128_;
+  mutable std::vector<TimestampValue> timestamps_;
   mutable std::vector<StringSlice> string_slices_;
   mutable std::shared_ptr<StringArena> string_arena_;
   mutable std::vector<std::shared_ptr<const StringArena>> retained_arenas_;

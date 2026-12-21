@@ -2554,4 +2554,142 @@ TEST(DataChunkTest, BindStageInputsPackedDecimalScratchAndGrantAccounting) {
   EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
+TEST(DataChunkTest, NativeTemporalColumnVectorAndUnifiedFormatContract) {
+  const Schema schema(
+      "tmp",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval)});
+  DataChunk chunk(schema, 8);
+  const Value ts0 = Value::Timestamp({-1, 999'999'999, 0});
+  const Value ts2 = Value::Timestamp({86400, 123'456'789, 0});
+  const Value dt0 = Value::Datetime({0, 0, 0});
+  const Value dt2 = Value::Datetime({-62'135'596'800LL, 1, 0});
+  const Value tm0 = Value::TimeFromNanos(0);
+  const Value tm2 = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value iv0 = Value::Interval({1, -2, 3});
+  const Value iv2 = Value::Interval({std::numeric_limits<int64_t>::min(),
+                                     std::numeric_limits<int64_t>::max(), 0});
+
+  chunk.Append(Row({ts0, dt0, tm0, iv0}));
+  chunk.Append(Row({Value(), Value(), Value(), Value()}));
+  chunk.Append(Row({ts2, dt2, tm2, iv2}));
+
+  ASSERT_EQ(chunk.Size(), 3U);
+  EXPECT_TRUE(chunk.HasLayout(schema));
+  for (size_t c = 0; c < 4; ++c) {
+    EXPECT_FALSE(chunk.ColumnAt(c).IsHeterogeneous()) << c;
+  }
+  EXPECT_EQ(chunk.ColumnAt(0).TimestampData().size(), 3U);
+  EXPECT_TRUE(chunk.ColumnAt(0).NestedData().empty());
+  EXPECT_EQ(chunk.ColumnAt(1).TimestampData().size(), 3U);
+  EXPECT_EQ(chunk.ColumnAt(2).IntegerData().size(), 3U);
+  EXPECT_EQ(chunk.ColumnAt(3).NestedData().size(), 3U);
+  EXPECT_GE(chunk.ColumnAt(0).BufferBytes(), 3U * sizeof(TimestampValue));
+  EXPECT_EQ(chunk.ColumnAt(0).TimestampAt(0), ts0.AsTimestamp());
+  EXPECT_EQ(chunk.ColumnAt(1).TimestampAt(2), dt2.AsDatetime());
+  EXPECT_EQ(chunk.ZoneMapAt(0).Minimum(), std::optional<Value>(ts0));
+  EXPECT_EQ(chunk.ZoneMapAt(0).Maximum(), std::optional<Value>(ts2));
+  EXPECT_EQ(chunk.ZoneMapAt(2).Minimum(), std::optional<Value>(tm0));
+  EXPECT_EQ(chunk.ZoneMapAt(2).Maximum(), std::optional<Value>(tm2));
+
+  const std::array<uint32_t, 2> sel{2, 1};
+  chunk.SetSelection(sel);
+  const UnifiedVectorFormat ts_uvf = chunk.ColumnAt(0).ToUnifiedFormat(&chunk);
+  const UnifiedVectorFormat tm_uvf = chunk.ColumnAt(2).ToUnifiedFormat(&chunk);
+  EXPECT_EQ(ts_uvf.format, VectorFormat::kFlat);
+  EXPECT_FALSE(ts_uvf.IsNull(0));
+  EXPECT_TRUE(ts_uvf.IsNull(1));
+  EXPECT_EQ(ts_uvf.TimestampAt(0), ts2.AsTimestamp());
+  EXPECT_EQ(tm_uvf.IntAt(0), kTimeMaxNanos);
+
+  DataChunk sliced;
+  sliced.AppendSlice(chunk, 0, 2);
+  ASSERT_EQ(sliced.Size(), 2U);
+  EXPECT_EQ(sliced.RowAt(0), Row({ts2, dt2, tm2, iv2}));
+  EXPECT_TRUE(sliced.RowAt(1)[0].IsNull());
+  EXPECT_TRUE(sliced.RowAt(1)[3].IsNull());
+
+  chunk.MaterializeSelection();
+  ASSERT_EQ(chunk.Size(), 2U);
+  EXPECT_EQ(chunk.RowAt(0), Row({ts2, dt2, tm2, iv2}));
+
+  // Gather with kNullRowIndex sentinel + leading-NULL type inference.
+  const std::array<uint32_t, 3> gsel{kNullRowIndex, 0, 1};
+  ColumnVector ts_g(ValueType::kNull, 0);
+  ts_g.Append(Value());
+  ts_g.AppendGatherFrom(chunk.ColumnAt(0), gsel.data(), gsel.size());
+  ASSERT_EQ(ts_g.Size(), 4U);
+  EXPECT_EQ(ts_g.Type(), ValueType::kTimestamp);
+  EXPECT_TRUE(ts_g.IsNull(0));
+  EXPECT_TRUE(ts_g.IsNull(1));
+  EXPECT_EQ(ts_g.ValueAt(2), ts2);
+  EXPECT_TRUE(ts_g.IsNull(3));
+
+  // AppendFrom and batch appends (kTime, kTimestamp, kDatetime).
+  ColumnVector ts_b(ValueType::kTimestamp, 0);
+  const std::array<TimestampValue, 3> ts_vals{
+      ts0.AsTimestamp(), TimestampValue{}, ts2.AsTimestamp()};
+  const std::array<uint8_t, 3> nulls{0, 1, 0};
+  ZoneMap ts_zm;
+  ts_b.AppendTimestampBatch(ValueType::kTimestamp, ts_vals.data(), nulls.data(),
+                            3, &ts_zm);
+  ts_b.AppendFrom(chunk.ColumnAt(0), 0);
+  EXPECT_EQ(ts_b.Size(), 4U);
+  EXPECT_EQ(ts_b.ValueAt(0), ts0);
+  EXPECT_TRUE(ts_b.IsNull(1));
+  EXPECT_EQ(ts_b.ValueAt(3), ts2);
+  EXPECT_EQ(ts_zm.NullCount(), 1U);
+  EXPECT_EQ(ts_zm.Minimum(), std::optional<Value>(ts0));
+  EXPECT_EQ(ts_zm.Maximum(), std::optional<Value>(ts2));
+
+  ColumnVector tm_b(ValueType::kTime, 0);
+  const std::array<int64_t, 2> tm_vals{42, kTimeMaxNanos};
+  ZoneMap tm_zm;
+  tm_b.AppendIntBatch(ValueType::kTime, false, tm_vals.data(), nullptr, 2,
+                      &tm_zm);
+  EXPECT_EQ(tm_b.ValueAt(0), Value::TimeFromNanos(42));
+  EXPECT_EQ(tm_b.ValueAt(1), tm2);
+  EXPECT_EQ(tm_zm.Minimum(), std::optional<Value>(Value::TimeFromNanos(42)));
+
+  // O(1) constant vectors (incl. native kInterval) and materialization.
+  for (const Value& v : {ts0, dt2, tm2, iv2}) {
+    ColumnVector cv;
+    cv.SetConstant(v, 5);
+    EXPECT_TRUE(cv.IsConstant());
+    EXPECT_FALSE(cv.IsHeterogeneous());
+    EXPECT_EQ(cv.Type(), v.type);
+    const UnifiedVectorFormat uvf = cv.ToUnifiedFormat();
+    EXPECT_EQ(uvf.format, VectorFormat::kConstant);
+    EXPECT_FALSE(uvf.IsNull(4));
+    if (v.IsTimestamp() || v.IsDatetime()) {
+      EXPECT_EQ(uvf.TimestampAt(4), v.value.timestamp_value);
+      EXPECT_EQ(cv.TimestampAt(4), v.value.timestamp_value);
+      EXPECT_TRUE(cv.IsConstant());
+    } else if (v.IsTime()) {
+      EXPECT_EQ(uvf.IntAt(4), v.AsTimeNanos());
+    }
+    EXPECT_EQ(cv.ValueAt(4), v);
+    cv.MaterializeConstant();
+    EXPECT_FALSE(cv.IsConstant());
+    EXPECT_EQ(cv.ValueAt(3), v);
+    cv.Reset();
+    EXPECT_EQ(cv.BufferBytes(), 0U);
+    EXPECT_TRUE(cv.RebindEmptyType(ValueType::kInt64, false));
+  }
+
+  // PromoteToHeterogeneous clears flat timestamps_; legacy tagged-VARCHAR
+  // INTERVAL still promotes to heterogeneous during B.2a.
+  ColumnVector mixed(ValueType::kTimestamp, 2);
+  mixed.Append(ts0);
+  mixed.Append(Value(int64_t{7}));
+  EXPECT_TRUE(mixed.IsHeterogeneous());
+  EXPECT_TRUE(mixed.TimestampData().empty());
+  EXPECT_EQ(mixed.ValueAt(0), ts0);
+  EXPECT_EQ(mixed.ValueAt(1), Value(int64_t{7}));
+
+  ColumnVector legacy_iv(ValueType::kVarChar, 2);
+  legacy_iv.Append(Value("1 day").WithInterval());
+  EXPECT_TRUE(legacy_iv.IsHeterogeneous());
+}
+
 }  // namespace tinylamb
