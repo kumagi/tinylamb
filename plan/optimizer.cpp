@@ -2151,7 +2151,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
       // Deduplicate on the qualified name (e.g. n1.n_name vs n2.n_name in
       // TPC-H Q7); AggregationPlan::GenerateSchema preserves the qualifier
       // whenever the key is a qualified ColumnValue.
-      if (!names.insert(cn.ToString()).second) {
+      if ((!cn.schema.empty() && names.contains(cn.name)) ||
+          !names.insert(cn.ToString()).second) {
         return Status::kNotImplemented;
       }
       used_unqual.insert(cn.name);
@@ -2748,20 +2749,25 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       if (!n.left || !n.right || (n.join_kind != 3 && n.join_kind != 4)) {
         return false;
       }
+      if (!self(self, *n.left) || !self(self, *n.right)) {
+        return false;
+      }
       if (n.on_condition) {
         if (rd::TreeContainsWindowCall(n.on_condition)) {
           return false;
         }
         flat_ons.push_back(n.on_condition);
       }
-      return self(self, *n.left) && self(self, *n.right);
+      return true;
     };
     if (collect_inner(collect_inner, *q.join_tree_) &&
         leaf_count == q.from_.size()) {
       if (!flat_ons.empty()) {
-        Exprs combined = SplitConjuncts(pred);
-        for (const Expr& on : flat_ons) {
-          combined.push_back(on);
+        // Keep post-order ON predicates ahead of WHERE so ON guards (e.g.
+        // b.x != 0) precede potentially-throwing WHERE conjuncts (10 / b.x).
+        Exprs combined = std::move(flat_ons);
+        for (const Expr& wc : SplitConjuncts(pred)) {
+          combined.push_back(wc);
         }
         ASSIGN_OR_RETURN(Expr, flat_pred, rw_bool(And(combined), true));
         pred = std::move(flat_pred);
@@ -3291,6 +3297,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         AggregatePayload payload;
         std::vector<Str> added_keys;
         StrSet used_knames;
+        std::unordered_map<Str, Col> having_key_map;
         const auto add_group_key = [&](const Expr& k) {
           const Str printed = k->ToString();
           if (rg::find(added_keys, printed) == added_keys.end()) {
@@ -3305,6 +3312,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
             payload.group_keys.emplace_back(kname, k);
             if (IsCol(k)) {
               inner_col_map.emplace(ColOf(k).ToString(), Col(sub_rel, kname));
+              if (kname != ColOf(k).name) {
+                having_key_map.emplace(ColOf(k).ToString(), Col("", kname));
+              }
             }
           }
         };
@@ -3313,6 +3323,33 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
         for (const Expr& ig : spec.inner_group_by) {
           add_group_key(ig);
+        }
+        if (!having_key_map.empty() && rewritten_having) {
+          auto remap_having = [&](auto& self, const Expr& cur) -> Expr {
+            if (!cur || cur->Type() == TT::kAggregateExp ||
+                cur->Type() == TT::kQueryExp) {
+              return cur;
+            }
+            if (IsCol(cur)) {
+              if (const auto it = having_key_map.find(ColOf(cur).ToString());
+                  it != having_key_map.end()) {
+                return ColumnValueExp(it->second);
+              }
+              return cur;
+            }
+            auto kids = ExpressionChildren(cur);
+            bool hchanged = false;
+            for (Expr& ch : kids) {
+              Expr nc = self(self, ch);
+              if (nc != ch) {
+                ch = std::move(nc);
+                hchanged = true;
+              }
+            }
+            return hchanged ? WithExpressionChildren(cur, std::move(kids))
+                            : cur;
+          };
+          rewritten_having = remap_having(remap_having, rewritten_having);
         }
         payload.aggregates = std::move(delim_aggs);
         payload.having = std::move(rewritten_having);
@@ -3380,8 +3417,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         scols.reserve(psc.ColumnCount());
         for (size_t ci = 0; ci < psc.ColumnCount(); ++ci) {
           const Column& src_c = psc.GetColumn(ci);
-          scols.push_back(src_c.WithConstraint(Constraint())
-                              .WithNotNull(src_c.IsNotNull()));
+          scols.push_back(
+              src_c.Projected(src_c.Name()).WithNotNull(src_c.IsNotNull()));
         }
         Schema stripped("", std::move(scols));
         *search_sc = *search_sc + stripped;

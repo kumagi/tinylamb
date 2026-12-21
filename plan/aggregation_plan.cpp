@@ -278,13 +278,11 @@ Schema AggregationPlan::GenerateSchema() const {
         if (src_off >= 0 && std::cmp_less(src_off, in.ColumnCount())) {
           // Preserve collation, signedness, bool, interval, and text-domain
           // metadata (e.g. for FD-dropped GROUP BY columns wrapped in
-          // ANY_VALUE), while clearing source constraints/NOT NULL because a
-          // global ANY_VALUE over an empty input produces NULL.
-          Column out_col = in.GetColumn(static_cast<size_t>(src_off))
-                               .WithConstraint(Constraint())
-                               .WithNotNull(false);
-          out_col.Name() = ColumnName("", a.name);
-          cols.push_back(std::move(out_col));
+          // ANY_VALUE), while stripping source constraints, NOT NULL, DEFAULT,
+          // and access hints because a global ANY_VALUE over an empty input
+          // produces NULL.
+          cols.push_back(in.GetColumn(static_cast<size_t>(src_off))
+                             .Projected(ColumnName("", a.name)));
           continue;
         }
       }
