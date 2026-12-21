@@ -1338,5 +1338,31 @@ TEST_F(RptTransferPassTest, IndexScanSelectivityRequiresReductionOrKeyRange) {
   EXPECT_EQ(ExtractRptForwardPlan(ImportHigh(bounded_join)).forward_edges, 1U);
 }
 
+TEST_F(RptTransferPassTest, UnmeasuredFilterPreservesFallbackEstRows) {
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 6000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 50));
+  Expression pred = BinaryExpressionExp(ColumnValueExp(ColumnName("d1", "k")),
+                                        BinaryOperation::kEquals,
+                                        ConstantValueExp(Value(int64_t{1})));
+  Plan d1_sel = std::make_shared<SelectionPlan>(
+      d1_scan, pred, MakeStats(d1_scan->GetSchema(), 0));
+  Plan join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_sel,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  const HighProgram high = ImportHigh(join);
+  ASSERT_TRUE(high.Valid()) << high.GetStatus();
+  const auto rpt = ExtractRptForwardPlan(high);
+
+  ASSERT_EQ(rpt.forward_edges, 1U);
+  const auto& edge = rpt.edges.front();
+  ASSERT_EQ(high.Instructions()[edge.src_subtree].op, HighOp::kFilter);
+  EXPECT_FALSE(high.Cardinality(edge.src_subtree).rows.has_value());
+  EXPECT_EQ(edge.src_est_rows, 50U);
+}
+
 }  // namespace
 }  // namespace tinylamb

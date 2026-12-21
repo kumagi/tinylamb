@@ -168,7 +168,9 @@ struct TransferAnalysis {
           const bool candidate = !bare && (!card.rows || rows <= 16384);
           if (node.op == HighOp::kFilter && pred && !node.predicate_enforced &&
               (reduced || candidate)) {
-            comp->nodes[*leaf].est_rows = rows;
+            if (card.rows) {
+              comp->nodes[*leaf].est_rows = rows;
+            }
             comp->nodes[*leaf].has_selective_pred = true;
           }
           if (single_leaf_out) *single_leaf_out = leaf;
