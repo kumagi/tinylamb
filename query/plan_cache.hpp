@@ -1173,12 +1173,6 @@ namespace plan_cache_detail {
       bits |= uint64_t{1} << e.bit;
     }
   }
-  if (const char* v = ::tinylamb::platform::GetEnv("TINYLAMB_GROUPED_ROUTE");
-      v != nullptr && v[0] != '\0') {
-    const std::string_view r(v);
-    bits |= (r == "cascades" ? uint64_t{1} : (r == "relational" ? 2U : 3U))
-            << 36U;
-  }
   return bits;
 }
 

@@ -892,7 +892,6 @@ TEST_F(SqlEngineCoverageTest, GroupedOrderByUnresolvedAndCollatedOrdinal) {
          "INSERT INTO grp_ord VALUES (2, 'B'), (1, 'a'), (3, 'c');");
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO grp_ord_d VALUES (1), (2), (3);");
-  engine_->SetForceCascadesGroupedRoute(true);
 
   const auto dup_ord = Rows(
       "SELECT g.x, g.x, COUNT(*) FROM grp_ord g JOIN grp_ord_d d ON g.x = d.x "

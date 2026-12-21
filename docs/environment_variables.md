@@ -130,7 +130,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_GROUPED_PIPELINE` | A/B hatch (`query/sql_engine.cpp`, `GroupedPipelineDisabled`): when set to a nonempty value other than `"0"`, disables the default grouped pipeline route (`TryLowerGroupedStatementToPipeline`); unset, empty, or `"0"` keeps it enabled. |
 | `TINYLAMB_LEGACY_PLANNER` | Pre-Cascades planning heuristics. |
 | `TINYLAMB_LEGACY_ESTIMATE` | Pre-blend cardinality estimation. |
-| `TINYLAMB_GROUPED_ROUTE` | **Retired in `SqlEngine` (`18bd9bcb`).** No longer changes query routing; still read in `query/plan_cache.hpp` (pending removal after `e1-psp` lands) and referenced by legacy tests/fuzzers. |
+| `TINYLAMB_GROUPED_ROUTE` | **Retired.** No longer read in `SqlEngine` or `query/plan_cache.hpp`; still set by legacy tests/fuzzers. |
 | `TINYLAMB_RULE_STATS` | Presence-based: print Cascades rule application counters. |
 | `TINYLAMB_DEBUG_DUMP_MEMO` | Dump every Cascades memo group (tag, scan filter, expression fingerprints) to stderr after exploration. Diagnostic for D1 (one group, one meaning) violations. |
 | `TINYLAMB_PLAN_PROFILE` | Presence-based (any value, including `=0`, enables): prints plan-time profiling (rule wall time table, parse-subprocess and prepare-statement timings). |

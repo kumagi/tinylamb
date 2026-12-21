@@ -251,8 +251,6 @@ class CascadesRulesCoverageTest : public ::testing::Test {
 };
 
 TEST_F(CascadesRulesCoverageTest, GroupedSqlSelectsHashAndStreamAlternatives) {
-  engine_->SetForceCascadesGroupedRoute(true);
-
   const std::string hash_sql =
       "SELECT d4 AS g, COUNT(*) AS n, SUM(d1) AS total FROM Sc2 GROUP BY d4";
   const std::string hash_explain = Explain(hash_sql);

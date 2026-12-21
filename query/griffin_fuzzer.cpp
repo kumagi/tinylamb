@@ -733,8 +733,8 @@ RunOutcome RunStatement(Database& db, TransactionContext& ctx,
                         const std::string& sql, bool force_relational = false,
                         bool force_cascades_grouped = false) {
   RunOutcome outcome;
+  (void)force_cascades_grouped;
   SqlEngine engine(db);
-  engine.SetForceCascadesGroupedRoute(force_cascades_grouped);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     return outcome;  // rejected: skip, not a finding

@@ -156,12 +156,6 @@ class SqlEngine {
   [[nodiscard]] static bool CompliancePrimaryKeyMode();
   Status RegisterPrebuiltCte(std::string name,
                              std::shared_ptr<const OocSharedCteState> state);
-  void SetForceCascadesGroupedRoute(bool v) {
-    force_cascades_grouped_route_ = v;
-  }
-  [[nodiscard]] bool ForceCascadesGroupedRoute() const {
-    return force_cascades_grouped_route_;
-  }
   // Enforce the statement kind during preparation, before command execution
   // or plan replay. Callers still supply a read-only transaction for reads.
   void RestrictToSelect() noexcept { select_only_ = true; }
@@ -363,7 +357,6 @@ class SqlEngine {
 
   bool dml_fold_applied_{false};
   std::vector<Value> plan_cache_parameters_;
-  bool force_cascades_grouped_route_{false};
   bool bypass_template_cache_{false};
   bool bypass_plan_cache_{false};
   bool capture_pipeline_explain_{false};

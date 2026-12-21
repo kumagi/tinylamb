@@ -4381,9 +4381,9 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   // A published input can shadow a cached catalog table of the same name.
   const bool has_session_local_defs =
       !inherited_shared_ctes_.empty() || HasSessionLocalDefinitions();
-  const bool use_compiled_cache =
-      !bypass_plan_cache_ && !force_cascades_grouped_route_ &&
-      allow_snapshot_proof_scans_ && catalog_clean && !has_session_local_defs;
+  const bool use_compiled_cache = !bypass_plan_cache_ &&
+                                  allow_snapshot_proof_scans_ &&
+                                  catalog_clean && !has_session_local_defs;
   // A prepared parameter template can have identical parser text across
   // bindings. Only original statement text can identify an exact replay.
   const string_view source_sql = !precomputed_template && templated.templatable

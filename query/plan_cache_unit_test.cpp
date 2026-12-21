@@ -119,7 +119,6 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
   const ScopedEnv clear_split(split, nullptr);
   const ScopedEnv clear_parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
   const ScopedEnv clear_dis("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
-  const ScopedEnv clear_route("TINYLAMB_GROUPED_ROUTE", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
 
   {
@@ -138,15 +137,6 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
   {
     const ScopedEnv e("TINYLAMB_DISABLE_GROUPED_PIPELINE", "1");
     EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
-  }
-  {
-    const ScopedEnv e1("TINYLAMB_GROUPED_ROUTE", "cascades");
-    const uint64_t cascades_bits = CurrentPlanOptToggleBits();
-    EXPECT_NE(cascades_bits, baseline);
-    const ScopedEnv e2("TINYLAMB_GROUPED_ROUTE", "relational");
-    const uint64_t relational_bits = CurrentPlanOptToggleBits();
-    EXPECT_NE(relational_bits, baseline);
-    EXPECT_NE(relational_bits, cascades_bits);
   }
 }
 

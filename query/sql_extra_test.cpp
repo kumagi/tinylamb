@@ -1579,15 +1579,12 @@ TEST_F(SqlUdfTest, ExplainGroupedPipelineReportsRealStagesAndRoute) {
       "SELECT d.tag, SUM(o.v) AS total "
       "FROM expl_pipe_o o JOIN expl_pipe_d d ON o.k = d.k "
       "GROUP BY d.tag HAVING SUM(o.v) > 0 ORDER BY total DESC LIMIT 1";
-  const bool prev_force_cascades = engine_->ForceCascadesGroupedRoute();
-  engine_->SetForceCascadesGroupedRoute(true);
 
   const std::string explain_grouped = explain_text("EXPLAIN " + grouped_sql);
   const std::string analyze_grouped =
       explain_text("EXPLAIN ANALYZE " + grouped_sql);
   const std::string pipeline_grouped =
       explain_text("EXPLAIN PIPELINE " + grouped_sql);
-  engine_->SetForceCascadesGroupedRoute(prev_force_cascades);
   const std::string explain_join_pipe = explain_text(
       "EXPLAIN SELECT o.k, o.v FROM expl_pipe_o o JOIN expl_pipe_d d "
       "ON o.k = d.k ORDER BY o.v DESC LIMIT 1");
