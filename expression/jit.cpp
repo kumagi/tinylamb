@@ -166,6 +166,95 @@ StatusOr<const StringSlice*> LambStageArena::TextResult(
   return result;
 }
 
+bool PopulateLambDerivedFrame(const LambScalar& program,
+                              std::span<int64_t> words) noexcept {
+  if (program.num_derived == 0) return true;
+  if (words.size() < program.FrameHeaderWords()) return false;
+  auto read_slice = [&](uint32_t slot, int64_t* off_out,
+                        std::string_view* text_out) noexcept -> bool {
+    if (slot >= program.num_frame_slots) return false;
+    const int64_t off = words[slot];
+    if (off < 0 || static_cast<uint64_t>(off) >= words.size()) return false;
+    const size_t uoff = static_cast<size_t>(off);
+    const int64_t len = words[uoff];
+    if (len < 0) return false;
+    const uint64_t ulen = static_cast<uint64_t>(len);
+    const size_t avail_words = words.size() - uoff - 1;
+    if ((ulen + 7U) / 8U > avail_words) return false;
+    *off_out = off;
+    *text_out = LambScalar::LiteralText(words.data() + uoff);
+    return true;
+  };
+  using DK = LambScalar::DerivedKind;
+  for (const auto& inst : program.code) {
+    if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
+    if (inst.lhs >= program.num_derived || inst.rhs >= program.num_frame_slots)
+      return false;
+    const size_t dst = program.DerivedWordOffset(inst.lhs);
+    switch (inst.GetDerivedKind()) {
+      case DK::kLikeDesc: {
+        int64_t off = 0;
+        std::string_view pat;
+        if (!read_slice(inst.rhs, &off, &pat)) return false;
+        if (HasTrailingUnescapedBackslash(pat)) {
+          words[dst] = std::bit_cast<int64_t>(UINT64_MAX);
+          words[dst + 1] = LambScalar::kDerivedErrSql;
+          break;
+        }
+        using enum LiteralLikePattern::Kind;
+        const auto compiled = LiteralLikePattern::Compile(pat);
+        const uint64_t len = (compiled && (compiled->kind == kExact ||
+                                           compiled->kind == kPrefix))
+                                 ? compiled->literal.size()
+                                 : UINT64_MAX;
+        words[dst] = std::bit_cast<int64_t>(len);
+        words[dst + 1] = LambScalar::kDerivedErrOk;
+        break;
+      }
+      case DK::kInSetDesc: {
+        const CompiledInConstantSet* set = nullptr;
+        if (!InExpression::FastInDisabled()) {
+          const auto* expr =
+              std::bit_cast<const InExpression*>(words[inst.rhs]);
+          if (expr) {
+            const auto* cand = expr->CompiledSetPtr().get();
+            if (cand && cand->ValidForSize(expr->List().size()) &&
+                cand->domain_type == inst.type) {
+              set = cand;
+            }
+          }
+        }
+        words[dst] = std::bit_cast<int64_t>(set);
+        words[dst + 1] =
+            set ? LambScalar::kDerivedErrOk : LambScalar::kDerivedErrReplay;
+        break;
+      }
+      case DK::kSliceHeader8: {
+        int64_t off = 0;
+        std::string_view text;
+        if (!read_slice(inst.rhs, &off, &text) || text.size() > UINT32_MAX)
+          return false;
+        int64_t w0 = 0;
+        int64_t w1 = 0;
+        if (text.size() <= StringSlice::kInlineLimit) {
+          const StringSlice s = StringSlice::MakeInline(text);
+          std::memcpy(&w0, &s, sizeof(w0));
+          std::memcpy(&w1, reinterpret_cast<const char*>(&s) + 8, sizeof(w1));
+        } else {
+          const StringSlice s = StringSlice::MakePointer(
+              text.data(), static_cast<uint32_t>(text.size()));
+          std::memcpy(&w0, &s, sizeof(w0));
+          w1 = off;  // Copy-relocatable body word offset.
+        }
+        words[dst] = w0;
+        words[dst + 1] = w1;
+        break;
+      }
+    }
+  }
+  return true;
+}
+
 namespace jit_detail {
 namespace {
 #ifdef TINYLAMB_HAS_LLVM
@@ -844,10 +933,16 @@ StageDiagFrame BuildStageDiagFrame(
       }
       frame.input_elem_bytes[inst.lhs] = static_cast<uint8_t>(elem);
     } else if (inst.Binding() == LambScalar::BindingScope::kQuery) {
-      const uint32_t slot =
-          inst.kind == LambScalar::Kind::kInSet ? inst.rhs : inst.lhs;
+      const uint32_t slot = (inst.kind == LambScalar::Kind::kInSet ||
+                             inst.kind == LambScalar::Kind::kDerivedFrame)
+                                ? inst.rhs
+                                : inst.lhs;
       frame.literal_slots = std::max(frame.literal_slots, slot + 1);
     }
+  }
+  if (program.num_derived > 0) {
+    frame.literal_slots = static_cast<uint32_t>(
+        std::max<size_t>(frame.literal_slots, program.FrameHeaderWords()));
   }
   return frame;
 }
@@ -1475,7 +1570,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     return std::nullopt;
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-  constexpr uint8_t kStageAbiVersion = 3;
+  constexpr uint8_t kStageAbiVersion = 4;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -1498,6 +1593,8 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
                sizeof(program->num_inputs));
     key.append(reinterpret_cast<const char*>(&program->num_frame_slots),
                sizeof(program->num_frame_slots));
+    key.append(reinterpret_cast<const char*>(&program->num_derived),
+               sizeof(program->num_derived));
     const auto roots = program->outputs.size();
     key.append(reinterpret_cast<const char*>(&roots), sizeof(roots));
     for (auto id : program->outputs)
@@ -2940,19 +3037,6 @@ static std::string_view StageTextView(const void* data, bool literal) noexcept {
                  : static_cast<const StringSlice*>(data)->View();
 }
 
-// Validate a borrowed execution-local index once, never caching its address.
-extern "C" const CompiledInConstantSet* TinylambBindIn(
-    const int64_t* frame, uint32_t slot, uint32_t domain) noexcept {
-  if (!frame || InExpression::FastInDisabled()) return nullptr;
-  const auto* expr = std::bit_cast<const InExpression*>(frame[slot]);
-  if (!expr) return nullptr;
-  const auto* set = expr->CompiledSetPtr().get();
-  if (!set || !set->ValidForSize(expr->List().size()) ||
-      set->domain_type != static_cast<ValueType>(domain))
-    return nullptr;
-  return set;
-}
-
 extern "C" int64_t TinylambProbeIn(const CompiledInConstantSet* set,
                                    int64_t bits) noexcept {
   if (set->domain_type == ValueType::kVarChar)
@@ -3034,18 +3118,6 @@ extern "C" JitPtrResult TinylambTextResult(LambStageArena* arena,
   } catch (...) {
     return {nullptr, 2};
   }
-}
-
-// Classify the current frame once per invocation. Exact patterns consume
-// the whole literal, prefixes omit the trailing '%' bytes. No validation
-// errors here: an invalid pattern is a SQL error only on an active lane.
-extern "C" uint64_t TinylambBindLike(const int64_t* body) noexcept {
-  using enum LiteralLikePattern::Kind;
-  const auto compiled =
-      LiteralLikePattern::Compile(LambScalar::LiteralText(body));
-  if (compiled && (compiled->kind == kExact || compiled->kind == kPrefix))
-    return compiled->literal.size();
-  return UINT64_MAX;
 }
 
 // Bits 0 and 1 of literal_mask distinguish frame-relative text from
@@ -3683,42 +3755,17 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref);
   const auto write_arg_read_other_mem = jit_detail::HelperMemoryEffects(
       llvm::ModRefInfo::ModRef, llvm::ModRefInfo::Ref);
-  BB* outer_overflow = nullptr;
   auto literal_like = [](const LambScalar& program,
                          const LambScalar::Inst& inst) {
     return inst.kind == LambScalar::Kind::kBinary &&
            LambScalar::IsLike(inst.op) &&
            program.code[inst.rhs].kind == LambScalar::Kind::kFrameSlot;
   };
-  // IN and literal LIKE consume their invocation-local bindings in SSA order.
-  auto bind_invariants = [&](const LambScalar& program, Val* literals) {
-    vector<Val*> invariants;
-    for (const auto& inst : program.code) {
-      if (literal_like(program, inst)) {
-        auto* callee = u.DeclareHelper(
-            "TinylambBindLike", u.i64, {u.ptr},
-            llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), {0}, {0});
-        auto* offset =
-            u.LoadAt(u.i64, literals, u.I64(program.code[inst.rhs].lhs));
-        invariants.push_back(
-            u.b.CreateCall(callee, {Gep(u, u.i64, literals, offset)}));
-        continue;
-      }
-      if (inst.kind != LambScalar::Kind::kInSet) continue;
-      auto* callee =
-          u.DeclareHelper("TinylambBindIn", u.ptr, {u.ptr, u.i32, u.i32},
-                          read_all_mem, {0}, {0});
-      auto* set = u.b.CreateCall(
-          callee, {literals, u.I32(inst.rhs),
-                   u.I32(static_cast<uint32_t>(program.code[inst.lhs].type))});
-      if (!outer_overflow) outer_overflow = u.BB(outer, "overflow");
-      auto* valid = u.BB(outer, "bound_in");
-      CBr(u, u.b.CreateIsNull(set), outer_overflow, valid, u.UnlikelyWeights());
-      SetIP(u, valid);
-      invariants.push_back(set);
-    }
-    return invariants;
+  struct DerivedBinding {
+    Val* w0{};  // kLikeDesc: len; kInSetDesc: set ptr; kSliceHeader8: slot ptr
+    Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag
   };
+  using DerivedMap = std::unordered_map<uint64_t, DerivedBinding>;
   struct InputBinding {
     Val* data{};
     Val* bitmap{};
@@ -3760,8 +3807,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       (filter && !packed)
           ? load_inputs(*filter, outer->getArg(3), {}, frame_decimals(0))
           : vector<InputBinding>{};
-  auto filter_invariants =
-      filter ? bind_invariants(*filter, filter_literals) : vector<Val*>{};
   // Load descriptors once, outside both the dense and selected loops.
   using Output = LambScalar::Output;
   static_assert(sizeof(Output) == 4 * sizeof(void*) &&
@@ -3771,7 +3816,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   struct Binding {
     vector<InputBinding> cols;
     Val *literals{}, *values{}, *nulls{};
-    vector<Val*> invariants;
+    DerivedMap derived;
     vector<Val*> num_lit_slots;
     llvm::MDNode *val_scope{}, *val_noalias{};
     llvm::MDNode *null_scope{}, *null_noalias{};
@@ -3796,12 +3841,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                       frame_decimals(filter_offset + i))
                         : vector<InputBinding>{};
     Val* literals = req.query ? field(1) : nullptr;
-    bindings.push_back({std::move(cols),
-                        literals,
-                        field(2),
-                        field(3),
-                        bind_invariants(*programs[i], literals),
-                        {}});
+    bindings.push_back({std::move(cols), literals, field(2), field(3), {}, {}});
   }
   using Column = JitInt64Kernels::Impl::PackedColumn;
   static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
@@ -3840,20 +3880,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   inner_args.Add(&logical_rows_arg, true, false, true, true);
   inner_args.Add(&arena_arg, true, false, false, true);
   auto add_program_args = [&](const LambScalar& program,
-                              vector<InputBinding>& cols, Val** literals,
-                              vector<Val*>& invariants) {
+                              vector<InputBinding>& cols, Val** literals) {
     for (auto& col : cols) {
       inner_args.Add(&col.data, false, true, false, !col.is_slice);
       inner_args.Add(&col.bitmap, false, true, false, true);
     }
     inner_args.Add(literals, false, true, false, !has_slice_literal(&program));
-    for (auto& inv : invariants) {
-      const bool is_ptr = inv->getType()->isPointerTy();
-      inner_args.Add(&inv, false, is_ptr, false, is_ptr);
-    }
   };
-  if (filter)
-    add_program_args(*filter, filter_cols, &filter_literals, filter_invariants);
+  if (filter) add_program_args(*filter, filter_cols, &filter_literals);
   for (size_t i = 0; i < layouts.size(); ++i) {
     auto& col = columns[i];
     inner_args.Add(&col.codes, false, true, false, true);
@@ -3866,7 +3900,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   for (size_t i = 0; i < output_count; ++i) {
     auto& b = bindings[i];
     if (i < programs.size())
-      add_program_args(*programs[i], b.cols, &b.literals, b.invariants);
+      add_program_args(*programs[i], b.cols, &b.literals);
     inner_args.Add(&b.values, true, false, true, true);
     inner_args.Add(&b.nulls, true, false, true, true);
   }
@@ -3881,15 +3915,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       jit_detail::SetFunctionMemoryEffects(
           fn, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
     }
-    if (outer_overflow) {
-      auto* inner_entry = u.b.GetInsertBlock();
-      SetIP(u, outer_overflow);
-      Ret(u, u.I64(UINT64_MAX));
-      SetIP(u, inner_entry);
-    }
     overflow = u.BB(fn, "overflow");
   } else {
-    overflow = outer_overflow ? outer_overflow : u.BB(fn, "overflow");
+    overflow = u.BB(fn, "overflow");
     if (output_count > 0) {
       llvm::MDBuilder mdb(*u.ctx);
       auto* domain = mdb.createAliasScopeDomain("tinylamb.stage");
@@ -4000,13 +4028,63 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     TagAlias(ld, in_scope_md, all_out_md);
     return ld;
   };
+  // Hoist precomputed kDerivedFrame descriptors (C8) once in fn's prologue,
+  // before both dense and selected loops. No runtime bind helpers are called
+  // and no deferred err_tag is acted on until an active non-NULL lane.
+  auto* slice_slot_ty = llvm::ArrayType::get(u.i8, sizeof(StringSlice));
+  auto init_derived = [&](const LambScalar& program, Val* literals) {
+    DerivedMap out;
+    if (program.num_derived == 0 || !literals) return out;
+    using DK = LambScalar::DerivedKind;
+    for (const auto& inst : program.code) {
+      if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
+      const DK dk = inst.GetDerivedKind();
+      const uint64_t key = LambScalar::DerivedUseKey(dk, inst.rhs);
+      if (out.contains(key)) continue;
+      const uint64_t off = program.DerivedWordOffset(inst.lhs);
+      if (dk == DK::kSliceHeader8) {
+        llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+        auto* slot = eb.CreateAlloca(slice_slot_ty);
+        slot->setAlignment(llvm::Align(alignof(StringSlice)));
+        Val* w0 = load_in(u.i64, literals, u.I64(off));
+        Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
+        u.Store(w0, slot);
+        Val* len = u.Load(u.i32, slot);
+        Val* tail = Gep(u, u.i8, slot, u.I64(8));
+        auto* inl_bb = u.BB(fn, "dslice.inl");
+        auto* ptr_bb = u.BB(fn, "dslice.ptr");
+        auto* join_bb = u.BB(fn, "dslice.m");
+        CBr(u, u.Ule(len, u.I32(StringSlice::kInlineLimit)), inl_bb, ptr_bb);
+        SetIP(u, inl_bb);
+        u.Store(w1, tail);
+        Br(u, join_bb);
+        SetIP(u, ptr_bb);
+        // Resolve copy-relocatable body word offset with zero inttoptr.
+        u.Store(Gep(u, u.i64, literals, u.Add(w1, u.I64(1))), tail);
+        Br(u, join_bb);
+        SetIP(u, join_bb);
+        out.emplace(key, DerivedBinding{slot, nullptr});
+      } else {
+        Ty* w0_ty = dk == DK::kInSetDesc ? u.ptr : u.i64;
+        Val* w0 = load_in(w0_ty, literals, u.I64(off));
+        Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
+        out.emplace(key, DerivedBinding{w0, w1});
+      }
+    }
+    return out;
+  };
+  const DerivedMap filter_derived =
+      filter ? init_derived(*filter, filter_literals) : DerivedMap{};
+  for (size_t i = 0; i < programs.size(); ++i)
+    bindings[i].derived = init_derived(*programs[i], bindings[i].literals);
+  const DerivedMap empty_derived;
   struct Checked {
     SsaLane value;
     Val* failed{};
     bool stack_numeric{};
   };
   auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
-                      Val* literals, span<Val* const> invariants,
+                      Val* literals, const DerivedMap& derived,
                       span<Val* const> num_lit_slots, Val* physical,
                       span<const Checked> cached, span<const uint8_t> hoist,
                       const SsaLane* decoded = nullptr,
@@ -4571,6 +4649,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           failed = u.Or(child.failed, failed);
           break;
         }
+        case kDerivedFrame:
+          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u), false});
+          continue;
         case kMask: {
           if (!mask_vals.empty()) {
             using MO = LambScalar::MaskOp;
@@ -4623,20 +4704,35 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           break;
         case kInSet: {
           const auto& child = values[inst.lhs];
-          auto* set = invariants.front();
-          invariants = invariants.subspan(1);
+          const auto& db = derived.at(LambScalar::DerivedUseKey(
+              LambScalar::DerivedKind::kInSetDesc, inst.rhs));
+          Val* set = db.w0;
+          Val* err_tag = db.w1;
           auto* hit = u.IfElse(
               call_active(child.value.is_null, child.failed), "probe_in",
               [&]() -> Val* {
+                auto* bad =
+                    u.Or(u.Ne(err_tag, u.I64(0)), u.b.CreateIsNull(set));
+                auto* bad_bb = u.BB(fn, "probe_in.replay");
+                auto* ok_bb = u.BB(fn, "probe_in.ok");
+                auto* join_bb = u.BB(fn, "probe_in.m");
+                CBr(u, bad, bad_bb, ok_bb, u.UnlikelyWeights());
+                SetIP(u, bad_bb);
+                Br(u, join_bb);
+                SetIP(u, ok_bb);
                 auto* callee =
                     u.DeclareHelper("TinylambProbeIn", u.i64, {u.ptr, u.i64},
                                     llvm::MemoryEffects::readOnly(), {0}, {0});
                 auto* bits = child.value.bits;
                 if (program.code[inst.lhs].type == ValueType::kVarChar)
                   bits = u.b.CreatePtrToInt(bits, u.i64);
-                return u.b.CreateCall(callee, {set, bits});
+                Val* probed = u.b.CreateCall(callee, {set, bits});
+                Br(u, join_bb);
+                SetIP(u, join_bb);
+                return u.Phi2(u.i64, u.I64(2), bad_bb, probed, ok_bb);
               },
               [&] { return u.I64(UINT64_MAX); });
+          runtime_failure = u.Or(runtime_failure, u.Eq(hit, u.I64(2)));
           value = {u.Z64(u.Eq(hit, u.I64(1))), u.Eq(hit, u.I64(UINT64_MAX))};
           failed = child.failed;
           break;
@@ -4699,10 +4795,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                   callee, {u.I32(static_cast<uint32_t>(compare)), u.I32(mask),
                            lhs.bits, rhs.bits});
             };
+            using DK = LambScalar::DerivedKind;
             Val* like_length = nullptr;
+            Val* like_err = nullptr;
             if (literal_like(program, inst)) {
-              like_length = invariants.front();
-              invariants = invariants.subspan(1);
+              if (auto it = derived.find(LambScalar::DerivedUseKey(
+                      DK::kLikeDesc, program.code[inst.rhs].lhs));
+                  it != derived.end()) {
+                like_length = it->second.w0;
+                like_err = it->second.w1;
+              }
             }
             // EmitStage only binds Collation::kNone, non-JSON, non-interval
             // VARCHAR slices (enforced by BindStageInputs / high_program).
@@ -4714,15 +4816,43 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 active, "compare_text",
                 [&]() -> Val* {
                   if (direct_slice_cmp) {
-                    if (mask == 0)
-                      return EmitStringSliceComparison(u, compare, lhs.bits,
-                                                       rhs.bits);
+                    Val* cmp_lhs = lhs.bits;
+                    Val* cmp_rhs = rhs.bits;
+                    unsigned cmp_mask = mask;
+                    auto try_hdr = [&](uint32_t operand, unsigned bit,
+                                       Val*& ptr) {
+                      if ((cmp_mask & bit) &&
+                          program.code[operand].kind == kFrameSlot) {
+                        if (auto it = derived.find(LambScalar::DerivedUseKey(
+                                DK::kSliceHeader8, program.code[operand].lhs));
+                            it != derived.end()) {
+                          ptr = it->second.w0;
+                          cmp_mask &= ~bit;
+                        }
+                      }
+                    };
+                    try_hdr(inst.lhs, 1U, cmp_lhs);
+                    try_hdr(inst.rhs, 2U, cmp_rhs);
+                    if (cmp_mask == 0)
+                      return EmitStringSliceComparison(u, compare, cmp_lhs,
+                                                       cmp_rhs);
                     return EmitBytesComparison(
-                        u, compare, EmitSliceView(u, lhs.bits, mask & 1),
-                        EmitSliceView(u, rhs.bits, mask & 2));
+                        u, compare, EmitSliceView(u, cmp_lhs, cmp_mask & 1),
+                        EmitSliceView(u, cmp_rhs, cmp_mask & 2));
                   }
                   if (!like_length) return runtime_compare();
-                  return u.IfElse(
+                  auto* err_bb = u.BB(fn, "like.err");
+                  auto* ok_bb = u.BB(fn, "like.ok");
+                  auto* join_bb = u.BB(fn, "like.m");
+                  CBr(u, u.Ne(like_err, u.I64(0)), err_bb, ok_bb,
+                      u.UnlikelyWeights());
+                  SetIP(u, err_bb);
+                  Val* err_code =
+                      u.Sel(u.Eq(like_err, u.I64(LambScalar::kDerivedErrSql)),
+                            u.I64(3), u.I64(2));
+                  Br(u, join_bb);
+                  SetIP(u, ok_bb);
+                  Val* ok_val = u.IfElse(
                       u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",
                       runtime_compare, [&]() -> Val* {
                         auto text = EmitSliceView(u, lhs.bits, mask & 1);
@@ -4733,6 +4863,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         return compare == BO::kNotLike ? u.Xor(hit, u.I64(1))
                                                        : hit;
                       });
+                  BB* ok_end = u.b.GetInsertBlock();
+                  Br(u, join_bb);
+                  SetIP(u, join_bb);
+                  return u.Phi2(u.i64, err_code, err_bb, ok_val, ok_end);
                 },
                 [&] { return u.I64(0); });
             if (direct_slice_cmp) {
@@ -4811,9 +4945,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   };
   auto precompute = [&](const LambScalar& program, Val* literals) {
     const auto mask = program.InvariantMask();
-    return !mask.empty()
-               ? evaluate(program, {}, literals, {}, {}, nullptr, {}, mask)
-               : vector<Checked>{};
+    return !mask.empty() ? evaluate(program, {}, literals, empty_derived, {},
+                                    nullptr, {}, mask)
+                         : vector<Checked>{};
   };
   const auto filter_cache =
       filter ? precompute(*filter, filter_literals) : vector<Checked>{};
@@ -4863,9 +4997,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& out = bindings[i];
           const auto& program = *programs[i];
           const auto values = evaluate(
-              program, out.cols, out.literals, out.invariants,
-              out.num_lit_slots, physical, precomputed[i], {}, nullptr, nullptr,
-              passing,
+              program, out.cols, out.literals, out.derived, out.num_lit_slots,
+              physical, precomputed[i], {}, nullptr, nullptr, passing,
               links.sources.empty() ? span<const uint32_t>{}
                                     : span<const uint32_t>{links.sources[i]},
               dirty_io, err_io);
@@ -4936,10 +5069,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         }
       }
       Val* filter_err = BFalse(u);
-      passing = evaluate(*filter, filter_cols, filter_literals,
-                         filter_invariants, filter_num_lit_slots, physical,
-                         filter_cache, {}, packed ? decoded.data() : nullptr,
-                         invalid_code, {}, {}, reuse ? &lane_dirty : nullptr,
+      passing = evaluate(*filter, filter_cols, filter_literals, filter_derived,
+                         filter_num_lit_slots, physical, filter_cache, {},
+                         packed ? decoded.data() : nullptr, invalid_code, {},
+                         {}, reuse ? &lane_dirty : nullptr,
                          sink_errors ? &filter_err : nullptr);
       auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
@@ -6723,8 +6856,6 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("memcpy", &std::memcpy);
   add("memmove", &std::memmove);
   add("memset", &std::memset);
-  add("TinylambBindLike", &TinylambBindLike);
-  add("TinylambBindIn", &TinylambBindIn);
   add("TinylambProbeIn", &TinylambProbeIn);
   add("TinylambLiteralSlice", &TinylambLiteralSlice);
   add("TinylambFinishLane", &TinylambFinishLane);

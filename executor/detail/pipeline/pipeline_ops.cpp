@@ -5032,6 +5032,8 @@ Status EvaluateStageLane(
     const Value* reused =
         !sources.empty() && sources[id] ? &passing[sources[id] - 1] : nullptr;
     switch (inst.kind) {
+      case kDerivedFrame:
+        break;
       case kMask: {
         using MO = LambScalar::MaskOp;
         const uint32_t src = inst.lhs;

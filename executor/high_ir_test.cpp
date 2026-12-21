@@ -15782,5 +15782,93 @@ TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
   check_rebind(1, 2, 1, 7U);
   check_rebind(1, 2, 3, 7U);
 }
+
+TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
+  using Op = BinaryOperation;
+  using Kind = LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("x", ValueType::kInt64)});
+  auto bind_expr = [&](size_t slot, const Expression& expr) {
+    LambProjectionStage::Bound b{};
+    auto item = LambProjectionStage::Match(slot, expr, schema, &b.literals);
+    EXPECT_TRUE(item);
+    if (item) b.stage = std::move(*item);
+    return b;
+  };
+
+  // `s = long_lit` and `s < long_lit` merge into 1 kFrameSlot + 1
+  // kSliceHeader8, and copying LambLiteralFrame keeps >12B slices valid.
+  const std::string long_lit = "shared_relocatable_literal_0123456789";
+  auto eq = bind_expr(
+      0, BinaryExpressionExp(ColumnValueExp("t.s"), Op::kEquals,
+                             ConstantValueExp(Value(std::string(long_lit)))));
+  auto lt = bind_expr(
+      1, BinaryExpressionExp(ColumnValueExp("t.s"), Op::kLessThan,
+                             ConstantValueExp(Value(std::string(long_lit)))));
+  auto in_b =
+      bind_expr(2, InExpressionExp(ColumnValueExp("t.x"),
+                                   {ConstantValueExp(Value(int64_t{10})),
+                                    ConstantValueExp(Value(int64_t{20})),
+                                    ConstantValueExp(Value(int64_t{30})),
+                                    ConstantValueExp(Value(int64_t{40})),
+                                    ConstantValueExp(Value(int64_t{50}))}));
+  auto like_b = bind_expr(
+      3, BinaryExpressionExp(ColumnValueExp("t.s"), Op::kLike,
+                             ConstantValueExp(Value(std::string("shared_%")))));
+  const LambProjectionStage::Bound* items[] = {&eq, &lt, &in_b, &like_b};
+  auto dag = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(dag);
+  ASSERT_TRUE(dag->stage.program.Valid());
+  // 1 kSliceHeader8 (deduped across eq & lt) + 1 kInSetDesc + 1 kLikeDesc.
+  EXPECT_EQ(dag->stage.program.num_derived, 3U);
+  EXPECT_EQ(std::ranges::count_if(dag->stage.program.code,
+                                  [](const auto& inst) {
+                                    return inst.kind == Kind::kDerivedFrame &&
+                                           inst.GetDerivedKind() ==
+                                               DK::kSliceHeader8;
+                                  }),
+            1);
+  // Copy frame and poison original words to verify copy-relocatability.
+  LambLiteralFrame relocated = dag->literals;
+  std::fill(dag->literals.words.begin(), dag->literals.words.end(), 0);
+  dag->literals = std::move(relocated);
+
+  // Match(..., nullptr) and Match(..., &frame) agree on program shape.
+  auto eq_unbound = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(ColumnValueExp("t.s"), Op::kEquals,
+                          ConstantValueExp(Value(std::string(long_lit)))),
+      schema);
+  ASSERT_TRUE(eq_unbound);
+  EXPECT_EQ(eq_unbound->program, eq.stage.program);
+
+  if (!JitInt64Kernels::Available()) return;
+  auto kernel = JitInt64Kernels::CompileStage(dag->stage.program);
+  ASSERT_TRUE(kernel);
+  DataChunk chunk(schema);
+  chunk.Append(Row({Value(std::string(long_lit)), Value(int64_t{30})}));
+  chunk.Append(Row({Value(std::string("aaa")), Value(int64_t{99})}));
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(chunk, dag->stage, views));
+  int64_t ov[4][2]{};
+  uint8_t on[4][2]{};
+  const LambScalar::Output outs[] = {
+      {views.data(), dag->literals.data(), ov[0], on[0]},
+      {nullptr, nullptr, ov[1], on[1]},
+      {nullptr, nullptr, ov[2], on[2]},
+      {nullptr, nullptr, ov[3], on[3]}};
+  ASSERT_EQ(kernel->RunStage(outs, nullptr, 2), 2U);
+  EXPECT_EQ(ov[0][0], 1);
+  EXPECT_EQ(ov[0][1], 0);
+  EXPECT_EQ(ov[1][0], 0);
+  EXPECT_EQ(ov[1][1], 1);
+  EXPECT_EQ(ov[2][0], 1);
+  EXPECT_EQ(ov[2][1], 0);
+  EXPECT_EQ(ov[3][0], 1);
+  EXPECT_EQ(ov[3][1], 0);
+}
 }  // namespace
 }  // namespace tinylamb

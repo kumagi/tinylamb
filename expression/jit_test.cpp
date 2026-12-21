@@ -46,6 +46,7 @@
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_stage_arena.hpp"
@@ -117,8 +118,10 @@ TEST(JitTest, QueryBindingsAreIndependentOfRowAndStaticOperands) {
   using Scope = LambScalar::BindingScope;
   const LambScalar stage{{{kInput, 0}, {kNull}, {kCoalesce, 0, 1}}};
   auto probe = stage;
+  probe.code.push_back(LambScalar::Inst::MakeDerived(
+      LambScalar::DerivedKind::kInSetDesc, 0, 0, ValueType::kInt64));
   probe.code.emplace_back(kInSet, 2, 0);
-  probe.num_frame_slots = 1;
+  probe.SyncSlotCounts();
 
   ASSERT_TRUE(stage.Valid());
   EXPECT_EQ(stage.code[0].Binding(), Scope::kRow);
@@ -6461,8 +6464,14 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   const LambScalar text_like{
       {{kInput, 0, 0, {}, ValueType::kVarChar},
        {kFrameSlot, 0, 0, {}, ValueType::kVarChar},
+       LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kLikeDesc, 0, 0,
+                                     ValueType::kVarChar),
        {kBinary, 0, 1, BinaryOperation::kLike, ValueType::kInt64}}};
-  const LambScalar in_set{{{kInput, 0}, {kInSet, 0, 0}}};
+  const LambScalar in_set{
+      {{kInput, 0},
+       LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0, 0,
+                                     ValueType::kInt64),
+       {kInSet, 0, 0}}};
   const LambScalar cast_int{{{kInput, 0, 0, {}, ValueType::kVarChar},
                              {kCast, 0, 0, {}, ValueType::kInt64}}};
   const LambScalar len_upper{
@@ -6524,8 +6533,8 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   };
 
   check_decl("memcmp", "i32 @memcmp(", true);
-  check_decl("TinylambBindLike", "i64 @TinylambBindLike(", true);
-  check_decl("TinylambBindIn", "ptr @TinylambBindIn(", true);
+  EXPECT_EQ(all_pre.find("@TinylambBindLike"), std::string::npos);
+  EXPECT_EQ(all_pre.find("@TinylambBindIn"), std::string::npos);
   check_decl("TinylambProbeIn", "i64 @TinylambProbeIn(", true);
   check_decl("TinylambCompareText", "i64 @TinylambCompareText(", true);
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
@@ -10473,6 +10482,369 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
       ++count;
     }
     EXPECT_EQ(count, 2U);  // 1 in dense loop + 1 in selected loop
+  }
+}
+
+TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
+  using enum LambScalar::Kind;
+  using Inst = LambScalar::Inst;
+  using DK = LambScalar::DerivedKind;
+  using MaskOp = LambScalar::MaskOp;
+  using Op = BinaryOperation;
+  using UO = UnaryOperation;
+  using VT = ValueType;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+
+  // Validation: kInSet requires matching kInSetDesc; bad domain/kind/mask/
+  // conflicting derived slot/root/value-use/unused multi-root are rejected.
+  EXPECT_FALSE((LambScalar{{{kInput, 0}, {kInSet, 0, 0}}}).Valid());
+  EXPECT_FALSE((LambScalar{{{kInput, 0},
+                            Inst::MakeDerived(DK::kInSetDesc, 0, 0, VT::kDate),
+                            {kInSet, 0, 0}}})
+                   .Valid());
+  EXPECT_FALSE((LambScalar{{{kInput, 0, 0, {}, VT::kBytes},
+                            {kFrameSlot, 0, 0, {}, VT::kBytes},
+                            Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kBytes),
+                            {kBinary, 0, 1, Op::kEquals}}})
+                   .Valid());
+  EXPECT_FALSE(
+      (LambScalar{{{kInput, 0},
+                   Inst::MakeDerived(DK::kSliceHeader8, 0, 0, VT::kInt64),
+                   {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull}}})
+          .Valid());
+  EXPECT_FALSE(
+      (LambScalar{{Inst::MakeDerived(DK::kInSetDesc, 0, 0, VT::kInt64)}})
+          .Valid());
+  EXPECT_FALSE((LambScalar{{Inst::MakeDerived(DK::kInSetDesc, 0, 0, VT::kInt64),
+                            {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull}}})
+                   .Valid());
+  {
+    // Conflicting descriptors sharing derived_slot 0.
+    const LambScalar conflict{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+         Inst::MakeDerived(DK::kSliceHeader8, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, Op::kLike}}};
+    EXPECT_FALSE(conflict.Valid());
+  }
+  {
+    // Non-root mask on kDerivedFrame is rejected.
+    const LambScalar masked_d{
+        {{kInput, 0},
+         {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},
+         Inst::MakeMask(MaskOp::kIsTrue, 1),
+         Inst::MakeDerived(DK::kInSetDesc, 0, 0, VT::kInt64),
+         {kInSet, 0, 0}},
+        {},
+        {0, 0, 0, 3, 0}};
+    EXPECT_FALSE(masked_d.Valid());
+  }
+  {
+    // Unused kDerivedFrame in a multi-root DAG is rejected.
+    const LambScalar dead_d{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, Op::kEquals},
+         {kBinary, 0, 1, Op::kNotEquals}},
+        {3, 4}};
+    EXPECT_FALSE(dead_d.Valid());
+  }
+
+  auto make_derived_text_frame = [](std::string_view text,
+                                    uint32_t num_derived = 1) {
+    const size_t header =
+        1U + static_cast<size_t>(num_derived) * LambScalar::kDerivedSlotWords;
+    const size_t body_words = 1U + (text.size() + 7U) / 8U;
+    std::vector<int64_t> frame(header + body_words, 0);
+    frame[0] = static_cast<int64_t>(header);
+    frame[header] = static_cast<int64_t>(text.size());
+    if (!text.empty())
+      std::memcpy(frame.data() + header + 1, text.data(), text.size());
+    return frame;
+  };
+
+  // PopulateLambDerivedFrame bounds checks + deferred err_tag encoding.
+  const LambScalar like_prog{
+      {{kInput, 0, 0, {}, VT::kVarChar},
+       {kFrameSlot, 0, 0, {}, VT::kVarChar},
+       Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+       {kBinary, 0, 1, Op::kLike}}};
+  ASSERT_TRUE(like_prog.Valid());
+  EXPECT_EQ(like_prog.FrameHeaderWords(), 3U);
+  EXPECT_TRUE(like_prog.Analyze()[2].IsLive());
+  {
+    std::array<int64_t, 2> too_short{};
+    EXPECT_FALSE(PopulateLambDerivedFrame(like_prog, too_short));
+    auto bad_off = make_derived_text_frame("abc%");
+    bad_off[0] = 999;
+    EXPECT_FALSE(PopulateLambDerivedFrame(like_prog, bad_off));
+    auto pfx = make_derived_text_frame("abc%");
+    ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, pfx));
+    EXPECT_EQ(pfx[1], 3);
+    EXPECT_EQ(pfx[2], LambScalar::kDerivedErrOk);
+    auto bad_pat = make_derived_text_frame("abc\\");
+    ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, bad_pat));
+    EXPECT_EQ(std::bit_cast<uint64_t>(bad_pat[1]), UINT64_MAX);
+    EXPECT_EQ(bad_pat[2], LambScalar::kDerivedErrSql);
+  }
+
+  // Guarded LIKE 'abc\' under kAndRight and ISERROR(col LIKE 'abc\').
+  const LambScalar guarded_like{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},
+       {kInput, 1, 0, {}, VT::kVarChar},
+       {kFrameSlot, 0, 0, {}, VT::kVarChar},
+       Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+       Inst::MakeMask(MaskOp::kAndRight, 1),
+       {kBinary, 2, 3, Op::kLike},
+       {kBinary, 1, 6, Op::kAnd}},
+      {},
+      {0, 0, 0, 0, 0, 0, 6, 0}};
+  const LambScalar like_iserr{
+      {{kInput, 0, 0, {}, VT::kVarChar},
+       {kFrameSlot, 0, 0, {}, VT::kVarChar},
+       Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+       {kBinary, 0, 1, Op::kLike},
+       {kIsError, 3}}};
+  ASSERT_TRUE(guarded_like.Valid());
+  ASSERT_TRUE(like_iserr.Valid());
+
+  // Guarded kInSet under kOrRight + ISERROR(x IN (...)) proving deferred
+  // kDerivedErrReplay is NOT swallowed by ISERROR.
+  const LambScalar guarded_in{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},
+       {kInput, 1},
+       Inst::MakeDerived(DK::kInSetDesc, 0, 0, VT::kInt64),
+       Inst::MakeMask(MaskOp::kOrRight, 1),
+       {kInSet, 2, 0},
+       {kBinary, 1, 5, Op::kOr}},
+      {},
+      {0, 0, 0, 0, 0, 5, 0}};
+  const LambScalar in_iserr{
+      {{kInput, 0},
+       Inst::MakeDerived(DK::kInSetDesc, 0, 0, VT::kInt64),
+       {kInSet, 0, 0},
+       {kIsError, 2}}};
+  ASSERT_TRUE(guarded_in.Valid());
+  ASSERT_TRUE(in_iserr.Valid());
+  EXPECT_FALSE(in_iserr.CanSinkErrors());
+
+  // kSliceHeader8 for col == lit and col < lit.
+  const LambScalar slice_eq{
+      {{kInput, 0, 0, {}, VT::kVarChar},
+       {kFrameSlot, 0, 0, {}, VT::kVarChar},
+       Inst::MakeDerived(DK::kSliceHeader8, 0, 0, VT::kVarChar),
+       {kBinary, 0, 1, Op::kEquals}}};
+  const LambScalar slice_lt{
+      {{kInput, 0, 0, {}, VT::kVarChar},
+       {kFrameSlot, 0, 0, {}, VT::kVarChar},
+       Inst::MakeDerived(DK::kSliceHeader8, 0, 0, VT::kVarChar),
+       {kBinary, 0, 1, Op::kLessThan}}};
+  ASSERT_TRUE(slice_eq.Valid());
+  ASSERT_TRUE(slice_lt.Valid());
+
+  if (!JitInt64Kernels::Available()) return;
+
+  // IR check: kSliceHeader8 routes col == lit and col < lit through
+  // EmitStringSliceComparison with 0 inttoptr and 0 BindLike/BindIn.
+  {
+    IrDumpCapture dump;
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_eq));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_lt));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 2U);
+    bool saw_eq_head = false;
+    bool saw_ord_pfx = false;
+    for (const auto& ir : pres) {
+      ExpectCommonIrInvariants(ir, "slice_hdr.pre");
+      if (ir.find("slice.eq.head") != std::string::npos) saw_eq_head = true;
+      if (ir.find("slice.ord.pfx") != std::string::npos) saw_ord_pfx = true;
+    }
+    EXPECT_TRUE(saw_eq_head);
+    EXPECT_TRUE(saw_ord_pfx);
+  }
+
+  // Cache-key isolation on num_derived.
+  {
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_eq));
+    auto wider = slice_eq;
+    wider.num_derived = 2;
+    EXPECT_FALSE(JitInt64Kernels::LookupStage(wider));
+  }
+
+  auto in_expr = std::make_shared<InExpression>(
+      ColumnValueExp("x"),
+      std::vector<Expression>{ConstantValueExp(Value(int64_t{10})),
+                              ConstantValueExp(Value(int64_t{20})),
+                              ConstantValueExp(Value(int64_t{30})),
+                              ConstantValueExp(Value(int64_t{40})),
+                              ConstantValueExp(Value(int64_t{50}))});
+  const std::string long_lit = "prefix_shared_long_literal_value_42";
+  const std::string long_lt = "prefix_shared_long_literal_value_41";
+  const std::string long_gt = "prefix_shared_long_literal_value_43";
+  // Populate then COPY into a separate buffer and poison the original to prove
+  // >12B kSliceHeader8 is strictly copy-relocatable.
+  std::vector<int64_t> relocated_long;
+  {
+    auto orig = make_derived_text_frame(long_lit);
+    ASSERT_TRUE(PopulateLambDerivedFrame(slice_eq, orig));
+    relocated_long = orig;
+    std::fill(orig.begin(), orig.end(), 0);
+  }
+  auto short_frame = make_derived_text_frame("alpha");
+  ASSERT_TRUE(PopulateLambDerivedFrame(slice_eq, short_frame));
+  auto bad_like_frame = make_derived_text_frame("abc\\");
+  ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, bad_like_frame));
+  auto pfx_like_frame = make_derived_text_frame("ab%");
+  ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, pfx_like_frame));
+  auto exact_like_frame = make_derived_text_frame("abcdef");
+  ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, exact_like_frame));
+
+  std::array<int64_t, 3> bad_in_frame{0, 0, 0};  // nullptr InExpression*
+  ASSERT_TRUE(PopulateLambDerivedFrame(guarded_in, bad_in_frame));
+  EXPECT_EQ(bad_in_frame[2], LambScalar::kDerivedErrReplay);
+
+  std::array<int64_t, 3> ok_in_frame{std::bit_cast<int64_t>(in_expr.get()), 0,
+                                     0};
+  ASSERT_TRUE(PopulateLambDerivedFrame(guarded_in, ok_in_frame));
+  if (!InExpression::FastInDisabled()) {
+    EXPECT_EQ(ok_in_frame[2], LambScalar::kDerivedErrOk);
+  }
+
+  for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    const ScopedTier force(tier);
+
+    // LIKE: exact, prefix, empty batch, NULL lane, unselected branch, active
+    // error, and ISERROR catch.
+    auto kl = JitInt64Kernels::CompileStage(like_prog);
+    auto kgl = JitInt64Kernels::CompileStage(guarded_like);
+    auto kle = JitInt64Kernels::CompileStage(like_iserr);
+    ASSERT_TRUE(kl && kgl && kle);
+    const StringSlice hay = StringSlice::MakeInline("abcdef");
+    const uint64_t bit0 = 1ULL;
+    const LambScalar::Input h_in{&hay, nullptr};
+    const LambScalar::Input h_null{&hay, &bit0};
+    int64_t out[3]{};
+    uint8_t nulls[3]{};
+    EXPECT_EQ(
+        kl->RunStage(&h_in, bad_like_frame.data(), nullptr, 0, out, nulls), 0U);
+    ASSERT_EQ(
+        kl->RunStage(&h_null, bad_like_frame.data(), nullptr, 1, out, nulls),
+        1U);
+    EXPECT_EQ(nulls[0], 1U);
+    EXPECT_EQ(
+        kl->RunStage(&h_in, bad_like_frame.data(), nullptr, 1, out, nulls),
+        UINT64_MAX);
+    ASSERT_EQ(
+        kle->RunStage(&h_in, bad_like_frame.data(), nullptr, 1, out, nulls),
+        1U);
+    EXPECT_EQ(out[0], 1);
+    ASSERT_EQ(
+        kl->RunStage(&h_in, pfx_like_frame.data(), nullptr, 1, out, nulls), 1U);
+    EXPECT_EQ(out[0], 1);
+    ASSERT_EQ(
+        kl->RunStage(&h_in, exact_like_frame.data(), nullptr, 1, out, nulls),
+        1U);
+    EXPECT_EQ(out[0], 1);
+    const int64_t zero = 0, one = 1;
+    const LambScalar::Input gl_skip[] = {{&zero, nullptr}, {&hay, nullptr}};
+    const LambScalar::Input gl_run[] = {{&one, nullptr}, {&hay, nullptr}};
+    ASSERT_EQ(
+        kgl->RunStage(gl_skip, bad_like_frame.data(), nullptr, 1, out, nulls),
+        1U);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(
+        kgl->RunStage(gl_run, bad_like_frame.data(), nullptr, 1, out, nulls),
+        UINT64_MAX);
+
+    // kInSet: deferred replay skipped on empty/NULL/unselected OR branch,
+    // triggered (and NOT caught by ISERROR) on active non-NULL lane.
+    auto kgi = JitInt64Kernels::CompileStage(guarded_in);
+    auto kie = JitInt64Kernels::CompileStage(in_iserr);
+    ASSERT_TRUE(kgi && kie);
+    const int64_t probe = 20;
+    const LambScalar::Input gi_skip[] = {{&one, nullptr}, {&probe, nullptr}};
+    const LambScalar::Input gi_run[] = {{&zero, nullptr}, {&probe, nullptr}};
+    const LambScalar::Input p_in{&probe, nullptr};
+    const LambScalar::Input p_null{&probe, &bit0};
+    EXPECT_EQ(
+        kgi->RunStage(gi_run, bad_in_frame.data(), nullptr, 0, out, nulls), 0U);
+    ASSERT_EQ(
+        kgi->RunStage(gi_skip, bad_in_frame.data(), nullptr, 1, out, nulls),
+        1U);
+    EXPECT_EQ(out[0], 1);
+    ASSERT_EQ(
+        kie->RunStage(&p_null, bad_in_frame.data(), nullptr, 1, out, nulls),
+        1U);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(
+        kgi->RunStage(gi_run, bad_in_frame.data(), nullptr, 1, out, nulls),
+        UINT64_MAX);
+    EXPECT_EQ(kie->RunStage(&p_in, bad_in_frame.data(), nullptr, 1, out, nulls),
+              UINT64_MAX);
+    if (ok_in_frame[2] == LambScalar::kDerivedErrOk) {
+      ASSERT_EQ(
+          kgi->RunStage(gi_run, ok_in_frame.data(), nullptr, 1, out, nulls),
+          1U);
+      EXPECT_EQ(out[0], 1);
+      const int64_t miss = 25;
+      const LambScalar::Input gi_miss[] = {{&zero, nullptr}, {&miss, nullptr}};
+      ASSERT_EQ(
+          kgi->RunStage(gi_miss, ok_in_frame.data(), nullptr, 1, out, nulls),
+          1U);
+      EXPECT_EQ(out[0], 0);
+    }
+
+    // kSliceHeader8: relocated >12B and inline <=12B.
+    auto keq = JitInt64Kernels::CompileStage(slice_eq);
+    auto klt = JitInt64Kernels::CompileStage(slice_lt);
+    ASSERT_TRUE(keq && klt);
+    const StringSlice long_rows[] = {
+        StringSlice::MakePointer(long_lt.data(),
+                                 static_cast<uint32_t>(long_lt.size())),
+        StringSlice::MakePointer(long_lit.data(),
+                                 static_cast<uint32_t>(long_lit.size())),
+        StringSlice::MakePointer(long_gt.data(),
+                                 static_cast<uint32_t>(long_gt.size()))};
+    const LambScalar::Input lr_in{long_rows, nullptr};
+    ASSERT_EQ(
+        keq->RunStage(&lr_in, relocated_long.data(), nullptr, 3, out, nulls),
+        3U);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(out[1], 1);
+    EXPECT_EQ(out[2], 0);
+    ASSERT_EQ(
+        klt->RunStage(&lr_in, relocated_long.data(), nullptr, 3, out, nulls),
+        3U);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[1], 0);
+    EXPECT_EQ(out[2], 0);
+
+    const StringSlice short_rows[] = {StringSlice::MakeInline("alph"),
+                                      StringSlice::MakeInline("alpha"),
+                                      StringSlice::MakeInline("beta")};
+    const LambScalar::Input sr_in{short_rows, nullptr};
+    ASSERT_EQ(keq->RunStage(&sr_in, short_frame.data(), nullptr, 3, out, nulls),
+              3U);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(out[1], 1);
+    EXPECT_EQ(out[2], 0);
+
+    // Tier D overlap check covers the derived region [num_frame_slots, +2*D).
+    if (tier == Tier::kTierD) {
+      const uint64_t before = jit_detail::TotalJitOverlapViolationsForTest();
+      auto overlap_frame = short_frame;
+      EXPECT_EQ(keq->RunStage(&sr_in, overlap_frame.data(), nullptr, 1,
+                              overlap_frame.data() + 2, nulls),
+                UINT64_MAX);
+      EXPECT_GT(jit_detail::TotalJitOverlapViolationsForTest(), before);
+    }
   }
 }
 

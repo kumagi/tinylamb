@@ -69,6 +69,7 @@ struct LambScalar {
     kInput,
     kFrameSlot,
     kImm,
+    kDerivedFrame,
     kMask,
     kBinary,
     kNull,
@@ -102,6 +103,23 @@ struct LambScalar {
   };
   static constexpr uint8_t kMaskOpCount = 7;
   static constexpr uint32_t kRootMask = 0;
+  // Query-bound derived descriptors computed once per frame bind by
+  // PopulateLambDerivedFrame() and stored in 2 consecutive int64_t words at
+  // literals[num_frame_slots + kDerivedSlotWords * derived_slot] (C8).
+  // Stored in Inst::unary when kind == kDerivedFrame; lhs = derived_slot,
+  // rhs = source_frame_slot, type = source domain.
+  enum class DerivedKind : uint8_t {
+    kLikeDesc = 0,      // w0 = exact/prefix len or UINT64_MAX, w1 = err_tag
+    kInSetDesc = 1,     // w0 = const CompiledInConstantSet*, w1 = err_tag
+    kSliceHeader8 = 2,  // len<=12: 16B StringSlice; else {len,pfx4}, body_off
+  };
+  static constexpr uint8_t kDerivedKindCount = 3;
+  static constexpr uint32_t kDerivedSlotWords = 2;
+  // Deferred err_tag values in word 1 of kLikeDesc / kInSetDesc; checked only
+  // on active non-NULL lanes so empty batches and skipped arms never fail.
+  static constexpr int64_t kDerivedErrOk = 0;
+  static constexpr int64_t kDerivedErrSql = 1;
+  static constexpr int64_t kDerivedErrReplay = 2;
   // G1 for direct sources only. A binding describes the lifetime of the
   // external operand, not permission to move or omit the instruction.
   // In particular IN reads a query-bound set even for a row-varying probe.
@@ -145,9 +163,21 @@ struct LambScalar {
     [[nodiscard]] constexpr MaskOp GetMaskOp() const noexcept {
       return static_cast<MaskOp>(static_cast<uint8_t>(op));
     }
+    [[nodiscard]] static constexpr Inst MakeDerived(DerivedKind dk,
+                                                    uint32_t derived_slot,
+                                                    uint32_t source_frame_slot,
+                                                    ValueType domain) noexcept {
+      return Inst(Kind::kDerivedFrame, derived_slot, source_frame_slot,
+                  BinaryOperation{}, domain,
+                  static_cast<UnaryOperation>(static_cast<uint8_t>(dk)));
+    }
+    [[nodiscard]] constexpr DerivedKind GetDerivedKind() const noexcept {
+      return static_cast<DerivedKind>(static_cast<uint8_t>(unary));
+    }
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
-      if (kind == Kind::kFrameSlot || kind == Kind::kInSet)
+      if (kind == Kind::kFrameSlot || kind == Kind::kInSet ||
+          kind == Kind::kDerivedFrame)
         return BindingScope::kQuery;
       return BindingScope::kStatic;  // No external operand of its own.
     }
@@ -364,7 +394,9 @@ struct LambScalar {
   void ForEachOperand(uint32_t id, Visit&& visit) const {
     using enum Kind;
     const auto& op = code[id];
-    if (op.kind == kInput || IsLiteralLeaf(op.kind) || op.kind == kNull) return;
+    if (op.kind == kInput || IsLiteralLeaf(op.kind) || op.kind == kNull ||
+        op.kind == kDerivedFrame)
+      return;
     visit(op.lhs, Mask::kAll);
     if (op.kind == kSelect) {
       visit(SelectThen(id), Mask::kThen);
@@ -382,6 +414,30 @@ struct LambScalar {
       for (uint8_t k = 1; k < op.arity; ++k)
         visit(CallArg(id, k), k == 1 ? Mask::kAfterLeft : Mask::kAfterBoth);
     }
+  }
+
+  // Visits (DerivedKind, source_frame_slot) pairs that instruction `id` may
+  // consume from a kDerivedFrame descriptor (kInSetDesc is mandatory;
+  // kLikeDesc and kSliceHeader8 are optional accelerators).
+  template <class Visit>
+  void ForEachDerivedUse(uint32_t id, Visit&& visit) const {
+    const auto& op = code[id];
+    if (op.kind == Kind::kInSet) {
+      visit(DerivedKind::kInSetDesc, op.rhs);
+    } else if (op.kind == Kind::kBinary && IsLike(op.op) &&
+               code[op.rhs].kind == Kind::kFrameSlot) {
+      visit(DerivedKind::kLikeDesc, code[op.rhs].lhs);
+    } else if ((op.kind == Kind::kBinary || op.kind == Kind::kNullIf) &&
+               SliceInput(code[op.lhs].type) && !IsLike(op.op)) {
+      if (code[op.lhs].kind == Kind::kFrameSlot)
+        visit(DerivedKind::kSliceHeader8, code[op.lhs].lhs);
+      if (code[op.rhs].kind == Kind::kFrameSlot)
+        visit(DerivedKind::kSliceHeader8, code[op.rhs].lhs);
+    }
+  }
+  [[nodiscard]] static constexpr uint64_t DerivedUseKey(
+      DerivedKind dk, uint32_t source_frame_slot) noexcept {
+    return (static_cast<uint64_t>(dk) << 32U) | source_frame_slot;
   }
 
   // Returns true iff EmitStage lowers kCallBuiltin `id` inline without calling
@@ -444,6 +500,7 @@ struct LambScalar {
       case kInput:
       case kFrameSlot:
       case kImm:
+      case kDerivedFrame:
       case kNull:
       case kMask:
       case kEmptyIn:
@@ -532,6 +589,9 @@ struct LambScalar {
         return inst.type == ValueType::kNumeric || needs_slice_desc;
       case kImm:
         return needs_slice_desc;
+      case kInSet:
+        // Deferred kDerivedErrReplay requests uncatchable sequential replay.
+        return true;
       case kCast:
       case kSafeCast:
       case kPromoteNumeric:
@@ -680,6 +740,24 @@ struct LambScalar {
         }
       });
     }
+    if (num_derived > 0) {
+      std::vector<uint64_t> used;
+      for (uint32_t id = 0; id < n; ++id) {
+        if (!meta[id].IsLive()) continue;
+        ForEachDerivedUse(id, [&](DerivedKind dk, uint32_t src) {
+          used.push_back(DerivedUseKey(dk, src));
+        });
+      }
+      std::sort(used.begin(), used.end());
+      for (uint32_t id = 0; id < n; ++id) {
+        if (code[id].kind == kDerivedFrame &&
+            std::binary_search(
+                used.begin(), used.end(),
+                DerivedUseKey(code[id].GetDerivedKind(), code[id].rhs))) {
+          meta[id].flags |= InstMeta::kIsLive;
+        }
+      }
+    }
     // Single forward pass: G1 value_scope vs safe_scope and error/fatal flags.
     auto join_tag = [](FreqScopeTag a, FreqScopeTag b) noexcept {
       return FreqScope::Join(FreqScope{a}, FreqScope{b}).tag;
@@ -818,6 +896,7 @@ struct LambScalar {
   // trigger unbounded descriptor-table allocations during compilation.
   static constexpr uint32_t kMaxInputSlots = 65536;
   static constexpr uint32_t kMaxFrameSlots = 1U << 20;
+  static constexpr uint32_t kMaxDerivedSlots = 1U << 20;
 
   LambScalar() = default;
   LambScalar(std::vector<Inst> ops, std::vector<uint32_t> roots = {},
@@ -830,15 +909,22 @@ struct LambScalar {
         imm_words(std::move(imms)) {
     SyncSlotCounts();
   }
-  // Sets num_inputs and num_frame_slots to cover the highest referenced
-  // ordinal. UINT32_MAX is intentionally left uncovered so Valid() rejects it.
+  // Sets num_inputs, num_frame_slots, and num_derived to cover the highest
+  // referenced ordinal. UINT32_MAX is intentionally left uncovered so Valid()
+  // rejects it.
   void SyncSlotCounts() noexcept {
     num_inputs = 0;
     num_frame_slots = 0;
+    num_derived = 0;
     for (const auto& inst : code) {
       if (inst.Binding() == BindingScope::kRow) {
         if (inst.lhs < UINT32_MAX)
           num_inputs = std::max(num_inputs, inst.lhs + 1);
+      } else if (inst.kind == Kind::kDerivedFrame) {
+        if (inst.lhs < UINT32_MAX)
+          num_derived = std::max(num_derived, inst.lhs + 1);
+        if (inst.rhs < UINT32_MAX)
+          num_frame_slots = std::max(num_frame_slots, inst.rhs + 1);
       } else if (inst.Binding() == BindingScope::kQuery) {
         const uint32_t slot = inst.kind == Kind::kInSet ? inst.rhs : inst.lhs;
         if (slot < UINT32_MAX)
@@ -867,6 +953,14 @@ struct LambScalar {
   // leave slots unused as long as every reference is strictly below the bound.
   uint32_t num_inputs{};
   uint32_t num_frame_slots{};
+  uint32_t num_derived{};
+  [[nodiscard]] size_t DerivedWordOffset(uint32_t derived_slot) const noexcept {
+    return static_cast<size_t>(num_frame_slots) +
+           static_cast<size_t>(derived_slot) * kDerivedSlotWords;
+  }
+  [[nodiscard]] size_t FrameHeaderWords() const noexcept {
+    return DerivedWordOffset(num_derived);
+  }
   [[nodiscard]] uint32_t MaskOf(size_t id) const noexcept {
     return masks.empty() ? kRootMask : masks[id];
   }
@@ -912,8 +1006,11 @@ struct LambScalar {
   }
   // Fused filters and maps consume the same lane. Borrowed results must
   // remain live until publication in either execution mode.
+  [[nodiscard]] static bool IsValueKind(Kind kind) noexcept {
+    return kind != Kind::kMask && kind != Kind::kDerivedFrame;
+  }
   [[nodiscard]] static bool DagValue(const Inst& inst) noexcept {
-    return inst.kind != Kind::kMask && ScalarType(inst.type);
+    return IsValueKind(inst.kind) && ScalarType(inst.type);
   }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
@@ -1331,7 +1428,8 @@ struct LambScalar {
     uint32_t id = 0;
     if (code.empty() || code.size() >= UINT32_MAX ||
         extra_operands.size() > UINT32_MAX || imm_words.size() > UINT32_MAX ||
-        num_inputs > kMaxInputSlots || num_frame_slots > kMaxFrameSlots)
+        num_inputs > kMaxInputSlots || num_frame_slots > kMaxFrameSlots ||
+        num_derived > kMaxDerivedSlots)
       return false;
     if (!masks.empty() && masks.size() != code.size()) return false;
     // Track per-slot (type, predicate_result) for kInput and (kind, type) for
@@ -1359,8 +1457,11 @@ struct LambScalar {
       big[big_count++] = {slot, tag};
       return true;
     };
+    std::unique_ptr<std::pair<uint32_t, uint64_t>[]> derived_slots;
+    size_t derived_count = 0;
+    bool has_in_set = false;
     auto is_val = [&](uint32_t u) noexcept {
-      return u < id && code[u].kind != Kind::kMask;
+      return u < id && IsValueKind(code[u].kind);
     };
     for (const auto& inst : code) {
       if (const uint32_t m = MaskOf(id);
@@ -1373,12 +1474,40 @@ struct LambScalar {
         case BindingScope::kStatic:
           break;
         case BindingScope::kQuery: {
+          if (inst.kind == Kind::kDerivedFrame) {
+            const auto raw_dk = static_cast<uint8_t>(inst.unary);
+            if (raw_dk >= kDerivedKindCount || inst.lhs >= num_derived ||
+                static_cast<uint8_t>(inst.type) >= kValueTypeCount)
+              return false;
+            const auto dk = inst.GetDerivedKind();
+            const auto tag = static_cast<uint8_t>(
+                (dk == DerivedKind::kInSetDesc ? 0x80U : 0U) |
+                (static_cast<uint8_t>(inst.type) + 1U));
+            if (!record_slot(inst.rhs, tag, num_frame_slots, small_frame,
+                             big_frame, big_frame_count))
+              return false;
+            if (!derived_slots) {
+              derived_slots.reset(new (
+                  std::nothrow) std::pair<uint32_t, uint64_t>[code.size()]);
+              if (!derived_slots) return false;
+            }
+            const uint64_t sig = (static_cast<uint64_t>(raw_dk) << 40U) |
+                                 (static_cast<uint64_t>(inst.type) << 32U) |
+                                 inst.rhs;
+            derived_slots[derived_count++] = {inst.lhs, sig};
+            break;
+          }
           const bool is_in = inst.kind == Kind::kInSet;
           const uint32_t slot = is_in ? inst.rhs : inst.lhs;
-          if (!is_in && static_cast<uint8_t>(inst.type) >= kValueTypeCount)
-            return false;
+          ValueType slot_type = inst.type;
+          if (is_in) {
+            if (!is_val(inst.lhs)) return false;
+            slot_type = code[inst.lhs].type;
+            has_in_set = true;
+          }
+          if (static_cast<uint8_t>(slot_type) >= kValueTypeCount) return false;
           const auto tag = static_cast<uint8_t>(
-              is_in ? 0x80U : (static_cast<uint8_t>(inst.type) + 1U));
+              (is_in ? 0x80U : 0U) | (static_cast<uint8_t>(slot_type) + 1U));
           if (!record_slot(slot, tag, num_frame_slots, small_frame, big_frame,
                            big_frame_count))
             return false;
@@ -1395,7 +1524,8 @@ struct LambScalar {
           break;
         }
       }
-      if (inst.kind != Kind::kUnary && inst.unary != UnaryOperation{})
+      if (inst.kind != Kind::kUnary && inst.kind != Kind::kDerivedFrame &&
+          inst.unary != UnaryOperation{})
         return false;
       if (inst.kind != Kind::kCallBuiltin &&
           (inst.arity || inst.builtin != ScalarFunctionId::kUnknown))
@@ -1410,6 +1540,25 @@ struct LambScalar {
             inst.kind != Kind::kNullIfError)))
         return false;
       switch (inst.kind) {
+        case Kind::kDerivedFrame: {
+          if (MaskOf(id) != kRootMask || inst.op != BinaryOperation{})
+            return false;
+          switch (inst.GetDerivedKind()) {
+            case DerivedKind::kLikeDesc:
+              if (inst.type != ValueType::kVarChar) return false;
+              break;
+            case DerivedKind::kInSetDesc:
+              if (inst.type != ValueType::kInt64 &&
+                  inst.type != ValueType::kDate &&
+                  inst.type != ValueType::kVarChar)
+                return false;
+              break;
+            case DerivedKind::kSliceHeader8:
+              if (!SliceInput(inst.type)) return false;
+              break;
+          }
+          break;
+        }
         case Kind::kMask: {
           const auto raw_op = static_cast<uint8_t>(inst.op);
           if (raw_op >= kMaskOpCount || inst.rhs != 0 ||
@@ -1595,6 +1744,33 @@ struct LambScalar {
     if (!consistent(big_in.get(), big_in_count) ||
         !consistent(big_frame.get(), big_frame_count))
       return false;
+    if (derived_count > 1) {
+      std::sort(derived_slots.get(), derived_slots.get() + derived_count);
+      for (size_t i = 1; i < derived_count; ++i)
+        if (derived_slots[i].first == derived_slots[i - 1].first &&
+            derived_slots[i].second != derived_slots[i - 1].second)
+          return false;
+    }
+    if (has_in_set) {
+      if (derived_count == 0) return false;
+      std::unique_ptr<uint32_t[]> in_descs(new (std::nothrow)
+                                               uint32_t[derived_count]);
+      if (!in_descs) return false;
+      size_t in_count = 0;
+      for (const auto& inst : code) {
+        if (inst.kind == Kind::kDerivedFrame &&
+            inst.GetDerivedKind() == DerivedKind::kInSetDesc)
+          in_descs[in_count++] = inst.rhs;
+      }
+      if (in_count == 0) return false;
+      std::sort(in_descs.get(), in_descs.get() + in_count);
+      for (const auto& inst : code) {
+        if (inst.kind == Kind::kInSet &&
+            !std::binary_search(in_descs.get(), in_descs.get() + in_count,
+                                inst.rhs))
+          return false;
+      }
+    }
     // Mask dominance: every operand definition must dominate the required use
     // mask of its edge (either the user's mask or its single-edge refinement).
     if (!masks.empty()) {
@@ -1623,6 +1799,7 @@ struct LambScalar {
           case kInput:
           case kFrameSlot:
           case kImm:
+          case kDerivedFrame:
           case kNull:
             break;
           case kSelect:
@@ -1690,18 +1867,18 @@ struct LambScalar {
     if (!live) return false;
     if (!outputs.empty()) {
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
-          code.back().kind == Kind::kMask)
+          !IsValueKind(code.back().kind))
         return false;
       for (auto root : outputs) {
         // Passthrough slice columns are gathered directly from the input.
-        if (root >= code.size() || code[root].kind == Kind::kMask ||
+        if (root >= code.size() || !IsValueKind(code[root].kind) ||
             MaskOf(root) != kRootMask ||
             (code[root].kind == Kind::kInput && SliceInput(code[root].type)))
           return false;
         live[root] = true;
       }
     } else {
-      if (code.back().kind == Kind::kMask ||
+      if (!IsValueKind(code.back().kind) ||
           MaskOf(code.size() - 1) != kRootMask)
         return false;
       if (code.back().kind == Kind::kInput || ConstantLeaf(code.back()))
@@ -1709,6 +1886,7 @@ struct LambScalar {
       live[code.size() - 1] = true;
     }
     for (size_t i = code.size(); i-- > 0;) {
+      if (code[i].kind == Kind::kDerivedFrame) continue;
       if (!live[i]) {
         if (!outputs.empty()) return false;
         if (InstMayError(i) || InstHasFatal(i, MaterializeLiteral(i)))
@@ -1718,6 +1896,26 @@ struct LambScalar {
       if (const uint32_t m = MaskOf(i); m != kRootMask) live[m - 1] = true;
       ForEachOperand(static_cast<uint32_t>(i),
                      [&](uint32_t child, Mask) { live[child] = true; });
+    }
+    if (!outputs.empty() && derived_count > 0) {
+      // Every kDerivedFrame in a multi-root DAG must serve a live consumer.
+      std::unique_ptr<uint64_t[]> used(new (std::nothrow)
+                                           uint64_t[code.size() * 2]);
+      if (!used) return false;
+      size_t used_count = 0;
+      for (uint32_t i = 0; i < code.size(); ++i) {
+        if (!live[i]) continue;
+        ForEachDerivedUse(i, [&](DerivedKind dk, uint32_t src) {
+          used[used_count++] = DerivedUseKey(dk, src);
+        });
+      }
+      std::sort(used.get(), used.get() + used_count);
+      for (const auto& inst : code) {
+        if (inst.kind == Kind::kDerivedFrame &&
+            !std::binary_search(used.get(), used.get() + used_count,
+                                DerivedUseKey(inst.GetDerivedKind(), inst.rhs)))
+          return false;
+      }
     }
     return true;
   }

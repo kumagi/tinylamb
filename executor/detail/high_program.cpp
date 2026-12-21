@@ -56,8 +56,13 @@ std::optional<LambFilterStage> LambFilterStage::Match(
 namespace {
 using TextSlots = std::vector<std::pair<size_t, std::string_view>>;
 using DecimalSlots = std::vector<std::pair<size_t, Numeric128>>;
-void PackLiteralBodies(std::vector<int64_t>& literals, const TextSlots& text,
-                       const DecimalSlots& decimals) {
+void PackLiteralBodies(std::vector<int64_t>& literals, uint32_t num_derived,
+                       const TextSlots& text, const DecimalSlots& decimals) {
+  if (num_derived > 0) {
+    literals.resize(literals.size() + static_cast<size_t>(num_derived) *
+                                          LambScalar::kDerivedSlotWords,
+                    0);
+  }
   for (const auto& [slot, bytes] : text) {
     literals[slot] = static_cast<int64_t>(literals.size());
     literals.push_back(static_cast<int64_t>(bytes.size()));
@@ -96,7 +101,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     bool err = false;
     using enum LambScalar::Kind;
     if (inst.kind == kIsError || inst.kind == kNullIfError ||
-        inst.kind == kMask) {
+        inst.kind == kMask || inst.kind == kDerivedFrame) {
       err = false;
     } else if (inst.kind == kIfError) {
       err = can_err[inst.lhs] && can_err[inst.rhs];
@@ -152,6 +157,30 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   auto& literals = frame.words;
   TextSlots text;
   DecimalSlots decimals;
+  std::vector<uint8_t> slice_fits_u32;
+  uint32_t next_derived = 0;
+  std::map<uint64_t, uint32_t> derived_emitted;
+  auto emit_derived = [&](LambScalar::DerivedKind dk, uint32_t src_slot,
+                          ValueType domain) -> bool {
+    const uint64_t key = LambScalar::DerivedUseKey(dk, src_slot);
+    if (derived_emitted.contains(key)) return true;
+    if (next_derived >= LambScalar::kMaxDerivedSlots ||
+        code.size() >= UINT32_MAX - 1)
+      return false;
+    const uint32_t dslot = next_derived++;
+    derived_emitted.emplace(key, dslot);
+    push_at(LambScalar::Inst::MakeDerived(dk, dslot, src_slot, domain),
+            LambScalar::kRootMask);
+    return true;
+  };
+  auto emit_slice_hdr = [&](uint32_t operand) -> bool {
+    const auto& src = code[operand];
+    if (src.kind != LambScalar::Kind::kFrameSlot ||
+        src.lhs >= slice_fits_u32.size() || !slice_fits_u32[src.lhs])
+      return true;
+    return emit_derived(LambScalar::DerivedKind::kSliceHeader8, src.lhs,
+                        src.type);
+  };
   auto boolean = [&](const LambScalar::Inst& value) {
     return LambScalar::Predicate(value) ||
            (value.kind == LambScalar::Kind::kInput &&
@@ -257,6 +286,15 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     const auto type =
         LambScalar::BinaryResult(op, code[lhs].type, code[rhs].type);
     if (!type) return false;
+    if (!nullif && LambScalar::IsLike(op) && code[rhs].kind == kFrameSlot &&
+        code[rhs].type == ValueType::kVarChar) {
+      if (!emit_derived(LambScalar::DerivedKind::kLikeDesc, code[rhs].lhs,
+                        ValueType::kVarChar))
+        return false;
+    } else if (LambScalar::SliceInput(code[lhs].type) &&
+               !LambScalar::IsLike(op)) {
+      if (!emit_slice_hdr(lhs) || !emit_slice_hdr(rhs)) return false;
+    }
     push({nullif ? kNullIf : kBinary, lhs, rhs, op,
           nullif ? code[lhs].type : *type});
     return true;
@@ -294,6 +332,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           !literal.Collation()) {
         const auto slot = static_cast<uint32_t>(literals.size());
         push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
+        if (slice_fits_u32.size() <= slot) slice_fits_u32.resize(slot + 1, 0);
+        slice_fits_u32[slot] =
+            literal.value.varchar_value.size() <= UINT32_MAX ? 1U : 0U;
         if (bound)
           text.emplace_back(literals.size(), literal.value.varchar_value);
         literals.push_back(0);
@@ -326,7 +367,10 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (set && set->ValidForSize(in.List().size()) &&
           domain == set->domain_type &&
           !LambScalar::IsLiteralLeaf(code.back().kind)) {
-        push({kInSet, probe, static_cast<uint32_t>(literals.size())});
+        const auto slot = static_cast<uint32_t>(literals.size());
+        if (!emit_derived(LambScalar::DerivedKind::kInSetDesc, slot, domain))
+          return false;
+        push({kInSet, probe, slot});
         if (bound) frame.sets.emplace_back(expr, &in);
         literals.push_back(std::bit_cast<int64_t>(&in));
         return true;
@@ -367,6 +411,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                                       code[probe].type, code.back().type))
           return false;
         const auto rhs = static_cast<uint32_t>(code.size() - 1);
+        if (LambScalar::SliceInput(code[probe].type)) {
+          if (!emit_slice_hdr(probe) || !emit_slice_hdr(rhs)) return false;
+        }
         const auto eq = push({kBinary, probe, rhs, BinaryOperation::kEquals});
         cur_mask = outer_mask;
         if (i) push({kBinary, previous, eq, BinaryOperation::kOr});
@@ -682,9 +729,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     return {};
   item.program.num_inputs = static_cast<uint32_t>(item.inputs.size());
   item.program.num_frame_slots = static_cast<uint32_t>(literals.size());
+  item.program.num_derived = next_derived;
   if (!item.program.Valid()) return {};
-  PackLiteralBodies(literals, text, decimals);
-  if (bound) *bound = std::move(frame);
+  if (bound) {
+    PackLiteralBodies(literals, next_derived, text, decimals);
+    if (!PopulateLambDerivedFrame(item.program, literals)) return {};
+    *bound = std::move(frame);
+  }
   return item;
 }
 
@@ -709,6 +760,10 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   std::map<std::string, std::pair<uint32_t, uint32_t>> eq_slots;
   std::map<std::pair<uint32_t, uint32_t>, uint32_t> lit_defs;
   std::map<std::string, uint32_t> imm_pool;
+  // Deduplicated kDerivedFrame descriptors (keyed by (DerivedKind, dst_slot)),
+  // prepended in canonical order after liveness compaction.
+  std::map<uint64_t, std::pair<LambScalar::DerivedKind, ValueType>>
+      derived_defs;
   std::vector<uint32_t> ids;
   auto append_inst = [&](const LambScalar::Inst& inst, uint32_t m) -> bool {
     if (program.code.size() >= UINT32_MAX - 1) return false;
@@ -729,7 +784,8 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
       merged.literals.sets.push_back(set);
     const auto& frame = item->literals.words;
     const size_t slots = stage.program.num_frame_slots;
-    if (slots > frame.size()) return {};
+    const size_t header = stage.program.FrameHeaderWords();
+    if (header > frame.size()) return {};
     // Validate referenced slice and decimal bodies independently of ordinal
     // appearance order; distinct source slots must not overlap in the tail.
     std::vector<uint32_t> slot_map(slots, UINT32_MAX);
@@ -743,6 +799,12 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
       const uint32_t src_m = stage.program.MaskOf(src_id);
       uint32_t dst_m = src_m == LambScalar::kRootMask ? LambScalar::kRootMask
                                                       : ids[src_m - 1] + 1U;
+      if (inst.kind == kDerivedFrame) {
+        // Collected after this item's slot_map is complete (kInSetDesc may
+        // precede its kInSet consumer).
+        ids.push_back(UINT32_MAX);
+        continue;
+      }
       if (inst.kind == kInput) {
         const auto column = stage.inputs[inst.lhs];
         auto [sit, sfresh] = col_slots.try_emplace(
@@ -777,7 +839,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
           // malformed rebound frames always fail closed.
           if (LambScalar::SliceInput(inst.type)) {
             const int64_t off = frame[src_slot];
-            if (off < 0 || static_cast<size_t>(off) < slots ||
+            if (off < 0 || static_cast<size_t>(off) < header ||
                 static_cast<size_t>(off) >= frame.size())
               return {};
             const auto uoff = static_cast<size_t>(off);
@@ -789,7 +851,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
             slice_bytes = LambScalar::LiteralText(frame.data() + uoff);
           } else if (inst.type == ValueType::kNumeric) {
             const int64_t off = frame[src_slot];
-            if (off < 0 || static_cast<size_t>(off) < slots ||
+            if (off < 0 || static_cast<size_t>(off) < header ||
                 static_cast<size_t>(off) > frame.size() ||
                 frame.size() - static_cast<size_t>(off) < 3)
               return {};
@@ -955,6 +1017,16 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
     std::sort(body_spans.begin(), body_spans.end());
     for (size_t s = 1; s < body_spans.size(); ++s)
       if (body_spans[s].first < body_spans[s - 1].second) return {};
+    if (stage.program.num_derived > 0) {
+      for (const auto& inst : stage.program.code) {
+        if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
+        const uint32_t dst_slot = slot_map[inst.rhs];
+        if (dst_slot == UINT32_MAX) continue;
+        const auto dk = inst.GetDerivedKind();
+        derived_defs.try_emplace(LambScalar::DerivedUseKey(dk, dst_slot),
+                                 std::pair{dk, inst.type});
+      }
+    }
     program.outputs.push_back(ids.back());
   }
   // Hoisting pure leaves or reusing kRootMask definitions can leave a kMask
@@ -973,14 +1045,42 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
           static_cast<uint32_t>(i),
           [&](uint32_t child, LambScalar::Mask) { live[child] = 1; });
     }
-    if (live_count < n) {
+    std::vector<LambScalar::Inst> live_derived;
+    if (!derived_defs.empty()) {
+      std::vector<uint64_t> used;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!live[i]) continue;
+        program.ForEachDerivedUse(
+            i, [&](LambScalar::DerivedKind dk, uint32_t src) {
+              used.push_back(LambScalar::DerivedUseKey(dk, src));
+            });
+      }
+      std::sort(used.begin(), used.end());
+      for (const auto& [key, info] : derived_defs) {
+        if (!std::binary_search(used.begin(), used.end(), key)) continue;
+        const auto src_slot = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+        const auto dslot = static_cast<uint32_t>(live_derived.size());
+        live_derived.push_back(LambScalar::Inst::MakeDerived(
+            info.first, dslot, src_slot, info.second));
+      }
+      if (live_derived.size() > LambScalar::kMaxDerivedSlots ||
+          live_derived.size() >= UINT32_MAX - live_count)
+        return {};
+      program.num_derived = static_cast<uint32_t>(live_derived.size());
+    }
+    if (live_count < n || !live_derived.empty()) {
       std::vector<uint32_t> remap(n, UINT32_MAX);
       std::vector<LambScalar::Inst> new_code;
       std::vector<uint32_t> new_masks;
       std::vector<uint32_t> new_extra;
-      new_code.reserve(live_count);
+      const size_t total = live_derived.size() + live_count;
+      new_code.reserve(total);
       bool any_masked = false;
-      if (!program.masks.empty()) new_masks.reserve(live_count);
+      if (!program.masks.empty()) {
+        new_masks.reserve(total);
+        new_masks.assign(live_derived.size(), LambScalar::kRootMask);
+      }
+      for (const auto& d : live_derived) new_code.push_back(d);
       for (size_t i = 0; i < n; ++i) {
         if (!live[i]) continue;
         remap[i] = static_cast<uint32_t>(new_code.size());
@@ -1030,7 +1130,8 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   program.num_inputs = static_cast<uint32_t>(merged.stage.inputs.size());
   program.num_frame_slots = static_cast<uint32_t>(merged.literals.words.size());
   if (!program.Valid()) return {};
-  PackLiteralBodies(merged.literals.words, text, decimals);
+  PackLiteralBodies(merged.literals.words, program.num_derived, text, decimals);
+  if (!PopulateLambDerivedFrame(program, merged.literals.words)) return {};
   return merged;
 }
 

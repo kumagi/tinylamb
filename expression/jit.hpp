@@ -111,6 +111,16 @@ struct JitPackedInput {
   std::span<const uint8_t> dictionary{};
 };
 
+// Populates all kDerivedFrame 2-word descriptors in `words` (at
+// [num_frame_slots, num_frame_slots + 2 * num_derived)) once per query-frame
+// bind (C8). Never raises SQL errors eagerly: invalid LIKE patterns and
+// unavailable/disabled IN sets record a deferred err_tag in word 1 that is
+// observed only on active non-NULL lanes. Returns false only if `words` is too
+// short, a referenced slice body offset/length is out of bounds, or a
+// kSliceHeader8 literal exceeds UINT32_MAX bytes.
+[[nodiscard]] bool PopulateLambDerivedFrame(const LambScalar& program,
+                                            std::span<int64_t> words) noexcept;
+
 // The handle pins the ORC module across cache eviction.
 class JitInt64Kernels {
  public:
