@@ -147,7 +147,7 @@ Wave 10, resolving V4 layering debt).
   Its `EmitExecutor` takes `IndexOnlyScanPlan`'s stale-key gate around a read
   guard for EVERY participant, acquired in one index-root order.
 - Rule families: `ExpressionRuleSet::Default` (folds, De Morgan, comparison
-  canonicalization…) → `cascades::RuleSet::Default` (95 logical equivalences:
+  canonicalization…) → `cascades::RuleSet::Default` (94 logical equivalences:
   join commutativity/associativity/enumeration, selection merge/pushdown,
   set-op transparency…) → `implementation_rules.{hpp,cpp}`
   (`DefaultImplementationRules`: range-sliced Index/Bitmap/MinMax, Hash/Merge/
@@ -170,13 +170,13 @@ Wave 10, resolving V4 layering debt).
   Dynamic join filters: `dynamic_filter_pushdown_join` records the probe-side
   join keys on a derived probe group (`Group::dynamic_filter_keys`), and the
   hash-join rule turns that annotation into `ProductPlan::PreferDynamicFilter`
-  for a profitable shape. Hash semi reduction is the same two-step shape for an
-  existence-only build: `semi_reduction_pushdown_semi_join` /
-  `..._anti_join` record `Group::semi_reduction_probe_keys`, and the rule turns
-  them into `ProductPlan::PreferSemiReduction` when
-  `SemiReductionIsProfitable` (shared with the decorrelation path in
-  `product_plan.cpp`, so both never disagree). Neither layer names a filter or
-  reduction shape — that is an executor decision.
+  for a profitable shape. Hash semi reduction is decided directly by the
+  hash-join implementation rule via `SemiReductionProfitable` (calling
+  `ProductPlan::PreferSemiReduction`, after checking
+  `CanBuildLeftForExistence()` so `RightSemi`/`RightAnti` remain eligible); the
+  write-only `Group::semi_reduction_probe_keys` annotation and its two
+  `semi_reduction_pushdown_{semi,anti}_join` rules have been removed. Neither
+  layer names a filter or reduction shape — that is an executor decision.
 - `optimizer.{hpp,cpp}` (`Optimizer/OptimizerOptions`) — entry point; reads
   `plan/query_data.{hpp,cpp}` (moved from `query/` in Wave 10) and
   `expression/statement.hpp` for decorrelation analysis. Execution stays in
@@ -218,7 +218,7 @@ alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.
 
-Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 46 physical
+Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 47 physical
 registrations. Exploration retries dependent parents after a child changes.
 `OptimizeGrouping` lowers the supported single-table grouped SQL slice into the
 same scan/aggregate memo; `QueryData::grouping_keys_` carries resolved keys.

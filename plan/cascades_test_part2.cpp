@@ -1730,181 +1730,13 @@ TEST(CascadesTest, DynamicFilterPushdownJoinSkipsMultiRelationOuterJoinProbe) {
   }
 }
 
-// The logical half of the hash semi reduction contract
-// (`semi_reduction_pushdown_semi_join` / `..._anti_join`): the probe-side group
-// records WHICH columns carry the join key whose distinct values bound the
-// build side. Like the dynamic-filter annotation it says nothing about HOW the
-// build is shrunk -- dedup, domain restriction and the fallback are all
-// executor decisions -- and it must not leak onto the unannotated groups, or
-// every semi/anti join would look reducible.
-// The probe-key fingerprint must be unambiguous: a plain comma join used to
-// map ["t1.a", "t1.b"] and ["t1.a,t1.b"] onto the same derived group, so the
-// second semi join inherited the first one's probe key set.
-TEST(CascadesTest, SemiReductionProbeKeysFingerprintIsUnambiguous) {
-  Memo memo;
-  (void)memo.Build({"t1", "t2"});
-  const GroupId probe = memo.EnsureGroup({"t1"});
-  const GroupId build = memo.EnsureGroup({"t2"});
-  const GroupId join_group = memo.EnsureDerivedGroup({"t1", "t2"}, "root_semi");
-  const Expression build_id = ColumnValueExp(ColumnName("t2", "id"));
-  const auto eq_on = [&](const std::string& name) {
-    return BinaryExpressionExp(ColumnValueExp(ColumnName("t1", name)),
-                               BinaryOperation::kEquals, build_id);
-  };
-  memo.AddExpression(
-      join_group,
-      LogicalExpression{.operation = LogicalOperator::kSemiJoin,
-                        .children = {probe, build},
-                        .predicate = BinaryExpressionExp(
-                            eq_on("a"), BinaryOperation::kAnd, eq_on("b"))});
-  memo.AddExpression(join_group,
-                     LogicalExpression{.operation = LogicalOperator::kSemiJoin,
-                                       .children = {probe, build},
-                                       .predicate = eq_on("a,t1.b")});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
-
-  std::set<std::vector<std::string>> key_sets;
-  for (GroupId id = 0; id < search.GetMemo().GroupCount(); ++id) {
-    const Group& group = search.GetMemo().Get(id);
-    if (group.tag.find("semi_reduce_probe:") == std::string::npos) {
-      continue;
-    }
-    std::vector<std::string> keys;
-    keys.reserve(group.semi_reduction_probe_keys.size());
-    for (const ColumnName& key : group.semi_reduction_probe_keys) {
-      keys.push_back(key.ToString());
-    }
-    if (!keys.empty()) {
-      key_sets.insert(std::move(keys));
-    }
-  }
-  EXPECT_EQ(key_sets.size(), 2U)
-      << "two different probe key sets must get two different derived groups";
-}
-
-TEST(CascadesTest, SemiReductionPushdownAnnotatesTheProbeKeys) {
-  for (const LogicalOperator operation :
-       {LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
-    Memo memo;
-    (void)memo.Build({"t1", "t2"});
-    const GroupId g1 = memo.EnsureGroup({"t1"});
-    const GroupId g2 = memo.EnsureGroup({"t2"});
-    const GroupId join_group =
-        memo.EnsureDerivedGroup({"t1", "t2"}, "root_semi");
-    memo.AddExpression(
-        join_group,
-        LogicalExpression{.operation = operation,
-                          .children = {g1, g2},
-                          .predicate = BinaryExpressionExp(
-                              ColumnValueExp(ColumnName("t1", "id")),
-                              BinaryOperation::kEquals,
-                              ColumnValueExp(ColumnName("t2", "id")))});
-
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(join_group);
-
-    // The base groups stay unannotated: the annotation belongs to the derived
-    // probe group only.
-    EXPECT_TRUE(search.GetMemo().Get(g1).semi_reduction_probe_keys.empty());
-    EXPECT_TRUE(search.GetMemo().Get(g2).semi_reduction_probe_keys.empty());
-
-    size_t annotated = 0;
-    for (const auto& expr : search.GetMemo().Get(join_group).expressions) {
-      if (expr.operation != operation || expr.children.size() != 2) {
-        continue;
-      }
-      const Group& probe = search.GetMemo().Get(expr.children[0]);
-      if (probe.tag.find("semi_reduce_probe") == std::string::npos) {
-        continue;
-      }
-      ++annotated;
-      ASSERT_EQ(probe.semi_reduction_probe_keys.size(), 1U) << probe.tag;
-      // The annotated key always belongs to the annotated group itself.
-      ASSERT_EQ(probe.relations.size(), 1U) << probe.tag;
-      EXPECT_EQ(probe.semi_reduction_probe_keys.front().schema,
-                probe.relations.front());
-      EXPECT_EQ(probe.semi_reduction_probe_keys.front().name, "id");
-      // No filter information may leak into the group: the rule names columns,
-      // not filter shapes.
-      EXPECT_FALSE(probe.filter);
-    }
-    EXPECT_GE(annotated, 1U) << "op=" << static_cast<int>(operation);
-  }
-}
-
-// A band predicate has no membership domain, so there is no key set a build
-// side could be cut down to. Neither is annotated.
-TEST(CascadesTest, SemiReductionPushdownSkipsNonEqualityJoins) {
-  for (const LogicalOperator operation :
-       {LogicalOperator::kSemiJoin, LogicalOperator::kAntiJoin}) {
-    Memo memo;
-    (void)memo.Build({"t1", "t2"});
-    const GroupId g1 = memo.EnsureGroup({"t1"});
-    const GroupId g2 = memo.EnsureGroup({"t2"});
-    const GroupId join_group =
-        memo.EnsureDerivedGroup({"t1", "t2"}, "range_semi");
-    memo.AddExpression(
-        join_group,
-        LogicalExpression{.operation = operation,
-                          .children = {g1, g2},
-                          .predicate = BinaryExpressionExp(
-                              ColumnValueExp(ColumnName("t1", "id")),
-                              BinaryOperation::kLessThan,
-                              ColumnValueExp(ColumnName("t2", "id")))});
-
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.Explore(join_group);
-    for (const auto& expr : search.GetMemo().Get(join_group).expressions) {
-      if (expr.operation != operation || expr.children.size() != 2) {
-        continue;
-      }
-      const Group& probe = search.GetMemo().Get(expr.children[0]);
-      EXPECT_TRUE(probe.semi_reduction_probe_keys.empty()) << probe.tag;
-    }
-    EXPECT_TRUE(search.GetMemo().Get(g1).semi_reduction_probe_keys.empty());
-    EXPECT_TRUE(search.GetMemo().Get(g2).semi_reduction_probe_keys.empty());
-  }
-}
-
-// A composite semi key is annotated with EVERY key column, because the
-// executor's domain is built over the whole memcomparable encoding.
-TEST(CascadesTest, SemiReductionPushdownAnnotatesEveryCompositeKey) {
-  Memo memo;
-  (void)memo.Build({"t1", "t2"});
-  const GroupId g1 = memo.EnsureGroup({"t1"});
-  const GroupId g2 = memo.EnsureGroup({"t2"});
-  const GroupId join_group = memo.EnsureDerivedGroup({"t1", "t2"}, "composite");
-  memo.AddExpression(
-      join_group,
-      LogicalExpression{
-          .operation = LogicalOperator::kSemiJoin,
-          .children = {g1, g2},
-          .predicate = CombineConjuncts(
-              {BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "a")),
-                                   BinaryOperation::kEquals,
-                                   ColumnValueExp(ColumnName("t2", "a"))),
-               BinaryExpressionExp(ColumnValueExp(ColumnName("t1", "b")),
-                                   BinaryOperation::kEquals,
-                                   ColumnValueExp(ColumnName("t2", "b")))})});
-
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.Explore(join_group);
-  size_t composite_annotations = 0;
-  for (const auto& expr : search.GetMemo().Get(join_group).expressions) {
-    if (expr.operation != LogicalOperator::kSemiJoin ||
-        expr.children.size() != 2) {
-      continue;
-    }
-    const Group& probe = search.GetMemo().Get(expr.children[0]);
-    if (probe.semi_reduction_probe_keys.empty()) {
-      continue;
-    }
-    ++composite_annotations;
-    EXPECT_EQ(probe.semi_reduction_probe_keys.size(), 2U) << probe.tag;
-  }
-  EXPECT_GE(composite_annotations, 1U);
+TEST(CascadesTest, RemovedDeadAndDuplicateLogicalRulesAreAbsent) {
+  const RuleSet& rules = RuleSet::Default();
+  EXPECT_FALSE(rules.Contains("semi_reduction_pushdown_semi_join"));
+  EXPECT_FALSE(rules.Contains("semi_reduction_pushdown_anti_join"));
+  EXPECT_FALSE(rules.Contains("count_not_null_to_count_star"));
+  EXPECT_TRUE(rules.Contains("count_star_rewrite_on_not_null"));
+  EXPECT_EQ(rules.Rules().size(), 94U);
 }
 
 TEST(CascadesTest, JoinPredicateTransitivity) {
@@ -2409,8 +2241,8 @@ TEST(CascadesTest,
       LogicalExpression{
           .operation = LogicalOperator::kWindow,
           .children = {scan},
-          .target_list = {NamedExpression(
-              "c1", ColumnValueExp(ColumnName("t1", "id")))},
+          .target_list = {
+              NamedExpression("c1", ColumnValueExp(ColumnName("t1", "id")))},
           .output_schema = Schema("t1", {Column("id", ValueType::kInt64),
                                          Column("c1", ValueType::kInt64)})});
 

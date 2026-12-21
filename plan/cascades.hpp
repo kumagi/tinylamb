@@ -172,7 +172,6 @@ struct Group {
   uint64_t relation_mask{0};
   std::string tag{};
   std::vector<ColumnName> dynamic_filter_keys{};
-  std::vector<ColumnName> semi_reduction_probe_keys{};
   bool sample_barrier{false};
   bool branch_local{false};
   LogicalProperties logical_properties{};

@@ -946,21 +946,16 @@ void NoOpWinElim(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   }
 }
 
-template <bool IsDynamic>
-void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
+void DynamicFilterProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const Group& grp = m.Get(g);
   const GId pid = bd.at("probe");
   const StrVec& prels = m.Get(pid).relations;
-  constexpr SV pfx = IsDynamic ? "bloom_probe:" : "semi_reduce_probe:";
+  constexpr SV pfx = "bloom_probe:";
   if (!expr.predicate.has_value() || !*expr.predicate || pid == g ||
-      (IsDynamic && expr.join_type != 0) || Tagged(m, pid, pfx) ||
-      m.Get(pid).sample_barrier ||
-      (IsDynamic ? (grp.relations.size() < 2 || prels.empty() ||
-                    (prels.size() > 1 &&
-                     (Tagged(m, g, pfx) ||
-                      (m.RelationCount() > 8 && m.GroupCount() >= 192))))
-                 : (grp.relations.size() != 2 || prels.size() != 1 ||
-                    grp.tag.find("semi_reduce") != Str::npos))) {
+      expr.join_type != 0 || Tagged(m, pid, pfx) || m.Get(pid).sample_barrier ||
+      grp.relations.size() < 2 || prels.empty() ||
+      (prels.size() > 1 && (Tagged(m, g, pfx) || (m.RelationCount() > 8 &&
+                                                  m.GroupCount() >= 192)))) {
     return;
   }
   std::vector<LE> seeds;
@@ -980,22 +975,20 @@ void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   if (keys.empty()) {
     return;
   }
-  const GId dp =
-      m.EnsureDerivedGroup(prels, Str(pfx) + GroupIdsTag({pid}) +
-                                      EncodeKeyFingerprint(keys, IsDynamic));
+  const GId dp = m.EnsureDerivedGroup(
+      prels, Str(pfx) + GroupIdsTag({pid}) + EncodeKeyFingerprint(keys, true));
   if (dp != pid && dp != g) {
     m.Get(dp).filter = m.Get(pid).filter;
     InheritBranchLocal(m, dp, pid);
-    (IsDynamic ? m.Get(dp).dynamic_filter_keys
-               : m.Get(dp).semi_reduction_probe_keys) = keys;
-    if (IsDynamic && prels.size() > 1 && m.JoinEnumerationClaimed(pid)) {
+    m.Get(dp).dynamic_filter_keys = keys;
+    if (prels.size() > 1 && m.JoinEnumerationClaimed(pid)) {
       (void)m.ClaimJoinEnumeration(dp);
     }
     if (m.Get(dp).expressions.size() < seeds.size()) {
       rg::for_each(seeds, [&](const LE& s) { m.AddExpression(dp, s); });
     }
     LE rw = expr;
-    rw.children[IsDynamic ? 1 : 0] = dp;
+    rw.children[1] = dp;
     m.AddExpression(g, std::move(rw));
   }
 }
@@ -1714,7 +1707,8 @@ void CountStarNotNull(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     }
     const auto& a = t.expression->AsAggregateExpression();
     if (a.GetType() == AT::kCount && !a.Distinct() && SimpleAgg(a) &&
-        IsCol(a.Child()) && !ColOf(a.Child()).schema.empty() &&
+        IsCol(a.Child()) &&
+        (!ColOf(a.Child()).schema.empty() || lp.single_relation) &&
         lp.IsNotNull(ColOf(a.Child()).ToString())) {
       t.expression = AggregateExpressionExp(AT::kCount, nullptr, false);
       changed = true;
@@ -2251,9 +2245,7 @@ void RegisterPredicateAndJoinRules(RuleSet& built) {
   add("push_not_through_expression", si, &PushNot);
   built.Add(Rule("no_op_window_elimination", Pattern::Any(), &NoOpWinElim,
                  {Op::kWindow, Op::kProjection}));
-  add("dynamic_filter_pushdown_join", Join(bl, pr), &ProbeTag<true>);
-  add("semi_reduction_pushdown_semi_join", SemiJoin(pr, bl), &ProbeTag<false>);
-  add("semi_reduction_pushdown_anti_join", AntiJoin(pr, bl), &ProbeTag<false>);
+  add("dynamic_filter_pushdown_join", Join(bl, pr), &DynamicFilterProbeTag);
   add("join_predicate_transitivity", Join(), &JoinPredTrans);
   add("redundant_join_predicate_elimination", Join(), &RedundantJoinPred);
   add("unnest_filter_pushdown", Selection(Unnest(Any(), "unnest")), &UnPush);
