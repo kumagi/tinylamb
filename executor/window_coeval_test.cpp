@@ -348,69 +348,135 @@ TEST_F(WindowCoEvalTest, OrderedPeerFramesRespectKeyDistanceAndGrant) {
   for (bool range : {false, true}) {
     const int64_t preceding = range ? 11 : 3;
     const int64_t following = range ? 6 : 1;
-    for (bool ascending : {false, true}) {
-      // Ascending NULLS LAST and descending NULLS FIRST are reverse orders.
-      // Compare each input against each peer once, independently of sorting.
-      std::array<std::array<Value, 4>, groups> expected;
-      auto rank = [](int64_t g) { return g ? g : groups; };
-      for (int64_t g = 0; g < groups; ++g) {
-        int64_t sum = 0, count = 0, lo = INT64_MAX, hi = INT64_MIN;
-        for (size_t r = 0; r < n; ++r) {
-          const auto other = peer(r);
-          if (range && (!g || !other) && g != other) continue;
-          auto distance = range ? key(other) - key(g) : rank(other) - rank(g);
-          if (!ascending) distance = -distance;
-          if (distance < -preceding || distance > following ||
-              rows[r][2].IsNull())
-            continue;
-          const auto v = rows[r][2].value.int_value;
-          sum += v;
-          ++count;
-          lo = std::min(lo, v);
-          hi = std::max(hi, v);
+    for (auto exclusion :
+         {WindowFrameExclusion::kNone, WindowFrameExclusion::kGroup}) {
+      for (bool ascending : {false, true}) {
+        // Ascending NULLS LAST and descending NULLS FIRST are reverse orders.
+        // Compare each input against each peer once, independently of sorting.
+        std::array<std::array<Value, 5>, groups> expected;
+        auto rank = [](int64_t g) { return g ? g : groups; };
+        for (int64_t g = 0; g < groups; ++g) {
+          int64_t sum = 0, count = 0, lo = INT64_MAX, hi = INT64_MIN;
+          for (size_t r = 0; r < n; ++r) {
+            const auto other = peer(r);
+            if (exclusion == WindowFrameExclusion::kGroup && g == other)
+              continue;
+            if (range && (!g || !other) && g != other) continue;
+            auto distance = range ? key(other) - key(g) : rank(other) - rank(g);
+            if (!ascending) distance = -distance;
+            if (distance < -preceding || distance > following ||
+                rows[r][2].IsNull())
+              continue;
+            const auto v = rows[r][2].value.int_value;
+            sum += v;
+            ++count;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+          }
+          expected[g] = {
+              count ? Value(sum) : Value(), Value(count),
+              count ? Value(lo) : Value(), count ? Value(hi) : Value(),
+              count ? Value(static_cast<double>(sum) / count) : Value()};
         }
-        expected[g] = {count ? Value(sum) : Value(), Value(count),
-                       count ? Value(lo) : Value(),
-                       count ? Value(hi) : Value()};
+        std::vector<std::shared_ptr<WindowFunctionCallExpression>> calls;
+        std::vector<const WindowFunctionCallExpression*> windows;
+        for (auto name : {"SUM", "COUNT", "MIN", "MAX", "AVG"}) {
+          auto w = MakeWindow(name, "v", true, true);
+          w->exclusion = exclusion;
+          w->frame_unit =
+              range ? WindowFrameUnit::kRange : WindowFrameUnit::kGroups;
+          w->order_by.front().ascending = ascending;
+          w->order_by.front().nulls_first = !ascending;
+          w->frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                            ConstantValueExp(Value(preceding))};
+          w->frame_end = {WindowFrameBoundType::kOffsetFollowing,
+                          ConstantValueExp(Value(following))};
+          windows.push_back(w.get());
+          calls.push_back(std::move(w));
+        }
+
+        for (size_t bytes : {size_t{2} << 20, size_t{1}}) {
+          ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                                coordinator.AcquireGrant(bytes));
+          OocQueryMetrics metrics;
+          OocQueryScope scope(&metrics, &grant);
+          std::vector<std::vector<Value>> out;
+
+          ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+              *context_, windows, rows, schema, nullptr, {}, &out, false));
+
+          EXPECT_EQ(grant.UsedBytes(), 0U);
+          if (bytes == 1)
+            EXPECT_EQ(metrics.op_peak_bytes.load(), 0U);
+          else
+            EXPECT_GT(metrics.op_peak_bytes.load(), 0U);
+          ASSERT_EQ(out.size(), windows.size());
+          for (size_t i = 0; i < windows.size(); ++i) {
+            ASSERT_EQ(out[i].size(), n);
+            for (size_t r = 0; r < n; ++r)
+              ASSERT_EQ(out[i][r], expected[peer(r)][i])
+                  << windows[i]->function << " range=" << range
+                  << " asc=" << ascending << " peer=" << peer(r);
+          }
+        }
       }
-      std::vector<std::shared_ptr<WindowFunctionCallExpression>> calls;
-      std::vector<const WindowFunctionCallExpression*> windows;
-      for (auto name : {"SUM", "COUNT", "MIN", "MAX"}) {
-        auto w = MakeWindow(name, "v", true, true);
-        w->frame_unit =
-            range ? WindowFrameUnit::kRange : WindowFrameUnit::kGroups;
-        w->order_by.front().ascending = ascending;
-        w->order_by.front().nulls_first = !ascending;
-        w->frame_start = {WindowFrameBoundType::kOffsetPreceding,
-                          ConstantValueExp(Value(preceding))};
-        w->frame_end = {WindowFrameBoundType::kOffsetFollowing,
-                        ConstantValueExp(Value(following))};
-        windows.push_back(w.get());
-        calls.push_back(std::move(w));
-      }
+    }
+  }
+}
 
-      for (size_t bytes : {size_t{2} << 20, size_t{1}}) {
-        ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
-                              coordinator.AcquireGrant(bytes));
-        OocQueryMetrics metrics;
-        OocQueryScope scope(&metrics, &grant);
-        std::vector<std::vector<Value>> out;
-
-        ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
-            *context_, windows, rows, schema, nullptr, {}, &out, false));
-
-        EXPECT_EQ(grant.UsedBytes(), 0U);
-        if (bytes == 1)
-          EXPECT_EQ(metrics.op_peak_bytes.load(), 0U);
-        else
-          EXPECT_GT(metrics.op_peak_bytes.load(), 0U);
-        ASSERT_EQ(out.size(), windows.size());
-        for (size_t i = 0; i < windows.size(); ++i) {
-          ASSERT_EQ(out[i].size(), n);
-          for (size_t r = 0; r < n; ++r)
-            ASSERT_EQ(out[i][r], expected[peer(r)][i])
-                << windows[i]->function << " range=" << range
-                << " asc=" << ascending << " peer=" << peer(r);
+TEST_F(WindowCoEvalTest, ExclusionsClipPartialPeersAndNeverAddAnOutsideRow) {
+  using enum WindowFrameExclusion;
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  std::vector<Row> rows{
+      Row({Value(1), Value(1), Value(9)}), Row({Value(1), Value(1), Value()}),
+      Row({Value(1), Value(1), Value(-3)}), Row({Value(1), Value(2), Value(7)}),
+      Row({Value(1), Value(2), Value(5)})};
+  for (bool ordered : {false, true}) {
+    for (auto exclusion : {kCurrentRow, kGroup, kTies}) {
+      for (bool before : {false, true}) {
+        for (const std::string fn : {"COUNT", "MIN", "MAX", "SUM", "AVG"}) {
+          auto w = MakeWindow(fn, fn == "COUNT" ? "" : "v", ordered, true);
+          w->exclusion = exclusion;
+          w->frame_start = {WindowFrameBoundType::kOffsetPreceding,
+                            ConstantValueExp(Value(2))};
+          if (before)
+            w->frame_end = {WindowFrameBoundType::kOffsetPreceding,
+                            ConstantValueExp(Value(1))};
+          std::vector<Value> out;
+          ASSERT_SUCCESS(relational_detail::ComputeOneWindow(
+              *context_, *w, rows, schema, nullptr, {}, &out));
+          ASSERT_EQ(out.size(), rows.size());
+          for (size_t i = 0; i < rows.size(); ++i) {
+            int64_t count = 0, valid = 0, sum = 0, lo = INT64_MAX,
+                    hi = INT64_MIN;
+            for (size_t j = 0; j <= i; ++j) {
+              if (i - j > 2 || (before && i == j)) continue;
+              const bool peer = !ordered || rows[i][1] == rows[j][1];
+              if (exclusion == kCurrentRow
+                      ? i == j
+                      : peer && (exclusion == kGroup || i != j))
+                continue;
+              ++count;
+              if (rows[j][2].IsNull()) continue;
+              const auto value = rows[j][2].value.int_value;
+              ++valid;
+              sum += value;
+              lo = std::min(lo, value);
+              hi = std::max(hi, value);
+            }
+            Value expected;
+            if (fn == "COUNT")
+              expected = Value(count);
+            else if (valid && fn == "AVG")
+              expected = Value(static_cast<double>(sum) / valid);
+            else if (valid)
+              expected = Value(fn == "MIN" ? lo : fn == "MAX" ? hi : sum);
+            ASSERT_EQ(out[i], expected)
+                << fn << " exclusion=" << static_cast<int>(exclusion)
+                << " ordered=" << ordered << " before=" << before << " i=" << i;
+          }
         }
       }
     }
@@ -427,8 +493,11 @@ TEST_F(WindowCoEvalTest, Int64SumChecksEachVisibleFrame) {
   sliding->frame_start.type = WindowFrameBoundType::kCurrentRow;
   sliding->frame_end = {WindowFrameBoundType::kOffsetFollowing,
                         ConstantValueExp(Value(2))};
+  // The second prefix overflows in both directions before exclusion.
+  auto excluded = MakeWindow("SUM", "v", true, true);
+  excluded->exclusion = WindowFrameExclusion::kGroup;
   const std::vector<const WindowFunctionCallExpression*> windows{
-      whole.get(), peers.get(), sliding.get()};
+      whole.get(), peers.get(), sliding.get(), excluded.get()};
   for (int sign : {1, -1}) {
     const Value limit(sign > 0 ? INT64_MAX : INT64_MIN);
     // The first row is in its own peer group. The last two cancel each other.
@@ -441,7 +510,8 @@ TEST_F(WindowCoEvalTest, Int64SumChecksEachVisibleFrame) {
       ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
           *context_, windows, rows, schema, nullptr, {}, &out, coeval));
 
-      ASSERT_EQ(out.size(), 3U);
+      ASSERT_EQ(out.size(), 4U);
+      EXPECT_EQ(out[3], (std::vector<Value>{Value(), limit, limit}));
       EXPECT_EQ(out[0], std::vector<Value>(3, limit));
       EXPECT_EQ(out[1], out[0]);
       EXPECT_EQ(out[2], (std::vector<Value>{limit, Value(0), Value(-sign)}));

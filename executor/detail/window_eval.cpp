@@ -2878,8 +2878,8 @@ StatusOr<bool> TryComputeSlidingFrame(
     const WindowRuntime& runtime, const WindowOrderValues& order_values,
     const vector<size_t>& peer_end, const vector<size_t>& group_ends,
     bool range_monotone, vector<Value>* out) {
-  if (!IsPlainPrefixOp(window.function) || !IsPlainWindowMeta(window) ||
-      !window.has_frame)
+  if (!IsPlainPrefixOp(window.function) || !HasNoInnerModifiers(window) ||
+      window.distinct || !window.has_frame)
     return false;
   const bool physical = window.frame_unit == WFU::kRows;
   const PrefixOp op = ClassifyPrefixOp(window.function);
@@ -2888,12 +2888,15 @@ StatusOr<bool> TryComputeSlidingFrame(
              is_ext = op == PrefixOp::kMin || op == PrefixOp::kMax;
   const bool is_cnt_star = IsCountStarWindow(window);
   int64_t soff = 0, eoff = 0;
-  // Keep non-ROWS AVG on the general frame evaluator.
-  if (!physical && is_avg) return false;
   if (physical && !ParseSlidingRowsBounds(window, &soff, &eoff)) return false;
   const size_t m = ordered.size();
   if (!m) return true;
   if (m > INT64_MAX) return Status::kTooBigData;
+  const auto exclude = window.exclusion;
+  const bool peers = exclude == WFE::kGroup || exclude == WFE::kTies;
+  if (peers && !window.order_by.empty() &&
+      (peer_end.size() != m || order_values.empty()))
+    return false;
   optional<size_t> slot;
   const Value* literal = nullptr;
   if (!is_cnt_star) {
@@ -2968,7 +2971,8 @@ StatusOr<bool> TryComputeSlidingFrame(
                                  literal_offset(window.frame_end.offset)
                              ? RowWorkers(m)
                              : 1;
-  if (!is_cnt_star && m >= 4096 && (is_ext || workers > 1) && grant &&
+  if (!is_cnt_star && m >= 4096 &&
+      (is_ext || workers > 1 || exclude != WFE::kNone) && grant &&
       !grant->SpillRequested() &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
       leaves <= tree.max_size() / 2 &&
@@ -2989,6 +2993,11 @@ StatusOr<bool> TryComputeSlidingFrame(
     }
   }
   auto fold = [&](Summary& dst, size_t l, size_t r) {
+    if (l >= r) return true;
+    if (is_cnt_star) {
+      dst.count += static_cast<int64_t>(r - l);
+      return true;
+    }
     if (!tree.empty()) {
       while (l < r && l % block) merge(dst, one(l++));
       while (l < r && r % block) merge(dst, one(--r));
@@ -3050,14 +3059,33 @@ StatusOr<bool> TryComputeSlidingFrame(
           }
           const auto [lo, hi] = bounds;
           auto& result = (*out)[ordered[k]];
-          if (is_cnt_star) {
-            result =
-                Value(lo > hi ? int64_t{0} : static_cast<int64_t>(hi - lo + 1));
-            continue;
-          }
           if (lo > hi) {
             acc = {};
             left = right = 0;
+          } else if (exclude != WFE::kNone) {
+            // EXCLUDE splits a frame around the current row or its peer
+            // group. Clip both halves: the current row can be outside the
+            // frame even when some of its peers are inside it.
+            size_t first = k, after = k + 1;
+            if (peers) {
+              if (window.order_by.empty()) {
+                first = 0;
+                after = m;
+              } else {
+                first = static_cast<size_t>(R::lower_bound(peer_end, k) -
+                                            peer_end.begin());
+                after = peer_end[k] + 1;
+              }
+            }
+            acc = {};
+            if (!fold(acc, lo, std::min(first, hi + 1)) ||
+                !fold(acc, std::max(lo, after), hi + 1))
+              return false;
+            if (exclude == WFE::kTies && lo <= k && k <= hi &&
+                !fold(acc, k, k + 1))
+              return false;
+          } else if (is_cnt_star) {
+            acc.count = static_cast<int64_t>(hi - lo + 1);
           } else {
             // RANGE offset arithmetic need not preserve monotonicity.
             bool restart = right <= lo || lo < left || hi + 1 < right;

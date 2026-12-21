@@ -1111,7 +1111,6 @@ TEST(WindowEvalTest, SlidingIntegerAvgRemovesMinimumWithoutNegatingIt) {
                    .ascending = true,
                    .nulls_first = std::nullopt}};
   avg.has_frame = true;
-  avg.frame_unit = WindowFrameUnit::kRows;
   avg.frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
                      .offset = ConstantValueExp(Value(1))};
   avg.frame_end = {.type = WindowFrameBoundType::kCurrentRow,
@@ -1119,14 +1118,20 @@ TEST(WindowEvalTest, SlidingIntegerAvgRemovesMinimumWithoutNegatingIt) {
   relational_detail::CteMap ctes;
   std::vector<std::vector<Value>> out;
 
-  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
-      ctx, {&avg}, rows, schema, nullptr, ctes, &out));
+  for (auto unit : {WindowFrameUnit::kRows, WindowFrameUnit::kRange,
+                    WindowFrameUnit::kGroups}) {
+    SCOPED_TRACE(static_cast<int>(unit));
+    avg.frame_unit = unit;
+    out.clear();
+    ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+        ctx, {&avg}, rows, schema, nullptr, ctes, &out));
 
-  ASSERT_EQ(out.size(), 1U);
-  EXPECT_EQ(
-      out.front(),
-      (std::vector<Value>{Value(-0x1p63), Value(-0.5), Value(-0.5),
-                          Value(-0x1p63), Value(), Value(0x1p53), Value(0.5)}));
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out.front(),
+              (std::vector<Value>{Value(-0x1p63), Value(-0.5), Value(-0.5),
+                                  Value(-0x1p63), Value(), Value(0x1p53),
+                                  Value(0.5)}));
+  }
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 

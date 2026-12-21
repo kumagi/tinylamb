@@ -72,6 +72,20 @@ theorem evict_bits (whole removed : BitVec 128) (n : Int) (rest : State)
   · apply Int.bmod_eq_of_le <;> omega
   · omega
 
+/-- Multiplicity of a row in the clipped half-open folds of
+TryComputeSlidingFrame. For CURRENT ROW use [k,k+1), for GROUP and TIES
+use the peer interval containing k. TIES retains k only within the frame.
+Equality of counts per position also rules out duplicate contributions. -/
+theorem exclude_multiplicity (lo stop first after k row : Nat) (ties : Bool)
+    (peer : first ≤ k ∧ k < after) :
+    (if lo ≤ row ∧ row < min first stop then 1 else 0) +
+    (if max lo after ≤ row ∧ row < stop then 1 else 0) +
+    (if ties = true ∧ lo ≤ k ∧ k < stop ∧ row = k then 1 else 0) =
+    (if lo ≤ row ∧ row < stop ∧
+        (row < first ∨ after ≤ row ∨ (ties = true ∧ row = k)) then 1 else 0) := by
+  cases ties <;> simp only [Bool.false_eq_true, false_and, or_false, true_and] <;>
+    (repeat' first | contradiction | omega | split)
+
 /-- Partition the non-NULL rows into the still-live overlap and the ordered
 prefix to be removed. The length bound includes the overlap. -/
 def withPrefix (rest : State) (xs : List (BitVec 64)) : State :=
