@@ -2802,6 +2802,46 @@ TEST(HighProgramTest, DynamicInComparesMixedNumbersAndNullableDates) {
     CheckBuiltinStage(schema, input, expr, {2, 1, 0, 3, 1}, {});
 }
 
+TEST(HighProgramTest,
+     ComparisonAndNullIfBindMissingOperandsWithoutSkippingErrors) {
+  using enum ValueType;
+  const Schema schema(
+      "t", {Column("n", kInt64), Column("x", kDouble), Column("a", kNumeric),
+            Column("d", kDate), Column("s", kVarChar)});
+  const auto missing = ConstantValueExp(Value());
+  DataChunk input(schema);
+  input.Append(
+      Row({Value(2), Value(-0.0), Value::Numeric(Numeric128::FromInt64(5, 2)),
+           Value::DateFromDays(-1), Value("text")}));
+  input.Append(Row({Value(), Value(), Value(), Value(), Value()}));
+  input.Append(Row({Value(0), Value(3.5), Value::Numeric(Numeric128::Zero(4)),
+                    Value::DateFromDays(1), Value("")}));
+  const std::vector<uint32_t> all{1, 0, 2, 0};
+  for (auto name : {"n", "x", "a", "d", "s"}) {
+    SCOPED_TRACE(name);
+    const auto column = ColumnValueExp(name);
+    for (auto op : {BinaryOperation::kEquals, BinaryOperation::kIsDistinctFrom,
+                    BinaryOperation::kIsNotDistinctFrom}) {
+      CheckBuiltinStage(schema, input, BinaryExpressionExp(column, op, missing),
+                        all, {});
+      CheckBuiltinStage(schema, input, BinaryExpressionExp(missing, op, column),
+                        all, {});
+    }
+    CheckBuiltinStage(schema, input,
+                      FunctionCallExp("nullif", {column, missing}), all, {});
+    CheckBuiltinStage(schema, input,
+                      FunctionCallExp("nullif", {missing, column}), all, {});
+  }
+  const auto checked =
+      BinaryExpressionExp(ConstantValueExp(Value(10)), BinaryOperation::kModulo,
+                          ColumnValueExp("n"));
+  for (const auto& expr :
+       {BinaryExpressionExp(missing, BinaryOperation::kEquals, checked),
+        BinaryExpressionExp(checked, BinaryOperation::kIsDistinctFrom, missing),
+        FunctionCallExp("nullif", {missing, checked})})
+    CheckBuiltinStage(schema, input, expr, {0, 1}, {2});
+}
+
 TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
   const Schema schema(
       "t", {Column("x", ValueType::kDouble), Column("n", ValueType::kInt64)});

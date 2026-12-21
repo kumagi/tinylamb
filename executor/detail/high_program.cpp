@@ -126,6 +126,34 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     code.push_back({kBinary, root, root + 1, BinaryOperation::kNotEquals});
     return true;
   };
+  // Comparisons and NULLIF bind a syntactic NULL from its sibling.
+  // A parameter that happens to be NULL must remain rebindable.
+  auto binary = [&](auto&& emit, const Expression& left, BinaryOperation op,
+                    const Expression& right, bool nullif) {
+    using enum LambScalar::Kind;
+    const bool compare = LambScalar::IsComparisonPredicate(op);
+    auto operand = [&](const Expression& e) {
+      if (code.size() >= UINT32_MAX) return false;
+      if (compare && null_literal(e))
+        code.push_back({kNull});
+      else if (!emit(emit, e))
+        return false;
+      return code.size() < UINT32_MAX && !collated(code.back()) &&
+             !(nullif && boolean(code.back()));
+    };
+    if (!operand(left)) return false;
+    const auto lhs = static_cast<uint32_t>(code.size() - 1);
+    if (!operand(right)) return false;
+    const auto rhs = static_cast<uint32_t>(code.size() - 1);
+    if (compare && null_literal(left)) code[lhs].type = code[rhs].type;
+    if (compare && null_literal(right)) code[rhs].type = code[lhs].type;
+    const auto type =
+        LambScalar::BinaryResult(op, code[lhs].type, code[rhs].type);
+    if (!type) return false;
+    code.push_back({nullif ? kNullIf : kBinary, lhs, rhs, op,
+                    nullif ? code[lhs].type : *type});
+    return true;
+  };
   // Emit in SQL evaluation order. In particular, a NULL sibling cannot
   // suppress an earlier overflowing intermediate.
   auto emit = [&](auto&& self, const Expression& expr) -> bool {
@@ -283,6 +311,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const bool if_error = call && call->FuncId() == F::kIferror;
       if (call && !coalesce && !if_error && call->FuncId() != F::kIf) {
         const auto& args = call->Args();
+        if (call->FuncId() == F::kNullif)
+          return args.size() == 2 &&
+                 binary(self, args[0], BinaryOperation::kEquals, args[1], true);
         const bool extrema =
             call->FuncId() == F::kGreatest || call->FuncId() == F::kLeast;
         if (args.empty() || (!extrema && args.size() > 3) ||
@@ -341,13 +372,6 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
               boolean(code.back()))
             return false;
           third = code.back().type;
-        }
-        if (call->FuncId() == F::kNullif) {
-          if (args.size() != 2 || collated(code[child]) || collated(code[rhs]))
-            return false;
-          code.push_back({kNullIf, child, rhs, BinaryOperation::kEquals,
-                          code[child].type});
-          return true;
         }
         const auto type = LambScalar::BuiltinResult(
             call->FuncId(), code[child].type, second, third);
@@ -455,15 +479,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     } else {
       if (expr->Type() != TypeTag::kBinaryExp) return false;
       const auto& b = expr->AsBinaryExpression();
-      if (!self(self, b.Left())) return false;
-      const auto lhs = static_cast<uint32_t>(code.size() - 1);
-      if (!self(self, b.Right())) return false;
-      const auto type =
-          LambScalar::BinaryResult(b.Op(), code[lhs].type, code.back().type);
-      if (!type) return false;
-      if (collated(code[lhs]) || collated(code.back())) return false;
-      code.push_back({LambScalar::Kind::kBinary, lhs,
-                      static_cast<uint32_t>(code.size() - 1), b.Op(), *type});
+      return binary(self, b.Left(), b.Op(), b.Right(), false);
     }
     return true;
   };
