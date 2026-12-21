@@ -35,6 +35,7 @@
 #include "expression/exact_sum.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/stage_opt.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
@@ -2757,6 +2758,7 @@ void OocGroupAggSink::BindReduction(
     else
       for (const auto& child : stages->unique) add_frame(child.stage);
     stages->stage_program = StageProgram::Build(nullptr, programs, in_cols);
+    PlanStageRegions(stages->stage_program, programs);
     if (want_jit) {
       std::vector<std::span<const LambScalar::DecimalInput>> frames;
       if (packed) {
