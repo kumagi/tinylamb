@@ -1111,6 +1111,54 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       push(std::move(p), cost, rows);
     }
   }
+  if (!req.require_row_position && tbl.IndexCount() >= 2 && !disjs.empty()) {
+    for (const Expr& disj : disjs) {
+      if (disj != filter && !can_pre) {
+        continue;
+      }
+      const auto parts = relational_detail::SplitDisjuncts(disj);
+      if (parts.size() < 2) {
+        continue;
+      }
+      std::vector<BitmapIndexRange> ors;
+      std::unordered_set<const Index*> used_idxs;
+      double sum_part_rows = 0.0;
+      for (const Expr& part : parts) {
+        const auto dr = plan_detail::ExtractFilterBounds(part, sc);
+        const Index* best_idx = nullptr;
+        const FilterRange* best_r = nullptr;
+        double best_est = std::numeric_limits<double>::infinity();
+        for (size_t ioff = 0; ioff < tbl.IndexCount(); ++ioff) {
+          const Index& cand_idx = tbl.GetIndex(ioff);
+          const FilterRange* r = LeadingKeyRange(cand_idx, dr);
+          if (r == nullptr) {
+            continue;
+          }
+          const double est =
+              r->IsEq()
+                  ? EqualityPrefixRows(st, cand_idx, {*r->min})
+                  : std::max(1.0, ToD(st.Rows()) * Selectivity(st, sc, part));
+          if (est < best_est) {
+            best_est = est;
+            best_idx = &cand_idx;
+            best_r = r;
+          }
+        }
+        if (best_idx == nullptr || best_r == nullptr) {
+          ors.clear();
+          break;
+        }
+        used_idxs.insert(best_idx);
+        sum_part_rows += std::max(1.0, best_est);
+        ors.push_back(MakeBitmapRange(*best_idx, *best_r));
+      }
+      if (ors.size() == parts.size() && used_idxs.size() >= 2) {
+        push_bm(std::move(ors), BitmapCombine::kOr,
+                std::max(1.0, fsel * ToD(st.Rows())),
+                std::max(1.0, sum_part_rows));
+      }
+    }
+  }
   if (!req.require_row_position && one_disj) {
     if (auto alt = BuildMultiIndexCovering(tbl, st, ranges, filter, scan_pred,
                                            fb_sel, fsel, rel)) {

@@ -4548,6 +4548,48 @@ TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
   ASSERT_EQ(non_adj_rw->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(non_adj_rw->AsBinaryExpression().Op(), BinaryOperation::kOr);
   EXPECT_EQ(non_adj_rw->AsBinaryExpression().Left()->Type(), TypeTag::kInExp);
+
+  // IN ∩ range and IN - != pruning: a IN (1, 2, 3) AND a >= 3 -> a = 3 AND ...
+  const Expression in_and_ge = BinaryExpressionExp(
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col_a, BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{3}))));
+  const Expression in_and_ge_rw = ab_rw.Rewrite(in_and_ge);
+  ASSERT_EQ(in_and_ge_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(in_and_ge_rw->AsBinaryExpression().Op(), BinaryOperation::kAnd);
+  ASSERT_EQ(in_and_ge_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(
+      in_and_ge_rw->AsBinaryExpression().Left()->AsBinaryExpression().Op(),
+      BinaryOperation::kEquals);
+  EXPECT_EQ(in_and_ge_rw->AsBinaryExpression()
+                .Left()
+                ->AsBinaryExpression()
+                .Right()
+                ->AsConstantValue()
+                .GetValue(),
+            Value(int64_t{3}));
+
+  const Expression in_and_neq = BinaryExpressionExp(
+      InExpressionExp(col_a, {ConstantValueExp(Value(int64_t{1})),
+                              ConstantValueExp(Value(int64_t{2})),
+                              ConstantValueExp(Value(int64_t{3}))}),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(col_a, BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(int64_t{2}))));
+  const Expression in_and_neq_rw = ab_rw.Rewrite(in_and_neq);
+  ASSERT_EQ(in_and_neq_rw->Type(), TypeTag::kBinaryExp);
+  ASSERT_EQ(in_and_neq_rw->AsBinaryExpression().Left()->Type(),
+            TypeTag::kInExp);
+  EXPECT_EQ(in_and_neq_rw->AsBinaryExpression()
+                .Left()
+                ->AsInExpression()
+                .List()
+                .size(),
+            2U);
 }
 
 }  // namespace tinylamb

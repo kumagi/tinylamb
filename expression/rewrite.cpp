@@ -1781,6 +1781,128 @@ E R_OrToIn(const E& expr) {
   }
   return changed ? CombineDisjuncts(kept) : E{};
 }
+E R_PruneInWithCompare(const E& expr) {
+  const VE conjs = SplitConjuncts(expr);
+  if (conjs.size() < 2) {
+    return {};
+  }
+  struct CmpConstraint {
+    size_t conj_idx;
+    E target;
+    BO op;
+    Value bound;
+  };
+  std::vector<CmpConstraint> cmps;
+  for (size_t i = 0; i < conjs.size(); ++i) {
+    if (!HasType(conjs[i], TT::kBinaryExp)) continue;
+    const auto& bin = AsBin(conjs[i]);
+    BO op = bin.Op();
+    if (op != BO::kNotEquals && op != BO::kLessThan &&
+        op != BO::kLessThanEquals && op != BO::kGreaterThan &&
+        op != BO::kGreaterThanEquals) {
+      continue;
+    }
+    const E* tgt = nullptr;
+    const E* lit = nullptr;
+    if (!IsConst(bin.Left()) && IsConst(bin.Right())) {
+      tgt = &bin.Left();
+      lit = &bin.Right();
+    } else if (IsConst(bin.Left()) && !IsConst(bin.Right())) {
+      tgt = &bin.Right();
+      lit = &bin.Left();
+      op = FlipComparison(op);
+    } else {
+      continue;
+    }
+    const Value& v = CVal(*lit);
+    if (v.IsNull() || v.IsUnsigned() || v.IsCaseInsensitive() ||
+        v.IsInterval() ||
+        (v.type != VT::kInt64 && v.type != VT::kDate &&
+         v.type != VT::kVarChar)) {
+      continue;
+    }
+    cmps.push_back({i, *tgt, op, v});
+  }
+  if (cmps.empty()) {
+    return {};
+  }
+  auto satisfies = [](const Value& item, BO op, const Value& bound) -> bool {
+    if (item.type != bound.type || item.IsNull() || item.IsUnsigned() ||
+        item.IsCaseInsensitive() || item.IsInterval()) {
+      return true;
+    }
+    const int c = CompareForOrderBy(item, bound);
+    switch (op) {
+      case BO::kNotEquals:
+        return c != 0;
+      case BO::kLessThan:
+        return c < 0;
+      case BO::kLessThanEquals:
+        return c <= 0;
+      case BO::kGreaterThan:
+        return c > 0;
+      case BO::kGreaterThanEquals:
+        return c >= 0;
+      default:
+        return true;
+    }
+  };
+  VE out = conjs;
+  bool changed = false;
+  for (size_t i = 0; i < conjs.size(); ++i) {
+    if (!HasType(conjs[i], TT::kInExp)) continue;
+    const auto& in_exp = AsIn(conjs[i]);
+    if (!in_exp.child_ || IsConst(in_exp.child_) || in_exp.list_.size() < 2 ||
+        !SafeDup(in_exp.child_)) {
+      continue;
+    }
+    if (ActS() != nullptr && CollationOfExpression(in_exp.child_, *ActS()) ==
+                                 Collation::kCaseInsensitive) {
+      continue;
+    }
+    bool all_plain_const = true;
+    for (const E& item : in_exp.list_) {
+      if (!IsConst(item) || CVal(item).IsNull() || CVal(item).IsUnsigned() ||
+          CVal(item).IsCaseInsensitive() || CVal(item).IsInterval()) {
+        all_plain_const = false;
+        break;
+      }
+    }
+    if (!all_plain_const) continue;
+    VE kept;
+    kept.reserve(in_exp.list_.size());
+    for (const E& item : in_exp.list_) {
+      const Value& iv = CVal(item);
+      bool ok = true;
+      for (const CmpConstraint& cc : cmps) {
+        if (!Same(in_exp.child_, cc.target)) continue;
+        const size_t lo = std::min(i, cc.conj_idx);
+        const size_t hi = std::max(i, cc.conj_idx);
+        bool safe_span = true;
+        for (size_t k = lo; k <= hi; ++k) {
+          if (!ExpressionCannotThrowForPlanner(conjs[k]) ||
+              !SafeToReduceEvaluationCount(conjs[k])) {
+            safe_span = false;
+            break;
+          }
+        }
+        if (safe_span && !satisfies(iv, cc.op, cc.bound)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        kept.push_back(item);
+      }
+    }
+    if (!kept.empty() && kept.size() < in_exp.list_.size()) {
+      out[i] = kept.size() == 1 ? Bin(in_exp.child_, BO::kEquals, kept[0])
+                                : InExp(in_exp.child_, kept);
+      changed = true;
+    }
+  }
+  return changed ? CombineConjuncts(out) : E{};
+}
 E ToIvExpr(StatusOr<IntervalValue> iv) {
   StatusOr<std::string> t = iv.HasValue()
                                 ? iv.Value().TryToString()
@@ -2685,6 +2807,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("json_family_constant_fold", fn(), R_JsonFam);
     a1("numeric_widening_cast", Is(TT::kCastExp), ColCast<true>);
     a1("or_of_ranges_to_in", lr(BO::kOr), R_OrToIn);
+    a1("prune_in_with_compare", lr(BO::kAnd), R_PruneInWithCompare);
     a1("interval_normalize", Any(), R_IvNorm);
     a1("predicate_pushdown_case", Any(), R_PushCase);
     a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true,
