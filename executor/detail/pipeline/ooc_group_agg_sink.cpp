@@ -3497,8 +3497,15 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint64_t kMaxDenseSpan = 16384;
   static_assert(PipelineGroupTable::FitsGroupIds(kMaxDenseSpan, 1));  // NULL
   static constexpr size_t kDenseSlotBytes = sizeof(uint32_t);
-  static constexpr size_t kBucketEntryBytes =
-      sizeof(uint32_t) + sizeof(uint16_t);
+  struct BucketEntry {
+    uint32_t gid{kEmptyBucket};
+    uint16_t salt{0};
+    uint16_t pad{0};
+  };
+  static_assert(sizeof(BucketEntry) == 8);
+  static constexpr size_t kBucketEntryBytes = sizeof(BucketEntry);
+  static constexpr uint32_t kMissSplitBackoffTiles = 16;
+  static constexpr size_t kMissSplitMinProbeRows = 64;
   static constexpr uint8_t kKindMask = 0x07U;
   static constexpr uint8_t kKindEmpty = 0U;
   static constexpr uint8_t kKindInt64 = 1U;
@@ -3640,8 +3647,7 @@ struct OocGroupAggSink::CompactState {
     sums.clear();
     std::ranges::fill(initialized_sums, 0);
     std::vector<uint8_t>().swap(slot_meta);
-    std::vector<uint32_t>().swap(buckets);
-    std::vector<uint16_t>().swap(bucket_salts);
+    std::vector<BucketEntry>().swap(buckets);
     std::string().swap(str_arena);
     std::fill(key_types.begin(), key_types.end(), VT::kNull);
     std::fill(agg_expected_types.begin(), agg_expected_types.end(), VT::kNull);
@@ -3819,20 +3825,17 @@ struct OocGroupAggSink::CompactState {
   }
 
   void Rehash(size_t new_cap) {
-    std::vector<uint32_t> next(new_cap, kEmptyBucket);
-    std::vector<uint16_t> next_salts(new_cap, 0);
+    std::vector<BucketEntry> next(new_cap);
     const size_t mask = new_cap - 1;
     for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
       const uint64_t h = key_hashes[gid];
       size_t idx = static_cast<size_t>(h) & mask;
-      while (next[idx] != kEmptyBucket) {
+      while (next[idx].gid != kEmptyBucket) {
         idx = (idx + 1) & mask;
       }
-      next[idx] = gid;
-      next_salts[idx] = HashSalt(h);
+      next[idx] = BucketEntry{gid, HashSalt(h), 0};
     }
     buckets.swap(next);
-    bucket_salts.swap(next_salts);
   }
 
   [[nodiscard]] size_t ProbeBucketIndex(
@@ -3841,9 +3844,9 @@ struct OocGroupAggSink::CompactState {
     const size_t mask = buckets.size() - 1;
     const uint16_t salt = HashSalt(hash);
     size_t idx = static_cast<size_t>(hash) & mask;
-    while (buckets[idx] != kEmptyBucket &&
-           (bucket_salts[idx] != salt || key_hashes[buckets[idx]] != hash ||
-            !KeysMatch(buckets[idx], kvals, null_mask, strs))) {
+    while (buckets[idx].gid != kEmptyBucket &&
+           (buckets[idx].salt != salt || key_hashes[buckets[idx].gid] != hash ||
+            !KeysMatch(buckets[idx].gid, kvals, null_mask, strs))) {
       idx = (idx + 1) & mask;
     }
     return idx;
@@ -3859,7 +3862,7 @@ struct OocGroupAggSink::CompactState {
                               const std::string_view* strs) const noexcept {
     if (buckets.empty()) return {0, kEmptyBucket};
     const size_t idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
-    return {idx, buckets[idx]};
+    return {idx, buckets[idx].gid};
   }
 
   [[nodiscard]] size_t NextRehashDeltaBytes() const noexcept {
@@ -3948,8 +3951,7 @@ struct OocGroupAggSink::CompactState {
     key_hashes.push_back(hash);
     slots.resize(num_groups * layout.updates.size());
     slot_meta.resize(num_groups * layout.updates.size(), kKindEmpty);
-    buckets[idx] = gid;
-    bucket_salts[idx] = HashSalt(hash);
+    buckets[idx] = BucketEntry{gid, HashSalt(hash), 0};
     return gid;
   }
 
@@ -4990,8 +4992,8 @@ struct OocGroupAggSink::CompactState {
   std::vector<uint64_t> key_hashes;
   std::vector<CompactAggSlot> slots;
   std::vector<uint8_t> slot_meta;
-  std::vector<uint32_t> buckets;
-  std::vector<uint16_t> bucket_salts;
+  std::vector<BucketEntry> buckets;
+  uint32_t miss_split_skip_tiles{0};
   std::string str_arena;
   std::vector<ValueType> key_types;
   std::vector<ValueType> agg_expected_types;
@@ -6823,10 +6825,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // worker-resident grant-billed u16[] miss_buf, and flush misses in ascending
   // index order at tile end. On mid-tile spill_prefix (which resets compact_),
   // restart Phase 1 from miss_idx + 1 so no gid is stale, no row is
-  // double-updated, and aggregate error order matches row order.
+  // double-updated, and aggregate error order matches row order. When a tile
+  // exhibits >25% misses, adaptively run single-pass with prefetch for
+  // kMissSplitBackoffTiles tiles so high-NDV streams avoid double load/probe.
   size_t tile_start = 0;
   while (tile_start < active_rows) {
-    if (ensure_miss_buf()) {
+    bool use_two_phase = false;
+    if (compact_->miss_split_skip_tiles > 0) {
+      --compact_->miss_split_skip_tiles;
+    } else {
+      use_two_phase = ensure_miss_buf();
+    }
+    if (use_two_phase) {
       compact_miss_buf_.clear();
       for (size_t idx = tile_start; idx < active_rows; ++idx) {
         if ((idx & 4095U) == 0) {
@@ -6900,6 +6910,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       if (compact_miss_buf_.empty()) {
         break;
       }
+      const size_t probed = active_rows - tile_start;
+      if (probed >= CompactState::kMissSplitMinProbeRows &&
+          compact_miss_buf_.size() * 4 > probed) {
+        compact_->miss_split_skip_tiles = CompactState::kMissSplitBackoffTiles;
+      }
       has_last_i64_key = false;
       has_last_pair_key = false;
       bool restarted = false;
@@ -6908,6 +6923,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
         const size_t idx = compact_miss_buf_[mi];
+        if (use_prefetch_i64 && mi + 8 < compact_miss_buf_.size() &&
+            !compact_->buckets.empty()) {
+          const size_t bmask = compact_->buckets.size() - 1;
+          const size_t p_idx = compact_miss_buf_[mi + 8];
+          __builtin_prefetch(
+              &compact_->buckets[static_cast<size_t>(compact_hashes_[p_idx]) &
+                                 bmask],
+              0, 1);
+        }
         uint16_t null_mask = 0;
         size_t extra_str_bytes = 0;
         load_key(rows[idx], &null_mask, &extra_str_bytes);
@@ -6929,7 +6953,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
         const size_t phys_r = rows[idx];
-        if (rows.indices && idx > agg_batch_start && phys_r == rows[idx - 1]) {
+        if (rows.indices && idx > agg_batch_start && idx > tile_start &&
+            phys_r == rows[idx - 1]) {
           compact_gids_[idx] = compact_gids_[idx - 1];
           continue;
         }
@@ -6946,6 +6971,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             kvals[1] == last_pair_k1) {
           compact_gids_[idx] = last_pair_gid;
           continue;
+        }
+        if (use_prefetch_i64 && idx + 8 < active_rows &&
+            !compact_->buckets.empty()) {
+          const size_t bmask = compact_->buckets.size() - 1;
+          __builtin_prefetch(
+              &compact_->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
+                                 bmask],
+              0, 1);
         }
         RETURN_IF_FAIL(
             insert_missing_key(idx, null_mask, extra_str_bytes, nullptr));

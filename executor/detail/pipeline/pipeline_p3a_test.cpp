@@ -4567,6 +4567,106 @@ TEST(PipelineP3aTest, CompactGroupAggHitMissSplitDuplicatesSpillAndErrorOrder) {
   }
 }
 
+TEST(PipelineP3aTest,
+     CompactGroupAggAdaptiveHitMissBackoffAndPackedBucketEntry) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3a_c1_adaptive_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  const Schema in_schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "g", {Column("k", ValueType::kInt64), Column("sum_v", ValueType::kInt64),
+            Column("cnt", ValueType::kInt64)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*")),
+  };
+
+  auto run_stream = [&](bool tight_budget, bool with_selection) {
+    std::optional<OpBudgetOverrideGuard> guard;
+    if (tight_budget) {
+      guard.emplace(8ULL << 10);
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              tight_budget ? (16ULL << 10) : (16ULL << 20),
+                              tight_budget ? (16ULL << 10) : (16ULL << 20)));
+    std::unordered_map<int64_t, std::pair<int64_t, int64_t>> expected;
+    std::vector<Row> rows;
+    PipelineContext pctx(&ro, std::move(grant), 1);
+    {
+      auto sink = std::make_shared<OocGroupAggSink>(
+          in_schema, std::vector<Expression>{ColumnValueExp("k")}, aggs,
+          out_schema, tight_budget ? "C1AdaptiveSpill" : "C1AdaptiveMem");
+      ASSERT_SUCCESS(sink->Init(&pctx, 1));
+
+      // 20 tiles: tiles 0..17 have >25% unique keys (triggers single-pass
+      // backoff after tile 0 and re-samples at tile 17); tiles 18..19 repeat
+      // existing keys (hits + duplicate selection entries).
+      for (int64_t t = 0; t < 20; ++t) {
+        const size_t n = 128;
+        DataChunk chunk(in_schema, n);
+        std::vector<uint32_t> sel;
+        for (size_t i = 0; i < n; ++i) {
+          const int64_t k = (t < 18) ? ((t * 1000) + static_cast<int64_t>(i))
+                                     : static_cast<int64_t>(i % 16);
+          const int64_t v = (t * 7) + static_cast<int64_t>(i) + 1;
+          chunk.Append(Row({Value(k), Value(v)}));
+          if (with_selection) {
+            sel.push_back(static_cast<uint32_t>(i));
+            if (i % 17 == 0) {
+              sel.push_back(static_cast<uint32_t>(i));
+            }
+          } else {
+            expected[k].first += v;
+            expected[k].second += 1;
+          }
+        }
+        if (with_selection) {
+          chunk.SetSelection(sel);
+          for (const uint32_t pr : sel) {
+            const int64_t k = (t < 18) ? ((t * 1000) + static_cast<int64_t>(pr))
+                                       : static_cast<int64_t>(pr % 16);
+            const int64_t v = (t * 7) + static_cast<int64_t>(pr) + 1;
+            expected[k].first += v;
+            expected[k].second += 1;
+          }
+        }
+        ASSERT_SUCCESS(sink->Consume(&pctx, 0, chunk));
+      }
+      ASSERT_SUCCESS(sink->Combine(&pctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            sink->Finalize(&pctx));
+      ASSERT_SUCCESS(out_src->Open(&pctx));
+      DataChunk out_chunk;
+      while (true) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              out_src->NextBatch(&pctx, &out_chunk, 64));
+        if (!more) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          rows.push_back(out_chunk.RowAt(r));
+        }
+        out_chunk.Reset();
+      }
+    }
+
+    EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
+    ASSERT_EQ(rows.size(), expected.size());
+    for (const Row& r : rows) {
+      const auto it = expected.find(r[0].AsInt64());
+      ASSERT_NE(it, expected.end());
+      EXPECT_EQ(r[1].AsInt64(), it->second.first);
+      EXPECT_EQ(r[2].AsInt64(), it->second.second);
+    }
+  };
+
+  run_stream(/*tight_budget=*/false, /*with_selection=*/false);
+  run_stream(/*tight_budget=*/false, /*with_selection=*/true);
+  run_stream(/*tight_budget=*/true, /*with_selection=*/true);
+}
+
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
   if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;
