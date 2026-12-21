@@ -49,7 +49,11 @@ class ApplyPlan final : public PlanBase {
   }
   [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
   [[nodiscard]] static constexpr size_t RowsPerOuterRowEstimate(JoinKind kind) {
-    return kind == JoinKind::kSemi || kind == JoinKind::kAnti ? 1 : 10;
+    return (kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+            kind == JoinKind::kNullAwareAnti || kind == JoinKind::kMark ||
+            kind == JoinKind::kSingle)
+               ? 1
+               : 10;
   }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const Plan& InnerChild() const { return inner_child_; }

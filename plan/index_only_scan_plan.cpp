@@ -48,7 +48,8 @@ TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
             : ColumnStats(in_sc ? sc.GetColumn(s).Type() : ValueType::kNull));
   });
   TableStatistics res(Schema("", {}));
-  res.Assign(src.Rows(), std::move(cols));
+  res.Assign(src.Rows(), std::move(cols), /*layout_generation=*/0,
+             src.IsMeasured());
   return res;
 }
 
@@ -77,7 +78,7 @@ IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
       output_schema_(OutputSchema()),
       provided_order_(std::move(provided_order)) {
   if (IsUniquePoint(index_, begin_key_, end_key_)) {
-    stats_ = stats_.ScaleCardinality(1);
+    stats_ = stats_.ScaleCardinality(1, /*is_subset=*/true);
   }
 }
 

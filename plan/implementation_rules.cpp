@@ -3325,12 +3325,15 @@ Alts ImplAggregation(const RuleArgs& a) {
                 : ch.plan;
   const double hcost =
       rows + SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
+  auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
+  const double emit_rows =
+      pl.having != nullptr ? ToD(hash_plan->EmitRowCount()) : orows;
   Alts alts{
-      MkAlt(make_shared<HashAggregatePlan>(in, pl), hcost + carg, orows),
+      MkAlt(std::move(hash_plan), hcost + carg, emit_rows),
   };
   if (gkeys.empty() || ChildDeliversGroupKeyOrder(ch, gkeys)) {
     alts.push_back(MkAlt(make_shared<StreamAggregatePlan>(in, pl),
-                         (rows * 0.8) + carg, orows));
+                         (rows * 0.8) + carg, emit_rows));
   }
   return alts;
 }

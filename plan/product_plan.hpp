@@ -97,10 +97,7 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] const std::vector<ColumnName>& RightKeys() const {
     return right_cols_;
   }
-  void SetJoinNotes(std::vector<bool> key_null_safe, Expression residual_note) {
-    key_null_safe_ = std::move(key_null_safe);
-    residual_note_ = std::move(residual_note);
-  }
+  void SetJoinNotes(std::vector<bool> key_null_safe, Expression residual_note);
   [[nodiscard]] const std::vector<bool>& KeyNullSafe() const {
     return key_null_safe_;
   }
@@ -160,6 +157,10 @@ class ProductPlan final : public PlanBase {
   bool semi_reduction_{false};
   bool prefer_build_left_{false};
   std::optional<LookupSeek> lookup_seek_;
+  std::optional<size_t> unmatched_left_{};
+  std::optional<size_t> unmatched_right_{};
+  bool left_unique_on_keys_{false};
+  bool right_unique_on_keys_{false};
   Schema output_schema_;
   TableStatistics stats_;
   size_t unmeasured_rows_{UnmeasuredRows()};

@@ -20,14 +20,14 @@ class SetOperationPlan final : public PlanBase {
       : children_(std::move(children)),
         operation_(operation),
         schema_(GenerateSchema()),
-        stats_(TableStatistics(schema_).ScaleCardinality(EmitRowCount())) {}
+        stats_(GenerateStats()) {}
   SetOperationPlan(std::vector<Plan> children, SetOperationKind operation,
                    std::vector<SortKey> order_keys)
       : children_(std::move(children)),
         operation_(operation),
         order_keys_(std::move(order_keys)),
         schema_(GenerateSchema()),
-        stats_(TableStatistics(schema_).ScaleCardinality(EmitRowCount())) {}
+        stats_(GenerateStats()) {}
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kSetOperation;
@@ -86,6 +86,7 @@ class SetOperationPlan final : public PlanBase {
 
  private:
   [[nodiscard]] Schema GenerateSchema() const;
+  [[nodiscard]] TableStatistics GenerateStats() const;
   std::vector<Plan> children_;
   SetOperationKind operation_{SetOperationKind::kUnionAll};
   std::vector<SortKey> order_keys_;

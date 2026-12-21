@@ -682,10 +682,12 @@ TEST_F(AggregateShapeTest, EveryShapeCarriesTheSamePayloadAndOutputShape) {
     EXPECT_EQ(plan->EstimatedGroups(), 3.0);
     EXPECT_EQ(plan->AccessRowCount(), plan->Child()->AccessRowCount());
     EXPECT_EQ(plan->ScanSource(), plan->Child()->ScanSource());
-    // One row per group, so the estimate the rule computed is the row count the
-    // parent sees.
-    EXPECT_EQ(plan->EmitRowCount(), 3U);
-    EXPECT_EQ(plan->GetStats().Rows(), 3U);
+    // HAVING selectivity filters the 3 estimated groups identically for both
+    // shapes while preserving EstimatedGroups() for hash-table sizing.
+    EXPECT_LE(plan->EmitRowCount(), 3U);
+    EXPECT_GT(plan->EmitRowCount(), 0U);
+    EXPECT_EQ(plan->EmitRowCount(), hash->EmitRowCount());
+    EXPECT_EQ(plan->GetStats().Rows(), plan->EmitRowCount());
     EXPECT_EQ(plan->GetStats().Columns(), plan->GetSchema().ColumnCount());
     // keys then aggregates: the output row shape the HAVING scope and the
     // projection above both rely on.

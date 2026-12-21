@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numeric>
 #include <ostream>
 
@@ -45,30 +46,141 @@ bool ChildOrderSurvivesSpill(const Plan& child) {
   return false;
 }
 
+std::vector<ValueFrequency> UnitCounts(const std::vector<ValueFrequency>& src,
+                                       size_t max_entries,
+                                       double dist_scale = 1.0,
+                                       bool filter_scaled = false) {
+  if (max_entries == 0 || src.empty()) {
+    return {};
+  }
+  std::vector<ValueFrequency> out;
+  out.reserve(std::min(src.size(), max_entries));
+  for (const ValueFrequency& vf : src) {
+    if (filter_scaled && !(static_cast<double>(vf.count) * dist_scale >= 1.0)) {
+      continue;
+    }
+    ValueFrequency copy = vf;
+    copy.count = 1;
+    out.push_back(std::move(copy));
+    if (out.size() == max_entries) {
+      break;
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 TableStatistics EstimateDistinctPlanStats(const Plan& child,
                                           const Exprs& distinct_on) {
   TableStatistics st = child->GetStats();
   const Schema& sc = child->GetSchema();
-  if (st.Rows() == 0 || sc.ColumnCount() == 0) {
+  const size_t ncols = sc.ColumnCount();
+  if (st.Rows() == 0 || ncols == 0) {
+    st.ClearLayoutProofs();
     return st;
   }
   std::vector<size_t> keys;
-  keys.reserve(distinct_on.size());
-  for (const Expression& e : distinct_on) {
-    const int off = (e && e->Type() == TypeTag::kColumnValue)
-                        ? sc.Offset(e->AsColumnValue().GetColumnName())
-                        : -1;
-    if (off < 0) {
-      keys.clear();
-      break;
+  bool expr_distinct_on = false;
+  if (!distinct_on.empty()) {
+    keys.reserve(distinct_on.size());
+    for (const Expression& e : distinct_on) {
+      const int off = (e && e->Type() == TypeTag::kColumnValue)
+                          ? sc.Offset(e->AsColumnValue().GetColumnName())
+                          : -1;
+      if (off < 0) {
+        keys.clear();
+        expr_distinct_on = true;
+        break;
+      }
+      keys.push_back(static_cast<size_t>(off));
     }
-    keys.push_back(static_cast<size_t>(off));
   }
-  return st.ScaleToRows(
-      keys.empty() ? EstimateDistinctRowCount(st, sc.ColumnCount())
-                   : ClampRows(st.EstimateDistinctRows(keys), st.Rows()));
+  const size_t out_rows =
+      keys.empty() ? EstimateDistinctRowCount(st, ncols)
+                   : ClampRows(st.EstimateDistinctRows(keys), st.Rows());
+  const TableStatistics scaled =
+      st.ScaleCardinality(out_rows, /*is_subset=*/true);
+  if (expr_distinct_on) {
+    TableStatistics out = scaled;
+    out.ClearLayoutProofs();
+    return out;
+  }
+  std::vector<uint8_t> is_key(ncols, distinct_on.empty() ? 1U : 0U);
+  size_t key_count = distinct_on.empty() ? ncols : 0;
+  if (!distinct_on.empty()) {
+    for (const size_t k : keys) {
+      if (k < ncols && is_key[k] == 0U) {
+        is_key[k] = 1U;
+        ++key_count;
+      }
+    }
+  }
+  const bool single_key = key_count == 1;
+  std::vector<ColumnStats> cols;
+  cols.reserve(ncols);
+  for (size_t i = 0; i < ncols; ++i) {
+    if (i >= st.Columns()) {
+      cols.emplace_back(sc.GetColumn(i).Type());
+      continue;
+    }
+    const ColumnStats& orig = st.Column(i);
+    if (is_key[i] == 0U) {
+      ColumnStats c = scaled.Column(i);
+      const bool keep_norms = orig.NormsExactUpper();
+      c.ClearLayoutProofs();
+      if (keep_norms) {
+        c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+      }
+      cols.push_back(std::move(c));
+      continue;
+    }
+    if (!orig.IsMeasured()) {
+      cols.emplace_back(orig.Type());
+      continue;
+    }
+    if (single_key) {
+      const size_t null_cnt = (orig.NullCount() > 0 && out_rows > 0) ? 1 : 0;
+      const size_t nn = out_rows > null_cnt ? out_rows - null_cnt : 0;
+      const double linf = nn > 0 ? 1.0 : 0.0;
+      const double l2 = std::sqrt(static_cast<double>(nn));
+      ColumnStats c = ColumnStats::FromRawParts(
+          orig.Type(), nn, null_cnt, nn, {},
+          UnitCounts(orig.LowestValues(), nn),
+          UnitCounts(orig.HighestValues(), nn),
+          UnitCounts(orig.MostCommonValues(), nn, orig.DistScale(),
+                     /*filter_scaled=*/true),
+          0.0, l2, linf, orig.AvgWidthBytes(), orig.CollationId(),
+          /*norms_exact_upper=*/true, /*is_measured=*/true,
+          /*is_non_decreasing=*/false, orig.BaseDomainNdv(), orig.HllPtr(),
+          orig.HasTruncatedValues());
+      if (orig.VectorStats().has_value()) {
+        c.SetVectorStats(orig.VectorStats());
+      }
+      cols.push_back(std::move(c));
+      continue;
+    }
+    // Multi-column DISTINCT keeps every distinct value of each key column
+    // (do not Yao-shrink NDV via ScaleToRows).
+    ColumnStats c = scaled.Column(i);
+    size_t null_cnt = 0;
+    if (orig.NonNullCount() == 0 && orig.NullCount() > 0) {
+      null_cnt = out_rows;
+    } else if (orig.NullCount() > 0 && out_rows > 0) {
+      null_cnt = std::clamp<size_t>(c.NullCount(), 1,
+                                    std::min(orig.NullCount(), out_rows));
+    }
+    const size_t nn = out_rows > null_cnt ? out_rows - null_cnt : 0;
+    const size_t ndv = nn == 0 ? 0 : std::min(orig.Distinct(), nn);
+    c.SetCounts(nn, null_cnt, ndv);
+    c.SetHll(orig.HllPtr());
+    c.ClearLayoutProofs();
+    cols.push_back(std::move(c));
+  }
+  TableStatistics out(sc);
+  out.Assign(out_rows, std::move(cols), /*layout_generation=*/0,
+             st.IsMeasured());
+  return out;
 }
 
 DistinctPlan::DistinctPlan(Plan child, Exprs distinct_on)

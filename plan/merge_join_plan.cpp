@@ -14,6 +14,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "type/column_name.hpp"
@@ -43,16 +44,27 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
                       IsNullAwareAntiJoinKind(kind_)
                   ? left_->GetSchema()
                   : left_->GetSchema() + right_->GetSchema()),
-      stats_(left_->GetStats().ScaleCardinality(
-          EstimatedJoinRowCount(kind_, left_->GetStats().Rows(),
-                                right_->GetStats().Rows(), estimated_rows))) {
+      stats_([&]() {
+        const size_t lr = left_->EmitRowCount();
+        const size_t rr = right_->EmitRowCount();
+        const size_t m = estimated_rows.value_or(plan_detail::SatMul(lr, rr));
+        const size_t out_rows =
+            EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
+        plan_detail::JoinedStatsOptions opts;
+        if (IsLeftOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
+          opts.unmatched_left = lr - std::min(lr, m);
+        }
+        if (IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
+          opts.unmatched_right = rr - std::min(rr, m);
+        }
+        return plan_detail::JoinedStats(left_->GetStats(), left_->GetSchema(),
+                                        right_->GetStats(), right_->GetSchema(),
+                                        kind_, out_rows, left_keys_,
+                                        right_keys_, opts);
+      }()) {
   const bool keys_valid =
       !left_keys_.empty() && left_keys_.size() == right_keys_.size();
   CHECK_MSG(keys_valid, "MergeJoinPlan requires equally-sized non-empty keys");
-  if (!IsSemiJoinKind(kind_) && !IsAntiJoinKind(kind_) &&
-      !IsNullAwareAntiJoinKind(kind_)) {
-    stats_.Concat(right_->GetStats().ScaleCardinality(stats_.Rows()));
-  }
 }
 
 size_t MergeJoinPlan::AccessRowCount() const {

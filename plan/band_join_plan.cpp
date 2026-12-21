@@ -15,6 +15,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "type/column_name.hpp"
@@ -64,7 +65,9 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       predicate_(std::move(predicate)),
       schema_(IsProbeOnly(kind_) ? left_->GetSchema()
                                  : left_->GetSchema() + right_->GetSchema()),
-      stats_(left_->GetStats().ScaleCardinality(
+      stats_(plan_detail::JoinedStats(
+          left_->GetStats(), left_->GetSchema(), right_->GetStats(),
+          right_->GetSchema(), kind_,
           estimated_rows.value_or(EstimatedJoinRowCount(
               kind_, left_->GetStats().Rows(), right_->GetStats().Rows(),
               plan_detail::SatMul(left_->GetStats().Rows(),
@@ -78,9 +81,6 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
   const bool unsupported_kind =
       kind_ == JoinKind::kMark || kind_ == JoinKind::kNullAwareAnti;
   CHECK_MSG(!unsupported_kind, "BandJoinPlan does not support this join kind");
-  if (!IsProbeOnly(kind_)) {
-    stats_.Concat(right_->GetStats().ScaleCardinality(stats_.Rows()));
-  }
 }
 
 size_t BandJoinPlan::AccessRowCount() const {

@@ -149,14 +149,29 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
                : static_cast<size_t>(cap);
   }
   const size_t out_rows = (rows == 0 && group_keys_.empty()) ? 1 : rows;
-  return plan_detail::GroupedStats(child_->GetStats(), child_->GetSchema(),
-                                   group_keys_, schema_, out_rows);
+  TableStatistics grouped = plan_detail::GroupedStats(
+      child_->GetStats(), child_->GetSchema(), group_keys_, schema_, out_rows);
+  if (having_ != nullptr && grouped.Rows() > 0) {
+    grouped = grouped.Filter(schema_, having_);
+  }
+  return grouped;
 }
 
 TableStatistics plan_detail::GroupedStats(
     const TableStatistics& in_stats, const Schema& in_sc,
     const std::vector<NamedExpression>& keys, const Schema& output,
     size_t out_rows) {
+  const auto reset_bounds = [](const std::vector<ValueFrequency>& src,
+                               size_t cap, bool unit) {
+    if (cap == 0 || src.empty()) {
+      return std::vector<ValueFrequency>{};
+    }
+    std::vector<ValueFrequency> out = src;
+    for (ValueFrequency& vf : out) {
+      vf.count = unit ? 1 : std::min(std::max<size_t>(1, vf.count), cap);
+    }
+    return out;
+  };
   std::vector<ColumnStats> cols;
   cols.reserve(output.ColumnCount());
   const bool single_key = keys.size() == 1;
@@ -175,33 +190,60 @@ TableStatistics plan_detail::GroupedStats(
       }
       if (single_key) {
         const size_t null_cnt =
-            (child_col != nullptr && child_col->NullCount() > 0) ? 1 : 0;
+            (child_col != nullptr && child_col->NullCount() > 0)
+                ? (child_col->NonNullCount() == 0 ? out_rows : size_t{1})
+                : 0;
         const size_t nn_cnt = out_rows > null_cnt ? out_rows - null_cnt : 0;
+        const double linf = nn_cnt > 0 ? 1.0 : 0.0;
+        const double l2 = std::sqrt(static_cast<double>(nn_cnt));
+        const double avg_w =
+            child_col != nullptr ? child_col->AvgWidthBytes() : 0.0;
+        const uint8_t coll = child_col != nullptr
+                                 ? child_col->CollationId()
+                                 : output.GetColumn(i).GetCollation();
+        const size_t base_ndv =
+            child_col != nullptr ? child_col->BaseDomainNdv() : 0;
+        auto hll = child_col != nullptr ? child_col->HllPtr() : nullptr;
+        const bool trunc =
+            child_col != nullptr && child_col->HasTruncatedValues();
+        const size_t bcap = nn_cnt > 0 ? 1 : 0;
         cols.push_back(ColumnStats::FromRawParts(
-            vt, nn_cnt, null_cnt, std::max<size_t>(1, nn_cnt), {},
-            child_col ? child_col->LowestValues()
+            vt, nn_cnt, null_cnt, nn_cnt, {},
+            child_col ? reset_bounds(child_col->LowestValues(), bcap, true)
                       : std::vector<ValueFrequency>{},
-            child_col ? child_col->HighestValues()
+            child_col ? reset_bounds(child_col->HighestValues(), bcap, true)
                       : std::vector<ValueFrequency>{},
-            {}, 0.0, std::sqrt(static_cast<double>(nn_cnt)), 1.0));
+            {}, 0.0, l2, linf, avg_w, coll, /*norms_exact_upper=*/true,
+            /*is_measured=*/true, /*is_non_decreasing=*/false, base_ndv,
+            std::move(hll), trunc));
         continue;
       }
       if (child_col != nullptr) {
-        const size_t ndv =
-            std::min(out_rows, std::max<size_t>(1, child_col->Distinct()));
-        const size_t null_cnt = child_col->NullCount() > 0 ? 1 : 0;
+        const size_t null_cnt =
+            child_col->NullCount() > 0
+                ? (child_col->NonNullCount() == 0 ? out_rows : size_t{1})
+                : 0;
         const size_t nn_cnt = out_rows > null_cnt ? out_rows - null_cnt : 0;
+        const size_t ndv =
+            nn_cnt == 0 ? 0 : std::min(child_col->Distinct(), nn_cnt);
+        const size_t bcap = ndv == 0 ? 0 : std::max<size_t>(1, out_rows / ndv);
         cols.push_back(ColumnStats::FromRawParts(
-            vt, nn_cnt, null_cnt, std::min(ndv, std::max<size_t>(1, nn_cnt)),
-            {}, child_col->LowestValues(), child_col->HighestValues(), {},
-            0.0));
+            vt, nn_cnt, null_cnt, ndv, {},
+            reset_bounds(child_col->LowestValues(), bcap, false),
+            reset_bounds(child_col->HighestValues(), bcap, false), {}, 0.0, 0.0,
+            0.0, child_col->AvgWidthBytes(), child_col->CollationId(),
+            /*norms_exact_upper=*/false, /*is_measured=*/true,
+            /*is_non_decreasing=*/false, child_col->BaseDomainNdv(),
+            child_col->HllPtr(), child_col->HasTruncatedValues()));
         continue;
       }
     }
     cols.emplace_back(vt);
   }
   TableStatistics stats(output);
-  stats.Assign(out_rows, std::move(cols));
+  stats.Assign(
+      out_rows, std::move(cols), /*layout_generation=*/0,
+      in_stats.IsMeasured() ? std::optional<bool>(true) : std::nullopt);
   return stats;
 }
 

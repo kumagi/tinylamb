@@ -25,7 +25,8 @@ BitmapScanPlan::BitmapScanPlan(const Table& table,
                                BitmapCombine combine, Expression where,
                                size_t estimated_rows, size_t access_rows)
     : table_(table),
-      statistics_(statistics.ScaleCardinality(estimated_rows)),
+      statistics_(
+          statistics.ScaleCardinality(estimated_rows, /*is_subset=*/true)),
       ranges_(std::move(ranges)),
       combine_(combine),
       where_(std::move(where)),

@@ -6,9 +6,12 @@
 #include <exception>
 #include <ostream>
 
+#include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/unary_expression.hpp"
 #include "plan/output_statistics.hpp"
 
 namespace tinylamb {
@@ -50,6 +53,72 @@ int ColOffset(const Expression& e, const Schema& sc) {
              ? sc.Offset(e->AsColumnValue().GetColumnName())
              : -1;
 }
+
+// True only for null-preserving, injective single-column transforms (so both
+// null_count and distinct_count remain faithful priors). Rejects modulo,
+// division, x * 0, COALESCE, NULLIF, CASE, floating-point rounding arithmetic,
+// and parameter slots.
+bool IsNullPreservingInjective(const Expression& e, const Schema& sc,
+                               int target_off, ValueType col_type,
+                               int depth = 0) {
+  if (!e || depth > 16 || ContainsParameterSlot(e)) {
+    return false;
+  }
+  switch (e->Type()) {
+    case TypeTag::kColumnValue:
+      return sc.Offset(e->AsColumnValue().GetColumnName()) == target_off;
+    case TypeTag::kUnaryExp: {
+      const auto& u = e->AsUnaryExpression();
+      const bool ok =
+          (u.Op() == UnaryOperation::kMinus &&
+           (col_type == ValueType::kInt64 || col_type == ValueType::kDouble ||
+            col_type == ValueType::kNumeric)) ||
+          (u.Op() == UnaryOperation::kBitwiseNot &&
+           col_type == ValueType::kInt64);
+      return ok && IsNullPreservingInjective(u.Child(), sc, target_off,
+                                             col_type, depth + 1);
+    }
+    case TypeTag::kBinaryExp: {
+      if (col_type != ValueType::kInt64 && col_type != ValueType::kNumeric) {
+        return false;
+      }
+      const auto& b = e->AsBinaryExpression();
+      const BinaryOperation op = b.Op();
+      if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
+          op != BinaryOperation::kMultiply) {
+        return false;
+      }
+      const Expression& lhs = b.Left();
+      const Expression& rhs = b.Right();
+      const bool l_const = lhs && lhs->Type() == TypeTag::kConstantValue;
+      const bool r_const = rhs && rhs->Type() == TypeTag::kConstantValue;
+      if (l_const == r_const) {
+        return false;
+      }
+      const Value& cv = (l_const ? lhs : rhs)->AsConstantValue().GetValue();
+      const Expression& other = l_const ? rhs : lhs;
+      if (cv.IsNull()) {
+        return false;
+      }
+      if (op == BinaryOperation::kMultiply) {
+        if (cv.type != ValueType::kInt64 || cv.value.int_value == 0) {
+          return false;
+        }
+      } else if (col_type == ValueType::kInt64) {
+        if (cv.type != ValueType::kInt64) {
+          return false;
+        }
+      } else if (cv.type != ValueType::kNumeric &&
+                 cv.type != ValueType::kInt64) {
+        return false;
+      }
+      return IsNullPreservingInjective(other, sc, target_off, col_type,
+                                       depth + 1);
+    }
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 TableStatistics plan_detail::ProjectedStats(
@@ -68,12 +137,15 @@ TableStatistics plan_detail::ProjectedStats(
       const auto touched = e->TouchedColumns();
       const int toff =
           touched.size() == 1 ? src_sc.Offset(*touched.begin()) : -1;
-      if (toff >= 0 && static_cast<size_t>(toff) < src.Columns() &&
-          StaticResultValueType(e, src_sc) ==
-              src_sc.GetColumn(static_cast<size_t>(toff)).Type()) {
-        cols.push_back(
-            src.Column(static_cast<size_t>(toff)).UntransformedPrior());
-        continue;
+      if (toff >= 0 && static_cast<size_t>(toff) < src.Columns()) {
+        const ValueType ctype =
+            src_sc.GetColumn(static_cast<size_t>(toff)).Type();
+        if (StaticResultValueType(e, src_sc) == ctype &&
+            IsNullPreservingInjective(e, src_sc, toff, ctype)) {
+          cols.push_back(
+              src.Column(static_cast<size_t>(toff)).UntransformedPrior());
+          continue;
+        }
       }
     }
     cols.push_back(i < out_sc.ColumnCount()
@@ -81,7 +153,8 @@ TableStatistics plan_detail::ProjectedStats(
                        : ColumnStats());
   }
   TableStatistics res(out_sc);
-  res.Assign(src.Rows(), std::move(cols));
+  res.Assign(src.Rows(), std::move(cols), /*layout_generation=*/0,
+             src.IsMeasured() ? std::optional<bool>(true) : std::nullopt);
   return res;
 }
 

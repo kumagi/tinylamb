@@ -1,7 +1,9 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/unnest_plan.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -64,8 +66,31 @@ UnnestPlan::UnnestPlan(
   auto built = BuildUnnestSchema(child_, alias_, offset_alias_, schema);
   unnest_section_ = std::move(built.second);
   schema_ = std::move(built.first);
-  stats_ = plan_detail::MakeSchemaStats(
-      schema_, plan_detail::SatMul(child_ ? child_->EmitRowCount() : 1, 10));
+  const size_t out_rows =
+      plan_detail::SatMul(child_ ? child_->EmitRowCount() : 1, 10);
+  if (child_ && child_->GetSchema().ColumnCount() > 0 &&
+      child_->GetStats().Columns() > 0) {
+    TableStatistics scaled =
+        child_->GetStats().ScaleCardinality(out_rows, /*is_subset=*/false);
+    scaled.ClearLayoutProofs();
+    const size_t child_width =
+        std::min(child_->GetSchema().ColumnCount(), schema_.ColumnCount());
+    std::vector<ColumnStats> cols;
+    cols.reserve(schema_.ColumnCount());
+    for (size_t i = 0; i < schema_.ColumnCount(); ++i) {
+      if (i < child_width && i < scaled.Columns()) {
+        cols.push_back(scaled.Column(i));
+      } else {
+        cols.emplace_back(schema_.GetColumn(i).Type());
+      }
+    }
+    stats_ = TableStatistics(schema_);
+    stats_.Assign(out_rows, std::move(cols), /*layout_generation=*/0,
+                  child_->GetStats().IsMeasured() ? std::optional<bool>(true)
+                                                  : std::nullopt);
+  } else {
+    stats_ = plan_detail::MakeSchemaStats(schema_, out_rows);
+  }
 }
 
 void UnnestPlan::Dump(std::ostream& output, int indent) const {

@@ -1,4 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
@@ -22,9 +24,11 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "index/index.hpp"
@@ -44,6 +48,7 @@
 #include "plan/merge_join_plan.hpp"
 #include "plan/minmax_index_plan.hpp"
 #include "plan/multi_index_covering_scan_plan.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -59,6 +64,7 @@
 #include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/stats/hll_sketch.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -1297,6 +1303,483 @@ TEST(PlanExtraTest, DistinctPlanOnlyForwardsSpillPreservedChildOrdering) {
   EXPECT_TRUE(expr_sorted->IsOrderedBy({expr_key}, {true}));
   EXPECT_FALSE(distinct_over_expr.IsOrderedBy({expr_key}, {true}));
   EXPECT_TRUE(distinct_over_col.IsOrderedBy({col_a}, {true}));
+}
+
+TEST(PlanExtraTest, JoinedStatsClampsKeysIntersectsBoundsAndPadsOuterNulls) {
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("w", ValueType::kInt64)});
+  TableStatistics lst(lsc);
+  lst.Assign(
+      100,
+      {ColumnStats::FromRawParts(
+           ValueType::kInt64, 80, 20, 50, {},
+           {ValueFrequency{.value = Value(int64_t{1}), .count = 2}},
+           {ValueFrequency{.value = Value(int64_t{100}), .count = 2}}, {}, 1.0,
+           12.0, 4.0, 8.0, 0, /*norms_exact_upper=*/true, /*is_measured=*/true,
+           /*is_non_decreasing=*/true, /*base_domain_ndv=*/500),
+       ColumnStats::FromRawParts(ValueType::kInt64, 90, 10, 40, {}, {}, {}, {},
+                                 0.0, 10.0, 3.0, 8.0, 0, true, true, true)},
+      /*layout_generation=*/7, /*is_measured=*/true);
+  TableStatistics rst(rsc);
+  rst.Assign(
+      50,
+      {ColumnStats::FromRawParts(
+           ValueType::kInt64, 45, 5, 10, {},
+           {ValueFrequency{.value = Value(int64_t{40}), .count = 5}},
+           {ValueFrequency{.value = Value(int64_t{200}), .count = 5}}, {}, 1.0,
+           15.0, 5.0, 8.0, 0, /*norms_exact_upper=*/true, /*is_measured=*/true,
+           /*is_non_decreasing=*/true, /*base_domain_ndv=*/200),
+       ColumnStats::FromRawParts(ValueType::kInt64, 50, 0, 25, {}, {}, {}, {},
+                                 0.0, 7.0, 2.0, 8.0, 0, true, true, true)},
+      /*layout_generation=*/9, /*is_measured=*/true);
+
+  const TableStatistics inner =
+      plan_detail::JoinedStats(lst, lsc, rst, rsc, JoinKind::kInner, 60,
+                               {ColumnName("l", "k")}, {ColumnName("r", "k")});
+  const TableStatistics inner_uniq_r = plan_detail::JoinedStats(
+      lst, lsc, rst, rsc, JoinKind::kInner, 60, {ColumnName("l", "k")},
+      {ColumnName("r", "k")}, {.right_unique_on_keys = true});
+  const std::vector<bool> ns{true};
+  const TableStatistics inner_ns = plan_detail::JoinedStats(
+      lst, lsc, rst, rsc, JoinKind::kInner, 60, {ColumnName("l", "k")},
+      {ColumnName("r", "k")}, {.key_null_safe = &ns});
+  const TableStatistics left_outer = plan_detail::JoinedStats(
+      lst, lsc, rst, rsc, JoinKind::kLeftOuter, 100, {ColumnName("l", "k")},
+      {ColumnName("r", "k")}, {.unmatched_left = 40});
+  const TableStatistics full_outer = plan_detail::JoinedStats(
+      lst, lsc, rst, rsc, JoinKind::kFullOuter, 110, {ColumnName("l", "k")},
+      {ColumnName("r", "k")}, {.unmatched_left = 40, .unmatched_right = 10});
+
+  EXPECT_EQ(inner.LayoutGeneration(), 0U);
+  EXPECT_EQ(inner.Column(0).NullCount(), 0U);
+  EXPECT_EQ(inner.Column(0).NonNullCount(), 60U);
+  EXPECT_LE(inner.Column(0).Distinct(), 10U);
+  EXPECT_EQ(inner.Column(0).BaseDomainNdv(), 500U);
+  EXPECT_EQ(inner.Column(2).NullCount(), 0U);
+  EXPECT_LE(inner.Column(2).Distinct(), 10U);
+  EXPECT_EQ(inner.Column(2).BaseDomainNdv(), 200U);
+  ASSERT_FALSE(inner.Column(0).LowestValues().empty());
+  ASSERT_FALSE(inner.Column(0).HighestValues().empty());
+  EXPECT_EQ(inner.Column(0).LowestValues().front().value, Value(int64_t{40}));
+  EXPECT_EQ(inner.Column(0).HighestValues().front().value, Value(int64_t{100}));
+  EXPECT_FALSE(inner.Column(0).IsNonDecreasing());
+  EXPECT_FALSE(inner.Column(0).NormsExactUpper());
+  EXPECT_FALSE(inner.Column(2).NormsExactUpper());
+  EXPECT_TRUE(inner_uniq_r.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(inner_uniq_r.Column(0).DegreeLinfNorm(), 4.0);
+  EXPECT_FALSE(inner_uniq_r.Column(0).IsNonDecreasing());
+  EXPECT_FALSE(inner_uniq_r.Column(2).NormsExactUpper());
+  EXPECT_GT(inner_ns.Column(0).NullCount(), 0U);
+  EXPECT_EQ(left_outer.Column(0).NullCount(), 20U);
+  EXPECT_EQ(left_outer.Column(2).NullCount(), 40U);
+  EXPECT_EQ(left_outer.Column(2).NonNullCount(), 60U);
+  EXPECT_EQ(left_outer.Column(3).NullCount(), 40U);
+  EXPECT_GE(full_outer.Column(0).NullCount(), 10U);
+  EXPECT_GE(full_outer.Column(3).NullCount(), 40U);
+
+  Table ltbl(lsc, 1);
+  Table rtbl(rsc, 2);
+  ProductPlan pp(std::make_shared<FullScanPlan>(ltbl, lst),
+                 {ColumnName("l", "k")},
+                 std::make_shared<FullScanPlan>(rtbl, rst),
+                 {ColumnName("r", "k")}, JoinKind::kInner, size_t{60});
+  EXPECT_EQ(pp.GetStats().Column(0).NullCount(), 0U);
+  pp.SetJoinNotes({true}, nullptr);
+  EXPECT_GT(pp.GetStats().Column(0).NullCount(), 0U);
+
+  const Schema r_uniq_sc(
+      "ru", {Column("k", ValueType::kInt64, Constraint(Constraint::kUnique)),
+             Column("v", ValueType::kInt64)});
+  const Schema r_pk_sc("rp", {Column("k", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("v", ValueType::kInt64)});
+  Table r_uniq_tbl(r_uniq_sc, 3);
+  Table r_pk_tbl(r_pk_sc, 4);
+  const Index r_uniq_idx("idx_ru_k", {0}, 10, {}, IndexMode::kUnique);
+  const Index r_pk_idx("idx_rp_k", {0}, 11, {}, IndexMode::kUnique);
+  ProductPlan lk_uniq(std::make_shared<FullScanPlan>(ltbl, lst),
+                      {ColumnName("l", "k")}, r_uniq_tbl, r_uniq_idx,
+                      {ColumnName("ru", "k")}, rst, size_t{60});
+  ProductPlan lk_pk(std::make_shared<FullScanPlan>(ltbl, lst),
+                    {ColumnName("l", "k")}, r_pk_tbl, r_pk_idx,
+                    {ColumnName("rp", "k")}, rst, size_t{60});
+  EXPECT_TRUE(lk_uniq.GetStats().Column(0).NormsExactUpper());
+  EXPECT_TRUE(lk_pk.GetStats().Column(0).NormsExactUpper());
+  lk_uniq.SetJoinNotes({true}, nullptr);
+  lk_pk.SetJoinNotes({true}, nullptr);
+  EXPECT_FALSE(lk_uniq.GetStats().Column(0).NormsExactUpper());
+  EXPECT_TRUE(lk_pk.GetStats().Column(0).NormsExactUpper());
+}
+
+TEST(PlanExtraTest, DistinctPlanDoesNotYaoShrinkKeyNdv) {
+  const Schema sc1("t", {Column("a", ValueType::kInt64)});
+  Table tbl1(sc1, 1);
+  TableStatistics st1(sc1);
+  st1.Assign(1000,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 950, 50, 100, {},
+                 {ValueFrequency{.value = Value(int64_t{1}), .count = 10}},
+                 {ValueFrequency{.value = Value(int64_t{100}), .count = 10}},
+                 {ValueFrequency{.value = Value(int64_t{7}), .count = 25}}, 0.0,
+                 95.0, 25.0, 8.0, 0, false, true, true, 500)},
+             3, true);
+  const Schema sc2(
+      "t2", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  Table tbl2(sc2, 2);
+  TableStatistics st2(sc2);
+  st2.Assign(1000,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 50, {}, {},
+                                        {}, {}, 0.0, 0.0, 0.0, 8.0),
+              ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 50, {}, {},
+                                        {}, {}, 0.0, 0.0, 0.0, 8.0)},
+             3, true);
+  TableStatistics all_null(sc1);
+  all_null.Assign(10,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 0, 10, 0, {},
+                                             {}, {}, {}, 0.0)},
+                  0, true);
+
+  const DistinctPlan d1(std::make_shared<FullScanPlan>(tbl1, st1));
+  const DistinctPlan d2(std::make_shared<FullScanPlan>(tbl2, st2));
+  const DistinctPlan d_on(std::make_shared<FullScanPlan>(tbl2, st2),
+                          {ColumnValueExp(ColumnName("t2", "a"))});
+  const DistinctPlan d_null(std::make_shared<FullScanPlan>(tbl1, all_null));
+
+  EXPECT_EQ(d1.GetStats().Column(0).NullCount(), 1U);
+  EXPECT_EQ(d1.GetStats().Column(0).NonNullCount(), 100U);
+  EXPECT_EQ(d1.GetStats().Column(0).Distinct(), 100U);
+  EXPECT_TRUE(d1.GetStats().Column(0).NormsExactUpper());
+  EXPECT_FALSE(d1.GetStats().Column(0).IsNonDecreasing());
+  EXPECT_DOUBLE_EQ(d1.GetStats().Column(0).DegreeLinfNorm(), 1.0);
+  EXPECT_DOUBLE_EQ(d1.GetStats().Column(0).DegreeL2Norm(), 10.0);
+  EXPECT_EQ(d1.GetStats().Column(0).BaseDomainNdv(), 500U);
+  ASSERT_EQ(d1.GetStats().Column(0).LowestValues().size(), 1U);
+  EXPECT_EQ(d1.GetStats().Column(0).LowestValues().front().count, 1U);
+  ASSERT_EQ(d1.GetStats().Column(0).MostCommonValues().size(), 1U);
+  EXPECT_EQ(d1.GetStats().Column(0).MostCommonValues().front().count, 1U);
+  EXPECT_EQ(d2.GetStats().Column(0).Distinct(),
+            std::min<size_t>(50U, d2.GetStats().Rows()));
+  EXPECT_EQ(d2.GetStats().Column(1).Distinct(),
+            std::min<size_t>(50U, d2.GetStats().Rows()));
+  EXPECT_EQ(d_on.GetStats().Column(0).Distinct(), 50U);
+  EXPECT_TRUE(d_on.GetStats().Column(0).NormsExactUpper());
+  EXPECT_LT(d_on.GetStats().Column(1).Distinct(), 50U);
+  EXPECT_EQ(d_null.GetStats().Column(0).NonNullCount(), 0U);
+  EXPECT_EQ(d_null.GetStats().Column(0).Distinct(), 0U);
+
+  std::vector<ValueFrequency> many_mcvs;
+  many_mcvs.push_back(ValueFrequency{.value = Value(int64_t{0}), .count = 0});
+  for (int64_t v = 1; v <= 10; ++v) {
+    many_mcvs.push_back(ValueFrequency{.value = Value(v), .count = 2});
+  }
+  TableStatistics capped_st(sc1);
+  capped_st.Assign(5,
+                   {ColumnStats::FromRawParts(ValueType::kInt64, 5, 0, 3, {},
+                                              {}, {}, std::move(many_mcvs), 0.0,
+                                              0.0, 0.0, 8.0, 0, false, true)},
+                   0, true);
+  const DistinctPlan d_cap(std::make_shared<FullScanPlan>(tbl1, capped_st));
+  ASSERT_EQ(d_cap.GetStats().Column(0).NonNullCount(), 3U);
+  ASSERT_EQ(d_cap.GetStats().Column(0).MostCommonValues().size(), 3U);
+  EXPECT_EQ(d_cap.GetStats().Column(0).MostCommonValues()[0].value,
+            Value(int64_t{1}));
+  for (const ValueFrequency& vf :
+       d_cap.GetStats().Column(0).MostCommonValues()) {
+    EXPECT_EQ(vf.count, 1U);
+  }
+}
+
+TEST(PlanExtraTest, GroupedStatsPreservesMetadataHandlesAllNullAndHaving) {
+  Column key_col("k", ValueType::kVarChar);
+  key_col.SetCollation(2);
+  const Schema in_sc("t", {key_col, Column("v", ValueType::kInt64)});
+  Table tbl(in_sc, 1);
+  TableStatistics in_st(in_sc);
+  in_st.Assign(100,
+               {ColumnStats::FromRawParts(
+                    ValueType::kVarChar, 90, 10, 9, {},
+                    {ValueFrequency{.value = Value("a"), .count = 15}},
+                    {ValueFrequency{.value = Value("z"), .count = 15}}, {}, 0.0,
+                    0.0, 0.0, 12.5, /*collation=*/2, false, true, false,
+                    /*base_domain_ndv=*/42),
+                ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {},
+                                          {}, {}, {}, 0.0, 0.0, 0.0, 8.0)},
+               0, true);
+  TableStatistics null_st(in_sc);
+  null_st.Assign(10,
+                 {ColumnStats::FromRawParts(ValueType::kVarChar, 0, 10, 0, {},
+                                            {}, {}, {}, 0.0, 0.0, 0.0, 0.0, 2),
+                  ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {},
+                                            {}, {}, {}, 0.0)},
+                 0, true);
+  const Schema out_sc("", {key_col, Column("cnt", ValueType::kInt64)});
+  const std::vector<NamedExpression> keys{
+      NamedExpression("k", ColumnValueExp(ColumnName("t", "k")))};
+
+  const TableStatistics gs =
+      plan_detail::GroupedStats(in_st, in_sc, keys, out_sc, 10);
+  const TableStatistics gs_null =
+      plan_detail::GroupedStats(null_st, in_sc, keys, out_sc, 1);
+  AggregatePayload pl;
+  pl.group_keys = keys;
+  pl.aggregates = {NamedExpression(
+      "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                    ColumnValueExp(ColumnName("t", "v"))))};
+  pl.estimated_groups = 10.0;
+  pl.having = BinaryExpressionExp(ColumnValueExp(ColumnName("", "cnt")),
+                                  BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{5})));
+  const HashAggregatePlan agg_having(std::make_shared<FullScanPlan>(tbl, in_st),
+                                     pl);
+
+  EXPECT_EQ(gs.Column(0).NullCount(), 1U);
+  EXPECT_EQ(gs.Column(0).NonNullCount(), 9U);
+  EXPECT_EQ(gs.Column(0).Distinct(), 9U);
+  EXPECT_TRUE(gs.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(gs.Column(0).DegreeLinfNorm(), 1.0);
+  EXPECT_DOUBLE_EQ(gs.Column(0).DegreeL2Norm(), 3.0);
+  EXPECT_DOUBLE_EQ(gs.Column(0).AvgWidthBytes(), 12.5);
+  EXPECT_EQ(gs.Column(0).CollationId(), 2U);
+  EXPECT_EQ(gs.Column(0).BaseDomainNdv(), 42U);
+  ASSERT_EQ(gs.Column(0).LowestValues().size(), 1U);
+  EXPECT_EQ(gs.Column(0).LowestValues().front().count, 1U);
+  EXPECT_EQ(gs_null.Column(0).NonNullCount(), 0U);
+  EXPECT_EQ(gs_null.Column(0).Distinct(), 0U);
+  EXPECT_LT(agg_having.EmitRowCount(), 10U);
+}
+
+TEST(PlanExtraTest, ProjectedStatsKeepsPriorOnlyForInjectiveNullPreservingOps) {
+  const Schema sc("t", {Column("x", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  st.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 80, 20, 50, {}, {}, {}, {},
+                                 0.5, 10.0, 2.0, 8.0, 0, true, true, true, 50)},
+      1, true);
+  const Plan src = std::make_shared<FullScanPlan>(tbl, st);
+  const Expression x = ColumnValueExp(ColumnName("t", "x"));
+  const auto c = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  const std::vector<NamedExpression> targets{
+      NamedExpression("add",
+                      BinaryExpressionExp(x, BinaryOperation::kAdd, c(1))),
+      NamedExpression(
+          "rsub", BinaryExpressionExp(c(10), BinaryOperation::kSubtract, x)),
+      NamedExpression("mul3",
+                      BinaryExpressionExp(x, BinaryOperation::kMultiply, c(3))),
+      NamedExpression(
+          "neg", std::make_shared<UnaryExpression>(x, UnaryOperation::kMinus)),
+      NamedExpression("bnot", std::make_shared<UnaryExpression>(
+                                  x, UnaryOperation::kBitwiseNot)),
+      NamedExpression("mod2",
+                      BinaryExpressionExp(x, BinaryOperation::kModulo, c(2))),
+      NamedExpression("div2",
+                      BinaryExpressionExp(x, BinaryOperation::kDivide, c(2))),
+      NamedExpression("mul0",
+                      BinaryExpressionExp(x, BinaryOperation::kMultiply, c(0))),
+      NamedExpression("add_null",
+                      BinaryExpressionExp(x, BinaryOperation::kAdd,
+                                          ConstantValueExp(Value()))),
+      NamedExpression("coal",
+                      std::make_shared<FunctionCallExpression>(
+                          "coalesce", std::vector<Expression>{x, c(0)})),
+      NamedExpression("nulif", std::make_shared<FunctionCallExpression>(
+                                   "nullif", std::vector<Expression>{x, c(0)})),
+  };
+
+  const ProjectionPlan proj(src, targets);
+  const TableStatistics& out = proj.GetStats();
+
+  for (size_t i = 0; i < 5; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(out.Column(i).IsMeasured());
+    EXPECT_EQ(out.Column(i).NonNullCount(), 80U);
+    EXPECT_EQ(out.Column(i).NullCount(), 20U);
+    EXPECT_EQ(out.Column(i).Distinct(), 50U);
+    EXPECT_FALSE(out.Column(i).NormsExactUpper());
+    EXPECT_FALSE(out.Column(i).IsNonDecreasing());
+    EXPECT_EQ(out.Column(i).BaseDomainNdv(), 0U);
+  }
+  for (size_t i = 5; i < targets.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(out.Column(i).Unmeasured());
+  }
+}
+
+TEST(PlanExtraTest, SetOperationPlanMergesHllSketchesAndGuardsDomainMismatch) {
+  auto hll_a = std::make_shared<stats::HllSketch>();
+  auto hll_b = std::make_shared<stats::HllSketch>();
+  for (uint64_t i = 1; i <= 100; ++i) {
+    hll_a->AddHash(i * 0x9E3779B97F4A7C15ULL);
+  }
+  for (uint64_t i = 51; i <= 150; ++i) {
+    hll_b->AddHash(i * 0x9E3779B97F4A7C15ULL);
+  }
+  const Schema sa("a", {Column("k", ValueType::kInt64)});
+  const Schema sb("b", {Column("k", ValueType::kInt64)});
+  Column ucol("k", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  const Schema su("u", {ucol});
+  Table ta(sa, 1), tb(sb, 2), tu(su, 3);
+  TableStatistics sta(sa), stb(sb), stu(su);
+  sta.Assign(100,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 100, 0, 100, {},
+                 {ValueFrequency{.value = Value(int64_t{1}), .count = 1}},
+                 {ValueFrequency{.value = Value(int64_t{100}), .count = 1}}, {},
+                 0.0, 0.0, 0.0, 8.0, 0, false, true, false, 100, hll_a)},
+             0, true);
+  stb.Assign(100,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 100, 0, 100, {},
+                 {ValueFrequency{.value = Value(int64_t{51}), .count = 1}},
+                 {ValueFrequency{.value = Value(int64_t{150}), .count = 1}}, {},
+                 0.0, 0.0, 0.0, 8.0, 0, false, true, false, 100, hll_b)},
+             0, true);
+  stu.Assign(100,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {},
+                                        {}, {}, 0.0, 0.0, 0.0, 8.0, 0, false,
+                                        true, false, 100, hll_b)},
+             0, true);
+  const Plan pa = std::make_shared<FullScanPlan>(ta, sta);
+  const Plan pb = std::make_shared<FullScanPlan>(tb, stb);
+  const Plan pu = std::make_shared<FullScanPlan>(tu, stu);
+
+  const SetOperationPlan u_all({pa, pb}, SetOperationKind::kUnionAll);
+  const SetOperationPlan inter({pa, pb}, SetOperationKind::kIntersect);
+  const SetOperationPlan diff({pa, pb}, SetOperationKind::kExcept);
+  const SetOperationPlan mixed_sign({pa, pu}, SetOperationKind::kUnionAll);
+
+  EXPECT_EQ(u_all.GetStats().Column(0).Distinct(), 150U);
+  EXPECT_NE(u_all.GetStats().Column(0).Hll(), nullptr);
+  ASSERT_FALSE(u_all.GetStats().Column(0).LowestValues().empty());
+  ASSERT_FALSE(u_all.GetStats().Column(0).HighestValues().empty());
+  EXPECT_EQ(u_all.GetStats().Column(0).LowestValues().front().value,
+            Value(int64_t{1}));
+  EXPECT_EQ(u_all.GetStats().Column(0).HighestValues().front().value,
+            Value(int64_t{150}));
+  EXPECT_EQ(inter.GetStats().Column(0).Distinct(), 50U);
+  EXPECT_EQ(inter.GetStats().Column(0).Hll(), nullptr);
+  EXPECT_EQ(diff.GetStats().Column(0).Distinct(), 50U);
+  EXPECT_EQ(diff.GetStats().Column(0).Hll(), nullptr);
+  EXPECT_EQ(mixed_sign.GetStats().Column(0).Distinct(), 200U);
+  EXPECT_EQ(mixed_sign.GetStats().Column(0).Hll(), nullptr);
+
+  TableStatistics sta_dup(sa);
+  sta_dup.Assign(200,
+                 {ColumnStats::FromRawParts(ValueType::kInt64, 200, 0, 100, {},
+                                            {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0,
+                                            false, true, false, 100, hll_a)},
+                 0, true);
+  const Plan pa_dup = std::make_shared<FullScanPlan>(ta, sta_dup);
+  const Schema sa2(
+      "a2", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema sb2(
+      "b2", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Table ta2(sa2, 4), tb2(sb2, 5);
+  TableStatistics sta2(sa2), stb2(sb2);
+  sta2.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true, false, 100,
+                                 hll_a),
+       ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      0, true);
+  stb2.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true, false, 100,
+                                 hll_a),
+       ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, false, true)},
+      0, true);
+  const Plan pa2 = std::make_shared<FullScanPlan>(ta2, sta2);
+  const Plan pb2 = std::make_shared<FullScanPlan>(tb2, stb2);
+
+  const SetOperationPlan diff_all({pa_dup, pa}, SetOperationKind::kExceptAll);
+  const SetOperationPlan diff_multi({pa2, pb2}, SetOperationKind::kExcept);
+
+  EXPECT_EQ(diff_all.GetStats().Column(0).Distinct(), 100U);
+  EXPECT_EQ(diff_multi.GetStats().Column(0).Distinct(), 100U);
+}
+
+TEST(PlanExtraTest, WindowUnnestApplyAndValuesPropagateStats) {
+  const Schema sc(
+      "t", {Column("i", ValueType::kInt64), Column("s", ValueType::kVarChar),
+            Column("d", ValueType::kDate)});
+  const Plan empty_vals = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  const Plan small_vals = std::make_shared<ValuesPlan>(
+      sc, std::vector<Row>{
+              Row({Value(int64_t{1}), Value("a"), Value::Date("2026-01-10")}),
+              Row({Value(int64_t{1}), Value("b"), Value::Date("2026-01-20")}),
+              Row({Value(), Value("c"), Value::Date("2026-01-30")}),
+          });
+  std::vector<Row> big_rows;
+  big_rows.reserve(1025);
+  for (int64_t i = 0; i < 1025; ++i) {
+    big_rows.emplace_back(
+        Row({Value(i), Value("x"), Value::Date("2026-01-01")}));
+  }
+  const Plan big_vals = std::make_shared<ValuesPlan>(sc, std::move(big_rows));
+
+  const auto mk_win = [](std::string fn, std::vector<Expression> args) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = std::move(fn);
+    w->args = std::move(args);
+    return Expression(std::move(w));
+  };
+  const WindowPlan win(
+      small_vals,
+      {NamedExpression("rn", mk_win("ROW_NUMBER", {})),
+       NamedExpression("cnt", mk_win("COUNT", {})),
+       NamedExpression("si",
+                       mk_win("SUM", {ColumnValueExp(ColumnName("t", "i"))})),
+       NamedExpression("ms",
+                       mk_win("MIN", {ColumnValueExp(ColumnName("t", "s"))})),
+       NamedExpression("md",
+                       mk_win("MAX", {ColumnValueExp(ColumnName("t", "d"))})),
+       NamedExpression("ai",
+                       mk_win("AVG", {ColumnValueExp(ColumnName("t", "i"))}))});
+  const UnnestPlan unnest(small_vals, ColumnValueExp(ColumnName("t", "i")), "u",
+                          "off", Schema());
+  const Schema isc("r", {Column("rk", ValueType::kInt64)});
+  const Plan inner_vals = std::make_shared<ValuesPlan>(
+      isc, std::vector<Row>{Row({Value(int64_t{9})})});
+  const ApplyPlan apply(small_vals, inner_vals, nullptr, JoinKind::kInner);
+  const ApplyPlan apply_mark(small_vals, inner_vals, nullptr, JoinKind::kMark);
+
+  EXPECT_TRUE(empty_vals->GetStats().IsMeasured());
+  EXPECT_EQ(empty_vals->GetStats().Rows(), 0U);
+  EXPECT_TRUE(small_vals->GetStats().IsMeasured());
+  EXPECT_EQ(small_vals->GetStats().Column(0).NonNullCount(), 2U);
+  EXPECT_EQ(small_vals->GetStats().Column(0).NullCount(), 1U);
+  EXPECT_EQ(small_vals->GetStats().Column(0).Distinct(), 1U);
+  EXPECT_EQ(small_vals->GetStats().Column(1).Distinct(), 3U);
+  EXPECT_FALSE(big_vals->GetStats().IsMeasured());
+  EXPECT_TRUE(big_vals->GetStats().Column(0).Unmeasured());
+
+  EXPECT_EQ(win.GetStats().Column(3).Type(), ValueType::kInt64);
+  EXPECT_EQ(win.GetStats().Column(4).Type(), ValueType::kInt64);
+  EXPECT_EQ(win.GetStats().Column(5).Type(), ValueType::kInt64);
+  EXPECT_EQ(win.GetStats().Column(6).Type(), ValueType::kVarChar);
+  EXPECT_EQ(win.GetStats().Column(7).Type(), ValueType::kDate);
+  EXPECT_EQ(win.GetStats().Column(8).Type(), ValueType::kDouble);
+  EXPECT_FALSE(win.GetStats().Column(0).IsNonDecreasing());
+
+  EXPECT_EQ(unnest.GetStats().Rows(), 30U);
+  EXPECT_TRUE(unnest.GetStats().Column(0).IsMeasured());
+  EXPECT_EQ(unnest.GetStats().Column(0).Distinct(), 1U);
+  EXPECT_FALSE(unnest.GetStats().Column(0).NormsExactUpper());
+  EXPECT_TRUE(unnest.GetStats().Column(3).Unmeasured());
+
+  EXPECT_EQ(apply.GetStats().Rows(), 30U);
+  EXPECT_TRUE(apply.GetStats().Column(0).IsMeasured());
+  EXPECT_TRUE(apply.GetStats().Column(3).IsMeasured());
+  EXPECT_FALSE(apply.GetStats().Column(0).NormsExactUpper());
+  EXPECT_EQ(apply_mark.GetStats().Rows(), 3U);
 }
 
 }  // namespace tinylamb

@@ -59,7 +59,8 @@ std::optional<uint64_t> ConstantRows(const Expression& expression) {
 
 TableStatistics SampleStatistics(const TableStatistics& input,
                                  const Schema& output_schema, size_t rows) {
-  const TableStatistics scaled = input.ScaleCardinality(rows);
+  const TableStatistics scaled =
+      input.ScaleCardinality(rows, /*is_subset=*/true);
   std::vector<ColumnStats> columns;
   columns.reserve(output_schema.ColumnCount());
   for (size_t i = 0; i < input.Columns(); ++i) {
@@ -69,7 +70,8 @@ TableStatistics SampleStatistics(const TableStatistics& input,
     columns.emplace_back(output_schema.GetColumn(i).Type());
   }
   TableStatistics result(Schema("", {}));
-  result.Assign(rows, std::move(columns));
+  result.Assign(rows, std::move(columns), /*layout_generation=*/0,
+                input.IsMeasured());
   return result;
 }
 

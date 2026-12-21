@@ -3,16 +3,21 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <iterator>
 #include <limits>
 #include <ostream>
 #include <string_view>
+#include <tuple>
 
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
+#include "plan/output_statistics.hpp"
 #include "table/table.hpp"
+#include "type/collation.hpp"
 
 namespace tinylamb {
 namespace {
@@ -50,24 +55,84 @@ bool StatsUnmeasured(const TableStatistics& st) {
   return true;
 }
 
+int ResolveColOffset(const Schema& sc, const ColumnName& col) {
+  const int q = col.schema.empty() ? -1 : sc.Offset(col);
+  return q >= 0 ? q : sc.Offset(ColumnName("", col.name));
+}
+
+bool IsNaNValue(const Value& v) noexcept {
+  return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+}
+
+std::optional<Value> ExtractBoundary(const std::vector<ValueFrequency>& vals,
+                                     Collation coll, bool want_max) {
+  std::optional<Value> best;
+  for (const ValueFrequency& vf : vals) {
+    if (vf.truncated || vf.value.IsNull() || IsNaNValue(vf.value)) {
+      // Decline tightening past a truncated prefix or NaN boundary.
+      return std::nullopt;
+    }
+    if (!best.has_value()) {
+      best = vf.value;
+      continue;
+    }
+    const int cmp = CompareUnderCollation(vf.value, *best, coll);
+    if (want_max ? (cmp > 0) : (cmp < 0)) {
+      best = vf.value;
+    }
+  }
+  return best;
+}
+
+bool IndexKeysCovered(const Index& idx, const Schema& sc, const Cols& cols,
+                      const std::vector<bool>* key_null_safe = nullptr) {
+  if (!idx.IsUnique() || idx.sc_.key_.empty()) {
+    return false;
+  }
+  return std::ranges::all_of(idx.sc_.key_, [&](slot_t s) {
+    if (static_cast<size_t>(s) >= sc.ColumnCount()) {
+      return false;
+    }
+    const Column& col = sc.GetColumn(static_cast<size_t>(s));
+    const bool not_null =
+        col.IsNotNull() || col.GetConstraint().ctype == Constraint::kPrimaryKey;
+    for (size_t i = 0; i < cols.size(); ++i) {
+      const int off = ResolveColOffset(sc, cols[i]);
+      if (off < 0 || static_cast<slot_t>(off) != s) {
+        continue;
+      }
+      const bool ns = key_null_safe != nullptr && i < key_null_safe->size() &&
+                      (*key_null_safe)[i];
+      if (!ns || not_null) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+std::pair<OptSize, OptSize> DefaultUnmatchedRows(JoinKind k, size_t lr,
+                                                 size_t rr, OptSize match) {
+  const size_t m = match.value_or(SatMul(lr, rr));
+  OptSize ul, ur;
+  if (k == JoinKind::kLeftOuter || k == JoinKind::kFullOuter) {
+    ul = lr - std::min(lr, m);
+  }
+  if (k == JoinKind::kRightOuter || k == JoinKind::kFullOuter) {
+    ur = rr - std::min(rr, m);
+  }
+  return {ul, ur};
+}
+
 TableStatistics CrossStats(const TableStatistics& l, const TableStatistics& r) {
   TableStatistics ans(l * r.Rows());
   ans.Concat(r * l.Rows());
-  return ans;
-}
-
-TableStatistics JoinStats(const TableStatistics& l, const TableStatistics& r,
-                          JoinKind k, size_t rows) {
-  TableStatistics ans = l.ScaleCardinality(rows);
-  if (!IsSemiOrAnti(k)) {
-    ans.Concat(r.ScaleCardinality(rows));
-  }
+  ans.ClearLayoutProofs();
   return ans;
 }
 
 const Column* ResolveCol(const Schema& sc, const ColumnName& col) {
-  const int q = col.schema.empty() ? -1 : sc.Offset(col);
-  const int off = q >= 0 ? q : sc.Offset(ColumnName("", col.name));
+  const int off = ResolveColOffset(sc, col);
   return off < 0 ? nullptr : &sc.GetColumn(static_cast<size_t>(off));
 }
 
@@ -248,6 +313,242 @@ bool ProductPlan::SetLookupRange(size_t range_key_offset,
   return true;
 }
 
+TableStatistics plan_detail::JoinedStats(
+    const TableStatistics& left, const Schema& left_schema,
+    const TableStatistics& right, const Schema& right_schema, JoinKind kind,
+    size_t out_rows, const std::vector<ColumnName>& left_keys,
+    const std::vector<ColumnName>& right_keys,
+    const JoinedStatsOptions& options) {
+  using enum JoinKind;
+  const bool semi_or_anti = IsSemiOrAnti(kind);
+  const bool left_null_padded = kind == kRightOuter || kind == kFullOuter;
+  const bool right_null_padded = kind == kLeftOuter || kind == kFullOuter;
+  const size_t pad_l =
+      left_null_padded
+          ? std::min(out_rows, options.unmatched_right.value_or(
+                                   left.Rows() == 0 ? right.Rows() : size_t{0}))
+          : 0;
+  const size_t pad_r =
+      right_null_padded
+          ? std::min(out_rows, options.unmatched_left.value_or(
+                                   right.Rows() == 0 ? left.Rows() : size_t{0}))
+          : 0;
+  const size_t l_present = out_rows - pad_l;
+  const size_t r_present = out_rows - pad_r;
+
+  const bool left_is_subset =
+      semi_or_anti || kind == kMark || kind == kSingle ||
+      ((kind == kInner || kind == kLeftOuter) && options.right_unique_on_keys);
+  const bool right_is_subset =
+      (kind == kInner || kind == kRightOuter) && options.left_unique_on_keys;
+
+  const TableStatistics l_scaled =
+      left.ScaleCardinality(l_present, left_is_subset);
+  std::vector<ColumnStats> lcols;
+  lcols.reserve(l_scaled.Columns());
+  for (size_t i = 0; i < l_scaled.Columns(); ++i) {
+    ColumnStats c = l_scaled.Column(i);
+    const ColumnStats& orig = left.Column(i);
+    const bool keep_norms = left_is_subset && orig.NormsExactUpper();
+    c.ClearLayoutProofs();
+    if (keep_norms) {
+      c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+    }
+    lcols.push_back(std::move(c));
+  }
+
+  std::vector<ColumnStats> rcols;
+  if (!semi_or_anti) {
+    const TableStatistics r_scaled =
+        right.ScaleCardinality(r_present, right_is_subset);
+    rcols.reserve(r_scaled.Columns());
+    for (size_t i = 0; i < r_scaled.Columns(); ++i) {
+      ColumnStats c = r_scaled.Column(i);
+      const ColumnStats& orig = right.Column(i);
+      const bool keep_norms = right_is_subset && orig.NormsExactUpper();
+      c.ClearLayoutProofs();
+      if (keep_norms) {
+        c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+      }
+      rcols.push_back(std::move(c));
+    }
+  }
+
+  const bool refine_left =
+      kind == kInner || kind == kSemi || kind == kRightOuter;
+  const bool refine_right =
+      !semi_or_anti && (kind == kInner || kind == kLeftOuter);
+  const size_t nkeys = std::min(left_keys.size(), right_keys.size());
+  for (size_t k = 0; k < nkeys && (refine_left || refine_right); ++k) {
+    const int loff = ResolveColOffset(left_schema, left_keys[k]);
+    const int roff = ResolveColOffset(right_schema, right_keys[k]);
+    const bool has_l = loff >= 0 && static_cast<size_t>(loff) < lcols.size();
+    const bool has_r = roff >= 0 && static_cast<size_t>(roff) < right.Columns();
+    const bool ns = options.key_null_safe != nullptr &&
+                    k < options.key_null_safe->size() &&
+                    (*options.key_null_safe)[k];
+    const ColumnStats* orig_l =
+        has_l ? &left.Column(static_cast<size_t>(loff)) : nullptr;
+    const ColumnStats* orig_r =
+        has_r ? &right.Column(static_cast<size_t>(roff)) : nullptr;
+    const bool both_measured = orig_l != nullptr && orig_r != nullptr &&
+                               orig_l->IsMeasured() && orig_r->IsMeasured();
+    const bool same_domain =
+        both_measured && orig_l->Type() == orig_r->Type() &&
+        orig_l->Type() != ValueType::kNull &&
+        orig_l->Type() != ValueType::kArray &&
+        orig_l->Type() != ValueType::kStruct &&
+        orig_l->CollationId() == orig_r->CollationId() &&
+        (orig_l->Type() != ValueType::kInt64 ||
+         left_schema.GetColumn(static_cast<size_t>(loff)).IsUnsigned() ==
+             right_schema.GetColumn(static_cast<size_t>(roff)).IsUnsigned());
+
+    std::optional<Value> lo_bound, hi_bound;
+    bool bounds_valid = false;
+    if (same_domain) {
+      const Collation coll = CollationOf(orig_l->CollationId());
+      const auto lmin = ExtractBoundary(orig_l->LowestValues(), coll, false);
+      const auto rmin = ExtractBoundary(orig_r->LowestValues(), coll, false);
+      const auto lmax = ExtractBoundary(orig_l->HighestValues(), coll, true);
+      const auto rmax = ExtractBoundary(orig_r->HighestValues(), coll, true);
+      if (lmin && rmin) {
+        lo_bound = CompareUnderCollation(*lmin, *rmin, coll) >= 0 ? lmin : rmin;
+      } else {
+        lo_bound = lmin ? lmin : rmin;
+      }
+      if (lmax && rmax) {
+        hi_bound = CompareUnderCollation(*lmax, *rmax, coll) <= 0 ? lmax : rmax;
+      } else {
+        hi_bound = lmax ? lmax : rmax;
+      }
+      bounds_valid = !lo_bound || !hi_bound ||
+                     CompareUnderCollation(*lo_bound, *hi_bound, coll) <= 0;
+    }
+
+    const auto refine_col = [&](ColumnStats& dst, size_t present_rows) {
+      if (!dst.IsMeasured()) {
+        return;
+      }
+      size_t nn = dst.NonNullCount();
+      size_t nulls = dst.NullCount();
+      if (!ns) {
+        nulls = 0;
+        nn = present_rows;
+      }
+      size_t ndv = dst.Distinct();
+      if (both_measured) {
+        const size_t cap = std::min(orig_l->Distinct(), orig_r->Distinct());
+        ndv = std::min(ndv, cap);
+        if (nn > 0 && ndv == 0 && cap > 0) {
+          ndv = 1;
+        }
+      }
+      dst.SetCounts(nn, nulls, nn == 0 ? 0 : std::min(ndv, nn));
+      dst.SetHll(nullptr);
+      if (same_domain && (lo_bound.has_value() || hi_bound.has_value())) {
+        dst.ClipToRange(lo_bound, true, hi_bound, true);
+        if (bounds_valid && dst.NonNullCount() > 0 &&
+            (dst.LowestValues().empty() || dst.HighestValues().empty()) &&
+            dst.Histogram().empty() && dst.MostCommonValues().empty()) {
+          std::vector<ValueFrequency> lo_vec = dst.LowestValues();
+          std::vector<ValueFrequency> hi_vec = dst.HighestValues();
+          if (lo_vec.empty() && lo_bound.has_value()) {
+            lo_vec.push_back(ValueFrequency{.value = *lo_bound, .count = 1});
+          }
+          if (hi_vec.empty() && hi_bound.has_value()) {
+            hi_vec.push_back(ValueFrequency{.value = *hi_bound, .count = 1});
+          }
+          auto vstats = dst.VectorStats();
+          dst = ColumnStats::FromRawParts(
+              dst.Type(), dst.NonNullCount(), dst.NullCount(), dst.Distinct(),
+              {}, std::move(lo_vec), std::move(hi_vec), {}, 0.0,
+              dst.DegreeL2Norm(), dst.DegreeLinfNorm(), dst.AvgWidthBytes(),
+              dst.CollationId(), dst.NormsExactUpper(), /*is_measured=*/true,
+              /*is_non_decreasing=*/false, dst.BaseDomainNdv(), nullptr,
+              dst.HasTruncatedValues());
+          if (vstats.has_value()) {
+            dst.SetVectorStats(std::move(vstats));
+          }
+        }
+      }
+    };
+
+    if (refine_left && has_l) {
+      refine_col(lcols[static_cast<size_t>(loff)], l_present);
+    }
+    if (refine_right && has_r && static_cast<size_t>(roff) < rcols.size()) {
+      refine_col(rcols[static_cast<size_t>(roff)], r_present);
+    }
+  }
+
+  const auto add_null_pad = [out_rows](std::vector<ColumnStats>& cols,
+                                       size_t pad) {
+    if (pad == 0) {
+      return;
+    }
+    for (ColumnStats& c : cols) {
+      if (!c.IsMeasured()) {
+        continue;
+      }
+      const size_t nulls = std::min(out_rows, SatAdd(c.NullCount(), pad));
+      const size_t nn = std::min(c.NonNullCount(), out_rows - nulls);
+      c.SetCounts(nn, nulls, c.Distinct());
+    }
+  };
+  add_null_pad(lcols, pad_l);
+  add_null_pad(rcols, pad_r);
+
+  const bool out_measured =
+      semi_or_anti ? left.IsMeasured()
+                   : (left.Columns() == 0
+                          ? right.IsMeasured()
+                          : (right.Columns() == 0
+                                 ? left.IsMeasured()
+                                 : (left.IsMeasured() && right.IsMeasured())));
+  std::vector<ColumnStats> out_cols;
+  out_cols.reserve(lcols.size() + rcols.size());
+  out_cols.insert(out_cols.end(), std::make_move_iterator(lcols.begin()),
+                  std::make_move_iterator(lcols.end()));
+  out_cols.insert(out_cols.end(), std::make_move_iterator(rcols.begin()),
+                  std::make_move_iterator(rcols.end()));
+  TableStatistics ans(Schema("", {}));
+  ans.Assign(out_rows, std::move(out_cols), /*layout_generation=*/0,
+             out_measured);
+  return ans;
+}
+
+void ProductPlan::SetJoinNotes(std::vector<bool> key_null_safe,
+                               Expression residual_note) {
+  key_null_safe_ = std::move(key_null_safe);
+  residual_note_ = std::move(residual_note);
+  if (left_src_ == nullptr ||
+      !std::ranges::any_of(key_null_safe_, [](bool b) { return b; })) {
+    return;
+  }
+  if (right_idx_ != nullptr && right_tbl_ != nullptr && right_unique_on_keys_) {
+    right_unique_on_keys_ = IndexKeysCovered(
+        *right_idx_, right_tbl_->GetSchema(), right_cols_, &key_null_safe_);
+  }
+  const plan_detail::JoinedStatsOptions opts{
+      .key_null_safe = &key_null_safe_,
+      .unmatched_left = unmatched_left_,
+      .unmatched_right = unmatched_right_,
+      .left_unique_on_keys = left_unique_on_keys_,
+      .right_unique_on_keys = right_unique_on_keys_,
+  };
+  if (right_src_ != nullptr) {
+    stats_ = plan_detail::JoinedStats(
+        left_src_->GetStats(), left_src_->GetSchema(), right_src_->GetStats(),
+        right_src_->GetSchema(), kind_, stats_.Rows(), left_cols_, right_cols_,
+        opts);
+  } else if (right_tbl_ != nullptr && right_ts_ != nullptr) {
+    stats_ =
+        plan_detail::JoinedStats(left_src_->GetStats(), left_src_->GetSchema(),
+                                 *right_ts_, right_tbl_->GetSchema(), kind_,
+                                 stats_.Rows(), left_cols_, right_cols_, opts);
+  }
+}
+
 size_t EstimatedJoinRowCount(JoinKind kind, size_t left_rows, size_t right_rows,
                              OptSize match_rows) {
   using enum JoinKind;
@@ -312,21 +613,31 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
       output_schema_(IsSemiOrAnti(kind_)
                          ? left_src_->GetSchema()
                          : left_src_->GetSchema() + right_src_->GetSchema()),
-      stats_(JoinStats(
-          left_src_->GetStats(), right_src_->GetStats(), kind_,
-          [&]() -> size_t {
-            if (kind_ == JoinKind::kNullAwareAnti && right_cols_.size() == 1) {
-              const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
-              const TableStatistics& rst = right_src_->GetStats();
-              if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
-                  rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
-                return 0;
-              }
-            }
-            return EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                         right_src_->EmitRowCount(),
-                                         estimated_rows);
-          }())) {}
+      stats_([&]() {
+        const size_t lr = left_src_->EmitRowCount();
+        const size_t rr = right_src_->EmitRowCount();
+        std::tie(unmatched_left_, unmatched_right_) =
+            DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
+        size_t out_rows = 0;
+        bool naa_zero = false;
+        if (kind_ == JoinKind::kNullAwareAnti && right_cols_.size() == 1) {
+          const int roff = right_src_->GetSchema().Offset(right_cols_[0]);
+          const TableStatistics& rst = right_src_->GetStats();
+          if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+              rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
+            naa_zero = true;
+          }
+        }
+        if (!naa_zero) {
+          out_rows = EstimatedJoinRowCount(kind_, lr, rr, estimated_rows);
+        }
+        return plan_detail::JoinedStats(
+            left_src_->GetStats(), left_src_->GetSchema(),
+            right_src_->GetStats(), right_src_->GetSchema(), kind_, out_rows,
+            left_cols_, right_cols_,
+            {.unmatched_left = unmatched_left_,
+             .unmatched_right = unmatched_right_});
+      }()) {}
 
 ProductPlan::ProductPlan(Plan left_src, Cols left_cols, Plan right_src,
                          Cols right_cols, JoinKind kind, OptSize estimated_rows)
@@ -425,11 +736,16 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
       right_idx_(&idx),
       right_ts_(&right_ts),
       hash_mode_(HashJoinMode::kInMemory),
+      right_unique_on_keys_(
+          IndexKeysCovered(idx, right_tbl.GetSchema(), right_cols_)),
       output_schema_(std::move(declared_output)),
-      stats_(
-          JoinStats(left_src_->GetStats(), *right_ts_, kind_,
-                    EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                          right_ts_->Rows(), estimated_rows))) {
+      stats_(plan_detail::JoinedStats(
+          left_src_->GetStats(), left_src_->GetSchema(), *right_ts_,
+          right_tbl.GetSchema(), kind_,
+          EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
+                                right_ts_->Rows(), estimated_rows),
+          left_cols_, right_cols_,
+          {.right_unique_on_keys = right_unique_on_keys_})) {
   DeriveLookupSeek();
 }
 
@@ -449,13 +765,21 @@ ProductPlan::ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
       output_schema_(IsSemiOrAnti(kind)
                          ? left_src_->GetSchema()
                          : left_src_->GetSchema() + right_src_->GetSchema()),
-      stats_((IsOuter(kind) || IsSemiOrAnti(kind) || estimated_rows.has_value())
-                 ? JoinStats(
-                       left_src_->GetStats(), right_src_->GetStats(), kind_,
-                       EstimatedJoinRowCount(kind_, left_src_->EmitRowCount(),
-                                             right_src_->EmitRowCount(),
-                                             estimated_rows))
-                 : CrossStats(left_src_->GetStats(), right_src_->GetStats())) {}
+      stats_([&]() {
+        if (IsOuter(kind) || IsSemiOrAnti(kind) || estimated_rows.has_value()) {
+          const size_t lr = left_src_->EmitRowCount();
+          const size_t rr = right_src_->EmitRowCount();
+          std::tie(unmatched_left_, unmatched_right_) =
+              DefaultUnmatchedRows(kind_, lr, rr, estimated_rows);
+          return plan_detail::JoinedStats(
+              left_src_->GetStats(), left_src_->GetSchema(),
+              right_src_->GetStats(), right_src_->GetSchema(), kind_,
+              EstimatedJoinRowCount(kind_, lr, rr, estimated_rows), {}, {},
+              {.unmatched_left = unmatched_left_,
+               .unmatched_right = unmatched_right_});
+        }
+        return CrossStats(left_src_->GetStats(), right_src_->GetStats());
+      }()) {}
 
 const Schema& ProductPlan::GetSchema() const { return output_schema_; }
 size_t ProductPlan::EmitRowCount() const { return stats_.Rows(); }

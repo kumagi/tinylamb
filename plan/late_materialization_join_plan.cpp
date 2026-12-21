@@ -18,6 +18,7 @@
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "table/table.hpp"
@@ -123,19 +124,52 @@ LateMaterializationJoinPlan::LateMaterializationJoinPlan(
 
 void LateMaterializationJoinPlan::AppendPayloadStats(
     const TableStatistics* right_statistics) {
-  const size_t right_width = right_table_->GetSchema().ColumnCount();
+  const Schema& rsc = right_table_->GetSchema();
+  const size_t right_width = rsc.ColumnCount();
+  const size_t out_rows = stats_.Rows();
+  const bool right_unique =
+      unique_winner_ || identity_ == LateMaterializationIdentity::kRowId;
   const bool usable =
       right_statistics != nullptr && right_statistics->Columns() == right_width;
+  if (usable) {
+    const TableStatistics joined = plan_detail::JoinedStats(
+        left_->GetStats(), left_->GetSchema(), *right_statistics, rsc,
+        JoinKind::kInner, out_rows, left_keys_, right_keys_,
+        {.right_unique_on_keys = right_unique});
+    const size_t lcols = left_->GetStats().Columns();
+    std::vector<ColumnStats> out;
+    out.reserve(lcols + right_projection_.size());
+    for (size_t i = 0; i < lcols && i < joined.Columns(); ++i) {
+      out.push_back(joined.Column(i));
+    }
+    for (const slot_t column : right_projection_) {
+      const size_t idx = lcols + static_cast<size_t>(column);
+      out.push_back(idx < joined.Columns()
+                        ? joined.Column(idx)
+                        : ColumnStats(rsc.GetColumn(column).Type()));
+    }
+    TableStatistics result{Schema()};
+    result.Assign(out_rows, std::move(out), /*layout_generation=*/0,
+                  joined.IsMeasured());
+    stats_ = std::move(result);
+    return;
+  }
+  std::vector<Column> pcols;
   std::vector<ColumnStats> payload;
+  pcols.reserve(right_projection_.size());
   payload.reserve(right_projection_.size());
   for (const slot_t column : right_projection_) {
-    payload.push_back(usable ? right_statistics->Column(column)
-                             : ColumnStats());
+    pcols.push_back(rsc.GetColumn(column));
+    payload.emplace_back(rsc.GetColumn(column).Type());
   }
-  TableStatistics payload_stats{Schema()};
-  payload_stats.Assign(usable ? right_statistics->Rows() : stats_.Rows(),
-                       std::move(payload));
-  stats_.Concat(payload_stats.ScaleCardinality(stats_.Rows()));
+  const Schema psc(rsc.Name(), std::move(pcols));
+  TableStatistics payload_stats{psc};
+  payload_stats.Assign(out_rows, std::move(payload), /*layout_generation=*/0,
+                       /*is_measured=*/false);
+  stats_ =
+      plan_detail::JoinedStats(left_->GetStats(), left_->GetSchema(),
+                               payload_stats, psc, JoinKind::kInner, out_rows,
+                               {}, {}, {.right_unique_on_keys = right_unique});
 }
 
 void LateMaterializationJoinPlan::InitializeProjection(const Schema& declared) {

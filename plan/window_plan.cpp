@@ -12,6 +12,7 @@
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -62,23 +63,84 @@ Schema BuildWindowSchema(const Schema& input,
   return {"", std::move(columns)};
 }
 
-TableStatistics BuildWindowStats(const Plan& child, const Schema& schema) {
+// Resolves the static ValueType for WindowPlan output ColumnStats without
+// changing BuildWindowSchema's dynamic runtime typing for value-dependent
+// outputs (collation, unsigned, civil/text domain).
+ValueType WindowStatsColumnType(const Expression& expr, const Schema& input) {
+  using VT = ValueType;
+  const VT fixed = WindowColumnType(expr, input);
+  if (fixed != VT::kNull || !expr ||
+      expr->Type() != TypeTag::kWindowFunctionExp) {
+    return fixed;
+  }
+  const auto& call = expr->AsWindowFunctionCallExpression();
+  if (call.args.empty() || !call.args[0]) {
+    return VT::kNull;
+  }
+  VT arg = VT::kNull;
+  if (call.args[0]->Type() == TypeTag::kColumnValue) {
+    const int slot =
+        input.Offset(call.args[0]->AsColumnValue().GetColumnName());
+    if (slot >= 0) {
+      arg = input.GetColumn(static_cast<size_t>(slot)).Type();
+    }
+  } else if (call.args[0]->Type() == TypeTag::kConstantValue) {
+    arg = call.args[0]->AsConstantValue().GetValue().type;
+  }
+  if (arg == VT::kNull) {
+    return VT::kNull;
+  }
+  const auto& fn = call.function;
+  if (fn == "SUM") {
+    return (arg == VT::kInt64 || arg == VT::kDouble || arg == VT::kNumeric)
+               ? arg
+               : VT::kNull;
+  }
+  if (fn == "AVG") {
+    return arg == VT::kNumeric
+               ? VT::kNumeric
+               : ((arg == VT::kInt64 || arg == VT::kDouble) ? VT::kDouble
+                                                            : VT::kNull);
+  }
+  if (fn == "MIN" || fn == "MAX" || fn == "FIRST_VALUE" || fn == "LAST_VALUE" ||
+      fn == "LAG" || fn == "LEAD" || fn == "NTH_VALUE") {
+    return arg;
+  }
+  return VT::kNull;
+}
+
+TableStatistics BuildWindowStats(const Plan& child, const Schema& schema,
+                                 const std::vector<NamedExpression>& outputs) {
   if (!child) {
     return plan_detail::MakeSchemaStats(schema, 0);
   }
+  const Schema& child_schema = child->GetSchema();
+  const size_t child_width = child_schema.ColumnCount();
   const TableStatistics& child_stats = child->GetStats();
   const size_t rows = child->EmitRowCount();
   std::vector<ColumnStats> cols;
   cols.reserve(schema.ColumnCount());
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    if (i < child_stats.Columns()) {
-      cols.push_back(child_stats.Column(i));
+    if (i < child_width && i < child_stats.Columns()) {
+      const ColumnStats& orig = child_stats.Column(i);
+      ColumnStats c = orig;
+      const bool keep_norms = orig.NormsExactUpper();
+      c.ClearLayoutProofs();
+      if (keep_norms) {
+        c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+      }
+      cols.push_back(std::move(c));
+    } else if (i >= child_width && (i - child_width) < outputs.size()) {
+      cols.emplace_back(WindowStatsColumnType(
+          outputs[i - child_width].expression, child_schema));
     } else {
       cols.emplace_back(schema.GetColumn(i).Type());
     }
   }
   TableStatistics out(schema);
-  out.Assign(rows, std::move(cols));
+  out.Assign(
+      rows, std::move(cols), /*layout_generation=*/0,
+      child_stats.IsMeasured() ? std::optional<bool>(true) : std::nullopt);
   return out;
 }
 
@@ -90,7 +152,7 @@ WindowPlan::WindowPlan(Plan child, std::vector<NamedExpression> window_outputs,
       window_outputs_(std::move(window_outputs)),
       schema_(BuildWindowSchema(child_ ? child_->GetSchema() : Schema(),
                                 window_outputs_)),
-      stats_(BuildWindowStats(child_, schema_)),
+      stats_(BuildWindowStats(child_, schema_, window_outputs_)),
       memory_(memory) {}
 
 bool WindowPlan::CallsShareOnePartitionKey() const {

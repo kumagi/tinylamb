@@ -177,9 +177,13 @@ class PlanTest : public ::testing::Test {
 TEST(PlanCardinalityTest,
      SemiReductionCostsRoundedProbeWithoutChangingItsEstimate) {
   const auto input = [](const std::string& name, size_t n) {
+    std::vector<Row> rows;
+    rows.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      rows.emplace_back(Row({Value(static_cast<int64_t>(i))}));
+    }
     return std::make_shared<ValuesPlan>(
-        Schema(name, {Column("k", ValueType::kInt64)}),
-        std::vector<Row>(n, Row({Value(1)})));
+        Schema(name, {Column("k", ValueType::kInt64)}), std::move(rows));
   };
   const std::vector<ColumnName> left{ColumnName("l", "k")};
   const std::vector<ColumnName> right{ColumnName("r", "k")};

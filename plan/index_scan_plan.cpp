@@ -252,6 +252,52 @@ TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
     const size_t d = res.Rows() < eq_rows ? eq_rows - res.Rows() : 0;
     res = res.ScaleCardinality(d > 0 ? eq_rows - (d / 2) - (d % 2) : eq_rows);
   }
+  // Clip key-column distributions along the equality-pinned prefix plus the
+  // first range-bounded key column (later columns are not independently
+  // bounded once an earlier key spans a range).
+  if (n > 0 && res.Columns() > 0) {
+    const auto usable_bound = [](const Value& v) {
+      return !v.IsNull() && !IsComp(v.type) &&
+             !(v.type == VT::kDouble && std::isnan(v.value.double_value));
+    };
+    std::vector<ColumnStats> cols;
+    bool clipped = false;
+    for (size_t i = 0; i < n; ++i) {
+      const slot_t s = idx.sc_.key_[i];
+      const Value lo = i < beg.size() ? beg[i] : Value();
+      const Value hi = i < end.size() ? end[i] : Value();
+      const bool has_lo = usable_bound(lo);
+      const bool has_hi = usable_bound(hi);
+      if ((has_lo || has_hi) && ToSz(s) < res.Columns() &&
+          res.Column(s).IsMeasured()) {
+        if (!clipped) {
+          cols.reserve(res.Columns());
+          for (size_t c = 0; c < res.Columns(); ++c) {
+            cols.push_back(res.Column(c));
+          }
+          clipped = true;
+        }
+        ColumnStats& cs = cols[ToSz(s)];
+        cs.ClipToRange(has_lo ? std::optional<Value>(lo) : std::nullopt, true,
+                       has_hi ? std::optional<Value>(hi) : std::nullopt, true);
+        if (has_lo && has_hi && lo == hi) {
+          const size_t nn = res.Rows();
+          cs.SetCounts(nn, 0, nn > 0 ? 1 : 0);
+        } else if (has_lo) {
+          const size_t nn = res.Rows();
+          cs.SetCounts(nn, 0, cs.Distinct());
+        }
+      }
+      if (!(has_lo && has_hi && lo == hi)) {
+        break;
+      }
+    }
+    if (clipped) {
+      const size_t rows = res.Rows();
+      const bool measured = res.IsMeasured();
+      res.Assign(rows, std::move(cols), /*layout_generation=*/0, measured);
+    }
+  }
   return res;
 }
 
@@ -527,7 +573,8 @@ IndexScanPlan::IndexScanPlan(const Table& table, const Index& index,
                              bool wait_for_write_intent)
     : table_(table),
       index_(index),
-      stats_(ts.ScaleCardinality(PointUnionRows(ts, index, ranges))),
+      stats_(ts.ScaleCardinality(PointUnionRows(ts, index, ranges),
+                                 /*is_subset=*/true)),
       point_ranges_(std::move(ranges)),
       ascending_(ascending),
       lock_rows_(lock_rows),

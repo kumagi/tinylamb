@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -60,6 +61,58 @@ Schema BuildApplySchema(const Plan& child, const Plan& inner_child,
   return child->GetSchema();
 }
 
+TableStatistics BuildApplyStats(const Plan& child, const Plan& inner_child,
+                                const Schema& schema, JoinKind kind) {
+  const size_t out_rows = EstimatedRows(child, kind);
+  if (!child || child->GetStats().Columns() == 0) {
+    return plan_detail::MakeSchemaStats(schema, out_rows);
+  }
+  const bool is_subset = kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+                         kind == JoinKind::kNullAwareAnti ||
+                         kind == JoinKind::kMark || kind == JoinKind::kSingle;
+  TableStatistics cscaled =
+      child->GetStats().ScaleCardinality(out_rows, is_subset);
+  cscaled.ClearLayoutProofs();
+  std::optional<TableStatistics> iscaled;
+  if (inner_child && inner_child->GetStats().Columns() > 0) {
+    iscaled =
+        inner_child->GetStats().ScaleCardinality(out_rows, /*is_subset=*/false);
+    iscaled->ClearLayoutProofs();
+  }
+  const Schema& csc = child->GetSchema();
+  std::vector<ColumnStats> cols;
+  cols.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const Column& col = schema.GetColumn(i);
+    int coff = -1;
+    if (i < csc.ColumnCount() && csc.GetColumn(i).Name() == col.Name()) {
+      coff = static_cast<int>(i);
+    } else {
+      coff = csc.Offset(col.Name());
+    }
+    if (coff >= 0 && static_cast<size_t>(coff) < cscaled.Columns() &&
+        csc.GetColumn(static_cast<size_t>(coff)).Type() == col.Type()) {
+      cols.push_back(cscaled.Column(static_cast<size_t>(coff)));
+      continue;
+    }
+    if (iscaled.has_value()) {
+      const Schema& isc = inner_child->GetSchema();
+      const int ioff = isc.Offset(col.Name());
+      if (ioff >= 0 && static_cast<size_t>(ioff) < iscaled->Columns() &&
+          isc.GetColumn(static_cast<size_t>(ioff)).Type() == col.Type()) {
+        cols.push_back(iscaled->Column(static_cast<size_t>(ioff)));
+        continue;
+      }
+    }
+    cols.emplace_back(col.Type());
+  }
+  TableStatistics out(schema);
+  out.Assign(out_rows, std::move(cols), /*layout_generation=*/0,
+             child->GetStats().IsMeasured() ? std::optional<bool>(true)
+                                            : std::nullopt);
+  return out;
+}
+
 }  // namespace
 
 ApplyPlan::ApplyPlan(Plan child,
@@ -73,8 +126,7 @@ ApplyPlan::ApplyPlan(Plan child,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(plan_detail::MakeSchemaStats(schema_,
-                                          EstimatedRows(child_, kind_))) {}
+      stats_(BuildApplyStats(child_, inner_child_, schema_, kind_)) {}
 
 ApplyPlan::ApplyPlan(Plan child, Plan inner_child, Expression predicate,
                      JoinKind kind, Schema schema)
@@ -84,8 +136,7 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child, Expression predicate,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(plan_detail::MakeSchemaStats(schema_,
-                                          EstimatedRows(child_, kind_))) {}
+      stats_(BuildApplyStats(child_, inner_child_, schema_, kind_)) {}
 
 ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
                      std::shared_ptr<const SelectStatement> inner_query,
@@ -99,8 +150,7 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(plan_detail::MakeSchemaStats(schema_,
-                                          EstimatedRows(child_, kind_))) {}
+      stats_(BuildApplyStats(child_, inner_child_, schema_, kind_)) {}
 
 void ApplyPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent))
