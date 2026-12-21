@@ -2830,8 +2830,12 @@ Alts ImplementSortStrategy(SortStrategy target, const LE& le, const BPs& ch,
   if (SortStrategyForRows(prep->rows, m) != target) {
     return {};
   }
+  // Keep a tiny positive startup cost so an un-elided sort barrier never ties
+  // an already-ordered child (local_cost == 0) when estimated rows are 0.
+  constexpr double kSortStartupCost = 1e-3;
   const double cost =
-      buf ? SortCmpCost(prep->rows) : SortSpillCost(prep->rows, m);
+      std::max(kSortStartupCost,
+               buf ? SortCmpCost(prep->rows) : SortSpillCost(prep->rows, m));
   return One(MakeSortPlan(prep->child, prep->keys, prep->rows, m), cost,
              prep->rows);
 }
