@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "common/platform/int128_conversion.hpp"
@@ -14,6 +15,8 @@
 #include "expression/lamb_scalar.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/zone_map.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
@@ -401,6 +404,165 @@ enum class LoadStrategy : uint8_t {
 [[nodiscard]] LoadStrategy ChooseLoadStrategy(bool is_flat_initialized_inbounds,
                                               uint32_t elem_bytes,
                                               double active_density) noexcept;
+
+// --- Wave E.1-codec: C1-C7 two-stage codec boundary, GCM hoist/sink, L14 ---
+
+// C1: 6 canonical representations exposed to Stage 2 (prevents 11^N explosion).
+enum class CanonicalRepr : uint8_t {
+  kFlat = 0,
+  kConst = 1,
+  kDictCodes = 2,
+  kForBitPack = 3,
+  kRle = 4,
+  kRowRef = 5,
+};
+
+enum class BlockVisibility : uint8_t {
+  kBitmask = 0,
+  kAllVisible = 1,
+};
+
+enum class CodecSourceKind : uint8_t {
+  kPax = 0,
+  kTlcs = 1,
+};
+
+// C1: fixed-size trivially-copyable descriptor binding a PAX (0..10) or TLCS
+// (0..13) encoded column into one of the 6 canonical representations.
+struct CodecDesc {
+  CodecSourceKind source_kind{CodecSourceKind::kPax};
+  PaxChunk::Scheme pax_scheme{PaxChunk::Scheme::kPlain};
+  TlcsColumnEncoding tlcs_encoding{TlcsColumnEncoding::kVarChar};
+  TlcsDictKind dict_kind{TlcsDictKind::kNone};
+  ValueType value_type{ValueType::kNull};
+  CanonicalRepr canonical_repr{CanonicalRepr::kFlat};
+  BlockVisibility visibility{BlockVisibility::kBitmask};
+  bool is_unsigned{false};
+  bool has_null{false};
+  uint8_t width_bits{64};
+  uint8_t collation{0};  // Collation tag (0=none, 1=binary, 2=und:ci)
+  uint64_t dict_id{0};
+  uint64_t dict_gen{0};
+  uint32_t dict_size{0};
+  int64_t for_base{0};
+  int64_t for_step{1};
+  bool operator==(const CodecDesc&) const = default;
+};
+static_assert(std::is_trivially_copyable_v<CodecDesc>);
+
+[[nodiscard]] CodecDesc BindPaxCodecDesc(
+    PaxChunk::Scheme scheme, ValueType type, BlockVisibility visibility,
+    bool is_unsigned = false, bool has_null = false, uint8_t width_bits = 64,
+    uint8_t collation = 0, uint64_t dict_id = 0, uint64_t dict_gen = 0,
+    uint32_t dict_size = 0, int64_t for_base = 0,
+    int64_t for_step = 1) noexcept;
+
+[[nodiscard]] CodecDesc BindTlcsCodecDesc(
+    TlcsColumnEncoding encoding, TlcsDictKind dict_kind, ValueType type,
+    BlockVisibility visibility, bool is_unsigned = false, bool has_null = false,
+    uint8_t width_bits = 64, uint8_t collation = 0, uint64_t dict_id = 0,
+    uint64_t dict_gen = 0, uint32_t dict_size = 0, int64_t for_base = 0,
+    int64_t for_step = 1) noexcept;
+
+// C1: re-validates type, width, dict generation, sign, and visibility at each
+// stage boundary.
+[[nodiscard]] bool CodecBoundaryValid(const CodecDesc& desc) noexcept;
+
+// C2: G1 FreqScope hoisting result per LambScalar instruction.
+struct ScopeHoistPlan {
+  std::vector<FreqScope> scopes;
+  std::vector<uint8_t> observe_err_on_active_only;
+};
+[[nodiscard]] ScopeHoistPlan PlanScopeHoist(
+    const LambScalar& program, std::span<const CodecDesc> input_codecs);
+
+// C3: predicate pushdown eligibility across canonical/encoded columns.
+struct CodecPredPlan {
+  bool can_push{false};
+  bool run_level{false};
+  bool requires_exception_patches{false};
+  bool empty_only{false};
+};
+[[nodiscard]] CodecPredPlan CanPushCodecPredicate(
+    const CodecDesc& desc, uint8_t required_collation,
+    bool is_empty_check = false, bool has_exception_patch_path = true) noexcept;
+
+// C4: dictionary functor / LUT fusion plan.
+struct DictFunctorPlan {
+  bool eligible{false};
+  bool simd_shuffle_16{false};
+  bool u64_bitset_pred{false};
+  bool invalidates_order_and_uniqueness{false};
+  bool observe_err_on_referenced_only{true};
+};
+[[nodiscard]] DictFunctorPlan PlanDictFunctorLut(
+    const CodecDesc& desc, bool injective,
+    bool has_exception_handler = false) noexcept;
+
+// C5: aggregate pushdown eligibility (AllVisible + pred_holds_all strictly
+// required; ALP/DOUBLE never authorize integer-sum substitution).
+enum class CodecAggKind : uint8_t {
+  kCount = 0,
+  kMinMax = 1,
+  kSum = 2,
+};
+struct CodecAggPlan {
+  bool can_push_summary{false};
+  bool weighted_const_or_rle{false};
+  bool dict_two_stage_local{false};
+  bool allow_int_sum{false};
+};
+[[nodiscard]] CodecAggPlan CanPushCodecAggregate(
+    const CodecDesc& desc, CodecAggKind kind, bool pred_holds_all,
+    size_t state_bytes = 16, size_t l2_budget_bytes = size_t{256} << 10,
+    size_t grant_bytes = 0) noexcept;
+
+// C6: late-materialize / BufferPin requirements for borrowed slices/dicts.
+struct SinkPinPlan {
+  bool requires_buffer_pin{false};
+  bool owns_copy_before_spill{false};
+  bool coalesce_gather{false};
+  uint32_t late_mask_id{LambScalar::kRootMask};
+};
+[[nodiscard]] SinkPinPlan PlanSinkGcmLateAndPin(
+    const LambScalar& program, std::span<const CodecDesc> input_codecs,
+    bool consecutive_gathers = false);
+
+// C7: dict-code join / remap selection.
+enum class DictJoinStrategy : uint8_t {
+  kDecode = 0,
+  kDirectCodeCompare = 1,
+  kBuildCodeRemap = 2,
+};
+struct DictJoinPlan {
+  DictJoinStrategy strategy{DictJoinStrategy::kDecode};
+  bool many_to_one{false};
+  bool check_partial_frozen_exceptions{false};
+};
+[[nodiscard]] DictJoinPlan PlanDictCodeJoin(const CodecDesc& lhs,
+                                            const CodecDesc& rhs,
+                                            uint64_t est_rows) noexcept;
+
+// L14: recompute vs materialize across an L3 region cut boundary.
+[[nodiscard]] bool ShouldRematAcrossCut(bool can_duplicate, bool error_free,
+                                        bool proven_ok_upstream,
+                                        double eval_cost,
+                                        double scratch_write_cost,
+                                        double scratch_read_cost,
+                                        double l1_pressure_cost = 0.0) noexcept;
+
+// Cohesive E.1-codec planner unifying C1-C7 and L14 for one stage.
+struct CodecStagePlan {
+  bool boundary_ok{false};
+  ScopeHoistPlan hoist;
+  std::vector<CodecPredPlan> pred_plans;
+  std::vector<DictFunctorPlan> dict_functors;
+  SinkPinPlan pin_plan;
+  bool remat_recommended{false};
+};
+[[nodiscard]] CodecStagePlan PlanCodecStage(
+    const LambScalar& program, std::span<const CodecDesc> input_codecs,
+    bool consecutive_gathers = false);
 
 }  // namespace tinylamb
 

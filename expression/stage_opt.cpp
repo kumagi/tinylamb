@@ -2310,4 +2310,385 @@ LoadStrategy ChooseLoadStrategy(bool is_flat_initialized_inbounds,
              : LoadStrategy::kGather;
 }
 
+// --- Wave E.1-codec: C1-C7 two-stage codec boundary, GCM hoist/sink, L14 ---
+
+CodecDesc BindPaxCodecDesc(PaxChunk::Scheme scheme, ValueType type,
+                           BlockVisibility visibility, bool is_unsigned,
+                           bool has_null, uint8_t width_bits, uint8_t collation,
+                           uint64_t dict_id, uint64_t dict_gen,
+                           uint32_t dict_size, int64_t for_base,
+                           int64_t for_step) noexcept {
+  static_assert(kPaxSchemeCount == 11);
+  CodecDesc d;
+  d.source_kind = CodecSourceKind::kPax;
+  d.pax_scheme = scheme;
+  d.value_type = type;
+  d.visibility = visibility;
+  d.is_unsigned = is_unsigned;
+  d.has_null = has_null;
+  d.width_bits = width_bits;
+  d.collation = collation;
+  d.dict_id = dict_id;
+  d.dict_gen = dict_gen;
+  d.dict_size = dict_size;
+  d.for_base = for_base;
+  d.for_step = for_step;
+  switch (scheme) {
+    case PaxChunk::Scheme::kConst:
+      d.canonical_repr = CanonicalRepr::kConst;
+      break;
+    case PaxChunk::Scheme::kRle:
+      d.canonical_repr = CanonicalRepr::kRle;
+      break;
+    case PaxChunk::Scheme::kForBp:
+      d.canonical_repr = CanonicalRepr::kForBitPack;
+      break;
+    case PaxChunk::Scheme::kDict:
+    case PaxChunk::Scheme::kOpDict:
+      d.canonical_repr = CanonicalRepr::kDictCodes;
+      d.dict_kind = TlcsDictKind::kCompleteNarrow;
+      break;
+    case PaxChunk::Scheme::kPlain:
+    case PaxChunk::Scheme::kDeltaFp:
+    case PaxChunk::Scheme::kBitWeave:
+    case PaxChunk::Scheme::kFsst:
+    case PaxChunk::Scheme::kAlp:
+    case PaxChunk::Scheme::kChimp128:
+      d.canonical_repr = CanonicalRepr::kFlat;
+      break;
+  }
+  return d;
+}
+
+CodecDesc BindTlcsCodecDesc(TlcsColumnEncoding encoding, TlcsDictKind dict_kind,
+                            ValueType type, BlockVisibility visibility,
+                            bool is_unsigned, bool has_null, uint8_t width_bits,
+                            uint8_t collation, uint64_t dict_id,
+                            uint64_t dict_gen, uint32_t dict_size,
+                            int64_t for_base, int64_t for_step) noexcept {
+  CodecDesc d;
+  d.source_kind = CodecSourceKind::kTlcs;
+  d.tlcs_encoding = encoding;
+  d.dict_kind = dict_kind;
+  d.value_type = type;
+  d.visibility = visibility;
+  d.is_unsigned = is_unsigned;
+  d.has_null = has_null;
+  d.width_bits = width_bits;
+  d.collation = collation;
+  d.dict_id = dict_id;
+  d.dict_gen = dict_gen;
+  d.dict_size = dict_size;
+  d.for_base = for_base;
+  d.for_step = for_step;
+  switch (encoding) {
+    case TlcsColumnEncoding::kConstNull:
+      d.canonical_repr = CanonicalRepr::kConst;
+      break;
+    case TlcsColumnEncoding::kNarrowDict:
+    case TlcsColumnEncoding::kVarCharFrontDict:
+      // kPartialFrozen carries non-dictionary exception rows: keep canonical
+      // repr as kFlat so Stage 2 never drops exception rows silently.
+      d.canonical_repr = dict_kind == TlcsDictKind::kCompleteNarrow
+                             ? CanonicalRepr::kDictCodes
+                             : CanonicalRepr::kFlat;
+      break;
+    case TlcsColumnEncoding::kFor:
+    case TlcsColumnEncoding::kBitPackedFor:
+      d.canonical_repr = CanonicalRepr::kForBitPack;
+      break;
+    case TlcsColumnEncoding::kRawDouble:
+    case TlcsColumnEncoding::kVarChar:
+    case TlcsColumnEncoding::kTemporalText:
+    case TlcsColumnEncoding::kXorDouble:
+    case TlcsColumnEncoding::kVarCharPhraseTable:
+    case TlcsColumnEncoding::kZstdVarChar:
+    case TlcsColumnEncoding::kZstdNumeric:
+    case TlcsColumnEncoding::kPaxNativeNumeric:
+    case TlcsColumnEncoding::kPaxNativeVarChar:
+      d.canonical_repr = CanonicalRepr::kFlat;
+      break;
+  }
+  return d;
+}
+
+bool CodecBoundaryValid(const CodecDesc& desc) noexcept {
+  if (desc.value_type == ValueType::kNull &&
+      desc.canonical_repr != CanonicalRepr::kConst) {
+    return false;
+  }
+  if (desc.width_bits == 0 || desc.width_bits > 64) return false;
+  if (desc.collation > 2) return false;
+  if (desc.source_kind == CodecSourceKind::kPax) {
+    if (static_cast<size_t>(desc.pax_scheme) >= kPaxSchemeCount) return false;
+  } else {
+    if (static_cast<uint8_t>(desc.tlcs_encoding) >
+        static_cast<uint8_t>(TlcsColumnEncoding::kPaxNativeVarChar)) {
+      return false;
+    }
+  }
+  if (desc.canonical_repr == CanonicalRepr::kDictCodes &&
+      (desc.dict_size == 0 ||
+       desc.dict_kind != TlcsDictKind::kCompleteNarrow)) {
+    return false;
+  }
+  if (desc.canonical_repr == CanonicalRepr::kForBitPack && desc.for_step <= 0) {
+    return false;
+  }
+  return true;
+}
+
+ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
+                              std::span<const CodecDesc> input_codecs) {
+  ScopeHoistPlan plan;
+  if (!program.Valid()) return plan;
+  const size_t n = program.code.size();
+  const auto meta = program.Analyze();
+  plan.scopes.assign(n, FreqScope{FreqScopeTag::kRow});
+  plan.observe_err_on_active_only.assign(n, 0);
+
+  auto input_scope = [&](uint32_t slot) -> FreqScope {
+    if (slot >= input_codecs.size()) return FreqScope{FreqScopeTag::kRow};
+    const CodecDesc& cd = input_codecs[slot];
+    switch (cd.canonical_repr) {
+      case CanonicalRepr::kConst:
+        return FreqScope{FreqScopeTag::kSubRegion};
+      case CanonicalRepr::kRle:
+        return FreqScope{FreqScopeTag::kRun};
+      case CanonicalRepr::kDictCodes:
+        return FreqScope::Dict(cd.dict_id, cd.dict_gen);
+      case CanonicalRepr::kForBitPack:
+      case CanonicalRepr::kFlat:
+      case CanonicalRepr::kRowRef:
+        return FreqScope{FreqScopeTag::kRow};
+    }
+    return FreqScope{FreqScopeTag::kRow};
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    const Inst& inst = program.code[i];
+    FreqScope sc{FreqScopeTag::kStatic};
+    switch (inst.kind) {
+      case Kind::kImm:
+      case Kind::kNull:
+        sc = FreqScope{FreqScopeTag::kStatic};
+        break;
+      case Kind::kFrameSlot:
+      case Kind::kDerivedFrame:
+        sc = FreqScope{FreqScopeTag::kQuery};
+        break;
+      case Kind::kInput:
+        sc = input_scope(inst.lhs);
+        break;
+      case Kind::kMask:
+        sc = FreqScope{FreqScopeTag::kTile};
+        break;
+      default:
+        program.ForEachOperand(static_cast<uint32_t>(i),
+                               [&](uint32_t child, LambScalar::Mask) {
+                                 sc = FreqScope::Join(sc, plan.scopes[child]);
+                               });
+        break;
+    }
+    if (meta[i].MayError() && sc < FreqScope{FreqScopeTag::kRow}) {
+      // C2: hoisted fallible ops precompute (val, err) and observe err only on
+      // active lanes so empty inputs never introduce spurious errors.
+      plan.observe_err_on_active_only[i] = 1;
+    }
+    plan.scopes[i] = sc;
+  }
+  return plan;
+}
+
+CodecPredPlan CanPushCodecPredicate(const CodecDesc& desc,
+                                    uint8_t required_collation,
+                                    bool is_empty_check,
+                                    bool has_exception_patch_path) noexcept {
+  CodecPredPlan out;
+  if (!CodecBoundaryValid(desc)) return out;
+  if (desc.source_kind == CodecSourceKind::kPax &&
+      desc.pax_scheme == PaxChunk::Scheme::kFsst) {
+    // Non-canonical FSST coding: strictly empty-only (compressed length == 0).
+    out.can_push = is_empty_check;
+    out.empty_only = true;
+    return out;
+  }
+  if (desc.source_kind == CodecSourceKind::kPax &&
+      desc.pax_scheme == PaxChunk::Scheme::kAlp) {
+    out.can_push = has_exception_patch_path;
+    out.requires_exception_patches = true;
+    return out;
+  }
+  switch (desc.canonical_repr) {
+    case CanonicalRepr::kConst:
+      out.can_push = true;
+      return out;
+    case CanonicalRepr::kRle:
+      out.can_push = true;
+      out.run_level = true;
+      return out;
+    case CanonicalRepr::kForBitPack:
+      out.can_push = desc.value_type == ValueType::kInt64 ||
+                     desc.value_type == ValueType::kDate ||
+                     desc.value_type == ValueType::kTime;
+      return out;
+    case CanonicalRepr::kDictCodes:
+      out.can_push = desc.dict_kind == TlcsDictKind::kCompleteNarrow &&
+                     (desc.value_type != ValueType::kVarChar ||
+                      desc.collation == required_collation);
+      return out;
+    case CanonicalRepr::kFlat:
+    case CanonicalRepr::kRowRef:
+      return out;
+  }
+  return out;
+}
+
+DictFunctorPlan PlanDictFunctorLut(const CodecDesc& desc, bool injective,
+                                   bool has_exception_handler) noexcept {
+  DictFunctorPlan out;
+  if (!CodecBoundaryValid(desc)) return out;
+  const bool is_dict =
+      desc.canonical_repr == CanonicalRepr::kDictCodes ||
+      (desc.source_kind == CodecSourceKind::kTlcs &&
+       (desc.tlcs_encoding == TlcsColumnEncoding::kNarrowDict ||
+        desc.tlcs_encoding == TlcsColumnEncoding::kVarCharFrontDict));
+  if (!is_dict || desc.dict_size == 0 || desc.dict_size > 64) return out;
+  if (desc.dict_kind == TlcsDictKind::kPartialFrozen &&
+      !has_exception_handler) {
+    return out;
+  }
+  out.eligible = true;
+  out.simd_shuffle_16 = (desc.dict_size <= 16);
+  out.u64_bitset_pred = (desc.dict_size <= 64);
+  out.invalidates_order_and_uniqueness = !injective;
+  out.observe_err_on_referenced_only = true;
+  return out;
+}
+
+CodecAggPlan CanPushCodecAggregate(const CodecDesc& desc, CodecAggKind kind,
+                                   bool pred_holds_all, size_t state_bytes,
+                                   size_t l2_budget_bytes,
+                                   size_t grant_bytes) noexcept {
+  CodecAggPlan out;
+  if (!CodecBoundaryValid(desc) ||
+      desc.visibility != BlockVisibility::kAllVisible || !pred_holds_all) {
+    return out;
+  }
+  const bool is_double_or_alp =
+      desc.value_type == ValueType::kDouble ||
+      (desc.source_kind == CodecSourceKind::kPax &&
+       desc.pax_scheme == PaxChunk::Scheme::kAlp) ||
+      (desc.source_kind == CodecSourceKind::kTlcs &&
+       (desc.tlcs_encoding == TlcsColumnEncoding::kXorDouble ||
+        desc.tlcs_encoding == TlcsColumnEncoding::kRawDouble));
+  const bool is_signed_int =
+      !desc.is_unsigned && (desc.value_type == ValueType::kInt64 ||
+                            desc.value_type == ValueType::kDate ||
+                            desc.value_type == ValueType::kTime);
+  if (kind == CodecAggKind::kSum && is_double_or_alp) {
+    // C5: never substitute integer sum for ALP/DOUBLE (ExactF64Sum required).
+    out.allow_int_sum = false;
+    return out;
+  }
+  out.can_push_summary = true;
+  out.allow_int_sum = (kind == CodecAggKind::kSum && is_signed_int);
+  out.weighted_const_or_rle = (desc.canonical_repr == CanonicalRepr::kConst ||
+                               desc.canonical_repr == CanonicalRepr::kRle);
+  if (desc.canonical_repr == CanonicalRepr::kDictCodes && state_bytes > 0) {
+    const size_t need = static_cast<size_t>(desc.dict_size) * state_bytes;
+    const bool fits_l2 = need <= l2_budget_bytes;
+    const bool fits_grant = (grant_bytes == 0 || need <= grant_bytes);
+    out.dict_two_stage_local = fits_l2 && fits_grant;
+  }
+  return out;
+}
+
+SinkPinPlan PlanSinkGcmLateAndPin(const LambScalar& program,
+                                  std::span<const CodecDesc> input_codecs,
+                                  bool consecutive_gathers) {
+  SinkPinPlan plan;
+  if (!program.Valid()) return plan;
+  for (size_t i = 0; i < input_codecs.size(); ++i) {
+    const CodecDesc& cd = input_codecs[i];
+    if (cd.source_kind == CodecSourceKind::kTlcs &&
+        (LambScalar::SliceInput(cd.value_type) ||
+         cd.canonical_repr == CanonicalRepr::kDictCodes)) {
+      plan.requires_buffer_pin = true;
+      plan.owns_copy_before_spill = true;
+    }
+  }
+  plan.coalesce_gather = consecutive_gathers;
+  const uint32_t root = program.outputs.empty()
+                            ? static_cast<uint32_t>(program.code.size() - 1)
+                            : program.outputs.back();
+  plan.late_mask_id = program.MaskOf(root);
+  return plan;
+}
+
+DictJoinPlan PlanDictCodeJoin(const CodecDesc& lhs, const CodecDesc& rhs,
+                              uint64_t est_rows) noexcept {
+  DictJoinPlan out;
+  if (!CodecBoundaryValid(lhs) || !CodecBoundaryValid(rhs)) return out;
+  if (lhs.canonical_repr != CanonicalRepr::kDictCodes ||
+      rhs.canonical_repr != CanonicalRepr::kDictCodes) {
+    return out;
+  }
+  out.many_to_one = (lhs.collation == 2 || rhs.collation == 2);
+  out.check_partial_frozen_exceptions =
+      lhs.dict_kind == TlcsDictKind::kPartialFrozen ||
+      rhs.dict_kind == TlcsDictKind::kPartialFrozen;
+  if (lhs.dict_id == rhs.dict_id && lhs.dict_gen == rhs.dict_gen &&
+      lhs.collation == rhs.collation && !out.check_partial_frozen_exceptions &&
+      !out.many_to_one) {
+    out.strategy = DictJoinStrategy::kDirectCodeCompare;
+    return out;
+  }
+  const uint32_t small_dict = std::min(lhs.dict_size, rhs.dict_size);
+  if (small_dict > 0 && small_dict <= 4096 &&
+      static_cast<uint64_t>(small_dict) * 8ULL < est_rows) {
+    out.strategy = DictJoinStrategy::kBuildCodeRemap;
+  }
+  return out;
+}
+
+bool ShouldRematAcrossCut(bool can_duplicate, bool error_free,
+                          bool proven_ok_upstream, double eval_cost,
+                          double scratch_write_cost, double scratch_read_cost,
+                          double l1_pressure_cost) noexcept {
+  if (!can_duplicate || (!error_free && !proven_ok_upstream)) return false;
+  if (!std::isfinite(eval_cost) || !std::isfinite(scratch_write_cost) ||
+      !std::isfinite(scratch_read_cost) || !std::isfinite(l1_pressure_cost)) {
+    return false;
+  }
+  return eval_cost < scratch_write_cost + scratch_read_cost + l1_pressure_cost;
+}
+
+CodecStagePlan PlanCodecStage(const LambScalar& program,
+                              std::span<const CodecDesc> input_codecs,
+                              bool consecutive_gathers) {
+  CodecStagePlan out;
+  out.boundary_ok = program.Valid();
+  out.pred_plans.reserve(input_codecs.size());
+  out.dict_functors.reserve(input_codecs.size());
+  for (const CodecDesc& cd : input_codecs) {
+    out.boundary_ok = out.boundary_ok && CodecBoundaryValid(cd);
+    out.pred_plans.push_back(CanPushCodecPredicate(cd, cd.collation));
+    out.dict_functors.push_back(PlanDictFunctorLut(cd, /*injective=*/true));
+  }
+  if (!out.boundary_ok) return out;
+  out.hoist = PlanScopeHoist(program, input_codecs);
+  out.pin_plan =
+      PlanSinkGcmLateAndPin(program, input_codecs, consecutive_gathers);
+  const auto analysis = AnalyzeLambScalar(program);
+  out.remat_recommended = ShouldRematAcrossCut(
+      /*can_duplicate=*/program.code.size() <= 4,
+      /*error_free=*/analysis.all_unchecked,
+      /*proven_ok_upstream=*/false,
+      /*eval_cost=*/static_cast<double>(program.code.size()),
+      /*scratch_write_cost=*/2.0, /*scratch_read_cost=*/2.0,
+      /*l1_pressure_cost=*/1.0);
+  return out;
+}
+
 }  // namespace tinylamb

@@ -1527,5 +1527,141 @@ TEST(StageOptTest, S1ThroughS5SchedulingHeuristicsAndSoundness) {
   EXPECT_EQ(ChooseLoadStrategy(true, 8, 0.1), LoadStrategy::kGather);
 }
 
+TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
+  // C1: every PAX scheme (0..10) and TLCS encoding (0..13) maps validly.
+  static_assert(kPaxSchemeCount == 11);
+  for (uint8_t s = 0; s < kPaxSchemeCount; ++s) {
+    const auto scheme = static_cast<PaxChunk::Scheme>(s);
+    const ValueType vt = scheme == PaxChunk::Scheme::kFsst ? ValueType::kVarChar
+                         : (scheme == PaxChunk::Scheme::kAlp ||
+                            scheme == PaxChunk::Scheme::kChimp128)
+                             ? ValueType::kDouble
+                             : ValueType::kInt64;
+    const CodecDesc cd = BindPaxCodecDesc(
+        scheme, vt, BlockVisibility::kAllVisible, false, false, 64, 0, 1, 1, 8);
+    EXPECT_TRUE(CodecBoundaryValid(cd)) << "pax=" << static_cast<int>(s);
+  }
+  for (uint8_t e = 0;
+       e <= static_cast<uint8_t>(TlcsColumnEncoding::kPaxNativeVarChar); ++e) {
+    const auto enc = static_cast<TlcsColumnEncoding>(e);
+    const ValueType vt = enc == TlcsColumnEncoding::kConstNull
+                             ? ValueType::kNull
+                         : (enc == TlcsColumnEncoding::kRawDouble ||
+                            enc == TlcsColumnEncoding::kXorDouble)
+                             ? ValueType::kDouble
+                         : (enc == TlcsColumnEncoding::kVarChar ||
+                            enc == TlcsColumnEncoding::kVarCharFrontDict ||
+                            enc == TlcsColumnEncoding::kVarCharPhraseTable ||
+                            enc == TlcsColumnEncoding::kZstdVarChar ||
+                            enc == TlcsColumnEncoding::kPaxNativeVarChar)
+                             ? ValueType::kVarChar
+                             : ValueType::kInt64;
+    const TlcsDictKind dk = (enc == TlcsColumnEncoding::kNarrowDict ||
+                             enc == TlcsColumnEncoding::kVarCharFrontDict)
+                                ? TlcsDictKind::kCompleteNarrow
+                                : TlcsDictKind::kNone;
+    const CodecDesc cd =
+        BindTlcsCodecDesc(enc, dk, vt, BlockVisibility::kAllVisible, false,
+                          false, 64, 0, 2, 1, 16);
+    EXPECT_TRUE(CodecBoundaryValid(cd)) << "tlcs=" << static_cast<int>(e);
+  }
+
+  // kPartialFrozen forces kFlat (never drops exception rows silently).
+  const CodecDesc partial = BindTlcsCodecDesc(
+      TlcsColumnEncoding::kVarCharFrontDict, TlcsDictKind::kPartialFrozen,
+      ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 64, 0, 1,
+      1, 16);
+  EXPECT_EQ(partial.canonical_repr, CanonicalRepr::kFlat);
+  EXPECT_FALSE(PlanDictFunctorLut(partial, true, false).eligible);
+  EXPECT_TRUE(PlanDictFunctorLut(partial, true, true).eligible);
+
+  // C2: incomparable kDict(id,gen) vs kRun joins to kTile.
+  const LambScalar two_in{
+      {{Kind::kInput, 0}, {Kind::kInput, 1}, {Kind::kBinary, 0, 1, Op::kAdd}},
+  };
+  const CodecDesc c2_in[2] = {
+      BindPaxCodecDesc(PaxChunk::Scheme::kDict, ValueType::kInt64,
+                       BlockVisibility::kAllVisible, false, false, 64, 0, 7, 1,
+                       8),
+      BindPaxCodecDesc(PaxChunk::Scheme::kRle, ValueType::kInt64,
+                       BlockVisibility::kAllVisible),
+  };
+  const auto hoist = PlanScopeHoist(two_in, c2_in);
+  ASSERT_EQ(hoist.scopes.size(), 3U);
+  EXPECT_EQ(hoist.scopes[2].tag, FreqScopeTag::kTile);
+  EXPECT_EQ(hoist.observe_err_on_active_only[2], 1U);
+
+  // C3: kFsst empty-only, kAlp requires exception patch path, dict checks
+  // collation.
+  const CodecDesc fsst = BindPaxCodecDesc(
+      PaxChunk::Scheme::kFsst, ValueType::kVarChar, BlockVisibility::kBitmask);
+  EXPECT_FALSE(CanPushCodecPredicate(fsst, 0, false).can_push);
+  EXPECT_TRUE(CanPushCodecPredicate(fsst, 0, true).can_push);
+  const CodecDesc alp = BindPaxCodecDesc(
+      PaxChunk::Scheme::kAlp, ValueType::kDouble, BlockVisibility::kAllVisible);
+  EXPECT_FALSE(CanPushCodecPredicate(alp, 0, false, false).can_push);
+  EXPECT_TRUE(CanPushCodecPredicate(alp, 0, false, true).can_push);
+  const CodecDesc dict_ci = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kVarChar,
+      BlockVisibility::kAllVisible, false, false, 64, 2, 1, 1, 12);
+  EXPECT_FALSE(CanPushCodecPredicate(dict_ci, 0).can_push);
+  EXPECT_TRUE(CanPushCodecPredicate(dict_ci, 2).can_push);
+
+  // C4: <= 16 enables SIMD shuffle; non-injective invalidates order/unique.
+  const auto f16 = PlanDictFunctorLut(dict_ci, /*injective=*/false);
+  EXPECT_TRUE(f16.eligible);
+  EXPECT_TRUE(f16.simd_shuffle_16);
+  EXPECT_TRUE(f16.invalidates_order_and_uniqueness);
+
+  // C5: AllVisible required; ALP/DOUBLE forbid int sum.
+  EXPECT_FALSE(
+      CanPushCodecAggregate(alp, CodecAggKind::kSum, true).can_push_summary);
+  EXPECT_FALSE(
+      CanPushCodecAggregate(alp, CodecAggKind::kSum, true).allow_int_sum);
+  const CodecDesc rle_bm = BindPaxCodecDesc(
+      PaxChunk::Scheme::kRle, ValueType::kInt64, BlockVisibility::kBitmask);
+  EXPECT_FALSE(
+      CanPushCodecAggregate(rle_bm, CodecAggKind::kSum, true).can_push_summary);
+  const CodecDesc dict_av = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 1, 1, 8);
+  const auto agg_ok =
+      CanPushCodecAggregate(dict_av, CodecAggKind::kSum, true, 16, 256, 256);
+  EXPECT_TRUE(agg_ok.can_push_summary);
+  EXPECT_TRUE(agg_ok.allow_int_sum);
+  EXPECT_TRUE(agg_ok.dict_two_stage_local);
+
+  // C6: TLCS VARCHAR/dict requires BufferPin & owned copy before spill.
+  const CodecDesc tlcs_str = BindTlcsCodecDesc(
+      TlcsColumnEncoding::kVarCharFrontDict, TlcsDictKind::kCompleteNarrow,
+      ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 64, 0, 5,
+      1, 16);
+  const LambScalar id_str{{{Kind::kInput, 0, 0, {}, VT::kVarChar}}};
+  const auto plan = PlanCodecStage(id_str, std::span{&tlcs_str, 1}, true);
+  EXPECT_TRUE(plan.boundary_ok);
+  EXPECT_TRUE(plan.pin_plan.requires_buffer_pin);
+  EXPECT_TRUE(plan.pin_plan.owns_copy_before_spill);
+  EXPECT_TRUE(plan.pin_plan.coalesce_gather);
+  EXPECT_TRUE(plan.remat_recommended);
+
+  // C7: same (dict_id, gen, collation) -> direct; different small dict ->
+  // remap.
+  EXPECT_EQ(PlanDictCodeJoin(dict_av, dict_av, 1000).strategy,
+            DictJoinStrategy::kDirectCodeCompare);
+  const CodecDesc dict_other = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 9, 1, 8);
+  EXPECT_EQ(PlanDictCodeJoin(dict_av, dict_other, 1000).strategy,
+            DictJoinStrategy::kBuildCodeRemap);
+  EXPECT_TRUE(PlanDictCodeJoin(dict_ci, dict_ci, 1000).many_to_one);
+  EXPECT_NE(PlanDictCodeJoin(dict_ci, dict_ci, 1000).strategy,
+            DictJoinStrategy::kDirectCodeCompare);
+
+  // L14: refuses non-duplicable or unguarded error-bearing expressions.
+  EXPECT_FALSE(ShouldRematAcrossCut(false, true, true, 1.0, 4.0, 4.0));
+  EXPECT_FALSE(ShouldRematAcrossCut(true, false, false, 1.0, 4.0, 4.0));
+  EXPECT_TRUE(ShouldRematAcrossCut(true, false, true, 1.0, 2.0, 2.0, 1.0));
+}
+
 }  // namespace
 }  // namespace tinylamb
