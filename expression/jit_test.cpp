@@ -9107,6 +9107,7 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
   }
 
   // Cache-key isolation and canonical all-kNone sharing.
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const LambScalar key_prog{{{kInput, 0, 0, {}, VT::kNumeric},
                              {kUnary, 0, 0, {}, VT::kNumeric, UO::kMinus}}};
   const DI k_none[] = {{DecimalLayout::kNone, kUnspecifiedDecimalScale}};

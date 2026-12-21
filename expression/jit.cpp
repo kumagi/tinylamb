@@ -3325,23 +3325,12 @@ constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
   return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
          (static_cast<uint32_t>(result) << 16);
 }
-// A numeric input comes from a nested Value column or a frame-relative
-// triple. Only active, non-NULL lanes may inspect either representation.
+// A boxed numeric input comes from a nested Value column (packed inputs and
+// frame literals are materialized directly into lane-local stack slots).
+// Only active, non-NULL lanes may inspect the cell.
 extern "C" const Numeric128* TinylambNumericLeaf(LambStageArena* arena,
                                                  const void* base,
-                                                 uint64_t index,
-                                                 uint32_t literal) noexcept {
-  if (literal) {
-    const auto* frame = static_cast<const int64_t*>(base);
-    const auto* body = frame + frame[index];
-    if (body[2] < 0 || body[2] > Numeric128::kMaxScale) {
-      arena->RecordFailure(StatusCode::kCorrupt);
-      return nullptr;
-    }
-    return arena->StoreNumeric(
-        Numeric128::FromRaw(body[0], std::bit_cast<uint64_t>(body[1]),
-                            static_cast<uint8_t>(body[2])));
-  }
+                                                 uint64_t index) noexcept {
   const auto& cell = static_cast<const Value*>(base)[index];
   if (!cell.IsNumeric()) {
     arena->RecordFailure(StatusCode::kCorrupt);
@@ -4031,17 +4020,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     auto mark_arena_dirty = [&](Val* active) {
       if (arena_dirty) *arena_dirty = u.Or(*arena_dirty, active);
     };
-    auto numeric_leaf = [&](Val* base, Val* index, Val* missing, bool literal) {
+    auto numeric_leaf = [&](Val* base, Val* index, Val* missing) {
       auto* active = call_active(missing, BFalse(u));
       mark_arena_dirty(active);
       auto* number = u.IfElse(
           active, "numeric_leaf",
           [&]() -> Val* {
             auto* callee = u.DeclareHelper(
-                "TinylambNumericLeaf", u.ptr, {u.ptr, u.ptr, u.i64, u.i32},
+                "TinylambNumericLeaf", u.ptr, {u.ptr, u.ptr, u.i64},
                 llvm::MemoryEffects::unknown(), {1}, {0, 1});
-            return u.b.CreateCall(callee,
-                                  {arena_val, base, index, u.I32(literal)});
+            return u.b.CreateCall(callee, {arena_val, base, index});
           },
           [&] { return null_ptr; });
       auto* absent = u.b.CreateIsNull(number);
@@ -4147,7 +4135,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           if (inst.type == ValueType::kNumeric) {
             const auto& col = cols[inst.lhs];
             if (col.decimal.layout == DecimalLayout::kNone) {
-              value = numeric_leaf(data, physical, missing, false);
+              value = numeric_leaf(data, physical, missing);
             } else {
               auto* active = call_active(missing, BFalse(u));
               Val* slot = col.num_slot;
