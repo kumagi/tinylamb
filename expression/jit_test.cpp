@@ -1919,7 +1919,7 @@ TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 3, out, nulls), 3U);
 
   EXPECT_EQ(out[0], 7);
-  EXPECT_EQ(nulls[0] & 0b0111U, 0b0110U);
+  EXPECT_EQ(nulls[0], 0b0110U);
 }
 
 TEST(JitTest, ScalarDagRejectsDeadErroringOrFatalInstructions) {
@@ -1968,7 +1968,7 @@ TEST(JitTest, ScalarStageCacheSeparatesOperandsAndOpcodes) {
     ASSERT_EQ(n, 3U);
     EXPECT_EQ(out[0], expected);
     EXPECT_EQ(out[2], expected);
-    EXPECT_EQ(nulls[0] & 0b0111U, 0U);
+    EXPECT_EQ(nulls[0], 0U);
   }
 }
 
@@ -2007,7 +2007,7 @@ TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
   EXPECT_EQ(run(0, 2, 1), 0U);
   ASSERT_EQ(run(6, 2, 1), 4U);
 
-  EXPECT_EQ(missing[0] & 0xFU, 0b0100U);
+  EXPECT_EQ(missing[0], 0b0100U);
   EXPECT_EQ(logical, (std::array<uint32_t, 7>{0, 2, 3, 5, 99, 99, 99}));
   EXPECT_EQ(output[0], 7);
   EXPECT_EQ(output[1], -7);
@@ -2069,7 +2069,7 @@ TEST(JitTest, ProjectionMasksPhysicalNullsAndUnselectedOverflow) {
   const uint64_t bitmap[] = {1ULL << 63, 1};
   std::vector<uint32_t> rows{65, 63, 0, 64, 65, 66};
   std::vector<int64_t> output(7, 99);
-  std::vector<uint64_t> missing(1, 0);
+  std::vector<uint64_t> missing(1, 99);
   const LambScalar::Input column{input.data(), bitmap};
   int64_t literals[] = {2, 1};
   auto run = [&](size_t count) {
@@ -10547,6 +10547,33 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
     EXPECT_EQ(rows[60], 64U);
     EXPECT_EQ(rows[123], 127U);
     EXPECT_EQ(out[123], 137);
+  }
+  {
+    // Drop 1 row in block 0 so l10.all starts at cursor=63, hitting the
+    // word-straddle path (vn.hi / st_hi) for all SIMD widths W in {2, 4, 8}.
+    std::vector<int64_t> fc(128, 1);
+    fc[63] = -1;
+    std::vector<int64_t> pcol(128);
+    std::vector<uint64_t> f_nulls(2, 0);
+    std::vector<uint64_t> p_nulls(2, 0);
+    std::vector<int64_t> out(128, 0);
+    std::vector<uint64_t> nf(2, ~uint64_t{0});
+    std::vector<uint32_t> rows(128, 0);
+    for (size_t i = 0; i < 128; ++i) pcol[i] = static_cast<int64_t>(i);
+    p_nulls[0] = uint64_t{1} << 7;
+    p_nulls[1] = (uint64_t{1} << 0) | (uint64_t{1} << 1);  // out idx 63 & 64
+    const LambScalar::Input fin{fc.data(), f_nulls.data()};
+    const LambScalar::Input pin{pcol.data(), p_nulls.data()};
+    const LambScalar::Output outputs[] = {
+        {&pin, nullptr, out.data(), nf.data()}};
+    ASSERT_EQ(
+        kernel->RunStage(outputs, nullptr, 128, &fin, nullptr, rows.data()),
+        127U);
+    EXPECT_EQ(nf[0], (uint64_t{1} << 7) | (uint64_t{1} << 63));
+    EXPECT_EQ(nf[1], uint64_t{1} << 0);
+    EXPECT_EQ(rows[63], 64U);
+    EXPECT_EQ(rows[126], 127U);
+    EXPECT_EQ(out[126], 137);
   }
 
   // Mixed pass counts (0, 1, 8, 9, 63, 64) and lengths across 64-row blocks.
