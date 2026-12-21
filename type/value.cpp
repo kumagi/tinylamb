@@ -1115,10 +1115,7 @@ StatusOr<size_t> DecodeMemcomparableValue(SV src, Value* out, size_t depth) {
         }
         *part = static_cast<int64_t>(raw ^ (uint64_t{1} << 63));
       }
-      // B.2a keeps legacy tagged-VARCHAR decode so existing INTERVAL index
-      // scans stay compatible; flip to Value::Interval(iv) with B.2b/B.2c.
-      ASSIGN_OR_RETURN(std::string, text, iv.TryToString());
-      *out = Value(std::move(text)).WithInterval();
+      *out = Value::Interval(iv);
       return static_cast<size_t>(cursor - src.data());
     }
     case static_cast<uint8_t>(VT::kVarChar):

@@ -1264,13 +1264,19 @@ TEST(ValueAuditTest, IntervalShapedStringsKeepByteOrderingAndIdentity) {
   EXPECT_LT(typed_two.EncodeMemcomparableFormat(),
             typed_ten.EncodeMemcomparableFormat());
   EXPECT_NE(typed_two, two);
-  for (const Value& original :
-       {typed_two, typed_ten,
-        Value::Array({typed_two, typed_ten}, "INTERVAL")}) {
+  const Value native_two = Value::Interval({24, 0, 0});
+  const Value native_ten = Value::Interval({120, 0, 0});
+  const std::vector<std::pair<Value, Value>> round_trips = {
+      {typed_two, native_two},
+      {typed_ten, native_ten},
+      {Value::Array({typed_two, typed_ten}, "INTERVAL"),
+       Value::Array({native_two, native_ten}, "INTERVAL")},
+  };
+  for (const auto& [original, expected_memcmp] : round_trips) {
     Value restored;
     const auto key = original.EncodeMemcomparableFormat();
     ASSERT_TRUE(restored.TryDecodeMemcomparableFormat(key).HasValue());
-    EXPECT_EQ(restored, original);
+    EXPECT_EQ(restored, expected_memcmp);
     EXPECT_EQ(restored.IsInterval(), original.IsInterval());
     std::stringstream stream;
     Encoder encoder(stream);
@@ -3358,9 +3364,10 @@ TEST(ValueTest, NativeTemporalTypesSerdesRowAndMemcomparable) {
                        Value::Interval({0, -1, 0}), Value::Interval({0, 0, -1}),
                        Value::Interval({0, 0, 0}), Value::Interval({0, 0, 1}),
                        Value::Interval({kI64Max, kI64Max, kI64Max})},
-                      7U, 25U, false);
+                      7U, 25U, true);
 
-  // Native kInterval encodes identically to legacy tagged-VARCHAR INTERVAL.
+  // Native kInterval encodes identically to legacy tagged-VARCHAR INTERVAL and
+  // decodes back to native kInterval.
   const Value legacy_iv = Value("1-2 3 4:5:6.000000007").WithInterval();
   const auto parsed_iv = IntervalValue::TryParse("1-2 3 4:5:6.000000007");
   ASSERT_TRUE(parsed_iv.HasValue());
@@ -3370,8 +3377,8 @@ TEST(ValueTest, NativeTemporalTypesSerdesRowAndMemcomparable) {
   Value decoded_iv;
   ASSERT_TRUE(decoded_iv.TryDecodeMemcomparableFormat(native_key).HasValue());
   EXPECT_TRUE(decoded_iv.IsInterval());
-  EXPECT_EQ(decoded_iv.type, ValueType::kVarChar);
-  EXPECT_EQ(IntervalValue::Parse(decoded_iv.AsStringView()), parsed_iv.Value());
+  EXPECT_EQ(decoded_iv.type, ValueType::kInterval);
+  EXPECT_EQ(decoded_iv.AsInterval(), parsed_iv.Value());
 
   // Out-of-range memcomparable payloads fail closed.
   for (uint8_t tag : {uint8_t{12}, uint8_t{13}}) {

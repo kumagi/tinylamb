@@ -299,17 +299,17 @@ class RuntimeTypeReader {
     } else if (w == "NUMERIC" || w == "BIGNUMERIC") {
       c.SetType(VT::kNumeric);
       c.SetDeclaredNumericKind(w == "NUMERIC" ? NK::kNumeric : NK::kBigNumeric);
-    } else if (w == "STRING" || w == "TIMESTAMP" || w == "DATETIME" ||
-               w == "TIME" || w == "INTERVAL") {
-      // B.2a keeps legacy VARCHAR+tag mapping so CTAS/nested-type callers do
-      // not emit native temporal ValueTypes before B.2b consumers land; flip to
-      // kTimestamp/kDatetime/kTime/kInterval with B.2b/B.2c.
+    } else if (w == "STRING") {
       c.SetType(VT::kVarChar);
-      c.SetInterval(w == "INTERVAL");
-      c.SetTextDomain(w == "TIMESTAMP" ? TextDomain::kTimestamp
-                      : w == "STRING"  ? TextDomain::kString
-                                       : TextDomain::kUnspecified);
-      c.SetCivilKind(CivilKindForSqlType(w));
+      c.SetTextDomain(TextDomain::kString);
+    } else if (w == "TIMESTAMP") {
+      c.SetType(VT::kTimestamp);
+    } else if (w == "DATETIME") {
+      c.SetType(VT::kDatetime);
+    } else if (w == "TIME") {
+      c.SetType(VT::kTime);
+    } else if (w == "INTERVAL") {
+      c.SetType(VT::kInterval);
     } else if (w == "BYTES") {
       c.SetType(VT::kBytes);
     } else if (w == "DATE") {

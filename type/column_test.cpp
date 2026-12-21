@@ -632,12 +632,25 @@ TEST(ColumnTest, NativeTemporalColumnsRoundTripAndRejectInvalidMetadata) {
   EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0, 0x10U)).HasValue());
   EXPECT_FALSE(Decode<Column>(encode_raw(ts_raw, 0, 0x80U)).HasValue());
 
-  // B.2a keeps OfRuntimeSqlTypeName returning legacy VARCHAR-backed columns
-  // until upper-layer producers/consumers switch over in B.2b/B.2c.
-  const auto legacy_ts = Column::OfRuntimeSqlTypeName("TIMESTAMP");
-  ASSERT_TRUE(legacy_ts.has_value());
-  EXPECT_EQ(legacy_ts->Type(), ValueType::kVarChar);
-  EXPECT_EQ(legacy_ts->GetTextDomain(), TextDomain::kTimestamp);
+  for (const auto& [vt, sql_name, unused_def] : cases) {
+    (void)unused_def;
+    const auto parsed = Column::OfRuntimeSqlTypeName(sql_name);
+    ASSERT_TRUE(parsed.has_value()) << sql_name;
+    EXPECT_EQ(parsed->Type(), vt) << sql_name;
+    EXPECT_FALSE(parsed->IsInterval()) << sql_name;
+    EXPECT_EQ(parsed->GetTextDomain(), TextDomain::kUnspecified) << sql_name;
+    EXPECT_EQ(parsed->GetCivilKind(), CivilKind::kNone) << sql_name;
+    EXPECT_EQ(parsed->GetCollation(), 0U) << sql_name;
+  }
+  const auto parsed_arr = Column::OfRuntimeSqlTypeName("ARRAY<TIMESTAMP>");
+  ASSERT_TRUE(parsed_arr.has_value());
+  ASSERT_EQ(parsed_arr->NestedColumns().size(), 1U);
+  EXPECT_EQ(parsed_arr->NestedColumns()[0].Type(), ValueType::kTimestamp);
+  const auto parsed_st =
+      Column::OfRuntimeSqlTypeName("STRUCT<BYTES, DATETIME>");
+  ASSERT_TRUE(parsed_st.has_value());
+  ASSERT_EQ(parsed_st->NestedColumns().size(), 2U);
+  EXPECT_EQ(parsed_st->NestedColumns()[1].Type(), ValueType::kDatetime);
 }
 
 }  // namespace tinylamb
