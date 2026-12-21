@@ -814,6 +814,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
       key.append(reinterpret_cast<const char*>(&id), sizeof(id));
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
+      key.push_back(static_cast<char>(inst.predicate_result));
       if (inst.kind == LambScalar::Kind::kCallBuiltin) {
         key.push_back(static_cast<char>(inst.arity));
         key.append(reinterpret_cast<const char*>(&inst.builtin),

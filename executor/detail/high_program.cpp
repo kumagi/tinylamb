@@ -332,7 +332,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         if (call->FuncId() == F::kIserror ||
             call->FuncId() == F::kNulliferror) {
           const auto type = code.back().type;
-          if (args.size() != 1 || LambScalar::Predicate(code.back()) ||
+          if (args.size() != 1 ||
               (!LambScalar::FixedWidth(type) && !LambScalar::SliceInput(type) &&
                type != ValueType::kNumeric))
             return false;
@@ -342,6 +342,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                           0,
                           {},
                           test ? ValueType::kInt64 : type});
+          code.back().predicate_result =
+              !test && LambScalar::Predicate(code[child]);
           return true;
         }
         if (boolean(code[child])) return false;
@@ -407,14 +409,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       } catch (const std::runtime_error&) {
         return false;
       }
-      bool mixed = false;
+      bool mixed = false, predicate = false;
       auto arm = [&](const Expression& e) {
         if (code.size() >= UINT32_MAX) return false;
         if (!e || null_literal(e)) {
           code.push_back({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
-        if (!self(self, e) || boolean(code.back())) return false;
+        if (!self(self, e)) return false;
+        const bool test = LambScalar::Predicate(code.back());
+        if ((!test && boolean(code.back())) ||
+            (type != ValueType::kNull && predicate != test))
+          return false;
+        predicate = test;
         if ((target == TypeTag::kNumeric &&
              code.back().type == ValueType::kInt64) ||
             (target == TypeTag::kDouble &&
@@ -482,6 +489,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             LambScalar::BranchResult(code[arm_id].type, code.back().type);
         if (!result) return false;
         it->type = *result;
+        it->predicate_result = predicate;
         if (coalesce || if_error) it->rhs = last();
         code.push_back(*it);
       }

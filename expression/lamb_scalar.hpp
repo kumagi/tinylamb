@@ -90,6 +90,9 @@ struct LambScalar {
     // Ternary calls end with the third operand, as kSelect does.
     // A shared second operand can have ID zero or precede the first.
     uint8_t arity{};
+    // Control-flow joins use the same physical words for integers and
+    // predicates. Preserve the distinction for downstream consumers.
+    bool predicate_result{};
     auto operator<=>(const Inst&) const = default;
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
@@ -128,8 +131,9 @@ struct LambScalar {
     return IsComparison(op) || IsDistinct(op);
   }
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
-    if (inst.kind == Kind::kIsError || inst.kind == Kind::kInSet ||
-        inst.kind == Kind::kEmptyIn || inst.kind == Kind::kCheckBool)
+    if (inst.predicate_result || inst.kind == Kind::kIsError ||
+        inst.kind == Kind::kInSet || inst.kind == Kind::kEmptyIn ||
+        inst.kind == Kind::kCheckBool)
       return true;
     if (inst.kind == Kind::kCallBuiltin) {
       using enum ScalarFunctionId;
@@ -773,6 +777,11 @@ struct LambScalar {
       if (inst.kind != Kind::kCallBuiltin &&
           (inst.arity || inst.builtin != ScalarFunctionId::kUnknown))
         return false;
+      if (inst.predicate_result &&
+          (inst.type != ValueType::kInt64 ||
+           (inst.kind != Kind::kSelect && inst.kind != Kind::kCoalesce &&
+            inst.kind != Kind::kIfError && inst.kind != Kind::kNullIfError)))
+        return false;
       // Outside a control-flow tree a boolean can only feed another
       // boolean operation or a null test, never an arithmetic operand.
       if (outputs.empty() && !tree && id + 1 != code.size() &&
@@ -783,7 +792,9 @@ struct LambScalar {
         case Kind::kIsError:
         case Kind::kNullIfError:
           if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
-              inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
+              inst.op != BinaryOperation{} ||
+              (inst.kind == Kind::kNullIfError &&
+               inst.predicate_result != Predicate(code[inst.lhs])) ||
               inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
                                                         : code[inst.lhs].type))
             return false;
@@ -889,12 +900,16 @@ struct LambScalar {
           // ends immediately before this instruction.
           const bool select = inst.kind == Kind::kSelect;
           if (inst.op != BinaryOperation{} || inst.lhs >= id ||
-              inst.rhs >= id || Predicate(code[inst.lhs]) != select ||
+              inst.rhs >= id || (select && !Predicate(code[inst.lhs])) ||
               first(inst.rhs) != inst.lhs + 1 ||
               (select ? first(id - 1) != inst.rhs + 1 : inst.rhs != id - 1))
             return false;
           const auto& arm = code[select ? inst.rhs : inst.lhs];
-          if (Predicate(arm) || Predicate(code[id - 1]) ||
+          auto compatible = [&](const Inst& child) {
+            return child.kind == Kind::kNull ||
+                   Predicate(child) == inst.predicate_result;
+          };
+          if (!compatible(arm) || !compatible(code[id - 1]) ||
               BranchResult(arm.type, code[id - 1].type) != inst.type)
             return false;
           break;

@@ -138,6 +138,8 @@
 
 残る W2.1 は共有 DAG 上の支配マスク、キーと状態更新をまたぐ部分式共有、INT64 以外への不変式移動の拡張。
 
+**W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。
+
 **W2.3 の論理演算**。AND・OR に直接渡す符号付き整数列を [厳密な真偽値検査](73-execution-contract.md) に束縛する。[通常評価とワーカー複製](../../executor/executor_extra_test.cpp) で左右 25 組の選択と回復を照合し、[LLVM カーネル](../../expression/jit_test.cpp) で不正値を持つ非選択枝と有効な失敗を区別する。
 
 **W2.3 の単独列**。[単一の入力命令](../../expression/lamb_scalar.hpp) を独立したバッチ式の出力にできるようにした。[SingleInputRootsFollowTheSelectedRowDomain と InputStagePromotionStaysLocalAndReadsSelectedRows](../../executor/high_ir_test.cpp) で INT64・DOUBLE・DATE・STRING・BYTES・NUMERIC の選択順と、ワーカーごとの LLVM 昇格を検査する。

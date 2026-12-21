@@ -1986,6 +1986,68 @@ TEST(HighProgramTest, CaseIfAndFilterUseTheSameValueTruthiness) {
         Value::DateFromDays(1));
 }
 
+TEST(HighProgramTest, PredicateBranchesKeepUnknownAndMaskCheckedErrors) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("n", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const auto n = ColumnValueExp("t.n"), d = ColumnValueExp("t.d");
+  const auto one = ConstantValueExp(Value(1)),
+             zero = ConstantValueExp(Value(0));
+  const auto missing = ConstantValueExp(Value());
+  const auto positive = BinaryExpressionExp(n, kGreaterThan, zero);
+  const auto checked =
+      BinaryExpressionExp(BinaryExpressionExp(one, kModulo, d), kEquals, zero);
+  DataChunk input(schema);
+  input.Append(Row({Value(1), Value(1)}));
+  input.Append(Row({Value(0), Value(0)}));
+  input.Append(Row({Value(), Value(0)}));
+  input.Append(Row({Value(1), Value(0)}));
+  input.Append(Row({Value(1), Value(2)}));
+  input.Append(Row({Value(1), Value()}));
+  input.Append(Row({Value(), Value(1)}));
+
+  // A NULL condition skips the THEN arm, while a NULL first argument
+  // requires IFNULL to evaluate its fallback. FALSE is already a value.
+  for (const auto& expr :
+       {CaseExpressionExp({{positive, checked}}, nullptr),
+        FunctionCallExp("if", {positive, checked, missing}),
+        FunctionCallExp("if", {positive, checked, positive})})
+    CheckBuiltinStage(schema, input, expr, {5, 2, 1, 4, 0, 6, 1}, {3});
+  for (const auto& expr :
+       {FunctionCallExp("ifnull", {positive, checked}),
+        FunctionCallExp("coalesce", {missing, positive, checked})})
+    CheckBuiltinStage(schema, input, expr, {6, 3, 1, 4, 0, 5, 3}, {2});
+
+  const auto recover = FunctionCallExp("iferror", {checked, positive});
+  const auto nullable = FunctionCallExp("nulliferror", {checked});
+  for (const auto& expr :
+       {recover, nullable, FunctionCallExp("iserror", {checked}),
+        FunctionCallExp("iferror", {checked, missing}),
+        FunctionCallExp("coalesce", {nullable, positive})})
+    CheckBuiltinStage(schema, input, expr, {5, 1, 2, 3, 0, 4, 6, 2}, {});
+
+  for (const auto& expr :
+       {recover, nullable, CaseExpressionExp({{positive, checked}}, nullptr),
+        FunctionCallExp("ifnull", {positive, checked})}) {
+    auto stage = LambProjectionStage::Match(0, expr, schema);
+    ASSERT_TRUE(stage);
+    ASSERT_TRUE(stage->program.IsPredicate());
+    ASSERT_TRUE(stage->program.code.back().predicate_result);
+    stage->program.code.back().predicate_result = false;
+    EXPECT_FALSE(stage->program.Valid());
+  }
+
+  for (const auto& fallback : {one, CastExpressionExp(missing, "BOOL"),
+                               CastExpressionExp(missing, "INT64")})
+    EXPECT_FALSE(LambProjectionStage::Match(
+        0, FunctionCallExp("if", {positive, checked, fallback}), schema));
+  Column flag("n", ValueType::kInt64);
+  flag.SetBool(true);
+  EXPECT_FALSE(LambProjectionStage::Match(
+      0, FunctionCallExp("ifnull", {checked, n}),
+      Schema("t", {flag, Column("d", ValueType::kInt64)})));
+}
+
 TEST(HighProgramTest, NumericOperandsKeepEveryDigitAndScale) {
   using enum BinaryOperation;
   const Schema schema(
