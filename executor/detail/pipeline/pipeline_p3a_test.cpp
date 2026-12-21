@@ -5159,5 +5159,61 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bParallelPermutationsBitExact) {
   }
 }
 
+TEST(PipelineP3aTest, UngroupedIntAggRunsSingleGroupKernel) {
+  const Schema in_schema("t", {Column("x", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("cnt_star", ValueType::kInt64),
+       Column("cnt_x", ValueType::kInt64), Column("sum_x", ValueType::kInt64),
+       Column("min_x", ValueType::kInt64), Column("max_x", ValueType::kInt64)});
+  const Expression col_x = ColumnValueExp(ColumnName("t", "x"));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kCount, nullptr, false),
+      AggregateExpressionExp(AggregationType::kCount, col_x, false),
+      AggregateExpressionExp(AggregationType::kSum, col_x, false),
+      AggregateExpressionExp(AggregationType::kMin, col_x, false),
+      AggregateExpressionExp(AggregationType::kMax, col_x, false)};
+  auto sink = std::make_unique<OocGroupAggSink>(
+      in_schema, std::vector<Expression>{}, aggs, out_schema, "L9SingleAgg");
+  auto bindings = std::make_shared<StateBindings>();
+  for (size_t i = 0; i < aggs.size(); ++i) {
+    bindings->Define(&aggs[i]->AsAggregateExpression(), in_schema,
+                     i == 0 ? std::nullopt : std::optional<size_t>(0));
+  }
+  bindings->Seal();
+  sink->BindReduction(HighRows{0},
+                      HighMultiplicity{0, HighMultiplicity::Use::kRuns},
+                      std::move(bindings));
+
+  DataChunk first(in_schema, 8);
+  first.Append(Row({Value(int64_t{10})}));
+  first.Append(Row({Value()}));
+  first.Append(Row({Value(int64_t{-4})}));
+  first.Append(Row({Value(int64_t{25})}));
+  first.Append(Row({Value(int64_t{10})}));
+  first.Append(Row({Value(int64_t{10})}));
+  DataChunk second(in_schema, 4);
+  second.Append(Row({Value(int64_t{7})}));
+  second.Append(Row({Value(int64_t{99})}));
+  second.Append(Row({Value()}));
+  second.SetSelection(std::array<uint32_t, 3>{0, 2, 0});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+  ASSERT_SUCCESS(sink->Init(&ctx, 1));
+  ASSERT_SUCCESS(sink->Consume(&ctx, 0, first));
+  ASSERT_SUCCESS(sink->Consume(&ctx, 0, second));
+  ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
+
+  EXPECT_EQ(row[0].AsInt64(), 9);
+  EXPECT_EQ(row[1].AsInt64(), 7);
+  EXPECT_EQ(row[2].AsInt64(), 65);
+  EXPECT_EQ(row[3].AsInt64(), -4);
+  EXPECT_EQ(row[4].AsInt64(), 25);
+  if (JitInt64Kernels::Available() &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    EXPECT_GT(ctx.lamb_group_jit_batches.load(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

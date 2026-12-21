@@ -4755,11 +4755,14 @@ bool BindStageInputs(const DataChunk& input,
   const size_t n_slots = stage.program.num_inputs;
   const size_t views_base = views.size();
   const size_t decimals_base = decimals ? decimals->size() : 0;
-  auto fail = [&]() noexcept {
-    views.resize(views_base);
-    if (decimals) decimals->resize(decimals_base);
-    return false;
-  };
+  bool committed = false;
+  const ScopeExit rollback([&]() noexcept {
+    if (!committed) {
+      views.resize(views_base);
+      if (decimals) decimals->resize(decimals_base);
+    }
+  });
+  auto fail = [&]() noexcept { return false; };
   views.resize(views_base + n_slots);
   if (decimals) decimals->resize(decimals_base + n_slots);
   std::array<uint8_t, 64> small_seen{};
@@ -4876,6 +4879,7 @@ bool BindStageInputs(const DataChunk& input,
     views[views_base + inst.lhs] = bound_view;
     if (decimals) (*decimals)[decimals_base + inst.lhs] = decimal_spec;
   }
+  committed = true;
   return true;
 }
 
@@ -6219,7 +6223,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     QueryMemoryGrant::LocalBatchCache interp_charge(&ctx->grant, 0);
     auto reserve = [&](const LambScalar& program) {
       constexpr size_t per_definition =
-          sizeof(Value) + sizeof(LambScalar::InstMeta) + sizeof(uint32_t) +
+          sizeof(Value) + sizeof(LambScalar::InstMeta) + 2 * sizeof(uint8_t) +
+          sizeof(Status) + sizeof(uint32_t) +
           sizeof(LambScalar::Dominance::Alias);
       return program.code.size() <= SIZE_MAX / per_definition &&
              interp_charge.Reserve(program.code.size() * per_definition);

@@ -2896,15 +2896,18 @@ struct OocGroupAggSink::ChildBatch {
       delta = target_bytes - charged_bytes;
       if (!charge.Reserve(delta)) return Status::kSuccess;
     }
+    constexpr size_t kInterpBytesPerDef =
+        sizeof(Value) + sizeof(LambScalar::InstMeta) + 2 * sizeof(uint8_t) +
+        sizeof(Status) + sizeof(uint8_t);
     QueryMemoryGrant::LocalBatchCache interp_charge;
     if (dag && !stages.kernel) {
       const auto defs = dag->stage.program.code.size();
-      if (defs > SIZE_MAX / sizeof(Value)) {
+      if (defs > SIZE_MAX / kInterpBytesPerDef) {
         if (delta > 0) charge.Release(delta);
         return Status::kSuccess;
       }
       interp_charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
-      if (!interp_charge.Reserve(defs * sizeof(Value))) {
+      if (!interp_charge.Reserve(defs * kInterpBytesPerDef)) {
         if (delta > 0) charge.Release(delta);
         return Status::kSuccess;
       }
@@ -2998,12 +3001,12 @@ struct OocGroupAggSink::ChildBatch {
           } else if (dag) {
             if (stages.kernel) {
               const auto defs = dag->stage.program.code.size();
-              if (defs > SIZE_MAX / sizeof(Value)) {
+              if (defs > SIZE_MAX / kInterpBytesPerDef) {
                 arena.reset();
                 return Status::kSuccess;
               }
               interp_charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
-              if (!interp_charge.Reserve(defs * sizeof(Value))) {
+              if (!interp_charge.Reserve(defs * kInterpBytesPerDef)) {
                 arena.reset();
                 return Status::kSuccess;
               }
@@ -5919,9 +5922,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                     : nullptr;
         if (kernel) {
           const size_t done = kernel->Execute(
-              gids + range_begin, batch.end - range_begin, col_vals.data(),
-              col_nulls.data(), slots, metas, rows.indices, range_begin,
-              weights,
+              ng == 0 ? nullptr : gids + range_begin, batch.end - range_begin,
+              col_vals.data(), col_nulls.data(), slots, metas, rows.indices,
+              range_begin, weights,
               multiplicities.empty()
                   ? JitGroupAggKernel::Encoding::kExpanded
                   : JitGroupAggKernel::Encoding::kRepresentatives);
