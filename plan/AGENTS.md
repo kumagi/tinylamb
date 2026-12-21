@@ -54,12 +54,11 @@ Wave 10, resolving V4 layering debt).
   logical information is `SortMemoryPolicy{memory_budget_bytes,
   merge_window_rows}`; `SortRowCapacity(policy)` turns the budget into a row
   count and `MakeSortPlan(child, keys, estimated_rows, policy)` is the single
-  place the choice is encoded. The two implementation rules are exclusive
-  halves of it — `sort` fires at or below the capacity, `sort_external_merge`
-  above it — sharing key building and the collation-aware elision check
-  (`PrepareSortShape`); an already-ordered child is elided by the buffered rule
-  only, so the memo never holds one plan under two rule names. Each shape has
-  its own `EmitExecutor` in `executor/relational_factory.cpp`.
+  place the choice is encoded. The single `sort` implementation rule (which
+  absorbs former `sort_external_merge`) runs `PrepareSortShape` and
+  `MakeSortPlan` once, eliding an already-ordered child or emitting whichever of
+  `BufferedSortPlan` / `ExternalMergeSortPlan` matches `SortRowCapacity(policy)`.
+  Each shape has its own `EmitExecutor` in `executor/relational_factory.cpp`.
   Test: `./build/sort_shape_test`.
 - `aggregation_plan.{hpp,cpp}` — one GROUP BY payload, two physical
   algorithms (`SortAggregatePlan` / `AggregationStrategy::kSort` is retired).
@@ -147,8 +146,8 @@ Wave 10, resolving V4 layering debt).
   is the safe-split condition: one row's file is chosen from that key, so calls
   with different PARTITION BY lists would cut each other's partitions and stay
   buffered. `Dump` names the shape only for the spill form. Test:
-  `./build/window_shape_test`; the operator half is
-  `./build/window_spill_test` (in `executor/`).
+  `./build/window_shape_test`; the operator half is covered by `window_coeval_test`
+  and the `OocWindowSink` forced-spill cases in `pipeline_p3b_test`.
 - `multi_index_covering_scan_plan.{hpp,cpp}` — the covering case that no
   SINGLE index can serve: two or more indexes whose stored columns (key +
   INCLUDE, `Index::CoveredColumns()`) together cover every column the
@@ -162,15 +161,17 @@ Wave 10, resolving V4 layering debt).
   positionally. Costed like a covering read (`kCoveringIndexCostFactor`).
   Its `EmitExecutor` takes `IndexOnlyScanPlan`'s stale-key gate around a read
   guard for EVERY participant, acquired in one index-root order.
-- Rule families: `ExpressionRuleSet::Default` (folds, De Morgan, comparison
-  canonicalization…) → `cascades::RuleSet::Default` (94 logical equivalences:
+- Rule families: `ExpressionRuleSet::Default` (62 rules; `RewriteContext`
+  `kValue`/`kPredicate`, folds, De Morgan, comparison canonicalization, SARGable
+  rewrites…) → `cascades::RuleSet::Default` (94 logical equivalences:
   join commutativity/associativity/enumeration, selection merge/pushdown,
-  set-op transparency…) → `implementation_rules.{hpp,cpp}`
-  (`DefaultImplementationRules`: range-sliced Index/Bitmap/MinMax, Hash/Merge/
-  NL/LookupJoin/LateMaterializationJoin, outer NL, StreamAgg,
-  `sort` / `sort_external_merge` (the buffered vs external-merge halves of one
-  ORDER BY, see `sort_plan.hpp`),
-  `sort_incremental`,
+  set-op transparency…; RBO/CBO split pending `C.0-plan-rbo`) →
+  `implementation_rules.{hpp,cpp}` (`DefaultImplementationRules`, 44 physical
+  registrations: range-sliced Index/Bitmap/MinMax, Hash [single `HashJoinMode`
+  candidate]/Merge/`outer_merge_join`/NL/`outer_nested_loop` [LEFT/RIGHT/FULL]/
+  `{semi,anti}_nested_loop`/LookupJoin/LateMaterializationJoin, StreamAgg,
+  single `sort` [emits `BufferedSortPlan` or `ExternalMergeSortPlan`, see
+  `sort_plan.hpp`], `sort_incremental`,
   multi-index covering scan candidates (see
   `multi_index_covering_scan_plan.hpp`); normal single-table queries use
   Memo, with only `OptimizeMinMaxIndex` retaining exact endpoint lookup).
@@ -183,10 +184,14 @@ Wave 10, resolving V4 layering debt).
   of the LIMIT early-stop discount, and such statements are already excluded
   from the compiled-plan cache. It is a tie-breaker, not a requirement: the
   join does not yet ask its child for the probe order.
-  Dynamic join filters: `dynamic_filter_pushdown_join` records the probe-side
-  join keys on a derived probe group (`Group::dynamic_filter_keys`), and the
-  hash-join rule turns that annotation into `ProductPlan::PreferDynamicFilter`
-  for a profitable shape. Hash semi reduction is decided directly by the
+  Dynamic join filters: the hash-join implementation rule decides
+  `ProductPlan::PreferDynamicFilter` directly via symmetric
+  `CanAcceptDynamicFilterProbe(memo, probe)` (accepting scans, inner /
+  `!BuildLeft()` semi joins, and grouped/union-all probes; rejecting
+  `sample_barrier` and shared CTEs) and no longer reads
+  `Group::dynamic_filter_keys` (the now write-only field and
+  `dynamic_filter_pushdown_join` logical rule remain until `C.0-plan-rbo`
+  removes them). Hash semi reduction is decided directly by the
   hash-join implementation rule via `SemiReductionProfitable` (calling
   `ProductPlan::PreferSemiReduction`, after checking
   `CanBuildLeftForExistence()` so `RightSemi`/`RightAnti` remain eligible); the
@@ -234,7 +239,7 @@ alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.
 
-Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 46 physical
+Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 44 physical
 registrations. Exploration retries dependent parents after a child changes.
 `OptimizeGrouping` lowers the supported single-table grouped SQL slice into the
 same scan/aggregate memo; `QueryData::grouping_keys_` carries resolved keys.

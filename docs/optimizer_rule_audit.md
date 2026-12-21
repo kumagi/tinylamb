@@ -9,7 +9,9 @@
 
 2026-12-12 更新: 重複した論理ルールを 2 本削除し、さらに 3 組を統合しました。当時は論理 95、物理 46、式 70 登録でした。冒頭の削減数は 2026-10-02 当時の記録です。
 
-2026-12-21 更新: write-only だった論理ルール `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join` と物理ルール `zigzag_join`（および `SortAggregatePlan`）を撤去し、`apply_decorrelate_to_join`・`mark_single_join` を一覧へ反映しました。現在は論理 94、物理 46 登録です。
+2026-12-21 更新: write-only だった論理ルール `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join` と物理ルール `zigzag_join`（および `SortAggregatePlan`）を撤去し、`apply_decorrelate_to_join`・`mark_single_join` を一覧へ反映しました。当時は論理 94、物理 46 登録でした。
+
+2026-12-21 更新（Wave C.0 Part 1）: `C.0-plan-impl`（`eaee47ad..169c849e`）で物理ルールを **46 → 44** へ整理しました（`sort_external_merge` を `sort` へ統合、`batch_nested_loop` を `nested_loop_join` へ統合、`batch_nested_loop_outer` を LEFT/RIGHT/FULL 対応の `outer_nested_loop` へ統合、`batch_nested_loop_{semi,anti}` を `{semi,anti}_nested_loop` へ改名、`outer_merge_join` を `outer_hash_join` から分離。ハッシュ結合の `Group::dynamic_filter_keys` 読取を `CanAcceptDynamicFilterProbe` へ置換し、`HashJoinMode` は単一候補出力へ一本化。一覧内の旧名 `relational_ir` も実コードの `derived_plan` へ同期済み）。あわせて `C.0-expr-rw`（`196b569c..107cc921`）で `ExpressionRuleSet::Default()` を **76 → 55 → 62** へ整理しました（`predicate_only=19`、`root_only=3`、`allows_param=8`、`DefaultValueContext()=43`、無型 `Any()` ルート 0、`RewriteContext{kValue, kPredicate}` 既定 `kValue`、`trust_not_null` 既定 `false`）。論理ルール（94 本、RBO/CBO 分離および `dynamic_filter_pushdown_join` / `Group::dynamic_filter_keys` 撤去を含む）は `C.0-plan-rbo` マージ後の Part 2 で更新します。
 
 ## 判定と修正
 
@@ -62,6 +64,10 @@
 | `having_to_filter_rewrite` | SQL は HAVING を opaque grouped finish で処理し、Aggregation.predicate の生成元がない。人工 Memo 専用の登録を撤去。 |
 | `semi_reduction_pushdown_semi_join` / `semi_reduction_pushdown_anti_join` | `Group::semi_reduction_probe_keys` が write-only で参照元がなかったため撤去。半結合リダクションは `semi_hash_join` / `anti_hash_join`（`plan/implementation_rules.cpp`）が `SemiReductionIsProfitable` で直接判定する。 |
 | `zigzag_join` | `ZigZagJoin` / `ZigZagJoinPlan` を撤去（決定 A8）。`merge_join`・`band_join`・`hash_join`・`index_join`・`nested_loop_join` の正規経路で処理する。 |
+| `sort_external_merge` | `sort` へ統合（`C.0-plan-impl`）。単一ルールが `PrepareSortShape` / `MakeSortPlan` で `BufferedSortPlan` と `ExternalMergeSortPlan` の一方だけを出力する。 |
+| `batch_nested_loop` | `nested_loop_join` へ統合（`C.0-plan-impl`）。非自明述語は BNL、述語なし/`TRUE` は通常の直積を出力する。 |
+| `batch_nested_loop_outer` | `outer_nested_loop` へ統合（`C.0-plan-impl`）。`outer_nested_loop` が LEFT/RIGHT/FULL（および非内部等値＋副問合せ述語）をまとめて扱う。 |
+| `batch_nested_loop_semi` / `batch_nested_loop_anti` | `semi_nested_loop` / `anti_nested_loop` へ改名（`C.0-plan-impl`、実体は維持）。 |
 | `any_value_elimination` | ANY_VALUE を持つ GROUP BY は relational 経路で、対象 payload が生成されない。実際の ANY_VALUE 評価は維持。 |
 | `count_distinct_expansion` | scalar COUNT DISTINCT の既存 accumulator に対して、同じ入力を重複除去する pass と再集約を追加するだけ。索引 skip scan 等へ接続せず、正規コストで勝てない変換を撤去。 |
 | `fk_join_elimination` | SQL の Join は target_list を持たず発火しない。人工形状での変換も FK の除去ではなく SEMI 化で、unused join と重複。 |
@@ -79,7 +85,8 @@
 `safe_divide_rewrite`、`function_volatility_classification` を撤去しました。
 volatile 関数の定数畳み込み禁止とゼロ除算の扱いは実際の評価・fold の guard に残します。
 同内容で二度登録されていた `abs_of_abs` も一つにしました。
-2026-11-19 の再照合で式ルールは 70 登録です（Cascades 論理・物理の本数とは別）。
+2026-11-19 の再照合で式ルールは 70 登録でした（Cascades 論理・物理の本数とは別）。
+2026-12-21 の Wave C.0（`C.0-expr-rw`）では、包含済みの 5 本（`collapse_nested_identical_cast`、`datetime_and_string_fold_extent`、`empty_in_list`、`json_path_constant_fold`、`json_family_constant_fold`）を削除し、7 組（16 本減）を統合（`76 → 55`）、さらに `is_{null,not_null}_of_null_check` を `null_check_simplify` へ置換し、健全な `predicate_only` SARGable / NULL・自己比較ルール 8 本を追加して **62 本**（`predicate_only=19`、`root_only=3`、`allows_param=8`、`DefaultValueContext()=43`）としました。
 既に登録が存在しない `eliminate_identity_projection` /
 `projection_cse_and_pruning` の旧章も削除。恒等射影の除去はスキーマを比較する
 物理 helper `RemoveIdentityProjection` が担当します。
@@ -310,11 +317,11 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 93. `eager_distinct_fact_keys_before_join`
 94. `apply_decorrelate_to_join`
 
-### 物理
+### 物理（44 本）
 
-1. `relational_ir`
-2. `dummy_scan`
-3. `values`
+1. `dummy_scan`
+2. `values`
+3. `derived_plan`
 4. `unnest`
 5. `apply`
 6. `recursive_cte`
@@ -326,25 +333,25 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 12. `aggregation`
 13. `sort_incremental`
 14. `sort`
-15. `sort_external_merge`
-16. `window`
-17. `topn`
-18. `empty`
-19. `distinct`
-20. `sort_distinct`
-21. `skip_scan_distinct`
-22. `union`
-23. `union_all`
-24. `intersect`
-25. `intersect_all`
-26. `except`
-27. `except_all`
-28. `limit`
-29. `mark_single_join`
-30. `hash_join`
-31. `merge_join`
-32. `band_join`
-33. `outer_hash_join`
+15. `window`
+16. `topn`
+17. `empty`
+18. `distinct`
+19. `sort_distinct`
+20. `skip_scan_distinct`
+21. `union`
+22. `union_all`
+23. `intersect`
+24. `intersect_all`
+25. `except`
+26. `except_all`
+27. `limit`
+28. `mark_single_join`
+29. `hash_join`
+30. `merge_join`
+31. `band_join`
+32. `outer_hash_join`
+33. `outer_merge_join`
 34. `cross_join`
 35. `semi_hash_join`
 36. `anti_hash_join`
@@ -354,7 +361,70 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 40. `late_materialization_join`
 41. `nested_loop_join`
 42. `outer_nested_loop`
-43. `batch_nested_loop`
-44. `batch_nested_loop_semi`
-45. `batch_nested_loop_anti`
-46. `batch_nested_loop_outer`
+43. `semi_nested_loop`
+44. `anti_nested_loop`
+
+### 式書き換え（`ExpressionRuleSet::Default()`、62 本）
+
+1. `fold_binary`
+2. `fold_unary`
+3. `fold_in`
+4. `fold_function`
+5. `simplify_in_list`
+6. `canonicalize_comparison` (`allows_param`)
+7. `boolean_identity` (`predicate_only`, `allows_param`)
+8. `double_negation` (`predicate_only`, `allows_param`)
+9. `de_morgan` (`predicate_only`, `allows_param`)
+10. `simplify_case`
+11. `not_comparison` (`allows_param`)
+12. `not_predicate_fold` (`allows_param`)
+13. `xor_boolean_identity` (`predicate_only`)
+14. `and_idempotent` (`predicate_only`, `allows_param`)
+15. `or_idempotent` (`predicate_only`, `allows_param`)
+16. `boolean_absorption` (`predicate_only`)
+17. `numeric_identity`
+18. `canonicalize_add_negative_constant`
+19. `canonicalize_subtract_negative_constant`
+20. `multiply_by_negative_one`
+21. `combine_repeated_addend`
+22. `double_negation_arithmetic`
+23. `double_bitwise_negation`
+24. `reassociate_add_sub_constants`
+25. `uniform_case_result`
+26. `like_equality`
+27. `not_like_equality`
+28. `null_check_simplify`
+29. `factor_or_common_and` (`predicate_only`)
+30. `coalesce_and_nullif_simplification`
+31. `contradiction_from_null_eq`
+32. `greatest_least_fold`
+33. `not_in_null_semantics`
+34. `concat_flatten`
+35. `array_flatten_optimization`
+36. `xor_to_or_and_not` (`predicate_only`)
+37. `numeric_widening_cast`
+38. `or_of_ranges_to_in`
+39. `prune_in_with_compare`
+40. `interval_normalize`
+41. `predicate_pushdown_case`
+42. `inner_join_not_null_inference` (`root_only`, `predicate_only`)
+43. `like_match_all_to_is_not_null` (`predicate_only`)
+44. `is_distinct_from_simplify`
+45. `regexp_prefix_extraction`
+46. `starts_with_to_like_prefix`
+47. `left_or_substr_prefix_to_like`
+48. `extract_year_to_date_range`
+49. `date_trunc_to_date_range`
+50. `arith_inverse_sargable` (`predicate_only`)
+51. `cast_inverse_sargable` (`predicate_only`)
+52. `date_arith_and_extract_sargable` (`predicate_only`)
+53. `string_case_and_prefix_simplify` (`predicate_only`)
+54. `coalesce_sargable` (`predicate_only`)
+55. `comparison_self_simplify` (`predicate_only`)
+56. `like_and_regex_prefix_envelope` (`root_only`, `predicate_only`)
+57. `deterministic_function_cse`
+58. `abs_of_abs`
+59. `canonicalize_boolean`
+60. `distribute_or_over_and_budgeted`
+61. `or_varchar_in_envelope` (`root_only`, `predicate_only`)
+62. `pow_identities`

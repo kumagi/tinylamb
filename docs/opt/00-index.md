@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177 [論理解説 96（現行 93 本 + 統合済み旧解説 3 本）・実装解説 45・式個別 36]、管理文書 2。2026-12-21 照合）の原稿を作成済み。現行コードの登録数は 94 論理・46 物理ルールです（撤去済みの `semi_reduction_pushdown_{semi,anti}_join`・`zigzag_join` の旧章を削除し、`apply_decorrelate_to_join`・`mark_single_join` は未執筆）。
+進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177 [論理解説 96（現行 93 本 + 統合済み旧解説 3 本）・実装解説 45（うち統合・改名済み旧章 5 本を含む）・式個別 36]、管理文書 2。2026-12-21 Wave C.0 Part 1 照合）の原稿を保持。現行コードの登録数は **94 論理・44 物理・62 式**ルールです（`batch_nested_loop{,_outer}.md` は統合済み retired、`batch_nested_loop_{semi,anti}.md` は `{semi,anti}_nested_loop` へ改名済みとして注記、`sort_external_merge` は `sort` へ統合、`outer_merge_join` は分離新設。`apply_decorrelate_to_join`・`mark_single_join`・`outer_merge_join`・`semi_nested_loop`・`anti_nested_loop` の新規章、旧章リネーム／整理、論理 RBO/CBO 分離の反映は Part 2 で実施）。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -148,7 +148,7 @@
 | `limit_push_through_proven_one_to_one_join` | E LIMIT/SORT | [draft](part2-rules/logical/limit_push_through_proven_one_to_one_join.md) |
 | `push_extended_selection_through_aggregation` | B フィルタ | [draft](part2-rules/logical/push_extended_selection_through_aggregation.md) |
 
-### 実装 Rule(46 本)
+### 実装 Rule(44 本)
 
 | Rule 名 | 分類 | 状態 |
 |---|---|---|
@@ -157,7 +157,7 @@
 | `empty` | 供給 | draft |
 | `dummy_scan` | 供給 | draft |
 | `values` | 供給 | draft |
-| `relational_ir` | 供給 | draft |
+| `derived_plan` | 供給 | draft（旧ファイル `relational_ir.md`） |
 | `selection` | 選択・射影 | draft |
 | `projection` | 選択・射影 | draft |
 | `nested_loop_join` | 結合 | draft |
@@ -167,14 +167,13 @@
 | `cross_join` | 結合 | draft |
 | `outer_nested_loop` | 結合 | draft |
 | `outer_hash_join` | 結合 | draft |
+| `outer_merge_join` | 結合 | 未執筆 |
 | `semi_hash_join` | 結合 | draft |
 | `semi_merge_join` | 結合 | draft |
 | `anti_hash_join` | 結合 | draft |
 | `anti_merge_join` | 結合 | draft |
-| `batch_nested_loop` | 結合 | draft |
-| `batch_nested_loop_semi` | 結合 | draft |
-| `batch_nested_loop_anti` | 結合 | draft |
-| `batch_nested_loop_outer` | 結合 | draft |
+| `semi_nested_loop` | 結合 | 未執筆（旧 `batch_nested_loop_semi.md` から改名） |
+| `anti_nested_loop` | 結合 | 未執筆（旧 `batch_nested_loop_anti.md` から改名） |
 | `aggregation` | 集約・DISTINCT | draft |
 | `distinct` | 集約・DISTINCT | draft |
 | `sort_distinct` | 集約・DISTINCT | draft |
@@ -194,12 +193,11 @@
 | `window` | その他 | draft |
 | `sample` | 現行登録 | done |
 | `sort_incremental` | 現行登録 | draft |
-| `sort_external_merge` | 現行登録 | draft |
 | `band_join` | 現行登録 | draft |
 | `mark_single_join` | 現行登録 | 未執筆 |
 | `late_materialization_join` | 現行登録 | draft |
 
-### 式書き換え Rule — 個別章(36 本、第 70 章 34 本と合わせて全 70 本)
+### 式書き換え Rule — 個別章(旧 70 本時点のトラッカー: 個別 36 本＋第 70 章 34 本。現行 62 本の全件一覧は [ルール監査](../optimizer_rule_audit.md) を参照、個別章・70 章の棚卸しは Part 2 で改訂予定)
 
 | Rule 名 | 状態 |
 |---|---|

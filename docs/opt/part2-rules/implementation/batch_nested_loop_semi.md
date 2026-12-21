@@ -1,7 +1,7 @@
-# batch_nested_loop_semi
+# batch_nested_loop_semi (renamed -> `semi_nested_loop`)
 
-- 状態: draft   /   執筆基準リビジョン: `72ad60a` (2026-11-19)
-- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"batch_nested_loop_semi"`（パターンは `cascades::dsl::SemiJoin()`、共有ヘルパー `BatchNestedLoopFor(..., SemiJoinKind(), /*wrap_selection=*/false)` に委譲）
+- 状態: renamed (`semi_nested_loop` へ改名済み、Wave C.0 `C.0-plan-impl`; ファイル改名は Part 2 で実施)
+- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"semi_nested_loop"`（パターンは `cascades::dsl::SemiJoin()`、共有ヘルパー `BatchNestedLoopFor(..., SemiJoinKind(), /*wrap_selection=*/false)` に委譲）
 
 ## 概要
 

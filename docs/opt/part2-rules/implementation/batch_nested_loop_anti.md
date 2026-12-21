@@ -1,7 +1,7 @@
-# batch_nested_loop_anti
+# batch_nested_loop_anti (renamed -> `anti_nested_loop`)
 
-- 状態: draft   /   執筆基準リビジョン: `72ad60a` (2026-11-19)
-- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"batch_nested_loop_anti"`（パターンは `cascades::dsl::AntiJoin()`、共有ヘルパー `BatchNestedLoopFor(..., AntiJoinKind(), /*wrap_selection=*/false)` に委譲）
+- 状態: renamed (`anti_nested_loop` へ改名済み、Wave C.0 `C.0-plan-impl`; ファイル改名は Part 2 で実施)
+- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"anti_nested_loop"`（パターンは `cascades::dsl::AntiJoin()`、共有ヘルパー `BatchNestedLoopFor(..., AntiJoinKind(), /*wrap_selection=*/false)` に委譲）
 
 ## 概要
 

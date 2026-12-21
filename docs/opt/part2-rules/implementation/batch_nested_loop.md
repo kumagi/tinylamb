@@ -1,8 +1,8 @@
-# batch_nested_loop
+# batch_nested_loop (retired -> `nested_loop_join`)
 
-- 状態: draft   /   執筆基準リビジョン: `72ad60a` (2026-11-19)
-- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の
-  登録 `"batch_nested_loop"`（パターン: `Join()`、共有ヘルパー `BatchNestedLoopFor` に委譲）
+- 状態: retired (統合済み: `nested_loop_join` へ一本化、Wave C.0 `C.0-plan-impl`)
+- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内
+  `"nested_loop_join"`（旧 `"batch_nested_loop"` は統合済み。非自明述語は BNL、述語なし/`TRUE` は通常の直積を出力）
 
 ## 概要
 

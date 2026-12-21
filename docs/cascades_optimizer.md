@@ -16,7 +16,8 @@ implementations; changes to physical operators may touch both.
 
 
 The current audit and complete registry are in [optimizer_rule_audit.md](optimizer_rule_audit.md).
-There are 94 logical and 46 physical registrations. Normal single-table queries
+There are 94 logical (RBO/CBO split pending Wave C.0 Part 2), 44 physical, and
+62 expression registrations (`ExpressionRuleSet::Default()`). Normal single-table queries
 use the same memo as joins; only exact MIN/MAX index endpoint retrieval retains
 its specialized shortcut. For multi-table GROUP BY without WITH,
 HAVING, QUALIFY, ORDER BY, LIMIT or DISTINCT, `SqlEngine` first tries
@@ -104,27 +105,32 @@ The built-in physical rules include (see `plan/implementation_rules.cpp`):
 - `projection`
 - `aggregation`
 - `limit`
-- `hash_join` (inner), `outer_hash_join`, `semi_hash_join`,
-  `anti_hash_join` (separate registrations)
+- `hash_join` (inner; emits a single `HashJoinMode` candidate),
+  `outer_hash_join`, `outer_merge_join`, `semi_hash_join`, `anti_hash_join`
+  (separate registrations)
 - bitmap scans are alternatives emitted by `index_scan`; `topn`, `sort`,
-  `sort_external_merge`, `sort_incremental`,
+  `sort_incremental`,
   `distinct`, `sort_distinct`, `skip_scan_distinct`, `window`, and the
   `union` / `union_all` / `intersect` / `intersect_all` / `except` /
   `except_all` set-operation rules
 - `band_join` (inner; one signed INT64/DATE ordered comparison, with child SortPlans)
-- `outer_nested_loop` (LEFT non-equi; RIGHT normalizes to LEFT)
+- `outer_nested_loop` (LEFT/RIGHT/FULL non-equi, plus equi+subquery predicates;
+  absorbs former `batch_nested_loop_outer`)
+- `semi_nested_loop`, `anti_nested_loop` (renamed from
+  `batch_nested_loop_{semi,anti}`; `kNullAwareAnti` stays excluded)
 - `index_join`
 - `late_materialization_join` (inner equi; right index key prefix supplies
   row identities, then the payload is read above the identity join)
-- `nested_loop_join`
+- `nested_loop_join` (absorbs former `batch_nested_loop`: blocked nested loop
+  for non-trivial predicates, plain cross for none/`TRUE`)
 - `aggregation` (`HashAggregatePlan`, plus `StreamAggregatePlan` when keyless
   or when the child already delivers group-key order; ordered consumers over
   unordered input use the `Sort` enforcer)
-- `sort` / `sort_external_merge` (the two memory shapes of one ORDER BY: an
-  in-memory `BufferedSortPlan` at or below the policy's row capacity, a
-  `ExternalMergeSortPlan` above it; exactly one of the two rules offers an
-  alternative, so the choice is a deterministic function of the estimate — see
-  `plan/sort_plan.hpp`)
+- `sort` (single rule choosing between the two memory shapes of one ORDER BY: an
+  in-memory `BufferedSortPlan` at or below the policy's row capacity, or an
+  `ExternalMergeSortPlan` above it, absorbing former `sort_external_merge`; the
+  choice is a deterministic function of the estimate via `PrepareSortShape` /
+  `MakeSortPlan` — see `plan/sort_plan.hpp`)
 - `sort_incremental` reuses an ordered prefix and costs only the suffix runs.
 
 `index_scan` may produce an `IndexOnlyScanPlan` when the chosen index covers
@@ -395,10 +401,10 @@ lives in `executor/executor_test_part*.cpp` (`executor_test`: `OptimizerAndRelat
 | `or_to_union` | Selection over any relation set; 2–8 stable disjuncts (no subquery/agg/window/volatile function), skipped only when every branch is a same-column `col = const` equality (or_to_in territory) | Gated: UNION DISTINCT keeps the OR multiset under overlap and three-valued logic; branch tags content-addressed | `OrToUnion{SplitsTwoBranchDisjunction,SkipsSameColumnEqualities,SplitsThreeBranchDisjunction,SplitsMultiRelationDisjunction}` |
 | `distinct_eager_over_join` | full-row DISTINCT directly over inner join (either side) or LEFT join (preserved side only), other-side equi keys unique | Gated: ≤1 match per row makes pre-join dedup multiplicity-preserving; no containment needed; pushed-join tags carry the predicate | `DistinctEagerOverJoin{PushesDistinctBelowJoin,SkipsNonUniqueSide}` |
 | `topn_push_through_union_all` | TopN (no WITH TIES, finite) over UnionAll; per-branch same-keys TopN cap not already present | Gated: branch top-(limit+offset) provably contains global candidates; parent TopN re-establishes output; branch keys reference projected output slots by ordinal, including renamed and computed columns. Projection pushdown alone substitutes the underlying expressions. Branch tags carry the branch GroupId | `TopNPushThroughUnionAll{CapsBranches,SkipsWithTies}` |
-| `dynamic_filter_pushdown_join` | derived probe group keeps the probe group's residual filter; no filter loss; the annotated keys are pinned by an `=` conjunct of this join and live in the single-relation or inner/semi multi-relation probe group | Gated: probe filter carried onto the derived group, tag fingerprints the key set. The rule records ONLY which columns carry the join key (`Group::dynamic_filter_keys`) -- never a filter shape; the hash-join implementation rule turns that annotation into `ProductPlan::PreferDynamicFilter(build_left)` for an inner, non-NULL-safe equi-join with at least one signed INT64/DATE/VARCHAR key whose build side is materially smaller than the probe side, and the executor then publishes a sound `RuntimeFilterGroup` (exact set / min-max / Bloom) to the probe scan | `DynamicFilterPushdownJoin`, `DynamicFilterPushdownJoinAnnotatesTheProbeKeys`, `DynamicFilterPushdownJoinSkipsNonEqualityJoins`, `DynamicFilterPushdownJoinAnnotatesMultiRelationInnerProbe`, `DynamicFilterPushdownJoinSkipsMultiRelationOuterJoinProbe`, `OptimizerTest.DynamicFilterMarkerFollowsTheAnnotatedProfitableShape`, `OptimizerTest.DynamicFilterMarkerEngagesOnAProbeHeavyShape` |
+| `dynamic_filter_pushdown_join` / `hash_join` (`PreferDynamicFilter`) | derived probe group keeps the probe group's residual filter; `hash_join` no longer reads `Group::dynamic_filter_keys` and instead checks probe eligibility directly via symmetric `CanAcceptDynamicFilterProbe(memo, probe)` (accepting scans, inner/`!BuildLeft()` semi joins, and grouped/union-all probes; rejecting `sample_barrier` and shared CTEs). Removal of the now write-only `Group::dynamic_filter_keys` field and `dynamic_filter_pushdown_join` logical rule is pending `C.0-plan-rbo` | Gated: `CanAcceptDynamicFilterProbe` mirrors `pipeline_lowering.cpp` scan-origin producers; `hash_join` sets `ProductPlan::PreferDynamicFilter(build_left)` when a non-hybrid, non-NULL-safe equi-join has a profitable build side, and the executor publishes a sound `RuntimeFilterGroup` (exact set / min-max / Bloom) to the probe scan | `DynamicFilterPushdownJoin`, `OptimizerTest.DynamicFilterMarkerFollowsTheAnnotatedProfitableShape`, `OptimizerTest.DynamicFilterMarkerEngagesOnAProbeHeavyShape`, `implementation_rules_test` |
 | `semi_hash_join` / `anti_hash_join` (`PreferSemiReduction`) | semi/anti equi-join with non-NULL-safe key whose build side `SemiReductionIsProfitable` says probe-domain reduction would shrink (the former write-only `Group::semi_reduction_probe_keys` annotation and `semi_reduction_pushdown_{semi,anti}_join` logical rules have been removed) | Gated directly in `plan/implementation_rules.cpp`: sets `ProductPlan::PreferSemiReduction()`; the OOC hash join filters the build by the probe key domain (deduplicating by key only when there is no residual), falling back to unrestricted intake when the domain outgrows its cap | `HashSemiReductionSqlTest.*`, `HashSemiReductionExecutorTest.*`, `SemiReductionGateTest.*` |
 | `late_materialization_join` | inner `kJoin` only; no row-position requirement; right child is a filter-free base scan; at least one same-typed equi column on a signed INT64/DATE index prefix; payload columns survive the right projection; no NULL-safe key, ARRAY, retained-versioned index, subquery, or volatile expression | Gated (2026-09): unsupported shapes return no alternative and the existing hash/index/outer implementations keep ownership; a stale index read set falls back in the relational factory to a predicate join | `LateMaterializationPlanTest.RulePublishesLogicalPlanForWideSmallBuild`, `LateMaterializationPlanTest.RuleRejectsRowPositionOuterAndArrayShapes`, `LateMaterializationQueryTest.OuterJoinFallsBackAndNullKeysNeverMatch`, `LateMaterializationJoinTest.StaleIndexFallsBackToPredicateJoin` |
-| `outer_hash_join` | LEFT/RIGHT/FULL with an equality key; a non-equality ON residual is evaluated per candidate before match marking and NULL padding; a residual is never placed in a post-join Selection for an outer kind | Gated: residual-aware hash execution; NULL/UNKNOWN failures remain unmatched and preserve the outer side | `OptimizerTest.OuterHashResidualPadsWhenAllKeyMatchesFail`, `HashJoinOuterTest.NonRejectingResidualPadsEveryOuterKind` |
+| `outer_hash_join` / `outer_merge_join` | LEFT/RIGHT/FULL with an equality key (`outer_merge_join` is registered separately from `outer_hash_join`); a non-equality ON residual is evaluated per candidate before match marking and NULL padding; a residual is never placed in a post-join Selection for an outer kind | Gated: residual-aware hash/merge execution; NULL/UNKNOWN failures remain unmatched and preserve the outer side | `OptimizerTest.OuterHashResidualPadsWhenAllKeyMatchesFail`, `HashJoinOuterTest.NonRejectingResidualPadsEveryOuterKind` |
 | `outer_to_anti_join` | LEFT outer join, at least one IS-NULL on a right column that is declared NOT NULL/PK **or** null-rejected by the ON predicate; any other conjuncts must be pure left-only residuals (wrapped in `Selection` above `AntiJoin`); right-column references in an outer `Projection`/`Aggregation` fold to typed `NULL` constants | Gated (Lean-verified: `lean/TinylambOpt/OuterJoinToAntiJoin.lean`) | `OuterToAntiJoinFiresOnNullableJoinKeyRejectedByOn`, `OuterToAntiJoinRefusesNullableNonJoinColumn`, `OuterToAntiJoinRefusesNullSafeOnForNullableColumn`, `OuterToAntiJoinPreservesLeftResidualConjunct` |
 | `distinct_idempotent_aggregate_elimination` | `kAggregation` (and SQL `StripIdempotentDistinctAggregates` + `AggregateAccumulator::AnalyzeShape`): strips `DISTINCT` on `MIN`/`MAX`/`LOGICAL_AND`/`LOGICAL_OR`/`BIT_AND`/`BIT_OR` when `!NeedsGroupContext()` | Gated (Lean-verified: `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean` §3-1) | `DistinctIdempotentAggregateEliminationStripsMinMaxDistinct`, `StripIdempotentDistinctEliminatesMinMaxOnly` |
 | `inner_join_to_semijoin_idempotent_aggs` | `kAggregation` over `kJoin(L, R, p)`: all grouping keys and target expressions touch strictly one side (`L` or `R`) and every aggregate is multiplicity-insensitive (`MIN`/`MAX`/`LOGICAL_*`/`BIT_AND`/`BIT_OR`, or `COUNT`/`SUM`/`AVG(DISTINCT)` with non-null child and `!NeedsGroupContext()`) | Gated (Lean-verified: `lean/TinylambOpt/AvgMinMaxHavingDistinct.lean` §3-3) | `InnerJoinToSemiJoinForIdempotentAggsAndRefusesSum` |

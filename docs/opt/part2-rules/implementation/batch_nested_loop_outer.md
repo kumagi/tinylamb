@@ -1,7 +1,8 @@
-# batch_nested_loop_outer
+# batch_nested_loop_outer (retired -> `outer_nested_loop`)
 
-- 状態: draft   /   執筆基準リビジョン: `72ad60a` (2026-11-19)
-- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内の登録 `"batch_nested_loop_outer"`（パターンは `cascades::dsl::OuterJoin()`、`join_type` が 1 (RIGHT) または 2 (FULL) に限定、共有ヘルパー `BatchNestedLoopFor(..., kind, /*wrap_selection=*/false)` に委譲）
+- 状態: retired (統合済み: `outer_nested_loop` へ一本化、Wave C.0 `C.0-plan-impl`)
+- 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()` 内
+  `"outer_nested_loop"`（旧 `"batch_nested_loop_outer"` は統合済み。LEFT/RIGHT/FULL および等値＋副問合せ述語をまとめて扱う）
 
 ## 概要
 
