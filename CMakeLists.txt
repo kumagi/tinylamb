@@ -601,6 +601,7 @@ tinylamb_add_layer(tinylamb_expression
         expression/proto_text.cpp
         expression/rewrite.cpp
         expression/sql_udf.cpp
+        expression/tile_builtin.cpp
         expression/proto_schema.cpp
         expression/collation.cpp
         expression/data_chunk.cpp
@@ -1406,6 +1407,7 @@ add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
 add_simple_test(expression/json_text_test.cpp)
+add_simple_test(expression/tile_builtin_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)
 add_simple_test(query/select_rewrites_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
