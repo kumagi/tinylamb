@@ -91,7 +91,7 @@ struct LambScalar {
     // In a single expression, the third operand immediately precedes the call.
     // A shared second operand can have ID zero or precede the first.
     uint8_t arity{};
-    // Inputs and control-flow joins use the same words for integers and
+    // Inputs, casts and control-flow joins use the same words for integers and
     // predicates. Preserve the distinction for downstream consumers.
     bool predicate_result{};
     auto operator<=>(const Inst&) const = default;
@@ -173,8 +173,12 @@ struct LambScalar {
     if (inst.kind == Kind::kCallBuiltin) return inst.arity;
     return 0;
   }
-  [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
+  [[nodiscard]] static bool CanCast(ValueType from, ValueType to,
+                                    bool predicate = false) noexcept {
     using enum ValueType;
+    if (predicate)
+      return to == kInt64 && (from == kInt64 || from == kDouble ||
+                              from == kNumeric || from == kVarChar);
     return (from == kNumeric && (to == kInt64 || to == kDouble)) ||
            (to == kNumeric && (from == kInt64 || from == kDouble ||
                                from == kNumeric || from == kVarChar)) ||
@@ -846,7 +850,8 @@ struct LambScalar {
         return false;
       if (inst.predicate_result &&
           (inst.type != ValueType::kInt64 ||
-           (!(tree && inst.kind == Kind::kInput) &&
+           (!(tree && inst.kind == Kind::kInput) && inst.kind != Kind::kNull &&
+            inst.kind != Kind::kCast && inst.kind != Kind::kSafeCast &&
             inst.kind != Kind::kSelect && inst.kind != Kind::kCoalesce &&
             inst.kind != Kind::kIfError && inst.kind != Kind::kNullIfError)))
         return false;
@@ -854,7 +859,9 @@ struct LambScalar {
       // boolean operation or a null test, never an arithmetic operand.
       if (outputs.empty() && !tree && id + 1 != code.size() &&
           Predicate(inst) &&
-          (code[id + 1].kind != Kind::kUnary || code[id + 1].lhs != id))
+          (code[id + 1].lhs != id ||
+           (code[id + 1].kind != Kind::kUnary &&
+            !(IsCast(code[id + 1].kind) && code[id + 1].predicate_result))))
         return false;
       switch (inst.kind) {
         case Kind::kIsError:
@@ -881,8 +888,8 @@ struct LambScalar {
                    ? !NumericCastSpec::Valid(inst.rhs)
                    : inst.rhs != 0) ||
               inst.op != BinaryOperation{} || (tree && inst.lhs != id - 1) ||
-              Predicate(code[inst.lhs]) ||
-              !CanCast(code[inst.lhs].type, inst.type))
+              (Predicate(code[inst.lhs]) && !inst.predicate_result) ||
+              !CanCast(code[inst.lhs].type, inst.type, inst.predicate_result))
             return false;
           break;
         case Kind::kCheckBool:
@@ -981,7 +988,7 @@ struct LambScalar {
             return false;
           const auto& arm = code[select ? inst.rhs : inst.lhs];
           auto compatible = [&](const Inst& child) {
-            return child.kind == Kind::kNull ||
+            return (child.kind == Kind::kNull && !child.predicate_result) ||
                    Predicate(child) == inst.predicate_result;
           };
           if (!compatible(arm) || !compatible(code[id - 1]) ||

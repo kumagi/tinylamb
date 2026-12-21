@@ -300,6 +300,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // integer widths, and casts that round through FLOAT32.
       const auto target = AsciiToUpper(cast.TargetTypeName());
       const auto type = cast.TargetValueType();
+      const bool predicate = target == "BOOL" || target == "BOOLEAN";
       const bool numeric = target == "INT64" || target == "DOUBLE" ||
                            target == "FLOAT64" || type == ValueType::kNumeric;
       uint32_t params = 0;
@@ -311,23 +312,27 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       // Only a syntactic NULL has static lifetime. Keep temporal strings,
       // JSON and other semantic subtypes out of the plain slice ABI.
       if (null_literal(cast.Child()) &&
-          (numeric || target == "DATE" || target == "STRING" ||
+          (predicate || numeric || target == "DATE" || target == "STRING" ||
            target == "VARCHAR" || target == "BYTES")) {
         code.push_back({kNull, 0, 0, {}, type});
+        code.back().predicate_result = predicate;
         return true;
       }
-      if ((!numeric && target != "DATE") || !self(self, cast.Child()) ||
-          code.size() >= UINT32_MAX || boolean(code.back()))
+      if ((!predicate && !numeric && target != "DATE") ||
+          !self(self, cast.Child()) || code.size() >= UINT32_MAX ||
+          (!predicate && boolean(code.back())))
         return false;
       // Only the full-width targets above preserve the operand verbatim.
       // NUMERIC may still round or overflow at the requested precision.
-      if (type == code.back().type && type != ValueType::kNumeric) return true;
-      if (!LambScalar::CanCast(code.back().type, type)) return false;
+      if (!predicate && type == code.back().type && type != ValueType::kNumeric)
+        return true;
+      if (!LambScalar::CanCast(code.back().type, type, predicate)) return false;
       code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,
                       static_cast<uint32_t>(code.size() - 1),
                       params,
                       {},
                       type});
+      code.back().predicate_result = predicate;
     } else if (expr->Type() == TypeTag::kUnaryExp) {
       const auto& unary = expr->AsUnaryExpression();
       if (!self(self, unary.Child())) return false;

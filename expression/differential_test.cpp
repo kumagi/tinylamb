@@ -832,6 +832,31 @@ TEST(DifferentialTest, Evaluate_LogicalThreeValuedLogic_MatchesAcrossPaths) {
 // by zero) is raised ONLY for the rows where the left operand does not
 // already decide the result.  A FALSE AND-guard must suppress the RHS error
 // and a TRUE OR-guard must suppress the RHS error.
+TEST(DifferentialTest, BooleanCastsPreserveUnknownAndFirstFailure) {
+  using enum BinaryOperation;
+  const auto s = ColumnValueExp("s"), t = ColumnValueExp("t");
+  const auto strict = CastExpressionExp(s, "BOOL");
+  const auto safe = CastExpressionExp(s, "BOOLEAN", true);
+  const auto other = CastExpressionExp(t, "BOOLEAN");
+  const std::vector<Row> rows{
+      Row({TextValue(" false "), TextValue("and-skipped")}),
+      Row({TextValue("T"), TextValue("or-skipped")}),
+      Row({Value(), TextValue("unknown")}),
+      Row({TextValue("2"), TextValue("second")}),
+      Row({TextValue("bad"), Value()}),
+      Row({TextValue("1"), TextValue("0")}),
+      Row({TextValue("f"), Value()}),
+      Row({Value(), Value()})};
+
+  for (const auto& expr :
+       {strict, safe, BinaryExpressionExp(strict, kAnd, other),
+        BinaryExpressionExp(strict, kOr, other),
+        BinaryExpressionExp(safe, kAnd, other),
+        FunctionCallExp("iferror", {strict, other}),
+        FunctionCallExp("coalesce", {safe, other})})
+    CheckScalarStage(expr, StringSchema(), rows);
+}
+
 TEST(DifferentialTest, Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths) {
   const Expression ne0 =
       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kNotEquals,
@@ -859,6 +884,7 @@ TEST(DifferentialTest, Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths) {
   };
   DifferentialTally tally;
   for (const Expression& expr : guards) {
+    CheckScalarStage(expr, IntSchema(), rows);
     auto program = BytecodeCompiler::Compile(expr, IntSchema());
     for (size_t r = 0; r < rows.size(); ++r) {
       tally.Compare(

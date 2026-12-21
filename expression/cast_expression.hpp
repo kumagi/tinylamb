@@ -60,11 +60,13 @@ class CastExpression : public ExpressionBase {
   bool return_null_on_error_{false};
 };
 
-// Parse a borrowed STRING as INT64, FLOAT64, NUMERIC or DATE. The caller owns
-// NULL and SAFE_CAST handling and must keep the slice alive through the call.
+// Parse a borrowed STRING as BOOL, INT64, FLOAT64, NUMERIC or DATE. The caller
+// owns NULL and SAFE_CAST handling and must keep the slice alive through the
+// call.
 [[nodiscard]] StatusOr<Value> TryCastScalarText(std::string_view text,
                                                 ValueType target,
-                                                NumericCastSpec spec = {});
+                                                NumericCastSpec spec = {},
+                                                bool predicate = false);
 
 // Direct value cast used by CastExpression and the bytecode VM.
 [[nodiscard]] StatusOr<Value> TryCastValue(const Value& val,

@@ -49,7 +49,9 @@ inline StatusOr<Value> EvaluateLambNumeric(const LambScalar::Inst& inst,
           return Value();
         return result;
       }
-      const auto* target = inst.type == ValueType::kInt64 ? "INT64" : "FLOAT64";
+      const auto* target = inst.predicate_result            ? "BOOL"
+                           : inst.type == ValueType::kInt64 ? "INT64"
+                                                            : "FLOAT64";
       return TryCastValue(lhs, target, inst.type, inst.kind == kSafeCast);
     }
     default:

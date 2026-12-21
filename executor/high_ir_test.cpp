@@ -291,6 +291,8 @@ TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
   using enum ValueType;
   for (const auto& [name, type] :
        std::vector<std::pair<std::string, ValueType>>{{"INT64", kInt64},
+                                                      {"BOOL", kInt64},
+                                                      {"BOOLEAN", kInt64},
                                                       {"DOUBLE", kDouble},
                                                       {"FLOAT64", kDouble},
                                                       {"DATE", kDate},
@@ -337,7 +339,7 @@ TEST(HighProgramTest, TypedNullOutputsNeedNoRowOrLiteralBindings) {
   auto param = std::make_shared<ParameterSlot>(0, Value());
   EXPECT_FALSE(
       LambProjectionStage::Match(0, CastExpressionExp(param, "INT64"), schema));
-  for (auto target : {"JSON", "INTERVAL", "DATETIME", "VECTOR", "BOOL"})
+  for (auto target : {"JSON", "INTERVAL", "DATETIME", "VECTOR"})
     EXPECT_FALSE(LambProjectionStage::Match(
         0, CastExpressionExp(ConstantValueExp(Value()), target), schema))
         << target;
@@ -2418,10 +2420,78 @@ TEST(HighProgramTest, PredicateBranchesKeepUnknownAndMaskCheckedErrors) {
     EXPECT_FALSE(stage->program.Valid());
   }
 
-  for (const auto& fallback : {one, CastExpressionExp(missing, "BOOL"),
-                               CastExpressionExp(missing, "INT64")})
+  CheckBuiltinStage(schema, input,
+                    FunctionCallExp("if", {positive, checked,
+                                           CastExpressionExp(missing, "BOOL")}),
+                    {5, 1, 0, 2}, {3});
+  for (const auto& fallback : {one, CastExpressionExp(missing, "INT64")})
     EXPECT_FALSE(LambProjectionStage::Match(
         0, FunctionCallExp("if", {positive, checked, fallback}), schema));
+}
+
+TEST(HighProgramTest, TextBoolCastsKeepPredicateAndMaskInvalidRows) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  const auto strict = CastExpressionExp(s, "BOOL");
+  const auto safe = CastExpressionExp(s, "BOOLEAN", true);
+  DataChunk input(schema);
+  for (auto v : {Value(" True\t"), Value("F"), Value("1"), Value("0"), Value(),
+                 Value("2"), Value(""), Value(std::string("t\0", 2)),
+                 Value(" fAlSe "), Value("T")})
+    input.Append(Row({v}));
+  const std::vector<uint32_t> all{5, 0, 9, 4, 2, 6, 7, 8, 1, 3, 5};
+
+  for (const auto& expr : {strict, safe}) {
+    const auto item = LambProjectionStage::Match(0, expr, schema);
+    ASSERT_TRUE(item);
+    EXPECT_TRUE(item->program.IsPredicate());
+  }
+  CheckBuiltinStage(schema, input, strict, {0, 9, 4, 2, 8, 1, 3, 0}, {5, 6, 7});
+  CheckBuiltinStage(schema, input, safe, all, {});
+  // The two conversions have the same input, result word and SAFE mode.
+  // Alternate them to exercise the code cache with different semantics.
+  const auto integer = CastExpressionExp(s, "INT64", true);
+  CheckBuiltinStage(schema, input, integer, all, {});
+  CheckBuiltinStage(schema, input, safe, all, {});
+  CheckBuiltinStage(schema, input, CastExpressionExp(strict, "BOOL", true),
+                    {1, 0, 4, 8, 9}, {5, 6, 7});
+  const auto valid = UnaryExpressionExp(safe, UnaryOperation::kIsNotNull);
+  CheckBuiltinStage(schema, input, FunctionCallExp("if", {valid, strict, safe}),
+                    all, {});
+  CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {strict}), all,
+                    {});
+}
+
+TEST(HighProgramTest, NumericBoolCastsKeepUnknownAndOperandFailures) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("n", ValueType::kNumeric)});
+  const auto i = ColumnValueExp("t.i");
+  const auto sum =
+      BinaryExpressionExp(i, BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  DataChunk input(schema);
+  input.Append(
+      Row({Value(0), Value(-0.0), Value::Numeric(Numeric128::Zero(3))}));
+  input.Append(Row({Value(-2), Value(std::numeric_limits<double>::quiet_NaN()),
+                    Value::Numeric(Numeric128::FromInt64(-1, 3))}));
+  input.Append(Row({Value(), Value(), Value()}));
+  input.Append(Row({Value(INT64_MAX), Value(0.125),
+                    Value::Numeric(Numeric128::FromInt64(2))}));
+
+  for (const auto& child : {i, ColumnValueExp("t.d"), ColumnValueExp("t.n"),
+                            ConstantValueExp(Value())}) {
+    const auto cast = CastExpressionExp(child, "BOOL");
+    const auto item = LambProjectionStage::Match(0, cast, schema);
+    ASSERT_TRUE(item);
+    EXPECT_TRUE(item->program.IsPredicate());
+    CheckBuiltinStage(schema, input,
+                      UnaryExpressionExp(cast, UnaryOperation::kNot),
+                      {2, 1, 0, 3, 1}, {});
+  }
+  const auto safe = CastExpressionExp(sum, "BOOLEAN", true);
+  CheckBuiltinStage(schema, input,
+                    UnaryExpressionExp(safe, UnaryOperation::kNot),
+                    {0, 2, 1, 0}, {3});
 }
 
 TEST(HighProgramTest, BooleanColumnArmsKeepTheirDomainAcrossRecovery) {
@@ -6002,7 +6072,7 @@ TEST(HighProgramTest, NumericCastStageReplaysOnlyUncaughtConversionErrors) {
                        CastExpressionExp(ConstantValueExp(Value()), "INT64")}),
       all, {});
   for (const auto* target :
-       {"UINT64", "INT32", "BOOL", "NUMERIC(2,3)", "DECIMAL(39,0)"})
+       {"UINT64", "INT32", "NUMERIC(2,3)", "DECIMAL(39,0)"})
     EXPECT_FALSE(
         LambProjectionStage::Match(0, CastExpressionExp(d, target), schema));
 }

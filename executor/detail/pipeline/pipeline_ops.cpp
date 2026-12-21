@@ -4463,7 +4463,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (inst.type == ValueType::kNumeric)
               return EvaluateLambNumeric(inst, input, Value());
             return TryCastValue(input,
-                                inst.type == ValueType::kDate    ? "DATE"
+                                inst.predicate_result            ? "BOOL"
+                                : inst.type == ValueType::kDate  ? "DATE"
                                 : inst.type == ValueType::kInt64 ? "INT64"
                                                                  : "FLOAT64",
                                 inst.type, inst.kind == kSafeCast);
@@ -4553,7 +4554,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               const auto lhs = view(left, left_id);
               if (LambScalar::IsCast(inst.kind)) {
                 auto parsed = TryCastScalarText(
-                    lhs, inst.type, NumericCastSpec::Decode(inst.rhs));
+                    lhs, inst.type, NumericCastSpec::Decode(inst.rhs),
+                    inst.predicate_result);
                 if (!parsed.HasValue() && inst.kind == kSafeCast &&
                     !MustAbortEvaluation(parsed.GetStatus()))
                   return Value();

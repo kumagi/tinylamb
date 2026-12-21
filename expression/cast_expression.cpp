@@ -1140,6 +1140,13 @@ SOV FinishSigned(SV upper, int64_t v) {
   return upper == "UINT64" ? Value(v).WithUnsigned() : Value(v);
 }
 
+SOV ParseBooleanText(SV text) {
+  const auto s = AsciiToLower(TrimWs(text));
+  if (s == "true" || s == "t" || s == "1") return Value(int64_t{1});
+  if (s == "false" || s == "f" || s == "0") return Value(int64_t{0});
+  return Inv("cannot cast string to bool: " + s);
+}
+
 SOV ParseIntegerText(SV text, SV upper) {
   const bool is_u64 = upper == "UINT64";
   const auto bad_val = [&](SV tok) {
@@ -1450,15 +1457,8 @@ SOV TryCastValueCore(const Value& val, const std::string& type_name,
                                            : !val.AsNumeric().IsZero());
         return Value(nz ? int64_t{1} : int64_t{0});
       }
-      if (val.type == VT::kVarChar) {
-        const std::string s = AsciiToLower(TrimWs(val.value.varchar_value));
-        if (s == "true" || s == "t" || s == "1" || s == "false" || s == "f" ||
-            s == "0") {
-          return Value((s == "true" || s == "t" || s == "1") ? int64_t{1}
-                                                             : int64_t{0});
-        }
-        return Inv("cannot cast string to bool: " + s);
-      }
+      if (val.type == VT::kVarChar)
+        return ParseBooleanText(val.value.varchar_value);
       if (val.type == VT::kDate) {
         return Inv("Invalid cast from DATE to BOOL");
       }
@@ -1604,7 +1604,9 @@ SOV CastToNumeric(const Value& val, NumericCastSpec spec) try {
   return StatusError(SC::kRuntimeError, e.what());
 }
 
-SOV TryCastScalarText(SV text, ValueType target, NumericCastSpec spec) try {
+SOV TryCastScalarText(SV text, ValueType target, NumericCastSpec spec,
+                      bool predicate) try {
+  if (predicate) return ParseBooleanText(text);
   if (target == VT::kNumeric) {
     ASSIGN_OR_RETURN(Numeric128, result,
                      Numeric128::Parse(text, spec.precision, spec.scale));
@@ -1617,7 +1619,8 @@ SOV TryCastScalarText(SV text, ValueType target, NumericCastSpec spec) try {
 } catch (const std::bad_alloc&) {
   return StatusError(
       SC::kMemoryLimitExceeded,
-      target == VT::kDate      ? "out of memory during cast to DATE"
+      predicate                ? "out of memory during cast to BOOL"
+      : target == VT::kDate    ? "out of memory during cast to DATE"
       : target == VT::kInt64   ? "out of memory during cast to INT64"
       : target == VT::kNumeric ? "out of memory during cast to NUMERIC"
                                : "out of memory during cast to FLOAT64");

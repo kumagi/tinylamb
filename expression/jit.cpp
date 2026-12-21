@@ -2413,13 +2413,18 @@ uint64_t FixedResult(ValueType expected, uint64_t* bits, LambStageArena* arena,
   }
 }
 
+// Text casts carry a type byte and a 16-bit decimal spec. Numeric
+// operations carry three type bytes. Both reserve bit 24 for BOOL.
+constexpr uint32_t kPredicateCast = 1U << 24;
+
 extern "C" uint64_t TinylambCastScalarText(const void* data, uint32_t literal,
                                            uint32_t target, uint64_t* bits,
                                            LambStageArena* arena) noexcept {
   const auto type = static_cast<ValueType>(target & 255);
   return FixedResult(type, bits, arena, [&] {
     return TryCastScalarText(StageTextView(data, literal), type,
-                             NumericCastSpec::Decode(target >> 8));
+                             NumericCastSpec::Decode((target >> 8) & 0xffff),
+                             target & kPredicateCast);
   });
 }
 
@@ -2467,8 +2472,9 @@ extern "C" uint64_t TinylambNumericOp(uint32_t tags, uint32_t signature,
   const auto op = tags >> 8;
   const auto first = static_cast<ValueType>(signature & 255);
   const auto second = static_cast<ValueType>((signature >> 8) & 255);
-  const auto result = static_cast<ValueType>(signature >> 16);
+  const auto result = static_cast<ValueType>((signature >> 16) & 255);
   LambScalar::Inst inst(kind, 0, LambScalar::IsCast(kind) ? op : 0, {}, result);
+  inst.predicate_result = signature & kPredicateCast;
   if (kind == kBinary) inst.op = static_cast<BinaryOperation>(op);
   if (kind == kUnary) inst.unary = static_cast<UnaryOperation>(op);
   if (kind == kCallBuiltin) {
@@ -2894,10 +2900,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                           : static_cast<uint32_t>(inst.op);
         const auto kind = inst.kind == kNullIf ? kBinary : inst.kind;
         const auto tags = static_cast<uint32_t>(kind) | (opcode << 8);
-        const auto signature = FixedSignature(
-            program.code[inst.lhs].type,
-            two_args ? program.code[inst.rhs].type : ValueType::kNull,
-            inst.kind == kNullIf ? ValueType::kInt64 : inst.type);
+        const auto signature =
+            FixedSignature(
+                program.code[inst.lhs].type,
+                two_args ? program.code[inst.rhs].type : ValueType::kNull,
+                inst.kind == kNullIf ? ValueType::kInt64 : inst.type) |
+            (inst.predicate_result ? kPredicateCast : 0U);
         auto* code = u.IfElse(
             call_active(BFalse(u), child_failed), "numeric_op",
             [&]() -> Val* {
@@ -3018,7 +3026,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       sig, callee,
                       {arg.bits, u.I32(raw_literal(inst.lhs)),
                        u.I32(static_cast<uint32_t>(inst.type) |
-                             (inst.rhs << 8)),
+                             (inst.rhs << 8) |
+                             (inst.predicate_result ? kPredicateCast : 0U)),
                        call_result, fn->getArg(6)});
                 },
                 [&] { return u.I64(0); });
@@ -3032,6 +3041,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             else
               failed = u.Or(failed, invalid);
             if (!masked) eager_error = u.Or(eager_error, failed);
+            break;
+          }
+          if (inst.predicate_result) {
+            // NaN is true. Both signs of floating zero are false.
+            auto* nonzero = arg.is_double
+                                ? u.b.CreateFCmpUNE(EmitLaneToF64(u, arg),
+                                                    llvm::ConstantFP::get(
+                                                        u.b.getDoubleTy(), 0.0))
+                                : u.Ne(arg.bits, u.I64(0));
+            value = {u.Z64(nonzero), arg.is_null};
             break;
           }
           if (source.type == ValueType::kDate ||
