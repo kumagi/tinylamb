@@ -2423,6 +2423,7 @@ struct OocGroupAggSink::ChildStages {
   bool has_numeric{};
   std::vector<Child> unique;
   std::optional<Child> dag;
+  StageProgram stage_program;
   std::vector<size_t> keys;
   std::vector<size_t> outputs;
   std::optional<JitInt64Kernels> kernel;
@@ -2513,14 +2514,19 @@ void OocGroupAggSink::BindReduction(
           return HasNumericStageInput(child.stage.program);
         });
   }
-  if (count && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+  if (count) {
     std::vector<const LambScalar*> programs;
+    std::vector<size_t> in_cols;
     std::vector<LambScalar::DecimalInput> decimals;
     std::vector<std::pair<size_t, size_t>> ranges;
     bool packed = false;
+    const bool want_jit = !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
     auto add_frame = [&](const LambProjectionStage::Item& item) {
       programs.push_back(&item.program);
-      if (stages->has_numeric) {
+      for (const size_t c : item.inputs)
+        if (std::ranges::find(in_cols, c) == in_cols.end())
+          in_cols.push_back(c);
+      if (want_jit && stages->has_numeric) {
         const size_t begin = decimals.size();
         packed |= AppendDeclaredStageDecimals(input_schema_, item, decimals);
         ranges.emplace_back(begin, decimals.size() - begin);
@@ -2530,15 +2536,19 @@ void OocGroupAggSink::BindReduction(
       add_frame(stages->dag->stage);
     else
       for (const auto& child : stages->unique) add_frame(child.stage);
-    std::vector<std::span<const LambScalar::DecimalInput>> frames;
-    if (packed) {
-      frames.reserve(ranges.size());
-      for (const auto& [begin, len] : ranges)
-        frames.emplace_back(decimals.data() + begin, len);
+    stages->stage_program = StageProgram::Build(nullptr, programs, in_cols);
+    if (want_jit) {
+      std::vector<std::span<const LambScalar::DecimalInput>> frames;
+      if (packed) {
+        frames.reserve(ranges.size());
+        for (const auto& [begin, len] : ranges)
+          frames.emplace_back(decimals.data() + begin, len);
+      }
+      stages->kernel = JitInt64Kernels::CompileStage(
+          programs, nullptr, {}, frames, &stages->stage_program);
+      if (stages->kernel && packed)
+        stages->kernel_decimals = std::move(decimals);
     }
-    stages->kernel =
-        JitInt64Kernels::CompileStage(programs, nullptr, {}, frames);
-    if (stages->kernel && packed) stages->kernel_decimals = std::move(decimals);
   }
   child_stages_ = std::move(stages);
 }
@@ -2754,8 +2764,8 @@ struct OocGroupAggSink::ChildBatch {
                       for (const auto& [begin, len] : decimal_ranges)
                         frames.emplace_back(decimals.data() + begin, len);
                     }
-                    return JitInt64Kernels::CompileStage(programs, nullptr, {},
-                                                         frames);
+                    return JitInt64Kernels::CompileStage(
+                        programs, nullptr, {}, frames, &stages.stage_program);
                   });
             }
           }

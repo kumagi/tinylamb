@@ -28,6 +28,7 @@
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_scalar.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/stage_program.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
@@ -250,6 +251,12 @@ struct LambProjectionStage {
   [[nodiscard]] size_t OutputSlot(size_t i) const {
     return result_slots.empty() ? items[i].output : result_slots[i];
   }
+  // Stage-level domain/op/barrier IR built for this map (or fused filter+map
+  // when filter_origin is set).
+  StageProgram stage_program{};
+  [[nodiscard]] StageProgram BuildStageProgram(
+      const Item* filter = nullptr,
+      std::span<const StageProgram::Passthrough> passthrough = {}) const;
   // A fusion candidate, identified before lowering can absorb a predicate.
   std::optional<LambOrigin> filter_origin{};
   // The guard and the bound call are the two operands of output zero.
@@ -337,12 +344,14 @@ inline bool AppendChunkStageDecimals(const DataChunk& input,
 // Its scalar operands have the same representation as a projection.
 struct LambFilterStage {
   std::shared_ptr<const LambProjectionStage::Item> predicate;
+  StageProgram stage_program{};
   [[nodiscard]] static std::optional<LambFilterStage> Match(
       const Expression& predicate, const Schema& input,
       LambLiteralFrame* literals = nullptr);
   bool operator==(const LambFilterStage& other) const {
-    return predicate == other.predicate ||
-           (predicate && other.predicate && *predicate == *other.predicate);
+    return stage_program == other.stage_program &&
+           (predicate == other.predicate ||
+            (predicate && other.predicate && *predicate == *other.predicate));
   }
 };
 

@@ -53,6 +53,7 @@
 #include "expression/repeated_text.hpp"
 #include "expression/replaced_text.hpp"
 #include "expression/reversed_text.hpp"
+#include "expression/stage_program.hpp"
 #include "expression/text_encoding.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
@@ -1292,7 +1293,8 @@ struct JitInt64Kernels::Impl {
                       span<const uint8_t> input_columns,
                       LambScalar::Columns columns = {},
                       LambScalar::DecimalInputs decimal_inputs = {},
-                      bool compile_on_miss = true);
+                      bool compile_on_miss = true,
+                      const StageProgram* stage = nullptr);
   vector<LambScalar::Dominance::Alias> aliases;
   StageFn stage{};
   PackedFn packed_selection{};
@@ -1408,7 +1410,8 @@ class CodegenBuilder {
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
                  span<const uint8_t> input_columns,
                  const LambScalar::Dominance& links,
-                 LambScalar::DecimalInputs decimal_inputs = {});
+                 LambScalar::DecimalInputs decimal_inputs,
+                 const StageProgram& stage_ir);
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -1464,23 +1467,29 @@ bool JitInt64Kernels::Available() noexcept {
 }
 OptK JitInt64Kernels::CompileSelection(
     const LambScalar& filter,
-    span<const LambScalar::DecimalInput> decimal_inputs) {
+    span<const LambScalar::DecimalInput> decimal_inputs,
+    const StageProgram* stage) {
   if (decimal_inputs.empty())
-    return CompileStage(span<const LambScalar* const>{}, &filter);
+    return CompileStage(span<const LambScalar* const>{}, &filter, {}, {},
+                        stage);
   const span<const LambScalar::DecimalInput> frames[] = {decimal_inputs};
-  return CompileStage(span<const LambScalar* const>{}, &filter, {}, frames);
+  return CompileStage(span<const LambScalar* const>{}, &filter, {}, frames,
+                      stage);
 }
 OptK JitInt64Kernels::CompileStage(const LambScalar& program,
                                    const LambScalar* filter,
-                                   LambScalar::DecimalInputs decimal_inputs) {
+                                   LambScalar::DecimalInputs decimal_inputs,
+                                   const StageProgram* stage) {
   const LambScalar* programs[] = {&program};
-  return CompileStage(programs, filter, {}, decimal_inputs);
+  return CompileStage(programs, filter, {}, decimal_inputs, stage);
 }
 OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
                                    const LambScalar* filter,
                                    LambScalar::Columns columns,
-                                   LambScalar::DecimalInputs decimal_inputs) {
-  return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs);
+                                   LambScalar::DecimalInputs decimal_inputs,
+                                   const StageProgram* stage) {
+  return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
+                       /*compile_on_miss=*/true, stage);
 }
 namespace {
 bool ValidatePackedSelection(const LambScalar& predicate,
@@ -1521,24 +1530,28 @@ OptK JitInt64Kernels::CompilePackedSelection(
 }
 OptK JitInt64Kernels::LookupSelection(
     const LambScalar& filter,
-    span<const LambScalar::DecimalInput> decimal_inputs) {
+    span<const LambScalar::DecimalInput> decimal_inputs,
+    const StageProgram* stage) {
   if (decimal_inputs.empty())
-    return LookupStage(span<const LambScalar* const>{}, &filter);
+    return LookupStage(span<const LambScalar* const>{}, &filter, {}, {}, stage);
   const span<const LambScalar::DecimalInput> frames[] = {decimal_inputs};
-  return LookupStage(span<const LambScalar* const>{}, &filter, {}, frames);
+  return LookupStage(span<const LambScalar* const>{}, &filter, {}, frames,
+                     stage);
 }
 OptK JitInt64Kernels::LookupStage(const LambScalar& program,
                                   const LambScalar* filter,
-                                  LambScalar::DecimalInputs decimal_inputs) {
+                                  LambScalar::DecimalInputs decimal_inputs,
+                                  const StageProgram* stage) {
   const LambScalar* programs[] = {&program};
-  return LookupStage(programs, filter, {}, decimal_inputs);
+  return LookupStage(programs, filter, {}, decimal_inputs, stage);
 }
 OptK JitInt64Kernels::LookupStage(span<const LambScalar* const> programs,
                                   const LambScalar* filter,
                                   LambScalar::Columns columns,
-                                  LambScalar::DecimalInputs decimal_inputs) {
+                                  LambScalar::DecimalInputs decimal_inputs,
+                                  const StageProgram* stage) {
   return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
-                       /*compile_on_miss=*/false);
+                       /*compile_on_miss=*/false, stage);
 }
 OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
                                             span<const JitPackedLayout> layouts,
@@ -1553,24 +1566,23 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const>,
                                     const LambScalar*,
                                     span<const JitPackedLayout>,
                                     span<const uint8_t>, LambScalar::Columns,
-                                    LambScalar::DecimalInputs, bool) {
+                                    LambScalar::DecimalInputs, bool,
+                                    const StageProgram*) {
   return std::nullopt;
 }
 #else
-OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
-                                    const LambScalar* filter,
-                                    span<const JitPackedLayout> layouts,
-                                    span<const uint8_t> input_columns,
-                                    LambScalar::Columns columns,
-                                    LambScalar::DecimalInputs decimal_inputs,
-                                    bool compile_on_miss) {
+OptK JitInt64Kernels::Impl::Compile(
+    span<const LambScalar* const> programs, const LambScalar* filter,
+    span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
+    LambScalar::Columns columns, LambScalar::DecimalInputs decimal_inputs,
+    bool compile_on_miss, const StageProgram* stage) {
   if ((!filter && programs.empty()) ||
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
     return std::nullopt;
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-  constexpr uint8_t kStageAbiVersion = 4;
+  constexpr uint8_t kStageAbiVersion = 5;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -1642,6 +1654,17 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     needs_arena |= program->NeedsArena();
     append(program);
   }
+  // StageProgram::kErrorBarrier is the single source of truth for whether
+  // EmitStage sinks SQL errors to a post-loop barrier (S6 / B.3).
+  StageProgram owned_stage;
+  const StageProgram* stage_ir = stage;
+  if (stage_ir != nullptr) {
+    if (!stage_ir->ValidFor(filter, programs)) return std::nullopt;
+  } else {
+    owned_stage = StageProgram::Build(filter, programs);
+    stage_ir = &owned_stage;
+  }
+  key.push_back(static_cast<char>(stage_ir->CanSinkErrors()));
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
       [&](size_t frame) -> span<const LambScalar::DecimalInput> {
@@ -1743,7 +1766,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
         constexpr auto sym = "tinylamb_scalar_stage";
         IrUnit unit(sym);
         CodegenBuilder(unit).EmitStage(programs, filter, layouts, input_columns,
-                                       links, decimal_inputs);
+                                       links, decimal_inputs, *stage_ir);
         auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
@@ -3686,16 +3709,13 @@ struct InnerArgBuilder {
   }
 };
 
-bool CanSinkStageErrors(const LambScalar* program) noexcept {
-  return !program || program->CanSinkErrors();
-}
-
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                span<const JitPackedLayout> layouts,
                                span<const uint8_t> input_columns,
                                const LambScalar::Dominance& links,
-                               LambScalar::DecimalInputs decimal_inputs) {
+                               LambScalar::DecimalInputs decimal_inputs,
+                               const StageProgram& stage_ir) {
   const bool packed = !layouts.empty();
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -4960,8 +4980,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                           programs, [](auto* p) { return p->NeedsArena(); })) &&
                      std::ranges::none_of(
                          programs, [](auto* p) { return p->BorrowsOutput(); });
-  const bool sink_errors = CanSinkStageErrors(filter) &&
-                           std::ranges::all_of(programs, CanSinkStageErrors);
+  const bool sink_errors = stage_ir.CanSinkErrors();
   auto emit_loop = [&](Val* optional_rows) {
     vector<Val*> inits;
     if (filter) inits.push_back(u.I64(0));

@@ -50,6 +50,7 @@
 #include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/stage_program.hpp"
 #include "expression/unary_expression.hpp"
 #include "gtest/gtest.h"
 #include "type/date.hpp"
@@ -10845,6 +10846,168 @@ TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
                 UINT64_MAX);
       EXPECT_GT(jit_detail::TotalJitOverlapViolationsForTest(), before);
     }
+  }
+}
+
+TEST(JitTest, B3StageProgramValidationExplainAndErrorBarrier) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  using BM = StageProgram::BarrierMode;
+
+  const LambScalar filter{
+      {{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, Op::kGreaterThan}}};
+  const LambScalar pure_proj{
+      {{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, Op::kAdd}}};
+  const LambScalar multi_proj{{{kInput, 0},
+                               {kFrameSlot, 0},
+                               {kBinary, 0, 1, Op::kAdd},
+                               {kBinary, 0, 1, Op::kSubtract}},
+                              {2, 3}};
+  const LambScalar arena_proj{{{kInput, 0, 0, {}, VT::kVarChar},
+                               {kCallBuiltin,
+                                0,
+                                0,
+                                {},
+                                VT::kVarChar,
+                                {},
+                                ScalarFunctionId::kUpper,
+                                1}}};
+  const LambScalar in_filter{
+      {{kInput, 0},
+       LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0, 0,
+                                     VT::kInt64),
+       {kInSet, 0, 0}}};
+
+  const size_t in_cols[] = {2, 5};
+  const size_t out_slots[] = {1, 3};
+  const StageProgram::Passthrough pass[] = {{0, 0}, {4, 2}};
+
+  // Filter, Map, Filter+Map, and Reduce-style multi-child stages.
+  const auto sp_filter =
+      StageProgram::Build(&filter, {}, std::span(in_cols, 1));
+  EXPECT_TRUE(sp_filter.ValidFor(&filter, {}));
+  EXPECT_TRUE(sp_filter.CanSinkErrors());
+  EXPECT_EQ(sp_filter.domains.size(), 2U);
+  EXPECT_EQ(sp_filter.domains[0].kind, DomainKind::kBase);
+  EXPECT_EQ(sp_filter.domains[1].kind, DomainKind::kSubset);
+  EXPECT_EQ(sp_filter.Explain(),
+            "stage(domains=2,scan=1,filter=1,barrier=post_loop,regime=strict)");
+
+  const LambScalar* multi_arr[] = {&multi_proj};
+  const auto sp_fm =
+      StageProgram::Build(&filter, multi_arr, in_cols, out_slots, pass);
+  EXPECT_TRUE(sp_fm.ValidFor(&filter, multi_arr));
+  EXPECT_TRUE(sp_fm.CanSinkErrors());
+  EXPECT_EQ(sp_fm.Explain(),
+            "stage(domains=2,scan=2,filter=1,project=2,pass=2,"
+            "barrier=post_loop,regime=strict)");
+
+  const LambScalar* arena_arr[] = {&arena_proj};
+  const auto sp_arena = StageProgram::Build(nullptr, arena_arr);
+  EXPECT_TRUE(sp_arena.ValidFor(nullptr, arena_arr));
+  EXPECT_FALSE(sp_arena.CanSinkErrors());
+  EXPECT_EQ(sp_arena.Explain(),
+            "stage(domains=1,scan=0,project=1,barrier=per_lane,regime=strict)");
+
+  const auto sp_in = StageProgram::Build(&in_filter, {});
+  EXPECT_TRUE(sp_in.ValidFor(&in_filter, {}));
+  EXPECT_FALSE(sp_in.CanSinkErrors());
+
+  // Structural & soundness rejections.
+  EXPECT_FALSE(StageProgram{}.Valid());
+  {
+    auto bad = sp_fm;
+    bad.ops.pop_back();  // missing kErrorBarrier
+    EXPECT_FALSE(bad.Valid());
+    EXPECT_FALSE(bad.CanSinkErrors());
+  }
+  {
+    auto bad = sp_fm;
+    bad.ops[0].aux = ReprFacts::kUnknownAliasSet;
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = sp_fm;
+    bad.passthrough[0].out_slot = 1;  // overlaps output_slots[0]
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = sp_fm;
+    bad.output_slots = {1};  // mismatches 2 roots
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = sp_fm;
+    std::swap(bad.ops[2], bad.ops[3]);  // kProject before kFilter
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = sp_fm;
+    bad.domains[0].kind = DomainKind::kSubset;
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    // Forged kPostLoop on an arena-allocating or kInSet stage fails closed.
+    auto forged = sp_arena;
+    forged.ops.back().aux = static_cast<uint32_t>(BM::kPostLoop);
+    EXPECT_TRUE(forged.Valid());
+    EXPECT_FALSE(forged.ValidFor(nullptr, arena_arr));
+    EXPECT_FALSE(
+        JitInt64Kernels::CompileStage(arena_proj, nullptr, {}, &forged));
+
+    auto forged_in = sp_in;
+    forged_in.ops.back().aux = static_cast<uint32_t>(BM::kPostLoop);
+    EXPECT_FALSE(forged_in.ValidFor(&in_filter, {}));
+    EXPECT_FALSE(JitInt64Kernels::CompileSelection(in_filter, {}, &forged_in));
+  }
+  {
+    // Mismatched filter/projection shape fails ValidFor.
+    EXPECT_FALSE(sp_filter.ValidFor(nullptr, multi_arr));
+    EXPECT_FALSE(sp_fm.ValidFor(nullptr, multi_arr));
+  }
+
+  if (!JitInt64Kernels::Available()) return;
+
+  // kErrorBarrier is the single source of truth for EmitStage error sinking:
+  // default kPostLoop shares the cache key with stage == nullptr and omits the
+  // per-lane `valid:` branch; downgrading to kPerLane uses a distinct cache key
+  // and emits the per-lane `valid:` exit.
+  const LambScalar* pure_arr[] = {&pure_proj};
+  const auto sp_post = StageProgram::Build(nullptr, pure_arr);
+  auto sp_lane = sp_post;
+  sp_lane.ops.back().aux = static_cast<uint32_t>(BM::kPerLane);
+  ASSERT_TRUE(sp_lane.ValidFor(nullptr, pure_arr));
+  EXPECT_FALSE(sp_lane.CanSinkErrors());
+
+  {
+    IrDumpCapture dump;
+    auto k_post =
+        JitInt64Kernels::CompileStage(pure_proj, nullptr, {}, &sp_post);
+    ASSERT_TRUE(k_post);
+    EXPECT_TRUE(JitInt64Kernels::LookupStage(pure_proj));
+    EXPECT_FALSE(
+        JitInt64Kernels::LookupStage(pure_proj, nullptr, {}, &sp_lane));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_EQ(pres[0].find("\nvalid:"), std::string::npos);
+  }
+  {
+    IrDumpCapture dump;
+    auto k_lane =
+        JitInt64Kernels::CompileStage(pure_proj, nullptr, {}, &sp_lane);
+    ASSERT_TRUE(k_lane);
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 1U);
+    EXPECT_NE(pres[0].find("\nvalid:"), std::string::npos);
+    const int64_t xs[] = {1, INT64_MAX};
+    const int64_t one = 1;
+    const LambScalar::Input in{xs, nullptr};
+    int64_t out[2]{};
+    uint8_t nulls[2]{};
+    ASSERT_EQ(k_lane->RunStage(&in, &one, nullptr, 1, out, nulls), 1U);
+    EXPECT_EQ(out[0], 2);
+    EXPECT_EQ(k_lane->RunStage(&in, &one, nullptr, 2, out, nulls), UINT64_MAX);
   }
 }
 

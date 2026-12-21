@@ -1,0 +1,290 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "expression/stage_program.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <string>
+#include <string_view>
+
+namespace tinylamb {
+namespace {
+
+[[nodiscard]] bool ValidRegime(ErrorRegime regime) noexcept {
+  switch (regime) {
+    case ErrorRegime::kStrict:
+    case ErrorRegime::kPermissiveConj:
+    case ErrorRegime::kSuppressed:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] std::string_view RegimeName(ErrorRegime regime) noexcept {
+  switch (regime) {
+    case ErrorRegime::kStrict:
+      return "strict";
+    case ErrorRegime::kPermissiveConj:
+      return "permissive_conj";
+    case ErrorRegime::kSuppressed:
+      return "suppressed";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] size_t RootCount(const LambScalar& program) noexcept {
+  return program.outputs.empty() ? 1U : program.outputs.size();
+}
+
+}  // namespace
+
+StageProgram StageProgram::Build(const LambScalar* filter,
+                                 std::span<const LambScalar* const> projections,
+                                 std::span<const size_t> in_cols,
+                                 std::span<const size_t> out_slots,
+                                 std::span<const Passthrough> pass,
+                                 ErrorRegime regime) {
+  StageProgram stage;
+  stage.domains.push_back(Domain{0, DomainKind::kBase, LambScalar::kRootMask});
+  stage.input_cols.assign(in_cols.begin(), in_cols.end());
+  stage.output_slots.assign(out_slots.begin(), out_slots.end());
+  stage.passthrough.assign(pass.begin(), pass.end());
+  stage.ops.reserve(in_cols.size() + (filter ? 1U : 0U) + projections.size() +
+                    1U);
+
+  for (size_t i = 0; i < in_cols.size(); ++i) {
+    stage.ops.push_back(Op{
+        .kind = OpKind::kScanCol,
+        .regime = regime,
+        .domain_in = 0,
+        .domain_out = 0,
+        .scalar_id = static_cast<uint32_t>(i),
+        .aux = kInputAliasSet,
+    });
+  }
+
+  uint32_t cur_domain = 0;
+  bool can_sink = true;
+  if (filter != nullptr) {
+    can_sink = can_sink && filter->CanSinkErrors();
+    const uint32_t next_domain = static_cast<uint32_t>(stage.domains.size());
+    stage.domains.push_back(
+        Domain{cur_domain, DomainKind::kSubset, LambScalar::kRootMask});
+    const uint32_t root_id =
+        filter->code.empty() ? 0U
+                             : static_cast<uint32_t>(filter->code.size() - 1U);
+    stage.ops.push_back(Op{
+        .kind = OpKind::kFilter,
+        .regime = regime,
+        .domain_in = cur_domain,
+        .domain_out = next_domain,
+        .scalar_id = 0,
+        .aux = root_id,
+    });
+    cur_domain = next_domain;
+  }
+
+  const uint32_t frame_base = filter != nullptr ? 1U : 0U;
+  for (size_t i = 0; i < projections.size(); ++i) {
+    const LambScalar* proj = projections[i];
+    const uint32_t roots =
+        proj != nullptr ? static_cast<uint32_t>(RootCount(*proj)) : 0U;
+    can_sink = can_sink && (proj != nullptr && proj->CanSinkErrors());
+    stage.ops.push_back(Op{
+        .kind = OpKind::kProject,
+        .regime = regime,
+        .domain_in = cur_domain,
+        .domain_out = cur_domain,
+        .scalar_id = frame_base + static_cast<uint32_t>(i),
+        .aux = roots,
+    });
+  }
+
+  const auto mode = can_sink ? BarrierMode::kPostLoop : BarrierMode::kPerLane;
+  stage.ops.push_back(Op{
+      .kind = OpKind::kErrorBarrier,
+      .regime = regime,
+      .domain_in = cur_domain,
+      .domain_out = cur_domain,
+      .scalar_id = 0,
+      .aux = static_cast<uint32_t>(mode),
+  });
+  return stage;
+}
+
+bool StageProgram::Valid() const noexcept {
+  if (domains.empty() || domains.size() > UINT32_MAX || ops.empty() ||
+      input_cols.size() > UINT32_MAX)
+    return false;
+  if (domains[0].parent != 0 || domains[0].kind != DomainKind::kBase ||
+      domains[0].mask_id != LambScalar::kRootMask)
+    return false;
+  for (size_t d = 1; d < domains.size(); ++d) {
+    if (domains[d].parent >= d || domains[d].kind != DomainKind::kSubset ||
+        domains[d].mask_id != LambScalar::kRootMask)
+      return false;
+  }
+
+  uint32_t cur_domain = 0;
+  uint32_t defined_domains = 1;
+  bool saw_filter = false;
+  bool saw_project = false;
+  bool saw_barrier = false;
+  size_t total_roots = 0;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    const Op& op = ops[i];
+    if (!ValidRegime(op.regime) || op.domain_in >= defined_domains ||
+        op.domain_out >= domains.size())
+      return false;
+    switch (op.kind) {
+      case OpKind::kScanCol:
+        if (saw_filter || saw_project || saw_barrier || op.domain_in != 0 ||
+            op.domain_out != 0 || op.scalar_id >= input_cols.size() ||
+            op.aux == ReprFacts::kUnknownAliasSet)
+          return false;
+        break;
+      case OpKind::kFilter:
+        if (saw_filter || saw_project || saw_barrier ||
+            op.domain_in != cur_domain || op.domain_out != defined_domains ||
+            domains[op.domain_out].parent != op.domain_in || op.scalar_id != 0)
+          return false;
+        cur_domain = op.domain_out;
+        ++defined_domains;
+        saw_filter = true;
+        break;
+      case OpKind::kProject:
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != cur_domain || op.aux == 0)
+          return false;
+        total_roots += op.aux;
+        saw_project = true;
+        break;
+      case OpKind::kErrorBarrier:
+        if (op.domain_in != cur_domain || op.domain_out != cur_domain ||
+            op.scalar_id != 0 ||
+            (op.aux != static_cast<uint32_t>(BarrierMode::kPerLane) &&
+             op.aux != static_cast<uint32_t>(BarrierMode::kPostLoop)))
+          return false;
+        saw_barrier = true;
+        break;
+      default:
+        return false;
+    }
+  }
+  if (!saw_barrier || ops.back().kind != OpKind::kErrorBarrier ||
+      defined_domains != domains.size())
+    return false;
+  if (!output_slots.empty() && output_slots.size() != total_roots) return false;
+  if (!output_slots.empty() || !passthrough.empty()) {
+    const size_t n = output_slots.size() + passthrough.size();
+    std::unique_ptr<size_t[]> slots(new (std::nothrow) size_t[n]);
+    if (!slots) return false;
+    size_t k = 0;
+    for (const size_t s : output_slots) slots[k++] = s;
+    for (const Passthrough& p : passthrough) slots[k++] = p.out_slot;
+    std::sort(slots.get(), slots.get() + n);
+    for (size_t i = 1; i < n; ++i)
+      if (slots[i] == slots[i - 1]) return false;
+  }
+  return true;
+}
+
+bool StageProgram::ValidFor(
+    const LambScalar* filter,
+    std::span<const LambScalar* const> projections) const noexcept {
+  if (!Valid()) return false;
+  if (filter != nullptr &&
+      (!filter->Valid() || !filter->IsPredicate() || !filter->outputs.empty()))
+    return false;
+  for (const LambScalar* proj : projections) {
+    if (proj == nullptr || !proj->Valid() ||
+        (!proj->outputs.empty() && projections.size() != 1U))
+      return false;
+  }
+
+  const uint32_t frame_base = filter != nullptr ? 1U : 0U;
+  bool saw_filter = false;
+  size_t proj_idx = 0;
+  for (const Op& op : ops) {
+    if (op.kind == OpKind::kFilter) {
+      if (filter == nullptr || op.aux != filter->code.size() - 1U) return false;
+      saw_filter = true;
+    } else if (op.kind == OpKind::kProject) {
+      if (proj_idx >= projections.size() ||
+          op.scalar_id != frame_base + static_cast<uint32_t>(proj_idx) ||
+          op.aux != RootCount(*projections[proj_idx]))
+        return false;
+      ++proj_idx;
+    }
+  }
+  if (saw_filter != (filter != nullptr) || proj_idx != projections.size())
+    return false;
+
+  if (CanSinkErrors()) {
+    if (filter != nullptr && !filter->CanSinkErrors()) return false;
+    for (const LambScalar* proj : projections)
+      if (!proj->CanSinkErrors()) return false;
+  }
+  return true;
+}
+
+bool StageProgram::CanSinkErrors() const noexcept {
+  bool saw_barrier = false;
+  for (const Op& op : ops) {
+    if (op.kind != OpKind::kErrorBarrier) continue;
+    saw_barrier = true;
+    if (op.aux != static_cast<uint32_t>(BarrierMode::kPostLoop)) return false;
+  }
+  return saw_barrier;
+}
+
+std::string StageProgram::Explain() const {
+  size_t scans = 0;
+  size_t filters = 0;
+  size_t projects = 0;
+  size_t roots = 0;
+  ErrorRegime regime = ErrorRegime::kStrict;
+  for (const Op& op : ops) {
+    switch (op.kind) {
+      case OpKind::kScanCol:
+        ++scans;
+        break;
+      case OpKind::kFilter:
+        ++filters;
+        break;
+      case OpKind::kProject:
+        ++projects;
+        roots += op.aux;
+        break;
+      case OpKind::kErrorBarrier:
+        regime = op.regime;
+        break;
+    }
+  }
+  std::string out = "stage(domains=";
+  out += std::to_string(domains.size());
+  out += ",scan=";
+  out += std::to_string(scans);
+  if (filters > 0) {
+    out += ",filter=";
+    out += std::to_string(filters);
+  }
+  if (projects > 0) {
+    out += ",project=";
+    out += std::to_string(roots);
+  }
+  if (!passthrough.empty()) {
+    out += ",pass=";
+    out += std::to_string(passthrough.size());
+  }
+  out += ",barrier=";
+  out += CanSinkErrors() ? "post_loop" : "per_lane";
+  out += ",regime=";
+  out += RegimeName(regime);
+  out += ')';
+  return out;
+}
+
+}  // namespace tinylamb

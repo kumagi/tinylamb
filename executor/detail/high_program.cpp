@@ -48,9 +48,33 @@ std::optional<LambFilterStage> LambFilterStage::Match(
   auto item =
       LambProjectionStage::Match(std::nullopt, predicate, input, &bound);
   if (!item) return {};
+  StageProgram sp = StageProgram::Build(&item->program, {}, item->inputs);
   if (literals) *literals = std::move(bound);
   return LambFilterStage{
-      std::make_shared<const LambProjectionStage::Item>(std::move(*item))};
+      std::make_shared<const LambProjectionStage::Item>(std::move(*item)),
+      std::move(sp)};
+}
+
+StageProgram LambProjectionStage::BuildStageProgram(
+    const Item* filter,
+    std::span<const StageProgram::Passthrough> passthrough) const {
+  std::vector<const LambScalar*> programs;
+  programs.reserve(items.size());
+  std::vector<size_t> in_cols;
+  auto add_cols = [&](std::span<const size_t> cols) {
+    for (const size_t c : cols)
+      if (std::ranges::find(in_cols, c) == in_cols.end()) in_cols.push_back(c);
+  };
+  if (filter) add_cols(filter->inputs);
+  for (const auto& it : items) {
+    programs.push_back(&it.program);
+    add_cols(it.inputs);
+  }
+  std::vector<size_t> out_slots;
+  out_slots.reserve(OutputCount());
+  for (size_t i = 0; i < OutputCount(); ++i) out_slots.push_back(OutputSlot(i));
+  return StageProgram::Build(filter ? &filter->program : nullptr, programs,
+                             in_cols, out_slots, passthrough);
 }
 
 namespace {
@@ -1160,11 +1184,13 @@ LambProjectionStage MatchProjection(std::span<const NamedExpression> columns,
       stage.items.push_back(std::move(dag->stage));
       for (const auto& binding : bindings)
         stage.result_slots.push_back(binding.stage.output);
+      stage.stage_program = stage.BuildStageProgram();
       return stage;
     }
   }
   for (auto& binding : bindings)
     stage.items.push_back(std::move(binding.stage));
+  if (!stage.items.empty()) stage.stage_program = stage.BuildStageProgram();
   return stage;
 }
 
@@ -1509,15 +1535,24 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(item.program.extra_operands.capacity(), sizeof(uint32_t));
       add(item.program.imm_words.capacity(), sizeof(int64_t));
     };
+    auto account_stage_program = [&](const StageProgram& sp) {
+      add(sp.domains.capacity(), sizeof(StageProgram::Domain));
+      add(sp.ops.capacity(), sizeof(StageProgram::Op));
+      add(sp.input_cols.capacity(), sizeof(size_t));
+      add(sp.output_slots.capacity(), sizeof(size_t));
+      add(sp.passthrough.capacity(), sizeof(StageProgram::Passthrough));
+    };
     if (auto f = n.FilterStage(); f && f->predicate) {
       add(1, sizeof(LambProjectionStage::Item));
       account_scalar(*f->predicate);
+      account_stage_program(f->stage_program);
     }
     if (auto map = n.ProjectionStage()) {
       add(1, sizeof(LambProjectionStage));
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
       add(map->result_slots.capacity(), sizeof(size_t));
       for (const auto& item : map->items) account_scalar(item);
+      account_stage_program(map->stage_program);
     }
     if (const auto* w = n.Window(); w && w->spec) {
       add(1, sizeof(LambWindow::Spec));
@@ -2272,6 +2307,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       if (auto filter = n.FilterStage()) {
         if (n.op != HighOp::kFilter || n.predicate_enforced ||
             !filter->predicate ||
+            !filter->stage_program.ValidFor(&filter->predicate->program, {}) ||
             !std::ranges::all_of(filter->predicate->inputs, reads) ||
             filter != LambFilterStage::Match(n.predicate, input))
           return invalid("filter stage does not match input");
@@ -2297,6 +2333,18 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (map->items != expected.items ||
             map->result_slots != expected.result_slots)
           return invalid("projection stage does not match output");
+        if (!map->items.empty()) {
+          std::vector<const LambScalar*> projs;
+          projs.reserve(map->items.size());
+          for (const auto& item : map->items) projs.push_back(&item.program);
+          const LambScalar* fp = map->filter_origin
+                                     ? &code[n.inputs.front().producer]
+                                            .FilterStage()
+                                            ->predicate->program
+                                     : nullptr;
+          if (!map->stage_program.ValidFor(fp, projs))
+            return invalid("invalid projection stage program");
+        }
         for (const auto& item : map->items)
           if (!std::ranges::all_of(item.inputs, reads))
             return invalid("projection input is not live");
@@ -3790,10 +3838,29 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         // proved single-use selection can remain fused after rebinding.
         const bool single = edit ? edit->Users(src).size() == 1
                                  : prior && prior->filter_origin.has_value();
+        const LambProjectionStage::Item* fused_filter = nullptr;
         if (CoversProjection(*stage, node, schema) && !node.shared_cte &&
             !filter.shared_cte && single && filter.FilterStage() &&
-            filter.regions.empty() && node.regions.empty())
+            filter.regions.empty() && node.regions.empty()) {
           stage->filter_origin = filter.origin;
+          fused_filter = filter.FilterStage()->predicate.get();
+        }
+        std::vector<StageProgram::Passthrough> passthrough;
+        size_t next_out = 0;
+        for (size_t c = 0; c < node.columns.size(); ++c) {
+          if (!node.RetainMapOutput(c, schema)) continue;
+          if (next_out < stage->OutputCount() &&
+              stage->OutputSlot(next_out) == c) {
+            ++next_out;
+            continue;
+          }
+          if (auto slot = high_detail::ResolveColumnExprOffset(
+                  schema, node.columns[c].expression)) {
+            passthrough.push_back({*slot, c});
+          }
+        }
+        stage->stage_program =
+            stage->BuildStageProgram(fused_filter, passthrough);
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
       }
     }
@@ -5499,8 +5566,19 @@ std::string HighProgram::Explain() const {
       }
       if (!reduce->key_stages.empty())
         out << " lamb_agg_key_candidates=" << reduce->key_stages.size();
-      if (!reduce->child_stages.empty())
+      if (!reduce->child_stages.empty()) {
         out << " lamb_agg_exprs=" << reduce->child_stages.size();
+        std::vector<const LambScalar*> projs;
+        std::vector<size_t> in_cols;
+        projs.reserve(reduce->child_stages.size());
+        for (const auto& cs : reduce->child_stages) {
+          projs.push_back(&cs.program);
+          for (const size_t c : cs.inputs)
+            if (std::ranges::find(in_cols, c) == in_cols.end())
+              in_cols.push_back(c);
+        }
+        out << " " << StageProgram::Build(nullptr, projs, in_cols).Explain();
+      }
       for (const auto& t : reduce->transitions)
         out << " state=%" << t.state.producer << "." << t.state.result;
     }
@@ -5571,6 +5649,11 @@ std::string HighProgram::Explain() const {
     if (n.FilterStage() ||
         (n.ProjectionStage() && !n.ProjectionStage()->items.empty()))
       out << (floating ? " guard=flat_numeric" : " guard=flat_i64");
+    if (auto filter = n.FilterStage();
+        filter && !filter->stage_program.ops.empty())
+      out << " " << filter->stage_program.Explain();
+    if (auto map = n.ProjectionStage(); map && !map->stage_program.ops.empty())
+      out << " " << map->stage_program.Explain();
     if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
     if (n.Command()) {
       out << " " << StatementTypeName(n.Command()->opcode);

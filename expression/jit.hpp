@@ -26,6 +26,7 @@ class LambStageArena;
 class ExactF64Sum;
 class DataChunk;
 class Schema;
+struct StageProgram;
 
 // Physical column encoding consumed directly in-register by
 // `JitBranchlessProgram` without flat int64 materialization.
@@ -135,34 +136,40 @@ class JitInt64Kernels {
   // An all-NULL kNumeric column may pass values == nullptr with a set bitmap.
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter,
-      std::span<const LambScalar::DecimalInput> decimal_inputs = {});
+      std::span<const LambScalar::DecimalInput> decimal_inputs = {},
+      const StageProgram* stage = nullptr);
   // Map each signed INT64 or DATE input occurrence to one physical column.
   static std::optional<JitInt64Kernels> CompilePackedSelection(
       const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
       std::span<const uint8_t> input_columns);
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr,
-      LambScalar::DecimalInputs decimal_inputs = {});
+      LambScalar::DecimalInputs decimal_inputs = {},
+      const StageProgram* stage = nullptr);
   static std::optional<JitInt64Kernels> CompileStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
-      LambScalar::DecimalInputs decimal_inputs = {});
+      LambScalar::DecimalInputs decimal_inputs = {},
+      const StageProgram* stage = nullptr);
   // Non-compiling, non-blocking cache-hit lookups (R4b). Return a pinned
   // handle and refresh LRU only if a matching kernel is already resident;
   // never start or wait on LLVM compilation.
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupSelection(
       const LambScalar& filter,
-      std::span<const LambScalar::DecimalInput> decimal_inputs = {});
+      std::span<const LambScalar::DecimalInput> decimal_inputs = {},
+      const StageProgram* stage = nullptr);
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupPackedSelection(
       const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
       std::span<const uint8_t> input_columns);
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
       const LambScalar& program, const LambScalar* filter = nullptr,
-      LambScalar::DecimalInputs decimal_inputs = {});
+      LambScalar::DecimalInputs decimal_inputs = {},
+      const StageProgram* stage = nullptr);
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupStage(
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
-      LambScalar::DecimalInputs decimal_inputs = {});
+      LambScalar::DecimalInputs decimal_inputs = {},
+      const StageProgram* stage = nullptr);
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.

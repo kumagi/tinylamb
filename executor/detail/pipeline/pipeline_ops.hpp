@@ -238,7 +238,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                                const LambProjectionStage::Bound& filter,
                                LambSelectionKernel& binding, size_t threshold,
                                std::vector<uint32_t>& rows,
-                               bool require_names = true);
+                               bool require_names = true,
+                               const StageProgram* stage_program = nullptr);
 
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
@@ -638,6 +639,7 @@ class FilterOp final : public PipelineOperator {
   friend class ProjectOp;
   struct SharedCompiledFilter {
     std::optional<LambProjectionStage::Bound> stage;
+    StageProgram stage_program;
     // The prototype and all its workers belong to one graph activation.
     mutable LambSelectionKernel flat;
     std::optional<Estimate> estimate;
@@ -729,6 +731,7 @@ class ProjectOp final : public PipelineOperator {
       uint32_t id;
     };
     std::optional<LambProjectionStage::Bound> dag;
+    StageProgram stage_program;
     using Output = std::variant<size_t, Root, LambProjectionStage::Bound,
                                 BatchExpression::Bytecode>;
     std::vector<Output> outputs;

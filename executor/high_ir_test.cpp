@@ -15870,5 +15870,86 @@ TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
   EXPECT_EQ(ov[3][0], 1);
   EXPECT_EQ(ov[3][1], 0);
 }
+
+TEST(HighProgramTest, B3StageProgramWiredAcrossFilterMapAndReduce) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const auto values = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{3}),
+                                    Value(std::string("hi"))})});
+  const auto pred = BinaryExpressionExp(ColumnValueExp("t.a"), Op::kGreaterThan,
+                                        ConstantValueExp(Value(int64_t{0})));
+  const auto filter =
+      std::make_shared<SelectionPlan>(values, pred, values->GetStats());
+  const std::vector<NamedExpression> outs{
+      {"b", ColumnValueExp("t.b")},
+      {"sum", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kAdd,
+                                  ConstantValueExp(Value(int64_t{1})))},
+      {"diff", BinaryExpressionExp(ColumnValueExp("t.a"), Op::kSubtract,
+                                   ConstantValueExp(Value(int64_t{1})))}};
+  const auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto explain = high.Explain();
+  EXPECT_NE(
+      explain.find(
+          "stage(domains=2,scan=1,filter=1,barrier=post_loop,regime=strict)"),
+      std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("stage(domains=2,scan=1,filter=1,project=2,pass=1,"
+                         "barrier=post_loop,regime=strict)"),
+            std::string::npos)
+      << explain;
+
+  const auto map_stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(map_stage && map_stage->filter_origin);
+  ProjectOp project(outs, schema, {}, map_stage);
+  std::ostringstream pex;
+  project.DumpExplain(pex, 0);
+  EXPECT_NE(pex.str().find("stage(domains=1,scan=1,project=2,pass=1,"
+                           "barrier=post_loop,regime=strict)"),
+            std::string::npos)
+      << pex.str();
+
+  // Reduce child expression stages emit their StageProgram summary too.
+  const auto agg_plan = std::make_shared<HashAggregatePlan>(
+      values, AggregatePayload{
+                  .group_keys = {NamedExpression("b", ColumnValueExp("t.b"))},
+                  .aggregates = {NamedExpression(
+                      "total", AggregateExpressionExp(
+                                   AggregationType::kSum,
+                                   BinaryExpressionExp(
+                                       ColumnValueExp("t.a"), Op::kAdd,
+                                       ConstantValueExp(Value(int64_t{1})))))},
+                  .estimated_groups = 1.0});
+  const auto agg_high = ImportHigh(agg_plan);
+  ASSERT_SUCCESS(agg_high.GetStatus());
+  EXPECT_NE(agg_high.Explain().find(
+                "lamb_agg_exprs=1 "
+                "stage(domains=1,scan=1,project=1,barrier=post_loop,"
+                "regime=strict)"),
+            std::string::npos)
+      << agg_high.Explain();
+
+  // VerifyLamb rejects a forged kPostLoop barrier on an arena-using map.
+  const std::vector<NamedExpression> upper_outs{
+      {"u", FunctionCallExp("upper", {ColumnValueExp("t.s")})}};
+  const auto upper_high =
+      ImportHigh(std::make_shared<ProjectionPlan>(values, upper_outs));
+  ASSERT_SUCCESS(upper_high.GetStatus());
+  EXPECT_NE(upper_high.Explain().find("barrier=per_lane"), std::string::npos)
+      << upper_high.Explain();
+  std::vector<LambOp> tampered(upper_high.Instructions().begin(),
+                               upper_high.Instructions().end());
+  auto forged =
+      std::make_shared<LambProjectionStage>(*tampered.back().ProjectionStage());
+  forged->stage_program.ops.back().aux =
+      static_cast<uint32_t>(StageProgram::BarrierMode::kPostLoop);
+  tampered.back().attrs =
+      LambStage{tampered.back().inputs.front().Rows(), std::move(forged)};
+  EXPECT_FALSE(VerifyLamb(tampered, upper_high.Output()).ok());
+}
 }  // namespace
 }  // namespace tinylamb

@@ -610,6 +610,7 @@ tinylamb_add_layer(tinylamb_expression
         expression/bytecode.cpp
         expression/exact_sum.cpp
         expression/jit.cpp
+        expression/stage_program.cpp
         expression/column_value.cpp
         expression/expression.cpp
         expression/named_expression.cpp

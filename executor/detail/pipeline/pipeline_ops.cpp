@@ -4719,6 +4719,7 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
         LambFilterStage::Match(predicate_, input_schema_, &literals) == stage) {
       compiled->stage.emplace(*stage->predicate, std::move(literals),
                               std::nullopt);
+      compiled->stage_program = stage->stage_program;
       compiled->threshold = JitDefaultThresholdRows();
     }
   }
@@ -5621,8 +5622,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                                const Schema& schema,
                                const LambProjectionStage::Bound& filter,
                                LambSelectionKernel& binding, size_t threshold,
-                               std::vector<uint32_t>& rows,
-                               bool require_names) {
+                               std::vector<uint32_t>& rows, bool require_names,
+                               const StageProgram* stage_program) {
   rows.clear();
   const size_t n = input.Size();
   if (n > UINT32_MAX || input.ColumnCount() != schema.ColumnCount() ||
@@ -5652,10 +5653,12 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
       kernel = BindSelectionKernel(
           binding, n, threshold,
           [&] {
-            return JitInt64Kernels::LookupSelection(filter.stage.program);
+            return JitInt64Kernels::LookupSelection(filter.stage.program, {},
+                                                    stage_program);
           },
           [&] {
-            return JitInt64Kernels::CompileSelection(filter.stage.program);
+            return JitInt64Kernels::CompileSelection(filter.stage.program, {},
+                                                     stage_program);
           });
     } else if (threshold != SIZE_MAX) {
       std::call_once(binding.init_decimal, [&] {
@@ -5666,11 +5669,11 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
             binding.rows, *slot, n, threshold,
             [&] {
               return JitInt64Kernels::LookupSelection(filter.stage.program,
-                                                      decimals);
+                                                      decimals, stage_program);
             },
             [&] {
               return JitInt64Kernels::CompileSelection(filter.stage.program,
-                                                       decimals);
+                                                       decimals, stage_program);
             });
       }
     }
@@ -6090,8 +6093,11 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       filter->fused_lookup_decimals_ = flat_decimals;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
         auto cached = bind([&](const auto& programs, const auto& columns) {
+          const auto fused_sp =
+              StageProgram::Build(&stage->stage.program, programs);
           return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
-                                              columns, decimal_frames);
+                                              columns, decimal_frames,
+                                              &fused_sp);
         });
         if (cached) {
           filter->fused_ = std::move(cached);
@@ -6186,9 +6192,18 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   }
   auto compile = [&] {
     return bind([&](const auto& programs, const auto& columns) {
-      return JitInt64Kernels::CompileStage(
-          programs, stage ? &stage->stage.program : nullptr, columns,
-          decimal_frames);
+      if (stage) {
+        const auto fused_sp =
+            StageProgram::Build(&stage->stage.program, programs);
+        return JitInt64Kernels::CompileStage(programs, &stage->stage.program,
+                                             columns, decimal_frames,
+                                             &fused_sp);
+      }
+      const StageProgram* sp = projection.stage_program.ops.empty()
+                                   ? nullptr
+                                   : &projection.stage_program;
+      return JitInt64Kernels::CompileStage(programs, nullptr, columns,
+                                           decimal_frames, sp);
     });
   };
   std::array<uint32_t, kDefaultVectorSize> logical, physical;
@@ -6332,9 +6347,12 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
 Status FilterOp::EvaluateSelection(PipelineContext* ctx,
                                    const DataChunk& input) {
   const auto& filter = *compiled_->stage;
+  const StageProgram* sp = compiled_->stage_program.ops.empty()
+                               ? nullptr
+                               : &compiled_->stage_program;
   const auto selected =
       SelectStageRows(ctx, input, input_schema_, filter, compiled_->flat,
-                      compiled_->threshold, selection_vector_);
+                      compiled_->threshold, selection_vector_, true, sp);
   if (selected.HasValue()) {
     if (selected.Value())
       compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
@@ -6602,6 +6620,33 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             if (std::holds_alternative<LambProjectionStage::Bound>(output))
               output = SharedCompiledProject::Root{roots[next++]};
         }
+        std::vector<const LambScalar*> projs;
+        std::vector<size_t> in_cols;
+        std::vector<size_t> out_slots;
+        std::vector<StageProgram::Passthrough> pass;
+        auto add_cols = [&](std::span<const size_t> cols) {
+          for (const size_t c : cols)
+            if (std::ranges::find(in_cols, c) == in_cols.end())
+              in_cols.push_back(c);
+        };
+        if (compiled->dag) {
+          projs.push_back(&compiled->dag->stage.program);
+          add_cols(compiled->dag->stage.inputs);
+        }
+        for (size_t i = 0; i < outputs.size(); ++i) {
+          if (const auto* col = std::get_if<size_t>(&outputs[i])) {
+            pass.push_back({*col, i});
+          } else {
+            out_slots.push_back(i);
+            if (const auto* b =
+                    std::get_if<LambProjectionStage::Bound>(&outputs[i])) {
+              projs.push_back(&b->stage.program);
+              add_cols(b->stage.inputs);
+            }
+          }
+        }
+        compiled->stage_program =
+            StageProgram::Build(nullptr, projs, in_cols, out_slots, pass);
       }
       if (!compiled->wide)
         for (auto& output : outputs)
@@ -6868,6 +6913,8 @@ void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
     out << pad << "lamb_scalar_dag outputs=" << program.outputs.size()
         << " inputs=" << compiled_->dag->stage.inputs.size()
         << " instructions=" << program.code.size() << "\n";
+    if (!compiled_->stage_program.ops.empty())
+      out << pad << "  " << compiled_->stage_program.Explain() << "\n";
     std::vector<size_t> uses(program.code.size());
     for (const auto& inst : program.code)
       if (inst.kind == LambScalar::Kind::kBinary) {
