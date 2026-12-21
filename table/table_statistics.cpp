@@ -149,8 +149,9 @@ class StatsMemoryTracker {
       return true;
     }
     const size_t diff = needed_bytes - reserved_;
+    const size_t max_delta = std::numeric_limits<size_t>::max() - reserved_;
     const size_t batched =
-        diff > std::numeric_limits<size_t>::max() - kStatsMemoryBatchBytes
+        diff > max_delta - std::min(max_delta, kStatsMemoryBatchBytes)
             ? diff
             : ((diff + kStatsMemoryBatchBytes - 1) / kStatsMemoryBatchBytes) *
                   kStatsMemoryBatchBytes;
@@ -512,17 +513,29 @@ bool SameValue(const Value& left, const Value& right) {
   return left.type == right.type && left == right;
 }
 
-size_t ScaleCount(size_t count, double multiplier) {
-  if (count == 0 || multiplier <= 0) {
+size_t SafeRoundToSize(long double x) noexcept {
+  if (!(x > 0.0L)) {
     return 0;
   }
-  const long double scaled = static_cast<long double>(count) * multiplier;
-  if (scaled >= static_cast<long double>(std::numeric_limits<size_t>::max()) ||
-      scaled >=
-          static_cast<long double>(std::numeric_limits<long long>::max())) {
+  if (!std::isfinite(x)) {
     return std::numeric_limits<size_t>::max();
   }
-  return static_cast<size_t>(std::llround(scaled));
+  // 2^63 - 1024 is exact in IEEE-754 binary64 and strictly below LLONG_MAX.
+  constexpr long double kLlroundLimit = 9223372036854774784.0L;
+  if (x >= kLlroundLimit) {
+    constexpr long double kSizeLimit = sizeof(size_t) >= 8 ? 0x1p64L : 0x1p32L;
+    const long double r = std::round(x);
+    return r >= kSizeLimit ? std::numeric_limits<size_t>::max()
+                           : static_cast<size_t>(r);
+  }
+  return static_cast<size_t>(std::llround(x));
+}
+
+size_t ScaleCount(size_t count, double multiplier) {
+  if (count == 0 || !(multiplier > 0.0)) {
+    return 0;
+  }
+  return SafeRoundToSize(static_cast<long double>(count) * multiplier);
 }
 
 class ColumnCollector {
@@ -639,6 +652,9 @@ class ColumnCollector {
       other.rng_ = rng_;
       other.is_vector_ = is_vector_ || other.is_vector_;
       other.sketch_disabled_ = sketch_disabled_ || other.sketch_disabled_;
+      if (other.sketch_disabled_) {
+        other.sketch_.reset();
+      }
       other.order_ambiguous_ = order_ambiguous_ || other.order_ambiguous_;
       other.any_truncated_ = any_truncated_ || other.any_truncated_;
       other.any_omitted_ = any_omitted_ || other.any_omitted_;
@@ -786,9 +802,8 @@ class ColumnCollector {
       const double gee =
           Dbl(observed) +
           (std::sqrt(pop_scale) - 1.0) * Dbl(std::min(singletons, observed));
-      const size_t est = std::isfinite(gee) && gee > 0.0
-                             ? static_cast<size_t>(std::llround(gee))
-                             : observed;
+      const size_t est =
+          std::isfinite(gee) && gee > 0.0 ? SafeRoundToSize(gee) : observed;
       result.distinct_count =
           std::clamp(est, std::min(observed, result.non_null_count),
                      result.non_null_count);
@@ -1106,7 +1121,7 @@ class ColumnCollector {
         b.repeat_count = b.count;
       } else if (ndv_scale > 1.0 && b.distinct > 0 && !is_exact_singleton) {
         const size_t scaled =
-            static_cast<size_t>(std::llround(Dbl(b.distinct) * ndv_scale));
+            SafeRoundToSize(static_cast<long double>(b.distinct) * ndv_scale);
         b.distinct = std::clamp<size_t>(scaled, b.distinct,
                                         std::max<size_t>(b.distinct, b.count));
       }
@@ -1627,6 +1642,12 @@ bool IsUnsignedIntColumn(const ColumnStats& stats) noexcept {
   return false;
 }
 
+bool IsUnsignedColumn(const Schema& schema, size_t col,
+                      const ColumnStats& stats) noexcept {
+  return (col < schema.ColumnCount() && schema.GetColumn(col).IsUnsigned()) ||
+         IsUnsignedIntColumn(stats);
+}
+
 bool IsRelationalOp(BinaryOperation op) noexcept {
   switch (op) {
     case BinaryOperation::kEquals:
@@ -1642,7 +1663,7 @@ bool IsRelationalOp(BinaryOperation op) noexcept {
 }
 
 struct CoercedBound {
-  enum class Kind : uint8_t { kValue, kAlwaysFalse, kAllNonNull };
+  enum class Kind : uint8_t { kValue, kAlwaysFalse, kAllNonNull, kUnknown };
   Kind kind{Kind::kAlwaysFalse};
   BinaryOperation op{BinaryOperation::kEquals};
   Value value{};
@@ -1740,12 +1761,24 @@ CoercedBound CoerceBound(const Value& raw, ValueType type, bool is_unsigned,
                         .op = op,
                         .value = Value(raw.value.int_value)};
   }
+  if (type == ValueType::kNumeric && raw.type == ValueType::kDouble) {
+    // Numeric128 holds strictly less than 10^38 in magnitude at every scale.
+    // In IEEE-754 binary64, 1e38 rounds just below 10^38 (so ±1e38 itself fits
+    // at scale 0), while every double strictly beyond ±1e38 exceeds 10^38.
+    const double d = raw.value.double_value;
+    if (d < -1e38) {
+      return below_min();
+    }
+    if (d > 1e38) {
+      return above_max();
+    }
+  }
   if (auto coerced = CoerceValue(raw, type); coerced.has_value()) {
     return CoercedBound{.kind = CoercedBound::Kind::kValue,
                         .op = op,
                         .value = std::move(*coerced)};
   }
-  return CoercedBound{.kind = CoercedBound::Kind::kAlwaysFalse};
+  return CoercedBound{.kind = CoercedBound::Kind::kUnknown};
 }
 
 struct LikePrefixRange {
@@ -1916,7 +1949,8 @@ constexpr double kUnmeasuredDefaultRows = 1000.0;
 double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
                                  BinaryOperation op, const Value& raw_value,
                                  bool* is_blind_fallback = nullptr,
-                                 bool apply_oor_floor = true) {
+                                 bool apply_oor_floor = true,
+                                 bool schema_unsigned = false) {
   if (raw_value.IsNull()) {
     return 0.0;
   }
@@ -1949,7 +1983,8 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
   };
   if (IsRelationalOp(op)) {
     const CoercedBound cb =
-        CoerceBound(raw_value, stats.Type(), IsUnsignedIntColumn(stats), op);
+        CoerceBound(raw_value, stats.Type(),
+                    schema_unsigned || IsUnsignedIntColumn(stats), op);
     if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
       return 0.0;
     }
@@ -1958,6 +1993,18 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
     }
     if (stats.NonNullCount() == 0) {
       return 0.0;
+    }
+    if (cb.kind == CoercedBound::Kind::kUnknown) {
+      if (is_blind_fallback != nullptr) {
+        *is_blind_fallback = true;
+      }
+      const double nn_frac = nn / Dbl(rows);
+      if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
+        const double eq = 1.0 / Dbl(std::max<size_t>(1, stats.Distinct()));
+        return ClampProbability(
+            nn_frac * (op == BinaryOperation::kEquals ? eq : (1.0 - eq)));
+      }
+      return ClampProbability(nn_frac * (1.0 / 3.0));
     }
     double count = 0.0;
     if (cb.op == BinaryOperation::kEquals) {
@@ -2382,7 +2429,8 @@ double EstimateColumnConjuncts(const TableStatistics& table,
     }
     return sel;
   }
-  const bool is_unsigned = IsUnsignedIntColumn(stats);
+  const bool is_unsigned =
+      IsUnsignedColumn(schema, static_cast<size_t>(col), stats);
   std::optional<Value> lower, upper;
   bool lower_inc = true, upper_inc = true, any_range = false;
   std::vector<const GroupedAtom*> non_range;
@@ -2392,12 +2440,16 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       non_range.push_back(&a);
       continue;
     }
-    any_range = true;
     const CoercedBound cb =
         CoerceBound(a.atom.value, stats.Type(), is_unsigned, a.atom.operation);
     if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
       return 0.0;
     }
+    if (cb.kind == CoercedBound::Kind::kUnknown) {
+      non_range.push_back(&a);
+      continue;
+    }
+    any_range = true;
     if (cb.kind == CoercedBound::Kind::kAllNonNull) {
       continue;
     }
@@ -2838,10 +2890,12 @@ double EstimatePredicate(const TableStatistics& table,
     if (table.Rows() == 0 || st.NonNullCount() == 0) {
       return 0.0;
     }
-    const bool is_unsigned = IsUnsignedIntColumn(st);
+    const bool is_unsigned =
+        IsUnsignedColumn(schema, static_cast<size_t>(offset), st);
     std::vector<Value> seen;
     seen.reserve(std::min<size_t>(in.list_.size(), 64));
     double total_eq = 0.0;
+    size_t unknown_items = 0;
     for (const Expression& item : in.list_) {
       if (!item || item->Type() != TypeTag::kConstantValue) {
         if (is_blind_fallback != nullptr) {
@@ -2852,6 +2906,10 @@ double EstimatePredicate(const TableStatistics& table,
       const CoercedBound cb =
           CoerceBound(item->AsConstantValue().GetValue(), st.Type(),
                       is_unsigned, BinaryOperation::kEquals);
+      if (cb.kind == CoercedBound::Kind::kUnknown) {
+        ++unknown_items;
+        continue;
+      }
       if (cb.kind != CoercedBound::Kind::kValue) {
         continue;
       }
@@ -2864,10 +2922,17 @@ double EstimatePredicate(const TableStatistics& table,
       total_eq += st.EstimateEqual(cb.value);
       seen.push_back(cb.value);
     }
-    if (seen.empty()) {
+    if (seen.empty() && unknown_items == 0) {
       return 0.0;
     }
     const double nn = Dbl(st.NonNullCount());
+    if (unknown_items > 0) {
+      if (is_blind_fallback != nullptr) {
+        *is_blind_fallback = true;
+      }
+      total_eq +=
+          Dbl(unknown_items) * (nn / Dbl(std::max<size_t>(1, st.Distinct())));
+    }
     const double floored = std::min(nn, std::max(total_eq, 1.0));
     return ClampProbability(floored / Dbl(table.Rows()));
   }
@@ -2955,7 +3020,12 @@ double EstimatePredicate(const TableStatistics& table,
           continue;
         }
         const CoercedBound cb = CoerceBound(
-            atom->value, st.Type(), IsUnsignedIntColumn(st), atom->operation);
+            atom->value, st.Type(),
+            IsUnsignedColumn(schema, static_cast<size_t>(iv.column), st),
+            atom->operation);
+        if (cb.kind == CoercedBound::Kind::kUnknown) {
+          return std::nullopt;
+        }
         if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
           iv.empty = true;
           continue;
@@ -3146,8 +3216,12 @@ double EstimatePredicate(const TableStatistics& table,
           v.IsNull()
               ? (st.Unmeasured() ? 0.1
                                  : Dbl(st.NullCount()) / Dbl(table.Rows()))
-              : ColumnConstantSelectivity(st, table.Rows(),
-                                          BinaryOperation::kEquals, v);
+              : ColumnConstantSelectivity(
+                    st, table.Rows(), BinaryOperation::kEquals, v, nullptr,
+                    true,
+                    static_cast<size_t>(off) < schema.ColumnCount() &&
+                        schema.GetColumn(static_cast<size_t>(off))
+                            .IsUnsigned());
       return is_distinct ? ClampProbability(1.0 - eq_prob)
                          : ClampProbability(eq_prob);
     };
@@ -3166,9 +3240,12 @@ double EstimatePredicate(const TableStatistics& table,
       }
       return 0.25;
     }
+    const auto col_idx = static_cast<size_t>(atom->column);
     return ColumnConstantSelectivity(
-        table.Column(static_cast<size_t>(atom->column)), table.Rows(),
-        atom->operation, atom->value, is_blind_fallback);
+        table.Column(col_idx), table.Rows(), atom->operation, atom->value,
+        is_blind_fallback, true,
+        col_idx < schema.ColumnCount() &&
+            schema.GetColumn(col_idx).IsUnsigned());
   }
   if (binary.Left()->Type() == TypeTag::kColumnValue &&
       binary.Right()->Type() == TypeTag::kColumnValue &&
@@ -3199,10 +3276,17 @@ double EstimatePredicate(const TableStatistics& table,
       const double r_nn =
           (r.Unmeasured() || rows == 0.0) ? 1.0 : Dbl(r.NonNullCount()) / rows;
       if (l_off == r_off) {
+        const double nan_frac =
+            (l.Type() == ValueType::kDouble && !l.Unmeasured() && rows > 0.0)
+                ? EstimateNaNCount(l) / rows
+                : 0.0;
         if (op == BinaryOperation::kEquals ||
             op == BinaryOperation::kLessThanEquals ||
             op == BinaryOperation::kGreaterThanEquals) {
-          return ClampProbability(l_nn);
+          return ClampProbability(l_nn - nan_frac);
+        }
+        if (op == BinaryOperation::kNotEquals) {
+          return ClampProbability(nan_frac);
         }
         return 0.0;
       }
@@ -4109,7 +4193,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
       double exact = 0.0;
       for (const ValueFrequency* f : tracked) {
         if (!IsDoubleNaN(f->value) &&
-            CompareUnderCollation(f->value, q, coll) < 0) {
+            CompareUnderCollation(f->value, *value, coll) < 0) {
           exact += Dbl(f->count) * ds;
         }
       }
@@ -4263,8 +4347,7 @@ size_t ScaleDistinctYao(size_t distinct, size_t old_nn, size_t new_nn,
   if (expected >= Dbl(new_nn)) {
     return new_nn;
   }
-  return std::clamp(static_cast<size_t>(std::llround(expected)), size_t{1},
-                    new_nn);
+  return std::clamp(SafeRoundToSize(expected), size_t{1}, new_nn);
 }
 }  // namespace
 
@@ -4298,8 +4381,10 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
     norms_exact_upper_ = false;
     is_non_decreasing_ = false;
   }
-  ApplyScaledNorms(degree_l2_norm_, degree_linf_norm_, non_null_count_,
-                   multiplier, &degree_l2_norm_, &degree_linf_norm_);
+  if (!(multiplier == 1.0 && norms_exact_upper_)) {
+    ApplyScaledNorms(degree_l2_norm_, degree_linf_norm_, non_null_count_,
+                     multiplier, &degree_l2_norm_, &degree_linf_norm_);
+  }
   return *this;
 }
 
@@ -4676,7 +4761,7 @@ std::shared_ptr<const RowSampleData> FinalizeRowSample(
       }
       for (size_t c = 0; c < col_count; ++c) {
         if (is_trunc(c) && !r.values_[c].IsNull()) {
-          r.values_[c] = Value{};
+          r.values_[c].SetNull();
         }
       }
     }
@@ -5742,7 +5827,8 @@ void CollectDomainConstraints(const TableStatistics& table,
       return;
     }
     const Collation coll = CollationOf(st.CollationId());
-    const bool is_unsigned = IsUnsignedIntColumn(st);
+    const bool is_unsigned =
+        IsUnsignedColumn(schema, static_cast<size_t>(off), st);
     std::vector<Value> vals;
     for (const Expression& item : in.list_) {
       if (!item || item->Type() != TypeTag::kConstantValue) {
@@ -5751,6 +5837,9 @@ void CollectDomainConstraints(const TableStatistics& table,
       const CoercedBound cb =
           CoerceBound(item->AsConstantValue().GetValue(), st.Type(),
                       is_unsigned, BinaryOperation::kEquals);
+      if (cb.kind == CoercedBound::Kind::kUnknown) {
+        return;
+      }
       if (cb.kind != CoercedBound::Kind::kValue) {
         continue;
       }
@@ -5811,13 +5900,16 @@ void CollectDomainConstraints(const TableStatistics& table,
   if (!IsRelationalOp(atom->operation)) {
     return;
   }
-  const CoercedBound cb = CoerceBound(atom->value, st.Type(),
-                                      IsUnsignedIntColumn(st), atom->operation);
+  const CoercedBound cb = CoerceBound(
+      atom->value, st.Type(),
+      IsUnsignedColumn(schema, static_cast<size_t>(atom->column), st),
+      atom->operation);
   if (cb.kind == CoercedBound::Kind::kAlwaysFalse) {
     dc.contradiction = true;
     return;
   }
-  if (cb.kind == CoercedBound::Kind::kAllNonNull) {
+  if (cb.kind == CoercedBound::Kind::kAllNonNull ||
+      cb.kind == CoercedBound::Kind::kUnknown) {
     return;
   }
   switch (cb.op) {
@@ -5860,9 +5952,10 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
   CollectNullConstraints(*this, schema, predicate, &ncs);
   std::vector<DomainConstraint> dcs(stats_->size());
   CollectDomainConstraints(*this, schema, predicate, &dcs);
-  bool contradiction = std::ranges::any_of(ncs, [](NullConstraint c) {
-    return c == NullConstraint::kContradiction;
-  });
+  const bool null_contradiction = std::ranges::any_of(
+      ncs,
+      [](NullConstraint c) { return c == NullConstraint::kContradiction; });
+  bool contradiction = null_contradiction;
   for (size_t i = 0; i < dcs.size() && !contradiction; ++i) {
     const DomainConstraint& dc = dcs[i];
     if (dc.contradiction) {
@@ -5888,8 +5981,8 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
     const DomainConstraint& dc = dcs[i];
     const size_t orig_base_ndv = orig.base_domain_ndv_;
     const bool orig_exact = orig.norms_exact_upper_;
-    const double orig_l2 = orig.degree_l2_norm_;
-    const double orig_linf = orig.degree_linf_norm_;
+    const double orig_l2 = orig.DegreeL2Norm();
+    const double orig_linf = orig.DegreeLinfNorm();
     const double orig_nn_d = Dbl(orig.non_null_count_);
     auto reset_prior = [&](size_t null_c) {
       s = s.UntransformedPrior();
@@ -5902,6 +5995,13 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       reset_prior(0);
       if (orig_exact) {
         s.norms_exact_upper_ = true;
+        if (!null_contradiction && ncs[i] != NullConstraint::kContradiction) {
+          // Domain contradictions may stem from rounded cross-type coercions
+          // (e.g. INT64/NUMERIC -> DOUBLE); preserve exact upper bounds rather
+          // than stamping 0.0.
+          s.degree_l2_norm_ = orig_l2;
+          s.degree_linf_norm_ = orig_linf;
+        }
       }
       continue;
     }
@@ -6013,9 +6113,8 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
                                    std::min(1.0, Dbl(new_nn) / orig_nn_d));
         if (clipped_ndv > 0 && scaled_surviving > Dbl(new_nn) &&
             scaled_surviving > 0.0) {
-          est_ndv = ScaleDistinctYao(
-              est_ndv, static_cast<size_t>(std::llround(scaled_surviving)),
-              new_nn, Dbl(new_nn) / scaled_surviving);
+          est_ndv = ScaleDistinctYao(est_ndv, SafeRoundToSize(scaled_surviving),
+                                     new_nn, Dbl(new_nn) / scaled_surviving);
         }
         if (dc.in_list.has_value()) {
           est_ndv = std::min(est_ndv, dc.in_list->size());
@@ -6033,11 +6132,12 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       s.base_domain_ndv_ = orig_base_ndv;
     }
     // Subsetting never increases L_2 or L_inf; preserve exact upper bounds
-    // against orig_nn (never clamp down to an estimated new_nn).
+    // directly without clamping to an estimated non_null_count_ (which may
+    // already underestimate the true subset after a prior Filter/Scale).
     if (orig_exact) {
       s.norms_exact_upper_ = true;
-      s.degree_l2_norm_ = std::min(orig_l2, orig_nn_d);
-      s.degree_linf_norm_ = std::min(orig_linf, orig_nn_d);
+      s.degree_l2_norm_ = orig_l2;
+      s.degree_linf_norm_ = orig_linf;
     }
     s.is_non_decreasing_ = false;
   }
@@ -6401,11 +6501,15 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
   }
   std::vector<HistogramBucket> hist;
   hist.reserve(hist_len);
+  const Collation col_coll = CollationOf(coll);
   for (uint32_t i = 0; i < hist_len; ++i) {
     HistogramBucket b;
     decoder >> b;
     if (decoder.Failed() || !IsValidStatsValue(b.lower, type) ||
-        !IsValidStatsValue(b.upper, type)) {
+        !IsValidStatsValue(b.upper, type) ||
+        CompareUnderCollation(b.lower, b.upper, col_coll) > 0 ||
+        (!hist.empty() &&
+         CompareUnderCollation(hist.back().upper, b.upper, col_coll) > 0)) {
       return fail();
     }
     hist.push_back(std::move(b));
@@ -7054,7 +7158,7 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
   if (impl_->pending_sample_active) {
     if (impl_->is_vector_col[col] || val.size() > kMaxRowSampleCellBytes) {
       MarkMaskBit(&impl_->row_sample_trunc_mask, col);
-      impl_->pending_sample_cells[col] = Value{};
+      impl_->pending_sample_cells[col].SetNull();
     } else {
       const bool is_bytes = impl_->types[col] == ValueType::kBytes;
       Value cell =

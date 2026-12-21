@@ -548,6 +548,30 @@ TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
     EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
   }
 
+  // Inverted histogram bucket (lower > upper) and unsorted bucket uppers.
+  {
+    std::string raw;
+    Encoder enc(raw);
+    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
+        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
+        << uint32_t{1} << Value(int64_t{9}) << Value(int64_t{5}) << uint64_t{10}
+        << uint64_t{5} << uint64_t{1} << uint32_t{0} << uint32_t{0}
+        << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
+    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
+  }
+  {
+    std::string raw;
+    Encoder enc(raw);
+    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
+        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
+        << uint32_t{2} << Value(int64_t{10}) << Value(int64_t{20})
+        << uint64_t{5} << uint64_t{3} << uint64_t{1} << Value(int64_t{1})
+        << Value(int64_t{5}) << uint64_t{5} << uint64_t{2} << uint64_t{1}
+        << uint32_t{0} << uint32_t{0} << uint32_t{0} << 0.0 << 0.0 << 0.0
+        << 8.0;
+    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
+  }
+
   // ValueFrequency.truncated == 2
   {
     std::string raw;
@@ -1524,6 +1548,136 @@ TEST_F(TableStatisticsExtraTest,
     const Status st = stats.Update(ro.txn_, tbl);
     EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
   }
+}
+
+TEST(StatsV8PropagationTest,
+     ExactNormsCrossTypeUnknownUnsignedEmptyDistAndLargeScaleSoundness) {
+  // 1. Chained ScaleCardinality(..., true) + Filter() and operator*=(1.0) must
+  // never clamp exact upper-bound norms down to an underestimated non_null.
+  const Schema sc(
+      "n", {Column("k", ValueType::kInt64), Column("num", ValueType::kNumeric),
+            Column("d", ValueType::kDouble)});
+  const ColumnStats k_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 100,
+      {{Value(int64_t{0}), Value(int64_t{99}), 1000, 100, 10}},
+      {{Value(int64_t{0}), 10, false}}, {{Value(int64_t{99}), 10, false}}, {},
+      0.0, 500.0, 400.0, 8.0, 0, /*norms_exact_upper=*/true, true);
+  const ColumnStats num_cs = ColumnStats::FromRawParts(
+      ValueType::kNumeric, 1000, 0, 100, {}, {}, {}, {}, 0.0, 200.0, 100.0,
+      16.0, 0, /*norms_exact_upper=*/true, true);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const ColumnStats d_cs = ColumnStats::FromRawParts(
+      ValueType::kDouble, 1000, 0, 10,
+      {{Value(nan), Value(nan), 100, 1, 100},
+       {Value(1.0), Value(9.0), 900, 9, 100}},
+      {{Value(nan), 100, false}}, {{Value(9.0), 100, false}}, {}, 0.0, 300.0,
+      100.0, 8.0, 0, /*norms_exact_upper=*/true, true);
+  TableStatistics base(sc);
+  base.Assign(1000, {k_cs, num_cs, d_cs}, 1, true);
+
+  const TableStatistics under = base.ScaleCardinality(10, /*is_subset=*/true);
+  const TableStatistics f_under = under.Filter(
+      sc, Cmp("k", BinaryOperation::kLessThan, Value(int64_t{50})));
+  EXPECT_TRUE(f_under.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(f_under.Column(0).DegreeL2Norm(), 500.0);
+  EXPECT_DOUBLE_EQ(f_under.Column(0).DegreeLinfNorm(), 400.0);
+
+  ColumnStats mul_one = under.Column(0);
+  mul_one *= 1.0;
+  EXPECT_TRUE(mul_one.NormsExactUpper());
+  EXPECT_DOUBLE_EQ(mul_one.DegreeL2Norm(), 500.0);
+  EXPECT_DOUBLE_EQ(mul_one.DegreeLinfNorm(), 400.0);
+
+  // Domain contradiction preserves original exact upper bounds (not 0.0),
+  // whereas provable IS NULL AND IS NOT NULL stamps exact 0.0.
+  const TableStatistics f_dom_contra = base.Filter(
+      sc, And(Eq("k", Value(int64_t{1})), Eq("k", Value(int64_t{2}))));
+  EXPECT_TRUE(f_dom_contra.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(f_dom_contra.Column(0).DegreeL2Norm(), 500.0);
+  EXPECT_DOUBLE_EQ(f_dom_contra.Column(0).DegreeLinfNorm(), 400.0);
+
+  const TableStatistics f_null_contra = base.Filter(
+      sc,
+      And(UnaryExpressionExp(ColumnValueExp("k"), UnaryOperation::kIsNull),
+          UnaryExpressionExp(ColumnValueExp("k"), UnaryOperation::kIsNotNull)));
+  EXPECT_TRUE(f_null_contra.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(f_null_contra.Column(0).DegreeL2Norm(), 0.0);
+  EXPECT_DOUBLE_EQ(f_null_contra.Column(0).DegreeLinfNorm(), 0.0);
+
+  // 2. Unsupported cross-type coercions return kUnknown (not kAlwaysFalse), and
+  // kNumeric vs ±Inf / 1e100 resolves cleanly.
+  const Value num5 = Value::Numeric(Numeric128::FromInt64(5));
+  EXPECT_GT(base.EstimateSelectivity(sc, Eq("k", num5)), 0.0);
+  EXPECT_GT(
+      base.EstimateSelectivity(sc, Cmp("k", BinaryOperation::kLessThan, num5)),
+      0.0);
+  EXPECT_GT(
+      base.EstimateSelectivity(
+          sc, InExpressionExp(ColumnValueExp("k"), {ConstantValueExp(num5)})),
+      0.0);
+  EXPECT_GT(base.EstimateSelectivity(
+                sc, Or(Eq("k", num5), Eq("k", Value(int64_t{1})))),
+            0.0);
+  const TableStatistics f_in_num = base.Filter(
+      sc, InExpressionExp(ColumnValueExp("k"), {ConstantValueExp(num5)}));
+  EXPECT_GT(f_in_num.Rows(), 0U);
+  EXPECT_DOUBLE_EQ(f_in_num.Column(0).DegreeL2Norm(), 500.0);
+
+  EXPECT_DOUBLE_EQ(
+      base.EstimateSelectivity(
+          sc, Cmp("num", BinaryOperation::kLessThan, Value(1e100))),
+      1.0);
+  EXPECT_DOUBLE_EQ(
+      base.EstimateSelectivity(
+          sc, Cmp("num", BinaryOperation::kGreaterThan, Value(1e100))),
+      0.0);
+  EXPECT_DOUBLE_EQ(
+      base.EstimateSelectivity(
+          sc, Cmp("num", BinaryOperation::kLessThan,
+                  Value(-std::numeric_limits<double>::infinity()))),
+      0.0);
+
+  // Self-comparison on DOUBLE with NaN: NaN != NaN is true, NaN = NaN is false.
+  EXPECT_NEAR(base.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ColumnValueExp("d"),
+                                          BinaryOperation::kNotEquals,
+                                          ColumnValueExp("d"))),
+              0.1, 1e-9);
+  EXPECT_NEAR(
+      base.EstimateSelectivity(
+          sc, BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
+                                  ColumnValueExp("d"))),
+      0.9, 1e-9);
+
+  // Empty-dist UINT64 column uses schema.IsUnsigned() for UINT64_MAX.
+  Column ucol("u", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  const Schema usc("ut", {ucol});
+  TableStatistics uts(usc);
+  uts.Assign(100,
+             {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {},
+                                        {}, {}, 0.0)},
+             1, true);
+  const Value umax = Value(static_cast<int64_t>(UINT64_MAX)).WithUnsigned();
+  EXPECT_NEAR(uts.EstimateSelectivity(usc, Eq("u", umax)), 0.1, 1e-9);
+  EXPECT_GT(uts.Filter(usc, Eq("u", umax)).Rows(), 0U);
+
+  // 4. Huge dist_scale_ / >2^63 counts must not overflow std::llround.
+  ColumnStats huge = k_cs;
+  huge *= 1e30;
+  EXPECT_EQ(huge.NonNullCount(), std::numeric_limits<size_t>::max());
+  TableStatistics hts(Schema("h", {Column("k", ValueType::kInt64)}));
+  hts.Assign(std::numeric_limits<size_t>::max(), {huge}, 0, true);
+  const TableStatistics h_filt =
+      hts.Filter(Schema("h", {Column("k", ValueType::kInt64)}),
+                 Cmp("k", BinaryOperation::kLessThan, Value(int64_t{50})));
+  EXPECT_GT(h_filt.Column(0).Distinct(), 0U);
+  const TableStatistics h_scaled =
+      hts.ScaleCardinality(std::numeric_limits<size_t>::max() / 2);
+  EXPECT_GT(h_scaled.Column(0).Distinct(), 0U);
+  ColumnStats nan_mul = k_cs;
+  nan_mul *= nan;
+  EXPECT_EQ(nan_mul.NonNullCount(), 0U);
 }
 
 }  // namespace tinylamb

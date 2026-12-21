@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_TABLE_STATISTICS_HPP
 #define TINYLAMB_TABLE_STATISTICS_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -283,6 +284,8 @@ class ColumnStats {
       dist_ = std::make_shared<ColumnDistribution>();
     } else if (dist_.use_count() != 1) {
       dist_ = std::make_shared<ColumnDistribution>(*dist_);
+    } else {
+      std::atomic_thread_fence(std::memory_order_acquire);
     }
     return *dist_;
   }
@@ -433,6 +436,8 @@ class TableStatistics {
   std::vector<ColumnStats>& MutableColumns() {
     if (stats_.use_count() != 1) {
       stats_ = std::make_shared<std::vector<ColumnStats>>(*stats_);
+    } else {
+      std::atomic_thread_fence(std::memory_order_acquire);
     }
     return *stats_;
   }

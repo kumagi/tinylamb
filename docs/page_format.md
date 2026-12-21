@@ -184,7 +184,8 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   `non_null_count` (`u64`), `null_count` (`u64`), `distinct_count` (`u64`,
   `<= non_null_count`), `base_domain_ndv` (`u64`), `histogram` (`u32` len
   `<= 128`, each `{lower: Value, upper: Value, count: u64, distinct: u64,
-  repeat_count: u64}` with `repeat_count <= count`), `lowest` (`u32` len
+  repeat_count: u64}` with `repeat_count <= count`, `lower <= upper`, and
+  non-decreasing `upper` under `collation`), `lowest` (`u32` len
   `<= 5`), `highest` (`u32` len `<= 5`), `mcv` (`u32` len `<= 100`, each
   `{value: Value, count: u64, truncated: u8 in {0, 1}}`), `pearson_corr`
   (`f64` in `[-1, 1]`), `degree_l2_norm` (`f64 >= 0`), `degree_linf_norm`
