@@ -104,10 +104,15 @@ cases are the `*LayoutGeneration*` / `DerivedStatisticsDropTheLayoutGeneration`
 ones), `tlcs_file_test`, `pax_storage_fuzzer_test`.
 
 Optimizer statistics: `ColumnStats::EstimateJoinMatches` consumes MCV, NULL mass,
-NDV and histogram domains; `TableStatistics::EstimateDistinctRows` is the shared
-GROUP BY / DISTINCT / incremental-sort NDV backoff. Neither is a semantic proof
-of uniqueness or emptiness. Multicolumn correlation is still a heuristic, not a
-collected statistic. These estimators do not change the serialized format.
+NDV, LCP-stripped histogram domains, FactorJoin bucket estimation, and compact
+KMV/Theta `xBound` lower bounds (`table/stats/xbound_sketch.hpp`);
+`TableStatistics::EstimateDistinctRows` is the shared GROUP BY / DISTINCT /
+incremental-sort NDV backoff. `table/stats/extended_stats.hpp` provides
+auto-detected functional dependencies for `EstimateAndPredicate`,
+`table/stats/lp_bound.hpp` provides multi-way LpBound upper bounds, and
+bounded reservoir row samples (`row_sample_`) handle correlated `AND`/`OR` and
+substring `LIKE '%...%'` predicates. Neither is a semantic proof of uniqueness
+or emptiness.
 
 `ClusteringStrength()` derives direction-independent range-I/O locality from the
 stored adjacency fraction. Keep it separate from `Correlation() == 1`, the

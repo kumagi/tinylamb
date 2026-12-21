@@ -326,7 +326,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     return;
   }
   std::vector<Col> okeys;
-  StrSet req;
+  StrSet req, key_reqs, agg_reqs;
   for (const Expr& k : oexprs) {
     if (!IsCol(k) || ColOf(k).schema.empty() || ColOf(k).name.empty() ||
         ColOf(k).name == "*") {
@@ -334,9 +334,11 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     }
     okeys.push_back(ColOf(k));
     req.insert(ColOf(k).schema);
+    key_reqs.insert(ColOf(k).schema);
   }
   TVec pre_tgts, fin_tgts;
   size_t pidx = 0;
+  bool all_min_max = true;
   for (const NE& t : expr.target_list) {
     if (IsCol(t.expression) && Has(okeys, ColOf(t.expression))) {
       fin_tgts.push_back(t);
@@ -351,8 +353,12 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
          a.GetType() != AT::kMax) ||
         (a.Child() && !IsCol(a.Child()) &&
          !SafePlannerExpression(m, a.Child())) ||
-        !CollectSchemas(t.expression, &req, /*allow_star=*/true)) {
+        !CollectSchemas(t.expression, &req, /*allow_star=*/true) ||
+        !CollectSchemas(t.expression, &agg_reqs, /*allow_star=*/true)) {
       return;
+    }
+    if (a.GetType() != AT::kMin && a.GetType() != AT::kMax) {
+      all_min_max = false;
     }
     Str synth = "$pre_agg_" + IntegerToString(pidx++);
     pre_tgts.emplace_back(synth, CloneAggregate(a, false));
@@ -368,14 +374,19 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const Bld b{m, g};
   const Str pre_fp = TargetListFingerprint(pre_tgts);
   auto try_side = [&](const LE& j, int side, const StrVec& sv, const StrSet& sr,
+                      const StrSet& or_,
                       const std::vector<std::pair<Col, Col>>& eqs) {
     const GId sid = j.children[side], oid = j.children[1 - side];
-    if (Tagged(m, sid, "eager_pre_agg:") || !AllIn(req, sr)) {
-      return;
-    }
     const bool is_left_outer =
         (j.operation == Op::kOuterJoin && j.join_type == 0);
-    if (is_left_outer) {
+    const bool right_side_left_outer_minmax =
+        is_left_outer && side == 1 && all_min_max && !agg_reqs.empty() &&
+        AllIn(key_reqs, or_) && AllIn(agg_reqs, sr);
+    if (Tagged(m, sid, "eager_pre_agg:") ||
+        (!right_side_left_outer_minmax && !AllIn(req, sr))) {
+      return;
+    }
+    if (is_left_outer && !right_side_left_outer_minmax) {
       // Only push onto the preserved left side (side == 0) when the right side
       // is unique on the join keys (so every left row survives with exact
       // multiplicity 1, making COUNT/MIN/MAX/SUM including INT64 100% exact).
@@ -408,13 +419,15 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const auto& lp = m.Get(sid).logical_properties;
     auto add_eq = [&](const auto& p) {
       const Col& col = side == 0 ? p.first : p.second;
-      if (!is_left_outer && !lp.IsNotNull(col.ToString())) {
+      if ((!is_left_outer || right_side_left_outer_minmax) &&
+          !lp.IsNotNull(col.ToString())) {
         nn.push_back(UnaryExpressionExp(ColumnValueExp(col),
                                         UnaryOperation::kIsNotNull));
       }
       return add_key(col);
     };
-    if (!rg::all_of(okeys, add_key) || !rg::all_of(eqs, add_eq) ||
+    if ((!right_side_left_outer_minmax && !rg::all_of(okeys, add_key)) ||
+        !rg::all_of(eqs, add_eq) ||
         rg::any_of(lp.candidate_keys, [&](const auto& ck) {
           return !ck.empty() && AllIn(ck, kstrs);
         })) {
@@ -432,15 +445,16 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                   .grouping_sets = std::move(pgrp)},
                  {in_id, sid}, true);
     if (is_left_outer) {
-      const GId outer_j =
-          b.Derive(m.Get(in_id).relations,
-                   "eager_agg_join:" + GroupIdsTag({pre_agg, oid}) +
-                       (*j.predicate)->ToString(),
-                   {.operation = Op::kOuterJoin,
-                    .children = {pre_agg, oid},
-                    .predicate = j.predicate,
-                    .join_type = 0},
-                   {in_id}, true);
+      const GId jl = right_side_left_outer_minmax ? oid : pre_agg;
+      const GId jr = right_side_left_outer_minmax ? pre_agg : oid;
+      const GId outer_j = b.Derive(m.Get(in_id).relations,
+                                   "eager_agg_join:" + GroupIdsTag({jl, jr}) +
+                                       (*j.predicate)->ToString(),
+                                   {.operation = Op::kOuterJoin,
+                                    .children = {jl, jr},
+                                    .predicate = j.predicate,
+                                    .join_type = 0},
+                                   {in_id}, true);
       b.Emit(WithChild(expr, outer_j, fin_tgts));
     } else {
       b.Emit(WithChild(
@@ -471,8 +485,8 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       eqs.emplace_back(l2r ? lc : rc, l2r ? rc : lc);
     }
     if (!eqs.empty()) {
-      try_side(j, 0, lv, lr, eqs);
-      try_side(j, 1, rv, rr, eqs);
+      try_side(j, 0, lv, lr, rr, eqs);
+      try_side(j, 1, rv, rr, lr, eqs);
     }
   };
   ForEachOp<true>(m, in_id, Op::kJoin, 2, visit_join);
