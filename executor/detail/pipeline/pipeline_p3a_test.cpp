@@ -5991,5 +5991,73 @@ TEST(PipelineP3aTest, ProjectOpTryRunStageTransfersOwnedColumnsBeforeAdopt) {
   EXPECT_EQ(out.PositionAt(2), RowPosition(9, 4));
 }
 
+TEST(PipelineP3aTest,
+     CompactGroupAggInlineProbeBucketHandlesCollisionsAndNulls) {
+  const Schema in_schema("t",
+                         {Column(ColumnName("t", "k1"), ValueType::kInt64),
+                          Column(ColumnName("t", "k2"), ValueType::kInt64),
+                          Column(ColumnName("t", "v"), ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
+       Column("cnt", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  const std::vector<Expression> groups{ColumnValueExp(ColumnName("t", "k1")),
+                                       ColumnValueExp(ColumnName("t", "k2"))};
+  const Expression col_v = ColumnValueExp(ColumnName("t", "v"));
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kCount, nullptr, false),
+      AggregateExpressionExp(AggregationType::kSum, col_v, false)};
+  auto sink = std::make_unique<OocGroupAggSink>(in_schema, groups, aggs,
+                                                out_schema, "InlineBucketAgg");
+  DataChunk chunk(in_schema, 1024);
+  for (int64_t i = 0; i < 200; ++i) {
+    chunk.Append(Row({Value(i), Value(i % 7), Value(i + 1)}));
+    chunk.Append(Row({Value(i), Value(i % 7), Value(10)}));
+  }
+  chunk.Append(Row({Value(), Value(int64_t{1}), Value(int64_t{5})}));
+  chunk.Append(Row({Value(), Value(int64_t{1}), Value(int64_t{6})}));
+  chunk.Append(Row({Value(int64_t{1}), Value(), Value(int64_t{7})}));
+  chunk.Append(Row({Value(), Value(), Value(int64_t{8})}));
+  chunk.Append(Row({Value(), Value(), Value(int64_t{9})}));
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+  ASSERT_SUCCESS(sink->Init(&ctx, 1));
+  ASSERT_SUCCESS(sink->Consume(&ctx, 0, chunk));
+  ASSERT_SUCCESS(sink->Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink->Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  std::map<std::pair<std::optional<int64_t>, std::optional<int64_t>>,
+           std::pair<int64_t, int64_t>>
+      got;
+  DataChunk out;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, src->NextBatch(&ctx, &out, 64));
+    if (!more) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Row row = out.RowAt(r);
+      const std::optional<int64_t> k1 =
+          row[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(row[0].AsInt64());
+      const std::optional<int64_t> k2 =
+          row[1].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(row[1].AsInt64());
+      got[{k1, k2}] = {row[2].AsInt64(), row[3].AsInt64()};
+    }
+  }
+
+  ASSERT_EQ(got.size(), 203U);
+  for (int64_t i = 0; i < 200; ++i) {
+    const auto it = got.find({i, i % 7});
+    ASSERT_NE(it, got.end());
+    EXPECT_EQ(it->second.first, 2);
+    EXPECT_EQ(it->second.second, i + 11);
+  }
+  EXPECT_EQ((got[{std::nullopt, 1}]), (std::pair<int64_t, int64_t>{2, 11}));
+  EXPECT_EQ((got[{1, std::nullopt}]), (std::pair<int64_t, int64_t>{1, 7}));
+  EXPECT_EQ((got[{std::nullopt, std::nullopt}]),
+            (std::pair<int64_t, int64_t>{2, 17}));
+}
+
 }  // namespace
 }  // namespace tinylamb

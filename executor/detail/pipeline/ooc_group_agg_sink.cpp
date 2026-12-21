@@ -3526,10 +3526,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   CompactState(size_t ng_in, const CompactLayout& bindings)
-      : probe(!ng_in || platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
-                  ? JitProbe{}
-                  : JitProbe({LowProbe::Layout::kGroupId, ng_in})),
-        ng(ng_in),
+      : ng(ng_in),
         na(bindings.states.size()),
         layout(bindings),
         key_types(ng_in, VT::kNull),
@@ -3841,10 +3838,6 @@ struct OocGroupAggSink::CompactState {
   [[nodiscard]] size_t ProbeBucketIndex(
       const int64_t* kvals, uint16_t null_mask, uint64_t hash,
       const std::string_view* strs = nullptr) const noexcept {
-    if (!has_varchar_key && probe)
-      return probe.Bucket(buckets.data(), buckets.size() - 1, hash, keys.data(),
-                          kvals, key_hashes.data(), key_nulls.data(),
-                          null_mask);
     const size_t mask = buckets.size() - 1;
     const uint16_t salt = HashSalt(hash);
     size_t idx = static_cast<size_t>(hash) & mask;
@@ -4982,7 +4975,6 @@ struct OocGroupAggSink::CompactState {
     return EmitChunkForGids(ctx, aggs, output_schema, heap, out_chunks);
   }
 
-  JitProbe probe;
   size_t ng{0};
   size_t na{0};
   const CompactLayout& layout;
