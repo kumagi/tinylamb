@@ -17,6 +17,7 @@
 #include "common/json_string.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
 #include "database/database.hpp"
@@ -24,6 +25,7 @@
 #include "executor/constant_executor.hpp"
 #include "executor/delete.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -2503,30 +2505,71 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
     ASSIGN_OR_RETURN(vector<Str>, all, database.TryListTables(ctx));
     tables = std::move(all);
   }
+  if (tables.empty()) {
+    return Executor(make_shared<ConstantExecutor>(vector<Row>{}));
+  }
   vector<Row> rows;
   rows.reserve(tables.size());
   bool compacted = false;
-  for (const Str& table : tables) {
-    const auto tp =
-        ResolveSessionTempTable(database.CatalogInstanceId(), table);
-    const Str& phys = tp ? *tp : table;
-    if (!tp && database.AutoCompactTableForAnalyze(ctx, phys)) {
-      compacted = true;
+  {
+    optional<QueryMemoryGrant> owned_grant;
+    OocQueryMetrics ooc_metrics;
+    optional<OocQueryScope> ooc_scope;
+    if (OocQueryScope* cur = OocQueryScope::CurrentScope();
+        cur == nullptr || cur->Grant() == nullptr) {
+      constexpr size_t kAnalyzePreferredGrantBytes = size_t{256} << 20;
+      constexpr size_t kAnalyzeMinGrantBytes = size_t{64} << 10;
+      const size_t preferred =
+          PipelineGrantRequestBytes(kAnalyzePreferredGrantBytes);
+      optional<uint64_t> wait_ms;
+      if (const int64_t deadline_ns = ctx.txn_.StatementDeadlineNs();
+          deadline_ns != 0) {
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        const uint64_t rem_ns =
+            deadline_ns > now_ns ? static_cast<uint64_t>(deadline_ns - now_ns)
+                                 : 0U;
+        const uint64_t rem_ms =
+            rem_ns > 0 ? ((rem_ns - 1U) / 1'000'000U) + 1U : 0U;
+        wait_ms =
+            std::min(rem_ms, QueryMemoryCoordinator::WaitTimeoutMsFromEnv());
+      }
+      auto acquired = QueryMemoryCoordinator::Global().AcquireGrant(
+          preferred, kAnalyzeMinGrantBytes, wait_ms);
+      if (!acquired.HasValue()) {
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+        return acquired.GetStatus();
+      }
+      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      owned_grant.emplace(acquired.MoveValue());
+      ooc_scope.emplace(&ooc_metrics, &*owned_grant);
     }
-    if (const Status st = database.RefreshStatistics(ctx, phys); st != kOk) {
-      return (st == SC::kNotExists && st.GetMessage().empty())
-                 ? StatusError(SC::kNotExists, "table " + table + " not found")
-                 : st;
+    for (const Str& table : tables) {
+      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      const auto tp =
+          ResolveSessionTempTable(database.CatalogInstanceId(), table);
+      const Str& phys = tp ? *tp : table;
+      if (!tp && database.AutoCompactTableForAnalyze(ctx, phys)) {
+        compacted = true;
+      }
+      if (const Status st = database.RefreshStatistics(ctx, phys); st != kOk) {
+        return (st == SC::kNotExists && st.GetMessage().empty())
+                   ? StatusError(SC::kNotExists,
+                                 "table " + table + " not found")
+                   : st;
+      }
+      ctx.EraseCachedRelation(table);
+      if (tp) {
+        ctx.EraseCachedRelation(phys);
+      }
+      ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, stats,
+                       ctx.GetStats(table));
+      rows.emplace_back(
+          vector<Value>{Value(Str("ANALYZE")), Value(Str(table)),
+                        Value(static_cast<int64_t>(stats->Rows()))});
     }
-    ctx.EraseCachedRelation(table);
-    if (tp) {
-      ctx.EraseCachedRelation(phys);
-    }
-    ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, stats,
-                     ctx.GetStats(table));
-    rows.emplace_back(
-        vector<Value>{Value(Str("ANALYZE")), Value(Str(table)),
-                      Value(static_cast<int64_t>(stats->Rows()))});
   }
   if (compacted) {
     RETURN_IF_FAIL(database.WriteCheckpoint().GetStatus());

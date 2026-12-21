@@ -7,13 +7,19 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -275,6 +281,102 @@ TEST_F(SqlDmlPathsCoverageTest,
   context_ = std::make_unique<TransactionContext>(database_->BeginContext());
   ExpectRows("SELECT k, d FROM dt",
              {Row({Value(1), Value::Date("2026-01-15")})});
+}
+
+TEST_F(SqlDmlPathsCoverageTest, AnalyzeRunsUnderQueryMemoryGrantAndCleansUp) {
+  Query("CREATE TABLE an_t (id INT64, v INT64, s STRING)");
+  Query(
+      "INSERT INTO an_t SELECT n, MOD(n, 17), "
+      "CONCAT('payload_', CAST(n AS STRING)) "
+      "FROM UNNEST(GENERATE_ARRAY(1, 200)) AS n");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+
+  ScopedEnvVar no_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ScopedEnvVar no_wait("TINYLAMB_GRANT_WAIT_TIMEOUT_MS", "0");
+  ProcessMemoryBudget& budget = ProcessMemoryBudget::Global();
+  const ScopeExit restore_budget([&] { budget.ResetForTest(0); });
+  budget.ResetForTest(/*limit_bytes=*/32ULL << 20, /*storage_limit_bytes=*/0,
+                      /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  const size_t qmax = budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  ASSERT_GT(qmax, size_t{64} << 10);
+  const size_t used_before = budget.QueryUsed();
+
+  {
+    auto ctx = database_->BeginContext();
+    SqlEngine engine(*database_);
+    const auto rows = RunSql(&engine, &ctx, "ANALYZE an_t");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0], Row({Value("ANALYZE"), Value("an_t"), Value(200)}));
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(budget.QueryUsed(), used_before);
+  EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
+
+  {
+    auto ctx = database_->BeginContext();
+    SqlEngine engine(*database_);
+    const auto missing = engine.Execute(ctx, "ANALYZE no_such_table");
+    EXPECT_FALSE(missing.HasValue());
+    EXPECT_EQ(missing.GetStatus().GetCode(), StatusCode::kNotExists);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  EXPECT_EQ(budget.QueryUsed(), used_before);
+  EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
+
+  {
+    std::vector<QueryMemoryGrant> held;
+    while (true) {
+      const size_t avail = budget.Available();
+      const size_t chunk = std::min<size_t>(avail, qmax / 2);
+      if (chunk < (16ULL << 10)) {
+        break;
+      }
+      auto g = QueryMemoryCoordinator::Global().AcquireGrant(
+          chunk, 16ULL << 10, /*wait_timeout_ms=*/0);
+      if (!g.HasValue()) {
+        break;
+      }
+      ASSERT_TRUE(g.Value().TryConsume(g.Value().GrantedBytes()));
+      held.push_back(g.MoveValue());
+    }
+    ASSERT_FALSE(held.empty());
+    const size_t used_full = budget.QueryUsed();
+
+    auto ctx = database_->BeginContext();
+    SqlEngine engine(*database_);
+    const auto oom = engine.Execute(ctx, "ANALYZE an_t");
+    EXPECT_FALSE(oom.HasValue());
+    EXPECT_EQ(oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(budget.QueryUsed(), used_full);
+    EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+
+    for (auto& g : held) {
+      g.ReleaseConsumed(g.UsedBytes());
+    }
+  }
+  EXPECT_EQ(budget.QueryUsed(), used_before);
+
+  {
+    auto tight_or =
+        QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096, 0);
+    ASSERT_TRUE(tight_or.HasValue()) << tight_or.GetStatus();
+    QueryMemoryGrant tight = tight_or.MoveValue();
+    OocQueryMetrics metrics;
+    OocQueryScope outer(&metrics, &tight);
+
+    auto ctx = database_->BeginContext();
+    SqlEngine engine(*database_);
+    const auto oom = engine.Execute(ctx, "ANALYZE an_t");
+    EXPECT_FALSE(oom.HasValue());
+    EXPECT_EQ(oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(tight.UsedBytes(), 0U);
+    EXPECT_EQ(OocQueryScope::CurrentScope(), &outer);
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  EXPECT_EQ(budget.QueryUsed(), used_before);
+  EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
 }
 
 }  // namespace tinylamb
