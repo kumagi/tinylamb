@@ -4356,7 +4356,9 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   const double lr = left.estimated_rows;
   const double rr = inf ? std::max(right.estimated_rows, ToD(rst->Rows()))
                         : right.estimated_rows;
-  if (rr > 0.0 && lr < rr * 4.0 && rsc.ColumnCount() < 6) {
+  // Gate on physical table width so projection pushdown narrowing `rsc` to
+  // {key, payload} on a wide table does not disable late materialization.
+  if (rr > 0.0 && lr < rr * 4.0 && phys.ColumnCount() < 6) {
     return {};
   }
   std::vector<slot_t> rproj;
