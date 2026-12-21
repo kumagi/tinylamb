@@ -471,6 +471,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
     compiled.double_payload = true;
     compiled.double_constant =
         static_cast<double>(compiled.constant.value.int_value);
+    compiled.constant = Value(compiled.double_constant);
   } else if (OneOf(const_type, VT::kInt64, VT::kDate)) {
     compiled.int_payload = true;
     compiled.int_constant = compiled.constant.value.int_value;
@@ -1012,55 +1013,120 @@ bool CollectResidualColumnSlots(  // NOLINT(misc-no-recursion)
 template <typename T>
 bool TryMergeContiguousIntervals(
     const Vec<CompiledScanFilter::DisjunctiveBranch>& branches,
-    Vec<SimpleComparePredicate>* out_simple, auto&& extract_bounds) {
+    slot_t common_col, Vec<SimpleComparePredicate>* out_simple,
+    Vec<slot_t>* out_not_null, auto&& extract_value) {
   struct Item {
-    T lo{}, hi{};
-    const SimpleComparePredicate *lo_pred{nullptr}, *hi_pred{nullptr};
+    bool has_lo{false};
+    bool lo_inc{false};
+    T lo{};
+    const SimpleComparePredicate* lo_pred{nullptr};
+    bool has_hi{false};
+    bool hi_inc{false};
+    T hi{};
+    const SimpleComparePredicate* hi_pred{nullptr};
   };
   Vec<Item> items;
   items.reserve(branches.size());
   for (const auto& br : branches) {
-    const SimpleComparePredicate& p0 = br.simple[0];
-    const SimpleComparePredicate& p1 = br.simple[1];
-    const SimpleComparePredicate *ge = nullptr, *le = nullptr;
-    if (p0.op == BO::kGreaterThanEquals && p1.op == BO::kLessThanEquals) {
-      ge = &p0;
-      le = &p1;
-    } else if (p1.op == BO::kGreaterThanEquals &&
-               p0.op == BO::kLessThanEquals) {
-      ge = &p1;
-      le = &p0;
-    } else {
-      return false;
+    Item item;
+    for (const SimpleComparePredicate& p : br.simple) {
+      T val{};
+      if (!extract_value(p, &val)) {
+        return false;
+      }
+      if (p.op == BO::kGreaterThanEquals || p.op == BO::kGreaterThan) {
+        if (item.has_lo) {
+          return false;
+        }
+        item.has_lo = true;
+        item.lo_inc = (p.op == BO::kGreaterThanEquals);
+        item.lo = val;
+        item.lo_pred = &p;
+      } else if (p.op == BO::kLessThanEquals || p.op == BO::kLessThan) {
+        if (item.has_hi) {
+          return false;
+        }
+        item.has_hi = true;
+        item.hi_inc = (p.op == BO::kLessThanEquals);
+        item.hi = val;
+        item.hi_pred = &p;
+      } else {
+        return false;
+      }
     }
-    Item item{.lo_pred = ge, .hi_pred = le};
-    if (!extract_bounds(*ge, *le, &item.lo, &item.hi)) {
+    if (item.has_lo && item.has_hi &&
+        (item.lo > item.hi ||
+         (item.lo == item.hi && (!item.lo_inc || !item.hi_inc)))) {
       return false;
     }
     items.push_back(item);
   }
   rg::sort(items, [](const Item& a, const Item& b) {
-    return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
-  });
-  T cur_hi = items[0].hi;
-  const SimpleComparePredicate* best_hi = items[0].hi_pred;
-  for (size_t k = 1; k < items.size(); ++k) {
-    if (items[k].lo > cur_hi) {
-      return false;
+    if (a.has_lo != b.has_lo) {
+      return !a.has_lo;
     }
-    if (items[k].hi > cur_hi) {
-      cur_hi = items[k].hi;
-      best_hi = items[k].hi_pred;
+    if (a.has_lo) {
+      if (a.lo != b.lo) {
+        return a.lo < b.lo;
+      }
+      if (a.lo_inc != b.lo_inc) {
+        return a.lo_inc;
+      }
+    }
+    if (a.has_hi != b.has_hi) {
+      return a.has_hi;
+    }
+    if (a.has_hi && a.hi != b.hi) {
+      return a.hi < b.hi;
+    }
+    return a.has_hi && !a.hi_inc && b.hi_inc;
+  });
+  Item cur = items[0];
+  for (size_t k = 1; k < items.size(); ++k) {
+    const Item& next = items[k];
+    if (cur.has_hi && next.has_lo) {
+      const bool touches = next.lo < cur.hi ||
+                           (next.lo == cur.hi && (cur.hi_inc || next.lo_inc));
+      if (!touches) {
+        return false;
+      }
+    }
+    if (!next.has_hi) {
+      cur.has_hi = false;
+      cur.hi_inc = false;
+      cur.hi_pred = nullptr;
+    } else if (cur.has_hi &&
+               (next.hi > cur.hi ||
+                (next.hi == cur.hi && next.hi_inc && !cur.hi_inc))) {
+      cur.hi = next.hi;
+      cur.hi_inc = next.hi_inc;
+      cur.hi_pred = next.hi_pred;
     }
   }
-  out_simple->push_back(*items[0].lo_pred);
-  out_simple->push_back(*best_hi);
+  if (!cur.has_lo && !cur.has_hi) {
+    // For DOUBLE, out_not_null is null because NaN fails every ordered
+    // comparison and must not collapse to IS NOT NULL.
+    if (out_not_null == nullptr) {
+      return false;
+    }
+    if (rg::find(*out_not_null, common_col) == out_not_null->end()) {
+      out_not_null->push_back(common_col);
+    }
+    return true;
+  }
+  if (cur.has_lo) {
+    out_simple->push_back(*cur.lo_pred);
+  }
+  if (cur.has_hi) {
+    out_simple->push_back(*cur.hi_pred);
+  }
   return true;
 }
 
 bool TryCollapseContiguousIntervals(
     const Vec<CompiledScanFilter::DisjunctiveBranch>& branches,
-    const Schema& schema, Vec<SimpleComparePredicate>* out_simple) {
+    const Schema& schema, Vec<SimpleComparePredicate>* out_simple,
+    Vec<slot_t>* out_not_null) {
   if (branches.size() < 2) {
     return false;
   }
@@ -1068,57 +1134,50 @@ bool TryCollapseContiguousIntervals(
   bool is_dbl = false;
   for (size_t bi = 0; bi < branches.size(); ++bi) {
     const auto& br = branches[bi];
-    if (!br.prebuilt_membership.empty() || !br.residual.empty() ||
-        br.simple.size() != 2) {
+    if (!br.prebuilt_membership.empty() || !br.not_null_columns.empty() ||
+        !br.residual.empty() || br.simple.empty() || br.simple.size() > 2) {
       return false;
     }
-    const auto& p0 = br.simple[0];
-    const auto& p1 = br.simple[1];
-    if (p0.column_payload || p1.column_payload || p0.column != p1.column ||
-        p0.column >= schema.ColumnCount()) {
-      return false;
-    }
-    if (bi == 0) {
-      common_col = p0.column;
-      const Column& cmeta = schema.GetColumn(common_col);
-      if (cmeta.IsUnsigned() || cmeta.IsInterval()) {
+    for (size_t pi = 0; pi < br.simple.size(); ++pi) {
+      const auto& p = br.simple[pi];
+      if (p.column_payload || p.constant.IsNull() ||
+          p.column >= schema.ColumnCount()) {
         return false;
       }
-      if (cmeta.Type() == VT::kDouble) {
-        is_dbl = true;
-      } else if (!OneOf(cmeta.Type(), VT::kInt64, VT::kDate)) {
+      if (bi == 0 && pi == 0) {
+        common_col = p.column;
+        const Column& cmeta = schema.GetColumn(common_col);
+        if (cmeta.IsUnsigned() || cmeta.IsInterval()) {
+          return false;
+        }
+        if (cmeta.Type() == VT::kDouble) {
+          is_dbl = true;
+        } else if (!OneOf(cmeta.Type(), VT::kInt64, VT::kDate)) {
+          return false;
+        }
+      } else if (p.column != common_col) {
         return false;
       }
-    } else if (p0.column != common_col) {
-      return false;
     }
   }
   if (is_dbl) {
     return TryMergeContiguousIntervals<double>(
-        branches, out_simple,
-        [](const SimpleComparePredicate& ge, const SimpleComparePredicate& le,
-           double* lo, double* hi) {
-          if (!ge.double_payload || !le.double_payload ||
-              std::isnan(ge.double_constant) ||
-              std::isnan(le.double_constant) ||
-              ge.double_constant > le.double_constant) {
+        branches, common_col, out_simple, /*out_not_null=*/nullptr,
+        [](const SimpleComparePredicate& p, double* out) {
+          if (!p.double_payload || std::isnan(p.double_constant)) {
             return false;
           }
-          *lo = ge.double_constant;
-          *hi = le.double_constant;
+          *out = p.double_constant;
           return true;
         });
   }
   return TryMergeContiguousIntervals<int64_t>(
-      branches, out_simple,
-      [](const SimpleComparePredicate& ge, const SimpleComparePredicate& le,
-         int64_t* lo, int64_t* hi) {
-        if (!ge.int_payload || !le.int_payload ||
-            ge.int_constant > le.int_constant) {
+      branches, common_col, out_simple, out_not_null,
+      [](const SimpleComparePredicate& p, int64_t* out) {
+        if (!p.int_payload || p.constant.IsUnsigned()) {
           return false;
         }
-        *lo = ge.int_constant;
-        *hi = le.int_constant;
+        *out = p.int_constant;
         return true;
       });
 }
@@ -1304,6 +1363,7 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
                   sub_b.simple = branch.simple;
                   sub_b.simple.push_back(std::move(sc));
                   sub_b.prebuilt_membership = branch.prebuilt_membership;
+                  sub_b.not_null_columns = branch.not_null_columns;
                   new_branches.push_back(std::move(sub_b));
                 }
                 continue;
@@ -1317,9 +1377,9 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
           }
           new_branches.push_back(std::move(branch));
         }
-        if (all_branches_usable &&
-            TryCollapseContiguousIntervals(new_branches, schema,
-                                           &compiled.simple)) {
+        if (all_branches_usable && TryCollapseContiguousIntervals(
+                                       new_branches, schema, &compiled.simple,
+                                       &compiled.not_null_columns)) {
           continue;
         }
         if (eff_predicate != predicate) {

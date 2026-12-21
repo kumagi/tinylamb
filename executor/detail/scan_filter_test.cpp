@@ -1164,5 +1164,169 @@ TEST(ScanFilterTest, WideDisjunctionCrossProductCompilesUpTo128Branches) {
   EXPECT_EQ(filter.disjunctive_branches.size(), 64U);
 }
 
+TEST(ScanFilterTest, ExactIntLiteralAgainstDoubleNormalizesConstantType) {
+  const Schema schema("test", {Column(ColumnName("d"), ValueType::kDouble)});
+  constexpr int64_t kExactMax = int64_t{1} << 53;
+  const Expression in_range = BinaryExpressionExp(
+      ColumnValueExp("d"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(kExactMax)));
+  const Expression neg_range =
+      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(-kExactMax)));
+  const Expression out_of_range =
+      BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(kExactMax + 1)));
+
+  const auto hi = TryCompileSimpleCompare(in_range, schema);
+  const auto lo = TryCompileSimpleCompare(neg_range, schema);
+  const auto big = TryCompileSimpleCompare(out_of_range, schema);
+
+  ASSERT_TRUE(hi.has_value());
+  EXPECT_TRUE(hi->double_payload);
+  EXPECT_EQ(hi->constant.type, ValueType::kDouble);
+  EXPECT_EQ(hi->double_constant, static_cast<double>(kExactMax));
+  ASSERT_TRUE(lo.has_value());
+  EXPECT_TRUE(lo->double_payload);
+  EXPECT_EQ(lo->constant.type, ValueType::kDouble);
+  EXPECT_EQ(lo->double_constant, static_cast<double>(-kExactMax));
+  if (big.has_value()) {
+    EXPECT_FALSE(big->double_payload);
+  }
+}
+
+TEST(ScanFilterTest, CollapsesOneSidedAndOpenClosedContiguousIntervals) {
+  using BO = BinaryOperation;
+  const Schema schema("test", {Column(ColumnName("d"), ValueType::kDouble),
+                               Column(ColumnName("i"), ValueType::kInt64),
+                               Column(ColumnName("other"), ValueType::kInt64)});
+  auto cmp = [](const char* col, BO op, Value v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op,
+                               ConstantValueExp(std::move(v)));
+  };
+  auto band = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kAnd, std::move(b));
+  };
+  auto bor = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kOr, std::move(b));
+  };
+  auto eval_worker = [&](const CompiledScanFilter& f, const Row& r) {
+    const auto progs = relational_detail::CompileWorkerFilter(f, schema);
+    relational_detail::WorkerScanFilterPrograms::Cursor cur(progs);
+    return MatchScanFilterWorker(r, schema, f, cur);
+  };
+
+  // (-inf, 250] U [100, 200] U [150, 300] => d <= 300.0 (with INT64 literals)
+  // and [50, +inf) U [100, 200] U [150, 300] => d >= 50.0.
+  const Expression upper_or =
+      bor(bor(cmp("d", BO::kLessThanEquals, Value(int64_t{250})),
+              band(cmp("d", BO::kGreaterThanEquals, Value(int64_t{100})),
+                   cmp("d", BO::kLessThanEquals, Value(int64_t{200})))),
+          band(cmp("d", BO::kGreaterThanEquals, Value(int64_t{150})),
+               cmp("d", BO::kLessThanEquals, Value(int64_t{300}))));
+  const Expression lower_or =
+      bor(bor(cmp("d", BO::kGreaterThanEquals, Value(int64_t{50})),
+              band(cmp("d", BO::kGreaterThanEquals, Value(int64_t{100})),
+                   cmp("d", BO::kLessThanEquals, Value(int64_t{200})))),
+          band(cmp("d", BO::kGreaterThanEquals, Value(int64_t{150})),
+               cmp("d", BO::kLessThanEquals, Value(int64_t{300}))));
+
+  const CompiledScanFilter collapsed =
+      CompileScanFilter({upper_or, lower_or}, schema);
+
+  EXPECT_TRUE(collapsed.residual.empty());
+  EXPECT_TRUE(collapsed.disjunctive_branches.empty());
+  ASSERT_EQ(collapsed.simple.size(), 2U);
+  EXPECT_EQ(collapsed.simple[0].op, BO::kLessThanEquals);
+  EXPECT_EQ(collapsed.simple[0].constant.type, ValueType::kDouble);
+  EXPECT_EQ(collapsed.simple[0].double_constant, 300.0);
+  EXPECT_EQ(collapsed.simple[1].op, BO::kGreaterThanEquals);
+  EXPECT_EQ(collapsed.simple[1].constant.type, ValueType::kDouble);
+  EXPECT_EQ(collapsed.simple[1].double_constant, 50.0);
+
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const CompiledScanFilter upper_only = CompileScanFilter({upper_or}, schema);
+  ASSERT_EQ(upper_only.simple.size(), 1U);
+  EXPECT_TRUE(upper_only.disjunctive_branches.empty());
+  for (const Value& v :
+       {Value(), Value(qnan), Value(-inf), Value(-0.0), Value(0.0),
+        Value(275.0), Value(300.0), Value(300.5), Value(inf)}) {
+    const Row r({v, Value(int64_t{0}), Value(int64_t{0})});
+    const auto ast = upper_or->TryEvaluate(r, schema);
+    ASSERT_TRUE(ast.HasValue());
+    const int want = (!ast.Value().IsNull() && ast.Value().Truthy()) ? 1 : 0;
+    EXPECT_EQ(eval_worker(upper_only, r), want) << v;
+  }
+
+  // Touching half-open [1, 5) U [5, 10] collapses; open-open [1, 5) U (5, 10]
+  // has a gap at 5 and must not collapse.
+  const CompiledScanFilter touching =
+      CompileScanFilter({bor(band(cmp("d", BO::kGreaterThanEquals, Value(1.0)),
+                                  cmp("d", BO::kLessThan, Value(5.0))),
+                             band(cmp("d", BO::kGreaterThanEquals, Value(5.0)),
+                                  cmp("d", BO::kLessThanEquals, Value(10.0))))},
+                        schema);
+  EXPECT_TRUE(touching.disjunctive_branches.empty());
+  EXPECT_EQ(touching.simple.size(), 2U);
+
+  const CompiledScanFilter gap =
+      CompileScanFilter({bor(band(cmp("d", BO::kGreaterThanEquals, Value(1.0)),
+                                  cmp("d", BO::kLessThan, Value(5.0))),
+                             band(cmp("d", BO::kGreaterThan, Value(5.0)),
+                                  cmp("d", BO::kLessThanEquals, Value(10.0))))},
+                        schema);
+  EXPECT_EQ(gap.disjunctive_branches.size(), 2U);
+  EXPECT_EQ(eval_worker(gap, Row({Value(5.0), Value(0), Value(0)})), 0);
+
+  // Full-domain DOUBLE (-inf, 5] U [0, +inf) must NOT collapse to IS NOT NULL
+  // because NaN fails both branches; INT64 collapses to IS NOT NULL.
+  const CompiledScanFilter dbl_all =
+      CompileScanFilter({bor(cmp("d", BO::kLessThanEquals, Value(5.0)),
+                             cmp("d", BO::kGreaterThanEquals, Value(0.0)))},
+                        schema);
+  EXPECT_EQ(dbl_all.disjunctive_branches.size(), 2U);
+  EXPECT_EQ(eval_worker(dbl_all, Row({Value(qnan), Value(0), Value(0)})), 0);
+  EXPECT_EQ(eval_worker(dbl_all, Row({Value(-0.0), Value(0), Value(0)})), 1);
+
+  const CompiledScanFilter int_all = CompileScanFilter(
+      {bor(cmp("i", BO::kLessThanEquals, Value(int64_t{5})),
+           cmp("i", BO::kGreaterThanEquals, Value(int64_t{0})))},
+      schema);
+  EXPECT_TRUE(int_all.disjunctive_branches.empty());
+  EXPECT_TRUE(int_all.simple.empty());
+  ASSERT_EQ(int_all.not_null_columns.size(), 1U);
+  EXPECT_EQ(int_all.not_null_columns[0], 1U);
+  EXPECT_EQ(eval_worker(int_all, Row({Value(0.0), Value(), Value(0)})), 0);
+  EXPECT_EQ(eval_worker(int_all, Row({Value(0.0), Value(99), Value(0)})), 1);
+
+  // A branch carrying IS NOT NULL on another column must not be dropped by
+  // interval collapsing.
+  const Expression guarded_or =
+      bor(band(band(cmp("i", BO::kGreaterThanEquals, Value(int64_t{1})),
+                    cmp("i", BO::kLessThanEquals, Value(int64_t{5}))),
+               UnaryExpressionExp(ColumnValueExp("other"),
+                                  UnaryOperation::kIsNotNull)),
+          band(cmp("i", BO::kGreaterThanEquals, Value(int64_t{5})),
+               cmp("i", BO::kLessThanEquals, Value(int64_t{10}))));
+  const CompiledScanFilter guarded = CompileScanFilter({guarded_or}, schema);
+  EXPECT_EQ(guarded.disjunctive_branches.size(), 2U);
+  EXPECT_EQ(eval_worker(guarded, Row({Value(0.0), Value(3), Value()})), 0);
+  EXPECT_EQ(eval_worker(guarded, Row({Value(0.0), Value(3), Value(1)})), 1);
+  EXPECT_EQ(eval_worker(guarded, Row({Value(0.0), Value(7), Value()})), 1);
+
+  // Expanding a residual IN list inside a disjunctive branch must preserve
+  // branch.not_null_columns.
+  const Expression in_with_nn = bor(
+      band(InExpressionExp(ColumnValueExp("d"), {ConstantValueExp(Value(1.0)),
+                                                 ConstantValueExp(Value(2.0))}),
+           UnaryExpressionExp(ColumnValueExp("other"),
+                              UnaryOperation::kIsNotNull)),
+      cmp("i", BO::kEquals, Value(int64_t{42})));
+  const CompiledScanFilter in_filter = CompileScanFilter({in_with_nn}, schema);
+  EXPECT_EQ(eval_worker(in_filter, Row({Value(1.0), Value(0), Value()})), 0);
+  EXPECT_EQ(eval_worker(in_filter, Row({Value(1.0), Value(0), Value(9)})), 1);
+  EXPECT_EQ(eval_worker(in_filter, Row({Value(9.0), Value(42), Value()})), 1);
+}
+
 }  // namespace
 }  // namespace tinylamb
