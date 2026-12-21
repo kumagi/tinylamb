@@ -3343,6 +3343,60 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
     const LowerCtx transfer{ctx, graph, high, &tracker, nullptr, frame};
     RETURN_IF_FAIL(transfer.Emit(*edge.input, &xfer));
     tracker.recording_transfer_scan = false;
+    vector<slot_t> src_key_slots = edge.src_key_slots;
+    const size_t xfer_width = xfer.schema.ColumnCount();
+    auto* scan = Dyn<ParallelTableScanSource>(xfer.source.get());
+    if (xfer.operators.empty() && xfer.source != nullptr &&
+        (!scan || ScanProjectionEnabled()) && xfer_width > 0) {
+      vector<size_t> key_layout;
+      key_layout.reserve(src_key_slots.size());
+      bool layout_ok = true;
+      for (const slot_t slot : src_key_slots) {
+        if (slot >= xfer_width) {
+          layout_ok = false;
+          break;
+        }
+        key_layout.push_back(slot);
+      }
+      if (layout_ok) {
+        if (const auto it = tracker.transfer_leaf_sources.find(edge.source);
+            it != tracker.transfer_leaf_sources.end() &&
+            rg::find(it->second, xfer.source) != it->second.end()) {
+          for (const auto& [prev_sink, prev_edge] : standalone_sinks) {
+            (void)prev_sink;
+            if (prev_edge->target != edge.source) continue;
+            for (const slot_t dst_key : prev_edge->dst_key_slots) {
+              if (const auto slot = tracker.TargetSlot(xfer.source, dst_key)) {
+                if (*slot < xfer_width) key_layout.push_back(*slot);
+              }
+            }
+          }
+        }
+        rg::sort(key_layout);
+        const auto unique_end =
+            std::unique(key_layout.begin(), key_layout.end());
+        key_layout.erase(unique_end, key_layout.end());
+        if (!key_layout.empty() && key_layout.size() < xfer_width &&
+            xfer.source->BindOutputColumns(key_layout, xfer_width)) {
+          if (scan) tracker.Restrict(xfer.source, key_layout);
+          if (graph->state_plan) {
+            graph->state_plan->Add([source = xfer.source, key_layout,
+                                    xfer_width](PipelineSlots& slots) {
+              auto local = slots.Get(source);
+              if (!local || !local->BindOutputColumns(key_layout, xfer_width)) {
+                slots.status =
+                    Err(SC::kInvalidArgument, "region column layout changed");
+              }
+            });
+          }
+          xfer.schema = SelectSchema(xfer.schema, key_layout);
+          for (slot_t& slot : src_key_slots) {
+            const auto pos = rg::find(key_layout, static_cast<size_t>(slot));
+            slot = static_cast<slot_t>(pos - key_layout.begin());
+          }
+        }
+      }
+    }
     if (const auto it = tracker.transfer_leaf_sources.find(edge.source);
         it != tracker.transfer_leaf_sources.end()) {
       for (const auto& [prev_sink, prev_edge] : standalone_sinks) {
@@ -3354,7 +3408,7 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
       }
     }
     auto sink = make_shared<OocTransferFilterBuildSink>(
-        edge.src_key_slots, edge.key_types,
+        std::move(src_key_slots), edge.key_types,
         edge.backward ? "RptTransferBuildBwd" : "RptTransferBuild");
     PushStage(graph, "", std::move(xfer.source), std::move(xfer.operators),
               sink);
