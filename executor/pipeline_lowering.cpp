@@ -3237,8 +3237,21 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
   graph->output_schema = std::move(output.schema);
   FinalizeGraphPasses(query.memory, graph);
   // Re-evaluate the scalar grant exception against each new activation.
-  if (query.memory.scalar_stream && graph->stages.size() == 2 &&
-      graph->stages[0].sink && !graph->stages[1].sink &&
+  // Pure ungrouped scalar aggregates without DISTINCT/collection state hold
+  // O(1) state per worker and do not need a pre-reserved query grant, whether
+  // lowered via grouped_pipeline_lowering or directly from Cascades.
+  const auto* scalar_agg =
+      graph->stages.size() == 2
+          ? Dyn<const OocGroupAggSink>(graph->stages[0].sink.get())
+          : nullptr;
+  const bool scalar_stream =
+      query.memory.scalar_stream ||
+      (query.memory.working_set == 0 && scalar_agg != nullptr &&
+       scalar_agg->IsBoundedScalarAggregate());
+  if (scalar_stream && graph->stages.size() == 2 && graph->stages[0].sink &&
+      !graph->stages[1].sink &&
+      (!graph->stages[0].source ||
+       !graph->stages[0].source->RequiresBufferMemoryGrant()) &&
       (!graph->stages[1].source ||
        !graph->stages[1].source->RequiresBufferMemoryGrant())) {
     graph->estimated_grant_bytes = 0;

@@ -4231,6 +4231,17 @@ bool OocGroupAggSink::SupportsParallelConsume() const noexcept {
   return st.ok() && ok;
 }
 
+bool OocGroupAggSink::IsBoundedScalarAggregate() const noexcept {
+  if (!group_keys_.empty()) {
+    return false;
+  }
+  const bool has_distinct = std::ranges::any_of(
+      aggregates_, [](const AggregateExpression* agg) noexcept {
+        return agg != nullptr && agg->Distinct();
+      });
+  return !has_distinct && SupportsParallelConsume();
+}
+
 void OocGroupAggSink::SetHavingPredicate(Expression predicate) {
   having_predicate_ = std::move(predicate);
   having_conjuncts_ = having_predicate_ ? SplitConjuncts(having_predicate_)

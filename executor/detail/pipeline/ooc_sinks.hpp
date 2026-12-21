@@ -354,6 +354,9 @@ class OocGroupAggSink final : public PipelineSink {
   void SetGroupEstimate(size_t domain, size_t rows);
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  // True for ungrouped scalar aggregates whose accumulators hold O(1) state
+  // per worker (no DISTINCT, group-context modifiers, or collection state).
+  [[nodiscard]] bool IsBoundedScalarAggregate() const noexcept;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }

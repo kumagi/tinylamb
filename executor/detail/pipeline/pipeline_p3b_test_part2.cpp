@@ -12946,5 +12946,101 @@ TEST(PipelineP3bTest, GroupAggAnyValueParallelConsumeAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, BoundedScalarAggregateSkipsPreReservedGrant) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("scalar_grant_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(w, schema).GetStatus());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const TableStatistics ts = TableStatistics(schema).ScaleToRows(17000);
+  Plan scan = std::make_shared<FullScanPlan>(tbl, ts);
+  auto make_scalar = [&](Plan child, AggregationType type, Expression arg,
+                         bool distinct, AggregationStrategy strategy) -> Plan {
+    std::vector<NamedExpression> aggs;
+    aggs.emplace_back("a", std::make_shared<AggregateExpression>(
+                               type, std::move(arg), distinct));
+    return std::make_shared<AggregationPlan>(std::move(child), std::move(aggs),
+                                             strategy);
+  };
+
+  // Pure O(1) ungrouped scalar aggregates (both kHash and kStream, with an
+  // outer projection, and on retained HighQuery replay) skip pre-reserving a
+  // multi-worker query grant while keeping requested_dop intact.
+  for (AggregationStrategy strategy :
+       {AggregationStrategy::kHash, AggregationStrategy::kStream}) {
+    Plan agg = make_scalar(scan, AggregationType::kSum, ColumnValueExp("t.v"),
+                           false, strategy);
+    Plan proj = std::make_shared<ProjectionPlan>(
+        agg, std::vector<NamedExpression>{
+                 {"out", BinaryExpressionExp(ColumnValueExp("a"),
+                                             BinaryOperation::kAdd,
+                                             ConstantValueExp(Value(0.0)))}});
+    PipelineLoweringOptions opts;
+    opts.requested_dop = PipelineLoweringOptions::kAutoDop;
+    std::optional<HighQuery> retained;
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(proj, ro, opts, &retained));
+    ASSERT_EQ(graph.stages.size(), 2U);
+    EXPECT_EQ(graph.estimated_grant_bytes, 0U);
+    EXPECT_EQ(graph.min_grant_bytes, 0U);
+    ASSERT_TRUE(retained.has_value());
+    PipelineGraph replay;
+    replay.SetAutoDop(retained->memory);
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(*retained, ro, &replay));
+    EXPECT_EQ(replay.estimated_grant_bytes, 0U);
+    EXPECT_EQ(replay.min_grant_bytes, 0U);
+    EXPECT_EQ(replay.requested_dop, graph.requested_dop);
+  }
+
+  // DISTINCT, collection, and grouped aggregates retain a query grant.
+  Plan count_distinct =
+      make_scalar(scan, AggregationType::kCount, ColumnValueExp("t.v"), true,
+                  AggregationStrategy::kHash);
+  Plan array_agg =
+      make_scalar(scan, AggregationType::kArrayAgg, ColumnValueExp("t.v"),
+                  false, AggregationStrategy::kHash);
+  AggregatePayload grouped_payload;
+  grouped_payload.group_keys = {{"k", ColumnValueExp("t.k")}};
+  grouped_payload.aggregates = {
+      {"s", std::make_shared<AggregateExpression>(
+                AggregationType::kSum, ColumnValueExp("t.v"), false)}};
+  Plan grouped =
+      std::make_shared<HashAggregatePlan>(scan, std::move(grouped_payload));
+
+  // Buffering Stage 0 sources (reservoir sample, lazy cross join) also keep
+  // their query grant even under a pure scalar COUNT(*).
+  TableSampleSpec res_spec;
+  res_spec.method = TableSampleMethod::kReservoir;
+  res_spec.unit = TableSampleUnit::kRows;
+  res_spec.size = ConstantValueExp(Value(int64_t{100}));
+  Plan count_over_reservoir = make_scalar(
+      std::make_shared<SamplePlan>(scan, res_spec), AggregationType::kCount,
+      ColumnValueExp("*"), false, AggregationStrategy::kHash);
+  const Schema r_schema("r", {Column("x", ValueType::kInt64)});
+  Plan r_vals = std::make_shared<ValuesPlan>(
+      r_schema, std::vector<Row>{Row({Value(int64_t{1})})});
+  Plan cross = std::make_shared<ProductPlan>(scan, r_vals);
+  Plan count_over_cross =
+      make_scalar(cross, AggregationType::kCount, ColumnValueExp("*"), false,
+                  AggregationStrategy::kHash);
+
+  for (const Plan& plan : {count_distinct, array_agg, grouped,
+                           count_over_reservoir, count_over_cross}) {
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, ro));
+    EXPECT_GT(graph.estimated_grant_bytes, 0U);
+    EXPECT_GT(graph.min_grant_bytes, 0U);
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
