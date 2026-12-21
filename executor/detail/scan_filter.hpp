@@ -58,6 +58,7 @@ struct SimpleComparePredicate {
   // Set at compile time for plain strings to compare bytes directly.
   bool plain_string_payload{false};
   bool date_string_payload{false};
+  bool timestamp_payload{false};
   bool column_payload{false};
   slot_t right_column{0};
 };

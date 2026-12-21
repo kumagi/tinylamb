@@ -125,7 +125,11 @@ BO FlipCompare(BO op) {
 }
 
 bool IsIntLike(const Value& v) {
-  return v.type == VT::kInt64 || v.type == VT::kDate;
+  return v.type == VT::kInt64 || v.type == VT::kDate || v.type == VT::kTime;
+}
+
+bool IsNativeTemporal(VT t) {
+  return OneOf(t, VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval);
 }
 
 bool RecordExactEval(StatusOr<Value> cmp, Status* error) {
@@ -216,12 +220,17 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
     if (left.IsNull() || right.IsNull()) {
       return false;
     }
-    if (IsIntLike(left) && IsIntLike(right)) {
+    if (left.type == right.type && IsIntLike(left)) {
       if (left.IsUnsigned() || right.IsUnsigned()) {
         return RecordExactEval(TryBinary(pred.op, left, right), error);
       }
       return ComparePositional(pred.op, left.value.int_value,
                                right.value.int_value);
+    }
+    if (left.type == right.type &&
+        OneOf(left.type, VT::kTimestamp, VT::kDatetime)) {
+      return ComparePositional(pred.op, left.value.timestamp_value,
+                               right.value.timestamp_value);
     }
     if (left.type == VT::kVarChar && right.type == VT::kVarChar &&
         !left.IsCaseInsensitive() && !right.IsCaseInsensitive() &&
@@ -285,8 +294,14 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
     }
     return RecordExactEval(TryBinary(pred.op, value, pred.constant), error);
   }
-  if (pred.int_payload && IsIntLike(value)) {
+  if (pred.int_payload && value.type == pred.constant.type &&
+      IsIntLike(value)) {
     return ComparePositional(pred.op, value.value.int_value, pred.int_constant);
+  }
+  if (pred.timestamp_payload && value.type == pred.constant.type &&
+      OneOf(value.type, VT::kTimestamp, VT::kDatetime)) {
+    return ComparePositional(pred.op, value.value.timestamp_value,
+                             pred.constant.value.timestamp_value);
   }
   if (pred.double_payload && value.type == VT::kDouble) {
     return ComparePositional(pred.op, value.value.double_value,
@@ -295,14 +310,17 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
   if (value.type == VT::kNumeric || pred.constant.type == VT::kNumeric) {
     return RecordExactEval(TryBinary(pred.op, value, pred.constant), error);
   }
-  if (IsIntLike(value) && IsIntLike(pred.constant)) {
+  if (value.type == pred.constant.type && IsIntLike(value)) {
     return ComparePositional(pred.op, value.value.int_value,
                              pred.constant.value.int_value);
+  }
+  if (IsNativeTemporal(value.type) || IsNativeTemporal(pred.constant.type)) {
+    return RecordExactEval(TryBinary(pred.op, value, pred.constant), error);
   }
   const auto as_double = [](const Value& v) -> Opt<double> {
     return v.type == VT::kDouble
                ? Opt<double>(v.value.double_value)
-               : (IsIntLike(v)
+               : (v.type == VT::kInt64
                       ? Opt<double>(static_cast<double>(v.value.int_value))
                       : std::nullopt);
   };
@@ -404,8 +422,8 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
     }
     const VT lt = schema.GetColumn(*l_off).Type();
     const VT rt = schema.GetColumn(*r_off).Type();
-    if (lt != rt ||
-        !OneOf(lt, VT::kInt64, VT::kDate, VT::kDouble, VT::kVarChar)) {
+    if (lt != rt || !OneOf(lt, VT::kInt64, VT::kDate, VT::kTime, VT::kTimestamp,
+                           VT::kDatetime, VT::kDouble, VT::kVarChar)) {
       return std::nullopt;
     }
     SimpleComparePredicate compiled;
@@ -434,6 +452,10 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
   const auto is_num = [](VT t) {
     return OneOf(t, VT::kInt64, VT::kDouble, VT::kNumeric);
   };
+  if ((IsNativeTemporal(col_type) || IsNativeTemporal(const_type)) &&
+      col_type != const_type) {
+    return std::nullopt;
+  }
   if ((col_type == VT::kDate && is_num(const_type)) ||
       (const_type == VT::kDate && is_num(col_type)) ||
       (is_num(col_type) && const_type == VT::kVarChar) ||
@@ -472,9 +494,11 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
     compiled.double_constant =
         static_cast<double>(compiled.constant.value.int_value);
     compiled.constant = Value(compiled.double_constant);
-  } else if (OneOf(const_type, VT::kInt64, VT::kDate)) {
+  } else if (OneOf(const_type, VT::kInt64, VT::kDate, VT::kTime)) {
     compiled.int_payload = true;
     compiled.int_constant = compiled.constant.value.int_value;
+  } else if (OneOf(const_type, VT::kTimestamp, VT::kDatetime)) {
+    compiled.timestamp_payload = true;
   } else if (const_type == VT::kDouble) {
     const double d = compiled.constant.value.double_value;
     bool translated = false;
@@ -507,7 +531,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
   }
   if (!compiled.int_payload && !compiled.double_payload &&
       !compiled.plain_string_payload && !compiled.date_string_payload &&
-      !compiled.column_payload) {
+      !compiled.timestamp_payload && !compiled.column_payload) {
     return std::nullopt;
   }
   return compiled;
@@ -557,8 +581,8 @@ bool IsNonThrowingScanComparison(const Expr& predicate, const Schema& schema) {
     return false;
   }
   const auto scalar = [](VT t) {
-    return OneOf(t, VT::kNull, VT::kInt64, VT::kDate, VT::kDouble,
-                 VT::kVarChar);
+    return OneOf(t, VT::kNull, VT::kInt64, VT::kDate, VT::kTime, VT::kTimestamp,
+                 VT::kDatetime, VT::kDouble, VT::kVarChar);
   };
   return scalar(*left) && scalar(*right) &&
          TryCompileSimpleCompare(predicate, schema).has_value();
@@ -625,7 +649,8 @@ bool IsNonThrowingLocalFilter(  // NOLINT(misc-no-recursion)
       return false;
     }
     const VT col_type = local_schema.GetColumn(*offset).Type();
-    if (!OneOf(col_type, VT::kInt64, VT::kDate, VT::kDouble, VT::kVarChar)) {
+    if (!OneOf(col_type, VT::kInt64, VT::kDate, VT::kTime, VT::kTimestamp,
+               VT::kDatetime, VT::kInterval, VT::kDouble, VT::kVarChar)) {
       return false;
     }
     return rg::all_of(in.list_, [&](const Expr& item) {
@@ -836,7 +861,7 @@ Opt<PrebuiltMembershipPredicate> TryCompileConstantInMembership(
   const Column& probe_col = schema.GetColumn(*offset);
   const VT probe_type = probe_col.Type();
   if (probe_col.IsInterval() || probe_col.IsUnsigned() ||
-      !OneOf(probe_type, VT::kInt64, VT::kDate, VT::kVarChar)) {
+      !OneOf(probe_type, VT::kInt64, VT::kDate, VT::kTime, VT::kVarChar)) {
     return std::nullopt;
   }
   PrebuiltMembershipPredicate compiled;
@@ -1152,7 +1177,7 @@ bool TryCollapseContiguousIntervals(
         }
         if (cmeta.Type() == VT::kDouble) {
           is_dbl = true;
-        } else if (!OneOf(cmeta.Type(), VT::kInt64, VT::kDate)) {
+        } else if (!OneOf(cmeta.Type(), VT::kInt64, VT::kDate, VT::kTime)) {
           return false;
         }
       } else if (p.column != common_col) {
@@ -1271,11 +1296,14 @@ void OrderResidualsByCost(Exprs* residual, const Schema& schema) {
       }
       const TT lt = b.Left()->ResultType(schema).GetType();
       const TT rt = b.Right()->ResultType(schema).GetType();
-      if (OneOf(lt, TT::kInteger, TT::kBigInt, TT::kDate) ||
-          OneOf(rt, TT::kInteger, TT::kBigInt, TT::kDate)) {
+      if (OneOf(lt, TT::kInteger, TT::kBigInt, TT::kDate, TT::kTime) ||
+          OneOf(rt, TT::kInteger, TT::kBigInt, TT::kDate, TT::kTime)) {
         return 2;
       }
-      return (lt == TT::kDouble || rt == TT::kDouble) ? 3 : 6;
+      return (OneOf(lt, TT::kDouble, TT::kTimestamp, TT::kDatetime) ||
+              OneOf(rt, TT::kDouble, TT::kTimestamp, TT::kDatetime))
+                 ? 3
+                 : 6;
     }
     return 10;
   };
@@ -1291,6 +1319,8 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
                                              bool compile_residual) {
   CompiledScanFilter compiled;
   for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    // Legacy kVarChar-tagged INTERVAL columns bail out to avoid string
+    // predicate confusion; native kInterval is rejected per-predicate above.
     if (schema.GetColumn(i).IsInterval()) {
       compiled.residual = predicates;
       return compiled;

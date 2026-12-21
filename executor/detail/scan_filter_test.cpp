@@ -1328,5 +1328,164 @@ TEST(ScanFilterTest, CollapsesOneSidedAndOpenClosedContiguousIntervals) {
   EXPECT_EQ(eval_worker(in_filter, Row({Value(9.0), Value(42), Value()})), 1);
 }
 
+TEST(ScanFilterTest, NativeTemporalCompileMatchAndCrossTypeGuards) {
+  using BO = BinaryOperation;
+  const Schema schema("nt", {Column(ColumnName("ts"), ValueType::kTimestamp),
+                             Column(ColumnName("ts2"), ValueType::kTimestamp),
+                             Column(ColumnName("dt"), ValueType::kDatetime),
+                             Column(ColumnName("tm"), ValueType::kTime),
+                             Column(ColumnName("iv"), ValueType::kInterval),
+                             Column(ColumnName("d"), ValueType::kDate)});
+  const Value ts0 = Value::Timestamp({-1, 0, 0});
+  const Value ts1 = Value::Timestamp({-1, 999'999'999, 0});
+  const Value dt0 = Value::Datetime({-1, 0, 0});
+  const Value dt1 = Value::Datetime({0, 0, 0});
+  const Value tm0 = Value::TimeFromNanos(kTimeMinNanos);
+  const Value tm1 = Value::TimeFromNanos(1'000'000'000LL);
+  const Value tm2 = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value iv0 = Value::Interval({-1, 2, -3});
+  auto cmp = [](const char* col, BO op, Value v) {
+    return BinaryExpressionExp(ColumnValueExp(col), op,
+                               ConstantValueExp(std::move(v)));
+  };
+
+  // Same-type compiles for kTimestamp, kDatetime, kTime, and col-col.
+  const auto ts_pred =
+      TryCompileSimpleCompare(cmp("ts", BO::kLessThan, ts1), schema);
+  ASSERT_TRUE(ts_pred.has_value());
+  EXPECT_TRUE(ts_pred->timestamp_payload);
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({ts0, ts1, dt0, tm0, iv0, Value()}), *ts_pred));
+  EXPECT_FALSE(
+      MatchSimpleCompare(Row({ts1, ts1, dt0, tm0, iv0, Value()}), *ts_pred));
+  EXPECT_FALSE(MatchSimpleCompare(Row({Value(), ts1, dt0, tm0, iv0, Value()}),
+                                  *ts_pred));
+
+  const auto dt_pred =
+      TryCompileSimpleCompare(cmp("dt", BO::kGreaterThan, dt0), schema);
+  ASSERT_TRUE(dt_pred.has_value());
+  EXPECT_TRUE(dt_pred->timestamp_payload);
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({ts0, ts1, dt1, tm0, iv0, Value()}), *dt_pred));
+
+  const auto tm_pred =
+      TryCompileSimpleCompare(cmp("tm", BO::kGreaterThanEquals, tm1), schema);
+  ASSERT_TRUE(tm_pred.has_value());
+  EXPECT_TRUE(tm_pred->int_payload);
+  EXPECT_EQ(tm_pred->int_constant, tm1.value.int_value);
+  EXPECT_FALSE(
+      MatchSimpleCompare(Row({ts0, ts1, dt0, tm0, iv0, Value()}), *tm_pred));
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({ts0, ts1, dt0, tm2, iv0, Value()}), *tm_pred));
+
+  const auto ts_col = TryCompileSimpleCompare(
+      BinaryExpressionExp(ColumnValueExp("ts"), BO::kLessThan,
+                          ColumnValueExp("ts2")),
+      schema);
+  ASSERT_TRUE(ts_col.has_value());
+  EXPECT_TRUE(ts_col->column_payload);
+  EXPECT_TRUE(
+      MatchSimpleCompare(Row({ts0, ts1, dt0, tm0, iv0, Value()}), *ts_col));
+  EXPECT_FALSE(
+      MatchSimpleCompare(Row({ts1, ts0, dt0, tm0, iv0, Value()}), *ts_col));
+
+  // Cross-type comparisons and native kInterval stay out of simple compare.
+  for (const Expression& bad : {
+           cmp("ts", BO::kEquals, Value(int64_t{0})),
+           cmp("ts", BO::kEquals, Value(0.0)),
+           cmp("ts", BO::kEquals, Value("abc")),
+           cmp("ts", BO::kEquals, dt0),
+           cmp("ts", BO::kEquals, tm0),
+           cmp("ts", BO::kEquals, Value::DateFromDays(0)),
+           cmp("tm", BO::kEquals, Value(int64_t{0})),
+           cmp("tm", BO::kEquals, Value(0.0)),
+           cmp("tm", BO::kEquals, Value("00:00:00")),
+           cmp("tm", BO::kEquals, Value::DateFromDays(0)),
+           cmp("d", BO::kEquals, tm0),
+           cmp("iv", BO::kEquals, Value(int64_t{1})),
+           cmp("iv", BO::kEquals, Value("0-0 1 0:0:0")),
+           cmp("iv", BO::kEquals, iv0),
+       }) {
+    EXPECT_FALSE(TryCompileSimpleCompare(bad, schema).has_value())
+        << bad->ToString();
+  }
+
+  // Runtime mismatched cell surfaces an error instead of a silent false.
+  Status err = Status::kSuccess;
+  EXPECT_FALSE(MatchSimpleCompare(
+      Row({Value(int64_t{0}), ts1, dt0, tm0, iv0, Value()}), *ts_pred, &err));
+  EXPECT_FALSE(err.ok());
+  err = Status::kSuccess;
+  EXPECT_FALSE(MatchSimpleCompare(
+      Row({ts0, ts1, dt0, Value(int64_t{0}), iv0, Value()}), *tm_pred, &err));
+  EXPECT_FALSE(err.ok());
+
+  // kTime IN / NOT IN with NULL compiles to prebuilt_membership; sibling
+  // native kInterval column does not disable compilation.
+  const Expression tm_in = InExpressionExp(
+      ColumnValueExp("tm"), {ConstantValueExp(tm0), ConstantValueExp(tm2),
+                             ConstantValueExp(Value())});
+  const CompiledScanFilter in_f = CompileScanFilter({tm_in}, schema);
+  ASSERT_EQ(in_f.prebuilt_membership.size(), 1U);
+  EXPECT_TRUE(in_f.residual.empty());
+  EXPECT_TRUE(
+      relational_detail::BuildIntegerPeeks(in_f, nullptr, schema).empty());
+  auto eval_worker = [&](const CompiledScanFilter& f, const Row& r) {
+    const auto progs = relational_detail::CompileWorkerFilter(f, schema);
+    relational_detail::WorkerScanFilterPrograms::Cursor cur(progs);
+    return MatchScanFilterWorker(r, schema, f, cur);
+  };
+  EXPECT_EQ(eval_worker(in_f, Row({ts0, ts1, dt0, tm0, iv0, Value()})), 1);
+  EXPECT_EQ(eval_worker(in_f, Row({ts0, ts1, dt0, tm1, iv0, Value()})), 0);
+  EXPECT_EQ(eval_worker(in_f, Row({ts0, ts1, dt0, Value(), iv0, Value()})), 0);
+
+  const Expression tm_not_in_null =
+      UnaryExpressionExp(tm_in, UnaryOperation::kNot);
+  const CompiledScanFilter nin_f = CompileScanFilter({tm_not_in_null}, schema);
+  ASSERT_EQ(nin_f.prebuilt_membership.size(), 1U);
+  EXPECT_EQ(eval_worker(nin_f, Row({ts0, ts1, dt0, tm1, iv0, Value()})), 0);
+
+  // kTime contiguous interval collapse (full domain -> IS NOT NULL).
+  const CompiledScanFilter tm_all = CompileScanFilter(
+      {BinaryExpressionExp(cmp("tm", BO::kLessThanEquals, tm1), BO::kOr,
+                           cmp("tm", BO::kGreaterThanEquals, tm0))},
+      schema);
+  EXPECT_TRUE(tm_all.disjunctive_branches.empty());
+  EXPECT_TRUE(tm_all.simple.empty());
+  ASSERT_EQ(tm_all.not_null_columns.size(), 1U);
+  EXPECT_EQ(tm_all.not_null_columns[0], 3U);
+  EXPECT_EQ(eval_worker(tm_all, Row({ts0, ts1, dt0, Value(), iv0, Value()})),
+            0);
+  EXPECT_EQ(eval_worker(tm_all, Row({ts0, ts1, dt0, tm2, iv0, Value()})), 1);
+
+  // Sibling native kInterval compiles ts compare and iv IS NOT NULL while
+  // leaving iv = iv0 in residual; legacy kVarChar interval still bails out.
+  const CompiledScanFilter mixed = CompileScanFilter(
+      {cmp("ts", BO::kLessThan, ts1),
+       UnaryExpressionExp(ColumnValueExp("iv"), UnaryOperation::kIsNotNull),
+       cmp("iv", BO::kEquals, iv0)},
+      schema);
+  EXPECT_EQ(mixed.simple.size(), 1U);
+  EXPECT_EQ(mixed.not_null_columns.size(), 1U);
+  EXPECT_EQ(mixed.residual.size(), 1U);
+  EXPECT_TRUE(relational_detail::IsNonThrowingScanFilter(
+      cmp("ts", BO::kEquals, ts0), schema));
+  EXPECT_TRUE(relational_detail::IsNonThrowingScanFilter(
+      InExpressionExp(ColumnValueExp("iv"),
+                      {ConstantValueExp(iv0), ConstantValueExp(Value())}),
+      schema));
+  EXPECT_FALSE(relational_detail::IsNonThrowingScanFilter(
+      cmp("ts", BO::kEquals, Value("abc")), schema));
+
+  Column legacy_iv(ColumnName("iv"), ValueType::kVarChar);
+  legacy_iv.SetInterval(true);
+  const Schema legacy_sc(
+      "leg", {Column(ColumnName("ts"), ValueType::kTimestamp), legacy_iv});
+  const CompiledScanFilter leg_f =
+      CompileScanFilter({cmp("ts", BO::kLessThan, ts1)}, legacy_sc);
+  EXPECT_TRUE(leg_f.simple.empty());
+  EXPECT_EQ(leg_f.residual.size(), 1U);
+}
+
 }  // namespace
 }  // namespace tinylamb
