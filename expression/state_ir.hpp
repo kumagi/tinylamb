@@ -3,6 +3,12 @@
 #define TINYLAMB_EXPRESSION_STATE_IR_HPP
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <vector>
+
+#include "common/platform/int128_conversion.hpp"
 
 namespace tinylamb {
 // SUM and AVG use the same typed sum and non-null count transition. Only
@@ -18,11 +24,13 @@ enum class JitStageAggKind : uint8_t {
   kMaxDouble = 7,
 };
 
-// Compile-time specification of one aggregate in a fused `JitGroupAggKernel`.
+// Compile-time specification of one aggregate in a fused `JitGroupAggKernel`
+// and its packed `AggStateLayout`.
 struct JitGroupAggSpec {
   JitStageAggKind kind{JitStageAggKind::kCountStar};
-  // Meta tag byte written on first non-null value for a group (e.g.
-  // kKindInt64 / kKindDate / kKindDouble). Ignored for kCountStar / kCountExpr.
+  // Static runtime kind byte matching CompactState::kKind* (1=Int64, 2=Date,
+  // 3=Double, 6=Time). Ignored for kCountStar / kCountExpr and when
+  // `polymorphic` is true.
   uint8_t meta_kind_byte{0};
   // True when the aggregate column may contain nulls in this batch.
   bool nullable{false};
@@ -32,7 +40,243 @@ struct JitGroupAggSpec {
   // Knuth TwoSum and only bails out for lazy promotion to ExactF64Sum (tag 5)
   // when rounding error is non-zero or input/sum is non-finite.
   bool lazy_exact_f64{false};
+  // When true, allocates an 8B int64_t count word inside the packed record
+  // (always allocated for kCountStar/kCountExpr; needed for AVG or callers that
+  // track per-slot counts explicitly).
+  bool needs_count{false};
+  // When true, input type may vary across chunks/workers; reserves a 1B tag
+  // byte and full 24B lo/hi/count payload instead of header bitmasks.
+  bool polymorphic{false};
   bool operator==(const JitGroupAggSpec&) const = default;
+};
+
+// Packed per-group aggregate record layout shared by `JitGroupAggKernel` and
+// `OocGroupAggSink::CompactState` (replaces the fixed 24B `JitGroupAggSlot`
+// plus separate 1B/slot `metas` array):
+//   * Header (8B aligned): optional `non_empty`, `exact_promoted`, `saw_nan`
+//     bitmask word arrays (each omitted if no field needs it).
+//   * Payload (8B aligned fields):
+//       - COUNT(*) / COUNT(x): 8B count
+//       - MIN / MAX (static):  8B value (+8B if needs_count)
+//       - SUM(DOUBLE) (static):8B double / ExactF64Sum* (+8B for AVG count)
+//       - SUM(INT64) (static): 16B lo/hi Int128 (+8B for AVG count)
+//       - polymorphic:         24B lo/hi/count + 1B tag byte
+//   * Trailing packed 1B tag bytes (only when `any_tag == true`), padded to
+//     `kRecordAlign` (8B).
+struct AggFieldLayout {
+  JitStageAggKind kind{JitStageAggKind::kCountStar};
+  uint8_t static_kind{0};
+  bool has_count{false};
+  bool has_value{false};
+  bool has_high{false};
+  bool has_tag{false};
+  bool has_exact_bit{false};
+  bool has_nan_bit{false};
+  bool needs_non_empty_bit{false};
+  uint16_t non_empty_bit{0};
+  uint16_t exact_bit{0};
+  uint16_t nan_bit{0};
+  uint32_t value_offset{0};
+  uint32_t high_offset{0};
+  uint32_t count_offset{0};
+  uint32_t tag_offset{0};
+  uint8_t payload_bytes{0};
+  bool operator==(const AggFieldLayout&) const = default;
+};
+
+struct AggStateLayout {
+  static constexpr uint32_t kRecordAlign = 8;
+  uint32_t non_empty_offset{0};
+  uint32_t non_empty_words{0};
+  uint32_t exact_offset{0};
+  uint32_t exact_words{0};
+  uint32_t nan_offset{0};
+  uint32_t nan_words{0};
+  uint32_t record_bytes{0};
+  bool any_tag{false};
+  std::vector<AggFieldLayout> fields;
+
+  [[nodiscard]] static constexpr uint8_t DefaultStaticKind(
+      JitStageAggKind kind) noexcept {
+    switch (kind) {
+      case JitStageAggKind::kSumInt64:
+      case JitStageAggKind::kMinInt64:
+      case JitStageAggKind::kMaxInt64:
+        return 1U;  // kKindInt64
+      case JitStageAggKind::kSumDouble:
+      case JitStageAggKind::kMinDouble:
+      case JitStageAggKind::kMaxDouble:
+        return 3U;  // kKindDouble
+      case JitStageAggKind::kCountStar:
+      case JitStageAggKind::kCountExpr:
+        return 0U;
+    }
+    return 0U;
+  }
+
+  [[nodiscard]] static constexpr bool IsDoubleExtreme(
+      JitStageAggKind kind) noexcept {
+    return kind == JitStageAggKind::kMinDouble ||
+           kind == JitStageAggKind::kMaxDouble;
+  }
+
+  [[nodiscard]] static AggStateLayout Build(
+      std::span<const JitGroupAggSpec> specs) {
+    AggStateLayout layout;
+    layout.fields.resize(specs.size());
+    uint16_t ne_bits = 0;
+    uint16_t ex_bits = 0;
+    uint16_t nan_bits = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const auto& s = specs[i];
+      auto& f = layout.fields[i];
+      if (s.polymorphic) {
+        // Canonicalize kind so polymorphic 24B+tag layouts compare equal
+        // regardless of the chunk's runtime value type.
+        f.has_tag = true;
+        f.has_value = true;
+        f.has_high = true;
+        f.has_count = true;
+        f.payload_bytes = 24;
+        layout.any_tag = true;
+        continue;
+      }
+      f.kind = s.kind;
+      const bool is_count = s.kind == JitStageAggKind::kCountStar ||
+                            s.kind == JitStageAggKind::kCountExpr;
+      if (is_count) {
+        f.has_count = true;
+        f.payload_bytes = 8;
+        continue;
+      }
+      f.static_kind =
+          s.meta_kind_byte != 0 ? s.meta_kind_byte : DefaultStaticKind(s.kind);
+      f.has_value = true;
+      f.has_high = s.kind == JitStageAggKind::kSumInt64;
+      f.has_count = s.needs_count;
+      f.has_exact_bit =
+          s.kind == JitStageAggKind::kSumDouble && s.lazy_exact_f64;
+      f.has_nan_bit = IsDoubleExtreme(s.kind);
+      f.needs_non_empty_bit = !f.has_count;
+      if (f.needs_non_empty_bit) f.non_empty_bit = ne_bits++;
+      if (f.has_exact_bit) f.exact_bit = ex_bits++;
+      if (f.has_nan_bit) f.nan_bit = nan_bits++;
+      f.payload_bytes = static_cast<uint8_t>((f.has_value ? 8U : 0U) +
+                                             (f.has_high ? 8U : 0U) +
+                                             (f.has_count ? 8U : 0U));
+    }
+
+    uint32_t off = 0;
+    layout.non_empty_offset = off;
+    layout.non_empty_words = (ne_bits + 63U) / 64U;
+    off += layout.non_empty_words * 8U;
+    layout.exact_offset = off;
+    layout.exact_words = (ex_bits + 63U) / 64U;
+    off += layout.exact_words * 8U;
+    layout.nan_offset = off;
+    layout.nan_words = (nan_bits + 63U) / 64U;
+    off += layout.nan_words * 8U;
+
+    for (auto& f : layout.fields) {
+      if (!f.has_tag && (f.kind == JitStageAggKind::kCountStar ||
+                         f.kind == JitStageAggKind::kCountExpr)) {
+        f.count_offset = off;
+        f.value_offset = off;
+        off += 8U;
+        continue;
+      }
+      if (f.has_value) {
+        f.value_offset = off;
+        off += 8U;
+      }
+      if (f.has_high) {
+        f.high_offset = off;
+        off += 8U;
+      }
+      if (f.has_count) {
+        f.count_offset = off;
+        off += 8U;
+      }
+    }
+    for (auto& f : layout.fields) {
+      if (f.has_tag) {
+        f.tag_offset = off;
+        off += 1U;
+      }
+    }
+    const uint32_t rem = off % kRecordAlign;
+    layout.record_bytes = rem == 0 ? off : off + (kRecordAlign - rem);
+    return layout;
+  }
+
+  [[nodiscard]] bool operator==(const AggStateLayout&) const = default;
+
+  [[nodiscard]] static bool TestBit(const uint8_t* rec, uint32_t base_off,
+                                    uint16_t bit) noexcept {
+    uint64_t word = 0;
+    std::memcpy(&word, rec + base_off + (static_cast<size_t>(bit >> 6) * 8U),
+                sizeof(word));
+    return ((word >> (bit & 63U)) & 1ULL) != 0ULL;
+  }
+  static void SetBit(uint8_t* rec, uint32_t base_off, uint16_t bit) noexcept {
+    const size_t pos = base_off + (static_cast<size_t>(bit >> 6) * 8U);
+    uint64_t word = 0;
+    std::memcpy(&word, rec + pos, sizeof(word));
+    word |= (uint64_t{1} << (bit & 63U));
+    std::memcpy(rec + pos, &word, sizeof(word));
+  }
+  static void ClearBit(uint8_t* rec, uint32_t base_off, uint16_t bit) noexcept {
+    const size_t pos = base_off + (static_cast<size_t>(bit >> 6) * 8U);
+    uint64_t word = 0;
+    std::memcpy(&word, rec + pos, sizeof(word));
+    word &= ~(uint64_t{1} << (bit & 63U));
+    std::memcpy(rec + pos, &word, sizeof(word));
+  }
+  [[nodiscard]] static int64_t LoadI64(const uint8_t* rec,
+                                       uint32_t off) noexcept {
+    int64_t v = 0;
+    std::memcpy(&v, rec + off, sizeof(v));
+    return v;
+  }
+  static void StoreI64(uint8_t* rec, uint32_t off, int64_t v) noexcept {
+    std::memcpy(rec + off, &v, sizeof(v));
+  }
+  [[nodiscard]] static platform::Int128 LoadInt128(
+      const uint8_t* rec, const AggFieldLayout& f) noexcept {
+    const auto lo = static_cast<uint64_t>(LoadI64(rec, f.value_offset));
+    const auto hi = static_cast<uint64_t>(LoadI64(rec, f.high_offset));
+    return static_cast<platform::Int128>(
+        (static_cast<platform::UInt128>(hi) << 64) | lo);
+  }
+  static void StoreInt128(uint8_t* rec, const AggFieldLayout& f,
+                          platform::Int128 total) noexcept {
+    StoreI64(rec, f.value_offset, static_cast<int64_t>(total));
+    StoreI64(rec, f.high_offset, static_cast<int64_t>(total >> 64));
+  }
+
+  // Sound minimum row count consistent with a signed Int128 SUM partial value
+  // (satisfies INT64_MIN * count <= total <= INT64_MAX * count for
+  // AggAcc::MergeSerializedPartialState validation when count is omitted).
+  [[nodiscard]] static constexpr int64_t MinCountForSignedInt128Sum(
+      platform::Int128 total) noexcept {
+    if (total == 0) return 1;
+    if (total > 0) {
+      const auto mag = static_cast<platform::UInt128>(total);
+      constexpr auto kMax =
+          static_cast<platform::UInt128>(std::numeric_limits<int64_t>::max());
+      const auto min_c = (mag - 1) / kMax + 1;
+      return min_c > kMax ? std::numeric_limits<int64_t>::max()
+                          : static_cast<int64_t>(min_c);
+    }
+    const auto mag =
+        platform::UInt128{0} - static_cast<platform::UInt128>(total);
+    constexpr auto kMax =
+        static_cast<platform::UInt128>(std::numeric_limits<int64_t>::max());
+    constexpr auto kMaxNeg = kMax + 1;
+    const auto min_c = (mag - 1) / kMaxNeg + 1;
+    return min_c > kMax ? std::numeric_limits<int64_t>::max()
+                        : static_cast<int64_t>(min_c);
+  }
 };
 
 // The result is a bucket, suitable for both lookup and insertion. Arena
@@ -59,21 +303,5 @@ struct LowProbe {
   size_t width;
 };
 
-// K4 AggStateLayout design note (atomic flip deferred to d-wire-retire so
-// JitGroupAggSlot stays ABI-compatible with OocGroupAggSink until then):
-//   - Replace the fixed 24B JitGroupAggSlot + separate 1B/slot `metas` array
-//     with a packed per-group record described by an AggStateLayout:
-//       * Header: ceil(num_aggs / 64) uint64_t `non_empty` bitmask (eliminates
-//         per-row `tags` byte writes for static-type aggregates) plus optional
-//         `exact_promoted` bitmask for lazy DOUBLE -> ExactF64Sum promotion.
-//       * Per-aggregate aligned payload slots `{offset, size, align}`:
-//         - COUNT / COUNT(*): 8B uint64_t (no empty bit needed).
-//         - MIN/MAX(INT64/DOUBLE): 8B value (initialized to type identity or
-//           guarded by `non_empty` bit).
-//         - SUM(INT64): 16B Int128 (or 8B int64_t when proven overflow-free).
-//         - SUM/AVG(DOUBLE): 8B inline double or ExactF64Sum* when promoted.
-//   - Spill/restore and Combine() must serialize/deserialize both compact
-//     AggStateLayout records and demoted generic states identically (keeping
-//     SpillMergesSharedAndDemotedPartialLayouts invariant intact).
 }  // namespace tinylamb
 #endif

@@ -1379,15 +1379,15 @@ bool CheckProbeBatchDisjoint(const size_t* heads, size_t mask,
   }
   return true;
 }
-bool CheckGroupAggDisjoint(span<const JitGroupAggSpec> specs, bool uses_tags,
+bool CheckGroupAggDisjoint(const AggStateLayout& layout,
+                           span<const JitGroupAggSpec> specs,
                            const uint32_t* gids, size_t count,
                            const int64_t* const* col_vals,
                            const uint64_t* const* col_nulls,
-                           const JitGroupAggSlot* slots, const uint8_t* metas,
-                           const uint32_t* mapping, size_t offset,
-                           const uint32_t* multiplicities,
+                           const uint8_t* state_buf, const uint32_t* mapping,
+                           size_t offset, const uint32_t* multiplicities,
                            JitGroupAggKernel::Encoding encoding) noexcept {
-  if (slots == nullptr) return false;
+  if (state_buf == nullptr || layout.record_bytes == 0) return false;
   if (offset > std::numeric_limits<size_t>::max() - count) {
     return FailOverlap();
   }
@@ -1417,20 +1417,15 @@ bool CheckGroupAggDisjoint(span<const JitGroupAggSpec> specs, bool uses_tags,
   }
   const size_t agg_count = specs.size();
   const uint64_t gid_span = (uint64_t{max_gid} - min_gid) + 1;
-  size_t slot_start = 0, slot_count = 0;
-  ByteSpan slot_sp{}, meta_sp{};
-  if (!CheckedMulBytes(min_gid, agg_count, &slot_start) ||
-      !CheckedMulBytes(gid_span, agg_count, &slot_count) ||
-      !MakeByteSpan(slots, slot_start, slot_count, sizeof(JitGroupAggSlot),
-                    &slot_sp) ||
-      (uses_tags && metas != nullptr &&
-       !MakeByteSpan(metas, slot_start, slot_count, sizeof(uint8_t),
-                     &meta_sp)) ||
-      ByteSpansOverlap(slot_sp, meta_sp)) {
+  size_t state_start = 0, state_len = 0;
+  ByteSpan state_sp{};
+  if (!CheckedMulBytes(min_gid, layout.record_bytes, &state_start) ||
+      !CheckedMulBytes(gid_span, layout.record_bytes, &state_len) ||
+      !MakeByteSpan(state_buf, state_start, state_len, 1, &state_sp)) {
     return FailOverlap();
   }
   auto check_in = [&](ByteSpan in) noexcept -> bool {
-    return !ByteSpansOverlap(slot_sp, in) && !ByteSpansOverlap(meta_sp, in);
+    return !ByteSpansOverlap(state_sp, in);
   };
   const uint64_t visited = uint64_t{last_i} + 1;
   ByteSpan sp{};
@@ -8276,16 +8271,15 @@ bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
 
 struct JitGroupAggKernel::Impl {
   using ExecFn = uint64_t (*)(const uint32_t*, uint64_t, const int64_t* const*,
-                              const uint64_t* const*, JitGroupAggSlot*,
-                              uint8_t*, const uint32_t*, uint64_t,
-                              const uint32_t*, uint64_t);
+                              const uint64_t* const*, uint8_t*, const uint32_t*,
+                              uint64_t, const uint32_t*, uint64_t);
 #ifdef TINYLAMB_HAS_LLVM
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   ExecFn fn{nullptr};
+  AggStateLayout layout{};
   size_t agg_count{0};
   bool uses_two_sum{};
-  bool uses_tags{};
   array<JitGroupAggSpec, 32> specs{};
   jit_detail::JitCompileTier tier{jit_detail::JitCompileTier::kTierB};
   double compile_ms{0.0};
@@ -8358,26 +8352,27 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
 
 bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                                   string_view fn_name, unsigned simd_width) {
-  auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64, u.i64});
-  // slots and tags are disjoint read-modify-write arrays; input arrays may
-  // alias each other (e.g. SUM(x) and MIN(x)), so inputs get readonly only.
+  const AggStateLayout layout = AggStateLayout::Build(specs);
+  if (layout.record_bytes == 0 || layout.fields.size() != specs.size()) {
+    return false;
+  }
+  // state_buf is disjoint read-modify-write storage; input arrays may alias
+  // each other (e.g. SUM(x) and MIN(x)), so inputs get readonly only.
   auto* outer = u.CreateFn(
-      u.i64,
-      {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.i64},
-      fn_name, LFn::ExternalLinkage, {4, 5}, {0, 2, 3, 6, 8}, {},
-      {0, 2, 3, 4, 5, 6, 8});
+      u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.i64},
+      fn_name, LFn::ExternalLinkage, {4}, {0, 2, 3, 5, 7}, {},
+      {0, 2, 3, 4, 5, 7});
   outer->addFnAttr(llvm::Attribute::NoUnwind);
   outer->addFnAttr(llvm::Attribute::WillReturn);
   auto* it = outer->arg_begin();
-  Val *gids = it++, *count = it++, *values = it++, *nulls = it++, *slots = it++,
-      *tags = it++, *mapping = it++, *offset = it++, *weights = it++,
+  Val *gids = it++, *count = it++, *values = it++, *nulls = it++,
+      *state_buf = it++, *mapping = it++, *offset = it++, *weights = it++,
       *packed = it++;
   u.Entry(outer);
   // Hoist per-aggregate column descriptors once outside the row loop, loading
   // only slots actually referenced so callers may pass null for unused arrays.
   vector<Val*> col_vals(specs.size(), nullptr);
   vector<Val*> col_nulls(specs.size(), nullptr);
-  bool uses_tags = false;
   bool has_sum_double = false;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
@@ -8385,17 +8380,13 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       col_nulls[a] = u.LoadAt(u.ptr, nulls, u.I64(a));
     if (spec.kind != Agg::kCountStar && spec.kind != Agg::kCountExpr) {
       col_vals[a] = u.LoadAt(u.ptr, values, u.I64(a));
-      uses_tags |= spec.meta_kind_byte != 0 ||
-                   (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64);
     }
     has_sum_double |= spec.kind == Agg::kSumDouble;
   }
-  if (!uses_tags) tags = nullptr;
   InnerArgBuilder inner_args;
   inner_args.Add(&gids, false, true, false, true);
   inner_args.Add(&count);
-  inner_args.Add(&slots, true, false, false, true);
-  inner_args.Add(&tags, true, false, false, true);
+  inner_args.Add(&state_buf, true, false, false, true);
   inner_args.Add(&mapping, false, true, false, true);
   inner_args.Add(&offset);
   inner_args.Add(&weights, false, true, false, true);
@@ -8429,6 +8420,26 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   auto* f64 = u.b.getDoubleTy();
   auto* wide = u.b.getInt128Ty();
   auto* null_ptr = llvm::ConstantPointerNull::get(u.b.getPtrTy());
+  auto rec_ptr = [&](Val* gid) -> Val* {
+    return Gep(u, u.i8, state_buf, u.Mul(gid, u.I64(layout.record_bytes)));
+  };
+  auto byte_at = [&](Val* rec, uint32_t off) -> Val* {
+    return Gep(u, u.i8, rec, u.I64(off));
+  };
+  auto bit_word_ptr = [&](Val* rec, uint32_t base_off, uint16_t bit) -> Val* {
+    return byte_at(rec, base_off + (static_cast<uint32_t>(bit >> 6) * 8U));
+  };
+  auto test_bit = [&](Val* rec, uint32_t base_off, uint16_t bit) -> Val* {
+    return u.Ne(u.And(u.Load(u.i64, bit_word_ptr(rec, base_off, bit)),
+                      u.I64(uint64_t{1} << (bit & 63U))),
+                u.I64(0));
+  };
+  auto set_bit_if = [&](Val* rec, uint32_t base_off, uint16_t bit, Val* cond) {
+    Val* p = bit_word_ptr(rec, base_off, bit);
+    Val* w = u.Load(u.i64, p);
+    u.Store(u.Or(w, u.Sel(cond, u.I64(uint64_t{1} << (bit & 63U)), u.I64(0))),
+            p);
+  };
   BB* dispatch_bb = u.b.GetInsertBlock();
   CBr(u, u.And(is_single, unit_weight), single_check, gen_entry);
 
@@ -8438,10 +8449,9 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   // accumulators for associative ops (never raw fadd), and accumulate SUM(i64)
   // in i64 per <=1024-row tile with Int128 replay on overflow.
   SetIP(u, single_check);
-  auto slot0_addr = [&](size_t a, unsigned field) {
-    return Gep(u, slot_ty, slots, {u.I64(a), u.I32(field)});
-  };
+  Val* rec0 = state_buf;
   vector<Val*> init_cnt(specs.size(), nullptr);
+  vector<Val*> init_ne(specs.size(), nullptr);
   vector<Val*> init_lo(specs.size(), nullptr);
   vector<Val*> init_hi(specs.size(), nullptr);
   vector<Val*> init_tag(specs.size(), nullptr);
@@ -8453,32 +8463,51 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   bool any_physical = false;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
-    init_cnt[a] = u.Load(u.i64, slot0_addr(a, 0));
-    can_single =
-        u.And(can_single,
-              u.And(u.b.CreateICmpSGE(init_cnt[a], u.I64(0)),
-                    u.Ule(count, u.Sub(u.I64(U64(kI64Max)), init_cnt[a]))));
+    const auto& f = layout.fields[a];
+    if (f.has_count) {
+      init_cnt[a] = u.Load(u.i64, byte_at(rec0, f.count_offset));
+      can_single =
+          u.And(can_single,
+                u.And(u.b.CreateICmpSGE(init_cnt[a], u.I64(0)),
+                      u.Ule(count, u.Sub(u.I64(U64(kI64Max)), init_cnt[a]))));
+    } else {
+      init_cnt[a] = u.I64(0);
+    }
+    if (f.has_tag) {
+      init_tag[a] = u.Load(u.i8, byte_at(rec0, f.tag_offset));
+      init_ne[a] = u.Ne(u.And(init_tag[a], I8(u, 7)), I8(u, 0));
+    } else if (f.needs_non_empty_bit) {
+      init_ne[a] = test_bit(rec0, layout.non_empty_offset, f.non_empty_bit);
+    } else {
+      init_ne[a] = u.Ne(init_cnt[a], u.I64(0));
+    }
     if (spec.kind == Agg::kCountStar) continue;
     any_physical |= !spec.logical;
     if (spec.kind == Agg::kCountExpr) continue;
     if (spec.kind != Agg::kSumDouble)
-      init_lo[a] = u.Load(u.i64, slot0_addr(a, 1));
+      init_lo[a] = u.Load(u.i64, byte_at(rec0, f.value_offset));
     if (spec.kind == Agg::kSumInt64)
-      init_hi[a] = u.Load(u.i64, slot0_addr(a, 2));
-    if (spec.meta_kind_byte != 0 ||
-        (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64))
-      init_tag[a] = u.LoadAt(u.i8, tags, u.I64(a));
+      init_hi[a] = u.Load(u.i64, byte_at(rec0, f.high_offset));
     if (spec.kind == Agg::kSumDouble) {
       if (!spec.lazy_exact_f64) {
         any_exact_ptr = BTrue(u);
       } else {
-        init_is_exact[a] = u.Eq(u.And(init_tag[a], I8(u, 7)), I8(u, 5));
+        init_is_exact[a] =
+            f.has_tag ? u.Eq(u.And(init_tag[a], I8(u, 7)), I8(u, 5))
+                      : test_bit(rec0, layout.exact_offset, f.exact_bit);
         any_exact_ptr = u.Or(any_exact_ptr, init_is_exact[a]);
         any_inline_lazy = u.Or(any_inline_lazy, u.Not(init_is_exact[a]));
       }
     }
-    if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble)
+    if (spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
       has_double_minmax = true;
+      Val* prior_nan =
+          f.has_nan_bit
+              ? test_bit(rec0, layout.nan_offset, f.nan_bit)
+              : (f.has_tag ? u.Eq(u.And(init_tag[a], I8(u, 7)), I8(u, 4))
+                           : static_cast<Val*>(BFalse(u)));
+      can_single = u.And(can_single, u.Not(prior_nan));
+    }
   }
   Val* any_can_reject =
       has_double_minmax ? static_cast<Val*>(BTrue(u)) : any_inline_lazy;
@@ -8496,11 +8525,12 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   if (simd_width >= 2U && specs.size() == 1 &&
       specs[0].kind == Agg::kSumDouble && !specs[0].lazy_exact_f64) {
     emitted_k5b = true;
+    const auto& f0 = layout.fields[0];
     BB* k5b_go = u.BB(fn, "ga.k5b.go");
     BB* k5b_fb = u.BB(fn, "ga.k5b.fb");
     CBr(u, dense, k5b_go, k5b_fb);
     SetIP(u, k5b_go);
-    Val* dst = u.Load(u.ptr, slot0_addr(0, 1));
+    Val* dst = u.Load(u.ptr, byte_at(rec0, f0.value_offset));
     Val* w0 = u.I64(31);
     const unsigned W = simd_width;
     Ty* v64 = llvm::FixedVectorType::get(u.i64, W);
@@ -8633,7 +8663,12 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           return {u.b.CreateAdd(ts[0], pt[0], "", false, true)};
         },
         /*nuw_step=*/false);
-    u.Store(tot_res[0], slot0_addr(0, 0));
+    if (layout.fields[0].has_count) {
+      u.Store(tot_res[0], byte_at(rec0, layout.fields[0].count_offset));
+    } else if (layout.fields[0].needs_non_empty_bit) {
+      set_bit_if(rec0, layout.non_empty_offset, layout.fields[0].non_empty_bit,
+                 u.Ne(tot_res[0], u.I64(0)));
+    }
     Ret(u, count);
     SetIP(u, k5b_oom);
     Ret(u, u.I64(UINT64_MAX));
@@ -8647,33 +8682,38 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   vector<Val*> run_inits;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
+    const auto& f = layout.fields[a];
     ridx[a].cnt = static_cast<int>(run_inits.size());
     run_inits.push_back(init_cnt[a]);
     if (spec.kind == Agg::kSumInt64) {
       Val* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(init_hi[a], wide), 64),
                         u.b.CreateZExt(init_lo[a], wide));
       ridx[a].tot = static_cast<int>(run_inits.size());
-      run_inits.push_back(u.Sel(u.Eq(init_cnt[a], u.I64(0)),
-                                llvm::ConstantInt::get(wide, 0), prior));
+      run_inits.push_back(
+          u.Sel(init_ne[a], prior, llvm::ConstantInt::get(wide, 0)));
     } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64 ||
                spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
       ridx[a].val = static_cast<int>(run_inits.size());
       run_inits.push_back(init_lo[a]);
     } else if (spec.kind == Agg::kSumDouble) {
       if (!spec.lazy_exact_f64) {
-        exact_ptr[a] = u.Load(u.ptr, slot0_addr(a, 1));
+        exact_ptr[a] = u.Load(u.ptr, byte_at(rec0, f.value_offset));
       } else {
         exact_ptr[a] = u.IfElse(
             init_is_exact[a], "exact.ptr",
-            [&]() -> Val* { return u.Load(u.ptr, slot0_addr(a, 1)); },
+            [&]() -> Val* {
+              return u.Load(u.ptr, byte_at(rec0, f.value_offset));
+            },
             [&]() -> Val* { return null_ptr; });
         init_lo[a] = u.IfElse(
             init_is_exact[a], "inline.lo", [&]() -> Val* { return u.I64(0); },
-            [&]() -> Val* { return u.Load(u.i64, slot0_addr(a, 1)); });
+            [&]() -> Val* {
+              return u.Load(u.i64, byte_at(rec0, f.value_offset));
+            });
         ridx[a].val = static_cast<int>(run_inits.size());
         run_inits.push_back(init_lo[a]);
         ridx[a].emp = static_cast<int>(run_inits.size());
-        run_inits.push_back(u.Eq(u.And(init_tag[a], I8(u, 7)), I8(u, 0)));
+        run_inits.push_back(u.Not(init_ne[a]));
       }
     }
   }
@@ -8740,7 +8780,8 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
     } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
       tidx[a].c0 = add_ti(u.I64(0));
       tidx[a].c1 = add_ti(u.I64(0));
-      tidx[a].h0 = add_ti(u.Ne(run_phis[ridx[a].cnt], u.I64(0)));
+      tidx[a].h0 =
+          add_ti(u.Or(init_ne[a], u.Ne(run_phis[ridx[a].cnt], u.I64(0))));
       tidx[a].v0 = add_ti(run_phis[ridx[a].val]);
       tidx[a].h1 = add_ti(BFalse(u));
       tidx[a].v1 = add_ti(u.I64(0));
@@ -8748,7 +8789,8 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       // Strictly K = 1 in row order: strict olt/ogt keeps the first-seen zero
       // sign bit on {-0.0, +0.0} ties, which is not commutative.
       tidx[a].c0 = add_ti(u.I64(0));
-      tidx[a].h0 = add_ti(u.Ne(run_phis[ridx[a].cnt], u.I64(0)));
+      tidx[a].h0 =
+          add_ti(u.Or(init_ne[a], u.Ne(run_phis[ridx[a].cnt], u.I64(0))));
       tidx[a].v0 = add_ti(run_phis[ridx[a].val]);
     } else if (spec.kind == Agg::kSumDouble && spec.lazy_exact_f64) {
       tidx[a].c0 = add_ti(u.I64(0));
@@ -8900,8 +8942,11 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       continue;
     }
     Val* dc = (ti.c1 >= 0) ? u.Add(cur[ti.c0], cur[ti.c1]) : cur[ti.c0];
-    next_run[ri.cnt] = u.b.CreateAdd(run_phis[ri.cnt], dc, "",
-                                     /*HasNUW=*/false, /*HasNSW=*/true);
+    next_run[ri.cnt] =
+        layout.fields[a].has_count
+            ? u.b.CreateAdd(run_phis[ri.cnt], dc, "", /*HasNUW=*/false,
+                            /*HasNSW=*/true)
+            : u.Or(run_phis[ri.cnt], u.Z64(u.Ne(dc, u.I64(0))));
     if (spec.kind == Agg::kSumInt64) {
       Val* fast_tot = u.b.CreateAdd(
           run_phis[ri.tot], u.b.CreateAdd(u.b.CreateSExt(cur[ti.s0], wide),
@@ -8961,39 +9006,51 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
       u.Phi2(u.i1, BFalse(u), single_done, BTrue(u), single_partial);
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
+    const auto& f = layout.fields[a];
     const auto& ri = ridx[a];
     Val* final_cnt = run_phis[ri.cnt];
-    u.Store(final_cnt, slot0_addr(a, 0));
+    if (f.has_count) {
+      u.Store(final_cnt, byte_at(rec0, f.count_offset));
+    }
     if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) continue;
-    Val* any_new = u.Ne(final_cnt, init_cnt[a]);
+    Val* any_new =
+        f.has_count ? u.Ne(final_cnt, init_cnt[a]) : u.Ne(final_cnt, u.I64(0));
     if (spec.kind == Agg::kSumInt64) {
       Val* tot = run_phis[ri.tot];
       u.Store(u.Sel(any_new, u.b.CreateTrunc(tot, u.i64), init_lo[a]),
-              slot0_addr(a, 1));
+              byte_at(rec0, f.value_offset));
       u.Store(u.Sel(any_new, u.b.CreateTrunc(u.b.CreateLShr(tot, 64), u.i64),
                     init_hi[a]),
-              slot0_addr(a, 2));
+              byte_at(rec0, f.high_offset));
     } else if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64 ||
                spec.kind == Agg::kMinDouble || spec.kind == Agg::kMaxDouble) {
-      u.Store(u.Sel(any_new, run_phis[ri.val], init_lo[a]), slot0_addr(a, 1));
+      u.Store(u.Sel(any_new, run_phis[ri.val], init_lo[a]),
+              byte_at(rec0, f.value_offset));
     } else if (spec.kind == Agg::kSumDouble) {
       if (spec.lazy_exact_f64) {
         auto* wi_bb = u.BB(fn, "slazy.store");
         auto* wd_bb = u.BB(fn, "slazy.store.d");
         CBr(u, u.And(any_new, u.Not(init_is_exact[a])), wi_bb, wd_bb);
         SetIP(u, wi_bb);
-        u.Store(run_phis[ri.val], slot0_addr(a, 1));
-        u.StoreAt(u.i8, I8(u, 3), tags, u.I64(a));
+        u.Store(run_phis[ri.val], byte_at(rec0, f.value_offset));
+        if (f.has_tag) {
+          u.Store(I8(u, 3), byte_at(rec0, f.tag_offset));
+        } else if (f.needs_non_empty_bit) {
+          set_bit_if(rec0, layout.non_empty_offset, f.non_empty_bit, BTrue(u));
+        }
         Br(u, wd_bb);
         SetIP(u, wd_bb);
+      } else if (f.needs_non_empty_bit) {
+        set_bit_if(rec0, layout.non_empty_offset, f.non_empty_bit, any_new);
       }
       continue;
     }
-    if (spec.meta_kind_byte != 0) {
-      u.StoreAt(u.i8,
-                u.Sel(u.And(any_new, u.Eq(init_cnt[a], u.I64(0))),
-                      I8(u, spec.meta_kind_byte), init_tag[a]),
-                tags, u.I64(a));
+    if (f.has_tag && spec.meta_kind_byte != 0) {
+      u.Store(u.Sel(u.And(any_new, u.Not(init_ne[a])),
+                    I8(u, spec.meta_kind_byte), init_tag[a]),
+              byte_at(rec0, f.tag_offset));
+    } else if (f.needs_non_empty_bit) {
+      set_bit_if(rec0, layout.non_empty_offset, f.non_empty_bit, any_new);
     }
   }
   BB* commit_end = u.b.GetInsertBlock();
@@ -9025,8 +9082,8 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   auto* gid = u.IfElse(
       is_single, "gid", [&]() -> Val* { return u.I64(0); },
       [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
-  auto* base = u.Mul(gid, u.I64(specs.size()));
-  // Software-prefetch the upcoming group's slots (and tags) ahead of `gids`.
+  Val* rec = rec_ptr(gid);
+  // Software-prefetch the upcoming group's packed record ahead of `gids`.
   // Guarded on `gids != nullptr && weights == nullptr && i + dist < count`
   // so weighted non-head entries and single-group runs are never read.
   BB* pf_bb = u.BB(fn, "ga.pf");
@@ -9034,17 +9091,11 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   CBr(u, u.And(can_pf, u.Ult(pf_dist, u.Sub(count, i))), pf_bb, pf_cont);
   SetIP(u, pf_bb);
   Val* pf_gid = u.Z64(u.LoadAt(u.i32, gids, u.Add(i, pf_dist)));
-  Val* pf_base = u.Mul(pf_gid, u.I64(specs.size()));
-  u.b.CreateCall(prefetch_fn, {Gep(u, slot_ty, slots, pf_base), u.I32(1),
-                               u.I32(3), u.I32(1)});
-  if (specs.size() >= 4) {
-    u.b.CreateCall(prefetch_fn, {Gep(u, slot_ty, slots,
-                                     u.Add(pf_base, u.I64(specs.size() - 1))),
+  Val* pf_rec = rec_ptr(pf_gid);
+  u.b.CreateCall(prefetch_fn, {pf_rec, u.I32(1), u.I32(3), u.I32(1)});
+  if (layout.record_bytes > 64) {
+    u.b.CreateCall(prefetch_fn, {byte_at(pf_rec, layout.record_bytes - 1),
                                  u.I32(1), u.I32(3), u.I32(1)});
-  }
-  if (uses_tags) {
-    u.b.CreateCall(prefetch_fn,
-                   {Gep(u, u.i8, tags, pf_base), u.I32(1), u.I32(3), u.I32(1)});
   }
   Br(u, pf_cont);
   SetIP(u, pf_cont);
@@ -9061,34 +9112,42 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   };
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& spec = specs[a];
-    auto* column = u.I64(a);
-    auto* slot = u.Add(base, column);
-    auto addr = [&](unsigned field) {
-      return Gep(u, slot_ty, slots, {slot, u.I32(field)});
-    };
+    const auto& f = layout.fields[a];
     auto* row = spec.logical ? logical : physical;
     Val* valid = BTrue(u);
     if (spec.nullable && spec.kind != Agg::kCountStar)
       valid = u.Not(IsNull(col_nulls[a], row));
-    auto* cnt = u.Load(u.i64, addr(0));
-    auto [updated, overflow] = EmitOvf(u, Intr::sadd_with_overflow, cnt,
-                                       u.Sel(valid, weight, u.I64(0)));
-    failed = u.Or(failed, overflow);
-    commit([&] { u.Store(updated, addr(0)); });
+    Val* cnt = nullptr;
+    if (f.has_count) {
+      Val* c_addr = byte_at(rec, f.count_offset);
+      cnt = u.Load(u.i64, c_addr);
+      auto [updated, overflow] = EmitOvf(u, Intr::sadd_with_overflow, cnt,
+                                         u.Sel(valid, weight, u.I64(0)));
+      failed = u.Or(failed, overflow);
+      commit([&] { u.Store(updated, c_addr); });
+    }
     if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) continue;
 
     auto* raw = u.LoadAt(u.i64, col_vals[a], row);
+    Val* v_addr = byte_at(rec, f.value_offset);
     // Load ExactF64Sum* directly as ptr (never via i64 + inttoptr) to keep
     // pointer provenance intact and avoid GVN forwarding i64 into ptr.
-    Val* old = spec.kind == Agg::kSumDouble ? nullptr : u.Load(u.i64, addr(1));
-    auto* first = u.Eq(cnt, u.I64(0));
+    Val* old = spec.kind == Agg::kSumDouble ? nullptr : u.Load(u.i64, v_addr);
+    Val* tag_val =
+        f.has_tag ? u.Load(u.i8, byte_at(rec, f.tag_offset)) : nullptr;
+    Val* first =
+        f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 0))
+                  : (f.has_count ? u.Eq(cnt, u.I64(0))
+                                 : u.Not(test_bit(rec, layout.non_empty_offset,
+                                                  f.non_empty_bit)));
     auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(valid, bad)); };
     Val* candidate = nullptr;
     switch (spec.kind) {
       case Agg::kSumInt64: {
         // The checked count bounds the magnitude by INT64_MAX * 2^63.
         // Preserve both words across batches, including weighted updates.
-        auto* high = u.Load(u.i64, addr(2));
+        Val* h_addr = byte_at(rec, f.high_offset);
+        auto* high = u.Load(u.i64, h_addr);
         auto* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(high, wide), 64),
                            u.b.CreateZExt(old, wide));
         auto* scaled = u.b.CreateMul(u.b.CreateSExt(raw, wide),
@@ -9098,7 +9157,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         candidate = u.Sel(valid, u.b.CreateTrunc(total, u.i64), old);
         auto* next_high = u.Sel(
             valid, u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64), high);
-        commit([&] { u.Store(next_high, addr(2)); });
+        commit([&] { u.Store(next_high, h_addr); });
         break;
       }
       case Agg::kMinInt64:
@@ -9112,7 +9171,12 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         } else {
           auto* val = u.b.CreateBitCast(raw, f64);
           auto* prev = u.b.CreateBitCast(old, f64);
-          reject(u.b.CreateFCmpUNO(val, val));
+          Val* prior_nan =
+              f.has_nan_bit
+                  ? test_bit(rec, layout.nan_offset, f.nan_bit)
+                  : (f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 4))
+                               : static_cast<Val*>(BFalse(u)));
+          reject(u.Or(u.b.CreateFCmpUNO(val, val), prior_nan));
           better = spec.kind == Agg::kMinDouble ? u.b.CreateFCmpOLT(val, prev)
                                                 : u.b.CreateFCmpOGT(val, prev);
         }
@@ -9123,20 +9187,25 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         // Never scale an exact sum or treat a promoted pointer as a double.
         failed = u.Or(failed, u.Not(u.Eq(weight, u.I64(1))));
         if (!spec.lazy_exact_f64) {
-          commit(
-              [&] { EmitExactAdd(u, fn, u.Load(u.ptr, addr(1)), raw, valid); });
+          commit([&] {
+            EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, valid);
+            if (f.needs_non_empty_bit) {
+              set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, valid);
+            }
+          });
           break;
         }
-        auto* tag = u.And(u.LoadAt(u.i8, tags, slot), I8(u, 7));
-        auto* is_exact = u.Eq(tag, I8(u, 5));
+        auto* is_exact = f.has_tag
+                             ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 5))
+                             : test_bit(rec, layout.exact_offset, f.exact_bit);
+        auto* is_empty = first;
         auto* check_bb = u.BB(fn, "twosum.check");
         auto* merge_bb = u.BB(fn, "twosum.merge");
         auto* cur_bb = u.b.GetInsertBlock();
         CBr(u, is_exact, merge_bb, check_bb);
         SetIP(u, check_bb);
-        auto* is_empty = u.Eq(tag, I8(u, 0));
         auto* x_f = u.b.CreateBitCast(raw, f64);
-        auto* cur_f = u.b.CreateBitCast(u.Load(u.i64, addr(1)), f64);
+        auto* cur_f = u.b.CreateBitCast(u.Load(u.i64, v_addr), f64);
         auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
         auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
         auto* err_f =
@@ -9168,11 +9237,15 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
           SetIP(u, valid_bb);
           CBr(u, is_exact, exact_bb, inline_bb);
           SetIP(u, inline_bb);
-          u.Store(phi_cand, addr(1));
-          u.StoreAt(u.i8, I8(u, 3), tags, slot);
+          u.Store(phi_cand, v_addr);
+          if (f.has_tag) {
+            u.Store(I8(u, 3), byte_at(rec, f.tag_offset));
+          } else if (f.needs_non_empty_bit) {
+            set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, BTrue(u));
+          }
           Br(u, done_bb);
           SetIP(u, exact_bb);
-          EmitExactAdd(u, fn, u.Load(u.ptr, addr(1)), raw, BTrue(u));
+          EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, BTrue(u));
           Br(u, done_bb);
           SetIP(u, done_bb);
         });
@@ -9182,12 +9255,13 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
         return false;
     }
     commit([&] {
-      if (candidate) u.Store(candidate, addr(1));
-      if (spec.meta_kind_byte)
-        u.StoreAt(u.i8,
-                  u.Sel(u.And(valid, first), I8(u, spec.meta_kind_byte),
-                        u.LoadAt(u.i8, tags, slot)),
-                  tags, slot);
+      if (candidate) u.Store(candidate, v_addr);
+      if (f.has_tag && spec.meta_kind_byte != 0) {
+        u.Store(u.Sel(u.And(valid, first), I8(u, spec.meta_kind_byte), tag_val),
+                byte_at(rec, f.tag_offset));
+      } else if (f.needs_non_empty_bit) {
+        set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, valid);
+      }
     });
   }
   CBr(u, failed, error, store, u.UnlikelyWeights());
@@ -9316,7 +9390,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
                (sp.nullable ? '1' : '0') + (sp.logical ? '1' : '0') +
-               (sp.lazy_exact_f64 ? '1' : '0') + ';');
+               (sp.lazy_exact_f64 ? '1' : '0') + (sp.needs_count ? '1' : '0') +
+               (sp.polymorphic ? '1' : '0') + ';');
   }
   auto impl = group_agg_cache.GetOrCompile(
       key,
@@ -9343,15 +9418,10 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         auto out = std::make_shared<Impl>();
         out->jit = std::move(jit);
         out->fn = fn;
+        out->layout = AggStateLayout::Build(specs);
         out->agg_count = specs.size();
         out->uses_two_sum =
             std::ranges::any_of(specs, &JitGroupAggSpec::lazy_exact_f64);
-        out->uses_tags =
-            std::ranges::any_of(specs, [](const JitGroupAggSpec& sp) {
-              return sp.kind != Agg::kCountStar && sp.kind != Agg::kCountExpr &&
-                     (sp.meta_kind_byte != 0 ||
-                      (sp.kind == Agg::kSumDouble && sp.lazy_exact_f64));
-            });
         std::copy(specs.begin(), specs.end(), out->specs.begin());
         out->tier = tier;
         out->compile_ms = ElapsedMs(t0);
@@ -9368,9 +9438,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
 size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                                   const int64_t* const* col_vals,
                                   const uint64_t* const* col_nulls,
-                                  JitGroupAggSlot* slots, uint8_t* metas,
-                                  const uint32_t* mapping, size_t offset,
-                                  const uint32_t* multiplicities,
+                                  uint8_t* state_buf, const uint32_t* mapping,
+                                  size_t offset, const uint32_t* multiplicities,
                                   Encoding encoding) const noexcept {
   if (!impl_ || impl_->fn == nullptr || count == 0) {
     return count;
@@ -9379,15 +9448,24 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
   // Reject before the first commit so scalar replay starts at row zero.
   if (impl_->uses_two_sum && !ExactF64Sum::CanUseTwoSum()) return 0;
   if (impl_->tier == jit_detail::JitCompileTier::kTierD &&
-      !CheckGroupAggDisjoint(span(impl_->specs.data(), impl_->agg_count),
-                             impl_->uses_tags, gids, count, col_vals, col_nulls,
-                             slots, metas, mapping, offset, multiplicities,
-                             encoding)) {
+      !CheckGroupAggDisjoint(impl_->layout,
+                             span(impl_->specs.data(), impl_->agg_count), gids,
+                             count, col_vals, col_nulls, state_buf, mapping,
+                             offset, multiplicities, encoding)) {
     return 0;
   }
   return static_cast<size_t>(CallJit(
-      impl_->fn, gids, U64(count), col_vals, col_nulls, slots, metas, mapping,
+      impl_->fn, gids, U64(count), col_vals, col_nulls, state_buf, mapping,
       U64(offset), multiplicities, static_cast<uint64_t>(encoding)));
+}
+
+const AggStateLayout& JitGroupAggKernel::Layout() const noexcept {
+  static const AggStateLayout kEmpty{};
+  return impl_ ? impl_->layout : kEmpty;
+}
+
+size_t JitGroupAggKernel::RecordBytes() const noexcept {
+  return impl_ ? impl_->layout.record_bytes : 0;
 }
 
 size_t JitGroupAggKernel::AggCount() const noexcept {

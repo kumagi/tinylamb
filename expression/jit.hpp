@@ -204,31 +204,6 @@ class JitInt64Kernels {
   std::shared_ptr<Impl> impl_;
 };
 
-// Shared compact slot. Explicit words keep 8-byte alignment even for a
-// signed Int128 SUM. The count determines whether the group is empty.
-struct JitGroupAggSlot {
-  int64_t count{0};
-  union {
-    int64_t value{0};
-    double f64;
-    ExactF64Sum* exact;  // Borrowed from the group owner.
-  };
-  int64_t high{0};
-
-  [[nodiscard]] constexpr platform::Int128 IntTotal() const noexcept {
-    return static_cast<platform::Int128>(
-        (static_cast<platform::UInt128>(high) << 64) |
-        static_cast<uint64_t>(value));
-  }
-  constexpr void SetIntTotal(platform::Int128 total) noexcept {
-    value = static_cast<int64_t>(total);
-    high = static_cast<int64_t>(total >> 64);
-  }
-};
-static_assert(sizeof(JitGroupAggSlot) == 24 &&
-              offsetof(JitGroupAggSlot, value) == 8 &&
-              offsetof(JitGroupAggSlot, high) == 16);
-
 class JitProbe {
  public:
   JitProbe() = default;
@@ -255,8 +230,9 @@ class JitProbe {
 };
 
 // Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
-// aggregate updates into a single pass over `gids[0..count)` so each group's
-// `JitGroupAggSlot` cache line is touched once per row.
+// aggregate updates into a single pass over `gids[0..count)` over packed
+// `AggStateLayout` per-group records in `state_buf` (8-byte aligned, stride
+// `Layout().record_bytes`).
 class JitGroupAggKernel {
  public:
   struct Impl;
@@ -280,17 +256,19 @@ class JitGroupAggKernel {
   // SIZE_MAX indicates allocation failure during commit. Abort the query.
   // multiplicities gives a positive run length at each run head relative
   // to gids (null means all ones). No run may straddle count. A rejected
-  // run leaves every slot untouched. With kRepresentatives, one input
+  // run leaves every field untouched. With kRepresentatives, one input
   // position carries the entire weight. Return offsets always index input
   // positions, independently of how many logical rows they represent.
   enum class Encoding : uint8_t { kExpanded, kRepresentatives };
   [[nodiscard]] size_t Execute(
       const uint32_t* gids, size_t count, const int64_t* const* col_vals,
-      const uint64_t* const* col_nulls, JitGroupAggSlot* slots, uint8_t* metas,
+      const uint64_t* const* col_nulls, uint8_t* state_buf,
       const uint32_t* mapping = nullptr, size_t offset = 0,
       const uint32_t* multiplicities = nullptr,
       Encoding encoding = Encoding::kExpanded) const noexcept;
 
+  [[nodiscard]] const AggStateLayout& Layout() const noexcept;
+  [[nodiscard]] size_t RecordBytes() const noexcept;
   [[nodiscard]] size_t AggCount() const noexcept;
   [[nodiscard]] double CompileMilliseconds() const noexcept;
 
