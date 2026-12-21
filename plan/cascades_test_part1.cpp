@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/cascades_test.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 
@@ -2462,6 +2463,131 @@ TEST(CascadesTest, EliminateSortUnderUnorderedAggregation) {
     }
   }
   EXPECT_TRUE(found_direct);
+}
+
+TEST(CascadesTest,
+     SharedCteDerivedPlanAcceptsFilterPushdownNonSharedStaysWrapped) {
+  auto make_cte = [](const std::string& alias, bool shared) {
+    Schema sc(alias, {Column(ColumnName(alias, "yr"), ValueType::kInt64),
+                      Column(ColumnName(alias, "cnt"), ValueType::kInt64)});
+    auto values = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    auto dp = std::make_shared<RelationRenamePlan>(values, alias, alias);
+    dp->SetSharedCte(shared);
+    return std::pair{dp, sc};
+  };
+
+  // (1) Selection(Join(shared_a, shared_b)) pushes single-relation safe
+  // predicates into both shared-CTE leaves while keeping a.cnt / b.cnt < 0.9
+  // in the residual Selection above the join.
+  {
+    auto [da, sa] = make_cte("curr_yr", true);
+    auto [db, sb] = make_cte("prev_yr", true);
+    Memo memo;
+    (void)memo.Build({"curr_yr", "prev_yr"});
+    memo.SetTableSchemas({{"curr_yr", sa}, {"prev_yr", sb}});
+    const GroupId ga = memo.EnsureGroup({"curr_yr"});
+    const GroupId gb = memo.EnsureGroup({"prev_yr"});
+    memo.AddExpression(
+        ga, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = da});
+    memo.AddExpression(
+        gb, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = db});
+    const GroupId jg = memo.EnsureDerivedGroup({"curr_yr", "prev_yr"}, "join");
+    memo.AddExpression(jg, {.operation = LogicalOperator::kJoin,
+                            .children = {ga, gb},
+                            .predicate = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("curr_yr", "yr")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("prev_yr", "yr")))});
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp(ColumnName("curr_yr", "yr")),
+                                BinaryOperation::kEquals,
+                                ConstantValueExp(Value(2000))),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp(ColumnName("prev_yr", "yr")),
+                                BinaryOperation::kEquals,
+                                ConstantValueExp(Value(1999)))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp(ColumnName("curr_yr", "cnt")),
+                                BinaryOperation::kDivide,
+                                ColumnValueExp(ColumnName("prev_yr", "cnt"))),
+            BinaryOperation::kLessThan, ConstantValueExp(Value(0.9))));
+    const GroupId sel = memo.EnsureDerivedGroup({"curr_yr", "prev_yr"}, "sel");
+    memo.AddExpression(sel, {.operation = LogicalOperator::kSelection,
+                             .children = {jg},
+                             .predicate = pred});
+
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel);
+    EXPECT_TRUE(RboPassFired(norm, "push_filter_to_scan"));
+
+    const Group& root_g = memo.Get(norm.root);
+    ASSERT_EQ(root_g.expressions.size(), 1U);
+    EXPECT_EQ(root_g.expressions[0].operation, LogicalOperator::kSelection);
+    ASSERT_TRUE(root_g.expressions[0].predicate.has_value());
+    const std::string res_s = (*root_g.expressions[0].predicate)->ToString();
+    EXPECT_NE(res_s.find("/"), std::string::npos);
+    EXPECT_EQ(res_s.find("2000"), std::string::npos);
+    EXPECT_EQ(res_s.find("1999"), std::string::npos);
+
+    const Group& out_j = memo.Get(root_g.expressions[0].children[0]);
+    ASSERT_EQ(out_j.expressions.size(), 1U);
+    const Group& out_a = memo.Get(out_j.expressions[0].children[0]);
+    const Group& out_b = memo.Get(out_j.expressions[0].children[1]);
+    ASSERT_TRUE(out_a.filter != nullptr);
+    ASSERT_TRUE(out_b.filter != nullptr);
+    EXPECT_NE(out_a.filter->ToString().find("2000"), std::string::npos);
+    EXPECT_NE(out_b.filter->ToString().find("1999"), std::string::npos);
+  }
+
+  // (2) Direct Selection(shared_cte) pushes filter into Group::filter.
+  {
+    auto [da, sa] = make_cte("cte_s", true);
+    Memo memo;
+    (void)memo.Build({"cte_s"});
+    memo.SetTableSchemas({{"cte_s", sa}});
+    const GroupId ga = memo.EnsureGroup({"cte_s"});
+    memo.AddExpression(
+        ga, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = da});
+    const GroupId sel = memo.EnsureDerivedGroup({"cte_s"}, "sel");
+    memo.AddExpression(
+        sel, {.operation = LogicalOperator::kSelection,
+              .children = {ga},
+              .predicate = BinaryExpressionExp(
+                  ColumnValueExp(ColumnName("cte_s", "yr")),
+                  BinaryOperation::kEquals, ConstantValueExp(Value(2000)))});
+
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel);
+    EXPECT_TRUE(RboPassFired(norm, "push_filter_to_scan"));
+    ASSERT_TRUE(memo.Get(norm.root).filter != nullptr);
+    EXPECT_NE(memo.Get(norm.root).filter->ToString().find("2000"),
+              std::string::npos);
+  }
+
+  // (3) Non-shared kDerivedPlan ignores Group::filter in implementation_rules,
+  // so Selection(non_shared) must stay wrapped.
+  {
+    auto [da, sa] = make_cte("cte_ns", false);
+    Memo memo;
+    (void)memo.Build({"cte_ns"});
+    memo.SetTableSchemas({{"cte_ns", sa}});
+    const GroupId ga = memo.EnsureGroup({"cte_ns"});
+    memo.AddExpression(
+        ga, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = da});
+    const GroupId sel = memo.EnsureDerivedGroup({"cte_ns"}, "sel");
+    memo.AddExpression(
+        sel, {.operation = LogicalOperator::kSelection,
+              .children = {ga},
+              .predicate = BinaryExpressionExp(
+                  ColumnValueExp(ColumnName("cte_ns", "yr")),
+                  BinaryOperation::kEquals, ConstantValueExp(Value(2000)))});
+
+    const normalize::NormalizedMemoRoot norm = RunRbo(memo, sel);
+    EXPECT_FALSE(RboPassFired(norm, "push_filter_to_scan"));
+    EXPECT_EQ(memo.Get(norm.root).filter, nullptr);
+    EXPECT_EQ(memo.Get(norm.root).expressions[0].operation,
+              LogicalOperator::kSelection);
+  }
 }
 
 }  // namespace tinylamb::cascades

@@ -36,6 +36,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -361,9 +362,23 @@ bool SubtreeBlocksScanPush(
   return false;
 }
 
-// Finds the unique single-relation kScan node for `rel` reachable purely
-// through row-preserving/filtering inner operators (never through kProjection
-// or the right side of kSemiJoin). Returns nullptr if absent or ambiguous.
+// Only shared-CTE kDerivedPlan leaves apply Group::filter (via SelectionPlan
+// in plan/implementation_rules.cpp); non-shared derived plans ignore it.
+bool IsSharedCteDerivedPlan(const LE& e) {
+  return e.operation == LO::kDerivedPlan && e.derived_plan &&
+         e.derived_plan->NodeKind() == PlanKind::kRelationRename &&
+         static_cast<const RelationRenamePlan*>(e.derived_plan.get())
+             ->IsSharedCte();
+}
+
+bool IsFilterableLeaf(const LE& e) {
+  return e.operation == LO::kScan || IsSharedCteDerivedPlan(e);
+}
+
+// Finds the unique single-relation kScan (or shared-CTE kDerivedPlan) node for
+// `rel` reachable purely through row-preserving/filtering inner operators
+// (never through kProjection or the right side of kSemiJoin). Returns nullptr
+// if absent or ambiguous.
 void FindScanNodeSlot(NodePtr& node,
                       const Str& rel,  // NOLINT(misc-no-recursion)
                       NodePtr** found, bool* ambiguous) {
@@ -371,7 +386,7 @@ void FindScanNodeSlot(NodePtr& node,
     return;
   }
   const LO op = node->expr.operation;
-  if (op == LO::kScan) {
+  if (IsFilterableLeaf(node->expr)) {
     if (node->relations.size() == 1 && node->relations[0] == rel) {
       if (*found != nullptr) {
         *ambiguous = true;
@@ -412,9 +427,8 @@ enum class MergeScanResult : uint8_t {
 
 MergeScanResult MergeFilterIntoScanSlot(NodePtr& slot, const Expr& pred,
                                         bool branch_local) {
-  if (!slot || slot->expr.operation != LO::kScan ||
-      slot->relations.size() != 1 || slot->sample_barrier || !pred ||
-      HasQuery(pred)) {
+  if (!slot || !IsFilterableLeaf(slot->expr) || slot->relations.size() != 1 ||
+      slot->sample_barrier || !pred || HasQuery(pred)) {
     return MergeScanResult::kRejected;
   }
   const Expr next = rd::CanonicalizeConjuncts(
@@ -1842,7 +1856,7 @@ size_t PushFilterToScanRec(const Memo& m,
     NodePtr& child = node->kids[0];
 
     // push_selection_into_scan
-    if (child->expr.operation == LO::kScan && child->relations.size() == 1 &&
+    if (IsFilterableLeaf(child->expr) && child->relations.size() == 1 &&
         !child->sample_barrier && !HasQuery(pred)) {
       const Str& rel = child->relations[0];
       const bool within = rg::all_of(pred->TouchedColumns(), [&](const Col& c) {
