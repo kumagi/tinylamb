@@ -3957,5 +3957,73 @@ TEST(ExternalSorterTest, NativeTemporalRadixAndForcedSpillSort) {
   }
 }
 
+TEST(ExternalSorterTest, DoubleRadixSortRanksNaNBeforeNegInf) {
+  TempDirGuard dir("ooc_sorter_double_nan");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::array<double, 8> specials{qnan, -qnan, -inf, -1.0,
+                                       -0.0, 0.0,   1.0,  inf};
+  constexpr size_t kRows = 320;
+  std::vector<Row> input;
+  input.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const size_t k = (i * 37 + 11) % 9;
+    const Value v = k == 8 ? Value() : Value(specials[k]);
+    input.push_back(Row({v, Value(static_cast<int64_t>(i))}));
+  }
+
+  for (bool asc : {true, false}) {
+    for (bool nulls_first : {true, false}) {
+      std::vector<Row> expected = input;
+      const SortKeyOrder o0(asc, nulls_first);
+      const SortKeyOrder o1(true, true);
+      std::stable_sort(expected.begin(), expected.end(),
+                       [&](const Row& a, const Row& b) {
+                         if (const int c = o0.Compare(a[0], b[0]); c != 0)
+                           return c < 0;
+                         return o1.Compare(a[1], b[1]) < 0;
+                       });
+      for (bool spill : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "asc=" << asc << " nulls_first="
+                                          << nulls_first << " spill=" << spill);
+        ExternalSorter::Options opts;
+        opts.spill_store = &store;
+        opts.memory_budget_bytes = spill ? 4096 : (size_t{4} << 20);
+        opts.force_spill = spill;
+        opts.keys = {
+            OocSortKey{.column_index = 0,
+                       .ascending = asc,
+                       .nulls_first = nulls_first},
+            OocSortKey{.column_index = 1, .ascending = true},
+        };
+        ExternalSorter sorter(opts);
+        for (const Row& r : input) {
+          ASSERT_SUCCESS(sorter.AddRow(r));
+        }
+        ASSERT_SUCCESS(sorter.Finish());
+        if (spill) EXPECT_TRUE(sorter.Spilled());
+
+        std::vector<Row> actual;
+        Row r;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, has, sorter.NextRow(&r));
+          if (!has) break;
+          actual.push_back(std::move(r));
+        }
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+          EXPECT_EQ(o0.Compare(actual[i][0], expected[i][0]), 0) << i;
+          EXPECT_EQ(actual[i][1], expected[i][1]) << i;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

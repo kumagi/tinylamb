@@ -751,25 +751,10 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
             write_be64(dst + 16, ns);
             dst += kIntervalSerializedSize;
           } else if (ktypes[k] == ValueType::kDouble) {
-            uint64_t u = 0;
-            if (!is_null) {
-              const double d = rows[i][col].value.double_value;
-              uint64_t bits = 0;
-              if (d == 0.0) {
-                bits = 0;
-              } else if (std::isnan(d)) {
-                bits = 0x7ff8000000000000ULL;
-              } else {
-                std::memcpy(&bits, &d, sizeof(bits));
-              }
-              const uint64_t mask = (static_cast<int64_t>(bits) < 0)
-                                        ? ~uint64_t{0}
-                                        : (uint64_t{1} << 63);
-              u = bits ^ mask;
-              if (!asc) {
-                u = ~u;
-              }
-            }
+            const uint64_t u =
+                is_null
+                    ? 0
+                    : EncodeDoublePreview(rows[i][col].value.double_value, asc);
             write_be64(dst, u);
             dst += 8;
           } else if (ktypes[k] == ValueType::kVarChar) {
