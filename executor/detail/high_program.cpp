@@ -126,7 +126,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     code.push_back({kBinary, root, root + 1, BinaryOperation::kNotEquals});
     return true;
   };
-  // Comparisons and NULLIF bind a syntactic NULL from its sibling.
+  // Arithmetic promotes an untyped NULL like INT64. Comparisons and
+  // NULLIF take the sibling domain. Always emit both operand subtrees.
   // A parameter that happens to be NULL must remain rebindable.
   auto binary = [&](auto&& emit, const Expression& left, BinaryOperation op,
                     const Expression& right, bool nullif) {
@@ -135,7 +136,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     auto operand = [&](const Expression& e) {
       if (code.size() >= UINT32_MAX) return false;
       const bool logical = LambScalar::IsLogical(op);
-      if ((compare || LambScalar::TakesPredicates(op)) && null_literal(e))
+      if (null_literal(e))
         code.push_back({kNull});
       else if (!emit(emit, e))
         return false;

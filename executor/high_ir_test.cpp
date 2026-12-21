@@ -2978,6 +2978,51 @@ TEST(HighProgramTest,
     CheckBuiltinStage(schema, input, expr, {0, 1}, {2});
 }
 
+TEST(HighProgramTest, UntypedNullArithmeticKeepsPromotionAndOperandErrors) {
+  using enum BinaryOperation;
+  using enum ValueType;
+  const Schema schema(
+      "t", {Column("i", kInt64), Column("d", kDouble), Column("n", kNumeric)});
+  const auto missing = ConstantValueExp(Value());
+  const auto i = ColumnValueExp("t.i");
+  DataChunk input(schema);
+  input.Append(Row(
+      {Value(2), Value(-0.0), Value::Numeric(Numeric128::FromInt64(5, 2))}));
+  input.Append(Row({Value(), Value(), Value()}));
+  input.Append(Row({Value(0), Value(1.5), Value::Numeric(Numeric128::Zero())}));
+  input.Append(Row({Value(INT64_MAX), Value(1.0), Value()}));
+
+  for (const auto& arg :
+       {i, ColumnValueExp("t.d"), ColumnValueExp("t.n"), missing}) {
+    for (auto op : {kAdd, kSubtract, kMultiply, kDivide, kModulo, kShiftLeft,
+                    kShiftRight}) {
+      const auto tag = arg->ResultType(schema).GetType();
+      if (op == kModulo && tag == TypeTag::kDouble) continue;
+      if ((op == kShiftLeft || op == kShiftRight) && arg != i && arg != missing)
+        continue;
+      for (const auto& expr : {BinaryExpressionExp(missing, op, arg),
+                               BinaryExpressionExp(arg, op, missing)}) {
+        SCOPED_TRACE(expr->ToString());
+        const auto item = LambProjectionStage::Match(0, expr, schema);
+        ASSERT_TRUE(item);
+        const auto result = expr->ResultType(schema).GetType();
+        EXPECT_EQ(item->program.code.back().type,
+                  result == TypeTag::kNumeric  ? kNumeric
+                  : result == TypeTag::kDouble ? kDouble
+                                               : kInt64);
+        CheckBuiltinStage(schema, input, expr, {2, 1, 0, 2, 3}, {});
+      }
+    }
+  }
+  const auto sum = BinaryExpressionExp(i, kAdd, i);
+  const auto rem = BinaryExpressionExp(ConstantValueExp(Value(1)), kModulo, i);
+  for (const auto& expr : {BinaryExpressionExp(missing, kMultiply, sum),
+                           BinaryExpressionExp(sum, kSubtract, missing)})
+    CheckBuiltinStage(schema, input, expr, {0, 1, 2}, {3});
+  CheckBuiltinStage(schema, input, BinaryExpressionExp(missing, kDivide, rem),
+                    {0, 1, 3}, {2});
+}
+
 TEST(HighProgramTest, SharedNullIfRetainsLeftLaneAcrossConsumers) {
   const Schema schema(
       "t", {Column("x", ValueType::kDouble), Column("n", ValueType::kInt64)});
