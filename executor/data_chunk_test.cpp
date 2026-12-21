@@ -2460,83 +2460,118 @@ TEST(DataChunkTest, JsonValuePromotesToHeterogeneousAndRejectsBindStageInputs) {
   EXPECT_TRUE(ci_col.HasMixedCollation());
 }
 
-TEST(DataChunkTest, BindStageInputsPackedDecimalScratchAndGrantAccounting) {
+TEST(DataChunkTest, BindStageInputsPackedDecimalDirectAndAllNull) {
   const Schema num_schema(
-      "t", {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
-            Column("c", ValueType::kNumeric)});
+      "t",
+      {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
+       Column("c", ValueType::kNumeric), Column("d", ValueType::kNumeric)});
   const auto a = ColumnValueExp("t.a");
   const auto b = ColumnValueExp("t.b");
   const auto c = ColumnValueExp("t.c");
+  const auto d = ColumnValueExp("t.d");
   const auto add_aa = LambProjectionStage::Match(
       0, BinaryExpressionExp(a, BinaryOperation::kAdd, a), num_schema);
   const auto add_bc = LambProjectionStage::Match(
       0, BinaryExpressionExp(b, BinaryOperation::kAdd, c), num_schema);
+  const auto add_cd = LambProjectionStage::Match(
+      0, BinaryExpressionExp(c, BinaryOperation::kAdd, d), num_schema);
   ASSERT_TRUE(add_aa.has_value());
   ASSERT_TRUE(add_bc.has_value());
+  ASSERT_TRUE(add_cd.has_value());
 
   ASSIGN_OR_ASSERT_FAIL(Numeric128, wide,
                         Numeric128::Parse("12345678901234567890.1234", 38, 4));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, hi_scale,
+                        Numeric128::Parse("1.000000000005", 38, 12));
   DataChunk chunk(num_schema, 4);
   chunk.Append(Row({Value::Numeric(Decimal64ToNumeric(125, 2)),
-                    Value::Numeric(wide), Value{}}));
-  chunk.Append(Row({Value{}, Value{}, Value{}}));
+                    Value::Numeric(wide), Value{}, Value::Numeric(hi_scale)}));
+  chunk.Append(Row({Value{}, Value{}, Value{}, Value{}}));
   chunk.Append(Row({Value::Numeric(Decimal64ToNumeric(-50, 2)),
-                    Value::Numeric(wide), Value{}}));
+                    Value::Numeric(wide), Value{}, Value::Numeric(hi_scale)}));
   ASSERT_EQ(chunk.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
   ASSERT_EQ(chunk.ColumnAt(1).GetDecimalLayout(), DecimalLayout::kDec128);
   ASSERT_EQ(chunk.ColumnAt(2).GetDecimalLayout(), DecimalLayout::kNone);
   ASSERT_TRUE(chunk.ColumnAt(2).NestedData().empty());
+  ASSERT_EQ(chunk.ColumnAt(3).GetDecimalLayout(), DecimalLayout::kNone);
+  ASSERT_EQ(chunk.ColumnAt(3).NestedData().size(), 3U);
 
-  std::vector<LambScalar::Input> no_scratch_views;
-  EXPECT_FALSE(BindStageInputs(chunk, *add_aa, no_scratch_views));
+  // Without a DecimalInput sink, packed kDec64/kDec128 columns are rejected so
+  // callers running a default all-kNone kernel cannot misread packed buffers.
+  std::vector<LambScalar::Input> no_dec_views;
+  EXPECT_FALSE(BindStageInputs(chunk, *add_aa, no_dec_views));
+  EXPECT_TRUE(no_dec_views.empty());
+  EXPECT_FALSE(BindStageInputs(chunk, *add_bc, no_dec_views));
+  EXPECT_TRUE(no_dec_views.empty());
+  // Uncommitted all-NULL and boxed kNone columns stay valid without decimals.
+  ASSERT_TRUE(BindStageInputs(chunk, *add_cd, no_dec_views));
+  ASSERT_EQ(no_dec_views.size(), 2U);
+  EXPECT_EQ(no_dec_views[0].values, nullptr);
+  EXPECT_NE(no_dec_views[0].nulls, nullptr);
+  EXPECT_EQ(no_dec_views[1].values, chunk.ColumnAt(3).NestedData().data());
 
-  QueryMemoryCoordinator coord(nullptr);
-  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tight, coord.AcquireGrant(16));
-  {
-    StageNumericScratch scratch(&tight);
-    std::vector<LambScalar::Input> views;
-    EXPECT_FALSE(BindStageInputs(chunk, *add_aa, views, &scratch));
-    EXPECT_TRUE(scratch.buffers.empty());
+  // With a DecimalInput sink, packed columns bind directly without boxing.
+  std::vector<LambScalar::Input> views;
+  std::vector<LambScalar::DecimalInput> decimals;
+  ASSERT_TRUE(BindStageInputs(chunk, *add_aa, views, &decimals));
+  const size_t first_views = views.size();
+  ASSERT_GE(first_views, 1U);
+  ASSERT_EQ(decimals.size(), first_views);
+  for (size_t i = 0; i < first_views; ++i) {
+    EXPECT_EQ(views[i].values, chunk.ColumnAt(0).IntegerData().data());
+    EXPECT_EQ(decimals[i],
+              (LambScalar::DecimalInput{DecimalLayout::kDec64, 2}));
   }
-  EXPECT_EQ(tight.UsedBytes(), 0U);
 
-  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
-                        coord.AcquireGrant(3U * 3U * sizeof(Value)));
-  {
-    StageNumericScratch scratch(&grant);
-    std::vector<LambScalar::Input> views;
-    ASSERT_TRUE(BindStageInputs(chunk, *add_aa, views, &scratch));
-    const size_t first_views = views.size();
-    ASSERT_GE(first_views, 1U);
-    ASSERT_TRUE(BindStageInputs(chunk, *add_aa, views, &scratch));
-    ASSERT_EQ(views.size(), first_views * 2U);
-    EXPECT_EQ(views[0].values, views[first_views].values);
-    EXPECT_EQ(scratch.buffers.size(), 1U);
-    EXPECT_EQ(grant.UsedBytes(), 3U * sizeof(Value));
+  const size_t bc_base = views.size();
+  ASSERT_TRUE(BindStageInputs(chunk, *add_bc, views, &decimals));
+  ASSERT_EQ(views.size(), bc_base + 2U);
+  ASSERT_EQ(decimals.size(), bc_base + 2U);
+  EXPECT_EQ(views[bc_base].values, chunk.ColumnAt(1).Decimal128Data().data());
+  EXPECT_EQ(decimals[bc_base],
+            (LambScalar::DecimalInput{DecimalLayout::kDec128, 4}));
+  EXPECT_EQ(views[bc_base + 1].values, nullptr);
+  EXPECT_NE(views[bc_base + 1].nulls, nullptr);
+  EXPECT_EQ(decimals[bc_base + 1], LambScalar::DecimalInput{});
 
-    const size_t bc_base = views.size();
-    ASSERT_TRUE(BindStageInputs(chunk, *add_bc, views, &scratch));
-    ASSERT_EQ(views.size(), bc_base + 2U);
-    EXPECT_EQ(scratch.buffers.size(), 3U);
-    EXPECT_EQ(grant.UsedBytes(), 3U * 3U * sizeof(Value));
+  const size_t cd_base = views.size();
+  ASSERT_TRUE(BindStageInputs(chunk, *add_cd, views, &decimals));
+  ASSERT_EQ(views.size(), cd_base + 2U);
+  EXPECT_EQ(views[cd_base].values, nullptr);
+  EXPECT_EQ(views[cd_base + 1].values, chunk.ColumnAt(3).NestedData().data());
+  EXPECT_EQ(decimals[cd_base], LambScalar::DecimalInput{});
+  EXPECT_EQ(decimals[cd_base + 1], LambScalar::DecimalInput{});
 
-    const auto* a_cells = static_cast<const Value*>(views[0].values);
-    const auto* b_cells = static_cast<const Value*>(views[bc_base].values);
-    const auto* c_cells = static_cast<const Value*>(views[bc_base + 1].values);
-    EXPECT_EQ(a_cells[0].AsNumeric(), Decimal64ToNumeric(125, 2));
-    EXPECT_EQ(a_cells[0].AsNumeric().Scale(), 2U);
-    EXPECT_TRUE(a_cells[1].IsNull());
-    EXPECT_EQ(a_cells[2].AsNumeric(), Decimal64ToNumeric(-50, 2));
-    EXPECT_EQ(b_cells[0].AsNumeric(), wide);
-    EXPECT_TRUE(b_cells[1].IsNull());
-    EXPECT_TRUE(c_cells[0].IsNull());
-    EXPECT_TRUE(c_cells[2].IsNull());
-  }
-  EXPECT_EQ(grant.UsedBytes(), 0U);
+  // Rollback leaves prior entries intact when a later call fails.
+  const size_t saved = views.size();
+  EXPECT_FALSE(BindStageInputs(chunk, *add_aa, views, nullptr));
+  EXPECT_EQ(views.size(), saved);
+
+  // Packed and uncommitted all-NULL columns never materialize NestedData().
   EXPECT_TRUE(chunk.ColumnAt(0).NestedData().empty());
   EXPECT_TRUE(chunk.ColumnAt(1).NestedData().empty());
+  EXPECT_TRUE(chunk.ColumnAt(2).NestedData().empty());
 
-  // Non-numeric batches must not construct LocalBatchCache or allocate.
+  // 0-row declared packed column retains its (layout, scale) rather than kNone.
+  Column dec_col("a", ValueType::kNumeric);
+  dec_col.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  dec_col.SetNumericParameters(10, 3);
+  const Schema hinted_schema("t", {dec_col, Column("b", ValueType::kNumeric),
+                                   Column("c", ValueType::kNumeric),
+                                   Column("d", ValueType::kNumeric)});
+  DataChunk empty_chunk(hinted_schema, 0);
+  ASSERT_EQ(empty_chunk.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  ASSERT_EQ(empty_chunk.ColumnAt(0).DecimalScale(), 3U);
+  std::vector<LambScalar::Input> empty_views;
+  std::vector<LambScalar::DecimalInput> empty_decimals;
+  EXPECT_FALSE(BindStageInputs(empty_chunk, *add_aa, empty_views));
+  ASSERT_TRUE(
+      BindStageInputs(empty_chunk, *add_aa, empty_views, &empty_decimals));
+  ASSERT_EQ(empty_decimals.size(), first_views);
+  EXPECT_EQ(empty_decimals[0],
+            (LambScalar::DecimalInput{DecimalLayout::kDec64, 3}));
+
+  // Non-numeric inputs emit default kNone DecimalInput specs.
   const Schema int_schema("ti", {Column("x", ValueType::kInt64)});
   const auto add_xx = LambProjectionStage::Match(
       0,
@@ -2546,12 +2581,12 @@ TEST(DataChunkTest, BindStageInputsPackedDecimalScratchAndGrantAccounting) {
   ASSERT_TRUE(add_xx.has_value());
   DataChunk int_chunk(int_schema, 2);
   int_chunk.Append(Row({Value(int64_t{7})}));
-  StageNumericScratch int_scratch(&grant);
   std::vector<LambScalar::Input> int_views;
-  ASSERT_TRUE(BindStageInputs(int_chunk, *add_xx, int_views, &int_scratch));
-  EXPECT_FALSE(int_scratch.charge.has_value());
-  EXPECT_TRUE(int_scratch.buffers.empty());
-  EXPECT_EQ(grant.UsedBytes(), 0U);
+  std::vector<LambScalar::DecimalInput> int_decimals;
+  ASSERT_TRUE(BindStageInputs(int_chunk, *add_xx, int_views, &int_decimals));
+  ASSERT_EQ(int_decimals.size(), int_views.size());
+  EXPECT_FALSE(HasPackedDecimal(int_decimals));
+  EXPECT_EQ(int_decimals[0], LambScalar::DecimalInput{});
 }
 
 TEST(DataChunkTest, NativeTemporalColumnVectorAndUnifiedFormatContract) {

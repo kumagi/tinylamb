@@ -2420,11 +2420,15 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
 
 struct OocGroupAggSink::ChildStages {
   bool fused{};
+  bool has_numeric{};
   std::vector<Child> unique;
   std::optional<Child> dag;
   std::vector<size_t> keys;
   std::vector<size_t> outputs;
   std::optional<JitInt64Kernels> kernel;
+  std::vector<LambScalar::DecimalInput> kernel_decimals;
+  mutable std::once_flag init_decimal;
+  mutable std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
 };
 
 const OocGroupAggSink::Child* OocGroupAggSink::ChildStage(size_t i) const {
@@ -2501,14 +2505,40 @@ void OocGroupAggSink::BindReduction(
     for (const auto& child : stages->unique) roots.push_back(&child);
     stages->dag = LambProjectionStage::Merge(roots);
   }
+  if (stages->dag) {
+    stages->has_numeric = HasNumericStageInput(stages->dag->stage.program);
+  } else {
+    stages->has_numeric =
+        std::ranges::any_of(stages->unique, [](const Child& child) {
+          return HasNumericStageInput(child.stage.program);
+        });
+  }
   if (count && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     std::vector<const LambScalar*> programs;
+    std::vector<LambScalar::DecimalInput> decimals;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    bool packed = false;
+    auto add_frame = [&](const LambProjectionStage::Item& item) {
+      programs.push_back(&item.program);
+      if (stages->has_numeric) {
+        const size_t begin = decimals.size();
+        packed |= AppendDeclaredStageDecimals(input_schema_, item, decimals);
+        ranges.emplace_back(begin, decimals.size() - begin);
+      }
+    };
     if (stages->dag)
-      programs.push_back(&stages->dag->stage.program);
+      add_frame(stages->dag->stage);
     else
-      for (const auto& child : stages->unique)
-        programs.push_back(&child.stage.program);
-    stages->kernel = JitInt64Kernels::CompileStage(programs);
+      for (const auto& child : stages->unique) add_frame(child.stage);
+    std::vector<std::span<const LambScalar::DecimalInput>> frames;
+    if (packed) {
+      frames.reserve(ranges.size());
+      for (const auto& [begin, len] : ranges)
+        frames.emplace_back(decimals.data() + begin, len);
+    }
+    stages->kernel =
+        JitInt64Kernels::CompileStage(programs, nullptr, {}, frames);
+    if (stages->kernel && packed) stages->kernel_decimals = std::move(decimals);
   }
   child_stages_ = std::move(stages);
 }
@@ -2667,7 +2697,12 @@ struct OocGroupAggSink::ChildBatch {
           outputs.reserve(width);
           charged_bytes += delta;
           delta = 0;
-          StageNumericScratch numeric_scratch(&ctx->grant);
+          std::vector<LambScalar::DecimalInput> decimals;
+          std::vector<std::pair<size_t, size_t>> decimal_ranges;
+          if (stages.has_numeric) {
+            decimals.reserve(slots);
+            decimal_ranges.reserve(dag ? 1 : width);
+          }
           for (size_t i = 0; i < width; ++i) {
             // A multi-root DAG consumes one input and literal frame, but
             // retains one independent value/null pair per result.
@@ -2678,23 +2713,72 @@ struct OocGroupAggSink::ChildBatch {
             if (child) {
               if (!arena && child->stage.program.NeedsArena())
                 arena.emplace(&ctx->grant);
+              const size_t dec_begin = decimals.size();
               if (!BindStageInputs(input, child->stage, views,
-                                   &numeric_scratch))
+                                   stages.has_numeric ? &decimals : nullptr))
                 return Status::kSuccess;
+              if (stages.has_numeric)
+                decimal_ranges.emplace_back(dec_begin,
+                                            decimals.size() - dec_begin);
             }
             outputs.push_back(
                 {begin == views.size() ? nullptr : views.data() + begin,
                  child ? child->literals.data() : nullptr,
                  values_buf.get() + i * n, mask_buf.get() + i * n});
           }
-          size_t count = 0;
+          const JitInt64Kernels* active_kernel = nullptr;
           if (stages.kernel) {
+            if (stages.has_numeric && !HasPackedDecimal(decimals)) {
+              decimals.clear();
+              decimal_ranges.clear();
+            }
+            if (decimals == stages.kernel_decimals) {
+              active_kernel = &*stages.kernel;
+            } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+              std::call_once(stages.init_decimal, [&] {
+                stages.decimal_kernels =
+                    std::make_unique<LambDecimalKernelCache>();
+              });
+              active_kernel =
+                  stages.decimal_kernels->GetOrCompile(decimals, [&] {
+                    std::vector<const LambScalar*> programs;
+                    if (dag)
+                      programs.push_back(&dag->stage.program);
+                    else
+                      for (const auto& child : stages.unique)
+                        programs.push_back(&child.stage.program);
+                    std::vector<std::span<const LambScalar::DecimalInput>>
+                        frames;
+                    if (!decimals.empty()) {
+                      frames.reserve(decimal_ranges.size());
+                      for (const auto& [begin, len] : decimal_ranges)
+                        frames.emplace_back(decimals.data() + begin, len);
+                    }
+                    return JitInt64Kernels::CompileStage(programs, nullptr, {},
+                                                         frames);
+                  });
+            }
+          }
+          size_t count = 0;
+          if (active_kernel) {
             attempted = true;
-            count = stages.kernel->RunStage(
+            count = active_kernel->RunStage(
                 outputs,
                 input.HasSelection() ? input.Selection().data() : nullptr, n,
                 nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
           } else if (dag) {
+            if (stages.kernel) {
+              const auto defs = dag->stage.program.code.size();
+              if (defs > SIZE_MAX / sizeof(Value)) {
+                arena.reset();
+                return Status::kSuccess;
+              }
+              interp_charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+              if (!interp_charge.Reserve(defs * sizeof(Value))) {
+                arena.reset();
+                return Status::kSuccess;
+              }
+            }
             const auto status = InterpretNumericRoots(
                 input, *dag, outputs, arena ? &*arena : nullptr);
             if (BatchExpression::MustAbort(status)) return status;

@@ -226,6 +226,10 @@ struct LambSelectionKernel {
   std::atomic<bool> promoted{false};
   std::once_flag promote;
   std::optional<JitInt64Kernels> kernel;
+  // Lazily allocated only when a packed kDec64/kDec128 chunk is observed;
+  // variants share `rows` so warmup progress carries across layout changes.
+  std::once_flag init_decimal;
+  std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
 };
 
 // Success returns whether LLVM ran. Both modes produce logical positions.
@@ -532,33 +536,17 @@ class SpillableStoreSource final : public PipelineSource {
   std::string label_;
 };
 
-// Temporary call-scoped bridge for packed kDec64/kDec128 (and uncommitted
-// all-NULL kNumeric) columns while TinylambNumericLeaf still reads Value[].
-// Remove in Wave B.2b/B.3 once EmitStage loads kDec64/kDec128 directly.
-// Allocates and touches QueryMemoryGrant only when such a column is bound.
-struct StageNumericScratch {
-  explicit StageNumericScratch(QueryMemoryGrant* g = nullptr) noexcept
-      : grant(g) {}
-  StageNumericScratch(const StageNumericScratch&) = delete;
-  StageNumericScratch& operator=(const StageNumericScratch&) = delete;
-  StageNumericScratch(StageNumericScratch&&) = default;
-  StageNumericScratch& operator=(StageNumericScratch&&) = default;
-  ~StageNumericScratch() = default;
-
-  [[nodiscard]] const Value* Materialize(const ColumnVector& col, size_t rows);
-
-  QueryMemoryGrant* grant{nullptr};
-  // Declared before `buffers` so heap storage is freed before releasing grant.
-  std::optional<QueryMemoryGrant::LocalBatchCache> charge;
-  std::vector<std::pair<const ColumnVector*, std::vector<Value>>> buffers;
-};
-
 // Call-scoped LambIR numeric bindings shared by projection and reduction.
 // Reserve the combined input count before taking pointers into views.
+// When `decimals` is non-null, appends one DecimalInput per kInput slot and
+// binds packed kDec64/kDec128 columns directly (int64_t[] / Decimal128Bits[]).
+// When `decimals` is null, packed kDec64/kDec128 columns are rejected so a
+// caller running a default all-kNone kernel cannot misread packed storage.
+// Rolls back appended entries on failure.
 bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
                      std::vector<LambScalar::Input>& views,
-                     StageNumericScratch* numeric_scratch = nullptr);
+                     std::vector<LambScalar::DecimalInput>* decimals = nullptr);
 // The caller binds the merged numeric inputs and reserves one Value per
 // definition. NUMERIC roots borrow the caller's arena until consumption.
 // Outputs remain private until the entire chunk succeeds.
@@ -673,7 +661,9 @@ class FilterOp final : public PipelineOperator {
   bool worker_{};
   std::optional<JitInt64Kernels> fused_;
   std::weak_ptr<const void> fused_project_;
+  std::vector<LambScalar::DecimalInput> fused_decimals_;
   std::weak_ptr<const void> fused_lookup_project_;
+  std::vector<LambScalar::DecimalInput> fused_lookup_decimals_;
 
   Expression predicate_;
   Schema input_schema_;
@@ -746,6 +736,8 @@ class ProjectOp final : public PipelineOperator {
     bool wide{};
     mutable std::once_flag compile_wide;
     mutable std::optional<JitInt64Kernels> wide_kernel;
+    mutable std::once_flag init_wide_decimal;
+    mutable std::unique_ptr<LambDecimalKernelCache> wide_decimal_kernels;
     std::optional<LambOrigin> filter_origin;
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;

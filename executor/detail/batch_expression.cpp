@@ -76,11 +76,36 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
   auto* bytecode = std::get_if<Bytecode>(&code_);
   rows_seen_ += input.Size();
   if (!attempted_) {
+    auto bind_stage = [&](auto&& resolve) {
+      std::vector<LambScalar::DecimalInput> decimals;
+      const bool has_numeric = HasNumericStageInput(stage->stage.program);
+      if (has_numeric) {
+        bool packed = false;
+        if (!AppendChunkStageDecimals(input, stage->stage, decimals, &packed) ||
+            !packed) {
+          decimals.clear();
+        }
+      }
+      const std::span<const LambScalar::DecimalInput> frame(decimals);
+      const LambScalar::DecimalInputs frames =
+          decimals.empty() ? LambScalar::DecimalInputs{}
+                           : LambScalar::DecimalInputs(&frame, 1);
+      auto resolved = resolve(frames);
+      if (!resolved) return false;
+      stage->kernel = std::move(resolved);
+      stage->kernel_decimals = std::move(decimals);
+      if (has_numeric)
+        stage->decimal_kernels = std::make_shared<LambDecimalKernelCache>();
+      return true;
+    };
     if (rows_seen_ >= threshold ||
         (rows_seen_ >= early_threshold && input.Size() >= kDefaultVectorSize)) {
       attempted_ = true;
       if (stage) {
-        stage->kernel = JitInt64Kernels::CompileStage(stage->stage.program);
+        (void)bind_stage([&](LambScalar::DecimalInputs frames) {
+          return JitInt64Kernels::CompileStage(stage->stage.program, nullptr,
+                                               frames);
+        });
       } else if (bytecode->program->ResultType() == ValueType::kInt64) {
         bytecode->Promote(schema);
       }
@@ -88,8 +113,10 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
                !cache_checked_) {
       cache_checked_ = true;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        if (auto cached = JitInt64Kernels::LookupStage(stage->stage.program)) {
-          stage->kernel = std::move(cached);
+        if (bind_stage([&](LambScalar::DecimalInputs frames) {
+              return JitInt64Kernels::LookupStage(stage->stage.program, nullptr,
+                                                  frames);
+            })) {
           attempted_ = true;
         }
       }

@@ -1937,39 +1937,69 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
 }
 
 namespace {
-template <typename Lookup, typename Compile>
-const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
-                                           size_t rows, size_t threshold,
-                                           Lookup lookup, Compile compile) {
+template <typename Slot, typename Lookup, typename Compile>
+const JitInt64Kernels* BindSelectionSlot(std::atomic<size_t>& row_counter,
+                                         Slot& slot, size_t rows,
+                                         size_t threshold, Lookup lookup,
+                                         Compile compile) {
   if (threshold == SIZE_MAX) return nullptr;
   // Keep counting up to threshold even after an R4b cache hit so callers
   // sharing this counter (e.g. FilterOp::TrySelectProject) still observe
   // true row volume when deciding whether to compile an uncached fused kernel.
   bool reached = true;
-  if (binding.rows.load(std::memory_order_relaxed) < threshold) {
-    const auto before = binding.rows.fetch_add(rows, std::memory_order_relaxed);
+  if (row_counter.load(std::memory_order_relaxed) < threshold) {
+    const auto before = row_counter.fetch_add(rows, std::memory_order_relaxed);
     reached = before >= threshold || rows >= threshold - before;
   }
-  if (binding.promoted.load(std::memory_order_acquire))
-    return binding.kernel ? &*binding.kernel : nullptr;
+  if (slot.promoted.load(std::memory_order_acquire))
+    return slot.kernel ? &*slot.kernel : nullptr;
   if (!reached) {
     // R4b: probe the process-wide JIT cache once per binding without
     // compiling or blocking so already-resident kernels skip warmup.
     if (rows > 0 &&
-        !binding.lookup_done.exchange(true, std::memory_order_relaxed) &&
+        !slot.lookup_done.exchange(true, std::memory_order_relaxed) &&
         !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
       if (auto cached = lookup()) {
-        std::call_once(binding.promote,
-                       [&] { binding.kernel = std::move(cached); });
-        binding.promoted.store(true, std::memory_order_release);
-        return binding.kernel ? &*binding.kernel : nullptr;
+        std::call_once(slot.promote, [&] { slot.kernel = std::move(cached); });
+        slot.promoted.store(true, std::memory_order_release);
+        return slot.kernel ? &*slot.kernel : nullptr;
       }
     }
     return nullptr;
   }
-  std::call_once(binding.promote, [&] { binding.kernel = compile(); });
-  binding.promoted.store(true, std::memory_order_release);
-  return binding.kernel ? &*binding.kernel : nullptr;
+  std::call_once(slot.promote, [&] { slot.kernel = compile(); });
+  slot.promoted.store(true, std::memory_order_release);
+  return slot.kernel ? &*slot.kernel : nullptr;
+}
+
+template <typename Lookup, typename Compile>
+const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
+                                           size_t rows, size_t threshold,
+                                           Lookup lookup, Compile compile) {
+  return BindSelectionSlot(binding.rows, binding, rows, threshold,
+                           std::move(lookup), std::move(compile));
+}
+
+void CompileBoundStage(LambProjectionStage::Bound& bound,
+                       const Schema& schema) {
+  bound.kernel_decimals.clear();
+  if (HasNumericStageInput(bound.stage.program)) {
+    std::vector<LambScalar::DecimalInput> decimals;
+    const bool packed =
+        AppendDeclaredStageDecimals(schema, bound.stage, decimals);
+    const std::span<const LambScalar::DecimalInput> frame(decimals);
+    const LambScalar::DecimalInputs frames =
+        packed ? LambScalar::DecimalInputs(&frame, 1)
+               : LambScalar::DecimalInputs{};
+    bound.kernel =
+        JitInt64Kernels::CompileStage(bound.stage.program, nullptr, frames);
+    if (bound.kernel) {
+      if (packed) bound.kernel_decimals = std::move(decimals);
+      bound.decimal_kernels = std::make_shared<LambDecimalKernelCache>();
+    }
+    return;
+  }
+  bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
 }
 
 }  // namespace
@@ -4712,69 +4742,22 @@ std::unique_ptr<PipelineOperator> FilterOp::CloneForWorker() const {
   return worker;
 }
 
-const Value* StageNumericScratch::Materialize(const ColumnVector& col,
-                                              size_t rows) {
-  for (const auto& [src, buf] : buffers) {
-    if (src == &col && buf.size() == rows) {
-      return buf.data();
-    }
-  }
-  if (rows > SIZE_MAX / sizeof(Value)) {
-    return nullptr;
-  }
-  const size_t bytes = rows * sizeof(Value);
-  QueryMemoryGrant* effective_grant = grant;
-  if (effective_grant == nullptr) {
-    if (auto* scope = OocQueryScope::CurrentScope()) {
-      effective_grant = scope->Grant();
-    }
-  }
-  bool charged = false;
-  if (effective_grant != nullptr && !effective_grant->Unlimited()) {
-    if (!charge.has_value()) {
-      charge.emplace(effective_grant, 0);
-    }
-    if (!charge->Reserve(bytes)) {
-      return nullptr;
-    }
-    charged = true;
-  }
-  std::vector<Value> boxed;
-  try {
-    boxed.resize(rows);
-  } catch (const std::bad_alloc&) {
-    if (charged) charge->Release(bytes);
-    return nullptr;
-  }
-  if (col.GetDecimalLayout() != DecimalLayout::kNone) {
-    for (size_t r = 0; r < rows; ++r) {
-      if (!col.IsNull(r)) {
-        boxed[r] = Value::Numeric(col.NumericAt(r));
-      }
-    }
-  } else {
-    for (size_t r = 0; r < rows; ++r) {
-      assert(col.IsNull(r) && "uncommitted kNumeric column must be all-NULL");
-    }
-  }
-  const Value* ptr = boxed.data();
-  try {
-    buffers.emplace_back(&col, std::move(boxed));
-  } catch (const std::bad_alloc&) {
-    if (charged) charge->Release(bytes);
-    return nullptr;
-  }
-  return ptr;
-}
-
 // Bound only for this call. A selection change can invalidate rows.indices
 // even when the column's generation did not change. Check the format before
 // IntegerData(), which would expand a constant and hide a guard failure.
 bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
                      std::vector<LambScalar::Input>& views,
-                     StageNumericScratch* numeric_scratch) {
+                     std::vector<LambScalar::DecimalInput>* decimals) {
+  const size_t views_base = views.size();
+  const size_t decimals_base = decimals ? decimals->size() : 0;
+  auto fail = [&]() noexcept {
+    views.resize(views_base);
+    if (decimals) decimals->resize(decimals_base);
+    return false;
+  };
   views.reserve(stage.inputs.size());
+  if (decimals) decimals->reserve(stage.inputs.size());
   const size_t rows = input.PhysicalSize();
   for (const auto& inst : stage.program.code) {
     if (inst.kind != LambScalar::Kind::kInput) continue;
@@ -4784,37 +4767,59 @@ bool BindStageInputs(const DataChunk& input,
         view.is_unsigned != stage.guard.is_unsigned || col.IsHeterogeneous() ||
         col.Size() != rows ||
         (view.null_bitmap && view.null_words < (rows + 63) / 64))
-      return false;
+      return fail();
+    LambScalar::DecimalInput decimal_spec{};
     if (LambScalar::SliceInput(inst.type)) {
       if (col.StringSlices().size() != rows || col.HasMixedCollation() ||
           col.ColumnCollation() != Collation::kNone)
-        return false;
+        return fail();
       views.push_back({view.strings, view.null_bitmap});
     } else if (inst.type == ValueType::kNumeric) {
-      const auto& cells = col.NestedData();
-      if (cells.size() == rows) {
-        views.push_back({cells.data(), view.null_bitmap});
+      // Check the packed layout before NestedData().size() so 0-row packed
+      // columns retain their (layout, scale) instead of looking like kNone.
+      const DecimalLayout dl = col.GetDecimalLayout();
+      if (dl == DecimalLayout::kDec64) {
+        const uint8_t scale = col.DecimalScale();
+        if (decimals == nullptr || col.IntegerData().size() != rows ||
+            scale > Numeric128::kMaxNumericScale)
+          return fail();
+        views.push_back({view.ints, view.null_bitmap});
+        decimal_spec = {dl, scale};
+      } else if (dl == DecimalLayout::kDec128) {
+        const uint8_t scale = col.DecimalScale();
+        if (decimals == nullptr || col.Decimal128Data().size() != rows ||
+            scale > Numeric128::kMaxNumericScale)
+          return fail();
+        views.push_back({col.Decimal128Data().data(), view.null_bitmap});
+        decimal_spec = {dl, scale};
       } else {
-        const DecimalLayout dl = col.GetDecimalLayout();
-        if (numeric_scratch == nullptr ||
-            (dl == DecimalLayout::kDec64 && col.IntegerData().size() != rows) ||
-            (dl == DecimalLayout::kDec128 &&
-             col.Decimal128Data().size() != rows) ||
-            (dl == DecimalLayout::kNone && !cells.empty())) {
-          return false;
+        const auto& cells = col.NestedData();
+        if (cells.size() == rows) {
+          views.push_back({cells.data(), view.null_bitmap});
+        } else if (cells.empty() && view.null_bitmap != nullptr) {
+          // Uncommitted kNumeric column: verify every physical row is NULL
+          // before passing a null payload pointer (JIT reads only non-NULL
+          // active lanes).
+          for (size_t w = 0; w < rows / 64; ++w) {
+            if (view.null_bitmap[w] != ~uint64_t{0}) return fail();
+          }
+          if (const size_t rem = rows & 63; rem != 0) {
+            const uint64_t mask = (uint64_t{1} << rem) - 1;
+            if ((view.null_bitmap[rows / 64] & mask) != mask) return fail();
+          }
+          views.push_back({nullptr, view.null_bitmap});
+        } else {
+          return fail();
         }
-        const Value* boxed = numeric_scratch->Materialize(col, rows);
-        if (boxed == nullptr) return false;
-        views.push_back({boxed, view.null_bitmap});
       }
     } else if (inst.type == ValueType::kDouble) {
-      if (col.DoubleData().size() != rows) return false;
+      if (col.DoubleData().size() != rows) return fail();
       views.push_back({view.doubles, view.null_bitmap});
     } else {
       if ((inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
            inst.type != ValueType::kTime) ||
           col.IntegerData().size() != rows)
-        return false;
+        return fail();
       // An untrusted BOOL payload must retain its original value. Let the
       // scalar evaluator apply the consuming operation's checks in order.
       if (inst.predicate_result) {
@@ -4846,14 +4851,15 @@ bool BindStageInputs(const DataChunk& input,
                   if (((nulls >> j) & 1U) == 0)
                     bits |= static_cast<uint64_t>(view.ints[base + j]);
               }
-              if (bits > 1) return false;
+              if (bits > 1) return fail();
             }
           }
-          if (bits > 1) return false;
+          if (bits > 1) return fail();
         }
       }
       views.push_back({view.ints, view.null_bitmap});
     }
+    if (decimals) decimals->push_back(decimal_spec);
   }
   return true;
 }
@@ -5454,18 +5460,41 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
     else
       arena.emplace();
   }
-  StageNumericScratch numeric_scratch(ctx ? &ctx->grant : nullptr);
+  const bool has_numeric = HasNumericStageInput(filter.stage.program);
   std::vector<LambScalar::Input> views;
+  std::vector<LambScalar::DecimalInput> decimals;
   if (JitInt64Kernels::Available() &&
       (require_names ? input.HasNamedLayout(schema)
                      : input.HasLayout(schema)) &&
-      BindStageInputs(input, filter.stage, views, &numeric_scratch)) {
-    const auto* kernel = BindSelectionKernel(
-        binding, n, threshold,
-        [&] { return JitInt64Kernels::LookupSelection(filter.stage.program); },
-        [&] {
-          return JitInt64Kernels::CompileSelection(filter.stage.program);
-        });
+      BindStageInputs(input, filter.stage, views,
+                      has_numeric ? &decimals : nullptr)) {
+    const JitInt64Kernels* kernel = nullptr;
+    if (!HasPackedDecimal(decimals)) {
+      kernel = BindSelectionKernel(
+          binding, n, threshold,
+          [&] {
+            return JitInt64Kernels::LookupSelection(filter.stage.program);
+          },
+          [&] {
+            return JitInt64Kernels::CompileSelection(filter.stage.program);
+          });
+    } else if (threshold != SIZE_MAX) {
+      std::call_once(binding.init_decimal, [&] {
+        binding.decimal_kernels = std::make_unique<LambDecimalKernelCache>();
+      });
+      if (auto* slot = binding.decimal_kernels->FindOrClaim(decimals)) {
+        kernel = BindSelectionSlot(
+            binding.rows, *slot, n, threshold,
+            [&] {
+              return JitInt64Kernels::LookupSelection(filter.stage.program,
+                                                      decimals);
+            },
+            [&] {
+              return JitInt64Kernels::CompileSelection(filter.stage.program,
+                                                       decimals);
+            });
+      }
+    }
     if (kernel) {
       rows.resize(n);
       const auto count = kernel->RunSelection(
@@ -5587,24 +5616,47 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
   std::optional<LambStageArena> arena;
   if (stage.program.NeedsArena()) arena.emplace();
-  StageNumericScratch numeric_scratch;
+  const bool has_numeric = kernel && HasNumericStageInput(stage.program);
   std::vector<LambScalar::Input> views;
+  std::vector<LambScalar::DecimalInput> decimals;
   if (kernel && input.Size() <= kDefaultVectorSize &&
       (require_names ? input.HasNamedLayout(schema)
                      : input.HasLayout(schema)) &&
-      BindStageInputs(input, stage, views, &numeric_scratch)) {
-    std::array<int64_t, kDefaultVectorSize> scratch;
-    std::array<uint8_t, kDefaultVectorSize> nulls;
-    auto count = kernel->RunStage(
-        views.data(), literals.data(), rows, input.Size(), scratch.data(),
-        nulls.data(), nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
-    *attempted = true;
-    if (arena) RETURN_IF_FAIL(arena->GetStatus());
-    if (count == input.Size()) {
-      return StageResult(stage.program.code.back().type, scratch.data(),
-                         nulls.data(), count);
+      BindStageInputs(input, stage, views, has_numeric ? &decimals : nullptr)) {
+    if (!HasPackedDecimal(decimals)) decimals.clear();
+    const JitInt64Kernels* active = nullptr;
+    std::optional<JitInt64Kernels> local_kernel;
+    if (decimals == kernel_decimals) {
+      active = &*kernel;
+    } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      auto compile = [&] {
+        const std::span<const LambScalar::DecimalInput> frame(decimals);
+        const LambScalar::DecimalInputs frames =
+            decimals.empty() ? LambScalar::DecimalInputs{}
+                             : LambScalar::DecimalInputs(&frame, 1);
+        return JitInt64Kernels::CompileStage(stage.program, nullptr, frames);
+      };
+      if (decimal_kernels) {
+        active = decimal_kernels->GetOrCompile(decimals, compile);
+      } else {
+        local_kernel = compile();
+        if (local_kernel) active = &*local_kernel;
+      }
     }
-    if (arena) arena->Reset();
+    if (active) {
+      std::array<int64_t, kDefaultVectorSize> scratch;
+      std::array<uint8_t, kDefaultVectorSize> nulls;
+      auto count = active->RunStage(
+          views.data(), literals.data(), rows, input.Size(), scratch.data(),
+          nulls.data(), nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
+      *attempted = true;
+      if (arena) RETURN_IF_FAIL(arena->GetStatus());
+      if (count == input.Size()) {
+        return StageResult(stage.program.code.back().type, scratch.data(),
+                           nulls.data(), count);
+      }
+      if (arena) arena->Reset();
+    }
   }
   ColumnVector col(stage.program.code.back().type, input.Size());
   RETURN_IF_FAIL(InterpretStageRows(*this, input, arena ? &*arena : nullptr,
@@ -5765,21 +5817,57 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   const auto maps = projection.bound_count;
   using Scratch = StageScratch::Lane;
   bool needs_arena = stage && stage->stage.program.NeedsArena();
+  bool has_numeric = stage && HasNumericStageInput(stage->stage.program);
   const size_t pred_slots = stage ? stage->stage.inputs.size() : 0;
   size_t slots = pred_slots;
   if (projection.dag) {
     if (projection.dag->stage.inputs.size() > SIZE_MAX - slots) return false;
     slots += projection.dag->stage.inputs.size();
     needs_arena |= projection.dag->stage.program.NeedsArena();
+    has_numeric |= HasNumericStageInput(projection.dag->stage.program);
   }
   for (const auto& binding : projection.outputs) {
     if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {
       if (item->stage.inputs.size() > SIZE_MAX - slots) return false;
       slots += item->stage.inputs.size();
       needs_arena |= item->stage.program.NeedsArena();
+      has_numeric |= HasNumericStageInput(item->stage.program);
     } else if (const auto* slot = std::get_if<size_t>(&binding);
                slot && input.ColumnAt(*slot).Size() != input.PhysicalSize()) {
       return false;
+    }
+  }
+  // Canonical flat DecimalInput tuple (empty when all kNone) and per-frame
+  // spans (filter first when present, then each projection frame). Collected
+  // before R4b lookup without allocating for non-NUMERIC stages.
+  std::vector<LambScalar::DecimalInput> flat_decimals;
+  std::vector<std::span<const LambScalar::DecimalInput>> decimal_frames;
+  if (has_numeric) {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    flat_decimals.reserve(slots);
+    ranges.reserve((stage ? 1 : 0) + (projection.dag ? 1 : maps));
+    bool has_packed = false;
+    auto collect = [&](const LambProjectionStage::Item& item) {
+      const size_t begin = flat_decimals.size();
+      if (!AppendChunkStageDecimals(input, item, flat_decimals, &has_packed))
+        return false;
+      ranges.emplace_back(begin, flat_decimals.size() - begin);
+      return true;
+    };
+    if (stage && !collect(stage->stage)) return false;
+    if (projection.dag) {
+      if (!collect(projection.dag->stage)) return false;
+    } else {
+      for (const auto& binding : projection.outputs)
+        if (auto* item = std::get_if<LambProjectionStage::Bound>(&binding))
+          if (!collect(item->stage)) return false;
+    }
+    if (has_packed) {
+      decimal_frames.reserve(ranges.size());
+      for (const auto& [begin, len] : ranges)
+        decimal_frames.emplace_back(flat_decimals.data() + begin, len);
+    } else {
+      flat_decimals.clear();
     }
   }
   // Workers share the standalone kernel. An adjacent filter owns its
@@ -5804,18 +5892,22 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   // stage is already resident in the JIT cache, without compiling or blocking.
   if (!native && filter && stage && JitInt64Kernels::Available() &&
       filter->compiled_->threshold != SIZE_MAX) {
-    if (filter->fused_project_.lock() == compiled_) {
+    if (filter->fused_project_.lock() == compiled_ &&
+        filter->fused_decimals_ == flat_decimals) {
       if (filter->fused_) native = true;
-    } else if (filter->fused_lookup_project_.lock() != compiled_) {
+    } else if (filter->fused_lookup_project_.lock() != compiled_ ||
+               filter->fused_lookup_decimals_ != flat_decimals) {
       filter->fused_lookup_project_ = compiled_;
+      filter->fused_lookup_decimals_ = flat_decimals;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
         auto cached = bind([&](const auto& programs, const auto& columns) {
           return JitInt64Kernels::LookupStage(programs, &stage->stage.program,
-                                              columns);
+                                              columns, decimal_frames);
         });
         if (cached) {
           filter->fused_ = std::move(cached);
           filter->fused_project_ = compiled_;
+          filter->fused_decimals_ = flat_decimals;
           native = true;
         }
       }
@@ -5852,7 +5944,9 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   } else if (opened_ && ctx && !ctx->grant.SpillRequested()) {
     use_resident = ensure_resident(0);
   }
-  StageNumericScratch numeric_scratch(ctx ? &ctx->grant : nullptr);
+  std::vector<LambScalar::DecimalInput> bound_decimals;
+  if (has_numeric) bound_decimals.reserve(slots);
+  auto* decimals_out = has_numeric ? &bound_decimals : nullptr;
   const ScopeExit release_scratch([&]() noexcept {
     if (!use_resident || !stage_scratch_) return;
     stage_scratch_->ClearBorrowed();
@@ -5867,7 +5961,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   auto& views = use_resident ? stage_scratch_->views : local_views;
   auto& results = use_resident ? stage_scratch_->results : local_results;
   if (stage) {
-    if (!BindStageInputs(input, stage->stage, predicates, &numeric_scratch))
+    if (!BindStageInputs(input, stage->stage, predicates, decimals_out))
       return false;
   }
   // Repeated physical indices are distinct logical rows, in selection order.
@@ -5889,7 +5983,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                            ? (results.empty() ? &*projection.dag : nullptr)
                            : &std::get<LambProjectionStage::Bound>(binding);
     const auto base = views.size();
-    if (item && !BindStageInputs(input, item->stage, views, &numeric_scratch))
+    if (item && !BindStageInputs(input, item->stage, views, decimals_out))
       return false;
     auto& scratch = results.empty() ? first : extra[results.size() - 1];
     results.push_back(
@@ -5897,10 +5991,15 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
          item ? item->literals.data() : nullptr, scratch.values.data(),
          scratch.nulls.data()});
   }
+  if (has_numeric) {
+    if (!HasPackedDecimal(bound_decimals)) bound_decimals.clear();
+    if (bound_decimals != flat_decimals) return false;
+  }
   auto compile = [&] {
     return bind([&](const auto& programs, const auto& columns) {
       return JitInt64Kernels::CompileStage(
-          programs, stage ? &stage->stage.program : nullptr, columns);
+          programs, stage ? &stage->stage.program : nullptr, columns,
+          decimal_frames);
     });
   };
   std::array<uint32_t, kDefaultVectorSize> logical, physical;
@@ -5945,16 +6044,27 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
     }
     count = interpreted.Value();
   } else {
+    const JitInt64Kernels* kernel = nullptr;
     if (filter) {
-      if (filter->fused_project_.lock() != compiled_) {
+      if (filter->fused_project_.lock() != compiled_ ||
+          filter->fused_decimals_ != flat_decimals) {
         filter->fused_ = compile();
         filter->fused_project_ = compiled_;
+        filter->fused_decimals_ = flat_decimals;
       }
-    } else {
+      kernel = filter->fused_ ? &*filter->fused_ : nullptr;
+    } else if (flat_decimals.empty()) {
       std::call_once(projection.compile_wide,
                      [&] { projection.wide_kernel = compile(); });
+      kernel = projection.wide_kernel ? &*projection.wide_kernel : nullptr;
+    } else {
+      std::call_once(projection.init_wide_decimal, [&] {
+        projection.wide_decimal_kernels =
+            std::make_unique<LambDecimalKernelCache>();
+      });
+      kernel =
+          projection.wide_decimal_kernels->GetOrCompile(flat_decimals, compile);
     }
-    const auto& kernel = filter ? filter->fused_ : projection.wide_kernel;
     if (!kernel) return false;
     RETURN_IF_FAIL(check());
     if (needs_arena) {
@@ -6227,7 +6337,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           expr->AsBinaryExpression().Left(), input_schema_, 0);
       if (auto* bound =
               std::get_if<LambProjectionStage::Bound>(&compiled->call_guard))
-        bound->kernel = JitInt64Kernels::CompileStage(bound->stage.program);
+        CompileBoundStage(*bound, input_schema_);
     }
   }
   for (const NamedExpression& named : expressions_) {
@@ -6297,7 +6407,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
       if (!compiled->wide)
         for (auto& output : outputs)
           if (auto* map = std::get_if<LambProjectionStage::Bound>(&output))
-            map->kernel = JitInt64Kernels::CompileStage(map->stage.program);
+            CompileBoundStage(*map, input_schema_);
       // A stale descriptor or any bytecode fallback invalidates the pair.
       if (matches && !stage->result_slots.empty())
         matches = stage->items.size() == 1 && compiled->dag &&

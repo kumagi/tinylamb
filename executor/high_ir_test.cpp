@@ -2170,15 +2170,28 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     SCOPED_TRACE(jit ? "LLVM" : "C++");
     if (jit) {
       if (!JitInt64Kernels::Available()) break;
-      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+      std::vector<LambScalar::Input> init_views;
+      std::vector<LambScalar::DecimalInput> init_decimals;
+      ASSERT_TRUE(BindStageInputs(input, *item, init_views, &init_decimals));
+      const bool packed = HasPackedDecimal(init_decimals);
+      const std::span<const LambScalar::DecimalInput> frame(init_decimals);
+      const LambScalar::DecimalInputs frames =
+          packed ? LambScalar::DecimalInputs(&frame, 1)
+                 : LambScalar::DecimalInputs{};
+      bound.kernel =
+          JitInt64Kernels::CompileStage(item->program, nullptr, frames);
       ASSERT_TRUE(bound.kernel);
+      bound.kernel_decimals = packed ? std::move(init_decimals)
+                                     : std::vector<LambScalar::DecimalInput>{};
     }
     // A successful replay alone would hide a spurious kernel rejection.
     auto check_kernel = [&](uint64_t expected) {
       if (!jit) return;
-      StageNumericScratch numeric_scratch;
       std::vector<LambScalar::Input> views;
-      ASSERT_TRUE(BindStageInputs(input, *item, views, &numeric_scratch));
+      std::vector<LambScalar::DecimalInput> decimals;
+      ASSERT_TRUE(BindStageInputs(input, *item, views, &decimals));
+      if (!HasPackedDecimal(decimals)) decimals.clear();
+      ASSERT_EQ(decimals, bound.kernel_decimals);
       std::vector<int64_t> bits(input.Size());
       std::vector<uint8_t> nulls(input.Size());
       LambStageArena arena;
@@ -15258,6 +15271,315 @@ TEST(HighProgramTest, ReduceWorkingSetMatchesBoundedScalarAggregate) {
                                                ColumnValueExp("t.s")),
                         ValueType::kVarChar),
             kMinFloor);
+}
+
+TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
+  if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar clear_disable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+
+  const Schema schema("t", {Column("x", ValueType::kNumeric)});
+  Column decl_x("x", ValueType::kNumeric);
+  decl_x.SetDeclaredNumericKind(DeclaredNumericKind::kNumeric);
+  decl_x.SetNumericParameters(10, 2);
+  const Schema declared_schema("t", {decl_x});
+
+  auto make_chunk = [&](std::initializer_list<Value> vals) {
+    DataChunk c(schema, vals.size());
+    for (const Value& v : vals) c.Append(Row({v}));
+    return c;
+  };
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, wide_pos,
+                        Numeric128::Parse("12345678901234567890.1234", 38, 4));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, wide_neg,
+                        Numeric128::Parse("-12345678901234567890.0001", 38, 4));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, hi_pos,
+                        Numeric128::Parse("1.000000000005", 38, 12));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, hi_neg,
+                        Numeric128::Parse("-3.000000000001", 38, 12));
+
+  // kDec64(s=2) -> kDec64(s=4) -> kDec128(s=4) -> kNone(boxed, mixed/s=12)
+  // -> kNone(uncommitted all-NULL, nullptr payload) -> kDec64(s=2, selected).
+  std::vector<DataChunk> chunks;
+  chunks.push_back(
+      make_chunk({Value::Numeric(Decimal64ToNumeric(125, 2)), Value{},
+                  Value::Numeric(Decimal64ToNumeric(-250, 2)),
+                  Value::Numeric(Decimal64ToNumeric(1000, 2))}));
+  chunks.push_back(
+      make_chunk({Value::Numeric(Decimal64ToNumeric(12500, 4)),
+                  Value::Numeric(Decimal64ToNumeric(30005, 4)), Value{},
+                  Value::Numeric(Decimal64ToNumeric(-5000, 4))}));
+  chunks.push_back(
+      make_chunk({Value::Numeric(wide_pos), Value{}, Value::Numeric(wide_neg),
+                  Value::Numeric(Decimal64ToNumeric(50000, 4))}));
+  chunks.push_back(make_chunk({Value::Numeric(hi_pos),
+                               Value::Numeric(Decimal64ToNumeric(250, 2)),
+                               Value{}, Value::Numeric(hi_neg)}));
+  chunks.push_back(make_chunk({Value{}, Value{}, Value{}}));
+  chunks.push_back(
+      make_chunk({Value::Numeric(Decimal64ToNumeric(125, 2)), Value{},
+                  Value::Numeric(Decimal64ToNumeric(-250, 2)),
+                  Value::Numeric(Decimal64ToNumeric(1000, 2))}));
+  chunks.back().SetSelection(std::array<uint32_t, 3>{3, 1, 0});
+
+  ASSERT_EQ(chunks[0].ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  ASSERT_EQ(chunks[0].ColumnAt(0).DecimalScale(), 2U);
+  ASSERT_EQ(chunks[1].ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  ASSERT_EQ(chunks[1].ColumnAt(0).DecimalScale(), 4U);
+  ASSERT_EQ(chunks[2].ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec128);
+  ASSERT_EQ(chunks[2].ColumnAt(0).DecimalScale(), 4U);
+  ASSERT_EQ(chunks[3].ColumnAt(0).GetDecimalLayout(), DecimalLayout::kNone);
+  ASSERT_EQ(chunks[3].ColumnAt(0).NestedData().size(), 4U);
+  ASSERT_EQ(chunks[4].ColumnAt(0).GetDecimalLayout(), DecimalLayout::kNone);
+  ASSERT_TRUE(chunks[4].ColumnAt(0).NestedData().empty());
+  ASSERT_EQ(chunks[5].ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+
+  auto expect_exact = [](const Value& actual, const Value& expected) {
+    ASSERT_EQ(actual.type, expected.type);
+    EXPECT_EQ(actual, expected);
+    if (expected.type == ValueType::kNumeric) {
+      EXPECT_EQ(actual.AsNumeric().RawHi(), expected.AsNumeric().RawHi());
+      EXPECT_EQ(actual.AsNumeric().RawLo(), expected.AsNumeric().RawLo());
+      EXPECT_EQ(actual.AsNumeric().Scale(), expected.AsNumeric().Scale());
+    }
+  };
+
+  const auto x = ColumnValueExp("t.x");
+  const auto pred = BinaryExpressionExp(
+      x, BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value::Numeric(Decimal64ToNumeric(100, 2))));
+  const auto p1 = BinaryExpressionExp(x, BinaryOperation::kAdd, x);
+  const auto p2 = BinaryExpressionExp(
+      x, BinaryOperation::kSubtract,
+      ConstantValueExp(Value::Numeric(Decimal64ToNumeric(50, 2))));
+
+  auto expected_selected = [&](const DataChunk& c) {
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < c.Size(); ++i) {
+      auto v = pred->TryEvaluate(c.RowAt(i), schema);
+      EXPECT_SUCCESS(v.GetStatus());
+      if (v.HasValue() && !v.Value().IsNull() && v.Value().Truthy())
+        out.push_back(static_cast<uint32_t>(i));
+    }
+    return out;
+  };
+
+  // 1. SelectStageRows (+ R4b cache-hit lookup across packed layouts).
+  {
+    LambLiteralFrame flits;
+    auto fstage = LambFilterStage::Match(pred, schema, &flits);
+    ASSERT_TRUE(fstage && fstage->predicate);
+    LambProjectionStage::Bound fbound{*fstage->predicate, std::move(flits),
+                                      std::nullopt};
+    LambSelectionKernel binding;
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      SCOPED_TRACE(ci);
+      std::vector<uint32_t> rows;
+      ASSIGN_OR_ASSERT_FAIL(
+          bool, used_jit,
+          SelectStageRows(&ctx, chunks[ci], schema, fbound, binding, 1, rows));
+      EXPECT_TRUE(used_jit);
+      EXPECT_EQ(rows, expected_selected(chunks[ci]));
+    }
+    EXPECT_EQ(ctx.lamb_select_jit_batches.load(), chunks.size());
+
+    LambSelectionKernel cold_binding;
+    for (size_t ci : {size_t{0}, size_t{2}, size_t{4}}) {
+      SCOPED_TRACE(ci);
+      std::vector<uint32_t> rows;
+      ASSIGN_OR_ASSERT_FAIL(bool, used_jit,
+                            SelectStageRows(&ctx, chunks[ci], schema, fbound,
+                                            cold_binding, 100000, rows));
+      EXPECT_TRUE(used_jit);
+      EXPECT_EQ(rows, expected_selected(chunks[ci]));
+    }
+  }
+
+  // 2. Direct Bound::Evaluate (both without and with shared decimal_kernels).
+  for (bool with_cache : {false, true}) {
+    SCOPED_TRACE(with_cache);
+    LambLiteralFrame lits;
+    auto item = LambProjectionStage::Match(0, p1, schema, &lits);
+    ASSERT_TRUE(item);
+    LambProjectionStage::Bound bound{*item, std::move(lits), std::nullopt};
+    if (with_cache) {
+      std::vector<LambScalar::DecimalInput> dec;
+      ASSERT_TRUE(AppendDeclaredStageDecimals(declared_schema, *item, dec));
+      const std::span<const LambScalar::DecimalInput> frame(dec);
+      bound.kernel = JitInt64Kernels::CompileStage(
+          item->program, nullptr, LambScalar::DecimalInputs(&frame, 1));
+      bound.kernel_decimals = std::move(dec);
+      bound.decimal_kernels = std::make_shared<LambDecimalKernelCache>();
+    } else {
+      bound.kernel = JitInt64Kernels::CompileStage(item->program);
+    }
+    ASSERT_TRUE(bound.kernel);
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      SCOPED_TRACE(ci);
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, out,
+                            bound.Evaluate(chunks[ci], schema, &attempted));
+      EXPECT_TRUE(attempted);
+      ASSERT_EQ(out.Size(), chunks[ci].Size());
+      for (size_t r = 0; r < chunks[ci].Size(); ++r) {
+        ASSIGN_OR_ASSERT_FAIL(Value, ast,
+                              p1->TryEvaluate(chunks[ci].RowAt(r), schema));
+        expect_exact(out.ValueAt(r), ast);
+      }
+    }
+  }
+
+  // 3. Single-output and wide multi-output ProjectOp (declared NUMERIC(10, 2)).
+  {
+    ProjectOp single({{"y", p1}}, declared_schema);
+    ProjectOp wide({{"y", p1}, {"z", p2}}, declared_schema);
+    PipelineContext sctx(nullptr, QueryMemoryGrant{});
+    PipelineContext wctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(single.Open(&sctx));
+    ASSERT_SUCCESS(wide.Open(&wctx));
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      SCOPED_TRACE(ci);
+      DataChunk sout, wout;
+      bool exhausted = false;
+      ASSERT_SUCCESS(single.Process(&sctx, chunks[ci], &sout, &exhausted));
+      ASSERT_SUCCESS(wide.Process(&wctx, chunks[ci], &wout, &exhausted));
+      ASSERT_EQ(sout.Size(), chunks[ci].Size());
+      ASSERT_EQ(wout.Size(), chunks[ci].Size());
+      for (size_t r = 0; r < chunks[ci].Size(); ++r) {
+        ASSIGN_OR_ASSERT_FAIL(Value, e1,
+                              p1->TryEvaluate(chunks[ci].RowAt(r), schema));
+        ASSIGN_OR_ASSERT_FAIL(Value, e2,
+                              p2->TryEvaluate(chunks[ci].RowAt(r), schema));
+        expect_exact(sout.ColumnAt(0).ValueAt(r), e1);
+        expect_exact(wout.ColumnAt(0).ValueAt(r), e1);
+        expect_exact(wout.ColumnAt(1).ValueAt(r), e2);
+      }
+    }
+    EXPECT_EQ(wctx.lamb_project_jit_batches.load(), chunks.size());
+  }
+
+  // 4. Fused FilterOp::TrySelectProject (+ R4b lookup across transitions).
+  {
+    const auto fstage = LambFilterStage::Match(pred, schema);
+    const auto pitem = LambProjectionStage::Match(0, p1, schema);
+    ASSERT_TRUE(fstage && fstage->predicate && pitem);
+    constexpr LambOrigin kOrigin{19, 4};
+    auto pstage = std::make_shared<LambProjectionStage>();
+    pstage->items = {*pitem};
+    pstage->filter_origin = kOrigin;
+    auto check_fused = [&](const char* limit, std::span<const size_t> order) {
+      const ScopedEnvVar env("TINYLAMB_JIT_THRESHOLD_ROWS", limit);
+      FilterOp filter(pred, schema, fstage, FilterOp::Estimate{kOrigin, 4, 2});
+      ProjectOp project({{"y", p1}}, schema, {}, pstage);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      for (size_t ci : order) {
+        SCOPED_TRACE(ci);
+        DataChunk out;
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, ran,
+            filter.TrySelectProject(&ctx, chunks[ci], project, &out));
+        ASSERT_TRUE(ran);
+        const auto sel = expected_selected(chunks[ci]);
+        ASSERT_EQ(out.Size(), sel.size());
+        for (size_t i = 0; i < sel.size(); ++i) {
+          ASSIGN_OR_ASSERT_FAIL(
+              Value, e1, p1->TryEvaluate(chunks[ci].RowAt(sel[i]), schema));
+          expect_exact(out.ColumnAt(0).ValueAt(i), e1);
+        }
+      }
+      EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), order.size());
+    };
+    const std::array<size_t, 6> all{0, 1, 2, 3, 4, 5};
+    check_fused("1", all);
+    const std::array<size_t, 4> r4b{0, 2, 3, 4};
+    check_fused("100000", r4b);
+  }
+
+  // 5. BatchExpression promotion, transitions, and R4b lookup on kDec128.
+  {
+    BatchExpression expr(p2, schema, 0);
+    size_t jit_batches = 0;
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      SCOPED_TRACE(ci);
+      ASSIGN_OR_ASSERT_FAIL(
+          ColumnVector, out,
+          expr.Evaluate(chunks[ci], schema, 1, 1, jit_batches));
+      ASSERT_EQ(out.Size(), chunks[ci].Size());
+      for (size_t r = 0; r < chunks[ci].Size(); ++r) {
+        ASSIGN_OR_ASSERT_FAIL(Value, e2,
+                              p2->TryEvaluate(chunks[ci].RowAt(r), schema));
+        expect_exact(out.ValueAt(r), e2);
+      }
+    }
+    EXPECT_EQ(jit_batches, chunks.size());
+
+    BatchExpression cold(p2, schema, 0);
+    size_t cold_jit = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        ColumnVector, cold_out,
+        cold.Evaluate(chunks[2], schema, 100000, 100000, cold_jit));
+    EXPECT_EQ(cold_jit, 1U);
+    ASSERT_EQ(cold_out.Size(), chunks[2].Size());
+    for (size_t r = 0; r < chunks[2].Size(); ++r) {
+      ASSIGN_OR_ASSERT_FAIL(Value, e2,
+                            p2->TryEvaluate(chunks[2].RowAt(r), schema));
+      expect_exact(cold_out.ValueAt(r), e2);
+    }
+  }
+
+  // 6. OocGroupAggSink ChildStages (single child and 2-child merged DAG).
+  for (size_t width : {size_t{1}, size_t{2}}) {
+    SCOPED_TRACE(width);
+    std::vector<Expression> aggs;
+    std::vector<LambProjectionStage::Item> stages;
+    std::vector<Column> out_cols;
+    const std::array<Expression, 2> children{p1, p2};
+    for (size_t i = 0; i < width; ++i) {
+      auto item = LambProjectionStage::Match(i, children[i], declared_schema);
+      ASSERT_TRUE(item);
+      stages.push_back(*item);
+      aggs.push_back(
+          AggregateExpressionExp(AggregationType::kSum, children[i]));
+      out_cols.emplace_back(i == 0 ? "s1" : "s2", ValueType::kNumeric);
+    }
+    const Schema out_schema("o", out_cols);
+    auto run_agg = [&](bool disable_jit, size_t* attempts) -> Row {
+      const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                                disable_jit ? "1" : nullptr);
+      auto grant = QueryMemoryCoordinator::Global().AcquireGrant(1 << 20, 0);
+      EXPECT_SUCCESS(grant.GetStatus());
+      PipelineContext ctx(nullptr, grant.MoveValue());
+      OocGroupAggSink sink(declared_schema, {}, aggs, out_schema);
+      sink.BindReduction({0}, {0}, nullptr, stages);
+      EXPECT_SUCCESS(sink.Init(&ctx, 1));
+      for (const DataChunk& c : chunks) {
+        EXPECT_SUCCESS(sink.Consume(&ctx, 0, c));
+      }
+      EXPECT_SUCCESS(sink.Combine(&ctx));
+      auto src = sink.Finalize(&ctx);
+      EXPECT_SUCCESS(src.GetStatus());
+      EXPECT_SUCCESS(src.Value()->Open(&ctx));
+      DataChunk res;
+      auto got = src.Value()->NextBatch(&ctx, &res, 16);
+      EXPECT_SUCCESS(got.GetStatus());
+      EXPECT_TRUE(got.Value());
+      EXPECT_EQ(res.Size(), 1U);
+      *attempts = ctx.lamb_agg_jit_attempts.load();
+      return res.RowAt(0);
+    };
+    size_t jit_attempts = 0, ref_attempts = 0;
+    const Row jit_row = run_agg(false, &jit_attempts);
+    const Row ref_row = run_agg(true, &ref_attempts);
+    EXPECT_EQ(jit_attempts, width * chunks.size());
+    EXPECT_EQ(ref_attempts, 0U);
+    ASSERT_EQ(jit_row.Count(), width);
+    for (size_t i = 0; i < width; ++i) expect_exact(jit_row[i], ref_row[i]);
+  }
+
+  for (size_t ci : {size_t{0}, size_t{1}, size_t{2}, size_t{4}, size_t{5}}) {
+    EXPECT_TRUE(chunks[ci].ColumnAt(0).NestedData().empty()) << ci;
+  }
 }
 }  // namespace
 }  // namespace tinylamb

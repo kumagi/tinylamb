@@ -3,12 +3,15 @@
 #define TINYLAMB_EXECUTOR_DETAIL_HIGH_PROGRAM_HPP
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -145,6 +148,59 @@ struct LambLiteralFrame {
   bool operator==(const LambLiteralFrame&) const = default;
 };
 
+// Bounded, once_flag-claimed cache of JIT kernels specialized for observed
+// packed DecimalInput (layout, scale) tuples. Mirrors ScanPredicate's layout
+// table so concurrent workers never add a mutex to the lock order. Keys are
+// canonical (empty when every input slot is kNone).
+struct LambDecimalKernelCache {
+  static constexpr size_t kMaxSlots = 8;
+  struct Slot {
+    std::once_flag claim;
+    std::vector<LambScalar::DecimalInput> key;
+    std::atomic<bool> lookup_done{false};
+    std::atomic<bool> promoted{false};
+    std::once_flag promote;
+    std::optional<JitInt64Kernels> kernel;
+  };
+  std::array<Slot, kMaxSlots> slots{};
+
+  [[nodiscard]] Slot* FindOrClaim(
+      std::span<const LambScalar::DecimalInput> key) {
+    for (auto& slot : slots) {
+      std::call_once(slot.claim,
+                     [&] { slot.key.assign(key.begin(), key.end()); });
+      if (std::ranges::equal(slot.key, key)) return &slot;
+    }
+    return nullptr;
+  }
+
+  template <typename Compile>
+  [[nodiscard]] const JitInt64Kernels* GetOrCompile(
+      std::span<const LambScalar::DecimalInput> key, Compile&& compile) {
+    Slot* slot = FindOrClaim(key);
+    if (!slot) return nullptr;
+    if (!slot->promoted.load(std::memory_order_acquire)) {
+      std::call_once(slot->promote, [&] { slot->kernel = compile(); });
+      slot->promoted.store(true, std::memory_order_release);
+    }
+    return slot->kernel ? &*slot->kernel : nullptr;
+  }
+};
+
+[[nodiscard]] inline bool HasNumericStageInput(
+    const LambScalar& program) noexcept {
+  return std::ranges::any_of(program.code, [](const auto& inst) {
+    return inst.kind == LambScalar::Kind::kInput &&
+           inst.type == ValueType::kNumeric;
+  });
+}
+
+[[nodiscard]] inline bool HasPackedDecimal(
+    std::span<const LambScalar::DecimalInput> decimals) noexcept {
+  return std::ranges::any_of(
+      decimals, [](const auto& d) { return d.layout != DecimalLayout::kNone; });
+}
+
 struct LambProjectionStage {
   // Parameter values belong to the execution frame, never the shared stage.
   struct Item {
@@ -163,6 +219,13 @@ struct LambProjectionStage {
     Item stage;
     LambLiteralFrame literals;
     std::optional<JitInt64Kernels> kernel;
+    // Canonical per-kInput DecimalInput tuple matching `kernel` (empty means
+    // all kNone). Immutable once shared across workers.
+    std::vector<LambScalar::DecimalInput> kernel_decimals{};
+    // Optional shared cache for layout/scale transitions when `Evaluate` sees
+    // a chunk whose decimal tuple differs from `kernel_decimals`. Allocated at
+    // bind/compile time only when `stage.program` reads NUMERIC.
+    std::shared_ptr<LambDecimalKernelCache> decimal_kernels{};
     [[nodiscard]] StatusOr<ColumnVector> Evaluate(
         const DataChunk& input, const Schema& schema, bool* attempted,
         bool require_names = true) const;
@@ -194,6 +257,70 @@ struct LambProjectionStage {
                                    const Schema& schema,
                                    LambLiteralFrame* bound = nullptr);
 };
+
+// Appends one DecimalInput per kInput instruction in `stage.program` from the
+// declared schema types (kNone when unspecified, non-NUMERIC, or BIGNUMERIC).
+// Returns true if any appended slot uses a packed layout (kDec64/kDec128).
+inline bool AppendDeclaredStageDecimals(
+    const Schema& schema, const LambProjectionStage::Item& stage,
+    std::vector<LambScalar::DecimalInput>& out) {
+  bool packed = false;
+  for (const auto& inst : stage.program.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    LambScalar::DecimalInput spec{};
+    if (inst.type == ValueType::kNumeric && inst.lhs < stage.inputs.size() &&
+        stage.inputs[inst.lhs] < schema.ColumnCount()) {
+      uint8_t scale = kUnspecifiedDecimalScale;
+      const DecimalLayout dl = DeclaredDecimalLayout(
+          schema.GetColumn(stage.inputs[inst.lhs]), &scale);
+      if (dl != DecimalLayout::kNone && scale <= Numeric128::kMaxNumericScale) {
+        spec = {dl, scale};
+        packed = true;
+      }
+    }
+    out.push_back(spec);
+  }
+  return packed;
+}
+
+// Appends one DecimalInput per kInput instruction in `stage.program` from
+// `input`'s live column layouts without expanding constants or materializing
+// NestedData(). Returns false (rolling back `out`) if a NUMERIC input slot is
+// out of range or carries a packed scale outside Numeric128::kMaxNumericScale.
+inline bool AppendChunkStageDecimals(const DataChunk& input,
+                                     const LambProjectionStage::Item& stage,
+                                     std::vector<LambScalar::DecimalInput>& out,
+                                     bool* has_packed = nullptr) {
+  const size_t base = out.size();
+  bool packed = false;
+  for (const auto& inst : stage.program.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    LambScalar::DecimalInput spec{};
+    if (inst.type == ValueType::kNumeric) {
+      if (inst.lhs >= stage.inputs.size() ||
+          stage.inputs[inst.lhs] >= input.ColumnCount()) {
+        out.resize(base);
+        return false;
+      }
+      const auto& col = input.ColumnAt(stage.inputs[inst.lhs]);
+      if (col.Type() == ValueType::kNumeric && !col.IsHeterogeneous()) {
+        const DecimalLayout dl = col.GetDecimalLayout();
+        if (dl != DecimalLayout::kNone) {
+          const uint8_t scale = col.DecimalScale();
+          if (scale > Numeric128::kMaxNumericScale) {
+            out.resize(base);
+            return false;
+          }
+          spec = {dl, scale};
+          packed = true;
+        }
+      }
+    }
+    out.push_back(spec);
+  }
+  if (has_packed && packed) *has_packed = true;
+  return true;
+}
 
 // A comparison defines an ordered selection in the input's row domain.
 // Its scalar operands have the same representation as a projection.
