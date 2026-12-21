@@ -3219,6 +3219,157 @@ TEST_F(SelectRewritesTest,
   EXPECT_EQ(PushSharedCteRestrictions(err_stmt.get(), *ctx_), 0U);
 }
 
+TEST_F(SelectRewritesTest,
+       PushSharedCteRestrictionsHardenedAliasesMultiTableOuterPruneAndLimit) {
+  auto exec = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    if (!r.HasValue()) return std::vector<Row>{};
+    auto qr = r.MoveValue();
+    auto out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  exec("CREATE TABLE psh_a (id INT64, k INT64, x INT64, pad INT64)");
+  exec("CREATE TABLE psh_b (id INT64, y INT64, pad_b INT64)");
+  exec(
+      "INSERT INTO psh_a VALUES "
+      "(1, 10, 1, 99), (2, 10, 2, 98), (3, 20, 3, 97), (4, 20, 4, 96), "
+      "(5, 30, 5, 95)");
+  exec("INSERT INTO psh_b VALUES (1, 100, 50), (2, 200, 60), (3, 300, 70)");
+  exec("ANALYZE psh_a");
+  exec("ANALYZE psh_b");
+
+  // 1. Multi-table CTE + output column alias reverse-mapping.
+  const std::string mt_sql =
+      "WITH c AS ("
+      "  SELECT a.id AS cid, a.x AS ax, b.y AS by_col, a.pad AS apad "
+      "  FROM psh_a a JOIN psh_b b ON a.id = b.id"
+      ") SELECT c1.cid, c2.by_col FROM c c1 JOIN c c2 ON c1.cid = c2.cid "
+      "WHERE c1.ax = 1 AND c2.ax = 2";
+  auto mt_stmt = ParseSelect(mt_sql);
+  ASSERT_NE(mt_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(mt_stmt.get(), *ctx_), 1U);
+  const auto& mt_body = *mt_stmt->WithQueries().at("c");
+  ASSERT_NE(mt_body.WhereClause(), nullptr);
+  const std::string mt_where = mt_body.WhereClause()->ToString();
+  EXPECT_NE(mt_where.find("a.x"), std::string::npos) << mt_where;
+  // `apad` is unused and pruned from the CTE select list.
+  EXPECT_EQ(mt_body.SelectList().size(), 3U);
+
+  // 2. Unconstrained ref site blocks restriction pushdown.
+  auto unconst_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "SELECT c1.id FROM c c1 JOIN c c2 ON c1.id = c2.id WHERE c1.x = 1");
+  ASSERT_NE(unconst_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(unconst_stmt.get(), *ctx_), 0U);
+
+  // 3. GROUP BY key-only pushdown (non-key aggregate rejected).
+  auto gb_ok = ParseSelect(
+      "WITH c AS (SELECT k AS grp, SUM(x) AS sx FROM psh_a GROUP BY k) "
+      "SELECT c1.grp, c2.sx FROM c c1 JOIN c c2 ON c1.grp = c2.grp "
+      "WHERE c1.grp = 10 AND c2.grp = 20");
+  ASSERT_NE(gb_ok, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(gb_ok.get(), *ctx_), 1U);
+  ASSERT_NE(gb_ok->WithQueries().at("c")->WhereClause(), nullptr);
+  auto gb_bad = ParseSelect(
+      "WITH c AS (SELECT k AS grp, SUM(x) AS sx FROM psh_a GROUP BY k) "
+      "SELECT c1.grp, c2.sx FROM c c1 JOIN c c2 ON c1.grp = c2.grp "
+      "WHERE c1.sx = 3 AND c2.sx = 7");
+  ASSERT_NE(gb_bad, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(gb_bad.get(), *ctx_), 0U);
+
+  // 4. LEFT JOIN preserved side (WHERE) + null-supplying side (ON only).
+  const std::string lj_sql =
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "SELECT c1.id, c2.id FROM c c1 LEFT JOIN c c2 ON c1.id = c2.id AND c2.x "
+      "= 2 "
+      "WHERE c1.x = 1";
+  auto lj_stmt = ParseSelect(lj_sql);
+  ASSERT_NE(lj_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(lj_stmt.get(), *ctx_), 1U);
+  ASSERT_NE(lj_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+  const std::vector<Row> lj_rows = exec(lj_sql);
+  ASSERT_EQ(lj_rows.size(), 1U);
+  EXPECT_EQ(lj_rows[0][0], Value(int64_t{1}));
+  EXPECT_TRUE(lj_rows[0][1].IsNull());
+
+  // 5. RIGHT JOIN preserved right side pushes WHERE; null-supplying left
+  // ignores WHERE.
+  const std::string rj_ok_sql =
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "SELECT c2.id FROM psh_b b RIGHT JOIN c c2 ON b.id = c2.id "
+      "JOIN c c1 ON c1.id = c2.id "
+      "WHERE c2.x = 4 AND c1.x = 4";
+  auto rj_ok = ParseSelect(rj_ok_sql);
+  ASSERT_NE(rj_ok, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(rj_ok.get(), *ctx_), 1U);
+  ASSERT_NE(rj_ok->WithQueries().at("c")->WhereClause(), nullptr);
+  const std::vector<Row> rj_rows = exec(rj_ok_sql);
+  ASSERT_EQ(rj_rows.size(), 1U);
+  EXPECT_EQ(rj_rows[0][0], Value(int64_t{4}));
+
+  // 6. Derived/subquery/SetOp ref collection pushes OR envelope across all
+  // sites.
+  auto sub_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "SELECT d.id FROM (SELECT id FROM c c1 WHERE c1.x = 1) d "
+      "WHERE EXISTS (SELECT 1 FROM c c2 WHERE c2.id = d.id AND c2.x = 2)");
+  ASSERT_NE(sub_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(sub_stmt.get(), *ctx_), 1U);
+  ASSERT_NE(sub_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+
+  auto setop_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "SELECT c1.id FROM c c1 WHERE c1.x = 1 "
+      "UNION ALL "
+      "SELECT c2.id FROM c c2 WHERE c2.x = 3");
+  ASSERT_NE(setop_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(setop_stmt.get(), *ctx_), 1U);
+  ASSERT_NE(setop_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+
+  // 7. 0-column unused pruning preserves row count via a single constant item.
+  const std::string zero_col_sql =
+      "WITH c AS (SELECT id, x, pad FROM psh_a) "
+      "SELECT COUNT(*) FROM c c1 JOIN c c2 ON TRUE";
+  auto zc_stmt = ParseSelect(zero_col_sql);
+  ASSERT_NE(zc_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(zc_stmt.get(), *ctx_), 1U);
+  EXPECT_EQ(zc_stmt->WithQueries().at("c")->SelectList().size(), 1U);
+  EXPECT_EQ(exec(zero_col_sql), std::vector<Row>({Row({Value(int64_t{25})})}));
+
+  // 8. max(limit + offset) pushdown across SetOp branches with compatible ORDER
+  // BY.
+  auto lim_ok = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a ORDER BY id) "
+      "(SELECT id FROM c ORDER BY id LIMIT 1 OFFSET 1) "
+      "UNION ALL "
+      "(SELECT id FROM c ORDER BY id LIMIT 2 OFFSET 1)");
+  ASSERT_NE(lim_ok, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(lim_ok.get(), *ctx_), 1U);
+  EXPECT_TRUE(lim_ok->WithQueries().at("c")->HasLimit());
+  EXPECT_EQ(lim_ok->WithQueries().at("c")->Limit(), 3U);
+
+  // Blocked when an outer WHERE exists or ORDER BY is incompatible.
+  auto lim_where = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a ORDER BY id) "
+      "(SELECT id FROM c WHERE x = 1 ORDER BY id LIMIT 1) "
+      "UNION ALL "
+      "(SELECT id FROM c ORDER BY id LIMIT 2)");
+  ASSERT_NE(lim_where, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(lim_where.get(), *ctx_), 0U);
+  EXPECT_FALSE(lim_where->WithQueries().at("c")->HasLimit());
+
+  auto lim_ord = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a ORDER BY id) "
+      "(SELECT id FROM c ORDER BY x LIMIT 1) "
+      "UNION ALL "
+      "(SELECT id FROM c ORDER BY id LIMIT 2)");
+  ASSERT_NE(lim_ord, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(lim_ord.get(), *ctx_), 0U);
+  EXPECT_FALSE(lim_ord->WithQueries().at("c")->HasLimit());
+}
+
 TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
   auto exec = [&](const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
