@@ -124,6 +124,22 @@ The median favored TinyLamb on Q21 at 1T and Q2, Q11, Q14, Q21 and Q22
 at 8T. This shared-host run checks integration. Dedicated expression tests
 verify the actual cast path.
 
+### Shared regular expression calls and nullable capture results
+
+At `06aa3ddf`, both native TPC-H SF1 runs matched all 22 nonempty answers
+against DuckDB 1.5.5. The LLVM binary had SHA-256 prefix `bf9b07d99922`.
+CPUs 0–7, two warmups and seven samples per query as above. Selection JIT
+batches totaled 15,291 / 15,246 and projection batches 99 / 99. Neither run
+spilled. Wins and ratios include preparation.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2917.50 | 2921.71 | 1556.56 | 1/22 | 2.039 | 1.790 | 3.386 | 2.194 |
+| 8 | 515.71 | 519.71 | 359.61 | 5/22 | 1.426 | 1.400 | 2.752 | 1.520 |
+
+The largest gaps remained Q19 and Q7. This run checks integration on the
+shared host. Direct stage tests cover the new regular expression calls.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
