@@ -107,6 +107,23 @@ TinyLamb won Q21 at 1T and Q2, Q11, Q21 and Q22 at 8T. Q19 and Q7
 accounted for the two largest gaps at both thread counts. These shared-host
 measurements include optimizer changes and cannot isolate NUMERIC costs.
 
+### Explicit predicate-to-number casts in LambIR
+
+At `51af9b99`, both native TPC-H SF1 runs matched 22 nonempty answers
+against DuckDB 1.5.5 under the same protocol (LLVM binary SHA-256 prefix
+`0450ac80ce1d`, CPUs 0–7, two warmups and seven measured samples).
+Selection JIT batches totaled 15,291 / 15,248 and projection batches
+99 / 99. Neither run spilled. Wins and ratios include preparation.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geo ratio | Median ratio | p90 | Geo without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2951.30 | 2955.44 | 1564.07 | 1/22 | 2.033 | 1.798 | 3.390 | 2.187 |
+| 8 | 518.67 | 522.87 | 362.22 | 5/22 | 1.416 | 1.329 | 2.693 | 1.505 |
+
+The median favored TinyLamb on Q21 at 1T and Q2, Q11, Q14, Q21 and Q22
+at 8T. This shared-host run checks integration. Dedicated expression tests
+verify the actual cast path.
+
 ## 2026-12-21 — LambIR calendar ABI and shared projections
 
 Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
