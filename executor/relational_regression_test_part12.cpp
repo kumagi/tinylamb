@@ -216,9 +216,8 @@ TEST_F(RelationalRegressionTest, DerivedCrossJoinStarPreservesFromOrder) {
 // same groups.
 
 // A single statement that first narrows AggTable through an uncorrelated IN
-// list pushdown (BuildInput stores table_key_filters["AggTable"]) and then
-// aggregates the same table in an uncorrelated scalar subquery. The subquery's
-// stream_agg cache fill must stay unfiltered; only its own read may filter.
+// list pushdown and then aggregates the same table in an uncorrelated scalar
+// subquery. The subquery's read must stay unfiltered.
 TEST_F(RelationalRegressionTest,
        Execute_StreamAggWithInListFilter_IgnoresStashedFilterInSubquery) {
   const auto rows =

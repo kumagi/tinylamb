@@ -1447,14 +1447,12 @@ TEST_F(RelationalRegressionTest, AuditDirectWindowQuantilesUseTotalOrder) {
 }
 
 TEST_F(RelationalRegressionTest, AuditSubqueryStructEscapesFieldContents) {
-  const Row injected({Value(R"(x","f2":"y)")});
-  const Row two_fields({Value("x"), Value("y")});
-  const Value single = relational_detail::ProjectSubqueryRow(injected, true);
-  const Value pair = relational_detail::ProjectSubqueryRow(two_fields, true);
+  const Value single = Value::Struct({{"f1", Value(R"(x","f2":"y)")}});
+  const Value pair = Value::Struct({{"f1", Value("x")}, {"f2", Value("y")}});
+
   EXPECT_EQ(single.type, ValueType::kStruct);
   EXPECT_EQ(pair.type, ValueType::kStruct);
   EXPECT_NE(single, pair);
-  EXPECT_EQ(single, Value::Struct({{"f1", Value(R"(x","f2":"y)")}}));
   EXPECT_EQ(single.AsString(), "{\"f1\":\"x\\\",\\\"f2\\\":\\\"y\"}");
 }
 

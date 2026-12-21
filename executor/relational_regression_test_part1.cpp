@@ -48,20 +48,6 @@ TEST_F(RelationalRegressionTest, UnionPushdownSkipsDifferentProjectionWidths) {
 }
 
 TEST_F(RelationalRegressionTest,
-       RuntimeFilterOwnerIncludesStatementGeneration) {
-  SelectStatement statement;
-  relational_detail::TableKeyFilter filter;
-  filter.SetOwner(statement);
-  ASSERT_TRUE(filter.OwnedBy(statement));
-  statement.SetWhereClause(nullptr);
-  EXPECT_FALSE(filter.OwnedBy(statement));
-  filter.SetOwner(statement);
-  SelectStatement replacement(statement);
-  statement = replacement;
-  EXPECT_FALSE(filter.OwnedBy(statement));
-}
-
-TEST_F(RelationalRegressionTest,
        FoldedHavingUnionDoesNotReuseSiblingKeyFilters) {
   const auto rows = RelationalRun(*rs_, R"sql(
     WITH cutoff AS (SELECT 0 AS n)

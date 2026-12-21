@@ -64,28 +64,6 @@ const BinaryExpression* AsEq(const Expr& e) {
 
 }  // namespace
 
-Value ProjectSubqueryRow(const Row& row, bool as_struct, const Schema* schema) {
-  if (row.values_.empty() ||
-      (as_struct && row.values_.size() == 1 && row.values_[0].IsNull())) {
-    return {};
-  }
-  if (!as_struct) {
-    return row[0];
-  }
-  Vec<std::pair<Str, Value>> fields;
-  fields.reserve(row.Count());
-  for (size_t i = 0; i < row.Count(); ++i) {
-    Str fn = (schema != nullptr && i < schema->ColumnCount())
-                 ? schema->GetColumn(i).Name().name
-                 : Str{};
-    if (fn.empty() || fn.starts_with("$expr")) {
-      fn = "f" + std::to_string(i + 1);
-    }
-    fields.emplace_back(std::move(fn), row[i]);
-  }
-  return Value::Struct(std::move(fields));
-}
-
 double ElapsedMs(std::chrono::steady_clock::time_point begin) {
   return std::chrono::duration<double, std::milli>(
              std::chrono::steady_clock::now() - begin)

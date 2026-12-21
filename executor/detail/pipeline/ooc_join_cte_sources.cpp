@@ -3060,7 +3060,6 @@ void ClearCteExecRuntimeCaches(relational_detail::ExecutionRuntime* rt) {
   rt->uncorrelated_scalar_by_node.clear();
   rt->shared_exists_builds.clear();
   rt->shared_exists_retained_rows = 0;
-  rt->correlated_indexes.clear();
 }
 
 template <typename AdoptFn>

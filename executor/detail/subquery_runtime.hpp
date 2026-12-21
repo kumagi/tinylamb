@@ -32,7 +32,6 @@
 #include "type/value.hpp"
 
 namespace tinylamb {
-class RuntimeFilterGroup;
 class TransactionContext;
 class Table;
 class TableStatistics;
@@ -66,96 +65,12 @@ struct Scope {
 
 using CteMap = std::unordered_map<std::string, RelationPtr>;
 
-struct TransparentStringHash {
-  using is_transparent = void;
-  [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
-    return std::hash<std::string_view>{}(sv);
-  }
-};
-
-struct TransparentStringEqual {
-  using is_transparent = void;
-  [[nodiscard]] bool operator()(std::string_view lhs,
-                                std::string_view rhs) const noexcept {
-    return lhs == rhs;
-  }
-};
-
-struct CorrelatedIndex {
-  Schema schema;
-  RelationPtr source_cte;
-  std::unordered_multimap<std::string, Row> rows;
-  std::vector<slot_t> local_columns;
-  std::vector<ColumnName> outer_columns, cache_outer_columns;
-  std::unordered_map<std::string, RelationPtr> cached_results;
-  std::unordered_map<std::string, bool> cached_exists_results;
-  QueryMemoryCharge build_charge, cache_charge;
-  size_t cached_results_bytes{0};
-  static constexpr size_t kMaxCachedResultsEntries = 8192;
-  static constexpr size_t kMaxTrackedParamKeys = 16384;
-
-  std::unordered_set<std::string> parameter_keys_seen;
-  std::unordered_set<int64_t> parameter_int_keys_seen;
-  bool null_parameter_seen{false}, preaggregated{false};
-  bool has_preagg_int_scalars{false}, has_preagg_str_scalars{false};
-  bool preagg_two_int_key{false}, preagg_empty_has_row{false};
-  FlatIntKeyMap<Value> preagg_int_scalars{};
-  FlatIntKeyMap<uint8_t> preagg_seen_keys{};
-  std::unordered_map<std::string, Value, TransparentStringHash,
-                     TransparentStringEqual>
-      preagg_str_scalars{};
-  std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>
-      preagg_seen_str_keys{};
-  size_t preagg_distinct_keys{0};
-  Value preagg_empty_scalar{};
-  std::unordered_set<int64_t> exists_keys;
-  bool exists_key_set{false};
-  using IntRowVec = std::vector<std::pair<int64_t, Row>>;
-  IntRowVec int_rows;
-  std::shared_ptr<const IntRowVec> shared_int_rows;
-  [[nodiscard]] const IntRowVec& ExistRows() const {
-    return shared_int_rows != nullptr ? *shared_int_rows : int_rows;
-  }
-  std::vector<Expression> exists_residual_predicates;
-  bool exists_residual_fast_path{false};
-  const void* outer_filter_relation{nullptr};
-  uint64_t outer_filter_serial{0};
-  const Schema* cached_outer_schema{nullptr};
-  std::array<slot_t, 2> cached_outer_slots{};
-  bool cached_outer_slots_valid{false};
-};
-
-struct TableKeyFilter {
-  std::shared_ptr<const RuntimeFilterGroup> filter;
-  ValueType type{ValueType::kInt64};
-  size_t key_count{0};
-  slot_t column{0};
-  const SelectStatement* owner{nullptr};
-  uint64_t owner_runtime_id{0};
-  void SetOwner(const SelectStatement& statement) {
-    owner = &statement;
-    owner_runtime_id = statement.RuntimeId();
-  }
-  [[nodiscard]] bool OwnedBy(const SelectStatement& statement) const {
-    return owner == &statement && owner_runtime_id == statement.RuntimeId();
-  }
-  bool exact_in{false};
-  const ExpressionBase* source_expr{nullptr};
-
-  [[nodiscard]] bool empty() const {
-    return filter == nullptr || filter->empty();
-  }
-};
-
 struct ExecutionRuntime {
   std::unordered_map<std::string, RelationPtr> base_relations;
   std::unordered_set<std::string> reusable_base_relations;
   std::unordered_map<std::string, std::vector<slot_t>> reusable_projections;
-  std::unordered_map<std::string, TableKeyFilter> table_key_filters;
   const SelectStatement* root_statement{nullptr};
   ColumnLookupCache lookup_cache;
-  std::unordered_map<const SelectStatement*, std::unique_ptr<CorrelatedIndex>>
-      correlated_indexes;
   struct SharedExistsBuild {
     Schema schema;
     std::shared_ptr<const std::vector<std::pair<int64_t, Row>>> rows;
@@ -209,9 +124,9 @@ struct ExecutionRuntime {
   std::unordered_map<const SelectStatement*, std::string> cache_fingerprints;
   std::unordered_map<const SelectStatement*, std::pair<uint64_t, std::string>>
       fingerprint_memo, uncorrelated_key_memo;
-  size_t correlated_index_builds{0}, prebuilt_exists_index_builds{0};
+  size_t prebuilt_exists_index_builds{0};
   size_t prebuilt_exists_index_rows{0}, prebuilt_exists_keys{0};
-  size_t correlated_index_probes{0}, correlated_result_cache_hits{0};
+  size_t correlated_result_cache_hits{0};
   size_t uncorrelated_cache_hits{0}, uncorrelated_hash_builds{0};
   size_t uncorrelated_hash_probes{0}, exists_short_circuit_queries{0};
   double scan_ms{0}, filter_ms{0}, join_ms{0}, project_ms{0}, sort_ms{0};
@@ -266,8 +181,6 @@ void CollectCteBodyOuterRefs(const SelectStatement& statement,
                              std::unordered_set<std::string>* names);
 Status CteCycleStatus(std::vector<std::string> names);
 Status ValidateCteDependencies(const SelectStatement& statement);
-Value ProjectSubqueryRow(const Row& row, bool as_struct,
-                         const Schema* schema = nullptr);
 
 }  // namespace tinylamb::relational_detail
 

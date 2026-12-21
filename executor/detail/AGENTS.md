@@ -26,10 +26,9 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   `common/runtime_filter.hpp`; it is applied as a pre-decode peek when the
   guarded column maps into the scan, and post-decode otherwise.
 - `subquery_runtime.{hpp,cpp}` — `Scope/CteMap/ExecutionRuntime`,
-  `TableKeyFilter` (the owner-scoped stash of a published dynamic filter; the
-  filter is a `RuntimeFilterGroup`, not a bare key set),
-  `ExecuteQuery/FinishQuery/ExecuteRecursiveCte`, correlated-index and
-  uncorrelated-fingerprint caches, `OptimizeDerivedBoundaries`.
+  uncorrelated-fingerprint caches, volatility memoization, and
+  `PushSingleUseCtePredicates` (legacy `CorrelatedIndex`, `TableKeyFilter`,
+  and `ProjectSubqueryRow` were removed).
   It also owns the WITH scope contract both this layer and the SQL frontend
   call: `CollectStatementTableRefs` (every table a query tree reads, deep
   through derived tables / scalar subqueries / set-operation branches / nested
