@@ -2427,7 +2427,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true,
        true);
     a1("like_match_all_to_is_not_null", lc(BO::kLike, "pattern"),
-       R_LikeMatchAll, false, true);
+       R_LikeMatchAll, true, true);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
     a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("deterministic_function_cse", Any(), R_DetCse);

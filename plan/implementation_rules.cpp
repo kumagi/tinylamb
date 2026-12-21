@@ -2173,9 +2173,15 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       }
       out.push_back(MkAlt(std::move(p), cost, est));
       // Phase 4A: RightSemi / RightAnti (build_left=true) candidate when left
-      // is much smaller than right, avoiding building the large right table.
+      // is much smaller than right and semi-reduction is not already active.
+      const bool semi_red_active =
+          (kind == JK::kSemi || kind == JK::kAnti ||
+           kind == JK::kNullAwareAnti) &&
+          !any_ns &&
+          SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols);
       if ((kind == JK::kSemi || kind == JK::kAnti) && !any_ns &&
-          lr * 4.0 < rr && rr >= 256.0 && mode == HashJoinMode::kHybrid) {
+          !semi_red_active && lr * 4.0 < rr && rr >= 256.0 &&
+          mode == HashJoinMode::kHybrid) {
         auto rpp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
                                             mode, kind, equi_rows);
         rpp->PreferBuildLeft();
