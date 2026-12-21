@@ -6,6 +6,29 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-21 — LambIR calendar ABI and shared projections
+
+Thunder, native TPC-H SF1 at `643f9bb6`, DuckDB 1.5.5. Both runs used the
+same LLVM binary (SHA-256 prefix `5beabe509c63`), CPUs 0–7, two warmups and
+seven measured runs with `benchmark/comparison/tpch.py --profile`.
+All 22 queries returned nonempty matching multisets at both thread counts.
+Integers, NULLs and multiplicities were checked exactly, floats with relative
+tolerance 1e-9 and absolute tolerance 1e-7. Output order was unchecked.
+
+| Threads | Exec ms | Native ms | DuckDB ms | Wins | Geomean ratio | Median ratio | p90 | Geomean without best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2138.59 | 2145.34 | 3271.83 | 3/22 | 1.435 | 1.589 | 2.572 | 1.632 |
+| 8 | 1093.38 | 1103.07 | 958.58 | 5/22 | 1.305 | 1.357 | 2.513 | 1.398 |
+
+Times sum per-query medians. Exec subtracts TinyLamb prepare time per
+sample. Wins and ratios use native times including prepare for both engines.
+DuckDB Q21 alone contributed 2061.49 ms at 1T. Concurrent builds and OOC
+fuzzing make these timings unsuitable for regression decisions.
+Profile logs recorded 17,082 / 16,576 selection JIT batches, 99 / 99
+projection JIT batches and zero spill bytes at 1T / 8T. These counters
+confirm execution of both kernels without establishing coverage of every
+expression. The plots were regenerated from the saved JSONL via `--report`.
+
 ## 2026-12-21 — LambIR Wave 0 signed integer AVG baseline
 
 Thunder, native TPC-H SF1, execution changes through `b33f69fc`,
