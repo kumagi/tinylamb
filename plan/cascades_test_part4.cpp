@@ -29,6 +29,7 @@
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/lp_bound.hpp"
 #include "table/table_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/constraint.hpp"
 
 namespace tinylamb::cascades {
@@ -5952,6 +5953,240 @@ TEST(CascadesTest, JoinCeDomainSemiAntiOuterMarkSingleAndResiduals) {
   EXPECT_GT(naa_unmeas->estimated_rows, 0.0);
   EXPECT_DOUBLE_EQ(naa_empty->estimated_rows, 100.0);
   EXPECT_EQ(naa_empty->plan->EmitRowCount(), 100U);
+}
+
+TEST(CascadesTest, LpBoundRequiresFreshLayoutAndExactUpperNorms) {
+  const std::string prefix = "cascades_lp_fresh_" + RandomString();
+  auto db = Database::Create(prefix).MoveValue();
+  const Schema sa(
+      "a", {Column("k", ValueType::kInt64), Column("f", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k", ValueType::kInt64), Column("f", ValueType::kInt64)});
+  RowPosition a_pos;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(tx, sa));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(tx, sb));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pos,
+        ta.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})})));
+    a_pos = pos;
+    ASSERT_SUCCESS(
+        tb.Insert(tx.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  const auto make_stats = [](const Schema& sc, uint64_t gen, bool exact_upper,
+                             size_t ndv, double l2, double linf,
+                             std::vector<ValueFrequency> mcvs = {}) {
+    auto st = std::make_shared<TableStatistics>(sc);
+    st->Assign(100,
+               {ColumnStats::FromRawParts(
+                    ValueType::kInt64, 100, 0, ndv, {}, {}, {}, std::move(mcvs),
+                    0.0, l2, linf, 8.0, 0, exact_upper, /*is_measured=*/true),
+                ColumnStats::FromRawParts(
+                    ValueType::kInt64, 100, 0, 2, {}, {}, {},
+                    {ValueFrequency{.value = Value(int64_t{1}), .count = 10},
+                     ValueFrequency{.value = Value(int64_t{0}), .count = 90}},
+                    0.0, 0.0, 0.0, 8.0, 0, false, true)},
+               gen, true);
+    return st;
+  };
+  const auto run_join =
+      [&](const std::shared_ptr<Table>& ta, const std::shared_ptr<Table>& tb,
+          const std::shared_ptr<TableStatistics>& sta,
+          const std::shared_ptr<TableStatistics>& stb, bool filter_a = false) {
+        Memo memo;
+        (void)memo.Build({"a", "b"});
+        memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+        GroupId ga = memo.EnsureGroup({"a"});
+        const GroupId gb = memo.EnsureGroup({"b"});
+        if (filter_a) {
+          const GroupId fa = memo.EnsureDerivedGroup({"a"}, "fa");
+          memo.AddExpression(
+              fa, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                    .children = {ga},
+                                    .predicate = BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("a", "f")),
+                                        BinaryOperation::kEquals,
+                                        ConstantValueExp(Value(int64_t{1})))});
+          ga = fa;
+        }
+        const GroupId jg = memo.EnsureDerivedGroup({"a", "b"}, "j");
+        memo.AddExpression(
+            jg, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {ga, gb},
+                                  .predicate = BinaryExpressionExp(
+                                      ColumnValueExp(ColumnName("a", "k")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("b", "k")))});
+        RuleContext ctx;
+        ctx.tables = {{"a", ta}, {"b", tb}};
+        ctx.statistics = {{"a", sta}, {"b", stb}};
+        const RuleSet empty_rules;
+        SearchEngine search(std::move(memo), empty_rules);
+        return search.Optimize(jg, PhysicalProperties{},
+                               DefaultImplementationRules(), ctx);
+      };
+
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable("a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, tx.GetTable("b"));
+    const uint64_t ga_gen = ta->LayoutGeneration();
+    const uint64_t gb_gen = tb->LayoutGeneration();
+    ASSERT_NE(ga_gen, 0U);
+    ASSERT_NE(gb_gen, 0U);
+
+    // Raw estimate is 100 * 100 / 10 = 1000; exact LpBound L1 * Linf = 100 * 2
+    // = 200 (and L2 * L2 = 15 * 15 = 225).
+    const auto fresh_exact =
+        run_join(ta, tb, make_stats(sa, ga_gen, true, 10, 15.0, 2.0),
+                 make_stats(sb, gb_gen, true, 10, 15.0, 2.0));
+    const auto not_exact =
+        run_join(ta, tb, make_stats(sa, ga_gen, false, 10, 15.0, 2.0),
+                 make_stats(sb, gb_gen, false, 10, 15.0, 2.0));
+    const auto stale_gen =
+        run_join(ta, tb, make_stats(sa, ga_gen + 1, true, 10, 15.0, 2.0),
+                 make_stats(sb, gb_gen, true, 10, 15.0, 2.0));
+    const auto zero_gen =
+        run_join(ta, tb, make_stats(sa, 0, true, 10, 15.0, 2.0),
+                 make_stats(sb, gb_gen, true, 10, 15.0, 2.0));
+    // Distinct() == NonNullCount() with skewed MCVs and !NormsExactUpper()
+    // must NOT trigger the deleted linf = 1.0 shortcut.
+    const std::vector<ValueFrequency> hot_mcv{
+        ValueFrequency{.value = Value(int64_t{1}), .count = 50}};
+    const auto fake_uniq =
+        run_join(ta, tb, make_stats(sa, ga_gen, false, 100, 0.0, 0.0, hot_mcv),
+                 make_stats(sb, gb_gen, false, 100, 0.0, 0.0, hot_mcv));
+    // Filtered subtree (a: 100 -> 10) must use unfiltered base_nn = 100 as l1,
+    // not scaled 10 (so L1*Linf = 100 * 5 = 500, NOT 10 * 5 = 50).
+    const auto filt_exact =
+        run_join(ta, tb, make_stats(sa, ga_gen, true, 10, 30.0, 5.0),
+                 make_stats(sb, gb_gen, true, 10, 30.0, 5.0), true);
+
+    ASSERT_TRUE(fresh_exact && not_exact && stale_gen && zero_gen &&
+                fake_uniq && filt_exact);
+    EXPECT_DOUBLE_EQ(fresh_exact->estimated_rows, 200.0);
+    EXPECT_DOUBLE_EQ(not_exact->estimated_rows, 1000.0);
+    EXPECT_DOUBLE_EQ(stale_gen->estimated_rows, 1000.0);
+    EXPECT_DOUBLE_EQ(zero_gen->estimated_rows, 1000.0);
+    EXPECT_GT(fake_uniq->estimated_rows, 100.0);
+    EXPECT_DOUBLE_EQ(filt_exact->estimated_rows, 100.0);
+    ASSERT_SUCCESS(tx.Abort());
+  }
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable("a"));
+    ASSERT_SUCCESS(
+        ta->Update(tx.txn_, a_pos, Row({Value(int64_t{2}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable("a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, tx.GetTable("b"));
+    ASSERT_TRUE(ta->RowsRewrittenInPlace());
+    const auto after_update = run_join(
+        ta, tb, make_stats(sa, ta->LayoutGeneration(), true, 10, 15.0, 2.0),
+        make_stats(sb, tb->LayoutGeneration(), true, 10, 15.0, 2.0));
+    ASSERT_TRUE(after_update.has_value());
+    EXPECT_DOUBLE_EQ(after_update->estimated_rows, 1000.0);
+    ASSERT_SUCCESS(tx.Abort());
+  }
+  db->DeleteAll();
+}
+
+TEST(CascadesTest, LpBoundAndUniquenessCapGuardCollationCoarsening) {
+  const std::string prefix = "cascades_lp_coll_" + RandomString();
+  auto db = Database::Create(prefix).MoveValue();
+  const Schema sa(
+      "a", {Column("k", ValueType::kVarChar, Constraint(Constraint::kUnique))});
+  Column b_ci_col("k", ValueType::kVarChar);
+  b_ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sb_ci("b_ci", {b_ci_col});
+  const Schema sb_bin("b_bin", {Column("k", ValueType::kVarChar)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->CreateTable(tx, sa));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb_ci, db->CreateTable(tx, sb_ci));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb_bin, db->CreateTable(tx, sb_bin));
+    ASSERT_SUCCESS(ta.Insert(tx.txn_, Row({Value("a")})).GetStatus());
+    ASSERT_SUCCESS(ta.Insert(tx.txn_, Row({Value("A")})).GetStatus());
+    ASSERT_SUCCESS(tb_ci.Insert(tx.txn_, Row({Value("a")})).GetStatus());
+    ASSERT_SUCCESS(tb_bin.Insert(tx.txn_, Row({Value("a")})).GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  const auto run_join = [&](const std::shared_ptr<Table>& ta,
+                            const std::shared_ptr<TableStatistics>& sta,
+                            const std::string& rname, const Schema& rsc,
+                            const std::shared_ptr<Table>& tb,
+                            const std::shared_ptr<TableStatistics>& stb) {
+    Memo memo;
+    (void)memo.Build({"a", rname});
+    memo.SetTableSchemas({{"a", sa}, {rname, rsc}});
+    const GroupId jg = memo.EnsureDerivedGroup({"a", rname}, "j");
+    memo.AddExpression(
+        jg,
+        LogicalExpression{
+            .operation = LogicalOperator::kJoin,
+            .children = {memo.EnsureGroup({"a"}), memo.EnsureGroup({rname})},
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName(rname, "k")))});
+    RuleContext ctx;
+    ctx.tables = {{"a", ta}, {rname, tb}};
+    ctx.statistics = {{"a", sta}, {rname, stb}};
+    const RuleSet empty_rules;
+    SearchEngine search(std::move(memo), empty_rules);
+    return search.Optimize(jg, PhysicalProperties{},
+                           DefaultImplementationRules(), ctx);
+  };
+
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, tx.GetTable("a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb_ci, tx.GetTable("b_ci"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb_bin, tx.GetTable("b_bin"));
+  auto sta = std::make_shared<TableStatistics>(sa);
+  sta->Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 100, 0, 10, {}, {}, {},
+                                 {}, 0.0, 10.0, 1.0, 4.0, 0, true, true)},
+      ta->LayoutGeneration(), true);
+  auto sta_all_null = std::make_shared<TableStatistics>(sa);
+  sta_all_null->Assign(
+      5,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 0, 5, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 0.0, 0, true, true)},
+      ta->LayoutGeneration(), true);
+  auto stb_ci = std::make_shared<TableStatistics>(sb_ci);
+  stb_ci->Assign(
+      10,
+      {ColumnStats::FromRawParts(
+          ValueType::kVarChar, 10, 0, 1, {}, {}, {}, {}, 0.0, 10.0, 10.0, 4.0,
+          static_cast<uint8_t>(Collation::kCaseInsensitive), true, true)},
+      tb_ci->LayoutGeneration(), true);
+  auto stb_bin = std::make_shared<TableStatistics>(sb_bin);
+  stb_bin->Assign(
+      10,
+      {ColumnStats::FromRawParts(ValueType::kVarChar, 10, 0, 1, {}, {}, {}, {},
+                                 0.0, 10.0, 10.0, 4.0, 0, true, true)},
+      tb_bin->LayoutGeneration(), true);
+
+  const auto ci_join = run_join(ta, sta, "b_ci", sb_ci, tb_ci, stb_ci);
+  const auto bin_join = run_join(ta, sta, "b_bin", sb_bin, tb_bin, stb_bin);
+  const auto empty_ci =
+      run_join(ta, sta_all_null, "b_ci", sb_ci, tb_ci, stb_ci);
+
+  ASSERT_TRUE(ci_join && bin_join && empty_ci);
+  EXPECT_DOUBLE_EQ(ci_join->estimated_rows, 100.0);
+  EXPECT_FALSE(ci_join->plan->GetStats().Column(1).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(bin_join->estimated_rows, 10.0);
+  EXPECT_TRUE(bin_join->plan->GetStats().Column(1).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(empty_ci->estimated_rows, 0.0);
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

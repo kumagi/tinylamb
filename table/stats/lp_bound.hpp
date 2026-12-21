@@ -63,7 +63,8 @@ struct JoinKeyNorms {
   }
   // L2 Cauchy-Schwarz bound for 2 relations (and pairwise lift with Linf for
   // K >= 2).
-  if (rels.size() == 2 && rels[0].l2 > 0.0 && rels[1].l2 > 0.0) {
+  if (rels.size() == 2 && std::isfinite(rels[0].l2) &&
+      std::isfinite(rels[1].l2) && rels[0].l2 > 0.0 && rels[1].l2 > 0.0) {
     const double cs = rels[0].l2 * rels[1].l2;
     if (std::isfinite(cs)) {
       best = std::min(best, cs);

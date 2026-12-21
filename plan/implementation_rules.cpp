@@ -1519,6 +1519,15 @@ bool IsSideUniqueOnKeys(const BP& side, const Cols& keys,
   return false;
 }
 
+bool MergeJoinCollationCompatible(const Schema& lsc, const CN& l,
+                                  const Schema& rsc, const CN& r) {
+  const Column* lc = FindCol(lsc, l);
+  const Column* rc = FindCol(rsc, r);
+  return lc != nullptr && rc != nullptr &&
+         (CollationOf(lc->GetCollation()) == Collation::kCaseInsensitive) ==
+             (CollationOf(rc->GetCollation()) == Collation::kCaseInsensitive);
+}
+
 // True when joining `side_key` against `peer_key` resolves to a coarser
 // collation than `side_key`'s own uniqueness domain (e.g. non-CI VARCHAR
 // UNIQUE joined with und:ci VARCHAR folds 'a' and 'A' together).
@@ -1659,77 +1668,187 @@ double FindCompositeUniqueBaseRows(const BP& side, const ColPairs& eqs,
 }
 
 struct LpShape {
-  bool unexpanded{false}, filtered{false};
+  bool unexpanded{false};
+  bool layout_fresh{false};
+  const Table* base_table{nullptr};
+  const TS* base_stats{nullptr};
 };
 
-LpShape AnalyzeLpSubtree(const Plan& root) {
-  LpShape sh{};
-  for (Plan cur = root; cur != nullptr;
-       cur = UnwrapUnaryChild(cur, &sh.filtered)) {
+LpShape AnalyzeLpSubtree(const BP& side, const RC* ctx, const Memo* memo) {
+  for (Plan cur = side.plan; cur != nullptr;) {
     const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kAggregation) {
+      const auto& agg = static_cast<const AggregationPlan&>(*cur);
+      if (agg.GroupKeys().size() != 1) {
+        return {.unexpanded = false};
+      }
+      cur = agg.Child();
+      continue;
+    }
+    if (IsBaseScanKind(k)) {
+      const Table* tbl = cur->ScanSource();
+      const TS* bst = LookupBaseTableStats(ctx, tbl, memo, side.group);
+      if (bst == nullptr && k == PlanKind::kFullScan && tbl != nullptr &&
+          !static_cast<const FullScanPlan&>(*cur).Projection().has_value() &&
+          cur->GetStats().Columns() == tbl->GetSchema().ColumnCount()) {
+        bst = &cur->GetStats();
+      }
+      const uint64_t gen =
+          (bst != nullptr && tbl != nullptr) ? bst->LayoutGeneration() : 0;
+      const bool fresh =
+          tbl != nullptr && bst != nullptr && bst->IsMeasured() && gen != 0 &&
+          gen == tbl->LayoutGeneration() && !tbl->RowsRewrittenInPlace();
+      return {.unexpanded = true,
+              .layout_fresh = fresh,
+              .base_table = tbl,
+              .base_stats = bst};
+    }
+    cur = UnwrapUnaryChild(cur);
+  }
+  return {.unexpanded = false};
+}
+
+// Resolves a join key on an unexpanded subtree to its unfiltered base-table
+// ColumnStats (only when layout_fresh) and checks whether the key is provably
+// unique (single-key GROUP BY / DISTINCT or declared single-column UNIQUE/PK).
+void ResolveLpKey(const BP& side, const LpShape& sh, const CN& col,
+                  const ColumnStats** out_base_col, bool* out_proven_unique) {
+  *out_base_col = nullptr;
+  *out_proven_unique = false;
+  if (!sh.unexpanded || sh.base_table == nullptr) {
+    return;
+  }
+  CN cur_col = col;
+  for (Plan cur = side.plan; cur != nullptr;) {
+    const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kAggregation) {
+      const auto& agg = static_cast<const AggregationPlan&>(*cur);
+      if (agg.GroupKeys().size() != 1 ||
+          ResolveResidualCol(agg.GetSchema(), cur_col) != 0) {
+        return;
+      }
+      *out_proven_unique = true;
+      const Expr& gk = agg.GroupKeys()[0].expression;
+      if (!gk || gk->Type() != TT::kColumnValue) {
+        return;
+      }
+      cur_col = gk->AsColumnValue().GetColumnName();
+      cur = agg.Child();
+      continue;
+    }
+    if (k == PlanKind::kDistinct) {
+      const auto& d = static_cast<const DistinctPlan&>(*cur);
+      const int off = ResolveResidualCol(d.GetSchema(), cur_col);
+      if (off >= 0 &&
+          ((d.DistinctOn().empty() && d.GetSchema().ColumnCount() == 1) ||
+           (d.DistinctOn().size() == 1 && d.DistinctOn()[0] &&
+            d.DistinctOn()[0]->Type() == TT::kColumnValue &&
+            ResolveResidualCol(
+                d.GetSchema(),
+                d.DistinctOn()[0]->AsColumnValue().GetColumnName()) == off))) {
+        *out_proven_unique = true;
+      }
+      cur = d.Child();
+      continue;
+    }
+    if (k == PlanKind::kSortDistinct) {
+      if (cur->GetSchema().ColumnCount() == 1 &&
+          ResolveResidualCol(cur->GetSchema(), cur_col) == 0) {
+        *out_proven_unique = true;
+      }
+      cur = static_cast<const SortDistinctPlan&>(*cur).Child();
+      continue;
+    }
     if (k == PlanKind::kProjection) {
       const auto& proj = static_cast<const ProjectionPlan&>(*cur);
-      const bool all_injective_cols =
-          rg::all_of(proj.Columns(), [](const NamedExpression& ne) {
-            return ne.expression && ne.expression->Type() == TT::kColumnValue;
-          });
-      if (!all_injective_cols) {
-        return {.unexpanded = false, .filtered = true};
+      const int off = ResolveResidualCol(cur->GetSchema(), cur_col);
+      if (off < 0 || ToSz(off) >= proj.Columns().size()) {
+        return;
       }
+      const Expr& e = proj.Columns()[ToSz(off)].expression;
+      if (!e || e->Type() != TT::kColumnValue) {
+        return;
+      }
+      cur_col = e->AsColumnValue().GetColumnName();
+      cur = proj.GetSource();
+      continue;
     }
-    if (k == PlanKind::kFullScan || k == PlanKind::kIndexScan ||
-        k == PlanKind::kIndexOnlyScan || k == PlanKind::kBitmapScan ||
-        k == PlanKind::kMultiIndexCoveringScan) {
-      return {.unexpanded = true,
-              .filtered = sh.filtered || k != PlanKind::kFullScan};
+    if (k == PlanKind::kRelationRename) {
+      const auto& ren = static_cast<const RelationRenamePlan&>(*cur);
+      const Plan& src = ren.GetSource();
+      const int off = ResolveResidualCol(cur->GetSchema(), cur_col);
+      if (!src || off < 0 || ToSz(off) >= src->GetSchema().ColumnCount()) {
+        return;
+      }
+      cur_col = src->GetSchema().GetColumn(ToSz(off)).Name();
+      cur = src;
+      continue;
     }
+    if (IsBaseScanKind(k)) {
+      const Schema& phys = sh.base_table->GetSchema();
+      const int slot = ResolveResidualCol(phys, cur_col);
+      if (slot < 0) {
+        return;
+      }
+      const auto s = ToSlot(slot);
+      if (phys.GetColumn(ToSz(slot)).GetConstraint().IsUnique()) {
+        *out_proven_unique = true;
+      } else {
+        for (size_t i = 0; i < sh.base_table->IndexCount(); ++i) {
+          const Index& idx = sh.base_table->GetIndex(i);
+          if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&
+              idx.sc_.key_.front() == s) {
+            *out_proven_unique = true;
+            break;
+          }
+        }
+      }
+      if (sh.layout_fresh && sh.base_stats != nullptr &&
+          ToSz(slot) < sh.base_stats->Columns() &&
+          sh.base_stats->Column(ToSz(slot)).IsMeasured()) {
+        *out_base_col = &sh.base_stats->Column(ToSz(slot));
+      }
+      return;
+    }
+    cur = UnwrapUnaryChild(cur);
   }
-  return {.unexpanded = false, .filtered = true};
 }
 
-double SoundLinfUpper(const ColumnStats& col, double l1, const LpShape& sh,
-                      double scale) {
-  if (!sh.unexpanded || scale > 1.0 + 1e-9 || l1 <= 0.0) {
+double SoundLinfUpper(const ColumnStats& base_col, double base_l1,
+                      const LpShape& sh, bool proven_unique) {
+  if (!sh.unexpanded || !sh.layout_fresh || base_l1 <= 0.0) {
     return 0.0;
   }
-  if (const double linf = col.DegreeLinfNorm(); linf > 0.0) {
-    return std::min(linf, l1);
-  }
-  return (!sh.filtered && scale >= 1.0 - 1e-9 && col.NonNullCount() > 0 &&
-          col.Distinct() >= col.NonNullCount())
-             ? std::min(1.0, l1)
-             : 0.0;
-}
-
-double SoundL2Upper(const ColumnStats& col, double l1, const LpShape& sh,
-                    double scale) {
-  if (!sh.unexpanded || scale > 1.0 + 1e-9 || l1 <= 0.0) {
-    return 0.0;
-  }
-  if (const double linf = col.DegreeLinfNorm();
-      (linf > 0.0 && linf <= 1.0 + 1e-9) ||
-      (!sh.filtered && scale >= 1.0 - 1e-9 && col.NonNullCount() > 0 &&
-       col.Distinct() >= col.NonNullCount())) {
-    return std::sqrt(l1);
-  }
-  const auto& mcvs = col.MostCommonValues();
-  if (sh.filtered || scale < 1.0 - 1e-9 || mcvs.empty()) {
-    return 0.0;
-  }
-  double sum_sq = 0.0, rem = ToD(col.NonNullCount());
-  double min_mcv = std::numeric_limits<double>::infinity();
-  for (const ValueFrequency& vf : mcvs) {
-    if (const double cnt = std::min(rem, ToD(vf.count)); cnt > 0.0) {
-      sum_sq += cnt * cnt;
-      rem -= cnt;
-      min_mcv = std::min(min_mcv, cnt);
+  double best = proven_unique ? std::min(1.0, base_l1) : 0.0;
+  if (base_col.NormsExactUpper()) {
+    if (const double linf = base_col.DegreeLinfNorm();
+        std::isfinite(linf) && linf > 0.0) {
+      const double clamped = std::min(linf, base_l1);
+      best = best > 0.0 ? std::min(best, clamped) : clamped;
     }
   }
-  if (rem > 0.0 && !std::isfinite(min_mcv)) {
+  return best;
+}
+
+double SoundL2Upper(const ColumnStats& base_col, double base_l1,
+                    const LpShape& sh, bool proven_unique) {
+  if (!sh.unexpanded || !sh.layout_fresh || base_l1 <= 0.0) {
     return 0.0;
   }
-  sum_sq += rem > 0.0 ? rem * min_mcv : 0.0;
-  return std::min(std::max(col.DegreeL2Norm(), std::sqrt(sum_sq)), l1);
+  double best = proven_unique ? std::sqrt(base_l1) : 0.0;
+  if (base_col.NormsExactUpper()) {
+    if (const double l2 = base_col.DegreeL2Norm();
+        std::isfinite(l2) && l2 > 0.0) {
+      const double clamped = std::min(l2, base_l1);
+      best = best > 0.0 ? std::min(best, clamped) : clamped;
+    }
+    if (const double linf = base_col.DegreeLinfNorm();
+        std::isfinite(linf) && linf > 0.0 && linf <= 1.0 + 1e-9) {
+      const double unit_l2 = std::sqrt(base_l1);
+      best = best > 0.0 ? std::min(best, unit_l2) : unit_l2;
+    }
+  }
+  return best;
 }
 
 bool EnvFlagEnabled(const char* name) noexcept {
@@ -2083,43 +2202,55 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       est = std::min(est, right.estimated_rows);
     }
   }
-  // LpBound / CorrBound: cap with sound per-key Holder upper bounds.
+  // LpBound: cap with sound per-key Holder upper bounds using ONLY unfiltered
+  // base-table counts from a fresh LayoutGeneration (no in-place rewrite) and
+  // exact-upper degree norms (or declared/operator single-key uniqueness).
   if (!EnvFlagEnabled("TINYLAMB_DISABLE_LPBOUND") && !eqs.empty()) {
-    const LpShape ls = AnalyzeLpSubtree(left.plan);
-    const LpShape rs = AnalyzeLpSubtree(right.plan);
+    const LpShape ls = AnalyzeLpSubtree(left, ctx, memo);
+    const LpShape rs = AnalyzeLpSubtree(right, ctx, memo);
     double lp = cross;
     for (size_t k = 0; k < eqs.size(); ++k) {
-      const auto* l = FindColStats(left.plan, eqs[k].first);
-      const auto* r = FindColStats(right.plan, eqs[k].second);
-      if (l == nullptr || r == nullptr || l->Unmeasured() || r->Unmeasured()) {
+      const ColumnStats* lb = nullptr;
+      const ColumnStats* rb = nullptr;
+      bool l_uniq = false;
+      bool r_uniq = false;
+      ResolveLpKey(left, ls, eqs[k].first, &lb, &l_uniq);
+      ResolveLpKey(right, rs, eqs[k].second, &rb, &r_uniq);
+      const bool l_exact =
+          ls.unexpanded && ls.layout_fresh && lb != nullptr && lb->IsMeasured();
+      const bool r_exact =
+          rs.unexpanded && rs.layout_fresh && rb != nullptr && rb->IsMeasured();
+      const bool ns = is_ns(k);
+      if (ns && (!l_exact || !r_exact)) {
         continue;
       }
-      const double lt = ToD(l->NonNullCount() + l->NullCount());
-      const double rt = ToD(r->NonNullCount() + r->NullCount());
-      if (lt <= 0.0 || rt <= 0.0) {
+      const double l1l = l_exact ? ToD(lb->NonNullCount()) : 0.0;
+      const double l1r = r_exact ? ToD(rb->NonNullCount()) : 0.0;
+      if (!ns && ((l_exact && l1l == 0.0) || (r_exact && l1r == 0.0))) {
+        lp = 0.0;
         continue;
       }
-      const double lsc = left.estimated_rows / lt;
-      const double rsc = right.estimated_rows / rt;
-      const double l1l = ToD(l->NonNullCount()) * lsc;
-      const double l1r = ToD(r->NonNullCount()) * rsc;
-      const double np =
-          is_ns(k) ? (ToD(l->NullCount()) * lsc) * (ToD(r->NullCount()) * rsc)
-                   : 0.0;
-      const double lir = SoundLinfUpper(*r, l1r, rs, rsc);
-      const double lil = SoundLinfUpper(*l, l1l, ls, lsc);
-      const double l2l = SoundL2Upper(*l, l1l, ls, lsc);
-      const double l2r = SoundL2Upper(*r, l1r, rs, rsc);
+      if (!l_exact || !r_exact || lb->Type() != rb->Type() ||
+          CollationOf(lb->CollationId()) != CollationOf(rb->CollationId()) ||
+          !MergeJoinCollationCompatible(left.plan->GetSchema(), eqs[k].first,
+                                        right.plan->GetSchema(),
+                                        eqs[k].second)) {
+        continue;
+      }
+      const double lil = l_exact ? SoundLinfUpper(*lb, l1l, ls, l_uniq) : 0.0;
+      const double lir = r_exact ? SoundLinfUpper(*rb, l1r, rs, r_uniq) : 0.0;
+      const double l2l = l_exact ? SoundL2Upper(*lb, l1l, ls, l_uniq) : 0.0;
+      const double l2r = r_exact ? SoundL2Upper(*rb, l1r, rs, r_uniq) : 0.0;
       const std::array<stats::JoinKeyNorms, 2> norms = {
-          stats::JoinKeyNorms{l1l, l2l, lil, true},
-          stats::JoinKeyNorms{l1r, l2r, lir, true},
+          stats::JoinKeyNorms{l1l, l2l, lil, l_exact},
+          stats::JoinKeyNorms{l1r, l2r, lir, r_exact},
       };
-      double kb = l1l * l1r;
-      if (auto bound = stats::ComputeExactLpUpperBound(norms);
+      if (const auto bound = stats::ComputeExactLpUpperBound(norms);
           bound.has_value()) {
-        kb = std::min(kb, *bound);
+        const double np =
+            ns ? (ToD(lb->NullCount()) * ToD(rb->NullCount())) : 0.0;
+        lp = std::min(lp, *bound + np);
       }
-      lp = std::min(lp, kb + np);
     }
     est = std::min(est, lp);
   }
@@ -2399,14 +2530,6 @@ bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
          lc->IsUnsigned() == rc->IsUnsigned() &&
          lc->IsInterval() == rc->IsInterval() &&
          lc->IsVector() == rc->IsVector();
-}
-bool MergeJoinCollationCompatible(const Schema& lsc, const CN& l,
-                                  const Schema& rsc, const CN& r) {
-  const Column* lc = FindCol(lsc, l);
-  const Column* rc = FindCol(rsc, r);
-  return lc != nullptr && rc != nullptr &&
-         (CollationOf(lc->GetCollation()) == Collation::kCaseInsensitive) ==
-             (CollationOf(rc->GetCollation()) == Collation::kCaseInsensitive);
 }
 BO MirrorOp(BO op) {
   return op == BO::kLessThan
