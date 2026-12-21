@@ -783,4 +783,43 @@ TEST_F(MergeTest, SourceMaterializationRejectsQueryMemoryBudgetExhaustion) {
       RunSql(engine_.get(), context_.get(), "SELECT k FROM big_tgt;").empty());
 }
 
+TEST_F(MergeTest, PendingUpdateAndInsertRejectQueryMemoryBudgetExhaustion) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE small_src (k INT64, v STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE wide_tgt (k INT64, v STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO small_src VALUES (1, 'x');");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO wide_tgt SELECT 1, REPEAT('a', 64) "
+         "FROM UNNEST(GENERATE_ARRAY(1, 64)) AS x;");
+  struct BudgetGuard {
+    size_t prev_limit;
+    explicit BudgetGuard(size_t new_limit)
+        : prev_limit(QueryMemoryBudget::Global().Limit()) {
+      QueryMemoryBudget::Global().ResetForTest(new_limit);
+    }
+    BudgetGuard(const BudgetGuard&) = delete;
+    BudgetGuard& operator=(const BudgetGuard&) = delete;
+    BudgetGuard(BudgetGuard&&) = delete;
+    BudgetGuard& operator=(BudgetGuard&&) = delete;
+    ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev_limit); }
+  } budget_guard(/*new_limit=*/2048);
+
+  const StatusOr<QueryResult> upd_res = engine_->Execute(
+      *context_,
+      "MERGE INTO wide_tgt USING small_src ON wide_tgt.k = small_src.k "
+      "WHEN MATCHED THEN UPDATE SET v = REPEAT('u', 64);");
+  const StatusOr<QueryResult> ins_res = engine_->Execute(
+      *context_,
+      "MERGE INTO wide_tgt USING small_src ON wide_tgt.k = small_src.k + 99 "
+      "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (2, REPEAT('i', 4096));");
+
+  ASSERT_FALSE(upd_res.HasValue());
+  EXPECT_EQ(upd_res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  ASSERT_FALSE(ins_res.HasValue());
+  EXPECT_EQ(ins_res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
+}
+
 }  // namespace tinylamb

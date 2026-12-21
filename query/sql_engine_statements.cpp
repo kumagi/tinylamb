@@ -1245,7 +1245,8 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
   ASSIGN_OR_RETURN(Plan, plan,
                    OptimizeDmlSource(ctx, tname, std::move(where),
                                      std::move(select), wait, err));
-  if (cache_ok && !plan->SearchIncomplete()) {
+  if (cache_ok && !plan->SearchIncomplete() && !plan->OrderIsMeasured() &&
+      !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
     if (db->SchemaEpoch() == epoch) {
       *cached = RememberSpecializedPlan(fp, epoch, params, kind, plan, table,
@@ -1699,8 +1700,13 @@ Status CheckMergeWhenClauses(const vector<MergeWhenClause>& clauses,
 }
 template <typename Positions>
 Status ReadRowsAtPositions(Table& table, Transaction& txn,
-                           const Positions& positions, vector<Row>* out) {
-  out->reserve(positions.size());
+                           const Positions& positions, vector<Row>* out,
+                           QueryMemoryCharge* charge = nullptr) {
+  // Skip pre-reserving when budgeted so we do not allocate uncharged Row slots
+  // before charge->TryAdd() accepts each row (EstimateRowBytes covers Row).
+  if (charge == nullptr) {
+    out->reserve(positions.size());
+  }
   for (const auto& item : positions) {
     const RowPosition& pos = [&]() -> const RowPosition& {
       if constexpr (std::is_same_v<std::decay_t<decltype(item)>, RowPosition>) {
@@ -1710,6 +1716,10 @@ Status ReadRowsAtPositions(Table& table, Transaction& txn,
       }
     }();
     ASSIGN_OR_RETURN(Row, cur, table.Read(txn, pos));
+    if (charge != nullptr && !charge->TryAdd(EstimateRowBytes(cur))) {
+      return StatusError(SC::kMemoryLimitExceeded,
+                         "MERGE exceeds query memory budget");
+    }
     out->push_back(std::move(cur));
   }
   return kOk;
@@ -2432,14 +2442,20 @@ ExecOr SqlEngine::ExecuteMerge(
       src_index[key_buf].push_back(ri);
     }
   }
+  auto merge_oom = [&] {
+    return Fail(&last_error_, SC::kMemoryLimitExceeded,
+                "MERGE exceeds query memory budget");
+  };
   vector<pair<RowPosition, Row>> pending_upd;
   vector<RowPosition> pending_del;
   vector<Row> pending_ins;
-  pending_ins.reserve(src_rows.size());
   vector<bool> src_matched(src_rows.size(), false);
   auto queue_action = [&](const Row& cur, const RowPosition& pos,
                           const MergeAction& act, const Scope& sc) -> Status {
     if (act.kind == MergeActionKind::kDelete) {
+      if (!src_charge.TryAdd(sizeof(RowPosition))) {
+        return merge_oom();
+      }
       pending_del.push_back(pos);
       return kOk;
     }
@@ -2457,6 +2473,9 @@ ExecOr SqlEngine::ExecuteMerge(
       ASSIGN_OR_RETURN(Value, val, EvalExpr(expr, sc, ctx));
       RETURN_IF_FAIL(CoerceColValue(col, &val));
       upd.values_[ti] = std::move(val);
+    }
+    if (!src_charge.TryAdd(sizeof(RowPosition) + EstimateRowBytes(upd))) {
+      return merge_oom();
     }
     pending_upd.emplace_back(pos, std::move(upd));
     return kOk;
@@ -2586,6 +2605,9 @@ ExecOr SqlEngine::ExecuteMerge(
         continue;
       }
       ASSIGN_OR_RETURN(Row, ins, build_ins(ins_clause->action, ss));
+      if (!src_charge.TryAdd(EstimateRowBytes(ins))) {
+        return merge_oom();
+      }
       pending_ins.push_back(std::move(ins));
     }
   }
@@ -2598,7 +2620,11 @@ ExecOr SqlEngine::ExecuteMerge(
            (o == table.get() || Low(o->GetSchema().Name()) == tgt_lower);
   };
   vector<Row> upd_pre;
-  RETURN_IF_FAIL(ReadRowsAtPositions(*table, ctx.txn_, pending_upd, &upd_pre));
+  if (Status st = ReadRowsAtPositions(*table, ctx.txn_, pending_upd, &upd_pre,
+                                      &src_charge);
+      !st.ok()) {
+    return st.GetCode() == SC::kMemoryLimitExceeded ? merge_oom() : st;
+  }
   auto check_rev_fk = [&](SV op, bool is_del,
                           const vector<Row>& pre) -> Status {
     for (const RefFK& chk : ref_checks) {
@@ -2738,8 +2764,11 @@ ExecOr SqlEngine::ExecuteMerge(
   if (!pending_del.empty()) {
     if (!ref_checks.empty()) {
       vector<Row> del_pre;
-      RETURN_IF_FAIL(
-          ReadRowsAtPositions(*table, ctx.txn_, pending_del, &del_pre));
+      if (Status st = ReadRowsAtPositions(*table, ctx.txn_, pending_del,
+                                          &del_pre, &src_charge);
+          !st.ok()) {
+        return st.GetCode() == SC::kMemoryLimitExceeded ? merge_oom() : st;
+      }
       RETURN_IF_FAIL(check_rev_fk("MERGE DELETE", true, del_pre));
     }
     for (const RowPosition& pos : pending_del) {
@@ -2999,6 +3028,7 @@ ExecOr SqlEngine::ExecuteInsert(
   ASSIGN_OR_RETURN(TablePtr, table,
                    GetTableOrErr(ctx, insert.TableName(), &last_error_));
   last_dml_table_ = insert.TableName();
+  last_dml_has_returning_ = insert.HasReturning();
   const Schema& schema = table->GetSchema();
   ctx.NoteBulkInsertTable(schema.Name());
   const size_t width = schema.ColumnCount();
@@ -4052,6 +4082,7 @@ ExecOr SqlEngine::ExecuteExplain(
   }
   last_statement_type_ = ST::kSelect;
   last_dml_table_.clear();
+  last_dml_has_returning_ = false;
   // Track non-outer, non-CTE base tables (by alias) for JoinElimination tag.
   vector<Str> base_tables;
   bool has_inner = false;
@@ -4082,6 +4113,7 @@ ExecOr SqlEngine::ExecuteExplain(
   auto finish = [&](SV text) -> Executor {
     last_statement_type_ = ST::kSelect;
     last_dml_table_.clear();
+    last_dml_has_returning_ = false;
     result_column_names_ = {"QUERY PLAN"};
     result_column_types_ = {VT::kVarChar};
     result_columns_.clear();
@@ -4161,14 +4193,19 @@ ExecOr SqlEngine::ExecuteExplain(
   uint64_t rows = 0;
   auto exec_end = plan_end;
   if (explain.analyze) {
+    // Wrap only the drained handle so UnwrapPipeline / PlannedExplainExecutor
+    // still inspect the underlying executor directly.
+    Executor run_exec =
+        is_dml ? MaybeWrapDmlFreshnessTracker(ctx, prepared.Value())
+               : prepared.Value();
     // EXPLAIN bypasses FinishPrepareWithTimeout; enforce deadline per batch.
     RETURN_IF_FAIL(run_scoped(cancel.get(), false, [&]() -> Status {
       DataChunk chunk;
-      while (prepared.Value()->NextBatch(&chunk) != 0) {
+      while (run_exec->NextBatch(&chunk) != 0) {
         rows += chunk.Size();
         RETURN_IF_FAIL(check_dl());
       }
-      return prepared.Value()->GetStatus();
+      return run_exec->GetStatus();
     }));
     exec_end = std::chrono::steady_clock::now();
   }

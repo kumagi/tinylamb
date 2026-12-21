@@ -419,9 +419,20 @@ vector<Row> QueryResult::Collect() {
 
 int64_t QueryResult::AffectedRows() {
   Row row;
-  return (Next(&row) && row.values_.size() >= 2 && row[1].type == VT::kInt64)
-             ? row[1].value.int_value
-             : 0;
+  const int64_t count =
+      (Next(&row) && row.values_.size() >= 2 && row[1].type == VT::kInt64)
+          ? row[1].value.int_value
+          : 0;
+  if (statement_type_.has_value() &&
+      (*statement_type_ == StatementType::kInsert ||
+       *statement_type_ == StatementType::kUpdate ||
+       *statement_type_ == StatementType::kDelete ||
+       *statement_type_ == StatementType::kMerge)) {
+    Row extra;
+    while (Next(&extra)) {
+    }
+  }
+  return count;
 }
 
 void QueryResult::Dump(std::ostream& output, int indent) const {
@@ -3589,21 +3600,24 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
  public:
   DmlFreshnessTrackerExecutor(
       Executor inner, Database* db, TxnCtx* ctx, string table_name,
-      std::shared_ptr<feedback::CeFeedbackCache> ce_feedback = nullptr)
+      std::shared_ptr<feedback::CeFeedbackCache> ce_feedback = nullptr,
+      bool has_returning = false)
       : inner_(std::move(inner)),
         db_(db),
         ctx_(ctx),
         table_name_(std::move(table_name)),
-        ce_feedback_(std::move(ce_feedback)) {}
+        ce_feedback_(std::move(ce_feedback)),
+        has_returning_(has_returning) {}
 
   size_t NextBatch(DataChunk* dst,
                    size_t max_rows = kDefaultVectorSize) override {
     const size_t n = inner_->NextBatch(dst, max_rows);
     if (n > 0) {
       // Standard non-RETURNING DML emits a single 2-column summary row
-      // ("<Op> Rows", int64_count). RETURNING emits the actual affected rows.
+      // ("<Op> Rows", int64_count). RETURNING emits the actual affected rows,
+      // so never parse its payload as a summary count.
       bool is_summary_row = false;
-      if (batches_seen_ == 0 && n == 1 && dst != nullptr &&
+      if (!has_returning_ && batches_seen_ == 0 && n == 1 && dst != nullptr &&
           dst->ColumnCount() == 2 &&
           dst->ColumnAt(0).Type() == ValueType::kVarChar &&
           dst->ColumnAt(1).Type() == ValueType::kInt64) {
@@ -3624,9 +3638,15 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       if (mutated_rows_ > 0 && ce_feedback_ != nullptr) {
         ce_feedback_->Clear();
       }
+      if (is_summary_row && !recorded_ && inner_->ok() && mutated_rows_ > 0 &&
+          db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
+        recorded_ = true;
+        db_->RecordTableDmlOnCommit(*ctx_, table_name_, mutated_rows_);
+      }
       ++batches_seen_;
-    } else if (!recorded_ && inner_->ok() && mutated_rows_ > 0 &&
-               db_ != nullptr && ctx_ != nullptr && !table_name_.empty()) {
+    } else if (max_rows > 0 && !recorded_ && inner_->ok() &&
+               mutated_rows_ > 0 && db_ != nullptr && ctx_ != nullptr &&
+               !table_name_.empty()) {
       recorded_ = true;
       db_->RecordTableDmlOnCommit(*ctx_, table_name_, mutated_rows_);
     }
@@ -3649,23 +3669,31 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   TxnCtx* ctx_{nullptr};
   string table_name_;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_;
+  bool has_returning_{false};
   uint64_t mutated_rows_{0};
   size_t batches_seen_{0};
   bool recorded_{false};
 };
 }  // namespace
 
-StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
-  auto res = PrepareImpl(ctx, sql, /*begin_timer=*/true);
-  if (res.HasValue() && database_ != nullptr && !last_dml_table_.empty() &&
+Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
+  if (exec && database_ != nullptr && !last_dml_table_.empty() &&
       last_statement_type_.has_value() &&
       (*last_statement_type_ == StatementType::kInsert ||
        *last_statement_type_ == StatementType::kUpdate ||
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
-        std::move(res.Value()), database_, &ctx, AsciiToLower(last_dml_table_),
-        ce_feedback_));
+        std::move(exec), database_, &ctx, AsciiToLower(last_dml_table_),
+        ce_feedback_, last_dml_has_returning_));
+  }
+  return exec;
+}
+
+StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
+  auto res = PrepareImpl(ctx, sql, /*begin_timer=*/true);
+  if (res.HasValue()) {
+    return MaybeWrapDmlFreshnessTracker(ctx, std::move(res.Value()));
   }
   return res;
 }
@@ -3677,7 +3705,14 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                    last_parse_failure_retryable_, last_statement_type_,
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
+  last_dml_has_returning_ = false;
 
+  const auto wrap_res = [&](StatusOr<Executor> res) -> StatusOr<Executor> {
+    if (res.HasValue()) {
+      return MaybeWrapDmlFreshnessTracker(ctx, std::move(res.Value()));
+    }
+    return res;
+  };
   const auto bind_and_prepare =
       [&](const ParameterizedTemplatePlan& spec, const string& parse_sql,
           bool rebind, const auto& on_ready) -> StatusOr<Executor> {
@@ -3691,7 +3726,7 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
                       .templatable = true},
         .bind_parsed_literals = rebind};
     on_ready();
-    return PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg);
+    return wrap_res(PrepareImpl(ctx, parse_sql, /*begin_timer=*/true, &arg));
   };
   const string types_sig = ParamTypesSignature(parameters);
   auto& spec_cache = ThreadParameterizedSpecCache();
@@ -3709,7 +3744,8 @@ StatusOr<Executor> SqlEngine::PrepareParameterized(
     expanded.templatable = false;
   }
   if (!expanded.templatable) {
-    return PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true);
+    return wrap_res(
+        PrepareImpl(ctx, expanded.expanded_sql, /*begin_timer=*/true));
   }
   AppendTemplateFingerprintSuffixes(
       expanded.parse_sql, true, for_update_wait_mode_, &expanded.fingerprint);
@@ -3728,6 +3764,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
                    last_parse_failure_retryable_, last_statement_type_,
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
+  last_dml_has_returning_ = false;
   // Sibling aggregates may share their physical input during planning only.
   ScopeExit release_cores([this] { shared_grouping_cores_.clear(); });
   fused_sibling_aggregates_ = 0;

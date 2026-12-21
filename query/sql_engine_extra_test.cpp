@@ -4839,6 +4839,49 @@ TEST_F(SqlEngineExtraTest, UnnestDistinctOverHiddenOrderAndLimit) {
                ci_ties[1][0] == Value(int64_t{1})));
 }
 
+TEST_F(SqlEngineExtraTest,
+       DmlFreshnessTracksParameterizedAffectedRowsExplainAndReturning) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE df_param (x INT64)");
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE df_single (x INT64)");
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE df_explain (x INT64)");
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE df_spoof (tag STRING, n INT64)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx1 = database_->BeginContext();
+  auto prep =
+      engine_->PrepareParameterized(ctx1,
+                                    "INSERT INTO df_param SELECT x + $1 "
+                                    "FROM UNNEST(GENERATE_ARRAY(1, 260)) AS x",
+                                    {Value(int64_t{0})});
+  ASSERT_TRUE(prep.HasValue()) << prep.GetStatus();
+  QueryResult param_qr(prep.MoveValue(), engine_->LastStatementType(),
+                       engine_->ResultColumnNames());
+  EXPECT_EQ(param_qr.AffectedRows(), 260);
+
+  auto single_prep =
+      engine_->Prepare(ctx1,
+                       "INSERT INTO df_single SELECT x "
+                       "FROM UNNEST(GENERATE_ARRAY(1, 260)) AS x");
+  ASSERT_TRUE(single_prep.HasValue()) << single_prep.GetStatus();
+  DataChunk first_batch;
+  EXPECT_EQ(single_prep.Value()->NextBatch(&first_batch, 1), 1U);
+
+  (void)RunSql(engine_.get(), &ctx1,
+               "EXPLAIN ANALYZE INSERT INTO df_explain SELECT x "
+               "FROM UNNEST(GENERATE_ARRAY(1, 260)) AS x");
+  const auto spoof_rows = RunSql(
+      engine_.get(), &ctx1,
+      "INSERT INTO df_spoof VALUES ('Inserted Rows', 999) THEN RETURN tag, n");
+  ASSERT_EQ(spoof_rows.size(), 1U);
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  EXPECT_TRUE(database_->TableNeedsAutoAnalyze("df_param"));
+  EXPECT_TRUE(database_->TableNeedsAutoAnalyze("df_single"));
+  EXPECT_TRUE(database_->TableNeedsAutoAnalyze("df_explain"));
+  EXPECT_FALSE(database_->TableNeedsAutoAnalyze("df_spoof"));
+}
+
 TEST_F(SqlEngineExtraTest, RightSemiAndRightAntiBuildSmallLeftOverLargeRight) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE rs_small (id INT64, tag INT64)");
