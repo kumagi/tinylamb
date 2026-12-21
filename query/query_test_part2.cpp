@@ -977,15 +977,14 @@ TEST_F(QueryTest, SqlEnginePushesSharedCteRestrictionsDisjunctively) {
   EXPECT_EQ(rows[0][0], Value(20));
   EXPECT_EQ(engine.LastCteRestrictionPushdowns(), 0U);
 
-  // Sites inside subqueries are not read: reading a WHERE across a scope
-  // boundary is what the pushdown deliberately does not do.
+  // Sites inside subqueries now contribute to the shared OR envelope.
   rows =
       run("WITH c AS (SELECT k, v FROM big) "
           "SELECT (SELECT COUNT(*) FROM c WHERE c.k = 1) + "
           "(SELECT COUNT(*) FROM c WHERE c.k = 2);");
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows[0][0], Value(2));
-  EXPECT_EQ(engine.LastCteRestrictionPushdowns(), 0U);
+  EXPECT_EQ(engine.LastCteRestrictionPushdowns(), 1U);
 
   // A LIMIT pins the CTE's content, so a filter may not move above it.
   rows =

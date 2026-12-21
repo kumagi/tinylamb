@@ -7297,9 +7297,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   LiftedCtes lifted;
   if ((features & SF::kHasWith) != 0U) {
-    if (const size_t pushed = PushSharedCteRestrictions(&sel, ctx);
+    size_t restricted = 0;
+    if (const size_t pushed = PushSharedCteRestrictions(&sel, ctx, &restricted);
         pushed > 0) {
-      cte_restriction_pushdowns_ += pushed;
+      cte_restriction_pushdowns_ += restricted;
       plan_cache_exact_only_ = true;
     }
     LiftRecursiveCtes(ctx, &sel, &lifted);
@@ -8267,6 +8268,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         if (has_distinct_union) {
           total_cost += total_rows * 1.5;
           total_rows *= 0.8;
+        } else {
+          total_cost += total_rows * 0.1;
         }
         est.output_rows = std::max(1.0, total_rows);
         est.base_compute_cost = std::max(1.0, total_cost);
@@ -8970,7 +8973,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       const cascades::CteDecision decision =
           cascades::DecideCteMaterialization(profile);
-      if (decision.materialize) {
+      const bool unmeasured_no_pushdown =
+          !est.has_stats && ref_count >= 2 &&
+          rg::all_of(profile.per_ref_pushdown_sel,
+                     [](double s) { return s >= 1.0; });
+      if (decision.materialize || unmeasured_no_pushdown) {
         continue;
       }
 

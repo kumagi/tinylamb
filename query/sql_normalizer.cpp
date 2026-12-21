@@ -2475,7 +2475,11 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
   return true;
 }
 
-size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
+size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
+                                 size_t* restriction_pushed_out) {
+  if (restriction_pushed_out != nullptr) {
+    *restriction_pushed_out = 0;
+  }
   if ((outer == nullptr) || outer->WithQueries().empty()) {
     return 0;
   }
@@ -2820,6 +2824,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
   };
 
   size_t pushed = 0;
+  size_t restriction_pushed = 0;
   for (const auto& name : entries) {
     auto& body = *outer->WithQueries().at(name);
     vector<CteRefSite> sites;
@@ -3014,6 +3019,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
           for (auto* t : targets) {
             t->SetWhereClause(AndExpr(t->WhereClause(), disj));
           }
+          ++restriction_pushed;
           cte_changed = true;
         }
       }
@@ -3027,6 +3033,9 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
     if (cte_changed) {
       ++pushed;
     }
+  }
+  if (restriction_pushed_out != nullptr) {
+    *restriction_pushed_out = restriction_pushed;
   }
   return pushed;
 }
