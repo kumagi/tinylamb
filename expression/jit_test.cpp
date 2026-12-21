@@ -133,8 +133,8 @@ TEST(JitTest, QueryBindingsAreIndependentOfRowAndStaticOperands) {
 
 TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
   using enum LambScalar::Kind;
-  using Scope = LambScalar::BindingScope;
-  using Mask = LambScalar::Mask;
+  using MaskOp = LambScalar::MaskOp;
+  using Inst = LambScalar::Inst;
   using Op = BinaryOperation;
   constexpr auto real = ValueType::kDouble;
   // IFERROR(IFERROR(a / b, 1 / 0), 7). The recovery expression's
@@ -142,29 +142,40 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
   const LambScalar nested{{{kInput, 0},
                            {kInput, 1},
                            {kBinary, 0, 1, Op::kDivide, real},
+                           Inst::MakeMask(MaskOp::kOnError, 2),
                            {kLiteral, 0},
                            {kLiteral, 1},
-                           {kBinary, 3, 4, Op::kDivide, real},
-                           {kIfError, 2, 5, {}, real},
+                           {kBinary, 4, 5, Op::kDivide, real},
+                           {kIfError, 2, 6, {}, real},
+                           Inst::MakeMask(MaskOp::kOnError, 7),
                            {kLiteral, 2},
-                           {kIfError, 6, 7, {}, real}}};
+                           {kIfError, 7, 9, {}, real}},
+                          {},
+                          {0, 0, 0, 0, 4, 4, 4, 0, 0, 9, 0}};
   ASSERT_TRUE(nested.Valid());
   EXPECT_TRUE(nested.InvariantMask().empty());
   const auto meta = nested.Analyze();
-  ASSERT_EQ(meta.size(), 9U);
-  EXPECT_EQ(meta[0].handler, 6U);
-  EXPECT_EQ(meta[1].mask, Mask::kAfterLeft);
-  EXPECT_EQ(meta[2].next, Mask::kRecovery);
-  EXPECT_EQ(meta[3].guard, 6U);
-  EXPECT_EQ(meta[3].mask, Mask::kRecovery);
-  EXPECT_EQ(meta[3].handler, 8U);
-  EXPECT_EQ(meta[3].scope, Scope::kRow);
-  EXPECT_EQ(meta[4].guard, 5U);
-  EXPECT_EQ(meta[5].guard, 6U);
-  EXPECT_EQ(meta[7].handler, 0U);
-  EXPECT_EQ(meta[7].guard, 8U);
-  EXPECT_EQ(meta[8].scope, Scope::kRow);
-  EXPECT_EQ(meta[8].mask, Mask::kAll);
+  ASSERT_EQ(meta.size(), 11U);
+  EXPECT_EQ(meta[0].mask_id, 0U);
+  EXPECT_TRUE(meta[2].MayError());
+  EXPECT_EQ(meta[4].mask_id, 4U);
+  EXPECT_EQ(meta[4].value_scope, FreqScopeTag::kQuery);
+  EXPECT_EQ(meta[4].safe_scope, FreqScopeTag::kRow);
+  EXPECT_EQ(meta[6].mask_id, 4U);
+  EXPECT_EQ(meta[6].value_scope, FreqScopeTag::kQuery);
+  EXPECT_EQ(meta[6].safe_scope, FreqScopeTag::kRow);
+  EXPECT_TRUE(meta[6].MayError());
+  EXPECT_EQ(meta[9].mask_id, 9U);
+  EXPECT_EQ(meta[9].safe_scope, FreqScopeTag::kRow);
+  EXPECT_EQ(meta[10].mask_id, 0U);
+  EXPECT_EQ(meta[10].value_scope, FreqScopeTag::kRow);
+  EXPECT_EQ(meta[10].safe_scope, FreqScopeTag::kRow);
+  for (const auto& m : meta) EXPECT_TRUE(m.IsLive());
+  EXPECT_TRUE(LambScalar::MaskDominates(meta, 0, 4));
+  EXPECT_TRUE(LambScalar::MaskDominates(meta, 4, 4));
+  EXPECT_FALSE(LambScalar::MaskDominates(meta, 4, 0));
+  EXPECT_FALSE(LambScalar::MaskDominates(meta, 4, 9));
+  EXPECT_FALSE(LambScalar::MaskDominates(meta, 9, 4));
 
   const LambScalar eager{{{kLiteral, 0},
                           {kLiteral, 1},
@@ -176,9 +187,10 @@ TEST(JitTest, ScalarMetadataTracksEnclosingRecoveryAndDemand) {
   EXPECT_TRUE(eager.ControlMeta().empty());
   EXPECT_EQ(eager.InvariantMask(), (std::vector<uint8_t>{1, 1, 1}));
   const auto scopes = eager.Analyze();
-  EXPECT_EQ(scopes[2].scope, Scope::kQuery);
-  EXPECT_EQ(scopes[4].scope, Scope::kRow);
-  EXPECT_EQ(scopes[2].parent, 0U);
+  EXPECT_EQ(scopes[2].value_scope, FreqScopeTag::kQuery);
+  EXPECT_EQ(scopes[2].safe_scope, FreqScopeTag::kQuery);
+  EXPECT_EQ(scopes[4].value_scope, FreqScopeTag::kRow);
+  EXPECT_EQ(scopes[2].mask_id, 0U);
 }
 
 TEST(JitTest, QueryOnlyStagesUseTheLogicalRowDomain) {
@@ -342,7 +354,8 @@ TEST(JitTest, EveryDeclaredBuiltinSignatureFormsAStage) {
       input(first);
       if (second) input(*second);
       if (third) input(*third);
-      program.code.emplace_back(kCallBuiltin, 0, second ? 1 : 0,
+      if (third) program.extra_operands = {1, 2};
+      program.code.emplace_back(kCallBuiltin, 0, (second && !third) ? 1 : 0,
                                 BinaryOperation{}, *result, UnaryOperation{},
                                 id,
                                 third    ? 3
@@ -451,12 +464,12 @@ TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndRetainsPublishedResults) {
   ASSERT_TRUE(graph.Valid());
   EXPECT_TRUE(graph.NeedsArena());
   EXPECT_TRUE(graph.BorrowsOutput());
-  EXPECT_TRUE(graph.MaterializeLiteral(0, 0));
+  EXPECT_TRUE(graph.MaterializeLiteral(0));
   graph.outputs = {1, 2};
   ASSERT_TRUE(graph.Valid());
   EXPECT_FALSE(graph.NeedsArena());
   EXPECT_FALSE(graph.BorrowsOutput());
-  EXPECT_FALSE(graph.MaterializeLiteral(0, 0));
+  EXPECT_FALSE(graph.MaterializeLiteral(0));
   if (!JitInt64Kernels::Available()) return;
   auto kernel = JitInt64Kernels::CompileStage(graph);
   ASSERT_TRUE(kernel);
@@ -808,6 +821,10 @@ TEST(JitTest, StrictLogicalInputsRejectOnlyActiveInvalidWords) {
     EXPECT_FALSE(malformed.Valid());
     malformed = program;
     malformed.code[3].lhs = 0;
+    EXPECT_TRUE(malformed.Valid());
+    malformed.code[3].lhs = 1;
+    EXPECT_FALSE(malformed.Valid());
+    malformed.code[3].lhs = 3;
     EXPECT_FALSE(malformed.Valid());
     if (!JitInt64Kernels::Available()) continue;
     auto stage = JitInt64Kernels::CompileStage(program);
@@ -841,7 +858,10 @@ TEST(JitTest, UnaryStageMasksOnlySkippedCaseAndBooleanBranches) {
                            {kInput, 1},
                            {kUnary, 2, 0, {}, kInt64, U::kMinus},
                            {kLiteral, 0},
-                           {kSelect, 1, 3}}};
+                           {kSelect, 1, 0}},
+                          {},
+                          {},
+                          {3, 4}};
   const LambScalar conjunction{{{kInput, 0},
                                 {kUnary, 0, 0, {}, kInt64, U::kNot},
                                 {kInput, 1},
@@ -988,11 +1008,14 @@ TEST(JitTest, ConditionalAndCoalesceStagesMatchLazyAstBranches) {
                       {kBinary, 0, 1, Op::kGreaterThan},
                       {kNull, 0},
                       {kInput, 1},
-                      {kSelect, 2, 3},
+                      {kSelect, 2, 0},
                       {kInput, 2},
                       {kLiteral, 1},
                       {kBinary, 6, 7, Op::kAdd},
-                      {kCoalesce, 5, 8}}};
+                      {kCoalesce, 5, 8}},
+                     {},
+                     {},
+                     {3, 4}};
   auto kernel = JitInt64Kernels::CompileStage(program);
   ASSERT_TRUE(kernel);
   const int64_t p[] = {1, 0, 1, 0, 1, 0}, value[] = {1, 2, 3, 4, 5, 6},
@@ -1041,7 +1064,10 @@ TEST(JitTest, DoubleSelectMasksOnlyUnchosenErrorsAndPreservesBits) {
                       {kInput, 2, 0, {}, dbl},
                       {kCoalesce, 5, 6, {}, dbl},
                       {kNull, 0, 0, {}, dbl},
-                      {kSelect, 2, 7, {}, dbl}}};
+                      {kSelect, 2, 0, {}, dbl}},
+                     {},
+                     {},
+                     {7, 8}};
   auto kernel = JitInt64Kernels::CompileStage(program);
   ASSERT_TRUE(kernel);
   const int64_t p[] = {0, 1, 1, 1, 1}, x[] = {0, 0, 0, 2, 0};
@@ -1165,7 +1191,10 @@ TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
                       {kBinary, 2, 3, Op::kGreaterThan},
                       {kNull, 0},
                       {kInput, 3},
-                      {kSelect, 4, 5}}};
+                      {kSelect, 4, 0}},
+                     {},
+                     {},
+                     {5, 6}};
   const int64_t x[] = {1, INT64_MAX}, y[] = {1, 1};
   const LambScalar::Input inputs[] = {
       {x, nullptr}, {y, nullptr}, {y, nullptr}, {x, nullptr}};
@@ -1352,12 +1381,19 @@ TEST(JitTest, LogicalStageRequiresIndependentContiguousOperands) {
   ASSERT_TRUE(program.Valid());
   ASSERT_TRUE(program.HasShortCircuit());
 
-  for (auto bad : {0U, 1U, 2U, 4U}) {
+  for (auto ok : {0U, 1U, 4U}) {
+    auto shared = program;
+    shared.code[5].lhs = ok;
+    EXPECT_TRUE(shared.Valid());
+  }
+  for (auto bad : {2U, 5U}) {
     auto shared = program;
     shared.code[5].lhs = bad;
     EXPECT_FALSE(shared.Valid());
   }
   program.code.back().rhs = 2;
+  EXPECT_TRUE(program.Valid());
+  program.code[5].op = Op::kAdd;
   EXPECT_FALSE(program.Valid());
   program.code.back().rhs = 5;
   program.code[5].op = Op::kMultiply;
@@ -1408,7 +1444,10 @@ TEST(JitTest, DateBranchesRequireMatchingTypes) {
                     {kUnary, 0, 0, {}, kInt64, U::kIsNull},
                     {kInput, 1, 0, {}, kDate},
                     {kLiteral, 0, 0, {}, kDouble},
-                    {kSelect, 1, 2, {}, kDate}}}}) {
+                    {kSelect, 1, 0, {}, kDate}},
+                   {},
+                   {},
+                   {2, 3}}}) {
     EXPECT_FALSE(invalid.Valid());
     EXPECT_FALSE(JitInt64Kernels::CompileStage(invalid));
   }
@@ -1876,23 +1915,27 @@ TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   EXPECT_EQ(nulls[2], 1);
 }
 
-TEST(JitTest, ScalarDagRetainsErrorsFromUnusedInstructions) {
-  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+TEST(JitTest, ScalarDagRejectsDeadErroringOrFatalInstructions) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
-  const LambScalar program{{{kInput, 0},
-                            {kLiteral, 0},
-                            {kBinary, 0, 1, Op::kAdd},
-                            {kBinary, 0, 1, Op::kSubtract}}};
-  auto kernel = JitInt64Kernels::CompileStage(program);
-  ASSERT_TRUE(kernel);
-  const int64_t x = INT64_MAX, one = 1;
-  const LambScalar::Input input{&x, nullptr};
-  int64_t out = 0;
-  uint8_t missing = 0;
+  const LambScalar dead_add{{{kInput, 0},
+                             {kLiteral, 0},
+                             {kBinary, 0, 1, Op::kAdd},
+                             {kBinary, 0, 1, Op::kSubtract}}};
+  const LambScalar dead_numeric{{{kInput, 0},
+                                 {kInput, 1, 0, {}, ValueType::kNumeric},
+                                 {kBinary, 0, 0, Op::kSubtract}}};
+  const LambScalar dead_pure{
+      {{kInput, 0}, {kInput, 1}, {kBinary, 0, 0, Op::kSubtract}}};
+  const LambScalar dead_pure_multi{
+      {{kInput, 0}, {kInput, 1}, {kBinary, 0, 0, Op::kSubtract}}, {0, 2}};
 
-  EXPECT_EQ(kernel->RunStage(&input, &one, nullptr, 1, &out, &missing),
-            UINT64_MAX);
+  EXPECT_FALSE(dead_add.Valid());
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(dead_add));
+  EXPECT_FALSE(dead_numeric.Valid());
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(dead_numeric));
+  EXPECT_TRUE(dead_pure.Valid());
+  EXPECT_FALSE(dead_pure_multi.Valid());
 }
 
 TEST(JitTest, ScalarStageCacheSeparatesOperandsAndOpcodes) {
@@ -7848,7 +7891,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
   }
 
   // Probe (incl. mask=4095 prefetch path and aliased needle==keys) & GroupAgg.
-  constexpr size_t kMask = 4095;
+  constexpr size_t kBucketMask = 4095;
   std::vector<int64_t> probe_col(64);
   for (size_t i = 0; i < probe_col.size(); ++i) {
     probe_col[i] = static_cast<int64_t>(i * 17 - 100);
@@ -7858,22 +7901,22 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
   const LowProbe::Slice slices[] = {{0, arena.size()}};
   const size_t byte_heads[] = {0, SIZE_MAX};
   for (size_t t = 0; t < kTiers.size(); ++t) {
-    std::vector<size_t> heads(kMask + 1, SIZE_MAX);
-    std::vector<int64_t> keys(kMask + 1, 0);
+    std::vector<size_t> heads(kBucketMask + 1, SIZE_MAX);
+    std::vector<int64_t> keys(kBucketMask + 1, 0);
     std::vector<LowProbe::Entry> entries(32);
     for (size_t i = 0; i < 32; ++i) {
       const int64_t k = probe_col[i * 2];
-      EXPECT_EQ(bundles[t].probe_inline1.Link(heads.data(), kMask, keys.data(),
-                                              entries.data(), i, i + 10,
-                                              MixProbeKey(k), k),
+      EXPECT_EQ(bundles[t].probe_inline1.Link(heads.data(), kBucketMask,
+                                              keys.data(), entries.data(), i,
+                                              i + 10, MixProbeKey(k), k),
                 LowProbe::InsertResult::kNew);
     }
     found[t].assign(probe_col.size(), 0);
     ASSERT_TRUE(bundles[t].probe_inline1.FindBatch(
-        heads.data(), kMask, keys.data(), probe_col.data(), nullptr, 0, 0,
+        heads.data(), kBucketMask, keys.data(), probe_col.data(), nullptr, 0, 0,
         probe_col.size(), found[t].data()));
-    const size_t slot0 = MixProbeKey(probe_col[0]) & kMask;
-    EXPECT_NE(bundles[t].probe_inline1.Bucket(heads.data(), kMask,
+    const size_t slot0 = MixProbeKey(probe_col[0]) & kBucketMask;
+    EXPECT_NE(bundles[t].probe_inline1.Bucket(heads.data(), kBucketMask,
                                               MixProbeKey(keys[slot0]),
                                               keys.data(), &keys[slot0]),
               SIZE_MAX);
@@ -8487,7 +8530,10 @@ TEST(JitTest, U3NativeTimeStageParityAcrossTiersLengthsAndTierDOverlap) {
                                {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull},
                                {kInput, 1, 0, {}, VT::kTime},
                                {kLiteral, 0, 0, {}, VT::kTime},
-                               {kSelect, 1, 2, {}, VT::kTime}}};
+                               {kSelect, 1, 0, {}, VT::kTime}},
+                              {},
+                              {},
+                              {2, 3}};
     const LambScalar empty_in{{{kInput, 0, 0, {}, VT::kTime}, {kEmptyIn, 0}}};
     const LambScalar nullif_err{
         {{kInput, 0, 0, {}, VT::kTime}, {kNullIfError, 0, 0, {}, VT::kTime}}};
@@ -8803,7 +8849,10 @@ TEST(JitTest, U3PackedDecimalParityEscapingOutputsCacheKeyAndTierDOverlap) {
                            {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull},
                            {kInput, 1, 0, {}, VT::kNumeric},
                            {kLiteral, 0, 0, {}, VT::kNumeric},
-                           {kSelect, 1, 2, {}, VT::kNumeric}}};
+                           {kSelect, 1, 0, {}, VT::kNumeric}},
+                          {},
+                          {},
+                          {2, 3}};
   const LambScalar gt_filter{{{kInput, 0, 0, {}, VT::kNumeric},
                               {kLiteral, 0, 0, {}, VT::kNumeric},
                               {kBinary, 0, 1, Op::kGreaterThan, VT::kInt64}}};
@@ -9747,6 +9796,451 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
             1U);
   EXPECT_EQ(don, 0U);
   EXPECT_EQ(dov, 1);
+}
+
+TEST(JitTest, B3ExplicitMaskSsaDominanceAndDagSharing) {
+  using enum LambScalar::Kind;
+  using Inst = LambScalar::Inst;
+  using MaskOp = LambScalar::MaskOp;
+  using Op = BinaryOperation;
+  using UO = UnaryOperation;
+  using VT = ValueType;
+  using Fn = ScalarFunctionId;
+
+  // 3-level mask tree:
+  //   0: in0 (i64)                    m=0
+  //   1: is_true(0)                   m=0
+  //   2: mask kIsTrue(1)   -> m=3     m=0
+  //   3: mask kIsNotTrue(1)-> m=4     m=0
+  //   4: in1 (i64)                    m=0
+  //   5: mask kIsNull(4)   -> m=6     m=3
+  //   6: lit0 (10)                    m=6
+  //   7: lit1 (20)                    m=0
+  //   8: lit2 (30)                    m=0
+  //   9: add(7, 8)                    m=0 (hoistable despite HasShortCircuit)
+  //  10: coalesce(4, 6)               m=3
+  //  11: lit3 (0)                     m=4
+  //  12: div(9, 11) -> f64            m=4 (NOT hoistable: guarded by m=4)
+  //  13: select(1, 10, 12) -> f64     m=0
+  const LambScalar tree{{{kInput, 0},
+                         {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},
+                         Inst::MakeMask(MaskOp::kIsTrue, 1),
+                         Inst::MakeMask(MaskOp::kIsNotTrue, 1),
+                         {kInput, 1},
+                         Inst::MakeMask(MaskOp::kIsNull, 4),
+                         {kLiteral, 0},
+                         {kLiteral, 1},
+                         {kLiteral, 2},
+                         {kBinary, 7, 8, Op::kAdd},
+                         {kCoalesce, 4, 6},
+                         {kLiteral, 3},
+                         {kBinary, 9, 11, Op::kDivide, VT::kDouble},
+                         {kSelect, 1, 0, {}, VT::kDouble}},
+                        {},
+                        {0, 0, 0, 0, 0, 3, 6, 0, 0, 0, 3, 4, 4, 0},
+                        {10, 12}};
+  ASSERT_TRUE(tree.Valid());
+  EXPECT_TRUE(tree.HasShortCircuit());
+  const auto meta = tree.Analyze();
+  ASSERT_EQ(meta.size(), tree.code.size());
+  EXPECT_TRUE(LambScalar::MaskDominates(meta, 0, 6));
+  EXPECT_TRUE(LambScalar::MaskDominates(meta, 3, 6));
+  EXPECT_TRUE(LambScalar::MaskDominates(meta, 6, 6));
+  EXPECT_FALSE(LambScalar::MaskDominates(meta, 6, 3));
+  EXPECT_FALSE(LambScalar::MaskDominates(meta, 3, 4));
+  EXPECT_FALSE(LambScalar::MaskDominates(meta, 4, 6));
+  // Root-mask lit1 + lit2 is hoisted; m=4-guarded div(9, 11) is not.
+  const auto inv = tree.InvariantMask();
+  ASSERT_GE(inv.size(), 10U);
+  EXPECT_EQ(inv[7], 1U);
+  EXPECT_EQ(inv[8], 1U);
+  EXPECT_EQ(inv[9], 1U);
+  EXPECT_EQ(inv[6], 0U);
+  if (inv.size() > 12) EXPECT_EQ(inv[12], 0U);
+
+  // Dominance & structural rejections.
+  {
+    auto bad = tree;
+    bad.extra_operands = {12, 10};  // then-def used in else and vice versa
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.masks[10] = 6;  // kIsNull-masked def used directly in kSelect then
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.masks.pop_back();  // masks.size() != code.size()
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.masks[4] = 6;  // forward mask_id
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.masks.back() = 3;  // root with non-root mask
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.code[2].lhs = 0;  // non-predicate operand to kIsTrue
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.code[2].op = static_cast<Op>(LambScalar::kMaskOpCount);
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    auto bad = tree;
+    bad.code.back().rhs = 1;  // extra_operands OOB for kSelect
+    EXPECT_FALSE(bad.Valid());
+  }
+  {
+    // kMask used as value operand or as root.
+    const LambScalar mask_root{{{kInput, 0}, Inst::MakeMask(MaskOp::kOnOk, 0)}};
+    EXPECT_FALSE(mask_root.Valid());
+    const LambScalar mask_val{{{kInput, 0},
+                               Inst::MakeMask(MaskOp::kOnOk, 0),
+                               {kUnary, 1, 0, {}, VT::kInt64, UO::kIsNull}}};
+    EXPECT_FALSE(mask_val.Valid());
+    const LambScalar non_pred_and{
+        {{kInput, 0},
+         Inst::MakeMask(MaskOp::kAndRight, 0),
+         {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull}}};
+    EXPECT_FALSE(non_pred_and.Valid());
+  }
+  {
+    // Ternary kCallBuiltin with reversed operand order (arg2 < arg1 < arg0),
+    // OOB extra_operands, and invalid kOnOk referencing a non-earlier arg.
+    const LambScalar rev_substr{
+        {{kLiteral, 0},
+         {kLiteral, 1},
+         {kInput, 0, 0, {}, VT::kVarChar},
+         {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kSubstr, 3}},
+        {},
+        {},
+        {1, 0}};
+    EXPECT_TRUE(rev_substr.Valid());
+    auto oob = rev_substr;
+    oob.code.back().rhs = 1;
+    EXPECT_FALSE(oob.Valid());
+
+    const LambScalar bad_on_ok{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kInput, 1},
+         {kInput, 2},
+         Inst::MakeMask(MaskOp::kOnOk, 2),
+         {kBinary, 1, 1, Op::kAdd},
+         {kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, Fn::kSubstr, 3}},
+        {},
+        {0, 0, 0, 0, 4, 0},
+        {4, 2}};  // arg1 guarded by kOnOk(arg2) instead of arg0
+    EXPECT_FALSE(bad_on_ok.Valid());
+  }
+  {
+    // Shared slice literal consumed by both kByteLength and kSelect must set
+    // NeedsSliceDesc() == true.
+    const LambScalar shared_lit{
+        {{kLiteral, 0, 0, {}, VT::kVarChar},
+         {kInput, 0},
+         {kUnary, 1, 0, {}, VT::kInt64, UO::kIsTrue},
+         {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
+         {kNull, 0, 0, {}, VT::kVarChar},
+         {kSelect, 2, 0, {}, VT::kVarChar}},
+        {3, 5},
+        {},
+        {0, 4}};
+    ASSERT_TRUE(shared_lit.Valid());
+    EXPECT_TRUE(shared_lit.MaterializeLiteral(0));
+    EXPECT_TRUE(shared_lit.Analyze()[0].NeedsSliceDesc());
+  }
+
+  // Shared probe across OR (replaces kInProbe) and multi-root DAG containing
+  // kSelect / kCoalesce / kIfError / kAnd.
+  const LambScalar shared_or{
+      {{kInput, 0},
+       {kLiteral, 0},
+       {kBinary, 0, 1, Op::kAdd},     // 2: shared probe x + 1
+       {kLiteral, 1},                 // 3: 5
+       {kBinary, 2, 3, Op::kEquals},  // 4: probe == 5
+       Inst::MakeMask(MaskOp::kOrRight, 4),
+       {kLiteral, 2},                 // 6: 9
+       {kBinary, 2, 6, Op::kEquals},  // 7: probe == 9 (reuses 2!)
+       {kBinary, 4, 7, Op::kOr}},
+      {},
+      {0, 0, 0, 0, 0, 0, 6, 6, 0}};
+  ASSERT_TRUE(shared_or.Valid());
+
+  const LambScalar multi_sc{
+      {{kInput, 0},                                  // 0: x
+       {kInput, 1},                                  // 1: y (nullable)
+       {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},  // 2: p
+       {kLiteral, 0},                                // 3: 100
+       {kSelect, 2, 0},    // 4: p ? 100 : 100 (shared arm)
+       {kCoalesce, 1, 3},  // 5: coalesce(y, 100)
+       {kBinary, 3, 0, Op::kDivide, VT::kDouble},  // 6: 100 / x
+       {kIfError, 6, 3, {}, VT::kDouble},          // 7: iferror(100/x, 100)
+       {kUnary, 1, 0, {}, VT::kInt64, UO::kIsNotNull},
+       {kBinary, 2, 8, Op::kAnd}},  // 9: p AND y IS NOT NULL
+      {4, 5, 7, 9},
+      {},
+      {3, 3}};
+  ASSERT_TRUE(multi_sc.Valid());
+
+  if (!JitInt64Kernels::Available()) return;
+
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  for (const auto tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    const ScopedTier force(tier);
+
+    // 3-level tree execution (row 0: cond=1, y=NULL -> 10.0; row 1: cond=1,
+    // y=7 -> 7.0; row 2: cond=0 -> 50/0 error).
+    {
+      auto tk = JitInt64Kernels::CompileStage(tree);
+      ASSERT_TRUE(tk);
+      const int64_t c[] = {1, 1, 0};
+      const int64_t y[] = {0, 7, 0};
+      const uint64_t yn = 1ULL;
+      const LambScalar::Input ins[] = {{c, nullptr}, {y, &yn}};
+      const int64_t lits[] = {10, 20, 30, 0};
+      int64_t out[3]{};
+      uint8_t nulls[3]{};
+      ASSERT_EQ(tk->RunStage(ins, lits, nullptr, 2, out, nulls), 2U);
+      EXPECT_EQ(std::bit_cast<double>(out[0]), 10.0);
+      EXPECT_EQ(std::bit_cast<double>(out[1]), 7.0);
+      EXPECT_EQ(nulls[0], 0U);
+      EXPECT_EQ(nulls[1], 0U);
+      const uint32_t r2 = 2;
+      EXPECT_EQ(tk->RunStage(ins, lits, &r2, 1, out, nulls), UINT64_MAX);
+    }
+
+    // Shared probe across OR.
+    {
+      auto ok = JitInt64Kernels::CompileStage(shared_or);
+      ASSERT_TRUE(ok);
+      const int64_t xs[] = {4, 8, 3};
+      const LambScalar::Input in{xs, nullptr};
+      const int64_t lits[] = {1, 5, 9};
+      int64_t out[3]{};
+      uint8_t nulls[3]{};
+      ASSERT_EQ(ok->RunStage(&in, lits, nullptr, 3, out, nulls), 3U);
+      EXPECT_EQ(out[0], 1);
+      EXPECT_EQ(out[1], 1);
+      EXPECT_EQ(out[2], 0);
+    }
+
+    // Reversed-operand ternary SUBSTR("abcdef", 2, 3) == "bcd".
+    {
+      const LambScalar rev_substr{
+          {{kLiteral, 0},
+           {kLiteral, 1},
+           {kInput, 0, 0, {}, VT::kVarChar},
+           {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kSubstr, 3}},
+          {},
+          {},
+          {1, 0}};
+      auto sk = JitInt64Kernels::CompileStage(rev_substr);
+      ASSERT_TRUE(sk);
+      const StringSlice s = StringSlice::MakeInline("abcdef");
+      const LambScalar::Input in{&s, nullptr};
+      const int64_t lits[] = {3, 2};  // len=3 (id 0), pos=2 (id 1)
+      LambStageArena arena;
+      int64_t out{};
+      uint8_t null_out{};
+      ASSERT_EQ(sk->RunStage(&in, lits, nullptr, 1, &out, &null_out, nullptr,
+                             nullptr, nullptr, &arena),
+                1U);
+      EXPECT_EQ(null_out, 0U);
+      EXPECT_EQ(std::bit_cast<const StringSlice*>(out)->View(), "bcd");
+    }
+
+    // Multi-root short-circuit DAG.
+    {
+      auto mk = JitInt64Kernels::CompileStage(multi_sc);
+      ASSERT_TRUE(mk);
+      const int64_t xs[] = {0, 1};
+      const int64_t ys[] = {0, 42};
+      const uint64_t yn = 1ULL;
+      const LambScalar::Input ins[] = {{xs, nullptr}, {ys, &yn}};
+      const int64_t lit = 100;
+      int64_t ov[4][2]{};
+      uint8_t on[4][2]{};
+      const LambScalar::Output outs[] = {{ins, &lit, ov[0], on[0]},
+                                         {ins, &lit, ov[1], on[1]},
+                                         {ins, &lit, ov[2], on[2]},
+                                         {ins, &lit, ov[3], on[3]}};
+      ASSERT_EQ(mk->RunStage(outs, nullptr, 2), 2U);
+      EXPECT_EQ(ov[0][0], 100);
+      EXPECT_EQ(ov[1][0], 100);
+      EXPECT_EQ(ov[1][1], 42);
+      EXPECT_EQ(std::bit_cast<double>(ov[2][0]), 100.0);
+      EXPECT_EQ(std::bit_cast<double>(ov[2][1]), 100.0);
+      EXPECT_EQ(ov[3][0], 0);
+      EXPECT_EQ(ov[3][1], 1);
+    }
+
+    // 1-byte arena grant proves kMask-guarded UPPER(s) is NOT invoked when its
+    // mask is inactive across all 7 MaskOps (and OOMs when active).
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1));
+    const StringSlice s = StringSlice::MakeInline("hello");
+    auto check_guarded = [&](const LambScalar& prog,
+                             const LambScalar::Input* ins, const int64_t* lits,
+                             bool expect_ok) {
+      ASSERT_TRUE(prog.Valid());
+      auto k = JitInt64Kernels::CompileStage(prog);
+      ASSERT_TRUE(k);
+      LambStageArena arena(&grant);
+      int64_t out{};
+      uint8_t null_out{};
+      const uint64_t rc = k->RunStage(ins, lits, nullptr, 1, &out, &null_out,
+                                      nullptr, nullptr, nullptr, &arena);
+      if (expect_ok) {
+        EXPECT_EQ(rc, 1U);
+        EXPECT_SUCCESS(arena.GetStatus());
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+      } else {
+        EXPECT_EQ(rc, UINT64_MAX);
+        EXPECT_EQ(arena.GetStatus().GetCode(),
+                  StatusCode::kMemoryLimitExceeded);
+      }
+      arena.Reset();
+    };
+    const int64_t zero = 0, one = 1;
+    const uint64_t bit0 = 1ULL;
+    // kIsTrue / kIsNotTrue
+    for (bool is_true_arm : {true, false}) {
+      const auto mop = is_true_arm ? MaskOp::kIsTrue : MaskOp::kIsNotTrue;
+      const LambScalar p{
+          {{kInput, 0},
+           {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},
+           {kInput, 1, 0, {}, VT::kVarChar},
+           Inst::MakeMask(mop, 1),
+           {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
+           {kCallBuiltin, 4, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
+           {kLiteral, 0},
+           {kSelect, 1, 0}},
+          {},
+          {0, 0, 0, 0, 4, 4, 0, 0},
+          is_true_arm ? std::vector<uint32_t>{5, 6}
+                      : std::vector<uint32_t>{6, 5}};
+      const int64_t skip_flag = is_true_arm ? 0 : 1;
+      const int64_t run_flag = is_true_arm ? 1 : 0;
+      const LambScalar::Input skip_in[] = {{&skip_flag, nullptr},
+                                           {&s, nullptr}};
+      const LambScalar::Input run_in[] = {{&run_flag, nullptr}, {&s, nullptr}};
+      check_guarded(p, skip_in, &zero, true);
+      check_guarded(p, run_in, &zero, false);
+    }
+    // kIsNull (COALESCE)
+    {
+      const LambScalar p{
+          {{kInput, 0},
+           {kInput, 1, 0, {}, VT::kVarChar},
+           Inst::MakeMask(MaskOp::kIsNull, 0),
+           {kCallBuiltin, 1, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
+           {kCallBuiltin, 3, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
+           {kCoalesce, 0, 4}},
+          {},
+          {0, 0, 0, 3, 3, 0}};
+      const LambScalar::Input skip_in[] = {{&one, nullptr}, {&s, nullptr}};
+      const LambScalar::Input run_in[] = {{&one, &bit0}, {&s, nullptr}};
+      check_guarded(p, skip_in, nullptr, true);
+      check_guarded(p, run_in, nullptr, false);
+    }
+    // kAndRight / kOrRight
+    for (auto bop : {Op::kAnd, Op::kOr}) {
+      const auto mop = bop == Op::kAnd ? MaskOp::kAndRight : MaskOp::kOrRight;
+      const LambScalar p{
+          {{kInput, 0},
+           {kUnary, 0, 0, {}, VT::kInt64, UO::kIsTrue},
+           {kInput, 1, 0, {}, VT::kVarChar},
+           Inst::MakeMask(mop, 1),
+           {kCallBuiltin, 2, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
+           {kUnary, 4, 0, {}, VT::kInt64, UO::kIsNotNull},
+           {kBinary, 1, 5, bop}},
+          {},
+          {0, 0, 0, 0, 4, 4, 0}};
+      const int64_t skip_flag = bop == Op::kAnd ? 0 : 1;
+      const int64_t run_flag = bop == Op::kAnd ? 1 : 0;
+      const LambScalar::Input skip_in[] = {{&skip_flag, nullptr},
+                                           {&s, nullptr}};
+      const LambScalar::Input run_in[] = {{&run_flag, nullptr}, {&s, nullptr}};
+      check_guarded(p, skip_in, nullptr, true);
+      check_guarded(p, run_in, nullptr, false);
+    }
+    // kOnError (IFERROR)
+    {
+      const LambScalar p{
+          {{kLiteral, 0},
+           {kInput, 0},
+           {kBinary, 0, 1, Op::kDivide, VT::kDouble},
+           {kInput, 1, 0, {}, VT::kVarChar},
+           Inst::MakeMask(MaskOp::kOnError, 2),
+           {kCallBuiltin, 3, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
+           {kCallBuiltin, 5, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
+           {kIfError, 2, 6, {}, VT::kDouble}},
+          {},
+          {0, 0, 0, 0, 0, 5, 5, 0}};
+      const LambScalar::Input skip_in[] = {{&one, nullptr}, {&s, nullptr}};
+      const LambScalar::Input run_in[] = {{&zero, nullptr}, {&s, nullptr}};
+      check_guarded(p, skip_in, &one, true);
+      check_guarded(p, run_in, &one, false);
+    }
+    // kOnOk (strict RHS inside ISERROR: failing LHS skips UPPER on RHS)
+    {
+      const LambScalar p{
+          {{kLiteral, 0},
+           {kInput, 0},
+           {kBinary, 0, 1, Op::kDivide, VT::kDouble},
+           {kInput, 1, 0, {}, VT::kVarChar},
+           Inst::MakeMask(MaskOp::kOnOk, 2),
+           {kCallBuiltin, 3, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
+           {kCallBuiltin, 5, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1},
+           {kBinary, 2, 6, Op::kAdd, VT::kDouble},
+           {kIsError, 7}},
+          {},
+          {0, 0, 0, 0, 0, 5, 5, 0, 0}};
+      const LambScalar::Input skip_in[] = {{&zero, nullptr}, {&s, nullptr}};
+      const LambScalar::Input run_in[] = {{&one, nullptr}, {&s, nullptr}};
+      check_guarded(p, skip_in, &one, true);
+      check_guarded(p, run_in, &one, false);
+    }
+    // Multi-root {10 / 0, BYTE_LENGTH(UPPER(s))} must NOT shadow the earlier
+    // uncaught SQL error with an arena OOM.
+    {
+      const LambScalar p{
+          {{kLiteral, 0},
+           {kInput, 0},
+           {kBinary, 0, 1, Op::kDivide, VT::kDouble},
+           {kInput, 1, 0, {}, VT::kVarChar},
+           {kCallBuiltin, 3, 0, {}, VT::kVarChar, {}, Fn::kUpper, 1},
+           {kCallBuiltin, 4, 0, {}, VT::kInt64, {}, Fn::kByteLength, 1}},
+          {2, 5}};
+      ASSERT_TRUE(p.Valid());
+      auto k = JitInt64Kernels::CompileStage(p);
+      ASSERT_TRUE(k);
+      LambStageArena arena(&grant);
+      const LambScalar::Input ins[] = {{&zero, nullptr}, {&s, nullptr}};
+      const int64_t ten = 10;
+      int64_t ov[2]{};
+      uint8_t on[2]{};
+      const LambScalar::Output outs[] = {{ins, &ten, &ov[0], &on[0]},
+                                         {ins, &ten, &ov[1], &on[1]}};
+      EXPECT_EQ(
+          k->RunStage(outs, nullptr, 1, nullptr, nullptr, nullptr, &arena),
+          UINT64_MAX);
+      EXPECT_SUCCESS(arena.GetStatus());
+      EXPECT_EQ(grant.UsedBytes(), 0U);
+      arena.Reset();
+    }
+  }
 }
 
 }  // namespace tinylamb

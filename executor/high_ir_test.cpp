@@ -966,10 +966,36 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
   EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{2, 3, 4, 5, 6, 7, 8, 3}));
   EXPECT_EQ(graph.code.size(), 9U);
   auto guarded = graph;
+  // Explicit-mask SSA permits kAnd/kOr in multi-root DAGs when both predicate
+  // operands dominate their use edge (kRootMask dominates both refinements).
   guarded.code[5].op = kAnd;
-  EXPECT_FALSE(guarded.Valid());
+  EXPECT_TRUE(guarded.Valid());
   guarded.code[5].op = kOr;
+  EXPECT_TRUE(guarded.Valid());
+  guarded.code[5].lhs = 2;
   EXPECT_FALSE(guarded.Valid());
+  // A right operand under the opposite refinement mask fails dominance.
+  auto masked = graph;
+  masked.masks.assign(masked.code.size(), LambScalar::kRootMask);
+  const auto m_id = static_cast<uint32_t>(masked.code.size());
+  masked.code.push_back(
+      LambScalar::Inst::MakeMask(LambScalar::MaskOp::kOrRight, 3));
+  masked.masks.push_back(LambScalar::kRootMask);
+  const auto rhs_id = static_cast<uint32_t>(masked.code.size());
+  masked.code.push_back({LambScalar::Kind::kUnary,
+                         2,
+                         0,
+                         {},
+                         ValueType::kInt64,
+                         UnaryOperation::kIsNull});
+  masked.masks.push_back(m_id + 1);
+  masked.code.push_back(
+      {LambScalar::Kind::kBinary, 3, rhs_id, kAnd, ValueType::kInt64});
+  masked.masks.push_back(LambScalar::kRootMask);
+  masked.outputs.push_back(static_cast<uint32_t>(masked.code.size() - 1));
+  EXPECT_FALSE(masked.Valid());
+  masked.code.back().op = kOr;
+  EXPECT_TRUE(masked.Valid());
   ProjectOp project(outputs, schema, {}, stage);
   DataChunk input(schema), bad(schema);
   input.Append(Row({Value(3), Value(2)}));
@@ -1284,8 +1310,9 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
     if (!source)
       EXPECT_EQ(links->sources.front(), (std::vector<uint32_t>{0, 0, 0}));
   };
-  check(conjunction, 6U);
-  check(negated, 6U);
+  // Explicit kMask at index 3 shifts b * b from index 5 to 6 (1-based 7).
+  check(conjunction, 7U);
+  check(negated, 7U);
   check(disjunction, 0U);
   check(recovered, 0U);
 
@@ -1595,18 +1622,25 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
     const auto& program = filter->predicate->program;
     ASSERT_TRUE(program.Valid());
     ASSERT_TRUE(program.IsPredicate());
-    ASSERT_EQ(program.code.size(), 13U);
-    EXPECT_EQ(program.code[11],
-              (LambScalar::Inst{LambScalar::Kind::kBinary, 5, 10, inner,
+    using MO = LambScalar::MaskOp;
+    ASSERT_EQ(program.code.size(), 15U);
+    EXPECT_EQ(program.code[3],
+              LambScalar::Inst::MakeMask(
+                  outer == kAnd ? MO::kAndRight : MO::kOrRight, 2));
+    EXPECT_EQ(program.code[7],
+              LambScalar::Inst::MakeMask(
+                  inner == kAnd ? MO::kAndRight : MO::kOrRight, 6));
+    EXPECT_EQ(program.code[13],
+              (LambScalar::Inst{LambScalar::Kind::kBinary, 6, 12, inner,
                                 ValueType::kInt64}));
-    EXPECT_EQ(program.code[12],
-              (LambScalar::Inst{LambScalar::Kind::kBinary, 2, 11, outer,
+    EXPECT_EQ(program.code[14],
+              (LambScalar::Inst{LambScalar::Kind::kBinary, 2, 13, outer,
                                 ValueType::kInt64}));
     auto invalid = program;
-    invalid.code[11].op = kAdd;
+    invalid.code[13].op = kAdd;
     EXPECT_FALSE(invalid.Valid());
     invalid = program;
-    invalid.code[5].op = kAdd;
+    invalid.code[6].op = kAdd;
     EXPECT_FALSE(invalid.Valid());
 
     DataChunk input(schema);
@@ -2132,12 +2166,15 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     EXPECT_EQ(item->program.code.back(),
               (LambScalar::Inst{LambScalar::Kind::kCallBuiltin,
                                 0,
-                                arity >= 2 ? 1U + nested : 0U,
+                                arity == 2 ? 1U + nested : 0U,
                                 {},
                                 result_type,
                                 {},
                                 direct,
                                 static_cast<uint8_t>(arity)}));
+    if (arity == 3) {
+      EXPECT_EQ(item->program.extra_operands, (std::vector<uint32_t>{1U, 2U}));
+    }
   } else if (expr->Type() == TypeTag::kUnaryExp) {
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kUnary);
   } else if (expr->Type() == TypeTag::kColumnValue) {
@@ -2161,6 +2198,10 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
   } else if (expr->Type() == TypeTag::kBinaryExp) {
     ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kBinary);
     ASSERT_EQ(item->program.code.back().op, expr->AsBinaryExpression().Op());
+  } else if (expr->Type() == TypeTag::kFunctionCallExp &&
+             expr->AsFunctionCallExpression().FuncId() ==
+                 ScalarFunctionId::kNullif) {
+    ASSERT_EQ(item->program.code.back().kind, LambScalar::Kind::kNullIf);
   } else {
     ASSERT_TRUE(item->program.HasShortCircuit());
   }
@@ -3343,9 +3384,15 @@ TEST(HighProgramTest, NestedRecoveryAndTernaryCallsUseDominatingMasks) {
       code, [](const auto& inst) { return inst.arity == 3; });
   ASSERT_NE(third, code.end());
   const auto id = static_cast<size_t>(third - code.begin());
-  EXPECT_EQ(meta[id - 1].guard, id);
-  EXPECT_EQ(meta[id - 1].mask, LambScalar::Mask::kAfterBoth);
-  EXPECT_EQ(meta[id - 1].scope, LambScalar::BindingScope::kRow);
+  const auto arg1 = item->program.CallArg(id, 1);
+  const auto arg2 = item->program.CallArg(id, 2);
+  ASSERT_NE(meta[arg2].mask_id, LambScalar::kRootMask);
+  const auto& guard_inst = code[meta[arg2].mask_id - 1];
+  EXPECT_EQ(guard_inst.kind, LambScalar::Kind::kMask);
+  EXPECT_EQ(guard_inst.GetMaskOp(), LambScalar::MaskOp::kOnOk);
+  EXPECT_EQ(guard_inst.lhs, arg1);
+  EXPECT_EQ(meta[arg2].value_scope, FreqScopeTag::kQuery);
+  EXPECT_EQ(meta[arg2].safe_scope, FreqScopeTag::kRow);
   CheckBuiltinStage(schema, input, expr, {0, 2, 1, 3}, {});
   if (!JitInt64Kernels::Available()) return;
   const auto kernel = JitInt64Kernels::CompileStage(item->program);
@@ -4111,13 +4158,17 @@ TEST(HighProgramTest, DynamicInStopsOnlyOnTrueAndChecksEmptyProbe) {
   CheckBuiltinStage(schema, input, next, {1, 5, 3}, {0, 2});
 
   auto& program = stage->program;
-  auto alias = std::ranges::find(program.code, LambScalar::Kind::kInProbe,
-                                 &LambScalar::Inst::kind);
-  ASSERT_NE(alias, program.code.end());
-  const auto& first = program.code[program.code.back().lhs];
-  ASSERT_EQ(alias->lhs, first.lhs);
-  alias->lhs = first.rhs;  // Same type, but this is a candidate, not the probe.
-  EXPECT_FALSE(program.Valid());
+  const auto& or_inst = program.code.back();
+  ASSERT_EQ(or_inst.op, BinaryOperation::kOr);
+  const auto& first = program.code[or_inst.lhs];
+  const auto& second = program.code[or_inst.rhs];
+  // Dynamic IN shares the dominating probe SSA ID directly under kOrRight.
+  EXPECT_EQ(second.lhs, first.lhs);
+  const uint32_t rhs_mask = program.MaskOf(or_inst.rhs);
+  ASSERT_NE(rhs_mask, LambScalar::kRootMask);
+  EXPECT_EQ(program.code[rhs_mask - 1].GetMaskOp(),
+            LambScalar::MaskOp::kOrRight);
+  EXPECT_EQ(program.code[rhs_mask - 1].lhs, or_inst.lhs);
 }
 
 TEST(HighProgramTest, DynamicStringInKeepsProbeAcrossNullableCandidates) {
@@ -5467,7 +5518,7 @@ TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
                     {kLiteral, 1},
                     {kCallBuiltin,
                      1,
-                     2,
+                     0,
                      {},
                      ValueType::kVarChar,
                      {},
@@ -5475,20 +5526,24 @@ TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
                      3}}};
   graph.outputs = {3, 3};
   EXPECT_FALSE(graph.Valid());
-  graph.third_operands = {UINT32_MAX, UINT32_MAX, UINT32_MAX, 0};
+  graph.extra_operands = {2, 0};
   ASSERT_TRUE(graph.Valid());
   const auto meta = graph.Analyze();
-  EXPECT_EQ(meta.back().scope, LambScalar::BindingScope::kRow);
-  EXPECT_EQ(meta[2].scope, LambScalar::BindingScope::kQuery);
+  EXPECT_EQ(meta.back().value_scope, FreqScopeTag::kRow);
+  EXPECT_EQ(meta[2].value_scope, FreqScopeTag::kQuery);
 
-  for (uint32_t invalid : {1U, 2U, 3U, UINT32_MAX}) {
+  for (uint32_t invalid : {1U, 3U, UINT32_MAX}) {
     auto broken = graph;
-    broken.third_operands[3] = invalid;
+    broken.extra_operands[1] = invalid;
     EXPECT_FALSE(broken.Valid());
   }
-  graph.third_operands[0] = 0;
-  EXPECT_FALSE(graph.Valid());
-  graph.third_operands.pop_back();
+  // Replacing arg2 with 2 leaves kInput 0 unreachable in a multi-root DAG.
+  {
+    auto broken = graph;
+    broken.extra_operands[1] = 2U;
+    EXPECT_FALSE(broken.Valid());
+  }
+  graph.extra_operands.pop_back();
   EXPECT_FALSE(graph.Valid());
 }
 
@@ -5604,19 +5659,28 @@ TEST(HighProgramTest, TernaryCallValidatesLastOperandAndKeysItsArity) {
   invalid.code.back().rhs = 2;
   EXPECT_FALSE(invalid.Valid());
   invalid = program;
+  invalid.extra_operands[1] = 3;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = program;
+  invalid.extra_operands[1] = 0;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = program;
   invalid.code[1].arity = 3;
   EXPECT_FALSE(invalid.Valid());
   invalid = program;
   invalid.code.back().builtin = ScalarFunctionId::kRepeat;
   EXPECT_FALSE(invalid.Valid());
 
-  // Without short circuit, an unused input in the DAG is legal. Only the
-  // arity distinguishes these two otherwise identical kernel keys.
+  // Without short circuit, an unused input in the DAG is legal. Place the
+  // ternary args at extra_operands[1..2] with rhs = 1 so only the arity
+  // distinguishes these two otherwise identical kernel keys.
   DataChunk input(schema);
   input.Append(Row({Value("abcd"), Value(2), Value(1)}));
   for (bool third : {true, false}) {
     LambProjectionStage::Bound bound{};
     bound.stage = *item;
+    bound.stage.program.extra_operands = {0, 1, 2};
+    bound.stage.program.code.back().rhs = 1;
     bound.stage.program.code.back().arity = third ? 3 : 2;
     ASSERT_TRUE(bound.stage.program.Valid());
     if (JitInt64Kernels::Available()) {

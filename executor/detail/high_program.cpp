@@ -83,6 +83,71 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   if (!expression) return {};
   Item item{output.value_or(0)};
   auto& code = item.program.code;
+  auto& masks = item.program.masks;
+  auto& extra = item.program.extra_operands;
+  uint32_t cur_mask = LambScalar::kRootMask;
+  std::vector<uint8_t> can_err;
+  auto push_at = [&](LambScalar::Inst inst, uint32_t m) -> uint32_t {
+    const auto id = static_cast<uint32_t>(code.size());
+    if (m != LambScalar::kRootMask && masks.empty())
+      masks.assign(code.size(), LambScalar::kRootMask);
+    if (!masks.empty()) masks.push_back(m);
+    code.push_back(inst);
+    bool err = false;
+    using enum LambScalar::Kind;
+    if (inst.kind == kIsError || inst.kind == kNullIfError ||
+        inst.kind == kMask) {
+      err = false;
+    } else if (inst.kind == kIfError) {
+      err = can_err[inst.lhs] && can_err[inst.rhs];
+    } else {
+      err = item.program.InstMayError(id);
+      if (!err) {
+        item.program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
+          err |= can_err[child] != 0;
+        });
+      }
+    }
+    can_err.push_back(err ? 1U : 0U);
+    return id;
+  };
+  auto push = [&](LambScalar::Inst inst) -> uint32_t {
+    return push_at(inst, cur_mask);
+  };
+  auto emit_mask = [&](LambScalar::MaskOp mop, uint32_t guard,
+                       uint32_t parent) -> uint32_t {
+    return push_at(LambScalar::Inst::MakeMask(mop, guard), parent) + 1U;
+  };
+  // Conservative pre-check: could lowering `e` emit an instruction that
+  // allocates in LambStageArena or reports a fatal/replay failure? Used to
+  // guard strict later operands with kOnOk only when an earlier operand can
+  // fail, keeping pure arithmetic DAGs free of redundant kMask nodes.
+  auto expr_may_have_fatal = [&](auto&& self, const Expression& e) -> bool {
+    if (!e) return false;
+    switch (e->Type()) {
+      case TypeTag::kColumnValue: {
+        auto slot = high_detail::ResolveColumnExprOffset(schema, e);
+        return slot && *slot < schema.ColumnCount() &&
+               schema.GetColumn(*slot).Type() == ValueType::kNumeric;
+      }
+      case TypeTag::kConstantValue:
+        return e->AsConstantValue().GetValue().type == ValueType::kNumeric;
+      case TypeTag::kFunctionCallExp:
+      case TypeTag::kCastExp:
+      case TypeTag::kInExp:
+      case TypeTag::kCaseExp:
+        return true;
+      case TypeTag::kUnaryExp:
+        return self(self, e->AsUnaryExpression().Child());
+      case TypeTag::kBinaryExp: {
+        const auto& b = e->AsBinaryExpression();
+        if (LambScalar::IsLike(b.Op())) return true;
+        return self(self, b.Left()) || self(self, b.Right());
+      }
+      default:
+        return true;
+    }
+  };
   LambLiteralFrame frame;
   auto& literals = frame.words;
   TextSlots text;
@@ -116,34 +181,34 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   auto condition = [&](auto&& emit, const Expression& test) {
     using enum LambScalar::Kind;
     if (null_literal(test)) {
-      if (code.size() >= UINT32_MAX) return false;
-      code.push_back({kNull});
+      if (code.size() >= UINT32_MAX - 1) return false;
+      push({kNull});
     } else if (!emit(emit, test)) {
       return false;
     }
     if (LambScalar::Predicate(code.back())) return true;
-    if (code.size() >= UINT32_MAX) return false;
+    if (code.size() >= UINT32_MAX - 1) return false;
     const auto root = static_cast<uint32_t>(code.size() - 1);
     const auto type = code.back().type;
     if (type == ValueType::kDate || type == ValueType::kTime ||
         LambScalar::SliceInput(type)) {
-      code.push_back(
+      push(
           {kUnary, root, 0, {}, ValueType::kInt64, UnaryOperation::kIsNotNull});
       return true;
     }
     if ((type != ValueType::kInt64 && type != ValueType::kDouble &&
          type != ValueType::kNumeric) ||
-        code.size() > UINT32_MAX - 2)
+        code.size() > UINT32_MAX - 3)
       return false;
     // NUMERIC compares exactly with integer zero. Floating inequality
     // accepts NaN and rejects both signs of zero.
-    code.push_back({kLiteral,
-                    static_cast<uint32_t>(literals.size()),
-                    0,
-                    {},
-                    type == ValueType::kDouble ? type : ValueType::kInt64});
+    push({kLiteral,
+          static_cast<uint32_t>(literals.size()),
+          0,
+          {},
+          type == ValueType::kDouble ? type : ValueType::kInt64});
     literals.push_back(0);
-    code.push_back({kBinary, root, root + 1, BinaryOperation::kNotEquals});
+    push({kBinary, root, root + 1, BinaryOperation::kNotEquals});
     return true;
   };
   // Arithmetic promotes an untyped NULL like INT64. Comparisons and
@@ -152,42 +217,53 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   auto binary = [&](auto&& emit, const Expression& left, BinaryOperation op,
                     const Expression& right, bool nullif) {
     using enum LambScalar::Kind;
+    using MO = LambScalar::MaskOp;
     const bool compare = LambScalar::IsComparisonPredicate(op);
     auto operand = [&](const Expression& e) {
-      if (code.size() >= UINT32_MAX) return false;
+      if (code.size() >= UINT32_MAX - 1) return false;
       const bool logical = LambScalar::IsLogical(op);
       if (null_literal(e))
-        code.push_back({kNull});
+        push({kNull});
       else if (!emit(emit, e))
         return false;
       // AND/OR check the left value before entering the right subtree.
       // Keep this failure inside any enclosing recovery region.
       if (logical && !LambScalar::Predicate(code.back())) {
-        if (code.size() >= UINT32_MAX || code.back().type != ValueType::kInt64)
+        if (code.size() >= UINT32_MAX - 1 ||
+            code.back().type != ValueType::kInt64)
           return false;
-        code.push_back(
-            {kCheckBool, static_cast<uint32_t>(code.size() - 1), 0, op});
+        push({kCheckBool, static_cast<uint32_t>(code.size() - 1), 0, op});
       }
-      return code.size() < UINT32_MAX && !collated(code.back()) &&
+      return code.size() < UINT32_MAX - 1 && !collated(code.back()) &&
              !(nullif && boolean(code.back()));
     };
+    const uint32_t outer_mask = cur_mask;
     if (!operand(left)) return false;
     const auto lhs = static_cast<uint32_t>(code.size() - 1);
+    if (LambScalar::IsLogical(op)) {
+      cur_mask =
+          emit_mask(op == BinaryOperation::kAnd ? MO::kAndRight : MO::kOrRight,
+                    lhs, outer_mask);
+    } else if (can_err[lhs] &&
+               expr_may_have_fatal(expr_may_have_fatal, right)) {
+      cur_mask = emit_mask(MO::kOnOk, lhs, outer_mask);
+    }
     if (!operand(right)) return false;
     const auto rhs = static_cast<uint32_t>(code.size() - 1);
+    cur_mask = outer_mask;
     if (compare && null_literal(left)) code[lhs].type = code[rhs].type;
     if (compare && null_literal(right)) code[rhs].type = code[lhs].type;
     const auto type =
         LambScalar::BinaryResult(op, code[lhs].type, code[rhs].type);
     if (!type) return false;
-    code.push_back({nullif ? kNullIf : kBinary, lhs, rhs, op,
-                    nullif ? code[lhs].type : *type});
+    push({nullif ? kNullIf : kBinary, lhs, rhs, op,
+          nullif ? code[lhs].type : *type});
     return true;
   };
   // Emit in SQL evaluation order. In particular, a NULL sibling cannot
   // suppress an earlier overflowing intermediate.
   auto emit = [&](auto&& self, const Expression& expr) -> bool {
-    if (!expr || code.size() >= UINT32_MAX) return false;
+    if (!expr || code.size() >= UINT32_MAX - 1) return false;
     if (expr->Type() == TypeTag::kColumnValue) {
       auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
       if (!slot || *slot >= schema.ColumnCount()) return false;
@@ -197,20 +273,20 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
            col.Type() != ValueType::kNumeric) ||
           col.IsUnsigned() || col.IsInterval() || col.IsVector())
         return false;
-      code.push_back({LambScalar::Kind::kInput,
-                      static_cast<uint32_t>(item.inputs.size()),
-                      0,
-                      {},
-                      col.Type()});
+      push({LambScalar::Kind::kInput,
+            static_cast<uint32_t>(item.inputs.size()),
+            0,
+            {},
+            col.Type()});
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
       if (literal.type == ValueType::kNumeric && !literal.IsNull()) {
-        code.push_back({LambScalar::Kind::kLiteral,
-                        static_cast<uint32_t>(literals.size()),
-                        0,
-                        {},
-                        literal.type});
+        push({LambScalar::Kind::kLiteral,
+              static_cast<uint32_t>(literals.size()),
+              0,
+              {},
+              literal.type});
         if (bound) decimals.emplace_back(literals.size(), literal.AsNumeric());
         literals.push_back(0);
         return true;
@@ -218,11 +294,11 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsInterval() && !literal.IsJson() && !literal.IsVector() &&
           !literal.Collation()) {
-        code.push_back({LambScalar::Kind::kLiteral,
-                        static_cast<uint32_t>(literals.size()),
-                        0,
-                        {},
-                        literal.type});
+        push({LambScalar::Kind::kLiteral,
+              static_cast<uint32_t>(literals.size()),
+              0,
+              {},
+              literal.type});
         if (bound)
           text.emplace_back(literals.size(), literal.value.varchar_value);
         literals.push_back(0);
@@ -231,31 +307,33 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (!LambScalar::FixedWidth(literal.type) || literal.IsUnsigned() ||
           literal.IsInterval() || literal.IsNull())
         return false;
-      code.push_back({LambScalar::Kind::kLiteral,
-                      static_cast<uint32_t>(literals.size()),
-                      0,
-                      {},
-                      literal.type});
+      push({LambScalar::Kind::kLiteral,
+            static_cast<uint32_t>(literals.size()),
+            0,
+            {},
+            literal.type});
       literals.push_back(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
     } else if (expr->Type() == TypeTag::kInExp) {
       using enum LambScalar::Kind;
+      using MO = LambScalar::MaskOp;
       const auto& in = expr->AsInExpression();
       const auto& set = in.CompiledSetPtr();
       if (InExpression::FastInDisabled()) return false;
+      const uint32_t outer_mask = cur_mask;
       const bool static_null = null_literal(in.child_);
       if (static_null)
-        code.push_back({kNull});
+        push({kNull});
       else if (!self(self, in.child_) || boolean(code.back()))
         return false;
-      if (code.size() >= UINT32_MAX) return false;
+      if (code.size() >= UINT32_MAX - 1) return false;
       uint32_t probe = static_cast<uint32_t>(code.size() - 1);
       const auto domain = code.back().type;
       if (set && set->ValidForSize(in.List().size()) &&
           domain == set->domain_type && code.back().kind != kLiteral) {
-        code.push_back({kInSet, probe, static_cast<uint32_t>(literals.size())});
+        push({kInSet, probe, static_cast<uint32_t>(literals.size())});
         if (bound) frame.sets.emplace_back(expr, &in);
         literals.push_back(std::bit_cast<int64_t>(&in));
         return true;
@@ -263,38 +341,42 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (collated(code.back())) return false;
       const auto original = probe;
       if (in.List().empty()) {
-        code.push_back({kEmptyIn, probe});
+        push({kEmptyIn, probe});
         return true;
       }
-      // Reuse the checked probe and the normal OR mask. A NULL probe
-      // still demands every candidate up to the first error.
+      // Reuse the dominating probe SSA ID directly under each kOrRight mask.
+      // A NULL probe still demands every candidate up to the first error.
       for (size_t i = 0; i < in.List().size(); ++i) {
-        if (code.size() > UINT32_MAX - 4) return false;
+        if (code.size() > UINT32_MAX - 5) return false;
         const auto previous = static_cast<uint32_t>(code.size() - 1);
+        uint32_t arm_mask = outer_mask;
         if (i) {
-          if (static_null)
-            code.push_back({kNull});
-          else
-            code.push_back({kInProbe, original, 0, {}, domain});
-          probe = previous + 1;
+          arm_mask = emit_mask(MO::kOrRight, previous, outer_mask);
+          cur_mask = arm_mask;
+          probe = static_null ? push({kNull}) : original;
         }
         const auto& candidate = in.List()[i];
+        if (!i && can_err[probe] &&
+            expr_may_have_fatal(expr_may_have_fatal, candidate)) {
+          cur_mask = emit_mask(MO::kOnOk, probe, arm_mask);
+        }
         if (null_literal(candidate))
-          code.push_back({kNull, 0, 0, {}, domain});
+          push({kNull, 0, 0, {}, domain});
         else if (!self(self, candidate) || boolean(code.back()) ||
                  collated(code.back()))
           return false;
+        cur_mask = arm_mask;
         // A syntactic NULL has no evaluation to share. Give each use its
         // candidate's type, even after leading NULLs in the list.
         if (static_null) code[probe].type = code.back().type;
-        if (code.size() > UINT32_MAX - 2 ||
+        if (code.size() > UINT32_MAX - 3 ||
             !LambScalar::BinaryResult(BinaryOperation::kEquals,
                                       code[probe].type, code.back().type))
           return false;
         const auto rhs = static_cast<uint32_t>(code.size() - 1);
-        code.push_back({kBinary, probe, rhs, BinaryOperation::kEquals});
-        if (i)
-          code.push_back({kBinary, previous, rhs + 1, BinaryOperation::kOr});
+        const auto eq = push({kBinary, probe, rhs, BinaryOperation::kEquals});
+        cur_mask = outer_mask;
+        if (i) push({kBinary, previous, eq, BinaryOperation::kOr});
       }
     } else if (expr->Type() == TypeTag::kCastExp) {
       using enum LambScalar::Kind;
@@ -317,12 +399,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (null_literal(cast.Child()) &&
           (predicate || numeric || target == "DATE" || target == "STRING" ||
            target == "VARCHAR" || target == "BYTES")) {
-        code.push_back({kNull, 0, 0, {}, type});
-        code.back().predicate_result = predicate;
+        LambScalar::Inst inst{kNull, 0, 0, {}, type};
+        inst.predicate_result = predicate;
+        push(inst);
         return true;
       }
       if ((!predicate && !numeric && target != "DATE") ||
-          !self(self, cast.Child()) || code.size() >= UINT32_MAX)
+          !self(self, cast.Child()) || code.size() >= UINT32_MAX - 1)
         return false;
       // Only the full-width targets above preserve the operand verbatim.
       // NUMERIC may still round or overflow at the requested precision.
@@ -333,26 +416,28 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       if (!LambScalar::CanCast(code.back().type, type, predicate,
                                source_predicate))
         return false;
-      code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,
-                      static_cast<uint32_t>(code.size() - 1),
-                      params,
-                      {},
-                      type});
-      code.back().predicate_result = predicate;
+      LambScalar::Inst inst{cast.ReturnNullOnError() ? kSafeCast : kCast,
+                            static_cast<uint32_t>(code.size() - 1),
+                            params,
+                            {},
+                            type};
+      inst.predicate_result = predicate;
+      push(inst);
     } else if (expr->Type() == TypeTag::kUnaryExp) {
       const auto& unary = expr->AsUnaryExpression();
       if (!self(self, unary.Child())) return false;
       const auto type = LambScalar::UnaryResult(unary.Op(), code.back().type);
       if (!type) return false;
-      code.push_back({LambScalar::Kind::kUnary,
-                      static_cast<uint32_t>(code.size() - 1),
-                      0,
-                      {},
-                      *type,
-                      unary.Op()});
+      push({LambScalar::Kind::kUnary,
+            static_cast<uint32_t>(code.size() - 1),
+            0,
+            {},
+            *type,
+            unary.Op()});
     } else if (expr->Type() == TypeTag::kCaseExp ||
                expr->Type() == TypeTag::kFunctionCallExp) {
       using enum LambScalar::Kind;
+      using MO = LambScalar::MaskOp;
       using F = ScalarFunctionId;
       const auto* call = expr->Type() == TypeTag::kFunctionCallExp
                              ? &expr->AsFunctionCallExpression()
@@ -367,8 +452,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                  binary(self, args[0], BinaryOperation::kEquals, args[1], true);
         const bool extrema =
             call->FuncId() == F::kGreatest || call->FuncId() == F::kLeast;
+        const uint32_t outer_mask = cur_mask;
         if (args.empty() || (!extrema && args.size() > 3) ||
-            !self(self, args.front()) || code.size() >= UINT32_MAX)
+            !self(self, args.front()) || code.size() >= UINT32_MAX - 1)
           return false;
         const auto child = static_cast<uint32_t>(code.size() - 1);
         if (call->FuncId() == F::kIserror ||
@@ -380,12 +466,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             return false;
           const bool test = call->FuncId() == F::kIserror;
           const bool returns_predicate = !test && predicate_arm();
-          code.push_back({test ? kIsError : kNullIfError,
-                          child,
-                          0,
-                          {},
-                          test ? ValueType::kInt64 : type});
-          code.back().predicate_result = returns_predicate;
+          LambScalar::Inst inst{test ? kIsError : kNullIfError,
+                                child,
+                                0,
+                                {},
+                                test ? ValueType::kInt64 : type};
+          inst.predicate_result = returns_predicate;
+          push(inst);
           return true;
         }
         if (boolean(code[child])) return false;
@@ -394,56 +481,86 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           // equal value. NULL results never skip a later argument.
           for (size_t i = 1; i < args.size(); ++i) {
             const auto left = static_cast<uint32_t>(code.size() - 1);
-            if (!self(self, args[i]) || code.size() >= UINT32_MAX ||
+            if (can_err[left] &&
+                expr_may_have_fatal(expr_may_have_fatal, args[i])) {
+              cur_mask = emit_mask(MO::kOnOk, left, outer_mask);
+            }
+            if (!self(self, args[i]) || code.size() >= UINT32_MAX - 1 ||
                 boolean(code.back()))
               return false;
+            cur_mask = outer_mask;
             const auto type = LambScalar::BuiltinResult(
                 call->FuncId(), code[left].type, code.back().type);
             if (!type) return false;
-            code.push_back({kCallBuiltin,
-                            left,
-                            static_cast<uint32_t>(code.size() - 1),
-                            {},
-                            *type,
-                            {},
-                            call->FuncId(),
-                            2});
+            push({kCallBuiltin,
+                  left,
+                  static_cast<uint32_t>(code.size() - 1),
+                  {},
+                  *type,
+                  {},
+                  call->FuncId(),
+                  2});
           }
           return true;
         }
         for (size_t i = 1; i < args.size(); ++i)
           if (IsRawDatePartTokenArg(call->FuncId(), i, args[i])) return false;
-        uint32_t rhs = 0;
+        uint32_t a1 = 0, a2 = 0, ok_arg0 = 0;
         std::optional<ValueType> second, third;
         if (args.size() >= 2) {
-          if (!self(self, args[1]) || code.size() >= UINT32_MAX ||
+          if (can_err[child] &&
+              expr_may_have_fatal(expr_may_have_fatal, args[1])) {
+            ok_arg0 = emit_mask(MO::kOnOk, child, outer_mask);
+            cur_mask = ok_arg0;
+          }
+          if (!self(self, args[1]) || code.size() >= UINT32_MAX - 1 ||
               boolean(code.back()))
             return false;
-          rhs = static_cast<uint32_t>(code.size() - 1);
-          second = code[rhs].type;
+          cur_mask = outer_mask;
+          a1 = static_cast<uint32_t>(code.size() - 1);
+          second = code[a1].type;
         }
         if (args.size() == 3) {
-          if (!self(self, args[2]) || code.size() >= UINT32_MAX ||
+          if (expr_may_have_fatal(expr_may_have_fatal, args[2])) {
+            uint32_t m = outer_mask;
+            if (can_err[child]) {
+              if (!ok_arg0) ok_arg0 = emit_mask(MO::kOnOk, child, outer_mask);
+              m = ok_arg0;
+            }
+            if (can_err[a1]) m = emit_mask(MO::kOnOk, a1, m);
+            cur_mask = m;
+          }
+          if (!self(self, args[2]) || code.size() >= UINT32_MAX - 1 ||
               boolean(code.back()))
             return false;
-          third = code.back().type;
+          cur_mask = outer_mask;
+          a2 = static_cast<uint32_t>(code.size() - 1);
+          third = code[a2].type;
         }
         const auto type = LambScalar::BuiltinResult(
             call->FuncId(), code[child].type, second, third);
         if (!type) return false;
-        code.push_back({kCallBuiltin,
-                        child,
-                        rhs,
-                        {},
-                        *type,
-                        {},
-                        call->FuncId(),
-                        static_cast<uint8_t>(args.size())});
+        uint32_t rhs = a1;
+        if (args.size() == 3) {
+          if (extra.size() > UINT32_MAX - 2) return false;
+          rhs = static_cast<uint32_t>(extra.size());
+          extra.push_back(a1);
+          extra.push_back(a2);
+        }
+        push({kCallBuiltin,
+              child,
+              rhs,
+              {},
+              *type,
+              {},
+              call->FuncId(),
+              static_cast<uint8_t>(args.size())});
         return true;
       }
       // Fold multi-arm expressions from the right, keeping source evaluation
       // order without recursively constructing an auxiliary expression tree.
       const auto start = code.size();
+      const uint32_t outer_mask = cur_mask;
       ValueType type = ValueType::kNull;
       // The result type depends on all arms, even those not selected.
       // Keep any conversion inside its arm, after checked arithmetic.
@@ -455,9 +572,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       }
       bool mixed = false, predicate = false;
       auto arm = [&](const Expression& e) {
-        if (code.size() >= UINT32_MAX) return false;
+        if (code.size() >= UINT32_MAX - 1) return false;
         if (!e || null_literal(e)) {
-          code.push_back({kNull, 0, 0, {}, ValueType::kNull});
+          push({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
         if (!self(self, e)) return false;
@@ -468,13 +585,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
              code.back().type == ValueType::kInt64) ||
             (target == TypeTag::kDouble &&
              code.back().type == ValueType::kNumeric)) {
-          if (code.size() >= UINT32_MAX) return false;
+          if (code.size() >= UINT32_MAX - 1) return false;
           const bool decimal = target == TypeTag::kNumeric;
-          code.push_back({decimal ? kPromoteNumeric : kCast,
-                          static_cast<uint32_t>(code.size() - 1),
-                          0,
-                          {},
-                          decimal ? ValueType::kNumeric : ValueType::kDouble});
+          push({decimal ? kPromoteNumeric : kCast,
+                static_cast<uint32_t>(code.size() - 1),
+                0,
+                {},
+                decimal ? ValueType::kNumeric : ValueType::kDouble});
         }
         const auto& value = code.back();
         if (type == ValueType::kNull) type = value.type;
@@ -485,12 +602,22 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return true;
       };
       auto last = [&] { return static_cast<uint32_t>(code.size() - 1); };
-      std::vector<LambScalar::Inst> merges;
+      struct PendingMerge {
+        LambScalar::Kind kind;
+        uint32_t lhs;
+        uint32_t then_id;
+        uint32_t mask;
+      };
+      std::vector<PendingMerge> merges;
       auto when = [&](const Expression& test, const Expression& value) {
-        if (!condition(self, test)) return false;
-        const auto predicate = last();
-        if (!arm(value)) return false;
-        merges.push_back({kSelect, predicate, last()});
+        const uint32_t cond_mask = cur_mask;
+        if (!condition(self, test) || code.size() >= UINT32_MAX - 2)
+          return false;
+        const auto pred = last();
+        cur_mask = emit_mask(MO::kIsTrue, pred, cond_mask);
+        if (!arm(value) || code.size() >= UINT32_MAX - 2) return false;
+        merges.push_back({kSelect, pred, last(), cond_mask});
+        cur_mask = emit_mask(MO::kIsNotTrue, pred, cond_mask);
         return true;
       };
       if (!call) {
@@ -509,14 +636,20 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
               (call->FuncId() != F::kCoalesce && args.size() != 2))
             return false;
           for (size_t i = 0; i + 1 < args.size(); ++i) {
-            if (!arm(args[i])) return false;
-            merges.push_back({if_error ? kIfError : kCoalesce, last()});
+            const uint32_t arm_mask = cur_mask;
+            if (!arm(args[i]) || code.size() >= UINT32_MAX - 2) return false;
+            const auto lhs_id = last();
+            merges.push_back(
+                {if_error ? kIfError : kCoalesce, lhs_id, 0, arm_mask});
+            cur_mask = emit_mask(if_error ? MO::kOnError : MO::kIsNull, lhs_id,
+                                 arm_mask);
           }
         } else if (args.size() != 3 || !when(args[0], args[1]))
           return false;
         if (!arm(args.back())) return false;
       }
-      if (type == ValueType::kNull || merges.size() > UINT32_MAX - code.size())
+      cur_mask = outer_mask;
+      if (type == ValueType::kNull || merges.size() >= UINT32_MAX - code.size())
         return false;
       if ((coalesce && target == TypeTag::kInvalid) ||
           (mixed && target != TypeTag::kDouble))
@@ -526,14 +659,21 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       for (auto it = merges.rbegin(); it != merges.rend(); ++it) {
         // A right-folded suffix can still be all INT64. Promote only at
         // the join with a DOUBLE arm, after checked integer evaluation.
-        const auto arm_id = it->kind == kSelect ? it->rhs : it->lhs;
+        const auto arm_id = it->kind == kSelect ? it->then_id : it->lhs;
+        const auto else_id = last();
         const auto result =
-            LambScalar::BranchResult(code[arm_id].type, code.back().type);
+            LambScalar::BranchResult(code[arm_id].type, code[else_id].type);
         if (!result) return false;
-        it->type = *result;
-        it->predicate_result = predicate;
-        if (coalesce || if_error) it->rhs = last();
-        code.push_back(*it);
+        uint32_t rhs = else_id;
+        if (it->kind == kSelect) {
+          if (extra.size() > UINT32_MAX - 2) return false;
+          rhs = static_cast<uint32_t>(extra.size());
+          extra.push_back(it->then_id);
+          extra.push_back(else_id);
+        }
+        LambScalar::Inst inst{it->kind, it->lhs, rhs, {}, *result};
+        inst.predicate_result = predicate;
+        push_at(inst, it->mask);
       }
     } else {
       if (expr->Type() != TypeTag::kBinaryExp) return false;
@@ -564,18 +704,30 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   program.outputs.reserve(items.size());
   TextSlots text;
   DecimalSlots decimals;
-  // First-use order preserves the evaluation point of each eager operation.
+  // First-use order preserves the evaluation point of each operation.
   // Never commute operands, even for nominally commutative operations.
-  std::map<std::pair<LambScalar::Inst, uint32_t>, uint32_t> definitions;
-  std::map<std::pair<size_t, bool>, uint32_t> columns;
+  using DefKey = std::tuple<LambScalar::Inst, uint32_t, uint32_t, uint32_t>;
+  std::map<DefKey, uint32_t> definitions;
+  std::map<std::pair<size_t, bool>, std::pair<uint32_t, ValueType>> col_slots;
+  std::map<std::tuple<size_t, bool, uint32_t>, uint32_t> col_defs;
   std::vector<uint32_t> ids;
+  auto append_inst = [&](const LambScalar::Inst& inst, uint32_t m) -> bool {
+    if (program.code.size() >= UINT32_MAX - 1) return false;
+    if (m != LambScalar::kRootMask && program.masks.empty())
+      program.masks.assign(program.code.size(), LambScalar::kRootMask);
+    if (!program.masks.empty()) program.masks.push_back(m);
+    program.code.push_back(inst);
+    return true;
+  };
   for (const auto* item : items) {
-    if (!item || !item->literals.sets.empty()) return {};
+    if (!item) return {};
     const auto& stage = item->stage;
     if (stage.guard != LambInputGuard{} || !stage.program.outputs.empty() ||
         !stage.program.Valid() ||
         stage.inputs.size() != stage.program.num_inputs)
       return {};
+    for (const auto& set : item->literals.sets)
+      merged.literals.sets.push_back(set);
     const auto& frame = item->literals.words;
     const size_t slots = stage.program.num_frame_slots;
     if (slots > frame.size()) return {};
@@ -585,21 +737,37 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
     std::vector<std::pair<size_t, size_t>> body_spans;
     ids.clear();
     ids.reserve(stage.program.code.size());
-    for (auto inst : stage.program.code) {
+    for (size_t src_id = 0; src_id < stage.program.code.size(); ++src_id) {
+      auto inst = stage.program.code[src_id];
       using enum LambScalar::Kind;
-      if (!LambScalar::DagValue(inst)) return {};
-      uint32_t third = UINT32_MAX;
+      const uint32_t src_m = stage.program.MaskOf(src_id);
+      uint32_t dst_m = src_m == LambScalar::kRootMask ? LambScalar::kRootMask
+                                                      : ids[src_m - 1] + 1U;
       if (inst.kind == kInput) {
         const auto column = stage.inputs[inst.lhs];
-        auto [it, fresh] = columns.try_emplace(
-            std::pair{column, inst.predicate_result}, program.code.size());
-        if (!fresh) {
-          if (program.code[it->second].type != inst.type) return {};
-          ids.push_back(it->second);
+        auto [sit, sfresh] = col_slots.try_emplace(
+            std::pair{column, inst.predicate_result},
+            std::pair{static_cast<uint32_t>(merged.stage.inputs.size()),
+                      inst.type});
+        if (!sfresh && sit->second.second != inst.type) return {};
+        if (sfresh) merged.stage.inputs.push_back(column);
+        // Non-NUMERIC inputs are pure and can live at kRootMask; boxed NUMERIC
+        // inputs stay under their mask unless already loaded at kRootMask.
+        if (inst.type != ValueType::kNumeric) dst_m = LambScalar::kRootMask;
+        if (auto rit = col_defs.find(
+                {column, inst.predicate_result, LambScalar::kRootMask});
+            rit != col_defs.end()) {
+          ids.push_back(rit->second);
           continue;
         }
-        inst.lhs = static_cast<uint32_t>(merged.stage.inputs.size());
-        merged.stage.inputs.push_back(column);
+        auto [dit, dfresh] =
+            col_defs.try_emplace({column, inst.predicate_result, dst_m},
+                                 static_cast<uint32_t>(program.code.size()));
+        if (!dfresh) {
+          ids.push_back(dit->second);
+          continue;
+        }
+        inst.lhs = sit->second.first;
       } else if (inst.kind == kLiteral) {
         const uint32_t src_slot = inst.lhs;
         if (slot_map[src_slot] == UINT32_MAX) {
@@ -641,32 +809,134 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
         }
         inst.lhs = slot_map[src_slot];
       } else {
-        if (inst.kind != kNull) {
-          const auto arity = LambScalar::EagerArity(inst);
-          if (!arity) return {};
+        uint32_t e0 = UINT32_MAX, e1 = UINT32_MAX;
+        bool has_extra = false;
+        if (inst.kind == kNull) {
+          dst_m = LambScalar::kRootMask;
+        } else if (inst.kind == kInSet) {
           inst.lhs = ids[inst.lhs];
-          if (arity >= 2) inst.rhs = ids[inst.rhs];
-          if (arity == 3) third = ids.back();
+          const uint32_t src_slot = inst.rhs;
+          if (slot_map[src_slot] == UINT32_MAX) {
+            slot_map[src_slot] =
+                static_cast<uint32_t>(merged.literals.words.size());
+            merged.literals.words.push_back(frame[src_slot]);
+          }
+          inst.rhs = slot_map[src_slot];
+        } else if (inst.kind == kSelect) {
+          inst.lhs = ids[inst.lhs];
+          e0 = ids[stage.program.SelectThen(src_id)];
+          e1 = ids[stage.program.SelectElse(src_id)];
+          inst.rhs = 0;
+          has_extra = true;
+        } else if (inst.kind == kCallBuiltin && inst.arity == 3) {
+          inst.lhs = ids[inst.lhs];
+          e0 = ids[stage.program.CallArg(src_id, 1)];
+          e1 = ids[stage.program.CallArg(src_id, 2)];
+          inst.rhs = 0;
+          has_extra = true;
+        } else {
+          inst.lhs = ids[inst.lhs];
+          if (inst.kind == kBinary || inst.kind == kNullIf ||
+              inst.kind == kCoalesce || inst.kind == kIfError ||
+              (inst.kind == kCallBuiltin && inst.arity == 2)) {
+            inst.rhs = ids[inst.rhs];
+          }
         }
-        auto [it, fresh] = definitions.try_emplace(std::pair{inst, third},
-                                                   program.code.size());
+        if (dst_m != LambScalar::kRootMask) {
+          if (auto rit =
+                  definitions.find(DefKey{inst, LambScalar::kRootMask, e0, e1});
+              rit != definitions.end()) {
+            ids.push_back(rit->second);
+            continue;
+          }
+        }
+        auto [it, fresh] =
+            definitions.try_emplace(DefKey{inst, dst_m, e0, e1},
+                                    static_cast<uint32_t>(program.code.size()));
         if (!fresh) {
           ids.push_back(it->second);
           continue;
         }
+        if (has_extra) {
+          if (program.extra_operands.size() > UINT32_MAX - 2) return {};
+          inst.rhs = static_cast<uint32_t>(program.extra_operands.size());
+          program.extra_operands.push_back(e0);
+          program.extra_operands.push_back(e1);
+        }
       }
-      if (program.code.size() == UINT32_MAX) return {};
       ids.push_back(static_cast<uint32_t>(program.code.size()));
-      if (third != UINT32_MAX && program.third_operands.empty())
-        program.third_operands.resize(program.code.size(), UINT32_MAX);
-      if (!program.third_operands.empty())
-        program.third_operands.push_back(third);
-      program.code.push_back(inst);
+      if (!append_inst(inst, dst_m)) return {};
     }
     std::sort(body_spans.begin(), body_spans.end());
     for (size_t s = 1; s < body_spans.size(); ++s)
       if (body_spans[s].first < body_spans[s - 1].second) return {};
     program.outputs.push_back(ids.back());
+  }
+  // Hoisting pure leaves or reusing kRootMask definitions can leave a kMask
+  // (or dead single-root pure leaf) unreachable; compact before Valid().
+  {
+    const size_t n = program.code.size();
+    std::vector<uint8_t> live(n, 0);
+    for (const uint32_t root : program.outputs) live[root] = 1;
+    size_t live_count = 0;
+    for (size_t i = n; i-- > 0;) {
+      if (!live[i]) continue;
+      ++live_count;
+      if (const uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask)
+        live[m - 1] = 1;
+      program.ForEachOperand(
+          static_cast<uint32_t>(i),
+          [&](uint32_t child, LambScalar::Mask) { live[child] = 1; });
+    }
+    if (live_count < n) {
+      std::vector<uint32_t> remap(n, UINT32_MAX);
+      std::vector<LambScalar::Inst> new_code;
+      std::vector<uint32_t> new_masks;
+      std::vector<uint32_t> new_extra;
+      new_code.reserve(live_count);
+      bool any_masked = false;
+      if (!program.masks.empty()) new_masks.reserve(live_count);
+      for (size_t i = 0; i < n; ++i) {
+        if (!live[i]) continue;
+        remap[i] = static_cast<uint32_t>(new_code.size());
+        auto inst = program.code[i];
+        using enum LambScalar::Kind;
+        if (inst.kind == kSelect) {
+          inst.lhs = remap[inst.lhs];
+          const auto off = static_cast<uint32_t>(new_extra.size());
+          new_extra.push_back(remap[program.SelectThen(i)]);
+          new_extra.push_back(remap[program.SelectElse(i)]);
+          inst.rhs = off;
+        } else if (inst.kind == kCallBuiltin && inst.arity == 3) {
+          inst.lhs = remap[inst.lhs];
+          const auto off = static_cast<uint32_t>(new_extra.size());
+          new_extra.push_back(remap[program.CallArg(i, 1)]);
+          new_extra.push_back(remap[program.CallArg(i, 2)]);
+          inst.rhs = off;
+        } else if (inst.kind != kInput && inst.kind != kLiteral &&
+                   inst.kind != kNull) {
+          inst.lhs = remap[inst.lhs];
+          if (inst.kind == kBinary || inst.kind == kNullIf ||
+              inst.kind == kCoalesce || inst.kind == kIfError ||
+              (inst.kind == kCallBuiltin && inst.arity == 2)) {
+            inst.rhs = remap[inst.rhs];
+          }
+        }
+        if (!program.masks.empty()) {
+          const uint32_t m = program.masks[i];
+          const uint32_t nm = m == LambScalar::kRootMask ? LambScalar::kRootMask
+                                                         : remap[m - 1] + 1U;
+          any_masked |= nm != LambScalar::kRootMask;
+          new_masks.push_back(nm);
+        }
+        new_code.push_back(inst);
+      }
+      for (uint32_t& root : program.outputs) root = remap[root];
+      program.code = std::move(new_code);
+      program.masks =
+          any_masked ? std::move(new_masks) : std::vector<uint32_t>{};
+      program.extra_operands = std::move(new_extra);
+    }
   }
   if (merged.stage.inputs.size() > LambScalar::kMaxInputSlots ||
       merged.literals.words.size() > LambScalar::kMaxFrameSlots)
@@ -1048,7 +1318,8 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(item.inputs.capacity(), sizeof(size_t));
       add(item.program.code.capacity(), sizeof(LambScalar::Inst));
       add(item.program.outputs.capacity(), sizeof(uint32_t));
-      add(item.program.third_operands.capacity(), sizeof(uint32_t));
+      add(item.program.masks.capacity(), sizeof(uint32_t));
+      add(item.program.extra_operands.capacity(), sizeof(uint32_t));
     };
     if (auto f = n.FilterStage(); f && f->predicate) {
       add(1, sizeof(LambProjectionStage::Item));
@@ -5064,9 +5335,9 @@ std::string HighProgram::Explain() const {
       const auto meta = program.Analyze();
       size_t row = 0, query = 0, guarded = 0;
       for (const auto& inst : meta) {
-        row += inst.scope == LambScalar::BindingScope::kRow;
-        query += inst.scope == LambScalar::BindingScope::kQuery;
-        guarded += inst.guard != 0;
+        row += inst.safe_scope == FreqScopeTag::kRow;
+        query += inst.safe_scope == FreqScopeTag::kQuery;
+        guarded += inst.mask_id != LambScalar::kRootMask;
       }
       out << " scalar_scope(static=" << meta.size() - row - query
           << ",query=" << query << ",row=" << row << ",guarded=" << guarded

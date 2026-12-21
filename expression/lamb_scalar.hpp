@@ -20,6 +20,7 @@
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
 #include "expression/function_registry.hpp"
+#include "expression/lamb_facts.hpp"
 #include "expression/numeric_cast.hpp"
 #include "expression/text_encoding.hpp"
 #include "type/value.hpp"
@@ -60,11 +61,14 @@ struct LambScalar {
     int64_t* values;
     uint8_t* nulls;
   };
-  // kSelect consumes condition (lhs), THEN (rhs), ELSE (previous ID).
-  // kCoalesce returns lhs unless it is NULL, then rhs.
+  // kSelect consumes condition (lhs), THEN (extra_operands[rhs]), and
+  // ELSE (extra_operands[rhs + 1]). kCoalesce returns lhs unless it is NULL,
+  // then rhs. kMask defines an explicit active-lane mask (op byte = MaskOp,
+  // lhs = operand SSA ID) refining its own enclosing mask MaskOf(id).
   enum class Kind : uint8_t {
     kInput,
     kLiteral,
+    kMask,
     kBinary,
     kNull,
     kSelect,
@@ -79,10 +83,24 @@ struct LambScalar {
     kSafeCast,
     kPromoteNumeric,
     kNullIf,
-    kInProbe,
     kEmptyIn,
     kCheckBool
   };
+  // Explicit mask-refinement operations (stored in Inst::op when kind ==
+  // kMask). Every kMask refines its parent mask MaskOf(id), forming a strict
+  // dominance tree rooted at kRootMask (0). Fatal errors bypass kOnError
+  // unconditionally.
+  enum class MaskOp : uint8_t {
+    kIsTrue = 0,     // parent & !lhs.err & !lhs.null & (lhs.bits != 0)
+    kIsNotTrue = 1,  // parent & !lhs.err & (lhs.null || lhs.bits == 0)
+    kIsNull = 2,     // parent & !lhs.err & lhs.null   (COALESCE rhs)
+    kAndRight = 3,   // parent & !lhs.err & (lhs.null || lhs.bits != 0)
+    kOrRight = 4,    // parent & !lhs.err & (lhs.null || lhs.bits == 0)
+    kOnOk = 5,       // parent & !lhs.err              (strict later arg)
+    kOnError = 6,    // parent & lhs.err               (IFERROR recovery)
+  };
+  static constexpr uint8_t kMaskOpCount = 7;
+  static constexpr uint32_t kRootMask = 0;
   // G1 for direct sources only. A binding describes the lifetime of the
   // external operand, not permission to move or omit the instruction.
   // In particular IN reads a query-bound set even for a row-varying probe.
@@ -110,13 +128,22 @@ struct LambScalar {
     uint32_t lhs;
     uint32_t rhs{};
     ScalarFunctionId builtin{};
-    // In a single expression, the third operand immediately precedes the call.
-    // A shared second operand can have ID zero or precede the first.
+    // For kCallBuiltin: arity <= 2 uses (lhs, rhs); arity >= 3 stores arg0 in
+    // lhs and arg1..arg_{arity-1} in extra_operands[rhs .. rhs + arity - 2].
     uint8_t arity{};
     // Inputs, casts and control-flow joins use the same words for integers and
     // predicates. Preserve the distinction for downstream consumers.
     bool predicate_result{};
     auto operator<=>(const Inst&) const = default;
+    [[nodiscard]] static constexpr Inst MakeMask(MaskOp mask_op,
+                                                 uint32_t operand) noexcept {
+      return Inst(Kind::kMask, operand, 0,
+                  static_cast<BinaryOperation>(static_cast<uint8_t>(mask_op)),
+                  ValueType::kInt64);
+    }
+    [[nodiscard]] constexpr MaskOp GetMaskOp() const noexcept {
+      return static_cast<MaskOp>(static_cast<uint8_t>(op));
+    }
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
       if (kind == Kind::kLiteral || kind == Kind::kInSet)
@@ -244,17 +271,60 @@ struct LambScalar {
     kFalse
   };
   struct InstMeta {
-    uint32_t parent{};
-    uint32_t guard{};
-    uint32_t handler{};
-    Mask mask{Mask::kAll};
-    // Which conditional edge must be resolved after this value completes.
-    Mask next{Mask::kAll};
-    BindingScope scope{BindingScope::kStatic};
+    static constexpr uint8_t kNeedsSliceDesc = 1U << 0;
+    static constexpr uint8_t kMayError = 1U << 1;
+    static constexpr uint8_t kHasFatal = 1U << 2;
+    static constexpr uint8_t kIsLive = 1U << 3;
+
+    uint32_t mask_id{kRootMask};
+    // Euler-tour interval in the mask dominance tree. For a kMask instruction
+    // at `id`, this is the interval of mask node `id + 1`; for value
+    // instructions, it is the interval of the enclosing `mask_id`.
+    uint32_t dom_in{};
+    uint32_t dom_out{};
+    FreqScopeTag value_scope{FreqScopeTag::kStatic};
+    FreqScopeTag safe_scope{FreqScopeTag::kStatic};
     Demand passing{Demand::kUnknown};
+    uint8_t flags{};
+
+    [[nodiscard]] bool NeedsSliceDesc() const noexcept {
+      return (flags & kNeedsSliceDesc) != 0;
+    }
+    [[nodiscard]] bool MayError() const noexcept {
+      return (flags & kMayError) != 0;
+    }
+    [[nodiscard]] bool HasFatal() const noexcept {
+      return (flags & kHasFatal) != 0;
+    }
+    [[nodiscard]] bool IsLive() const noexcept {
+      return (flags & kIsLive) != 0;
+    }
   };
 
   static_assert(sizeof(InstMeta) <= 16);
+
+  // O(1) dominance query on the mask tree using Euler-tour intervals from
+  // Analyze(). kRootMask (0) dominates every mask; m > 0 names code[m - 1].
+  [[nodiscard]] static bool MaskDominates(std::span<const InstMeta> meta,
+                                          uint32_t mask_a,
+                                          uint32_t mask_b) noexcept {
+    if (mask_a == kRootMask) return true;
+    if (mask_b == kRootMask) return false;
+    const auto& a = meta[mask_a - 1];
+    const auto& b = meta[mask_b - 1];
+    return a.dom_in <= b.dom_in && b.dom_out <= a.dom_out;
+  }
+
+  // Combines two proven passing-row demands on a shared DAG definition.
+  // If any consumer requires the definition to succeed on every passing row,
+  // it succeeded on every passing row; contradictory kTrue/kFalse is kept as
+  // kSucceeded (vacuously true when no row can pass).
+  [[nodiscard]] static Demand JoinDemand(Demand a, Demand b) noexcept {
+    using enum Demand;
+    if ((a == kTrue && b == kFalse) || (a == kFalse && b == kTrue))
+      return kSucceeded;
+    return static_cast<uint8_t>(a) >= static_cast<uint8_t>(b) ? a : b;
+  }
 
   // Transfer the root's TRUE requirement down one edge of the control tree.
   // A failing first argument can skip even an otherwise eager right operand.
@@ -287,103 +357,396 @@ struct LambScalar {
     return kSucceeded;
   }
 
-  // Valid() checks postorder and operand domains before analysis. Eager
-  // DAGs have no unique parent and need only the forward scope analysis.
-  [[nodiscard]] std::vector<InstMeta> Analyze() const {
+  // Visits every SSA operand of instruction `id` with its control-edge role.
+  // Caller must ensure `id` and any extra_operands range are valid.
+  template <class Visit>
+  void ForEachOperand(uint32_t id, Visit&& visit) const {
     using enum Kind;
-    std::vector<InstMeta> meta(code.size());
-    const bool tree = HasShortCircuit();
-    auto operands = [&](uint32_t id, auto visit) {
-      const auto& op = code[id];
-      // A probe is a use of an earlier definition, not its control parent.
-      if (op.kind == kInput || op.kind == kLiteral || op.kind == kNull ||
-          op.kind == kInProbe)
-        return;
-      visit(op.lhs, Mask::kAll);
-      if (op.kind == kSelect) {
-        visit(op.rhs, Mask::kThen);
-        visit(id - 1, Mask::kElse);
-      } else if (op.kind == kIfError) {
-        visit(op.rhs, Mask::kRecovery);
-      } else if (op.kind == kCoalesce) {
-        visit(op.rhs, Mask::kMissing);
-      } else if (op.kind == kBinary && IsLogical(op.op)) {
-        visit(op.rhs, op.op == BinaryOperation::kAnd ? Mask::kAndRight
-                                                     : Mask::kOrRight);
-      } else if (op.kind == kBinary || op.kind == kNullIf ||
-                 (op.kind == kCallBuiltin && op.arity >= 2)) {
-        visit(op.rhs, Mask::kAfterLeft);
-        if (op.arity == 3) visit(ThirdOperand(id), Mask::kAfterBoth);
+    const auto& op = code[id];
+    if (op.kind == kInput || op.kind == kLiteral || op.kind == kNull) return;
+    visit(op.lhs, Mask::kAll);
+    if (op.kind == kSelect) {
+      visit(SelectThen(id), Mask::kThen);
+      visit(SelectElse(id), Mask::kElse);
+    } else if (op.kind == kIfError) {
+      visit(op.rhs, Mask::kRecovery);
+    } else if (op.kind == kCoalesce) {
+      visit(op.rhs, Mask::kMissing);
+    } else if (op.kind == kBinary && IsLogical(op.op)) {
+      visit(op.rhs,
+            op.op == BinaryOperation::kAnd ? Mask::kAndRight : Mask::kOrRight);
+    } else if (op.kind == kBinary || op.kind == kNullIf) {
+      visit(op.rhs, Mask::kAfterLeft);
+    } else if (op.kind == kCallBuiltin) {
+      for (uint8_t k = 1; k < op.arity; ++k)
+        visit(CallArg(id, k), k == 1 ? Mask::kAfterLeft : Mask::kAfterBoth);
+    }
+  }
+
+  // Returns true iff EmitStage lowers kCallBuiltin `id` inline without calling
+  // an external runtime helper that can report a fatal failure or touch
+  // LambStageArena. Single source of truth shared with JIT and StageProgram.
+  [[nodiscard]] bool IsInlineBuiltin(size_t id) const noexcept {
+    const auto& inst = code[id];
+    if (IsIntegerDatePart(inst.builtin)) return true;
+    const auto source = code[inst.lhs].type;
+    if (inst.type == ValueType::kNumeric || source == ValueType::kNumeric ||
+        (inst.arity >= 2 && code[CallArg(id, 1)].type == ValueType::kNumeric))
+      return false;
+    using enum ScalarFunctionId;
+    if (SliceInput(source)) {
+      if (SliceInput(inst.type)) return false;
+      return ByteLength(inst.builtin, source) || inst.builtin == kLength ||
+             inst.builtin == kCharLength || inst.builtin == kCharacterLength ||
+             inst.builtin == kStartsWith || inst.builtin == kEndsWith ||
+             inst.builtin == kAscii;
+    }
+    switch (inst.builtin) {
+      case kGreatest:
+      case kLeast:
+      case kSafeAdd:
+      case kSafeSubtract:
+      case kSafeMultiply:
+      case kSafeDivide:
+      case kSafeNegate:
+      case kAbs:
+      case kSign:
+      case kIsInf:
+      case kIsNan:
+      case kInternalBitAnd:
+      case kInternalBitOr:
+      case kInternalBitXor:
+      case kInternalShiftLeft:
+      case kInternalShiftRight:
+      case kDiv:
+      case kMod:
+      case kBitCount:
+        return true;
+      case kRound:
+      case kTrunc:
+      case kTruncate:
+      case kCeil:
+      case kCeiling:
+      case kFloor:
+        return inst.arity < 2;
+      default:
+        return false;
+    }
+  }
+
+  // Conservative check: can instruction `id` itself produce a catchable SQL
+  // error (excluding errors already carried by its operands)?
+  [[nodiscard]] bool InstMayError(size_t id) const noexcept {
+    using enum Kind;
+    const auto& inst = code[id];
+    switch (inst.kind) {
+      case kInput:
+      case kLiteral:
+      case kNull:
+      case kMask:
+      case kEmptyIn:
+      case kInSet:
+      case kIsError:
+      case kNullIfError:
+      case kSelect:
+      case kCoalesce:
+      case kIfError:
+      case kSafeCast:
+      case kPromoteNumeric:
+      case kNullIf:
+        return false;
+      case kCheckBool:
+        return true;
+      case kCast: {
+        const auto& src = code[inst.lhs];
+        if (src.type == ValueType::kVarChar ||
+            src.type == ValueType::kNumeric || inst.type == ValueType::kNumeric)
+          return true;
+        if (inst.predicate_result) return false;
+        if (Predicate(src) && inst.type == ValueType::kInt64) return false;
+        if (src.type == ValueType::kDate && inst.type == ValueType::kInt64)
+          return false;
+        if (src.type == ValueType::kInt64 && inst.type == ValueType::kDouble)
+          return false;
+        return true;
       }
-    };
-    if (tree) {
-      if (IsPredicate()) meta.back().passing = Demand::kTrue;
-      for (auto id = static_cast<uint32_t>(code.size()); id-- > 0;) {
-        operands(id, [&](uint32_t child, Mask mask) {
-          auto& out = meta[child];
-          out.parent = id;
-          out.passing = PassingOperand(code[id], meta[id].passing, mask);
-          if (mask != Mask::kAll && mask != Mask::kAfterLeft &&
-              mask != Mask::kAfterBoth) {
-            const auto previous =
-                mask == Mask::kElse ? code[id].rhs : code[id].lhs;
-            meta[previous].next = mask;
-          }
-          out.handler = HandlesError(code[id].kind) && child == code[id].lhs
-                            ? id
-                            : meta[id].handler;
-          out.guard = mask == Mask::kAll ? meta[id].guard : id;
-          out.mask = mask == Mask::kAll ? meta[id].mask : mask;
-        });
+      case kUnary: {
+        using enum UnaryOperation;
+        if (inst.unary == kIsNull || inst.unary == kIsNotNull ||
+            inst.unary == kBitwiseNot)
+          return false;
+        if (inst.unary == kMinus) return inst.type != ValueType::kDouble;
+        return !Predicate(code[inst.lhs]);
+      }
+      case kBinary:
+        if (IsComparisonPredicate(inst.op) || IsLogical(inst.op)) return false;
+        return true;
+      case kCallBuiltin: {
+        using enum ScalarFunctionId;
+        const auto src = code[inst.lhs].type;
+        if (inst.type == ValueType::kNumeric || src == ValueType::kNumeric)
+          return true;
+        if (SliceInput(src)) {
+          return !(ByteLength(inst.builtin, src) || inst.builtin == kLength ||
+                   inst.builtin == kCharLength ||
+                   inst.builtin == kCharacterLength ||
+                   inst.builtin == kStartsWith || inst.builtin == kEndsWith ||
+                   (inst.builtin == kAscii && src == ValueType::kBytes));
+        }
+        switch (inst.builtin) {
+          case kGreatest:
+          case kLeast:
+          case kSafeAdd:
+          case kSafeSubtract:
+          case kSafeMultiply:
+          case kSafeDivide:
+          case kSafeNegate:
+          case kSign:
+          case kIsInf:
+          case kIsNan:
+          case kBitCount:
+          case kInternalBitAnd:
+          case kInternalBitOr:
+          case kInternalBitXor:
+            return false;
+          default:
+            return true;
+        }
       }
     }
-    // A constant in a row-dependent arm is demanded at row scope. This
-    // limits movement but does not authorize speculation past errors.
+    return true;
+  }
+
+  // Conservative check: can instruction `id` itself allocate in LambStageArena
+  // or report a fatal/replay failure (never catchable by IFERROR/ISERROR)?
+  [[nodiscard]] bool InstHasFatal(size_t id,
+                                  bool needs_slice_desc) const noexcept {
+    using enum Kind;
+    const auto& inst = code[id];
+    switch (inst.kind) {
+      case kInput:
+        return inst.type == ValueType::kNumeric;
+      case kLiteral:
+        return inst.type == ValueType::kNumeric || needs_slice_desc;
+      case kCast:
+      case kSafeCast:
+      case kPromoteNumeric:
+        return inst.type == ValueType::kNumeric ||
+               code[inst.lhs].type == ValueType::kNumeric ||
+               code[inst.lhs].type == ValueType::kVarChar;
+      case kUnary:
+        return inst.type == ValueType::kNumeric ||
+               code[inst.lhs].type == ValueType::kNumeric;
+      case kBinary:
+      case kNullIf:
+        return inst.type == ValueType::kNumeric ||
+               code[inst.lhs].type == ValueType::kNumeric ||
+               code[inst.rhs].type == ValueType::kNumeric ||
+               (inst.kind == kBinary &&
+                code[inst.lhs].type == ValueType::kVarChar && IsLike(inst.op));
+      case kCallBuiltin:
+        return !IsInlineBuiltin(id);
+      default:
+        return false;
+    }
+  }
+
+  // True iff SQL errors may be OR-reduced across lanes and checked once at a
+  // post-loop barrier (no arena allocation or fatal runtime_failure channel
+  // that could shadow an earlier lane's SQL error on replay).
+  [[nodiscard]] bool CanSinkErrors() const noexcept {
+    if (NeedsArena()) return false;
+    for (size_t i = 0; i < code.size(); ++i)
+      if (InstHasFatal(i, /*needs_slice_desc=*/false)) return false;
+    return true;
+  }
+
+  // Iterative Euler tour of the mask dominance tree (0 = kRootMask,
+  // id + 1 = kMask at code[id]). Requires every MaskOf(id) == 0 or
+  // (MaskOf(id) - 1 < id && code[MaskOf(id) - 1].kind == kMask).
+  [[nodiscard]] bool ComputeMaskEulerTour(uint32_t* tin,
+                                          uint32_t* tout) const noexcept {
+    if (code.size() >= SIZE_MAX / (4 * sizeof(uint32_t)) - 1) return false;
+    const size_t n = code.size() + 1;
+    std::unique_ptr<uint32_t[]> buf(new (std::nothrow) uint32_t[4 * n]);
+    if (!buf) return false;
+    uint32_t* first_child = buf.get();
+    uint32_t* next_sib = first_child + n;
+    uint32_t* stk_node = next_sib + n;
+    uint32_t* stk_cur = stk_node + n;
+    std::fill_n(first_child, n, UINT32_MAX);
+    std::fill_n(next_sib, n, UINT32_MAX);
     for (uint32_t id = 0; id < code.size(); ++id) {
-      auto& out = meta[id];
-      out.scope = code[id].Binding();
-      auto depend = [&](uint32_t def) {
-        out.scope = std::max(out.scope, meta[def].scope);
-      };
-      if (code[id].kind == Kind::kInProbe) depend(code[id].lhs);
-      operands(id, [&](uint32_t def, Mask) { depend(def); });
-      if (out.guard) {
-        depend(code[out.guard].lhs);
-        if (out.mask == Mask::kAfterBoth) depend(code[out.guard].rhs);
+      if (code[id].kind != Kind::kMask) continue;
+      const uint32_t p = MaskOf(id);
+      const uint32_t m = id + 1;
+      next_sib[m] = first_child[p];
+      first_child[p] = m;
+    }
+    uint32_t timer = 0;
+    size_t sp = 0;
+    tin[0] = ++timer;
+    stk_node[sp] = 0;
+    stk_cur[sp] = first_child[0];
+    ++sp;
+    while (sp > 0) {
+      const uint32_t c = stk_cur[sp - 1];
+      if (c == UINT32_MAX) {
+        tout[stk_node[--sp]] = timer;
+        continue;
       }
+      stk_cur[sp - 1] = next_sib[c];
+      tin[c] = ++timer;
+      stk_node[sp] = c;
+      stk_cur[sp] = first_child[c];
+      ++sp;
+    }
+    return true;
+  }
+
+  // Computes mask dominance intervals, liveness, slice-descriptor demand,
+  // error/fatal flags, G1 value_scope/safe_scope, and passing-row demand on a
+  // Valid() DAG.
+  [[nodiscard]] std::vector<InstMeta> Analyze() const {
+    using enum Kind;
+    const size_t n = code.size();
+    std::vector<InstMeta> meta(n);
+    if (n == 0) return meta;
+    bool has_mask_inst = !masks.empty();
+    if (!has_mask_inst) {
+      has_mask_inst = std::ranges::any_of(
+          code, [](const Inst& inst) { return inst.kind == kMask; });
+    }
+    if (has_mask_inst) {
+      std::vector<uint32_t> tin(n + 1, 0), tout(n + 1, 0);
+      if (ComputeMaskEulerTour(tin.data(), tout.data())) {
+        for (size_t id = 0; id < n; ++id) {
+          const uint32_t m = MaskOf(id);
+          meta[id].mask_id = m;
+          const uint32_t node =
+              code[id].kind == kMask ? static_cast<uint32_t>(id + 1) : m;
+          meta[id].dom_in = tin[node];
+          meta[id].dom_out = tout[node];
+        }
+      }
+    } else {
+      for (size_t id = 0; id < n; ++id) {
+        meta[id].dom_in = 1;
+        meta[id].dom_out = 1;
+      }
+    }
+    auto mark_slice_desc = [&](uint32_t u) {
+      if (code[u].kind == kLiteral && SliceInput(code[u].type))
+        meta[u].flags |= InstMeta::kNeedsSliceDesc;
+    };
+    if (outputs.empty()) {
+      meta.back().flags |= InstMeta::kIsLive;
+      mark_slice_desc(static_cast<uint32_t>(n - 1));
+      if (IsPredicate()) meta.back().passing = Demand::kTrue;
+    } else {
+      for (const uint32_t root : outputs) {
+        meta[root].flags |= InstMeta::kIsLive;
+        mark_slice_desc(root);
+      }
+    }
+    // Single backward pass: liveness, slice-descriptor demand across all uses,
+    // and passing-row demand (joined across shared DAG uses).
+    for (auto id = static_cast<uint32_t>(n); id-- > 0;) {
+      const auto& inst = code[id];
+      if (SliceInput(inst.type)) {
+        if (inst.kind == kNullIf || inst.kind == kNullIfError) {
+          mark_slice_desc(inst.lhs);
+        } else if (inst.kind == kCoalesce || inst.kind == kIfError) {
+          mark_slice_desc(inst.lhs);
+          mark_slice_desc(inst.rhs);
+        } else if (inst.kind == kSelect) {
+          mark_slice_desc(SelectThen(id));
+          mark_slice_desc(SelectElse(id));
+        }
+      }
+      if (!meta[id].IsLive()) continue;
+      if (const uint32_t m = MaskOf(id); m != kRootMask)
+        meta[m - 1].flags |= InstMeta::kIsLive;
+      const Demand cur_demand = meta[id].passing;
+      ForEachOperand(id, [&](uint32_t child, Mask edge) {
+        meta[child].flags |= InstMeta::kIsLive;
+        if (inst.kind != kMask && cur_demand != Demand::kUnknown) {
+          meta[child].passing = JoinDemand(
+              meta[child].passing, PassingOperand(inst, cur_demand, edge));
+        }
+      });
+    }
+    // Single forward pass: G1 value_scope vs safe_scope and error/fatal flags.
+    auto join_tag = [](FreqScopeTag a, FreqScopeTag b) noexcept {
+      return FreqScope::Join(FreqScope{a}, FreqScope{b}).tag;
+    };
+    auto binding_tag = [](BindingScope s) noexcept {
+      switch (s) {
+        case BindingScope::kStatic:
+          return FreqScopeTag::kStatic;
+        case BindingScope::kQuery:
+          return FreqScopeTag::kQuery;
+        case BindingScope::kRow:
+          return FreqScopeTag::kRow;
+      }
+      return FreqScopeTag::kRow;
+    };
+    for (uint32_t id = 0; id < n; ++id) {
+      auto& out = meta[id];
+      FreqScopeTag vs = binding_tag(code[id].Binding());
+      ForEachOperand(id, [&](uint32_t def, Mask) {
+        vs = join_tag(vs, meta[def].value_scope);
+      });
+      const FreqScopeTag ms = out.mask_id == kRootMask
+                                  ? FreqScopeTag::kStatic
+                                  : meta[out.mask_id - 1].value_scope;
+      if (code[id].kind == kMask) vs = join_tag(vs, ms);
+      out.value_scope = vs;
+      out.safe_scope = join_tag(vs, ms);
+      if (InstMayError(id)) out.flags |= InstMeta::kMayError;
+      if (InstHasFatal(id, out.NeedsSliceDesc()))
+        out.flags |= InstMeta::kHasFatal;
     }
     return meta;
   }
   [[nodiscard]] std::vector<InstMeta> ControlMeta() const {
     return HasShortCircuit() ? Analyze() : std::vector<InstMeta>{};
   }
-  // A dynamic IN probe is an alias, including its physical representation.
-  // Valid() requires a direct reference to the first comparison's operand.
-  [[nodiscard]] uint32_t ProbeSource(uint32_t id) const noexcept {
-    return code[id].kind == Kind::kInProbe ? code[id].lhs : id;
-  }
-  // Slice results and control-flow merges require descriptors. Other
-  // consumers read the literal's frame-relative bytes directly.
-  [[nodiscard]] bool MaterializeLiteral(size_t id,
-                                        size_t parent) const noexcept {
-    if (code[id].kind != Kind::kLiteral || !SliceInput(code[id].type))
+  // Slice results and control-flow merges require StringSlice descriptors.
+  // One definition has one representation across all consumers.
+  [[nodiscard]] bool MaterializeLiteral(size_t id) const noexcept {
+    if (id >= code.size() || code[id].kind != Kind::kLiteral ||
+        !SliceInput(code[id].type))
       return false;
-    if (!parent) {
-      if (outputs.empty()) return id + 1 == code.size();
-      // One definition has one representation across all consumers.
-      return std::ranges::find(outputs, id) != outputs.end() ||
-             std::ranges::any_of(code, [id](const Inst& use) {
-               return use.kind == Kind::kNullIf && use.lhs == id;
-             });
+    if (outputs.empty()) {
+      if (id + 1 == code.size()) return true;
+    } else if (std::ranges::find(outputs, id) != outputs.end()) {
+      return true;
     }
-    const auto kind = code[parent].kind;
-    return (kind == Kind::kNullIf && code[parent].lhs == id) ||
-           kind == Kind::kSelect || kind == Kind::kCoalesce ||
-           kind == Kind::kIfError || kind == Kind::kNullIfError;
+    for (const auto& use : code) {
+      if (!SliceInput(use.type)) continue;
+      if ((use.kind == Kind::kNullIf || use.kind == Kind::kNullIfError) &&
+          use.lhs == id)
+        return true;
+      if ((use.kind == Kind::kCoalesce || use.kind == Kind::kIfError) &&
+          (use.lhs == id || use.rhs == id))
+        return true;
+      if (use.kind == Kind::kSelect && use.rhs <= extra_operands.size() &&
+          extra_operands.size() - use.rhs >= 2 &&
+          (extra_operands[use.rhs] == id || extra_operands[use.rhs + 1] == id))
+        return true;
+    }
+    return false;
   }
   [[nodiscard]] bool NeedsArena() const noexcept {
     if (!outputs.empty() && BorrowsOutput()) return true;
-    if (!code.empty() && MaterializeLiteral(code.size() - 1, 0)) return true;
+    auto is_slice_lit = [&](uint32_t u) noexcept {
+      return u < code.size() && code[u].kind == Kind::kLiteral &&
+             SliceInput(code[u].type);
+    };
+    if (outputs.empty() && !code.empty() &&
+        is_slice_lit(static_cast<uint32_t>(code.size() - 1)))
+      return true;
     for (size_t i = 0; i < code.size(); ++i) {
       const auto& inst = code[i];
       if (inst.type == ValueType::kNumeric) return true;
@@ -392,9 +755,16 @@ struct LambScalar {
         return true;
       if (!SliceInput(inst.type)) continue;
       if (inst.kind == Kind::kCallBuiltin) return true;
-      if (i && (MaterializeLiteral(i - 1, i) ||
-                (inst.lhs < i && MaterializeLiteral(inst.lhs, i)) ||
-                (inst.rhs < i && MaterializeLiteral(inst.rhs, i))))
+      if ((inst.kind == Kind::kNullIf || inst.kind == Kind::kNullIfError) &&
+          is_slice_lit(inst.lhs))
+        return true;
+      if ((inst.kind == Kind::kCoalesce || inst.kind == Kind::kIfError) &&
+          (is_slice_lit(inst.lhs) || is_slice_lit(inst.rhs)))
+        return true;
+      if (inst.kind == Kind::kSelect && inst.rhs <= extra_operands.size() &&
+          extra_operands.size() - inst.rhs >= 2 &&
+          (is_slice_lit(extra_operands[inst.rhs]) ||
+           is_slice_lit(extra_operands[inst.rhs + 1])))
         return true;
     }
     return false;
@@ -407,29 +777,17 @@ struct LambScalar {
       if (id >= code.size() || !FixedWidth(code[id].type)) return true;
     return false;
   }
-  [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
-    for (const auto& inst : code)
-      if (HandlesError(inst.kind) || inst.kind == Kind::kInProbe ||
-          inst.kind == Kind::kEmptyIn || inst.kind == Kind::kCheckBool ||
-          (inst.kind == Kind::kNullIf && outputs.empty()) ||
-          inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
-          (inst.kind == Kind::kBinary &&
-           (include_xor ? TakesPredicates(inst.op) : IsLogical(inst.op))))
-        return true;
-    return false;
-  }
-  // A checked expression may be independent of the row even when it
-  // follows a row load. Close the set over backwards edges, never across
-  // guards or recovery. Only values move, not the point of failure.
+  // Fixed-width root-mask expressions that depend only on static/query inputs
+  // can be precomputed once per batch as (value, null, err) and observed only
+  // where demanded. Guarded (MaskOf(id) != kRootMask) instructions stay inside
+  // their mask so lane-0 interpreter seeding never observes a skipped slot.
   [[nodiscard]] std::vector<uint8_t> InvariantMask() const {
     using enum Kind;
-    if (HasShortCircuit()) return {};
     std::vector<uint8_t> ready;
     size_t end = 0;
     for (size_t id = 0; id < code.size(); ++id) {
       const auto& op = code[id];
-      // Only self-contained words survive lane-arena reclamation.
-      if (!FixedWidth(op.type)) continue;
+      if (MaskOf(id) != kRootMask || !FixedWidth(op.type)) continue;
       if (op.kind == kLiteral || op.kind == kNull) {
         if (ready.empty()) ready.resize(code.size());
         ready[id] = 1;
@@ -443,7 +801,14 @@ struct LambScalar {
     return ready;
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
-    return NeedsPostorder(false);
+    if (!masks.empty()) return true;
+    for (const auto& inst : code) {
+      if (HandlesError(inst.kind) || inst.kind == Kind::kMask ||
+          inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
+          (inst.kind == Kind::kBinary && IsLogical(inst.op)))
+        return true;
+    }
+    return false;
   }
   // Upper bounds on explicit slot counts so untrusted sparse ordinals cannot
   // trigger unbounded descriptor-table allocations during compilation.
@@ -451,8 +816,13 @@ struct LambScalar {
   static constexpr uint32_t kMaxFrameSlots = 1U << 20;
 
   LambScalar() = default;
-  LambScalar(std::vector<Inst> ops, std::vector<uint32_t> roots = {})
-      : code(std::move(ops)), outputs(std::move(roots)) {
+  LambScalar(std::vector<Inst> ops, std::vector<uint32_t> roots = {},
+             std::vector<uint32_t> inst_masks = {},
+             std::vector<uint32_t> extra = {})
+      : code(std::move(ops)),
+        outputs(std::move(roots)),
+        masks(std::move(inst_masks)),
+        extra_operands(std::move(extra)) {
     SyncSlotCounts();
   }
   // Sets num_inputs and num_frame_slots to cover the highest referenced
@@ -476,15 +846,31 @@ struct LambScalar {
   // The implicit single output is code.back(). Explicit outputs share one
   // input and literal frame. Result order need not match definition order.
   std::vector<uint32_t> outputs{};
-  // Only multi-root programs with ternary calls allocate this side table.
-  // An operand can have ID zero, repeat another operand or precede both.
-  std::vector<uint32_t> third_operands{};
+  // Empty means every instruction runs under kRootMask (0). When non-empty,
+  // size() == code.size(); masks[i] == 0 is kRootMask, else code[masks[i] - 1]
+  // is a preceding kMask instruction.
+  std::vector<uint32_t> masks{};
+  // Flat side table for 3+ operand instructions (kSelect and kCallBuiltin with
+  // arity >= 3).
+  std::vector<uint32_t> extra_operands{};
   // Explicit binding-frame sizes; ordinals may appear in any order, repeat, or
   // leave slots unused as long as every reference is strictly below the bound.
   uint32_t num_inputs{};
   uint32_t num_frame_slots{};
-  [[nodiscard]] uint32_t ThirdOperand(size_t id) const noexcept {
-    return outputs.empty() ? static_cast<uint32_t>(id - 1) : third_operands[id];
+  [[nodiscard]] uint32_t MaskOf(size_t id) const noexcept {
+    return masks.empty() ? kRootMask : masks[id];
+  }
+  [[nodiscard]] uint32_t SelectThen(size_t id) const noexcept {
+    return extra_operands[code[id].rhs];
+  }
+  [[nodiscard]] uint32_t SelectElse(size_t id) const noexcept {
+    return extra_operands[code[id].rhs + 1];
+  }
+  [[nodiscard]] uint32_t CallArg(size_t id, uint8_t index) const noexcept {
+    const auto& inst = code[id];
+    if (index == 0) return inst.lhs;
+    if (inst.arity <= 2) return inst.rhs;
+    return extra_operands[inst.rhs + (index - 1)];
   }
   bool operator==(const LambScalar&) const = default;
   // Frame slots precede a variable tail. A text slot holds a word offset
@@ -502,7 +888,7 @@ struct LambScalar {
   // Fused filters and maps consume the same lane. Borrowed results must
   // remain live until publication in either execution mode.
   [[nodiscard]] static bool DagValue(const Inst& inst) noexcept {
-    return ScalarType(inst.type);
+    return inst.kind != Kind::kMask && ScalarType(inst.type);
   }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
@@ -879,11 +1265,13 @@ struct LambScalar {
           if (!arity || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
           if (arity >= 2) {
-            if (!ids[inst.rhs]) continue;
-            inst.rhs = ids[inst.rhs] - 1;
+            const uint32_t a1 =
+                inst.kind == kCallBuiltin ? program->CallArg(id, 1) : inst.rhs;
+            if (!ids[a1]) continue;
+            inst.rhs = ids[a1] - 1;
           }
           if (arity == 3) {
-            third = ids[program->ThirdOperand(id)];
+            third = ids[program->CallArg(id, 2)];
             if (!third) continue;
           }
         }
@@ -910,13 +1298,11 @@ struct LambScalar {
   }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t id = 0;
-    uint32_t pending_probes = 0;
-    if (code.empty() || code.size() > UINT32_MAX ||
-        num_inputs > kMaxInputSlots || num_frame_slots > kMaxFrameSlots)
+    if (code.empty() || code.size() >= UINT32_MAX ||
+        extra_operands.size() > UINT32_MAX || num_inputs > kMaxInputSlots ||
+        num_frame_slots > kMaxFrameSlots)
       return false;
-    if (!third_operands.empty() &&
-        (outputs.empty() || third_operands.size() != code.size()))
-      return false;
+    if (!masks.empty() && masks.size() != code.size()) return false;
     // Track per-slot (type, predicate_result) for kInput and (kind, type) for
     // query frame slots without allocating O(num_inputs) for sparse frames.
     constexpr uint32_t kInlineSlots = 64;
@@ -942,27 +1328,12 @@ struct LambScalar {
       big[big_count++] = {slot, tag};
       return true;
     };
-    bool has_third = false;
-    // A predicate may precede a complete right subtree, even for eager
-    // XOR. Fixed-width DAGs may still share operands.
-    const bool tree = NeedsPostorder(outputs.empty());
-    auto first = [&](uint32_t node) {
-      while (HandlesError(code[node].kind) || IsCast(code[node].kind) ||
-             code[node].kind == Kind::kUnary ||
-             code[node].kind == Kind::kCallBuiltin ||
-             code[node].kind == Kind::kInSet ||
-             code[node].kind == Kind::kEmptyIn ||
-             code[node].kind == Kind::kCheckBool ||
-             code[node].kind == Kind::kNullIf ||
-             code[node].kind == Kind::kBinary ||
-             code[node].kind == Kind::kSelect ||
-             code[node].kind == Kind::kCoalesce)
-        node = code[node].lhs;
-      return node;
+    auto is_val = [&](uint32_t u) noexcept {
+      return u < id && code[u].kind != Kind::kMask;
     };
     for (const auto& inst : code) {
-      if (!third_operands.empty() && inst.arity != 3 &&
-          third_operands[id] != UINT32_MAX)
+      if (const uint32_t m = MaskOf(id);
+          m != kRootMask && (m - 1 >= id || code[m - 1].kind != Kind::kMask))
         return false;
       // Row and query slots are independent ordinal spaces; arbitrary order,
       // duplicate references (with identical tag), and unused slots are valid.
@@ -1001,24 +1372,28 @@ struct LambScalar {
       if (inst.predicate_result &&
           (inst.type != ValueType::kInt64 ||
            (!(inst.kind == Kind::kInput &&
-              (tree || !outputs.empty() || id + 1 < code.size())) &&
+              (!outputs.empty() || id + 1 < code.size())) &&
             inst.kind != Kind::kNull && inst.kind != Kind::kCast &&
             inst.kind != Kind::kSafeCast && inst.kind != Kind::kSelect &&
             inst.kind != Kind::kCoalesce && inst.kind != Kind::kIfError &&
             inst.kind != Kind::kNullIfError)))
         return false;
-      // A scalar predicate must be consumed immediately. The consumer
-      // validates the operation, including explicit numeric conversions.
-      if (outputs.empty() && !tree && id + 1 != code.size() &&
-          Predicate(inst) &&
-          (code[id + 1].lhs != id ||
-           (code[id + 1].kind != Kind::kUnary && !IsCast(code[id + 1].kind))))
-        return false;
       switch (inst.kind) {
+        case Kind::kMask: {
+          const auto raw_op = static_cast<uint8_t>(inst.op);
+          if (raw_op >= kMaskOpCount || inst.rhs != 0 ||
+              inst.type != ValueType::kInt64 || !is_val(inst.lhs))
+            return false;
+          const auto mop = inst.GetMaskOp();
+          if ((mop == MaskOp::kIsTrue || mop == MaskOp::kIsNotTrue ||
+               mop == MaskOp::kAndRight || mop == MaskOp::kOrRight) &&
+              !Predicate(code[inst.lhs]))
+            return false;
+          break;
+        }
         case Kind::kIsError:
         case Kind::kNullIfError:
-          if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
-              inst.op != BinaryOperation{} ||
+          if (!is_val(inst.lhs) || inst.rhs || inst.op != BinaryOperation{} ||
               (inst.kind == Kind::kNullIfError &&
                inst.predicate_result != Predicate(code[inst.lhs])) ||
               inst.type != (inst.kind == Kind::kIsError ? ValueType::kInt64
@@ -1026,7 +1401,7 @@ struct LambScalar {
             return false;
           break;
         case Kind::kPromoteNumeric:
-          if (inst.rhs || inst.lhs >= id ||
+          if (inst.rhs || !is_val(inst.lhs) ||
               code[inst.lhs].type != ValueType::kInt64 ||
               inst.type != ValueType::kNumeric)
             return false;
@@ -1034,11 +1409,11 @@ struct LambScalar {
         case Kind::kCast:
         case Kind::kSafeCast:
           // For a decimal target rhs is the type immediate, not an SSA edge.
-          if (inst.lhs >= id ||
+          if (!is_val(inst.lhs) ||
               (inst.type == ValueType::kNumeric
                    ? !NumericCastSpec::Valid(inst.rhs)
                    : inst.rhs != 0) ||
-              inst.op != BinaryOperation{} || (tree && inst.lhs != id - 1) ||
+              inst.op != BinaryOperation{} ||
               (inst.kind == Kind::kPromoteNumeric &&
                Predicate(code[inst.lhs])) ||
               !CanCast(code[inst.lhs].type, inst.type, inst.predicate_result,
@@ -1046,31 +1421,21 @@ struct LambScalar {
             return false;
           break;
         case Kind::kCheckBool:
-          if (inst.lhs >= id || inst.lhs != id - 1 || inst.rhs ||
-              !IsLogical(inst.op) || inst.type != ValueType::kInt64 ||
+          if (!is_val(inst.lhs) || inst.rhs || !IsLogical(inst.op) ||
+              inst.type != ValueType::kInt64 ||
               code[inst.lhs].type != ValueType::kInt64 ||
               Predicate(code[inst.lhs]))
             return false;
           break;
         case Kind::kEmptyIn:
-        case Kind::kInProbe:
-          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
-              Predicate(code[inst.lhs]) ||
-              code[inst.lhs].kind == Kind::kInProbe)
+          if (!is_val(inst.lhs) || inst.rhs || inst.op != BinaryOperation{} ||
+              Predicate(code[inst.lhs]) || inst.type != ValueType::kInt64)
             return false;
-          if (inst.kind == Kind::kEmptyIn) {
-            if (inst.type != ValueType::kInt64 || inst.lhs != id - 1)
-              return false;
-          } else {
-            if (inst.type != code[inst.lhs].type) return false;
-            ++pending_probes;
-          }
           break;
         case Kind::kInSet: {
           // rhs indexes the execution frame rather than another definition.
-          if (inst.lhs >= id || (tree && inst.lhs != id - 1) ||
-              inst.type != ValueType::kInt64 || inst.op != BinaryOperation{} ||
-              Predicate(code[inst.lhs]) ||
+          if (!is_val(inst.lhs) || inst.type != ValueType::kInt64 ||
+              inst.op != BinaryOperation{} || Predicate(code[inst.lhs]) ||
               code[inst.lhs].kind == Kind::kLiteral)
             return false;
           const auto domain = code[inst.lhs].type;
@@ -1081,39 +1446,32 @@ struct LambScalar {
         }
         case Kind::kCallBuiltin: {
           if (!inst.arity || inst.arity > 3 || (inst.arity == 1 && inst.rhs) ||
-              inst.lhs >= id || inst.op != BinaryOperation{} ||
+              !is_val(inst.lhs) || inst.op != BinaryOperation{} ||
               Predicate(code[inst.lhs]))
             return false;
           std::optional<ValueType> second, third;
-          if (inst.arity == 3) {
-            if (outputs.empty()) {
-              if (!inst.rhs || inst.rhs >= id - 1 ||
-                  (tree && first(id - 1) != inst.rhs + 1))
-                return false;
-            } else if (third_operands.empty())
-              return false;
-            const auto last = ThirdOperand(id);
-            if (last >= id || Predicate(code[last])) return false;
-            third = code[last].type;
-            has_third = true;
-          }
-          if (inst.arity >= 2) {
-            if ((outputs.empty() && inst.rhs <= inst.lhs) || inst.rhs >= id ||
-                Predicate(code[inst.rhs]) ||
-                (tree && ((inst.arity != 3 && inst.rhs != id - 1) ||
-                          first(inst.rhs) != inst.lhs + 1)))
-              return false;
+          if (inst.arity == 2) {
+            if (!is_val(inst.rhs) || Predicate(code[inst.rhs])) return false;
             second = code[inst.rhs].type;
-          } else if (tree && inst.lhs != id - 1)
-            return false;
+          } else if (inst.arity == 3) {
+            if (inst.rhs > extra_operands.size() ||
+                extra_operands.size() - inst.rhs < 2)
+              return false;
+            const uint32_t a1 = extra_operands[inst.rhs];
+            const uint32_t a2 = extra_operands[inst.rhs + 1];
+            if (!is_val(a1) || !is_val(a2) || Predicate(code[a1]) ||
+                Predicate(code[a2]))
+              return false;
+            second = code[a1].type;
+            third = code[a2].type;
+          }
           if (BuiltinResult(inst.builtin, code[inst.lhs].type, second, third) !=
               inst.type)
             return false;
           break;
         }
         case Kind::kUnary:
-          if (inst.lhs >= id || inst.rhs || inst.op != BinaryOperation{} ||
-              (tree && inst.lhs != id - 1) ||
+          if (!is_val(inst.lhs) || inst.rhs || inst.op != BinaryOperation{} ||
               (Predicate(code[inst.lhs]) && !Predicate(inst)) ||
               UnaryResult(inst.unary, code[inst.lhs].type) != inst.type)
             return false;
@@ -1123,75 +1481,56 @@ struct LambScalar {
           [[fallthrough]];
         case Kind::kInput:
         case Kind::kLiteral:
-          if ((!FixedWidth(inst.type) && !SliceInput(inst.type) &&
-               inst.type != ValueType::kNumeric) ||
-              inst.rhs != 0 || inst.op != BinaryOperation{})
+          if (!ScalarType(inst.type) || inst.rhs != 0 ||
+              inst.op != BinaryOperation{})
             return false;
           break;
         case Kind::kIfError:
         case Kind::kSelect:
         case Kind::kCoalesce: {
-          // Check all edges before following them. The trailing operand
-          // ends immediately before this instruction.
           const bool select = inst.kind == Kind::kSelect;
-          if (inst.op != BinaryOperation{} || inst.lhs >= id ||
-              inst.rhs >= id || (select && !Predicate(code[inst.lhs])) ||
-              first(inst.rhs) != inst.lhs + 1 ||
-              (select ? first(id - 1) != inst.rhs + 1 : inst.rhs != id - 1))
+          if (inst.op != BinaryOperation{} || !is_val(inst.lhs)) return false;
+          uint32_t yes_id = inst.lhs;
+          uint32_t no_id = inst.rhs;
+          if (select) {
+            if (!Predicate(code[inst.lhs]) ||
+                inst.rhs > extra_operands.size() ||
+                extra_operands.size() - inst.rhs < 2)
+              return false;
+            yes_id = extra_operands[inst.rhs];
+            no_id = extra_operands[inst.rhs + 1];
+            if (!is_val(yes_id) || !is_val(no_id)) return false;
+          } else if (!is_val(no_id)) {
             return false;
-          const auto& arm = code[select ? inst.rhs : inst.lhs];
+          }
           auto compatible = [&](const Inst& child) {
             return (child.kind == Kind::kNull && !child.predicate_result) ||
                    Predicate(child) == inst.predicate_result;
           };
-          if (!compatible(arm) || !compatible(code[id - 1]) ||
-              BranchResult(arm.type, code[id - 1].type) != inst.type)
+          if (!compatible(code[yes_id]) || !compatible(code[no_id]) ||
+              BranchResult(code[yes_id].type, code[no_id].type) != inst.type)
             return false;
           break;
         }
         case Kind::kNullIf:
-          if (inst.op != BinaryOperation::kEquals || inst.lhs >= id ||
-              inst.rhs >= id || inst.type != code[inst.lhs].type)
+          if (inst.op != BinaryOperation::kEquals || !is_val(inst.lhs) ||
+              !is_val(inst.rhs) || inst.type != code[inst.lhs].type)
             return false;
           [[fallthrough]];
         case Kind::kBinary:
-          if (inst.lhs >= id || inst.rhs >= id ||
+          if (!is_val(inst.lhs) || !is_val(inst.rhs) ||
               (inst.op != BinaryOperation::kXor &&
                (Predicate(code[inst.lhs]) != IsLogical(inst.op) ||
                 Predicate(code[inst.rhs]) != IsLogical(inst.op))) ||
-              (tree &&
-               (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)) ||
               BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=
                   (inst.kind == Kind::kNullIf ? ValueType::kInt64 : inst.type))
             return false;
-          // Each alias must be the probe of the very next equality in a
-          // left-folded OR. The previous equality necessarily ran on every
-          // lane reaching this arm, even when its result was UNKNOWN.
-          if (inst.op == BinaryOperation::kOr && pending_probes) {
-            const auto& right = code[inst.rhs];
-            if (right.kind == Kind::kBinary &&
-                right.op == BinaryOperation::kEquals &&
-                code[right.lhs].kind == Kind::kInProbe) {
-              const auto& left = code[inst.lhs];
-              if (left.kind != Kind::kBinary) return false;
-              const auto& prev =
-                  left.op == BinaryOperation::kOr ? code[left.rhs] : left;
-              if (prev.kind != Kind::kBinary ||
-                  prev.op != BinaryOperation::kEquals ||
-                  code[right.lhs].lhs != ProbeSource(prev.lhs) ||
-                  (left.op == BinaryOperation::kOr &&
-                   code[prev.lhs].kind != Kind::kInProbe))
-                return false;
-              --pending_probes;
-            }
-          }
           break;
         default:
           return false;
       }
       ++id;
     }
-    if (pending_probes) return false;
     auto consistent = [](std::pair<uint32_t, uint8_t>* data,
                          size_t count) noexcept {
       if (count <= 1) return true;
@@ -1205,47 +1544,130 @@ struct LambScalar {
     if (!consistent(big_in.get(), big_in_count) ||
         !consistent(big_frame.get(), big_frame_count))
       return false;
+    // Mask dominance: every operand definition must dominate the required use
+    // mask of its edge (either the user's mask or its single-edge refinement).
+    if (!masks.empty()) {
+      const size_t mn = code.size() + 1;
+      std::unique_ptr<uint32_t[]> tour(new (std::nothrow) uint32_t[2 * mn]{});
+      if (!tour) return false;
+      uint32_t* tin = tour.get();
+      uint32_t* tout = tin + mn;
+      if (!ComputeMaskEulerTour(tin, tout)) return false;
+      auto dom = [&](uint32_t a, uint32_t b) noexcept {
+        return a == kRootMask ||
+               (b != kRootMask && tin[a] <= tin[b] && tout[b] <= tout[a]);
+      };
+      auto dom_edge = [&](uint32_t def_m, uint32_t use_m, MaskOp edge_op,
+                          uint32_t guard_val) noexcept {
+        if (dom(def_m, use_m)) return true;
+        const auto& mi = code[def_m - 1];
+        return mi.GetMaskOp() == edge_op && mi.lhs == guard_val &&
+               dom(masks[def_m - 1], use_m);
+      };
+      for (uint32_t i = 0; i < code.size(); ++i) {
+        const auto& inst = code[i];
+        const uint32_t m = masks[i];
+        using enum Kind;
+        switch (inst.kind) {
+          case kInput:
+          case kLiteral:
+          case kNull:
+            break;
+          case kSelect:
+            if (!dom(masks[inst.lhs], m) ||
+                !dom_edge(masks[SelectThen(i)], m, MaskOp::kIsTrue, inst.lhs) ||
+                !dom_edge(masks[SelectElse(i)], m, MaskOp::kIsNotTrue,
+                          inst.lhs))
+              return false;
+            break;
+          case kCoalesce:
+            if (!dom(masks[inst.lhs], m) ||
+                !dom_edge(masks[inst.rhs], m, MaskOp::kIsNull, inst.lhs))
+              return false;
+            break;
+          case kIfError:
+            if (!dom(masks[inst.lhs], m) ||
+                !dom_edge(masks[inst.rhs], m, MaskOp::kOnError, inst.lhs))
+              return false;
+            break;
+          case kBinary:
+            if (!dom(masks[inst.lhs], m)) return false;
+            if (IsLogical(inst.op)) {
+              const auto mop = inst.op == BinaryOperation::kAnd
+                                   ? MaskOp::kAndRight
+                                   : MaskOp::kOrRight;
+              if (!dom_edge(masks[inst.rhs], m, mop, inst.lhs)) return false;
+            } else if (!dom_edge(masks[inst.rhs], m, MaskOp::kOnOk, inst.lhs)) {
+              return false;
+            }
+            break;
+          case kNullIf:
+            if (!dom(masks[inst.lhs], m) ||
+                !dom_edge(masks[inst.rhs], m, MaskOp::kOnOk, inst.lhs))
+              return false;
+            break;
+          case kCallBuiltin:
+            if (!dom(masks[inst.lhs], m)) return false;
+            for (uint8_t k = 1; k < inst.arity; ++k) {
+              uint32_t cur = masks[CallArg(i, k)];
+              while (!dom(cur, m)) {
+                const auto& mi = code[cur - 1];
+                if (mi.GetMaskOp() != MaskOp::kOnOk) return false;
+                bool earlier = false;
+                for (uint8_t j = 0; j < k; ++j) {
+                  if (mi.lhs == CallArg(i, j)) {
+                    earlier = true;
+                    break;
+                  }
+                }
+                if (!earlier) return false;
+                cur = masks[cur - 1];
+              }
+            }
+            break;
+          default:
+            if (!dom(masks[inst.lhs], m)) return false;
+            break;
+        }
+      }
+    }
+    // Root checks and liveness: multi-root DAGs require every instruction to
+    // be reachable; single-root DAGs forbid dead may_error / has_fatal ops
+    // (and require code.size() == 1 for a standalone leaf root).
+    std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
+    if (!live) return false;
     if (!outputs.empty()) {
-      // Prove reachability before allowing an otherwise dead checked operation
-      // to introduce an observable error.
-      if (has_third != !third_operands.empty() || outputs.size() < 2 ||
-          outputs.size() > UINT32_MAX ||
-          (!EagerArity(code.back()) && !ConstantLeaf(code.back())))
+      if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
+          code.back().kind == Kind::kMask)
         return false;
-      std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
-      if (!live) return false;
       for (auto root : outputs) {
         // Passthrough slice columns are gathered directly from the input.
-        if (root >= code.size() ||
+        if (root >= code.size() || code[root].kind == Kind::kMask ||
+            MaskOf(root) != kRootMask ||
             (code[root].kind == Kind::kInput && SliceInput(code[root].type)))
           return false;
         live[root] = true;
       }
-      for (size_t i = code.size(); i-- > 0;) {
-        const auto& inst = code[i];
-        if (!live[i] || !DagValue(inst)) return false;
-        if (inst.kind == Kind::kInput || ConstantLeaf(inst)) continue;
-        const auto arity = EagerArity(inst);
-        if (!arity) return false;
-        live[inst.lhs] = true;
-        if (arity >= 2) live[inst.rhs] = true;
-        if (arity == 3) live[ThirdOperand(i)] = true;
-      }
-      return true;
+    } else {
+      if (code.back().kind == Kind::kMask ||
+          MaskOf(code.size() - 1) != kRootMask)
+        return false;
+      if (code.back().kind == Kind::kInput || ConstantLeaf(code.back()))
+        return code.size() == 1;
+      live[code.size() - 1] = true;
     }
-    if (code.back().kind == Kind::kInput || ConstantLeaf(code.back()))
-      return code.size() == 1;
-    return (HandlesError(code.back().kind) || IsCast(code.back().kind) ||
-            code.back().kind == Kind::kUnary ||
-            code.back().kind == Kind::kCallBuiltin ||
-            code.back().kind == Kind::kInSet ||
-            code.back().kind == Kind::kEmptyIn ||
-            code.back().kind == Kind::kCheckBool ||
-            code.back().kind == Kind::kNullIf ||
-            code.back().kind == Kind::kBinary ||
-            code.back().kind == Kind::kSelect ||
-            code.back().kind == Kind::kCoalesce) &&
-           (!tree || first(id - 1) == 0);
+    for (size_t i = code.size(); i-- > 0;) {
+      if (!live[i]) {
+        if (!outputs.empty()) return false;
+        if (InstMayError(i) || InstHasFatal(i, MaterializeLiteral(i)))
+          return false;
+        continue;
+      }
+      if (const uint32_t m = MaskOf(i); m != kRootMask) live[m - 1] = true;
+      ForEachOperand(static_cast<uint32_t>(i),
+                     [&](uint32_t child, Mask) { live[child] = true; });
+    }
+    return true;
   }
 };
 static_assert(sizeof(LambScalar::Inst) <= 16);

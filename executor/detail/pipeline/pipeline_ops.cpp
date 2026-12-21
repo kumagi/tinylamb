@@ -4936,20 +4936,41 @@ struct ScalarCell {
   Value Read() const { return value ? *value : column->ValueAt(physical); }
 };
 
+struct StageLaneWorkspace {
+  std::span<uint8_t> mask_active;
+  std::span<uint8_t> has_err;
+  std::span<Status> errs;
+};
+
+struct OwnedStageLaneWorkspace {
+  std::vector<uint8_t> mask_active;
+  std::vector<uint8_t> has_err;
+  std::vector<Status> errs;
+  void Ensure(size_t n) {
+    if (mask_active.size() < n) mask_active.resize(n);
+    if (has_err.size() < n) has_err.resize(n);
+    if (errs.size() < n) errs.resize(n);
+  }
+  StageLaneWorkspace View() noexcept { return {mask_active, has_err, errs}; }
+};
+
 // Ordinary execution, pair evaluation and checked-kernel replay share the
-// same instruction order, nullable control flow and error handlers.
-Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
-                         std::span<Value> values,
-                         std::span<const LambScalar::InstMeta> meta,
-                         auto&& load, LambStageArena* arena = nullptr,
-                         size_t end = SIZE_MAX,
-                         std::span<const Value> passing = {},
-                         std::span<const uint32_t> sources = {},
-                         std::span<const uint8_t> ready = {}) {
+// same topological explicit-mask SSA semantics, nullable control flow, and
+// left-to-right SQL error propagation. Fatal errors (MustAbort) return
+// immediately and are never captured by IFERROR/ISERROR/NULLIFERROR.
+Status EvaluateStageLane(
+    const LambProjectionStage::Bound& bound, std::span<Value> values,
+    std::span<const LambScalar::InstMeta> meta, StageLaneWorkspace ws,
+    auto&& load, LambStageArena* arena = nullptr,
+    std::span<const uint8_t> live_slice = {}, uint32_t target_root = UINT32_MAX,
+    std::span<const Value> passing = {}, std::span<const uint32_t> sources = {},
+    std::span<const uint8_t> ready = {}) {
   const auto& stage = bound.stage;
-  const auto& code = stage.program.code;
+  const auto& program = stage.program;
+  const auto& code = program.code;
   const auto& literals = bound.literals;
   using enum LambScalar::Kind;
+  const bool has_sc = !meta.empty();
   // Pair evaluation has no batch arena. Keep any selected temporaries
   // charged until the lane has finished consuming them.
   std::optional<LambStageArena> local;
@@ -4957,15 +4978,21 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
     if (!arena) arena = &local.emplace();
     return *arena;
   };
+  auto is_null_val = [&](uint32_t u) -> bool {
+    const auto& src = code[u];
+    if (LambScalar::SliceInput(src.type)) {
+      if (src.kind == kInput) return load(stage.inputs[src.lhs]).Missing();
+      if (src.kind == kLiteral) return false;
+    }
+    return values[u].IsNull();
+  };
   auto finish_branch = [&](size_t parent, size_t child) {
-    // Tree arms have one consumer. A DAG can reuse the left of NULLIF.
+    // Explicit-mask SSA allows DAG sharing across branches; never move out of
+    // values[child].
     if (LambScalar::SliceInput(code[parent].type)) {
-      values[parent] =
-          code[child].kind == kInput
-              ? load(stage.inputs[code[child].lhs]).Read()
-          : stage.program.outputs.empty() && !stage.program.IsPredicate()
-              ? std::move(values[child])
-              : values[child];
+      values[parent] = code[child].kind == kInput
+                           ? load(stage.inputs[code[child].lhs]).Read()
+                           : values[child];
       return;
     }
     values[parent] = code[parent].kind != kNullIfError &&
@@ -4973,27 +5000,117 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          ? PromoteBranchToDouble(values[child])
                          : values[child];
   };
-  for (size_t id = 0; id < code.size() && id < end; ++id) {
+  // Returns a non-ok Status iff evaluation must exit immediately (fatal error,
+  // pure eager DAG, or an uncaught output root in a full-lane multi-root pass
+  // so a later root cannot shadow it with an arena OOM).
+  auto record_err = [&](size_t id, Status st) -> Status {
+    if (BatchExpression::MustAbort(st) || !has_sc) return st;
+    ws.has_err[id] = 1;
+    ws.errs[id] = std::move(st);
+    if (live_slice.empty() && !program.outputs.empty() &&
+        std::ranges::find(program.outputs, static_cast<uint32_t>(id)) !=
+            program.outputs.end()) {
+      return ws.errs[id];
+    }
+    return Status::kSuccess;
+  };
+  auto err_at = [&](uint32_t u) -> bool {
+    return has_sc && ws.has_err[u] != 0;
+  };
+  for (size_t id = 0; id < code.size(); ++id) {
+    if (!live_slice.empty() && !live_slice[id]) continue;
     if (id < ready.size() && ready[id]) continue;
     const auto& inst = code[id];
+    if (has_sc) {
+      ws.has_err[id] = 0;
+      const uint32_t m = program.MaskOf(id);
+      if (m != LambScalar::kRootMask && !ws.mask_active[m - 1]) {
+        if (inst.kind == kMask) ws.mask_active[id] = 0;
+        continue;
+      }
+    }
     const Value* reused =
         !sources.empty() && sources[id] ? &passing[sources[id] - 1] : nullptr;
     switch (inst.kind) {
+      case kMask: {
+        using MO = LambScalar::MaskOp;
+        const uint32_t src = inst.lhs;
+        const bool failed = err_at(src);
+        bool active = false;
+        switch (inst.GetMaskOp()) {
+          case MO::kIsTrue:
+            active = !failed && !is_null_val(src) && values[src].Truthy();
+            break;
+          case MO::kIsNotTrue:
+            active = !failed && (is_null_val(src) || !values[src].Truthy());
+            break;
+          case MO::kIsNull:
+            active = !failed && is_null_val(src);
+            break;
+          case MO::kAndRight:
+            active = !failed && (is_null_val(src) || values[src].Truthy());
+            break;
+          case MO::kOrRight:
+            active = !failed && (is_null_val(src) || !values[src].Truthy());
+            break;
+          case MO::kOnOk:
+            active = !failed;
+            break;
+          case MO::kOnError:
+            active = failed;
+            break;
+        }
+        ws.mask_active[id] = active ? 1U : 0U;
+        break;
+      }
       case kNull:
         values[id] = Value();
         break;
       case kIsError:
-        values[id] = Value(0);
+        values[id] = Value(err_at(inst.lhs) ? 1 : 0);
         break;
       case kNullIfError:
-        finish_branch(id, inst.lhs);
+        if (err_at(inst.lhs))
+          values[id] = Value();
+        else
+          finish_branch(id, inst.lhs);
         break;
       case kIfError:
-      case kSelect:
-      case kCoalesce:
-        // Only the final arm falls through to the parent instruction.
-        finish_branch(id, id - 1);
+        if (!err_at(inst.lhs)) {
+          finish_branch(id, inst.lhs);
+        } else if (err_at(inst.rhs)) {
+          RETURN_IF_FAIL(record_err(id, ws.errs[inst.rhs]));
+        } else {
+          finish_branch(id, inst.rhs);
+        }
         break;
+      case kSelect: {
+        if (err_at(inst.lhs)) {
+          RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
+          break;
+        }
+        const bool take =
+            !values[inst.lhs].IsNull() && values[inst.lhs].Truthy();
+        const uint32_t arm =
+            take ? program.SelectThen(id) : program.SelectElse(id);
+        if (err_at(arm))
+          RETURN_IF_FAIL(record_err(id, ws.errs[arm]));
+        else
+          finish_branch(id, arm);
+        break;
+      }
+      case kCoalesce: {
+        if (err_at(inst.lhs)) {
+          RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
+          break;
+        }
+        const uint32_t arm = is_null_val(inst.lhs) ? inst.rhs : inst.lhs;
+        if (err_at(arm))
+          RETURN_IF_FAIL(record_err(id, ws.errs[arm]));
+        else
+          finish_branch(id, arm);
+        break;
+      }
       case kInput:
         // Slice consumers borrow directly. A standalone root must publish
         // the selected value before the input batch is released.
@@ -5013,9 +5130,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           values[id] = inst.LiteralValue(literals[inst.lhs]);
           break;
         }
-        if (!stage.program.MaterializeLiteral(
-                id, meta.empty() ? 0 : meta[id].parent))
-          break;
+        const bool need_desc = meta.empty() ? program.MaterializeLiteral(id)
+                                            : meta[id].NeedsSliceDesc();
+        if (!need_desc) break;
         const auto text =
             LambScalar::LiteralText(literals.data() + literals[inst.lhs]);
         const auto* slice = storage().Borrow(text);
@@ -5025,11 +5142,11 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                          : Value(std::string(slice->View()));
         break;
       }
-      case kInProbe:
-        if (!LambScalar::SliceInput(inst.type)) values[id] = values[inst.lhs];
-        break;
       case kEmptyIn:
-        values[id] = Value(false);
+        if (err_at(inst.lhs))
+          RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
+        else
+          values[id] = Value(false);
         break;
       case kCheckBool:
       case kPromoteNumeric:
@@ -5043,6 +5160,54 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
         if (reused) {
           values[id] = *reused;
           break;
+        }
+        if (inst.kind == kBinary && LambScalar::IsLogical(inst.op)) {
+          if (err_at(inst.lhs)) {
+            RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
+            break;
+          }
+          const auto need = NeedsBooleanRight(inst.op, values[inst.lhs]);
+          if (!need.HasValue()) {
+            RETURN_IF_FAIL(record_err(id, need.GetStatus()));
+            break;
+          }
+          if (!need.Value()) {
+            values[id] = Value(inst.op == BinaryOperation::kOr);
+            break;
+          }
+          if (err_at(inst.rhs)) {
+            RETURN_IF_FAIL(record_err(id, ws.errs[inst.rhs]));
+            break;
+          }
+          auto res =
+              TryEvaluateBinary(inst.op, values[inst.lhs], values[inst.rhs]);
+          if (!res.HasValue())
+            RETURN_IF_FAIL(record_err(id, res.GetStatus()));
+          else
+            values[id] = res.MoveValue();
+          break;
+        }
+        const bool has_arg1 = inst.kind == kBinary || inst.kind == kNullIf ||
+                              (inst.kind == kCallBuiltin && inst.arity >= 2);
+        const uint32_t arg1 = inst.kind == kCallBuiltin && inst.arity >= 2
+                                  ? program.CallArg(id, 1)
+                                  : inst.rhs;
+        const uint32_t arg2 = inst.kind == kCallBuiltin && inst.arity == 3
+                                  ? program.CallArg(id, 2)
+                                  : UINT32_MAX;
+        if (has_sc) {
+          if (ws.has_err[inst.lhs]) {
+            RETURN_IF_FAIL(record_err(id, ws.errs[inst.lhs]));
+            break;
+          }
+          if (has_arg1 && ws.has_err[arg1]) {
+            RETURN_IF_FAIL(record_err(id, ws.errs[arg1]));
+            break;
+          }
+          if (arg2 != UINT32_MAX && ws.has_err[arg2]) {
+            RETURN_IF_FAIL(record_err(id, ws.errs[arg2]));
+            break;
+          }
         }
         auto result = [&]() -> StatusOr<Value> {
           const auto& arg = values[inst.lhs];
@@ -5082,8 +5247,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           if (source == ValueType::kNumeric ||
               (inst.type == ValueType::kNumeric &&
                source != ValueType::kVarChar) ||
-              (pair && code[inst.rhs].type == ValueType::kNumeric)) {
-            if (pair) return EvaluateLambNumeric(inst, arg, values[inst.rhs]);
+              (pair && code[arg1].type == ValueType::kNumeric)) {
+            if (pair) return EvaluateLambNumeric(inst, arg, values[arg1]);
             return EvaluateLambNumeric(inst, arg, Value());
           }
           auto cast = [&](const Value& input) {
@@ -5121,10 +5286,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               }
               return values[i];
             };
-            const Value args[] = {arg, argument(inst.rhs),
-                                  inst.arity == 3
-                                      ? argument(stage.program.ThirdOperand(id))
-                                      : Value()};
+            const Value args[] = {
+                arg, argument(arg1),
+                arg2 != UINT32_MAX ? argument(arg2) : Value()};
             return ExecuteFixedBuiltin(inst.builtin, {args, inst.arity});
           }
           if (LambScalar::SliceInput(source)) {
@@ -5134,22 +5298,19 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
               if (src.kind == kLiteral) return ScalarCell{};
               return ScalarCell{.value = &values[i]};
             };
-            const auto left_id = stage.program.ProbeSource(inst.lhs);
+            const auto left_id = inst.lhs;
             const auto left = text_cell(left_id);
             if (inst.kind == kUnary)
               return Value(left.Missing() ==
                            (inst.unary == UnaryOperation::kIsNull));
-            const bool binary =
-                inst.kind == kBinary || inst.kind == kNullIf || inst.arity >= 2;
+            const bool binary = has_arg1;
             const bool integer_arg = inst.kind == kCallBuiltin &&
                                      inst.arity >= 2 &&
-                                     code[inst.rhs].type == ValueType::kInt64;
-            const auto right = integer_arg
-                                   ? ScalarCell{.value = &values[inst.rhs]}
-                               : binary ? text_cell(inst.rhs)
-                                        : ScalarCell{};
-            const auto third =
-                inst.arity == 3 ? stage.program.ThirdOperand(id) : UINT32_MAX;
+                                     code[arg1].type == ValueType::kInt64;
+            const auto right = integer_arg ? ScalarCell{.value = &values[arg1]}
+                               : binary    ? text_cell(arg1)
+                                           : ScalarCell{};
+            const auto third = arg2;
             const bool text_third =
                 third != UINT32_MAX && LambScalar::SliceInput(code[third].type);
             const auto replacement =
@@ -5180,9 +5341,8 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (left.PlainText(source) &&
                 (!length || signed_integer(*length)) &&
                 (!text_third || replacement.PlainText(code[third].type)) &&
-                (!binary ||
-                 (integer_arg ? signed_integer(*right.value)
-                              : right.PlainText(code[inst.rhs].type)))) {
+                (!binary || (integer_arg ? signed_integer(*right.value)
+                                         : right.PlainText(code[arg1].type)))) {
               const auto lhs = view(left, left_id);
               if (LambScalar::IsCast(inst.kind)) {
                 auto parsed = TryCastScalarText(
@@ -5193,7 +5353,7 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                   return Value();
                 return parsed;
               }
-              const auto rhs = binary && !integer_arg ? view(right, inst.rhs)
+              const auto rhs = binary && !integer_arg ? view(right, arg1)
                                                       : std::string_view{};
               if (inst.kind == kCallBuiltin &&
                   LambScalar::SliceInput(inst.type)) {
@@ -5241,17 +5401,17 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
             if (LambScalar::IsCast(inst.kind)) return cast(read(left, left_id));
             if (inst.kind == kCallBuiltin) {
               std::vector<Value> args{read(left, left_id)};
-              if (binary) args.push_back(read(right, inst.rhs));
+              if (binary) args.push_back(read(right, arg1));
               if (length) args.push_back(*length);
               if (text_third) args.push_back(read(replacement, third));
               return ExecuteFunction(
                   std::string(ScalarFunctionName(inst.builtin)), args);
             }
             return TryEvaluateBinary(inst.op, read(left, left_id),
-                                     read(right, inst.rhs));
+                                     read(right, arg1));
           }
           if (inst.kind == kUnary) return TryEvaluateUnary(inst.unary, arg);
-          return TryEvaluateBinary(inst.op, arg, values[inst.rhs]);
+          return TryEvaluateBinary(inst.op, arg, values[arg1]);
         }();
         if (result.HasValue()) {
           if (inst.kind == kNullIf) {
@@ -5264,47 +5424,19 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
           }
           break;
         }
-        if (BatchExpression::MustAbort(result.GetStatus()))
-          return result.GetStatus();
-        const auto handler = meta.empty() ? 0 : meta[id].handler;
-        if (!handler) return result.GetStatus();
-        if (code[handler].kind == kIfError) {
-          // Continue at the first instruction of the fallback.
-          id = code[handler].lhs;
-          continue;
-        }
-        id = handler;
-        values[id] = code[id].kind == kIsError ? Value(1) : Value();
+        RETURN_IF_FAIL(record_err(id, result.GetStatus()));
         break;
       }
     }
-    // A completed branch may itself decide an enclosing branch.
-    using Mask = LambScalar::Mask;
-    while (!meta.empty() && meta[id].next != Mask::kAll) {
-      const auto parent = meta[id].parent;
-      const auto& branch = code[parent];
-      const auto next = meta[id].next;
-      if (next == Mask::kThen) {
-        // The loop increment enters THEN, or ELSE after skipping THEN.
-        if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
-        break;
-      }
-      if (next == Mask::kAndRight || next == Mask::kOrRight) {
-        ASSIGN_OR_RETURN(bool, active,
-                         NeedsBooleanRight(branch.op, values[id]));
-        if (active) break;
-        values[parent] = Value(next == Mask::kOrRight);
-      } else {
-        if (next == Mask::kMissing) {
-          const bool missing =
-              code[id].kind == kInput && LambScalar::SliceInput(code[id].type)
-                  ? load(stage.inputs[code[id].lhs]).Missing()
-                  : values[id].IsNull();
-          if (missing) break;
-        }
-        finish_branch(parent, id);
-      }
-      id = parent;
+  }
+  if (has_sc) {
+    if (target_root != UINT32_MAX) {
+      if (ws.has_err[target_root]) return ws.errs[target_root];
+    } else if (program.outputs.empty()) {
+      if (ws.has_err[code.size() - 1]) return ws.errs[code.size() - 1];
+    } else {
+      for (const uint32_t root : program.outputs)
+        if (ws.has_err[root]) return ws.errs[root];
     }
   }
   return Status::kSuccess;
@@ -5358,11 +5490,14 @@ StatusOr<size_t> InterpretPassingRows(
   std::vector<Value> predicate(filter.stage.program.code.size());
   std::vector<Value> values;
   std::vector<std::vector<LambScalar::InstMeta>> controls;
+  OwnedStageLaneWorkspace ws;
+  if (!links.filter_meta.empty()) ws.Ensure(predicate.size());
   controls.reserve(maps.size());
   for (const auto* map : maps) {
     const auto& program = map->stage.program;
     values.resize(std::max(values.size(), program.code.size()));
     controls.push_back(program.ControlMeta());
+    if (!controls.back().empty()) ws.Ensure(program.code.size());
   }
   size_t count = 0;
   for (size_t lane = 0; lane < input.Size(); ++lane) {
@@ -5370,16 +5505,16 @@ StatusOr<size_t> InterpretPassingRows(
       return ScalarCell{&input.ColumnAt(slot), input.MapRowIndex(lane)};
     };
     scratch.FinishLane();
-    RETURN_IF_FAIL(EvaluateStageLane(filter, predicate, links.filter_meta, load,
-                                     &scratch));
+    RETURN_IF_FAIL(EvaluateStageLane(filter, predicate, links.filter_meta,
+                                     ws.View(), load, &scratch));
     if (predicate.back().IsNull() || !predicate.back().Truthy()) continue;
     logical[count] = static_cast<uint32_t>(lane);
     auto remaining = results;
     for (size_t i = 0; i < maps.size(); ++i) {
       const auto& program = maps[i]->stage.program;
-      RETURN_IF_FAIL(EvaluateStageLane(*maps[i], values, controls[i], load,
-                                       &scratch, program.code.size(), predicate,
-                                       links.sources[i]));
+      RETURN_IF_FAIL(EvaluateStageLane(*maps[i], values, controls[i], ws.View(),
+                                       load, &scratch, {}, UINT32_MAX,
+                                       predicate, links.sources[i]));
       RETURN_IF_FAIL(
           StoreStageRoots(program, values, remaining, count, output));
     }
@@ -5394,34 +5529,50 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
   const auto& program = bound.stage.program;
   std::vector<Value> values(program.code.size());
   const auto meta = program.ControlMeta();
+  OwnedStageLaneWorkspace ws;
+  if (!meta.empty()) ws.Ensure(program.code.size());
   const auto mask = program.InvariantMask();
   std::span<const uint8_t> ready;
-  auto evaluate = [&](size_t lane, size_t end) {
+  auto evaluate = [&](size_t lane, std::span<const uint8_t> live_slice = {},
+                      uint32_t target_root = UINT32_MAX) {
     const auto physical = input.MapRowIndex(lane);
     return EvaluateStageLane(
-        bound, values, meta,
+        bound, values, meta, ws.View(),
         [&](size_t slot) {
           return ScalarCell{&input.ColumnAt(slot), physical};
         },
-        arena, end, {}, {}, ready);
+        arena, live_slice, target_root, {}, {}, ready);
   };
   for (size_t lane = 0; lane < input.Size(); ++lane) {
     if (lane % kDefaultVectorSize == 0)
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    const auto status = evaluate(lane, values.size());
+    const auto status = evaluate(lane);
     if (!status.ok()) {
       if (BatchExpression::MustAbort(status)) return status;
-      // Eager fixed-width roots follow first-use order. A later
-      // output can fail on an earlier row. Replay only on error, by
-      // increasing definition prefix, to recover column-major order.
-      size_t end = 0;
-      for (auto root : program.outputs) {
-        if (root < end) continue;
-        end = static_cast<size_t>(root) + 1;
-        for (size_t r = lane; r < input.Size(); ++r) {
-          if (r % kDefaultVectorSize == 0)
-            RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-          RETURN_IF_FAIL(evaluate(r, end));
+      // A later output can fail on an earlier row. Replay only on error,
+      // evaluating each output root's exact reachable SSA slice in declared
+      // output order to recover column-major first-error semantics.
+      if (!program.outputs.empty()) {
+        std::vector<uint8_t> live_slice(program.code.size(), 0);
+        for (const uint32_t root : program.outputs) {
+          std::fill(live_slice.begin(), live_slice.end(), 0);
+          live_slice[root] = 1;
+          for (size_t i = static_cast<size_t>(root) + 1; i-- > 0;) {
+            if (!live_slice[i]) continue;
+            if (const uint32_t m = program.MaskOf(i);
+                m != LambScalar::kRootMask)
+              live_slice[m - 1] = 1;
+            program.ForEachOperand(static_cast<uint32_t>(i),
+                                   [&](uint32_t child, LambScalar::Mask) {
+                                     live_slice[child] = 1;
+                                   });
+          }
+          for (size_t r = lane; r < input.Size(); ++r) {
+            if (r % kDefaultVectorSize == 0)
+              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+            if (arena) arena->FinishLane();
+            RETURN_IF_FAIL(evaluate(r, live_slice, root));
+          }
         }
       }
       return status;
@@ -5558,6 +5709,11 @@ BatchExpression::RowEvaluator::RowEvaluator(const BatchExpression* predicate)
         required_width_ = std::ranges::max(stage.inputs) + 1;
       values_.resize(stage.program.code.size());
       meta_ = stage.program.ControlMeta();
+      if (!meta_.empty()) {
+        mask_active_.resize(stage.program.code.size());
+        has_err_.resize(stage.program.code.size());
+        errs_.resize(stage.program.code.size());
+      }
     } else if (auto* bc = std::get_if<Bytecode>(binding_)) {
       for (const auto& inst : bc->program->Instructions())
         if (inst.opcode == BytecodeOp::kLoadColumn)
@@ -5571,11 +5727,13 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
   if (!ReadsOnlyPrefix(left.Count() + (right ? right->Count() : 0)))
     return std::nullopt;
   if (auto* bound = std::get_if<LambProjectionStage::Bound>(binding_)) {
-    RETURN_IF_FAIL(EvaluateStageLane(*bound, values_, meta_, [&](size_t slot) {
-      const auto& value =
-          slot < left.Count() ? left[slot] : (*right)[slot - left.Count()];
-      return ScalarCell{.value = &value};
-    }));
+    RETURN_IF_FAIL(EvaluateStageLane(
+        *bound, values_, meta_, {mask_active_, has_err_, errs_},
+        [&](size_t slot) {
+          const auto& value =
+              slot < left.Count() ? left[slot] : (*right)[slot - left.Count()];
+          return ScalarCell{.value = &value};
+        }));
     return values_.back().Truthy();
   }
   if (auto* bc = std::get_if<Bytecode>(binding_)) {
@@ -5606,10 +5764,13 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
     const auto l = left.MapRowIndex(lhs), r = right.MapRowIndex(rhs);
     if (l >= left.PhysicalSize() || r >= right.PhysicalSize())
       return Status::kInvalidArgument;
-    RETURN_IF_FAIL(EvaluateStageLane(*bound, values_, meta_, [&](size_t slot) {
-      if (slot < left.ColumnCount()) return ScalarCell{&left.ColumnAt(slot), l};
-      return ScalarCell{&right.ColumnAt(slot - left.ColumnCount()), r};
-    }));
+    RETURN_IF_FAIL(EvaluateStageLane(
+        *bound, values_, meta_, {mask_active_, has_err_, errs_},
+        [&](size_t slot) {
+          if (slot < left.ColumnCount())
+            return ScalarCell{&left.ColumnAt(slot), l};
+          return ScalarCell{&right.ColumnAt(slot - left.ColumnCount()), r};
+        }));
     return values_.back().Truthy();
   }
   if (auto* bc = std::get_if<Bytecode>(binding_))

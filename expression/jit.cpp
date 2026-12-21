@@ -1474,7 +1474,7 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     return std::nullopt;
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
-  constexpr uint8_t kStageAbiVersion = 1;
+  constexpr uint8_t kStageAbiVersion = 2;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -1501,9 +1501,14 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     key.append(reinterpret_cast<const char*>(&roots), sizeof(roots));
     for (auto id : program->outputs)
       key.append(reinterpret_cast<const char*>(&id), sizeof(id));
-    const auto thirds = program->third_operands.size();
-    key.append(reinterpret_cast<const char*>(&thirds), sizeof(thirds));
-    for (auto id : program->third_operands)
+    const auto mask_count = program->masks.size();
+    key.append(reinterpret_cast<const char*>(&mask_count), sizeof(mask_count));
+    for (auto m : program->masks)
+      key.append(reinterpret_cast<const char*>(&m), sizeof(m));
+    const auto extra_count = program->extra_operands.size();
+    key.append(reinterpret_cast<const char*>(&extra_count),
+               sizeof(extra_count));
+    for (auto id : program->extra_operands)
       key.append(reinterpret_cast<const char*>(&id), sizeof(id));
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
@@ -3615,72 +3620,8 @@ struct InnerArgBuilder {
   }
 };
 
-// Returns true iff EmitStage lowers `inst` without calling an external
-// runtime helper that can report a fatal failure or touch LambStageArena.
-bool IsInlineStageBuiltin(const LambScalar& program,
-                          const LambScalar::Inst& inst) noexcept {
-  if (IsIntegerDatePart(inst.builtin)) return true;
-  const auto source = program.code[inst.lhs].type;
-  if (inst.type == ValueType::kNumeric || source == ValueType::kNumeric ||
-      (inst.arity == 2 && program.code[inst.rhs].type == ValueType::kNumeric))
-    return false;
-  using enum ScalarFunctionId;
-  if (LambScalar::SliceInput(source)) {
-    if (LambScalar::SliceInput(inst.type)) return false;
-    return LambScalar::ByteLength(inst.builtin, source) ||
-           inst.builtin == kLength || inst.builtin == kCharLength ||
-           inst.builtin == kCharacterLength || inst.builtin == kStartsWith ||
-           inst.builtin == kEndsWith || inst.builtin == kAscii;
-  }
-  switch (inst.builtin) {
-    case kGreatest:
-    case kLeast:
-    case kSafeAdd:
-    case kSafeSubtract:
-    case kSafeMultiply:
-    case kSafeDivide:
-    case kSafeNegate:
-    case kAbs:
-    case kSign:
-    case kIsInf:
-    case kIsNan:
-    case kInternalBitAnd:
-    case kInternalBitOr:
-    case kInternalBitXor:
-    case kInternalShiftLeft:
-    case kInternalShiftRight:
-    case kDiv:
-    case kMod:
-    case kBitCount:
-      return true;
-    case kRound:
-    case kTrunc:
-    case kTruncate:
-    case kCeil:
-    case kCeiling:
-    case kFloor:
-      return inst.arity < 2;
-    default:
-      return false;
-  }
-}
-
 bool CanSinkStageErrors(const LambScalar* program) noexcept {
-  if (!program) return true;
-  // Arena-using stages must stop at the first error so a later lane cannot
-  // allocate or record a fatal arena status (OOM/corrupt/too-big) that would
-  // shadow an earlier lane's SQL error on replay.
-  if (program->NeedsArena()) return false;
-  using enum LambScalar::Kind;
-  for (const auto& inst : program->code) {
-    if (inst.kind == kCallBuiltin && !IsInlineStageBuiltin(*program, inst))
-      return false;
-    if (inst.kind == kBinary &&
-        program->code[inst.lhs].type == ValueType::kVarChar &&
-        LambScalar::IsLike(inst.op))
-      return false;
-  }
-  return true;
+  return !program || program->CanSinkErrors();
 }
 
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
@@ -4047,54 +3988,44 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       span<const Checked> passing = {},
                       span<const uint32_t> sources = {},
                       Val** arena_dirty = nullptr, Val** err_io = nullptr) {
-    // Numeric DAGs can contain unused checked instructions. They run
-    // eagerly in the interpreter, including their error checks.
-    Val* eager_error = BFalse(u);
-    const bool masked = program.HasShortCircuit();
-    const auto meta = masked && has_call(&program)
-                          ? program.Analyze()
-                          : vector<LambScalar::InstMeta>{};
+    // Unified explicit-mask SSA error model: every instruction carries its own
+    // catchable SQL error bit in values[id].failed (fatal/arena failures live
+    // separately in runtime_failure and are never absorbed by IFERROR).
+    // `uncaught_error` prevents a later arena/helper call from shadowing an
+    // earlier uncaught SQL error (any op in a pure eager DAG, or an already
+    // completed output root in a multi-root DAG).
+    const bool has_sc = program.HasShortCircuit();
+    Val* uncaught_error = BFalse(u);
+    const auto meta =
+        has_call(&program) ? program.Analyze() : vector<LambScalar::InstMeta>{};
+    vector<uint8_t> is_root;
+    if (!program.outputs.empty() && has_call(&program)) {
+      is_root.assign(program.code.size(), 0);
+      for (const uint32_t r : program.outputs) is_root[r] = 1;
+    }
+    auto note_uncaught = [&](size_t id, Val* err) {
+      if (!has_sc || (!is_root.empty() && is_root[id]))
+        uncaught_error = u.Or(uncaught_error, err);
+    };
     auto raw_literal = [&](uint32_t operand) {
-      const auto id = program.ProbeSource(operand);
-      return program.code[id].kind == LambScalar::Kind::kLiteral &&
-             !program.MaterializeLiteral(id,
-                                         meta.empty() ? 0 : meta[id].parent);
+      return program.code[operand].kind == LambScalar::Kind::kLiteral &&
+             (meta.empty() || !meta[operand].NeedsSliceDesc());
     };
     Val* runtime_failure = BFalse(u);
-    vector<Checked> values;
     const auto count = hoist.empty() ? program.code.size() : hoist.size();
+    vector<Checked> values;
     values.reserve(count);
+    vector<Val*> mask_vals(program.masks.empty() ? 0 : count, nullptr);
+    auto mask_of = [&](size_t id) -> Val* {
+      const uint32_t m = program.MaskOf(id);
+      return m == LambScalar::kRootMask ? BTrue(u) : mask_vals[m - 1];
+    };
     auto call_active = [&](Val* missing_arg, Val* child_failed) {
-      using Mask = LambScalar::Mask;
       auto* active =
-          u.Not(u.Or(missing_arg, masked ? child_failed : eager_error));
+          u.And(mask_of(values.size()),
+                u.Not(u.Or(missing_arg, u.Or(child_failed, uncaught_error))));
       active = u.And(active, u.Not(runtime_failure));
       if (invalid_code) active = u.And(active, u.Not(invalid_code));
-      for (size_t i = values.size(); !meta.empty() && meta[i].guard;
-           i = meta[i].guard) {
-        const auto mask = meta[i].mask;
-        const auto& op = program.code[meta[i].guard];
-        const auto& left = values[op.lhs];
-        if (mask == Mask::kRecovery) {
-          active = u.And(active, left.failed);
-          continue;
-        }
-        active = u.And(active, u.Not(left.failed));
-        if (mask == Mask::kAfterBoth)
-          active = u.And(active, u.Not(values[op.rhs].failed));
-        auto* missing = left.value.is_null;
-        if (mask == Mask::kMissing) {
-          active = u.And(active, missing);
-        } else if (mask == Mask::kThen || mask == Mask::kElse) {
-          auto* take = u.And(u.Not(missing), u.Ne(left.value.bits, u.I64(0)));
-          active = u.And(active, mask == Mask::kThen ? take : u.Not(take));
-        } else if (mask == Mask::kAndRight || mask == Mask::kOrRight) {
-          auto* need = mask == Mask::kAndRight
-                           ? u.Ne(left.value.bits, u.I64(0))
-                           : u.Eq(left.value.bits, u.I64(0));
-          active = u.And(active, u.Or(missing, need));
-        }
-      }
       return active;
     };
     auto mark_arena_dirty = [&](Val* active) {
@@ -4125,7 +4056,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       }
       if (id < cached.size() && cached[id].failed) {
         values.push_back(cached[id]);
-        eager_error = u.Or(eager_error, cached[id].failed);
+        note_uncaught(id, cached[id].failed);
         continue;
       }
       const auto& inst = program.code[id];
@@ -4193,10 +4124,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         auto* code = u.b.CreateExtractValue(res, 1);
         runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
         failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
-        if (!masked) eager_error = u.Or(eager_error, failed);
         value = {u.b.CreateExtractValue(res, 0), u.Eq(code, u.I64(3)),
                  inst.type == ValueType::kDouble};
         if (inst.kind == kNullIf) apply_nullif();
+        note_uncaught(id, failed);
         values.push_back({value, failed, stack_numeric});
         continue;
       }
@@ -4299,9 +4230,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           if (LambScalar::SliceInput(inst.type)) {
             auto* offset = load_in(u.i64, literals, u.I64(inst.lhs));
             value = {Gep(u, u.i64, literals, offset), BFalse(u)};
-            if (program.MaterializeLiteral(
-                    values.size(),
-                    meta.empty() ? 0 : meta[values.size()].parent)) {
+            if (!meta.empty() && meta[id].NeedsSliceDesc()) {
               auto* active = call_active(value.is_null, failed);
               mark_arena_dirty(active);
               auto* slice = u.IfElse(
@@ -4371,7 +4300,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               value.is_null = u.Or(value.is_null, invalid);
             else
               failed = u.Or(failed, invalid);
-            if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
           if (inst.predicate_result) {
@@ -4408,7 +4336,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               else
                 failed = u.Or(failed, invalid);
             }
-            if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
           auto* number = EmitLaneToF64(u, arg);
@@ -4432,7 +4359,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             else
               failed = u.Or(failed, u.Not(valid));
           }
-          if (!masked) eager_error = u.Or(eager_error, failed);
           break;
         }
         case kCallBuiltin: {
@@ -4441,23 +4367,22 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             // Pure integer arithmetic on safe day counts. As for unary
             // operations, enclosing control flow masks inactive failures.
             value = EmitExtractDatePartSsa(u, inst.builtin, arg.value, &failed);
-            if (masked)
-              failed = u.Or(arg.failed, failed);
-            else
-              eager_error = u.Or(eager_error, failed);
+            failed = u.Or(arg.failed, failed);
             break;
           }
+          const uint32_t arg1_id =
+              inst.arity >= 2 ? program.CallArg(id, 1) : 0U;
+          const uint32_t arg2_id =
+              inst.arity == 3 ? program.CallArg(id, 2) : 0U;
           auto* missing_arg = arg.value.is_null;
           auto* child_failed = arg.failed;
           if (inst.arity >= 2) {
-            const auto& right = values[inst.rhs];
+            const auto& right = values[arg1_id];
             if (inst.builtin != ScalarFunctionId::kDateTrunc)
               missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
           }
-          const auto* third = inst.arity == 3
-                                  ? &values[program.ThirdOperand(values.size())]
-                                  : nullptr;
+          const auto* third = inst.arity == 3 ? &values[arg2_id] : nullptr;
           if (third) {
             if (inst.builtin != ScalarFunctionId::kDateDiff)
               missing_arg = u.Or(missing_arg, third->value.is_null);
@@ -4465,11 +4390,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           }
           if (auto direct = EmitNumericBuiltin(
                   u, inst.builtin, arg.value,
-                  inst.arity >= 2 ? &values[inst.rhs].value : nullptr,
+                  inst.arity >= 2 ? &values[arg1_id].value : nullptr,
                   inst.type == ValueType::kDouble, &failed)) {
             value = *direct;
             failed = u.Or(child_failed, failed);
-            if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
           auto* active = call_active(missing_arg, child_failed);
@@ -4484,9 +4408,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       {u.i32, u.i32, u.i64, u.i64, u.i64, u.ptr},
                       write_arg_read_other_mem, {}, {5});
                   uint32_t tag = static_cast<uint32_t>(inst.builtin);
-                  const uint32_t ids[] = {
-                      inst.lhs, inst.rhs,
-                      third ? program.ThirdOperand(values.size()) : 0U};
+                  const uint32_t ids[] = {inst.lhs, arg1_id, arg2_id};
                   Val* words[] = {u.I64(0), u.I64(0), u.I64(0)};
                   for (unsigned i = 0; i < inst.arity; ++i) {
                     const auto& lane = values[ids[i]].value;
@@ -4498,10 +4420,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                      u.b.CreatePtrToInt(lane.bits, u.i64));
                   }
                   const auto second = inst.arity >= 2
-                                          ? program.code[inst.rhs].type
+                                          ? program.code[arg1_id].type
                                           : ValueType::kNull;
                   const auto last =
-                      third ? program.code[ids[2]].type : ValueType::kNull;
+                      third ? program.code[arg2_id].type : ValueType::kNull;
                   const auto signature =
                       FixedSignature(source, second, inst.type) |
                       (static_cast<uint32_t>(last) << 24);
@@ -4513,28 +4435,23 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             auto* code = u.b.CreateExtractValue(res, 1);
             runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
             failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
-            if (!masked) eager_error = u.Or(eager_error, failed);
             value = {u.b.CreateExtractValue(res, 0), u.Ne(code, u.I64(0)),
                      inst.type == ValueType::kDouble};
           };
           if (LambScalar::SliceInput(source)) {
             const unsigned flags =
                 (raw_literal(inst.lhs) ? 1 : 0) |
-                (inst.arity >= 2 && raw_literal(inst.rhs) ? 2 : 0) |
+                (inst.arity >= 2 && raw_literal(arg1_id) ? 2 : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
             if (LambScalar::SliceInput(inst.type)) {
               const bool text_rhs =
                   inst.arity >= 2 &&
-                  LambScalar::SliceInput(program.code[inst.rhs].type);
+                  LambScalar::SliceInput(program.code[arg1_id].type);
               const bool text_third =
-                  third &&
-                  LambScalar::SliceInput(
-                      program.code[program.ThirdOperand(values.size())].type);
-              const unsigned third_flags =
-                  text_third
-                      ? (raw_literal(program.ThirdOperand(values.size())) ? 16
-                                                                          : 0)
-                      : (third ? 8 : 0);
+                  third && LambScalar::SliceInput(program.code[arg2_id].type);
+              const unsigned third_flags = text_third
+                                               ? (raw_literal(arg2_id) ? 16 : 0)
+                                               : (third ? 8 : 0);
               mark_arena_dirty(active);
               auto* res = u.IfElse(
                   active, "text_result",
@@ -4551,9 +4468,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                         callee,
                         {arena_val, u.I32(static_cast<uint32_t>(inst.builtin)),
                          u.I32(flags | third_flags), arg.value.bits,
-                         text_rhs ? values[inst.rhs].value.bits : null_ptr,
+                         text_rhs ? values[arg1_id].value.bits : null_ptr,
                          inst.arity >= 2 && !text_rhs
-                             ? values[inst.rhs].value.bits
+                             ? values[arg1_id].value.bits
                              : u.I64(0),
                          third && !text_third ? third->value.bits : u.I64(0),
                          text_third ? third->value.bits : null_ptr});
@@ -4562,7 +4479,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               auto* code = u.b.CreateExtractValue(res, 1);
               runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));
               failed = u.Or(child_failed, u.Eq(code, u.I64(1)));
-              if (!masked) eager_error = u.Or(eager_error, failed);
               auto* absent = u.Ne(code, u.I64(0));
               value = {u.Sel(absent, null_ptr, u.b.CreateExtractValue(res, 0)),
                        absent};
@@ -4603,7 +4519,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             failed = child_failed;
             if (inst.builtin == kAscii && source != ValueType::kBytes)
               failed = u.Or(failed, u.Ult(u.I64(127), result));
-            if (!masked) eager_error = u.Or(eager_error, failed);
             break;
           }
           fixed_call();
@@ -4614,15 +4529,47 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           value = child.value.is_double
                       ? EmitUnaryDoubleSsa(u, inst.unary, child.value)
                       : EmitUnarySsa(u, inst.unary, child.value, true, &failed);
-          if (masked)
-            failed = u.Or(child.failed, failed);
-          else
-            eager_error = u.Or(eager_error, failed);
+          failed = u.Or(child.failed, failed);
           break;
         }
-        case kInProbe:
-          values.push_back(values[inst.lhs]);
+        case kMask: {
+          if (!mask_vals.empty()) {
+            using MO = LambScalar::MaskOp;
+            const auto& src = values[inst.lhs];
+            Val* ok = u.Not(src.failed);
+            Val* cond = BFalse(u);
+            switch (inst.GetMaskOp()) {
+              case MO::kIsTrue:
+                cond = u.And(ok, u.And(u.Not(src.value.is_null),
+                                       u.Ne(src.value.bits, u.I64(0))));
+                break;
+              case MO::kIsNotTrue:
+                cond = u.And(ok, u.Or(src.value.is_null,
+                                      u.Eq(src.value.bits, u.I64(0))));
+                break;
+              case MO::kIsNull:
+                cond = u.And(ok, src.value.is_null);
+                break;
+              case MO::kAndRight:
+                cond = u.And(ok, u.Or(src.value.is_null,
+                                      u.Ne(src.value.bits, u.I64(0))));
+                break;
+              case MO::kOrRight:
+                cond = u.And(ok, u.Or(src.value.is_null,
+                                      u.Eq(src.value.bits, u.I64(0))));
+                break;
+              case MO::kOnOk:
+                cond = ok;
+                break;
+              case MO::kOnError:
+                cond = src.failed;
+                break;
+            }
+            mask_vals[id] = u.And(mask_of(id), cond);
+          }
+          values.push_back({{u.I64(0), BFalse(u)}, BFalse(u), false});
           continue;
+        }
         case kCheckBool: {
           const auto& input = values[inst.lhs];
           failed = u.Or(input.failed, EmitNonBool(u, input.value));
@@ -4671,8 +4618,9 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           const auto& lhs = values[inst.lhs];
           const bool select = inst.kind == kSelect;
           const bool recover = inst.kind == kIfError;
-          const auto& yes = select ? values[inst.rhs] : lhs;
-          const auto& no = select ? values.back() : values[inst.rhs];
+          const auto& yes = select ? values[program.SelectThen(id)] : lhs;
+          const auto& no =
+              select ? values[program.SelectElse(id)] : values[inst.rhs];
           auto* take = u.Not(recover ? lhs.failed : lhs.value.is_null);
           if (select) take = u.And(take, u.Ne(lhs.value.bits, u.I64(0)));
           const bool floating = inst.type == ValueType::kDouble;
@@ -4755,7 +4703,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
               failed = u.Or(child_failed, u.Eq(result, u.I64(3)));
             }
-            if (!masked) eager_error = u.Or(eager_error, failed);
             value = distinct ? EmitDistinctSsa(u, inst.op, lhs, rhs,
                                                u.Eq(result, u.I64(1)))
                              : SsaLane{u.And(result, u.I64(1)), missing};
@@ -4771,10 +4718,6 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             auto* outside = u.Or(u.Slt(value.bits, u.I64(U64(kDateMinDays))),
                                  u.Sgt(value.bits, u.I64(U64(kDateMaxDays))));
             failed = u.Or(failed, u.And(u.Not(value.is_null), outside));
-          }
-          if (!masked) {
-            eager_error = u.Or(eager_error, failed);
-            break;
           }
           auto* right_error = values[inst.rhs].failed;
           if (LambScalar::IsLogical(inst.op)) {
@@ -4798,6 +4741,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
         value.bits = u.Sel(u.Slt(value.bits, lo), lo,
                            u.Sel(u.Sgt(value.bits, hi), hi, value.bits));
       }
+      note_uncaught(id, failed);
       values.push_back({value, failed, stack_numeric});
     }
     // The preheader computes facts only. A rejected row must never
@@ -4805,8 +4749,14 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     if (!hoist.empty()) return values;
     // Invalid non-NULL input codes invalidate the slice independently of
     // short-circuit suppression of arithmetic errors inside the predicate.
-    auto* failed =
-        u.Or(runtime_failure, masked ? values.back().failed : eager_error);
+    Val* sql_failed = BFalse(u);
+    if (program.outputs.empty()) {
+      sql_failed = values.back().failed;
+    } else {
+      for (const uint32_t root : program.outputs)
+        sql_failed = u.Or(sql_failed, values[root].failed);
+    }
+    auto* failed = u.Or(runtime_failure, sql_failed);
     auto* row_failed = invalid_code ? u.Or(failed, invalid_code) : failed;
     // Sink the error barrier out of the loop only for pure, replayable stages
     // with no fatal runtime_failure channel (S6). Callers discard all output
