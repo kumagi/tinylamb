@@ -391,7 +391,7 @@ struct LambDistinct {
   // DISTINCT ON is either a list of physical operands or expressions in
   // the declared input. An empty list means full-row DISTINCT.
   std::variant<Slots, Expressions> keys;
-  bool ordered{}, derived_unique{};
+  bool ordered{};
 
   [[nodiscard]] const Slots& KeySlots() const {
     static const Slots empty;

@@ -1453,12 +1453,8 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kMinMaxIndex:
       return arity == 1 && std::holds_alternative<LambMinMax>(n.attrs);
     case HighOp::kDistinct:
-      return arity == 1 && n.Distinct() && !n.Distinct()->derived_unique;
     case HighOp::kUniqueAdjacent:
-      return arity == 1 && n.Distinct() &&
-             (n.Distinct()->derived_unique ||
-              (n.Distinct()->KeySlots().empty() &&
-               n.Distinct()->Readers().empty()));
+      return arity == 1 && n.Distinct();
     case HighOp::kWindow:
       return arity == 1 && n.Window() && n.Window()->spec;
     case HighOp::kReduce:
@@ -1681,12 +1677,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       return invalid("unproven incremental sort prefix");
     if (n.op == HighOp::kUniqueAdjacent) {
       const auto& edge = n.inputs.front();
-      if (n.Distinct()->derived_unique) {
-        if (AdjacentKeys(n, code[edge.producer]) != edge.keys)
-          return invalid("unproven adjacent distinct keys");
-      } else if (!edge.keys.empty()) {
-        return invalid("unexpected adjacent distinct keys");
-      }
+      if (AdjacentKeys(n, code[edge.producer]) != edge.keys)
+        return invalid("unproven adjacent distinct keys");
     }
     if (HasJoinKeys(n)) {
       for (size_t side = 0; side < 2; ++side) {
@@ -1881,11 +1873,8 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
         node.attrs = LambOrdering{std::move(top->keys), top->offset};
       }
     }
-    if (auto* distinct = nodes_[i].Distinct();
-        distinct && distinct->derived_unique) {
-      nodes_[i].op = HighOp::kDistinct;
-      distinct->derived_unique = false;
-    }
+    // Adjacency is a result of order analysis for this revision only.
+    if (node.op == HighOp::kUniqueAdjacent) node.op = HighOp::kDistinct;
     const auto& inputs = nodes_[i].inputs;
     for (size_t j = 0; j < inputs.size(); ++j)
       users_[inputs[j].producer].push_back({i, j});
@@ -2854,7 +2843,6 @@ void HighProgram::AnalyzeOrder() {
       case HighOp::kAlias:
       case HighOp::kFilter:
       case HighOp::kSlice:
-      case HighOp::kUniqueAdjacent:
         if (!n.shared_cte) order = keys;
         break;
       case HighOp::kMap:
@@ -2874,7 +2862,6 @@ void HighProgram::AnalyzeOrder() {
         distinct.ordered = !keys.empty();
         if (auto slots = AdjacentKeys(n, input)) {
           n.op = HighOp::kUniqueAdjacent;
-          distinct.derived_unique = true;
           n.inputs.front().keys = std::move(*slots);
           order = keys;
         }

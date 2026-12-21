@@ -441,9 +441,8 @@ HighOp ImportOp(PlanKind kind) {
     case Kind::kTopN:
       return HighOp::kTopN;
     case Kind::kDistinct:
-      return HighOp::kDistinct;
     case Kind::kSortDistinct:
-      return HighOp::kUniqueAdjacent;
+      return HighOp::kDistinct;
     case Kind::kSkipScanDistinct:
       return HighOp::kSkipScanDistinct;
     case Kind::kAggregation:

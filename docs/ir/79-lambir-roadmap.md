@@ -80,6 +80,8 @@
 
 `2b4de838` は LLVM 有効の非 scale CTest 7,026 件中 7,023 件成功・3 件スキップ。対象試験は有効で 650 件成功、無効で 557 件成功・93 件スキップ。SQL・式・OOC の各ファザーは 72・2,190・15 回で異常終了なし。
 
+**W1.3 の隣接 DISTINCT**。物理プランの SortDistinctPlan も [同じ順序解析](73-execution-contract.md) に統合した。以前の計画で隣接処理を選んだという情報を廃止し、取り込みと編集のたびに入力の順序から導出する。[PhysicalSortDistinctRechecksContiguityAfterEditing](../../executor/high_ir_test.cpp) はソートを迂回する入力変更、古い証明の拒否、離れた重複と NULL の排除を確認する。
+
 **W1.3 の順序伝播**。R5 と集約への TopN 要求が、混合射影の直接参照を同じ規則でたどる。計算列があっても順序の接頭辞を保持し、[DISTINCT ON の実行試験](../../executor/high_ir_test.cpp) で先頭行の選択と後続行のエラーを検査する。[projected_run_head](../../lean/TinylambOpt/Execution/DistinctOnTop1.lean) でキーが連続する入力について、直前行との比較と最初の出現の同値性を示した。
 
 **W1.3 の列需要**。右ビルドの SEMI・ANTI・NULL 対応 ANTI は条件を満たせば右の比較キーだけを要求する。[ExistenceJoinBindsOnlyBuildKeysAndKeepsProbeLayout](../../executor/high_ir_test.cpp) でルートと射影下、複合キー、重複、NULL、空のビルド、残余述語による抑止を検査する。[project_build_keys](../../lean/TinylambOpt/Optimizer/SetJoinAndScalarRewrites.lean) はキーの再束縛が正しければ三値の比較列全体が保たれることを示す。

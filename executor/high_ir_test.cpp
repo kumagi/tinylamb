@@ -50,6 +50,7 @@
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
+#include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -9381,6 +9382,57 @@ TEST(HighProgramTest, SortBoundsRequireMatchingPayloadAndKeepExplicitZero) {
   op.op = HighOp::kMinMaxIndex;
   op.attrs = LambMinMax{op.schema.ColumnCount()};
   EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+}
+
+TEST(HighProgramTest, PhysicalSortDistinctRechecksContiguityAfterEditing) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("distinct_edit_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto source = std::make_shared<ValuesPlan>(
+      schema,
+      std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(1)}),
+                       Row({Value()}), Row({Value(2)}), Row({Value()})});
+  auto sorted = std::make_shared<SortPlan>(
+      source, std::vector<SortKey>{{.expression = ColumnValueExp("t.k"),
+                                    .ascending = true,
+                                    .nulls_first = true}});
+  const auto high = ImportHigh(std::make_shared<SortDistinctPlan>(sorted));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto code = high.Instructions();
+  ASSERT_EQ(code.size(), 3U);
+  ASSERT_EQ(code.back().op, HighOp::kUniqueAdjacent);
+  HighProgram::Tail stale(code.begin(), code.end());
+  stale.back().inputs.front().producer = 0;
+  EXPECT_FALSE(VerifyLamb(stale, high.Output()).ok());
+
+  LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
+  ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+  HighQuery query{std::move(edit).Finish(), {}, {}};
+  ASSERT_SUCCESS(query.program.GetStatus());
+  const auto& root = query.program.Instructions().back();
+  EXPECT_EQ(root.op, HighOp::kDistinct);
+  EXPECT_TRUE(root.provided_order.empty());
+  EXPECT_FALSE(root.Distinct()->ordered);
+
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+  PipelineExecutor exec(&ctx, std::move(graph));
+  DataChunk batch;
+  std::array<size_t, 3> counts{};
+  while (exec.NextBatch(&batch))
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      auto v = batch.RowAt(i)[0];
+      if (v.IsNull())
+        ++counts[0];
+      else {
+        ASSERT_TRUE(v == Value(1) || v == Value(2));
+        ++counts[v.value.int_value];
+      }
+    }
+  ASSERT_SUCCESS(exec.GetStatus());
+  EXPECT_EQ(counts, (std::array<size_t, 3>{1, 1, 1}));
 }
 
 TEST(HighProgramTest, RebindingLostIncrementalPrefixRestoresTheWholeSort) {
