@@ -3918,17 +3918,17 @@ bool TryBuildIncrementalSort(const Plan& child,
 // rows are 0.
 constexpr double kSortStartupCost = 1e-3;
 
-Alts ImplementSortStrategy(SortStrategy target, const LE& le, const BPs& ch,
-                           const PP& req, const RC& ctx) {
+Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
   const auto prep = PrepareSortShape(le, req, ch);
-  const bool buf = target == SortStrategy::kBuffered;
-  if (!prep || prep->elided) {
-    return (prep && buf) ? One(prep->child, 0, prep->rows) : Alts{};
-  }
-  const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
-  if (SortStrategyForRows(prep->rows, m) != target) {
+  if (!prep) {
     return {};
   }
+  if (prep->elided) {
+    return One(prep->child, 0, prep->rows);
+  }
+  const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
+  const bool buf =
+      SortStrategyForRows(prep->rows, m) == SortStrategy::kBuffered;
   const double cost =
       std::max(kSortStartupCost,
                buf ? SortCmpCost(prep->rows) : SortSpillCost(prep->rows, m));
@@ -4838,7 +4838,6 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
   namespace d = c::dsl;
   using RA = RuleArgs;
   using Pat = c::Pattern;
-  using SS = SortStrategy;
   static const c::ImplementationRuleSet rules = [] {
     c::ImplementationRuleSet built;
     const auto add = [&](const char* n, Pat p, auto fn,
@@ -4980,13 +4979,8 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                  prep->rows * std::log2(std::max(2.0, prep->rows / groups)),
                  prep->rows);
     });
-    add("sort", d::Sort(), [](const RA& a) {
-      return ImplementSortStrategy(SS::kBuffered, a.le, a.ch, a.req, a.ctx);
-    });
-    add("sort_external_merge", d::Sort(), [](const RA& a) {
-      return ImplementSortStrategy(SS::kExternalMerge, a.le, a.ch, a.req,
-                                   a.ctx);
-    });
+    add("sort", d::Sort(),
+        [](const RA& a) { return ImplementSort(a.le, a.ch, a.req, a.ctx); });
     add1("window", d::Window(), ImplWindow);
     add("topn", d::TopN(), ImplTopN);
     add1("empty", d::Empty(), [](const RA& a) {

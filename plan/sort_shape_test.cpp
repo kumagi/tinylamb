@@ -618,17 +618,16 @@ TEST_F(SortShapeTest, ExplainInfoCarriesTheRuleAndTheDeliveredOrdering) {
   EXPECT_NE(buffered.required_properties.find("k ASC"), std::string::npos)
       << buffered.required_properties;
 
-  // The same contract for the spill shape, under its own rule and name: the
-  // ordering a consumer may rely on does not change with the shape.
+  // The same contract for the spill shape, selected by the unified "sort" rule:
+  // the ordering a consumer may rely on does not change with the shape.
   const double rows = static_cast<double>(SortRowCapacity()) + 1.0;
-  std::vector<PlanAlternative> spilled =
-      ApplySortRule("sort_external_merge", Leaf(), rows);
+  std::vector<PlanAlternative> spilled = ApplySortRule("sort", Leaf(), rows);
   ASSERT_EQ(spilled.size(), 1U);
-  spilled.front().rule_name = "sort_external_merge";
+  spilled.front().rule_name = "sort";
   cascades::AttachPlanExplainInfo(spilled.front(), required,
                                   RuleContext::Empty());
   const PlanExplainInfo& merging = spilled.front().plan->ExplainInfo();
-  EXPECT_EQ(merging.rule_name, "sort_external_merge");
+  EXPECT_EQ(merging.rule_name, "sort");
   EXPECT_EQ(merging.physical_operator, "ExternalMergeSort");
   EXPECT_EQ(merging.provided_properties, buffered.provided_properties);
   EXPECT_EQ(merging.required_properties, buffered.required_properties);
@@ -661,22 +660,19 @@ TEST_F(SortShapeTest, MakeSortPlanPicksTheShapeFromTheRowEstimate) {
   EXPECT_EQ(at->Keys().size(), over->Keys().size());
 }
 
-TEST_F(SortShapeTest, EachRuleOwnsOneSideOfTheSplit) {
+TEST_F(SortShapeTest, UnifiedSortRuleSelectsBothSidesOfTheSplit) {
   const size_t capacity = SortRowCapacity();
   const double below = static_cast<double>(capacity) - 1.0;
   const double above = static_cast<double>(capacity) + 1.0;
 
-  // Below the row capacity: only the buffered rule offers an alternative.
   const std::vector<PlanAlternative> buffered =
       ApplySortRule("sort", Leaf(), below);
   ASSERT_EQ(buffered.size(), 1U);
   EXPECT_NE(std::dynamic_pointer_cast<BufferedSortPlan>(buffered.front().plan),
             nullptr);
-  EXPECT_TRUE(ApplySortRule("sort_external_merge", Leaf(), below).empty());
-  // Above it: only the external merge rule does.
-  EXPECT_TRUE(ApplySortRule("sort", Leaf(), above).empty());
+
   const std::vector<PlanAlternative> spilled =
-      ApplySortRule("sort_external_merge", Leaf(), above);
+      ApplySortRule("sort", Leaf(), above);
   ASSERT_EQ(spilled.size(), 1U);
   const auto merging =
       std::dynamic_pointer_cast<ExternalMergeSortPlan>(spilled.front().plan);
@@ -694,9 +690,9 @@ TEST_F(SortShapeTest, EachRuleOwnsOneSideOfTheSplit) {
                 ->StrategyName(),
             "BufferedSort");
   EXPECT_EQ(merging->StrategyName(), "ExternalMergeSort");
-  // Both halves are registered for the sort node.
+  // One unified rule owns both memory shapes for the sort node.
   EXPECT_TRUE(DefaultImplementationRules().Contains("sort"));
-  EXPECT_TRUE(DefaultImplementationRules().Contains("sort_external_merge"));
+  EXPECT_FALSE(DefaultImplementationRules().Contains("sort_external_merge"));
 }
 
 TEST_F(SortShapeTest, AnOrderedChildNeedsNoSortInEitherShape) {
@@ -712,8 +708,6 @@ TEST_F(SortShapeTest, AnOrderedChildNeedsNoSortInEitherShape) {
     ASSERT_EQ(buffered.size(), 1U) << rows;
     EXPECT_EQ(buffered.front().local_cost, 0.0) << rows;
     EXPECT_EQ(buffered.front().plan, ordered) << rows;
-    EXPECT_TRUE(ApplySortRule("sort_external_merge", ordered, rows).empty())
-        << rows;
   }
 }
 
@@ -740,13 +734,12 @@ TEST_F(SortShapeTest, ACollatedRequirementIsNeverElidedByABinaryChild) {
             std::string::npos)
       << "a byte-ordered child must not answer a folded requirement: "
       << buffered.front().plan->ToString();
-  // Above the row capacity the buffered rule declines and the spill shape owns
-  // the node -- with the same folded key.
+  // Above the row capacity the unified sort rule chooses the spill shape with
+  // the same folded key.
   const std::vector<BestPlan> huge{
       BestPlan{.plan = binary_child, .estimated_rows = 1e9}};
-  const std::vector<PlanAlternative> spilled =
-      RuleByName("sort_external_merge")
-          .Apply(memo, root, logical, huge, required, RuleContext::Empty());
+  const std::vector<PlanAlternative> spilled = RuleByName("sort").Apply(
+      memo, root, logical, huge, required, RuleContext::Empty());
   ASSERT_EQ(spilled.size(), 1U);
   EXPECT_NE(
       std::dynamic_pointer_cast<ExternalMergeSortPlan>(spilled.front().plan),

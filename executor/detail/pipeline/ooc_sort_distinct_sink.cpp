@@ -1063,8 +1063,8 @@ OocSortSink::OocSortSink(std::vector<KeySpec> keys, Schema input_schema,
       payload_cols_(input_schema_.ColumnCount()) {}
 
 std::optional<size_t> OocSortSink::ColumnarKeySlot() const {
-  if (label_ != "BufferedSort" || keys_.size() != 1 || limit_.has_value() ||
-      offset_ != 0 || keys_[0].collation != Collation::kNone) {
+  if (keys_.size() != 1 || limit_.has_value() || offset_ != 0 ||
+      keys_[0].collation != Collation::kNone) {
     return std::nullopt;
   }
   const std::optional<size_t> slot = ResolveKeySlot(keys_[0], input_schema_);
