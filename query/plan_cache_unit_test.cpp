@@ -411,13 +411,29 @@ TEST(PlanCacheToggleInvalidationTest, BothCachesCheckAllMemorySettings) {
   };
   expect_miss({.process_limit = settings.process_limit ^ 1U,
                .operator_limit = settings.operator_limit,
-               .always_spill = settings.always_spill});
+               .always_spill = settings.always_spill,
+               .query_memory_limit = settings.query_memory_limit,
+               .effective_dop = settings.effective_dop});
   expect_miss({.process_limit = settings.process_limit,
                .operator_limit = settings.operator_limit ^ 1U,
-               .always_spill = settings.always_spill});
+               .always_spill = settings.always_spill,
+               .query_memory_limit = settings.query_memory_limit,
+               .effective_dop = settings.effective_dop});
   expect_miss({.process_limit = settings.process_limit,
                .operator_limit = settings.operator_limit,
-               .always_spill = !settings.always_spill});
+               .always_spill = !settings.always_spill,
+               .query_memory_limit = settings.query_memory_limit,
+               .effective_dop = settings.effective_dop});
+  expect_miss({.process_limit = settings.process_limit,
+               .operator_limit = settings.operator_limit,
+               .always_spill = settings.always_spill,
+               .query_memory_limit = settings.query_memory_limit ^ 1U,
+               .effective_dop = settings.effective_dop});
+  expect_miss({.process_limit = settings.process_limit,
+               .operator_limit = settings.operator_limit,
+               .always_spill = settings.always_spill,
+               .query_memory_limit = settings.query_memory_limit,
+               .effective_dop = settings.effective_dop + 1U});
 }
 
 static void CheckPlanToggleIsolation(const char* toggle,

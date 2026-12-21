@@ -25,7 +25,9 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "executor/detail/high_program.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -358,12 +360,18 @@ struct PlanMemorySettings {
   size_t process_limit;
   size_t operator_limit;
   bool always_spill;
+  size_t query_memory_limit{0};
+  size_t effective_dop{0};
 
   static PlanMemorySettings Current() noexcept {
     const auto& b = ProcessMemoryBudget::Global();
     return {.process_limit = b.Limit(),
             .operator_limit = b.OpMemoryOverrideBytes(),
-            .always_spill = b.AlwaysSpillEnabled()};
+            .always_spill = b.AlwaysSpillEnabled(),
+            .query_memory_limit =
+                QueryMemoryCoordinator::Global().MaxGrantFromEnv(),
+            .effective_dop =
+                ParallelWorkerCount(std::numeric_limits<size_t>::max())};
   }
   bool operator==(const PlanMemorySettings&) const = default;
 };
@@ -1234,16 +1242,15 @@ struct CachedPlanOptToggleBits {
   return fingerprint + "\x1fpsp:" + std::to_string(psp_bucket);
 }
 
-// NOTE: once `e1-search` lands `OptimizerOptions::effective_dop`, include
-// `effective_dop` (or coarse DOP tier) in this cache key so 1T and multi-T
-// plans do not share entries.
 [[nodiscard]] inline std::string PlanCacheKeyWithSettings(
     const std::string& fingerprint, uint64_t opt_bits,
     const PlanMemorySettings& mem) {
   return PlanCacheKeyWithOptBits(fingerprint, opt_bits) +
          "\x1fmem:" + std::to_string(mem.process_limit) + ',' +
          std::to_string(mem.operator_limit) + ',' +
-         (mem.always_spill ? '1' : '0');
+         (mem.always_spill ? '1' : '0') + ',' +
+         std::to_string(mem.query_memory_limit) + ',' +
+         std::to_string(mem.effective_dop);
 }
 
 inline CompiledPlanPtr FindThreadCompiledPlan(

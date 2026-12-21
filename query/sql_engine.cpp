@@ -31,8 +31,10 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/platform/time_format.hpp"
+#include "common/query_grant.hpp"
 #include "common/scope_exit.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
@@ -5943,6 +5945,16 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       database_ != nullptr ? SnapshotTableStatsEpochs(*database_, core, ctx)
                            : vector<pair<string, uint64_t>>{};
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
+  core_opt_options.query_memory_budget_bytes =
+      QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+  {
+    const size_t avail_dop =
+        ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    // Pin 1 when constrained to single-threaded execution; otherwise keep 0 so
+    // EffectivePlannerDop scales parallelism by work size instead of forcing
+    // full avail_dop onto tiny inputs.
+    core_opt_options.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
+  }
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   core_opt_options.ce_feedback = ce_feedback_.get();
   optional<StatusOr<Plan>> cached_core_plan;
@@ -12003,6 +12015,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                            : vector<pair<string, uint64_t>>{};
   // Clustered order is a revocable proof; never cache plans that rely on it.
   OptimizerOptions opt_options = OptimizerOptions::Default();
+  opt_options.query_memory_budget_bytes =
+      QueryMemoryCoordinator::Global().MaxGrantFromEnv();
+  {
+    const size_t avail_dop =
+        ParallelWorkerCount(std::numeric_limits<size_t>::max());
+    opt_options.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
+  }
   opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   opt_options.ce_feedback = ce_feedback_.get();
   if (ce_feedback_ != nullptr && database_ != nullptr &&
