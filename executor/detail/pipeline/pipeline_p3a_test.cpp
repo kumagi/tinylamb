@@ -22,6 +22,7 @@
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -37,6 +38,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -4174,6 +4176,370 @@ TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
     }
     ASSERT_SUCCESS(ro.Abort());
   }
+}
+
+TEST(PipelineP3aTest,
+     ParallelScanDisjunctiveBranchesMatchAstOnRowAndCompacted) {
+  using BO = BinaryOperation;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("disj_scan_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(2);
+  const Schema schema(
+      "t",
+      {Column("id", ValueType::kInt64), Column("sz", ValueType::kInt64),
+       Column("alt", ValueType::kInt64), Column("price", ValueType::kDouble),
+       Column("brand", ValueType::kVarChar),
+       Column("container", ValueType::kVarChar),
+       Column("tag", ValueType::kVarChar),
+       Column("always_null", ValueType::kInt64), ci_col});
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<Row> rows;
+  rows.reserve(300);
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    const std::array<const char*, 4> brands = {"B1", "B2", "B3", "X0"};
+    const std::array<const char*, 5> conts = {"C1", "C2", "C3", "C4", "C5"};
+    for (int64_t i = 0; i < 300; ++i) {
+      Value sz = (i % 19 == 0) ? Value() : Value(int64_t{i % 15});
+      Value alt = (i % 23 == 0) ? Value() : Value(int64_t{(i * 3) % 15});
+      Value price;
+      switch (i % 11) {
+        case 0:
+          price = Value();
+          break;
+        case 1:
+          price = Value(qnan);
+          break;
+        case 2:
+          price = Value(-0.0);
+          break;
+        case 3:
+          price = Value(0.0);
+          break;
+        case 4:
+          price = Value(inf);
+          break;
+        case 5:
+          price = Value(-inf);
+          break;
+        case 6:
+          price = Value(10.0);
+          break;
+        case 7:
+          price = Value(100.0);
+          break;
+        case 8:
+          price = Value(150.5);
+          break;
+        case 9:
+          price = Value(200.0);
+          break;
+        default:
+          price = Value(50.0);
+          break;
+      }
+      Value brand =
+          (i % 17 == 0)
+              ? Value()
+              : Value(std::string(brands[static_cast<size_t>(i % 4)]));
+      Value cont = (i % 13 == 0)
+                       ? Value()
+                       : Value(std::string(conts[static_cast<size_t>(i % 5)]));
+      std::string tag_str = (i == 7)    ? "2026-01-01T00:00:00"
+                            : (i == 12) ? " leading"
+                                        : ("uniq_tag_" + std::to_string(i));
+      Value ci =
+          Value(std::string(i % 7 == 0 ? "ALPHA" : "beta")).WithCollation(2);
+      Row r({Value(i), sz, alt, price, brand, cont, Value(std::move(tag_str)),
+             Value(), ci});
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, r).GetStatus());
+      rows.push_back(std::move(r));
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto cmp = [](const char* c, BO op, Value v) {
+    return BinaryExpressionExp(ColumnValueExp(c), op,
+                               ConstantValueExp(std::move(v)));
+  };
+  auto band = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kAnd, std::move(b));
+  };
+  auto bor = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BO::kOr, std::move(b));
+  };
+  auto in_str = [](const char* c, std::initializer_list<const char*> vals,
+                   bool with_null = false) {
+    std::vector<Expression> list;
+    for (const char* s : vals) {
+      list.push_back(ConstantValueExp(Value(std::string(s))));
+    }
+    if (with_null) list.push_back(ConstantValueExp(Value()));
+    return InExpressionExp(ColumnValueExp(c), std::move(list));
+  };
+
+  struct Case {
+    const char* name;
+    std::vector<Expression> clauses;
+    bool expect_no_select_jit;
+    bool with_peek_and_rf;
+  };
+  const std::vector<Case> cases = {
+      {"dict_and_in_or",
+       {cmp("sz", BO::kGreaterThanEquals, Value(int64_t{1})),
+        UnaryExpressionExp(ColumnValueExp("id"), UnaryOperation::kIsNotNull),
+        bor(band(band(cmp("brand", BO::kEquals, Value(std::string("B1"))),
+                      in_str("container", {"C1", "C2"})),
+                 cmp("sz", BO::kLessThanEquals, Value(int64_t{5}))),
+            band(band(cmp("brand", BO::kEquals, Value(std::string("B2"))),
+                      in_str("container", {"C3", "C4"})),
+                 cmp("sz", BO::kLessThanEquals, Value(int64_t{10}))))},
+       true,
+       false},
+      {"dict_and_in_or_with_peek_and_rf",
+       {bor(band(cmp("brand", BO::kEquals, Value(std::string("B1"))),
+                 in_str("container", {"C1", "C2", "C3"})),
+            band(cmp("brand", BO::kEquals, Value(std::string("B2"))),
+                 cmp("sz", BO::kLessThanEquals, Value(int64_t{8}))))},
+       true,
+       true},
+      {"double_int_lit_nan_negzero",
+       {bor(band(cmp("price", BO::kGreaterThanEquals, Value(int64_t{0})),
+                 cmp("price", BO::kLessThanEquals, Value(int64_t{10}))),
+            band(cmp("price", BO::kGreaterThanEquals, Value(int64_t{100})),
+                 cmp("price", BO::kLessThan, Value(int64_t{200}))))},
+       true,
+       false},
+      {"double_neq_nan_or_int",
+       {bor(cmp("price", BO::kNotEquals, Value(int64_t{0})),
+            cmp("sz", BO::kEquals, Value(int64_t{3})))},
+       true,
+       false},
+      {"all_null_branch_col_vs_col_like_not_in_null",
+       {bor(bor(cmp("always_null", BO::kEquals, Value(int64_t{1})),
+                UnaryExpressionExp(ColumnValueExp("always_null"),
+                                   UnaryOperation::kIsNotNull)),
+            bor(band(BinaryExpressionExp(ColumnValueExp("sz"), BO::kLessThan,
+                                         ColumnValueExp("alt")),
+                     cmp("brand", BO::kLike, Value(std::string("B%")))),
+                UnaryExpressionExp(in_str("container", {"C1"}, true),
+                                   UnaryOperation::kNot)))},
+       true,
+       false},
+      {"non_plain_string_fallback",
+       {bor(cmp("tag", BO::kEquals, Value(std::string("2026-01-01T00:00:00"))),
+            cmp("tag", BO::kEquals, Value(std::string(" leading"))))},
+       false,
+       false},
+      {"collated_ci_fallback",
+       {bor(cmp("ci", BO::kEquals, Value(std::string("alpha"))),
+            cmp("sz", BO::kEquals, Value(int64_t{2})))},
+       false,
+       false},
+  };
+
+  std::vector<int64_t> rf_keys;
+  for (int64_t i = 0; i < 300; i += 3) rf_keys.push_back(i);
+  const auto rf = RuntimeFilterBuilder::FromKeys(rf_keys);
+  ASSERT_NE(rf, nullptr);
+
+  auto verify_all = [&](bool compacted) {
+    auto ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+    ScopedEnvVar jit_env("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+    for (const Case& tc : cases) {
+      std::vector<int64_t> expected;
+      for (const Row& r : rows) {
+        const int64_t id = r[0].value.int_value;
+        if (tc.with_peek_and_rf && (id < 10 || id % 3 != 0)) continue;
+        bool ok = true;
+        for (const Expression& e : tc.clauses) {
+          const auto v = e->TryEvaluate(r, schema);
+          ASSERT_TRUE(v.HasValue()) << tc.name;
+          if (v.Value().IsNull() || !v.Value().Truthy()) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) expected.push_back(id);
+      }
+
+      auto compiled =
+          relational_detail::CompileScanFilter(tc.clauses, schema, nullptr);
+      auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+      std::vector<IntegerPeekCompare> peeks;
+      if (tc.with_peek_and_rf) {
+        peeks.push_back(
+            IntegerPeekCompare{0, BO::kGreaterThanEquals, int64_t{10}});
+      }
+      ParallelTableScanSource scan(&tbl, schema, std::nullopt,
+                                   std::move(peeks));
+      scan.SetRowFilter(tc.clauses, std::move(compiled), std::move(programs));
+      if (tc.with_peek_and_rf) {
+        ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+      }
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ASSERT_SUCCESS(scan.Open(&ctx)) << tc.name;
+      std::vector<int64_t> got;
+      DataChunk batch;
+      for (;;) {
+        auto more = scan.NextBatch(&ctx, &batch, 128);
+        ASSERT_SUCCESS(more.GetStatus()) << tc.name;
+        if (!more.Value()) break;
+        for (size_t i = 0; i < batch.Size(); ++i) {
+          got.push_back(batch.RowAt(i)[0].value.int_value);
+        }
+      }
+      std::ranges::sort(got);
+      EXPECT_EQ(got, expected) << tc.name << " compacted=" << compacted;
+      if (compacted && tc.expect_no_select_jit) {
+        EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U) << tc.name;
+      }
+    }
+    ASSERT_SUCCESS(ro.Abort());
+  };
+
+  verify_all(/*compacted=*/false);
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  verify_all(/*compacted=*/true);
+}
+
+TEST(PipelineP3aTest,
+     ParallelScanPrefiltersNonThrowingResidualWithoutMaskingErrors) {
+  using BO = BinaryOperation;
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("prefilt_scan_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("b", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, schema));
+    for (int64_t i = 0; i < 64; ++i) {
+      const int64_t a = (i == 10 || i == 20 || i == 30) ? 1 : 0;
+      const int64_t b = (i == 1 || i == 30) ? 0 : 2;
+      std::string s = (i == 10 || i == 20) ? "xAy" : "zzz";
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(i), Value(a), Value(b),
+                                             Value(std::move(s))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  const auto a_eq_1 = BinaryExpressionExp(ColumnValueExp("a"), BO::kEquals,
+                                          ConstantValueExp(Value(int64_t{1})));
+  const auto like_under =
+      BinaryExpressionExp(ColumnValueExp("s"), BO::kLike,
+                          ConstantValueExp(Value(std::string("x_y"))));
+  const auto div_eq_5 = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})), BO::kDivide,
+                          ColumnValueExp("b")),
+      BO::kEquals, ConstantValueExp(Value(int64_t{5})));
+
+  // Non-throwing residual (unescaped '_' LIKE) with RF + uncovered base peek.
+  {
+    const auto rf = RuntimeFilterBuilder::FromKeys({20});
+    ASSERT_NE(rf, nullptr);
+    std::vector<Expression> clauses{a_eq_1, like_under};
+    auto compiled =
+        relational_detail::CompileScanFilter(clauses, schema, nullptr);
+    ASSERT_FALSE(compiled.residual.empty());
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    ParallelTableScanSource scan(
+        &tbl, schema, std::nullopt,
+        {IntegerPeekCompare{0, BO::kGreaterThanEquals, int64_t{5}}});
+    scan.SetRowFilter(std::move(clauses), std::move(compiled),
+                      std::move(programs));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::vector<int64_t> got;
+    DataChunk batch;
+    for (;;) {
+      auto more = scan.NextBatch(&ctx, &batch, 64);
+      ASSERT_SUCCESS(more.GetStatus());
+      if (!more.Value()) break;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        got.push_back(batch.RowAt(i)[0].value.int_value);
+      }
+    }
+    EXPECT_EQ(got, (std::vector<int64_t>{20}));
+    EXPECT_GT(rf->RejectedRows(), 0U);
+  }
+
+  // Earlier FALSE simple conjunct (a = 1) suppresses 10 / 0 on id=1, while
+  // id < 25 excludes id=30 (a=1, b=0).
+  {
+    const auto id_lt_25 =
+        BinaryExpressionExp(ColumnValueExp("id"), BO::kLessThan,
+                            ConstantValueExp(Value(int64_t{25})));
+    std::vector<Expression> clauses{a_eq_1, id_lt_25, div_eq_5};
+    auto compiled =
+        relational_detail::CompileScanFilter(clauses, schema, nullptr);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    ParallelTableScanSource scan(&tbl, schema, std::nullopt);
+    scan.SetRowFilter(std::move(clauses), std::move(compiled),
+                      std::move(programs));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::vector<int64_t> got;
+    DataChunk batch;
+    for (;;) {
+      auto more = scan.NextBatch(&ctx, &batch, 64);
+      ASSERT_SUCCESS(more.GetStatus());
+      if (!more.Value()) break;
+      for (size_t i = 0; i < batch.Size(); ++i) {
+        got.push_back(batch.RowAt(i)[0].value.int_value);
+      }
+    }
+    EXPECT_EQ(got, (std::vector<int64_t>{10, 20}));
+  }
+
+  // Potentially-throwing residual (10 / b = 5) on id=30 (a=1, b=0) must NOT be
+  // masked by a runtime filter that rejects id=30 (id=10 is in the same block
+  // so block-level pruning does not drop the block).
+  {
+    const auto rf = RuntimeFilterBuilder::FromKeys({10});
+    ASSERT_NE(rf, nullptr);
+    std::vector<Expression> clauses{a_eq_1, div_eq_5};
+    auto compiled =
+        relational_detail::CompileScanFilter(clauses, schema, nullptr);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    ParallelTableScanSource scan(&tbl, schema, std::nullopt);
+    scan.SetRowFilter(std::move(clauses), std::move(compiled),
+                      std::move(programs));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    DataChunk batch;
+    Status st = Status::kSuccess;
+    for (;;) {
+      auto more = scan.NextBatch(&ctx, &batch, 64);
+      if (!more.HasValue()) {
+        st = more.GetStatus();
+        break;
+      }
+      if (!more.Value()) break;
+    }
+    EXPECT_FALSE(st.ok());
+  }
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 }  // namespace

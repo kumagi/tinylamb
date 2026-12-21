@@ -835,12 +835,125 @@ struct FastSimpleLike {
   }
 };
 
+bool HasOnlySimpleDisjunctiveBranches(
+    const relational_detail::CompiledScanFilter& f) noexcept {
+  return std::ranges::all_of(f.disjunctive_branches, [](const auto& br) {
+    return br.residual.empty() &&
+           (!br.simple.empty() || !br.prebuilt_membership.empty() ||
+            !br.not_null_columns.empty());
+  });
+}
+
 bool HasOnlySimplePredicates(
     const relational_detail::CompiledScanFilter& f) noexcept {
-  return f.residual.empty() && f.disjunctive_branches.empty() &&
-         !f.compile_decided_reject &&
+  return f.residual.empty() && !f.compile_decided_reject &&
+         HasOnlySimpleDisjunctiveBranches(f) &&
          (!f.simple.empty() || !f.prebuilt_membership.empty() ||
-          !f.not_null_columns.empty());
+          !f.not_null_columns.empty() || !f.disjunctive_branches.empty());
+}
+
+bool HasNonThrowingResiduals(const relational_detail::CompiledScanFilter* f,
+                             const Schema& schema) {
+  if (f == nullptr) {
+    return true;
+  }
+  const auto safe = [&](const Expression& e) {
+    return relational_detail::IsNonThrowingScanFilter(e, schema);
+  };
+  if (!std::ranges::all_of(f->residual, safe)) {
+    return false;
+  }
+  return std::ranges::all_of(f->disjunctive_branches, [&](const auto& br) {
+    return std::ranges::all_of(br.residual, safe);
+  });
+}
+
+// Evaluates a disjunction of error-free, residual-free conjunctive branches
+// over the current candidate set (`first` => [0, n), else strictly ascending
+// `*out_sel`). Under SQL 3VL WHERE semantics, a row passes iff at least one
+// branch evaluates to TRUE (both FALSE and NULL reject). Already-matched rows
+// are skipped on later branches; on `false` return, `first` and `*out_sel` are
+// left unmodified.
+template <typename Branches, typename EvalBranch>
+bool ApplyDisjunctiveBranches(size_t n, const Branches& branches, bool& first,
+                              std::vector<uint32_t>* out_sel,
+                              EvalBranch&& eval_branch) {
+  if (branches.empty()) {
+    return true;
+  }
+  const size_t cand_count = first ? n : out_sel->size();
+  if (cand_count == 0) {
+    first = false;
+    out_sel->clear();
+    return true;
+  }
+  std::array<uint8_t, kDefaultVectorSize> stack_matched{};
+  std::vector<uint8_t> heap_matched;
+  uint8_t* matched = stack_matched.data();
+  if (n > kDefaultVectorSize) {
+    heap_matched.assign(n, 0U);
+    matched = heap_matched.data();
+  }
+  std::vector<uint32_t> branch_sel;
+  branch_sel.reserve(cand_count);
+  size_t matched_count = 0;
+  for (const auto& br : branches) {
+    bool br_first = false;
+    branch_sel.clear();
+    if (matched_count == 0) {
+      if (first) {
+        br_first = true;
+      } else {
+        branch_sel.assign(out_sel->begin(), out_sel->end());
+      }
+    } else if (first) {
+      for (uint32_t r = 0; r < static_cast<uint32_t>(n); ++r) {
+        if (matched[r] == 0U) {
+          branch_sel.push_back(r);
+        }
+      }
+    } else {
+      for (const uint32_t r : *out_sel) {
+        if (matched[r] == 0U) {
+          branch_sel.push_back(r);
+        }
+      }
+    }
+    if (!eval_branch(br, br_first, &branch_sel)) {
+      return false;
+    }
+    if (br_first) {
+      return true;
+    }
+    for (const uint32_t r : branch_sel) {
+      matched[r] = 1U;
+    }
+    matched_count += branch_sel.size();
+    if (matched_count == cand_count) {
+      return true;
+    }
+  }
+  if (matched_count == 0) {
+    out_sel->clear();
+  } else if (first) {
+    out_sel->clear();
+    out_sel->reserve(matched_count);
+    for (uint32_t r = 0; r < static_cast<uint32_t>(n); ++r) {
+      if (matched[r] != 0U) {
+        out_sel->push_back(r);
+      }
+    }
+  } else {
+    size_t out_n = 0;
+    for (const uint32_t r : *out_sel) {
+      if (matched[r] != 0U) {
+        (*out_sel)[out_n++] = r;
+      }
+    }
+    out_sel->resize(out_n);
+  }
+  first = false;
+  return true;
 }
 
 bool IsSupportedIntMembership(
@@ -930,271 +1043,296 @@ bool TryFilterTypedChunkSimple(
     return false;
   }
   const size_t n = chunk.Size();
-  for (const auto& p : filter.simple) {
-    const bool is_like = (p.op == BO::kLike || p.op == BO::kNotLike);
-    if (p.column >= chunk.ColumnCount() ||
-        (!p.column_payload && p.constant.IsNull()) ||
-        (!IsSimpleCmpOp(p.op) && !is_like)) {
-      return false;
-    }
-    const ColumnVector& col = chunk.ColumnAt(p.column);
-    if (col.IsHeterogeneous() || col.Size() != n) {
-      return false;
-    }
-    if (is_like) {
-      if (col.Type() != ValueType::kVarChar ||
-          p.constant.type != ValueType::kVarChar ||
-          col.ColumnCollation() != Collation::kNone ||
-          col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
-          (!col.HasDictCodes() && col.StringSlices().size() < n)) {
+  auto validate_clause = [&](const auto& clause) -> bool {
+    for (const auto& p : clause.simple) {
+      const bool is_like = (p.op == BO::kLike || p.op == BO::kNotLike);
+      if (p.column >= chunk.ColumnCount() ||
+          (!p.column_payload && p.constant.IsNull()) ||
+          (!IsSimpleCmpOp(p.op) && !is_like)) {
         return false;
       }
-    } else if (p.column_payload) {
-      if (p.right_column >= chunk.ColumnCount()) {
+      const ColumnVector& col = chunk.ColumnAt(p.column);
+      if (col.IsHeterogeneous() || col.Size() != n) {
         return false;
       }
-      const ColumnVector& rcol = chunk.ColumnAt(p.right_column);
-      if (rcol.IsHeterogeneous() || rcol.Size() != n ||
-          !IsSameIntType(col.Type(), col.IsUnsigned(), rcol.Type(),
-                         rcol.IsUnsigned()) ||
-          col.IntegerData().size() < n || rcol.IntegerData().size() < n) {
-        return false;
-      }
-    } else if (p.date_string_payload) {
-      if (col.Type() != ValueType::kDate || col.IntegerData().size() < n) {
-        return false;
-      }
-    } else if (p.int_payload) {
-      if (!IsSupportedIntScalar(col.Type(), col.IsUnsigned(), p.constant) ||
-          col.IntegerData().size() < n) {
-        return false;
-      }
-    } else if (p.double_payload) {
-      if (col.Type() != ValueType::kDouble ||
-          p.constant.type != ValueType::kDouble ||
-          col.DoubleData().size() < n) {
-        return false;
-      }
-    } else if (p.plain_string_payload) {
-      if (col.Type() != ValueType::kVarChar ||
-          p.constant.type != ValueType::kVarChar ||
-          col.ColumnCollation() != Collation::kNone ||
-          col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
-          (!col.HasDictCodes() && col.StringSlices().size() < n)) {
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
-
-  for (const auto& m : filter.prebuilt_membership) {
-    if (m.column >= chunk.ColumnCount()) {
-      return false;
-    }
-    const ColumnVector& col = chunk.ColumnAt(m.column);
-    if (col.IsHeterogeneous() || col.Size() != n) {
-      return false;
-    }
-    if (IsSupportedIntMembership(m, col.Type(), col.IsUnsigned())) {
-      if (col.IntegerData().size() < n) {
-        return false;
-      }
-      continue;
-    }
-    const bool is_str_membership =
-        !m.packed_pair_col2.has_value() &&
-        m.distinct_witness_minmax == nullptr && !m.existence &&
-        m.string_values != nullptr && m.domain_type == ValueType::kVarChar &&
-        col.Type() == ValueType::kVarChar &&
-        col.ColumnCollation() == Collation::kNone && !col.HasMixedCollation() &&
-        (col.HasDictCodes() || col.StringSlices().size() >= n);
-    if (!is_str_membership) {
-      return false;
-    }
-  }
-
-  for (const slot_t nc : filter.not_null_columns) {
-    if (nc >= chunk.ColumnCount()) {
-      return false;
-    }
-    const ColumnVector& col = chunk.ColumnAt(nc);
-    if (col.IsHeterogeneous() || col.Size() != n) {
-      return false;
-    }
-  }
-
-  out_sel->clear();
-  bool first = true;
-  bool any_like = false;
-  for (size_t pi = 0; pi < filter.simple.size(); ++pi) {
-    const auto& p = filter.simple[pi];
-    if (p.op == BO::kLike || p.op == BO::kNotLike) {
-      any_like = true;
-      continue;
-    }
-    const ColumnVector& col = chunk.ColumnAt(p.column);
-    const bool lnulls = HasAnyNullWord(col.NullBitmap());
-    if (p.column_payload) {
-      const ColumnVector& rcol = chunk.ColumnAt(p.right_column);
-      const bool rnulls = HasAnyNullWord(rcol.NullBitmap());
-      const int64_t* ld = col.IntegerData().data();
-      const int64_t* rd = rcol.IntegerData().data();
-      FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-        return (!lnulls || !col.IsNull(r)) && (!rnulls || !rcol.IsNull(r)) &&
-               relational_detail::ComparePositional(p.op, ld[r], rd[r]);
-      });
-    } else if (p.int_payload || p.date_string_payload) {
-      if (!DispatchSimpleCmp<int64_t>(
-              n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
-              col.IntegerData().data(), p.op, p.int_constant, first, out_sel)) {
-        return false;
-      }
-    } else if (p.double_payload) {
-      if (!DispatchSimpleCmp<double>(
-              n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
-              col.DoubleData().data(), p.op, p.double_constant, first,
-              out_sel)) {
-        return false;
-      }
-    } else {
-      const std::string_view rhs = p.constant.value.varchar_value;
-      auto match_sv = [&](std::string_view lhs) noexcept -> bool {
-        switch (p.op) {
-          case BinaryOperation::kEquals:
-            return lhs == rhs;
-          case BinaryOperation::kNotEquals:
-            return lhs != rhs;
-          case BinaryOperation::kLessThan:
-            return lhs < rhs;
-          case BinaryOperation::kLessThanEquals:
-            return lhs <= rhs;
-          case BinaryOperation::kGreaterThan:
-            return lhs > rhs;
-          case BinaryOperation::kGreaterThanEquals:
-            return lhs >= rhs;
-          default:
-            return false;
+      if (is_like) {
+        if (col.Type() != ValueType::kVarChar ||
+            p.constant.type != ValueType::kVarChar ||
+            col.ColumnCollation() != Collation::kNone ||
+            col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
+            (!col.HasDictCodes() && col.StringSlices().size() < n)) {
+          return false;
         }
-      };
-      if (col.HasDictCodes()) {
-        const auto& entries = col.DictEntries();
-        std::array<uint8_t, 256> code_ok{};
-        for (size_t c = 0; c < entries.size() && c < 256; ++c) {
-          code_ok[c] = match_sv(entries[c]) ? 1U : 0U;
+      } else if (p.column_payload) {
+        if (p.right_column >= chunk.ColumnCount()) {
+          return false;
         }
-        const uint8_t* codes = col.DictCodes();
-        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
-        });
+        const ColumnVector& rcol = chunk.ColumnAt(p.right_column);
+        if (rcol.IsHeterogeneous() || rcol.Size() != n ||
+            !IsSameIntType(col.Type(), col.IsUnsigned(), rcol.Type(),
+                           rcol.IsUnsigned()) ||
+            col.IntegerData().size() < n || rcol.IntegerData().size() < n) {
+          return false;
+        }
+      } else if (p.date_string_payload) {
+        if (col.Type() != ValueType::kDate || col.IntegerData().size() < n) {
+          return false;
+        }
+      } else if (p.int_payload) {
+        if (!IsSupportedIntScalar(col.Type(), col.IsUnsigned(), p.constant) ||
+            col.IntegerData().size() < n) {
+          return false;
+        }
+      } else if (p.double_payload) {
+        if (col.Type() != ValueType::kDouble ||
+            p.constant.type != ValueType::kDouble ||
+            col.DoubleData().size() < n) {
+          return false;
+        }
+      } else if (p.plain_string_payload) {
+        if (col.Type() != ValueType::kVarChar ||
+            p.constant.type != ValueType::kVarChar ||
+            col.ColumnCollation() != Collation::kNone ||
+            col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
+            (!col.HasDictCodes() && col.StringSlices().size() < n)) {
+          return false;
+        }
       } else {
-        const StringSlice* sd = col.StringSlices().data();
-        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) && match_sv(sd[r].View());
-        });
+        return false;
       }
     }
-    first = false;
-    if (out_sel->empty()) {
-      return true;
-    }
-  }
-  for (const auto& m : filter.prebuilt_membership) {
-    const ColumnVector& col = chunk.ColumnAt(m.column);
-    const bool lnulls = HasAnyNullWord(col.NullBitmap());
-    if (m.string_values != nullptr) {
-      if ((m.negated && m.contains_null) ||
-          (!m.negated && m.string_values->empty())) {
-        out_sel->clear();
-        return true;
+
+    for (const auto& m : clause.prebuilt_membership) {
+      if (m.column >= chunk.ColumnCount()) {
+        return false;
       }
-      if (col.HasDictCodes()) {
-        const auto& entries = col.DictEntries();
-        std::array<uint8_t, 256> code_ok{};
-        for (size_t c = 0; c < entries.size() && c < 256; ++c) {
-          const bool in_set = m.string_values->contains(entries[c]);
-          code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
+      const ColumnVector& col = chunk.ColumnAt(m.column);
+      if (col.IsHeterogeneous() || col.Size() != n) {
+        return false;
+      }
+      if (IsSupportedIntMembership(m, col.Type(), col.IsUnsigned())) {
+        if (col.IntegerData().size() < n) {
+          return false;
         }
-        const uint8_t* codes = col.DictCodes();
-        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
-        });
-      } else {
-        const StringSlice* sd = col.StringSlices().data();
-        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          if (lnulls && col.IsNull(r)) {
-            return false;
-          }
-          const bool in_set = m.string_values->contains(sd[r].View());
-          return m.negated ? !in_set : in_set;
-        });
+        continue;
       }
-      first = false;
-      if (out_sel->empty()) {
-        return true;
+      const bool is_str_membership =
+          !m.packed_pair_col2.has_value() &&
+          m.distinct_witness_minmax == nullptr && !m.existence &&
+          m.string_values != nullptr && m.domain_type == ValueType::kVarChar &&
+          col.Type() == ValueType::kVarChar &&
+          col.ColumnCollation() == Collation::kNone &&
+          !col.HasMixedCollation() &&
+          (col.HasDictCodes() || col.StringSlices().size() >= n);
+      if (!is_str_membership) {
+        return false;
       }
-      continue;
     }
-    ApplyIntMembershipFilter(
-        n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
-        col.IntegerData().data(), m, first, out_sel);
-    first = false;
-    if (out_sel->empty()) {
-      return true;
+
+    for (const slot_t nc : clause.not_null_columns) {
+      if (nc >= chunk.ColumnCount()) {
+        return false;
+      }
+      const ColumnVector& col = chunk.ColumnAt(nc);
+      if (col.IsHeterogeneous() || col.Size() != n) {
+        return false;
+      }
     }
+    return true;
+  };
+  if (!validate_clause(filter) ||
+      !std::ranges::all_of(filter.disjunctive_branches, validate_clause)) {
+    return false;
   }
-  for (const slot_t nc : filter.not_null_columns) {
-    const ColumnVector& col = chunk.ColumnAt(nc);
-    if (col.Type() == ValueType::kNull) {
-      out_sel->clear();
-      return true;
-    }
-    if (HasAnyNullWord(col.NullBitmap())) {
-      FilterIndices(n, first, out_sel,
-                    [&](size_t r) noexcept { return !col.IsNull(r); });
-      first = false;
-      if (out_sel->empty()) {
-        return true;
-      }
-    }
-  }
-  if (any_like) {
-    for (const auto& p : filter.simple) {
-      if (p.op != BO::kLike && p.op != BO::kNotLike) {
+
+  auto eval_clause = [&](const auto& clause, bool& cur_first,
+                         std::vector<uint32_t>* cur_sel) -> bool {
+    bool any_like = false;
+    for (const auto& p : clause.simple) {
+      if (p.op == BO::kLike || p.op == BO::kNotLike) {
+        any_like = true;
         continue;
       }
       const ColumnVector& col = chunk.ColumnAt(p.column);
       const bool lnulls = HasAnyNullWord(col.NullBitmap());
-      const std::string_view rhs = p.constant.value.varchar_value;
-      const bool want_match = (p.op == BO::kLike);
-      const auto fast_like = FastSimpleLike::Compile(rhs);
-      auto like_ok = [&](std::string_view sv) noexcept -> bool {
-        const bool m = fast_like.has_value()
-                           ? fast_like->Matches(sv)
-                           : relational_detail::FastLikeMatch(sv, rhs);
-        return m == want_match;
-      };
-      if (col.HasDictCodes()) {
-        const auto& entries = col.DictEntries();
-        std::array<uint8_t, 256> code_ok{};
-        for (size_t c = 0; c < entries.size() && c < 256; ++c) {
-          code_ok[c] = like_ok(entries[c]) ? 1U : 0U;
+      if (p.column_payload) {
+        const ColumnVector& rcol = chunk.ColumnAt(p.right_column);
+        const bool rnulls = HasAnyNullWord(rcol.NullBitmap());
+        const int64_t* ld = col.IntegerData().data();
+        const int64_t* rd = rcol.IntegerData().data();
+        FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+          return (!lnulls || !col.IsNull(r)) && (!rnulls || !rcol.IsNull(r)) &&
+                 relational_detail::ComparePositional(p.op, ld[r], rd[r]);
+        });
+      } else if (p.int_payload || p.date_string_payload) {
+        if (!DispatchSimpleCmp<int64_t>(
+                n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
+                col.IntegerData().data(), p.op, p.int_constant, cur_first,
+                cur_sel)) {
+          return false;
         }
-        const uint8_t* codes = col.DictCodes();
-        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
-        });
+      } else if (p.double_payload) {
+        if (!DispatchSimpleCmp<double>(
+                n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
+                col.DoubleData().data(), p.op, p.double_constant, cur_first,
+                cur_sel)) {
+          return false;
+        }
       } else {
-        const StringSlice* sd = col.StringSlices().data();
-        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) && like_ok(sd[r].View());
-        });
+        const std::string_view rhs = p.constant.value.varchar_value;
+        auto match_sv = [&](std::string_view lhs) noexcept -> bool {
+          switch (p.op) {
+            case BinaryOperation::kEquals:
+              return lhs == rhs;
+            case BinaryOperation::kNotEquals:
+              return lhs != rhs;
+            case BinaryOperation::kLessThan:
+              return lhs < rhs;
+            case BinaryOperation::kLessThanEquals:
+              return lhs <= rhs;
+            case BinaryOperation::kGreaterThan:
+              return lhs > rhs;
+            case BinaryOperation::kGreaterThanEquals:
+              return lhs >= rhs;
+            default:
+              return false;
+          }
+        };
+        if (col.HasDictCodes()) {
+          const auto& entries = col.DictEntries();
+          std::array<uint8_t, 256> code_ok{};
+          for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+            code_ok[c] = match_sv(entries[c]) ? 1U : 0U;
+          }
+          const uint8_t* codes = col.DictCodes();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
+          });
+        } else {
+          const StringSlice* sd = col.StringSlices().data();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (!lnulls || !col.IsNull(r)) && match_sv(sd[r].View());
+          });
+        }
       }
-      first = false;
-      if (out_sel->empty()) {
+      cur_first = false;
+      if (cur_sel->empty()) {
         return true;
       }
     }
+    for (const auto& m : clause.prebuilt_membership) {
+      const ColumnVector& col = chunk.ColumnAt(m.column);
+      const bool lnulls = HasAnyNullWord(col.NullBitmap());
+      if (m.string_values != nullptr) {
+        if ((m.negated && m.contains_null) ||
+            (!m.negated && m.string_values->empty())) {
+          cur_first = false;
+          cur_sel->clear();
+          return true;
+        }
+        if (col.HasDictCodes()) {
+          const auto& entries = col.DictEntries();
+          std::array<uint8_t, 256> code_ok{};
+          for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+            const bool in_set = m.string_values->contains(entries[c]);
+            code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
+          }
+          const uint8_t* codes = col.DictCodes();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
+          });
+        } else {
+          const StringSlice* sd = col.StringSlices().data();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            if (lnulls && col.IsNull(r)) {
+              return false;
+            }
+            const bool in_set = m.string_values->contains(sd[r].View());
+            return m.negated ? !in_set : in_set;
+          });
+        }
+        cur_first = false;
+        if (cur_sel->empty()) {
+          return true;
+        }
+        continue;
+      }
+      ApplyIntMembershipFilter(
+          n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
+          col.IntegerData().data(), m, cur_first, cur_sel);
+      cur_first = false;
+      if (cur_sel->empty()) {
+        return true;
+      }
+    }
+    for (const slot_t nc : clause.not_null_columns) {
+      const ColumnVector& col = chunk.ColumnAt(nc);
+      if (col.Type() == ValueType::kNull) {
+        cur_first = false;
+        cur_sel->clear();
+        return true;
+      }
+      if (HasAnyNullWord(col.NullBitmap())) {
+        FilterIndices(n, cur_first, cur_sel,
+                      [&](size_t r) noexcept { return !col.IsNull(r); });
+        cur_first = false;
+        if (cur_sel->empty()) {
+          return true;
+        }
+      }
+    }
+    if (any_like) {
+      for (const auto& p : clause.simple) {
+        if (p.op != BO::kLike && p.op != BO::kNotLike) {
+          continue;
+        }
+        const ColumnVector& col = chunk.ColumnAt(p.column);
+        const bool lnulls = HasAnyNullWord(col.NullBitmap());
+        const std::string_view rhs = p.constant.value.varchar_value;
+        const bool want_match = (p.op == BO::kLike);
+        const auto fast_like = FastSimpleLike::Compile(rhs);
+        auto like_ok = [&](std::string_view sv) noexcept -> bool {
+          const bool m = fast_like.has_value()
+                             ? fast_like->Matches(sv)
+                             : relational_detail::FastLikeMatch(sv, rhs);
+          return m == want_match;
+        };
+        if (col.HasDictCodes()) {
+          const auto& entries = col.DictEntries();
+          std::array<uint8_t, 256> code_ok{};
+          for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+            code_ok[c] = like_ok(entries[c]) ? 1U : 0U;
+          }
+          const uint8_t* codes = col.DictCodes();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
+          });
+        } else {
+          const StringSlice* sd = col.StringSlices().data();
+          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+            return (!lnulls || !col.IsNull(r)) && like_ok(sd[r].View());
+          });
+        }
+        cur_first = false;
+        if (cur_sel->empty()) {
+          return true;
+        }
+      }
+    }
+    return true;
+  };
+
+  out_sel->clear();
+  bool first = true;
+  if (!eval_clause(filter, first, out_sel)) {
+    return false;
+  }
+  if (!first && out_sel->empty()) {
+    return true;
+  }
+  if (!ApplyDisjunctiveBranches(n, filter.disjunctive_branches, first, out_sel,
+                                eval_clause)) {
+    return false;
   }
   if (first) {
     out_sel->resize(n);
@@ -2744,6 +2882,21 @@ Status ParallelTableScanSource::FilterChunkRows(PipelineContext* ctx,
     apply_int_runtime_filters();
     return Status::kSuccess;
   }
+  if ((!runtime_filters_.empty() || !varchar_runtime_filters_.empty()) &&
+      HasNonThrowingResiduals(row_filter_.get(), output_schema_)) {
+    for (const auto& rf : runtime_filters_) {
+      if (rf.group != nullptr && rf.group->RejectsAll()) {
+        rf.group->RecordRejected(n);
+        return Status::kSuccess;
+      }
+    }
+    for (const auto& vf : varchar_runtime_filters_) {
+      if (vf.group != nullptr && vf.group->RejectsAll()) {
+        vf.group->RecordRejected(n);
+        return Status::kSuccess;
+      }
+    }
+  }
   if (TryFilterTypedChunkSimple(chunk, *row_filter_, &w->filter_sel)) {
     apply_int_runtime_filters();
     return Status::kSuccess;
@@ -3130,129 +3283,128 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   return true;
 }
 
-bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
+namespace {
+
+// Evaluates supported simple/membership/IS NOT NULL predicates, residual-free
+// disjunctive branches, uncovered base peeks, and integer runtime filters
+// directly over an LSTable block slice [r0, r0 + take) (take <=
+// kDefaultVectorSize). When `exact_only` is true, validates every predicate
+// upfront and returns false (without touching runtime filters) if anything
+// requires fallback. When `exact_only` is false, acts as a sound pre-filter
+// before decoding `typed_chunk`, skipping unsupported predicates and leaving
+// `first` true if no predicate narrowed the slice.
+template <typename TableSlotFn, typename RuntimeFilters>
+bool EvalLSTableBlockFilter(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
-    std::vector<uint32_t>* out_sel) const {
-  if (!varchar_runtime_filters_.empty()) {
-    return false;
-  }
-  if (row_filter_ != nullptr && !HasOnlySimplePredicates(*row_filter_)) {
-    return false;
-  }
-  const bool has_uncovered_peeks = HasUncoveredBasePeeks(
-      peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
-  if (row_filter_ == nullptr && runtime_filters_.empty() &&
-      !has_uncovered_peeks) {
-    return false;
-  }
-  const size_t col_count = output_schema_.ColumnCount();
-  if (row_filter_ != nullptr) {
-    for (const auto& p : row_filter_->simple) {
-      const bool is_like = (p.op == BO::kLike || p.op == BO::kNotLike);
-      if (p.column >= col_count || (!p.column_payload && p.constant.IsNull()) ||
-          (!IsSimpleCmpOp(p.op) && !is_like)) {
-        return false;
-      }
-      const Column& sc = output_schema_.GetColumn(p.column);
-      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
-      if (p.column_payload) {
-        if (p.right_column >= col_count || is_like) {
-          return false;
-        }
-        const Column& rsc = output_schema_.GetColumn(p.right_column);
-        if (!IsSameIntType(sc.Type(), sc.IsUnsigned(), rsc.Type(),
-                           rsc.IsUnsigned())) {
-          return false;
-        }
-        continue;
-      }
-      if (cb.type == ValueType::kNull) {
-        continue;
-      }
-      if (p.date_string_payload) {
-        if (sc.Type() != ValueType::kDate) {
-          return false;
-        }
-      } else if (p.int_payload) {
-        if (!IsSupportedIntScalar(sc.Type(), sc.IsUnsigned(), p.constant)) {
-          return false;
-        }
-      } else if (p.double_payload) {
-        if (sc.Type() != ValueType::kDouble ||
-            p.constant.type != ValueType::kDouble ||
-            cb.int_cells.size() < r0 + take) {
-          return false;
-        }
-      } else if (p.plain_string_payload || is_like) {
-        const bool has_dict = cb.dict != nullptr && cb.dict->active &&
-                              cb.dict_codes.size() >= r0 + take;
-        const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
-        if (sc.Type() != ValueType::kVarChar ||
-            p.constant.type != ValueType::kVarChar || sc.GetCollation() != 0 ||
-            p.constant.IsCaseInsensitive() || (!has_dict && !has_flat)) {
-          return false;
-        }
-      } else {
-        return false;
-      }
+    const Schema& output_schema, TableSlotFn&& table_slot,
+    std::span<const IntegerPeekCompare> peek_compares,
+    size_t base_peek_compare_count,
+    const relational_detail::CompiledScanFilter* row_filter,
+    const RuntimeFilters& runtime_filters, bool exact_only,
+    bool apply_runtime_filters, bool apply_uncovered_peeks, bool& first,
+    std::vector<uint32_t>* out_sel) {
+  const size_t col_count = output_schema.ColumnCount();
+  auto is_supported_simple =
+      [&](const relational_detail::SimpleComparePredicate& p) -> bool {
+    const bool is_like = (p.op == BO::kLike || p.op == BO::kNotLike);
+    if (p.column >= col_count || (!p.column_payload && p.constant.IsNull()) ||
+        (!IsSimpleCmpOp(p.op) && !is_like)) {
+      return false;
     }
-    for (const auto& m : row_filter_->prebuilt_membership) {
-      if (m.column >= col_count) {
+    const Column& sc = output_schema.GetColumn(p.column);
+    const LSTableColumnBlock& cb = block.columns[table_slot(p.column)];
+    if (p.column_payload) {
+      if (p.right_column >= col_count || is_like) {
         return false;
       }
-      const Column& sc = output_schema_.GetColumn(m.column);
-      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(m.column)];
-      if (cb.type == ValueType::kNull) {
-        if (m.packed_pair_col2.has_value() ||
-            m.distinct_witness_minmax != nullptr ||
-            m.string_values != nullptr ||
-            (m.runtime_filter == nullptr && m.values == nullptr)) {
-          return false;
-        }
-        continue;
-      }
-      if (!IsSupportedIntMembership(m, sc.Type(), sc.IsUnsigned())) {
-        const bool has_dict = cb.dict != nullptr && cb.dict->active &&
-                              cb.dict_codes.size() >= r0 + take;
-        const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
-        const bool is_str_membership =
-            !m.packed_pair_col2.has_value() &&
-            m.distinct_witness_minmax == nullptr && !m.existence &&
-            m.string_values != nullptr &&
-            m.domain_type == ValueType::kVarChar &&
-            sc.Type() == ValueType::kVarChar && sc.GetCollation() == 0 &&
-            (has_dict || has_flat);
-        if (!is_str_membership) {
-          return false;
-        }
-      }
+      const Column& rsc = output_schema.GetColumn(p.right_column);
+      return IsSameIntType(sc.Type(), sc.IsUnsigned(), rsc.Type(),
+                           rsc.IsUnsigned());
     }
-    for (const slot_t nc : row_filter_->not_null_columns) {
-      if (nc >= col_count) {
-        return false;
-      }
+    if (cb.type == ValueType::kNull) {
+      return true;
+    }
+    if (p.date_string_payload) {
+      return sc.Type() == ValueType::kDate;
+    }
+    if (p.int_payload) {
+      return IsSupportedIntScalar(sc.Type(), sc.IsUnsigned(), p.constant);
+    }
+    if (p.double_payload) {
+      return sc.Type() == ValueType::kDouble &&
+             p.constant.type == ValueType::kDouble &&
+             cb.int_cells.size() >= r0 + take;
+    }
+    if (p.plain_string_payload || is_like) {
+      const bool has_dict = cb.dict != nullptr && cb.dict->active &&
+                            cb.dict_codes.size() >= r0 + take;
+      const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
+      return sc.Type() == ValueType::kVarChar &&
+             p.constant.type == ValueType::kVarChar && sc.GetCollation() == 0 &&
+             !p.constant.IsCaseInsensitive() && (has_dict || has_flat);
+    }
+    return false;
+  };
+  auto is_supported_membership =
+      [&](const relational_detail::PrebuiltMembershipPredicate& m) -> bool {
+    if (m.column >= col_count) {
+      return false;
+    }
+    const Column& sc = output_schema.GetColumn(m.column);
+    const LSTableColumnBlock& cb = block.columns[table_slot(m.column)];
+    if (cb.type == ValueType::kNull) {
+      return !m.packed_pair_col2.has_value() &&
+             m.distinct_witness_minmax == nullptr &&
+             m.string_values == nullptr &&
+             (m.runtime_filter != nullptr || m.values != nullptr);
+    }
+    if (IsSupportedIntMembership(m, sc.Type(), sc.IsUnsigned())) {
+      return true;
+    }
+    const bool has_dict = cb.dict != nullptr && cb.dict->active &&
+                          cb.dict_codes.size() >= r0 + take;
+    const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
+    return !m.packed_pair_col2.has_value() &&
+           m.distinct_witness_minmax == nullptr && !m.existence &&
+           m.string_values != nullptr && m.domain_type == ValueType::kVarChar &&
+           sc.Type() == ValueType::kVarChar && sc.GetCollation() == 0 &&
+           (has_dict || has_flat);
+  };
+  auto validate_clause = [&](const auto& clause) -> bool {
+    return std::ranges::all_of(clause.simple, is_supported_simple) &&
+           std::ranges::all_of(clause.prebuilt_membership,
+                               is_supported_membership) &&
+           std::ranges::all_of(clause.not_null_columns,
+                               [&](slot_t nc) { return nc < col_count; });
+  };
+  if (exact_only && row_filter != nullptr) {
+    if (!validate_clause(*row_filter) ||
+        !std::ranges::all_of(row_filter->disjunctive_branches,
+                             validate_clause)) {
+      return false;
     }
   }
-  out_sel->clear();
+
   std::array<int64_t, kDefaultVectorSize> tmp_ints{};
   std::array<int64_t, kDefaultVectorSize> tmp_rints{};
-  bool first = true;
-  auto apply_all_true = [&](const uint8_t* nulls) {
+  auto apply_all_true = [&](const uint8_t* nulls, bool& cur_first,
+                            std::vector<uint32_t>* cur_sel) {
     if (nulls != nullptr) {
-      FilterIndices(take, first, out_sel,
+      FilterIndices(take, cur_first, cur_sel,
                     [nulls](size_t r) noexcept { return nulls[r] == 0U; });
-      first = false;
-    } else if (first) {
-      out_sel->resize(take);
+      cur_first = false;
+    } else if (cur_first) {
+      cur_sel->resize(take);
       for (size_t i = 0; i < take; ++i) {
-        (*out_sel)[i] = static_cast<uint32_t>(i);
+        (*cur_sel)[i] = static_cast<uint32_t>(i);
       }
-      first = false;
+      cur_first = false;
     }
   };
-  auto try_for_compressed_cmp = [&]<typename T>(const LSTableColumnBlock& cb,
-                                                const uint8_t* nulls, BO op,
-                                                int64_t rhs) -> int {
+  auto try_for_compressed_cmp =
+      [&]<typename T>(const LSTableColumnBlock& cb, const uint8_t* nulls, BO op,
+                      int64_t rhs, bool& cur_first,
+                      std::vector<uint32_t>* cur_sel) -> int {
     const __int128 max_val =
         static_cast<__int128>(cb.for_base) +
         static_cast<__int128>(std::numeric_limits<T>::max());
@@ -3267,65 +3419,66 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       const bool all_true = (op == BO::kNotEquals || op == BO::kGreaterThan ||
                              op == BO::kGreaterThanEquals);
       if (!all_true) {
-        first = false;
-        out_sel->clear();
+        cur_first = false;
+        cur_sel->clear();
         return 1;
       }
-      apply_all_true(nulls);
+      apply_all_true(nulls, cur_first, cur_sel);
       return 1;
     }
     if (diff > static_cast<__int128>(std::numeric_limits<T>::max())) {
       const bool all_true = (op == BO::kNotEquals || op == BO::kLessThan ||
                              op == BO::kLessThanEquals);
       if (!all_true) {
-        first = false;
-        out_sel->clear();
+        cur_first = false;
+        cur_sel->clear();
         return 1;
       }
-      apply_all_true(nulls);
+      apply_all_true(nulls, cur_first, cur_sel);
       return 1;
     }
     const auto target = static_cast<T>(diff);
     const auto* data = reinterpret_cast<const T*>(cb.for_bytes.data()) + r0;
     auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
     if (!DispatchSimpleCmp<T>(take, nulls != nullptr, is_null, data, op, target,
-                              first, out_sel)) {
+                              cur_first, cur_sel)) {
       return -1;
     }
-    first = false;
+    cur_first = false;
     return 1;
   };
   auto apply_int_cmp = [&](const LSTableColumnBlock& cb, const uint8_t* nulls,
-                           BO op, int64_t rhs) -> bool {
+                           BO op, int64_t rhs, bool& cur_first,
+                           std::vector<uint32_t>* cur_sel) -> bool {
     auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
     if (!cb.int_cells.empty()) {
       if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
-                                      cb.int_cells.data() + r0, op, rhs, first,
-                                      out_sel)) {
+                                      cb.int_cells.data() + r0, op, rhs,
+                                      cur_first, cur_sel)) {
         return false;
       }
-      first = false;
+      cur_first = false;
       return true;
     }
     if (cb.for_width == 0) {
       if (!relational_detail::ComparePositional(op, cb.for_base, rhs)) {
-        first = false;
-        out_sel->clear();
+        cur_first = false;
+        cur_sel->clear();
         return true;
       }
-      apply_all_true(nulls);
+      apply_all_true(nulls, cur_first, cur_sel);
       return true;
     }
     int rc = 0;
     if (cb.for_width == 1) {
-      rc = try_for_compressed_cmp.template operator()<uint8_t>(cb, nulls, op,
-                                                               rhs);
+      rc = try_for_compressed_cmp.template operator()<uint8_t>(
+          cb, nulls, op, rhs, cur_first, cur_sel);
     } else if (cb.for_width == 2) {
-      rc = try_for_compressed_cmp.template operator()<uint16_t>(cb, nulls, op,
-                                                                rhs);
+      rc = try_for_compressed_cmp.template operator()<uint16_t>(
+          cb, nulls, op, rhs, cur_first, cur_sel);
     } else if (cb.for_width == 4) {
-      rc = try_for_compressed_cmp.template operator()<uint32_t>(cb, nulls, op,
-                                                                rhs);
+      rc = try_for_compressed_cmp.template operator()<uint32_t>(
+          cb, nulls, op, rhs, cur_first, cur_sel);
     }
     if (rc < 0) {
       return false;
@@ -3333,48 +3486,89 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     if (rc == 0) {
       cb.MaterializeIntSlice(r0, take, tmp_ints.data());
       if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
-                                      tmp_ints.data(), op, rhs, first,
-                                      out_sel)) {
+                                      tmp_ints.data(), op, rhs, cur_first,
+                                      cur_sel)) {
         return false;
       }
-      first = false;
+      cur_first = false;
     }
     return true;
   };
-  if (has_uncovered_peeks) {
-    for (const IntegerPeekCompare& peek :
-         std::span(peek_compares_).first(base_peek_compare_count_)) {
-      if (!IsUncoveredBasePeek(peek_compares_, base_peek_compare_count_,
-                               row_filter_ != nullptr, peek)) {
+  auto eval_column_payloads = [&](const auto& clause, bool skip_unsupported,
+                                  bool& cur_first,
+                                  std::vector<uint32_t>* cur_sel) {
+    for (const auto& p : clause.simple) {
+      if (!p.column_payload || (skip_unsupported && !is_supported_simple(p))) {
         continue;
       }
-      const LSTableColumnBlock& cb = block.columns[peek.column];
-      if (cb.type == ValueType::kNull) {
-        out_sel->clear();
-        return true;
+      const LSTableColumnBlock& cb = block.columns[table_slot(p.column)];
+      const LSTableColumnBlock& rcb = block.columns[table_slot(p.right_column)];
+      if (cb.type == ValueType::kNull || rcb.type == ValueType::kNull) {
+        cur_first = false;
+        cur_sel->clear();
+        return;
       }
       const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
-      if (!apply_int_cmp(cb, nulls, peek.op, peek.constant)) {
-        return false;
+      const uint8_t* rnulls = (rcb.has_null && rcb.Nulls().size() >= r0 + take)
+                                  ? (rcb.Nulls().data() + r0)
+                                  : nullptr;
+      if (!cur_first && cur_sel->size() * 4 < take) {
+        size_t out_n = 0;
+        for (const uint32_t r : *cur_sel) {
+          if ((nulls == nullptr || nulls[r] == 0U) &&
+              (rnulls == nullptr || rnulls[r] == 0U) &&
+              relational_detail::ComparePositional(p.op, cb.IntAt(r0 + r),
+                                                   rcb.IntAt(r0 + r))) {
+            (*cur_sel)[out_n++] = r;
+          }
+        }
+        cur_sel->resize(out_n);
+      } else {
+        const int64_t* ld = nullptr;
+        if (!cb.int_cells.empty()) {
+          ld = cb.int_cells.data() + r0;
+        } else {
+          cb.MaterializeIntSlice(r0, take, tmp_ints.data());
+          ld = tmp_ints.data();
+        }
+        const int64_t* rd = nullptr;
+        if (!rcb.int_cells.empty()) {
+          rd = rcb.int_cells.data() + r0;
+        } else {
+          rcb.MaterializeIntSlice(r0, take, tmp_rints.data());
+          rd = tmp_rints.data();
+        }
+        FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
+          return (nulls == nullptr || nulls[r] == 0U) &&
+                 (rnulls == nullptr || rnulls[r] == 0U) &&
+                 relational_detail::ComparePositional(p.op, ld[r], rd[r]);
+        });
+        cur_first = false;
       }
-      if (!first && out_sel->empty()) {
-        return true;
+      if (cur_sel->empty()) {
+        return;
       }
     }
-  }
-  bool has_column_payload = false;
-  if (row_filter_ != nullptr) {
-    for (size_t pi = 0; pi < row_filter_->simple.size(); ++pi) {
-      const auto& p = row_filter_->simple[pi];
+  };
+  auto eval_clause = [&](const auto& clause, bool skip_unsupported,
+                         bool include_col_payload, bool* saw_col_payload,
+                         bool& cur_first,
+                         std::vector<uint32_t>* cur_sel) -> bool {
+    bool has_col = false;
+    for (const auto& p : clause.simple) {
       if (p.column_payload) {
-        has_column_payload = true;
+        has_col = true;
         continue;
       }
-      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
+      if (skip_unsupported && !is_supported_simple(p)) {
+        continue;
+      }
+      const LSTableColumnBlock& cb = block.columns[table_slot(p.column)];
       if (cb.type == ValueType::kNull) {
-        out_sel->clear();
+        cur_first = false;
+        cur_sel->clear();
         return true;
       }
       const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
@@ -3382,18 +3576,19 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
                                  : nullptr;
       auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
       if (p.int_payload || p.date_string_payload) {
-        if (!apply_int_cmp(cb, nulls, p.op, p.int_constant)) {
+        if (!apply_int_cmp(cb, nulls, p.op, p.int_constant, cur_first,
+                           cur_sel)) {
           return false;
         }
       } else if (p.double_payload) {
         const auto* data =
             reinterpret_cast<const double*>(cb.int_cells.data() + r0);
         if (!DispatchSimpleCmp<double>(take, nulls != nullptr, is_null, data,
-                                       p.op, p.double_constant, first,
-                                       out_sel)) {
+                                       p.op, p.double_constant, cur_first,
+                                       cur_sel)) {
           return false;
         }
-        first = false;
+        cur_first = false;
       } else {
         const std::string_view rhs = p.constant.value.varchar_value;
         const bool is_like_op = (p.op == BO::kLike || p.op == BO::kNotLike);
@@ -3433,7 +3628,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
             code_ok[c] = match_str(cb.dict->StringEntryAt(c)) ? 1U : 0U;
           }
           const uint8_t* codes = cb.dict_codes.data() + r0;
-          FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+          FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
             return (nulls == nullptr || nulls[r] == 0U) &&
                    code_ok[codes[r]] != 0U;
           });
@@ -3441,7 +3636,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           const std::span<const uint8_t> bytes = cb.VarcharBytes();
           const std::span<const uint32_t> ends = cb.VarcharEnds();
           const auto* bdata = reinterpret_cast<const char*>(bytes.data());
-          FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+          FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
             if (nulls != nullptr && nulls[r] != 0U) {
               return false;
             }
@@ -3451,30 +3646,34 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
             return match_str(std::string_view(bdata + start, end - start));
           });
         }
-        first = false;
+        cur_first = false;
       }
-      if (!first && out_sel->empty()) {
+      if (!cur_first && cur_sel->empty()) {
         return true;
       }
     }
-    for (const auto& m : row_filter_->prebuilt_membership) {
-      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(m.column)];
+    for (const auto& m : clause.prebuilt_membership) {
+      if (skip_unsupported && !is_supported_membership(m)) {
+        continue;
+      }
+      const LSTableColumnBlock& cb = block.columns[table_slot(m.column)];
       if (cb.type == ValueType::kNull) {
         const bool all_match = (m.runtime_filter == nullptr) &&
                                ((m.values->Empty() && !m.contains_null)
                                     ? m.negated
                                     : (m.existence && m.negated));
         if (!all_match) {
-          out_sel->clear();
+          cur_first = false;
+          cur_sel->clear();
           return true;
         }
-        if (first) {
-          out_sel->resize(take);
+        if (cur_first) {
+          cur_sel->resize(take);
           for (size_t i = 0; i < take; ++i) {
-            (*out_sel)[i] = static_cast<uint32_t>(i);
+            (*cur_sel)[i] = static_cast<uint32_t>(i);
           }
         }
-        first = false;
+        cur_first = false;
         continue;
       }
       const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
@@ -3483,7 +3682,8 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       if (m.string_values != nullptr) {
         if ((m.negated && m.contains_null) ||
             (!m.negated && m.string_values->empty())) {
-          out_sel->clear();
+          cur_first = false;
+          cur_sel->clear();
           return true;
         }
         if (cb.dict != nullptr && cb.dict->active &&
@@ -3497,12 +3697,12 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           }
           const uint8_t* codes = cb.dict_codes.data() + r0;
           if (nulls != nullptr) {
-            FilterIndices(take, first, out_sel,
+            FilterIndices(take, cur_first, cur_sel,
                           [codes, nulls, &code_ok](size_t r) noexcept {
                             return nulls[r] == 0U && code_ok[codes[r]] != 0U;
                           });
           } else {
-            FilterIndices(take, first, out_sel,
+            FilterIndices(take, cur_first, cur_sel,
                           [codes, &code_ok](size_t r) noexcept {
                             return code_ok[codes[r]] != 0U;
                           });
@@ -3513,7 +3713,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           const auto* bdata = reinterpret_cast<const char*>(bytes.data());
           const auto& sv_set = *m.string_values;
           const bool neg = m.negated;
-          FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+          FilterIndices(take, cur_first, cur_sel, [&](size_t r) noexcept {
             if (nulls != nullptr && nulls[r] != 0U) {
               return false;
             }
@@ -3525,8 +3725,8 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
             return neg ? !in_set : in_set;
           });
         }
-        first = false;
-        if (out_sel->empty()) {
+        cur_first = false;
+        if (cur_sel->empty()) {
           return true;
         }
         continue;
@@ -3539,134 +3739,187 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         cb.MaterializeIntSlice(r0, take, tmp_ints.data());
         data = tmp_ints.data();
       }
-      ApplyIntMembershipFilter(take, nulls != nullptr, is_null, data, m, first,
-                               out_sel);
-      first = false;
-      if (out_sel->empty()) {
+      ApplyIntMembershipFilter(take, nulls != nullptr, is_null, data, m,
+                               cur_first, cur_sel);
+      cur_first = false;
+      if (cur_sel->empty()) {
         return true;
       }
     }
-    for (const slot_t nc : row_filter_->not_null_columns) {
-      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(nc)];
+    for (const slot_t nc : clause.not_null_columns) {
+      if (skip_unsupported && nc >= col_count) {
+        continue;
+      }
+      const LSTableColumnBlock& cb = block.columns[table_slot(nc)];
       if (cb.type == ValueType::kNull) {
-        out_sel->clear();
+        cur_first = false;
+        cur_sel->clear();
         return true;
       }
       if (cb.has_null && cb.Nulls().size() >= r0 + take) {
         const uint8_t* nulls = cb.Nulls().data() + r0;
-        FilterIndices(take, first, out_sel,
+        FilterIndices(take, cur_first, cur_sel,
                       [nulls](size_t r) noexcept { return nulls[r] == 0U; });
-        first = false;
-        if (out_sel->empty()) {
+        cur_first = false;
+        if (cur_sel->empty()) {
           return true;
         }
       }
     }
-  }
-  for (const auto& rf : runtime_filters_) {
-    if (rf.group == nullptr) {
-      continue;
+    if (saw_col_payload != nullptr) {
+      *saw_col_payload = has_col;
     }
-    const size_t before = first ? take : out_sel->size();
-    if (rf.group->RejectsAll()) {
-      rf.group->RecordRejected(before);
-      out_sel->clear();
-      return true;
+    if (has_col && include_col_payload) {
+      eval_column_payloads(clause, skip_unsupported, cur_first, cur_sel);
     }
-    const LSTableColumnBlock& cb = block.columns[rf.table_col];
-    if (cb.type == ValueType::kNull) {
-      rf.group->RecordRejected(before);
-      out_sel->clear();
-      return true;
-    }
-    const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
-                               ? (cb.Nulls().data() + r0)
-                               : nullptr;
-    const RuntimeFilterGroup& grp = *rf.group;
-    if (cb.int_cells.empty() && cb.for_width == 0) {
-      if (grp.Reject(cb.for_base)) {
-        grp.RecordRejected(before);
-        out_sel->clear();
-        return true;
-      }
-      apply_all_true(nulls);
-      const size_t after = first ? take : out_sel->size();
-      if (before > after) {
-        grp.RecordRejected(before - after);
-      }
-    } else {
-      const int64_t* data = nullptr;
-      if (!cb.int_cells.empty()) {
-        data = cb.int_cells.data() + r0;
-      } else {
-        cb.MaterializeIntSlice(r0, take, tmp_ints.data());
-        data = tmp_ints.data();
-      }
-      grp.FilterBatch(data, nulls, take, first, out_sel);
-      first = false;
-      if (before > out_sel->size()) {
-        grp.RecordRejected(before - out_sel->size());
-      }
-    }
-    if (!first && out_sel->empty()) {
-      return true;
-    }
-  }
-  if (has_column_payload && row_filter_ != nullptr) {
-    for (const auto& p : row_filter_->simple) {
-      if (!p.column_payload) {
+    return true;
+  };
+
+  if (apply_uncovered_peeks) {
+    for (const IntegerPeekCompare& peek :
+         peek_compares.first(base_peek_compare_count)) {
+      if (!IsUncoveredBasePeek(peek_compares, base_peek_compare_count,
+                               row_filter != nullptr, peek)) {
         continue;
       }
-      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
-      const LSTableColumnBlock& rcb =
-          block.columns[TableColumnSlot(p.right_column)];
-      if (cb.type == ValueType::kNull || rcb.type == ValueType::kNull) {
+      const LSTableColumnBlock& cb = block.columns[peek.column];
+      if (cb.type == ValueType::kNull) {
+        first = false;
         out_sel->clear();
         return true;
       }
       const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
-      const uint8_t* rnulls = (rcb.has_null && rcb.Nulls().size() >= r0 + take)
-                                  ? (rcb.Nulls().data() + r0)
-                                  : nullptr;
-      if (!first && out_sel->size() * 4 < take) {
-        size_t out_n = 0;
-        for (const uint32_t r : *out_sel) {
-          if ((nulls == nullptr || nulls[r] == 0U) &&
-              (rnulls == nullptr || rnulls[r] == 0U) &&
-              relational_detail::ComparePositional(p.op, cb.IntAt(r0 + r),
-                                                   rcb.IntAt(r0 + r))) {
-            (*out_sel)[out_n++] = r;
-          }
-        }
-        out_sel->resize(out_n);
-      } else {
-        const int64_t* ld = nullptr;
-        if (!cb.int_cells.empty()) {
-          ld = cb.int_cells.data() + r0;
-        } else {
-          cb.MaterializeIntSlice(r0, take, tmp_ints.data());
-          ld = tmp_ints.data();
-        }
-        const int64_t* rd = nullptr;
-        if (!rcb.int_cells.empty()) {
-          rd = rcb.int_cells.data() + r0;
-        } else {
-          rcb.MaterializeIntSlice(r0, take, tmp_rints.data());
-          rd = tmp_rints.data();
-        }
-        FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
-          return (nulls == nullptr || nulls[r] == 0U) &&
-                 (rnulls == nullptr || rnulls[r] == 0U) &&
-                 relational_detail::ComparePositional(p.op, ld[r], rd[r]);
-        });
-        first = false;
+      if (!apply_int_cmp(cb, nulls, peek.op, peek.constant, first, out_sel)) {
+        return false;
       }
-      if (out_sel->empty()) {
+      if (!first && out_sel->empty()) {
         return true;
       }
     }
+  }
+  bool has_column_payload = false;
+  if (row_filter != nullptr) {
+    if (!eval_clause(*row_filter, /*skip_unsupported=*/!exact_only,
+                     /*include_col_payload=*/false, &has_column_payload, first,
+                     out_sel)) {
+      return false;
+    }
+    if (!first && out_sel->empty()) {
+      return true;
+    }
+  }
+  if (apply_runtime_filters) {
+    for (const auto& rf : runtime_filters) {
+      if (rf.group == nullptr) {
+        continue;
+      }
+      const size_t before = first ? take : out_sel->size();
+      if (rf.group->RejectsAll()) {
+        rf.group->RecordRejected(before);
+        first = false;
+        out_sel->clear();
+        return true;
+      }
+      const LSTableColumnBlock& cb = block.columns[rf.table_col];
+      if (cb.type == ValueType::kNull) {
+        rf.group->RecordRejected(before);
+        first = false;
+        out_sel->clear();
+        return true;
+      }
+      const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
+                                 ? (cb.Nulls().data() + r0)
+                                 : nullptr;
+      const RuntimeFilterGroup& grp = *rf.group;
+      if (cb.int_cells.empty() && cb.for_width == 0) {
+        if (grp.Reject(cb.for_base)) {
+          grp.RecordRejected(before);
+          first = false;
+          out_sel->clear();
+          return true;
+        }
+        apply_all_true(nulls, first, out_sel);
+        const size_t after = first ? take : out_sel->size();
+        if (before > after) {
+          grp.RecordRejected(before - after);
+        }
+      } else {
+        const int64_t* data = nullptr;
+        if (!cb.int_cells.empty()) {
+          data = cb.int_cells.data() + r0;
+        } else {
+          cb.MaterializeIntSlice(r0, take, tmp_ints.data());
+          data = tmp_ints.data();
+        }
+        grp.FilterBatch(data, nulls, take, first, out_sel);
+        first = false;
+        if (before > out_sel->size()) {
+          grp.RecordRejected(before - out_sel->size());
+        }
+      }
+      if (!first && out_sel->empty()) {
+        return true;
+      }
+    }
+  }
+  if (has_column_payload && row_filter != nullptr) {
+    eval_column_payloads(*row_filter, /*skip_unsupported=*/!exact_only, first,
+                         out_sel);
+    if (!first && out_sel->empty()) {
+      return true;
+    }
+  }
+  if (row_filter != nullptr && !row_filter->disjunctive_branches.empty()) {
+    const bool can_eval_disj =
+        exact_only || (HasOnlySimpleDisjunctiveBranches(*row_filter) &&
+                       std::ranges::all_of(row_filter->disjunctive_branches,
+                                           validate_clause));
+    if (can_eval_disj) {
+      const bool ok = ApplyDisjunctiveBranches(
+          take, row_filter->disjunctive_branches, first, out_sel,
+          [&](const auto& br, bool& br_first,
+              std::vector<uint32_t>* br_sel) -> bool {
+            return eval_clause(br, /*skip_unsupported=*/false,
+                               /*include_col_payload=*/true, nullptr, br_first,
+                               br_sel);
+          });
+      if (!ok && exact_only) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
+    const LSTablePageBlock& block, uint32_t r0, size_t take,
+    std::vector<uint32_t>* out_sel) const {
+  if (!varchar_runtime_filters_.empty() || take > kDefaultVectorSize) {
+    return false;
+  }
+  if (row_filter_ != nullptr && !HasOnlySimplePredicates(*row_filter_)) {
+    return false;
+  }
+  const bool has_uncovered_peeks = HasUncoveredBasePeeks(
+      peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
+  if (row_filter_ == nullptr && runtime_filters_.empty() &&
+      !has_uncovered_peeks) {
+    return false;
+  }
+  out_sel->clear();
+  bool first = true;
+  if (!EvalLSTableBlockFilter(
+          block, r0, take, output_schema_,
+          [this](slot_t c) noexcept { return TableColumnSlot(c); },
+          peek_compares_, base_peek_compare_count_, row_filter_.get(),
+          runtime_filters_, /*exact_only=*/true,
+          /*apply_runtime_filters=*/true,
+          /*apply_uncovered_peeks=*/has_uncovered_peeks, first, out_sel)) {
+    return false;
   }
   if (first) {
     out_sel->resize(take);
@@ -3966,6 +4219,21 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       }
     }
     const size_t decode_cap = std::min(remaining, kDefaultVectorSize);
+    // Pre-filter on compressed LSTable columns before decoding payload rows.
+    // Compiled simple/membership/not_null/disjunctive clauses precede any
+    // may-throw conjunct in CompileScanFilter; runtime filters are applied
+    // only when all remaining residuals are proven non-throwing so they never
+    // mask a scan-filter runtime error.
+    const bool can_prefilter_rf =
+        !runtime_filters_.empty() &&
+        HasNonThrowingResiduals(row_filter_.get(), output_schema_);
+    const bool can_prefilter_row =
+        row_filter_ != nullptr &&
+        (!row_filter_->simple.empty() ||
+         !row_filter_->prebuilt_membership.empty() ||
+         !row_filter_->not_null_columns.empty() ||
+         (!row_filter_->disjunctive_branches.empty() &&
+          HasOnlySimpleDisjunctiveBranches(*row_filter_)));
     w.typed_chunk.Reset(output_schema_, decode_cap);
     bool reached_end = false;
     while (w.typed_chunk.Size() < decode_cap) {
@@ -3987,11 +4255,26 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
           static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
       const size_t take =
           std::min(decode_cap - w.typed_chunk.Size(), cur_avail);
-      if (has_uncovered_peeks) {
-        FilterLSTableSliceByUncoveredPeeks(
-            cur_blk, w.lstable_row_cursor, take, peek_compares_,
-            base_peek_compare_count_, row_filter_ != nullptr, &w.filter_sel);
-        if (w.filter_sel.size() == take) {
+      if (has_uncovered_peeks || can_prefilter_rf || can_prefilter_row) {
+        bool pre_first = true;
+        w.filter_sel.clear();
+        if (has_uncovered_peeks) {
+          FilterLSTableSliceByUncoveredPeeks(
+              cur_blk, w.lstable_row_cursor, take, peek_compares_,
+              base_peek_compare_count_, row_filter_ != nullptr, &w.filter_sel);
+          pre_first = false;
+        }
+        if ((pre_first || !w.filter_sel.empty()) &&
+            (can_prefilter_rf || can_prefilter_row)) {
+          (void)EvalLSTableBlockFilter(
+              cur_blk, w.lstable_row_cursor, take, output_schema_,
+              [this](slot_t c) noexcept { return TableColumnSlot(c); },
+              peek_compares_, base_peek_compare_count_, row_filter_.get(),
+              runtime_filters_, /*exact_only=*/false,
+              /*apply_runtime_filters=*/can_prefilter_rf,
+              /*apply_uncovered_peeks=*/false, pre_first, &w.filter_sel);
+        }
+        if (pre_first || w.filter_sel.size() == take) {
           RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
                                                  take, &w.typed_chunk));
         } else if (!w.filter_sel.empty()) {
