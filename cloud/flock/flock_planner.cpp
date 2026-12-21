@@ -192,9 +192,16 @@ std::string FormatSqlExpr(const Expression& expr) {
     case TypeTag::kConstantValue: {
       const Value& v = expr->AsConstantValue().GetValue();
       return v.IsNull()       ? "NULL"
-             : v.IsInterval() ? "INTERVAL " + v.AsString()
+             : v.IsInterval() ? "INTERVAL " + QuoteWith(v.AsString(), '\'') +
+                                    " YEAR TO SECOND"
              : v.type == ValueType::kDate
                  ? "DATE " + QuoteWith(v.AsString(), '\'')
+             : v.type == ValueType::kTimestamp
+                 ? "TIMESTAMP " + QuoteWith(v.AsString(), '\'')
+             : v.type == ValueType::kDatetime
+                 ? "DATETIME " + QuoteWith(v.AsString(), '\'')
+             : v.type == ValueType::kTime
+                 ? "TIME " + QuoteWith(v.AsString(), '\'')
              : v.type == ValueType::kVarChar ? QuoteWith(v.AsStringView(), '\'')
                                              : v.AsString();
     }
