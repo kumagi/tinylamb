@@ -4983,6 +4983,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   if (projection.dag) {
     if (projection.dag->stage.inputs.size() > SIZE_MAX - slots) return false;
     slots += projection.dag->stage.inputs.size();
+    needs_arena |= projection.dag->stage.program.NeedsArena();
   }
   for (const auto& binding : projection.outputs) {
     if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {

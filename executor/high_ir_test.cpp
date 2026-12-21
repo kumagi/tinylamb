@@ -627,6 +627,145 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
   }
 }
 
+TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("n", ValueType::kNumeric)});
+  const auto n = ColumnValueExp("t.n");
+  const auto sum = BinaryExpressionExp(n, kAdd, n);
+  const auto integer = CastExpressionExp(sum, "INT64");
+  const auto ratio = BinaryExpressionExp(sum, kDivide, n);
+  std::vector<NamedExpression> outputs{
+      {"rounded", integer},
+      {"ratio", CastExpressionExp(ratio, "DOUBLE")},
+      {"same", integer}};
+  const Row first({Value::Numeric(Numeric128::FromInt64(-7, 2))});
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{first}), outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& graph = stage->items.front().program;
+  ASSERT_EQ(graph.outputs, (std::vector<uint32_t>{2, 4, 2}));
+  EXPECT_TRUE(graph.NeedsArena());
+  auto invalid = graph;
+  invalid.outputs[0] = 1;
+  EXPECT_FALSE(invalid.Valid());
+
+  DataChunk input(schema), bad(schema);
+  input.Append(first);
+  input.Append(Row({Value()}));
+  input.Append(Row({Value::Numeric(Numeric128::FromInt64(11))}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 0, 1, 2});
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, huge,
+                        Numeric128::Parse("10000000000000000000"));
+  bad.Append(Row({Value::Numeric(Numeric128::Zero())}));
+  bad.Append(Row({Value::Numeric(huge)}));
+  auto error = integer->TryEvaluate(bad.RowAt(1), schema);
+  ASSERT_FALSE(error.HasValue());
+  ProjectOp project(outputs, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  bool exhausted = false;
+  for (auto* context : std::array<PipelineContext*, 2>{nullptr, &ctx}) {
+    DataChunk result;
+    ASSERT_SUCCESS(project.Process(context, input, &result, &exhausted));
+    ASSERT_EQ(result.Size(), input.Size());
+    for (size_t i = 0; i < input.Size(); ++i)
+      for (size_t j = 0; j < outputs.size(); ++j) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, expected,
+            outputs[j].expression->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(result.RowAt(i)[j], expected);
+      }
+    const auto status = project.Process(context, bad, &result, &exhausted);
+    EXPECT_EQ(status.GetCode(), error.GetStatus().GetCode());
+    EXPECT_EQ(status.GetMessage(), error.GetStatus().GetMessage());
+    EXPECT_TRUE(result.Empty());
+  }
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+  }
+}
+
+TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
+  const Schema schema("t", {Column("n", ValueType::kNumeric)});
+  auto bind = [&](size_t slot, int64_t number, std::string text) {
+    LambProjectionStage::Bound item{};
+    const auto decimal =
+        ConstantValueExp(Value::Numeric(Numeric128::FromInt64(number)));
+    const auto parsed =
+        CastExpressionExp(ConstantValueExp(Value(std::move(text))), "NUMERIC");
+    const auto sum =
+        BinaryExpressionExp(decimal, BinaryOperation::kAdd, parsed);
+    auto stage = LambProjectionStage::Match(
+        slot, CastExpressionExp(sum, "INT64"), schema, &item.literals);
+    if (stage) item.stage = *stage;
+    return item;
+  };
+  auto a = bind(0, -10, "1.5"), b = bind(1, 20, "00000000002.25");
+  const LambProjectionStage::Bound* items[]{&a, &b};
+  auto first = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(first);
+  a = bind(0, 5, "000000003.75");
+  b = bind(1, -17, "4");
+  auto next = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(next);
+  ASSERT_EQ(first->stage.program, next->stage.program);
+  LambProjectionStage::Bound broken{b.stage, b.literals, {}};
+  const LambProjectionStage::Bound* malformed[]{&a, &broken};
+  broken.literals.words[0] = 2;
+  EXPECT_FALSE(LambProjectionStage::Merge(malformed));
+  broken.literals = b.literals;
+  broken.literals.words.back() = Numeric128::kMaxScale + 1;
+  EXPECT_FALSE(LambProjectionStage::Merge(malformed));
+  broken.literals = b.literals;
+  broken.literals.words.pop_back();
+  EXPECT_FALSE(LambProjectionStage::Merge(malformed));
+
+  DataChunk input(schema);
+  input.Append(Row({Value()}));
+  input.Append(Row({Value()}));
+  const auto kernel = JitInt64Kernels::CompileStage(first->stage.program);
+  if (JitInt64Kernels::Available()) {
+    ASSERT_TRUE(kernel);
+  }
+  for (const auto* dag : {&*first, &*next}) {
+    const std::array<int64_t, 2> expected =
+        dag == &*first ? std::array<int64_t, 2>{-9, 22}
+                       : std::array<int64_t, 2>{9, -13};
+    std::array<std::array<int64_t, 2>, 2> values{};
+    std::array<std::array<uint8_t, 2>, 2> nulls{};
+    std::array<LambScalar::Output, 2> results{};
+    for (size_t i = 0; i < 2; ++i)
+      results[i] = {nullptr, dag->literals.data(), values[i].data(),
+                    nulls[i].data()};
+    ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results));
+    for (size_t i = 0; i < 2; ++i)
+      EXPECT_EQ(values[i], (std::array<int64_t, 2>{expected[i], expected[i]}));
+    if (!kernel) continue;
+    EXPECT_EQ(kernel->RunStage(results, nullptr, 2), UINT64_MAX);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1));
+    LambStageArena tight(&grant);
+    EXPECT_EQ(kernel->RunStage(results, nullptr, 2, nullptr, nullptr, nullptr,
+                               &tight),
+              UINT64_MAX);
+    EXPECT_EQ(tight.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+    values = {};
+    LambStageArena arena;
+    ASSERT_EQ(kernel->RunStage(results, nullptr, 2, nullptr, nullptr, nullptr,
+                               &arena),
+              2U);
+    ASSERT_SUCCESS(arena.GetStatus());
+    for (size_t i = 0; i < 2; ++i) {
+      EXPECT_EQ(values[i], (std::array<int64_t, 2>{expected[i], expected[i]}));
+      EXPECT_EQ(nulls[i], (std::array<uint8_t, 2>{0, 0}));
+    }
+  }
+}
+
 TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   using enum BinaryOperation;

@@ -5464,6 +5464,54 @@ TEST(PipelineP3bTest, ReductionBorrowsDistinctMasksAndSelectedFloatingLanes) {
   }
 }
 
+TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("x", ValueType::kNumeric)});
+  const Schema output(
+      "o", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const auto x = ColumnValueExp("t.x");
+  const auto sum = BinaryExpressionExp(x, BinaryOperation::kAdd, x);
+  std::vector<Expression> aggs;
+  std::vector<LambProjectionStage::Item> stages;
+  for (auto target : {"INT64", "DOUBLE"}) {
+    auto child = CastExpressionExp(sum, target);
+    auto stage = LambProjectionStage::Match(aggs.size(), child, schema);
+    ASSERT_TRUE(stage);
+    stages.push_back(*stage);
+    aggs.push_back(AggregateExpressionExp(AggregationType::kSum, child));
+  }
+  DataChunk input(schema);
+  input.Append(Row({Value::Numeric(Numeric128::FromInt64(-7))}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value::Numeric(Numeric128::FromInt64(2))}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(1 << 20, 0));
+  PipelineContext ctx(nullptr, std::move(grant));
+  OocGroupAggSink sink(schema, {}, aggs, output);
+  sink.BindReduction({0}, {0}, nullptr, stages);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  const auto used = ctx.grant.UsedBytes();
+
+  ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+  EXPECT_EQ(ctx.grant.UsedBytes(), used);
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(source->Open(&ctx));
+  DataChunk result;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+
+  ASSERT_TRUE(got);
+  ASSERT_EQ(result.Size(), 1U);
+  EXPECT_EQ(result.RowAt(0), Row({Value(-6), Value(-6.0)}));
+  EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), 1U);
+  std::ostringstream explain;
+  sink.DumpExplain(explain, 0);
+  EXPECT_NE(explain.str().find("lamb_agg_dag_defs=4"), std::string::npos);
+}
+
 TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Schema output(

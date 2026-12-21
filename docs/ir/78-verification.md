@@ -104,6 +104,8 @@
 
 [SharedPredicatesKeepNullsAndEagerBooleanDomains](../../executor/high_ir_test.cpp) は乗算、比較、NULL、XOR、DISTINCT 判定、剰余とシフトが入力を共有する DAG を検査する。重複した選択で各出力を AST と照合し、異なる列・行での失敗順と AND・OR への置換拒否を確認する。[PassingRowsShareComparisonsButKeepOperandOrder](../../expression/jit_test.cpp) はフィルタと順序の一致する比較だけを再利用して、逆向きの比較とともに出力する。
 
+[SharedDecimalIntermediatesStayInsideOneLane](../../executor/high_ir_test.cpp) では NUMERIC の加算を共有し、同じ出力を複数回要求する。選択行の重複と NULL、先の列の CAST 失敗が後の列のゼロ除算より優先することを検査する。同ファイルの `DecimalDagRebasesTextAndDecimalBodiesIndependently` は長さの異なる定数を同じ LLVM カーネルに再束縛し、通常評価とも照合する。壊れた相対位置、不正な小数桁、末尾の欠落、アリーナの欠落とメモリ不足も検査する。定数フレームの妥当性とアリーナの寿命は C++ 側の検査範囲に含める。
+
 `fresh_row` と `share_columns` は同一行内と出力間で重複する定義 ID を初出だけ残しても、最初の SQL エラーが変わらないことを示す。`shared_replay` で共有後の命令列で最初に失敗した行からの列順再実行と、共有前の全行評価が同じエラーを返すことを示した。同じ ID の計算は各論理行で同じ成功・失敗を返すと仮定する。C++ のキーから ID を割り当てる処理、値の同一性、マスク、SAFE の意味、揮発性、外部状態、致命的失敗はこの定理では検証していない。
 
 ### LN-08 の先行検証　通過行での定義共有

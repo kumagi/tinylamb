@@ -96,11 +96,13 @@
 
 **W2.1 の NULLIF**。数値・DATE の NULLIF は左右を評価する二入力命令として射影間とフィルタ通過行で共有できる。[Lean の共有条件](78-verification.md) に決定性とエラー伝播の前提を記録した。[SharedNullIf の試験](../../executor/high_ir_test.cpp) では左右の入れ替え、混合型の比較、符号付きゼロ、NULL の左辺と失敗する右辺を検査する。
 
+**W2.1 の NUMERIC 中間値**。複数の固定幅出力が同じ行の NUMERIC の入力と計算結果を共有する。射影と集約の入力式を同じ DAG で束縛し、出力先は独立に保つ。[定数の再束縛とエラー順](78-verification.md) と [整数と浮動小数への集約](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) を検査対象にした。フィルタと射影の間では NUMERIC の参照を共有しない。
+
 **W2.1 の可変長入力**。STRING・BYTES から固定幅の結果を作る複数の式で、入力列と同じ演算を共有する。[通過行とリテラルの再束縛](../../executor/high_ir_test.cpp) は文字数・バイト長・部分文字列の位置を一つの DAG で検査する。[LLVM のフレーム変更試験](../../expression/jit_test.cpp) は同じコードでリテラルの格納位置と内容を変える。可変長の中間結果と出力の共有は残る。
 
 **W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。111 ID の 235 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 168 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
-**W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。複数出力間での共有と集約の入力表現は残る。
+**W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。固定幅に変換する前の中間値の共有は W2.1 に記載した。NUMERIC 自体を複数出力の結果や集約の直接入力として受け渡す仕組みは残る。
 
 **W2.2 の可変長結果**。[UPPER・LOWER](../../executor/high_ir_test.cpp) で Unicode の長さ変化、無効な UTF-8、BYTES、入れ子と grant 拒否を照合し、[戻り型](../../expression/function_call_test.cpp) を単一・二入力とも引数に合わせる。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
 

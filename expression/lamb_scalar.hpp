@@ -406,6 +406,11 @@ struct LambScalar {
            (SliceInput(inst.type) &&
             (inst.kind == Kind::kInput || ConstantLeaf(inst)));
   }
+  // A decimal can be reused inside a single lane. Its arena address
+  // cannot escape through a root or a separate filter binding.
+  [[nodiscard]] static bool DagValue(const Inst& inst) noexcept {
+    return inst.type == ValueType::kNumeric || ShareableType(inst);
+  }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
   }
@@ -960,10 +965,11 @@ struct LambScalar {
     }
     if (pending_probes) return false;
     if (!outputs.empty()) {
-      // Explicit roots currently share an eager fixed-width domain. Prove
+      // Only the roots must be fixed-width. Intermediate values may
+      // use the arena until the last consumer in this lane. Prove
       // reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
-      if (outputs.size() < 2 || outputs.size() > UINT32_MAX || NeedsArena() ||
+      if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
           (!EagerArity(code.back()) && !ConstantLeaf(code.back())))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
@@ -974,7 +980,7 @@ struct LambScalar {
       }
       for (size_t i = code.size(); i-- > 0;) {
         const auto& inst = code[i];
-        if (!live[i] || !ShareableType(inst)) return false;
+        if (!live[i] || !DagValue(inst)) return false;
         if (inst.kind == Kind::kInput || ConstantLeaf(inst)) continue;
         const auto arity = EagerArity(inst);
         if (!arity) return false;
