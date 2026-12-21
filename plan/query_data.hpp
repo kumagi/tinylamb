@@ -176,10 +176,11 @@ struct QueryData {
   std::vector<std::optional<bool>> order_nulls_first_;
   std::unordered_map<std::string, TableSampleSpec> samples_;
   bool distinct_{false};
-  // LIMIT/OFFSET made visible to the optimizer. The plan may
-  // fold them into a LimitPlan; the engine skips its own wrapper when the
-  // plan reports EnforcesLimit (D6).
-  size_t limit_count_{0};
+  // LIMIT/OFFSET made visible to the optimizer. std::nullopt denotes no LIMIT
+  // (unbounded / offset-only); std::optional<size_t>{0} denotes explicit
+  // LIMIT 0. The plan may fold them into a LimitPlan; the engine skips its own
+  // wrapper when the plan reports EnforcesLimit (D6).
+  std::optional<size_t> limit_count_{std::nullopt};
   size_t limit_offset_{0};
   bool with_ties_{false};
   // Bare name of the ambiguous column that made Rewrite fail with

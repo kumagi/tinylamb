@@ -24,6 +24,7 @@
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/sample_plan.hpp"
@@ -193,7 +194,9 @@ TEST_F(OptimizerTest, AliasedOrderByLimitFoldsTopK) {
   EXPECT_EQ(plan->IsOrderedBy(query.order_expressions_, query.order_ascending_),
             true)
       << dump.str();
-  EXPECT_EQ(plan->EnforcesLimit(query.limit_count_, query.limit_offset_), true)
+  EXPECT_EQ(
+      plan->EnforcesLimit(query.limit_count_.value_or(0), query.limit_offset_),
+      true)
       << dump.str();
 
   Executor executor = plan->EmitExecutor(context);
@@ -4432,6 +4435,67 @@ TEST_F(OptimizerTest, DecorrelatedSelfJoinAliasKeepsOuterResidual) {
   EXPECT_EQ(rows, (std::vector<Row>{Row({Value(int64_t{2})}),
                                     Row({Value(int64_t{3})}),
                                     Row({Value(int64_t{4})})}));
+}
+
+TEST_F(OptimizerTest, OptionalLimitCountPreservesZeroVsUnbounded) {
+  auto find_limit = [](Plan p) -> const LimitPlan* {
+    while (p != nullptr) {
+      if (const auto* lim = dynamic_cast<const LimitPlan*>(p.get())) {
+        return lim;
+      }
+      if (const auto* proj = dynamic_cast<const ProjectionPlan*>(p.get())) {
+        p = proj->GetSource();
+      } else {
+        break;
+      }
+    }
+    return nullptr;
+  };
+  {
+    QueryData no_from{
+        {}, {}, {NamedExpression("v", ConstantValueExp(Value(1)))}};
+    no_from.limit_count_ = size_t{0};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(no_from, ctx));
+    const LimitPlan* lim = find_limit(plan);
+    ASSERT_NE(lim, nullptr) << plan->ToString();
+    EXPECT_EQ(lim->LimitCountOpt(), std::optional<size_t>{0});
+    EXPECT_EQ(plan->EmitRowCount(), 0U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    QueryData zero_q{
+        {"Sc1"},
+        nullptr,
+        {NamedExpression("c1", ColumnValueExp(ColumnName("Sc1", "c1")))}};
+    zero_q.limit_count_ = size_t{0};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(zero_q.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(zero_q, ctx));
+    const LimitPlan* lim = find_limit(plan);
+    ASSERT_NE(lim, nullptr) << plan->ToString();
+    EXPECT_EQ(lim->LimitCountOpt(), std::optional<size_t>{0});
+    EXPECT_EQ(plan->EmitRowCount(), 0U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    QueryData unbounded_q{
+        {"Sc1"},
+        nullptr,
+        {NamedExpression("c1", ColumnValueExp(ColumnName("Sc1", "c1")))}};
+    unbounded_q.limit_count_ = std::nullopt;
+    unbounded_q.limit_offset_ = 1;
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(unbounded_q.Rewrite(ctx));
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(unbounded_q, ctx));
+    const LimitPlan* lim = find_limit(plan);
+    ASSERT_NE(lim, nullptr) << plan->ToString();
+    EXPECT_EQ(lim->LimitCountOpt(), std::nullopt);
+    EXPECT_GT(plan->EmitRowCount(), 0U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
 }
 
 }  // namespace tinylamb

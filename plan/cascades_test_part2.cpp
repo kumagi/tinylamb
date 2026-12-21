@@ -2793,7 +2793,8 @@ TEST(CascadesTest, MemoCdcEmitsNonTautologicalEdgeLocalConflictRules) {
 }
 
 TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
-  // 1. Unbounded kLimit (limit_count=0, limit_offset=0) is NOT empty.
+  // 1. Unbounded kLimit (limit_count=nullopt, limit_offset=0) is NOT empty,
+  // whereas explicit LIMIT 0 (limit_count=0) IS empty and max_1_row.
   {
     Memo m;
     const Schema sa("a", {Column("x", ValueType::kInt64)});
@@ -2803,12 +2804,21 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     ASSERT_TRUE(m.TryAddExpression(
                      gl, LogicalExpression{.operation = LogicalOperator::kLimit,
                                            .children = {ga},
-                                           .limit_count = 0,
+                                           .limit_count = std::nullopt,
                                            .limit_offset = 0})
                     .HasValue());
     EXPECT_FALSE(m.Get(gl).logical_properties.is_empty);
     EXPECT_FALSE(m.Get(gl).logical_properties.max_1_row);
     EXPECT_FALSE(m.Get(gl).logical_properties.IsUniqueOn({"a.x"}));
+    const GroupId g0 = m.EnsureDerivedGroup({"a"}, "zero_limit");
+    ASSERT_TRUE(m.TryAddExpression(
+                     g0, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                           .children = {ga},
+                                           .limit_count = size_t{0},
+                                           .limit_offset = 0})
+                    .HasValue());
+    EXPECT_TRUE(m.Get(g0).logical_properties.is_empty);
+    EXPECT_TRUE(m.Get(g0).logical_properties.max_1_row);
   }
 
   // 2. Two-group property cycle (A <-> B) does not stack-overflow, and
@@ -3701,6 +3711,69 @@ TEST(CascadesTest, WaveE1SearchReviewRegressionFixes) {
     EXPECT_DOUBLE_EQ(best->cost, 150.0);
     EXPECT_LE(best->startup_cost, best->cost);
   }
+}
+
+TEST(CascadesTest, OptionalLimitCountDistinguishesZeroFromUnbounded) {
+  Memo memo;
+  const GroupId scan = memo.Build({"a"});
+  const GroupId lim_group = memo.EnsureDerivedGroup({"a"}, "opt-limit-fp");
+  ASSERT_TRUE(memo.AddExpression(
+      lim_group, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                   .children = {scan},
+                                   .limit_count = std::nullopt,
+                                   .limit_offset = 0}));
+  ASSERT_TRUE(memo.AddExpression(
+      lim_group, LogicalExpression{.operation = LogicalOperator::kLimit,
+                                   .children = {scan},
+                                   .limit_count = size_t{0},
+                                   .limit_offset = 0}));
+  EXPECT_EQ(memo.Get(lim_group).expressions.size(), 2U);
+
+  const GroupId topn_group = memo.EnsureDerivedGroup({"a"}, "opt-topn-reject");
+  EXPECT_FALSE(
+      memo.TryAddExpression(
+              topn_group,
+              LogicalExpression{.operation = LogicalOperator::kTopN,
+                                .children = {scan},
+                                .target_list = {NamedExpression(
+                                    "x", ColumnValueExp(ColumnName("a", "x")))},
+                                .sort_ascending = {true},
+                                .limit_count = std::nullopt})
+          .HasValue());
+  EXPECT_FALSE(
+      memo.TryAddExpression(
+              topn_group,
+              LogicalExpression{.operation = LogicalOperator::kTopN,
+                                .children = {scan},
+                                .target_list = {NamedExpression(
+                                    "x", ColumnValueExp(ColumnName("a", "x")))},
+                                .sort_ascending = {true},
+                                .limit_count = size_t{0}})
+          .HasValue());
+
+  Memo merge_memo;
+  const GroupId mscan = merge_memo.Build({"a"});
+  const GroupId inner = merge_memo.EnsureDerivedGroup({"a"}, "inner-5");
+  ASSERT_TRUE(merge_memo.AddExpression(
+      inner, LogicalExpression{.operation = LogicalOperator::kLimit,
+                               .children = {mscan},
+                               .limit_count = size_t{5},
+                               .limit_offset = 0}));
+  const GroupId outer = merge_memo.EnsureDerivedGroup({"a"}, "outer-0");
+  ASSERT_TRUE(merge_memo.AddExpression(
+      outer, LogicalExpression{.operation = LogicalOperator::kLimit,
+                               .children = {inner},
+                               .limit_count = size_t{0},
+                               .limit_offset = 2}));
+  const normalize::NormalizedMemoRoot norm = RunRbo(merge_memo, outer);
+  EXPECT_TRUE(RboPassFired(norm, "simplify_sorts_and_limits"));
+  EXPECT_TRUE(std::ranges::any_of(
+      merge_memo.Get(norm.root).expressions,
+      [mscan](const LogicalExpression& e) {
+        return e.operation == LogicalOperator::kLimit &&
+               e.children == std::vector<GroupId>{mscan} &&
+               e.limit_count == std::optional<size_t>{0} && e.limit_offset == 2;
+      }));
 }
 
 }  // namespace tinylamb::cascades

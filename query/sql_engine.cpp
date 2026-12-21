@@ -6998,10 +6998,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
   if (!distinct_over_hidden_order &&
       (select.HasLimit() || select.Offset() != 0) &&
       (!select.HasLimit() || select.OrderBy().empty())) {
-    push_node("limit", LE{.operation = LO::kLimit,
-                          .children = {current_group},
-                          .limit_count = select.Limit(),
-                          .limit_offset = select.Offset()});
+    push_node("limit",
+              LE{.operation = LO::kLimit,
+                 .children = {current_group},
+                 .limit_count = select.HasLimit()
+                                    ? std::optional<size_t>(select.Limit())
+                                    : std::nullopt,
+                 .limit_offset = select.Offset()});
   }
 
   const auto best = optimize_memo();
@@ -12001,7 +12004,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool hide_limit = sel.Distinct() || order_by_output_alias ||
                           sel.WithTies() || sel.HasDistinctOn() ||
                           (sel.HasLimit() && sel.Limit() == 0);
-  query.limit_count_ = hide_limit ? 0 : sel.Limit();
+  query.limit_count_ = (!hide_limit && sel.HasLimit())
+                           ? std::optional<size_t>(sel.Limit())
+                           : std::nullopt;
   query.limit_offset_ = hide_limit ? 0 : sel.Offset();
   RETURN_IF_FAIL(RewriteQueryData(&query, ctx, &last_error_));
   // Snapshot (CatalogInstanceId, SchemaEpoch, per-table TableStatsEpoch) before

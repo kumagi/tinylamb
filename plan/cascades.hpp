@@ -87,7 +87,7 @@ struct LogicalExpression {
   std::vector<std::optional<bool>> sort_nulls_first{};
   std::vector<Row> values{};
   std::shared_ptr<const std::vector<Row>> shared_values{};
-  size_t limit_count{0};
+  std::optional<size_t> limit_count{std::nullopt};
   size_t limit_offset{0};
   size_t prior_limit_offset{0};
   bool with_ties{false};

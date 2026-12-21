@@ -471,12 +471,12 @@ bool DeterministicForPushdown(const Expr& e) {
          rg::all_of(ExpressionChildren(e), DeterministicForPushdown);
 }
 bool CanShortCircuitUnorderedLimit(const QueryData& q, const PP& req) {
-  return q.limit_count_ != 0 && !q.distinct_ && q.grouping_keys_.empty() &&
-         q.order_expressions_.empty() && q.samples_.empty() &&
-         req.limit_hint != kNoLimit && req.limit_hint != 0 &&
-         !IsHolistic(q.qualify_) && !rg::any_of(q.select_, [](const auto& o) {
-           return IsHolistic(o.expression);
-         });
+  return q.limit_count_.has_value() && *q.limit_count_ != 0 && !q.distinct_ &&
+         q.grouping_keys_.empty() && q.order_expressions_.empty() &&
+         q.samples_.empty() && req.limit_hint != kNoLimit &&
+         req.limit_hint != 0 && !IsHolistic(q.qualify_) &&
+         !rg::any_of(q.select_,
+                     [](const auto& o) { return IsHolistic(o.expression); });
 }
 
 using FilterRange = plan_detail::FilterRange;
@@ -625,12 +625,19 @@ double EstimateDistinctRows(const Plan& input, const Exprs& cols) {
   return input->GetStats().EstimateDistinctRows(offs);
 }
 
-double LimitOutputRows(double in, size_t lim, size_t off) {
+double LimitOutputRows(double in, std::optional<size_t> lim, size_t off) {
+  if (lim.has_value() && *lim == 0) {
+    return 0.0;
+  }
   const double rem = in - ToD(off);
-  return in <= ToD(off) ? 0 : (lim == 0 ? rem : std::min(rem, ToD(lim)));
+  return in <= ToD(off) ? 0
+                        : (!lim.has_value() ? rem : std::min(rem, ToD(*lim)));
 }
-double LimitReadRows(double in, size_t lim, size_t off) {
-  return lim == 0 ? in : std::min(in, ToD(off) + ToD(lim));
+double LimitReadRows(double in, std::optional<size_t> lim, size_t off) {
+  if (lim.has_value() && *lim == 0) {
+    return 0.0;
+  }
+  return !lim.has_value() ? in : std::min(in, ToD(off) + ToD(*lim));
 }
 
 Plan BuildIndexScan(const Table& tbl, const Index& idx, const TS& st, Vals beg,
@@ -4689,7 +4696,7 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
     keys.push_back({k.expression, k.ascending, k.nulls_first, k.collation});
   }
   const double cap =
-      std::min(in_rows, ToD(le.limit_count) + ToD(le.limit_offset));
+      std::min(in_rows, ToD(le.limit_count.value_or(0)) + ToD(le.limit_offset));
   // WITH TIES sorts the full input in ooc_sort_distinct_sink; price it
   // accordingly (including spill cost) instead of bounded heap capacity.
   const double sort_width = le.with_ties ? in_rows : cap;
@@ -5272,8 +5279,9 @@ Alts ImplAggregation(const RuleArgs& a) {
   return alts;
 }
 Alts ImplTopN(const RuleArgs& a) {
-  const auto prep = a.le.limit_count != 0 ? PrepareSortShape(a.le, a.req, a.ch)
-                                          : std::nullopt;
+  const auto prep = (a.le.limit_count.has_value() && *a.le.limit_count != 0)
+                        ? PrepareSortShape(a.le, a.req, a.ch)
+                        : std::nullopt;
   if (!prep) {
     return {};
   }
@@ -5294,7 +5302,7 @@ Alts ImplTopN(const RuleArgs& a) {
       TryBuildIncrementalSort(prep->child, prep->keys, &sorted, &groups)) {
     const double gr = std::max(1.0, prep->rows / groups);
     const double read = std::min(
-        prep->rows, ToD(a.le.limit_count) + ToD(a.le.limit_offset) + gr);
+        prep->rows, ToD(*a.le.limit_count) + ToD(a.le.limit_offset) + gr);
     return mk_lim(std::move(sorted), read * std::log2(std::max(2.0, gr)));
   }
   return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows, a.ctx);
@@ -5480,11 +5488,11 @@ Alts ImplLimit(const RuleArgs& a) {
   const BP& ch = a.ch[0];
   const LE& le = a.le;
   const auto sort = std::dynamic_pointer_cast<SortPlan>(ch.plan);
-  if (le.limit_count != 0 && sort) {
+  if (le.limit_count.has_value() && *le.limit_count != 0 && sort) {
     return MakeTopNAlt(sort->Child(), sort->Keys(), le, ch.estimated_rows,
                        a.ctx, ch.children_cost);
   }
-  if (le.with_ties && le.limit_count != 0) {
+  if (le.with_ties && le.limit_count.has_value() && *le.limit_count != 0) {
     return {};
   }
   if (const auto* q = a.ctx.query;

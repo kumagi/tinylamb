@@ -208,7 +208,7 @@ NodePtr MakeSelNode(NodePtr child, Expr pred, Str tag_hint = "sel",
   return out;
 }
 
-NodePtr MakeLimitNode(NodePtr child, size_t count, size_t offset,
+NodePtr MakeLimitNode(NodePtr child, std::optional<size_t> count, size_t offset,
                       Str tag_hint = "limit", bool branch_local = false,
                       size_t prior_offset = 0) {
   const bool bl = branch_local || (child != nullptr && child->branch_local);
@@ -222,8 +222,8 @@ NodePtr MakeLimitNode(NodePtr child, size_t count, size_t offset,
   return out;
 }
 
-LE MakeTopNExpr(const LE& src, size_t count, size_t offset, bool ties,
-                size_t prior = 0, Schema sc = {},
+LE MakeTopNExpr(const LE& src, std::optional<size_t> count, size_t offset,
+                bool ties, size_t prior = 0, Schema sc = {},
                 std::optional<TVec> keys = std::nullopt) {
   return {.operation = LO::kTopN,
           .target_list = std::move(keys).value_or(src.target_list),
@@ -605,11 +605,12 @@ std::optional<HavingAggInfo> AnalyzeHavingAgg(const LE& sel, const LE& agg,
 
 std::optional<size_t> ValidTotalLimit(const Memo& m, const LE& e,
                                       bool is_topn) {
-  if (e.limit_count == 0 || e.prior_limit_offset != 0 || e.with_ties ||
-      e.limit_offset > std::numeric_limits<size_t>::max() - e.limit_count) {
+  if (!e.limit_count.has_value() || *e.limit_count == 0 ||
+      e.prior_limit_offset != 0 || e.with_ties ||
+      e.limit_offset > std::numeric_limits<size_t>::max() - *e.limit_count) {
     return std::nullopt;
   }
-  const size_t total = e.limit_count + e.limit_offset;
+  const size_t total = *e.limit_count + e.limit_offset;
   const bool bad_topn =
       is_topn && (e.target_list.empty() ||
                   e.target_list.size() != e.sort_ascending.size() ||
@@ -2752,19 +2753,22 @@ size_t SimplifySortsAndLimitsRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
       NodePtr inner = std::move(node->kids[0]);
       const bool bl = node->branch_local || inner->branch_local;
       const bool sb = node->sample_barrier || inner->sample_barrier;
-      if (inner->expr.limit_count != 0 &&
-          node->expr.limit_offset >= inner->expr.limit_count) {
+      if (inner->expr.limit_count.has_value() &&
+          node->expr.limit_offset >= *inner->expr.limit_count) {
         node = MakeEmpty(std::move(inner->kids[0]), bl, sb);
         return rw + 1;
       }
-      const size_t rem =
-          inner->expr.limit_count == 0
-              ? 0
-              : inner->expr.limit_count - node->expr.limit_offset;
-      const size_t cnt = inner->expr.limit_count == 0 ? node->expr.limit_count
-                         : node->expr.limit_count == 0
-                             ? rem
-                             : std::min(node->expr.limit_count, rem);
+      const std::optional<size_t> rem =
+          inner->expr.limit_count.has_value()
+              ? std::optional<size_t>(*inner->expr.limit_count -
+                                      node->expr.limit_offset)
+              : std::nullopt;
+      const std::optional<size_t> cnt =
+          !rem.has_value() ? node->expr.limit_count
+                           : (!node->expr.limit_count.has_value()
+                                  ? rem
+                                  : std::optional<size_t>(std::min(
+                                        *node->expr.limit_count, *rem)));
       node->expr.limit_count = cnt;
       node->expr.limit_offset = off;
       node->kids[0] = std::move(inner->kids[0]);
@@ -2774,8 +2778,8 @@ size_t SimplifySortsAndLimitsRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
     }
 
     // limit_push_through_sort
-    if (node->expr.limit_count != 0 && node->expr.limit_offset == 0 &&
-        node->expr.prior_limit_offset == 0 &&
+    if (node->expr.limit_count.has_value() && *node->expr.limit_count != 0 &&
+        node->expr.limit_offset == 0 && node->expr.prior_limit_offset == 0 &&
         node->kids[0]->expr.operation == LO::kSort &&
         node->kids[0]->kids.size() == 1) {
       NodePtr srt = std::move(node->kids[0]);
@@ -2816,7 +2820,7 @@ size_t PushLimitTopNThroughProjRec(
         !proj_needs_anti_fold) {
       const bool bl = node->branch_local;
       const bool sb = node->sample_barrier;
-      const size_t cnt = node->expr.limit_count;
+      const std::optional<size_t> cnt = node->expr.limit_count;
       const size_t off = node->expr.limit_offset;
       const size_t prior = node->expr.prior_limit_offset;
       NodePtr proj = std::move(node->kids[0]);
@@ -2887,15 +2891,15 @@ size_t PushLimitTopNThroughUnionAllRec(
     LogicalNode& u = *node->kids[0];
     // union_all_push_limit
     if (node->expr.operation == LO::kLimit && !node->expr.with_ties &&
-        node->expr.limit_count != 0 &&
+        node->expr.limit_count.has_value() && *node->expr.limit_count != 0 &&
         (node->rbo_flags & kRboUnionLimitPushed) == 0 &&
         !u.tag_hint.starts_with("union-limit-setop:")) {
       size_t cap = 0;
       if (!__builtin_add_overflow(node->expr.limit_offset,
-                                  node->expr.limit_count, &cap)) {
+                                  *node->expr.limit_count, &cap)) {
         const bool all_capped = rg::all_of(u.kids, [&](const NodePtr& k) {
           return k->expr.operation == LO::kLimit && k->expr.limit_offset == 0 &&
-                 k->expr.limit_count != 0 && k->expr.limit_count <= cap;
+                 k->expr.limit_count.has_value() && *k->expr.limit_count <= cap;
         });
         if (!all_capped) {
           for (auto& k : u.kids) {
@@ -2950,7 +2954,8 @@ size_t PushLimitTopNThroughUnionAllRec(
             }
           }
           if (k->expr.operation == LO::kTopN && k->expr.limit_offset == 0 &&
-              k->expr.limit_count <= *total && keys_match(k->expr, bkeys)) {
+              k->expr.limit_count.has_value() &&
+              *k->expr.limit_count <= *total && keys_match(k->expr, bkeys)) {
             ok = false;
             break;
           }
@@ -3097,18 +3102,18 @@ size_t PushLimitTopNThroughJoinRec(
     if (e.operation == LO::kLimit && j.expr.operation == LO::kOuterJoin &&
         j.expr.join_type == 0 &&
         (node->rbo_flags & kRboLeftJoinLimitPushed) == 0 && !e.with_ties &&
-        e.limit_count != 0 && e.prior_limit_offset == 0 &&
-        e.sort_ascending.empty() && e.sort_nulls_first.empty() &&
-        e.target_list.empty()) {
+        e.limit_count.has_value() && *e.limit_count != 0 &&
+        e.prior_limit_offset == 0 && e.sort_ascending.empty() &&
+        e.sort_nulls_first.empty() && e.target_list.empty()) {
       size_t total = 0;
-      if (!__builtin_add_overflow(e.limit_count, e.limit_offset, &total) &&
+      if (!__builtin_add_overflow(*e.limit_count, e.limit_offset, &total) &&
           total != 0 &&
           (!rd::HasPred(j.expr) ||
            rd::SafePlannerExpression(m, *j.expr.predicate))) {
         const LogicalNode& l = *j.kids[0];
         const bool already = l.expr.operation == LO::kLimit &&
-                             l.expr.limit_count != 0 &&
-                             l.expr.limit_count <= total;
+                             l.expr.limit_count.has_value() &&
+                             *l.expr.limit_count <= total;
         if (!already) {
           j.kids[0] = MakeLimitNode(std::move(j.kids[0]), total, 0,
                                     "ojoin_limit_left:", node->branch_local);
@@ -3127,18 +3132,18 @@ size_t PushLimitTopNThroughJoinRec(
         (node->rbo_flags & kRboLeftJoinTopNPushed) == 0 &&
         !j.tag_hint.starts_with("ojoin_topn_ties_join:") &&
         !platform::EnvTruthy("TINYLAMB_DISABLE_OUTER_FETCH_TIES") &&
-        e.limit_count != 0 && e.prior_limit_offset == 0 &&
-        !e.target_list.empty() &&
+        e.limit_count.has_value() && *e.limit_count != 0 &&
+        e.prior_limit_offset == 0 && !e.target_list.empty() &&
         e.target_list.size() == e.sort_ascending.size() &&
         rd::HasPred(j.expr) && IsPureJoinSideExpr(*j.expr.predicate)) {
       size_t total = 0;
-      if (!__builtin_add_overflow(e.limit_count, e.limit_offset, &total) &&
+      if (!__builtin_add_overflow(*e.limit_count, e.limit_offset, &total) &&
           total != 0) {
         const LogicalNode& l = *j.kids[0];
         const bool already =
             l.tag_hint.starts_with("ojoin_topn_ties_left:") ||
-            (l.expr.limit_offset == 0 && l.expr.limit_count != 0 &&
-             l.expr.limit_count <= total &&
+            (l.expr.limit_offset == 0 && l.expr.limit_count.has_value() &&
+             *l.expr.limit_count <= total &&
              (l.expr.operation == LO::kLimit ||
               (l.expr.operation == LO::kTopN && l.expr.with_ties)));
         const auto has_ci = [](const StrVec& rels, const Str& s) {
@@ -3588,15 +3593,15 @@ size_t SimplifyWindowsRec(const Memo& m,
 
   // limit_prefix_unordered_window & limit_prefix_ordered_window
   if (node->expr.operation == LO::kLimit && !node->expr.with_ties &&
-      node->expr.limit_count != 0 &&
+      node->expr.limit_count.has_value() && *node->expr.limit_count != 0 &&
       node->kids[0]->expr.operation == LO::kWindow &&
       node->kids[0]->kids.size() == 1) {
     LogicalNode& win_node = *node->kids[0];
     size_t prefix = 0;
     if ((win_node.rbo_flags & kRboWindowPrefixPushed) == 0 &&
         !win_node.tag_hint.starts_with("window-prefix-window:") &&
-        !__builtin_add_overflow(node->expr.limit_count, node->expr.limit_offset,
-                                &prefix)) {
+        !__builtin_add_overflow(*node->expr.limit_count,
+                                node->expr.limit_offset, &prefix)) {
       const auto gate = CheckWindowPrefixGate(win_node.expr);
       LogicalNode& in_node = *win_node.kids[0];
       if (gate && gate->stable &&
@@ -3641,8 +3646,9 @@ size_t SimplifyWindowsRec(const Memo& m,
   // window_halo_topn
   if (node->expr.operation == LO::kTopN &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_WINDOW_HALO") &&
-      !node->expr.with_ties && node->expr.limit_count != 0 &&
-      node->expr.prior_limit_offset == 0 && !node->expr.target_list.empty() &&
+      !node->expr.with_ties && node->expr.limit_count.has_value() &&
+      *node->expr.limit_count != 0 && node->expr.prior_limit_offset == 0 &&
+      !node->expr.target_list.empty() &&
       node->expr.target_list.size() == node->expr.sort_ascending.size() &&
       node->kids[0]->expr.operation == LO::kWindow &&
       node->kids[0]->kids.size() == 1) {
@@ -3654,7 +3660,7 @@ size_t SimplifyWindowsRec(const Memo& m,
         win_node.tag_hint.starts_with("window-prefix-window:") ||
         !win_node.expr.partition_by.empty() ||
         win_node.expr.target_list.empty() ||
-        __builtin_add_overflow(node->expr.limit_offset, node->expr.limit_count,
+        __builtin_add_overflow(node->expr.limit_offset, *node->expr.limit_count,
                                &end_excl)) {
       return rw;
     }

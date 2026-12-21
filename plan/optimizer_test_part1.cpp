@@ -915,14 +915,17 @@ TEST_F(OptimizerTest, PhysicalRuleSubsetsPreserveOrderedLimitResults) {
 
     const bool ordered =
         plan->IsOrderedBy(query.order_expressions_, query.order_ascending_);
-    const bool limited =
-        plan->EnforcesLimit(query.limit_count_, query.limit_offset_);
+    const bool limited = plan->EnforcesLimit(query.limit_count_.value_or(0),
+                                             query.limit_offset_);
     if (!ordered) {
       std::sort(keys.begin(), keys.end());
     }
     if (!limited) {
       const size_t begin = std::min(query.limit_offset_, keys.size());
-      const size_t end = std::min(begin + query.limit_count_, keys.size());
+      const size_t end =
+          query.limit_count_.has_value()
+              ? std::min(begin + *query.limit_count_, keys.size())
+              : keys.size();
       keys = std::vector<int64_t>(
           keys.begin() + static_cast<std::ptrdiff_t>(begin),
           keys.begin() + static_cast<std::ptrdiff_t>(end));

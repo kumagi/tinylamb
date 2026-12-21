@@ -982,7 +982,7 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
       inner->sample_barrier) {
     return false;
   }
-  const size_t limit_count = inner->expr.limit_count;
+  const std::optional<size_t> limit_count = inner->expr.limit_count;
   const size_t limit_offset = inner->expr.limit_offset;
   if (inner->expr.with_ties || options.demand_guard != nullptr) {
     return false;
@@ -1044,7 +1044,9 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
     order_exprs.push_back(wt.expression);
   }
   if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
-      limit_offset == 0 && (lop == LO::kLimit || limit_count >= 1) &&
+      limit_offset == 0 &&
+      (lop == LO::kLimit ? (!limit_count.has_value() || *limit_count >= 1)
+                         : (limit_count.has_value() && *limit_count >= 1)) &&
       AllSafeForPushdown(ctx_memo, order_exprs)) {
     NodePtr base = std::move((*below)->kids[0]);
     if (!local_conjs.empty()) {
@@ -1068,8 +1070,8 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   // Finite LIMIT/OFFSET -> per-correlation-group ROW_NUMBER() + ranking_limit.
   constexpr size_t kMaxInt64 =
       static_cast<size_t>(std::numeric_limits<int64_t>::max());
-  if (limit_count == 0 || limit_offset > kMaxInt64 ||
-      limit_count > kMaxInt64 - limit_offset) {
+  if (!limit_count.has_value() || *limit_count == 0 ||
+      limit_offset > kMaxInt64 || *limit_count > kMaxInt64 - limit_offset) {
     return false;
   }
   std::vector<CorrEq> eqs;
@@ -1084,7 +1086,7 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
     part_exprs.push_back(eq->inner_expr);
     eqs.push_back(std::move(*eq));
   }
-  const size_t keep = limit_offset + limit_count;
+  const size_t keep = limit_offset + *limit_count;
   NodePtr base = std::move((*below)->kids[0]);
   if (!local_conjs.empty()) {
     base = MakeUnaryLogicalNode(LE{.operation = LO::kSelection,

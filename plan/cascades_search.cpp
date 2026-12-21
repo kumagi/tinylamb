@@ -1929,8 +1929,11 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     } else if (OneOf(op, LO::kLimit, LO::kSelection, LO::kSemiJoin,
                      LO::kAntiJoin, LO::kDistinct, LO::kSort, LO::kTopN,
                      LO::kWindow, LO::kSample)) {
-      props.max_1_row |= OneOf(op, LO::kLimit, LO::kTopN) &&
-                         e.limit_count == 1 && !e.with_ties;
+      props.max_1_row |=
+          OneOf(op, LO::kLimit, LO::kTopN) && e.limit_count.has_value() &&
+          (*e.limit_count == 0 || (*e.limit_count == 1 && !e.with_ties));
+      props.is_empty |= OneOf(op, LO::kLimit, LO::kTopN) &&
+                        e.limit_count.has_value() && *e.limit_count == 0;
       if (!e.children.empty() && e.children[0] < groups_.size()) {
         const auto& cp = groups_[e.children[0]].logical_properties;
         copy_cks(cp);
@@ -3213,9 +3216,11 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
   if (op == LO::kLimit) {
     PP c = req;
     c.limit_hint =
-        e.limit_count == 0
+        !e.limit_count.has_value()
             ? kMaxSize
-            : CappedLimit(e.limit_offset, e.limit_count, req.limit_hint);
+            : (*e.limit_count == 0 ? size_t{0}
+                                   : CappedLimit(e.limit_offset, *e.limit_count,
+                                                 req.limit_hint));
     return {std::move(c)};
   }
   if (op == LO::kSort) {
@@ -3296,7 +3301,12 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
         ClearOrdering(c);
       }
     }
-    c.limit_hint = CappedLimit(e.limit_offset, e.limit_count, req.limit_hint);
+    c.limit_hint =
+        !e.limit_count.has_value()
+            ? kMaxSize
+            : (*e.limit_count == 0 ? size_t{0}
+                                   : CappedLimit(e.limit_offset, *e.limit_count,
+                                                 req.limit_hint));
     return {std::move(c)};
   }
   return {};

@@ -2117,7 +2117,7 @@ TEST(CascadesTest, MergeLimitsProducesEmptyWhenOffsetReachesInnerLimit) {
   ASSERT_TRUE(memo.AddExpression(
       outer, LogicalExpression{.operation = LogicalOperator::kLimit,
                                .children = {inner},
-                               .limit_count = 0,
+                               .limit_count = std::nullopt,
                                .limit_offset = 2}));
   const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer);
 
@@ -2137,13 +2137,13 @@ TEST(CascadesTest, MergeLimitsKeepsTwoUnboundedLimitsUnbounded) {
   ASSERT_TRUE(memo.AddExpression(
       inner, LogicalExpression{.operation = LogicalOperator::kLimit,
                                .children = {scan},
-                               .limit_count = 0,
+                               .limit_count = std::nullopt,
                                .limit_offset = 1}));
   const GroupId outer = memo.EnsureDerivedGroup({"a"}, "outer-unbounded");
   ASSERT_TRUE(memo.AddExpression(
       outer, LogicalExpression{.operation = LogicalOperator::kLimit,
                                .children = {inner},
-                               .limit_count = 0,
+                               .limit_count = std::nullopt,
                                .limit_offset = 2}));
   const normalize::NormalizedMemoRoot norm = RunRbo(memo, outer);
 
@@ -2153,7 +2153,8 @@ TEST(CascadesTest, MergeLimitsKeepsTwoUnboundedLimitsUnbounded) {
       [scan](const LogicalExpression& expression) {
         return expression.operation == LogicalOperator::kLimit &&
                expression.children == std::vector<GroupId>{scan} &&
-               expression.limit_count == 0 && expression.limit_offset == 3;
+               !expression.limit_count.has_value() &&
+               expression.limit_offset == 3;
       }));
   EXPECT_FALSE(std::ranges::any_of(
       memo.Get(norm.root).expressions, [](const LogicalExpression& expression) {

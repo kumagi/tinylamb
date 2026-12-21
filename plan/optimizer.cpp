@@ -746,8 +746,8 @@ Opt<QueryData> TryEliminateUnusedJoins(const QueryData& q,
 
 void MarkProvenOneToOneJoins(const QueryData& q, TransactionContext& ctx,
                              cascades::Memo& memo, bool allow_snap) {
-  if (q.order_expressions_.empty() || q.limit_count_ == 0 ||
-      q.from_.size() != 2) {
+  if (q.order_expressions_.empty() || !q.limit_count_.has_value() ||
+      *q.limit_count_ == 0 || q.from_.size() != 2) {
     return;
   }
   auto tables_opt = LoadTables(q, ctx);
@@ -3351,7 +3351,7 @@ StatusOr<Plan> OptimizeNoFrom(const QueryData& q, const Nameds& exp_sel,
   if (q.distinct_) {
     plan = std::make_shared<DistinctPlan>(std::move(plan));
   }
-  if (q.limit_count_ != 0 || q.limit_offset_ != 0) {
+  if (q.limit_count_.has_value() || q.limit_offset_ != 0) {
     plan = std::make_shared<LimitPlan>(std::move(plan), q.limit_count_,
                                        q.limit_offset_);
   }
@@ -3776,10 +3776,12 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     grouped.order_ascending_ = tail.order_ascending;
     grouped.order_nulls_first_ = tail.order_nulls_first;
   }
-  grouped.limit_count_ = tail.limit_count;
+  grouped.limit_count_ = (tail.has_limit && tail.limit_count != 0)
+                             ? std::optional<size_t>(tail.limit_count)
+                             : std::nullopt;
   grouped.limit_offset_ = tail.limit_offset;
   grouped.with_ties_ = tail.with_ties && !grouped.order_expressions_.empty() &&
-                       tail.limit_count != 0;
+                       grouped.limit_count_.has_value();
   ASSIGN_OR_RETURN(Plan, agg_plan, Optimize(grouped, ctx, options));
   WrapPlan(agg_plan, std::make_shared<ProjectionPlan>(agg_plan, proj));
   if (distinct_needs_post_proj) {
@@ -3893,7 +3895,8 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       .target_list = std::move(ord_targets),
       .sort_ascending = order_ascending,
       .sort_nulls_first = order_nulls_first,
-      .limit_count = use_topn ? limit_count : 0,
+      .limit_count =
+          use_topn ? std::optional<size_t>(limit_count) : std::nullopt,
       .limit_offset = use_topn ? limit_offset : 0,
       .with_ties = use_topn && with_ties,
   };
@@ -3904,7 +3907,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     top_node = normalize::MakeUnaryLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kLimit,
-            .limit_count = 0,
+            .limit_count = std::nullopt,
             .limit_offset = limit_offset,
         },
         std::move(top_node), "setop_limit");
@@ -4482,7 +4485,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
 
   std::vector<DecorrSpec> decorrs;
   Expr eff_pred = pred;
-  if (!is_outer && q.limit_count_ == 0 && q.limit_offset_ == 0 &&
+  if (!is_outer && !q.limit_count_.has_value() && q.limit_offset_ == 0 &&
       tls_decorrelation_depth < kMaxDecorrelationDepth && !IsConst(pred)) {
     ScopeMaps outer_sc;
     for (const auto& [rel, tbl] : rctx.tables) {
@@ -5207,7 +5210,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       for (const Expr& e : NormalizeOrdering(eff_order, proj_items)) {
         keys.emplace_back("", e);
       }
-      const bool topn = q.limit_count_ != 0;
+      const bool topn = q.limit_count_.has_value() && *q.limit_count_ != 0;
       LE ord{.operation = topn ? Op::kTopN : Op::kSort,
              .target_list = std::move(keys),
              .sort_ascending = q.order_ascending_,
@@ -5219,8 +5222,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       }
       wrap(topn ? "topn" : "sort", std::move(ord));
     }
-    if ((q.limit_count_ != 0 || q.limit_offset_ != 0) &&
-        (!valid_ord || q.limit_count_ == 0)) {
+    if ((q.limit_count_.has_value() || q.limit_offset_ != 0) &&
+        (!valid_ord || !q.limit_count_.has_value() || *q.limit_count_ == 0)) {
       wrap("limit", {.operation = Op::kLimit,
                      .limit_count = q.limit_count_,
                      .limit_offset = q.limit_offset_});
@@ -5275,19 +5278,22 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       props.sort_collations = std::move(sort_collations);
       props.collation =
           Str(CollationName(CollationOfOrdering(q.order_expressions_, in_sc)));
-      props.ordering_required = (q.limit_count_ == 0 && !hid_ord);
+      props.ordering_required = (!q.limit_count_.has_value() && !hid_ord);
     }
   }
-  if (q.limit_count_ != 0) {
+  if (q.limit_count_.has_value()) {
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
-    props.limit_hint = q.limit_offset_ > kMax - q.limit_count_
-                           ? kMax
-                           : q.limit_offset_ + q.limit_count_;
+    props.limit_hint = *q.limit_count_ == 0
+                           ? size_t{0}
+                           : (q.limit_offset_ > kMax - *q.limit_count_
+                                  ? kMax
+                                  : q.limit_offset_ + *q.limit_count_);
   }
 
   if (has_agg && q.grouping_keys_.empty() && !q.having_ && !q.distinct_ &&
-      q.limit_count_ == 0 && q.limit_offset_ == 0 && q.samples_.empty() &&
-      decorrs.empty() && opts.disabled_implementation_rules.empty() &&
+      !q.limit_count_.has_value() && q.limit_offset_ == 0 &&
+      q.samples_.empty() && decorrs.empty() &&
+      opts.disabled_implementation_rules.empty() &&
       opts.extra_implementation_rules.empty()) {
     if (auto mm = OptimizeMinMaxIndex(q, eff_pred, proj_items, rctx);
         mm.HasValue()) {

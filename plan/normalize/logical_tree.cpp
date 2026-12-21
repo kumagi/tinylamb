@@ -112,7 +112,8 @@ Status VerifyNode(const LogicalNode& node, size_t depth) {
          node.expr.target_list.size() != node.expr.sort_ascending.size())) {
       return bad("kSort/kTopN LogicalNode needs one direction per key");
     }
-    if (op == LO::kTopN && node.expr.limit_count == 0) {
+    if (op == LO::kTopN &&
+        (!node.expr.limit_count.has_value() || *node.expr.limit_count == 0)) {
       return bad("kTopN LogicalNode needs a finite limit");
     }
     return Status::kSuccess;

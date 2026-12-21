@@ -1218,7 +1218,12 @@ std::string LogicalExpression::Fingerprint() const {
     }
   }
   if (OneOf(operation, LO::kLimit, LO::kTopN) || with_ties) {
-    out << "#l:" << limit_offset << ',' << limit_count;
+    out << "#l:" << limit_offset << ',';
+    if (limit_count.has_value()) {
+      out << *limit_count;
+    } else {
+      out << "none";
+    }
     if (prior_limit_offset != 0) {
       out << ",prior=" << prior_limit_offset;
     }
@@ -2406,7 +2411,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
          expr.target_list.size() != expr.sort_ascending.size())) {
       return bad("sort needs one direction per key");
     }
-    if (op == LO::kTopN && expr.limit_count == 0) {
+    if (op == LO::kTopN &&
+        (!expr.limit_count.has_value() || *expr.limit_count == 0)) {
       return bad("top-n needs a finite limit");
     }
   }

@@ -291,6 +291,16 @@ TEST(DecorrelateTest, CorrelatedLimitUsesRowNumberWindowWithRankingLimit) {
   EXPECT_SUCCESS(VerifyLogicalTree(exists_tree));
   EXPECT_EQ(exists_tree.root->expr.operation, LO::kSemiJoin);
   EXPECT_FALSE(ContainsOp(*exists_tree.root, LO::kLimit));
+
+  auto sel_zero = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+      MakeScan("r"));
+  auto lim0 = MakeUnaryLogicalNode(
+      LE{.operation = LO::kLimit, .limit_count = size_t{0}, .limit_offset = 0},
+      std::move(sel_zero));
+  LogicalTree zero_tree{.root = MakeApply(MakeScan("o"), std::move(lim0), 4)};
+  EXPECT_EQ(DecorrelateTree(zero_tree.root, &memo), 0U);
+  EXPECT_TRUE(ContainsOp(*zero_tree.root, LO::kLimit));
 }
 
 TEST(DecorrelateTest, CostBasedMagicSetsSelectivityGate) {
