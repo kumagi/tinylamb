@@ -680,4 +680,28 @@ TEST_F(SqlGroupingSetsTest,
   EXPECT_EQ(r2[2][1], Value(int64_t{2}));
 }
 
+TEST_F(SqlGroupingSetsTest, GroupingSetsWithSetOperationsPreservePrecedence) {
+  const auto inter =
+      Run("SELECT a FROM g GROUP BY GROUPING SETS ((a), ()) "
+          "INTERSECT DISTINCT SELECT 1");
+  ASSERT_EQ(inter.size(), 1U);
+  EXPECT_EQ(inter[0][0], Value(int64_t{1}));
+
+  const auto exc =
+      Run("SELECT a FROM g GROUP BY GROUPING SETS ((a), ()) "
+          "EXCEPT DISTINCT SELECT 1 ORDER BY a NULLS LAST");
+  ASSERT_EQ(exc.size(), 2U);
+  EXPECT_EQ(exc[0][0], Value(int64_t{2}));
+  EXPECT_TRUE(exc[1][0].IsNull());
+
+  const auto uni =
+      Run("SELECT a FROM g GROUP BY GROUPING SETS ((a), ()) "
+          "UNION DISTINCT SELECT 3 ORDER BY a NULLS LAST");
+  ASSERT_EQ(uni.size(), 4U);
+  EXPECT_EQ(uni[0][0], Value(int64_t{1}));
+  EXPECT_EQ(uni[1][0], Value(int64_t{2}));
+  EXPECT_EQ(uni[2][0], Value(int64_t{3}));
+  EXPECT_TRUE(uni[3][0].IsNull());
+}
+
 }  // namespace tinylamb

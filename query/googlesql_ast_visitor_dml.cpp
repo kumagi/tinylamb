@@ -1764,6 +1764,67 @@ Status ExpandStoredGroupingSetsOne(
   if (stmt == nullptr || stmt->GroupingSets().empty()) {
     return Status::kSuccess;
   }
+  if (const auto& st = stmt->GetSetOperationTree();
+      st != nullptr && st->grouped && st->first != nullptr) {
+    // Grouped set-operations evaluate `st->first` (expanded separately); drop
+    // the duplicated marker on the flat carrier without mutating `UnionAll()`.
+    stmt->ClearGroupingSets();
+    return Status::kSuccess;
+  }
+  if (!stmt->UnionAll().empty() || stmt->GetSetOperationTree() != nullptr) {
+    // Keep enclosing set operations (INTERSECT/EXCEPT/UNION) outside the
+    // expanded grouping-set UNION ALL instead of appending branches after them.
+    const auto orig_union = stmt->UnionAll();
+    const auto orig_kinds = stmt->SetOperationKinds();
+    const auto orig_matches = stmt->Matches();
+    const auto orig_tree = stmt->GetSetOperationTree();
+    const bool orig_union_distinct = stmt->UnionDistinct();
+    const bool orig_union_by_name = stmt->UnionByName();
+    const bool orig_explicit_matches = stmt->HasExplicitMatches();
+    const auto orig_order = stmt->OrderBy();
+    const bool orig_has_limit = stmt->HasLimit();
+    const size_t orig_limit = stmt->Limit();
+    const size_t orig_offset = stmt->Offset();
+    const bool orig_with_ties = stmt->WithTies();
+    auto head = std::make_shared<SelectStatement>(*stmt);
+    head->ClearUnionAll();
+    head->ClearUnionDistinct();
+    head->SetExplicitMatches(false);
+    head->SetOrderBy({});
+    head->SetLimit(std::nullopt);
+    head->SetOffset(0);
+    head->SetWithTies(false);
+    RETURN_IF_FAIL(ExpandStoredGroupingSetsOne(head.get()));
+    stmt->ClearGroupingSets();
+    stmt->SetSelectList(
+        {NamedExpression("*", ColumnValueExp(ColumnName("*")))});
+    stmt->SetSources(
+        {SelectSource("", "__tinylamb_gset_head", std::move(head))});
+    stmt->SetWhereClause(nullptr);
+    stmt->SetGroupBy({});
+    stmt->SetGroupAll(false);
+    stmt->SetGroupByAll(false);
+    stmt->SetHaving(nullptr);
+    stmt->SetOrderBy(orig_order);
+    stmt->SetLimit(orig_has_limit ? std::optional<size_t>(orig_limit)
+                                  : std::nullopt);
+    stmt->SetOffset(orig_offset);
+    stmt->SetWithTies(orig_with_ties);
+    stmt->ClearUnionAll();
+    stmt->ClearUnionDistinct();
+    if (orig_union_distinct) {
+      stmt->MarkUnionDistinct(orig_union_by_name);
+    }
+    stmt->SetExplicitMatches(orig_explicit_matches);
+    for (size_t i = 0; i < orig_union.size(); ++i) {
+      stmt->AddSetOperation(
+          i < orig_kinds.size() ? orig_kinds[i] : SetOperationKind::kUnionAll,
+          orig_union[i],
+          i < orig_matches.size() ? orig_matches[i] : SetOperationMatch{});
+    }
+    stmt->SetSetOperationTree(orig_tree);
+    return Status::kSuccess;
+  }
   const ExprVec keys = stmt->GroupingSetKeys();
   const auto index_sets = stmt->GroupingSets();
   stmt->ClearGroupingSets();

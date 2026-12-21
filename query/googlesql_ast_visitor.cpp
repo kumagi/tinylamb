@@ -2138,8 +2138,8 @@ StatusOr<SelectPtr> VisitSetOperation(const Node& query, const Node& set_op) {
   first_stmt->SetExplicitMatches(true);
   const auto needs_scope = [](const SelectStatement& o) {
     return o.GetSetOperationTree() != nullptr || !o.UnionAll().empty() ||
-           o.HasLimit() || o.Offset() != 0 || !o.OrderBy().empty() ||
-           o.WithTies();
+           !o.GroupingSets().empty() || o.HasLimit() || o.Offset() != 0 ||
+           !o.OrderBy().empty() || o.WithTies();
   };
   const bool has_grouped_operand =
       needs_scope(*first_operand) ||
