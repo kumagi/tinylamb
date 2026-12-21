@@ -300,10 +300,20 @@ TEST_F(SqlEngineCoverageTest, PrimaryKeyDefinitionCreatesUniqueIndex) {
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("__tinylamb_grp_0 AS id, __tinylamb_agg_0 AS payload"),
+  EXPECT_NE(plan.find("HashAggregate: [catalog_pk.id]"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("ANY_VALUE(payload)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("catalog_pk.id AS id, $group_aggregate_0 AS payload"),
             std::string::npos)
       << plan;
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO catalog_pk VALUES ('a', 10), ('b', 20);");
+  const std::vector<Row> rows = Rows(
+      "SELECT id, payload, COUNT(*) FROM catalog_pk "
+      "GROUP BY id, payload ORDER BY id");
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0], Row({Value("a"), Value(int64_t{10}), Value(int64_t{1})}));
+  EXPECT_EQ(rows[1], Row({Value("b"), Value(int64_t{20}), Value(int64_t{1})}));
 }
 
 TEST_F(SqlEngineCoverageTest, NullableUniqueDoesNotProveGroupDependency) {
@@ -350,8 +360,13 @@ TEST_F(SqlEngineCoverageTest,
                       "UPDATE non_null_pk SET id = NULL WHERE id = 1"),
                std::runtime_error);
   const std::vector<Row> rows = Rows(
-      "SELECT id, payload, COUNT(*) FROM non_null_pk GROUP BY id, payload");
+      "SELECT id, payload, COUNT(*) FROM non_null_pk "
+      "GROUP BY id, payload ORDER BY id");
   ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{1})}));
+  EXPECT_EQ(rows[1],
+            Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{1})}));
   const std::vector<Row> plan_rows = Rows(
       "EXPLAIN SELECT id, payload, COUNT(*) FROM non_null_pk "
       "GROUP BY id, payload");
@@ -361,8 +376,10 @@ TEST_F(SqlEngineCoverageTest,
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("__tinylamb_grp_0 AS id, __tinylamb_agg_0 AS payload"),
+  EXPECT_NE(plan.find("HashAggregate: [non_null_pk.id]"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("ANY_VALUE(payload)"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("non_null_pk.id AS id, $group_aggregate_0 AS payload"),
             std::string::npos)
       << plan;
 }
