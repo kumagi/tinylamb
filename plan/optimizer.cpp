@@ -650,7 +650,7 @@ Opt<QueryData> TryEliminateUnusedJoins(const QueryData& q,
   if (!rg::all_of(exp_sel,
                   [&](const Named& i) { return add_used(i.expression); }) ||
       !rg::all_of(q.order_expressions_, add_used) || !add_used(q.qualify_) ||
-      !rg::all_of(q.grouping_keys_, add_used)) {
+      !add_used(q.having_) || !rg::all_of(q.grouping_keys_, add_used)) {
     return nullopt;
   }
   const Exprs conjs = SplitConjuncts(q.where_);
@@ -832,6 +832,9 @@ Opt<QueryData> TryEliminateUnusedOuterJoin(const QueryData& q,
       rd::CollectAggregatesAndValidate(i.expression, &aggs, &mult_ok);
     }
   }
+  if (q.having_) {
+    rd::CollectAggregatesAndValidate(q.having_, &aggs, &mult_ok);
+  }
   const bool mult_insens =
       mult_ok &&
       (aggs.empty() ? q.distinct_ : rg::all_of(aggs, [](const auto* a) {
@@ -856,7 +859,8 @@ Opt<QueryData> TryEliminateUnusedOuterJoin(const QueryData& q,
   if (rg::any_of(exp_sel, bad_n) || rg::any_of(q.select_, bad_n) ||
       rg::any_of(q.order_expressions_, bad) ||
       rg::any_of(q.grouping_keys_, bad) ||
-      rg::any_of(SplitConjuncts(q.where_), bad) || bad(q.qualify_)) {
+      rg::any_of(SplitConjuncts(q.where_), bad) || bad(q.qualify_) ||
+      bad(q.having_)) {
     return nullopt;
   }
   QueryData rw = q;
@@ -1002,10 +1006,8 @@ Expr RewritePrefixLike(const Expr& e, const Schema& sc) {
   }
   const auto& b = BinOf(e);
   const Value pat = ValOf(b.Right());
-  const int off = IsCol(b.Left()) ? sc.Offset(ColOf(b.Left())) : -1;
   const bool col_ci =
-      off >= 0 && sc.GetColumn(static_cast<size_t>(off)).GetCollation() ==
-                      static_cast<uint8_t>(Collation::kCaseInsensitive);
+      CollationOfExpression(b.Left(), sc) == Collation::kCaseInsensitive;
   if (pat.IsNull() || pat.type != VT::kVarChar ||
       (col_ci ? pat.Collation() == static_cast<uint8_t>(Collation::kBinary)
               : pat.IsCaseInsensitive())) {
@@ -1029,7 +1031,21 @@ Expr RewritePrefixLike(const Expr& e, const Schema& sc) {
   if (hi.empty()) {
     return e;
   }
-  ++hi.back();
+  if (col_ci) {
+    const auto last = static_cast<unsigned char>(hi.back());
+    if (last >= 0x7fU) {
+      return e;
+    }
+    // Under ASCII lowercase folding, 'A'..'Z' (0x41..0x5A) fold to 'a'..'z'
+    // (0x61..0x7A), so the smallest folded byte strictly greater than '@'
+    // (0x40) is '[' (0x5B), not 'A'.
+    hi.back() = (last == '@') ? '[' : static_cast<char>(last + 1);
+    if (FoldCaseForCollation(hi) != hi || hi <= lo) {
+      return e;
+    }
+  } else {
+    ++hi.back();
+  }
   return BinaryExpressionExp(
       BinaryExpressionExp(b.Left(), BO::kGreaterThanEquals,
                           ConstantValueExp(Value(std::move(lo)))),
@@ -1164,8 +1180,18 @@ bool PropagateEqConsts(Exprs* conjs, const Schema& sc) {
     const Expr& c = (*conjs)[i];
     bool rep = absorbed[i] != 0;
     if (!rep && IsBin(c, BO::kEquals) && compat(BinOf(c))) {
-      const size_t lg = find_cls(BinOf(c).Left());
-      rep = lg == find_cls(BinOf(c).Right()) && cls[lg].val.has_value();
+      const auto& b = BinOf(c);
+      // Preserve cross-relation column equalities so joins (including outer
+      // join ON clauses) keep their equijoin key instead of degrading to a
+      // cross/nested-loop join.
+      const bool cross_rel_eq =
+          IsCol(b.Left()) && IsCol(b.Right()) &&
+          !ColOf(b.Left()).schema.empty() && !ColOf(b.Right()).schema.empty() &&
+          !IdentifierEquals(ColOf(b.Left()).schema, ColOf(b.Right()).schema);
+      if (!cross_rel_eq) {
+        const size_t lg = find_cls(b.Left());
+        rep = lg == find_cls(b.Right()) && cls[lg].val.has_value();
+      }
     }
     if (!rep) {
       out.push_back(c);
@@ -1321,10 +1347,17 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
       const auto lg = EvalConst(BO::kGreaterThan, l.val, r.val);
       const auto rg_v = EvalConst(BO::kGreaterThan, r.val, l.val);
       if (lg && rg_v) {
-        const bool ls = l.op == BO::kGreaterThan || l.op == BO::kLessThan;
-        const bool rs = r.op == BO::kGreaterThan || r.op == BO::kLessThan;
-        keep[(*lg || *rg_v) ? ((*lg == both_lo) ? j : i)
-                            : ((ls != rs && !ls) ? i : j)] = false;
+        if (*lg || *rg_v) {
+          keep[(*lg == both_lo) ? j : i] = false;
+        } else if (const auto eq = EvalConst(BO::kEquals, l.val, r.val);
+                   eq && *eq) {
+          // Only fold equal bounds when `=` is true; for IEEE NaN both `>`
+          // comparisons are false and dropping the NaN bound would widen the
+          // predicate.
+          const bool ls = l.op == BO::kGreaterThan || l.op == BO::kLessThan;
+          const bool rs = r.op == BO::kGreaterThan || r.op == BO::kLessThan;
+          keep[(ls != rs && !ls) ? i : j] = false;
+        }
       }
     }
   }
@@ -2489,9 +2522,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                 ExpressionRuleSet::Default().Rules(), {}, &ExpressionRule::Name,
                 &ExpressionRule::Name)) {
     vr = &DefaultValueContextRules();
-  } else if (opts.expression_rules.Contains("inner_join_not_null_inference")) {
-    custom_vr = opts.expression_rules;
-    custom_vr->Remove("inner_join_not_null_inference");
+  } else {
+    custom_vr = opts.expression_rules.FilterValueContext();
     vr = &*custom_vr;
   }
   ExpressionRewriter val_rw(*vr);
@@ -2649,7 +2681,48 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(Expr, simp_pred, rw_bool(pred, true));
   pred = std::move(simp_pred);
 
-  const bool has_join_tree = q.join_tree_ != nullptr;
+  bool has_join_tree = q.join_tree_ != nullptr;
+  if (has_join_tree && q.outer_joins_.empty() && q.samples_.empty()) {
+    // Flatten parenthesized pure INNER/CROSS join trees so they enter normal
+    // join enumeration and predicate pushdown instead of being treated as
+    // outer joins.
+    std::vector<uint8_t> seen_leaf(q.from_.size(), 0);
+    size_t leaf_count = 0;
+    Exprs flat_ons;
+    auto collect_inner = [&](auto& self,
+                             const QueryData::JoinTreeNode& n) -> bool {
+      if (!n.left && !n.right) {
+        if (n.from_index >= q.from_.size() || seen_leaf[n.from_index] != 0) {
+          return false;
+        }
+        seen_leaf[n.from_index] = 1;
+        ++leaf_count;
+        return true;
+      }
+      if (!n.left || !n.right || (n.join_kind != 3 && n.join_kind != 4)) {
+        return false;
+      }
+      if (n.on_condition) {
+        if (rd::TreeContainsWindowCall(n.on_condition)) {
+          return false;
+        }
+        flat_ons.push_back(n.on_condition);
+      }
+      return self(self, *n.left) && self(self, *n.right);
+    };
+    if (collect_inner(collect_inner, *q.join_tree_) &&
+        leaf_count == q.from_.size()) {
+      if (!flat_ons.empty()) {
+        Exprs combined = SplitConjuncts(pred);
+        for (const Expr& on : flat_ons) {
+          combined.push_back(on);
+        }
+        ASSIGN_OR_RETURN(Expr, flat_pred, rw_bool(And(combined), true));
+        pred = std::move(flat_pred);
+      }
+      has_join_tree = false;
+    }
+  }
   const bool is_outer = !q.outer_joins_.empty() || has_join_tree;
   const bool left_chain = !has_join_tree && LeftDeepLeftJoinSpine(q);
   Exprs outer_ons;
