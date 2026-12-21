@@ -22,6 +22,7 @@
 #include "common/string_util.hpp"
 #include "distinct_plan.hpp"
 #include "empty_plan.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
@@ -308,8 +309,13 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
         std::max({size_t{1}, (st.Rows() + 16383) / 16384, ToSz(blks)}));
   }
   const double dfac =
-      dop <= 1 ? 1.0 : std::max(0.75, 1.0 / (1.0 + 0.08 * ToD(dop - 1)));
-  return 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac);
+      dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.45));
+  const cost_model::PlanCost scan_cost{
+      .startup = 16.0,
+      .total = 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac),
+      .seq_io = ToD(access_rows) * wscale * pfac * tfac * dfac,
+  };
+  return scan_cost.total;
 }
 
 bool JoinCardinalityDebug() {
