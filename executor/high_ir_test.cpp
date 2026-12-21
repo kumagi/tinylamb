@@ -9383,6 +9383,81 @@ TEST(HighProgramTest, SortBoundsRequireMatchingPayloadAndKeepExplicitZero) {
   EXPECT_FALSE(ImportHigh(source, {op}).Valid());
 }
 
+TEST(HighProgramTest, RebindingLostIncrementalPrefixRestoresTheWholeSort) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("sort_prefix_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const auto source = std::make_shared<ValuesPlan>(
+      schema,
+      std::vector<Row>{Row({Value(1), Value(3)}), Row({Value(2), Value(5)}),
+                       Row({Value(1), Value(7)})});
+  const HighOrderKey prefix{ColumnValueExp("t.k"), true, true,
+                            Collation::kBinary};
+  LambOp order, slice, incremental, distinct;
+  order.schema = slice.schema = incremental.schema = distinct.schema = schema;
+  order.op = HighOp::kOrder;
+  order.attrs.emplace<LambOrdering>().keys.push_back(prefix);
+  slice.op = HighOp::kSlice;
+  slice.attrs.emplace<LambSlice>();
+  incremental.op = HighOp::kIncrementalSort;
+  auto& terms = incremental.attrs.emplace<LambIncrementalSort>();
+  terms.keys.push_back(prefix);
+  terms.suffix.push_back(
+      {ColumnValueExp("t.x"), false, false, Collation::kBinary});
+  distinct.op = HighOp::kDistinct;
+  distinct.attrs.emplace<LambDistinct>().keys = LambDistinct::Slots{0};
+  const auto original =
+      ImportHigh(source, {order, slice, incremental, distinct});
+  ASSERT_SUCCESS(original.GetStatus());
+  const auto code = original.Instructions();
+  ASSERT_EQ(code.size(), 5U);
+  ASSERT_EQ(code[3].op, HighOp::kIncrementalSort);
+  ASSERT_EQ(code.back().op, HighOp::kUniqueAdjacent);
+
+  // Bypassing the sort directly or through the slice splits key 1 into two
+  // runs.
+  for (size_t user : {3U, 2U}) {
+    SCOPED_TRACE(user);
+    LambEditor edit(HighProgram::Tail(code.begin(), code.end()));
+    ASSERT_SUCCESS(edit.GetStatus());
+    (void)edit.Cardinalities();
+    const auto revision = edit.Revision();
+
+    ASSERT_SUCCESS(edit.ReplaceOperand({user, 0}, 0));
+    EXPECT_EQ(edit.Revision(), revision + 1);
+    HighQuery query{std::move(edit).Finish(), {}, {}};
+    ASSERT_SUCCESS(query.program.GetStatus());
+    const auto rebound = query.program.Instructions();
+    ASSERT_EQ(rebound.size(), code.size());
+    EXPECT_EQ(rebound[user].inputs.front().producer, 0U);
+    ASSERT_EQ(rebound[3].op, HighOp::kOrder);
+    const auto keys = rebound[3].OrderKeys();
+    ASSERT_EQ(keys.size(), 2U);
+    EXPECT_EQ(keys[0].column_slot, 0U);
+    EXPECT_TRUE(keys[0].ascending);
+    EXPECT_EQ(keys[0].nulls_first, true);
+    EXPECT_EQ(keys[1].column_slot, 1U);
+    EXPECT_FALSE(keys[1].ascending);
+    EXPECT_EQ(keys[1].nulls_first, false);
+    EXPECT_TRUE(rebound[3].SuffixKeys().empty());
+    EXPECT_EQ(rebound.back().op, HighOp::kUniqueAdjacent);
+
+    PipelineGraph graph;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> rows;
+    while (exec.NextBatch(&batch))
+      for (size_t i = 0; i < batch.Size(); ++i) rows.push_back(batch.RowAt(i));
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1), Value(7)}),
+                                      Row({Value(2), Value(5)})}));
+  }
+}
+
 TEST(HighProgramTest, OnlyIncrementalSortAcceptsSuffixKeys) {
   LambOp order;
   order.op = HighOp::kIncrementalSort;
@@ -9392,9 +9467,34 @@ TEST(HighProgramTest, OnlyIncrementalSortAcceptsSuffixKeys) {
   terms.suffix.push_back(
       {ColumnValueExp("t.x"), false, false, Collation::kNone});
 
-  const auto high = ImportHigh(Input("t"), {order});
+  LambOp prefix;
+  prefix.op = HighOp::kOrder;
+  prefix.schema = order.schema;
+  auto& key = prefix.attrs.emplace<LambOrdering>().keys.emplace_back(
+      terms.keys.front());
+  key.nulls_first.reset();
+  const auto high = ImportHigh(Input("t"), {prefix, order});
   ASSERT_SUCCESS(high.GetStatus());
+  ASSERT_EQ(high.Instructions().back().op, HighOp::kIncrementalSort);
   EXPECT_EQ(high.Instructions().back().SuffixKeys().front().column_slot, 2U);
+
+  auto code = high.Instructions();
+  HighProgram::Tail stale(code.begin(), code.end());
+  stale[1].provided_order.clear();
+  EXPECT_FALSE(VerifyLamb(stale, high.Output()).ok());
+
+  for (auto replacement :
+       {HighOrderKey{ColumnValueExp("t.x"), true, true, Collation::kNone},
+        HighOrderKey{ColumnValueExp("t.k"), false, true, Collation::kNone},
+        HighOrderKey{ColumnValueExp("t.k"), true, false, Collation::kNone},
+        HighOrderKey{ColumnValueExp("t.k"), true, true,
+                     Collation::kCaseInsensitive}}) {
+    key = replacement;
+    const auto full = ImportHigh(Input("t"), {prefix, order});
+    ASSERT_SUCCESS(full.GetStatus());
+    EXPECT_EQ(full.Instructions().back().op, HighOp::kOrder);
+    EXPECT_EQ(full.Instructions().back().OrderKeys().size(), 2U);
+  }
 
   order.op = HighOp::kOrder;
   EXPECT_FALSE(ImportHigh(Input("t"), {order}).Valid());

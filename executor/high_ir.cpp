@@ -596,7 +596,8 @@ struct Importer {
                     LambBinding binding) {
     if (root) Append(Add(root), std::move(tail));
     if (rg::any_of(nodes_, [](const LambOp& n) {
-          return n.op == HighOp::kDistinct || n.op == HighOp::kWindow;
+          return n.op == HighOp::kDistinct || n.op == HighOp::kWindow ||
+                 n.op == HighOp::kIncrementalSort;
         })) {
       CaptureOrder();
     }

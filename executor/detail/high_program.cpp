@@ -1349,6 +1349,21 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
   }
 }
 
+bool ProvidesPrefix(const LambOp& input, std::span<const HighOrderKey> prefix) {
+  if (prefix.empty() || prefix.size() > input.provided_order.size())
+    return false;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    const auto& have = input.provided_order[i];
+    const auto& need = prefix[i];
+    if (need.column_slot != have.slot || need.ascending != have.ascending ||
+        need.nulls_first.value_or(need.ascending) !=
+            have.nulls_first.value_or(have.ascending) ||
+        need.collation != have.collation)
+      return false;
+  }
+  return true;
+}
+
 bool CoversPartition(const LambOp& window, const LambOp& input);
 std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
                                                 const LambOp& input);
@@ -1661,6 +1676,9 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (key >= width) return invalid("key outside producer");
     }
     RETURN_IF_FAIL(VerifyShape(code, i));
+    if (n.op == HighOp::kIncrementalSort &&
+        !ProvidesPrefix(code[n.inputs.front().producer], n.OrderKeys()))
+      return invalid("unproven incremental sort prefix");
     if (n.op == HighOp::kUniqueAdjacent) {
       const auto& edge = n.inputs.front();
       if (n.Distinct()->derived_unique) {
@@ -2807,6 +2825,16 @@ void HighProgram::AnalyzeOrder() {
     if (n.inputs.empty()) continue;
     const auto& input = nodes_[n.inputs[0].producer];
     const auto& keys = input.provided_order;
+    // Rebinding a producer, even behind a projection, can split a run.
+    // Restore the full sort before advertising order to later consumers.
+    if (n.op == HighOp::kIncrementalSort &&
+        !ProvidesPrefix(input, n.OrderKeys())) {
+      auto& terms = std::get<LambIncrementalSort>(n.attrs);
+      for (auto& key : terms.suffix) terms.keys.push_back(std::move(key));
+      n.attrs = LambOrdering{std::move(terms.keys)};
+      n.op = HighOp::kOrder;
+      n.label = "Sort";
+    }
     auto& order = n.provided_order;
     order.clear();
     auto append = [&](std::span<const HighOrderKey> terms) {
