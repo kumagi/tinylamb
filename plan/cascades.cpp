@@ -381,6 +381,102 @@ std::vector<std::pair<std::string, Expr>> ExtractOrLocalEnvelopes(
   return out;
 }
 
+bool FilterImpliesEqOr(const Expr& filter, const Expr& env,
+                       bool match_unqualified_name) {
+  if (!filter || !env) {
+    return false;
+  }
+  const auto col_key = [match_unqualified_name](const Expr& c) -> std::string {
+    if (!c || c->Type() != TT::kColumnValue) {
+      return {};
+    }
+    return match_unqualified_name ? c->AsColumnValue().GetColumnName().name
+                                  : ExpressionIdentity(c);
+  };
+  const auto match_eq = [&](const Expr& e, std::string* col_id,
+                            std::string* val_id) {
+    if (!e || e->Type() != TT::kBinaryExp ||
+        e->AsBinaryExpression().Op() != BO::kEquals) {
+      return false;
+    }
+    const auto& b = e->AsBinaryExpression();
+    const auto m = [&](const Expr& c, const Expr& v) {
+      if (!c || c->Type() != TT::kColumnValue || !v ||
+          v->Type() != TT::kConstantValue || ContainsParameterSlot(v) ||
+          v->AsConstantValue().GetValue().IsNull()) {
+        return false;
+      }
+      *col_id = col_key(c);
+      *val_id = ExpressionIdentity(v);
+      return !col_id->empty();
+    };
+    return m(b.Left(), b.Right()) || m(b.Right(), b.Left());
+  };
+  std::string env_col;
+  StrSet env_vals;
+  for (const Expr& d : relational_detail::SplitDisjuncts(env)) {
+    std::string col_id;
+    std::string val_id;
+    if (!match_eq(d, &col_id, &val_id) ||
+        (!env_col.empty() && col_id != env_col)) {
+      return false;
+    }
+    env_col = std::move(col_id);
+    env_vals.insert(std::move(val_id));
+  }
+  if (env_col.empty() || env_vals.empty()) {
+    return false;
+  }
+  for (const Expr& cand : SplitConjuncts(filter)) {
+    if (!cand) {
+      continue;
+    }
+    if (cand->Type() == TT::kInExp) {
+      const auto& in = cand->AsInExpression();
+      if (!in.child_ || col_key(in.child_) != env_col || in.list_.empty()) {
+        continue;
+      }
+      bool has_non_null = false;
+      bool all_in = true;
+      for (const Expr& item : in.list_) {
+        if (!item || item->Type() != TT::kConstantValue ||
+            ContainsParameterSlot(item)) {
+          all_in = false;
+          break;
+        }
+        if (item->AsConstantValue().GetValue().IsNull()) {
+          continue;
+        }
+        has_non_null = true;
+        if (!env_vals.contains(ExpressionIdentity(item))) {
+          all_in = false;
+          break;
+        }
+      }
+      if (has_non_null && all_in) {
+        return true;
+      }
+    } else {
+      bool ok = true;
+      bool any = false;
+      for (const Expr& d : relational_detail::SplitDisjuncts(cand)) {
+        std::string col_id;
+        std::string val_id;
+        if (!match_eq(d, &col_id, &val_id) || col_id != env_col ||
+            !env_vals.contains(val_id)) {
+          ok = false;
+          break;
+        }
+        any = true;
+      }
+      if (ok && any) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 namespace {
 
 OptExpr RewriteThroughOutputsImpl(  // NOLINT(misc-no-recursion)

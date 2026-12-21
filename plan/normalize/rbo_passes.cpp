@@ -464,6 +464,11 @@ size_t PushOrEnvelopesIntoSubtree(const Memo& m, NodePtr& subtree,
   size_t rewrites = 0;
   for (const auto& [tbl, env] : envs) {
     if (NodePtr* slot = LookupUniqueScanSlot(subtree, tbl)) {
+      if ((*slot)->scan_filter &&
+          rd::FilterImpliesEqOr((*slot)->scan_filter, env,
+                                /*match_unqualified_name=*/true)) {
+        continue;
+      }
       const auto r = MergeFilterIntoScanSlot(*slot, env, branch_local);
       if (r == MergeScanResult::kMerged || r == MergeScanResult::kFoldedFalse) {
         ++rewrites;

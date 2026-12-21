@@ -4623,10 +4623,13 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         const Str env_id = rd::ExpressionIdentity(env);
         const bool dup_conj = rg::any_of(conjs, [&](const auto& ci) {
           return ci.relations.size() == 1 && ci.relations[0] == rel &&
-                 rd::ExpressionIdentity(ci.conjunct) == env_id;
+                 (rd::ExpressionIdentity(ci.conjunct) == env_id ||
+                  rd::FilterImpliesEqOr(ci.conjunct, env));
         });
         const bool dup_env = rg::any_of(or_envelopes, [&](const auto& kv) {
-          return kv.first == rel && rd::ExpressionIdentity(kv.second) == env_id;
+          return kv.first == rel &&
+                 (rd::ExpressionIdentity(kv.second) == env_id ||
+                  rd::FilterImpliesEqOr(kv.second, env));
         });
         if (!dup_conj && !dup_env) {
           or_envelopes.emplace_back(rel, env);

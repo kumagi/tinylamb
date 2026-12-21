@@ -283,6 +283,12 @@ std::vector<std::pair<std::string, Expression>> ExtractOrLocalEnvelopes(
     const std::function<bool(const Expression&)>& is_safe_conjunct,
     const std::function<std::optional<std::string>(const Expression&)>&
         single_relation_of);
+// Returns true when any conjunct of `filter` (e.g. `col IN (a, b)` produced by
+// scalar common-factor extraction, or an equal/narrower `col = ...` OR)
+// already enforces an eq-OR envelope `env` over non-null constants.
+// `match_unqualified_name` is safe only for a single-relation scan filter.
+bool FilterImpliesEqOr(const Expression& filter, const Expression& env,
+                       bool match_unqualified_name = false);
 std::optional<ValueType> ResolveMemoColumnType(const Memo& memo,
                                                const ColumnName& col);
 std::string PredicateTag(const std::optional<Expression>& predicate);
