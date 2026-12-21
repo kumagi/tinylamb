@@ -1544,10 +1544,9 @@ TEST_F(OptimizerTest, ParallelIndexScanEmittedForLargeIndexRange) {
         rs_->CreateTable(
             writer, Schema(kTable, {Column("key", ValueType::kInt64),
                                     Column("payload", ValueType::kInt64)})));
-    // Keep selectivity (10%) below the parallel FullScan crossover (at 4x heap
-    // fetch and Amdahl f=0.45, dfac/4 is 16.56% at dop=4 and 13.75% as
-    // dop->inf).
-    for (int64_t key = 0; key < 10 * kParallelTestRows; ++key) {
+    // Keep selectivity (3.33%) below the parallel FullScan crossover (at 4x
+    // heap fetch and Amdahl f=0.85, dfac/4 approaches 3.75% as dop->inf).
+    for (int64_t key = 0; key < 30 * kParallelTestRows; ++key) {
       ASSERT_SUCCESS(tbl.Insert(writer.txn_, Row({Value(key), Value(key * 3)}))
                          .GetStatus());
     }

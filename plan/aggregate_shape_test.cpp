@@ -259,10 +259,9 @@ LogicalExpression AggregationLogical(cascades::GroupId child,
   return logical;
 }
 
-std::vector<PlanAlternative> ApplyAggregationRule(Plan child,
-                                                  std::vector<Expression> keys,
-                                                  double estimated_rows = 100.0,
-                                                  bool having = false) {
+std::vector<PlanAlternative> ApplyAggregationRule(
+    Plan child, std::vector<Expression> keys, double estimated_rows = 100.0,
+    bool having = false, const RuleContext& ctx = RuleContext::Empty()) {
   cascades::Memo memo;
   const cascades::GroupId root = memo.Build({"leaf"});
   const LogicalExpression logical =
@@ -270,8 +269,7 @@ std::vector<PlanAlternative> ApplyAggregationRule(Plan child,
   const std::vector<BestPlan> children{
       BestPlan{.plan = std::move(child), .estimated_rows = estimated_rows}};
   return RuleByName("aggregation")
-      .Apply(memo, root, logical, children, PhysicalProperties{},
-             RuleContext::Empty());
+      .Apply(memo, root, logical, children, PhysicalProperties{}, ctx);
 }
 
 // The exact shape name, the way the memo reports it as a physical operator.
@@ -1156,11 +1154,14 @@ TEST_F(AggregateShapeTest,
   // When output order is required over an unordered input, the Sort enforcer
   // adds the downstream sort separately.
   const size_t kCapacity = AggregateGroupCapacity();
-  const std::vector<PlanAlternative> narrow =
-      ApplyAggregationRule(WideLeaf(1000), {K()}, 1000.0);
+  RuleContext single_thread_ctx = RuleContext::Empty();
+  single_thread_ctx.effective_dop = 1;
+  const std::vector<PlanAlternative> narrow = ApplyAggregationRule(
+      WideLeaf(1000), {K()}, 1000.0, /*having=*/false, single_thread_ctx);
   ASSERT_EQ(narrow.size(), 1U) << ShapeList(narrow);
   const std::vector<PlanAlternative> wide =
-      ApplyAggregationRule(WideLeaf(20000000), {K()}, 20000000.0);
+      ApplyAggregationRule(WideLeaf(20000000), {K()}, 20000000.0,
+                           /*having=*/false, single_thread_ctx);
   ASSERT_EQ(wide.size(), 1U) << ShapeList(wide);
 
   EXPECT_LT(narrow[0].plan->EmitRowCount(), kCapacity);
