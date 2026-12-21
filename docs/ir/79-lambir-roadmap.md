@@ -102,7 +102,7 @@
 
 **W2.2 の棚卸し**。[286 ID の分類](78-verification.md) を記録した。111 ID の 235 シグネチャで LambScalar 検証と LLVM コンパイルを確認し、専用命令の 7 ID と分けた。残り 168 ID の導線と、対応済み ID の未対応型・引数数を追跡する。
 
-**W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。固定幅に変換する前の中間値の共有は W2.1 に記載した。NUMERIC 自体を複数出力の結果や集約の直接入力として受け渡す仕組みは残る。
+**W2.2 の NUMERIC**。[実行契約](73-execution-contract.md) に 128 ビット係数と小数桁を保持する列・リテラルの束縛、選択された枝の変換と結果の寿命を追加した。[検証項目](78-verification.md) は混合演算、比較、CAST、条件式、NULLIF、エラー回復を含む。精度・小数桁を指定した CAST・SAFE_CAST、文字列からの変換、NUMERIC の再スケールを通常評価と LLVM に接続した。[NUMERIC を含む複数出力](../../executor/high_ir_test.cpp) から、射影と [グループなしの SUM・AVG・MIN・MAX・COUNT](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) に値を渡す。グループ付き集約の compact 状態と圧縮列の直接入力は残る。
 
 **W2.2 の可変長結果**。[UPPER・LOWER](../../executor/high_ir_test.cpp) で Unicode の長さ変化、無効な UTF-8、BYTES、入れ子と grant 拒否を照合し、[戻り型](../../expression/function_call_test.cpp) を単一・二入力とも引数に合わせる。CONCAT、TRIM 系、REPEAT、部分列と左右の切り出しを共通の結果生成処理に移した。LLVM の `TinylambTextPair` を撤去し、引数の有無とエラー区分を `TinylambTextResult` に統一した。[TextResultAbiSeparatesCutsetsCountsAndLengths](../../executor/high_ir_test.cpp) は四つの処理を入れ子にし、空の切り取り集合、NULL、重複選択、負の回数と回復を AST と比較する。対応 ID の増減はない。
 

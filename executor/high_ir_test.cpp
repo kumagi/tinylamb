@@ -649,9 +649,11 @@ TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
   const auto& graph = stage->items.front().program;
   ASSERT_EQ(graph.outputs, (std::vector<uint32_t>{2, 4, 2}));
   EXPECT_TRUE(graph.NeedsArena());
-  auto invalid = graph;
-  invalid.outputs[0] = 1;
-  EXPECT_FALSE(invalid.Valid());
+  EXPECT_FALSE(graph.BorrowsOutput());
+  auto mixed = graph;
+  mixed.outputs[0] = 1;
+  ASSERT_TRUE(mixed.Valid());
+  EXPECT_TRUE(mixed.BorrowsOutput());
 
   DataChunk input(schema), bad(schema);
   input.Append(first);
@@ -685,6 +687,89 @@ TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
   }
   if (JitInt64Kernels::Available()) {
     EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+  }
+}
+
+TEST(HighProgramTest, EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs) {
+  const Schema schema("t", {Column("n", ValueType::kNumeric)});
+  const auto n = ColumnValueExp("t.n");
+  const auto sum = BinaryExpressionExp(n, BinaryOperation::kAdd, n);
+  const auto masked = FunctionCallExp("nullif", {sum, n});
+  const auto fixed = CastExpressionExp(sum, "INT64", true);
+  std::array<LambProjectionStage::Bound, 3> children{};
+  std::vector<const LambProjectionStage::Bound*> maps;
+  for (const auto& expr : {sum, masked, fixed}) {
+    auto& bound = children[maps.size()];
+    auto item =
+        LambProjectionStage::Match(maps.size(), expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    bound.stage = *item;
+    maps.push_back(&bound);
+  }
+  const auto dag = LambProjectionStage::Merge(maps);
+  ASSERT_TRUE(dag);
+  const auto& graph = dag->stage.program;
+  EXPECT_EQ(graph.outputs, (std::vector<uint32_t>{1, 2, 3}));
+  ASSERT_TRUE(graph.BorrowsOutput());
+  ASSERT_EQ(graph.code.back().type, ValueType::kInt64);
+
+  DataChunk input(schema);
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, large,
+                        Numeric128::Parse("12345678901234567890.1200"));
+  input.Append(Row({Value::Numeric(large)}));
+  input.Append(Row({Value::Numeric(Numeric128::Zero(3))}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value::Numeric(Numeric128::FromInt64(-17, 4))}));
+  input.SetSelection(std::array<uint32_t, 5>{3, 0, 2, 0, 1});
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+  std::array<std::array<int64_t, 5>, 3> bits{};
+  std::array<std::array<uint8_t, 5>, 3> nulls{};
+  std::array<LambScalar::Output, 3> results{};
+  for (size_t i = 0; i < results.size(); ++i)
+    results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
+
+  EXPECT_EQ(InterpretNumericRoots(input, *dag, results).GetCode(),
+            StatusCode::kInvalidArgument);
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, small, coord.AcquireGrant(1));
+  LambStageArena tight(&small);
+  EXPECT_EQ(InterpretNumericRoots(input, *dag, results, &tight).GetCode(),
+            StatusCode::kMemoryLimitExceeded);
+  for (bool native : {false, true}) {
+    if (native && !JitInt64Kernels::Available()) continue;
+    LambStageArena arena;
+    bits = {};
+    nulls = {};
+    if (native) {
+      const auto kernel = JitInt64Kernels::CompileStage(graph);
+      ASSERT_TRUE(kernel);
+      ASSERT_EQ(
+          kernel->RunStage(results, input.Selection().data(), input.Size(),
+                           nullptr, nullptr, nullptr, &arena),
+          input.Size());
+    } else {
+      ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results, &arena));
+    }
+    ASSERT_SUCCESS(arena.GetStatus());
+    std::vector<ColumnVector> cols;
+    for (size_t j = 0; j < results.size(); ++j)
+      cols.push_back(StageResult(graph.code[graph.outputs[j]].type,
+                                 bits[j].data(), nulls[j].data(),
+                                 input.Size()));
+    arena.Reset();
+    size_t col = 0;
+    for (const auto& expr : {sum, masked, fixed}) {
+      for (size_t lane = 0; lane < input.Size(); ++lane) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              expr->TryEvaluate(input.RowAt(lane), schema));
+        auto value = cols[col].ValueAt(lane);
+        ASSERT_EQ(value, expected);
+        if (expected.IsNumeric())
+          EXPECT_EQ(value.AsNumeric().Scale(), expected.AsNumeric().Scale());
+      }
+      ++col;
+    }
   }
 }
 
@@ -6415,6 +6500,60 @@ TEST(HighProgramTest, ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions) {
   exec->Dump(dump, 0);
   EXPECT_NE(dump.str().find(" lamb_agg_batches=0 "), std::string::npos)
       << dump.str();
+}
+
+TEST(HighProgramTest, DecimalReductionSurvivesPlanImportAndBinding) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("decimal_roots_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, amount,
+                        Numeric128::Parse("9007199254740993.1250", 38, 4));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, expected,
+                        Numeric128::Parse("18014398509481986.2500", 38, 4));
+  const auto input = std::make_shared<ValuesPlan>(
+      Schema("t", {Column("n", ValueType::kNumeric)}),
+      std::vector<Row>{Row({Value::Numeric(amount)}), Row({Value()})});
+  const auto n = ColumnValueExp("t.n");
+  const auto sum = BinaryExpressionExp(n, BinaryOperation::kAdd, n);
+  const auto plan = std::make_shared<HashAggregatePlan>(
+      input,
+      AggregatePayload{
+          .aggregates = {
+              NamedExpression(
+                  "s", AggregateExpressionExp(AggregationType::kSum, sum)),
+              NamedExpression("c", AggregateExpressionExp(
+                                       AggregationType::kCount,
+                                       CastExpressionExp(sum, "INT64")))}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto reduce = high.Instructions().back().Reduction();
+  ASSERT_TRUE(reduce);
+  ASSERT_EQ(reduce->child_stages.size(), 2U);
+  ASSERT_EQ(reduce->child_stages.front().program.code.back().type,
+            ValueType::kNumeric);
+
+  PipelineLoweringOptions opts;
+  opts.requested_dop = 1;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx, opts));
+  DataChunk out;
+  ASSERT_EQ(exec->NextBatch(&out), 1U);
+  const auto result = out.RowAt(0);
+  ASSERT_EQ(result, Row({Value::Numeric(expected), Value(1)}));
+  EXPECT_EQ(result[0].AsNumeric().Scale(), 4);
+  EXPECT_EQ(exec->NextBatch(&out), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
+  if (BytecodeEnabled()) {
+    std::ostringstream dump;
+    exec->Dump(dump, 0);
+    const bool jit = JitInt64Kernels::Available() &&
+                     !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+    const auto counters =
+        std::string(" lamb_agg_batches=2 lamb_agg_jit_attempts=") +
+        (jit ? "2" : "0") + " lamb_agg_fused_batches=1 ";
+    EXPECT_NE(dump.str().find(counters), std::string::npos) << dump.str();
+  }
 }
 
 TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {

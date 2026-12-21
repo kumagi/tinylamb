@@ -703,10 +703,7 @@ std::optional<LambProjectionStage::Item> MatchAggregateChild(
   if (!LambAggregateTraits::Simple(agg) ||
       (agg.Child() && agg.Child()->Type() == TypeTag::kColumnValue))
     return {};
-  auto item = LambProjectionStage::Match(ordinal, agg.Child(), input);
-  // The reduction input view currently accepts word-sized results only.
-  if (item && item->program.code.back().type == ValueType::kNumeric) return {};
-  return item;
+  return LambProjectionStage::Match(ordinal, agg.Child(), input);
 }
 }  // namespace
 

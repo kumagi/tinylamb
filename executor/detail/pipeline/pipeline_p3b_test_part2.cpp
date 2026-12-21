@@ -5512,6 +5512,148 @@ TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
   EXPECT_NE(explain.str().find("lamb_agg_dag_defs=4"), std::string::npos);
 }
 
+TEST(PipelineP3bTest,
+     DecimalReductionKeepsSelectedWordsUntilAllTransitionsFinish) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("x", ValueType::kNumeric)});
+  const auto x = ColumnValueExp("t.x");
+  const auto twice = BinaryExpressionExp(x, BinaryOperation::kAdd, x);
+  const auto negative =
+      BinaryExpressionExp(x, BinaryOperation::kSubtract, twice);
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, large,
+                        Numeric128::Parse("9007199254740993.125", 38, 3));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, small, Numeric128::Parse("-0.0125", 38, 4));
+  ASSIGN_OR_ASSERT_FAIL(
+      Numeric128, huge,
+      Numeric128::Parse("99999999999999999999999999999.999999999"));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, doubled,
+                        Numeric128::Parse("18014398509481986.2000", 38, 4));
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, negated,
+                        Numeric128::Parse("-9007199254740993.1000", 38, 4));
+  DataChunk input(schema);
+  for (const auto& value : {Value::Numeric(large), Value(),
+                            Value::Numeric(small), Value::Numeric(huge)})
+    input.Append(Row({value}));
+  input.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+  const bool jit = JitInt64Kernels::Available() &&
+                   !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  std::vector<Expression> aggs;
+  std::vector<LambProjectionStage::Item> stages;
+  std::vector<Column> columns;
+  for (const auto& child : {twice, negative}) {
+    const auto width = aggs.size() + 1;
+    SCOPED_TRACE(width);
+    auto stage = LambProjectionStage::Match(aggs.size(), child, schema);
+    ASSERT_TRUE(stage);
+    ASSERT_EQ(stage->program.code.back().type, ValueType::kNumeric);
+    stages.push_back(*stage);
+    aggs.push_back(AggregateExpressionExp(AggregationType::kSum, child));
+    columns.emplace_back(width == 1 ? "a" : "b", ValueType::kNumeric);
+    const Schema output("o", columns);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(1 << 20, 0));
+    PipelineContext ctx(nullptr, std::move(grant));
+    OocGroupAggSink sink(schema, {}, aggs, output);
+    sink.BindReduction({0}, {0}, nullptr, stages);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    const auto used = ctx.grant.UsedBytes();
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    EXPECT_EQ(ctx.grant.UsedBytes(), used);
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(result.Size(), 1U);
+    ASSERT_EQ(result.ColumnCount(), width);
+    for (size_t i = 0; i < width; ++i) {
+      const auto value = result.ColumnAt(i).ValueAt(0);
+      ASSERT_TRUE(value.IsNumeric());
+      EXPECT_EQ(value, Value::Numeric(i ? negated : doubled));
+      EXPECT_EQ(value.AsNumeric().Scale(), 4);
+    }
+    EXPECT_EQ(ctx.lamb_agg_batches.load(), width);
+    EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), jit ? width : 0U);
+    EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), width == 2 ? 1U : 0U);
+    std::ostringstream explain;
+    sink.DumpExplain(explain, 0);
+    EXPECT_EQ(explain.str().find("lamb_agg_dag_defs=3") != std::string::npos,
+              width == 2);
+  }
+  input.SetSelection(std::array<uint32_t, 2>{1, 3});
+  auto expected = twice->TryEvaluate(input.RowAt(1), schema);
+  ASSERT_FALSE(expected.HasValue());
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  const Schema output("o", columns);
+  OocGroupAggSink sink(schema, {}, aggs, output);
+  sink.BindReduction({0}, {0}, nullptr, stages);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+  auto status = sink.Consume(&ctx, 0, input);
+
+  EXPECT_EQ(status.GetCode(), expected.GetStatus().GetCode());
+}
+
+TEST(PipelineP3bTest, DecimalReductionSharesNullableInputsAcrossTransitions) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("x", ValueType::kNumeric)});
+  const Schema output(
+      "o",
+      {Column("avg", ValueType::kNumeric), Column("min", ValueType::kNumeric),
+       Column("max", ValueType::kNumeric), Column("count", ValueType::kInt64)});
+  const auto x = ColumnValueExp("t.x");
+  const auto twice = BinaryExpressionExp(x, BinaryOperation::kAdd, x);
+  const auto negative =
+      BinaryExpressionExp(x, BinaryOperation::kSubtract, twice);
+  std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kAvg, twice),
+      AggregateExpressionExp(AggregationType::kMin, negative),
+      AggregateExpressionExp(AggregationType::kMax, negative),
+      AggregateExpressionExp(AggregationType::kCount, twice)};
+  std::vector<LambProjectionStage::Item> stages;
+  for (size_t i = 0; i < aggs.size(); ++i) {
+    auto item = LambProjectionStage::Match(
+        i, aggs[i]->AsAggregateExpression().Child(), schema);
+    ASSERT_TRUE(item);
+    stages.push_back(*item);
+  }
+  auto decimal = [](int64_t value) {
+    return Value::Numeric(Numeric128::FromInt64(value));
+  };
+  DataChunk input(schema);
+  input.Append(Row({decimal(5)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({decimal(-2)}));
+  for (bool missing : {false, true}) {
+    input.SetSelection(missing ? std::array<uint32_t, 3>{1, 1, 1}
+                               : std::array<uint32_t, 3>{2, 1, 0});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(schema, {}, aggs, output);
+    sink.BindReduction({0}, {0}, nullptr, stages);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, source->NextBatch(&ctx, &result, 16));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(result.Size(), 1U);
+    EXPECT_EQ(result.RowAt(0),
+              missing ? Row({Value(), Value(), Value(), Value(0)})
+                      : Row({decimal(3), decimal(-5), decimal(2), Value(2)}));
+    EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), 1U);
+  }
+}
+
 TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Schema output(

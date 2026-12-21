@@ -304,13 +304,16 @@ class PipelineGroupTable {
 };
 
 // Borrows either a physical column or one logical SSA output for the duration
-// of Consume. The latter stores floating lanes as integer words.
+// of Consume. SSA floating lanes are integer words. NUMERIC columns own
+// Values, while SSA words point into the current ChildBatch arena.
 struct AggregateInputView {
   ValueType col_type{ValueType::kNull};
   size_t size{};
   std::span<const uint64_t> nulls;
   const int64_t* i64{};
   const void* f64{};
+  const Value* numeric{};
+  const int64_t* numeric_words{};
   bool is_unsigned{};
   bool heterogeneous{};
 

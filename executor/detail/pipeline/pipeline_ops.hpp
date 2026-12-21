@@ -533,10 +533,12 @@ bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
                      std::vector<LambScalar::Input>& views);
 // The caller binds the merged numeric inputs and reserves one Value per
-// definition. Outputs remain private until the entire chunk succeeds.
+// definition. NUMERIC roots borrow the caller's arena until consumption.
+// Outputs remain private until the entire chunk succeeds.
 Status InterpretNumericRoots(const DataChunk& input,
                              const LambProjectionStage::Bound& dag,
-                             std::span<const LambScalar::Output> results);
+                             std::span<const LambScalar::Output> results,
+                             LambStageArena* arena = nullptr);
 ColumnVector StageResult(ValueType type, const int64_t* bits,
                          const uint8_t* nulls, size_t count);
 

@@ -108,6 +108,9 @@ struct LambScalar {
     return type == ValueType::kInt64 || type == ValueType::kDouble ||
            type == ValueType::kDate;
   }
+  [[nodiscard]] static bool NumericRoot(ValueType type) noexcept {
+    return FixedWidth(type) || type == ValueType::kNumeric;
+  }
   [[nodiscard]] static Value FixedValue(ValueType type, int64_t bits) {
     if (type == ValueType::kDate) return Value::DateFromDays(bits);
     if (type == ValueType::kDouble) return Value(std::bit_cast<double>(bits));
@@ -163,8 +166,8 @@ struct LambScalar {
   [[nodiscard]] static unsigned EagerArity(const Inst& inst) noexcept {
     if (IsCast(inst.kind) || inst.kind == Kind::kUnary) return 1;
     // NULLIF evaluates both operands, including a checked RHS when the
-    // left is NULL. A fixed-width result copies the left without moving it.
-    if (inst.kind == Kind::kNullIf && FixedWidth(inst.type)) return 2;
+    // left is NULL. A numeric result copies the left without moving it.
+    if (inst.kind == Kind::kNullIf && NumericRoot(inst.type)) return 2;
     if (inst.kind == Kind::kBinary && !IsLogical(inst.op)) return 2;
     if (inst.kind == Kind::kCallBuiltin && inst.arity <= 2) return inst.arity;
     return 0;
@@ -344,12 +347,20 @@ struct LambScalar {
     }
     return false;
   }
+  // A validated DAG may return an earlier definition, including a
+  // pointer into the arena. All such results must survive the next lane.
+  [[nodiscard]] bool BorrowsOutput() const noexcept {
+    if (outputs.empty()) return !code.empty() && !FixedWidth(code.back().type);
+    for (auto id : outputs)
+      if (!FixedWidth(code[id].type)) return true;
+    return false;
+  }
   [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
     for (const auto& inst : code)
       if (HandlesError(inst.kind) || inst.kind == Kind::kInProbe ||
           inst.kind == Kind::kEmptyIn || inst.kind == Kind::kCheckBool ||
           (inst.kind == Kind::kNullIf &&
-           (outputs.empty() || !FixedWidth(inst.type))) ||
+           (outputs.empty() || !NumericRoot(inst.type))) ||
           inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
           (inst.kind == Kind::kBinary &&
            (include_xor ? TakesPredicates(inst.op) : IsLogical(inst.op))))
@@ -406,8 +417,8 @@ struct LambScalar {
            (SliceInput(inst.type) &&
             (inst.kind == Kind::kInput || ConstantLeaf(inst)));
   }
-  // A decimal can be reused inside a single lane. Its arena address
-  // cannot escape through a root or a separate filter binding.
+  // Decimal roots retain their arena until publication. Separate filter
+  // bindings still share only the types accepted by ShareableType.
   [[nodiscard]] static bool DagValue(const Inst& inst) noexcept {
     return inst.type == ValueType::kNumeric || ShareableType(inst);
   }
@@ -965,9 +976,7 @@ struct LambScalar {
     }
     if (pending_probes) return false;
     if (!outputs.empty()) {
-      // Only the roots must be fixed-width. Intermediate values may
-      // use the arena until the last consumer in this lane. Prove
-      // reachability before allowing an otherwise dead checked operation
+      // Prove reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
       if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
           (!EagerArity(code.back()) && !ConstantLeaf(code.back())))
@@ -975,7 +984,7 @@ struct LambScalar {
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
       for (auto root : outputs) {
-        if (root >= code.size() || !FixedWidth(code[root].type)) return false;
+        if (root >= code.size() || !NumericRoot(code[root].type)) return false;
         live[root] = true;
       }
       for (size_t i = code.size(); i-- > 0;) {

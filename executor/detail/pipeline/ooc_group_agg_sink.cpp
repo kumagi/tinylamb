@@ -769,6 +769,27 @@ StatusOr<bool> TryBulkAccumulateColumn(
            agg_type == AT::kBitAnd || agg_type == AT::kBitOr ||
            agg_type == AT::kBitXor || !selected.empty();
   }
+  if (col.col_type == VT::kNumeric &&
+      (agg_type == AT::kSum || agg_type == AT::kAvg || agg_type == AT::kMin ||
+       agg_type == AT::kMax)) {
+    if (!col.numeric && !col.numeric_words) return false;
+    // Ordered accumulator transitions retain decimal scale and checked
+    // overflow. Never read a NULL lane's unspecified pointer word.
+    for (size_t i = 0; i < active_n; ++i) {
+      if (i && (i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
+      const size_t r = selected.empty() ? i : selected[i];
+      if (has_nulls && col.IsNull(r)) continue;
+      if (col.numeric) {
+        RETURN_IF_FAIL(state->Add(col.numeric[r]));
+      } else {
+        const auto* value =
+            std::bit_cast<const Numeric128*>(col.numeric_words[r]);
+        if (!value) return Status::kCorrupt;
+        RETURN_IF_FAIL(state->Add(Value::Numeric(*value)));
+      }
+    }
+    return true;
+  }
   const auto& null_bitmap = col.nulls;
 
   switch (agg_type) {
@@ -2360,6 +2381,8 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
     view.i64 = column.IntegerData().data();
   if (view.col_type == VT::kDouble && column.DoubleData().size() >= view.size)
     view.f64 = column.DoubleData().data();
+  if (view.col_type == VT::kNumeric && column.NestedData().size() >= view.size)
+    view.numeric = column.NestedData().data();
   return view;
 }
 
@@ -2534,7 +2557,8 @@ struct OocGroupAggSink::ChildBatch {
             outputs, input.HasSelection() ? input.Selection().data() : nullptr,
             n, nullptr, nullptr, nullptr, arena ? &*arena : nullptr);
       } else if (dag) {
-        const auto status = InterpretNumericRoots(input, *dag, outputs);
+        const auto status = InterpretNumericRoots(input, *dag, outputs,
+                                                  arena ? &*arena : nullptr);
         if (BatchExpression::MustAbort(status)) return status;
         if (status.ok()) count = n;
       }
@@ -2584,6 +2608,8 @@ StatusOr<AggregateInputView> OocGroupAggSink::EvaluateChild(
       const auto* data = batch.values.get() + index * n;
       if (view.col_type == VT::kDouble)
         view.f64 = data;
+      else if (view.col_type == VT::kNumeric)
+        view.numeric_words = data;
       else if (view.col_type == VT::kInt64 || view.col_type == VT::kDate)
         view.i64 = data;
       return view;

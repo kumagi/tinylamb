@@ -4621,24 +4621,32 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   return Status::kSuccess;
 }
 
-void StoreFixedRoots(const LambScalar& program, std::span<const Value> values,
-                     std::span<const LambScalar::Output>& results,
-                     size_t count) {
-  auto store = [&](size_t root) {
+Status StoreStageRoots(const LambScalar& program, std::span<const Value> values,
+                       std::span<const LambScalar::Output>& results,
+                       size_t count, LambStageArena* arena) {
+  auto store = [&](size_t root) -> Status {
     const auto& result = results.front();
     results = results.subspan(1);
     const auto& value = values[root];
     result.nulls[count] = value.IsNull();
-    result.values[count] =
-        value.IsNull() ? 0
-        : value.type == ValueType::kDouble
-            ? std::bit_cast<int64_t>(value.value.double_value)
-            : value.value.int_value;
+    if (value.IsNull()) {
+      result.values[count] = 0;
+    } else if (value.type == ValueType::kNumeric) {
+      if (!arena) return Status::kInvalidArgument;
+      const auto* number = arena->StoreNumeric(value.AsNumeric());
+      if (!number) return arena->GetStatus();
+      result.values[count] = std::bit_cast<int64_t>(number);
+    } else {
+      result.values[count] =
+          value.type == ValueType::kDouble
+              ? std::bit_cast<int64_t>(value.value.double_value)
+              : value.value.int_value;
+    }
+    return Status::kSuccess;
   };
-  if (program.outputs.empty())
-    store(program.code.size() - 1);
-  else
-    for (auto id : program.outputs) store(id);
+  if (program.outputs.empty()) return store(program.code.size() - 1);
+  for (auto id : program.outputs) RETURN_IF_FAIL(store(id));
+  return Status::kSuccess;
 }
 
 // Only a successful whole batch can be published. The caller replays SQL
@@ -4672,7 +4680,8 @@ StatusOr<size_t> InterpretPassingRows(
       RETURN_IF_FAIL(EvaluateStageLane(*maps[i], values, controls[i], load,
                                        nullptr, program.code.size(), predicate,
                                        links.sources[i]));
-      StoreFixedRoots(program, values, remaining, count);
+      RETURN_IF_FAIL(
+          StoreStageRoots(program, values, remaining, count, nullptr));
     }
     ++count;
   }
@@ -4720,7 +4729,7 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
     // Only a successful first lane can seed subsequent lanes. Keep the
     // original evaluation order on empty batches and first-lane replay.
     ready = mask;
-    emit(lane, std::span<const Value>(values));
+    RETURN_IF_FAIL(emit(lane, std::span<const Value>(values)));
     if (arena) arena->FinishLane();
   }
   return Status::kSuccess;
@@ -4730,15 +4739,19 @@ Status InterpretStageRows(const LambProjectionStage::Bound& bound,
 
 Status InterpretNumericRoots(const DataChunk& input,
                              const LambProjectionStage::Bound& dag,
-                             std::span<const LambScalar::Output> results) {
+                             std::span<const LambScalar::Output> results,
+                             LambStageArena* arena) {
   const auto& program = dag.stage.program;
+  if (program.BorrowsOutput() && !arena) return Status::kInvalidArgument;
   if (results.empty() || program.outputs.size() != results.size())
     return Status::kCorrupt;
-  return InterpretStageRows(dag, input, nullptr,
-                            [&](size_t lane, std::span<const Value> values) {
-                              auto remaining = results;
-                              StoreFixedRoots(program, values, remaining, lane);
-                            });
+  // EvaluateStageLane owns its temporaries. Keep the result arena separate
+  // so FinishLane cannot invalidate an earlier row of the reduction input.
+  return InterpretStageRows(
+      dag, input, nullptr, [&](size_t lane, std::span<const Value> values) {
+        auto remaining = results;
+        return StoreStageRoots(program, values, remaining, lane, arena);
+      });
 }
 
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
@@ -4800,6 +4813,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
                            const auto& value = values.back();
                            if (!value.IsNull() && value.Truthy())
                              rows.push_back(static_cast<uint32_t>(lane));
+                           return Status::kSuccess;
                          });
   if (!status.ok()) {
     rows.clear();
@@ -4913,6 +4927,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   RETURN_IF_FAIL(InterpretStageRows(*this, input, arena ? &*arena : nullptr,
                                     [&](size_t, std::span<const Value> values) {
                                       col.Append(values.back());
+                                      return Status::kSuccess;
                                     }));
   return col;
 }
@@ -5660,6 +5675,7 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
             if (auto* root = std::get_if<SharedCompiledProject::Root>(
                     &compiled_->outputs[i]))
               cols[i].Append(values[root->id]);
+          return Status::kSuccess;
         }));
   }
   if (owned) {

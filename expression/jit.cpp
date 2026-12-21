@@ -3342,10 +3342,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
   const bool reuse = ((filter && filter->NeedsArena()) ||
                       std::ranges::any_of(
                           programs, [](auto* p) { return p->NeedsArena(); })) &&
-                     std::ranges::none_of(programs, [](auto* p) {
-                       return p->code.back().type == ValueType::kNumeric ||
-                              LambScalar::SliceInput(p->code.back().type);
-                     });
+                     std::ranges::none_of(
+                         programs, [](auto* p) { return p->BorrowsOutput(); });
   auto emit_loop = [&](Val* optional_rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
       Val* physical = PhysicalRow(optional_rows, lane);
