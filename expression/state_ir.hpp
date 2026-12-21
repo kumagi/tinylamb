@@ -58,5 +58,22 @@ struct LowProbe {
   Layout layout;
   size_t width;
 };
+
+// K4 AggStateLayout design note (atomic flip deferred to d-wire-retire so
+// JitGroupAggSlot stays ABI-compatible with OocGroupAggSink until then):
+//   - Replace the fixed 24B JitGroupAggSlot + separate 1B/slot `metas` array
+//     with a packed per-group record described by an AggStateLayout:
+//       * Header: ceil(num_aggs / 64) uint64_t `non_empty` bitmask (eliminates
+//         per-row `tags` byte writes for static-type aggregates) plus optional
+//         `exact_promoted` bitmask for lazy DOUBLE -> ExactF64Sum promotion.
+//       * Per-aggregate aligned payload slots `{offset, size, align}`:
+//         - COUNT / COUNT(*): 8B uint64_t (no empty bit needed).
+//         - MIN/MAX(INT64/DOUBLE): 8B value (initialized to type identity or
+//           guarded by `non_empty` bit).
+//         - SUM(INT64): 16B Int128 (or 8B int64_t when proven overflow-free).
+//         - SUM/AVG(DOUBLE): 8B inline double or ExactF64Sum* when promoted.
+//   - Spill/restore and Combine() must serialize/deserialize both compact
+//     AggStateLayout records and demoted generic states identically (keeping
+//     SpillMergesSharedAndDemotedPartialLayouts invariant intact).
 }  // namespace tinylamb
 #endif

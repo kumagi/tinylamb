@@ -1292,5 +1292,93 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
   EXPECT_TRUE(m_ci->zero_on_false);
 }
 
+TEST(StageOptTest, S1ThroughS5SchedulingHeuristicsAndSoundness) {
+  // S1: pure commutable AND reorders cheap high-stop-prob conjunct first and
+  // forces P(stop) == 0 to the tail.
+  const LambScalar pure_and{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},  // 0: heavy slice
+       {Kind::kInput, 1},                       // 1: cheap int
+       {Kind::kImm, 0},                         // 2
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kLength,
+        1},                                      // 3: LENGTH(s)
+       {Kind::kBinary, 3, 2, Op::kGreaterThan},  // 4: heavy conjunct (0)
+       {Kind::kBinary, 1, 2, Op::kEquals},       // 5: cheap conjunct (1)
+       {Kind::kBinary, 1, 2, Op::kGreaterThan},  // 6: zero-stop conjunct (2)
+       {Kind::kBinary, 4, 5, Op::kAnd},          // 7
+       {Kind::kBinary, 7, 6, Op::kAnd}},         // 8
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(pure_and.Valid());
+  const Estimate<double> probs[] = {
+      Estimate<double>(0.5),
+      Estimate<double>(0.9),
+      Estimate<double>(0.0),
+  };
+  const auto order = PlanConjunctOrder(pure_and, 8, probs);
+  ASSERT_EQ(order.size(), 3U);
+  EXPECT_EQ(order[0], 5U);
+  EXPECT_EQ(order[1], 4U);
+  EXPECT_EQ(order[2], 6U);
+
+  // S1 refuses to split or reorder throwing conjuncts.
+  const LambScalar err_and{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 1, Op::kModulo},
+       {Kind::kBinary, 3, 2, Op::kEquals},
+       {Kind::kBinary, 1, 2, Op::kEquals},
+       {Kind::kBinary, 4, 5, Op::kAnd}},
+      {},
+      {},
+      {},
+      {0},
+  };
+  ASSERT_TRUE(err_and.Valid());
+  const auto kept = PlanConjunctOrder(err_and, 6, probs);
+  ASSERT_EQ(kept.size(), 1U);
+  EXPECT_EQ(kept[0], 6U);
+
+  // S2: splits cheap fixed-width predicates from heavy/slice predicates.
+  const auto analysis = AnalyzeLambScalar(pure_and);
+  const auto clusters = PlanPredicateClusters(pure_and, analysis);
+  EXPECT_EQ(clusters.cheap_simd_ids.size(), 2U);
+  EXPECT_EQ(clusters.gated_heavy_ids.size(), 1U);
+  EXPECT_TRUE(clusters.emit_empty_mask_check);
+
+  // S3: u16 row list only for tile_rows <= 65536.
+  EXPECT_EQ(ChooseMaskRepr(1024, 0.0, false), MaskRepr::kEmpty);
+  EXPECT_EQ(ChooseMaskRepr(1024, 1.0, false), MaskRepr::kAll);
+  EXPECT_EQ(ChooseMaskRepr(1024, 0.5, false, true), MaskRepr::kRunWeighted);
+  EXPECT_EQ(ChooseMaskRepr(1024, 0.5, true), MaskRepr::kRange);
+  EXPECT_EQ(ChooseMaskRepr(65536, 0.01, false), MaskRepr::kRowListU16);
+  EXPECT_EQ(ChooseMaskRepr(65537, 0.01, false), MaskRepr::kRowListU32);
+  EXPECT_EQ(ChooseMaskRepr(1024, 0.25, false), MaskRepr::kBitmask);
+
+  // S4: branching strategy.
+  EXPECT_EQ(ChooseBranchStrategy(true, true, 0.5),
+            BranchStrategy::kActiveMaskSplit);
+  EXPECT_EQ(ChooseBranchStrategy(false, true, 0.01),
+            BranchStrategy::kSparseRowList);
+  EXPECT_EQ(ChooseBranchStrategy(false, true, 0.5),
+            BranchStrategy::kTrapFreeSelect);
+  EXPECT_EQ(ChooseBranchStrategy(false, false, 0.5),
+            BranchStrategy::kMaskedBranch);
+
+  // S5: gather strictly limited to initialized in-bounds Flat columns.
+  EXPECT_EQ(ChooseLoadStrategy(false, 8, 0.05), LoadStrategy::kScalarIndexed);
+  EXPECT_EQ(ChooseLoadStrategy(true, 8, 0.5), LoadStrategy::kContiguousBulk);
+  EXPECT_EQ(ChooseLoadStrategy(true, 8, 0.1), LoadStrategy::kGather);
+}
+
 }  // namespace
 }  // namespace tinylamb

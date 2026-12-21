@@ -2103,4 +2103,174 @@ std::vector<FusionSpan> PlanMaximalFusion(
   return spans;
 }
 
+namespace {
+
+[[nodiscard]] bool IsPureCommutableSubtree(const LambScalar& program,
+                                           std::span<const InstMeta> meta,
+                                           uint32_t id, uint32_t root_mask) {
+  if (id >= program.code.size() || program.MaskOf(id) != root_mask)
+    return false;
+  if (meta[id].MayError() || meta[id].HasFatal()) return false;
+  bool ok = true;
+  program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
+    if (ok && !IsPureCommutableSubtree(program, meta, child, root_mask))
+      ok = false;
+  });
+  return ok;
+}
+
+[[nodiscard]] double EstimateConjunctCost(const LambScalar& program,
+                                          uint32_t id) {
+  const Inst& inst = program.code[id];
+  if (inst.kind == Kind::kInput) {
+    return LambScalar::SliceInput(inst.type) || inst.type == ValueType::kNumeric
+               ? 8.0
+               : 1.0;
+  }
+  double cost = 1.0;
+  if (inst.kind == Kind::kCallBuiltin) {
+    cost = program.IsInlineBuiltin(id) ? 3.0 : 25.0;
+  } else if (inst.kind == Kind::kInSet || inst.type == ValueType::kNumeric ||
+             (inst.kind == Kind::kBinary &&
+              LambScalar::SliceInput(program.code[inst.lhs].type))) {
+    cost = 16.0;
+  }
+  program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
+    cost += EstimateConjunctCost(program, child);
+  });
+  return cost;
+}
+
+void CollectAndConjuncts(const LambScalar& program,
+                         std::span<const InstMeta> meta, uint32_t id,
+                         uint32_t root_mask, std::vector<uint32_t>& out) {
+  const Inst& inst = program.code[id];
+  if (inst.kind == Kind::kBinary && inst.op == BinaryOperation::kAnd &&
+      program.MaskOf(id) == root_mask &&
+      IsPureCommutableSubtree(program, meta, id, root_mask)) {
+    CollectAndConjuncts(program, meta, inst.lhs, root_mask, out);
+    CollectAndConjuncts(program, meta, inst.rhs, root_mask, out);
+    return;
+  }
+  out.push_back(id);
+}
+
+[[nodiscard]] bool IsCheapFixedPredicate(const LambScalar& program,
+                                         const StageOptResult& analysis,
+                                         uint32_t id) {
+  const Inst& inst = program.code[id];
+  if (id >= analysis.facts.size() ||
+      analysis.facts[id].error_state != ErrorState::kNever)
+    return false;
+  if (inst.kind == Kind::kCallBuiltin || inst.kind == Kind::kInSet ||
+      inst.type == ValueType::kNumeric)
+    return false;
+  if (inst.kind == Kind::kBinary &&
+      (LambScalar::SliceInput(program.code[inst.lhs].type) ||
+       program.code[inst.lhs].type == ValueType::kNumeric ||
+       program.code[inst.rhs].type == ValueType::kNumeric))
+    return false;
+  bool ok = true;
+  program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
+    if (ok && !IsCheapFixedPredicate(program, analysis, child)) ok = false;
+  });
+  return ok;
+}
+
+}  // namespace
+
+std::vector<uint32_t> PlanConjunctOrder(
+    const LambScalar& program, uint32_t root_and_id,
+    std::span<const Estimate<double>> stop_probs) {
+  if (!program.Valid() || root_and_id >= program.code.size()) return {};
+  const auto meta = program.Analyze();
+  const uint32_t root_mask = program.MaskOf(root_and_id);
+  std::vector<uint32_t> leaves;
+  CollectAndConjuncts(program, meta, root_and_id, root_mask, leaves);
+  if (leaves.size() <= 1) return leaves;
+  // Reorder only when every conjunct is pure and G4-commutable.
+  for (const uint32_t id : leaves) {
+    if (!IsPureCommutableSubtree(program, meta, id, root_mask)) return leaves;
+  }
+  struct Scored {
+    uint32_t id{};
+    double key{};
+    size_t orig{};
+  };
+  std::vector<Scored> scored;
+  scored.reserve(leaves.size());
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    const double cost = EstimateConjunctCost(program, leaves[i]);
+    const double p =
+        (i < stop_probs.size() && std::isfinite(stop_probs[i].value))
+            ? std::clamp(stop_probs[i].value, 0.0, 1.0)
+            : 0.5;
+    // P(stop) == 0 is forced to the tail (infinite cost-per-stop ratio).
+    const double key =
+        p <= 0.0 ? std::numeric_limits<double>::infinity() : (cost / p);
+    scored.push_back(Scored{leaves[i], key, i});
+  }
+  std::stable_sort(scored.begin(), scored.end(),
+                   [](const Scored& a, const Scored& b) {
+                     if (a.key != b.key) return a.key < b.key;
+                     return a.orig < b.orig;
+                   });
+  std::vector<uint32_t> ordered;
+  ordered.reserve(scored.size());
+  for (const Scored& s : scored) ordered.push_back(s.id);
+  return ordered;
+}
+
+PredicateClusterPlan PlanPredicateClusters(const LambScalar& program,
+                                           const StageOptResult& analysis) {
+  PredicateClusterPlan plan;
+  if (!program.Valid() || !program.outputs.empty()) return plan;
+  const auto meta = program.Analyze();
+  const auto root = static_cast<uint32_t>(program.code.size() - 1);
+  std::vector<uint32_t> leaves;
+  CollectAndConjuncts(program, meta, root, program.MaskOf(root), leaves);
+  for (const uint32_t id : leaves) {
+    if (IsCheapFixedPredicate(program, analysis, id)) {
+      plan.cheap_simd_ids.push_back(id);
+    } else {
+      plan.gated_heavy_ids.push_back(id);
+    }
+  }
+  plan.emit_empty_mask_check =
+      !plan.cheap_simd_ids.empty() && !plan.gated_heavy_ids.empty();
+  return plan;
+}
+
+MaskRepr ChooseMaskRepr(uint32_t tile_rows, double selectivity,
+                        bool contiguous_run, bool weighted) noexcept {
+  if (selectivity <= 0.0) return MaskRepr::kEmpty;
+  if (selectivity >= 1.0) return MaskRepr::kAll;
+  if (weighted) return MaskRepr::kRunWeighted;
+  if (contiguous_run) return MaskRepr::kRange;
+  if (selectivity < 0.05) {
+    return tile_rows <= 65536U ? MaskRepr::kRowListU16 : MaskRepr::kRowListU32;
+  }
+  return MaskRepr::kBitmask;
+}
+
+BranchStrategy ChooseBranchStrategy(bool has_volatile_or_corr,
+                                    bool pure_and_light,
+                                    double active_density) noexcept {
+  if (has_volatile_or_corr) return BranchStrategy::kActiveMaskSplit;
+  if (active_density < 0.05) return BranchStrategy::kSparseRowList;
+  if (pure_and_light) return BranchStrategy::kTrapFreeSelect;
+  return BranchStrategy::kMaskedBranch;
+}
+
+LoadStrategy ChooseLoadStrategy(bool is_flat_initialized_inbounds,
+                                uint32_t elem_bytes,
+                                double active_density) noexcept {
+  if (!is_flat_initialized_inbounds) return LoadStrategy::kScalarIndexed;
+  const double elems_per_line = static_cast<double>(
+      std::max<uint32_t>(1U, 64U / std::max(1U, elem_bytes)));
+  return (active_density * elems_per_line >= 1.5)
+             ? LoadStrategy::kContiguousBulk
+             : LoadStrategy::kGather;
+}
+
 }  // namespace tinylamb

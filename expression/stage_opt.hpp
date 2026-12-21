@@ -341,6 +341,61 @@ struct FusionSpan {
 [[nodiscard]] std::vector<FusionSpan> PlanMaximalFusion(
     std::span<const FusionNodeDesc> nodes);
 
+// S1: orders pure, error-free, G4-commutable AND conjuncts ascending by
+// `(eval_cost + unread_col_decode_cost) / P(stop)` (`P(stop) == 0` last).
+// Stops flattening at any throwing, fatal, or masked conjunct so SQL error
+// order is preserved verbatim.
+[[nodiscard]] std::vector<uint32_t> PlanConjunctOrder(
+    const LambScalar& program, uint32_t root_and_id,
+    std::span<const Estimate<double>> stop_probs = {});
+
+// S2: splits a predicate DAG's leaf conjuncts into cheap pure fixed-width
+// SIMD-clusterable predicates and gated heavy/wide/builtin predicates.
+struct PredicateClusterPlan {
+  std::vector<uint32_t> cheap_simd_ids;
+  std::vector<uint32_t> gated_heavy_ids;
+  bool emit_empty_mask_check{false};
+};
+[[nodiscard]] PredicateClusterPlan PlanPredicateClusters(
+    const LambScalar& program, const StageOptResult& analysis);
+
+// S3: per-boundary active-row representation (`kRowListU16` iff
+// `tile_rows <= 65536`).
+enum class MaskRepr : uint8_t {
+  kEmpty = 0,
+  kAll = 1,
+  kRange = 2,
+  kBitmask = 3,
+  kRowListU16 = 4,
+  kRowListU32 = 5,
+  kRunWeighted = 6,
+};
+[[nodiscard]] MaskRepr ChooseMaskRepr(uint32_t tile_rows, double selectivity,
+                                      bool contiguous_run,
+                                      bool weighted = false) noexcept;
+
+// S4: branching strategy for conditional arms.
+enum class BranchStrategy : uint8_t {
+  kTrapFreeSelect = 0,
+  kMaskedBranch = 1,
+  kSparseRowList = 2,
+  kActiveMaskSplit = 3,
+};
+[[nodiscard]] BranchStrategy ChooseBranchStrategy(
+    bool has_volatile_or_corr, bool pure_and_light,
+    double active_density) noexcept;
+
+// S5: memory load strategy (contiguous bulk vs gather strictly restricted to
+// initialized, in-bounds Flat columns — never speculate past valid bounds).
+enum class LoadStrategy : uint8_t {
+  kContiguousBulk = 0,
+  kGather = 1,
+  kScalarIndexed = 2,
+};
+[[nodiscard]] LoadStrategy ChooseLoadStrategy(bool is_flat_initialized_inbounds,
+                                              uint32_t elem_bytes,
+                                              double active_density) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_STAGE_OPT_HPP
