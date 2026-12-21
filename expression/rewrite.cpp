@@ -570,6 +570,9 @@ bool Same(const E& l, const E& r) {
            CVal(l).Collation() == CVal(r).Collation()));
 }
 bool HasParam(const E& e) { return ContainsParameterSlot(e); }
+bool IsParamLeaf(const E& e) {
+  return HasType(e, TT::kConstantValue) && HasParam(e);
+}
 bool IsConst(const E& e) {
   return HasType(e, TT::kConstantValue) && !HasParam(e);
 }
@@ -2990,8 +2993,7 @@ E R_CanonBool(const E& expr) {
     return {};
   }
   const auto [sp, cp] = MatchPair(
-      bin.Left(), bin.Right(),
-      [](const E&, const E& x) { return HasType(x, TT::kConstantValue); });
+      bin.Left(), bin.Right(), [](const E&, const E& x) { return IsConst(x); });
   if (sp == nullptr) {
     return {};
   }
@@ -3086,7 +3088,11 @@ E Re(const EB& b, bool isub, bool osub) {
 }
 E R_Idemp(const EB& b) {
   const E& x = b.at("x");
-  return (NonBool(x) || !SafeDup(x)) ? E{} : x;
+  // Same() matches ParameterSlot by Index(); collapsing 2 -> 1 evaluations of a
+  // pure boolean-typed parameterized subtree preserves 3VL and any error.
+  return (NonBool(x) || !(SafeDup(x) || (HasParam(x) && IsPureScalarExpr(x))))
+             ? E{}
+             : x;
 }
 E R_Absorb(const EB& b) {
   const E& x = b.at("x");
@@ -3096,7 +3102,9 @@ E R_Absorb(const EB& b) {
 }
 E R_CanonCmp(const E& e, const EB& b) {
   const BO op = AsBin(e).Op();
-  return (IsComparison(op) && IsConst(BL(b)) && !IsConst(BR(b)))
+  const bool l_lit = IsConst(BL(b)) || IsParamLeaf(BL(b));
+  const bool r_lit = IsConst(BR(b)) || IsParamLeaf(BR(b));
+  return (IsComparison(op) && l_lit && !r_lit)
              ? Bin(BR(b), FlipComparison(op), BL(b))
              : E{};
 }
@@ -3140,7 +3148,7 @@ E ColCast(const E& e) {
   if (!ch) {
     return {};
   }
-  if (Widen && HasType(ch, TT::kConstantValue)) {
+  if (Widen && IsConst(ch)) {
     SOV f = Eval0(e);
     return (f.HasValue() && !f.Value().IsNull()) ? Lit(f.MoveValue()) : E{};
   }
@@ -3233,21 +3241,24 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     ExpressionRuleSet built;
     using Rw = ExpressionRule::Rewrite;
     const auto add = [&](const char* n, ExpressionPattern p, Rw fn,
-                         bool root = false, bool pred_only = false) {
-      built.Add(
-          ExpressionRule(n, std::move(p), std::move(fn), root, pred_only));
+                         bool root = false, bool pred_only = false,
+                         bool allows_param = false) {
+      built.Add(ExpressionRule(n, std::move(p), std::move(fn), root, pred_only,
+                               allows_param));
     };
     const auto a1 = [&](const char* n, ExpressionPattern p, E (*fn)(const E&),
-                        bool root = false, bool pred_only = false) {
+                        bool root = false, bool pred_only = false,
+                        bool allows_param = false) {
       add(
           n, std::move(p), [fn](const E& e, const EB&) { return fn(e); }, root,
-          pred_only);
+          pred_only, allows_param);
     };
     const auto ab_f = [&](const char* n, ExpressionPattern p,
-                          E (*fn)(const EB&), bool pred_only = false) {
+                          E (*fn)(const EB&), bool pred_only = false,
+                          bool allows_param = false) {
       add(
           n, std::move(p), [fn](const E&, const EB& b) { return fn(b); }, false,
-          pred_only);
+          pred_only, allows_param);
     };
     const auto ab = [&](const char* c = "") {
       return AnyBinary(Any("left"), Any("right"), c);
@@ -3307,20 +3318,24 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         bops_lr({BO::kEquals, BO::kNotEquals, BO::kLessThan,
                  BO::kLessThanEquals, BO::kGreaterThan,
                  BO::kGreaterThanEquals}),
-        R_CanonCmp);
-    add("boolean_identity", bops_lr({BO::kAnd, BO::kOr}), R_BoolId, false,
+        R_CanonCmp, false, false, true);
+    add("boolean_identity", bops_lr({BO::kAnd, BO::kOr}), R_BoolId, false, true,
         true);
-    ab_f("double_negation", u2(UO::kNot), R_DblNot, true);
-    ab_f("de_morgan", n_(ab("binary")), R_DeMorgan, true);
+    ab_f("double_negation", u2(UO::kNot), R_DblNot, true, true);
+    ab_f("de_morgan", n_(ab("binary")), R_DeMorgan, true, true);
     a1("simplify_case", Is(TT::kCaseExp), R_SimpCase);
-    ab_f("not_comparison", n_(ab("binary")), R_NotCmp);
-    ab_f("not_like", n_(lr(BO::kLike)), NotBin<BO::kNotLike>);
-    ab_f("not_not_like", n_(lr(BO::kNotLike)), NotBin<BO::kLike>);
-    ab_f("not_is_null", n_(un(UO::kIsNull)), NotUn<UO::kIsNotNull>);
-    ab_f("not_is_not_null", n_(un(UO::kIsNotNull)), NotUn<UO::kIsNull>);
+    ab_f("not_comparison", n_(ab("binary")), R_NotCmp, false, true);
+    ab_f("not_like", n_(lr(BO::kLike)), NotBin<BO::kNotLike>, false, true);
+    ab_f("not_not_like", n_(lr(BO::kNotLike)), NotBin<BO::kLike>, false, true);
+    ab_f("not_is_null", n_(un(UO::kIsNull)), NotUn<UO::kIsNotNull>, false,
+         true);
+    ab_f("not_is_not_null", n_(un(UO::kIsNotNull)), NotUn<UO::kIsNull>, false,
+         true);
     ab_f("xor_boolean_identity", lr(BO::kXor), R_XorId, true);
-    ab_f("and_idempotent", Binary(BO::kAnd, Any("x"), Any("x")), R_Idemp, true);
-    ab_f("or_idempotent", Binary(BO::kOr, Any("x"), Any("x")), R_Idemp, true);
+    ab_f("and_idempotent", Binary(BO::kAnd, Any("x"), Any("x")), R_Idemp, true,
+         true);
+    ab_f("or_idempotent", Binary(BO::kOr, Any("x"), Any("x")), R_Idemp, true,
+         true);
     absorb("absorption_and", BO::kAnd, BO::kOr, false);
     absorb("absorption_and_reversed", BO::kAnd, BO::kOr, true);
     absorb("absorption_or", BO::kOr, BO::kAnd, false);
@@ -3528,9 +3543,10 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
     return err;
   }
   E current = std::move(*mapped);
-  if (AnyKid(current, [](const E& ch) { return !ch; }) || HasParam(current)) {
+  if (AnyKid(current, [](const E& ch) { return !ch; })) {
     return current;
   }
+  const bool has_param = HasParam(current);
   const auto& rules_vec = rules_->Rules();
   for (const size_t idx : rules_->CandidateIndices(current)) {
     const ExpressionRule& rule = rules_vec[idx];
@@ -3538,6 +3554,9 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
       continue;
     }
     if (rule.predicate_only() && context != RewriteContext::kPredicate) {
+      continue;
+    }
+    if (has_param && !rule.allows_param()) {
       continue;
     }
     if (E replacement = rule.Apply(current)) {

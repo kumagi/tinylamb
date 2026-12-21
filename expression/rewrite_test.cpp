@@ -5350,4 +5350,129 @@ TEST(ExpressionRewriteTest, RewriteContextPolarityTracking) {
   }
 }
 
+TEST(ExpressionRewriteTest, StructuralRulesAllowParameterSlotsSafely) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const auto p0 = std::make_shared<ParameterSlot>(0, Value(int64_t{1}));
+  const auto p1 = std::make_shared<ParameterSlot>(1, Value(int64_t{1}));
+  const auto ps = std::make_shared<ParameterSlot>(2, Value("abc"));
+  const Expression x = ColumnValueExp("x");
+  const Expression y = ColumnValueExp("y");
+  const Expression x_eq_p0 =
+      BinaryExpressionExp(x, BinaryOperation::kEquals, p0);
+  const Expression x_eq_p1 =
+      BinaryExpressionExp(x, BinaryOperation::kEquals, p1);
+  const Expression y_eq_p1 =
+      BinaryExpressionExp(y, BinaryOperation::kEquals, p1);
+
+  // ?0 < x -> x > ?0; ?0 < ?1 and 1 < ?0 stay unchanged.
+  const Expression flipped =
+      rw.Rewrite(BinaryExpressionExp(p0, BinaryOperation::kLessThan, x));
+  ASSERT_EQ(flipped->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(flipped->AsBinaryExpression().Op(), BinaryOperation::kGreaterThan);
+  EXPECT_EQ(flipped->AsBinaryExpression().Right().get(), p0.get());
+  const Expression p_lt_p =
+      BinaryExpressionExp(p0, BinaryOperation::kLessThan, p1);
+  EXPECT_EQ(rw.Rewrite(p_lt_p).get(), p_lt_p.get());
+  const Expression c_lt_p = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{1})), BinaryOperation::kLessThan, p0);
+  EXPECT_EQ(rw.Rewrite(c_lt_p).get(), c_lt_p.get());
+
+  // TRUE AND (x = ?0) -> x = ?0; FALSE AND (x = ?0) -> FALSE;
+  // (x = ?0) AND FALSE kept (may throw on mismatched bound type);
+  // ?0 AND TRUE kept (never treat ParameterSlot as boolean/constant).
+  const Expression t_and =
+      rw.Rewrite(BinaryExpressionExp(ConstantValueExp(Value(true)),
+                                     BinaryOperation::kAnd, x_eq_p0),
+                 RewriteContext::kPredicate);
+  EXPECT_EQ(t_and.get(), x_eq_p0.get());
+  const Expression f_and =
+      rw.Rewrite(BinaryExpressionExp(ConstantValueExp(Value(false)),
+                                     BinaryOperation::kAnd, x_eq_p0),
+                 RewriteContext::kPredicate);
+  ASSERT_EQ(f_and->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(f_and->AsConstantValue().GetValue(), Value(false));
+  const Expression p_and_f = BinaryExpressionExp(
+      x_eq_p0, BinaryOperation::kAnd, ConstantValueExp(Value(false)));
+  EXPECT_EQ(rw.Rewrite(p_and_f, RewriteContext::kPredicate)->Type(),
+            TypeTag::kBinaryExp);
+  const Expression raw_p_and_t = BinaryExpressionExp(
+      p0, BinaryOperation::kAnd, ConstantValueExp(Value(true)));
+  EXPECT_EQ(rw.Rewrite(raw_p_and_t, RewriteContext::kPredicate).get(),
+            raw_p_and_t.get());
+
+  // NOT NOT (x < ?0) -> x < ?0 (double_negation); NOT NOT (x = ?0) -> x = ?0;
+  // NOT NOT ?0 kept.
+  const Expression x_lt_p0 =
+      BinaryExpressionExp(x, BinaryOperation::kLessThan, p0);
+  EXPECT_EQ(rw.Rewrite(UnaryExpressionExp(
+                           UnaryExpressionExp(x_lt_p0, UnaryOperation::kNot),
+                           UnaryOperation::kNot),
+                       RewriteContext::kPredicate)
+                .get(),
+            x_lt_p0.get());
+  const Expression nn_eq = rw.Rewrite(
+      UnaryExpressionExp(UnaryExpressionExp(x_eq_p0, UnaryOperation::kNot),
+                         UnaryOperation::kNot),
+      RewriteContext::kPredicate);
+  ASSERT_EQ(nn_eq->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(nn_eq->AsBinaryExpression().Op(), BinaryOperation::kEquals);
+  EXPECT_EQ(nn_eq->AsBinaryExpression().Right().get(), p0.get());
+  const Expression nn_p0 = UnaryExpressionExp(
+      UnaryExpressionExp(p0, UnaryOperation::kNot), UnaryOperation::kNot);
+  EXPECT_EQ(rw.Rewrite(nn_p0, RewriteContext::kPredicate).get(), nn_p0.get());
+
+  // De Morgan + NOT (=) -> !=; NOT (x < ?0) kept for NaN safety.
+  const Expression dm = rw.Rewrite(
+      UnaryExpressionExp(
+          BinaryExpressionExp(x_eq_p0, BinaryOperation::kAnd, y_eq_p1),
+          UnaryOperation::kNot),
+      RewriteContext::kPredicate);
+  ASSERT_EQ(dm->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(dm->AsBinaryExpression().Op(), BinaryOperation::kOr);
+  EXPECT_EQ(dm->AsBinaryExpression().Left()->AsBinaryExpression().Op(),
+            BinaryOperation::kNotEquals);
+  EXPECT_EQ(dm->AsBinaryExpression().Right()->AsBinaryExpression().Op(),
+            BinaryOperation::kNotEquals);
+  const Expression not_lt_p =
+      UnaryExpressionExp(BinaryExpressionExp(x, BinaryOperation::kLessThan, p0),
+                         UnaryOperation::kNot);
+  EXPECT_EQ(rw.Rewrite(not_lt_p, RewriteContext::kPredicate)->Type(),
+            TypeTag::kUnaryExp);
+
+  // NOT (s LIKE ?2) -> s NOT LIKE ?2; NOT (?0 IS NULL) -> ?0 IS NOT NULL.
+  const Expression not_like_p = rw.Rewrite(UnaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike, ps),
+      UnaryOperation::kNot));
+  ASSERT_EQ(not_like_p->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(not_like_p->AsBinaryExpression().Op(), BinaryOperation::kNotLike);
+  const Expression not_null_p = rw.Rewrite(UnaryExpressionExp(
+      UnaryExpressionExp(p0, UnaryOperation::kIsNull), UnaryOperation::kNot));
+  ASSERT_EQ(not_null_p->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(not_null_p->AsUnaryExpression().Op(), UnaryOperation::kIsNotNull);
+
+  // Idempotence matches same slot index only, never distinct slots with equal
+  // initial value.
+  const Expression same_slot =
+      rw.Rewrite(BinaryExpressionExp(x_eq_p0, BinaryOperation::kAnd, x_eq_p0),
+                 RewriteContext::kPredicate);
+  EXPECT_EQ(same_slot.get(), x_eq_p0.get());
+  const Expression diff_slot =
+      BinaryExpressionExp(x_eq_p0, BinaryOperation::kAnd, x_eq_p1);
+  EXPECT_EQ(rw.Rewrite(diff_slot, RewriteContext::kPredicate).get(),
+            diff_slot.get());
+
+  // Constant-dependent rules never fold or prune ParameterSlot.
+  const Expression in_param = BinaryExpressionExp(
+      InExpressionExp(x, {p0, ConstantValueExp(Value(int64_t{10}))}),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{5}))));
+  EXPECT_EQ(rw.Rewrite(in_param, RewriteContext::kPredicate).get(),
+            in_param.get());
+}
+
 }  // namespace tinylamb

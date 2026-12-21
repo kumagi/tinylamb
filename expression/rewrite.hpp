@@ -151,18 +151,23 @@ class ExpressionRule {
 
   // D6: root_only applies to the root conjunct set only (prevents divergence).
   // Phase 3B: predicate_only rules only fire in boolean filter context
-  // (WHERE/HAVING/ON), never in value/projection context.
+  // (WHERE/HAVING/ON/CASE WHEN/FILTER), never in value/projection context.
+  // allows_param opts strictly structural, value-independent rules into running
+  // on subtrees containing ParameterSlot (which is never treated as constant).
   ExpressionRule(std::string name, ExpressionPattern pattern, Rewrite rewrite,
-                 bool root_only, bool predicate_only = false)
+                 bool root_only, bool predicate_only = false,
+                 bool allows_param = false)
       : name_(std::move(name)),
         pattern_(std::move(pattern)),
         rewrite_(std::move(rewrite)),
         root_only_(root_only),
-        predicate_only_(predicate_only) {}
+        predicate_only_(predicate_only),
+        allows_param_(allows_param) {}
 
   [[nodiscard]] const std::string& Name() const { return name_; }
   [[nodiscard]] bool root_only() const { return root_only_; }
   [[nodiscard]] bool predicate_only() const { return predicate_only_; }
+  [[nodiscard]] bool allows_param() const { return allows_param_; }
   [[nodiscard]] std::optional<TypeTag> RootType() const noexcept {
     return pattern_.RootType();
   }
@@ -183,6 +188,7 @@ class ExpressionRule {
   Rewrite rewrite_;
   bool root_only_ = false;
   bool predicate_only_ = false;
+  bool allows_param_ = false;
 };
 
 class ExpressionRuleSet {
