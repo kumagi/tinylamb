@@ -5356,6 +5356,51 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(shared_scans, 2U) << mixed_plan;
   ASSERT_EQ(mixed_rows.size(), 1U);
   EXPECT_EQ(mixed_rows[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+
+  // 6. Nested WITH counts toward the 63-leaf guard (4-table CTE x 16 = 64).
+  std::string nested_guard_sql =
+      "WITH big AS ("
+      "  SELECT a.k AS k, a.v AS v FROM cm_t a "
+      "  JOIN cm_t b ON a.k = b.k "
+      "  JOIN cm_t d ON a.k = d.k "
+      "  JOIN cm_t e ON a.k = e.k"
+      ") SELECT sub.k FROM ("
+      "  WITH x AS ("
+      "    SELECT b1.k AS k FROM big b1";
+  for (int i = 2; i <= 16; ++i) {
+    nested_guard_sql += " JOIN big b" + std::to_string(i) + " ON b1.k = b" +
+                        std::to_string(i) + ".k";
+  }
+  nested_guard_sql += " WHERE b1.k = 1";
+  for (int i = 2; i <= 16; ++i) {
+    nested_guard_sql += " AND b" + std::to_string(i) + ".k = 1";
+  }
+  nested_guard_sql += "  ) SELECT k FROM x) sub";
+  const std::string nested_guard_plan = explain_of(nested_guard_sql);
+  const std::vector<Row> nested_guard_rows =
+      RunSql(engine_.get(), &ctx, nested_guard_sql);
+  EXPECT_NE(nested_guard_plan.find("SharedCteScan"), std::string::npos)
+      << nested_guard_plan;
+  ASSERT_EQ(nested_guard_rows.size(), 1U);
+  EXPECT_EQ(nested_guard_rows[0], Row({Value(int64_t{1})}));
+
+  // 7. LEFT JOIN null-padded IS NULL predicate does not credit fake base-table
+  // selectivity to inline a CTE keeping ~99% of rows.
+  RunSql(engine_.get(), &ctx, "CREATE TABLE cm_r (k INT64, v INT64 NOT NULL)");
+  RunSql(engine_.get(), &ctx, "INSERT INTO cm_r VALUES (1, 999)");
+  RunSql(engine_.get(), &ctx, "ANALYZE cm_r");
+  const std::string lj_sel_sql =
+      "WITH c AS ("
+      "  SELECT cm_t.k AS ak, cm_r.v AS bv "
+      "  FROM cm_t LEFT JOIN cm_r ON cm_t.k = cm_r.k"
+      ") SELECT COUNT(*) FROM c c1 JOIN c c2 ON c1.ak = c2.ak "
+      "WHERE c1.bv IS NULL AND c2.bv IS NULL";
+  const std::string lj_sel_plan = explain_of(lj_sel_sql);
+  const std::vector<Row> lj_sel_rows = RunSql(engine_.get(), &ctx, lj_sel_sql);
+  EXPECT_NE(lj_sel_plan.find("SharedCteScan"), std::string::npos)
+      << lj_sel_plan;
+  ASSERT_EQ(lj_sel_rows.size(), 1U);
+  EXPECT_EQ(lj_sel_rows[0], Row({Value(int64_t{99})}));
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 

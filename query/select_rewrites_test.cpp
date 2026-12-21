@@ -3368,6 +3368,103 @@ TEST_F(SelectRewritesTest,
   ASSERT_NE(lim_ord, nullptr);
   EXPECT_EQ(PushSharedCteRestrictions(lim_ord.get(), *ctx_), 0U);
   EXPECT_FALSE(lim_ord->WithQueries().at("c")->HasLimit());
+
+  // 9. Non-shadowing nested WITH inside derived source blocks pushdown,
+  // pruning, and limit pushdown.
+  auto nw_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x, pad FROM psh_a) "
+      "SELECT c1.id FROM c c1 "
+      "JOIN (WITH d AS (SELECT id, pad FROM c) SELECT id FROM d) sub "
+      "  ON c1.id = sub.id "
+      "JOIN c c2 ON c1.id = c2.id "
+      "WHERE c1.x = 1 AND c2.x = 2");
+  ASSERT_NE(nw_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(nw_stmt.get(), *ctx_), 0U);
+  EXPECT_EQ(nw_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+  EXPECT_EQ(nw_stmt->WithQueries().at("c")->SelectList().size(), 3U);
+
+  // 10. Grouped SetOp with non-shadowing clause subquery blocks pushdown.
+  auto gso_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x, pad FROM psh_a) "
+      "(SELECT c1.id FROM c c1 WHERE c1.x = 1 "
+      " UNION ALL "
+      " SELECT c2.id FROM c c2 WHERE c2.x = 2) "
+      "ORDER BY (SELECT MAX(c3.pad) FROM c c3)");
+  ASSERT_NE(gso_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(gso_stmt.get(), *ctx_), 0U);
+  EXPECT_EQ(gso_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+  EXPECT_EQ(gso_stmt->WithQueries().at("c")->SelectList().size(), 3U);
+
+  // 11. Parenthesized nested_sources RHS join blocks pushdown and pruning.
+  auto ns_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x, pad FROM psh_a) "
+      "SELECT c1.id FROM c c1 WHERE c1.x = 1 "
+      "UNION ALL "
+      "SELECT c2.id FROM c c2 WHERE c2.x = 2 "
+      "UNION ALL "
+      "SELECT b.id FROM psh_b b "
+      "JOIN (c c3 JOIN psh_b b2 ON c3.pad = b2.id) ON b.id = b2.id");
+  ASSERT_NE(ns_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(ns_stmt.get(), *ctx_), 0U);
+  EXPECT_EQ(ns_stmt->WithQueries().at("c")->WhereClause(), nullptr);
+  EXPECT_EQ(ns_stmt->WithQueries().at("c")->SelectList().size(), 3U);
+
+  // 12. try_push_max_limit rejects scalar COUNT(*), GROUP BY ALL, and
+  // SELECT-alias-shadowed ORDER BY.
+  const std::string cnt_lim_sql =
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "(SELECT COUNT(*) FROM c LIMIT 1) "
+      "UNION ALL "
+      "(SELECT COUNT(*) FROM c LIMIT 2)";
+  auto cnt_lim = ParseSelect(cnt_lim_sql);
+  ASSERT_NE(cnt_lim, nullptr);
+  size_t cnt_restricted = 0;
+  (void)PushSharedCteRestrictions(cnt_lim.get(), *ctx_, &cnt_restricted);
+  EXPECT_EQ(cnt_restricted, 0U);
+  EXPECT_FALSE(cnt_lim->WithQueries().at("c")->HasLimit());
+  const std::vector<Row> cnt_rows = exec(cnt_lim_sql);
+  ASSERT_EQ(cnt_rows.size(), 2U);
+  EXPECT_EQ(cnt_rows[0][0], Value(int64_t{5}));
+  EXPECT_EQ(cnt_rows[1][0], Value(int64_t{5}));
+
+  auto gba_lim = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psh_a) "
+      "(SELECT id, x FROM c GROUP BY ALL LIMIT 1) "
+      "UNION ALL "
+      "(SELECT id, x FROM c GROUP BY ALL LIMIT 2)");
+  ASSERT_NE(gba_lim, nullptr);
+  EXPECT_FALSE(gba_lim->WithQueries().at("c")->HasLimit());
+  (void)PushSharedCteRestrictions(gba_lim.get(), *ctx_);
+  EXPECT_FALSE(gba_lim->WithQueries().at("c")->HasLimit());
+
+  exec("CREATE TABLE psh_ord (id INT64, x INT64)");
+  exec("INSERT INTO psh_ord VALUES (1, 100), (2, 10)");
+  exec("ANALYZE psh_ord");
+  const std::string alias_ord_sql =
+      "WITH c AS (SELECT id, x FROM psh_ord ORDER BY id) "
+      "(SELECT x AS id FROM c ORDER BY id LIMIT 1) "
+      "UNION ALL "
+      "(SELECT x AS id FROM c ORDER BY id LIMIT 1)";
+  auto alias_ord = ParseSelect(alias_ord_sql);
+  ASSERT_NE(alias_ord, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(alias_ord.get(), *ctx_), 0U);
+  EXPECT_FALSE(alias_ord->WithQueries().at("c")->HasLimit());
+  const std::vector<Row> ord_rows = exec(alias_ord_sql);
+  ASSERT_EQ(ord_rows.size(), 2U);
+  EXPECT_EQ(ord_rows[0][0], Value(int64_t{10}));
+  EXPECT_EQ(ord_rows[1][0], Value(int64_t{10}));
+
+  // 13. try_prune_unused_columns rejects GROUP BY ALL.
+  exec("CREATE TABLE psh_gba (id INT64, x INT64)");
+  exec("INSERT INTO psh_gba VALUES (1, 10), (1, 20)");
+  const std::string gba_prune_sql =
+      "WITH c AS (SELECT id, x FROM psh_gba GROUP BY ALL) "
+      "SELECT COUNT(*) FROM c c1 JOIN c c2 ON c1.id = c2.id";
+  auto gba_prune = ParseSelect(gba_prune_sql);
+  ASSERT_NE(gba_prune, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(gba_prune.get(), *ctx_), 0U);
+  EXPECT_EQ(gba_prune->WithQueries().at("c")->SelectList().size(), 2U);
+  EXPECT_EQ(exec(gba_prune_sql), std::vector<Row>({Row({Value(int64_t{4})})}));
 }
 
 TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {

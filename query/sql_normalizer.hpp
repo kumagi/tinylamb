@@ -260,11 +260,18 @@ void VisitStatementClauses(const SelectStatement& s, ExprFn&& fn) {
 template <typename StmtFn>
 void ForEachDirectChildStatement(const SelectStatement& s, bool include_with,
                                  StmtFn&& fn) {
-  for (const SelectSource& src : s.Sources()) {
-    if (src.query) {
-      fn(*src.query);
+  auto visit_sources = [&](auto& self,
+                           const std::vector<SelectSource>& srcs) -> void {
+    for (const SelectSource& src : srcs) {
+      if (src.query) {
+        fn(*src.query);
+      }
+      if (!src.nested_sources.empty()) {
+        self(self, src.nested_sources);
+      }
     }
-  }
+  };
+  visit_sources(visit_sources, s.Sources());
   for (const auto& br : s.UnionAll()) {
     if (br) {
       fn(*br);

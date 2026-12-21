@@ -8194,6 +8194,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
         }
       }
+      for (const auto& [_, wb] : st.WithQueries()) {
+        if (wb) {
+          leaves += self(self, *wb);
+        }
+      }
       return leaves;
     };
 
@@ -8201,7 +8206,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       double output_rows{100.0};
       double base_compute_cost{100.0};
       double avg_row_bytes{64.0};
-      size_t leaves{1};
       bool has_stats{false};
     };
     unordered_map<string, CteStatsEst> cte_est;
@@ -8209,7 +8213,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     auto estimate_stmt_stats = [&](const auto& self,
                                    const SelStmt& st) -> CteStatsEst {
       CteStatsEst est;
-      est.leaves = count_stmt_leaves(count_stmt_leaves, st);
       if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
         double total_rows = 0.0;
         double total_cost = 0.0;
@@ -8558,14 +8561,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               if (st.WithQueries().contains(target_name)) {
                 return;
               }
-              for (const auto& [wn, wb] : st.WithQueries()) {
-                if (target_deps.contains(wn)) {
-                  local_shadowed.insert(wn);
+              unordered_set<string> nested_shadowed = local_shadowed;
+              for (const string& wn : st.WithQueryOrder()) {
+                const auto wit = st.WithQueries().find(wn);
+                if (wit == st.WithQueries().end() || !wit->second) {
+                  continue;
                 }
-                if (wb) {
-                  self(self, *wb, true, local_shadowed);
+                self(self, *wit->second, local_allow, nested_shadowed);
+                if (target_deps.contains(wn)) {
+                  nested_shadowed.insert(wn);
                 }
               }
+              local_shadowed = std::move(nested_shadowed);
             }
             const auto& srcs = st.Sources();
             for (size_t si = 0; si < srcs.size(); ++si) {
@@ -8670,7 +8677,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if (!site.preserved_for_where || !site.consumer ||
           !site.consumer->WhereClause() || HasSetOps(cte_body) ||
           cte_body.Distinct() || cte_body.HasDistinctOn() ||
-          cte_body.Sources().empty()) {
+          cte_body.HasLimit() || cte_body.Offset() > 0 || cte_body.Having() ||
+          cte_body.Qualify() || cte_body.Sources().empty()) {
         return 1.0;
       }
       struct MappedBaseCol {
@@ -8680,10 +8688,28 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         shared_ptr<TableStatistics> stats;
       };
       vector<pair<string, MappedBaseCol>> src_lookup;
-      for (const SelSrc& s : cte_body.Sources()) {
-        if (s.query || s.table.empty() || s.sample || s.unnest) {
+      const auto& bsrcs = cte_body.Sources();
+      vector<bool> null_padded(bsrcs.size(), false);
+      for (size_t si = 0; si < bsrcs.size(); ++si) {
+        const SelSrc& s = bsrcs[si];
+        if (s.query || s.table.empty() || s.sample || s.unnest ||
+            s.vector_search.has_value() || s.from_nested_join ||
+            !s.nested_sources.empty() || s.join_type == JT::kFull) {
           return 1.0;
         }
+        if (si > 0 && s.join_type == JT::kLeft) {
+          null_padded[si] = true;
+        } else if (s.join_type == JT::kRight) {
+          for (size_t sj = 0; sj < si; ++sj) {
+            null_padded[sj] = true;
+          }
+        }
+      }
+      for (size_t si = 0; si < bsrcs.size(); ++si) {
+        if (null_padded[si]) {
+          continue;
+        }
+        const SelSrc& s = bsrcs[si];
         auto tbl_or = ctx.GetTable(s.table);
         auto st_or = ctx.GetStats(s.table);
         if (!tbl_or.HasValue() || !tbl_or.Value() || !st_or.HasValue() ||
@@ -8698,6 +8724,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         return 1.0;
       }
       unordered_map<string, MappedBaseCol> out_to_base;
+      unordered_set<string> out_collisions;
       unordered_set<string> gkeys;
       if (!cte_body.GroupBy().empty()) {
         for (const Expr& g : cte_body.GroupBy()) {
@@ -8736,10 +8763,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         if (!unique || owner == nullptr) {
           continue;
         }
-        const string out_name = ne.name.empty() ? cn.name : ne.name;
+        const string out_key =
+            AsciiToLower(ne.name.empty() ? cn.name : ne.name);
+        if (out_collisions.contains(out_key)) {
+          continue;
+        }
+        if (out_to_base.contains(out_key)) {
+          out_to_base.erase(out_key);
+          out_collisions.insert(out_key);
+          continue;
+        }
         MappedBaseCol mapped = *owner;
         mapped.col = cn.name;
-        out_to_base[AsciiToLower(out_name)] = std::move(mapped);
+        out_to_base[out_key] = std::move(mapped);
       }
       if (out_to_base.empty()) {
         return 1.0;

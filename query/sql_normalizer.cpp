@@ -2502,6 +2502,33 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
 
   auto collect_all_sites = [&](const Str& name, vector<CteRefSite>* sites_out,
                                bool* ok_out) {
+    auto nested_sources_ref_cte = [&](auto& self, const vector<Src>& srcs,
+                                      bool* found_direct) -> bool {
+      for (const auto& ns : srcs) {
+        if (!ns.query && ns.table == name) {
+          *found_direct = true;
+          return true;
+        }
+        if (ns.query && CountNestedCteRefs(*ns.query, name, true, true) > 0) {
+          return true;
+        }
+        bool expr_ref = false;
+        VisitExpressionQueryNodes(ns.join_condition, [&](const Stmt* q) {
+          if (q != nullptr && CountNestedCteRefs(*q, name, true, true) > 0) {
+            expr_ref = true;
+          }
+        });
+        VisitExpressionQueryNodes(ns.unnest, [&](const Stmt* q) {
+          if (q != nullptr && CountNestedCteRefs(*q, name, true, true) > 0) {
+            expr_ref = true;
+          }
+        });
+        if (expr_ref || self(self, ns.nested_sources, found_direct)) {
+          return true;
+        }
+      }
+      return false;
+    };
     auto visit_stmt = [&](auto& self, const Stmt& st, bool is_root_consumer,
                           bool in_subquery) -> void {
       if (!*ok_out) {
@@ -2509,6 +2536,14 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       }
       if (!is_root_consumer && st.WithQueries().contains(name)) {
         return;
+      }
+      if (!is_root_consumer) {
+        for (const auto& [wn, wb] : st.WithQueries()) {
+          (void)wn;
+          if (wb && !wb->WithQueries().contains(name)) {
+            self(self, *wb, true, true);
+          }
+        }
       }
       if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
         if (tree->first) {
@@ -2519,11 +2554,29 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
             self(self, *br, false, in_subquery);
           }
         }
+        ForEachClauseExpr(st, [&](const Expr& e) {
+          if (!*ok_out) {
+            return;
+          }
+          VisitExpressionQueryNodes(e, [&](const Stmt* q) {
+            if (q != nullptr) {
+              self(self, *q, false, true);
+            }
+          });
+        });
         return;
       }
       const auto& csrcs = st.Sources();
       for (size_t si = 0; si < csrcs.size(); ++si) {
         const auto& s = csrcs[si];
+        if (!s.nested_sources.empty()) {
+          bool ignored_direct = false;
+          if (nested_sources_ref_cte(nested_sources_ref_cte, s.nested_sources,
+                                     &ignored_direct)) {
+            *ok_out = false;
+            return;
+          }
+        }
         if (s.query) {
           if (s.unnest || s.is_lateral || s.sample || s.from_nested_join) {
             if (CountNestedCteRefs(*s.query, name, true, true) > 0) {
@@ -2607,7 +2660,8 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
                                       const vector<CteRefSite>& sites) -> bool {
     if (!body.WithQueries().empty() || IsSetOp(body) || body.Distinct() ||
         !body.DistinctOn().empty() || HasStar(body) ||
-        !body.OrderBy().empty() || body.Qualify() ||
+        !body.OrderBy().empty() || body.Qualify() || body.IsGroupByAll() ||
+        body.IsGroupAll() || !body.GroupByOrdinals().empty() ||
         body.SelectList().size() <= 1 || body.Sources().empty()) {
       return false;
     }
@@ -2687,8 +2741,65 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       if (!is_root && st.WithQueries().contains(name)) {
         return;
       }
+      if (!is_root) {
+        for (const auto& [wn, wb] : st.WithQueries()) {
+          (void)wn;
+          if (wb && !wb->WithQueries().contains(name)) {
+            self(self, *wb, true, {});
+          }
+        }
+      }
+      auto nested_mentions_cte = [&](auto& nself,
+                                     const vector<Src>& nsrcs) -> bool {
+        for (const auto& ns : nsrcs) {
+          if (!ns.query && ns.table == name) {
+            return true;
+          }
+          if (ns.query && CountNestedCteRefs(*ns.query, name, true, true) > 0) {
+            return true;
+          }
+          bool expr_ref = false;
+          VisitExpressionQueryNodes(ns.join_condition, [&](const Stmt* q) {
+            if (q != nullptr && CountNestedCteRefs(*q, name, true, true) > 0) {
+              expr_ref = true;
+            }
+          });
+          VisitExpressionQueryNodes(ns.unnest, [&](const Stmt* q) {
+            if (q != nullptr && CountNestedCteRefs(*q, name, true, true) > 0) {
+              expr_ref = true;
+            }
+          });
+          if (expr_ref || nself(nself, ns.nested_sources)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
+        if (tree->first) {
+          self(self, *tree->first, false, {});
+        }
+        for (const auto& br : tree->branches) {
+          if (br) {
+            self(self, *br, false, {});
+          }
+        }
+        ForEachClauseExpr(st, [&](const Expr& e) {
+          VisitExpressionQueryNodes(e, [&](const Stmt* q) {
+            if (q != nullptr) {
+              self(self, *q, false, parent_aliases);
+            }
+          });
+        });
+        return;
+      }
       StrSet aliases = parent_aliases;
       for (const auto& s : st.Sources()) {
+        if (!s.nested_sources.empty() &&
+            nested_mentions_cte(nested_mentions_cte, s.nested_sources)) {
+          abort = true;
+          return;
+        }
         if (!s.query && s.table == name) {
           aliases.insert(Low(s.alias.empty() ? name : s.alias));
         }
@@ -2769,9 +2880,20 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
 
   auto try_push_max_limit = [&](Stmt& body, const CteOutMap& outputs,
                                 const vector<CteRefSite>& sites) -> bool {
+    auto has_agg = [](const Stmt& st) {
+      return st.IsGroupAll() || st.IsGroupByAll() ||
+             rg::any_of(st.SelectList(),
+                        [](const NE& it) {
+                          return rd::ContainsAggregate(it.expression);
+                        }) ||
+             rg::any_of(st.OrderBy(), [](const auto& t) {
+               return rd::ContainsAggregate(t.expression);
+             });
+    };
     if (!body.WithQueries().empty() || IsSetOp(body) || body.Distinct() ||
         !body.DistinctOn().empty() || !body.GroupBy().empty() ||
         body.Having() || body.Qualify() || rd::HasWindowFunctions(body) ||
+        has_agg(body) ||
         (body.HasLimit() && (body.WithTies() || body.Offset() != 0))) {
       return false;
     }
@@ -2782,8 +2904,9 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
       if (site.in_subquery || cons.Sources().size() != 1 ||
           cons.WhereClause() || cons.Distinct() || !cons.DistinctOn().empty() ||
           !cons.GroupBy().empty() || cons.Having() || cons.Qualify() ||
-          rd::HasWindowFunctions(cons) || IsSetOp(cons) || !cons.HasLimit() ||
-          cons.WithTies() || cons.Offset() > kMaxSize - cons.Limit()) {
+          rd::HasWindowFunctions(cons) || has_agg(cons) || IsSetOp(cons) ||
+          !cons.HasLimit() || cons.WithTies() ||
+          cons.Offset() > kMaxSize - cons.Limit()) {
         return false;
       }
       if (!cons.OrderBy().empty()) {
@@ -2802,6 +2925,22 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
           if (!cc.schema.empty() && !IdEq(cc.schema, site.alias)) {
             return false;
           }
+          if (cc.schema.empty()) {
+            // SELECT aliases take precedence over FROM columns in ORDER BY.
+            for (const auto& item : cons.SelectList()) {
+              if (!IdEq(OutName(item), cc.name)) {
+                continue;
+              }
+              if (!IsCol(item.expression)) {
+                return false;
+              }
+              const auto& ic = Col(item.expression);
+              if (!IdEq(ic.name, cc.name) ||
+                  (!ic.schema.empty() && !IdEq(ic.schema, site.alias))) {
+                return false;
+              }
+            }
+          }
           const auto oit = outputs.find(Low(cc.name));
           if (oit == outputs.end()) {
             return false;
@@ -2815,6 +2954,11 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
         }
       }
       max_needed = std::max(max_needed, cons.Limit() + cons.Offset());
+    }
+    if (max_needed == 0 && rg::any_of(body.SelectList(), [](const NE& it) {
+          return !IsCol(it.expression) && !IsNonParamConstant(it.expression);
+        })) {
+      return false;
     }
     if (body.HasLimit() && max_needed >= body.Limit()) {
       return false;
