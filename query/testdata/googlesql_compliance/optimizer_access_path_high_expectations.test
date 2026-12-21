@@ -70,9 +70,11 @@ ARRAY<STRUCT<id INT64, payload STRING>>[
 [mode=explain]
 [plan_contains=IndexScan: access_input x2 points]
 [name=or_points_use_multi_range_index_scan]
-SELECT id FROM access_input WHERE id = 1 OR id = 10 ORDER BY id
+SELECT id, payload FROM access_input WHERE id = 1 OR id = 10 ORDER BY id
 --
-ARRAY<STRUCT<id INT64>>[{1}, {10}]
+ARRAY<STRUCT<id INT64, payload STRING>>[
+  {1, "one"}, {10, "ten"}
+]
 ==
 
 [mode=explain]
