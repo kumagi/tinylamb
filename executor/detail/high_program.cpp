@@ -1304,6 +1304,76 @@ void Require(Mask& mask, const Schema& schema, const ColumnName& name,
   }
 }
 
+// Propagate observations to each operand independently. The computation
+// and its guards stay in place, including calls which can report errors.
+void ReadScalar(Mask& mask, const Schema& schema, const Expression& e) {
+  if (!e) return;
+  const auto direct = [](const Expression& child) {
+    return child && child->Type() == TypeTag::kColumnValue;
+  };
+  auto observe = [&](const Expression& col, uint8_t demand) {
+    Require(mask, schema, col->AsColumnValue().GetColumnName(), demand);
+  };
+  using D = LambColumnDemand;
+  using enum TypeTag;
+  if (direct(e)) return observe(e, D::kValue);
+  if (e->Type() == kUnaryExp) {
+    const auto& op = e->AsUnaryExpression();
+    if ((op.Op() == UnaryOperation::kIsNull ||
+         op.Op() == UnaryOperation::kIsNotNull) &&
+        direct(op.Child()))
+      return observe(op.Child(), D::kNull);
+    return ReadScalar(mask, schema, op.Child());
+  }
+  if (e->Type() == kBinaryExp || e->Type() == kCaseExp ||
+      e->Type() == kCastExp || e->Type() == kInExp) {
+    for (const auto& child : ExpressionChildren(e))
+      ReadScalar(mask, schema, child);
+    return;
+  }
+  if (e->Type() == kFunctionCallExp) {
+    const auto& call = e->AsFunctionCallExpression();
+    const auto& args = call.Args();
+    if (args.size() == 1 && direct(args.front())) {
+      const auto slot =
+          schema.Offset(args.front()->AsColumnValue().GetColumnName());
+      if (slot >= 0) {
+        const auto type = schema.GetColumn(slot).Type();
+        if (LambScalar::SliceInput(type) &&
+            LambScalar::ByteLength(call.FuncId(), type))
+          return observe(args.front(), D::kByteLength | D::kNull);
+      }
+    }
+    // Other functions can have non-value operands such as date parts.
+    // Keep their declared dependency set unless all arguments are values.
+    using F = ScalarFunctionId;
+    switch (call.FuncId()) {
+      case F::kIf:
+      case F::kCoalesce:
+      case F::kIfnull:
+      case F::kNullif:
+      case F::kIferror:
+      case F::kNulliferror:
+      case F::kIserror:
+        for (const auto& arg : args) ReadScalar(mask, schema, arg);
+        return;
+      default:
+        break;
+    }
+  }
+  // COUNT(*) consumes the row domain, not a column called "*". Keep
+  // dependencies of modifiers (FILTER, inner ORDER BY, etc.) and captures.
+  const auto* aggregate =
+      e->Type() == kAggregateExp ? &e->AsAggregateExpression() : nullptr;
+  const bool star = aggregate && LambAggregateTraits::CountStar(*aggregate);
+  if (aggregate && !star && aggregate->GetType() == AggregationType::kCount &&
+      LambAggregateTraits::Simple(*aggregate) && direct(aggregate->Child()))
+    return observe(aggregate->Child(), D::kNull);
+  for (const auto& col : e->TouchedColumns()) {
+    if (!star || col.name != "*") Require(mask, schema, col, D::kValue);
+  }
+}
+
 void Read(Mask& mask, const Schema& schema, const Expression& e,
           const LambOp& node) {
   if (!e) return;
@@ -1311,41 +1381,7 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
     All(mask);
     return;
   }
-  // Only direct operands have these observations. A computed argument
-  // can need the entire value and must retain its original error behavior.
-  uint8_t demand = LambColumnDemand::kValue;
-  auto direct = [](const Expression& arg) {
-    return arg && arg->Type() == TypeTag::kColumnValue;
-  };
-  if (e->Type() == TypeTag::kUnaryExp) {
-    const auto& op = e->AsUnaryExpression();
-    if ((op.Op() == UnaryOperation::kIsNull ||
-         op.Op() == UnaryOperation::kIsNotNull) &&
-        direct(op.Child()))
-      demand = LambColumnDemand::kNull;
-  } else if (e->Type() == TypeTag::kFunctionCallExp) {
-    const auto& call = e->AsFunctionCallExpression();
-    if ((call.FuncId() == ScalarFunctionId::kByteLength ||
-         call.FuncId() == ScalarFunctionId::kOctetLength) &&
-        call.Args().size() == 1 && direct(call.Args()[0])) {
-      const auto slot =
-          schema.Offset(call.Args()[0]->AsColumnValue().GetColumnName());
-      if (slot >= 0 && LambScalar::SliceInput(schema.GetColumn(slot).Type()))
-        demand = LambColumnDemand::kByteLength | LambColumnDemand::kNull;
-    }
-  }
-  // COUNT(*) consumes the row domain, not a column called "*". Keep
-  // dependencies of modifiers (FILTER, inner ORDER BY, etc.) and captures.
-  const auto* aggregate = e->Type() == TypeTag::kAggregateExp
-                              ? &e->AsAggregateExpression()
-                              : nullptr;
-  const bool star = aggregate && LambAggregateTraits::CountStar(*aggregate);
-  if (aggregate && !star && aggregate->GetType() == AggregationType::kCount &&
-      LambAggregateTraits::Simple(*aggregate) && direct(aggregate->Child()))
-    demand = LambColumnDemand::kNull;
-  for (const auto& col : e->TouchedColumns()) {
-    if (!star || col.name != "*") Require(mask, schema, col, demand);
-  }
+  ReadScalar(mask, schema, e);
   for (const auto& r : node.regions) {
     for (auto slot : r.captures) {
       if (slot >= mask.size()) {

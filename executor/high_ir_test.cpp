@@ -10850,6 +10850,43 @@ TEST(HighProgramTest, SharedProducerUnionsDemandsWithoutWideningEitherEdge) {
             HighProgram::Mask({0, 0, 1}));
 }
 
+TEST(HighProgramTest, NestedColumnDemandsDistinguishLengthsFromValues) {
+  using D = LambColumnDemand;
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes),
+            Column("n", ValueType::kInt64)});
+  auto source = std::make_shared<ValuesPlan>(
+      schema,
+      std::vector<Row>{Row({Value("猫"), Value::Bytes("abc"), Value(0)})});
+  const auto s = ColumnValueExp("t.s"), b = ColumnValueExp("t.b"),
+             n = ColumnValueExp("t.n");
+  const auto size = FunctionCallExp("octet_length", {s});
+  const auto length = FunctionCallExp("length", {b});
+  const auto missing = UnaryExpressionExp(n, UnaryOperation::kIsNull);
+  auto check = [&](Expression expr, HighProgram::Mask expected) {
+    auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+        source, std::vector<NamedExpression>{{"result", expr}}));
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto* producer = FindInstruction(high, source.get());
+    ASSERT_NE(producer, nullptr);
+    EXPECT_EQ(producer->live, expected);
+    EXPECT_EQ(high.Instructions().back().inputs.front().required, expected);
+  };
+  constexpr uint8_t bytes = D::kByteLength | D::kNull;
+
+  check(FunctionCallExp("if", {missing, size, length}),
+        {bytes, bytes, D::kNull});
+  check(BinaryExpressionExp(size, BinaryOperation::kAdd,
+                            FunctionCallExp("length", {s})),
+        {bytes | D::kValue, 0, 0});
+  check(UnaryExpressionExp(
+            BinaryExpressionExp(length, BinaryOperation::kDivide, n),
+            UnaryOperation::kIsNull),
+        {0, bytes, D::kValue});
+  check(FunctionCallExp("byte_length", {FunctionCallExp("upper", {s})}),
+        {D::kValue, 0, 0});
+}
+
 TEST(HighProgramTest, SharedReadersUnionColumnObservations) {
   auto source = std::make_shared<ValuesPlan>(
       Schema("t", {Column("s", ValueType::kVarChar),

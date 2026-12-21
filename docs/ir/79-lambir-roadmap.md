@@ -76,6 +76,8 @@
 
 **W1.3 の列要求**。G3 の要求と R7 の式を省略できる条件を混合射影でも共有する。不要な安全な式を削除し、失敗し得る式と評価順を保持する。[実行契約](73-execution-contract.md) と [Lean の前提と反例](78-verification.md) を参照。固定幅の境界と領域を含む混合射影は全列を保持する。
 
+**W1.1・W1.3 の式内部の要求**。G3 が分岐と演算の引数をたどり、列ごとに NULL、バイト長、値の和集合を取る。[NestedColumnDemandsDistinguishLengthsFromValues](../../executor/high_ir_test.cpp) では STRING の文字数と BYTES の長さ、複数の読み手、計算結果に対する NULL 判定を検査する。辞書 ID・ハッシュの要求、要求に応じた格納表現の選択は残る。
+
 **W1.1・W1.3 の増分ソート**。G3 と R5 で入力の接頭辞を再検証する。入力の付け替えで順序保証を失うと [全キーのソートに戻す](73-execution-contract.md)。[RebindingLostIncrementalPrefixRestoresTheWholeSort](../../executor/high_ir_test.cpp) は直接および Slice 越しの付け替えで、離れた同一キーを集め、後続の DISTINCT ON が各キーで正しい先頭行を返すことを検査する。
 
 `2b4de838` は LLVM 有効の非 scale CTest 7,026 件中 7,023 件成功・3 件スキップ。対象試験は有効で 650 件成功、無効で 557 件成功・93 件スキップ。SQL・式・OOC の各ファザーは 72・2,190・15 回で異常終了なし。
