@@ -2634,4 +2634,106 @@ TEST(CascadesTest, ImportLogicalTreeWrapsNonSharedDerivedPlanScanFilter) {
   }
 }
 
+TEST(CascadesTest,
+     ImportLogicalTreeStrengthensSingleUseSharedCteAndEnumeratesJoins) {
+  auto make_cte = [](const std::string& alias) {
+    Schema sc(alias, {Column(ColumnName(alias, "k"), ValueType::kInt64),
+                      Column(ColumnName(alias, "rn"), ValueType::kInt64)});
+    auto values = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+    auto dp = std::make_shared<RelationRenamePlan>(values, alias, alias);
+    dp->SetSharedCte(true);
+    return std::pair{dp, sc};
+  };
+
+  {
+    auto [d1, s1] = make_cte("v1");
+    auto [d2, s2] = make_cte("v2");
+    auto [d3, s3] = make_cte("v3");
+    Memo memo;
+    memo.SetTableSchemas({{"v1", s1}, {"v2", s2}, {"v3", s3}});
+    ASSIGN_OR_ASSERT_FAIL(
+        GroupId, j123,
+        memo.TryBuild({"v1", "v2", "v3"},
+                      {ConjunctInfo{.conjunct = BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("v1", "k")),
+                                        BinaryOperation::kEquals,
+                                        ColumnValueExp(ColumnName("v2", "k"))),
+                                    .relations = {"v1", "v2"}},
+                       ConjunctInfo{.conjunct = BinaryExpressionExp(
+                                        ColumnValueExp(ColumnName("v2", "k")),
+                                        BinaryOperation::kEquals,
+                                        ColumnValueExp(ColumnName("v3", "k"))),
+                                    .relations = {"v2", "v3"}}}));
+    const GroupId g1 = memo.EnsureGroup({"v1"});
+    const GroupId g2 = memo.EnsureGroup({"v2"});
+    const GroupId g3 = memo.EnsureGroup({"v3"});
+    memo.AddExpression(
+        g1, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = d1});
+    memo.AddExpression(
+        g2, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = d2});
+    memo.AddExpression(
+        g3, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = d3});
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(
+            UnaryExpressionExp(ColumnValueExp(ColumnName("v1", "k")),
+                               UnaryOperation::kIsNotNull),
+            BinaryOperation::kAnd,
+            UnaryExpressionExp(ColumnValueExp(ColumnName("v2", "k")),
+                               UnaryOperation::kIsNotNull)),
+        BinaryOperation::kAnd,
+        UnaryExpressionExp(ColumnValueExp(ColumnName("v3", "k")),
+                           UnaryOperation::kIsNotNull));
+    const GroupId sel = memo.EnsureDerivedGroup({"v1", "v2", "v3"}, "sel");
+    memo.AddExpression(sel, {.operation = LogicalOperator::kSelection,
+                             .children = {j123},
+                             .predicate = pred});
+
+    ASSIGN_OR_ASSERT_FAIL(
+        normalize::NormalizedMemoRoot, norm,
+        normalize::NormalizeMemoRoot(memo, sel, {},
+                                     /*allow_strengthen_base_scans=*/true));
+    EXPECT_TRUE(RboPassFired(norm, "push_filter_to_scan"));
+    EXPECT_TRUE(memo.Get(norm.root).tag.empty());
+    EXPECT_TRUE(memo.Get(g1).filter != nullptr);
+    EXPECT_TRUE(memo.Get(g2).filter != nullptr);
+    EXPECT_TRUE(memo.Get(g3).filter != nullptr);
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    (void)search.Optimize(norm.root, PhysicalProperties{},
+                          DefaultImplementationRules());
+    EXPECT_TRUE(search.AppliedRuleNames().contains("join_enumeration"));
+  }
+
+  {
+    auto [d1, s1] = make_cte("dup");
+    Memo memo;
+    (void)memo.Build({"dup"});
+    memo.SetTableSchemas({{"dup", s1}});
+    const GroupId g = memo.EnsureGroup({"dup"});
+    memo.AddExpression(
+        g, {.operation = LogicalOperator::kDerivedPlan, .derived_plan = d1});
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("dup", "k")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(1)));
+    normalize::LogicalTree tree;
+    tree.allow_strengthen_base_scans = true;
+    auto left = normalize::MakeLogicalNode(
+        {.operation = LogicalOperator::kDerivedPlan, .derived_plan = d1}, {},
+        {"dup"});
+    left->scan_filter = pred;
+    auto right = normalize::MakeLogicalNode(
+        {.operation = LogicalOperator::kDerivedPlan, .derived_plan = d1}, {},
+        {"dup"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(left));
+    kids.push_back(std::move(right));
+    tree.root = normalize::MakeLogicalNode(
+        {.operation = LogicalOperator::kUnionAll}, std::move(kids), {"dup"});
+
+    auto imported = normalize::ImportLogicalTreeIntoMemo(tree, memo);
+    ASSERT_TRUE(imported.HasValue());
+    EXPECT_EQ(memo.Get(g).filter, nullptr);
+  }
+}
+
 }  // namespace tinylamb::cascades

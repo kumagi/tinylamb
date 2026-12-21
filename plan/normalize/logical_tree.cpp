@@ -35,6 +35,13 @@ bool IsLeafOp(LO op) {
                    LO::kRecursiveCte, LO::kDerivedPlan);
 }
 
+bool IsSharedCteDerivedPlan(const LE& e) {
+  return e.operation == LO::kDerivedPlan && e.derived_plan &&
+         e.derived_plan->NodeKind() == PlanKind::kRelationRename &&
+         static_cast<const RelationRenamePlan*>(e.derived_plan.get())
+             ->IsSharedCte();
+}
+
 bool IsUnaryOp(LO op) {
   return rd::OneOf(op, LO::kSelection, LO::kProjection, LO::kAggregation,
                    LO::kSort, LO::kTopN, LO::kDistinct, LO::kLimit, LO::kEmpty,
@@ -214,7 +221,8 @@ StatusOr<std::unique_ptr<LogicalNode>> ExportNode(
 
 void CountScanRelations(const LogicalNode& node,
                         std::unordered_map<std::string, size_t>* counts) {
-  if (node.expr.operation == LO::kScan && node.relations.size() == 1) {
+  if ((node.expr.operation == LO::kScan || IsSharedCteDerivedPlan(node.expr)) &&
+      node.relations.size() == 1) {
     ++(*counts)[node.relations[0]];
   }
   for (const auto& kid : node.kids) {
@@ -295,25 +303,32 @@ StatusOr<GId> ImportNode(
     const GId bg = memo.FindGroup(node.relations);
     if (bg != cascades::kInvalidGroup) {
       const cascades::Group& bgrp = memo.Get(bg);
-      if (op == LO::kScan && node.relations.size() == 1) {
-        if (SameFilter(node.scan_filter, bgrp.filter)) {
-          if (!rd::HasScanOf(memo, bg, le.table)) {
+      if ((op == LO::kScan || IsSharedCteDerivedPlan(le)) &&
+          node.relations.size() == 1) {
+        const bool is_scan = op == LO::kScan;
+        const bool expr_present =
+            is_scan ||
+            rg::any_of(bgrp.expressions, [fp = le.Fingerprint()](const LE& ex) {
+              return ex.operation == LO::kDerivedPlan && ex.Fingerprint() == fp;
+            });
+        const auto add_missing_scan = [&]() -> Status {
+          if (is_scan && !rd::HasScanOf(memo, bg, le.table)) {
             ASSIGN_OR_RETURN(bool, added,
                              memo.TryAddExpression(bg, std::move(le)));
             (void)added;
           }
+          return Status::kSuccess;
+        };
+        if (SameFilter(node.scan_filter, bgrp.filter) && expr_present) {
+          RETURN_IF_FAIL(add_missing_scan());
           return finish(bg, true);
         }
         const auto cit = scan_counts.find(node.relations[0]);
         const bool single_use = cit != scan_counts.end() && cit->second == 1;
-        if (allow_strengthen_base_scans && single_use && !node.sample_barrier &&
-            !bgrp.sample_barrier && node.scan_filter &&
+        if (allow_strengthen_base_scans && single_use && expr_present &&
+            !node.sample_barrier && !bgrp.sample_barrier && node.scan_filter &&
             memo.MergeScanFilter(bg, node.scan_filter)) {
-          if (!rd::HasScanOf(memo, bg, le.table)) {
-            ASSIGN_OR_RETURN(bool, added,
-                             memo.TryAddExpression(bg, std::move(le)));
-            (void)added;
-          }
+          RETURN_IF_FAIL(add_missing_scan());
           return finish(bg, true);
         }
       } else if (rd::OneOf(op, LO::kValues, LO::kRecursiveCte,
@@ -348,12 +363,7 @@ StatusOr<GId> ImportNode(
   memo.Get(dg).branch_local = node.branch_local;
   memo.Get(dg).sample_barrier = node.sample_barrier;
   bool filter_needs_wrapper = false;
-  const bool is_shared_cte_derived =
-      op == LO::kDerivedPlan && le.derived_plan &&
-      le.derived_plan->NodeKind() == PlanKind::kRelationRename &&
-      static_cast<const RelationRenamePlan*>(le.derived_plan.get())
-          ->IsSharedCte();
-  if (node.scan_filter && (op == LO::kScan || is_shared_cte_derived)) {
+  if (node.scan_filter && (op == LO::kScan || IsSharedCteDerivedPlan(le))) {
     if (!memo.MergeScanFilter(dg, node.scan_filter)) {
       filter_needs_wrapper = true;
     }
