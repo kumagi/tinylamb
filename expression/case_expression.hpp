@@ -48,6 +48,20 @@ class CaseExpression : public ExpressionBase {
   [[nodiscard]] std::string ToString() const override;
   void Dump(std::ostream& o) const override;
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    if (max_depth <= 0 || when_clauses_.size() > 64) {
+      return false;
+    }
+    for (const auto& [cond, result] : when_clauses_) {
+      if (cond == nullptr || result == nullptr ||
+          !cond->IsSafeForSampleEval(max_depth - 1) ||
+          !result->IsSafeForSampleEval(max_depth - 1)) {
+        return false;
+      }
+    }
+    return else_clause_ == nullptr ||
+           else_clause_->IsSafeForSampleEval(max_depth - 1);
+  }
   [[nodiscard]] bool IsFromIf() const { return from_if_; }
 
   std::vector<std::pair<Expression, Expression>> when_clauses_;

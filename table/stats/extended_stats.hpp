@@ -18,6 +18,8 @@ struct FunctionalDependencyStat {
   std::vector<size_t> determinant_cols;
   size_t dependent_col{0};
   double degree{0.0};  // 1.0 == exact FD, 0.0 == independent
+
+  bool operator==(const FunctionalDependencyStat&) const = default;
 };
 
 struct ExtendedStats {
@@ -38,24 +40,6 @@ struct ExtendedStats {
     const double b = std::clamp(sel_dep, 0.0, 1.0);
     const double d = std::clamp(degree, 0.0, 1.0);
     return std::clamp(a * (d + (1.0 - d) * b), 0.0, std::min(a, b));
-  }
-
-  // CS2 (Correlated Sampling) Horvitz-Thompson join estimator:
-  // Given a sample of size `sample_rows` drawn with probability `p_sample`,
-  // and `sample_matches` observed matches on the sampled keys, returns the
-  // unbiased Horvitz-Thompson estimate clamped to [0, max_rows].
-  [[nodiscard]] static double EstimateCs2JoinMatches(double sample_matches,
-                                                     double p_left,
-                                                     double p_right,
-                                                     double max_rows) noexcept {
-    if (sample_matches <= 0.0 || p_left <= 0.0 || p_right <= 0.0) {
-      return 0.0;
-    }
-    // Under correlated key hashing (same hash threshold p = min(p_left,
-    // p_right)), a matching key pair survives both samples with probability p.
-    const double p_joint =
-        std::min(std::clamp(p_left, 1e-9, 1.0), std::clamp(p_right, 1e-9, 1.0));
-    return std::clamp(sample_matches / p_joint, 0.0, std::max(0.0, max_rows));
   }
 };
 

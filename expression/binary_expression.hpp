@@ -108,6 +108,11 @@ class BinaryExpression : public ExpressionBase {
   [[nodiscard]] std::string ToString() const override;
   void Dump(std::ostream& o) const override;
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    return max_depth > 0 && left_ != nullptr && right_ != nullptr &&
+           left_->IsSafeForSampleEval(max_depth - 1) &&
+           right_->IsSafeForSampleEval(max_depth - 1);
+  }
 
  private:
   Expression left_;

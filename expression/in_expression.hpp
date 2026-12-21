@@ -111,6 +111,18 @@ class InExpression : public ExpressionBase {
   [[nodiscard]] std::string ToString() const override;
   void Dump(std::ostream& o) const override;
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    if (max_depth <= 0 || child_ == nullptr || list_.size() > 4096 ||
+        !child_->IsSafeForSampleEval(max_depth - 1)) {
+      return false;
+    }
+    for (const Expression& cand : list_) {
+      if (cand == nullptr || !cand->IsSafeForSampleEval(max_depth - 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   // O(1) compiled fast-path probe for pre-evaluated `test`. Returns
   // std::nullopt when the fast path is disabled, not applicable, or the probe

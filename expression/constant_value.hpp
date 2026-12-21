@@ -35,6 +35,9 @@ class ConstantValue : public ExpressionBase {
   [[nodiscard]] TypeTag NodeKind() const override {
     return TypeTag::kConstantValue;
   }
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    return max_depth >= 0;
+  }
   [[nodiscard]] Value Evaluate(const Row& /*row*/,
                                const Schema& /*schema*/) const override {
     return val_;

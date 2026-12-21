@@ -4115,9 +4115,6 @@ TEST(CascadesTest, ExtendedStatsAndMultiWayLpBoundAndFactorJoin) {
                    0.1);
   EXPECT_DOUBLE_EQ(stats::ExtendedStats::CombineWithDependency(0.1, 0.2, 0.0),
                    0.02);
-  EXPECT_DOUBLE_EQ(
-      stats::ExtendedStats::EstimateCs2JoinMatches(50.0, 0.1, 0.2, 10000.0),
-      500.0);
 
   // Exact LpBound: binary join bounded by Cauchy-Schwarz L2*L2 when tighter
   // than L1*Linf; unexact norms must return nullopt.

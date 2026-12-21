@@ -74,6 +74,13 @@ class ExpressionBase {
   [[nodiscard]] const LambdaExpression& AsLambdaExpression() const;
 
   [[nodiscard]] virtual std::unordered_set<ColumnName> TouchedColumns() const;
+  // True when this expression is a bounded-depth, immutable, subquery-free
+  // scalar expression safe to evaluate via TryEvaluate(row, schema) against a
+  // planner-time row sample without an EvaluationContext.
+  [[nodiscard]] virtual bool IsSafeForSampleEval(int max_depth = 16) const {
+    (void)max_depth;
+    return false;
+  }
   [[nodiscard]] virtual Value Evaluate(const Row& row,
                                        const Schema& schema) const = 0;
   // Fallback two-row/context overloads delegate safely instead of throwing

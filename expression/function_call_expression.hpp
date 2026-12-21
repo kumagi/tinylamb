@@ -144,6 +144,7 @@ class FunctionCallExpression : public ExpressionBase {
     return TypeTag::kFunctionCallExp;
   }
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override;
 
  private:
   std::string func_name_;

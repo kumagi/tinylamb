@@ -42,6 +42,9 @@ class ColumnValue : public ExpressionBase {
     return col_name_.ToString();
   }
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    return max_depth >= 0;
+  }
 
  private:
   friend class ProjectionPlan;

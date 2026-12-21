@@ -6047,6 +6047,57 @@ Status FunctionCallExpression::Validate(EvaluationContext& context,
   return context.GetOrAddFunction(func_name_, ToInt(args_.size()));
 }
 
+bool FunctionCallExpression::IsSafeForSampleEval(int max_depth) const {
+  if (max_depth <= 0 || args_.size() > 64 ||
+      func_id_ == ScalarFunctionId::kUnknown) {
+    return false;
+  }
+  if (GetFunctionVolatility(func_name_) != Volatility::kImmutable) {
+    return false;
+  }
+  // Reject error-throwing, output-amplifying, and internal proto/quantified
+  // helpers during planner-time row-sample evaluation.
+  switch (func_id_) {
+    case ScalarFunctionId::kError:
+    case ScalarFunctionId::kFormat:
+    case ScalarFunctionId::kRepeat:
+    case ScalarFunctionId::kLpad:
+    case ScalarFunctionId::kRpad:
+    case ScalarFunctionId::kGenerateArray:
+    case ScalarFunctionId::kGenerateDateArray:
+    case ScalarFunctionId::kGenerateSeries:
+    case ScalarFunctionId::kGenerateTimestampArray:
+    case ScalarFunctionId::kInternalCastVector:
+    case ScalarFunctionId::kInternalSafeCastVector:
+    case ScalarFunctionId::kInternalQuantified:
+    case ScalarFunctionId::kInternalProtoNew:
+    case ScalarFunctionId::kInternalProtoSet:
+    case ScalarFunctionId::kInternalGetExtension:
+    case ScalarFunctionId::kInternalValueTableProto:
+    case ScalarFunctionId::kInternalValueTableProtoExisting:
+    case ScalarFunctionId::kInternalValueTableValue:
+    case ScalarFunctionId::kProtoEnumGuard:
+    case ScalarFunctionId::kProtoFieldGuard:
+    case ScalarFunctionId::kProtoRepeatedGuard:
+      return false;
+    default:
+      break;
+  }
+  for (size_t i = 0; i < args_.size(); ++i) {
+    const Expression& arg = args_[i];
+    if (arg == nullptr) {
+      return false;
+    }
+    if (IsRawDatePartTokenArg(func_id_, i, arg)) {
+      continue;
+    }
+    if (!arg->IsSafeForSampleEval(max_depth - 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 #undef RET_IF
 #undef NULL_IF
 #undef FAIL_IF

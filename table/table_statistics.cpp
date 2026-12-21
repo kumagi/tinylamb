@@ -133,88 +133,7 @@ uint64_t HashFullValue(const Value& value) {
   return SplitMix64Finalizer(std::hash<Value>{}(value));
 }
 
-// Sparse-to-dense HyperLogLog (p=12, 4096 registers = 4 KiB dense).
-class HllSketch {
- public:
-  static constexpr unsigned kPrecision = 12;
-  static constexpr size_t kNumRegisters = size_t{1} << kPrecision;
-  static constexpr size_t kSparseLimit = 256;
-
-  void AddHash(uint64_t hash) {
-    if (!dense_) {
-      const auto it = std::lower_bound(sparse_.begin(), sparse_.end(), hash);
-      if (it != sparse_.end() && *it == hash) {
-        return;
-      }
-      if (sparse_.size() < kSparseLimit) {
-        sparse_.insert(it, hash);
-        return;
-      }
-      PromoteToDense();
-    }
-    AddDense(hash);
-  }
-
-  void Merge(const HllSketch& other) {
-    if (!other.dense_) {
-      for (uint64_t h : other.sparse_) {
-        AddHash(h);
-      }
-      return;
-    }
-    if (!dense_) {
-      PromoteToDense();
-    }
-    for (size_t i = 0; i < kNumRegisters; ++i) {
-      (*dense_)[i] = std::max((*dense_)[i], (*other.dense_)[i]);
-    }
-  }
-
-  [[nodiscard]] size_t Estimate() const {
-    if (!dense_) {
-      return sparse_.size();
-    }
-    constexpr double kM = Dbl(kNumRegisters);
-    constexpr double kAlphaM = 0.7213 / (1.0 + (1.079 / kM));
-    double sum = 0.0;
-    size_t zeros = 0;
-    for (uint8_t reg : *dense_) {
-      zeros += reg == 0 ? 1 : 0;
-      sum += reg == 0 ? 1.0 : std::ldexp(1.0, -static_cast<int>(reg));
-    }
-    const double raw = (kAlphaM * kM * kM) / sum;
-    const double est =
-        (raw <= 2.5 * kM && zeros > 0) ? kM * std::log(kM / Dbl(zeros)) : raw;
-    if (!std::isfinite(est) || est <= 0.0) {
-      return 0;
-    }
-    if (est >= Dbl(std::numeric_limits<long long>::max())) {
-      return std::numeric_limits<size_t>::max();
-    }
-    return static_cast<size_t>(std::llround(est));
-  }
-
- private:
-  void PromoteToDense() {
-    dense_ = std::make_unique<std::array<uint8_t, kNumRegisters>>();
-    dense_->fill(0);
-    for (uint64_t h : sparse_) {
-      AddDense(h);
-    }
-    std::vector<uint64_t>().swap(sparse_);
-  }
-
-  void AddDense(uint64_t hash) noexcept {
-    const auto idx = static_cast<size_t>(hash >> (64U - kPrecision));
-    const uint64_t suffix =
-        (hash << kPrecision) | (uint64_t{1} << (kPrecision - 1));
-    const auto rho = static_cast<uint8_t>(std::countl_zero(suffix) + 1);
-    (*dense_)[idx] = std::max((*dense_)[idx], rho);
-  }
-
-  std::vector<uint64_t> sparse_;
-  std::unique_ptr<std::array<uint8_t, kNumRegisters>> dense_;
-};
+using stats::HllSketch;
 
 template <typename T>
 void MergeUniformReservoir(std::vector<T>* dst, size_t n1, std::vector<T>* src,
@@ -2164,13 +2083,136 @@ double ColumnStats::ClusteringStrength() const {
              : 0.0;
 }
 
+void ColumnStats::SetCounts(size_t non_null_count, size_t null_count,
+                            size_t distinct_count) noexcept {
+  non_null_count_ = non_null_count;
+  null_count_ = null_count;
+  distinct_count_ =
+      non_null_count == 0 ? 0 : std::min(distinct_count, non_null_count);
+}
+
+void ColumnStats::SetNorms(double degree_l2_norm, double degree_linf_norm,
+                           bool exact_upper) noexcept {
+  const bool l2_ok = std::isfinite(degree_l2_norm) && degree_l2_norm >= 0.0;
+  const bool linf_ok =
+      std::isfinite(degree_linf_norm) && degree_linf_norm >= 0.0;
+  degree_l2_norm_ = l2_ok ? std::max(0.0, degree_l2_norm) : 0.0;
+  degree_linf_norm_ = linf_ok ? std::max(0.0, degree_linf_norm) : 0.0;
+  norms_exact_upper_ = exact_upper && l2_ok && linf_ok;
+}
+
+void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
+                              bool lower_inclusive,
+                              const std::optional<Value>& raw_upper,
+                              bool upper_inclusive) {
+  if (!is_measured_ || (!raw_lower.has_value() && !raw_upper.has_value())) {
+    return;
+  }
+  const auto clear_all = [&]() {
+    lowest_values_.clear();
+    highest_values_.clear();
+    most_common_values_.clear();
+    histogram_.clear();
+    hll_.reset();
+  };
+  const auto is_nan = [](const Value& v) {
+    return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+  };
+  if ((raw_lower && is_nan(*raw_lower)) || (raw_upper && is_nan(*raw_upper))) {
+    clear_all();
+    return;
+  }
+  const std::optional<Value> lo =
+      raw_lower ? CoerceValue(*raw_lower, type_) : std::nullopt;
+  const std::optional<Value> hi =
+      raw_upper ? CoerceValue(*raw_upper, type_) : std::nullopt;
+  if ((raw_lower && !lo) || (raw_upper && !hi)) {
+    return;
+  }
+  if ((lo && is_nan(*lo)) || (hi && is_nan(*hi))) {
+    clear_all();
+    return;
+  }
+  const std::optional<Value> clo =
+      lo ? std::optional<Value>(CompactValue(*lo)) : std::nullopt;
+  const std::optional<Value> chi =
+      hi ? std::optional<Value>(CompactValue(*hi)) : std::nullopt;
+  const Collation coll = CollationOf(collation_);
+  if (clo && chi) {
+    const int cmp = CompareUnderCollation(*clo, *chi, coll);
+    if (cmp > 0 || (cmp == 0 && (!lower_inclusive || !upper_inclusive))) {
+      clear_all();
+      return;
+    }
+  }
+  const auto in_bounds = [&](const Value& v) {
+    if (is_nan(v)) {
+      return false;
+    }
+    if (clo) {
+      const int c = CompareUnderCollation(v, *clo, coll);
+      if (lower_inclusive ? (c < 0) : (c <= 0)) {
+        return false;
+      }
+    }
+    if (chi) {
+      const int c = CompareUnderCollation(v, *chi, coll);
+      if (upper_inclusive ? (c > 0) : (c >= 0)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (auto* list : {&lowest_values_, &highest_values_, &most_common_values_}) {
+    std::erase_if(*list,
+                  [&](const ValueFrequency& f) { return !in_bounds(f.value); });
+  }
+  std::erase_if(histogram_, [&](const HistogramBucket& b) {
+    if (is_nan(b.upper)) {
+      return true;
+    }
+    if (clo) {
+      const int c = CompareUnderCollation(b.upper, *clo, coll);
+      if (lower_inclusive ? (c < 0) : (c <= 0)) {
+        return true;
+      }
+    }
+    if (chi) {
+      const int c = CompareUnderCollation(b.lower, *chi, coll);
+      if (upper_inclusive ? (c > 0) : (c >= 0)) {
+        return true;
+      }
+    }
+    return false;
+  });
+  for (HistogramBucket& b : histogram_) {
+    if (clo && CompareUnderCollation(b.lower, *clo, coll) < 0) {
+      b.lower = *clo;
+    }
+    if (chi && CompareUnderCollation(b.upper, *chi, coll) > 0) {
+      b.upper = *chi;
+      b.repeat_count = 0;
+    }
+  }
+  hll_.reset();
+}
+
 ColumnStats ColumnStats::UntransformedPrior() const {
   ColumnStats prior(*this);
   prior.histogram_.clear();
   prior.lowest_values_.clear();
   prior.highest_values_.clear();
   prior.most_common_values_.clear();
+  prior.dist_scale_ = 1.0;
+  prior.base_domain_ndv_ = 0;
+  prior.correlation_ = 0.0;
+  prior.degree_l2_norm_ = 0.0;
+  prior.degree_linf_norm_ = 0.0;
+  prior.is_non_decreasing_ = false;
+  prior.has_truncated_values_ = false;
+  prior.norms_exact_upper_ = false;
   prior.vector_stats_.reset();
+  prior.hll_.reset();
   return prior;
 }
 
@@ -2544,25 +2586,34 @@ ColumnStats ColumnStats::FromRawParts(
     std::vector<ValueFrequency> highest_values,
     std::vector<ValueFrequency> most_common_values, double correlation,
     double degree_l2_norm, double degree_linf_norm, double avg_width_bytes,
-    uint8_t collation, bool norms_exact_upper) {
+    uint8_t collation, bool norms_exact_upper, bool is_measured,
+    bool is_non_decreasing, size_t base_domain_ndv,
+    std::shared_ptr<const stats::HllSketch> hll, bool has_truncated_values) {
   ColumnStats stats(type);
   stats.non_null_count_ = non_null_count;
   stats.null_count_ = null_count;
   stats.distinct_count_ = distinct_count;
+  stats.base_domain_ndv_ =
+      base_domain_ndv != 0 ? base_domain_ndv : distinct_count;
   stats.histogram_ = std::move(histogram);
   stats.lowest_values_ = std::move(lowest_values);
   stats.highest_values_ = std::move(highest_values);
   stats.most_common_values_ = std::move(most_common_values);
   stats.correlation_ =
-      std::isfinite(correlation) ? std::clamp(correlation, 0.0, 1.0) : 0.0;
-  stats.degree_l2_norm_ =
-      std::isfinite(degree_l2_norm) ? std::max(0.0, degree_l2_norm) : 0.0;
-  stats.degree_linf_norm_ =
-      std::isfinite(degree_linf_norm) ? std::max(0.0, degree_linf_norm) : 0.0;
+      std::isfinite(correlation) ? std::clamp(correlation, -1.0, 1.0) : 0.0;
+  const bool l2_ok = std::isfinite(degree_l2_norm) && degree_l2_norm >= 0.0;
+  const bool linf_ok =
+      std::isfinite(degree_linf_norm) && degree_linf_norm >= 0.0;
+  stats.degree_l2_norm_ = l2_ok ? std::max(0.0, degree_l2_norm) : 0.0;
+  stats.degree_linf_norm_ = linf_ok ? std::max(0.0, degree_linf_norm) : 0.0;
   stats.avg_width_bytes_ =
       std::isfinite(avg_width_bytes) ? std::max(0.0, avg_width_bytes) : 0.0;
   stats.collation_ = collation;
-  stats.norms_exact_upper_ = norms_exact_upper;
+  stats.is_measured_ = is_measured;
+  stats.is_non_decreasing_ = is_non_decreasing;
+  stats.has_truncated_values_ = has_truncated_values;
+  stats.norms_exact_upper_ = norms_exact_upper && l2_ok && linf_ok;
+  stats.hll_ = std::move(hll);
   for (auto* v : {&stats.lowest_values_, &stats.highest_values_,
                   &stats.most_common_values_}) {
     CompactFrequencies(v);
@@ -2581,8 +2632,8 @@ TableStatistics::TableStatistics(const Schema& schema) {
   }
 }
 
-std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
-    std::string_view encoded, size_t column_count) {
+std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
+                                               size_t column_count) {
   if (encoded.empty()) {
     return std::nullopt;
   }
@@ -2604,6 +2655,9 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
       return std::nullopt;
     }
     column.correlation_ = std::clamp(corr, 0.0, 1.0);
+    column.is_measured_ = true;
+    column.is_non_decreasing_ = column.correlation_ >= 1.0;
+    column.base_domain_ndv_ = column.distinct_count_;
   }
   if (decoder.Failed()) {
     return std::nullopt;
@@ -2632,7 +2686,19 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
       return std::nullopt;
     }
   }
-  return columns;
+  return TlcsStatsBundle{
+      .columns = std::move(columns),
+      .is_measured = true,
+  };
+}
+
+std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
+    std::string_view encoded, size_t column_count) {
+  auto bundle = DecodeTlcsStats(encoded, column_count);
+  if (!bundle.has_value()) {
+    return std::nullopt;
+  }
+  return std::move(bundle->columns);
 }
 
 namespace {
@@ -2643,7 +2709,9 @@ uint64_t TableStatistics::FullScanCountForTesting() noexcept {
   return g_stats_full_scan_count.load(std::memory_order_relaxed);
 }
 
-Status TableStatistics::Update(Transaction& txn, const Table& target) {
+Status TableStatistics::Update(Transaction& txn, const Table& target,
+                               QueryMemoryGrant* grant) {
+  (void)grant;
   const Schema& schema = target.GetSchema();
   const uint64_t generation = target.LayoutGeneration();
   auto try_load_tlcs_stats = [&](std::string_view encoded,
@@ -2651,18 +2719,22 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
     if (encoded.empty() || generation == 0 || target.RowsRewrittenInPlace()) {
       return false;
     }
-    auto decoded = DecodeTlcsColumnStats(encoded, schema.ColumnCount());
+    auto decoded = DecodeTlcsStats(encoded, schema.ColumnCount());
     if (!decoded || target.LayoutGeneration() != generation) {
       return false;
     }
     for (size_t i = 0; i < schema.ColumnCount(); ++i) {
       if (schema.GetColumn(i).IsVector() && total_rows > 0 &&
-          !(*decoded)[i].VectorStats().has_value()) {
+          !decoded->columns[i].VectorStats().has_value()) {
         return false;
       }
     }
     row_count_ = static_cast<size_t>(total_rows);
-    stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(*decoded));
+    stats_ =
+        std::make_shared<std::vector<ColumnStats>>(std::move(decoded->columns));
+    row_sample_ = std::move(decoded->row_sample);
+    functional_deps_ = std::move(decoded->functional_deps);
+    is_measured_ = decoded->is_measured;
     layout_generation_ = generation;
     analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::system_clock::now().time_since_epoch())
@@ -2832,7 +2904,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
         c.distinct_count, std::move(c.histogram), std::move(c.lowest),
         std::move(c.highest), std::move(c.most_common), c.correlation,
         c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation,
-        c.norms_exact_upper);
+        c.norms_exact_upper, /*is_measured=*/true,
+        /*is_non_decreasing=*/c.correlation >= 1.0);
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -2976,16 +3049,18 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
   const bool stable =
       generation != 0 && target.LayoutGeneration() == generation;
   row_count_ = workers[0].scanned_rows;
+  is_measured_ = true;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
   row_sample_ = workers[0].row_sample.empty()
                     ? nullptr
-                    : std::make_shared<std::vector<Row>>(
-                          std::move(workers[0].row_sample));
+                    : std::make_shared<RowSampleData>(RowSampleData{
+                          .rows = std::move(workers[0].row_sample),
+                      });
   functional_deps_.reset();
   // Phase 6A: auto-detect strong single-column functional dependencies
   // (degree >= 0.90) from the collected row sample.
-  if (row_sample_ != nullptr && row_sample_->size() >= 32 && col_count >= 2 &&
-      col_count <= 32) {
+  if (row_sample_ != nullptr && row_sample_->rows.size() >= 32 &&
+      col_count >= 2 && col_count <= 32) {
     std::vector<stats::FunctionalDependencyStat> detected;
     for (size_t a = 0; a < col_count; ++a) {
       const size_t ndv_a = (*stats_)[a].Distinct();
@@ -3003,7 +3078,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
         std::unordered_map<std::string, std::unordered_map<std::string, size_t>>
             counts;
         size_t valid_rows = 0;
-        for (const Row& r : *row_sample_) {
+        for (const Row& r : row_sample_->rows) {
           if (a >= r.Count() || b >= r.Count() || r[a].IsNull() ||
               r[b].IsNull()) {
             continue;
@@ -3060,8 +3135,8 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
   // Phase 2D: use persisted/ANALYZE row sample for multi-column correlated
   // predicates or non-Sargable expressions (LIKE '%...', CASE, UDFs, OR).
   if (predicate != nullptr && row_sample_ != nullptr &&
-      row_sample_->size() >= 32 &&
-      schema.ColumnCount() == (*row_sample_)[0].Count()) {
+      row_sample_->rows.size() >= 32 &&
+      schema.ColumnCount() == row_sample_->rows[0].Count()) {
     bool has_unsafe = false;
     bool is_complex = predicate->TouchedColumns().size() >= 2;
     auto inspect = [&](const auto& self, const Expression& e,
@@ -3098,7 +3173,7 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
     if (is_complex && !has_unsafe) {
       size_t hits = 0;
       bool eval_ok = true;
-      for (const Row& r : *row_sample_) {
+      for (const Row& r : row_sample_->rows) {
         if (r.Count() != schema.ColumnCount()) {
           eval_ok = false;
           break;
@@ -3116,7 +3191,7 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
       }
       if (eval_ok && hits >= 16) {
         return ClampProbability(static_cast<double>(hits) /
-                                static_cast<double>(row_sample_->size()));
+                                static_cast<double>(row_sample_->rows.size()));
       }
     }
   }
@@ -3300,29 +3375,36 @@ TableStatistics TableStatistics::ScaleToRows(size_t rows) const {
   return result;
 }
 
-TableStatistics TableStatistics::ScaleCardinality(size_t rows) const {
+TableStatistics TableStatistics::ScaleCardinality(size_t rows,
+                                                  bool is_subset) const {
   TableStatistics result(Schema("", {}));
   result.row_count_ = rows;
+  result.is_measured_ = is_measured_;
   const double mult = row_count_ == 0 ? 0 : Dbl(rows) / Dbl(row_count_);
   result.stats_->reserve(stats_->size());
   for (const ColumnStats& s : *stats_) {
     ColumnStats scaled(s.type_);
+    scaled.is_measured_ = s.is_measured_;
     scaled.non_null_count_ = ScaleCount(s.non_null_count_, mult);
     scaled.null_count_ = ScaleCount(s.null_count_, mult);
     scaled.distinct_count_ = ScaleDistinctYao(
         s.distinct_count_, s.non_null_count_, scaled.non_null_count_, mult);
+    scaled.base_domain_ndv_ = s.base_domain_ndv_;
     scaled.correlation_ = s.correlation_;
     scaled.avg_width_bytes_ = s.avg_width_bytes_;
     scaled.collation_ = s.collation_;
-    scaled.norms_exact_upper_ = s.norms_exact_upper_;
-    ApplyScaledNorms(s.DegreeL2Norm(), s.DegreeLinfNorm(),
-                     scaled.non_null_count_, mult, &scaled.degree_l2_norm_,
-                     &scaled.degree_linf_norm_);
-    if (mult < 1.0) {
-      if (s.norms_exact_upper_ && s.DegreeL2Norm() > 0.0) {
-        scaled.degree_l2_norm_ =
-            std::min(s.DegreeL2Norm(), Dbl(scaled.non_null_count_));
-      } else {
+    scaled.norms_exact_upper_ =
+        is_subset && rows <= row_count_ && s.norms_exact_upper_;
+    if (scaled.norms_exact_upper_) {
+      // Preserve exact base-table upper bounds; do not clamp down to the
+      // estimated subset cardinality in case `rows` underestimates the subset.
+      scaled.degree_l2_norm_ = s.DegreeL2Norm();
+      scaled.degree_linf_norm_ = s.DegreeLinfNorm();
+    } else {
+      ApplyScaledNorms(s.DegreeL2Norm(), s.DegreeLinfNorm(),
+                       scaled.non_null_count_, mult, &scaled.degree_l2_norm_,
+                       &scaled.degree_linf_norm_);
+      if (mult < 1.0) {
         scaled.degree_l2_norm_ = 0.0;
       }
     }
@@ -3334,6 +3416,9 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows) const {
 void TableStatistics::Concat(const TableStatistics& rhs) {
   if (stats_->empty()) {
     row_count_ = rhs.row_count_;
+    is_measured_ = rhs.is_measured_;
+  } else {
+    is_measured_ = is_measured_ && rhs.is_measured_;
   }
   auto& cols = MutableColumns();
   cols.insert(cols.end(), rhs.stats_->begin(), rhs.stats_->end());
@@ -3342,10 +3427,30 @@ void TableStatistics::Concat(const TableStatistics& rhs) {
   layout_generation_ = 0;
 }
 
-void TableStatistics::Assign(size_t rows, std::vector<ColumnStats> columns,
-                             uint64_t layout_generation) {
+void TableStatistics::ClearLayoutProofs() {
+  layout_generation_ = 0;
+  for (ColumnStats& col : MutableColumns()) {
+    col.ClearLayoutProofs();
+  }
+}
+
+void TableStatistics::Assign(
+    size_t rows, std::vector<ColumnStats> columns, uint64_t layout_generation,
+    std::optional<bool> is_measured,
+    std::shared_ptr<const RowSampleData> row_sample,
+    std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
+        functional_deps) {
   row_count_ = rows;
+  is_measured_ = is_measured.has_value()
+                     ? *is_measured
+                     : std::ranges::any_of(columns, &ColumnStats::IsMeasured);
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(columns));
+  row_sample_ = (row_sample != nullptr && !row_sample->Empty())
+                    ? std::move(row_sample)
+                    : nullptr;
+  functional_deps_ = (functional_deps != nullptr && !functional_deps->empty())
+                         ? std::move(functional_deps)
+                         : nullptr;
   layout_generation_ = layout_generation;
 }
 
@@ -3404,6 +3509,12 @@ void ColumnStats::DecodeFixedFields(Decoder& decoder) {
   non_null_count_ = nn;
   null_count_ = nulls;
   distinct_count_ = ndv;
+  base_domain_ndv_ = ndv;
+  dist_scale_ = 1.0;
+  is_measured_ = (nn > 0 || nulls > 0);
+  is_non_decreasing_ = false;
+  has_truncated_values_ = false;
+  hll_.reset();
 }
 
 void ColumnStats::DecodeTail(Decoder& decoder, bool has_correlation,
@@ -3416,6 +3527,8 @@ void ColumnStats::DecodeTail(Decoder& decoder, bool has_correlation,
   degree_linf_norm_ = 0.0;
   avg_width_bytes_ = 0.0;
   collation_ = 0;
+  norms_exact_upper_ = false;
+  is_non_decreasing_ = false;
   vector_stats_.reset();
   if (has_correlation && !decoder.AtEnd()) {
     double c = 1.0;
@@ -3429,6 +3542,7 @@ void ColumnStats::DecodeTail(Decoder& decoder, bool has_correlation,
       }
     }
   }
+  is_non_decreasing_ = !decoder.Failed() && correlation_ >= 1.0;
   if (has_vector_stats && !decoder.Failed() && !decoder.AtEnd()) {
     bool present = true;
     if (vector_has_presence_flag) {
@@ -3531,6 +3645,10 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     c.DecodeFixedFields(decoder);
     c.DecodeTail(decoder, true, true, true, true, true);
   }
+  stats.is_measured_ =
+      std::ranges::any_of(*stats.stats_, &ColumnStats::IsMeasured);
+  stats.row_sample_.reset();
+  stats.functional_deps_.reset();
   stats.layout_generation_ = 0;
   stats.analyzed_at_ms_ = 0;
   stats.modification_count_ = 0;
@@ -3704,7 +3822,9 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
         impl_->types[i], c.non_null_count, c.null_count, c.distinct_count,
         std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
         std::move(c.most_common), c.correlation, c.degree_l2_norm,
-        c.degree_linf_norm, c.avg_width_bytes, c.collation);
+        c.degree_linf_norm, c.avg_width_bytes, c.collation,
+        /*norms_exact_upper=*/false, /*is_measured=*/true,
+        /*is_non_decreasing=*/c.correlation >= 1.0);
     out.push_back(std::move(cs));
   }
   return out;

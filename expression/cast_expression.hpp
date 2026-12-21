@@ -51,6 +51,10 @@ class CastExpression : public ExpressionBase {
   void Dump(std::ostream& o) const override;
   [[nodiscard]] TypeTag NodeKind() const override { return TypeTag::kCastExp; }
   [[nodiscard]] std::unordered_set<ColumnName> TouchedColumns() const override;
+  [[nodiscard]] bool IsSafeForSampleEval(int max_depth) const override {
+    return max_depth > 0 && child_ != nullptr &&
+           child_->IsSafeForSampleEval(max_depth - 1);
+  }
 
  private:
   Expression child_;
