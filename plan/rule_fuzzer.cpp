@@ -23,7 +23,6 @@
 #include "common/platform/process.hpp"
 #include "common/platform/random.hpp"
 #include "common/platform/synced_stream.hpp"
-#include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -33,6 +32,7 @@
 #include "plan/plan_memo_fuzzer_oracle.hpp"
 #include "query/expr_oracle_fuzzer.hpp"
 #include "query/griffin_fuzzer.hpp"
+#include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_oracle_fuzzer.hpp"
 #include "type/row.hpp"
@@ -58,47 +58,26 @@ struct Stats {
 class PushdownDb {
  public:
   static std::unique_ptr<PushdownDb> Create(int thread_id) {
-    std::string dbname =
-        (std::filesystem::temp_directory_path() /
-         ("rule_fuzz_db_t" + std::to_string(thread_id) + "_" + RandomString(8)))
-            .string();
-    auto db_res = Database::Create(dbname);
-    if (!db_res.HasValue()) {
-      return nullptr;
-    }
-    auto holder = std::make_unique<PushdownDb>(dbname, db_res.MoveValue());
-    if (!holder->Setup()) {
+    const std::string stem = "rule_fuzz_db_t" + std::to_string(thread_id);
+    const char* db_dir = platform::GetEnv("TINYLAMB_FUZZ_DB_DIR");
+    const std::string prefix =
+        (db_dir != nullptr && *db_dir != '\0')
+            ? stem
+            : (std::filesystem::temp_directory_path() / stem).string();
+    auto holder = std::make_unique<PushdownDb>(prefix);
+    if (!holder->db_ || !holder->Setup()) {
       return nullptr;
     }
     return holder;
   }
 
-  PushdownDb(std::string name, std::unique_ptr<Database> db)
-      : name_(std::move(name)), db_(std::move(db)) {}
+  explicit PushdownDb(std::string_view prefix) : db_(prefix) {}
 
   PushdownDb(const PushdownDb&) = delete;
   PushdownDb& operator=(const PushdownDb&) = delete;
   PushdownDb(PushdownDb&&) = delete;
   PushdownDb& operator=(PushdownDb&&) = delete;
-  ~PushdownDb() {
-    db_.reset();
-    std::error_code ec;
-    const std::filesystem::path base(name_);
-    const auto parent = base.parent_path().empty() ? std::filesystem::path(".")
-                                                   : base.parent_path();
-    const std::string prefix = base.filename().string();
-    for (std::filesystem::directory_iterator it(parent, ec), end;
-         !ec && it != end; it.increment(ec)) {
-      const std::string filename = it->path().filename().string();
-      if (filename == prefix + ".db" || filename == prefix + ".log" ||
-          filename.starts_with(prefix + ".log.") ||
-          filename == prefix + ".last_checkpoint" ||
-          filename == prefix + ".last_checkpoint.tmp") {
-        std::error_code remove_error;
-        std::filesystem::remove(it->path(), remove_error);
-      }
-    }
-  }
+  ~PushdownDb() = default;
 
   Database& GetDb() { return *db_; }
 
@@ -151,6 +130,11 @@ class PushdownDb {
         return false;
       }
       res.Value().Drain();
+      if (res.Value().GetStatus() != Status::kSuccess) {
+        std::cerr << "Setup execution failed on: " << sql
+                  << " status: " << ToString(res.Value().GetStatus()) << "\n";
+        return false;
+      }
     }
 
     // Create indexes on tables for index scan / index join rules. A silently
@@ -190,19 +174,29 @@ class PushdownDb {
     for (const char* table : {"t1", "t2", "t3"}) {
       StatusOr<QueryResult> analyzed =
           engine.Execute(ctx, std::string("ANALYZE ") + table + ";");
-      if (analyzed.HasValue()) {
-        analyzed.Value().Drain();
-      } else {
+      if (!analyzed.HasValue()) {
         std::cerr << "Setup ANALYZE failed on " << table
                   << " err: " << engine.LastError() << "\n";
         return false;
       }
+      analyzed.Value().Drain();
+      if (analyzed.Value().GetStatus() != Status::kSuccess) {
+        std::cerr << "Setup ANALYZE execution failed on " << table
+                  << " status: " << ToString(analyzed.Value().GetStatus())
+                  << "\n";
+        return false;
+      }
+    }
+    const Status commit_status = ctx.PreCommit();
+    if (commit_status != Status::kSuccess) {
+      std::cerr << "Setup PreCommit failed: " << ToString(commit_status)
+                << "\n";
+      return false;
     }
     return true;
   }
 
-  std::string name_;
-  std::unique_ptr<Database> db_;
+  ScopedDb db_;
 };
 
 std::optional<int64_t> RunScalarCount(Database& db, TransactionContext& ctx,
