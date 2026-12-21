@@ -167,6 +167,12 @@ TEST_F(QueryMemoryTest, EstimateValueBytes_AllTypes_ReturnsExpectedByteSizes) {
   EXPECT_EQ(EstimateValueBytes(Value(1)), 40U);
   EXPECT_EQ(EstimateValueBytes(Value(2.5)), 40U);
   EXPECT_EQ(EstimateValueBytes(Value::Date("2024-01-01")), 40U);
+  EXPECT_EQ(EstimateValueBytes(Value::TimeFromNanos(123)), 40U);
+  EXPECT_EQ(EstimateValueBytes(Value::Timestamp({42, 7, 0})), 48U);
+  EXPECT_EQ(EstimateValueBytes(Value::Datetime({42, 7, 0})), 48U);
+  const Value iv = Value::Interval({1, 2, 3});
+  EXPECT_EQ(EstimateValueBytes(iv), 32U + iv.owned_data.RetainedHeapBytes());
+  EXPECT_GT(EstimateValueBytes(iv), 32U + 24U);
   EXPECT_EQ(EstimateValueBytes(Value(std::string("hello"))), 37U);
   EXPECT_EQ(EstimateRowBytes(Row()), 64U);
   EXPECT_EQ(EstimateRowBytes(Row({Value(1), Value(std::string("hi"))})),

@@ -68,9 +68,15 @@ class QueryMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     case ValueType::kInt64:
     case ValueType::kDouble:
     case ValueType::kDate:
+    case ValueType::kTime:
       return kBase + 8;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      return kBase + sizeof(TimestampValue);
     case ValueType::kNumeric:
       return kBase + 24;
+    case ValueType::kInterval:
+      return kBase + value.owned_data.RetainedHeapBytes();
     case ValueType::kVarChar:
     case ValueType::kBytes:
       return kBase + value.value.varchar_value.size();
