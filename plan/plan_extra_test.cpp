@@ -28,6 +28,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
@@ -401,6 +402,91 @@ TEST(GroupByPlanExtraTest, DumpAndCardinalityCaps) {
   std::string dump = DumpToString(plan);
   EXPECT_NE(dump.find("GroupByFinish"), std::string::npos);
   EXPECT_NE(dump.find("Values (rows=4)"), std::string::npos);
+}
+
+TEST(GroupByPlanExtraTest, EstimatesDistinctGroupsWithFdAndGuards) {
+  const Schema sc(
+      "t", {Column("id", ValueType::kInt64), Column("city", ValueType::kInt64),
+            Column("state", ValueType::kInt64)});
+  const Schema out_sc("out", {Column("city", ValueType::kInt64),
+                              Column("state", ValueType::kInt64),
+                              Column("cnt", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  st.Assign(4000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 4000, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 50, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 4000, 0, 10, {}, {},
+                                       {}, {}, 0.0, 0.0, 0.0, 8.0)},
+            0, true);
+  st.SetFunctionalDepsForTesting({stats::FunctionalDependencyStat{
+      .determinant_cols = {1}, .dependent_col = 2, .degree = 1.0}});
+  const auto full = std::make_shared<FullScanPlan>(tbl, st);
+  const auto narrowed =
+      std::make_shared<FullScanPlan>(*full, std::vector<slot_t>{1, 2});
+  TableStatistics unmeasured_st(sc);
+  unmeasured_st.Assign(
+      4000,
+      {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64),
+       ColumnStats(ValueType::kInt64)},
+      0, false);
+  const auto unmeasured = std::make_shared<FullScanPlan>(tbl, unmeasured_st);
+  TableStatistics empty_st(sc);
+  empty_st.Assign(0,
+                  {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                             {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                             {}, {}, 0.0),
+                   ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {},
+                                             {}, {}, 0.0)},
+                  0, true);
+  const auto empty = std::make_shared<FullScanPlan>(tbl, empty_st);
+  const auto make_stmt = [](std::vector<Expression> keys) {
+    auto s = std::make_shared<SelectStatement>();
+    s->SetGroupBy(std::move(keys));
+    return s;
+  };
+  const auto fd_stmt = make_stmt({ColumnValueExp(ColumnName("t", "city")),
+                                  ColumnValueExp(ColumnName("t", "state"))});
+  const auto having_stmt =
+      make_stmt({ColumnValueExp(ColumnName("t", "city")),
+                 ColumnValueExp(ColumnName("t", "state"))});
+  having_stmt->SetHaving(BinaryExpressionExp(
+      AggregateExpressionExp(AggregationType::kCount,
+                             ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1}))));
+  const auto expr_stmt =
+      make_stmt({BinaryExpressionExp(ColumnValueExp(ColumnName("t", "city")),
+                                     BinaryOperation::kAdd,
+                                     ConstantValueExp(Value(int64_t{1}))),
+                 ColumnValueExp(ColumnName("t", "state"))});
+  const auto group_by_all_stmt =
+      make_stmt({ColumnValueExp(ColumnName("t", "city"))});
+  group_by_all_stmt->SetGroupByAll(true);
+  const auto empty_keys_stmt = std::make_shared<SelectStatement>();
+
+  const GroupByPlan with_fd(narrowed, fd_stmt, out_sc, true);
+  const GroupByPlan with_limit(narrowed, fd_stmt, out_sc, true, size_t{10});
+  const GroupByPlan with_having(narrowed, having_stmt, out_sc, true);
+  const GroupByPlan with_unmeasured(unmeasured, fd_stmt, out_sc, true);
+  const GroupByPlan with_empty(empty, fd_stmt, out_sc, true);
+  const GroupByPlan with_expr(narrowed, expr_stmt, out_sc, true);
+  const GroupByPlan with_group_by_all(narrowed, group_by_all_stmt, out_sc,
+                                      true);
+  const GroupByPlan with_empty_keys(narrowed, empty_keys_stmt, out_sc, true);
+  const GroupByPlan ungrouped(narrowed, fd_stmt, out_sc, false);
+
+  EXPECT_EQ(with_fd.EmitRowCount(), 50U);
+  EXPECT_EQ(with_limit.EmitRowCount(), 10U);
+  EXPECT_EQ(with_having.EmitRowCount(), 50U);
+  EXPECT_EQ(with_unmeasured.EmitRowCount(), 4000U);
+  EXPECT_EQ(with_empty.EmitRowCount(), 0U);
+  EXPECT_EQ(with_expr.EmitRowCount(), 4000U);
+  EXPECT_EQ(with_group_by_all.EmitRowCount(), 4000U);
+  EXPECT_EQ(with_empty_keys.EmitRowCount(), 4000U);
+  EXPECT_EQ(ungrouped.EmitRowCount(), 1U);
 }
 
 class SkipScanDistinctPlanExtraTest : public ::testing::Test {

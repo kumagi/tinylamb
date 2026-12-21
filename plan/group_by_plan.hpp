@@ -19,15 +19,7 @@ class GroupByPlan final : public PlanBase {
  public:
   GroupByPlan(Plan child, std::shared_ptr<const SelectStatement> statement,
               Schema output_schema, bool grouped = false,
-              std::optional<size_t> finite_limit = std::nullopt)
-      : child_(std::move(child)),
-        statement_(std::move(statement)),
-        output_schema_(std::move(output_schema)),
-        grouped_(grouped),
-        stats_(plan_detail::MakeSchemaStats(output_schema_, [&] {
-          const size_t base = grouped_ ? child_->EmitRowCount() : 1;
-          return finite_limit ? std::min(base, *finite_limit) : base;
-        }())) {}
+              std::optional<size_t> finite_limit = std::nullopt);
   GroupByPlan(const GroupByPlan&) = delete;
   GroupByPlan(GroupByPlan&&) = delete;
   GroupByPlan& operator=(const GroupByPlan&) = delete;
