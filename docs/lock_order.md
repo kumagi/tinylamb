@@ -175,13 +175,7 @@ waiting on an outer one.
       is a copy-on-write snapshot published under `hooks_mu_` so `Release()`
       stays off the mutex) are acquired without holding `PageRef`, block-table
       locks, `VersionShard::mutex`, or pipeline `source_mu`.
-    - Executor caches, pools, and operator instance locks (`executor/`):
-      - `SharedBaseRelationCache::Shard::mu`
-        (`executor/detail/subquery_runtime.hpp`, 16 independent shards):
-        short single-shard locks protecting shared base-relation caching and
-        in-flight singleflight condition-variable waits (`WaitChannel::cv`),
-        never nested across shards and never held across storage/page locks or
-        `TryReserveWithReclaim`.
+    - Executor operator instance locks (`executor/`):
       - Per-operator instance locks — `ExecutorBase::status_mu_` (sticky status
         across workers) and `FullScan::state_mutex_` (`executor/full_scan.hpp`)
         — are operator-local leaves ordered strictly below pipeline/source
