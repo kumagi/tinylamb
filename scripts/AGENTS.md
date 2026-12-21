@@ -67,6 +67,13 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   Peak RSS), high-cardinality GROUP BY, multi-table JOIN, and OLTP; emits JSON
   and Markdown tables with geomean, median, p90, win rate, and drop-best-1
   metrics.
+- `ce_bench.py` — opt-in offline cardinality-estimation harness (`run` /
+  `compare` / `list-queries`, stdlib-only, no network fetch) over a built
+  `tinylamb` binary; parses `EXPLAIN (ANALYZE, FORMAT JSON)` and text
+  `EXPLAIN ANALYZE` (`Plan nodes:`) for a deterministic synthetic suite (skew,
+  MCV, range, correlation, FD, OR/IN, PK-FK, composite, SEMI/ANTI, LEFT/FULL,
+  3-way joins) or external `--data-dir` SQL+CSV suites (JOB / STATS-CEB),
+  emitting JSON and Markdown `q-error` summaries (geomean/p50/p90/p99/max).
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).
