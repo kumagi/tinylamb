@@ -53,6 +53,29 @@ TEST(SqlEngineExplainTest, ExplanationOutlivesPhysicalPlan) {
   EXPECT_NE(text.find("  Optimizer fallback: no input"), std::string::npos);
 }
 
+TEST(SqlEngineExplainTest, TruncationAndDegradedSearchRenderWithoutSteps) {
+  Plan plan = std::make_shared<DummyScanPlan>();
+  plan->SetExplainInfo({.local_cost = 1.5,
+                        .cumulative_cost = 2.5,
+                        .truncation_reason = "step_budget"});
+  plan->MarkSearchIncomplete();
+  std::weak_ptr<PlanBase> lifetime = plan;
+  auto source = std::make_shared<ConstantExecutor>(Row{});
+
+  auto exec = WithPlanExplain(source, std::move(plan));
+  ASSERT_TRUE(lifetime.expired());
+  std::ostringstream out;
+  exec->Explain(out, 0);
+
+  const auto text = out.str();
+  EXPECT_NE(text.find("Search: truncated=step_budget degraded=true"),
+            std::string::npos)
+      << text;
+  EXPECT_NE(text.find("Plan nodes:"), std::string::npos) << text;
+  EXPECT_NE(text.find("DummyScan est_rows=1 cost=1.5/2.5"), std::string::npos)
+      << text;
+}
+
 // Executes one statement and returns the materialized rows.  A prepare or
 // execution failure surfaces as a runtime_error carrying the diagnostic.
 // Routes through Execute() so the rows carry the projected user columns.

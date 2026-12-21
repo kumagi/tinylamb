@@ -4729,7 +4729,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
                       MakeGroupedBinder());
     return Executor{};
   }
-  return PipelineLowering::LowerToExecutor(root_plan, ctx, opts);
+  ASSIGN_OR_RETURN(Executor, exec,
+                   PipelineLowering::LowerToExecutor(root_plan, ctx, opts));
+  const bool root_rows_exact = !opts.apply_post_distinct &&
+                               !opts.post_limit.has_value() &&
+                               opts.post_offset == 0;
+  return WithPlanExplain(std::move(exec), std::move(root_plan), nullptr,
+                         nullptr, root_rows_exact);
 }
 
 namespace {
@@ -10750,6 +10756,22 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         pending_ce_feedback->estimated_rows, pending_ce_feedback->generation,
         ctx.txn_.CancelSignal());
   }
+  const bool explain_root_rows_exact =
+      !(needs_distinct && exec_plan == plan &&
+        !exec_plan->EnforcesDistinct()) &&
+      distinct_on_exprs.empty() && !(sel.HasLimit() && sel.Limit() == 0) &&
+      !((sel.HasLimit() || sel.Offset() != 0) &&
+        !exec_plan->EnforcesLimit(sel.Limit(), sel.Offset()));
+  auto wrap_select_explain = [&](Executor ex) {
+    if (exec_plan != plan) {
+      exec_plan->SetExplainInfo(plan->ExplainInfo());
+      if (plan->SearchIncomplete()) {
+        exec_plan->MarkSearchIncomplete();
+      }
+    }
+    return WithPlanExplain(std::move(ex), std::move(exec_plan), nullptr,
+                           nullptr, explain_root_rows_exact);
+  };
   if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
     if (bounded) {
@@ -10800,7 +10822,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     compiled->database = database_;
     compiled->epoch = database_->SchemaEpoch();
     if (!IsCatalogClean(ctx, *database_)) {
-      return WithPlanExplain(std::move(executor), std::move(plan));
+      return wrap_select_explain(std::move(executor));
     }
     compiled->opt_bits = CurrentPlanOptToggleBits();
     compiled->parameters = plan_cache_parameters_;
@@ -10865,7 +10887,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     StoreThreadCompiledPlan(plan_cache_fingerprint_, std::move(compiled));
   }
-  return WithPlanExplain(std::move(executor), std::move(plan));
+  return wrap_select_explain(std::move(executor));
 }
 
 optional<Executor> SqlEngine::ServeFromPlanCache(

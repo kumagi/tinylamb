@@ -199,4 +199,70 @@ TEST_F(SqlExplainFormatCoverageTest, AnalyzeRunsTheQueryAndReportsRuntime) {
       "SELECT * FROM t");
 }
 
+TEST_F(SqlExplainFormatCoverageTest,
+       PerNodeObservabilityBuildSideQErrorAndJson) {
+  auto render = [&](const std::string& sql) {
+    const auto rows = RunSql(engine_.get(), context_.get(), sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text += r[0].AsStringView();
+      text += '\n';
+    }
+    return text;
+  };
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE empty_t(id INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE unanalyzed_t(id INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO unanalyzed_t VALUES (1), (2), (3)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE stale_t(id INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO stale_t VALUES (1), (2), (3)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE o");
+  RunSql(engine_.get(), context_.get(), "ANALYZE c");
+  RunSql(engine_.get(), context_.get(), "ANALYZE empty_t");
+  RunSql(engine_.get(), context_.get(), "ANALYZE stale_t");
+  RunSql(engine_.get(), context_.get(), "DELETE FROM stale_t");
+
+  const std::string join_plan =
+      render("EXPLAIN ANALYZE SELECT name, amt FROM o JOIN c ON o.c = c.id");
+  const std::string zero_zero =
+      render("EXPLAIN ANALYZE SELECT id FROM empty_t");
+  const std::string zero_est =
+      render("EXPLAIN ANALYZE SELECT id FROM unanalyzed_t");
+  const std::string zero_actual =
+      render("EXPLAIN ANALYZE SELECT id FROM stale_t");
+  const std::string json_plan = render(
+      "EXPLAIN (ANALYZE, FORMAT JSON) "
+      "SELECT name, amt FROM o JOIN c ON o.c = c.id");
+
+  EXPECT_NE(join_plan.find("Plan nodes:"), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("est_rows="), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("cost="), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("actual_rows=3"), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("q_error="), std::string::npos) << join_plan;
+  EXPECT_NE(join_plan.find("Q-Error: "), std::string::npos) << join_plan;
+  EXPECT_TRUE(join_plan.find("build_side=left") != std::string::npos ||
+              join_plan.find("build_side=right") != std::string::npos)
+      << join_plan;
+
+  EXPECT_NE(zero_zero.find("q_error=0/0"), std::string::npos) << zero_zero;
+  EXPECT_NE(zero_est.find("q_error=zero_est(0/3)"), std::string::npos)
+      << zero_est;
+  EXPECT_NE(zero_actual.find("q_error=zero_actual(3/0)"), std::string::npos)
+      << zero_actual;
+  for (const std::string* p :
+       {&join_plan, &zero_zero, &zero_est, &zero_actual, &json_plan}) {
+    EXPECT_EQ(p->find("q_error=inf"), std::string::npos) << *p;
+    EXPECT_EQ(p->find("q_error=nan"), std::string::npos) << *p;
+    EXPECT_EQ(p->find("Q-Error: inf"), std::string::npos) << *p;
+    EXPECT_EQ(p->find("Q-Error: nan"), std::string::npos) << *p;
+  }
+
+  EXPECT_NE(json_plan.find("\"nodes\":["), std::string::npos) << json_plan;
+  EXPECT_NE(json_plan.find("\"q_error\":"), std::string::npos) << json_plan;
+  EXPECT_NE(json_plan.find("\"search_incomplete\":"), std::string::npos)
+      << json_plan;
+  EXPECT_NE(json_plan.find("\"build_side\":"), std::string::npos) << json_plan;
+}
+
 }  // namespace tinylamb

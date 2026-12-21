@@ -1,7 +1,9 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <iomanip>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -39,7 +41,17 @@
 #include "expression/statement.hpp"
 #include "page/page_manager.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/incremental_sort_plan.hpp"
+#include "plan/limit_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/optimizer.hpp"
+#include "plan/product_plan.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/set_operation_plan.hpp"
+#include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
@@ -579,10 +591,257 @@ bool ExpandStructInsertValue(const Value& single, size_t width,
   *out = std::move(expanded);
   return true;
 }
+struct PlanNodeExplain {
+  size_t depth{0};
+  Str label;
+  size_t est_rows{0};
+  optional<double> local_cost;
+  optional<double> cumulative_cost;
+  optional<bool> build_left;
+  bool dynamic_filter{false};
+  bool row_preserving_unary{false};
+  bool shares_root_rows{false};
+  Str truncation_reason;
+  Str fallback_reason;
+};
+Str FormatExplainCost(double v) {
+  if (!std::isfinite(v)) {
+    return "n/a";
+  }
+  std::ostringstream oss;
+  oss << v;
+  return oss.str();
+}
+Str FormatQError(size_t est_rows, uint64_t actual_rows) {
+  if (est_rows == 0 && actual_rows == 0) {
+    return "0/0";
+  }
+  if (est_rows == 0) {
+    return "zero_est(0/" + to_string(actual_rows) + ")";
+  }
+  if (actual_rows == 0) {
+    return "zero_actual(" + to_string(est_rows) + "/0)";
+  }
+  const double e = static_cast<double>(est_rows);
+  const double a = static_cast<double>(actual_rows);
+  const double q = std::max(e / a, a / e);
+  if (!std::isfinite(q)) {
+    return "overflow";
+  }
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(2) << q;
+  return oss.str();
+}
+// Keep labels aligned with present operator kinds only (avoiding "Filter",
+// "ValuesExecutor", "EmptyResult", "SubqueryScan", and table/predicate text)
+// so EXPLAIN [plan_not_contains=...] checks stay exact.
+SV PlanNodeExplainLabel(const PlanBase& p) {
+  switch (p.NodeKind()) {
+    case PlanKind::kFullScan:
+      return "FullScan";
+    case PlanKind::kIndexScan:
+      return "IndexScan";
+    case PlanKind::kIndexOnlyScan:
+      return "IndexOnlyScan";
+    case PlanKind::kBitmapScan:
+      return "BitmapScan";
+    case PlanKind::kMultiIndexCoveringScan:
+      return "MultiIndexCoveringScan";
+    case PlanKind::kMinMaxIndex:
+      return "MinMaxIndex";
+    case PlanKind::kValues:
+      return "Values";
+    case PlanKind::kDummyScan:
+      return "DummyScan";
+    case PlanKind::kEmpty:
+      return "Empty";
+    case PlanKind::kSelection:
+      return "Selection";
+    case PlanKind::kProjection:
+      return "Projection";
+    case PlanKind::kRelationRename:
+      return "Rename";
+    case PlanKind::kLimit:
+      return "Limit";
+    case PlanKind::kSort:
+      return "Sort";
+    case PlanKind::kIncrementalSort:
+      return "IncrementalSort";
+    case PlanKind::kTopN:
+      return "TopN";
+    case PlanKind::kDistinct:
+      return "Distinct";
+    case PlanKind::kSortDistinct:
+      return "SortDistinct";
+    case PlanKind::kSkipScanDistinct:
+      return "SkipScanDistinct";
+    case PlanKind::kAggregation:
+      return "Aggregate";
+    case PlanKind::kWindow:
+      return "Window";
+    case PlanKind::kProduct: {
+      const auto& prod = static_cast<const ProductPlan&>(p);
+      if (prod.Right() == nullptr) {
+        return "LookupJoin";
+      }
+      if (!prod.LeftKeys().empty()) {
+        return "HashJoin";
+      }
+      return prod.PrefersBatchNestedLoop() ? "BatchNestedLoopJoin"
+                                           : "NestedLoopJoin";
+    }
+    case PlanKind::kMergeJoin:
+      return "MergeJoin";
+    case PlanKind::kBandJoin:
+      return "BandJoin";
+    case PlanKind::kZigZagJoin:
+      return "ZigZagJoin";
+    case PlanKind::kLateMaterializationJoin:
+      return "LateMaterializationJoin";
+    case PlanKind::kSetOperation:
+      return "SetOperation";
+    case PlanKind::kSample:
+      return "Sample";
+    case PlanKind::kUnnest:
+      return "Unnest";
+    case PlanKind::kApply:
+      return "Apply";
+    case PlanKind::kRecursiveCte:
+      return "RecursiveCte";
+    case PlanKind::kGroupBy:
+      return "GroupBy";
+    case PlanKind::kDerivedInput:
+      return "DerivedInput";
+    case PlanKind::kOther:
+      return "PlanNode";
+  }
+  return "PlanNode";
+}
+vector<const PlanBase*> CollectPlanExplainChildren(const PlanBase& p) {
+  vector<const PlanBase*> out;
+  auto push = [&](const Plan& c) {
+    if (c != nullptr) {
+      out.push_back(c.get());
+    }
+  };
+  switch (p.NodeKind()) {
+    case PlanKind::kEmpty:
+      // EmptyPlan retains its child strictly for schema metadata; it is never
+      // executed, so do not expose eliminated subtrees in EXPLAIN.
+      return out;
+    case PlanKind::kProduct: {
+      const auto& n = static_cast<const ProductPlan&>(p);
+      push(n.Left());
+      push(n.Right());
+      return out;
+    }
+    case PlanKind::kSelection:
+      push(static_cast<const SelectionPlan&>(p).Src());
+      return out;
+    case PlanKind::kProjection:
+      push(static_cast<const ProjectionPlan&>(p).GetSource());
+      return out;
+    case PlanKind::kRelationRename:
+      push(static_cast<const RelationRenamePlan&>(p).GetSource());
+      return out;
+    case PlanKind::kLimit:
+      push(static_cast<const LimitPlan&>(p).Src());
+      return out;
+    case PlanKind::kSort:
+      push(static_cast<const SortPlan&>(p).Child());
+      return out;
+    case PlanKind::kIncrementalSort:
+      push(static_cast<const IncrementalSortPlan&>(p).Child());
+      return out;
+    case PlanKind::kTopN:
+      push(static_cast<const TopNPlan&>(p).Child());
+      return out;
+    case PlanKind::kMergeJoin: {
+      const auto& n = static_cast<const MergeJoinPlan&>(p);
+      push(n.Left());
+      push(n.Right());
+      return out;
+    }
+    case PlanKind::kSetOperation:
+      for (const Plan& c : static_cast<const SetOperationPlan&>(p).Children()) {
+        push(c);
+      }
+      return out;
+    default:
+      for (const PlanBase* c : p.PlanChildren()) {
+        if (c != nullptr) {
+          out.push_back(c);
+        }
+      }
+      return out;
+  }
+}
+vector<PlanNodeExplain> SnapshotPlanNodes(const PlanBase* root,
+                                          bool root_rows_exact) {
+  constexpr size_t kMaxDepth = 64;
+  constexpr size_t kMaxNodes = 256;
+  vector<PlanNodeExplain> nodes;
+  if (root == nullptr) {
+    return nodes;
+  }
+  struct Frame {
+    const PlanBase* node;
+    size_t depth;
+    bool shares_root;
+  };
+  vector<Frame> stack;
+  stack.push_back({root, 0, root_rows_exact});
+  while (!stack.empty() && nodes.size() < kMaxNodes) {
+    const Frame f = stack.back();
+    stack.pop_back();
+    const PlanBase& p = *f.node;
+    const auto& pi = p.ExplainInfo();
+    const PlanKind kind = p.NodeKind();
+    PlanNodeExplain entry;
+    entry.depth = f.depth;
+    entry.label = Str(PlanNodeExplainLabel(p));
+    entry.est_rows = p.EmitRowCount();
+    entry.local_cost = pi.local_cost;
+    entry.cumulative_cost = pi.cumulative_cost;
+    if (kind == PlanKind::kProduct) {
+      const auto& prod = static_cast<const ProductPlan&>(p);
+      if (prod.Right() != nullptr && !prod.LeftKeys().empty()) {
+        entry.build_left = prod.BuildLeft();
+      }
+      entry.dynamic_filter = prod.PrefersDynamicFilter();
+    }
+    entry.row_preserving_unary =
+        kind == PlanKind::kProjection || kind == PlanKind::kRelationRename ||
+        kind == PlanKind::kSort || kind == PlanKind::kIncrementalSort ||
+        kind == PlanKind::kWindow;
+    entry.shares_root_rows = f.shares_root;
+    entry.truncation_reason = pi.truncation_reason;
+    entry.fallback_reason = pi.fallback_reason;
+    const bool preserve = entry.row_preserving_unary;
+    nodes.push_back(std::move(entry));
+    if (f.depth + 1 >= kMaxDepth) {
+      continue;
+    }
+    const vector<const PlanBase*> children = CollectPlanExplainChildren(p);
+    const bool child_shares = f.shares_root && preserve && children.size() == 1;
+    for (size_t i = children.size(); i > 0; --i) {
+      stack.push_back({children[i - 1], f.depth + 1, child_shares});
+    }
+  }
+  return nodes;
+}
 class PlannedExplainExecutor final : public ExecutorBase {
  public:
-  PlannedExplainExecutor(Executor inner, PlanExplainInfo info, size_t rows)
-      : info_(std::move(info)), rows_(rows), inner_(std::move(inner)) {}
+  PlannedExplainExecutor(Executor inner, PlanExplainInfo info, size_t rows,
+                         vector<PlanNodeExplain> nodes = {},
+                         bool search_incomplete = false,
+                         bool root_rows_exact = true)
+      : info_(std::move(info)),
+        rows_(rows),
+        nodes_(std::move(nodes)),
+        search_incomplete_(search_incomplete),
+        root_rows_exact_(root_rows_exact),
+        inner_(std::move(inner)) {}
   size_t NextBatch(DataChunk* dst, size_t max_rows) override {
     return inner_->NextBatch(dst, max_rows);
   }
@@ -605,13 +864,14 @@ class PlannedExplainExecutor final : public ExecutorBase {
     if (info.local_cost.has_value() || info.cumulative_cost.has_value()) {
       out << "\n" << pad << "Cost:";
       if (info.local_cost.has_value()) {
-        out << " local=" << *info.local_cost;
+        out << " local=" << FormatExplainCost(*info.local_cost);
       }
       if (info.cumulative_cost.has_value()) {
-        out << " cumulative=" << *info.cumulative_cost;
+        out << " cumulative=" << FormatExplainCost(*info.cumulative_cost);
       }
     }
-    if (info.memo_groups.has_value() || info.consumed_steps.has_value()) {
+    if (info.memo_groups.has_value() || info.consumed_steps.has_value() ||
+        !info.truncation_reason.empty() || search_incomplete_) {
       out << "\n" << pad << "Search:";
       if (info.memo_groups.has_value()) {
         out << " groups=" << *info.memo_groups;
@@ -621,9 +881,11 @@ class PlannedExplainExecutor final : public ExecutorBase {
       }
       if (info.consumed_steps.has_value()) {
         out << " steps=" << *info.consumed_steps;
-      }
-      if (info.step_budget.has_value()) {
-        out << "/" << *info.step_budget;
+        if (info.step_budget.has_value()) {
+          out << "/" << *info.step_budget;
+        }
+      } else if (info.step_budget.has_value()) {
+        out << " budget=" << *info.step_budget;
       }
       if (info.query_complexity_score.has_value()) {
         out << " complexity=" << *info.query_complexity_score;
@@ -631,21 +893,92 @@ class PlannedExplainExecutor final : public ExecutorBase {
       if (!info.truncation_reason.empty()) {
         out << " truncated=" << info.truncation_reason;
       }
+      if (!info.fallback_reason.empty()) {
+        out << " degraded=" << info.fallback_reason;
+      } else if (search_incomplete_) {
+        out << " degraded=true";
+      }
     }
     if (!info.fallback_reason.empty()) {
       out << "\n" << pad << "Optimizer fallback: " << info.fallback_reason;
+    }
+    // Emit per-node stats after Rule:/Search:/Optimizer fallback: so callers
+    // that truncate before "Rule:" keep counting only the main plan tree.
+    if (!nodes_.empty()) {
+      out << "\n" << pad << "Plan nodes:";
+      for (const PlanNodeExplain& n : nodes_) {
+        out << "\n"
+            << pad << "  " << Str(n.depth * 2, ' ') << n.label
+            << " est_rows=" << n.est_rows;
+        if (n.local_cost.has_value() || n.cumulative_cost.has_value()) {
+          out << " cost="
+              << (n.local_cost.has_value() ? FormatExplainCost(*n.local_cost)
+                                           : "n/a")
+              << "/"
+              << (n.cumulative_cost.has_value()
+                      ? FormatExplainCost(*n.cumulative_cost)
+                      : "n/a");
+        }
+        if (n.build_left.has_value()) {
+          out << " build_side=" << (*n.build_left ? "left" : "right");
+        }
+        if (n.dynamic_filter) {
+          out << " dynamic_filter=true";
+        }
+        if (observed_root_rows_.has_value()) {
+          if (n.shares_root_rows) {
+            out << " actual_rows=" << *observed_root_rows_ << " q_error="
+                << FormatQError(n.est_rows, *observed_root_rows_);
+          } else {
+            out << " actual_rows=n/a q_error=n/a";
+          }
+        }
+        if (!n.truncation_reason.empty()) {
+          out << " truncated=" << n.truncation_reason;
+        }
+        if (!n.fallback_reason.empty()) {
+          out << " degraded=" << n.fallback_reason;
+        }
+      }
     }
   }
   Status GetStatus() const override { return inner_->GetStatus(); }
   [[nodiscard]] const Executor& Inner() const noexcept { return inner_; }
   [[nodiscard]] const PlanExplainInfo& Info() const noexcept { return info_; }
   [[nodiscard]] size_t EstimatedRows() const noexcept { return rows_; }
+  [[nodiscard]] const vector<PlanNodeExplain>& Nodes() const noexcept {
+    return nodes_;
+  }
+  [[nodiscard]] bool SearchIncomplete() const noexcept {
+    return search_incomplete_;
+  }
+  [[nodiscard]] bool RootRowsExact() const noexcept { return root_rows_exact_; }
+  void SetObservedRootRows(uint64_t rows) const noexcept {
+    observed_root_rows_ = rows;
+  }
 
  private:
   PlanExplainInfo info_;
   size_t rows_;
+  vector<PlanNodeExplain> nodes_;
+  bool search_incomplete_{false};
+  bool root_rows_exact_{true};
+  mutable optional<uint64_t> observed_root_rows_;
   Executor inner_;
 };
+const PlannedExplainExecutor* FindPlannedExplain(const ExecutorBase* exec) {
+  while (exec != nullptr) {
+    if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
+      return w;
+    }
+    if (const ExecutorBase* inner = UnwrapCeFeedbackObserver(exec)) {
+      exec = inner;
+      continue;
+    }
+    break;
+  }
+  return nullptr;
+}
 const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
   while (exec != nullptr) {
     if (const auto* w = dynamic_cast<const PlannedExplainExecutor*>(exec)) {
@@ -1856,7 +2189,7 @@ vector<Column> SchemaColumns(const Schema& schema) {
   return cols;
 }
 Executor WithPlanExplain(Executor executor, Plan plan, vector<VT>* output_types,
-                         vector<Column>* output_columns) {
+                         vector<Column>* output_columns, bool root_rows_exact) {
   if (!executor || !plan) {
     return executor;
   }
@@ -1869,11 +2202,18 @@ Executor WithPlanExplain(Executor executor, Plan plan, vector<VT>* output_types,
   const auto& info = plan->ExplainInfo();
   if (info.rule_name.empty() && info.physical_operator.empty() &&
       info.required_properties.empty() && info.provided_properties.empty() &&
-      info.applied_rules.empty() && info.fallback_reason.empty()) {
+      info.applied_rules.empty() && info.fallback_reason.empty() &&
+      info.truncation_reason.empty() && !info.local_cost.has_value() &&
+      !info.cumulative_cost.has_value() && !plan->SearchIncomplete()) {
     return executor;
   }
   const size_t rows = plan->EmitRowCount();
-  return make_shared<PlannedExplainExecutor>(std::move(executor), info, rows);
+  const bool search_incomplete = plan->SearchIncomplete();
+  vector<PlanNodeExplain> nodes =
+      SnapshotPlanNodes(plan.get(), root_rows_exact);
+  return make_shared<PlannedExplainExecutor>(
+      std::move(executor), info, rows, std::move(nodes), search_incomplete,
+      root_rows_exact);
 }
 optional<ExplainRequest> ParseExplain(SV sql) {
   SV rem = sql;
@@ -4209,6 +4549,11 @@ ExecOr SqlEngine::ExecuteExplain(
     }));
     exec_end = std::chrono::steady_clock::now();
   }
+  const PlannedExplainExecutor* planned_explain =
+      FindPlannedExplain(prepared.Value().get());
+  if (explain.analyze && planned_explain != nullptr) {
+    planned_explain->SetObservedRootRows(rows);
+  }
   std::ostringstream out;
   prepared.Value()->Explain(out, 0);
   if (explain.pipeline) {
@@ -4216,7 +4561,13 @@ ExecOr SqlEngine::ExecuteExplain(
     append_pipe(out, pipe != nullptr,
                 pipe != nullptr ? pipe->ExplainPipeline() : "");
   }
-  const Str body = out.str();
+  // Exclude the "Plan nodes:" summary from JoinElimination token matching so
+  // tokens like "n/a" or "cost" cannot collide with short table aliases.
+  Str body = out.str();
+  if (const size_t pn = body.find("\nPlan nodes:"); pn != kNpos) {
+    const size_t pipe_pos = body.find("\nPipeline:", pn);
+    body.erase(pn, pipe_pos == kNpos ? kNpos : pipe_pos - pn);
+  }
   constexpr std::array<SV, 4> kScans{"FullScan", "SeqScan", "IndexScan",
                                      "IndexOnlyScan"};
   if (has_inner &&
@@ -4252,8 +4603,12 @@ ExecOr SqlEngine::ExecuteExplain(
   const auto eager = std::min(eager_execution_duration_, total_prep);
   out << "\nPlanning Time: " << to_ms(total_prep - eager) << " ms";
   if (explain.analyze) {
-    out << "\nActual Rows: " << rows
-        << "\nExecution Time: " << to_ms((exec_end - plan_end) + eager)
+    out << "\nActual Rows: " << rows;
+    if (planned_explain != nullptr && planned_explain->RootRowsExact()) {
+      out << "\nQ-Error: "
+          << FormatQError(planned_explain->EstimatedRows(), rows);
+    }
+    out << "\nExecution Time: " << to_ms((exec_end - plan_end) + eager)
         << " ms";
     if (pm != nullptr || database_ != nullptr) {
       const auto [hits, misses] = read_cache();
@@ -4313,16 +4668,20 @@ ExecOr SqlEngine::ExecuteExplain(
       js << ",\"execution_ms\":" << to_ms((exec_end - plan_end) + eager)
          << ",\"actual_rows\":" << rows;
     }
-    if (const auto* pe = dynamic_cast<const PlannedExplainExecutor*>(
-            prepared.Value().get())) {
+    if (const auto* pe = planned_explain) {
       const auto& pi = pe->Info();
       js << ",\"rule\":\"" << json_escape(pi.rule_name)
          << "\",\"physical_operator\":\"" << json_escape(pi.physical_operator)
          << "\",\"estimated_rows\":" << pe->EstimatedRows();
-      if (pi.local_cost.has_value()) {
+      if (explain.analyze && pe->RootRowsExact()) {
+        js << ",\"q_error\":\""
+           << json_escape(FormatQError(pe->EstimatedRows(), rows)) << "\"";
+      }
+      if (pi.local_cost.has_value() && std::isfinite(*pi.local_cost)) {
         js << ",\"local_cost\":" << *pi.local_cost;
       }
-      if (pi.cumulative_cost.has_value()) {
+      if (pi.cumulative_cost.has_value() &&
+          std::isfinite(*pi.cumulative_cost)) {
         js << ",\"cumulative_cost\":" << *pi.cumulative_cost;
       }
       if (pi.consumed_steps.has_value()) {
@@ -4331,10 +4690,55 @@ ExecOr SqlEngine::ExecuteExplain(
       if (pi.step_budget.has_value()) {
         js << ",\"step_budget\":" << *pi.step_budget;
       }
+      js << ",\"search_incomplete\":"
+         << (pe->SearchIncomplete() ? "true" : "false");
       if (!pi.truncation_reason.empty()) {
         js << ",\"truncation_reason\":\"" << json_escape(pi.truncation_reason)
            << "\"";
       }
+      if (!pi.fallback_reason.empty()) {
+        js << ",\"fallback_reason\":\"" << json_escape(pi.fallback_reason)
+           << "\"";
+      }
+      js << ",\"nodes\":[";
+      for (size_t ni = 0; ni < pe->Nodes().size(); ++ni) {
+        const PlanNodeExplain& n = pe->Nodes()[ni];
+        if (ni > 0) js << ',';
+        js << "{\"depth\":" << n.depth << ",\"operator\":\""
+           << json_escape(n.label) << "\",\"est_rows\":" << n.est_rows;
+        if (n.local_cost.has_value() && std::isfinite(*n.local_cost)) {
+          js << ",\"local_cost\":" << *n.local_cost;
+        }
+        if (n.cumulative_cost.has_value() &&
+            std::isfinite(*n.cumulative_cost)) {
+          js << ",\"cumulative_cost\":" << *n.cumulative_cost;
+        }
+        if (n.build_left.has_value()) {
+          js << ",\"build_side\":\"" << (*n.build_left ? "left" : "right")
+             << "\"";
+        }
+        if (n.dynamic_filter) {
+          js << ",\"dynamic_filter\":true";
+        }
+        if (explain.analyze) {
+          if (n.shares_root_rows) {
+            js << ",\"actual_rows\":" << rows << ",\"q_error\":\""
+               << json_escape(FormatQError(n.est_rows, rows)) << "\"";
+          } else {
+            js << ",\"actual_rows\":null,\"q_error\":null";
+          }
+        }
+        if (!n.truncation_reason.empty()) {
+          js << ",\"truncation_reason\":\"" << json_escape(n.truncation_reason)
+             << "\"";
+        }
+        if (!n.fallback_reason.empty()) {
+          js << ",\"fallback_reason\":\"" << json_escape(n.fallback_reason)
+             << "\"";
+        }
+        js << '}';
+      }
+      js << ']';
     }
     js << ",\"plan_lines\":[";
     bool first = true;
