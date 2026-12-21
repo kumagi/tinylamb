@@ -1450,8 +1450,8 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
                         select.TrySelectProject(&ctx, input, project, &out));
 
   const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
-  ASSERT_EQ(fused, jit);
-  if (!jit) return;
+  ASSERT_EQ(fused, BytecodeEnabled());
+  if (!fused) return;
   ASSERT_EQ(out.Size(), 4U);
   ASSERT_EQ(out.ColumnCount(), outputs.size());
   EXPECT_EQ(out.RowAt(0), Row({Value("xyz"), Value(), Value(4), Value("xyz"),
@@ -1487,8 +1487,8 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   ASSERT_TRUE(select.ObservedRows());
   EXPECT_EQ(select.ObservedRows()->input, observed->input);
   EXPECT_EQ(select.ObservedRows()->output, observed->output);
-  EXPECT_EQ(select.FusedJitBatches(), 1U);
-  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), 1U);
+  EXPECT_EQ(select.FusedJitBatches(), jit ? 1U : 0U);
+  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), jit ? 1U : 0U);
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), 0U);
   ASSERT_EQ(input.Size(), 3U);
   EXPECT_EQ(input.MapRowIndex(1), 5U);
@@ -2769,6 +2769,168 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
 
   fast.Set("1");
   EXPECT_FALSE(LambProjectionStage::Match(0, predicate(true), schema));
+}
+
+TEST(HighProgramTest,
+     ComputedSlicesSurvivePassingRowsAndDistinctThirdOperands) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("p", ValueType::kVarChar),
+            Column("r", ValueType::kVarChar)});
+  auto replace = [](const char* third) {
+    return FunctionCallExp(
+        "replace",
+        {ColumnValueExp("t.s"), ColumnValueExp("t.p"), ColumnValueExp(third)});
+  };
+  const auto predicate = BinaryExpressionExp(
+      FunctionCallExp("length", {replace("t.r")}),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(0)));
+  const std::vector<NamedExpression> outputs{
+      {"shared", replace("t.r")},
+      {"other", replace("t.s")},
+      {"again", replace("t.r")},
+      {"size", FunctionCallExp("length", {replace("t.r")})}};
+  const Row data({Value("abc"), Value("a"), Value("P")});
+  auto source = std::make_shared<ValuesPlan>(schema, std::vector<Row>{data});
+  auto filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& map = stage->items.front();
+  const auto& roots = map.program.outputs;
+  ASSERT_EQ(roots.size(), 4U);
+  ASSERT_EQ(roots[0], roots[2]);
+  ASSERT_NE(roots[0], roots[1]);
+  auto match = LambFilterStage::Match(predicate, schema);
+  ASSERT_TRUE(match);
+  const auto& test = *match->predicate;
+  const LambScalar* programs[] = {&map.program};
+  const std::span<const size_t> columns[] = {test.inputs, map.inputs};
+  const auto links = test.program.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  const auto& ids = links->sources.front();
+  ASSERT_NE(ids[roots[0]], 0U);
+  EXPECT_EQ(test.program.code.at(ids[roots[0]] - 1).builtin,
+            ScalarFunctionId::kReplace);
+  EXPECT_EQ(ids[roots[1]], 0U);
+  EXPECT_NE(ids[roots[3]], 0U);
+
+  FilterOp select(predicate, schema, match,
+                  FilterOp::Estimate{*stage->filter_origin, 5, 3});
+  ProjectOp project(outputs, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), warm(schema), out;
+  input.Append(Row({Value("x"), Value("x"), Value()}));
+  input.Append(Row({Value("z"), Value("z"), Value("")}));
+  input.Append(data);
+  input.Append(Row({Value("aa"), Value("a"), Value(std::string(128, 'y'))}));
+  input.SetSelection(std::array<uint32_t, 5>{3, 1, 2, 0, 3});
+  for (bool compiled : {false, true}) {
+    if (compiled) {
+      bool exhausted = false;
+      for (size_t i = 0; i < kDefaultVectorSize; ++i) warm.Append(data);
+      for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(bool, ran,
+                          select.TrySelectProject(&ctx, input, project, &out));
+
+    ASSERT_TRUE(ran);
+    ASSERT_EQ(out.Size(), 3U);
+    EXPECT_EQ(out.RowAt(0), Row({Value(std::string(256, 'y')), Value("aaaa"),
+                                 Value(std::string(256, 'y')), Value(256)}));
+    EXPECT_EQ(out.RowAt(1),
+              Row({Value("Pbc"), Value("abcbc"), Value("Pbc"), Value(3)}));
+    EXPECT_EQ(out.RowAt(2), out.RowAt(0));
+    EXPECT_EQ(select.FusedJitBatches(),
+              compiled && JitInt64Kernels::Available() ? 1U : 0U);
+  }
+}
+
+TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("n", ValueType::kNumeric)});
+  const auto n = ColumnValueExp("t.n");
+  const auto sum = BinaryExpressionExp(n, kAdd, n);
+  const auto predicate = BinaryExpressionExp(sum, kGreaterThanEquals, n);
+  std::vector<NamedExpression> outputs{
+      {"sum", sum},
+      {"masked", FunctionCallExp("nullif", {sum, n})},
+      {"again", sum},
+      {"rounded", CastExpressionExp(sum, "INT64", true)}};
+  const Row data({Value::Numeric(Numeric128::FromInt64(7, 2))});
+  auto source = std::make_shared<ValuesPlan>(schema, std::vector<Row>{data});
+  auto filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 1U);
+  const auto& map = stage->items.front();
+  ASSERT_TRUE(map.program.BorrowsOutput());
+  ASSERT_EQ(map.program.outputs.size(), outputs.size());
+  EXPECT_EQ(map.program.outputs[0], map.program.outputs[2]);
+  const auto match = LambFilterStage::Match(predicate, schema);
+  ASSERT_TRUE(match && match->predicate);
+  const auto& root = *match->predicate;
+  const LambScalar* programs[] = {&map.program};
+  const std::span<const size_t> columns[] = {root.inputs, map.inputs};
+  const auto links = root.program.LinkPassingRows(programs, columns);
+  ASSERT_TRUE(links);
+  const auto sum_id = root.program.code.back().lhs;
+  ASSERT_EQ(root.program.code[sum_id].type, ValueType::kNumeric);
+  EXPECT_EQ(links->sources[0][map.program.outputs[0]], sum_id + 1U);
+
+  FilterOp select(predicate, schema, match,
+                  FilterOp::Estimate{*stage->filter_origin, 6, 4});
+  ProjectOp project(outputs, schema, {}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk input(schema), warm(schema), out;
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, large,
+                        Numeric128::Parse("12345678901234567890.1200"));
+  input.Append(Row({Value::Numeric(large)}));
+  input.Append(Row({Value::Numeric(Numeric128::Zero(3))}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value::Numeric(Numeric128::FromInt64(-17, 4))}));
+  input.Append(data);
+  input.SetSelection(std::array<uint32_t, 6>{0, 3, 4, 2, 1, 0});
+  for (bool compiled : {false, true}) {
+    if (compiled) {
+      bool exhausted = false;
+      for (size_t i = 0; i < kDefaultVectorSize; ++i) warm.Append(data);
+      for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+        ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+    }
+
+    ASSIGN_OR_ASSERT_FAIL(bool, ran,
+                          select.TrySelectProject(&ctx, input, project, &out));
+
+    ASSERT_TRUE(ran);
+    ASSERT_EQ(out.Size(), 4U);
+    size_t row = 0;
+    for (size_t lane : {0U, 2U, 4U, 5U}) {
+      const auto result = out.RowAt(row++);
+      for (size_t j = 0; j < outputs.size(); ++j) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, expected,
+            outputs[j].expression->TryEvaluate(input.RowAt(lane), schema));
+        ASSERT_EQ(result[j], expected);
+        if (expected.IsNumeric())
+          EXPECT_EQ(result[j].AsNumeric().Scale(),
+                    expected.AsNumeric().Scale());
+      }
+    }
+    EXPECT_EQ(select.FusedJitBatches(),
+              compiled && JitInt64Kernels::Available() ? 1U : 0U);
+  }
 }
 
 TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {

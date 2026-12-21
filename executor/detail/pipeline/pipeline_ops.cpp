@@ -4319,11 +4319,12 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
   auto finish_branch = [&](size_t parent, size_t child) {
     // Tree arms have one consumer. A DAG can reuse the left of NULLIF.
     if (LambScalar::SliceInput(code[parent].type)) {
-      values[parent] = code[child].kind == kInput
-                           ? load(stage.inputs[code[child].lhs]).Read()
-                       : stage.program.outputs.empty()
-                           ? std::move(values[child])
-                           : values[child];
+      values[parent] =
+          code[child].kind == kInput
+              ? load(stage.inputs[code[child].lhs]).Read()
+          : stage.program.outputs.empty() && !stage.program.IsPredicate()
+              ? std::move(values[child])
+              : values[child];
       return;
     }
     values[parent] = code[parent].kind != kNullIfError &&
@@ -4355,7 +4356,11 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
       case kInput:
         // Slice consumers borrow directly. A standalone root must publish
         // the selected value before the input batch is released.
-        if (LambScalar::SliceInput(inst.type) && id + 1 < code.size()) break;
+        if (LambScalar::SliceInput(inst.type)) {
+          if (id + 1 == code.size())
+            values[id] = load(stage.inputs[inst.lhs]).Read();
+          break;
+        }
         values[id] = reused ? *reused : load(stage.inputs[inst.lhs]).Read();
         break;
       case kLiteral: {
@@ -4674,7 +4679,11 @@ StatusOr<size_t> InterpretPassingRows(
     const DataChunk& input, const LambProjectionStage::Bound& filter,
     std::span<const LambProjectionStage::Bound* const> maps,
     const LambScalar::Dominance& links,
-    std::span<const LambScalar::Output> results, std::span<uint32_t> logical) {
+    std::span<const LambScalar::Output> results, std::span<uint32_t> logical,
+    QueryMemoryGrant& grant, LambStageArena* output) {
+  // The filter and all maps share the lane lifetime. Output descriptors
+  // belong to a distinct batch arena and survive subsequent lanes.
+  LambStageArena scratch(&grant);
   std::vector<Value> predicate(filter.stage.program.code.size());
   std::vector<Value> values;
   std::vector<std::vector<LambScalar::InstMeta>> controls;
@@ -4689,18 +4698,19 @@ StatusOr<size_t> InterpretPassingRows(
     auto load = [&](size_t slot) {
       return ScalarCell{&input.ColumnAt(slot), input.MapRowIndex(lane)};
     };
-    RETURN_IF_FAIL(
-        EvaluateStageLane(filter, predicate, links.filter_meta, load));
+    scratch.FinishLane();
+    RETURN_IF_FAIL(EvaluateStageLane(filter, predicate, links.filter_meta, load,
+                                     &scratch));
     if (predicate.back().IsNull() || !predicate.back().Truthy()) continue;
     logical[count] = static_cast<uint32_t>(lane);
     auto remaining = results;
     for (size_t i = 0; i < maps.size(); ++i) {
       const auto& program = maps[i]->stage.program;
       RETURN_IF_FAIL(EvaluateStageLane(*maps[i], values, controls[i], load,
-                                       nullptr, program.code.size(), predicate,
+                                       &scratch, program.code.size(), predicate,
                                        links.sources[i]));
       RETURN_IF_FAIL(
-          StoreStageRoots(program, values, remaining, count, nullptr));
+          StoreStageRoots(program, values, remaining, count, output));
     }
     ++count;
   }
@@ -5029,7 +5039,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       return false;
     }
   }
-  if (!native && (!ctx || !stage || needs_arena)) return false;
+  if (!native && (!ctx || !stage)) return false;
   // The fixed single-result scratch fits on the stack. For wider maps
   // reserve the full working set before allocating or invoking LLVM.
   QueryMemoryGrant::LocalBatchCache charge;
@@ -5115,11 +5125,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       constexpr size_t per_definition =
           sizeof(Value) + sizeof(LambScalar::InstMeta) + sizeof(uint32_t) +
           sizeof(LambScalar::Dominance::Alias);
-      return std::ranges::all_of(program.code,
-                                 [](const auto& inst) {
-                                   return LambScalar::ShareableType(inst);
-                                 }) &&
-             program.code.size() <= SIZE_MAX / per_definition &&
+      return program.code.size() <= SIZE_MAX / per_definition &&
              charge.Reserve(program.code.size() * per_definition);
     };
     if (!reserve(stage->stage.program)) return false;
@@ -5129,8 +5135,13 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       return stage->stage.program.LinkPassingRows(programs, columns);
     });
     if (!links || links->aliases.empty()) return false;
-    auto interpreted = InterpretPassingRows(input, *stage, maps_to_run, *links,
-                                            results, logical);
+    if (std::ranges::any_of(maps_to_run, [](const auto* map) {
+          return map->stage.program.BorrowsOutput();
+        }))
+      arena.emplace(&ctx->grant);
+    auto interpreted =
+        InterpretPassingRows(input, *stage, maps_to_run, *links, results,
+                             logical, ctx->grant, arena ? &*arena : nullptr);
     if (!interpreted.HasValue()) {
       if (BatchExpression::MustAbort(interpreted.GetStatus()))
         return interpreted.GetStatus();

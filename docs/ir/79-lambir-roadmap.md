@@ -165,7 +165,7 @@
 
 複数出力と通過行の定義共有に DATE を加えた。[SharedDateDefinitionsKeepDayAndNumericResultsDistinct](../../executor/high_ir_test.cpp) は月加算を一度だけ定義し、その結果を日付、日数、月差、月末の 4 出力に使う。選択行と NULL を含む通常評価・LLVM の出力と、フィルタから射影への定義の対応を検査する。
 
-フィルタ内の短絡と回復を命令ごとに解析し、通過時の評価が保証された固定幅の値を通常実行と LLVM で射影に渡す。[73 の通過条件](73-execution-contract.md) と [78 の真偽伝播の検証](78-verification.md) を参照。複数出力の内部で異なる分岐同士を統合する処理は残る。
+フィルタ内の短絡と回復を命令ごとに解析し、通過時の評価が保証された固定幅の値、NUMERIC と計算済み STRING・BYTES を通常実行と LLVM で射影に渡す。第 3 引数まで定義の一致を要求する。[73 の通過条件](73-execution-contract.md) と [78 の真偽伝播の検証](78-verification.md) を参照。複数出力の内部で異なる分岐同士を統合する処理は残る。
 
 残る W2.1 は共有 DAG 上の支配マスク、キーと状態更新をまたぐ部分式共有、INT64 以外への不変式移動の拡張。
 

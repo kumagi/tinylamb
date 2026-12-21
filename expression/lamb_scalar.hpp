@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -423,15 +424,8 @@ struct LambScalar {
   [[nodiscard]] static bool ConstantLeaf(const Inst& inst) noexcept {
     return inst.kind == Kind::kLiteral || inst.kind == Kind::kNull;
   }
-  // Borrowed leaves have the same batch lifetime in every consumer.
-  // Filter bindings cannot share computed slices across separate arenas.
-  [[nodiscard]] static bool ShareableType(const Inst& inst) noexcept {
-    return FixedWidth(inst.type) ||
-           (SliceInput(inst.type) &&
-            (inst.kind == Kind::kInput || ConstantLeaf(inst)));
-  }
-  // Decimal and slice roots retain their arena until publication. Separate
-  // filter bindings still share only the types accepted by ShareableType.
+  // Fused filters and maps consume the same lane. Borrowed results must
+  // remain live until publication in either execution mode.
   [[nodiscard]] static bool DagValue(const Inst& inst) noexcept {
     return ScalarType(inst.type);
   }
@@ -726,7 +720,7 @@ struct LambScalar {
         !IsPredicate() || !outputs.empty())
       return {};
     Dominance links;
-    std::map<std::pair<Inst, size_t>, uint32_t> defs;
+    std::map<std::tuple<Inst, size_t, uint32_t>, uint32_t> defs;
     links.filter_meta = ControlMeta();
     for (size_t frame = 0; frame < columns.size(); ++frame) {
       const auto* program = frame ? projections[frame - 1] : this;
@@ -742,23 +736,28 @@ struct LambScalar {
           column = columns[frame][slots++];
           inst.lhs = 0;
         }
-        if (!ShareableType(inst)) continue;
+        if (!DagValue(inst)) continue;
         if (!frame && !links.filter_meta.empty()) {
           const auto demand = links.filter_meta[id].passing;
           if (demand == Demand::kUnknown ||
               (demand == Demand::kAttempted && inst.kind != kInput))
             continue;
         }
+        uint32_t third = 0;
         if (inst.kind != kInput && inst.kind != kNull) {
           const auto arity = EagerArity(inst);
-          if (!arity || arity > 2 || !ids[inst.lhs]) continue;
+          if (!arity || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
-          if (arity == 2) {
+          if (arity >= 2) {
             if (!ids[inst.rhs]) continue;
             inst.rhs = ids[inst.rhs] - 1;
           }
+          if (arity == 3) {
+            third = ids[program->ThirdOperand(id)];
+            if (!third) continue;
+          }
         }
-        const auto key = std::pair{inst, column};
+        const auto key = std::tuple{inst, column, third};
         if (!frame) {
           auto [it, fresh] = defs.try_emplace(key, id + 1);
           ids[id] = it->second;

@@ -128,6 +128,8 @@
 
 ### LN-08 の先行検証　通過行での定義共有
 
+[ComputedSlicesSurvivePassingRowsAndDistinctThirdOperands と PassingDecimalSumFeedsRetainedAndNullableRoots](../../executor/high_ir_test.cpp) は、フィルタで成功した計算結果を複数の出力で読む。文字列の第 3 引数、NUMERIC の小数桁、重複選択、後続行による上書き、NULL を通常評価と LLVM で照合する。バッファ寿命と予算管理は命令の到達性の証明には含まれない。
+
 [PassingRows](../../lean/TinylambOpt/JitSimd/FirstErrorBallot.lean) の `linked` は、物理列を葉に持つ同じ演算木で、参照する全列の値が一致すれば、決定的な単項・二項演算の値とエラーが一致することを示す。`reuse` は通過時にその計算が成功していると仮定し、通過行での置換が射影の結果を保つことを示す。`caught_failure` は ISERROR が通過させた失敗の仮値を使う反例。C++ の対応表生成、各演算の実装とポインタの寿命は定理の対象外。
 
 `JitTest.PassingRowsLinkPhysicalDefinitionsAndRecheckBindings` で同一列の二乗と独立した列の二乗を比較した。選択あり・なしの両ループを含む生成 IR で `llvm.smul.with.overflow` の呼出箇所は、最適化前・後とも独立列で 4、共有時に 2。`RecoveredFilterErrorsCannotSupplyProjectionValues` は回復した演算を再利用しないことを検査する。
