@@ -5257,4 +5257,106 @@ TEST_F(SqlEngineExtraTest, RecursiveCteInfersAnchorSchemaAndNullablePromotion) {
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       DecideCteMaterializationUsesRealProfileAndLeafGuard) {
+  auto ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE cm_t (k INT64 PRIMARY KEY, g INT64, v INT64)");
+  std::string ins = "INSERT INTO cm_t VALUES ";
+  for (int i = 1; i <= 100; ++i) {
+    if (i > 1) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i % 5) + ", " +
+           std::to_string(i * 10) + ")";
+  }
+  RunSql(engine_.get(), &ctx, ins);
+  RunSql(engine_.get(), &ctx, "ANALYZE cm_t");
+
+  auto explain_of = [&](const std::string& sql) {
+    StatusOr<Executor> exp = engine_->Prepare(ctx, "EXPLAIN " + sql);
+    EXPECT_TRUE(exp.HasValue()) << engine_->LastError() << " for " << sql;
+    std::string out;
+    if (exp.HasValue()) {
+      Row r;
+      while (exp.Value()->Next(&r, nullptr)) {
+        out += r[0].AsString() + "\n";
+      }
+    }
+    return out;
+  };
+
+  // 1. Selective 2-ref unfiltered CTE inlines because pushdown beats
+  // write+read.
+  const std::string inline_sql =
+      "WITH c AS (SELECT k, g, v FROM cm_t) "
+      "SELECT c1.k, c2.v FROM c c1 JOIN c c2 ON c1.g = c2.g "
+      "WHERE c1.k = 1 AND c2.k = 6";
+  const std::string inline_plan = explain_of(inline_sql);
+  const std::vector<Row> inline_rows = RunSql(engine_.get(), &ctx, inline_sql);
+  EXPECT_EQ(inline_plan.find("SharedCteScan"), std::string::npos)
+      << inline_plan;
+  ASSERT_EQ(inline_rows.size(), 1U);
+  EXPECT_EQ(inline_rows[0], Row({Value(int64_t{1}), Value(int64_t{60})}));
+
+  // 2. Unselective 2-ref grouped CTE materializes because compute > write+read.
+  const std::string mat_sql =
+      "WITH c AS (SELECT g, SUM(v) AS sv FROM cm_t GROUP BY g) "
+      "SELECT c1.g, c2.sv FROM c c1 JOIN c c2 ON c1.g = c2.g ORDER BY c1.g";
+  const std::string mat_plan = explain_of(mat_sql);
+  const std::vector<Row> mat_rows = RunSql(engine_.get(), &ctx, mat_sql);
+  EXPECT_NE(mat_plan.find("SharedCteScan"), std::string::npos) << mat_plan;
+  ASSERT_EQ(mat_rows.size(), 5U);
+
+  // 3. Volatile 2-ref CTE always materializes so both refs see the same RAND().
+  const std::string vol_sql =
+      "WITH c AS (SELECT k, RAND() AS r FROM cm_t WHERE k <= 3) "
+      "SELECT COUNT(*) FROM c c1 JOIN c c2 ON c1.k = c2.k WHERE c1.r = c2.r";
+  const std::string vol_plan = explain_of(vol_sql);
+  const std::vector<Row> vol_rows = RunSql(engine_.get(), &ctx, vol_sql);
+  EXPECT_NE(vol_plan.find("SharedCteScan"), std::string::npos) << vol_plan;
+  ASSERT_EQ(vol_rows.size(), 1U);
+  EXPECT_EQ(vol_rows[0], Row({Value(int64_t{3})}));
+
+  // 4. 63-leaf guard forces materialization when inlining a 4-table CTE 16
+  // times (64 leaves > 63), even though every ref has a selective PK filter.
+  std::string guard_sql =
+      "WITH c AS ("
+      "  SELECT a.k AS k, a.v AS v FROM cm_t a "
+      "  JOIN cm_t b ON a.k = b.k "
+      "  JOIN cm_t d ON a.k = d.k "
+      "  JOIN cm_t e ON a.k = e.k"
+      ") SELECT c1.k FROM c c1";
+  for (int i = 2; i <= 16; ++i) {
+    guard_sql += " JOIN c c" + std::to_string(i) + " ON c1.k = c" +
+                 std::to_string(i) + ".k";
+  }
+  guard_sql += " WHERE c1.k = 1";
+  for (int i = 2; i <= 16; ++i) {
+    guard_sql += " AND c" + std::to_string(i) + ".k = 1";
+  }
+  const std::string guard_plan = explain_of(guard_sql);
+  const std::vector<Row> guard_rows = RunSql(engine_.get(), &ctx, guard_sql);
+  EXPECT_NE(guard_plan.find("SharedCteScan"), std::string::npos) << guard_plan;
+  ASSERT_EQ(guard_rows.size(), 1U);
+  EXPECT_EQ(guard_rows[0], Row({Value(int64_t{1})}));
+
+  // 5. Mixed WITH: volatile CTE stays materialized while selective CTE inlines.
+  const std::string mixed_sql =
+      "WITH m AS (SELECT k, RAND() AS r FROM cm_t WHERE k <= 2), "
+      "     s AS (SELECT k, v FROM cm_t) "
+      "SELECT s1.k, s2.v FROM m m1 JOIN m m2 ON m1.k = m2.k "
+      "JOIN s s1 ON s1.k = m1.k JOIN s s2 ON s2.k = m1.k "
+      "WHERE m1.r = m2.r AND s1.k = 1 AND s2.k = 1";
+  const std::string mixed_plan = explain_of(mixed_sql);
+  const std::vector<Row> mixed_rows = RunSql(engine_.get(), &ctx, mixed_sql);
+  size_t shared_scans = 0;
+  for (size_t pos = mixed_plan.find("SharedCteScan"); pos != std::string::npos;
+       pos = mixed_plan.find("SharedCteScan", pos + 1)) {
+    ++shared_scans;
+  }
+  EXPECT_EQ(shared_scans, 2U) << mixed_plan;
+  ASSERT_EQ(mixed_rows.size(), 1U);
+  EXPECT_EQ(mixed_rows[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

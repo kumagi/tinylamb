@@ -8010,267 +8010,1049 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return is_simple_scalar_agg_expr(i.expression);
     });
   }();
-  // Inline small-use non-recursive CTEs before set-operation lowering when all
-  // references are plain FROM sources or subqueries in WHERE/HAVING, so they
-  // lower directly into the OOC pipeline.
+  // Cost-based per-CTE inlining vs shared materialization before set-operation
+  // lowering using real table statistics, row widths, volatility/fallibility,
+  // per-reference filter selectivity, and the Wave E <= 63 leaf guard.
   if (ReadGroupedRoute(force_cascades_grouped_route_) !=
           GroupedRoute::kRelational &&
       !sel.WithQueries().empty() && sel.WithQueries().size() <= 8 &&
-      !has_table_sample && !for_update && database_ != nullptr &&
-      rg::none_of(sel.WithQueries(), [&](const auto& kv) {
-        return sel.IsRecursiveWith(kv.first) || !kv.second ||
-               !kv.second->WithQueries().empty() ||
-               rd::StatementContainsVolatileFunction(*kv.second);
-      })) {
+      !has_table_sample && !for_update && database_ != nullptr) {
     unordered_set<string> cte_names;
-    for (const auto& [name, _] : sel.WithQueries()) {
-      cte_names.insert(name);
+    vector<string> cte_order;
+    cte_order.reserve(sel.WithQueries().size());
+    for (const string& name : sel.WithQueryOrder()) {
+      const auto it = sel.WithQueries().find(name);
+      if (it != sel.WithQueries().end() && it->second) {
+        cte_names.insert(name);
+        cte_order.push_back(name);
+      }
     }
-    auto count_refs_stmt = [&](const auto& self, const SelStmt& st,
-                               unordered_map<string, size_t>* counts) -> void {
+    vector<string> extra_names;
+    for (const auto& [name, ptr] : sel.WithQueries()) {
+      if (ptr && !cte_names.contains(name)) {
+        cte_names.insert(name);
+        extra_names.push_back(name);
+      }
+    }
+    rg::sort(extra_names);
+    cte_order.insert(cte_order.end(), extra_names.begin(), extra_names.end());
+
+    auto fallback_type_width = [](VT t) -> double {
+      switch (t) {
+        case VT::kInt64:
+        case VT::kDouble:
+        case VT::kDate:
+        case VT::kTime:
+        case VT::kTimestamp:
+        case VT::kDatetime:
+          return 8.0;
+        case VT::kNumeric:
+        case VT::kInterval:
+          return 16.0;
+        case VT::kVarChar:
+        case VT::kBytes:
+          return 32.0;
+        default:
+          return 16.0;
+      }
+    };
+
+    auto for_each_stmt_expr = [](const SelStmt& st, auto&& fn) {
+      sr::VisitStatementClauses(st, fn);
       for (const SelSrc& s : st.Sources()) {
-        if (s.query) {
-          self(self, *s.query, counts);
-        } else if (!s.table.empty() && cte_names.contains(s.table)) {
-          ++(*counts)[s.table];
+        fn(s.join_condition);
+        fn(s.unnest);
+      }
+    };
+
+    auto stmt_has_table_sample = [&](const auto& self,
+                                     const SelStmt& st) -> bool {
+      if (rg::any_of(st.Sources(),
+                     [](const SelSrc& s) { return s.sample.has_value(); })) {
+        return true;
+      }
+      bool found = false;
+      for_each_stmt_expr(st, [&](const Expr& e) {
+        if (!found) {
+          sr::VisitExpressionQueryNodes(e, [&](const SelStmt* q) {
+            if (!found && q) {
+              found = self(self, *q);
+            }
+          });
+        }
+      });
+      if (!found) {
+        sr::ForEachDirectChildStatement(st, true, [&](const SelStmt& ch) {
+          if (!found) {
+            found = self(self, ch);
+          }
+        });
+      }
+      return found;
+    };
+
+    auto build_stmt_schema = [&](const SelStmt& st) -> optional<Schema> {
+      if (st.Sources().empty()) {
+        return Schema{};
+      }
+      if (st.Sources().size() == 1 && !st.Sources()[0].query &&
+          !st.Sources()[0].table.empty()) {
+        const SelSrc& s0 = st.Sources()[0];
+        if (auto tbl_or = ctx.GetTable(s0.table);
+            tbl_or.HasValue() && tbl_or.Value()) {
+          const Schema& sc = tbl_or.Value()->GetSchema();
+          if (s0.alias.empty() || EqCi(s0.alias, s0.table)) {
+            return sc;
+          }
+          vector<Column> cols;
+          cols.reserve(sc.ColumnCount());
+          for (slot_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+            const Column& c = sc.GetColumn(ci);
+            cols.push_back(c.Projected(CN(s0.alias, c.Name().name)));
+          }
+          return Schema(s0.alias, std::move(cols));
+        }
+        return nullopt;
+      }
+      vector<Column> cols;
+      for (const SelSrc& s : st.Sources()) {
+        if (s.query || s.table.empty()) {
+          return nullopt;
+        }
+        auto tbl_or = ctx.GetTable(s.table);
+        if (!tbl_or.HasValue() || !tbl_or.Value()) {
+          return nullopt;
+        }
+        const string qual = s.alias.empty() ? s.table : s.alias;
+        const Schema& sc = tbl_or.Value()->GetSchema();
+        for (slot_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+          const Column& c = sc.GetColumn(ci);
+          cols.push_back(c.Projected(CN(qual, c.Name().name)));
         }
       }
-      auto count_expr = [&](const Expr& root) {
-        if (!root) {
+      return Schema("", std::move(cols));
+    };
+
+    auto stmt_has_fallible_expr = [&](const auto& self,
+                                      const SelStmt& st) -> bool {
+      const optional<Schema> sc = build_stmt_schema(st);
+      bool fallible = false;
+      for_each_stmt_expr(st, [&](const Expr& e) {
+        if (fallible || !e) {
           return;
         }
-        (void)MapExpression(
-            root, [](const Expr&) { return true; },
-            [&](const Expr& n) -> Expr {
-              if (n && n->Type() == TT::kQueryExp &&
-                  n->AsQueryExpression().Query()) {
-                self(self, *n->AsQueryExpression().Query(), counts);
-              }
-              return n;
-            });
-      };
-      count_expr(st.WhereClause());
-      count_expr(st.Having());
+        const bool safe = sc.has_value()
+                              ? SafeToReduceEvaluationCountWithSchema(e, *sc)
+                              : ExpressionCannotThrowForPlanner(e);
+        if (!safe) {
+          fallible = true;
+          return;
+        }
+        sr::VisitExpressionQueryNodes(e, [&](const SelStmt* q) {
+          if (!fallible && q) {
+            fallible = self(self, *q);
+          }
+        });
+      });
+      if (!fallible) {
+        sr::ForEachDirectChildStatement(st, false, [&](const SelStmt& ch) {
+          if (!fallible) {
+            fallible = self(self, ch);
+          }
+        });
+      }
+      return fallible;
+    };
+
+    auto count_stmt_leaves = [&](const auto& self,
+                                 const SelStmt& st) -> size_t {
+      size_t leaves = 0;
+      for (const SelSrc& s : st.Sources()) {
+        leaves += s.query ? self(self, *s.query) : 1;
+      }
+      for_each_stmt_expr(st, [&](const Expr& e) {
+        sr::VisitExpressionQueryNodes(e, [&](const SelStmt* q) {
+          if (q) {
+            leaves += self(self, *q);
+          }
+        });
+      });
       if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
         if (tree->first) {
-          self(self, *tree->first, counts);
+          leaves += self(self, *tree->first);
         }
         for (const auto& br : tree->branches) {
           if (br) {
-            self(self, *br, counts);
+            leaves += self(self, *br);
           }
         }
       } else {
         for (const auto& br : st.UnionAll()) {
           if (br) {
-            self(self, *br, counts);
+            leaves += self(self, *br);
           }
         }
       }
+      return leaves;
     };
-    unordered_map<string, size_t> total_refs;
-    count_refs_stmt(count_refs_stmt, sel, &total_refs);
-    for (const auto& [_, cte_ptr] : sel.WithQueries()) {
-      count_refs_stmt(count_refs_stmt, *cte_ptr, &total_refs);
-    }
-    const bool all_small_refs = rg::all_of(total_refs, [&](const auto& kv) {
-      if (inherited_shared_ctes_.contains(kv.first)) {
-        return false;
-      }
-      const auto it = sel.WithQueries().find(kv.first);
-      if (it == sel.WithQueries().end() || !it->second) {
-        return false;
-      }
-      const SelStmt& cte = *it->second;
-      const bool cte_has_setops = HasSetOps(cte);
-      const bool cte_is_grouped_or_agg =
-          !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
-          rg::any_of(cte.Sources(),
-                     [](const SelSrc& s) { return s.query != nullptr; });
-      // Phase 5D: cost-based CTE inline vs materialize decision via
-      // DecideCteMaterialization (single-ref non-recursive unfiltered CTEs
-      // inline; multi-ref compares compute+write+K*read vs pushdown benefit).
-      cascades::CteCostProfile profile;
-      profile.name = kv.first;
-      profile.ref_count = kv.second;
-      profile.is_recursive = sel.IsRecursiveWith(kv.first);
-      profile.output_rows = 100.0;
-      profile.base_compute_cost = 100.0;
-      if (cte.Sources().size() == 1 && !cte.Sources()[0].table.empty()) {
-        if (auto st_or = ctx.GetStats(cte.Sources()[0].table);
-            st_or.HasValue() && st_or.Value() && st_or.Value()->Rows() > 0) {
-          profile.output_rows = static_cast<double>(st_or.Value()->Rows());
-          profile.base_compute_cost = profile.output_rows;
-        }
-      }
-      const auto decision = cascades::DecideCteMaterialization(profile);
-      return !decision.materialize && kv.second <= 1 && !cte_has_setops &&
-             !cte_is_grouped_or_agg && !cte.WhereClause() &&
-             cte.Sources().size() <= 1;
-    });
-    if (all_small_refs) {
-      unordered_map<string, shared_ptr<SelStmt>> resolved_with;
-      resolved_with.reserve(sel.WithQueries().size());
-      for (const auto& [name, ptr] : sel.WithQueries()) {
-        resolved_with.emplace(name, make_shared<SelStmt>(*ptr));
-      }
-      auto inline_stmt =
-          [&](const auto& self, SelStmt* target,
-              const unordered_map<string, shared_ptr<SelStmt>>& env) -> void {
-        const unordered_map<string, shared_ptr<SelStmt>>* active_env = &env;
-        unordered_map<string, shared_ptr<SelStmt>> local_env;
-        if (!target->WithQueries().empty()) {
-          local_env = env;
-          bool with_changed = false;
-          const vector<string> order = target->WithQueryOrder();
-          for (const string& wn : order) {
-            const auto it = target->WithQueries().find(wn);
-            if (it == target->WithQueries().end() || !it->second) {
-              local_env.erase(wn);
-              continue;
-            }
-            if (target->IsRecursiveWith(wn)) {
-              local_env.erase(wn);
-            }
-            auto wcopy = make_shared<SelStmt>(*it->second);
-            self(self, wcopy.get(), local_env);
-            target->ReplaceWithQuery(wn, std::move(wcopy));
-            local_env.erase(wn);
-            with_changed = true;
-          }
-          (void)with_changed;
-          active_env = &local_env;
-        }
-        vector<SelSrc> srcs = target->Sources();
-        bool changed = false;
-        for (SelSrc& s : srcs) {
-          if (s.query) {
-            auto qcopy = make_shared<SelStmt>(*s.query);
-            self(self, qcopy.get(), *active_env);
-            s.query = std::move(qcopy);
-            changed = true;
-          } else if (!s.table.empty()) {
-            if (auto it = active_env->find(s.table);
-                it != active_env->end() && it->second) {
-              s.query = make_shared<SelStmt>(*it->second);
-              if (s.alias.empty()) {
-                s.alias = s.table;
-              }
-              s.table.clear();
-              changed = true;
-            }
-          }
-        }
-        if (changed) {
-          target->SetSources(std::move(srcs));
-        }
-        auto inline_expr = [&](const Expr& root) -> Expr {
-          return MapExpression(
-              root, [](const Expr&) { return true; },
-              [&](const Expr& n) -> Expr {
-                if (!n || n->Type() != TT::kQueryExp) {
-                  return n;
-                }
-                const auto& qe = n->AsQueryExpression();
-                if (!qe.Query() || qe.Exists() || qe.Test() ||
-                    qe.ArrayResult()) {
-                  return n;
-                }
-                auto sub_copy = make_shared<SelStmt>(*qe.Query());
-                self(self, sub_copy.get(), *active_env);
-                return QueryExpressionExp(std::move(sub_copy));
-              });
+
+    struct CteStatsEst {
+      double output_rows{100.0};
+      double base_compute_cost{100.0};
+      double avg_row_bytes{64.0};
+      size_t leaves{1};
+      bool has_stats{false};
+    };
+    unordered_map<string, CteStatsEst> cte_est;
+
+    auto estimate_stmt_stats = [&](const auto& self,
+                                   const SelStmt& st) -> CteStatsEst {
+      CteStatsEst est;
+      est.leaves = count_stmt_leaves(count_stmt_leaves, st);
+      if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
+        double total_rows = 0.0;
+        double total_cost = 0.0;
+        double max_width = 0.0;
+        bool any_stats = false;
+        auto acc = [&](const SelStmt& br) {
+          const CteStatsEst be = self(self, br);
+          total_rows += be.output_rows;
+          total_cost += be.base_compute_cost;
+          max_width = std::max(max_width, be.avg_row_bytes);
+          any_stats = any_stats || be.has_stats;
         };
-        if (target->WhereClause()) {
-          target->SetWhereClause(inline_expr(target->WhereClause()));
+        if (tree->first) {
+          acc(*tree->first);
         }
-        if (target->Having()) {
-          target->SetHaving(inline_expr(target->Having()));
-        }
-        auto orig_tree = target->GetSetOperationTree();
-        if (!target->UnionAll().empty()) {
-          vector<shared_ptr<SelStmt>> new_brs;
-          new_brs.reserve(target->UnionAll().size());
-          for (const auto& br : target->UnionAll()) {
-            if (br) {
-              auto bcopy = make_shared<SelStmt>(*br);
-              self(self, bcopy.get(), *active_env);
-              new_brs.push_back(std::move(bcopy));
-            } else {
-              new_brs.push_back(nullptr);
-            }
-          }
-          const auto kinds = target->SetOperationKinds();
-          const bool udist = target->UnionDistinct();
-          const bool ubyname = target->UnionByName();
-          vector<SetOperationMatch> matches;
-          matches.reserve(new_brs.size());
-          for (size_t i = 0; i < new_brs.size(); ++i) {
-            matches.push_back(target->MatchFor(i));
-          }
-          target->ClearUnionAll();
-          for (size_t i = 0; i < new_brs.size(); ++i) {
-            target->AddSetOperation(
-                i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
-                std::move(new_brs[i]), matches[i]);
-          }
-          if (udist) {
-            target->MarkUnionDistinct(ubyname);
+        for (const auto& br : tree->branches) {
+          if (br) {
+            acc(*br);
           }
         }
-        if (orig_tree) {
-          auto tcopy = make_shared<SetOperationTree>(*orig_tree);
-          if (tcopy->first) {
-            tcopy->first = make_shared<SelStmt>(*tcopy->first);
-            self(self, tcopy->first.get(), *active_env);
-          }
-          for (auto& br : tcopy->branches) {
-            if (br) {
-              br = make_shared<SelStmt>(*br);
-              self(self, br.get(), *active_env);
-            }
-          }
-          target->SetSetOperationTree(std::move(tcopy));
+        est.output_rows = std::max(1.0, total_rows);
+        est.base_compute_cost = std::max(1.0, total_cost);
+        est.avg_row_bytes = max_width > 0.0 ? max_width : 64.0;
+        est.has_stats = any_stats;
+        if (st.HasLimit() && !st.WithTies()) {
+          est.output_rows =
+              std::min(est.output_rows, static_cast<double>(st.Limit()));
         }
-      };
-      // Resolve chained non-recursive CTEs bottom-up in topological order.
-      unordered_map<string, shared_ptr<SelStmt>> ready_env;
-      for (size_t round = 0; round < resolved_with.size(); ++round) {
-        bool progressed = false;
-        for (auto& [name, ptr] : resolved_with) {
-          if (ready_env.contains(name)) {
+        return est;
+      }
+      if (!st.UnionAll().empty()) {
+        SelStmt head = st;
+        head.ClearUnionAll();
+        head.SetSetOperationTree(nullptr);
+        head.ClearUnionDistinct();
+        CteStatsEst he = self(self, head);
+        double total_rows = he.output_rows;
+        double total_cost = he.base_compute_cost;
+        double max_width = he.avg_row_bytes;
+        bool any_stats = he.has_stats;
+        bool has_distinct_union = st.UnionDistinct();
+        for (size_t i = 0; i < st.UnionAll().size(); ++i) {
+          if (!st.UnionAll()[i]) {
             continue;
           }
-          if (!ready_env.empty()) {
-            inline_stmt(inline_stmt, ptr.get(), ready_env);
+          if (i < st.SetOperationKinds().size() &&
+              st.SetOperationKinds()[i] != SetOperationKind::kUnionAll) {
+            has_distinct_union = true;
           }
-          unordered_map<string, size_t> inner_refs;
-          sr::CountCteReferencesInStatement(*ptr, cte_names, &inner_refs);
-          if (rg::all_of(inner_refs,
-                         [](const auto& kv) { return kv.second == 0; })) {
-            ready_env.emplace(name, ptr);
-            progressed = true;
+          const CteStatsEst be = self(self, *st.UnionAll()[i]);
+          total_rows += be.output_rows;
+          total_cost += be.base_compute_cost;
+          max_width = std::max(max_width, be.avg_row_bytes);
+          any_stats = any_stats || be.has_stats;
+        }
+        if (has_distinct_union) {
+          total_cost += total_rows * 1.5;
+          total_rows *= 0.8;
+        }
+        est.output_rows = std::max(1.0, total_rows);
+        est.base_compute_cost = std::max(1.0, total_cost);
+        est.avg_row_bytes = max_width > 0.0 ? max_width : 64.0;
+        est.has_stats = any_stats;
+        if (st.HasLimit() && !st.WithTies()) {
+          est.output_rows =
+              std::min(est.output_rows, static_cast<double>(st.Limit()));
+        }
+        return est;
+      }
+      if (st.Sources().empty()) {
+        est.output_rows = 1.0;
+        est.base_compute_cost = 1.0;
+        est.avg_row_bytes =
+            std::max(8.0, static_cast<double>(st.SelectList().size()) * 16.0);
+        est.has_stats = true;
+        return est;
+      }
+
+      struct SrcInfo {
+        string qual;
+        string table;
+        shared_ptr<Table> tbl;
+        shared_ptr<TableStatistics> stats;
+        double rows{100.0};
+        double width{64.0};
+        bool has_stats{false};
+      };
+      vector<SrcInfo> src_infos;
+      src_infos.reserve(st.Sources().size());
+      double scan_cost = 0.0;
+      double join_rows = 1.0;
+      bool any_stats = false;
+      for (size_t i = 0; i < st.Sources().size(); ++i) {
+        const SelSrc& s = st.Sources()[i];
+        SrcInfo info;
+        info.qual = s.alias.empty() ? s.table : s.alias;
+        if (s.query) {
+          const CteStatsEst qe = self(self, *s.query);
+          info.rows = qe.output_rows;
+          info.width = qe.avg_row_bytes;
+          info.has_stats = qe.has_stats;
+          scan_cost += qe.base_compute_cost;
+        } else if (!s.table.empty()) {
+          if (const auto cit = cte_est.find(s.table); cit != cte_est.end()) {
+            info.rows = cit->second.output_rows;
+            info.width = cit->second.avg_row_bytes;
+            info.has_stats = cit->second.has_stats;
+            scan_cost += info.rows;
+          } else {
+            info.table = s.table;
+            if (auto tbl_or = ctx.GetTable(s.table);
+                tbl_or.HasValue() && tbl_or.Value()) {
+              info.tbl = tbl_or.Value();
+              if (auto st_or = ctx.GetStats(s.table);
+                  st_or.HasValue() && st_or.Value() &&
+                  (st_or.Value()->IsMeasured() || st_or.Value()->Rows() > 0)) {
+                info.stats = st_or.Value();
+                info.rows = static_cast<double>(
+                    std::max<size_t>(1, info.stats->Rows()));
+                info.has_stats = true;
+              }
+              double tbl_w = 0.0;
+              const Schema& sc = info.tbl->GetSchema();
+              for (slot_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+                if (info.stats && info.stats->IsMeasured() &&
+                    ci < info.stats->Columns() &&
+                    info.stats->Column(ci).AvgWidthBytes() > 0.0) {
+                  tbl_w += info.stats->Column(ci).AvgWidthBytes();
+                } else {
+                  tbl_w += fallback_type_width(sc.GetColumn(ci).Type());
+                }
+              }
+              if (tbl_w > 0.0) {
+                info.width = tbl_w;
+              }
+            }
+            scan_cost += info.rows;
+          }
+        } else {
+          scan_cost += info.rows;
+        }
+        any_stats = any_stats || info.has_stats;
+        if (i == 0) {
+          join_rows = info.rows;
+        } else if (s.join_condition || st.WhereClause()) {
+          join_rows = std::max(join_rows, info.rows);
+        } else {
+          join_rows = std::min(1e15, join_rows * info.rows);
+        }
+        src_infos.push_back(std::move(info));
+      }
+
+      double local_sel = 1.0;
+      if (st.WhereClause()) {
+        for (const Expr& conj : SplitConjuncts(st.WhereClause())) {
+          if (!conj || ContainsVolatileCall(conj) ||
+              sr::ContainsQueryExpression(conj)) {
+            continue;
+          }
+          const auto touched = conj->TouchedColumns();
+          if (touched.empty()) {
+            continue;
+          }
+          const SrcInfo* owner = nullptr;
+          bool unique = true;
+          for (const auto& info : src_infos) {
+            if (!info.tbl || !info.stats) {
+              continue;
+            }
+            const Schema& sc = info.tbl->GetSchema();
+            const bool all_hit = rg::all_of(touched, [&](const CN& cn) {
+              return (cn.schema.empty() || EqCi(cn.schema, info.qual) ||
+                      EqCi(cn.schema, info.table)) &&
+                     sc.Offset(CN("", cn.name)) >= 0;
+            });
+            if (all_hit) {
+              if (owner != nullptr) {
+                unique = false;
+                break;
+              }
+              owner = &info;
+            }
+          }
+          if (unique && owner != nullptr) {
+            Expr stripped = MapExpression(
+                conj, [](const Expr&) { return true; },
+                [](const Expr& e) -> Expr {
+                  if (e && e->Type() == TT::kColumnValue &&
+                      !e->AsColumnValue().GetColumnName().schema.empty()) {
+                    return ColumnValueExp(
+                        CN("", e->AsColumnValue().GetColumnName().name));
+                  }
+                  return e;
+                });
+            const double csel =
+                std::clamp(owner->stats->EstimateSelectivity(
+                               owner->tbl->GetSchema(), stripped),
+                           0.0, 1.0);
+            local_sel *= csel;
           }
         }
-        if (!progressed || ready_env.size() == resolved_with.size()) {
+      }
+
+      double out_rows = std::max(1.0, join_rows * local_sel);
+      double total_cost = std::max(1.0, scan_cost);
+      if (!st.GroupBy().empty() || HasAnySelectAggregate(st)) {
+        total_cost += out_rows * 1.5;
+        if (st.GroupBy().empty()) {
+          out_rows = 1.0;
+        } else if (src_infos.size() == 1 && src_infos[0].tbl &&
+                   src_infos[0].stats && src_infos[0].stats->IsMeasured()) {
+          vector<size_t> gcols;
+          bool all_cols = true;
+          const Schema& sc = src_infos[0].tbl->GetSchema();
+          for (const Expr& g : st.GroupBy()) {
+            if (!g || g->Type() != TT::kColumnValue) {
+              all_cols = false;
+              break;
+            }
+            const int off =
+                sc.Offset(CN("", g->AsColumnValue().GetColumnName().name));
+            if (off < 0) {
+              all_cols = false;
+              break;
+            }
+            gcols.push_back(static_cast<size_t>(off));
+          }
+          if (all_cols && !gcols.empty()) {
+            out_rows = std::clamp(
+                src_infos[0].stats->EstimateDistinctRows(gcols), 1.0, out_rows);
+          } else {
+            out_rows = std::max(1.0, out_rows * 0.25);
+          }
+        } else {
+          out_rows = std::max(1.0, out_rows * 0.25);
+        }
+      }
+      if (st.Distinct() || st.HasDistinctOn()) {
+        total_cost += out_rows * 1.5;
+        out_rows = std::max(1.0, out_rows * 0.5);
+      }
+      if (!st.OrderBy().empty()) {
+        total_cost += out_rows * std::log2(std::max(2.0, out_rows)) * 0.5;
+      }
+      if (st.HasLimit() && !st.WithTies()) {
+        out_rows = std::min(out_rows, static_cast<double>(st.Limit()));
+      }
+
+      double avg_width = 0.0;
+      if (sr::SelectListHasStarOrModifiers(st) || st.SelectList().empty()) {
+        for (const auto& info : src_infos) {
+          avg_width += info.width;
+        }
+      } else {
+        for (const NamedExpr& ne : st.SelectList()) {
+          if (!ne.expression || ne.expression->Type() != TT::kColumnValue) {
+            avg_width += 16.0;
+            continue;
+          }
+          const CN& cn = ne.expression->AsColumnValue().GetColumnName();
+          double col_w = 0.0;
+          for (const auto& info : src_infos) {
+            if (!info.tbl) {
+              continue;
+            }
+            if (!cn.schema.empty() && !EqCi(cn.schema, info.qual) &&
+                !EqCi(cn.schema, info.table)) {
+              continue;
+            }
+            const Schema& sc = info.tbl->GetSchema();
+            const int off = sc.Offset(CN("", cn.name));
+            if (off < 0) {
+              continue;
+            }
+            if (info.stats && info.stats->IsMeasured() &&
+                static_cast<size_t>(off) < info.stats->Columns() &&
+                info.stats->Column(static_cast<size_t>(off)).AvgWidthBytes() >
+                    0.0) {
+              col_w =
+                  info.stats->Column(static_cast<size_t>(off)).AvgWidthBytes();
+            } else {
+              col_w = fallback_type_width(
+                  sc.GetColumn(static_cast<size_t>(off)).Type());
+            }
+            break;
+          }
+          avg_width += col_w > 0.0 ? col_w : 16.0;
+        }
+      }
+      est.output_rows = std::max(1.0, out_rows);
+      est.base_compute_cost = std::max(1.0, total_cost);
+      est.avg_row_bytes = avg_width > 0.0 ? avg_width : 64.0;
+      est.has_stats = any_stats;
+      return est;
+    };
+
+    // Pre-pass: estimate CTE stats bottom-up in definition order.
+    for (size_t round = 0; round < cte_order.size(); ++round) {
+      bool progressed = false;
+      for (const string& name : cte_order) {
+        if (cte_est.contains(name)) {
+          continue;
+        }
+        const auto it = sel.WithQueries().find(name);
+        if (it == sel.WithQueries().end() || !it->second) {
+          continue;
+        }
+        unordered_map<string, size_t> deps;
+        sr::CountCteReferencesInStatement(*it->second, cte_names, &deps);
+        const bool deps_ready = rg::all_of(deps, [&](const auto& kv) {
+          return kv.second == 0 || kv.first == name ||
+                 cte_est.contains(kv.first);
+        });
+        if (deps_ready || round + 1 == cte_order.size()) {
+          cte_est.emplace(
+              name, estimate_stmt_stats(estimate_stmt_stats, *it->second));
+          progressed = true;
+        }
+      }
+      if (!progressed || cte_est.size() == cte_order.size()) {
+        break;
+      }
+    }
+
+    // Collect direct inlineable reference sites and detect uninlineable ones
+    // (EXISTS/Test/ArrayResult, SelectList/OrderBy/GroupBy/Qualify/ON refs, or
+    // shadowing nested WITH blocks).
+    struct RefSite {
+      const SelStmt* consumer{nullptr};
+      string alias;
+      bool preserved_for_where{false};
+    };
+    auto collect_sites_for =
+        [&](const string& target_name, const SelStmt& root,
+            const unordered_map<string, shared_ptr<SelStmt>>& remaining_with,
+            const unordered_set<string>& target_deps,
+            vector<RefSite>* sites_out, bool* uninlineable_out) {
+          auto visit_stmt =
+              [&](const auto& self, const SelStmt& st, bool allow_inline_here,
+                  const unordered_set<string>& shadowed_deps) -> void {
+            bool local_allow = allow_inline_here;
+            unordered_set<string> local_shadowed = shadowed_deps;
+            if (!st.WithQueries().empty()) {
+              if (st.WithQueries().contains(target_name)) {
+                return;
+              }
+              for (const auto& [wn, wb] : st.WithQueries()) {
+                if (target_deps.contains(wn)) {
+                  local_shadowed.insert(wn);
+                }
+                if (wb) {
+                  self(self, *wb, true, local_shadowed);
+                }
+              }
+            }
+            const auto& srcs = st.Sources();
+            for (size_t si = 0; si < srcs.size(); ++si) {
+              const SelSrc& s = srcs[si];
+              if (s.query) {
+                if (s.sample || s.unnest || s.is_lateral ||
+                    s.from_nested_join) {
+                  unordered_map<string, size_t> nested_cnt;
+                  sr::CountCteReferencesInStatement(*s.query, {target_name},
+                                                    &nested_cnt);
+                  if (nested_cnt[target_name] > 0) {
+                    *uninlineable_out = true;
+                  }
+                } else {
+                  self(self, *s.query, local_allow, local_shadowed);
+                }
+              } else if (!s.table.empty() && s.table == target_name) {
+                if (!local_allow || !local_shadowed.empty() || s.unnest ||
+                    s.sample || s.is_lateral || s.from_nested_join ||
+                    !s.using_columns.empty()) {
+                  *uninlineable_out = true;
+                }
+                bool preserved =
+                    (si == 0 || s.join_type == JT::kCross ||
+                     s.join_type == JT::kInner || s.join_type == JT::kRight);
+                for (size_t sj = si + 1; sj < srcs.size() && preserved; ++sj) {
+                  if (srcs[sj].join_type == JT::kRight ||
+                      srcs[sj].join_type == JT::kFull ||
+                      srcs[sj].from_nested_join) {
+                    preserved = false;
+                  }
+                }
+                sites_out->push_back(
+                    {&st, s.alias.empty() ? target_name : s.alias, preserved});
+              }
+            }
+            auto scan_expr = [&](const Expr& root_e, bool can_inline_qe) {
+              if (!root_e) {
+                return;
+              }
+              (void)MapExpression(
+                  root_e, [](const Expr&) { return true; },
+                  [&](const Expr& n) -> Expr {
+                    if (n && n->Type() == TT::kQueryExp) {
+                      const auto& qe = n->AsQueryExpression();
+                      if (qe.Query()) {
+                        const bool qe_ok = can_inline_qe && !qe.Exists() &&
+                                           !qe.Test() && !qe.ArrayResult();
+                        self(self, *qe.Query(), qe_ok && local_allow,
+                             local_shadowed);
+                      }
+                    }
+                    return n;
+                  });
+            };
+            scan_expr(st.WhereClause(), true);
+            scan_expr(st.Having(), true);
+            for (const NamedExpr& ne : st.SelectList()) {
+              scan_expr(ne.expression, false);
+            }
+            scan_expr(st.Qualify(), false);
+            for (const Expr& g : st.GroupBy()) {
+              scan_expr(g, false);
+            }
+            for (const auto& t : st.OrderBy()) {
+              scan_expr(t.expression, false);
+            }
+            for (const SelSrc& s : srcs) {
+              scan_expr(s.join_condition, false);
+              scan_expr(s.unnest, false);
+            }
+            if (const auto& tree = st.GetSetOperationTree();
+                tree && tree->grouped) {
+              if (tree->first) {
+                self(self, *tree->first, local_allow, local_shadowed);
+              }
+              for (const auto& br : tree->branches) {
+                if (br) {
+                  self(self, *br, local_allow, local_shadowed);
+                }
+              }
+            } else {
+              for (const auto& br : st.UnionAll()) {
+                if (br) {
+                  self(self, *br, local_allow, local_shadowed);
+                }
+              }
+            }
+          };
+          visit_stmt(visit_stmt, root, true, {});
+          for (const auto& [rn, rbody] : remaining_with) {
+            if (rn != target_name && rbody) {
+              visit_stmt(visit_stmt, *rbody, true, {});
+            }
+          }
+        };
+
+    // Estimates selectivity pushed into one CTE reference from its consumer's
+    // WHERE conjuncts when the CTE maps output columns cleanly to base tables.
+    auto estimate_ref_pushdown_sel = [&](const SelStmt& cte_body,
+                                         const RefSite& site) -> double {
+      if (!site.preserved_for_where || !site.consumer ||
+          !site.consumer->WhereClause() || HasSetOps(cte_body) ||
+          cte_body.Distinct() || cte_body.HasDistinctOn() ||
+          cte_body.Sources().empty()) {
+        return 1.0;
+      }
+      struct MappedBaseCol {
+        string table;
+        string col;
+        shared_ptr<Table> tbl;
+        shared_ptr<TableStatistics> stats;
+      };
+      vector<pair<string, MappedBaseCol>> src_lookup;
+      for (const SelSrc& s : cte_body.Sources()) {
+        if (s.query || s.table.empty() || s.sample || s.unnest) {
+          return 1.0;
+        }
+        auto tbl_or = ctx.GetTable(s.table);
+        auto st_or = ctx.GetStats(s.table);
+        if (!tbl_or.HasValue() || !tbl_or.Value() || !st_or.HasValue() ||
+            !st_or.Value() || st_or.Value()->Rows() == 0) {
+          continue;
+        }
+        const string qual = s.alias.empty() ? s.table : s.alias;
+        src_lookup.emplace_back(
+            qual, MappedBaseCol{s.table, "", tbl_or.Value(), st_or.Value()});
+      }
+      if (src_lookup.empty()) {
+        return 1.0;
+      }
+      unordered_map<string, MappedBaseCol> out_to_base;
+      unordered_set<string> gkeys;
+      if (!cte_body.GroupBy().empty()) {
+        for (const Expr& g : cte_body.GroupBy()) {
+          if (g && g->Type() == TT::kColumnValue) {
+            gkeys.insert(AsciiToLower(g->AsColumnValue().GetColumnName().name));
+          }
+        }
+      }
+      for (const NamedExpr& ne : cte_body.SelectList()) {
+        if (!ne.expression || ne.expression->Type() != TT::kColumnValue) {
+          continue;
+        }
+        const CN& cn = ne.expression->AsColumnValue().GetColumnName();
+        if (cn.name == "*") {
+          continue;
+        }
+        if (!cte_body.GroupBy().empty() &&
+            !gkeys.contains(AsciiToLower(cn.name))) {
+          continue;
+        }
+        const MappedBaseCol* owner = nullptr;
+        bool unique = true;
+        for (const auto& [qual, info] : src_lookup) {
+          if (!cn.schema.empty() && !EqCi(cn.schema, qual) &&
+              !EqCi(cn.schema, info.table)) {
+            continue;
+          }
+          if (info.tbl->GetSchema().Offset(CN("", cn.name)) >= 0) {
+            if (owner != nullptr) {
+              unique = false;
+              break;
+            }
+            owner = &info;
+          }
+        }
+        if (!unique || owner == nullptr) {
+          continue;
+        }
+        const string out_name = ne.name.empty() ? cn.name : ne.name;
+        MappedBaseCol mapped = *owner;
+        mapped.col = cn.name;
+        out_to_base[AsciiToLower(out_name)] = std::move(mapped);
+      }
+      if (out_to_base.empty()) {
+        return 1.0;
+      }
+      double sel_prod = 1.0;
+      for (const Expr& conj : SplitConjuncts(site.consumer->WhereClause())) {
+        if (!conj || ContainsVolatileCall(conj) ||
+            sr::ContainsQueryExpression(conj)) {
+          continue;
+        }
+        const auto touched = conj->TouchedColumns();
+        if (touched.empty()) {
+          continue;
+        }
+        const MappedBaseCol* owner = nullptr;
+        bool mapped_ok = true;
+        for (const CN& cn : touched) {
+          const auto it = out_to_base.find(AsciiToLower(cn.name));
+          if (!EqCi(cn.schema, site.alias) || it == out_to_base.end()) {
+            mapped_ok = false;
+            break;
+          }
+          if (owner == nullptr) {
+            owner = &it->second;
+          } else if (owner->tbl != it->second.tbl) {
+            mapped_ok = false;
+            break;
+          }
+        }
+        if (!mapped_ok || owner == nullptr) {
+          continue;
+        }
+        Expr rewritten = MapExpression(
+            conj, [](const Expr&) { return true; },
+            [&](const Expr& e) -> Expr {
+              if (e && e->Type() == TT::kColumnValue) {
+                const CN& cn = e->AsColumnValue().GetColumnName();
+                if (EqCi(cn.schema, site.alias)) {
+                  const auto it = out_to_base.find(AsciiToLower(cn.name));
+                  if (it != out_to_base.end()) {
+                    return ColumnValueExp(CN("", it->second.col));
+                  }
+                }
+              }
+              return e;
+            });
+        const Schema& sc = owner->tbl->GetSchema();
+        if (SafeToReduceEvaluationCountWithSchema(rewritten, sc)) {
+          sel_prod *= std::clamp(
+              owner->stats->EstimateSelectivity(sc, rewritten), 0.01, 1.0);
+        }
+      }
+      return std::clamp(sel_prod, 0.01, 1.0);
+    };
+
+    auto inline_one_cte = [&](const auto& self, SelStmt* target,
+                              const string& target_name,
+                              const shared_ptr<SelStmt>& target_body) -> void {
+      if (!target->WithQueries().empty() &&
+          target->WithQueries().contains(target_name)) {
+        return;
+      }
+      for (const string& wn : target->WithQueryOrder()) {
+        const auto wit = target->WithQueries().find(wn);
+        if (wit == target->WithQueries().end() || !wit->second) {
+          continue;
+        }
+        auto wcopy = make_shared<SelStmt>(*wit->second);
+        self(self, wcopy.get(), target_name, target_body);
+        target->ReplaceWithQuery(wn, std::move(wcopy));
+      }
+      vector<SelSrc> srcs = target->Sources();
+      bool changed = false;
+      for (SelSrc& s : srcs) {
+        if (s.query) {
+          auto qcopy = make_shared<SelStmt>(*s.query);
+          self(self, qcopy.get(), target_name, target_body);
+          s.query = std::move(qcopy);
+          changed = true;
+        } else if (!s.table.empty() && s.table == target_name) {
+          s.query = make_shared<SelStmt>(*target_body);
+          if (s.alias.empty()) {
+            s.alias = s.table;
+          }
+          s.table.clear();
+          changed = true;
+        }
+      }
+      if (changed) {
+        target->SetSources(std::move(srcs));
+      }
+      auto inline_expr = [&](const Expr& root_e) -> Expr {
+        if (!root_e) {
+          return root_e;
+        }
+        return MapExpression(
+            root_e, [](const Expr&) { return true; },
+            [&](const Expr& n) -> Expr {
+              if (!n || n->Type() != TT::kQueryExp) {
+                return n;
+              }
+              const auto& qe = n->AsQueryExpression();
+              if (!qe.Query() || qe.Exists() || qe.Test() || qe.ArrayResult()) {
+                return n;
+              }
+              auto sub_copy = make_shared<SelStmt>(*qe.Query());
+              self(self, sub_copy.get(), target_name, target_body);
+              return QueryExpressionExp(std::move(sub_copy));
+            });
+      };
+      if (target->WhereClause()) {
+        target->SetWhereClause(inline_expr(target->WhereClause()));
+      }
+      if (target->Having()) {
+        target->SetHaving(inline_expr(target->Having()));
+      }
+      auto orig_tree = target->GetSetOperationTree();
+      if (!target->UnionAll().empty()) {
+        vector<shared_ptr<SelStmt>> new_brs;
+        new_brs.reserve(target->UnionAll().size());
+        for (const auto& br : target->UnionAll()) {
+          if (br) {
+            auto bcopy = make_shared<SelStmt>(*br);
+            self(self, bcopy.get(), target_name, target_body);
+            new_brs.push_back(std::move(bcopy));
+          } else {
+            new_brs.push_back(nullptr);
+          }
+        }
+        const auto kinds = target->SetOperationKinds();
+        const bool udist = target->UnionDistinct();
+        const bool ubyname = target->UnionByName();
+        vector<SetOperationMatch> matches;
+        matches.reserve(new_brs.size());
+        for (size_t i = 0; i < new_brs.size(); ++i) {
+          matches.push_back(target->MatchFor(i));
+        }
+        target->ClearUnionAll();
+        for (size_t i = 0; i < new_brs.size(); ++i) {
+          target->AddSetOperation(
+              i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+              std::move(new_brs[i]), matches[i]);
+        }
+        if (udist) {
+          target->MarkUnionDistinct(ubyname);
+        }
+      }
+      if (orig_tree) {
+        auto tcopy = make_shared<SetOperationTree>(*orig_tree);
+        if (tcopy->first) {
+          tcopy->first = make_shared<SelStmt>(*tcopy->first);
+          self(self, tcopy->first.get(), target_name, target_body);
+        }
+        for (auto& br : tcopy->branches) {
+          if (br) {
+            br = make_shared<SelStmt>(*br);
+            self(self, br.get(), target_name, target_body);
+          }
+        }
+        target->SetSetOperationTree(std::move(tcopy));
+      }
+    };
+
+    // Decide per-CTE in reverse topological order (consumers before
+    // dependencies) so upstream CTEs see exact post-inline ref counts, leaf
+    // counts, and outer filter selectivities.
+    SelStmt cand = sel;
+    unordered_map<string, shared_ptr<SelStmt>> remaining_with;
+    for (const string& name : cte_order) {
+      remaining_with.emplace(name,
+                             make_shared<SelStmt>(*sel.WithQueries().at(name)));
+    }
+    constexpr int64_t kMaxInlinedMemoLeaves = 63;
+    bool any_inlined = false;
+    for (auto it = cte_order.rbegin(); it != cte_order.rend(); ++it) {
+      const string& name = *it;
+      if (inherited_shared_ctes_.contains(name) || sel.IsRecursiveWith(name)) {
+        continue;
+      }
+      const auto rit = remaining_with.find(name);
+      if (rit == remaining_with.end() || !rit->second ||
+          !rit->second->WithQueries().empty()) {
+        continue;
+      }
+      const shared_ptr<SelStmt>& cte_ptr = rit->second;
+      unordered_map<string, size_t> self_refs;
+      sr::CountCteReferencesInStatement(*cte_ptr, {name}, &self_refs);
+      if (self_refs[name] > 0) {
+        continue;
+      }
+      unordered_map<string, size_t> dep_counts;
+      sr::CountCteReferencesInStatement(*cte_ptr, cte_names, &dep_counts);
+      unordered_set<string> target_deps;
+      for (const auto& [dn, dc] : dep_counts) {
+        if (dc > 0 && remaining_with.contains(dn)) {
+          target_deps.insert(dn);
+        }
+      }
+
+      // Remove `name` temporarily from cand's WITH list while counting refs so
+      // we only count consumer sites, not the CTE definition itself.
+      SelStmt cand_no_with = cand;
+      cand_no_with.ClearWithQueries();
+      vector<RefSite> sites;
+      bool uninlineable = false;
+      collect_sites_for(name, cand_no_with, remaining_with, target_deps, &sites,
+                        &uninlineable);
+      if (sites.empty() || uninlineable) {
+        continue;
+      }
+      const size_t ref_count = sites.size();
+      const auto est_it = cte_est.find(name);
+      const CteStatsEst est =
+          est_it != cte_est.end() ? est_it->second : CteStatsEst{};
+      cascades::CteCostProfile profile;
+      profile.name = name;
+      profile.ref_count = ref_count;
+      profile.is_recursive = false;
+      profile.is_volatile =
+          rd::StatementContainsVolatileFunction(*cte_ptr) ||
+          stmt_has_table_sample(stmt_has_table_sample, *cte_ptr) ||
+          (ref_count >= 2 &&
+           stmt_has_fallible_expr(stmt_has_fallible_expr, *cte_ptr));
+      profile.output_rows = est.output_rows;
+      profile.base_compute_cost = est.base_compute_cost;
+      profile.avg_row_bytes = est.avg_row_bytes;
+      profile.per_ref_pushdown_sel.reserve(sites.size());
+      for (const RefSite& site : sites) {
+        profile.per_ref_pushdown_sel.push_back(
+            estimate_ref_pushdown_sel(*cte_ptr, site));
+      }
+      const cascades::CteDecision decision =
+          cascades::DecideCteMaterialization(profile);
+      if (decision.materialize) {
+        continue;
+      }
+
+      // Enforce the Wave E <= 63 Memo leaf guard before inlining (signed math
+      // avoids underflow when cte_leaves == 0).
+      const int64_t current_sel_leaves = static_cast<int64_t>(
+          count_stmt_leaves(count_stmt_leaves, cand_no_with));
+      const int64_t cte_leaves =
+          static_cast<int64_t>(count_stmt_leaves(count_stmt_leaves, *cte_ptr));
+      const int64_t sel_refs =
+          static_cast<int64_t>(rg::count_if(sites, [&](const RefSite& s) {
+            return rg::none_of(remaining_with, [&](const auto& kv) {
+              return kv.first != name && kv.second.get() == s.consumer;
+            });
+          }));
+      const int64_t projected_sel_leaves =
+          current_sel_leaves + sel_refs * (cte_leaves - 1);
+      if (projected_sel_leaves > kMaxInlinedMemoLeaves) {
+        continue;
+      }
+
+      // Tentatively inline `name` into `cand` and remaining sibling CTEs, then
+      // verify exact leaf limits and zero remaining references.
+      SelStmt next_cand = cand_no_with;
+      inline_one_cte(inline_one_cte, &next_cand, name, cte_ptr);
+      unordered_map<string, shared_ptr<SelStmt>> next_remaining =
+          remaining_with;
+      next_remaining.erase(name);
+      bool leaf_ok =
+          static_cast<int64_t>(count_stmt_leaves(
+              count_stmt_leaves, next_cand)) <= kMaxInlinedMemoLeaves;
+      for (auto& [rn, rbody] : next_remaining) {
+        if (!leaf_ok || !rbody) {
           break;
         }
+        auto rcopy = make_shared<SelStmt>(*rbody);
+        inline_one_cte(inline_one_cte, rcopy.get(), name, cte_ptr);
+        if (static_cast<int64_t>(count_stmt_leaves(count_stmt_leaves, *rcopy)) >
+            kMaxInlinedMemoLeaves) {
+          leaf_ok = false;
+          break;
+        }
+        rbody = std::move(rcopy);
       }
-      if (ready_env.size() == resolved_with.size()) {
-        SelStmt cand = sel;
-        cand.ClearWithQueries();
-        inline_stmt(inline_stmt, &cand, ready_env);
-        unordered_map<string, size_t> remaining_refs;
-        sr::CountCteReferencesInStatement(cand, cte_names, &remaining_refs);
-        if (rg::all_of(remaining_refs,
-                       [](const auto& kv) { return kv.second == 0; })) {
-          sel = std::move(cand);
-          if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
-            (void)DecorrelateGroupedSubqueries(&sel, ctx);
-          }
-          plan_cache_exact_only_ = true;
+      if (!leaf_ok) {
+        continue;
+      }
+      unordered_map<string, size_t> left_refs;
+      sr::CountCteReferencesInStatement(next_cand, {name}, &left_refs);
+      for (const auto& [rn, rbody] : next_remaining) {
+        if (rbody) {
+          sr::CountCteReferencesInStatement(*rbody, {name}, &left_refs);
         }
       }
+      if (left_refs[name] != 0) {
+        continue;
+      }
+      // Rebuild `cand` WITH list keeping remaining materialized CTEs in order.
+      next_cand.ClearWithQueries();
+      for (const string& wn : cte_order) {
+        if (const auto wit = next_remaining.find(wn);
+            wit != next_remaining.end() && wit->second) {
+          if (sel.IsRecursiveWith(wn)) {
+            next_cand.AddRecursiveWithQuery(wn, wit->second);
+          } else {
+            next_cand.AddWithQuery(wn, wit->second);
+          }
+          if (const auto* d = sel.RecursiveDepthOf(wn)) {
+            next_cand.SetRecursiveDepth(wn, *d);
+          }
+        }
+      }
+      cand = std::move(next_cand);
+      remaining_with = std::move(next_remaining);
+      any_inlined = true;
+    }
+    if (any_inlined) {
+      sel = std::move(cand);
+      if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
+        (void)DecorrelateGroupedSubqueries(&sel, ctx);
+      }
+      plan_cache_exact_only_ = true;
     }
   }
   const bool sources_setop_safe =
