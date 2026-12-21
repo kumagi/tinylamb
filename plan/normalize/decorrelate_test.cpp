@@ -121,13 +121,13 @@ TEST(DecorrelateTest, CorrelatedGlobalCountUsesLeftOuterAndCoalesceZero) {
   EXPECT_SUCCESS(VerifyLogicalTree(tree));
   ASSERT_EQ(tree.root->expr.operation, LO::kProjection);
   const auto& outs = tree.root->expr.target_list;
-  // 4 outer columns (o.k, o.c, o.x, o.flag) + added group key (r.k) + cnt + s.
-  ASSERT_EQ(outs.size(), 7U);
+  // 4 outer columns (o.k, o.c, o.x, o.flag) + cnt (COALESCE) + s (NULL).
+  ASSERT_EQ(outs.size(), 6U);
   EXPECT_EQ(outs[0].name, "k");
-  EXPECT_EQ(outs[5].expression->Type(), TypeTag::kFunctionCallExp);
-  EXPECT_EQ(outs[5].expression->AsFunctionCallExpression().FuncName(),
+  EXPECT_EQ(outs[4].expression->Type(), TypeTag::kFunctionCallExp);
+  EXPECT_EQ(outs[4].expression->AsFunctionCallExpression().FuncName(),
             "coalesce");
-  EXPECT_EQ(outs[6].expression->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(outs[5].expression->Type(), TypeTag::kColumnValue);
   ASSERT_EQ(tree.root->kids[0]->expr.operation, LO::kOuterJoin);
   EXPECT_EQ(tree.root->kids[0]->expr.join_type, 0U);
 }
@@ -160,6 +160,15 @@ TEST(DecorrelateTest, CorrelatedGlobalHavingUsesMagicDomainPreservingEmpty) {
   EXPECT_NE(
       (*tree.root->expr.predicate)->ToString().find("IS NOT DISTINCT FROM"),
       std::string::npos);
+  // Inner D LEFT JOIN agg must use SQL '=' so NULL correlation keys keep
+  // empty-group COUNT(*) = 0 instead of matching r.k IS NULL.
+  ASSERT_EQ(tree.root->kids[1]->expr.operation, LO::kSelection);
+  const auto& proj = *tree.root->kids[1]->kids[0];
+  const auto& inner_lj = *proj.kids[0];
+  ASSERT_EQ(inner_lj.expr.operation, LO::kOuterJoin);
+  ASSERT_TRUE(inner_lj.expr.predicate.has_value());
+  EXPECT_EQ((*inner_lj.expr.predicate)->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ((*inner_lj.expr.predicate)->AsBinaryExpression().Op(), BO::kEquals);
 }
 
 TEST(DecorrelateTest, MarkNullAwareWrapsCorrelationConjunctsInIsTrue) {
@@ -317,6 +326,105 @@ TEST(DecorrelateTest, Stage1bApplyDecorrelateInvokesNeumannKemperPass) {
   ASSERT_SUCCESS(NormalizeLogicalTree(tree).GetStatus());
   EXPECT_FALSE(ContainsOp(*tree.root, LO::kApply));
   EXPECT_TRUE(ContainsOp(*tree.root, LO::kOuterJoin));
+}
+
+TEST(DecorrelateTest, ReviewSoundnessGuardsAndNoOptionLeakage) {
+  cascades::Memo memo = MakeSchemaMemo();
+  // 1. Projection over Selection fails closed when demand_guard is set.
+  {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    auto proj = MakeUnaryLogicalNode(
+        LE{.operation = LO::kProjection,
+           .target_list = {
+               NamedExpression("v", ColumnValueExp(ColumnName("r", "v")))}},
+        std::move(sel));
+    LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
+                                    static_cast<uint8_t>(JoinKind::kSingle))};
+    DecorrelateOptions opts{.demand_guard = BinaryExpressionExp(
+                                ColumnValueExp(ColumnName("o", "flag")),
+                                BO::kEquals,
+                                ConstantValueExp(Value(int64_t{1})))};
+    EXPECT_EQ(DecorrelateTree(t.root, &memo, opts), 0U);
+    EXPECT_EQ(t.root->expr.operation, LO::kApply);
+  }
+  // 2. Global agg fails closed on wrapped COUNT/COALESCE and when D2 lacks
+  // outer columns.
+  {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    auto wrapped_cnt = BinaryExpressionExp(
+        AggregateExpressionExp(AT::kCount, ConstantValueExp(Value(1))),
+        BO::kAdd, ConstantValueExp(Value(int64_t{1})));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression("c1", wrapped_cnt)}},
+        std::move(sel));
+    LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(agg),
+                                    static_cast<uint8_t>(JoinKind::kSingle))};
+    EXPECT_EQ(DecorrelateTree(t.root, &memo), 0U);
+
+    auto sel2 = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    auto agg2 = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "cnt", AggregateExpressionExp(AT::kCount,
+                                             ConstantValueExp(Value(1))))}},
+        std::move(sel2));
+    cascades::Memo empty_memo;
+    LogicalTree t2{.root = MakeApply(MakeScan("o"), std::move(agg2),
+                                     static_cast<uint8_t>(JoinKind::kSingle))};
+    EXPECT_EQ(DecorrelateTree(t2.root, &empty_memo), 0U);
+  }
+  // 3. BuildMagicDomain fails closed when outer contains kSample/kDerivedPlan.
+  {
+    auto outer_sample =
+        MakeUnaryLogicalNode(LE{.operation = LO::kSample}, MakeScan("o"));
+    outer_sample->sample_barrier = true;
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+        MakeScan("r"));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "cnt", AggregateExpressionExp(AT::kCount,
+                                             ConstantValueExp(Value(1))))}},
+        std::move(sel));
+    auto having = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("", "cnt")), BO::kEquals,
+               ConstantValueExp(Value(int64_t{0})))},
+        std::move(agg));
+    LogicalTree t{.root =
+                      MakeApply(std::move(outer_sample), std::move(having), 1)};
+    EXPECT_EQ(DecorrelateTree(t.root, &memo), 0U);
+  }
+  // 4. DecorrelateTree does not leak root mark_null_aware into nested kApply.
+  {
+    auto inner_sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = EqCol("r", "c", "o", "c")},
+        MakeScan("r"));
+    auto nested_mark = MakeApply(MakeScan("o"), std::move(inner_sel),
+                                 static_cast<uint8_t>(JoinKind::kMark),
+                                 EqCol("o", "x", "r", "y"));
+    auto wrap_sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("o", "flag")), BO::kEquals,
+               ConstantValueExp(Value(int64_t{1})))},
+        std::move(nested_mark));
+    LogicalTree t{.root = std::move(wrap_sel)};
+    DecorrelateOptions opts{.mark_null_aware = true};
+    ASSERT_EQ(DecorrelateTree(t.root, &memo, opts), 1U);
+    ASSERT_TRUE(t.root->kids[0]->expr.predicate.has_value());
+    EXPECT_EQ((*t.root->kids[0]->expr.predicate)->ToString().find("IS TRUE"),
+              std::string::npos);
+  }
 }
 
 }  // namespace

@@ -393,6 +393,43 @@ struct MagicDomain {
 // Builds D = Distinct(Projection(corr_outer_exprs, [Selection(guard, )]
 // CloneRenamed(outer))) with fresh disjoint relation aliases so
 // VerifyLogicalTree succeeds without opaque kDerivedPlan fences.
+bool ExprHasVolatile(const Expr& e) { return e && ContainsVolatileCall(e); }
+
+bool CanCloneForMagicDomain(
+    const LogicalNode& node) {  // NOLINT(misc-no-recursion)
+  const LE& e = node.expr;
+  if (node.sample_barrier || e.derived_plan != nullptr ||
+      e.operation == LO::kDerivedPlan || e.operation == LO::kSample ||
+      e.operation == LO::kApply || !e.correlated_columns.empty()) {
+    return false;
+  }
+  if (ExprHasVolatile(node.scan_filter) ||
+      (e.predicate && ExprHasVolatile(*e.predicate))) {
+    return false;
+  }
+  if (rg::any_of(e.target_list, [](const NamedExpression& ne) {
+        return ExprHasVolatile(ne.expression);
+      })) {
+    return false;
+  }
+  if (rg::any_of(e.grouping_sets, ExprHasVolatile) ||
+      rg::any_of(e.partition_by, ExprHasVolatile)) {
+    return false;
+  }
+  return rg::all_of(node.kids, [](const NodePtr& k) {
+    return k && CanCloneForMagicDomain(*k);
+  });
+}
+
+bool DemandGuardSafeToDuplicate(const Expr& guard) {
+  return !guard ||
+         (!ContainsVolatileCall(guard) && !ContainsParameterSlot(guard));
+}
+
+bool IsDirectAggExpr(const NamedExpression& ne) {
+  return ne.expression && ne.expression->Type() == TT::kAggregateExp;
+}
+
 MagicDomain BuildMagicDomain(const LogicalNode& outer,
                              const std::vector<CorrEq>& eqs,
                              const Expr& demand_guard) {
@@ -525,7 +562,8 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
       (options.mark_null_aware && kind == JoinKind::kMark) ||
       kind == JoinKind::kNullAwareAnti;
   if (options.demand_guard) {
-    if (kind == JoinKind::kInner) {
+    if (kind == JoinKind::kInner || !CanCloneForMagicDomain(*node->kids[0]) ||
+        !DemandGuardSafeToDuplicate(options.demand_guard)) {
       return false;
     }
     std::vector<CorrEq> eqs;
@@ -600,6 +638,10 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
 bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
                                            const cascades::Memo* ctx_memo,
                                            const DecorrelateOptions& options) {
+  // Fail closed when a demand_guard requires Magic Set D filtering.
+  if (options.demand_guard) {
+    return false;
+  }
   const StrSet outer_set(node->kids[0]->relations.begin(),
                          node->kids[0]->relations.end());
   NodePtr& inner = node->kids[1];
@@ -722,8 +764,15 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
     eqs.push_back(std::move(*eq));
   }
   const bool is_global = agg->expr.grouping_sets.empty();
-  if (is_global && kind != JoinKind::kLeftOuter && kind != JoinKind::kSingle) {
-    return false;
+  if (is_global) {
+    if (kind != JoinKind::kLeftOuter && kind != JoinKind::kSingle) {
+      return false;
+    }
+    // Fail closed on wrapped expressions like COUNT(*)+1 or COALESCE(SUM,0)
+    // whose empty-group value is not NULL or COUNT/COUNTIF -> 0.
+    if (!rg::all_of(agg->expr.target_list, IsDirectAggExpr)) {
+      return false;
+    }
   }
   if (options.demand_guard && kind == JoinKind::kInner) {
     return false;
@@ -737,10 +786,14 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
       options.enable_cost_based_magic_sets &&
       ShouldUseMagicSetDomain(options.domain_rows_hint, options.inner_rows_hint,
                               options.inner_cost_hint, options.inner_volatile);
+  const bool can_magic =
+      node->kids[0]->relations.size() * 2 + inner_set.size() <=
+          kMaxMemoRelationsForMagicDomain &&
+      CanCloneForMagicDomain(*node->kids[0]) &&
+      DemandGuardSafeToDuplicate(options.demand_guard);
   const bool use_magic =
       (need_magic_for_having || need_magic_for_guard || use_magic_cost) &&
-      (node->kids[0]->relations.size() * 2 + inner_set.size() <=
-       kMaxMemoRelationsForMagicDomain);
+      can_magic;
   if ((need_magic_for_having || need_magic_for_guard) && !use_magic) {
     return false;
   }
@@ -789,8 +842,12 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
     outer_to_d_preds.reserve(eqs.size());
     for (size_t i = 0; i < eqs.size(); ++i) {
       const Expr dref = ColumnValueExp(dom.domain_cols[i]);
+      // Use SQL '=' between D and agg so NULL correlation keys do not match
+      // NULL rows in r (preserving empty-group COUNT(*)=0 for outer NULLs).
       d_to_agg_preds.push_back(
-          BinaryExpressionExp(dref, BO::kIsNotDistinctFrom, eqs[i].inner_expr));
+          BinaryExpressionExp(dref, BO::kEquals, eqs[i].inner_expr));
+      // Use IS NOT DISTINCT FROM when rejoining outer to D so outer NULL/NaN
+      // rows still attach to their empty-group row in D.
       outer_to_d_preds.push_back(
           BinaryExpressionExp(eqs[i].outer_expr, BO::kIsNotDistinctFrom, dref));
     }
@@ -860,6 +917,23 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
   // Subcase D2: Global agg without HAVING (COUNT-bug safe via LeftOuter +
   // COALESCE(cnt, 0); non-COUNT aggs remain NULL on empty groups).
   if (is_global) {
+    const std::vector<Col> outer_cols =
+        has_count ? CollectNodeOutputCols(*node->kids[0], ctx_memo)
+                  : std::vector<Col>{};
+    if (has_count) {
+      if (outer_cols.empty()) {
+        return false;
+      }
+      StrSet agg_names;
+      for (const NamedExpression& a : orig_aggs) {
+        agg_names.insert(a.name);
+      }
+      if (rg::any_of(outer_cols, [&](const Col& c) {
+            return agg_names.contains(c.name);
+          })) {
+        return false;
+      }
+    }
     const Expr jpred = CombinePreds(
         CombinePreds(options.demand_guard, CombineConjuncts(corr_conjs)),
         node->expr.predicate.value_or(nullptr));
@@ -872,13 +946,10 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
         LE{.operation = LO::kOuterJoin, .predicate = jpred, .join_type = 0},
         std::move(rkids), std::move(root_rels), "decorr_global_agg_lj");
     if (has_count) {
-      const std::vector<Col> outer_cols =
-          CollectNodeOutputCols(*joined->kids[0], ctx_memo);
-      joined =
-          MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
-                                  .target_list = BuildCoalescedOutputs(
-                                      outer_cols, orig_aggs, added_group_cols)},
-                               std::move(joined), "decorr_coalesce_cnt");
+      joined = MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection,
+             .target_list = BuildCoalescedOutputs(outer_cols, orig_aggs, {})},
+          std::move(joined), "decorr_coalesce_cnt");
     }
     node = std::move(joined);
     return true;
@@ -966,9 +1037,15 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   }
 
   // EXISTS / NOT EXISTS with OFFSET 0 and LIMIT >= 1 (or unbounded) drops
-  // LIMIT.
+  // LIMIT when order expressions cannot throw or have volatile side effects.
+  Exprs order_exprs;
+  order_exprs.reserve(order_terms.size());
+  for (const WindowOrderTerm& wt : order_terms) {
+    order_exprs.push_back(wt.expression);
+  }
   if ((kind == JoinKind::kSemi || kind == JoinKind::kAnti) &&
-      limit_offset == 0 && (lop == LO::kLimit || limit_count >= 1)) {
+      limit_offset == 0 && (lop == LO::kLimit || limit_count >= 1) &&
+      AllSafeForPushdown(ctx_memo, order_exprs)) {
     NodePtr base = std::move((*below)->kids[0]);
     if (!local_conjs.empty()) {
       base =
@@ -989,8 +1066,10 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   }
 
   // Finite LIMIT/OFFSET -> per-correlation-group ROW_NUMBER() + ranking_limit.
-  if (limit_count == 0 ||
-      limit_offset > std::numeric_limits<size_t>::max() - limit_count) {
+  constexpr size_t kMaxInt64 =
+      static_cast<size_t>(std::numeric_limits<int64_t>::max());
+  if (limit_count == 0 || limit_offset > kMaxInt64 ||
+      limit_count > kMaxInt64 - limit_offset) {
     return false;
   }
   std::vector<CorrEq> eqs;
@@ -1074,8 +1153,7 @@ bool ShouldUseMagicSetDomain(double domain_rows, double inner_rows,
       .per_ref_pushdown_sel = {sel, sel},
   };
   const cascades::CteDecision d = cascades::DecideCteMaterialization(prof);
-  return sel < 0.25 &&
-         (d.inline_cost < d.materialize_cost || domain_rows * 4.0 < inner_rows);
+  return sel < 0.25 && d.inline_cost < d.materialize_cost;
 }
 
 bool DecorrelateApplyNode(NodePtr& node, const cascades::Memo* context_memo,
@@ -1139,8 +1217,10 @@ size_t DecorrelateTree(NodePtr& root,  // NOLINT(misc-no-recursion)
     return 0;
   }
   size_t rw = 0;
+  // Do not forward root-specific demand_guard/mark_null_aware into nested
+  // kApply subtrees whose outer scope may differ.
   for (NodePtr& kid : root->kids) {
-    rw += DecorrelateTree(kid, context_memo, options);
+    rw += DecorrelateTree(kid, context_memo, DecorrelateOptions{});
   }
   if (DecorrelateApplyNode(root, context_memo, options)) {
     ++rw;
