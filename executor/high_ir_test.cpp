@@ -16533,7 +16533,8 @@ TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
 TEST(HighProgramTest, RebindProjectionDoesNotCopyStaleFusedStageProgram) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
-  auto source = std::make_shared<FullScanPlan>(nullptr, schema);
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(2), Value("str")})});
   const auto key = ColumnValueExp("t.k");
   const auto zero = ConstantValueExp(Value(int64_t{0}));
   auto filter = std::make_shared<SelectionPlan>(
@@ -16560,6 +16561,205 @@ TEST(HighProgramTest, RebindProjectionDoesNotCopyStaleFusedStageProgram) {
   EXPECT_FALSE(rebound->HasFusedFilter());
   EXPECT_EQ(rebound->items.size(), 1U);
   EXPECT_EQ(rebound->stage_program.output_slots.size(), 1U);
+}
+
+TEST(HighProgramTest, R11DisjunctiveBranchMasksInnerLeftOuterAndGuards) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_r11_" + RandomString()));
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema lschema("l", {Column(ColumnName("l", "a"), ValueType::kInt64),
+                             Column(ColumnName("l", "c"), ValueType::kInt64)});
+  const Schema rschema("r", {Column(ColumnName("r", "b"), ValueType::kInt64),
+                             Column(ColumnName("r", "d"), ValueType::kInt64)});
+  auto make_values = [](const Schema& sc, std::vector<Row> rows) {
+    LambOp op;
+    op.op = HighOp::kValues;
+    op.schema = sc;
+    op.attrs = std::make_shared<const std::vector<Row>>(std::move(rows));
+    return op;
+  };
+  auto build_join = [&](std::vector<Row> lrows, std::vector<Row> rrows,
+                        JoinKind kind, Expression pred,
+                        LambBinding binding = LambBinding::kStatement) {
+    HighProgram::Tail code;
+    code.push_back(make_values(lschema, std::move(lrows)));
+    code.push_back(make_values(rschema, std::move(rrows)));
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = lschema + rschema;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join.predicate = std::move(pred);
+    auto meta = std::make_shared<HighJoin>();
+    meta->kind = kind;
+    meta->nested_loop = true;
+    join.attrs = std::move(meta);
+    code.push_back(std::move(join));
+    return LambEditor(std::move(code), {}, binding).Finish();
+  };
+  auto has_label = [](const HighProgram& p, std::string_view label) {
+    return std::ranges::any_of(
+        p.Instructions(), [&](const LambOp& op) { return op.label == label; });
+  };
+  auto run_rows = [&](HighProgram prog) {
+    HighQuery query{std::move(prog), {}, {}};
+    PipelineGraph graph;
+    EXPECT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    DataChunk batch;
+    std::vector<Row> out;
+    while (exec.NextBatch(&batch)) {
+      for (size_t i = 0; i < batch.Size(); ++i) out.push_back(batch.RowAt(i));
+    }
+    EXPECT_SUCCESS(exec.GetStatus());
+    std::ranges::sort(out, [](const Row& a, const Row& b) {
+      std::ostringstream sa, sb;
+      sa << a;
+      sb << b;
+      return sa.str() < sb.str();
+    });
+    return out;
+  };
+  auto eq = [](const char* col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  auto and_e = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                               std::move(b));
+  };
+  auto or_e = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kOr,
+                               std::move(b));
+  };
+
+  // 1. Inner join: pushes masks and non-zero filters on both sides.
+  {
+    const std::vector<Row> lrows{
+        Row({Value(int64_t{1}), Value(int64_t{1})}),
+        Row({Value(int64_t{2}), Value(int64_t{40})}),
+        Row({Value(int64_t{2}), Value(int64_t{5})}),
+        Row({Value(int64_t{3}), Value(int64_t{0})}),
+        Row({Value(), Value(int64_t{0})}),
+    };
+    const std::vector<Row> rrows{
+        Row({Value(int64_t{10}), Value(int64_t{10})}),
+        Row({Value(int64_t{20}), Value(int64_t{60})}),
+        Row({Value(int64_t{30}), Value(int64_t{0})}),
+        Row({Value(), Value(int64_t{0})}),
+    };
+    auto pred = or_e(
+        and_e(eq("l.a", 1), eq("r.b", 10)),
+        and_e(and_e(eq("l.a", 2), eq("r.b", 20)),
+              BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("l.c"),
+                                                      BinaryOperation::kAdd,
+                                                      ColumnValueExp("r.d")),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{100})))));
+    auto prog = build_join(lrows, rrows, JoinKind::kInner, pred);
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskR"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterR"));
+    EXPECT_TRUE(has_label(prog, "DisjunctiveUnmask"));
+    auto rows = run_rows(std::move(prog));
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{1}),
+                            Value(int64_t{10}), Value(int64_t{10})}));
+    EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value(int64_t{40}),
+                            Value(int64_t{20}), Value(int64_t{60})}));
+  }
+
+  // 2. Left outer join: filters right side only; preserves l_mask == 0 rows
+  // NULL-padded.
+  {
+    const std::vector<Row> lrows{
+        Row({Value(int64_t{1}), Value(int64_t{0})}),
+        Row({Value(int64_t{3}), Value(int64_t{7})}),
+        Row({Value(), Value(int64_t{9})}),
+    };
+    const std::vector<Row> rrows{
+        Row({Value(int64_t{10}), Value(int64_t{100})}),
+        Row({Value(int64_t{30}), Value(int64_t{300})}),
+    };
+    auto pred = or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
+                     and_e(eq("l.a", 2), eq("r.b", 20)));
+    auto prog = build_join(lrows, rrows, JoinKind::kLeftOuter, pred);
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskR"));
+    EXPECT_FALSE(has_label(prog, "DisjunctivePreFilterL"));
+    EXPECT_TRUE(has_label(prog, "DisjunctivePreFilterR"));
+    auto rows = run_rows(std::move(prog));
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{0}),
+                            Value(int64_t{10}), Value(int64_t{100})}));
+    EXPECT_EQ(rows[1],
+              Row({Value(int64_t{3}), Value(int64_t{7}), Value(), Value()}));
+    EXPECT_EQ(rows[2], Row({Value(), Value(int64_t{9}), Value(), Value()}));
+  }
+
+  // 3. Throwing residual Ci is guarded by branch bit (does not throw when bit
+  // is 0 on either side).
+  {
+    const std::vector<Row> lrows{
+        Row({Value(int64_t{1}), Value(int64_t{1})}),
+        Row({Value(int64_t{2}), Value(int64_t{0})}),
+    };
+    const std::vector<Row> rrows{
+        Row({Value(int64_t{10}), Value(int64_t{1})}),
+        Row({Value(int64_t{20}), Value(int64_t{2})}),
+    };
+    auto div_check = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                            BinaryOperation::kDivide, ColumnValueExp("l.c")),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    auto pred = or_e(and_e(and_e(eq("l.a", 1), eq("r.b", 10)), div_check),
+                     and_e(eq("l.a", 2), eq("r.b", 20)));
+    auto prog = build_join(lrows, rrows, JoinKind::kInner, pred);
+    ASSERT_SUCCESS(prog.GetStatus());
+    EXPECT_TRUE(has_label(prog, "DisjunctiveMaskL"));
+    auto rows = run_rows(std::move(prog));
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{1}),
+                            Value(int64_t{10}), Value(int64_t{1})}));
+    EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value(int64_t{0}),
+                            Value(int64_t{20}), Value(int64_t{2})}));
+  }
+
+  // 4. Exclusions: ParameterSlot, non-total-only branches, and kReusable.
+  {
+    auto pred = or_e(and_e(eq("l.a", 1), eq("r.b", 10)),
+                     and_e(eq("l.a", 2), eq("r.b", 20)));
+    auto reusable =
+        build_join({}, {}, JoinKind::kInner, pred, LambBinding::kReusable);
+    ASSERT_SUCCESS(reusable.GetStatus());
+    EXPECT_FALSE(has_label(reusable, "DisjunctiveMaskL"));
+
+    auto with_param =
+        or_e(and_e(BinaryExpressionExp(
+                       ColumnValueExp("l.a"), BinaryOperation::kEquals,
+                       std::make_shared<ParameterSlot>(0, Value(int64_t{1}))),
+                   eq("r.b", 10)),
+             and_e(eq("l.a", 2), eq("r.b", 20)));
+    auto param_prog = build_join({}, {}, JoinKind::kInner, with_param);
+    ASSERT_SUCCESS(param_prog.GetStatus());
+    EXPECT_FALSE(has_label(param_prog, "DisjunctiveMaskL"));
+
+    auto div_l = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                            BinaryOperation::kDivide, ColumnValueExp("l.c")),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    auto div_r = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                            BinaryOperation::kDivide, ColumnValueExp("r.d")),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    auto non_total = or_e(div_l, div_r);
+    auto non_total_prog = build_join({}, {}, JoinKind::kInner, non_total);
+    ASSERT_SUCCESS(non_total_prog.GetStatus());
+    EXPECT_FALSE(has_label(non_total_prog, "DisjunctiveMaskL"));
+    EXPECT_FALSE(has_label(non_total_prog, "DisjunctiveMaskR"));
+  }
 }
 }  // namespace
 }  // namespace tinylamb

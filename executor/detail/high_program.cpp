@@ -3754,6 +3754,408 @@ StatusOr<size_t> LambEditor::FoldEmptyBranches() {
   return folded;
 }
 
+namespace {
+std::vector<Expression> SplitOrBranches(const Expression& expr,
+                                        size_t max_branches) {
+  std::vector<Expression> out;
+  std::vector<Expression> stack{expr};
+  while (!stack.empty()) {
+    Expression cur = std::move(stack.back());
+    stack.pop_back();
+    if (!cur) return {};
+    if (cur->Type() == TypeTag::kBinaryExp) {
+      const auto& bin = cur->AsBinaryExpression();
+      if (bin.Op() == BinaryOperation::kOr) {
+        stack.push_back(bin.Right());
+        stack.push_back(bin.Left());
+        continue;
+      }
+    }
+    if (out.size() >= max_branches) return {};
+    out.push_back(std::move(cur));
+  }
+  return out;
+}
+
+bool HasDisjointUniqueColumns(const Schema& left, const Schema& right) {
+  for (size_t i = 0; i < left.ColumnCount(); ++i) {
+    const auto& name = left.GetColumn(i).Name();
+    if (left.Offset(name) != static_cast<int>(i) || right.Offset(name) >= 0) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < right.ColumnCount(); ++i) {
+    const auto& name = right.GetColumn(i).Name();
+    if (right.Offset(name) != static_cast<int>(i) || left.Offset(name) >= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class SideRef : uint8_t {
+  kInvalid = 0,
+  kNone = 1,
+  kLeft = 2,
+  kRight = 3,
+  kBoth = 4,
+};
+
+SideRef ClassifyConjunctSides(const Expression& expr, const Schema& left,
+                              const Schema& right) {
+  bool saw_left = false;
+  bool saw_right = false;
+  std::vector<Expression> stack{expr};
+  while (!stack.empty()) {
+    Expression cur = std::move(stack.back());
+    stack.pop_back();
+    if (!cur) return SideRef::kInvalid;
+    switch (cur->Type()) {
+      case TypeTag::kQueryExp:
+      case TypeTag::kAggregateExp:
+      case TypeTag::kWindowFunctionExp:
+      case TypeTag::kLambdaExp:
+        return SideRef::kInvalid;
+      case TypeTag::kConstantValue:
+        if (const auto* param = dynamic_cast<const ParameterSlot*>(cur.get());
+            param && param->UsesPreparedValues()) {
+          return SideRef::kInvalid;
+        }
+        break;
+      case TypeTag::kColumnValue: {
+        const auto l_off = high_detail::ResolveColumnExprOffset(left, cur);
+        const auto r_off = high_detail::ResolveColumnExprOffset(right, cur);
+        if (l_off.has_value() == r_off.has_value()) return SideRef::kInvalid;
+        if (l_off) saw_left = true;
+        if (r_off) saw_right = true;
+        break;
+      }
+      default: {
+        auto kids = ExpressionChildren(cur);
+        for (auto& kid : kids) stack.push_back(std::move(kid));
+        break;
+      }
+    }
+  }
+  if (saw_left && saw_right) return SideRef::kBoth;
+  if (saw_left) return SideRef::kLeft;
+  if (saw_right) return SideRef::kRight;
+  return SideRef::kNone;
+}
+
+Expression CombineExprs(std::vector<Expression> parts, BinaryOperation op) {
+  Expression result;
+  for (auto& part : parts) {
+    result = result
+                 ? BinaryExpressionExp(std::move(result), op, std::move(part))
+                 : std::move(part);
+  }
+  return result;
+}
+}  // namespace
+
+// R11 (DisjunctiveBranchMask, k <= 64): precompute per-side bitmasks over
+// total (no-throw, non-volatile) single-side conjuncts in Inner/LeftOuter ON
+// predicates. Inner joins pre-reject mask == 0 on both sides; LeftOuter joins
+// pre-reject r_mask == 0 on the right side only so left rows with l_mask == 0
+// remain in the stream and are NULL-padded. Cross-side and non-total residual
+// terms remain guarded by their branch bit via CASE.
+StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
+  RETURN_IF_FAIL(status_);
+  if (nodes_.empty() || !IsAlive(root_)) return size_t{0};
+  const auto topo = TopoOrder();
+  size_t rewritten = 0;
+
+  auto remove_use = [&](NodeId prod, Use use) {
+    auto& pu = users_[prod];
+    if (auto it = std::ranges::lower_bound(pu, use);
+        it != pu.end() && *it == use) {
+      pu.erase(it);
+    }
+  };
+  auto add_use = [&](NodeId prod, Use use) {
+    auto& pu = users_[prod];
+    pu.insert(std::ranges::lower_bound(pu, use), use);
+  };
+
+  for (const NodeId id : topo) {
+    if (!IsAlive(id)) continue;
+    const auto& n = nodes_[id];
+    const auto join = n.Join();
+    if (n.op != HighOp::kJoin || n.inputs.size() != 2 || !join ||
+        join->lookup.has_value() || join->semi_reduction ||
+        !join->left_keys.empty() || !join->right_keys.empty() ||
+        (join->kind != JoinKind::kInner &&
+         join->kind != JoinKind::kLeftOuter) ||
+        !n.predicate || !n.regions.empty() || n.ContainsParameterSlots() ||
+        ContainsParameterSlot(n.predicate)) {
+      continue;
+    }
+
+    const NodeId l_id = n.inputs[0].producer;
+    const NodeId r_id = n.inputs[1].producer;
+    if (!IsAlive(l_id) || !IsAlive(r_id)) continue;
+    const Schema lschema = nodes_[l_id].schema;
+    const Schema rschema = nodes_[r_id].schema;
+    const Schema orig_schema = n.schema;
+    const size_t lw = lschema.ColumnCount();
+    const size_t rw = rschema.ColumnCount();
+    if (orig_schema.ColumnCount() != lw + rw ||
+        !HasDisjointUniqueColumns(lschema, rschema)) {
+      continue;
+    }
+    bool schema_matches = true;
+    for (size_t c = 0; c < lw && schema_matches; ++c) {
+      schema_matches =
+          orig_schema.GetColumn(c).Name() == lschema.GetColumn(c).Name() &&
+          orig_schema.GetColumn(c).Type() == lschema.GetColumn(c).Type();
+    }
+    for (size_t c = 0; c < rw && schema_matches; ++c) {
+      schema_matches =
+          orig_schema.GetColumn(lw + c).Name() == rschema.GetColumn(c).Name() &&
+          orig_schema.GetColumn(lw + c).Type() == rschema.GetColumn(c).Type();
+    }
+    if (!schema_matches) continue;
+
+    const std::string lmask_name = "__r11_lmask_" + std::to_string(id);
+    const std::string rmask_name = "__r11_rmask_" + std::to_string(id);
+    if (lschema.Offset(ColumnName("", lmask_name)) >= 0 ||
+        rschema.Offset(ColumnName("", lmask_name)) >= 0 ||
+        lschema.Offset(ColumnName("", rmask_name)) >= 0 ||
+        rschema.Offset(ColumnName("", rmask_name)) >= 0) {
+      continue;
+    }
+
+    const auto branches = SplitOrBranches(n.predicate, 64);
+    if (branches.size() < 2) continue;
+
+    bool eligible = true;
+    uint64_t always_l = 0;
+    uint64_t always_r = 0;
+    uint64_t pure_mask = 0;
+    std::vector<Expression> l_terms(branches.size());
+    std::vector<Expression> r_terms(branches.size());
+    std::vector<Expression> residuals(branches.size());
+    for (size_t i = 0; i < branches.size() && eligible; ++i) {
+      const uint64_t bit = uint64_t{1} << i;
+      std::vector<Expression> l_parts;
+      std::vector<Expression> r_parts;
+      std::vector<Expression> c_parts;
+      for (auto& conj : SplitConjuncts(branches[i])) {
+        const SideRef side = ClassifyConjunctSides(conj, lschema, rschema);
+        if (side == SideRef::kInvalid) {
+          eligible = false;
+          break;
+        }
+        if (side == SideRef::kLeft &&
+            LambEvaluation::Scalar(conj, lschema)
+                .CanDiscard(LambEvaluation::Scope::kRow)) {
+          l_parts.push_back(std::move(conj));
+        } else if (side == SideRef::kRight &&
+                   LambEvaluation::Scalar(conj, rschema)
+                       .CanDiscard(LambEvaluation::Scope::kRow)) {
+          r_parts.push_back(std::move(conj));
+        } else {
+          c_parts.push_back(std::move(conj));
+        }
+      }
+      if (!eligible) break;
+      if (!l_parts.empty()) {
+        l_terms[i] = CombineExprs(std::move(l_parts), BinaryOperation::kAnd);
+      } else {
+        always_l |= bit;
+      }
+      if (!r_parts.empty()) {
+        r_terms[i] = CombineExprs(std::move(r_parts), BinaryOperation::kAnd);
+      } else {
+        always_r |= bit;
+      }
+      if (!c_parts.empty()) {
+        residuals[i] = CombineExprs(std::move(c_parts), BinaryOperation::kAnd);
+      } else {
+        pure_mask |= bit;
+      }
+    }
+    if (!eligible) continue;
+
+    const uint64_t all_mask = branches.size() == 64
+                                  ? ~uint64_t{0}
+                                  : (uint64_t{1} << branches.size()) - 1;
+    const bool need_l = always_l != all_mask;
+    const bool need_r = always_r != all_mask;
+    if (!need_l && !need_r) continue;
+
+    const auto zero_i64 = ConstantValueExp(Value(int64_t{0}));
+    const auto false_lit = ConstantValueExp(Value(false));
+    auto make_mask_expr = [&](const std::vector<Expression>& terms,
+                              uint64_t always_bits) -> Expression {
+      Expression mask_expr;
+      if (always_bits != 0) {
+        mask_expr = ConstantValueExp(Value(static_cast<int64_t>(always_bits)));
+      }
+      for (size_t i = 0; i < terms.size(); ++i) {
+        if (!terms[i]) continue;
+        const auto bit_lit =
+            ConstantValueExp(Value(static_cast<int64_t>(uint64_t{1} << i)));
+        Expression contrib = CaseExpressionExp({{terms[i], bit_lit}}, zero_i64);
+        mask_expr = mask_expr
+                        ? FunctionCallExp("__bit_or", {mask_expr, contrib})
+                        : std::move(contrib);
+      }
+      return mask_expr;
+    };
+
+    auto make_mask_map = [&](NodeId src_id, const Schema& src_schema,
+                             const std::string& mask_name, Expression mask_expr,
+                             const char* label) {
+      LambOp map;
+      map.op = HighOp::kMap;
+      map.label = label;
+      std::vector<Column> cols;
+      cols.reserve(src_schema.ColumnCount() + 1);
+      map.columns.reserve(src_schema.ColumnCount() + 1);
+      for (size_t c = 0; c < src_schema.ColumnCount(); ++c) {
+        const auto& col = src_schema.GetColumn(c);
+        cols.push_back(col);
+        map.columns.emplace_back(col.Name().name, ColumnValueExp(col.Name()));
+      }
+      const ColumnName mask_col("", mask_name);
+      cols.emplace_back(mask_col, ValueType::kInt64);
+      map.columns.emplace_back(mask_name, std::move(mask_expr));
+      map.schema = Schema(src_schema.Name(), std::move(cols));
+      map.inputs = {{src_id, {}, {}}};
+      return map;
+    };
+
+    auto make_nonzero_filter = [&](NodeId src_id, const Schema& src_schema,
+                                   const std::string& mask_name,
+                                   const char* label) {
+      LambOp filter;
+      filter.op = HighOp::kFilter;
+      filter.label = label;
+      filter.schema = src_schema;
+      filter.predicate =
+          BinaryExpressionExp(ColumnValueExp(ColumnName("", mask_name)),
+                              BinaryOperation::kNotEquals, zero_i64);
+      filter.inputs = {{src_id, {}, {}}};
+      return filter;
+    };
+
+    // Build residual predicate before mutating the graph.
+    const Expression lmask_col = ColumnValueExp(ColumnName("", lmask_name));
+    const Expression rmask_col = ColumnValueExp(ColumnName("", rmask_name));
+    const Expression base_mask =
+        (need_l && need_r)
+            ? FunctionCallExp("__bit_and", {lmask_col, rmask_col})
+            : (need_l ? lmask_col : rmask_col);
+    Expression new_pred;
+    if (pure_mask == all_mask) {
+      new_pred =
+          BinaryExpressionExp(base_mask, BinaryOperation::kNotEquals, zero_i64);
+    } else {
+      std::vector<Expression> pred_terms;
+      if (pure_mask != 0) {
+        pred_terms.push_back(BinaryExpressionExp(
+            FunctionCallExp("__bit_and",
+                            {base_mask, ConstantValueExp(Value(
+                                            static_cast<int64_t>(pure_mask)))}),
+            BinaryOperation::kNotEquals, zero_i64));
+      }
+      for (size_t i = 0; i < residuals.size(); ++i) {
+        if (!residuals[i]) continue;
+        const uint64_t bit = uint64_t{1} << i;
+        if ((always_l & always_r & bit) != 0) {
+          pred_terms.push_back(residuals[i]);
+          continue;
+        }
+        Expression bit_test = BinaryExpressionExp(
+            FunctionCallExp("__bit_and",
+                            {base_mask, ConstantValueExp(
+                                            Value(static_cast<int64_t>(bit)))}),
+            BinaryOperation::kNotEquals, zero_i64);
+        pred_terms.push_back(CaseExpressionExp(
+            {{std::move(bit_test), residuals[i]}}, false_lit));
+      }
+      new_pred = CombineExprs(std::move(pred_terms), BinaryOperation::kOr);
+    }
+
+    const bool is_inner = join->kind == JoinKind::kInner;
+    const std::vector<Use> old_uses = users_[id];
+    const bool was_root = (root_ == id);
+
+    LambOp out_map;
+    out_map.op = HighOp::kMap;
+    out_map.label = "DisjunctiveUnmask";
+    out_map.schema = orig_schema;
+    out_map.columns.reserve(orig_schema.ColumnCount());
+    for (size_t c = 0; c < orig_schema.ColumnCount(); ++c) {
+      const auto& col_name = orig_schema.GetColumn(c).Name();
+      out_map.columns.emplace_back(col_name.name, ColumnValueExp(col_name));
+    }
+    out_map.inputs = {{id, {}, {}}};
+    ASSIGN_OR_RETURN(NodeId, out_map_id, Insert(std::move(out_map)));
+    for (const Use& use : old_uses) {
+      remove_use(id, use);
+      add_use(out_map_id, use);
+      nodes_[use.user].inputs[use.operand].producer = out_map_id;
+    }
+    if (was_root) root_ = out_map_id;
+
+    NodeId new_l = l_id;
+    Schema new_lschema = lschema;
+    if (need_l) {
+      LambOp l_map =
+          make_mask_map(l_id, lschema, lmask_name,
+                        make_mask_expr(l_terms, always_l), "DisjunctiveMaskL");
+      new_lschema = l_map.schema;
+      ASSIGN_OR_RETURN(NodeId, l_map_id, Insert(std::move(l_map)));
+      new_l = l_map_id;
+      if (is_inner && always_l == 0) {
+        ASSIGN_OR_RETURN(
+            NodeId, l_filter_id,
+            Insert(make_nonzero_filter(new_l, new_lschema, lmask_name,
+                                       "DisjunctivePreFilterL")));
+        new_l = l_filter_id;
+      }
+      remove_use(l_id, Use{id, 0});
+      add_use(new_l, Use{id, 0});
+      nodes_[id].inputs[0] = {new_l, {}, {}};
+    }
+
+    NodeId new_r = r_id;
+    Schema new_rschema = rschema;
+    if (need_r) {
+      LambOp r_map =
+          make_mask_map(r_id, rschema, rmask_name,
+                        make_mask_expr(r_terms, always_r), "DisjunctiveMaskR");
+      new_rschema = r_map.schema;
+      ASSIGN_OR_RETURN(NodeId, r_map_id, Insert(std::move(r_map)));
+      new_r = r_map_id;
+      if (always_r == 0) {
+        ASSIGN_OR_RETURN(
+            NodeId, r_filter_id,
+            Insert(make_nonzero_filter(new_r, new_rschema, rmask_name,
+                                       "DisjunctivePreFilterR")));
+        new_r = r_filter_id;
+      }
+      remove_use(r_id, Use{id, 1});
+      add_use(new_r, Use{id, 1});
+      nodes_[id].inputs[1] = {new_r, {}, {}};
+    }
+
+    ClearStage(nodes_[id]);
+    nodes_[id].schema = new_lschema + new_rschema;
+    nodes_[id].predicate = std::move(new_pred);
+    needs_compact_ = true;
+    std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+    changed[id] = Impact::kForward | Impact::kSchema;
+    changed[out_map_id] = Impact::kForward;
+    Changed(std::move(changed));
+    ++rewritten;
+  }
+  return rewritten;
+}
+
 HighProgram LambEditor::Finish() && {
   HighProgram result;
   result.RunLambPipeline(std::move(*this));
@@ -3792,6 +4194,12 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
         passes_.folded_empty = folded.Value();
       else
         status_ = folded.GetStatus();
+      if (Valid()) {
+        if (auto masked = edit.ApplyDisjunctiveBranchMasks();
+            !masked.HasValue()) {
+          status_ = masked.GetStatus();
+        }
+      }
     }
     passes_.revision = edit.Revision();
     if (Valid() && edit.needs_compact_) status_ = edit.Compact();
