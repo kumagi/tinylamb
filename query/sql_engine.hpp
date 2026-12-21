@@ -351,9 +351,15 @@ class SqlEngine {
   bool force_cascades_grouped_route_{false};
   bool bypass_template_cache_{false};
   bool capture_pipeline_explain_{false};
+  struct PendingCeFeedback {
+    feedback::FeedbackKey key{};
+    double estimated_rows{0.0};
+  };
+
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   std::vector<SharedGroupingCore> shared_grouping_cores_;
   feedback::CeFeedbackCache ce_feedback_{512};
+  std::optional<PendingCeFeedback> pending_ce_feedback_;
 
   static auto TieStmtState(SqlEngine& e) {
     return std::tie(e.last_statement_type_, e.last_query_is_literal_constant_,

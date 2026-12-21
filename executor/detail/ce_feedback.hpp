@@ -8,7 +8,9 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -20,6 +22,24 @@ struct FeedbackKey {
 
   bool operator==(const FeedbackKey&) const noexcept = default;
 };
+
+[[nodiscard]] inline uint64_t MixHash64(uint64_t seed,
+                                        uint64_t value) noexcept {
+  return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U));
+}
+
+[[nodiscard]] inline uint64_t MakePlanFeedbackSignature(
+    uint8_t op_tag, std::span<const std::string> relations,
+    std::string_view predicate_text) noexcept {
+  uint64_t sig = static_cast<uint64_t>(op_tag) * 0x9e3779b97f4a7c15ULL;
+  for (const std::string& rn : relations) {
+    sig = MixHash64(sig, std::hash<std::string>{}(rn));
+  }
+  if (!predicate_text.empty()) {
+    sig = MixHash64(sig, std::hash<std::string_view>{}(predicate_text));
+  }
+  return sig;
+}
 
 struct FeedbackKeyHash {
   size_t operator()(const FeedbackKey& k) const noexcept {

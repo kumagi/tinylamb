@@ -670,6 +670,51 @@ struct SqlEngine::PrecomputedTemplateArg {
   bool bind_parsed_literals{false};
 };
 
+class CeFeedbackObserverExecutor final : public ExecutorBase {
+ public:
+  CeFeedbackObserverExecutor(Executor inner, feedback::CeFeedbackCache* cache,
+                             feedback::FeedbackKey key, double estimated_rows)
+      : inner_(std::move(inner)),
+        cache_(cache),
+        key_(key),
+        estimated_rows_(estimated_rows) {}
+
+  size_t NextBatch(DataChunk* dst, size_t max_rows) override {
+    const size_t n = inner_->NextBatch(dst, max_rows);
+    if (n > 0) {
+      observed_rows_ += n;
+    } else {
+      RecordOnCleanEof();
+    }
+    return n;
+  }
+
+  [[nodiscard]] Status GetStatus() const override {
+    return inner_->GetStatus();
+  }
+  void Dump(std::ostream& o, int indent) const override {
+    inner_->Dump(o, indent);
+  }
+  [[nodiscard]] ExecutorBase* Inner() const noexcept { return inner_.get(); }
+
+ private:
+  void RecordOnCleanEof() {
+    if (!recorded_ && cache_ != nullptr &&
+        inner_->GetStatus() == Status::kSuccess) {
+      recorded_ = true;
+      cache_->Record(key_, estimated_rows_,
+                     static_cast<double>(observed_rows_));
+    }
+  }
+
+  Executor inner_;
+  feedback::CeFeedbackCache* cache_{nullptr};
+  feedback::FeedbackKey key_{};
+  double estimated_rows_{0.0};
+  size_t observed_rows_{0};
+  bool recorded_{false};
+};
+
 StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
   return ExecutePreparedQuery(
       sql, &last_error_, &last_statement_type_, &result_column_names_,
@@ -10163,6 +10208,29 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return plan_or.GetStatus();
   }
   Plan plan = std::move(plan_or.Value());
+  if (!sel.Distinct() && sel.Limit() == 0 && !query.from_.empty()) {
+    uint64_t layout_hash = 0;
+    for (const string& rel : query.from_) {
+      auto it = query.aliases_.find(rel);
+      const string& phys = it != query.aliases_.end() ? it->second : rel;
+      if (auto tbl_or = ctx.GetTable(phys);
+          tbl_or.HasValue() && tbl_or.Value()) {
+        layout_hash = feedback::MixHash64(
+            layout_hash,
+            std::hash<uint64_t>{}(tbl_or.Value()->LayoutGeneration()));
+      }
+    }
+    const string pred_text = query.where_ ? query.where_->ToString() : string{};
+    const uint8_t root_op = static_cast<uint8_t>(
+        query.where_ ? cascades::LogicalOperator::kSelection
+                     : cascades::LogicalOperator::kScan);
+    pending_ce_feedback_ = PendingCeFeedback{
+        .key = feedback::FeedbackKey{feedback::MakePlanFeedbackSignature(
+                                         root_op, query.from_, pred_text),
+                                     layout_hash},
+        .estimated_rows = static_cast<double>(plan->EmitRowCount()),
+    };
+  }
   const bool needs_distinct =
       sel.Distinct() &&
       !ProjectionContainsUniqueKey(plan, query.select_, visible_columns) &&
@@ -10267,7 +10335,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   }
-  if (derived_plan_out) return Executor{};
+  if (derived_plan_out) {
+    pending_ce_feedback_.reset();
+    return Executor{};
+  }
+  if (pending_ce_feedback_.has_value() && executor) {
+    executor = make_shared<CeFeedbackObserverExecutor>(
+        std::move(executor), &ce_feedback_, pending_ce_feedback_->key,
+        pending_ce_feedback_->estimated_rows);
+    pending_ce_feedback_.reset();
+  }
   if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
     if (bounded) {

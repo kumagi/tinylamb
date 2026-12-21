@@ -4532,4 +4532,23 @@ TEST_F(SqlEngineExtraTest, ExplainFormatJsonEmitsStructuredPlanAndCost) {
   EXPECT_NE(json.find("\"plan_lines\":["), std::string::npos);
 }
 
+TEST_F(SqlEngineExtraTest, CeFeedbackRecordsObservedRowsOnSelectExecution) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE fb_t (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO fb_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  engine_->CeFeedback().Clear();
+  EXPECT_EQ(engine_->CeFeedback().Size(), 0U);
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto r1 =
+      RunSql(engine_.get(), &ctx1, "SELECT id FROM fb_t WHERE v >= 20");
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  EXPECT_EQ(r1.size(), 3U);
+  EXPECT_GE(engine_->CeFeedback().Size(), 1U);
+}
+
 }  // namespace tinylamb

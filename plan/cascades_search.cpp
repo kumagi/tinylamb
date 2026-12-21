@@ -1959,12 +1959,13 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
                   alt.estimated_rows = *ov;
                 }
               } else if (ctx.ce_feedback != nullptr) {
-                uint64_t sig =
-                    static_cast<uint64_t>(e.operation) * 0x9e3779b97f4a7c15ULL;
-                for (const std::string& rn : memo_.Get(g).relations) {
-                  sig ^= std::hash<std::string>{}(rn) + 0x9e3779b97f4a7c15ULL +
-                         (sig << 6U) + (sig >> 2U);
-                }
+                const std::string pred_text =
+                    (e.predicate.has_value() && *e.predicate)
+                        ? (*e.predicate)->ToString()
+                        : std::string{};
+                const uint64_t sig = feedback::MakePlanFeedbackSignature(
+                    static_cast<uint8_t>(e.operation), memo_.Get(g).relations,
+                    pred_text);
                 if (const auto obs = ctx.ce_feedback->Lookup(
                         feedback::FeedbackKey{sig, ctx.layout_generation_hash});
                     obs.has_value() && std::isfinite(obs->observed_rows) &&
