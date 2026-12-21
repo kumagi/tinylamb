@@ -241,7 +241,13 @@ class ExpressionRewriter {
       : rules_(&rules) {}
 
   void set_pass_limit(size_t passes) { pass_limit_ = passes; }
-  void set_schema(const Schema* schema) { schema_ = schema; }
+  // Pass trust_not_null=true only when `schema` has already cleared NOT NULL /
+  // PRIMARY KEY flags on null-supplying outer-join columns (e.g. via
+  // Column::Projected); Schema::operator+ copies Column constraints verbatim.
+  void set_schema(const Schema* schema, bool trust_not_null = false) {
+    schema_ = schema;
+    trust_not_null_ = trust_not_null;
+  }
 
   // Core rewriting with StatusOr propagation. Rewrite/RewriteOnce are the
   // throwing wrappers. Defaults to kValue; filter callers pass kPredicate.
@@ -262,6 +268,7 @@ class ExpressionRewriter {
   const ExpressionRuleSet* rules_;
   size_t pass_limit_ = 0;
   const Schema* schema_ = nullptr;
+  bool trust_not_null_ = false;
 };
 
 [[nodiscard]] std::vector<Expression> ExpressionChildren(
@@ -317,7 +324,8 @@ enum class Volatility : uint8_t {
 
 class ScopedActiveRewriteSchema {
  public:
-  explicit ScopedActiveRewriteSchema(const Schema* schema);
+  explicit ScopedActiveRewriteSchema(const Schema* schema,
+                                     bool trust_not_null = false);
   ~ScopedActiveRewriteSchema();
   ScopedActiveRewriteSchema(const ScopedActiveRewriteSchema&) = delete;
   ScopedActiveRewriteSchema& operator=(const ScopedActiveRewriteSchema&) =
@@ -327,6 +335,7 @@ class ScopedActiveRewriteSchema {
 
  private:
   const Schema* saved_;
+  bool saved_trust_not_null_;
 };
 
 // True when deterministic and cannot raise (safe to duplicate/fan-out).
@@ -337,7 +346,7 @@ class ScopedActiveRewriteSchema {
 [[nodiscard]] bool ExpressionCannotThrowForPlanner(
     const Expression& expression);
 
-// Shared by compile-time json_path_constant_fold and row-wise AST evaluator.
+// Shared by compile-time fold_function and row-wise AST evaluator.
 StatusOr<Value> EvaluateJsonFunctionCall(std::string_view func_name,
                                          std::string_view json_str,
                                          std::string_view path_str,

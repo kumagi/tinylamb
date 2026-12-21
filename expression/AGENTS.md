@@ -18,7 +18,11 @@ to `kValue` under `NOT`, `IS [NOT] NULL/TRUE/FALSE`, `XOR`, comparisons, `CASE`
 `THEN`/`ELSE`, and all other nodes. `bytecode.cpp` shares
 `ExpressionRuleSet::DefaultValueContext()` / `FilterValueContext()` directly
 (the manual `MakeValueRules` removal list is retired), keeping bytecode values
-identical to AST values.
+identical to AST values. `set_schema(schema, trust_not_null)` and
+`ScopedActiveRewriteSchema` default `trust_not_null` to `false` because
+`Schema::operator+` copies `NOT NULL` / `PRIMARY KEY` constraints verbatim onto
+null-supplying outer-join columns; only pass `true` on base-table schemas or
+after clearing null-supplying columns via `Column::Projected`.
 
 ## Key files
 
