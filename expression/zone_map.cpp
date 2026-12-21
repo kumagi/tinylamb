@@ -9,7 +9,6 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
-#include "expression/binary_expression.hpp"
 #include "type/collation.hpp"
 #include "type/value.hpp"
 
@@ -301,10 +300,6 @@ bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
            MayMatchStringLike(minimum_->value.varchar_value,
                               maximum_->value.varchar_value,
                               constant.value.varchar_value);
-  }
-  if (minimum_->type == ValueType::kVarChar &&
-      LooksLikeTimestampText(constant.value.varchar_value)) {
-    return true;
   }
   const auto& mn = *minimum_;
   const auto& mx = *maximum_;

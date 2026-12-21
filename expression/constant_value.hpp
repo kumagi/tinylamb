@@ -11,16 +11,11 @@
 
 namespace tinylamb {
 
-// A rebound parameter carries only a Value, so its logical text domain has to
-// be recovered from the value itself. Only VARCHAR can be TIMESTAMP/STRING;
-// every other type is domain-free. Mirrors the shape check used by the string
-// comparison fast path.
+// Retained until U3 B.2c removes TextDomain; TIMESTAMP is now ValueType::
+// kTimestamp, so a rebound VARCHAR value is always plain STRING.
 [[nodiscard]] inline TextDomain TextDomainForBoundValue(const Value& value) {
-  if (value.type != ValueType::kVarChar) {
-    return TextDomain::kUnspecified;
-  }
-  return LooksLikeTimestampText(value.AsString()) ? TextDomain::kTimestamp
-                                                  : TextDomain::kString;
+  return value.type == ValueType::kVarChar ? TextDomain::kString
+                                           : TextDomain::kUnspecified;
 }
 
 class ConstantValue : public ExpressionBase {

@@ -147,11 +147,6 @@ std::shared_ptr<const CompiledInConstantSet> CompileSet(
     if (val->IsNull()) continue;
     if (domain == ValueType::kNull) domain = val->type;
     if (val->type != domain || !IsFastInCandidate(*val)) return {};
-    // Equality can compare timestamp text by instant, across spellings.
-    // A byte-keyed index would miss equivalent offsets.
-    if (domain == ValueType::kVarChar &&
-        LooksLikeTimestampText(val->value.varchar_value))
-      return {};
     ++count;
     if (domain != ValueType::kVarChar) {
       mn = std::min(mn, val->value.int_value);

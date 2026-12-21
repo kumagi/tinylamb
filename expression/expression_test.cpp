@@ -1029,29 +1029,45 @@ TEST(ExpressionTest, InExpression_Inspect_ReturnsStringAndResultType) {
   EXPECT_EQ(oss.str(), "x IN (1, 2)");
 }
 
-// Explicit zone offsets name the string's own zone and must be converted to
-// UTC before comparison; treating every offset as UTC conflated instants.
+// Plain VARCHAR comparisons use pure byte order (U3); explicit zone offsets
+// are converted to UTC when comparing a typed TIMESTAMP against a string.
 TEST(ExpressionTest, TimestampStringComparisonAppliesZoneOffsets) {
-  // 00:00+05:30 happens 5.5h BEFORE 00:00Z.
-  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
-                           Value(std::string("2021-01-01 00:00:00+05:30")),
-                           Value(std::string("2021-01-01 00:00:00Z"))),
-            Value(false));
+  const Value ts_2021_utc = Value::Timestamp(
+      {.seconds = ParseDateDays("2021-01-01") * kSecondsPerDay});
+  const Value ts_2020_1830 = Value::Timestamp(
+      {.seconds = (ParseDateDays("2020-12-31") * kSecondsPerDay) +
+                  (18 * 3600LL) + (30 * 60LL)});
+  const Value ts_2021_0800 = Value::Timestamp(
+      {.seconds =
+           (ParseDateDays("2021-01-01") * kSecondsPerDay) + (8 * 3600LL)});
+
   EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
                            Value(std::string("2021-01-01 00:00:00+05:30")),
                            Value(std::string("2020-12-31 18:30:00Z"))),
+            Value(false));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
+                           Value(std::string("2021-01-01 00:00:00-08:00")),
+                           Value(std::string("2021-01-01 08:00:00Z"))),
+            Value(false));
+  // 00:00+05:30 happens 5.5h BEFORE 00:00Z.
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
+                           Value(std::string("2021-01-01 00:00:00+05:30")),
+                           ts_2021_utc),
+            Value(false));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
+                           Value(std::string("2021-01-01 00:00:00+05:30")),
+                           ts_2020_1830),
             Value(true));
   EXPECT_EQ(EvaluateBinary(BinaryOperation::kLessThan,
                            Value(std::string("2021-01-01 00:00:00+05:30")),
-                           Value(std::string("2021-01-01 00:00:00Z"))),
+                           ts_2021_utc),
             Value(true));
   // A negative offset shifts the other way.
   EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
                            Value(std::string("2021-01-01 00:00:00-08:00")),
-                           Value(std::string("2021-01-01 08:00:00Z"))),
+                           ts_2021_0800),
             Value(true));
-  EXPECT_EQ(EvaluateBinary(BinaryOperation::kGreaterThan,
-                           Value(std::string("2021-01-01 00:00:00-08:00")),
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kGreaterThan, ts_2021_0800,
                            Value(std::string("2021-01-01 00:00:00+05:30"))),
             Value(true));
 }
@@ -3321,16 +3337,32 @@ TEST(ExpressionTest, TimestampComparisonMatchesCastForLowercaseTAndWhitespace) {
                                    Value(" 2020-01-01t00:00:00+00 "),
                                    Value("2020-01-01 00:00:00Z"));
 
+  const Value ts_2020 = Value::Timestamp(
+      {.seconds = ParseDateDays("2020-01-01") * kSecondsPerDay});
+  auto typed_lowercase_t = TryEvaluateBinary(BinaryOperation::kEquals, ts_2020,
+                                             Value("2020-01-01t00:00:00+00"));
+  auto typed_trailing_space = TryEvaluateBinary(
+      BinaryOperation::kEquals, ts_2020, Value("2020-01-01 00:00:00 "));
+  auto typed_both = TryEvaluateBinary(
+      BinaryOperation::kEquals, Value(" 2020-01-01t00:00:00+00 "), ts_2020);
+
+  // Retained helpers until U3 B.2c removes remaining callers.
   EXPECT_FALSE(PlainStringComparable("2020-01-01t00:00:00Z"));
   EXPECT_FALSE(PlainStringComparable("\t2020-01-01T00:00:00Z"));
   EXPECT_TRUE(LooksLikeTimestampText("2020-01-01t00:00:00Z"));
   EXPECT_TRUE(LooksLikeTimestampText(" 2020-01-01 00:00:00 "));
   ASSERT_TRUE(eq_lowercase_t.HasValue());
-  EXPECT_EQ(eq_lowercase_t.Value(), Value(true));
+  EXPECT_EQ(eq_lowercase_t.Value(), Value(false));
   ASSERT_TRUE(eq_trailing_space.HasValue());
-  EXPECT_EQ(eq_trailing_space.Value(), Value(true));
+  EXPECT_EQ(eq_trailing_space.Value(), Value(false));
   ASSERT_TRUE(eq_both.HasValue());
-  EXPECT_EQ(eq_both.Value(), Value(true));
+  EXPECT_EQ(eq_both.Value(), Value(false));
+  ASSERT_TRUE(typed_lowercase_t.HasValue());
+  EXPECT_EQ(typed_lowercase_t.Value(), Value(true));
+  ASSERT_TRUE(typed_trailing_space.HasValue());
+  EXPECT_EQ(typed_trailing_space.Value(), Value(true));
+  ASSERT_TRUE(typed_both.HasValue());
+  EXPECT_EQ(typed_both.Value(), Value(true));
 }
 
 TEST(ExpressionTest, CastStringToFloat64RejectsNonGoogleSqlSpellings) {
@@ -3733,12 +3765,30 @@ TEST(ExpressionTest, SubNanosecondTimestampStringsDoNotCollapseInComparison) {
   const auto eq_trailing_dot =
       TryEvaluateBinary(BinaryOperation::kEquals, ts_trailing_dot, ts_zero);
 
+  const Value typed_half =
+      Value::Timestamp({.seconds = ParseDateDays("2026-01-01") * kSecondsPerDay,
+                        .nanos = 500'000'000});
+  const auto typed_short =
+      TryEvaluateBinary(BinaryOperation::kEquals, typed_half, ts_short);
+  const auto typed_padded =
+      TryEvaluateBinary(BinaryOperation::kEquals, typed_half, ts_padded);
+  const auto typed_sub_ns =
+      TryEvaluateBinary(BinaryOperation::kEquals, typed_half, ts12);
+  const auto typed_trailing_dot =
+      TryEvaluateBinary(BinaryOperation::kEquals, typed_half, ts_trailing_dot);
+
   ASSERT_TRUE(eq_sub_ns.HasValue());
   EXPECT_EQ(eq_sub_ns.Value(), Value(false));
   ASSERT_TRUE(eq_canonical.HasValue());
-  EXPECT_EQ(eq_canonical.Value(), Value(true));
+  EXPECT_EQ(eq_canonical.Value(), Value(false));
   ASSERT_TRUE(eq_trailing_dot.HasValue());
   EXPECT_EQ(eq_trailing_dot.Value(), Value(false));
+  ASSERT_TRUE(typed_short.HasValue());
+  EXPECT_EQ(typed_short.Value(), Value(true));
+  ASSERT_TRUE(typed_padded.HasValue());
+  EXPECT_EQ(typed_padded.Value(), Value(true));
+  EXPECT_FALSE(typed_sub_ns.HasValue());
+  EXPECT_FALSE(typed_trailing_dot.HasValue());
 }
 
 TEST(ExpressionTest, LogicalBinaryOpsRequireBoolOperands) {
@@ -4338,6 +4388,18 @@ TEST(ExpressionTest, NativeTemporalCastArrayAndCase) {
                 ->ResultType(vc_schema)
                 .GetType(),
             TypeTag::kInterval);
+}
+
+TEST(ExpressionTest, ZoneMapPrunesTimestampShapedVarcharByByteOrder) {
+  ZoneMap zm;
+  zm.Add(Value("2024-01-01 00:00:00+00"));
+  zm.Add(Value("2024-01-01 12:00:00+00"));
+
+  // ' ' (0x20) < 'T' (0x54): plain VARCHAR zone map prunes strictly by bytes.
+  EXPECT_FALSE(
+      zm.MayMatch(BinaryOperation::kEquals, Value("2024-01-01T00:00:00Z")));
+  EXPECT_TRUE(
+      zm.MayMatch(BinaryOperation::kEquals, Value("2024-01-01 06:00:00+00")));
 }
 
 }  // namespace tinylamb

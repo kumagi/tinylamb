@@ -160,21 +160,41 @@ TEST(FastInExpressionTest, ShortListsBindOnlyHomogeneousConstants) {
 }
 
 TEST(FastInExpressionTest, TimestampTextUsesInstantEquality) {
-  const Schema schema("t", {Column("s", ValueType::kVarChar)});
-  InExpression in(ColumnValueExp("s"),
-                  {ConstantValueExp(Value("a")), ConstantValueExp(Value()),
-                   ConstantValueExp(Value("2020-01-01T01:00:00+01:00")),
-                   ConstantValueExp(Value("b"))});
+  const Schema str_schema("t", {Column("s", ValueType::kVarChar)});
+  InExpression str_in(ColumnValueExp("s"),
+                      {ConstantValueExp(Value("a")), ConstantValueExp(Value()),
+                       ConstantValueExp(Value("2020-01-01T01:00:00+01:00")),
+                       ConstantValueExp(Value("b"))});
 
-  const auto hit = in.TryEvaluate(Row({Value("2020-01-01T00:00:00Z")}), schema);
-  const auto miss =
-      in.TryEvaluate(Row({Value("2020-01-02T00:00:00Z")}), schema);
+  const auto diff_spelling =
+      str_in.TryEvaluate(Row({Value("2020-01-01T00:00:00Z")}), str_schema);
+  const auto exact_hit =
+      str_in.TryEvaluate(Row({Value("2020-01-01T01:00:00+01:00")}), str_schema);
 
-  ASSERT_TRUE(hit.HasValue());
-  EXPECT_EQ(hit.Value(), Value(true));
-  ASSERT_TRUE(miss.HasValue());
-  EXPECT_TRUE(miss.Value().IsNull());
-  EXPECT_FALSE(in.CompiledSetPtr());
+  ASSERT_TRUE(diff_spelling.HasValue());
+  EXPECT_TRUE(diff_spelling.Value().IsNull());
+  ASSERT_TRUE(exact_hit.HasValue());
+  EXPECT_EQ(exact_hit.Value(), Value(true));
+  EXPECT_TRUE(str_in.CompiledSetPtr());
+
+  const Schema ts_schema("t", {Column("ts", ValueType::kTimestamp)});
+  InExpression ts_in(ColumnValueExp("ts"),
+                     {ConstantValueExp(Value("2020-01-01T01:00:00+01:00")),
+                      ConstantValueExp(Value()),
+                      ConstantValueExp(Value("2020-01-03T00:00:00Z")),
+                      ConstantValueExp(Value("2020-01-04T00:00:00Z"))});
+  const Value ts_2020 = Value::Timestamp(
+      {.seconds = ParseDateDays("2020-01-01") * kSecondsPerDay});
+  const Value ts_2020_02 = Value::Timestamp(
+      {.seconds = ParseDateDays("2020-01-02") * kSecondsPerDay});
+
+  const auto ts_hit = ts_in.TryEvaluate(Row({ts_2020}), ts_schema);
+  const auto ts_miss = ts_in.TryEvaluate(Row({ts_2020_02}), ts_schema);
+
+  ASSERT_TRUE(ts_hit.HasValue());
+  EXPECT_EQ(ts_hit.Value(), Value(true));
+  ASSERT_TRUE(ts_miss.HasValue());
+  EXPECT_TRUE(ts_miss.Value().IsNull());
 }
 
 TEST(FastInExpressionTest, ExactThreeValuedSemanticsParity) {

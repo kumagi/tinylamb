@@ -3272,9 +3272,9 @@ TEST(ExpressionRewriteTest, PredicatePushdownCaseRefusesTypeSensitiveUnaryOps) {
 }
 
 TEST(ExpressionRewriteTest, LikeEqualityRefusesTimestampShapedPattern) {
-  // `=` on two timestamp-shaped varchars coerces both sides to epoch
-  // seconds (accepting 'T' vs ' ' separators), while LIKE compares bytes;
-  // rewriting LIKE to `=` for such a constant changes results.
+  // With native temporal types (U3), `=` on plain VARCHAR uses pure byte
+  // order matching LIKE, so timestamp-shaped plain VARCHAR patterns rewrite
+  // to `=`. (Legacy TextDomain::kTimestamp constants stay guarded until B.2c.)
   Schema schema("t", {Column("note", ValueType::kVarChar)});
   auto rewrite = [&schema](const Expression& expression) {
     ExpressionRewriter rewriter(ExpressionRuleSet::Default());
@@ -3295,7 +3295,7 @@ TEST(ExpressionRewriteTest, LikeEqualityRefusesTimestampShapedPattern) {
                           ConstantValueExp(Value("2020-01-01T12:00:00")));
   Expression rewritten_ts = rewrite(like_timestamp);
   ASSERT_EQ(rewritten_ts->Type(), TypeTag::kBinaryExp);
-  EXPECT_EQ(rewritten_ts->AsBinaryExpression().Op(), BinaryOperation::kLike);
+  EXPECT_EQ(rewritten_ts->AsBinaryExpression().Op(), BinaryOperation::kEquals);
 }
 
 TEST(ExpressionRewriteTest, ChildRewritePreservesAggregateMetadata) {
@@ -4779,7 +4779,7 @@ TEST(ExpressionRewriteTest, PruneInWithCompareFailsClosedOnUnsafeDomains) {
   EXPECT_EQ(rw.Rewrite(dbl_nan_in)->ToString(), dbl_nan_in->ToString());
   EXPECT_EQ(rw.Rewrite(dbl_neg_zero)->ToString(), dbl_neg_zero->ToString());
   EXPECT_EQ(date_vs_str_rw->ToString(), date_vs_str->ToString());
-  EXPECT_EQ(ts_text_rw->ToString(), ts_text_in->ToString());
+  EXPECT_EQ(ts_text_rw->ToString(), "(t.s = \"b\")");
   EXPECT_EQ(rw.Rewrite(ts_dom_in)->ToString(), ts_dom_in->ToString());
   EXPECT_EQ(rw.Rewrite(ci_wrapped_in)->ToString(), ci_wrapped_in->ToString());
   EXPECT_EQ(rw.Rewrite(null_in)->ToString(), null_in->ToString());
@@ -4789,12 +4789,18 @@ TEST(ExpressionRewriteTest, PruneInWithCompareFailsClosedOnUnsafeDomains) {
            {mixed_in, mixed_rw},
            {dbl_prec_in, dbl_prec_in_rw},
            {dbl_prec_cmp, dbl_prec_cmp_rw},
-           {date_vs_str, date_vs_str_rw},
-           {ts_text_in, ts_text_rw}}) {
+           {date_vs_str, date_vs_str_rw}}) {
     ASSIGN_OR_ASSERT_FAIL(Value, expected, orig->TryEvaluate(row, schema));
     ASSIGN_OR_ASSERT_FAIL(Value, actual, after->TryEvaluate(row, schema));
     EXPECT_EQ(actual, expected);
     EXPECT_TRUE(actual.Truthy());
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                          ts_text_in->TryEvaluate(row, schema));
+    ASSIGN_OR_ASSERT_FAIL(Value, actual, ts_text_rw->TryEvaluate(row, schema));
+    EXPECT_EQ(actual, expected);
+    EXPECT_FALSE(actual.Truthy());
   }
   const Expression plain_str_rw = rw.Rewrite(plain_str_in);
   ASSERT_EQ(plain_str_rw->Type(), TypeTag::kBinaryExp);
@@ -5039,7 +5045,7 @@ TEST(ExpressionRewriteTest,
       ColumnValueExp("s"), BinaryOperation::kLike,
       ConstantValueExp(Value(std::string("\v2024-01-01t00:00:00Z"))));
   EXPECT_EQ(rw.Rewrite(like_lower_t)->AsBinaryExpression().Op(),
-            BinaryOperation::kLike);
+            BinaryOperation::kEquals);
 }
 
 TEST(ExpressionRewriteTest, NativeTemporalRulesAndIntervalFolding) {

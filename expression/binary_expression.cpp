@@ -501,10 +501,6 @@ StatusOr<IntervalValue> TryExtractIntervalValue(const Value& v) {
   return StatusError(StatusCode::kInvalidArgument, "invalid INTERVAL operand");
 }
 
-std::optional<TimestampValue> ParseTimestampInstant(std::string_view text) {
-  return ParseTimestampTextForCompare(text, /*allow_date_only=*/false);
-}
-
 StatusOr<Value> EvalDistinctBinary(BinaryOperation op, const Value& left,
                                    const Value& right) {
   const bool want_eq = op == BinaryOperation::kIsNotDistinctFrom;
@@ -632,14 +628,12 @@ static StatusOr<Value> EvaluateTextLike(BinaryOperation op,
   return Value(op == BinaryOperation::kLike ? matched : !matched);
 }
 
-StatusOr<Value> CompareUncollatedSlice(BinaryOperation op, bool bytes,
+StatusOr<Value> CompareUncollatedSlice(BinaryOperation op, bool /*bytes*/,
                                        std::string_view left,
                                        std::string_view right) {
   if (op == BinaryOperation::kLike || op == BinaryOperation::kNotLike)
     return EvaluateTextLike(op, left, right, false);
-  if (bytes || (PlainStringComparable(left) && PlainStringComparable(right)))
-    return EvalOrdered(op, left, right);
-  // Keep the AST's timestamp and interval rules for ambiguous text.
+  if (IsComparison(op)) return EvalOrdered(op, left, right);
   return TryEvaluateBinary(op, Value(std::string(left)),
                            Value(std::string(right)));
 }
@@ -690,11 +684,10 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         return EvalThreeWay(op, Numeric128::Compare(left.value.numeric_value,
                                                     right.value.numeric_value));
       case ValueType::kVarChar: {
-        const std::string_view l = left.value.varchar_value;
-        const std::string_view r = right.value.varchar_value;
         if (!left.IsCaseInsensitive() && !right.IsCaseInsensitive() &&
-            PlainStringComparable(l) && PlainStringComparable(r)) [[likely]] {
-          return EvalOrdered(op, l, r);
+            !left.IsInterval() && !right.IsInterval()) [[likely]] {
+          return EvalOrdered(op, std::string_view(left.value.varchar_value),
+                             std::string_view(right.value.varchar_value));
         }
         break;
       }
@@ -750,21 +743,6 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       ASSIGN_OR_RETURN(IntervalValue, lv, TryExtractIntervalValue(left));
       ASSIGN_OR_RETURN(IntervalValue, rv, TryExtractIntervalValue(right));
       return EvalOrdered(op, lv, rv);
-    }
-    if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
-      const std::string_view lhs(left.value.varchar_value);
-      const std::string_view rhs(right.value.varchar_value);
-      if (LooksLikeTimestampText(lhs) && LooksLikeTimestampText(rhs)) {
-        if (const auto a = ParseTimestampInstant(lhs),
-            b = ParseTimestampInstant(rhs);
-            a && b) {
-          const int cmp =
-              a->seconds != b->seconds
-                  ? (a->seconds < b->seconds ? -1 : 1)
-                  : (a->nanos != b->nanos ? (a->nanos < b->nanos ? -1 : 1) : 0);
-          return EvalThreeWay(op, cmp);
-        }
-      }
     }
   }
   if (op == BinaryOperation::kShiftLeft || op == BinaryOperation::kShiftRight) {

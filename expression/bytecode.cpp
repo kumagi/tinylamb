@@ -1091,8 +1091,7 @@ bool BuildStringSetSpec(const std::vector<Expression>& list,
       return false;
     }
     const std::string_view sv = v.value.varchar_value;
-    if ((sv.size() >= 2 && sv.front() == '{' && sv.back() == '}') ||
-        LooksLikeTimestampText(sv)) {
+    if (sv.size() >= 2 && sv.front() == '{' && sv.back() == '}') {
       return false;
     }
     views.push_back(sv);
@@ -3458,13 +3457,9 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         if (!IsOrderedComparisonOp(bop)) {
           return false;
         }
-        // Prevalidation excludes intervals and collations. Only a pair of
-        // timestamp-shaped strings still requires semantic comparison.
+        // Prevalidation excludes intervals and collations; VARCHAR compares in
+        // pure byte order.
         if (left.is_scalar && right.is_scalar) {
-          if (LooksLikeTimestampText(left.scalar_varchar) &&
-              LooksLikeTimestampText(right.scalar_varchar)) {
-            return false;
-          }
           bool ok = false;
           stack.push_back(
               VecSlot::ScalarInt(static_cast<int64_t>(EvalScalarCompare(
@@ -3478,32 +3473,20 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         bool ok = false;
         if (ls != nullptr && rs != nullptr) {
           for (size_t i = 0; i < n; ++i) {
-            const std::string_view lv = ls[i].View();
-            const std::string_view rv = rs[i].View();
-            if (LooksLikeTimestampText(lv) && LooksLikeTimestampText(rv)) {
-              return false;
-            }
-            dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
+            dst[i] = static_cast<int64_t>(
+                EvalScalarCompare(bop, ls[i].View(), rs[i].View(), &ok));
           }
         } else if (ls != nullptr) {
           const std::string_view rv = right.scalar_varchar;
-          const bool r_timestamp = LooksLikeTimestampText(rv);
           for (size_t i = 0; i < n; ++i) {
-            const std::string_view lv = ls[i].View();
-            if (r_timestamp && LooksLikeTimestampText(lv)) {
-              return false;
-            }
-            dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
+            dst[i] = static_cast<int64_t>(
+                EvalScalarCompare(bop, ls[i].View(), rv, &ok));
           }
         } else if (rs != nullptr) {
           const std::string_view lv = left.scalar_varchar;
-          const bool l_timestamp = LooksLikeTimestampText(lv);
           for (size_t i = 0; i < n; ++i) {
-            const std::string_view rv = rs[i].View();
-            if (l_timestamp && LooksLikeTimestampText(rv)) {
-              return false;
-            }
-            dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
+            dst[i] = static_cast<int64_t>(
+                EvalScalarCompare(bop, lv, rs[i].View(), &ok));
           }
         } else {
           return false;
@@ -4533,9 +4516,7 @@ FE EvalFastTypedBinary(const BytecodeInstruction& ins, const FastSlot& left,
           static_cast<int64_t>(op == BO::kLike ? matched : !matched));
       return FE::kDone;
     }
-    // Timestamp pairs need the same instant comparison as TryEvaluateBatch.
-    if (IsOrderedComparisonOp(op) && !(LooksLikeTimestampText(right.text) &&
-                                       LooksLikeTimestampText(left.text))) {
+    if (IsOrderedComparisonOp(op)) {
       bool ok = false;
       *out = MakeFastInt(static_cast<int64_t>(
           EvalScalarCompare(op, left.text, right.text, &ok)));

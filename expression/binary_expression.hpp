@@ -44,19 +44,16 @@ class EvaluationContext;
 [[nodiscard]] Value EvaluateBinary(BinaryOperation operation, const Value& left,
                                    const Value& right);
 
-// True when the string carries none of the shape markers that trigger the
-// semantic comparison fallbacks — interval text and timestamp strings always
-// contain a space (or a 'T'-separator at offset 10 for the compact form), and
-// structured JSON is '{'...'}'.  For such strings the SQL comparison reduces
-// to byte comparison.  Shared by the TryEvaluateBinary fast path and the
-// scan-filter simple-predicate compiler.
+// Retained until U3 B.2c for executor/{selection,detail/scan_filter}.cpp and
+// expression/jit.cpp; VARCHAR-vs-VARCHAR comparisons in expression/ now use
+// pure byte order (under collation).
 [[nodiscard]] bool PlainStringComparable(std::string_view s);
 [[nodiscard]] StatusOr<Value> CompareUncollatedSlice(BinaryOperation op,
                                                      bool bytes,
                                                      std::string_view left,
                                                      std::string_view right);
 
-// Cheap shape check before attempting timestamp comparison on string operands.
+// Retained until U3 B.2c for remaining callers outside expression/.
 [[nodiscard]] inline bool LooksLikeTimestampText(std::string_view text) {
   while (!text.empty() &&
          std::isspace(static_cast<unsigned char>(text.front())) != 0) {

@@ -428,7 +428,6 @@ bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
 
 namespace {
 
-bool TimestampShapedConstant(SV s) { return LooksLikeTimestampText(s); }
 bool JsonNestingExceedsDepth(SV text, int max_depth) {
   int depth = 0;
   bool in_str = false, esc = false;
@@ -1690,8 +1689,7 @@ E LikeToCmp(const E& l, const E& pat_exp, BO target_op) {
           pat_exp->AsConstantValue().GetTextDomain() !=
               TextDomain::kTimestamp &&
           !HasLikeWildcard(p.value.varchar_value) &&
-          !HasLikeEscape(p.value.varchar_value) &&
-          !TimestampShapedConstant(p.value.varchar_value))
+          !HasLikeEscape(p.value.varchar_value))
              ? Bin(l, target_op, pat_exp)
              : E{};
 }
@@ -2069,10 +2067,6 @@ E R_PruneInWithCompare(const E& expr) {
         return false;
       }
       if (lit->AsConstantValue().GetTextDomain() == TextDomain::kTimestamp) {
-        return false;
-      }
-      if (!PlainStringComparable(v.value.varchar_value) ||
-          LooksLikeTimestampText(v.value.varchar_value)) {
         return false;
       }
     }
@@ -2511,8 +2505,7 @@ E R_RegexPrefix(const E& expr) {
       !ExtractRegexPrefix(pat.value.varchar_value, prefix, rem)) {
     return {};
   }
-  if ((rem == "$" || (full && rem.empty())) &&
-      !TimestampShapedConstant(prefix)) {
+  if (rem == "$" || (full && rem.empty())) {
     return Bin(in, BO::kEquals, Lit(Value(std::string(prefix))));
   }
   return (!full && (rem == ".*" || rem.empty()) && !HasLikeWildcard(prefix) &&
