@@ -1021,7 +1021,7 @@ LLVM 無効時、混在型、定数列、符号の不一致、ビットマップ
 
 名前と型が一致し、論理行数が `kDefaultVectorSize` 以下の平坦な数値列に適用する。選択ベクトルの有無でループの入口を分け、NULL ビットマップは入力列ごとに参照する。物理行から値と NULL を読み、論理行順に値と NULL を書く。未選択行は評価しない。NULL を引数に取る算術演算自体は桁あふれを起こさないが、子の演算で発生したエラーは残す。桁あふれを検出したら一時出力を破棄し、同じ式の通常評価に戻ってエラーを確定する。全列が成功するまで出力の公開と入力列の所有権移動を保留する。`lamb_project_jit_batches` は列ごとのカーネル呼び出し数で、桁あふれで破棄した呼び出しも含む。
 
-**選択と複数出力の射影の融合。** `RunLambPipeline` は数値述語の唯一の利用者が直後の射影で、出力が一つ以上の SSA 計算列とゼロ個以上の直接参照列からなり、どちらも共有 CTE や子領域を持たない場合、射影の `filter_origin` に比較の生成元を記録する。領域の追加時は生成元の領域番号も移し、`VerifyLamb` で入力辺と照合する。EXPLAIN の `select_project=%N.1` は融合候補を示す。走査に吸収された比較は融合しない。実行時にも隣接する `FilterOp` と `ProjectOp` の生成元、束縛済みの式と入力スキーマを照合する。
+**選択と複数出力の射影の融合。** `RunLambPipeline` は数値述語の唯一の利用者が直後の射影で、出力が一つ以上の SSA 計算列とゼロ個以上の直接参照列からなり、どちらも共有 CTE や子領域を持たない場合、射影の `stage_program` に `OpKind::kFilter` を含めて記録し（旧 `filter_origin` は廃止、`LambProjectionStage::HasFusedFilter()` で判定）、`VerifyLamb` で入力辺と照合する。EXPLAIN の `select_project=%N.1` は融合候補を示す。走査に吸収された比較は融合しない。実行時にも `ProjectOp::CanFuseFilter` / `TryRunFusedStage` で隣接する `FilterOp` と `ProjectOp` の束縛済みの式と入力スキーマを照合する。
 
 INT64 と DOUBLE の相互変換は `CAST` と `SAFE_CAST` を区別する。DOUBLE から整数へは端数がちょうど半分ならゼロから遠い側に丸め、範囲外・NaN・無限大を LLVM の整数変換に渡さない。`SAFE_CAST` が NULL にするのは変換自体のエラーに限り、入力式の失敗は外側に伝える。
 
@@ -1122,7 +1122,7 @@ LLVM は命令の並べ方、レジスタ割り当て、命令選択、定数の
 1. **ステージ SSA への一本化（`BytecodeProgram` の段階的廃止）。**
    意味の基準、定数畳み込み、差分試験のオラクルは `AST`（`Expression::Evaluate`）に残す。実行用の式表現は `AST` から直接下ろす LambIR のステージ SSA 命令に統一する。JIT しない短命ステージはステージ命令のベクタ単位の通常実行で処理し、JIT 対象ステージは同じ命令列から `CodegenBuilder` で LLVM IR を生成する。全式のカバーと短命クエリの起動・実行速度を確認した段階で、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) を廃止する。
 
-   現在は [`JitBranchlessProgram`](../../expression/jit.hpp) 内の `LowProgram` を撤去済み。コードキャッシュのミス時に `CodegenBuilder::EmitScalar` が検証済みバイトコードから直接 LLVM IR を生成する。前方分岐の合流では LLVM 値と NULL フラグを辺の有効条件で選択し、使用されない結果を捨てても有効行のエラーを保持する。バイトコードの検証、列と定数の束縛、通常評価は引き続き必要になる。
+   旧 `JitBranchlessProgram`（および内部の `LowProgram` / `CodegenBuilder::EmitScalar`）は廃止済み。LambIR ステージに下せない残りの式は `BytecodeProgram::TryEvaluateBatch` または AST で評価する。
 2. **組込み関数の 2 層構成（Tier 1 直接生成と Tier 2 `call_builtin`）。**
    [`function_registry.hpp`](../../expression/function_registry.hpp) の全組込みスカラー関数（`ScalarFunctionId`）を次の 2 層で覆う。
    - **Tier 1（直接 LLVM IR 生成）**: 算術（検査付き・マスク付き）、比較、3 値論理、ビット演算、`CASE`、`COALESCE`、`IN`、基本型の `CAST` / `SAFE_CAST`、`ABS` / `GREATEST` / `LEAST`、日付・時刻の基本演算（`EXTRACT` など）、文字列の長さ・等値・前方一致など、SIMD マスク化・レジスタ保持・ループ融合の効果が大きい演算はすべて `CodegenBuilder` で直接 LLVM IR を発行する。

@@ -147,12 +147,6 @@ waiting on an outer one.
      run **outside** `link_mu_` (error paths inside `CompileModule` only call
      non-blocking `Release(kColumnar, ...)`). Never acquires storage, page,
      transaction, or catalog locks.
-   - `JitBranchlessProgram::Impl::variant_mu_` (`std::array<std::mutex, 8>`,
-     `TINYLAMB_HAS_LLVM`): per-variant lock ordered
-     `variant_mu_[idx]` → `SharedOrcJitEngine::link_mu_`; `EnsureVariant`
-     holds `variant_mu_[idx]` across `OptimizeAndCompileModule` (including
-     `TryReserveWithReclaim(kColumnar, ...)` outside `link_mu_`). It is never
-     acquired inside `SingleflightJitCache::mu_` or any reclaim hook.
    - `RegistryMutex()` (`std::shared_mutex` in `expression/sql_udf.cpp`) is a
      leaf lock; it never calls into storage/page/transaction layers or
      `TryReserveWithReclaim` while held.
@@ -302,10 +296,6 @@ and `lock-order` jobs.
   `SharedOrcJitEngine::link_mu_`). Inside a block-table
   lock or a `PageRef` latch, use non-reclaiming `TryReserve` (or
   `ReserveEmergency` for unavoidable small metadata).
-  (`JitBranchlessProgram::Impl::variant_mu_[idx]` is an exception held across
-  `OptimizeAndCompileModule`, where `TryReserveWithReclaim(kColumnar, ...)`
-  runs outside `link_mu_`; `variant_mu_[idx]` is never acquired inside a
-  reclaim hook.)
 - Reclaim callbacks registered on `ProcessMemoryBudget` (`ReclaimStage::kColumnar`
   on the `TlcsFile` decoded-block cache, `TableIncarnation`'s columnar cache,
   and bounded JIT/parse/plan caches; `ReclaimStage::kCleanStorage` on

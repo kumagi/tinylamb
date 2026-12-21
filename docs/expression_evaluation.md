@@ -171,12 +171,9 @@ suppressed on exactly the rows the AST suppresses it on. The VM runs under a
 program counter to support these jumps. LambIR numeric stages encode
 short-circuit edges in postorder. Their ordinary interpreter skips inactive
 subtrees. LLVM masks errors in inactive arms and replays the batch in order
-if a live operation fails. For remaining bytecode, `JitBranchlessProgram`
-gates compilation via `ValidateBytecode`, which accepts
-AND/OR subtrees including fallible integer operations (`has_fallible_ops`) by
-emitting checked kernels that report guarded runtime errors and fall back to
-Bytecode/AST when triggered (`executor/selection.cpp`); checked variants flag integer wraps via output
-booleans so callers raise the same overflow error as AST without C++ throws.
+if a live operation fails. Remaining bytecode expressions that do not lower to
+LambIR stages execute directly on the Bytecode VM (`BytecodeProgram::TryEvaluateBatch`)
+or fall back to the AST evaluator; the legacy `JitBranchlessProgram` has been retired.
 Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT` and `TINYLAMB_JIT_DUMP_DIR`
 control LLVM O2 middle-end optimization and IR/object dumps (see
 `docs/jit_profile.md` and `docs/environment_variables.md`). Coverage lives in
@@ -299,15 +296,14 @@ Both paths preserve the same NULL, evaluation order and error rules.
 | Kernel | Input | Notes |
 | --- | --- | --- |
 | Numeric predicate | LambIR scalar SSA with nullable inputs | `Selection` evaluates the same predicate with the interpreter or `CompileStage` and consumes a dense boolean column. A failed batch replays with tolerant conjunct evaluation. |
-| Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `XOR`, `CASE`, `COALESCE`, `IN (...)`, `IS [NOT] NULL/TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `ABS`, unary `-`/`~`/`NOT`, `+`/`-`/`*`/`%`, range/constant div-mod, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Used by `Selection` (filtering) and `Projection` (INT64 result expressions). |
 | LambIR unary operations | Signed INT64 or DOUBLE | Both support negation and NULL tests. INT64 also supports bitwise complement, NOT and truth tests. Boolean operations reject non-NULL inputs outside 0 and 1. Checked negation and boolean validation report errors only on active branches. The unary operation participates in the stage cache key. |
 | LambIR DATE extraction | YEAR, MONTH or DAY of a DATE | Ordinary SSA execution shares the AST calendar conversion. LLVM uses checked integer day arithmetic and retains NULL and branch error masks. |
 | LambIR bitwise operations | Signed INT64 operands | AND, OR and XOR operate on all 64 bits. Shift builtins share the LLVM emitter with binary shifts. Right shifts zero-fill. A NULL operand yields NULL. Otherwise a negative count raises an error and a count of at least 64 yields zero. The LLVM shift amount is always masked to prevent poison on speculative lanes. |
 | LambIR numeric projection | signed INT64 and DOUBLE columns, literals and ordered add/subtract/multiply/divide instructions. Division always produces DOUBLE, even for two integers. Either signed zero as a non-NULL divisor triggers ordered replay for a non-NULL dividend | `Projection` and `ProjectOp` evaluate the same LambIR SSA. Complete eager arithmetic maps share definitions in the DAG. Other supported common expressions use dense hidden columns in logical selection order. |
 | LambIR selection and projection | INT64 and DOUBLE comparison of arithmetic expressions, optionally followed by multiple scalar outputs | `CompileSelection` and `CompileStage` check each live operation separately on passing rows, including child operations whose parent returns NULL. On overflow the caller discards temporary output and resumes at the filter. |
-| Aggregation | group keys and aggregate arguments | `OocGroupAggSink` binds matching LambReduction argument stages to the pruned input schema, compiles remaining eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
+| Aggregation | group keys and aggregate arguments | `OocGroupAggSink` binds matching LambReduction argument stages to the pruned input schema (writing `uint64_t` null bitmaps directly via `LambScalar::Output::nulls`), evaluates remaining eligible expressions via `BytecodeProgram::TryEvaluateBatch`, and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
 
-[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The production scalar JIT validates the SQL type domain before emitting numeric instructions. On first use of each kernel variant, `CodegenBuilder::EmitScalar` converts validated bytecode directly to LLVM values. The former `LowProgram` instruction list is gone. The proposed stage-wide SSA representation is still under development. The bytecode VM and the AST fallback remain available. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
+[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The production scalar JIT validates the SQL type domain before emitting numeric instructions and writes output nullability directly into `uint64_t*` bitmaps (`LambScalar::Output::nulls`, zero-clearing trailing bits). The legacy `JitBranchlessProgram` and `CodegenBuilder::EmitScalar` have been retired; the bytecode VM and the AST fallback remain available for expressions not yet lowered to LambIR stages. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
 
 Dictionary comparisons use a lookup table for the comparison result. Its source
 bitmap records NULL strings in the column. The generated comparison also checks

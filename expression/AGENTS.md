@@ -44,16 +44,18 @@ after clearing null-supplying columns via `Column::Projected`.
   unsupported shapes return `nullopt`/false and fall back to AST
   (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
 - `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), strictly scoped to
-  **expression-tree & stage fusion** (`JitInt64Kernels`, `JitBranchlessProgram`
-  predicated straight-line DAG lowering, fused INT64 selection and projection,
-  `JitProbe`, and `JitGroupAggKernel` inner-loop fusion; `JitBatchKernel` in
-  `jit_batch.hpp` runs its thin control loop directly in C++ without LLVM
-  codegen). It runs the tiered M5 LLVM middle-end (`TINYLAMB_JIT_TIER=a|b|d`
-  overrides; `tier` is part of all 4 JIT cache keys, with pre/post
+  **expression-tree & stage fusion** (`JitInt64Kernels` with direct `uint64_t*`
+  `LambScalar::Output::nulls` bitmaps, fused INT64/DOUBLE selection and
+  projection, `JitProbe`, and `JitGroupAggKernel` inner-loop fusion; the legacy
+  `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
+  have been retired, and `JitBatchKernel` in `jit_batch.hpp` runs its thin
+  C++ control loop with general `kStage` / `kTryStage` span callbacks and no
+  LLVM codegen). It runs the tiered M5 LLVM middle-end (`TINYLAMB_JIT_TIER=a|b|d`
+  overrides; `tier` is part of all 3 JIT cache keys, with pre/post
   `verifyModule`): Tier A (`always-inline` + lean `PassBuilder` pipeline, no
   `LoopVectorize`/`SLPVectorize`, default for single-row `JitProbe`), Tier B
   (target-aware `O2`, `CodeGenOptLevel::Default`, default for stages/batch
-  probe/group-agg/branchless), and Tier D (diagnostic: strips optional
+  probe/group-agg), and Tier D (diagnostic: strips optional
   attrs/metadata/poison flags, disables loop vectorization, `mem2reg`,
   `CodeGenOptLevel::None`, plus entry-point pointer-disjointness checks);
   `TINYLAMB_JIT_DISABLE_OPT=1` disables opt passes and `TINYLAMB_JIT_DUMP_DIR`
