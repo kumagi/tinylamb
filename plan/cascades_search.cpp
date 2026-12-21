@@ -41,6 +41,7 @@
 #include "expression/unary_expression.hpp"
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/search/order_fsm.hpp"
 #include "plan/sort_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -518,6 +519,8 @@ void Memo::DeriveLogicalProperties(GroupId group) {
       for (const auto& ec : props.equivalence_classes) {
         seen_ec.insert(SetKey(ec));
       }
+    } else {
+      props.equivalence_classes = std::move(kept);
     }
     PushUnique(props.equivalence_classes, seen_ec, std::move(s), 2);
   };
@@ -690,15 +693,36 @@ void Memo::DeriveLogicalProperties(GroupId group) {
               return rg::any_of(e.target_list, [&](const NE& t) {
                 return IsCol(t.expression) &&
                        (ColOf(t.expression) == gc ||
-                        ColOf(t.expression).name == gc.name);
+                        (ColOf(t.expression).schema.empty() &&
+                         ColOf(t.expression).name == gc.name));
               });
             });
         if (all_keys_projected) {
           StrSet gk;
+          StrSet aliased_gk;
+          bool any_aliased = false;
           for (const Expr& g : e.grouping_sets) {
-            gk.insert(ColOf(g).ToString());
+            const Col& gc = ColOf(g);
+            gk.insert(gc.ToString());
+            std::string out_name = gc.ToString();
+            for (const NE& t : e.target_list) {
+              if (IsCol(t.expression) &&
+                  (ColOf(t.expression) == gc ||
+                   (ColOf(t.expression).schema.empty() &&
+                    ColOf(t.expression).name == gc.name))) {
+                if (!t.name.empty() && t.name != gc.name) {
+                  out_name = t.name;
+                  any_aliased = true;
+                }
+                break;
+              }
+            }
+            aliased_gk.insert(std::move(out_name));
           }
           push_ck(std::move(gk));
+          if (any_aliased) {
+            push_ck(std::move(aliased_gk));
+          }
         }
       }
     } else if (op == LO::kEmpty ||
@@ -1196,9 +1220,7 @@ size_t EffectiveEstimatedRowBytes(const RuleContext& context,
         }
       }
       if (w == 0) {
-        w = c.Type() == VT::kNumeric                    ? 24
-            : OneOf(c.Type(), VT::kVarChar, VT::kBytes) ? 64
-                                                        : 8;
+        w = EstimateSchemaRowBytes(Schema("", {c}), 8);
       }
       if (measured_total > kMaxSize - w) {
         return kMaxSize;
@@ -1510,26 +1532,29 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
   size_t complex_ops = 0;
   size_t apply_ops = 0;
   size_t max_apply_depth = 0;
-  std::function<size_t(GroupId, std::unordered_set<GroupId>&)> apply_depth =
-      [&](GroupId gid, std::unordered_set<GroupId>& vis) -> size_t {
-    if (gid >= memo_.GroupCount() || !vis.insert(gid).second) {
+  std::vector<int> depth_memo(memo_.GroupCount(), -1);
+  std::vector<uint8_t> in_stack(memo_.GroupCount(), 0);
+  std::function<size_t(GroupId)> apply_depth = [&](GroupId gid) -> size_t {
+    if (gid >= memo_.GroupCount() || in_stack[gid]) {
       return 0;
     }
+    if (depth_memo[gid] >= 0) {
+      return static_cast<size_t>(depth_memo[gid]);
+    }
+    in_stack[gid] = 1;
     size_t best_d = 0;
     for (const LE& expr : memo_.Get(gid).expressions) {
       size_t sub = 0;
       for (GroupId ch : expr.children) {
-        sub = std::max(sub, apply_depth(ch, vis));
+        sub = std::max(sub, apply_depth(ch));
       }
       best_d = std::max(best_d, sub + (expr.operation == LO::kApply ? 1U : 0U));
     }
-    vis.erase(gid);
+    in_stack[gid] = 0;
+    depth_memo[gid] = static_cast<int>(best_d);
     return best_d;
   };
-  {
-    std::unordered_set<GroupId> vis;
-    max_apply_depth = apply_depth(root, vis);
-  }
+  max_apply_depth = apply_depth(root);
   for (GroupId gid = 0; gid < memo_.GroupCount(); ++gid) {
     for (const LE& expr : memo_.Get(gid).expressions) {
       if (expr.operation == LO::kJoin || expr.operation == LO::kCrossJoin) {
@@ -1927,12 +1952,86 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
               if (!alt.plan || !std::isfinite(alt.local_cost)) {
                 continue;
               }
+              if (ctx.cardinality_oracle) {
+                if (const auto ov =
+                        ctx.cardinality_oracle(memo_.Get(g).relations);
+                    ov && std::isfinite(*ov) && *ov >= 0.0) {
+                  alt.estimated_rows = *ov;
+                }
+              } else if (ctx.ce_feedback != nullptr) {
+                const std::string pred_text =
+                    (e.predicate.has_value() && *e.predicate)
+                        ? (*e.predicate)->ToString()
+                        : std::string{};
+                const uint64_t sig = feedback::MakePlanFeedbackSignature(
+                    static_cast<uint8_t>(e.operation), memo_.Get(g).relations,
+                    pred_text);
+                if (const auto obs = ctx.ce_feedback->Lookup(
+                        feedback::FeedbackKey{sig, ctx.layout_generation_hash});
+                    obs.has_value() && std::isfinite(obs->observed_rows) &&
+                    obs->observed_rows >= 0.0) {
+                  alt.estimated_rows = obs->observed_rows;
+                }
+              }
               const double acc = alt.child_cost_override.value_or(ccost);
               double cost = acc + alt.local_cost;
               double score = cost;
-              if (need_ord && (!alt.plan->IsOrderedBy(req_ord, req_asc,
-                                                      props.sort_nulls_first) ||
-                               !SatisfiesOrderingCollation(alt.plan, props))) {
+              bool order_satisfied =
+                  !need_ord || (alt.plan->IsOrderedBy(req_ord, req_asc,
+                                                      props.sort_nulls_first) &&
+                                SatisfiesOrderingCollation(alt.plan, props));
+              if (!order_satisfied && need_ord &&
+                  !memo_.Get(g)
+                       .logical_properties.equivalence_classes.empty() &&
+                  SatisfiesOrderingCollation(alt.plan, props)) {
+                // Phase 3E: check whether required ordering is satisfied via
+                // Memo equivalence classes (e.g. a.id = b.id ORDER BY b.id).
+                OrderingEquivalenceSet fsm;
+                for (const auto& ec :
+                     memo_.Get(g).logical_properties.equivalence_classes) {
+                  if (ec.size() < 2) continue;
+                  const std::string& first = *ec.begin();
+                  for (const std::string& col : ec) {
+                    if (col != first) fsm.AddEquivalence(first, col);
+                  }
+                }
+                std::vector<Expr> mapped_ord = req_ord;
+                bool any_mapped = false;
+                for (size_t ki = 0; ki < mapped_ord.size(); ++ki) {
+                  if (!mapped_ord[ki] ||
+                      mapped_ord[ki]->Type() != TT::kColumnValue) {
+                    continue;
+                  }
+                  const std::string col_str = mapped_ord[ki]
+                                                  ->AsColumnValue()
+                                                  .GetColumnName()
+                                                  .ToString();
+                  for (const auto& ec :
+                       memo_.Get(g).logical_properties.equivalence_classes) {
+                    if (!ec.contains(col_str)) continue;
+                    for (const std::string& alt_col : ec) {
+                      if (alt_col == col_str) continue;
+                      const size_t dot = alt_col.find('.');
+                      ColumnName cn = dot == std::string::npos
+                                          ? ColumnName("", alt_col)
+                                          : ColumnName(alt_col.substr(0, dot),
+                                                       alt_col.substr(dot + 1));
+                      if (alt.plan->GetSchema().Offset(cn) >= 0) {
+                        mapped_ord[ki] = ColumnValueExp(std::move(cn));
+                        any_mapped = true;
+                        break;
+                      }
+                    }
+                    break;
+                  }
+                }
+                if (any_mapped &&
+                    alt.plan->IsOrderedBy(mapped_ord, req_asc,
+                                          props.sort_nulls_first)) {
+                  order_satisfied = true;
+                }
+              }
+              if (need_ord && !order_satisfied) {
                 const double rows = std::isfinite(alt.estimated_rows)
                                         ? std::max(0.0, alt.estimated_rows)
                                         : 0.0;

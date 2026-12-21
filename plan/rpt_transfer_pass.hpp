@@ -43,11 +43,11 @@ struct RptTransferPlan {
 };
 
 struct RptTransferOptions {
-  size_t max_standalone_src_rows{262144};
+  size_t max_standalone_src_rows{2097152};
   size_t min_reduction_ratio{2};
   size_t max_edges_per_component{16};
   bool enable_backward{true};
-  size_t max_backward_src_rows{262144};
+  size_t max_backward_src_rows{2097152};
   size_t min_backward_dst_rows{1024};
 };
 

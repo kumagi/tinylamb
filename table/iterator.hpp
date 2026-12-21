@@ -38,6 +38,9 @@ class Iterator {
   void AddVarcharRuntimeFilter(const RuntimeFilterGroup* group, slot_t column) {
     iter_->AddVarcharRuntimeFilter(group, column);
   }
+  void SetVarcharPeekCompares(const std::vector<VarcharPeekCompare>* peeks) {
+    iter_->SetVarcharPeekCompares(peeks);
+  }
   [[nodiscard]] bool EnforcesVarcharRuntimeFilters() const noexcept {
     return iter_ != nullptr && iter_->EnforcesVarcharRuntimeFilters();
   }

@@ -102,8 +102,7 @@ VT NodeValueType(const Expression& expr, const Schema& schema) {
 }
 
 ExpressionRuleSet MakeValueRules(const ExpressionRuleSet& base_rules) {
-  ExpressionRuleSet rules = base_rules;
-  rules.Remove("inner_join_not_null_inference");
+  ExpressionRuleSet rules = base_rules.FilterValueContext();
   // Keep truthiness collapses and neutral-constant identities disabled in value
   // context to preserve AST bool normalization and mixed INT64<->DOUBLE types.
   for (const char* name :

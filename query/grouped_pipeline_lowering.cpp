@@ -1168,9 +1168,10 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
   }
   Schema eff_proj("group_proj", proj_cols);
   const size_t vis = select.SelectList().size();
+  const bool needs_strip = !order_keys.empty() || !select.DistinctOn().empty();
   vector<Column> final_cols;
   vector<NamedExpr> strip_items;
-  if (!order_keys.empty()) {
+  if (needs_strip) {
     final_cols.assign(proj_cols.begin(),
                       proj_cols.begin() + static_cast<std::ptrdiff_t>(vis));
     strip_items.reserve(vis);
@@ -1181,7 +1182,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
   } else {
     final_cols = proj_cols;
   }
-  if (!order_keys.empty() || select.Distinct()) {
+  if (needs_strip || select.Distinct()) {
     unordered_set<string> seen;
     bool dup = false;
     for (size_t i = 0; i < vis && !dup; ++i) {
@@ -1192,7 +1193,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
         const string uname = "__tinylamb_sel_" + to_string(i);
         proj_items[i].name = uname;
         proj_cols[i] = Column(uname, proj_cols[i].Type());
-        if (!order_keys.empty()) {
+        if (needs_strip) {
           strip_items[i] = {final_cols[i].Name().name, MakeSynthCol(uname)};
         }
       }

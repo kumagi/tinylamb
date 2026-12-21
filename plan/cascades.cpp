@@ -47,6 +47,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/cascades_rules_internal.hpp"
+#include "plan/join_order/dphyp.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -1086,6 +1087,9 @@ std::string LogicalExpression::Fingerprint() const {
   }
   if (OneOf(operation, LO::kOuterJoin, LO::kUnnest)) {
     out << "#j:" << OuterJoinTypeName(join_type);
+  } else if (OneOf(operation, LO::kJoin, LO::kAntiJoin, LO::kApply) &&
+             join_type != 0) {
+    out << "#j:" << static_cast<unsigned>(join_type);
   }
   if (predicate && *predicate) {
     (out << "#p:").E(*predicate);
@@ -1840,7 +1844,9 @@ bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
   bool has_base_op = false;
   for (const LE& expr : grp.expressions) {
     if (expr.operation == LO::kScan || expr.operation == LO::kJoin ||
-        expr.operation == LO::kCrossJoin) {
+        expr.operation == LO::kCrossJoin ||
+        expr.operation == LO::kDerivedPlan || expr.operation == LO::kValues ||
+        expr.operation == LO::kRecursiveCte) {
       has_base_op = true;
       continue;
     }
@@ -1912,8 +1918,13 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   if (!connected) {
     const bool prune = m.HasBinarySpanningGraph();
     const uint64_t lim = uint64_t{1} << n;
-    for (uint64_t loc = 1, em = 0; loc + 1 < lim && em < 2048 && !hit_cap();
-         loc += 2) {
+    size_t em = 0;
+    bool hit_limit = false;
+    for (uint64_t loc = 1; loc + 1 < lim; loc += 2) {
+      if (em >= 2048 || hit_cap()) {
+        hit_limit = true;
+        break;
+      }
       uint64_t lg = 0;
       for (size_t i = 0; i < n; ++i) {
         if (((loc >> i) & 1U) != 0) {
@@ -1924,6 +1935,9 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
         EmitBipartition(m, g, rels, loc);
         ++em;
       }
+    }
+    if (hit_limit) {
+      m.MarkJoinEnumerationDegraded();
     }
     commute();
     return;
@@ -1959,6 +1973,52 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
       });
   if (!complete) {
     m.MarkJoinEnumerationDegraded();
+    // Phase 5A: seed Memo with bottom-up DPhyp / GOO join tree when exhaustive
+    // bipartition hits the cap so large join graphs still get a good plan.
+    join_order::HyperGraph hg;
+    hg.num_relations = n;
+    hg.base_rows.assign(n, 1000.0);
+    for (const HyperEdge& he : hyper_edges) {
+      join_order::HyperEdge je;
+      je.left = he.left;
+      je.right = he.right;
+      je.kind = JoinKind::kInner;
+      for (const ConflictRule& cr : local_conflicts) {
+        je.rules.push_back(
+            join_order::ConflictRule{.trigger = cr.from, .required = cr.to});
+      }
+      hg.edges.push_back(std::move(je));
+    }
+    join_order::DpHypSolver solver(hg, /*max_pairs=*/4096);
+    if (auto res = solver.Solve();
+        res.root && res.root->left && res.root->right) {
+      auto emit_tree = [&](const auto& self,
+                           const std::shared_ptr<join_order::DpJoinNode>& node,
+                           GroupId target_g) -> void {
+        if (!node || !node->left || !node->right) {
+          return;
+        }
+        StrVec lrels;
+        StrVec rrels;
+        for (size_t i = 0; i < n; ++i) {
+          if (((node->left->rels >> i) & 1U) != 0) {
+            lrels.push_back(rels[i]);
+          } else if (((node->right->rels >> i) & 1U) != 0) {
+            rrels.push_back(rels[i]);
+          }
+        }
+        if (lrels.empty() || rrels.empty()) {
+          return;
+        }
+        const GroupId lg = m.EnsureGroup(std::move(lrels));
+        const GroupId rg_ = m.EnsureGroup(std::move(rrels));
+        m.AddExpression(target_g, m.NewJoin(lg, rg_));
+        m.AddExpression(target_g, m.NewJoin(rg_, lg));
+        self(self, node->left, lg);
+        self(self, node->right, rg_);
+      };
+      emit_tree(emit_tree, res.root, g);
+    }
   }
   commute();
 }
@@ -2444,12 +2504,18 @@ Schema ResolveGroupSchema(const Memo& m, GroupId c) {
 void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
                           const char* la, const char* ra, const char* ob_name,
                           bool left_outer) {
-  if (m.JoinEnumerationClaimed(g) ||
+  if (e.join_type != 0 || m.JoinEnumerationClaimed(g) ||
       !HasCanonicalStoredJoinPred(m, e.children[0], e.children[1], e)) {
     return;
   }
   const Group& a = m.Get(b.at(la));
   const Group& c = m.Get(b.at(ra));
+  const GroupId ob = b.at(ob_name);
+  const Group& ob_g = m.Get(ob);
+  if (!a.tag.empty() || !c.tag.empty() || !ob_g.tag.empty() || a.branch_local ||
+      c.branch_local || ob_g.branch_local) {
+    return;
+  }
   if (m.JoinGraphConnected()) {
     const uint64_t mask = a.relation_mask | c.relation_mask;
     if (mask != 0 && !m.InducedSubgraphConnected(mask)) {
@@ -2457,7 +2523,6 @@ void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
     }
   }
   const GroupId inner = m.EnsureGroup(UnionRels(a.relations, c.relations));
-  const GroupId ob = b.at(ob_name);
   m.AddExpression(g, left_outer ? m.NewJoin(ob, inner) : m.NewJoin(inner, ob));
 }
 
@@ -4068,8 +4133,23 @@ const RuleSet& RuleSet::Default() {
     add("split_selection_over_join", Selection(Join(Any(), Any(), "input")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           const GroupId in = b.at("input");
+          auto subtree_has_outer = [&](GroupId root) {
+            std::vector<GroupId> stack{root};
+            std::vector<uint8_t> seen(m.GroupCount(), 0);
+            while (!stack.empty()) {
+              const GroupId cur = stack.back();
+              stack.pop_back();
+              if (cur >= m.GroupCount() || seen[cur] != 0) continue;
+              seen[cur] = 1;
+              for (const LE& ce : m.Get(cur).expressions) {
+                if (ce.operation == LO::kOuterJoin) return true;
+                for (GroupId ch : ce.children) stack.push_back(ch);
+              }
+            }
+            return false;
+          };
           if (HasPred(e) && SelectionMayStrengthenSharedScans(m, g) &&
-              !HasOp(m, in, LO::kOuterJoin)) {
+              !subtree_has_outer(in)) {
             PushSingleRelationConjuncts(m, in, *e.predicate);
           }
         });
@@ -4417,12 +4497,6 @@ bool EnumerateHypergraphPairs(
   auto satisfies_conflicts = [&](uint64_t s1, uint64_t s2) -> bool {
     const uint64_t both = s1 | s2;
     for (const ConflictRule& cr : conflict_rules) {
-      if ((s1 & cr.from) != 0 && (s1 & cr.to) != cr.to) {
-        return false;
-      }
-      if ((s2 & cr.from) != 0 && (s2 & cr.to) != cr.to) {
-        return false;
-      }
       if ((both & cr.from) != 0 && (both & cr.to) != cr.to) {
         return false;
       }
@@ -4473,6 +4547,9 @@ bool EnumerateHypergraphPairs(
     }
     const uint64_t next_forb = forbidden | nb;
     const size_t k = nbits.size();
+    if (k > 20) {
+      truncated = true;
+    }
     const uint64_t sub_lim = k < 20 ? (uint64_t{1} << k) : (uint64_t{1} << 20);
     for (uint64_t mask = 1; mask < sub_lim && !truncated; ++mask) {
       uint64_t add = 0;

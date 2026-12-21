@@ -18,7 +18,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/explain_format.hpp"
-#include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"

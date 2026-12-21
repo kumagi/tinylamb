@@ -4374,4 +4374,58 @@ TEST(ExpressionRewriteTest, FoldedConstantPreservesBytesNullType) {
   EXPECT_EQ(actual, expected);
 }
 
+TEST(ExpressionRewriteTest, PredicateOnlyAndStartsWithToLikeAndTypeIndex) {
+  EXPECT_TRUE(
+      ExpressionRuleSet::Default().Contains("inner_join_not_null_inference"));
+  EXPECT_FALSE(ExpressionRuleSet::DefaultValueContext().Contains(
+      "inner_join_not_null_inference"));
+  EXPECT_FALSE(ExpressionRuleSet::Default()
+                   .CandidateIndices(TypeTag::kBinaryExp)
+                   .empty());
+  EXPECT_LT(ExpressionRuleSet::Default()
+                .CandidateIndices(TypeTag::kFunctionCallExp)
+                .size(),
+            ExpressionRuleSet::Default().Rules().size());
+
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("t", {Column("s", ValueType::kVarChar), ci_col});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
+  const Expression sw = FunctionCallExp(
+      "starts_with", {ColumnValueExp(ColumnName("t", "s")),
+                      ConstantValueExp(Value(std::string("abc")))});
+  const Expression rewritten = rewriter.Rewrite(sw);
+  ASSERT_EQ(rewritten->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kLike);
+
+  const Expression sw_ci = FunctionCallExp(
+      "starts_with", {ColumnValueExp(ColumnName("t", "ci")),
+                      ConstantValueExp(Value(std::string("abc")))});
+  const Expression rewritten_ci = rewriter.Rewrite(sw_ci);
+  EXPECT_EQ(rewritten_ci->Type(), TypeTag::kFunctionCallExp);
+
+  const Expression sw_wild = FunctionCallExp(
+      "starts_with", {ColumnValueExp(ColumnName("t", "s")),
+                      ConstantValueExp(Value(std::string("a%b")))});
+  const Expression rewritten_wild = rewriter.Rewrite(sw_wild);
+  EXPECT_EQ(rewritten_wild->Type(), TypeTag::kFunctionCallExp);
+
+  // Predicate-only: col LIKE '%' -> col IS NOT NULL in predicate context,
+  // but preserved in value context (3VL NULL != FALSE).
+  const Expression like_all = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "s")), BinaryOperation::kLike,
+      ConstantValueExp(Value(std::string("%"))));
+  const Expression pred_rw = rewriter.Rewrite(like_all);
+  ASSERT_EQ(pred_rw->Type(), TypeTag::kUnaryExp);
+  EXPECT_EQ(pred_rw->AsUnaryExpression().Op(), UnaryOperation::kIsNotNull);
+
+  ExpressionRewriter val_rewriter(ExpressionRuleSet::DefaultValueContext());
+  val_rewriter.set_schema(&schema);
+  const Expression val_rw = val_rewriter.Rewrite(like_all);
+  ASSERT_EQ(val_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(val_rw->AsBinaryExpression().Op(), BinaryOperation::kLike);
+}
+
 }  // namespace tinylamb

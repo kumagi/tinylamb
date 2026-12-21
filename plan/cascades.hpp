@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/exc_shim.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
@@ -609,6 +610,10 @@ struct RuleContext {
   const ImplementationRuleSet* implementation_rules{nullptr};
   size_t operator_memory_budget_bytes{0};
   const DistributedStage* distribution{nullptr};
+  std::function<std::optional<double>(const std::vector<std::string>&)>
+      cardinality_oracle;
+  const feedback::CeFeedbackCache* ce_feedback{nullptr};
+  uint64_t layout_generation_hash{0};
 
   static const RuleContext& Empty();
 };

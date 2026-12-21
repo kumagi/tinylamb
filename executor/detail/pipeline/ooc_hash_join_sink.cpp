@@ -440,6 +440,10 @@ StatusOr<bool> EvalResidual(const OocHashJoinSpec& spec, const Row& left,
 
 void EmitUnmatchedProbeTuple(const Spec& spec, const Row& probe_row,
                              const RowPosition& probe_pos, DataChunk* out) {
+  if (spec.kind == JoinKind::kMark) {
+    out->Append(probe_row + Row({Value(int64_t{0})}), probe_pos);
+    return;
+  }
   if (IsExistenceJoin(spec.kind)) {
     out->Append(probe_row, probe_pos);
     return;
@@ -454,10 +458,15 @@ bool KeepProbeUnmatched(const Spec& s) noexcept {
     return s.kind == JoinKind::kRightOuter || s.kind == JoinKind::kFullOuter;
   }
   return s.kind == JoinKind::kLeftOuter || s.kind == JoinKind::kFullOuter ||
-         s.kind == JoinKind::kAnti || s.kind == JoinKind::kNullAwareAnti;
+         s.kind == JoinKind::kAnti || s.kind == JoinKind::kNullAwareAnti ||
+         s.kind == JoinKind::kSingle || s.kind == JoinKind::kMark;
 }
 
 bool KeepBuildUnmatched(const Spec& s) noexcept {
+  if (s.build_left &&
+      (s.kind == JoinKind::kSemi || s.kind == JoinKind::kAnti)) {
+    return true;
+  }
   return s.kind == JoinKind::kFullOuter ||
          s.kind ==
              (s.build_left ? JoinKind::kLeftOuter : JoinKind::kRightOuter);
@@ -495,7 +504,8 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           ProbeState* state, DataChunk* out, size_t max_rows,
                           const DataChunk* build_chunk = nullptr) {
   const bool exist = IsExistenceJoin(spec.kind);
-  const bool reuse_combined = spec.residual_predicate && !exist;
+  const bool reuse_combined =
+      spec.residual_predicate && !exist && spec.kind != JoinKind::kMark;
   size_t chain_iter = 0;
   while (state->next_entry != kNil && out->Size() < max_rows) {
     RETURN_IF_FAIL(PollCancel(nullptr, chain_iter++));
@@ -516,6 +526,12 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     if (!pass) {
       continue;
     }
+    if (spec.kind == JoinKind::kSingle &&
+        (state->matched_any ||
+         (chunked_skew_mode && TestBit(probe_matched_bits, state->gidx)))) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "HashJoin single join matched more than once");
+    }
     state->matched_any = true;
     if (build_matched != nullptr && !build_matched->empty()) {
       std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
@@ -523,10 +539,28 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
         slot.store(1, std::memory_order_relaxed);
       }
     }
-    if (chunked_skew_mode && spec.kind != JoinKind::kSemi) {
+    if (chunked_skew_mode && spec.kind != JoinKind::kSemi &&
+        spec.kind != JoinKind::kMark) {
       RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
     }
+    if (spec.kind == JoinKind::kMark) {
+      if (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx)) {
+        if (chunked_skew_mode) {
+          RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
+        }
+        out->Append(state->row + Row({Value(int64_t{1})}), state->pos);
+      }
+      state->next_entry = kNil;
+      break;
+    }
     if (exist) {
+      if (spec.build_left &&
+          (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti)) {
+        // RightSemi / RightAnti: keep scanning the chain so every matching
+        // left build row gets marked in build_matched; emission happens in
+        // DrainUnmatchedBuildRows/Chunk.
+        continue;
+      }
       if (spec.kind == JoinKind::kSemi &&
           (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx))) {
         if (chunked_skew_mode) {
@@ -1168,8 +1202,9 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                         const DataChunk& out_chunk, const Slots& probe_cols,
                         bool encode) {
   const JoinKind kind = jc.spec.kind;
-  const bool build_only_outer =
-      KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec);
+  const bool build_only_outer = KeepBuildUnmatched(jc.spec) &&
+                                !KeepProbeUnmatched(jc.spec) &&
+                                !(jc.spec.build_left && IsExistenceJoin(kind));
   const bool is_anti =
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
@@ -2059,15 +2094,24 @@ Status DrainUnmatchedBuildRows(const PipelineContext* ctx,
                                const std::vector<uint8_t>& matched,
                                size_t* cursor, DataChunk* out,
                                size_t max_rows) {
+  const bool want_matched = spec.build_left && spec.kind == JoinKind::kSemi;
+  const bool emit_build_only =
+      spec.build_left &&
+      (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti);
   const size_t null_w = ProbeSchema(spec).ColumnCount();
   size_t iter = 0;
   while (out->Size() < max_rows && *cursor < rows.size()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter++));
     const size_t bi = (*cursor)++;
-    if (matched[bi] == 0) {
-      AppendNullPaddedRowToChunk(
-          out, rows[bi], null_w, !spec.build_left,
-          spec.build_left ? positions[bi] : RowPosition());
+    const bool keep = want_matched ? (matched[bi] != 0) : (matched[bi] == 0);
+    if (keep) {
+      if (emit_build_only) {
+        out->Append(rows[bi], positions[bi]);
+      } else {
+        AppendNullPaddedRowToChunk(
+            out, rows[bi], null_w, !spec.build_left,
+            spec.build_left ? positions[bi] : RowPosition());
+      }
     }
   }
   return Status::kSuccess;
@@ -2087,17 +2131,28 @@ Status DrainUnmatchedBuildChunk(const PipelineContext* ctx,
   if (!JoinCtx::FitsGather(n))
     return StatusError(Sc::kTooBigData,
                        "unmatched build exceeds gather row limit");
+  const bool want_matched = spec.build_left && spec.kind == JoinKind::kSemi;
+  const bool emit_build_only =
+      spec.build_left &&
+      (spec.kind == JoinKind::kSemi || spec.kind == JoinKind::kAnti);
   std::vector<uint32_t> unmatched_idx;
   unmatched_idx.reserve(std::min(cap, n - *cursor));
   size_t iter = 0;
   while (unmatched_idx.size() < cap && *cursor < n) {
     RETURN_IF_FAIL(PollCancel(ctx, iter++));
     const size_t bi = (*cursor)++;
-    if (matched[bi] == 0) {
+    const bool keep = want_matched ? (matched[bi] != 0) : (matched[bi] == 0);
+    if (keep) {
       unmatched_idx.push_back(static_cast<uint32_t>(bi));
     }
   }
   if (unmatched_idx.empty()) {
+    return Status::kSuccess;
+  }
+  if (emit_build_only) {
+    for (const uint32_t idx : unmatched_idx) {
+      out->Append(build_chunk.RowAt(idx), build_chunk.PositionAt(idx));
+    }
     return Status::kSuccess;
   }
   DataChunk empty_probe(ProbeSchema(spec), 0);
@@ -2825,14 +2880,10 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
     }
   }
   if (jc.finalized && spec.kind == JoinKind::kInner) {
-    out << cpad
-        << "AdaptiveJoin mode=" << (jc.spilled ? "GraceSpill" : "InMemory")
-        << " actual_build_rows=" << jc.build_total_rows
-        << " actual_probe_rows=" << stats.actual_probe_rows
-        << " join_matches=" << stats.join_matches << "\n";
     out << cpad << "HashJoin actual_build_rows=" << jc.build_total_rows
         << " actual_probe_rows=" << stats.actual_probe_rows
-        << " join_matches=" << stats.join_matches << "\n";
+        << " join_matches=" << stats.join_matches
+        << " spill=" << (jc.spilled ? "true" : "false") << "\n";
     if (jc.build_total_rows == 0 && !jc.probe_opened) {
       out << cpad << "EmptyBuildShortCircuit probe_opened=false\n";
     }
@@ -5050,13 +5101,13 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
       FreeContainer(col.str_keys);
       return false;
     }
-    std::string folded = FoldCaseForCollation(sv);
-    if (!col.str_keys.contains(folded)) {
-      if (!ReserveWorkerBytes(&w, folded.capacity() + 48)) {
+    std::string key_str(sv);
+    if (!col.str_keys.contains(key_str)) {
+      if (!ReserveWorkerBytes(&w, key_str.capacity() + 48)) {
         SpillWorkerExactSets(&w);
         return false;
       }
-      col.str_keys.insert(std::move(folded));
+      col.str_keys.insert(std::move(key_str));
     }
     return true;
   };

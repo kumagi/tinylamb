@@ -24,8 +24,10 @@
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
 #include "type/type.hpp"
@@ -52,7 +54,62 @@ BinaryOperation Flip(BinaryOperation operation) {
 bool BatchMayMatch(  // NOLINT(misc-no-recursion)
     const Expression& expression, const Schema& schema,
     const DataChunk& chunk) {
-  if (!expression || expression->Type() != TypeTag::kBinaryExp) {
+  if (!expression) {
+    return true;
+  }
+  if (expression->Type() == TypeTag::kUnaryExp) {
+    const auto& u = expression->AsUnaryExpression();
+    if ((u.Op() == UnaryOperation::kIsNull ||
+         u.Op() == UnaryOperation::kIsNotNull) &&
+        u.Child() && u.Child()->Type() == TypeTag::kColumnValue &&
+        chunk.HasNamedLayout(schema)) {
+      const int offset =
+          schema.Offset(u.Child()->AsColumnValue().GetColumnName());
+      if (offset >= 0) {
+        const ZoneMap& zm = chunk.ZoneMapAt(static_cast<size_t>(offset));
+        if (zm.Initialized()) {
+          if (u.Op() == UnaryOperation::kIsNull) {
+            return zm.NullCount() > 0;
+          }
+          return zm.ValueCount() > 0;
+        }
+      }
+    }
+    return true;
+  }
+  if (expression->Type() == TypeTag::kInExp) {
+    const auto& in_exp = expression->AsInExpression();
+    if (!in_exp.child_ || in_exp.child_->Type() != TypeTag::kColumnValue ||
+        !chunk.HasNamedLayout(schema)) {
+      return true;
+    }
+    const int offset =
+        schema.Offset(in_exp.child_->AsColumnValue().GetColumnName());
+    if (offset < 0) {
+      return true;
+    }
+    const auto slot = static_cast<size_t>(offset);
+    const ColumnVector& values = chunk.ColumnAt(slot);
+    if (values.IsHeterogeneous() || values.IsUnsigned() ||
+        schema.GetColumn(slot).IsUnsigned()) {
+      return true;
+    }
+    const ZoneMap& zm = chunk.ZoneMapAt(slot);
+    for (const Expression& item : in_exp.List()) {
+      if (!item || item->Type() != TypeTag::kConstantValue) {
+        return true;
+      }
+      const Value& bound = item->AsConstantValue().GetValue();
+      if (bound.IsNull() || bound.IsUnsigned()) {
+        continue;
+      }
+      if (zm.MayMatch(BinaryOperation::kEquals, bound)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (expression->Type() != TypeTag::kBinaryExp) {
     return true;
   }
   const BinaryExpression& binary = expression->AsBinaryExpression();

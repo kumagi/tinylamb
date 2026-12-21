@@ -161,6 +161,10 @@ std::vector<IntegerPeekCompare> BuildIntegerPeeks(
     const CompiledScanFilter& filter, const std::vector<slot_t>* projection,
     const Schema& full_schema);
 
+std::vector<VarcharPeekCompare> BuildVarcharPeeks(
+    const CompiledScanFilter& filter, const std::vector<slot_t>* projection,
+    const Schema& full_schema);
+
 struct WorkerScanFilterPrograms {
   bool complete{false};
   std::shared_ptr<const BatchExpression> residual;

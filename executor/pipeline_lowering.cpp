@@ -616,7 +616,8 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
       (spec.kind == JK::kLeftOuter || spec.kind == JK::kRightOuter ||
        spec.kind == JK::kFullOuter || spec.kind == JK::kInner ||
        spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
-       spec.kind == JK::kNullAwareAnti)) {
+       spec.kind == JK::kNullAwareAnti || spec.kind == JK::kSingle ||
+       spec.kind == JK::kMark)) {
     spec.residual_predicate = ins.predicate;
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
@@ -2368,6 +2369,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             if (const auto off = ResolveColumnOffset(
                     input_schema(), *seek.second_range_left_column)) {
               second_range_col = static_cast<slot_t>(*off);
+            } else {
+              return Status::kInvalidArgument;
             }
           }
           const Table* rtbl = prod->table;

@@ -1844,6 +1844,35 @@ Vec<IntegerPeekCompare> BuildIntegerPeeks(const CompiledScanFilter& filter,
   return peeks;
 }
 
+Vec<VarcharPeekCompare> BuildVarcharPeeks(const CompiledScanFilter& filter,
+                                          const Vec<slot_t>* projection,
+                                          const Schema& full_schema) {
+  Vec<VarcharPeekCompare> peeks;
+  for (const SimpleComparePredicate& pred : filter.simple) {
+    if (pred.constant.type != VT::kVarChar || pred.constant.IsNull() ||
+        pred.constant.IsCaseInsensitive()) {
+      continue;
+    }
+    if (!OneOf(pred.op, BO::kEquals, BO::kLessThan, BO::kLessThanEquals,
+               BO::kGreaterThan, BO::kGreaterThanEquals)) {
+      continue;
+    }
+    const auto full = ResolveFullSlot(pred.column, projection, full_schema);
+    if (!full) {
+      continue;
+    }
+    const Column& sc = full_schema.GetColumn(*full);
+    if (sc.Type() == VT::kVarChar &&
+        CollationOf(sc.GetCollation()) != Collation::kCaseInsensitive) {
+      peeks.push_back(VarcharPeekCompare{
+          .column = *full,
+          .op = pred.op,
+          .constant = std::string(pred.constant.value.varchar_value)});
+    }
+  }
+  return peeks;
+}
+
 WorkerScanFilterPrograms CompileWorkerFilter(const CompiledScanFilter& filter,
                                              const Schema& schema) {
   WorkerScanFilterPrograms programs;

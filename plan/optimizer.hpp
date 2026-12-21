@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
 
@@ -30,6 +31,13 @@ struct OptimizerOptions {
   size_t search_step_budget{0};  // 0 = unlimited (still bounded by cap)
   size_t operator_memory_budget_bytes{0};
   bool allow_snapshot_proof_scans{true};
+  // Oracle-CE hook (Phase 1B): inject true cardinalities by relation set for
+  // separating CE error from cost-model / search-space error.
+  std::function<std::optional<double>(const std::vector<std::string>&)>
+      cardinality_oracle;
+  // Independent LayoutGeneration-scoped LRU cardinality feedback cache
+  // (Phase 7B, docs/ir/74-lambir.md §4.12).
+  const feedback::CeFeedbackCache* ce_feedback{nullptr};
 
   [[nodiscard]] static const OptimizerOptions& Default() {
     static const OptimizerOptions options = [] {

@@ -117,7 +117,7 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
   };
   constexpr auto split = "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN";
   const ScopedEnv clear_split(split, nullptr);
-  const ScopedEnv clear_scalar("TINYLAMB_SCALAR_FN_CASCADES", nullptr);
+  const ScopedEnv clear_parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
   const ScopedEnv clear_dis("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
   const ScopedEnv clear_route("TINYLAMB_GROUPED_ROUTE", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
@@ -132,7 +132,7 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
   EXPECT_EQ(CurrentPlanOptToggleBits(), baseline);
 
   {
-    const ScopedEnv e("TINYLAMB_SCALAR_FN_CASCADES", "1");
+    const ScopedEnv e("TINYLAMB_DISABLE_PARALLEL_SCAN", "1");
     EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
   }
   {

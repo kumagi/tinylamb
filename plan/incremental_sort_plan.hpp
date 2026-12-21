@@ -58,6 +58,14 @@ class IncrementalSortPlan final : public PlanBase {
             (child_->OrderIsMeasured() || child_->DependsOnClusteredOrder()));
   }
   [[nodiscard]] Collation OrderCollation() const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    if (key_index < prefix_keys_.size()) {
+      return prefix_keys_[key_index].collation;
+    }
+    const size_t rem = key_index - prefix_keys_.size();
+    return rem < suffix_keys_.size() ? suffix_keys_[rem].collation
+                                     : Collation::kNone;
+  }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] const std::vector<SortKey>& PrefixKeys() const {
     return prefix_keys_;

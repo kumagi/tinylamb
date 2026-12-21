@@ -17,7 +17,6 @@
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"

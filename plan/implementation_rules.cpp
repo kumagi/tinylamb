@@ -22,6 +22,7 @@
 #include "common/string_util.hpp"
 #include "distinct_plan.hpp"
 #include "empty_plan.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
@@ -57,6 +58,7 @@
 #include "skip_scan_distinct_plan.hpp"
 #include "sort_distinct_plan.hpp"
 #include "sort_plan.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/tlcs_file.hpp"
 #include "topn_plan.hpp"
 #include "unnest_plan.hpp"
@@ -302,13 +304,18 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
   size_t dop = 1;
   if (!req.require_row_position && scan_limit == kNoLimit &&
       st.Rows() >= kParallelScanMinRows &&
-      platform::GetEnv("TINYLAMB_DISABLE_PARALLEL_SCAN") == nullptr) {
+      !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
     dop = ParallelWorkerCount(
         std::max({size_t{1}, (st.Rows() + 16383) / 16384, ToSz(blks)}));
   }
   const double dfac =
-      dop <= 1 ? 1.0 : std::max(0.75, 1.0 / (1.0 + 0.08 * ToD(dop - 1)));
-  return 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac);
+      dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.45));
+  const cost_model::PlanCost scan_cost{
+      .startup = 16.0,
+      .total = 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac),
+      .seq_io = ToD(access_rows) * wscale * pfac * tfac * dfac,
+  };
+  return scan_cost.total;
 }
 
 bool JoinCardinalityDebug() {
@@ -531,7 +538,7 @@ void ApplyLimitHint(const Plan& plan, const PP& req, const RC& ctx, double sel,
   if (plan->IsOrderedBy(q.order_expressions_, q.order_ascending_,
                         q.order_nulls_first_) &&
       c::SatisfiesOrderingCollation(plan, req) && !plan->OrderIsMeasured()) {
-    *cost = std::min(*cost, rows / std::max(fsel, 0.01));
+    *cost = std::min(*cost, rows / std::max(fsel, 1e-6));
     *est_rows = std::min(*est_rows, rows);
   }
 }
@@ -927,6 +934,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         double cost = ToD(st.Rows()) *
                       (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
         if (cov && !ks.empty()) {
+          // Calibrated LSM distinct-key navigation cost for unfiltered full
+          // IndexOnlyScan (selective range scans do not enter this branch).
           cost += 4.0 * st.EstimateDistinctRows({ks.begin(), ks.end()});
         }
         push(fin(std::move(p), false), cost, ToD(st.Rows()) * fsel);
@@ -1212,9 +1221,7 @@ double SoundL2Upper(const ColumnStats& col, double l1, const LpShape& sh,
 }
 
 bool EnvFlagEnabled(const char* name) noexcept {
-  const char* raw = platform::GetEnv(name);
-  return raw != nullptr && raw[0] != '\0' && std::string_view(raw) != "0" &&
-         std::string_view(raw) != "false";
+  return platform::EnvTruthy(name);
 }
 
 double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
@@ -1283,10 +1290,15 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       const double lil = SoundLinfUpper(*l, l1l, ls, lsc);
       const double l2l = SoundL2Upper(*l, l1l, ls, lsc);
       const double l2r = SoundL2Upper(*r, l1r, rs, rsc);
+      const std::array<stats::JoinKeyNorms, 2> norms = {
+          stats::JoinKeyNorms{l1l, l2l, lil, true},
+          stats::JoinKeyNorms{l1r, l2r, lir, true},
+      };
       double kb = l1l * l1r;
-      kb = lir > 0.0 ? std::min(kb, l1l * lir) : kb;
-      kb = lil > 0.0 ? std::min(kb, lil * l1r) : kb;
-      kb = (l2l > 0.0 && l2r > 0.0) ? std::min(kb, l2l * l2r) : kb;
+      if (auto bound = stats::ComputeExactLpUpperBound(norms);
+          bound.has_value()) {
+        kb = std::min(kb, *bound);
+      }
       lp = std::min(lp, kb + np);
     }
     est = std::min(est, lp);
@@ -2028,7 +2040,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
 
   Alts out;
   if (cross) {
-    auto pp = make_shared<ProductPlan>(left.plan, right.plan);
+    auto pp = (kind == JK::kInner)
+                  ? make_shared<ProductPlan>(left.plan, right.plan)
+                  : make_shared<ProductPlan>(left.plan, Cols{}, right.plan,
+                                             Cols{}, HashJoinMode::kInMemory,
+                                             kind, std::nullopt);
     Plan p = pp;
     if (pred) {
       pp->SetJoinNotes({}, pred);
@@ -2103,7 +2119,18 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
             return false;
           }
           pp->PreferDynamicFilter(build_l);
-          cost = std::max(0.0, cost + delta);
+          double flip_delta = 0.0;
+          if (build_l != bl) {
+            // Recompute build-side memory & spill penalty when DF flips build.
+            const c::MemoryBudget new_b = c::EffectiveMemoryBudget(
+                ctx, bp->GetSchema(), size_t{256} << 20, 64);
+            const double new_spill = c::EstimateMemorySpillCost(
+                c::OperatorCostKind::kHashJoin, b_r, new_b);
+            const double old_spill = c::EstimateMemorySpillCost(
+                c::OperatorCostKind::kHashJoin, br, budget);
+            flip_delta = ((b_r - br) * 0.5) + (new_spill - old_spill);
+          }
+          cost = std::max(0.0, cost + delta + flip_delta);
           return true;
         };
         const bool r_ann =
@@ -2145,6 +2172,26 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                   << rd.str() << "]";
       }
       out.push_back(MkAlt(std::move(p), cost, est));
+      // Phase 4A: RightSemi / RightAnti (build_left=true) candidate when left
+      // is much smaller than right and semi-reduction is not already active.
+      const bool semi_red_active =
+          (kind == JK::kSemi || kind == JK::kAnti ||
+           kind == JK::kNullAwareAnti) &&
+          !any_ns &&
+          SemiReductionProfitable(left.plan, eq.lcols, right.plan, eq.rcols);
+      if ((kind == JK::kSemi || kind == JK::kAnti) && !any_ns &&
+          !semi_red_active && lr * 4.0 < rr && rr >= 256.0 &&
+          mode == HashJoinMode::kHybrid) {
+        auto rpp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
+                                            mode, kind, equi_rows);
+        rpp->PreferBuildLeft();
+        rpp->SetJoinNotes(eq.null_safe, residual);
+        c::MemoryBudget lbudget;
+        double lspill = c::EstimateMemorySpillCost(
+            c::OperatorCostKind::kHashJoin, lr, lbudget);
+        const double lcost = rr + lr * 1.5 + lspill;
+        out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
+      }
     }
   }
   if (index && !any_ns && IsDirectBaseScanGroup(memo, rgrp, true)) {
@@ -3195,8 +3242,12 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     if (!oexprs.empty() &&
         (!c::SatisfiesOrderingCollation(p, a.req) ||
          !p->IsOrderedBy(oexprs, asc, a.req.sort_nulls_first))) {
+      const c::MemoryBudget smem =
+          c::EffectiveMemoryBudget(a.ctx, p->GetSchema(), size_t{64} << 20, 64);
       p = MakeSortPlan(std::move(p), okeys, ch.estimated_rows);
-      merge_sort_cost += SortCmpCost(ch.estimated_rows) + ch.estimated_rows;
+      merge_sort_cost += SortCmpCost(ch.estimated_rows) + ch.estimated_rows +
+                         c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
+                                                    ch.estimated_rows, smem);
       any_child_sorted = true;
     }
     plans.push_back(std::move(p));
@@ -3206,7 +3257,13 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   using SO = SetOperationKind;
   const bool is_u = op == SO::kUnionAll || op == SO::kUnion;
   const bool is_i = op == SO::kIntersect || op == SO::kIntersectAll;
-  const double op_cost = in_rows;
+  double op_cost = in_rows;
+  if (op != SO::kUnionAll) {
+    const c::MemoryBudget hmem = c::EffectiveMemoryBudget(
+        a.ctx, a.ch.front().plan->GetSchema(), size_t{64} << 20, 64);
+    op_cost += c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
+                                          in_rows, hmem);
+  }
   const double out_rows =
       is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
   Alts alts;
@@ -3537,7 +3594,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
              {"except_all", LO::kExceptAll, SO::kExceptAll},
          })) {
       add(
-          name, Pat::Op(lo, {d::Any(), d::Any()}),
+          name, Pat::Op(lo, {}),
           [lo, so](const RA& a) {
             return a.le.operation == lo ? ImplSetOp(so, a) : Alts{};
           },
@@ -3654,7 +3711,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     bnl("batch_nested_loop", d::Join(), std::nullopt, true);
     bnl("batch_nested_loop_semi", d::SemiJoin(), JK::kSemi, false);
-    bnl("batch_nested_loop_anti", d::AntiJoin(), JK::kAnti, false);
+    addj("batch_nested_loop_anti", d::AntiJoin(), [](const RA& a) -> Alts {
+      if (a.le.operation != LO::kAntiJoin ||
+          a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti) ||
+          !a.le.predicate || !*a.le.predicate) {
+        return {};
+      }
+      return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], JK::kAnti,
+                                false);
+    });
     addj("batch_nested_loop_outer", d::OuterJoin(), [](const RA& a) -> Alts {
       const auto jt = a.le.join_type;
       if (a.le.operation != LO::kOuterJoin || (jt != 1 && jt != 2) ||

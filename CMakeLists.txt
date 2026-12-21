@@ -664,7 +664,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/function_eval.cpp
         executor/detail/aggregate_accumulator.cpp
         executor/detail/scan_filter.cpp
-        executor/detail/planning_heuristics.cpp
         executor/detail/explain_format.cpp
         executor/detail/work_table_index.cpp
         executor/detail/ooc/chunk_codec.cpp
@@ -1394,7 +1393,6 @@ add_simple_test(executor/window_coeval_test.cpp)
 add_simple_test(executor/detail/flat_int_key_map_test.cpp)
 add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
-add_simple_test(executor/detail/planning_heuristics_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
 add_simple_test(expression/json_text_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)

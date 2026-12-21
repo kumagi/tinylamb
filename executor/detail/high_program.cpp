@@ -893,16 +893,23 @@ std::optional<HighRepeat> LambOp::Repeat() const {
 bool LambOp::HasHashBuild() const {
   const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
-         Join()->kind != JoinKind::kSingle && Join()->kind != JoinKind::kMark &&
+         ((Join()->kind != JoinKind::kSingle &&
+           Join()->kind != JoinKind::kMark) ||
+          !join->build_left) &&
          !inputs[0].keys.empty();
 }
 
 bool LambOp::HasProbeFilter() const {
-  return HasHashBuild() && Join()->dynamic_filter &&
-         Join()->kind == JoinKind::kInner &&
-         inputs[0].keys.size() == inputs[1].keys.size() &&
-         std::ranges::none_of(Join()->null_safe,
-                              [](bool safe) { return safe; });
+  if (!HasHashBuild() || !Join()->dynamic_filter ||
+      inputs[0].keys.size() != inputs[1].keys.size() ||
+      std::ranges::any_of(Join()->null_safe, [](bool safe) { return safe; })) {
+    return false;
+  }
+  const JoinKind k = Join()->kind;
+  const bool build_left = Join()->build_left;
+  return k == JoinKind::kInner || (k == JoinKind::kSemi && !build_left) ||
+         (k == JoinKind::kLeftOuter && build_left) ||
+         (k == JoinKind::kRightOuter && !build_left);
 }
 
 StatusOr<LambOp> MakePublishedInput(
@@ -1799,7 +1806,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
     if (auto* window = n.Window()) {
       if (window->ranking_limit &&
           !HighRankingLimit::Supports(window->spec->outputs,
-                                      window->ranking_limit->slot))
+                                      window->ranking_limit->slot,
+                                      window->ranking_limit->limit))
         return invalid("unsupported window ranking limit");
       if (window->partition_ordered &&
           !CoversPartition(n, code[n.inputs.front().producer]))
@@ -3275,13 +3283,13 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       auto slot = trace(
           ResolveColumnExprOffset(input, flipped ? bin.Right() : bin.Left()));
       const auto width = nodes_[target.inputs[0].producer].schema.ColumnCount();
-      if (!slot || *slot < width ||
-          !HighRankingLimit::Supports(target.Window()->spec->outputs,
-                                      *slot - width))
-        continue;
       const auto bound = v.value.int_value;
       const auto cap =
           bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
+      if (!slot || *slot < width ||
+          !HighRankingLimit::Supports(target.Window()->spec->outputs,
+                                      *slot - width, cap))
+        continue;
       target.Window()->ranking_limit = HighRankingLimit{*slot - width, cap};
       continue;
     }

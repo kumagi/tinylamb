@@ -37,6 +37,7 @@
 #include "plan/empty_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/normalize/pass_manager.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
@@ -48,6 +49,7 @@
 #include "table/scan_options.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 
@@ -1982,12 +1984,7 @@ GroupId BuildSampleRoot(cascades::Memo& memo, const QueryData& q,
 }
 
 const ExpressionRuleSet& DefaultValueContextRules() {
-  static const ExpressionRuleSet rules = [] {
-    ExpressionRuleSet built = ExpressionRuleSet::Default();
-    built.Remove("inner_join_not_null_inference");
-    return built;
-  }();
-  return rules;
+  return ExpressionRuleSet::DefaultValueContext();
 }
 
 }  // namespace
@@ -2257,8 +2254,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     }
   }
   if (aggs.empty()) {
-    if (input == nullptr || rw_having || !rw_order.empty() ||
-        tail.limit_count != 0 || tail.limit_offset != 0 ||
+    if (input == nullptr || rw_having || !rw_order.empty() || tail.has_limit ||
+        tail.limit_count != 0 || tail.limit_offset != 0 || tail.distinct ||
         !rg::all_of(res_keys, IsCol)) {
       return Status::kNotImplemented;
     }
@@ -2418,6 +2415,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
     return Status::kNotImplemented;
   }
+  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
   return best->plan;
 }
 
@@ -2431,6 +2429,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       opts.operator_memory_budget_bytes > 0
           ? opts.operator_memory_budget_bytes
           : cascades::DefaultPlannerOperatorMemoryBudgetBytes();
+  rctx.cardinality_oracle = opts.cardinality_oracle;
+  rctx.ce_feedback = opts.ce_feedback;
 
   std::set<Str> rel_ids;
   Schema in_sc, lifted_sc;
@@ -2452,6 +2452,25 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
+    if (st->Rows() == 0) {
+      if (const auto tlcs = tbl->GetBackingTlcsStore();
+          tlcs != nullptr && tlcs->TotalRows() >= 64 &&
+          tlcs->LayoutGeneration() == tbl->LayoutGeneration() &&
+          !tlcs->SerializedColumnStats().empty()) {
+        if (auto decoded = DecodeTlcsColumnStats(
+                tlcs->SerializedColumnStats(), tbl->GetSchema().ColumnCount());
+            decoded.has_value()) {
+          auto live = std::make_shared<TableStatistics>(tbl->GetSchema());
+          live->Assign(tlcs->TotalRows(), std::move(*decoded),
+                       tbl->LayoutGeneration());
+          st = std::move(live);
+        }
+      }
+    }
+    rctx.layout_generation_hash ^=
+        std::hash<uint64_t>{}(tbl->LayoutGeneration()) + 0x9e3779b97f4a7c15ULL +
+        (rctx.layout_generation_hash << 6U) +
+        (rctx.layout_generation_hash >> 2U);
     in_sc = in_sc + BuildRelSchema(tbl->GetSchema(), rel, true, &input_query);
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));
@@ -2474,41 +2493,69 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   val_rw.set_schema(&in_sc);
 
   Opt<QueryData> norm_q;
-  Exprs new_ord;
-  std::vector<bool> new_asc;
-  std::vector<Opt<bool>> new_nf;
-  bool changed = false, stripped = false;
-  for (size_t i = 0; i < input_query.order_expressions_.size(); ++i) {
-    Expr e = input_query.order_expressions_[i];
-    if (e && !rd::TreeContainsWindowCall(e)) {
-      ASSIGN_OR_RETURN(Expr, rw, (val_rw.TryRewrite(e)));
-      if (!rw) {
+  {
+    QueryData working = input_query;
+    bool mutated = false;
+    normalize::PassManager<QueryData> pm;
+    pm.AddPass("order_by_normalize", [&](QueryData& qd) -> StatusOr<size_t> {
+      Exprs new_ord;
+      std::vector<bool> new_asc;
+      std::vector<Opt<bool>> new_nf;
+      size_t rewrites = 0;
+      bool stripped = false;
+      for (size_t i = 0; i < qd.order_expressions_.size(); ++i) {
+        Expr e = qd.order_expressions_[i];
+        if (e && !rd::TreeContainsWindowCall(e)) {
+          ASSIGN_OR_RETURN(Expr, rw, (val_rw.TryRewrite(e)));
+          if (!rw) {
+            return StatusError(StatusCode::kRuntimeError,
+                               "ORDER BY rewrite returned an empty expression");
+          }
+          if (rw->ToString() != e->ToString()) {
+            e = std::move(rw);
+            ++rewrites;
+          }
+        }
+        if (IsConst(e)) {
+          stripped = true;
+          ++rewrites;
+          continue;
+        }
+        new_ord.push_back(std::move(e));
+        if (i < qd.order_ascending_.size()) {
+          new_asc.push_back(qd.order_ascending_[i]);
+        }
+        if (i < qd.order_nulls_first_.size()) {
+          new_nf.push_back(qd.order_nulls_first_[i]);
+        }
+      }
+      if (rewrites > 0) {
+        qd.order_expressions_ = std::move(new_ord);
+        if (stripped) {
+          qd.order_ascending_ = std::move(new_asc);
+          qd.order_nulls_first_ = std::move(new_nf);
+        }
+        mutated = true;
+      }
+      return rewrites;
+    });
+    pm.SetVerifier([](const QueryData& qd) -> Status {
+      if (!qd.order_ascending_.empty() &&
+          qd.order_ascending_.size() > qd.order_expressions_.size()) {
         return StatusError(StatusCode::kRuntimeError,
-                           "ORDER BY rewrite returned an empty expression");
+                           "ORDER BY direction vector exceeds expressions");
       }
-      if (rw->ToString() != e->ToString()) {
-        e = std::move(rw);
-        changed = true;
+      if (!qd.order_nulls_first_.empty() &&
+          qd.order_nulls_first_.size() > qd.order_expressions_.size()) {
+        return StatusError(StatusCode::kRuntimeError,
+                           "ORDER BY nulls-first vector exceeds expressions");
       }
-    }
-    if (IsConst(e)) {
-      stripped = true;
-      continue;
-    }
-    new_ord.push_back(std::move(e));
-    if (i < input_query.order_ascending_.size()) {
-      new_asc.push_back(input_query.order_ascending_[i]);
-    }
-    if (i < input_query.order_nulls_first_.size()) {
-      new_nf.push_back(input_query.order_nulls_first_[i]);
-    }
-  }
-  if (changed || stripped) {
-    norm_q = input_query;
-    norm_q->order_expressions_ = std::move(new_ord);
-    if (stripped) {
-      norm_q->order_ascending_ = std::move(new_asc);
-      norm_q->order_nulls_first_ = std::move(new_nf);
+      return Status::kSuccess;
+    });
+    auto pass_stats = pm.Run(working, /*max_rounds=*/2);
+    RETURN_IF_FAIL(pass_stats.GetStatus());
+    if (mutated) {
+      norm_q = std::move(working);
     }
   }
   const QueryData& q = norm_q ? *norm_q : input_query;
@@ -2647,7 +2694,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
 
   Nameds proj_items = RewriteNotNullCounts(exp_sel, rctx.tables);
-  bool hid_semi = false, hid_ord = false;
+  bool hid_ord = false;
   const bool valid_ord =
       !q.order_expressions_.empty() &&
       q.order_expressions_.size() == q.order_ascending_.size();
@@ -2800,8 +2847,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         need_root_sel = true;
         continue;
       }
-      need_root_sel =
-          need_root_sel || rels.size() == 1 || TouchesAny(rels, opaque);
+      need_root_sel = need_root_sel || TouchesAny(rels, opaque);
       conjs.push_back({c, {rels.begin(), rels.end()}});
     }
     for (const CrossEq& eq :
@@ -3202,7 +3248,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     if (has_agg && q.having_) {
       wrap("having", {.operation = Op::kSelection, .predicate = q.having_});
     }
-    if (q.distinct_ && !hid_semi) {
+    if (q.distinct_) {
       wrap("distinct", {.operation = Op::kDistinct});
     }
     if (valid_ord) {
@@ -3227,39 +3273,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       wrap("limit", {.operation = Op::kLimit,
                      .limit_count = q.limit_count_,
                      .limit_offset = q.limit_offset_});
-    }
-  }
-
-  if (q.join_tree_ != nullptr) {
-    std::vector<cascades::ConflictRule> conflicts;
-    auto collect_conflicts =
-        [&](auto& self, const QueryData::JoinTreeNode& node) -> uint64_t {
-      if (node.left == nullptr && node.right == nullptr) {
-        return node.from_index < q.from_.size()
-                   ? memo.RelationMask({q.from_[node.from_index]})
-                   : uint64_t{0};
-      }
-      const uint64_t lm = node.left ? self(self, *node.left) : 0;
-      const uint64_t rm = node.right ? self(self, *node.right) : 0;
-      if (lm != 0 && rm != 0) {
-        // TES/SES conflict rules for non-inner joins:
-        // LEFT OUTER (0): right side depends on left side.
-        // RIGHT OUTER (1): left side depends on right side.
-        // FULL OUTER (2): both sides mutually depend on each other.
-        if (node.join_kind == 0) {
-          conflicts.push_back(cascades::ConflictRule{.from = rm, .to = lm});
-        } else if (node.join_kind == 1) {
-          conflicts.push_back(cascades::ConflictRule{.from = lm, .to = rm});
-        } else if (node.join_kind == 2) {
-          conflicts.push_back(cascades::ConflictRule{.from = rm, .to = lm});
-          conflicts.push_back(cascades::ConflictRule{.from = lm, .to = rm});
-        }
-      }
-      return lm | rm;
-    };
-    (void)collect_conflicts(collect_conflicts, *q.join_tree_);
-    if (!conflicts.empty()) {
-      memo.SetConflictRules(std::move(conflicts));
     }
   }
 
@@ -3298,7 +3311,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                            : q.limit_offset_ + q.limit_count_;
   }
 
-  if (has_agg && q.grouping_keys_.empty() && !q.distinct_ &&
+  if (has_agg && q.grouping_keys_.empty() && !q.having_ && !q.distinct_ &&
       q.limit_count_ == 0 && q.limit_offset_ == 0 && q.samples_.empty() &&
       decorrs.empty() && opts.disabled_implementation_rules.empty() &&
       opts.extra_implementation_rules.empty()) {

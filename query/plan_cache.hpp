@@ -902,7 +902,7 @@ namespace plan_cache_detail {
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 11> kToggles = {{
+  static constexpr std::array<Entry, 15> kToggles = {{
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
       {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
       {"TINYLAMB_DISABLE_OUTER_OR_BRANCHES", 11, M::kStarts1},
@@ -911,9 +911,13 @@ namespace plan_cache_detail {
       {"TINYLAMB_DISABLE_WINDOW_HALO", 22, M::kOn},
       {"TINYLAMB_FUSE_SIBLING_AGG", 26, M::kEq0},
       {"TINYLAMB_DISABLE_LPBOUND", 30, M::kTruthy},
-      {"TINYLAMB_SCALAR_FN_CASCADES", 32, M::kEq1},
-      {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kOn},
-      {"TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", 35, M::kTruthy},
+      {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kTruthy},
+      {"TINYLAMB_DISABLE_PARALLEL_SCAN", 38, M::kTruthy},
+      {"TINYLAMB_DISABLE_RPT", 39, M::kTruthy},
+      {"TINYLAMB_DISABLE_RPT_BACKWARD", 40, M::kTruthy},
+      {"TINYLAMB_DISABLE_RPT_DYNAMIC", 41, M::kTruthy},
+      {"TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN", 42, M::kTruthy},
+      {"TINYLAMB_DISABLE_WORKER_SCAN_FILTER", 43, M::kTruthy},
   }};
   for (const Entry& e : kToggles) {
     bool hit = false;
@@ -976,6 +980,27 @@ struct CachedPlanOptToggleBits {
     const std::string& fingerprint, uint64_t opt_bits) {
   return opt_bits == 0 ? fingerprint
                        : fingerprint + "\x1fopt:" + std::to_string(opt_bits);
+}
+
+// Phase 7A: Parameter-Sensitive Plan (PSP) selectivity bucket (4 log-scale
+// tiers) so skewed parameter values (e.g. 0.01% vs 50% selectivity) can
+// maintain distinct compiled plans without thrashing the plan cache.
+[[nodiscard]] inline uint8_t PspSelectivityBucket(double selectivity) noexcept {
+  if (!std::isfinite(selectivity) || selectivity < 0.001) {
+    return 0;
+  }
+  if (selectivity < 0.01) {
+    return 1;
+  }
+  if (selectivity < 0.1) {
+    return 2;
+  }
+  return 3;
+}
+
+[[nodiscard]] inline std::string PlanCacheKeyWithPspBucket(
+    const std::string& fingerprint, uint8_t psp_bucket) {
+  return fingerprint + "\x1fpsp:" + std::to_string(psp_bucket);
 }
 
 [[nodiscard]] inline std::string PlanCacheKeyWithSettings(

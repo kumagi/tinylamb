@@ -325,9 +325,15 @@ bool IsProvenOneToOneJoinSide(const Memo& m, GId pid, GId oid, const Str& prel,
   }
   Str o_phys_table;
   for (const LE& ocand : og.expressions) {
-    if (ocand.operation == Op::kScan && !ocand.table.empty()) {
-      o_phys_table = ocand.table;
-      break;
+    if (ocand.operation == Op::kScan) {
+      if (!ocand.output_schema.Name().empty()) {
+        o_phys_table = ocand.output_schema.Name();
+        break;
+      }
+      if (!ocand.table.empty()) {
+        o_phys_table = ocand.table;
+        break;
+      }
     }
   }
   if (o_phys_table.empty()) {

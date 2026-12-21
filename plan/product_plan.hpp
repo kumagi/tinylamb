@@ -123,6 +123,7 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] bool BuildLeft() const noexcept;
   void PreferSemiReduction() { semi_reduction_ = true; }
   [[nodiscard]] bool PrefersSemiReduction() const { return semi_reduction_; }
+  void PreferBuildLeft() noexcept { prefer_build_left_ = true; }
   [[nodiscard]] const std::optional<LookupSeek>& Lookup() const {
     return lookup_seek_;
   }
@@ -156,6 +157,7 @@ class ProductPlan final : public PlanBase {
   bool dynamic_filter_{false};
   bool dynamic_filter_build_left_{false};
   bool semi_reduction_{false};
+  bool prefer_build_left_{false};
   std::optional<LookupSeek> lookup_seek_;
   Schema output_schema_;
   TableStatistics stats_;

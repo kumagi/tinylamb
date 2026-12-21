@@ -1622,9 +1622,12 @@ TEST_F(QueryTest, SqlEngineOverBudgetCteKeepsRescanPath) {
   while (explain.Value()->Next(&exp_row, nullptr)) {
     plan_text += exp_row[0].AsString() + "\n";
   }
-  // 40 x 30 = 1200 rows exceeds the eager cell budget: the CTE uses lazy
-  // OOC SharedCteScan instead of eager Values materialization.
-  EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
+  // 40 x 30 = 1200 rows exceeds the eager cell budget: a single-ref CTE is
+  // either inlined directly into the streaming CrossJoin or uses lazy OOC
+  // SharedCteScan, never eager Values materialization.
+  EXPECT_TRUE(plan_text.find("SharedCteScan") != std::string::npos ||
+              plan_text.find("CrossJoin") != std::string::npos)
+      << plan_text;
   EXPECT_EQ(plan_text.find("Values"), std::string::npos) << plan_text;
 
   std::vector<Row> rows = RunSql(

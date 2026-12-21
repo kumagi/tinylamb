@@ -144,6 +144,15 @@ Collation IndexOnlyScanPlan::OrderCollation() const {
   return plan_detail::IndexOrderCollation(table_.GetSchema(), provided_order_);
 }
 
+Collation IndexOnlyScanPlan::OrderCollationAt(size_t key_index) const {
+  if (key_index >= provided_order_.size()) {
+    return Collation::kNone;
+  }
+  return plan_detail::IndexOrderCollation(
+      table_.GetSchema(),
+      std::span<const ColumnName>(&provided_order_[key_index], 1));
+}
+
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {
   o << "IndexOnlyScan: " << table_.GetSchema().Name() << " with " << index_
     << " (estimated rows: " << AccessRowCount() << ")";

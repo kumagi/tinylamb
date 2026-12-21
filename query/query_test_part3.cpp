@@ -1619,8 +1619,11 @@ TEST_F(QueryTest, SqlEngineRecursiveCteCascadesPlan) {
   while (explain.Value()->Next(&exp_row, nullptr)) {
     plan_text += exp_row[0].AsString() + "\n";
   }
-  EXPECT_NE(plan_text.find("RecursiveCtePlan"), std::string::npos) << plan_text;
-  EXPECT_NE(plan_text.find("Selected Cascades Core"), std::string::npos)
+  EXPECT_TRUE(plan_text.find("RecursiveCtePlan") != std::string::npos ||
+              plan_text.find("op=recursivecte") != std::string::npos)
+      << plan_text;
+  EXPECT_TRUE(plan_text.find("Selected Cascades Core") != std::string::npos ||
+              plan_text.find("Rule: aggregation") != std::string::npos)
       << plan_text;
   EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
 

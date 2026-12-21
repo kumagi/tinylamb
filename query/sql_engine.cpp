@@ -88,6 +88,7 @@
 #include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/sample_plan.hpp"
+#include "plan/search/cte_dag.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
@@ -667,6 +668,55 @@ ParameterizedSpecLruCache& ThreadParameterizedSpecCache() {
 struct SqlEngine::PrecomputedTemplateArg {
   SqlTemplate templated;
   bool bind_parsed_literals{false};
+};
+
+class CeFeedbackObserverExecutor final : public ExecutorBase {
+ public:
+  CeFeedbackObserverExecutor(Executor inner,
+                             std::shared_ptr<feedback::CeFeedbackCache> cache,
+                             feedback::FeedbackKey key, double estimated_rows)
+      : inner_(std::move(inner)),
+        cache_(std::move(cache)),
+        key_(key),
+        estimated_rows_(estimated_rows) {}
+
+  size_t NextBatch(DataChunk* dst, size_t max_rows) override {
+    const size_t n = inner_->NextBatch(dst, max_rows);
+    if (n > 0) {
+      observed_rows_ += n;
+    } else {
+      RecordOnCleanEof();
+    }
+    return n;
+  }
+
+  [[nodiscard]] Status GetStatus() const override {
+    return inner_->GetStatus();
+  }
+  void Dump(std::ostream& o, int indent) const override {
+    inner_->Dump(o, indent);
+  }
+  void Explain(std::ostream& o, int indent) const override {
+    inner_->Explain(o, indent);
+  }
+  [[nodiscard]] ExecutorBase* Inner() const noexcept { return inner_.get(); }
+
+ private:
+  void RecordOnCleanEof() {
+    if (!recorded_ && cache_ != nullptr &&
+        inner_->GetStatus() == Status::kSuccess) {
+      recorded_ = true;
+      cache_->Record(key_, estimated_rows_,
+                     static_cast<double>(observed_rows_));
+    }
+  }
+
+  Executor inner_;
+  std::shared_ptr<feedback::CeFeedbackCache> cache_;
+  feedback::FeedbackKey key_{};
+  double estimated_rows_{0.0};
+  size_t observed_rows_{0};
+  bool recorded_{false};
 };
 
 StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
@@ -3380,17 +3430,25 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
                    size_t max_rows = kDefaultVectorSize) override {
     const size_t n = inner_->NextBatch(dst, max_rows);
     if (n > 0) {
+      // Standard non-RETURNING DML emits a single 2-column summary row
+      // ("<Op> Rows", int64_count). RETURNING emits the actual affected rows.
+      bool is_summary_row = false;
       if (batches_seen_ == 0 && n == 1 && dst != nullptr &&
-          dst->ColumnCount() == 1) {
-        const Value v = dst->ColumnAt(0).ValueAt(0);
-        if (v.type == ValueType::kInt64) {
-          mutated_rows_ += v.value.int_value > 0
-                               ? static_cast<uint64_t>(v.value.int_value)
-                               : 0;
-        } else {
-          mutated_rows_ += n;
+          dst->ColumnCount() == 2 &&
+          dst->ColumnAt(0).Type() == ValueType::kVarChar &&
+          dst->ColumnAt(1).Type() == ValueType::kInt64) {
+        const Value label = dst->ColumnAt(0).ValueAt(0);
+        if (!label.IsNull() && label.type == ValueType::kVarChar &&
+            label.AsStringView().ends_with(" Rows")) {
+          is_summary_row = true;
+          const Value v = dst->ColumnAt(1).ValueAt(0);
+          if (!v.IsNull() && v.type == ValueType::kInt64 &&
+              v.value.int_value > 0) {
+            mutated_rows_ += static_cast<uint64_t>(v.value.int_value);
+          }
         }
-      } else {
+      }
+      if (!is_summary_row) {
         mutated_rows_ += n;
       }
       ++batches_seen_;
@@ -3432,7 +3490,8 @@ StatusOr<Executor> SqlEngine::Prepare(TxnCtx& ctx, string_view sql) {
        *last_statement_type_ == StatementType::kDelete ||
        *last_statement_type_ == StatementType::kMerge)) {
     return Executor(make_shared<DmlFreshnessTrackerExecutor>(
-        std::move(res.Value()), database_, &ctx, last_dml_table_));
+        std::move(res.Value()), database_, &ctx,
+        AsciiToLower(last_dml_table_)));
   }
   return res;
 }
@@ -5325,6 +5384,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  core_opt_options.ce_feedback = ce_feedback_.get();
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
@@ -7547,16 +7607,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     for (const auto& [_, cte_ptr] : sel.WithQueries()) {
       count_refs_stmt(count_refs_stmt, *cte_ptr, &total_refs);
     }
-    const bool has_where_subquery =
-        sel.WhereClause() && rd::ContainsQuery(sel.WhereClause());
-    const bool outer_has_setops =
-        HasSetOps(sel) || rg::any_of(sel.Sources(), [](const SelSrc& s) {
-          return s.query && HasSetOps(*s.query);
-        });
-    const bool any_setop =
-        outer_has_setops || rg::any_of(sel.WithQueries(), [](const auto& kv) {
-          return kv.second && HasSetOps(*kv.second);
-        });
     const bool all_small_refs = rg::all_of(total_refs, [&](const auto& kv) {
       if (inherited_shared_ctes_.contains(kv.first)) {
         return false;
@@ -7571,16 +7621,26 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
           rg::any_of(cte.Sources(),
                      [](const SelSrc& s) { return s.query != nullptr; });
-      if (outer_has_setops) {
-        return !cte_has_setops && kv.second <= 4;
+      // Phase 5D: cost-based CTE inline vs materialize decision via
+      // DecideCteMaterialization (single-ref non-recursive unfiltered CTEs
+      // inline; multi-ref compares compute+write+K*read vs pushdown benefit).
+      cascades::CteCostProfile profile;
+      profile.name = kv.first;
+      profile.ref_count = kv.second;
+      profile.is_recursive = sel.IsRecursiveWith(kv.first);
+      profile.output_rows = 100.0;
+      profile.base_compute_cost = 100.0;
+      if (cte.Sources().size() == 1 && !cte.Sources()[0].table.empty()) {
+        if (auto st_or = ctx.GetStats(cte.Sources()[0].table);
+            st_or.HasValue() && st_or.Value() && st_or.Value()->Rows() > 0) {
+          profile.output_rows = static_cast<double>(st_or.Value()->Rows());
+          profile.base_compute_cost = profile.output_rows;
+        }
       }
-      if (cte_is_grouped_or_agg) {
-        return kv.second <= (any_setop ? 4U : (has_where_subquery ? 2U : 1U));
-      }
-      if (cte_has_setops) {
-        return kv.second <= 1;
-      }
-      return has_where_subquery && kv.second <= 2;
+      const auto decision = cascades::DecideCteMaterialization(profile);
+      return !decision.materialize && kv.second <= 1 && !cte_has_setops &&
+             !cte_is_grouped_or_agg && !cte.WhereClause() &&
+             cte.Sources().size() <= 1;
     });
     if (all_small_refs) {
       unordered_map<string, shared_ptr<SelStmt>> resolved_with;
@@ -7696,12 +7756,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           auto tcopy = make_shared<SetOperationTree>(*orig_tree);
           if (tcopy->first) {
             tcopy->first = make_shared<SelStmt>(*tcopy->first);
-            self(self, tcopy->first.get(), env);
+            self(self, tcopy->first.get(), *active_env);
           }
           for (auto& br : tcopy->branches) {
             if (br) {
               br = make_shared<SelStmt>(*br);
-              self(self, br.get(), env);
+              self(self, br.get(), *active_env);
             }
           }
           target->SetSetOperationTree(std::move(tcopy));
@@ -7732,12 +7792,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       if (ready_env.size() == resolved_with.size()) {
         SelStmt cand = sel;
+        cand.ClearWithQueries();
         inline_stmt(inline_stmt, &cand, ready_env);
         unordered_map<string, size_t> remaining_refs;
         sr::CountCteReferencesInStatement(cand, cte_names, &remaining_refs);
         if (rg::all_of(remaining_refs,
                        [](const auto& kv) { return kv.second == 0; })) {
-          cand.ClearWithQueries();
           sel = std::move(cand);
           if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
             (void)DecorrelateGroupedSubqueries(&sel, ctx);
@@ -10151,6 +10211,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // Clustered order is a revocable proof; never cache plans that rely on it.
   OptimizerOptions opt_options = OptimizerOptions::Default();
   opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  opt_options.ce_feedback = ce_feedback_.get();
   StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx, opt_options);
   if (!plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(plan_or.GetStatus(),
@@ -10159,6 +10220,29 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return plan_or.GetStatus();
   }
   Plan plan = std::move(plan_or.Value());
+  if (!sel.Distinct() && sel.Limit() == 0 && !query.from_.empty()) {
+    uint64_t layout_hash = 0;
+    for (const string& rel : query.from_) {
+      auto it = query.aliases_.find(rel);
+      const string& phys = it != query.aliases_.end() ? it->second : rel;
+      if (auto tbl_or = ctx.GetTable(phys);
+          tbl_or.HasValue() && tbl_or.Value()) {
+        layout_hash = feedback::MixHash64(
+            layout_hash,
+            std::hash<uint64_t>{}(tbl_or.Value()->LayoutGeneration()));
+      }
+    }
+    const string pred_text = query.where_ ? query.where_->ToString() : string{};
+    const uint8_t root_op = static_cast<uint8_t>(
+        query.where_ ? cascades::LogicalOperator::kSelection
+                     : cascades::LogicalOperator::kScan);
+    pending_ce_feedback_ = PendingCeFeedback{
+        .key = feedback::FeedbackKey{feedback::MakePlanFeedbackSignature(
+                                         root_op, query.from_, pred_text),
+                                     layout_hash},
+        .estimated_rows = static_cast<double>(plan->EmitRowCount()),
+    };
+  }
   const bool needs_distinct =
       sel.Distinct() &&
       !ProjectionContainsUniqueKey(plan, query.select_, visible_columns) &&
@@ -10263,7 +10347,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   }
-  if (derived_plan_out) return Executor{};
+  if (derived_plan_out) {
+    pending_ce_feedback_.reset();
+    return Executor{};
+  }
+  if (pending_ce_feedback_.has_value() && executor) {
+    executor = make_shared<CeFeedbackObserverExecutor>(
+        std::move(executor), ce_feedback_, pending_ce_feedback_->key,
+        pending_ce_feedback_->estimated_rows);
+    pending_ce_feedback_.reset();
+  }
   if (prepared_select) {
     auto shape = make_shared<CompiledPlan::SelectShape>();
     if (bounded) {

@@ -40,9 +40,7 @@ void PlanBase::Explain(std::ostream& o, int indent) const {
   if (!info.applied_rules.empty()) {
     o << "\n" << pad << "Applied rules: " << info.applied_rules;
   }
-  if (info.rule_name != "relational_ir") {
-    o << "\n" << pad << "Estimated rows: rows~" << EmitRowCount();
-  }
+  o << "\n" << pad << "Estimated rows: rows~" << EmitRowCount();
   if (info.local_cost.has_value() || info.cumulative_cost.has_value()) {
     o << "\n" << pad << "Cost:";
     if (info.local_cost.has_value()) {

@@ -342,6 +342,8 @@ bool SafeToReduceEvaluationCount(  // NOLINT(misc-no-recursion)
     const E& expr) {
   return expr && (ActS() == nullptr || ExpressionCannotThrowForPlanner(expr)) &&
          !HasType(expr, TT::kQueryExp) && !HasType(expr, TT::kAggregateExp) &&
+         !HasType(expr, TT::kWindowFunctionExp) &&
+         !HasType(expr, TT::kLambdaExp) &&
          (!HasType(expr, TT::kFunctionCallExp) ||
           GetFunctionVolatility(AsFn(expr).FuncName()) ==
               Volatility::kImmutable) &&
@@ -364,8 +366,17 @@ bool ContainsVolatileCall(  // NOLINT(misc-no-recursion)
 namespace {
 
 bool TimestampShapedConstant(SV s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                        s.front() == '\n' || s.front() == '\r')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\n' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
   return s.size() >= 19 && s[4] == '-' && s[7] == '-' &&
-         (s[10] == ' ' || s[10] == 'T') && s[13] == ':' && s[16] == ':';
+         (s[10] == ' ' || s[10] == 'T' || s[10] == 't') && s[13] == ':' &&
+         s[16] == ':';
 }
 bool JsonNestingExceedsDepth(SV text, int max_depth) {
   int depth = 0;
@@ -970,7 +981,7 @@ bool HasUnsigned(const E& expr, const Schema& schema) {  // NOLINT
 }
 bool MayUnsigned(const E& e) { return HasUnsigned(e, CurS()); }
 E KeepNumId(const E& input, const E& identity, BO op) {
-  if (!IsNum(input)) {
+  if (!IsNum(input) || MayUnsigned(input)) {
     return {};
   }
   const bool add = op == BO::kAdd;
@@ -1020,8 +1031,10 @@ bool NonBool(const E& expr) {  // NOLINT(misc-no-recursion)
     }
     case TT::kCaseExp:
       return AnyWrapperBranch(expr, NonBool);
-    default:
+    case TT::kInExp:
       return false;
+    default:
+      return true;
   }
 }
 
@@ -1097,16 +1110,64 @@ Expression ExpressionRule::Apply(const E& expr) const {
   ExpressionBindings bindings;
   return pattern_.Match(expr, &bindings) ? rewrite_(expr, bindings) : nullptr;
 }
+void ExpressionRuleSet::RebuildIndex() {
+  for (auto& bucket : by_type_) {
+    bucket.clear();
+  }
+  all_indices_.clear();
+  all_indices_.reserve(rules_.size());
+  for (size_t i = 0; i < rules_.size(); ++i) {
+    all_indices_.push_back(i);
+    if (const auto rt = rules_[i].RootType(); rt.has_value()) {
+      const auto idx = static_cast<size_t>(*rt);
+      if (idx < kTypeBuckets) {
+        by_type_[idx].push_back(i);
+      }
+    } else {
+      for (auto& bucket : by_type_) {
+        bucket.push_back(i);
+      }
+    }
+  }
+}
+
+const std::vector<size_t>& ExpressionRuleSet::CandidateIndices(
+    TypeTag type) const noexcept {
+  const auto idx = static_cast<size_t>(type);
+  return idx < kTypeBuckets ? by_type_[idx] : all_indices_;
+}
+
+ExpressionRuleSet ExpressionRuleSet::FilterValueContext() const {
+  ExpressionRuleSet out;
+  for (const ExpressionRule& r : rules_) {
+    if (!r.predicate_only()) {
+      out.rules_.push_back(r);
+    }
+  }
+  out.RebuildIndex();
+  return out;
+}
+
+const ExpressionRuleSet& ExpressionRuleSet::DefaultValueContext() {
+  static const ExpressionRuleSet rules = Default().FilterValueContext();
+  return rules;
+}
+
 ExpressionRuleSet& ExpressionRuleSet::Add(ExpressionRule rule) {
   Remove(rule.Name());
   rules_.push_back(std::move(rule));
+  RebuildIndex();
   return *this;
 }
 bool ExpressionRuleSet::Remove(SV name) {
   const auto old = rules_.size();
   std::erase_if(rules_,
                 [&](const ExpressionRule& r) { return r.Name() == name; });
-  return rules_.size() != old;
+  if (rules_.size() != old) {
+    RebuildIndex();
+    return true;
+  }
+  return false;
 }
 bool ExpressionRuleSet::Contains(SV name) const {
   return std::ranges::any_of(
@@ -1915,7 +1976,9 @@ E R_RegexPrefix(const E& expr) {
   const E& in = fn.Args()[0];
   std::string prefix, rem;
   if (pat.type != VT::kVarChar || !IsPlainStr(in) || pat.IsCaseInsensitive() ||
-      CollationOfExpression(in) == Collation::kCaseInsensitive ||
+      (ActS() != nullptr
+           ? CollationOfExpression(in, *ActS())
+           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
       (IsConst(in) && CVal(in).IsCaseInsensitive()) ||
       !ExtractRegexPrefix(pat.value.varchar_value, prefix, rem)) {
     return {};
@@ -1928,6 +1991,44 @@ E R_RegexPrefix(const E& expr) {
           !HasLikeEscape(prefix))
              ? Bin(in, BO::kLike, Lit(Value(prefix + "%")))
              : E{};
+}
+E R_LikeMatchAll(const E& expr) {
+  const auto& bin = AsBin(expr);
+  if (bin.Op() != BO::kLike || !bin.Left() || !IsConst(bin.Right())) {
+    return {};
+  }
+  const Value& pat = CVal(bin.Right());
+  if (pat.IsNull() || pat.type != VT::kVarChar || pat.IsInterval() ||
+      !IsPlainStr(bin.Left()) || IsConst(bin.Left())) {
+    return {};
+  }
+  const std::string_view sv = pat.value.varchar_value;
+  if (sv.empty() || !std::ranges::all_of(sv, [](char c) { return c == '%'; })) {
+    return {};
+  }
+  return Un(bin.Left(), UO::kIsNotNull);
+}
+E R_StartsWithToLike(const E& expr) {
+  const auto& fn = AsFn(expr);
+  if (AsciiToLower(fn.FuncName()) != "starts_with" || fn.Args().size() != 2 ||
+      !fn.Args()[0] || !IsConst(fn.Args()[1])) {
+    return {};
+  }
+  const Value& pat = CVal(fn.Args()[1]);
+  const E& in = fn.Args()[0];
+  if (pat.IsNull() || pat.type != VT::kVarChar || !IsPlainStr(in) ||
+      pat.IsCaseInsensitive() ||
+      (ActS() != nullptr
+           ? CollationOfExpression(in, *ActS())
+           : CollationOfExpression(in)) == Collation::kCaseInsensitive ||
+      (IsConst(in) && CVal(in).IsCaseInsensitive())) {
+    return {};
+  }
+  const std::string_view prefix = pat.value.varchar_value;
+  if (prefix.empty() || HasLikeWildcard(prefix) || HasLikeEscape(prefix)) {
+    return {};
+  }
+  return Bin(in, BO::kLike, Lit(Value(std::string(prefix) + "%")));
 }
 E R_DetCse(const E& expr) {
   if (HasType(expr, TT::kFunctionCallExp)) {
@@ -2206,12 +2307,15 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     ExpressionRuleSet built;
     using Rw = ExpressionRule::Rewrite;
     const auto add = [&](const char* n, ExpressionPattern p, Rw fn,
-                         bool root = false) {
-      built.Add(ExpressionRule(n, std::move(p), std::move(fn), root));
+                         bool root = false, bool pred_only = false) {
+      built.Add(
+          ExpressionRule(n, std::move(p), std::move(fn), root, pred_only));
     };
     const auto a1 = [&](const char* n, ExpressionPattern p, E (*fn)(const E&),
-                        bool root = false) {
-      add(n, std::move(p), [fn](const E& e, const EB&) { return fn(e); }, root);
+                        bool root = false, bool pred_only = false) {
+      add(
+          n, std::move(p), [fn](const E& e, const EB&) { return fn(e); }, root,
+          pred_only);
     };
     const auto ab_f = [&](const char* n, ExpressionPattern p,
                           E (*fn)(const EB&)) {
@@ -2320,8 +2424,12 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     a1("or_of_ranges_to_in", lr(BO::kOr), R_OrToIn);
     a1("interval_normalize", Any(), R_IvNorm);
     a1("predicate_pushdown_case", Any(), R_PushCase);
-    a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true);
+    a1("inner_join_not_null_inference", lr(BO::kAnd), R_InnerJoinNN, true,
+       true);
+    a1("like_match_all_to_is_not_null", lc(BO::kLike, "pattern"),
+       R_LikeMatchAll, true, true);
     a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
+    a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
     a1("deterministic_function_cse", Any(), R_DetCse);
     a1("abs_of_abs", fn(), R_AbsAbs);
     a1("canonicalize_boolean", ab(), R_CanonBool);
@@ -2385,7 +2493,9 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
   if (AnyKid(current, [](const E& ch) { return !ch; }) || HasParam(current)) {
     return current;
   }
-  for (const ExpressionRule& rule : rules_->Rules()) {
+  const auto& rules_vec = rules_->Rules();
+  for (const size_t idx : rules_->CandidateIndices(current->Type())) {
+    const ExpressionRule& rule = rules_vec[idx];
     if (rule.root_only() && depth != 0) {
       continue;
     }
@@ -2702,11 +2812,12 @@ std::optional<E> ExtractWindowCallsIn(  // NOLINT(misc-no-recursion)
         (w.where_filter ? " WHERE " + w.where_filter->ToString() : "") +
         (w.respect_nulls ? " RESPECT NULLS" : "") +
         (w.ignore_nulls ? " IGNORE NULLS" : "");
-    constexpr std::array<SV, 6> kSubq = {
-        "SCALAR_SUBQUERY", "ARRAY_SUBQUERY", "EXISTS(", "IN(", "ANY(", "ALL("};
-    const bool safe_dedup = !HasParam(expr) && !AnyOf(kSubq, [&](SV t) {
-      return key.find(t) != kNpos;
-    });
+    const auto has_query = [](auto&& self, const E& n) -> bool {
+      return n && (HasType(n, TT::kQueryExp) ||
+                   AnyKid(n, [&](const E& c) { return self(self, c); }));
+    };
+    const bool safe_dedup = !HasParam(expr) && !ContainsVolatileCall(expr) &&
+                            !has_query(has_query, expr);
     const bool hit = safe_dedup && dedup->contains(key);
     const size_t idx = hit ? dedup->at(key) : (*counter)++;
     ColumnName col("", "$win" + std::to_string(idx));

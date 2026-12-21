@@ -9931,6 +9931,15 @@ TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
     auto changed = std::make_shared<HighJoin>(*join.Join());
     changed->kind = JoinKind::kLeftOuter;
     join.attrs = changed;
+    // Filtering the nullable probe side of LEFT OUTER is valid iff left builds.
+    EXPECT_EQ(join.HasProbeFilter(), left);
+    auto right_outer = std::make_shared<HighJoin>(*join.Join());
+    right_outer->kind = JoinKind::kRightOuter;
+    join.attrs = right_outer;
+    EXPECT_EQ(join.HasProbeFilter(), !left);
+    auto full_outer = std::make_shared<HighJoin>(*join.Join());
+    full_outer->kind = JoinKind::kFullOuter;
+    join.attrs = full_outer;
     EXPECT_FALSE(join.HasProbeFilter());
     EXPECT_TRUE(high.Instructions().back().HasProbeFilter());
     join.attrs = high.Instructions().back().attrs;

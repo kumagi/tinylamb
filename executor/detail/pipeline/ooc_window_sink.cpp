@@ -6291,7 +6291,7 @@ OocWindowSink::OocWindowSink(Schema input_schema, Schema output_schema,
 OocWindowSink::~OocWindowSink() = default;
 
 bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
-                                size_t win_idx) {
+                                size_t win_idx, size_t limit) {
   if (win_idx >= outputs.size() || outputs.empty()) {
     return false;
   }
@@ -6304,9 +6304,11 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
     }
     const auto& call = expr->AsWindowFunctionCallExpression();
     if (i == 0) function = call.function;
-    if ((function != "ROW_NUMBER" && function != "RANK") ||
+    const bool dense_ok = function == "DENSE_RANK" && limit == 1;
+    if ((function != "ROW_NUMBER" && function != "RANK" && !dense_ok) ||
         call.function != function ||
-        (function == "RANK" && call.order_by.empty()) ||
+        ((function == "RANK" || function == "DENSE_RANK") &&
+         call.order_by.empty()) ||
         call.where_filter != nullptr || call.distinct || call.ignore_nulls) {
       return false;
     }
@@ -6322,7 +6324,7 @@ bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
 }
 
 bool OocWindowSink::TryEnableRankingLimit(size_t win_idx, size_t limit) {
-  if (!HighRankingLimit::Supports(outputs_, win_idx)) return false;
+  if (!HighRankingLimit::Supports(outputs_, win_idx, limit)) return false;
   ranking_limit_ =
       ranking_limit_.has_value() ? std::min(*ranking_limit_, limit) : limit;
   return true;
@@ -6449,7 +6451,8 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   auto make_topk_state = [&]() -> std::unique_ptr<RankingTopKState> {
     auto st = std::make_unique<RankingTopKState>();
     st->limit = *ranking_limit_;
-    st->with_ties = groups_[0].calls.front().expr->function == "RANK";
+    const std::string_view fn = groups_[0].calls.front().expr->function;
+    st->with_ties = (fn == "RANK" || fn == "DENSE_RANK");
     st->input_width = input_schema_.ColumnCount();
     st->base_cols = st->input_width + outputs_.size();
     st->group = groups_.data();

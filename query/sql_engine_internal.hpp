@@ -74,6 +74,7 @@ Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan);
 struct ExplainRequest {
   bool analyze{false};
   bool pipeline{false};
+  bool format_json{false};
   std::string_view query;
   std::string error;
 };

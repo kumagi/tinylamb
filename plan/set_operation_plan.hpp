@@ -42,6 +42,10 @@ class SetOperationPlan final : public PlanBase {
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
   [[nodiscard]] Collation OrderCollation() const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return key_index < order_keys_.size() ? order_keys_[key_index].collation
+                                          : Collation::kNone;
+  }
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending) const override;
@@ -54,7 +58,8 @@ class SetOperationPlan final : public PlanBase {
       return true;
     }
     for (const Plan& c : children_) {
-      if (c != nullptr && c->DependsOnClusteredOrder()) {
+      if (c != nullptr && (c->DependsOnClusteredOrder() ||
+                           (!order_keys_.empty() && c->OrderIsMeasured()))) {
         return true;
       }
     }

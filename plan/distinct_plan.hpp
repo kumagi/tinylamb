@@ -43,6 +43,9 @@ class DistinctPlan final : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
+  [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
+    return child_->OrderCollationAt(key_index);
+  }
   [[nodiscard]] const Plan& Child() const { return child_; }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
     return child_ ? std::vector<const PlanBase*>{child_.get()}
