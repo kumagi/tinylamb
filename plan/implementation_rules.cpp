@@ -3278,6 +3278,10 @@ double SpillCost(c::OperatorCostKind k, double rows, const auto& m) {
   return c::EstimateMemorySpillCost(
       k, rows, MakeMemBudget(m.memory_budget_bytes, m.estimated_row_bytes));
 }
+double RowWidthScale(const RC& ctx, const Schema& sc, size_t fallback_bytes) {
+  const double rb = ToD(c::EffectiveEstimatedRowBytes(ctx, sc, fallback_bytes));
+  return std::sqrt(std::max(1.0, rb / 128.0));
+}
 double SortCmpCost(double r) {
   return r * std::log2(std::max(2.0, r)) *
          cost_model::kDefaultWeights.sort_compare;
@@ -3301,12 +3305,20 @@ bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
                     colls != nullptr ? (*colls)[i] : Collation::kNone});
   }
   const SortMemoryPolicy m = MakeSortMem((*plan)->GetSchema(), ctx);
+  const double wscale =
+      RowWidthScale(ctx, (*plan)->GetSchema(), kSortEstimatedRowBytes);
   *plan = MakeSortPlan(std::move(*plan), std::move(keys), rows, m);
-  const double cost_rows =
+  const double raw_rows =
       (unknown_rows_floor > 0.0 && (std::isnan(rows) || rows < 1.0))
           ? unknown_rows_floor
           : rows;
-  *cost += SortSpillCost(cost_rows, m);
+  const double cost_rows =
+      (std::isnan(raw_rows) || raw_rows < 0.0) ? 0.0 : raw_rows;
+  // Price the blocking sort buffer materialization plus width-scaled
+  // comparison work symmetrically with HashJoin's build/probe costs.
+  *cost += (cost_rows * cost_model::kDefaultWeights.seq_row_scan * wscale) +
+           (SortCmpCost(cost_rows) * wscale) +
+           SpillCost(c::OperatorCostKind::kSort, cost_rows, m);
   return false;
 }
 
@@ -4519,7 +4531,11 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
       (std::isnan(right.estimated_rows) || right.estimated_rows < 0.0)
           ? kUnknownSortRowsFloor
           : right.estimated_rows;
-  double cost = l_cost_rows + r_cost_rows;
+  const double l_wscale =
+      RowWidthScale(ctx, left.plan->GetSchema(), kSortEstimatedRowBytes);
+  const double r_wscale =
+      RowWidthScale(ctx, right.plan->GetSchema(), kSortEstimatedRowBytes);
+  double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
   const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
                                      exp, ctx, &cost, kUnknownSortRowsFloor);
   const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,

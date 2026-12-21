@@ -3145,4 +3145,140 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
   EXPECT_DOUBLE_EQ(ci_alts[0].local_cost, ci_base[0].local_cost);
 }
 
+TEST_F(PlanTest, MergeJoinPricesUnsortedSortAndWidthSymmetricallyWithHashJoin) {
+  {
+    TransactionContext w = rs_->BeginContext();
+    Schema wide_l("WideL", {Column("k", ValueType::kInt64),
+                            Column("p1", ValueType::kVarChar),
+                            Column("p2", ValueType::kVarChar)});
+    Schema wide_r("WideR", {Column("k", ValueType::kInt64),
+                            Column("p1", ValueType::kVarChar),
+                            Column("p2", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tl, rs_->CreateTable(w, wide_l));
+    ASSIGN_OR_ASSERT_FAIL(Table, tr, rs_->CreateTable(w, wide_r));
+    const std::string pad(256, 'x');
+    for (int64_t i = 0; i < 4; ++i) {
+      ASSERT_SUCCESS(tl.Insert(w.txn_, Row({Value(i), Value(std::string(pad)),
+                                            Value(std::string(pad))}))
+                         .GetStatus());
+      ASSERT_SUCCESS(tr.Insert(w.txn_, Row({Value(i), Value(std::string(pad)),
+                                            Value(std::string(pad))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+    TransactionContext sw = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(sw, "WideL"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(sw, "WideR"));
+    ASSERT_SUCCESS(sw.PreCommit());
+  }
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, lt, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rt, ctx.GetTable("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ls,
+                        ctx.GetStats("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rs,
+                        ctx.GetStats("Sc2"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wlt, ctx.GetTable("WideL"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wrt, ctx.GetTable("WideR"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, wls,
+                        ctx.GetStats("WideL"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, wrs,
+                        ctx.GetStats("WideR"));
+
+  const cascades::ImplementationRule* hash_rule = nullptr;
+  const cascades::ImplementationRule* merge_rule = nullptr;
+  for (const auto& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() == "hash_join") {
+      hash_rule = &rule;
+    } else if (rule.Name() == "merge_join") {
+      merge_rule = &rule;
+    }
+  }
+  ASSERT_NE(hash_rule, nullptr);
+  ASSERT_NE(merge_rule, nullptr);
+
+  cascades::Memo narrow_memo;
+  const cascades::GroupId narrow_root = narrow_memo.Build({"Sc1", "Sc2"});
+  cascades::LogicalExpression narrow_le =
+      narrow_memo.Get(narrow_root).expressions.front();
+  narrow_le.predicate = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc1", "c1")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("Sc2", "d1")));
+
+  Plan lu = std::make_shared<FullScanPlan>(*lt, *ls);
+  Plan ru = std::make_shared<FullScanPlan>(*rt, *rs);
+  cascades::RuleContext rctx;
+  rctx.effective_dop = 1;
+
+  for (const auto& [lr, rr] :
+       std::vector<std::pair<double, double>>{{1.0, 1.0}, {2.0, 1.0}}) {
+    const std::vector<cascades::BestPlan> ch{
+        cascades::BestPlan{.plan = lu, .estimated_rows = lr},
+        cascades::BestPlan{.plan = ru, .estimated_rows = rr}};
+    const auto hj = hash_rule->Apply(narrow_memo, narrow_root, narrow_le, ch,
+                                     cascades::PhysicalProperties{}, rctx);
+    const auto mj = merge_rule->Apply(narrow_memo, narrow_root, narrow_le, ch,
+                                      cascades::PhysicalProperties{}, rctx);
+    ASSERT_FALSE(hj.empty());
+    ASSERT_FALSE(mj.empty());
+    EXPECT_LT(hj[0].local_cost, mj[0].local_cost)
+        << "unsorted (" << lr << ", " << rr << ")";
+  }
+
+  Plan ls_ord = std::make_shared<SortPlan>(
+      lu, std::vector<SortKey>{
+              {ColumnValueExp(ColumnName("Sc1", "c1")), true, std::nullopt}});
+  Plan rs_ord = std::make_shared<SortPlan>(
+      ru, std::vector<SortKey>{
+              {ColumnValueExp(ColumnName("Sc2", "d1")), true, std::nullopt}});
+  const std::vector<cascades::BestPlan> sorted_1x1{
+      cascades::BestPlan{.plan = ls_ord, .estimated_rows = 1.0},
+      cascades::BestPlan{.plan = rs_ord, .estimated_rows = 1.0}};
+  const auto hj_s =
+      hash_rule->Apply(narrow_memo, narrow_root, narrow_le, sorted_1x1,
+                       cascades::PhysicalProperties{}, rctx);
+  const auto mj_s =
+      merge_rule->Apply(narrow_memo, narrow_root, narrow_le, sorted_1x1,
+                        cascades::PhysicalProperties{}, rctx);
+  ASSERT_FALSE(hj_s.empty());
+  ASSERT_FALSE(mj_s.empty());
+  EXPECT_LT(mj_s[0].local_cost, hj_s[0].local_cost);
+
+  cascades::Memo wide_memo;
+  const cascades::GroupId wide_root = wide_memo.Build({"WideL", "WideR"});
+  cascades::LogicalExpression wide_le =
+      wide_memo.Get(wide_root).expressions.front();
+  wide_le.predicate = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("WideL", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("WideR", "k")));
+  Plan wlu = std::make_shared<FullScanPlan>(*wlt, *wls);
+  Plan wru = std::make_shared<FullScanPlan>(*wrt, *wrs);
+  const std::vector<cascades::BestPlan> narrow_2x2{
+      cascades::BestPlan{.plan = lu, .estimated_rows = 2.0},
+      cascades::BestPlan{.plan = ru, .estimated_rows = 2.0}};
+  const std::vector<cascades::BestPlan> wide_2x2{
+      cascades::BestPlan{.plan = wlu, .estimated_rows = 2.0},
+      cascades::BestPlan{.plan = wru, .estimated_rows = 2.0}};
+  cascades::RuleContext wide_rctx;
+  wide_rctx.effective_dop = 1;
+  wide_rctx.tables = {{"WideL", wlt}, {"WideR", wrt}};
+  wide_rctx.statistics = {{"WideL", wls}, {"WideR", wrs}};
+  const auto mj_narrow =
+      merge_rule->Apply(narrow_memo, narrow_root, narrow_le, narrow_2x2,
+                        cascades::PhysicalProperties{}, rctx);
+  const auto mj_wide =
+      merge_rule->Apply(wide_memo, wide_root, wide_le, wide_2x2,
+                        cascades::PhysicalProperties{}, wide_rctx);
+  const auto hj_wide =
+      hash_rule->Apply(wide_memo, wide_root, wide_le, wide_2x2,
+                       cascades::PhysicalProperties{}, wide_rctx);
+  ASSERT_FALSE(mj_narrow.empty());
+  ASSERT_FALSE(mj_wide.empty());
+  ASSERT_FALSE(hj_wide.empty());
+  EXPECT_GT(mj_wide[0].local_cost, mj_narrow[0].local_cost);
+  EXPECT_LT(hj_wide[0].local_cost, mj_wide[0].local_cost);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb
