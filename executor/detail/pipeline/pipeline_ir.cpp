@@ -2249,11 +2249,37 @@ Status PipelineExecutor::Initialize() {
   if (ctx_->subquery_executor.calls && !ctx_->shared_cte_states.empty()) {
     auto scope = std::make_shared<PipelineFrame>();
     if (frame_) *scope = *frame_;
-    for (const auto& [id, state] : ctx_->shared_cte_states)
+    for (const auto& [id, state] : ctx_->shared_cte_states) {
+      state->PinForCalls();
       scope->publications[id] = state;
+    }
     ctx_->subquery_executor.frame = std::move(scope);
-  } else if (frame_)
+  } else if (frame_) {
     ctx_->subquery_executor.frame = frame_;
+  }
+  // R10: Enable kDone ref-counted release only for internal shared CTE states
+  // produced in this executor and not pinned for sibling/nested calls or
+  // frames.
+  if (!ctx_->shared_cte_states.empty()) {
+    std::unordered_set<const OocSharedCteState*> local_producers;
+    for (const auto& stage : stages_) {
+      if (const auto* cte_sink =
+              dynamic_cast<const OocSharedCteSink*>(stage.sink.get());
+          cte_sink != nullptr && cte_sink->State() != nullptr) {
+        local_producers.insert(cte_sink->State());
+      }
+    }
+    for (const auto& [id, state] : ctx_->shared_cte_states) {
+      if (!state) continue;
+      const bool in_frame = frame_ && frame_->publications.contains(id);
+      if (state->owner != nullptr || in_frame ||
+          !local_producers.contains(state.get())) {
+        state->PinForCalls();
+      } else if (state->remaining_readers.load(std::memory_order_acquire) > 0) {
+        state->EnableEagerRelease();
+      }
+    }
+  }
 
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(

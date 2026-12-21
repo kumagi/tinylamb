@@ -14472,5 +14472,72 @@ TEST(PipelineP3bTest, TransferFilterSpillDemotesToBlockedBloomAcrossWorkers) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest, SharedCteRefCountReleasesPayloadStrictlyOnKDone) {
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{4} << 20, size_t{64} << 10));
+  PipelineContext ctx(nullptr, std::move(grant));
+  auto state = std::make_shared<OocSharedCteState>(
+      Schema("t", {Column("x", ValueType::kInt64)}));
+  state->EnableEagerRelease();
+  auto r1 = std::make_unique<OocSharedCteSource>(state);
+  auto r2 = std::make_unique<OocSharedCteSource>(state);
+  ASSERT_EQ(state->remaining_readers.load(), 2U);
+
+  OocSharedCteSink sink(state);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk chunk(state->schema, 8);
+  for (int64_t i = 0; i < 8; ++i) {
+    chunk.Append(Row({Value(i)}));
+  }
+  ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+
+  // kReady (published) must NOT release payload while readers exist.
+  EXPECT_FALSE(state->IsPayloadReleased());
+  const size_t used_after_ready = ctx.grant.UsedBytes();
+  EXPECT_GT(used_after_ready, 0U);
+
+  // First reader kDone drops refcount to 1; payload stays live for r2.
+  r1->MarkDone();
+  r1->MarkDone();  // idempotent
+  EXPECT_EQ(state->remaining_readers.load(), 1U);
+  EXPECT_FALSE(state->IsPayloadReleased());
+  EXPECT_EQ(ctx.grant.UsedBytes(), used_after_ready);
+
+  // r2 can still open, read, and reset without premature release.
+  ASSERT_SUCCESS(r2->Open(&ctx));
+  DataChunk out;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, r2->NextBatch(&ctx, &out, 16));
+  ASSERT_TRUE(got);
+  EXPECT_EQ(out.Size(), 8U);
+  EXPECT_FALSE(state->IsPayloadReleased());
+
+  // Last reader kDone releases payload and grant bytes immediately.
+  r2.reset();
+  EXPECT_EQ(state->remaining_readers.load(), 0U);
+  EXPECT_TRUE(state->IsPayloadReleased());
+  EXPECT_EQ(state->total_rows, 8U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+
+  // Pinned states (for nested/sibling calls) must never release eagerly.
+  auto pinned = std::make_shared<OocSharedCteState>(state->schema);
+  pinned->PinForCalls();
+  pinned->EnableEagerRelease();
+  auto rp = std::make_unique<OocSharedCteSource>(pinned);
+  OocSharedCteSink pinned_sink(pinned);
+  ASSERT_SUCCESS(pinned_sink.Init(&ctx, 1));
+  ASSERT_SUCCESS(pinned_sink.Consume(&ctx, 0, chunk));
+  ASSERT_SUCCESS(pinned_sink.Combine(&ctx));
+  ASSERT_TRUE(pinned_sink.Finalize(&ctx).HasValue());
+  rp.reset();
+  EXPECT_FALSE(pinned->IsPayloadReleased());
+  EXPECT_GT(ctx.grant.UsedBytes(), 0U);
+  pinned->ReleasePayload();
+  EXPECT_TRUE(pinned->IsPayloadReleased());
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb

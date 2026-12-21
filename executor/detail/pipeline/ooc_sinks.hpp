@@ -2346,8 +2346,30 @@ struct OocSharedCteState {
   OocSharedCteState(OocSharedCteState&&) = delete;
   OocSharedCteState& operator=(OocSharedCteState&&) = delete;
 
+  void EnableEagerRelease() const noexcept {
+    if (!pinned_for_calls.load(std::memory_order_acquire)) {
+      eager_release.store(true, std::memory_order_release);
+    }
+  }
+  void PinForCalls() const noexcept {
+    pinned_for_calls.store(true, std::memory_order_release);
+    eager_release.store(false, std::memory_order_release);
+  }
+  // Releases chunks, spill segments, grant charges, and consumer guard at most
+  // once while preserving metadata (schema, total_rows) for Explain.
+  void ReleasePayload() noexcept;
+  [[nodiscard]] bool IsPayloadReleased() const noexcept {
+    return released.load(std::memory_order_acquire);
+  }
+
   // Readers in nested pipelines may only attach after successful finalize.
   std::atomic<bool> published{false};
+  // R10: live OocSharedCteSource count; payload is released strictly on kDone
+  // (when the last reader finishes), never on producer kReady.
+  mutable std::atomic<size_t> remaining_readers{0};
+  mutable std::atomic<bool> eager_release{false};
+  mutable std::atomic<bool> pinned_for_calls{false};
+  mutable std::atomic<bool> released{false};
   // For a producer shared by sibling calls, the enclosing execution owns
   // both the grant and spill files until all calls have returned.
   PipelineContext* owner{nullptr};
@@ -2383,6 +2405,9 @@ class OocSharedCteSink final : public PipelineSink {
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] const OocSharedCteState* State() const noexcept {
+    return state_.get();
+  }
 
  private:
   struct WorkerBuf {
@@ -2406,7 +2431,13 @@ class OocSharedCteSource final : public PipelineSource {
  public:
   OocSharedCteSource(std::shared_ptr<const OocSharedCteState> state,
                      std::string label = "SharedCteScan");
-  ~OocSharedCteSource() override = default;
+  OocSharedCteSource(const OocSharedCteSource&) = delete;
+  OocSharedCteSource& operator=(const OocSharedCteSource&) = delete;
+  OocSharedCteSource(OocSharedCteSource&&) = delete;
+  OocSharedCteSource& operator=(OocSharedCteSource&&) = delete;
+  ~OocSharedCteSource() override;
+  // Explicitly marks this reader kDone (idempotent with destruction).
+  void MarkDone() noexcept;
 
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override;
@@ -2441,6 +2472,7 @@ class OocSharedCteSource final : public PipelineSource {
   };
 
   std::shared_ptr<const OocSharedCteState> state_;
+  bool reader_released_{false};
   std::string label_;
   StatusOr<bool> Read(PipelineContext* ctx, ChunkWorkerCursor& cursor,
                       DataChunk* out, size_t max_rows) const;

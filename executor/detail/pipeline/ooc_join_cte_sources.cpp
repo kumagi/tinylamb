@@ -4174,12 +4174,18 @@ void OocApplySource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 6. OocSharedCteState / OocSharedCteSink / OocSharedCteSource ---
 
-OocSharedCteState::~OocSharedCteState() {
+void OocSharedCteState::ReleasePayload() noexcept {
+  if (released.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  published.store(false, std::memory_order_release);
   DropSpillSegments(spill_store, &spill_segments);
-  chunks.clear();
+  std::vector<DataChunk>().swap(chunks);
   charges.clear();
   guard.reset();
 }
+
+OocSharedCteState::~OocSharedCteState() { ReleasePayload(); }
 
 OocSharedCteSink::OocSharedCteSink(std::shared_ptr<OocSharedCteState> state,
                                    std::string label)
@@ -4205,6 +4211,7 @@ Status OocSharedCteSink::Init(PipelineContext* ctx, size_t worker_count) {
     return InvalidArg("OocSharedCteSink requires valid context and state");
   }
   state_->published.store(false, std::memory_order_relaxed);
+  state_->released.store(false, std::memory_order_relaxed);
   const size_t wcount = std::max<size_t>(1, worker_count);
   auto* owner = state_->owner ? state_->owner : ctx;
   guard_.emplace(&owner->grant);
@@ -4351,7 +4358,28 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSharedCteSink::Finalize(
 
 OocSharedCteSource::OocSharedCteSource(
     std::shared_ptr<const OocSharedCteState> state, std::string label)
-    : state_(std::move(state)), label_(std::move(label)) {}
+    : state_(std::move(state)), label_(std::move(label)) {
+  if (state_ != nullptr) {
+    state_->remaining_readers.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
+void OocSharedCteSource::MarkDone() noexcept {
+  if (reader_released_ || state_ == nullptr) {
+    return;
+  }
+  reader_released_ = true;
+  if (state_->remaining_readers.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+      state_->eager_release.load(std::memory_order_acquire) &&
+      !state_->pinned_for_calls.load(std::memory_order_acquire) &&
+      state_->published.load(std::memory_order_acquire)) {
+    // No OocSharedCteSource remains and eager release was enabled only for
+    // internal non-pinned states, so exclusive payload release is safe.
+    const_cast<OocSharedCteState*>(state_.get())->ReleasePayload();
+  }
+}
+
+OocSharedCteSource::~OocSharedCteSource() { MarkDone(); }
 
 Status OocSharedCteSource::Open(PipelineContext* /*ctx*/) {
   chunk_cursors_.clear();
