@@ -590,7 +590,7 @@ StatusOr<BestPlan> OptimizeStage(DistributedStage& stage,
       const std::string& n = r.Name();
       if (n == "join_commutativity" || n == "join_enumeration" ||
           n == "join_associativity_left" || n == "join_associativity_right" ||
-          n == "eager_aggregate_over_join" || n == "aggregate_join_transpose") {
+          n == "eager_aggregation_over_join") {
         filtered.Add(r);
       }
     }
