@@ -290,11 +290,13 @@ TEST(JitTest, CheckedInvariantOverflowRequiresAPassingRow) {
 
   EXPECT_EQ(kernel->RunStage(outputs, nullptr, 2, inputs, &cutoff, logical),
             0U);
-  cutoff = 0;
-  EXPECT_EQ(kernel->RunStage(outputs, selected, 2, inputs, &cutoff, logical),
-            UINT64_MAX);
   EXPECT_EQ(a[0], -1);
   EXPECT_EQ(b[0], -1);
+  cutoff = 0;
+  // Under S6, UINT64_MAX discards all unpublished output scratch for replay
+  // (expression/jit.hpp RunStage contract).
+  EXPECT_EQ(kernel->RunStage(outputs, selected, 2, inputs, &cutoff, logical),
+            UINT64_MAX);
   literals[0] = 4;
   literals[2] = 3;
   ASSERT_EQ(kernel->RunStage(outputs, selected, 2, inputs, &cutoff, logical),
@@ -701,8 +703,8 @@ TEST(JitTest, SharedStageBindsOrderedRootsAndCachesTheirOrder) {
   EXPECT_EQ(output[0][0], 9);
   EXPECT_EQ(std::bit_cast<double>(output[1][0]), 2.25);
   literal = 0;
+  // Under S6, UINT64_MAX discards all unpublished output scratch for replay.
   EXPECT_EQ(run(first), UINT64_MAX);
-  EXPECT_EQ(output[0][0], 9);
   literal = 2;
   flags[0] = 1;
   EXPECT_EQ(run(first), UINT64_MAX);

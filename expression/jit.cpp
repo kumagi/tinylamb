@@ -2768,6 +2768,73 @@ struct InnerArgBuilder {
   }
 };
 
+// Returns true iff EmitStage lowers `inst` without calling an external
+// runtime helper that can report a fatal failure or touch LambStageArena.
+bool IsInlineStageBuiltin(const LambScalar& program,
+                          const LambScalar::Inst& inst) noexcept {
+  if (IsIntegerDatePart(inst.builtin)) return true;
+  const auto source = program.code[inst.lhs].type;
+  if (inst.type == ValueType::kNumeric || source == ValueType::kNumeric ||
+      (inst.arity == 2 && program.code[inst.rhs].type == ValueType::kNumeric))
+    return false;
+  using enum ScalarFunctionId;
+  if (LambScalar::SliceInput(source)) {
+    if (LambScalar::SliceInput(inst.type)) return false;
+    return LambScalar::ByteLength(inst.builtin, source) ||
+           inst.builtin == kLength || inst.builtin == kCharLength ||
+           inst.builtin == kCharacterLength || inst.builtin == kStartsWith ||
+           inst.builtin == kEndsWith || inst.builtin == kAscii;
+  }
+  switch (inst.builtin) {
+    case kGreatest:
+    case kLeast:
+    case kSafeAdd:
+    case kSafeSubtract:
+    case kSafeMultiply:
+    case kSafeDivide:
+    case kSafeNegate:
+    case kAbs:
+    case kSign:
+    case kIsInf:
+    case kIsNan:
+    case kInternalBitAnd:
+    case kInternalBitOr:
+    case kInternalBitXor:
+    case kInternalShiftLeft:
+    case kInternalShiftRight:
+    case kDiv:
+    case kMod:
+    case kBitCount:
+      return true;
+    case kRound:
+    case kTrunc:
+    case kTruncate:
+    case kCeil:
+    case kCeiling:
+    case kFloor:
+      return inst.arity < 2;
+    default:
+      return false;
+  }
+}
+
+bool CanSinkStageErrors(const LambScalar* program) noexcept {
+  if (!program) return true;
+  // Arena-using stages must stop at the first error so a later lane cannot
+  // allocate or record a fatal arena status (OOM/corrupt/too-big) that would
+  // shadow an earlier lane's SQL error on replay.
+  if (program->NeedsArena()) return false;
+  using enum LambScalar::Kind;
+  for (const auto& inst : program->code) {
+    if (inst.kind == kCallBuiltin && !IsInlineStageBuiltin(*program, inst))
+      return false;
+    if ((inst.kind == kBinary || inst.kind == kNullIf) &&
+        program->code[inst.lhs].type == ValueType::kVarChar)
+      return false;
+  }
+  return true;
+}
+
 void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter,
                                span<const JitPackedLayout> layouts,
@@ -2856,7 +2923,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                    u.I32(static_cast<uint32_t>(program.code[inst.lhs].type))});
       if (!outer_overflow) outer_overflow = u.BB(outer, "overflow");
       auto* valid = u.BB(outer, "bound_in");
-      CBr(u, u.b.CreateIsNull(set), outer_overflow, valid);
+      CBr(u, u.b.CreateIsNull(set), outer_overflow, valid, u.UnlikelyWeights());
       SetIP(u, valid);
       invariants.push_back(set);
     }
@@ -3067,7 +3134,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       Val* invalid_code = nullptr,
                       span<const Checked> passing = {},
                       span<const uint32_t> sources = {},
-                      Val** arena_dirty = nullptr) {
+                      Val** arena_dirty = nullptr, Val** err_io = nullptr) {
     // Numeric DAGs can contain unused checked instructions. They run
     // eagerly in the interpreter, including their error checks.
     Val* eager_error = BFalse(u);
@@ -3673,10 +3740,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               like_length = invariants.front();
               invariants = invariants.subspan(1);
             }
+            const bool is_bytes =
+                program.code[inst.lhs].type == ValueType::kBytes;
             auto* result = u.IfElse(
                 active, "compare_text",
                 [&]() -> Val* {
-                  if (program.code[inst.lhs].type == ValueType::kBytes)
+                  if (is_bytes)
                     return EmitBytesComparison(
                         u, compare, EmitSliceView(u, lhs.bits, mask & 1),
                         EmitSliceView(u, rhs.bits, mask & 2));
@@ -3694,8 +3763,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       });
                 },
                 [&] { return u.I64(0); });
-            runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
-            failed = u.Or(child_failed, u.Eq(result, u.I64(3)));
+            if (is_bytes) {
+              // EmitBytesComparison is total and only returns 0 or 1.
+              failed = child_failed;
+            } else {
+              runtime_failure = u.Or(runtime_failure, u.Eq(result, u.I64(2)));
+              failed = u.Or(child_failed, u.Eq(result, u.I64(3)));
+            }
             if (!masked) eager_error = u.Or(eager_error, failed);
             value = distinct ? EmitDistinctSsa(u, inst.op, lhs, rhs,
                                                u.Eq(result, u.I64(1)))
@@ -3744,12 +3818,20 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     // The preheader computes facts only. A rejected row must never
     // observe an overflow in its projection.
     if (!hoist.empty()) return values;
-    auto* valid = u.BB(fn, "valid");
     // Invalid non-NULL input codes invalidate the slice independently of
     // short-circuit suppression of arithmetic errors inside the predicate.
     auto* failed =
         u.Or(runtime_failure, masked ? values.back().failed : eager_error);
-    CBr(u, invalid_code ? u.Or(failed, invalid_code) : failed, overflow, valid);
+    auto* row_failed = invalid_code ? u.Or(failed, invalid_code) : failed;
+    // Sink the error barrier out of the loop only for pure, replayable stages
+    // with no fatal runtime_failure channel (S6). Callers discard all output
+    // on UINT64_MAX and replay sequentially for exact first-error order.
+    if (err_io && runtime_failure == BFalse(u)) {
+      *err_io = u.Or(*err_io, row_failed);
+      return values;
+    }
+    auto* valid = u.BB(fn, "valid");
+    CBr(u, row_failed, overflow, valid, u.UnlikelyWeights());
     SetIP(u, valid);
     return values;
   };
@@ -3770,8 +3852,16 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                           programs, [](auto* p) { return p->NeedsArena(); })) &&
                      std::ranges::none_of(
                          programs, [](auto* p) { return p->BorrowsOutput(); });
+  const bool sink_errors = CanSinkStageErrors(filter) &&
+                           std::ranges::all_of(programs, CanSinkStageErrors);
   auto emit_loop = [&](Val* optional_rows) {
-    auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
+    vector<Val*> inits;
+    if (filter) inits.push_back(u.I64(0));
+    if (sink_errors) inits.push_back(BFalse(u));
+    auto body = [&](Val* lane, const auto& state) -> vector<Val*> {
+      Val* cursor = filter ? static_cast<Val*>(state[0]) : lane;
+      Val* err_acc =
+          sink_errors ? static_cast<Val*>(state[filter ? 1 : 0]) : nullptr;
       Val* physical = PhysicalRow(optional_rows, lane, in_scope_md, all_out_md);
       Val* lane_dirty = BFalse(u);
       auto finish_lane = [&](Val* dirty) {
@@ -3791,10 +3881,10 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
       };
       auto record = [&] {
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
-                  cursor[0]);
+                  cursor);
       };
       vector<Checked> passing;
-      auto project = [&](Val** dirty_io) {
+      auto project = [&](Val** dirty_io, Val** err_io) {
         for (size_t i = 0; i < programs.size(); ++i) {
           const auto& out = bindings[i];
           const auto& program = *programs[i];
@@ -3803,16 +3893,15 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               precomputed[i], {}, nullptr, nullptr, passing,
               links.sources.empty() ? span<const uint32_t>{}
                                     : span<const uint32_t>{links.sources[i]},
-              dirty_io);
+              dirty_io, err_io);
           auto store = [&](size_t id, const Binding& dest) {
             auto result = values[id].value;
             if (LambScalar::SliceInput(program.code[id].type))
               result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
-            TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor[0]),
+            TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor),
                      dest.val_scope, dest.val_noalias);
-            TagAlias(
-                u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor[0]),
-                dest.null_scope, dest.null_noalias);
+            TagAlias(u.StoreAt(u.i8, u.Z8(result.is_null), dest.nulls, cursor),
+                     dest.null_scope, dest.null_noalias);
           };
           if (program.outputs.empty())
             store(values.size() - 1, out);
@@ -3821,12 +3910,15 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               store(program.outputs[j], bindings[j]);
         }
         if (filter) record();
-        return u.Add(cursor[0], u.I64(1));
+        return filter ? u.Add(cursor, u.I64(1)) : cursor;
       };
       if (!filter) {
-        auto* next_cursor = project(reuse ? &lane_dirty : nullptr);
+        Val* lane_err = BFalse(u);
+        (void)project(reuse ? &lane_dirty : nullptr,
+                      sink_errors ? &lane_err : nullptr);
         finish_lane(lane_dirty);
-        return {next_cursor};
+        if (sink_errors) return {u.Or(err_acc, lane_err)};
+        return {};
       }
       array<SsaLane, kMaxJitCols> decoded;
       Val* invalid_code = nullptr;
@@ -3854,33 +3946,47 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           decoded[i] = {u.Add(col.base, code), missing};
         }
       }
+      Val* filter_err = BFalse(u);
       passing = evaluate(*filter, filter_cols, filter_literals,
                          filter_invariants, physical, filter_cache, {},
                          packed ? decoded.data() : nullptr, invalid_code, {},
-                         {}, reuse ? &lane_dirty : nullptr);
+                         {}, reuse ? &lane_dirty : nullptr,
+                         sink_errors ? &filter_err : nullptr);
       auto test = passing.back().value;
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
       if (programs.empty()) {
         // Rejected lanes overwrite only the unpublished tail.
         record();
         finish_lane(lane_dirty);
-        return {u.Add(cursor[0], u.Z64(keep))};
+        auto* next_cursor = u.Add(cursor, u.Z64(keep));
+        if (sink_errors) return {next_cursor, u.Or(err_acc, filter_err)};
+        return {next_cursor};
       }
       // Projection errors are only observable on passing lanes.
+      if (sink_errors) keep = u.And(u.Not(filter_err), keep);
       auto* keep_bb = u.BB(fn, "keep.t");
       auto* skip_bb = u.BB(fn, "keep.f");
       auto* merge_bb = u.BB(fn, "keep.m");
       CBr(u, keep, keep_bb, skip_bb);
       SetIP(u, keep_bb);
       Val* proj_dirty = lane_dirty;
-      auto* kept_cursor = project(reuse ? &proj_dirty : nullptr);
+      Val* proj_err = BFalse(u);
+      auto* kept_cursor = project(reuse ? &proj_dirty : nullptr,
+                                  sink_errors ? &proj_err : nullptr);
       auto* keep_end = u.b.GetInsertBlock();
       Br(u, merge_bb);
       SetIP(u, skip_bb);
       Br(u, merge_bb);
       SetIP(u, merge_bb);
-      auto* next_cursor =
-          u.Phi2(u.i64, kept_cursor, keep_end, cursor[0], skip_bb);
+      auto* next_cursor = u.Phi2(u.i64, kept_cursor, keep_end, cursor, skip_bb);
+      Val* merged_err = nullptr;
+      if (sink_errors) {
+        Val* taken_err =
+            proj_err == BFalse(u)
+                ? BFalse(u)
+                : u.Phi2(u.i1, proj_err, keep_end, BFalse(u), skip_bb);
+        merged_err = u.Or(err_acc, u.Or(filter_err, taken_err));
+      }
       if (reuse) {
         Val* merged_dirty =
             proj_dirty == lane_dirty
@@ -3888,11 +3994,19 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                 : u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb);
         finish_lane(merged_dirty);
       }
+      if (sink_errors) return {next_cursor, merged_err};
       return {next_cursor};
     };
-    auto end = u.ForLoop(fn, u.I64(0), count_arg, u.I64(1), {u.I64(0)}, nullptr,
+    auto end = u.ForLoop(fn, u.I64(0), count_arg, u.I64(1), inits, nullptr,
                          "scalar_stage", body);
-    Ret(u, end[0]);
+    Val* out_count = filter ? end[0] : count_arg;
+    if (sink_errors) {
+      Val* end_err = end[filter ? 1 : 0];
+      auto* ok = u.BB(fn, "stage.ok");
+      CBr(u, end_err, overflow, ok, u.UnlikelyWeights());
+      SetIP(u, ok);
+    }
+    Ret(u, out_count);
   };
   if (packed)
     emit_loop(nullptr);
@@ -4952,7 +5066,7 @@ void EmitLink(IrUnit& u, LFn* lookup) {
       lookup, {heads, mask, hash, keys, key, nil, nil, u.I64(0), limit});
   auto* full = u.BB(fn, "partition_overflow");
   auto* write = u.BB(fn, "link");
-  CBr(u, u.Eq(pos, u.I64(UINT64_MAX)), full, write);
+  CBr(u, u.Eq(pos, u.I64(UINT64_MAX)), full, write, u.UnlikelyWeights());
   SetIP(u, full);
   Ret(u, u.I64(static_cast<uint64_t>(LowProbe::InsertResult::kOverflow)));
   SetIP(u, write);
@@ -5043,7 +5157,7 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
     auto* from = u.b.GetInsertBlock();
     auto* test = u.BB(fn, "length");
     auto* compare = u.BB(fn, "compare_byte");
-    CBr(u, u.Eq(len, size), test, next);
+    CBr(u, u.Eq(len, size), test, next, u.ProbeHitWeights());
     SetIP(u, test);
     auto* j = u.b.CreatePHI(u.i64, 2);
     j->addIncoming(u.I64(0), from);
@@ -5052,7 +5166,7 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
     auto* same =
         u.Eq(u.LoadAt(u.i8, storage, u.Add(off, j)), u.LoadAt(u.i8, data, j));
     j->addIncoming(u.Add(j, u.I64(1)), compare);
-    CBr(u, same, test, next);
+    CBr(u, same, test, next, u.ProbeHitWeights());
   };
 
   auto* start = u.And(hash, mask);
@@ -5071,7 +5185,7 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
     auto* same_hash = u.Eq(u.LoadAt(u.i64, hashes, row), hash);
     auto* same_nulls = u.Eq(u.Z64(u.LoadAt(u.i16, nulls, row)), nm);
     auto* check = u.BB(fn, "key");
-    CBr(u, u.And(same_hash, same_nulls), check, next);
+    CBr(u, u.And(same_hash, same_nulls), check, next, u.ProbeHitWeights());
     SetIP(u, check);
   }
   if (probe.layout == Layout::kBytes) {
@@ -5121,14 +5235,15 @@ void CodegenBuilder::EmitProbe(LowProbe probe) {
                     pass);
       SetIP(u, pass);
     }
-    CBr(u, equal, done, next);
+    CBr(u, equal, done, next, u.ProbeHitWeights());
   }
   SetIP(u, next);
   auto* past = u.Add(pos, u.I64(1));
   auto* following = u.And(past, mask);
   pos->addIncoming(following, next);
   auto* overflow = u.BB(fn, "limit");
-  CBr(u, u.Or(u.Eq(past, limit), u.Eq(following, start)), overflow, loop);
+  CBr(u, u.Or(u.Eq(past, limit), u.Eq(following, start)), overflow, loop,
+      u.UnlikelyWeights());
   SetIP(u, overflow);
   Ret(u, u.I64(UINT64_MAX));
 
@@ -5273,7 +5388,7 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   // window has base 255 so cannot pass this check.
   auto* regular =
       u.And(u.Ult(shift, u.I64(2046)), u.Ult(count, u.I32(L::carry - 1)));
-  CBr(u, u.And(inside, regular), update, runtime);
+  CBr(u, u.And(inside, regular), update, runtime, u.LikelyWeights());
   SetIP(u, update);
   auto* wide = u.Load(u.ptr, at(L::wide));
   auto* digits =
@@ -5298,7 +5413,7 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
       u.DeclareHelper("TinylambExactAddBits", u.i64, {u.ptr, u.i64, u.i64},
                       llvm::MemoryEffects::unknown(), {}, {0});
   auto* ok = u.b.CreateCall(callee, {state, bits, u.I64(1)});
-  CBr(u, u.Eq(ok, u.I64(0)), fail, next);
+  CBr(u, u.Eq(ok, u.I64(0)), fail, next, u.UnlikelyWeights());
   SetIP(u, fail);
   Ret(u, u.I64(UINT64_MAX));
   SetIP(u, next);
@@ -5524,7 +5639,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
                   tags, slot);
     });
   }
-  CBr(u, failed, error, store);
+  CBr(u, failed, error, store, u.UnlikelyWeights());
   SetIP(u, tail);
   i->addIncoming(u.Add(i, step), tail);
   Br(u, loop);

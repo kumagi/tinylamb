@@ -506,6 +506,25 @@ struct IrUnit {
     SetFunctionMemoryEffects(fn, effects);
     return fn;
   }
+  // Coarse, code-key-independent branch weights for cold exits (M7).
+  static constexpr uint32_t kColdWeight = 1;
+  static constexpr uint32_t kHotWeight = (1U << 20) - 1;
+  static constexpr uint32_t kCollisionHotWeight = 15;
+
+  [[nodiscard]] llvm::MDNode* BranchWeights(uint32_t true_weight,
+                                            uint32_t false_weight) const {
+    return llvm::MDBuilder(*ctx).createBranchWeights(true_weight, false_weight);
+  }
+  [[nodiscard]] llvm::MDNode* UnlikelyWeights() const {
+    return BranchWeights(kColdWeight, kHotWeight);
+  }
+  [[nodiscard]] llvm::MDNode* LikelyWeights() const {
+    return BranchWeights(kHotWeight, kColdWeight);
+  }
+  [[nodiscard]] llvm::MDNode* ProbeHitWeights() const {
+    return BranchWeights(kCollisionHotWeight, kColdWeight);
+  }
+
   [[nodiscard]] llvm::BasicBlock* BB(llvm::Function* fn,
                                      const llvm::Twine& name = "") const {
     return llvm::BasicBlock::Create(*ctx, name, fn);
