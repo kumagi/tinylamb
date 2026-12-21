@@ -282,7 +282,8 @@ Str EncodeTopNKeySignature(const TVec& keys, const std::vector<bool>& asc,
   return sig;
 }
 std::optional<size_t> ValidTotalLimit(const LE& e, bool is_topn) {
-  if (e.prior_limit_offset != 0 || (is_topn && e.with_ties) ||
+  if (e.limit_count == 0 || e.prior_limit_offset != 0 ||
+      (is_topn && e.with_ties) ||
       e.limit_offset > std::numeric_limits<size_t>::max() - e.limit_count) {
     return std::nullopt;
   }

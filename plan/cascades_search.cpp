@@ -1510,16 +1510,29 @@ void SearchEngine::ExploreGroup(GroupId g,
 }
 
 std::string SearchEngine::TruncationReason() const {
+  std::string out;
+  auto add = [&](std::string_view tag) {
+    if (!out.empty()) {
+      out.push_back(',');
+    }
+    out.append(tag);
+  };
   if (budget_exhausted_) {
-    return "step_budget_exhausted";
+    add("step_budget_exhausted");
   }
   if (explore_limit_reached_) {
-    return "explore_limit_reached";
+    add("explore_limit_reached");
   }
   if (optimize_limit_reached_) {
-    return "optimize_limit_reached";
+    add("optimize_limit_reached");
   }
-  return {};
+  if (memo_.Degraded()) {
+    add("memo_degraded");
+  }
+  if (memo_.JoinEnumerationDegraded()) {
+    add("join_enum_degraded");
+  }
+  return out;
 }
 
 std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
@@ -1911,7 +1924,10 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
             break;
           }
           const bool child_cost_may_be_overridden =
-              (is_join && c == 1) || (e.operation == LO::kLimit && c == 0);
+              (is_join && c == 1) ||
+              (c == 0 &&
+               OneOf(e.operation, LO::kLimit, LO::kDistinct, LO::kSelection,
+                     LO::kProjection, LO::kAggregation));
           if (!child_cost_may_be_overridden && cp[c].ordering.empty()) {
             cb = std::nextafter(cur - ccost, kInf);
           }

@@ -3754,8 +3754,8 @@ void RulePushLimitThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
                                   const LE& e) {
   size_t total = 0;
   if (e.operation != LO::kLimit || e.children.size() != 1 || e.with_ties ||
-      !e.sort_ascending.empty() || !e.sort_nulls_first.empty() ||
-      !e.target_list.empty() ||
+      e.limit_count == 0 || !e.sort_ascending.empty() ||
+      !e.sort_nulls_first.empty() || !e.target_list.empty() ||
       __builtin_add_overflow(e.limit_count, e.limit_offset, &total) ||
       total == 0) {
     return;
