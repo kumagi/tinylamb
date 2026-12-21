@@ -4038,4 +4038,155 @@ TEST(ExpressionTest, NativeTemporalStructJsonAndZoneMapPruning) {
                                       Value("0-0 99 0:0:0").WithInterval()));
 }
 
+TEST(ExpressionTest, NativeTemporalBinaryComparisonsAndArithmetic) {
+  struct RestoreZone {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::string previous = GetDefaultTimeZone();
+    ~RestoreZone() { SetDefaultTimeZone(previous); }
+  } restore;
+  SetDefaultTimeZone("UTC");
+
+  const auto check_ordered = [](const Value& lo, const Value& hi) {
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, lo, lo), Value(true));
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, lo, hi), Value(false));
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kNotEquals, lo, hi), Value(true));
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kLessThan, lo, hi), Value(true));
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kLessThanEquals, lo, lo),
+              Value(true));
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kGreaterThan, hi, lo),
+              Value(true));
+    EXPECT_EQ(EvaluateBinary(BinaryOperation::kGreaterThanEquals, lo, hi),
+              Value(false));
+  };
+  check_ordered(Value::Timestamp({.seconds = -1, .nanos = 100}),
+                Value::Timestamp({.seconds = -1, .nanos = 200}));
+  check_ordered(Value::Datetime({.seconds = -86400, .nanos = 0}),
+                Value::Datetime({.seconds = 0, .nanos = 0}));
+  check_ordered(Value::TimeFromNanos(100), Value::TimeFromNanos(200));
+  check_ordered(Value::Interval(IntervalValue{.days = 2}),
+                Value::Interval(IntervalValue{.days = 10}));
+
+  const Value epoch_ts = Value::Timestamp({.seconds = 0});
+  const Value epoch_dt = Value::Datetime({.seconds = 0});
+  const Value noon_tm = Value::TimeFromNanos(12 * 3600LL * kNanosPerSecond);
+  EXPECT_EQ(
+      EvaluateBinary(BinaryOperation::kEquals, epoch_ts, Value("1970-01-01")),
+      Value(true));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, epoch_ts,
+                           Value("1970-01-01T00:00:00Z")),
+            Value(true));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
+                           Value("1970-01-01 09:00:00+09:00"), epoch_ts),
+            Value(true));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, epoch_ts,
+                           Value("1970-01-01 00:00:00 UTC")),
+            Value(true));
+  EXPECT_EQ(
+      EvaluateBinary(BinaryOperation::kEquals, epoch_dt, Value("1970-01-01")),
+      Value(true));
+  EXPECT_EQ(
+      EvaluateBinary(BinaryOperation::kEquals, noon_tm, Value("12:00:00")),
+      Value(true));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals,
+                           Value::TimeFromNanos(9 * 3600LL * kNanosPerSecond),
+                           Value("9:00:00")),
+            Value(true));
+
+  SetDefaultTimeZone("+09:00");
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, epoch_ts,
+                           Value("1970-01-01 09:00:00")),
+            Value(true));
+  SetDefaultTimeZone("UTC");
+
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kEquals, epoch_ts,
+                                 Value("0001-01-01 00:00:00+01:00"))
+                   .HasValue());
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kEquals, epoch_ts,
+                                 Value("9999-12-31 23:30:00-01:00"))
+                   .HasValue());
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kEquals, epoch_ts,
+                                 Value("1970-01-01 00:00:00.1234567891Z"))
+                   .HasValue());
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kEquals, epoch_dt,
+                                 Value("1970-01-01 00:00:00Z"))
+                   .HasValue());
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kEquals, epoch_dt,
+                                 Value("0000-01-01 00:00:00"))
+                   .HasValue());
+  EXPECT_FALSE(
+      TryEvaluateBinary(BinaryOperation::kEquals, noon_tm, Value("12:00:00Z"))
+          .HasValue());
+  EXPECT_FALSE(
+      TryEvaluateBinary(BinaryOperation::kEquals, noon_tm, Value("12:00:60"))
+          .HasValue());
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kEquals, epoch_ts, epoch_dt)
+                   .HasValue());
+
+  const Value iv_3d = Value::Interval(IntervalValue{.days = 3});
+  const Value iv_1m = Value::Interval(IntervalValue{.months = 1});
+  const auto iv_vs_str =
+      TryEvaluateBinary(BinaryOperation::kEquals, iv_3d, Value("0-0 3 0:0:0"));
+  EXPECT_FALSE(iv_vs_str.HasValue());
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kEquals, iv_3d,
+                           Value("0-0 3 0:0:0").WithInterval()),
+            Value(true));
+
+  const auto ts_plus_iv =
+      TryEvaluateBinary(BinaryOperation::kAdd, epoch_ts, iv_3d);
+  const auto dt_minus_iv =
+      TryEvaluateBinary(BinaryOperation::kSubtract, epoch_dt, iv_3d);
+  ASSERT_FALSE(ts_plus_iv.HasValue());
+  EXPECT_EQ(ts_plus_iv.GetStatus().GetCode(), StatusCode::kNotImplemented);
+  ASSERT_FALSE(dt_minus_iv.HasValue());
+  EXPECT_EQ(dt_minus_iv.GetStatus().GetCode(), StatusCode::kNotImplemented);
+
+  const Value d0 = Value::Date("2024-01-15");
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kAdd, d0, iv_3d),
+            Value::Date("2024-01-18"));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kAdd, iv_1m, d0),
+            Value::Date("2024-02-15"));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kSubtract, d0, iv_3d),
+            Value::Date("2024-01-12"));
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kAdd, d0,
+                                 Value::Interval(IntervalValue{.nanos = 1}))
+                   .HasValue());
+  EXPECT_FALSE(
+      TryEvaluateBinary(BinaryOperation::kSubtract, d0,
+                        Value::Interval(IntervalValue{
+                            .days = std::numeric_limits<int64_t>::min()}))
+          .HasValue());
+
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kAdd, iv_1m, iv_3d),
+            Value::Interval(IntervalValue{.months = 1, .days = 3}));
+  EXPECT_EQ(EvaluateBinary(BinaryOperation::kSubtract, iv_1m, iv_3d),
+            Value::Interval(IntervalValue{.months = 1, .days = -3}));
+  EXPECT_EQ(
+      EvaluateBinary(BinaryOperation::kMultiply, iv_3d, Value(int64_t{4})),
+      Value::Interval(IntervalValue{.days = 12}));
+  EXPECT_EQ(
+      EvaluateBinary(BinaryOperation::kMultiply, Value(int64_t{-2}), iv_3d),
+      Value::Interval(IntervalValue{.days = -6}));
+  EXPECT_FALSE(TryEvaluateBinary(BinaryOperation::kMultiply, iv_3d,
+                                 Value(int64_t{-1}).WithUnsigned())
+                   .HasValue());
+
+  const Schema schema(
+      "t", {Column("iv", ValueType::kInterval), Column("n", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  EXPECT_EQ(BinaryExpressionExp(ColumnValueExp("iv"), BinaryOperation::kAdd,
+                                ColumnValueExp("iv"))
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kInterval);
+  EXPECT_EQ(BinaryExpressionExp(ColumnValueExp("iv"), BinaryOperation::kAdd,
+                                ColumnValueExp("s"))
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kInterval);
+  EXPECT_EQ(BinaryExpressionExp(ColumnValueExp("iv"),
+                                BinaryOperation::kMultiply, ColumnValueExp("n"))
+                ->ResultType(schema)
+                .GetType(),
+            TypeTag::kInterval);
+}
+
 }  // namespace tinylamb

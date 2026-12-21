@@ -90,6 +90,14 @@ VT ValueTypeFor(const Type& type) {
       return VT::kBytes;
     case TT::kDate:
       return VT::kDate;
+    case TT::kTimestamp:
+      return VT::kTimestamp;
+    case TT::kDatetime:
+      return VT::kDatetime;
+    case TT::kTime:
+      return VT::kTime;
+    case TT::kInterval:
+      return VT::kInterval;
     case TT::kArray:
       return VT::kArray;
     default:
@@ -141,6 +149,11 @@ std::optional<Op> BinaryOpcode(VT type) {
       return Op::kBinaryDate;
     case VT::kNumeric:
       return Op::kBinaryNumeric;
+    case VT::kTimestamp:
+    case VT::kDatetime:
+    case VT::kTime:
+    case VT::kInterval:
+      return Op::kBinaryTemporal;
     default:
       return std::nullopt;
   }
@@ -248,7 +261,9 @@ StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
       return Value(fast);
     }
   }
-  if (value.IsInterval() || value.type == VT::kVarChar || part >= 3) {
+  if (value.IsInterval() || value.type == VT::kVarChar ||
+      value.type == VT::kTimestamp || value.type == VT::kDatetime ||
+      value.type == VT::kTime || part >= 3) {
     static constexpr std::array<const char*, 6> kExtractNames = {
         "extract_year", "extract_month",  "extract_day",
         "extract_hour", "extract_minute", "extract_second",
@@ -428,8 +443,11 @@ bool StaticMayBeInterval(  // NOLINT(misc-no-recursion)
       return true;
     case TT::kColumnValue: {
       const int offset = schema.Offset(expr->AsColumnValue().GetColumnName());
-      return offset >= 0 &&
-             schema.GetColumn(static_cast<size_t>(offset)).IsInterval();
+      if (offset < 0) {
+        return false;
+      }
+      const Column& col = schema.GetColumn(static_cast<size_t>(offset));
+      return col.Type() == VT::kInterval || col.IsInterval();
     }
     case TT::kConstantValue: {
       const auto value = TryReadConstantValue(expr);
@@ -652,8 +670,8 @@ int PredicateOrderCost(  // NOLINT(misc-no-recursion)
       }
       const VT lt = NodeValueType(bin.Left(), schema);
       const VT rt = NodeValueType(bin.Right(), schema);
-      if (lt == VT::kInt64 || lt == VT::kDate || rt == VT::kInt64 ||
-          rt == VT::kDate) {
+      if (lt == VT::kInt64 || lt == VT::kDate || lt == VT::kTime ||
+          rt == VT::kInt64 || rt == VT::kDate || rt == VT::kTime) {
         if (bin.Left()->Type() == TT::kColumnValue) {
           *tie_col_out =
               schema.Offset(bin.Left()->AsColumnValue().GetColumnName());
@@ -895,7 +913,15 @@ void PatchJumpsToHere(std::span<const size_t> jump_indices,
   }
 }
 
+bool IsNativeTemporalValueType(VT t) noexcept {
+  return t == VT::kTimestamp || t == VT::kDatetime || t == VT::kTime ||
+         t == VT::kInterval;
+}
+
 std::optional<Op> PromotedBinaryOpcode(VT lhs, VT rhs) noexcept {
+  if (IsNativeTemporalValueType(lhs) || IsNativeTemporalValueType(rhs)) {
+    return Op::kBinaryTemporal;
+  }
   if (lhs == VT::kDouble || rhs == VT::kDouble) {
     lhs = VT::kDouble;
   } else if (lhs == VT::kNumeric || rhs == VT::kNumeric) {
@@ -923,10 +949,10 @@ bool IsUntypedNullLiteral(const Expression& expr, TT tag) {
 }
 
 bool IsSafeLeafForCasePromotion(const Expression& branch, const Schema& schema,
-                                bool date_only, bool target_is_double) {
+                                TT exact_temporal, bool target_is_double) {
   const TT tag = branch->ResultType(schema).GetType();
-  if (date_only) {
-    return tag == TT::kDate || IsUntypedNullLiteral(branch, tag);
+  if (exact_temporal != TT::kInvalid) {
+    return tag == exact_temporal || IsUntypedNullLiteral(branch, tag);
   }
   return tag == TT::kInteger || tag == TT::kBigInt || tag == TT::kNumeric ||
          (target_is_double && tag == TT::kDouble) ||
@@ -935,7 +961,7 @@ bool IsSafeLeafForCasePromotion(const Expression& branch, const Schema& schema,
 
 // NOLINTNEXTLINE(misc-no-recursion)
 bool CaseTreeBranchesSafe(const Expression& branch, const Schema& schema,
-                          bool date_only, bool target_is_double) {
+                          TT exact_temporal, bool target_is_double) {
   if (!branch) {
     return true;
   }
@@ -944,13 +970,13 @@ bool CaseTreeBranchesSafe(const Expression& branch, const Schema& schema,
     return std::ranges::all_of(inner.when_clauses_,
                                [&](const auto& w) {
                                  return CaseTreeBranchesSafe(w.second, schema,
-                                                             date_only,
+                                                             exact_temporal,
                                                              target_is_double);
                                }) &&
-           CaseTreeBranchesSafe(inner.else_clause_, schema, date_only,
+           CaseTreeBranchesSafe(inner.else_clause_, schema, exact_temporal,
                                 target_is_double);
   }
-  return IsSafeLeafForCasePromotion(branch, schema, date_only,
+  return IsSafeLeafForCasePromotion(branch, schema, exact_temporal,
                                     target_is_double);
 }
 
@@ -1266,7 +1292,7 @@ bool CompileInExp(const InExpression& in, const Schema& sc,
     }
     const VT t = NodeValueType(op, sc);
     return t == VT::kInt64 || t == VT::kDouble || t == VT::kNumeric ||
-           t == VT::kDate;
+           t == VT::kDate || IsNativeTemporalValueType(t);
   };
   if (!is_num_or_date(in.child_) ||
       !std::ranges::all_of(in.list_, is_num_or_date) ||
@@ -1335,16 +1361,21 @@ bool CompileCaseExp(const CaseExpression& ce, const Schema& sc,
   }
   PatchJumpsToHere(ends, p);
   const TT res_tag = ce.ResultType(sc).GetType();
-  const bool chk_d = (res_tag == TT::kDate);
+  const TT exact_temporal =
+      (res_tag == TT::kDate || res_tag == TT::kTimestamp ||
+       res_tag == TT::kDatetime || res_tag == TT::kTime)
+          ? res_tag
+          : TT::kInvalid;
   const bool chk_p = (res_tag == TT::kDouble || res_tag == TT::kNumeric);
-  if (chk_d || chk_p) {
+  if (exact_temporal != TT::kInvalid || chk_p) {
     const bool dbl = (res_tag == TT::kDouble);
-    const bool safe = std::ranges::all_of(ce.when_clauses_,
-                                          [&](const auto& w) {
-                                            return CaseTreeBranchesSafe(
-                                                w.second, sc, chk_d, dbl);
-                                          }) &&
-                      CaseTreeBranchesSafe(ce.else_clause_, sc, chk_d, dbl);
+    const bool safe =
+        std::ranges::all_of(ce.when_clauses_,
+                            [&](const auto& w) {
+                              return CaseTreeBranchesSafe(w.second, sc,
+                                                          exact_temporal, dbl);
+                            }) &&
+        CaseTreeBranchesSafe(ce.else_clause_, sc, exact_temporal, dbl);
     if (!safe || (chk_p && !EmitNumericPromotionCast(dbl, p))) {
       return false;
     }
@@ -1544,7 +1575,7 @@ bool CompileFunctionCallExp(const FunctionCallExpression& call,
     if (common.Value() == TT::kDouble || common.Value() == TT::kNumeric) {
       const bool target_is_double = (common.Value() == TT::kDouble);
       for (const auto& arg : call.Args()) {
-        if (!IsSafeLeafForCasePromotion(arg, schema, /*date_only=*/false,
+        if (!IsSafeLeafForCasePromotion(arg, schema, TT::kInvalid,
                                         target_is_double)) {
           return false;
         }
@@ -1993,7 +2024,8 @@ StatusOr<Value> TryEvalRowInMaskCanonical(std::span<const Value> fields,
 
 bool FastOpcode(Op opcode) {
   return opcode != Op::kByteLength && opcode != Op::kCharLength &&
-         opcode != Op::kUnaryNumeric && opcode != Op::kBinaryNumeric;
+         opcode != Op::kUnaryNumeric && opcode != Op::kBinaryNumeric &&
+         opcode != Op::kBinaryTemporal;
 }
 
 bool ProgramIsFastInterpretable(const BytecodeProgram& program) {
@@ -2092,6 +2124,19 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
     }
     case TT::kBinaryExp: {
       const auto& binary = expression->AsBinaryExpression();
+      if ((IsComparisonBinaryOp(binary.Op()) ||
+           binary.Op() == BO::kIsDistinctFrom ||
+           binary.Op() == BO::kIsNotDistinctFrom) &&
+          binary.Left() && binary.Right() &&
+          binary.Left()->Type() == TT::kConstantValue &&
+          binary.Right()->Type() == TT::kConstantValue) {
+        const VT lt = binary.Left()->AsConstantValue().GetValue().type;
+        const VT rt = binary.Right()->AsConstantValue().GetValue().type;
+        if ((lt == VT::kTimestamp && rt == VT::kVarChar) ||
+            (lt == VT::kVarChar && rt == VT::kTimestamp)) {
+          return false;
+        }
+      }
       *encoder << static_cast<uint32_t>(binary.Op());
       return child(binary.Left()) && child(binary.Right());
     }
@@ -2131,13 +2176,12 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
         return false;
       }
       if (upper_target == "DATE" && cast.Child() &&
-          cast.Child()->Type() == TT::kConstantValue &&
-          cast.Child()->AsConstantValue().GetValue().type == VT::kVarChar &&
-          cast.Child()
-                  ->AsConstantValue()
-                  .GetValue()
-                  .value.varchar_value.size() > 10) {
-        return false;
+          cast.Child()->Type() == TT::kConstantValue) {
+        const Value& cv = cast.Child()->AsConstantValue().GetValue();
+        if (cv.type == VT::kTimestamp ||
+            (cv.type == VT::kVarChar && cv.value.varchar_value.size() > 10)) {
+          return false;
+        }
       }
       *encoder << cast.TargetTypeName() << cast.ReturnNullOnError();
       return child(cast.Child());
@@ -3967,7 +4011,8 @@ Status BytecodeProgram::EvaluateCanonicalRow(std::vector<Value>* stack_ptr,
       case Op::kBinaryDouble:
       case Op::kBinaryVarchar:
       case Op::kBinaryDate:
-      case Op::kBinaryNumeric: {
+      case Op::kBinaryNumeric:
+      case Op::kBinaryTemporal: {
         RETURN_IF_FAIL(require(2));
         Value right = pop_one(), left = pop_one();
         if (ins.opcode == Op::kBinaryVarchar && ins.operand != 0) {
@@ -4741,6 +4786,8 @@ FE ExecuteFastProgramImpl(Stack& stack, const BytecodeProgram& prog,
         }
         continue;
       }
+      case Op::kBinaryTemporal:
+        return FE::kUnsupported;
       case Op::kBinaryInt64:
       case Op::kBinaryDouble:
       case Op::kBinaryVarchar:
@@ -5373,7 +5420,7 @@ bool AppendSinkSlotRepeated(BytecodeColumnSink* sink, const FastSlot& slot,
   }
   if (sink->type == VT::kNull) {
     if (slot.type == VT::kArray || slot.type == VT::kStruct ||
-        slot.type == VT::kNumeric) {
+        slot.type == VT::kNumeric || IsNativeTemporalValueType(slot.type)) {
       return false;
     }
     sink->type = slot.type;

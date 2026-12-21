@@ -248,6 +248,28 @@ StatusOr<Value> TryDateArithmetic(BinaryOperation op, const Value& left,
     return add ? TryDateArithmetic(op, right, left)
                : StatusError(StatusCode::kInvalidArgument, "type mismatch");
   }
+  const auto apply_interval = [&](int64_t date_days, const IntervalValue& iv,
+                                  bool negate) -> StatusOr<Value> {
+    if (iv.nanos != 0) {
+      return StatusError(StatusCode::kInvalidArgument, "type mismatch");
+    }
+    int64_t months = iv.months;
+    int64_t day_count = iv.days;
+    if (negate) {
+      ASSIGN_OR_RETURN(int64_t, neg_m, try_negate(months));
+      months = neg_m;
+      ASSIGN_OR_RETURN(int64_t, neg_d, try_negate(day_count));
+      day_count = neg_d;
+    }
+    return apply(date_days, months, day_count);
+  };
+  if (left.type == ValueType::kDate && right.type == ValueType::kInterval) {
+    return apply_interval(left.DateDays(), right.AsInterval(), sub);
+  }
+  if (left.type == ValueType::kInterval && right.type == ValueType::kDate &&
+      add) {
+    return apply_interval(right.DateDays(), left.AsInterval(), false);
+  }
   if (left.type == ValueType::kDate && right.type == ValueType::kVarChar) {
     if (auto days = TryParseDateDays(right.value.varchar_value);
         days.HasValue() && sub) {
@@ -255,114 +277,232 @@ StatusOr<Value> TryDateArithmetic(BinaryOperation op, const Value& left,
     }
     ASSIGN_OR_RETURN(IntervalValue, iv,
                      TryParseIntervalOperand(right.value.varchar_value));
-    if (iv.nanos != 0) {
-      return StatusError(StatusCode::kInvalidArgument, "type mismatch");
-    }
-    int64_t months = iv.months;
-    int64_t day_count = iv.days;
-    if (sub) {
-      ASSIGN_OR_RETURN(int64_t, neg_m, try_negate(months));
-      months = neg_m;
-      ASSIGN_OR_RETURN(int64_t, neg_d, try_negate(day_count));
-      day_count = neg_d;
-    }
-    return apply(left.DateDays(), months, day_count);
+    return apply_interval(left.DateDays(), iv, sub);
   }
   if (left.type == ValueType::kVarChar && right.type == ValueType::kDate &&
       add) {
     ASSIGN_OR_RETURN(IntervalValue, iv,
                      TryParseIntervalOperand(left.value.varchar_value));
-    if (iv.nanos != 0) {
-      return StatusError(StatusCode::kInvalidArgument, "type mismatch");
-    }
-    return apply(right.DateDays(), iv.months, iv.days);
+    return apply_interval(right.DateDays(), iv, false);
   }
   return StatusError(StatusCode::kInvalidArgument, "type mismatch");
 }
 
-struct TimestampInstant {
-  int64_t seconds{0};
-  int64_t nanos{0};
-};
+constexpr int64_t kSqlTemporalMinSeconds =
+    std::chrono::sys_days{std::chrono::year{1} / 1 / 1}
+        .time_since_epoch()
+        .count() *
+    kSecondsPerDay;
+constexpr int64_t kSqlTemporalMaxSeconds =
+    (std::chrono::sys_days{std::chrono::year{9999} / 12 / 31}
+         .time_since_epoch()
+         .count() *
+     kSecondsPerDay) +
+    (kSecondsPerDay - 1);
 
-std::optional<TimestampInstant> ParseTimestampInstant(std::string_view text) {
-  text = TrimAsciiSpace(text);
-  if (text.size() < 19 || text[4] != '-' || text[7] != '-' ||
-      (text[10] != ' ' && text[10] != 'T' && text[10] != 't')) {
-    return std::nullopt;
+bool ParseFixedDigits(std::string_view s, size_t pos, size_t count,
+                      int* out) noexcept {
+  if (pos + count > s.size()) {
+    return false;
   }
-  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-  std::string head(text.substr(0, 19));
-  if (head[10] == 'T' || head[10] == 't') {
-    head[10] = ' ';
+  int val = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const char c = s[pos + i];
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    val = (val * 10) + (c - '0');
   }
-  // NOLINTNEXTLINE(cert-err34-c)
-  if (sscanf(head.c_str(), "%d-%d-%d %d:%d:%d", &year, &month, &day, &hour,
-             &minute, &second) != 6 ||
-      year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 ||
-      day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
-      second < 0 || second > 60 ||
-      !std::chrono::year_month_day{
-          std::chrono::year{year},
-          std::chrono::month{static_cast<unsigned>(month)},
-          std::chrono::day{static_cast<unsigned>(day)}}
-           .ok()) {
-    return std::nullopt;
+  *out = val;
+  return true;
+}
+
+bool ParseIsoDatePrefix(std::string_view text, int* year, int* month, int* day,
+                        int64_t* out_days) noexcept {
+  if (text.size() < 10 || text[4] != '-' || text[7] != '-' ||
+      !ParseFixedDigits(text, 0, 4, year) ||
+      !ParseFixedDigits(text, 5, 2, month) ||
+      !ParseFixedDigits(text, 8, 2, day) || *year < 1 || *year > 9999) {
+    return false;
   }
-  std::tm tm{};
-  tm.tm_year = year - 1900;
-  tm.tm_mon = month - 1;
-  tm.tm_mday = day;
-  tm.tm_hour = hour;
-  tm.tm_min = minute;
-  tm.tm_sec = second;
-  TimestampInstant instant{.seconds = platform::TimeGm(&tm), .nanos = 0};
-  size_t pos = 19;
-  if (pos < text.size() && text[pos] == '.') {
-    ++pos;
+  const std::chrono::year_month_day ymd{
+      std::chrono::year{*year},
+      std::chrono::month{static_cast<unsigned>(*month)},
+      std::chrono::day{static_cast<unsigned>(*day)}};
+  if (!ymd.ok()) {
+    return false;
+  }
+  *out_days = std::chrono::sys_days{ymd}.time_since_epoch().count();
+  return true;
+}
+
+bool ParseClockAt(std::string_view text, size_t* pos, bool allow_single_hour,
+                  bool allow_leap_second, int* hour, int* minute, int* second,
+                  int32_t* nanos) noexcept {
+  size_t p = *pos;
+  if (allow_single_hour && p + 1 < text.size() && text[p + 1] == ':') {
+    if (!ParseFixedDigits(text, p, 1, hour)) {
+      return false;
+    }
+    p += 1;
+  } else {
+    if (!ParseFixedDigits(text, p, 2, hour)) {
+      return false;
+    }
+    p += 2;
+  }
+  if (p >= text.size() || text[p] != ':' ||
+      !ParseFixedDigits(text, p + 1, 2, minute) || p + 3 >= text.size() ||
+      text[p + 3] != ':' || !ParseFixedDigits(text, p + 4, 2, second)) {
+    return false;
+  }
+  p += 6;
+  if (*hour > 23 || *minute > 59 || *second > (allow_leap_second ? 60 : 59)) {
+    return false;
+  }
+  int32_t frac = 0;
+  if (p < text.size() && text[p] == '.') {
+    ++p;
     size_t digits = 0;
-    int64_t scale = 100000000;
-    while (pos < text.size() &&
-           std::isdigit(static_cast<unsigned char>(text[pos])) != 0) {
+    int32_t scale = 100'000'000;
+    while (p < text.size() && text[p] >= '0' && text[p] <= '9') {
       if (digits >= 9) {
-        return std::nullopt;
+        return false;
       }
-      instant.nanos += (text[pos] - '0') * scale;
+      frac += (text[p] - '0') * scale;
       scale /= 10;
       ++digits;
-      ++pos;
+      ++p;
     }
     if (digits == 0) {
-      return std::nullopt;
+      return false;
     }
   }
-  if (pos < text.size() && text[pos] != '+' && text[pos] != '-' &&
-      text[pos] != 'Z' && text[pos] != 'z') {
+  *nanos = frac;
+  *pos = p;
+  return true;
+}
+
+std::optional<TimestampValue> ParseTimestampTextForCompare(
+    std::string_view text, bool allow_date_only) {
+  text = TrimAsciiSpace(text);
+  int year = 0, month = 0, day = 0;
+  int64_t days = 0;
+  if (!ParseIsoDatePrefix(text, &year, &month, &day, &days)) {
     return std::nullopt;
   }
-  const size_t zone = text.find_first_of("+-Zz", 19);
-  if (zone == std::string_view::npos) {
-    StatusOr<int> off = TryTimeZoneOffsetAtLocalTime(
-        GetDefaultTimeZone(), year, static_cast<unsigned>(month),
-        static_cast<unsigned>(day), hour, minute, second);
-    if (!off.HasValue()) {
-      return std::nullopt;
-    }
-    instant.seconds -= off.Value();
-  } else if (text[zone] == 'Z' || text[zone] == 'z') {
-    if (zone + 1 != text.size()) {
+  int hour = 0, minute = 0, second = 0;
+  int32_t nanos = 0;
+  size_t pos = 10;
+  if (text.size() == 10) {
+    if (!allow_date_only) {
       return std::nullopt;
     }
   } else {
+    if (text[10] != ' ' && text[10] != 'T' && text[10] != 't') {
+      return std::nullopt;
+    }
+    pos = 11;
+    if (!ParseClockAt(text, &pos, /*allow_single_hour=*/false,
+                      /*allow_leap_second=*/true, &hour, &minute, &second,
+                      &nanos)) {
+      return std::nullopt;
+    }
+  }
+  int64_t seconds =
+      (days * kSecondsPerDay) + (hour * 3600LL) + (minute * 60LL) + second;
+  if (pos < text.size() && text[pos] != '+' && text[pos] != '-' &&
+      text[pos] != 'Z' && text[pos] != 'z' &&
+      std::isspace(static_cast<unsigned char>(text[pos])) == 0) {
+    return std::nullopt;
+  }
+  const std::string_view zone = TrimAsciiSpace(text.substr(pos));
+  const int tz_sec = second == 60 ? 59 : second;
+  if (zone.empty()) {
     StatusOr<int> off = TryTimeZoneOffsetAtLocalTime(
-        std::string(text.substr(zone)), year, static_cast<unsigned>(month),
-        static_cast<unsigned>(day), hour, minute, second);
+        GetDefaultTimeZone(), year, static_cast<unsigned>(month),
+        static_cast<unsigned>(day), hour, minute, tz_sec);
     if (!off.HasValue()) {
       return std::nullopt;
     }
-    instant.seconds -= off.Value();
+    seconds -= off.Value();
+  } else if (zone != "Z" && zone != "z") {
+    StatusOr<int> off = TryTimeZoneOffsetAtLocalTime(
+        zone, year, static_cast<unsigned>(month), static_cast<unsigned>(day),
+        hour, minute, tz_sec);
+    if (!off.HasValue()) {
+      return std::nullopt;
+    }
+    seconds -= off.Value();
   }
-  return instant;
+  if (seconds < kSqlTemporalMinSeconds || seconds > kSqlTemporalMaxSeconds) {
+    return std::nullopt;
+  }
+  return TimestampValue{.seconds = seconds, .nanos = nanos, .reserved = 0};
+}
+
+std::optional<TimestampValue> ParseDatetimeTextForCompare(
+    std::string_view text) {
+  text = TrimAsciiSpace(text);
+  int year = 0, month = 0, day = 0;
+  int64_t days = 0;
+  if (!ParseIsoDatePrefix(text, &year, &month, &day, &days)) {
+    return std::nullopt;
+  }
+  int hour = 0, minute = 0, second = 0;
+  int32_t nanos = 0;
+  if (text.size() > 10) {
+    if (text[10] != ' ' && text[10] != 'T' && text[10] != 't') {
+      return std::nullopt;
+    }
+    size_t pos = 11;
+    if (!ParseClockAt(text, &pos, /*allow_single_hour=*/false,
+                      /*allow_leap_second=*/true, &hour, &minute, &second,
+                      &nanos) ||
+        pos != text.size()) {
+      return std::nullopt;
+    }
+  }
+  const int64_t seconds =
+      (days * kSecondsPerDay) + (hour * 3600LL) + (minute * 60LL) + second;
+  if (seconds < kSqlTemporalMinSeconds || seconds > kSqlTemporalMaxSeconds) {
+    return std::nullopt;
+  }
+  return TimestampValue{.seconds = seconds, .nanos = nanos, .reserved = 0};
+}
+
+std::optional<int64_t> ParseTimeTextForCompare(std::string_view text) {
+  text = TrimAsciiSpace(text);
+  int hour = 0, minute = 0, second = 0;
+  int32_t nanos = 0;
+  size_t pos = 0;
+  if (!ParseClockAt(text, &pos, /*allow_single_hour=*/true,
+                    /*allow_leap_second=*/false, &hour, &minute, &second,
+                    &nanos) ||
+      pos != text.size()) {
+    return std::nullopt;
+  }
+  return (((hour * 3600LL) + (minute * 60LL) + second) *
+          int64_t{kNanosPerSecond}) +
+         nanos;
+}
+
+bool IsPlainVarChar(const Value& v) noexcept {
+  return v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson();
+}
+
+StatusOr<IntervalValue> TryExtractIntervalValue(const Value& v) {
+  if (v.type == ValueType::kInterval) {
+    return v.AsInterval();
+  }
+  if (v.type == ValueType::kVarChar && v.IsInterval()) {
+    return IntervalValue::TryParse(v.value.varchar_value);
+  }
+  return StatusError(StatusCode::kInvalidArgument, "invalid INTERVAL operand");
+}
+
+std::optional<TimestampValue> ParseTimestampInstant(std::string_view text) {
+  return ParseTimestampTextForCompare(text, /*allow_date_only=*/false);
 }
 
 StatusOr<Value> EvalDistinctBinary(BinaryOperation op, const Value& left,
@@ -528,10 +668,17 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     switch (left.type) {
       case ValueType::kInt64:
       case ValueType::kDate:
+      case ValueType::kTime:
         if (!left.IsUnsigned() && !right.IsUnsigned()) [[likely]] {
           return EvalOrdered(op, left.value.int_value, right.value.int_value);
         }
         break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        return EvalOrdered(op, left.value.timestamp_value,
+                           right.value.timestamp_value);
+      case ValueType::kInterval:
+        return EvalOrdered(op, left.AsInterval(), right.AsInterval());
       case ValueType::kDouble:
         if (std::isnan(left.value.double_value) ||
             std::isnan(right.value.double_value)) [[unlikely]] {
@@ -561,6 +708,48 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           lhs && rhs) {
         return EvalOrdered(op, *lhs, *rhs);
       }
+    }
+    if ((left.type == ValueType::kTimestamp && IsPlainVarChar(right)) ||
+        (right.type == ValueType::kTimestamp && IsPlainVarChar(left))) {
+      const bool l_ts = left.type == ValueType::kTimestamp;
+      const auto parsed = ParseTimestampTextForCompare(
+          (l_ts ? right : left).value.varchar_value, /*allow_date_only=*/true);
+      if (parsed) {
+        return l_ts ? EvalOrdered(op, left.value.timestamp_value, *parsed)
+                    : EvalOrdered(op, *parsed, right.value.timestamp_value);
+      }
+    }
+    if ((left.type == ValueType::kDatetime && IsPlainVarChar(right)) ||
+        (right.type == ValueType::kDatetime && IsPlainVarChar(left))) {
+      const bool l_dt = left.type == ValueType::kDatetime;
+      const auto parsed = ParseDatetimeTextForCompare(
+          (l_dt ? right : left).value.varchar_value);
+      if (parsed) {
+        return l_dt ? EvalOrdered(op, left.value.timestamp_value, *parsed)
+                    : EvalOrdered(op, *parsed, right.value.timestamp_value);
+      }
+    }
+    if ((left.type == ValueType::kTime && IsPlainVarChar(right)) ||
+        (right.type == ValueType::kTime && IsPlainVarChar(left))) {
+      const bool l_tm = left.type == ValueType::kTime;
+      const auto parsed =
+          ParseTimeTextForCompare((l_tm ? right : left).value.varchar_value);
+      if (parsed) {
+        return l_tm ? EvalOrdered(op, left.value.int_value, *parsed)
+                    : EvalOrdered(op, *parsed, right.value.int_value);
+      }
+    }
+    if ((left.type == ValueType::kInterval &&
+         right.type == ValueType::kVarChar) ||
+        (right.type == ValueType::kInterval &&
+         left.type == ValueType::kVarChar)) {
+      if (!left.IsInterval() || !right.IsInterval()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "INTERVAL/STRING type mismatch");
+      }
+      ASSIGN_OR_RETURN(IntervalValue, lv, TryExtractIntervalValue(left));
+      ASSIGN_OR_RETURN(IntervalValue, rv, TryExtractIntervalValue(right));
+      return EvalOrdered(op, lv, rv);
     }
     if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
       const std::string_view lhs(left.value.varchar_value);
@@ -794,10 +983,28 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       const auto try_scale_iv =
           [&](const Value& iv_val,
               const Value& scale_val) -> std::optional<StatusOr<Value>> {
+        if (scale_val.type != ValueType::kInt64) {
+          return std::nullopt;
+        }
+        const auto check_scale = [&]() -> Status {
+          if (scale_val.IsUnsigned() &&
+              static_cast<uint64_t>(scale_val.value.int_value) >
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return StatusError(StatusCode::kInvalidArgument,
+                               "INTERVAL scale factor out of range");
+          }
+          return Status::kSuccess;
+        };
+        if (iv_val.type == ValueType::kInterval) {
+          RETURN_IF_FAIL(check_scale());
+          ASSIGN_OR_RETURN(
+              IntervalValue, scaled,
+              iv_val.AsInterval().TryMultiply(scale_val.value.int_value));
+          return Value::Interval(scaled);
+        }
         if (iv_val.type != ValueType::kVarChar ||
             (!iv_val.IsInterval() &&
-             !IsIntervalTextShape(iv_val.value.varchar_value)) ||
-            scale_val.type != ValueType::kInt64) {
+             !IsIntervalTextShape(iv_val.value.varchar_value))) {
           return std::nullopt;
         }
         auto parsed_iv = IntervalValue::TryParse(iv_val.value.varchar_value);
@@ -806,12 +1013,7 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                      ? std::optional<StatusOr<Value>>(parsed_iv.GetStatus())
                      : std::nullopt;
         }
-        if (scale_val.IsUnsigned() &&
-            static_cast<uint64_t>(scale_val.value.int_value) >
-                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "INTERVAL scale factor out of range");
-        }
+        RETURN_IF_FAIL(check_scale());
         ASSIGN_OR_RETURN(
             IntervalValue, scaled,
             parsed_iv.MoveValue().TryMultiply(scale_val.value.int_value));
@@ -845,10 +1047,38 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         }
       }
     }
+    if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) {
+      const auto is_ts_or_dt = [](const Value& v) {
+        return v.type == ValueType::kTimestamp ||
+               v.type == ValueType::kDatetime;
+      };
+      if ((is_ts_or_dt(left) && right.IsInterval()) ||
+          (is_ts_or_dt(right) && left.IsInterval())) {
+        return StatusError(StatusCode::kNotImplemented,
+                           "timestamp/INTERVAL operators require TIMESTAMP_ADD "
+                           "or TIMESTAMP_SUB");
+      }
+      if (left.IsInterval() && right.IsInterval()) {
+        ASSIGN_OR_RETURN(IntervalValue, lv, TryExtractIntervalValue(left));
+        ASSIGN_OR_RETURN(IntervalValue, rv, TryExtractIntervalValue(right));
+        ASSIGN_OR_RETURN(
+            IntervalValue, res,
+            op == BinaryOperation::kAdd ? lv.TryPlus(rv) : lv.TryMinus(rv));
+        return Value::Interval(res);
+      }
+    }
     if (left.type == ValueType::kDate || right.type == ValueType::kDate) {
       return TryDateArithmetic(op, left, right);
     }
     return StatusError(StatusCode::kInvalidArgument, "type mismatch");
+  }
+  if (left.type == ValueType::kInterval && right.type == ValueType::kInterval &&
+      (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) {
+    ASSIGN_OR_RETURN(IntervalValue, res,
+                     op == BinaryOperation::kAdd
+                         ? left.AsInterval().TryPlus(right.AsInterval())
+                         : left.AsInterval().TryMinus(right.AsInterval()));
+    return Value::Interval(res);
   }
   if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
     if (left.IsInterval() != right.IsInterval() && IsComparisonBinaryOp(op)) {
@@ -1117,6 +1347,15 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
   }
   if ((operation == BinaryOperation::kAdd ||
        operation == BinaryOperation::kSubtract) &&
+      ((left.GetType() == TypeTag::kInterval &&
+        (right.GetType() == TypeTag::kInterval ||
+         right.GetType() == TypeTag::kVarChar)) ||
+       (right.GetType() == TypeTag::kInterval &&
+        left.GetType() == TypeTag::kVarChar))) {
+    return {TypeTag::kInterval};
+  }
+  if ((operation == BinaryOperation::kAdd ||
+       operation == BinaryOperation::kSubtract) &&
       left.GetType() == TypeTag::kVarChar &&
       right.GetType() == TypeTag::kVarChar) {
     return {TypeTag::kVarChar};
@@ -1124,6 +1363,11 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
   const auto is_int = [](const Type& t) {
     return t.GetType() == TypeTag::kInteger || t.GetType() == TypeTag::kBigInt;
   };
+  if (operation == BinaryOperation::kMultiply &&
+      ((left.GetType() == TypeTag::kInterval && is_int(right)) ||
+       (right.GetType() == TypeTag::kInterval && is_int(left)))) {
+    return {TypeTag::kInterval};
+  }
   if (operation == BinaryOperation::kMultiply &&
       ((left.GetType() == TypeTag::kVarChar && is_int(right)) ||
        (right.GetType() == TypeTag::kVarChar && is_int(left)))) {

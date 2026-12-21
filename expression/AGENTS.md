@@ -26,7 +26,7 @@ values identical to AST values — it is not a divergence from the reference.
   `TryEvaluateSqlScalarFunction` stubs; runtime UDF registry was retired in
   Wave 9c).
 - `bytecode.{hpp,cpp}` — stack VM (`kLoadColumn/kLoadConstant/
-  kBinaryInt64/Double/Varchar/Date/Numeric/kUnary…/kInInt64Set/kJumpIfFalse/
+  kBinaryInt64/Double/Varchar/Date/Numeric/Temporal/kUnary…/kInInt64Set/kJumpIfFalse/
   kJumpIfTrue/kJump`).
   Short-circuit jumps preserve three-valued AND/OR + error conditions;
   unsupported shapes return `nullopt`/false and fall back to AST

@@ -4173,4 +4173,99 @@ TEST(BytecodeTest, ExtractTimePartsAndTimestampTruncMatchAstAndBatch) {
   EXPECT_EQ(tz_actual.Value(), tz_expected.Value());
 }
 
+TEST(BytecodeTest, NativeTemporalBinaryExtractInCaseAndCacheKey) {
+  const Schema schema(
+      "t",
+      {Column("ts", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("flag", ValueType::kInt64)});
+  const Value pre_ts = Value::Timestamp({.seconds = -1, .nanos = 500'000'000});
+  const Value pre_dt = Value::Datetime({.seconds = -3661, .nanos = 0});
+  const Value tm_val = Value::TimeFromNanos(((14 * 3600LL) + (5 * 60LL) + 9) *
+                                            int64_t{kNanosPerSecond});
+  const Value iv_val = Value::Interval(IntervalValue{.months = 1, .days = 2});
+  const Row row({pre_ts, pre_dt, tm_val, iv_val, Value(int64_t{1})});
+
+  const Expression ts_lt =
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value::Timestamp({.seconds = 0})));
+  const auto ts_lt_prog = BytecodeCompiler::Compile(ts_lt, schema);
+  ASSERT_TRUE(ts_lt_prog.has_value());
+  EXPECT_TRUE(std::any_of(ts_lt_prog->Instructions().begin(),
+                          ts_lt_prog->Instructions().end(),
+                          [](const BytecodeInstruction& ins) {
+                            return ins.opcode == BytecodeOp::kBinaryTemporal;
+                          }));
+  Value fast_out;
+  Status fast_err = Status::kSuccess;
+  EXPECT_EQ(ts_lt_prog->TryEvaluateRowFast(row, &fast_out, &fast_err),
+            BytecodeProgram::FastEval::kUnsupported);
+
+  const std::vector<Expression> exprs{
+      ts_lt,
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("1969-12-31T23:59:59.5Z"))),
+      BinaryExpressionExp(ColumnValueExp("dt"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("1969-12-31 22:58:59"))),
+      BinaryExpressionExp(ColumnValueExp("tm"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value("14:00:00"))),
+      BinaryExpressionExp(
+          ColumnValueExp("iv"), BinaryOperation::kAdd,
+          ConstantValueExp(Value::Interval(IntervalValue{.days = 5}))),
+      BinaryExpressionExp(ColumnValueExp("iv"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{3}))),
+      FunctionCallExp("extract_year", {ColumnValueExp("ts")}),
+      FunctionCallExp("extract_month", {ColumnValueExp("ts")}),
+      FunctionCallExp("extract_day", {ColumnValueExp("ts")}),
+      FunctionCallExp("extract_hour", {ColumnValueExp("ts")}),
+      FunctionCallExp("extract_minute", {ColumnValueExp("dt")}),
+      FunctionCallExp("extract_second", {ColumnValueExp("dt")}),
+      FunctionCallExp("extract_hour", {ColumnValueExp("tm")}),
+      FunctionCallExp("extract_minute", {ColumnValueExp("tm")}),
+      FunctionCallExp("extract_second", {ColumnValueExp("tm")}),
+      FunctionCallExp("extract_year", {ColumnValueExp("tm")}),
+      InExpressionExp(ColumnValueExp("ts"),
+                      {ConstantValueExp(Value::Timestamp({.seconds = 0})),
+                       ConstantValueExp(pre_ts)}),
+      InExpressionExp(ColumnValueExp("dt"),
+                      {ConstantValueExp(pre_dt),
+                       ConstantValueExp(Value::Datetime({.seconds = 0}))}),
+      InExpressionExp(ColumnValueExp("tm"),
+                      {ConstantValueExp(Value::TimeFromNanos(0)),
+                       ConstantValueExp(tm_val)}),
+      InExpressionExp(ColumnValueExp("iv"),
+                      {ConstantValueExp(iv_val),
+                       ConstantValueExp(Value::Interval(IntervalValue{}))}),
+  };
+  for (const Expression& expr : exprs) {
+    const auto prog = BytecodeCompiler::Compile(
+        expr, schema, BytecodeCompiler::Context::kValue);
+    ASSERT_TRUE(prog.has_value()) << expr->ToString();
+    const StatusOr<Value> expected = expr->TryEvaluate(row, schema);
+    const StatusOr<Value> actual = prog->TryEvaluateRow(row);
+    ASSERT_EQ(actual.HasValue(), expected.HasValue()) << expr->ToString();
+    if (expected.HasValue()) {
+      EXPECT_EQ(actual.Value(), expected.Value()) << expr->ToString();
+    }
+  }
+
+  const Expression mixed_case =
+      CaseExpressionExp({{ColumnValueExp("flag"), ColumnValueExp("ts")}},
+                        ConstantValueExp(Value("1970-01-01 00:00:00+00")));
+  EXPECT_FALSE(BytecodeCompiler::Compile(mixed_case, schema).has_value());
+
+  const Expression cast_ts_date = CastExpressionExp(
+      ConstantValueExp(Value::Timestamp({.seconds = 0})), "DATE");
+  const Expression const_ts_vs_str = BinaryExpressionExp(
+      ConstantValueExp(Value::Timestamp({.seconds = 0})),
+      BinaryOperation::kEquals, ConstantValueExp(Value("1970-01-01 00:00:00")));
+  const Expression const_ts_df_str =
+      BinaryExpressionExp(ConstantValueExp(Value::Timestamp({.seconds = 0})),
+                          BinaryOperation::kIsDistinctFrom,
+                          ConstantValueExp(Value("1970-01-01 00:00:00")));
+  EXPECT_FALSE(ScalarExpressionCacheKey({const_ts_df_str}, schema).has_value());
+  EXPECT_FALSE(ScalarExpressionCacheKey({cast_ts_date}, schema).has_value());
+  EXPECT_FALSE(ScalarExpressionCacheKey({const_ts_vs_str}, schema).has_value());
+}
+
 }  // namespace tinylamb

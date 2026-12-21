@@ -580,7 +580,8 @@ bool IsBoolInt64(const Value& v) {
 }
 bool IsSBBaseType(VT t) {
   return t == VT::kInt64 || t == VT::kDouble || t == VT::kDate ||
-         t == VT::kVarChar;
+         t == VT::kVarChar || t == VT::kTimestamp || t == VT::kDatetime ||
+         t == VT::kTime;
 }
 bool AsI64C(const E& expr, int64_t* out = nullptr) {
   if (!IsConst(expr) || CVal(expr).IsNull() || CVal(expr).type != VT::kInt64 ||
@@ -636,6 +637,9 @@ bool SBComparable(const SB& a, const SB& b) {
          (num(a.type) && num(b.type)) ||
          (a.type == VT::kDate && b.type == VT::kDate && !a.is_unsigned &&
           !b.is_unsigned) ||
+         (a.type == b.type &&
+          (a.type == VT::kTimestamp || a.type == VT::kDatetime ||
+           a.type == VT::kTime)) ||
          (a.type == VT::kVarChar && b.type == VT::kVarChar) || date_str(a, b) ||
          date_str(b, a);
 }
@@ -824,7 +828,7 @@ OSB ResolveSBType(const E& expr, const Schema& schema,  // NOLINT
                  : ConstSB(CVal(expr), expr->AsConstantValue().GetTextDomain());
     case TT::kColumnValue: {
       const Column* hit = FindUniqueCol(schema, AsCol(expr).GetColumnName());
-      if (hit == nullptr || hit->IsInterval() ||
+      if (hit == nullptr || hit->Type() == VT::kInterval || hit->IsInterval() ||
           (!IsSBBaseType(hit->Type()) && hit->Type() != VT::kArray)) {
         return std::nullopt;
       }
@@ -1348,6 +1352,8 @@ bool SideCanBeDouble(const E& side, const Schema& schema) {  // NOLINT
       const Column* c = FindUniqueCol(schema, AsCol(side).GetColumnName());
       return c == nullptr ||
              (c->Type() != VT::kInt64 && c->Type() != VT::kDate &&
+              c->Type() != VT::kTimestamp && c->Type() != VT::kDatetime &&
+              c->Type() != VT::kTime && c->Type() != VT::kInterval &&
               c->Type() != VT::kNumeric && c->Type() != VT::kVarChar &&
               c->Type() != VT::kBytes);
     }
@@ -1372,7 +1378,9 @@ bool SideCanBeDouble(const E& side, const Schema& schema) {  // NOLINT
   }
   const TT t = ResType(side, schema);
   if (t != TT::kBigInt && t != TT::kInteger && t != TT::kNumeric &&
-      t != TT::kDate && t != TT::kVarChar && t != TT::kBytes) {
+      t != TT::kDate && t != TT::kTimestamp && t != TT::kDatetime &&
+      t != TT::kTime && t != TT::kInterval && t != TT::kVarChar &&
+      t != TT::kBytes) {
     return true;
   }
   return AnyKid(side,
@@ -1383,6 +1391,10 @@ E TypedNullCast(TT tag, E expr) {
                      : tag == TT::kDouble                        ? "FLOAT64"
                      : tag == TT::kNumeric                       ? "NUMERIC"
                      : tag == TT::kDate                          ? "DATE"
+                     : tag == TT::kTimestamp                     ? "TIMESTAMP"
+                     : tag == TT::kDatetime                      ? "DATETIME"
+                     : tag == TT::kTime                          ? "TIME"
+                     : tag == TT::kInterval                      ? "INTERVAL"
                      : tag == TT::kVarChar                       ? "VARCHAR"
                      : tag == TT::kBytes                         ? "BYTES"
                                                                  : nullptr;
@@ -1398,10 +1410,16 @@ E FoldedConstant(const E& expr, const Value& value) {
       return typed;
     }
   }
-  return (!value.IsNull() && value.IsInterval() &&
-          IntervalValue::TryParse(value.value.varchar_value).HasValue())
-             ? IvExp(0, "", std::string(value.value.varchar_value))
-             : Lit(value);
+  if (!value.IsNull() && value.IsInterval()) {
+    if (value.type == VT::kInterval) {
+      return Lit(value);
+    }
+    if (value.type == VT::kVarChar &&
+        IntervalValue::TryParse(value.value.varchar_value).HasValue()) {
+      return IvExp(0, "", std::string(value.value.varchar_value));
+    }
+  }
+  return Lit(value);
 }
 
 bool IsPlainStr(const E& input) {
@@ -1601,7 +1619,9 @@ E R_SimpCase(const E& expr) {
   }
   return (null_c && ot != TT::kInvalid)
              ? ((ot == TT::kBigInt || ot == TT::kInteger ||
-                 ot == TT::kVarChar || ot == TT::kDate)
+                 ot == TT::kVarChar || ot == TT::kDate ||
+                 ot == TT::kTimestamp || ot == TT::kDatetime ||
+                 ot == TT::kTime || ot == TT::kInterval)
                     ? TypedNullCast(ot, std::move(simp))
                     : E{})
              : simp;
@@ -2015,7 +2035,9 @@ E R_PruneInWithCompare(const E& expr) {
     if (!sb || sb->is_unsigned || sb->is_interval || sb->is_json) {
       return std::nullopt;
     }
-    if (sb->type == VT::kInt64 || sb->type == VT::kDate) {
+    if (sb->type == VT::kInt64 || sb->type == VT::kDate ||
+        sb->type == VT::kTimestamp || sb->type == VT::kDatetime ||
+        sb->type == VT::kTime) {
       return sb;
     }
     if (sb->type == VT::kVarChar && sb->text_domain != TextDomain::kTimestamp &&
@@ -2306,7 +2328,8 @@ bool CaseMayCoerceVarcharToDate(const CaseExpression& c) {
     }
     ++non_null;
     const TT t = ResType(b, s);
-    has_date |= (t == TT::kDate);
+    has_date |= (t == TT::kDate || t == TT::kTimestamp || t == TT::kDatetime ||
+                 t == TT::kTime);
     has_varchar |= (t == TT::kVarChar);
     has_unknown |= (t == TT::kInvalid);
     return true;
@@ -2335,9 +2358,10 @@ bool SafePushCase(const CaseExpression& c, const E& other, bool is_like) {
     if (ct == TT::kInvalid || ct == TT::kNumeric) {
       return false;
     }
-    if (ct == TT::kDate) {
+    if (ct == TT::kDate || ct == TT::kTimestamp || ct == TT::kDatetime ||
+        ct == TT::kTime) {
       return CaseAllBranches(c, [&](const E& b) {
-        return !b || IsNullC(b) || ResType(b, *s) == TT::kDate;
+        return !b || IsNullC(b) || ResType(b, *s) == ct;
       });
     }
     if (ct == TT::kDouble) {
@@ -2513,7 +2537,9 @@ E R_IsDistinctSimplify(const E& expr) {
   const Schema* schema = NEmpS();
   if (schema && HasType(l, TT::kColumnValue) && HasType(r, TT::kColumnValue)) {
     const Column* col = FindUniqueCol(*schema, AsCol(l).GetColumnName());
-    if (col && !col->IsInterval() && IsSBBaseType(col->Type()) &&
+    if (col &&
+        (col->Type() == VT::kInterval ||
+         (!col->IsInterval() && IsSBBaseType(col->Type()))) &&
         col == FindUniqueCol(*schema, AsCol(r).GetColumnName())) {
       return Lit(Value(int64_t{is_distinct ? 0 : 1}));
     }

@@ -33,6 +33,7 @@ enum class BytecodeOp : uint8_t {
   kBinaryVarchar,
   kBinaryDate,
   kBinaryNumeric,
+  kBinaryTemporal,
   kUnaryInt64,
   kUnaryDouble,
   kUnaryNumeric,

@@ -5042,4 +5042,100 @@ TEST(ExpressionRewriteTest,
             BinaryOperation::kLike);
 }
 
+TEST(ExpressionRewriteTest, NativeTemporalRulesAndIntervalFolding) {
+  const Schema schema(
+      "t",
+      {Column("ts", ValueType::kTimestamp),
+       Column("ts2", ValueType::kTimestamp), Column("dt", ValueType::kDatetime),
+       Column("tm", ValueType::kTime), Column("iv", ValueType::kInterval),
+       Column("p", ValueType::kInt64)});
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  rw.set_schema(&schema);
+  const Row empty_row;
+  const Schema empty_schema;
+
+  const Expression iv_add = BinaryExpressionExp(
+      ConstantValueExp(Value::Interval(
+          IntervalValue{.months = 1, .days = 2, .nanos = 123'456'789})),
+      BinaryOperation::kAdd,
+      ConstantValueExp(Value::Interval(IntervalValue{.days = 3})));
+  const Expression iv_folded = rw.Rewrite(iv_add);
+  const auto iv_res = iv_folded->TryEvaluate(empty_row, empty_schema);
+  ASSERT_TRUE(iv_res.HasValue()) << iv_res.GetStatus();
+  EXPECT_EQ(iv_res.Value(), Value::Interval(IntervalValue{
+                                .months = 1, .days = 5, .nanos = 123'456'789}));
+
+  for (const auto& [col, target] :
+       std::vector<std::pair<const char*, const char*>>{{"ts", "TIMESTAMP"},
+                                                        {"dt", "DATETIME"},
+                                                        {"tm", "TIME"},
+                                                        {"iv", "INTERVAL"}}) {
+    const Expression case_null = CaseExpressionExp(
+        {{ConstantValueExp(Value(false)), ColumnValueExp(col)}},
+        ConstantValueExp(Value()));
+    const Expression case_rw = rw.Rewrite(case_null);
+    ASSERT_EQ(case_rw->Type(), TypeTag::kCastExp)
+        << col << ": " << case_rw->ToString();
+    EXPECT_EQ(case_rw->AsCastExpression().TargetTypeName(), target);
+
+    const Expression df = BinaryExpressionExp(ColumnValueExp(col),
+                                              BinaryOperation::kIsDistinctFrom,
+                                              ColumnValueExp(col));
+    const Expression ndf = BinaryExpressionExp(
+        ColumnValueExp(col), BinaryOperation::kIsNotDistinctFrom,
+        ColumnValueExp(col));
+    EXPECT_EQ(rw.Rewrite(df)->ToString(), "0") << col;
+    EXPECT_EQ(rw.Rewrite(ndf)->ToString(), "1") << col;
+  }
+
+  const Expression not_lt = UnaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ts"), BinaryOperation::kLessThan,
+                          ColumnValueExp("ts2")),
+      UnaryOperation::kNot);
+  const Expression not_lt_rw = rw.Rewrite(not_lt);
+  ASSERT_EQ(not_lt_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(not_lt_rw->AsBinaryExpression().Op(),
+            BinaryOperation::kGreaterThanEquals);
+
+  const auto check_in_prune = [&](const char* col, const Value& v1,
+                                  const Value& v2, const Value& v3) {
+    const Expression in_and = BinaryExpressionExp(
+        InExpressionExp(ColumnValueExp(col),
+                        {ConstantValueExp(v1), ConstantValueExp(v2)}),
+        BinaryOperation::kAnd,
+        InExpressionExp(ColumnValueExp(col),
+                        {ConstantValueExp(v2), ConstantValueExp(v3)}));
+    const Expression pruned = rw.Rewrite(in_and);
+    ASSERT_EQ(pruned->Type(), TypeTag::kBinaryExp) << col;
+    EXPECT_EQ(pruned->AsBinaryExpression().Op(), BinaryOperation::kEquals)
+        << col << ": " << pruned->ToString();
+  };
+  check_in_prune("ts", Value::Timestamp({.seconds = 1}),
+                 Value::Timestamp({.seconds = 2}),
+                 Value::Timestamp({.seconds = 3}));
+  check_in_prune("dt", Value::Datetime({.seconds = 1}),
+                 Value::Datetime({.seconds = 2}),
+                 Value::Datetime({.seconds = 3}));
+  check_in_prune("tm", Value::TimeFromNanos(1), Value::TimeFromNanos(2),
+                 Value::TimeFromNanos(3));
+
+  const Expression ts_vs_str_in = BinaryExpressionExp(
+      InExpressionExp(ColumnValueExp("ts"),
+                      {ConstantValueExp(Value::Timestamp({.seconds = 0})),
+                       ConstantValueExp(Value::Timestamp({.seconds = 1}))}),
+      BinaryOperation::kAnd,
+      InExpressionExp(
+          ColumnValueExp("ts"),
+          {ConstantValueExp(Value(std::string("1970-01-01T00:00:00Z"))),
+           ConstantValueExp(Value::Timestamp({.seconds = 1}))}));
+  EXPECT_EQ(rw.Rewrite(ts_vs_str_in)->ToString(), ts_vs_str_in->ToString());
+
+  const Expression push_ts_case = BinaryExpressionExp(
+      CaseExpressionExp({{ColumnValueExp("p"), ColumnValueExp("ts")}},
+                        ConstantValueExp(Value("1970-01-01 00:00:00+00"))),
+      BinaryOperation::kEquals,
+      ConstantValueExp(Value("1970-01-01T00:00:00Z")));
+  EXPECT_EQ(rw.Rewrite(push_ts_case)->Type(), TypeTag::kBinaryExp);
+}
+
 }  // namespace tinylamb
