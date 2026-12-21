@@ -23,6 +23,9 @@
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/query_expression.hpp"
+#include "expression/statement.hpp"
+#include "plan/projection_plan.hpp"
 
 namespace tinylamb {
 TEST_F(ExecutorTest, RelationalCorrelatedExistsKeepsSpilledRows) {
@@ -805,6 +808,78 @@ TEST_F(ExecutorTest, PipelineLoweringMixedMarkNullAwareFallsBackToLazyCross) {
   EXPECT_EQ(rows[0][2], Value(int64_t{1}));
   EXPECT_TRUE(rows[1][2].IsNull());
   EXPECT_EQ(rows[2][2], Value(int64_t{0}));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ExecutorTest, PipelineLoweringPopulatesCallResultShape) {
+  auto make_stmt = []() {
+    return std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{
+            NamedExpression("one", ConstantValueExp(Value(int64_t{1})))},
+        std::vector<std::string>{}, Expression{});
+  };
+  const auto exists_stmt = make_stmt();
+  const auto scalar_stmt = make_stmt();
+  const auto in_stmt = make_stmt();
+  const auto array_stmt = make_stmt();
+  const auto conflict_stmt = make_stmt();
+
+  auto array_qe = std::make_shared<QueryExpression>(
+      array_stmt, Expression{}, /*exists=*/false, /*negated=*/false);
+  array_qe->SetArrayResult(true);
+
+  const Schema base_sc("base", {Column("x", ValueType::kInt64)});
+  auto src = std::make_shared<ValuesPlan>(
+      base_sc, std::vector<Row>{Row({Value(int64_t{1})})});
+  auto proj = std::make_shared<ProjectionPlan>(
+      src,
+      std::vector<NamedExpression>{
+          NamedExpression(
+              "ex", QueryExpressionExp(exists_stmt, nullptr, true, false)),
+          NamedExpression(
+              "sc", QueryExpressionExp(scalar_stmt, nullptr, false, false)),
+          NamedExpression("in_",
+                          QueryExpressionExp(in_stmt, ColumnValueExp("base.x"),
+                                             false, false)),
+          NamedExpression("arr", array_qe),
+          NamedExpression(
+              "c1", QueryExpressionExp(conflict_stmt, nullptr, true, false)),
+          NamedExpression(
+              "c2", QueryExpressionExp(conflict_stmt, nullptr, false, false)),
+      });
+
+  const auto sub_plan = std::make_shared<ValuesPlan>(
+      Schema("sub", {Column("one", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(int64_t{1})})});
+  TransactionContext ctx = rs_->BeginContext();
+  PipelineLoweringOptions opts;
+  opts.subquery_executor.bind =
+      [&](TransactionContext& t, const SelectStatement&, const HighRegion&,
+          const Schema&,
+          HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    HighQuery bound = PipelineLowering::Bind(sub_plan, t);
+    return std::make_shared<HighProgram>(std::move(bound.program));
+  };
+
+  auto graph_or = PipelineLowering::Lower(proj, ctx, opts);
+  ASSERT_SUCCESS(graph_or.GetStatus());
+  const auto& calls = graph_or.Value().subquery_executor.calls;
+  ASSERT_NE(calls, nullptr);
+  ASSERT_NE(calls->Find(*exists_stmt), nullptr);
+  ASSERT_NE(calls->Find(*scalar_stmt), nullptr);
+  ASSERT_NE(calls->Find(*in_stmt), nullptr);
+  ASSERT_NE(calls->Find(*array_stmt), nullptr);
+  ASSERT_NE(calls->Find(*conflict_stmt), nullptr);
+  EXPECT_EQ(calls->Find(*exists_stmt)->binding->result_shape,
+            PipelineCall::ResultShape::kExists);
+  EXPECT_EQ(calls->Find(*scalar_stmt)->binding->result_shape,
+            PipelineCall::ResultShape::kSingle);
+  EXPECT_EQ(calls->Find(*in_stmt)->binding->result_shape,
+            PipelineCall::ResultShape::kAll);
+  EXPECT_EQ(calls->Find(*array_stmt)->binding->result_shape,
+            PipelineCall::ResultShape::kAll);
+  EXPECT_EQ(calls->Find(*conflict_stmt)->binding->result_shape,
+            PipelineCall::ResultShape::kAll);
   ASSERT_SUCCESS(ctx.Abort());
 }
 

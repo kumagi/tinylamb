@@ -48,6 +48,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
@@ -1290,6 +1291,53 @@ StatusOr<shared_ptr<const PipelineGraph>> LowerIndexFallback(
   return shared_ptr<const PipelineGraph>(std::move(body));
 }
 
+// Infer PipelineCall::ResultShape from every matching QueryExpression operand
+// on the caller instruction so ExecuteCall can stop early for EXISTS and
+// scalar subqueries while falling back to kAll on IN/ARRAY or mixed shapes.
+PipelineCall::ResultShape InferCallResultShape(const LambOp& caller,
+                                               const SelectStatement& stmt) {
+  optional<PipelineCall::ResultShape> result;
+  auto visit_expr = [&](auto&& self, const Expression& e) -> void {
+    if (!e) return;
+    if (e->Type() == TT::kQueryExp) {
+      const auto& qe = e->AsQueryExpression();
+      if (qe.Query().get() == &stmt) {
+        const auto shape = (qe.ArrayResult() || qe.Test() != nullptr)
+                               ? PipelineCall::ResultShape::kAll
+                           : qe.Exists() ? PipelineCall::ResultShape::kExists
+                                         : PipelineCall::ResultShape::kSingle;
+        if (!result.has_value()) {
+          result = shape;
+        } else if (*result != shape) {
+          result = PipelineCall::ResultShape::kAll;
+        }
+      }
+    }
+    for (const Expression& child : ExpressionChildren(e)) {
+      self(self, child);
+    }
+  };
+  auto visit = [&](const Expression& e) { visit_expr(visit_expr, e); };
+  visit(caller.predicate);
+  for (const auto& column : caller.columns) visit(column.expression);
+  if (auto spec = caller.ReduceSpec()) {
+    visit(spec->having);
+    for (const auto* list : {&spec->outputs, &spec->groups})
+      for (const auto& column : *list) visit(column.expression);
+  }
+  for (const auto& key : caller.OrderKeys()) visit(key.expression);
+  for (const auto& key : caller.SuffixKeys()) visit(key.expression);
+  if (const auto* window = caller.Window())
+    for (const auto& output : window->spec->outputs) visit(output.expression);
+  if (const auto* distinct = caller.Distinct())
+    for (const auto& expr : distinct->Readers()) visit(expr);
+  if (caller.Scan()) {
+    visit(caller.Scan()->where);
+    for (const auto& col : caller.Scan()->select) visit(col.expression);
+  }
+  return result.value_or(PipelineCall::ResultShape::kAll);
+}
+
 // Compile every lexical body before the first row is pulled. A failed
 // body remains an edge with a deferred diagnostic for short-circuit SQL.
 void LowerCalls(const HighProgram& high, TransactionContext& txn, size_t begin,
@@ -1303,6 +1351,9 @@ void LowerCalls(const HighProgram& high, TransactionContext& txn, size_t begin,
           call.kind == Region::Kind::kStep     ? PipelineCall::Kind::kStep
           : call.kind == Region::Kind::kAnchor ? PipelineCall::Kind::kAnchor
                                                : PipelineCall::Kind::kCall;
+      if (binding->kind == PipelineCall::Kind::kCall && call.statement) {
+        binding->result_shape = InferCallResultShape(code[i], *call.statement);
+      }
       binding->caller = i;
       binding->root = call.root;
       binding->capture_base = call.capture_base;
