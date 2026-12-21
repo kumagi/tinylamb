@@ -35,6 +35,7 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -2245,6 +2246,500 @@ TEST(PipelineP3bTest, SqlEngineWindowRowNumberTopKMatchesOracle) {
   check_bound("rn = 2", 2, 2);
   check_bound("rn <= 0", -1, 0);
   EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
+TEST(PipelineP3bTest, PipelineCallSharedScalarExtendedTypesAndByteCap) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pipe_call_ss_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto txn = db->BeginReadOnlyContext();
+  const Schema outer_schema("t", {Column("id", ValueType::kInt64)});
+
+  auto make_target = [](const Schema& sc, Value v,
+                        std::shared_ptr<std::atomic<size_t>> pulls) {
+    struct CountingValueSource final : PipelineSource {
+      Schema schema;
+      Value val;
+      std::shared_ptr<std::atomic<size_t>> counter;
+      bool done{false};
+      CountingValueSource(Schema s, Value v_in,
+                          std::shared_ptr<std::atomic<size_t>> c)
+          : schema(std::move(s)), val(std::move(v_in)), counter(std::move(c)) {}
+      Status Open(PipelineContext*) override {
+        done = false;
+        return Status::kSuccess;
+      }
+      StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+                               size_t) override {
+        if (done) return false;
+        done = true;
+        counter->fetch_add(1, std::memory_order_relaxed);
+        out->Reset(schema, 1);
+        out->Append(Row({val}));
+        return true;
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "CountingValueSource";
+      }
+    };
+    auto g = std::make_shared<PipelineGraph>();
+    g->output_schema = sc;
+    auto src = std::make_shared<CountingValueSource>(sc, std::move(v),
+                                                     std::move(pulls));
+    g->stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Scalar",
+        .source = src,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    auto plan = std::make_shared<PipelineStatePlan>();
+    const size_t slot = plan->Declare(src);
+    plan->initialize.push_back(
+        {.run = [slot, src](PipelineSlots& s) { s.values[slot] = src; }});
+    plan->BindStage(g->stages.front());
+    g->state_plan = std::move(plan);
+    g->CompileRegionControl();
+    return g;
+  };
+
+  struct Case {
+    const char* name;
+    ValueType type;
+    Value value;
+    bool expect_cached;
+  };
+  const std::string big_str(size_t{65} << 10, 'Z');
+  const std::vector<Case> cases{
+      {"numeric", ValueType::kNumeric,
+       Value::Numeric(Numeric128::FromInt64(12340, 3)), true},
+      {"varchar_ci", ValueType::kVarChar,
+       Value(std::string("MixedCase"))
+           .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+       true},
+      {"bytes_nul", ValueType::kBytes,
+       Value::Bytes(std::string_view("a\0b", 3)), true},
+      {"timestamp", ValueType::kTimestamp,
+       Value::Timestamp({1700000000, 123, 0}), true},
+      {"datetime", ValueType::kDatetime, Value::Datetime({1700000000, 456, 0}),
+       true},
+      {"time", ValueType::kTime, Value::TimeFromNanos(3661000000000LL), true},
+      {"interval", ValueType::kInterval, Value::Interval({1, 2, 3}), true},
+      {"neg_zero", ValueType::kDouble, Value(-0.0), true},
+      {"oversized_varchar", ValueType::kVarChar, Value(std::string(big_str)),
+       false},
+  };
+
+  struct ParallelSubqueryOp final : PipelineOperator {
+    std::shared_ptr<SelectStatement> stmt;
+    Schema in_schema;
+    explicit ParallelSubqueryOp(std::shared_ptr<SelectStatement> s, Schema sc)
+        : stmt(std::move(s)), in_schema(std::move(sc)) {}
+    [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+    [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
+        const override {
+      return std::make_unique<ParallelSubqueryOp>(stmt, in_schema);
+    }
+    Status Process(PipelineContext*, const DataChunk& input, DataChunk* output,
+                   bool*) override {
+      output->Reset();
+      auto* eval = ActiveThreadEvaluationContext();
+      if (!eval) return Status::kRuntimeError;
+      for (size_t i = 0; i < input.Size(); ++i) {
+        const Row r = input.RowAt(i);
+        ASSIGN_OR_RETURN(EvaluationContext::SubqueryResult, res,
+                         eval->RunSubqueryWithSchema(*stmt, &r, &in_schema));
+        if (res.values.size() != 1) return Status::kRuntimeError;
+        output->Append(Row({res.values.front()}));
+      }
+      return Status::kSuccess;
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "ParallelSubqueryOp";
+    }
+  };
+
+  struct CollectingSink final : PipelineSink {
+    Schema schema;
+    std::mutex mu;
+    std::vector<Row> rows;
+    explicit CollectingSink(Schema s) : schema(std::move(s)) {}
+    [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+      return true;
+    }
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status Consume(PipelineContext*, size_t, const DataChunk& input) override {
+      std::scoped_lock lock(mu);
+      for (size_t i = 0; i < input.Size(); ++i) rows.push_back(input.RowAt(i));
+      return Status::kSuccess;
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      return std::shared_ptr<PipelineSource>(
+          std::make_shared<RowVectorSource>(std::move(rows)));
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "CollectingSink";
+    }
+  };
+
+  struct TwoWorkerSource final : PipelineSource {
+    Schema schema;
+    std::atomic<size_t> next_worker{0};
+    explicit TwoWorkerSource(Schema s) : schema(std::move(s)) {}
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return true;
+    }
+    [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+      return true;
+    }
+    Status Open(PipelineContext*) override { return Status::kSuccess; }
+    Status OpenParallel(PipelineContext*, size_t) override {
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+      return false;
+    }
+    StatusOr<bool> NextBatchParallel(PipelineContext*, size_t worker_id,
+                                     DataChunk* out, size_t) override {
+      const size_t mask = size_t{1} << worker_id;
+      if ((next_worker.fetch_or(mask, std::memory_order_relaxed) & mask) != 0) {
+        return false;
+      }
+      out->Reset(schema, 1);
+      out->Append(Row({Value(static_cast<int64_t>(worker_id))}));
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "TwoWorkerSource";
+    }
+  };
+
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(size_t{8} << 20, 0, 0, false);
+  const ScopeExit restore([&] {
+    budget.ApplyConfigForTest(ProcessMemoryBudget::ComputeConfigFromEnv(),
+                              true);
+  });
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    auto stmt = std::make_shared<SelectStatement>();
+    auto binding = std::make_shared<PipelineCall>();
+    binding->root = 1;
+    binding->cacheable = true;
+    auto pulls = std::make_shared<std::atomic<size_t>>(0);
+    const Schema sub_sc("s", {Column("v", tc.type)});
+    auto calls = std::make_shared<PipelineCalls>();
+    calls->Add(stmt, PipelineCalls::Entry{
+                         .binding = binding,
+                         .target = make_target(sub_sc, tc.value, pulls)});
+    PipelineGraph g;
+    g.requested_dop = 2;
+    g.output_schema = Schema("o", {Column("v", tc.type)});
+    g.subquery_executor.calls = calls;
+    auto sink = std::make_shared<CollectingSink>(g.output_schema);
+    auto op = std::make_shared<ParallelSubqueryOp>(stmt, outer_schema);
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Work",
+        .source = std::make_shared<TwoWorkerSource>(outer_schema),
+        .operators = {std::move(op)},
+        .sink = sink,
+        .output_binding = nullptr,
+    });
+    QueryMemoryCoordinator coord(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(size_t{1} << 20));
+    {
+      PipelineExecutor exec(&txn, std::move(g), std::move(grant));
+      const auto rows = DrainExecutor(&exec);
+      ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
+      ASSERT_EQ(rows.size(), 2U);
+      for (const Row& r : rows) {
+        ASSERT_EQ(r[0].type, tc.type);
+        if (tc.type == ValueType::kDouble) {
+          EXPECT_EQ(std::bit_cast<uint64_t>(r[0].AsDouble()),
+                    std::bit_cast<uint64_t>(-0.0));
+        } else if (tc.type == ValueType::kNumeric) {
+          EXPECT_EQ(r[0].AsNumeric().Scale(), tc.value.AsNumeric().Scale());
+          EXPECT_EQ(r[0].AsNumeric().RawLo(), tc.value.AsNumeric().RawLo());
+        } else if (tc.type == ValueType::kVarChar) {
+          EXPECT_EQ(r[0].Collation(), tc.value.Collation());
+          EXPECT_EQ(r[0].value.varchar_value, tc.value.value.varchar_value);
+        } else {
+          EXPECT_EQ(r[0], tc.value);
+        }
+      }
+      if (tc.expect_cached) {
+        EXPECT_EQ(pulls->load(), 1U);
+      } else {
+        EXPECT_EQ(pulls->load(), 2U);
+      }
+    }
+    EXPECT_EQ(budget.QueryUsed(), 0U);
+  }
+  ASSERT_EQ(txn.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3bTest, PipelineCallExecuteCallEarlyStopAndGrantLimit) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pipe_call_stop_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto txn = db->BeginReadOnlyContext();
+  const Schema outer_schema("t", {Column("k", ValueType::kInt64)});
+  const Schema sub_schema("s", {Column("v", ValueType::kInt64)});
+
+  struct MultiBatchSource final : PipelineSource {
+    Schema schema;
+    std::vector<std::vector<Row>> batches;
+    bool fail_on_second{false};
+    size_t idx{0};
+    std::shared_ptr<std::atomic<size_t>> pulled;
+    MultiBatchSource(Schema s, std::vector<std::vector<Row>> b, bool fail2,
+                     std::shared_ptr<std::atomic<size_t>> p)
+        : schema(std::move(s)),
+          batches(std::move(b)),
+          fail_on_second(fail2),
+          pulled(std::move(p)) {}
+    Status Open(PipelineContext*) override {
+      idx = 0;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
+                             size_t) override {
+      if (idx >= batches.size()) return false;
+      pulled->fetch_add(1, std::memory_order_relaxed);
+      if (fail_on_second && idx == 1) {
+        return StatusError(StatusCode::kRuntimeError, "boom on batch 2");
+      }
+      out->Reset(schema, batches[idx].size());
+      for (const Row& r : batches[idx]) out->Append(r);
+      ++idx;
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "MultiBatchSource";
+    }
+  };
+
+  auto run_shape = [&](PipelineCall::ResultShape shape,
+                       std::vector<std::vector<Row>> batches,
+                       bool fail_on_second, bool exists_expr,
+                       size_t* batches_pulled) -> StatusOr<std::vector<Row>> {
+    auto stmt = std::make_shared<SelectStatement>();
+    auto binding = std::make_shared<PipelineCall>();
+    binding->root = 1;
+    binding->result_shape = shape;
+    auto pulled = std::make_shared<std::atomic<size_t>>(0);
+    auto target = std::make_shared<PipelineGraph>();
+    target->output_schema = sub_schema;
+    auto src = std::make_shared<MultiBatchSource>(
+        sub_schema, std::move(batches), fail_on_second, pulled);
+    target->stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Sub",
+        .source = src,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    auto plan = std::make_shared<PipelineStatePlan>();
+    const size_t slot = plan->Declare(src);
+    plan->initialize.push_back(
+        {.run = [slot, src](PipelineSlots& s) { s.values[slot] = src; }});
+    plan->BindStage(target->stages.front());
+    target->state_plan = std::move(plan);
+    target->CompileRegionControl();
+    auto calls = std::make_shared<PipelineCalls>();
+    calls->Add(stmt,
+               PipelineCalls::Entry{.binding = binding, .target = target});
+    PipelineGraph g;
+    g.output_schema = sub_schema;
+    g.subquery_executor.calls = calls;
+    Expression expr = exists_expr ? QueryExpressionExp(stmt, nullptr, true)
+                                  : QueryExpressionExp(stmt);
+    auto proj = std::make_shared<ProjectOp>(
+        std::vector<NamedExpression>{{"v", std::move(expr)}}, outer_schema);
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Root",
+        .source = std::make_shared<RowVectorSource>(
+            std::vector<Row>{Row({Value(int64_t{1})})}),
+        .operators = {std::move(proj)},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    PipelineExecutor exec(&txn, std::move(g), QueryMemoryGrant{});
+    auto rows = DrainExecutor(&exec);
+    *batches_pulled = pulled->load();
+    if (!exec.GetStatus().ok()) return exec.GetStatus();
+    return rows;
+  };
+
+  size_t pulled = 0;
+  // EXISTS stops after batch 1 (never pulls failing batch 2 or batch 3).
+  auto ex_rows_or =
+      run_shape(PipelineCall::ResultShape::kExists,
+                {{Row({Value(10)})}, {Row({Value(20)})}, {Row({Value(30)})}},
+                /*fail_on_second=*/true, /*exists_expr=*/true, &pulled);
+  ASSERT_TRUE(ex_rows_or.HasValue()) << ex_rows_or.GetStatus();
+  const std::vector<Row> ex_rows = ex_rows_or.MoveValue();
+  EXPECT_EQ(pulled, 1U);
+  ASSERT_EQ(ex_rows.size(), 1U);
+  EXPECT_EQ(ex_rows[0][0].AsInt64(), 1);
+
+  // EXISTS on empty returns FALSE.
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, ex_empty,
+      run_shape(PipelineCall::ResultShape::kExists, {}, false, true, &pulled));
+  ASSERT_EQ(ex_empty.size(), 1U);
+  EXPECT_EQ(ex_empty[0][0].AsInt64(), 0);
+
+  // kSingle: 0 rows -> NULL, 1 row -> value, 2+ rows -> immediate error
+  // without pulling batch 3, batch 2 error -> propagated.
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, s0,
+      run_shape(PipelineCall::ResultShape::kSingle, {}, false, false, &pulled));
+  ASSERT_EQ(s0.size(), 1U);
+  EXPECT_TRUE(s0[0][0].IsNull());
+
+  ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, s1,
+                        run_shape(PipelineCall::ResultShape::kSingle,
+                                  {{Row({Value(42)})}}, false, false, &pulled));
+  ASSERT_EQ(s1.size(), 1U);
+  EXPECT_EQ(s1[0][0].AsInt64(), 42);
+
+  const auto s2 =
+      run_shape(PipelineCall::ResultShape::kSingle,
+                {{Row({Value(1)})}, {Row({Value(2)})}, {Row({Value(3)})}},
+                false, false, &pulled);
+  ASSERT_FALSE(s2.HasValue());
+  EXPECT_EQ(s2.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(std::string(s2.GetStatus().GetMessage())
+                .find("Scalar subquery produced more than one row"),
+            std::string::npos);
+  EXPECT_EQ(pulled, 2U);
+
+  const auto serr =
+      run_shape(PipelineCall::ResultShape::kSingle,
+                {{Row({Value(1)})}, {Row({Value(2)})}}, true, false, &pulled);
+  ASSERT_FALSE(serr.HasValue());
+  EXPECT_NE(std::string(serr.GetStatus().GetMessage()).find("boom on batch 2"),
+            std::string::npos);
+
+  // Grant denial on ExecuteCall out.values returns kMemoryLimitExceeded.
+  {
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetForTest(size_t{4} << 20, 0, 0, false);
+    const ScopeExit restore([&] {
+      budget.ApplyConfigForTest(ProcessMemoryBudget::ComputeConfigFromEnv(),
+                                true);
+    });
+    auto stmt = std::make_shared<SelectStatement>();
+    auto binding = std::make_shared<PipelineCall>();
+    binding->root = 2;
+    auto calls = std::make_shared<PipelineCalls>();
+    calls->Add(stmt,
+               PipelineCalls::Entry{.binding = binding, .target = nullptr});
+    PipelineGraph g;
+    g.output_schema = Schema("o", {Column("v", ValueType::kVarChar)});
+    g.subquery_executor.calls = calls;
+    g.subquery_executor.execute = [](TransactionContext&,
+                                     const SelectStatement&,
+                                     const relational_detail::Scope*)
+        -> StatusOr<relational_detail::Relation> {
+      relational_detail::Relation rel;
+      rel.schema = Schema("s", {Column("v", ValueType::kVarChar)});
+      rel.rows.push_back(Row({Value(std::string(size_t{20} << 10, 'x'))}));
+      return rel;
+    };
+    auto proj = std::make_shared<ProjectOp>(
+        std::vector<NamedExpression>{{"v", QueryExpressionExp(stmt)}},
+        outer_schema);
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Root",
+        .source = std::make_shared<RowVectorSource>(
+            std::vector<Row>{Row({Value(int64_t{1})})}),
+        .operators = {std::move(proj)},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    QueryMemoryCoordinator coord(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(128));
+    {
+      PipelineExecutor exec(&txn, std::move(g), std::move(grant));
+      (void)DrainExecutor(&exec);
+      EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    }
+    EXPECT_EQ(budget.QueryUsed(), 0U);
+  }
+
+  ASSERT_EQ(txn.Abort(), Status::kSuccess);
+}
+
+TEST(PipelineP3bTest, SubqueryCacheDoesNotAliasNegZeroCollationOrShape) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pipe_call_alias_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto txn = db->BeginReadOnlyContext();
+  const Schema outer_schema(
+      "t", {Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar)});
+  auto stmt = std::make_shared<SelectStatement>();
+  auto binding = std::make_shared<PipelineCall>();
+  binding->root = 7;
+  binding->outer_width = 2;
+  binding->cacheable = true;
+  binding->captures.push_back({0, ColumnName("t", "d")});
+  binding->captures.push_back({1, ColumnName("t", "s")});
+  auto calls = std::make_shared<PipelineCalls>();
+  calls->Add(stmt, PipelineCalls::Entry{.binding = binding, .target = nullptr});
+  size_t executed = 0;
+  PipelineGraph g;
+  g.output_schema = Schema("o", {Column("v", ValueType::kInt64)});
+  g.subquery_executor.calls = calls;
+  g.subquery_executor.execute = [&](TransactionContext&, const SelectStatement&,
+                                    const relational_detail::Scope* outer)
+      -> StatusOr<relational_detail::Relation> {
+    ++executed;
+    relational_detail::Relation rel;
+    rel.schema = Schema("s", {Column("v", ValueType::kInt64)});
+    rel.rows.push_back(Row({Value(static_cast<int64_t>(executed))}));
+    (void)outer;
+    return rel;
+  };
+  std::vector<Row> inputs{
+      Row({Value(0.0), Value(std::string("a"))}),
+      Row({Value(-0.0), Value(std::string("a"))}),
+      Row({Value(0.0), Value(std::string("a"))
+                           .WithCollation(static_cast<uint8_t>(
+                               Collation::kCaseInsensitive))}),
+      Row({Value(0.0), Value::Bytes("a")}),
+      Row({Value(0.0), Value(std::string("a"))}),
+  };
+  auto proj = std::make_shared<ProjectOp>(
+      std::vector<NamedExpression>{{"v", QueryExpressionExp(stmt)}},
+      outer_schema);
+  g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "Root",
+      .source = std::make_shared<RowVectorSource>(std::move(inputs)),
+      .operators = {std::move(proj)},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  PipelineExecutor exec(&txn, std::move(g), QueryMemoryGrant{});
+  const auto rows = DrainExecutor(&exec);
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(executed, 4U);
+  EXPECT_EQ(rows[0][0].AsInt64(), 1);
+  EXPECT_EQ(rows[1][0].AsInt64(), 2);
+  EXPECT_EQ(rows[2][0].AsInt64(), 3);
+  EXPECT_EQ(rows[3][0].AsInt64(), 4);
+  EXPECT_EQ(rows[4][0].AsInt64(), 1);
+  ASSERT_EQ(txn.Abort(), Status::kSuccess);
 }
 
 }  // namespace

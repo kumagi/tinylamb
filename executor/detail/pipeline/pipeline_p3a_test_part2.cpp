@@ -1528,12 +1528,11 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
     auto grouped = std::make_shared<HashAggregatePlan>(
         join, AggregatePayload{
                   .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-                  .aggregates =
-                      {
-                          NamedExpression("sum_rv", AggregateExpressionExp(
-                                                        AggregationType::kSum,
-                                                        ColumnValueExp("rv"))),
-                      },
+                  .aggregates = {
+                      NamedExpression("sum_rv", AggregateExpressionExp(
+                                                    AggregationType::kSum,
+                                                    ColumnValueExp("rv"))),
+                  },
               });
     verify_plan(grouped, /*expect_aggregate=*/true);
   }
@@ -1566,15 +1565,14 @@ TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
         projected,
         AggregatePayload{
             .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-            .aggregates =
-                {
-                    NamedExpression(
-                        "cnt", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp("lv"))),
-                    NamedExpression(
-                        "sum_rv", AggregateExpressionExp(AggregationType::kSum,
-                                                         ColumnValueExp("rv"))),
-                },
+            .aggregates = {
+                NamedExpression("cnt",
+                                AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("lv"))),
+                NamedExpression("sum_rv",
+                                AggregateExpressionExp(AggregationType::kSum,
+                                                       ColumnValueExp("rv"))),
+            },
             .having = BinaryExpressionExp(ColumnValueExp("cnt"),
                                           BinaryOperation::kGreaterThanEquals,
                                           ConstantValueExp(Value(int64_t{1}))),
@@ -1867,19 +1865,17 @@ TEST(PipelineP3aTest,
         lplan, std::vector<ColumnName>{ColumnName("tags")}, rplan,
         std::vector<ColumnName>{ColumnName("tag_name")}, JoinKind::kLeftOuter);
     auto agg = std::make_shared<HashAggregatePlan>(
-        join,
-        AggregatePayload{
-            .group_keys = {},
-            .aggregates =
-                {
-                    NamedExpression(
-                        "n", AggregateExpressionExp(AggregationType::kCount,
-                                                    ColumnValueExp("*"))),
-                    NamedExpression("v", AggregateExpressionExp(
-                                             AggregationType::kSum,
-                                             ColumnValueExp("view_count"))),
-                },
-        });
+        join, AggregatePayload{
+                  .group_keys = {},
+                  .aggregates = {
+                      NamedExpression(
+                          "n", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("*"))),
+                      NamedExpression("v", AggregateExpressionExp(
+                                               AggregationType::kSum,
+                                               ColumnValueExp("view_count"))),
+                  },
+              });
 
     auto graph_or = PipelineLowering::Lower(agg, txn);
     ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
@@ -1972,25 +1968,22 @@ TEST(PipelineP3aTest,
                             BinaryOperation::kSubtract,
                             ColumnValueExp("l_discount")));
     return std::make_shared<HashAggregatePlan>(
-        join,
-        AggregatePayload{
-            .group_keys =
-                {
-                    NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
-                    NamedExpression("c_name", ColumnValueExp("c_name")),
-                    NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
-                    NamedExpression("c_phone", ColumnValueExp("c_phone")),
-                    NamedExpression("n_name", ColumnValueExp("n_name")),
-                    NamedExpression("c_address", ColumnValueExp("c_address")),
-                    NamedExpression("c_comment", ColumnValueExp("c_comment")),
-                },
-            .aggregates =
-                {
-                    NamedExpression(
-                        "revenue", AggregateExpressionExp(AggregationType::kSum,
-                                                          std::move(rev_expr))),
-                },
-        });
+        join, AggregatePayload{
+                  .group_keys = {
+                      NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
+                      NamedExpression("c_name", ColumnValueExp("c_name")),
+                      NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
+                      NamedExpression("c_phone", ColumnValueExp("c_phone")),
+                      NamedExpression("n_name", ColumnValueExp("n_name")),
+                      NamedExpression("c_address", ColumnValueExp("c_address")),
+                      NamedExpression("c_comment", ColumnValueExp("c_comment")),
+                  },
+                  .aggregates = {
+                      NamedExpression("revenue", AggregateExpressionExp(
+                                                     AggregationType::kSum,
+                                                     std::move(rev_expr))),
+                  },
+              });
   };
 
   auto grouped = build_plan();
@@ -2114,7 +2107,8 @@ TEST(PipelineP3aTest, SubqueryCacheIsGrantAccountedAndEvictsLru) {
   const std::vector<int64_t> keys{1, 2, 1, 3, 1, 2};
 
   auto run_with_grant = [&](size_t grant_bytes, size_t* calls_out,
-                            uint64_t* hits_out) {
+                            uint64_t* hits_out,
+                            StatusCode expected_status = StatusCode::kSuccess) {
     auto stmt = std::make_shared<SelectStatement>();
     auto binding = std::make_shared<PipelineCall>();
     binding->root = 1;
@@ -2168,13 +2162,16 @@ TEST(PipelineP3aTest, SubqueryCacheIsGrantAccountedAndEvictsLru) {
     {
       PipelineExecutor exec(&txn, std::move(g), grant_or.MoveValue());
       const auto rows = DrainExecutor(&exec);
-      ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
-      ASSERT_EQ(rows.size(), keys.size());
-      for (size_t i = 0; i < keys.size(); ++i) {
-        ASSERT_EQ(rows[i][0].type, ValueType::kVarChar);
-        EXPECT_EQ(rows[i][0].value.varchar_value.size(), kPayloadBytes);
-        EXPECT_EQ(rows[i][0].value.varchar_value.front(),
-                  static_cast<char>('a' + keys[i]));
+      ASSERT_EQ(exec.GetStatus().GetCode(), expected_status)
+          << exec.GetStatus();
+      if (expected_status == StatusCode::kSuccess) {
+        ASSERT_EQ(rows.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+          ASSERT_EQ(rows[i][0].type, ValueType::kVarChar);
+          EXPECT_EQ(rows[i][0].value.varchar_value.size(), kPayloadBytes);
+          EXPECT_EQ(rows[i][0].value.varchar_value.front(),
+                    static_cast<char>('a' + keys[i]));
+        }
       }
       *hits_out = exec.Metrics().subquery_cache_hits;
     }
@@ -2195,9 +2192,16 @@ TEST(PipelineP3aTest, SubqueryCacheIsGrantAccountedAndEvictsLru) {
   EXPECT_EQ(calls, 4U);
   EXPECT_EQ(hits, 2U);
 
-  // Tiny grant below one entry cleanly skips caching without failing.
-  run_with_grant(128, &calls, &hits);
+  // Grant sized for one ExecuteCall out.values row succeeds while skipping
+  // cache insertion (base cache entry metadata exceeds remaining bytes).
+  const size_t one_row_grant =
+      std::max<size_t>(sizeof(Value), 32) + kPayloadBytes + 64;
+  run_with_grant(one_row_grant, &calls, &hits);
   EXPECT_EQ(calls, 6U);
+  EXPECT_EQ(hits, 0U);
+
+  // Tiny grant below one ExecuteCall row fails with kMemoryLimitExceeded.
+  run_with_grant(128, &calls, &hits, StatusCode::kMemoryLimitExceeded);
   EXPECT_EQ(hits, 0U);
 
   ASSERT_SUCCESS(txn.Abort());

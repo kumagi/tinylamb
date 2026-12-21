@@ -766,11 +766,13 @@ struct PipelineGraph {
 // consumes physical operands and a compiled target, never a HighProgram.
 struct PipelineCall {
   enum class Kind { kCall, kAnchor, kStep };
+  enum class ResultShape : uint8_t { kAll = 0, kExists = 1, kSingle = 2 };
   struct Capture {
     size_t logical;
     ColumnName name;
   };
   Kind kind{Kind::kCall};
+  ResultShape result_shape{ResultShape::kAll};
   size_t caller{}, root{}, capture_base{}, outer_width{};
   bool named_outer{}, cacheable{};
   std::vector<Capture> captures;

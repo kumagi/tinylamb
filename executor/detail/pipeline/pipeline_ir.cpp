@@ -253,7 +253,7 @@ static Status VisitCallBatches(
     const std::shared_ptr<const PipelineFrame>& frame,
     const relational_detail::Scope* outer,
     std::shared_ptr<const relational_detail::Relation> delta,
-    Consumer&& consume) {
+    Consumer&& consume, bool* stop = nullptr) {
   ASSIGN_OR_RETURN(std::shared_ptr<PipelineFrame>, activation,
                    BindActivation(entry, frame, outer, std::move(delta)));
   PipelineExecutor exec(&ctx, entry.target, std::move(activation));
@@ -261,6 +261,7 @@ static Status VisitCallBatches(
   while (exec.NextBatch(&batch)) {
     RETURN_IF_FAIL(consume(std::as_const(batch)));
     batch.Reset();
+    if (stop != nullptr && *stop) return exec.GetStatus();
   }
   return exec.GetStatus();
 }
@@ -1132,9 +1133,30 @@ class PipelineEvaluationContext final : public EvaluationContext {
     std::once_flag once;
     std::optional<SubqueryResult> result;
   };
+  struct SharedScalarPool {
+    std::unique_ptr<SharedScalar[]> slots;
+    std::mutex mu;
+    QueryMemoryGrant::LocalBatchCache charge;
+    size_t charged_bytes{0};
 
-  explicit PipelineEvaluationContext(PipelineContext* ctx,
-                                     SharedScalar* shared = nullptr) noexcept
+    [[nodiscard]] bool Reserve(size_t bytes) noexcept {
+      if (bytes == 0) return true;
+      std::scoped_lock lock(mu);
+      if (!charge.Reserve(bytes)) return false;
+      charged_bytes += bytes;
+      return true;
+    }
+    void Release(size_t bytes) noexcept {
+      if (bytes == 0) return;
+      std::scoped_lock lock(mu);
+      const size_t drop = std::min(charged_bytes, bytes);
+      charged_bytes -= drop;
+      charge.Release(drop);
+    }
+  };
+
+  explicit PipelineEvaluationContext(
+      PipelineContext* ctx, SharedScalarPool* shared = nullptr) noexcept
       : ctx_(ctx),
         shared_(shared),
         cache_charge_(ctx != nullptr ? &ctx->grant : nullptr, 0) {}
@@ -1243,29 +1265,52 @@ class PipelineEvaluationContext final : public EvaluationContext {
  private:
   PipelineContext* ctx_{nullptr};
   uint64_t local_cache_hits_{0};
-  SharedScalar* shared_;
+  SharedScalarPool* shared_;
   StatusOr<SubqueryResult> EvaluateCall(
       const SelectStatement& statement,
       const relational_detail::Scope* outer_ptr, bool cacheable) {
     const auto& fn = ctx_->subquery_executor;
-    const auto* site =
-        shared_ && cacheable ? fn.calls->Find(statement) : nullptr;
+    const auto* site = shared_ && shared_->slots && cacheable
+                           ? fn.calls->Find(statement)
+                           : nullptr;
     if (!site || !site->binding->captures.empty())
       return ExecuteCall(statement, outer_ptr);
 
-    auto& slot = shared_[site - fn.calls->entries.data()];
+    auto& slot = shared_->slots[site - fn.calls->entries.data()];
     std::optional<StatusOr<SubqueryResult>> first;
     std::call_once(slot.once, [&] {
       first.emplace(ExecuteCall(statement, outer_ptr));
       if (!first->HasValue()) return;
       const auto& result = first->Value();
       if (result.column_count != 1 || result.values.size() != 1) return;
-      const auto type = result.values.front().type;
-      if (type == ValueType::kNull || type == ValueType::kInt64 ||
-          type == ValueType::kDouble || type == ValueType::kDate ||
-          type == ValueType::kTime || type == ValueType::kTimestamp ||
-          type == ValueType::kDatetime || type == ValueType::kInterval)
+      const Value& val = result.values.front();
+      const auto type = val.type;
+      if (type != ValueType::kNull && type != ValueType::kInt64 &&
+          type != ValueType::kDouble && type != ValueType::kDate &&
+          type != ValueType::kTime && type != ValueType::kTimestamp &&
+          type != ValueType::kDatetime && type != ValueType::kInterval &&
+          type != ValueType::kNumeric && type != ValueType::kVarChar &&
+          type != ValueType::kBytes) {
+        return;
+      }
+      size_t val_extra = 0;
+      if (type == ValueType::kVarChar || type == ValueType::kBytes) {
+        val_extra = val.value.varchar_value.size();
+      } else {
+        const size_t est = EstimateValueBytes(val);
+        val_extra = est > sizeof(Value) ? est - sizeof(Value) : 0;
+      }
+      const size_t extra_bytes =
+          SaturatingAdd(val_extra, result.element_type_hint.size());
+      if (extra_bytes > kMaxSharedScalarBytes || ctx_->grant.SpillRequested() ||
+          !shared_->Reserve(extra_bytes)) {
+        return;
+      }
+      try {
         slot.result = result;
+      } catch (const std::bad_alloc&) {
+        shared_->Release(extra_bytes);
+      }
     });
     if (first) return std::move(*first);
     if (!slot.result) return ExecuteCall(statement, outer_ptr);
@@ -1277,8 +1322,25 @@ class PipelineEvaluationContext final : public EvaluationContext {
       const SelectStatement& statement,
       const relational_detail::Scope* outer_ptr) {
     SubqueryResult out;
+    const auto& fn = ctx_->subquery_executor;
+    const PipelineCall* call = fn.Lookup(statement);
+    const PipelineCall::ResultShape shape =
+        call ? call->result_shape : PipelineCall::ResultShape::kAll;
     const bool as_struct = statement.AsStruct();
-    auto describe = [&](const Schema& schema) {
+    QueryMemoryGrant::LocalBatchCache out_charge(&ctx_->grant, 0);
+    constexpr size_t kValuePad = sizeof(Value) > 32 ? sizeof(Value) - 32 : 0;
+    auto charge_bytes = [&](size_t bytes) -> Status {
+      while (!out_charge.Reserve(bytes)) {
+        if (!subquery_lru_.empty()) {
+          EvictOne();
+          continue;
+        }
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "subquery result exceeded query memory grant");
+      }
+      return Status::kSuccess;
+    };
+    auto describe = [&](const Schema& schema) -> Status {
       out.column_count = schema.ColumnCount();
       if (!as_struct && schema.ColumnCount() == 1) {
         const ValueType t = schema.GetColumn(0).Type();
@@ -1294,35 +1356,54 @@ class PipelineEvaluationContext final : public EvaluationContext {
                    t == ValueType::kTime || t == ValueType::kInterval) {
           out.element_type_hint = std::string(ElementSqlTypeName(t));
         }
+        RETURN_IF_FAIL(charge_bytes(out.element_type_hint.size()));
       }
+      return Status::kSuccess;
     };
-    auto append = [&](const Schema& schema, size_t width, auto cell) {
-      if (width == 0) {
-        out.values.emplace_back();
-        return;
+    bool stop = false;
+    auto append = [&](const Schema& schema, size_t width, auto cell) -> Status {
+      if (shape == PipelineCall::ResultShape::kSingle && !out.values.empty()) {
+        stop = true;
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Scalar subquery produced more than one row");
       }
-      Value first = cell(0);
-      if (width == 1 && (!as_struct || first.IsStruct())) {
-        out.values.push_back(std::move(first));
-        return;
+      Value built;
+      if (width > 0) {
+        Value first = cell(0);
+        if (width == 1 && (!as_struct || first.IsStruct())) {
+          built = std::move(first);
+        } else {
+          std::vector<std::pair<std::string, Value>> fields;
+          fields.reserve(width);
+          for (size_t c = 0; c < width; ++c) {
+            fields.emplace_back(
+                c < schema.ColumnCount() ? schema.GetColumn(c).Name().name : "",
+                c == 0 ? std::move(first) : cell(c));
+          }
+          built = Value::Struct(std::move(fields));
+        }
       }
-      std::vector<std::pair<std::string, Value>> fields;
-      fields.reserve(width);
-      for (size_t c = 0; c < width; ++c) {
-        fields.emplace_back(
-            c < schema.ColumnCount() ? schema.GetColumn(c).Name().name : "",
-            c == 0 ? std::move(first) : cell(c));
-      }
-      out.values.push_back(Value::Struct(std::move(fields)));
+      RETURN_IF_FAIL(
+          charge_bytes(SaturatingAdd(EstimateValueBytes(built), kValuePad)));
+      out.values.push_back(std::move(built));
+      if (shape == PipelineCall::ResultShape::kExists) stop = true;
+      return Status::kSuccess;
     };
-    const auto& fn = ctx_->subquery_executor;
     if (fn.execute || fn.resolve) {
       ASSIGN_OR_RETURN(relational_detail::Relation, rel,
                        fn(*ctx_->txn, statement, outer_ptr));
-      describe(rel.schema);
-      RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
-        append(rel.schema, r.Count(), [&](size_t c) { return r[c]; });
+      RETURN_IF_FAIL(describe(rel.schema));
+      const size_t max_rows = shape == PipelineCall::ResultShape::kExists ? 1
+                              : shape == PipelineCall::ResultShape::kSingle
+                                  ? 2
+                                  : std::numeric_limits<size_t>::max();
+      Status append_status = Status::kSuccess;
+      RETURN_IF_FAIL(rel.ForEachRowBounded(max_rows, [&](const Row& r) -> bool {
+        append_status =
+            append(rel.schema, r.Count(), [&](size_t c) { return r[c]; });
+        return append_status.ok() && !stop;
       }));
+      RETURN_IF_FAIL(append_status);
     } else {
       const auto* entry = fn.calls ? fn.calls->Find(statement) : nullptr;
       if (!entry)
@@ -1330,15 +1411,18 @@ class PipelineEvaluationContext final : public EvaluationContext {
                            "unbound Pipeline IR call");
       RETURN_IF_FAIL(VisitCallBatches(
           *entry, *ctx_->txn, fn.frame, outer_ptr, {},
-          [&](const DataChunk& batch) {
+          [&](const DataChunk& batch) -> Status {
             for (size_t i = 0; i < batch.Size(); ++i) {
               const size_t row = batch.MapRowIndex(i);
-              append(entry->target->output_schema, batch.ColumnCount(),
-                     [&](size_t c) { return batch.ColumnAt(c).ValueAt(row); });
+              RETURN_IF_FAIL(append(
+                  entry->target->output_schema, batch.ColumnCount(),
+                  [&](size_t c) { return batch.ColumnAt(c).ValueAt(row); }));
+              if (stop) return Status::kSuccess;
             }
             return Status::kSuccess;
-          }));
-      describe(entry->target->output_schema);
+          },
+          &stop));
+      RETURN_IF_FAIL(describe(entry->target->output_schema));
     }
     return out;
   }
@@ -1346,6 +1430,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
   static constexpr size_t kMaxSubqueryCacheEntries = 4096;
   static constexpr size_t kMaxSubqueryCacheValues = 16384;
   static constexpr size_t kMaxSubqueryCacheBytes = size_t{16} << 20;
+  static constexpr size_t kMaxSharedScalarBytes = size_t{64} << 10;
 
   struct CachedResult {
     std::optional<SubqueryResult> result;
@@ -1484,7 +1569,8 @@ class PipelineEvaluationContext final : public EvaluationContext {
     if (!call || !call->cacheable || !call->error.ok()) return {};
     std::string key;
     Encoder enc(key);
-    enc << static_cast<uint64_t>(call->root);
+    enc << static_cast<uint64_t>(call->root)
+        << static_cast<uint8_t>(call->result_shape);
     for (size_t i = 0; i < call->captures.size(); ++i) {
       if (!outer_row || !outer_schema) return {};
       auto off = call->PhysicalSlot(i, *outer_schema);
@@ -1524,8 +1610,8 @@ struct StageFrame {
   std::mutex source_mu;
   std::atomic<bool> stop{};
   using SharedScalar = PipelineEvaluationContext::SharedScalar;
-  QueryMemoryGrant::LocalBatchCache scalar_charge;
-  std::unique_ptr<SharedScalar[]> shared;
+  using SharedScalarPool = PipelineEvaluationContext::SharedScalarPool;
+  std::unique_ptr<SharedScalarPool> shared;
   size_t dop{1};
   bool parallel_pull{}, weighted{}, drained{};
   // The queue mutex protects pending, remaining and all work links.
@@ -1586,16 +1672,20 @@ struct StageFrame {
     }
 
     tasks.resize(dop);
-    scalar_charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+    shared.reset();
     const auto& fn = ctx->subquery_executor;
     if (dop > 1 && fn.calls && !fn.execute && !fn.resolve &&
         !ctx->grant.SpillRequested()) {
       const size_t n = fn.calls->entries.size();
       // One fixed-width value per slot and its allocation overhead.
-      if (n && n <= 4096 &&
-          scalar_charge.Reserve(n *
-                                (sizeof(SharedScalar) + sizeof(Value) + 64)))
-        shared = std::make_unique<SharedScalar[]>(n);
+      if (n && n <= 4096) {
+        auto pool = std::make_unique<SharedScalarPool>();
+        pool->charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+        if (pool->Reserve(n * (sizeof(SharedScalar) + sizeof(Value) + 64))) {
+          pool->slots = std::make_unique<SharedScalar[]>(n);
+          shared = std::move(pool);
+        }
+      }
     }
 
     return Status::kSuccess;
@@ -1669,7 +1759,6 @@ struct StageFrame {
       for (const auto& op : stage->operators) op->ReleaseScratch();
     }
     shared.reset();
-    scalar_charge.ReleaseAll();
     const auto done = stage->layout->completion;
     RETURN_IF_FAIL(stage->sink->Combine(ctx));
     RETURN_IF_FAIL(ctx->CheckCancelled());
