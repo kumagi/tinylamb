@@ -191,7 +191,7 @@ struct LsmTreeState {
 // along with fuzzy checkpointing and commit-filtered fuzzy recovery.
 class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
-  static constexpr uint32_t kFuzzyCheckpointVersion = 5;
+  static constexpr uint32_t kFuzzyCheckpointVersion = 6;
 
   static StatusOr<std::unique_ptr<PageManager>> Create(
       std::string_view db_name, size_t capacity = 0,

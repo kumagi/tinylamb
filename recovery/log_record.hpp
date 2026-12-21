@@ -48,7 +48,7 @@ enum class LogType : uint8_t {
 // Logical LSM & block mutation record for WAL persistence and fuzzy recovery.
 struct LogRecord {
   static constexpr uint16_t kLogRecordMagic = 0x4C53;  // "LS"
-  static constexpr uint16_t kCurrentVersion = 9;
+  static constexpr uint16_t kCurrentVersion = 10;
   // Upper bound on keys in one kLsmPutBatch record; writers split above it.
   static constexpr size_t kMaxLsmBatchKeys = 4096;
 

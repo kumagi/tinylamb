@@ -2,7 +2,7 @@
 
 Current implementation, verified against `recovery/log_record.hpp`,
 `recovery/log_record.cpp`, `recovery/logger.cpp`, and
-`recovery/recovery_manager.cpp` on 2026-12-13.
+`recovery/recovery_manager.cpp` on 2026-12-21.
 
 Catalog rows use the [column encoding](value_storage.md). ARRAY and STRUCT
 require the version marker in attribute bit 7. Bit 6 indicates a recursively
@@ -35,7 +35,7 @@ snapshot and recycling no WAL) when the WAL is empty (`snap_lsn == 0`).
 Otherwise it chooses `min(buffered_end_at_capture, oldest_active_first_lsn)`,
 waits for WAL durability, and persists committed row/LSM state with that replay
 anchor in `<db>.db`.
-The snapshot magic is `TLSMCKP1`, version 5 (includes the out-of-line blob store directory). Incremental LSM checkpointing tracks per-tree dirty state since the last checkpoint so unmodified LSM trees reuse their existing disk runs without rewriting unchanged SSTables while preserving the same `TLSMCKP1` v5 format and replay-anchor invariant. It has no DPT/ATT and no checkpoint
+The snapshot magic is `TLSMCKP1`, version 6 (includes the out-of-line blob store directory and native temporal `ValueType` tags `9..12`). Incremental LSM checkpointing tracks per-tree dirty state since the last checkpoint so unmodified LSM trees reuse their existing disk runs without rewriting unchanged SSTables while preserving the same `TLSMCKP1` v6 format and replay-anchor invariant. It has no DPT/ATT and no checkpoint
 WAL records or `.last_checkpoint` sidecar are emitted. Successful publication
 allows whole WAL segments below the anchor to be recycled. After recycling,
 the recovery reader drops its cached descriptors below the actual retained
@@ -45,18 +45,20 @@ full-page-image geometry requirement or full-page-image retention term.
 See [recovery invariants](recovery_invariants.md) and
 [page format](page_format.md).
 
-## Record version 9
+## Record version 10
 
-Only `LogRecord::kCurrentVersion = 9` is accepted (v9 adds `kValueChunk` and
-`kValueSeal` for out-of-line BYTES/VARCHAR values; v8 added `kLsmPutBatch`).
-Versions 1–8 from earlier storage implementations are rejected, not
-transparently upgraded; an older binary fails its version check on a version-9
+Only `LogRecord::kCurrentVersion = 10` is accepted (v10 bumps the format for
+native temporal `ValueType` tags `kTimestamp=9`, `kDatetime=10`, `kTime=11`,
+and `kInterval=12` in persisted row/catalog/key payloads; v9 added `kValueChunk`
+and `kValueSeal` for out-of-line BYTES/VARCHAR values; v8 added `kLsmPutBatch`).
+Versions 1–9 from earlier storage implementations are rejected, not
+transparently upgraded; an older binary fails its version check on a version-10
 record instead of decoding it (ADR 0011: reload the database).
 
 | Offset | Field | Bytes | Encoding |
 |---:|---|---:|---|
 | 0 | magic | 2 | native-endian integer `0x4C53` |
-| 2 | version | 2 | native-endian integer 9 |
+| 2 | version | 2 | native-endian integer 10 |
 | 4 | total length, including CRC | 4 | native-endian unsigned |
 | 8 | previous transaction-record LSN | 8 | big-endian |
 | 16 | owner transaction ID | 8 | big-endian |
@@ -67,7 +69,7 @@ record instead of decoding it (ADR 0011: reload the database).
 
 The minimum record length is 30 bytes. Page IDs and slots use the big-endian
 serdes helpers. Strings use a native-endian uint32 length followed by bytes.
-Thus version 9 is **not an architecture-independent interchange format**: its
+Thus version 10 is **not an architecture-independent interchange format**: its
 header, string lengths, `kValueSeal` body, and CRC retain host byte order. Do
 not copy WAL between hosts of different endianness. A portable encoding needs a
 new version and an explicit migration; changing readers alone would reinterpret

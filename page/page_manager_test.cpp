@@ -1458,7 +1458,7 @@ TEST_F(PageManagerTest, CompactNonResidentDirectoryAndRejectsV3Checkpoint) {
   {
     uint32_t ver = 0;
     std::memcpy(&ver, ckpt_bytes.data() + ver_pos, sizeof(ver));
-    ASSERT_EQ(ver, 5U);
+    ASSERT_EQ(ver, 6U);
   }
   const std::string bad_path = prefix_ + ".db.v3";
   const uint32_t v3 = 3;
@@ -2553,11 +2553,36 @@ TEST_F(PageManagerTest,
 
   EXPECT_EQ(status, Status::kCorrupt);
   EXPECT_EQ(status.GetMessage(),
-            "unsupported checkpoint format version 4 (expected 5)");
+            "unsupported checkpoint format version 4 (expected 6)");
   EXPECT_FALSE(loaded);
   EXPECT_EQ(replay_start, 0U);
   legacy_pm.reset();
   std::ignore = std::remove(legacy_path.c_str());
+
+  // Also reject v5 (immediately prior to U3 native temporal ValueType tags).
+  const std::string v5_path = prefix_ + ".v5.db";
+  const uint32_t v5 = 5U;
+  std::memcpy(bytes.data() + 8, &v5, sizeof(v5));
+  const uint32_t v5_crc = Crc32C(bytes.data(), bytes.size() - sizeof(uint32_t));
+  std::memcpy(bytes.data() + bytes.size() - sizeof(uint32_t), &v5_crc,
+              sizeof(v5_crc));
+  {
+    std::ofstream out(v5_path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(out.good());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, v5_pm,
+                        PageManager::Create(v5_path, 64, true));
+  replay_start = 42;
+  loaded = true;
+  const Status v5_status = v5_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
+  EXPECT_EQ(v5_status, Status::kCorrupt);
+  EXPECT_EQ(v5_status.GetMessage(),
+            "unsupported checkpoint format version 5 (expected 6)");
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(replay_start, 0U);
+  v5_pm.reset();
+  std::ignore = std::remove(v5_path.c_str());
 }
 
 TEST_F(PageManagerTest,

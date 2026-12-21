@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "common/crc32c.hpp"
 #include "gtest/gtest.h"
 #include "recovery/log_record.hpp"
 
@@ -98,12 +99,18 @@ TEST(LogRecordBatchTest, RejectsMalformedBatches) {
 }
 
 TEST(LogRecordBatchTest, RejectsTheOldVersion) {
-  std::string bytes = Batch({"a"}).Serialize();
-  const uint16_t old_version = 7;
-  std::memcpy(bytes.data() + 2, &old_version, sizeof(old_version));
+  EXPECT_EQ(LogRecord::kCurrentVersion, 10U);
+  for (const uint16_t old_version : {uint16_t{7}, uint16_t{8}, uint16_t{9}}) {
+    std::string bytes = Batch({"a"}).Serialize();
+    std::memcpy(bytes.data() + 2, &old_version, sizeof(old_version));
+    const uint32_t crc = Crc32C(bytes.data(), bytes.size() - sizeof(uint32_t));
+    std::memcpy(bytes.data() + bytes.size() - sizeof(uint32_t), &crc,
+                sizeof(crc));
 
-  LogRecord decoded;
-  EXPECT_EQ(decoded.Deserialize(bytes.data(), bytes.size()), 0U);
+    LogRecord decoded;
+    EXPECT_EQ(decoded.Deserialize(bytes.data(), bytes.size()), 0U)
+        << old_version;
+  }
 }
 
 }  // namespace
