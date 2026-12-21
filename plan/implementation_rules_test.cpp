@@ -1,0 +1,854 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "plan/implementation_rules.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "common/constants.hpp"
+#include "common/join_kind.hpp"
+#include "common/random_string.hpp"
+#include "common/status_or.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/detail/hash_join_mode.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
+#include "expression/expression.hpp"
+#include "expression/named_expression.hpp"
+#include "expression/statement.hpp"
+#include "index/index_schema.hpp"
+#include "plan/cascades.hpp"
+#include "plan/empty_plan.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/index_only_scan_plan.hpp"
+#include "plan/index_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
+#include "plan/merge_join_plan.hpp"
+#include "plan/plan.hpp"
+#include "plan/product_plan.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/values_plan.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+namespace {
+
+using cascades::BestPlan;
+using cascades::GroupId;
+using cascades::ImplementationRule;
+using cascades::ImplementationRuleSet;
+using cascades::LogicalExpression;
+using cascades::LogicalOperator;
+using cascades::Memo;
+using cascades::PhysicalProperties;
+using cascades::PlanAlternative;
+using cascades::RuleContext;
+
+const ImplementationRule& FindRule(std::string_view name) {
+  for (const ImplementationRule& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() == name) {
+      return rule;
+    }
+  }
+  ADD_FAILURE() << "missing implementation rule: " << name;
+  return DefaultImplementationRules().Rules().front();
+}
+
+Expression MakeEq(std::string_view lt, std::string_view lc, std::string_view rt,
+                  std::string_view rc,
+                  BinaryOperation op = BinaryOperation::kEquals) {
+  return BinaryExpressionExp(
+      ColumnValueExp(ColumnName(std::string(lt), std::string(lc))), op,
+      ColumnValueExp(ColumnName(std::string(rt), std::string(rc))));
+}
+
+Expression MakeExistsSubquery(std::string_view outer_tbl,
+                              std::string_view outer_col) {
+  Expression sub_pred = MakeEq("s", "k", outer_tbl, outer_col);
+  auto sub = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("1", ConstantValueExp(Value(int64_t{1})))},
+      std::vector<std::string>{"s"}, std::move(sub_pred));
+  return QueryExpressionExp(std::move(sub), nullptr, /*exists=*/true,
+                            /*negated=*/false);
+}
+
+class ImplementationRulesTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSIGN_OR_ASSERT_FAIL(
+        std::unique_ptr<Database>, db,
+        Database::Create("impl_rules_test-" + RandomString()));
+    db_ = std::move(db);
+
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, dim,
+        db_->CreateTable(ctx, Schema("dim", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, fact,
+        db_->CreateTable(ctx,
+                         Schema("fact", {Column("k", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, other,
+        db_->CreateTable(ctx,
+                         Schema("other", {Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 5; ++i) {
+      ASSERT_SUCCESS(
+          dim.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          fact.Insert(ctx.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      ASSERT_SUCCESS(
+          other.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        ctx, "fact",
+        IndexSchema("idx_fact_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  void TearDown() override {
+    if (db_ != nullptr) {
+      db_->DeleteAll();
+    }
+  }
+
+  static Plan MakeValuesLeaf(std::string_view rel) {
+    return std::make_shared<ValuesPlan>(
+        Schema(std::string(rel), {Column("k", ValueType::kInt64),
+                                  Column("v", ValueType::kInt64)}),
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                         Row({Value(int64_t{2}), Value(int64_t{20})})});
+  }
+
+  std::unique_ptr<Database> db_;
+};
+
+TEST_F(ImplementationRulesTest, DefaultRuleSetHas44ConsolidatedRules) {
+  const ImplementationRuleSet& rules = DefaultImplementationRules();
+
+  EXPECT_EQ(rules.Rules().size(), 44U);
+  for (const std::string_view present :
+       {"sort", "outer_hash_join", "outer_merge_join", "nested_loop_join",
+        "outer_nested_loop", "semi_nested_loop", "anti_nested_loop",
+        "mark_single_join"}) {
+    EXPECT_TRUE(rules.Contains(present)) << present;
+  }
+  for (const std::string_view removed :
+       {"sort_external_merge", "batch_nested_loop", "batch_nested_loop_outer",
+        "batch_nested_loop_semi", "batch_nested_loop_anti"}) {
+    EXPECT_FALSE(rules.Contains(removed)) << removed;
+  }
+}
+
+TEST_F(ImplementationRulesTest, OuterHashAndOuterMergeAreIndependentRules) {
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = MakeValuesLeaf("l"), .estimated_rows = 10.0},
+      BestPlan{.plan = MakeValuesLeaf("r"), .estimated_rows = 20.0}};
+  const ImplementationRule& outer_hash = FindRule("outer_hash_join");
+  const ImplementationRule& outer_merge = FindRule("outer_merge_join");
+  const std::vector<std::pair<uint8_t, JoinKind>> kinds{
+      {0, JoinKind::kLeftOuter},
+      {1, JoinKind::kRightOuter},
+      {2, JoinKind::kFullOuter}};
+
+  for (const auto& [jt, expected_kind] : kinds) {
+    SCOPED_TRACE(static_cast<int>(jt));
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kOuterJoin;
+    le.join_type = jt;
+    le.predicate = MakeEq("l", "k", "r", "k");
+
+    const auto hash_alts = outer_hash.Apply(
+        memo, root, le, children, PhysicalProperties{}, RuleContext::Empty());
+    const auto merge_alts = outer_merge.Apply(
+        memo, root, le, children, PhysicalProperties{}, RuleContext::Empty());
+
+    ASSERT_EQ(hash_alts.size(), 1U);
+    const auto prod =
+        std::dynamic_pointer_cast<ProductPlan>(hash_alts.front().plan);
+    ASSERT_NE(prod, nullptr);
+    EXPECT_EQ(prod->Kind(), expected_kind);
+    EXPECT_EQ(std::dynamic_pointer_cast<MergeJoinPlan>(hash_alts.front().plan),
+              nullptr);
+
+    ASSERT_EQ(merge_alts.size(), 1U);
+    const auto merge =
+        std::dynamic_pointer_cast<MergeJoinPlan>(merge_alts.front().plan);
+    ASSERT_NE(merge, nullptr);
+    EXPECT_EQ(merge->Kind(), expected_kind);
+
+    PhysicalProperties need_pos;
+    need_pos.require_row_position = true;
+    EXPECT_TRUE(
+        outer_hash
+            .Apply(memo, root, le, children, need_pos, RuleContext::Empty())
+            .empty());
+    EXPECT_TRUE(
+        outer_merge
+            .Apply(memo, root, le, children, need_pos, RuleContext::Empty())
+            .empty());
+
+    le.predicate =
+        MakeEq("l", "k", "r", "k", BinaryOperation::kIsNotDistinctFrom);
+    const auto ns_hash = outer_hash.Apply(
+        memo, root, le, children, PhysicalProperties{}, RuleContext::Empty());
+    const auto ns_merge = outer_merge.Apply(
+        memo, root, le, children, PhysicalProperties{}, RuleContext::Empty());
+    ASSERT_EQ(ns_hash.size(), 1U);
+    const auto ns_prod =
+        std::dynamic_pointer_cast<ProductPlan>(ns_hash.front().plan);
+    ASSERT_NE(ns_prod, nullptr);
+    EXPECT_EQ(ns_prod->KeyNullSafe(), (std::vector<bool>{true}));
+    EXPECT_TRUE(ns_merge.empty());
+  }
+}
+
+TEST_F(ImplementationRulesTest,
+       OuterNestedLoopCoversAllOuterKindsAndEquiSubqueryGap) {
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = MakeValuesLeaf("l"), .estimated_rows = 10.0},
+      BestPlan{.plan = MakeValuesLeaf("r"), .estimated_rows = 20.0}};
+  const ImplementationRule& outer_nl = FindRule("outer_nested_loop");
+  const ImplementationRule& outer_hash = FindRule("outer_hash_join");
+  const ImplementationRule& outer_merge = FindRule("outer_merge_join");
+  ImplementationRuleSet no_outer_hash = DefaultImplementationRules();
+  ASSERT_TRUE(no_outer_hash.Remove("outer_hash_join"));
+  RuleContext no_hash_ctx;
+  no_hash_ctx.implementation_rules = &no_outer_hash;
+  const Expression equi = MakeEq("l", "k", "r", "k");
+  const Expression non_equi =
+      MakeEq("l", "k", "r", "k", BinaryOperation::kLessThan);
+  const Expression equi_subq = BinaryExpressionExp(
+      equi, BinaryOperation::kAnd, MakeExistsSubquery("r", "k"));
+  const std::vector<std::pair<uint8_t, JoinKind>> kinds{
+      {0, JoinKind::kLeftOuter},
+      {1, JoinKind::kRightOuter},
+      {2, JoinKind::kFullOuter}};
+
+  for (const auto& [jt, expected_kind] : kinds) {
+    SCOPED_TRACE(static_cast<int>(jt));
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kOuterJoin;
+    le.join_type = jt;
+
+    le.predicate = equi;
+    EXPECT_TRUE(outer_nl
+                    .Apply(memo, root, le, children, PhysicalProperties{},
+                           RuleContext::Empty())
+                    .empty());
+    const auto fb = outer_nl.Apply(memo, root, le, children,
+                                   PhysicalProperties{}, no_hash_ctx);
+    ASSERT_EQ(fb.size(), 1U);
+    const auto fb_prod = std::dynamic_pointer_cast<ProductPlan>(fb[0].plan);
+    ASSERT_NE(fb_prod, nullptr);
+    EXPECT_EQ(fb_prod->Kind(), expected_kind);
+    EXPECT_TRUE(fb_prod->PrefersBatchNestedLoop());
+
+    le.predicate = non_equi;
+    const auto ne = outer_nl.Apply(memo, root, le, children,
+                                   PhysicalProperties{}, RuleContext::Empty());
+    ASSERT_EQ(ne.size(), 1U);
+    const auto ne_prod = std::dynamic_pointer_cast<ProductPlan>(ne[0].plan);
+    ASSERT_NE(ne_prod, nullptr);
+    EXPECT_EQ(ne_prod->Kind(), expected_kind);
+    EXPECT_TRUE(ne_prod->PrefersBatchNestedLoop());
+
+    le.predicate = equi_subq;
+    EXPECT_TRUE(outer_hash
+                    .Apply(memo, root, le, children, PhysicalProperties{},
+                           RuleContext::Empty())
+                    .empty());
+    EXPECT_TRUE(outer_merge
+                    .Apply(memo, root, le, children, PhysicalProperties{},
+                           RuleContext::Empty())
+                    .empty());
+    const auto sq = outer_nl.Apply(memo, root, le, children,
+                                   PhysicalProperties{}, RuleContext::Empty());
+    ASSERT_EQ(sq.size(), 1U);
+    const auto sq_prod = std::dynamic_pointer_cast<ProductPlan>(sq[0].plan);
+    ASSERT_NE(sq_prod, nullptr);
+    EXPECT_EQ(sq_prod->Kind(), expected_kind);
+    EXPECT_TRUE(sq_prod->PrefersBatchNestedLoop());
+    EXPECT_NE(sq_prod->ResidualNote(), nullptr);
+  }
+
+  LogicalExpression bad = memo.Get(root).expressions.front();
+  bad.operation = LogicalOperator::kOuterJoin;
+  bad.join_type = 3;
+  bad.predicate = non_equi;
+  EXPECT_TRUE(outer_nl
+                  .Apply(memo, root, bad, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                  .empty());
+  bad.join_type = 0;
+  bad.predicate = std::nullopt;
+  EXPECT_TRUE(outer_nl
+                  .Apply(memo, root, bad, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                  .empty());
+}
+
+TEST_F(ImplementationRulesTest,
+       SemiAndAntiNestedLoopConsolidationAndNullAwareGuard) {
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = MakeValuesLeaf("l"), .estimated_rows = 10.0},
+      BestPlan{.plan = MakeValuesLeaf("r"), .estimated_rows = 20.0}};
+  const Expression equi = MakeEq("l", "k", "r", "k");
+  const Expression non_equi =
+      MakeEq("l", "k", "r", "k", BinaryOperation::kLessThan);
+  const Expression equi_subq = BinaryExpressionExp(
+      equi, BinaryOperation::kAnd, MakeExistsSubquery("r", "k"));
+
+  struct Case {
+    LogicalOperator op;
+    JoinKind kind;
+    std::string_view nl_name;
+    std::string_view hash_name;
+    std::string_view merge_name;
+  };
+  const std::vector<Case> cases{
+      {LogicalOperator::kSemiJoin, JoinKind::kSemi, "semi_nested_loop",
+       "semi_hash_join", "semi_merge_join"},
+      {LogicalOperator::kAntiJoin, JoinKind::kAnti, "anti_nested_loop",
+       "anti_hash_join", "anti_merge_join"},
+  };
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.nl_name);
+    const ImplementationRule& nl = FindRule(tc.nl_name);
+    const ImplementationRule& hj = FindRule(tc.hash_name);
+    const ImplementationRule& mj = FindRule(tc.merge_name);
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = tc.op;
+    le.join_type = 0;
+
+    le.predicate = equi;
+    EXPECT_TRUE(nl.Apply(memo, root, le, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                    .empty());
+
+    le.predicate = non_equi;
+    const auto ne = nl.Apply(memo, root, le, children, PhysicalProperties{},
+                             RuleContext::Empty());
+    ASSERT_EQ(ne.size(), 1U);
+    const auto ne_prod = std::dynamic_pointer_cast<ProductPlan>(ne[0].plan);
+    ASSERT_NE(ne_prod, nullptr);
+    EXPECT_EQ(ne_prod->Kind(), tc.kind);
+    EXPECT_TRUE(ne_prod->PrefersBatchNestedLoop());
+
+    le.predicate = equi_subq;
+    EXPECT_TRUE(hj.Apply(memo, root, le, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                    .empty());
+    EXPECT_TRUE(mj.Apply(memo, root, le, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                    .empty());
+    const auto sq = nl.Apply(memo, root, le, children, PhysicalProperties{},
+                             RuleContext::Empty());
+    ASSERT_EQ(sq.size(), 1U);
+    const auto sq_prod = std::dynamic_pointer_cast<ProductPlan>(sq[0].plan);
+    ASSERT_NE(sq_prod, nullptr);
+    EXPECT_EQ(sq_prod->Kind(), tc.kind);
+    EXPECT_TRUE(sq_prod->PrefersBatchNestedLoop());
+
+    le.predicate = ConstantValueExp(Value(false));
+    EXPECT_TRUE(nl.Apply(memo, root, le, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                    .empty());
+    le.predicate = ConstantValueExp(Value());
+    EXPECT_TRUE(nl.Apply(memo, root, le, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                    .empty());
+  }
+
+  const ImplementationRule& anti_nl = FindRule("anti_nested_loop");
+  LogicalExpression naa = memo.Get(root).expressions.front();
+  naa.operation = LogicalOperator::kAntiJoin;
+  naa.join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+  for (const Expression& pred : {non_equi, equi_subq}) {
+    naa.predicate = pred;
+    EXPECT_TRUE(anti_nl
+                    .Apply(memo, root, naa, children, PhysicalProperties{},
+                           RuleContext::Empty())
+                    .empty());
+  }
+}
+
+TEST_F(ImplementationRulesTest, NestedLoopJoinMergesPlainCrossAndBatchNonEqui) {
+  const ImplementationRule& nl = FindRule("nested_loop_join");
+  const Expression equi = MakeEq("l", "k", "r", "k");
+  const Expression non_equi =
+      MakeEq("l", "k", "r", "k", BinaryOperation::kLessThan);
+  const Expression equi_subq = BinaryExpressionExp(
+      equi, BinaryOperation::kAnd, MakeExistsSubquery("r", "k"));
+  const Plan lp = MakeValuesLeaf("l");
+  const Plan rp = MakeValuesLeaf("r");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 10.0},
+      BestPlan{.plan = rp, .estimated_rows = 20.0}};
+
+  Memo plain_memo;
+  const GroupId plain_root = plain_memo.Build({"l", "r"});
+  LogicalExpression le = plain_memo.Get(plain_root).expressions.front();
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = 0;
+
+  le.predicate = non_equi;
+  const auto ne = nl.Apply(plain_memo, plain_root, le, children,
+                           PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(ne.size(), 1U);
+  const auto ne_sel = std::dynamic_pointer_cast<SelectionPlan>(ne[0].plan);
+  ASSERT_NE(ne_sel, nullptr);
+  const auto ne_prod = std::dynamic_pointer_cast<ProductPlan>(ne_sel->Src());
+  ASSERT_NE(ne_prod, nullptr);
+  EXPECT_TRUE(ne_prod->PrefersBatchNestedLoop());
+
+  const std::vector<BestPlan> zero_unmeasured{
+      BestPlan{.plan = lp, .estimated_rows = 0.0},
+      BestPlan{.plan = rp, .estimated_rows = 0.0}};
+  const auto zero_ne = nl.Apply(plain_memo, plain_root, le, zero_unmeasured,
+                                PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(zero_ne.size(), 1U);
+  EXPECT_DOUBLE_EQ(zero_ne[0].local_cost, 0.8);
+
+  const std::vector<BestPlan> empty_left{
+      BestPlan{.plan = std::make_shared<EmptyPlan>(lp), .estimated_rows = 0.0},
+      BestPlan{.plan = rp, .estimated_rows = 0.0}};
+  const auto empty_ne = nl.Apply(plain_memo, plain_root, le, empty_left,
+                                 PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(empty_ne.size(), 1U);
+  EXPECT_DOUBLE_EQ(empty_ne[0].local_cost, 0.0);
+
+  for (const Expression& pred : {equi, equi_subq}) {
+    le.predicate = pred;
+    EXPECT_TRUE(nl.Apply(plain_memo, plain_root, le, children,
+                         PhysicalProperties{}, RuleContext::Empty())
+                    .empty());
+  }
+
+  le.predicate = std::nullopt;
+  const auto cross = nl.Apply(plain_memo, plain_root, le, children,
+                              PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(cross.size(), 1U);
+  const auto cross_prod = std::dynamic_pointer_cast<ProductPlan>(cross[0].plan);
+  ASSERT_NE(cross_prod, nullptr);
+  EXPECT_FALSE(cross_prod->PrefersBatchNestedLoop());
+
+  le.predicate = ConstantValueExp(Value(true));
+  const auto on_true = nl.Apply(plain_memo, plain_root, le, children,
+                                PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(on_true.size(), 1U);
+  const auto on_true_sel =
+      std::dynamic_pointer_cast<SelectionPlan>(on_true[0].plan);
+  ASSERT_NE(on_true_sel, nullptr);
+  const auto on_true_prod =
+      std::dynamic_pointer_cast<ProductPlan>(on_true_sel->Src());
+  ASSERT_NE(on_true_prod, nullptr);
+  EXPECT_FALSE(on_true_prod->PrefersBatchNestedLoop());
+
+  Memo eq_memo;
+  const GroupId eq_root = eq_memo.Build({"l", "r"}, {{equi, {"l", "r"}}});
+  LogicalExpression eq_le = eq_memo.Get(eq_root).expressions.front();
+  eq_le.operation = LogicalOperator::kJoin;
+  eq_le.join_type = 0;
+  eq_le.predicate = std::nullopt;
+  EXPECT_TRUE(nl.Apply(eq_memo, eq_root, eq_le, children, PhysicalProperties{},
+                       RuleContext::Empty())
+                  .empty());
+  eq_le.predicate = ConstantValueExp(Value(true));
+  EXPECT_TRUE(nl.Apply(eq_memo, eq_root, eq_le, children, PhysicalProperties{},
+                       RuleContext::Empty())
+                  .empty());
+
+  for (const JoinKind special : {JoinKind::kMark, JoinKind::kSingle}) {
+    le.join_type = static_cast<uint8_t>(special);
+    le.predicate = non_equi;
+    EXPECT_TRUE(nl.Apply(plain_memo, plain_root, le, children,
+                         PhysicalProperties{}, RuleContext::Empty())
+                    .empty());
+  }
+}
+
+TEST_F(ImplementationRulesTest,
+       HashJoinEmitsSingleModeCandidateAndModeIndependentLeftBuild) {
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  const Plan lp = MakeValuesLeaf("l");
+  const Plan rp = MakeValuesLeaf("r");
+  const Expression equi = MakeEq("l", "k", "r", "k");
+  const ImplementationRule& hj = FindRule("hash_join");
+
+  LogicalExpression inner = memo.Get(root).expressions.front();
+  inner.operation = LogicalOperator::kJoin;
+  inner.predicate = equi;
+  const std::vector<BestPlan> inner_children{
+      BestPlan{.plan = lp, .estimated_rows = 100.0},
+      BestPlan{.plan = rp, .estimated_rows = 100.0}};
+  RuleContext fit_ctx;
+  fit_ctx.operator_memory_budget_bytes = size_t{1} << 30;
+  RuleContext spill_ctx;
+  spill_ctx.operator_memory_budget_bytes = 64;
+
+  const auto fit_alts = hj.Apply(memo, root, inner, inner_children,
+                                 PhysicalProperties{}, fit_ctx);
+  const auto spill_alts = hj.Apply(memo, root, inner, inner_children,
+                                   PhysicalProperties{}, spill_ctx);
+
+  ASSERT_EQ(fit_alts.size(), 1U);
+  ASSERT_EQ(spill_alts.size(), 1U);
+  const auto fit_prod =
+      std::dynamic_pointer_cast<ProductPlan>(fit_alts[0].plan);
+  const auto spill_prod =
+      std::dynamic_pointer_cast<ProductPlan>(spill_alts[0].plan);
+  ASSERT_NE(fit_prod, nullptr);
+  ASSERT_NE(spill_prod, nullptr);
+  EXPECT_EQ(fit_prod->GetHashJoinMode(), HashJoinMode::kInMemory);
+  EXPECT_EQ(spill_prod->GetHashJoinMode(), HashJoinMode::kHybrid);
+  EXPECT_DOUBLE_EQ(fit_alts[0].local_cost, 200.0);
+  EXPECT_GT(spill_alts[0].local_cost, fit_alts[0].local_cost);
+
+  const std::vector<BestPlan> skew_children{
+      BestPlan{.plan = lp, .estimated_rows = 10.0},
+      BestPlan{.plan = rp, .estimated_rows = 1000.0}};
+  RuleContext mid_ctx;
+  mid_ctx.operator_memory_budget_bytes = 4096;
+  for (const auto& [op, name] :
+       std::vector<std::pair<LogicalOperator, std::string_view>>{
+           {LogicalOperator::kSemiJoin, "semi_hash_join"},
+           {LogicalOperator::kAntiJoin, "anti_hash_join"}}) {
+    SCOPED_TRACE(name);
+    const ImplementationRule& rule = FindRule(name);
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = op;
+    le.join_type = 0;
+    le.predicate = equi;
+
+    const auto check_modes = [&](const RuleContext& rctx,
+                                 HashJoinMode want_right_mode,
+                                 HashJoinMode want_left_mode) {
+      const auto alts =
+          rule.Apply(memo, root, le, skew_children, PhysicalProperties{}, rctx);
+      ASSERT_EQ(alts.size(), 2U);
+      const auto rb = std::dynamic_pointer_cast<ProductPlan>(alts[0].plan);
+      const auto lb = std::dynamic_pointer_cast<ProductPlan>(alts[1].plan);
+      ASSERT_NE(rb, nullptr);
+      ASSERT_NE(lb, nullptr);
+      EXPECT_FALSE(rb->BuildLeft());
+      EXPECT_TRUE(lb->BuildLeft());
+      EXPECT_EQ(rb->GetHashJoinMode(), want_right_mode);
+      EXPECT_EQ(lb->GetHashJoinMode(), want_left_mode);
+    };
+
+    check_modes(fit_ctx, HashJoinMode::kInMemory, HashJoinMode::kInMemory);
+    check_modes(mid_ctx, HashJoinMode::kHybrid, HashJoinMode::kInMemory);
+    check_modes(spill_ctx, HashJoinMode::kHybrid, HashJoinMode::kHybrid);
+
+    le.predicate =
+        MakeEq("l", "k", "r", "k", BinaryOperation::kIsNotDistinctFrom);
+    EXPECT_EQ(
+        rule.Apply(memo, root, le, skew_children, PhysicalProperties{}, fit_ctx)
+            .size(),
+        1U);
+
+    le.predicate = BinaryExpressionExp(
+        equi, BinaryOperation::kAnd,
+        MakeEq("l", "v", "r", "v", BinaryOperation::kLessThan));
+    EXPECT_EQ(
+        rule.Apply(memo, root, le, skew_children, PhysicalProperties{}, fit_ctx)
+            .size(),
+        1U);
+  }
+
+  LogicalExpression naa = memo.Get(root).expressions.front();
+  naa.operation = LogicalOperator::kAntiJoin;
+  naa.join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+  naa.predicate = equi;
+  EXPECT_EQ(
+      FindRule("anti_hash_join")
+          .Apply(memo, root, naa, skew_children, PhysicalProperties{}, fit_ctx)
+          .size(),
+      1U);
+}
+
+TEST_F(ImplementationRulesTest,
+       DynamicFilterProbeEligibilityIsSymmetricWithoutAnnotation) {
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl, ctx.GetTable("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ctx.GetTable("fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, other_tbl,
+                        ctx.GetTable("other"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                        ctx.GetStats("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                        ctx.GetStats("fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, other_st,
+                        ctx.GetStats("other"));
+  const Index& fact_idx = fact_tbl->GetIndex(0);
+
+  const Plan dim_scan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_st);
+  const Plan fact_scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_st);
+  const Plan other_scan = std::make_shared<FullScanPlan>(*other_tbl, *other_st);
+  const Plan fact_idx_scan = std::make_shared<IndexScanPlan>(
+      *fact_tbl, fact_idx, *fact_st, std::vector<Value>{}, std::vector<Value>{},
+      true, ConstantValueExp(Value(true)));
+  const Plan fact_ios = std::make_shared<IndexOnlyScanPlan>(
+      *fact_tbl, fact_idx, *fact_st, std::vector<Value>{}, std::vector<Value>{},
+      true, ConstantValueExp(Value(true)));
+  const Plan fact_proj = std::make_shared<ProjectionPlan>(
+      std::make_shared<RelationRenamePlan>(fact_scan, "fact", "fact"),
+      std::vector<ColumnName>{ColumnName("fact", "k")});
+  const Plan fact_wrapped = std::make_shared<SelectionPlan>(
+      fact_proj, ConstantValueExp(Value(true)), fact_proj->GetStats());
+  const Plan fact_inner_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "k")}, other_scan,
+      std::vector<ColumnName>{ColumnName("other", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  const Plan fact_semi_rb = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "k")}, other_scan,
+      std::vector<ColumnName>{ColumnName("other", "k")},
+      HashJoinMode::kInMemory, JoinKind::kSemi);
+  auto fact_semi_lb = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "k")}, other_scan,
+      std::vector<ColumnName>{ColumnName("other", "k")},
+      HashJoinMode::kInMemory, JoinKind::kSemi);
+  fact_semi_lb->PreferBuildLeft();
+  const Plan fact_left_outer = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "k")}, other_scan,
+      std::vector<ColumnName>{ColumnName("other", "k")},
+      HashJoinMode::kInMemory, JoinKind::kLeftOuter);
+  auto fact_shared_cte =
+      std::make_shared<RelationRenamePlan>(fact_scan, "fact", "fact");
+  fact_shared_cte->SetSharedCte(true);
+  const Plan fact_limited = std::make_shared<LimitPlan>(fact_scan, 100, 0);
+  const Plan fact_values = MakeValuesLeaf("fact");
+
+  const auto run_df =
+      [&](std::string_view rule_name, LogicalOperator op, uint8_t jt,
+          const Plan& lp, double lr, const Plan& rp, double rr,
+          bool sample_left = false, bool sample_right = false,
+          size_t budget = size_t{1} << 30) -> std::optional<bool> {
+    Memo memo;
+    const GroupId root = memo.Build({"dim", "fact"});
+    const GroupId gl = memo.EnsureGroup({"dim"});
+    const GroupId gr = memo.EnsureGroup({"fact"});
+    memo.Get(gl).sample_barrier = sample_left;
+    memo.Get(gr).sample_barrier = sample_right;
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = op;
+    le.join_type = jt;
+    le.predicate = MakeEq("dim", "k", "fact", "k");
+    RuleContext rctx;
+    rctx.operator_memory_budget_bytes = budget;
+    const std::vector<BestPlan> children{
+        BestPlan{.plan = lp, .estimated_rows = lr, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = rr, .group = gr}};
+    const auto alts = FindRule(rule_name).Apply(memo, root, le, children,
+                                                PhysicalProperties{}, rctx);
+    EXPECT_EQ(alts.size(), 1U);
+    if (alts.empty()) {
+      return std::nullopt;
+    }
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(alts[0].plan);
+    EXPECT_NE(prod, nullptr);
+    if (!prod || !prod->PrefersDynamicFilter()) {
+      return std::nullopt;
+    }
+    return prod->DynamicFilterBuildsLeft();
+  };
+
+  for (const Plan& probe : {fact_scan, fact_idx_scan, fact_ios, fact_wrapped,
+                            fact_inner_join, fact_semi_rb}) {
+    EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, dim_scan, 5.0,
+                     probe, 40000.0),
+              std::optional<bool>(true));
+    EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, probe, 40000.0,
+                     dim_scan, 5.0),
+              std::optional<bool>(false));
+  }
+
+  for (const Plan& rejected :
+       {Plan(fact_semi_lb), fact_left_outer, Plan(fact_shared_cte),
+        fact_limited, fact_values}) {
+    EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, dim_scan, 5.0,
+                     rejected, 40000.0),
+              std::nullopt);
+    EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, rejected, 40000.0,
+                     dim_scan, 5.0),
+              std::nullopt);
+  }
+
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, dim_scan, 5.0,
+                   fact_scan, 40000.0, false, /*sample_right=*/true),
+            std::nullopt);
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, fact_scan, 40000.0,
+                   dim_scan, 5.0, /*sample_left=*/true, false),
+            std::nullopt);
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kJoin, 0, dim_scan, 5.0,
+                   fact_scan, 40000.0, false, false, /*budget=*/64),
+            std::nullopt);
+
+  EXPECT_EQ(run_df("semi_hash_join", LogicalOperator::kSemiJoin, 0, fact_scan,
+                   40000.0, dim_scan, 5.0),
+            std::optional<bool>(false));
+  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 0, dim_scan,
+                   5.0, fact_scan, 40000.0),
+            std::optional<bool>(true));
+  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 0, fact_scan,
+                   40000.0, dim_scan, 5.0),
+            std::nullopt);
+  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 1, fact_scan,
+                   40000.0, dim_scan, 5.0),
+            std::optional<bool>(false));
+  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 1, dim_scan,
+                   5.0, fact_scan, 40000.0),
+            std::nullopt);
+
+  // The plan-stat build side (fact) is estimated to spill, while the cheap
+  // product side fits: the dynamic filter flips the build to the fitting side
+  // and the single candidate becomes an in-memory hash join.
+  {
+    const Plan wide_build = std::make_shared<ProductPlan>(other_scan, dim_scan);
+    const ProductPlan undirected(
+        fact_scan, std::vector<ColumnName>{ColumnName("fact", "k")}, wide_build,
+        std::vector<ColumnName>{ColumnName("other", "k")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    ASSERT_TRUE(undirected.BuildLeft());
+    Memo memo;
+    const GroupId root = memo.Build({"fact", "other", "dim"});
+    const GroupId gl = memo.EnsureGroup({"fact"});
+    const GroupId gr = memo.EnsureGroup({"other", "dim"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.join_type = 0;
+    le.predicate = MakeEq("fact", "k", "other", "k");
+    RuleContext rctx;
+    rctx.operator_memory_budget_bytes = size_t{64} << 10;
+    const std::vector<BestPlan> children{
+        BestPlan{.plan = fact_scan, .estimated_rows = 40000.0, .group = gl},
+        BestPlan{.plan = wide_build, .estimated_rows = 5.0, .group = gr}};
+
+    const auto alts =
+        FindRule("hash_join")
+            .Apply(memo, root, le, children, PhysicalProperties{}, rctx);
+
+    ASSERT_EQ(alts.size(), 1U);
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(alts[0].plan);
+    ASSERT_NE(prod, nullptr);
+    EXPECT_TRUE(prod->PrefersDynamicFilter());
+    EXPECT_FALSE(prod->DynamicFilterBuildsLeft());
+    EXPECT_FALSE(prod->BuildLeft());
+    EXPECT_EQ(prod->GetHashJoinMode(), HashJoinMode::kInMemory);
+  }
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest, ScanAndIndexJoinEarlyExitsOnUnindexedInputs) {
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl, ctx.GetTable("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ctx.GetTable("fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                        ctx.GetStats("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                        ctx.GetStats("fact"));
+  RuleContext rctx;
+  rctx.tables = {{"dim", dim_tbl}, {"fact", fact_tbl}};
+  rctx.statistics = {{"dim", dim_st}, {"fact", fact_st}};
+
+  Memo memo;
+  const GroupId root = memo.Build({"dim", "fact"});
+  const GroupId gdim = memo.EnsureGroup({"dim"});
+  const GroupId gfact = memo.EnsureGroup({"fact"});
+  memo.Get(gdim).filter = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("dim", "k")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const LogicalExpression dim_le{.operation = LogicalOperator::kScan,
+                                 .table = "dim"};
+
+  EXPECT_TRUE(FindRule("index_scan")
+                  .Apply(memo, gdim, dim_le, {}, PhysicalProperties{}, rctx)
+                  .empty());
+  EXPECT_EQ(FindRule("full_scan")
+                .Apply(memo, gdim, dim_le, {}, PhysicalProperties{}, rctx)
+                .size(),
+            1U);
+
+  const Plan dim_scan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_st);
+  const Plan fact_scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_st);
+  const ImplementationRule& idx_join = FindRule("index_join");
+
+  LogicalExpression join_le{.operation = LogicalOperator::kJoin,
+                            .children = {gdim, gfact},
+                            .predicate = MakeEq("dim", "k", "fact", "k")};
+  const std::vector<BestPlan> dim_fact{
+      BestPlan{.plan = dim_scan, .estimated_rows = 5.0, .group = gdim},
+      BestPlan{.plan = fact_scan, .estimated_rows = 200.0, .group = gfact}};
+  EXPECT_FALSE(
+      idx_join.Apply(memo, root, join_le, dim_fact, PhysicalProperties{}, rctx)
+          .empty());
+
+  join_le.predicate =
+      MakeEq("dim", "k", "fact", "k", BinaryOperation::kIsNotDistinctFrom);
+  EXPECT_TRUE(
+      idx_join.Apply(memo, root, join_le, dim_fact, PhysicalProperties{}, rctx)
+          .empty());
+
+  join_le.predicate =
+      MakeEq("dim", "k", "fact", "k", BinaryOperation::kLessThan);
+  EXPECT_TRUE(
+      idx_join.Apply(memo, root, join_le, dim_fact, PhysicalProperties{}, rctx)
+          .empty());
+
+  LogicalExpression rev_le{.operation = LogicalOperator::kJoin,
+                           .children = {gfact, gdim},
+                           .predicate = MakeEq("fact", "k", "dim", "k")};
+  const std::vector<BestPlan> fact_dim{
+      BestPlan{.plan = fact_scan, .estimated_rows = 200.0, .group = gfact},
+      BestPlan{.plan = dim_scan, .estimated_rows = 5.0, .group = gdim}};
+  EXPECT_TRUE(
+      idx_join.Apply(memo, root, rev_le, fact_dim, PhysicalProperties{}, rctx)
+          .empty());
+
+  LogicalExpression non_base_le{.operation = LogicalOperator::kJoin,
+                                .children = {gdim, root},
+                                .predicate = MakeEq("dim", "k", "fact", "k")};
+  EXPECT_TRUE(
+      idx_join
+          .Apply(memo, root, non_base_le, dim_fact, PhysicalProperties{}, rctx)
+          .empty());
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+}  // namespace
+}  // namespace tinylamb
