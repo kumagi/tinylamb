@@ -7020,7 +7020,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if ((features & SF::kHasWith) != 0U) {
     (void)InlineSingleUseGroupedCtes(&sel, ctx);
     (void)InlineSingleUseCtes(&sel);
-    (void)SpecializeDiscriminatedUnionAllCtes(&sel);
+    if (SpecializeDiscriminatedUnionAllCtes(&sel, &ctx)) {
+      clear_plan_cache_candidate();
+    }
     features = ComputeStatementFeatures(sel);
   }
   if (((features & SF::kHasDerivedSource) != 0U) &&
@@ -7030,7 +7032,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   LiftedCtes lifted;
   if ((features & SF::kHasWith) != 0U) {
-    cte_restriction_pushdowns_ += PushSharedCteRestrictions(&sel, ctx);
+    if (const size_t pushed = PushSharedCteRestrictions(&sel, ctx);
+        pushed > 0) {
+      cte_restriction_pushdowns_ += pushed;
+      plan_cache_exact_only_ = true;
+    }
     LiftRecursiveCtes(&sel, &lifted);
   } else {
     lifted.fully_covered = true;

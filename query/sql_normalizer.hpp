@@ -50,7 +50,8 @@ uint32_t ComputeStatementFeatures(const SelectStatement& select);
 bool InlineSingleUseCtes(SelectStatement* outer);
 bool InlineSingleUseGroupedCtes(SelectStatement* outer,
                                 TransactionContext& context);
-bool SpecializeDiscriminatedUnionAllCtes(SelectStatement* outer);
+bool SpecializeDiscriminatedUnionAllCtes(SelectStatement* outer,
+                                         TransactionContext* ctx = nullptr);
 size_t PushSharedCteRestrictions(SelectStatement* outer,
                                  TransactionContext& ctx);
 void ExpandStarWithModifiers(const NamedExpression& item,

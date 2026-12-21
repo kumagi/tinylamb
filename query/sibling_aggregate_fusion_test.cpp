@@ -13,8 +13,11 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "query/googlesql_ast.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_normalizer.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 
@@ -332,6 +335,103 @@ TEST_F(SiblingAggregateFusionTest, NonKeyJoinMembersAreNotFused) {
                    "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
                    "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
                    "ON a.n = b.total;"));
+}
+
+TEST_F(SiblingAggregateFusionTest,
+       InterveningOrTrailingRightFullOuterJoinStaysUnfused) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE mid (g INT64, w INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO mid VALUES (1, 100), (99, 200);");
+
+  const auto right_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT m.g, a.n, b.total FROM "
+             "(SELECT g, COUNT(*) AS n FROM events WHERE v > 50 GROUP BY g) a "
+             "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+             "ON a.g = b.g "
+             "RIGHT JOIN mid m ON m.g = a.g "
+             "ORDER BY m.g;");
+  EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 0U);
+  ASSERT_EQ(right_rows.size(), 2U);
+  EXPECT_EQ(right_rows[0][0], Value(1));
+  EXPECT_TRUE(right_rows[0][1].IsNull());
+  EXPECT_EQ(right_rows[1][0], Value(99));
+  EXPECT_TRUE(right_rows[1][1].IsNull());
+
+  const auto mid_left =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a.g, m.w, b.total FROM "
+             "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
+             "LEFT JOIN mid m ON m.g = a.g "
+             "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+             "ON a.g = b.g AND (m.w IS NULL OR m.w > 0) "
+             "ORDER BY a.g;");
+  EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 0U);
+  EXPECT_EQ(mid_left.size(), 4U);
+}
+
+TEST_F(SiblingAggregateFusionTest,
+       NonZeroRepDoesNotHoistLaterMemberOnPastInterveningTable) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE lhs (g INT64);");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE mid (g INT64, w INT64);");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO lhs VALUES (1), (2);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO mid VALUES (1, 4), (2, 999);");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT l.g, a.n, b.total FROM lhs l "
+             "JOIN (SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
+             "ON a.g = l.g "
+             "JOIN mid m ON m.g = l.g "
+             "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+             "ON b.g = a.g AND b.total = m.w;");
+  EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 1U);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(1));
+  EXPECT_EQ(rows[0][1], Value(2));
+  EXPECT_EQ(rows[0][2], Value(4));
+}
+
+TEST_F(SiblingAggregateFusionTest,
+       FilteredMemberHavingIsGuardedAgainstZeroWitness) {
+  // Groups g=1 and g=3 have 0 rows with v > 4; evaluating 10 / COUNT(*) before
+  // checking the witness __fw > 0 would divide by zero.
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a.g, a.n, b.c FROM "
+             "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
+             "JOIN (SELECT g, COUNT(*) AS c FROM events WHERE v > 4 GROUP BY g "
+             "      HAVING 10 / COUNT(*) >= 5) b "
+             "ON a.g = b.g ORDER BY a.g;");
+  EXPECT_EQ(engine_->LastFusedSiblingAggregates(), 1U);
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0], Value(2));
+  EXPECT_EQ(rows[1][0], Value(4));
+}
+
+TEST_F(SiblingAggregateFusionTest, DoesNotMutateSharedRepresentativeBody) {
+  const std::string sql =
+      "SELECT a.g, a.n, b.total FROM "
+      "(SELECT g, COUNT(*) AS n FROM events GROUP BY g) a "
+      "JOIN (SELECT g, SUM(v) AS total FROM events GROUP BY g) b "
+      "ON a.g = b.g";
+  const auto parsed = GoogleSqlFrontend::Parse(sql);
+  ASSERT_TRUE(parsed.ok);
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  ASSERT_TRUE(ast.HasValue());
+  auto stmt = GoogleSqlAstVisitor::Visit(*ast.Value()).MoveValue();
+  auto* sel = dynamic_cast<SelectStatement*>(stmt.get());
+  ASSERT_NE(sel, nullptr);
+  const auto orig_rep = sel->Sources()[0].query;
+  const size_t orig_sel_size = orig_rep->SelectList().size();
+  const std::string orig_first_name = orig_rep->SelectList()[0].name;
+
+  EXPECT_EQ(FuseSiblingDerivedAggregates(sel), 1U);
+
+  EXPECT_NE(sel->Sources()[0].query.get(), orig_rep.get());
+  EXPECT_EQ(orig_rep->SelectList().size(), orig_sel_size);
+  EXPECT_EQ(orig_rep->SelectList()[0].name, orig_first_name);
 }
 
 }  // namespace tinylamb

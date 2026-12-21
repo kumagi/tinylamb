@@ -28,6 +28,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
@@ -1469,12 +1470,12 @@ Expr FoldSimpleIntArith(const Expr& e) {  // NOLINT(misc-no-recursion)
   }
   const auto& b = e->AsBinaryExpression();
   Expr l = FoldSimpleIntArith(b.Left()), r = FoldSimpleIntArith(b.Right());
-  if (l && r && l->Type() == TT::kConstantValue &&
-      r->Type() == TT::kConstantValue) {
+  if (IsNonParamConstant(l) && IsNonParamConstant(r)) {
     const auto &lv = l->AsConstantValue().GetValue(),
                &rv = r->AsConstantValue().GetValue();
     int64_t out = 0;
-    if (lv.type == VT::kInt64 && rv.type == VT::kInt64 &&
+    if (!lv.IsNull() && !rv.IsNull() && !lv.IsUnsigned() && !rv.IsUnsigned() &&
+        lv.type == VT::kInt64 && rv.type == VT::kInt64 &&
         ((b.Op() == BO::kAdd &&
           !__builtin_add_overflow(lv.value.int_value, rv.value.int_value,
                                   &out)) ||
@@ -1659,7 +1660,7 @@ bool CteBodyTakesRestriction(Stmt& body, vector<Stmt*>* targets,
 }
 }  // namespace
 
-bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
+bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer, Txn* ctx) {
   if ((outer == nullptr) || outer->WithQueries().empty() ||
       !outer->WhereClause()) {
     return false;
@@ -1678,7 +1679,8 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
   auto extract_col_const_cmp = [&](const Expr& conj, const Str& alias_lower,
                                    bool allow_unqualified, Str* col_lower,
                                    BO* op_out, Value* val_out) -> bool {
-    if (!conj || conj->Type() != TT::kBinaryExp) {
+    if (!conj || conj->Type() != TT::kBinaryExp ||
+        ContainsParameterSlot(conj)) {
       return false;
     }
     const auto& bin = conj->AsBinaryExpression();
@@ -1692,7 +1694,7 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
     const Expr rhs = FoldSimpleIntArith(bin.Right());
     auto try_side = [&](const Expr& c_expr, const Expr& v_expr,
                         BO eff_op) -> bool {
-      if (!IsCol(c_expr) || !v_expr || v_expr->Type() != TT::kConstantValue) {
+      if (!IsCol(c_expr) || !IsNonParamConstant(v_expr)) {
         return false;
       }
       const auto& col = Col(c_expr);
@@ -1780,10 +1782,10 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
     }
     bool branches_ok = true;
     for (const Stmt& br : branches) {
-      if (br.SelectList().size() != ncols || !br.WithQueries().empty() ||
-          br.HasLimit() || br.Offset() != 0 || br.Distinct() ||
-          br.HasDistinctOn() || br.Qualify() || !br.UnionAll().empty() ||
-          br.GetSetOperationTree() ||
+      if (br.SelectList().size() != ncols || HasStar(br) ||
+          !br.WithQueries().empty() || br.HasLimit() || br.Offset() != 0 ||
+          br.Distinct() || br.HasDistinctOn() || br.Qualify() ||
+          !br.UnionAll().empty() || br.GetSetOperationTree() ||
           rd::StatementContainsVolatileFunction(br)) {
         branches_ok = false;
         break;
@@ -1807,6 +1809,200 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
       continue;
     }
 
+    // Refuse specialization when UNION ALL widens a column to a supertype
+    // (e.g. INT64 + DOUBLE, NULL + INT64, signed + unsigned, or differing
+    // collation/timestamp domain), because replacing the CTE with a single
+    // branch would silently drop the widened output type.
+    {
+      struct ColTypeSig {
+        VT vt{VT::kNull};
+        bool is_unsigned{false};
+        bool is_bool{false};
+        bool is_interval{false};
+        bool is_timestamp{false};
+        CivilKind civil_kind{CivilKind::kNone};
+        uint8_t collation{0};
+        bool known{false};
+        bool operator==(const ColTypeSig&) const noexcept = default;
+      };
+      const auto tag_to_vt = [](TT t) -> optional<VT> {
+        switch (t) {
+          case TT::kBigInt:
+            return VT::kInt64;
+          case TT::kDouble:
+            return VT::kDouble;
+          case TT::kNumeric:
+            return VT::kNumeric;
+          case TT::kVarChar:
+            return VT::kVarChar;
+          case TT::kBytes:
+            return VT::kBytes;
+          case TT::kDate:
+            return VT::kDate;
+          case TT::kArray:
+            return VT::kArray;
+          default:
+            return nullopt;
+        }
+      };
+      const auto infer_sig = [&](const auto& self, const Expr& e,
+                                 const Schema* sc) -> ColTypeSig {
+        if (!e) {
+          return {};
+        }
+        if (e->Type() == TT::kConstantValue) {
+          const auto& cv = e->AsConstantValue();
+          const Value& v = cv.GetValue();
+          return ColTypeSig{
+              .vt = v.type,
+              .is_unsigned = v.IsUnsigned(),
+              .is_bool = false,
+              .is_interval = v.IsInterval(),
+              .is_timestamp = cv.GetTextDomain() == TextDomain::kTimestamp,
+              .collation = v.Collation(),
+              .known = true};
+        }
+        if (sc == nullptr) {
+          return {};
+        }
+        if (e->Type() == TT::kColumnValue) {
+          const int off = sc->Offset(Col(e));
+          if (off < 0) {
+            return {};
+          }
+          const Column& c = sc->GetColumn(static_cast<size_t>(off));
+          return ColTypeSig{
+              .vt = c.Type(),
+              .is_unsigned = c.IsUnsigned(),
+              .is_bool = c.IsBool(),
+              .is_interval = c.IsInterval(),
+              .is_timestamp = c.GetTextDomain() == TextDomain::kTimestamp,
+              .civil_kind = c.GetCivilKind(),
+              .collation = c.GetCollation(),
+              .known = true};
+        }
+        if (e->Type() == TT::kAggregateExp) {
+          const auto& a = e->AsAggregateExpression();
+          const AT at = a.GetType();
+          if (at == AT::kCount) {
+            return ColTypeSig{.vt = VT::kInt64, .known = true};
+          }
+          if (In(at, AT::kMin, AT::kMax, AT::kAnyValue)) {
+            return self(self, a.Child(), sc);
+          }
+          if (at == AT::kSum) {
+            const ColTypeSig cs = self(self, a.Child(), sc);
+            if (cs.known && In(cs.vt, VT::kInt64, VT::kDouble, VT::kNumeric)) {
+              return ColTypeSig{
+                  .vt = cs.vt, .is_unsigned = cs.is_unsigned, .known = true};
+            }
+            return {};
+          }
+          if (at == AT::kAvg) {
+            const ColTypeSig cs = self(self, a.Child(), sc);
+            if (!cs.known) {
+              return {};
+            }
+            return ColTypeSig{
+                .vt = cs.vt == VT::kNumeric ? VT::kNumeric : VT::kDouble,
+                .known = true};
+          }
+          if (const auto k = CanonicalAggregateResultKind(at)) {
+            return ColTypeSig{.vt = *k, .known = true};
+          }
+          return {};
+        }
+        try {
+          const Type rt = e->ResultType(*sc);
+          const auto vt = tag_to_vt(rt.GetType());
+          if (!vt.has_value()) {
+            return {};
+          }
+          // Fail closed if an expression mixes unsigned or
+          // collated/timestamp/civil-time metadata that ResultType omits.
+          if (*vt == VT::kVarChar &&
+              CollationOfExpression(e) != Collation::kNone) {
+            return {};
+          }
+          for (const CN& cn : e->TouchedColumns()) {
+            const int off = sc->Offset(cn);
+            if (off < 0) {
+              return {};
+            }
+            const Column& c = sc->GetColumn(static_cast<size_t>(off));
+            if ((*vt == VT::kInt64 && (c.IsUnsigned() || c.IsBool())) ||
+                (*vt == VT::kVarChar &&
+                 (c.GetCollation() != 0 || c.IsInterval() ||
+                  c.GetTextDomain() == TextDomain::kTimestamp ||
+                  c.GetCivilKind() != CivilKind::kNone))) {
+              return {};
+            }
+          }
+          return ColTypeSig{.vt = *vt, .known = true};
+        } catch (const std::exception&) {
+          return {};
+        }
+      };
+      vector<Schema> branch_schemas;
+      bool types_ok = true;
+      if (ctx != nullptr) {
+        branch_schemas.reserve(branches.size());
+        for (const Stmt& br : branches) {
+          Schema bsc;
+          for (const Src& bs : br.Sources()) {
+            if (bs.table.empty() || bs.query || bs.unnest ||
+                bs.from_nested_join) {
+              types_ok = false;
+              break;
+            }
+            const bool shadowed_by_cte =
+                rg::any_of(outer->WithQueries(), [&](const auto& kv) {
+                  return !IdEq(kv.first, cte_name) && IdEq(kv.first, bs.table);
+                });
+            if (shadowed_by_cte) {
+              types_ok = false;
+              break;
+            }
+            auto t = ctx->GetTable(bs.table);
+            if (!t.HasValue() || !t.Value()) {
+              types_ok = false;
+              break;
+            }
+            bsc = bsc + rd::QualifySchema(t.Value()->GetSchema(),
+                                          SourceEffectiveName(bs));
+          }
+          if (!types_ok) {
+            break;
+          }
+          branch_schemas.push_back(std::move(bsc));
+        }
+      }
+      for (size_t ci = 0; types_ok && ci < ncols; ++ci) {
+        optional<ColTypeSig> expected;
+        for (size_t bi = 0; bi < branches.size(); ++bi) {
+          const Schema* sc = ctx != nullptr ? &branch_schemas[bi] : nullptr;
+          const ColTypeSig sig = infer_sig(
+              infer_sig, branches[bi].SelectList()[ci].expression, sc);
+          if (!sig.known) {
+            if (ctx != nullptr) {
+              types_ok = false;
+              break;
+            }
+            continue;
+          }
+          if (!expected.has_value()) {
+            expected = sig;
+          } else if (*expected != sig) {
+            types_ok = false;
+            break;
+          }
+        }
+      }
+      if (!types_ok) {
+        continue;
+      }
+    }
+
     vector<Str> out_names;
     out_names.reserve(ncols);
     std::unordered_map<Str, size_t> name_counts;
@@ -1827,7 +2023,7 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
       VT expected_vt = VT::kNull;
       for (const Stmt& br : branches) {
         const Expr& e = br.SelectList()[ci].expression;
-        if (!e || e->Type() != TT::kConstantValue) {
+        if (!IsNonParamConstant(e)) {
           all_const = false;
           break;
         }
@@ -1861,6 +2057,16 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
       if (!s.query && !s.unnest && s.table == cte_name) {
         if (!IsPlainDerivedSlot(s) || (i > 0 && !IsInnerOrCross(s.join_type))) {
           sites_ok = false;
+          break;
+        }
+        for (size_t j = i + 1; j < srcs.size(); ++j) {
+          if (srcs[j].join_type == JT::kRight ||
+              srcs[j].join_type == JT::kFull || srcs[j].from_nested_join) {
+            sites_ok = false;
+            break;
+          }
+        }
+        if (!sites_ok) {
           break;
         }
         const Str eff = s.alias.empty() ? cte_name : s.alias;
@@ -1901,8 +2107,12 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
         if (dit == disc_cols.end()) {
           continue;
         }
+        if (dit->second.front().type != val.type) {
+          // Cross-type comparison may coerce or error; do not prune on it.
+          continue;
+        }
         for (size_t bi = 0; bi < branches.size(); ++bi) {
-          if (dit->second[bi].type != val.type || !(dit->second[bi] == val)) {
+          if (!(dit->second[bi] == val)) {
             alive[bi] = false;
           }
         }
@@ -1918,6 +2128,25 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
       if (match_count != 1) {
         all_matched = false;
         break;
+      }
+      // Renaming branch `match_idx`'s SELECT aliases to branch 0's names must
+      // not break a bare alias reference inside that branch's own HAVING.
+      if (match_idx != 0 && branches[match_idx].Having()) {
+        const auto hcols = branches[match_idx].Having()->TouchedColumns();
+        for (size_t ci = 0; ci < ncols && all_matched; ++ci) {
+          const Str orig_name = Low(branches[match_idx].SelectList()[ci].name);
+          if (orig_name.empty() || orig_name == out_names[ci]) {
+            continue;
+          }
+          if (rg::any_of(hcols, [&](const CN& c) {
+                return c.schema.empty() && Low(c.name) == orig_name;
+              })) {
+            all_matched = false;
+          }
+        }
+        if (!all_matched) {
+          break;
+        }
       }
       chosen_branch.push_back(match_idx);
     }
@@ -1991,6 +2220,7 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
       // specialized consumer copy.
       bool outer_has_star = false;
       StrSet outer_used_cols;
+      std::function<void(const Stmt&)> collect_stmt_refs;
       auto collect_outer_refs = [&](const Expr& e) {
         if (!e) {
           return;
@@ -2000,14 +2230,83 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
             if (cn.schema.empty() || Low(cn.schema) == alias_lower) {
               outer_has_star = true;
             }
+          } else if (cn.schema.empty() && Low(cn.name) == alias_lower) {
+            // Whole-row struct reference to the source alias.
+            outer_has_star = true;
           } else if (cn.schema.empty() || Low(cn.schema) == alias_lower) {
             outer_used_cols.insert(Low(cn.name));
+          }
+        }
+        // TouchedColumns() does not descend into correlated subqueries.
+        VisitExpressionQueryNodes(e, [&](const Stmt* sub) {
+          if (sub != nullptr) {
+            collect_stmt_refs(*sub);
+          }
+        });
+      };
+      auto collect_source_refs = [&](const auto& self, const SelectSource& os,
+                                     bool include_nonlateral_query) -> void {
+        collect_outer_refs(os.join_condition);
+        collect_outer_refs(os.unnest);
+        if (os.query && (include_nonlateral_query || os.is_lateral)) {
+          collect_stmt_refs(*os.query);
+        }
+        for (const SelectSource& ns : os.nested_sources) {
+          self(self, ns, include_nonlateral_query);
+        }
+      };
+      std::unordered_set<const Stmt*> visited_stmts;
+      collect_stmt_refs = [&](const Stmt& st) {
+        if (!visited_stmts.insert(&st).second) {
+          return;
+        }
+        VisitStatementClauses(st, collect_outer_refs);
+        for (const SelectSource& os : st.Sources()) {
+          collect_source_refs(collect_source_refs, os, true);
+        }
+        for (const auto& [_, wb] : st.WithQueries()) {
+          if (wb) {
+            collect_stmt_refs(*wb);
+          }
+        }
+        for (const auto& ub : st.UnionAll()) {
+          if (ub) {
+            collect_stmt_refs(*ub);
+          }
+        }
+        if (const auto& tree = st.GetSetOperationTree()) {
+          if (tree->first) {
+            collect_stmt_refs(*tree->first);
+          }
+          for (const auto& tb : tree->branches) {
+            if (tb) {
+              collect_stmt_refs(*tb);
+            }
           }
         }
       };
       VisitStatementClauses(*outer, collect_outer_refs);
       for (const SelectSource& os : srcs) {
-        collect_outer_refs(os.join_condition);
+        collect_source_refs(collect_source_refs, os, false);
+      }
+      // Also preserve SELECT aliases referenced by the specialized branch's
+      // own HAVING / GROUP BY / ORDER BY clauses.
+      auto collect_spec_local = [&](const Expr& e) {
+        if (!e) {
+          return;
+        }
+        for (const CN& cn : e->TouchedColumns()) {
+          if (cn.schema.empty() && !cn.name.empty() && cn.name != "*") {
+            outer_used_cols.insert(Low(cn.name));
+          }
+        }
+      };
+      collect_spec_local(spec->Having());
+      for (const Expr& g : spec->GroupBy()) {
+        collect_spec_local(g);
+      }
+      for (const auto& o : spec->OrderBy()) {
+        collect_spec_local(o.expression);
       }
       if (!outer_has_star && !spec->SelectList().empty() &&
           spec->SelectList().size() == out_names.size()) {
@@ -2024,12 +2323,21 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
             return (agg.GetType() == AggregationType::kAnyValue ||
                     agg.GetType() == AggregationType::kMin ||
                     agg.GetType() == AggregationType::kMax) &&
-                   !agg.Distinct() && !agg.HasWhereFilter() &&
-                   !agg.HasInnerGroupBy() && agg.Child() &&
+                   !agg.Distinct() && !agg.NeedsGroupContext() &&
+                   !agg.HasWhereFilter() && !agg.HasInnerGroupBy() &&
+                   agg.Having() == AggregateHavingModifier::kNone &&
+                   !agg.HavingCondition() && agg.InnerOrderBy().empty() &&
+                   !agg.InnerLimit() && !agg.SecondaryArg() &&
+                   agg.TrailingArgs().empty() && agg.Child() &&
                    agg.Child()->Type() == TT::kColumnValue;
           }
           return false;
         };
+        const bool had_global_agg =
+            spec->GroupBy().empty() &&
+            rg::any_of(spec->SelectList(), [](const NE& it) {
+              return it.expression && rd::ContainsAggregate(it.expression);
+            });
         vector<NamedExpression> pruned_sel;
         pruned_sel.reserve(spec->SelectList().size());
         for (size_t ci = 0; ci < spec->SelectList().size(); ++ci) {
@@ -2039,7 +2347,11 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
             pruned_sel.push_back(item);
           }
         }
-        if (!pruned_sel.empty() &&
+        const bool keeps_global_agg =
+            !had_global_agg || rg::any_of(pruned_sel, [](const NE& it) {
+              return it.expression && rd::ContainsAggregate(it.expression);
+            });
+        if (!pruned_sel.empty() && keeps_global_agg &&
             pruned_sel.size() < spec->SelectList().size()) {
           spec->SetSelectList(std::move(pruned_sel));
         }
@@ -2096,13 +2408,29 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
         ok = false;
         break;
       }
-      for (const auto& s : cons->Sources()) {
+      const auto& csrcs = cons->Sources();
+      for (size_t si = 0; si < csrcs.size(); ++si) {
+        const auto& s = csrcs[si];
         if (s.table != name) {
           continue;
         }
         if (s.query || s.unnest || s.is_lateral || s.sample ||
+            s.from_nested_join || !s.using_columns.empty() ||
             !IsInnerOrCross(s.join_type)) {
           ok = false;
+          break;
+        }
+        // A later RIGHT/FULL JOIN makes this site null-supplying, so pushing a
+        // WHERE predicate (e.g. `cte.x IS NULL`) into `cte` would turn matched
+        // rows into NULL-extended rows.
+        for (size_t sj = si + 1; sj < csrcs.size(); ++sj) {
+          if (csrcs[sj].join_type == JT::kRight ||
+              csrcs[sj].join_type == JT::kFull || csrcs[sj].from_nested_join) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
           break;
         }
         sites.emplace_back(cons, s.alias.empty() ? name : s.alias);
@@ -2116,7 +2444,9 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
       ExprVec local;
       for (const auto& conj : SplitConjuncts(cons->WhereClause())) {
         if (!conj || !ReferencesOnly(conj, {alias}) ||
-            ContainsQueryExpression(conj)) {
+            ContainsQueryExpression(conj) ||
+            !DerivedExpressionIsImmutable(conj) || ContainsVolatileCall(conj) ||
+            ContainsParameterSlot(conj)) {
           continue;
         }
         Expr stripped = FoldSimpleIntArith(MapExpression(
@@ -2175,7 +2505,8 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
       }
     }
     auto tbl = ctx.GetTable(chosen);
-    if (!tbl.HasValue()) {
+    if (!tbl.HasValue() || !SafeToReduceEvaluationCountWithSchema(
+                               disj, tbl.Value()->GetSchema())) {
       continue;
     }
     auto stats = ctx.GetStats(chosen);
@@ -2687,6 +3018,11 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
   if ((outer == nullptr) || outer->Sources().size() < 2 || IsSetOp(*outer)) {
     return 0;
   }
+  if (rg::any_of(outer->Sources(), [](const Src& s) {
+        return s.from_nested_join || !s.using_columns.empty() || s.is_lateral;
+      })) {
+    return 0;
+  }
   std::unordered_map<Str, vector<FuseMember>> cands;
   for (size_t i = 0; i < outer->Sources().size(); ++i) {
     const auto& s = outer->Sources()[i];
@@ -2713,6 +3049,19 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
   }
   auto& members = *grp;
   const auto& rep = members.front();
+  const size_t last_mem_idx = members.back().index;
+  // Refuse intervening outer joins between fused siblings, and any subsequent
+  // RIGHT/FULL JOIN that would be turned into an INNER JOIN by lifting
+  // member ON/HAVING/witness predicates into the outer WHERE clause.
+  for (size_t i = rep.index + 1; i < outer->Sources().size(); ++i) {
+    const JT jt = outer->Sources()[i].join_type;
+    if (i < last_mem_idx && !IsInnerOrCross(jt)) {
+      return 0;
+    }
+    if (jt == JT::kRight || jt == JT::kFull) {
+      return 0;
+    }
+  }
   const auto& rkeys = rep.body->GroupBy();
   auto projects_key = [](const FuseMember& m, SV out, SV kc) {
     return rg::any_of(m.body->SelectList(), [&](const auto& it) {
@@ -2762,7 +3111,12 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
       }
     }
   }
-  const Str falias = "__fagg" + to_string(rep.index);
+  Str falias = "__fagg" + to_string(rep.index);
+  while (rg::any_of(outer->Sources(), [&](const Src& s) {
+    return IdEq(SourceEffectiveName(s), falias);
+  })) {
+    falias.push_back('_');
+  }
   StrSet forbidden;
   for (size_t mi = 0; mi < members.size(); ++mi) {
     auto& m = members[mi];
@@ -2843,18 +3197,9 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
         fused_list.emplace_back(fn, ae);
       }
     }
-    if (m.body->Having()) {
-      auto lifted = RebindFused(m.body->Having(), m, falias, true, true);
-      if (!lifted) {
-        return 0;
-      }
-      appended.push_back(std::move(*lifted));
-      if (auto il = RebindFused(m.body->Having(), m, "", true, true)) {
-        inner_having = AndExpr(std::move(inner_having), std::move(*il));
-      }
-    }
+    optional<Str> witness_name;
     if (mw) {
-      const Str fw = "__fw" + to_string(m.index);
+      Str fw = "__fw" + to_string(m.index);
       fused_list.emplace_back(
           fw, AggregateExpressionExp(
                   AT::kCount,
@@ -2864,8 +3209,33 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
         return BinExp(ColExp(q, fw), BO::kGreaterThan,
                       ConstantValueExp(Value(int64_t{0})));
       };
+      // Emit the witness guard BEFORE the member's HAVING so groups absent
+      // from this filtered member are filtered out first.
       appended.push_back(gt0(falias));
       inner_having = AndExpr(std::move(inner_having), gt0(""));
+      witness_name = std::move(fw);
+    }
+    if (m.body->Having()) {
+      auto guard_having = [&](Expr pred, const Str& q) -> Expr {
+        if (!witness_name.has_value()) {
+          return pred;
+        }
+        // Wrap in CASE so downstream AND-conjunct reordering can never
+        // evaluate e.g. `10 / COUNT(*)` when `__fw == 0`.
+        Expr gt0 = BinExp(ColExp(q, *witness_name), BO::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0})));
+        return CaseExpressionExp({{std::move(gt0), std::move(pred)}},
+                                 ConstantValueExp(Value(false)));
+      };
+      auto lifted = RebindFused(m.body->Having(), m, falias, true, true);
+      if (!lifted) {
+        return 0;
+      }
+      appended.push_back(guard_having(std::move(*lifted), falias));
+      if (auto il = RebindFused(m.body->Having(), m, "", true, true)) {
+        inner_having =
+            AndExpr(std::move(inner_having), guard_having(std::move(*il), ""));
+      }
     }
   }
   auto rebind_all = [&](const Expr& e, bool map_aggs) -> optional<Expr> {
@@ -2892,10 +3262,13 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
     if (!r) {
       return 0;
     }
-    if (rep.index == 0) {
-      appended.push_back(std::move(*r));
-    } else {
+    // Only the representative's own ON condition is guaranteed to reference
+    // solely sources in scope at `rep.index`; later members' ON conditions may
+    // reference intervening tables and belong in the outer WHERE clause.
+    if (rep.index != 0 && m.index == rep.index) {
       rep_cond = AndExpr(std::move(rep_cond), std::move(*r));
+    } else {
+      appended.push_back(std::move(*r));
     }
   }
   ExprVec kept_conds(outer->Sources().size());
@@ -2936,17 +3309,6 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
       term.expression = std::move(*r);
     }
   }
-  vector<Src> sources;
-  for (size_t i = 0; i < outer->Sources().size(); ++i) {
-    const auto& s = outer->Sources()[i];
-    if (i == rep.index) {
-      sources.emplace_back("", falias, s.query, s.join_type, rep_cond);
-    } else if (!is_mem(i)) {
-      Src kept = s;
-      kept.join_condition = kept_conds[i];
-      sources.push_back(std::move(kept));
-    }
-  }
   ExprVec unique_wheres;
   bool all_have_where = !members.empty();
   for (const auto& m : members) {
@@ -2968,9 +3330,24 @@ size_t FuseSiblingDerivedAggregates(Stmt* outer) {
           fused_where ? BinExp(std::move(fused_where), BO::kOr, w) : w;
     }
   }
-  rep.body->SetSelectList(std::move(fused_list));
-  rep.body->SetWhereClause(all_have_where ? std::move(fused_where) : nullptr);
-  rep.body->SetHaving(std::move(inner_having));
+  // Clone before mutating so shared SelectStatement pointers (e.g. template
+  // cache or sibling AST references) are never modified in place.
+  auto fused_body = make_shared<Stmt>(*rep.body);
+  fused_body->SetSelectList(std::move(fused_list));
+  fused_body->SetWhereClause(all_have_where ? std::move(fused_where) : nullptr);
+  fused_body->SetHaving(std::move(inner_having));
+  vector<Src> sources;
+  for (size_t i = 0; i < outer->Sources().size(); ++i) {
+    const auto& s = outer->Sources()[i];
+    if (i == rep.index) {
+      sources.emplace_back("", falias, std::move(fused_body), s.join_type,
+                           rep_cond);
+    } else if (!is_mem(i)) {
+      Src kept = s;
+      kept.join_condition = kept_conds[i];
+      sources.push_back(std::move(kept));
+    }
+  }
   outer->SetSources(std::move(sources));
   for (auto& c : appended) {
     clauses.where = AndExpr(std::move(clauses.where), std::move(c));

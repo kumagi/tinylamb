@@ -3072,5 +3072,187 @@ TEST_F(SelectRewritesTest, SingleMemoGlobalAggExprKeysHavingOrderLimit) {
   EXPECT_EQ(rows[1][1].AsInt64(), 40);
 }
 
+TEST_F(SelectRewritesTest,
+       PushSharedCteRestrictionsGuardsRightFullJoinVolatilityAndErrors) {
+  auto exec = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    if (!r.HasValue()) return std::vector<Row>{};
+    auto qr = r.MoveValue();
+    auto out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  exec("CREATE TABLE psc_a (id INT64, x INT64)");
+  exec("CREATE TABLE psc_b (id INT64)");
+  exec("INSERT INTO psc_a VALUES (1, 10), (2, 20), (3, 0)");
+  exec("INSERT INTO psc_b VALUES (1)");
+  exec("ANALYZE psc_a");
+
+  // Subsequent RIGHT JOIN makes c1 null-supplying: pushing `x IS NULL` would
+  // delete (1, 10) and spuriously turn b=(1) into a NULL-extended row.
+  const std::string rj_sql =
+      "WITH c AS (SELECT id, x FROM psc_a) "
+      "SELECT b.id FROM c AS c1 RIGHT JOIN psc_b AS b ON c1.id = b.id "
+      "JOIN c AS c2 ON c2.id = b.id "
+      "WHERE c1.x IS NULL AND c2.x = 10";
+  auto rj_stmt = ParseSelect(rj_sql);
+  ASSERT_NE(rj_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(rj_stmt.get(), *ctx_), 0U);
+  EXPECT_TRUE(exec(rj_sql).empty());
+
+  // Subsequent FULL JOIN is likewise rejected.
+  auto fj_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psc_a) "
+      "SELECT b.id FROM c AS c1 FULL JOIN psc_b AS b ON c1.id = b.id "
+      "JOIN c AS c2 ON c2.id = b.id "
+      "WHERE c1.x IS NULL AND c2.x = 10");
+  ASSERT_NE(fj_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(fj_stmt.get(), *ctx_), 0U);
+
+  // Volatile predicate must not be duplicated/pushed into shared CTE.
+  auto vol_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psc_a) "
+      "SELECT c1.id FROM c AS c1, c AS c2 "
+      "WHERE c1.id = c2.id AND c1.x < RAND() AND c2.x = 10");
+  ASSERT_NE(vol_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(vol_stmt.get(), *ctx_), 0U);
+
+  // Potentially throwing predicate (division by zero on x = 0) must not be
+  // pushed into the shared CTE.
+  auto err_stmt = ParseSelect(
+      "WITH c AS (SELECT id, x FROM psc_a) "
+      "SELECT c1.id FROM c AS c1, c AS c2 "
+      "WHERE c1.id = c2.id AND 10 / c1.x = 1 AND c2.x = 10");
+  ASSERT_NE(err_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(err_stmt.get(), *ctx_), 0U);
+}
+
+TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
+  auto exec = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    if (!r.HasValue()) return std::vector<Row>{};
+    auto qr = r.MoveValue();
+    auto out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  exec("CREATE TABLE sp_i (k INT64, v INT64, extra INT64)");
+  exec("CREATE TABLE sp_d (k INT64, v FLOAT64, extra INT64)");
+  exec("CREATE TABLE sp_i2 (k INT64, v INT64, extra INT64)");
+  exec("INSERT INTO sp_i VALUES (1, 10, 7), (2, 20, 8)");
+  exec("INSERT INTO sp_d VALUES (1, 1.5, 7)");
+  exec("INSERT INTO sp_i2 VALUES (1, 30, 7)");
+
+  // 1. Widened UNION ALL supertype (INT64 vs FLOAT64) must not specialize.
+  auto wide_stmt = ParseSelect(
+      "WITH u AS ("
+      "  SELECT k, v, 'a' AS kind FROM sp_i "
+      "  UNION ALL "
+      "  SELECT k, v, 'b' AS kind FROM sp_d"
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(wide_stmt, nullptr);
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(wide_stmt.get(), ctx_.get()));
+
+  // 2. ParameterSlot in discriminator comparison must not specialize.
+  auto param_stmt = ParseSelect(
+      "WITH u AS ("
+      "  SELECT k, v, 'a' AS kind FROM sp_i "
+      "  UNION ALL "
+      "  SELECT k, v, 'b' AS kind FROM sp_i2"
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(param_stmt, nullptr);
+  param_stmt->SetWhereClause(BinaryExpressionExp(
+      ColumnValueExp(ColumnName("u1", "kind")), BinaryOperation::kEquals,
+      std::make_shared<ParameterSlot>(0, Value(std::string("a")))));
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(param_stmt.get(), ctx_.get()));
+
+  // 3. Correlated subquery ref to `extra` must not be pruned as dead.
+  const std::string corr_sql =
+      "WITH u AS ("
+      "  SELECT k, v, extra, 'a' AS kind FROM sp_i "
+      "  UNION ALL "
+      "  SELECT k, v, extra, 'b' AS kind FROM sp_i2"
+      ") SELECT u1.k FROM u AS u1 "
+      "WHERE u1.kind = 'a' AND EXISTS ("
+      "  SELECT 1 FROM sp_i2 s WHERE s.extra = u1.extra)";
+  auto corr_stmt = ParseSelect(corr_sql);
+  ASSERT_NE(corr_stmt, nullptr);
+  EXPECT_TRUE(SpecializeDiscriminatedUnionAllCtes(corr_stmt.get(), ctx_.get()));
+  const auto corr_rows = exec(corr_sql);
+  ASSERT_EQ(corr_rows.size(), 1U);
+  EXPECT_EQ(corr_rows[0][0], Value(int64_t{1}));
+
+  // 4. Branch HAVING referencing a SELECT alias must not be pruned or broken.
+  const std::string hav_sql =
+      "WITH u AS ("
+      "  SELECT k, MIN(v) AS mv, 'a' AS kind FROM sp_i "
+      "  GROUP BY k HAVING mv > 15 "
+      "  UNION ALL "
+      "  SELECT k, MIN(v) AS mv, 'b' AS kind FROM sp_i2 "
+      "  GROUP BY k HAVING mv > 15"
+      ") SELECT u1.k FROM u AS u1 WHERE u1.kind = 'a'";
+  const auto hav_rows = exec(hav_sql);
+  ASSERT_EQ(hav_rows.size(), 1U);
+  EXPECT_EQ(hav_rows[0][0], Value(int64_t{2}));
+
+  // 4b. Sibling CTE shadowing, DATETIME vs STRING (CivilKind), and COLLATE()
+  // expressions must fail closed instead of dropping widened/collated types.
+  exec("CREATE TABLE sp_dt (k INT64, dt DATETIME)");
+  exec("CREATE TABLE sp_str (k INT64, s STRING)");
+  auto shadow_stmt = ParseSelect(
+      "WITH sp_i AS (SELECT 1 AS k, 1.5 AS v), "
+      "u AS ("
+      "  SELECT k, v, 'a' AS kind FROM SP_I "
+      "  UNION ALL "
+      "  SELECT k, v, 'b' AS kind FROM sp_i2"
+      ") SELECT u1.k, u1.v FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(shadow_stmt, nullptr);
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(shadow_stmt.get(), ctx_.get()));
+  auto civil_stmt = ParseSelect(
+      "WITH u AS ("
+      "  SELECT k, dt AS x, 'a' AS kind FROM sp_dt "
+      "  UNION ALL "
+      "  SELECT k, s AS x, 'b' AS kind FROM sp_str"
+      ") SELECT u1.k, u1.x FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(civil_stmt, nullptr);
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(civil_stmt.get(), ctx_.get()));
+  auto collate_stmt = ParseSelect(
+      "WITH u AS ("
+      "  SELECT k, COLLATE(s, 'und:ci') AS x, 'a' AS kind FROM sp_str "
+      "  UNION ALL "
+      "  SELECT k, s AS x, 'b' AS kind FROM sp_str"
+      ") SELECT u1.k, u1.x FROM u AS u1 WHERE u1.kind = 'a'");
+  ASSERT_NE(collate_stmt, nullptr);
+  EXPECT_FALSE(
+      SpecializeDiscriminatedUnionAllCtes(collate_stmt.get(), ctx_.get()));
+
+  // 5. Repeating with a different discriminator literal must not replay the
+  // cached specialized branch.
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+  const auto ra = exec(
+      "WITH u AS ("
+      "  SELECT k, v, 'a' AS kind FROM sp_i "
+      "  UNION ALL "
+      "  SELECT k, v, 'b' AS kind FROM sp_i2"
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'a' AND u1.k = 1");
+  const auto rb = exec(
+      "WITH u AS ("
+      "  SELECT k, v, 'a' AS kind FROM sp_i "
+      "  UNION ALL "
+      "  SELECT k, v, 'b' AS kind FROM sp_i2"
+      ") SELECT u1.v FROM u AS u1 WHERE u1.kind = 'b' AND u1.k = 1");
+  ASSERT_EQ(ra.size(), 1U);
+  EXPECT_EQ(ra[0][0], Value(int64_t{10}));
+  ASSERT_EQ(rb.size(), 1U);
+  EXPECT_EQ(rb[0][0], Value(int64_t{30}));
+}
+
 }  // namespace
 }  // namespace tinylamb
