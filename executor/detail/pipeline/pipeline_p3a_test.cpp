@@ -494,17 +494,14 @@ TEST(PipelineP3aTest, FusedSumLowersAndKeepsNullAndErrorSemantics) {
   EXPECT_EQ(result[0][0].AsInt64(), 65536 * 6);
   std::ostringstream explain;
   fused->Dump(explain, 0);
-  EXPECT_NE(explain.str().find("llvm_stages="), std::string::npos)
+  // C0: JitBatchKernel executes the stage loop in C++ (Native() == false);
+  // per-operator scalar and aggregate kernels still use LLVM when available.
+  EXPECT_NE(explain.str().find("llvm_stages=0 "), std::string::npos)
       << explain.str();
-  if (JitInt64Kernels::Available()) {
-    EXPECT_NE(explain.str().find("interpreted_stages=0"), std::string::npos)
-        << explain.str();
-    EXPECT_EQ(explain.str().find("llvm_stages=0"), std::string::npos)
-        << explain.str();
-  } else {
-    EXPECT_NE(explain.str().find("llvm_stages=0"), std::string::npos)
-        << explain.str();
-  }
+  EXPECT_NE(explain.str().find("interpreted_stages="), std::string::npos)
+      << explain.str();
+  EXPECT_EQ(explain.str().find("interpreted_stages=0 "), std::string::npos)
+      << explain.str();
 
   ASSIGN_OR_ASSERT_FAIL(Executor, empty,
                         PipelineLowering::LowerToExecutor(

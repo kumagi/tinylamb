@@ -11587,10 +11587,9 @@ TEST(HighProgramTest, CompiledStageExecutesAnArbitraryLengthChain) {
   EXPECT_EQ(result.RowAt(1)[0], Value(8));
   EXPECT_EQ(exec.NextBatch(&result), 0U);
   ASSERT_SUCCESS(exec.GetStatus());
-  EXPECT_EQ(exec.Metrics().native_stages,
-            JitInt64Kernels::Available() ? 1U : 0U);
-  EXPECT_EQ(exec.Metrics().native_stages + exec.Metrics().interpreted_stages,
-            1U);
+  // C0: JitBatchKernel executes the stage loop in C++ (Native() == false).
+  EXPECT_EQ(exec.Metrics().native_stages, 0U);
+  EXPECT_EQ(exec.Metrics().interpreted_stages, 1U);
 }
 
 TEST(HighProgramTest, InvalidCommandNeverReachesTheRuntime) {
