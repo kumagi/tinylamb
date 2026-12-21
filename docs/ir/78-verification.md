@@ -106,6 +106,8 @@
 
 [SharedDecimalIntermediatesStayInsideOneLane](../../executor/high_ir_test.cpp) では NUMERIC の加算を共有し、同じ出力を複数回要求する。選択行の重複と NULL、先の列の CAST 失敗が後の列のゼロ除算より優先することを検査する。同ファイルの `DecimalDagRebasesTextAndDecimalBodiesIndependently` は長さの異なる定数を同じ LLVM カーネルに再束縛し、通常評価とも照合する。壊れた相対位置、不正な小数桁、末尾の欠落、アリーナの欠落とメモリ不足も検査する。定数フレームの妥当性とアリーナの寿命は C++ 側の検査範囲に含める。
 
+[SharedSliceRootsSurviveLaterLanesAndFixedOutputs](../../executor/high_ir_test.cpp) は UPPER、REVERSE、重複した REVERSE と LENGTH の 4 出力を入力込みで 4 定義に束縛する。NULL、空、非 ASCII、埋め込み NUL、長い値と重複選択について AST、通常評価と LLVM を照合し、結果列がアリーナ解放後も読めることを検査する。SliceNullIfPreservesSharedLiteralAndComputedLeft は同じリテラルを NULLIF の左辺、出力と後続の演算に使い、計算済みの左辺も再利用する。
+
 [EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs](../../executor/high_ir_test.cpp) は最後の定義が INT64 の DAG から NUMERIC と NUMERIC の NULLIF を取り出す。通常評価・LLVM の双方で全行の計算後に出力を複製し、アリーナ解放後の値と小数桁を AST と比較する。通常評価ではアリーナを指定しない呼出しと 1 バイトの許可枠も検査する。[集約の試験](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) は選択されなかった桁あふれと選択された桁あふれ、全 NULL、出力間の共有、消費後のメモリ返却を検査する。
 
 `fresh_row` と `share_columns` は同一行内と出力間で重複する定義 ID を初出だけ残しても、最初の SQL エラーが変わらないことを示す。`shared_replay` で共有後の命令列で最初に失敗した行からの列順再実行と、共有前の全行評価が同じエラーを返すことを示した。同じ ID の計算は各論理行で同じ成功・失敗を返すと仮定する。C++ のキーから ID を割り当てる処理、値の同一性、マスク、SAFE の意味、揮発性、外部状態、致命的失敗はこの定理では検証していない。

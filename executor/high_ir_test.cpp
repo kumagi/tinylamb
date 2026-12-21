@@ -1404,9 +1404,11 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   ASSERT_SUCCESS(high.GetStatus());
   const auto stage = high.Instructions().back().ProjectionStage();
   ASSERT_TRUE(stage && stage->filter_origin);
-  ASSERT_EQ(stage->items.size(), 3U);
-  EXPECT_EQ(stage->items[0].output, 1U);
-  EXPECT_EQ(stage->items[1].output, 4U);
+  ASSERT_EQ(stage->items.size(), 1U);
+  ASSERT_EQ(stage->OutputCount(), 3U);
+  EXPECT_EQ(stage->OutputSlot(0), 1U);
+  EXPECT_EQ(stage->OutputSlot(1), 4U);
+  EXPECT_EQ(stage->OutputSlot(2), 5U);
   FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
                   FilterOp::Estimate{*stage->filter_origin, 6, 4});
   ProjectOp project(outputs, schema, std::array<uint8_t, 4>{1, 1, 1, 1}, stage);
@@ -2837,6 +2839,167 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
     EXPECT_EQ(select.FusedJitBatches(),
               compiled && JitInt64Kernels::Available() ? 1U : 0U);
   }
+}
+
+TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  for (auto type : {ValueType::kVarChar, ValueType::kBytes}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const Schema schema("t", {Column("x", type)});
+    auto upper = [] {
+      return FunctionCallExp("upper", {ColumnValueExp("t.x")});
+    };
+    auto reversed = [&] { return FunctionCallExp("reverse", {upper()}); };
+    std::vector<NamedExpression> outputs{
+        {"u", upper()},
+        {"r", reversed()},
+        {"copy", reversed()},
+        {"len", FunctionCallExp("length", {reversed()})}};
+    const Row first({Value()});
+    auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+        std::make_shared<ValuesPlan>(schema, std::vector<Row>{first}),
+        outputs));
+    ASSERT_SUCCESS(high.GetStatus());
+    const auto stage = high.Instructions().back().ProjectionStage();
+    ASSERT_TRUE(stage);
+    ASSERT_EQ(stage->items.size(), 1U);
+    const auto& item = stage->items.front();
+    const auto& graph = item.program;
+    ASSERT_EQ(graph.outputs, (std::vector<uint32_t>{1, 2, 2, 3}));
+    ASSERT_EQ(graph.code.size(), 4U);
+    EXPECT_EQ(graph.code[1].type, type);
+    EXPECT_EQ(graph.code[2].type, type);
+    ASSERT_EQ(graph.code.back().type, ValueType::kInt64);
+    EXPECT_TRUE(graph.NeedsArena());
+    EXPECT_TRUE(graph.BorrowsOutput());
+
+    DataChunk input(schema);
+    input.Append(first);
+    for (const auto& text :
+         std::vector<std::string>{"", "Straßeあ", std::string("a\0z", 3),
+                                  std::string(5120, 'q') + "İß"})
+      input.Append(Row({type == ValueType::kBytes ? Value::Bytes(text)
+                                                  : Value(std::string(text))}));
+    constexpr std::array<uint32_t, 6> selection{4, 2, 0, 3, 4, 1};
+    input.SetSelection(selection);
+    ProjectOp project(outputs, schema, {}, stage);
+    bool exhausted = false;
+    DataChunk interpreted;
+    ASSERT_SUCCESS(project.Process(nullptr, input, &interpreted, &exhausted));
+    ASSERT_EQ(interpreted.Size(), input.Size());
+    for (size_t i = 0; i < input.Size(); ++i)
+      for (size_t j = 0; j < outputs.size(); ++j) {
+        ASSIGN_OR_ASSERT_FAIL(
+            Value, expected,
+            outputs[j].expression->TryEvaluate(input.RowAt(i), schema));
+        EXPECT_EQ(interpreted.RowAt(i)[j], expected);
+      }
+
+    if (!JitInt64Kernels::Available()) continue;
+    std::vector<LambScalar::Input> views;
+    ASSERT_TRUE(BindStageInputs(input, item, views));
+    std::array<std::array<int64_t, selection.size()>, 4> bits{};
+    std::array<std::array<uint8_t, selection.size()>, 4> nulls{};
+    std::array<LambScalar::Output, 4> results{};
+    for (size_t i = 0; i < results.size(); ++i)
+      results[i] = {views.data(), nullptr, bits[i].data(), nulls[i].data()};
+    const auto kernel = JitInt64Kernels::CompileStage(graph);
+    ASSERT_TRUE(kernel);
+    LambStageArena arena;
+    ASSERT_EQ(kernel->RunStage(results, input.Selection().data(), input.Size(),
+                               nullptr, nullptr, nullptr, &arena),
+              input.Size());
+    ASSERT_SUCCESS(arena.GetStatus());
+    std::vector<ColumnVector> cols;
+    for (size_t j = 0; j < results.size(); ++j)
+      cols.push_back(StageResult(graph.code[graph.outputs[j]].type,
+                                 bits[j].data(), nulls[j].data(),
+                                 input.Size()));
+    arena.Reset();
+    for (size_t i = 0; i < input.Size(); ++i)
+      for (size_t j = 0; j < results.size(); ++j)
+        EXPECT_EQ(cols[j].ValueAt(i), interpreted.RowAt(i)[j]);
+  }
+}
+
+TEST(HighProgramTest, SliceNullIfPreservesSharedLiteralAndComputedLeft) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  const auto s = ColumnValueExp("t.s");
+  const std::string text = "a long literal outside inline storage";
+  auto upper = FunctionCallExp("upper", {s});
+  auto bind = [&](size_t output, const auto& expression) {
+    LambProjectionStage::Bound item{};
+    auto matched =
+        LambProjectionStage::Match(output, expression, schema, &item.literals);
+    if (matched) item.stage = *matched;
+    return item;
+  };
+  auto left =
+      bind(0, FunctionCallExp("nullif",
+                              {ConstantValueExp(Value(std::string(text))), s}));
+  auto right = bind(1, FunctionCallExp("nullif", {upper, s}));
+  auto length = bind(2, FunctionCallExp("length", {upper}));
+  const LambProjectionStage::Bound* items[] = {&left, &right, &length};
+  auto dag = LambProjectionStage::Merge(items);
+  ASSERT_TRUE(dag);
+  auto& graph = dag->stage.program;
+  const auto literal = graph.code[graph.outputs[0]].lhs;
+  ASSERT_EQ(graph.code[literal].kind, LambScalar::Kind::kLiteral);
+  auto use = graph.code.back();
+  use.lhs = literal;
+  graph.outputs.push_back(literal);
+  graph.outputs.push_back(graph.code.size());
+  graph.code.push_back(use);
+  graph.outputs.push_back(graph.code.size());
+  graph.code.emplace_back(LambScalar::Kind::kBinary,
+                          graph.code[graph.outputs[0]].rhs, literal,
+                          BinaryOperation::kLike);
+  ASSERT_TRUE(graph.Valid());
+
+  DataChunk input(schema);
+  input.Append(Row({Value(std::string(text))}));
+  input.Append(Row({Value("ab")}));
+  input.Append(Row({Value()}));
+  std::vector<LambScalar::Input> views;
+  ASSERT_TRUE(BindStageInputs(input, dag->stage, views));
+  std::array<std::array<int64_t, 3>, 6> bits{};
+  std::array<std::array<uint8_t, 3>, 6> nulls{};
+  std::array<LambScalar::Output, 6> results{};
+  for (size_t i = 0; i < results.size(); ++i)
+    results[i] = {views.data(), dag->literals.data(), bits[i].data(),
+                  nulls[i].data()};
+  auto check = [&] {
+    auto column = [&](size_t i) {
+      return StageResult(ValueType::kVarChar, bits[i].data(), nulls[i].data(),
+                         input.Size());
+    };
+    EXPECT_TRUE(column(0).ValueAt(0).IsNull());
+    EXPECT_EQ(column(0).ValueAt(1), Value(std::string(text)));
+    EXPECT_EQ(column(0).ValueAt(2), Value(std::string(text)));
+    EXPECT_EQ(column(1).ValueAt(1), Value("AB"));
+    EXPECT_TRUE(column(1).ValueAt(2).IsNull());
+    EXPECT_EQ(bits[2][1], 2);
+    EXPECT_EQ(bits[5][0], 1);
+    EXPECT_EQ(bits[5][1], 0);
+    EXPECT_TRUE(nulls[5][2]);
+    for (size_t i = 0; i < input.Size(); ++i) {
+      EXPECT_EQ(column(3).ValueAt(i), Value(std::string(text)));
+      EXPECT_EQ(bits[4][i], static_cast<int64_t>(text.size()));
+    }
+  };
+  LambStageArena arena;
+  ASSERT_FALSE(InterpretNumericRoots(input, *dag, results).ok());
+  ASSERT_SUCCESS(InterpretNumericRoots(input, *dag, results, &arena));
+  check();
+  arena.Reset();
+  if (!JitInt64Kernels::Available()) return;
+  const auto kernel = JitInt64Kernels::CompileStage(graph);
+  ASSERT_TRUE(kernel);
+  ASSERT_EQ(kernel->RunStage(results, nullptr, input.Size(), nullptr, nullptr,
+                             nullptr, &arena),
+            input.Size());
+  ASSERT_SUCCESS(arena.GetStatus());
+  check();
 }
 
 TEST(HighProgramTest, SliceDagRebasesIndependentLiteralFrames) {

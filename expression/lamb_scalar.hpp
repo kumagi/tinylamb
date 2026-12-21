@@ -108,8 +108,8 @@ struct LambScalar {
     return type == ValueType::kInt64 || type == ValueType::kDouble ||
            type == ValueType::kDate;
   }
-  [[nodiscard]] static bool NumericRoot(ValueType type) noexcept {
-    return FixedWidth(type) || type == ValueType::kNumeric;
+  [[nodiscard]] static bool ScalarType(ValueType type) noexcept {
+    return FixedWidth(type) || type == ValueType::kNumeric || SliceInput(type);
   }
   [[nodiscard]] static Value FixedValue(ValueType type, int64_t bits) {
     if (type == ValueType::kDate) return Value::DateFromDays(bits);
@@ -166,8 +166,8 @@ struct LambScalar {
   [[nodiscard]] static unsigned EagerArity(const Inst& inst) noexcept {
     if (IsCast(inst.kind) || inst.kind == Kind::kUnary) return 1;
     // NULLIF evaluates both operands, including a checked RHS when the
-    // left is NULL. A numeric result copies the left without moving it.
-    if (inst.kind == Kind::kNullIf && NumericRoot(inst.type)) return 2;
+    // left is NULL.
+    if (inst.kind == Kind::kNullIf) return 2;
     if (inst.kind == Kind::kBinary && !IsLogical(inst.op)) return 2;
     if (inst.kind == Kind::kCallBuiltin && inst.arity <= 2) return inst.arity;
     return 0;
@@ -324,13 +324,21 @@ struct LambScalar {
                                         size_t parent) const noexcept {
     if (code[id].kind != Kind::kLiteral || !SliceInput(code[id].type))
       return false;
-    if (!parent) return id + 1 == code.size();
+    if (!parent) {
+      if (outputs.empty()) return id + 1 == code.size();
+      // One definition has one representation across all consumers.
+      return std::ranges::find(outputs, id) != outputs.end() ||
+             std::ranges::any_of(code, [id](const Inst& use) {
+               return use.kind == Kind::kNullIf && use.lhs == id;
+             });
+    }
     const auto kind = code[parent].kind;
     return (kind == Kind::kNullIf && code[parent].lhs == id) ||
            kind == Kind::kSelect || kind == Kind::kCoalesce ||
            kind == Kind::kIfError || kind == Kind::kNullIfError;
   }
   [[nodiscard]] bool NeedsArena() const noexcept {
+    if (!outputs.empty() && BorrowsOutput()) return true;
     if (!code.empty() && MaterializeLiteral(code.size() - 1, 0)) return true;
     for (size_t i = 0; i < code.size(); ++i) {
       const auto& inst = code[i];
@@ -352,15 +360,14 @@ struct LambScalar {
   [[nodiscard]] bool BorrowsOutput() const noexcept {
     if (outputs.empty()) return !code.empty() && !FixedWidth(code.back().type);
     for (auto id : outputs)
-      if (!FixedWidth(code[id].type)) return true;
+      if (id >= code.size() || !FixedWidth(code[id].type)) return true;
     return false;
   }
   [[nodiscard]] bool NeedsPostorder(bool include_xor) const noexcept {
     for (const auto& inst : code)
       if (HandlesError(inst.kind) || inst.kind == Kind::kInProbe ||
           inst.kind == Kind::kEmptyIn || inst.kind == Kind::kCheckBool ||
-          (inst.kind == Kind::kNullIf &&
-           (outputs.empty() || !NumericRoot(inst.type))) ||
+          (inst.kind == Kind::kNullIf && outputs.empty()) ||
           inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
           (inst.kind == Kind::kBinary &&
            (include_xor ? TakesPredicates(inst.op) : IsLogical(inst.op))))
@@ -411,16 +418,16 @@ struct LambScalar {
     return inst.kind == Kind::kLiteral || inst.kind == Kind::kNull;
   }
   // Borrowed leaves have the same batch lifetime in every consumer.
-  // A computed slice needs its own lifetime and cannot be a fixed SSA root.
+  // Filter bindings cannot share computed slices across separate arenas.
   [[nodiscard]] static bool ShareableType(const Inst& inst) noexcept {
     return FixedWidth(inst.type) ||
            (SliceInput(inst.type) &&
             (inst.kind == Kind::kInput || ConstantLeaf(inst)));
   }
-  // Decimal roots retain their arena until publication. Separate filter
-  // bindings still share only the types accepted by ShareableType.
+  // Decimal and slice roots retain their arena until publication. Separate
+  // filter bindings still share only the types accepted by ShareableType.
   [[nodiscard]] static bool DagValue(const Inst& inst) noexcept {
-    return inst.type == ValueType::kNumeric || ShareableType(inst);
+    return ScalarType(inst.type);
   }
   [[nodiscard]] static bool SliceInput(ValueType type) noexcept {
     return type == ValueType::kVarChar || type == ValueType::kBytes;
@@ -984,7 +991,10 @@ struct LambScalar {
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
       if (!live) return false;
       for (auto root : outputs) {
-        if (root >= code.size() || !NumericRoot(code[root].type)) return false;
+        // Passthrough slice columns are gathered directly from the input.
+        if (root >= code.size() ||
+            (code[root].kind == Kind::kInput && SliceInput(code[root].type)))
+          return false;
         live[root] = true;
       }
       for (size_t i = code.size(); i-- > 0;) {

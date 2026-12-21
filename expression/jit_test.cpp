@@ -420,7 +420,7 @@ TEST(JitTest, TypedNullRootsCannotHideUnreachableCheckedWork) {
   EXPECT_EQ(kernel->RunStage(outputs, nullptr, 2), UINT64_MAX);
 }
 
-TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndCannotEscape) {
+TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndRetainsPublishedResults) {
   using enum LambScalar::Kind;
   LambScalar graph{{{kLiteral, 0, 0, {}, ValueType::kVarChar},
                     {kCallBuiltin,
@@ -440,9 +440,15 @@ TEST(JitTest, SharedSliceLiteralUsesCurrentFrameAndCannotEscape) {
                      ScalarFunctionId::kByteLength,
                      1}}};
   graph.outputs = {0, 1, 2};
-  EXPECT_FALSE(graph.Valid());
+  ASSERT_TRUE(graph.Valid());
+  EXPECT_TRUE(graph.NeedsArena());
+  EXPECT_TRUE(graph.BorrowsOutput());
+  EXPECT_TRUE(graph.MaterializeLiteral(0, 0));
   graph.outputs = {1, 2};
   ASSERT_TRUE(graph.Valid());
+  EXPECT_FALSE(graph.NeedsArena());
+  EXPECT_FALSE(graph.BorrowsOutput());
+  EXPECT_FALSE(graph.MaterializeLiteral(0, 0));
   if (!JitInt64Kernels::Available()) return;
   auto kernel = JitInt64Kernels::CompileStage(graph);
   ASSERT_TRUE(kernel);

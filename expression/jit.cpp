@@ -2731,6 +2731,11 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
     const auto meta = masked && has_call(&program)
                           ? program.Analyze()
                           : vector<LambScalar::InstMeta>{};
+    auto raw_literal = [&](size_t id) {
+      return program.code[id].kind == LambScalar::Kind::kLiteral &&
+             !program.MaterializeLiteral(id,
+                                         meta.empty() ? 0 : meta[id].parent);
+    };
     Val* runtime_failure = BFalse(u);
     vector<Checked> values;
     const auto count = hoist.empty() ? program.code.size() : hoist.size();
@@ -2952,7 +2957,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                          u.ptr);
                   return u.b.CreateCall(
                       sig, callee,
-                      {arg.bits, u.I32(source.kind == kLiteral),
+                      {arg.bits, u.I32(raw_literal(inst.lhs)),
                        u.I32(static_cast<uint32_t>(inst.type) |
                              (inst.rhs << 8)),
                        call_result, fn->getArg(6)});
@@ -3054,10 +3059,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
           };
           if (LambScalar::SliceInput(source)) {
             const unsigned flags =
-                (program.code[inst.lhs].kind == kLiteral ? 1 : 0) |
-                (inst.arity >= 2 && program.code[inst.rhs].kind == kLiteral
-                     ? 2
-                     : 0) |
+                (raw_literal(inst.lhs) ? 1 : 0) |
+                (inst.arity >= 2 && raw_literal(inst.rhs) ? 2 : 0) |
                 (source == ValueType::kBytes ? 4 : 0);
             if (LambScalar::SliceInput(inst.type)) {
               const bool text_rhs =
@@ -3236,11 +3239,8 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             auto* child_failed =
                 u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
             auto* active = call_active(missing, child_failed);
-            const unsigned mask =
-                (program.code[inst.lhs].kind == kLiteral && inst.kind != kNullIf
-                     ? 1
-                     : 0) |
-                (program.code[inst.rhs].kind == kLiteral ? 2 : 0);
+            const unsigned mask = (raw_literal(inst.lhs) ? 1 : 0) |
+                                  (raw_literal(inst.rhs) ? 2 : 0);
             const bool distinct = LambScalar::IsDistinct(inst.op);
             const auto compare = distinct ? BO::kEquals : inst.op;
             auto runtime_compare = [&]() -> Val* {
@@ -3266,7 +3266,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                       u.Eq(like_length, u.I64(UINT64_MAX)), "like.runtime",
                       runtime_compare, [&]() -> Val* {
                         auto text = EmitSliceView(u, lhs.bits, mask & 1);
-                        auto pattern = EmitSliceView(u, rhs.bits, true);
+                        auto pattern = EmitSliceView(u, rhs.bits, mask & 2);
                         auto* hit = EmitAffixMatch(
                             u, text, {like_length, pattern.data}, false,
                             u.Eq(like_length, pattern.length));

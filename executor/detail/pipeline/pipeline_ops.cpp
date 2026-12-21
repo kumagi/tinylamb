@@ -4317,12 +4317,13 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
     return *arena;
   };
   auto finish_branch = [&](size_t parent, size_t child) {
-    // A verified control-flow program is a tree, so a selected arm has
-    // no other consumers. Borrow input slices until the actual merge.
+    // Tree arms have one consumer. A DAG can reuse the left of NULLIF.
     if (LambScalar::SliceInput(code[parent].type)) {
       values[parent] = code[child].kind == kInput
                            ? load(stage.inputs[code[child].lhs]).Read()
-                           : std::move(values[child]);
+                       : stage.program.outputs.empty()
+                           ? std::move(values[child])
+                           : values[child];
       return;
     }
     values[parent] = code[parent].kind != kNullIfError &&
@@ -4631,6 +4632,12 @@ Status StoreStageRoots(const LambScalar& program, std::span<const Value> values,
     result.nulls[count] = value.IsNull();
     if (value.IsNull()) {
       result.values[count] = 0;
+    } else if (LambScalar::SliceInput(value.type)) {
+      // The scratch Value is overwritten by the next lane.
+      if (!arena) return Status::kInvalidArgument;
+      const auto* slice = arena->Concat(value.value.varchar_value, {});
+      if (!slice) return arena->GetStatus();
+      result.values[count] = std::bit_cast<int64_t>(slice);
     } else if (value.type == ValueType::kNumeric) {
       if (!arena) return Status::kInvalidArgument;
       const auto* number = arena->StoreNumeric(value.AsNumeric());
