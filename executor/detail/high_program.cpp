@@ -532,7 +532,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   DecimalSlots decimals;
   // First-use order preserves the evaluation point of each eager operation.
   // Never commute operands, even for nominally commutative operations.
-  std::map<LambScalar::Inst, uint32_t> definitions;
+  std::map<std::pair<LambScalar::Inst, uint32_t>, uint32_t> definitions;
   std::map<size_t, uint32_t> columns;
   std::vector<uint32_t> ids;
   for (const auto* item : items) {
@@ -561,6 +561,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
     for (auto inst : stage.program.code) {
       using enum LambScalar::Kind;
       if (!LambScalar::DagValue(inst)) return {};
+      uint32_t third = UINT32_MAX;
       if (inst.kind == kInput) {
         if (rows == stage.inputs.size()) return {};
         const auto column = stage.inputs[rows++];
@@ -606,9 +607,11 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
           const auto arity = LambScalar::EagerArity(inst);
           if (!arity) return {};
           inst.lhs = ids[inst.lhs];
-          if (arity == 2) inst.rhs = ids[inst.rhs];
+          if (arity >= 2) inst.rhs = ids[inst.rhs];
+          if (arity == 3) third = ids.back();
         }
-        auto [it, fresh] = definitions.try_emplace(inst, program.code.size());
+        auto [it, fresh] = definitions.try_emplace(std::pair{inst, third},
+                                                   program.code.size());
         if (!fresh) {
           ids.push_back(it->second);
           continue;
@@ -616,6 +619,10 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
       }
       if (program.code.size() == UINT32_MAX) return {};
       ids.push_back(static_cast<uint32_t>(program.code.size()));
+      if (third != UINT32_MAX && program.third_operands.empty())
+        program.third_operands.resize(program.code.size(), UINT32_MAX);
+      if (!program.third_operands.empty())
+        program.third_operands.push_back(third);
       program.code.push_back(inst);
     }
     if (rows != stage.inputs.size() || words != slots || body != text_end ||
@@ -990,6 +997,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(item.inputs.capacity(), sizeof(size_t));
       add(item.program.code.capacity(), sizeof(LambScalar::Inst));
       add(item.program.outputs.capacity(), sizeof(uint32_t));
+      add(item.program.third_operands.capacity(), sizeof(uint32_t));
     };
     if (auto f = n.FilterStage(); f && f->predicate) {
       add(1, sizeof(LambProjectionStage::Item));

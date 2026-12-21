@@ -4475,7 +4475,9 @@ Status EvaluateStageLane(const LambProjectionStage::Bound& bound,
                                    ? ScalarCell{.value = &values[inst.rhs]}
                                : binary ? text_cell(inst.rhs)
                                         : ScalarCell{};
-            const auto* length = inst.arity == 3 ? &values[id - 1] : nullptr;
+            const auto* length = inst.arity == 3
+                                     ? &values[stage.program.ThirdOperand(id)]
+                                     : nullptr;
             const bool distinct =
                 inst.kind == kBinary && LambScalar::IsDistinct(inst.op);
             if (left.Missing() || right.Missing() ||

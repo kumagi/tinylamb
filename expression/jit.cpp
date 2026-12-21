@@ -823,6 +823,10 @@ OptK JitInt64Kernels::Impl::Compile(span<const LambScalar* const> programs,
     key.append(reinterpret_cast<const char*>(&roots), sizeof(roots));
     for (auto id : program->outputs)
       key.append(reinterpret_cast<const char*>(&id), sizeof(id));
+    const auto thirds = program->third_operands.size();
+    key.append(reinterpret_cast<const char*>(&thirds), sizeof(thirds));
+    for (auto id : program->third_operands)
+      key.append(reinterpret_cast<const char*>(&id), sizeof(id));
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
       key.push_back(static_cast<char>(inst.predicate_result));
@@ -3018,9 +3022,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             missing_arg = u.Or(missing_arg, right.value.is_null);
             child_failed = u.Or(child_failed, right.failed);
           }
-          if (inst.arity == 3) {
-            missing_arg = u.Or(missing_arg, values.back().value.is_null);
-            child_failed = u.Or(child_failed, values.back().failed);
+          const auto* third = inst.arity == 3
+                                  ? &values[program.ThirdOperand(values.size())]
+                                  : nullptr;
+          if (third) {
+            missing_arg = u.Or(missing_arg, third->value.is_null);
+            child_failed = u.Or(child_failed, third->failed);
           }
           if (auto direct = EmitNumericBuiltin(
                   u, inst.builtin, arg.value,
@@ -3088,8 +3095,7 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                          inst.arity >= 2 && !text_rhs
                              ? values[inst.rhs].value.bits
                              : u.I64(0),
-                         inst.arity == 3 ? values.back().value.bits : u.I64(0),
-                         call_result});
+                         third ? third->value.bits : u.I64(0), call_result});
                   },
                   [&] { return u.I64(3); });
               runtime_failure = u.Or(runtime_failure, u.Eq(code, u.I64(2)));

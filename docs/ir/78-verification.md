@@ -106,6 +106,8 @@
 
 [SharedDecimalIntermediatesStayInsideOneLane](../../executor/high_ir_test.cpp) では NUMERIC の加算を共有し、同じ出力を複数回要求する。選択行の重複と NULL、先の列の CAST 失敗が後の列のゼロ除算より優先することを検査する。同ファイルの `DecimalDagRebasesTextAndDecimalBodiesIndependently` は長さの異なる定数を同じ LLVM カーネルに再束縛し、通常評価とも照合する。壊れた相対位置、不正な小数桁、末尾の欠落、アリーナの欠落とメモリ不足も検査する。定数フレームの妥当性とアリーナの寿命は C++ 側の検査範囲に含める。
 
+[SharedSubstringUsesTheThirdOperandAcrossRebindings](../../executor/high_ir_test.cpp) は SUBSTR の入力と開始位置を共通にし、先に計算した二つの長さを交換する。出力 ID と命令列が同一のカーネルを同時に保持し、STRING と BYTES で長さの NULL、重複選択、非 ASCII、埋め込み NUL、長い値を AST・通常評価・LLVM で比較する。TernaryDagValidatesAndTracksTheLengthDependency は第 3 引数だけが行に依存する場合と、表の欠落、不正な型、自己参照、未使用の命令を検査する。
+
 [SharedSliceRootsSurviveLaterLanesAndFixedOutputs](../../executor/high_ir_test.cpp) は UPPER、REVERSE、重複した REVERSE と LENGTH の 4 出力を入力込みで 4 定義に束縛する。NULL、空、非 ASCII、埋め込み NUL、長い値と重複選択について AST、通常評価と LLVM を照合し、結果列がアリーナ解放後も読めることを検査する。SliceNullIfPreservesSharedLiteralAndComputedLeft は同じリテラルを NULLIF の左辺、出力と後続の演算に使い、計算済みの左辺も再利用する。
 
 [EarlierDecimalRootsSurviveLaterLanesAndFixedOutputs](../../executor/high_ir_test.cpp) は最後の定義が INT64 の DAG から NUMERIC と NUMERIC の NULLIF を取り出す。通常評価・LLVM の双方で全行の計算後に出力を複製し、アリーナ解放後の値と小数桁を AST と比較する。通常評価ではアリーナを指定しない呼出しと 1 バイトの許可枠も検査する。[集約の試験](../../executor/detail/pipeline/pipeline_p3b_test_part2.cpp) は選択されなかった桁あふれと選択された桁あふれ、全 NULL、出力間の共有、消費後のメモリ返却を検査する。

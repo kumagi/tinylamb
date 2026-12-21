@@ -4272,6 +4272,135 @@ TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
       LambProjectionStage::Match(0, FunctionCallExp("repeat", {s, s}), schema));
 }
 
+TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
+  using enum LambScalar::Kind;
+  LambScalar graph{{{kInput, 0},
+                    {kLiteral, 0, 0, {}, ValueType::kVarChar},
+                    {kLiteral, 1},
+                    {kCallBuiltin,
+                     1,
+                     2,
+                     {},
+                     ValueType::kVarChar,
+                     {},
+                     ScalarFunctionId::kSubstr,
+                     3}}};
+  graph.outputs = {3, 3};
+  EXPECT_FALSE(graph.Valid());
+  graph.third_operands = {UINT32_MAX, UINT32_MAX, UINT32_MAX, 0};
+  ASSERT_TRUE(graph.Valid());
+  const auto meta = graph.Analyze();
+  EXPECT_EQ(meta.back().scope, LambScalar::BindingScope::kRow);
+  EXPECT_EQ(meta[2].scope, LambScalar::BindingScope::kQuery);
+
+  for (uint32_t invalid : {1U, 2U, 3U, UINT32_MAX}) {
+    auto broken = graph;
+    broken.third_operands[3] = invalid;
+    EXPECT_FALSE(broken.Valid());
+  }
+  graph.third_operands[0] = 0;
+  EXPECT_FALSE(graph.Valid());
+  graph.third_operands.pop_back();
+  EXPECT_FALSE(graph.Valid());
+}
+
+TEST(HighProgramTest, SharedSubstringUsesTheThirdOperandAcrossRebindings) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  for (auto type : {ValueType::kVarChar, ValueType::kBytes}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const Schema schema(
+        "t", {Column("s", type), Column("i", ValueType::kInt64),
+              Column("n", ValueType::kInt64), Column("m", ValueType::kInt64)});
+    const auto s = ColumnValueExp("t.s"), i = ColumnValueExp("t.i");
+    const auto n = FunctionCallExp("abs", {ColumnValueExp("t.n")});
+    const auto m = FunctionCallExp("abs", {ColumnValueExp("t.m")});
+    const auto slice = [&](const Expression& count) {
+      return FunctionCallExp("substr", {s, i, count});
+    };
+    const auto text = [&](const std::string& value) {
+      return type == ValueType::kBytes ? Value::Bytes(value)
+                                       : Value(std::string(value));
+    };
+    const Row first({text("abcdef"), Value(2), Value(-1), Value(4)});
+    auto source = std::make_shared<ValuesPlan>(schema, std::vector<Row>{first});
+    DataChunk input(schema);
+    input.Append(first);
+    input.Append(Row({text("猫éあbc"), Value(1), Value(2), Value()}));
+    input.Append(
+        Row({text(std::string("x\0y", 3)), Value(-2), Value(), Value(-2)}));
+    input.Append(Row({Value(), Value(2), Value(0), Value(2)}));
+    input.Append(
+        Row({text(std::string(5120, 'z')), Value(1), Value(5000), Value(0)}));
+    input.Append(Row({text("xyz"), Value(), Value(2), Value(1)}));
+    constexpr std::array<uint32_t, 7> selection{4, 0, 2, 3, 1, 5, 4};
+    input.SetSelection(selection);
+
+    // Both lengths precede the source and position. Swapping only the
+    // third operands must distinguish kernels with identical output IDs.
+    std::array<std::optional<JitInt64Kernels>, 2> kernels;
+    for (bool swap : {false, true}) {
+      SCOPED_TRACE(swap);
+      const auto& a = swap ? m : n;
+      const auto& b = swap ? n : m;
+      std::vector<NamedExpression> outputs{
+          {"n_abs", n},       {"m_abs", m},
+          {"part", slice(a)}, {"other", slice(b)},
+          {"copy", slice(a)}, {"len", FunctionCallExp("length", {slice(b)})}};
+      const auto high =
+          ImportHigh(std::make_shared<ProjectionPlan>(source, outputs));
+      ASSERT_SUCCESS(high.GetStatus());
+      const auto stage = high.Instructions().back().ProjectionStage();
+      ASSERT_TRUE(stage);
+      ASSERT_EQ(stage->items.size(), 1U);
+      const auto& item = stage->items.front();
+      const auto& graph = item.program;
+      ASSERT_EQ(graph.outputs.size(), outputs.size());
+      EXPECT_NE(graph.outputs[2], graph.outputs[3]);
+      EXPECT_EQ(graph.outputs[2], graph.outputs[4]);
+      EXPECT_EQ(graph.code[graph.outputs[5]].lhs, graph.outputs[3]);
+      EXPECT_EQ(graph.code[graph.outputs[2]].arity, 3U);
+      EXPECT_EQ(graph.code[graph.outputs[3]].arity, 3U);
+
+      ProjectOp project(outputs, schema, {}, stage);
+      bool exhausted = false;
+      DataChunk interpreted;
+      ASSERT_SUCCESS(project.Process(nullptr, input, &interpreted, &exhausted));
+      ASSERT_EQ(interpreted.Size(), input.Size());
+      for (size_t lane = 0; lane < input.Size(); ++lane)
+        for (size_t j = 0; j < outputs.size(); ++j) {
+          ASSIGN_OR_ASSERT_FAIL(
+              Value, expected,
+              outputs[j].expression->TryEvaluate(input.RowAt(lane), schema));
+          EXPECT_EQ(interpreted.RowAt(lane)[j], expected);
+        }
+
+      if (!JitInt64Kernels::Available()) continue;
+      std::vector<LambScalar::Input> views;
+      ASSERT_TRUE(BindStageInputs(input, item, views));
+      std::array<std::array<int64_t, selection.size()>, 6> bits{};
+      std::array<std::array<uint8_t, selection.size()>, 6> nulls{};
+      std::array<LambScalar::Output, 6> results{};
+      for (size_t j = 0; j < results.size(); ++j)
+        results[j] = {views.data(), nullptr, bits[j].data(), nulls[j].data()};
+      auto& kernel = kernels[swap];
+      kernel = JitInt64Kernels::CompileStage(graph);
+      ASSERT_TRUE(kernel);
+      LambStageArena arena;
+      ASSERT_EQ(
+          kernel->RunStage(results, input.Selection().data(), input.Size(),
+                           nullptr, nullptr, nullptr, &arena),
+          input.Size());
+      ASSERT_SUCCESS(arena.GetStatus());
+      for (size_t j = 0; j < results.size(); ++j) {
+        auto col = StageResult(graph.code[graph.outputs[j]].type,
+                               bits[j].data(), nulls[j].data(), input.Size());
+        for (size_t lane = 0; lane < input.Size(); ++lane)
+          EXPECT_EQ(col.ValueAt(lane), interpreted.RowAt(lane)[j]);
+      }
+    }
+  }
+}
+
 TEST(HighProgramTest, TernaryCallValidatesLastOperandAndKeysItsArity) {
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("p", ValueType::kInt64),

@@ -87,7 +87,7 @@ struct LambScalar {
     uint32_t lhs;
     uint32_t rhs{};
     ScalarFunctionId builtin{};
-    // Ternary calls end with the third operand, as kSelect does.
+    // In a single expression, the third operand immediately precedes the call.
     // A shared second operand can have ID zero or precede the first.
     uint8_t arity{};
     // Control-flow joins use the same physical words for integers and
@@ -169,7 +169,7 @@ struct LambScalar {
     // left is NULL.
     if (inst.kind == Kind::kNullIf) return 2;
     if (inst.kind == Kind::kBinary && !IsLogical(inst.op)) return 2;
-    if (inst.kind == Kind::kCallBuiltin && inst.arity <= 2) return inst.arity;
+    if (inst.kind == Kind::kCallBuiltin) return inst.arity;
     return 0;
   }
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to) noexcept {
@@ -274,7 +274,7 @@ struct LambScalar {
       } else if (op.kind == kBinary || op.kind == kNullIf ||
                  (op.kind == kCallBuiltin && op.arity >= 2)) {
         visit(op.rhs, Mask::kAfterLeft);
-        if (op.arity == 3) visit(id - 1, Mask::kAfterBoth);
+        if (op.arity == 3) visit(ThirdOperand(id), Mask::kAfterBoth);
       }
     };
     if (tree) {
@@ -404,6 +404,12 @@ struct LambScalar {
   // The implicit single output is code.back(). Explicit outputs share one
   // input and literal frame. Result order need not match definition order.
   std::vector<uint32_t> outputs{};
+  // Only multi-root programs with ternary calls allocate this side table.
+  // An operand can have ID zero, repeat another operand or precede both.
+  std::vector<uint32_t> third_operands{};
+  [[nodiscard]] uint32_t ThirdOperand(size_t id) const noexcept {
+    return outputs.empty() ? static_cast<uint32_t>(id - 1) : third_operands[id];
+  }
   bool operator==(const LambScalar&) const = default;
   // Frame slots precede a variable tail. A text slot holds a word offset
   // to the byte count and payload, so a copied binding needs no relocation.
@@ -737,7 +743,7 @@ struct LambScalar {
         }
         if (inst.kind != kInput && inst.kind != kNull) {
           const auto arity = EagerArity(inst);
-          if (!arity || !ids[inst.lhs]) continue;
+          if (!arity || arity > 2 || !ids[inst.lhs]) continue;
           inst.lhs = ids[inst.lhs] - 1;
           if (arity == 2) {
             if (!ids[inst.rhs]) continue;
@@ -767,6 +773,10 @@ struct LambScalar {
     uint32_t inputs = 0, literals = 0, id = 0;
     uint32_t pending_probes = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
+    if (!third_operands.empty() &&
+        (outputs.empty() || third_operands.size() != code.size()))
+      return false;
+    bool has_third = false;
     // A predicate may precede a complete right subtree, even for eager
     // XOR. Fixed-width DAGs may still share operands.
     const bool tree = NeedsPostorder(outputs.empty());
@@ -785,6 +795,9 @@ struct LambScalar {
       return node;
     };
     for (const auto& inst : code) {
+      if (!third_operands.empty() && inst.arity != 3 &&
+          third_operands[id] != UINT32_MAX)
+        return false;
       // Row and query slots are independent dense ordinal spaces.
       switch (inst.Binding()) {
         case BindingScope::kStatic:
@@ -882,10 +895,16 @@ struct LambScalar {
             return false;
           std::optional<ValueType> second, third;
           if (inst.arity == 3) {
-            if (!inst.rhs || inst.rhs >= id - 1 || Predicate(code[id - 1]) ||
-                (tree && first(id - 1) != inst.rhs + 1))
+            if (outputs.empty()) {
+              if (!inst.rhs || inst.rhs >= id - 1 ||
+                  (tree && first(id - 1) != inst.rhs + 1))
+                return false;
+            } else if (third_operands.empty())
               return false;
-            third = code[id - 1].type;
+            const auto last = ThirdOperand(id);
+            if (last >= id || Predicate(code[last])) return false;
+            third = code[last].type;
+            has_third = true;
           }
           if (inst.arity >= 2) {
             if ((outputs.empty() && inst.rhs <= inst.lhs) || inst.rhs >= id ||
@@ -985,7 +1004,8 @@ struct LambScalar {
     if (!outputs.empty()) {
       // Prove reachability before allowing an otherwise dead checked operation
       // to introduce an observable error.
-      if (outputs.size() < 2 || outputs.size() > UINT32_MAX ||
+      if (has_third != !third_operands.empty() || outputs.size() < 2 ||
+          outputs.size() > UINT32_MAX ||
           (!EagerArity(code.back()) && !ConstantLeaf(code.back())))
         return false;
       std::unique_ptr<bool[]> live(new (std::nothrow) bool[code.size()]{});
@@ -1004,7 +1024,8 @@ struct LambScalar {
         const auto arity = EagerArity(inst);
         if (!arity) return false;
         live[inst.lhs] = true;
-        if (arity == 2) live[inst.rhs] = true;
+        if (arity >= 2) live[inst.rhs] = true;
+        if (arity == 3) live[ThirdOperand(i)] = true;
       }
       return true;
     }
