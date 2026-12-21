@@ -473,4 +473,37 @@ TEST(ParameterSlotTest, BytesParameterSlotReportsBytesType) {
   EXPECT_EQ(slot.ResultType(Schema{}).GetType(), TypeTag::kBytes);
 }
 
+TEST(ParameterSlotTest, NativeTemporalSlotsReportTypesAndBindability) {
+  const Value ts = Value::Timestamp({.seconds = 100, .nanos = 500});
+  const Value dt = Value::Datetime({.seconds = 200, .nanos = 0});
+  const Value tm = Value::TimeFromNanos(3600LL * kNanosPerSecond);
+  const Value iv = Value::Interval(IntervalValue{.months = 1, .days = 2});
+  const Schema empty;
+
+  ParameterSlot ts_slot(0, ts);
+  ParameterSlot dt_slot(1, dt);
+  ParameterSlot tm_slot(2, tm);
+  ParameterSlot iv_slot(3, iv);
+
+  EXPECT_EQ(ts_slot.ResultType(empty).GetType(), TypeTag::kTimestamp);
+  EXPECT_EQ(dt_slot.ResultType(empty).GetType(), TypeTag::kDatetime);
+  EXPECT_EQ(tm_slot.ResultType(empty).GetType(), TypeTag::kTime);
+  EXPECT_EQ(iv_slot.ResultType(empty).GetType(), TypeTag::kInterval);
+  EXPECT_TRUE(IsBindableLiteral(ts));
+  EXPECT_FALSE(IsBindableLiteral(dt));
+  EXPECT_FALSE(IsBindableLiteral(tm));
+  EXPECT_FALSE(IsBindableLiteral(iv));
+  EXPECT_FALSE(SameQuerySubtrees(ConstantValueExp(ts), ConstantValueExp(dt)));
+
+  size_t cursor = 0;
+  bool ok = true;
+  const std::vector<Value> expected{ts};
+  Expression slotted =
+      SlotizeLiterals(ConstantValueExp(ts), &cursor, &ok, &expected);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(cursor, 1U);
+  EXPECT_NE(dynamic_cast<const ParameterSlot*>(slotted.get()), nullptr);
+  EXPECT_EQ(slotted->ResultType(empty).GetType(), TypeTag::kTimestamp);
+}
+
 }  // namespace tinylamb

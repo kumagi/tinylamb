@@ -365,5 +365,27 @@ TEST(FastInExpressionTest, EnvToggleAndSparseBitsetDensityGuard) {
   EXPECT_EQ(extreme_expr.TryEvaluate(miss_row, schema).Value(), Value(false));
 }
 
+TEST(FastInExpressionTest, NativeTimeUsesCompiledIntSet) {
+  const Schema schema("t", {Column(ColumnName("t", "tm"), ValueType::kTime)});
+  const Value t1 = Value::TimeFromNanos(0);
+  const Value t2 = Value::TimeFromNanos(3600LL * kNanosPerSecond);
+  const Value t3 = Value::TimeFromNanos(kTimeMaxNanos);
+  const Value t_miss = Value::TimeFromNanos(60LL * kNanosPerSecond);
+  InExpression in(ColumnValueExp(ColumnName("t", "tm")),
+                  {ConstantValueExp(t1), ConstantValueExp(t2),
+                   ConstantValueExp(Value()), ConstantValueExp(t3)});
+
+  ASSERT_NE(in.CompiledSetPtr(), nullptr);
+  EXPECT_EQ(in.CompiledSetPtr()->domain_type, ValueType::kTime);
+  EXPECT_EQ(in.TryEvaluate(Row({t1}), schema).Value(), Value(true));
+  EXPECT_EQ(in.TryEvaluate(Row({t3}), schema).Value(), Value(true));
+  EXPECT_TRUE(in.TryEvaluate(Row({t_miss}), schema).Value().IsNull());
+  EXPECT_TRUE(in.TryEvaluate(Row({Value()}), schema).Value().IsNull());
+  EXPECT_FALSE(in.CompiledSetPtr()->Probe(Value(int64_t{0})).has_value());
+  EXPECT_FALSE(in.CompiledSetPtr()
+                   ->LinearFallbackForIntSet(Value(int64_t{0}))
+                   .HasValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

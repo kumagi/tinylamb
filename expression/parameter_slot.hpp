@@ -177,6 +177,14 @@ class ParameterSlot final : public ConstantValue {
         return {TypeTag::kBytes};
       case ValueType::kDate:
         return {TypeTag::kDate};
+      case ValueType::kTimestamp:
+        return {TypeTag::kTimestamp};
+      case ValueType::kDatetime:
+        return {TypeTag::kDatetime};
+      case ValueType::kTime:
+        return {TypeTag::kTime};
+      case ValueType::kInterval:
+        return {TypeTag::kInterval};
       case ValueType::kArray:
         return {TypeTag::kArray};
       case ValueType::kNull:
@@ -443,7 +451,8 @@ inline bool ContainsParameterSlot(  // NOLINT(misc-no-recursion)
 inline bool IsBindableLiteral(const Value& value) {
   return !value.IsNull() &&
          (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
-          value.type == ValueType::kVarChar || value.type == ValueType::kDate);
+          value.type == ValueType::kVarChar || value.type == ValueType::kDate ||
+          value.type == ValueType::kTimestamp);
 }
 
 // Rebuilds kAggregateExp mapping every expression-bearing attribute in SQL text

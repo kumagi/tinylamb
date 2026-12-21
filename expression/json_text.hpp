@@ -255,6 +255,68 @@ inline std::string EncodeBase64(std::string_view input) {
   return out;
 }
 
+// Formats an IntervalValue as a GoogleSQL ISO 8601 duration for TO_JSON /
+// CAST(... AS JSON) (e.g. "P1M", "P1Y2M3DT4H5M6.5S", "PT0S").
+inline std::string FormatIntervalIso8601(const IntervalValue& iv) {
+  if (iv.months == 0 && iv.days == 0 && iv.nanos == 0) {
+    return "PT0S";
+  }
+  std::string out = "P";
+  const int64_t years = iv.months / 12;
+  const int64_t months = iv.months % 12;
+  if (years != 0) {
+    AppendInteger(out, years);
+    out.push_back('Y');
+  }
+  if (months != 0) {
+    AppendInteger(out, months);
+    out.push_back('M');
+  }
+  if (iv.days != 0) {
+    AppendInteger(out, iv.days);
+    out.push_back('D');
+  }
+  if (iv.nanos != 0) {
+    out.push_back('T');
+    const int64_t total_sec = iv.nanos / kNanosPerSecond;
+    const int64_t sub = iv.nanos % kNanosPerSecond;
+    const int64_t hours = total_sec / 3600;
+    const int64_t mins = (total_sec % 3600) / 60;
+    const int64_t secs = total_sec % 60;
+    if (hours != 0) {
+      AppendInteger(out, hours);
+      out.push_back('H');
+    }
+    if (mins != 0) {
+      AppendInteger(out, mins);
+      out.push_back('M');
+    }
+    if (secs != 0 || sub != 0) {
+      if (secs == 0 && sub < 0) {
+        out += "-0";
+      } else {
+        AppendInteger(out, secs);
+      }
+      if (sub != 0) {
+        int64_t mag = sub < 0 ? -sub : sub;
+        std::array<char, 9> frac{};
+        for (size_t i = 9; i > 0; --i) {
+          frac[i - 1] = static_cast<char>('0' + (mag % 10));
+          mag /= 10;
+        }
+        size_t len = 9;
+        while (len > 0 && frac[len - 1] == '0') {
+          --len;
+        }
+        out.push_back('.');
+        out.append(frac.data(), len);
+      }
+      out.push_back('S');
+    }
+  }
+  return out;
+}
+
 inline StatusOr<std::string> TryToJsonText(
     const Value& value, bool stringify_wide_numbers = false,
     bool reject_non_finite_doubles = false) {
@@ -331,11 +393,27 @@ inline StatusOr<std::string> TryToJsonText(
       return out;
     }
     case ValueType::kDate:
-    case ValueType::kTimestamp:
-    case ValueType::kDatetime:
     case ValueType::kTime:
-    case ValueType::kInterval:
       return EncodeJsonString(value.AsString());
+    case ValueType::kTimestamp: {
+      std::string text = FormatTimestampForDisplay(value.value.timestamp_value);
+      if (const size_t sp = text.find(' '); sp != std::string::npos) {
+        text[sp] = 'T';
+      }
+      if (text.ends_with("+00")) {
+        text.replace(text.size() - 3, 3, "Z");
+      }
+      return EncodeJsonString(text);
+    }
+    case ValueType::kDatetime: {
+      std::string text = FormatDatetimeForDisplay(value.value.timestamp_value);
+      if (const size_t sp = text.find(' '); sp != std::string::npos) {
+        text[sp] = 'T';
+      }
+      return EncodeJsonString(text);
+    }
+    case ValueType::kInterval:
+      return EncodeJsonString(FormatIntervalIso8601(value.AsInterval()));
     case ValueType::kStruct: {
       const auto& fields = value.StructFields();
       std::string out = "{";

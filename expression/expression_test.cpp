@@ -53,6 +53,7 @@
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "expression/zone_map.hpp"
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/column.hpp"
@@ -3983,6 +3984,58 @@ TEST(ExpressionTest, ExplicitCollationOverridesImplicitColumnCollation) {
   ASSERT_FALSE(runtime_tag_res.HasValue());
   EXPECT_EQ(runtime_tag_res.GetStatus().GetCode(),
             StatusCode::kInvalidArgument);
+}
+
+TEST(ExpressionTest, NativeTemporalStructJsonAndZoneMapPruning) {
+  const Value ts1 =
+      Value::Timestamp(TimestampValue{.seconds = 100, .nanos = 0});
+  const Value ts2 =
+      Value::Timestamp(TimestampValue{.seconds = 200, .nanos = 0});
+  const Value dt1 = Value::Datetime(TimestampValue{.seconds = 100, .nanos = 0});
+  const Value dt2 = Value::Datetime(TimestampValue{.seconds = 200, .nanos = 0});
+  const Value tm1 = Value::TimeFromNanos(10 * int64_t{kNanosPerSecond});
+  const Value tm2 = Value::TimeFromNanos(20 * int64_t{kNanosPerSecond});
+  const Value iv1 = Value::Interval(IntervalValue{.days = 2});
+  const Value iv2 = Value::Interval(IntervalValue{.days = 10});
+
+  const std::string encoded =
+      EncodeStructJson({{"ts", ts1}, {"dt", dt1}, {"tm", tm1}, {"iv", iv1}});
+
+  EXPECT_EQ(encoded,
+            R"({"ts":"1970-01-01 00:01:40+00","dt":"1970-01-01 00:01:40",)"
+            R"("tm":"00:00:10","iv":"0-0 2 0:0:0"})");
+
+  auto check_zone = [](const Value& lo, const Value& hi, const Value& below,
+                       const Value& mid, const Value& above) {
+    ZoneMap zm;
+    zm.Add(lo);
+    zm.Add(hi);
+    EXPECT_FALSE(zm.MayMatch(BinaryOperation::kEquals, below));
+    EXPECT_TRUE(zm.MayMatch(BinaryOperation::kEquals, mid));
+    EXPECT_FALSE(zm.MayMatch(BinaryOperation::kEquals, above));
+    EXPECT_FALSE(zm.MayMatch(BinaryOperation::kLessThan, lo));
+    EXPECT_FALSE(zm.MayMatch(BinaryOperation::kGreaterThan, hi));
+    EXPECT_TRUE(zm.MayMatch(BinaryOperation::kLessThanEquals, lo));
+    EXPECT_TRUE(zm.MayMatch(BinaryOperation::kGreaterThanEquals, hi));
+  };
+  check_zone(ts1, ts2, Value::Timestamp({.seconds = 50}),
+             Value::Timestamp({.seconds = 150}),
+             Value::Timestamp({.seconds = 250}));
+  check_zone(dt1, dt2, Value::Datetime({.seconds = 50}),
+             Value::Datetime({.seconds = 150}),
+             Value::Datetime({.seconds = 250}));
+  check_zone(tm1, tm2, Value::TimeFromNanos(0),
+             Value::TimeFromNanos(15 * int64_t{kNanosPerSecond}),
+             Value::TimeFromNanos(30 * int64_t{kNanosPerSecond}));
+  check_zone(iv1, iv2, Value::Interval(IntervalValue{.days = 1}),
+             Value::Interval(IntervalValue{.days = 5}),
+             Value::Interval(IntervalValue{.days = 11}));
+
+  ZoneMap legacy_iv_zone;
+  legacy_iv_zone.Add(Value("0-0 2 0:0:0").WithInterval());
+  legacy_iv_zone.Add(Value("0-0 10 0:0:0").WithInterval());
+  EXPECT_TRUE(legacy_iv_zone.MayMatch(BinaryOperation::kEquals,
+                                      Value("0-0 99 0:0:0").WithInterval()));
 }
 
 }  // namespace tinylamb

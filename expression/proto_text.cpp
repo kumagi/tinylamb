@@ -395,6 +395,15 @@ SOV ApplyWriteConversion(FieldFormat format, const Value& v) {
     }
     return Value(dec);
   }
+  if (v.type == VT::kTimestamp) {
+    const TimestampValue tv = v.AsTimestamp();
+    if (!tv.IsValid()) {
+      return InvArg("invalid TIMESTAMP for protocol message field");
+    }
+    const Int128 nanos = (Int128(tv.seconds) * kNanosPerSecond) + tv.nanos;
+    return Value(
+        static_cast<int64_t>(FloorDiv128(nanos, TsScaleAndPrec(format).first)));
+  }
   if (v.type != VT::kVarChar) {
     return v;
   }

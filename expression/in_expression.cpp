@@ -55,7 +55,7 @@ bool IsFastInCandidate(const Value& val) noexcept {
   if (val.type == ValueType::kInt64) {
     return !val.IsUnsigned();
   }
-  if (val.type == ValueType::kDate) {
+  if (val.type == ValueType::kDate || val.type == ValueType::kTime) {
     return true;
   }
   return val.type == ValueType::kVarChar && !val.IsInterval() && !val.IsJson();
@@ -314,9 +314,11 @@ StatusOr<Value> CompiledInConstantSet::LinearFallbackForIntSet(
   }
   bool saw_null = has_null;
   auto test_item = [&](int64_t item) -> StatusOr<bool> {
-    const Value rhs = domain_type == ValueType::kDate
-                          ? Value::DateFromDays(item)
-                          : Value(item);
+    const Value rhs =
+        domain_type == ValueType::kDate
+            ? Value::DateFromDays(item)
+            : (domain_type == ValueType::kTime ? Value::TimeFromNanos(item)
+                                               : Value(item));
     ASSIGN_OR_RETURN(Value, eq,
                      TryEvaluateBinary(BinaryOperation::kEquals, test, rhs));
     if (eq.IsNull()) {

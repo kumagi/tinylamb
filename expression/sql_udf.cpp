@@ -60,6 +60,10 @@ void AppendStructJsonValue(  // NOLINT(misc-no-recursion)
       json_text::AppendJsonString(out, value.value.varchar_value);
       return;
     case ValueType::kDate:
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+    case ValueType::kTime:
+    case ValueType::kInterval:
       json_text::AppendJsonString(out, value.AsString());
       return;
     case ValueType::kInt64:

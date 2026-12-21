@@ -262,4 +262,60 @@ TEST(JsonTextRenderer, FormatsVectorUsingFormatVectorText) {
   EXPECT_EQ(rendered.Value(), "\"[1.5,-2]\"");
 }
 
+TEST(JsonTextRenderer, FormatsNativeTemporalTypesPerGoogleSql) {
+  const Value ts = Value::Timestamp({.seconds = 1388534401, .nanos = 0});
+  const Value ts_frac =
+      Value::Timestamp({.seconds = 1584878429, .nanos = 123456780});
+  const Value dt = Value::Datetime({.seconds = 1704164645, .nanos = 0});
+  const Value dt_ms =
+      Value::Datetime({.seconds = 1704164645, .nanos = 500000000});
+  const Value tm = Value::TimeFromNanos(((3 * 3600LL) + (4 * 60LL) + 5) *
+                                        int64_t{kNanosPerSecond});
+  const Value iv_zero = Value::Interval(IntervalValue{});
+  const Value iv_month = Value::Interval(IntervalValue{.months = 1});
+  const Value iv_full = Value::Interval(IntervalValue{
+      .months = 14,
+      .days = 3,
+      .nanos = (((4 * 3600LL) + (5 * 60LL) + 6) * int64_t{kNanosPerSecond}) +
+               500000000LL});
+  const Value iv_neg_sub =
+      Value::Interval(IntervalValue{.nanos = -250000000LL});
+  const Value iv_min = Value::Interval(
+      IntervalValue{.months = std::numeric_limits<int64_t>::min(),
+                    .days = std::numeric_limits<int64_t>::min(),
+                    .nanos = std::numeric_limits<int64_t>::min()});
+
+  const auto ts_j = json_text::TryToJsonText(ts);
+  const auto ts_frac_j = json_text::TryToJsonText(ts_frac);
+  const auto dt_j = json_text::TryToJsonText(dt);
+  const auto dt_ms_j = json_text::TryToJsonText(dt_ms);
+  const auto tm_j = json_text::TryToJsonText(tm);
+  const auto iv_zero_j = json_text::TryToJsonText(iv_zero);
+  const auto iv_month_j = json_text::TryToJsonText(iv_month);
+  const auto iv_full_j = json_text::TryToJsonText(iv_full);
+  const auto iv_neg_sub_j = json_text::TryToJsonText(iv_neg_sub);
+  const auto iv_min_j = json_text::TryToJsonText(iv_min);
+
+  ASSERT_TRUE(ts_j.HasValue());
+  EXPECT_EQ(ts_j.Value(), "\"2014-01-01T00:00:01Z\"");
+  ASSERT_TRUE(ts_frac_j.HasValue());
+  EXPECT_EQ(ts_frac_j.Value(), "\"2020-03-22T12:00:29.123456780Z\"");
+  ASSERT_TRUE(dt_j.HasValue());
+  EXPECT_EQ(dt_j.Value(), "\"2024-01-02T03:04:05\"");
+  ASSERT_TRUE(dt_ms_j.HasValue());
+  EXPECT_EQ(dt_ms_j.Value(), "\"2024-01-02T03:04:05.500\"");
+  ASSERT_TRUE(tm_j.HasValue());
+  EXPECT_EQ(tm_j.Value(), "\"03:04:05\"");
+  ASSERT_TRUE(iv_zero_j.HasValue());
+  EXPECT_EQ(iv_zero_j.Value(), "\"PT0S\"");
+  ASSERT_TRUE(iv_month_j.HasValue());
+  EXPECT_EQ(iv_month_j.Value(), "\"P1M\"");
+  ASSERT_TRUE(iv_full_j.HasValue());
+  EXPECT_EQ(iv_full_j.Value(), "\"P1Y2M3DT4H5M6.5S\"");
+  ASSERT_TRUE(iv_neg_sub_j.HasValue());
+  EXPECT_EQ(iv_neg_sub_j.Value(), "\"PT-0.25S\"");
+  ASSERT_TRUE(iv_min_j.HasValue());
+  EXPECT_TRUE(json_text::IsValid(iv_min_j.Value()));
+}
+
 }  // namespace tinylamb
