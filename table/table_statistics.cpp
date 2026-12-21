@@ -26,6 +26,7 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/flat_hash_map.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -65,10 +66,10 @@ constexpr uint64_t kStatisticsMagic = 0x544C535441545302ULL;
 constexpr uint64_t kTlcsStatsNormsMagic = 0x544C4E4F524D5332ULL;
 constexpr uint64_t kStatisticsVersion = 7;
 constexpr size_t kMaxSublimeSketchBytes = size_t{36} * 1024;
-constexpr uint64_t kMaxStatisticsColumns = 4096;
 constexpr size_t kStoredStringPrefixLength = 64;
 constexpr size_t kMaxOrderTrackBytes = 256;
 constexpr size_t kMaxCompactCompositeBytes = 128;
+constexpr size_t kMaxRowSampleCellBytes = 128;
 constexpr size_t kStatSampleSize = 16384;
 constexpr uint64_t kStatsRngSeed = 0x544C53544D455438ULL;
 
@@ -372,6 +373,10 @@ struct CollectedColumn {
   std::shared_ptr<const HllSketch> hll;
 };
 
+bool IsDoubleNaN(const Value& v) noexcept {
+  return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+}
+
 bool SameValue(const Value& left, const Value& right) {
   return left.type == right.type && left == right;
 }
@@ -557,14 +562,12 @@ class ColumnCollector {
         DisableSketch();
       } else if (non_null_count_ > sample_cap_) {
         EnsureSketch();
-        if (!sketch_disabled_) {
+        if (!sketch_disabled_ && sketch_) {
           if (other.sketch_) {
-            extra_sketches_.push_back(std::move(*other.sketch_));
-            extra_sketches_.insert(
-                extra_sketches_.end(),
-                std::make_move_iterator(other.extra_sketches_.begin()),
-                std::make_move_iterator(other.extra_sketches_.end()));
-          } else if (sketch_) {
+            if (!sketch_->Merge(*other.sketch_)) {
+              DisableSketch();
+            }
+          } else {
             FeedSketchFromSample(other.sample_);
           }
           if (sketch_ && sketch_->MemoryBytes() > kMaxSublimeSketchBytes) {
@@ -676,30 +679,76 @@ class ColumnCollector {
     }
     result.most_common = values;
     std::vector<bool> refined(result.most_common.size(), false);
-    if (!block_sampled && !sketch_disabled_ &&
-        (sketch_ || !extra_sketches_.empty())) {
+    if (!block_sampled && !sketch_disabled_ && sketch_.has_value() &&
+        type_ == ValueType::kInt64) {
       for (size_t i = 0; i < result.most_common.size(); ++i) {
         auto& vf = result.most_common[i];
-        if (vf.count < non_null_count_ / 256 || raw_counts[i] < 2) {
+        if (vf.truncated || raw_counts[i] < 2) {
           continue;
         }
         const auto key = U64(vf.value.value.int_value);
-        uint64_t est = sketch_ ? sketch_->Estimate(key) : 0;
-        for (const auto& extra : extra_sketches_) {
-          est += extra.Estimate(key);
+        if (const auto exact = sketch_->ExactHeavyCount(key);
+            exact.has_value()) {
+          const size_t clamped =
+              static_cast<size_t>(std::min<uint64_t>(*exact, non_null_count_));
+          vf.count = clamped;
+          if (clamped >= non_null_count_ / 256) {
+            refined[i] = true;
+          }
+        } else {
+          // Tail-promoted / CMS estimates are sound upper bounds only; never
+          // overwrite an unbiased sample estimate upward with tail noise.
+          const uint64_t ub = sketch_->Estimate(key);
+          if (ub < vf.count) {
+            vf.count = static_cast<size_t>(ub);
+          }
         }
-        vf.count = std::min<uint64_t>(est, non_null_count_);
-        refined[i] = true;
       }
     }
     ComputeNorms(&result, raw_counts, refined, sorted.size(), scale,
                  block_sampled);
     {
+      const double avg_freq =
+          result.distinct_count > 0
+              ? Dbl(result.non_null_count) / Dbl(result.distinct_count)
+              : Dbl(result.non_null_count);
+      const bool capture_full_domain =
+          !any_truncated_ && !any_omitted_ &&
+          result.distinct_count <= kMostCommonValueCount &&
+          values.size() <= kMostCommonValueCount;
+      const double s = Dbl(sorted.size());
+      const double lambda =
+          result.distinct_count > 0 ? s / Dbl(result.distinct_count) : s;
+      // Bonferroni-adjusted Poisson Chernoff threshold: P(max_{d in NDV} X_d >=
+      // rc) <= 0.01 under a uniform distribution, preventing birthday-paradox
+      // noise MCVs on high-NDV sampled columns.
+      const double chernoff_target =
+          std::log(100.0 * std::max(1.0, Dbl(result.distinct_count)));
       std::vector<ValueFrequency> filtered_mcv;
       filtered_mcv.reserve(result.most_common.size());
       for (size_t i = 0; i < result.most_common.size(); ++i) {
-        if (raw_counts[i] >= 2) {
-          filtered_mcv.push_back(std::move(result.most_common[i]));
+        ValueFrequency& vf = result.most_common[i];
+        const size_t rc = raw_counts[i];
+        if (vf.truncated || rc < 2 || vf.count == 0) {
+          continue;
+        }
+        bool keep = false;
+        if (!is_sampled) {
+          keep = values.size() <= kMostCommonValueCount ||
+                 Dbl(vf.count) >= 1.25 * avg_freq;
+        } else if (capture_full_domain && rc >= 3) {
+          keep = true;
+        } else if (rc >= 3 && Dbl(vf.count) >= 1.25 * avg_freq) {
+          if (refined[i]) {
+            keep = true;
+          } else if (lambda > 0.0 && Dbl(rc) > lambda) {
+            const double k = Dbl(rc);
+            const double kl = (k * std::log(k / lambda)) - k + lambda;
+            keep = std::isfinite(kl) && kl >= chernoff_target;
+          }
+        }
+        if (keep) {
+          filtered_mcv.push_back(std::move(vf));
         }
       }
       result.most_common = std::move(filtered_mcv);
@@ -720,65 +769,238 @@ class ColumnCollector {
     if (values.empty()) {
       return result;
     }
-    // Separate MCVs from the residual histogram so MCV frequency mass is not
-    // double-counted in buckets, and distribute residual NDV consistently.
-    std::vector<ValueFrequency> residual;
+    // Always separate MCVs from the residual histogram so MCV frequency mass
+    // is never double-counted in buckets. Truncated entries are never exact
+    // MCVs and always remain in the residual histogram.
+    struct ResidualEntry {
+      ValueFrequency vf;
+      size_t raw_count{0};
+    };
+    std::vector<ResidualEntry> residual;
     residual.reserve(values.size());
-    size_t mcv_mass = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+      const ValueFrequency& f = values[i];
+      const bool is_mcv =
+          !f.truncated &&
+          std::ranges::any_of(result.most_common, [&](const ValueFrequency& m) {
+            return !m.truncated && CompareValue(m.value, f.value) == 0;
+          });
+      if (!is_mcv) {
+        residual.push_back(ResidualEntry{.vf = f, .raw_count = raw_counts[i]});
+      }
+    }
+    // Enforce sum(mcv.count) <= non_null_count_ (reserving >= 1 row per
+    // residual entry when residual is non-empty).
+    const size_t min_residual =
+        residual.empty() ? 0 : std::min(residual.size(), result.non_null_count);
+    const size_t max_mcv_mass = result.non_null_count > min_residual
+                                    ? result.non_null_count - min_residual
+                                    : 0;
+    uint64_t mcv_mass = 0;
     for (const ValueFrequency& mcv : result.most_common) {
       mcv_mass += mcv.count;
     }
-    for (const ValueFrequency& f : values) {
-      const Value cv = CompactValue(f.value);
-      const bool is_mcv =
-          std::ranges::any_of(result.most_common, [&](const ValueFrequency& m) {
-            return CompareValue(m.value, cv) == 0;
-          });
-      if (!is_mcv) {
-        residual.push_back(f);
+    if (mcv_mass > max_mcv_mass) {
+      // Prefer trimming sample-estimated MCVs before exact sketch-refined ones
+      // so exact heavy-hitter counts are not perturbed by sample rounding.
+      auto is_exact_mcv = [&](const ValueFrequency& m) -> bool {
+        return !block_sampled && !sketch_disabled_ && sketch_.has_value() &&
+               type_ == ValueType::kInt64 && !m.truncated &&
+               sketch_->ExactHeavyCount(U64(m.value.value.int_value))
+                   .has_value();
+      };
+      uint64_t exact_mass = 0;
+      for (const ValueFrequency& mcv : result.most_common) {
+        if (is_exact_mcv(mcv)) {
+          exact_mass += mcv.count;
+        }
       }
+      uint64_t new_mass = 0;
+      if (exact_mass <= max_mcv_mass && mcv_mass > exact_mass) {
+        const uint64_t inexact_budget = max_mcv_mass - exact_mass;
+        const uint64_t inexact_mass = mcv_mass - exact_mass;
+        const double factor = Dbl(inexact_budget) / Dbl(inexact_mass);
+        for (ValueFrequency& mcv : result.most_common) {
+          if (!is_exact_mcv(mcv)) {
+            mcv.count =
+                static_cast<size_t>(std::floor(Dbl(mcv.count) * factor));
+          }
+          new_mass += mcv.count;
+        }
+      } else {
+        const double factor =
+            mcv_mass > 0 ? Dbl(max_mcv_mass) / Dbl(mcv_mass) : 0.0;
+        for (ValueFrequency& mcv : result.most_common) {
+          mcv.count = static_cast<size_t>(std::floor(Dbl(mcv.count) * factor));
+          new_mass += mcv.count;
+        }
+      }
+      for (size_t i = result.most_common.size();
+           i > 0 && new_mass > max_mcv_mass; --i) {
+        ValueFrequency& mcv = result.most_common[i - 1];
+        const size_t take = static_cast<size_t>(
+            std::min<uint64_t>(new_mass - max_mcv_mass, mcv.count));
+        mcv.count -= take;
+        new_mass -= take;
+      }
+      // Remove any MCV pushed down to 0 so zero-count MCVs are never emitted.
+      bool dropped_any = false;
+      for (const ValueFrequency& mcv : result.most_common) {
+        if (mcv.count == 0) {
+          residual.push_back(ResidualEntry{
+              .vf = ValueFrequency{.value = mcv.value, .count = 1},
+              .raw_count = 1});
+          dropped_any = true;
+        }
+      }
+      if (dropped_any) {
+        std::erase_if(result.most_common,
+                      [](const ValueFrequency& m) { return m.count == 0; });
+        std::ranges::sort(
+            residual, [this](const ResidualEntry& l, const ResidualEntry& r) {
+              return CompareValue(l.vf.value, r.vf.value) < 0;
+            });
+      }
+      mcv_mass = new_mass;
     }
     if (residual.empty()) {
       return result;
     }
     const size_t residual_non_null =
-        result.non_null_count > mcv_mass ? result.non_null_count - mcv_mass : 0;
-    const size_t target =
-        std::max<size_t>(1, (residual_non_null + kHistogramBucketCount - 1) /
-                                kHistogramBucketCount);
+        result.non_null_count > mcv_mass
+            ? result.non_null_count - static_cast<size_t>(mcv_mass)
+            : 0;
+    uint64_t residual_sum = 0;
+    for (const ResidualEntry& e : residual) {
+      residual_sum += std::max<size_t>(1, e.vf.count);
+    }
+    const uint64_t target = std::max<uint64_t>(
+        1, (residual_sum + kHistogramBucketCount - 1) / kHistogramBucketCount);
+    std::vector<size_t> upper_raw_counts;
+    std::vector<bool> upper_truncated;
     HistogramBucket bucket;
-    for (const ValueFrequency& f : residual) {
-      if (bucket.distinct > 0 && bucket.count >= target &&
+    size_t cur_upper_raw = 0;
+    bool cur_upper_trunc = false;
+    for (const ResidualEntry& e : residual) {
+      const size_t c = std::max<size_t>(1, e.vf.count);
+      // Keep NaN isolated in its own leading singleton bucket so it never
+      // contaminates a finite bucket's lower bound.
+      if (bucket.distinct > 0 &&
+          (bucket.count >= target || IsDoubleNaN(bucket.upper)) &&
           result.histogram.size() + 1 < kHistogramBucketCount) {
         result.histogram.push_back(std::move(bucket));
+        upper_raw_counts.push_back(cur_upper_raw);
+        upper_truncated.push_back(cur_upper_trunc);
         bucket = HistogramBucket{};
       }
       if (bucket.distinct == 0) {
-        bucket.lower = f.value;
+        bucket.lower = e.vf.value;
       }
-      bucket.upper = f.value;
-      bucket.count += f.count;
+      bucket.upper = e.vf.value;
+      bucket.count += c;
+      bucket.repeat_count = c;
+      cur_upper_raw = e.raw_count;
+      cur_upper_trunc = e.vf.truncated;
       ++bucket.distinct;
     }
     result.histogram.push_back(std::move(bucket));
+    upper_raw_counts.push_back(cur_upper_raw);
+    upper_truncated.push_back(cur_upper_trunc);
+
+    // Rescale bucket counts so they sum to residual_non_null.
+    if (residual_sum > 0 && residual_sum != residual_non_null) {
+      const double rscale = Dbl(residual_non_null) / Dbl(residual_sum);
+      const bool can_keep_one = residual_non_null >= result.histogram.size();
+      uint64_t scaled_sum = 0;
+      size_t largest_idx = 0;
+      for (size_t i = 0; i < result.histogram.size(); ++i) {
+        HistogramBucket& b = result.histogram[i];
+        size_t nc = ScaleCount(b.count, rscale);
+        if (can_keep_one && nc == 0) {
+          nc = 1;
+        }
+        const bool singleton =
+            b.distinct == 1 && CompareValue(b.lower, b.upper) == 0;
+        b.repeat_count =
+            singleton ? nc : std::min(nc, ScaleCount(b.repeat_count, rscale));
+        b.count = nc;
+        scaled_sum += nc;
+        if (nc >= result.histogram[largest_idx].count) {
+          largest_idx = i;
+        }
+      }
+      if (scaled_sum < residual_non_null) {
+        HistogramBucket& b = result.histogram[largest_idx];
+        const bool singleton =
+            b.distinct == 1 && CompareValue(b.lower, b.upper) == 0;
+        b.count += residual_non_null - static_cast<size_t>(scaled_sum);
+        if (singleton) {
+          b.repeat_count = b.count;
+        }
+      } else if (scaled_sum > residual_non_null) {
+        uint64_t excess = scaled_sum - residual_non_null;
+        for (size_t i = result.histogram.size(); i > 0 && excess > 0; --i) {
+          HistogramBucket& b = result.histogram[i - 1];
+          const size_t floor_c = can_keep_one ? 1 : 0;
+          if (b.count <= floor_c) {
+            continue;
+          }
+          const size_t take = static_cast<size_t>(
+              std::min<uint64_t>(excess, b.count - floor_c));
+          b.count -= take;
+          b.repeat_count = std::min(b.repeat_count, b.count);
+          excess -= take;
+        }
+      }
+    }
+
     const size_t residual_ndv =
         result.distinct_count > result.most_common.size()
             ? result.distinct_count - result.most_common.size()
             : 0;
     const double ndv_scale =
-        (non_null_count_ > kStatSampleSize && residual_ndv > residual.size() &&
+        ((is_sampled || any_truncated_) && residual_ndv > residual.size() &&
          !residual.empty())
             ? Dbl(residual_ndv) / Dbl(residual.size())
             : 1.0;
-    for (HistogramBucket& b : result.histogram) {
-      if (ndv_scale > 1.0 && b.distinct > 0) {
+    for (size_t i = 0; i < result.histogram.size(); ++i) {
+      HistogramBucket& b = result.histogram[i];
+      const bool is_nan_singleton =
+          IsDoubleNaN(b.lower) && IsDoubleNaN(b.upper);
+      const bool is_exact_singleton = !is_sampled && !upper_truncated[i] &&
+                                      b.distinct == 1 &&
+                                      CompareValue(b.lower, b.upper) == 0;
+      if (is_nan_singleton) {
+        b.distinct = 1;
+        b.repeat_count = b.count;
+      } else if (ndv_scale > 1.0 && b.distinct > 0 && !is_exact_singleton) {
         const size_t scaled =
             static_cast<size_t>(std::llround(Dbl(b.distinct) * ndv_scale));
         b.distinct = std::clamp<size_t>(scaled, b.distinct,
                                         std::max<size_t>(b.distinct, b.count));
       }
-      b.lower = CompactValue(b.lower);
-      b.upper = CompactValue(b.upper);
+      if (b.count == 0) {
+        b.repeat_count = 0;
+      } else if (is_sampled && !is_nan_singleton && upper_raw_counts[i] == 1 &&
+                 b.distinct > 1) {
+        // A single sampled occurrence of b.upper represents roughly one
+        // average-frequency value in the bucket, not the full sample weight.
+        const size_t avg_rep =
+            std::max<size_t>(1, ScaleCount(b.count, 1.0 / Dbl(b.distinct)));
+        b.repeat_count = std::min(b.repeat_count, avg_rep);
+      } else if (b.distinct == 1 && !upper_truncated[i]) {
+        b.repeat_count = b.count;
+      } else {
+        b.repeat_count = std::min(b.repeat_count, b.count);
+      }
+    }
+    // Gap-free hybrid boundaries: bucket 0 (and the first non-NaN bucket after
+    // a leading NaN singleton) is [lower, upper]; subsequent buckets are
+    // half-open (lower, upper] with lower == prev.upper.
+    for (size_t i = 1; i < result.histogram.size(); ++i) {
+      if (!IsDoubleNaN(result.histogram[i - 1].upper)) {
+        result.histogram[i].lower = result.histogram[i - 1].upper;
+      }
     }
     return result;
   }
@@ -993,7 +1215,6 @@ class ColumnCollector {
   void DisableSketch() {
     sketch_disabled_ = true;
     sketch_.reset();
-    extra_sketches_.clear();
   }
 
   void EnsureSketch() {
@@ -1124,7 +1345,6 @@ class ColumnCollector {
   size_t ordered_pairs_{0};
   size_t total_pairs_{0};
   std::vector<SampleItem> sample_;
-  std::vector<SublimeSketch> extra_sketches_;
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
   HllSketch hll_;
@@ -3120,6 +3340,324 @@ std::optional<std::vector<ColumnStats>> DecodeTlcsColumnStats(
 
 namespace {
 std::atomic<uint64_t> g_stats_full_scan_count{0};
+
+size_t RowSampleMaskBytes(size_t column_count) noexcept {
+  return (column_count + 7U) >> 3U;
+}
+
+size_t RowSampleChunkHeaderBytes(size_t column_count) noexcept {
+  return sizeof(uint64_t) + sizeof(uint32_t) + sizeof(slot_t) +
+         RowSampleMaskBytes(column_count);
+}
+
+void MarkMaskBit(std::vector<uint8_t>* mask, size_t col) {
+  const size_t byte = col >> 3U;
+  if (byte >= mask->size()) {
+    mask->resize(byte + 1, 0);
+  }
+  (*mask)[byte] |= static_cast<uint8_t>(1U << (col & 7U));
+}
+
+void MergeMaskBits(std::vector<uint8_t>* dst, const std::vector<uint8_t>& src) {
+  if (src.size() > dst->size()) {
+    dst->resize(src.size(), 0);
+  }
+  for (size_t i = 0; i < src.size(); ++i) {
+    (*dst)[i] |= src[i];
+  }
+}
+
+Value CompactSampleCell(const Value& v, bool is_vector, bool* truncated_out) {
+  if (v.IsNull()) {
+    return Value{};
+  }
+  if (is_vector || v.IsVector()) {
+    *truncated_out = true;
+    return Value{};
+  }
+  CompactResult cr = CompactValueWithInfo(v, kMaxRowSampleCellBytes);
+  if (cr.omitted) {
+    *truncated_out = true;
+    return Value{};
+  }
+  if (cr.truncated) {
+    *truncated_out = true;
+  }
+  return std::move(cr.value);
+}
+
+Row CompactRowForSample(const Row& row, const std::vector<bool>& is_vector_col,
+                        std::vector<uint8_t>* truncated_mask) {
+  std::vector<Value> cells;
+  cells.reserve(row.Count());
+  for (size_t c = 0; c < row.Count(); ++c) {
+    bool trunc = false;
+    const bool is_vec = c < is_vector_col.size() && is_vector_col[c];
+    cells.push_back(CompactSampleCell(row[c], is_vec, &trunc));
+    if (trunc) {
+      MarkMaskBit(truncated_mask, c);
+    }
+  }
+  return Row(std::move(cells));
+}
+
+size_t EstimateRowMemoryBytes(const Row& row) noexcept {
+  size_t total = sizeof(Row) + (row.values_.capacity() * sizeof(Value));
+  for (const Value& v : row.values_) {
+    if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
+      total += v.value.varchar_value.size() + 32;
+    } else if (v.type == ValueType::kArray || v.type == ValueType::kStruct) {
+      total += v.owned_data.RetainedHeapBytes();
+    }
+  }
+  return total;
+}
+
+std::shared_ptr<const RowSampleData> FinalizeRowSample(
+    std::vector<Row> rows, std::vector<uint8_t> truncated_mask,
+    size_t col_count, std::mt19937_64* rng) {
+  if (rows.empty() || col_count == 0 || col_count > kMaxStatisticsColumns) {
+    return nullptr;
+  }
+  const size_t header_bytes = RowSampleChunkHeaderBytes(col_count);
+  if (header_bytes >= kMaxRowSampleChunkBytes) {
+    return nullptr;
+  }
+  const size_t max_single_row = kMaxRowSampleChunkBytes - header_bytes;
+  std::vector<size_t> row_bytes;
+  row_bytes.reserve(rows.size());
+  std::string scratch;
+  size_t total_bytes = 0;
+  for (const Row& r : rows) {
+    if (r.Count() != col_count) {
+      return nullptr;
+    }
+    scratch.clear();
+    Encoder enc(scratch);
+    for (size_t c = 0; c < col_count; ++c) {
+      enc << r[c];
+    }
+    if (!enc.GetStatus().ok() || scratch.size() > max_single_row) {
+      return nullptr;
+    }
+    row_bytes.push_back(scratch.size());
+    total_bytes += scratch.size();
+  }
+  auto fits_budget = [&](size_t count) -> bool {
+    if (count == 0) {
+      return false;
+    }
+    size_t chunks = 1;
+    size_t cur = header_bytes;
+    size_t total = header_bytes;
+    for (size_t i = 0; i < count; ++i) {
+      const size_t rb = row_bytes[i];
+      if (cur + rb > kMaxRowSampleChunkBytes) {
+        ++chunks;
+        if (chunks > kMaxRowSampleChunks) {
+          return false;
+        }
+        cur = header_bytes + rb;
+        total += header_bytes + rb;
+      } else {
+        cur += rb;
+        total += rb;
+      }
+      if (total > kMaxRowSampleTotalBytes) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!fits_budget(rows.size())) {
+    // Uniformly shuffle once, then downsample by shrinking target count
+    // (never skipping individual wide rows) to preserve unbiasedness.
+    for (size_t i = rows.size(); i > 1; --i) {
+      const auto j =
+          static_cast<size_t>(platform::UniformInt<uint64_t>(*rng, 0, i - 1));
+      if (j != i - 1) {
+        std::swap(rows[i - 1], rows[j]);
+        std::swap(row_bytes[i - 1], row_bytes[j]);
+      }
+    }
+    const size_t usable =
+        kMaxRowSampleTotalBytes > kMaxRowSampleChunks * header_bytes
+            ? kMaxRowSampleTotalBytes - (kMaxRowSampleChunks * header_bytes)
+            : 0;
+    size_t keep =
+        total_bytes > 0
+            ? std::min(rows.size() - 1,
+                       static_cast<size_t>(std::floor(
+                           Dbl(rows.size()) * Dbl(usable) / Dbl(total_bytes))))
+            : 0;
+    while (keep > 0 && !fits_budget(keep)) {
+      keep = (keep * 7) / 8;
+    }
+    if (keep == 0) {
+      return nullptr;
+    }
+    rows.resize(keep);
+  }
+  auto data = std::make_shared<RowSampleData>();
+  data->rows = std::move(rows);
+  data->truncated_col_mask = std::move(truncated_mask);
+  data->NormalizeMask();
+  return data;
+}
+
+std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>>
+DetectFunctionalDependencies(const Schema& schema,
+                             const std::vector<ColumnStats>& cols,
+                             const RowSampleData* sample) {
+  if (sample == nullptr || sample->rows.size() < 32 || cols.size() < 2 ||
+      schema.ColumnCount() != cols.size()) {
+    return nullptr;
+  }
+  constexpr size_t kMaxFdCandidateCols = 32;
+  std::vector<size_t> cand_cols;
+  cand_cols.reserve(std::min(cols.size(), kMaxFdCandidateCols));
+  for (size_t c = 0; c < cols.size() && cand_cols.size() < kMaxFdCandidateCols;
+       ++c) {
+    const Column& sc = schema.GetColumn(c);
+    const ValueType vt = cols[c].Type();
+    if (sc.IsVector() || vt == ValueType::kNull || vt == ValueType::kArray ||
+        vt == ValueType::kStruct || sample->IsColumnTruncated(c) ||
+        cols[c].Distinct() < 2) {
+      continue;
+    }
+    cand_cols.push_back(c);
+  }
+  if (cand_cols.size() < 2) {
+    return nullptr;
+  }
+  const size_t nrows = sample->rows.size();
+  std::vector<std::vector<uint64_t>> hashes(cand_cols.size(),
+                                            std::vector<uint64_t>(nrows, 0));
+  std::vector<std::vector<uint8_t>> is_null(cand_cols.size(),
+                                            std::vector<uint8_t>(nrows, 1));
+  for (size_t ci = 0; ci < cand_cols.size(); ++ci) {
+    const size_t c = cand_cols[ci];
+    const Collation coll = CollationOf(cols[c].CollationId());
+    for (size_t r = 0; r < nrows; ++r) {
+      const Row& row = sample->rows[r];
+      if (c < row.Count() && !row[c].IsNull()) {
+        is_null[ci][r] = 0;
+        hashes[ci][r] = HashFullValue(row[c], coll);
+      }
+    }
+  }
+  std::vector<stats::FunctionalDependencyStat> detected;
+  std::vector<std::pair<uint64_t, uint64_t>> pairs;
+  pairs.reserve(nrows);
+  FlatHashMap<uint64_t, uint32_t> b_freq;
+  b_freq.reserve(std::min<size_t>(nrows, 512));
+  for (size_t ai = 0; ai < cand_cols.size(); ++ai) {
+    const size_t a = cand_cols[ai];
+    const Column& ca = schema.GetColumn(a);
+    // Declared single-column PK / UNIQUE NOT NULL determinants are handled
+    // directly by schema key properties.
+    if (ca.GetConstraint().ctype == Constraint::kPrimaryKey ||
+        (ca.GetConstraint().ctype == Constraint::kUnique && ca.IsNotNull())) {
+      continue;
+    }
+    const size_t ndv_a = cols[a].Distinct();
+    for (size_t bi = 0; bi < cand_cols.size(); ++bi) {
+      if (ai == bi) {
+        continue;
+      }
+      const size_t b = cand_cols[bi];
+      const size_t ndv_b = cols[b].Distinct();
+      // Allow small HLL tolerance for near-bijections on sampled columns.
+      if (ndv_b > ndv_a + (ndv_a / 10) + 1) {
+        continue;
+      }
+      pairs.clear();
+      b_freq.clear();
+      uint32_t max_b_count = 0;
+      for (size_t r = 0; r < nrows; ++r) {
+        if (is_null[ai][r] != 0 || is_null[bi][r] != 0) {
+          continue;
+        }
+        const uint64_t hb = hashes[bi][r];
+        pairs.emplace_back(hashes[ai][r], hb);
+        if (auto it = b_freq.find(hb); it != b_freq.end()) {
+          ++it->second;
+          max_b_count = std::max(max_b_count, it->second);
+        } else {
+          b_freq.emplace(hb, 1U);
+          max_b_count = std::max(max_b_count, 1U);
+        }
+      }
+      const size_t valid_rows = pairs.size();
+      if (valid_rows < 32 || b_freq.size() < 2) {
+        continue;
+      }
+      const double max_b_freq = Dbl(max_b_count) / Dbl(valid_rows);
+      if (max_b_freq + 0.1 >= 1.0) {
+        continue;
+      }
+      std::ranges::sort(pairs);
+      size_t multi_groups = 0;
+      size_t supporting_rows = 0;
+      size_t num = 0;
+      size_t den = 0;
+      for (size_t i = 0; i < valid_rows;) {
+        size_t j = i + 1;
+        while (j < valid_rows && pairs[j].first == pairs[i].first) {
+          ++j;
+        }
+        const size_t g = j - i;
+        // Singletons carry zero evidence of a functional dependency.
+        if (g >= 2) {
+          ++multi_groups;
+          supporting_rows += g;
+          size_t max_c = 1;
+          size_t run = 1;
+          for (size_t k = i + 1; k < j; ++k) {
+            if (pairs[k].second == pairs[k - 1].second) {
+              ++run;
+              max_c = std::max(max_c, run);
+            } else {
+              run = 1;
+            }
+          }
+          num += max_c - 1;
+          den += g - 1;
+        }
+        i = j;
+      }
+      if (multi_groups < 2 || supporting_rows < 32 ||
+          supporting_rows * 4 < valid_rows || den == 0) {
+        continue;
+      }
+      const double degree = Dbl(num) / Dbl(den);
+      if (degree >= 0.90 && degree > max_b_freq + 0.1) {
+        detected.push_back(stats::FunctionalDependencyStat{
+            .determinant_cols = {a},
+            .dependent_col = b,
+            .degree = std::clamp(degree, 0.0, 1.0),
+        });
+      }
+    }
+  }
+  if (detected.empty()) {
+    return nullptr;
+  }
+  std::ranges::sort(detected, [](const auto& l, const auto& r) {
+    if (l.degree != r.degree) {
+      return l.degree > r.degree;
+    }
+    if (l.determinant_cols != r.determinant_cols) {
+      return l.determinant_cols < r.determinant_cols;
+    }
+    return l.dependent_col < r.dependent_col;
+  });
+  if (detected.size() > kMaxFunctionalDeps) {
+    detected.resize(kMaxFunctionalDeps);
+  }
+  return std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+      std::move(detected));
+}
 }  // namespace
 
 uint64_t TableStatistics::FullScanCountForTesting() noexcept {
@@ -3153,6 +3691,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     functional_deps_ = std::move(decoded->functional_deps);
     is_measured_ = decoded->is_measured;
     layout_generation_ = generation;
+    modification_count_ = 0;
     analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::system_clock::now().time_since_epoch())
                           .count();
@@ -3179,20 +3718,21 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   constexpr size_t kMaxVectorSampleTotalBytes = 4ULL * 1024 * 1024;
   struct VectorReservoir {
     explicit VectorReservoir(uint64_t salt = 0)
-        : rng(kStatisticsMagic ^ 0x9E3779B97F4A7C15ULL ^ salt) {}
+        : rng(kStatsRngSeed ^ 0x9E3779B97F4A7C15ULL ^ salt) {}
     std::vector<std::string> samples;
+    size_t sample_bytes{0};
     uint64_t non_null_seen{0}, null_seen{0};
     bool overflowed{false};
     std::mt19937_64 rng;  // NOLINT(cert-msc32-c,cert-msc51-cpp)
   };
-  constexpr size_t kMaxRowSampleRows = 512;
-  constexpr size_t kMaxRowSampleRowBytes = 2048;
   struct alignas(64) WorkerState {
     std::vector<ColumnCollector> collectors;
     std::vector<std::unique_ptr<VectorReservoir>> vector_reservoirs;
     std::vector<Row> row_sample;
+    std::vector<uint8_t> row_sample_trunc_mask;
+    size_t row_sample_mem_bytes{0};
     uint64_t row_sample_seen{0};
-    std::mt19937_64 row_rng{kStatisticsMagic ^ 0x517CC1B727220A95ULL};
+    std::mt19937_64 row_rng{kStatsRngSeed ^ 0x517CC1B727220A95ULL};
     size_t scanned_rows{0};
     Status status{Status::kSuccess};
   };
@@ -3227,7 +3767,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   std::vector<WorkerState> workers(nworkers);
   for (size_t w = 0; w < nworkers; ++w) {
     const uint64_t salt = U64(w) * 0xBF58476D1CE4E5B9ULL;
-    workers[w].row_rng.seed(kStatisticsMagic ^ 0x517CC1B727220A95ULL ^ salt);
+    workers[w].row_rng.seed(kStatsRngSeed ^ 0x517CC1B727220A95ULL ^ salt);
     workers[w].collectors.reserve(col_count);
     workers[w].vector_reservoirs.resize(col_count);
     for (size_t i = 0; i < col_count; ++i) {
@@ -3250,15 +3790,29 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           }
         }
         ++ws.scanned_rows;
-        if (row.Size() <= kMaxRowSampleRowBytes) {
+        // Include every row with equal probability (no width-based drop);
+        // compact cells on acceptance and record truncated columns.
+        if (col_count > 0) {
           ++ws.row_sample_seen;
           if (ws.row_sample.size() < kMaxRowSampleRows) {
-            ws.row_sample.push_back(row);
+            Row compacted = CompactRowForSample(row, is_vector_col,
+                                                &ws.row_sample_trunc_mask);
+            ws.row_sample_mem_bytes += EstimateRowMemoryBytes(compacted);
+            ws.row_sample.push_back(std::move(compacted));
           } else {
             const uint64_t slot = platform::UniformInt<uint64_t>(
                 ws.row_rng, 0, ws.row_sample_seen - 1);
             if (slot < kMaxRowSampleRows) {
-              ws.row_sample[static_cast<size_t>(slot)] = row;
+              const auto idx = static_cast<size_t>(slot);
+              const size_t old_b = EstimateRowMemoryBytes(ws.row_sample[idx]);
+              Row compacted = CompactRowForSample(row, is_vector_col,
+                                                  &ws.row_sample_trunc_mask);
+              const size_t new_b = EstimateRowMemoryBytes(compacted);
+              ws.row_sample_mem_bytes = (ws.row_sample_mem_bytes >= old_b
+                                             ? ws.row_sample_mem_bytes - old_b
+                                             : 0) +
+                                        new_b;
+              ws.row_sample[idx] = std::move(compacted);
             }
           }
         }
@@ -3272,6 +3826,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
             ++res.null_seen;
           } else if (res.samples.size() < vector_sample_cap) {
             ++res.non_null_seen;
+            res.sample_bytes += row[i].value.varchar_value.size() + 32;
             res.samples.emplace_back(row[i].value.varchar_value);
           } else {
             ++res.non_null_seen;
@@ -3291,6 +3846,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         &workers[0].row_sample, static_cast<size_t>(workers[0].row_sample_seen),
         &workers[w].row_sample, static_cast<size_t>(workers[w].row_sample_seen),
         kMaxRowSampleRows, &workers[0].row_rng);
+    MergeMaskBits(&workers[0].row_sample_trunc_mask,
+                  workers[w].row_sample_trunc_mask);
     workers[0].row_sample_seen += workers[w].row_sample_seen;
     for (size_t i = 0; i < col_count; ++i) {
       workers[0].collectors[i].MergeOrdered(
@@ -3469,69 +4026,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   row_count_ = workers[0].scanned_rows;
   is_measured_ = true;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
-  row_sample_ = workers[0].row_sample.empty()
-                    ? nullptr
-                    : std::make_shared<RowSampleData>(RowSampleData{
-                          .rows = std::move(workers[0].row_sample),
-                      });
-  functional_deps_.reset();
-  // Phase 6A: auto-detect strong single-column functional dependencies
-  // (degree >= 0.90) from the collected row sample.
-  if (row_sample_ != nullptr && row_sample_->rows.size() >= 32 &&
-      col_count >= 2 && col_count <= 32) {
-    std::vector<stats::FunctionalDependencyStat> detected;
-    for (size_t a = 0; a < col_count; ++a) {
-      const size_t ndv_a = (*stats_)[a].Distinct();
-      if (ndv_a < 2 || ndv_a > 256) {
-        continue;
-      }
-      for (size_t b = 0; b < col_count; ++b) {
-        if (a == b) {
-          continue;
-        }
-        const size_t ndv_b = (*stats_)[b].Distinct();
-        if (ndv_b < 2 || ndv_b > ndv_a) {
-          continue;
-        }
-        std::unordered_map<std::string, std::unordered_map<std::string, size_t>>
-            counts;
-        size_t valid_rows = 0;
-        for (const Row& r : row_sample_->rows) {
-          if (a >= r.Count() || b >= r.Count() || r[a].IsNull() ||
-              r[b].IsNull()) {
-            continue;
-          }
-          ++valid_rows;
-          ++counts[r[a].AsString()][r[b].AsString()];
-        }
-        if (valid_rows < 32 || counts.size() < 2) {
-          continue;
-        }
-        size_t consistent = 0;
-        for (const auto& [_, b_map] : counts) {
-          size_t max_c = 0;
-          for (const auto& [__, c] : b_map) {
-            max_c = std::max(max_c, c);
-          }
-          consistent += max_c;
-        }
-        const double degree = Dbl(consistent) / Dbl(valid_rows);
-        if (degree >= 0.90) {
-          detected.push_back(stats::FunctionalDependencyStat{
-              .determinant_cols = {a},
-              .dependent_col = b,
-              .degree = degree,
-          });
-        }
-      }
-    }
-    if (!detected.empty()) {
-      functional_deps_ =
-          std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
-              std::move(detected));
-    }
-  }
+  row_sample_ = FinalizeRowSample(std::move(workers[0].row_sample),
+                                  std::move(workers[0].row_sample_trunc_mask),
+                                  col_count, &workers[0].row_rng);
+  functional_deps_ =
+      DetectFunctionalDependencies(schema, *stats_, row_sample_.get());
   layout_generation_ = stable ? generation : 0;
+  modification_count_ = 0;
   analyzed_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();

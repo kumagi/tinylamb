@@ -30,9 +30,15 @@ class QueryMemoryGrant;
 class TableStatistics;
 struct TlcsStatsBundle;
 
-inline constexpr size_t kHistogramBucketCount = 64;
+inline constexpr size_t kHistogramBucketCount = 128;
 inline constexpr size_t kBoundaryValueCount = 5;
-inline constexpr size_t kMostCommonValueCount = 16;
+inline constexpr size_t kMostCommonValueCount = 100;
+inline constexpr size_t kMaxStatisticsColumns = 4096;
+inline constexpr size_t kMaxFunctionalDeps = 128;
+inline constexpr size_t kMaxRowSampleRows = 2048;
+inline constexpr size_t kMaxRowSampleChunkBytes = size_t{256} << 10;
+inline constexpr size_t kMaxRowSampleTotalBytes = size_t{1} << 20;
+inline constexpr size_t kMaxRowSampleChunks = 8;
 
 struct ValueFrequency {
   Value value;
@@ -79,8 +85,31 @@ struct RowSampleData {
     }
     truncated_col_mask[byte] |= static_cast<uint8_t>(1U << (col & 7U));
   }
+  void NormalizeMask() noexcept {
+    while (!truncated_col_mask.empty() && truncated_col_mask.back() == 0) {
+      truncated_col_mask.pop_back();
+    }
+  }
   [[nodiscard]] bool Empty() const noexcept { return rows.empty(); }
-  bool operator==(const RowSampleData&) const = default;
+  bool operator==(const RowSampleData& other) const {
+    if (rows != other.rows) {
+      return false;
+    }
+    const size_t n = truncated_col_mask.size() > other.truncated_col_mask.size()
+                         ? truncated_col_mask.size()
+                         : other.truncated_col_mask.size();
+    for (size_t i = 0; i < n; ++i) {
+      const uint8_t a =
+          i < truncated_col_mask.size() ? truncated_col_mask[i] : uint8_t{0};
+      const uint8_t b = i < other.truncated_col_mask.size()
+                            ? other.truncated_col_mask[i]
+                            : uint8_t{0};
+      if (a != b) {
+        return false;
+      }
+    }
+    return true;
+  }
 };
 
 class ColumnStats {
