@@ -19,7 +19,8 @@ ARRAY<STRUCT<x INT64>>[]
 
 [mode=explain]
 [plan_contains=op=map call=%]
-[plan_contains=op=reduce]
+[plan_contains=op=minmaxindex]
+[plan_contains=captures=0]
 [plan_not_contains=CorrelatedSubquery]
 [name=uncorrelated_scalar_subquery_executes_once]
 SELECT n, (SELECT MAX(n) FROM opt_small) AS ceiling

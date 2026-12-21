@@ -3333,5 +3333,53 @@ TEST_F(SelectRewritesTest, SpecializeDiscriminatedUnionAllCtesSoundnessGuards) {
   EXPECT_EQ(rb[0][0], Value(int64_t{30}));
 }
 
+TEST_F(SelectRewritesTest,
+       GlobalAggregateEntersSingleMemoAndSameColumnAliasKeepsTopN) {
+  auto exec = [&](const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    if (!r.HasValue()) return std::vector<Row>{};
+    auto qr = r.MoveValue();
+    auto out = qr.Collect();
+    EXPECT_EQ(qr.GetStatus(), Status::kSuccess) << sql;
+    return out;
+  };
+  auto explain = [&](const std::string& sql) {
+    std::string text;
+    for (const Row& r : exec("EXPLAIN " + sql)) {
+      text += r[0].AsString();
+      text += '\n';
+    }
+    return text;
+  };
+  exec("CREATE TABLE ga_t (a INT64, b INT64)");
+  exec("CREATE TABLE ga_empty (a INT64, b INT64)");
+  exec("INSERT INTO ga_t VALUES (3, 30), (1, 10), (2, 20), (4, 40)");
+
+  const std::string ga_plan = explain("SELECT SUM(b) + 1, COUNT(*) FROM ga_t");
+  EXPECT_EQ(ga_plan.find("GroupedPipeline (OOC)"), std::string::npos)
+      << ga_plan;
+  const auto ga_rows = exec("SELECT SUM(b) + 1, COUNT(*) FROM ga_t");
+  ASSERT_EQ(ga_rows.size(), 1U);
+  EXPECT_EQ(ga_rows[0][0], Value(int64_t{101}));
+  EXPECT_EQ(ga_rows[0][1], Value(int64_t{4}));
+
+  const auto empty_rows = exec("SELECT COUNT(*), SUM(b) FROM ga_empty");
+  ASSERT_EQ(empty_rows.size(), 1U);
+  EXPECT_EQ(empty_rows[0][0], Value(int64_t{0}));
+  EXPECT_TRUE(empty_rows[0][1].IsNull());
+
+  EXPECT_TRUE(exec("SELECT COUNT(*) FROM ga_t HAVING COUNT(*) > 10").empty());
+
+  const std::string topn_plan =
+      explain("SELECT ga_t.a AS a FROM ga_t ORDER BY a LIMIT 2");
+  EXPECT_NE(topn_plan.find("TopN"), std::string::npos) << topn_plan;
+  const auto topn_rows =
+      exec("SELECT ga_t.a AS a FROM ga_t ORDER BY a LIMIT 2");
+  ASSERT_EQ(topn_rows.size(), 2U);
+  EXPECT_EQ(topn_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(topn_rows[1][0], Value(int64_t{2}));
+}
+
 }  // namespace
 }  // namespace tinylamb

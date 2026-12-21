@@ -2437,8 +2437,11 @@ optional<slot_t> ResolveTableSlot(const SelSrc& src, const Schema& schema,
 }
 
 bool IsSimpleGroupedMemoShape(const SelStmt& s, size_t from_size) {
-  if (from_size < 1 || s.GroupBy().empty() || s.Qualify() ||
-      s.HasDistinctOn()) {
+  if (from_size < 1 || s.Qualify() || s.HasDistinctOn() || s.IsGroupAll() ||
+      s.IsGroupByAll()) {
+    return false;
+  }
+  if (s.GroupBy().empty() && !HasAnySelectAggregate(s)) {
     return false;
   }
   if (s.WithTies() &&
@@ -4915,126 +4918,6 @@ bool TryEliminatePrimaryKeyGroupBy(SelStmt* select, TxnCtx& ctx) {
   return true;
 }
 
-bool PlanTreeHasSort(const Plan& plan) {  // NOLINT(misc-no-recursion)
-  if (!plan) {
-    return false;
-  }
-  switch (plan->NodeKind()) {
-    case PlanKind::kSort:
-    case PlanKind::kIncrementalSort:
-    case PlanKind::kTopN:
-      return true;
-    case PlanKind::kProjection:
-      return PlanTreeHasSort(
-          dynamic_cast<const ProjectionPlan&>(*plan).GetSource());
-    case PlanKind::kSelection:
-      return PlanTreeHasSort(dynamic_cast<const SelectionPlan&>(*plan).Src());
-    case PlanKind::kRelationRename:
-      return PlanTreeHasSort(
-          dynamic_cast<const RelationRenamePlan&>(*plan).GetSource());
-    case PlanKind::kLimit:
-      return PlanTreeHasSort(dynamic_cast<const LimitPlan&>(*plan).Src());
-    case PlanKind::kDistinct:
-      return PlanTreeHasSort(dynamic_cast<const DistinctPlan&>(*plan).Child());
-    case PlanKind::kIndexScan:
-    case PlanKind::kIndexOnlyScan:
-    case PlanKind::kFullScan:
-    case PlanKind::kValues:
-    case PlanKind::kEmpty:
-    case PlanKind::kDummyScan:
-      return false;
-    default:
-      return true;
-  }
-}
-
-bool TryAttachIndexGroupOrderToCore(
-    const SelStmt& select, TxnCtx& ctx,
-    const function<Expr(const Expr&)>& resolve_group_alias,
-    const function<Expr(const Expr&)>& resolve_order_alias, QueryData* core) {
-  if (core == nullptr || core->from_.size() != 1 ||
-      !core->lifted_ctes_.cells.empty() ||
-      !core->lifted_ctes_.recursive.empty() || !core->derived_plans_.empty() ||
-      select.Sources().size() != 1 || select.GroupBy().empty() ||
-      select.IsGroupAll() || select.IsGroupByAll() || select.Distinct() ||
-      select.WithTies() || select.OrderBy().empty() ||
-      select.OrderBy().size() > select.GroupBy().size()) {
-    return false;
-  }
-  const SelSrc& src = select.Sources().front();
-  if (!IsPlainTableSource(src)) {
-    return false;
-  }
-  auto tbl_or = ctx.GetTable(src.table);
-  if (!tbl_or.HasValue() || !tbl_or.Value()) {
-    return false;
-  }
-  const Table& table = *tbl_or.Value();
-  if (table.IndexCount() == 0) {
-    return false;
-  }
-  const Schema& tbl_schema = table.GetSchema();
-  const string& rel = core->from_.front();
-  vector<slot_t> group_slots;
-  unordered_set<slot_t> seen_slots;
-  vector<Expr> group_order_exprs;
-  group_slots.reserve(select.GroupBy().size());
-  group_order_exprs.reserve(select.GroupBy().size());
-  for (const Expr& g : select.GroupBy()) {
-    const auto slot = ResolveTableSlot(src, tbl_schema, resolve_group_alias(g));
-    if (!slot || !seen_slots.insert(*slot).second) {
-      return false;
-    }
-    const Column& col = tbl_schema.GetColumn(*slot);
-    const ValueType vt = col.Type();
-    if (col.IsInterval() ||
-        (vt != VT::kInt64 && vt != VT::kDate && vt != VT::kVarChar &&
-         vt != VT::kBytes && vt != VT::kNumeric)) {
-      return false;
-    }
-    group_slots.push_back(*slot);
-    group_order_exprs.push_back(ColumnValueExp(CN(rel, col.Name().name)));
-  }
-  bool has_matching_index = false;
-  for (size_t i = 0; i < table.IndexCount() && !has_matching_index; ++i) {
-    const auto& key = table.GetIndex(i).sc_.key_;
-    has_matching_index =
-        key.size() >= group_slots.size() &&
-        std::equal(group_slots.begin(), group_slots.end(), key.begin());
-  }
-  if (!has_matching_index) {
-    return false;
-  }
-  for (size_t i = 0; i < select.OrderBy().size(); ++i) {
-    const auto& term = select.OrderBy()[i];
-    if (!term.ascending) {
-      return false;
-    }
-    const auto slot =
-        ResolveTableSlot(src, tbl_schema, resolve_order_alias(term.expression));
-    if (!slot || *slot != group_slots[i]) {
-      return false;
-    }
-    const Column& col = tbl_schema.GetColumn(*slot);
-    if (!term.nulls_first.value_or(true) && !col.IsNotNull()) {
-      return false;
-    }
-    const Collation tc = CollationOfExpression(term.expression);
-    const auto cc = static_cast<Collation>(col.GetCollation());
-    const bool coll_ok =
-        cc == Collation::kCaseInsensitive
-            ? (tc == Collation::kCaseInsensitive || tc == Collation::kNone)
-            : (tc != Collation::kCaseInsensitive);
-    if (!coll_ok) {
-      return false;
-    }
-  }
-  core->order_expressions_ = std::move(group_order_exprs);
-  core->order_ascending_.assign(core->order_expressions_.size(), true);
-  core->order_nulls_first_.assign(core->order_expressions_.size(), true);
-  return true;
-}
-
 Status ValidateGroupedSelectColumns(
     const SelStmt& select, TxnCtx& ctx, const LiftedCtes* lifted,
     const unordered_map<string, Plan>* derived_plans = nullptr) {
@@ -5500,76 +5383,9 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       }
     }
   }
-  const GroupedRoute route =
-      ReadGroupedRoute(force_cascades_grouped_route_, /*warn_unknown=*/true);
-  const bool grouped_route_relational = route == GroupedRoute::kRelational;
+  (void)ReadGroupedRoute(force_cascades_grouped_route_, /*warn_unknown=*/true);
   const bool grouped_pipeline_enabled = !GroupedPipelineDisabled();
-  // Bare non-grouped columns outside aggregates depend on the representative
-  // row, which varies by access path; keep them on the relational route.
-  const bool depends_on_representative_row = [&]() {
-    if (grouped_route_relational && !grouped_pipeline_enabled) {
-      return false;
-    }
-    const auto resolve_col = [&](const CN& col) -> CN {
-      if (!col.schema.empty()) {
-        return {AsciiToLower(col.schema), AsciiToLower(col.name)};
-      }
-      for (const NamedExpr& item : core.select_) {
-        if (!item.expression || item.expression->Type() != TT::kColumnValue) {
-          continue;
-        }
-        const CN& cand = AsCol(item.expression);
-        if (EqCi(cand.name, col.name)) {
-          return {AsciiToLower(cand.schema), AsciiToLower(cand.name)};
-        }
-      }
-      return {"", AsciiToLower(col.name)};
-    };
-    unordered_set<CN> grouped_cols;
-    unordered_set<string> grouped_strs;
-    if (!select.IsGroupAll()) {
-      for (const Expr& g : select.GroupBy()) {
-        const Expr rg = substitute_aliases_schema_first(g);
-        if (!rg) {
-          continue;
-        }
-        grouped_strs.insert(rg->ToString());
-        if (rg->Type() == TT::kColumnValue) {
-          grouped_cols.insert(resolve_col(AsCol(rg)));
-        }
-      }
-    }
-    const auto has_ungrouped = [&](const auto& self, const Expr& e) -> bool {
-      if (!e || e->Type() == TT::kAggregateExp || e->Type() == TT::kQueryExp ||
-          grouped_strs.contains(e->ToString())) {
-        return false;
-      }
-      if (e->Type() == TT::kColumnValue) {
-        const CN& col = AsCol(e);
-        return col.name != "*" && !col.name.empty() &&
-               !grouped_cols.contains(resolve_col(col));
-      }
-      return rg::any_of(ExpressionChildren(e),
-                        [&](const auto& c) { return self(self, c); });
-    };
-    return rg::any_of(select.SelectList(),
-                      [&](const auto& i) {
-                        return has_ungrouped(has_ungrouped, i.expression);
-                      }) ||
-           has_ungrouped(has_ungrouped,
-                         substitute_aliases_schema_first(select.Having())) ||
-           rg::any_of(select.OrderBy(), [&](const auto& t) {
-             return has_ungrouped(has_ungrouped,
-                                  substitute_aliases(t.expression));
-           });
-  }();
   const optional<size_t> finite_limit = FiniteLimit(select);
-  if (grouped_pipeline_enabled && !depends_on_representative_row &&
-      derived_plan_out == nullptr && !shared_core) {
-    (void)TryAttachIndexGroupOrderToCore(select, ctx,
-                                         substitute_aliases_schema_first,
-                                         substitute_aliases, &core);
-  }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   core_opt_options.ce_feedback = ce_feedback_.get();
@@ -5579,18 +5395,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       StatusOr<Plan> res =
           shared_core ? StatusOr<Plan>(shared_core)
                       : Optimizer::Optimize(core, ctx, core_opt_options);
-      if (!shared_core && !core.order_expressions_.empty() &&
-          (!res.HasValue() || PlanTreeHasSort(res.Value()))) {
-        QueryData unordered_core = core;
-        ClearOrder(unordered_core);
-        res = Optimizer::Optimize(unordered_core, ctx, core_opt_options);
-      }
       if (!res.HasValue()) {
         WarnOnUnexpectedOptimizerFailure(res.GetStatus(),
                                          "Optimizer::Optimize");
       } else {
         if (!shared_core && !core_fingerprint.empty() &&
-            core.order_expressions_.empty() &&
             shared_grouping_cores_.size() < 8 &&
             GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
           shared_grouping_cores_.push_back(SharedGroupingCore{
@@ -10321,7 +10130,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           AsCol(order.expression).schema.empty() &&
           selected->expression->ToString() != order.expression->ToString()) {
         query.order_expressions_.back() = selected->expression;
-        order_needs_projection_binding = true;
+        const bool same_qualified_col =
+            selected->name.empty() && IsCol(selected->expression) &&
+            EqCi(AsCol(selected->expression).name,
+                 AsCol(order.expression).name) &&
+            (AsCol(selected->expression).schema.empty() ||
+             matches_source(AsCol(selected->expression).schema));
+        if (!same_qualified_col) {
+          order_needs_projection_binding = true;
+        }
       }
       if (!selected->name.empty()) {
         sort_expressions.push_back(ColumnValueExp(CN(selected->name)));
@@ -10411,8 +10228,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         const string& tname = AsCol(term.expression).name;
         const string tstr = term.expression->ToString();
         return rg::any_of(sel.SelectList(), [&](const NamedExpr& item) {
-          return !item.name.empty() && item.expression &&
-                 item.expression->ToString() != tstr && EqCi(item.name, tname);
+          if (item.name.empty() || !item.expression ||
+              item.expression->ToString() == tstr || !EqCi(item.name, tname)) {
+            return false;
+          }
+          // `SELECT t.a AS a FROM t ORDER BY a` names the same underlying
+          // column already substituted into `query.order_expressions_`, so do
+          // not strip ORDER BY / LIMIT from Cascades.
+          if (IsCol(item.expression) &&
+              EqCi(AsCol(item.expression).name, tname) &&
+              (AsCol(item.expression).schema.empty() ||
+               matches_source(AsCol(item.expression).schema)) &&
+              rg::count_if(sel.SelectList(), [&](const NamedExpr& other) {
+                return !other.name.empty() && EqCi(other.name, tname);
+              }) == 1) {
+            return false;
+          }
+          return true;
         });
       });
   if (order_by_output_alias || sel.HasDistinctOn()) {
