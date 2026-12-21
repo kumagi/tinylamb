@@ -1076,7 +1076,14 @@ TEST(JitTest, NumericCastChecksOperandTypeAndSeparatesSafeCacheEntries) {
       {{kInput, 0},
        {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kIsNull},
        {kCast, 1, 0, {}, kDouble}}};
-  EXPECT_FALSE(predicate.Valid());
+  EXPECT_TRUE(predicate.Valid());
+  auto invalid = predicate;
+  invalid.code.back().type = ValueType::kDate;
+  EXPECT_FALSE(invalid.Valid());
+  invalid.code.back() = {kPromoteNumeric, 1, 0, {}, ValueType::kNumeric};
+  EXPECT_FALSE(invalid.Valid());
+  invalid.code.back() = {kCast, 0};
+  EXPECT_FALSE(invalid.Valid());
   if (!JitInt64Kernels::Available()) return;
   auto cast = JitInt64Kernels::CompileStage(strict);
   auto try_cast = JitInt64Kernels::CompileStage(safe);

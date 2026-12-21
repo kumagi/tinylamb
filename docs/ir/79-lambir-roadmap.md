@@ -193,6 +193,8 @@ R7 は DAG 内で同じソート出力を読むすべての利用者から有限
 
 **W2.3 の同一型 CAST**。`9b8b446c` で符号付き INT64 と DOUBLE の同一型 CAST・SAFE_CAST を子の命令に束縛した。[FullWidthIdentityCastsKeepTheOperandAndItsErrors](../../executor/high_ir_test.cpp) で選択と重複、NULL、NaN、無限大、整数のオーバーフロー、対象外の型を検査する。
 
+**W2.3 の述語から数値への変換**。比較や BOOL 列からの明示的な数値変換を [LambIR の変換命令](73-execution-contract.md) に束縛し、旧 JIT へのフォールバックを減らした。[直接実行とワーカー複製](78-verification.md) で回復境界を検査する。
+
 **W2.3 の述語を返す分岐**。CASE・IF と NULL・エラー回復の合流で、述語の結果と整数値を区別した。[PredicateBranchesKeepUnknownAndMaskCheckedErrors](../../executor/high_ir_test.cpp) は UNKNOWN、FALSE、除算系のエラー、非選択枝を照合し、合流時に述語の印を失った命令を拒否する。
 
 [BooleanColumnArmsKeepTheirDomainAcrossRecovery](../../executor/high_ir_test.cpp) では、BOOL 列を返す枝と比較結果を同じ述語として束縛し、FALSE・NULL・評価失敗を区別する。両実行方式で選択順と同じ行の再訪を検査する。通常の整数と混在する場合は束縛せず、BOOL の値域が壊れている場合は JIT に渡さない。

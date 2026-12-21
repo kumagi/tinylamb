@@ -90,8 +90,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
            (value.kind == LambScalar::Kind::kInput &&
             schema.GetColumn(item.inputs[value.lhs]).IsBool());
   };
-  // A BOOL column is stored in an integer word. Mark only an arm that
-  // supplies a predicate result. Logical operands retain their own checks.
+  // BOOL columns carry their predicate domain into branches and explicit
+  // casts. Logical operands retain their own checks.
   auto predicate_arm = [&] {
     auto& arm = code.back();
     if (arm.kind == LambScalar::Kind::kInput)
@@ -319,14 +319,17 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return true;
       }
       if ((!predicate && !numeric && target != "DATE") ||
-          !self(self, cast.Child()) || code.size() >= UINT32_MAX ||
-          (!predicate && boolean(code.back())))
+          !self(self, cast.Child()) || code.size() >= UINT32_MAX)
         return false;
       // Only the full-width targets above preserve the operand verbatim.
       // NUMERIC may still round or overflow at the requested precision.
-      if (!predicate && type == code.back().type && type != ValueType::kNumeric)
+      const bool source_predicate = predicate_arm();
+      if (!predicate && !source_predicate && type == code.back().type &&
+          type != ValueType::kNumeric)
         return true;
-      if (!LambScalar::CanCast(code.back().type, type, predicate)) return false;
+      if (!LambScalar::CanCast(code.back().type, type, predicate,
+                               source_predicate))
+        return false;
       code.push_back({cast.ReturnNullOnError() ? kSafeCast : kCast,
                       static_cast<uint32_t>(code.size() - 1),
                       params,
@@ -556,7 +559,7 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
   // First-use order preserves the evaluation point of each eager operation.
   // Never commute operands, even for nominally commutative operations.
   std::map<std::pair<LambScalar::Inst, uint32_t>, uint32_t> definitions;
-  std::map<size_t, uint32_t> columns;
+  std::map<std::pair<size_t, bool>, uint32_t> columns;
   std::vector<uint32_t> ids;
   for (const auto* item : items) {
     if (!item || !item->literals.sets.empty()) return {};
@@ -588,7 +591,8 @@ std::optional<LambProjectionStage::Bound> LambProjectionStage::Merge(
       if (inst.kind == kInput) {
         if (rows == stage.inputs.size()) return {};
         const auto column = stage.inputs[rows++];
-        auto [it, fresh] = columns.try_emplace(column, program.code.size());
+        auto [it, fresh] = columns.try_emplace(
+            std::pair{column, inst.predicate_result}, program.code.size());
         if (!fresh) {
           if (program.code[it->second].type != inst.type) return {};
           ids.push_back(it->second);

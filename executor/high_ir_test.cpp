@@ -2494,6 +2494,72 @@ TEST(HighProgramTest, NumericBoolCastsKeepUnknownAndOperandFailures) {
                     {0, 2, 1, 0}, {3});
 }
 
+TEST(HighProgramTest, ExplicitNumericCastLeavesPredicateDomain) {
+  Column flag("b", ValueType::kInt64);
+  flag.SetBool(true);
+  const Schema schema("t", {flag, Column("x", ValueType::kInt64)});
+  const auto b = ColumnValueExp("t.b"), x = ColumnValueExp("t.x");
+  const auto one = ConstantValueExp(Value(1));
+  const auto checked =
+      BinaryExpressionExp(BinaryExpressionExp(x, BinaryOperation::kAdd, one),
+                          BinaryOperation::kGreaterThan, one);
+  DataChunk input(schema);
+  input.Append(Row({Value(0), Value(-1)}));
+  input.Append(Row({Value(1), Value(3)}));
+  input.Append(Row({Value(), Value()}));
+  input.Append(Row({Value(1), Value(INT64_MAX)}));
+
+  for (auto type : {"INT64", "FLOAT64", "NUMERIC(5,2)"}) {
+    SCOPED_TRACE(type);
+    for (bool safe : {false, true}) {
+      const auto cast = CastExpressionExp(checked, type, safe);
+      const auto item = LambProjectionStage::Match(0, cast, schema);
+      ASSERT_TRUE(item);
+      EXPECT_FALSE(item->program.IsPredicate());
+      CheckBuiltinStage(schema, input, cast, {2, 1, 0, 1}, {3});
+      CheckBuiltinStage(schema, input, CastExpressionExp(b, type, safe),
+                        {2, 3, 0, 1, 0}, {});
+    }
+  }
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(CastExpressionExp(checked, "INT64"),
+                                        BinaryOperation::kAdd, one),
+                    {1, 2, 0, 1}, {3});
+  EXPECT_FALSE(LambProjectionStage::Match(0, CastExpressionExp(checked, "DATE"),
+                                          schema));
+}
+
+TEST(HighProgramTest, SharedBoolInputsKeepCastDomainInEitherOutputOrder) {
+  Column flag("b", ValueType::kInt64);
+  flag.SetBool(true);
+  const Schema schema("t", {flag});
+  const auto b = ColumnValueExp("t.b");
+  LambProjectionStage::Bound cast{}, missing{};
+  auto x = LambProjectionStage::Match(0, CastExpressionExp(b, "INT64"), schema,
+                                      &cast.literals);
+  auto y = LambProjectionStage::Match(
+      1, UnaryExpressionExp(b, UnaryOperation::kIsNull), schema,
+      &missing.literals);
+  ASSERT_TRUE(x && y);
+  cast.stage = *x;
+  missing.stage = *y;
+
+  for (bool reverse : {false, true}) {
+    const LambProjectionStage::Bound* items[] = {reverse ? &missing : &cast,
+                                                 reverse ? &cast : &missing};
+    const auto dag = LambProjectionStage::Merge(items);
+
+    ASSERT_TRUE(dag);
+    const auto& program = dag->stage.program;
+    ASSERT_EQ(program.outputs.size(), 2U);
+    const auto& converted = program.code[program.outputs[reverse ? 1 : 0]];
+    EXPECT_TRUE(LambScalar::Predicate(program.code[converted.lhs]));
+    EXPECT_FALSE(LambScalar::Predicate(converted));
+    if (JitInt64Kernels::Available())
+      EXPECT_TRUE(JitInt64Kernels::CompileStage(program));
+  }
+}
+
 TEST(HighProgramTest, BooleanColumnArmsKeepTheirDomainAcrossRecovery) {
   Column flag("b", ValueType::kInt64);
   flag.SetBool(true);
@@ -6175,11 +6241,11 @@ TEST(HighProgramTest, SafeCastPropagatesFailuresInItsChild) {
   for (const auto* target : {"FLOAT", "FLOAT32", "REAL"})
     EXPECT_FALSE(
         LambProjectionStage::Match(0, CastExpressionExp(i, target), schema));
-  EXPECT_FALSE(LambProjectionStage::Match(
-      0,
+  CheckBuiltinStage(
+      schema, input,
       CastExpressionExp(BinaryExpressionExp(i, BinaryOperation::kEquals, one),
                         "DOUBLE"),
-      schema));
+      all, {});
 }
 
 TEST(HighProgramTest, DatePartStageMatchesAstAcrossEpochLeapDaysAndNulls) {

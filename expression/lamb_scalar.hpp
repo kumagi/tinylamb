@@ -174,8 +174,13 @@ struct LambScalar {
     return 0;
   }
   [[nodiscard]] static bool CanCast(ValueType from, ValueType to,
-                                    bool predicate = false) noexcept {
+                                    bool predicate,
+                                    bool source_predicate) noexcept {
     using enum ValueType;
+    if (source_predicate)
+      return from == kInt64 &&
+             (to == kInt64 ||
+              (!predicate && (to == kDouble || to == kNumeric)));
     if (predicate)
       return to == kInt64 && (from == kInt64 || from == kDouble ||
                               from == kNumeric || from == kVarChar);
@@ -870,18 +875,19 @@ struct LambScalar {
         return false;
       if (inst.predicate_result &&
           (inst.type != ValueType::kInt64 ||
-           (!(tree && inst.kind == Kind::kInput) && inst.kind != Kind::kNull &&
-            inst.kind != Kind::kCast && inst.kind != Kind::kSafeCast &&
-            inst.kind != Kind::kSelect && inst.kind != Kind::kCoalesce &&
-            inst.kind != Kind::kIfError && inst.kind != Kind::kNullIfError)))
+           (!(inst.kind == Kind::kInput &&
+              (tree || !outputs.empty() || id + 1 < code.size())) &&
+            inst.kind != Kind::kNull && inst.kind != Kind::kCast &&
+            inst.kind != Kind::kSafeCast && inst.kind != Kind::kSelect &&
+            inst.kind != Kind::kCoalesce && inst.kind != Kind::kIfError &&
+            inst.kind != Kind::kNullIfError)))
         return false;
-      // Outside a control-flow tree a boolean can only feed another
-      // boolean operation or a null test, never an arithmetic operand.
+      // A scalar predicate must be consumed immediately. The consumer
+      // validates the operation, including explicit numeric conversions.
       if (outputs.empty() && !tree && id + 1 != code.size() &&
           Predicate(inst) &&
           (code[id + 1].lhs != id ||
-           (code[id + 1].kind != Kind::kUnary &&
-            !(IsCast(code[id + 1].kind) && code[id + 1].predicate_result))))
+           (code[id + 1].kind != Kind::kUnary && !IsCast(code[id + 1].kind))))
         return false;
       switch (inst.kind) {
         case Kind::kIsError:
@@ -908,8 +914,10 @@ struct LambScalar {
                    ? !NumericCastSpec::Valid(inst.rhs)
                    : inst.rhs != 0) ||
               inst.op != BinaryOperation{} || (tree && inst.lhs != id - 1) ||
-              (Predicate(code[inst.lhs]) && !inst.predicate_result) ||
-              !CanCast(code[inst.lhs].type, inst.type, inst.predicate_result))
+              (inst.kind == Kind::kPromoteNumeric &&
+               Predicate(code[inst.lhs])) ||
+              !CanCast(code[inst.lhs].type, inst.type, inst.predicate_result,
+                       Predicate(code[inst.lhs])))
             return false;
           break;
         case Kind::kCheckBool:

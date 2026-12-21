@@ -309,6 +309,8 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [Utf8RepairRequiresBytesAndPreservesEmbeddedZeros](../../executor/high_ir_test.cpp) で BYTES 限定の型検査、UTF-8 の途切れ、埋め込み NUL、NULL、選択行の重複と変換後の LENGTH を検査する。
 
+[ExplicitNumericCastLeavesPredicateDomain](../../executor/high_ir_test.cpp) は比較結果と BOOL 列を INT64・FLOAT64・NUMERIC に変換し、算術への接続、非選択行、NULL、子のオーバーフローを通常評価と LLVM で検査する。[BooleanCastsPreserveUnknownAndFirstFailure](../../expression/differential_test.cpp) は文字列からの BOOL 変換と数値変換を重ね、内側と外側で SAFE_CAST の位置を交換する。
+
 [TextBoolCastsKeepPredicateAndMaskInvalidRows と NumericBoolCastsKeepUnknownAndOperandFailures](../../executor/high_ir_test.cpp) は同一入力からの BOOL と INT64 の変換、埋め込み NUL、NaN、負のゼロ、NUMERIC、静的 NULL、変換前の失敗を検査する。[BooleanCastsPreserveUnknownAndFirstFailure](../../expression/differential_test.cpp) は AND・OR、IFERROR、COALESCE で評価順と最初のエラー文を照合する。
 
 [DateOffsetsCheckRangeBeforePublishingDays](../../executor/high_ir_test.cpp) は日付の格納上限・下限を 1 日越える加減算、整数の両端、NULL、IFERROR と ISERROR を検査する。[DateArithmeticComposesWithCastsAndCheckedReplay](../../expression/differential_test.cpp) では日付の差、比較、CAST と組み合わせ、再実行時に最初の失敗の種別とメッセージが AST に一致することを要求する。

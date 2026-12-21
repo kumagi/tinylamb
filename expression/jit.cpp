@@ -3053,6 +3053,12 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
             value = {u.Z64(nonzero), arg.is_null};
             break;
           }
+          // An explicit BOOL -> INT64 drops the predicate domain but keeps
+          // the physical word, including UNKNOWN's null flag.
+          if (LambScalar::Predicate(source) && inst.type == ValueType::kInt64) {
+            value = arg;
+            break;
+          }
           if (source.type == ValueType::kDate ||
               inst.type == ValueType::kDate) {
             // DATE stores signed epoch days. Only the integer-to-DATE

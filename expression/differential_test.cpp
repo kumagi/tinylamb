@@ -920,6 +920,12 @@ TEST(DifferentialTest, BooleanCastsPreserveUnknownAndFirstFailure) {
       Row({TextValue("f"), Value()}),
       Row({Value(), Value()})};
 
+  for (auto type : {"INT64", "FLOAT64", "NUMERIC(4,2)"}) {
+    SCOPED_TRACE(type);
+    CheckScalarStage(CastExpressionExp(strict, type, true), StringSchema(),
+                     rows);
+    CheckScalarStage(CastExpressionExp(safe, type), StringSchema(), rows);
+  }
   for (const auto& expr :
        {strict, safe, BinaryExpressionExp(strict, kAnd, other),
         BinaryExpressionExp(strict, kOr, other),

@@ -468,6 +468,8 @@ DATE に符号付き INT64 の日数を加減すると DATE を返す。加算�
 
 `CAST` と `SAFE_CAST` の BOOL・BOOLEAN は `predicate_result` を立て、同じ格納型の INT64 と検証・共有・JIT キャッシュの各段階で区別する。静的な BOOL の NULL にもこの印を付ける。符号付き INT64 と DOUBLE は LLVM で直接ゼロと比較し、NaN は真、正負のゼロは偽とする。NUMERIC は正確なゼロ判定を使う。STRING は [AST と共通の変換](../../expression/cast_expression.cpp) で前後の空白と大文字小文字を処理し、true・t・1 と false・f・0 を受理する。STRING と NUMERIC の JIT 呼出しでは型情報のビット 24 で BOOL を伝える。NULL は UNKNOWN のまま保持する。
 
+BOOL 列や述語を明示的に INT64・FLOAT64・NUMERIC に変換すると、結果は算術に使える値になる。INT64 は同じワードと NULL 印を保ち、変換命令で述語属性を外す。NUMERIC は指定された精度と小数桁で変換する。SAFE_CAST が回復できるのは変換自体の失敗に限る。条件式の暗黙の NUMERIC 昇格には述語を受け付けない。
+
 STRING から BOOL・INT64・FLOAT64・NUMERIC・DATE への変換では、列またはリテラルから借用したバイト列を AST と共通のパーサーに渡す。LLVM は有効な非 NULL 行でのみ変換を呼び出す。戻り値の状態と 64 ビットの結果は分離し、最小整数や負のゼロを保持する。NUMERIC では結果ワードがアリーナ内の値を指す。変換エラーは `CAST` なら式のエラーマスクに渡し、`SAFE_CAST` なら NULL にする。ランタイムの呼び出し自体に失敗した場合は通常評価で再実行する。
 
 符号付き INT64 同士の `DIV` はゼロ方向へ丸める整数除算、`MOD` と二項の `%` はその剰余を生成する。`/` の結果は引き続き DOUBLE とする。NULL、除数ゼロ、最小整数と −1 の組には LLVM の `sdiv`・`srem` を実行する前に安全な除数を選ぶ。両辺が非 NULL のときだけ後二者をエラーとし、捕捉されない場合は元の演算に従って診断を再現する。
