@@ -1350,6 +1350,97 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
          cols_match(0, left) && cols_match(left.ColumnCount(), right);
 }
 
+constexpr size_t kAmacLlcBytes = size_t{4} << 20;
+
+// L7: 16-slot Asynchronous Memory Access Chaining ring state machine for
+// out-of-LLC INT64 hash-table probes. Callers pass only non-NULL, RF-passing
+// keys, and all in-flight slots drain before returning so Yield / cap limits
+// never retain or drop pending probes.
+void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
+                    const int64_t* keys, size_t count, size_t* out) noexcept {
+  constexpr size_t kAmacSlots = 16;
+  struct Slot {
+    size_t pos{};
+    size_t start{};
+    int64_t key{};
+    uint32_t out_idx{};
+    bool active{};
+  };
+  std::array<Slot, kAmacSlots> ring{};
+  size_t next_in = 0;
+  size_t active = 0;
+  auto fill = [&](Slot& s) noexcept {
+    const int64_t k = keys[next_in];
+    const size_t start = static_cast<size_t>(HashInt64Key(k)) & slots.mask;
+    s = {.pos = start,
+         .start = start,
+         .key = k,
+         .out_idx = static_cast<uint32_t>(next_in),
+         .active = true};
+    ++next_in;
+    ++active;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(&slots.heads[start], 0, 1);
+    __builtin_prefetch(&slots.keys[start], 0, 1);
+#endif
+  };
+  for (Slot& s : ring) {
+    if (next_in >= count) break;
+    fill(s);
+  }
+  while (active > 0) {
+    for (Slot& s : ring) {
+      if (!s.active) continue;
+      const size_t head = slots.heads[s.pos];
+      if (head == kNil) {
+        out[s.out_idx] = kNil;
+        s.active = false;
+        --active;
+        if (next_in < count) fill(s);
+        continue;
+      }
+      if (slots.keys[s.pos] == s.key) {
+        out[s.out_idx] = head;
+        s.active = false;
+        --active;
+        if (next_in < count) fill(s);
+        continue;
+      }
+      s.pos = (s.pos + 1) & slots.mask;
+      if (s.pos == s.start) {
+        out[s.out_idx] = kNil;
+        s.active = false;
+        --active;
+        if (next_in < count) fill(s);
+        continue;
+      }
+#if defined(__GNUC__) || defined(__clang__)
+      __builtin_prefetch(&slots.heads[s.pos], 0, 1);
+      __builtin_prefetch(&slots.keys[s.pos], 0, 1);
+#endif
+    }
+  }
+}
+
+LowProbe::InsertResult LinkInt64Inline(size_t* heads, size_t mask,
+                                       int64_t* keys, LowProbe::Entry* entries,
+                                       size_t entry, size_t row, uint64_t hash,
+                                       int64_t key, size_t limit = 0) noexcept {
+  const size_t start = hash & mask;
+  size_t pos = start;
+  while (heads[pos] != kNil && keys[pos] != key) {
+    if (pos + 1 == limit) return LowProbe::InsertResult::kOverflow;
+    pos = (pos + 1) & mask;
+    if (pos == start) return LowProbe::InsertResult::kOverflow;
+  }
+  const size_t head = heads[pos];
+  keys[pos] = key;
+  entries[entry] = {row, head};
+  heads[pos] = entry;
+  return head == kNil ? LowProbe::InsertResult::kNew
+                      : LowProbe::InsertResult::kExisting;
+}
+
 bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                         const Slots& probe_cols, size_t max_rows, bool check_rf,
                         size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
@@ -1400,16 +1491,26 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   const bool filter_rf = !is_anti && check_rf;
   const bool may_skip =
       keys.null_bitmap != nullptr || keys.rows.indices != nullptr || filter_rf;
-  bool native =
-      keys.format != VectorFormat::kConstant && keys.ints && index.Probe();
+  const bool use_amac = keys.format != VectorFormat::kConstant &&
+                        keys.ints != nullptr &&
+                        index.AllocatedBytes() > kAmacLlcBytes;
+  bool native = !use_amac && keys.format != VectorFormat::kConstant &&
+                keys.ints && index.Probe();
+  bool batched = native || use_amac;
   auto find = [&](size_t r) {
-    if (native && r >= end) {
+    if (batched && r >= end) {
       begin = r;
       if (!may_skip) {
         end = r + std::min(n - r, matches.size());
-        native = index.Probe().FindBatch(
-            slots.heads, slots.mask, slots.keys, keys.ints, keys.rows.indices,
-            keys.rows.base, begin, end - begin, matches.data());
+        if (use_amac) {
+          ProbeInt64Amac(slots, keys.ints + keys.rows.base + begin, end - begin,
+                         matches.data());
+        } else {
+          native = index.Probe().FindBatch(
+              slots.heads, slots.mask, slots.keys, keys.ints, keys.rows.indices,
+              keys.rows.base, begin, end - begin, matches.data());
+          batched = native;
+        }
       } else {
         // Compact only non-NULL, RF-passing rows into a dense buffer so
         // rejected rows never trigger random hash-table probes and
@@ -1431,19 +1532,24 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
           ++live_count;
         }
         end = j;
-        native = index.Probe().FindBatch(slots.heads, slots.mask, slots.keys,
-                                         live_keys.data(), nullptr, 0, 0,
-                                         live_count, matches.data());
+        if (use_amac) {
+          ProbeInt64Amac(slots, live_keys.data(), live_count, matches.data());
+        } else {
+          native = index.Probe().FindBatch(slots.heads, slots.mask, slots.keys,
+                                           live_keys.data(), nullptr, 0, 0,
+                                           live_count, matches.data());
+          batched = native;
+        }
       }
       // Count actual native calls, not rows scanned or duplicate-chain resumes.
       if (native) {
         ++stats.jit_probe_batches;
-      } else {
+      } else if (!use_amac) {
         end = 0;
         live_count = 0;
       }
     }
-    if (native) {
+    if (batched) {
       return may_skip ? matches[live_cursor++] : matches[r - begin];
     }
     const auto k = keys.IntAt(r);
@@ -1455,7 +1561,7 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
     size_t entry = *ccur;
     if (entry == kNil) {
 #if defined(__GNUC__) || defined(__clang__)
-      if (!native && prefetch && r + 8 < n && !keys.IsNull(r + 8)) {
+      if (!batched && prefetch && r + 8 < n && !keys.IsNull(r + 8)) {
         const size_t pb =
             static_cast<size_t>(HashInt64Key(keys.IntAt(r + 8))) & slots.mask;
         __builtin_prefetch(&slots.heads[pb], 0, 1);
@@ -1486,7 +1592,7 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
           continue;
         }
         const bool rejected =
-            (native && r < end)
+            (batched && r < end)
                 ? (live_cursor >= live_count || live_rows[live_cursor] != r)
                 : rf->Reject(keys.IntAt(r));
         if (rejected) {
@@ -3143,9 +3249,10 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
   if (mode_ == KeyMode::kInt64) {
     const auto entry = entries_.size();
     entries_.emplace_back();
-    occupied_slots_ += probe_.Link(slots_.data(), mask_, slot_int_keys_.data(),
-                                   entries_.data(), entry, row_index, hash,
-                                   int_key) == LowProbe::InsertResult::kNew;
+    occupied_slots_ +=
+        LinkInt64Inline(slots_.data(), mask_, slot_int_keys_.data(),
+                        entries_.data(), entry, row_index, hash,
+                        int_key) == LowProbe::InsertResult::kNew;
     return;
   }
   const size_t idx = Bucket(hash, int_key, byte_key);
@@ -3303,8 +3410,8 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
     const auto hash = HashInt64(*key);
     if (((hash & mask_) >> shift) != p)
       return LowProbe::InsertResult::kOverflow;
-    return probe_.Link(slots_.data(), mask_, slot_int_keys_.data(),
-                       entries_.data(), i, row, hash, *key, limit);
+    return LinkInt64Inline(slots_.data(), mask_, slot_int_keys_.data(),
+                           entries_.data(), i, row, hash, *key, limit);
   };
   std::atomic<size_t> next_p{0};
   RETURN_IF_FAIL(phase([&](size_t) -> Status {
@@ -3357,12 +3464,6 @@ size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
 }
 size_t PipelineJoinHashIndex::Bucket(uint64_t hash, int64_t int_key,
                                      std::string_view byte_key) const {
-  if (probe_ && mode_ == KeyMode::kBytes)
-    return probe_.ByteBucket(slots_.data(), mask_, hash, slot_byte_keys_.data(),
-                             arena_.data(), byte_key);
-  if (probe_)
-    return probe_.Bucket(slots_.data(), mask_, hash, slot_int_keys_.data(),
-                         &int_key);
   size_t idx = hash & mask_;
   while (slots_[idx] != kNil && !SlotKeyEquals(idx, int_key, byte_key))
     idx = (idx + 1) & mask_;

@@ -16387,5 +16387,147 @@ TEST(HighProgramTest, StageResultDirectWriteOwnsSlicesAndZerosTrailingNulls) {
     }
   }
 }
+
+TEST(HighProgramTest, AmacProbeAndInlineLinkBucketMatchExactJoinSemantics) {
+  using Index = PipelineJoinHashIndex;
+  // Cover inline LinkInt64Inline and Bucket loops for both INT64 and BYTES.
+  {
+    Index int_idx;
+    int_idx.Init(Index::KeyMode::kInt64, 8);
+    for (int64_t k = 0; k < 64; ++k) {
+      int_idx.Insert(Index::HashInt64(k), k, {}, static_cast<size_t>(k));
+    }
+    int_idx.Insert(Index::HashInt64(7), 7, {}, 100);
+    const size_t e7 = int_idx.Find(Index::HashInt64(7), 7, {});
+    ASSERT_NE(e7, Index::kNil);
+    EXPECT_EQ(int_idx.RowIndex(e7), 100U);
+    ASSERT_NE(int_idx.ChainNext(e7), Index::kNil);
+    EXPECT_EQ(int_idx.RowIndex(int_idx.ChainNext(e7)), 7U);
+    EXPECT_EQ(int_idx.Find(Index::HashInt64(999), 999, {}), Index::kNil);
+
+    Index byte_idx;
+    byte_idx.Init(Index::KeyMode::kBytes, 8);
+    std::vector<std::string> bkeys;
+    bkeys.reserve(40);
+    for (int i = 0; i < 40; ++i) {
+      bkeys.push_back("k-" + std::to_string(i));
+      byte_idx.Insert(Index::HashBytes(bkeys.back()), 0, bkeys.back(),
+                      static_cast<size_t>(i));
+    }
+    for (int i = 0; i < 40; ++i) {
+      const size_t e = byte_idx.Find(Index::HashBytes(bkeys[i]), 0, bkeys[i]);
+      ASSERT_NE(e, Index::kNil);
+      EXPECT_EQ(byte_idx.RowIndex(e), static_cast<size_t>(i));
+    }
+    EXPECT_EQ(byte_idx.Find(Index::HashBytes("missing"), 0, "missing"),
+              Index::kNil);
+  }
+
+  // Build > 4 MiB INT64 hash table so TryProbeInt64Batch takes ProbeInt64Amac.
+  constexpr size_t kBuildRows = 140000;
+  const Schema schema("t", {Column("key", ValueType::kInt64)});
+  auto build_chunk = std::make_shared<DataChunk>(schema);
+  for (size_t i = 0; i < kBuildRows; ++i) {
+    int64_t k = static_cast<int64_t>(i * 2);
+    if (i == 10 || i == 20 || i == 30) k = 7;
+    build_chunk->Append(Row({Value(k)}));
+  }
+  auto make_join = [&](JoinKind kind, bool with_rf,
+                       bool build_has_null = false) {
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = schema;
+    spec.left_cols = spec.right_cols = {0};
+    spec.kind = kind;
+    auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+    join->build_chunk = *build_chunk;
+    join->key_mode = Index::KeyMode::kInt64;
+    join->int_key_type = ValueType::kInt64;
+    join->build_total_rows = kBuildRows;
+    join->build_has_null_key = build_has_null;
+    join->finalized = true;
+    EXPECT_SUCCESS(
+        join->hash_index.BuildInt64Parallel(*join->build_chunk, 0, 1, nullptr));
+    if (with_rf) {
+      join->runtime_filter = RuntimeFilterBuilder::FromKeys({7, 100, 1000});
+    }
+    return join;
+  };
+
+  auto probe_all = [&](const std::shared_ptr<OocHashJoinContext>& join,
+                       DataChunk probe_chunk, size_t max_rows) {
+    std::vector<DataChunk> chunks;
+    chunks.push_back(std::move(probe_chunk));
+    OocAdaptiveHashProbeSource source(
+        join, std::make_shared<ChunkVectorSource>(std::move(chunks), "Probe"),
+        {});
+    PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+    std::vector<int64_t> out_keys;
+    std::vector<bool> out_nulls;
+    EXPECT_SUCCESS(source.Open(&ctx));
+    while (true) {
+      DataChunk out;
+      auto has = source.NextBatch(&ctx, &out, max_rows);
+      EXPECT_SUCCESS(has.GetStatus());
+      if (!has.HasValue() || !has.Value()) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Value v = out.RowAt(r)[0];
+        out_nulls.push_back(v.IsNull());
+        out_keys.push_back(v.IsNull() ? 0 : v.AsInt64());
+      }
+    }
+    return std::pair{out_keys, out_nulls};
+  };
+
+  // Dense non-NULL probe chunk (hits !may_skip branch of TryProbeInt64Batch).
+  DataChunk dense_probe(schema);
+  for (int64_t i = 0; i < 120; ++i) {
+    dense_probe.Append(Row({Value(i == 5 ? 7 : i * 1000 + 1)}));
+  }
+  dense_probe.Append(Row({Value(100)}));
+  dense_probe.Append(Row({Value(1000)}));
+  dense_probe.Append(Row({Value(7)}));
+
+  // Probe with NULLs and selection vector (hits compacted may_skip branch).
+  DataChunk sel_probe(schema);
+  sel_probe.Append(Row({Value()}));
+  sel_probe.Append(Row({Value(7)}));
+  sel_probe.Append(Row({Value(100)}));
+  sel_probe.Append(Row({Value(101)}));
+  sel_probe.Append(Row({Value(1000)}));
+  sel_probe.Append(Row({Value(50001)}));
+  sel_probe.SetSelection(std::array<uint32_t, 8>{0, 1, 3, 2, 0, 5, 4, 1});
+
+  auto inner = make_join(JoinKind::kInner, false);
+  ASSERT_GT(inner->hash_index.AllocatedBytes(), size_t{4} << 20);
+  {
+    auto [keys, nulls] = probe_all(inner, dense_probe, 7);
+    EXPECT_EQ(keys, (std::vector<int64_t>{7, 7, 7, 100, 1000, 7, 7, 7}));
+    EXPECT_EQ(nulls, std::vector<bool>(8, false));
+  }
+  {
+    auto inner_rf = make_join(JoinKind::kInner, true);
+    auto [keys, nulls] = probe_all(inner_rf, sel_probe, 5);
+    EXPECT_EQ(keys, (std::vector<int64_t>{7, 7, 7, 100, 1000, 7, 7, 7}));
+    EXPECT_EQ(nulls, std::vector<bool>(8, false));
+  }
+  {
+    auto semi = make_join(JoinKind::kSemi, true);
+    auto [keys, nulls] = probe_all(semi, sel_probe, 4);
+    EXPECT_EQ(keys, (std::vector<int64_t>{7, 100, 1000, 7}));
+    EXPECT_EQ(nulls, std::vector<bool>(4, false));
+  }
+  {
+    auto anti = make_join(JoinKind::kAnti, true);
+    auto [keys, nulls] = probe_all(anti, sel_probe, 4);
+    EXPECT_EQ(keys, (std::vector<int64_t>{0, 101, 0, 50001}));
+    EXPECT_EQ(nulls, (std::vector<bool>{true, false, true, false}));
+  }
+  {
+    auto na_anti = make_join(JoinKind::kNullAwareAnti, false, false);
+    auto [keys, nulls] = probe_all(na_anti, sel_probe, 4);
+    EXPECT_EQ(keys, (std::vector<int64_t>{101, 50001}));
+    EXPECT_EQ(nulls, std::vector<bool>(2, false));
+  }
+}
 }  // namespace
 }  // namespace tinylamb
