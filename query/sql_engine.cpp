@@ -2774,30 +2774,6 @@ void EnrichColumnFromExpr(const Expr& expr, const Table* single_tbl,
   }
 }
 
-enum class GroupedRoute { kDefault, kCascades, kRelational };
-
-GroupedRoute ReadGroupedRoute(bool force_cascades, bool warn_unknown = false) {
-  if (force_cascades) {
-    return GroupedRoute::kCascades;
-  }
-  const char* route = pl::GetEnv("TINYLAMB_GROUPED_ROUTE");
-  if (route == nullptr || route[0] == '\0') {
-    return GroupedRoute::kDefault;
-  }
-  const string_view sv(route);
-  if (sv == "cascades") {
-    return GroupedRoute::kCascades;
-  }
-  if (sv == "relational") {
-    return GroupedRoute::kRelational;
-  }
-  if (warn_unknown) {
-    LOG(LogLevel::kWarn) << "unknown TINYLAMB_GROUPED_ROUTE=" << route
-                         << ", using cascades default";
-  }
-  return GroupedRoute::kDefault;
-}
-
 bool GroupedPipelineDisabled() noexcept {
   return pl::EnvTruthy("TINYLAMB_DISABLE_GROUPED_PIPELINE");
 }
@@ -5711,7 +5687,6 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       }
     }
   }
-  (void)ReadGroupedRoute(force_cascades_grouped_route_, /*warn_unknown=*/true);
   const bool grouped_pipeline_enabled = !GroupedPipelineDisabled();
   const optional<size_t> finite_limit = FiniteLimit(select);
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
@@ -8049,9 +8024,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // Cost-based per-CTE inlining vs shared materialization before set-operation
   // lowering using real table statistics, row widths, volatility/fallibility,
   // per-reference filter selectivity, and the Wave E <= 63 leaf guard.
-  if (ReadGroupedRoute(force_cascades_grouped_route_) !=
-          GroupedRoute::kRelational &&
-      !sel.WithQueries().empty() && sel.WithQueries().size() <= 8 &&
+  if (!sel.WithQueries().empty() && sel.WithQueries().size() <= 8 &&
       !has_table_sample && !for_update && database_ != nullptr) {
     unordered_set<string> cte_names;
     vector<string> cte_order;
@@ -9156,9 +9129,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // Lift uncorrelated scalar-aggregate subqueries in WHERE or HAVING
   // (guaranteed to produce exactly 1 row) to a derived CROSS JOIN so Cascades
   // + OOC pipeline execute them directly.
-  if (ReadGroupedRoute(force_cascades_grouped_route_) !=
-          GroupedRoute::kRelational &&
-      sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
+  if (sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
       !for_update && database_ != nullptr &&
       (sel.WhereClause() || (sel.Having() && !sel.GroupBy().empty())) &&
       !sel.Sources().empty() &&
@@ -9306,9 +9277,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return rg::any_of(ExpressionChildren(e),
                       [&](const Expr& c) { return self(self, c); });
   };
-  if (ReadGroupedRoute(force_cascades_grouped_route_) !=
-          GroupedRoute::kRelational &&
-      sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
+  if (sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
       !for_update && !sel.GroupBy().empty() && rd::HasWindowFunctions(sel) &&
       !sel.Qualify() && !sel.HasDistinctOn() && !sel.AsStruct() &&
       !sel.IsGroupByAll() && !sel.Distinct() && !sel.Sources().empty() &&
@@ -9461,9 +9430,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   }
-  if (ReadGroupedRoute(force_cascades_grouped_route_) !=
-          GroupedRoute::kRelational &&
-      sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
+  if (sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
       !for_update && database_ != nullptr && sel.WhereClause() &&
       !sel.Sources().empty() &&
       rg::all_of(sel.Sources(),
