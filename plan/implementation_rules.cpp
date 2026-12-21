@@ -881,7 +881,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   const Expr scan_pred = filter ? filter : ConstantValueExp(Value(true));
   NEs fb_sel;
   if (const auto it = ctx.scan_projections.find(rel);
-      it != ctx.scan_projections.end()) {
+      it != ctx.scan_projections.end() &&
+      !grp.tag.starts_with("self_join_win_base:")) {
     fb_sel = it->second;
   } else {
     for (size_t i = 0; i < sc.ColumnCount(); ++i) {
@@ -1789,14 +1790,62 @@ bool KeysMatchAnnotation(const Cols& ann, const Cols& keys, bool non_empty) {
                     [&](const CN& k) { return rg::find(ann, k) != ann.end(); });
 }
 
-bool IsDirectBaseScanGroup(const Memo& memo, GroupId gid, bool allow_filter) {
+bool CollectDirectBaseScanFiltersImpl(const Memo& memo, GroupId gid,
+                                      bool allow_filter,
+                                      std::unordered_set<GroupId>* visited,
+                                      Exprs* filters_out) {
+  if (gid >= memo.GroupCount() || !visited->insert(gid).second) {
+    return false;
+  }
   const auto& grp = memo.Get(gid);
-  return !grp.sample_barrier && rg::any_of(grp.expressions, [&](const auto& e) {
-    return e.operation == LO::kScan ||
-           (allow_filter && e.operation == LO::kSelection &&
-            e.children.size() == 1 &&
-            IsDirectBaseScanGroup(memo, e.children[0], true));
-  });
+  if (grp.sample_barrier) {
+    return false;
+  }
+  if (filters_out != nullptr && grp.filter &&
+      ContainsVolatileCall(grp.filter)) {
+    return false;
+  }
+  for (const auto& e : grp.expressions) {
+    if (e.operation == LO::kScan) {
+      if (filters_out != nullptr && grp.filter) {
+        filters_out->push_back(grp.filter);
+      }
+      return true;
+    }
+  }
+  if (allow_filter) {
+    for (const auto& e : grp.expressions) {
+      if (e.operation != LO::kSelection || e.children.size() != 1 ||
+          !e.predicate || !*e.predicate) {
+        continue;
+      }
+      if (filters_out != nullptr && ContainsVolatileCall(*e.predicate)) {
+        continue;
+      }
+      const size_t saved = filters_out != nullptr ? filters_out->size() : 0;
+      if (CollectDirectBaseScanFiltersImpl(memo, e.children[0], true, visited,
+                                           filters_out)) {
+        if (filters_out != nullptr) {
+          if (grp.filter) {
+            filters_out->push_back(grp.filter);
+          }
+          filters_out->push_back(*e.predicate);
+        }
+        return true;
+      }
+      if (filters_out != nullptr) {
+        filters_out->resize(saved);
+      }
+    }
+  }
+  return false;
+}
+
+bool IsDirectBaseScanGroup(const Memo& memo, GroupId gid, bool allow_filter,
+                           Exprs* filters_out = nullptr) {
+  std::unordered_set<GroupId> visited;
+  return CollectDirectBaseScanFiltersImpl(memo, gid, allow_filter, &visited,
+                                          filters_out);
 }
 
 std::string FindTableRelation(const RC& ctx, const Table* tbl) {
@@ -1961,11 +2010,24 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
   }
   const Exprs all_conj = pred ? SplitConjuncts(pred) : Exprs{};
   const StrSet pushed = ExprTextSet(lpushed);
-  // IndexJoin bypasses the right child; retain right-pushed and inner filters.
+  // IndexJoin bypasses the right child; retain right-pushed filters plus all
+  // group filters and unpushed kSelection predicates along the path to kScan.
+  Exprs inner_filters;
+  if (!IsDirectBaseScanGroup(memo, rgrp, true, &inner_filters)) {
+    return;
+  }
   Exprs pool = all_conj;
   StrSet pooled = ExprTextSet(all_conj);
   DedupAppend(&pool, &pooled, rpushed);
-  if (const Expr& inf = memo.Get(rgrp).filter) {
+  for (const Expr& inf : inner_filters) {
+    if (!inf) {
+      continue;
+    }
+    if (rg::any_of(inf->TouchedColumns(), [&](const CN& col) {
+          return col.schema.empty() && lsc.Offset(col) >= 0;
+        })) {
+      return;
+    }
     DedupAppend(&pool, &pooled, SplitConjuncts(inf));
   }
   const double l_rows = left.estimated_rows;
@@ -2250,6 +2312,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
         }
       }
+      // Check left-build (RightSemi/RightAnti) eligibility BEFORE enabling
+      // PreferSemiReduction() on `pp`, since CanBuildLeftForExistence()
+      // rejects plans that already carry semi_reduction_.
+      const bool offer_left_build = mode == HashJoinMode::kHybrid && !any_ns &&
+                                    lr * 4.0 < rr && rr >= 256.0 &&
+                                    pp->CanBuildLeftForExistence();
       if ((kind == JK::kSemi || kind == JK::kAnti ||
            kind == JK::kNullAwareAnti) &&
           !any_ns &&
@@ -2260,9 +2328,6 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         pp->PreferSemiReduction();
         cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
       }
-      const bool offer_left_build = mode == HashJoinMode::kHybrid && !any_ns &&
-                                    lr * 4.0 < rr && rr >= 256.0 &&
-                                    pp->CanBuildLeftForExistence();
       Plan p =
           (residual && kind == JK::kInner && !ContainsVolatileCall(residual))
               ? WrapSel(std::move(pp), residual)
@@ -2285,7 +2350,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         rpp->PreferBuildLeft();
         rpp->SetJoinNotes(eq.null_safe, residual);
         c::MemoryBudget lbudget;
-        double lspill = c::EstimateMemorySpillCost(
+        (void)ShouldUseHybridHashJoinForPlan(lr, lchild->GetSchema(), ctx,
+                                             &lbudget);
+        const double lspill = c::EstimateMemorySpillCost(
             c::OperatorCostKind::kHashJoin, lr, lbudget);
         const double lcost = rr + lr * 1.5 + lspill;
         out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
@@ -2640,7 +2707,18 @@ struct SortShapeInput {
   bool elided{false};
 };
 
-std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& req,
+bool SatisfiesSortKeysCollation(const Plan& child,
+                                const std::vector<SortKey>& keys,
+                                size_t count) {
+  PP key_req;
+  key_req.sort_collations.reserve(count);
+  for (size_t i = 0; i < count && i < keys.size(); ++i) {
+    key_req.sort_collations.emplace_back(CollationName(keys[i].collation));
+  }
+  return c::SatisfiesOrderingCollation(child, key_req);
+}
+
+std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& /*req*/,
                                                const BPs& ch) {
   if (ch.size() != 1 || le.target_list.size() != le.sort_ascending.size()) {
     return std::nullopt;
@@ -2660,7 +2738,7 @@ std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& req,
          CollationOfExpression(e, sc)});
   }
   in.elided =
-      c::SatisfiesOrderingCollation(in.child, req) &&
+      SatisfiesSortKeysCollation(in.child, in.keys, in.keys.size()) &&
       in.child->IsOrderedBy(exprs, le.sort_ascending, le.sort_nulls_first);
   return in;
 }
@@ -2677,7 +2755,8 @@ bool TryBuildIncrementalSort(const Plan& child,
       dirs.push_back(keys[i].ascending);
       nf.push_back(keys[i].nulls_first);
     }
-    if (child->IsOrderedBy(pe, dirs, nf)) {
+    if (SatisfiesSortKeysCollation(child, keys, cnt) &&
+        child->IsOrderedBy(pe, dirs, nf)) {
       const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
       *groups = std::max(1.0, EstimateDistinctRows(child, pe));
       *out = make_shared<IncrementalSortPlan>(
@@ -2745,8 +2824,8 @@ StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
                                    const NEs& projection_items,
                                    const cascades::RuleContext& context) {
   if (query.from_.size() != 1 || projection_items.size() != 1 ||
-      query.distinct_ || query.require_row_position_ ||
-      (predicate && !IsConstTrue(predicate))) {
+      query.distinct_ || query.require_row_position_ || query.having_ ||
+      !query.grouping_keys_.empty() || (predicate && !IsConstTrue(predicate))) {
     return Status::kNotImplemented;
   }
   const std::string& rel = query.from_.front();
@@ -2768,7 +2847,7 @@ StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
   const int slot = ColOff(agg.Child(), tbl.GetSchema());
   const Column* tc =
       slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
-  if (tc == nullptr || !tc->IsNotNull() ||
+  if (tc == nullptr || !tc->IsNotNull() || tc->IsUnsigned() ||
       (tc->Type() != VT::kDate && tc->Type() != VT::kInt64)) {
     return Status::kNotImplemented;
   }
@@ -2998,15 +3077,14 @@ bool TryFoldAntiTargets(const Memo& memo, const LE& le, const Schema& csc,
 }
 
 Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
-  std::vector<const ProjectionPlan*> projs;
-  std::vector<const SelectionPlan*> filters;
+  std::vector<const PlanBase*> wrappers;
   const FullScanPlan* scan = nullptr;
   for (Plan cur = root; cur != nullptr;) {
     if (const auto* p = dynamic_cast<const ProjectionPlan*>(cur.get())) {
-      projs.push_back(p);
+      wrappers.push_back(p);
       cur = p->GetSource();
     } else if (const auto* s = dynamic_cast<const SelectionPlan*>(cur.get())) {
-      filters.push_back(s);
+      wrappers.push_back(s);
       cur = s->Src();
     } else {
       scan = dynamic_cast<const FullScanPlan*>(cur.get());
@@ -3019,19 +3097,22 @@ Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
   }
   const Schema& sc = scan->GetSchema();
   std::set<slot_t> needed;
-  for (const auto* p : projs) {
-    for (const auto& n : p->Columns()) {
-      if (HasQuery(n.expression)) {
+  for (const PlanBase* w : wrappers) {
+    if (w->NodeKind() == PlanKind::kProjection) {
+      const auto* p = static_cast<const ProjectionPlan*>(w);
+      for (const auto& n : p->Columns()) {
+        if (HasQuery(n.expression)) {
+          return root;
+        }
+        AddTouchedSlots(n.expression, sc, &needed);
+      }
+    } else {
+      const auto* f = static_cast<const SelectionPlan*>(w);
+      if (HasQuery(f->Predicate())) {
         return root;
       }
-      AddTouchedSlots(n.expression, sc, &needed);
+      AddTouchedSlots(f->Predicate(), sc, &needed);
     }
-  }
-  for (const auto* f : filters) {
-    if (HasQuery(f->Predicate())) {
-      return root;
-    }
-    AddTouchedSlots(f->Predicate(), sc, &needed);
   }
   for (const auto& t : targets) {
     if (HasQuery(t.expression)) {
@@ -3049,11 +3130,14 @@ Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
   }
   Plan p = make_shared<FullScanPlan>(
       *scan, std::vector<slot_t>(needed.begin(), needed.end()));
-  for (const auto* f : std::ranges::reverse_view(filters)) {
-    p = WrapSel(std::move(p), f->Predicate());
-  }
-  for (const auto* pr : std::ranges::reverse_view(projs)) {
-    p = make_shared<ProjectionPlan>(std::move(p), pr->Columns());
+  for (const PlanBase* w : std::ranges::reverse_view(wrappers)) {
+    if (w->NodeKind() == PlanKind::kProjection) {
+      const auto* pr = static_cast<const ProjectionPlan*>(w);
+      p = make_shared<ProjectionPlan>(std::move(p), pr->Columns());
+    } else {
+      const auto* f = static_cast<const SelectionPlan*>(w);
+      p = WrapSel(std::move(p), f->Predicate());
+    }
   }
   return p;
 }
@@ -3254,7 +3338,6 @@ Alts ImplTopN(const RuleArgs& a) {
   Plan sorted;
   double groups = 1.0;
   if (!a.le.with_ties && prep->keys.size() >= 2 &&
-      c::SatisfiesOrderingCollation(prep->child, a.req) &&
       TryBuildIncrementalSort(prep->child, prep->keys, &sorted, &groups)) {
     const double gr = std::max(1.0, prep->rows / groups);
     const double read = std::min(
@@ -3659,7 +3742,6 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       Plan inc;
       double groups = 1.0;
       if (!prep || prep->elided || prep->keys.size() < 2 ||
-          !c::SatisfiesOrderingCollation(prep->child, a.req) ||
           !TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
         return {};
       }
