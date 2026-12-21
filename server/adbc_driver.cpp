@@ -384,11 +384,13 @@ int AppendArrowColumn(const ColumnVector& col, const OutputColumn& out,
     return n == 0 ? 0 : ArrowArrayAppendNull(arr, static_cast<int64_t>(n));
   }
   const bool het = col.IsHeterogeneous();
+  const bool is_num = !het && out.type == ValueType::kNumeric;
   const bool nest = het || out.type == ValueType::kNumeric ||
                     out.type == ValueType::kStruct ||
                     out.type == ValueType::kArray;
   const bool bin = at == NANOARROW_TYPE_STRING || at == NANOARROW_TYPE_BINARY;
-  const size_t avail = nest                          ? col.NestedData().size()
+  const size_t avail = is_num                        ? n
+                       : nest                        ? col.NestedData().size()
                        : bin                         ? col.StringData().size()
                        : at == NANOARROW_TYPE_DOUBLE ? col.DoubleData().size()
                                                      : col.IntegerData().size();
@@ -402,7 +404,8 @@ int AppendArrowColumn(const ColumnVector& col, const OutputColumn& out,
       c = ArrowArrayAppendNull(arr, 1);
     } else if (nest || bin) {
       const std::string owned =
-          nest ? (het ? col.ValueAt(i) : col.NestedData()[i]).AsString()
+          nest ? ((het || is_num) ? col.ValueAt(i) : col.NestedData()[i])
+                     .AsString()
                : std::string{};
       const auto sv = nest ? std::string_view(owned)
                            : std::string_view(col.StringData()[i]);

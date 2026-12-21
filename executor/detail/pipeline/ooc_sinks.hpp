@@ -316,6 +316,10 @@ struct AggregateInputView {
   const int64_t* numeric_words{};
   bool is_unsigned{};
   bool heterogeneous{};
+  // Packed kNumeric storage: kDec64 reuses `i64`; kDec128 borrows `dec128`.
+  const Decimal128Bits* dec128{};
+  DecimalLayout decimal_layout{DecimalLayout::kNone};
+  uint8_t decimal_scale{kUnspecifiedDecimalScale};
 
   static AggregateInputView Borrow(const ColumnVector& column);
   bool IsNull(size_t i) const noexcept {

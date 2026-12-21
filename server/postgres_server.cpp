@@ -2497,6 +2497,7 @@ class PostgresServer::Impl {
       bytes += (cv.NullBitmap().capacity() * sizeof(uint64_t)) +
                (cv.IntegerData().capacity() * sizeof(int64_t)) +
                (cv.DoubleData().capacity() * sizeof(double)) +
+               (cv.Decimal128Data().capacity() * sizeof(Decimal128Bits)) +
                (cv.StringData().capacity() * sizeof(std::string)) +
                (cv.NestedData().capacity() * sizeof(Value)) + 64;
       for (const std::string& s : cv.StringData()) {

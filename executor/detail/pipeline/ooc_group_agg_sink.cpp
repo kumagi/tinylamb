@@ -772,14 +772,25 @@ StatusOr<bool> TryBulkAccumulateColumn(
   if (col.col_type == VT::kNumeric &&
       (agg_type == AT::kSum || agg_type == AT::kAvg || agg_type == AT::kMin ||
        agg_type == AT::kMax)) {
-    if (!col.numeric && !col.numeric_words) return false;
+    const bool is_dec64 =
+        col.decimal_layout == DecimalLayout::kDec64 && col.i64 != nullptr;
+    const bool is_dec128 =
+        col.decimal_layout == DecimalLayout::kDec128 && col.dec128 != nullptr;
+    if (!is_dec64 && !is_dec128 && !col.numeric && !col.numeric_words)
+      return false;
     // Ordered accumulator transitions retain decimal scale and checked
     // overflow. Never read a NULL lane's unspecified pointer word.
     for (size_t i = 0; i < active_n; ++i) {
       if (i && (i & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
       const size_t r = selected.empty() ? i : selected[i];
       if (has_nulls && col.IsNull(r)) continue;
-      if (col.numeric) {
+      if (is_dec64) {
+        RETURN_IF_FAIL(state->Add(
+            Value::Numeric(Decimal64ToNumeric(col.i64[r], col.decimal_scale))));
+      } else if (is_dec128) {
+        RETURN_IF_FAIL(state->Add(
+            Value::Numeric(col.dec128[r].ToNumeric(col.decimal_scale))));
+      } else if (col.numeric) {
         RETURN_IF_FAIL(state->Add(col.numeric[r]));
       } else {
         const auto* value =
@@ -2381,8 +2392,22 @@ AggregateInputView AggregateInputView::Borrow(const ColumnVector& column) {
     view.i64 = column.IntegerData().data();
   if (view.col_type == VT::kDouble && column.DoubleData().size() >= view.size)
     view.f64 = column.DoubleData().data();
-  if (view.col_type == VT::kNumeric && column.NestedData().size() >= view.size)
-    view.numeric = column.NestedData().data();
+  if (view.col_type == VT::kNumeric && !view.heterogeneous) {
+    const DecimalLayout dl = column.GetDecimalLayout();
+    if (dl == DecimalLayout::kDec64 &&
+        column.IntegerData().size() >= view.size) {
+      view.i64 = column.IntegerData().data();
+      view.decimal_layout = dl;
+      view.decimal_scale = column.DecimalScale();
+    } else if (dl == DecimalLayout::kDec128 &&
+               column.Decimal128Data().size() >= view.size) {
+      view.dec128 = column.Decimal128Data().data();
+      view.decimal_layout = dl;
+      view.decimal_scale = column.DecimalScale();
+    } else if (column.NestedData().size() >= view.size) {
+      view.numeric = column.NestedData().data();
+    }
+  }
   return view;
 }
 
@@ -2635,6 +2660,7 @@ struct OocGroupAggSink::ChildBatch {
           outputs.reserve(width);
           charged_bytes += delta;
           delta = 0;
+          StageNumericScratch numeric_scratch(&ctx->grant);
           for (size_t i = 0; i < width; ++i) {
             // A multi-root DAG consumes one input and literal frame, but
             // retains one independent value/null pair per result.
@@ -2645,7 +2671,8 @@ struct OocGroupAggSink::ChildBatch {
             if (child) {
               if (!arena && child->stage.program.NeedsArena())
                 arena.emplace(&ctx->grant);
-              if (!BindStageInputs(input, child->stage, views))
+              if (!BindStageInputs(input, child->stage, views,
+                                   &numeric_scratch))
                 return Status::kSuccess;
             }
             outputs.push_back(

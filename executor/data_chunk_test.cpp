@@ -2460,4 +2460,98 @@ TEST(DataChunkTest, JsonValuePromotesToHeterogeneousAndRejectsBindStageInputs) {
   EXPECT_TRUE(ci_col.HasMixedCollation());
 }
 
+TEST(DataChunkTest, BindStageInputsPackedDecimalScratchAndGrantAccounting) {
+  const Schema num_schema(
+      "t", {Column("a", ValueType::kNumeric), Column("b", ValueType::kNumeric),
+            Column("c", ValueType::kNumeric)});
+  const auto a = ColumnValueExp("t.a");
+  const auto b = ColumnValueExp("t.b");
+  const auto c = ColumnValueExp("t.c");
+  const auto add_aa = LambProjectionStage::Match(
+      0, BinaryExpressionExp(a, BinaryOperation::kAdd, a), num_schema);
+  const auto add_bc = LambProjectionStage::Match(
+      0, BinaryExpressionExp(b, BinaryOperation::kAdd, c), num_schema);
+  ASSERT_TRUE(add_aa.has_value());
+  ASSERT_TRUE(add_bc.has_value());
+
+  ASSIGN_OR_ASSERT_FAIL(Numeric128, wide,
+                        Numeric128::Parse("12345678901234567890.1234", 38, 4));
+  DataChunk chunk(num_schema, 4);
+  chunk.Append(Row({Value::Numeric(Decimal64ToNumeric(125, 2)),
+                    Value::Numeric(wide), Value{}}));
+  chunk.Append(Row({Value{}, Value{}, Value{}}));
+  chunk.Append(Row({Value::Numeric(Decimal64ToNumeric(-50, 2)),
+                    Value::Numeric(wide), Value{}}));
+  ASSERT_EQ(chunk.ColumnAt(0).GetDecimalLayout(), DecimalLayout::kDec64);
+  ASSERT_EQ(chunk.ColumnAt(1).GetDecimalLayout(), DecimalLayout::kDec128);
+  ASSERT_EQ(chunk.ColumnAt(2).GetDecimalLayout(), DecimalLayout::kNone);
+  ASSERT_TRUE(chunk.ColumnAt(2).NestedData().empty());
+
+  std::vector<LambScalar::Input> no_scratch_views;
+  EXPECT_FALSE(BindStageInputs(chunk, *add_aa, no_scratch_views));
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tight, coord.AcquireGrant(16));
+  {
+    StageNumericScratch scratch(&tight);
+    std::vector<LambScalar::Input> views;
+    EXPECT_FALSE(BindStageInputs(chunk, *add_aa, views, &scratch));
+    EXPECT_TRUE(scratch.buffers.empty());
+  }
+  EXPECT_EQ(tight.UsedBytes(), 0U);
+
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(3U * 3U * sizeof(Value)));
+  {
+    StageNumericScratch scratch(&grant);
+    std::vector<LambScalar::Input> views;
+    ASSERT_TRUE(BindStageInputs(chunk, *add_aa, views, &scratch));
+    const size_t first_views = views.size();
+    ASSERT_GE(first_views, 1U);
+    ASSERT_TRUE(BindStageInputs(chunk, *add_aa, views, &scratch));
+    ASSERT_EQ(views.size(), first_views * 2U);
+    EXPECT_EQ(views[0].values, views[first_views].values);
+    EXPECT_EQ(scratch.buffers.size(), 1U);
+    EXPECT_EQ(grant.UsedBytes(), 3U * sizeof(Value));
+
+    const size_t bc_base = views.size();
+    ASSERT_TRUE(BindStageInputs(chunk, *add_bc, views, &scratch));
+    ASSERT_EQ(views.size(), bc_base + 2U);
+    EXPECT_EQ(scratch.buffers.size(), 3U);
+    EXPECT_EQ(grant.UsedBytes(), 3U * 3U * sizeof(Value));
+
+    const auto* a_cells = static_cast<const Value*>(views[0].values);
+    const auto* b_cells = static_cast<const Value*>(views[bc_base].values);
+    const auto* c_cells = static_cast<const Value*>(views[bc_base + 1].values);
+    EXPECT_EQ(a_cells[0].AsNumeric(), Decimal64ToNumeric(125, 2));
+    EXPECT_EQ(a_cells[0].AsNumeric().Scale(), 2U);
+    EXPECT_TRUE(a_cells[1].IsNull());
+    EXPECT_EQ(a_cells[2].AsNumeric(), Decimal64ToNumeric(-50, 2));
+    EXPECT_EQ(b_cells[0].AsNumeric(), wide);
+    EXPECT_TRUE(b_cells[1].IsNull());
+    EXPECT_TRUE(c_cells[0].IsNull());
+    EXPECT_TRUE(c_cells[2].IsNull());
+  }
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+  EXPECT_TRUE(chunk.ColumnAt(0).NestedData().empty());
+  EXPECT_TRUE(chunk.ColumnAt(1).NestedData().empty());
+
+  // Non-numeric batches must not construct LocalBatchCache or allocate.
+  const Schema int_schema("ti", {Column("x", ValueType::kInt64)});
+  const auto add_xx = LambProjectionStage::Match(
+      0,
+      BinaryExpressionExp(ColumnValueExp("ti.x"), BinaryOperation::kAdd,
+                          ColumnValueExp("ti.x")),
+      int_schema);
+  ASSERT_TRUE(add_xx.has_value());
+  DataChunk int_chunk(int_schema, 2);
+  int_chunk.Append(Row({Value(int64_t{7})}));
+  StageNumericScratch int_scratch(&grant);
+  std::vector<LambScalar::Input> int_views;
+  ASSERT_TRUE(BindStageInputs(int_chunk, *add_xx, int_views, &int_scratch));
+  EXPECT_FALSE(int_scratch.charge.has_value());
+  EXPECT_TRUE(int_scratch.buffers.empty());
+  EXPECT_EQ(grant.UsedBytes(), 0U);
+}
+
 }  // namespace tinylamb

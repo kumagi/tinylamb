@@ -2174,8 +2174,9 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     // A successful replay alone would hide a spurious kernel rejection.
     auto check_kernel = [&](uint64_t expected) {
       if (!jit) return;
+      StageNumericScratch numeric_scratch;
       std::vector<LambScalar::Input> views;
-      ASSERT_TRUE(BindStageInputs(input, *item, views));
+      ASSERT_TRUE(BindStageInputs(input, *item, views, &numeric_scratch));
       std::vector<int64_t> bits(input.Size());
       std::vector<uint8_t> nulls(input.Size());
       LambStageArena arena;

@@ -11,9 +11,11 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include "common/query_grant.hpp"
 #include "common/runtime_filter.hpp"
 #include "executor/detail/batch_expression.hpp"
 #include "executor/detail/high_program.hpp"
@@ -530,11 +532,33 @@ class SpillableStoreSource final : public PipelineSource {
   std::string label_;
 };
 
+// Temporary call-scoped bridge for packed kDec64/kDec128 (and uncommitted
+// all-NULL kNumeric) columns while TinylambNumericLeaf still reads Value[].
+// Remove in Wave B.2b/B.3 once EmitStage loads kDec64/kDec128 directly.
+// Allocates and touches QueryMemoryGrant only when such a column is bound.
+struct StageNumericScratch {
+  explicit StageNumericScratch(QueryMemoryGrant* g = nullptr) noexcept
+      : grant(g) {}
+  StageNumericScratch(const StageNumericScratch&) = delete;
+  StageNumericScratch& operator=(const StageNumericScratch&) = delete;
+  StageNumericScratch(StageNumericScratch&&) = default;
+  StageNumericScratch& operator=(StageNumericScratch&&) = default;
+  ~StageNumericScratch() = default;
+
+  [[nodiscard]] const Value* Materialize(const ColumnVector& col, size_t rows);
+
+  QueryMemoryGrant* grant{nullptr};
+  // Declared before `buffers` so heap storage is freed before releasing grant.
+  std::optional<QueryMemoryGrant::LocalBatchCache> charge;
+  std::vector<std::pair<const ColumnVector*, std::vector<Value>>> buffers;
+};
+
 // Call-scoped LambIR numeric bindings shared by projection and reduction.
 // Reserve the combined input count before taking pointers into views.
 bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
-                     std::vector<LambScalar::Input>& views);
+                     std::vector<LambScalar::Input>& views,
+                     StageNumericScratch* numeric_scratch = nullptr);
 // The caller binds the merged numeric inputs and reserves one Value per
 // definition. NUMERIC roots borrow the caller's arena until consumption.
 // Outputs remain private until the entire chunk succeeds.

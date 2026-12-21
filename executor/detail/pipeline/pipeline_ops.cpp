@@ -4410,12 +4410,68 @@ std::unique_ptr<PipelineOperator> FilterOp::CloneForWorker() const {
   return worker;
 }
 
+const Value* StageNumericScratch::Materialize(const ColumnVector& col,
+                                              size_t rows) {
+  for (const auto& [src, buf] : buffers) {
+    if (src == &col && buf.size() == rows) {
+      return buf.data();
+    }
+  }
+  if (rows > SIZE_MAX / sizeof(Value)) {
+    return nullptr;
+  }
+  const size_t bytes = rows * sizeof(Value);
+  QueryMemoryGrant* effective_grant = grant;
+  if (effective_grant == nullptr) {
+    if (auto* scope = OocQueryScope::CurrentScope()) {
+      effective_grant = scope->Grant();
+    }
+  }
+  bool charged = false;
+  if (effective_grant != nullptr && !effective_grant->Unlimited()) {
+    if (!charge.has_value()) {
+      charge.emplace(effective_grant, 0);
+    }
+    if (!charge->Reserve(bytes)) {
+      return nullptr;
+    }
+    charged = true;
+  }
+  std::vector<Value> boxed;
+  try {
+    boxed.resize(rows);
+  } catch (const std::bad_alloc&) {
+    if (charged) charge->Release(bytes);
+    return nullptr;
+  }
+  if (col.GetDecimalLayout() != DecimalLayout::kNone) {
+    for (size_t r = 0; r < rows; ++r) {
+      if (!col.IsNull(r)) {
+        boxed[r] = Value::Numeric(col.NumericAt(r));
+      }
+    }
+  } else {
+    for (size_t r = 0; r < rows; ++r) {
+      assert(col.IsNull(r) && "uncommitted kNumeric column must be all-NULL");
+    }
+  }
+  const Value* ptr = boxed.data();
+  try {
+    buffers.emplace_back(&col, std::move(boxed));
+  } catch (const std::bad_alloc&) {
+    if (charged) charge->Release(bytes);
+    return nullptr;
+  }
+  return ptr;
+}
+
 // Bound only for this call. A selection change can invalidate rows.indices
 // even when the column's generation did not change. Check the format before
 // IntegerData(), which would expand a constant and hide a guard failure.
 bool BindStageInputs(const DataChunk& input,
                      const LambProjectionStage::Item& stage,
-                     std::vector<LambScalar::Input>& views) {
+                     std::vector<LambScalar::Input>& views,
+                     StageNumericScratch* numeric_scratch) {
   views.reserve(stage.inputs.size());
   const size_t rows = input.PhysicalSize();
   for (const auto& inst : stage.program.code) {
@@ -4434,8 +4490,21 @@ bool BindStageInputs(const DataChunk& input,
       views.push_back({view.strings, view.null_bitmap});
     } else if (inst.type == ValueType::kNumeric) {
       const auto& cells = col.NestedData();
-      if (cells.size() != rows) return false;
-      views.push_back({cells.data(), view.null_bitmap});
+      if (cells.size() == rows) {
+        views.push_back({cells.data(), view.null_bitmap});
+      } else {
+        const DecimalLayout dl = col.GetDecimalLayout();
+        if (numeric_scratch == nullptr ||
+            (dl == DecimalLayout::kDec64 && col.IntegerData().size() != rows) ||
+            (dl == DecimalLayout::kDec128 &&
+             col.Decimal128Data().size() != rows) ||
+            (dl == DecimalLayout::kNone && !cells.empty())) {
+          return false;
+        }
+        const Value* boxed = numeric_scratch->Materialize(col, rows);
+        if (boxed == nullptr) return false;
+        views.push_back({boxed, view.null_bitmap});
+      }
     } else if (inst.type == ValueType::kDouble) {
       if (col.DoubleData().size() != rows) return false;
       views.push_back({view.doubles, view.null_bitmap});
@@ -5075,11 +5144,12 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const DataChunk& input,
     else
       arena.emplace();
   }
+  StageNumericScratch numeric_scratch(ctx ? &ctx->grant : nullptr);
   std::vector<LambScalar::Input> views;
   if (JitInt64Kernels::Available() &&
       (require_names ? input.HasNamedLayout(schema)
                      : input.HasLayout(schema)) &&
-      BindStageInputs(input, filter.stage, views)) {
+      BindStageInputs(input, filter.stage, views, &numeric_scratch)) {
     const auto* kernel = BindSelectionKernel(
         binding, n, threshold,
         [&] { return JitInt64Kernels::LookupSelection(filter.stage.program); },
@@ -5207,11 +5277,12 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
   std::optional<LambStageArena> arena;
   if (stage.program.NeedsArena()) arena.emplace();
+  StageNumericScratch numeric_scratch;
   std::vector<LambScalar::Input> views;
   if (kernel && input.Size() <= kDefaultVectorSize &&
       (require_names ? input.HasNamedLayout(schema)
                      : input.HasLayout(schema)) &&
-      BindStageInputs(input, stage, views)) {
+      BindStageInputs(input, stage, views, &numeric_scratch)) {
     std::array<int64_t, kDefaultVectorSize> scratch;
     std::array<uint8_t, kDefaultVectorSize> nulls;
     auto count = kernel->RunStage(
@@ -5471,6 +5542,7 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   } else if (opened_ && ctx && !ctx->grant.SpillRequested()) {
     use_resident = ensure_resident(0);
   }
+  StageNumericScratch numeric_scratch(ctx ? &ctx->grant : nullptr);
   const ScopeExit release_scratch([&]() noexcept {
     if (!use_resident || !stage_scratch_) return;
     stage_scratch_->ClearBorrowed();
@@ -5485,7 +5557,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   auto& views = use_resident ? stage_scratch_->views : local_views;
   auto& results = use_resident ? stage_scratch_->results : local_results;
   if (stage) {
-    if (!BindStageInputs(input, stage->stage, predicates)) return false;
+    if (!BindStageInputs(input, stage->stage, predicates, &numeric_scratch))
+      return false;
   }
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
@@ -5506,7 +5579,8 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                            ? (results.empty() ? &*projection.dag : nullptr)
                            : &std::get<LambProjectionStage::Bound>(binding);
     const auto base = views.size();
-    if (item && !BindStageInputs(input, item->stage, views)) return false;
+    if (item && !BindStageInputs(input, item->stage, views, &numeric_scratch))
+      return false;
     auto& scratch = results.empty() ? first : extra[results.size() - 1];
     results.push_back(
         {item && views.size() != base ? views.data() + base : nullptr,
