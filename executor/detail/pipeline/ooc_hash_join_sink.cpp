@@ -593,11 +593,12 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
       spec.residual_predicate && !exist && spec.kind != JoinKind::kMark;
   const bool track_unknown =
       spec.kind == JoinKind::kMark && spec.mark_null_aware;
+  const bool unique_keys = index.HasUniqueKeys();
   size_t chain_iter = 0;
   while (state->next_entry != kNil && out->Size() < max_rows) {
     RETURN_IF_FAIL(PollCancel(nullptr, chain_iter++));
     const size_t bi = index.RowIndex(state->next_entry);
-    state->next_entry = index.ChainNext(state->next_entry);
+    state->next_entry = unique_keys ? kNil : index.ChainNext(state->next_entry);
     // Probe workers share the immutable build. A scalar residual only
     // needs the current candidate, including when a chain spans batches.
     Row candidate;
@@ -1476,6 +1477,7 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   const bool is_anti = (jc.spec.kind == JoinKind::kAnti ||
                         jc.spec.kind == JoinKind::kNullAwareAnti);
   const bool is_null_aware_anti = (jc.spec.kind == JoinKind::kNullAwareAnti);
+  const bool unique_keys = index.HasUniqueKeys();
   const bool prefetch = (slots.mask >= 4095U);
   uint64_t actual_probe = 0, df_probe = 0, df_null_rej = 0, df_rej = 0;
 
@@ -1624,6 +1626,13 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       weights->values[psel->size()] = count;
       logical_matches += count;
       psel->push_back(static_cast<uint32_t>(r));
+      ++(*rcur);
+      continue;
+    }
+    if (unique_keys) {
+      psel->push_back(static_cast<uint32_t>(r));
+      bsel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
+      *ccur = kNil;
       ++(*rcur);
       continue;
     }
@@ -3220,6 +3229,7 @@ void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries,
   }
   mask_ = slots - 1;
   occupied_slots_ = 0;
+  unique_keys_ = true;
   entries_.reserve(expected_entries);
 }
 
@@ -3249,10 +3259,14 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
   if (mode_ == KeyMode::kInt64) {
     const auto entry = entries_.size();
     entries_.emplace_back();
-    occupied_slots_ +=
+    const auto result =
         LinkInt64Inline(slots_.data(), mask_, slot_int_keys_.data(),
-                        entries_.data(), entry, row_index, hash,
-                        int_key) == LowProbe::InsertResult::kNew;
+                        entries_.data(), entry, row_index, hash, int_key);
+    if (result == LowProbe::InsertResult::kNew) {
+      ++occupied_slots_;
+    } else {
+      unique_keys_ = false;
+    }
     return;
   }
   const size_t idx = Bucket(hash, int_key, byte_key);
@@ -3262,6 +3276,8 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
     arena_.append(byte_key);
     slot_byte_keys_[idx] = {off, byte_key.size()};
     ++occupied_slots_;
+  } else {
+    unique_keys_ = false;
   }
   entries_.push_back(Entry{.row = row_index, .next = head});
   slots_[idx] = entries_.size() - 1;
@@ -3401,6 +3417,7 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
   // entry can carry its own deferred-list link until the owner barrier.
   struct Owner {
     size_t occupied{}, deferred{kNil};
+    bool duplicate{};
   };
   std::array<Owner, kParts> owners{};
   auto link = [&](size_t i, size_t p, size_t limit) {
@@ -3423,8 +3440,11 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
       for (size_t i = base[p]; i < base[p + 1]; ++i) {
         RETURN_IF_FAIL(PollCancel(ctx, i));
         const auto result = link(i, p, (p + 1) * part_size);
-        owner.occupied += result == LowProbe::InsertResult::kNew;
-        if (result == LowProbe::InsertResult::kOverflow) {
+        if (result == LowProbe::InsertResult::kNew) {
+          ++owner.occupied;
+        } else if (result == LowProbe::InsertResult::kExisting) {
+          owner.duplicate = true;
+        } else if (result == LowProbe::InsertResult::kOverflow) {
           *tail = i;
           tail = &entries_[i].next;
         }
@@ -3434,6 +3454,7 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
   }));
   for (size_t p = 0; p < kParts; ++p) {
     occupied_slots_ += owners[p].occupied;
+    if (owners[p].duplicate) unique_keys_ = false;
     size_t visits = 0;
     for (size_t i = owners[p].deferred; i != kNil;) {
       RETURN_IF_FAIL(PollCancel(ctx, visits++));
@@ -3441,7 +3462,11 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
       const auto result = link(i, p, 0);
       if (result == LowProbe::InsertResult::kOverflow)
         return StatusCode::kCorrupt;
-      occupied_slots_ += result == LowProbe::InsertResult::kNew;
+      if (result == LowProbe::InsertResult::kNew) {
+        ++occupied_slots_;
+      } else {
+        unique_keys_ = false;
+      }
       i = next;
     }
   }

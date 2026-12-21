@@ -747,6 +747,7 @@ class PipelineJoinHashIndex {
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
   [[nodiscard]] size_t RowIndex(size_t entry) const;
+  [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
   const JitProbe& Probe() const { return probe_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   void PrefetchInt64(uint64_t hash) const;
@@ -772,6 +773,7 @@ class PipelineJoinHashIndex {
   std::vector<size_t> slots_;
   size_t mask_{0};
   size_t occupied_slots_{0};
+  bool unique_keys_{true};
   std::vector<Entry> entries_;
   std::vector<int64_t> slot_int_keys_;
   std::string arena_;

@@ -6059,5 +6059,186 @@ TEST(PipelineP3aTest,
             (std::pair<int64_t, int64_t>{2, 17}));
 }
 
+TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
+  using Index = PipelineJoinHashIndex;
+  // 1. Direct PipelineJoinHashIndex::HasUniqueKeys() tracking.
+  {
+    Index int_idx;
+    int_idx.Init(Index::KeyMode::kInt64, 4);
+    EXPECT_TRUE(int_idx.HasUniqueKeys());
+    for (int64_t k = 0; k < 32; ++k) {
+      int_idx.Insert(Index::HashInt64(k), k, {}, static_cast<size_t>(k));
+    }
+    EXPECT_TRUE(int_idx.HasUniqueKeys());
+    int_idx.Insert(Index::HashInt64(5), 5, {}, 99);
+    EXPECT_FALSE(int_idx.HasUniqueKeys());
+
+    Index byte_idx;
+    byte_idx.Init(Index::KeyMode::kBytes, 4);
+    byte_idx.Insert(Index::HashBytes("a"), 0, "a", 0);
+    byte_idx.Insert(Index::HashBytes("b"), 0, "b", 1);
+    EXPECT_TRUE(byte_idx.HasUniqueKeys());
+    byte_idx.Insert(Index::HashBytes("a"), 0, "a", 2);
+    EXPECT_FALSE(byte_idx.HasUniqueKeys());
+
+    const Schema key_schema("k", {Column("key", ValueType::kInt64)});
+    DataChunk uniq_chunk(key_schema);
+    DataChunk dup_chunk(key_schema);
+    for (int64_t k = 0; k < 2048; ++k) {
+      uniq_chunk.Append(Row({Value(k)}));
+      dup_chunk.Append(Row({Value(k == 1700 ? 17 : k)}));
+    }
+    for (size_t dop : {size_t{1}, size_t{3}}) {
+      Index u;
+      ASSERT_SUCCESS(u.BuildInt64Parallel(uniq_chunk, 0, dop, nullptr));
+      EXPECT_TRUE(u.HasUniqueKeys());
+      Index d;
+      ASSERT_SUCCESS(d.BuildInt64Parallel(dup_chunk, 0, dop, nullptr));
+      EXPECT_FALSE(d.HasUniqueKeys());
+    }
+  }
+
+  // 2. OocHashBuildSink + OocAdaptiveHashProbeSource parity (in-mem & spill).
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto make_build = [&](bool duplicate) {
+    DataChunk build(schema);
+    for (int64_t k = 0; k < 64; ++k) {
+      build.Append(Row({Value(k), Value(k * 10)}));
+    }
+    if (duplicate) {
+      build.Append(Row({Value(int64_t{7}), Value(int64_t{777})}));
+    }
+    return build;
+  };
+  DataChunk probe(schema);
+  probe.Append(Row({Value(int64_t{7}), Value(int64_t{1})}));
+  probe.Append(Row({Value(int64_t{99}), Value(int64_t{2})}));
+  probe.Append(Row({Value(), Value(int64_t{3})}));
+  probe.Append(Row({Value(int64_t{12}), Value(int64_t{4})}));
+
+  auto run_join = [&](JoinKind kind, bool duplicate, bool force_spill,
+                      std::vector<Row>* out_rows) -> Status {
+    OocHashJoinSpec spec;
+    spec.left_schema = spec.right_schema = schema;
+    spec.left_cols = spec.right_cols = {0};
+    spec.kind = kind;
+    spec.build_left = false;
+    auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+    ASSIGN_OR_RETURN(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(128U << 10, 128U << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocHashBuildSink sink(join);
+    RETURN_IF_FAIL(sink.Init(&ctx, 1));
+    RETURN_IF_FAIL(sink.Consume(&ctx, 0, make_build(duplicate)));
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    if (force_spill) {
+      RETURN_IF_FAIL(sink.OnSpillRequested(&ctx));
+    }
+    auto fin = sink.Finalize(&ctx);
+    RETURN_IF_FAIL(fin.GetStatus());
+    if (force_spill) {
+      EXPECT_TRUE(join->spilled);
+    } else if (!join->tuple_index_ready) {
+      EXPECT_EQ(join->hash_index.HasUniqueKeys(), !duplicate);
+    }
+    std::vector<DataChunk> pchunks{probe};
+    OocAdaptiveHashProbeSource src(
+        join, std::make_shared<ChunkVectorSource>(std::move(pchunks), "Probe"),
+        {});
+    RETURN_IF_FAIL(src.Open(&ctx));
+    while (true) {
+      DataChunk out;
+      ASSIGN_OR_RETURN(bool, more, src.NextBatch(&ctx, &out, 4));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) out_rows->push_back(out.RowAt(r));
+    }
+    return Status::kSuccess;
+  };
+
+  for (bool spill : {false, true}) {
+    std::vector<Row> inner_u;
+    ASSERT_SUCCESS(run_join(JoinKind::kInner, false, spill, &inner_u));
+    EXPECT_EQ(inner_u.size(), 2U);
+
+    std::vector<Row> inner_d;
+    ASSERT_SUCCESS(run_join(JoinKind::kInner, true, spill, &inner_d));
+    EXPECT_EQ(inner_d.size(), 3U);
+
+    std::vector<Row> left_u;
+    ASSERT_SUCCESS(run_join(JoinKind::kLeftOuter, false, spill, &left_u));
+    EXPECT_EQ(left_u.size(), 4U);
+
+    std::vector<Row> left_d;
+    ASSERT_SUCCESS(run_join(JoinKind::kLeftOuter, true, spill, &left_d));
+    EXPECT_EQ(left_d.size(), 5U);
+
+    std::vector<Row> single_u;
+    ASSERT_SUCCESS(run_join(JoinKind::kSingle, false, spill, &single_u));
+    EXPECT_EQ(single_u.size(), 4U);
+
+    std::vector<Row> single_d;
+    const Status st = run_join(JoinKind::kSingle, true, spill, &single_d);
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+  }
+
+  // 3. Direct hash_index probe through both TryProbeInt64Batch and
+  // StepActiveProbeRow (with residual predicate) to exercise unique_keys_.
+  for (bool with_residual : {false, true}) {
+    for (bool duplicate : {false, true}) {
+      for (JoinKind kind :
+           {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kSingle}) {
+        OocHashJoinSpec spec;
+        spec.left_schema = spec.right_schema = schema;
+        spec.left_cols = spec.right_cols = {0};
+        spec.kind = kind;
+        spec.build_left = false;
+        if (with_residual) {
+          spec.residual_predicate = ConstantValueExp(Value(true));
+        }
+        auto join = std::make_shared<OocHashJoinContext>(std::move(spec));
+        join->build_chunk = make_build(duplicate);
+        join->key_mode = Index::KeyMode::kInt64;
+        join->int_key_type = ValueType::kInt64;
+        join->build_total_rows = join->build_chunk->Size();
+        join->finalized = true;
+        ASSERT_SUCCESS(join->hash_index.BuildInt64Parallel(*join->build_chunk,
+                                                           0, 1, nullptr));
+        ASSERT_EQ(join->hash_index.HasUniqueKeys(), !duplicate);
+        PipelineContext ctx(nullptr, QueryMemoryGrant(), 1);
+        std::vector<DataChunk> pchunks{probe};
+        OocAdaptiveHashProbeSource src(
+            join,
+            std::make_shared<ChunkVectorSource>(std::move(pchunks), "Probe"),
+            {});
+        ASSERT_SUCCESS(src.Open(&ctx));
+        size_t rows = 0;
+        Status st = Status::kSuccess;
+        while (true) {
+          DataChunk out;
+          auto more = src.NextBatch(&ctx, &out, 4);
+          if (!more.HasValue()) {
+            st = more.GetStatus();
+            break;
+          }
+          if (!more.Value()) break;
+          rows += out.Size();
+        }
+        if (kind == JoinKind::kSingle && duplicate) {
+          EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+        } else {
+          ASSERT_SUCCESS(st);
+          const size_t expected =
+              kind == JoinKind::kInner       ? (duplicate ? 3U : 2U)
+              : kind == JoinKind::kLeftOuter ? (duplicate ? 5U : 4U)
+                                             : 4U;
+          EXPECT_EQ(rows, expected);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
