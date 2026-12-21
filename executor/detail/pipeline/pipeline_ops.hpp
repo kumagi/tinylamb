@@ -740,6 +740,21 @@ class ProjectOp final : public PipelineOperator {
     bool wide{};
     mutable std::once_flag compile_wide;
     mutable std::optional<JitInt64Kernels> wide_kernel;
+    struct GuardedStage {
+      struct SlotBound {
+        ValueType type{ValueType::kNull};
+        int64_t lo{0};
+        int64_t hi{0};
+        double dlo{0.0};
+        double dhi{0.0};
+        bool no_null{false};
+        bool active{false};
+      };
+      std::vector<SlotBound> bounds;
+      JitInt64Kernels kernel;
+    };
+    mutable std::once_flag init_guarded;
+    mutable std::optional<GuardedStage> guarded_stage;
     mutable std::once_flag init_wide_decimal;
     mutable std::unique_ptr<LambDecimalKernelCache> wide_decimal_kernels;
     std::optional<LambOrigin> filter_origin;

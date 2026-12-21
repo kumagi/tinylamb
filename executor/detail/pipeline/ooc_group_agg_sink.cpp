@@ -2646,6 +2646,7 @@ struct OocGroupAggSink::ChildStages {
   std::vector<size_t> keys;
   std::vector<size_t> outputs;
   std::optional<JitInt64Kernels> kernel;
+  std::optional<JitInt64Kernels> fused_sum_kernel;
   std::vector<LambScalar::DecimalInput> kernel_decimals;
   mutable std::once_flag init_decimal;
   mutable std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
@@ -2767,6 +2768,16 @@ void OocGroupAggSink::BindReduction(
           programs, nullptr, {}, frames, &stages->stage_program);
       if (stages->kernel && packed)
         stages->kernel_decimals = std::move(decimals);
+      if (group_keys_.empty() && aggregates_.size() == 1 && aggregates_[0] &&
+          aggregates_[0]->GetType() == AT::kSum &&
+          !AggAcc::AnalyzeShape(aggregates_[0], &input_schema_).distinct_mode &&
+          !stages->dag && stages->unique.size() == 1 &&
+          stages->outputs[0] == 0 &&
+          stages->unique[0].stage.program.code.back().type ==
+              ValueType::kDouble) {
+        stages->fused_sum_kernel = JitInt64Kernels::CompileFusedSumDouble(
+            stages->unique[0].stage.program, nullptr, &stages->stage_program);
+      }
     }
   }
   child_stages_ = std::move(stages);
@@ -5406,6 +5417,78 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const size_t n = input.Size();
   const size_t phys_n = input.PhysicalSize();
   const bool input_has_sel = input.HasSelection();
+  // Fused ungrouped `expr -> SUM(DOUBLE)` via K5b 3-limb SIMD register windows
+  // (avoids materializing the child ColumnVector). Falls through on any error
+  // or Wide OOM so normal evaluation preserves exact error order and status.
+  if (ng == 0 && na == 1 && !use_selection && !input_has_sel &&
+      multiplicities.empty() && n > 0 && n <= static_cast<size_t>(INT64_MAX) &&
+      child_stages_ && child_stages_->fused_sum_kernel &&
+      compact_->layout.updates.size() == 1 &&
+      compact_->layout.updates[0] == 0 && !agg_direct_slots_[0].is_count_star &&
+      !agg_direct_slots_[0].child_slot &&
+      !agg_direct_slots_[0].volatile_child &&
+      input.HasNamedLayout(input_schema_) &&
+      (compact_->agg_expected_types[0] == VT::kNull ||
+       compact_->agg_expected_types[0] == VT::kDouble)) {
+    const auto& child = child_stages_->unique[0];
+    std::vector<LambScalar::Input> views;
+    if (BindStageInputs(input, child.stage, views, nullptr)) {
+      ExactF64Sum local;
+      const uint64_t matched =
+          child_stages_->fused_sum_kernel->RunFusedSumDouble(
+              views.data(), child.literals.data(), n, &local, nullptr, nullptr,
+              kDefaultK5bWindowBase);
+      if (matched == n) {
+        std::string hdr;
+        local.Append(&hdr);
+        const bool seen = !hdr.empty() && (static_cast<uint8_t>(hdr[0]) &
+                                           ExactF64Sum::kFlagSeen) != 0;
+        if (compact_->Empty()) {
+          const size_t gc =
+              compact_->GroupCostBytes() +
+              SumStorage(aggregates_, compact_->agg_expected_types,
+                         compact_->layout.updates);
+          if (grant_cache_ && !grant_cache_->Reserve(gc)) return demote();
+          ChargeMemBytes(gc);
+          compact_->slots.resize(compact_->layout.updates.size());
+          compact_->slot_meta.resize(compact_->layout.updates.size());
+          compact_->num_groups = 1;
+        }
+        compact_->agg_expected_types[0] = VT::kDouble;
+        if (seen) {
+          CompactState::CompactAggSlot& slot = compact_->slots[0];
+          uint8_t& meta = compact_->slot_meta[0];
+          const uint8_t kind = meta & CompactState::kKindMask;
+          const bool created = kind != CompactState::kKindExact;
+          ExactF64Sum* dst = slot.exact;
+          if (created) {
+            try {
+              dst = &compact_->sums.emplace_back();
+            } catch (const std::bad_alloc&) {
+              return Status::kMemoryLimitExceeded;
+            }
+            if (kind == CompactState::kKindDouble &&
+                ExactF64Sum::TryAddBits(dst, std::bit_cast<uint64_t>(slot.f64),
+                                        1) == 0) {
+              compact_->sums.pop_back();
+              return Status::kMemoryLimitExceeded;
+            }
+          }
+          try {
+            dst->Merge(local);
+          } catch (const std::bad_alloc&) {
+            if (created) compact_->sums.pop_back();
+            return Status::kMemoryLimitExceeded;
+          }
+          slot.exact = dst;
+          meta = CompactState::kKindExact;
+          slot.count = std::max<int64_t>(slot.count, 1);
+        }
+        *handled = true;
+        return Status::kSuccess;
+      }
+    }
+  }
 
   std::array<const int64_t*, CompactState::kMaxCompactKeys> key_ptrs{};
   std::array<const double*, CompactState::kMaxCompactKeys> key_dbl_ptrs{};

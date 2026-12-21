@@ -6361,9 +6361,104 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       }
       kernel = filter->fused_ ? &*filter->fused_ : nullptr;
     } else if (flat_decimals.empty()) {
-      std::call_once(projection.compile_wide,
-                     [&] { projection.wide_kernel = compile(); });
-      kernel = projection.wide_kernel ? &*projection.wide_kernel : nullptr;
+      const LambProjectionStage::Bound* single = (!projection.dag && maps == 1)
+          ? [&]() -> const LambProjectionStage::Bound* {
+        for (const auto& b : projection.outputs)
+          if (auto* it = std::get_if<LambProjectionStage::Bound>(&b)) return it;
+        return nullptr;
+      }()
+          : nullptr;
+      auto batch_satisfies_guard =
+          [&](const SharedCompiledProject::GuardedStage& gs) {
+            if (!single || gs.bounds.size() != single->stage.inputs.size())
+              return false;
+            for (size_t s = 0; s < gs.bounds.size(); ++s) {
+              const auto& sb = gs.bounds[s];
+              if (!sb.active) continue;
+              const ZoneMap& zm = input.ZoneMapAt(single->stage.inputs[s]);
+              if (!zm.EnvelopeTrusted() || (sb.no_null && zm.NullCount() != 0))
+                return false;
+              if (zm.ValueCount() == 0) continue;
+              if (!zm.Minimum() || !zm.Maximum() ||
+                  zm.Minimum()->type != sb.type ||
+                  zm.Maximum()->type != sb.type)
+                return false;
+              if (sb.type == ValueType::kDouble) {
+                if (zm.HasNan() || zm.Minimum()->value.double_value < sb.dlo ||
+                    zm.Maximum()->value.double_value > sb.dhi)
+                  return false;
+              } else {
+                if (zm.Minimum()->IsUnsigned() || zm.Maximum()->IsUnsigned() ||
+                    zm.Minimum()->value.int_value < sb.lo ||
+                    zm.Maximum()->value.int_value > sb.hi)
+                  return false;
+              }
+            }
+            return true;
+          };
+      if (single) {
+        std::call_once(projection.init_guarded, [&] {
+          const size_t nslots = single->stage.inputs.size();
+          std::vector<const ZoneMap*> zms(nslots, nullptr);
+          std::vector<Guard<const ZoneMap*>> g_zms;
+          std::vector<SharedCompiledProject::GuardedStage::SlotBound> bounds(
+              nslots);
+          g_zms.reserve(nslots);
+          for (size_t s = 0; s < nslots; ++s) {
+            const ZoneMap& zm = input.ZoneMapAt(single->stage.inputs[s]);
+            if (zm.EnvelopeTrusted() && zm.ValueCount() > 0 && zm.Minimum() &&
+                zm.Maximum() && zm.Minimum()->type == zm.Maximum()->type) {
+              const ValueType vt = zm.Minimum()->type;
+              if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+                  vt == ValueType::kTime) {
+                if (zm.Minimum()->IsUnsigned() || zm.Maximum()->IsUnsigned()) {
+                  g_zms.emplace_back(nullptr);
+                  continue;
+                }
+                bounds[s] = {.type = vt,
+                             .lo = zm.Minimum()->value.int_value,
+                             .hi = zm.Maximum()->value.int_value,
+                             .no_null = zm.NullCount() == 0,
+                             .active = true};
+                zms[s] = &zm;
+              } else if (vt == ValueType::kDouble && !zm.HasNan() &&
+                         std::isfinite(zm.Minimum()->value.double_value) &&
+                         std::isfinite(zm.Maximum()->value.double_value)) {
+                bounds[s] = {.type = vt,
+                             .dlo = zm.Minimum()->value.double_value,
+                             .dhi = zm.Maximum()->value.double_value,
+                             .no_null = zm.NullCount() == 0,
+                             .active = true};
+                zms[s] = &zm;
+              }
+            }
+            g_zms.emplace_back(zms[s]);
+          }
+          StageInputGuards guards{.zone_maps = g_zms};
+          const auto analysis =
+              AnalyzeLambScalar(single->stage.program, {}, guards);
+          if (analysis.used_zone_map_guard) {
+            const StageProgram* sp = projection.stage_program.ops.empty()
+                                         ? nullptr
+                                         : &projection.stage_program;
+            if (auto gk = JitInt64Kernels::CompileStage(
+                    single->stage.program, nullptr, {}, sp, &guards)) {
+              projection.guarded_stage.emplace(
+                  SharedCompiledProject::GuardedStage{std::move(bounds),
+                                                      std::move(*gk)});
+            }
+          }
+        });
+        if (projection.guarded_stage &&
+            batch_satisfies_guard(*projection.guarded_stage)) {
+          kernel = &projection.guarded_stage->kernel;
+        }
+      }
+      if (!kernel) {
+        std::call_once(projection.compile_wide,
+                       [&] { projection.wide_kernel = compile(); });
+        kernel = projection.wide_kernel ? &*projection.wide_kernel : nullptr;
+      }
     } else {
       std::call_once(projection.init_wide_decimal, [&] {
         projection.wide_decimal_kernels =
