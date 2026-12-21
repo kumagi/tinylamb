@@ -371,8 +371,8 @@ class ColumnCollector {
         [&]() {
           return (prev_.type == ValueType::kVarChar && !prev_.IsInterval())
                      ? CompareVarCharForOrderBy(prev_.value.varchar_value, val,
-                                                false) <= 0
-                     : CompareForOrderBy(prev_, MakeVarCharValue(val)) <= 0;
+                                                IsCaseInsensitiveVarChar()) <= 0
+                     : CompareValue(prev_, MakeVarCharValue(val)) <= 0;
         });
     std::string_view prefix = val;
     if (val.size() > kStoredStringPrefixLength) {
@@ -781,8 +781,12 @@ class ColumnCollector {
       }
     }
     if (sample_.size() < kStatSampleSize) {
-      if (sample_.capacity() == 0) {
-        sample_.reserve(kStatSampleSize);
+      if (sample_.size() == sample_.capacity()) {
+        // Grow geometrically up to kStatSampleSize instead of eagerly reserving
+        // 16,384 Values (512 KiB) per column per worker on the first row.
+        const size_t next_cap = std::min(
+            kStatSampleSize, std::max<size_t>(64, sample_.capacity() * 2));
+        sample_.reserve(next_cap);
       }
       sample_.push_back(value);
       return;

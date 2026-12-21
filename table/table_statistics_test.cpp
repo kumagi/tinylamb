@@ -2025,6 +2025,37 @@ TEST_F(TableStatisticsTest,
   EXPECT_LT(early, late);
 }
 
+TEST(StreamingStatsCollectorCollationTest,
+     AddVarCharHonorsCaseInsensitiveCollationForCorrelation) {
+  Column ci_col("ci_name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin_name", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Schema schema("coll_corr", {ci_col, bin_col});
+  StreamingStatsCollector stream(schema);
+  StreamingStatsCollector row_based(schema);
+
+  for (const std::string_view val : {"B", "a"}) {
+    stream.BeginRow();
+    stream.AddVarChar(0, val);
+    stream.AddVarChar(1, val);
+    row_based.AddRow(Row(
+        {Value(std::string(val))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(std::string(val))
+             .WithCollation(static_cast<uint8_t>(Collation::kBinary))}));
+  }
+  const auto stream_stats = stream.FinishStats();
+  const auto row_stats = row_based.FinishStats();
+
+  ASSERT_EQ(stream_stats.size(), 2U);
+  ASSERT_EQ(row_stats.size(), 2U);
+  EXPECT_DOUBLE_EQ(stream_stats[0].Correlation(), 0.0);
+  EXPECT_DOUBLE_EQ(stream_stats[0].Correlation(), row_stats[0].Correlation());
+  EXPECT_DOUBLE_EQ(stream_stats[1].Correlation(), 1.0);
+  EXPECT_DOUBLE_EQ(stream_stats[1].Correlation(), row_stats[1].Correlation());
+}
+
 TEST_F(TableStatisticsTest,
        ResidentLSTableStoreOwnsSerializedColumnStatsAfterTlcsDrop) {
   {
