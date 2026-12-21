@@ -319,14 +319,17 @@ TEST(TableStatisticsSerializationTest,
   Encoder encoder(stream);
   encoder << uint64_t{1} << ValueType::kInt64 << int64_t{99} << int64_t{0}
           << uint64_t{100} << uint64_t{100};
+  const std::string legacy = stream.str();
 
-  TableStatistics statistics(
-      Schema("Legacy", {Column("value", ValueType::kInt64)}));
-  Decoder decoder(stream);
-  decoder >> statistics;
+  // ADR-0011 / stats v8: pre-v8 payloads fail closed.
+  EXPECT_FALSE(Decode<ColumnStats>(legacy).HasValue());
+  EXPECT_FALSE(DecodeTlcsStats(legacy, 1).has_value());
 
-  // ADR-0011 / TLSTATS v6: pre-v6 payloads fail closed.
-  EXPECT_TRUE(decoder.Failed());
+  std::stringstream v7_stream;
+  Encoder v7_enc(v7_stream);
+  v7_enc << uint64_t{0x544C535441545302ULL} << uint64_t{7} << uint64_t{0};
+  EXPECT_FALSE(Decode<ColumnStats>(v7_stream.str()).HasValue());
+  EXPECT_FALSE(DecodeTlcsStats(v7_stream.str(), 1).has_value());
 }
 
 TEST_F(TableStatisticsTest, Serialize_ColumnStats_FitsInOneLeafEntry) {
@@ -345,14 +348,16 @@ TEST_F(TableStatisticsTest, Correlation_SortedAndReverseInput_ReportsExtremes) {
   TransactionContext context = db_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, sc1,
                               db_->GetStatistics(context, "Sc1"));
-  // Sc1.c1 is inserted 0..99 in order: fully clustered.
+  // Sc1.c1 is inserted 0..99 in order: fully clustered and non-decreasing.
   EXPECT_DOUBLE_EQ(sc1.Column(0).Correlation(), 1.0);
   EXPECT_DOUBLE_EQ(sc1.Column(0).ClusteringStrength(), 1.0);
+  EXPECT_TRUE(sc1.Column(0).IsNonDecreasing());
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, sc3,
                               db_->GetStatistics(context, "Sc3"));
-  // Sc3.e1 is inserted 10..1 in reverse: every adjacency decreases.
-  EXPECT_DOUBLE_EQ(sc3.Column(0).Correlation(), 0.0);
+  // Sc3.e1 is inserted 10..1 in reverse: Pearson/Spearman rank correlation -1.
+  EXPECT_DOUBLE_EQ(sc3.Column(0).Correlation(), -1.0);
   EXPECT_DOUBLE_EQ(sc3.Column(0).ClusteringStrength(), 1.0);
+  EXPECT_FALSE(sc3.Column(0).IsNonDecreasing());
   ASSERT_SUCCESS(context.PreCommit());
 }
 
@@ -361,34 +366,32 @@ TEST_F(TableStatisticsTest, Correlation_RoundTrip_PreservesValue) {
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, sc3,
                               db_->GetStatistics(context, "Sc3"));
   const ColumnStats& column = sc3.Column(0);
-  ASSERT_DOUBLE_EQ(column.Correlation(), 0.0);
+  ASSERT_DOUBLE_EQ(column.Correlation(), -1.0);
   std::stringstream stream;
   Encoder encoder(stream);
   encoder << column;
   const std::string payload = stream.str();
 
-  // New payloads round-trip the correlation.
+  // TLSTCOL8 payloads round-trip the correlation and all v8 fields.
   ASSIGN_OR_ASSERT_FAIL(ColumnStats, decoded, Decode<ColumnStats>(payload));
-  EXPECT_DOUBLE_EQ(decoded.Correlation(), 0.0);
+  EXPECT_DOUBLE_EQ(decoded.Correlation(), -1.0);
+  EXPECT_FALSE(decoded.IsNonDecreasing());
   EXPECT_EQ(decoded, column);
 
-  // Payloads written before the correlation field (v2: no correlation, vector
-  // stats, or degree norms trailer) still decode with the neutral
-  // fully-clustered default. Encoder::operator<<(string_view) writes a
-  // bin_size_t length prefix for the empty vector_stats blob.
+  // ADR-0011: truncated TLSTCOL8 payloads must fail closed with kCorrupt.
   constexpr size_t kPreCorrelationTrailerBytes =
       sizeof(double) + sizeof(bin_size_t) + (2 * sizeof(double)) +
       sizeof(double) + sizeof(uint8_t) + sizeof(bool);
   ASSERT_FALSE(column.VectorStats().has_value());
   ASSERT_GT(payload.size(), kPreCorrelationTrailerBytes);
-  ASSIGN_OR_ASSERT_FAIL(ColumnStats, legacy,
-                        Decode<ColumnStats>(payload.substr(
-                            0, payload.size() - kPreCorrelationTrailerBytes)));
-  EXPECT_DOUBLE_EQ(legacy.Correlation(), 1.0);
-  EXPECT_DOUBLE_EQ(legacy.DegreeL2Norm(), 0.0);
-  EXPECT_DOUBLE_EQ(legacy.DegreeLinfNorm(), 1.0);
-  EXPECT_EQ(legacy.NonNullCount(), column.NonNullCount());
-  EXPECT_EQ(legacy.Distinct(), column.Distinct());
+  const auto truncated_trailer = Decode<ColumnStats>(
+      payload.substr(0, payload.size() - kPreCorrelationTrailerBytes));
+  EXPECT_FALSE(truncated_trailer.HasValue());
+  EXPECT_EQ(truncated_trailer.GetStatus().GetCode(), StatusCode::kCorrupt);
+  const auto truncated_one =
+      Decode<ColumnStats>(payload.substr(0, payload.size() - 1));
+  EXPECT_FALSE(truncated_one.HasValue());
+  EXPECT_EQ(truncated_one.GetStatus().GetCode(), StatusCode::kCorrupt);
   ASSERT_SUCCESS(context.PreCommit());
 }
 
@@ -423,9 +426,11 @@ TEST_F(TableStatisticsTest, Correlation_UsesCanonicalNaNOrder) {
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, mid_stats,
                               db_->GetStatistics(stats_ctx, "NaNMid"));
   EXPECT_LT(mid_stats.Column(0).Correlation(), 1.0);
+  EXPECT_FALSE(mid_stats.Column(0).IsNonDecreasing());
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, head_stats,
                               db_->GetStatistics(stats_ctx, "NaNHead"));
   EXPECT_DOUBLE_EQ(head_stats.Column(0).Correlation(), 1.0);
+  EXPECT_TRUE(head_stats.Column(0).IsNonDecreasing());
   ASSERT_SUCCESS(stats_ctx.PreCommit());
 }
 
@@ -440,16 +445,26 @@ TEST_F(TableStatisticsTest, CompactionKeepsVarcharTagsOnLongValues) {
   // reaches the statistics builder.)
   const std::string long_iv =
       "9223372036854775807-9223372036854775807 2562047:47:16.854775807";
+  const std::string long_ci = std::string(80, 'A') + "tail";
   Column interval_col("iv", ValueType::kVarChar);
   interval_col.SetInterval(true);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
   ASSIGN_OR_ASSERT_FAIL(
-      Table, tbl, db_->CreateTable(ctx, Schema("TagCompact", {interval_col})));
+      Table, tbl,
+      db_->CreateTable(ctx, Schema("TagCompact", {interval_col, ci_col})));
   for (int i = 0; i < 4; ++i) {
     ASSERT_SUCCESS(
-        tbl.Insert(ctx.txn_, Row({Value(std::string(long_iv)).WithInterval()}))
+        tbl.Insert(ctx.txn_, Row({Value(std::string(long_iv)).WithInterval(),
+                                  Value(std::string(long_ci))
+                                      .WithCollation(static_cast<uint8_t>(
+                                          Collation::kCaseInsensitive))}))
             .GetStatus());
     ASSERT_SUCCESS(
-        tbl.Insert(ctx.txn_, Row({Value(std::string("3 day")).WithInterval()}))
+        tbl.Insert(ctx.txn_, Row({Value(std::string("3 day")).WithInterval(),
+                                  Value(std::string("short"))
+                                      .WithCollation(static_cast<uint8_t>(
+                                          Collation::kCaseInsensitive))}))
             .GetStatus());
   }
   ASSERT_SUCCESS(ctx.PreCommit());
@@ -461,17 +476,40 @@ TEST_F(TableStatisticsTest, CompactionKeepsVarcharTagsOnLongValues) {
   TransactionContext stats_ctx = db_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, stats,
                               db_->GetStatistics(stats_ctx, "TagCompact"));
-  // The discriminator: the COMPACTED (32-byte prefix) entry must still
-  // carry the interval tag.  Before the fix it was stored as a bare
-  // VARCHAR; the short "3 day" entry passes either way.
-  bool saw_compacted_interval = false;
+  // INTERVAL values are never truncated so IntervalValue::TryParse stays valid.
+  bool saw_full_interval = false;
   for (const auto& entry : stats.Column(0).LowestValues()) {
     if (entry.value.IsInterval() &&
-        entry.value.value.varchar_value.size() == 32U) {
-      saw_compacted_interval = true;
+        entry.value.value.varchar_value == long_iv && !entry.truncated) {
+      saw_full_interval = true;
     }
   }
-  EXPECT_TRUE(saw_compacted_interval);
+  EXPECT_TRUE(saw_full_interval);
+
+  // Long (>64B) collated VARCHARs truncate to 64B, keep their collation tag,
+  // and mark the entry as truncated.
+  bool saw_compacted_ci = false;
+  for (const auto& entry : stats.Column(1).LowestValues()) {
+    if (entry.value.Collation() ==
+            static_cast<uint8_t>(Collation::kCaseInsensitive) &&
+        entry.value.value.varchar_value.size() == 64U && entry.truncated) {
+      saw_compacted_ci = true;
+    }
+  }
+  EXPECT_TRUE(saw_compacted_ci);
+  EXPECT_TRUE(stats.Column(1).HasTruncatedValues());
+
+  // Long (>64B) JSON-tagged VARCHARs also preserve their JSON tag on
+  // compaction.
+  const std::string long_json = "{\"k\":\"" + std::string(90, 'z') + "\"}";
+  const ColumnStats json_cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 1, 0, 1, {},
+      {{Value(std::string(long_json)).WithJson(), 1, false}}, {}, {}, 0.0);
+  ASSERT_EQ(json_cs.LowestValues().size(), 1U);
+  EXPECT_TRUE(json_cs.LowestValues()[0].value.IsJson());
+  EXPECT_EQ(json_cs.LowestValues()[0].value.value.varchar_value.size(), 64U);
+  EXPECT_TRUE(json_cs.LowestValues()[0].truncated);
+  ASSERT_SUCCESS(stats_ctx.PreCommit());
 }
 
 TEST_F(TableStatisticsTest, BoundaryTrackersKeepCanonicalOrderWithNaN) {
@@ -519,12 +557,13 @@ TEST_F(TableStatisticsTest, BoundaryTrackersKeepCanonicalOrderWithNaN) {
   EXPECT_EQ(highest[1].value, Value(1.0));
   EXPECT_EQ(highest[4].value, Value(5.0));
 
-  // Histogram bounds stay monotonic under the same canonical order — the
-  // EstimateJoinMatches non-overlap shortcut assumes it.
+  // Histogram bounds stay monotonic (and gap-free across non-NaN buckets)
+  // under the same canonical order.
   const auto& histogram = column.Histogram();
   ASSERT_FALSE(histogram.empty());
   for (size_t i = 1; i < histogram.size(); ++i) {
-    EXPECT_LT(CompareForOrderBy(histogram[i - 1].upper, histogram[i].lower), 0);
+    EXPECT_LE(CompareForOrderBy(histogram[i - 1].upper, histogram[i].lower), 0);
+    EXPECT_LT(CompareForOrderBy(histogram[i - 1].upper, histogram[i].upper), 0);
   }
   ASSERT_SUCCESS(stats_ctx.PreCommit());
 }
@@ -622,29 +661,35 @@ TEST_F(TableStatisticsTest, LayoutGeneration_PreProofPayloadsDecodeAsUnknown) {
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, statistics,
                               db_->GetStatistics(context, "Sc1"));
   ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(context, "Sc1"));
-  std::stringstream payload_stream;
-  Encoder payload_encoder(payload_stream);
-  payload_encoder << statistics;
-  {
-    TableStatistics decoded(table.GetSchema());
-    Decoder decoder(payload_stream);
-    decoder >> decoded;
-    EXPECT_FALSE(decoder.Failed());
-    EXPECT_EQ(decoded.LayoutGeneration(), statistics.LayoutGeneration());
-    EXPECT_EQ(decoded, statistics);
-  }
+  ASSERT_SUCCESS(db_->UpdateStatistics(context, "Sc1", statistics));
+  ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, reloaded,
+                              db_->GetStatistics(context, "Sc1"));
+  EXPECT_EQ(reloaded.LayoutGeneration(), statistics.LayoutGeneration());
+  EXPECT_EQ(reloaded, statistics);
 
-  // ADR-0011 / TLSTATS v6: older payloads (v2..v5) are rejected fail-closed.
-  {
+  TlcsStatsBundle bundle;
+  bundle.is_measured = statistics.IsMeasured();
+  for (size_t i = 0; i < statistics.Columns(); ++i) {
+    bundle.columns.push_back(statistics.Column(i));
+  }
+  bundle.row_sample = statistics.RowSampleDataPtr();
+  bundle.functional_deps = statistics.FunctionalDepsPtr();
+  ASSIGN_OR_ASSERT_FAIL(std::string, encoded, EncodeTlcsStats(bundle));
+  const auto decoded =
+      DecodeTlcsStats(encoded, table.GetSchema().ColumnCount());
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->columns, bundle.columns);
+  EXPECT_EQ(decoded->is_measured, bundle.is_measured);
+
+  // ADR-0011 / stats v8: older TLSTATS payloads (v5, v7) fail closed.
+  for (uint64_t ver : {uint64_t{5}, uint64_t{7}}) {
     std::stringstream stream;
     Encoder encoder(stream);
     const std::vector<ColumnStats> columns{statistics.Column(0)};
-    encoder << uint64_t{0x544C535441545302ULL} << uint64_t{5}
+    encoder << uint64_t{0x544C535441545302ULL} << ver
             << static_cast<uint64_t>(statistics.Rows()) << columns;
-    TableStatistics old(table.GetSchema());
-    Decoder decoder(stream);
-    decoder >> old;
-    EXPECT_TRUE(decoder.Failed());
+    EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
+    EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
   }
   ASSERT_SUCCESS(context.PreCommit());
 }
@@ -662,10 +707,25 @@ TEST_F(TableStatisticsTest,
                           ConstantValueExp(Value(int64_t{5})));
   EXPECT_NEAR(statistics.ReductionFactor(schema, equals), 100.0, 20.0);
 
-  Expression impossible =
+  // Out-of-range constants on a non-empty column receive a 1-row floor.
+  Expression out_of_range =
       BinaryExpressionExp(ColumnValueExp("Sc1.c1"), BinaryOperation::kEquals,
                           ConstantValueExp(Value(int64_t{-999})));
-  EXPECT_DOUBLE_EQ(statistics.ReductionFactor(schema, impossible),
+  EXPECT_DOUBLE_EQ(statistics.ReductionFactor(schema, out_of_range), 100.0);
+
+  // Provable contradictions and NULL-equality stay at 0 selectivity (DBL_MAX).
+  Expression contradiction = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("Sc1.c1"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("Sc1.c1"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{2}))));
+  EXPECT_DOUBLE_EQ(statistics.ReductionFactor(schema, contradiction),
+                   std::numeric_limits<double>::max());
+  Expression eq_null =
+      BinaryExpressionExp(ColumnValueExp("Sc1.c1"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value()));
+  EXPECT_DOUBLE_EQ(statistics.ReductionFactor(schema, eq_null),
                    std::numeric_limits<double>::max());
 
   TableStatistics transformed =
@@ -711,8 +771,8 @@ TEST_F(TableStatisticsTest,
   Expression not_like =
       BinaryExpressionExp(ColumnValueExp("Sc1.c2"), BinaryOperation::kNotLike,
                           ConstantValueExp(Value(std::string("%"))));
-  EXPECT_NEAR(statistics.EstimateSelectivity(schema, like), 0.1, 0.05);
-  EXPECT_NEAR(statistics.EstimateSelectivity(schema, not_like), 0.9, 0.05);
+  EXPECT_DOUBLE_EQ(statistics.EstimateSelectivity(schema, like), 1.0);
+  EXPECT_DOUBLE_EQ(statistics.EstimateSelectivity(schema, not_like), 0.0);
 }
 
 TEST_F(
@@ -845,21 +905,24 @@ TEST_F(TableStatisticsTest,
 
 TEST(TableStatisticsSerializationTest,
      Serialize_NewFormatRoundTrip_PreservesAllFields) {
-  TableStatistics original(Schema("T", {Column("a", ValueType::kInt64)}));
-  std::vector<ColumnStats> columns;
-  columns.emplace_back(ValueType::kInt64);
-  original.Assign(5, std::move(columns));
+  for (bool measured : {false, true}) {
+    TlcsStatsBundle original;
+    original.is_measured = measured;
+    original.columns.push_back(
+        measured ? ColumnStats::FromRawParts(ValueType::kInt64, 5, 0, 5, {}, {},
+                                             {}, {}, 1.0, 2.236, 1.0, 8.0, 0,
+                                             true, true, true)
+                 : ColumnStats(ValueType::kInt64));
 
-  std::stringstream stream;
-  Encoder encoder(stream);
-  encoder << original;
-  TableStatistics decoded(Schema("T", {Column("a", ValueType::kInt64)}));
-  Decoder decoder(stream);
-  decoder >> decoded;
+    ASSIGN_OR_ASSERT_FAIL(std::string, encoded, EncodeTlcsStats(original));
+    const auto decoded = DecodeTlcsStats(encoded, 1);
 
-  EXPECT_EQ(decoded, original);
-  EXPECT_EQ(decoded.Rows(), 5);
-  EXPECT_EQ(decoded.Column(0).Type(), ValueType::kInt64);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->is_measured, measured);
+    ASSERT_EQ(decoded->columns.size(), 1U);
+    EXPECT_EQ(decoded->columns[0], original.columns[0]);
+    EXPECT_EQ(decoded->columns[0].Type(), ValueType::kInt64);
+  }
 }
 
 TEST(TableStatisticsSerializationTest,
@@ -869,11 +932,9 @@ TEST(TableStatisticsSerializationTest,
     std::stringstream stream;
     Encoder encoder(stream);
     encoder << uint64_t{1} << vt << uint64_t{7} << uint64_t{6};
-    TableStatistics statistics(Schema("T", {Column("v", vt)}));
-    Decoder decoder(stream);
-    decoder >> statistics;
-    // ADR-0011 / TLSTATS v6: legacy unversioned payloads fail closed.
-    EXPECT_TRUE(decoder.Failed());
+    // ADR-0011 / stats v8: legacy unversioned payloads fail closed.
+    EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
+    EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
   }
 }
 
@@ -882,43 +943,37 @@ TEST(TableStatisticsSerializationTest,
   std::stringstream stream;
   Encoder encoder(stream);
   encoder << uint64_t{1} << ValueType::kNull;
-  TableStatistics statistics(Schema("T", {Column("n", ValueType::kNull)}));
-  Decoder decoder(stream);
 
-  decoder >> statistics;
-  EXPECT_TRUE(decoder.Failed());
+  EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
+  EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
 }
 
 TEST(TableStatisticsSerializationTest,
      Deserialize_UnsupportedVersion_FailsDecoder) {
-  std::stringstream stream;
-  Encoder encoder(stream);
-  encoder << uint64_t{0x544C535441545302ULL} << uint64_t{99};
+  for (uint64_t ver : {uint64_t{7}, uint64_t{99}}) {
+    std::stringstream stream;
+    Encoder encoder(stream);
+    encoder << uint64_t{0x544C535441545302ULL} << ver;
 
-  TableStatistics statistics(Schema("T", {Column("v", ValueType::kInt64)}));
-  Decoder decoder(stream);
-
-  decoder >> statistics;
-  EXPECT_TRUE(decoder.Failed());
+    EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
+    EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
+  }
 }
 
 TEST(
     TableStatisticsSerializationTest,
     EstimateRange_LegacyVarcharWithoutHistogram_FallsBackToAverageSelectivity) {
-  TableStatistics statistics(Schema("T", {Column("v", ValueType::kVarChar)}));
-  statistics.Assign(
-      7, {ColumnStats::FromRawParts(ValueType::kVarChar, 7, 0, 6, {}, {}, {},
-                                    {}, 1.0, 0.0, 0.0, 12.0, 2)});
-  statistics.SetAnalyzedAtMs(123456789);
-  statistics.SetModificationCount(42);
+  const ColumnStats original = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 7, 0, 6, {}, {}, {}, {}, 1.0, 0.0, 0.0, 12.0, 2);
+  ASSIGN_OR_ASSERT_FAIL(std::string, encoded, TryEncode(original));
+  ASSIGN_OR_ASSERT_FAIL(ColumnStats, decoded_col, Decode<ColumnStats>(encoded));
 
-  std::stringstream stream;
-  Encoder encoder(stream);
-  encoder << statistics;
   TableStatistics decoded(Schema("T", {Column("v", ValueType::kVarChar)}));
-  Decoder decoder(stream);
-  decoder >> decoded;
-  ASSERT_FALSE(decoder.Failed());
+  decoded.Assign(7, {decoded_col});
+  decoded.SetAnalyzedAtMs(123456789);
+  decoded.SetModificationCount(42);
+
+  EXPECT_EQ(decoded_col, original);
   EXPECT_DOUBLE_EQ(decoded.Column(0).AvgWidthBytes(), 12.0);
   EXPECT_EQ(decoded.Column(0).CollationId(), 2U);
   EXPECT_EQ(decoded.AnalyzedAtMs(), 123456789);
@@ -936,7 +991,16 @@ TEST_F(TableStatisticsTest,
   ASSIGN_OR_ASSERT_FAIL_CONST(TableStatistics, statistics,
                               db_->GetStatistics(context, "Sc1"));
 
-  EXPECT_NEAR(statistics.Column(2).EstimateEqual(Value(int64_t{10})), 1.0, 0.1);
+  // Sc1.c3 holds 9.9, 10.9, ..., 108.9 (100 singleton buckets under the
+  // 128-bucket cap), so 10.0 is absent while 10.9 is an exact singleton.
+  EXPECT_DOUBLE_EQ(statistics.Column(2).EstimateEqual(Value(int64_t{10})), 0.0);
+  EXPECT_DOUBLE_EQ(statistics.Column(2).EstimateEqual(Value(10.9)), 1.0);
+  const ColumnStats with_ten = ColumnStats::FromRawParts(
+      ValueType::kDouble, 2, 0, 2,
+      {{Value(10.0), Value(10.0), 1, 1, 1},
+       {Value(10.0), Value(20.0), 1, 1, 1}},
+      {{Value(10.0), 1, false}}, {{Value(20.0), 1, false}}, {}, 1.0);
+  EXPECT_DOUBLE_EQ(with_ten.EstimateEqual(Value(int64_t{10})), 1.0);
 
   EXPECT_NEAR(statistics.EstimateCount(0, Value(5.0), Value(10.0)), 6, 2);
 
@@ -1361,7 +1425,7 @@ TEST_F(TableStatisticsTest,
   const ColumnStats& cs = stats.Column(0);
   EXPECT_EQ(cs.NonNullCount(), 2U);
   ASSERT_FALSE(cs.LowestValues().empty());
-  EXPECT_LE(cs.LowestValues().front().value.value.varchar_value.size(), 32U);
+  EXPECT_LE(cs.LowestValues().front().value.value.varchar_value.size(), 64U);
 
   ColumnStats scaled = cs;
   scaled *= 1e30;
@@ -1548,12 +1612,18 @@ TEST_F(TableStatisticsTest, OversizedBytesValuesCompactAndSerialize) {
 
   TableStatistics stats(table.GetSchema());
   ASSERT_SUCCESS(stats.Update(ctx.txn_, table));
-  ASSIGN_OR_ASSERT_FAIL(std::string, encoded, TryEncode(stats));
+  TlcsStatsBundle bundle;
+  bundle.columns = {stats.Column(0), stats.Column(1)};
+  bundle.row_sample = stats.RowSampleDataPtr();
+  bundle.functional_deps = stats.FunctionalDepsPtr();
+  bundle.is_measured = stats.IsMeasured();
+  ASSIGN_OR_ASSERT_FAIL(std::string, encoded, EncodeTlcsStats(bundle));
+  const auto decoded_bundle = DecodeTlcsStats(encoded, 2);
+  ASSERT_TRUE(decoded_bundle.has_value());
   TableStatistics decoded(table.GetSchema());
-  std::istringstream stream(encoded);
-  Decoder decoder(stream);
-  decoder >> decoded;
-  ASSERT_FALSE(decoder.Failed());
+  decoded.Assign(stats.Rows(), decoded_bundle->columns,
+                 stats.LayoutGeneration(), decoded_bundle->is_measured,
+                 decoded_bundle->row_sample, decoded_bundle->functional_deps);
 
   EXPECT_EQ(decoded.Rows(), 2U);
   EXPECT_EQ(decoded.Column(1).NonNullCount(), 2U);
@@ -1561,7 +1631,7 @@ TEST_F(TableStatisticsTest, OversizedBytesValuesCompactAndSerialize) {
   EXPECT_FALSE(decoded.Column(1).LowestValues().empty());
   EXPECT_LE(
       decoded.Column(1).LowestValues()[0].value.value.varchar_value.size(),
-      32U);
+      64U);
   EXPECT_EQ(decoded.Column(1).LowestValues()[0].value.type, ValueType::kBytes);
   ASSERT_SUCCESS(ctx.PreCommit());
 }
@@ -1616,10 +1686,11 @@ TEST_F(TableStatisticsTest, FullStringHllNdvAndUtf8SafePrefixTruncation) {
   Schema sc("url_utf8_tbl", {Column("url", ValueType::kVarChar),
                              Column("utf8_text", ValueType::kVarChar)});
   ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(ctx, sc));
-  const std::string kPrefix = "https://example.com/very/long/shared/prefix/";
-  // 30 ASCII bytes + 3-byte UTF-8 'あ' (E3 81 82) straddles byte 32.
+  const std::string kPrefix =
+      "https://example.com/very/long/shared/prefix/exceeding/sixty/four/bytes/";
+  // 62 ASCII bytes + 3-byte UTF-8 'あ' (E3 81 82) straddles byte 64.
   const std::string kUtf8Str =
-      std::string(30, 'a') + "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86";
+      std::string(62, 'a') + "\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86";
   constexpr int kRows = 5000;
   for (int i = 0; i < kRows; ++i) {
     ASSERT_SUCCESS(
@@ -1639,8 +1710,8 @@ TEST_F(TableStatisticsTest, FullStringHllNdvAndUtf8SafePrefixTruncation) {
   ASSERT_FALSE(stats.Column(1).LowestValues().empty());
   const std::string_view stored =
       stats.Column(1).LowestValues().front().value.value.varchar_value;
-  EXPECT_EQ(stored.size(), 30U);
-  EXPECT_EQ(stored, std::string(30, 'a'));
+  EXPECT_EQ(stored.size(), 62U);
+  EXPECT_EQ(stored, std::string(62, 'a'));
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
@@ -1653,7 +1724,7 @@ TEST_F(TableStatisticsTest,
                                    Column("pad", ValueType::kVarChar)});
   ASSIGN_OR_ASSERT_FAIL(Table, table, db_->CreateTable(ctx, sc));
   const std::string kLongPrefix =
-      "shared-prefix-exceeding-thirty-two-bytes-boundary-";
+      "shared-prefix-exceeding-sixty-four-bytes-boundary-for-v8-stats-test-";
   const std::string kPad(220, 'p');
   constexpr int64_t kRows = 6000;
   for (int64_t i = 0; i < kRows; ++i) {
@@ -1676,7 +1747,9 @@ TEST_F(TableStatisticsTest,
 
   EXPECT_EQ(stats.Rows(), static_cast<size_t>(kRows));
   EXPECT_DOUBLE_EQ(stats.Column(0).Correlation(), 1.0);
-  EXPECT_DOUBLE_EQ(stats.Column(1).Correlation(), 0.0);
+  EXPECT_TRUE(stats.Column(0).IsNonDecreasing());
+  EXPECT_DOUBLE_EQ(stats.Column(1).Correlation(), -1.0);
+  EXPECT_FALSE(stats.Column(1).IsNonDecreasing());
   ASSERT_FALSE(stats.Column(0).LowestValues().empty());
   EXPECT_EQ(stats.Column(0).LowestValues().front().value, Value(int64_t{0}));
   EXPECT_EQ(stats.Column(0).LowestValues().front().count, 1U);
@@ -1741,8 +1814,10 @@ TEST(StreamingStatsCollectorCollationTest,
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
   const Schema schema("coll_long_tbl", {ci_col});
   StreamingStatsCollector collector(schema);
-  const std::string lower_prefix = "shared-prefix-exceeding-thirty-two-bytes-";
-  const std::string upper_prefix = "SHARED-PREFIX-EXCEEDING-THIRTY-TWO-BYTES-";
+  const std::string lower_prefix =
+      "shared-prefix-exceeding-sixty-four-bytes-boundary-for-hll-folding-";
+  const std::string upper_prefix =
+      "SHARED-PREFIX-EXCEEDING-SIXTY-FOUR-BYTES-BOUNDARY-FOR-HLL-FOLDING-";
 
   for (int i = 0; i < 500; ++i) {
     const std::string suffix = "item-" + std::to_string(i);
@@ -1789,6 +1864,12 @@ TEST(LpBoundScalingTest,
   ASSERT_GT(orig_l2, 500.0);
 
   const TableStatistics card_down = base.ScaleCardinality(500);
+  const TableStatistics subset_down =
+      base.ScaleCardinality(500, /*is_subset=*/true);
+  const TableStatistics subset_tiny =
+      base.ScaleCardinality(10, /*is_subset=*/true);
+  const TableStatistics subset_up =
+      base.ScaleCardinality(4000, /*is_subset=*/true);
   const TableStatistics rows_down = base.ScaleToRows(500);
   const TableStatistics card_same = base.ScaleCardinality(2000);
   const TableStatistics rows_same = base.ScaleToRows(2000);
@@ -1796,8 +1877,17 @@ TEST(LpBoundScalingTest,
   const TableStatistics rows_up = base.ScaleToRows(4000);
   const TableStatistics rows_zero = base.ScaleToRows(0);
 
+  EXPECT_TRUE(base.Column(0).NormsExactUpper());
+  EXPECT_FALSE(card_down.Column(0).NormsExactUpper());
   EXPECT_DOUBLE_EQ(card_down.Column(0).DegreeL2Norm(), 0.0);
   EXPECT_DOUBLE_EQ(card_down.Column(0).DegreeLinfNorm(), 500.0);
+  EXPECT_TRUE(subset_down.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(subset_down.Column(0).DegreeL2Norm(), orig_l2);
+  EXPECT_DOUBLE_EQ(subset_down.Column(0).DegreeLinfNorm(), 500.0);
+  EXPECT_TRUE(subset_tiny.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(subset_tiny.Column(0).DegreeL2Norm(), orig_l2);
+  EXPECT_DOUBLE_EQ(subset_tiny.Column(0).DegreeLinfNorm(), 500.0);
+  EXPECT_FALSE(subset_up.Column(0).NormsExactUpper());
   EXPECT_DOUBLE_EQ(rows_down.Column(0).DegreeL2Norm(), 0.0);
   EXPECT_DOUBLE_EQ(rows_down.Column(0).DegreeLinfNorm(), 500.0);
   EXPECT_DOUBLE_EQ(card_same.Column(0).DegreeL2Norm(), orig_l2);
@@ -1808,6 +1898,19 @@ TEST(LpBoundScalingTest,
   EXPECT_DOUBLE_EQ(rows_up.Column(0).DegreeLinfNorm(), 1000.0);
   EXPECT_DOUBLE_EQ(rows_zero.Column(0).DegreeL2Norm(), 0.0);
   EXPECT_DOUBLE_EQ(rows_zero.Column(0).DegreeLinfNorm(), 0.0);
+
+  TableStatistics empty_base(schema);
+  empty_base.Assign(
+      0, {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {},
+                                    0.0, 0.0, 0.0, 8.0, 0,
+                                    /*norms_exact_upper=*/true,
+                                    /*is_measured=*/true)});
+  EXPECT_TRUE(empty_base.ScaleCardinality(0, /*is_subset=*/true)
+                  .Column(0)
+                  .NormsExactUpper());
+  EXPECT_FALSE(empty_base.ScaleCardinality(10, /*is_subset=*/true)
+                   .Column(0)
+                   .NormsExactUpper());
 }
 
 TEST_F(TableStatisticsTest, SampledUniqueColumnScalesBucketNdvAndFiltersMcv) {
@@ -2050,9 +2153,11 @@ TEST(StreamingStatsCollectorCollationTest,
 
   ASSERT_EQ(stream_stats.size(), 2U);
   ASSERT_EQ(row_stats.size(), 2U);
-  EXPECT_DOUBLE_EQ(stream_stats[0].Correlation(), 0.0);
+  EXPECT_DOUBLE_EQ(stream_stats[0].Correlation(), -1.0);
+  EXPECT_FALSE(stream_stats[0].IsNonDecreasing());
   EXPECT_DOUBLE_EQ(stream_stats[0].Correlation(), row_stats[0].Correlation());
   EXPECT_DOUBLE_EQ(stream_stats[1].Correlation(), 1.0);
+  EXPECT_TRUE(stream_stats[1].IsNonDecreasing());
   EXPECT_DOUBLE_EQ(stream_stats[1].Correlation(), row_stats[1].Correlation());
 }
 

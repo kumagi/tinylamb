@@ -5,24 +5,37 @@
 #include <gtest/gtest.h>
 
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "common/decoder.hpp"
+#include "common/encoder.hpp"
+#include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "expression/expression.hpp"
+#include "table/stats/extended_stats.hpp"
+#include "table/stats/hll_sketch.hpp"
 #include "table/table_statistics.hpp"
 #include "table/vector_statistics.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
+#include "type/constraint.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -402,6 +415,1115 @@ TEST(LpBoundStatisticsTest, SublimeSketchBailsOutSafelyOnHighCardinality) {
   EXPECT_LE(stats[0].DegreeLinfNorm(), 2.0);
   EXPECT_GT(stats[0].DegreeL2Norm(), 0.0);
   EXPECT_LE(stats[0].DegreeL2Norm(), static_cast<double>(kRows));
+}
+
+namespace {
+
+std::string BuildRawColV8(uint64_t magic, ValueType type, uint8_t flags,
+                          uint8_t collation, uint64_t nn, uint64_t nulls,
+                          uint64_t ndv, uint64_t base_ndv, double corr,
+                          double l2, double linf, double width) {
+  std::string out;
+  Encoder enc(out);
+  enc << magic << type << flags << collation << nn << nulls << ndv << base_ndv
+      << uint32_t{0} << uint32_t{0} << uint32_t{0} << uint32_t{0} << corr << l2
+      << linf << width;
+  return out;
+}
+
+ColumnStats CollectInt64(const std::vector<int64_t>& vals) {
+  const Schema sc("t", {Column("k", ValueType::kInt64)});
+  StreamingStatsCollector c(sc);
+  for (int64_t v : vals) {
+    c.BeginRow();
+    c.AddInt(0, v);
+    c.EndRow();
+  }
+  return c.FinishStats().at(0);
+}
+
+Expression Eq(std::string_view col, const Value& v) {
+  return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                             ConstantValueExp(v));
+}
+
+Expression Cmp(std::string_view col, BinaryOperation op, const Value& v) {
+  return BinaryExpressionExp(ColumnValueExp(col), op, ConstantValueExp(v));
+}
+
+Expression And(Expression a, Expression b) {
+  return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd, std::move(b));
+}
+
+Expression Or(Expression a, Expression b) {
+  return BinaryExpressionExp(std::move(a), BinaryOperation::kOr, std::move(b));
+}
+
+}  // namespace
+
+TEST(StatsV8CodecTest, ColumnStatsFailsClosedOnCorruptPayloads) {
+  auto sparse_hll = std::make_shared<stats::HllSketch>();
+  for (uint64_t i = 1; i <= 20; ++i) {
+    sparse_hll->AddHash(i * 0x9E3779B97F4A7C15ULL);
+  }
+  ASSERT_FALSE(sparse_hll->IsDense());
+  stats::HllSketch sparse_copy(*sparse_hll);
+  sparse_copy.Merge(sparse_copy);
+  EXPECT_EQ(sparse_copy, *sparse_hll);
+
+  auto dense_hll = std::make_shared<stats::HllSketch>();
+  for (uint64_t i = 1; i <= 1000; ++i) {
+    dense_hll->AddHash(i * 0x9E3779B97F4A7C15ULL);
+  }
+  ASSERT_TRUE(dense_hll->IsDense());
+  stats::HllSketch dense_copy(*dense_hll);
+  dense_copy.Merge(dense_copy);
+  EXPECT_EQ(dense_copy, *dense_hll);
+
+  for (const auto& hll : {sparse_hll, dense_hll}) {
+    const ColumnStats cs = ColumnStats::FromRawParts(
+        ValueType::kInt64, 100, 5, 40,
+        {{Value(int64_t{1}), Value(int64_t{10}), 50, 10, 7},
+         {Value(int64_t{10}), Value(int64_t{50}), 30, 29, 3}},
+        {{Value(int64_t{1}), 2, false}}, {{Value(int64_t{50}), 3, false}},
+        {{Value(int64_t{99}), 20, false}}, -0.5, 22.0, 20.0, 8.0, 0, true, true,
+        false, 80, hll, false);
+    ASSIGN_OR_ASSERT_FAIL(std::string, enc, TryEncode(cs));
+    ASSIGN_OR_ASSERT_FAIL(ColumnStats, dec, Decode<ColumnStats>(enc));
+    EXPECT_EQ(dec, cs);
+    EXPECT_FALSE(Decode<ColumnStats>(enc.substr(0, enc.size() - 1)).HasValue());
+    EXPECT_FALSE(Decode<ColumnStats>(enc + '\0').HasValue());
+  }
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::string valid =
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    0.2, 3.0, 2.0, 8.0);
+  ASSERT_TRUE(Decode<ColumnStats>(valid).HasValue());
+
+  const std::vector<std::string> bad_payloads = {
+      BuildRawColV8(0x544C535441545302ULL, ValueType::kInt64, 0x01, 0, 10, 0, 5,
+                    5, 0.0, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8 ^ 1ULL, ValueType::kInt64, 0x01, 0, 10, 0,
+                    5, 5, 0.0, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x41, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x81, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 2, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 11, 11,
+                    0.0, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    1.5, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    nan, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    -inf, 0.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    0.0, -1.0, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    0.0, inf, 0.0, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    0.0, 0.0, nan, 8.0),
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x01, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, -0.5),
+  };
+  for (size_t i = 0; i < bad_payloads.size(); ++i) {
+    const auto res = Decode<ColumnStats>(bad_payloads[i]);
+    EXPECT_FALSE(res.HasValue()) << "case " << i;
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt) << "case " << i;
+  }
+
+  // repeat_count > count
+  {
+    std::string raw;
+    Encoder enc(raw);
+    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
+        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
+        << uint32_t{1} << Value(int64_t{1}) << Value(int64_t{5}) << uint64_t{10}
+        << uint64_t{5} << uint64_t{11} << uint32_t{0} << uint32_t{0}
+        << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
+    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
+  }
+
+  // ValueFrequency.truncated == 2
+  {
+    std::string raw;
+    Encoder enc(raw);
+    enc << kStatsColMagicV8 << ValueType::kInt64 << uint8_t{0x01} << uint8_t{0}
+        << uint64_t{10} << uint64_t{0} << uint64_t{5} << uint64_t{5}
+        << uint32_t{0} << uint32_t{1} << Value(int64_t{1}) << uint64_t{2}
+        << uint8_t{2} << uint32_t{0} << uint32_t{0} << 0.0 << 0.0 << 0.0 << 8.0;
+    EXPECT_FALSE(Decode<ColumnStats>(raw).HasValue());
+  }
+
+  // HLL corrupt payloads: mode=2, sparse>256, unsorted, dup, dense reg>53.
+  const std::string hll_prefix =
+      BuildRawColV8(kStatsColMagicV8, ValueType::kInt64, 0x21, 0, 10, 0, 5, 5,
+                    0.0, 0.0, 0.0, 8.0);
+  auto with_hll = [&](auto fn) {
+    std::string tail;
+    Encoder enc(tail);
+    fn(enc);
+    return hll_prefix + tail;
+  };
+  EXPECT_FALSE(Decode<ColumnStats>(with_hll([](Encoder& e) {
+                 e << uint8_t{2};
+               })).HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(with_hll([](Encoder& e) {
+                 e << uint8_t{0} << uint16_t{257};
+               })).HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(with_hll([](Encoder& e) {
+                 e << uint8_t{0} << uint16_t{2} << uint64_t{20} << uint64_t{10};
+               })).HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(with_hll([](Encoder& e) {
+                 e << uint8_t{0} << uint16_t{2} << uint64_t{10} << uint64_t{10};
+               })).HasValue());
+  EXPECT_FALSE(Decode<ColumnStats>(with_hll([](Encoder& e) {
+                 e << uint8_t{1};
+                 for (size_t i = 0; i < stats::HllSketch::kNumRegisters; ++i) {
+                   e << static_cast<uint8_t>(i == 7 ? 54 : 0);
+                 }
+               })).HasValue());
+}
+
+TEST(StatsV8CodecTest, FunctionalDepsSampleChunksAndTlcsBundleFailClosed) {
+  const std::vector<stats::FunctionalDependencyStat> fds = {{{0}, 1, 1.0},
+                                                            {{0, 1}, 2, 0.95}};
+  ASSIGN_OR_ASSERT_FAIL(std::string, fd_enc, EncodeFunctionalDepsV8(fds, 3));
+  ASSIGN_OR_ASSERT_FAIL(std::vector<stats::FunctionalDependencyStat>, fd_dec,
+                        DecodeFunctionalDepsV8(fd_enc, 3));
+  EXPECT_EQ(fd_dec, fds);
+  EXPECT_FALSE(DecodeFunctionalDepsV8(fd_enc.substr(0, fd_enc.size() - 1), 3)
+                   .HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV8(fd_enc + '\0', 3).HasValue());
+
+  auto make_fd_raw = [](uint64_t magic, auto fn) {
+    std::string s;
+    Encoder e(s);
+    e << magic;
+    fn(e);
+    return s;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(
+      DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8 ^ 1ULL,
+                                         [](Encoder& e) { e << uint32_t{0}; }),
+                             3)
+          .HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8,
+                                                  [&](Encoder& e) {
+                                                    e << uint32_t{1}
+                                                      << uint16_t{1}
+                                                      << uint16_t{0}
+                                                      << uint16_t{1} << nan;
+                                                  }),
+                                      3)
+                   .HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8,
+                                                  [](Encoder& e) {
+                                                    e << uint32_t{1}
+                                                      << uint16_t{1}
+                                                      << uint16_t{0}
+                                                      << uint16_t{0} << 1.0;
+                                                  }),
+                                      3)
+                   .HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV8(make_fd_raw(kStatsFdMagicV8,
+                                                  [](Encoder& e) {
+                                                    e << uint32_t{1}
+                                                      << uint16_t{2}
+                                                      << uint16_t{1}
+                                                      << uint16_t{0}
+                                                      << uint16_t{2} << 1.0;
+                                                  }),
+                                      3)
+                   .HasValue());
+  EXPECT_FALSE(DecodeFunctionalDepsV8(
+                   make_fd_raw(kStatsFdMagicV8,
+                               [](Encoder& e) {
+                                 e << uint32_t{2} << uint16_t{1} << uint16_t{0}
+                                   << uint16_t{1} << 1.0 << uint16_t{1}
+                                   << uint16_t{0} << uint16_t{1} << 0.9;
+                               }),
+                   3)
+                   .HasValue());
+
+  RowSampleData sample;
+  sample.rows = {Row({Value(int64_t{1}), Value("a")}),
+                 Row({Value(), Value("b")})};
+  sample.truncated_col_mask = {0x02};
+  RowSampleData sample_padded = sample;
+  sample_padded.truncated_col_mask.push_back(0x00);
+  EXPECT_EQ(sample, sample_padded);
+
+  const std::vector<ValueType> types = {ValueType::kInt64, ValueType::kVarChar};
+  ASSIGN_OR_ASSERT_FAIL(std::vector<std::string>, chunks,
+                        EncodeRowSampleChunksV8(sample, 2));
+  ASSERT_EQ(chunks.size(), 1U);
+  RowSampleData decoded_sample;
+  ASSERT_SUCCESS(DecodeRowSampleChunkV8(chunks[0], 2, types, &decoded_sample));
+  EXPECT_EQ(decoded_sample, sample);
+
+  RowSampleData scratch;
+  EXPECT_FALSE(DecodeRowSampleChunkV8(chunks[0].substr(0, chunks[0].size() - 1),
+                                      2, types, &scratch)
+                   .ok());
+  EXPECT_FALSE(
+      DecodeRowSampleChunkV8(chunks[0] + '\0', 2, types, &scratch).ok());
+  {
+    // Unused high mask bit set (bit 2 for 2-column schema).
+    std::string bad_mask;
+    Encoder e(bad_mask);
+    e << kStatsSampleMagicV8 << uint32_t{1} << uint16_t{1} << uint8_t{0x04}
+      << Value(int64_t{1}) << Value("a");
+    EXPECT_FALSE(DecodeRowSampleChunkV8(bad_mask, 2, types, &scratch).ok());
+  }
+  {
+    // Mismatched cell type (kVarChar in kInt64 slot).
+    std::string bad_type;
+    Encoder e(bad_type);
+    e << kStatsSampleMagicV8 << uint32_t{1} << uint16_t{1} << uint8_t{0x00}
+      << Value("oops") << Value("a");
+    EXPECT_FALSE(DecodeRowSampleChunkV8(bad_type, 2, types, &scratch).ok());
+  }
+  {
+    // Wrong magic.
+    std::string bad_magic = chunks[0];
+    bad_magic[0] ^= 0x01;
+    EXPECT_FALSE(DecodeRowSampleChunkV8(bad_magic, 2, types, &scratch).ok());
+  }
+
+  TlcsStatsBundle bundle;
+  bundle.is_measured = true;
+  bundle.columns = {
+      ColumnStats::FromRawParts(ValueType::kInt64, 2, 0, 2, {}, {}, {}, {},
+                                1.0),
+      ColumnStats::FromRawParts(ValueType::kVarChar, 2, 0, 2, {}, {}, {}, {},
+                                1.0),
+  };
+  bundle.row_sample = std::make_shared<RowSampleData>(sample);
+  bundle.functional_deps =
+      std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+          std::vector<stats::FunctionalDependencyStat>{{{0}, 1, 1.0}});
+  ASSIGN_OR_ASSERT_FAIL(std::string, tlcs_enc, EncodeTlcsStats(bundle));
+  const auto tlcs_dec = DecodeTlcsStats(tlcs_enc, 2);
+  ASSERT_TRUE(tlcs_dec.has_value());
+  EXPECT_EQ(tlcs_dec->columns, bundle.columns);
+  ASSERT_NE(tlcs_dec->row_sample, nullptr);
+  EXPECT_EQ(*tlcs_dec->row_sample, *bundle.row_sample);
+  ASSERT_NE(tlcs_dec->functional_deps, nullptr);
+  EXPECT_EQ(*tlcs_dec->functional_deps, *bundle.functional_deps);
+
+  EXPECT_FALSE(DecodeTlcsStats(tlcs_enc, 1).has_value());
+  EXPECT_FALSE(
+      DecodeTlcsStats(tlcs_enc.substr(0, tlcs_enc.size() - 1), 2).has_value());
+  EXPECT_FALSE(DecodeTlcsStats(tlcs_enc + '\0', 2).has_value());
+  std::string bad_flag = tlcs_enc;
+  bad_flag[sizeof(uint64_t)] = static_cast<char>(
+      static_cast<uint8_t>(bad_flag[sizeof(uint64_t)]) | 0x08);
+  EXPECT_FALSE(DecodeTlcsStats(bad_flag, 2).has_value());
+  std::string bad_tlcs_magic = tlcs_enc;
+  bad_tlcs_magic[0] ^= 0x01;
+  EXPECT_FALSE(DecodeTlcsStats(bad_tlcs_magic, 2).has_value());
+}
+
+TEST(StatsV8QualityTest, UniformHighCardinalityProducesZeroNoiseMcvs) {
+  constexpr int64_t kRows = 200'000;
+  constexpr int64_t kNdv = 50'000;
+  const Schema sc("u", {Column("k", ValueType::kInt64)});
+
+  for (const char* disable : {"0", "1"}) {
+    ScopedEnvVar env("TINYLAMB_DISABLE_SUBLIME_SKETCH", disable);
+    StreamingStatsCollector cyclic(sc);
+    for (int64_t i = 0; i < kRows; ++i) {
+      cyclic.BeginRow();
+      cyclic.AddInt(0, i % kNdv);
+      cyclic.EndRow();
+    }
+    const auto cyclic_stats = cyclic.FinishStats();
+    EXPECT_TRUE(cyclic_stats[0].MostCommonValues().empty())
+        << "cyclic disable=" << disable
+        << " mcvs=" << cyclic_stats[0].MostCommonValues().size();
+
+    std::mt19937_64 rng(0xC0FFEEULL);
+    std::uniform_int_distribution<int64_t> dist(0, kNdv - 1);
+    StreamingStatsCollector rand_u(sc);
+    for (int64_t i = 0; i < kRows; ++i) {
+      rand_u.BeginRow();
+      rand_u.AddInt(0, dist(rng));
+      rand_u.EndRow();
+    }
+    const auto rand_stats = rand_u.FinishStats();
+    EXPECT_TRUE(rand_stats[0].MostCommonValues().empty())
+        << "random disable=" << disable
+        << " mcvs=" << rand_stats[0].MostCommonValues().size();
+  }
+}
+
+TEST(StatsV8QualityTest, SkewedHybridHistogramInvariantsAndMassConservation) {
+  const Schema sc(
+      "z", {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  StreamingStatsCollector c(sc);
+  constexpr int64_t kRows = 10'000;
+  for (int64_t i = 0; i < kRows; ++i) {
+    const int64_t k = (i < 2000)   ? 1
+                      : (i < 3000) ? 2
+                      : (i < 3500) ? 3
+                                   : (100 + (i % 1500));
+    const double d = (i == 0) ? nan : static_cast<double>(i % 500);
+    c.BeginRow();
+    c.AddInt(0, k);
+    c.AddDouble(1, d);
+    c.EndRow();
+  }
+
+  const auto stats = c.FinishStats();
+  const ColumnStats& ks = stats[0];
+  ASSERT_GE(ks.MostCommonValues().size(), 3U);
+  EXPECT_EQ(ks.MostCommonValues()[0].value, Value(int64_t{1}));
+  EXPECT_EQ(ks.MostCommonValues()[0].count, 2000U);
+
+  size_t mass = 0;
+  for (const auto& m : ks.MostCommonValues()) {
+    mass += m.count;
+  }
+  const auto& hist = ks.Histogram();
+  ASSERT_FALSE(hist.empty());
+  ASSERT_LE(hist.size(), kHistogramBucketCount);
+  for (size_t i = 0; i < hist.size(); ++i) {
+    mass += hist[i].count;
+    EXPECT_LE(hist[i].repeat_count, hist[i].count);
+    if (i > 0) {
+      EXPECT_EQ(hist[i].lower, hist[i - 1].upper);
+    }
+  }
+  EXPECT_EQ(mass, ks.NonNullCount());
+
+  // Leading NaN is isolated in its own singleton bucket (never merged with
+  // finite values).
+  const auto& dhist = stats[1].Histogram();
+  ASSERT_GE(dhist.size(), 2U);
+  EXPECT_TRUE(std::isnan(dhist[0].lower.value.double_value));
+  EXPECT_TRUE(std::isnan(dhist[0].upper.value.double_value));
+  EXPECT_EQ(dhist[0].count, 1U);
+  EXPECT_FALSE(std::isnan(dhist[1].lower.value.double_value));
+}
+
+TEST(StatsV8QualityTest, RankCorrelationOrderProofsAndPrefixTieAmbiguity) {
+  std::mt19937_64 rng(42);
+  std::vector<int64_t> bits(2000);
+  for (auto& b : bits) {
+    b = static_cast<int64_t>(rng() & 1ULL);
+  }
+  const ColumnStats bit_cs = CollectInt64(bits);
+  EXPECT_LT(std::abs(bit_cs.Correlation()), 0.1);
+  EXPECT_FALSE(bit_cs.IsNonDecreasing());
+
+  std::vector<int64_t> two_runs;
+  two_runs.reserve(1000);
+  for (int r = 0; r < 2; ++r) {
+    for (int64_t i = 0; i < 500; ++i) {
+      two_runs.push_back(i);
+    }
+  }
+  const ColumnStats two_cs = CollectInt64(two_runs);
+  EXPECT_NEAR(two_cs.Correlation(), 0.5, 0.05);
+  EXPECT_FALSE(two_cs.IsNonDecreasing());
+
+  std::vector<int64_t> desc;
+  for (int64_t i = 99; i >= 0; --i) {
+    desc.push_back(i);
+  }
+  const ColumnStats desc_cs = CollectInt64(desc);
+  EXPECT_DOUBLE_EQ(desc_cs.Correlation(), -1.0);
+  EXPECT_FALSE(desc_cs.IsNonDecreasing());
+
+  const ColumnStats empty_cs = CollectInt64({});
+  EXPECT_TRUE(empty_cs.IsMeasured());
+  EXPECT_TRUE(empty_cs.IsNonDecreasing());
+  const ColumnStats one_cs = CollectInt64({7});
+  EXPECT_TRUE(one_cs.IsMeasured());
+  EXPECT_TRUE(one_cs.IsNonDecreasing());
+
+  const Schema ssc("s", {Column("v", ValueType::kVarChar)});
+  {
+    StreamingStatsCollector c(ssc);
+    c.AddRow(Row({Value(std::string(256, 'a') + "b")}));
+    c.AddRow(Row({Value(std::string(256, 'a') + "c")}));
+    EXPECT_FALSE(c.FinishStats()[0].IsNonDecreasing());
+  }
+  {
+    // 254 ASCII bytes + 3-byte UTF-8 straddling the 256B order-tracker cap.
+    StreamingStatsCollector c(ssc);
+    c.AddRow(Row({Value(std::string(254, 'a') + "\xE3\x81\x82")}));
+    c.AddRow(Row({Value(std::string(254, 'a') + "\xE3\x81\x84")}));
+    EXPECT_FALSE(c.FinishStats()[0].IsNonDecreasing());
+  }
+}
+
+TEST(StatsV8QualityTest, CompositeOmissionAndAvgWidthBytes) {
+  const Schema sc("comp", {Column("num", ValueType::kNumeric),
+                           Column("arr", ValueType::kArray),
+                           Column("st", ValueType::kStruct)});
+  StreamingStatsCollector c(sc);
+  const Value big_arr = Value::Array({Value(std::string(200, 'a'))}, "STRING");
+  const Value big_st =
+      Value::Struct({{"payload", Value(std::string(200, 'b'))}});
+  for (int i = 0; i < 10; ++i) {
+    c.AddRow(Row({Value::Numeric(Numeric128::FromInt64(i)), big_arr, big_st}));
+  }
+
+  const auto stats = c.FinishStats();
+  EXPECT_DOUBLE_EQ(stats[0].AvgWidthBytes(), 16.0);
+  for (size_t idx : {size_t{1}, size_t{2}}) {
+    EXPECT_GT(stats[idx].AvgWidthBytes(), 128.0);
+    EXPECT_TRUE(stats[idx].LowestValues().empty());
+    EXPECT_TRUE(stats[idx].MostCommonValues().empty());
+    EXPECT_TRUE(stats[idx].Histogram().empty());
+    EXPECT_FALSE(stats[idx].NormsExactUpper());
+  }
+}
+
+TEST(StatsV8QualityTest, FunctionalDependencyDetectionAndDistinctRows) {
+  const Schema sc(
+      "fd_t",
+      {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("singleton", ValueType::kInt64),
+       Column("a400", ValueType::kInt64), Column("b_det", ValueType::kInt64),
+       Column("skew99", ValueType::kInt64),
+       Column("long_trunc", ValueType::kVarChar),
+       Column("indep", ValueType::kInt64)});
+  StreamingStatsCollector c(sc);
+  std::mt19937_64 rng(12345);
+  for (int64_t i = 0; i < 1600; ++i) {
+    const int64_t a = i % 400;
+    c.AddRow(Row({Value(i), Value(i + 10000), Value(a), Value(a % 20),
+                  Value(int64_t{i < 1584 ? 0 : 1}),
+                  Value(std::string(150, 'x') + std::to_string(i % 10)),
+                  Value(static_cast<int64_t>(rng() % 20))}));
+  }
+
+  const std::string encoded = c.FinishEncoded();
+  const auto bundle = DecodeTlcsStats(encoded, sc.ColumnCount());
+  ASSERT_TRUE(bundle.has_value());
+  ASSERT_NE(bundle->functional_deps, nullptr);
+
+  bool saw_a400_to_b = false;
+  for (const auto& fd : *bundle->functional_deps) {
+    for (size_t d : fd.determinant_cols) {
+      EXPECT_NE(d, 0U) << "single-col PK must be skipped";
+      EXPECT_NE(d, 1U) << "singleton col must be skipped";
+      EXPECT_NE(d, 5U) << "truncated col must be skipped";
+    }
+    EXPECT_NE(fd.dependent_col, 4U) << "99%-skewed dependent must be skipped";
+    EXPECT_NE(fd.dependent_col, 5U) << "truncated col must be skipped";
+    if (fd.determinant_cols == std::vector<size_t>{2} &&
+        fd.dependent_col == 3) {
+      saw_a400_to_b = true;
+      EXPECT_DOUBLE_EQ(fd.degree, 1.0);
+    }
+  }
+  EXPECT_TRUE(saw_a400_to_b);
+
+  TableStatistics ts(sc);
+  ts.Assign(1600, bundle->columns, 1, true, bundle->row_sample,
+            bundle->functional_deps);
+  EXPECT_NEAR(ts.EstimateDistinctRows({2, 3}), ts.EstimateDistinctRows({2}),
+              1.0);
+
+  // Mutual FD (0 <-> 1) must be order-independent and keep one representative.
+  const Schema msc(
+      "m", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("u", ValueType::kInt64)});
+  TableStatistics mts(msc);
+  mts.Assign(100'000, {ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0,
+                                                 50, {}, {}, {}, {}, 0.0),
+                       ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0,
+                                                 50, {}, {}, {}, {}, 0.0),
+                       ColumnStats(ValueType::kInt64)});
+  mts.SetFunctionalDepsForTesting({{{0}, 1, 1.0}, {{1}, 0, 1.0}});
+  EXPECT_DOUBLE_EQ(mts.EstimateDistinctRows({0, 1}),
+                   mts.EstimateDistinctRows({1, 0}));
+  EXPECT_NEAR(mts.EstimateDistinctRows({0, 1}), 50.0, 1.0);
+
+  // One measured (ndv=50) + one unmeasured key must not collapse to 100,000.
+  const double mixed = mts.EstimateDistinctRows({0, 2});
+  EXPECT_GE(mixed, 50.0);
+  EXPECT_LT(mixed, 20'000.0);
+}
+
+TEST(StatsV8SelectivityTest, UnmeasuredVsMeasuredEmptyAndCoerceBound) {
+  const Schema sc(
+      "t", {Column("n", ValueType::kInt64), Column("z", ValueType::kNull)});
+  TableStatistics unmeasured(sc);
+  EXPECT_FALSE(unmeasured.IsMeasured());
+  EXPECT_GT(unmeasured.EstimateSelectivity(sc, Eq("n", Value(int64_t{1}))),
+            0.0);
+  EXPECT_GT(unmeasured.EstimateSelectivity(sc, Eq("z", Value(int64_t{1}))),
+            0.0);
+
+  TableStatistics measured_empty(sc);
+  measured_empty.Assign(
+      0,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 0, 0, 0, {}, {}, {}, {},
+                                 0.0, 0.0, 0.0, 8.0, 0, true, true, true),
+       ColumnStats::FromRawParts(ValueType::kNull, 0, 0, 0, {}, {}, {}, {}, 0.0,
+                                 0.0, 0.0, 0.0, 0, true, true, true)},
+      1, true);
+  EXPECT_DOUBLE_EQ(
+      measured_empty.EstimateSelectivity(sc, Eq("n", Value(int64_t{1}))), 0.0);
+
+  // Fractional DOUBLE bounds against INT64 (0..9) and UINT64 (0..9).
+  Column ucol("u", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  const Schema nsc("ns", {Column("i", ValueType::kInt64), ucol});
+  StreamingStatsCollector nc(nsc);
+  for (int64_t v = 0; v < 10; ++v) {
+    nc.BeginRow();
+    nc.AddInt(0, v, false);
+    nc.AddInt(1, v, true);
+    nc.EndRow();
+  }
+  TableStatistics nts(nsc);
+  nts.Assign(10, nc.FinishStats(), 1, true);
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (std::string_view col : {"i", "u"}) {
+    EXPECT_NEAR(nts.EstimateSelectivity(
+                    nsc, Cmp(col, BinaryOperation::kLessThan, Value(1.5))),
+                0.2, 1e-6);
+    EXPECT_NEAR(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kLessThanEquals, Value(1.5))),
+        0.2, 1e-6);
+    EXPECT_NEAR(nts.EstimateSelectivity(
+                    nsc, Cmp(col, BinaryOperation::kGreaterThan, Value(1.5))),
+                0.8, 1e-6);
+    EXPECT_NEAR(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kGreaterThanEquals, Value(1.5))),
+        0.8, 1e-6);
+    EXPECT_DOUBLE_EQ(nts.EstimateSelectivity(nsc, Eq(col, Value(1.5))), 0.0);
+    EXPECT_DOUBLE_EQ(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kNotEquals, Value(1.5))),
+        1.0);
+    EXPECT_DOUBLE_EQ(nts.EstimateSelectivity(
+                         nsc, Cmp(col, BinaryOperation::kLessThan, Value(inf))),
+                     1.0);
+    EXPECT_DOUBLE_EQ(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kGreaterThan, Value(inf))),
+        0.0);
+    EXPECT_DOUBLE_EQ(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kLessThan, Value(-inf))),
+        0.0);
+    EXPECT_DOUBLE_EQ(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kGreaterThan, Value(-inf))),
+        1.0);
+    EXPECT_DOUBLE_EQ(nts.EstimateSelectivity(
+                         nsc, Cmp(col, BinaryOperation::kLessThan, Value(nan))),
+                     0.0);
+    EXPECT_DOUBLE_EQ(nts.EstimateSelectivity(nsc, Eq(col, Value(nan))), 0.0);
+    EXPECT_DOUBLE_EQ(
+        nts.EstimateSelectivity(
+            nsc, Cmp(col, BinaryOperation::kNotEquals, Value(nan))),
+        1.0);
+  }
+
+  // UINT64 >= 2^63 Position() interpolation.
+  constexpr uint64_t kHigh = uint64_t{1} << 63;
+  const auto uval = [](uint64_t x) {
+    return Value(static_cast<int64_t>(x)).WithUnsigned();
+  };
+  const ColumnStats high_u = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 1000,
+      {{uval(kHigh), uval(kHigh + 1000), 1000, 1000, 1}},
+      {{uval(kHigh), 1, false}}, {{uval(kHigh + 1000), 1, false}}, {}, 1.0);
+  EXPECT_NEAR(
+      high_u.EstimateRange(std::nullopt, false, uval(kHigh + 500), false),
+      500.0, 20.0);
+
+  // DOUBLE NaN semantics: {NaN, NaN, 1..8}.
+  const Schema dsc("ds", {Column("d", ValueType::kDouble)});
+  StreamingStatsCollector dc(dsc);
+  for (double v : {nan, nan, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}) {
+    dc.BeginRow();
+    dc.AddDouble(0, v);
+    dc.EndRow();
+  }
+  TableStatistics dts(dsc);
+  dts.Assign(10, dc.FinishStats(), 1, true);
+  EXPECT_DOUBLE_EQ(dts.EstimateSelectivity(dsc, Eq("d", Value(nan))), 0.0);
+  EXPECT_DOUBLE_EQ(dts.EstimateSelectivity(
+                       dsc, Cmp("d", BinaryOperation::kNotEquals, Value(nan))),
+                   1.0);
+  EXPECT_NEAR(dts.EstimateSelectivity(
+                  dsc, Cmp("d", BinaryOperation::kLessThan, Value(5.0))),
+              0.4, 1e-6);
+}
+
+TEST(StatsV8SelectivityTest, LikeInOrSameTableAndEdgeCases) {
+  Column ci("ci", ValueType::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc(
+      "s",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("s", ValueType::kVarChar), ci, Column("b", ValueType::kInt64),
+       Column("u", ValueType::kInt64)});
+  StreamingStatsCollector c(sc);
+  for (int64_t i = 0; i < 100; ++i) {
+    const std::string sv = (i == 0) ? "abc"
+                                    : (i < 50 ? "abc_" + std::to_string(i)
+                                              : "zzz_" + std::to_string(i));
+    const std::string civ = (i < 20) ? "ABC" : "other_" + std::to_string(i);
+    c.AddRow(Row(
+        {Value(i), Value(std::string(sv)),
+         Value(std::string(civ))
+             .WithCollation(static_cast<uint8_t>(Collation::kCaseInsensitive)),
+         Value(i), Value(i)}));
+  }
+  auto cols = c.FinishStats();
+  cols[4] = ColumnStats(ValueType::kInt64);  // unmeasured
+  TableStatistics ts(sc);
+  ts.Assign(100, cols, /*layout_generation=*/1, true);
+
+  EXPECT_GT(ts.EstimateSelectivity(
+                sc, And(Eq("s", Value("abc")),
+                        Cmp("s", BinaryOperation::kLike, Value("a%")))),
+            0.0);
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(
+                       sc, And(Eq("s", Value("abc")),
+                               Cmp("s", BinaryOperation::kLike, Value("z%")))),
+                   0.0);
+  EXPECT_GT(ts.EstimateSelectivity(
+                sc, And(Eq("ci", Value("ABC")),
+                        Cmp("ci", BinaryOperation::kLike, Value("a%")))),
+            0.0);
+
+  // 'abc%' LIKE s must NOT be flipped into s LIKE 'abc%'.
+  const double flipped_like = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(ConstantValueExp(Value("abc%")),
+                              BinaryOperation::kLike, ColumnValueExp("s")));
+  const double normal_like = ts.EstimateSelectivity(
+      sc, Cmp("s", BinaryOperation::kLike, Value("abc%")));
+  EXPECT_NE(flipped_like, normal_like);
+
+  // Suffix literal segment discounts selectivity below bare prefix.
+  const double suffix_like = ts.EstimateSelectivity(
+      sc, Cmp("s", BinaryOperation::kLike, Value("abc%def")));
+  EXPECT_LT(suffix_like, normal_like);
+
+  // OR with NULL branch and with unmeasured column.
+  EXPECT_DOUBLE_EQ(
+      ts.EstimateSelectivity(
+          sc, Or(Cmp("id", BinaryOperation::kLessThan, Value(int64_t{20})),
+                 Eq("id", Value()))),
+      ts.EstimateSelectivity(
+          sc, Cmp("id", BinaryOperation::kLessThan, Value(int64_t{20}))));
+  EXPECT_GT(ts.EstimateSelectivity(
+                sc, Or(Eq("u", Value(int64_t{1})), Eq("u", Value(int64_t{2})))),
+            0.0);
+
+  // IN deduplication (incl. und:ci) and NOT IN (..., NULL) == 0.
+  EXPECT_DOUBLE_EQ(
+      ts.EstimateSelectivity(
+          sc, InExpressionExp(ColumnValueExp("id"),
+                              {ConstantValueExp(Value(int64_t{1})),
+                               ConstantValueExp(Value(int64_t{1})),
+                               ConstantValueExp(Value(int64_t{1}))})),
+      ts.EstimateSelectivity(
+          sc, InExpressionExp(ColumnValueExp("id"),
+                              {ConstantValueExp(Value(int64_t{1}))})));
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(
+                       sc, InExpressionExp(ColumnValueExp("ci"),
+                                           {ConstantValueExp(Value("abc")),
+                                            ConstantValueExp(Value("ABC"))})),
+                   ts.EstimateSelectivity(
+                       sc, InExpressionExp(ColumnValueExp("ci"),
+                                           {ConstantValueExp(Value("abc"))})));
+  EXPECT_DOUBLE_EQ(
+      ts.EstimateSelectivity(
+          sc, UnaryExpressionExp(
+                  InExpressionExp(ColumnValueExp("id"),
+                                  {ConstantValueExp(Value(int64_t{1})),
+                                   ConstantValueExp(Value())}),
+                  UnaryOperation::kNot)),
+      0.0);
+
+  // Same-table col1 <op> col2.
+  EXPECT_GT(
+      ts.EstimateSelectivity(sc, BinaryExpressionExp(ColumnValueExp("id"),
+                                                     BinaryOperation::kEquals,
+                                                     ColumnValueExp("u"))),
+      0.0);
+  EXPECT_GT(ts.EstimateSelectivity(
+                sc, BinaryExpressionExp(ColumnValueExp("id"),
+                                        BinaryOperation::kNotEquals,
+                                        ColumnValueExp("b"))),
+            0.5);
+  EXPECT_GT(
+      ts.EstimateSelectivity(sc, BinaryExpressionExp(ColumnValueExp("id"),
+                                                     BinaryOperation::kLessThan,
+                                                     ColumnValueExp("b"))),
+      0.0);
+  EXPECT_GT(ts.EstimateSelectivity(
+                sc, BinaryExpressionExp(ColumnValueExp("id"),
+                                        BinaryOperation::kGreaterThan,
+                                        ColumnValueExp("b"))),
+            0.0);
+
+  // Empty histogram + non-empty MCV two-sided range > 0.
+  const ColumnStats mcv_only =
+      ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 10, {}, {}, {},
+                                {{Value(int64_t{50}), 20, false}}, 0.0);
+  EXPECT_GT(mcv_only.EstimateRange(Value(int64_t{10}), true, Value(int64_t{20}),
+                                   true),
+            0.0);
+
+  // OOR 1-row floor vs provable IS NULL AND IS NOT NULL contradiction.
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, Eq("id", Value(int64_t{9999}))),
+                   0.01);
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(
+                       sc, And(UnaryExpressionExp(ColumnValueExp("id"),
+                                                  UnaryOperation::kIsNull),
+                               UnaryExpressionExp(ColumnValueExp("id"),
+                                                  UnaryOperation::kIsNotNull))),
+                   0.0);
+
+  // Truncated highest_ prefix guard: 64*'a' + 'z' must not be treated as OOR
+  // when highest_ is truncated at 64*'a'.
+  const std::string p64(64, 'a');
+  const ColumnStats trunc_hi = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 100, 0, 10,
+      {{Value(std::string(p64)), Value(std::string(p64)), 100, 10, 10}},
+      {{Value(std::string(p64)), 10, true}},
+      {{Value(std::string(p64)), 10, true}}, {}, 0.0, 0.0, 0.0, 80.0, 0, false,
+      true, false, 10, nullptr, true);
+  EXPECT_GT(trunc_hi.EstimateEqual(Value(p64 + "z")), 0.0);
+
+  // AND PK shortcut: on a base table (layout_gen != 0) or with proven
+  // exact L_inf <= 1.0, PK equality absorbs other non-contradictory conjuncts
+  // (returning sel(id = 1) = 0.001 instead of 0.001 * 0.1 = 0.0001); on a
+  // post-join schema (layout_gen == 0, !NormsExactUpper()) it is disabled.
+  const Schema pk_sc("pk_t", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("k", ValueType::kInt64)});
+  const ColumnStats pk_col = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 1000, {}, {}, {}, {}, 0.0, 0.0, 0.0, 8.0, 0,
+      /*norms_exact_upper=*/false, /*is_measured=*/true);
+  const ColumnStats pk_proven = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 1000, {}, {}, {}, {}, 0.0, 31.6, 1.0, 8.0, 0,
+      /*norms_exact_upper=*/true, /*is_measured=*/true);
+  const ColumnStats k_col = ColumnStats::FromRawParts(
+      ValueType::kInt64, 1000, 0, 10, {}, {}, {}, {}, 0.0);
+  TableStatistics base_pk(pk_sc);
+  base_pk.Assign(1000, {pk_col, k_col}, /*layout_generation=*/1, true);
+  TableStatistics proven_pk(pk_sc);
+  proven_pk.Assign(1000, {pk_proven, k_col}, /*layout_generation=*/0, true);
+  TableStatistics join_pk(pk_sc);
+  join_pk.Assign(1000, {pk_col, k_col}, /*layout_generation=*/0, true);
+  const Expression pk_and =
+      And(Eq("id", Value(int64_t{1})), Eq("k", Value(int64_t{2})));
+  EXPECT_NEAR(base_pk.EstimateSelectivity(pk_sc, pk_and), 0.001, 1e-9);
+  EXPECT_NEAR(proven_pk.EstimateSelectivity(pk_sc, pk_and), 0.001, 1e-9);
+  EXPECT_NEAR(join_pk.EstimateSelectivity(pk_sc, pk_and), 0.0001, 1e-9);
+}
+
+TEST(StatsV8SelectivityTest, IsSafeForSampleEvalAndWilsonClamp) {
+  const Expression col = ColumnValueExp("s");
+  EXPECT_TRUE(CaseExpressionExp({{ConstantValueExp(Value(true)), col}}, col)
+                  ->IsSafeForSampleEval(16));
+  EXPECT_TRUE(CastExpressionExp(col, "STRING")->IsSafeForSampleEval(16));
+  EXPECT_TRUE(FunctionCallExp("LOWER", {col})->IsSafeForSampleEval(16));
+  EXPECT_TRUE(FunctionCallExp("ABS", {ConstantValueExp(Value(int64_t{-1}))})
+                  ->IsSafeForSampleEval(16));
+
+  for (const char* bad :
+       {"RAND", "ERROR", "REPEAT", "LPAD", "RPAD", "FORMAT", "GENERATE_ARRAY",
+        "__cast_vector", "__safe_cast_vector"}) {
+    EXPECT_FALSE(FunctionCallExp(bad, {col})->IsSafeForSampleEval(16)) << bad;
+  }
+
+  Expression deep = col;
+  for (int i = 0; i < 20; ++i) {
+    deep = FunctionCallExp("LOWER", {deep});
+  }
+  EXPECT_FALSE(deep->IsSafeForSampleEval(16));
+
+  // Wilson clamp on 2048-row sample (100k-row table).
+  const Schema sc(
+      "ws", {Column("s", ValueType::kVarChar), Column("a", ValueType::kInt64),
+             Column("b", ValueType::kInt64)});
+  TableStatistics ts(sc);
+  ts.Assign(100'000,
+            {ColumnStats::FromRawParts(ValueType::kVarChar, 100'000, 0, 1000,
+                                       {}, {}, {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0, 2, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0, 2, {}, {},
+                                       {}, {}, 0.0)},
+            1, true);
+  std::vector<Row> rows;
+  rows.reserve(2048);
+  for (int i = 0; i < 2048; ++i) {
+    const std::string sv = (i < 5) ? "xx_few_xx" : "common";
+    const int64_t v = i % 2;
+    rows.emplace_back(
+        std::vector<Value>{Value(std::string(sv)), Value(v), Value(v)});
+  }
+  ts.SetRowSampleForTesting(rows);
+
+  const double zero_hit = ts.EstimateSelectivity(
+      sc, Cmp("s", BinaryOperation::kLike, Value("%rare%")));
+  EXPECT_GT(zero_hit, 0.0);
+  EXPECT_LT(zero_hit, 0.003);
+
+  const double five_hit = ts.EstimateSelectivity(
+      sc, Cmp("s", BinaryOperation::kLike, Value("%few%")));
+  EXPECT_GE(five_hit, 5.0 / 2048.0 - 1e-9);
+  EXPECT_LT(five_hit, 0.01);
+
+  // Correlated AND (a=0 AND b=1 has 0/2048 hits vs 0.25 analytical).
+  const double corr_zero = ts.EstimateSelectivity(
+      sc, And(Eq("a", Value(int64_t{0})), Eq("b", Value(int64_t{1}))));
+  EXPECT_LT(corr_zero, 0.003);
+
+  // Truncated column skips sample eval and falls back to analytical LIKE prior.
+  ts.SetRowSampleForTesting(rows, {0x01});
+  const double trunc_like = ts.EstimateSelectivity(
+      sc, Cmp("s", BinaryOperation::kLike, Value("%rare%")));
+  EXPECT_GT(trunc_like, 0.01);
+}
+
+TEST(StatsV8PropagationTest, CowScaleSetNormsClipToRangeAndFilter) {
+  const Schema sc(
+      "p", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  StreamingStatsCollector c(sc);
+  for (int64_t i = 0; i < 1000; ++i) {
+    const std::string sv = (i < 200 ? "pre_" : "oth_") + std::to_string(i);
+    c.AddRow(Row({Value(i), Value(std::string(sv))}));
+  }
+  TableStatistics base(sc);
+  base.Assign(1000, c.FinishStats(), 1, true);
+
+  // CoW ScaleCardinality shares histogram storage and keeps sub-row DistScale.
+  const TableStatistics scaled = base.ScaleCardinality(4, /*is_subset=*/true);
+  EXPECT_EQ(&base.Column(0).Histogram(), &scaled.Column(0).Histogram());
+  EXPECT_DOUBLE_EQ(scaled.Column(0).DistScale(), 0.004);
+  EXPECT_NEAR(scaled.Column(0).EstimateEqual(Value(int64_t{500})), 0.004,
+              0.002);
+
+  // SetNorms & FromRawParts reject NaN/+Inf/-1 for norms_exact_upper_ and
+  // normalize -0.0 to +0.0.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  for (double bad : {nan, inf, -1.0}) {
+    ColumnStats cs(ValueType::kInt64);
+    cs.SetNorms(bad, 1.0, true);
+    EXPECT_FALSE(cs.NormsExactUpper());
+    EXPECT_DOUBLE_EQ(cs.DegreeL2Norm(), 0.0);
+    cs.SetNorms(1.0, bad, true);
+    EXPECT_FALSE(cs.NormsExactUpper());
+    const ColumnStats raw =
+        ColumnStats::FromRawParts(ValueType::kInt64, 10, 0, 10, {}, {}, {}, {},
+                                  0.0, bad, 1.0, 8.0, 0, true);
+    EXPECT_FALSE(raw.NormsExactUpper());
+  }
+  ColumnStats neg_zero(ValueType::kInt64);
+  neg_zero.SetNorms(-0.0, -0.0, true);
+  EXPECT_TRUE(neg_zero.NormsExactUpper());
+  EXPECT_FALSE(std::signbit(neg_zero.DegreeL2Norm()));
+
+  // ClipToRange: inverted, empty, NaN, and clipped-upper repeat_count=0.
+  ColumnStats span = ColumnStats::FromRawParts(
+      ValueType::kDouble, 100, 0, 21,
+      {{Value(nan), Value(nan), 5, 1, 5},
+       {Value(0.0), Value(20.0), 95, 20, 15}},
+      {{Value(nan), 5, false}, {Value(0.0), 1, false}},
+      {{Value(20.0), 15, false}}, {}, 1.0);
+  ColumnStats inv = span;
+  inv.ClipToRange(Value(10.0), true, Value(5.0), true);
+  EXPECT_TRUE(inv.Histogram().empty());
+  EXPECT_EQ(span.Histogram().size(), 2U);  // CoW preserved original.
+
+  ColumnStats empty_r = span;
+  empty_r.ClipToRange(Value(5.0), true, Value(5.0), false);
+  EXPECT_TRUE(empty_r.Histogram().empty());
+
+  ColumnStats nan_r = span;
+  nan_r.ClipToRange(Value(nan), true, std::nullopt, false);
+  EXPECT_TRUE(nan_r.Histogram().empty());
+
+  ColumnStats clipped = span;
+  clipped.ClipToRange(Value(0.0), true, Value(10.0), true);
+  ASSERT_EQ(clipped.Histogram().size(), 1U);
+  EXPECT_EQ(clipped.Histogram()[0].upper, Value(10.0));
+  EXPECT_EQ(clipped.Histogram()[0].repeat_count, 0U);
+  EXPECT_LT(clipped.Histogram()[0].count, 95U);
+
+  // Filter() clips domains, preserves BaseDomainNdv and exact L2/Linf, clears
+  // HLL on clipped column.
+  const double orig_l2 = base.Column(0).DegreeL2Norm();
+  const double orig_linf = base.Column(0).DegreeLinfNorm();
+  const TableStatistics f_range = base.Filter(
+      sc,
+      And(Cmp("k", BinaryOperation::kGreaterThanEquals, Value(int64_t{100})),
+          Cmp("k", BinaryOperation::kLessThan, Value(int64_t{200}))));
+  EXPECT_EQ(f_range.Column(0).BaseDomainNdv(), base.Column(0).BaseDomainNdv());
+  EXPECT_TRUE(f_range.Column(0).NormsExactUpper());
+  EXPECT_DOUBLE_EQ(f_range.Column(0).DegreeL2Norm(), orig_l2);
+  EXPECT_DOUBLE_EQ(f_range.Column(0).DegreeLinfNorm(), orig_linf);
+  EXPECT_EQ(f_range.Column(0).Hll(), nullptr);
+  EXPECT_DOUBLE_EQ(f_range.Column(0).EstimateEqual(Value(int64_t{900})), 0.0);
+
+  const TableStatistics f_eq = base.Filter(sc, Eq("k", Value(int64_t{42})));
+  EXPECT_DOUBLE_EQ(f_eq.Column(0).EstimateEqual(Value(int64_t{43})), 0.0);
+  EXPECT_EQ(f_eq.Column(0).Hll(), nullptr);
+
+  const TableStatistics f_neq = base.Filter(
+      sc, Cmp("k", BinaryOperation::kNotEquals, Value(int64_t{42})));
+  EXPECT_EQ(f_neq.Column(0).Hll(), nullptr);
+
+  const TableStatistics f_in =
+      base.Filter(sc, InExpressionExp(ColumnValueExp("k"),
+                                      {ConstantValueExp(Value(int64_t{10})),
+                                       ConstantValueExp(Value(int64_t{20}))}));
+  EXPECT_DOUBLE_EQ(f_in.Column(0).EstimateEqual(Value(int64_t{500})), 0.0);
+
+  const TableStatistics f_like =
+      base.Filter(sc, Cmp("s", BinaryOperation::kLike, Value("pre%")));
+  EXPECT_EQ(f_like.Column(1).Hll(), nullptr);
+  EXPECT_DOUBLE_EQ(f_like.Column(1).EstimateEqual(Value("oth_500")), 0.0);
+}
+
+TEST(StatsV8PropagationTest, EstimateJoinMatchesHllOverlap) {
+  // Sparse exact disjoint (50 even vs 50 odd, 100 <= 256).
+  std::vector<int64_t> se;
+  std::vector<int64_t> so;
+  for (int64_t i = 0; i < 50; ++i) {
+    se.push_back(i * 2);
+    so.push_back(i * 2 + 1);
+  }
+  EXPECT_DOUBLE_EQ(CollectInt64(se).EstimateJoinMatches(CollectInt64(so)), 0.0);
+
+  // Dense interleaved even vs odd (10k each): much lower than 10k containment.
+  std::vector<int64_t> de;
+  std::vector<int64_t> do_;
+  de.reserve(10'000);
+  do_.reserve(10'000);
+  for (int64_t i = 0; i < 10'000; ++i) {
+    de.push_back(i * 2);
+    do_.push_back(i * 2 + 1);
+  }
+  EXPECT_LT(CollectInt64(de).EstimateJoinMatches(CollectInt64(do_)), 1500.0);
+
+  // 50% range overlap (0..9999 vs 5000..14999): ~5000, not double-counted.
+  std::vector<int64_t> r1;
+  std::vector<int64_t> r2;
+  r1.reserve(10'000);
+  r2.reserve(10'000);
+  for (int64_t i = 0; i < 10'000; ++i) {
+    r1.push_back(i);
+    r2.push_back(i + 5000);
+  }
+  EXPECT_NEAR(CollectInt64(r1).EstimateJoinMatches(CollectInt64(r2)), 5000.0,
+              1000.0);
+
+  // PK-FK 100% containment (5k vs 5k x 2 = 10k matches).
+  std::vector<int64_t> pk;
+  std::vector<int64_t> fk;
+  for (int64_t i = 0; i < 5000; ++i) {
+    pk.push_back(i);
+    fk.push_back(i);
+    fk.push_back(i);
+  }
+  EXPECT_NEAR(CollectInt64(pk).EstimateJoinMatches(CollectInt64(fk)), 10'000.0,
+              1500.0);
+
+  // Tiny-vs-huge (10 vs 10k): 3*SE guard avoids collapsing to 0.
+  std::vector<int64_t> tiny;
+  for (int64_t i = 0; i < 10; ++i) {
+    tiny.push_back(i * 100);
+  }
+  EXPECT_GT(CollectInt64(tiny).EstimateJoinMatches(CollectInt64(r1)), 5.0);
+}
+
+TEST_F(TableStatisticsExtraTest,
+       TightGrantFailsCleanlyModerateSucceedsAndCancelAborts) {
+  const Schema sc("budget_t", {Column("a", ValueType::kInt64),
+                               Column("b", ValueType::kVarChar)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value(std::string(60, 'x'))}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const size_t query_used_before = ProcessMemoryBudget::Global().QueryUsed();
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, tight,
+        QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096, 0));
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "budget_t"));
+    TableStatistics stats(sc);
+    const Status st = stats.Update(ro.txn_, tbl, &tight);
+    EXPECT_EQ(st.GetCode(), StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(tight.UsedBytes(), 0U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), query_used_before);
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, moderate,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{2} << 20, size_t{2} << 20, 0));
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "budget_t"));
+    TableStatistics stats(sc);
+    ASSERT_SUCCESS(stats.Update(ro.txn_, tbl, &moderate));
+    EXPECT_EQ(stats.Rows(), 2000U);
+    EXPECT_EQ(moderate.UsedBytes(), 0U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), query_used_before);
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, tight,
+        QueryMemoryCoordinator::Global().AcquireGrant(4096, 4096, 0));
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &tight);
+    {
+      StreamingStatsCollector c(sc);
+      for (int64_t i = 0; i < 2000; ++i) {
+        c.AddRow(Row({Value(i), Value(std::string(60, 'y'))}));
+      }
+      EXPECT_TRUE(c.BudgetExceeded());
+    }
+    EXPECT_EQ(tight.UsedBytes(), 0U);
+  }
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), query_used_before);
+
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ro, "budget_t"));
+    ro.txn_.Cancel();
+    TableStatistics stats(sc);
+    const Status st = stats.Update(ro.txn_, tbl);
+    EXPECT_EQ(st.GetCode(), StatusCode::kQueryCanceled);
+  }
 }
 
 }  // namespace tinylamb

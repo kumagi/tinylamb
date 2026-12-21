@@ -27,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -66,10 +68,14 @@
 #include "query/sql_engine.hpp"
 #include "recovery/logger.hpp"
 #include "table/iterator.hpp"
+#include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
 #include "table/tlcs_import.hpp"
+#include "type/collation.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 
@@ -4481,6 +4487,521 @@ TEST_F(DatabaseExtraTest,
   ASSERT_NO_FATAL_FAILURE(mark_page_unknown(bad_second));
   ASSERT_NO_FATAL_FAILURE(expect_preserved_corrupt(
       "attach_bad_second", bad_second_tlcs, bad_second_expected));
+}
+
+namespace {
+
+constexpr page_id_t kTestStatisticsCatalogRoot = 2;
+
+std::string MakeStatsColSubkey(std::string_view table_name, uint16_t col) {
+  std::string key(table_name);
+  key.push_back('\0');
+  key.push_back('C');
+  key.push_back(static_cast<char>((col >> 8) & 0xFFU));
+  key.push_back(static_cast<char>(col & 0xFFU));
+  return key;
+}
+
+std::string MakeStatsFdSubkey(std::string_view table_name) {
+  std::string key(table_name);
+  key.push_back('\0');
+  key.push_back('F');
+  return key;
+}
+
+std::string MakeStatsSampleSubkey(std::string_view table_name, uint16_t idx) {
+  std::string key(table_name);
+  key.push_back('\0');
+  key.push_back('S');
+  key.push_back(static_cast<char>((idx >> 8) & 0xFFU));
+  key.push_back(static_cast<char>(idx & 0xFFU));
+  return key;
+}
+
+std::vector<std::string> ListStatsSubkeys(Transaction& txn,
+                                          std::string_view table_name) {
+  BPlusTree tree(kTestStatisticsCatalogRoot);
+  std::string lo(table_name);
+  lo.push_back('\0');
+  std::string hi(table_name);
+  hi.push_back('\1');
+  std::vector<std::string> out;
+  for (BPlusTreeIterator it = tree.Begin(txn, lo, hi, /*ascending=*/true);
+       it.IsValid(); ++it) {
+    const std::string key(it.Key());
+    if (!key.starts_with(lo)) {
+      break;
+    }
+    out.push_back(key);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(DatabaseExtraTest, StatsV8HeapRoundTripAndSubkeyLifecycle) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "stats_v8_heap_" + RandomString();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+
+  TableStatistics rich_before(Schema("", {}));
+  TableStatistics empty_measured_before(Schema("", {}));
+  TableStatistics wide_before(Schema("", {}));
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    Column ci_col("ci", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column vec_col("vec", ValueType::kBytes);
+    vec_col.SetVectorDimension(2);
+    Schema rich_sc(
+        "rich",
+        {Column("id", ValueType::kInt64), Column("grp", ValueType::kInt64),
+         Column("dep", ValueType::kInt64), Column("d", ValueType::kDouble),
+         ci_col, Column("arr", ValueType::kArray),
+         Column("st", ValueType::kStruct), vec_col});
+    Schema empty_sc("empty_m", {Column("k", ValueType::kInt64)});
+    Schema unanalyzed_sc("unanalyzed", {Column("k", ValueType::kInt64)});
+    Schema sibling_sc("rich_x", {Column("k", ValueType::kInt64)});
+
+    // Wide table: col 0 is 140B (>128B, marked truncated and elided to NULL in
+    // row_sample_), cols 1..19 are 120B (kept intact), producing >2 KiB/row and
+    // multiple 256 KiB TLSTSMP8 chunks across 150 rows.
+    std::vector<Column> wide_cols;
+    wide_cols.reserve(20);
+    for (int c = 0; c < 20; ++c) {
+      wide_cols.emplace_back("w" + std::to_string(c), ValueType::kVarChar);
+    }
+    Schema wide_sc("wide", std::move(wide_cols));
+
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, rich, db->CreateTable(ctx, rich_sc));
+      for (int64_t i = 0; i < 200; ++i) {
+        const double dv = (i == 0)   ? nan
+                          : (i == 1) ? -0.0
+                          : (i == 2) ? 0.0
+                                     : static_cast<double>(i);
+        const std::string ci_val =
+            (i % 2 == 0 ? "Alpha-" : "alpha-") + std::to_string(i % 10);
+        std::string vec_payload;
+        ASSERT_SUCCESS(EncodeVectorPayload(
+            std::vector<float>{static_cast<float>(i + 1), 1.0F}, &vec_payload));
+        const Value arr = Value::Array({Value(i), Value(i + 1)}, "INT64");
+        const Value st = Value::Struct({{"x", Value(i % 5)}});
+        ASSERT_SUCCESS(
+            rich.Insert(ctx.txn_,
+                        Row({Value(i), Value(i % 20), Value((i % 20) / 2),
+                             Value(dv),
+                             Value(std::string(ci_val))
+                                 .WithCollation(static_cast<uint8_t>(
+                                     Collation::kCaseInsensitive)),
+                             arr, st, Value::VectorFromPayload(vec_payload)}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(db->CreateTable(ctx, empty_sc).GetStatus());
+      ASSERT_SUCCESS(db->CreateTable(ctx, unanalyzed_sc).GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, sib, db->CreateTable(ctx, sibling_sc));
+      ASSERT_SUCCESS(
+          sib.Insert(ctx.txn_, Row({Value(int64_t{7})})).GetStatus());
+
+      ASSIGN_OR_ASSERT_FAIL(Table, wide, db->CreateTable(ctx, wide_sc));
+      for (int r = 0; r < 150; ++r) {
+        std::vector<Value> cells;
+        cells.reserve(20);
+        for (int c = 0; c < 20; ++c) {
+          const size_t len = (c == 0) ? 140U : 120U;
+          cells.emplace_back(
+              std::string(len, static_cast<char>('a' + ((r + c) % 26))));
+        }
+        ASSERT_SUCCESS(
+            wide.Insert(ctx.txn_, Row(std::move(cells))).GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rich"));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "empty_m"));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "rich_x"));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "wide"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, r, db->GetStatistics(ro, "rich"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, e,
+                            db->GetStatistics(ro, "empty_m"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, w, db->GetStatistics(ro, "wide"));
+      rich_before = std::move(r);
+      empty_measured_before = std::move(e);
+      wide_before = std::move(w);
+
+      // Verify wide row_sample_ actually spanned multiple TLSTSMP8 chunks.
+      const auto wide_keys = ListStatsSubkeys(ro.txn_, "wide");
+      size_t sample_chunk_keys = 0;
+      for (const std::string& k : wide_keys) {
+        if (k.size() == 8 && k[4] == '\0' && k[5] == 'S') {
+          ++sample_chunk_keys;
+        }
+      }
+      EXPECT_GE(sample_chunk_keys, 2U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  ASSERT_TRUE(rich_before.IsMeasured());
+  ASSERT_TRUE(rich_before.Column(0).IsNonDecreasing());
+  ASSERT_TRUE(rich_before.Column(0).NormsExactUpper());
+  ASSERT_NE(rich_before.Column(0).Hll(), nullptr);
+  ASSERT_EQ(rich_before.Column(7).Hll(), nullptr);
+  ASSERT_TRUE(rich_before.Column(7).VectorStats().has_value());
+  ASSERT_NE(rich_before.RowSample(), nullptr);
+  ASSERT_NE(rich_before.FunctionalDeps(), nullptr);
+  ASSERT_FALSE(rich_before.FunctionalDeps()->empty());
+  ASSERT_TRUE(wide_before.IsRowSampleColumnTruncated(0));
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+  {
+    TransactionContext ro = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, rich_after,
+                          reopened->GetStatistics(ro, "rich"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, empty_after,
+                          reopened->GetStatistics(ro, "empty_m"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, unanalyzed_after,
+                          reopened->GetStatistics(ro, "unanalyzed"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, wide_after,
+                          reopened->GetStatistics(ro, "wide"));
+
+    EXPECT_EQ(rich_after, rich_before);
+    EXPECT_EQ(empty_after, empty_measured_before);
+    EXPECT_TRUE(empty_after.IsMeasured());
+    EXPECT_EQ(empty_after.Rows(), 0U);
+    EXPECT_TRUE(empty_after.Column(0).IsNonDecreasing());
+    EXPECT_FALSE(unanalyzed_after.IsMeasured());
+    EXPECT_FALSE(unanalyzed_after.Column(0).IsMeasured());
+    EXPECT_FALSE(unanalyzed_after.Column(0).IsNonDecreasing());
+    EXPECT_EQ(wide_after, wide_before);
+    EXPECT_TRUE(wide_after.IsRowSampleColumnTruncated(0));
+    EXPECT_FALSE(wide_after.IsRowSampleColumnTruncated(1));
+    ASSERT_NE(wide_after.RowSample(), nullptr);
+    EXPECT_TRUE(wide_after.RowSample()->front()[0].IsNull());
+    EXPECT_EQ(wide_after.RowSample()->front()[1].value.varchar_value.size(),
+              120U);
+
+    // Shared stats LRU shares immutable sample/HLL payloads across calls.
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, rich_again,
+                          reopened->GetStatistics(ro, "RICH"));
+    EXPECT_EQ(rich_after.RowSampleDataPtr().get(),
+              rich_again.RowSampleDataPtr().get());
+    EXPECT_EQ(rich_after.Column(0).HllPtr().get(),
+              rich_again.Column(0).HllPtr().get());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Shrinking sample chunks and dropping FDs deletes stale F/S* subkeys.
+  {
+    TransactionContext ctx = reopened->BeginContext();
+    std::vector<ColumnStats> shrunk_cols;
+    for (size_t i = 0; i < wide_before.Columns(); ++i) {
+      shrunk_cols.push_back(wide_before.Column(i));
+    }
+    TableStatistics shrunk(Schema("", {}));
+    shrunk.Assign(wide_before.Rows(), std::move(shrunk_cols), 0, true, nullptr,
+                  nullptr);
+    ASSERT_SUCCESS(reopened->UpdateStatistics(ctx, "wide", shrunk));
+    const auto wide_keys = ListStatsSubkeys(ctx.txn_, "wide");
+    EXPECT_EQ(wide_keys.size(), 20U);
+
+    // Rename & drop must clean up `rich` subkeys without touching `rich_x`.
+    ASSERT_SUCCESS(reopened->RenameTable(ctx, "rich", "rich_renamed"));
+    EXPECT_TRUE(ListStatsSubkeys(ctx.txn_, "rich").empty());
+    EXPECT_FALSE(ListStatsSubkeys(ctx.txn_, "rich_renamed").empty());
+    ASSERT_SUCCESS(reopened->DropTable(ctx, "rich_renamed"));
+    EXPECT_TRUE(ListStatsSubkeys(ctx.txn_, "rich_renamed").empty());
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, sib_stats,
+                          reopened->GetStatistics(ctx, "rich_x"));
+    EXPECT_EQ(sib_stats.Rows(), 1U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
+TEST_F(DatabaseExtraTest, StatsV8TlcsRoundTripPreservesBundle) {
+  const std::string path = "stats_v8_tlcs_" + RandomString();
+  TableStatistics before(Schema("", {}));
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    Schema sc(
+        "tlcs_s",
+        {Column("id", ValueType::kInt64), Column("grp", ValueType::kInt64),
+         Column("dep", ValueType::kInt64), Column("tag", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 300; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_,
+                       Row({Value(i), Value(i % 25), Value((i % 25) % 5),
+                            Value("tag-" + std::to_string(i % 10))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "tlcs_s", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "tlcs_s"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "tlcs_s"));
+      before = std::move(st);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  ASSERT_TRUE(before.IsMeasured());
+  ASSERT_TRUE(before.Column(0).IsNonDecreasing());
+  ASSERT_TRUE(before.Column(0).NormsExactUpper());
+  ASSERT_NE(before.Column(0).Hll(), nullptr);
+  ASSERT_NE(before.RowSample(), nullptr);
+  ASSERT_EQ(before.RowSample()->size(), 300U);
+  ASSERT_NE(before.FunctionalDeps(), nullptr);
+  ASSERT_FALSE(before.FunctionalDeps()->empty());
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+  TransactionContext ro = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                        reopened->GetStatistics(ro, "tlcs_s"));
+  EXPECT_EQ(after, before);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest, StatsV8CatalogFailsClosedOnLegacyAndCorruptSubkeys) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  auto make_analyzed = [&](const std::string& name) {
+    TransactionContext ctx = db_->BeginContext();
+    Schema sc(name,
+              {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 160; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i % 20), Value((i % 20) / 2)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  };
+  auto expect_corrupt = [&](const std::string& name) {
+    db_->BumpSchemaEpoch();
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    const auto res = db_->GetStatistics(ro, name);
+    EXPECT_FALSE(res.HasValue()) << name;
+    EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kCorrupt) << name;
+    ASSERT_SUCCESS(ro.PreCommit());
+  };
+
+  BPlusTree stats_tree(kTestStatisticsCatalogRoot);
+
+  // 1. Legacy TLSTMET7 metadata.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_met7"));
+  {
+    std::string payload;
+    Encoder enc(payload);
+    enc << uint64_t{0x544C53544D455437ULL} << uint64_t{2} << uint64_t{160};
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(stats_tree.Update(ctx.txn_, "corrupt_met7", payload));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_met7"));
+
+  // 2. Legacy monolithic TLSTATS v7 metadata.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_v7"));
+  {
+    std::string payload;
+    Encoder enc(payload);
+    enc << uint64_t{0x544C535441545302ULL} << uint64_t{7} << uint64_t{160};
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(stats_tree.Update(ctx.txn_, "corrupt_v7", payload));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_v7"));
+
+  // 3. Missing column subkey C\0\0.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_no_col"));
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        stats_tree.Delete(ctx.txn_, MakeStatsColSubkey("corrupt_no_col", 0)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_no_col"));
+
+  // 4. Missing FD subkey F.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_no_fd"));
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(
+        stats_tree.Delete(ctx.txn_, MakeStatsFdSubkey("corrupt_no_fd")));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_no_fd"));
+
+  // 5. Missing row-sample chunk subkey S\0\0.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_no_smp"));
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(stats_tree.Delete(
+        ctx.txn_, MakeStatsSampleSubkey("corrupt_no_smp", 0)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_no_smp"));
+
+  // 6. Unexpected subkey tag X.
+  ASSERT_NO_FATAL_FAILURE(make_analyzed("corrupt_extra"));
+  {
+    std::string bad_key = "corrupt_extra";
+    bad_key.push_back('\0');
+    bad_key.push_back('X');
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(stats_tree.Insert(ctx.txn_, bad_key, "junk"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_corrupt("corrupt_extra"));
+}
+
+TEST_F(DatabaseExtraTest,
+       AutoAnalyzeSoftPublishesUnderConcurrentDmlAndClearsLayoutProofs) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  {
+    TransactionContext ctx = db_->BeginContext();
+    Schema sc("aa_dml", {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db_->RecordTableDmlCommitted("aa_dml", 300);
+
+  std::atomic<bool> armed{true};
+  const UnwindGuard cleanup_hook(
+      [db = db_.get()] { db->SetBeforeAutoAnalyzePublishHookForTest({}); });
+  db_->SetBeforeAutoAnalyzePublishHookForTest([&] {
+    if (!armed.exchange(false, std::memory_order_acq_rel)) {
+      return;
+    }
+    TransactionContext dml = db_->BeginContext();
+    auto tbl_or = db_->GetTable(dml, "aa_dml");
+    ASSERT_SUCCESS(tbl_or.GetStatus());
+    Table tbl = tbl_or.MoveValue();
+    for (int64_t i = 0; i < 5; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(dml.txn_, Row({Value(-1 - i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(dml.PreCommit());
+    db_->RecordTableDmlCommitted("aa_dml", 5);
+  });
+
+  const Status st = db_->RunAutoAnalyzeTable("aa_dml");
+
+  ASSERT_SUCCESS(st);
+  EXPECT_EQ(db_->TablePendingMutations("aa_dml"), 5U);
+  TransactionContext ro = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, stats,
+                        db_->GetStatistics(ro, "aa_dml"));
+  EXPECT_TRUE(stats.IsMeasured());
+  EXPECT_EQ(stats.Rows(), 20U);
+  EXPECT_EQ(stats.LayoutGeneration(), 0U);
+  EXPECT_FALSE(stats.Column(0).IsNonDecreasing());
+  EXPECT_FALSE(stats.Column(0).NormsExactUpper());
+  EXPECT_EQ(stats.ModificationCount(), 5U);
+  ASSERT_SUCCESS(ro.PreCommit());
+}
+
+TEST_F(DatabaseExtraTest,
+       MaybeTriggerAutoAnalyzeIfIdleRefreshesAgeStaleDirtyTable) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "aa_idle_age_" + RandomString();
+  const int64_t wall_now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    TransactionContext ctx = db->BeginContext();
+    Schema sc("aged", {Column("k", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).GetStatus());
+    TableStatistics ts(sc);
+    ASSERT_SUCCESS(ts.Update(ctx.txn_, tbl));
+    ts.SetAnalyzedAtMs(wall_now_ms - 120000);
+    ts.SetModificationCount(0);
+    ASSERT_SUCCESS(db->UpdateStatistics(ctx, "aged", ts));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+  ASSERT_FALSE(reopened->HasPendingAutoAnalyze());
+  reopened->RecordTableDmlCommitted("aged", 1);
+  ASSERT_FALSE(reopened->HasPendingAutoAnalyze());
+  ASSERT_TRUE(reopened->TableNeedsAutoAnalyze("aged"));
+
+  const size_t refreshed = reopened->MaybeTriggerAutoAnalyzeIfIdle(1);
+
+  EXPECT_EQ(refreshed, 1U);
+  EXPECT_FALSE(reopened->TableNeedsAutoAnalyze("aged"));
+  EXPECT_EQ(reopened->TablePendingMutations("aged"), 0U);
+}
+
+TEST_F(DatabaseExtraTest,
+       WriteCheckpointFlushesPendingStatsModificationCountWithoutEpochBump) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "aa_mod_flush_" + RandomString();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      Schema sc("mods_t", {Column("k", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+      }
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "mods_t"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    const uint64_t epoch_before = db->SchemaEpoch();
+    db->RecordTableDmlCommitted("mods_t", 17);
+    ASSERT_FALSE(db->TableNeedsAutoAnalyze("mods_t"));
+
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    EXPECT_EQ(db->SchemaEpoch(), epoch_before);
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(path));
+  const UnwindGuard cleanup([&] { reopened->DeleteAll(); });
+  EXPECT_EQ(reopened->TablePendingMutations("mods_t"), 17U);
+  TransactionContext ro = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                        reopened->GetStatistics(ro, "mods_t"));
+  EXPECT_EQ(st.ModificationCount(), 17U);
+  ASSERT_SUCCESS(ro.PreCommit());
 }
 
 }  // namespace tinylamb
