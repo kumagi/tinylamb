@@ -61,6 +61,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
@@ -70,6 +71,9 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/projection_plan.hpp"
+#include "plan/selection_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
@@ -2253,6 +2257,123 @@ TEST(PipelineLoweringR7dTest,
     EXPECT_GT(r[0].value.int_value, 5);
     EXPECT_EQ(r[1].value.int_value, 5);
   }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST(ProjectOpTileCallTest,
+     ResidualBuiltinsExecuteWithSelectionNullsAndInactiveErrorSuppression) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("s", ValueType::kVarChar),
+            Column("d", ValueType::kDate), Column("origin", ValueType::kDate),
+            Column("a", ValueType::kArray)});
+  const std::vector<Row> rows{
+      Row({Value(int64_t{10}), Value("{\"k\":1}"), Value::DateFromDays(20'000),
+           Value::DateFromDays(19'999),
+           Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64")}),
+      Row({Value(int64_t{-1}), Value("boom"), Value::DateFromDays(20'001),
+           Value::DateFromDays(19'999), Value::Array({}, "INT64")}),
+      Row({Value(int64_t{20}), Value(), Value(), Value::DateFromDays(19'999),
+           Value()}),
+  };
+  const auto x = ColumnValueExp("x");
+  const auto s = ColumnValueExp("s");
+  const auto d = ColumnValueExp("d");
+  const auto origin = ColumnValueExp("origin");
+  const auto a = ColumnValueExp("a");
+  const std::vector<NamedExpression> exprs{
+      {"d_add",
+       FunctionCallExp("date_add",
+                       {d, std::make_shared<IntervalExpression>(3, "day")})},
+      {"d_bucket",
+       FunctionCallExp(
+           "date_bucket",
+           {d, std::make_shared<IntervalExpression>(7, "day"), origin})},
+      {"wk_mon", FunctionCallExp("extract_week(monday)", {d})},
+      {"pj", FunctionCallExp("parse_json", {s})},
+      {"alen", FunctionCallExp("array_length", {a})},
+      {"sha", FunctionCallExp("sha256", {s})},
+      {"u64", FunctionCallExp("bit_cast_to_uint64", {x})},
+      {"err_inactive", FunctionCallExp("error", {s})},
+      {"x_plus_1", BinaryExpressionExp(x, BinaryOperation::kAdd,
+                                       ConstantValueExp(Value(int64_t{1})))},
+  };
+  const TableStatistics stats(schema);
+  auto vals = std::make_shared<ValuesPlan>(schema, rows);
+  auto sel = std::make_shared<SelectionPlan>(
+      vals,
+      BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0}))),
+      stats);
+  auto name = "tilecall_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  auto reader = db->BeginReadOnlyContext();
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  // Test non-error residual builtins + mixed arithmetic + selection mask.
+  std::vector<NamedExpression> ok_exprs(exprs.begin(), exprs.end());
+  ok_exprs.erase(ok_exprs.begin() + 7);
+  auto ok_proj = std::make_shared<ProjectionPlan>(sel, ok_exprs);
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(ok_proj, reader, opts));
+  std::ostringstream explain;
+  ASSERT_FALSE(graph.stages.empty());
+  for (const auto& op : graph.stages.back().operators) {
+    op->DumpExplain(explain, 0);
+  }
+  EXPECT_NE(explain.str().find("lamb_tile_calls=7"), std::string::npos)
+      << explain.str();
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(ok_proj, reader, {}));
+  std::vector<Row> actual;
+  Row row;
+  while (exec->Next(&row, nullptr)) {
+    actual.push_back(row);
+    row = Row();
+  }
+  ASSERT_SUCCESS(exec->GetStatus());
+  ASSERT_EQ(actual.size(), 2U);
+  for (size_t ri = 0; ri < 2; ++ri) {
+    const Row& src = rows[ri == 0 ? 0 : 2];
+    for (size_t ci = 0; ci < ok_exprs.size(); ++ci) {
+      ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                            ok_exprs[ci].expression->TryEvaluate(src, schema));
+      EXPECT_EQ(actual[ri][ci], expected) << "row=" << ri << " col=" << ci;
+    }
+  }
+
+  // Row 1 ("boom") is filtered out by x > 0 so row 0's error fires first.
+  std::vector<NamedExpression> err_exprs{{"ev", FunctionCallExp("error", {s})}};
+  auto err_proj = std::make_shared<ProjectionPlan>(sel, err_exprs);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, err_ok_exec,
+      PipelineLowering::LowerToExecutor(err_proj, reader, {}));
+  std::vector<Row> err_rows;
+  while (err_ok_exec->Next(&row, nullptr)) {
+    err_rows.push_back(row);
+    row = Row();
+  }
+  EXPECT_NE(err_ok_exec->GetStatus(), Status::kSuccess);
+  EXPECT_NE(err_ok_exec->GetStatus().GetMessage().find("{\"k\":1}"),
+            std::string::npos)
+      << err_ok_exec->GetStatus().GetMessage();
+  // When all rows (including "boom") are filtered out, ERROR() never fires.
+  auto empty_sel = std::make_shared<SelectionPlan>(
+      vals,
+      BinaryExpressionExp(x, BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{999}))),
+      stats);
+  auto empty_err_proj = std::make_shared<ProjectionPlan>(empty_sel, err_exprs);
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, empty_exec,
+      PipelineLowering::LowerToExecutor(empty_err_proj, reader, {}));
+  std::vector<Row> empty_rows;
+  while (empty_exec->Next(&row, nullptr)) {
+    empty_rows.push_back(row);
+    row = Row();
+  }
+  ASSERT_SUCCESS(empty_exec->GetStatus());
+  EXPECT_TRUE(empty_rows.empty());
   ASSERT_SUCCESS(reader.Abort());
 }
 

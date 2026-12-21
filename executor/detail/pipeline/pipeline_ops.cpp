@@ -34,6 +34,7 @@
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/stage_opt.hpp"
+#include "expression/tile_builtin.hpp"
 #include "expression/unary_expression.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
@@ -6931,6 +6932,24 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           ++compiled->bound_count;
           continue;
         }
+        if (stage && !stage->tile_calls.empty()) {
+          size_t tc_idx = stage->tile_calls.size();
+          for (size_t t = 0; t < stage->tile_calls.size(); ++t) {
+            if (stage->tile_calls[t].output == i) {
+              tc_idx = t;
+              break;
+            }
+          }
+          if (tc_idx < stage->tile_calls.size()) {
+            const auto matched_tc =
+                LambProjectionStage::MatchTileCall(i, expr, input_schema_);
+            if (matched_tc && *matched_tc == stage->tile_calls[tc_idx]) {
+              compiled->tile_stage = stage;
+              outputs.emplace_back(SharedCompiledProject::TileCall{tc_idx});
+              continue;
+            }
+          }
+        }
         auto* bc = std::get_if<BatchExpression::Bytecode>(&binding);
         if (!bc) {
           outputs.clear();
@@ -7037,6 +7056,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
           std::make_shared<Projection>(expressions_, input_schema_, nullptr);
       if (!compiled->explain_projection->CseUseCounts().empty()) {
         compiled->outputs.clear();
+        compiled->tile_stage.reset();
         compiled->bound_count = 0;
         compiled->wide = false;
         compiled->fused_stage = false;
@@ -7212,6 +7232,128 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
       cols.push_back(std::move(result.Value()));
       continue;
     }
+    if (const auto* tc_ref =
+            std::get_if<SharedCompiledProject::TileCall>(&binding)) {
+      const size_t n = input.Size();
+      if (n > std::numeric_limits<uint32_t>::max()) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "tile call batch exceeds uint32_t");
+      }
+      if (!compiled_->tile_stage ||
+          tc_ref->index >= compiled_->tile_stage->tile_calls.size() ||
+          !expressions_[i].expression ||
+          expressions_[i].expression->Type() != TypeTag::kFunctionCallExp) {
+        return StatusError(StatusCode::kCorrupt,
+                           "invalid compiled tile call descriptor");
+      }
+      const LambTileCall& tc = compiled_->tile_stage->tile_calls[tc_ref->index];
+      const auto& expr_args =
+          expressions_[i].expression->AsFunctionCallExpression().Args();
+      TileBuiltinSpec spec{};
+      if (!tc.function_name.empty()) {
+        spec.function_name = tc.function_name.c_str();
+      }
+      if (!tc.interval_unit.empty()) {
+        spec.interval_unit = tc.interval_unit.c_str();
+        if (tc.has_interval_raw_amount) {
+          spec.interval_raw_amount = tc.interval_raw_amount.c_str();
+        } else if (tc.const_interval) {
+          spec.interval_amount = tc.interval_amount;
+          spec.flags = kTileSpecConstInterval;
+        }
+      }
+      std::vector<std::vector<Value>> col_bufs;
+      std::vector<Value> const_bufs;
+      std::vector<TileColView> args;
+      col_bufs.reserve(expr_args.size());
+      const_bufs.reserve(expr_args.size());
+      args.reserve(tc.arity);
+      for (size_t a = 0; a < expr_args.size(); ++a) {
+        if (tc.const_interval && a == 1) {
+          continue;
+        }
+        const Expression& arg = expr_args[a];
+        if (arg->Type() == TypeTag::kConstantValue) {
+          Value v = arg->AsConstantValue().GetValue();
+          if (v.IsNull()) {
+            args.push_back(TileColView{.encoding = TileColEncoding::kNull,
+                                       .flags = kTileColFlagConstant});
+          } else {
+            const_bufs.push_back(std::move(v));
+            const Value& cv = const_bufs.back();
+            args.push_back(TileColView{.data = &cv,
+                                       .null_bitmap = nullptr,
+                                       .type = cv.type,
+                                       .encoding = TileColEncoding::kValue,
+                                       .flags = kTileColFlagConstant});
+          }
+          continue;
+        }
+        const int slot =
+            input_schema_.Offset(arg->AsColumnValue().GetColumnName());
+        if (slot < 0 || static_cast<size_t>(slot) >= input.ColumnCount()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "tile call input column not found");
+        }
+        const ColumnVector& src = input.ColumnAt(static_cast<size_t>(slot));
+        auto& buf = col_bufs.emplace_back();
+        buf.reserve(n);
+        for (size_t r = 0; r < n; ++r) {
+          buf.push_back(src.ValueAt(input.MapRowIndex(r)));
+        }
+        args.push_back(TileColView{.data = buf.data(),
+                                   .null_bitmap = nullptr,
+                                   .type = src.Type(),
+                                   .encoding = TileColEncoding::kValue});
+      }
+      if (args.size() != tc.arity) {
+        return StatusError(StatusCode::kCorrupt,
+                           "tile call argument count mismatch");
+      }
+      const auto count = static_cast<uint32_t>(n);
+      const size_t words = (static_cast<size_t>(count) + 63U) / 64U;
+      std::vector<Value> out_vals(count);
+      std::vector<uint64_t> out_null(words, 0);
+      std::vector<uint64_t> err_mask(words, 0);
+      TileColOut out_desc{.data = out_vals.data(),
+                          .null_bitmap = out_null.data(),
+                          .type = ValueType::kNull,
+                          .encoding = TileColEncoding::kValue};
+      LambStageArena arena;
+      Status first_err = Status::kSuccess;
+      const uint32_t rc = TinylambCallBuiltinTileWithSpec(
+          tc.id, &spec, args.data(), tc.arity, /*active_mask=*/nullptr, count,
+          &out_desc, err_mask.data(), &arena, ActiveThreadEvaluationContext(),
+          &first_err);
+      if (rc != kTileBuiltinOk) {
+        return Status(TileResultToStatusCode(rc));
+      }
+      for (const uint64_t w : err_mask) {
+        if (w != 0) {
+          return first_err.ok() ? Status(StatusCode::kRuntimeError) : first_err;
+        }
+      }
+      ValueType out_type = ValueType::kNull;
+      bool heterogeneous = false;
+      for (const Value& v : out_vals) {
+        if (v.IsNull()) continue;
+        if (out_type == ValueType::kNull) {
+          out_type = v.type;
+        } else if (out_type != v.type) {
+          heterogeneous = true;
+          break;
+        }
+      }
+      ColumnVector out_col(out_type, count);
+      if (heterogeneous) {
+        out_col.SetAllowHeterogeneous(true);
+      }
+      for (Value& v : out_vals) {
+        out_col.Append(std::move(v));
+      }
+      cols.push_back(std::move(out_col));
+      continue;
+    }
     // Process and ProcessOwned already checked the entire input layout.
     const auto& fallback = std::get<BatchExpression::Bytecode>(binding);
     ASSIGN_OR_RETURN(ColumnVector, col,
@@ -7292,6 +7434,11 @@ void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "lamb_masked_call_batches="
         << compiled_->masked_batches.load(std::memory_order_relaxed) << "\n";
+  if (compiled_ && compiled_->tile_stage &&
+      !compiled_->tile_stage->tile_calls.empty())
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "lamb_tile_calls=" << compiled_->tile_stage->tile_calls.size()
+        << "\n";
   if (compiled_ != nullptr && compiled_->explain_projection != nullptr) {
     compiled_->explain_projection->DumpHeader(out, indent,
                                               /*leading_indent=*/true);

@@ -748,10 +748,15 @@ class ProjectOp final : public PipelineOperator {
     struct Root {
       uint32_t id;
     };
+    struct TileCall {
+      size_t index;
+    };
     std::optional<LambProjectionStage::Bound> dag;
+    std::shared_ptr<const LambProjectionStage> tile_stage;
     StageProgram stage_program;
-    using Output = std::variant<size_t, Root, LambProjectionStage::Bound,
-                                BatchExpression::Bytecode>;
+    using Output =
+        std::variant<size_t, Root, TileCall, LambProjectionStage::Bound,
+                     BatchExpression::Bytecode>;
     std::vector<Output> outputs;
     size_t bound_count{};
     bool wide{};
