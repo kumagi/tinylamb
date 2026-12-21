@@ -20,7 +20,6 @@
 
 namespace tinylamb {
 
-class BytecodeProgram;
 class ColumnVector;
 class EvaluationContext;
 class LambStageArena;

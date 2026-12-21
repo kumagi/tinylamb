@@ -104,7 +104,7 @@ after clearing null-supplying columns via `Column::Projected`.
 - `data_chunk.{hpp,cpp}`, `selection_vector.{hpp,cpp}`, `zone_map.{hpp,cpp}` —
   batch chunk representation, validity/selection masks, and block zone maps
   (moved from `executor/` into `expression/` / `tinylamb_expression` in
-  Wave 10 so `BytecodeColumnView`/`BytecodeColumnSink`, `table/`, and `plan/`
+  Wave 10 so `table/` and `plan/`
   depend downward cleanly with zero allowlisted edges).
 
 ## Rules for new operators

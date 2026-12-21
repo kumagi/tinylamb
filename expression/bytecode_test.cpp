@@ -187,27 +187,6 @@ TEST(BytecodeTest, AuditBatchProjectionPreservesUnsignedValuesAfterNull) {
   EXPECT_TRUE(output.Value().ValueAt(0).IsNull());
   EXPECT_TRUE(output.Value().ValueAt(1).IsUnsigned());
   EXPECT_EQ(output.Value().ValueAt(1), Value(-1).WithUnsigned());
-
-  // The columnar fast path must decline unsigned operands (P668): FastSlot
-  // cannot carry the unsigned tag, so a regression that starts taking the
-  // fast path here would silently hand back signed INT64 bits. Mirror the
-  // batch above with a non-uniform column view (NULL followed by the
-  // unsigned value) and pin that it reports kUnsupported with an untouched
-  // sink instead of producing a lossy result.
-  const std::vector<Value> values{Value(), Value(-1).WithUnsigned()};
-  const BytecodeColumnView view{.type = ValueType::kInt64,
-                                .is_unsigned = true,
-                                .is_uniform = false,
-                                .fallback = values.data()};
-  const std::vector<BytecodeColumnView> cols{view};
-  std::vector<int64_t> ints;
-  BytecodeColumnSink sink;
-  sink.ints = &ints;
-  Status error;
-  EXPECT_EQ(program->TryEvaluateColumnarBatch(cols, nullptr, values.size(),
-                                              &sink, &error),
-            BytecodeProgram::FastEval::kUnsupported);
-  EXPECT_TRUE(ints.empty());
 }
 
 // T4800: FastSlot cannot carry Value's unsigned tag, so an unsigned input
@@ -650,8 +629,10 @@ TEST(BytecodeTest, CompilationKeepsBindingsSchemasAndDynamicCaseTypes) {
   if (!reordered_program) {
     return;
   }
-  EXPECT_EQ(reordered_program->EvaluateRow(Row({Value(50.0), Value(0)})),
-            Value(false));
+  const auto reordered_val =
+      reordered_program->TryEvaluateRow(Row({Value(50.0), Value(0)}));
+  ASSERT_TRUE(reordered_val.HasValue());
+  EXPECT_EQ(reordered_val.Value(), Value(false));
   Value signed_value(int64_t{-1});
   for (const Value& constant :
        {signed_value, signed_value.WithUnsigned(), signed_value}) {
@@ -661,7 +642,9 @@ TEST(BytecodeTest, CompilationKeepsBindingsSchemasAndDynamicCaseTypes) {
     if (!program) {
       return;
     }
-    const auto actual = program->EvaluateRow(Row());
+    const auto actual_or = program->TryEvaluateRow(Row());
+    ASSERT_TRUE(actual_or.HasValue());
+    const auto& actual = actual_or.Value();
     EXPECT_EQ(actual.IsUnsigned(), constant.IsUnsigned());
     EXPECT_EQ(actual, constant);
   }
@@ -1382,208 +1365,6 @@ TEST(BytecodeTest, CanonicalRowEvaluatorRejectsOutOfRangeLoadColumn) {
 
 // The INT64 3-instruction columnar fast loop must agree with the canonical
 // row interpreter for results, selection vectors and overflow errors.
-TEST(BytecodeTest, ColumnarInt64BinaryLoopMatchesRowInterpreter) {
-  const Schema schema("input", {Column("a", ValueType::kInt64),
-                                Column("b", ValueType::kInt64)});
-  const std::vector<int64_t> a{1, -5, 7, 0, 123456789, -42, 9, 3};
-  const std::vector<int64_t> b{2, 5, -7, 3, -987654321, -42, 0, 3};
-  const std::vector<uint32_t> sel{6, 0, 3, 7, 2};
-  const BytecodeColumnView av{.type = ValueType::kInt64, .ints = a.data()};
-  const BytecodeColumnView bv{.type = ValueType::kInt64, .ints = b.data()};
-  const std::vector<BytecodeColumnView> cols{av, bv};
-  const std::vector<BinaryOperation> ops{BinaryOperation::kAdd,
-                                         BinaryOperation::kSubtract,
-                                         BinaryOperation::kMultiply,
-                                         BinaryOperation::kEquals,
-                                         BinaryOperation::kNotEquals,
-                                         BinaryOperation::kLessThan,
-                                         BinaryOperation::kLessThanEquals,
-                                         BinaryOperation::kGreaterThan,
-                                         BinaryOperation::kGreaterThanEquals};
-  for (const BinaryOperation op : ops) {
-    const std::vector<Expression> shapes{
-        BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b")),
-        BinaryExpressionExp(ColumnValueExp("a"), op,
-                            ConstantValueExp(Value(int64_t{3}))),
-        BinaryExpressionExp(ConstantValueExp(Value(int64_t{3})), op,
-                            ColumnValueExp("b"))};
-    for (const Expression& expression : shapes) {
-      const auto program = BytecodeCompiler::Compile(expression, schema);
-      if (!program.has_value()) {
-        ADD_FAILURE() << "bytecode compilation failed";
-        return;
-      }
-      ASSERT_EQ(program->Instructions().size(), 3U);
-      for (const bool use_sel : {false, true}) {
-        const size_t n = use_sel ? sel.size() : a.size();
-        std::vector<int64_t> ints;
-        BytecodeColumnSink sink;
-        sink.ints = &ints;
-        Status error;
-        ASSERT_EQ(program->TryEvaluateColumnarBatch(
-                      cols, use_sel ? sel.data() : nullptr, n, &sink, &error),
-                  BytecodeProgram::FastEval::kDone);
-        ASSERT_EQ(ints.size(), n);
-        EXPECT_EQ(sink.type, ValueType::kInt64);
-        for (size_t i = 0; i < n; ++i) {
-          const size_t r = use_sel ? sel[i] : i;
-          const auto expected =
-              program->TryEvaluateRow(Row({Value(a[r]), Value(b[r])}));
-          ASSERT_TRUE(expected.HasValue());
-          EXPECT_EQ(Value(ints[i]), expected.Value()) << "row " << r;
-        }
-      }
-    }
-  }
-  // Overflow is reported, and the sink is restored.
-  const std::vector<int64_t> big{std::numeric_limits<int64_t>::max(), 1};
-  const BytecodeColumnView bigv{.type = ValueType::kInt64, .ints = big.data()};
-  const std::vector<BytecodeColumnView> big_cols{bigv, bigv};
-  const auto add = BytecodeCompiler::Compile(
-      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
-                          ColumnValueExp("b")),
-      schema);
-  if (!add.has_value()) {
-    ADD_FAILURE() << "bytecode compilation failed";
-    return;
-  }
-  std::vector<int64_t> ints;
-  BytecodeColumnSink sink;
-  sink.ints = &ints;
-  Status error;
-  EXPECT_EQ(add->TryEvaluateColumnarBatch(big_cols, nullptr, 2, &sink, &error),
-            BytecodeProgram::FastEval::kError);
-  EXPECT_TRUE(ints.empty());
-
-  // Division writes DOUBLE results, while modulo writes INT64 results.
-  // Both columnar paths must agree with the row interpreter.
-  const std::vector<int64_t> da{100, -100, 7, -7, 123456789};
-  const std::vector<int64_t> db{3, 3, -2, -2, 42};
-  const BytecodeColumnView dav{.type = ValueType::kInt64, .ints = da.data()};
-  const BytecodeColumnView dbv{.type = ValueType::kInt64, .ints = db.data()};
-  const std::vector<BytecodeColumnView> div_cols{dav, dbv};
-  for (const BinaryOperation op :
-       {BinaryOperation::kDivide, BinaryOperation::kModulo}) {
-    const std::vector<Expression> shapes{
-        BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b")),
-        BinaryExpressionExp(ColumnValueExp("a"), op,
-                            ConstantValueExp(Value(int64_t{3}))),
-        BinaryExpressionExp(ConstantValueExp(Value(int64_t{100})), op,
-                            ColumnValueExp("b"))};
-    for (const Expression& expression : shapes) {
-      const auto program = BytecodeCompiler::Compile(expression, schema);
-      if (!program.has_value()) {
-        ADD_FAILURE() << "expected optional value";
-        return;
-      }
-      std::vector<int64_t> div_ints;
-      std::vector<double> div_doubles;
-      BytecodeColumnSink div_sink;
-      div_sink.ints = &div_ints;
-      div_sink.doubles = &div_doubles;
-      Status div_error;
-      ASSERT_EQ(program->TryEvaluateColumnarBatch(div_cols, nullptr, da.size(),
-                                                  &div_sink, &div_error),
-                BytecodeProgram::FastEval::kDone);
-      const bool floating = op == BinaryOperation::kDivide;
-      ASSERT_EQ(div_sink.type,
-                floating ? ValueType::kDouble : ValueType::kInt64);
-      ASSERT_EQ(floating ? div_doubles.size() : div_ints.size(), da.size());
-      for (size_t i = 0; i < da.size(); ++i) {
-        const auto expected =
-            program->TryEvaluateRow(Row({Value(da[i]), Value(db[i])}));
-        ASSERT_TRUE(expected.HasValue());
-        const Value actual =
-            floating ? Value(div_doubles[i]) : Value(div_ints[i]);
-        EXPECT_EQ(actual, expected.Value()) << "row " << i;
-      }
-    }
-  }
-
-  const auto expect_columnar_error = [&](BinaryOperation op, int64_t left,
-                                         int64_t right) {
-    const auto expression =
-        BinaryExpressionExp(ColumnValueExp("a"), op, ColumnValueExp("b"));
-    const auto program = BytecodeCompiler::Compile(expression, schema);
-    EXPECT_TRUE(program.has_value());
-    if (!program) {
-      return;
-    }
-    // Both paths must reject the same row.
-    EXPECT_FALSE(
-        program->TryEvaluateRow(Row({Value(left), Value(right)})).HasValue());
-    const std::array<int64_t, 2> lefts{left, 5};
-    const std::array<int64_t, 2> rights{right, 3};
-    const BytecodeColumnView left_view{.type = ValueType::kInt64,
-                                       .ints = lefts.data()};
-    const BytecodeColumnView right_view{.type = ValueType::kInt64,
-                                        .ints = rights.data()};
-    const std::vector<BytecodeColumnView> error_cols{left_view, right_view};
-    std::vector<int64_t> error_ints{11, 22};
-    std::vector<double> error_doubles{11.0, 22.0};
-    BytecodeColumnSink error_sink;
-    error_sink.ints = &error_ints;
-    error_sink.doubles = &error_doubles;
-    Status error_status;
-    EXPECT_EQ(program->TryEvaluateColumnarBatch(error_cols, nullptr, 2,
-                                                &error_sink, &error_status),
-              BytecodeProgram::FastEval::kError);
-    // The batch aborts and the sink is restored to its pre-batch state.
-    EXPECT_EQ(error_ints, (std::vector<int64_t>{11, 22}));
-    EXPECT_EQ(error_doubles, (std::vector<double>{11.0, 22.0}));
-  };
-  expect_columnar_error(BinaryOperation::kDivide, 7, 0);
-  expect_columnar_error(BinaryOperation::kModulo,
-                        std::numeric_limits<int64_t>::min(), -1);
-}
-
-// P1952: when a columnar batch demotes its uniform sink to the fallback
-// column, every fallback entry must own its VARCHAR payload: the row- and
-// chunk-level consumers hand the Value onward after the source column views
-// die (ColumnarColumn::EnsureFallbackValueOwned materializes owned_data).
-// The demote trigger row and every post-demote row are pushed as
-// FastValueFromSlot's borrowed view; Value's copy/move slow paths
-// (InitCopySlow/InitMoveSlow) must materialize it. Guards the contract the
-// earlier fallback rows relied on explicit CopyFromStringView for.
-TEST(BytecodeTest, DemotedFallbackStringsOwnTheirPayload) {
-  const Schema schema("input", {Column("v", ValueType::kInt64)});
-  const auto program = BytecodeCompiler::Compile(ColumnValueExp("v"), schema);
-  if (!program.has_value()) {
-    ADD_FAILURE() << "expected optional value";
-    return;
-  }
-  if (!program) {
-    return;
-  }
-
-  // Non-uniform input column: row 0 pins the sink to INT64, row 1 triggers
-  // the demote with a VARCHAR value, row 2 exercises the post-demote arm.
-  const std::vector<Value> input{Value(int64_t{7}), Value("first"),
-                                 Value("second")};
-  const BytecodeColumnView view{.is_uniform = false, .fallback = input.data()};
-  const std::vector<BytecodeColumnView> cols{view};
-
-  std::vector<int64_t> ints;
-  std::vector<std::string_view> strings;
-  std::vector<Value> fallback;
-  BytecodeColumnSink sink;
-  sink.ints = &ints;
-  sink.strings = &strings;
-  sink.fallback = &fallback;
-  Status error;
-  ASSERT_EQ(program->TryEvaluateColumnarBatch(cols, nullptr, input.size(),
-                                              &sink, &error),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(fallback.size(), 3U);
-  EXPECT_EQ(fallback[0], Value(int64_t{7}));
-  ASSERT_EQ(fallback[1].type, ValueType::kVarChar);
-  EXPECT_EQ(fallback[1].value.varchar_value, "first");
-  EXPECT_FALSE(fallback[1].owned_data.empty());
-  ASSERT_EQ(fallback[2].type, ValueType::kVarChar);
-  EXPECT_EQ(fallback[2].value.varchar_value, "second");
-  EXPECT_FALSE(fallback[2].owned_data.empty());
-}
-
 TEST(BytecodeTest, SimdInRangeMatchesAstAndJitAcrossExtremes) {
   ScopedEnvVar guard("TINYLAMB_DISABLE_SIMD_IN_RANGE", nullptr);
 
@@ -1654,34 +1435,6 @@ TEST(BytecodeTest, SimdInRangeMatchesAstAndJitAcrossExtremes) {
       }
       EXPECT_EQ(vm_or.Value(), ast_or.Value());
       EXPECT_EQ(fast_val, ast_or.Value());
-    }
-
-    // Columnar tight loop on non-null INT64 inputs
-    std::vector<int64_t> nonnull_inputs;
-    for (const Value& v : test_vals) {
-      if (!v.IsNull()) {
-        nonnull_inputs.push_back(v.value.int_value);
-      }
-    }
-    BytecodeColumnView col_view{.type = ValueType::kInt64,
-                                .is_unsigned = false,
-                                .is_uniform = true,
-                                .has_null = false,
-                                .ints = nonnull_inputs.data()};
-    std::vector<int64_t> out_ints;
-    BytecodeColumnSink sink;
-    sink.type = ValueType::kInt64;
-    sink.ints = &out_ints;
-    Status err;
-    ASSERT_EQ(prog->TryEvaluateColumnarBatch(
-                  std::span<const BytecodeColumnView>(&col_view, 1), nullptr,
-                  nonnull_inputs.size(), &sink, &err),
-              BytecodeProgram::FastEval::kDone);
-    ASSERT_EQ(out_ints.size(), nonnull_inputs.size());
-    for (size_t i = 0; i < nonnull_inputs.size(); ++i) {
-      auto ast_or = expr->TryEvaluate(Row({Value(nonnull_inputs[i])}), schema);
-      ASSERT_TRUE(ast_or.HasValue());
-      EXPECT_EQ(out_ints[i], ast_or.Value().value.int_value);
     }
   }
 }
@@ -2205,7 +1958,7 @@ TEST(BytecodeTest,
   EXPECT_FALSE(ScalarExpressionCacheKey({compound_cast}, schema).has_value());
 }
 
-TEST(BytecodeTest, ColumnarFastBatchHandlesRollbackSelectionAndNullErrorPtr) {
+TEST(BytecodeTest, TryEvaluateRowFastHandlesNullErrorPtr) {
   const Schema schema(
       "s", {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble),
             Column("i", ValueType::kInt64)});
@@ -2215,46 +1968,6 @@ TEST(BytecodeTest, ColumnarFastBatchHandlesRollbackSelectionAndNullErrorPtr) {
   if (!program.has_value()) {
     FAIL() << "expected compiled program";
   }
-
-  std::vector<double> col_a = {10.0, 20.0};
-  std::vector<double> col_b = {2.0, 0.0};
-  std::vector<int64_t> col_i = {1, 2};
-  std::array<BytecodeColumnView, 3> views{{
-      BytecodeColumnView{.type = ValueType::kDouble,
-                         .ints = reinterpret_cast<const int64_t*>(col_a.data()),
-                         .doubles = col_a.data()},
-      BytecodeColumnView{.type = ValueType::kDouble,
-                         .ints = reinterpret_cast<const int64_t*>(col_b.data()),
-                         .doubles = col_b.data()},
-      BytecodeColumnView{.type = ValueType::kInt64, .ints = col_i.data()},
-  }};
-  BytecodeColumnSink sink;
-  std::vector<double> out_d = {99.0};
-  std::vector<uint8_t> out_n = {0};
-  sink.type = ValueType::kDouble;
-  sink.has_null = true;
-  sink.nulls = &out_n;
-  sink.doubles = &out_d;
-  Status err;
-  EXPECT_EQ(
-      program->TryEvaluateColumnarBatch(views, nullptr, 2, &sink, nullptr),
-      BytecodeProgram::FastEval::kError);
-  EXPECT_EQ(out_d.size(), 1U);
-  EXPECT_EQ(out_n.size(), 1U);
-
-  const Expression mul = BinaryExpressionExp(
-      ColumnValueExp("a"), BinaryOperation::kMultiply, ColumnValueExp("b"));
-  const auto mul_prog = BytecodeCompiler::Compile(mul, schema);
-  if (!mul_prog.has_value()) {
-    FAIL() << "expected compiled mul program";
-  }
-  col_b[1] = 4.0;
-  constexpr std::array<uint32_t, 1> sel{1};
-  EXPECT_EQ(mul_prog->TryEvaluateColumnarBatch(views, sel.data(), sel.size(),
-                                               &sink, &err),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(out_d.size(), 2U);
-  EXPECT_DOUBLE_EQ(out_d[1], 80.0);
 
   Value fast_val;
   EXPECT_EQ(program->TryEvaluateRowFast(
@@ -2337,54 +2050,6 @@ TEST(BytecodeTest, SubstrUtf8StringSetRangeReciprocalAndNullTransitionBatch) {
   EXPECT_EQ(id_i->TryEvaluateBatch(null_first).MoveValue().Size(), 3U);
   EXPECT_EQ(id_d->TryEvaluateBatch(null_first).MoveValue().Size(), 3U);
   EXPECT_EQ(id_s->TryEvaluateBatch(null_first).MoveValue().Size(), 3U);
-
-  const std::vector<int64_t> raw_i = {0, 2, 0};
-  const std::vector<double> raw_d = {0.0, 2.5, 0.0};
-  const std::vector<std::string_view> raw_s = {"", "ok", ""};
-  const std::vector<uint8_t> raw_n = {1, 0, 1};
-  const std::array<BytecodeColumnView, 3> views{{
-      BytecodeColumnView{.type = ValueType::kInt64,
-                         .has_null = true,
-                         .nulls = raw_n.data(),
-                         .ints = raw_i.data()},
-      BytecodeColumnView{.type = ValueType::kVarChar,
-                         .has_null = true,
-                         .nulls = raw_n.data(),
-                         .strings = raw_s.data()},
-      BytecodeColumnView{.type = ValueType::kDouble,
-                         .has_null = true,
-                         .nulls = raw_n.data(),
-                         .doubles = raw_d.data()},
-  }};
-  std::vector<int64_t> ivals;
-  std::vector<double> dvals;
-  std::vector<std::string_view> svals;
-  std::vector<uint8_t> inulls, dnulls, snulls;
-  BytecodeColumnSink sink_i{.type = ValueType::kNull,
-                            .is_uniform = true,
-                            .has_null = false,
-                            .nulls = &inulls,
-                            .ints = &ivals};
-  BytecodeColumnSink sink_d{.type = ValueType::kNull,
-                            .is_uniform = true,
-                            .has_null = false,
-                            .nulls = &dnulls,
-                            .doubles = &dvals};
-  BytecodeColumnSink sink_s{.type = ValueType::kNull,
-                            .is_uniform = true,
-                            .has_null = false,
-                            .nulls = &snulls,
-                            .strings = &svals};
-  Status st;
-  EXPECT_EQ(id_i->TryEvaluateColumnarBatch(views, nullptr, 3, &sink_i, &st),
-            BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(id_d->TryEvaluateColumnarBatch(views, nullptr, 3, &sink_d, &st),
-            BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(id_s->TryEvaluateColumnarBatch(views, nullptr, 3, &sink_s, &st),
-            BytecodeProgram::FastEval::kDone);
-  EXPECT_TRUE(sink_i.has_null);
-  EXPECT_EQ(inulls, (std::vector<uint8_t>{1, 0, 1}));
-  EXPECT_EQ(svals[1], "ok");
 }
 
 TEST(BytecodeTest,
@@ -2581,177 +2246,6 @@ TEST(BytecodeTest,
               BytecodeProgram::FastEval::kDone);
     EXPECT_EQ(out, Value(int64_t{0}));
   }
-
-  // Columnar batch double ops (Mul/Add/Sub/Div with and without selection,
-  // plus divide-by-zero and overflow rollback)
-  const Schema dbl_schema("dbl", {Column("x", ValueType::kDouble),
-                                  Column("y", ValueType::kDouble)});
-  const std::vector<double> vx = {2.0, 4.0, 1e308, 6.0};
-  const std::vector<double> vy = {1.5, 2.0, 1e-10, 0.0};
-  const std::array<BytecodeColumnView, 2> dbl_views{{
-      BytecodeColumnView{
-          .type = ValueType::kDouble, .has_null = false, .doubles = vx.data()},
-      BytecodeColumnView{
-          .type = ValueType::kDouble, .has_null = false, .doubles = vy.data()},
-  }};
-  const std::array<uint32_t, 2> sel_idx{{0, 1}};
-  for (BinaryOperation bop :
-       {BinaryOperation::kMultiply, BinaryOperation::kAdd,
-        BinaryOperation::kSubtract, BinaryOperation::kDivide}) {
-    const Expression expr =
-        BinaryExpressionExp(ColumnValueExp("x"), bop, ColumnValueExp("y"));
-    auto prog = BytecodeCompiler::Compile(expr, dbl_schema);
-    if (!prog.has_value()) {
-      FAIL() << "expected compiled program";
-    }
-    std::vector<double> dvals;
-    std::vector<uint8_t> dnulls;
-    BytecodeColumnSink dsink{.type = ValueType::kNull,
-                             .is_uniform = true,
-                             .has_null = false,
-                             .nulls = &dnulls,
-                             .doubles = &dvals};
-    EXPECT_EQ(
-        prog->TryEvaluateColumnarBatch(dbl_views, nullptr, 2, &dsink, &err),
-        BytecodeProgram::FastEval::kDone);
-    EXPECT_EQ(prog->TryEvaluateColumnarBatch(dbl_views, sel_idx.data(), 2,
-                                             &dsink, &err),
-              BytecodeProgram::FastEval::kDone);
-  }
-  const Expression div_expr = BinaryExpressionExp(
-      ColumnValueExp("x"), BinaryOperation::kDivide, ColumnValueExp("y"));
-  auto div_prog = BytecodeCompiler::Compile(div_expr, dbl_schema);
-  if (!div_prog.has_value()) {
-    FAIL() << "expected compiled div program";
-  }
-  const std::array<uint32_t, 2> sel_overflow{{0, 2}};
-  const std::array<uint32_t, 2> sel_div0{{0, 3}};
-  std::vector<double> dvals;
-  std::vector<uint8_t> dnulls;
-  BytecodeColumnSink dsink{.type = ValueType::kNull,
-                           .is_uniform = true,
-                           .has_null = false,
-                           .nulls = &dnulls,
-                           .doubles = &dvals};
-  EXPECT_EQ(div_prog->TryEvaluateColumnarBatch(dbl_views, sel_overflow.data(),
-                                               2, &dsink, &err),
-            BytecodeProgram::FastEval::kError);
-  EXPECT_EQ(div_prog->TryEvaluateColumnarBatch(dbl_views, sel_div0.data(), 2,
-                                               &dsink, &err),
-            BytecodeProgram::FastEval::kError);
-}
-
-TEST(BytecodeTest, ColumnarBatchFallbackCoversXorDistinctAndRowFastOps) {
-  const Schema schema(
-      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
-            Column("s", ValueType::kVarChar), Column("dt", ValueType::kDate)});
-  const std::vector<int64_t> vi = {7, 0, std::numeric_limits<int64_t>::min()};
-  const std::vector<double> vd = {2.5, 0.0,
-                                  std::numeric_limits<double>::quiet_NaN()};
-  const std::vector<std::string_view> vs = {"hello", "beta", ""};
-  const std::vector<int64_t> vdt = {20527, 20528, 0};
-  const std::vector<uint8_t> vn = {0, 1, 0};
-  const std::array<BytecodeColumnView, 4> views{{
-      BytecodeColumnView{.type = ValueType::kInt64,
-                         .has_null = true,
-                         .nulls = vn.data(),
-                         .ints = vi.data()},
-      BytecodeColumnView{.type = ValueType::kDouble,
-                         .has_null = true,
-                         .nulls = vn.data(),
-                         .doubles = vd.data()},
-      BytecodeColumnView{.type = ValueType::kVarChar,
-                         .has_null = true,
-                         .nulls = vn.data(),
-                         .strings = vs.data()},
-      BytecodeColumnView{.type = ValueType::kDate,
-                         .has_null = true,
-                         .nulls = vn.data(),
-                         .ints = vdt.data()},
-  }};
-
-  const auto run_batch = [&](const Expression& expr, size_t n = 3) {
-    auto prog = BytecodeCompiler::Compile(expr, schema);
-    if (!prog.has_value()) {
-      return BytecodeProgram::FastEval::kUnsupported;
-    }
-    std::vector<uint8_t> out_n;
-    std::vector<int64_t> out_i;
-    std::vector<double> out_d;
-    std::vector<std::string_view> out_s;
-    std::vector<Value> out_fb;
-    BytecodeColumnSink sink{.type = ValueType::kNull,
-                            .is_uniform = true,
-                            .has_null = false,
-                            .nulls = &out_n,
-                            .ints = &out_i,
-                            .doubles = &out_d,
-                            .strings = &out_s,
-                            .fallback = &out_fb};
-    Status st;
-    return prog->TryEvaluateColumnarBatch(views, nullptr, n, &sink, &st);
-  };
-
-  // Multi-op expressions exercise the per-row columnar interpreter loop.
-  for (BinaryOperation bop :
-       {BinaryOperation::kIsDistinctFrom, BinaryOperation::kIsNotDistinctFrom,
-        BinaryOperation::kEquals, BinaryOperation::kLessThan,
-        BinaryOperation::kModulo}) {
-    const Expression lhs =
-        BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kAdd,
-                            ConstantValueExp(Value(int64_t{0})));
-    EXPECT_NE(run_batch(BinaryExpressionExp(lhs, bop, ColumnValueExp("d")), 2),
-              BytecodeProgram::FastEval::kError);
-  }
-  {
-    const Expression lhs =
-        BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value(int64_t{7})));
-    const Expression rhs =
-        BinaryExpressionExp(ColumnValueExp("d"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value(1.5)));
-    EXPECT_NE(
-        run_batch(BinaryExpressionExp(lhs, BinaryOperation::kXor, rhs), 2),
-        BytecodeProgram::FastEval::kError);
-  }
-  for (UnaryOperation uop :
-       {UnaryOperation::kIsTrue, UnaryOperation::kIsNotTrue,
-        UnaryOperation::kIsFalse, UnaryOperation::kIsNotFalse,
-        UnaryOperation::kBitwiseNot, UnaryOperation::kMinus}) {
-    const Expression arg =
-        (uop == UnaryOperation::kBitwiseNot || uop == UnaryOperation::kMinus)
-            ? ColumnValueExp("i")
-            : BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kEquals,
-                                  ConstantValueExp(Value(int64_t{7})));
-    EXPECT_EQ(run_batch(arg.get() ? UnaryExpressionExp(arg, uop) : arg, 2),
-              BytecodeProgram::FastEval::kDone);
-  }
-  EXPECT_EQ(
-      run_batch(UnaryExpressionExp(ColumnValueExp("i"), UnaryOperation::kMinus),
-                3),
-      BytecodeProgram::FastEval::kError);
-  EXPECT_EQ(run_batch(FunctionCallExp("abs", {ColumnValueExp("d")}), 2),
-            BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(
-      run_batch(FunctionCallExp("extract_year", {ColumnValueExp("dt")}), 2),
-      BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(
-      run_batch(FunctionCallExp("extract_month", {ColumnValueExp("dt")}), 2),
-      BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(
-      run_batch(FunctionCallExp("extract_day", {ColumnValueExp("dt")}), 2),
-      BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(run_batch(InExpressionExp(ColumnValueExp("s"),
-                                      {ConstantValueExp(Value("hello")),
-                                       ConstantValueExp(Value())}),
-                      2),
-            BytecodeProgram::FastEval::kDone);
-  EXPECT_EQ(run_batch(FunctionCallExp("substr",
-                                      {ColumnValueExp("s"),
-                                       ConstantValueExp(Value(int64_t{2})),
-                                       ConstantValueExp(Value(int64_t{2}))}),
-                      2),
-            BytecodeProgram::FastEval::kDone);
 }
 
 TEST(BytecodeTest, VectorizedTryEvaluateBatchParity) {
@@ -2855,161 +2349,6 @@ TEST(BytecodeTest, VectorizedTryEvaluateBatchParity) {
   // Unprotected overflow on row 3 must still fail.
   check_expr(BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
                                  ConstantValueExp(Value(int64_t{1}))));
-}
-
-TEST(BytecodeTest, TryEvaluateColumnarBatchZeroCopyConstantForAndDict) {
-  const Schema schema("t", {Column("c_int", ValueType::kInt64),
-                            Column("f_int", ValueType::kInt64),
-                            Column("d_int", ValueType::kInt64),
-                            Column("d_str", ValueType::kVarChar)});
-
-  constexpr size_t kRows = 24;
-  std::vector<uint8_t> for_u8(kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    for_u8[i] = static_cast<uint8_t>(i * 3);
-  }
-  const std::vector<int64_t> dict_ints = {10, 20, 0};  // code 2 unused (div 0)
-  std::vector<uint8_t> dict_u8(kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    dict_u8[i] = (i % 5 == 0) ? BytecodeColumnView::kNarrowNullCode
-                              : static_cast<uint8_t>(i % 2);
-  }
-  const std::string flat_bytes = "alphabeta";
-  const std::vector<uint64_t> flat_offsets = {0, 5, 9};
-  std::vector<uint32_t> dict_u32(kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    dict_u32[i] = (i % 4 == 0) ? BytecodeColumnView::kNullDictCode
-                               : static_cast<uint32_t>(i % 2);
-  }
-
-  BytecodeColumnView const_v{};
-  const_v.type = ValueType::kInt64;
-  const_v.encoding = BytecodeColumnView::Encoding::kConstant;
-  const_v.const_is_null = false;
-  const_v.const_int = 7;
-
-  BytecodeColumnView for_v{};
-  for_v.type = ValueType::kInt64;
-  for_v.encoding = BytecodeColumnView::Encoding::kFrameOfReference;
-  for_v.for_width = 1;
-  for_v.for_base = 100;
-  for_v.for_bytes = for_u8.data();
-
-  BytecodeColumnView dict_int_v{};
-  dict_int_v.type = ValueType::kInt64;
-  dict_int_v.has_null = true;
-  dict_int_v.encoding = BytecodeColumnView::Encoding::kDictionary;
-  dict_int_v.dict_codes_u8 = dict_u8.data();
-  dict_int_v.dict_code_count = dict_u8.size();
-  dict_int_v.dict_entry_count = dict_ints.size();
-  dict_int_v.dict_ints = dict_ints.data();
-
-  BytecodeColumnView dict_str_v{};
-  dict_str_v.type = ValueType::kVarChar;
-  dict_str_v.has_null = true;
-  dict_str_v.encoding = BytecodeColumnView::Encoding::kDictionary;
-  dict_str_v.dict_codes_u32 = dict_u32.data();
-  dict_str_v.dict_code_count = dict_u32.size();
-  dict_str_v.dict_entry_count = 2;
-  dict_str_v.dict_flat_str_offsets = flat_offsets.data();
-  dict_str_v.dict_flat_str_bytes = flat_bytes.data();
-  dict_str_v.dict_flat_str_bytes_size = flat_bytes.size();
-
-  const std::array<BytecodeColumnView, 4> views{
-      {const_v, for_v, dict_int_v, dict_str_v}};
-
-  const auto eval_int = [&](const Expression& expr, const uint32_t* sel,
-                            size_t n, std::vector<int64_t>* out_i,
-                            std::vector<uint8_t>* out_n) {
-    auto prog = BytecodeCompiler::Compile(expr, schema);
-    EXPECT_TRUE(prog.has_value());
-    out_i->clear();
-    out_n->clear();
-    std::vector<double> out_d;
-    std::vector<std::string_view> out_s;
-    std::vector<Value> out_fb;
-    BytecodeColumnSink sink{.type = ValueType::kInt64,
-                            .is_uniform = true,
-                            .has_null = false,
-                            .nulls = out_n,
-                            .ints = out_i,
-                            .doubles = &out_d,
-                            .strings = &out_s,
-                            .fallback = &out_fb};
-    Status err;
-    return prog->TryEvaluateColumnarBatch(views, sel, n, &sink, &err);
-  };
-
-  std::vector<int64_t> out_i;
-  std::vector<uint8_t> out_n;
-  const Expression const_expr =
-      BinaryExpressionExp(ColumnValueExp("c_int"), BinaryOperation::kMultiply,
-                          ConstantValueExp(Value(int64_t{6})));
-  ASSERT_EQ(eval_int(const_expr, nullptr, kRows, &out_i, &out_n),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(out_i.size(), kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    EXPECT_EQ(out_i[i], 42);
-  }
-
-  const Expression for_expr = BinaryExpressionExp(
-      ColumnValueExp("f_int"), BinaryOperation::kAdd, ColumnValueExp("c_int"));
-  ASSERT_EQ(eval_int(for_expr, nullptr, kRows, &out_i, &out_n),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(out_i.size(), kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    EXPECT_EQ(out_i[i], 107 + static_cast<int64_t>(i * 3));
-  }
-
-  // Single-dict-column memoization: 115 % d_int must skip unused dict entry 0.
-  const Expression dict_mod =
-      BinaryExpressionExp(ConstantValueExp(Value(int64_t{115})),
-                          BinaryOperation::kModulo, ColumnValueExp("d_int"));
-  ASSERT_EQ(eval_int(dict_mod, nullptr, kRows, &out_i, &out_n),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(out_i.size(), kRows);
-  ASSERT_EQ(out_n.size(), kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    if (i % 5 == 0) {
-      EXPECT_EQ(out_n[i], 1U);
-    } else {
-      EXPECT_EQ(out_n[i], 0U);
-      EXPECT_EQ(out_i[i], (i % 2 == 0) ? 5 : 15);
-    }
-  }
-
-  // Flat-buffer VARCHAR dictionary + SUBSTR via single-dict memoized path.
-  auto str_prog = BytecodeCompiler::Compile(
-      FunctionCallExp("substr", {ColumnValueExp("d_str"),
-                                 ConstantValueExp(Value(int64_t{2})),
-                                 ConstantValueExp(Value(int64_t{3}))}),
-      schema);
-  if (!str_prog.has_value()) {
-    FAIL() << "expected compiled string program";
-  }
-  std::vector<uint8_t> str_nulls;
-  std::vector<std::string_view> str_out;
-  std::vector<Value> str_fb;
-  BytecodeColumnSink str_sink{.type = ValueType::kVarChar,
-                              .is_uniform = true,
-                              .has_null = false,
-                              .nulls = &str_nulls,
-                              .strings = &str_out,
-                              .fallback = &str_fb};
-  Status str_err;
-  ASSERT_EQ(str_prog->TryEvaluateColumnarBatch(views, nullptr, kRows, &str_sink,
-                                               &str_err),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(str_out.size(), kRows);
-  ASSERT_EQ(str_nulls.size(), kRows);
-  for (size_t i = 0; i < kRows; ++i) {
-    if (i % 4 == 0) {
-      EXPECT_EQ(str_nulls[i], 1U);
-    } else {
-      EXPECT_EQ(str_nulls[i], 0U);
-      EXPECT_EQ(str_out[i], (i % 2 == 0) ? "lph" : "eta");
-    }
-  }
 }
 
 TEST(BytecodeTest, BytesLengthAndCharLengthMatchAst) {
@@ -3768,46 +3107,12 @@ TEST(BytecodeTest, RoundAndTruncDoubleAndInt64MatchAstBitForBit) {
       "round", {ConstantValueExp(Value()), ConstantValueExp(Value(2))});
   EXPECT_FALSE(BytecodeCompiler::Compile(untyped, dbl_schema));
 
-  // Columnar fast path with selection vector and NULLs.
+  // Off-schema runtime values (unsigned / numeric / string / int64-in-double)
+  // fall back cleanly on TryEvaluateRowFast and match AST on TryEvaluateRow.
   const auto round2_prog = BytecodeCompiler::Compile(r2, dbl_schema);
   if (!round2_prog.has_value()) {
     FAIL() << "round2_prog failed to compile";
   }
-  const std::vector<double> col_vals{1.005, 0.0, 2.675, -0.0, kNan};
-  const std::vector<uint8_t> col_nulls{0, 1, 0, 0, 0};
-  const std::vector<uint32_t> sel{4, 3, 2, 1, 0};
-  const std::vector<BytecodeColumnView> views{
-      BytecodeColumnView{.type = ValueType::kDouble,
-                         .is_uniform = true,
-                         .has_null = true,
-                         .nulls = col_nulls.data(),
-                         .doubles = col_vals.data()}};
-  std::vector<double> out_doubles;
-  std::vector<uint8_t> out_nulls;
-  BytecodeColumnSink sink;
-  sink.doubles = &out_doubles;
-  sink.nulls = &out_nulls;
-  Status col_err;
-  ASSERT_EQ(round2_prog->TryEvaluateColumnarBatch(views, sel.data(), sel.size(),
-                                                  &sink, &col_err),
-            BytecodeProgram::FastEval::kDone);
-  ASSERT_EQ(out_doubles.size(), sel.size());
-  ASSERT_EQ(out_nulls.size(), sel.size());
-  for (size_t i = 0; i < sel.size(); ++i) {
-    const uint32_t r = sel[i];
-    const Value cell = col_nulls[r] != 0 ? Value() : Value(col_vals[r]);
-    const StatusOr<Value> exp =
-        r2->TryEvaluate(Row({cell, Value(0.0)}), dbl_schema);
-    ASSERT_TRUE(exp.HasValue());
-    EXPECT_EQ(out_nulls[i] != 0, exp.Value().IsNull());
-    if (!exp.Value().IsNull()) {
-      EXPECT_EQ(std::bit_cast<uint64_t>(out_doubles[i]),
-                std::bit_cast<uint64_t>(exp.Value().value.double_value));
-    }
-  }
-
-  // Off-schema runtime values (unsigned / numeric / string / int64-in-double)
-  // fall back cleanly on TryEvaluateRowFast and match AST on TryEvaluateRow.
   const auto num_val = Numeric128::Parse("12.345");
   ASSERT_TRUE(num_val.HasValue());
   for (const Value& weird :

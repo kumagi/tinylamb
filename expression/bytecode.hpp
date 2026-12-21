@@ -5,12 +5,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -189,142 +186,12 @@ struct BytecodeInstruction {
   int32_t jump_target{0};
 };
 
-struct BytecodeColumnView {
-  enum class Encoding : uint8_t {
-    kFlat = 0,
-    kConstant = 1,
-    kFrameOfReference = 2,
-    kDictionary = 3,
-  };
-
-  static constexpr uint32_t kNullDictCode = UINT32_MAX;
-  static constexpr uint8_t kNarrowNullCode = 0xFFU;
-
-  ValueType type{ValueType::kNull};
-  bool is_unsigned{false};
-  bool is_uniform{true};
-  bool has_null{false};
-  const uint8_t* nulls{nullptr};
-  const int64_t* ints{nullptr};
-  const double* doubles{nullptr};
-  const int64_t* raw_double_bits{nullptr};
-  const std::string_view* strings{nullptr};
-  const Value* fallback{nullptr};
-
-  // Zero-copy compressed / constant descriptors (encoding != Encoding::kFlat).
-  Encoding encoding{Encoding::kFlat};
-  // Encoding::kConstant state.
-  bool const_is_null{true};
-  int64_t const_int{0};
-  double const_double{0.0};
-  std::string_view const_string{};
-  // Encoding::kFrameOfReference state (`nulls` carries optional borrowed
-  // nulls).
-  uint8_t for_width{0};
-  int64_t for_base{0};
-  const uint8_t* for_bytes{nullptr};
-  // Encoding::kDictionary state (`nulls` carries optional borrowed nulls).
-  const uint8_t* dict_codes_u8{nullptr};
-  const uint32_t* dict_codes_u32{nullptr};
-  size_t dict_code_count{0};
-  size_t dict_entry_count{0};
-  const int64_t* dict_ints{nullptr};
-  const double* dict_doubles{nullptr};
-  const std::string* dict_strings{nullptr};
-  const uint64_t* dict_flat_str_offsets{nullptr};
-  const char* dict_flat_str_bytes{nullptr};
-  size_t dict_flat_str_bytes_size{0};
-
-  [[nodiscard]] bool IsFlat() const noexcept {
-    return encoding == Encoding::kFlat;
-  }
-
-  [[nodiscard]] int64_t ForIntAt(size_t row_idx) const noexcept {
-    switch (for_width) {
-      case 0:
-        return for_base;
-      case 1:
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) +
-                                    for_bytes[row_idx]);
-      case 2: {
-        uint16_t v = 0;
-        std::memcpy(&v, for_bytes + (row_idx * sizeof(v)), sizeof(v));
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
-      }
-      case 4: {
-        uint32_t v = 0;
-        std::memcpy(&v, for_bytes + (row_idx * sizeof(v)), sizeof(v));
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
-      }
-      case 8: {
-        int64_t v = 0;
-        std::memcpy(&v, for_bytes + (row_idx * sizeof(v)), sizeof(v));
-        return v;
-      }
-      default:
-        return 0;
-    }
-  }
-
-  [[nodiscard]] uint32_t CheckedDictCodeAt(size_t row_idx) const noexcept {
-    if (row_idx >= dict_code_count) {
-      return kNullDictCode;
-    }
-    uint32_t code = kNullDictCode;
-    if (dict_codes_u8 != nullptr) {
-      if (has_null && ((nulls != nullptr && nulls[row_idx] != 0) ||
-                       dict_codes_u8[row_idx] == kNarrowNullCode)) {
-        return kNullDictCode;
-      }
-      code = dict_codes_u8[row_idx];
-    } else if (dict_codes_u32 != nullptr) {
-      code = dict_codes_u32[row_idx];
-    } else {
-      return kNullDictCode;
-    }
-    return code < dict_entry_count ? code : kNullDictCode;
-  }
-
-  [[nodiscard]] std::string_view DictStringAt(uint32_t code) const noexcept {
-    if (code >= dict_entry_count) {
-      return {};
-    }
-    if (dict_flat_str_offsets != nullptr) {
-      const uint64_t b = dict_flat_str_offsets[code];
-      const uint64_t e = dict_flat_str_offsets[code + 1];
-      if (b >= e || e > dict_flat_str_bytes_size) {
-        return {};
-      }
-      return {dict_flat_str_bytes + b, static_cast<size_t>(e - b)};
-    }
-    if (dict_strings != nullptr) {
-      return dict_strings[code];
-    }
-    return {};
-  }
-};
-
-struct BytecodeColumnSink {
-  size_t initial_rows{0};
-  ValueType type{ValueType::kNull};
-  bool is_uniform{true};
-  bool is_unsigned{false};
-  bool has_null{false};
-  bool may_borrow_constant_strings{false};
-  std::vector<uint8_t>* nulls{nullptr};
-  std::vector<int64_t>* ints{nullptr};
-  std::vector<double>* doubles{nullptr};
-  std::vector<std::string_view>* strings{nullptr};
-  std::vector<Value>* fallback{nullptr};
-};
-
 class BytecodeProgram {
  public:
   [[nodiscard]] StatusOr<ColumnVector> TryEvaluateBatch(
       const DataChunk& input) const;
   [[nodiscard]] ColumnVector EvaluateBatch(const DataChunk& input) const;
   [[nodiscard]] StatusOr<Value> TryEvaluateRow(const Row& row) const;
-  [[nodiscard]] Value EvaluateRow(const Row& row) const;
 
   enum class FastEval { kDone, kUnsupported, kError };
   // Boxing-free row interpreter; kUnsupported falls back to canonical VM.
@@ -338,10 +205,6 @@ class BytecodeProgram {
                                                  size_t left_row,
                                                  const DataChunk& right,
                                                  size_t right_row) const;
-  // Vectorized SoA columnar evaluation; restores sink sizes on non-kDone.
-  [[nodiscard]] FastEval TryEvaluateColumnarBatch(
-      std::span<const BytecodeColumnView> cols, const uint32_t* sel,
-      size_t row_count, BytecodeColumnSink* sink, Status* error) const;
   [[nodiscard]] bool FastInterpretable() const { return fast_interpretable_; }
   [[nodiscard]] const std::vector<BytecodeInstruction>& Instructions() const {
     return instructions_;
@@ -366,13 +229,7 @@ class BytecodeProgram {
     return true;
   }
   bool AddConstant(Value value, uint16_t* offset) {
-    const bool is_text =
-        value.type == ValueType::kVarChar || value.type == ValueType::kBytes;
-    if (!AppendSideTable(&constants_, std::move(value), offset)) {
-      return false;
-    }
-    has_varchar_constant_ = has_varchar_constant_ || is_text;
-    return true;
+    return AppendSideTable(&constants_, std::move(value), offset);
   }
   bool AddCast(CastSpec spec, uint16_t* offset) {
     return AppendSideTable(&casts_, std::move(spec), offset);
@@ -393,8 +250,6 @@ class BytecodeProgram {
   IntSets() const {
     return int_sets_;
   }
-  void MarkHasSubstr() { has_substr_ = true; }
-  [[nodiscard]] bool HasSubstr() const { return has_substr_; }
   bool AddInt64Range(Int64RangeSpec spec, uint16_t* offset) {
     return AppendSideTable(&int64_ranges_, spec, offset);
   }
@@ -438,7 +293,6 @@ class BytecodeProgram {
                                                 ColumnVector* out) const;
   std::vector<BytecodeInstruction> instructions_;
   std::vector<Value> constants_;
-  bool has_varchar_constant_{false};
   std::vector<CastSpec> casts_;
   std::vector<StringSetSpec> string_sets_;
   std::vector<std::shared_ptr<const CompiledInConstantSet>> int_sets_;
@@ -448,7 +302,6 @@ class BytecodeProgram {
   std::vector<RoundSpec> rounds_;
   ValueType result_type_{ValueType::kNull};
   bool fast_interpretable_{false};
-  bool has_substr_{false};
 };
 
 // Exact schema/operator/current-literal identity for bounded, context-free
