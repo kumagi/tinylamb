@@ -1007,7 +1007,7 @@ end[m,p]   = begin[m,p] + H[m,p]
 
 **JIT の入力は検証済みの `stage` 領域、出力はそのステージに接続するカーネルである。** 汎用 Low IR とそのインタプリタは移植しない。独自の命令配列を作ってから LLVM に写す工程を省き、LLVM の版差とターゲット依存の処理をコード生成側に閉じ込める。
 
-**現在の接続範囲。** `RunLambPipeline` の検証後に [FilterOp](../../executor/detail/pipeline/pipeline_ops.cpp) に残る、符号付き INT64 と DOUBLE の算術式同士の比較を対象とする。六つの比較演算を AND・OR で組み合わせられる。論理式と条件式は後順の部分木を検証し、非選択の枝だけエラーを抑制する。既存の昇格しきい値に達した時点で [CodegenBuilder::EmitStage](../../expression/jit.cpp) が直接 LLVM IR を生成する。ORC のキーは述語と射影それぞれの命令列を区別する。各入力のアドレス、NULL ビットマップ、定数値は呼び出しごとに渡す。
+**現在の接続範囲。** `RunLambPipeline` の検証後に [FilterOp](../../executor/detail/pipeline/pipeline_ops.cpp) に残る、符号付き INT64 と DOUBLE の算術式同士の比較を対象とする。六つの比較演算を AND・OR で組み合わせられる。論理式と条件式は明示マスク SSA（`kMask` / `masks`）の支配関係を検証し、非選択の枝だけエラーを抑制する。ステージ単位のドメイン遷移とエラー同期点は `StageProgram`（`kErrorBarrier`: `kPostLoop` / `kPerLane`）が記述する。既存の昇格しきい値に達した時点で [CodegenBuilder::EmitStage](../../expression/jit.cpp) が直接 LLVM IR を生成する。ORC のキーは述語と射影それぞれの命令列（`imm_words`・`num_derived` を含む）と `StageProgram::CanSinkErrors()` を区別する。各入力のアドレス、NULL ビットマップ、定数値は呼び出しごとに渡す。
 
 昇格しきい値は同じ実行の同じフィルタを担当するワーカー間で共有する。入力の検証を通ったバッチ単位で行数を加算し、昇格済みのワーカーは加算をやめる。キャッシュから再実行するときは行数を引き継がない。
 
@@ -1017,7 +1017,7 @@ LLVM 無効時、混在型、定数列、符号の不一致、ビットマップ
 
 **式評価の統合（P5e、移行中）。** `Selection`、`Projection` と集約の入力条件・計算キー・未融合の引数は [BatchExpression](../../executor/detail/batch_expression.hpp) に数値述語・射影・共通部分式・個別の連言項を束縛する。通常実行と JIT は同じ命令列を使う。単一の整数比較専用の LLVM 生成は撤去した。並列スキャンの残余条件も対応する数値式を同じ命令列に下ろし、ワーカー全体で一度だけ昇格する。タプルのハッシュ結合では参照列に射影した残余条件にも SSA を優先する。未対応の式と他の結合経路では引き続きバイトコードを使う。
 
-**数値の射影。** 符号付き INT64 と DOUBLE の単項マイナス・NULL 判定・四則演算、INT64 のビット反転・NOT・真偽判定、INT64 と DOUBLE の混在を含む数値の CASE・IF・COALESCE・IFNULL を [LambScalar](../../expression/lamb_scalar.hpp) の命令列にする。直接参照以外の計算列がすべて INT64・DOUBLE の四則演算である場合、複数の計算列を一つの DAG にまとめ、結果 ID と論理出力列番号を対応させる。それ以外の計算列は出力ごとに束縛する。複数列を参照でき、`(x + c) * y` の加算と乗算はこの順序で検査する。`ProjectOp` は実際の入力スキーマで全入力列と命令列を照合し、定数を実行ごとに束縛する。通常評価と [CodegenBuilder::EmitStage](../../expression/jit.cpp) は同じ命令列を直接読む。ORC では命令ごとの型、演算、参照先と出力 ID の並びが一致するコードを共有する。DOUBLE の乗算と加算は融合せず、有限値から無限大が生じた場合は通常実行で再生する。
+**数値の射影。** 符号付き INT64 と DOUBLE の単項マイナス・NULL 判定・四則演算、INT64 のビット反転・NOT・真偽判定、INT64 と DOUBLE の混在を含む数値の CASE・IF・COALESCE・IFNULL を [LambScalar](../../expression/lamb_scalar.hpp) の命令列にする。全計算列が `LambProjectionStage::Match` に対応する場合、短絡・分岐を含む式も含めて `LambProjectionStage::Merge` が明示マスク SSA（`kMask` / `extra_operands`）の単一 DAG にまとめ、結果 ID と論理出力列番号を対応させる（リテラルは `kImm` と E8 の `kFrameSlot(eq_group)` で扱い、`LIKE`/`IN`/スライス接頭辞の派生記述子は `kDerivedFrame` でフレーム束縛時に生成する）。それ以外の計算列は出力ごとに束縛する。複数列を参照でき、`(x + c) * y` の加算と乗算はこの順序で検査する。`ProjectOp` は実際の入力スキーマで全入力列と命令列を照合し、定数を実行ごとに束縛する。通常評価と [CodegenBuilder::EmitStage](../../expression/jit.cpp) は同じ命令列を直接読む。ORC では命令ごとの型、演算、参照先と出力 ID の並びが一致するコードを共有する。DOUBLE の乗算と加算は融合せず、有限値から無限大が生じた場合は通常実行で再生する。
 
 名前と型が一致し、論理行数が `kDefaultVectorSize` 以下の平坦な数値列に適用する。選択ベクトルの有無でループの入口を分け、NULL ビットマップは入力列ごとに参照する。物理行から値と NULL を読み、論理行順に値と NULL を書く。未選択行は評価しない。NULL を引数に取る算術演算自体は桁あふれを起こさないが、子の演算で発生したエラーは残す。桁あふれを検出したら一時出力を破棄し、同じ式の通常評価に戻ってエラーを確定する。全列が成功するまで出力の公開と入力列の所有権移動を保留する。`lamb_project_jit_batches` は列ごとのカーネル呼び出し数で、桁あふれで破棄した呼び出しも含む。
 

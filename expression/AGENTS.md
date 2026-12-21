@@ -53,6 +53,21 @@ values identical to AST values — it is not a divergence from the reference.
   query-shape JIT kernels** — rely on the unified vectorized `DataChunk` /
   `TupleDataCollection` runtime for operator baseline speed, reserving JIT for
   general expression-tree fusion.
+- `lamb_facts.hpp`, `lamb_scalar.hpp`, `stage_program.{hpp,cpp}` — LLVM-free
+  LambIR scalar and stage IR shared by `jit.cpp` and `executor/detail/`.
+  `lamb_facts.hpp` defines the `Proven`/`Guard`/`Estimate` epistemic wrappers
+  and G1–G5 fact lattices (`FreqScope`, `DomainKind`, `ErrorRegime`,
+  `EffectFlags`, `ReprFacts`). `lamb_scalar.hpp` stores a topologically ordered,
+  non-postorder explicit-mask SSA DAG (`kMask` dominance tree in `masks`,
+  3-operand side table `extra_operands`, static `kImm` in `imm_words`,
+  query-bound `kFrameSlot(slot, eq_group)` for E8 literal sharing, and
+  `kDerivedFrame` for C8 frame-bound `LIKE`/`IN`/slice descriptors populated by
+  `PopulateLambDerivedFrame`), with explicit `num_inputs`/`num_frame_slots`/
+  `num_derived` bounds (no appearance-order constraint) and 16 B `InstMeta`
+  Euler-tour dominance/scope metadata from `Analyze()`. `stage_program.{hpp,cpp}`
+  defines the stage-level domain/op/barrier IR (`kScanCol`, `kFilter`,
+  `kProject`, `kErrorBarrier`), serving as the single source of truth for
+  `EmitStage` `kPostLoop` vs `kPerLane` error sinking.
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
   kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY
