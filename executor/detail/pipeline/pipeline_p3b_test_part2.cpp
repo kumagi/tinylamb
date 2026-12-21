@@ -12228,5 +12228,172 @@ TEST(PipelineP3bTest, GroupAggPartialSpillSkewPreservesDistinctCounts) {
   }
 }
 
+TEST(PipelineP3bTest, Int64HashProbePrefiltersNullAndRuntimeFilterRows) {
+  const Schema build_schema(
+      "b", {Column("k", ValueType::kInt64), Column("bv", ValueType::kInt64)});
+  const Schema probe_schema(
+      "p", {Column("k", ValueType::kInt64), Column("pv", ValueType::kInt64)});
+  const std::vector<Row> build_rows{
+      Row({Value(int64_t{10}), Value(int64_t{100})}),
+      Row({Value(int64_t{10}), Value(int64_t{101})}),
+      Row({Value(int64_t{20}), Value(int64_t{200})}),
+      Row({Value(int64_t{30}), Value(int64_t{300})}),
+  };
+  const auto rf = RuntimeFilterBuilder::FromKeys({10, 20, 30});
+
+  auto make_join = [&](JoinKind kind, bool build_left, bool attach_rf) {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.build_left = build_left;
+    spec.left_schema = build_left ? build_schema : probe_schema;
+    spec.right_schema = build_left ? probe_schema : build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto join_ctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink build_sink(join_ctx, "PrefilterBuild");
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    EXPECT_EQ(build_sink.Init(&pctx, 1), Status::kSuccess);
+    DataChunk bchunk(build_schema, build_rows.size());
+    for (const Row& br : build_rows) bchunk.Append(br);
+    EXPECT_EQ(build_sink.Consume(&pctx, 0, bchunk), Status::kSuccess);
+    EXPECT_TRUE(build_sink.Finalize(&pctx).HasValue());
+    if (attach_rf) {
+      join_ctx->runtime_filter = rf;
+      join_ctx->dynamic_filter_published = false;
+    }
+    return join_ctx;
+  };
+
+  auto drain = [&](const std::shared_ptr<OocHashJoinContext>& join_ctx,
+                   std::vector<DataChunk> chunks, size_t max_rows,
+                   std::string* explain_out = nullptr) {
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    auto probe_src = std::make_shared<ChunkVectorSource>(std::move(chunks));
+    OocAdaptiveHashProbeSource src(join_ctx, std::move(probe_src), {},
+                                   "PrefilterProbe");
+    EXPECT_EQ(src.Open(&pctx), Status::kSuccess);
+    std::vector<Row> out;
+    DataChunk ch;
+    while (true) {
+      auto has = src.NextBatch(&pctx, &ch, max_rows);
+      EXPECT_TRUE(has.HasValue()) << has.GetStatus();
+      if (!has.HasValue() || !has.Value()) break;
+      for (size_t i = 0; i < ch.Size(); ++i) out.push_back(ch.RowAt(i));
+    }
+    if (explain_out != nullptr) {
+      std::ostringstream oss;
+      src.DumpExplain(oss, 0);
+      *explain_out = oss.str();
+    }
+    return out;
+  };
+
+  // 200 rows: only 4 survive NULL and RF filtering (at indices 0, 70, 140,
+  // 199), so compaction packs all 4 into a single FindBatch call instead of
+  // probing 4 separate 64-row windows.
+  DataChunk sparse(probe_schema, 200);
+  size_t expected_nulls = 0;
+  size_t expected_rf_rej = 0;
+  for (int64_t i = 0; i < 200; ++i) {
+    if (i == 0 || i == 140) {
+      sparse.Append(Row({Value(int64_t{10}), Value(i)}));
+    } else if (i == 70) {
+      sparse.Append(Row({Value(int64_t{20}), Value(i)}));
+    } else if (i == 199) {
+      sparse.Append(Row({Value(int64_t{30}), Value(i)}));
+    } else if (i % 3 == 0) {
+      sparse.Append(Row({Value(), Value(i)}));
+      ++expected_nulls;
+    } else {
+      sparse.Append(Row({Value(int64_t{1000 + i}), Value(i)}));
+      ++expected_rf_rej;
+    }
+  }
+
+  auto inner_ctx = make_join(JoinKind::kInner, false, true);
+  const bool native = static_cast<bool>(inner_ctx->hash_index.Probe());
+  std::string inner_dump;
+  const auto inner_rows = drain(inner_ctx, {sparse}, 1024, &inner_dump);
+
+  ASSERT_EQ(inner_rows.size(), 6U);
+  EXPECT_EQ(inner_ctx->probe_stats.actual_probe_rows, 200U);
+  EXPECT_EQ(inner_ctx->probe_stats.dynamic_filter_probe_rows, 200U);
+  EXPECT_EQ(inner_ctx->probe_stats.dynamic_filter_null_rejected,
+            expected_nulls);
+  EXPECT_EQ(inner_ctx->probe_stats.dynamic_filter_rejected, expected_rf_rej);
+  if (native) {
+    EXPECT_EQ(inner_ctx->probe_stats.jit_probe_batches, 1U) << inner_dump;
+  }
+
+  // Suspending mid duplicate chain with max_rows=1 must keep row results and
+  // filter accounting exact without double-counting lookahead rows.
+  auto step_ctx = make_join(JoinKind::kInner, false, true);
+  const auto step_rows = drain(step_ctx, {sparse}, 1);
+
+  EXPECT_EQ(step_rows, inner_rows);
+  EXPECT_EQ(step_ctx->probe_stats.actual_probe_rows, 200U);
+  EXPECT_EQ(step_ctx->probe_stats.dynamic_filter_probe_rows, 200U);
+  EXPECT_EQ(step_ctx->probe_stats.dynamic_filter_null_rejected, expected_nulls);
+  EXPECT_EQ(step_ctx->probe_stats.dynamic_filter_rejected, expected_rf_rej);
+
+  // All-rejected (NULL + RF-rejected) chunk never invokes FindBatch.
+  DataChunk rejected(probe_schema, 80);
+  for (int64_t i = 0; i < 80; ++i) {
+    rejected.Append(i % 2 == 0 ? Row({Value(), Value(i)})
+                               : Row({Value(int64_t{500 + i}), Value(i)}));
+  }
+  auto rej_ctx = make_join(JoinKind::kInner, false, true);
+  const auto rej_rows = drain(rej_ctx, {rejected}, 1024);
+
+  EXPECT_TRUE(rej_rows.empty());
+  EXPECT_EQ(rej_ctx->probe_stats.jit_probe_batches, 0U);
+  EXPECT_EQ(rej_ctx->probe_stats.dynamic_filter_null_rejected, 40U);
+  EXPECT_EQ(rej_ctx->probe_stats.dynamic_filter_rejected, 40U);
+
+  // Selection vector with repeated rows across semi, anti, null-aware anti,
+  // and build-only outer (LEFT JOIN with build_left=true).
+  DataChunk selected(probe_schema, 5);
+  selected.Append(Row({Value(), Value(int64_t{0})}));
+  selected.Append(Row({Value(int64_t{10}), Value(int64_t{1})}));
+  selected.Append(Row({Value(int64_t{99}), Value(int64_t{2})}));
+  selected.Append(Row({Value(int64_t{20}), Value(int64_t{3})}));
+  selected.Append(Row({Value(), Value(int64_t{4})}));
+  selected.SetSelection(std::array<uint32_t, 6>{0, 2, 1, 4, 1, 3});
+
+  const auto semi_rows =
+      drain(make_join(JoinKind::kSemi, false, true), {selected}, 1024);
+  EXPECT_EQ(semi_rows, (std::vector<Row>{
+                           Row({Value(int64_t{10}), Value(int64_t{1})}),
+                           Row({Value(int64_t{10}), Value(int64_t{1})}),
+                           Row({Value(int64_t{20}), Value(int64_t{3})}),
+                       }));
+
+  const auto anti_rows =
+      drain(make_join(JoinKind::kAnti, false, true), {selected}, 1024);
+  EXPECT_EQ(anti_rows, (std::vector<Row>{
+                           Row({Value(), Value(int64_t{0})}),
+                           Row({Value(int64_t{99}), Value(int64_t{2})}),
+                           Row({Value(), Value(int64_t{4})}),
+                       }));
+
+  const auto naa_rows =
+      drain(make_join(JoinKind::kNullAwareAnti, false, true), {selected}, 1024);
+  EXPECT_EQ(naa_rows, (std::vector<Row>{
+                          Row({Value(int64_t{99}), Value(int64_t{2})}),
+                      }));
+
+  const auto outer_rows =
+      drain(make_join(JoinKind::kLeftOuter, true, true), {selected}, 1024);
+  // Two probe rows with k=10 (x2 build) + one k=20 (x1 build) + unmatched
+  // build row k=30 padded with NULL probe columns = 6 rows.
+  ASSERT_EQ(outer_rows.size(), 6U);
+  EXPECT_EQ(std::ranges::count_if(outer_rows,
+                                  [](const Row& r) {
+                                    return r[0] == Value(int64_t{30}) &&
+                                           r[2].IsNull() && r[3].IsNull();
+                                  }),
+            1);
+}
+
 }  // namespace
 }  // namespace tinylamb

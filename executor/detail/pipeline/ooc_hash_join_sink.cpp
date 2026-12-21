@@ -1304,21 +1304,61 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   // Consume a bounded window so a suspended duplicate chain never owns
   // pointers into a previous probe batch. Filtering and accounting remain
   // in logical row order, even when the selection repeats a physical row.
-  std::array<size_t, 64> matches;
-  size_t begin = 0, end = 0;
+  constexpr size_t kProbeBatchSize = 64;
+  constexpr size_t kProbeScanLimit = 256;
+  std::array<size_t, kProbeBatchSize> matches;
+  std::array<int64_t, kProbeBatchSize> live_keys;
+  std::array<uint32_t, kProbeBatchSize> live_rows;
+  size_t begin = 0, end = 0, live_count = 0, live_cursor = 0;
+  const bool filter_rf = !is_anti && check_rf;
+  const bool may_skip =
+      keys.null_bitmap != nullptr || keys.rows.indices != nullptr || filter_rf;
   bool native =
       keys.format != VectorFormat::kConstant && keys.ints && index.Probe();
   auto find = [&](size_t r) {
     if (native && r >= end) {
       begin = r;
-      end = r + std::min(n - r, matches.size());
-      native = index.Probe().FindBatch(
-          slots.heads, slots.mask, slots.keys, keys.ints, keys.rows.indices,
-          keys.rows.base, begin, end - begin, matches.data());
+      if (!may_skip) {
+        end = r + std::min(n - r, matches.size());
+        native = index.Probe().FindBatch(
+            slots.heads, slots.mask, slots.keys, keys.ints, keys.rows.indices,
+            keys.rows.base, begin, end - begin, matches.data());
+      } else {
+        // Compact only non-NULL, RF-passing rows into a dense buffer so
+        // rejected rows never trigger random hash-table probes and
+        // kNullRowIndex entries are never dereferenced.
+        const size_t scan_end = r + std::min(n - r, kProbeScanLimit);
+        live_count = 0;
+        live_cursor = 0;
+        // Caller already verified row `r` is non-NULL and passed `rf`.
+        live_keys[live_count] = keys.IntAt(r);
+        live_rows[live_count] = static_cast<uint32_t>(r);
+        ++live_count;
+        size_t j = r + 1;
+        for (; j < scan_end && live_count < matches.size(); ++j) {
+          if (keys.IsNull(j)) continue;
+          const int64_t k = keys.IntAt(j);
+          if (filter_rf && rf->Reject(k)) continue;
+          live_keys[live_count] = k;
+          live_rows[live_count] = static_cast<uint32_t>(j);
+          ++live_count;
+        }
+        end = j;
+        native = index.Probe().FindBatch(slots.heads, slots.mask, slots.keys,
+                                         live_keys.data(), nullptr, 0, 0,
+                                         live_count, matches.data());
+      }
       // Count actual native calls, not rows scanned or duplicate-chain resumes.
-      if (native) ++stats.jit_probe_batches;
+      if (native) {
+        ++stats.jit_probe_batches;
+      } else {
+        end = 0;
+        live_count = 0;
+      }
     }
-    if (native) return matches[r - begin];
+    if (native) {
+      return may_skip ? matches[live_cursor++] : matches[r - begin];
+    }
     const auto k = keys.IntAt(r);
     return index.Find(HashInt64Key(k), k, {});
   };
@@ -1328,7 +1368,7 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
     size_t entry = *ccur;
     if (entry == kNil) {
 #if defined(__GNUC__) || defined(__clang__)
-      if (!native && prefetch && r + 8 < n) {
+      if (!native && prefetch && r + 8 < n && !keys.IsNull(r + 8)) {
         const size_t pb =
             static_cast<size_t>(HashInt64Key(keys.IntAt(r + 8))) & slots.mask;
         __builtin_prefetch(&slots.heads[pb], 0, 1);
@@ -1353,8 +1393,17 @@ bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       }
       if (check_rf) {
         ++df_probe;
-        if (is_null || rf->Reject(keys.IntAt(r))) {
-          ++(is_null ? df_null_rej : df_rej);
+        if (is_null) {
+          ++df_null_rej;
+          ++(*rcur);
+          continue;
+        }
+        const bool rejected =
+            (native && r < end)
+                ? (live_cursor >= live_count || live_rows[live_cursor] != r)
+                : rf->Reject(keys.IntAt(r));
+        if (rejected) {
+          ++df_rej;
           ++(*rcur);
           continue;
         }
