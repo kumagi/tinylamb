@@ -3832,14 +3832,14 @@ void Database::FlushPendingStatsModificationCounts() {
       TransactionStats().active_transactions != 0) {
     return;
   }
-  std::vector<std::pair<std::string, uint64_t>> dirty;
+  std::vector<std::string> dirty;
   {
-    // Snapshot under stats_freshness_mu_ and release before touching catalog or
-    // transactions so stats_freshness_mu_ stays a strict leaf lock.
+    // Snapshot candidate names under stats_freshness_mu_ and release before
+    // opening a transaction or taking catalog_mu_ (strict leaf lock).
     std::scoped_lock lock(stats_freshness_mu_);
     for (const auto& [name, st] : stats_freshness_) {
-      if (st.committed_mutations > 0) {
-        dirty.emplace_back(name, st.committed_mutations);
+      if (st.committed_mutations > 0 && !st.in_flight) {
+        dirty.push_back(name);
       }
     }
   }
@@ -3852,10 +3852,24 @@ void Database::FlushPendingStatsModificationCounts() {
     TransactionContext flush_ctx = BeginContext();
     {
       std::scoped_lock cat_lock(catalog_mu_);
-      if (flush_ctx.txn_.HasOtherCatalogDirtyTransactions()) {
+      if (flush_ctx.txn_.HasOtherCatalogDirtyTransactions() ||
+          flush_ctx.txn_.SnapshotTimestamp() < LastCatalogCommitTimestamp()) {
         ok = false;
       } else {
-        for (const auto& [name, mods] : dirty) {
+        for (const std::string& name : dirty) {
+          // Re-read under stats_freshness_mu_ (leaf lock below catalog_mu_) so
+          // a concurrent ANALYZE that reset committed_mutations before we
+          // acquired catalog_mu_ is never overwritten with a stale count.
+          uint64_t mods = 0;
+          {
+            std::scoped_lock lock(stats_freshness_mu_);
+            const auto it = stats_freshness_.find(name);
+            if (it == stats_freshness_.end() || it->second.in_flight ||
+                it->second.committed_mutations == 0) {
+              continue;
+            }
+            mods = it->second.committed_mutations;
+          }
           auto tbl_or = GetTable(flush_ctx, name);
           if (!tbl_or.HasValue()) {
             continue;
