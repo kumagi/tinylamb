@@ -23,8 +23,12 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
 #include <llvm/Config/llvm-config.h>
+#if __has_include(<llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>)
+#include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
+#endif
 #include <llvm/ExecutionEngine/Orc/Core.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -32,7 +36,9 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/ModRef.h>
 #pragma GCC diagnostic pop
 #endif
 
@@ -412,6 +418,36 @@ inline llvm::Function* IntrinsicDecl(llvm::Module* module,
 #endif
 }
 
+// LLVM 21 replaced Attribute::NoCapture with captures(none).
+inline void AddNoCaptureParamAttr(llvm::Function* fn, unsigned idx) {
+#if LLVM_VERSION_MAJOR >= 21
+  fn->addParamAttr(idx, llvm::Attribute::getWithCaptureInfo(
+                            fn->getContext(), llvm::CaptureInfo::none()));
+#else
+  fn->addParamAttr(idx, llvm::Attribute::NoCapture);
+#endif
+}
+
+inline void SetFunctionMemoryEffects(llvm::Function* fn,
+                                     llvm::MemoryEffects effects) {
+  fn->setMemoryEffects(effects);
+}
+
+inline void SetCallMemoryEffects(llvm::CallInst* call,
+                                 llvm::MemoryEffects effects) {
+  call->setMemoryEffects(effects);
+}
+
+// Restricts IR-visible memory (ArgMem and Other) while keeping InaccessibleMem
+// and any LLVM 20/21+ auxiliary locations (such as ErrnoMem) as ModRef without
+// naming version-specific IRMemLocation enumerators.
+inline llvm::MemoryEffects HelperMemoryEffects(llvm::ModRefInfo arg_mem,
+                                               llvm::ModRefInfo other_mem) {
+  return llvm::MemoryEffects::unknown()
+      .getWithModRef(llvm::IRMemLocation::ArgMem, arg_mem)
+      .getWithModRef(llvm::IRMemLocation::Other, other_mem);
+}
+
 struct IrUnit {
   std::unique_ptr<llvm::LLVMContext> ctx;
   std::unique_ptr<llvm::Module> mod;
@@ -437,7 +473,9 @@ struct IrUnit {
       llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args, llvm::StringRef name,
       llvm::GlobalValue::LinkageTypes linkage = llvm::Function::ExternalLinkage,
       llvm::ArrayRef<unsigned> noalias_args = {},
-      llvm::ArrayRef<unsigned> readonly_args = {}) const {
+      llvm::ArrayRef<unsigned> readonly_args = {},
+      llvm::ArrayRef<unsigned> writeonly_args = {},
+      llvm::ArrayRef<unsigned> nocapture_args = {}) const {
     auto* fn = llvm::Function::Create(llvm::FunctionType::get(ret, args, false),
                                       linkage, name, *mod);
     for (unsigned idx : noalias_args) {
@@ -446,6 +484,26 @@ struct IrUnit {
     for (unsigned idx : readonly_args) {
       fn->addParamAttr(idx, llvm::Attribute::ReadOnly);
     }
+    for (unsigned idx : writeonly_args) {
+      fn->addParamAttr(idx, llvm::Attribute::WriteOnly);
+    }
+    for (unsigned idx : nocapture_args) {
+      AddNoCaptureParamAttr(fn, idx);
+    }
+    return fn;
+  }
+  [[nodiscard]] llvm::Function* DeclareHelper(
+      llvm::StringRef name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args,
+      llvm::MemoryEffects effects, llvm::ArrayRef<unsigned> readonly_args = {},
+      llvm::ArrayRef<unsigned> nocapture_args = {}) const {
+    if (auto* existing = mod->getFunction(name)) {
+      return existing;
+    }
+    auto* fn = CreateFn(ret, args, name, llvm::Function::ExternalLinkage, {},
+                        readonly_args, {}, nocapture_args);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    SetFunctionMemoryEffects(fn, effects);
     return fn;
   }
   [[nodiscard]] llvm::BasicBlock* BB(llvm::Function* fn,
