@@ -1499,6 +1499,8 @@ void ColumnVector::AppendDictCodeBatch(
     const std::shared_ptr<const std::vector<std::string>>& dict,
     const uint8_t* codes, const uint8_t* nulls, size_t count,
     ZoneMap* zone_map) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::AppendDictCodeBatch during active direct write");
   if (count == 0 || codes == nullptr || dict == nullptr || dict->empty()) {
     return;
   }
@@ -1883,13 +1885,24 @@ ColumnVector::DirectWrite ColumnVector::BeginDirectWrite(
       std::vector<StringSlice>().swap(string_slices_);
     }
     string_arena_.reset();
-  } else if (string_arena_ && string_arena_.use_count() != 1) {
-    string_arena_.reset();
+    if (retained_arenas_.capacity() > 0) {
+      std::vector<std::shared_ptr<const StringArena>>().swap(retained_arenas_);
+    }
+    if (strings_.capacity() > 0) {
+      std::vector<std::string>().swap(strings_);
+    }
+    if (dict_codes_.capacity() > 0) {
+      std::vector<uint8_t>().swap(dict_codes_);
+    }
+  } else {
+    if (string_arena_ && string_arena_.use_count() != 1) {
+      string_arena_.reset();
+    }
+    retained_arenas_.clear();
+    strings_.clear();
+    dict_codes_.clear();
   }
-  retained_arenas_.clear();
-  strings_.clear();
   strings_materialized_ = true;
-  dict_codes_.clear();
   dict_entries_.reset();
   dict_materialized_ = true;
   if (nested_.capacity() > 0) {
@@ -2060,6 +2073,10 @@ void ColumnVector::CommitDirectWrite(size_t actual_rows, bool has_nulls,
         assert((string_slices_[i].IsInlined() ||
                 string_slices_[i].tail.ptr != nullptr) &&
                "CommitDirectWrite out-of-line StringSlice has null ptr");
+        assert((string_slices_[i].IsInlined() ||
+                std::memcmp(string_slices_[i].prefix,
+                            string_slices_[i].tail.ptr, 4) == 0) &&
+               "CommitDirectWrite out-of-line StringSlice prefix mismatch");
       }
     }
   } else if (type_ == ValueType::kTime) {
@@ -2167,6 +2184,8 @@ void ColumnVector::Reset() {
 }
 
 void ColumnVector::Reserve(size_t capacity) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::Reserve during active direct write");
   null_bitmap_.reserve((capacity + 63) / 64);
   VisitColStorage(type_, heterogeneous_, decimal_layout_, decimal_fallback_,
                   integers_, doubles_, decimals128_, timestamps_,
@@ -2175,6 +2194,8 @@ void ColumnVector::Reserve(size_t capacity) {
 }
 
 void ColumnVector::ReserveAdditional(size_t extra) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::ReserveAdditional during active direct write");
   if (extra == 0) {
     return;
   }
@@ -2612,6 +2633,10 @@ void DataChunk::MaterializeSelection(DataChunk* scratch) {
 }
 
 void DataChunk::CommitBatchAppend(size_t appended_rows) {
+  for (const ColumnVector& col : columns_) {
+    CHECK_MSG(!col.HasActiveDirectWrite(),
+              "DataChunk::CommitBatchAppend with uncommitted direct write");
+  }
   if (has_selection_) {
     MaterializeSelection();
   }
@@ -2621,10 +2646,6 @@ void DataChunk::CommitBatchAppend(size_t appended_rows) {
   if (columns_.empty()) {
     size_ += appended_rows;
     return;
-  }
-  for (const ColumnVector& col : columns_) {
-    CHECK_MSG(!col.HasActiveDirectWrite(),
-              "DataChunk::CommitBatchAppend with uncommitted direct write");
   }
   size_t min_col_size = columns_.front().Size();
   for (size_t i = 1; i < columns_.size(); ++i) {

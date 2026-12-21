@@ -2755,8 +2755,8 @@ TEST(DataChunkTest, DirectWriteFixedWidthTypesNullBitmapAndGeneration) {
     for (size_t i = 0; i < actual; ++i) {
       dst[i] = static_cast<int64_t>(i) - 10;
     }
-    // Dirty all words, then mark only row 0 and the last row as NULL (plus
-    // dirty trailing bits past `actual`).
+    // Clear all words, then mark only row 0 as NULL (plus dirty trailing bits
+    // past `actual`).
     for (size_t wi = 0; wi < w.null_words; ++wi) {
       w.null_bitmap[wi] = 0;
     }
@@ -3127,11 +3127,29 @@ TEST(DataChunkTest, DirectWriteDataChunkPhysicalSizeReuseAndTypeSwitch) {
 
   // Same-type reuse after Reset keeps backing allocation; switching type drops
   // stale other-type capacity.
+  // Materialize strings before Reset so switching to a non-string type verifies
+  // that strings_ and dict_codes_ release heap capacity as well.
+  ASSERT_GT(dps.ColumnAt(1).StringData().capacity(), 0U);
   const void* first_ptr = wi.data;
   dps.Reset();
   const auto wi2 = dps.ColumnAt(0).BeginDirectWrite(ValueType::kInt64, 8);
   EXPECT_EQ(wi2.data, first_ptr);
+  EXPECT_DEATH(dps.CommitBatchAppend(0), "uncommitted direct write");
   dps.ColumnAt(0).AbortDirectWrite();
+
+  const auto dict = std::make_shared<std::vector<std::string>>(
+      std::vector<std::string>{"alpha", "beta"});
+  const std::array<uint8_t, 2> codes{0, 1};
+  dps.ColumnAt(1).AppendDictCodeBatch(dict, codes.data(), nullptr, 2);
+  EXPECT_TRUE(dps.ColumnAt(1).HasDictCodes());
+  dps.ColumnAt(1).Reset();
+  const auto ws_to_i = dps.ColumnAt(1).BeginDirectWrite(ValueType::kInt64, 4);
+  EXPECT_NE(ws_to_i.data, nullptr);
+  EXPECT_EQ(dps.ColumnAt(1).StringData().capacity(), 0U);
+  EXPECT_EQ(dps.ColumnAt(1).StringSlices().capacity(), 0U);
+  EXPECT_FALSE(dps.ColumnAt(1).HasDictCodes());
+  EXPECT_EQ(dps.ColumnAt(1).DictCodes(), nullptr);
+  dps.ColumnAt(1).AbortDirectWrite();
 
   const auto wd = dps.ColumnAt(0).BeginDirectWrite(ValueType::kDouble, 4);
   EXPECT_NE(wd.data, nullptr);

@@ -651,7 +651,11 @@ class ColumnVector {
   }
 
   [[nodiscard]] bool IsUnsigned() const { return unsigned_; }
-  void SetUnsigned(bool value) { unsigned_ = value; }
+  void SetUnsigned(bool value) {
+    assert(!direct_write_active_ &&
+           "ColumnVector::SetUnsigned during active direct write");
+    unsigned_ = value;
+  }
   [[nodiscard]] bool IsHeterogeneous() const { return heterogeneous_; }
   [[nodiscard]] bool AllowHeterogeneous() const noexcept {
     return allow_heterogeneous_;
