@@ -659,6 +659,10 @@ std::optional<std::vector<NamedExpression>> BranchOutputColumns(
       return !be.target_list.empty() ? be.target_list
                                      : SchemaToTargets(be.output_schema);
     }
+    if (be.operation == Op::kDerivedPlan && be.derived_plan != nullptr &&
+        be.derived_plan->GetSchema().ColumnCount() > 0) {
+      return SchemaToTargets(be.derived_plan->GetSchema());
+    }
   }
   if (branch.relations.size() == 1) {
     const auto& sc = memo.GetTableSchemas();

@@ -2385,6 +2385,19 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     }
     req_cols.push_back(ColOf(e));
   }
+  if (children[0] == nullptr) {
+    return Status::kNotImplemented;
+  }
+  const Schema& first_sc = children[0]->GetSchema();
+  std::vector<size_t> req_slots;
+  req_slots.reserve(req_cols.size());
+  for (const ColumnName& cn : req_cols) {
+    const int off = first_sc.Offset(cn);
+    if (off < 0) {
+      return Status::kNotImplemented;
+    }
+    req_slots.push_back(static_cast<size_t>(off));
+  }
   cascades::Memo memo;
   std::vector<cascades::GroupId> kid_groups;
   std::vector<std::string> all_rels;
@@ -2393,6 +2406,18 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
   for (size_t ci = 0; ci < children.size(); ++ci) {
     if (children[ci] == nullptr) {
       return Status::kNotImplemented;
+    }
+    const Schema& csc = children[ci]->GetSchema();
+    if (csc.ColumnCount() != first_sc.ColumnCount()) {
+      return Status::kNotImplemented;
+    }
+    for (size_t ki = 0; ki < req_slots.size(); ++ki) {
+      const Collation want = CollationFromName(order_collations[ki]);
+      const auto have =
+          static_cast<Collation>(csc.GetColumn(req_slots[ki]).GetCollation());
+      if (want != have) {
+        return Status::kNotImplemented;
+      }
     }
     const std::string rel = "$setop_" + std::to_string(ci);
     if (!memo.RegisterAuxRelation(rel)) {

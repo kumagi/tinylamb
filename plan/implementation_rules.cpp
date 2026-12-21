@@ -3488,6 +3488,20 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
           {oexprs[i], asc[i], i < nf.size() ? nf[i] : std::nullopt, key_coll});
     }
   }
+  const Schema& first_sc = a.ch.front().plan->GetSchema();
+  std::vector<int> key_slots;
+  bool can_merge = !oexprs.empty();
+  if (can_merge) {
+    key_slots.reserve(a.req.ordering.size());
+    for (const CN& cn : a.req.ordering) {
+      const int off = first_sc.Offset(cn);
+      if (off < 0) {
+        can_merge = false;
+        break;
+      }
+      key_slots.push_back(off);
+    }
+  }
   std::vector<Plan> plans;
   std::vector<Plan> raw_plans;
   double in_rows = 0, min_rows = a.ch.front().estimated_rows;
@@ -3496,16 +3510,37 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   for (const BP& ch : a.ch) {
     Plan p = ch.plan;
     raw_plans.push_back(p);
-    if (!oexprs.empty() &&
-        (!c::SatisfiesOrderingCollation(p, a.req) ||
-         !p->IsOrderedBy(oexprs, asc, a.req.sort_nulls_first))) {
-      const c::MemoryBudget smem =
-          c::EffectiveMemoryBudget(a.ctx, p->GetSchema(), size_t{64} << 20, 64);
-      p = MakeSortPlan(std::move(p), okeys, ch.estimated_rows);
-      merge_sort_cost += SortCmpCost(ch.estimated_rows) + ch.estimated_rows +
-                         c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
-                                                    ch.estimated_rows, smem);
-      any_child_sorted = true;
+    if (can_merge) {
+      const Schema& csc = p->GetSchema();
+      Exprs cexprs = oexprs;
+      std::vector<SortKey> ckeys = okeys;
+      for (size_t i = 0; i < key_slots.size(); ++i) {
+        const int slot = key_slots[i];
+        if (static_cast<size_t>(slot) >= csc.ColumnCount()) {
+          can_merge = false;
+          break;
+        }
+        if (csc.Offset(a.req.ordering[i]) != slot) {
+          const CN& ccol = csc.GetColumn(static_cast<size_t>(slot)).Name();
+          if (csc.Offset(ccol) != slot) {
+            can_merge = false;
+            break;
+          }
+          cexprs[i] = ColumnValueExp(ccol);
+          ckeys[i].expression = cexprs[i];
+        }
+      }
+      if (can_merge && (!c::SatisfiesOrderingCollation(p, a.req) ||
+                        !p->IsOrderedBy(cexprs, asc, a.req.sort_nulls_first))) {
+        const c::MemoryBudget smem = c::EffectiveMemoryBudget(
+            a.ctx, p->GetSchema(), size_t{64} << 20, 64);
+        p = MakeSortPlan(std::move(p), std::move(ckeys), ch.estimated_rows);
+        merge_sort_cost +=
+            SortCmpCost(ch.estimated_rows) + ch.estimated_rows +
+            c::EstimateMemorySpillCost(c::OperatorCostKind::kSort,
+                                       ch.estimated_rows, smem);
+        any_child_sorted = true;
+      }
     }
     plans.push_back(std::move(p));
     in_rows += ch.estimated_rows;
@@ -3524,6 +3559,12 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   const double out_rows =
       is_u ? in_rows : (is_i ? min_rows : a.ch.front().estimated_rows);
   Alts alts;
+  if (!oexprs.empty() && !can_merge) {
+    alts.push_back(
+        MkAlt(make_shared<SetOperationPlan>(std::move(raw_plans), op), op_cost,
+              out_rows));
+    return alts;
+  }
   alts.push_back(MkAlt(
       make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
       op_cost + merge_sort_cost, out_rows));
