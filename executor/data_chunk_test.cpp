@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include "common/parallel_work.hpp"
 #include "common/query_grant.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/selection.hpp"
 #include "executor/simd_comparison.hpp"
@@ -2726,6 +2728,424 @@ TEST(DataChunkTest, NativeTemporalColumnVectorAndUnifiedFormatContract) {
   ColumnVector text_iv(ValueType::kVarChar, 2);
   text_iv.Append(Value::Interval({.days = 1}));
   EXPECT_TRUE(text_iv.IsHeterogeneous());
+}
+
+TEST(DataChunkTest, DirectWriteFixedWidthTypesNullBitmapAndGeneration) {
+  // Trailing unused null-bitmap bits and extra words must be cleared across
+  // word boundaries; Size() remains 0 until CommitDirectWrite.
+  for (const size_t actual : {size_t{0}, size_t{1}, size_t{63}, size_t{64},
+                              size_t{65}, size_t{129}}) {
+    ColumnVector col(ValueType::kInt64, 0);
+    const UnifiedVectorFormat before = col.ToUnifiedFormat();
+    const uint64_t g0 = col.Generation();
+
+    const auto w = col.BeginDirectWrite(ValueType::kInt64, 192);
+    EXPECT_TRUE(col.HasActiveDirectWrite());
+    EXPECT_EQ(col.Size(), 0U);
+    EXPECT_TRUE(col.Empty());
+    EXPECT_FALSE(before.IsValid());
+    EXPECT_GT(col.Generation(), g0);
+    EXPECT_FALSE(col.RebindEmptyType(ValueType::kDouble, false));
+    EXPECT_EQ(w.capacity, 192U);
+    EXPECT_EQ(w.null_words, 3U);
+    EXPECT_EQ(col.BufferBytes(),
+              192U * sizeof(int64_t) + 3U * sizeof(uint64_t));
+
+    auto* dst = static_cast<int64_t*>(w.data);
+    for (size_t i = 0; i < actual; ++i) {
+      dst[i] = static_cast<int64_t>(i) - 10;
+    }
+    // Dirty all words, then mark only row 0 and the last row as NULL (plus
+    // dirty trailing bits past `actual`).
+    for (size_t wi = 0; wi < w.null_words; ++wi) {
+      w.null_bitmap[wi] = 0;
+    }
+    if (actual > 0) {
+      w.null_bitmap[0] |= uint64_t{1};
+      const size_t rem = actual & 63U;
+      const size_t last_w = (actual - 1) / 64;
+      if (rem != 0) {
+        w.null_bitmap[last_w] |= ~((uint64_t{1} << rem) - 1ULL);
+      }
+      if (last_w + 1 < w.null_words) {
+        w.null_bitmap[last_w + 1] = ~uint64_t{0};
+      }
+    }
+
+    const uint64_t g1 = col.Generation();
+    ZoneMap zm;
+    zm.AddInt(999999);  // stale entry must be reset on commit
+    col.CommitDirectWrite(actual, /*has_nulls=*/true, &zm);
+
+    EXPECT_FALSE(col.HasActiveDirectWrite());
+    EXPECT_EQ(col.Size(), actual);
+    EXPECT_GT(col.Generation(), g1);
+    EXPECT_EQ(col.IntegerData().size(), actual);
+    if (actual == 0) {
+      EXPECT_TRUE(col.NullBitmap().empty());
+      EXPECT_EQ(col.BufferBytes(), 0U);
+      EXPECT_FALSE(zm.Initialized());
+    } else {
+      const size_t words = ((actual - 1) / 64) + 1;
+      ASSERT_EQ(col.NullBitmap().size(), words);
+      const size_t rem = actual & 63U;
+      if (rem != 0) {
+        EXPECT_EQ(col.NullBitmap().back() >> rem, 0ULL) << "actual=" << actual;
+      }
+      EXPECT_EQ(col.BufferBytes(),
+                actual * sizeof(int64_t) + words * sizeof(uint64_t));
+      EXPECT_TRUE(col.IsNull(0));
+      for (size_t i = 1; i < actual; ++i) {
+        EXPECT_FALSE(col.IsNull(i));
+        EXPECT_EQ(col.ValueAt(i), Value(static_cast<int64_t>(i) - 10));
+      }
+      EXPECT_EQ(zm.NullCount(), 1U);
+      EXPECT_EQ(zm.ValueCount(), actual - 1);
+      if (actual > 1) {
+        EXPECT_EQ(zm.Minimum(), std::optional<Value>(Value(int64_t{-9})));
+        EXPECT_EQ(zm.Maximum(), std::optional<Value>(
+                                    Value(static_cast<int64_t>(actual) - 11)));
+      }
+    }
+  }
+
+  // Conservative has_nulls=true with only trailing-bit garbage clears bitmap.
+  {
+    ColumnVector col(ValueType::kInt64, 0);
+    const auto w = col.BeginDirectWrite(ValueType::kInt64, 64);
+    auto* dst = static_cast<int64_t*>(w.data);
+    dst[0] = 7;
+    dst[1] = 8;
+    w.null_bitmap[0] = ~uint64_t{0x3};
+    col.CommitDirectWrite(2, /*has_nulls=*/true);
+    EXPECT_TRUE(col.NullBitmap().empty());
+    EXPECT_EQ(col.ToUnifiedFormat().null_bitmap, nullptr);
+    EXPECT_EQ(col.BufferBytes(), 2U * sizeof(int64_t));
+  }
+
+  // max_rows == 0 allocates nothing and commits cleanly.
+  {
+    ColumnVector col(ValueType::kVarChar, 0);
+    const auto w = col.BeginDirectWrite(ValueType::kVarChar, 0);
+    EXPECT_EQ(w.data, nullptr);
+    EXPECT_EQ(w.null_bitmap, nullptr);
+    EXPECT_EQ(w.string_arena, nullptr);
+    EXPECT_EQ(w.null_words, 0U);
+    col.CommitDirectWrite(0, /*has_nulls=*/false);
+    EXPECT_EQ(col.Size(), 0U);
+    EXPECT_EQ(col.BufferBytes(), 0U);
+  }
+
+  // Unsigned INT64, DATE, TIME, DOUBLE (with NaN/-0.0), TIMESTAMP, DATETIME.
+  {
+    ColumnVector ucol;
+    const auto w =
+        ucol.BeginDirectWrite(ValueType::kInt64, 2, {.is_unsigned = true});
+    auto* dst = static_cast<int64_t*>(w.data);
+    dst[0] = 0;
+    dst[1] = -1;  // UINT64_MAX
+    ZoneMap zm;
+    ucol.CommitDirectWrite(2, /*has_nulls=*/false, &zm);
+    EXPECT_TRUE(ucol.IsUnsigned());
+    EXPECT_TRUE(ucol.NullBitmap().empty());
+    EXPECT_EQ(ucol.ValueAt(1), Value(int64_t{-1}).WithUnsigned());
+    EXPECT_EQ(zm.ValueCount(), 2U);
+    EXPECT_EQ(zm.Maximum(),
+              std::optional<Value>(Value(int64_t{-1}).WithUnsigned()));
+  }
+  {
+    ColumnVector dcol;
+    const auto w = dcol.BeginDirectWrite(ValueType::kDate, 2);
+    auto* dst = static_cast<int64_t*>(w.data);
+    dst[0] = -100;
+    dst[1] = 200;
+    ZoneMap zm;
+    dcol.CommitDirectWrite(2, false, &zm);
+    EXPECT_EQ(dcol.ValueAt(0), Value::DateFromDays(-100));
+    EXPECT_EQ(zm.Maximum(), std::optional<Value>(Value::DateFromDays(200)));
+  }
+  {
+    ColumnVector tcol;
+    const auto w = tcol.BeginDirectWrite(ValueType::kTime, 3);
+    auto* dst = static_cast<int64_t*>(w.data);
+    dst[0] = kTimeMinNanos;
+    dst[2] = kTimeMaxNanos;
+    w.null_bitmap[0] = uint64_t{1} << 1;
+    ZoneMap zm;
+    tcol.CommitDirectWrite(3, true, &zm);
+    EXPECT_EQ(tcol.ValueAt(0), Value::TimeFromNanos(kTimeMinNanos));
+    EXPECT_TRUE(tcol.IsNull(1));
+    EXPECT_EQ(tcol.ValueAt(2), Value::TimeFromNanos(kTimeMaxNanos));
+    EXPECT_EQ(zm.NullCount(), 1U);
+    EXPECT_EQ(zm.ValueCount(), 2U);
+  }
+  {
+    ColumnVector fcol;
+    const auto w = fcol.BeginDirectWrite(ValueType::kDouble, 3);
+    auto* dst = static_cast<double*>(w.data);
+    dst[0] = -0.0;
+    dst[1] = std::numeric_limits<double>::quiet_NaN();
+    dst[2] = 4.5;
+    ZoneMap zm;
+    fcol.CommitDirectWrite(3, false, &zm);
+    EXPECT_TRUE(std::signbit(fcol.DoubleData()[0]));
+    EXPECT_TRUE(std::isnan(fcol.DoubleData()[1]));
+    EXPECT_TRUE(zm.MayMatch(BinaryOperation::kNotEquals, Value(4.5)));
+    EXPECT_EQ(fcol.BufferBytes(), 3U * sizeof(double));
+  }
+  for (const ValueType vt : {ValueType::kTimestamp, ValueType::kDatetime}) {
+    ColumnVector tscol;
+    const auto w = tscol.BeginDirectWrite(vt, 3);
+    auto* dst = static_cast<TimestampValue*>(w.data);
+    dst[0] = TimestampValue{.seconds = -1, .nanos = 999'999'999, .reserved = 0};
+    dst[2] = TimestampValue{.seconds = 0, .nanos = 0, .reserved = 0};
+    w.null_bitmap[0] = uint64_t{1} << 1;
+    ZoneMap zm;
+    tscol.CommitDirectWrite(3, true, &zm);
+    EXPECT_EQ(tscol.TimestampAt(0), dst[0]);
+    EXPECT_TRUE(tscol.IsNull(1));
+    EXPECT_EQ(tscol.ToUnifiedFormat().TimestampAt(2), dst[2]);
+    EXPECT_EQ(tscol.BufferBytes(),
+              3U * sizeof(TimestampValue) + sizeof(uint64_t));
+    EXPECT_EQ(zm.NullCount(), 1U);
+    EXPECT_EQ(zm.ValueCount(), 2U);
+  }
+}
+
+TEST(DataChunkTest, DirectWritePackedDecimalsAndAllNullScaleAdoption) {
+  ColumnVector d64;
+  const auto w64 = d64.BeginDirectWrite(
+      ValueType::kNumeric, 3,
+      {.decimal_layout = DecimalLayout::kDec64, .decimal_scale = 2});
+  d64.SetDecimalHint(DecimalLayout::kDec128, 5);  // ignored while active
+  EXPECT_EQ(d64.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(d64.DecimalScale(), 2U);
+  auto* p64 = static_cast<int64_t*>(w64.data);
+  p64[0] = kDecimal64MinUnscaled;
+  p64[2] = kDecimal64MaxUnscaled;
+  w64.null_bitmap[0] = uint64_t{1} << 1;
+  ZoneMap zm64;
+  d64.CommitDirectWrite(3, true, &zm64);
+  EXPECT_EQ(d64.NumericAt(0), Decimal64ToNumeric(kDecimal64MinUnscaled, 2));
+  EXPECT_TRUE(d64.IsNull(1));
+  EXPECT_EQ(d64.ToUnifiedFormat().NumericAt(2),
+            Decimal64ToNumeric(kDecimal64MaxUnscaled, 2));
+  EXPECT_EQ(d64.BufferBytes(), 3U * sizeof(int64_t) + sizeof(uint64_t));
+  EXPECT_EQ(zm64.NullCount(), 1U);
+  EXPECT_EQ(zm64.ValueCount(), 2U);
+  // Appending a different scale after non-NULL commit demotes cleanly.
+  d64.Append(Value::Numeric(Numeric128::FromInt64(5, 4)));
+  EXPECT_EQ(d64.GetDecimalLayout(), DecimalLayout::kNone);
+  EXPECT_EQ(d64.NumericAt(3).Scale(), 4U);
+
+  // All-NULL kDec64 commit leaves decimal_has_value_ false so a later Append
+  // with a different scale stays packed.
+  ColumnVector all_null;
+  const auto wn = all_null.BeginDirectWrite(
+      ValueType::kNumeric, 2,
+      {.decimal_layout = DecimalLayout::kDec64, .decimal_scale = 2});
+  wn.null_bitmap[0] = 0x3ULL;
+  all_null.CommitDirectWrite(2, true);
+  all_null.Append(Value::Numeric(Numeric128::FromInt64(123, 4)));
+  EXPECT_EQ(all_null.GetDecimalLayout(), DecimalLayout::kDec64);
+  EXPECT_EQ(all_null.DecimalScale(), 4U);
+  EXPECT_TRUE(all_null.IsNull(0));
+  EXPECT_EQ(all_null.NumericAt(2), Numeric128::FromInt64(123, 4));
+
+  // kDec128 round-trip.
+  ColumnVector d128;
+  const auto w128 = d128.BeginDirectWrite(
+      ValueType::kNumeric, 2,
+      {.decimal_layout = DecimalLayout::kDec128, .decimal_scale = 9});
+  auto* p128 = static_cast<Decimal128Bits*>(w128.data);
+  p128[0] = Decimal128Bits{.lo = 0x098a223fffffffffULL,
+                           .hi = 0x4b3b4ca85a86c47aLL};  // 10^38 - 1
+  p128[1] = Decimal128Bits::FromInt64(-42);
+  d128.CommitDirectWrite(2, false);
+  EXPECT_EQ(d128.GetDecimalLayout(), DecimalLayout::kDec128);
+  EXPECT_EQ(d128.BufferBytes(), 2U * sizeof(Decimal128Bits));
+  EXPECT_EQ(d128.NumericAt(0), p128[0].ToNumeric(9));
+  EXPECT_EQ(d128.NumericAt(1), Decimal64ToNumeric(-42, 9));
+}
+
+TEST(DataChunkTest, DirectWriteStringsBytesZeroPadNullScrubAndArenaRollback) {
+  const std::string long_a(64, 'a');
+  const std::string long_b(16384, 'b');
+  const std::string bin_bytes("ab\0\xff", 4);
+
+  // Abort with no prior arena drops the newly created arena completely.
+  ColumnVector col(ValueType::kVarChar, 0);
+  {
+    const auto w = col.BeginDirectWrite(ValueType::kVarChar, 4);
+    auto* slices = static_cast<StringSlice*>(w.data);
+    slices[0] = w.StoreSlice(long_b);
+    EXPECT_EQ(col.RecycledStringCountForTest(), 1U);
+    const uint64_t g = col.Generation();
+    col.AbortDirectWrite();
+    EXPECT_GT(col.Generation(), g);
+    EXPECT_FALSE(col.HasActiveDirectWrite());
+    EXPECT_EQ(col.Size(), 0U);
+    EXPECT_EQ(col.BufferBytes(), 0U);
+    EXPECT_EQ(col.RecycledStringCountForTest(), 0U);
+    // Idempotent when inactive.
+    const uint64_t g_after = col.Generation();
+    col.AbortDirectWrite();
+    EXPECT_EQ(col.Generation(), g_after);
+  }
+
+  // Commit inline + out-of-line + NULL lane containing a bogus pointer slice.
+  {
+    const auto w = col.BeginDirectWrite(
+        ValueType::kVarChar, 5, {.collation = Collation::kCaseInsensitive});
+    auto* slices = static_cast<StringSlice*>(w.data);
+    slices[0] = w.StoreSlice("");
+    slices[1] = w.StoreSlice("0123456789ab");  // exact kInlineLimit (12)
+    slices[2] = w.StoreSlice(long_a);
+    // Poison NULL lane 3 with a non-dereferenceable pointer; commit must scrub.
+    slices[3].length = 100;
+    slices[3].tail.ptr = reinterpret_cast<const char*>(uintptr_t{0x1});
+    w.null_bitmap[0] = uint64_t{1} << 3;
+    ZoneMap zm;
+    col.CommitDirectWrite(4, true, &zm);
+    col.AbortDirectWrite();  // no-op after commit
+
+    ASSERT_EQ(col.Size(), 4U);
+    EXPECT_EQ(col.ColumnCollation(), Collation::kCaseInsensitive);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_TRUE(col.StringSlices()[i].IsZeroPadded());
+    }
+    EXPECT_EQ(col.StringViewAt(0), "");
+    EXPECT_EQ(col.StringViewAt(1), "0123456789ab");
+    EXPECT_EQ(col.StringViewAt(2), long_a);
+    EXPECT_TRUE(col.IsNull(3));
+    EXPECT_EQ(col.StringViewAt(3), "");
+    // MaterializeStdStrings reads every lane (including NULL lane 3).
+    ASSERT_EQ(col.StringData().size(), 4U);
+    EXPECT_EQ(col.StringData()[2], long_a);
+    EXPECT_EQ(col.StringData()[3], "");
+    EXPECT_EQ(zm.NullCount(), 1U);
+    EXPECT_EQ(zm.ValueCount(), 3U);
+  }
+
+  // Retain col's arena in a second column; Reset + BeginDirectWrite + Abort
+  // must detach and never corrupt the retained string.
+  ColumnVector retained(ValueType::kVarChar, 0);
+  retained.AppendSlice(col, 2, 1);
+  col.Reset();
+  {
+    const auto w = col.BeginDirectWrite(ValueType::kVarChar, 1);
+    static_cast<StringSlice*>(w.data)[0] = w.StoreSlice(std::string(64, 'z'));
+    col.AbortDirectWrite();
+  }
+  EXPECT_EQ(retained.StringViewAt(0), long_a);
+
+  // Recycled arena watermark rollback: keep 1 small slab, drop aborted huge
+  // slab (both via AbortDirectWrite, Reset, 0-row commit, and all-NULL commit).
+  {
+    const auto w = col.BeginDirectWrite(ValueType::kVarChar, 1);
+    static_cast<StringSlice*>(w.data)[0] = w.StoreSlice(long_a);
+    col.CommitDirectWrite(1, false);
+  }
+  col.Reset();
+  ASSERT_EQ(col.RecycledStringCountForTest(), 1U);
+  {
+    const auto w = col.BeginDirectWrite(ValueType::kVarChar, 2);
+    const StringArena::Watermark before = w.string_arena->Mark();
+    static_cast<StringSlice*>(w.data)[0] = w.StoreSlice(long_a);
+    static_cast<StringSlice*>(w.data)[1] = w.StoreSlice(long_b);
+    EXPECT_EQ(col.RecycledStringCountForTest(), 2U);
+    col.AbortDirectWrite();
+    EXPECT_EQ(col.RecycledStringCountForTest(), 1U);
+
+    const auto w2 = col.BeginDirectWrite(ValueType::kVarChar, 1);
+    EXPECT_EQ(w2.string_arena->Mark(), before);
+    static_cast<StringSlice*>(w2.data)[0] = w2.StoreSlice(long_b);
+    EXPECT_EQ(col.RecycledStringCountForTest(), 2U);
+    col.Reset();
+    EXPECT_FALSE(col.HasActiveDirectWrite());
+    EXPECT_EQ(col.RecycledStringCountForTest(), 1U);
+
+    const auto w3 = col.BeginDirectWrite(ValueType::kVarChar, 1);
+    static_cast<StringSlice*>(w3.data)[0] = w3.StoreSlice(long_b);
+    col.CommitDirectWrite(0, false);
+    EXPECT_EQ(col.RecycledStringCountForTest(), 1U);
+
+    const auto w4 = col.BeginDirectWrite(ValueType::kVarChar, 1);
+    static_cast<StringSlice*>(w4.data)[0] = w4.StoreSlice(long_b);
+    w4.null_bitmap[0] = 1ULL;
+    col.CommitDirectWrite(1, true);
+    EXPECT_EQ(col.RecycledStringCountForTest(), 1U);
+    EXPECT_TRUE(col.IsNull(0));
+    EXPECT_EQ(col.StringViewAt(0), "");
+  }
+
+  // kBytes preserves embedded NUL and high bytes with zero-padded slices.
+  ColumnVector bcol;
+  const auto wb = bcol.BeginDirectWrite(ValueType::kBytes, 2);
+  auto* bs = static_cast<StringSlice*>(wb.data);
+  bs[0] = wb.StoreSlice(bin_bytes);
+  bs[1] = wb.StoreSlice(long_a);
+  bcol.CommitDirectWrite(2, false);
+  EXPECT_EQ(bcol.ValueAt(0), Value::Bytes(bin_bytes));
+  EXPECT_EQ(bcol.ValueAt(1), Value::Bytes(long_a));
+  EXPECT_TRUE(bcol.StringSlices()[0].IsZeroPadded());
+}
+
+TEST(DataChunkTest, DirectWriteDataChunkPhysicalSizeReuseAndTypeSwitch) {
+  const Schema schema("dps", {Column("i", ValueType::kInt64),
+                              Column("s", ValueType::kVarChar)});
+  DataChunk dps(schema, 0);
+  const auto wi = dps.ColumnAt(0).BeginDirectWrite(ValueType::kInt64, 8);
+  const auto ws = dps.ColumnAt(1).BeginDirectWrite(ValueType::kVarChar, 8);
+  EXPECT_EQ(dps.PhysicalSize(), 0U);
+  auto* idst = static_cast<int64_t*>(wi.data);
+  auto* sdst = static_cast<StringSlice*>(ws.data);
+  idst[0] = 10;
+  idst[1] = 20;
+  wi.null_bitmap[0] = uint64_t{1} << 2;
+  sdst[0] = ws.StoreSlice("hi");
+  sdst[1] = ws.StoreSlice("a-longer-string-payload");
+  ws.null_bitmap[0] = uint64_t{1} << 2;
+  dps.ColumnAt(0).CommitDirectWrite(3, true, dps.MutableZoneMapAt(0));
+  dps.ColumnAt(1).CommitDirectWrite(3, true);  // ZoneMap omitted -> unknown
+  dps.CommitBatchAppend(3);
+
+  EXPECT_EQ(dps.PhysicalSize(), 3U);
+  EXPECT_EQ(dps.Size(), 3U);
+  EXPECT_EQ(dps.ColumnAt(0).Size(), dps.PhysicalSize());
+  EXPECT_EQ(dps.ColumnAt(1).Size(), dps.PhysicalSize());
+  EXPECT_TRUE(dps.ZoneMapAt(0).Initialized());
+  EXPECT_EQ(dps.ZoneMapAt(0).Minimum(),
+            std::optional<Value>(Value(int64_t{10})));
+  EXPECT_FALSE(dps.ZoneMapAt(1).Initialized());
+
+  DataChunk ref(schema, 0);
+  ref.Append(Row({Value(int64_t{10}), Value("hi")}));
+  ref.Append(Row({Value(int64_t{20}), Value("a-longer-string-payload")}));
+  ref.Append(Row({Value(), Value()}));
+  EXPECT_EQ(EstimateChunkMemoryBytes(dps), EstimateChunkMemoryBytes(ref));
+
+  // Same-type reuse after Reset keeps backing allocation; switching type drops
+  // stale other-type capacity.
+  const void* first_ptr = wi.data;
+  dps.Reset();
+  const auto wi2 = dps.ColumnAt(0).BeginDirectWrite(ValueType::kInt64, 8);
+  EXPECT_EQ(wi2.data, first_ptr);
+  dps.ColumnAt(0).AbortDirectWrite();
+
+  const auto wd = dps.ColumnAt(0).BeginDirectWrite(ValueType::kDouble, 4);
+  EXPECT_NE(wd.data, nullptr);
+  EXPECT_EQ(dps.ColumnAt(0).IntegerData().capacity(), 0U);
+  static_cast<double*>(wd.data)[0] = 3.5;
+  dps.ColumnAt(0).CommitDirectWrite(1, false);
+
+  DataChunk adopted;
+  std::vector<ColumnVector> cols;
+  cols.push_back(std::move(dps.ColumnAt(0)));
+  adopted.AdoptColumns(std::move(cols), 1, nullptr,
+                       /*populate_zone_maps=*/true);
+  EXPECT_EQ(adopted.PhysicalSize(), 1U);
+  EXPECT_EQ(adopted.ZoneMapAt(0).Minimum(), std::optional<Value>(Value(3.5)));
 }
 
 }  // namespace tinylamb

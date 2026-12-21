@@ -190,6 +190,27 @@ class StringArena {
     active_slab_ = 0;
     offset_ = 0;
   }
+  struct Watermark {
+    size_t slab_count{0};
+    size_t active_slab{0};
+    size_t offset{0};
+    [[nodiscard]] bool operator==(const Watermark&) const noexcept = default;
+  };
+  [[nodiscard]] Watermark Mark() const noexcept {
+    return {slabs_.size(), active_slab_, offset_};
+  }
+  void Rewind(Watermark mark) noexcept {
+    assert(mark.slab_count <= slabs_.size());
+    assert(mark.slab_count == 0
+               ? (mark.active_slab == 0 && mark.offset == 0)
+               : (mark.active_slab < mark.slab_count &&
+                  mark.offset <= slabs_[mark.active_slab].size()));
+    if (slabs_.size() > mark.slab_count) {
+      slabs_.resize(mark.slab_count);
+    }
+    active_slab_ = mark.active_slab;
+    offset_ = mark.offset;
+  }
   [[nodiscard]] size_t SlabCount() const noexcept { return slabs_.size(); }
 
  private:
@@ -423,6 +444,61 @@ class ColumnVector {
   // Initializes this column as an O(1) constant vector repeating `value`
   // `count` times without allocating per-row buffers.
   void SetConstant(const Value& value, size_t count);
+
+  // Destination-passing-style (DPS) direct-write protocol (L13) for flat
+  // columns. Callers reserve up to `max_rows` on an empty column (`Size()`
+  // remains 0 until `CommitDirectWrite`), populate `data[0..actual_rows)` and
+  // `null_bitmap` (pre-zeroed to `null_words` words), then call either
+  // `CommitDirectWrite` or `AbortDirectWrite`. Do not copy, move, or append to
+  // the column while a direct write is active.
+  struct DirectWriteOptions {
+    bool is_unsigned{false};
+    DecimalLayout decimal_layout{DecimalLayout::kNone};
+    uint8_t decimal_scale{kUnspecifiedDecimalScale};
+    Collation collation{Collation::kNone};
+  };
+  struct DirectWrite {
+    void* data{nullptr};
+    uint64_t* null_bitmap{nullptr};
+    StringArena* string_arena{nullptr};
+    size_t capacity{0};
+    size_t null_words{0};
+
+    // Builds a zero-padded StringSlice, copying payloads longer than
+    // kInlineLimit into the column's owned StringArena.
+    [[nodiscard]] StringSlice StoreSlice(std::string_view sv) const {
+      if (sv.size() <= StringSlice::kInlineLimit) {
+        return StringSlice::MakeInline(sv);
+      }
+      CHECK_MSG(string_arena != nullptr,
+                "DirectWrite::StoreSlice requires a STRING/BYTES direct write");
+      CHECK_MSG(sv.size() <= UINT32_MAX,
+                "DirectWrite::StoreSlice exceeds uint32_t length");
+      return StringSlice::MakePointer(string_arena->Store(sv),
+                                      static_cast<uint32_t>(sv.size()));
+    }
+  };
+  // Supported types: kInt64 (signed/unsigned), kDate, kTime, kDouble,
+  // kTimestamp, kDatetime, kNumeric (explicit kDec64/kDec128 and scale <= 9),
+  // kVarChar, and kBytes.
+  [[nodiscard]] DirectWrite BeginDirectWrite(ValueType type, size_t max_rows) {
+    return BeginDirectWrite(type, max_rows, DirectWriteOptions{});
+  }
+  [[nodiscard]] DirectWrite BeginDirectWrite(ValueType type, size_t max_rows,
+                                             const DirectWriteOptions& options);
+  // Publishes `actual_rows <= capacity`, trims backing storage to
+  // `actual_rows`, zeroes trailing unused bits in the final null-bitmap word
+  // (clearing the bitmap when `!has_nulls` or all bits are zero), zeroes NULL
+  // StringSlice lanes, bumps `generation_`, and optionally resets+populates
+  // `zone_map`.
+  void CommitDirectWrite(size_t actual_rows, bool has_nulls,
+                         ZoneMap* zone_map = nullptr);
+  // Idempotent rollback: leaves `Size() == 0`, `BufferBytes() == 0`, and
+  // rewinds `string_arena_` to the `BeginDirectWrite` watermark.
+  void AbortDirectWrite() noexcept;
+  [[nodiscard]] bool HasActiveDirectWrite() const noexcept {
+    return direct_write_active_;
+  }
   // Occupied vector slots, excluding capacity, backing arenas and indirect
   // payloads. Reading this must never flatten a constant or dictionary.
   [[nodiscard]] size_t BufferBytes() const noexcept {
@@ -493,7 +569,8 @@ class ColumnVector {
   // Pre-selects a packed decimal layout on an empty kNumeric column (e.g. from
   // a declared NUMERIC(p, s) schema column) before Reserve()/Append().
   void SetDecimalHint(DecimalLayout layout, uint8_t scale) noexcept {
-    if (size_ != 0 || heterogeneous_ || type_ != ValueType::kNumeric) {
+    if (size_ != 0 || direct_write_active_ || heterogeneous_ ||
+        type_ != ValueType::kNumeric) {
       return;
     }
     if ((layout != DecimalLayout::kDec64 && layout != DecimalLayout::kDec128) ||
@@ -586,7 +663,7 @@ class ColumnVector {
   // Returns false (no-op) when non-empty. Callers relying on rebind must check.
   bool RebindEmptyType(ValueType type, bool is_unsigned,
                        Collation collation = Collation::kNone) {
-    if (size_ != 0) {
+    if (size_ != 0 || direct_write_active_) {
       return false;
     }
     type_ = type;
@@ -672,6 +749,7 @@ class ColumnVector {
   void MaterializeDictStrings() const;
   void MaterializeStdStrings() const;
   void PromoteToHeterogeneous();
+  void RewindDirectWriteArena() noexcept;
 
   ValueType type_;
   bool unsigned_{false};
@@ -701,6 +779,10 @@ class ColumnVector {
   std::vector<uint8_t> dict_codes_;
   mutable bool dict_materialized_{true};
   mutable std::vector<Value> nested_;
+  bool direct_write_active_{false};
+  bool direct_write_had_arena_{false};
+  size_t direct_write_capacity_{0};
+  StringArena::Watermark direct_write_arena_mark_{};
   uint64_t generation_{0};
 };
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cctype>
 #include <cmath>
@@ -446,6 +447,8 @@ bool ColumnVector::PrepareAppendScalar(ValueType in_type, bool in_unsigned,
 
 template <typename ValRef>
 void ColumnVector::AppendImpl(ValRef&& value) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::Append during active direct write");
   if (is_constant_) {
     MaterializeConstant();
   }
@@ -513,6 +516,8 @@ void ColumnVector::Append(const Value& value) { AppendImpl(value); }
 void ColumnVector::Append(Value&& value) { AppendImpl(std::move(value)); }
 
 void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::AppendFrom during active direct write");
   assert(index < source.Size() && "ColumnVector::AppendFrom out of range");
   if (is_constant_) {
     MaterializeConstant();
@@ -644,6 +649,8 @@ template <typename IdxFn>
 void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
                                      size_t count, const uint32_t* selection,
                                      IdxFn&& index_at) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::AppendIndexedFrom during active direct write");
   if (count == 0) {
     return;
   }
@@ -890,6 +897,8 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
 }
 
 void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::AppendNullBatch during active direct write");
   if (count == 0) {
     return;
   }
@@ -1003,6 +1012,8 @@ void VisitColStorage(ValueType type, bool hetero, DecimalLayout dec_layout,
 
 bool ColumnVector::PrepareTypedBatch(ValueType vt, bool want_unsigned,
                                      bool check_plain_text) {
+  assert(!direct_write_active_ &&
+         "ColumnVector batch append during active direct write");
   if (is_constant_) {
     MaterializeConstant();
   }
@@ -1589,6 +1600,8 @@ void ColumnVector::AppendDictCodeBatch(
 }
 
 void ColumnVector::SetConstant(const Value& value, size_t count) {
+  assert(!direct_write_active_ &&
+         "ColumnVector::SetConstant during active direct write");
   Reset();
   if (count == 0) {
     type_ = value.type;
@@ -1800,7 +1813,324 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
   return uvf;
 }
 
+void ColumnVector::RewindDirectWriteArena() noexcept {
+  if (!string_arena_) {
+    return;
+  }
+  if (!direct_write_had_arena_ || string_arena_.use_count() != 1) {
+    string_arena_.reset();
+  } else {
+    string_arena_->Rewind(direct_write_arena_mark_);
+  }
+}
+
+ColumnVector::DirectWrite ColumnVector::BeginDirectWrite(
+    ValueType type, size_t max_rows, const DirectWriteOptions& options) {
+  CHECK_MSG(!direct_write_active_,
+            "ColumnVector::BeginDirectWrite already active");
+  CHECK_MSG(size_ == 0,
+            "ColumnVector::BeginDirectWrite requires an empty column");
+  if (type != ValueType::kInt64) {
+    CHECK_MSG(!options.is_unsigned,
+              "ColumnVector::BeginDirectWrite is_unsigned requires INT64");
+  }
+  if (type != ValueType::kVarChar) {
+    CHECK_MSG(options.collation == Collation::kNone,
+              "ColumnVector::BeginDirectWrite collation requires VARCHAR");
+  }
+  if (type == ValueType::kNumeric) {
+    CHECK_MSG((options.decimal_layout == DecimalLayout::kDec64 ||
+               options.decimal_layout == DecimalLayout::kDec128) &&
+                  options.decimal_scale <= Numeric128::kMaxNumericScale,
+              "ColumnVector::BeginDirectWrite NUMERIC requires kDec64/kDec128 "
+              "with scale <= 9");
+  } else {
+    CHECK_MSG(options.decimal_layout == DecimalLayout::kNone &&
+                  options.decimal_scale == kUnspecifiedDecimalScale,
+              "ColumnVector::BeginDirectWrite decimal options require NUMERIC");
+  }
+
+  const bool uses_ints = type == ValueType::kInt64 ||
+                         type == ValueType::kDate || type == ValueType::kTime ||
+                         (type == ValueType::kNumeric &&
+                          options.decimal_layout == DecimalLayout::kDec64);
+  const bool uses_doubles = type == ValueType::kDouble;
+  const bool uses_dec128 = type == ValueType::kNumeric &&
+                           options.decimal_layout == DecimalLayout::kDec128;
+  const bool uses_ts =
+      type == ValueType::kTimestamp || type == ValueType::kDatetime;
+  const bool uses_strings =
+      type == ValueType::kVarChar || type == ValueType::kBytes;
+  CHECK_MSG(uses_ints || uses_doubles || uses_dec128 || uses_ts || uses_strings,
+            "ColumnVector::BeginDirectWrite unsupported ValueType");
+
+  // Drop capacity belonging to a different physical representation while
+  // preserving capacity of the target buffer for zero-realloc batch reuse.
+  if (!uses_ints && integers_.capacity() > 0) {
+    std::vector<int64_t>().swap(integers_);
+  }
+  if (!uses_doubles && doubles_.capacity() > 0) {
+    std::vector<double>().swap(doubles_);
+  }
+  if (!uses_dec128 && decimals128_.capacity() > 0) {
+    std::vector<Decimal128Bits>().swap(decimals128_);
+  }
+  if (!uses_ts && timestamps_.capacity() > 0) {
+    std::vector<TimestampValue>().swap(timestamps_);
+  }
+  if (!uses_strings) {
+    if (string_slices_.capacity() > 0) {
+      std::vector<StringSlice>().swap(string_slices_);
+    }
+    string_arena_.reset();
+  } else if (string_arena_ && string_arena_.use_count() != 1) {
+    string_arena_.reset();
+  }
+  retained_arenas_.clear();
+  strings_.clear();
+  strings_materialized_ = true;
+  dict_codes_.clear();
+  dict_entries_.reset();
+  dict_materialized_ = true;
+  if (nested_.capacity() > 0) {
+    std::vector<Value>().swap(nested_);
+  }
+
+  type_ = type;
+  unsigned_ = (type == ValueType::kInt64) && options.is_unsigned;
+  heterogeneous_ = false;
+  is_constant_ = false;
+  const_is_null_ = false;
+  collation_ =
+      type == ValueType::kVarChar ? options.collation : Collation::kNone;
+  observed_collation_ = collation_ != Collation::kNone;
+  mixed_collation_ = false;
+  decimal_layout_ = options.decimal_layout;
+  decimal_scale_ = options.decimal_scale;
+  decimal_fallback_ = false;
+  decimal_has_value_ = false;
+  ++generation_;
+
+  const bool had_arena = string_arena_ != nullptr;
+  const StringArena::Watermark arena_mark =
+      had_arena ? string_arena_->Mark() : StringArena::Watermark{};
+  const size_t null_words = max_rows == 0 ? 0 : ((max_rows - 1) / 64) + 1;
+
+  DirectWrite handle;
+  handle.capacity = max_rows;
+  handle.null_words = null_words;
+  try {
+    null_bitmap_.assign(null_words, 0);
+    if (uses_ints) {
+      integers_.assign(max_rows, 0);
+      handle.data = max_rows > 0 ? integers_.data() : nullptr;
+    } else if (uses_doubles) {
+      doubles_.assign(max_rows, 0.0);
+      handle.data = max_rows > 0 ? doubles_.data() : nullptr;
+    } else if (uses_dec128) {
+      decimals128_.assign(max_rows, Decimal128Bits{});
+      handle.data = max_rows > 0 ? decimals128_.data() : nullptr;
+    } else if (uses_ts) {
+      timestamps_.assign(max_rows, TimestampValue{});
+      handle.data = max_rows > 0 ? timestamps_.data() : nullptr;
+    } else {
+      string_slices_.assign(max_rows, StringSlice{});
+      if (max_rows > 0) {
+        if (!string_arena_) {
+          string_arena_ = std::make_shared<StringArena>();
+        }
+        handle.data = string_slices_.data();
+        handle.string_arena = string_arena_.get();
+      }
+    }
+  } catch (...) {
+    null_bitmap_.clear();
+    integers_.clear();
+    doubles_.clear();
+    decimals128_.clear();
+    timestamps_.clear();
+    string_slices_.clear();
+    if (!had_arena) {
+      string_arena_.reset();
+    }
+    throw;
+  }
+  handle.null_bitmap = null_words > 0 ? null_bitmap_.data() : nullptr;
+  direct_write_active_ = true;
+  direct_write_had_arena_ = had_arena;
+  direct_write_capacity_ = max_rows;
+  direct_write_arena_mark_ = arena_mark;
+  return handle;
+}
+
+void ColumnVector::CommitDirectWrite(size_t actual_rows, bool has_nulls,
+                                     ZoneMap* zone_map) {
+  CHECK_MSG(direct_write_active_,
+            "ColumnVector::CommitDirectWrite without active direct write");
+  CHECK_MSG(actual_rows <= direct_write_capacity_,
+            "ColumnVector::CommitDirectWrite exceeds reserved capacity");
+
+  const bool uses_strings =
+      type_ == ValueType::kVarChar || type_ == ValueType::kBytes;
+  if (type_ == ValueType::kInt64 || type_ == ValueType::kDate ||
+      type_ == ValueType::kTime ||
+      (type_ == ValueType::kNumeric &&
+       decimal_layout_ == DecimalLayout::kDec64)) {
+    integers_.resize(actual_rows);
+  } else if (type_ == ValueType::kDouble) {
+    doubles_.resize(actual_rows);
+  } else if (type_ == ValueType::kNumeric) {
+    decimals128_.resize(actual_rows);
+  } else if (type_ == ValueType::kTimestamp || type_ == ValueType::kDatetime) {
+    timestamps_.resize(actual_rows);
+  } else {
+    string_slices_.resize(actual_rows);
+  }
+
+  size_t null_count = 0;
+  if (actual_rows == 0 || !has_nulls) {
+#ifndef NDEBUG
+    if (actual_rows > 0) {
+      const size_t words = ((actual_rows - 1) / 64) + 1;
+      const size_t rem = actual_rows & 63U;
+      for (size_t wi = 0; wi < words; ++wi) {
+        uint64_t w = null_bitmap_[wi];
+        if (wi + 1 == words && rem != 0) {
+          w &= (uint64_t{1} << rem) - 1ULL;
+        }
+        assert(w == 0 &&
+               "CommitDirectWrite(has_nulls=false) saw a set null bit");
+      }
+    }
+#endif
+    null_bitmap_.clear();
+  } else {
+    const size_t words = ((actual_rows - 1) / 64) + 1;
+    null_bitmap_.resize(words);
+    const size_t rem = actual_rows & 63U;
+    if (rem != 0) {
+      null_bitmap_.back() &= (uint64_t{1} << rem) - 1ULL;
+    }
+    for (const uint64_t w : null_bitmap_) {
+      null_count += static_cast<size_t>(std::popcount(w));
+    }
+    if (null_count == 0) {
+      null_bitmap_.clear();
+    }
+  }
+
+  if (uses_strings) {
+    if (actual_rows == 0 || null_count == actual_rows) {
+      if (actual_rows > 0) {
+        std::fill(string_slices_.begin(), string_slices_.end(), StringSlice{});
+      }
+      RewindDirectWriteArena();
+      strings_materialized_ = (actual_rows == 0);
+    } else {
+      // MaterializeStdStrings and EstimateChunkMemoryBytes inspect every slice
+      // without checking IsNull(), so clear any stale/unwritten NULL lane.
+      for (size_t wi = 0; wi < null_bitmap_.size(); ++wi) {
+        uint64_t w = null_bitmap_[wi];
+        while (w != 0) {
+          const size_t bit = static_cast<size_t>(std::countr_zero(w));
+          string_slices_[(wi << 6) + bit] = StringSlice{};
+          w &= w - 1;
+        }
+      }
+      strings_materialized_ = false;
+      if (type_ == ValueType::kVarChar && !observed_collation_) {
+        observed_collation_ = true;
+        collation_ = Collation::kNone;
+      }
+    }
+  } else if (type_ == ValueType::kNumeric) {
+    decimal_has_value_ = null_count < actual_rows;
+  }
+
+#ifndef NDEBUG
+  const auto is_null_at = [&](size_t i) noexcept {
+    return !null_bitmap_.empty() &&
+           ((null_bitmap_[i >> 6] >> (i & 63U)) & 1U) != 0U;
+  };
+  if (uses_strings) {
+    for (size_t i = 0; i < actual_rows; ++i) {
+      if (!is_null_at(i)) {
+        assert(string_slices_[i].IsZeroPadded() &&
+               "CommitDirectWrite StringSlice must be zero-padded");
+        assert((string_slices_[i].IsInlined() ||
+                string_slices_[i].tail.ptr != nullptr) &&
+               "CommitDirectWrite out-of-line StringSlice has null ptr");
+      }
+    }
+  } else if (type_ == ValueType::kTime) {
+    for (size_t i = 0; i < actual_rows; ++i) {
+      assert(is_null_at(i) || IsValidTimeNanos(integers_[i]));
+    }
+  } else if (type_ == ValueType::kTimestamp || type_ == ValueType::kDatetime) {
+    for (size_t i = 0; i < actual_rows; ++i) {
+      assert(is_null_at(i) || timestamps_[i].IsValid());
+    }
+  } else if (type_ == ValueType::kNumeric) {
+    for (size_t i = 0; i < actual_rows; ++i) {
+      if (!is_null_at(i)) {
+        if (decimal_layout_ == DecimalLayout::kDec64) {
+          assert(IsValidDecimal64Unscaled(integers_[i]));
+        } else {
+          assert(IsValidDecimal128Bits(decimals128_[i]));
+        }
+      }
+    }
+  }
+#endif
+
+  size_ = actual_rows;
+  direct_write_active_ = false;
+  direct_write_had_arena_ = false;
+  direct_write_capacity_ = 0;
+  direct_write_arena_mark_ = {};
+  ++generation_;
+
+  if (zone_map != nullptr) {
+    zone_map->Reset();
+    if (actual_rows > 0) {
+      UpdateZoneMapRange(*this, 0, actual_rows, zone_map);
+    }
+  }
+}
+
+void ColumnVector::AbortDirectWrite() noexcept {
+  if (!direct_write_active_) {
+    return;
+  }
+  size_ = 0;
+  null_bitmap_.clear();
+  integers_.clear();
+  doubles_.clear();
+  decimals128_.clear();
+  timestamps_.clear();
+  string_slices_.clear();
+  strings_.clear();
+  strings_materialized_ = true;
+  decimal_has_value_ = false;
+  observed_collation_ = collation_ != Collation::kNone;
+  RewindDirectWriteArena();
+  direct_write_active_ = false;
+  direct_write_had_arena_ = false;
+  direct_write_capacity_ = 0;
+  direct_write_arena_mark_ = {};
+  ++generation_;
+}
+
 void ColumnVector::Reset() {
+  if (direct_write_active_) {
+    // Rewind before Reset() so oversized slabs added by an aborted write are
+    // dropped even when total slab count is <= 4.
+    RewindDirectWriteArena();
+    direct_write_active_ = false;
+    direct_write_had_arena_ = false;
+    direct_write_capacity_ = 0;
+    direct_write_arena_mark_ = {};
+  }
   ++generation_;
   size_ = 0;
   is_constant_ = false;
@@ -2292,6 +2622,10 @@ void DataChunk::CommitBatchAppend(size_t appended_rows) {
     size_ += appended_rows;
     return;
   }
+  for (const ColumnVector& col : columns_) {
+    CHECK_MSG(!col.HasActiveDirectWrite(),
+              "DataChunk::CommitBatchAppend with uncommitted direct write");
+  }
   size_t min_col_size = columns_.front().Size();
   for (size_t i = 1; i < columns_.size(); ++i) {
     min_col_size = std::min(min_col_size, columns_[i].Size());
@@ -2707,6 +3041,12 @@ void DataChunk::AppendGatherProjectedPhysical(
 void DataChunk::AdoptColumns(std::vector<ColumnVector> cols, size_t row_count,
                              const DataChunk* pos_source,
                              bool populate_zone_maps) {
+  for (const ColumnVector& col : cols) {
+    CHECK_MSG(!col.HasActiveDirectWrite(),
+              "DataChunk::AdoptColumns with uncommitted direct write");
+    CHECK_MSG(col.Size() == row_count,
+              "DataChunk::AdoptColumns column size mismatch");
+  }
   columns_ = std::move(cols);
   column_names_.clear();
   zone_maps_.assign(columns_.size(), ZoneMap());
