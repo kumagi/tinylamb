@@ -1900,9 +1900,11 @@ TEST(PostgresProtocolTest, BinaryTimestampTimestamptzJsonAndJsonbParameters) {
       "SELECT $1;", {3802U}, {1U}, {bad_jsonb_ver});
 
   ASSERT_TRUE(ts.HasValue()) << ts.GetStatus();
-  EXPECT_EQ(ts.Value()[0].AsStringView(), "2000-01-02 00:00:01.500000");
+  EXPECT_EQ(ts.Value()[0].type, ValueType::kDatetime);
+  EXPECT_EQ(ts.Value()[0].AsString(), "2000-01-02 00:00:01.500");
   ASSERT_TRUE(tstz.HasValue()) << tstz.GetStatus();
-  EXPECT_EQ(tstz.Value()[0].AsStringView(), "2000-01-02 00:00:01.500000+00");
+  EXPECT_EQ(tstz.Value()[0].type, ValueType::kTimestamp);
+  EXPECT_EQ(tstz.Value()[0].AsString(), "2000-01-02 00:00:01.500+00");
   EXPECT_FALSE(ts_inf.HasValue());
   EXPECT_FALSE(ts_short.HasValue());
   ASSERT_TRUE(js.HasValue()) << js.GetStatus();
@@ -2368,6 +2370,171 @@ TEST(PostgresProtocolTest,
   bad_ts.value.timestamp_value.seconds = kTimestampMaxSeconds + 1;
   EXPECT_EQ(TryDataRow(Row({bad_ts}), {1U}).GetStatus().GetCode(),
             StatusCode::kIsInfinity);
+}
+
+TEST(PostgresProtocolTest, NativeTemporalBindParameterDecodingAndInference) {
+  auto be64 = [](int64_t val) {
+    std::string out;
+    const auto u = std::bit_cast<uint64_t>(val);
+    AppendUint32(&out, static_cast<uint32_t>(u >> 32U));
+    AppendUint32(&out, static_cast<uint32_t>(u & 0xFFFFFFFFULL));
+    return out;
+  };
+  auto be_iv = [&](int64_t usec, int32_t days, int32_t months) {
+    std::string out = be64(usec);
+    AppendUint32(&out, std::bit_cast<uint32_t>(days));
+    AppendUint32(&out, std::bit_cast<uint32_t>(months));
+    return out;
+  };
+  constexpr int64_t kMicrosPerDay = 86400LL * 1'000'000LL;
+  // 1969-12-31 23:59:59.999999 = -10957 days - 1 usec from 2000-01-01.
+  constexpr int64_t kPre1970Usec = (-10957LL * kMicrosPerDay) - 1LL;
+
+  const auto bin = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1, $2, $3, $4;",
+      {kPgTimestamptzTypeOid, kPgTimestampTypeOid, kPgTimeTypeOid,
+       kPgIntervalTypeOid},
+      {1U},
+      {be64(kPre1970Usec), be64(-1), be64(kMicrosPerDay - 1),
+       be_iv(-((4 * 3600LL + 5 * 60 + 6) * 1'000'000LL + 123'456LL), -3, -14)});
+  ASSERT_TRUE(bin.HasValue()) << bin.GetStatus();
+  ASSERT_EQ(bin.Value().size(), 4U);
+  EXPECT_EQ(bin.Value()[0].type, ValueType::kTimestamp);
+  EXPECT_EQ(bin.Value()[0].AsString(), "1969-12-31 23:59:59.999999+00");
+  EXPECT_EQ(bin.Value()[1].type, ValueType::kDatetime);
+  EXPECT_EQ(bin.Value()[1].AsString(), "1999-12-31 23:59:59.999999");
+  EXPECT_EQ(bin.Value()[2].type, ValueType::kTime);
+  EXPECT_EQ(bin.Value()[2].AsString(), "23:59:59.999999");
+  EXPECT_EQ(bin.Value()[3].type, ValueType::kInterval);
+  EXPECT_EQ(bin.Value()[3].AsString(), "-1-2 -3 -4:5:6.123456");
+
+  // Binary encode -> decode round-trip for microsecond-aligned values.
+  const std::string iv_wire =
+      be_iv(-((4 * 3600LL + 5 * 60 + 6) * 1'000'000LL + 123'456LL), -3, -14);
+  const auto reencoded = TryDataRow(Row(bin.Value()), {1U});
+  ASSERT_TRUE(reencoded.HasValue()) << reencoded.GetStatus();
+  ASSERT_EQ(reencoded.Value().size(),
+            1U + 4U + 2U + (4U + 8U) * 3U + (4U + 16U));
+  EXPECT_EQ(reencoded.Value().substr(11, 8), be64(kPre1970Usec));
+  EXPECT_EQ(reencoded.Value().substr(23, 8), be64(-1));
+  EXPECT_EQ(reencoded.Value().substr(35, 8), be64(kMicrosPerDay - 1));
+  EXPECT_EQ(reencoded.Value().substr(47, 16), iv_wire);
+
+  // Binary infinities, out-of-range values, and wrong byte lengths fail closed.
+  const auto ts_ninf = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {kPgTimestamptzTypeOid}, {1U},
+      {be64(std::numeric_limits<int64_t>::min())});
+  EXPECT_FALSE(ts_ninf.HasValue());
+  EXPECT_NE(ts_ninf.GetStatus().GetMessage().find("infinite TIMESTAMP"),
+            std::string::npos);
+  const auto ts_oor = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {kPgTimestampTypeOid}, {1U},
+      {be64(std::numeric_limits<int64_t>::max() - 1)});
+  EXPECT_FALSE(ts_oor.HasValue());
+  EXPECT_NE(ts_oor.GetStatus().GetMessage().find("out of range"),
+            std::string::npos);
+  for (const int64_t bad_tm : {int64_t{-1}, kMicrosPerDay}) {
+    const auto res = DecodeAndValidateBoundSqlParameters(
+        "SELECT $1;", {kPgTimeTypeOid}, {1U}, {be64(bad_tm)});
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_NE(res.GetStatus().GetMessage().find("out of range"),
+              std::string::npos);
+  }
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters(
+                   "SELECT $1;", {kPgTimeTypeOid}, {1U}, {std::string("1234")})
+                   .HasValue());
+  for (const std::string& inf_iv : {
+           be_iv(std::numeric_limits<int64_t>::max(),
+                 std::numeric_limits<int32_t>::max(),
+                 std::numeric_limits<int32_t>::max()),
+           be_iv(std::numeric_limits<int64_t>::min(),
+                 std::numeric_limits<int32_t>::min(),
+                 std::numeric_limits<int32_t>::min()),
+       }) {
+    const auto res = DecodeAndValidateBoundSqlParameters(
+        "SELECT $1;", {kPgIntervalTypeOid}, {1U}, {inf_iv});
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_NE(res.GetStatus().GetMessage().find("infinite INTERVAL"),
+              std::string::npos);
+  }
+  const auto iv_oor = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1;", {kPgIntervalTypeOid}, {1U},
+      {be_iv((std::numeric_limits<int64_t>::max() / 1'000LL) + 1, 0, 0)});
+  EXPECT_FALSE(iv_oor.HasValue());
+  EXPECT_NE(iv_oor.GetStatus().GetMessage().find("out of range"),
+            std::string::npos);
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters("SELECT $1;",
+                                                   {kPgIntervalTypeOid}, {1U},
+                                                   {std::string(15, '\0')})
+                   .HasValue());
+
+  // Text parameters trim ASCII whitespace and preserve nanosecond precision.
+  const auto txt = DecodeAndValidateBoundSqlParameters(
+      "SELECT $1, $2, $3, $4;",
+      {kPgTimestamptzTypeOid, kPgTimestampTypeOid, kPgTimeTypeOid,
+       kPgIntervalTypeOid},
+      {0U},
+      {" 2026-01-01 05:00:00.123456789+02:00 ", "\t2026-01-02T03:04:05.5 ",
+       " 03:04:05.123456789\t", " 1-2 3 4:5:6.789 "});
+  ASSERT_TRUE(txt.HasValue()) << txt.GetStatus();
+  EXPECT_EQ(txt.Value()[0].type, ValueType::kTimestamp);
+  EXPECT_EQ(txt.Value()[0].AsString(), "2026-01-01 03:00:00.123456789+00");
+  EXPECT_EQ(txt.Value()[1].type, ValueType::kDatetime);
+  EXPECT_EQ(txt.Value()[1].AsString(), "2026-01-02 03:04:05.500");
+  EXPECT_EQ(txt.Value()[2].type, ValueType::kTime);
+  EXPECT_EQ(txt.Value()[2].AsString(), "03:04:05.123456789");
+  EXPECT_EQ(txt.Value()[3].type, ValueType::kInterval);
+  EXPECT_EQ(txt.Value()[3].AsString(), "1-2 3 4:5:6.789");
+
+  for (const auto& [oid, bad] :
+       std::initializer_list<std::pair<uint32_t, std::string>>{
+           {kPgTimestamptzTypeOid, "not-a-ts"},
+           {kPgTimestampTypeOid, "03:04:05"},
+           {kPgTimeTypeOid, "23:59:60"},
+           {kPgIntervalTypeOid, "not-an-interval"},
+       }) {
+    const auto res =
+        DecodeAndValidateBoundSqlParameters("SELECT $1;", {oid}, {0U}, {bad});
+    EXPECT_FALSE(res.HasValue()) << "oid=" << oid << " bad=" << bad;
+    EXPECT_NE(res.GetStatus().GetMessage().find("invalid input syntax"),
+              std::string::npos);
+  }
+
+  // max_output_bytes accounts for the typed SQL literal expansion.
+  const std::string expected_iv_sql =
+      "SELECT INTERVAL '1-2 3 4:5:6' YEAR TO SECOND;";
+  EXPECT_TRUE(DecodeAndValidateBoundSqlParameters(
+                  "SELECT $1;", {kPgIntervalTypeOid}, {0U}, {"1-2 3 4:5:6"},
+                  expected_iv_sql.size())
+                  .HasValue());
+  EXPECT_FALSE(DecodeAndValidateBoundSqlParameters(
+                   "SELECT $1;", {kPgIntervalTypeOid}, {0U}, {"1-2 3 4:5:6"},
+                   expected_iv_sql.size() - 1)
+                   .HasValue());
+
+  // Parameter type inference from CAST / :: and typed literals.
+  const TableSchemaLookup empty_lookup = [](std::string_view) {
+    return std::vector<TableColumnOid>{};
+  };
+  std::vector<uint32_t> cast_oids;
+  InferSqlParameterTypes(
+      "SELECT CAST($1 AS TIMESTAMP), CAST($2 AS TIMESTAMPTZ), "
+      "CAST($3 AS DATETIME), CAST($4 AS TIME), CAST($5 AS INTERVAL)",
+      5, empty_lookup, &cast_oids);
+  EXPECT_EQ(cast_oids,
+            (std::vector<uint32_t>{kPgTimestamptzTypeOid, kPgTimestamptzTypeOid,
+                                   kPgTimestampTypeOid, kPgTimeTypeOid,
+                                   kPgIntervalTypeOid}));
+  std::vector<uint32_t> lit_oids;
+  InferSqlParameterTypes(
+      "SELECT $1 = TIMESTAMP '2026-01-01 00:00:00+00', "
+      "DATETIME '2026-01-01 00:00:00' = $2, "
+      "$3 = TIME '01:02:03', "
+      "$4 = INTERVAL '1-0 0 0:0:0' YEAR TO SECOND",
+      4, empty_lookup, &lit_oids);
+  EXPECT_EQ(lit_oids,
+            (std::vector<uint32_t>{kPgTimestamptzTypeOid, kPgTimestampTypeOid,
+                                   kPgTimeTypeOid, kPgIntervalTypeOid}));
 }
 
 }  // namespace tinylamb::pgwire

@@ -2881,7 +2881,7 @@ class PostgresServer::Impl {
 
   static std::string_view BindErrorSqlState(std::string_view message) {
     static constexpr std::array<std::pair<std::string_view, std::string_view>,
-                                6>
+                                8>
         kMap = {{
             {"exceeds maximum size", "54000"},
             {"out of range", "22003"},
@@ -2889,15 +2889,15 @@ class PostgresServer::Impl {
             {"invalid input syntax", "22P02"},
             {"invalid binary", "22P02"},
             {"infinite DATE", "22P02"},
+            {"infinite TIMESTAMP", "22P02"},
+            {"infinite INTERVAL", "22P02"},
         }};
     for (const auto& [needle, state] : kMap) {
       if (message.find(needle) != std::string_view::npos) {
         return state;
       }
     }
-    return message.find("infinite TIMESTAMP") != std::string_view::npos
-               ? "22P02"
-               : "08P01";
+    return "08P01";
   }
 
   [[nodiscard]] size_t MaxBoundSqlBytes() const {
@@ -6371,6 +6371,16 @@ class PostgresServer::Impl {
         {.oid = 700, .len = 4, .type = ValueType::kDouble},
         {.oid = 701, .len = 8, .type = ValueType::kDouble},
         {.oid = 1082, .len = 4, .type = ValueType::kDate},
+        {.oid = pgwire::kPgTimeTypeOid, .len = 8, .type = ValueType::kTime},
+        {.oid = pgwire::kPgTimestampTypeOid,
+         .len = 8,
+         .type = ValueType::kDatetime},
+        {.oid = pgwire::kPgTimestamptzTypeOid,
+         .len = 8,
+         .type = ValueType::kTimestamp},
+        {.oid = pgwire::kPgIntervalTypeOid,
+         .len = 16,
+         .type = ValueType::kInterval},
         {.oid = pgwire::kPgNumericTypeOid,
          .len = -1,
          .type = ValueType::kNumeric},
@@ -7122,6 +7132,14 @@ class PostgresServer::Impl {
         values.push_back(Value::Bytes({}));
       } else if (oid == 1082) {
         values.push_back(Value::DateFromDays(0));
+      } else if (oid == pgwire::kPgTimeTypeOid) {
+        values.push_back(Value::TimeFromNanos(0));
+      } else if (oid == pgwire::kPgTimestampTypeOid) {
+        values.push_back(Value::Datetime({}));
+      } else if (oid == pgwire::kPgTimestamptzTypeOid) {
+        values.push_back(Value::Timestamp({}));
+      } else if (oid == pgwire::kPgIntervalTypeOid) {
+        values.push_back(Value::Interval({}));
       } else if (oid == pgwire::kPgNumericTypeOid) {
         values.push_back(Value::Numeric(Numeric128{}));
       } else if (oid == 25 || oid == 1042 || oid == 1043) {

@@ -25,6 +25,7 @@
 #include "common/log_message.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "query/googlesql_ast_visitor.hpp"
 #include "server/sql_scanner.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
@@ -216,8 +217,12 @@ uint32_t SqlTypeNameToPgOid(std::string_view n) noexcept {
          : EqAnyIdent(n, {"INT16", "SMALLINT", "INT2"})          ? 21U
          : EqAnyIdent(n, {"FLOAT64", "DOUBLE"})                  ? 701U
          : EqAnyIdent(n, {"FLOAT32", "FLOAT", "REAL", "FLOAT4"}) ? 700U
-         : EqAnyIdent(n, {"BOOL", "BOOLEAN"}) ? kPgBoolTypeOid
-         : IdentifierEquals(n, "DATE")        ? 1082U
+         : EqAnyIdent(n, {"BOOL", "BOOLEAN"})          ? kPgBoolTypeOid
+         : IdentifierEquals(n, "DATE")                 ? 1082U
+         : IdentifierEquals(n, "TIME")                 ? kPgTimeTypeOid
+         : IdentifierEquals(n, "DATETIME")             ? kPgTimestampTypeOid
+         : EqAnyIdent(n, {"TIMESTAMP", "TIMESTAMPTZ"}) ? kPgTimestamptzTypeOid
+         : IdentifierEquals(n, "INTERVAL")             ? kPgIntervalTypeOid
          : EqAnyIdent(n, {"NUMERIC", "BIGNUMERIC", "DECIMAL", "BIGDECIMAL"})
              ? kPgNumericTypeOid
          : EqAnyIdent(n, {"BYTES", "BYTEA"}) ? 17U
@@ -601,41 +606,74 @@ StatusOr<Value> DecodeBinaryParam(uint32_t oid, std::string_view b,
   if (oid == kPgVectorTypeOid) {
     return DecodeVectorParam(b, true, sql_out);
   }
-  if ((oid == 1114 || oid == 1184) && b.size() == 8) {
+  if ((oid == kPgTimestampTypeOid || oid == kPgTimestamptzTypeOid) &&
+      b.size() == 8) {
     ASSIGN_OR_RETURN(uint64_t, u, ReadBe<uint64_t>(b, 0));
     const auto pg_usec = std::bit_cast<int64_t>(u);
     if (pg_usec == kMax<int64_t> || pg_usec == kMin<int64_t>) {
       return InvalidArg("infinite TIMESTAMP binary parameter is not supported");
     }
-    constexpr int64_t kUS = 1000000LL, kUD = 86400LL * kUS;
-    int64_t pg_days = pg_usec / kUD, rem = pg_usec % kUD;
+    constexpr int64_t kMicrosPerDay = kSecondsPerDay * kMicrosPerSecond;
+    int64_t pg_days = pg_usec / kMicrosPerDay;
+    int64_t rem = pg_usec % kMicrosPerDay;
     if (rem < 0) {
-      rem += kUD;
+      rem += kMicrosPerDay;
       --pg_days;
     }
-    ASSIGN_OR_RETURN(std::string, ts,
-                     ValidateUnixDaysToDateString(
-                         pg_days + kPgDateEpochOffsetDays, "TIMESTAMP"));
-    const int64_t sec = rem / kUS, usec = rem % kUS;
-    auto push2 = [&](char sep, int64_t v) {
-      ts.push_back(sep);
-      ts.push_back(static_cast<char>('0' + (v / 10)));
-      ts.push_back(static_cast<char>('0' + (v % 10)));
-    };
-    push2(' ', sec / 3600);
-    push2(':', (sec % 3600) / 60);
-    push2(':', sec % 60);
-    if (usec != 0) {
-      ts.push_back('.');
-      for (int64_t d = 100000; d > 0; d /= 10) {
-        ts.push_back(static_cast<char>('0' + ((usec / d) % 10)));
-      }
+    const int64_t unix_days = pg_days + kPgDateEpochOffsetDays;
+    if (auto valid_date = ValidateUnixDaysToDateString(unix_days, "TIMESTAMP");
+        !valid_date.HasValue()) {
+      return valid_date.GetStatus();
     }
-    if (oid == 1184) {
-      ts += "+00";
+    const int64_t sec_of_day = rem / kMicrosPerSecond;
+    const int64_t sub_usec = rem % kMicrosPerSecond;
+    const int64_t unix_sec = (unix_days * kSecondsPerDay) + sec_of_day;
+    const int64_t nanos = sub_usec * kNanosPerMicro;
+    const bool is_tz = oid == kPgTimestamptzTypeOid;
+    ASSIGN_OR_RETURN(Value, out,
+                     is_tz ? Value::TryTimestamp(unix_sec, nanos)
+                           : Value::TryDatetime(unix_sec, nanos));
+    SetSqlLazy(sql_out, [&] {
+      return std::string(is_tz ? "TIMESTAMP '" : "DATETIME '") +
+             out.AsString() + "'";
+    });
+    return out;
+  }
+  if (oid == kPgTimeTypeOid && b.size() == 8) {
+    ASSIGN_OR_RETURN(uint64_t, u, ReadBe<uint64_t>(b, 0));
+    const auto usec = std::bit_cast<int64_t>(u);
+    constexpr int64_t kMicrosPerDay = kSecondsPerDay * kMicrosPerSecond;
+    if (usec < 0 || usec >= kMicrosPerDay) {
+      return InvalidArg("TIME binary parameter out of range");
     }
-    SetSqlLazy(sql_out, [&] { return "'" + ts + "'"; });
-    return Value(std::move(ts));
+    ASSIGN_OR_RETURN(Value, out,
+                     Value::TryTimeFromNanos(usec * kNanosPerMicro));
+    SetSqlLazy(sql_out, [&] { return "TIME '" + out.AsString() + "'"; });
+    return out;
+  }
+  if (oid == kPgIntervalTypeOid && b.size() == 16) {
+    ASSIGN_OR_RETURN(uint64_t, u_usec, ReadBe<uint64_t>(b, 0));
+    ASSIGN_OR_RETURN(uint32_t, u_days, ReadBe<uint32_t>(b, 8));
+    ASSIGN_OR_RETURN(uint32_t, u_months, ReadBe<uint32_t>(b, 12));
+    const auto usec = std::bit_cast<int64_t>(u_usec);
+    const auto days = std::bit_cast<int32_t>(u_days);
+    const auto months = std::bit_cast<int32_t>(u_months);
+    if ((usec == kMax<int64_t> && days == kMax<int32_t> &&
+         months == kMax<int32_t>) ||
+        (usec == kMin<int64_t> && days == kMin<int32_t> &&
+         months == kMin<int32_t>)) {
+      return InvalidArg("infinite INTERVAL binary parameter is not supported");
+    }
+    int64_t nanos = 0;
+    if (__builtin_mul_overflow(usec, kNanosPerMicro, &nanos)) {
+      return InvalidArg("INTERVAL binary parameter out of range");
+    }
+    Value out =
+        Value::Interval({.months = months, .days = days, .nanos = nanos});
+    SetSqlLazy(sql_out, [&] {
+      return "INTERVAL '" + out.AsString() + "' YEAR TO SECOND";
+    });
+    return out;
   }
   if (oid == 3802) {
     return (b.empty() || static_cast<unsigned char>(b[0]) != 1U)
@@ -764,6 +802,50 @@ StatusOr<Value> DecodePgParamInternal(uint32_t oid, uint16_t fmt,
       Value dv = Value::DateFromDays(days.Value());
       SetSqlLazy(sql_out, [&] { return "DATE '" + dv.AsString() + "'"; });
       return dv;
+    }
+    if (oid == kPgTimestamptzTypeOid) {
+      const auto ts = ParseTimestampText(TrimSqlAscii(bytes));
+      if (!ts.has_value()) {
+        return InvalidArg(
+            "invalid input syntax for type timestamp with time "
+            "zone: \"" +
+            bytes + "\"");
+      }
+      Value tv = Value::Timestamp(*ts);
+      SetSqlLazy(sql_out, [&] { return "TIMESTAMP '" + tv.AsString() + "'"; });
+      return tv;
+    }
+    if (oid == kPgTimestampTypeOid) {
+      const auto dt = ParseDatetimeText(TrimSqlAscii(bytes));
+      if (!dt.has_value()) {
+        return InvalidArg("invalid input syntax for type timestamp: \"" +
+                          bytes + "\"");
+      }
+      Value dv = Value::Datetime(*dt);
+      SetSqlLazy(sql_out, [&] { return "DATETIME '" + dv.AsString() + "'"; });
+      return dv;
+    }
+    if (oid == kPgTimeTypeOid) {
+      const auto ns = ParseTimeText(TrimSqlAscii(bytes));
+      if (!ns.has_value()) {
+        return InvalidArg("invalid input syntax for type time: \"" + bytes +
+                          "\"");
+      }
+      Value tv = Value::TimeFromNanos(*ns);
+      SetSqlLazy(sql_out, [&] { return "TIME '" + tv.AsString() + "'"; });
+      return tv;
+    }
+    if (oid == kPgIntervalTypeOid) {
+      const auto iv = IntervalValue::TryParse(TrimSqlAscii(bytes));
+      if (!iv.HasValue()) {
+        return InvalidArg("invalid input syntax for type interval: \"" + bytes +
+                          "\"");
+      }
+      Value v = Value::Interval(iv.Value());
+      SetSqlLazy(sql_out, [&] {
+        return "INTERVAL '" + v.AsString() + "' YEAR TO SECOND";
+      });
+      return v;
     }
     if (oid == 17) {
       ASSIGN_OR_RETURN(std::string, dec, DecodePgByteaText(bytes));
@@ -1474,7 +1556,12 @@ struct InferCtx {
   void infer_lit(size_t pidx, size_t pos, bool rhs) const {
     const SqlTok& l = toks[pos];
     auto kw_str = [&](size_t kp) -> uint32_t {
-      return toks[kp].kw("DATE") ? 1082U
+      return toks[kp].kw("DATE")       ? 1082U
+             : toks[kp].kw("TIME")     ? kPgTimeTypeOid
+             : toks[kp].kw("DATETIME") ? kPgTimestampTypeOid
+             : (toks[kp].kw("TIMESTAMP") || toks[kp].kw("TIMESTAMPTZ"))
+                 ? kPgTimestamptzTypeOid
+             : toks[kp].kw("INTERVAL") ? kPgIntervalTypeOid
              : (toks[kp].kw("NUMERIC") || toks[kp].kw("BIGNUMERIC"))
                  ? kPgNumericTypeOid
                  : 0U;
