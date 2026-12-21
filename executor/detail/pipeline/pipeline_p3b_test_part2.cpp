@@ -34,6 +34,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/full_scan.hpp"
+#include "executor/index_only_scan.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -12544,6 +12545,184 @@ TEST(PipelineP3bTest, GroupAggSamplesMultiplicityWithoutSplittingDistinct) {
       rle_dump.find("jit_group_agg=") != std::string::npos) {
     EXPECT_NE(rle_dump.find("[jit_group_agg=1]"), std::string::npos)
         << rle_dump;
+  }
+}
+
+TEST(PipelineP3bTest, IndexOnlyScanAppliesAttachedRuntimeFiltersSoundly) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("ios_rf_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+
+  Column ci_tag("ci_tag", ValueType::kVarChar);
+  ci_tag.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  // Table columns intentionally differ from covering-index output positions:
+  //   0: pad, 1: k (INT64), 2: d (DATE), 3: s (VARCHAR), 4: ci_tag, 5: u
+  const Schema sc(
+      "items", {Column("pad", ValueType::kInt64),
+                Column("k", ValueType::kInt64), Column("d", ValueType::kDate),
+                Column("s", ValueType::kVarChar), ci_tag, u_col});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, sc).GetStatus());
+    // Output order of idx_cov: [0]=k(1), [1]=s(3), [2]=d(2), [3]=ci_tag(4),
+    // [4]=u(5).
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "items",
+        IndexSchema("idx_cov", {1}, {3, 2, 4, 5}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("items"));
+    auto ins = [&](int64_t pad, Value k, Value d, Value s, Value ci,
+                   uint64_t u) {
+      ASSERT_SUCCESS(
+          tbl->Insert(ctx.txn_,
+                      Row({Value(pad), std::move(k), std::move(d), std::move(s),
+                           std::move(ci),
+                           Value(static_cast<int64_t>(u)).WithUnsigned()}))
+              .GetStatus());
+    };
+    ins(1, Value(int64_t{10}), Value::DateFromDays(100), Value("alpha"),
+        Value("Foo"), 1);
+    ins(2, Value(int64_t{10}), Value::DateFromDays(101), Value("beta"),
+        Value("BAR"), 2);
+    ins(3, Value(int64_t{20}), Value::DateFromDays(200), Value("gamma"),
+        Value("foo"), 3);
+    ins(4, Value(int64_t{30}), Value::DateFromDays(300), Value(), Value("baz"),
+        4);
+    ins(5, Value(), Value::DateFromDays(100), Value("alpha"), Value("foo"), 5);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  auto drain_scan = [](IndexOnlyScan& scan) {
+    std::vector<Row> rows;
+    DataChunk ch;
+    while (scan.NextBatch(&ch, 16) > 0) {
+      for (size_t i = 0; i < ch.Size(); ++i) rows.push_back(ch.RowAt(i));
+    }
+    EXPECT_SUCCESS(scan.GetStatus());
+    return rows;
+  };
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("items"));
+  const Index& idx = tbl->GetIndex(0);
+
+  // Key-column INT64 RF rejects non-matching and NULL keys, and records the
+  // underlying table column slot (1, not output slot 0) in telemetry.
+  {
+    ResetRuntimeFilterPushdownTelemetry();
+    const ScopeExit disable_tel(DisableRuntimeFilterPushdownTelemetry);
+    auto rf = RuntimeFilterBuilder::FromKeys({10, 30});
+    IndexOnlyScan scan(ro.txn_, *tbl, idx, Value(), Value(), true, nullptr, sc);
+    EXPECT_FALSE(scan.AttachRuntimeFilter(rf, 0, ValueType::kDate));
+    EXPECT_FALSE(scan.AttachRuntimeFilter(rf, 99, ValueType::kInt64));
+    EXPECT_FALSE(scan.AttachRuntimeFilter(rf, 4, ValueType::kInt64));
+    EXPECT_FALSE(scan.AttachRuntimeFilter(nullptr, 0, ValueType::kInt64));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+
+    const auto rows = drain_scan(scan);
+    // Late attachment after NextBatch must be refused.
+    EXPECT_FALSE(scan.AttachRuntimeFilter(rf, 0, ValueType::kInt64));
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{10}));
+    EXPECT_EQ(rows[2][0], Value(int64_t{30}));
+    const auto tel = GetRuntimeFilterPushdownTelemetry();
+    ASSERT_EQ(tel.size(), 1U);
+    EXPECT_EQ(tel[0].columns, (std::vector<slot_t>{1}));
+    EXPECT_EQ(tel[0].rejected_rows, 2U);
+  }
+
+  // INCLUDE-column VARCHAR RF combined with a key-only WHERE predicate across
+  // duplicate keys (k=10 has "alpha" and "beta") must still filter every row
+  // and reject NULLs.
+  {
+    StringRuntimeFilterBuilder sb(false);
+    sb.Observe("beta");
+    sb.Observe("gamma");
+    auto srf = sb.Build();
+    const Expression key_cond = BinaryExpressionExp(
+        ColumnValueExp("k"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{10})));
+    IndexOnlyScan scan(ro.txn_, *tbl, idx, Value(), Value(), true, key_cond,
+                       sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(srf, 1, ValueType::kVarChar));
+
+    const auto rows = drain_scan(scan);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][1], Value("beta"));
+    EXPECT_EQ(rows[1][1], Value("gamma"));
+  }
+
+  // INCLUDE-column DATE RF at output slot 2 (table slot 2).
+  {
+    auto drf = RuntimeFilterBuilder::FromKeys({101, 200});
+    IndexOnlyScan scan(ro.txn_, *tbl, idx, Value(), Value(), true, nullptr, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(drf, 2, ValueType::kDate));
+
+    const auto rows = drain_scan(scan);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][2], Value::DateFromDays(101));
+    EXPECT_EQ(rows[1][2], Value::DateFromDays(200));
+  }
+
+  // Case-insensitive column rejects a case-sensitive string RF (avoiding false
+  // negatives) and accepts a case-insensitive string RF.
+  {
+    StringRuntimeFilterBuilder cs_b(false);
+    cs_b.Observe("foo");
+    StringRuntimeFilterBuilder ci_b(true);
+    ci_b.Observe("foo");
+    IndexOnlyScan scan(ro.txn_, *tbl, idx, Value(), Value(), true, nullptr, sc);
+    EXPECT_FALSE(
+        scan.AttachRuntimeFilter(cs_b.Build(), 3, ValueType::kVarChar));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(ci_b.Build(), 3, ValueType::kVarChar));
+
+    const auto rows = drain_scan(scan);
+    EXPECT_EQ(rows.size(), 3U);
+  }
+
+  // RejectAll RF short-circuits cleanly to 0 rows.
+  {
+    RuntimeFilterBuilder empty_b;
+    auto reject_all = empty_b.Build(/*allow_reject_all=*/true);
+    ASSERT_TRUE(reject_all && reject_all->RejectsAll());
+    IndexOnlyScan scan(ro.txn_, *tbl, idx, Value(), Value(), true, nullptr, sc);
+    ASSERT_TRUE(scan.AttachRuntimeFilter(reject_all, 0, ValueType::kInt64));
+
+    EXPECT_TRUE(drain_scan(scan).empty());
+  }
+  ASSERT_SUCCESS(ro.Abort());
+
+  // SQL-level covering-index join regression test (including NULLs & dupes).
+  {
+    SqlEngine eng(*db);
+    TransactionContext w = db->BeginContext();
+    for (const char* stmt : {
+             "CREATE TABLE probe_keys (pk INT64);",
+             "INSERT INTO probe_keys VALUES (10), (30), (NULL);",
+         }) {
+      auto stmt_res = eng.Execute(w, stmt);
+      ASSERT_SUCCESS(stmt_res.GetStatus()) << stmt << ": " << eng.LastError();
+      (void)stmt_res.Value().Collect();
+      ASSERT_SUCCESS(stmt_res.Value().GetStatus()) << stmt;
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+
+    TransactionContext q = db->BeginReadOnlyContext();
+    auto res = eng.Execute(
+        q,
+        "SELECT i.k, i.s FROM items i JOIN probe_keys p ON i.k = p.pk "
+        "ORDER BY i.k, i.s;");
+    ASSERT_SUCCESS(res.GetStatus()) << eng.LastError();
+    const auto rows = res.Value().Collect();
+    ASSERT_SUCCESS(res.Value().GetStatus());
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{10}), Value("alpha")}));
+    EXPECT_EQ(rows[1], Row({Value(int64_t{10}), Value("beta")}));
+    EXPECT_EQ(rows[2][0], Value(int64_t{30}));
+    EXPECT_TRUE(rows[2][1].IsNull());
+    ASSERT_SUCCESS(q.Abort());
   }
 }
 

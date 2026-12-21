@@ -3,8 +3,12 @@
 #ifndef TINYLAMB_INDEX_ONLY_SCAN_HPP
 #define TINYLAMB_INDEX_ONLY_SCAN_HPP
 
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
+#include "common/runtime_filter.hpp"
 #include "executor/detail/batch_expression.hpp"
 #include "executor_base.hpp"
 #include "expression/expression.hpp"
@@ -38,6 +42,9 @@ class IndexOnlyScan : public ExecutorBase {
 
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
+  bool AttachRuntimeFilter(
+      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+      ValueType type) override;
   void Dump(std::ostream& o, int indent) const override;
   // Called before iteration by a scalar COUNT(DISTINCT key) consumer. Other
   // aggregates still need the multiplicity of every visible index entry.
@@ -47,6 +54,13 @@ class IndexOnlyScan : public ExecutorBase {
   static Schema KeySchema(const Index& idx, const Schema& input_schema);
   static Schema ValueSchema(const Index& idx, const Schema& input_schema);
   static Schema OutputSchema(const Index& idx, const Schema& input_schema);
+  static std::vector<slot_t> OutputTableColumns(const Index& idx);
+
+  struct IntRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t output_col{0};
+    ValueType type{ValueType::kInt64};
+  };
 
   TransactionManager::IndexReadGuard index_read_guard_;
   IndexScanIterator iter_;
@@ -65,6 +79,12 @@ class IndexOnlyScan : public ExecutorBase {
   Schema value_schema_;
   Schema output_schema_;
   std::vector<slot_t> include_offsets_;
+  std::vector<slot_t> output_table_cols_;
+  std::string table_name_;
+  std::vector<IntRuntimeFilterEntry> runtime_filters_;
+  std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
+  bool runtime_filter_rejects_all_{false};
+  bool started_{false};
   bool ascending_{true};
   bool nonunique_keys_{false};
   bool distinct_keys_{false};

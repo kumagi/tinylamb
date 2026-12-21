@@ -3,6 +3,8 @@
 #include "index_only_scan.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -16,12 +18,34 @@
 #include "index/index_scan_iterator.hpp"
 #include "index/index_schema.hpp"
 #include "page/row_position.hpp"
+#include "table/table.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
 #include "type/column.hpp"
 
 namespace tinylamb {
 
 namespace {
+
+struct BatchedRejectCounts {
+  std::array<uint64_t, 8> counts{};
+
+  void Add(size_t idx) {
+    if (idx < counts.size()) {
+      ++counts[idx];
+    }
+  }
+
+  template <typename Entries>
+  void Flush(const Entries& entries) {
+    for (size_t i = 0; i < entries.size() && i < counts.size(); ++i) {
+      if (counts[i] != 0) {
+        entries[i].group->RecordRejected(counts[i]);
+        counts[i] = 0;
+      }
+    }
+  }
+};
 
 TransactionManager::IndexReadGuard AcquireOnlyScanIndexReadGuard(
     Transaction& txn, const Index& index,
@@ -69,6 +93,8 @@ IndexOnlyScan::IndexOnlyScan(
       value_schema_(ValueSchema(index, sc)),
       output_schema_(OutputSchema(index, sc)),
       include_offsets_(index.sc_.include_),
+      output_table_cols_(OutputTableColumns(index)),
+      table_name_(table.GetSchema().Name()),
       ascending_(ascending),
       nonunique_keys_(index.sc_.mode_ == IndexMode::kNonUnique) {
   constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
@@ -96,20 +122,66 @@ Schema IndexOnlyScan::ValueSchema(const Index& idx,
   return ExtractSubSchema(idx.sc_.include_, input_schema);
 }
 
-Schema IndexOnlyScan::OutputSchema(const Index& idx,
-                                   const Schema& input_schema) {
+std::vector<slot_t> IndexOnlyScan::OutputTableColumns(const Index& idx) {
   const IndexSchema& is = idx.sc_;
-  std::vector<Column> cols;
-  cols.reserve(is.key_.size() + is.include_.size());
-  for (const auto& key : is.key_) {
-    cols.push_back(input_schema.GetColumn(key));
+  std::vector<slot_t> slots;
+  slots.reserve(is.key_.size() + is.include_.size());
+  for (const slot_t key : is.key_) {
+    slots.push_back(key);
   }
-  for (const auto& included : is.include_) {
+  for (const slot_t included : is.include_) {
     if (std::find(is.key_.begin(), is.key_.end(), included) == is.key_.end()) {
-      cols.push_back(input_schema.GetColumn(included));
+      slots.push_back(included);
     }
   }
-  return {"", std::move(cols)};
+  return slots;
+}
+
+Schema IndexOnlyScan::OutputSchema(const Index& idx,
+                                   const Schema& input_schema) {
+  return ExtractSubSchema(OutputTableColumns(idx), input_schema);
+}
+
+bool IndexOnlyScan::AttachRuntimeFilter(
+    const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
+    ValueType type) {
+  if (started_ || group == nullptr || group->empty() ||
+      column >= output_schema_.ColumnCount() ||
+      column >= output_table_cols_.size()) {
+    return false;
+  }
+  const Column& cdef = output_schema_.GetColumn(column);
+  const ValueType declared = cdef.Type();
+  const bool is_varchar = declared == ValueType::kVarChar;
+  if (is_varchar) {
+    if (cdef.IsInterval() ||
+        (!group->HasStringFilter() && !group->RejectsAll()) ||
+        (type != ValueType::kNull && type != ValueType::kVarChar) ||
+        (CollationOf(cdef.GetCollation()) == Collation::kCaseInsensitive &&
+         !group->StringCaseInsensitive() && !group->RejectsAll()) ||
+        varchar_runtime_filters_.size() >= 7) {
+      return false;
+    }
+    varchar_runtime_filters_.push_back(
+        VarcharRuntimeFilterEntry{.group = group, .output_col = column});
+  } else {
+    if (cdef.IsUnsigned() ||
+        (declared != ValueType::kInt64 && declared != ValueType::kDate) ||
+        (type != ValueType::kNull && declared != type) ||
+        runtime_filters_.size() >= 8) {
+      return false;
+    }
+    runtime_filters_.push_back(IntRuntimeFilterEntry{
+        .group = group,
+        .output_col = column,
+        .type = type != ValueType::kNull ? type : declared});
+  }
+  runtime_filter_rejects_all_ =
+      runtime_filter_rejects_all_ || group->RejectsAll();
+  RecordRuntimeFilterPushdown(table_name_, {output_table_cols_[column]},
+                              /*is_string=*/is_varchar, /*is_composite=*/false,
+                              group);
+  return true;
 }
 
 bool IndexOnlyScan::TryEnableKeyDeduplication() {
@@ -125,8 +197,12 @@ bool IndexOnlyScan::TryEnableKeyDeduplication() {
 }
 
 size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
+  started_ = true;
   destination->Reset(output_schema_, max_rows);
-  if (!ok() || max_rows == 0) {
+  if (!ok() || max_rows == 0 || runtime_filter_rejects_all_) {
+    if (runtime_filter_rejects_all_) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+    }
     return 0;
   }
   const auto fail_batch = [&](Status status) -> size_t {
@@ -139,6 +215,51 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
     return fail_batch(ts);
   }
   Row dst;
+  BatchedRejectCounts int_rej, vc_rej;
+  struct RejectGuard {
+    BatchedRejectCounts &i, &v;
+    const IndexOnlyScan& s;
+    RejectGuard(BatchedRejectCounts& ii, BatchedRejectCounts& vv,
+                const IndexOnlyScan& ss)
+        : i(ii), v(vv), s(ss) {}
+    RejectGuard(const RejectGuard&) = delete;
+    RejectGuard& operator=(const RejectGuard&) = delete;
+    RejectGuard(RejectGuard&&) = delete;
+    RejectGuard& operator=(RejectGuard&&) = delete;
+    ~RejectGuard() {
+      i.Flush(s.runtime_filters_);
+      v.Flush(s.varchar_runtime_filters_);
+    }
+  } guard(int_rej, vc_rej, *this);
+  const auto matches_rf = [&](const Row& row) -> bool {
+    for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
+      const auto& rf = runtime_filters_[ri];
+      if (rf.output_col >= row.Count() || row[rf.output_col].IsNull() ||
+          rf.group->RejectsAll() ||
+          (row[rf.output_col].type == rf.type &&
+           !row[rf.output_col].IsUnsigned() &&
+           rf.group->Reject(row[rf.output_col].value.int_value))) {
+        int_rej.Add(ri);
+        return false;
+      }
+    }
+    for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+      const auto& vf = varchar_runtime_filters_[vi];
+      if (vf.output_col >= row.Count() || row[vf.output_col].IsNull() ||
+          vf.group->RejectsAll()) {
+        vc_rej.Add(vi);
+        return false;
+      }
+      const Value& val = row[vf.output_col];
+      if (val.type == ValueType::kVarChar && !val.IsInterval() &&
+          (!val.IsCaseInsensitive() || vf.group->StringCaseInsensitive()) &&
+          vf.group->RejectString(val.value.varchar_value)) {
+        vc_rej.Add(vi);
+        return false;
+      }
+    }
+    return true;
+  };
   size_t steps = 0;
   while (destination->Size() < max_rows && iter_.IsValid()) {
     if ((steps++ & 255U) == 0) {
@@ -183,6 +304,10 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
       ++iter_;
     }
     if (!dst.IsValid()) {
+      continue;
+    }
+    if ((!runtime_filters_.empty() || !varchar_runtime_filters_.empty()) &&
+        !matches_rf(dst)) {
       continue;
     }
     if (cond_ && !constant_true_) {
