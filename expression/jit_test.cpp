@@ -5975,6 +5975,7 @@ struct IrDumpCapture {
   std::filesystem::path dir;
   ScopedEnvVar dump_env;
   ScopedEnvVar opt_env;
+  ScopedEnvVar tier_env;
 
   static std::filesystem::path MakeDir() {
     auto p = std::filesystem::temp_directory_path() /
@@ -5986,7 +5987,8 @@ struct IrDumpCapture {
   IrDumpCapture()
       : dir(MakeDir()),
         dump_env("TINYLAMB_JIT_DUMP_DIR", dir.string().c_str()),
-        opt_env("TINYLAMB_JIT_DISABLE_OPT", "0") {
+        opt_env("TINYLAMB_JIT_DISABLE_OPT", "0"),
+        tier_env("TINYLAMB_JIT_TIER", nullptr) {
     (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   }
 
@@ -7032,6 +7034,1223 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
   EXPECT_FALSE(JitInt64Kernels::LookupPackedSelection(
                    pred, std::span(&layouts.front(), 1), col_map)
                    .has_value());
+}
+
+namespace {
+
+std::string StripIrQuotedStrings(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  bool in_quote = false;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '"' && (i == 0 || text[i - 1] != '\\')) {
+      in_quote = !in_quote;
+      continue;
+    }
+    if (!in_quote) out.push_back(c);
+  }
+  return out;
+}
+
+bool HasFixedVectorType(std::string_view ir) {
+  std::istringstream in{std::string(ir)};
+  std::string line;
+  bool in_fn = false;
+  while (std::getline(in, line)) {
+    if (line.starts_with("define ")) {
+      in_fn = true;
+    } else if (in_fn && line == "}") {
+      in_fn = false;
+      continue;
+    }
+    if (!in_fn) continue;
+    const std::string_view code =
+        std::string_view(line).substr(0, line.find(';'));
+    const std::string clean = StripIrQuotedStrings(code);
+    for (size_t i = 0; i < clean.size(); ++i) {
+      if (clean[i] != '<') continue;
+      size_t j = i + 1;
+      if (j >= clean.size() || clean[j] < '1' || clean[j] > '9') continue;
+      while (j < clean.size() && clean[j] >= '0' && clean[j] <= '9') ++j;
+      if (std::string_view(clean).substr(j).starts_with(" x ")) return true;
+    }
+  }
+  return false;
+}
+
+void ExpectNoOptionalTierDAttrsInText(std::string_view raw,
+                                      std::string_view label) {
+  static constexpr std::array<std::string_view, 14> kForbidden{
+      "noalias",         "readonly",
+      "writeonly",       "readnone",
+      "nocapture",       "captures(",
+      "nonnull",         "noundef",
+      "dereferenceable", "dereferenceable_or_null",
+      "willreturn",      "nofree",
+      "nosync",          "memory("};
+  const auto is_ident = [](char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' ||
+           c == '@' || c == '%';
+  };
+  const std::string clean = StripIrQuotedStrings(raw);
+  for (std::string_view tok : kForbidden) {
+    size_t pos = 0;
+    while ((pos = clean.find(tok, pos)) != std::string::npos) {
+      const bool left_ok = pos == 0 || !is_ident(clean[pos - 1]);
+      const size_t end = pos + tok.size();
+      const bool right_ok =
+          tok.back() == '(' || end == clean.size() || !is_ident(clean[end]);
+      if (left_ok && right_ok) {
+        ADD_FAILURE() << label << " retained `" << tok << "` in: " << raw;
+        break;
+      }
+      pos += tok.size();
+    }
+  }
+}
+
+void ExpectNoOptionalTierDAnnotations(std::string_view ir,
+                                      std::string_view label,
+                                      bool expect_loop_md) {
+  ExpectCommonIrInvariants(ir, label);
+  static constexpr std::array<std::string_view, 9> kForbiddenMd{
+      "!alias.scope", "!noalias",         "!prof",  "!range",  "!tbaa",
+      "!nonnull",     "!dereferenceable", "!align", "!noundef"};
+  static constexpr std::array<std::string_view, 7> kForbiddenFlags{
+      " nsw ",      " nuw ",  " exact ",   " inbounds ",
+      " disjoint ", " nneg ", " samesign "};
+
+  std::istringstream in{std::string(ir)};
+  std::string line;
+  bool in_fn = false;
+  while (std::getline(in, line)) {
+    const std::string_view code =
+        std::string_view(line).substr(0, line.find(';'));
+    for (std::string_view md : kForbiddenMd) {
+      EXPECT_EQ(code.find(md), std::string_view::npos)
+          << label << " retained " << md << ": " << line;
+    }
+    if (code.starts_with("define ")) {
+      in_fn = true;
+      ExpectNoOptionalTierDAttrsInText(code, label);
+      for (const auto& param : ExtractIrParams(code)) {
+        if (param.find("byval") == std::string::npos &&
+            param.find("sret") == std::string::npos) {
+          EXPECT_EQ(param.find(" align "), std::string::npos)
+              << label << " retained param align: " << param;
+        }
+      }
+      if (const auto grp = ExtractAttrGroup(ir, code); !grp.empty()) {
+        ExpectNoOptionalTierDAttrsInText(grp, label);
+      }
+      continue;
+    }
+    if (code.starts_with("declare ")) {
+      if (code.find("@llvm.") == std::string_view::npos) {
+        ExpectNoOptionalTierDAttrsInText(code, label);
+        if (const auto grp = ExtractAttrGroup(ir, code); !grp.empty()) {
+          ExpectNoOptionalTierDAttrsInText(grp, label);
+        }
+      }
+      continue;
+    }
+    if (in_fn && line == "}") {
+      in_fn = false;
+      continue;
+    }
+    if (!in_fn || code.empty() || (code[0] != ' ' && code[0] != '\t')) {
+      continue;
+    }
+    for (std::string_view flag : kForbiddenFlags) {
+      EXPECT_EQ(code.find(flag), std::string_view::npos)
+          << label << " retained flag `" << flag << "`: " << line;
+    }
+    if (code.find(" call ") != std::string_view::npos &&
+        code.find("@llvm.") == std::string_view::npos) {
+      ExpectNoOptionalTierDAttrsInText(code, label);
+      if (const auto grp = ExtractAttrGroup(ir, code); !grp.empty()) {
+        ExpectNoOptionalTierDAttrsInText(grp, label);
+      }
+    }
+  }
+
+  EXPECT_EQ(ir.find("vector.body"), std::string_view::npos) << label;
+  EXPECT_EQ(ir.find("llvm.loop.isvectorized"), std::string_view::npos) << label;
+  EXPECT_FALSE(HasFixedVectorType(ir)) << label;
+  if (expect_loop_md) {
+    EXPECT_NE(ir.find("!llvm.loop "), std::string_view::npos) << label;
+    EXPECT_NE(ir.find("!\"llvm.loop.vectorize.enable\", i1 false"),
+              std::string_view::npos)
+        << label;
+    EXPECT_NE(ir.find("!\"llvm.loop.interleave.count\", i32 1"),
+              std::string_view::npos)
+        << label;
+  }
+}
+
+uint64_t MixProbeKey(int64_t key) noexcept {
+  uint64_t h = static_cast<uint64_t>(key) * kJoinHashMultiplier1;
+  h = (h ^ (h >> kJoinHashShift1)) * kJoinHashMultiplier2;
+  return h ^ (h >> kJoinHashShift2);
+}
+
+}  // namespace
+
+TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  using Layout = LowProbe::Layout;
+  const ScopedEnvVar clear_tier("TINYLAMB_JIT_TIER", nullptr);
+
+  EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierA), Tier::kTierA);
+  EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierB), Tier::kTierB);
+  for (const auto& [raw, want] :
+       std::array<std::pair<const char*, Tier>, 6>{{{"a", Tier::kTierA},
+                                                    {"A", Tier::kTierA},
+                                                    {"b", Tier::kTierB},
+                                                    {"B", Tier::kTierB},
+                                                    {"d", Tier::kTierD},
+                                                    {"D", Tier::kTierD}}}) {
+    const ScopedEnvVar env("TINYLAMB_JIT_TIER", raw);
+    EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierB), want) << raw;
+    EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierA), want) << raw;
+  }
+  for (const char* invalid : {"", "x", "ab", "c0", "0", "1"}) {
+    const ScopedEnvVar env("TINYLAMB_JIT_TIER", invalid);
+    EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierA), Tier::kTierA)
+        << invalid;
+    EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierB), Tier::kTierB)
+        << invalid;
+  }
+  {
+    const ScopedEnvVar env("TINYLAMB_JIT_TIER", "a");
+    const ScopedTier outer(Tier::kTierD);
+    EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierB), Tier::kTierD);
+    {
+      const ScopedTier inner(Tier::kTierB);
+      EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierA), Tier::kTierB);
+    }
+    EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierB), Tier::kTierD);
+  }
+  EXPECT_EQ(jit_detail::ResolveJitCompileTier(Tier::kTierB), Tier::kTierB);
+  if (!JitInt64Kernels::Available()) return;
+
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  (void)cache.Reclaim(SIZE_MAX);
+  const auto counts = [] {
+    return std::array<uint64_t, 3>{
+        jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA),
+        jit_detail::TotalJitCompilesByTierForTest(Tier::kTierB),
+        jit_detail::TotalJitCompilesByTierForTest(Tier::kTierD)};
+  };
+  const auto stage = AffineStage();
+  const JitGroupAggSpec ga_specs[] = {
+      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
+  const Schema bc_schema("t", {Column("x", ValueType::kInt64)});
+  const auto bc_expr = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(5)));
+  const int64_t one_in = 7;
+  const JitColumnInput bc_col{.values = &one_in};
+  int64_t one_out = 0;
+  uint8_t one_null = 0;
+  bool any_null = false;
+
+  const auto c0 = counts();
+  ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
+  ASSERT_TRUE(JitProbe({Layout::kBytes, 1}));
+  ASSERT_TRUE(JitProbe({Layout::kInline, 2}));
+  const auto c1 = counts();
+  EXPECT_EQ(c1[0] - c0[0], 3U);
+  EXPECT_EQ(c1[1] - c0[1], 0U);
+  EXPECT_EQ(c1[2] - c0[2], 0U);
+
+  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+  ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  auto bc_b = JitBranchlessProgram::TryCompile(bc_expr, bc_schema);
+  ASSERT_TRUE(bc_b.has_value());
+  ASSERT_TRUE(
+      bc_b->Evaluate(std::span(&bc_col, 1), 1, &one_out, &one_null, &any_null));
+  const auto c2 = counts();
+  EXPECT_EQ(c2[0] - c1[0], 0U);
+  EXPECT_EQ(c2[1] - c1[1], 4U);
+  EXPECT_EQ(c2[2] - c1[2], 0U);
+
+  // All four caches partition by tier, and lazy branchless variants keep the
+  // tier captured at Compile() time even after leaving the override scope.
+  std::optional<JitBranchlessProgram> bc_d;
+  {
+    const ScopedTier force_d(Tier::kTierD);
+    EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+    ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
+    ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+    bc_d = JitBranchlessProgram::TryCompile(bc_expr, bc_schema);
+    ASSERT_TRUE(bc_d.has_value());
+  }
+  const auto c3 = counts();
+  EXPECT_EQ(c3[0] - c2[0], 0U);
+  EXPECT_EQ(c3[1] - c2[1], 0U);
+  EXPECT_EQ(c3[2] - c2[2], 4U);
+
+  ASSERT_TRUE(
+      bc_d->Evaluate(std::span(&bc_col, 1), 1, &one_out, &one_null, &any_null));
+  EXPECT_EQ(one_out, 12);
+  const auto c4 = counts();
+  EXPECT_EQ(c4[1] - c3[1], 0U);
+  EXPECT_EQ(c4[2] - c3[2], 1U);
+
+  // Re-requesting default-tier kernels hits their existing A/B cache entries.
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+  ASSERT_TRUE(JitProbe({Layout::kGroupId, 2}));
+  ASSERT_TRUE(JitProbe({Layout::kInline, 1}));
+  ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  auto bc_b2 = JitBranchlessProgram::TryCompile(bc_expr, bc_schema);
+  ASSERT_TRUE(bc_b2.has_value());
+  ASSERT_TRUE(bc_b2->Evaluate(std::span(&bc_col, 1), 1, &one_out, &one_null,
+                              &any_null));
+  EXPECT_EQ(counts(), c4);
+
+  // TINYLAMB_JIT_TIER=a forces Tier A onto a stage and isolates it from B/D.
+  {
+    const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
+    EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(stage));
+    EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
+    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+  }
+  const auto c5 = counts();
+  EXPECT_EQ(c5[0] - c4[0], 2U);
+  EXPECT_EQ(c5[1] - c4[1], 0U);
+  EXPECT_EQ(c5[2] - c4[2], 0U);
+}
+
+TEST(JitTest, M5TierALeanPipelineSkipsLoopVectorize) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  const LambScalar bitnot{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kBitwiseNot}}};
+  const auto affine = AffineStage();
+  const LambScalar dbl_add{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kInput, 1, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kDouble}}};
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const std::array<int64_t, 8> xs{0, 1, 2, 3, 4, 5, 6, 7};
+  const JitColumnInput col{
+      .values = xs.data(), .has_bounds = true, .min_value = 0, .max_value = 7};
+  std::array<int64_t, 8> ys{};
+  std::array<uint8_t, 8> ns{};
+  bool any_null = false;
+
+  {
+    IrDumpCapture dump_b;
+    const ScopedTier force_b(Tier::kTierB);
+    auto bc = JitBranchlessProgram::TryCompile(expr, schema);
+    ASSERT_TRUE(bc.has_value());
+    ASSERT_TRUE(bc->Evaluate(std::span(&col, 1), xs.size(), ys.data(),
+                             ns.data(), &any_null));
+    const auto bc_opt = dump_b.ReadMatching("tinylamb_branchless_bc-", ".ll");
+    ASSERT_EQ(bc_opt.size(), 1U);
+    EXPECT_NE(bc_opt[0].find("vector.body"), std::string::npos);
+  }
+
+  IrDumpCapture dump_a;
+  const uint64_t a_before =
+      jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA);
+  {
+    const ScopedTier force_a(Tier::kTierA);
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(bitnot));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(dbl_add));
+    auto bc = JitBranchlessProgram::TryCompile(expr, schema);
+    ASSERT_TRUE(bc.has_value());
+    ASSERT_TRUE(bc->Evaluate(std::span(&col, 1), xs.size(), ys.data(),
+                             ns.data(), &any_null));
+  }
+  ASSERT_TRUE(JitProbe({LowProbe::Layout::kGroupId, 3}));
+  ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
+
+  EXPECT_EQ(jit_detail::TotalJitCompilesByTierForTest(Tier::kTierA) - a_before,
+            6U);
+  for (std::string_view tag : {"tinylamb_scalar_stage-",
+                               "tinylamb_branchless_bc-", "tinylamb_probe-"}) {
+    const auto pre_files = dump_a.ReadMatching(tag, ".pre.ll");
+    const auto opt_files = dump_a.ReadMatching(tag, ".ll");
+    ASSERT_FALSE(opt_files.empty()) << tag;
+    ASSERT_EQ(pre_files.size(), opt_files.size()) << tag;
+    for (size_t i = 0; i < opt_files.size(); ++i) {
+      const std::string label = std::string(tag) + std::to_string(i);
+      ExpectCommonIrInvariants(pre_files[i], label + ".pre");
+      ExpectCommonIrInvariants(opt_files[i], label + ".ll");
+      EXPECT_EQ(opt_files[i].find("vector.body"), std::string::npos) << label;
+      EXPECT_EQ(opt_files[i].find("llvm.loop.isvectorized"), std::string::npos)
+          << label;
+      EXPECT_FALSE(HasFixedVectorType(opt_files[i])) << label;
+      if (tag == "tinylamb_scalar_stage-") {
+        EXPECT_NE(pre_files[i].find("noalias"), std::string::npos) << label;
+        EXPECT_NE(pre_files[i].find("readonly"), std::string::npos) << label;
+      }
+    }
+  }
+}
+
+TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  const auto affine = AffineStage();
+  const LambScalar bitnot{
+      {{kInput, 0},
+       {kUnary, 0, 0, {}, ValueType::kInt64, UnaryOperation::kBitwiseNot}}};
+  const LambScalar text_cmp{
+      {{kInput, 0, 0, {}, ValueType::kVarChar},
+       {kInput, 1, 0, {}, ValueType::kVarChar},
+       {kBinary, 0, 1, BinaryOperation::kEquals, ValueType::kInt64}}};
+  const LambScalar num_cmp{
+      {{kInput, 0, 0, {}, ValueType::kNumeric},
+       {kInput, 1, 0, {}, ValueType::kNumeric},
+       {kBinary, 0, 1, BinaryOperation::kEquals, ValueType::kInt64}}};
+  const std::vector<const LambScalar*> wide_progs(16, &affine);
+  const JitGroupAggSpec ga_specs[] = {{.kind = JitStageAggKind::kSumInt64,
+                                       .meta_kind_byte = 1,
+                                       .nullable = true},
+                                      {.kind = JitStageAggKind::kSumDouble,
+                                       .meta_kind_byte = 3,
+                                       .nullable = true,
+                                       .lazy_exact_f64 = true}};
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(3)));
+  const std::array<int64_t, 4> xs{1, 2, 3, 4};
+  const JitColumnInput col_checked{.values = xs.data()};
+  const JitColumnInput col_unchecked{
+      .values = xs.data(), .has_bounds = true, .min_value = 1, .max_value = 4};
+  std::array<int64_t, 4> ys{};
+  std::array<uint8_t, 4> ns{};
+  bool any_null = false;
+
+  IrDumpCapture dump;
+  {
+    const ScopedTier force_d(Tier::kTierD);
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(affine));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(bitnot));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(text_cmp));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(num_cmp));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(wide_progs));
+    ASSERT_TRUE(JitGroupAggKernel::Compile(ga_specs));
+    ASSERT_TRUE(JitProbe({LowProbe::Layout::kInline, 1}));
+    ASSERT_TRUE(JitProbe({LowProbe::Layout::kBytes, 1}));
+    auto bc = JitBranchlessProgram::TryCompile(expr, schema);
+    ASSERT_TRUE(bc.has_value());
+    ASSERT_TRUE(bc->Evaluate(std::span(&col_checked, 1), xs.size(), ys.data(),
+                             ns.data(), &any_null));
+    ASSERT_TRUE(bc->Evaluate(std::span(&col_unchecked, 1), xs.size(), ys.data(),
+                             ns.data(), &any_null));
+  }
+
+  size_t total_checked = 0;
+  bool saw_bytes_align1 = false;
+  bool saw_text_helper = false;
+  bool saw_numeric_helper = false;
+  for (std::string_view tag : {"tinylamb_scalar_stage-", "tinylamb_group_agg-",
+                               "tinylamb_probe-", "tinylamb_branchless_bc-"}) {
+    const auto pre_files = dump.ReadMatching(tag, ".pre.ll");
+    const auto opt_files = dump.ReadMatching(tag, ".ll");
+    ASSERT_FALSE(pre_files.empty()) << tag;
+    ASSERT_EQ(pre_files.size(), opt_files.size()) << tag;
+    for (size_t i = 0; i < pre_files.size(); ++i) {
+      const std::string label = std::string(tag) + std::to_string(i);
+      ExpectNoOptionalTierDAnnotations(pre_files[i], label + ".pre", true);
+      ExpectNoOptionalTierDAnnotations(opt_files[i], label + ".ll", true);
+      if (pre_files[i].find("bytes.word.b:") != std::string::npos) {
+        saw_bytes_align1 = pre_files[i].find("align 1") != std::string::npos &&
+                           opt_files[i].find("align 1") != std::string::npos;
+      }
+      saw_text_helper |=
+          pre_files[i].find("@TinylambCompareText(") != std::string::npos;
+      saw_numeric_helper |=
+          pre_files[i].find("@TinylambNumericOp(") != std::string::npos;
+      ++total_checked;
+    }
+  }
+  EXPECT_EQ(total_checked, 10U);
+  EXPECT_TRUE(saw_bytes_align1);
+  EXPECT_TRUE(saw_text_helper);
+  EXPECT_TRUE(saw_numeric_helper);
+
+  // Stripping still runs when TINYLAMB_JIT_DISABLE_OPT=1.
+  IrDumpCapture dump_noopt;
+  {
+    const ScopedEnvVar no_opt("TINYLAMB_JIT_DISABLE_OPT", "1");
+    const ScopedTier force_d(Tier::kTierD);
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(wide_progs));
+  }
+  const auto noopt_pre =
+      dump_noopt.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  const auto noopt_ll =
+      dump_noopt.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_EQ(noopt_pre.size(), 1U);
+  ASSERT_EQ(noopt_ll.size(), 1U);
+  ExpectNoOptionalTierDAnnotations(noopt_pre[0], "noopt.pre", true);
+  ExpectNoOptionalTierDAnnotations(noopt_ll[0], "noopt.ll", true);
+}
+
+TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  constexpr std::array<Tier, 3> kTiers{Tier::kTierA, Tier::kTierB,
+                                       Tier::kTierD};
+  const uint64_t violations_before =
+      jit_detail::TotalJitOverlapViolationsForTest();
+
+  const Schema i_schema(
+      "ti", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const auto ast_i = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("a"), BO::kMultiply,
+                          ConstantValueExp(Value(int64_t{3}))),
+      BO::kAdd, ColumnValueExp("b"));
+  const LambScalar i_prog{{{kInput, 0},
+                           {kLiteral, 0},
+                           {kBinary, 0, 1, BO::kMultiply},
+                           {kInput, 1},
+                           {kBinary, 2, 3, BO::kAdd}}};
+  const auto i_pred = PredicateStage(BO::kGreaterThan);
+
+  const Schema d_schema(
+      "td", {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble)});
+  const auto ast_div = BinaryExpressionExp(ColumnValueExp("a"), BO::kDivide,
+                                           ColumnValueExp("b"));
+  const auto ast_dist = BinaryExpressionExp(
+      ColumnValueExp("a"), BO::kIsNotDistinctFrom, ColumnValueExp("b"));
+  const LambScalar div_prog{{{kInput, 0, 0, {}, ValueType::kDouble},
+                             {kInput, 1, 0, {}, ValueType::kDouble},
+                             {kBinary, 0, 1, BO::kDivide, ValueType::kDouble}}};
+  const LambScalar dist_prog{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kInput, 1, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BO::kIsNotDistinctFrom, ValueType::kInt64}}};
+  const LambScalar safe_div_prog{{{kInput, 0, 0, {}, ValueType::kDouble},
+                                  {kInput, 1, 0, {}, ValueType::kDouble},
+                                  {kCallBuiltin,
+                                   0,
+                                   1,
+                                   {},
+                                   ValueType::kDouble,
+                                   {},
+                                   ScalarFunctionId::kSafeDivide,
+                                   2}}};
+  const LambScalar iferr_div_prog{
+      {{kInput, 0, 0, {}, ValueType::kDouble},
+       {kInput, 1, 0, {}, ValueType::kDouble},
+       {kBinary, 0, 1, BO::kDivide, ValueType::kDouble},
+       {kLiteral, 0, 0, {}, ValueType::kDouble},
+       {kIfError, 2, 3, {}, ValueType::kDouble}}};
+  const JitPackedLayout packed_layout{.bits = 8};
+  const uint8_t packed_map[] = {0};
+  const JitGroupAggSpec ga_specs[] = {{.kind = JitStageAggKind::kCountStar},
+                                      {.kind = JitStageAggKind::kSumInt64,
+                                       .meta_kind_byte = 1,
+                                       .nullable = true},
+                                      {.kind = JitStageAggKind::kSumDouble,
+                                       .meta_kind_byte = 3,
+                                       .nullable = true,
+                                       .lazy_exact_f64 = true}};
+
+  struct Bundle {
+    std::optional<JitInt64Kernels> k_i, k_fused, k_div, k_dist, k_safe, k_iferr,
+        k_packed;
+    std::optional<JitBranchlessProgram> bc;
+    std::optional<JitGroupAggKernel> ga;
+    JitProbe probe_inline1, probe_bytes;
+  };
+  std::array<Bundle, 3> bundles;
+  for (size_t t = 0; t < kTiers.size(); ++t) {
+    const ScopedTier scope(kTiers[t]);
+    auto& b = bundles[t];
+    b.k_i = JitInt64Kernels::CompileStage(i_prog);
+    b.k_fused = JitInt64Kernels::CompileStage(i_prog, &i_pred);
+    b.k_div = JitInt64Kernels::CompileStage(div_prog);
+    b.k_dist = JitInt64Kernels::CompileStage(dist_prog);
+    b.k_safe = JitInt64Kernels::CompileStage(safe_div_prog);
+    b.k_iferr = JitInt64Kernels::CompileStage(iferr_div_prog);
+    b.k_packed = JitInt64Kernels::CompilePackedSelection(
+        i_pred, std::span(&packed_layout, 1), packed_map);
+    b.bc = JitBranchlessProgram::TryCompile(ast_i, i_schema);
+    b.ga = JitGroupAggKernel::Compile(ga_specs);
+    b.probe_inline1 = JitProbe({LowProbe::Layout::kInline, 1});
+    b.probe_bytes = JitProbe({LowProbe::Layout::kBytes, 1});
+    ASSERT_TRUE(b.k_i && b.k_fused && b.k_div && b.k_dist && b.k_safe &&
+                b.k_iferr && b.k_packed && b.bc && b.ga && b.probe_inline1 &&
+                b.probe_bytes)
+        << "tier=" << t;
+  }
+
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::array<double, 8> d_samples{
+      0.0,  -0.0, 1.5,  -2.5,
+      qnan, inf,  -inf, std::numeric_limits<double>::denorm_min()};
+  const std::array<double, 6> d_nonzero{1.0, -1.0, 2.0, -0.5, qnan, inf};
+  const int64_t mul_lit = 3;
+  const int64_t pred_lit = 10;
+  const int64_t fallback_lit = std::bit_cast<int64_t>(-42.0);
+
+  for (size_t n : {size_t{0}, size_t{1}, size_t{63}, size_t{64}, size_t{65},
+                   size_t{1023}, size_t{1024}, size_t{1025}}) {
+    const size_t cap = std::max<size_t>(n, 1);
+    std::vector<int64_t> ia(n), ib(n);
+    std::vector<double> da(n), db(n), db_zero(n);
+    std::vector<uint64_t> na((n + 63) / 64, 0), nb((n + 63) / 64, 0);
+    std::vector<uint8_t> na_b(n, 0), nb_b(n, 0), codes(n, 0);
+    std::vector<uint32_t> rev_sel(n);
+    for (size_t i = 0; i < n; ++i) {
+      ia[i] = static_cast<int64_t>(i % 29) - 5;
+      ib[i] = static_cast<int64_t>(i * 7) - 100;
+      da[i] = d_samples[i % d_samples.size()];
+      db[i] = d_nonzero[(i * 3) % d_nonzero.size()];
+      db_zero[i] = d_samples[(i + 1) % d_samples.size()];
+      codes[i] = static_cast<uint8_t>(i % 32);
+      rev_sel[i] = static_cast<uint32_t>(n - 1 - i);
+      if (i % 11 == 3) {
+        na[i >> 6] |= uint64_t{1} << (i & 63);
+        na_b[i] = 1;
+      }
+      if (i % 13 == 5) {
+        nb[i >> 6] |= uint64_t{1} << (i & 63);
+        nb_b[i] = 1;
+      }
+    }
+    const LambScalar::Input i_in[] = {{ia.data(), na.data()},
+                                      {ib.data(), nb.data()}};
+    const LambScalar::Input i_aliased[] = {{ia.data(), na.data()},
+                                           {ia.data(), na.data()}};
+    const LambScalar::Input d_ok[] = {{da.data(), na.data()},
+                                      {db.data(), nb.data()}};
+    const LambScalar::Input d_zero[] = {{da.data(), na.data()},
+                                        {db_zero.data(), nb.data()}};
+    const JitColumnInput bc_in[] = {
+        {.values = ia.data(), .nulls = na_b.data(), .has_nulls = true},
+        {.values = ib.data(), .nulls = nb_b.data(), .has_nulls = true}};
+    const JitPackedInput p_in{
+        .codes = codes, .first_row = 0, .nulls = na_b.data(), .base = 0};
+
+    std::array<std::vector<int64_t>, 3> safe_v, iferr_v;
+    std::array<std::vector<uint8_t>, 3> safe_n, iferr_n;
+    std::array<std::vector<uint32_t>, 3> packed_rows;
+    std::array<uint64_t, 3> packed_cnt{};
+    for (size_t t = 0; t < kTiers.size(); ++t) {
+      SCOPED_TRACE("n=" + std::to_string(n) + " tier=" + std::to_string(t));
+      const auto& b = bundles[t];
+      std::vector<int64_t> out(cap);
+      std::vector<uint8_t> out_n(cap);
+      std::vector<uint32_t> lrows(cap);
+
+      ASSERT_EQ(
+          b.k_i->RunStage(i_in, &mul_lit, nullptr, n, out.data(), out_n.data()),
+          n);
+      for (size_t i = 0; i < n; ++i) {
+        const Row row({na_b[i] ? Value() : Value(ia[i]),
+                       nb_b[i] ? Value() : Value(ib[i])});
+        const auto want = ast_i->TryEvaluate(row, i_schema);
+        ASSERT_TRUE(want.HasValue());
+        ASSERT_EQ(out_n[i] != 0, want.Value().IsNull());
+        if (!want.Value().IsNull()) EXPECT_EQ(out[i], want.Value().AsInt64());
+      }
+
+      // Aliased inputs are explicitly legal and must pass Tier D.
+      ASSERT_EQ(b.k_i->RunStage(i_aliased, &mul_lit, rev_sel.data(), n,
+                                out.data(), out_n.data()),
+                n);
+      for (size_t i = 0; i < n; ++i) {
+        const size_t r = rev_sel[i];
+        ASSERT_EQ(out_n[i] != 0, na_b[r] != 0);
+        if (!na_b[r]) EXPECT_EQ(out[i], ia[r] * 4);
+      }
+
+      const uint64_t kept =
+          b.k_fused->RunStage(i_in, &mul_lit, nullptr, n, out.data(),
+                              out_n.data(), &i_in[0], &pred_lit, lrows.data());
+      ASSERT_NE(kept, UINT64_MAX);
+      size_t expect_kept = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (na_b[i] || ia[i] <= pred_lit) continue;
+        ASSERT_LT(expect_kept, kept);
+        EXPECT_EQ(lrows[expect_kept], i);
+        EXPECT_EQ(out_n[expect_kept] != 0, nb_b[i] != 0);
+        if (!nb_b[i]) EXPECT_EQ(out[expect_kept], ia[i] * 3 + ib[i]);
+        ++expect_kept;
+      }
+      EXPECT_EQ(kept, expect_kept);
+
+      bool any_null = false;
+      ASSERT_TRUE(
+          b.bc->Evaluate(bc_in, n, out.data(), out_n.data(), &any_null));
+      for (size_t i = 0; i < n; ++i) {
+        const bool is_n = na_b[i] || nb_b[i];
+        EXPECT_EQ(out_n[i] != 0, is_n);
+        if (!is_n) EXPECT_EQ(out[i], ia[i] * 3 + ib[i]);
+      }
+
+      ASSERT_EQ(b.k_div->RunStage(d_ok, nullptr, nullptr, n, out.data(),
+                                  out_n.data()),
+                n);
+      for (size_t i = 0; i < n; ++i) {
+        const Row row({na_b[i] ? Value() : Value(da[i]),
+                       nb_b[i] ? Value() : Value(db[i])});
+        const auto want = ast_div->TryEvaluate(row, d_schema);
+        ASSERT_TRUE(want.HasValue());
+        ASSERT_EQ(out_n[i] != 0, want.Value().IsNull());
+        if (!want.Value().IsNull()) {
+          const double got = std::bit_cast<double>(out[i]);
+          const double exp = want.Value().AsDouble();
+          if (std::isnan(exp)) {
+            EXPECT_TRUE(std::isnan(got));
+          } else {
+            EXPECT_EQ(std::bit_cast<uint64_t>(got),
+                      std::bit_cast<uint64_t>(exp));
+          }
+        }
+      }
+
+      ASSERT_EQ(b.k_dist->RunStage(d_zero, nullptr, nullptr, n, out.data(),
+                                   out_n.data()),
+                n);
+      for (size_t i = 0; i < n; ++i) {
+        const Row row({na_b[i] ? Value() : Value(da[i]),
+                       nb_b[i] ? Value() : Value(db_zero[i])});
+        const auto want = ast_dist->TryEvaluate(row, d_schema);
+        ASSERT_TRUE(want.HasValue());
+        EXPECT_EQ(out_n[i], 0U);
+        EXPECT_EQ(out[i], want.Value().Truthy() ? 1 : 0);
+      }
+
+      safe_v[t].assign(cap, 0);
+      safe_n[t].assign(cap, 0);
+      ASSERT_EQ(b.k_safe->RunStage(d_zero, nullptr, nullptr, n,
+                                   safe_v[t].data(), safe_n[t].data()),
+                n);
+      iferr_v[t].assign(cap, 0);
+      iferr_n[t].assign(cap, 0);
+      ASSERT_EQ(b.k_iferr->RunStage(d_zero, &fallback_lit, nullptr, n,
+                                    iferr_v[t].data(), iferr_n[t].data()),
+                n);
+      packed_rows[t].assign(cap, 0);
+      packed_cnt[t] = b.k_packed->RunPackedSelection(
+          std::span(&p_in, 1), n, &pred_lit, packed_rows[t].data());
+      ASSERT_NE(packed_cnt[t], UINT64_MAX);
+
+      if (n > 0) {
+        for (size_t err_pos : {size_t{0}, n - 1}) {
+          auto bad_ia = ia;
+          auto bad_na = na;
+          auto bad_nb = nb;
+          bad_ia[err_pos] = (err_pos == 0) ? INT64_MAX : INT64_MIN;
+          bad_na[err_pos >> 6] &= ~(uint64_t{1} << (err_pos & 63));
+          bad_nb[err_pos >> 6] &= ~(uint64_t{1} << (err_pos & 63));
+          const LambScalar::Input bad_i[] = {{bad_ia.data(), bad_na.data()},
+                                             {ib.data(), bad_nb.data()}};
+          EXPECT_EQ(b.k_i->RunStage(bad_i, &mul_lit, nullptr, n, out.data(),
+                                    out_n.data()),
+                    UINT64_MAX);
+
+          auto bad_db = db;
+          bad_db[err_pos] = (err_pos & 1U) ? -0.0 : 0.0;
+          const LambScalar::Input bad_d[] = {{da.data(), bad_na.data()},
+                                             {bad_db.data(), bad_nb.data()}};
+          EXPECT_EQ(b.k_div->RunStage(bad_d, nullptr, nullptr, n, out.data(),
+                                      out_n.data()),
+                    UINT64_MAX);
+        }
+      }
+    }
+    for (size_t t : {size_t{0}, size_t{2}}) {
+      EXPECT_EQ(safe_n[t], safe_n[1]);
+      EXPECT_EQ(iferr_n[t], iferr_n[1]);
+      for (size_t i = 0; i < n; ++i) {
+        if (!safe_n[1][i]) {
+          const double g = std::bit_cast<double>(safe_v[t][i]);
+          const double w = std::bit_cast<double>(safe_v[1][i]);
+          if (std::isnan(w)) {
+            EXPECT_TRUE(std::isnan(g));
+          } else {
+            EXPECT_EQ(safe_v[t][i], safe_v[1][i]);
+          }
+        }
+        if (!iferr_n[1][i]) {
+          const double g = std::bit_cast<double>(iferr_v[t][i]);
+          const double w = std::bit_cast<double>(iferr_v[1][i]);
+          if (std::isnan(w)) {
+            EXPECT_TRUE(std::isnan(g));
+          } else {
+            EXPECT_EQ(iferr_v[t][i], iferr_v[1][i]);
+          }
+        }
+      }
+      ASSERT_EQ(packed_cnt[t], packed_cnt[1]);
+      for (size_t i = 0; i < packed_cnt[1]; ++i) {
+        EXPECT_EQ(packed_rows[t][i], packed_rows[1][i]);
+      }
+    }
+  }
+
+  // Probe (incl. mask=4095 prefetch path and aliased needle==keys) & GroupAgg.
+  constexpr size_t kMask = 4095;
+  std::vector<int64_t> probe_col(64);
+  for (size_t i = 0; i < probe_col.size(); ++i) {
+    probe_col[i] = static_cast<int64_t>(i * 17 - 100);
+  }
+  std::array<std::vector<size_t>, 3> found;
+  const std::string arena = "alpha_beta_gamma_delta";
+  const LowProbe::Slice slices[] = {{0, arena.size()}};
+  const size_t byte_heads[] = {0, SIZE_MAX};
+  for (size_t t = 0; t < kTiers.size(); ++t) {
+    std::vector<size_t> heads(kMask + 1, SIZE_MAX);
+    std::vector<int64_t> keys(kMask + 1, 0);
+    std::vector<LowProbe::Entry> entries(32);
+    for (size_t i = 0; i < 32; ++i) {
+      const int64_t k = probe_col[i * 2];
+      EXPECT_EQ(bundles[t].probe_inline1.Link(heads.data(), kMask, keys.data(),
+                                              entries.data(), i, i + 10,
+                                              MixProbeKey(k), k),
+                LowProbe::InsertResult::kNew);
+    }
+    found[t].assign(probe_col.size(), 0);
+    ASSERT_TRUE(bundles[t].probe_inline1.FindBatch(
+        heads.data(), kMask, keys.data(), probe_col.data(), nullptr, 0, 0,
+        probe_col.size(), found[t].data()));
+    const size_t slot0 = MixProbeKey(probe_col[0]) & kMask;
+    EXPECT_NE(bundles[t].probe_inline1.Bucket(heads.data(), kMask,
+                                              MixProbeKey(keys[slot0]),
+                                              keys.data(), &keys[slot0]),
+              SIZE_MAX);
+    EXPECT_EQ(bundles[t].probe_bytes.ByteBucket(byte_heads, 1, 0, slices,
+                                                arena.data(), arena),
+              0U);
+    EXPECT_EQ(bundles[t].probe_bytes.ByteBucket(byte_heads, 1, 0, slices,
+                                                arena.data(), "nope"),
+              1U);
+
+    if (ExactF64Sum::CanUseTwoSum()) {
+      const uint32_t gids[] = {0, 0, 0};
+      const int64_t ivals[] = {10, 20, 30};
+      const int64_t dvals[] = {std::bit_cast<int64_t>(0.1),
+                               std::bit_cast<int64_t>(0.2),
+                               std::bit_cast<int64_t>(0.3)};
+      const uint64_t inulls = 1ULL << 1;
+      const uint64_t dnulls = 0;
+      const int64_t* cvals[] = {nullptr, ivals, dvals};
+      const uint64_t* cnulls[] = {nullptr, &inulls, &dnulls};
+      std::array<JitGroupAggSlot, 3> slots{};
+      std::array<uint8_t, 3> metas{};
+      ASSERT_EQ(bundles[t].ga->Execute(gids, 3, cvals, cnulls, slots.data(),
+                                       metas.data()),
+                1U);
+      ExactF64Sum exact;
+      exact.Add(0.1);
+      slots[2].exact = &exact;
+      metas[2] = 5;
+      ASSERT_EQ(bundles[t].ga->Execute(gids + 1, 2, cvals, cnulls, slots.data(),
+                                       metas.data(), nullptr, 1),
+                2U);
+      EXPECT_EQ(slots[0].count, 3);
+      EXPECT_EQ(slots[1].count, 2);
+      EXPECT_EQ(slots[1].IntTotal(), 40);
+      ExactF64Sum ref;
+      ref.Add(0.1);
+      ref.Add(0.2);
+      ref.Add(0.3);
+      EXPECT_EQ(std::bit_cast<uint64_t>(exact.Round()),
+                std::bit_cast<uint64_t>(ref.Round()));
+    }
+  }
+  EXPECT_EQ(found[0], found[1]);
+  EXPECT_EQ(found[2], found[1]);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(), violations_before);
+}
+
+TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  const ScopedTier force_d(Tier::kTierD);
+
+  const auto affine = AffineStage();
+  const auto pred = PredicateStage(BinaryOperation::kGreaterThan);
+  const LambScalar* two_progs[] = {&affine, &affine};
+  const JitPackedLayout dict_layout{.bits = 8, .dictionary = true};
+  const uint8_t col_map[] = {0};
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto bc_expr = BinaryExpressionExp(
+      ColumnValueExp("x"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  const auto bc_pred =
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0)));
+  const JitGroupAggSpec ga_specs[] = {{.kind = JitStageAggKind::kSumInt64,
+                                       .meta_kind_byte = 1,
+                                       .nullable = true}};
+  const JitGroupAggSpec count_specs[] = {{.kind = JitStageAggKind::kCountStar}};
+
+  auto k_stage = JitInt64Kernels::CompileStage(affine);
+  auto k_two = JitInt64Kernels::CompileStage(two_progs);
+  auto k_fused = JitInt64Kernels::CompileStage(affine, &pred);
+  auto k_packed = JitInt64Kernels::CompilePackedSelection(
+      pred, std::span(&dict_layout, 1), col_map);
+  auto bc_eval = JitBranchlessProgram::TryCompile(bc_expr, schema);
+  auto bc_filt = JitBranchlessProgram::TryCompile(bc_pred, schema);
+  JitProbe probe({LowProbe::Layout::kInline, 1});
+  auto ga = JitGroupAggKernel::Compile(ga_specs);
+  auto ga_cnt = JitGroupAggKernel::Compile(count_specs);
+  ASSERT_TRUE(k_stage && k_two && k_fused && k_packed && bc_eval && bc_filt &&
+              probe && ga && ga_cnt);
+
+  uint64_t expected_violations = jit_detail::TotalJitOverlapViolationsForTest();
+  auto expect_violation = [&](auto&& fn, std::string_view what) {
+    fn();
+    ++expected_violations;
+    EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
+              expected_violations)
+        << what;
+  };
+
+  // RunStage: exact/partial overlaps rejected without mutating input buffers.
+  std::array<int64_t, 8> buf{10, 20, 30, 40, 99, 99, 99, 99};
+  std::array<uint64_t, 4> in_nulls{0, 0, 0, 0};
+  std::array<int64_t, 4> lits{2, 5, 0, 0};
+  std::array<int64_t, 4> out_v{77, 77, 77, 77};
+  std::array<uint8_t, 4> out_n{9, 9, 9, 9};
+  std::array<uint32_t, 4> sel{0, 1, 2, 3};
+  std::array<uint32_t, 4> lrows{8, 8, 8, 8};
+  const LambScalar::Input in{buf.data(), in_nulls.data()};
+
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4, buf.data(),
+                                    out_n.data()),
+                  UINT64_MAX);
+      },
+      "stage out==in");
+  EXPECT_EQ(buf[0], 10);
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4,
+                                    buf.data() + 3, out_n.data()),
+                  UINT64_MAX);
+      },
+      "stage out partial in");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4,
+                                    reinterpret_cast<int64_t*>(in_nulls.data()),
+                                    out_n.data()),
+                  UINT64_MAX);
+      },
+      "stage out==in_nulls");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4, out_v.data(),
+                                    reinterpret_cast<uint8_t*>(out_v.data())),
+                  UINT64_MAX);
+      },
+      "stage out_nulls==out_vals");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4, lits.data(),
+                                    out_n.data()),
+                  UINT64_MAX);
+      },
+      "stage out==literals");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(
+            k_stage->RunStage(&in, lits.data(), sel.data(), 4, out_v.data(),
+                              reinterpret_cast<uint8_t*>(sel.data())),
+            UINT64_MAX);
+      },
+      "stage out_nulls==selection");
+  const std::array<uint32_t, 2> wide_sel{0, 5};
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_stage->RunStage(&in, lits.data(), wide_sel.data(), 2,
+                                    buf.data() + 4, out_n.data()),
+                  UINT64_MAX);
+      },
+      "stage out overlaps selected span");
+  std::array<uint8_t, 4> out_n2{9, 9, 9, 9};
+  const LambScalar::Output dup_outs[] = {
+      {&in, lits.data(), buf.data() + 4, out_n.data()},
+      {&in, lits.data(), buf.data() + 5, out_n2.data()}};
+  expect_violation(
+      [&] { EXPECT_EQ(k_two->RunStage(dup_outs, nullptr, 2), UINT64_MAX); },
+      "stage multi-out overlap");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(
+            k_fused->RunStage(&in, lits.data(), sel.data(), 4, out_v.data(),
+                              out_n.data(), &in, lits.data(), sel.data()),
+            UINT64_MAX);
+      },
+      "fused logical_rows==selection");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_fused->RunStage(&in, lits.data(), nullptr, 4, out_v.data(),
+                                    out_n.data(), &in, lits.data(),
+                                    reinterpret_cast<uint32_t*>(out_v.data())),
+                  UINT64_MAX);
+      },
+      "fused logical_rows==out_vals");
+  // Adjacent [0,4) and [4,8), plus count == 0, succeed cleanly.
+  EXPECT_EQ(k_stage->RunStage(&in, lits.data(), nullptr, 4, buf.data() + 4,
+                              out_n.data()),
+            4U);
+  EXPECT_EQ(buf[4], 25);
+  EXPECT_EQ(
+      k_stage->RunStage(&in, lits.data(), nullptr, 0, buf.data(), out_n.data()),
+      0U);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
+            expected_violations);
+
+  // RunPackedSelection.
+  alignas(8) std::array<uint8_t, 16> p_codes{0, 1, 0, 1};
+  alignas(8) std::array<uint8_t, 16> p_nulls{};
+  alignas(8) std::array<int64_t, 2> p_dict{5, 20};
+  const std::span<const uint8_t> dict_bytes(
+      reinterpret_cast<const uint8_t*>(p_dict.data()), sizeof(p_dict));
+  const JitPackedInput p_in{.codes = p_codes,
+                            .first_row = 0,
+                            .nulls = p_nulls.data(),
+                            .dictionary = dict_bytes};
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_packed->RunPackedSelection(
+                      std::span(&p_in, 1), 4, lits.data(),
+                      reinterpret_cast<uint32_t*>(p_codes.data())),
+                  UINT64_MAX);
+      },
+      "packed logical==codes");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_packed->RunPackedSelection(
+                      std::span(&p_in, 1), 4, lits.data(),
+                      reinterpret_cast<uint32_t*>(p_nulls.data())),
+                  UINT64_MAX);
+      },
+      "packed logical==nulls");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_packed->RunPackedSelection(
+                      std::span(&p_in, 1), 4, lits.data(),
+                      reinterpret_cast<uint32_t*>(p_dict.data())),
+                  UINT64_MAX);
+      },
+      "packed logical==dict");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(k_packed->RunPackedSelection(
+                      std::span(&p_in, 1), 4, lits.data(),
+                      reinterpret_cast<uint32_t*>(lits.data())),
+                  UINT64_MAX);
+      },
+      "packed logical==literals");
+  EXPECT_EQ(k_packed->RunPackedSelection(std::span(&p_in, 1), 4, lits.data(),
+                                         lrows.data()),
+            4U);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
+            expected_violations);
+
+  // JitBranchlessProgram::{Evaluate, Filter}.
+  const JitColumnInput bc_col{.values = buf.data()};
+  bool any_null = false;
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, buf.data(),
+                                       out_n.data(), &any_null));
+      },
+      "bc out==in");
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, out_v.data(),
+                                       reinterpret_cast<uint8_t*>(out_v.data()),
+                                       &any_null));
+      },
+      "bc out_nulls==out_vals");
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(bc_filt->Filter(std::span(&bc_col, 1), 4,
+                                     reinterpret_cast<uint8_t*>(buf.data())));
+      },
+      "bc keep==in");
+  EXPECT_FALSE(bc_eval->Evaluate(std::span(&bc_col, 1), 4, nullptr,
+                                 out_n.data(), &any_null));
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
+            expected_violations);
+
+  // JitProbe::{FindBatch, Link}.
+  std::array<size_t, 4> heads{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+  std::array<int64_t, 4> keys{0, 0, 0, 0};
+  std::array<LowProbe::Entry, 4> entries{};
+  std::array<int64_t, 8> pcol{1, 2, 3, 4, 5, 6, 7, 8};
+  alignas(8) std::array<uint32_t, 4> psel{0, 1, 2, 3};
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
+                                     nullptr, 0, 0, 2, heads.data()));
+      },
+      "findbatch out==heads");
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
+                                     nullptr, 0, 0, 2,
+                                     reinterpret_cast<size_t*>(keys.data())));
+      },
+      "findbatch out==keys");
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(probe.FindBatch(
+            heads.data(), 3, keys.data(), pcol.data(), nullptr, 0, 2, 2,
+            reinterpret_cast<size_t*>(pcol.data() + 3)));
+      },
+      "findbatch out overlaps column[begin..)");
+  expect_violation(
+      [&] {
+        EXPECT_FALSE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
+                                     psel.data(), 0, 0, 2,
+                                     reinterpret_cast<size_t*>(psel.data())));
+      },
+      "findbatch out==selection");
+  // Non-overlapping prefix pcol[0..2) while reading pcol[4..6) is allowed.
+  EXPECT_TRUE(probe.FindBatch(heads.data(), 3, keys.data(), pcol.data(),
+                              nullptr, 0, 4, 2,
+                              reinterpret_cast<size_t*>(pcol.data())));
+  expect_violation(
+      [&] {
+        EXPECT_EQ(probe.Link(heads.data(), 3,
+                             reinterpret_cast<int64_t*>(heads.data()),
+                             entries.data(), 0, 1, 0, 42),
+                  LowProbe::InsertResult::kOverflow);
+      },
+      "link heads==keys");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(probe.Link(heads.data(), 3, keys.data(),
+                             reinterpret_cast<LowProbe::Entry*>(heads.data()),
+                             0, 1, 0, 42),
+                  LowProbe::InsertResult::kOverflow);
+      },
+      "link entries==heads");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(probe.Link(heads.data(), 3, keys.data(),
+                             reinterpret_cast<LowProbe::Entry*>(keys.data()), 0,
+                             1, 0, 42),
+                  LowProbe::InsertResult::kOverflow);
+      },
+      "link entries==keys");
+  EXPECT_EQ(heads[0], SIZE_MAX);
+  EXPECT_EQ(
+      probe.Link(heads.data(), 3, keys.data(), entries.data(), 0, 1, 0, 42),
+      LowProbe::InsertResult::kNew);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
+            expected_violations);
+
+  // JitGroupAggKernel::Execute.
+  std::array<JitGroupAggSlot, 2> slots{};
+  slots[0].count = 0;
+  std::array<uint8_t, 2> metas{0, 0};
+  std::array<uint32_t, 2> gids{0, 0};
+  std::array<int64_t, 2> vals{11, 22};
+  uint64_t vnull = 0;
+  const int64_t* cvals[] = {vals.data()};
+  const uint64_t* cnulls[] = {&vnull};
+  expect_violation(
+      [&] {
+        EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, cnulls, slots.data(),
+                              reinterpret_cast<uint8_t*>(slots.data())),
+                  0U);
+      },
+      "ga slots==metas");
+  alignas(JitGroupAggSlot) std::array<uint32_t, 12> raw_zero{};
+  alignas(JitGroupAggSlot) std::array<uint32_t, 12> raw_ones{1, 1};
+  static_assert(sizeof(raw_zero) >= 2 * sizeof(JitGroupAggSlot));
+  expect_violation(
+      [&] {
+        EXPECT_EQ(
+            ga->Execute(raw_zero.data(), 2, cvals, cnulls,
+                        reinterpret_cast<JitGroupAggSlot*>(raw_zero.data()),
+                        metas.data()),
+            0U);
+      },
+      "ga slots==gids");
+  EXPECT_EQ(raw_zero[0], 0U);
+  const int64_t* bad_cvals[] = {reinterpret_cast<const int64_t*>(slots.data())};
+  expect_violation(
+      [&] {
+        EXPECT_EQ(ga->Execute(gids.data(), 2, bad_cvals, cnulls, slots.data(),
+                              metas.data()),
+                  0U);
+      },
+      "ga slots==col_vals[0]");
+  const uint64_t* bad_cnulls[] = {
+      reinterpret_cast<const uint64_t*>(slots.data())};
+  expect_violation(
+      [&] {
+        EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, bad_cnulls, slots.data(),
+                              metas.data()),
+                  0U);
+      },
+      "ga slots==col_nulls[0]");
+  expect_violation(
+      [&] {
+        EXPECT_EQ(
+            ga->Execute(gids.data(), 2, cvals, cnulls,
+                        reinterpret_cast<JitGroupAggSlot*>(raw_zero.data()),
+                        metas.data(), raw_zero.data()),
+            0U);
+      },
+      "ga slots==mapping");
+  EXPECT_EQ(raw_zero[0], 0U);
+  expect_violation(
+      [&] {
+        EXPECT_EQ(
+            ga->Execute(gids.data(), 2, cvals, cnulls,
+                        reinterpret_cast<JitGroupAggSlot*>(raw_ones.data()),
+                        metas.data(), nullptr, 0, raw_ones.data()),
+            0U);
+      },
+      "ga slots==multiplicities");
+  EXPECT_EQ(raw_ones[0], 1U);
+  expect_violation(
+      [&] {
+        EXPECT_EQ(ga->Execute(gids.data(), 2, cvals, cnulls, slots.data(),
+                              reinterpret_cast<uint8_t*>(vals.data())),
+                  0U);
+      },
+      "ga metas==col_vals[0]");
+  EXPECT_EQ(slots[0].count, 0);
+  EXPECT_EQ(
+      ga->Execute(gids.data(), 2, cvals, cnulls, slots.data(), metas.data()),
+      2U);
+  EXPECT_EQ(slots[0].IntTotal(), 33);
+  std::array<JitGroupAggSlot, 1> cnt_slot{};
+  EXPECT_EQ(ga_cnt->Execute(gids.data(), 2, nullptr, nullptr, cnt_slot.data(),
+                            nullptr),
+            2U);
+  EXPECT_EQ(cnt_slot[0].count, 2);
+  EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(),
+            expected_violations);
 }
 
 }  // namespace tinylamb
