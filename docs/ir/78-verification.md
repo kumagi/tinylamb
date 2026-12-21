@@ -307,6 +307,8 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
 
 [Utf8RepairRequiresBytesAndPreservesEmbeddedZeros](../../executor/high_ir_test.cpp) で BYTES 限定の型検査、UTF-8 の途切れ、埋め込み NUL、NULL、選択行の重複と変換後の LENGTH を検査する。
 
+[DateOffsetsCheckRangeBeforePublishingDays](../../executor/high_ir_test.cpp) は日付の格納上限・下限を 1 日越える加減算、整数の両端、NULL、IFERROR と ISERROR を検査する。[DateArithmeticComposesWithCastsAndCheckedReplay](../../expression/differential_test.cpp) では日付の差、比較、CAST と組み合わせ、再実行時に最初の失敗の種別とメッセージが AST に一致することを要求する。
+
 [DateTextCastsRespectMasksAndChildErrors と DateWordCastsDistinguishCivilAndStorageBounds](../../executor/high_ir_test.cpp) は日付文字列、時刻付きの定数、不正な閏日、埋め込み NUL、整数日数の両端、紀元前の DATE を AST と照合する。通常評価と LLVM で短絡、変換失敗の回復、変換前の加算オーバーフローの伝播を検査する。
 
 `NumericCastPrecisionAndScaleSurviveKernelReuse` と `NumericTextCastsRespectMasksAndRecoverConversionErrors` は精度・小数桁を変更して再実行し、丸めによる桁上がり、子の失敗、文字列の指数表記、非選択行、SAFE_CAST を検査する。`NumericCastValidatesTargetImmediate` は命令の不正な型指定を拒否する。

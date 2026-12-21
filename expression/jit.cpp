@@ -3400,6 +3400,13 @@ void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
               inst.type == ValueType::kDouble || lhs.is_double || rhs.is_double;
           value = floating ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
                            : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed);
+          if (inst.type == ValueType::kDate) {
+            // A day offset may fit in i64 but exceed the DATE domain.
+            // Record the error before normalizing the payload below.
+            auto* outside = u.Or(u.Slt(value.bits, u.I64(U64(kDateMinDays))),
+                                 u.Sgt(value.bits, u.I64(U64(kDateMaxDays))));
+            failed = u.Or(failed, u.And(u.Not(value.is_null), outside));
+          }
           if (!masked) {
             eager_error = u.Or(eager_error, failed);
             break;

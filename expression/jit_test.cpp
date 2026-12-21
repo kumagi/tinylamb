@@ -1363,13 +1363,19 @@ TEST(JitTest, DateBranchesRequireMatchingTypes) {
     EXPECT_FALSE(LambScalar::BranchResult(kDate, other));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kLessThan, other, kDate));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, other));
-    EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, kDate, other));
+    EXPECT_FALSE(LambScalar::BinaryResult(Op::kMultiply, kDate, other));
     EXPECT_FALSE(LambScalar::BinaryResult(Op::kIsDistinctFrom, kDate, other));
     EXPECT_FALSE(
         LambScalar::BinaryResult(Op::kIsNotDistinctFrom, other, kDate));
   }
-  for (auto op : {Op::kAdd, Op::kSubtract, Op::kMultiply, Op::kDivide, Op::kAnd,
-                  Op::kLike})
+  EXPECT_EQ(LambScalar::BinaryResult(Op::kAdd, kDate, kInt64), kDate);
+  EXPECT_EQ(LambScalar::BinaryResult(Op::kAdd, kInt64, kDate), kDate);
+  EXPECT_EQ(LambScalar::BinaryResult(Op::kSubtract, kDate, kInt64), kDate);
+  EXPECT_EQ(LambScalar::BinaryResult(Op::kSubtract, kDate, kDate), kInt64);
+  EXPECT_FALSE(LambScalar::BinaryResult(Op::kSubtract, kInt64, kDate));
+  EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, kDate, kDouble));
+  EXPECT_FALSE(LambScalar::BinaryResult(Op::kAdd, kDouble, kDate));
+  for (auto op : {Op::kAdd, Op::kMultiply, Op::kDivide, Op::kAnd, Op::kLike})
     EXPECT_FALSE(LambScalar::BinaryResult(op, kDate, kDate));
   for (auto op : {U::kMinus, U::kBitwiseNot, U::kIsTrue, U::kNot})
     EXPECT_FALSE(LambScalar::UnaryResult(op, kDate));

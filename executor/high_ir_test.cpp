@@ -1995,8 +1995,12 @@ TEST(HighProgramTest, DatePredicatesRebindDaysAndKeepSelectedNulls) {
   }
   EXPECT_FALSE(LambFilterStage::Match(
       BinaryExpressionExp(day, kEquals, ConstantValueExp(Value(0))), schema));
+  const auto shifted = LambProjectionStage::Match(
+      0, BinaryExpressionExp(day, kAdd, ConstantValueExp(Value(1))), schema);
+  ASSERT_TRUE(shifted);
+  EXPECT_EQ(shifted->program.code.back().type, ValueType::kDate);
   EXPECT_FALSE(LambProjectionStage::Match(
-      0, BinaryExpressionExp(day, kAdd, ConstantValueExp(Value(1))), schema));
+      0, BinaryExpressionExp(day, kAdd, ConstantValueExp(Value(1.0))), schema));
 }
 
 TEST(HighProgramTest, UnaryStagesMatchAstOnSelectedRows) {
@@ -2665,6 +2669,40 @@ TEST(HighProgramTest, DateTextCastsRespectMasksAndChildErrors) {
       schema, input,
       CastExpressionExp(ConstantValueExp(Value("2024-02-29 01:02:03")), "DATE"),
       all, {});
+}
+
+TEST(HighProgramTest, DateOffsetsCheckRangeBeforePublishingDays) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("n", ValueType::kInt64)});
+  const auto d = ColumnValueExp("t.d"), n = ColumnValueExp("t.n");
+  const auto plus = BinaryExpressionExp(d, kAdd, n);
+  const auto minus = BinaryExpressionExp(d, kSubtract, n);
+  DataChunk input(schema);
+  const auto leap = Value::Date("2024-02-29");
+  input.Append(Row({leap, Value(1)}));
+  input.Append(Row({Value::DateFromDays(kDateMaxDays), Value(1)}));
+  input.Append(Row({Value::DateFromDays(kDateMinDays), Value(1)}));
+  input.Append(Row({Value(), Value(INT64_MIN)}));
+  input.Append(Row({leap, Value()}));
+  input.Append(Row({leap, Value(INT64_MAX)}));
+  input.Append(Row({leap, Value(INT64_MIN)}));
+  input.Append(Row({Value::DateFromDays(kDateMinDays), Value(-1)}));
+  input.Append(Row({Value::DateFromDays(kDateMaxDays), Value(-1)}));
+  const std::vector<uint32_t> all{8, 0, 7, 6, 2, 5, 1, 4, 3, 0};
+
+  for (const auto& expr : {plus, BinaryExpressionExp(n, kAdd, d)})
+    CheckBuiltinStage(schema, input, expr, {8, 0, 2, 4, 3, 0}, {1, 5, 6, 7});
+  CheckBuiltinStage(schema, input, minus, {7, 1, 0, 3, 4, 7}, {2, 5, 6, 8});
+  CheckBuiltinStage(schema, input,
+                    BinaryExpressionExp(d, kSubtract, ConstantValueExp(leap)),
+                    all, {});
+  for (const auto& expr : {plus, minus}) {
+    CheckBuiltinStage(schema, input, FunctionCallExp("iferror", {expr, d}), all,
+                      {});
+    CheckBuiltinStage(schema, input, FunctionCallExp("iserror", {expr}), all,
+                      {});
+  }
 }
 
 TEST(HighProgramTest, DateWordCastsDistinguishCivilAndStorageBounds) {

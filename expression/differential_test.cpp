@@ -48,6 +48,7 @@
 #include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
 #include "type/column_name.hpp"
+#include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -1075,6 +1076,37 @@ TEST(DifferentialTest, Evaluate_CaseAndIn_MatchesAcrossPaths) {
     }
   }
   tally.Summarize("case-in");
+}
+
+TEST(DifferentialTest, DateArithmeticComposesWithCastsAndCheckedReplay) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("n", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const auto d = ColumnValueExp("d"), n = ColumnValueExp("n");
+  const auto parsed = CastExpressionExp(ColumnValueExp("s"), "DATE");
+  const auto delta = BinaryExpressionExp(d, kSubtract, parsed);
+  const auto offset = BinaryExpressionExp(d, kAdd, n);
+  const auto first = Value::Date("0001-01-01");
+  const auto leap = Value::Date("2024-02-29");
+  const std::vector<Row> rows{
+      Row({leap, Value(1), TextValue("2024-02-28")}),
+      Row({first, Value(-1), TextValue("0001-01-01")}),
+      Row({Value(), Value(INT64_MIN), TextValue("2023-02-29")}),
+      Row({leap, Value(), Value()}),
+      Row({Value::DateFromDays(kDateMaxDays), Value(1), TextValue("invalid")}),
+      Row({Value::DateFromDays(kDateMinDays), Value(-1),
+           TextValue("1970-01-01")}),
+      Row({leap, Value(INT64_MAX), TextValue("2000-01-01")})};
+
+  for (const auto& expr :
+       {delta, offset, BinaryExpressionExp(d, kSubtract, n),
+        BinaryExpressionExp(n, kAdd, d),
+        BinaryExpressionExp(delta, kGreaterThan, n),
+        CastExpressionExp(offset, "INT64", true),
+        CastExpressionExp(CastExpressionExp(offset, "INT64"), "DATE", true),
+        FunctionCallExp("iferror", {offset, parsed})})
+    CheckScalarStage(expr, schema, rows);
 }
 
 TEST(DifferentialTest, Evaluate_DateFunctions_MatchesAcrossPaths) {

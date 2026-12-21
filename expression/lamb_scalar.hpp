@@ -682,8 +682,13 @@ struct LambScalar {
     if (lhs == rhs && SliceInput(lhs) &&
         (IsComparisonPredicate(op) || (lhs == kVarChar && IsLike(op))))
       return kInt64;
-    if (lhs == kDate && rhs == kDate && IsComparisonPredicate(op))
+    if (lhs == kDate && rhs == kDate &&
+        (IsComparisonPredicate(op) || op == BinaryOperation::kSubtract))
       return kInt64;
+    if ((lhs == kDate && rhs == kInt64 &&
+         (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) ||
+        (lhs == kInt64 && rhs == kDate && op == BinaryOperation::kAdd))
+      return kDate;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     if (TakesPredicates(op) || op == BinaryOperation::kModulo ||
