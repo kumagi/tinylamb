@@ -2107,9 +2107,65 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                      ToSortKeySpecs(ins.OrderKeys(), output_slots));
     const auto& top = *ins.TopN();
     const char* label = top.with_ties ? "TopNWithTies" : "TopN";
+    auto* scan = Dyn<ParallelTableScanSource>(out->source.get());
+    std::shared_ptr<SharedTopKFence> top_k_fence;
+    slot_t lead_slot = 0;
+    ValueType lead_type = ValueType::kNull;
+    const size_t schema_cols = out->schema.ColumnCount();
+    if (!graph->state_plan && out->operators.empty() && scan != nullptr &&
+        !scan->HasRowFilter() && top.limit > 0 &&
+        top.offset <= std::numeric_limits<size_t>::max() - top.limit &&
+        !keys.empty() && schema_cols > 0 &&
+        schema_cols <= std::numeric_limits<slot_t>::max()) {
+      std::vector<OocSortKey> fence_keys;
+      fence_keys.reserve(keys.size() + 1);
+      bool all_direct = true;
+      for (const KeySpec& key : keys) {
+        std::optional<size_t> resolved = key.column_slot;
+        if (!resolved.has_value() && key.expression &&
+            key.expression->Type() == TypeTag::kColumnValue) {
+          if (const int off = out->schema.Offset(
+                  key.expression->AsColumnValue().GetColumnName());
+              off >= 0) {
+            resolved = static_cast<size_t>(off);
+          }
+        }
+        if (!resolved.has_value() || *resolved >= schema_cols ||
+            *resolved > std::numeric_limits<slot_t>::max()) {
+          all_direct = false;
+          break;
+        }
+        fence_keys.push_back({.column_index = static_cast<slot_t>(*resolved),
+                              .ascending = key.ascending,
+                              .nulls_first = key.nulls_first,
+                              .collation = key.collation});
+      }
+      if (all_direct) {
+        lead_slot = fence_keys.front().column_index;
+        const Column& lead_col = out->schema.GetColumn(lead_slot);
+        lead_type = lead_col.Type();
+        if (!lead_col.IsUnsigned() &&
+            keys.front().collation == Collation::kNone &&
+            (lead_type == ValueType::kInt64 || lead_type == ValueType::kDate ||
+             lead_type == ValueType::kTime)) {
+          fence_keys.push_back(
+              {.column_index = static_cast<slot_t>(schema_cols),
+               .nulls_first = false});
+          top_k_fence = std::make_shared<SharedTopKFence>(
+              std::move(fence_keys), keys.size(), top.limit + top.offset,
+              top.with_ties);
+        }
+      }
+    }
     auto sink =
         MakeState<OocSortSink>(graph, std::move(keys), out->schema, top.limit,
                                top.offset, label, top.with_ties);
+    if (top_k_fence != nullptr) {
+      sink->SetSharedTopKFence(top_k_fence);
+      const auto& lead = ins.OrderKeys().front();
+      scan->SetTopKFence(top_k_fence, lead_slot, lead.ascending,
+                         lead.nulls_first.value_or(lead.ascending), lead_type);
+    }
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
                                        out->schema, false, ins.Completion(id));
   }

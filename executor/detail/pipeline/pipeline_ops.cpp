@@ -22,6 +22,7 @@
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ooc/external_sorter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
@@ -4080,6 +4081,39 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
     }
     return false;
   };
+  auto block_rejected_by_top_k = [&](const LSTablePageBlock& blk) -> bool {
+    if (top_k_fence_ == nullptr ||
+        top_k_fence_output_col_ >= OutputColumnCount()) {
+      return false;
+    }
+    const uint64_t v = top_k_fence_->Version();
+    if (v != w->top_k_fence_version) {
+      top_k_fence_->CopySnapshot(&w->top_k_fence_version, &w->top_k_fence_has,
+                                 &w->top_k_fence_values);
+    }
+    if (!w->top_k_fence_has || w->top_k_fence_values.empty()) {
+      return false;
+    }
+    const slot_t tcol = TableColumnSlot(top_k_fence_output_col_);
+    if (tcol >= blk.columns.size()) {
+      return false;
+    }
+    const LSTableColumnBlock& cb = blk.columns[tcol];
+    if (cb.type != top_k_fence_type_ || cb.is_unsigned) {
+      return false;
+    }
+    const Value& fv = w->top_k_fence_values[0];
+    if (fv.IsNull()) {
+      return top_k_fence_nulls_first_ && !cb.has_null;
+    }
+    if (fv.type != top_k_fence_type_ || fv.IsUnsigned() || !cb.has_min_max ||
+        (cb.has_null && top_k_fence_nulls_first_)) {
+      return false;
+    }
+    const int64_t f = fv.value.int_value;
+    // Strict inequality preserves WITH TIES and ties resolved by later keys.
+    return top_k_fence_ascending_ ? (cb.min_int > f) : (cb.max_int < f);
+  };
   while (true) {
     if (!lstable_slices_.empty()) {
       const size_t si =
@@ -4106,7 +4140,8 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
     if (w->lstable_row_cursor >= w->lstable_row_end ||
         (!peek_compares_.empty() &&
          !blk.MatchesZoneMaps(&peek_compares_, nullptr, std::nullopt)) ||
-        block_rejected_by_rf(blk, w->lstable_row_end - w->lstable_row_cursor)) {
+        block_rejected_by_rf(blk, w->lstable_row_end - w->lstable_row_cursor) ||
+        block_rejected_by_top_k(blk)) {
       continue;
     }
     w->lstable_started = true;

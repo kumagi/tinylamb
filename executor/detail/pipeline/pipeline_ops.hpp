@@ -37,6 +37,8 @@
 
 namespace tinylamb {
 
+class SharedTopKFence;
+
 class EmptyPipelineSource final : public PipelineSource {
  public:
   StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
@@ -331,6 +333,14 @@ class ParallelTableScanSource final : public PipelineSource {
                               .query = std::move(query),
                               .exact = exact};
   }
+  void SetTopKFence(std::shared_ptr<SharedTopKFence> fence, slot_t output_col,
+                    bool ascending, bool nulls_first, ValueType type) noexcept {
+    top_k_fence_ = std::move(fence);
+    top_k_fence_output_col_ = output_col;
+    top_k_fence_ascending_ = ascending;
+    top_k_fence_nulls_first_ = nulls_first;
+    top_k_fence_type_ = type;
+  }
   [[nodiscard]] const Table* TablePtr() const noexcept { return table_; }
   [[nodiscard]] const std::optional<std::vector<slot_t>>& ProjectionSlots()
       const noexcept {
@@ -366,6 +376,9 @@ class ParallelTableScanSource final : public PipelineSource {
     std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
         filter_cursor;
     std::string tuple_buf;
+    uint64_t top_k_fence_version{0};
+    bool top_k_fence_has{false};
+    std::vector<Value> top_k_fence_values;
     bool eof{false};
   };
 
@@ -512,6 +525,11 @@ class ParallelTableScanSource final : public PipelineSource {
   bool used_search_index_{false};
   std::vector<RowPosition> search_positions_;
   std::optional<QueryMemoryGrant::LocalBatchCache> search_positions_charge_;
+  std::shared_ptr<SharedTopKFence> top_k_fence_;
+  slot_t top_k_fence_output_col_{0};
+  bool top_k_fence_ascending_{true};
+  bool top_k_fence_nulls_first_{true};
+  ValueType top_k_fence_type_{ValueType::kNull};
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;

@@ -6586,5 +6586,125 @@ TEST(PipelineP3aTest, HashIndexUniqueKeysShortCircuitAndSpillParity) {
   }
 }
 
+TEST(PipelineP3aTest, SharedTopKFenceScanPruningRespectsTiesAndNullOrder) {
+  const std::string name = "topk_fence_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("tie", ValueType::kInt64)});
+  {
+    auto writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(writer, schema));
+    for (int64_t i = 0; i < 600; ++i) {
+      const Value k = (i % 41 == 0) ? Value() : Value((i / 4) * 10);
+      ASSERT_SUCCESS(table.Insert(writer.txn_, Row({k, Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  {
+    auto compact = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(compact, "t"));
+    ASSERT_SUCCESS(compact.PreCommit());
+  }
+  auto reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "t"));
+
+  std::vector<Row> all_rows;
+  auto it = table.BeginFullScan(reader.txn_);
+  for (; it.IsValid(); ++it) {
+    all_rows.push_back(*it);
+  }
+  ASSERT_SUCCESS(it.GetStatus());
+  ASSERT_EQ(all_rows.size(), 600U);
+
+  constexpr size_t kLimit = 5;
+  for (const bool asc : {true, false}) {
+    for (const bool nulls_first : {true, false}) {
+      for (const bool with_ties : {false, true}) {
+        SCOPED_TRACE(std::string("asc=") + (asc ? "1" : "0") +
+                     " nf=" + (nulls_first ? "1" : "0") +
+                     " ties=" + (with_ties ? "1" : "0"));
+        const SortKeyOrder ord0(asc, nulls_first);
+        const SortKeyOrder ord1(true, false);
+        std::vector<Row> ref = all_rows;
+        std::sort(ref.begin(), ref.end(), [&](const Row& a, const Row& b) {
+          if (const int c = ord0.Compare(a[0], b[0]); c != 0) return c < 0;
+          return ord1.Compare(a[1], b[1]) < 0;
+        });
+        const bool multi_key = !with_ties;
+        size_t keep = std::min(kLimit, ref.size());
+        if (with_ties && keep > 0) {
+          while (keep < ref.size() &&
+                 ord0.Compare(ref[keep][0], ref[kLimit - 1][0]) == 0) {
+            ++keep;
+          }
+        }
+        ref.resize(keep);
+
+        std::vector<OocSortKey> fence_keys{
+            {.column_index = 0, .ascending = asc, .nulls_first = nulls_first}};
+        std::vector<OocSortSink::KeySpec> specs{
+            {.expression = ColumnValueExp("k"),
+             .ascending = asc,
+             .nulls_first = nulls_first,
+             .column_slot = 0}};
+        if (multi_key) {
+          fence_keys.push_back(
+              {.column_index = 1, .ascending = true, .nulls_first = false});
+          specs.push_back({.expression = ColumnValueExp("tie"),
+                           .ascending = true,
+                           .nulls_first = false,
+                           .column_slot = 1});
+        }
+        fence_keys.push_back(
+            {.column_index = 2, .ascending = true, .nulls_first = false});
+        auto fence = std::make_shared<SharedTopKFence>(fence_keys, specs.size(),
+                                                       kLimit, with_ties);
+
+        OocSortSink sink(specs, schema, kLimit, 0,
+                         with_ties ? "TopNWithTies" : "TopN", with_ties);
+        sink.SetSharedTopKFence(fence);
+
+        ParallelTableScanSource scan(&table, schema, std::nullopt, {},
+                                     /*pages_per_morsel=*/1);
+        scan.SetTopKFence(fence, 0, asc, nulls_first, ValueType::kInt64);
+
+        PipelineContext ctx(&reader, QueryMemoryGrant{}, /*worker_count=*/1);
+        ASSERT_SUCCESS(sink.Init(&ctx, 1));
+        ASSERT_SUCCESS(scan.OpenParallel(&ctx, 1));
+        DataChunk chunk;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                scan.NextBatchParallel(&ctx, 0, &chunk, 64));
+          if (!more) break;
+          ASSERT_SUCCESS(sink.Consume(&ctx, 0, chunk));
+        }
+        ASSERT_SUCCESS(sink.Combine(&ctx));
+        ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                              sink.Finalize(&ctx));
+        ASSERT_SUCCESS(out_src->Open(&ctx));
+        std::vector<Row> actual;
+        for (;;) {
+          ASSIGN_OR_ASSERT_FAIL(bool, more,
+                                out_src->NextBatch(&ctx, &chunk, 64));
+          if (!more) break;
+          for (size_t r = 0; r < chunk.Size(); ++r) {
+            actual.push_back(chunk.RowAt(r));
+          }
+        }
+        if (with_ties) {
+          auto by_full = [&](const Row& a, const Row& b) {
+            if (const int c = ord0.Compare(a[0], b[0]); c != 0) return c < 0;
+            return ord1.Compare(a[1], b[1]) < 0;
+          };
+          std::sort(actual.begin(), actual.end(), by_full);
+        }
+        EXPECT_EQ(actual, ref);
+        EXPECT_GT(fence->Version(), 0U);
+      }
+    }
+  }
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

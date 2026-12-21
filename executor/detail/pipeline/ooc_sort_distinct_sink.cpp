@@ -1121,8 +1121,9 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
   // known so all workers share one provisional K-th fence without modifying
   // OocSortSink's header.
   const size_t schema_cols = input_schema_.ColumnCount();
-  if (limit_.has_value() && *limit_ > 0 && worker_count_ > 1 &&
-      schema_cols > 0 && offset_ <= kMaxSize - *limit_ &&
+  if (limit_.has_value() && *limit_ > 0 &&
+      (worker_count_ > 1 || shared_fence_ != nullptr) && schema_cols > 0 &&
+      offset_ <= kMaxSize - *limit_ &&
       ProjFits(output_projection_, schema_cols) &&
       std::ranges::all_of(direct_slots_, [&](const auto& s) {
         return !s.has_value() || *s < schema_cols;
@@ -1150,8 +1151,16 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
       const size_t fence_k = *limit_ + offset_;
       const std::optional<size_t> effective_limit =
           with_ties_ ? std::nullopt : std::optional<size_t>(fence_k);
-      auto shared_fence = std::make_shared<SharedTopKFence>(
-          sorter_keys, keys_.size(), fence_k, with_ties_);
+      const bool reuse_fence =
+          shared_fence_ != nullptr && computed_key_indices_.empty() &&
+          shared_fence_->FenceK() == fence_k &&
+          shared_fence_->WithTies() == with_ties_ &&
+          shared_fence_->KeyCount() ==
+              (with_ties_ ? keys_.size() : sorter_keys.size());
+      auto shared_fence =
+          reuse_fence ? shared_fence_
+                      : std::make_shared<SharedTopKFence>(
+                            sorter_keys, keys_.size(), fence_k, with_ties_);
       for (WorkerState& w : workers_) {
         w.payload_cols = schema_cols;
         w.sorter_keys = sorter_keys;

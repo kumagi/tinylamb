@@ -109,6 +109,9 @@ class OocSortSink final : public PipelineSink {
   }
   void SetOutputProjection(std::vector<slot_t> output_slots,
                            Schema output_schema);
+  void SetSharedTopKFence(std::shared_ptr<SharedTopKFence> fence) {
+    shared_fence_ = std::move(fence);
+  }
   [[nodiscard]] bool HasOutputProjection() const noexcept {
     return output_projection_.has_value();
   }
@@ -155,6 +158,7 @@ class OocSortSink final : public PipelineSink {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::vector<DataChunk> columnar_batches_;
   std::optional<QueryMemoryGrant::LocalBatchCache> columnar_memory_;
+  std::shared_ptr<SharedTopKFence> shared_fence_;
 };
 
 class OocDistinctSink final : public PipelineSink {
