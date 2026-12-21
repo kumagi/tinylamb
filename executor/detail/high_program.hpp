@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit.hpp"
+#include "expression/lamb_facts.hpp"
 #include "expression/lamb_scalar.hpp"
 #include "expression/named_expression.hpp"
 #include "table/table_statistics.hpp"
@@ -376,6 +378,15 @@ struct LambCardinality {
   std::optional<HighRows> snapshot_source;
   bool operator==(const LambCardinality&) const = default;
   [[nodiscard]] bool KnownEmpty() const { return upper_bound == 0; }
+  [[nodiscard]] std::optional<Proven<size_t>> ProvenUpperBound()
+      const noexcept {
+    if (!upper_bound) return std::nullopt;
+    return Proven<size_t>(*upper_bound);
+  }
+  [[nodiscard]] std::optional<Estimate<size_t>> EstimatedRows() const noexcept {
+    if (!rows) return std::nullopt;
+    return Estimate<size_t>(*rows);
+  }
   [[nodiscard]] size_t WorkRows() const;
   [[nodiscard]] size_t RequestedDop(size_t minimum = size_t{64} << 10) const;
 };
@@ -463,6 +474,17 @@ struct LambEvaluation {
     if (needs_count_bound && (!upper || *upper > INT64_MAX)) return false;
     return !may_raise && !volatile_call && !unknown &&
            (scope == Scope::kRow || unit == Scope::kWholeGroup);
+  }
+  [[nodiscard]] EffectFlags ToEffectFlags(
+      Scope unit = Scope::kRow,
+      std::optional<uint64_t> upper = {}) const noexcept {
+    if (!CanDiscard(unit, upper)) return EffectFlags::Conservative();
+    if (scope == Scope::kWholeGroup || needs_count_bound) {
+      EffectFlags flags;
+      flags.can_drop = true;
+      return flags;
+    }
+    return EffectFlags::Pure();
   }
   [[nodiscard]] static LambEvaluation Scalar(const Expression& expr,
                                              const Schema& input);
@@ -760,26 +782,60 @@ class HighProgram {
   size_t region_count_{1};
 };
 
-// An edit owns a single imported region. Ordinals stay stable for the
-// lifetime of the edit. Publish only through HighProgram, which rebinds all
-// derived operands and verifies the result.
+// An edit owns a single imported region. NodeIds stay stable across inserts,
+// erases, and rewrites until Compact() or Finish(). Publish only through
+// HighProgram, which compacts when needed, rebinds derived operands, and
+// verifies the result.
 class LambEditor {
  public:
+  using NodeId = size_t;
+  static constexpr size_t kInvalidSlot = static_cast<size_t>(-1);
   struct Use {
     size_t user, operand;
     auto operator<=>(const Use&) const = default;
   };
   // Input distributions are needed only while refining imported selections.
   using FilterInputs = std::map<size_t, TableStatistics>;
+  using UserSlotRewriter =
+      std::function<Status(size_t user, std::span<const size_t> old_to_new)>;
+
   explicit LambEditor(HighProgram::Tail code, FilterInputs filters = {},
                       LambBinding binding = LambBinding::kReusable);
   [[nodiscard]] const Status& GetStatus() const { return status_; }
   [[nodiscard]] size_t Revision() const { return revision_; }
+  [[nodiscard]] bool IsAlive(NodeId id) const noexcept {
+    return id < alive_.size() && alive_[id] != 0;
+  }
+  [[nodiscard]] NodeId Root() const noexcept { return root_; }
+  [[nodiscard]] size_t ArenaSize() const noexcept { return nodes_.size(); }
+  [[nodiscard]] const LambOp& Node(NodeId id) const { return nodes_.at(id); }
   [[nodiscard]] std::span<const Use> Users(size_t producer) const {
     return users_.at(producer);
   }
   [[nodiscard]] std::span<const LambCardinality> Cardinalities();
+  [[nodiscard]] bool IsDemandStale(NodeId id) const noexcept {
+    return id < analyses_.demand_stale.size() && analyses_.demand_stale[id];
+  }
+  [[nodiscard]] StatusOr<NodeId> Insert(LambOp op);
+  // Inserts a unary node on `use`. `unary.inputs` may be empty (wired to the
+  // edge's producer) or contain one edge matching the current producer.
+  [[nodiscard]] StatusOr<NodeId> InsertOnEdge(Use use, LambOp unary);
+  [[nodiscard]] Status Erase(NodeId id);
   [[nodiscard]] Status ReplaceOperand(Use use, size_t producer);
+  [[nodiscard]] Status ReplaceAllUsesWith(NodeId from, NodeId to);
+  // Transactionally narrows `id`'s output schema to the duplicate-free
+  // `kept_slots` subset and remaps direct consumers' slot references.
+  // `rewrite_user` (optional) runs once per unique direct consumer in old-slot
+  // coordinates before automatic remapping of its remaining slot references to
+  // `id`, and may recursively call NarrowSchema(user, ...). Any failure rolls
+  // back the entire outermost NarrowSchema call without bumping Revision().
+  [[nodiscard]] Status NarrowSchema(NodeId id,
+                                    std::span<const size_t> kept_slots,
+                                    const UserSlotRewriter& rewrite_user = {});
+  // Topologically repacks alive nodes reachable from Root() (preserving
+  // original relative order where possible) and renumbers all node-index
+  // references. Invoked automatically by Finish() after structural edits.
+  [[nodiscard]] Status Compact();
   [[nodiscard]] HighProgram Finish() &&;
 
  private:
@@ -797,25 +853,57 @@ class LambEditor {
     std::vector<FilterEdit> redundant;
     std::vector<SortEdit> sorts;
   };
-  // Facts are local to the editor. Only nodes outside the changed
-  // producer-to-user closure can retain facts across revisions.
-  enum class Impact : uint8_t { kNone, kRows, kFilterInput, kDistribution };
+  // Facts are local to the editor. Forward bits propagate in topological order
+  // from producers to users (kSchema clears LambStage on the node and its
+  // direct users without propagating kSchema itself); kDemand propagates
+  // backward from users to producers.
+  struct Impact {
+    enum : uint8_t {
+      kNone = 0,
+      kRows = 1U << 0,
+      kFilterInput = 1U << 1,
+      kDistribution = 1U << 2,
+      kOrder = 1U << 3,
+      kSchema = 1U << 4,
+      kEffects = 1U << 5,
+      kDemand = 1U << 6,
+    };
+    static constexpr uint8_t kForward =
+        kRows | kFilterInput | kDistribution | kOrder | kEffects;
+  };
   struct LambAnalyses {
     std::optional<std::vector<LambCardinality>> cardinality;
     FilterInputs refreshed;
     std::vector<bool> stale;
+    std::vector<bool> demand_stale;
     size_t reanalyzed{};
   } analyses_;
-  void Changed(std::vector<Impact> changed);
+  struct NarrowUndo {
+    std::vector<std::pair<NodeId, LambOp>> saved;
+    std::vector<uint8_t> seen;
+    std::vector<uint8_t> changed;
+    Status error{Status::kSuccess};
+  };
+  [[nodiscard]] bool DependsOn(NodeId node, NodeId ancestor) const;
+  [[nodiscard]] std::vector<NodeId> TopoOrder() const;
+  [[nodiscard]] StatusOr<NodeId> AppendValidated(LambOp op);
+  [[nodiscard]] Status ReplaceAllUsesWithImpl(NodeId from, NodeId to,
+                                              bool preserve_distribution);
+  void Changed(std::vector<uint8_t> changed);
   void AnalyzeSortDemand(ShrinkPlan& plan);
   void AnalyzeFilters(ShrinkPlan& plan);
   [[nodiscard]] Status ApplyShrink(ShrinkPlan plan);
   HighProgram::Tail nodes_;
+  std::vector<uint8_t> alive_;
+  NodeId root_{kInvalidSlot};
+  size_t next_origin_{};
+  bool needs_compact_{false};
   FilterInputs filter_inputs_;
   LambBinding binding_;
   Status status_;
   size_t revision_{};
   std::vector<std::vector<Use>> users_;
+  NarrowUndo* active_narrow_{nullptr};
 };
 
 // Before binding only the original instructions are in scope. After binding,

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -956,6 +957,7 @@ bool LambOp::ContainsParameterSlots() const {
     return ContainsParameterSlot(item.expression);
   };
   if (ContainsParameterSlot(predicate) ||
+      (reduced_filter && ContainsParameterSlot(reduced_filter->original)) ||
       (Distinct() &&
        std::ranges::any_of(Distinct()->Readers(), ContainsParameterSlot)))
     return true;
@@ -1689,7 +1691,8 @@ Status VerifyInput(std::span<const LambOp> code) {
 }  // namespace
 
 size_t LambCardinality::WorkRows() const {
-  return std::max(rows.value_or(0), access_rows.value_or(0));
+  const auto est = EstimatedRows();
+  return std::max(est ? est->value : size_t{0}, access_rows.value_or(0));
 }
 
 size_t LambCardinality::RequestedDop(size_t minimum) const {
@@ -1963,6 +1966,44 @@ void StateBindings::Define(const AggregateExpression* agg, const Schema& schema,
   states.push_back(state);
 }
 
+namespace {
+void ClearStage(LambOp& node) {
+  if (!node.Stage()) return;
+  if (node.op == HighOp::kReduce) {
+    if (auto spec = node.ReduceSpec()) node.attrs = std::move(spec);
+    return;
+  }
+  node.attrs = std::monostate{};
+}
+
+template <class T>
+std::vector<T> GatherSlots(std::span<const T> values,
+                           std::span<const size_t> kept) {
+  std::vector<T> out;
+  out.reserve(kept.size());
+  for (size_t slot : kept) out.push_back(values[slot]);
+  return out;
+}
+
+Status RemapRegionCaptures(std::vector<HighRegion>& regions,
+                           const Schema& old_schema, const Schema& new_schema,
+                           std::span<const size_t> old_to_new) {
+  for (auto& region : regions) {
+    if (!(region.outer == old_schema)) continue;
+    for (slot_t& cap : region.captures) {
+      if (cap >= old_to_new.size() ||
+          old_to_new[cap] == LambEditor::kInvalidSlot ||
+          !std::in_range<slot_t>(old_to_new[cap])) {
+        return Status::kInvalidArgument;
+      }
+      cap = static_cast<slot_t>(old_to_new[cap]);
+    }
+    region.outer = new_schema;
+  }
+  return Status::kSuccess;
+}
+}  // namespace
+
 LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
                        LambBinding binding)
     : nodes_(std::move(code)),
@@ -1970,6 +2011,9 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
       binding_(binding),
       status_(VerifyInput(nodes_)) {
   if (!status_.ok()) return;
+  alive_.assign(nodes_.size(), 1);
+  root_ = nodes_.empty() ? kInvalidSlot : nodes_.size() - 1;
+  next_origin_ = nodes_.size();
   users_.resize(nodes_.size());
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].origin = {0, i};
@@ -1998,26 +2042,753 @@ LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
   }
 }
 
+bool LambEditor::DependsOn(NodeId node, NodeId ancestor) const {
+  if (node == ancestor) return true;
+  if (!IsAlive(node) || !IsAlive(ancestor)) return false;
+  std::vector<uint8_t> visited(nodes_.size(), 0);
+  std::vector<NodeId> stack{node};
+  visited[node] = 1;
+  while (!stack.empty()) {
+    const NodeId cur = stack.back();
+    stack.pop_back();
+    for (const auto& edge : nodes_[cur].inputs) {
+      const NodeId pred = edge.producer;
+      if (pred == ancestor) return true;
+      if (IsAlive(pred) && !visited[pred]) {
+        visited[pred] = 1;
+        stack.push_back(pred);
+      }
+    }
+  }
+  return false;
+}
+
+std::vector<LambEditor::NodeId> LambEditor::TopoOrder() const {
+  std::vector<NodeId> order;
+  if (!needs_compact_) {
+    order.reserve(nodes_.size());
+    for (NodeId i = 0; i < nodes_.size(); ++i) order.push_back(i);
+    return order;
+  }
+  std::vector<size_t> in_deg(nodes_.size(), 0);
+  std::priority_queue<NodeId, std::vector<NodeId>, std::greater<NodeId>> ready;
+  size_t alive_count = 0;
+  for (NodeId i = 0; i < nodes_.size(); ++i) {
+    if (!IsAlive(i)) continue;
+    ++alive_count;
+    in_deg[i] = nodes_[i].inputs.size();
+    if (in_deg[i] == 0) ready.push(i);
+  }
+  order.reserve(alive_count);
+  while (!ready.empty()) {
+    const NodeId u = ready.top();
+    ready.pop();
+    order.push_back(u);
+    for (const Use& use : users_[u]) {
+      if (!IsAlive(use.user)) continue;
+      if (--in_deg[use.user] == 0) ready.push(use.user);
+    }
+  }
+  return order;
+}
+
+StatusOr<LambEditor::NodeId> LambEditor::AppendValidated(LambOp op) {
+  const NodeId id = nodes_.size();
+  if (!op.regions.empty() || op.Feedback() || (op.Loop() && op.Loop()->terms))
+    return InvalidInstruction(id, op.op,
+                              "region edges must be bound by the program");
+  const bool any_alive =
+      std::ranges::any_of(alive_, [](uint8_t a) { return a != 0; });
+  if ((op.op == HighOp::kCommand && any_alive) ||
+      (any_alive && IsAlive(root_) && nodes_[root_].op == HighOp::kCommand))
+    return InvalidInstruction(id, op.op,
+                              "a statement effect must be the entire program");
+  if (!ValidOperands(op))
+    return InvalidInstruction(id, op.op,
+                              "invalid input count or missing binding");
+  for (const auto& edge : op.inputs) {
+    if (!IsAlive(edge.producer))
+      return InvalidInstruction(id, op.op, "input producer is not alive");
+    if (edge.result != 0)
+      return InvalidInstruction(id, op.op, "expected relation input");
+  }
+  op.singleton_identity = false;
+  if (op.op == HighOp::kUniqueAdjacent) op.op = HighOp::kDistinct;
+  nodes_.push_back(std::move(op));
+  if (Status st = VerifyShape(nodes_, id); !st.ok()) {
+    nodes_.pop_back();
+    return st;
+  }
+  nodes_[id].origin = {0, next_origin_++};
+  alive_.push_back(1);
+  users_.emplace_back();
+  return id;
+}
+
+StatusOr<LambEditor::NodeId> LambEditor::Insert(LambOp op) {
+  RETURN_IF_FAIL(status_);
+  if (active_narrow_) return Status::kInvalidArgument;
+  ASSIGN_OR_RETURN(NodeId, id, AppendValidated(std::move(op)));
+  for (size_t j = 0; j < nodes_[id].inputs.size(); ++j) {
+    auto& pu = users_[nodes_[id].inputs[j].producer];
+    const Use use{id, j};
+    pu.insert(std::ranges::lower_bound(pu, use), use);
+  }
+  if (root_ == kInvalidSlot) {
+    root_ = id;
+    if (id != 0) needs_compact_ = true;
+  } else {
+    needs_compact_ = true;
+  }
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+  changed[id] =
+      Impact::kRows | Impact::kOrder | Impact::kEffects | Impact::kDemand;
+  Changed(std::move(changed));
+  return id;
+}
+
+StatusOr<LambEditor::NodeId> LambEditor::InsertOnEdge(Use use, LambOp unary) {
+  RETURN_IF_FAIL(status_);
+  if (active_narrow_) return Status::kInvalidArgument;
+  if (!IsAlive(use.user) || use.operand >= nodes_[use.user].inputs.size())
+    return Status::kInvalidArgument;
+  const NodeId old_producer = nodes_[use.user].inputs[use.operand].producer;
+  if (!IsAlive(old_producer)) return Status::kInvalidArgument;
+  if (unary.inputs.size() > 1) return Status::kInvalidArgument;
+  if (unary.inputs.size() == 1 && (unary.inputs[0].producer != old_producer ||
+                                   unary.inputs[0].result != 0)) {
+    return Status::kInvalidArgument;
+  }
+  if (unary.schema != nodes_[old_producer].schema)
+    return InvalidInstruction(use.user, nodes_[use.user].op,
+                              "input schema mismatch");
+  {
+    const auto& old_users = users_[old_producer];
+    const auto it = std::ranges::lower_bound(old_users, use);
+    if (it == old_users.end() || *it != use) return Status::kInvalidArgument;
+  }
+  unary.inputs = {{old_producer, {}, {}}};
+  ASSIGN_OR_RETURN(NodeId, id, AppendValidated(std::move(unary)));
+  auto& old_users = users_[old_producer];
+  old_users.erase(std::ranges::lower_bound(old_users, use));
+  const Use new_in{id, 0};
+  old_users.insert(std::ranges::lower_bound(old_users, new_in), new_in);
+  users_[id].push_back(use);
+  nodes_[use.user].inputs[use.operand] = {id, {}, {}};
+  ClearStage(nodes_[use.user]);
+  needs_compact_ = true;
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+  changed[id] =
+      Impact::kRows | Impact::kOrder | Impact::kEffects | Impact::kDemand;
+  changed[use.user] = Impact::kForward;
+  Changed(std::move(changed));
+  return id;
+}
+
+Status LambEditor::Erase(NodeId id) {
+  RETURN_IF_FAIL(status_);
+  if (active_narrow_) return Status::kInvalidArgument;
+  if (!IsAlive(id) || id == root_ || !users_[id].empty())
+    return Status::kInvalidArgument;
+  for (NodeId i = 0; i < nodes_.size(); ++i) {
+    if (!IsAlive(i)) continue;
+    const auto& n = nodes_[i];
+    if (const auto* fb = n.Feedback(); fb && fb->loop == id)
+      return Status::kInvalidArgument;
+    for (const auto& r : n.regions) {
+      if (r.caller == id || (r.error.ok() && id >= r.begin && id <= r.root))
+        return Status::kInvalidArgument;
+    }
+  }
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+  for (size_t j = 0; j < nodes_[id].inputs.size(); ++j) {
+    const NodeId pred = nodes_[id].inputs[j].producer;
+    auto& pu = users_[pred];
+    const Use use{id, j};
+    if (auto it = std::ranges::lower_bound(pu, use);
+        it != pu.end() && *it == use) {
+      pu.erase(it);
+    }
+    changed[pred] |= Impact::kDemand;
+  }
+  nodes_[id].inputs.clear();
+  alive_[id] = 0;
+  needs_compact_ = true;
+  filter_inputs_.erase(id);
+  if (analyses_.cardinality) {
+    if (id < analyses_.cardinality->size()) (*analyses_.cardinality)[id] = {};
+    if (id < analyses_.stale.size()) analyses_.stale[id] = false;
+    analyses_.refreshed.erase(id);
+  }
+  if (id < analyses_.demand_stale.size()) analyses_.demand_stale[id] = false;
+  Changed(std::move(changed));
+  return Status::kSuccess;
+}
+
 Status LambEditor::ReplaceOperand(Use use, size_t producer) {
   RETURN_IF_FAIL(status_);
-  if (use.user >= nodes_.size() || producer >= use.user ||
+  if (active_narrow_) return Status::kInvalidArgument;
+  if (!IsAlive(use.user) || !IsAlive(producer) ||
       use.operand >= nodes_[use.user].inputs.size())
     return Status::kInvalidArgument;
   auto& edge = nodes_[use.user].inputs[use.operand];
   if (edge.producer == producer) return Status::kSuccess;
+  if (DependsOn(producer, use.user)) return Status::kInvalidArgument;
   if (nodes_[edge.producer].schema != nodes_[producer].schema)
     return InvalidInstruction(use.user, nodes_[use.user].op,
                               "input schema mismatch");
-  auto& old = users_[edge.producer];
+  const NodeId old_producer = edge.producer;
+  auto& old = users_[old_producer];
   auto& next = users_[producer];
   auto it = std::ranges::lower_bound(old, use);
   if (it == old.end() || *it != use) return Status::kInvalidArgument;
-  std::vector<Impact> changed(nodes_.size());
   next.insert(std::ranges::lower_bound(next, use), use);
   old.erase(it);
   edge = {producer, {}, {}};
-  changed[use.user] = Impact::kDistribution;
+  ClearStage(nodes_[use.user]);
+  if (producer > use.user) needs_compact_ = true;
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+  changed[use.user] = Impact::kForward;
+  changed[old_producer] |= Impact::kDemand;
+  changed[producer] |= Impact::kDemand;
   Changed(std::move(changed));
+  return Status::kSuccess;
+}
+
+Status LambEditor::ReplaceAllUsesWith(NodeId from, NodeId to) {
+  return ReplaceAllUsesWithImpl(from, to, /*preserve_distribution=*/false);
+}
+
+Status LambEditor::ReplaceAllUsesWithImpl(NodeId from, NodeId to,
+                                          bool preserve_distribution) {
+  RETURN_IF_FAIL(status_);
+  if (active_narrow_) return Status::kInvalidArgument;
+  if (!IsAlive(from) || !IsAlive(to)) return Status::kInvalidArgument;
+  if (from == to) return Status::kSuccess;
+  if (DependsOn(to, from))
+    return InvalidInstruction(from, nodes_[from].op,
+                              "replacement would introduce a cycle");
+  if (nodes_[from].schema != nodes_[to].schema)
+    return InvalidInstruction(from, nodes_[from].op,
+                              "replacement schema mismatch");
+  const bool moved_root = root_ == from;
+  if (users_[from].empty() && !moved_root) return Status::kSuccess;
+  std::vector<Use> uses = std::move(users_[from]);
+  users_[from].clear();
+  auto& dst_users = users_[to];
+  const uint8_t user_impact =
+      preserve_distribution
+          ? static_cast<uint8_t>(Impact::kRows | Impact::kOrder |
+                                 Impact::kEffects)
+          : Impact::kForward;
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
+  for (const Use& use : uses) {
+    nodes_[use.user].inputs[use.operand] = {to, {}, {}};
+    ClearStage(nodes_[use.user]);
+    dst_users.insert(std::ranges::lower_bound(dst_users, use), use);
+    changed[use.user] |= user_impact;
+    if (to > use.user) needs_compact_ = true;
+  }
+  if (moved_root) {
+    root_ = to;
+    needs_compact_ = true;
+  }
+  changed[from] |= Impact::kDemand;
+  changed[to] |= Impact::kDemand;
+  Changed(std::move(changed));
+  return Status::kSuccess;
+}
+
+Status LambEditor::NarrowSchema(NodeId id, std::span<const size_t> kept_slots,
+                                const UserSlotRewriter& rewrite_user) {
+  RETURN_IF_FAIL(status_);
+  auto fail_early = [&]() -> Status {
+    if (active_narrow_ && active_narrow_->error.ok())
+      active_narrow_->error = Status::kInvalidArgument;
+    return Status::kInvalidArgument;
+  };
+  if (!IsAlive(id)) return fail_early();
+  const size_t old_width = nodes_[id].schema.ColumnCount();
+  std::vector<size_t> old_to_new(old_width, kInvalidSlot);
+  bool identity = kept_slots.size() == old_width;
+  for (size_t new_slot = 0; new_slot < kept_slots.size(); ++new_slot) {
+    const size_t old_slot = kept_slots[new_slot];
+    if (old_slot >= old_width || old_to_new[old_slot] != kInvalidSlot)
+      return fail_early();
+    old_to_new[old_slot] = new_slot;
+    identity &= old_slot == new_slot;
+  }
+  if (identity) return Status::kSuccess;
+  if (nodes_[id].op == HighOp::kCommand ||
+      nodes_[id].op == HighOp::kPublishedInput ||
+      nodes_[id].op == HighOp::kReduce) {
+    return fail_early();
+  }
+
+  std::optional<NarrowUndo> owned_undo;
+  const bool outermost = active_narrow_ == nullptr;
+  if (outermost) {
+    owned_undo.emplace();
+    owned_undo->seen.assign(nodes_.size(), 0);
+    owned_undo->changed.assign(nodes_.size(), Impact::kNone);
+    active_narrow_ = &*owned_undo;
+  }
+  NarrowUndo& undo = *active_narrow_;
+  auto save = [&](NodeId nid) {
+    if (!undo.seen[nid]) {
+      undo.seen[nid] = 1;
+      undo.saved.emplace_back(nid, nodes_[nid]);
+    }
+  };
+  auto finish = [&](Status st) -> Status {
+    if (!st.ok() && undo.error.ok()) undo.error = st;
+    if (!outermost) return st;
+    if (st.ok() && !undo.error.ok()) st = undo.error;
+    if (st.ok()) {
+      for (const auto& entry : undo.saved) {
+        if (Status shape = VerifyShape(nodes_, entry.first); !shape.ok()) {
+          st = std::move(shape);
+          break;
+        }
+      }
+    }
+    active_narrow_ = nullptr;
+    if (!st.ok()) {
+      for (auto& [nid, prior] : undo.saved) nodes_[nid] = std::move(prior);
+      return st;
+    }
+    Changed(std::move(undo.changed));
+    return Status::kSuccess;
+  };
+
+  save(id);
+  const Schema old_schema = nodes_[id].schema;
+  std::vector<Column> new_cols;
+  new_cols.reserve(kept_slots.size());
+  for (size_t slot : kept_slots) new_cols.push_back(old_schema.GetColumn(slot));
+  const uint16_t old_key = old_schema.KeyColumnIndex();
+  const uint16_t new_key =
+      old_key < old_width && old_to_new[old_key] != kInvalidSlot
+          ? static_cast<uint16_t>(old_to_new[old_key])
+          : 0;
+  const Schema new_schema(old_schema.Name(), std::move(new_cols), new_key,
+                          old_schema.SchemaVersion());
+
+  {
+    auto& n = nodes_[id];
+    if (!n.columns.empty()) {
+      if (n.columns.size() != old_width)
+        return finish(Status::kInvalidArgument);
+      n.columns = GatherSlots<NamedExpression>(n.columns, kept_slots);
+    }
+    if (!n.projection.empty()) {
+      if (n.projection.size() != old_width)
+        return finish(Status::kInvalidArgument);
+      n.projection = GatherSlots<size_t>(n.projection, kept_slots);
+    }
+    if (!n.live.empty()) {
+      if (n.live.size() == old_width)
+        n.live = GatherSlots<uint8_t>(n.live, kept_slots);
+      else
+        n.live.clear();
+    }
+    if (!n.provided_order.empty()) {
+      std::vector<LambOrderKey> remapped;
+      remapped.reserve(n.provided_order.size());
+      for (auto key : n.provided_order) {
+        if (key.slot >= old_width || old_to_new[key.slot] == kInvalidSlot)
+          break;
+        key.slot = old_to_new[key.slot];
+        remapped.push_back(key);
+      }
+      n.provided_order = std::move(remapped);
+    }
+    if (n.op == HighOp::kSet) {
+      bool ok = true;
+      n.VisitOrderKeys([&](HighOrderKey& term) {
+        if (!term.column_slot) return;
+        if (*term.column_slot >= old_width ||
+            old_to_new[*term.column_slot] == kInvalidSlot) {
+          ok = false;
+          return;
+        }
+        *term.column_slot = old_to_new[*term.column_slot];
+      });
+      if (!ok) return finish(Status::kInvalidArgument);
+    }
+    if (auto* w = n.Window(); w && w->spec && n.inputs.size() == 1) {
+      const size_t win_w = w->spec->outputs.size();
+      const Schema& in_schema = nodes_[n.inputs[0].producer].schema;
+      const size_t new_in_w = in_schema.ColumnCount();
+      if (old_width < win_w || kept_slots.size() < new_in_w)
+        return finish(Status::kInvalidArgument);
+      const size_t old_in_w = old_width - win_w;
+      for (size_t i = 0; i < new_in_w; ++i) {
+        if (kept_slots[i] >= old_in_w ||
+            !(old_schema.GetColumn(kept_slots[i]) == in_schema.GetColumn(i)) ||
+            old_schema.GetColumn(kept_slots[i]).Scale() !=
+                in_schema.GetColumn(i).Scale()) {
+          return finish(Status::kInvalidArgument);
+        }
+      }
+      auto spec = std::make_shared<LambWindow::Spec>(*w->spec);
+      spec->outputs.clear();
+      spec->outputs.reserve(kept_slots.size() - new_in_w);
+      for (size_t i = new_in_w; i < kept_slots.size(); ++i) {
+        if (kept_slots[i] < old_in_w) return finish(Status::kInvalidArgument);
+        spec->outputs.push_back(w->spec->outputs[kept_slots[i] - old_in_w]);
+      }
+      if (w->ranking_limit) {
+        if (w->ranking_limit->slot >= win_w)
+          return finish(Status::kInvalidArgument);
+        const size_t old_col = old_in_w + w->ranking_limit->slot;
+        if (old_col >= old_width || old_to_new[old_col] == kInvalidSlot ||
+            old_to_new[old_col] < new_in_w) {
+          return finish(Status::kInvalidArgument);
+        }
+        w->ranking_limit->slot = old_to_new[old_col] - new_in_w;
+      }
+      w->spec = std::move(spec);
+    }
+    if (n.vector_range) {
+      using ColT = decltype(n.vector_range->schema_col);
+      if (n.vector_range->schema_col >= old_width ||
+          old_to_new[n.vector_range->schema_col] == kInvalidSlot ||
+          !std::in_range<ColT>(old_to_new[n.vector_range->schema_col])) {
+        return finish(Status::kInvalidArgument);
+      }
+      auto local = std::make_shared<CosineRangeFilter>(*n.vector_range);
+      local->schema_col = static_cast<ColT>(old_to_new[local->schema_col]);
+      n.vector_range = std::move(local);
+    }
+    if (const auto& scan = n.Scan()) {
+      if (n.op != HighOp::kScan || !scan->select.empty() || kept_slots.empty())
+        return finish(Status::kInvalidArgument);
+      std::vector<slot_t> proj;
+      if (scan->projection) {
+        if (scan->projection->size() != old_width)
+          return finish(Status::kInvalidArgument);
+        proj = GatherSlots<slot_t>(*scan->projection, kept_slots);
+      } else {
+        if (scan->schema.ColumnCount() != 0 &&
+            scan->schema.ColumnCount() != old_width) {
+          return finish(Status::kInvalidArgument);
+        }
+        proj.reserve(kept_slots.size());
+        for (size_t slot : kept_slots) {
+          if (!std::in_range<slot_t>(slot))
+            return finish(Status::kInvalidArgument);
+          proj.push_back(static_cast<slot_t>(slot));
+        }
+      }
+      for (size_t i = 1; i < proj.size(); ++i)
+        if (proj[i] <= proj[i - 1]) return finish(Status::kInvalidArgument);
+      auto local = std::make_shared<HighScan>(*scan);
+      local->projection = std::move(proj);
+      n.attrs = std::move(local);
+    }
+    if (const auto& vals = n.Values()) {
+      auto narrowed = std::make_shared<std::vector<Row>>();
+      narrowed->reserve(vals->size());
+      for (const Row& row : *vals) {
+        std::vector<Value> cells;
+        cells.reserve(kept_slots.size());
+        for (size_t slot : kept_slots) {
+          if (slot >= row.Count()) return finish(Status::kInvalidArgument);
+          cells.push_back(row[slot]);
+        }
+        narrowed->emplace_back(std::move(cells));
+      }
+      n.attrs = std::shared_ptr<const std::vector<Row>>(std::move(narrowed));
+    }
+    if (Status st =
+            RemapRegionCaptures(n.regions, old_schema, new_schema, old_to_new);
+        !st.ok()) {
+      return finish(std::move(st));
+    }
+    n.schema = new_schema;
+  }
+
+  // users_[id] is sorted by (user, operand). Copy it so recursive NarrowSchema
+  // calls cannot surprise iteration, and process each unique user once.
+  const std::vector<Use> uses = users_[id];
+  for (size_t pos = 0; pos < uses.size();) {
+    const NodeId uid = uses[pos].user;
+    size_t end = pos + 1;
+    while (end < uses.size() && uses[end].user == uid) ++end;
+    save(uid);
+    if (rewrite_user) {
+      if (Status st = rewrite_user(uid, old_to_new); !st.ok())
+        return finish(std::move(st));
+    }
+    auto& u = nodes_[uid];
+    bool uses_first_operand = false;
+    for (size_t k = pos; k < end; ++k) {
+      const size_t operand = uses[k].operand;
+      if (operand == 0) uses_first_operand = true;
+      auto& edge = u.inputs[operand];
+      for (slot_t& key : edge.keys) {
+        if (key >= old_width || old_to_new[key] == kInvalidSlot ||
+            !std::in_range<slot_t>(old_to_new[key])) {
+          return finish(Status::kInvalidArgument);
+        }
+        key = static_cast<slot_t>(old_to_new[key]);
+      }
+      if (!edge.required.empty()) {
+        if (edge.required.size() == old_width)
+          edge.required = GatherSlots<uint8_t>(edge.required, kept_slots);
+        else
+          edge.required.clear();
+      }
+      if (!edge.last_use.empty()) {
+        if (edge.last_use.size() == old_width)
+          edge.last_use = GatherSlots<uint8_t>(edge.last_use, kept_slots);
+        else
+          edge.last_use.clear();
+      }
+    }
+    if (uses_first_operand && u.op != HighOp::kSet) {
+      for (size_t& slot : u.projection) {
+        if (slot >= old_width || old_to_new[slot] == kInvalidSlot)
+          return finish(Status::kInvalidArgument);
+        slot = old_to_new[slot];
+      }
+      bool ok = true;
+      u.VisitOrderKeys([&](HighOrderKey& term) {
+        if (!term.column_slot) return;
+        if (*term.column_slot >= old_width ||
+            old_to_new[*term.column_slot] == kInvalidSlot) {
+          ok = false;
+          return;
+        }
+        *term.column_slot = old_to_new[*term.column_slot];
+      });
+      if (!ok) return finish(Status::kInvalidArgument);
+      if (auto* distinct = u.Distinct()) {
+        if (auto* slots = std::get_if<LambDistinct::Slots>(&distinct->keys)) {
+          for (slot_t& slot : *slots) {
+            if (slot >= old_width || old_to_new[slot] == kInvalidSlot ||
+                !std::in_range<slot_t>(old_to_new[slot])) {
+              return finish(Status::kInvalidArgument);
+            }
+            slot = static_cast<slot_t>(old_to_new[slot]);
+          }
+        }
+      }
+      if (auto* mm = std::get_if<LambMinMax>(&u.attrs)) {
+        if (mm->value_slot >= old_width ||
+            old_to_new[mm->value_slot] == kInvalidSlot) {
+          return finish(Status::kInvalidArgument);
+        }
+        mm->value_slot = old_to_new[mm->value_slot];
+      }
+    }
+    if (Status st =
+            RemapRegionCaptures(u.regions, old_schema, new_schema, old_to_new);
+        !st.ok()) {
+      return finish(std::move(st));
+    }
+    pos = end;
+  }
+
+  undo.changed[id] |= Impact::kSchema | Impact::kRows | Impact::kFilterInput |
+                      Impact::kOrder | Impact::kEffects | Impact::kDemand;
+  return finish(Status::kSuccess);
+}
+
+Status LambEditor::Compact() {
+  RETURN_IF_FAIL(status_);
+  if (active_narrow_) return Status::kInvalidArgument;
+  if (nodes_.empty()) {
+    needs_compact_ = false;
+    return Status::kSuccess;
+  }
+  if (!IsAlive(root_)) return Status::kInvalidArgument;
+
+  std::vector<uint8_t> in_main(nodes_.size(), 0);
+  std::vector<NodeId> stack{root_};
+  in_main[root_] = 1;
+  size_t main_count = 0;
+  while (!stack.empty()) {
+    const NodeId cur = stack.back();
+    stack.pop_back();
+    ++main_count;
+    for (const auto& edge : nodes_[cur].inputs) {
+      if (!IsAlive(edge.producer)) return Status::kInvalidArgument;
+      if (!in_main[edge.producer]) {
+        in_main[edge.producer] = 1;
+        stack.push_back(edge.producer);
+      }
+    }
+  }
+
+  // Min-heap Kahn keeps existing relative order whenever already topological.
+  // Every other node in in_main reaches root_, so root_ is always emitted last.
+  std::vector<size_t> in_deg(nodes_.size(), 0);
+  std::priority_queue<NodeId, std::vector<NodeId>, std::greater<NodeId>> ready;
+  for (NodeId i = 0; i < nodes_.size(); ++i) {
+    if (!in_main[i]) continue;
+    in_deg[i] = nodes_[i].inputs.size();
+    if (in_deg[i] == 0) ready.push(i);
+  }
+  std::vector<NodeId> order;
+  order.reserve(main_count);
+  while (!ready.empty()) {
+    const NodeId u = ready.top();
+    ready.pop();
+    order.push_back(u);
+    for (const Use& use : users_[u]) {
+      if (!in_main[use.user]) continue;
+      if (--in_deg[use.user] == 0) ready.push(use.user);
+    }
+  }
+  if (order.size() != main_count) return Status::kInvalidArgument;
+
+  struct RegionSpan {
+    size_t old_begin, old_root, new_begin, new_root;
+  };
+  std::vector<RegionSpan> region_spans;
+  std::vector<uint8_t> claimed = std::move(in_main);
+  for (size_t pos = 0; pos < order.size(); ++pos) {
+    const NodeId caller = order[pos];
+    for (const auto& r : nodes_[caller].regions) {
+      if (!r.error.ok()) continue;
+      if (r.caller != caller || r.root < r.begin || r.root >= nodes_.size())
+        return Status::kInvalidArgument;
+      const auto dup = std::ranges::find_if(region_spans, [&](const auto& s) {
+        return s.old_begin == r.begin && s.old_root == r.root;
+      });
+      if (dup != region_spans.end()) continue;
+      const size_t new_begin = order.size();
+      for (size_t k = r.begin; k <= r.root; ++k) {
+        if (!IsAlive(k) || claimed[k]) return Status::kInvalidArgument;
+        claimed[k] = 1;
+        order.push_back(k);
+      }
+      region_spans.push_back({r.begin, r.root, new_begin, order.size() - 1});
+    }
+  }
+
+  const size_t new_size = order.size();
+  std::vector<size_t> old_to_new(nodes_.size(), kInvalidSlot);
+  bool identity = new_size == nodes_.size();
+  for (size_t new_i = 0; new_i < new_size; ++new_i) {
+    old_to_new[order[new_i]] = new_i;
+    identity &= order[new_i] == new_i;
+  }
+  for (size_t new_i = 0; new_i < new_size; ++new_i) {
+    const auto& n = nodes_[order[new_i]];
+    for (const auto& edge : n.inputs) {
+      if (edge.producer >= old_to_new.size() ||
+          old_to_new[edge.producer] >= new_i) {
+        return Status::kInvalidArgument;
+      }
+    }
+    if (const auto* fb = n.Feedback();
+        fb && (fb->loop >= old_to_new.size() || old_to_new[fb->loop] >= new_i))
+      return Status::kInvalidArgument;
+  }
+  if (identity) {
+    needs_compact_ = false;
+    return Status::kSuccess;
+  }
+
+  HighProgram::Tail new_nodes;
+  new_nodes.reserve(new_size);
+  std::vector<std::vector<Use>> new_users(new_size);
+  for (size_t new_i = 0; new_i < new_size; ++new_i) {
+    LambOp n = std::move(nodes_[order[new_i]]);
+    for (size_t j = 0; j < n.inputs.size(); ++j) {
+      n.inputs[j].producer = old_to_new[n.inputs[j].producer];
+      new_users[n.inputs[j].producer].push_back({new_i, j});
+    }
+    if (n.Stage()) {
+      const size_t dp = n.Stage()->domain.producer;
+      if (dp < old_to_new.size() && old_to_new[dp] != kInvalidSlot) {
+        n.Stage()->domain.producer = old_to_new[dp];
+        if (auto prior = n.Reduction(); prior && !prior->transitions.empty()) {
+          auto local = std::make_shared<LambReduction>(*prior);
+          bool valid = true;
+          for (auto& t : local->transitions) {
+            if (t.state.producer >= old_to_new.size() ||
+                old_to_new[t.state.producer] == kInvalidSlot) {
+              valid = false;
+              break;
+            }
+            t.state.producer = old_to_new[t.state.producer];
+          }
+          if (valid)
+            n.Stage()->attrs = std::move(local);
+          else
+            ClearStage(n);
+        }
+      } else {
+        ClearStage(n);
+      }
+    }
+    if (auto* fb = std::get_if<LambFeedback>(&n.attrs))
+      fb->loop = old_to_new[fb->loop];
+    for (auto& r : n.regions) {
+      r.caller = new_i;
+      if (!r.error.ok()) continue;
+      const auto it = std::ranges::find_if(region_spans, [&](const auto& s) {
+        return s.old_begin == r.begin && s.old_root == r.root;
+      });
+      r.begin = it->new_begin;
+      r.root = it->new_root;
+    }
+    new_nodes.push_back(std::move(n));
+  }
+
+  auto remap_filters = [&](FilterInputs& src) {
+    if (src.empty()) return;
+    FilterInputs dst;
+    for (auto& [k, v] : src) {
+      if (k < old_to_new.size() && old_to_new[k] != kInvalidSlot)
+        dst.emplace(old_to_new[k], std::move(v));
+    }
+    src = std::move(dst);
+  };
+  remap_filters(filter_inputs_);
+  remap_filters(analyses_.refreshed);
+
+  if (analyses_.cardinality) {
+    std::vector<LambCardinality> next_card(new_size);
+    for (size_t new_i = 0; new_i < new_size; ++new_i) {
+      const NodeId old_i = order[new_i];
+      if (old_i >= analyses_.cardinality->size()) continue;
+      next_card[new_i] = (*analyses_.cardinality)[old_i];
+      if (next_card[new_i].snapshot_source) {
+        const size_t sp = next_card[new_i].snapshot_source->producer;
+        if (sp < old_to_new.size() && old_to_new[sp] != kInvalidSlot)
+          next_card[new_i].snapshot_source->producer = old_to_new[sp];
+        else
+          next_card[new_i].snapshot_source.reset();
+      }
+    }
+    *analyses_.cardinality = std::move(next_card);
+  }
+  auto remap_flags = [&](std::vector<bool>& flags) {
+    if (flags.empty()) return;
+    std::vector<bool> next(new_size, false);
+    bool any = false;
+    for (size_t new_i = 0; new_i < new_size; ++new_i) {
+      const NodeId old_i = order[new_i];
+      if (old_i < flags.size() && flags[old_i]) {
+        next[new_i] = true;
+        any = true;
+      }
+    }
+    flags = any ? std::move(next) : std::vector<bool>{};
+  };
+  remap_flags(analyses_.stale);
+  remap_flags(analyses_.demand_stale);
+
+  root_ = old_to_new[root_];
+  nodes_ = std::move(new_nodes);
+  users_ = std::move(new_users);
+  alive_.assign(new_size, 1);
+  needs_compact_ = false;
   return Status::kSuccess;
 }
 
@@ -2045,16 +2816,19 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
     passes_.bounded_sorts = plan.sorts.size();
     status_ = edit.ApplyShrink(std::move(plan));
     passes_.revision = edit.Revision();
+    if (Valid() && edit.needs_compact_) status_ = edit.Compact();
     if (Valid()) {
       (void)edit.Cardinalities();
       passes_.reanalyzed = edit.analyses_.reanalyzed;
       cardinality_ = std::move(*edit.analyses_.cardinality);
     }
   }
+  const size_t root = edit.root_;
   nodes_ = std::move(edit.nodes_);
   if (!Valid() || nodes_.empty()) return;
   BindInstructions();
   if (!Valid()) return;
+  output_.producer = root;
   AnalyzeLiveness();
   AnalyzeOrder();
   PlanConsumerHints(edit);
@@ -2337,7 +3111,10 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
                : Fact::kDuplicate;
   };
 
-  for (size_t i = 0; i < nodes_.size(); ++i) {
+  const auto topo = TopoOrder();
+  std::vector<size_t> remaining_uses(nodes_.size(), 0);
+  for (NodeId id : topo) remaining_uses[id] = users_[id].size();
+  for (const NodeId i : topo) {
     const auto& n = nodes_[i];
     nodes_[i].unproven_conjunct = false;
     PredMap& cur = guaranteed[i];
@@ -2534,13 +3311,16 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
       default:
         break;
     }
-    // Release facts only after the last consumer, including both sides of a
-    // self join. Each consumer has already copied the guarantees it retains.
+    // Release facts only after the last consumer in topological order,
+    // including both sides of a self join. Each consumer has already copied
+    // the guarantees it retains.
     for (size_t j = 0; j < n.inputs.size(); ++j) {
       const size_t source = n.inputs[j].producer;
-      if (Users(source).back() == Use{i, j}) guaranteed[source] = PredMap{};
+      if (remaining_uses[source] > 0 && --remaining_uses[source] == 0)
+        guaranteed[source] = PredMap{};
     }
   }
+  std::ranges::sort(plan.redundant, {}, &FilterEdit::id);
 }
 
 Status LambEditor::ApplyShrink(ShrinkPlan plan) {
@@ -2549,22 +3329,24 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
   // Validate the complete batch before the first write. Each filter loses
   // a conjunct or becomes FALSE. Each sort gains a finite or stricter limit.
   for (const auto& change : plan.redundant) {
+    if (!IsAlive(change.id)) return Status::kInvalidArgument;
     const auto& node = nodes_[change.id];
     if (node.op != HighOp::kFilter || !node.predicate ||
         node.predicate_enforced)
       return Status::kInvalidArgument;
   }
   for (const auto& change : plan.sorts) {
+    if (!IsAlive(change.id)) return Status::kInvalidArgument;
     const auto& node = nodes_[change.id];
     if ((!node.Ordering() && !node.TopN()) || change.limit == SIZE_MAX ||
         (node.TopN() &&
          (node.TopN()->with_ties || node.TopN()->limit <= change.limit)))
       return Status::kInvalidArgument;
   }
-  std::vector<Impact> changed(nodes_.size());
+  std::vector<uint8_t> changed(nodes_.size(), Impact::kNone);
   for (const auto& change : plan.sorts) {
     auto& node = nodes_[change.id];
-    changed[change.id] = Impact::kRows;
+    changed[change.id] |= Impact::kRows;
     if (auto* top = std::get_if<LambTopN>(&node.attrs)) {
       top->demand = LambTopN::Demand{top->limit};
       top->limit = change.limit;
@@ -2582,8 +3364,8 @@ Status LambEditor::ApplyShrink(ShrinkPlan plan) {
         node.predicate, change.predicate, change.contradiction);
     node.predicate = std::move(change.predicate);
     node.predicate_enforced = !node.predicate;
-    changed[change.id] = std::max(changed[change.id], Impact::kRows);
-    for (auto use : Users(change.id)) changed[use.user] = Impact::kFilterInput;
+    changed[change.id] |= Impact::kRows | Impact::kEffects;
+    for (auto use : Users(change.id)) changed[use.user] |= Impact::kFilterInput;
   }
   Changed(std::move(changed));
   return Status::kSuccess;
@@ -2655,14 +3437,18 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
   // Keep each slice at its original position. A stop belongs to the
   // instruction that blocked a finite request, not to every upstream sort.
   std::vector<size_t> demand;
-  for (size_t i = nodes_.size(); i-- > 0;) {
+  const auto topo = TopoOrder();
+  for (auto topo_it = topo.rbegin(); topo_it != topo.rend(); ++topo_it) {
+    const size_t i = *topo_it;
     auto& node = nodes_[i];
     node.prefix_stop = Stop::kNone;
     // A consumer forwards the same prefix to every operand. All users
     // have been visited by now, including repeated uses by one UNION ALL.
+    // The program root always demands all of its rows, even if an
+    // unreachable alive node still references it prior to Compact().
     const auto users = Users(i);
     size_t need = kMaxSizeT;
-    if (!demand.empty() && !users.empty()) {
+    if (!demand.empty() && !users.empty() && i != root_) {
       need = 0;
       for (auto use : users) need = std::max(need, demand[use.user]);
       if (need == kMaxSizeT && users.size() > 1) {
@@ -2748,22 +3534,31 @@ void LambEditor::AnalyzeSortDemand(ShrinkPlan& plan) {
   }
 }
 
-void LambEditor::Changed(std::vector<Impact> changed) {
+void LambEditor::Changed(std::vector<uint8_t> changed) {
   ++revision_;
-  // Users always follow their operands. Merge simultaneous edits at the
-  // strongest invalidation required before visiting a shared descendant.
-  if (analyses_.cardinality && analyses_.stale.empty())
-    analyses_.stale.resize(nodes_.size());
-  for (size_t i = 0; i < changed.size(); ++i) {
-    const auto impact = changed[i];
-    if (impact == Impact::kNone) continue;
-    if (analyses_.cardinality) {
+  if (changed.size() < nodes_.size())
+    changed.resize(nodes_.size(), Impact::kNone);
+  if (analyses_.cardinality && analyses_.cardinality->size() < nodes_.size())
+    analyses_.cardinality->resize(nodes_.size());
+  // Visit alive nodes in topological order so out-of-order NodeIds still merge
+  // simultaneous edits before reaching any shared descendant.
+  const auto topo = TopoOrder();
+  constexpr uint8_t kCardMask = Impact::kRows | Impact::kFilterInput |
+                                Impact::kDistribution | Impact::kSchema;
+  constexpr uint8_t kFilterMask =
+      Impact::kFilterInput | Impact::kDistribution | Impact::kSchema;
+  for (const NodeId i : topo) {
+    const uint8_t fwd = changed[i] & (Impact::kForward | Impact::kSchema);
+    if (fwd == Impact::kNone) continue;
+    if (analyses_.cardinality && (fwd & kCardMask)) {
+      if (analyses_.stale.size() < nodes_.size())
+        analyses_.stale.resize(nodes_.size(), false);
       analyses_.stale[i] = true;
       analyses_.refreshed.erase(i);
     }
-    if (impact >= Impact::kFilterInput) filter_inputs_.erase(i);
-    if (impact == Impact::kDistribution) {
-      auto& n = nodes_[i];
+    if (fwd & kFilterMask) filter_inputs_.erase(i);
+    auto& n = nodes_[i];
+    if (fwd & Impact::kDistribution) {
       n.planned_rows = n.access_rows = 0;
       if (auto spec = n.ReduceSpec(); spec && spec->group_domain) {
         auto local = std::make_shared<LambReduceSpec>(*spec);
@@ -2771,8 +3566,34 @@ void LambEditor::Changed(std::vector<Impact> changed) {
         n.attrs = std::move(local);
       }
     }
-    for (auto use : Users(i))
-      changed[use.user] = std::max(changed[use.user], impact);
+    if ((fwd & Impact::kOrder) && !n.inputs.empty()) n.provided_order.clear();
+    if (fwd & (Impact::kEffects | Impact::kSchema))
+      n.bound_effects = {.unknown = true};
+    uint8_t prop = fwd & Impact::kForward;
+    if (fwd & Impact::kSchema) {
+      ClearStage(n);
+      for (const Use& use : users_[i]) {
+        ClearStage(nodes_[use.user]);
+        filter_inputs_.erase(use.user);
+        nodes_[use.user].bound_effects = {.unknown = true};
+      }
+      prop |= Impact::kRows | Impact::kFilterInput | Impact::kOrder |
+              Impact::kEffects;
+    }
+    for (const Use& use : users_[i]) changed[use.user] |= prop;
+  }
+  // Backward pass for demand invalidation (G3 demand, last_use, SortDemand).
+  for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
+    const NodeId i = *it;
+    if (!(changed[i] & Impact::kDemand)) continue;
+    if (analyses_.demand_stale.size() < nodes_.size())
+      analyses_.demand_stale.resize(nodes_.size(), false);
+    analyses_.demand_stale[i] = true;
+    nodes_[i].prefix_stop = LambOp::PrefixStop::kNone;
+    for (auto& edge : nodes_[i].inputs) {
+      std::ranges::fill(edge.last_use, uint8_t{0});
+      if (IsAlive(edge.producer)) changed[edge.producer] |= Impact::kDemand;
+    }
   }
 }
 
@@ -2832,9 +3653,9 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
   auto& facts = *analyses_.cardinality;
   auto& refreshed = analyses_.refreshed;
   using Basis = LambCardinality::Basis;
-  for (size_t i = 0; i < nodes_.size(); ++i) {
+  for (const NodeId i : TopoOrder()) {
     if (incremental) {
-      if (!analyses_.stale[i]) continue;
+      if (i >= analyses_.stale.size() || !analyses_.stale[i]) continue;
       facts[i] = {};
       ++analyses_.reanalyzed;
     }
