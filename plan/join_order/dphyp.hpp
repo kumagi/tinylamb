@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/join_kind.hpp"
+#include "plan/join_order/ikkbz_lindp.hpp"
 
 namespace tinylamb::join_order {
 
@@ -197,7 +198,53 @@ class DpHypSolver {
       trees.erase(trees.begin() + static_cast<std::ptrdiff_t>(lo));
       trees.push_back(std::move(best_merged));
     }
-    return trees.empty() ? nullptr : trees.front();
+    std::shared_ptr<DpJoinNode> goo_root =
+        trees.empty() ? nullptr : trees.front();
+    // For pure inner binary join graphs, also run Neumann-Radke LinDP bushy
+    // parenthesization and pick the strictly cheaper tree.
+    bool all_binary_inner = !graph_.edges.empty();
+    for (const HyperEdge& e : graph_.edges) {
+      if (e.kind != JoinKind::kInner || !e.rules.empty() ||
+          std::popcount(e.left) != 1 || std::popcount(e.right) != 1) {
+        all_binary_inner = false;
+        break;
+      }
+    }
+    if (all_binary_inner && goo_root != nullptr) {
+      LargeJoinGraph lg;
+      lg.num_relations = graph_.num_relations;
+      lg.base_rows = graph_.base_rows;
+      lg.edges.reserve(graph_.edges.size());
+      for (const HyperEdge& e : graph_.edges) {
+        lg.edges.push_back(
+            {.left = static_cast<size_t>(std::countr_zero(e.left)),
+             .right = static_cast<size_t>(std::countr_zero(e.right)),
+             .selectivity = e.selectivity});
+      }
+      if (auto lindp_root = SolveLargeJoinGraph(lg);
+          lindp_root != nullptr && lindp_root->cost < goo_root->cost) {
+        std::function<std::shared_ptr<DpJoinNode>(
+            const std::shared_ptr<LinDpNode>&)>
+            convert = [&](const std::shared_ptr<LinDpNode>& n)
+            -> std::shared_ptr<DpJoinNode> {
+          auto out = std::make_shared<DpJoinNode>();
+          out->rel_idx = n->rel_idx;
+          out->kind = JoinKind::kInner;
+          out->rows = n->rows;
+          out->cost = n->cost;
+          if (n->rel_idx >= 0) {
+            out->rels = uint64_t{1} << static_cast<unsigned>(n->rel_idx);
+          } else {
+            out->left = convert(n->left);
+            out->right = convert(n->right);
+            out->rels = out->left->rels | out->right->rels;
+          }
+          return out;
+        };
+        return convert(lindp_root);
+      }
+    }
+    return goo_root;
   }
 
  private:

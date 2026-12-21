@@ -973,6 +973,47 @@ void ApplyDecorrelateToJoin(const Bindings& bd, Memo& m, GId g,
   m.AddExpression(g, std::move(out));
 }
 
+// Phase 3C/5E: COUNT(not_null_col) -> COUNT(*) when the input group's
+// LogicalProperties prove the column is non-null. Enables O(1) COUNT(*)
+// metadata/TLCS fast paths and avoids decoding the column.
+void CountNotNullToCountStar(const Bindings& bd, Memo& m, GId g,
+                             const LE& expr) {
+  if (expr.target_list.empty()) {
+    return;
+  }
+  const GId in_id = bd.at("input");
+  const auto& lp = m.Get(in_id).logical_properties;
+  if (lp.not_null_columns.empty()) {
+    return;
+  }
+  std::vector<NE> out_targets = expr.target_list;
+  bool changed = false;
+  for (NE& t : out_targets) {
+    if (!t.expression || t.expression->Type() != TypeTag::kAggregateExp) {
+      continue;
+    }
+    const auto& a = t.expression->AsAggregateExpression();
+    if (a.GetType() != AT::kCount || a.Distinct() || !a.Child() ||
+        a.Child()->Type() != TypeTag::kColumnValue || a.HasWhereFilter() ||
+        a.Having() != AggregateHavingModifier::kNone ||
+        !a.InnerOrderBy().empty() || a.InnerLimit().has_value() ||
+        !a.TrailingArgs().empty() || a.SecondaryArg() != nullptr) {
+      continue;
+    }
+    const Col& col = ColOf(a.Child());
+    if (lp.IsNotNull(col.ToString()) || lp.IsNotNull(col.name)) {
+      t.expression = AggregateExpressionExp(AT::kCount, nullptr, false);
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  LE out = expr;
+  out.target_list = std::move(out_targets);
+  m.AddExpression(g, std::move(out));
+}
+
 }  // namespace
 
 void RegisterAggregateAndDistinctRules(RuleSet& built) {
@@ -993,6 +1034,7 @@ void RegisterAggregateAndDistinctRules(RuleSet& built) {
   add("eager_distinct_fact_keys_before_join", Distinct(in), &EagerDistFactKeys);
   add("apply_decorrelate_to_join", Apply(Any("outer"), Any("inner")),
       &ApplyDecorrelateToJoin);
+  add("count_not_null_to_count_star", ai, &CountNotNullToCountStar);
 }
 
 }  // namespace tinylamb::cascades::rule_detail

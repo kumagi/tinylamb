@@ -294,6 +294,7 @@ struct CollectedColumn {
   double avg_width_bytes{0.0};
   uint8_t collation{0};
   bool norms_exact_upper{false};
+  std::optional<stats::ThetaSketch> theta_sketch;
 };
 
 bool SameValue(const Value& left, const Value& right) {
@@ -340,8 +341,10 @@ class ColumnCollector {
             : sizeof(int64_t);
     const bool folded =
         IsCaseInsensitiveVarChar() && !value.IsInterval() && !value.IsJson();
-    hll_.AddHash(folded ? HashFoldedVarChar(value.value.varchar_value)
-                        : HashFullValue(value));
+    const uint64_t h = folded ? HashFoldedVarChar(value.value.varchar_value)
+                              : HashFullValue(value);
+    hll_.AddHash(h);
+    theta_sketch_.ObserveHash(h);
     TrackOrderStep([&](Value* d) { *d = value; },
                    [&]() { return CompareValue(prev_, value) <= 0; });
     Value compacted;
@@ -362,8 +365,10 @@ class ColumnCollector {
     }
     ++non_null_count_;
     total_width_bytes_ += val.size();
-    hll_.AddHash(IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val)
-                                            : HashBytes64(val));
+    const uint64_t h =
+        IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val) : HashBytes64(val);
+    hll_.AddHash(h);
+    theta_sketch_.ObserveHash(h);
     TrackOrderStep(
         [&](Value* d) { AssignVarCharValue(d, val); },
         [&]() {
@@ -400,6 +405,7 @@ class ColumnCollector {
     total_width_bytes_ += other.total_width_bytes_;
     any_truncated_ = any_truncated_ || other.any_truncated_;
     hll_.Merge(other.hll_);
+    theta_sketch_.Merge(other.theta_sketch_);
     if (other.has_first_) {
       ++total_pairs_;
       if (CompareValue(prev_, other.first_) <= 0) {
@@ -445,6 +451,9 @@ class ColumnCollector {
     result.null_count = null_count_;
     result.non_null_count = non_null_count_;
     result.collation = collation_;
+    if (!theta_sketch_.Empty()) {
+      result.theta_sketch = theta_sketch_;
+    }
     result.avg_width_bytes =
         non_null_count_ > 0 ? Dbl(total_width_bytes_) / Dbl(non_null_count_)
                             : 0.0;
@@ -802,6 +811,7 @@ class ColumnCollector {
   std::vector<ValueFrequency> lowest_;
   std::vector<ValueFrequency> highest_;
   HllSketch hll_;
+  stats::ThetaSketch theta_sketch_;
   Value first_;
   Value prev_;
   std::optional<SublimeSketch> sketch_;
@@ -815,7 +825,35 @@ class ColumnCollector {
   bool has_prev_{false};
 };
 
-long double Position(const Value& value, uint8_t collation = 0) {
+size_t CommonPrefixLen(const Value& a, const Value& b, uint8_t collation = 0) {
+  if ((a.type != ValueType::kVarChar && a.type != ValueType::kBytes) ||
+      a.type != b.type) {
+    return 0;
+  }
+  const std::string_view sa = a.value.varchar_value;
+  const std::string_view sb = b.value.varchar_value;
+  const bool ci = a.type == ValueType::kVarChar &&
+                  CollationOf(collation) == Collation::kCaseInsensitive;
+  const size_t lim = std::min(sa.size(), sb.size());
+  size_t i = 0;
+  for (; i < lim; ++i) {
+    unsigned char ca = static_cast<unsigned char>(sa[i]);
+    unsigned char cb = static_cast<unsigned char>(sb[i]);
+    if (ci) {
+      if (ca >= 'A' && ca <= 'Z')
+        ca = static_cast<unsigned char>(ca - 'A' + 'a');
+      if (cb >= 'A' && cb <= 'Z')
+        cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    }
+    if (ca != cb) {
+      break;
+    }
+  }
+  return i;
+}
+
+long double Position(const Value& value, uint8_t collation = 0,
+                     size_t offset = 0) {
   switch (value.type) {
     case ValueType::kInt64:
     case ValueType::kDate:
@@ -832,11 +870,12 @@ long double Position(const Value& value, uint8_t collation = 0) {
     case ValueType::kVarChar:
     case ValueType::kBytes: {
       long double pos = 0;
+      const std::string_view sv = value.value.varchar_value;
       for (size_t i = 0; i < 8; ++i) {
         pos *= 257;
-        if (i < value.value.varchar_value.size()) {
-          unsigned char ch =
-              static_cast<unsigned char>(value.value.varchar_value[i]);
+        const size_t idx = offset + i;
+        if (idx < sv.size()) {
+          unsigned char ch = static_cast<unsigned char>(sv[idx]);
           if (value.type == ValueType::kVarChar &&
               CollationOf(collation) == Collation::kCaseInsensitive &&
               ch >= 'A' && ch <= 'Z') {
@@ -2237,14 +2276,15 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
             CompareUnderCollation(lb.upper, rb.upper, coll) <= 0 ? lb.upper
                                                                  : rb.upper;
         auto frac = [&](const HistogramBucket& b) -> double {
-          const double b_lo = Position(b.lower, collation_);
-          const double b_hi = Position(b.upper, collation_);
+          const size_t lcp = CommonPrefixLen(b.lower, b.upper, collation_);
+          const double b_lo = Position(b.lower, collation_, lcp);
+          const double b_hi = Position(b.upper, collation_, lcp);
           const double span = b_hi - b_lo;
           if (!std::isfinite(span) || span <= 0.0) {
             return 1.0;
           }
-          const double sub =
-              Position(ov_hi, collation_) - Position(ov_lo, collation_);
+          const double sub = Position(ov_hi, collation_, lcp) -
+                             Position(ov_lo, collation_, lcp);
           if (!std::isfinite(sub) || sub <= 0.0) {
             return 1.0 / std::max(1.0, Dbl(b.distinct));
           }
@@ -2272,6 +2312,14 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
         }
       }
       pairs += stats::EstimateFactorJoin(factor_bins);
+      if (theta_sketch_ && other.theta_sketch_) {
+        const double xbound = stats::ThetaSketch::EstimateJoinLowerBound(
+            *theta_sketch_, *other.theta_sketch_, Dbl(non_null_count_),
+            Dbl(other.non_null_count_));
+        if (xbound > 0.0 && pairs > 0.0) {
+          pairs = std::max(pairs, xbound);
+        }
+      }
       return std::clamp(pairs, 0.0, cross) + null_pairs;
     }
   }
@@ -2399,9 +2447,10 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
       result += std::max(0.0, Dbl(b.count) - EstimateEqual(*value));
       break;
     }
-    const long double lo = Position(b.lower, collation_),
-                      hi = Position(b.upper, collation_),
-                      t = Position(*value, collation_);
+    const size_t lcp = CommonPrefixLen(b.lower, b.upper, collation_);
+    const long double lo = Position(b.lower, collation_, lcp),
+                      hi = Position(b.upper, collation_, lcp),
+                      t = Position(*value, collation_, lcp);
     double frac = b.distinct > 1 ? 0.5 : 0.0;
     if (std::isfinite(lo) && std::isfinite(hi) && std::isfinite(t) && hi > lo) {
       const auto raw = Dbl((t - lo) / (hi - lo));
@@ -2796,6 +2845,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target) {
         std::move(c.highest), std::move(c.most_common), c.correlation,
         c.degree_l2_norm, c.degree_linf_norm, c.avg_width_bytes, c.collation,
         c.norms_exact_upper);
+    if (c.theta_sketch) {
+      stats.SetThetaSketch(std::move(*c.theta_sketch));
+    }
     if (is_vector_col[i] && workers[0].scanned_rows > 0) {
       VectorReservoir& res = *workers[0].vector_reservoirs[i];
       if (auto vs_or = VectorColumnStatistics::BuildCentroidsFromSample(
@@ -3663,11 +3715,15 @@ std::vector<ColumnStats> StreamingStatsCollector::FinishStats() const {
   out.reserve(impl_->collectors.size());
   for (size_t i = 0; i < impl_->collectors.size(); ++i) {
     CollectedColumn c = impl_->collectors[i].Finish();
-    out.push_back(ColumnStats::FromRawParts(
+    ColumnStats cs = ColumnStats::FromRawParts(
         impl_->types[i], c.non_null_count, c.null_count, c.distinct_count,
         std::move(c.histogram), std::move(c.lowest), std::move(c.highest),
         std::move(c.most_common), c.correlation, c.degree_l2_norm,
-        c.degree_linf_norm, c.avg_width_bytes, c.collation));
+        c.degree_linf_norm, c.avg_width_bytes, c.collation);
+    if (c.theta_sketch) {
+      cs.SetThetaSketch(std::move(*c.theta_sketch));
+    }
+    out.push_back(std::move(cs));
   }
   return out;
 }

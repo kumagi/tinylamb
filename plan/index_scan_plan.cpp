@@ -267,7 +267,8 @@ void FilterRange::Update(BO op, const Value& v, bool rhs) {
   }
   const bool lt = op == BO::kLessThan || op == BO::kLessThanEquals;
   if (op == BO::kEquals) {
-    min = max = v;
+    TightenMin(v);
+    TightenMax(v);
   } else if (lt || op == BO::kGreaterThan || op == BO::kGreaterThanEquals) {
     (rhs == lt) ? TightenMax(v) : TightenMin(v);
   }

@@ -1619,8 +1619,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           fsp->stats_rows > 0 &&
           fsp->generation == fsp->table->LayoutGeneration();
       auto src = MakeState<ParallelTableScanSource>(
-          graph, fsp->table, ins.schema, fsp->projection,
-          explain_as_parallel ? fsp->peek : vector<IntegerPeekCompare>{},
+          graph, fsp->table, ins.schema, fsp->projection, fsp->peek,
           /*pages_per_morsel=*/8, explain_as_parallel,
           fresh_stats ? optional<size_t>(fsp->stats_rows) : nullopt, ins.label);
       SetStreamSource(out, src, ins.schema);

@@ -110,6 +110,9 @@ namespace plan_detail {
 struct FilterRange {
   std::optional<Value> min, max;
   [[nodiscard]] bool IsEq() const { return min && max && *min == *max; }
+  [[nodiscard]] bool IsContradictory() const {
+    return min && max && *max < *min;
+  }
   void TightenMin(const Value& v) { min = (!min || *min < v) ? v : min; }
   void TightenMax(const Value& v) { max = (!max || v < *max) ? v : max; }
   void Update(BinaryOperation op, const Value& v, bool rhs);

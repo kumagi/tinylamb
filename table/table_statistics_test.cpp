@@ -1998,4 +1998,52 @@ TEST_F(TableStatisticsTest,
   EXPECT_NEAR(stats.EstimateSelectivity(sc, pred), 0.01, 0.002);
 }
 
+TEST_F(TableStatisticsTest,
+       LcpStrippedVarCharInterpolationHandlesSharedPrefix) {
+  const std::vector<HistogramBucket> buckets{HistogramBucket{
+      .lower = Value(std::string("2024-01-01 00:00:00")),
+      .upper = Value(std::string("2024-01-31 00:00:00")),
+      .count = 3100,
+      .distinct = 31,
+  }};
+  const ColumnStats cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 3100, 0, 31, buckets, {}, {}, {}, 1.0);
+
+  // Without LCP stripping, the first 8 bytes "2024-01-" are identical so
+  // EstimateRange would fall back to 0.5 * 3100 = 1550.
+  const double early = cs.EstimateRange(
+      std::nullopt, false, Value(std::string("2024-01-04 00:00:00")), false);
+  const double late = cs.EstimateRange(
+      std::nullopt, false, Value(std::string("2024-01-28 00:00:00")), false);
+
+  EXPECT_GT(early, 0.0);
+  EXPECT_LT(early, 200.0);
+  EXPECT_GT(late, 2000.0);
+  EXPECT_LT(late, 3100.0);
+  EXPECT_LT(early, late);
+}
+
+TEST_F(TableStatisticsTest, ThetaSketchMergeIntersectionAndXBoundLowerBound) {
+  stats::ThetaSketch a1(64), a2(64), b(64);
+  for (uint64_t k = 0; k < 500; ++k) a1.ObserveKey(k);
+  for (uint64_t k = 500; k < 1000; ++k) a2.ObserveKey(k);
+  a1.Merge(a2);
+  // 500..1499 overlaps 500..999 (500 distinct keys in common).
+  for (uint64_t k = 500; k < 1500; ++k) b.ObserveKey(k);
+
+  EXPECT_NEAR(a1.EstimateDistinct(), 1000.0, 250.0);
+  const double inter = stats::ThetaSketch::EstimateIntersectionDistinct(a1, b);
+  EXPECT_GT(inter, 250.0);
+  EXPECT_LT(inter, 750.0);
+  const double lb =
+      stats::ThetaSketch::EstimateJoinLowerBound(a1, b, 2000.0, 2000.0);
+  EXPECT_GT(lb, 500.0);
+
+  // Disjoint domains have 0 intersection.
+  stats::ThetaSketch disjoint(64);
+  for (uint64_t k = 100000; k < 101000; ++k) disjoint.ObserveKey(k);
+  EXPECT_DOUBLE_EQ(
+      stats::ThetaSketch::EstimateIntersectionDistinct(a1, disjoint), 0.0);
+}
+
 }  // namespace tinylamb
