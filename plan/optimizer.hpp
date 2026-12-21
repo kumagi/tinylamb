@@ -30,6 +30,8 @@ struct OptimizerOptions {
   cascades::AccessMethod access_method{cascades::AccessMethod::kAny};
   bool dump_memo{false};
   size_t search_step_budget{0};  // 0 = unlimited (still bounded by cap)
+  size_t max_memo_groups{0};     // 0 = unlimited (bounded by step/deadline)
+  size_t max_memo_exprs{0};      // 0 = unlimited (bounded by expression_cap)
   size_t operator_memory_budget_bytes{0};
   bool allow_snapshot_proof_scans{true};
   // Oracle-CE hook (Phase 1B): inject true cardinalities by relation set for

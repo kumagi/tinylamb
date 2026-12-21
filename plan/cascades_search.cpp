@@ -531,7 +531,11 @@ void Memo::InvalidateLogicalPropertyDependents(GroupId g) {
 }
 
 void Memo::EnsureLogicalProperties(GroupId root) {
-  if (root >= groups_.size() || !groups_[root].logical_properties_stale) {
+  if (root >= groups_.size()) {
+    return;
+  }
+  root = FindGroupCompress(root);
+  if (!groups_[root].logical_properties_stale) {
     return;
   }
   std::unordered_map<GroupId, uint8_t> state;
@@ -575,6 +579,7 @@ void Memo::DeriveLogicalProperties(GroupId group) {
   if (group >= groups_.size()) {
     return;
   }
+  group = FindGroupCompress(group);
   Group& grp = groups_[group];
   LogicalProperties& props = grp.logical_properties;
   const auto& prev_cnt = grp.logical_properties_expression_count;
@@ -1911,6 +1916,7 @@ void SearchEngine::Explore(GroupId root) {
     std::reverse(seed.begin() + static_cast<std::ptrdiff_t>(base), seed.end());
   }
   (void)memo_.DrainTouchedGroups();
+  (void)memo_.DrainInvalidatedGroups();
   rule_stats_ = ::tinylamb::platform::GetEnv("TINYLAMB_RULE_STATS") != nullptr;
   rule_attempt_counts_.clear();
   rule_attempt_nanos_.clear();
@@ -1946,12 +1952,23 @@ void SearchEngine::Explore(GroupId root) {
       dirty_children_.erase(it);
     }
     ExploreGroup(g, enqueue, dirty.empty() ? nullptr : &dirty);
+    for (GroupId inv : memo_.DrainInvalidatedGroups()) {
+      const std::string pfx = IntegerToString(inv) + '/';
+      std::erase_if(best_,
+                    [&](const auto& kv) { return kv.first.starts_with(pfx); });
+      if (inv < group_card_.size()) {
+        group_card_[inv].reset();
+      }
+      next_expression_[memo_.FindGroup(inv)] = 0;
+    }
     for (GroupId t : memo_.DrainTouchedGroups()) {
-      enqueue(t);
-      for (GroupId p : memo_.Get(t).logical_property_dependents) {
-        if (next_expression_[p] != 0) {
-          dirty_children_[p].insert(t);
-          enqueue(p);
+      const GroupId ct = memo_.FindGroup(t);
+      enqueue(ct);
+      for (GroupId p : memo_.Get(ct).logical_property_dependents) {
+        const GroupId cp = memo_.FindGroup(p);
+        if (next_expression_[cp] != 0) {
+          dirty_children_[cp].insert(ct);
+          enqueue(cp);
         }
       }
     }
@@ -2064,6 +2081,9 @@ std::string SearchEngine::TruncationReason() const {
   }
   if (memo_.Degraded()) {
     add("memo_degraded");
+  }
+  if (memo_.LimitReached()) {
+    add("memo_limit_reached");
   }
   if (memo_.JoinEnumerationDegraded()) {
     add("join_enum_degraded");
@@ -2648,8 +2668,11 @@ size_t PickCanonicalExprIndex(const Memo& memo, GroupId g, const Group& mg,
 
 std::optional<GroupCardinality> SearchEngine::LookupCachedGroupCardinality(
     GroupId group) const {
-  if (group_card_revision_ != memo_.Revision() || group >= memo_.GroupCount() ||
-      group >= group_card_.size() || !group_card_[group].has_value()) {
+  if (group_card_revision_ != memo_.Revision() || group >= memo_.GroupCount()) {
+    return std::nullopt;
+  }
+  group = memo_.FindGroup(group);
+  if (group >= group_card_.size() || !group_card_[group].has_value()) {
     return std::nullopt;
   }
   if (group_card_[group]->filter_version != memo_.Get(group).filter_version) {
@@ -2662,6 +2685,7 @@ void SearchEngine::StoreGroupCardinality(GroupId group, GroupCardinality card) {
   if (group >= memo_.GroupCount()) {
     return;
   }
+  group = memo_.FindGroup(group);
   if (group_card_revision_ != memo_.Revision()) {
     group_card_.clear();
     group_card_revision_ = memo_.Revision();
@@ -2697,6 +2721,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
   RuleContext& ctx = context;
   const double ub = upper_bound;
   constexpr double kInf = std::numeric_limits<double>::infinity();
+  g = memo_.FindGroup(g);
   const std::string key = IntegerToString(g) + '/' + props.Key();
   if (const auto it = best_.find(key); it != best_.end()) {
     const MemoizedBest& en = it->second;
@@ -3109,8 +3134,7 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
       }
       best->plan->SetExplainInfo(std::move(info));
       if (budget_exhausted_ || explore_limit_reached_ ||
-          optimize_limit_reached_ || memo_.Degraded() ||
-          memo_.JoinEnumerationDegraded()) {
+          optimize_limit_reached_ || memo_.SearchIncomplete()) {
         best->plan->MarkSearchIncomplete();
       }
     }

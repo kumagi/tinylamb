@@ -4586,6 +4586,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
   cascades::Memo memo;
+  memo.SetGroupCap(opts.max_memo_groups);
+  memo.SetTotalExpressionCap(opts.max_memo_exprs);
   memo.SetTableSchemas(schemas);
   const auto collect_or_envelopes = [&](const Exprs& list,
                                         const StrSet* allowed_rels) {

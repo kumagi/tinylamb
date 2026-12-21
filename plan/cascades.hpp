@@ -245,8 +245,6 @@ struct Group {
   std::optional<size_t> logical_properties_expression_count{};
   bool logical_properties_stale{true};
   std::vector<GroupId> logical_property_dependents{};
-  std::unordered_map<uint64_t, size_t> expr_bucket_head{};
-  std::vector<size_t> expr_bucket_next{};
 
   [[nodiscard]] bool HasBaseCardinality() const noexcept {
     return !sample_barrier && !branch_local &&
@@ -300,6 +298,14 @@ class Memo {
   // absent.
   [[nodiscard]] GroupId FindGroup(
       const std::vector<std::string>& relations) const;
+  // Union-Find representative lookup (follows MergeGroups redirects).
+  [[nodiscard]] GroupId FindGroup(GroupId group) const noexcept;
+  // Merges `drop` into `keep` using Union-Find with path compression, removing
+  // self-loops, running cascading congruence closure over parent use-lists,
+  // meeting LogicalProperties, and marking affected groups invalidated for
+  // SearchEngine::best_ / group_card_ cleanup. Returns the surviving root.
+  GroupId MergeGroups(GroupId keep, GroupId drop);
+  [[nodiscard]] bool IsMergedAway(GroupId group) const noexcept;
   bool RegisterAuxRelation(const std::string& name);
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
@@ -379,6 +385,20 @@ class Memo {
       const std::vector<std::string>& relations) const;
 
   std::vector<GroupId> DrainTouchedGroups();
+  std::vector<GroupId> DrainInvalidatedGroups();
+  void SetGroupCap(size_t cap) noexcept { max_memo_groups_ = cap; }
+  [[nodiscard]] size_t GroupCap() const noexcept { return max_memo_groups_; }
+  void SetTotalExpressionCap(size_t cap) noexcept { max_memo_exprs_ = cap; }
+  [[nodiscard]] size_t TotalExpressionCap() const noexcept {
+    return max_memo_exprs_;
+  }
+  [[nodiscard]] size_t TotalExpressionCount() const noexcept {
+    return total_expressions_;
+  }
+  [[nodiscard]] bool LimitReached() const noexcept { return limit_reached_; }
+  [[nodiscard]] bool SearchIncomplete() const noexcept {
+    return degraded_ || join_enumeration_degraded_ || limit_reached_;
+  }
   [[nodiscard]] bool Degraded() const { return degraded_; }
   void MarkJoinEnumerationDegraded() { join_enumeration_degraded_ = true; }
   [[nodiscard]] bool JoinEnumerationDegraded() const {
@@ -464,8 +484,32 @@ class Memo {
   void EnsureLogicalProperties(GroupId group);
 
  private:
+  struct ExprKey {
+    uint64_t hash{0};
+    std::string key{};
+    bool operator==(const ExprKey& o) const noexcept {
+      return hash == o.hash && key == o.key;
+    }
+  };
+  struct ExprKeyHash {
+    uint64_t operator()(const ExprKey& k) const noexcept { return k.hash; }
+  };
+
   void RefreshLogicalProperties();
   void InvalidateLogicalPropertyDependents(GroupId group);
+  GroupId FindGroupCompress(GroupId group) noexcept;
+  void EnsureGroupSlot(GroupId id);
+  [[nodiscard]] bool CheckMemoLimits(bool adding_group);
+  [[nodiscard]] std::string CanonicalExprFingerprint(
+      const LogicalExpression& expr) const;
+  [[nodiscard]] ExprKey MakeGroupExprKey(GroupId group,
+                                         std::string_view fp) const;
+  [[nodiscard]] ExprKey MakeCongruenceKey(const Group& group,
+                                          std::string_view fp) const;
+  void RecordUse(GroupId parent, const std::vector<GroupId>& children);
+  void RewriteGroupExpressionsForMerge(
+      GroupId raw_parent,
+      std::vector<std::pair<GroupId, GroupId>>* pending_merges);
   plan_ir::TableOccId EnsureTableOccurrence(const std::string& rel);
   void RegisterKnownSchemaColumns();
   [[nodiscard]] bool ValidateSubsetSchemaCompatible(
@@ -474,6 +518,10 @@ class Memo {
       const std::vector<std::string>& relations);
 
   std::deque<Group> groups_;
+  std::vector<GroupId> group_parent_;
+  std::vector<std::vector<GroupId>> use_list_;
+  FlatHashMap<ExprKey, std::pair<GroupId, size_t>, ExprKeyHash> expr_table_;
+  FlatHashMap<ExprKey, GroupId, ExprKeyHash> global_congruence_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;
@@ -485,6 +533,7 @@ class Memo {
   std::vector<uint8_t> conjunct_root_only_;
   std::vector<ConflictRule> conflict_rules_;
   std::vector<GroupId> touched_groups_;
+  std::vector<GroupId> invalidated_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
   std::unordered_map<std::string, std::vector<std::vector<std::string>>>
       table_unique_keys_;
@@ -493,8 +542,13 @@ class Memo {
   std::unordered_map<std::string, double> relation_rows_;
   std::vector<uint8_t> join_enumerated_;
   const size_t expression_cap_;
+  size_t max_memo_groups_{0};
+  size_t max_memo_exprs_{0};
+  size_t total_expressions_{0};
+  size_t memo_ops_{0};
   size_t revision_{0};
   bool degraded_{false};
+  bool limit_reached_{false};
   bool join_enumeration_degraded_{false};
 };
 

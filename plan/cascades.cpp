@@ -128,19 +128,20 @@ bool ChildrenPartitionGroup(const Group& l, const Group& r, const Group& tgt) {
   return RelsDisjoint(l.relations, r.relations) &&
          UnionRels(l.relations, r.relations) == tgt.relations;
 }
-uint64_t ExprPrefixHash(const LE& e) {
-  uint64_t h = 14695981039346656037ULL;
-  auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
-  mix(static_cast<uint64_t>(e.operation));
-  mix(e.table.size());
-  for (unsigned char c : e.table) {
-    mix(c);
+bool MemoDeadlineExpired() {
+  const std::atomic<bool>* const cancel = ThreadStatementCancelFlag();
+  if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+    return true;
   }
-  mix(e.children.size());
-  for (GroupId c : e.children) {
-    mix(c);
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  if (deadline_ns <= 0) {
+    return false;
   }
-  return h;
+  const int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  return now_ns >= deadline_ns;
 }
 
 template <typename T>
@@ -849,7 +850,9 @@ IdBuf& IdBuf::E(const Expr& e) {
       return (Str(ColOf(e).schema) << ':').Str(ColOf(e).name);
     case TT::kConstantValue:
       if (const auto* slot = dynamic_cast<const ParameterSlot*>(e.get())) {
-        return *this << "param:" << slot->Index() << ';';
+        return *this << "param:" << slot->Index() << ':'
+                     << static_cast<int>(slot->ExpectedType()) << ':'
+                     << slot->UsesPreparedValues() << ';';
       }
       return Val(ValOf(e));
     case TT::kBinaryExp: {
@@ -1192,34 +1195,39 @@ std::string ExpressionIdentity(const Expr& e) {
 std::string LogicalExpression::Fingerprint() const {
   IdBuf out;
   out.Reserve(128);
-  out << LogicalOperatorName(operation) << ':' << table;
+  (out << LogicalOperatorName(operation) << ':').Str(table);
   for (GroupId c : children) {
     out << ':' << c;
   }
   if (OneOf(operation, LO::kOuterJoin, LO::kUnnest)) {
     out << "#j:" << OuterJoinTypeName(join_type);
-  } else if (OneOf(operation, LO::kJoin, LO::kAntiJoin, LO::kApply) &&
-             join_type != 0) {
+  } else if (join_type != 0) {
     out << "#j:" << static_cast<unsigned>(join_type);
   }
   if (predicate && *predicate) {
     (out << "#p:").E(*predicate);
   }
   for (const NE& item : target_list) {
-    out << "#t:" << item.name << '=';
+    (out << "#t:").Str(item.name) << '=';
     if (item.expression) {
       out.E(item.expression);
+    } else {
+      out << "<null>";
     }
   }
-  if (OneOf(operation, LO::kSort, LO::kTopN)) {
-    out << "#s:";
-    for (size_t i = 0; i < target_list.size(); ++i) {
+  if (OneOf(operation, LO::kSort, LO::kTopN) || !sort_ascending.empty() ||
+      !sort_nulls_first.empty()) {
+    const size_t nsort = std::max(
+        {target_list.size(), sort_ascending.size(), sort_nulls_first.size()});
+    out << "#s:" << sort_ascending.size() << ',' << sort_nulls_first.size()
+        << ':';
+    for (size_t i = 0; i < nsort; ++i) {
       const auto nf = NullsAt(sort_nulls_first, i);
       out << (i < sort_ascending.size() && sort_ascending[i] ? 'a' : 'd')
           << (nf ? (*nf ? 'f' : 'l') : 'd');
     }
   }
-  if (OneOf(operation, LO::kLimit, LO::kTopN)) {
+  if (OneOf(operation, LO::kLimit, LO::kTopN) || with_ties) {
     out << "#l:" << limit_offset << ',' << limit_count;
     if (prior_limit_offset != 0) {
       out << ",prior=" << prior_limit_offset;
@@ -1237,7 +1245,7 @@ std::string LogicalExpression::Fingerprint() const {
     }
   };
   if (operation == LO::kDerivedPlan) {
-    out << "#derived:" << table << ':';
+    (out << "#derived:").Str(table) << ':';
     if (derived_plan) {
       std::ostringstream dump;
       derived_plan->Dump(dump, 0);
@@ -1256,53 +1264,60 @@ std::string LogicalExpression::Fingerprint() const {
     }
   }
   if (output_schema.ColumnCount() > 0) {
-    out << "#sc:";
+    out << "#sc:" << output_schema.ColumnCount() << ':';
     for (size_t i = 0; i < output_schema.ColumnCount(); ++i) {
       const auto& col = output_schema.GetColumn(i);
-      out << col.Name().ToString() << ':' << static_cast<int>(col.Type()) << ':'
+      out.Str(col.Name().ToString())
+          << ':' << static_cast<int>(col.Type()) << ':'
           << static_cast<int>(col.GetConstraint().ctype) << ':'
-          << (col.IsNotNull() ? 1 : 0) << ':' << (col.IsUnsigned() ? 1 : 0)
-          << ':' << static_cast<int>(col.GetCollation()) << ':'
-          << static_cast<int>(col.IntegerBits()) << ';';
+          << col.IsNotNull() << ':' << col.IsUnsigned() << ':'
+          << static_cast<int>(col.GetCollation()) << ':'
+          << static_cast<int>(col.IntegerBits()) << ':'
+          << static_cast<int>(col.NumericPrecision()) << ':'
+          << static_cast<int>(col.NumericScale()) << ':' << col.IsVector()
+          << ':' << col.VectorDimension() << ':' << col.MaxLength() << ':'
+          << col.IsBool() << ':'
+          << static_cast<int>(col.GetDeclaredNumericKind()) << ';';
     }
   }
   if (!correlated_columns.empty()) {
-    out << "#corr:";
+    out << "#corr:" << correlated_columns.size() << ':';
     for (const Col& c : correlated_columns) {
-      out << c.ToString() << ';';
+      out.Str(c.ToString()) << ';';
     }
   }
   const auto evec = [&](std::string_view tag, const std::vector<Expr>& v) {
-    out << tag;
+    out << tag << v.size() << ':';
     for (const Expr& e : v) {
       if (e) {
         out.E(e);
+      } else {
+        out << "<null>";
       }
       out << ';';
     }
   };
-  if (!partition_by.empty() &&
-      (operation != LO::kAggregation || grouping_sets.empty())) {
+  if (!partition_by.empty()) {
     evec("#pb:", partition_by);
   }
   if (!grouping_sets.empty()) {
     evec("#gs:", grouping_sets);
   }
-  if (operation == LO::kWindow && ranking_limit.has_value()) {
+  if (ranking_limit.has_value()) {
     out << "#rl:" << *ranking_limit;
   }
   if (!unnest_alias.empty()) {
-    out << "#u:" << unnest_alias;
+    (out << "#u:").Str(unnest_alias);
   }
   if (!offset_alias.empty()) {
-    out << "#uo:" << offset_alias;
+    (out << "#uo:").Str(offset_alias);
   }
   if (!cte_name.empty()) {
-    out << "#cte:" << cte_name << ':' << depth_limit;
+    ((out << "#cte:").Str(cte_name) << ':') << depth_limit;
   }
   if (depth_spec) {
-    out << "#ds:" << depth_spec->column << ':' << depth_spec->lower << ':'
-        << depth_spec->upper;
+    (out << "#ds:").Str(depth_spec->column)
+        << ':' << depth_spec->lower << ':' << depth_spec->upper;
   }
   if (operation == LO::kRecursiveCte) {
     stmt("#rcte:");
@@ -1319,12 +1334,14 @@ std::string LogicalExpression::Fingerprint() const {
     if (sample_seed && *sample_seed) {
       out.E(*sample_seed);
     }
-    out << ':' << sample_with_weight << ':' << sample_weight_alias
+    (out << ':' << sample_with_weight << ':').Str(sample_weight_alias)
         << ":pn=" << partition_by.size();
     for (const Expr& p : partition_by) {
       out << ":p=";
       if (p) {
         out.E(p);
+      } else {
+        out << "<null>";
       }
       out << ';';
     }
@@ -1503,18 +1520,33 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
   }
   const plan_ir::RelBitSet build_bits = RelBits(norm);
   for (Group& g : groups_) {
-    if (!g.tag.empty() || !g.rel_bits.IsSubsetOf(build_bits)) {
+    if (!g.tag.empty() || IsMergedAway(g.id) ||
+        !g.rel_bits.IsSubsetOf(build_bits)) {
       continue;
     }
     bool changed = false;
     if (g.relations.size() == 1) {
       if (const Expr ref = ScanFilterFor(g); !SameExpr(g.filter, ref)) {
+        for (const LE& e : g.expressions) {
+          const ExprKey old_ck =
+              MakeCongruenceKey(g, CanonicalExprFingerprint(e));
+          if (auto cit = global_congruence_.find(old_ck);
+              cit != global_congruence_.end() &&
+              FindGroup(cit->second) == g.id) {
+            global_congruence_.erase(cit);
+          }
+        }
         g.filter = ref;
         ++g.filter_version;
+        for (const LE& e : g.expressions) {
+          global_congruence_.try_emplace(
+              MakeCongruenceKey(g, CanonicalExprFingerprint(e)), g.id);
+        }
         changed = true;
       }
     } else if (g.relations.size() > 1) {
-      for (LE& e : g.expressions.expressions_) {
+      for (size_t ei = 0; ei < g.expressions.expressions_.size(); ++ei) {
+        LE& e = g.expressions.expressions_[ei];
         if (e.operation != LO::kJoin || e.join_type != 0 ||
             e.children.size() != 2) {
           continue;
@@ -1522,7 +1554,19 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
         const Expr ref =
             JoinConditionFor(Get(e.children[0]), Get(e.children[1]));
         if (!SameExpr(e.predicate.value_or(Expr{}), ref)) {
+          const std::string old_fp = CanonicalExprFingerprint(e);
+          expr_table_.erase(MakeGroupExprKey(g.id, old_fp));
+          const ExprKey old_ck = MakeCongruenceKey(g, old_fp);
+          if (auto cit = global_congruence_.find(old_ck);
+              cit != global_congruence_.end() &&
+              FindGroup(cit->second) == g.id) {
+            global_congruence_.erase(cit);
+          }
           e.predicate = ref ? OptExpr(ref) : std::nullopt;
+          const std::string new_fp = CanonicalExprFingerprint(e);
+          expr_table_.try_emplace(MakeGroupExprKey(g.id, new_fp),
+                                  std::pair<GroupId, size_t>{g.id, ei});
+          global_congruence_.try_emplace(MakeCongruenceKey(g, new_fp), g.id);
           changed = true;
         }
       }
@@ -1635,8 +1679,21 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
   const Expr next = CanonicalizeConjuncts(
       tgt.filter ? BinaryExpressionExp(tgt.filter, BO::kAnd, pred) : pred);
   if (!SameExpr(tgt.filter, next)) {
+    const GroupId cg = FindGroupCompress(group);
+    for (const LE& e : tgt.expressions) {
+      const ExprKey old_ck =
+          MakeCongruenceKey(tgt, CanonicalExprFingerprint(e));
+      if (auto cit = global_congruence_.find(old_ck);
+          cit != global_congruence_.end() && FindGroup(cit->second) == cg) {
+        global_congruence_.erase(cit);
+      }
+    }
     tgt.filter = next;
     ++tgt.filter_version;
+    for (const LE& e : tgt.expressions) {
+      global_congruence_.try_emplace(
+          MakeCongruenceKey(tgt, CanonicalExprFingerprint(e)), cg);
+    }
     tgt.logical_properties_expression_count.reset();
     tgt.logical_properties_stale = true;
     ++revision_;
@@ -1769,13 +1826,323 @@ std::vector<GroupId> Memo::DrainTouchedGroups() {
   std::swap(out, touched_groups_);
   return out;
 }
+std::vector<GroupId> Memo::DrainInvalidatedGroups() {
+  std::vector<GroupId> out;
+  std::swap(out, invalidated_groups_);
+  return out;
+}
+GroupId Memo::FindGroup(GroupId g) const noexcept {
+  if (g >= group_parent_.size()) {
+    return g;
+  }
+  while (g < group_parent_.size() && group_parent_[g] != g) {
+    g = group_parent_[g];
+  }
+  return g;
+}
+GroupId Memo::FindGroupCompress(GroupId g) noexcept {
+  if (g >= group_parent_.size()) {
+    return g;
+  }
+  GroupId root = g;
+  while (group_parent_[root] != root) {
+    root = group_parent_[root];
+  }
+  while (group_parent_[g] != root) {
+    const GroupId next = group_parent_[g];
+    group_parent_[g] = root;
+    g = next;
+  }
+  return root;
+}
+bool Memo::IsMergedAway(GroupId g) const noexcept {
+  return g < group_parent_.size() && FindGroup(g) != g;
+}
+void Memo::EnsureGroupSlot(GroupId id) {
+  while (group_parent_.size() <= id) {
+    const GroupId next = group_parent_.size();
+    group_parent_.push_back(next);
+  }
+  if (use_list_.size() <= id) {
+    use_list_.resize(id + 1);
+  }
+}
+bool Memo::CheckMemoLimits(bool adding_group) {
+  if (adding_group && max_memo_groups_ > 0 &&
+      groups_.size() >= max_memo_groups_) {
+    if (!limit_reached_) {
+      LOG(WARN) << "Cascades memo reached max_memo_groups (" << max_memo_groups_
+                << ")";
+    }
+    limit_reached_ = true;
+    degraded_ = true;
+    return false;
+  }
+  if (!adding_group && max_memo_exprs_ > 0 &&
+      total_expressions_ >= max_memo_exprs_) {
+    if (!limit_reached_) {
+      LOG(WARN) << "Cascades memo reached max_memo_exprs (" << max_memo_exprs_
+                << ")";
+    }
+    limit_reached_ = true;
+    degraded_ = true;
+    return false;
+  }
+  if ((++memo_ops_ & 63U) == 0 && MemoDeadlineExpired()) {
+    limit_reached_ = true;
+    degraded_ = true;
+    return false;
+  }
+  return true;
+}
+std::string Memo::CanonicalExprFingerprint(const LE& expr) const {
+  return expr.Fingerprint();
+}
+Memo::ExprKey Memo::MakeGroupExprKey(GroupId group, std::string_view fp) const {
+  std::string k;
+  k.reserve(24 + fp.size());
+  AppendInteger(k, group);
+  k.push_back('/');
+  k.append(fp);
+  return ExprKey{.hash = Fnv1a64(k), .key = std::move(k)};
+}
+Memo::ExprKey Memo::MakeCongruenceKey(const Group& group,
+                                      std::string_view fp) const {
+  std::string k;
+  k.reserve(64 + fp.size() + group.tag.size());
+  AppendLen(k, group.tag);
+  k.push_back('|');
+  AppendLen(k, GroupKey(group.relations));
+  k.push_back('|');
+  AppendLen(k, group.filter ? ExpressionIdentity(group.filter) : std::string());
+  k.push_back(group.sample_barrier ? '1' : '0');
+  k.push_back(group.branch_local ? '1' : '0');
+  k.push_back('|');
+  k.append(fp);
+  return ExprKey{.hash = Fnv1a64(k), .key = std::move(k)};
+}
+void Memo::RecordUse(GroupId parent, const std::vector<GroupId>& children) {
+  for (GroupId c : children) {
+    if (c >= groups_.size() || c == parent) {
+      continue;
+    }
+    EnsureGroupSlot(c);
+    if (!Has(use_list_[c], parent)) {
+      use_list_[c].push_back(parent);
+    }
+    if (!Has(groups_[c].logical_property_dependents, parent)) {
+      groups_[c].logical_property_dependents.push_back(parent);
+    }
+  }
+}
+void Memo::RewriteGroupExpressionsForMerge(
+    GroupId raw_parent, std::vector<std::pair<GroupId, GroupId>>* pending) {
+  const GroupId p = FindGroupCompress(raw_parent);
+  if (p >= groups_.size()) {
+    return;
+  }
+  Group& pg = groups_[p];
+  std::vector<LE> old_exprs;
+  old_exprs.swap(pg.expressions.expressions_);
+  // Erase stale expr_table_ entries for `p` before reinserting canonicalized
+  // forms.
+  for (const LE& oe : old_exprs) {
+    const std::string ofp = oe.Fingerprint();
+    expr_table_.erase(MakeGroupExprKey(p, ofp));
+    const ExprKey ck = MakeCongruenceKey(pg, ofp);
+    if (auto it = global_congruence_.find(ck);
+        it != global_congruence_.end() && FindGroup(it->second) == p) {
+      global_congruence_.erase(it);
+    }
+  }
+  bool changed = false;
+  for (LE& e : old_exprs) {
+    bool self_loop = false;
+    for (GroupId& ch : e.children) {
+      const GroupId canon = FindGroupCompress(ch);
+      if (canon != ch) {
+        changed = true;
+        ch = canon;
+      }
+      if (canon == p) {
+        self_loop = true;
+      }
+    }
+    if (self_loop) {
+      changed = true;
+      if (total_expressions_ > 0) {
+        --total_expressions_;
+      }
+      continue;
+    }
+    const std::string fp = CanonicalExprFingerprint(e);
+    const ExprKey ek = MakeGroupExprKey(p, fp);
+    if (expr_table_.contains(ek)) {
+      changed = true;
+      if (total_expressions_ > 0) {
+        --total_expressions_;
+      }
+      continue;
+    }
+    const size_t idx = pg.expressions.size();
+    expr_table_.emplace(ek, std::pair<GroupId, size_t>{p, idx});
+    RecordUse(p, e.children);
+    const ExprKey ck = MakeCongruenceKey(pg, fp);
+    auto [cit, ins] = global_congruence_.emplace(ck, p);
+    if (!ins) {
+      const GroupId other = FindGroupCompress(cit->second);
+      cit->second = other;
+      if (other != p && other < groups_.size()) {
+        pending->emplace_back(other, p);
+      }
+    }
+    pg.expressions.PushBack(std::move(e));
+  }
+  if (changed) {
+    pg.logical_properties_expression_count.reset();
+    pg.logical_properties_stale = true;
+    ++revision_;
+    touched_groups_.push_back(p);
+    invalidated_groups_.push_back(p);
+    InvalidateLogicalPropertyDependents(p);
+  }
+}
+GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
+  if (raw_keep >= groups_.size() || raw_drop >= groups_.size()) {
+    return raw_keep < groups_.size() ? FindGroupCompress(raw_keep)
+                                     : kInvalidGroup;
+  }
+  std::vector<std::pair<GroupId, GroupId>> pending{{raw_keep, raw_drop}};
+  const GroupId first_keep = FindGroupCompress(raw_keep);
+  while (!pending.empty()) {
+    auto [rk, rd] = pending.back();
+    pending.pop_back();
+    GroupId keep = FindGroupCompress(rk);
+    GroupId drop = FindGroupCompress(rd);
+    if (keep == drop || keep >= groups_.size() || drop >= groups_.size()) {
+      continue;
+    }
+    EnsureGroupSlot(keep);
+    EnsureGroupSlot(drop);
+    group_parent_[drop] = keep;
+    Group& kg = groups_[keep];
+    Group& dg = groups_[drop];
+    // Preserve conservative flags if merged groups carried them.
+    kg.sample_barrier |= dg.sample_barrier;
+    kg.branch_local |= dg.branch_local;
+    // Meet proven LogicalProperties monotonically.
+    auto& kp = kg.logical_properties;
+    const auto& dp = dg.logical_properties;
+    kp.max_1_row |= dp.max_1_row;
+    kp.min_1_row |= dp.min_1_row;
+    kp.is_empty |= dp.is_empty;
+    kp.not_null_columns.insert(dp.not_null_columns.begin(),
+                               dp.not_null_columns.end());
+    kp.not_null_column_ids.insert(dp.not_null_column_ids.begin(),
+                                  dp.not_null_column_ids.end());
+    kp.constant_columns.insert(dp.constant_columns.begin(),
+                               dp.constant_columns.end());
+    kp.constant_column_ids.insert(dp.constant_column_ids.begin(),
+                                  dp.constant_column_ids.end());
+    for (const auto& [ck, cv] : dp.constant_value_keys) {
+      kp.constant_value_keys.try_emplace(ck, cv);
+    }
+    for (const auto& k : dp.candidate_keys) {
+      if (!Has(kp.candidate_keys, k)) {
+        kp.candidate_keys.push_back(k);
+      }
+    }
+    for (const auto& k : dp.nullable_candidate_keys) {
+      if (!Has(kp.nullable_candidate_keys, k)) {
+        kp.nullable_candidate_keys.push_back(k);
+      }
+    }
+    for (const auto& fd : dp.functional_dependencies) {
+      if (!Has(kp.functional_dependencies, fd)) {
+        kp.functional_dependencies.push_back(fd);
+      }
+    }
+    // Move drop's expressions into keep, canonicalizing children and removing
+    // self-loops (`child == keep`).
+    std::vector<LE> moved;
+    moved.swap(dg.expressions.expressions_);
+    for (LE& oe : moved) {
+      const std::string ofp = oe.Fingerprint();
+      expr_table_.erase(MakeGroupExprKey(drop, ofp));
+      const ExprKey ock = MakeCongruenceKey(dg, ofp);
+      if (auto it = global_congruence_.find(ock);
+          it != global_congruence_.end() &&
+          (FindGroup(it->second) == drop || FindGroup(it->second) == keep)) {
+        it->second = keep;
+      }
+      bool self_loop = false;
+      for (GroupId& ch : oe.children) {
+        ch = FindGroupCompress(ch);
+        if (ch == keep) {
+          self_loop = true;
+        }
+      }
+      if (self_loop) {
+        if (total_expressions_ > 0) {
+          --total_expressions_;
+        }
+        continue;
+      }
+      const std::string fp = CanonicalExprFingerprint(oe);
+      const ExprKey ek = MakeGroupExprKey(keep, fp);
+      if (expr_table_.contains(ek)) {
+        if (total_expressions_ > 0) {
+          --total_expressions_;
+        }
+        continue;
+      }
+      const size_t new_idx = kg.expressions.size();
+      expr_table_.emplace(ek, std::pair<GroupId, size_t>{keep, new_idx});
+      RecordUse(keep, oe.children);
+      const ExprKey ck = MakeCongruenceKey(kg, fp);
+      auto [cit, ins] = global_congruence_.emplace(ck, keep);
+      if (!ins) {
+        cit->second = keep;
+      }
+      kg.expressions.PushBack(std::move(oe));
+    }
+    // Transfer logical property dependents and clear self-reference.
+    for (GroupId dep : dg.logical_property_dependents) {
+      const GroupId cd = FindGroupCompress(dep);
+      if (cd != keep && !Has(kg.logical_property_dependents, cd)) {
+        kg.logical_property_dependents.push_back(cd);
+      }
+    }
+    dg.logical_property_dependents.clear();
+    // Rewrite parent groups referencing `drop` (or `keep` itself if `keep`
+    // referenced `drop`) and collect cascading congruence merges.
+    std::vector<GroupId> parents;
+    parents.swap(use_list_[drop]);
+    for (GroupId raw_p : parents) {
+      const GroupId cp = FindGroupCompress(raw_p);
+      if (cp != keep && !Has(use_list_[keep], cp)) {
+        use_list_[keep].push_back(cp);
+      }
+      RewriteGroupExpressionsForMerge(cp, &pending);
+    }
+    kg.logical_properties_expression_count.reset();
+    kg.logical_properties_stale = true;
+    ++revision_;
+    touched_groups_.push_back(keep);
+    invalidated_groups_.push_back(drop);
+    invalidated_groups_.push_back(keep);
+    InvalidateLogicalPropertyDependents(keep);
+    DeriveLogicalProperties(keep);
+  }
+  return FindGroupCompress(first_keep);
+}
 GroupId Memo::FindGroup(const StrVec& relations) const {
   const StrVec rels = NormalizeRels(relations);
   if (rels.empty()) {
     return kInvalidGroup;
   }
   const auto it = groups_by_key_.find(GroupKey(rels));
-  return it != groups_by_key_.end() ? it->second : kInvalidGroup;
+  return it != groups_by_key_.end() ? FindGroup(it->second) : kInvalidGroup;
 }
 StatusOr<GroupId> Memo::TryEnsureGroup(
     StrVec relations) {  // NOLINT(misc-no-recursion)
@@ -1785,11 +2152,16 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
   }
   const std::string key = GroupKey(rels);
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
-    return it->second;
+    return FindGroupCompress(it->second);
+  }
+  if (!CheckMemoLimits(/*adding_group=*/true)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "memo group limit or deadline exceeded");
   }
   ASSIGN_OR_RETURN(plan_ir::RelBitSet, bits, TryRelBits(rels));
   const uint64_t compat_mask = ToCompatMask64(bits);
   const GroupId id = groups_.size();
+  EnsureGroupSlot(id);
   groups_by_key_.emplace(key, id);
   groups_.push_back(Group{.id = id,
                           .relations = rels,
@@ -1800,14 +2172,14 @@ StatusOr<GroupId> Memo::TryEnsureGroup(
     RETURN_IF_FAIL(
         TryAddExpression(id, LE{.operation = LO::kScan, .table = rels.front()})
             .GetStatus());
-    return id;
+    return FindGroupCompress(id);
   }
   auto [l, r] =
       ChooseSplit(*this, rels, rels.size() > kMaxJoinEnumerationRelations);
   ASSIGN_OR_RETURN(GroupId, lg, TryEnsureGroup(std::move(l)));
   ASSIGN_OR_RETURN(GroupId, rg_, TryEnsureGroup(std::move(r)));
   RETURN_IF_FAIL(TryAddExpression(id, NewJoin(lg, rg_)).GetStatus());
-  return id;
+  return FindGroupCompress(id);
 }
 GroupId Memo::EnsureGroup(StrVec relations) {
   auto res = TryEnsureGroup(std::move(relations));
@@ -1830,15 +2202,20 @@ bool Memo::RegisterAuxRelation(const std::string& name) {
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
                                  std::string_view tag) {
   const StrVec norm = NormalizeRels(relations);
-  std::string key(tag);
+  std::string key;
+  AppendLen(key, tag);
   key.push_back('|');
   key.append(GroupKey(norm));
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
-    return it->second;
+    return FindGroupCompress(it->second);
+  }
+  if (!CheckMemoLimits(/*adding_group=*/true)) {
+    return kInvalidGroup;
   }
   plan_ir::RelBitSet bits = RelBits(norm);
   const uint64_t compat_mask = ToCompatMask64(bits);
   const GroupId id = groups_.size();
+  EnsureGroupSlot(id);
   groups_by_key_.emplace(std::move(key), id);
   groups_.push_back(Group{.id = id,
                           .relations = norm,
@@ -1854,6 +2231,12 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   };
   if (group >= groups_.size()) {
     return bad("memo group out of range");
+  }
+  group = FindGroupCompress(group);
+  for (GroupId& ch : expr.children) {
+    if (ch < groups_.size()) {
+      ch = FindGroupCompress(ch);
+    }
   }
   Group& tgt = groups_[group];
   if (expr.predicate && !*expr.predicate) {
@@ -2020,35 +2403,10 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       return bad("top-n needs a finite limit");
     }
   }
-  constexpr size_t kNoNext = std::numeric_limits<size_t>::max();
-  const auto link = [&](uint64_t h, size_t idx) {
-    if (auto [it, ins] = tgt.expr_bucket_head.emplace(h, idx); !ins) {
-      tgt.expr_bucket_next[idx] = it->second;
-      it->second = idx;
-    }
-  };
-  if (tgt.expr_bucket_next.size() != tgt.expressions.size()) {
-    tgt.expr_bucket_head.clear();
-    tgt.expr_bucket_next.assign(tgt.expressions.size(), kNoNext);
-    for (size_t i = 0; i < tgt.expressions.size(); ++i) {
-      link(ExprPrefixHash(tgt.expressions[i]), i);
-    }
-  }
-  const uint64_t ph = ExprPrefixHash(expr);
-  std::optional<std::string> fp;
-  if (const auto head = tgt.expr_bucket_head.find(ph);
-      head != tgt.expr_bucket_head.end()) {
-    for (size_t i = head->second; i != kNoNext; i = tgt.expr_bucket_next[i]) {
-      const auto& ex = tgt.expressions[i];
-      if (ex.operation == op && ex.table == expr.table && ex.children == kids) {
-        if (!fp) {
-          fp = expr.Fingerprint();
-        }
-        if (ex.Fingerprint() == *fp) {
-          return false;
-        }
-      }
-    }
+  const std::string fp = CanonicalExprFingerprint(expr);
+  const ExprKey ek = MakeGroupExprKey(group, fp);
+  if (expr_table_.contains(ek)) {
+    return false;
   }
   if (tgt.expressions.size() >= expression_cap_) {
     if (!degraded_) {
@@ -2059,20 +2417,19 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     degraded_ = true;
     return false;
   }
+  if (!CheckMemoLimits(/*adding_group=*/false)) {
+    return false;
+  }
   if (tgt.logical_properties_expression_count != tgt.expressions.size()) {
     tgt.logical_properties_expression_count.reset();
     tgt.logical_properties_stale = true;
   }
-  for (GroupId c : kids) {
-    if (c < groups_.size() && c != group &&
-        !Has(groups_[c].logical_property_dependents, group)) {
-      groups_[c].logical_property_dependents.push_back(group);
-    }
-  }
+  RecordUse(group, expr.children);
   const size_t new_idx = tgt.expressions.size();
+  expr_table_.emplace(ek, std::pair<GroupId, size_t>{group, new_idx});
+  global_congruence_.try_emplace(MakeCongruenceKey(tgt, fp), group);
   tgt.expressions.PushBack(std::move(expr));
-  tgt.expr_bucket_next.push_back(kNoNext);
-  link(ph, new_idx);
+  ++total_expressions_;
   ++revision_;
   touched_groups_.push_back(group);
   DeriveLogicalProperties(group);
@@ -2090,13 +2447,13 @@ const Group& Memo::Get(GroupId g) const {
   if (g >= groups_.size()) {
     throw std::out_of_range("memo group out of range");
   }
-  return groups_[g];
+  return groups_[FindGroup(g)];
 }
 Group& Memo::Get(GroupId g) {
   if (g >= groups_.size()) {
     throw std::out_of_range("memo group out of range");
   }
-  return groups_[g];
+  return groups_[FindGroupCompress(g)];
 }
 size_t Memo::ExpressionCount(GroupId g) const {
   return Get(g).expressions.size();
