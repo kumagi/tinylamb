@@ -3828,6 +3828,74 @@ StatusOr<uint32_t> TlcsFile::BlockRowCount(uint32_t idx,
   (void)dg;
   return blk->row_count;
 }
+StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
+    uint32_t block_idx, slot_t col, const Schema& schema,
+    MmapReadContext* read_ctx) const {
+  if (col >= column_count_) {
+    return BadArg("tlcs pin column out of range");
+  }
+  const BlkDir* blk_p = nullptr;
+  ASSIGN_OR_RETURN(DirGrpPtr, dg,
+                   Helper::ResolveBlock(this, block_idx, read_ctx, &blk_p));
+  (void)blk_p;
+  MmapPtr mmap_pin;
+  (void)ResolveMmap(read_ctx, &mmap_pin);
+  DecodedBlock blk;
+  const std::array<slot_t, 1> cols{col};
+  RETURN_IF_FAIL(DecodeBlockColumnsWithOptions(
+      block_idx, cols, schema, &blk, /*materialize_dict_ints=*/true,
+      /*io_scratch=*/nullptr, {}, /*read_projected_streams_directly=*/false, {},
+      /*allow_zero_copy_cache=*/true, read_ctx));
+  BufferPin pin;
+  pin.file = shared_from_this();
+  pin.mmap = std::move(mmap_pin);
+  pin.dir_group = std::move(dg);
+  if (!blk.cached_columns.empty() && blk.cached_columns[0] != nullptr) {
+    pin.chunk = std::move(blk.cached_columns[0]);
+  } else if (!blk.columns.empty()) {
+    pin.chunk = std::make_shared<DecodedColumnChunk>(std::move(blk.columns[0]));
+  } else {
+    return StatusError(StatusCode::kCorrupt, "tlcs pin decoded empty block");
+  }
+  return pin;
+}
+
+std::optional<TlcsFile::BlockColumnSummary> TlcsFile::SummarizeBlockAllVisible(
+    uint32_t block_idx, slot_t col, bool all_visible,
+    bool pred_holds_all) const {
+  if (!all_visible || !pred_holds_all || col >= column_count_) {
+    return std::nullopt;
+  }
+  const BlkDir* blk = nullptr;
+  auto dg = Helper::ResolveBlock(this, block_idx, nullptr, &blk);
+  if (!dg.HasValue() || blk->row_count == 0 || col >= blk->columns.size()) {
+    return std::nullopt;
+  }
+  const auto& m = blk->columns[col];
+  BlockColumnSummary out;
+  out.row_count = blk->row_count;
+  out.encoding = m.encoding;
+  out.dict_kind = DictionaryKind(col);
+  out.has_null = m.has_null;
+  out.all_null = (m.encoding == Enc::kConstNull);
+  out.has_nan = m.has_nan;
+  // Never authorize integer-sum substitution for DOUBLE/XOR/ALP encodings.
+  out.allow_int_sum = false;
+  if (!out.all_null && !m.has_null) {
+    if (IsIntLikeType(m.type) && m.has_min_max) {
+      out.has_int_min_max = true;
+      out.int_min = m.min_int;
+      out.int_max = m.max_int;
+    } else if (m.type == ValueType::kDouble && m.has_double_min_max &&
+               !m.has_nan) {
+      out.has_dbl_min_max = true;
+      out.dbl_min = m.min_double;
+      out.dbl_max = m.max_double;
+    }
+  }
+  return out;
+}
+
 bool TlcsFile::BlockIntBounds(uint32_t block_idx, slot_t col, int64_t* min_out,
                               int64_t* max_out) const {
   const BlkDir* blk = nullptr;

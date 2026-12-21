@@ -7368,5 +7368,68 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   cleanup(raw);
 }
 
+TEST(TlcsFileTest, C6BufferPinSurvivesCacheEvictionAndC5SummaryGuards) {
+  const Schema schema("pin_t", {Column("id", ValueType::kInt64),
+                                Column("tag", ValueType::kVarChar),
+                                Column("val", ValueType::kDouble)});
+  const std::string prefix = "tlcs_pin_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      for (int64_t i = 0; i < 64; ++i) {
+        ASSERT_TRUE(
+            tbl.Insert(ctx.txn_,
+                       Row({Value(i), Value("tag_" + std::to_string(i % 4)),
+                            Value(static_cast<double>(i) * 0.25)}))
+                .HasValue());
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext comp = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(comp, "pin_t"), Status::kSuccess);
+      ASSERT_EQ(comp.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_TRUE(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
+  }
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  TlcsFile::BufferPin pin;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
+                          TlcsFile::Open(path, schema));
+    // C5: reject partial visibility or partial predicate; never allow int sum
+    // on DOUBLE.
+    EXPECT_FALSE(tlcs->SummarizeBlockAllVisible(0, 0, false, true));
+    EXPECT_FALSE(tlcs->SummarizeBlockAllVisible(0, 0, true, false));
+    const auto s_int = tlcs->SummarizeBlockAllVisible(0, 0, true, true);
+    ASSERT_TRUE(s_int.has_value());
+    EXPECT_EQ(s_int->row_count, 64U);
+    EXPECT_TRUE(s_int->has_int_min_max);
+    EXPECT_EQ(s_int->int_min, 0);
+    EXPECT_EQ(s_int->int_max, 63);
+    const auto s_dbl = tlcs->SummarizeBlockAllVisible(0, 2, true, true);
+    ASSERT_TRUE(s_dbl.has_value());
+    EXPECT_FALSE(s_dbl->allow_int_sum);
+
+    // C6: pin stays valid after cache eviction and caller dropping TlcsFile.
+    ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, p,
+                          tlcs->PinBlockColumn(0, 1, schema));
+    pin = std::move(p);
+    tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+  }
+  ASSERT_TRUE(pin.IsPinned());
+  ASSERT_EQ(pin.Chunk()->row_count, 64U);
+  EXPECT_EQ(TlcsFile::BufferPin::CopyOwned(pin.Chunk()->VarcharAt(5)), "tag_1");
+  pin = {};
+
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

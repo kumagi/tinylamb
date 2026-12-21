@@ -418,6 +418,52 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
           extra_runtime_filters = {}) const;
 
+  // C6: RAII lifetime pin keeping the owning TlcsFile, DirGroup, mmap, and
+  // DecodedColumnChunk alive until borrowed StringSlice/dict pointers have been
+  // consumed or copied into owned storage before spill/release.
+  struct BufferPin {
+    std::shared_ptr<const TlcsFile> file;
+    std::shared_ptr<const platform::MemoryMap> mmap;
+    std::shared_ptr<const DirGroup> dir_group;
+    std::shared_ptr<const DecodedColumnChunk> chunk;
+
+    [[nodiscard]] bool IsPinned() const noexcept {
+      return file != nullptr && chunk != nullptr;
+    }
+    [[nodiscard]] const DecodedColumnChunk* Chunk() const noexcept {
+      return chunk.get();
+    }
+    [[nodiscard]] static std::string CopyOwned(std::string_view borrowed) {
+      return std::string(borrowed);
+    }
+  };
+
+  [[nodiscard]] StatusOr<BufferPin> PinBlockColumn(
+      uint32_t block_idx, slot_t col, const Schema& schema,
+      MmapReadContext* read_ctx = nullptr) const;
+
+  // C5: AllVisible block column summary (never substitutes int sum for DOUBLE /
+  // XOR / ALP). Returns std::nullopt when !all_visible || !pred_holds_all.
+  struct BlockColumnSummary {
+    uint64_t row_count{0};
+    TlcsColumnEncoding encoding{TlcsColumnEncoding::kConstNull};
+    TlcsDictKind dict_kind{TlcsDictKind::kNone};
+    bool has_null{false};
+    bool all_null{false};
+    bool has_int_min_max{false};
+    int64_t int_min{0};
+    int64_t int_max{0};
+    bool has_dbl_min_max{false};
+    bool has_nan{false};
+    double dbl_min{0.0};
+    double dbl_max{0.0};
+    bool allow_int_sum{false};
+  };
+
+  [[nodiscard]] std::optional<BlockColumnSummary> SummarizeBlockAllVisible(
+      uint32_t block_idx, slot_t col, bool all_visible,
+      bool pred_holds_all) const;
+
   // Reads the integer/date zone-map [min_out, max_out] for `(block_idx, col)`.
   // Returns false if the block is empty, out of range, non-integer, or lacks
   // min/max statistics (or if the directory group failed to load).
