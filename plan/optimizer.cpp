@@ -169,9 +169,16 @@ Strs SortedAppliedRules(const cascades::SearchEngine& s) {
   rg::sort(names);
   return names;
 }
-void WrapPlan(Plan& cur, Plan next) {
+void WrapPlan(Plan& cur, Plan next, bool preserves_rows = true) {
   if (next != nullptr && cur != nullptr) {
-    next->SetExplainInfo(cur->ExplainInfo());
+    PlanExplainInfo info = cur->ExplainInfo();
+    if (!preserves_rows || (next->NodeKind() != PlanKind::kProjection &&
+                            next->NodeKind() != PlanKind::kRelationRename &&
+                            next->NodeKind() != PlanKind::kSort &&
+                            next->NodeKind() != PlanKind::kIncrementalSort)) {
+      info.estimated_rows.reset();
+    }
+    next->SetExplainInfo(std::move(info));
     if (cur->SearchIncomplete()) {
       next->MarkSearchIncomplete();
     }
@@ -2311,7 +2318,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
     Plan dist = std::make_shared<DistinctPlan>(
         std::make_shared<ProjectionPlan>(input, key_outs));
     Plan result = input;
-    WrapPlan(result, std::make_shared<ProjectionPlan>(dist, proj));
+    WrapPlan(result, std::make_shared<ProjectionPlan>(dist, proj),
+             /*preserves_rows=*/false);
     return result;
   }
   // AggregationPlan always outputs (grouping_keys..., aggs...), so DISTINCT

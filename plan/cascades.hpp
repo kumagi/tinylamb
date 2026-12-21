@@ -174,12 +174,20 @@ struct Group {
   std::vector<ColumnName> dynamic_filter_keys{};
   bool sample_barrier{false};
   bool branch_local{false};
+  // True on a tagged derived group (e.g. join-project-join:, bloom_probe:)
+  // whose cardinality equals the untagged base group for `relations`.
+  bool preserves_base_cardinality{false};
   LogicalProperties logical_properties{};
   std::optional<size_t> logical_properties_expression_count{};
   bool logical_properties_stale{true};
   std::vector<GroupId> logical_property_dependents{};
   std::unordered_map<uint64_t, size_t> expr_bucket_head{};
   std::vector<size_t> expr_bucket_next{};
+
+  [[nodiscard]] bool HasBaseCardinality() const noexcept {
+    return !sample_barrier && !branch_local &&
+           (tag.empty() || preserves_base_cardinality);
+  }
 };
 
 struct ConjunctInfo {

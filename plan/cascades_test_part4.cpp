@@ -5268,6 +5268,96 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
                                      DefaultImplementationRules(), jrc);
     ASSERT_TRUE(jbest.has_value());
     EXPECT_DOUBLE_EQ(jbest->estimated_rows, 7777.0);
+
+    // Under default rules, push_projection_through_join (join-project-join:)
+    // and dynamic_filter_pushdown_join (bloom_probe:) must inherit base
+    // cardinality so upward CE feedback cannot be dodged via a tagged clone.
+    Memo pm;
+    const GroupId pjg =
+        pm.Build({"a", "b"}, {{c2, {"a", "b"}}, {c1, {"a", "b"}}});
+    const GroupId pg = pm.EnsureDerivedGroup({"a", "b"}, "project");
+    (void)pm.AddExpression(
+        pg, {.operation = LogicalOperator::kProjection,
+             .children = {pjg},
+             .target_list = {NamedExpression("ak", ColumnValueExp("a.k")),
+                             NamedExpression("bk", ColumnValueExp("b.k"))}});
+    SearchEngine peng(std::move(pm), RuleSet::Default());
+    peng.Explore(pg);
+    bool saw_proj_join = false;
+    bool saw_bloom_probe = false;
+    GroupId bloom_b = kInvalidGroup;
+    for (GroupId gid = 0; gid < peng.GetMemo().GroupCount(); ++gid) {
+      const Group& grp = peng.GetMemo().Get(gid);
+      if (grp.tag.starts_with("join-project-join:")) {
+        saw_proj_join = true;
+        EXPECT_TRUE(grp.HasBaseCardinality()) << grp.tag;
+      } else if (grp.tag.starts_with("bloom_probe:")) {
+        saw_bloom_probe = true;
+        EXPECT_TRUE(grp.HasBaseCardinality()) << grp.tag;
+        if (grp.relations == std::vector<std::string>{"b"}) {
+          bloom_b = gid;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_proj_join);
+    EXPECT_TRUE(saw_bloom_probe);
+    const auto pbest = peng.Optimize(pg, PhysicalProperties{},
+                                     DefaultImplementationRules(), jrc);
+    ASSERT_TRUE(pbest.has_value());
+    EXPECT_DOUBLE_EQ(pbest->estimated_rows, 7777.0);
+
+    // A bloom_probe: scan clone of an untagged single-relation group also
+    // honors CeFeedbackCache (use a fresh SearchEngine so the best-plan cache
+    // does not reuse jrc's result).
+    if (bloom_b != kInvalidGroup) {
+      const std::vector<std::string> brels{"b=Items"};
+      const uint64_t bsig = feedback::MakePlanFeedbackSignature(
+          static_cast<uint8_t>(LogicalOperator::kScan), brels, "");
+      const uint64_t bgen = feedback::MixHash64(
+          0, std::hash<uint64_t>{}(tbl->LayoutGeneration()));
+      feedback::CeFeedbackCache bcache;
+      bcache.Record({.plan_signature = bsig, .layout_generation = bgen}, 10.0,
+                    5555.0);
+      RuleContext brc = jrc;
+      brc.ce_feedback = &bcache;
+      Memo bm = peng.GetMemo();
+      SearchEngine beng(std::move(bm), empty_rules);
+      const auto bbest = beng.Optimize(bloom_b, PhysicalProperties{},
+                                       DefaultImplementationRules(), brc);
+      ASSERT_TRUE(bbest.has_value());
+      EXPECT_DOUBLE_EQ(bbest->estimated_rows, 5555.0);
+    }
+
+    // A tagged non-base-cardinality join (e.g. ojoin_limited_left:) must NOT
+    // receive base-join feedback, even after push_projection_through_join.
+    Memo lm;
+    (void)lm.Build({"a", "b"}, {{c2, {"a", "b"}}, {c1, {"a", "b"}}});
+    const GroupId la = lm.EnsureGroup({"a"});
+    const GroupId lb = lm.EnsureGroup({"b"});
+    const GroupId lj =
+        lm.EnsureDerivedGroup({"a", "b"}, "ojoin_limited_left:test");
+    (void)lm.AddExpression(
+        lj, {.operation = LogicalOperator::kJoin,
+             .children = {la, lb},
+             .predicate = BinaryExpressionExp(c1, BinaryOperation::kAnd, c2)});
+    const GroupId lp = lm.EnsureDerivedGroup({"a", "b"}, "lim_project");
+    (void)lm.AddExpression(
+        lp, {.operation = LogicalOperator::kProjection,
+             .children = {lj},
+             .target_list = {NamedExpression("ak", ColumnValueExp("a.k")),
+                             NamedExpression("bk", ColumnValueExp("b.k"))}});
+    SearchEngine leng(std::move(lm), RuleSet::Default());
+    leng.Explore(lp);
+    for (GroupId gid = 0; gid < leng.GetMemo().GroupCount(); ++gid) {
+      const Group& grp = leng.GetMemo().Get(gid);
+      if (grp.tag.starts_with("join-project-join:")) {
+        EXPECT_FALSE(grp.HasBaseCardinality()) << grp.tag;
+      }
+    }
+    const auto lbest = leng.Optimize(lp, PhysicalProperties{},
+                                     DefaultImplementationRules(), jrc);
+    ASSERT_TRUE(lbest.has_value());
+    EXPECT_NE(lbest->estimated_rows, 7777.0);
   }
 
   // Non-inner join (kAntiJoin) must not feed output-row cardinality_override

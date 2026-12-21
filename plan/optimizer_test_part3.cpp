@@ -3662,4 +3662,58 @@ TEST_F(OptimizerTest, MinMaxIndexSkipsUnsignedAndHavingAndScanNarrowOrder) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest,
+       OptimizeGroupingResetsExplainEstimatedRowsOnNonOneToOneWrappers) {
+  TransactionContext ctx = rs_->BeginContext();
+  QueryData core{{"Sc1"}, nullptr, {}};
+  const std::vector<Expression> keys{ColumnValueExp(ColumnName("Sc1", "c1"))};
+  const std::vector<NamedExpression> agg_only_outs{NamedExpression(
+      "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                    ConstantValueExp(Value(int64_t{1}))))};
+
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, plain_plan,
+      Optimizer::OptimizeGrouping(core, nullptr, keys, agg_only_outs, ctx));
+  EXPECT_EQ(plain_plan->NodeKind(), PlanKind::kProjection);
+  EXPECT_TRUE(plain_plan->ExplainInfo().estimated_rows.has_value());
+
+  GroupingTailSpec distinct_tail;
+  distinct_tail.distinct = true;
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, distinct_plan,
+      Optimizer::OptimizeGrouping(core, nullptr, keys, agg_only_outs, ctx,
+                                  OptimizerOptions::Default(), nullptr,
+                                  distinct_tail));
+  EXPECT_EQ(distinct_plan->NodeKind(), PlanKind::kDistinct);
+  EXPECT_FALSE(distinct_plan->ExplainInfo().estimated_rows.has_value());
+
+  GroupingTailSpec zero_limit_tail;
+  zero_limit_tail.has_limit = true;
+  zero_limit_tail.limit_count = 0;
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, empty_plan,
+      Optimizer::OptimizeGrouping(core, nullptr, keys, agg_only_outs, ctx,
+                                  OptimizerOptions::Default(), nullptr,
+                                  zero_limit_tail));
+  EXPECT_EQ(empty_plan->NodeKind(), PlanKind::kEmpty);
+  EXPECT_FALSE(empty_plan->ExplainInfo().estimated_rows.has_value());
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, t1, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, s1,
+                        ctx.GetStats("Sc1"));
+  Plan input = std::make_shared<FullScanPlan>(*t1, *s1);
+  PlanExplainInfo input_info;
+  input_info.estimated_rows = 12345.0;
+  input->SetExplainInfo(input_info);
+  const std::vector<NamedExpression> key_only_outs{
+      NamedExpression("c1", ColumnValueExp(ColumnName("Sc1", "c1")))};
+  ASSIGN_OR_ASSERT_FAIL(
+      Plan, key_only_plan,
+      Optimizer::OptimizeGrouping(core, input, keys, key_only_outs, ctx));
+  EXPECT_EQ(key_only_plan->NodeKind(), PlanKind::kProjection);
+  EXPECT_FALSE(key_only_plan->ExplainInfo().estimated_rows.has_value());
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

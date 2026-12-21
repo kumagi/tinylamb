@@ -995,6 +995,9 @@ void DynamicFilterProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   if (dp != pid && dp != g) {
     m.Get(dp).filter = m.Get(pid).filter;
     InheritBranchLocal(m, dp, pid);
+    if (m.Get(pid).HasBaseCardinality()) {
+      m.Get(dp).preserves_base_cardinality = true;
+    }
     m.Get(dp).dynamic_filter_keys = keys;
     if (prels.size() > 1 && m.JoinEnumerationClaimed(pid)) {
       (void)m.ClaimJoinEnumeration(dp);

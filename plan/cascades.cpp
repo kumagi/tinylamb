@@ -3080,11 +3080,16 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
     };
     const GroupId pl = side(0, lr, "join-project-left:");
     const GroupId pr = side(1, rr, "join-project-right:");
+    const bool in_base_card = in.HasBaseCardinality();
     const GroupId pj = bld.Derive(
         in.relations,
         "join-project-join:" + GroupIdsTag({j.children[0], j.children[1]}) +
             PredicateTag(j.predicate) + sig,
         WithKids(j, {pl, pr}));
+    if (pj != kInvalidGroup && in_base_card && !m.Get(pj).branch_local &&
+        !m.Get(pj).sample_barrier) {
+      m.Get(pj).preserves_base_cardinality = true;
+    }
     bld.Emit(MakeProj(pj, e.target_list, e.output_schema));
   }
 }

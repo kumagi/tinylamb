@@ -2048,10 +2048,11 @@ SearchEngine::OptimizeGroupImpl(  // NOLINT(misc-no-recursion)
         }
       } else if (ctx.ce_feedback != nullptr && !mg.sample_barrier &&
                  !mg.relations.empty()) {
-        const bool fb_scan = e.operation == LO::kScan && mg.tag.empty() &&
-                             mg.relations.size() == 1;
+        const bool base_card = mg.HasBaseCardinality();
+        const bool fb_scan =
+            e.operation == LO::kScan && base_card && mg.relations.size() == 1;
         const bool fb_join =
-            e.operation == LO::kJoin && mg.tag.empty() && e.join_type == 0;
+            e.operation == LO::kJoin && base_card && e.join_type == 0;
         const bool fb_sel = e.operation == LO::kSelection &&
                             mg.tag != "having" && mg.tag != "qualify";
         if (fb_scan || fb_join || fb_sel) {
