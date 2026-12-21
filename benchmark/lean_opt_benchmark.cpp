@@ -432,39 +432,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 3. bk_tbl (200k rows) sorted monotonic `a` for BlockKleene TLCS pruning.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE bk_tbl (a INT64, b INT64, payload INT64);");
-        BulkInsert(engine, ctx, "bk_tbl", 200000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string(i % 100);
-                     sql += ',';
-                     sql += std::to_string((i * 7) % 1000);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
-  // 5. wdi_tbl (30k rows) for WindowDistinctInverse (201-row sliding frame).
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx, "CREATE TABLE wdi_tbl (id INT64, v INT64);");
-        BulkInsert(engine, ctx, "wdi_tbl", 30000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string((i * 37) % 120);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
   // 6. halo_tbl (100k rows shuffled) for WindowHalo.
   if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
         ExecOrDie(engine, ctx, "CREATE TABLE halo_tbl (id INT64, val INT64);");
@@ -545,33 +512,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 10. ojc_l / ojc_r (10k x 10k rows across 40 keys + NULLs) for
-  // OuterJoinCounts.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx, "CREATE TABLE ojc_l (k INT64, pad INT64);");
-        ExecOrDie(engine, ctx, "CREATE TABLE ojc_r (k INT64, pad INT64);");
-        BulkInsert(
-            engine, ctx, "ojc_l", 10000, 1000, [](std::string& sql, size_t i) {
-              sql += '(';
-              sql +=
-                  (i % 100 == 0) ? std::string("NULL") : std::to_string(i % 40);
-              sql += ',';
-              sql += std::to_string(i);
-              sql += ')';
-            });
-        BulkInsert(
-            engine, ctx, "ojc_r", 10000, 1000, [](std::string& sql, size_t i) {
-              sql += '(';
-              sql +=
-                  (i % 120 == 0) ? std::string("NULL") : std::to_string(i % 40);
-              sql += ',';
-              sql += std::to_string(i);
-              sql += ')';
-            });
-      })) {
-    return 1;
-  }
-
   // 11. rowin_tbl (200k rows) for RowInMask.
   if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
         ExecOrDie(engine, ctx,
@@ -623,104 +563,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 14. qrs_outer (30k rows) / qrs_inner (20k rows) for QuantifiedRangeSummary.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE qrs_outer (id INT64, k INT64, x INT64);");
-        ExecOrDie(engine, ctx, "CREATE TABLE qrs_inner (k INT64, y INT64);");
-        BulkInsert(engine, ctx, "qrs_outer", 30000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string(i % 100);
-                     sql += ',';
-                     sql += std::to_string((i * 7) % 500);
-                     sql += ')';
-                   });
-        BulkInsert(engine, ctx, "qrs_inner", 20000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i % 100);
-                     sql += ',';
-                     sql += std::to_string((i * 13) % 450);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
-  // 15. ds_bench_o (80k rows) / ds_bench_i (2k rows) for DemandScalar.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx, "CREATE TABLE ds_bench_o (id INT64, k INT64);");
-        ExecOrDie(engine, ctx, "CREATE TABLE ds_bench_i (k INT64, val INT64);");
-        BulkInsert(engine, ctx, "ds_bench_o", 80000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string(i % 2000);
-                     sql += ')';
-                   });
-        BulkInsert(engine, ctx, "ds_bench_i", 2000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string((i * 3) + 1);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
-  // 16. sky_bench (4k rows) for SkylineAntiJoin.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE sky_bench (id INT64, x INT64, y INT64);");
-        BulkInsert(engine, ctx, "sky_bench", 4000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string((i * 29) % 1000);
-                     sql += ',';
-                     sql += std::to_string((i * 53) % 1000);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
-  // 17. iv_bench_segs (2k intervals) / iv_bench_pts (4k pts) for
-  // IntervalCountSweep.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE iv_bench_segs (lo INT64, hi INT64);");
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE iv_bench_pts (id INT64, t INT64);");
-        BulkInsert(engine, ctx, "iv_bench_segs", 2000, 1000,
-                   [](std::string& sql, size_t i) {
-                     const size_t lo = (i * 37) % 5000;
-                     const size_t hi = lo + 50 + (i % 400);
-                     sql += '(';
-                     sql += std::to_string(lo);
-                     sql += ',';
-                     sql += std::to_string(hi);
-                     sql += ')';
-                   });
-        BulkInsert(engine, ctx, "iv_bench_pts", 4000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string((i * 19) % 5500);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
   // 18. sort2_bench (150k rows) for PackedOrderKey.
   if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
         ExecOrDie(engine, ctx,
@@ -746,12 +588,9 @@ int main(int argc, char** argv) {
   {
     SqlEngine engine(*db);
     for (const std::string t :
-         {"text_tbl",      "like_tbl",     "num_tbl",    "bk_tbl",
-          "wdi_tbl",       "halo_tbl",     "don_tbl",    "oft_l",
-          "oft_r",         "q_bench",      "ojc_l",      "ojc_r",
-          "rowin_tbl",     "wnth_tbl",     "wrd_tbl",    "qrs_outer",
-          "qrs_inner",     "ds_bench_o",   "ds_bench_i", "sky_bench",
-          "iv_bench_segs", "iv_bench_pts", "sort2_bench"}) {
+         {"text_tbl", "like_tbl", "num_tbl", "halo_tbl", "don_tbl", "oft_l",
+          "oft_r", "q_bench", "rowin_tbl", "wnth_tbl", "wrd_tbl",
+          "sort2_bench"}) {
       CompactAndAnalyze(*db, engine, t);
     }
   }
@@ -803,15 +642,6 @@ int main(int argc, char** argv) {
        "'(aaaaaaaaaa[X-Z]z|bbbbbbbbbb[0-9]q)') AND (id < 50 OR id > 9950 OR "
        "id IS NULL);",
        true},
-      {"BlockKleene", "BlockKleene.lean", "TINYLAMB_DISABLE_BLOCK_KLEENE",
-       "SELECT a FROM bk_tbl WHERE (a >= 199500 AND b < 50) OR (a < 100 AND "
-       "b >= 0) OR NOT (a <= 199000);",
-       true},
-      {"WindowDistinctInverse", "Research/WindowDistinctInverse.lean",
-       "TINYLAMB_DISABLE_WINDOW_DISTINCT_INVERSE",
-       "SELECT SUM(c) FROM (SELECT COUNT(DISTINCT v) OVER (ORDER BY id ROWS "
-       "BETWEEN 200 PRECEDING AND CURRENT ROW) AS c FROM wdi_tbl) sub;",
-       false},
       {"WindowHalo", "WindowHalo.lean", "TINYLAMB_DISABLE_WINDOW_HALO",
        "SELECT id, AVG(val) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING AND "
        "100 FOLLOWING), SUM(val) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING "
@@ -835,12 +665,6 @@ int main(int argc, char** argv) {
        "ORDER BY SUM(val) DESC, item) AS rn FROM q_bench GROUP BY dept, item "
        "QUALIFY dept = 7 AND rn <= 5 ORDER BY item;",
        true},
-      {"OuterJoinCounts", "ResearchProofs/OuterJoinCounts.lean",
-       "TINYLAMB_DISABLE_OUTER_JOIN_COUNTS",
-       "SELECT COALESCE(l.k, r.k) AS k, COUNT(*) AS cnt FROM ojc_l l FULL "
-       "OUTER JOIN ojc_r r ON l.k = r.k GROUP BY COALESCE(l.k, r.k) ORDER BY k "
-       "NULLS LAST;",
-       true},
       {"RowInMask", "ResearchProofs/RowInMask.lean",
        "TINYLAMB_DISABLE_ROW_IN_MASK",
        "SELECT COUNT(*) FROM rowin_tbl WHERE (a, b) IN (" + rowin_list + ");",
@@ -855,26 +679,6 @@ int main(int argc, char** argv) {
        "TINYLAMB_DISABLE_RANGE_DISTINCT_INDEX",
        "SELECT SUM(c) FROM (SELECT COUNT(DISTINCT v) OVER (ORDER BY id RANGE "
        "BETWEEN 500 PRECEDING AND 500 FOLLOWING) AS c FROM wrd_tbl) sub;",
-       false},
-      {"QuantifiedRangeSummary", "ResearchProofs/QuantifiedRangeSummary.lean",
-       "TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY",
-       "SELECT COUNT(*) FROM qrs_outer o WHERE o.x < ANY (SELECT i.y FROM "
-       "qrs_inner i WHERE i.k = o.k);",
-       false},
-      {"DemandScalar", "ResearchProofs/DemandScalar.lean",
-       "TINYLAMB_DISABLE_DEMAND_SCALAR",
-       "SELECT SUM((SELECT i.val FROM ds_bench_i i WHERE i.k = o.k)) FROM "
-       "ds_bench_o o;",
-       false},
-      {"SkylineAntiJoin", "ResearchProofs/SkylineAntiJoin.lean",
-       "TINYLAMB_DISABLE_SKYLINE_ANTIJOIN",
-       "SELECT b.id FROM sky_bench b WHERE NOT EXISTS (SELECT 1 FROM "
-       "sky_bench a WHERE a.x < b.x AND a.y < b.y);",
-       false},
-      {"IntervalCountSweep", "ResearchProofs/IntervalCountSweep.lean",
-       "TINYLAMB_DISABLE_INTERVAL_COUNT_SWEEP",
-       "SELECT SUM((SELECT COUNT(*) FROM iv_bench_segs s WHERE s.lo <= p.t AND "
-       "p.t < s.hi)) FROM iv_bench_pts p;",
        false},
       {"PackedOrderKey", "ResearchProofs/PackedOrderKey.lean",
        "TINYLAMB_DISABLE_PACKED_ORDER_KEY",

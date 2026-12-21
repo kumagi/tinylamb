@@ -15,7 +15,8 @@
 //     partition by the same expression list, because a row's spill file is
 //     chosen from that one key.
 //
-// The operator half (executor/window_spill_test.cpp) drives what the executor
+// The operator half (executor/window_coeval_test.cpp and
+// executor/detail/pipeline/pipeline_p3b_test.cpp) drives what the executor
 // does with the policy it was handed.
 #include <gtest/gtest.h>
 

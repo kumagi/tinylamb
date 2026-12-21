@@ -454,6 +454,77 @@ class CompareAndCliTest(unittest.TestCase):
         )
         self.assertEqual(sections, {0: '["Actual Rows: 5"]', 1: '["Actual Rows: 9"]'})
 
+    def test_load_external_db_streams_csv_and_load_sql_via_stdin(self):
+        import argparse
+        import subprocess
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "csv_suite"
+            data_dir.mkdir()
+            (data_dir / "schema.sql").write_text(
+                "CREATE TABLE t (id INT64, name STRING);\n", encoding="utf-8"
+            )
+            (data_dir / "t.csv").write_text("1,alpha\n2,beta\n", encoding="utf-8")
+
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                stdin_obj = kwargs.get("stdin")
+                calls.append(
+                    {
+                        "has_input": "input" in kwargs,
+                        "stdin_is_file": stdin_obj is not None and hasattr(stdin_obj, "read"),
+                        "body": stdin_obj.read() if stdin_obj is not None else kwargs.get("input"),
+                    }
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            args = argparse.Namespace(
+                data_dir=data_dir,
+                schema_sql=None,
+                timeout=30.0,
+                batch_rows=1,
+                csv_delimiter=",",
+                csv_quote='"',
+                csv_escape="",
+                csv_header=False,
+                csv_null="",
+                apply_indexes=False,
+            )
+            with mock.patch.object(ce_bench.subprocess, "run", side_effect=fake_run):
+                tables = ce_bench._load_external_db(
+                    args, Path("/bin/true"), root / "db", root, {}
+                )
+            self.assertEqual(tables, ["t"])
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(calls[1]["has_input"])
+            self.assertTrue(calls[1]["stdin_is_file"])
+            self.assertEqual(
+                calls[1]["body"],
+                "BEGIN;\n"
+                "INSERT INTO t VALUES (1, 'alpha');\n"
+                "INSERT INTO t VALUES (2, 'beta');\n"
+                "COMMIT;\n",
+            )
+
+            sql_dir = root / "sql_suite"
+            sql_dir.mkdir()
+            (sql_dir / "schema.sql").write_text("CREATE TABLE u (x INT64);\n", encoding="utf-8")
+            (sql_dir / "load.sql").write_text("INSERT INTO u VALUES (7);\n", encoding="utf-8")
+            args.data_dir = sql_dir
+            calls.clear()
+            with mock.patch.object(ce_bench.subprocess, "run", side_effect=fake_run):
+                tables = ce_bench._load_external_db(
+                    args, Path("/bin/true"), root / "db2", root, {}
+                )
+            self.assertEqual(tables, ["u"])
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(calls[1]["has_input"])
+            self.assertTrue(calls[1]["stdin_is_file"])
+            self.assertEqual(calls[1]["body"], "INSERT INTO u VALUES (7);\n")
+
 
 if __name__ == "__main__":
     unittest.main()

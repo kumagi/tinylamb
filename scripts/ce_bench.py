@@ -1379,7 +1379,26 @@ def _run_tinylamb(
     env: dict[str, str],
     timeout_s: float,
     cwd: Path,
+    stream: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    if stream:
+        with tempfile.TemporaryFile(
+            mode="w+", encoding="utf-8", dir=str(cwd)
+        ) as fh:
+            for chunk in sql_chunks:
+                fh.write(chunk)
+            fh.flush()
+            fh.seek(0)
+            return subprocess.run(
+                [str(binary), "--", str(db_prefix)],
+                stdin=fh,
+                text=True,
+                capture_output=True,
+                env=env,
+                cwd=str(cwd),
+                timeout=timeout_s,
+                check=False,
+            )
     payload = "".join(sql_chunks)
     return subprocess.run(
         [str(binary), "--", str(db_prefix)],
@@ -1391,6 +1410,28 @@ def _run_tinylamb(
         timeout=timeout_s,
         check=False,
     )
+
+
+def _run_tinylamb_file(
+    binary: Path,
+    db_prefix: Path,
+    sql_path: Path,
+    *,
+    env: dict[str, str],
+    timeout_s: float,
+    cwd: Path,
+) -> subprocess.CompletedProcess[str]:
+    with sql_path.open("r", encoding="utf-8") as fh:
+        return subprocess.run(
+            [str(binary), "--", str(db_prefix)],
+            stdin=fh,
+            text=True,
+            capture_output=True,
+            env=env,
+            cwd=str(cwd),
+            timeout=timeout_s,
+            check=False,
+        )
 
 
 def _explain_prefix(explain_format: str) -> str:
@@ -1862,11 +1903,11 @@ def _load_external_db(
             csv_path = csv_map.get(tbl.name.lower())
             if csv_path is None:
                 continue
-            chunks: list[str] = ["BEGIN;\n"]
-            chunks.extend(
-                iter_csv_insert_sql(
-                    tbl,
-                    csv_path,
+            def _iter_table_sql(t: TableSchema = tbl, p: Path = csv_path) -> Iterable[str]:
+                yield "BEGIN;\n"
+                yield from iter_csv_insert_sql(
+                    t,
+                    p,
                     batch_rows=args.batch_rows,
                     delimiter=args.csv_delimiter,
                     quotechar=args.csv_quote,
@@ -1874,10 +1915,16 @@ def _load_external_db(
                     has_header=args.csv_header,
                     null_token=args.csv_null,
                 )
-            )
-            chunks.append("COMMIT;\n")
+                yield "COMMIT;\n"
+
             proc = _run_tinylamb(
-                binary, db_prefix, chunks, env=env, timeout_s=args.timeout, cwd=work_dir
+                binary,
+                db_prefix,
+                _iter_table_sql(),
+                env=env,
+                timeout_s=args.timeout,
+                cwd=work_dir,
+                stream=True,
             )
             if proc.returncode != 0:
                 raise RuntimeError(
@@ -1885,10 +1932,10 @@ def _load_external_db(
                     f"{(proc.stderr or proc.stdout).strip()}"
                 )
     elif load_sql_path.is_file():
-        proc = _run_tinylamb(
+        proc = _run_tinylamb_file(
             binary,
             db_prefix,
-            [load_sql_path.read_text(encoding="utf-8"), "\n"],
+            load_sql_path,
             env=env,
             timeout_s=args.timeout,
             cwd=work_dir,
@@ -2000,6 +2047,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 env=load_env,
                 timeout_s=args.timeout,
                 cwd=work_dir,
+                stream=True,
             )
             if proc.returncode != 0:
                 raise RuntimeError(

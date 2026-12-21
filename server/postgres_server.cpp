@@ -7033,8 +7033,10 @@ class PostgresServer::Impl {
   bool HasUnquiescedSessionForCatalogChange(const Client& requester) const {
     // Load quiescent first so a concurrent worker entering
     // PublishReadCompletion cannot shrink `pending` without also appearing in
-    // `quiescent`; `pending` is incremented/decremented only on this event-loop
-    // thread during Run().
+    // `quiescent`; `pending` is incremented only on this event-loop thread, and
+    // decremented here for drained completions or directly on workers for tasks
+    // that never publish to `quiescent` (`kSessionCleanup`, `kAutoAnalyze`, and
+    // completion-delivery failure paths).
     const size_t quiescent = quiescent_.load(kMoAcq);
     const size_t pending = pending_.load(kMoAcq);
     if (pending > quiescent) {
