@@ -3226,6 +3226,16 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
   }
 }
 
+// A zero estimate can mean missing statistics. Do not price a Cartesian or
+// nested-loop product as free against a keyed join in the same group. Keep
+// the floor local to work costing so the output estimate and structural
+// emptiness proofs are unchanged.
+double CrossWorkRows(const BP& side) noexcept {
+  return side.estimated_rows == 0 && side.plan->NodeKind() != PlanKind::kEmpty
+             ? 1.0
+             : side.estimated_rows;
+}
+
 Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       const BP& left, const BP& right, const RC& ctx, bool hash,
                       bool index, bool cross, JK kind = JK::kInner,
@@ -3376,17 +3386,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       p = WrapSel(std::move(p), pred);
     }
     const double rows = ToD(cje.out_rows);
-    // A zero estimate can mean missing statistics. Do not price a
-    // Cartesian product as free against a keyed join in the same group.
-    // Keep the floor local to work costing so the output estimate and
-    // structural emptiness proofs are unchanged.
-    const auto work = [](const BP& side) {
-      return side.estimated_rows == 0 &&
-                     side.plan->NodeKind() != PlanKind::kEmpty
-                 ? 1.0
-                 : side.estimated_rows;
-    };
-    const double pairs = work(left) * work(right);
+    const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
     out.push_back(MkAlt(std::move(p), pairs + lr + rr, rows));
   }
   if (eq.equi.empty()) {
@@ -3807,7 +3807,8 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
 
 Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
                         std::optional<JK> kind, bool wrap_sel,
-                        const RC* ctx = nullptr, const Memo* memo = nullptr) {
+                        const RC* ctx = nullptr, const Memo* memo = nullptr,
+                        bool allow_equi = false) {
   if (!cond || !*cond) {
     return {};
   }
@@ -3815,9 +3816,13 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   const bool is_outer =
       kind && (*kind == JK::kLeftOuter || *kind == JK::kRightOuter ||
                *kind == JK::kFullOuter);
+  // Non-inner hash and merge join rules reject residuals containing subqueries
+  // (HasQuery), so let nested loop serve equi+subquery predicates for them.
+  const bool skip_equi_gate =
+      allow_equi || (kind && *kind != JK::kInner && HasQuery(pred));
   if ((!wrap_sel && !is_outer && IsConst(pred) &&
        (AsConst(pred).IsNull() || !AsConst(pred).Truthy())) ||
-      HasCompatEquiPair(pred, left.plan, right.plan)) {
+      (!skip_equi_gate && HasCompatEquiPair(pred, left.plan, right.plan))) {
     return {};
   }
   const double lr = left.estimated_rows, rr = right.estimated_rows;
@@ -3842,7 +3847,8 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   Plan p = (wrap_sel && !ContainsVolatileCall(pred))
                ? WrapSel(std::move(pp), pred)
                : Plan(std::move(pp));
-  return One(std::move(p), (lr * rr * 0.8) + lr + rr, ToD(jce.out_rows));
+  const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
+  return One(std::move(p), (pairs * 0.8) + lr + rr, ToD(jce.out_rows));
 }
 
 struct SortShapeInput {
@@ -5025,18 +5031,19 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], JK::kInner,
                                  a.ctx, &a.m);
     });
-    addj("outer_hash_join", d::OuterJoin(), [](const RA& a) {
-      const JK k = a.le.join_type == 1 ? JK::kRightOuter
-                                       : (a.le.join_type == 2 ? JK::kFullOuter
-                                                              : JK::kLeftOuter);
-      auto alts =
-          JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                           a.ch[1], a.ctx, true, false, false, k, true);
-      auto mg = MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k,
-                                     &a.m);
-      alts.insert(alts.end(), std::make_move_iterator(mg.begin()),
-                  std::make_move_iterator(mg.end()));
-      return alts;
+    const auto outer_kind = [](const LE& le) {
+      return le.join_type == 1
+                 ? JK::kRightOuter
+                 : (le.join_type == 2 ? JK::kFullOuter : JK::kLeftOuter);
+    };
+    addj("outer_hash_join", d::OuterJoin(), [outer_kind](const RA& a) {
+      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                              a.ch[1], a.ctx, true, false, false,
+                              outer_kind(a.le), true);
+    });
+    addj("outer_merge_join", d::OuterJoin(), [outer_kind](const RA& a) {
+      return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx,
+                                  outer_kind(a.le), &a.m);
     });
     addj("cross_join", d::CrossJoin(), [](const RA& a) {
       return (a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct())
@@ -5076,62 +5083,44 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                                  a.le.predicate, a.ch[0],
                                                  a.ch[1], a.req, a.ctx);
          });
-    addj("nested_loop_join", d::Join(),
-         [is_mark_or_single](const RA& a) -> Alts {
-           if (is_mark_or_single(a.le)) {
+    addj(
+        "nested_loop_join", d::Join(),
+        [is_mark_or_single](const RA& a) -> Alts {
+          if (is_mark_or_single(a.le)) {
+            return {};
+          }
+          const Expr pred = a.le.predicate.value_or(nullptr);
+          if (pred && !IsConstTrue(pred)) {
+            return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                      std::nullopt, true, &a.ctx, &a.m);
+          }
+          if (a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct()) {
+            return {};
+          }
+          return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                  a.ch[0], a.ch[1], a.ctx, false, false, true);
+        });
+    addj("outer_nested_loop", d::OuterJoin(),
+         [outer_kind](const RA& a) -> Alts {
+           if (a.le.operation != LO::kOuterJoin || a.le.join_type > 2 ||
+               !a.le.predicate || !*a.le.predicate) {
              return {};
            }
-           if ((!a.le.predicate || !*a.le.predicate ||
-                IsConstTrue(*a.le.predicate)) &&
-               a.m.HasBinarySpanningGraph() &&
-               a.m.HasColumnEqualityConjunct()) {
-             return {};
-           }
-           if (a.le.predicate && *a.le.predicate &&
-               HasCompatEquiPair(*a.le.predicate, a.ch[0].plan, a.ch[1].plan)) {
-             return {};
-           }
-           return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
-                                   a.ch[0], a.ch[1], a.ctx, false, false, true);
+           const auto* ir = a.ctx.implementation_rules;
+           const bool allow_equi =
+               ir != nullptr && !ir->Contains("outer_hash_join");
+           return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                     outer_kind(a.le), false, &a.ctx, &a.m,
+                                     allow_equi);
          });
-    addj("outer_nested_loop", d::LeftOuterJoin(), [](const RA& a) -> Alts {
-      const Expr pred = a.le.predicate.value_or(nullptr);
-      const auto* ir = a.ctx.implementation_rules;
-      if (a.le.operation != LO::kOuterJoin || a.le.join_type != 0 || !pred ||
-          ((!ir || ir->Contains("outer_hash_join")) && !HasQuery(pred) &&
-           HasCompatEquiPair(pred, a.ch[0].plan, a.ch[1].plan))) {
-        return {};
-      }
-      const double prod = a.ch[0].estimated_rows * a.ch[1].estimated_rows;
-      const JoinCardEstimate jce = EstimateJoinOutput(
-          JK::kLeftOuter, a.ch[0], a.ch[1], {}, pred, nullptr, &a.ctx, &a.m);
-      auto pp =
-          make_shared<ProductPlan>(a.ch[0].plan, a.ch[1].plan, JK::kLeftOuter,
-                                   RowEstimate(jce.inner_full));
-      pp->SetJoinNotes({}, pred);
-      pp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
-                               jce.unmatched_right, false, false);
-      return One(std::move(pp), prod, ToD(jce.out_rows));
-    });
-    bnl("batch_nested_loop", d::Join(), std::nullopt, true);
-    bnl("batch_nested_loop_semi", d::SemiJoin(), JK::kSemi, false);
-    addj("batch_nested_loop_anti", d::AntiJoin(), [](const RA& a) -> Alts {
+    bnl("semi_nested_loop", d::SemiJoin(), JK::kSemi, false);
+    addj("anti_nested_loop", d::AntiJoin(), [](const RA& a) -> Alts {
       if (a.le.operation != LO::kAntiJoin ||
           a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti) ||
           !a.le.predicate || !*a.le.predicate) {
         return {};
       }
       return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], JK::kAnti,
-                                false, &a.ctx, &a.m);
-    });
-    addj("batch_nested_loop_outer", d::OuterJoin(), [](const RA& a) -> Alts {
-      const auto jt = a.le.join_type;
-      if (a.le.operation != LO::kOuterJoin || (jt != 1 && jt != 2) ||
-          !a.le.predicate || !*a.le.predicate) {
-        return {};
-      }
-      return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
-                                jt == 1 ? JK::kRightOuter : JK::kFullOuter,
                                 false, &a.ctx, &a.m);
     });
     return built;
