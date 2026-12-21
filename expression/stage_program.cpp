@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -226,6 +227,7 @@ bool StageProgram::Valid() const noexcept {
       case OpKind::kCallTile:
         if (saw_barrier || op.domain_in != cur_domain ||
             op.domain_out != cur_domain ||
+            op.scalar_id > std::numeric_limits<uint16_t>::max() ||
             !SupportsTileBuiltin(static_cast<ScalarFunctionId>(op.scalar_id)) ||
             op.aux > UINT8_MAX)
           return false;

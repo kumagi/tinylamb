@@ -366,24 +366,26 @@ void CompiledInConstantSet::ExportPhysicalView(
     }
     return;
   }
-  if (kind == Kind::kStringHash && !string_set.empty() &&
-      string_set.size() <= 4) {
-    uint64_t n = 0;
-    bool all_short = true;
-    for (const std::string& s : string_set) {
-      if (s.size() > 8) {
-        all_short = false;
-        break;
+  if constexpr (std::endian::native == std::endian::little) {
+    if (kind == Kind::kStringHash && !string_set.empty() &&
+        string_set.size() <= 4) {
+      uint64_t n = 0;
+      bool all_short = true;
+      for (const std::string& s : string_set) {
+        if (s.size() > 8) {
+          all_short = false;
+          break;
+        }
+        int64_t w = 0;
+        if (!s.empty()) std::memcpy(&w, s.data(), s.size());
+        out->inline_keys[n] = w;
+        out->inline_lens[n] = static_cast<uint8_t>(s.size());
+        ++n;
       }
-      int64_t w = 0;
-      if (!s.empty()) std::memcpy(&w, s.data(), s.size());
-      out->inline_keys[n] = w;
-      out->inline_lens[n] = static_cast<uint8_t>(s.size());
-      ++n;
-    }
-    if (all_short) {
-      out->kind = CompiledInPhysicalView::kInlineSmallStr;
-      out->mask_or_count = n;
+      if (all_short) {
+        out->kind = CompiledInPhysicalView::kInlineSmallStr;
+        out->mask_or_count = n;
+      }
     }
   }
 }
