@@ -471,7 +471,7 @@ size_t ProductPlan::AccessRowCount() const {
 
 bool ProductPlan::HasExplicitBuildSide() const noexcept {
   return ForcesRightBuild(kind_, right_tbl_, left_cols_.empty()) ||
-         dynamic_filter_;
+         dynamic_filter_ || prefer_build_left_;
 }
 
 // Keep this cost hint separate from cardinality. A parent must not price a
@@ -514,6 +514,10 @@ size_t ProductPlan::BuildRows(const Plan& side) {
 }
 
 bool ProductPlan::BuildLeft() const noexcept {
+  if (prefer_build_left_ && right_tbl_ == nullptr && !left_cols_.empty() &&
+      (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti)) {
+    return true;
+  }
   if (ForcesRightBuild(kind_, right_tbl_, left_cols_.empty())) return false;
   if (dynamic_filter_) return dynamic_filter_build_left_;
   auto weight = [](const Plan& side) {

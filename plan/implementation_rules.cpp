@@ -2172,6 +2172,20 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                   << rd.str() << "]";
       }
       out.push_back(MkAlt(std::move(p), cost, est));
+      // Phase 4A: RightSemi / RightAnti (build_left=true) candidate when left
+      // is much smaller than right, avoiding building the large right table.
+      if ((kind == JK::kSemi || kind == JK::kAnti) && !any_ns &&
+          lr * 4.0 < rr && rr >= 256.0 && mode == HashJoinMode::kHybrid) {
+        auto rpp = make_shared<ProductPlan>(lchild, eq.lcols, rchild, eq.rcols,
+                                            mode, kind, equi_rows);
+        rpp->PreferBuildLeft();
+        rpp->SetJoinNotes(eq.null_safe, residual);
+        c::MemoryBudget lbudget;
+        double lspill = c::EstimateMemorySpillCost(
+            c::OperatorCostKind::kHashJoin, lr, lbudget);
+        const double lcost = rr + lr * 1.5 + lspill;
+        out.push_back(MkAlt(Plan(std::move(rpp)), lcost, est));
+      }
     }
   }
   if (index && !any_ns && IsDirectBaseScanGroup(memo, rgrp, true)) {

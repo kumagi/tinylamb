@@ -4551,4 +4551,50 @@ TEST_F(SqlEngineExtraTest, CeFeedbackRecordsObservedRowsOnSelectExecution) {
   EXPECT_GE(engine_->CeFeedback().Size(), 1U);
 }
 
+TEST_F(SqlEngineExtraTest, RightSemiAndRightAntiBuildSmallLeftOverLargeRight) {
+  auto ctx0 = database_->BeginContext();
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE rs_small (id INT64, tag INT64)");
+  RunSql(engine_.get(), &ctx0, "CREATE TABLE rs_big (id INT64, v INT64)");
+  RunSql(engine_.get(), &ctx0,
+         "INSERT INTO rs_small VALUES (1, 10), (2, 20), (2, 21), (500, 50), "
+         "(NULL, 99)");
+  std::string ins = "INSERT INTO rs_big VALUES ";
+  for (int i = 1; i <= 400; ++i) {
+    if (i > 1) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+  }
+  RunSql(engine_.get(), &ctx0, ins);
+  ASSERT_EQ(ctx0.PreCommit(), Status::kSuccess);
+
+  auto ctx_a = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_a, "ANALYZE rs_small");
+  RunSql(engine_.get(), &ctx_a, "ANALYZE rs_big");
+  ASSERT_EQ(ctx_a.PreCommit(), Status::kSuccess);
+
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto semi_rows =
+      RunSql(engine_.get(), &ctx1,
+             "SELECT id, tag FROM rs_small s "
+             "WHERE EXISTS (SELECT 1 FROM rs_big b WHERE b.id = s.id) "
+             "ORDER BY id, tag");
+  const auto anti_rows =
+      RunSql(engine_.get(), &ctx1,
+             "SELECT id, tag FROM rs_small s "
+             "WHERE NOT EXISTS (SELECT 1 FROM rs_big b WHERE b.id = s.id) "
+             "ORDER BY tag");
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+
+  ASSERT_EQ(semi_rows.size(), 3U);
+  EXPECT_EQ(semi_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(semi_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(semi_rows[1][1], Value(int64_t{20}));
+  EXPECT_EQ(semi_rows[2][0], Value(int64_t{2}));
+  EXPECT_EQ(semi_rows[2][1], Value(int64_t{21}));
+
+  ASSERT_EQ(anti_rows.size(), 2U);
+  EXPECT_EQ(anti_rows[0][0], Value(int64_t{500}));
+  EXPECT_TRUE(anti_rows[1][0].IsNull());
+  EXPECT_EQ(anti_rows[1][1], Value(int64_t{99}));
+}
+
 }  // namespace tinylamb
