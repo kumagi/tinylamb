@@ -146,17 +146,36 @@ class ColumnStats {
   [[nodiscard]] size_t NonNullCount() const { return non_null_count_; }
   [[nodiscard]] size_t NullCount() const { return null_count_; }
   [[nodiscard]] size_t Distinct() const { return distinct_count_; }
-  [[nodiscard]] const std::vector<HistogramBucket>& Histogram() const {
-    return histogram_;
+  [[nodiscard]] const std::vector<HistogramBucket>& Histogram() const noexcept {
+    if (dist_ != nullptr) {
+      return dist_->histogram;
+    }
+    static const std::vector<HistogramBucket> kEmpty;
+    return kEmpty;
   }
-  [[nodiscard]] const std::vector<ValueFrequency>& LowestValues() const {
-    return lowest_values_;
+  [[nodiscard]] const std::vector<ValueFrequency>& LowestValues()
+      const noexcept {
+    if (dist_ != nullptr) {
+      return dist_->lowest;
+    }
+    static const std::vector<ValueFrequency> kEmpty;
+    return kEmpty;
   }
-  [[nodiscard]] const std::vector<ValueFrequency>& HighestValues() const {
-    return highest_values_;
+  [[nodiscard]] const std::vector<ValueFrequency>& HighestValues()
+      const noexcept {
+    if (dist_ != nullptr) {
+      return dist_->highest;
+    }
+    static const std::vector<ValueFrequency> kEmpty;
+    return kEmpty;
   }
-  [[nodiscard]] const std::vector<ValueFrequency>& MostCommonValues() const {
-    return most_common_values_;
+  [[nodiscard]] const std::vector<ValueFrequency>& MostCommonValues()
+      const noexcept {
+    if (dist_ != nullptr) {
+      return dist_->most_common;
+    }
+    static const std::vector<ValueFrequency> kEmpty;
+    return kEmpty;
   }
   [[nodiscard]] const std::optional<VectorColumnStatistics>& VectorStats()
       const {
@@ -246,6 +265,27 @@ class ColumnStats {
   friend class TableStatistics;
   friend class StreamingStatsCollector;
 
+  struct ColumnDistribution {
+    std::vector<HistogramBucket> histogram;
+    std::vector<ValueFrequency> lowest;
+    std::vector<ValueFrequency> highest;
+    std::vector<ValueFrequency> most_common;
+
+    [[nodiscard]] bool Empty() const noexcept {
+      return histogram.empty() && lowest.empty() && highest.empty() &&
+             most_common.empty();
+    }
+    bool operator==(const ColumnDistribution&) const = default;
+  };
+
+  ColumnDistribution& MutableDist() {
+    if (dist_ == nullptr) {
+      dist_ = std::make_shared<ColumnDistribution>();
+    } else if (dist_.use_count() != 1) {
+      dist_ = std::make_shared<ColumnDistribution>(*dist_);
+    }
+    return *dist_;
+  }
   [[nodiscard]] double EstimateLessThan(const Value& value) const;
   void Duplicate(size_t multiplier);
 
@@ -254,10 +294,7 @@ class ColumnStats {
   size_t null_count_{0};
   size_t distinct_count_{0};
   size_t base_domain_ndv_{0};
-  std::vector<HistogramBucket> histogram_;
-  std::vector<ValueFrequency> lowest_values_;
-  std::vector<ValueFrequency> highest_values_;
-  std::vector<ValueFrequency> most_common_values_;
+  std::shared_ptr<ColumnDistribution> dist_;
   double dist_scale_{1.0};
   double correlation_{0.0};
   double degree_l2_norm_{0.0};
