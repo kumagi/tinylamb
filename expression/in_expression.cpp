@@ -302,6 +302,92 @@ int8_t CompiledInConstantSet::ProbeString(std::string_view v) const noexcept {
   return string_set.contains(v) ? 1 : (has_null ? -1 : 0);
 }
 
+void CompiledInConstantSet::ExportPhysicalView(
+    CompiledInPhysicalView* out) const noexcept {
+  if (out == nullptr) return;
+  *out = CompiledInPhysicalView{};
+  out->has_null = has_null ? 1ULL : 0ULL;
+  out->min_val = min_val;
+  out->max_val = max_val;
+  if (kind == Kind::kIntBitset && !bitset.empty()) {
+    std::array<int64_t, 4> small{};
+    uint64_t n = 0;
+    bool overflow_4 = false;
+    for (size_t w = 0; w < bitset.size() && !overflow_4; ++w) {
+      uint64_t word = bitset[w];
+      while (word != 0) {
+        if (n >= 4) {
+          overflow_4 = true;
+          break;
+        }
+        const auto bit = static_cast<unsigned>(std::countr_zero(word));
+        word &= word - 1;
+        const uint64_t off = (static_cast<uint64_t>(w) << 6U) + bit;
+        small[n++] = static_cast<int64_t>(static_cast<uint64_t>(min_val) + off);
+      }
+    }
+    const uint64_t span =
+        static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
+    if (!overflow_4 && n >= 1) {
+      out->kind = CompiledInPhysicalView::kInlineInt;
+      out->mask_or_count = n;
+      out->inline_keys = small;
+    } else if (span < 64) {
+      out->kind = CompiledInPhysicalView::kMask64;
+      out->mask_or_count = bitset[0];
+    } else {
+      out->kind = CompiledInPhysicalView::kBitset;
+      out->mask_or_count = bitset.size();
+      out->bitset = bitset.data();
+    }
+    return;
+  }
+  if (kind == Kind::kIntHash && !hash_keys.empty() && !hash_occupied.empty()) {
+    std::array<int64_t, 4> small{};
+    uint64_t n = 0;
+    bool overflow_4 = false;
+    for (size_t i = 0; i < hash_keys.size(); ++i) {
+      if (hash_occupied[i] == 0) continue;
+      if (n >= 4) {
+        overflow_4 = true;
+        break;
+      }
+      small[n++] = hash_keys[i];
+    }
+    if (!overflow_4 && n >= 1) {
+      out->kind = CompiledInPhysicalView::kInlineInt;
+      out->mask_or_count = n;
+      out->inline_keys = small;
+    } else {
+      out->kind = CompiledInPhysicalView::kIntHash;
+      out->mask_or_count = hash_mask;
+      out->hash_keys = hash_keys.data();
+      out->hash_occupied = hash_occupied.data();
+    }
+    return;
+  }
+  if (kind == Kind::kStringHash && !string_set.empty() &&
+      string_set.size() <= 4) {
+    uint64_t n = 0;
+    bool all_short = true;
+    for (const std::string& s : string_set) {
+      if (s.size() > 8) {
+        all_short = false;
+        break;
+      }
+      int64_t w = 0;
+      if (!s.empty()) std::memcpy(&w, s.data(), s.size());
+      out->inline_keys[n] = w;
+      out->inline_lens[n] = static_cast<uint8_t>(s.size());
+      ++n;
+    }
+    if (all_short) {
+      out->kind = CompiledInPhysicalView::kInlineSmallStr;
+      out->mask_or_count = n;
+    }
+  }
+}
+
 StatusOr<Value> CompiledInConstantSet::LinearFallbackForIntSet(
     const Value& test) const {
   if (test.IsNull()) {

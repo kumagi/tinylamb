@@ -43,6 +43,7 @@
 #include "common/test_util.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_registry.hpp"
@@ -11267,6 +11268,129 @@ TEST(JitTest, E5E7aShiftFixedCmpAndCaseLutParity) {
   for (const auto& pre :
        dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
     ExpectCommonIrInvariants(pre, "e5_e7a.pre");
+  }
+}
+
+TEST(JitTest, E9InSetPhysicalLowerAllTiersAnd3VL) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  IrDumpCapture dump;
+
+  auto run_int_in = [&](const std::vector<Expression>& items,
+                        const std::vector<int64_t>& probes,
+                        uint64_t probe_nulls, uint64_t expected_kind) {
+    InExpression expr(ConstantValueExp(Value(int64_t{0})), items);
+    const LambScalar prog{
+        {{kInput, 0},
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0,
+                                       0, ValueType::kInt64),
+         {kInSet, 0, 0}}};
+    ASSERT_TRUE(prog.Valid());
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(k);
+    CompiledInPhysicalView view;
+    ASSERT_TRUE(expr.CompiledSetPtr());
+    expr.CompiledSetPtr()->ExportPhysicalView(&view);
+    EXPECT_EQ(view.kind, expected_kind);
+    std::vector<int64_t> lits(prog.FrameHeaderWords(), 0);
+    lits[0] = std::bit_cast<int64_t>(&expr);
+    ASSERT_TRUE(PopulateLambDerivedFrame(prog, lits));
+    const LambScalar::Input in{probes.data(), &probe_nulls};
+    std::vector<int64_t> out(probes.size(), -9);
+    uint64_t out_n = 0;
+    ASSERT_EQ(k->RunStage(&in, lits.data(), nullptr, probes.size(), out.data(),
+                          &out_n),
+              probes.size());
+    for (size_t i = 0; i < probes.size(); ++i) {
+      const bool in_null = ((probe_nulls >> i) & 1U) != 0;
+      const auto ast =
+          expr.ProbeConstantList(in_null ? Value() : Value(probes[i]));
+      ASSERT_TRUE(ast.HasValue());
+      const bool out_null = ((out_n >> i) & 1U) != 0;
+      EXPECT_EQ(out_null, ast.Value().IsNull()) << "i=" << i;
+      if (!out_null) {
+        EXPECT_EQ(out[i], ast.Value().Truthy() ? 1 : 0) << "i=" << i;
+      }
+    }
+  };
+
+  auto ci = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  auto cn = []() { return ConstantValueExp(Value()); };
+  auto cs = [](std::string s) { return ConstantValueExp(Value(std::move(s))); };
+
+  // kInlineInt (1 and 4 keys, with & without NULL).
+  run_int_in({ci(7)}, {7, 8, 0}, 0b100U, CompiledInPhysicalView::kInlineInt);
+  run_int_in({ci(-10), ci(3), ci(999999), cn()}, {3, 4, 0}, 0b100U,
+             CompiledInPhysicalView::kInlineInt);
+  // kMask64 (span < 64, >4 keys).
+  run_int_in({ci(-5), ci(0), ci(12), ci(31), ci(50), cn()}, {-5, 1, 50, 99, 0},
+             0b10000U, CompiledInPhysicalView::kMask64);
+  // kBitset (span >= 64, dense).
+  run_int_in({ci(100), ci(120), ci(160), ci(200), ci(240), cn()},
+             {100, 150, 240, 999}, 0U, CompiledInPhysicalView::kBitset);
+  // kIntHash (sparse, >4 keys).
+  run_int_in({ci(0), ci(1000000), ci(-1000000), ci(123456789012LL),
+              ci(-987654321098LL), cn()},
+             {1000000, 42, -987654321098LL, 0}, 0b1000U,
+             CompiledInPhysicalView::kIntHash);
+
+  // Small-string inline (<= 4 strings, <= 8B) and fallback (> 4 strings).
+  auto run_str_in = [&](const std::vector<Expression>& items,
+                        const std::vector<std::string>& probes,
+                        uint64_t probe_nulls, uint64_t expected_kind) {
+    InExpression expr(ConstantValueExp(Value(std::string())), items);
+    const LambScalar prog{
+        {{kInput, 0, 0, {}, ValueType::kVarChar},
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0,
+                                       0, ValueType::kVarChar),
+         {kInSet, 0, 0}}};
+    ASSERT_TRUE(prog.Valid());
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(k);
+    CompiledInPhysicalView view;
+    ASSERT_TRUE(expr.CompiledSetPtr());
+    expr.CompiledSetPtr()->ExportPhysicalView(&view);
+    EXPECT_EQ(view.kind, expected_kind);
+    std::vector<int64_t> lits(prog.FrameHeaderWords(), 0);
+    lits[0] = std::bit_cast<int64_t>(&expr);
+    ASSERT_TRUE(PopulateLambDerivedFrame(prog, lits));
+    std::vector<StringSlice> slices;
+    slices.reserve(probes.size());
+    for (const auto& s : probes) {
+      slices.push_back(s.size() <= StringSlice::kInlineLimit
+                           ? StringSlice::MakeInline(s)
+                           : StringSlice::MakePointer(
+                                 s.data(), static_cast<uint32_t>(s.size())));
+    }
+    const LambScalar::Input in{slices.data(), &probe_nulls};
+    std::vector<int64_t> out(probes.size(), -9);
+    uint64_t out_n = 0;
+    ASSERT_EQ(k->RunStage(&in, lits.data(), nullptr, probes.size(), out.data(),
+                          &out_n),
+              probes.size());
+    for (size_t i = 0; i < probes.size(); ++i) {
+      const bool in_null = ((probe_nulls >> i) & 1U) != 0;
+      const auto ast = expr.ProbeConstantList(
+          in_null ? Value() : Value(std::string(probes[i])));
+      ASSERT_TRUE(ast.HasValue());
+      const bool out_null = ((out_n >> i) & 1U) != 0;
+      EXPECT_EQ(out_null, ast.Value().IsNull()) << "i=" << i;
+      if (!out_null) {
+        EXPECT_EQ(out[i], ast.Value().Truthy() ? 1 : 0) << "i=" << i;
+      }
+    }
+  };
+
+  run_str_in({cs(""), cs("a"), cs("12345678"), cn()},
+             {"", "a", "ab", "12345678", "123456789", "x"}, 0b100000U,
+             CompiledInPhysicalView::kInlineSmallStr);
+  run_str_in({cs("a"), cs("b"), cs("c"), cs("d"), cs("e"), cn()},
+             {"a", "e", "z", "long_value_12345"}, 0U,
+             CompiledInPhysicalView::kFallback);
+
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+    ExpectCommonIrInvariants(pre, "e9_inset.pre");
   }
 }
 

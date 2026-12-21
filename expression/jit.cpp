@@ -2416,6 +2416,15 @@ extern "C" int64_t TinylambProbeIn(const CompiledInConstantSet* set,
   return set->ProbeInt64(bits);
 }
 
+extern "C" void TinylambInSetView(const CompiledInConstantSet* set,
+                                  CompiledInPhysicalView* out) noexcept {
+  if (!set) {
+    *out = CompiledInPhysicalView{};
+    return;
+  }
+  set->ExportPhysicalView(out);
+}
+
 // Conditional arms must agree on the representation of the selected value.
 // A frame-relative literal cannot be exposed as a column descriptor.
 extern "C" const StringSlice* TinylambLiteralSlice(LambStageArena* arena,
@@ -3389,6 +3398,7 @@ void CodegenBuilder::EmitStage(
   struct DerivedBinding {
     Val* w0{};  // kLikeDesc: len; kInSetDesc: set ptr; kSliceHeader8: slot ptr
     Val* w1{};  // kLikeDesc / kInSetDesc: deferred err_tag; kDivMagicI64: flags
+    Val* in_view{};  // kInSetDesc: prologue-populated CompiledInPhysicalView
     // Unpacked prologue invariants for kDivMagicI64 (E4).
     Val *mul128{}, *shift{}, *is_zero{}, *is_err_replay{}, *is_add{}, *is_sub{},
         *is_pos1{}, *is_neg1{};
@@ -3750,7 +3760,31 @@ void CodegenBuilder::EmitStage(
         Ty* w0_ty = dk == DK::kInSetDesc ? u.ptr : u.i64;
         Val* w0 = load_in(w0_ty, literals, u.I64(off));
         Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
-        out.emplace(key, DerivedBinding{w0, w1});
+        DerivedBinding db{w0, w1};
+        if (dk == DK::kInSetDesc) {
+          llvm::IRBuilder<> eb(&fn->getEntryBlock(),
+                               fn->getEntryBlock().begin());
+          auto* view_ty =
+              llvm::ArrayType::get(u.i8, sizeof(CompiledInPhysicalView));
+          auto* slot = eb.CreateAlloca(view_ty);
+          slot->setAlignment(llvm::Align(alignof(CompiledInPhysicalView)));
+          auto* valid = u.And(u.Eq(w1, u.I64(0)), u.b.CreateIsNotNull(w0));
+          auto* fill_bb = u.BB(fn, "inview.fill");
+          auto* cont_bb = u.BB(fn, "inview.cont");
+          CBr(u, valid, fill_bb, cont_bb);
+          SetIP(u, fill_bb);
+          auto* view_fn = u.DeclareHelper(
+              "TinylambInSetView", u.void_ty, {u.ptr, u.ptr},
+              jit_detail::HelperMemoryEffects(llvm::ModRefInfo::ModRef,
+                                              llvm::ModRefInfo::Ref),
+              {0}, {0, 1});
+          view_fn->addParamAttr(1, llvm::Attribute::WriteOnly);
+          u.b.CreateCall(view_fn, {w0, slot});
+          Br(u, cont_bb);
+          SetIP(u, cont_bb);
+          db.in_view = slot;
+        }
+        out.emplace(key, db);
       }
     }
     return out;
@@ -4584,6 +4618,9 @@ void CodegenBuilder::EmitStage(
               LambScalar::DerivedKind::kInSetDesc, inst.rhs));
           Val* set = db.w0;
           Val* err_tag = db.w1;
+          Val* view = db.in_view;
+          const bool is_str =
+              program.code[inst.lhs].type == ValueType::kVarChar;
           auto* hit = u.IfElse(
               call_active(child.value.is_null, child.failed), "probe_in",
               [&]() -> Val* {
@@ -4596,16 +4633,192 @@ void CodegenBuilder::EmitStage(
                 SetIP(u, bad_bb);
                 Br(u, join_bb);
                 SetIP(u, ok_bb);
+                Val* kind =
+                    u.LoadAt(u.i64, view,
+                             u.I64(offsetof(CompiledInPhysicalView, kind) / 8));
+                Val* has_null = u.LoadAt(
+                    u.i64, view,
+                    u.I64(offsetof(CompiledInPhysicalView, has_null) / 8));
+                Val* miss_val = u.Sel(u.Ne(has_null, u.I64(0)),
+                                      u.I64(UINT64_MAX), u.I64(0));
+                Val* res_val = nullptr;
+                if (is_str) {
+                  auto* small_bb = u.BB(fn, "pin.sstr");
+                  auto* fb_bb = u.BB(fn, "pin.sfb");
+                  auto* sd_bb = u.BB(fn, "pin.sdone");
+                  CBr(u,
+                      u.Eq(kind,
+                           u.I64(CompiledInPhysicalView::kInlineSmallStr)),
+                      small_bb, fb_bb);
+                  SetIP(u, small_bb);
+                  Val* len = u.Z64(u.Load(u.i32, child.value.bits));
+                  Val* fits8 = u.Ule(len, u.I64(8));
+                  Val* pfx_ptr = Gep(u, u.i8, child.value.bits,
+                                     u.I64(offsetof(StringSlice, prefix)));
+                  Val* raw8 = u.Load(u.i64, pfx_ptr, 1);
+                  Val* w_mask = u.Sel(
+                      u.Eq(len, u.I64(8)), u.I64(~uint64_t{0}),
+                      u.Sub(u.Shl(u.I64(1), u.Shl(len, u.I64(3))), u.I64(1)));
+                  Val* masked = u.And(raw8, w_mask);
+                  Val* cnt = u.LoadAt(
+                      u.i64, view,
+                      u.I64(offsetof(CompiledInPhysicalView, mask_or_count) /
+                            8));
+                  Val* matched = BFalse(u);
+                  for (uint64_t k = 0; k < 4; ++k) {
+                    Val* kw = u.LoadAt(
+                        u.i64, view,
+                        u.I64(offsetof(CompiledInPhysicalView, inline_keys) /
+                                  8 +
+                              k));
+                    Val* kl = u.Z64(u.LoadAt(
+                        u.i8, view,
+                        u.I64(offsetof(CompiledInPhysicalView, inline_lens) +
+                              k)));
+                    matched = u.Or(
+                        matched, u.And(u.Ult(u.I64(k), cnt),
+                                       u.And(u.Eq(len, kl), u.Eq(masked, kw))));
+                  }
+                  Val* sm_res =
+                      u.Sel(u.And(fits8, matched), u.I64(1), miss_val);
+                  Br(u, sd_bb);
+                  SetIP(u, fb_bb);
+                  auto* callee = u.DeclareHelper(
+                      "TinylambProbeIn", u.i64, {u.ptr, u.i64},
+                      llvm::MemoryEffects::readOnly(), {0}, {0});
+                  Val* fb_res = u.b.CreateCall(
+                      callee,
+                      {set, u.b.CreatePtrToInt(child.value.bits, u.i64)});
+                  Br(u, sd_bb);
+                  SetIP(u, sd_bb);
+                  res_val = u.Phi2(u.i64, sm_res, small_bb, fb_res, fb_bb);
+                  Br(u, join_bb);
+                  SetIP(u, join_bb);
+                  return u.Phi2(u.i64, u.I64(2), bad_bb, res_val, sd_bb);
+                }
+                // Integer / DATE physical tiers (E9): inline 1..4, u64 mask
+                // (span < 64), dense bitset, and frozen OA table (Fmix64).
+                Val* x = child.value.bits;
+                Val* min_v = u.LoadAt(
+                    u.i64, view,
+                    u.I64(offsetof(CompiledInPhysicalView, min_val) / 8));
+                Val* max_v = u.LoadAt(
+                    u.i64, view,
+                    u.I64(offsetof(CompiledInPhysicalView, max_val) / 8));
+                Val* mc = u.LoadAt(
+                    u.i64, view,
+                    u.I64(offsetof(CompiledInPhysicalView, mask_or_count) / 8));
+                auto* inl_bb = u.BB(fn, "pin.inl");
+                auto* m64_bb = u.BB(fn, "pin.m64");
+                auto* bs_bb = u.BB(fn, "pin.bs");
+                auto* ht_bb = u.BB(fn, "pin.ht");
+                auto* fb_bb = u.BB(fn, "pin.fb");
+                auto* id_bb = u.BB(fn, "pin.idone");
+                auto* sw = u.b.CreateSwitch(kind, fb_bb, 4);
+                sw->addCase(u.I64(CompiledInPhysicalView::kInlineInt), inl_bb);
+                sw->addCase(u.I64(CompiledInPhysicalView::kMask64), m64_bb);
+                sw->addCase(u.I64(CompiledInPhysicalView::kBitset), bs_bb);
+                sw->addCase(u.I64(CompiledInPhysicalView::kIntHash), ht_bb);
+                auto* res_phi =
+                    llvm::PHINode::Create(u.i64, 5, "pin.res", id_bb);
+
+                SetIP(u, inl_bb);
+                Val* hit_inl = BFalse(u);
+                for (uint64_t k = 0; k < 4; ++k) {
+                  Val* kv = u.LoadAt(
+                      u.i64, view,
+                      u.I64(offsetof(CompiledInPhysicalView, inline_keys) / 8 +
+                            k));
+                  hit_inl =
+                      u.Or(hit_inl, u.And(u.Ult(u.I64(k), mc), u.Eq(x, kv)));
+                }
+                res_phi->addIncoming(u.Sel(hit_inl, u.I64(1), miss_val),
+                                     inl_bb);
+                Br(u, id_bb);
+
+                SetIP(u, m64_bb);
+                Val* off64 = u.Sub(x, min_v);
+                Val* in64 = u.Ult(off64, u.I64(64));
+                Val* safe_off64 = u.Sel(in64, off64, u.I64(0));
+                Val* hit64 = u.And(
+                    in64,
+                    u.Ne(u.And(u.LShr(mc, safe_off64), u.I64(1)), u.I64(0)));
+                res_phi->addIncoming(u.Sel(hit64, u.I64(1), miss_val), m64_bb);
+                Br(u, id_bb);
+
+                SetIP(u, bs_bb);
+                Val* off_b = u.Sub(x, min_v);
+                Val* max_off = u.Sub(max_v, min_v);
+                Val* in_b = u.Ule(off_b, max_off);
+                auto* bs_in = u.BB(fn, "pin.bsin");
+                auto* bs_out = u.BB(fn, "pin.bsout");
+                CBr(u, in_b, bs_in, bs_out);
+                SetIP(u, bs_in);
+                Val* bs_ptr = u.LoadAt(
+                    u.ptr, view,
+                    u.I64(offsetof(CompiledInPhysicalView, bitset) / 8));
+                Val* word = u.LoadAt(u.i64, bs_ptr, u.LShr(off_b, u.I64(6)));
+                Val* hit_b =
+                    u.Ne(u.And(u.LShr(word, u.And(off_b, u.I64(63))), u.I64(1)),
+                         u.I64(0));
+                Val* bs_res = u.Sel(hit_b, u.I64(1), miss_val);
+                Br(u, id_bb);
+                SetIP(u, bs_out);
+                Br(u, id_bb);
+                res_phi->addIncoming(bs_res, bs_in);
+                res_phi->addIncoming(miss_val, bs_out);
+
+                SetIP(u, ht_bb);
+                Val* in_h = u.Ule(u.Sub(x, min_v), u.Sub(max_v, min_v));
+                auto* ht_loop_pre = u.BB(fn, "pin.htpre");
+                auto* ht_loop = u.BB(fn, "pin.htloop");
+                auto* ht_cmp = u.BB(fn, "pin.htcmp");
+                auto* ht_hit = u.BB(fn, "pin.hthit");
+                auto* ht_miss = u.BB(fn, "pin.htmiss");
+                CBr(u, in_h, ht_loop_pre, ht_miss);
+                SetIP(u, ht_loop_pre);
+                Val* keys_ptr = u.LoadAt(
+                    u.ptr, view,
+                    u.I64(offsetof(CompiledInPhysicalView, hash_keys) / 8));
+                Val* occ_ptr = u.LoadAt(
+                    u.ptr, view,
+                    u.I64(offsetof(CompiledInPhysicalView, hash_occupied) / 8));
+                Val* h0 = u.b.CreateXor(x, u.LShr(x, u.I64(33)));
+                Val* h1 = u.Mul(h0, u.I64(0xFF51AFD7ED558CCDULL));
+                Val* h2 = u.b.CreateXor(h1, u.LShr(h1, u.I64(33)));
+                Val* h3 = u.Mul(h2, u.I64(0xC4CEB9FE1A85EC53ULL));
+                Val* h4 = u.b.CreateXor(h3, u.LShr(h3, u.I64(33)));
+                Val* start_idx = u.And(h4, mc);
+                Br(u, ht_loop);
+                SetIP(u, ht_loop);
+                auto* idx_phi = u.b.CreatePHI(u.i64, 2, "pin.idx");
+                idx_phi->addIncoming(start_idx, ht_loop_pre);
+                Val* occ = u.LoadAt(u.i8, occ_ptr, idx_phi);
+                CBr(u, u.Ne(occ, I8(u, 0)), ht_cmp, ht_miss);
+                SetIP(u, ht_cmp);
+                Val* cur_k = u.LoadAt(u.i64, keys_ptr, idx_phi);
+                Val* next_idx = u.And(u.Add(idx_phi, u.I64(1)), mc);
+                idx_phi->addIncoming(next_idx, ht_cmp);
+                CBr(u, u.Eq(cur_k, x), ht_hit, ht_loop);
+                SetIP(u, ht_hit);
+                Br(u, id_bb);
+                SetIP(u, ht_miss);
+                Br(u, id_bb);
+                res_phi->addIncoming(u.I64(1), ht_hit);
+                res_phi->addIncoming(miss_val, ht_miss);
+
+                SetIP(u, fb_bb);
                 auto* callee =
                     u.DeclareHelper("TinylambProbeIn", u.i64, {u.ptr, u.i64},
                                     llvm::MemoryEffects::readOnly(), {0}, {0});
-                auto* bits = child.value.bits;
-                if (program.code[inst.lhs].type == ValueType::kVarChar)
-                  bits = u.b.CreatePtrToInt(bits, u.i64);
-                Val* probed = u.b.CreateCall(callee, {set, bits});
+                Val* fb_i = u.b.CreateCall(callee, {set, x});
+                Br(u, id_bb);
+                res_phi->addIncoming(fb_i, fb_bb);
+
+                SetIP(u, id_bb);
                 Br(u, join_bb);
                 SetIP(u, join_bb);
-                return u.Phi2(u.i64, u.I64(2), bad_bb, probed, ok_bb);
+                return u.Phi2(u.i64, u.I64(2), bad_bb, res_phi, id_bb);
               },
               [&] { return u.I64(UINT64_MAX); });
           runtime_failure = u.Or(runtime_failure, u.Eq(hit, u.I64(2)));
@@ -8319,6 +8532,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("memmove", &std::memmove);
   add("memset", &std::memset);
   add("TinylambProbeIn", &TinylambProbeIn);
+  add("TinylambInSetView", &TinylambInSetView);
   add("TinylambLiteralSlice", &TinylambLiteralSlice);
   add("TinylambFinishLane", &TinylambFinishLane);
   add("TinylambTextResult", &TinylambTextResult);

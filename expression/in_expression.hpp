@@ -3,6 +3,7 @@
 #ifndef TINYLAMB_IN_EXPRESSION_HPP
 #define TINYLAMB_IN_EXPRESSION_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -20,6 +22,42 @@ namespace tinylamb {
 
 class EvaluationContext;
 class QueryMemoryGrant;
+
+// Standard-layout view exported once per stage prologue so JIT codegen lowers
+// IN predicates directly without per-row TinylambProbeIn calls (E9).
+struct CompiledInPhysicalView {
+  enum : uint64_t {
+    kFallback = 0,
+    kInlineInt = 1,
+    kMask64 = 2,
+    kBitset = 3,
+    kIntHash = 4,
+    kInlineSmallStr = 5,
+  };
+  uint64_t kind{kFallback};
+  uint64_t has_null{0};
+  int64_t min_val{0};
+  int64_t max_val{0};
+  uint64_t mask_or_count{0};
+  const uint64_t* bitset{nullptr};
+  const int64_t* hash_keys{nullptr};
+  const uint8_t* hash_occupied{nullptr};
+  std::array<int64_t, 4> inline_keys{};
+  std::array<uint8_t, 4> inline_lens{};
+  uint32_t reserved{0};
+};
+static_assert(std::is_standard_layout_v<CompiledInPhysicalView>);
+static_assert(std::is_trivially_copyable_v<CompiledInPhysicalView>);
+static_assert(sizeof(CompiledInPhysicalView) == 104);
+static_assert(offsetof(CompiledInPhysicalView, has_null) == 8);
+static_assert(offsetof(CompiledInPhysicalView, min_val) == 16);
+static_assert(offsetof(CompiledInPhysicalView, max_val) == 24);
+static_assert(offsetof(CompiledInPhysicalView, mask_or_count) == 32);
+static_assert(offsetof(CompiledInPhysicalView, bitset) == 40);
+static_assert(offsetof(CompiledInPhysicalView, hash_keys) == 48);
+static_assert(offsetof(CompiledInPhysicalView, hash_occupied) == 56);
+static_assert(offsetof(CompiledInPhysicalView, inline_keys) == 64);
+static_assert(offsetof(CompiledInPhysicalView, inline_lens) == 96);
 
 // CIDR 2026 "On the Vexing Difficulty of Evaluating IN Predicates"
 // (Birler & Neumann):
@@ -73,6 +111,7 @@ struct CompiledInConstantSet {
   }
   [[nodiscard]] int8_t ProbeInt64(int64_t v) const noexcept;
   [[nodiscard]] int8_t ProbeString(std::string_view v) const noexcept;
+  void ExportPhysicalView(CompiledInPhysicalView* out) const noexcept;
   [[nodiscard]] StatusOr<Value> LinearFallbackForIntSet(
       const Value& test) const;
   [[nodiscard]] size_t EstimatedBytes() const noexcept;
